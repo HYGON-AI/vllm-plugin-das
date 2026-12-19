@@ -366,24 +366,28 @@ def test_ep_batched_routes(rank):
 
 
 @pytest.mark.parametrize("rows, qualified", [
-    (96, False), (768, False), (4095, False), (4096, True), (4097, True),
+    (95, False), (96, False), (768, False), (4069, False), (4070, False),
+    (4095, False), (4096, True), (4097, True),
     (8192, True), (8193, False),
 ])
-def test_ep_prefill_quantizer_boundary(monkeypatch, rows, qualified):
+def test_prefill_quantizer_boundary(monkeypatch, rows, qualified):
     for key in ("AITER_PTQ_I8_BACKEND", "AITER_PTQ_I8_HIP_MAX_ELEMS", "WHICH_TO_TEST"):
         monkeypatch.delenv(key, raising=False)
     x = torch.empty(rows, 1536, dtype=torch.bfloat16, device="meta")
     weights = torch.empty(rows, 16, device="meta")
     ids = torch.empty(rows, 16, dtype=torch.int32, device="meta")
-    assert provider()._ep_prefill_supported(x, weights, ids) is qualified
+    check = provider()._prefill_supported
+    assert check(x, weights, ids, expert_parallel=True) is qualified
+    assert check(x, weights, ids, expert_parallel=False) is (96 <= rows <= 8192)
     for key, value in (("AITER_PTQ_I8_BACKEND", "hip"), ("AITER_PTQ_I8_BACKEND", "triton"),
                        ("AITER_PTQ_I8_HIP_MAX_ELEMS", "70000000"), ("WHICH_TO_TEST", "1")):
         monkeypatch.setenv(key, value)
-        assert not provider()._ep_prefill_supported(x, weights, ids)
+        assert not check(x, weights, ids)
+        assert not check(x, weights, ids, expert_parallel=False)
         monkeypatch.delenv(key)
 
 
-def test_ep_prefill_requires_contiguous_inputs(monkeypatch):
+def test_prefill_requires_contiguous_inputs(monkeypatch):
     for key in ("AITER_PTQ_I8_BACKEND", "AITER_PTQ_I8_HIP_MAX_ELEMS", "WHICH_TO_TEST"):
         monkeypatch.delenv(key, raising=False)
     rows = 4096
@@ -391,10 +395,24 @@ def test_ep_prefill_requires_contiguous_inputs(monkeypatch):
     weights = torch.empty(rows, 16, device="meta")
     ids = torch.empty((16, rows), dtype=torch.int32).t()
     assert not ids.is_contiguous()
-    check = provider()._ep_prefill_supported
+    check = provider()._prefill_supported
     assert not check(x, weights, ids)
     ids = ids.contiguous()
     assert check(x, weights, ids)
     assert not check(x.t().contiguous().t(), weights, ids)
     assert not check(x, weights.t().contiguous().t(), ids)
     assert not check(x, weights, ids.long())
+
+
+@pytest.mark.parametrize("ep, tp_size, experts, width, passes", [
+    (False, 4, 512, 384, True), (False, 8, 512, 192, False),
+    (False, 4, 128, 384, False), (False, 4, 512, 768, False),
+    (True, 1, 128, 1536, True), (True, 1, 512, 384, False),
+])
+def test_prefill_geometry(ep, tp_size, experts, width, passes):
+    moe = SimpleNamespace(tp_size=tp_size, experts_per_token=16)
+    method = SimpleNamespace(moe=moe, hidden=1536, intermediate=width,
+                             _expert_parallel=ep, _partitions=4 if ep else 1)
+    assert provider()._prefill_geometry(method, experts) is passes
+    moe.experts_per_token = 8
+    assert not provider()._prefill_geometry(method, experts)

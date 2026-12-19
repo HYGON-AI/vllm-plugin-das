@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Large EP4 prefill with AITER W4A8 GEMMs and shared token routing."""
+"""TP4 decode and TP4/EP4 prefill with AITER W4A8 GEMMs and shared token routing."""
 from importlib import import_module
 from inspect import signature
 from functools import partial
@@ -50,13 +50,19 @@ _GEMM_ARGS = dict(
 
 
 @triton.jit
-def _local_act_quant(X, Ids, Out, Scale, FIRST: tl.constexpr, LIMIT: tl.constexpr):
+def _local_act_quant(X, Ids, Out, Scale, FIRST: tl.constexpr, LIMIT: tl.constexpr,
+                     HIP_SCALE: tl.constexpr):
     row = tl.program_id(0)
-    expert = tl.load(Ids + row)
+    # TP4 owns a slice of every expert. Eliminate the ID load and branch.
+    if FIRST is None:
+        remote = False
+    else:
+        expert = tl.load(Ids + row)
+        remote = (expert < FIRST) | (expert >= FIRST + 128)
     cols = tl.arange(0, 512)
     valid = cols < 384
     dst = Out + row * 384 + cols
-    if (expert < FIRST) | (expert >= FIRST + 128):
+    if remote:
         # Do not expose old Graph payloads or read invalid, non-local FFN rows.
         y = tl.full((512,), 0., tl.float32)
     else:
@@ -70,7 +76,12 @@ def _local_act_quant(X, Ids, Out, Scale, FIRST: tl.constexpr, LIMIT: tl.constexp
         y = y.to(tl.bfloat16).to(tl.float32)
     peak = tl.maximum(tl.max(tl.abs(y), axis=0), 1.0e-10)
     tl.store(dst, libdevice.nearbyint(y * (127.0 / peak)).to(tl.int8), mask=valid)
-    tl.store(Scale + row, peak / 127.0)
+    # HIP multiplies by an already rounded reciprocal. The Triton fallback
+    # divides instead. Matching the two rounding paths matters for the down GEMM.
+    if HIP_SCALE:
+        tl.store(Scale + row, peak * (1.0 / 127.0))
+    else:
+        tl.store(Scale + row, peak / 127.0)
 
 
 def _gemm(moe, a, b, out, a_scale, b_scale, weights, ids, routing, config, down):
@@ -85,6 +96,9 @@ def _run(moe, method, layer, x, weights, ids):
     tokens = x.shape[0]
     method._config_for_tokens(tokens)
     w1, w2 = method._native_weights
+    ep = method._expert_parallel
+    if not ep:
+        w1, w2 = (w1,), (w2,)
 
     def config(down):
         return moe.try_get_optimal_moe_config_marlin(
@@ -95,8 +109,10 @@ def _run(moe, method, layer, x, weights, ids):
     up, down = config(False), config(True)
     if up["BLOCK_SIZE_M"] != down["BLOCK_SIZE_M"]:
         return None
-    routing = moe.moe_align_block_size(ids, up["BLOCK_SIZE_M"], 512, layer.expert_map)
-    local = (layer.expert_map >= 0).to(torch.int32)
+    mapping = layer.expert_map if ep else None
+    routing = moe.moe_align_block_size(ids, up["BLOCK_SIZE_M"], 512, mapping)
+    local = (mapping >= 0).to(torch.int32) if ep else None
+    first = method.moe.ep_rank * 128 if ep else None
     q, scale = moe.per_token_quant_int8(x)
     # The down projection can reuse the gate buffer after the activation.
     scratch = x.new_empty((tokens, 16, 1536))
@@ -104,15 +120,18 @@ def _run(moe, method, layer, x, weights, ids):
     mid = torch.empty((tokens * 16, 384), dtype=torch.int8, device=x.device)
     ms = torch.empty((tokens * 16, 1), dtype=torch.float32, device=x.device)
     part = torch.empty_like(x)
-    scales = layer.w13_weight_scale.view(4, 128, -1, 1)
+    scales = layer.w13_weight_scale.view(method._partitions, method._experts, -1, 1)
     acc = None
-    for i in range(4):
+    for i in range(method._partitions):
         _gemm(moe, q, w1[i], gate, scale, scales[i], weights, ids, routing, up, False)
         _local_act_quant[(tokens * 16,)](
-            gate, ids, mid, ms, method.moe.ep_rank * 128, method._limit, num_warps=2,
+            gate, ids, mid, ms, first, method._limit,
+            HIP_SCALE=mid.numel() < 25_000_000, num_warps=2,
         )
         _gemm(moe, mid, w2[i], scratch, ms, layer.w2_weight_scale, weights, ids, routing, down, True)
         moe.triton_moe_sum(scratch, part, 1., topk_ids=ids, num_experts=512, expert_mask=local)
+        if not ep:
+            return part
         if acc is None:
             acc = part.float()
         else:

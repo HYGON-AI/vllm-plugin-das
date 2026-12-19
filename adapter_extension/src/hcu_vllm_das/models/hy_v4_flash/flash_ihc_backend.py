@@ -4,11 +4,12 @@
 import torch
 
 from vllm import envs
-from vllm.models.hy_v4.amd.triton_ihc import triton_ihc_post, triton_ihc_pre
+from vllm.models.hy_v4.amd.triton_ihc import triton_ihc_post
 from vllm.models.hy_v4.nvidia import hc
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from ...hy4_constructor import bind_constructor
+from .ihc_rows import select_pre
 from .runtime import is_hcu_platform
 
 
@@ -17,7 +18,7 @@ def _pre(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
          norm_eps: float) -> tuple[torch.Tensor, torch.Tensor]:
     if x.shape[0] == 0:
         return _pre_fake(x, weight, scale, base, magnitude, hc_eps, norm_eps)
-    return triton_ihc_pre(x, weight, scale, base, magnitude, hc_eps, norm_eps)
+    return select_pre(x)(x, weight, scale, base, magnitude, hc_eps, norm_eps)
 
 
 def _pre_fake(x, weight, scale, base, magnitude, hc_eps, norm_eps):

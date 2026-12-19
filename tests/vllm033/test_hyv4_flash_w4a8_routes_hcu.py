@@ -52,8 +52,10 @@ def test_hy4_graph_all_top16_padding_masks(dtype):
                 torch.testing.assert_close(result, expected, rtol=0, atol=0, equal_nan=True)
 
 
-@pytest.mark.parametrize("rank", [0, 3])
-@pytest.mark.parametrize("rows", [4096, 8192])
+@pytest.mark.parametrize("rank,rows", [
+    (None, 96), (None, 240), (None, 4069), (None, 4070),
+    (None, 4096), (None, 8192), (0, 4096), (0, 8192), (3, 4096), (3, 8192),
+])
 def test_ep_prefill_local_activation_replay(rank, rows, monkeypatch):
     from aiter.fused_moe_c import per_token_quant_int8
     from aiter.ops.triton.moe_activation import _apply_activation
@@ -66,10 +68,13 @@ def test_ep_prefill_local_activation_replay(rank, rows, monkeypatch):
     ids = torch.empty(n, dtype=torch.int32, device="cuda")
     y = torch.empty((n, 384), dtype=torch.int8, device="cuda")
     scales = torch.empty((n, 1), dtype=torch.float32, device="cuda")
-    first = rank * 128
+    first = 0 if rank is None else rank * 128
 
     def launch():
-        _local_act_quant[(n,)](x, ids, y, scales, first, 10., num_warps=2)
+        _local_act_quant[(n,)](
+            x, ids, y, scales, None if rank is None else first, 10.,
+            HIP_SCALE=y.numel() < 25_000_000, num_warps=2,
+        )
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -82,11 +87,14 @@ def test_ep_prefill_local_activation_replay(rank, rows, monkeypatch):
             launch()
         for offset in (first, (first + 128) % 512, None):
             x.normal_(0, 7)
+            x[0].zero_()
             if offset is None:
                 ids.random_(0, 512)
             else:
                 ids.fill_(offset)
             remote = ((ids < first) | (ids >= first + 128)).view(-1, 1)
+            if rank is None:
+                remote.zero_()
             x.masked_fill_(remote, float("nan"))
             graph.replay()
             ref = torch.empty((n, 384), device="cuda", dtype=torch.bfloat16)

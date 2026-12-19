@@ -135,6 +135,24 @@ the quantizer is overridden, expect the original per-tile AITER calls.
 Compare with the same TP4+EP4 profile and identical graph capture sizes.
 [Server and validation](https://github.com/HYGON-AI/vllm-plugin-das/pull/716)
 
+### Checking TP4 activation quantization and iHC on gfx936/80CU
+
+For TP4 without EP, keep all 512 experts on each worker with a local width
+of 384. The fused path accepts 96 through 8192 contiguous token rows with
+the default AITER quantizer, top-16 routing and a SwiGLU limit of 10.
+Expect one `_local_act_quant` launch per routed layer. For 16 requests
+and DFly5, check the actual 96-row FULL replay. Capture and replay with
+different inputs and compare both INT8 values and FP32 scales. Include
+4069 and 4070 rows to exercise the HIP and Triton rounding rules on either
+side of the 25 million element switch. Repeat with overridden quantization
+settings to check the fallback.
+
+For iHC with four channels of width 3072, look for `_pre_rows` on
+96 through 8192 rows. Check the FP32 partial sums and the BF16 output
+against Core. Keep the original single-row kernel for smaller batches.
+Compare TP4 to TP4 on the same cards. Record draft acceptance separately
+for the random benchmark and HumanEval.
+
 ### Measuring 8K input and 1K output on gfx936 TP4
 
 Keep the same four devices, memory budgets and graph buckets across builds.

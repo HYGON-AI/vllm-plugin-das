@@ -139,10 +139,19 @@ def _split_gate_up(tensor, parts):
             .view(parts, experts, rows // parts, tail))
 
 
-def _ep_prefill_supported(values, weights, ids):
-    # Short inputs use a different scale rounding path in the HIP quantizer.
+def _prefill_geometry(method, experts):
+    if method.hidden != 1536 or method.moe.experts_per_token != 16:
+        return False
+    if method._expert_parallel:
+        return experts == 128 and method._partitions == 4 and method.intermediate == 1536
+    return experts == 512 and method.moe.tp_size == 4 and method.intermediate == 384
+
+
+def _prefill_supported(values, weights, ids, *, expert_parallel=True):
+    # Retain EP decode tiling. Very short TP decodes show no consistent gain.
+    minimum = 4096 if expert_parallel else 96
     return (
-        4096 <= values.shape[0] <= 8192
+        minimum <= values.shape[0] <= 8192
         and ids.dtype == torch.int32
         and values.is_contiguous() and weights.is_contiguous() and ids.is_contiguous()
         and not os.getenv('WHICH_TO_TEST')
@@ -306,17 +315,17 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         self._native_weights = None if raw_offload else (w1, w2)
         self._batched_tiles = None
         self._prefill = None
+        if (not raw_offload and self._use_packed_routes and limit == 10.0
+                and w1.is_cuda and w1.dtype == w2.dtype == torch.int8
+                and _prefill_geometry(self, experts)):
+            props = torch.cuda.get_device_properties(w1.device)
+            if (props.gcnArchName.split(':')[0], props.multi_processor_count) == ('gfx936', 80):
+                from .ep_prefill import resolve_prefill
+
+                self._prefill = resolve_prefill()
         if (self._expert_parallel and self._use_packed_routes
                 and self.intermediate == self.hidden == 1536):
             device = w1.device
-            if (limit == 10.0 and self._partitions == 4 and experts == 128
-                    and self.moe.experts_per_token == 16 and w1.is_cuda
-                    and w1.dtype == w2.dtype == torch.int8):
-                props = torch.cuda.get_device_properties(device)
-                if (props.gcnArchName.split(':')[0], props.multi_processor_count) == ('gfx936', 80):
-                    from .ep_prefill import resolve_prefill
-
-                    self._prefill = resolve_prefill()
             local = torch.arange(528, dtype=torch.int32, device=device)
             local[512:] = -1
             offsets = torch.arange(4, dtype=torch.int32, device=device) * 128
@@ -426,6 +435,12 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                           w2_scale=layer.w2_weight_scale)
         else:
             native_weights = self._native_weights
+        if self._prefill is not None and _prefill_supported(
+            values, weights, ids, expert_parallel=self._expert_parallel,
+        ):
+            result = self._prefill(self, layer, values, weights, ids)
+            if result is not None:
+                return torch.where(active, result, 0)
         if raw_offload:
             result = self._api.execute(
                 values, *native_weights, weights, ids,
@@ -435,10 +450,6 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         elif self._batched_tiles is not None and x.shape[0] in (6, 12, 24, 48, 96, 192):
             result = self._run_batched_tiles(values, weights, ids)
         elif self._expert_parallel:
-            if self._prefill is not None and _ep_prefill_supported(values, weights, ids):
-                result = self._prefill(self, layer, values, weights, ids)
-                if result is not None:
-                    return torch.where(active, result, 0)
             config = self._config_for_tokens(x.shape[0])
             scales = layer.w13_weight_scale.view(self._partitions, self._experts, -1, 1)
             # Sum local tiles in FP32. Core still owns the one cross-rank
