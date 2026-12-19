@@ -64,7 +64,7 @@ the decision, and the executor startup log reports the startup options.
 |---|---|
 | `shared_expert_schedule` | `auto` selects dispatch/combine overlap on gfx938/64 CU for the stock shared MLP at 64, 80, 96, 128 or 144 local rows. Other inputs use the stock lifecycle. Use `stock` to compare, or `dual_window` / `combine` / `aux` for a controlled replay. |
 | `hipc_verify_tuned` | `true` with the existing gfx938/64 CU, M128, geometry and provider-config guards. |
-| `shared_w8a8_fused` | `false`. Candidate shared-expert projection path. VERIFY GEMM row-major writeback is an independent replay argument. |
+| `shared_w8a8_fused` | `false`. On gfx938 with 128 local VERIFY rows, both shared projections use INT8 BLAS and rescale INT32 accumulators by token then channel in FP32 before BF16 rounding. Gate/Up rescaling runs in SwiGLU. Other shapes retain standard projection dispatch. |
 | `lightop_moe_tuned` | `false`. Candidate masked activation grid. |
 
 Decode supports frozen expert placement. The IPC loader rejects
