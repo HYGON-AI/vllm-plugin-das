@@ -20,6 +20,7 @@ def dispatch_defaults(monkeypatch):
     monkeypatch.setattr(binding, "vllm_envs", NS(VLLM_BATCH_INVARIANT=False))
     monkeypatch.delenv("VLLM_HCU_GDN_DECODE_BACKEND", raising=False)
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_QUANTIZATION_GEMM", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_LIGHTOP_PER_TOKEN_QUANT_FP8", raising=False)
 
 
 def config():
@@ -286,6 +287,46 @@ def test_fp8_binding_switches(monkeypatch, runner, value, quant_enabled):
     if gemm_enabled:
         op_enabled.assert_called_once_with("quant_fp8")
     assert "_apply_head" in vars(runner.model.logits_processor)
+    assert all("_forward_core" in vars(gdn) for gdn in gdn_methods(runner))
+
+
+@pytest.mark.parametrize("lightop", [False, True])
+@pytest.mark.parametrize("rows", [4, 5, 64, 256])
+def test_lightop_keeps_per_token_and_gate_quantization(
+    monkeypatch, runner, lightop, rows
+):
+    from vllm_hcu.model_executor.layers.shaobo_qwen35 import quant
+
+    monkeypatch.setenv("VLLM_HCU_USE_LIGHTOP_PER_TOKEN_QUANT_FP8", str(int(lightop)))
+    pair, gate = Mock(), Mock(side_effect=lambda x, qkv, fuse: (x, x))
+    monkeypatch.setattr(quant, "quant_pair", pair)
+    monkeypatch.setattr(quant, "gate", gate)
+
+    # Model the stock attention output projection using the same quantizer.
+    layer = runner.model.model.layers[3]
+    attn = layer.self_attn
+    quantizer = attn.o_proj.scheme.fp8_linear.quant_fp8
+    stock = quantizer.forward
+    attn.forward = lambda positions, x: quantizer.forward(x)
+    attn.qkv_proj.forward = lambda x: (x, None)
+    attn._project_qkv_gate = lambda x, positions: (x, x, x, x)
+    attn.attn = lambda q, k, v: v
+    down = layer.mlp.down_proj.scheme.fp8_linear
+    mm = down.apply_scaled_mm
+    binding.bind_runner(runner)
+
+    x = torch.empty(rows, 6144, dtype=torch.bfloat16)
+    quantizer.forward(x)
+    attn(None, x)
+    if lightop or rows == 5:
+        assert stock.call_count == 2
+        pair.assert_not_called()
+        gate.assert_not_called()
+    else:
+        stock.assert_not_called()
+        pair.assert_called_once_with(x)
+        gate.assert_called_once_with(x, x, True)
+    assert down.apply_scaled_mm is not mm
     assert all("_forward_core" in vars(gdn) for gdn in gdn_methods(runner))
 
 

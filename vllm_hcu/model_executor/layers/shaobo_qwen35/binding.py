@@ -268,9 +268,13 @@ def bind_runner(runner):
     from .gdn import packed_forward, q4_impl
 
     bind_gemm = envs.custom_quantization_gemm_enabled()
-    # The fused gate quantizes directly, bypassing QuantFP8.forward.
+    # The fused gate also bypasses the worker's LightOp quantization dispatch.
     compilation = runner.vllm_config.compilation_config
-    bind_quant = bind_gemm and compilation.is_custom_op_enabled("quant_fp8")
+    bind_quant = (
+        bind_gemm
+        and compilation.is_custom_op_enabled("quant_fp8")
+        and not envs.VLLM_HCU_USE_LIGHTOP_PER_TOKEN_QUANT_FP8
+    )
     if bind_gemm:
         from .gemm import scaled_mm_impl
 
