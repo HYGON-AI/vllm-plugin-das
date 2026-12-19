@@ -273,6 +273,8 @@ class _Harness:
                 harness.events.append(("latent_partial", output.detach().clone()))
                 if self.shared is not None:  # Core no-latent's fused shared path.
                     output = output + self.shared(hidden_states)
+                if not args["reduce_results"]:
+                    return output
                 return harness.reduce(output, "routed")
 
         def factory(**kwargs):
@@ -282,7 +284,7 @@ class _Harness:
             self.factory_calls.append(kwargs)
             if self.factory_error:
                 raise NotImplementedError("test native factory rejection")
-            assert bound.arguments["reduce_results"] is True
+            assert bound.arguments["reduce_results"] is not getattr(self, "late", False)
             return CPUExperts(bound.arguments)
 
         inject("transformers", PreTrainedConfig=object)
@@ -300,6 +302,7 @@ class _Harness:
             "vllm.distributed",
             get_ep_group=lambda: ep,
             get_tensor_model_parallel_world_size=lambda: tp,
+            tensor_model_parallel_all_reduce=lambda x: harness.reduce(x, "combined"),
         )
         inject(
             "vllm.logger",
@@ -531,6 +534,148 @@ def test_real_cpu_gloo_composition_and_collective_counts(tp, tmp_path):
     )
 
 
+def _admission_harness(h, mpctx, vote):
+    class PlainLinear:
+        pass
+
+    class AiterConfig:
+        pass
+
+    package = "hcu_vllm_das.models.hy_v4_flash."
+    mpctx.setitem(sys.modules, package + "tp_policy",
+                  SimpleNamespace(agree_tp4_fast_path=vote))
+    mpctx.setitem(sys.modules, package + "aiter_w4a8_moe",
+                  SimpleNamespace(HYV4FlashAiterW4A8Config=AiterConfig))
+    mpctx.setattr(sys.modules["vllm.model_executor.layers.linear"],
+                  "UnquantizedLinearMethod", PlainLinear, raising=False)
+    current = SimpleNamespace(
+        additional_config={"hyv4_flash_late_moe_reduce": True, "untouched": 1},
+        compilation_config=SimpleNamespace(cache_dir=""),
+        parallel_config=h.parallel,
+    )
+    mpctx.setattr(h.active, "get_current_vllm_config", lambda: current)
+    proj = SimpleNamespace(quant_method=PlainLinear(), bias=None,
+                           weight=torch.empty(1, dtype=torch.bfloat16))
+    layer = SimpleNamespace(tp_size=4, routed_expert_up_proj=proj)
+    cfg = _config(hidden_size=3072, routed_expert_hidden_size=1536)
+    return current, layer, cfg, AiterConfig()
+
+
+@pytest.mark.parametrize("case", [
+    "enabled", "disabled", "fixed_cache", "bias", "dtype", "quantized", "other_backend",
+])
+def test_late_reduce_admission(monkeypatch, case):
+    h = _Harness(monkeypatch, tp=4, rank=0)
+    votes = []
+
+    def vote(tp, eligible):
+        votes.append((tp, eligible))
+        return eligible
+
+    current, layer, cfg, quant = _admission_harness(h, monkeypatch, vote)
+    proj = layer.routed_expert_up_proj
+    if case == "disabled":
+        current.additional_config.pop("hyv4_flash_late_moe_reduce")
+    elif case == "fixed_cache":
+        current.compilation_config.cache_dir = "/fixed"
+    elif case == "bias":
+        proj.bias = torch.zeros(1)
+    elif case == "dtype":
+        proj.weight = proj.weight.float()
+    elif case == "quantized":
+        proj.quant_method = object()
+    elif case == "other_backend":
+        quant = None
+    expected = case == "enabled"
+    assert h.active._late_reduce_policy(layer, cfg, quant, "mlp") is expected
+    assert votes == [(4, expected)]
+    assert current.additional_config["_hcu_hyv4_late_reduce_v1_mlp"] is expected
+    assert current.additional_config["untouched"] == 1
+
+
+@pytest.mark.parametrize("case", [
+    "enabled", "disabled", "fixed_cache", "other_backend", "invariant", "group_veto",
+])
+def test_fused_router_admission(monkeypatch, case):
+    h = _Harness(monkeypatch, tp=4)
+    votes = []
+
+    def vote(tp, eligible):
+        votes.append((tp, eligible))
+        return eligible and case != "group_veto"
+
+    class Grouped:
+        pass
+
+    current, layer, cfg, quant = _admission_harness(h, monkeypatch, vote)
+    cfg.num_experts, cfg.num_experts_per_tok = 512, 16
+    original = Grouped()
+    layer.experts = SimpleNamespace(router=original)
+    sentinel = object()
+    if case != "disabled":
+        current.additional_config["hyv4_flash_fused_router"] = True
+    if case == "fixed_cache":
+        current.compilation_config.cache_dir = "/fixed"
+    if case == "other_backend":
+        quant = None
+    monkeypatch.setattr(sys.modules["vllm"], "envs", SimpleNamespace(
+        VLLM_BATCH_INVARIANT=case == "invariant"), raising=False)
+    monkeypatch.setattr(torch.ops._moe_C, "topk_sigmoid", object(), raising=False)
+    monkeypatch.setitem(sys.modules,
+        "vllm.model_executor.layers.fused_moe.router.grouped_topk_router",
+        SimpleNamespace(GroupedTopKRouter=Grouped))
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.models.hy_v4_flash.router",
+        SimpleNamespace(HYV4FlashFusedRouter=SimpleNamespace(from_router=lambda r: sentinel)))
+    h.active._maybe_fuse_router(layer, cfg, quant, "mlp")
+    assert votes == [(4, case in ("enabled", "group_veto"))]
+    assert layer.experts.router is (sentinel if case == "enabled" else original)
+    assert current.additional_config["_hcu_hyv4_fused_router_v1_mlp"] is (case == "enabled")
+
+
+def _late_worker(rank, tp, rendezvous):
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank,
+                            world_size=tp, timeout=timedelta(seconds=60))
+    try:
+        with pytest.MonkeyPatch.context() as mpctx:
+            h = _Harness(mpctx, tp, rank)
+            def vote(size, eligible):
+                assert size == tp
+                result = torch.tensor(int(eligible))
+                dist.all_reduce(result, op=dist.ReduceOp.MIN)
+                return bool(result.item())
+
+            current, layer, cfg, quant = _admission_harness(h, mpctx, vote)
+            for unanimous in (True, False):
+                current.additional_config["hyv4_flash_late_moe_reduce"] = (
+                    unanimous or rank != 3
+                )
+                assert h.active._late_reduce_policy(layer, cfg, quant, "mlp") is unanimous
+                key = "_hcu_hyv4_late_reduce_v1_mlp"
+                assert current.additional_config[key] is unanimous
+            h.late = True
+            # Exercise the composition separately from gfx936 admission.
+            mpctx.setattr(h.active, "_late_reduce_policy", lambda *args: True)
+            x = _weight("input", (6, 7))
+            for norm in (False, True):
+                h.events.clear()
+                cfg = _config(routed_expert_hidden_size=5, num_shared_experts=1,
+                              sandwich_norm=norm)
+                layer = h.active.HYV4FlashMoE(cfg, None, "model.layers.0.mlp")
+                layer.expert_bias.data.copy_(torch.tensor([0.1, -0.15, 0.05, 0.0]))
+                expected, _ = _reference(cfg, x, False)
+                torch.testing.assert_close(layer(x), expected, atol=3e-5, rtol=3e-5)
+                assert [k for k, _ in h.events if k.startswith("all_reduce:")] == [
+                    "all_reduce:combined"
+                ]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_late_reduction_composition(tmp_path):
+    mp.spawn(_late_worker, args=(4, (tmp_path / "gloo").as_uri()), nprocs=4, join=True)
+
+
 def test_core_identity_loader_metadata_factory_and_gate_contract(monkeypatch):
     h = _Harness(monkeypatch, tp=2, rank=1)
     model = h.active.HYV4FlashMoE(_config(), None, "layers.3.mlp")
@@ -640,7 +785,13 @@ def test_production_imports_only_core_and_no_registration():
     assert all(
         module.startswith(("vllm.", "torch", "transformers",
                            "hcu_vllm_das.models.hy_v4_flash.quantization",
-                           "hcu_vllm_das.models.hy_v4_flash.router")) for module in imports
+                           "hcu_vllm_das.models.hy_v4_flash.router"))
+        or module in (
+            "vllm",
+            "hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe",
+            "hcu_vllm_das.models.hy_v4_flash.tp_policy",
+        )
+        for module in imports
     )
     text = ACTIVE.read_text(encoding="utf-8")
     for forbidden in (

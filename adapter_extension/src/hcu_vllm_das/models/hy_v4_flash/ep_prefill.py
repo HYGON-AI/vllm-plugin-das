@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Large EP4 prefill with AITER W4A8 GEMMs and shared token routing."""
+from importlib import import_module
+from inspect import signature
+from functools import partial
+
+import torch
+import triton
+import triton.language as tl
+from triton.language.extra import libdevice
+
+
+def resolve_prefill():
+    from hcu_adapter._base import Missing
+
+    try:
+        moe = import_module("aiter.fused_moe_c")
+    except ImportError:
+        return None
+    for name in (
+        "try_get_optimal_moe_config_marlin", "invoke_fused_moe_kernel_marlin",
+        "moe_align_block_size", "triton_moe_sum", "per_token_quant_int8",
+        "_validate_prequant_marlin_activation",
+    ):
+        op = getattr(moe, name, None)
+        if isinstance(op, Missing) or not callable(op):
+            return None
+    try:
+        signature(moe.invoke_fused_moe_kernel_marlin).bind(
+            *([None] * 15), **_GEMM_ARGS, is_bottom=False, selected_m_key=None,
+        )
+        signature(moe.try_get_optimal_moe_config_marlin).bind(
+            *([None] * 5), is_bottom=False, use_moe_wna16_cuda=True, indtype=None,
+        )
+        signature(moe.moe_align_block_size).bind(None, None, None, None)
+        signature(moe.per_token_quant_int8).bind(None)
+        signature(moe.triton_moe_sum).bind(
+            None, None, None, topk_ids=None, num_experts=512, expert_mask=None,
+        )
+    except (TypeError, ValueError):
+        return None
+    return partial(_run, moe)
+
+
+_GEMM_ARGS = dict(
+    compute_type=tl.bfloat16, use_fp8_w8a8=False, use_int8_w8a8=False,
+    use_int8_w4a8=True, use_fp4_w4a8=False, use_int8_w8a16=False,
+    use_int4_w4a16=False, use_fp4_w4a16=False, use_int4_w4a16_base=False, use_w16a16=False,
+)
+
+
+@triton.jit
+def _local_act_quant(X, Ids, Out, Scale, FIRST: tl.constexpr, LIMIT: tl.constexpr):
+    row = tl.program_id(0)
+    expert = tl.load(Ids + row)
+    cols = tl.arange(0, 512)
+    valid = cols < 384
+    dst = Out + row * 384 + cols
+    if (expert < FIRST) | (expert >= FIRST + 128):
+        # Do not expose old Graph payloads or read invalid, non-local FFN rows.
+        y = tl.full((512,), 0., tl.float32)
+    else:
+        src = X + row * 768 + cols
+        gate = tl.load(src, mask=valid, other=0.0).to(tl.float32)
+        up = tl.load(src + 384, mask=valid, other=0.0).to(tl.float32)
+        gate = tl.minimum(gate, LIMIT)
+        up = tl.minimum(tl.maximum(up, -LIMIT), LIMIT)
+        y = (gate * (1.0 / (1.0 + tl.exp(-gate)))) * up
+        # The existing clamped activation writes BF16 before the INT8 kernel.
+        y = y.to(tl.bfloat16).to(tl.float32)
+    peak = tl.maximum(tl.max(tl.abs(y), axis=0), 1.0e-10)
+    tl.store(dst, libdevice.nearbyint(y * (127.0 / peak)).to(tl.int8), mask=valid)
+    tl.store(Scale + row, peak / 127.0)
+
+
+def _gemm(moe, a, b, out, a_scale, b_scale, weights, ids, routing, config, down):
+    moe.invoke_fused_moe_kernel_marlin(
+        a, b, out, a_scale, b_scale, None, weights, ids, *routing, down, 16,
+        int(config["MODE"]), config, **_GEMM_ARGS, is_bottom=down,
+        selected_m_key=config.get("selected_m_key"),
+    )
+
+
+def _run(moe, method, layer, x, weights, ids):
+    tokens = x.shape[0]
+    method._config_for_tokens(tokens)
+    w1, w2 = method._native_weights
+
+    def config(down):
+        return moe.try_get_optimal_moe_config_marlin(
+            w1[0].shape, w2[0].shape, 16, "int8_w4a8", tokens, is_bottom=down,
+            use_moe_wna16_cuda=True, indtype=str(torch.bfloat16),
+        )
+
+    up, down = config(False), config(True)
+    if up["BLOCK_SIZE_M"] != down["BLOCK_SIZE_M"]:
+        return None
+    routing = moe.moe_align_block_size(ids, up["BLOCK_SIZE_M"], 512, layer.expert_map)
+    local = (layer.expert_map >= 0).to(torch.int32)
+    q, scale = moe.per_token_quant_int8(x)
+    # The down projection can reuse the gate buffer after the activation.
+    scratch = x.new_empty((tokens, 16, 1536))
+    gate = scratch.view(-1)[:tokens * 16 * 768].view(tokens, 16, 768)
+    mid = torch.empty((tokens * 16, 384), dtype=torch.int8, device=x.device)
+    ms = torch.empty((tokens * 16, 1), dtype=torch.float32, device=x.device)
+    part = torch.empty_like(x)
+    scales = layer.w13_weight_scale.view(4, 128, -1, 1)
+    acc = None
+    for i in range(4):
+        _gemm(moe, q, w1[i], gate, scale, scales[i], weights, ids, routing, up, False)
+        _local_act_quant[(tokens * 16,)](
+            gate, ids, mid, ms, method.moe.ep_rank * 128, method._limit, num_warps=2,
+        )
+        _gemm(moe, mid, w2[i], scratch, ms, layer.w2_weight_scale, weights, ids, routing, down, True)
+        moe.triton_moe_sum(scratch, part, 1., topk_ids=ids, num_experts=512, expert_mask=local)
+        if acc is None:
+            acc = part.float()
+        else:
+            acc.add_(part)
+    return acc.to(x.dtype)

@@ -50,3 +50,49 @@ def test_hy4_graph_all_top16_padding_masks(dtype):
             expected = method._prepare_routes_reference(x, weights, ids, 512)
             for result in (actual, method._prepare_routes(x, weights, ids, 512)):
                 torch.testing.assert_close(result, expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("rows", [4096, 8192])
+def test_ep_prefill_local_activation_replay(rank, rows, monkeypatch):
+    from aiter.fused_moe_c import per_token_quant_int8
+    from aiter.ops.triton.moe_activation import _apply_activation
+    from hcu_vllm_das.models.hy_v4_flash.ep_prefill import _local_act_quant
+
+    for k in ("AITER_PTQ_I8_BACKEND", "AITER_PTQ_I8_HIP_MAX_ELEMS"):
+        monkeypatch.delenv(k, raising=False)
+    n = rows * 16
+    x = torch.empty((n, 768), dtype=torch.bfloat16, device="cuda")
+    ids = torch.empty(n, dtype=torch.int32, device="cuda")
+    y = torch.empty((n, 384), dtype=torch.int8, device="cuda")
+    scales = torch.empty((n, 1), dtype=torch.float32, device="cuda")
+    first = rank * 128
+
+    def launch():
+        _local_act_quant[(n,)](x, ids, y, scales, first, 10., num_warps=2)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        x.zero_()
+        ids.fill_(first)
+        launch()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            launch()
+        for offset in (first, (first + 128) % 512, None):
+            x.normal_(0, 7)
+            if offset is None:
+                ids.random_(0, 512)
+            else:
+                ids.fill_(offset)
+            remote = ((ids < first) | (ids >= first + 128)).view(-1, 1)
+            x.masked_fill_(remote, float("nan"))
+            graph.replay()
+            ref = torch.empty((n, 384), device="cuda", dtype=torch.bfloat16)
+            _apply_activation(activation="silu", is_gated=True, activated_out=ref,
+                              ffn1_out_2d=x, gemm1_alpha=None, gemm1_limit=10.)
+            ref.masked_fill_(remote, 0)
+            q, scale = per_token_quant_int8(ref)
+            assert torch.equal(y, q)
+            assert torch.equal(scales, scale)
