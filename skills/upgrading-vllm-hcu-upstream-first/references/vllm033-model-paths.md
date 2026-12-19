@@ -98,6 +98,34 @@ reported 65,536 input tokens, 256 output tokens, 161/164 HumanEval at concurrenc
 64 after correcting reasoning-parser publication, and lower throughput than
 the device-only control under its memory budget. [Qualification results](https://github.com/HYGON-AI/vllm-plugin-das/pull/549#validation-on-02-gfx936-tp4)
 
+### Measuring 8K input and 1K output on gfx936 TP4
+
+Keep the same four devices, memory budgets and graph buckets across builds.
+For the text throughput profile, disable prefix caching, set the model length
+to 67584 and both token budgets to 8192. With 128 sequences and DFly5 the
+largest uniform verification bucket is 768 tokens. Verify FULL and PIECEWISE
+replays in the server metrics. Record actual running and waiting requests,
+preemptions and the peak overlap after first token at each concurrency.
+Warm each batch size before measuring. Check for new JIT work during the
+timed interval. Compare output tokens/s, TTFT, TPOT and queue time separately.
+
+Take deltas of the speculative counters across the same requests. Divide
+accepted draft tokens by proposed draft tokens for acceptance. Divide
+accepted draft tokens by verification rounds and add one for tokens per
+round before truncation. Compare per-position acceptance to the total
+number of rounds. Random prompts can yield repeated output that makes
+acceptance unusually high. Recheck with the same text dataset, compare the
+HumanEval task IDs at concurrency 64, and retain all 164 outcomes.
+
+For kernel attribution, use the [OpenDAS profiler](https://developer.sourcefind.cn/codes/OpenDAS/dcu-infer-pilot)
+on one rank. Check dispatch coverage before assigning gaps to the host.
+Separate routing from the W4A8 expert kernel. In particular, inspect both
+group selection and expert selection for a single group. Keep Core's bias,
+normalization, padding, index dtype, capture callbacks and routing type.
+Compare experts by ID as well as slot order, then check changed-input replay
+and full-model accuracy. For any change to TP collectives, require rank
+agreement and include the agreed result in the compilation cache identity.
+
 ## HY4 Flash W4A8, single-image DFly5
 
 Use the gfx936 TP4 device-resident profile with `--limit-mm-per-prompt
