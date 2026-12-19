@@ -241,6 +241,14 @@ class HcuGPUWorker(Worker):
         with scope:
             return self._compile_or_warm_up_model()
 
+    def determine_available_memory(self) -> int:
+        from vllm_hcu.v1.worker_framework_runtime import (
+            reserve_qwen_pa_decode_graph_memory,
+        )
+
+        available = super().determine_available_memory()
+        return reserve_qwen_pa_decode_graph_memory(self, available)
+
     def _compile_or_warm_up_model(self):
         if (
             self.use_v2_model_runner
@@ -292,6 +300,12 @@ class HcuGPUWorker(Worker):
 
             self.device = torch.device(f"cuda:{self.local_rank}")
             torch.accelerator.set_device_index(self.device)
+
+            from vllm_hcu.v1.worker_framework_runtime import (
+                configure_qwen_pa_decode_worker,
+            )
+
+            configure_qwen_pa_decode_worker(self)
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
