@@ -288,7 +288,7 @@ def test_same_tp_registration_survives_unsupported_state(mooncake, monkeypatch, 
     monkeypatch.setenv(env, "changed-after-registration")
     assert worker._glm53_kda_verify_dir == ("diagnostic-only" if verify else None)
     if not verify and supported:
-        worker._verify_glm53_kda_page("P", "d", name, 1, 1, 0, [(0, 0, 4)])
+        worker._verify_glm53_kda_page("P", "d", name, 1, 1, [(0, [(0, 0, 4)])])
     regions = worker._get_transfer_regions(
         worker.kv_caches_base_addr, worker.block_len_per_layer, worker.kv_block_len_per_layer,
         worker.registered_layer_names, worker.registered_layer_indices,
@@ -374,37 +374,59 @@ def test_tp4_planner_rejects_unsupported_groups_and_ranks(producer_tp_size, rank
 
 
 @pytest.mark.parametrize("producer_tp_size", [1, 2, 4])
-@pytest.mark.parametrize("blocks", [[], [[]], [[1]]])
-def test_consumer_digests_use_actual_producer_tp(mooncake, monkeypatch, producer_tp_size, blocks):
+@pytest.mark.parametrize("blocks", [[], [[]], [[0, 1]]])
+def test_consumer_digests_use_actual_producer_tp(mooncake, monkeypatch, tmp_path, producer_tp_size, blocks):
+    import hashlib
+    import json
+
     worker = object.__new__(mooncake.MooncakeConnectorWorker)
     worker.shutdown = lambda: None
     worker.finished_recving_reqs = set()
     worker._kv_load_error = None
     worker.glm53_kda_tp2_to_tp1 = True
     worker.glm53_kda_tp4_to_tp1 = True
-    worker._tp_size = {"engine": producer_tp_size}
+    worker.dp_rank = worker.tp_rank = 0
+    # A second bootstrap response arrived while the first pull was in flight.
+    worker._tp_size = {"engine": 4 if producer_tp_size == 1 else 1}
     remote = layout(64)
     worker.glm53_kda_layouts = {"layer": remote.metadata()}
     worker.registered_layer_names = ["layer"]
     worker.kv_block_len_per_layer = [remote.payload_bytes]
     worker._layer_group_indices = {"layer": 0}
-    calls = []
-    worker._verify_glm53_kda_page = lambda *arguments: calls.append(arguments)
-    worker._glm53_kda_verify_dir = "diagnostic-only"
+    page = torch.randint(256, (remote.payload_bytes,), dtype=torch.uint8)
+    worker._glm53_kda_verify_caches = {"layer": page.expand(2, -1)}
+    worker._glm53_kda_verify_dir = str(tmp_path)
+    reads = []
+    cpu = torch.Tensor.cpu
+
+    def read(tensor):
+        reads.append(tensor.numel())
+        return cpu(tensor)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", read)
     monkeypatch.delenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", raising=False)
-    pull = mooncake.PullReqMeta("d", "x", blocks, "engine", "bootstrap", pull_tasks_count=producer_tp_size)
+    pull = mooncake.PullReqMeta("d", "x", blocks, "engine", "bootstrap",
+                                pull_tasks_count=producer_tp_size, producer_tp_size=producer_tp_size)
     response = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["d"])
     for rank in range(producer_tp_size - 1):
         worker.process_pulling_result(response, {"d": pull})
-        assert not calls
+        assert not reads
     worker.process_pulling_result(response, {"d": pull})
     assert worker.finished_recving_reqs == {"d"}
     assert worker._kv_load_error is None
+    output = tmp_path / "D.dp0.tp0.jsonl"
     if producer_tp_size == 1 or not any(blocks):
-        assert not calls
+        assert not reads and not output.exists()
         return
-    assert [arguments[5] for arguments in calls] == list(range(producer_tp_size))
-    assert sum(segment[2] for arguments in calls for segment in arguments[6]) == remote.payload_bytes
+    assert reads == [remote.payload_bytes]
+    records = [json.loads(line) for line in output.read_text().splitlines()]
+    assert {record["producer_tp_rank"] for record in records} == set(range(producer_tp_size))
+    assert sum(record["length"] for record in records) == remote.payload_bytes
+    for record in records:
+        assert record["destination_block"] == 1
+        offset = record["destination_offset"]
+        segment = page[offset:offset + record["length"]].numpy().tobytes()
+        assert record["sha256"] == hashlib.sha256(segment).hexdigest()
 
 
 @pytest.mark.parametrize("producer_tp_size", [2, 4])
@@ -553,7 +575,7 @@ def test_indexer_encoding_checked_before_heterogeneous_write(
     socket.send.side_effect = send
     producer.sender_loop = SimpleNamespace(run_in_executor=submit)
     pull = mooncake.PullReqMeta("d", "x", [[1], [1]], "engine", "bootstrap",
-                                pull_tasks_count=producer_tp, prefill_tokens=128)
+                                pull_tasks_count=producer_tp, prefill_tokens=128, producer_tp_size=producer_tp)
     asyncio.run(consumer.receive_kv_from_single_worker("endpoint", {"d": pull}))
     assert len(replies) == 1
     if producer_layout == consumer_layout and producer_layout != "unknown":
@@ -571,22 +593,47 @@ def test_indexer_encoding_checked_before_heterogeneous_write(
 @pytest.mark.parametrize("producer_tp_size", [1, 2, 4])
 def test_pull_advertises_only_the_selected_producer_width(mooncake, monkeypatch, producer_tp_size):
     worker, socket = _pull_receiver(mooncake, monkeypatch, producer_tp_size)
+    worker.pp_size = 1
+    pcp = 2 if producer_tp_size == 4 else 4
+    worker._remote_pcp_info = {"engine": (pcp, False)}
+    worker._remote_agents = {"engine": {rank * pcp: {0: f"p{rank}"} for rank in range(producer_tp_size)}}
     if producer_tp_size == 1:
         worker.glm53_indexer_kcache_layout = "normal"
     response = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["d"])
     socket.recv.return_value = msgspec.msgpack.encode(response)
-    pull = mooncake.PullReqMeta("d", "x", [], "engine", "bootstrap", pull_tasks_count=1)
-    asyncio.run(worker.receive_kv_from_single_worker("endpoint", {"d": pull}))
-    meta = msgspec.msgpack.decode(socket.send.await_args.args[0], type=mooncake.MooncakeXferMetadata)
-    assert meta.glm53_kda_tp2_to_tp1 is (producer_tp_size == 2)
-    assert meta.glm53_kda_tp4_to_tp1 is (producer_tp_size == 4)
-    assert not meta.glm53_indexer_producer_tp and not meta.glm53_indexer_kcache_layout
+    pull = mooncake.PullReqMeta("d", "x", [], "engine", "bootstrap")
+
+    async def run():
+        worker.receive_kv("engine", {"d": pull})
+        worker._tp_size["engine"] = 4 if producer_tp_size == 1 else 1
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert worker.finished_recving_reqs == {"d"} and not worker._kv_load_error
+    assert socket.send.await_count == producer_tp_size
+    for call in socket.send.await_args_list:
+        meta = msgspec.msgpack.decode(call.args[0], type=mooncake.MooncakeXferMetadata)
+        assert meta.glm53_kda_tp2_to_tp1 is (producer_tp_size == 2)
+        assert meta.glm53_kda_tp4_to_tp1 is (producer_tp_size == 4)
+        assert not meta.glm53_indexer_producer_tp and not meta.glm53_indexer_kcache_layout
+
+
+@pytest.mark.parametrize("engine,width", [("engine", 0), ("engine", 4), ("other", 2)])
+def test_reject_missing_or_mixed_pull_topology(mooncake, monkeypatch, engine, width):
+    worker, socket = _pull_receiver(mooncake, monkeypatch, 2)
+    pulls = {
+        "a": mooncake.PullReqMeta("a", "x", [], engine, "bootstrap", producer_tp_size=width),
+        "b": mooncake.PullReqMeta("b", "y", [], "engine", "bootstrap", producer_tp_size=2),
+    }
+    asyncio.run(worker.receive_kv_from_single_worker("p0", pulls))
+    socket.send.assert_not_awaited()
+    assert "pull topology" in worker._kv_load_error and not worker.finished_recving_reqs
 
 
 @pytest.mark.parametrize("last_ids", [["a", "b"], ["b", "b"], ["unknown"], []])
 def test_peer_must_ack_each_request_once(mooncake, monkeypatch, last_ids):
     worker, socket = _pull_receiver(mooncake, monkeypatch, 2)
-    pulls = {key: mooncake.PullReqMeta(key, key, [], "engine", "bootstrap", pull_tasks_count=2)
+    pulls = {key: mooncake.PullReqMeta(key, key, [], "engine", "bootstrap", pull_tasks_count=2, producer_tp_size=2)
              for key in ("a", "b")}
     status = mooncake.MooncakeXferResponseStatus
     socket.recv.side_effect = [
@@ -603,7 +650,7 @@ def test_peer_must_ack_each_request_once(mooncake, monkeypatch, last_ids):
 
 def test_two_peers_can_ack_the_same_requests_in_different_orders(mooncake, monkeypatch):
     worker, socket = _pull_receiver(mooncake, monkeypatch, 2)
-    pulls = {key: mooncake.PullReqMeta(key, key, [], "engine", "bootstrap", pull_tasks_count=2)
+    pulls = {key: mooncake.PullReqMeta(key, key, [], "engine", "bootstrap", pull_tasks_count=2, producer_tp_size=2)
              for key in ("a", "b")}
     status = mooncake.MooncakeXferResponseStatus
     socket.recv.side_effect = [
@@ -697,6 +744,49 @@ def _kda_sender(mooncake, monkeypatch, failure=None):
         replies.append(msgspec.msgpack.decode(parts[1], type=mooncake.MooncakeXferResponse))
 
     return worker, meta, reply, replies
+
+
+@pytest.mark.parametrize("indexer_layout", ["", "normal"])
+def test_partial_bootstrap_cannot_upgrade_an_inflight_pull(mooncake, monkeypatch, indexer_layout):
+    producer, template, _, replies = _kda_sender(mooncake, monkeypatch)
+    consumer, socket = _pull_receiver(mooncake, monkeypatch, 1)
+    consumer.pp_size = 1
+    consumer._remote_pcp_info = {"engine": (2, False)}
+    consumer._remote_agents = {"engine": {0: {0: "p0"}}}
+    consumer.glm53_indexer_kcache_layout = producer.glm53_indexer_kcache_layout = indexer_layout
+    consumer.glm53_kda_layouts = template.glm53_kda_layouts
+    consumer.kv_caches_base_addr = template.kv_caches_base_addr
+    consumer.block_len_per_layer = template.block_lens
+    consumer.kv_block_len_per_layer = template.kv_block_lens
+    consumer.registered_layer_names = template.registered_layer_names
+    consumer.registered_layer_indices = template.registered_layer_indices
+    consumer.registered_group_indices = template.registered_group_indices
+    consumer.num_blocks_per_layer = template.num_blocks_per_layer
+    pull = mooncake.PullReqMeta("d", "x", [[2]], "engine", "bootstrap")
+
+    async def reply(parts):
+        replies.append(consumer._xfer_resp_decoder.decode(parts[1]))
+        socket.recv.return_value = parts[1]
+
+    async def send(data):
+        meta = producer._xfer_meta_decoder.decode(data)
+        await producer.send_kv_to_decode(b"id", SimpleNamespace(send_multipart=reply), meta)
+
+    async def run():
+        socket.send.side_effect = send
+        producer.sender_loop = asyncio.get_running_loop()
+        consumer.receive_kv("engine", {"d": pull})
+        # A second bootstrap alias publishes all ranks before the socket task runs.
+        consumer._remote_agents["engine"] = {rank * 2: {0: f"p{rank}"} for rank in range(4)}
+        consumer._tp_size["engine"] = 4
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert len(replies) == 1 and replies[0].status == mooncake.MooncakeXferResponseStatus.ERROR
+    assert "not negotiated" in replies[0].err_msg or "indexer K-cache layout" in replies[0].err_msg
+    producer.engine.batch_transfer_sync_write.assert_not_called()
+    assert pull.pull_tasks_count == 1 and consumer._kv_load_error
+    assert not consumer.finished_recving_reqs
 
 
 @pytest.mark.parametrize("failure", ["digest", "submit", "write", "cancel", "expired"])
@@ -1027,7 +1117,7 @@ def test_verification_digest_covers_transferred_bytes_only(mooncake, monkeypatch
     worker._glm53_kda_verify_caches = {"layer": torch.arange(16, dtype=torch.uint8).reshape(1, 1, 1, 16)}
     worker._glm53_kda_verify_dir = str(tmp_path)
     monkeypatch.delenv("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR", raising=False)
-    worker._verify_glm53_kda_page("P", "request", "layer", 0, 4, 1, [(2, 8, 6)])
+    worker._verify_glm53_kda_page("P", "request", "layer", 0, 4, [(1, [(2, 8, 6)])])
     records = [json.loads(line) for line in (tmp_path / "P.dp0.tp1.jsonl").read_text().splitlines()]
     assert len(records) == 1
     assert records[0]["sha256"] == hashlib.sha256(bytes(range(2, 8))).hexdigest()

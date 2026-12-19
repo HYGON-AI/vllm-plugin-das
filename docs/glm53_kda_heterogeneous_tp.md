@@ -25,7 +25,9 @@ The new metadata fields default to an absent capability for older peers:
 `glm53_kda_tp2_to_tp1`, `glm53_kda_tp4_to_tp1` and `glm53_kda_layouts`
 (versioned per-layer layouts). TP4 requires its own capability on both peers;
 an older TP2-only peer cannot accidentally opt in to TP4 transfers.
-Each pull advertises only the TP width discovered for its producer. The decoder
+Each pull keeps the TP width used to select its endpoints and count replies.
+Later bootstrap responses for the same engine cannot change the handshake
+or the verification layout of a pull already in progress. The decoder
 checks the TP/PCP pairing and requires one distinct endpoint per shard. A TP1
 pull advertises neither heterogeneous capability. The producer rejects ambiguous
 or mismatched widths, so a partial bootstrap response cannot select fewer shards.
@@ -126,7 +128,8 @@ before cache registration. Each worker keeps that setting until it registers
 its caches again.
 P records SHA-256 hashes of actual source segments before sending; D records
 corresponding destination segments after all producers acknowledge and before
-decode is released. Match request/layer/destination-slot/rank/offset/length keys.
+decode is released. D reads each non-null state page once for all producer ranks.
+Match request/layer/destination-slot/rank/offset/length keys.
 This option adds device-to-host copies and synchronization: **disable it for performance runs**.
 
 Live acceptance must include a successful real proxy route, component digests,

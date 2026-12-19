@@ -885,6 +885,9 @@ class PullReqMeta:
     # Designed for one D pairing to multiple P
     pull_tasks_count: int = 0
     prefill_tokens: int = 0
+    # Snapshot alongside the endpoints. Bootstrap may refresh the same
+    # engine through another address before the socket tasks start.
+    producer_tp_size: int = 0
 
 
 @dataclass
@@ -2323,10 +2326,11 @@ class MooncakeConnectorWorker:
                         local_payload=local_region.kv_block_len,
                         remote_payload=remote_region.kv_block_len,
                     )
+                    ranked_segments = [(self.tp_rank, segments)]
                     for local_block, remote_block in zip(local_block_ids, remote_block_ids):
                         self._verify_glm53_kda_page(
                             "P", d_req_id, local_region.layer_name,
-                            local_block, remote_block, self.tp_rank, segments,
+                            local_block, remote_block, ranked_segments,
                         )
                         for source, destination, length in segments:
                             src_ptrs.append(local_region.base_addr + local_block * local_region.block_len + source)
@@ -2773,8 +2777,14 @@ class MooncakeConnectorWorker:
         # Bind the request to the fan-out selected for this engine. A TP1
         # consumer can support both widths, but it must never advertise both
         # on one pull, even if bootstrap returned only the first worker.
-        engine_id = next(iter(pull_metas.values())).remote_engine_id
-        producer_tp = self._tp_size[engine_id]
+        first = next(iter(pull_metas.values()))
+        producer_tp = first.producer_tp_size
+        if producer_tp <= 0 or any(
+            meta.remote_engine_id != first.remote_engine_id or meta.producer_tp_size != producer_tp
+            for meta in pull_metas.values()
+        ):
+            self._fail_pull_metas(pull_metas, "Missing or inconsistent Mooncake pull topology")
+            return
         tp2 = producer_tp == 2 and getattr(self, "glm53_kda_tp2_to_tp1", False)
         tp4 = producer_tp == 4 and getattr(self, "glm53_kda_tp4_to_tp1", False)
         indexer_layout = getattr(self, "glm53_indexer_kcache_layout", "") if tp2 or tp4 else ""
@@ -3009,6 +3019,7 @@ class MooncakeConnectorWorker:
             selected_remote_pp,
         )
         for pull_meta in pull_metas.values():
+            pull_meta.producer_tp_size = producer_tp
             pull_meta.pull_tasks_count = count
         for worker_addr in worker_addrs:
             asyncio.create_task(
@@ -3129,7 +3140,7 @@ class MooncakeConnectorWorker:
     def _verify_received_glm53_kda(self, req_id, pull_meta):
         # A single consumer can serve TP1, TP2 and TP4 peers. Only a successful
         # heterogeneous transfer has per-producer KDA segments to digest.
-        producer_tp_size = self._tp_size[pull_meta.remote_engine_id]
+        producer_tp_size = pull_meta.producer_tp_size
         if not ((producer_tp_size == 2 and getattr(self, "glm53_kda_tp2_to_tp1", False))
                 or (producer_tp_size == 4 and getattr(self, "glm53_kda_tp4_to_tp1", False))):
             return
@@ -3137,6 +3148,7 @@ class MooncakeConnectorWorker:
             local_layout = dict(remote_layout, heads=remote_layout["heads"] // producer_tp_size)
             remote_payload = self.kv_block_len_per_layer[self.registered_layer_names.index(name)]
             blocks = pull_meta.local_block_ids[self._layer_group_indices[name]]
+            ranked_segments = []
             for rank in range(producer_tp_size):
                 segments = plan_tp_to_tp1(
                     local_layout, remote_layout, tp_rank=rank,
@@ -3144,25 +3156,27 @@ class MooncakeConnectorWorker:
                     local_payload=remote_payload // producer_tp_size,
                     remote_payload=remote_payload,
                 )
-                for block in blocks:
-                    if block != NULL_BLOCK_ID:
-                        self._verify_glm53_kda_page("D", req_id, name, block, block, rank, segments)
+                ranked_segments.append((rank, segments))
+            for block in blocks:
+                if block != NULL_BLOCK_ID:
+                    self._verify_glm53_kda_page("D", req_id, name, block, block, ranked_segments)
 
     def _verify_glm53_kda_page(self, role, request_id, name, block,
-                             destination_block, producer_rank, segments):
+                               destination_block, ranked_segments):
         directory = getattr(self, "_glm53_kda_verify_dir", None)
         if not directory:
             return
         cache = self._glm53_kda_verify_caches[name]
-        page = cache[block].contiguous().view(torch.uint8).cpu().numpy().tobytes()
+        page = memoryview(cache[block].contiguous().view(torch.uint8).cpu().numpy()).cast("B")
         records = []
-        for source, destination, length in segments:
-            offset = source if role == "P" else destination
-            records.append({"request_id": request_id, "layer": name,
-                            "destination_block": destination_block,
-                            "producer_tp_rank": producer_rank,
-                            "destination_offset": destination, "length": length,
-                            "sha256": hashlib.sha256(page[offset:offset + length]).hexdigest()})
+        for producer_rank, segments in ranked_segments:
+            for source, destination, length in segments:
+                offset = source if role == "P" else destination
+                records.append({"request_id": request_id, "layer": name,
+                                "destination_block": destination_block,
+                                "producer_tp_rank": producer_rank,
+                                "destination_offset": destination, "length": length,
+                                "sha256": hashlib.sha256(page[offset:offset + length]).hexdigest()})
         output = Path(directory)
         output.mkdir(parents=True, exist_ok=True)
         with (output / f"{role}.dp{self.dp_rank}.tp{self.tp_rank}.jsonl").open("a") as stream:
