@@ -26,7 +26,7 @@ from vllm.model_executor.model_loader.weight_cache.protocol import (
 
 from .model import (
     local_tensors, packing_matches, prepare_ple, private_buffers, quant_method_id, restore_private_state,
-    rollback_model_on_error,
+    restore_mimo_references, rollback_model_on_error,
 )
 from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
@@ -690,6 +690,8 @@ class IpcModelLoader(native.IpcModelLoader):
             self._check_sources(model, self._mapping_config, self._cache_key)
             _preflight(model, state, self._mapping_config, initial=True)
         super()._apply_entries(model, state, device_index)
+        if getattr(self._mapping_config, "quantization", None) == "mimo-v2-flash-channel-int8-ipc":
+            restore_mimo_references(model)
         if self._mapping_config is not None and self._cache_key is not None:
             self._check_mapping_quantization(model)
         if self._config is not None:

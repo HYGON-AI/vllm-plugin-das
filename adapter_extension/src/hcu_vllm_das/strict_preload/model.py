@@ -132,6 +132,38 @@ def quant_layout(model):
             if (method := quant_method_id(module)) is not None}
 
 
+def restore_mimo_references(model):
+    """Refresh non-Module consumers after Core replaces registered parameters."""
+    from vllm.model_executor.models.mimo_v2 import MiMoV2Attention, MiMoV2MoE
+
+    def mapped(previous, parameter, name):
+        # Do not materialize a missing entry with empty_like or replace a
+        # backend-specific transformed tensor with an incompatible raw view.
+        if not (
+            isinstance(parameter, torch.nn.Parameter)
+            and not parameter.is_meta
+            and isinstance(previous, torch.Tensor)
+            and (previous is parameter or previous.is_meta)
+            and previous.shape == parameter.shape
+            and previous.dtype == parameter.dtype
+        ):
+            raise RuntimeError(f"Missing or incompatible mapped MiMo {name}")
+        return parameter
+
+    for module in model.modules():
+        if isinstance(module, MiMoV2MoE):
+            router = module.experts.router
+            bias = module.gate.e_score_correction_bias
+            if module.experts.routed_experts.e_score_correction_bias is not bias:
+                raise RuntimeError("Missing mapped MiMo expert bias alias")
+            router.e_score_correction_bias = mapped(
+                router.e_score_correction_bias, bias, "router bias"
+            )
+        elif isinstance(module, MiMoV2Attention) and module.attention_sink_bias is not None:
+            impl = module.attn.impl
+            impl.sinks = mapped(impl.sinks, module.attention_sink_bias, "attention sink")
+
+
 def restore_private_state(model, device):
     from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 
