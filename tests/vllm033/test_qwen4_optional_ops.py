@@ -34,6 +34,8 @@ def test_gdn_aot_key_tracks_resolved_provider(monkeypatch):
     from vllm import envs
     from vllm.compilation.caching import aot_compile_hash_factors
 
+    monkeypatch.delenv("VLLM_GDN_DECODE_KERNEL", raising=False)
+    monkeypatch.delenv("VLLM_HCU_GDN_DECODE_BACKEND", raising=False)
     config = SimpleNamespace(compute_hash=lambda: "same-model")
     monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
     monkeypatch.setattr(envs, "VLLM_USE_MEGA_AOT_ARTIFACT", False)
@@ -52,6 +54,11 @@ def test_gdn_aot_key_tracks_resolved_provider(monkeypatch):
     monkeypatch.setattr(kernels, "_load_gdn_conv_ssm_mtp_nt", lambda: nt)
     assert kernels._resolve_gdn_decode() is nt
     assert core != aot_compile_hash_factors(config)
+    for name in ("VLLM_GDN_DECODE_KERNEL", "VLLM_HCU_GDN_DECODE_BACKEND"):
+        with monkeypatch.context() as patch:
+            patch.setenv(name, "Triton")
+            assert kernels._resolve_gdn_decode() is None
+            assert kernels._gdn_provider() == "core"
 
 
 def test_skinny_is_instance_scoped_and_rejects_empty_or_quantized(monkeypatch):
@@ -111,3 +118,70 @@ def test_skinny_is_instance_scoped_and_rejects_empty_or_quantized(monkeypatch):
     check(processor, "core")
     assert skinny._select_gemm_variant(0, 248320) == 0
     assert skinny._select_argmax_cfg(0, 248320) == (0, 0)
+
+
+def test_gdn_nt_workspace_preserves_captured_storage(monkeypatch):
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    monkeypatch.setattr(kernels, "_GDN_NT_WS_CACHE", {})
+    device = torch.device("cpu")
+
+    def workspace(rows):
+        return kernels._get_gdn_nt_workspace(device, rows, 2)
+
+    def addresses(rows):
+        return tuple(t.data_ptr() for t in workspace(rows))
+
+    refs = [StorageWeakRef(t.untyped_storage()) for t in workspace(32)]
+    small = addresses(32)
+    assert addresses(256) == addresses(512) == small
+    large = addresses(516)
+    assert not any(ref.expired() for ref in refs)
+    assert addresses(1024) == large
+    assert addresses(1025) != large
+    assert addresses(516) == large
+    assert addresses(32) == small
+    assert len(kernels._GDN_NT_WS_CACHE) == 3
+
+
+def test_gdn_decode_patch_preserves_core_selection(monkeypatch):
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
+
+    class Layer:
+        def __init__(self, config):
+            self.enable_fused_gdn_spec_decode = False
+            self.speculative_config = object()
+            self.gqa_interleaved_layout = False
+            self.head_k_dim = self.head_v_dim = 128
+            self.num_k_heads, self.num_v_heads = 16, 32
+            self.conv_kernel_size = 4
+            self.activation = "silu"
+            self.norm = SimpleNamespace(norm_before_gate=True, activation="silu")
+
+        def _can_use_fused_gdn_mtp_decode(self, metadata):
+            return False
+
+        def _forward_core_decode_spec_fused_norm(self, **kwargs):
+            return "core"
+
+        def _forward_core_fused_norm(self, **kwargs):
+            return "core"
+
+    monkeypatch.setattr(gdn, "QwenGatedDeltaNetAttention", Layer)
+    monkeypatch.setattr(kernels, "_resolve_gdn_decode", lambda: object())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.delenv("VLLM_GDN_DECODE_KERNEL", raising=False)
+    monkeypatch.delenv("VLLM_HCU_GDN_DECODE_BACKEND", raising=False)
+    kernels.install_gdn_conv_ssm_mtp_decode()
+    for model_type in ("qwen4_exp_text", "qwen4_moe_text", "qwen3_5_moe_text"):
+        config = SimpleNamespace(model_type=model_type)
+        layer = Layer(config=config)
+        assert layer.enable_fused_gdn_spec_decode == model_type.startswith("qwen4")
+        with monkeypatch.context() as patch:
+            patch.setenv("VLLM_GDN_DECODE_KERNEL", "triton")
+            layer = Layer(config)
+            assert not layer.enable_fused_gdn_spec_decode
+            assert not layer._can_use_fused_gdn_mtp_decode(None)
+            assert layer._forward_core_decode_spec_fused_norm(
+                None, None, None, None, None, None
+            ) == "core"

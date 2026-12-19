@@ -256,22 +256,25 @@ def install_hc_combine_norm_boltops() -> None:
     logger.info("Qwen4 patched hc_combine_norm -> boltops v4 dispatch")
 
 
-_GDN_NT_WS_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+# HIP graphs embed both data_ptr values. Never replace or evict a live
+# allocation on growth. Geometric buckets bound retained rows to <2x the
+# largest bucket, even if every intermediate request size is observed.
+_GDN_NT_WS_CACHE: dict[tuple[torch.device, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _get_gdn_nt_workspace(
     device: torch.device, L: int, HK: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    dev_idx = device.index if device.index is not None else 0
-    key = (dev_idx, HK)
-    cap_l = max(512, L)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    cap_l = 1 << (max(512, L) - 1).bit_length()
+    key = (device, HK, cap_l)
     cached = _GDN_NT_WS_CACHE.get(key)
-    if cached is not None and cached[0].size(0) >= cap_l:
-        return cached[0][:L], cached[1][:L]
-    ws_q = torch.empty((cap_l, HK, 128), dtype=torch.float32, device=device)
-    ws_k = torch.empty((cap_l, HK, 128), dtype=torch.float32, device=device)
-    _GDN_NT_WS_CACHE[key] = (ws_q, ws_k)
-    return ws_q[:L], ws_k[:L]
+    if cached is None:
+        ws_q = torch.empty((cap_l, HK, 128), dtype=torch.float32, device=device)
+        ws_k = torch.empty_like(ws_q)
+        cached = _GDN_NT_WS_CACHE.setdefault(key, (ws_q, ws_k))
+    return cached[0][:L], cached[1][:L]
 
 
 def _load_gdn_conv_ssm_mtp_nt():
@@ -474,8 +477,25 @@ def _load_gdn_conv_ssm_mtp_decode():
 _GDN_FACTOR = "VLLM_HCU_QWEN4_GDN_DECODE_PROVIDER"
 
 
+def _explicit_triton_decode() -> bool:
+    from .gdn_aiter import TRITON, requested_decode_backend
+
+    # Core can also select Triton as its implicit ROCm fallback. Only an
+    # explicit user selection vetoes the optional Qwen4 replacement.
+    return (
+        os.getenv("VLLM_GDN_DECODE_KERNEL", "").strip().lower() == TRITON
+        or requested_decode_backend() == TRITON
+    )
+
+
+def _selected_gdn_decode():
+    if _explicit_triton_decode():
+        return None
+    return _load_gdn_conv_ssm_mtp_decode()
+
+
 def _gdn_provider():
-    fn = _load_gdn_conv_ssm_mtp_decode()
+    fn = _selected_gdn_decode()
     if fn is None:
         return "core"
     return "hip_nt" if getattr(fn, "_hcu_nt", False) is True else "external"
@@ -487,7 +507,7 @@ def _resolve_gdn_decode():
     owner = envs.environment_variables.setdefault(_GDN_FACTOR, _gdn_provider)
     if owner is not _gdn_provider:
         raise RuntimeError("GDN decode compile factor already has another owner")
-    return _load_gdn_conv_ssm_mtp_decode()
+    return _selected_gdn_decode()
 
 
 def install_gdn_conv_ssm_mtp_decode() -> None:
@@ -532,9 +552,16 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
         )
 
     @functools.wraps(orig_init)
-    def patched_init(self, *args, **kwargs):
-        orig_init(self, *args, **kwargs)
-        if _supports_layer(self):
+    def patched_init(self, config, *args, **kwargs):
+        orig_init(self, config, *args, **kwargs)
+        # Qwen3.5 shares this Core class, including the non-interleaved layout.
+        if (
+            getattr(config, "model_type", None) in (
+                "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text",
+            )
+            and not _explicit_triton_decode()
+            and _supports_layer(self)
+        ):
             self.enable_fused_gdn_spec_decode = True
             self._hcu_fused_gdn_mtp_enabled = True
             if torch.cuda.is_available():
