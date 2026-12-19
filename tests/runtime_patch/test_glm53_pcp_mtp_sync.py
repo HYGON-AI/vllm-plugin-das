@@ -151,6 +151,7 @@ def test_runner_initialization_keeps_glm53_sync_and_step5_dbo_independent(
     exec(compile(module, str(path), "exec"), namespace)
     runner = SimpleNamespace(
         vllm_config=SimpleNamespace(step5=is_step5),
+        device=torch.device("cpu"),
         _init_host_seq_lens=lambda: calls.append("host_seq_lens"),
     )
     if ubatch_state != "missing":

@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Offline contracts for the fixed-length Step5 SLO benchmark."""
+import asyncio
+import importlib.util
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+
+@pytest.fixture
+def bench(monkeypatch):
+    folder = Path(__file__).resolve().parents[2] / "benchmarks/step5_pd128"
+    monkeypatch.syspath_prepend(str(folder))
+    spec = importlib.util.spec_from_file_location(
+        "step5_fixed_slo", folder / "run_step5_128k_fixed_slo_20261109.py"
+    )
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+    return bench
+
+
+@pytest.mark.parametrize("quick,sweep,limit,failures,first,first_power,maximum", [
+    (True, False, 100, {100}, 100, None, None),
+    (True, False, 128, {128}, 128, 128, None),
+    (True, False, 1, {1}, 1, 1, None),
+    (True, False, 100, set(), None, None, 100),
+    (True, True, 128, {32, 128}, 32, 32, 64),
+    (False, False, 100, {100}, 100, None, 90),
+    (False, False, 128, {128, 118}, 128, 128, 108),
+])
+def test_failure_boundaries_in_report_and_stdout(
+    bench, tmp_path, monkeypatch, capsys, quick, sweep, limit,
+    failures, first, first_power, maximum,
+):
+    manifest = tmp_path / "deployment.json"
+    manifest.write_text("{}", encoding="utf-8")
+    args = SimpleNamespace(output_dir=tmp_path / "out", deployment_manifest=manifest,
+                           quick_pd=quick, quick_pd_sweep=sweep, max_concurrency=limit,
+                           metrics=[], seed=44, scrape_interval=1, timeout=30, endpoint="http://local")
+    http = MagicMock()
+    client = http.AsyncClient.return_value.__aenter__.return_value
+    client.get.return_value = MagicMock()
+    monkeypatch.setitem(sys.modules, "httpx", http)
+
+    async def run_round(client, args, metrics, concurrency):
+        return {"concurrency": concurrency, "slo_met": concurrency not in failures}
+
+    monkeypatch.setattr(bench, "run_round", run_round)
+    asyncio.run(bench.main(args))
+    report = json.loads((args.output_dir / "summary.json").read_text(encoding="utf-8"))
+    assert report == json.loads(capsys.readouterr().out.split("FIXED_128K_SUITE_COMPLETE ")[1])
+    assert report["upper_boundary_failed_concurrency"] == first
+    assert report["first_power_of_two_failure"] == first_power
+    assert report["maximum_tested_slo_concurrency"] == maximum
+    if quick and not sweep:
+        assert [r["concurrency"] for r in report["rounds"]] == [limit]
+
+
+@pytest.mark.parametrize("choices,usage,valid", [
+    ([{"index": 0, "token_ids": [0, 1, 2, 3]}], None, True),
+    ([{"index": 0, "token_ids": [0, 1, 2, 3]}], ["bad"], False),
+    ([{"index": 0, "token_ids": "1234"}], None, False),
+    ([{"index": 0, "token_ids": [1, None, 3, 4]}], None, False),
+    ([{"index": 0, "token_ids": [-1, 2, 3, 4]}], None, False),
+    ([{"index": 0, "token_ids": [True, 2, 3, 4]}], None, False),
+    ([{"index": 1, "token_ids": [1, 2, 3, 4]}], None, False),
+    ([{"index": 0, "token_ids": [1, 2]}, {"index": 1, "token_ids": [3, 4]}], None, False),
+])
+def test_slo_requires_one_valid_completion(bench, monkeypatch, choices, usage, valid):
+    monkeypatch.setattr(bench, "make_prompt", lambda seed: [123])
+    monkeypatch.setattr(bench, "OUTPUT_TOKENS", 4)
+    ticks = iter([0., .01, .02, .03, .04])
+    monkeypatch.setattr(bench, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    client = MagicMock()
+    reply = MagicMock()
+    client.stream.return_value.__aenter__.return_value = reply
+
+    async def lines():
+        yield "data: " + json.dumps({"choices": choices})
+        yield "data: " + json.dumps({"choices": [{"index": 0, "token_ids": None}]})
+        counts = {"prompt_tokens": bench.INPUT_TOKENS, "completion_tokens": 4}
+        yield "data: " + json.dumps({"choices": [], "usage": counts if usage is None else usage})
+        yield "data: [DONE]"
+
+    reply.aiter_lines = lines
+    args = SimpleNamespace(endpoint="http://local", model="step5")
+    record = asyncio.run(bench.request(client, args, 1, 44))
+    assert record["success"] is valid
+    assert bench.summarize([record], 1)["slo_met"] is valid
+
+
+def test_request_failure_drains_workers_before_final_snapshot(bench, tmp_path, monkeypatch):
+    events = []
+    args = SimpleNamespace(output_dir=tmp_path, quick_pd=True, quick_pd_sweep=False,
+                           seed=44, scrape_interval=60)
+
+    async def run():
+        started = asyncio.Event()
+
+        async def request(client, args, index, seed):
+            if index == 0:
+                await started.wait()
+                raise RuntimeError("request failed")
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                events.append("drained")
+
+        async def scrape(client, metrics, origin, phase):
+            events.append(phase)
+            return {}
+
+        monkeypatch.setattr(bench, "request", request)
+        monkeypatch.setattr(bench, "scrape", scrape)
+        with pytest.raises(RuntimeError, match="request failed"):
+            await bench.run_round(None, args, {}, 2)
+        assert events[-2:] == ["drained", "after"]
+        assert not (tmp_path / "c0002/summary.json").exists()
+
+    asyncio.run(run())

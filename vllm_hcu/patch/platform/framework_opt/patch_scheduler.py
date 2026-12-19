@@ -37,6 +37,11 @@ def _install_pp_spec_decode_cadence(scheduler: type) -> None:
 
     @functools.wraps(original)
     def _update_after_schedule(self, scheduler_output):
+        # Both Core and AsyncScheduler account for the final verification
+        # width here. Adjust it before either advances its request counters.
+        prepare_imports = getattr(self, "_hcu_step5_prepare_imports", None)
+        if prepare_imports is not None:
+            prepare_imports(scheduler_output)
         original(self, scheduler_output)
         if not (
             self.use_v2_model_runner
@@ -54,10 +59,10 @@ def _install_pp_spec_decode_cadence(scheduler: type) -> None:
     scheduler._update_after_schedule = _update_after_schedule
 
 
-def _install_hybrid_mamba_split_block_size(
+def _install_scheduler_kv_hooks(
     scheduler: type, mamba_spec_type: type, iter_layer_specs
 ) -> None:
-    """Run the official Mamba split with the actual Mamba block size.
+    """Bind Step5 admission after Core initialization and use Mamba page sizes.
 
     HCU attention keeps ``cache_config.block_size`` at the 64-token vendor
     kernel page. ``Scheduler.block_size`` is the LCM of all effective group
@@ -88,6 +93,10 @@ def _install_hybrid_mamba_split_block_size(
             *args,
             **kwargs,
         )
+        connector = getattr(self, "connector", None)
+        bind = getattr(connector, "_bind_step5_kv_admission", None)
+        if bind is not None:
+            bind(self)
         mamba_spec = next(
             (
                 spec
@@ -172,7 +181,7 @@ def apply_to_module(module: ModuleType) -> bool:
         ("kv_cache_spec",),
     )
     _install_pp_spec_decode_cadence(scheduler)
-    _install_hybrid_mamba_split_block_size(
+    _install_scheduler_kv_hooks(
         scheduler, mamba_spec_type, iter_layer_specs
     )
     setattr(target, _MARKER, True)

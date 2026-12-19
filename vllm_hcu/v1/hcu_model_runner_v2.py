@@ -306,6 +306,9 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
 
         refresh_hcu_w4a8_scale_caches(self.get_model())
         refresh_grouped_w4a16_scale_caches(self.get_model(), previous_grouped_owners)
+        from vllm_hcu.runtime_compat.step5_dsa_reload import refresh_step5_dsa_caches
+
+        refresh_step5_dsa_caches(self.get_model())
 
     @property
     def pcp_manager_cls(self):
@@ -374,6 +377,9 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
             )
         self._init_host_seq_lens()
         if not is_profiling:
+            from vllm_hcu.runtime_compat.step5 import initialize_step5_ll_dsa
+
+            initialize_step5_ll_dsa(self.vllm_config, self.device)
             install_glm53_pcp_mtp_sync(self)
         if is_step5_config(self.vllm_config) and getattr(self, "ubatch_runner", None) is not None:
             from vllm_hcu.v1.hcu_dbo import install_runner
@@ -561,6 +567,17 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
                 return execute_model(self, *args, **kwargs)
             return super().execute_model(*args, **kwargs)
 
+    def shutdown(self) -> None:
+        try:
+            if is_step5_config(getattr(self, "vllm_config", None)):
+                from vllm_hcu.model_executor.layers.fused_moe.dp_pipe_output_pool import (
+                    release_profile,
+                )
+
+                release_profile(self)
+        finally:
+            super().shutdown()
+
     def profile_run(self) -> None:
         """Profile PCP target locally; profile MTP at the full global batch.
 
@@ -574,6 +591,17 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
         # GLM5Next KDA/K-pool and DeepSeek V4 attention see the full,
         # replicated token batch, including during profiling.
         if pcp_size <= 1 or _uses_global_pcp_batch(self.vllm_config):
+            if is_step5_config(self.vllm_config):
+                from vllm_hcu.model_executor.layers.fused_moe.dp_pipe_output_pool import (
+                    measured_profile_scope,
+                )
+                from vllm_hcu.model_executor.layers.fused_moe.workspace_growth import (
+                    reserve_step5_decode_workspace,
+                )
+
+                with measured_profile_scope(self.vllm_config, self.device, owner=self):
+                    reserve_step5_decode_workspace(self)
+                    return super().profile_run()
             return super().profile_run()
 
         original_max = self.max_num_tokens

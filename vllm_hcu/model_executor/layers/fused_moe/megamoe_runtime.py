@@ -14,6 +14,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
+from vllm_hcu.runtime_compat.weight_offload import weight_offloading_enabled
 
 
 _K1_ROUTE_TILE_M = 256
@@ -91,10 +92,7 @@ def validate_config(config, moe, layer, quant_mode=None) -> None:
             "HCU MegaMoE DP execution requires coordinated token metadata; "
             "fixed deepep_low_latency suppresses it"
         )
-    offload = getattr(config, "offload_config", None)
-    if offload is not None and (
-        offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size
-    ):
+    if weight_offloading_enabled(config):
         raise ValueError("HCU MegaMoE does not support model weight offloading")
     if getattr(config.model_config, "enable_sleep_mode", False):
         raise ValueError("HCU MegaMoE IPC buffers do not support sleep mode")
