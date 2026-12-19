@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib
 import os
 import sys
+from collections import OrderedDict
 from types import ModuleType
 from types import SimpleNamespace
 
@@ -44,6 +45,9 @@ def _scheduler(mooncake_module, *, role: str):
     scheduler._reqs_need_recv = {}
     scheduler._reqs_need_send = {}
     scheduler._reqs_not_processed = set()
+    scheduler._aborted_req_ids = set()
+    scheduler._dispatched_pulls = OrderedDict()
+    scheduler._queued_pulls = {}
     scheduler._is_hma_required = False
     scheduler._has_mamba = False
     scheduler.blocks_per_sw = []
@@ -54,6 +58,8 @@ def _request(request_id: str, **kv_transfer_params: object) -> SimpleNamespace:
     return SimpleNamespace(
         request_id=request_id,
         prompt_token_ids=[10, 11, 12, 13, 14],
+        num_prompt_tokens=5,
+        num_computed_tokens=5,
         kv_transfer_params=kv_transfer_params,
         status=None,
     )
@@ -137,6 +143,45 @@ def test_mooncake_remote_prefill_state_moves_to_metadata_once(
     assert scheduler.build_connector_meta(SimpleNamespace()).reqs_to_recv == {}
 
 
+def test_sampling_children_only_pull_in_first_batch(mooncake_module, monkeypatch):
+    scheduler = _scheduler(mooncake_module, role="consumer")
+    scheduler._has_mamba = True
+    shared = dict(do_remote_prefill=True, transfer_id="shared", remote_engine_id="p",
+                  remote_bootstrap_addr="host:8800")
+    monkeypatch.setattr(mooncake_module, "time", SimpleNamespace(monotonic=lambda: 10))
+    queued = _request("queued", **shared)
+    scheduler.on_new_request(queued)
+    for i in (1, 2):
+        child = _request(f"d{i}")
+        child.kv_transfer_params = shared
+        scheduler.on_new_request(child)
+        assert scheduler.get_num_new_matched_tokens(child, 0) == (4, True)
+        scheduler.update_state_after_alloc(child, _Blocks([i]), 4)
+    assert shared["do_remote_prefill"]
+    meta = scheduler.build_connector_meta(SimpleNamespace())
+    assert set(meta.reqs_to_recv["p"]) == {"d1", "d2"}
+    assert not scheduler._queued_pulls
+    assert shared["do_remote_prefill"]
+
+    later = _request("d3", **shared)
+    assert scheduler.get_num_new_matched_tokens(later, 1) == (0, False)
+    scheduler.update_state_after_alloc(later, _Blocks([3]), 0)
+    assert not later.kv_transfer_params["do_remote_prefill"]
+    scheduler.request_finished(_request("aborted", **shared), ())
+    assert not scheduler.build_connector_meta(SimpleNamespace()).reqs_to_recv
+    other = _request("other", **dict(shared, remote_engine_id="p2"))
+    assert scheduler.get_num_new_matched_tokens(other, 0) == (4, True)
+
+    deadline = scheduler._dispatched_pulls[("p", "shared")]
+    arrived_late = _request("late", **shared)
+    scheduler.on_new_request(arrived_late)
+    monkeypatch.setattr(mooncake_module.time, "monotonic", lambda: deadline + 1)
+    assert scheduler.get_num_new_matched_tokens(_request("fresh", **shared), 0) == (4, True)
+    assert not scheduler._dispatched_pulls
+    for sibling in (queued, arrived_late):
+        assert scheduler.get_num_new_matched_tokens(sibling, 0) == (0, False)
+
+
 def test_mooncake_decode_finish_delays_free_until_send_metadata_is_built(
     mooncake_module,
 ) -> None:
@@ -177,6 +222,8 @@ def test_mooncake_decode_abort_records_not_processed_transfer_id(
     assert params is None
     assert metadata.reqs_to_send == {}
     assert metadata.reqs_not_processed == {"xfer-abort"}
+    assert metadata.aborted_req_ids == {"prefill-abort"}
+    assert not scheduler._aborted_req_ids
     assert scheduler._reqs_not_processed == set()
 
 
