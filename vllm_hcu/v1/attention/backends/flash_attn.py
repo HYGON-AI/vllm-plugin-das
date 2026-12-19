@@ -83,6 +83,7 @@ if is_flash_attn_varlen_func_available():
         paged_fp8_d192_fwd,
         reshape_and_cache_flash,
     )
+from vllm_hcu.v1.attention._legacy_pa_scale import with_legacy_unit_k_scale
 import vllm.envs as envs
 from vllm.config import (
     VllmConfig,
@@ -1024,6 +1025,7 @@ class FlashAttentionImpl(AttentionImpl):
         if vllm_config is not None and self.dcp_world_size > 1:
             self._dcp_dtype = vllm_config.model_config.dtype
 
+    @with_legacy_unit_k_scale
     def forward(
         self,
         layer: torch.nn.Module,
