@@ -22,6 +22,7 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEPerRowEmbeddingMethod,
 )
 
+from ..qwen4.mtp_int8 import HcInt8LinearMethod
 from ..qwen4_channel_int8_activation import QUANTIZATION
 from .channel_int8_ipc_moe import ChannelInt8IpcMoEMethod, is_channel_int8
 from .channel_kv_cache import channel_kv_method
@@ -104,7 +105,7 @@ class Qwen4ChannelInt8Config(CompressedTensorsConfig):
         return channel_kv_method(self, method)
 
 
-class Qwen4Int8LinearMethod(CompressedTensorsLinearMethod):
+class Qwen4Int8LinearMethod(HcInt8LinearMethod):
     supports_pre_processed_weights = True
 
     def process_weights_after_loading(self, layer):
@@ -123,14 +124,6 @@ class Qwen4Int8LinearMethod(CompressedTensorsLinearMethod):
             or not scales.is_contiguous()
         ):
             raise ValueError("Invalid mapped Qwen4 INT8 linear tensor layout")
-
-
-    def apply(self, layer, x, bias=None):
-        # MTP sends [tokens, HC branches, hidden] to fc_hidden. Scaled MM
-        # and its fake implementation both consume matrices.
-        rows = x.reshape(-1, x.shape[-1])
-        output = super().apply(layer, rows, bias)
-        return output.reshape(*x.shape[:-1], sum(layer.logical_widths))
 
 
 class Qwen4Int8MoeMethod(ChannelInt8IpcMoEMethod):

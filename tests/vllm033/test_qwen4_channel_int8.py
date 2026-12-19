@@ -194,6 +194,66 @@ def test_linear_preserves_hc_branch_shape_under_compile(shape):
         torch.testing.assert_close(project(inputs), inputs @ weight + bias)
 
 
+def test_disk_mtp_preserves_hc_axis_and_core_weight_handling(monkeypatch):
+    from hcu_vllm_das.qwen4.mtp_int8 import configure_mtp_fc_hidden
+
+    scheme = provider.CompressedTensorsW8A8Int8("channel", False, True)
+    kernel = provider.TritonInt8ScaledMMLinearKernel
+    scheme.kernel = kernel.__new__(kernel)
+    method = provider.CompressedTensorsLinearMethod(object())
+    layer = SimpleNamespace(quant_method=method, scheme=scheme, logical_widths=[6])
+    other = SimpleNamespace(quant_method=method, scheme=scheme)
+    configure_mtp_fc_hidden(SimpleNamespace(fc_hidden=layer, fc_embedding=other))
+    assert other.quant_method is method
+    wrapped = layer.quant_method
+    assert wrapped.quantization_config is method.quantization_config
+    assert (
+        type(wrapped).process_weights_after_loading
+        is type(method).process_weights_after_loading
+    )
+    assert wrapped.supports_pre_processed_weights == method.supports_pre_processed_weights
+
+    weight = torch.randn(8, 6)
+
+    def matrix_only(layer, x, bias=None):
+        assert x.ndim == 2
+        return x @ weight
+
+    monkeypatch.setattr(scheme, "apply_weights", matrix_only)
+
+    @torch.compile(backend="eager", fullgraph=True, dynamic=True)
+    def project(x):
+        return wrapped.apply(layer, x)
+
+    for rows in (1, 5, 9):
+        x = torch.randn((rows, 8, 4)).transpose(1, 2)
+        torch.testing.assert_close(project(x), x @ weight)
+
+
+@pytest.mark.parametrize(
+    "other", ["kernel", "scheme", "ipc", "static", "asymmetric", "tensor"]
+)
+def test_disk_mtp_preserves_other_providers(other):
+    from hcu_vllm_das.qwen4.mtp_int8 import configure_mtp_fc_hidden
+
+    strategy = "tensor" if other == "tensor" else "channel"
+    scheme = provider.CompressedTensorsW8A8Int8(
+        strategy, other == "static", other != "asymmetric"
+    )
+    kernel = provider.TritonInt8ScaledMMLinearKernel
+    scheme.kernel = object() if other == "kernel" else kernel.__new__(kernel)
+    method = (
+        provider.Qwen4Int8LinearMethod(None)
+        if other == "ipc"
+        else provider.CompressedTensorsLinearMethod(None)
+    )
+    layer = SimpleNamespace(
+        quant_method=method, scheme=None if other == "scheme" else scheme
+    )
+    configure_mtp_fc_hidden(SimpleNamespace(fc_hidden=layer))
+    assert layer.quant_method is method
+
+
 @pytest.mark.parametrize("available", (False, True))
 def test_required_vendor_int8_executes_or_fails_without_core_fallback(monkeypatch, available):
     from hcu_vllm_das.moe import fused_moe_aiter as aiter
