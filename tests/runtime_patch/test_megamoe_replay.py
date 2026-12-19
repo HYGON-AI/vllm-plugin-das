@@ -77,7 +77,25 @@ def test_single_node_launch_contract(replay, monkeypatch, rank, local, world, lo
         replay.worker_rank()
 
 
-@pytest.mark.parametrize("behavior", ["correct", "noop", "partial", "stale"])
+def test_reference_tolerance_is_local_to_each_token(replay):
+    expected = torch.tensor([[1., -1.], [.01, -.01]])
+    broken = expected.clone()
+    broken[1].zero_()
+    with pytest.raises(AssertionError):
+        replay.compare_references(broken, torch.stack([expected, expected]))
+    # A small, within-tolerance difference must still pass.
+    replay.error_report(expected + .001, expected)
+
+
+def test_replay_varies_uniform_scores_without_changing_row_totals(replay):
+    weights = torch.full((5, 8), 1. / 8)
+    a, b = replay.replay_variants((torch.ones(5, 16), torch.zeros(5, 8), weights))
+    assert torch.equal(a[2], weights)
+    assert (a[2] != b[2]).any(dim=1).all()
+    torch.testing.assert_close(a[2].sum(1), b[2].sum(1))
+
+
+@pytest.mark.parametrize("behavior", ["correct", "noop", "partial", "stale", "stale_weights"])
 def test_graph_must_rewrite_outputs_and_consume_current_inputs(replay, behavior):
     inputs = (torch.tensor([[2., 3.]]), torch.tensor([[0, 1]]), torch.tensor([[.25, .75]]))
     addresses = [t.data_ptr() for t in inputs]
@@ -99,6 +117,8 @@ def test_graph_must_rewrite_outputs_and_consume_current_inputs(replay, behavior)
             output[:, 0].copy_(compute(*inputs)[:, 0])
         elif behavior == "stale":
             output.copy_(refs[0][0])
+        elif behavior == "stale_weights":
+            output.copy_(compute(inputs[0], inputs[1], variants[0][2]))
 
     graph = SimpleNamespace(replay=run)
     if behavior == "correct":
@@ -108,4 +128,4 @@ def test_graph_must_rewrite_outputs_and_consume_current_inputs(replay, behavior)
     else:
         with pytest.raises(AssertionError):
             replay.check_replays(graph, output, inputs, variants, refs, repeats=3)
-        assert seen == ([0, 44] if behavior == "stale" else [0])
+        assert seen == ([0, 44] if behavior in ("stale", "stale_weights") else [0])

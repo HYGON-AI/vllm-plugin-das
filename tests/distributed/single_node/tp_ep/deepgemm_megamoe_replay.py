@@ -68,7 +68,8 @@ def error_report(actual, expected, *, enforce=True):
         return dict(finite=True, max_abs=0., relative_rms=0., tolerance_failures=0)
     actual, expected = actual.float(), expected.float()
     error = (actual - expected).abs()
-    amax = expected.abs().max()
+    # A high-amplitude token must not hide a missing low-amplitude row.
+    amax = expected.abs().amax(dim=-1, keepdim=True)
     # Gate on the backend contract. Report native drift separately.
     tolerance = .00355 + .03 * amax + .02 * expected.abs()
     result = dict(finite=bool(torch.isfinite(actual).all() and torch.isfinite(expected).all()),
@@ -91,7 +92,11 @@ def replay_variants(inputs):
     # Keep A immutable even though capture buffers are overwritten on each replay.
     a = tuple(t.clone() for t in inputs)
     # Shift by one rank to preserve skew for the concentrated route.
-    b = (-x, (ids + E // 8) % E, weights.roll(1, dims=1))
+    # Rolling uniform TP scores alone is a no-op. Move a quarter of each
+    # row's total to its first slot so stale score reads are observable.
+    shifted = weights.roll(1, dims=1) * .75
+    shifted[:, 0] += weights.sum(dim=1) * .25
+    b = (-x, (ids + E // 8) % E, shifted)
     return a, b
 
 
@@ -185,7 +190,7 @@ def main():
         inputs = (x, ids, weights)
         variants = replay_variants(inputs)
         references = [reference(*variant) for variant in variants]
-        output = torch.empty_like(x)
+        output = torch.full_like(x, float("nan"))
         def run():
             mega.mega_moe_preprocess(x, ids, weights, buffer, actual_count)
             mega.fp8_mega_moe(output, *packed, buffer, activation_clamp=7., fast_math=True)
