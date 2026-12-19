@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qualified VERIFY-only INT8 multiplication over unchanged KN weight storage."""
-from functools import lru_cache
+from functools import cache
 
 import torch
 from vllm import _custom_ops as ops
-from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+    TritonInt8ScaledMMLinearKernel,
+)
 
 
-@lru_cache(maxsize=None)
+@cache
 def supports_w8a8_fusion(device):
     return getattr(torch.cuda.get_device_properties(device), "gcnArchName", "").split(":")[0] == "gfx938"
 
@@ -20,12 +22,12 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
         self._row_major = row_major
         self._verify_solution = None
 
-    def supports_shape(self, layer, shape, dtype, device, bias=None):
+    def supports_shape(self, layer, shape, dtype, device, bias=None, *, rows=128):
         w, ws, ins, izp, azp = self._get_layer_params(layer)
         if (len(shape) < 2 or dtype != torch.bfloat16 or device.type != "cuda"
                 or w.ndim != 2 or w.shape[1] != 6144
                 or w.shape[0] not in (3072, 6144, 8192, 12288)
-                or torch.Size(shape).numel() != 128 * w.shape[0]
+                or torch.Size(shape).numel() != rows * w.shape[0]
                 or shape[-1] != w.shape[0]
                 or any(value is not None for value in (bias, ins, izp, azp))):
             return False
@@ -57,7 +59,7 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
     @staticmethod
     def _quantize(x):
         q, scales, zp = ops.scaled_int8_quant(
-            x.reshape(128, x.shape[-1]).contiguous(), None, None, symmetric=True,
+            x.reshape(-1, x.shape[-1]).contiguous(), None, None, symmetric=True,
         )
         if zp is not None:
             raise RuntimeError("unexpected dynamic symmetric INT8 quantizer zero point")
@@ -85,7 +87,9 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
 
             return scaled_mm_row_major(q, w, scales, ws)
 
-        from lightop._lmslim_native.quantize.quant_ops import hipblaslt_w8a8_channelwise_gemm
+        from lightop._lmslim_native.quantize.quant_ops import (
+            hipblaslt_w8a8_channelwise_gemm,
+        )
 
         # Keep the library's assembly GEMM and its native output for larger K.
         ok, out = hipblaslt_w8a8_channelwise_gemm(w.t(), q, ws, scales, n, m, k, "NT", dtype)

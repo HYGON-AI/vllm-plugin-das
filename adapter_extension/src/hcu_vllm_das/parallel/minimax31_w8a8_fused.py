@@ -8,6 +8,9 @@ from triton.language.extra import libdevice
 
 from .minimax31_verify_int8 import VerifyTransposeInt8Kernel, supports_w8a8_fusion
 
+# Row tile heights for exact coverage of each shared projection without padding.
+_DOWN_TILE_ROWS = {64: 64, 80: 16, 96: 32, 128: 64, 144: 16}
+
 
 @triton.jit
 def _dequantize(acc, token_scale, channel_scale):
@@ -25,8 +28,9 @@ def _rescale_down(
     M: tl.constexpr,
     N: tl.constexpr,
     BLOCK: tl.constexpr,
+    BM: tl.constexpr,
 ):
-    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    rows = tl.program_id(0) * BM + tl.arange(0, BM)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     value = _dequantize(
         tl.load(acc + rows[:, None] + cols[None, :] * M),
@@ -37,11 +41,12 @@ def _rescale_down(
 
 
 def _rescale_down_output(acc, token_scales, channel_scales):
-    # The qualified [6144, 128] BLAS result tiles exactly. Transpose on store.
+    # Transpose the [6144, M] BLAS result on store.
     n, m = acc.shape
     output = torch.empty((m, n), device=acc.device, dtype=torch.bfloat16)
     block = 64
-    _rescale_down[(m // block, n // block)](
+    bm = _DOWN_TILE_ROWS[m]
+    _rescale_down[(m // bm, n // block)](
         acc,
         token_scales,
         channel_scales,
@@ -49,6 +54,7 @@ def _rescale_down_output(acc, token_scales, channel_scales):
         m,
         n,
         block,
+        bm,
         num_warps=4,
     )
     return output
@@ -61,6 +67,7 @@ def _swiglu_tile_amax(
     channel_scales,
     activation,
     amax,
+    M: tl.constexpr,
     N: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -73,7 +80,7 @@ def _swiglu_tile_amax(
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     columns = tile * BLOCK_N + tl.arange(0, BLOCK_N)
     mask = columns[None, :] < N
-    offsets = rows[:, None] + columns[None, :] * 128
+    offsets = rows[:, None] + columns[None, :] * M
     scale = tl.load(token_scales + rows)[:, None]
     gate = _dequantize(
         tl.load(gate_up + offsets, mask, 0),
@@ -81,7 +88,7 @@ def _swiglu_tile_amax(
         tl.load(channel_scales + columns, columns < N, 0.0)[None, :],
     ).to(tl.float32)
     up = _dequantize(
-        tl.load(gate_up + offsets + N * 128, mask, 0),
+        tl.load(gate_up + offsets + N * M, mask, 0),
         scale,
         tl.load(channel_scales + N + columns, columns < N, 0.0)[None, :],
     ).to(tl.float32)
@@ -90,7 +97,7 @@ def _swiglu_tile_amax(
         up = tl.minimum(tl.maximum(up, -limit), limit)
     value = (gate * tl.sigmoid(alpha * gate) * (up + beta)).to(tl.bfloat16)
     tl.store(activation + rows[:, None] * N + columns[None, :], value, mask)
-    tl.store(amax + tile * 128 + rows, tl.max(tl.abs(value.to(tl.float32)), axis=1))
+    tl.store(amax + tile * M + rows, tl.max(tl.abs(value.to(tl.float32)), axis=1))
 
 
 @triton.jit
@@ -99,6 +106,7 @@ def _quantize_with_tile_amax(
     partials,
     output,
     scales,
+    M: tl.constexpr,
     N: tl.constexpr,
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -106,7 +114,7 @@ def _quantize_with_tile_amax(
 ):
     row = tl.program_id(0)
     tile = tl.arange(0, BLOCK_TILES)
-    amax = tl.max(tl.load(partials + tile * 128 + row, tile < TILES, 0.0), axis=0)
+    amax = tl.max(tl.load(partials + tile * M + row, tile < TILES, 0.0), axis=0)
     inv = tl.div_rn(127.0, tl.where(amax == 0.0, 1.0, amax))
     i = tl.arange(0, BLOCK)
     value = tl.load(activation + row * N + i, i < N, 0.0).to(tl.float32)
@@ -121,22 +129,23 @@ def _swiglu_oai_int8_tiled(
     alpha,
     beta,
     limit,
-    *,
-    block_m=32,
-    block_n=64,
 ):
+    m = gate_up.shape[0]
+    block_m = min(32, _DOWN_TILE_ROWS[m])
+    block_n = 64
     n = gate_up.shape[1] // 2
     tiles = triton.cdiv(n, block_n)
-    activation = torch.empty((128, n), device=gate_up.device, dtype=torch.bfloat16)
-    amax = torch.empty((tiles, 128), device=gate_up.device, dtype=torch.float32)
+    activation = torch.empty((m, n), device=gate_up.device, dtype=torch.bfloat16)
+    amax = torch.empty((tiles, m), device=gate_up.device, dtype=torch.float32)
     q = torch.empty_like(activation, dtype=torch.int8)
-    scales = torch.empty((128, 1), device=gate_up.device, dtype=torch.float32)
-    _swiglu_tile_amax[(128 // block_m, tiles)](
+    scales = torch.empty((m, 1), device=gate_up.device, dtype=torch.float32)
+    _swiglu_tile_amax[(m // block_m, tiles)](
         gate_up,
         token_scales,
         channel_scales,
         activation,
         amax,
+        m,
         n,
         block_m,
         block_n,
@@ -146,11 +155,12 @@ def _swiglu_oai_int8_tiled(
         limit is not None,
         num_warps=4,
     )
-    _quantize_with_tile_amax[(128,)](
+    _quantize_with_tile_amax[(m,)](
         activation,
         amax,
         q,
         scales,
+        m,
         n,
         tiles,
         triton.next_power_of_2(n),
@@ -167,21 +177,23 @@ def _verify_kernel(proj):
 
 def shared_w8a8_kernels(mlp, x):
     """Check both projection contracts before bypassing the two linear forwards."""
+    if x.ndim != 2 or x.shape[0] not in _DOWN_TILE_ROWS or x.shape[1] != 6144:
+        return None
+    rows = x.shape[0]
     up, down = mlp.gate_up_proj, mlp.down_proj
     up_kernel, down_kernel = _verify_kernel(up), _verify_kernel(down)
     if (
         up_kernel is None
         or down_kernel is None
-        or x.ndim != 2
         or up.tp_size != 1
         or up.gather_output
         or up.bias is not None
         or down.tp_size != 1
         or not down.input_is_parallel
         or down.bias is not None
-        or not up_kernel.supports_input(up, x)
+        or not up_kernel.supports_shape(up, x.shape, x.dtype, x.device, rows=rows)
         or not supports_w8a8_fusion(x.device)
-        or not down_kernel.supports_shape(down, (x.shape[0], up.weight.shape[1] // 2), x.dtype, x.device)
+        or not down_kernel.supports_shape(down, (rows, up.weight.shape[1] // 2), x.dtype, x.device, rows=rows)
     ):
         return None
     return up_kernel, down_kernel
@@ -195,7 +207,7 @@ def project_shared_gate_up(mlp, x, kernel):
         q.shape != x.shape
         or q.dtype != torch.int8
         or not q.is_contiguous()
-        or scales.shape != (128, 1)
+        or scales.shape != (x.shape[0], 1)
         or scales.dtype != torch.float32
         or not scales.is_contiguous()
         or scales.device != x.device

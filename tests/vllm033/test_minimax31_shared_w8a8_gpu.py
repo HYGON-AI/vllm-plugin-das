@@ -32,8 +32,9 @@ def test_rescale_down_bf16_tie(device):
     assert torch.all(actual == 0.97265625)
 
 
+@pytest.mark.parametrize("rows", [64, 80, 96, 128, 144])
 @torch.inference_mode()
-def test_shared_verify_matches_smaller_batch_on_graph_replay(device):
+def test_shared_verify_matches_reference_on_graph_replay(device, rows):
     from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
         triton_scaled_mm,
     )
@@ -63,8 +64,10 @@ def test_shared_verify_matches_smaller_batch_on_graph_replay(device):
         swiglu_beta=1.0,
         swiglu_limit=7.0,
     )
-    x = torch.randn((128, 6144), device=device, generator=rng, dtype=torch.bfloat16)
-    assert fused.shared_w8a8_kernels(mlp, x[:80]) is None
+    x = torch.randn((rows, 6144), device=device, generator=rng, dtype=torch.bfloat16)
+    assert fused.shared_w8a8_kernels(mlp, x[:-1]) is None
+    assert fused.shared_w8a8_kernels(mlp, x[:48]) is None
+    assert kernel.supports_input(mlp.gate_up_proj, x) == (rows == 128)
     up, down = fused.shared_w8a8_kernels(mlp, x)
 
     def reference(layer, inputs):
@@ -79,22 +82,22 @@ def test_shared_verify_matches_smaller_batch_on_graph_replay(device):
             out_dtype=x.dtype,
         ).contiguous()
 
-    def check(y):
-        gate = reference(mlp.gate_up_proj, x[:80])
+    def check(y, count):
+        gate = reference(mlp.gate_up_proj, x[:count])
         act = swiglu_oai_split(gate, alpha=1.702, beta=1.0, limit=7.0)
         expected = reference(mlp.down_proj, act)
         assert y.shape == x.shape and y.is_contiguous() and y.dtype == x.dtype
-        torch.testing.assert_close(y[:80], expected, rtol=0, atol=0)
+        torch.testing.assert_close(y[:count], expected, rtol=0, atol=0)
 
     def run():
         gate = fused.project_shared_gate_up(mlp, x, up)
         return fused.project_shared_down(mlp, gate, down)
 
-    check(run())
+    check(run(), rows)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = run()
     x.normal_(generator=rng)
     x[0].zero_()
     graph.replay()
-    check(out)
+    check(out, min(rows, 80))
