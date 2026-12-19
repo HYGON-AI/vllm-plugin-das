@@ -78,6 +78,43 @@ def test_ple_requires_all_int8_shards(monkeypatch, ignored_shard):
         assert type(method) is provider.Qwen4ExpPLEPerRowEmbeddingMethod
 
 
+@pytest.mark.parametrize("target", ["re:.*ngram_embedding.*", None, "re:.*shard_0$"])
+def test_disk_ple_requires_named_int8_shards(target):
+    from hcu_vllm_das.qwen4 import ple
+
+    # The default Linear group must not turn a BF16 table into an INT8 one,
+    # even when its scheme is identical to the explicitly named shard group.
+    scheme = {
+        "format": "int-quantized",
+        "weights": dict(num_bits=8, type="int", strategy="channel", symmetric=True),
+        "input_activations": dict(
+            num_bits=8, type="int", strategy="token", dynamic=True, symmetric=True,
+        ),
+    }
+    groups = {"default": dict(scheme, targets=["Linear"])}
+    if target:
+        groups["ngram_embedding"] = dict(scheme, targets=[target])
+    config = provider.CompressedTensorsConfig.from_config({
+        "config_groups": groups, "format": "int-quantized",
+    })
+    prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+    explicit = ple.from_quant_config(config, prefix, "fp8_e4m3", split_ngram_parts=2)
+    assert type(explicit) is ple.Qwen4ExpPLEFp8EmbeddingMethod
+    if target == "re:.*shard_0$":
+        with pytest.raises(ValueError, match="PLE shards"):
+            ple.from_quant_config(config, prefix, split_ngram_parts=2)
+        return
+    method = ple.from_quant_config(config, prefix, split_ngram_parts=2)
+    if target is None:
+        assert type(method) is ple.Qwen4ExpPLEUnquantizedEmbeddingMethod
+    else:
+        assert type(method) is provider.Qwen4ExpPLEPerRowEmbeddingMethod
+        assert method.storage_dtype is torch.int8
+        config.ignore = [f"{prefix}.shard_1"]
+        with pytest.raises(ValueError, match="PLE shards"):
+            ple.from_quant_config(config, prefix, split_ngram_parts=2)
+
+
 def test_linear_restores_mapped_layout_without_repacking(monkeypatch):
     kernel_cls = provider.TritonInt8ScaledMMLinearKernel
     kernel = kernel_cls.__new__(kernel_cls)

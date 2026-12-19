@@ -156,7 +156,9 @@ def end_ple_checkpoint(model):
                 method._reload_owner = None
 
 
-def _compressed_tensors_embedding_method(quant_config, prefix, split_ngram_parts):
+def _compressed_tensors_embedding_method(
+    quant_config, prefix, split_ngram_parts, *, infer_int8=False,
+):
     if split_ngram_parts <= 0:
         raise ValueError("split_ngram_parts must be positive")
     linear = nn.Linear(1, 1, bias=False, device="meta")
@@ -175,6 +177,31 @@ def _compressed_tensors_embedding_method(quant_config, prefix, split_ngram_parts
     ):
         raise ValueError("PLE shards must use the same weight scheme and format")
     weight_quant = scheme.get("weights")
+    if (
+        infer_int8
+        and isinstance(weight_quant, QuantizationArgs)
+        and weight_quant.type == "int"
+        and weight_quant.num_bits == 8
+    ):
+        from vllm.models.qwen4_exp.common import ngram_embedding
+
+        from ..quantization.channel_int8_ipc_moe import is_channel_int8
+
+        # A Linear catch-all is not evidence that the PLE table is quantized.
+        # Resolve the serialized names without the Linear class fallback.
+        probe = nn.Module()
+        named = [
+            quant_config.get_scheme_dict(probe, layer_name=f"{prefix}.shard_{index}")
+            for index in range(split_ngram_parts)
+        ]
+        if all(item is None for item in named):
+            return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+        if not is_channel_int8(named[0]) or any(other != named[0] for other in named):
+            raise ValueError("INT8 PLE shards must use uniform channelwise INT8")
+        per_row = getattr(
+            ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod", Qwen4ExpPLEPerRowEmbeddingMethod
+        )
+        return per_row(torch.int8)
     if (
         isinstance(weight_quant, QuantizationArgs)
         and weight_quant.type == "float"
@@ -261,7 +288,7 @@ def from_quant_config(
             return Qwen4ExpPLEUnquantizedEmbeddingMethod()
     if isinstance(quant_config, CompressedTensorsConfig):
         method = _compressed_tensors_embedding_method(
-            quant_config, prefix, split_ngram_parts
+            quant_config, prefix, split_ngram_parts, infer_int8=True
         )
         if method is not None:
             return method
