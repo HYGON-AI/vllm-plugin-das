@@ -38,7 +38,7 @@ class _Context:
                                     buffer.num_nvl_bytes))
             self.sizes[key] = need
             self.table[key] = pair
-        self.grid = 24
+        self.grid = 64
         self.checked = False
         self.issued = self.combined = 0
 
