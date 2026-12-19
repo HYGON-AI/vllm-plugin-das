@@ -86,6 +86,24 @@ class Qwen4CTW4A8Config(CompressedTensorsConfig):
             and s.get("format") == "pack-quantized" for s in schemes
         ) or not all(s == schemes[0] for s in schemes):
             raise ValueError(f"Qwen4 CT experts require uniform channel INT4/token INT8: {prefix}: {schemes}")
+        if os.environ.get("HCU_QWEN4_CT_DEEPEP_LL") == "1":
+            from ..quantization.ct_w4a8 import validate_topology
+            from ..quantization.ct_w4a8_method import HcuCTW4A8MoEMethod
+
+            config = get_current_vllm_config_or_none()
+            moe = layer.moe_config
+            parallel = moe.moe_parallel_config
+            if (config is None or config.model_config.enforce_eager
+                    or config.parallel_config.expert_placement_strategy != "linear"
+                    or parallel.all2all_backend != "deepep_low_latency"
+                    or (parallel.tp_size, parallel.dp_size, parallel.ep_size) != (1, 2, 2)
+                    or moe.hidden_dim != 2048 or moe.intermediate_size != 512
+                    or moe.num_experts != 256 or moe.experts_per_token != 8
+                    or os.environ.get("HCU_QWEN4_CT_DEEPEP_HT") == "1"):
+                raise ValueError("Qwen4 CT LL is restricted to graph-enabled TP1 DP2 EP2 on the verified W4A8 geometry")
+            validate_topology(config, moe)
+            return HcuCTW4A8MoEMethod(
+                schemes[0]["weights"], schemes[0]["input_activations"], moe, config)
         method = Qwen4CTPackedAiterExperts(layer.moe_config)
         method.prepare()
         return method
