@@ -37,6 +37,13 @@ def verify(groups, endpoint, output_dir, port, model, *, reference_endpoint=None
         raise ValueError("Provide at least one group and use unique group names")
     if reference_endpoint is not None and _endpoint_key(reference_endpoint) == _endpoint_key(endpoint):
         raise ValueError("The independent reference cannot be the PD proxy")
+    # A later handoff-only run must never inherit an earlier exact verdict.
+    # Check every group before issuing the first request.
+    for name in names:
+        for kind in ("golden", "handoff"):
+            prior = output_dir / f"{kind}-{port}-{name}.json"
+            if prior.exists():
+                raise FileExistsError(f"{prior} already exists. Use a fresh handoff directory.")
     tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=False)
     eos = tokenizer.eos_token_id
     if eos is None:
@@ -92,7 +99,8 @@ def verify(groups, endpoint, output_dir, port, model, *, reference_endpoint=None
             checks['exact'] = checks['first_token_match'] and all(row == expected for row in natural)
         record.update(checks)
         path = output_dir / f"{kind}-{port}-{group['name']}.json"
-        path.write_text(json.dumps([record], indent=2), encoding='utf-8')
+        with path.open('x', encoding='utf-8') as stream:
+            json.dump([record], stream, indent=2)
         if not all(checks.values()):
             raise AssertionError((group['name'], record))
         return group['name'], {'prompts': 1, 'pd_runs': 2, **checks}

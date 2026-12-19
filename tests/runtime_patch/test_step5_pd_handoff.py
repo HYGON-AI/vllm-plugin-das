@@ -64,6 +64,19 @@ def test_repeatable_wrong_suffix_is_not_a_golden_result(handoff, tmp_path):
     assert "exact" not in handoff.record("handoff")
 
 
+@pytest.mark.parametrize("with_reference", [False, True])
+def test_old_golden_cannot_be_mistaken_for_a_new_run(handoff, tmp_path, with_reference):
+    handoff.pd = [handoff.baseline] * 2
+    assert handoff.run(reference_endpoint="http://reference")["p0"]["exact"]
+    original = handoff.record("golden")
+    handoff.prompts.clear()
+    handoff.pd = [[10] + [99] * 7] * 2
+    with pytest.raises(FileExistsError, match="golden-80-p0"):
+        handoff.run(reference_endpoint="http://reference" if with_reference else None)
+    assert handoff.record("golden") == original
+    assert not handoff.prompts and not list(tmp_path.glob("handoff-*"))
+
+
 def test_repeatable_but_wrong_continuation_fails_independent_check(handoff):
     with pytest.raises(AssertionError):
         handoff.run(reference_endpoint="http://reference")

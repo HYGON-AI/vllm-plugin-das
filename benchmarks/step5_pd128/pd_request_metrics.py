@@ -14,32 +14,65 @@ def percentile(values, quantile):
     return ordered[lower] + (ordered[higher] - ordered[lower]) * (index - lower)
 
 
+def _transfer_key(item):
+    """Legacy proxies emit one fresh transfer_id per attempt."""
+    transfer = item.get('transfer_id')
+    if not isinstance(transfer, str) or not transfer.strip():
+        raise ValueError('missing or invalid transfer_id')
+    attempt = item.get('transfer_attempt_id')
+    if 'transfer_attempt_id' in item and (not isinstance(attempt, str) or not attempt.strip()):
+        raise ValueError('invalid transfer_attempt_id')
+    return transfer, attempt
+
+
 def summarize_pd(rows, events, concurrency, *, proxy_finish_fallback=False):
-    """Use one monotonic clock for the client and the proxy on the same host."""
-    admission = {event['transfer_id']: event for event in events if event['event'] == 'request'}
-    done = {event['transfer_id']: event['perf_counter'] for event in events if event['event'] == 'done'}
-    assert rows and concurrency > 0
+    """Use one monotonic clock for the client and the proxy on the same host.
+
+    When business IDs are reused, rows and proxy events must carry the
+    same transfer_attempt_id for each retry. Never guess from event order.
+    """
+    if not rows or concurrency <= 0:
+        raise ValueError('expected request rows and positive concurrency')
+    admission, done = {}, {}
+    for event in events:
+        kind = event['event']
+        if kind not in ('request', 'done'):
+            continue
+        target = admission if kind == 'request' else done
+        key = _transfer_key(event)
+        if key in target:
+            raise ValueError(f'duplicate proxy {kind} for transfer attempt {key!r}')
+        target[key] = event
     origin = min(row['request_start_timestamp'] for row in rows)
     seen_ids = set()
+    seen_transfers = set()
     records = []
     for row in rows:
         request_id = row['request_id']
-        assert request_id not in seen_ids, request_id
+        if request_id in seen_ids:
+            raise ValueError(f'duplicate request ID {request_id!r}')
         seen_ids.add(request_id)
-        transfer = row.get('transfer_id')
+        # Failed requests can terminate before receiving a transfer ID.
+        transfer = _transfer_key(row) if row.get('transfer_id') else None
+        if transfer is not None:
+            if transfer in seen_transfers:
+                raise ValueError(f'duplicate client row for transfer attempt {transfer!r}')
+            seen_transfers.add(transfer)
         request = admission.get(transfer)
         start = row['request_start_timestamp']
-        admitted = request.get('proxy_admitted', request['perf_counter']) if request else None
-        first = row.get('first_token_timestamp') or None
-        last = row.get('last_token_timestamp') or None
+        admitted = request.get('proxy_admitted', request.get('perf_counter')) if request else None
+        first = row.get('first_token_timestamp')
+        last = row.get('last_token_timestamp')
         finish = row.get('request_finish_timestamp')
         if finish is None and proxy_finish_fallback and transfer in done and last is not None:
-            finish = max(last, done[transfer])
+            finish = max(last, done[transfer]['perf_counter'])
         output_tokens = row['completion_tokens']
         success = bool(row['strict_stream_valid'])
         if success:
-            assert None not in (admitted, first, last, finish), request_id
-            assert start <= admitted <= first <= last <= finish and output_tokens > 0, request_id
+            if None in (admitted, first, last, finish):
+                raise ValueError(f'missing timestamps for request {request_id!r}')
+            if not (start <= admitted <= first <= last <= finish and output_tokens > 0):
+                raise ValueError(f'invalid timestamps or output count for request {request_id!r}')
         relative = lambda value: None if value is None else value - origin
         records.append({'request_id': request_id, 'concurrency': concurrency, 'mode': 'PD',
                         't_submit': relative(start), 't_admit': relative(admitted),
