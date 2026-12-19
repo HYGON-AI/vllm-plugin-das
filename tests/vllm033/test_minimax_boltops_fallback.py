@@ -1070,12 +1070,19 @@ def test_gdn_preflight_before_int8_registration(
     (root / "_version.py").write_text("version = 'test'\n")
     (root / "fla").mkdir()
     (root / "fla" / "__init__.py").touch()
-    (root / "fla" / "gdn.py").touch()
+    # Real BoltOps defers importing its Triton utilities until __getattr__.
+    (root / "fla" / "gdn.py").write_text(
+        "def __getattr__(name):\n"
+        "    if name == 'chunk_fwd_o':\n"
+        "        from boltops import helper\n"
+        "    raise AttributeError(name)\n"
+    )
     # A missing optional kernel is a normal fallback, but importing its
     # parent package must not poison the subsequent MiniMax binding.
     gdn_backend.preflight_vendor_abis(["chunk_fwd_o"], backend=gdn_backend.BOLTOPS)
-    loader = sys.modules["boltops._version"].__loader__
-    assert isinstance(loader, owner._FrozenSourceLoader) is verified
+    for name in ("boltops._version", "boltops.helper"):
+        loader = sys.modules[name].__loader__
+        assert isinstance(loader, owner._FrozenSourceLoader) is verified
     assert owner._LAZY_IMPORTS not in sys.meta_path
     if verified:
         assert owner.prepare() is not None
