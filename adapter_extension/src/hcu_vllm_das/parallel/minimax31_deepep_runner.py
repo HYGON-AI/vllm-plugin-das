@@ -108,7 +108,7 @@ def _get_aligned_moe(layer, hidden):
     if (m.swiglu_alpha, m.swiglu_beta, m.swiglu_limit) != (1.702, 1.0, 7.0):
         raise RuntimeError("aligned MoE requires MiniMax31 split OAI parameters")
     group = get_ep_group()
-    alignment = getattr(layer, "_prefill_expert_alignment", 256)
+    alignment = layer._prefill_expert_alignment
     identity = (id(group.device_group), hidden.device, hidden.shape[1], alignment,
                 torch.cuda.current_stream(hidden.device).cuda_stream,
                 layer.global_num_experts, layer.w13_weight.shape)
@@ -150,6 +150,12 @@ class MiniMax31DeepEpRunner(MiniMax31PcpEpMoERunner):
     forward retains routed scaling and final output semantics. This experiment
     assumes the local ID ABI checked by the dedicated eight-rank probe.
     """
+    def __init__(self, *args, **kwargs):
+        from .minimax31_config import artifacts
+
+        super().__init__(*args, **kwargs)
+        self.routed_experts._prefill_expert_alignment = artifacts().prefill_expert_alignment
+
     def _forward_impl(self, hidden_states, router_logits, shared_experts_input, input_ids=None):
         # One global DeepEP buffer and one auxiliary event slot: reject re-entry
         # before launching shared work, and hold the lock through the join.

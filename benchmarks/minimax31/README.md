@@ -127,8 +127,10 @@ python "$BENCH/cache_latency.py" "$INPUT_ROWS" "$RUN" \
 
 [serve.sh](serve.sh) specifies all CLI arguments and runs the vLLM CLI
 after loading the Adapter. PCP8 and EP8 use logical MSA pages, FP8 KV,
-`MSA_STAGE1_FP8_KERNEL=v9` and expert alignment 128. Leaving the Plugin
-options unset retains the original backend and alignment. The probe uses
+`MSA_STAGE1_FP8_KERNEL=v9` and expert alignment 128. The DeepEP runner reads
+`additional_config.minimax31.prefill_expert_alignment` once at startup for
+both the ordinary 128-expert and static 136-slot HIPC layouts. The default
+is 256 rows. The probe uses
 gzipped JSON containing a `rows` array of prompt ID arrays. It alternates
 the order of cold and cache-hit requests and times the first completion
 event for each. Keep these measurements separate from the load sweep.
@@ -151,7 +153,7 @@ python "$CLIENT/prepare_fixed_prefix_client.py" bench "$CLIENT/run_reference_rep
 cp "$CLIENT/prefill_prefix_control.py" "$RUN/"
 python "$CLIENT/run_prefill_budget_driver.py" "$MINIMAX_PREFILL_BUDGET_FILE" 49152 \
     "$CLIENT_PYTHON" "$RUN/bench.py" --root "$FIXTURE" --output "$RUN/measurement" --port 18196
-python "$BENCH/compare.py" prefill "$REFERENCE/official_53/measurement" "$RUN/measurement"
+python "$BENCH/compare.py" prefill "$REFERENCE/official_53/measurement" "$RUN/measurement" --strict
 ```
 
 The client interpreter must have the matching native SGLang benchmark
@@ -215,8 +217,14 @@ sha256sum -c "$WORK/builds/package1/ops/artifacts.sha256"
 for bs in 64 80 96 128 144; do
     bash "$SUITE/scripts/run-packaged.sh" "$bs"
 done
-python "$BENCH/compare.py" decode "$REFERENCE/decode.json" "$DECODE_OUTPUT"
+python "$BENCH/compare.py" decode "$REFERENCE/decode.json" "$DECODE_OUTPUT" --strict
 ```
+
+Each decode reference row must include `schedule_sha256` in rank order.
+Hash each rank's fixed acceptance list with
+`hashlib.sha256(json.dumps(accepted_per_step).encode()).hexdigest()`.
+The eight ranks must share one global expert layout from the end of the
+first pass through the second pass. Both checks apply in report-only mode too.
 
 The offline driver, frozen request data and CPU judge are external fixtures.
 Use their pinned versions. The suite runs in the isolated acceptance workspace.
@@ -231,10 +239,10 @@ cd "$SUITE"
 mkdir results/prefill-quality
 python scripts/humaneval32.py results/prefill-quality reference/tasks.json
 bash scripts/score.sh results/prefill-quality 32
-python "$BENCH/compare.py" quality "$REFERENCE/score32.json" results/prefill-quality/score
+python "$BENCH/compare.py" quality "$REFERENCE/score32.json" results/prefill-quality/score --strict || exit 1
 for bs in 80 128; do
     bash scripts/quality-packaged.sh "$CONTAINER" "$bs" "quality-bs$bs"
-    python "$BENCH/compare.py" quality "$REFERENCE/score$bs.json" "results/quality-bs$bs/score"
+    python "$BENCH/compare.py" quality "$REFERENCE/score$bs.json" "results/quality-bs$bs/score" --strict || exit 1
 done
 ```
 
@@ -248,6 +256,11 @@ ID and retain newly failing, recovered and persistently failing IDs. A
 performance result passes only if throughput is at least 95% of the
 paired reference and each applicable latency is at most 105%.
 
+With `--strict`, a valid comparison prints JSON with `required` and
+`qualified` and exits 1 if any workload or the quality gate fails.
+Strict quality checks require the full suite for the selected thinking mode.
+Omit `--strict` for report-only comparisons. Invalid receipts fail in both modes.
+
 ## Optional BS128 VERIFY projections
 
 Use a fresh work directory for each trial. The test uses the same request
@@ -255,6 +268,10 @@ trace, maximum output length, rank placement, two passes, and judge as the
 unconfigured BS128 run. Measure solutions for the current LightOp build and
 device before pinning the independent histories. Do not carry indices between
 different devices or builds.
+
+Only verified plans with a lower median replay time than the deployed kernel
+are written to the plan map. Ties and slower alternatives keep the deployed
+path for that width and appear as `selected: null` in `screen.json`.
 
 ```bash
 export PLANS="$WORK/qualified-verify"
@@ -287,7 +304,10 @@ the rank log and check the module paths on all eight ranks. The lt2 recipe
 sets `HCU_MINIMAX31_DECODE_W8A8_FUSED=1` in the worker launcher. The lt3
 control sets it to `0` for the entire run, including both performance and
 HumanEval. That switch controls shared expert fusion and row-major VERIFY
-dispatch. Leaving the plan map empty retains the previous dispatch.
+dispatch. At 128 rows an explicit binding takes precedence over automatic
+row-major dispatch. Binding the shared gate/up projection bypasses the fused
+INT32 path for that call so the selected plan actually runs. Leaving the
+plan map empty retains the previous dispatch.
 
 ```bash
 # In a new fixture with the driver call above and a fresh output tree.

@@ -73,7 +73,8 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
                 or scales.shape != (m, 1) or scales.dtype != torch.float32
                 or not scales.is_contiguous() or scales.device != q.device or q.device != w.device):
             raise RuntimeError("unexpected dynamic symmetric INT8 quantizer ABI")
-        if self._verify_solution is not None and not row_major:
+        # An explicitly qualified plan already produces row-major output.
+        if self._verify_solution is not None:
             from lightop.minimax31_decode_lt import project
 
             width, solution = self._verify_solution
@@ -102,8 +103,9 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
 def bind_verify_plans(model, solutions, device, *, shared_stream=None):
     """Opt into locally qualified M128 projection plans before graph capture.
 
-    All selected widths must exist on this consumer. Prepare every required
-    stream before publishing the plans to individual kernel instances.
+    Bound plans take precedence over automatic dispatch, including shared
+    expert fusion. All selected widths must exist on this consumer. Prepare
+    every required stream before publishing the plans to kernel instances.
     """
     if not solutions:
         return 0

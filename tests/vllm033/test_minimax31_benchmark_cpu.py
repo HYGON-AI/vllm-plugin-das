@@ -1,20 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 """Validate the benchmark's workload, metric direction and per-task verdicts."""
 
+import hashlib
 import json
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 
 import pytest
 
 
-api = runpy.run_path(str(Path(__file__).resolve().parents[2] / "benchmarks/minimax31/compare.py"))
+BENCH = Path(__file__).resolve().parents[2] / "benchmarks/minimax31"
+api = runpy.run_path(str(BENCH / "compare.py"))
 
 
-def test_decode_uses_full_batch(tmp_path):
+def compare_cli(mode, ref, *options, run=None, code=0):
+    result = subprocess.run(
+        [sys.executable, "-S", str(BENCH / "compare.py"), mode, str(ref), str(run or ref.parent), *options],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == code, result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.fixture
+def decode_run(tmp_path):
     ref = tmp_path / "baseline.json"
     base = dict(concurrency=8, input_len=64, output_len=8, full_batch_output_tps=100,
-                mean_tpot_ms=10)
+                mean_tpot_ms=10, schedule_sha256=[hashlib.sha256(b"[4, 4]").hexdigest()] * 8)
     ref.write_text(json.dumps([base]))
     first = tmp_path / "c8/repeat1"
     last = first.parent / "repeat2"
@@ -23,7 +37,7 @@ def test_decode_uses_full_batch(tmp_path):
     row = dict(base, repeat=2, completed=8, eplb_mode="frozen", eplb_changed_layouts=0,
                eplb_rebalance_ms_by_step=[], output_tps=50)
     for i in range(8):
-        layout = dict(start_map_sha256="a", end_map_sha256="a", rebalances=[])
+        layout = dict(start_map_sha256="a" * 64, end_map_sha256="a" * 64, rebalances=[])
         rank = dict(rank=i, strict_target_and_draft_ipc=True, input_len=64,
                     accepted_per_step=[4, 4], decode_eplb=layout)
         (last / f"rank{i}.json").write_text(json.dumps(rank))
@@ -31,14 +45,75 @@ def test_decode_uses_full_batch(tmp_path):
         (first / f"rank{i}.json").write_text(json.dumps(rank))
     summary = last / "summary.json"
     summary.write_text(json.dumps(row))
+    return ref, summary
+
+
+def test_decode_uses_full_batch(tmp_path, decode_run):
+    ref, summary = decode_run
+    row = api["read"](summary)
     assert api["decode"](ref, tmp_path, 0.05)["passed"] == 1
+    assert compare_cli("decode", ref, "--strict")["qualified"]
     row["mean_tpot_ms"] = 10.51
     summary.write_text(json.dumps(row))
     assert api["decode"](ref, tmp_path, 0.05)["passed"] == 0
+    assert "qualified" not in compare_cli("decode", ref)
+    assert not compare_cli("decode", ref, "--strict", code=1)["qualified"]
+    assert compare_cli("decode", ref, "--strict", "--tolerance", "0.06")["qualified"]
     row["eplb_changed_layouts"] = 1
     summary.write_text(json.dumps(row))
     with pytest.raises(ValueError, match="Placement"):
         api["decode"](ref, tmp_path, 0.05)
+
+
+def test_decode_rejects_rank_local_placement(tmp_path, decode_run):
+    ref, summary = decode_run
+    for repeat in ("repeat1", "repeat2"):
+        path = summary.parents[1] / repeat / "rank7.json"
+        record = api["read"](path)
+        record["decode_eplb"].update(start_map_sha256="b" * 64, end_map_sha256="b" * 64)
+        path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="across ranks"):
+        api["decode"](ref, tmp_path, 0.05)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_decode_requires_fixed_schedule(tmp_path, decode_run, missing):
+    ref, summary = decode_run
+    if missing:
+        base = api["read"](ref)
+        del base[0]["schedule_sha256"]
+        ref.write_text(json.dumps(base))
+    else:
+        path = summary.parent / "rank1.json"
+        rank = api["read"](path)
+        rank["accepted_per_step"] = [3, 5]
+        path.write_text(json.dumps(rank))
+    with pytest.raises(ValueError, match="schedule"):
+        api["decode"](ref, tmp_path, 0.05)
+
+
+def test_strict_prefill_checks_all_metrics(tmp_path):
+    ref = tmp_path / "reference"
+    run = tmp_path / "run"
+    row = dict(id="case", bs=1, completed=1, rate=1, rows_sha256="a", cache_min=131072,
+               input_throughput=100, mean_ttft_ms=100, p95_ttft_ms=100)
+    client = dict(native_serving_sha256="a", original_backend_source_sha256="b",
+                  adapted_backend_source_sha256="c")
+    req = dict(id=1, prompt_tokens=147456, cached_tokens=131072, completion_tokens=1,
+               success=True)
+    for root in (ref, run):
+        (root / "case").mkdir(parents=True)
+        (root / "client_provenance.json").write_text(json.dumps(client))
+        (root / "case/requests.json").write_text(json.dumps([req]))
+    budget = dict(prewarm_budget=65536, suffix_budget=49152,
+                  steps=[dict(computed=c, tokens=65536, token_budget=65536) for c in (0, 65536)])
+    (run / "case/scheduler_budget.json").write_text(json.dumps(budget))
+    (ref / "summary.json").write_text(json.dumps([row]))
+    for throughput, p95, code in [(95, 105, 0), (94, 105, 1), (95, 106, 1)]:
+        actual = dict(row, input_throughput=throughput, p95_ttft_ms=p95)
+        (run / "summary.json").write_text(json.dumps([actual]))
+        report = compare_cli("prefill", ref, "--strict", run=run, code=code)
+        assert report["qualified"] == (code == 0)
 
 
 def test_equal_score_can_hide_regressions(tmp_path):
@@ -62,3 +137,35 @@ def test_equal_score_can_hide_regressions(tmp_path):
     samples.write_text("\n".join(rows + rows[:1]))
     with pytest.raises(ValueError, match="unique"):
         api["quality"](ref, tmp_path)
+
+
+@pytest.mark.parametrize("mode,total,required", [("enabled", 164, 156), ("disabled", 32, 32)])
+def test_strict_quality(tmp_path, mode, total, required):
+    ref = tmp_path / "reference.json"
+    base = dict(total=total, completed=total, passed=total, failed_ids=[], thinking_mode=mode,
+                reasoning_present=total if mode == "enabled" else 0, evalscope="test",
+                evaluator_sha="a", extractor_sha="b", parser_sha=None)
+    ref.write_text(json.dumps(base))
+    tasks = [f"HumanEval/{i}" for i in range(total)]
+    for passed, code in [(required - 1, 1), (required, 0)]:
+        summary = dict(base, passed=passed, failed_ids=tasks[passed:])
+        (tmp_path / "summary.json").write_text(json.dumps(summary))
+        (tmp_path / "samples.jsonl").write_text("\n".join(
+            json.dumps(dict(task_id=t, result=dict(task_id=t, passed=i < passed)))
+            for i, t in enumerate(tasks)
+        ))
+        assert compare_cli("quality", ref)["passed"] == passed
+        report = compare_cli("quality", ref, "--strict", "--tolerance", "0.5", code=code)
+        assert report["required"] == required
+        assert report["qualified"] == (code == 0)
+
+
+def test_projection_requires_a_strict_speedup():
+    select = runpy.run_path(str(BENCH / "qualify_projections.py"))["select_solution"]
+    assert select({"deployed": 10}) is None
+    assert select({1: 11, "deployed": 10}) is None
+    assert select({1: 10, "deployed": 10}) is None
+    assert select({1: 9, "deployed": 10, 0: 8}) == 0
+    for bad in (0, -1, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="timings"):
+            select({"deployed": bad, 1: 9})

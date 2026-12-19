@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 
 
 def read(path):
@@ -86,19 +87,28 @@ def decode(ref, run, tolerance):
             raise ValueError(f"Placement changed during measurement at {bs}")
         previous = path.parent.parent / "repeat1"
         hashes = []
+        layouts = set()
         for rank in range(8):
             rec = read(path.parent / f"rank{rank}.json")
-            first = read(previous / f"rank{rank}.json")["decode_eplb"]
+            initial = read(previous / f"rank{rank}.json")
+            first = initial["decode_eplb"]
             frozen = rec["decode_eplb"]
             if (rec["input_len"] != old[bs]["input_len"] or rec["rank"] != rank
+                    or initial["rank"] != rank
                     or sum(rec["accepted_per_step"]) != row["output_len"]
                     or not rec["strict_target_and_draft_ipc"]
                     or not first["rebalances"] or frozen["rebalances"]
                     or first["end_map_sha256"] != frozen["start_map_sha256"]
                     or frozen["start_map_sha256"] != frozen["end_map_sha256"]):
                 raise ValueError(f"Invalid placement or workload at {bs}, rank {rank}")
+            layout = frozen["start_map_sha256"]
+            if not isinstance(layout, str) or not re.fullmatch(r"[0-9a-f]{64}", layout):
+                raise ValueError(f"Invalid global layout hash at {bs}, rank {rank}")
+            layouts.add(layout)
             hashes.append(hashlib.sha256(json.dumps(rec["accepted_per_step"]).encode()).hexdigest())
-        if "schedule_sha256" in old[bs] and hashes != old[bs]["schedule_sha256"]:
+        if len(layouts) != 1:
+            raise ValueError(f"Inconsistent frozen expert layout across ranks at {bs}")
+        if hashes != old[bs].get("schedule_sha256"):
             raise ValueError(f"Acceptance schedule changed at {bs}")
         new[bs] = row
     return compare(old, new, dict(full_batch_output_tps=1, mean_tpot_ms=-1), tolerance)
@@ -142,6 +152,8 @@ if __name__ == "__main__":
     parser.add_argument("reference", type=Path)
     parser.add_argument("run", type=Path)
     parser.add_argument("--tolerance", type=float, default=0.05)
+    parser.add_argument("--strict", action="store_true",
+                        help="Exit 1 if any performance case or the HumanEval gate fails")
     args = parser.parse_args()
     if not 0 <= args.tolerance < 1:
         parser.error("Expected a tolerance in [0, 1)")
@@ -150,4 +162,17 @@ if __name__ == "__main__":
     else:
         evaluate = prefill if args.mode == "prefill" else decode
         report = evaluate(args.reference, args.run, args.tolerance)
+    if args.strict:
+        if args.mode == "quality":
+            # Reject partial suites even if the reference is also a subset.
+            total, required = {"enabled": (164, 156), "disabled": (32, 32)}.get(
+                report["mode"], (None, None)
+            )
+            if total != report["total"]:
+                parser.error("Strict quality requires 164 thinking or 32 non-thinking tasks")
+        else:
+            required = report["cases"]
+        report.update(required=required, qualified=report["passed"] >= required)
     print(json.dumps(report, indent=2, allow_nan=False))
+    if args.strict and not report["qualified"]:
+        raise SystemExit(1)

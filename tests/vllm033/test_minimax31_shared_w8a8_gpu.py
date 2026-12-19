@@ -42,6 +42,7 @@ def test_shared_verify_matches_reference_on_graph_replay(device, rows):
 
     rng = torch.Generator(device=device).manual_seed(8002)
     kernel = fused.VerifyTransposeInt8Kernel.__new__(fused.VerifyTransposeInt8Kernel)
+    kernel._verify_solution = None
     kernel.layer_param_names = ("weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj")
 
     def projection(width):

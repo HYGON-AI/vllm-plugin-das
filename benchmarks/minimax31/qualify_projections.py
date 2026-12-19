@@ -3,12 +3,20 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 from statistics import median
 
 import torch
-from lightop._lmslim_native.quantize.quant_ops import hipblaslt_w8a8_channelwise_gemm
-from lightop.minimax31_decode_lt import _library, project
+
+
+def select_solution(medians):
+    """Keep the deployed path unless a verified plan is strictly faster."""
+    deployed = medians["deployed"]
+    if not all(math.isfinite(t) and t > 0 for t in medians.values()):
+        raise ValueError("Expected finite, positive projection timings")
+    faster = (key for key, t in medians.items() if key != "deployed" and t < deployed)
+    return min(faster, key=medians.get, default=None)
 
 
 def capture(fn):
@@ -33,6 +41,8 @@ def time_us(graph, repeats):
 
 
 def enumerate_solutions(w, ws, q, qs):
+    from lightop.minimax31_decode_lt import _library
+
     lib = _library(None)
     plan = lib.create_plan(w.size(0), q.size(0), w.size(1), ws.data_ptr(), qs.data_ptr(), 0)
     if not plan:
@@ -46,6 +56,9 @@ def enumerate_solutions(w, ws, q, qs):
 
 @torch.inference_mode()
 def screen(rows, width, k, trials):
+    from lightop._lmslim_native.quantize.quant_ops import hipblaslt_w8a8_channelwise_gemm
+    from lightop.minimax31_decode_lt import project
+
     q = torch.empty((rows, k), dtype=torch.int8, device="cuda")
     w = torch.empty((width, k), dtype=torch.int8, device="cuda")
     qs = torch.empty((rows, 1), dtype=torch.float32, device="cuda")
@@ -95,11 +108,8 @@ def screen(rows, width, k, trials):
         for key in list(graphs)[::1 if i % 2 == 0 else -1]:
             timing[key].append(time_us(graphs[key][0], 28))
     medians = {key: median(values) for key, values in timing.items()}
-    options = [s for s in medians if s != "deployed"]
-    best = min(options, key=medians.get) if options else None
-    # The downstream path consumes row-major output directly, avoiding a copy.
-    return dict(candidates=len(candidates), verified=len(options), median_us=medians,
-                selected=best, trials=trials)
+    return dict(candidates=len(candidates), verified=len(medians) - 1, median_us=medians,
+                selected=select_solution(medians), trials=trials)
 
 
 def main():

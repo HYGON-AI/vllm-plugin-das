@@ -185,6 +185,8 @@ def shared_w8a8_kernels(mlp, x):
     if (
         up_kernel is None
         or down_kernel is None
+        # The fused INT32 path bypasses both projection kernels.
+        or (rows == 128 and up_kernel._verify_solution is not None)
         or up.tp_size != 1
         or up.gather_output
         or up.bias is not None

@@ -30,7 +30,7 @@ Reference SHA-256 is `ce26ab43b9ea624e9a107a1098f387f94ae90bf0fa7911d93563ee6301
 
 ### BS128 projection trials
 
-The first trial used the original replay hook. The second used the model-scoped Plugin API. The third retained that API and disabled the shared expert W8A8 fusion and the associated row-major dispatch. All used local zero-workspace solutions measured against deployed transposed Lt. Quality was assessed separately on all 164 tasks.
+The first trial used the original replay hook. The second used the model-scoped Plugin API. The third retained that API and disabled the shared expert W8A8 fusion and the associated row-major dispatch. All configured local zero-workspace solutions measured against deployed transposed Lt. These historical runs predate the dispatch fix. Row-major dispatch and shared fusion could bypass a binding, so the binding log alone cannot establish which GEMM ran. Quality was assessed separately on all 164 tasks.
 
 | Trial | Output tok/s | Change | TPOT (ms) | Change | Performance |
 |---|---|---|---|---|---|
@@ -68,6 +68,49 @@ The judge executed generated Python in an isolated CPU environment. Task numbers
 | lt1 BS128 | 154/164 | 93.90% | 39, 81, 93, 110, 163 | 47 | 32, 75, 106, 116, 145 | Miss |
 | lt2 BS128 | 154/164 | 93.90% | 39, 81, 93, 110, 163 | 47 | 32, 75, 106, 116, 145 | Miss |
 | lt3 BS128 | 154/164 | 93.90% | 39, 81, 93, 110, 163 | 47 | 32, 75, 106, 116, 145 | Miss |
+
+### Ordered shared INT8 replay on December 20
+
+The paired replay used Plugin `5c84177`, merged FlashMLA `53b20fa` and the
+`20261215-2203` image. Both batches used the same preloaded target and draft,
+DP8/EP8, greedy Verify8 with thinking enabled, a 16,384-token limit and the
+same isolated EvalScope 1.9.1 judge. The plan map was empty. This run measures
+the default numerical path before the explicit binding fix. The launcher
+allowed two NUMA nodes to fall back to remote memory during host allocation.
+The historical baseline for each batch is unchanged.
+
+| Batch | Passed | Rate | New failures | Recovered | Still failing | Result |
+|---|---|---|---|---|---|---|---|
+| 80 | 158/164 | 96.34% | 32, 106, 163 | 47, 93, 134 | 75, 116, 145 | Pass |
+| 128 | 155/164 | 94.51% | 84, 134, 135, 163 | 106 | 32, 47, 75, 116, 145 | Miss |
+
+Compared with the preceding 154/164 run on merged FlashMLA, BS128 recovered
+39, 81, 93, 106 and 110, while 47, 84, 134 and 135 newly failed. Tasks 32,
+47 and 145 reached the generation limit without a final answer. The other
+six failures had extracted code that failed the tests. BS80 repeated all
+164 previous verdicts. In the paired replay only BS128 failed 47, 84, 134
+and 135, and only BS80 failed 106.
+
+| Replay artifact | SHA-256 |
+|---|---|
+| Plugin wheel | `3dd3ef63d7a7cff44a394106f0e22dfad722e6713ce2be13c633924437e2198c` |
+| FlashMLA wheel | `a8a26b2512ba68f71101ba066ca55316d4c91e42d1fa809b401415098273459b` |
+| FlashMLA extension loaded on all eight ranks | `77a5155ec20012c9c5bc391a63c6a4fdb4a8af62d94b608d4a5e3fdea1107b72` |
+
+### Explicit plan dispatch check
+
+On one gfx938, the projection screen used three random inputs per width
+with M=128 and N=6144. The probe wrapped the real LightOp `project` call
+and counted invocations for each bound projection. Each cell reports calls
+with row-major dispatch enabled / disabled.
+
+| K | Plugin `5c84177` | After dispatch fix | BF16 differences vs transposed Lt after fix | Changed-input graph replay |
+|---|---|---|---|---|
+| 6144 | 0 / 1 | 1 / 1 | 0 | Pass |
+| 8192 | 0 / 1 | 1 / 1 | 0 | Pass |
+
+The model replay above used no explicit binding. This check covers dispatch
+and output correctness for the two projections independently of HumanEval.
 
 ## Online PCP8 / EP8 prefill
 

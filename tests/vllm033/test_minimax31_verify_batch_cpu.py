@@ -199,3 +199,48 @@ def test_verify_plan_binding(monkeypatch):
     assert bind_verify_plans(model, {6144: 9}, device, shared_stream=auxiliary) == 1
     assert calls == [(None, device, 6144, 128, 6144, 9)] * 2
     assert kernel._verify_solution == (6144, 9)
+
+
+@pytest.mark.parametrize("k", [6144, 8192])
+@pytest.mark.parametrize("row_major", [True, False])
+def test_bound_plan_dispatch(monkeypatch, k, row_major):
+    import sys
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.parallel import minimax31_verify_int8 as verify
+
+    device = torch.device("cpu")
+    kernel = object.__new__(verify.VerifyTransposeInt8Kernel)
+    kernel._verify_solution = None
+    weight = torch.empty(6144, k, dtype=torch.int8).t()
+    ws = torch.empty(6144, 1)
+    layer = SimpleNamespace(weight=weight, scheme=SimpleNamespace(kernel=kernel))
+    model = SimpleNamespace(modules=lambda: [layer])
+    lt = SimpleNamespace(warmup=Mock(), project=Mock())
+    monkeypatch.setitem(sys.modules, "lightop.minimax31_decode_lt", lt)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+    monkeypatch.setattr(kernel, "supports_shape", lambda *a: True)
+    monkeypatch.setattr(kernel, "_get_layer_params", lambda layer: (weight, ws, None, None, None))
+    q, scales = torch.empty(128, k, dtype=torch.int8), torch.empty(128, 1)
+    direct = Mock()
+    native = Mock(return_value=(True, torch.empty(6144, 128, dtype=torch.bfloat16)))
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.parallel.minimax31_w8a8_direct",
+                        SimpleNamespace(scaled_mm_row_major=direct))
+    monkeypatch.setitem(sys.modules, "lightop._lmslim_native.quantize.quant_ops",
+                        SimpleNamespace(hipblaslt_w8a8_channelwise_gemm=native))
+    kernel.apply_prequantized(layer, q, scales, torch.bfloat16, row_major=row_major)
+    expect_direct = row_major and k == 6144
+    assert direct.called == expect_direct and native.called != expect_direct
+    lt.project.assert_not_called()
+    assert verify.bind_verify_plans(model, {k: 0}, device) == 1
+    out = kernel.apply_prequantized(layer, q, scales, torch.bfloat16, row_major=row_major)
+    assert out is lt.project.return_value
+    assert direct.call_count + native.call_count == 1
+    lt.project.assert_called_once()
+    assert lt.project.call_args.args[-1] == 0
+    if k == 6144:
+        from hcu_vllm_das.parallel import minimax31_w8a8_fused as fused
+
+        mlp = SimpleNamespace(gate_up_proj=layer, down_proj=layer)
+        assert fused.shared_w8a8_kernels(mlp, q) is None
