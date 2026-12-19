@@ -814,6 +814,13 @@ def test_dbo_requires_owned_uncaptured_producer_runtime(
     )
     if allowed:
         assert aux.create_step5_aux_manager(worker, {"layer": object()}) is sentinel
+        # Core can enable ubatching with --ubatch-size independently of DBO.
+        parallel.use_ubatching = True
+        if enabled and owned:
+            assert aux.create_step5_aux_manager(worker, {"layer": object()}) is sentinel
+        else:
+            with pytest.raises(NotImplementedError, match="DBO"):
+                aux.create_step5_aux_manager(worker, {"layer": object()})
     else:
         with pytest.raises(NotImplementedError, match="DBO|eager"):
             aux.create_step5_aux_manager(worker, {"layer": object()})

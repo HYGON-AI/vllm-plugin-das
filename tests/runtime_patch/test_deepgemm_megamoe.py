@@ -284,6 +284,11 @@ def test_selection_uses_quantization_contract_not_model_name(adapter, monkeypatc
     moe = NS(has_bias=False, is_lora_enabled=False, pcp_size=1, is_sequence_parallel=False,
              in_dtype=torch.bfloat16, skip_final_all_reduce=False, activation="swiglustep")
     assert isinstance(adapter.select_method(layer, quant, moe), adapter.DeepGemmMegaMoEMethod)
+    # Explicit microbatching activates Core's UBatchRunner even with DBO off.
+    config.parallel_config.use_ubatching = True
+    with pytest.raises(ValueError, match="ubatching"):
+        adapter.select_method(layer, quant, moe)
+    config.parallel_config.use_ubatching = False
     config.parallel_config.enable_eplb = True
     with pytest.raises(ValueError, match="EPLB"):
         adapter.select_method(layer, quant, moe)

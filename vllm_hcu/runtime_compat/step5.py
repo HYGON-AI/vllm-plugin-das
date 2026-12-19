@@ -101,6 +101,7 @@ def is_step5_tp4_deepep_ll(config=None):
         and getattr(parallel, "data_parallel_size", None) == 4
         and getattr(parallel, "enable_expert_parallel", False)
         and not getattr(parallel, "enable_dbo", True)
+        and not getattr(parallel, "use_ubatching", False)
         and getattr(parallel, "pipeline_parallel_size", None) == 1
         and getattr(parallel, "all2all_backend", None) == "deepep_low_latency"
         and not getattr(passes, "enable_sp", False)

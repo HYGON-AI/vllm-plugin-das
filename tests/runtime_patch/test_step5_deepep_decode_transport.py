@@ -29,6 +29,22 @@ def test_only_the_requested_step5_route_is_selected():
     assert not is_step5_tp4_deepep_ll(SimpleNamespace(model_type="step5"))
 
 
+@pytest.mark.parametrize("size", [0, 1, 2, 4])
+def test_explicit_ubatch_size_obeys_core_transport_policy(size):
+    from vllm.config.parallel import ParallelConfig
+
+    cfg = config()
+    # Use Core's computed property. --ubatch-size does not set enable_dbo.
+    parallel = object.__new__(ParallelConfig)
+    for key, value in vars(cfg.parallel_config).items():
+        setattr(parallel, key, value)
+    parallel.ubatch_size = size
+    cfg.parallel_config = parallel
+    assert not parallel.enable_dbo
+    assert parallel.use_ubatching is (size > 1)
+    assert is_step5_tp4_deepep_ll(cfg) is (size <= 1)
+
+
 @pytest.mark.parametrize("serialized", [False, True])
 def test_normalized_deepep_auto_never_claims_pure_ll(monkeypatch, serialized):
     import vllm.config

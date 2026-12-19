@@ -81,8 +81,11 @@ def select_method(layer, quant_config, moe):
     if getattr(config.model_config, "enable_sleep_mode", False):
         raise ValueError("deepgemm.mega does not support sleep mode")
     parallel = config.parallel_config
-    if not parallel.enable_expert_parallel or parallel.enable_eplb or parallel.enable_dbo:
-        raise ValueError("deepgemm.mega requires EP and currently rejects EPLB/DBO")
+    # A single symmetric buffer is shared by all layers. Core also schedules
+    # microbatches for --ubatch-size > 1 with --enable-dbo unset.
+    if (not parallel.enable_expert_parallel or parallel.enable_eplb
+            or parallel.enable_dbo or getattr(parallel, "use_ubatching", False)):
+        raise ValueError("deepgemm.mega requires EP and currently rejects EPLB/DBO and ubatching")
     if moe.has_bias or moe.is_lora_enabled or moe.is_sequence_parallel:
         raise ValueError("deepgemm.mega does not support bias, LoRA or sequence parallelism")
     if moe.in_dtype != torch.bfloat16 or moe.skip_final_all_reduce:

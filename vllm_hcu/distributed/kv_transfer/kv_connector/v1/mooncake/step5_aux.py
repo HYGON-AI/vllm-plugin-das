@@ -510,14 +510,15 @@ def create_step5_aux_manager(worker: Any, kv_caches: dict[str, torch.Tensor]):
         raise NotImplementedError("Step5 DSA P/D auxiliary transfer requires --no-enable-prefix-caching")
     parallel = config.parallel_config
     dbo_requested = (int(os.environ.get("HCU_DBO_MIN_TOKENS", "0")) > 0
-                     or getattr(parallel, "enable_dbo", False))
+                     or getattr(parallel, "enable_dbo", False)
+                     or getattr(parallel, "use_ubatching", False))
     if dbo_requested and not (
         worker.is_kv_producer
         and getattr(parallel, "enable_dbo", False)
         and getattr(parallel, "_hcu_step5_dbo", False) is True
     ):
         raise NotImplementedError(
-            "Step5 DSA auxiliary transfer supports DBO only with the HCU "
+            "Step5 DSA auxiliary transfer supports DBO/ubatching only with the HCU "
             "producer runtime"
         )
     if (getattr(parallel, "pipeline_parallel_size", 1) != 1
