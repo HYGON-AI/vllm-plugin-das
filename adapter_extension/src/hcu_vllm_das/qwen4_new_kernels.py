@@ -564,11 +564,12 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
         ):
             self.enable_fused_gdn_spec_decode = True
             self._hcu_fused_gdn_mtp_enabled = True
-            if torch.cuda.is_available():
+            if getattr(fused_fn, "_hcu_nt", False) is True and torch.cuda.is_available():
+                # Match the local QKV shard used by the NT custom op.
                 _get_gdn_nt_workspace(
                     torch.device("cuda", torch.cuda.current_device()),
                     512,
-                    int(self.num_k_heads),
+                    self.num_k_heads // self.tp_size,
                 )
         else:
             self._hcu_fused_gdn_mtp_enabled = False

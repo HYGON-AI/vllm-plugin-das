@@ -251,12 +251,15 @@ def _is_eligible_bf16_lm_head(
     hidden_states: torch.Tensor,
     embedding_bias: torch.Tensor | None,
 ) -> bool:
+    from vllm import envs
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
     )
 
+    # Core owns invariant projection for both logits and token selection.
     if (
-        embedding_bias is not None
+        envs.VLLM_BATCH_INVARIANT
+        or embedding_bias is not None
         or hidden_states.numel() == 0
         or type(getattr(lm_head, "quant_method", None)) is not UnquantizedEmbeddingMethod
     ):
