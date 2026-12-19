@@ -16,6 +16,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
+_GUARDED_HIP_TOP512 = None
 # Inert by default. Installed only by isolated bench worker after real C16
 # shadow qualification; no runtime threshold/env query on stock paths.
 # CDNA version -> (max rows, BLOCK_N, warps) for scoring single-row decode
@@ -1002,6 +1003,15 @@ def qsa_select_paged_tokens(
             num_columns=columns,
             single_row_decode=single_row_decode,
         )
+        if (_GUARDED_HIP_TOP512 is not None and not single_row_decode
+                and token_topk == 2048 and compress_ratio == 4
+                and not current_platform.is_cuda() and rows >= 512
+                and 12000 <= columns <= 16384):
+            if _GUARDED_HIP_TOP512(
+                logits, visible_blocks, query_positions[row_slice],
+                sequence_lengths, token_to_req[row_slice], out[row_slice]
+            ):
+                continue
         blocks = blocks_buffer[: row_end - row_start]
         use_cooperative_topk = (
             current_platform.is_cuda()

@@ -23,12 +23,23 @@ def refuse(q,k,m,top,ratio,out):
 
 
 class Routed:
-    def __init__(self):
+    def __init__(self,hip):
         from hcu_vllm_das.qwen4.ct_ht_index_envelope import Coverage
         self.coverage=Coverage()
+        self.hip=hip
         self.scope=ContextVar('qsa_stable_topk_slice',default=None)
         self.tag='both'
         self.tot=Counter();self.by_batch=Counter();self.shapes=Counter()
+    def top512(self,scores,counts,pos,lengths,req,out):
+        rec=self.scope.get()
+        if rec is None:return False
+        if self.hip is None:return False
+        why=self.hip.refused(scores,counts,pos,lengths,req,out)
+        if why:
+            rec['reject:'+why]+=scores.shape[0];return False
+        self.hip.run(scores,counts,pos,lengths,req,out)
+        rec['top_rows']+=scores.shape[0];rec['top_chunks']+=1
+        return True
     def __call__(self,q,k,m,top,ratio,out,*,selector):
         n=q.shape[0];b=m.num_prefills;tag=self.tag
         def original(x,dest):
@@ -65,12 +76,17 @@ def update(worker):
     assert os.getenv('HCU_QWEN4_QSA_DETERMINISTIC')=='1' and not torch.cuda.is_current_stream_capturing()
     assert inspect.unwrap(qsa.qsa_select_paged_tokens).__globals__ is vars(kernels)
     if not hasattr(worker,'_w4_dynamic_retest'):
-        assert idx._ISOLATED_QSA_QUERY_POLICY is None
-        worker._w4_dynamic_retest=Routed()
+        assert idx._ISOLATED_QSA_QUERY_POLICY is None and kernels._GUARDED_HIP_TOP512 is None
+        if os.getenv('DAS_QWEN4_QSA_TOP512_TRITON')=='1':
+            from .qsa_top512_triton import Candidate
+            worker._w4_dynamic_retest=Routed(Candidate())
+        else:
+            worker._w4_dynamic_retest=Routed(None)
     policy=worker._w4_dynamic_retest
     policy.coverage.enable_default()
     policy.tag='both'
     idx._ISOLATED_QSA_QUERY_POLICY=policy
+    kernels._GUARDED_HIP_TOP512=policy.top512 if policy.hip is not None else None
     return policy
 
 
