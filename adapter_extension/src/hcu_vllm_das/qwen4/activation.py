@@ -65,6 +65,8 @@ def activate(context):
         "DAS_QWEN4_HT_WIRE_I8": "1",
         "DAS_QWEN4_HT_LOCAL_ROUTES": "1",
         "DAS_QWEN4_HT_LOCAL_SUBMIT": "1",
+        "DAS_QWEN4_HT_SPARSE_RESUME": "1",
+        "DAS_QWEN4_HT_PRIVATE_TAIL": "1",
         "HCU_QWEN4_INT8_LM_HEAD": "draft",
         "HCU_QWEN4_GFX936_INT8_DENSE_NATIVE_EPILOGUE": "1",
         "HCU_QWEN4_GFX936_INT8_DENSE": "1",
