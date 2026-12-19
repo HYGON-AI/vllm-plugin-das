@@ -58,6 +58,61 @@ def test_missing_compile_registry_fails_explicitly(envs):
         register_compile_factors(envs)
 
 
+@pytest.mark.parametrize(
+    "switch,factor",
+    [
+        ("VLLM_HCU_USE_CUSTOM_RMS_NORM", "VLLM_HCU_DAS_RMS_NORM_ENABLED"),
+        ("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "VLLM_HCU_DAS_GEMMA_RMS_NORM_ENABLED"),
+        ("VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED", "VLLM_HCU_DAS_RMS_NORM_GATED_ENABLED"),
+        ("VLLM_HCU_USE_CUSTOM_CAUSAL_CONV1D", "VLLM_HCU_DAS_CAUSAL_CONV1D_ENABLED"),
+    ],
+)
+def test_child_switch_passes_strict_validation_and_tracks_master(
+    monkeypatch, switch, factor,
+):
+    from vllm import envs
+    from vllm.platforms.interface import Platform
+
+    registry = envs.environment_variables.copy()
+    monkeypatch.setattr(envs, "environment_variables", registry)
+    register_compile_factors(envs)
+    # Isolate validation from test-runner variables such as VLLM_TARGET_ROOT.
+    settings = {switch: "yes", "VLLM_HCU_USE_CUSTOM_OPS": "0"}
+    monkeypatch.setattr(os, "environ", settings)
+    Platform.validate_environ(hard_fail=True)
+    assert registry[switch] is registry[factor]
+    assert registry[switch]() is False
+    settings["VLLM_HCU_USE_CUSTOM_OPS"] = "1"
+    assert registry[switch]() is True
+    settings[switch] = "off"
+    assert registry[switch]() is False
+    settings["VLLM_HCU_UNKNOWN_TEST_SWITCH"] = "1"
+    with pytest.raises(ValueError, match="VLLM_HCU_UNKNOWN_TEST_SWITCH"):
+        Platform.validate_environ(hard_fail=True)
+
+
+@pytest.mark.parametrize("stage", ["PREFILL", "DECODE"])
+def test_gdn_backend_passes_strict_validation_and_tracks_master(monkeypatch, stage):
+    from vllm import envs
+    from vllm.platforms.interface import Platform
+
+    switch = f"VLLM_HCU_GDN_{stage}_BACKEND"
+    registry = envs.environment_variables.copy()
+    monkeypatch.setattr(envs, "environment_variables", registry)
+    register_compile_factors(envs)
+    settings = {switch: " HCU-AITER ", "VLLM_HCU_USE_CUSTOM_OPS": "0"}
+    monkeypatch.setattr(os, "environ", settings)
+    Platform.validate_environ(hard_fail=True)
+    assert registry[switch]() == "triton"
+    settings["VLLM_HCU_USE_CUSTOM_OPS"] = "1"
+    assert registry[switch]() == "hcu-aiter"
+    settings[switch] = " TRITON "
+    assert registry[switch]() == "triton"
+    settings[switch] = "unknown"
+    with pytest.raises(ValueError, match=switch):
+        registry[switch]()
+
+
 def test_actual_vllm_aot_hash_tracks_effective_policy():
     # Exercise the target's actual AOT cache-key function, not a copy of it.
     target = Path(os.environ["VLLM_TARGET_ROOT"]).resolve()
@@ -135,6 +190,7 @@ def test_normal_compile_factor_tracks_fusion_policy(monkeypatch, value, expected
 
 @pytest.mark.parametrize("factor", ["VLLM_HCU_DAS_RMS_NORM_ENABLED",
                                   "VLLM_HCU_DAS_GDN_MODEL_ROUTING",
+                                  "VLLM_HCU_USE_LIGHTOP_QWEN_RMSNORM_GATED",
                                   "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"])
 def test_compile_factor_conflict_does_not_publish_partial_state(factor):
     other = lambda: False

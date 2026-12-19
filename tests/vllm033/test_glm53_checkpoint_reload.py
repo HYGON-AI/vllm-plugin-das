@@ -19,9 +19,15 @@ def test_checkpoint_repacking_binds_core_retained_parameters(monkeypatch):
     method.fp8_backend=owner.Fp8MoeBackend.AITER
     monkeypatch.setattr(owner,'is_hcu_gfx938',lambda:True)
     selected=object()
-    monkeypatch.setattr(owner.common,'get_config',lambda *a,**kw:selected)
+    def select(problem, *, use_shuffle, solution_type):
+        assert problem == owner.problem(1)
+        assert use_shuffle is True and solution_type is None
+        return selected
+
+    monkeypatch.setattr(owner.common, 'shared_config', select)
     generations=[]
     def pack(*args):
+        assert args[4] is selected
         raw=args[:4]
         generations.append(tuple(x.clone() for x in raw))
         packed=tuple(x.flip(-1)+10 for x in raw)

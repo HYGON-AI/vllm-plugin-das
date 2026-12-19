@@ -78,6 +78,43 @@ def test_ple_requires_all_int8_shards(monkeypatch, ignored_shard):
         assert type(method) is provider.Qwen4ExpPLEPerRowEmbeddingMethod
 
 
+@pytest.mark.parametrize("target", ["re:.*ngram_embedding.*", None, "re:.*shard_0$"])
+def test_disk_ple_requires_named_int8_shards(target):
+    from hcu_vllm_das.qwen4 import ple
+
+    # The default Linear group must not turn a BF16 table into an INT8 one,
+    # even when its scheme is identical to the explicitly named shard group.
+    scheme = {
+        "format": "int-quantized",
+        "weights": dict(num_bits=8, type="int", strategy="channel", symmetric=True),
+        "input_activations": dict(
+            num_bits=8, type="int", strategy="token", dynamic=True, symmetric=True,
+        ),
+    }
+    groups = {"default": dict(scheme, targets=["Linear"])}
+    if target:
+        groups["ngram_embedding"] = dict(scheme, targets=[target])
+    config = provider.CompressedTensorsConfig.from_config({
+        "config_groups": groups, "format": "int-quantized",
+    })
+    prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+    explicit = ple.from_quant_config(config, prefix, "fp8_e4m3", split_ngram_parts=2)
+    assert type(explicit) is ple.Qwen4ExpPLEFp8EmbeddingMethod
+    if target == "re:.*shard_0$":
+        with pytest.raises(ValueError, match="PLE shards"):
+            ple.from_quant_config(config, prefix, split_ngram_parts=2)
+        return
+    method = ple.from_quant_config(config, prefix, split_ngram_parts=2)
+    if target is None:
+        assert type(method) is ple.Qwen4ExpPLEUnquantizedEmbeddingMethod
+    else:
+        assert type(method) is provider.Qwen4ExpPLEPerRowEmbeddingMethod
+        assert method.storage_dtype is torch.int8
+        config.ignore = [f"{prefix}.shard_1"]
+        with pytest.raises(ValueError, match="PLE shards"):
+            ple.from_quant_config(config, prefix, split_ngram_parts=2)
+
+
 def test_linear_restores_mapped_layout_without_repacking(monkeypatch):
     kernel_cls = provider.TritonInt8ScaledMMLinearKernel
     kernel = kernel_cls.__new__(kernel_cls)
@@ -98,6 +135,69 @@ def test_linear_restores_mapped_layout_without_repacking(monkeypatch):
     layer.weight = weight.contiguous()
     with pytest.raises(ValueError, match="mapped Qwen4 INT8 linear tensor layout"):
         method.process_weights_after_loading(layer)
+
+
+def _ipc_experts(tp, width):
+    parallel = SimpleNamespace(
+        tp_size=tp, tp_rank=tp - 1, dp_size=1, pcp_size=1, sp_size=1,
+        use_ep=False, enable_eplb=False,
+    )
+    return SimpleNamespace(
+        moe_parallel_config=parallel, moe_backend="aiter", in_dtype=torch.bfloat16,
+        num_experts=512, num_local_experts=512, num_logical_experts=512,
+        experts_per_token=10, hidden_dim=2560, intermediate_size_per_partition=width,
+    )
+
+
+@pytest.mark.parametrize(
+    "arch,tp,width,expected",
+    [
+        ("gfx938", 2, 320, "triton"),
+        ("gfx936", 2, 320, "triton"),
+        ("gfx936", 4, 160, "asm"),
+        ("gfx938", 4, 160, None),
+        ("gfx936", 4, 320, None),
+        ("gfx936", 2, 160, None),
+        ("gfx936", 8, 80, None),
+    ],
+)
+def test_qwen4_ipc_expert_profile(monkeypatch, arch, tp, width, expected):
+    from hcu_vllm_das.moe import int8_experts
+
+    monkeypatch.setattr(int8_experts, "_device_architecture", lambda: arch)
+    moe = _ipc_experts(tp, width)
+    calls = []
+
+    def record(self, weights, inputs, config, name, *, vendor_solution):
+        calls.append((config, vendor_solution))
+
+    monkeypatch.setattr(provider.ChannelInt8IpcMoEMethod, "__init__", record)
+    if expected is None:
+        with pytest.raises(ValueError, match="Qwen4 Channel INT8"):
+            provider.Qwen4Int8MoeMethod(None, None, moe, "experts")
+        assert not calls
+    else:
+        provider.Qwen4Int8MoeMethod(None, None, moe, "experts")
+        assert calls == [(moe, expected)]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("tp_rank", -1), ("tp_rank", 4), ("enable_eplb", True), ("use_ep", True),
+        ("dp_size", 2), ("pcp_size", 2), ("sp_size", 2), ("num_local_experts", 256),
+        ("num_experts", 514), ("moe_backend", "auto"), ("experts_per_token", 8),
+    ],
+)
+def test_qwen4_tp4_ipc_rejects_unqualified_topology(monkeypatch, field, value):
+    from hcu_vllm_das.moe import int8_experts
+
+    monkeypatch.setattr(int8_experts, "_device_architecture", lambda: "gfx936")
+    moe = _ipc_experts(4, 160)
+    parallel = moe.moe_parallel_config
+    setattr(parallel if hasattr(parallel, field) else moe, field, value)
+    with pytest.raises(ValueError, match="Qwen4 Channel INT8"):
+        provider.Qwen4Int8MoeMethod(None, None, moe, "experts")
 
 
 @pytest.mark.parametrize("raw", [True, False])
@@ -155,6 +255,66 @@ def test_linear_preserves_hc_branch_shape_under_compile(shape):
     for tokens in (shape[0], shape[0] + 2):
         inputs = torch.randn((tokens, *shape[1:]))
         torch.testing.assert_close(project(inputs), inputs @ weight + bias)
+
+
+def test_disk_mtp_preserves_hc_axis_and_core_weight_handling(monkeypatch):
+    from hcu_vllm_das.qwen4.mtp_int8 import configure_mtp_fc_hidden
+
+    scheme = provider.CompressedTensorsW8A8Int8("channel", False, True)
+    kernel = provider.TritonInt8ScaledMMLinearKernel
+    scheme.kernel = kernel.__new__(kernel)
+    method = provider.CompressedTensorsLinearMethod(object())
+    layer = SimpleNamespace(quant_method=method, scheme=scheme, logical_widths=[6])
+    other = SimpleNamespace(quant_method=method, scheme=scheme)
+    configure_mtp_fc_hidden(SimpleNamespace(fc_hidden=layer, fc_embedding=other))
+    assert other.quant_method is method
+    wrapped = layer.quant_method
+    assert wrapped.quantization_config is method.quantization_config
+    assert (
+        type(wrapped).process_weights_after_loading
+        is type(method).process_weights_after_loading
+    )
+    assert wrapped.supports_pre_processed_weights == method.supports_pre_processed_weights
+
+    weight = torch.randn(8, 6)
+
+    def matrix_only(layer, x, bias=None):
+        assert x.ndim == 2
+        return x @ weight
+
+    monkeypatch.setattr(scheme, "apply_weights", matrix_only)
+
+    @torch.compile(backend="eager", fullgraph=True, dynamic=True)
+    def project(x):
+        return wrapped.apply(layer, x)
+
+    for rows in (1, 5, 9):
+        x = torch.randn((rows, 8, 4)).transpose(1, 2)
+        torch.testing.assert_close(project(x), x @ weight)
+
+
+@pytest.mark.parametrize(
+    "other", ["kernel", "scheme", "ipc", "static", "asymmetric", "tensor"]
+)
+def test_disk_mtp_preserves_other_providers(other):
+    from hcu_vllm_das.qwen4.mtp_int8 import configure_mtp_fc_hidden
+
+    strategy = "tensor" if other == "tensor" else "channel"
+    scheme = provider.CompressedTensorsW8A8Int8(
+        strategy, other == "static", other != "asymmetric"
+    )
+    kernel = provider.TritonInt8ScaledMMLinearKernel
+    scheme.kernel = object() if other == "kernel" else kernel.__new__(kernel)
+    method = (
+        provider.Qwen4Int8LinearMethod(None)
+        if other == "ipc"
+        else provider.CompressedTensorsLinearMethod(None)
+    )
+    layer = SimpleNamespace(
+        quant_method=method, scheme=None if other == "scheme" else scheme
+    )
+    configure_mtp_fc_hidden(SimpleNamespace(fc_hidden=layer))
+    assert layer.quant_method is method
 
 
 @pytest.mark.parametrize("available", (False, True))

@@ -26,7 +26,7 @@ def _parallel_supported(p):
     if (p.use_passthrough_all2all or p.enable_eplb or p.dp_size != 1
             or p.pcp_size != 1 or p.is_sequence_parallel):
         return False
-    return not p.use_ep or (p.ep_size in (2, 8) and p.tp_size == 1
+    return not p.use_ep or (p.ep_size in (2, 4, 8) and p.tp_size == 1
                            and p.all2all_backend == "allgather_reducescatter")
 
 
@@ -55,7 +55,7 @@ def config_rejection(config):
     p = m.moe_parallel_config
     deepseek_v4 = is_deepseek_v4_clamped_profile(m)
     if not _parallel_supported(p):
-        return 'INT8 ASM topology is not validated (TP-only EP2/EP8 with allgather_reducescatter or ordinary TP)'
+        return 'INT8 ASM topology is not validated (TP-only EP2/EP4/EP8 with allgather_reducescatter or ordinary TP)'
     if p.use_ep:
         geometry = (p.ep_size, m.num_experts, m.num_logical_experts,
                     m.num_local_experts, m.hidden_dim,
@@ -66,10 +66,17 @@ def config_rejection(config):
             (8, 192, 192, 24, 4096, 1536, 8),
             (8, 256, 256, 32, 3072, 1536, 8),
         }
-        if (m.in_dtype != torch.bfloat16 or (geometry not in profiles and not deepseek_v4)
-                or m.elastic_ep_max_dp_size not in (None, 1)):
-            return 'INT8 EP requires qualified EP2, MiMo EP8, Hy3 EP8, MiniMax EP8 or DeepSeek V4 EP8 geometry'
-        arches = ('gfx936',) if m.num_experts == 192 else ('gfx936', 'gfx938')
+        bw1000_qwen = geometry in {
+            (4, 256, 256, 64, 3072, 1024, 8),
+            (4, 128, 128, 32, 4096, 1536, 8),
+            (8, 512, 512, 64, 4096, 1024, 10),
+        }
+        if bw1000_qwen and (m.moe_backend != 'aiter' or not 0 <= p.ep_rank < p.ep_size):
+            return 'BW1000 INT8 Qwen EP requires explicit AITER and a valid EP rank'
+        if (m.in_dtype != torch.bfloat16 or m.elastic_ep_max_dp_size not in (None, 1)
+                or not (geometry in profiles or bw1000_qwen or deepseek_v4)):
+            return 'INT8 EP requires a qualified BF16 EP2, EP4 or EP8 geometry'
+        arches = ('gfx936',) if bw1000_qwen or m.num_experts == 192 else ('gfx936', 'gfx938')
         if _device_architecture() not in arches:
             return 'INT8 EP worker architecture is not qualified for this profile'
     if m.aiter_fmoe_shared_expert_enabled:

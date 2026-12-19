@@ -1,5 +1,6 @@
 """Scoped v0.28 BoltOps whole-call fallback for MiniMax M2.5 INT8 EP8."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
 from hashlib import sha256
@@ -314,6 +315,33 @@ def active_identity_healthy():
     return True
 
 
+@contextmanager
+def _verified_imports(identity):
+    previous = _LAZY_IMPORTS.binding
+    _LAZY_IMPORTS.binding = identity
+    installed = _LAZY_IMPORTS not in sys.meta_path
+    if installed:
+        sys.meta_path.insert(0, _LAZY_IMPORTS)
+    try:
+        yield
+    finally:
+        _LAZY_IMPORTS.binding = previous
+        if installed and _live_identity() is None and _LAZY_IMPORTS in sys.meta_path:
+            sys.meta_path.remove(_LAZY_IMPORTS)
+
+
+@contextmanager
+def verified_imports():
+    """Verify vendor modules that INT8 registration itself imports."""
+    identity = _discovery()[2]
+    if identity is None:
+        yield
+        return
+    _require_healthy(identity)
+    with _verified_imports(identity):
+        yield
+
+
 def target_geometry(config, architecture):
     parallel = config.moe_parallel_config
     geometry = (config.num_experts, config.num_logical_experts,
@@ -545,17 +573,9 @@ def _prepare_locked():
     # Registration and expert construction can be far apart. Install the
     # source guard before checking for intervening imports, including __init__.
     _validate_identity(identity)
-    _LAZY_IMPORTS.binding = identity
-    installed = _LAZY_IMPORTS not in sys.meta_path
-    if installed:
-        sys.meta_path.insert(0, _LAZY_IMPORTS)
-    try:
+    with _verified_imports(identity):
         _reject_unverified_imports(identity)
         return _bind_entry(root, files, identity)
-    finally:
-        _LAZY_IMPORTS.binding = None
-        if installed and _live_identity() is None and _LAZY_IMPORTS in sys.meta_path:
-            sys.meta_path.remove(_LAZY_IMPORTS)
 
 
 def _bind_entry(root, files, identity):
