@@ -228,6 +228,40 @@ def test_sequence_parallel_gathers_selected_taps_once(monkeypatch):
     assert taps[1].flatten().tolist() == [0, 1, 10]
 
 
+@pytest.mark.parametrize("sp", [False, True])
+def test_dmtp_publishes_pre_mixer_streams_on_every_forward(monkeypatch, sp):
+    from vllm.models.qwen4_exp.amd import model as core
+
+    if sp:
+        monkeypatch.setattr(core, "sp_shard", lambda x: x[:2])
+        monkeypatch.setattr(
+            core, "sp_all_gather", lambda x: torch.cat([x, x + 10], dim=0)
+        )
+    buffer = torch.full((4, 2), -1.0)
+    model = NS(
+        layers=[Layer()],
+        _hcu_aux_source="hc_mix",
+        _aux_hidden_state_layers=(0, 1),
+        _mtp_hidden_buffer=buffer,
+        use_hc_sequence_parallel=sp,
+        config=NS(hc_count=2, hidden_size=1),
+        hyper_connection_mixer=Mixer(),
+    )
+    ids = torch.arange(3)
+    for offset in (0, 7):
+        x = ids.float()[:, None] + offset
+        sample, taps = aux._forward(
+            model, ids, ids, inputs_embeds=x, query_start_loc=ids, ngram_context=ids
+        )
+        streams = torch.cat((x + 3, x + 5), dim=1)
+        if sp:
+            streams[2] = streams[0] + 10
+        torch.testing.assert_close(buffer[:3], streams)
+        torch.testing.assert_close(buffer[3], torch.full((2,), -1.0))
+        torch.testing.assert_close(taps[-1], sample)
+        assert model._mtp_hidden_buffer is buffer
+
+
 def test_dflash_target_layer_offset():
     from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
         get_eagle3_aux_layers_from_config,
