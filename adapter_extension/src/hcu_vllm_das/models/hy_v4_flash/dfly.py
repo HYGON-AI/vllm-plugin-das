@@ -630,9 +630,9 @@ class HYV4DFlyForCausalLM(nn.Module):
             callable(reduce_top_tokens)
             and is_hcu_platform()
             and hidden_states.dtype == torch.bfloat16
-            and 8 <= hidden_states.shape[0] <= 128
+            and 1 <= hidden_states.shape[0] <= 128
             and head is not None and head.tp_size == 4
-            and (hidden_states.shape[0] <= 16 or (
+            and (8 <= hidden_states.shape[0] <= 16 or (
                 self._wide_local_argmax and head.org_vocab_size == 120832
             ))
             and head.num_embeddings == head.org_vocab_size == processor.org_vocab_size

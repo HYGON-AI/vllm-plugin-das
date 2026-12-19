@@ -48,7 +48,7 @@ def test_dfly_tp4_agreement_at_init(monkeypatch, mode):
         model.compute_logits = lambda x: NS(argmax=lambda dim: "full")
         assert len(votes) == rank + 1
         assert votes[-1] == int(mode == "uniform" or (rank != 3 and mode != "off"))
-        for rows in (17, 32, 128):
+        for rows in (1, 4, 7, 17, 32, 128):
             x = NS(shape=(rows, 3072), dtype=torch.bfloat16)
             assert model.greedy_draft_tokens(x) == ("local" if mode == "uniform" else "full")
         assert len(votes) == rank + 1

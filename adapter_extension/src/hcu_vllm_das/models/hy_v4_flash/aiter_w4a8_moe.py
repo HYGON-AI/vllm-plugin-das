@@ -393,6 +393,18 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         )
         return out.view(4, tokens, self.hidden).sum(0, dtype=torch.float32).to(values.dtype)
 
+    def _mask_output(self, result, active):
+        if (self._use_packed_routes and self._prefill is not None
+                and result.ndim == 2 and result.shape[1] == 1536
+                and 0 < result.shape[0] <= 768 and result.is_cuda
+                and result.dtype == torch.bfloat16 and result.is_contiguous()
+                and active.shape == (result.shape[0], 1) and active.dtype == torch.bool
+                and active.device == result.device and active.is_contiguous()):
+            from ...moe.packed_routes import mask_inactive
+
+            return mask_inactive(result, active)
+        return torch.where(active, result, 0)
+
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         raw_offload = getattr(self, '_raw_offload', False)
         if not self._weights_processed or (not raw_offload and getattr(self, '_prepared', None) is None):
@@ -440,7 +452,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         ):
             result = self._prefill(self, layer, values, weights, ids)
             if result is not None:
-                return torch.where(active, result, 0)
+                return self._mask_output(result, active)
         if raw_offload:
             result = self._api.execute(
                 values, *native_weights, weights, ids,
@@ -477,4 +489,4 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 use_weight_shuffle=True, output_dtype=torch.bfloat16,
                 gemm1_limit=self._limit,
             )
-        return torch.where(active, result, 0)
+        return self._mask_output(result, active)

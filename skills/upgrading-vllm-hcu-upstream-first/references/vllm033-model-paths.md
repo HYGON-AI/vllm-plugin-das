@@ -172,6 +172,22 @@ number of rounds. Random prompts can yield repeated output that makes
 acceptance unusually high. Recheck with the same text dataset, compare the
 HumanEval task IDs at concurrency 64, and retain all 164 outcomes.
 
+On gfx936/80CU, check short TP4 decode at 1, 4 and 16 concurrent
+requests with DFly5. Count six target rows per fully drafted sequence.
+For each routed layer, check that `_pack` still has a device assertion.
+Up to 256 rows, the 512-expert Top16 kernel checks all IDs internally.
+Replay a changed final ID and verify both bounds. Check `_mask_inactive`
+against non-finite padding when the AITER prefill provider is available.
+
+For TP4 FP8 DS MLA, look for `_concat` writing to the query workspace
+at up to 96 rows, or up to 768 rows for head-major inputs. Check actual
+strides and verify that the next workspace row is untouched. For greedy
+drafts of 1–7 rows, compare the local top token against full logits on all
+four ranks, including ties. This extension requires a unanimous TP vote
+and a vocabulary of 120832. Compare all four timelines before attributing
+a long collective to communication. A delayed graph launch on one worker
+can stall its peers.
+
 For kernel attribution, use the [OpenDAS profiler](https://developer.sourcefind.cn/codes/OpenDAS/dcu-infer-pilot)
 on one rank. Check dispatch coverage before assigning gaps to the host.
 Separate routing from the W4A8 expert kernel. In particular, inspect both

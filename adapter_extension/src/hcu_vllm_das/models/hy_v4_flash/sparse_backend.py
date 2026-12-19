@@ -150,6 +150,7 @@ class FlashSparseImpl(CoreSinkImpl):
         self._hcu_h8_decode = False
         self._hcu_query_concat_device = None
         self._hcu_query_concat_op = None
+        self._hcu_direct_query = False
         if self._hcu_ops is not None and torch.cuda.is_available():
             device = torch.cuda.current_device()
             properties = torch.cuda.get_device_properties(device)
@@ -183,6 +184,10 @@ class FlashSparseImpl(CoreSinkImpl):
                     self._hcu_query_concat_device = self._hcu_window_device
                 if fp8_fusions_enabled():
                     self._hcu_small_head_device = self._hcu_window_device
+                    self._hcu_direct_query = (
+                        arch == "gfx936" and parallel.tensor_parallel_size == 4
+                        and properties.multi_processor_count == 80
+                    )
         self._install_hisparse_hook()
         if self._hcu_query_concat_device is not None:
             try:
@@ -388,7 +393,14 @@ class FlashSparseImpl(CoreSinkImpl):
         output = workspace[:rows]
         if rows == 0:
             return output
-        if self._hcu_query_concat_op is None:
+        # Flattening head-major queries would first materialize a copy.
+        # For large, already dense queries keep the LightOp bulk copy.
+        if (self._hcu_direct_query and rows <= 768
+                and (rows <= 96 or nope.stride(0) < nope.stride(1))):
+            from .query_concat import concat_query
+
+            concat_query(nope, rope, output)
+        elif self._hcu_query_concat_op is None:
             torch.cat((nope, rope), dim=-1, out=output)
         else:
             locations = torch.arange(rows * heads, dtype=torch.int64, device=device)
