@@ -137,6 +137,69 @@ def test_linear_restores_mapped_layout_without_repacking(monkeypatch):
         method.process_weights_after_loading(layer)
 
 
+def _ipc_experts(tp, width):
+    parallel = SimpleNamespace(
+        tp_size=tp, tp_rank=tp - 1, dp_size=1, pcp_size=1, sp_size=1,
+        use_ep=False, enable_eplb=False,
+    )
+    return SimpleNamespace(
+        moe_parallel_config=parallel, moe_backend="aiter", in_dtype=torch.bfloat16,
+        num_experts=512, num_local_experts=512, num_logical_experts=512,
+        experts_per_token=10, hidden_dim=2560, intermediate_size_per_partition=width,
+    )
+
+
+@pytest.mark.parametrize(
+    "arch,tp,width,expected",
+    [
+        ("gfx938", 2, 320, "triton"),
+        ("gfx936", 2, 320, "triton"),
+        ("gfx936", 4, 160, "asm"),
+        ("gfx938", 4, 160, None),
+        ("gfx936", 4, 320, None),
+        ("gfx936", 2, 160, None),
+        ("gfx936", 8, 80, None),
+    ],
+)
+def test_qwen4_ipc_expert_profile(monkeypatch, arch, tp, width, expected):
+    from hcu_vllm_das.moe import int8_experts
+
+    monkeypatch.setattr(int8_experts, "_device_architecture", lambda: arch)
+    moe = _ipc_experts(tp, width)
+    calls = []
+
+    def record(self, weights, inputs, config, name, *, vendor_solution):
+        calls.append((config, vendor_solution))
+
+    monkeypatch.setattr(provider.ChannelInt8IpcMoEMethod, "__init__", record)
+    if expected is None:
+        with pytest.raises(ValueError, match="Qwen4 Channel INT8"):
+            provider.Qwen4Int8MoeMethod(None, None, moe, "experts")
+        assert not calls
+    else:
+        provider.Qwen4Int8MoeMethod(None, None, moe, "experts")
+        assert calls == [(moe, expected)]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("tp_rank", -1), ("tp_rank", 4), ("enable_eplb", True), ("use_ep", True),
+        ("dp_size", 2), ("pcp_size", 2), ("sp_size", 2), ("num_local_experts", 256),
+        ("num_experts", 514), ("moe_backend", "auto"), ("experts_per_token", 8),
+    ],
+)
+def test_qwen4_tp4_ipc_rejects_unqualified_topology(monkeypatch, field, value):
+    from hcu_vllm_das.moe import int8_experts
+
+    monkeypatch.setattr(int8_experts, "_device_architecture", lambda: "gfx936")
+    moe = _ipc_experts(4, 160)
+    parallel = moe.moe_parallel_config
+    setattr(parallel if hasattr(parallel, field) else moe, field, value)
+    with pytest.raises(ValueError, match="Qwen4 Channel INT8"):
+        provider.Qwen4Int8MoeMethod(None, None, moe, "experts")
+
+
 @pytest.mark.parametrize("raw", [True, False])
 def test_moe_restore_requires_raw_tensor_identity(monkeypatch, raw):
     w1, w2 = torch.ones(2, dtype=torch.int8), torch.zeros(2, dtype=torch.int8)
