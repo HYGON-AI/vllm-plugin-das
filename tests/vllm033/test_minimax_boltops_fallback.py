@@ -1052,6 +1052,83 @@ def test_initial_import_and_two_layers_share_verified_source(lazy_package, monke
         owner.prepare()
 
 
+def test_registration_import_verifies_vendor_modules_before_prepare(lazy_package):
+    from importlib import import_module
+
+    entry = lazy_package.parent / 'fused_moe' / 'triton' / 'fused_moe.py'
+    entry.write_text('from boltops.helper import scale\n' + entry.read_text())
+    with owner.verified_imports():
+        helper = import_module('boltops.helper')
+        assert owner._LAZY_IMPORTS in sys.meta_path
+        assert owner._LAZY_IMPORTS.binding is not None
+    assert owner._LAZY_IMPORTS.binding is None
+    assert owner._LAZY_IMPORTS not in sys.meta_path
+    assert isinstance(helper.__loader__, owner._FrozenSourceLoader)
+    assert helper.scale(2) == 4
+    prepared = owner.prepare()
+    args = dict.fromkeys(inspect.signature(_plain_entry).parameters)
+    args['hidden_states'] = torch.tensor([1., 2.])
+    assert prepared(**args).tolist() == [2., 4.]
+
+
+def test_registration_import_rejects_changed_vendor_source(lazy_package):
+    from importlib import import_module
+
+    assert owner.identity_files()
+    original = lazy_package.read_bytes()
+    with owner.verified_imports():
+        lazy_package.write_text('def scale(x): return x * 3\n')
+        with pytest.raises(RuntimeError, match='source changed or was not registered'):
+            import_module('boltops.helper')
+        assert 'boltops.helper' not in sys.modules
+    lazy_package.write_bytes(original)
+
+
+def test_registration_imports_leave_guard_unarmed_without_provider(monkeypatch, discovery):
+    monkeypatch.setattr(owner, 'find_spec', lambda name: None)
+    assert not owner.identity_files()
+    with owner.verified_imports():
+        assert owner._LAZY_IMPORTS not in sys.meta_path
+        assert owner._LAZY_IMPORTS.binding is None
+    assert owner._LAZY_IMPORTS not in sys.meta_path
+    assert not owner.identity_files()
+
+
+@pytest.mark.parametrize('architecture,guarded', [('gfx936', True), ('gfx938', False)])
+def test_identity_registration_guards_boltops_before_asm_import(
+        monkeypatch, architecture, guarded):
+    from contextlib import contextmanager
+    from hcu_vllm_das import int8_activation as activation
+    from hcu_vllm_das.moe import minimax_int8_boltops as bolt
+
+    monkeypatch.delitem(sys.modules, 'aiter.fused_moe_asm_wna16', raising=False)
+    events = []
+
+    @contextmanager
+    def guard():
+        events.append('enter')
+        try:
+            yield
+        finally:
+            events.append('exit')
+
+    monkeypatch.setattr(bolt, 'verified_imports', guard)
+    chip = SimpleNamespace(get_gfx=lambda: architecture)
+
+    def load(name):
+        events.append(name)
+        if name == activation._CHIP_INFO:
+            return chip
+        raise RuntimeError('stop at asm import')
+
+    monkeypatch.setattr(activation, 'import_module', load)
+    with pytest.raises(RuntimeError, match='stop at asm import'):
+        activation._prepare_identity(SimpleNamespace(), SimpleNamespace(), architecture)
+    assert events == (['aiter.jit.utils.chip_info', 'enter',
+                       'aiter.fused_moe_asm_wna16', 'exit'] if guarded else
+                      ['aiter.jit.utils.chip_info', 'aiter.fused_moe_asm_wna16'])
+
+
 @pytest.mark.parametrize('namespace', [False, True])
 def test_inactive_verified_package_can_bind_again(lazy_package, namespace):
     import gc
