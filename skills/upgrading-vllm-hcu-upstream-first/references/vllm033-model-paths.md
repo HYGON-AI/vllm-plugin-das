@@ -98,6 +98,28 @@ reported 65,536 input tokens, 256 output tokens, 161/164 HumanEval at concurrenc
 64 after correcting reasoning-parser publication, and lower throughput than
 the device-only control under its memory budget. [Qualification results](https://github.com/HYGON-AI/vllm-plugin-das/pull/549#validation-on-02-gfx936-tp4)
 
+### HY4 Flash channel W4A8 with TP4 and EP4
+
+On gfx936/80CU, start with the TP4 HiSparse text profile and add
+`--enable-expert-parallel`. Keep DP1, linear placement, the default
+`allgather_reducescatter`, `--moe-backend aiter`, BF16 activations,
+`fp8_ds_mla`, DFly5 and `FULL_AND_PIECEWISE`. Leave the expert weights
+resident. Engram CPU offload is independent. The TP-only router and late
+reduction options are bypassed with EP. This profile excludes DP+EP, TP8+EP,
+EPLB, expert offload and redundant experts.
+
+Check every routed layer on all four workers. Attention stays TP4. Routed
+experts use internal TP1 and EP4, with 128 consecutive experts per rank from
+the 512 global experts. Validate the global-to-local map and remote-only
+rows. The stock AITER kernel processes four local 384-channel tiles per
+expert to retain the TP4 activation quantization boundaries. Core owns the
+final routed reduction. No additional AITER tuning file is needed.
+
+Test mixed and remote-only routing, partial and full padding and changed
+inputs during Graph replay. Report HumanEval at concurrency 64 and performance
+against TP4 separately. The four local calls can increase decode latency.
+[Server and validation](https://github.com/HYGON-AI/vllm-plugin-das/pull/716)
+
 ### Measuring 8K input and 1K output on gfx936 TP4
 
 Keep the same four devices, memory budgets and graph buckets across builds.

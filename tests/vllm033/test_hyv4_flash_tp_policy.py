@@ -73,7 +73,7 @@ def test_master_binds_optional_leaves_once(monkeypatch, enabled):
     monkeypatch.setattr(moe.HYV4FlashChannelW4A8Method, "create_weights", lambda *a: None)
     cls = moe.HYV4FlashAiterW4A8Method
     method = cls.__new__(cls)
-    method.moe = NS(moe_backend="aiter")
+    method.moe = NS(moe_backend="aiter", moe_parallel_config=NS(use_ep=False))
     method.create_weights(None)
     buffer = torch.empty(2, 2048, dtype=torch.int32)
     indexer = swa.FlashWindowIndexer(512, buffer, "attn")

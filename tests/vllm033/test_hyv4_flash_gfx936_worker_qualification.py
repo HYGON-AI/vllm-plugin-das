@@ -42,7 +42,7 @@ def postload_prefix():
                  'ReachedPrepare': ReachedPrepare}
     exec(compile(ast.Module(body=[guard, method], type_ignores=[]), '<actual-postload>', 'exec'),
          namespace)
-    owner = type('PostloadFixture', (SimpleNamespace,), {guard.name: namespace[guard.name]})
+    owner = type('PostloadFixture', (SimpleNamespace,), {guard.name: namespace[guard.name], '_expert_parallel': False})
     return namespace[method.name], ReachedPrepare, owner
 
 

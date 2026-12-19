@@ -170,9 +170,18 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
             if type(latent) is not int or latent <= 0:
                 raise ValueError("routed_expert_hidden_size must be a positive integer")
             parallel = get_current_vllm_config().parallel_config
+            if parallel.enable_expert_parallel:
+                if quant_config is None:
+                    raise NotImplementedError("Flash latent MoE requires ordinary TP without W4A8")
+                from hcu_vllm_das.models.hy_v4_flash.quantization import is_ep_w4a8_config
+
+                if not (is_ep_w4a8_config(quant_config)
+                        and (config.hidden_size, latent, config.expert_hidden_dim,
+                             config.num_experts, config.num_experts_per_tok)
+                        == (3072, 1536, 1536, 512, 16)):
+                    raise NotImplementedError("Flash latent EP requires AITER W4A8 512x16")
             if (
-                parallel.enable_expert_parallel
-                or parallel.enable_elastic_ep
+                parallel.enable_elastic_ep
                 or parallel.data_parallel_size != 1
                 or parallel.prefill_context_parallel_size != 1
                 or parallel.decode_context_parallel_size != 1
@@ -182,8 +191,8 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 or parallel.eplb_config.num_redundant_experts != 0
             ):
                 raise NotImplementedError(
-                    "Core033 Flash latent MoE currently requires ordinary TP "
-                    "(no EP/DP/PCP/DCP/SP/EPLB)"
+                    "Core033 Flash latent MoE currently requires ordinary TP or W4A8 TP4/EP4 "
+                    "(no DP/PCP/DCP/SP/EPLB)"
                 )
             if config.hidden_act != "silu":
                 raise ValueError("Core033 Flash latent experts require silu")
@@ -236,7 +245,10 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 quant_config=quant_config,
                 prefix=f"{prefix}.routed_expert_up_proj",
             )
-            self._late_reduce = _late_reduce_policy(self, config, quant_config, prefix)
+            self._late_reduce = (
+                not parallel.enable_expert_parallel
+                and _late_reduce_policy(self, config, quant_config, prefix)
+            )
             self.shared_experts = (
                 CoreHYV4FeedForward(
                     hidden_size=config.hidden_size,
@@ -277,7 +289,7 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
             from hcu_vllm_das.models.hy_v4_flash.router import HYV4FlashStableRouter
 
             self.experts.router = HYV4FlashStableRouter.from_router(self.experts.router)
-        elif latent is not None:
+        elif latent is not None and not parallel.enable_expert_parallel:
             _maybe_fuse_router(self, config, quant_config, prefix)
         self.combine_output_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)

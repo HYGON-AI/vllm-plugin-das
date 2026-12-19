@@ -33,7 +33,8 @@ def fixture(monkeypatch, *, layout='raw'):
     module = provider()
     calls = []
     method = module.HYV4FlashAiterW4A8Method.__new__(module.HYV4FlashAiterW4A8Method)
-    method.moe = SimpleNamespace(tp_size=4, moe_backend='aiter', max_num_tokens=64, experts_per_token=2)
+    method.moe = SimpleNamespace(tp_size=4, moe_backend='aiter', max_num_tokens=64,
+                                 experts_per_token=2, moe_parallel_config=SimpleNamespace(use_ep=False))
     method.hidden = method.intermediate = 8
     method._weights_processed = False
     method._graph_admitted = True
@@ -292,3 +293,59 @@ def test_dummy_ids_preserve_valid_routes_and_fill_distinct_free_ids(experts, top
     assert bool(((result >= 0) & (result < experts)).all())
     ordered = result.sort(1).values
     assert bool((ordered[:, 1:] != ordered[:, :-1]).all())
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_ep_global_routes_and_local_config(monkeypatch, rank):
+    _, method, layer, calls, _ = fixture(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device:
+                        SimpleNamespace(gcnArchName="gfx936", multi_processor_count=80))
+    method._expert_parallel = True
+    method.moe.moe_parallel_config.use_ep = True
+    method.moe.tp_size = 1
+    method.moe.ep_rank = rank
+    method.moe.ep_size = 4
+    method.moe.num_logical_experts = 512
+    layer.expert_map = torch.full((512,), -1, dtype=torch.int32)
+    layer.expert_map[rank * 128:(rank + 1) * 128] = torch.arange(128)
+    # An EP rank owns the full intermediate dimension of each local expert.
+    method.intermediate = 32
+    for field in (layer.w13_weight_packed, layer.w13_weight_scale):
+        field.data = field.data.repeat(1, 4, 1)
+    layer.w2_weight_packed.data = layer.w2_weight_packed.data.repeat(1, 1, 4)
+    for name, value in layer.named_parameters():
+        value.data = value.data.repeat(64, *([1] * (value.ndim - 1)))
+    method.process_weights_after_loading(layer)
+    ids = torch.tensor([[511, 0], [128, 255], [-1, -1]], dtype=torch.int32)
+    x = torch.ones(3, 8, dtype=torch.bfloat16)
+    x[-1].fill_(float("nan"))
+    method.apply(layer, x, torch.ones(3, 2), ids, None, None)
+    plans = [c[1][1:3] for c in calls if c[0] == "config"]
+    assert plans and all(plan == (128, 16) for plan in plans)
+    assert len([c for c in calls if c[0] == "execute"]) == 4
+    _, args, kwargs = calls[-1]
+    assert kwargs["global_num_experts"] == 512
+    assert kwargs["expert_map"] is layer.expert_map
+    assert torch.equal(args[4][:2], ids[:2])
+    assert not args[0][-1].any() and not args[3][-1].any()
+
+
+def test_ep_refuses_mask_in_place_of_map(monkeypatch):
+    _, method, layer, _, _ = fixture(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device:
+                        SimpleNamespace(gcnArchName="gfx936", multi_processor_count=80))
+    method._expert_parallel = True
+    method.moe.ep_size = 4
+    method.moe.ep_rank = 0
+    layer.expert_map = torch.ones(512, dtype=torch.int32)
+    with pytest.raises(ValueError, match="canonical linear"):
+        method.process_weights_after_loading(layer)
+
+
+def test_ep_gate_and_up_tiles_keep_corresponding_scale_rows():
+    x = torch.arange(3 * 2 * 16 * 2).view(3, 32, 2)
+    y = provider()._split_gate_up(x, 4)
+    assert y.shape == (4, 3, 8, 2) and y.is_contiguous()
+    for i in range(4):
+        assert torch.equal(y[i, :, :4], x[:, 4*i:4*i+4])
+        assert torch.equal(y[i, :, 4:], x[:, 16+4*i:20+4*i])

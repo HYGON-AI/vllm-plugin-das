@@ -123,19 +123,43 @@ def _w4a8_config(query, tokens, experts, intermediate, hidden, topk, quant_type,
     return config
 
 
+def _split_gate_up(tensor, parts):
+    # CT stores the two projections consecutively per expert. Each local
+    # tile must include the matching rows of both projections and scales.
+    experts, rows, tail = tensor.shape
+    return (tensor.view(experts, 2, parts, rows // (2 * parts), tail)
+            .permute(2, 0, 1, 3, 4).contiguous()
+            .view(parts, experts, rows // parts, tail))
+
+
 class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
     """Use the exact CT loader ABI and a single postload native packed owner."""
 
+    _supports_ep = True
     _use_packed_routes = False
+    _expert_parallel = False
 
     def _check_graph_worker(self, device):
         from .fullgraph_runner import _require_qualified_graph_worker
 
-        _require_qualified_graph_worker(self.moe.tp_size, device)
+        if self._expert_parallel:
+            props = torch.cuda.get_device_properties(device)
+            if (props.gcnArchName.split(':')[0], props.multi_processor_count) != ('gfx936', 80):
+                raise NotImplementedError('Flash W4A8 EP requires gfx936/80CU')
+        physical_tp = self.moe.ep_size if self._expert_parallel else self.moe.tp_size
+        _require_qualified_graph_worker(physical_tp, device)
+
+    @property
+    def _partitions(self):
+        # EP changes expert ownership, not the intermediate quantization
+        # domain. Use the same 384-channel blocks as TP4 on gfx936. This
+        # also avoids relying on a vendor plan for N=K=1536.
+        return self.moe.ep_size if self._expert_parallel else 1
 
     def _config_for_tokens(self, tokens):
         return shared_plan(
-            self._api.config, _w4a8_config, tokens, self._experts, self.intermediate,
+            self._api.config, _w4a8_config, tokens, self._experts,
+            self.intermediate // self._partitions,
             self.hidden, self.moe.experts_per_token, self._api.w4a8, self._api.moe_c,
         )
 
@@ -152,6 +176,9 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         self._raw_offload = _validate_aiter_w4a8_weight_residency(
             get_current_vllm_config()
         )
+        self._expert_parallel = self.moe.moe_parallel_config.use_ep
+        if self._expert_parallel and self._raw_offload:
+            raise NotImplementedError('Flash W4A8 EP requires resident expert weights')
         return super().create_weights(layer, *args, **kwargs)
 
     def validate_weight_update(self, layer, *, operation):
@@ -167,6 +194,18 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             raise NotImplementedError('Flash AITER W4A8 requires gfx938 or gfx936')
         if self._graph_admitted:
             self._check_graph_worker(layer.w13_weight_packed.device)
+        if self._expert_parallel:
+            # The AITER sorter consumes global IDs and a canonical -1/local
+            # map. Reject 0/1 masks and shuffled ownership before capture.
+            mapping = layer.expert_map
+            start = self.moe.ep_rank * 128
+            expected = torch.full((512,), -1, dtype=torch.int32,
+                                  device=layer.w13_weight_packed.device)
+            expected[start:start + 128] = torch.arange(128, device=expected.device)
+            if (mapping is None or mapping.dtype != torch.int32
+                    or mapping.device != expected.device or not mapping.is_contiguous()
+                    or not torch.equal(mapping, expected)):
+                raise ValueError('Flash W4A8 EP requires the canonical linear expert map')
         super().process_weights_after_loading(layer)
         self._weights_processed = False
         raw_offload = getattr(self, '_raw_offload', False)
@@ -201,13 +240,27 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 max_num_tokens=self.moe.max_num_tokens,
             )
         else:
-            w1, w2 = api.prepare(w1.view(torch.int8), w2.view(torch.int8),
-                                 vendor_config)
+            scale1 = layer.w13_weight_scale
+            if self._expert_parallel:
+                # Store a single contiguous owner for each parameter.
+                # Prepare the slices once. Forward only reads aliased views.
+                parts = self._partitions
+                gates = _split_gate_up(w1, parts)
+                downs = (w2.view(experts, self.hidden, parts, -1)
+                         .permute(2, 0, 1, 3).contiguous())
+                scale1 = _split_gate_up(scale1, parts).view_as(scale1)
+                packed = [api.prepare(g.view(torch.int8), d.view(torch.int8), vendor_config)
+                          for g, d in zip(gates, downs)]
+                w1 = torch.stack([p[0] for p in packed])
+                w2 = torch.stack([p[1] for p in packed])
+            else:
+                w1, w2 = api.prepare(w1.view(torch.int8), w2.view(torch.int8),
+                                     vendor_config)
             # Native W4A8 expands signed nibbles into the high bits of INT8.
             # Compensate x16 exactly once, in FP32 channel scales at postload.
             prepared = SimpleNamespace(
                 layout='moe_c_w4a8',
-                w1_scale=(layer.w13_weight_scale.float() / 16).contiguous(),
+                w1_scale=(scale1.float() / 16).contiguous(),
                 w2_scale=(layer.w2_weight_scale.float() / 16).contiguous(),
             )
         if raw_offload and prepared.layout != 'raw':
@@ -221,6 +274,9 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         # its Python owner; the uint8 native views alias these same bytes.
         owned1 = w1.view(layer.w13_weight_packed.dtype)
         owned2 = w2.view(layer.w2_weight_packed.dtype)
+        if self._expert_parallel:
+            owned1 = owned1.view_as(layer.w13_weight_packed)
+            owned2 = owned2.view_as(layer.w2_weight_packed)
         layer.w13_weight_packed.data = owned1
         layer.w2_weight_packed.data = owned2
         layer.w13_weight_scale.data = prepared.w1_scale
@@ -295,7 +351,11 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             raise RuntimeError('Eager AITER W4A8 configuration cannot capture a Graph')
         if x.shape[0] == 0:
             return torch.empty_like(x)
+        # Plan GEMMs with local E=128, but validate routes in the global
+        # domain so remote experts and Graph padding remain distinguishable.
         experts = layer.w13_weight_packed.shape[0]
+        if self._expert_parallel:
+            experts = self.moe.num_logical_experts
         values, weights, ids, active = self._prepare_routes(
             x, topk_weights, topk_ids, experts,
         )
@@ -312,6 +372,26 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 quant_type=self._api.quant_type, quant_dtype_a=torch.int8,
                 gemm1_limit=self._limit, prepared=None, **scales,
             )
+        elif self._expert_parallel:
+            config = self._config_for_tokens(x.shape[0])
+            scales = layer.w13_weight_scale.view(self._partitions, self._experts, -1, 1)
+            # Sum local tiles in FP32. Core still owns the one cross-rank
+            # reduction of the routed output (including all-remote rows).
+            result = None
+            for i in range(self._partitions):
+                partial = self._api.execute(
+                    values, native_weights[0][i], native_weights[1][i], weights, ids,
+                    moe_config=config, activation='silu',
+                    w1_scale=scales[i], w2_scale=layer.w2_weight_scale,
+                    use_weight_shuffle=True, output_dtype=torch.bfloat16,
+                    gemm1_limit=self._limit, global_num_experts=experts,
+                    expert_map=layer.expert_map,
+                )
+                if result is None:
+                    result = partial.float()
+                else:
+                    result.add_(partial)
+            result = result.to(x.dtype)
         else:
             result = self._api.execute(
                 values, *native_weights, weights, ids,

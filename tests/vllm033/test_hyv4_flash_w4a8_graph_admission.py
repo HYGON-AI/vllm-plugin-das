@@ -246,3 +246,42 @@ def test_image_prefix_graph_rejects_unqualified_dfly(api, field, value):
     setattr(cfg.speculative_config, field, value)
     with pytest.raises(NotImplementedError):
         validate(api, cfg)
+
+
+def _ep_config():
+    cfg = current()
+    cfg.parallel_config.enable_expert_parallel = True
+    cfg.parallel_config.expert_placement_strategy = "linear"
+    cfg.parallel_config.all2all_backend = "allgather_reducescatter"
+    cfg.kernel_config = NS(moe_backend="aiter")
+    cfg.attention_config = NS(hisparse_config=NS())
+    cfg.kv_transfer_config = NS(
+        kv_connector="HCUHiSparseConnector",
+        kv_connector_module_path="hcu_vllm_das.models.hy_v4_flash.hisparse_planner_compat",
+    )
+    return cfg
+
+
+def test_ep_only_for_w4a8(api):
+    cfg = _ep_config()
+    assert validate(api, cfg)
+    with pytest.raises(NotImplementedError):
+        api[0].validate_flash_quant_parallelism(cfg)
+
+
+@pytest.mark.parametrize("part,key,value", [
+    ("parallel_config", "tensor_parallel_size", 8),
+    ("parallel_config", "expert_placement_strategy", "round_robin"),
+    ("parallel_config", "all2all_backend", "deepep_high_throughput"),
+    ("parallel_config", "data_parallel_size", 2),
+    ("parallel_config", "enable_eplb", True),
+    ("parallel_config", "use_sequence_parallel_moe", True),
+    ("kernel_config", "moe_backend", "auto"),
+    ("model_config", "enforce_eager", True),
+    ("attention_config", "hisparse_config", None),
+])
+def test_ep_rejects_unsupported_topology(api, part, key, value):
+    cfg = _ep_config()
+    setattr(getattr(cfg, part), key, value)
+    with pytest.raises(NotImplementedError):
+        validate(api, cfg)
