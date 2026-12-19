@@ -18,7 +18,10 @@ def activate(context):
     from .moe.qwen4_softmax import install_qwen4_packed_dp_router
     from .qwen4_mtp_local_argmax import install as install_mtp_local_argmax
 
+    from . import qwen4_aux
+
     install()
+    qwen4_aux.install()
     install_bf16_reader()
     install_qwen4_packed_dp_router()
     install_mtp_local_argmax()
