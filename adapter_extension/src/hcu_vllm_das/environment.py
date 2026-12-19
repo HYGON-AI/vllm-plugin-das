@@ -264,9 +264,16 @@ def register_compile_factors(vllm_envs: object) -> None:
         _GDN_DECODE_BACKEND_COMPILE_FACTOR: gdn_decode_compile_identity,
         _GDN_MODEL_ROUTING_COMPILE_FACTOR: gdn_model_routing_compile_identity,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
-        # Ray DP forwards registered variable names from the driver's
-        # environment. Register the actual switch with the normalized getter.
+        # Core validates public names and Ray forwards registered variables.
+        # Use the same effective getters as the compile factors so a disabled
+        # master masks child settings in the cache key as well as dispatch.
         _MASTER_SWITCH: optional_custom_ops_allowed,
+        _RMS_NORM_SWITCH: rms_norm_enabled,
+        _GEMMA_RMS_NORM_SWITCH: gemma_rms_norm_enabled,
+        _RMS_NORM_GATED_SWITCH: rms_norm_gated_enabled,
+        _CAUSAL_CONV1D_SWITCH: causal_conv1d_enabled,
+        _GDN_PREFILL_BACKEND_SWITCH: gdn_prefill_backend,
+        _GDN_DECODE_BACKEND_SWITCH: gdn_decode_backend,
         _SHARED_OVERLAP_SWITCH: shared_expert_overlap_mode,
         "VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE": shared_expert_overlap_mode,
     }

@@ -83,3 +83,7 @@ class Qwen4ExpForConditionalGeneration(
 class Qwen4ExpMTP(_PLECheckpointLoader, CoreQwen4ExpMTP):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        if current_platform.is_rocm():
+            from .mtp_int8 import configure_mtp_fc_hidden
+
+            configure_mtp_fc_hidden(self.model)

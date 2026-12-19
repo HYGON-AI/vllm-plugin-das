@@ -15,7 +15,7 @@ contract raises ``GdnAbiError`` instead of silently falling back.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import partial
 import hashlib
@@ -361,6 +361,28 @@ def make_aiter_gdn_resolver(
     return resolve
 
 
+def _bolt_import_scope(importer: Callable[[str], object]):
+    # GDN preflight is the first BoltOps consumer on gfx936, before INT8
+    # registration. Do not let unverified modules enter the import cache.
+    if importer is not importlib.import_module:
+        return nullcontext()
+
+    from .environment import gdn_master_enabled
+
+    if not gdn_master_enabled():
+        return nullcontext()
+
+    from hcu_adapter.bridges.vllm import detect_hcu
+
+    device = detect_hcu()
+    if not device.detected or device.architecture != "gfx936":
+        return nullcontext()
+
+    from .moe.minimax_int8_boltops import verified_imports
+
+    return verified_imports()
+
+
 def make_boltops_gdn_resolver(
     name: str,
     importer: Callable[[str], object] = importlib.import_module,
@@ -374,15 +396,17 @@ def make_boltops_gdn_resolver(
         nonlocal kernel, resolved
         if resolved:
             return kernel
-        try:
-            module = importer(_BOLTOPS_MODULE)
-        except ModuleNotFoundError as exc:
-            if exc.name not in {"boltops", "boltops.fla", _BOLTOPS_MODULE}:
-                raise
-            resolved = True
-            return None
+        with _bolt_import_scope(importer):
+            try:
+                module = importer(_BOLTOPS_MODULE)
+            except ModuleNotFoundError as exc:
+                if exc.name not in {"boltops", "boltops.fla", _BOLTOPS_MODULE}:
+                    raise
+                resolved = True
+                return None
 
-        candidate = getattr(module, name, None)
+            # BoltOps resolves Triton helpers lazily via module.__getattr__.
+            candidate = getattr(module, name, None)
         if candidate is None:
             resolved = True
             return None
