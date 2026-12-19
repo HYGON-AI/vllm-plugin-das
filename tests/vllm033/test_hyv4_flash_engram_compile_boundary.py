@@ -34,6 +34,159 @@ class NativeEngramBoundaryContracts(unittest.TestCase):
         print(lines[0])
 
 
+def _check_packed_projection(torch, production):
+    # Exercise the installed schema and fake kernel in a process with no GPU.
+    from unittest.mock import patch
+
+    name = "hcu_hyv4_flash_engram_project_reduce"
+    library = torch.library.Library("vllm", "IMPL", "CPU")
+    library.impl(name, production._project_reduce)
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    def project(x, weights, biases):
+        return torch.ops.vllm.hcu_hyv4_flash_engram_project_reduce(x, weights, biases)
+
+    def reduce(tensor):
+        calls.append(tuple(tensor.shape))
+        return tensor + 1
+
+    with (torch.inference_mode(), torch.random.fork_rng(devices=[]),
+          patch.object(production, "tensor_model_parallel_all_reduce", reduce)):
+        torch.random.default_generator.manual_seed(123)
+        weights = [torch.randn(3072, 32, dtype=torch.bfloat16) for _ in range(5)]
+        biases = [torch.randn(3072, dtype=torch.bfloat16) for _ in weights]
+        compiled = torch.compile(project, backend=backend, fullgraph=True, dynamic=True)
+        for rows in (6, 273, 274, 384, 768, 24):
+            calls = []
+            x = torch.randn(rows, 32, dtype=torch.bfloat16)
+            weights[-1] = torch.randn_like(weights[-1])
+            biases[0].add_(1)
+            actual = compiled(x, weights, biases)
+            expected = torch.cat([torch.nn.functional.linear(x, w, b)
+                                  for w, b in zip(weights, biases, strict=True)])
+            assert actual.is_contiguous() and torch.equal(actual, expected + 1)
+            assert calls == ([(5 * rows, 3072)] if rows <= 273 else [(rows, 3072)] * 5)
+        assert len(graphs) == 1
+
+    # Keep the CPU implementation registered while exercising real forward.
+    _check_tp4_collectives(torch, production)
+
+
+def _check_tp4_collectives(torch, production):
+    from types import SimpleNamespace as NS
+    from unittest.mock import patch
+
+    from vllm.compilation.caching import aot_compile_hash_factors
+    from vllm.config import VllmConfig
+
+    class Config(NS):
+        # Keep unrelated Core factors constant while exercising both real hashes.
+        compute_hash = VllmConfig.compute_hash
+
+        def __getattr__(self, key):
+            return None
+
+    fixed = NS(compute_hash=lambda: "fixed")
+    options = {"hyv4_flash_engram_cpu_offload": True}
+
+    def make_config():
+        return Config(
+            model_config=NS(hf_text_config=NS(hidden_size=3072, hc_mult=4),
+                            compute_hash=fixed.compute_hash),
+            load_config=NS(load_format="auto", compute_hash=fixed.compute_hash),
+            aux_output_config=fixed, observability_config=fixed,
+            additional_config=options,
+        )
+
+    cache = {}
+
+    class Embedding(torch.nn.Module):
+        # Keep the production partitioner, avoiding pinned allocations on CPU.
+        def __init__(self, sizes, dim, dtype, cpu_offload):
+            super().__init__()
+            self.tp_size = 4
+            self.head_start, self.head_end = production.head_range(
+                sizes, self.tp_size, production.get_tensor_model_parallel_rank()
+            )
+            self.dim = dim
+
+        def forward(self, hashes):
+            return torch.ones(hashes.shape[0], self.head_end - self.head_start, self.dim)
+
+    def reduce(tensor):
+        calls.append(tuple(tensor.shape))
+        return tensor
+
+    group = object()
+    props = NS(gcnArchName="gfx936", multi_processor_count=80)
+
+    def vote(value, op, group):
+        assert group is tp.cpu_group and op == torch.distributed.ReduceOp.MIN
+        assert value.device.type == "cpu" and value.numel() == 1
+        votes.append(value.item())
+        if not all_eligible:
+            value.zero_()
+
+    tp = NS(cpu_group=group)
+    hidden = torch.zeros(6, 4, 3072, dtype=torch.bfloat16)
+    hashes = torch.zeros(6, 16, dtype=torch.int32)
+    with (torch.inference_mode(), torch.random.fork_rng(devices=[]),
+          patch.object(production, "FlashEmbedding", Embedding),
+          patch.object(production, "_supports_packed_ar", return_value=True) as ar,
+          patch.object(production, "tensor_model_parallel_all_reduce", reduce),
+          patch.object(torch.cuda, "is_available", return_value=True),
+          patch.object(torch.cuda, "current_device", return_value=0),
+          patch.object(torch.cuda, "get_device_properties", return_value=props),
+          patch("vllm.distributed.get_tp_group", return_value=tp),
+          patch.object(torch.distributed, "all_reduce", vote),
+          patch.dict(os.environ)):
+        for sizes, widths, mode in (
+            ([199] * 6 + [149] * 4 + [101] * 6, [288, 288, 384, 576], "uneven"),
+            ([149] * 16, [384] * 4, "uniform"),
+            ([149] * 16, [384] * 4, "one_off"),
+            ([149] * 16, [384] * 4, "uniform"),
+            ([149] * 16, [384] * 4, "mixed"),
+            ([149] * 16, [384] * 4, "off"),
+            ([149] * 16, [384] * 4, "low_capacity"),
+        ):
+            all_eligible = mode == "uniform"
+            expected = [(30, 3072)] if all_eligible else [(6, 3072)] * 5
+            os.environ.pop("VLLM_HCU_USE_CUSTOM_OPS", None)
+            if mode == "off":
+                os.environ["VLLM_HCU_USE_CUSTOM_OPS"] = "0"
+            layout = NS(layer_ids=[0], primes=[[sizes]], head_dim=96)
+            for rank, width in enumerate(widths):
+                config = make_config()
+                if mode == "one_off" and rank == 3:
+                    os.environ["VLLM_HCU_USE_CUSTOM_OPS"] = "0"
+                calls, votes = [], []
+                ar.return_value = mode != "low_capacity" or rank != 3
+                props.gcnArchName = "gfx938" if mode == "mixed" and rank == 3 else "gfx936"
+                with patch.object(production, "get_tensor_model_parallel_rank", return_value=rank):
+                    model = production.FlashEngram(config, layout, 0, "engram").bfloat16()
+                    assert model.stop - model.start == width
+                    local = all_eligible or (mode in ("mixed", "low_capacity", "one_off")
+                                             and rank != 3)
+                    assert votes == [int(local)], (mode, rank, votes)
+                    model(hidden, hashes)
+                assert len(votes) == 1
+                assert calls == expected, (widths, rank, calls)
+                # Retain per-rank decisions across new instances, just like
+                # guard-free AOT reuse. Ranks 0-2 have identical local settings.
+                normal = config.compute_hash()
+                # Match Core's serialization before hashing. Mega AOT can
+                # include nested dictionaries among the Inductor factors.
+                aot = str(aot_compile_hash_factors(config))
+                for kind, key in (("normal", normal), ("aot", aot)):
+                    prior = cache.setdefault((rank, kind, key), calls)
+                    assert prior == expected, (kind, mode, rank, prior, expected)
+                assert options == {"hyv4_flash_engram_cpu_offload": True}
+
+
 def _native_cpu_child():
     assert os.environ.get("HCU_ENGRAM_CPU_BOUNDARY_CHILD") == "1"
     assert all(os.environ.get(key) == "-1" for key in MASKS)
@@ -170,6 +323,7 @@ def _native_cpu_child():
             pass
         else:
             raise AssertionError("dead hash owner accepted")
+    _check_packed_projection(torch, production)
     assert not torch.cuda.is_initialized()
     print("ENGRAM_CPU_RESULT=" + json.dumps(dict(
         graphs=len(graphs), live_replays=3, cuda_initialized=False,

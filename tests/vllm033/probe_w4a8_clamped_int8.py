@@ -69,7 +69,7 @@ def run(args, report):
     spec.loader.exec_module(module)
     candidate = module.clamped_int8_2304
     props = torch.cuda.get_device_properties(0)
-    assert props.gcnArchName.split(':')[0] == 'gfx938' and props.multi_processor_count == 64
+    assert props.gcnArchName.split(':')[0] == 'gfx938' and props.multi_processor_count in (64, 72)
     report['hardware'] = dict(name=props.name, arch=props.gcnArchName,
                               cus=props.multi_processor_count)
     torch.manual_seed(30419)

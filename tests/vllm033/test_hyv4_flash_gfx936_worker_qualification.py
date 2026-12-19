@@ -158,6 +158,7 @@ class WorkerQualificationTests(unittest.TestCase):
                     num_heads=4 if arch == 'gfx936' else 8,
                     _install_hisparse_hook=lambda: None)
                 with patch.dict(sys.modules, {
+                    'lightop.kvcache': None,
                     'hy4_worker_fixture': ModuleType('hy4_worker_fixture'),
                     'hy4_worker_fixture.fullgraph_runner': (
                         runner if arch == 'gfx936' else None)}):

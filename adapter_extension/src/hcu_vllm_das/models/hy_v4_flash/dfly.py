@@ -582,6 +582,15 @@ class HYV4DFlyForCausalLM(nn.Module):
         self.lm_head: ParallelLMHead | None = None
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.logits_processor.use_all_gather = True
+        # Resolve hardware once, outside the captured draft loop. The 120832
+        # token head has four equal 30208-token shards without padding.
+        from .tp_policy import agree_tp4_fast_path
+
+        self._wide_local_argmax = agree_tp4_fast_path(
+            vllm_config.parallel_config.tensor_parallel_size,
+            is_hcu_platform() and self.config.vocab_size == 120832,
+            require_80_cu=True,
+        )
 
     @classmethod
     def is_unused_checkpoint_weight(cls, name: str) -> bool:
@@ -621,8 +630,11 @@ class HYV4DFlyForCausalLM(nn.Module):
             callable(reduce_top_tokens)
             and is_hcu_platform()
             and hidden_states.dtype == torch.bfloat16
-            and 8 <= hidden_states.shape[0] <= 16
+            and 8 <= hidden_states.shape[0] <= 128
             and head is not None and head.tp_size == 4
+            and (hidden_states.shape[0] <= 16 or (
+                self._wide_local_argmax and head.org_vocab_size == 120832
+            ))
             and head.num_embeddings == head.org_vocab_size == processor.org_vocab_size
             and head.num_embeddings == 4 * head.num_embeddings_per_partition
             and processor.use_all_gather and processor.scale == 1.0

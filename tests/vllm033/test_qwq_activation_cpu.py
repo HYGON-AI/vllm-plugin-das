@@ -104,6 +104,39 @@ def run_in_fork(callback):
         process.join(5)
 
 
+@pytest.mark.parametrize("master,nn,qwq,distill", [
+    ("0", "1", False, False), ("1", "0", True, False), ("1", "1", True, True),
+])
+def test_qwen2_required_capabilities_follow_routes(activation, monkeypatch, master, nn, qwq, distill):
+    from hcu_adapter.extensions import ExtensionContext, RequiredExtensionError, activate_extensions
+    from hcu_vllm_das import distill_qwen_activation, qwen2_registry
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setenv("VLLM_USE_NN", nn)
+    spec = importlib.util.spec_from_file_location(
+        "hcu_vllm_das._distill_activation_cpu_test", distill_qwen_activation.__file__,
+    )
+    owner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(owner)
+    points = [
+        SimpleNamespace(name="das_hcu_qwq_dense", load=lambda: activation.owner.extension_spec),
+        SimpleNamespace(name="das_hcu_distill_qwen", load=lambda: owner.extension_spec),
+    ]
+    for capability, enabled in (("qwq-dense-nn-silu", qwq), ("distill-qwen-nn", distill)):
+        context = ExtensionContext("0.0.1", "0.33.0", requested_capabilities={capability})
+        if enabled:
+            reports = activate_extensions(context, points)
+        else:
+            with pytest.raises(RequiredExtensionError, match=capability) as error:
+                activate_extensions(context, points)
+            reports = error.value.reports
+        assert any(capability in report.capabilities for report in reports) == enabled
+    routes = qwen2_registry.routes()
+    assert routes["qwq-32b"][2]() == qwq
+    assert routes["deepseek-r1-distill-qwen-32b"][2]() == distill
+    assert len(activation.registrations) == 1
+
+
 def test_publication_is_idempotent_in_same_process(activation):
     activation.activate()
     publication = activation.owner._publication

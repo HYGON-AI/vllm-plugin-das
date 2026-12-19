@@ -8,8 +8,9 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 
-@pytest.mark.parametrize("resident,qualified", [(True, True), (True, False), (False, True)])
-def test_resident_graph_preserves_qualified_fp8_head_dispatch(monkeypatch, resident, qualified):
+@pytest.mark.parametrize("resident", [True, False])
+@pytest.mark.parametrize("grouped,h8", [(True, False), (False, True), (False, False)])
+def test_resident_graph_preserves_qualified_fp8_head_dispatch(monkeypatch, resident, grouped, h8):
     path = (Path(__file__).parents[2] / "adapter_extension/src/hcu_vllm_das"
             / "models/hy_v4_flash/sparse_backend.py")
     cls = next(node for node in ast.parse(path.read_text()).body
@@ -37,11 +38,11 @@ def test_resident_graph_preserves_qualified_fp8_head_dispatch(monkeypatch, resid
     device = object()
     owner = SimpleNamespace(
         _hcu_ops=object(), index_group=HiSparseGroup(), index_group_index=0,
-        _hcu_fp8_grouped_batch=qualified, _hcu_small_head_device=device,
+        _hcu_fp8_grouped_batch=grouped, _hcu_h8_decode=h8, _hcu_small_head_device=device,
         _hcu_query_concat_device=device, _hcu_fp8_ds_mla_writer=True,
         kv_cache_dtype='fp8_ds_mla', _hcu_use_resident_hisparse=False,
     )
     namespace[hook.name](owner)
     assert owner._hcu_use_resident_hisparse == resident
-    assert owner._hcu_small_head_device is (device if resident and qualified else None)
+    assert owner._hcu_small_head_device is (device if resident and (grouped or h8) else None)
     assert calls == ([] if resident else [(owner, layer_cache)])

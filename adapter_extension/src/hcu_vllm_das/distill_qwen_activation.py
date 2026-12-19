@@ -75,7 +75,7 @@ def extension_spec():
         name="das-hcu-distill-qwen-dense",
         api_version=1,
         priority=97,
-        capabilities=frozenset({"distill-qwen-nn"}),
+        capabilities=frozenset({"distill-qwen-nn"}) if distill_qwen_nn_enabled() else frozenset(),
         activate=activate,
         check_health=check_health,
     )

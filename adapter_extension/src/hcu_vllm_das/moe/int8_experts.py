@@ -64,11 +64,12 @@ def config_rejection(config):
             (2, 256, 256, 128, 2048, 512, 8),
             (8, 256, 256, 32, 4096, 2048, 8),
             (8, 192, 192, 24, 4096, 1536, 8),
+            (8, 256, 256, 32, 3072, 1536, 8),
         }
         if (m.in_dtype != torch.bfloat16 or (geometry not in profiles and not deepseek_v4)
                 or m.elastic_ep_max_dp_size not in (None, 1)):
-            return 'INT8 EP requires qualified EP2, MiMo EP8 or Hy3 EP8 geometry'
-        arches = (('gfx936',) if m.num_experts == 192 else ('gfx936', 'gfx938'))
+            return 'INT8 EP requires qualified EP2, MiMo EP8, Hy3 EP8, MiniMax EP8 or DeepSeek V4 EP8 geometry'
+        arches = ('gfx936',) if m.num_experts == 192 else ('gfx936', 'gfx938')
         if _device_architecture() not in arches:
             return 'INT8 EP worker architecture is not qualified for this profile'
     if m.aiter_fmoe_shared_expert_enabled:
@@ -118,6 +119,22 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
         )):
             raise ValueError('INT8 ASM requires symmetric weights/dynamic activations without bias')
         super().__init__(moe_config, quant_config)
+        self._triton_fallback = None
+        if published_architecture != 'gfx936':
+            return
+        from . import minimax_int8_boltops
+
+        if minimax_int8_boltops.target_geometry(moe_config, published_architecture):
+            from vllm.config import get_current_vllm_config
+            from ..int8_activation import check_minimax_fp32_request
+
+            vllm_config = get_current_vllm_config()
+            model_config = vllm_config.model_config
+            hf_config = getattr(model_config, 'hf_config', None)
+            check_minimax_fp32_request()
+            if (minimax_int8_boltops.enabled_for_model(hf_config)
+                    and vllm_config.parallel_config.expert_placement_strategy == 'linear'):
+                self._triton_fallback = minimax_int8_boltops.prepare()
 
     @staticmethod
     def is_supported_config(cls, moe_config, weight_key, activation_key, activation_format):
@@ -197,12 +214,16 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
             hidden_states=hidden_states, w1=w1, w2=w2, topk_weights=topk_weights,
             topk_ids=topk_ids, moe_config=self.moe_config, quant_config=self.quant_config,
             activation=activation, expert_map=expert_map, output_dtype=output.dtype,
+            # An explicit vendor solution takes precedence over the default
+            # ASM policy. MiniMax (H=3072) keeps its ASM-first EP8 path.
             asm_only=self.required_vendor_solution is None and not (
                 ep and self.moe_config.moe_parallel_config.ep_size == 8
+                and self.moe_config.hidden_dim != 3072
             ),
             required_vendor_solution=self.required_vendor_solution,
             allow_ep_global_profile=ep and self.moe_config.moe_parallel_config.ep_size == 2,
             output=output,
+            fallback_impl=self._triton_fallback,
         )
         if result is not output:
             output.copy_(result)

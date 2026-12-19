@@ -2,7 +2,7 @@
 """Lazy publication of the scoped QwQ model composition."""
 from .adapter_api import adapter_module
 from . import qwen2_registry
-from .environment import _flag
+from .environment import optional_custom_ops_allowed
 from hcu_adapter.extensions import ExtensionSpec, ExtensionCommitError
 ProcessLocalLifecycle = adapter_module("runtime_lifecycle").ProcessLocalLifecycle
 _lifecycle = ProcessLocalLifecycle(runtime_action="qwq-dense", error_type=ExtensionCommitError)
@@ -11,7 +11,7 @@ MODULE = "hcu_vllm_das.qwq_dense"
 FACTOR = "VLLM_HCU_QWQ_DENSE_POLICY"
 
 def enabled():
-    return _flag("VLLM_HCU_USE_CUSTOM_OPS", default=True)
+    return optional_custom_ops_allowed()
 
 def identity():
     from pathlib import Path
@@ -62,6 +62,6 @@ def install():
 
 def extension_spec():
     return ExtensionSpec(name="das-hcu-qwq-dense", api_version=1, priority=97,
-                         capabilities=frozenset({"qwq-dense-nn-silu"}),
+                         capabilities=frozenset({"qwq-dense-nn-silu"}) if enabled() else frozenset(),
                          activate=lambda context: install(),
                          check_health=check_health)

@@ -16,6 +16,17 @@ For the dense DeepSeek-R1-Distill-Llama-70B W8A8 TP2 port, read
 Qualify the existing E4M3 provider at the model's local 32-Q/4-KV/head-128
 geometry; do not introduce MoE/MLA providers or carry unrelated model commits.
 
+## K100_AI fallback on vLLM 0.33
+
+Port the 0.28 `VLLM_HCU_USE_CUSTOM_OPS=0` startup policy, not its platform
+class. Use `optional_custom_ops_allowed()` before optional probes, packing
+and publication; keep `custom_ops_enabled()` for explicit master opt-ins.
+Preserve the actual worker variable and normalized compilation factors.
+Keep mandatory ABI providers and explicit MoE backends outside the switch.
+See `adapter_extension/README.md` for scope. Compare fresh default/OFF
+processes with identical inputs on the target hardware; record startup and
+accuracy separately from CPU routing checks.
+
 ## Serial model queue and handoff
 
 For the shared nmz20 two-card queue, handle one model per Codex conversation.
@@ -124,6 +135,17 @@ For model-specific v0.33 port checks, use the [serving profiles](references/vllm
 for GLM-5.2 W4A8, GLM-4.7 W8A8, DeepSeek-R1 W4A8 and HY4 Flash. They record the
 validated server commands, provider ownership and the evidence to repeat after
 a Core, Adapter, Plugin or DTK upgrade.
+
+For MiniMax M2.5 Channel-INT8 EP8, compare the actual AITER fallback, not just
+the backend name. The v0.28 vendor dispatch uses complete BoltOps Triton MoE;
+Core's v0.33 fallback has different SiLU/INT8 rounding semantics. The scoped
+[BoltOps migration](references/minimax-m25-boltops.md) retains official loading,
+routing. Its prefix repair uses scoped public OOT layers to promote attention
+and final routed-expert TP reductions to FP32 while retaining BF16 outputs;
+do not mistake batch-shape-dependent BF16 reduction drift for KV corruption.
+Keep activation-only diagnostics distinct from a full
+fallback port, and require original-command service/Graph and complete HumanEval
+evidence before accepting the candidate. Kernel agreement alone is insufficient.
 
 ## v0.33 hybrid Mamba prefix caching
 

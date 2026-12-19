@@ -61,8 +61,14 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._use_compact_prefill = False
+        # Core disables mixed metadata globally under HiSparse. The SWA
+        # builder restores it after this constructor: its pages are GPU-only.
+        self._compact_window = (
+            self.use_hisparse and getattr(self, "_window_owned_kv", False)
+            and vllm_config.parallel_config.tensor_parallel_size == 4
+        )
         if (
-            self.fp8_use_mixed_batch and is_hcu_platform()
+            (self.fp8_use_mixed_batch or self._compact_window) and is_hcu_platform()
             and vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
             and fp8_fusions_enabled()
             and vllm_config.parallel_config.decode_context_parallel_size == 1
@@ -100,6 +106,10 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
         if offsets is None:
             return metadata
         rows = offsets[-1]
+        # A sliding request with a previous prefix may have evicted blocks.
+        # Only gather complete prompts; keep prefix/chunk extensions on FP8.
+        if self._compact_window and rows != metadata.num_actual_tokens - metadata.num_decode_tokens:
+            return metadata
         starts = torch.tensor(offsets[:-1], dtype=torch.int32, pin_memory=True).to(
             self.device, non_blocking=True
         )
@@ -137,6 +147,7 @@ class FlashSparseImpl(CoreSinkImpl):
         self._hcu_small_head_device = None
         self._hcu_small_head_counts = (8, 16)
         self._hcu_fp8_grouped_batch = False
+        self._hcu_h8_decode = False
         self._hcu_query_concat_device = None
         self._hcu_query_concat_op = None
         if self._hcu_ops is not None and torch.cuda.is_available():
@@ -152,6 +163,11 @@ class FlashSparseImpl(CoreSinkImpl):
                     parallel.tensor_parallel_size, arch,
                     getattr(properties, "multi_processor_count", None))
             if qualified_worker:
+                self._hcu_h8_decode = (
+                    arch == "gfx936" and parallel.tensor_parallel_size == 4
+                    and properties.multi_processor_count == 80
+                    and self.num_heads == 8 and self.kv_cache_dtype == "fp8_ds_mla"
+                )
                 self._hcu_fp8_grouped_batch = (
                     arch == "gfx936" and parallel.tensor_parallel_size == 4
                     and properties.multi_processor_count == 80
@@ -195,7 +211,7 @@ class FlashSparseImpl(CoreSinkImpl):
                 # This path uses the Core-resident slots wired before capture.
                 # The eager reader hook performs synchronous CPU validation.
                 self._hcu_use_resident_hisparse = True
-                if not self._hcu_fp8_grouped_batch:
+                if not (self._hcu_fp8_grouped_batch or self._hcu_h8_decode):
                     self._hcu_small_head_device = None
                 return
             self._hcu_small_head_device = None
@@ -436,6 +452,15 @@ class FlashSparseImpl(CoreSinkImpl):
         pages, block_stride_rows = _fp8_kv_pages(cache, block_size)
         if not self._use_fp8_small_heads(q.unsqueeze(0), pages, topk_indices.unsqueeze(0)):
             return fp8_fallback(q, cache, topk_indices, attn_metadata, kernel_metadata)
+        if not pages.is_contiguous():
+            # Core leaves 64-token caches strided. LightOp requires dense
+            # pages, so expose the physical span and remap slots below.
+            from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+
+            flat, block_stride_rows = flat_kv_row_view(cache, block_size)
+            pages = flat.view(-1, 64, 656)
+            if flat.shape[0] > torch.iinfo(torch.int32).max:
+                return fp8_fallback(q, cache, topk_indices, attn_metadata, kernel_metadata)
         gather = _get_compact_prefill_gather()
         _, workspace, *_ = current_workspace_manager().get_simultaneous(*self.workspace_specs)
         if gather is None or prefill.slots.numel() > workspace.shape[0]:
@@ -494,15 +519,32 @@ class FlashSparseImpl(CoreSinkImpl):
         heads = q.shape[1] if actual_num_heads is None else actual_num_heads
         if not 0 < heads <= q.shape[1]:
             raise ValueError("actual_num_heads must fit the query head layout")
-        kernel_heads = (heads + self.prefill_padding - 1) // self.prefill_padding * self.prefill_padding
+        padded_heads = (heads + self.prefill_padding - 1) // self.prefill_padding * self.prefill_padding
+        # Core gathers resident FP8 pages into a BF16 workspace for prefill.
+        # Keep its padded output ABI, but compute only the eight live heads.
+        native_h8 = (
+            self._hcu_h8_decode and self._hcu_use_resident_hisparse
+            and self._hcu_small_head_device == q.device
+            and heads == q.shape[1] == 8 and padded_heads == 64
+            and q.shape[2] == kv_c_and_k_pe_cache.shape[-1] == 576
+            and q.dtype == kv_c_and_k_pe_cache.dtype == torch.bfloat16
+            and topk_indices.shape == (q.shape[0], 2048)
+            and topk_indices.dtype == torch.int32 and q.shape[0] > 0
+            and not self.pcp_dcp_kv_gather
+        )
+        kernel_heads = heads if native_h8 else padded_heads
         sinks = self._sinks_for_query(q[:, :heads], 1, kernel_heads)
         # Never expose uninitialized workspace padding to the vendor kernel.
         q = q[:, :heads]
+        if native_h8:
+            q = q.contiguous()
+            if sinks is not None:
+                sinks = sinks.contiguous()
         if heads < kernel_heads:
             q = F.pad(q, (0, 0, 0, kernel_heads - heads))
         kv = kv_c_and_k_pe_cache.view(-1, 1, kv_c_and_k_pe_cache.shape[-1])
         if out is not None and (
-            out.shape != (q.shape[0], kernel_heads, 512)
+            out.shape != (q.shape[0], padded_heads, 512)
             or out.device != q.device or out.dtype != q.dtype
         ):
             raise ValueError("FlashMLA out must match the padded query output layout")
@@ -514,11 +556,15 @@ class FlashSparseImpl(CoreSinkImpl):
             attn_sink=sinks, topk_length=topk_length,
         )
         if out is not None:
-            out.copy_(result)
-            result = out
+            result = out[:, :kernel_heads].copy_(result)
         return result[:, :heads], lse[:, :heads]
 
     def _qualified_sparse_fp8_query_batch(self, q):
+        if getattr(self, "_hcu_use_resident_hisparse", False) and self.num_heads == 8:
+            # Only the resident DFly5 decode contract. Non-window requests
+            # retain their individual physical top-k rows and batch layout.
+            return (self._hcu_h8_decode and q.ndim == 4 and 1 <= q.shape[0] <= 128
+                    and q.shape[1:3] == (6, 8))
         return (q.ndim == 4 and q.shape[1] > 0 and (
             q.shape[0] == 1 or (getattr(self, "_hcu_fp8_grouped_batch", False)
                                 and 1 < q.shape[0] <= 4 and q.shape[1] <= 6)
@@ -554,6 +600,9 @@ class FlashSparseImpl(CoreSinkImpl):
         )
 
     def _use_fp8_small_heads(self, q, cache, indices):
+        if (getattr(self, "_hcu_use_resident_hisparse", False) and self.num_heads == 8
+                and (indices.ndim != 3 or indices.shape[-1] != 2048)):
+            return False
         # The public sparse API takes the real query head count. Qualification
         # covers the admitted gfx938/TP4 and gfx936/TP8 BF16 Q576 worker pairs;
         # other layouts retain Core's padding. No device/env probe during replay.
@@ -581,6 +630,28 @@ class FlashSparseImpl(CoreSinkImpl):
             and indices.dtype == torch.int32 and indices.device == q.device
             and indices.stride(-1) == 1
         )
+
+    def _small_head_schedule(self, q, pages, width):
+        # Sparse FP8 without topk_length uses a shape-only schedule. Keep its
+        # allocation inside the current FULL capture, never on the layer or
+        # Core's shared (possibly H64) metadata. No table or lengths are used.
+        if ((self._hcu_fp8_grouped_batch and q.shape[2] == 16 and width == 512)
+                or (self._hcu_use_resident_hisparse and self._hcu_h8_decode
+                    and q.shape[2] == 8 and width == 2048)):
+            from vllm.forward_context import get_forward_context, is_forward_context_available
+
+            context = get_forward_context() if is_forward_context_available() else None
+            # V2 passes NONE to both warmup and FULL capture. Only the
+            # latter runs on a capturing stream. PIECEWISE has its own scope.
+            mode = context.cudagraph_runtime_mode.name if context is not None else None
+            if mode == "FULL" or (mode == "NONE" and torch.cuda.is_current_stream_capturing()):
+                schedules = context.additional_kwargs.setdefault("hcu_hyv4_fp8_schedules", {})
+                stream = torch.cuda.current_stream(q.device)
+                key = (q.device.index, stream.cuda_stream, tuple(q.shape), pages.shape[1], width)
+                if key not in schedules:
+                    schedules[key], _ = self._hcu_ops.get_metadata()
+                return schedules[key]
+        return self._hcu_ops.get_metadata()[0]
 
     def _fp8_flash_mla_kernel(
         self,
@@ -612,9 +683,11 @@ class FlashSparseImpl(CoreSinkImpl):
         # IndexGroup paths may deliberately omit kernel metadata. A fresh
         # vendor scheduler is valid for sparse decode (no dummy tables needed).
         if kernel_metadata is None or use_small_heads:
-            # Core may already have initialized its shared scheduler for H64
-            # or a different top-k width. Never mutate/reuse it for real heads.
-            scheduler, _ = self._hcu_ops.get_metadata()
+            width = 512 if use_window_prefix else topk_indices.shape[-1]
+            scheduler = (
+                self._small_head_schedule(q, kv_c_and_k_pe_cache, width)
+                if use_small_heads else self._hcu_ops.get_metadata()[0]
+            )
             table = lengths = None
         else:
             scheduler = kernel_metadata.scheduler_metadata

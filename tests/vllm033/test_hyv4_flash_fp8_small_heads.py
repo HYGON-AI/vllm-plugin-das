@@ -50,7 +50,15 @@ class Tensor:
     def clone(self):
         return Tensor(self.shape, self.dtype, self.device, self)
 
-    def view(self, dtype):
+    def copy_(self, source):
+        assert self.shape == source.shape and self.dtype == source.dtype
+        self.parent.written = self.shape
+        return self
+
+    def view(self, dtype, *dims):
+        if dims:
+            assert dims[0] == 1 and len(dims) == 2
+            return Tensor((self.shape[0], 1, self.shape[-1]), self.dtype, self.device, self)
         assert dtype == "uint8"
         return Tensor(self.shape, dtype, self.device, self)
 
@@ -219,6 +227,80 @@ class SmallHeadContracts(unittest.TestCase):
         obj, q, cache, indices, metadata = values
         return obj._fp8_flash_mla_kernel(q, cache, indices, metadata)
 
+    def test_full_schedule_is_scoped_to_forward_stream_and_effective_shape(self):
+        context = NS(cudagraph_runtime_mode=NS(name="FULL"), additional_kwargs={})
+        forward = ModuleType("vllm.forward_context")
+        forward.get_forward_context = lambda: context
+        forward.is_forward_context_available = lambda: True
+        stream = NS(cuda_stream=7)
+        self.cuda.current_stream = lambda _: stream
+        window = self.make(16, 2048, window=True)
+        window[0]._hcu_fp8_grouped_batch = True
+        other = self.make(16, 2048, window=True)
+        other[0]._hcu_fp8_grouped_batch = True
+        resident = self.make(8, 2048)
+        resident[0]._hcu_h8_decode = resident[0]._hcu_use_resident_hisparse = True
+        resident[0].num_heads = 8
+        resident[1] = Tensor((2, 6, 8, 576))
+        resident[3] = Tensor((2, 6, 2048), "int32")
+
+        def schedule(args):
+            self.invoke(args)
+            return self.provider.calls[-1]["tile_scheduler_metadata"]
+
+        with patch.dict(sys.modules, {"vllm.forward_context": forward}):
+            first = schedule(window)
+            self.assertIs(first, schedule(other))
+            self.assertIsNot(first, window[-1].scheduler_metadata)
+            short = schedule(resident)
+            self.assertIsNot(first, short)
+            self.assertIs(short, schedule(resident))
+            other[1] = Tensor((1, 6, 16, 576))
+            other[3] = Tensor((1, 6, 2048), "int32")
+            self.assertIsNot(first, schedule(other))
+            stream.cuda_stream = 8
+            self.assertIsNot(first, schedule(window))
+            stream.cuda_stream = 7
+            context.additional_kwargs = {}
+            self.assertIsNot(first, schedule(window))
+            context.cudagraph_runtime_mode.name = "PIECEWISE"
+            self.assertIsNot(schedule(window), schedule(window))
+            # Core V2 invokes forward_fn(NONE) both for a warmup and inside
+            # the stream capture of a FULL descriptor. Replay runs no Python.
+            desc = NS(cg_mode=NS(name="FULL"))
+            capturing = False
+            self.cuda.is_current_stream_capturing = lambda: capturing
+
+            def forward_fn(mode):
+                context.cudagraph_runtime_mode = mode
+                context.additional_kwargs = {}
+                return (schedule(window), schedule(window),
+                        schedule(resident), schedule(resident))
+
+            def v2_forward(desc, capture):
+                nonlocal capturing
+                capturing = capture and desc.cg_mode.name == "FULL"
+                try:
+                    return forward_fn(NS(name="NONE"))
+                finally:
+                    capturing = False
+
+            warmup = v2_forward(desc, False)
+            self.assertIsNot(warmup[0], warmup[1])
+            self.assertIsNot(warmup[2], warmup[3])
+            count = len(self.provider.fresh)
+            captured = v2_forward(desc, True)
+            self.assertEqual(len(self.provider.fresh) - count, 2)
+            self.assertIs(captured[0], captured[1])
+            self.assertIs(captured[2], captured[3])
+            self.assertIsNot(captured[0], captured[2])
+            second = v2_forward(desc, True)
+            self.assertIsNot(second[0], captured[0])
+            self.assertIsNot(second[2], captured[2])
+            self.assertIsNot(schedule(window), schedule(window))
+            forward.is_forward_context_available = lambda: False
+            self.assertIsNot(schedule(window), schedule(window))
+
     def test_real_heads_and_independent_scheduler(self):
         for heads, width in ((8, 2048), (16, 512)):
             with self.subTest(heads=heads, width=width):
@@ -243,6 +325,36 @@ class SmallHeadContracts(unittest.TestCase):
                 self.assertEqual(lse.shape, (1, heads, 33))
                 self.assertEqual(obj.fp8_decode_padded_heads, 64)
                 self.assertEqual(metadata.scheduler_metadata.h_q, 64)
+
+    def test_resident_prefill_keeps_padded_workspace_and_owned_indices(self):
+        impl = self.make()[0]
+        impl.prefill_padding = 64
+        q = Tensor((129, 8, 576), contiguous=False)
+        kv = Tensor((8200, 576))
+        lengths = Tensor((129,), 'int32')
+        for resident, enabled, cp, width, expected in (
+            (True, True, False, 2048, 8), (False, True, False, 2048, 64),
+            (True, False, False, 2048, 64), (True, True, True, 2048, 64),
+            (True, True, False, 512, 64),
+        ):
+            impl._hcu_h8_decode = enabled
+            impl._hcu_use_resident_hisparse = resident
+            impl.pcp_dcp_kv_gather = cp
+            ids = Tensor((129, width), 'int32')
+            workspace = Tensor((129, 64, 512))
+
+            def sparse(x, cache, indices, scale, *, attn_sink, topk_length):
+                self.assertEqual(x.shape, (129, expected, 576))
+                self.assertEqual(attn_sink.shape, (expected,))
+                self.assertIs(topk_length, lengths)
+                self.assertIs(indices.parent.parent, ids)
+                return Tensor((129, expected, 512)), None, Tensor((129, expected), 'float32')
+
+            self.provider.sparse_fwd = sparse
+            y, lse = impl._bf16_flash_mla_kernel(q, kv, ids, lengths, out=workspace)
+            self.assertEqual(workspace.written, (129, expected, 512))
+            self.assertEqual(y.shape, (129, 8, 512))
+            self.assertEqual(lse.shape, (129, 8))
 
     def test_window_prefix_and_compressed_have_fresh_schedulers(self):
         window = self.make(16, window=True)

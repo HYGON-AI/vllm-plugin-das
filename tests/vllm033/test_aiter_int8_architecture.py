@@ -59,6 +59,20 @@ def _scenario_supported(architecture, drift="value"):
             # no private capability/entry-point requirement enables this owner.
             context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.33.0')
             owner.activate(context)
+            from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+            from vllm.model_executor.layers.linear import RowParallelLinear
+
+            row = RowParallelLinear.__new__(RowParallelLinear)
+            runner = MoERunner.__new__(MoERunner)
+            if architecture == 'gfx938':
+                assert type(row) is RowParallelLinear
+                assert row.forward.__func__ is RowParallelLinear.forward
+                assert type(runner) is MoERunner
+            else:
+                from hcu_vllm_das import minimax_precision
+
+                assert type(row) is minimax_precision.HcuMiniMaxRowParallelLinear
+                assert type(runner) is minimax_precision.HcuMiniMaxMoERunner
             registered = get_int8_moe_backend('aiter')
             assert registered is not None
             selected, cls = oracle.select_int8_moe_backend(config)
@@ -239,8 +253,8 @@ def test_asm_walk_keeps_loader_paths_and_rejects_directory_cycles(tmp_path):
         list(_asm_objects(root))
 
 
-def _scenario_route_source_drift():
-    """A changed integer route program must invalidate the real content factor."""
+def _scenario_native_identity(layout=None):
+    """Exercise INT8 file discovery and publication with native CPU fixtures."""
     import importlib
     from hcu_vllm_das import int8_activation as owner
     assert 'aiter.fused_moe_asm_wna16' not in sys.modules
@@ -269,10 +283,62 @@ def _scenario_route_source_drift():
         def acquire(name):
             return external[name] if name in external else importlib.import_module(name)
         with patch.object(owner,'import_module',side_effect=acquire):
-            with patch.dict(os.environ, {'AITER_ASM_DIR': str(codeobjects)}):
-                with pytest.raises(RuntimeError, match='native loader directory'):
+            if not layout:
+                with patch.dict(os.environ, {'AITER_ASM_DIR': str(codeobjects)}), \
+                     pytest.raises(RuntimeError, match='native loader directory'):
                     owner._prepare_identity(native,moe,'gfx936')
             with patch.dict(os.environ, {'AITER_ASM_DIR': jit.get_asm_dir()}):
+                if layout:
+                    from importlib.machinery import PathFinder
+                    from hcu_adapter.bridges import vllm as host
+                    from hcu_adapter.extensions import ExtensionContext
+                    from hcu_vllm_das.moe import minimax_int8_boltops as bolt
+
+                    paths = [str(root / name) for name in ('first', 'second')]
+                    for directory in paths:
+                        Path(directory).mkdir()
+                    if layout == 'module':
+                        (Path(paths[0]) / 'boltops.py').touch()
+                    elif layout in ('unreadable', 'late_unreadable'):
+                        package = Path(paths[0]) / 'boltops'
+                        package.mkdir()
+                        (package / '__init__.py').touch()
+                        (package / 'other_model.csv').touch()
+                    else:
+                        for directory in paths:
+                            (Path(directory) / 'boltops').mkdir()
+                    spec = PathFinder.find_spec('boltops', paths)
+                    assert spec is not None
+                    original_open = Path.open
+
+                    def checked_open(path, *args, **kwargs):
+                        if layout in ('unreadable', 'late_unreadable') and path == package / 'other_model.csv':
+                            raise PermissionError('unreadable optional CSV')
+                        return original_open(path, *args, **kwargs)
+
+                    with patch.object(bolt, 'find_spec', return_value=spec), \
+                         patch.dict(sys.modules, {chip.__name__: chip}), \
+                         patch.object(host, 'detect_hcu', return_value=host.HcuDetection(True, 'gfx936', '')):
+                        context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.33.0')
+                        if layout == 'late_unreadable':
+                            owner.activate(context)
+                            factor = owner.compile_factor()
+                            assert bolt.identity_files()
+                            with patch.object(Path, 'open', checked_open):
+                                assert owner.compile_factor() == factor
+                                with pytest.raises(RuntimeError, match='requires.*BoltOps'):
+                                    bolt.prepare()
+                                owner.check_health()
+                            assert owner.compile_factor() == factor
+                            return dict(registered=True)
+                        with patch.object(Path, 'open', checked_open):
+                            owner.activate(context)
+                        assert owner.require_published() == 'gfx936'
+                        assert owner.compile_factor().startswith('int8-asm-v1:gfx936:')
+                        with pytest.raises(RuntimeError, match='requires.*BoltOps'):
+                            bolt.prepare()
+                        owner.check_health()
+                        return dict(registered=True)
                 identity,_,_,_=owner._prepare_identity(native,moe,'gfx936')
             identity.validate()
             Path(route.__file__).write_text('Changed CPU route source fixture')
@@ -282,7 +348,12 @@ def _scenario_route_source_drift():
 
 
 def test_route_program_source_changes_invalidate_prepared_content_identity():
-    assert _run_scenario('_scenario_route_source_drift')['route_source_drift_refused']
+    assert _run_scenario('_scenario_native_identity')['route_source_drift_refused']
+
+
+@pytest.mark.parametrize('layout', ['module', 'namespace', 'unreadable', 'late_unreadable'])
+def test_unsupported_boltops_does_not_prevent_int8_registration(layout):
+    assert _run_scenario('_scenario_native_identity', layout)['registered']
 
 
 @pytest.mark.parametrize('architecture,ep2', [('gfx936','admitted'),('gfx938','admitted')])

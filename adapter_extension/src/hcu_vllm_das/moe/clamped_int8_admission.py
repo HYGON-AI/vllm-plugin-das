@@ -119,7 +119,8 @@ def _native_provider(ops, weights, w1_scale, w2_scale, limit, *, masked):
         return None
     props = torch.cuda.get_device_properties(weights[0].device)
     supported = (props.gcnArchName.split(":")[0] == "gfx938"
-                 and props.multi_processor_count == 64)
+                 and (props.multi_processor_count == 64
+                      or (masked and experts in (16, 48) and props.multi_processor_count == 72)))
     return (ops.clamp_quant_ep if masked else ops.clamp_quant) if supported else None
 
 
