@@ -287,6 +287,41 @@ def _is_eligible_bf16_lm_head(
     )
 
 
+def _can_split_vocab(valid_n: int) -> bool:
+    return valid_n >= 131072 and valid_n % 256 == 0
+
+
+def _can_init_dp2_lm_head_comm(speculator) -> bool:
+    """Use only rank-uniform model/config facts before collective IPC setup."""
+    from vllm import envs
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    model = getattr(speculator, "model", None)
+    processor = getattr(model, "logits_processor", None)
+    head = getattr(model, "lm_head", None)
+    if (
+        not getattr(speculator, "use_local_argmax_reduction", False)
+        or getattr(speculator, "dp_size", 1) != 2
+        or envs.VLLM_BATCH_INVARIANT
+        or os.getenv("VLLM_HCU_DP_VOCAB_SPLIT_LM_HEAD", "1") == "0"
+        or os.getenv("VLLM_HCU_IPC_AGRS", "1") == "0"
+        or not getattr(processor, "_hcu_skinny_lm_head", False)
+        or getattr(head, "tp_size", None) != 1
+        or type(getattr(head, "quant_method", None)) is not UnquantizedEmbeddingMethod
+        or processor.soft_cap is not None
+        or processor.scale != 1.0
+        or processor.head_dtype not in (None, torch.bfloat16)
+    ):
+        return False
+    weight = getattr(head, "weight", None)
+    if weight is None or weight.dtype != torch.bfloat16 or weight.shape != (248320, 2048):
+        return False
+    valid_n = weight.shape[0] - head.shard_indices.num_org_vocab_padding
+    return _can_split_vocab(valid_n)
+
+
 def _init_dp2_lm_head_comm(device: torch.device):
     """Pre-initialize a dedicated 2-GPU HSW IPC comm on the DP group before graph capture."""
     global _DP2_LM_HEAD_COMM, _DP2_LM_HEAD_INIT_ATTEMPTED
@@ -356,10 +391,7 @@ def _install_dp2_draft_lockstep_hooks() -> None:
     @functools.wraps(orig_capture)
     def patched_capture(self, *args, **kwargs):
         # Local argmax bypasses Core's confidence update for adaptive verification.
-        if (
-            getattr(self, "use_local_argmax_reduction", False)
-            and getattr(self, "dp_size", 1) == 2
-        ):
+        if _can_init_dp2_lm_head_comm(self):
             _init_dp2_lm_head_comm(self.device)
         return orig_capture(self, *args, **kwargs)
 
@@ -474,6 +506,7 @@ def _bind_qwen4_processor(model_cls, processor_cls, apply_head, get_top_tokens):
         if type(processor) is processor_cls:
             processor._apply_head = apply_head.__get__(processor)
             processor.get_top_tokens = get_top_tokens.__get__(processor)
+            processor._hcu_skinny_lm_head = True
 
     init_with_skinny._hcu_skinny_lm_head = True
     model_cls.__init__ = init_with_skinny
@@ -536,8 +569,7 @@ def install_skinny_lm_head() -> None:
                 tp_size == 1
                 and _DP2_LM_HEAD_COMM is not None
                 and getattr(_TLS, "dp2_lockstep_draft_full", False)
-                and valid_n >= 131072
-                and (valid_n % 256) == 0
+                and _can_split_vocab(valid_n)
                 and 1 <= M <= 24
             ):
                 half = valid_n // 2
