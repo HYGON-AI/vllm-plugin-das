@@ -128,6 +128,10 @@ class HcuGPUWorker(Worker):
         super().load_model(load_dummy_weights=load_dummy_weights)
         from vllm_hcu.patch.worker import validate_worker_patches
         model_runner = getattr(self, "model_runner", None)
+        if not load_dummy_weights and os.getenv("VLLM_HCU_SHAOBO_QWEN35_FP8") == "1":
+            from vllm_hcu.model_executor.layers.shaobo_qwen35.binding import bind_runner
+
+            bind_runner(model_runner)
         from vllm_hcu.model_executor.layers.kimi_k3_mixed_precision import record_kimi_kda_offload_ownership
         record_kimi_kda_offload_ownership(getattr(model_runner, "model", None))
         get_draft_model = getattr(model_runner, "get_draft_model", None)
