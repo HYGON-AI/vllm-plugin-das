@@ -19,6 +19,7 @@ from vllm_hcu.model_executor.layers.shaobo_qwen35.tiles import FP8
 def dispatch_defaults(monkeypatch):
     monkeypatch.setattr(binding, "vllm_envs", NS(VLLM_BATCH_INVARIANT=False))
     monkeypatch.delenv("VLLM_HCU_GDN_DECODE_BACKEND", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_QUANTIZATION_GEMM", raising=False)
 
 
 def config():
@@ -33,7 +34,7 @@ def config():
         model_config=NS(
             hf_text_config=text, dtype=torch.bfloat16, quantization="compressed-tensors"
         ),
-        compilation_config=NS(mode=0),
+        compilation_config=NS(mode=0, is_custom_op_enabled=Mock(return_value=True)),
         speculative_config=NS(method="mtp", num_speculative_tokens=3),
         parallel_config=NS(
             tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1
@@ -103,15 +104,21 @@ def decoder_layer(*, full_attention):
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
     )
+    from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
     layer = torch.nn.Module()
     layer.mlp = torch.nn.Module()
     layer.mlp.gate_up_proj = channel_projection()
     layer.mlp.down_proj = channel_projection()
     if full_attention:
-        layer.self_attn = torch.nn.Module()
-        layer.self_attn.qkv_proj = channel_projection()
-        layer.self_attn.o_proj = channel_projection()
+        attn = object.__new__(Qwen3NextAttention)
+        torch.nn.Module.__init__(attn)
+        attn.attn_output_gate = True
+        attn.num_heads = 24
+        attn.head_dim = 256
+        attn.qkv_proj = channel_projection()
+        attn.o_proj = channel_projection()
+        layer.self_attn = attn
     else:
         gdn = object.__new__(QwenGatedDeltaNetAttention)
         torch.nn.Module.__init__(gdn)
@@ -258,6 +265,28 @@ def test_backend_controls_only_gdn_bindings(monkeypatch, runner, backend):
         assert (gdn._forward_method is not forward) == (backend is None)
     assert all(k.apply_scaled_mm is not mm for k, mm in kernels.items())
     assert "_apply_head" in vars(runner.model.logits_processor)
+
+
+@pytest.mark.parametrize("value", ["0", "false", "1"])
+@pytest.mark.parametrize("quant_enabled", [False, True])
+def test_fp8_binding_switches(monkeypatch, runner, value, quant_enabled):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_QUANTIZATION_GEMM", value)
+    op_enabled = runner.vllm_config.compilation_config.is_custom_op_enabled
+    op_enabled.return_value = quant_enabled
+    gemm_enabled = value == "1"
+    bind_quant = gemm_enabled and quant_enabled
+    kernels = {k: (k.apply_scaled_mm, k.quant_fp8.forward) for k in fp8_kernels(runner)}
+    binding.bind_runner(runner)
+    for kernel, (mm, quant) in kernels.items():
+        assert (kernel.apply_scaled_mm is not mm) == gemm_enabled
+        assert (kernel.quant_fp8.forward is not quant) == bind_quant
+    for layer in (*runner.model.model.layers, runner.speculator.model):
+        if hasattr(layer, "self_attn"):
+            assert ("forward" in vars(layer.self_attn)) == bind_quant
+    if gemm_enabled:
+        op_enabled.assert_called_once_with("quant_fp8")
+    assert "_apply_head" in vars(runner.model.logits_processor)
+    assert all("_forward_core" in vars(gdn) for gdn in gdn_methods(runner))
 
 
 def test_unsupported_gemm_preserves_arguments():

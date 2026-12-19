@@ -18,6 +18,8 @@ The tested configuration uses gfx946, HcuGPUModelRunnerV2, one rank, compressed-
 
 - `VLLM_BATCH_INVARIANT=1` disables all Shaobo bindings, including the vocabulary head and draft sampler. Split-K reductions can change floating-point accumulation order across batch sizes.
 - Before changing either model, the worker checks every target decoder layer. The MLP gate/up and down projections and the attention input and output projections (QKV/O or GDN QKVZ/out) must use the supported channel-FP8 kernel with E4M3 weights, one FP32 scale per output channel and dynamic per-token activation quantization. A missing or incompatible projection skips all bindings, even when the draft model uses channel FP8.
+- Set `VLLM_HCU_USE_CUSTOM_QUANTIZATION_GEMM=0` before startup to keep the original FP8 GEMM, per-token quantization and attention paths on both models. This disables Shaobo Split-K, tuned tiles, QKVZ padding and fused gate quantization. GDN, the BF16 head and draft sampling remain independently eligible.
+- If vLLM disables the `quant_fp8` custom op (for example, with `-quant_fp8`), both models keep their original activation quantization and attention methods. This also prevents fused gate quantization. Eligible FP8 GEMMs still follow the HCU GEMM switch.
 - Setting `VLLM_HCU_GDN_DECODE_BACKEND` explicitly leaves both GDN methods with the existing backend selector for all batches. This includes explicit `hcu-aiter`, `hcu-boltops` and `triton`. Other eligible optimizations remain active. Leave the variable unset to enable the Shaobo Q4 and prefill state paths.
 
 ### Optimizations
@@ -34,7 +36,7 @@ The tested configuration uses gfx946, HcuGPUModelRunnerV2, one rank, compressed-
 python3 -m pytest -q tests/model_executor/test_shaobo_qwen35.py
 ```
 
-With the GDN selector unset, check worker logs for `Shaobo Qwen3.5 plugin bindings` and `shaobo-dispatch`. These records include graph capture. Verify replay in a separate profiler run. A full steady decode step should contain 4 vocabulary projections, 48 strided recurrent updates and 268 FP8 projections across stock, tuned and split kernels. Count each split reduction separately. For 16, 32 and 64 requests expect three partial argmax kernels and three combines per full step.
+With custom quantized GEMM and `quant_fp8` enabled and the GDN selector unset, check worker logs for `Shaobo Qwen3.5 plugin bindings` and `shaobo-dispatch`. These records include graph capture. Verify replay in a separate profiler run. A full steady decode step should contain 4 vocabulary projections, 48 strided recurrent updates and 268 FP8 projections across stock, tuned and split kernels. Count each split reduction separately. For 16, 32 and 64 requests expect three partial argmax kernels and three combines per full step.
 
 For BS64 set `--max-num-seqs 64 --max-cudagraph-capture-size 256` with MTP3. A full step runs three 64-row draft projections and one native 256-row target projection. Check for `q4 64`, `gate-quant 256` and `draft-argmax 64` dispatch records. Look for `_copy_state` in a separate batched prefill window.
 

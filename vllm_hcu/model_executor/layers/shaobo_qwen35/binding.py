@@ -266,7 +266,13 @@ def bind_runner(runner):
     from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
     from .gdn import packed_forward, q4_impl
-    from .gemm import scaled_mm_impl
+
+    bind_gemm = envs.custom_quantization_gemm_enabled()
+    # The fused gate quantizes directly, bypassing QuantFP8.forward.
+    compilation = runner.vllm_config.compilation_config
+    bind_quant = bind_gemm and compilation.is_custom_op_enabled("quant_fp8")
+    if bind_gemm:
+        from .gemm import scaled_mm_impl
 
     models = (runner.model, runner.get_draft_model())
     modules = list(
@@ -278,7 +284,7 @@ def bind_runner(runner):
     plan = []
     seen = set()
     for layer in modules:
-        kernel = _channel(layer)
+        kernel = _channel(layer) if bind_gemm else None
         if kernel is not None and id(kernel) not in seen:
             seen.add(id(kernel))
             plan.append(
@@ -288,7 +294,7 @@ def bind_runner(runner):
                     scaled_mm_impl(kernel.apply_scaled_mm, _hit),
                 )
             )
-            if id(kernel.quant_fp8) not in seen:
+            if bind_quant and id(kernel.quant_fp8) not in seen:
                 seen.add(id(kernel.quant_fp8))
                 plan.append(
                     (kernel.quant_fp8, "forward", _quant(kernel.quant_fp8.forward))
@@ -307,7 +313,8 @@ def bind_runner(runner):
                 (layer, "_forward_method", packed_forward(layer, layer._forward_method))
             )
         elif (
-            isinstance(layer, Qwen3NextAttention)
+            bind_quant
+            and isinstance(layer, Qwen3NextAttention)
             and layer.attn_output_gate
             and layer.num_heads == 24
             and layer.head_dim == 256
