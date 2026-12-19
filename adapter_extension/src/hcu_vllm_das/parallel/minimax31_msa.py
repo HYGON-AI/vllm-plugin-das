@@ -54,6 +54,7 @@ class ForwardMetadata:
     page_table: torch.Tensor
     packed_kv_pages: torch.Tensor
     max_kv_len: int
+    q_lens_device: torch.Tensor | None = None
 
 
 def prepare_pcp_forward(page_table, request_ids, positions, request_seq_lens):
@@ -102,13 +103,21 @@ def _scalar(scale,device,name):
     return scale
 
 
+def _quantize_query(q, scale):
+    if _prefill_enabled():
+        from .minimax31_prefill_triton import quant_q
+        return quant_q(q, scale)
+    return (q.float() / scale).to(torch.float8_e4m3fn)
+
+
 class TeacherMSAPrefill:
-    def __init__(self,native,stage2_plan=None):
+    def __init__(self,native,stage2_plan=None, *, paged_prefill=None):
         required=('msa128_stage1_page_max','msa128_stage2_topk_select','msa128_expand_block_indexes','sparse_prefill_fwd')
         if not all(callable(getattr(native,k,None)) for k in required):
             raise ValueError('same-ABI MSA128 native extension with all four entrypoints is required')
         self.native=native
         self.stage2_plan=stage2_plan
+        self.paged_prefill = paged_prefill
 
     def write_gathered_main(self,k,v,slots,cache,*,k_scale,v_scale,writer):
         """Use the existing post-PCP-gather writer on the new physical view.
@@ -139,8 +148,11 @@ class TeacherMSAPrefill:
             raise ValueError('BF16 index mode does not consume FP8 scales')
         if (type(init_blocks) is not int or type(local_blocks) is not int or init_blocks<0 or local_blocks<0 or init_blocks+local_blocks>16):
             raise ValueError('forced prefix/local pages must be nonnegative and fit Top16')
+        q_lens, kv_lens = meta.q_lens_cpu, meta.kv_lens_cpu
+        if meta.q_lens_device is not None:
+            q_lens, kv_lens = meta.q_lens_device, meta.seq_lens
         score=self.native.msa128_stage1_page_max(index_q,index_cache.unsqueeze(1),meta.k_end,True,-1,
-            meta.q_lens_cpu,meta.kv_lens_cpu,None,meta.packed_kv_pages,meta.max_kv_len,index_q_scale,index_k_scale,True,False,False)
+            q_lens,kv_lens,None,meta.packed_kv_pages,meta.max_kv_len,index_q_scale,index_k_scale,True,False,False)
         if self.stage2_plan is not None and _prefill_enabled():
             from .minimax31_prefill_ops.prefill_stage2_runtime import select_scored_pages
             from .minimax31_prefill_triton import force_local_pages
@@ -168,14 +180,16 @@ class TeacherMSAPrefill:
             raise ValueError('expected BF16 Q and native selected int32[Q,4,16]')
         for s,n in ((q_scale,'Q'),(k_scale,'K'),(v_scale,'V'),(p_scale,'P')):_scalar(s,q.device,n+' scale')
         if q.shape[0]!=meta.k_end.numel():raise ValueError('query metadata rows disagree')
+        if self.paged_prefill is not None and q.shape[0] >= 2048:
+            q8 = _quantize_query(q, q_scale)
+            return self.paged_prefill(
+                q8, cache.key, cache.value, selected.contiguous(),
+                meta.k_end, meta.cu_q, meta.page_table, 128**-.5,
+                q_scale, k_scale, v_scale, p_scale,
+            )
         indices=self.native.msa128_expand_block_indexes(selected.contiguous(),True,meta.q_offsets,meta.seq_lens,
             meta.page_table,None,None,meta.cu_q,None,None,0)
-        if _prefill_enabled():
-            from .minimax31_prefill_triton import quant_q
-            q8=quant_q(q, q_scale)
-
-        else:
-            q8=(q.float()/q_scale).to(torch.float8_e4m3fn)
+        q8 = _quantize_query(q, q_scale)
         out,_,_=self.native.sparse_prefill_fwd(q8,cache.key,indices,128**-.5,128,None,None,cache.value,
                                              q_scale,k_scale,v_scale,p_scale)
         # Native applies all descales: no second scale fold or V multiply.
@@ -219,6 +233,9 @@ def ensure_native_cache(layer):
 
 def prepare_native_prefill(deployment):
     """Validate configured native libraries on the worker before serving."""
+    if deployment.msa_backend == "flash_mla_paged":
+        _get_adapter(None)
+        return
     if deployment.msa_extension_dir is None:
         if deployment.msa_stage2_receipt is not None:
             raise ValueError("MSA Stage2 requires msa_extension_dir")
@@ -230,10 +247,17 @@ def _get_adapter(extension_dir,stage2_receipt=None):
     global _ADAPTER, _ADAPTER_ROOT, _ADAPTER_STAGE2_RECEIPT
     import hashlib,importlib,importlib.metadata,json,sys
     from pathlib import Path
-    root=Path(extension_dir).resolve()
+    root = Path(extension_dir).resolve() if extension_dir is not None else None
     if _ADAPTER is not None:
         if root != _ADAPTER_ROOT or stage2_receipt != _ADAPTER_STAGE2_RECEIPT:
             raise RuntimeError('native MSA artifact changed; restart the engine')
+        return _ADAPTER
+    if root is None:
+        from flash_mla import cuda as native
+        paged = getattr(native, "msa128_paged_prefill", None)
+        if not callable(paged):
+            raise RuntimeError("flash_mla_paged requires FlashMLA with msa128_paged_prefill")
+        _ADAPTER = TeacherMSAPrefill(native, paged_prefill=paged)
         return _ADAPTER
     try:
         proof = json.loads((root.parent / "native_import_result.json").read_text())
@@ -286,10 +310,17 @@ def _forward_meta(sub,req_start,req_count):
     lengths=lens[req_start:req_start+req_count];offsets=starts[req_start:req_start+req_count]
     if len(lengths)!=req_count or sub.block_table.shape[0]!=req_count or any(n<=0 for n in lengths):
         raise RuntimeError('native MSA split metadata differs from planner rows')
-    owners=[];positions=[]
-    for row,(n,start) in enumerate(zip(lengths,offsets)):
-        owners.extend([row]*n);positions.extend(range(start,start+n))
-    meta=prepare_pcp_forward(sub.block_table,owners,positions,[s+n for s,n in zip(offsets,lengths)])
+    if _ADAPTER is not None and _ADAPTER.paged_prefill is not None:
+        # The planner already split the batch into contiguous request spans.
+        from .minimax31_prefill_ops.prefill_compact_meta import _build
+        from dataclasses import replace
+        meta = _build(sub.block_table, lengths, offsets)
+        meta = replace(meta, q_lens_device=meta.cu_q.diff())
+    else:
+        owners=[];positions=[]
+        for row,(n,start) in enumerate(zip(lengths,offsets)):
+            owners.extend([row]*n);positions.extend(range(start,start+n))
+        meta=prepare_pcp_forward(sub.block_table,owners,positions,[s+n for s,n in zip(offsets,lengths)])
     torch._assert_async((meta.seq_lens==sub.seq_lens).all(),'native MSA planner seq_lens mismatch')
     if hasattr(sub,'cu_seqlens_q'):
         torch._assert_async((meta.cu_q==sub.cu_seqlens_q).all(),'native MSA planner cu_seqlens mismatch')

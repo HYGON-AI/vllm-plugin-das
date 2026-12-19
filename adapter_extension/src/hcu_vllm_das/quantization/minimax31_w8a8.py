@@ -66,6 +66,10 @@ class MiniMax31HipBlasLtInt8Kernel(TritonInt8ScaledMMLinearKernel):
                                     quantizer="vllm.scaled_int8_quant")
         return out.view(*x.shape[:-1], n)
 
+    @staticmethod
+    def supports_prequantized_qkv_rows(rows):
+        return rows in (64, 128)
+
     def supports_prequantized_qkv(self, layer, device):
         w, ws, ins, izp, azp = self._get_layer_params(layer)
         return (
@@ -77,7 +81,7 @@ class MiniMax31HipBlasLtInt8Kernel(TritonInt8ScaledMMLinearKernel):
         )
 
     def apply_prequantized_qkv(self, layer, q, qs):
-        if (q.ndim != 2 or q.shape[0] not in (64, 128)
+        if (q.ndim != 2 or not self.supports_prequantized_qkv_rows(q.shape[0])
                 or not self.supports_prequantized_qkv(layer, q.device)):
             raise ValueError("unsupported MiniMax VERIFY prequantized QKV")
         w, ws, _, _, _ = self._get_layer_params(layer)

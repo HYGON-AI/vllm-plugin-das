@@ -24,7 +24,11 @@ def _lt_configuration():
     solution = solutions.get("8192")
     if solution is None:
         return None, None
-    path = (Path(os.environ["M31_CROSS_LT_DIR"]) / "lt_plans.so").resolve()
+    directory = os.environ.get("M31_CROSS_LT_DIR")
+    if directory is None:
+        # Current LightOp exposes the Lt plans from its installed extension.
+        return None, solution
+    path = (Path(directory) / "lt_plans.so").resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Missing Verify8 Lt plans library at {path}")
     return path, solution

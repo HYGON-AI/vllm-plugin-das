@@ -68,6 +68,8 @@ class StaticRoutedExperts(RoutedExperts):
         if placement is None or not isinstance(moe_config,StaticMoEConfig):raise ValueError('static expert construction requires explicit immutable contract')
         if (expert_map_manager.global_num_experts,expert_map_manager.local_num_experts)!=(128,16) or expert_map_manager.routing_tables is not None or expert_map_manager.rocm_aiter_enabled:raise ValueError('unexpected original expert manager')
         if quant_config.routed_backend!='deepgemm_hipc_v1':raise ValueError('static capacity is supported only by the HIPC runner')
+        from .minimax31_config import artifacts
+        self._prefill_expert_alignment = artifacts().prefill_expert_alignment
         self._static_placement=placement;self._static_layer_id=layer_id(layer_name);self._static_load_receipts={};self._static_pack_count=0
         manager=StaticExpertMapManager(max_num_batched_tokens=moe_config.max_num_tokens,top_k=4,global_num_experts=136,num_redundant_experts=8,num_expert_group=None,moe_parallel_config=moe_config.moe_parallel_config,placement_strategy='linear',enable_eplb=False,num_fused_shared_experts=0,rocm_aiter_enabled=False)
         self._static_local_owners=placement.local(self._static_layer_id,manager.ep_rank)
