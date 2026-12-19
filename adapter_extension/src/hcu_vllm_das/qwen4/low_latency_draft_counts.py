@@ -48,7 +48,7 @@ def enable():
         return
     _original=GPUModelRunner._get_num_drafted_and_verified
     source=inspect.getsource(_original)
-    # The source contract is qualified by the offline fixture before serving.
+    # The source contract is supported by the offline fixture before serving.
     GPUModelRunner._get_num_drafted_and_verified=functools.wraps(_original)(dispatch)
     _audit.update(enabled=True,source_sha256=hashlib.sha256(source.encode()).hexdigest())
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in native FlashAttention sparse-GQA for the qualified gfx936 QSA path.
+"""Opt-in native FlashAttention sparse-GQA for the supported gfx936 QSA path.
 
 Use the existing paged FP8 cache and request-relative indices verbatim. The
 selector, cache writer, output gate and metadata remain owned by the caller.

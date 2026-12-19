@@ -136,6 +136,6 @@ def snapshot(directory):
                          shape=list(x.shape), stride=list(x.stride()), sha256=digest,
                          finite=bool(torch.isfinite(cpu).all())))
     result = dict(audit=audit(), references=rows,
-                  scope='Idle-worker snapshot of retained draft graph input references. Only references whose hashes change across bracketing real requests are qualified as real request inputs.')
+                  scope='Idle-worker snapshot of retained draft graph input references. Only references whose hashes change across bracketing real requests are supported as real request inputs.')
     (target/'manifest.json').write_text(json.dumps(result, indent=2))
     return result

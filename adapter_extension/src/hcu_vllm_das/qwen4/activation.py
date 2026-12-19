@@ -63,6 +63,8 @@ def activate(context):
         "DAS_QWEN4_HT_SUM_EXACT": "1",
         "DAS_QWEN4_HT_TRANSPORT": "1",
         "DAS_QWEN4_HT_WIRE_I8": "1",
+        "DAS_QWEN4_HT_LOCAL_ROUTES": "1",
+        "DAS_QWEN4_HT_LOCAL_SUBMIT": "1",
         "HCU_QWEN4_INT8_LM_HEAD": "draft",
         "HCU_QWEN4_GFX936_INT8_DENSE_NATIVE_EPILOGUE": "1",
         "HCU_QWEN4_GFX936_INT8_DENSE": "1",
@@ -161,6 +163,8 @@ def activate(context):
             register_quantization_config(NAME)(Qwen4CTW4A8Config)
             _active = True
             check_health()
+            from .ht_worker_defaults import install_worker_defaults
+            install_worker_defaults()
         except Exception as error:
             raise ExtensionCommitError(
                 "Qwen4 registration failed; restart with a fresh process"

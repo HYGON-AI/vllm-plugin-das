@@ -8,7 +8,7 @@ _native=importlib.import_module('vllm.third_party.flash_linear_attention.ops.fus
 
 
 def supported(layer, mixed, a, b, metadata):
-    """Limit the allocation shortcut to the qualified FP8 fused-QKV path."""
+    """Limit the allocation shortcut to the supported FP8 fused-QKV path."""
     m = mixed.shape[0] if mixed.ndim == 2 else 0
     state = layer.kv_cache[1]
     indices = metadata.spec_state_indices_tensor

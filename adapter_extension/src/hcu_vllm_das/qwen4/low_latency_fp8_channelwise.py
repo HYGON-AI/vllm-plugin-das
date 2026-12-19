@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in native channelwise FP8 GEMM for qualified Qwen4 QKV layouts.
+"""Opt-in native channelwise FP8 GEMM for supported Qwen4 QKV layouts.
 
 Non-exact candidate: enable only after the full-model numerical/accuracy gate.
 The checkpoint FP8 bytes and per-token/per-channel FP32 scales are unchanged.
@@ -48,7 +48,7 @@ _shared_calls = Counter()
 
 
 def try_shared_mm(q, w, qs, ws):
-    """Qualified shared-expert shapes only; FP32 scales remain unchanged.
+    """Supported shared-expert shapes only; FP32 scales remain unchanged.
 
     Native accumulation is not bitwise identical. Default off until the model
     numerical/accuracy gate; no prepack or persistent activation/weight cache.
@@ -82,6 +82,6 @@ def try_shared_mm(q, w, qs, ws):
 def audit_shared():
     return dict(enabled=os.getenv('HCU_QWEN4_FP8_PREFILL_SHARED_CHANNELWISE', '0') == '1',
                 calls=dict(_shared_calls), exact=False, weight_prepack_bytes=0,
-                qualified_rows=[8192, 8397, 16384],
-                qualified_kn=[[2048, 1024], [512, 2048]],
+                supported_rows=[8192, 8397, 16384],
+                supported_kn=[[2048, 1024], [512, 2048]],
                 backend='lightop native hipBLASLt channelwise')

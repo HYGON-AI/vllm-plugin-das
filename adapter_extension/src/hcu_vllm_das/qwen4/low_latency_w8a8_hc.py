@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qualified opt-in BF16 HC projection fusion for Qwen4 SlimQuant W8A8."""
+"""Supported opt-in BF16 HC projection fusion for Qwen4 SlimQuant W8A8."""
 
 import os
 

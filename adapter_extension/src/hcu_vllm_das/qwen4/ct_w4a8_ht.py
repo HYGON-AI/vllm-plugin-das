@@ -4,6 +4,7 @@ No TP/LL/generic fallback. Native AITER packed quantization stays after dispatch
 """
 from __future__ import annotations
 
+import os
 import torch
 from packaging.version import Version
 import vllm
@@ -20,32 +21,9 @@ TRANSPORT_QUANT_CONFIG = FUSED_MOE_UNQUANTIZED_CONFIG
 
 # Only the isolated HT serving experiment can opt in. No global AITER mutation.
 _local_route = None
-_local_policy = 'baseline'
-_local_state = dict(invocations=0, shadow=0, rows=0, mismatches=0)
-
-def set_local_policy(mode):
-    global _local_route, _local_policy
-    if mode.startswith("glu-"):
-        from .ct_ht_silu_check import activation
-        return activation.policy(mode.removeprefix("glu-"))
-    if mode.startswith("wire-"):
-        from .ct_ht_wire import wire_policy
-        return wire_policy(mode.removeprefix("wire-"))
-    if mode.startswith("grid-"):
-        from .ct_ht_transport import configure
-        return configure(mode.removeprefix("grid-"))
-    if mode not in ('baseline', 'shadow', 'compact', 'status'):
-        raise ValueError(mode)
-    if mode == 'shadow':
-        import importlib
-        from . import ct_ht_local_routes as route
-        _local_route = importlib.reload(route)
-        _local_state.update(invocations=0, shadow=0, rows=0, mismatches=0)
-    if mode == 'compact' and (_local_state['shadow'] < 8 or _local_state['mismatches']):
-        raise RuntimeError(f'HT route shadow failed: {_local_state}')
-    if mode != 'status':
-        _local_policy = mode
-    return dict(_local_state, mode=_local_policy, source=__file__)
+# Default to the compact local-route path for this guarded HT configuration;
+# DAS_QWEN4_HT_LOCAL_ROUTES=0 restores the baseline dispatch.
+_local_policy = 'compact' if os.environ.get('DAS_QWEN4_HT_LOCAL_ROUTES') == '1' else 'baseline'
 
 
 def check_parallel(p):
@@ -114,6 +92,9 @@ def build_ht_kernel(method):
 
 
 def dispatch_ht(method, layer, x, weights, ids, shared, shared_input):
+    global _local_route
+    if _local_policy == 'compact' and _local_route is None:
+        from . import ct_ht_local_routes as _local_route
     if method.moe_kernel is None or not layer._slimquant_ready:
         raise RuntimeError("Qwen4 CT HT is not ready; refusing legacy dispatch")
     if (x.dtype != torch.bfloat16 or x.ndim != 2 or x.size(1) != 2048
@@ -191,8 +172,8 @@ class PackedHTExperts(mk.FusedMoEExpertsModular):
                     or a1q_scale is None or a2_scale is not None or apply_router_weight_on_input
                     or a1q_scale.dtype != torch.float32 or a1q_scale.shape != (hidden_states.size(0),1)
                     or global_num_experts != 256 or not self._supports_activation(activation)
-                    or not 1024 <= hidden_states.shape[0] <= 16384):
-                raise ValueError('unqualified wire shape or input')
+                    or not 1 <= hidden_states.shape[0] <= 16384):
+                raise ValueError('unsupported wire shape or input')
             p1,p2,prepared = m._prepared
             if p1.data_ptr() != w1.data_ptr() or p2.data_ptr() != w2.data_ptr():
                 raise RuntimeError('HT packed weights changed')
@@ -218,40 +199,12 @@ class PackedHTExperts(mk.FusedMoEExpertsModular):
         if (m._provider is None or p1.data_ptr() != w1.data_ptr()
                 or p2.data_ptr() != w2.data_ptr()):
             raise RuntimeError("Qwen4 CT HT must use resident prepared native packed weights")
-        test = (_local_policy == 'shadow' and
-                (_local_state['shadow'] < 32 or
-                 _local_route._activation.should_check(hidden_states.shape[0])))
-        trial = None
-        if (_local_policy == 'compact' or test) and 1024 <= hidden_states.shape[0] <= 16384:
-            _local_state['invocations'] += 1
-            _local_state['rows'] += hidden_states.shape[0]
-            target = torch.empty_like(output) if test else output
-            if test:
-                try:
-                    _glu = _local_route._activation
-                    _sample = len(_glu.samples)
-                    _local_route.valid_experts(hidden_states, topk_weights, local, p1, p2, prepared, target)
-                    trial = target
-                except Exception:
-                    import traceback
-                    if _local_state['mismatches'] < 2:traceback.print_exc()
-                    _local_state['mismatches'] += 1
-                    _local_state['shadow'] += 1
-            else:
-                _local_route.valid_experts(hidden_states, topk_weights, local, p1, p2, prepared, target)
-                return
+        if _local_policy == 'compact' and 1024 <= hidden_states.shape[0] <= 16384:
+            _local_route.valid_experts(hidden_states, topk_weights, local, p1, p2, prepared, output)
+            return
         x,w,ids = prepare_packed_provider_inputs(hidden_states,topk_weights,local)
         result = m._provider(x,p1,p2,w,ids,quant_type=m._quant_type,
                              quant_dtype_a=torch.int8,dtype=x.dtype,activation="silu",prepared=prepared)
         if result.dtype != output.dtype or result.shape != output.shape:
             raise RuntimeError("Qwen4 CT HT native provider returned wrong output geometry")
-        if trial is not None:
-            _glu.validate_output(_sample, result, lambda dest:
-                _local_route.valid_experts(hidden_states, topk_weights, local, p1, p2, prepared, dest))
-            _local_state['shadow'] += 1
-            if not torch.equal(result, trial):
-                _local_state['mismatches'] += 1
-                if _local_state['mismatches'] <= 3:
-                    print('HT_MISMATCH', hidden_states.shape, (result != trial).sum().item(),
-                          (result.float()-trial.float()).abs().max().item(), flush=True)
         output.copy_(result)

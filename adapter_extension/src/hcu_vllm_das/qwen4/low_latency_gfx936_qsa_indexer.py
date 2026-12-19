@@ -15,7 +15,7 @@ _widths = Counter()
 
 def wrap_select(original, bucket_tokens=512):
     if bucket_tokens != 512:
-        raise ValueError("gfx936 QSA indexer supports only the qualified 512-token bucket")
+        raise ValueError("gfx936 QSA indexer supports only the supported 512-token bucket")
 
     @wraps(original)
     def selected(q, k_cache, page_table, token_to_req, query_positions,

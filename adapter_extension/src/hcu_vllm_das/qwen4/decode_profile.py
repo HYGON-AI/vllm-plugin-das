@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Admission for the qualified Qwen4 dense INT8 and packed INT4 profiles."""
+"""Admission for the supported Qwen4 dense INT8 and packed INT4 profiles."""
 
 import os
 

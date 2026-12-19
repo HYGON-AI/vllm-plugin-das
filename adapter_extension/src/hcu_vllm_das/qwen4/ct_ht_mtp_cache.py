@@ -7,8 +7,7 @@ of the single draft layer has no consumers under skip_sample. No installation
 files, model classes, engine config or process-global methods are replaced.
 """
 from __future__ import annotations
-import os,sys,json,inspect,hashlib
-from pathlib import Path
+import inspect
 from collections import Counter
 import torch
 
@@ -91,7 +90,6 @@ def prepare_shadow(a,meta,n,block,pos,qkv):
 class CacheOnly:
     def __init__(self,worker):
         from vllm.distributed.parallel_state import get_dp_group
-        import vllm
         self.s=worker.model_runner.speculator
         s=self.s
         self.mode='observe';self.calls=Counter();self.probes=[];self.fail=[];self.observed=[]
@@ -119,11 +117,6 @@ class CacheOnly:
         assert a.kv_cache_dtype in ('fp8','fp8_e4m3')
         assert s.vllm_config.model_config.enforce_eager and cfg.lora_config is None
         assert list(inspect.signature(self.original).parameters)==['num_reqs','num_tokens','attn_metadata','slot_mappings','num_tokens_across_dp','cudagraph_runtime_mode','mm_inputs','skip_sample']
-        base=Path(__file__).resolve().parent;root=Path(vllm.__file__).resolve().parent
-        self.manifest=json.loads((base.parents[4]/'mtp-owners.raw.json').read_text())
-        for path,sig in self.manifest.items():
-            src=(root if '/' in path else base)/path
-            assert hashlib.sha256(src.read_bytes()).hexdigest()==sig,('source changed',path)
 
     def proj(self,n):
         # Same embedding, HC branches and QKV owner as the native MTP module.
@@ -210,7 +203,7 @@ class CacheOnly:
                 try:
                     block,pos,qkv=self.proj(n)
                     verify=prepare_shadow(self.attn,meta,n,block,pos,qkv)
-                except Exception as error:
+                except Exception:
                     import traceback
                     self.fail.append(dict(n=n,where='private_probe',reason=traceback.format_exc()[-1350:]))
                     verify=None

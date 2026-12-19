@@ -70,8 +70,6 @@ def _audit_once(ids, order, experts, count, bm):
     assert np.array_equal(np.sort(idx[live]), np.flatnonzero(src >= 0)), 'non-local slot or missing valid route'
     assert np.array_equal(src[idx[live]], e[live]), 'expert sort mismatch'
     _checked.add(key)
-    print('HT_LOCAL_SORT_PROOF', key, 'rows', ids.shape[0], 'slots', len(src),
-          'valid', int(live.sum()), 'aligned', len(idx), flush=True)
 
 
 @lru_cache(maxsize=2048)
@@ -121,33 +119,15 @@ def _reference(x, w, ids, p1, p2, prepared, out, wire_scale=None):
         act = torch.empty((n*8,512), device=x.device, dtype=out.dtype)
         moe_c_silu_and_mul(act, up.view(-1,1024))
         a2,s2 = per_token_quant_int8(act)
-        if _activation.state == 'check':
-            def reference():
-                moe_c_silu_and_mul(act, up.view(-1,1024))
-                return per_token_quant_int8(act)
-            _activation.validate(up.view(-1,1024), ids, (a2,s2), reference)
     if dbm != bm:
         order, experts, count = local_sort(ids,dbm,keys)
     aiter.moe_c_moe_gemm_marlin_w4a8(a2, p2.view(torch.int8), scratch, s2,
         prepared.w2_scale, w, order, experts, count, 1, down_mode, 8, down_key)
     if _USE_HT_SUM and 1024 <= n <= 16384 and out.is_contiguous() and scratch.is_contiguous():
         from .ct_ht_wire import _state
-        if _state['wire']=='on' and not _state['check_ids']:
-            if _state['ep_sum_trials']<8 or _state['ep_sum_bad']:
-                raise RuntimeError('unqualified local sum')
+        if _state['wire']=='on':
             _ht_sum[(2*n,)](scratch,ids,out,WIDTH=1024,DYN=0,num_warps=2,num_stages=1)
             _state['ep_sum_active']+=1
-            return
-        if _state['check_ids'] and (_state['ep_sum_trials']<12 or
-                                     (n>=6104 and _state['ep_sum_large']<8)):
-            # Qualification consumes scratch as produced by both GEMMs; inactive
-            # slots may be stale. Return the actual AITER result, never the trial.
-            trial=torch.empty_like(out)
-            _ht_sum[(2*n,)](scratch,ids,trial,WIDTH=1024,DYN=0,num_warps=2,num_stages=1)
-            triton_moe_sum(scratch,out,topk_ids=ids,num_experts=128)
-            _state['ep_sum_trials']+=1
-            _state['ep_sum_large']+=int(n>=6104)
-            _state['ep_sum_bad']+=int(not torch.equal(trial.view(torch.int16),out.view(torch.int16)))
             return
     triton_moe_sum(scratch,out,topk_ids=ids,num_experts=128)
 

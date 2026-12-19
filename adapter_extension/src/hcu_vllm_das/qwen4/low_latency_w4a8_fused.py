@@ -185,10 +185,10 @@ def pair_quant_shared_down(first,shared_up,down,scales,x,gate):
 def block(x,gate,w1,w2,prepared,up,ups,down,downs,shared_gate,*,renormalize=True,padding=None,canonical_scales=False):
     from hcu_vllm_das.qwen4.low_latency_moe_finish_candidate import moe_sum_shared
     assert x.shape==(3,2048)
-    m=3;topk=8;n=1024;k=2048;split=8
+    m=3;topk=8;n=1024;k=2048
     configs=[moec.try_get_optimal_moe_config_marlin(w1.shape,w2.shape,topk,'int8_w4a8',m,is_bottom=b,use_moe_wna16_cuda=True) for b in [False,True]]
     assert all(c['BLOCK_SIZE_M']==16 for c in configs)
-    # Qualified gfx938 N=2048/K=512 channelwise native down profile.
+    # Supported gfx938 N=2048/K=512 channelwise native down profile.
     configs[1]=dict(configs[1],MODE=21201102)
     p,dq,ds,rq,rs=project_and_quant(x,gate)
     q,s,weights,ids,sorted_ids,experts,count,shared_up=finish_route_shared_up(

@@ -64,3 +64,19 @@ if current_platform.is_rocm():
 
     from .low_latency_step_metadata import enable as _enable_step_metadata_fusion
     _enable_step_metadata_fusion()
+
+    from .ct_ht_gdn_state_read import install_model as _install_ht_state_read
+    _install_ht_state_read(Qwen4ExpForCausalLM)
+    _install_ht_state_read(Qwen4ExpForConditionalGeneration)
+
+    from .ht_delta_h_default import install_model as _install_ht_delta_h
+    _install_ht_delta_h(Qwen4ExpForCausalLM)
+    _install_ht_delta_h(Qwen4ExpForConditionalGeneration)
+
+    from .ht_native_chunk_o import install_model as _install_ht_chunk_o
+    _install_ht_chunk_o(Qwen4ExpForCausalLM)
+    _install_ht_chunk_o(Qwen4ExpForConditionalGeneration)
+
+    from .ht_dynamic_qsa_default import install_model as _install_ht_dynamic_qsa
+    _install_ht_dynamic_qsa(Qwen4ExpForCausalLM)
+    _install_ht_dynamic_qsa(Qwen4ExpForConditionalGeneration)

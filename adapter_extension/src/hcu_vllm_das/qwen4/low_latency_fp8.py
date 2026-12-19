@@ -82,7 +82,7 @@ def small_fp8_mm(
         if medium is not None:
             return medium
     # Keep the existing small-row/decode kernels unchanged. This path uses
-    # the native per-token/per-channel FP8 GEMM with a qualified prefill tile.
+    # the native per-token/per-channel FP8 GEMM with a supported prefill tile.
     if ((512 < m <= 8192
             or (8192 < m <= 16384 and (os.getenv('HCU_QWEN4_FP8_PREFILL_TORCH_MM', '0') == '1' or (os.getenv('HCU_QWEN4_FP8_PREFILL_NATIVE_TUNED', '0') == '1' and k == 2048 and n in (8192,9216,12288))))
             or (m in (12864, 14512, 16384) and os.getenv('HCU_QWEN4_FP8_LARGE_PREFILL', '0') == '1'))
@@ -194,7 +194,7 @@ def enable_qwen4_decode_fp8(module):
         if os.getenv('HCU_QWEN4_GDN_CONV_CORE', '0') == '1':
             from .gdn_k11_conv_candidate_20261211 import enable as enable_gdn_conv_core
             if not enable_gdn_conv_core():
-                raise RuntimeError('GDN convolution core requires the qualified gfx938 worker')
+                raise RuntimeError('GDN convolution core requires the supported gfx938 worker')
         # Model construction precedes profiling/capture. The immutable table
         # needs no checkpoint values; use this worker's actual local device.
         if os.getenv("HCU_QWEN4_FP8_PREFILL_SILU_ROUNDED_LUT", "0") == "1":

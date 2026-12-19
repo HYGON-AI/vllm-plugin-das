@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Experimental M16384 BF16 compact upgate; NOT bitexact/model-qualified.
+"""Experimental M16384 BF16 compact upgate; NOT bitexact/model-supported.
 
 Called only from the existing opaque projection_mix_raw opt-in branch.
 The kernel definition below is byte-for-byte the measured pilot definition.

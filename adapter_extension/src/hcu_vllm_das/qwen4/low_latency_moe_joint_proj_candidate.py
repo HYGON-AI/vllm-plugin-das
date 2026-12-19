@@ -62,7 +62,7 @@ def moe(x,gate,w1,w2,s1,s2,up,ups,down,downs,shared_gate,*,renormalize=True,padd
     if diagnostic_key is not None:
         from .real_moe_route_diagnostic import observe
         observe(diagnostic_key,x,ids,weights)
-    # Only change launch scheduling for the qualified M3 projection profile.
+    # Only change launch scheduling for the supported M3 projection profile.
     # All quantization, routing, BF16 boundaries and reductions remain unchanged.
     tile_group = int(os.getenv('HCU_QWEN4_MOE_SCHEDULE_GROUP', '0'))
     scheduled = (tile_group in (16, 32) and m == 3 and joint_up

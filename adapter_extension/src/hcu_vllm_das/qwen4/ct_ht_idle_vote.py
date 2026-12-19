@@ -3,7 +3,7 @@ The actual decision remains the original all-rank DPSyncState. Always run
 host, target, EP, MTP prefill and all cache writers. No extra collective.
 Only an instance installed by a quiescent worker-extension RPC is affected.
 """
-import copy,os,time,json,inspect
+import copy,time,inspect
 from collections import Counter
 
 
@@ -81,9 +81,6 @@ class IdleVote:
         else:
             result=self.orig_propose(**kw)
         self.ct['finished']+=1
-        if self.ct['finished']<=4096:
-            # Host submission timestamps only. No stream wait or GPU readback.
-            print('HT_DP_IDLE',self.rank,start,forward,time.perf_counter_ns(),int(sync.skip_drafts),flush=True)
         return result
 
     def report(self):

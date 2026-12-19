@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exact valid-prefix tail skipping for large Qwen4 QSA prefill on gfx938.
 
-The independent kernel preserves the qualified decode kernel definition and
+The independent kernel preserves the supported decode kernel definition and
 its compiled artifacts. The owner selects this only for deterministic index
 lists whose valid tokens precede their -1 padding.
 """

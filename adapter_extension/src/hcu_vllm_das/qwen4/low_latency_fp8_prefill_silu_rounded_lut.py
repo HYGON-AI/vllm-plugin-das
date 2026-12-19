@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Default-OFF exact BF16 rounded SiLU LUT for qualified Qwen4 prefill shapes.
+"""Default-OFF exact BF16 rounded SiLU LUT for supported Qwen4 prefill shapes.
 
 Cold-start prepare() required BEFORE graph capture. No request-dependent cache.
-Only M8192/16384 expert activation rows are qualified; other shapes fall back.
+Only M8192/16384 expert activation rows are supported; other shapes fall back.
 """
 import os
 import torch
@@ -58,7 +58,7 @@ def prepare(device):
                 raise RuntimeError('Prepare rounded SiLU LUT before graph capture')
             props = torch.cuda.get_device_properties(device)
             if not getattr(props, 'gcnArchName', '').startswith('gfx938'):
-                raise RuntimeError('Only gfx938 qualified')
+                raise RuntimeError('Only gfx938 supported')
             table = torch.empty((65536,), dtype=torch.bfloat16, device=device)
             _build_rounded_lut[(256,)](table, 256, num_warps=4, num_stages=1)
         torch.cuda.synchronize(device)
@@ -91,10 +91,10 @@ def audit():
                 calls=dict(_calls), calls_scope="Python dispatch, not graph replay",
                 prepared_devices=[str(d) for d in _tables], prepared_tables=len(_tables),
                 total_constant_bytes=sum(t.numel()*t.element_size() for t in _tables.values()),
-                qualified_activation_rows=[65536, 131072], expert_M=[8192, 16384],
+                supported_activation_rows=[65536, 131072], expert_M=[8192, 16384],
                 request_cache=False, BF16_activation_rounding=True, BF16_product_rounding=True,
                 R=8, warps=4, stages=1)
 
 
 def audit_mixed8195_candidate():
-    return dict(flag="HCU_QWEN4_FP8_MIXED8195_MOE", enabled=os.getenv("HCU_QWEN4_FP8_MIXED8195_MOE", "0") == "1", candidate_rows=[8195], numeric_qualified=False, model_qualified=False, default_off=True)
+    return dict(flag="HCU_QWEN4_FP8_MIXED8195_MOE", enabled=os.getenv("HCU_QWEN4_FP8_MIXED8195_MOE", "0") == "1", candidate_rows=[8195], numeric_supported=False, model_supported=False, default_off=True)

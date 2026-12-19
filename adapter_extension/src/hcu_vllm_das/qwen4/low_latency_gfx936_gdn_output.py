@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in gfx936 CT-W4A8 ChunkO launch geometry, installed kernel body unchanged.
 
-Only the qualified contiguous BF16 TP1 prefill layout is admitted. The native
+Only the supported contiguous BF16 TP1 prefill layout is admitted. The native
 per-key autotuned policy must be BK64/BV64/4warps/2stages; otherwise preserve
 that native choice. No KV/state cache, scratch, copies, or host tensor reads.
 """
@@ -36,7 +36,7 @@ class ChunkOLaunch:
     def __getattr__(self, name):
         return getattr(self.original, name)
 
-    def _qualified_native_policy(self, tensors):
+    def _supported_native_policy(self, tensors):
         # Matches the installed Autotuner key: H/K/V/BT followed by tensor dtypes.
         key = (32, 128, 128, 64, *(str(t.dtype) for t in tensors))
         config = (self.autotuner.cache.get(key)
@@ -71,7 +71,7 @@ class ChunkOLaunch:
                             ('BK', 'BV', 'num_warps', 'num_stages', 'num_ctas',
                              'maxnreg', 'ir_override'))
                 and options.get('USE_G', True) and options.get('IS_VARLEN', True)
-                and self._qualified_native_policy(tensors)
+                and self._supported_native_policy(tensors)
             )
             if not supported:
                 _record('fallback', rows)

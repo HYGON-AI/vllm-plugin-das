@@ -1,4 +1,4 @@
-"""Guard previously qualified row selector outside its original 2..16 envelope.
+"""Guard previously supported row selector outside its original 2..16 envelope.
 No attention kernel or score math changes. Never select an unproved new band.
 """
 from collections import Counter
@@ -54,3 +54,9 @@ class Coverage:
         self.real['N'+str(b)+':'+str(n)] += 1
         self.checked[scope] += 1
         return ref
+
+    def enable_default(self):
+        self.enabled = {envelope(b, n) for b in (1, 17, 33)
+                        for n in (1408, 6432, 8192) if envelope(b, n)}
+        self.frozen = True
+        return self.status()

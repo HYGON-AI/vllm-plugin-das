@@ -48,7 +48,7 @@ def audit():
     return dict(enabled=os.getenv('HCU_QWEN4_FP8_PREFILL_SILU_QUANT', '1') == '1',
                 calls=dict(_calls), effective_configs=dict(_configs), min_rows=4096, max_rows=8192,
                 mixed_enabled=os.getenv('HCU_QWEN4_FP8_MIXED_MOE', '0') == '1',
-                mixed_qualified_rows=[8397, 16384],
+                mixed_supported_rows=[8397, 16384],
                 runtime_M=True, decode_native=True, extra_persistent_gpu_bytes=0,
                 bf16_activation_and_product_rounding=True)
 
@@ -163,4 +163,4 @@ def apply_prefill(self, output, q, w1, w2, weights, ids, activation,
 
 
 def audit_mixed8195_candidate():
-    return dict(flag="HCU_QWEN4_FP8_MIXED8195_MOE", enabled=os.getenv("HCU_QWEN4_FP8_MIXED8195_MOE", "0") == "1", candidate_rows=[8195], numeric_qualified=False, model_qualified=False, default_off=True)
+    return dict(flag="HCU_QWEN4_FP8_MIXED8195_MOE", enabled=os.getenv("HCU_QWEN4_FP8_MIXED8195_MOE", "0") == "1", candidate_rows=[8195], numeric_supported=False, model_supported=False, default_off=True)

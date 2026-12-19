@@ -182,7 +182,7 @@ def enable(module):
                 and layer.conv1d.bias is None
                 and layer.conv1d.weight.shape == (8192, 1, 4)
                 # Installation precedes weight post-processing/transposition.
-                # The runtime guard still requires the qualified K,N layout.
+                # The runtime guard still requires the supported K,N layout.
                 and tuple(qkv.weight.shape) in ((12288, 2048), (2048, 12288))):
             continue
         key = layer.prefix

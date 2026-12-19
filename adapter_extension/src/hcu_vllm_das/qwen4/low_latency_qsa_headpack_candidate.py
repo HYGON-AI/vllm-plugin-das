@@ -66,7 +66,7 @@ def _gfx938(device):
 
 
 def _native_fp8(q,k,columns,compress_ratio,bn,warps,stages):
-    # Qualified production headpack profile. Both inputs are already FP8: this
+    # Supported production headpack profile. Both inputs are already FP8: this
     # changes dot operands, never quantizes BF16 inputs or retains a KV mirror.
     # Environment changes take effect on eager execution / graph recapture.
     return (os.getenv('HCU_QWEN4_QSA_INDEXER_FP8','1')=='1'

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qualified large-prefill tiles for native Qwen4 FP8 Triton experts."""
+"""Supported large-prefill tiles for native Qwen4 FP8 Triton experts."""
 
 import os
 import torch
@@ -10,10 +10,10 @@ _calls = {}
 def audit():
     return dict(enabled=os.getenv('HCU_QWEN4_FP8_PREFILL_MOE', '1') == '1',
                 mixed_enabled=os.getenv('HCU_QWEN4_FP8_MIXED_MOE', '0') == '1',
-                mixed_qualified_rows=[8397, 16384],
-                calls=dict(_calls), qualified_rows=[6432, 8192],
+                mixed_supported_rows=[8397, 16384],
+                calls=dict(_calls), supported_rows=[6432, 8192],
                 large_enabled=os.getenv('HCU_QWEN4_FP8_LARGE_PREFILL', '0') == '1',
-                large_qualified_rows=[12864, 14512, 16384],
+                large_supported_rows=[12864, 14512, 16384],
                 range_enabled=os.getenv('HCU_QWEN4_FP8_PREFILL_MOE_RANGE', '0') == '1',
                 variable_rows=[4096, 8192],
                 extended_calls={m: n for m, n in _calls.items() if int(m) not in (6432, 8192)},
@@ -58,4 +58,4 @@ def prefill_config(self, output, q, w1, w2, weights, ids, activation,
 
 
 def audit_mixed8195_candidate():
-    return dict(flag="HCU_QWEN4_FP8_MIXED8195_MOE", enabled=os.getenv("HCU_QWEN4_FP8_MIXED8195_MOE", "0") == "1", candidate_rows=[8195], numeric_qualified=False, model_qualified=False, default_off=True)
+    return dict(flag="HCU_QWEN4_FP8_MIXED8195_MOE", enabled=os.getenv("HCU_QWEN4_FP8_MIXED8195_MOE", "0") == "1", candidate_rows=[8195], numeric_supported=False, model_supported=False, default_off=True)

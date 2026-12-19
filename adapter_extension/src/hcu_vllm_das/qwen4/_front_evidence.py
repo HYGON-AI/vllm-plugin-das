@@ -1,8 +1,5 @@
 """Exp-private same-host monotonic boundaries; not a replacement for native metrics."""
 import os, json, time, hashlib
-from pathlib import Path
-ROOT=Path(__file__).resolve().parents[5]
-if 'W4A8_LONG_PROMPT_EXPERIMENT_ROOT' in os.environ: assert ROOT==Path(os.environ['W4A8_LONG_PROMPT_EXPERIMENT_ROOT'])
 
 WORKERS={'probe': 1, 'base': 1, 'ids': 1, 'eight': 8, 'sixteen': 16, 'four': 4, 'pack': 1, 'mqa': 1, 'back': 1}
 FAST={'probe','ids','eight','four','sixteen'}

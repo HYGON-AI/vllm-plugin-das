@@ -123,9 +123,6 @@ class HybridPrefillAsyncScheduler(AsyncScheduler):
         finally:
             self.scheduler_config = original
             self._das_fill_plan = None
-        if out.num_scheduled_tokens:
-            print('DAS_STEP_FILL', self.parallel_config.data_parallel_rank,
-                  plan['floor'], plan['n'], list(out.num_scheduled_tokens.values()), flush=True)
         return out
 
     def _das_make_fill_plan(self):
@@ -261,9 +258,6 @@ class HybridPrefillAsyncScheduler(AsyncScheduler):
                         or coord.get_num_cacheable_tokens(end, i) != end):
                     return granted
         self._das_merged_tails += 1
-        if self._das_merged_tails <= 3 or not self._das_merged_tails % 32:
-            print('DAS_HT_PRIVATE_TAIL', pc.data_parallel_rank, self._das_merged_tails,
-                  start, start + granted, end, flush=True)
         return budget
 
     def _free_request(self, request, delay_free_blocks=False):
@@ -396,9 +390,6 @@ class HybridPrefillAsyncScheduler(AsyncScheduler):
             if required > pool.get_num_free_blocks() and self.running:
                 credit = self._das_pending_cow_credit(kwargs)
                 if credit:
-                    print('DAS_HT_PENDING_COW', self.parallel_config.data_parallel_rank,
-                          len(self.running), required, pool.get_num_free_blocks(), credit,
-                          flush=True)
                     required -= credit
             if required > pool.get_num_free_blocks():
                 self._das_admission_denials += 1
@@ -465,13 +456,5 @@ class HybridPrefillAsyncScheduler(AsyncScheduler):
             groups += 1
         if groups != 4:
             return granted
-        # Per-engine opt-in only after a diagnostic pair, never selected by
-        # request ID, token content, actual batch size or benchmark label.
-        study = os.environ.get('W4A8_LONG_PROMPT_EXPERIMENT_ROOT')
-        if not study or not os.path.isfile(os.path.join(study, 'telemetry',
-                'sparse-resume-dp%d.on' % pc.data_parallel_rank)):
-            return granted
         self._das_merged_starts += 1
-        if self._das_merged_starts <= 12:
-            print('DAS_HT_SPARSE_RESUME', pc.data_parallel_rank, start, start+granted, end, flush=True)
         return end - start

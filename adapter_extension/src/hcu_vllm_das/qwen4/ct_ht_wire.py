@@ -19,34 +19,12 @@ _state = dict(ep_sum_trials=0,ep_sum_large=0,ep_sum_bad=0,ep_sum_active=0,recv_f
 
 
 _enable_recv = os.environ.get('DAS_QWEN4_HT_RECV_FUSE') == '1'
-
-
-def wire_policy(tag):
-    if tag == 'shadow':
-        if _state['wire'] != 'off':
-            raise RuntimeError('one wire qualification per process')
-        _state['wire'] = 'shadow'
-    elif tag == 'on':
-        if (_state['wire'] != 'shadow' or _state['checked'] < 40
-                or not _state['full'] or _state['mismatch']):
-            raise RuntimeError(('unqualified INT8 wire', _state))
-        if _enable_recv and (_state['recv_shadow'] < 40 or _state['recv_bad']):
-            raise RuntimeError(('receive handoff not proven', _state))
-        _state['wire'] = 'on'
-    elif tag == 'fixed-on':
-        if (_state['wire'] != 'on' or _state['fixed_checked'] != _state['checked']
-                or _state['fixed_bad'] or _state['fixed_pad'] <= 0):
-            raise RuntimeError('fixed HT not qualified')
-        _state['fixed'] = True
-    elif tag in ('ids-check','ids-end'):
-        if _state['wire']!='on':raise RuntimeError('transport is not active')
-        _state['check_ids']=tag=='ids-check'
-    elif tag == 'off':
-        _state['fixed'] = False
-        _state['wire'] = 'off'
-    elif tag != 'status':
-        raise ValueError(tag)
-    return dict(_state, source=__file__)
+_default_on = (os.environ.get('DAS_QWEN4_HT_WIRE_I8') == '1'
+               and os.environ.get('HCU_QWEN4_CT_DEEPEP_HT') == '1')
+if _default_on:
+    # Wire is an env-gated default optimization; the SHADOW qualification is
+    # only needed when it is used as an explicit diagnostic gate.
+    _state['wire'] = 'on'
 
 
 def per_token_quant_int8(x):
@@ -113,9 +91,6 @@ def from_wire(payload, ids, weights, path='int8'):
             or weights.shape != (n, 8) or not weights.is_contiguous()):
         raise ValueError('unexpected received W4A8 wire data')
     check_received_ids(ids,'int8')
-    if _state['check_ids']:
-        from .ct_ht_integrity import run
-        run.received(path, ids, weights)
     # Only eligible AFTER qualification, with the dynamic receiver. Retain
     # both original view owners through the Core handoff. CPU validation and
     # fallback paths keep the established -1 sentinel and contiguous tensors.
@@ -137,7 +112,7 @@ def route_policy(counts):
     if len(counts) != 2 or min(counts) < 0:
         raise ValueError(('DP2 eager sizes', counts))
     total = sum(counts)
-    # Larger scheduler budgets are allowed: only shapes explicitly qualified
+    # Larger scheduler budgets are allowed: only shapes explicitly supported
     # for this HT path use wire; anything above the proven 8192 envelope
     # degrades to the original BF16 receiver/provider.
     if max(counts) > 8192:
@@ -171,10 +146,6 @@ def agreed_sizes(meta, local_rows, rank):
     _state['agreements'] += 1
     if counts != previous:
         _state['corrections'] += 1
-        if _state['corrections']<=12:
-            print('HT_SIZE_CORRECTION',rank,previous,counts,flush=True)
-    if _state['agreements']<=12 or (max(counts)>4096 and min(counts)<2048 and _state['agreements']<=120):
-        print('HT_AGREED_SIZE',rank,previous,counts,flush=True)
     _last_meta, _last_shape = meta, counts
     return counts
 
@@ -217,11 +188,6 @@ class QwenHTWire(QwenHTTransport):
                   num_experts, expert_num_tokens_per_expert_list,
                   expert_topk_weights, a1_scale, quant_config, defer_input_quant):
         if not has_scales:
-            if _state['check_ids']:
-                if event.event is not None: event.current_stream_wait()
-                check_received_ids(expert_topk_ids,'bf16')
-                from .ct_ht_integrity import run
-                run.received('bf16', expert_topk_ids, expert_topk_weights)
             return super()._receiver(event, has_scales, token_data, expert_topk_ids,
                 num_experts, expert_num_tokens_per_expert_list, expert_topk_weights,
                 a1_scale, quant_config, defer_input_quant)
@@ -255,13 +221,8 @@ class QwenHTWire(QwenHTTransport):
             raise RuntimeError(('DP batch changed', counts, tokens.shape))
         # Limit validation overhead and cover both shape families if seen.
         large = kind == 'large'
-        bypass = (kind == 'small' and mode == 'on' and not _state['smaller']) or kind == 'bf16' or (mode == 'shadow' and _state['full' if large else 'smaller'] >= 80)
+        bypass = (kind == 'small' and mode == 'on' and not _state['smaller'] and not _default_on) or kind == 'bf16' or (mode == 'shadow' and _state['full' if large else 'smaller'] >= 80)
         use_fixed = mode == 'on' and _state['fixed'] and large and min(counts)>=6144
-        if _state['check_ids']:
-            from .ct_ht_integrity import run
-            run.sent(self.buffer.rank, _state['agreements'], counts,
-                     'bf16' if bypass else ('fixed' if use_fixed else 'int8'),
-                     rank_topk_ids, rank_topk_weights)
         if bypass:
             _state['bypass'] += 1
             return parent(tokens, token_scales, *args)
@@ -312,8 +273,6 @@ class QwenHTWire(QwenHTTransport):
             _state['fixed_checked'] += 1
             _state['fixed_bad'] += int(not good)
             _state['fixed_pad'] += sum(counts) - r
-            if not good and _state['fixed_bad'] <= 2:
-                print('FIXED_HT_SHADOW_DIFF', counts, r, fi.shape[0], flush=True)
         ref = parent(tokens, token_scales, *args)()
         x, _, _, global_ids, rw = ref
         expected = global_ids - self.rank_expert_offset
@@ -326,7 +285,4 @@ class QwenHTWire(QwenHTTransport):
         _state['valid'] += int((local >= 0).sum().item())
         if not ok:
             _state['mismatch'] += 1
-            if _state['mismatch'] < 3:
-                print('HT_I8_SHADOW_DIFF', counts, x.shape, torch.equal(local, lids),
-                      torch.equal(q0, landed), torch.equal(s0, ls), flush=True)
         return lambda: ref

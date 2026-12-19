@@ -451,7 +451,7 @@ class QSAIndexer(nn.Module):
         return self._select(q, compressed_metadata, out), main_outputs
 
 
-# Default-off; assigned only by a qualified isolated worker experiment.
+# Default-off; assigned only by a supported isolated worker experiment.
 _ISOLATED_QSA_QUERY_POLICY = None
 
 

@@ -22,7 +22,7 @@ def qsa_launch_audit():
             'predecoded':predecoded_audit(),
             'fp8_f32_barrier': {
                 'requested': os.getenv('HCU_QWEN4_QSA_FP8_F32_BARRIER', '1') == '1',
-                'architecture_qualified': _gfx938_fp8_f32_barrier,
+                'architecture_supported': _gfx938_fp8_f32_barrier,
                 'counts_scope': 'Python eager/capture calls; excludes graph replays',
                 'extra_kv_workspace_bytes': 0,
                 **_fp8_f32_barrier_stats,
@@ -45,7 +45,7 @@ def qsa_launch(q, k, v, idx, table, req, out=None, bn=32, ns=32, nw=4, bm=16, pa
             _fp8_f32_barrier_stats['max_query_rows'], rows)
     # Apply inside the shared launcher so the fused merge/gate path uses
     # the same profiles as the ordinary launch. Keep native FP8 cache pages.
-    # gfx936 has separately qualified split/precision profiles. Do not let
+    # gfx936 has separately supported split/precision profiles. Do not let
     # gfx938 launch retuning or its FP16-PV prefill override that dispatch.
     if (not gfx936_profile and k.dtype == torch.float8_e4m3fn and k.shape[1] == 2144
             and idx.shape[1] in (2050, 2051)):
@@ -55,7 +55,7 @@ def qsa_launch(q, k, v, idx, table, req, out=None, bn=32, ns=32, nw=4, bm=16, pa
             bn, ns = 64, 4
     # Deterministic Qwen4 selection packs valid tokens before its -1 tail.
     # Use an independent large-prefill kernel; keep decode kernels and their
-    # compiled artifacts unchanged (the qualified decode grid is <=512 rows).
+    # compiled artifacts unchanged (the supported decode grid is <=512 rows).
     if (not gfx936_profile and rows > 512 and ns == 1 and idx.shape[1] == 2051
             and k.dtype == torch.float8_e4m3fn and k.shape[1] == 2144
             and os.getenv('HCU_QWEN4_QSA_DETERMINISTIC', '0') == '1'

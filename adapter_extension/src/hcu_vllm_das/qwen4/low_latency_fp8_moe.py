@@ -184,7 +184,7 @@ def enable_qwen4_fp8_experts():
             return quantized_experts(hidden_states, a1q_scale, w1, w2,
                                      self.w1_scale, self.w2_scale,
                                      topk_weights, topk_ids, output)
-        # Large prefill only: keep the qualified decode configuration intact.
+        # Large prefill only: keep the supported decode configuration intact.
         if (((hidden_states.shape[0] in ((8195, 8397, 16384) if os.getenv('HCU_QWEN4_FP8_MIXED8195_MOE', '0') == '1' else (8397, 16384))
                   and os.getenv('HCU_QWEN4_FP8_MIXED_MOE', '0') == '1')
                  or hidden_states.shape[0] in (6432, 8192)
@@ -237,4 +237,4 @@ def enable_qwen4_fp8_experts():
 
 
 def audit_mixed8195_candidate():
-    return dict(flag="HCU_QWEN4_FP8_MIXED8195_MOE", enabled=os.getenv("HCU_QWEN4_FP8_MIXED8195_MOE", "0") == "1", candidate_rows=[8195], numeric_qualified=False, model_qualified=False, default_off=True)
+    return dict(flag="HCU_QWEN4_FP8_MIXED8195_MOE", enabled=os.getenv("HCU_QWEN4_FP8_MIXED8195_MOE", "0") == "1", candidate_rows=[8195], numeric_supported=False, model_supported=False, default_off=True)

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in gfx936 small-batch BF16 HC fusion for Qwen4 CT W4A8.
 
-The existing HC component is qualified separately on gfx936. Restrict its
+The existing HC component is supported separately on gfx936. Restrict its
 installer to the tested model, hardware, linears, layouts and 1..4 rows.
 The opaque op retains the original projection recipe for larger row counts;
 unsupported configurations retain the original mixer methods.
@@ -67,7 +67,7 @@ def enable_hc_fusion(module, dtype):
             or "Qwen4ExpForConditionalGeneration" not in (
                 getattr(context.model_config.hf_config, "architectures", None) or [])):
         return
-    # Import/register the qualified op only for explicitly admitted launches.
+    # Import/register the supported op only for explicitly admitted launches.
     from .low_latency_w8a8_hc import hc_projection_mix  # noqa: F401
     from vllm.models.qwen4_exp.amd.ops.hc import (
         grouped_gemma_rmsnorm, hc_combine_norm,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qualified opt-in top-8 softmax router for Qwen4 SlimQuant W8A8."""
+"""Supported opt-in top-8 softmax router for Qwen4 SlimQuant W8A8."""
 
 import os
 

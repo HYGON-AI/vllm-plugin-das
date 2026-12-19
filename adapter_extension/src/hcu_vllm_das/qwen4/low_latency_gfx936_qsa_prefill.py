@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in gfx936 prefill QSA skipping only empty sparse prefix/tail tiles.
 
-Preserves the qualified BF16-PV recurrence and order of all nonempty tiles.
+Preserves the supported BF16-PV recurrence and order of all nonempty tiles.
 """
 import triton
 import triton.language as tl
@@ -247,7 +247,7 @@ class _PrecomputedSingleSplit:
     def __getitem__(self, grid):
         def launch(*args, **kwargs):
             global _precomputed_calls
-            # Production selection is restricted to qualified large-prefill,
+            # Production selection is restricted to supported large-prefill,
             # single-split BF16 QSA. Keep the established kernel otherwise.
             if kwargs.get("NUM_SPLITS") != 1:
                 return qsa_gfx936_bounded_prefill_kernel[grid](*args, **kwargs)

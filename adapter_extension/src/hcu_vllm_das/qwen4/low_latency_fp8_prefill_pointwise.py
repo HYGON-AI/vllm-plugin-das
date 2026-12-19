@@ -183,7 +183,7 @@ def audit():
         hc_enabled=os.getenv("HCU_QWEN4_FP8_PREFILL_HC_MIX", "1") == "1",
         quant_calls=dict(_quant_calls), hc_calls=dict(_hc_calls),
         hc_large_enabled=os.getenv("HCU_QWEN4_FP8_PREFILL_HC_MIX_LARGE", "0") == "1",
-        hc_large_qualified_rows=[8397, 16384],
+        hc_large_supported_rows=[8397, 16384],
         scope="Python dispatch calls; no GPU tensor retention",
         decode_native=True,
         hc_gate_linear8192_enabled=os.getenv("HCU_QWEN4_FP8_PREFILL_HC_GATE_LINEAR8192", "0") == "1",

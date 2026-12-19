@@ -40,7 +40,7 @@ def _shared_silu_exact_grid_kernel(X, Y, D: tl.constexpr, SX: tl.constexpr, B: t
 
 
 def _select_exact_grid(rows: int, d: int) -> int:
-    # Only use the larger gfx936 tile for the qualified TP1 prefill shape.
+    # Only use the larger gfx936 tile for the supported TP1 prefill shape.
     # Same BF16->FP32 exp->BF16 math; exact grid must cover all output cells.
     if d == 512 and rows >= 4096 and (rows * d) % 2048 == 0:
         return 2048

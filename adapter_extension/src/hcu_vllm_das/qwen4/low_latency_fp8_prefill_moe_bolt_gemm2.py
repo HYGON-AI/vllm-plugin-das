@@ -25,7 +25,7 @@ def prepare(device):
     """Import/validate only on opt-in; warm actual shapes eagerly before capture.
 
     No GPU allocation or JIT launch here. Existing rounded-LUT prepare is separate.
-    Refuse unqualified backend source or architecture rather than silently drift.
+    Refuse unsupported backend source or architecture rather than silently drift.
     """
     if not enabled():
         return audit()
@@ -43,10 +43,10 @@ def prepare(device):
             raise RuntimeError('Prepare Bolt GEMM2 before graph capture')
         props = torch.cuda.get_device_properties(device)
         if not getattr(props, 'gcnArchName', '').startswith('gfx938'):
-            raise RuntimeError('Bolt GEMM2 qualified only on gfx938')
+            raise RuntimeError('Bolt GEMM2 supported only on gfx938')
     backend = importlib.import_module('boltops.fused_moe.triton.moe_op')
     if hashlib.sha256(Path(backend.__file__).read_bytes()).hexdigest() != BACKEND_SHA256:
-        raise RuntimeError('Bolt GEMM2 backend source differs from qualified pilot')
+        raise RuntimeError('Bolt GEMM2 backend source differs from supported pilot')
     if backend._USE_MOE_PERSISTENT_KERNEL:
         raise RuntimeError('Bolt GEMM2 requires non-persistent native-tile kernel')
     _prepared[device] = backend
@@ -132,4 +132,4 @@ def audit():
 
 
 def audit_mixed8195_candidate():
-    return dict(flag="HCU_QWEN4_FP8_MIXED8195_MOE", enabled=os.getenv("HCU_QWEN4_FP8_MIXED8195_MOE", "0") == "1", candidate_rows=[8195], numeric_qualified=False, model_qualified=False, default_off=True)
+    return dict(flag="HCU_QWEN4_FP8_MIXED8195_MOE", enabled=os.getenv("HCU_QWEN4_FP8_MIXED8195_MOE", "0") == "1", candidate_rows=[8195], numeric_supported=False, model_supported=False, default_off=True)

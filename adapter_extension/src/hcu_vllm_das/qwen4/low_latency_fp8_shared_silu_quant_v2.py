@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Default-OFF, cold-init-bound compiled-native shared SiLU/denseV2 producer.
 
-Qualified consumer q/scales samples, NOT universal BF16/intermediate equality.
+Supported consumer q/scales samples, NOT universal BF16/intermediate equality.
 No tensor, weight, output, request, or LUT cache. Only immutable contract metadata.
 """
 import os

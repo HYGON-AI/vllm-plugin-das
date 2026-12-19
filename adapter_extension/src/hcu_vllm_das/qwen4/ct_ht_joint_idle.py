@@ -3,7 +3,7 @@
 Two-way EP still runs verbatim when a single worker has actual work, including
 4-token decode, any real prefill, or a dummy with unsafe transient state.
 No change to scheduler, engine wave state, DP sync interval, or request data.
-Private hook on two qualified worker instances, not a class/library patch.
+Private hook on two supported worker instances, not a class/library patch.
 """
 import time
 from collections import Counter
@@ -49,8 +49,6 @@ class JointIdle:
         pair=ballot.tolist();action=decision(pair,self.rank,code,k)
         t1=time.perf_counter_ns();self.ns+=t1-t0;self.max_us=max(self.max_us,(t1-t0)//1000)
         self.ct[action]+=1
-        if action=='both_idle_skip' and self.ct[action]<=4096:
-            print('HT_JOINT_IDLE',self.rank,k,t0,t1,flush=True)
         return action
 
     def execute(self,scheduler_output,*args,**kw):

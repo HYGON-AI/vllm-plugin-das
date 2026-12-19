@@ -121,8 +121,8 @@ def audit():
                 audit_enabled=os.getenv(AUDIT_FLAG, '0') == '1',
                 python_dispatch_calls=dict(_calls), resources=dict(_resources),
                 scope='Python eager/capture calls only, NOT graph replay kernel counts. Use GPU trace.',
-                activation_fusion=False, tensor_cache=False, finite_bf16_qualified=True,
-                nonfinite_equivalence_qualified=False)
+                activation_fusion=False, tensor_cache=False, finite_bf16_supported=True,
+                nonfinite_equivalence_supported=False)
 
 
 def _dump_audit():
