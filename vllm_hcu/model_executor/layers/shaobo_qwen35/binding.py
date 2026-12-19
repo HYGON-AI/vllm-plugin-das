@@ -7,10 +7,12 @@ Only eager Python dispatch + HIP graphs are supported by this experiment.
 """
 
 import logging
+import os
 from collections import Counter
 from functools import lru_cache
 
 import torch
+from vllm import envs as vllm_envs
 
 from vllm_hcu.platforms import envs
 
@@ -30,7 +32,8 @@ def _eligible(config):
     spec = getattr(config, "speculative_config", None)
     parallel = getattr(config, "parallel_config", None)
     return (
-        getattr(text, "model_type", None) == "qwen3_5_text"
+        not vllm_envs.VLLM_BATCH_INVARIANT
+        and getattr(text, "model_type", None) == "qwen3_5_text"
         and getattr(text, "hidden_size", None) == 5120
         and getattr(text, "num_hidden_layers", None) == 64
         and getattr(text, "num_attention_heads", None) == 24
@@ -136,19 +139,56 @@ def _quant(stock):
 
 
 def _channel(layer):
-    kernel = getattr(getattr(layer, "scheme", None), "fp8_linear", None)
+    scheme = getattr(layer, "scheme", None)
+    kernel = getattr(scheme, "fp8_linear", None)
     if type(kernel).__name__ != "ChannelWiseTorchFP8ScaledMMLinearKernel":
         return None
+    from compressed_tensors.quantization import QuantizationStrategy
+
     quant = kernel.quant_fp8
+    weight = getattr(layer, "weight", None)
+    scale = getattr(layer, "weight_scale", None)
     if not (
-        quant.use_per_token_if_dynamic
+        getattr(scheme, "strategy", None) == QuantizationStrategy.CHANNEL
+        and quant.use_per_token_if_dynamic
         and not quant.static
         and not quant.num_token_padding
         and kernel.fp8_dtype == torch.float8_e4m3fn
+        and isinstance(weight, torch.Tensor)
+        and weight.ndim == 2
+        and weight.dtype == torch.float8_e4m3fn
+        and isinstance(scale, torch.Tensor)
+        and scale.dtype == torch.float32
+        and scale.shape == (weight.shape[1], 1)
+        and getattr(layer, "input_scale", None) is None
         and getattr(kernel.apply_scaled_mm, "_hcu_fp8_target_triton_wrapper", False)
     ):
         return None
     return kernel
+
+
+def _channel_target(model, num_layers):
+    """Validate the text decoder before considering any draft or shared modules."""
+    text = getattr(model, "language_model", model)
+    layers = getattr(getattr(text, "model", None), "layers", None)
+    if layers is None or len(layers) != num_layers:
+        return False
+
+    def matches(block, *names):
+        return all(_channel(getattr(block, name, None)) is not None for name in names)
+
+    for layer in layers:
+        if not matches(getattr(layer, "mlp", None), "gate_up_proj", "down_proj"):
+            return False
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None:
+            if not matches(attn, "qkv_proj", "o_proj"):
+                return False
+        elif not matches(
+            getattr(layer, "linear_attn", None), "in_proj_qkvz", "out_proj"
+        ):
+            return False
+    return True
 
 
 def _attention(layer, stock):
@@ -214,6 +254,11 @@ def bind_runner(runner):
         )
     ):
         return
+    text = runner.vllm_config.model_config.hf_text_config
+    if not _channel_target(runner.model, text.num_hidden_layers):
+        logger.info("Skipping Shaobo bindings: target projections require channel FP8")
+        return
+
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
@@ -228,6 +273,8 @@ def bind_runner(runner):
         dict.fromkeys(layer for m in models if m is not None for layer in m.modules())
     )
     # Build the plan first. Shared main/draft layers must be bound only once.
+    # An explicit backend owns both packed input handling and state updates.
+    bind_gdn = "VLLM_HCU_GDN_DECODE_BACKEND" not in os.environ
     plan = []
     seen = set()
     for layer in modules:
@@ -249,7 +296,8 @@ def bind_runner(runner):
         if isinstance(layer, LogitsProcessor):
             plan.append((layer, "_apply_head", _head(layer, layer._apply_head)))
         elif (
-            isinstance(layer, QwenGatedDeltaNetAttention)
+            bind_gdn
+            and isinstance(layer, QwenGatedDeltaNetAttention)
             and not layer.gqa_interleaved_layout
         ):
             plan.append(

@@ -7,11 +7,18 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from compressed_tensors.quantization import QuantizationStrategy
 
 from vllm_hcu.model_executor.layers.shaobo_qwen35 import binding
 from vllm_hcu.model_executor.layers.shaobo_qwen35.gdn import q4_impl
 from vllm_hcu.model_executor.layers.shaobo_qwen35.gemm import scaled_mm_impl
 from vllm_hcu.model_executor.layers.shaobo_qwen35.tiles import FP8
+
+
+@pytest.fixture(autouse=True)
+def dispatch_defaults(monkeypatch):
+    monkeypatch.setattr(binding, "vllm_envs", NS(VLLM_BATCH_INVARIANT=False))
+    monkeypatch.delenv("VLLM_HCU_GDN_DECODE_BACKEND", raising=False)
 
 
 def config():
@@ -71,7 +78,99 @@ def test_master_off_does_not_probe_gpu(monkeypatch):
     assert not hasattr(runner, "_shaobo_bound")
 
 
-def test_shared_processor_is_instance_local(monkeypatch):
+def channel_projection():
+    layer = torch.nn.Module()
+    layer.weight = torch.empty((5120, 6144), device="meta", dtype=torch.float8_e4m3fn).T
+    layer.weight_scale = torch.empty((5120, 1), device="meta", dtype=torch.float32)
+    layer.bias = None
+    layer.tp_size = 1
+    kernel = type("ChannelWiseTorchFP8ScaledMMLinearKernel", (), {})()
+    kernel.quant_fp8 = NS(
+        use_per_token_if_dynamic=True,
+        static=False,
+        num_token_padding=None,
+        forward=Mock(),
+    )
+    kernel.fp8_dtype = torch.float8_e4m3fn
+    kernel.config = NS(out_dtype=None)
+    kernel.apply_scaled_mm = Mock(_hcu_fp8_target_triton_wrapper=True)
+    kernel._get_layer_params = lambda out: (out.weight, out.weight_scale, None, None)
+    layer.scheme = NS(strategy=QuantizationStrategy.CHANNEL, fp8_linear=kernel)
+    return layer
+
+
+def decoder_layer(*, full_attention):
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+
+    layer = torch.nn.Module()
+    layer.mlp = torch.nn.Module()
+    layer.mlp.gate_up_proj = channel_projection()
+    layer.mlp.down_proj = channel_projection()
+    if full_attention:
+        layer.self_attn = torch.nn.Module()
+        layer.self_attn.qkv_proj = channel_projection()
+        layer.self_attn.o_proj = channel_projection()
+    else:
+        gdn = object.__new__(QwenGatedDeltaNetAttention)
+        torch.nn.Module.__init__(gdn)
+        gdn.gqa_interleaved_layout = False
+        gdn._forward_method = Mock()
+        gdn.in_proj_qkvz = channel_projection()
+        gdn.out_proj = channel_projection()
+        layer.linear_attn = gdn
+    return layer
+
+
+@pytest.fixture
+def runner(monkeypatch):
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: NS(gcnArchName="gfx946:sramecc+"),
+    )
+    obj = LogitsProcessor.__new__(LogitsProcessor)
+    torch.nn.Module.__init__(obj)
+    runner = type("HcuGPUModelRunnerV2", (), {})()
+    runner.device = "cuda"
+    runner.vllm_config = config()
+    runner.model = torch.nn.Module()
+    runner.model.model = torch.nn.Module()
+    runner.model.model.layers = torch.nn.ModuleList(
+        decoder_layer(full_attention=i % 4 == 3) for i in range(64)
+    )
+    runner.model.logits_processor = obj
+    draft = decoder_layer(full_attention=True)
+    draft.logits_processor = obj
+    runner.speculator = NS(
+        model=draft, use_local_argmax_reduction=False, _greedy_sample_draft=lambda x: x
+    )
+    runner.get_draft_model = Mock(return_value=draft)
+    return runner
+
+
+def fp8_kernels(runner):
+    return [
+        layer.scheme.fp8_linear
+        for model in (runner.model, runner.speculator.model)
+        for layer in model.modules()
+        if hasattr(getattr(layer, "scheme", None), "fp8_linear")
+    ]
+
+
+def gdn_methods(runner):
+    return {
+        layer.linear_attn: layer.linear_attn._forward_method
+        for layer in runner.model.model.layers
+        if hasattr(layer, "linear_attn")
+    }
+
+
+def test_shared_processor_is_instance_local(runner):
     from vllm import _custom_ops
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -86,29 +185,79 @@ def test_shared_processor_is_instance_local(monkeypatch):
         (_custom_ops, "scaled_fp8_quant"),
     ]
     old = [getattr(c, m) for c, m in classes]
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda device: NS(gcnArchName="gfx946:sramecc+"),
-    )
-    obj = LogitsProcessor.__new__(LogitsProcessor)
-    torch.nn.Module.__init__(obj)
-    runner = type("HcuGPUModelRunnerV2", (), {})()
-    runner.device = "cuda"
-    runner.vllm_config = config()
-    runner.model = obj
-    runner.speculator = NS(
-        use_local_argmax_reduction=False, _greedy_sample_draft=lambda x: x
-    )
-    runner.get_draft_model = lambda: obj
+    obj = runner.model.logits_processor
+    gdn = runner.model.model.layers[0].linear_attn
+    forward = gdn._forward_method
+    runner.model = torch.nn.ModuleDict({"language_model": runner.model})
     binding.bind_runner(runner)
     installed = obj._apply_head
     assert "_apply_head" in vars(obj)
+    assert "_forward_core" in vars(gdn)
+    assert gdn._forward_method is not forward
     binding.bind_runner(runner)
     assert obj._apply_head is installed
     assert [getattr(c, m) for c, m in classes] == old
     assert runner.speculator._greedy_sample_draft.__module__ == binding.__name__
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["int8", "block", "static", "weight", "scale", "missing", "partial", "invariant"],
+)
+def test_incompatible_target_leaves_all_bindings_untouched(monkeypatch, runner, case):
+    layers = runner.model.model.layers
+    gdn = layers[0].linear_attn
+    down = layers[-1].mlp.down_proj
+    if case == "int8":
+        for layer in runner.model.modules():
+            if hasattr(layer, "scheme"):
+                layer.scheme = NS(int8_linear=Mock())
+    elif case == "block":
+        down.scheme.strategy = QuantizationStrategy.BLOCK
+    elif case == "static":
+        layers[37].linear_attn.out_proj.scheme.fp8_linear.quant_fp8.static = True
+        assert sum(k.quant_fp8.static for k in fp8_kernels(runner)) == 1
+    elif case == "weight":
+        down.weight = down.weight.to(torch.int8)
+    elif case == "scale":
+        layers[-1].self_attn.o_proj.weight_scale = torch.ones(1)
+    elif case == "missing":
+        del gdn.in_proj_qkvz
+    elif case == "partial":
+        runner.model.model.layers = layers[:-1]
+    elif case == "invariant":
+        monkeypatch.setattr(binding.vllm_envs, "VLLM_BATCH_INVARIANT", True)
+        assert not binding._eligible(runner.vllm_config)
+
+    sample = runner.speculator._greedy_sample_draft
+    methods = gdn_methods(runner)
+    kernels = fp8_kernels(runner)
+    original = [(k.apply_scaled_mm, k.quant_fp8.forward) for k in kernels]
+    binding.bind_runner(runner)
+    assert not hasattr(runner, "_shaobo_bound")
+    assert "_apply_head" not in vars(runner.model.logits_processor)
+    for module, forward in methods.items():
+        assert "_forward_core" not in vars(module)
+        assert module._forward_method is forward
+    assert runner.speculator._greedy_sample_draft is sample
+    assert [(k.apply_scaled_mm, k.quant_fp8.forward) for k in kernels] == original
+    runner.get_draft_model.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", [None, "hcu-boltops", "hcu-aiter", "triton"])
+def test_backend_controls_only_gdn_bindings(monkeypatch, runner, backend):
+    if backend is not None:
+        monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", backend)
+    methods = gdn_methods(runner)
+    kernels = {k: k.apply_scaled_mm for k in fp8_kernels(runner)}
+    assert len(methods) == 48
+    assert len(kernels) == 260  # Four projections per target and draft layer.
+    binding.bind_runner(runner)
+    for gdn, forward in methods.items():
+        assert ("_forward_core" in vars(gdn)) == (backend is None)
+        assert (gdn._forward_method is not forward) == (backend is None)
+    assert all(k.apply_scaled_mm is not mm for k, mm in kernels.items())
+    assert "_apply_head" in vars(runner.model.logits_processor)
 
 
 def test_unsupported_gemm_preserves_arguments():
@@ -161,20 +310,8 @@ def test_splitk_unmasked_loads_are_in_bounds():
 def test_attention_keeps_validated_kernel_after_binding(monkeypatch, rows):
     from vllm_hcu.model_executor.layers.shaobo_qwen35 import quant
 
-    kernel = type("ChannelWiseTorchFP8ScaledMMLinearKernel", (), {})()
-    kernel.quant_fp8 = NS(
-        use_per_token_if_dynamic=True, static=False, num_token_padding=None
-    )
-    kernel.fp8_dtype = torch.float8_e4m3fn
-    kernel.config = NS(out_dtype=None)
-    kernel.apply_scaled_mm = Mock(_hcu_fp8_target_triton_wrapper=True)
-    kernel._get_layer_params = lambda out: (
-        torch.empty((6144, 5120), device="meta", dtype=torch.float8_e4m3fn),
-        torch.empty((5120, 1), device="meta"),
-        None,
-        None,
-    )
-    out = NS(scheme=NS(fp8_linear=kernel), bias=None, tp_size=1)
+    out = channel_projection()
+    kernel = out.scheme.fp8_linear
     t = torch.empty((rows, 6144), device="meta", dtype=torch.bfloat16)
     layer = NS(
         o_proj=out,
