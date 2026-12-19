@@ -2,7 +2,6 @@
 """HCU FlashAttention providers for v0.33 AMD Qwen4Exp QSA."""
 
 import logging
-import os
 from copy import copy
 from functools import lru_cache, wraps
 from importlib import import_module
@@ -107,55 +106,14 @@ def _cache_views(kv_cache, head_size):
     return kv_cache.transpose(1, 2).split(head_size, dim=-1)
 
 
-def _dflash_prepare_enabled():
-    from hcu_vllm_das.environment import optional_custom_ops_allowed
-
-    return (
-        optional_custom_ops_allowed()
-        and os.getenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn") == "flash_attn"
-    )
-
-
-def _dflash_prepare(config, attention, arch, options):
-    # The fused writer targets device KV directly. Preserve the HiSparse
-    # publisher and all non-DFlash routes. Core also checks the gate and RoPE layout.
-    spec = getattr(config, "speculative_config", None)
-    if (
-        getattr(spec, "method", None) != "dflash"
-        or arch != "gfx936"
-        or options is not None
-        or not getattr(attention, "use_fused_qsa_prepare", False)
-        or not _dflash_prepare_enabled()
-    ):
-        return None
-    from hcu_adapter._base import Missing
-
-    package = import_module("flash_attn")
-    interface = import_module("flash_attn.flash_attn_interface")
-    prepare = vars(package).get("qsa_prepare_fp8_func")
-    extension = vars(interface).get("flash_attn_cuda")
-    native = getattr(extension, "__dict__", {}).get("qsa_prepare_fp8")
-    if any(isinstance(fn, Missing) or not callable(fn) for fn in (prepare, native)):
-        raise RuntimeError("Qwen4 DFlash E5M2 requires FlashAttention qsa_prepare_fp8")
-    return prepare
-
-
 def install():
     attention = qsa.Qwen4ExpQSAAttention
     impl = qsa.Qwen4ExpQSAFlashAttentionImpl
     if getattr(attention.__init__, "_hcu_vendor_qsa", False):
         return
 
-    from vllm import envs
-
-    # Fused and plain graphs have different opaque QSA operator inputs.
-    factor = "VLLM_HCU_QWEN4_DFLASH_PREPARE_ENABLED"
-    if envs.environment_variables.setdefault(factor, _dflash_prepare_enabled) is not _dflash_prepare_enabled:
-        raise RuntimeError("Qwen4 DFlash prepare compile factor already registered")
-
     init_attention = attention.__init__
     cache_spec = getattr(attention, "get_kv_cache_spec", None)
-    fused_prepare_core = QSAIndexer._fused_prepare
     select_tokens = QSAIndexer._select
     update_cache = impl.do_kv_cache_update
     run_attention = impl.forward_qsa
@@ -203,15 +161,8 @@ def install():
             self.impl._hcu_qsa_reader = read
             self.indexer._hcu_qsa_selector = select
             self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
-            prepare = (
-                _dflash_prepare(vllm_config, self, device.gcnArchName.split(":")[0], options)
-                if kv_cache_dtype == _E5M2
-                else None
-            )
-            self.use_fused_qsa_prepare = prepare is not None
-            if prepare is not None:
-                self.indexer._hcu_e5m2_fused_prepare = prepare
-                logger.info("Qwen4 DFlash uses FlashAttention E5M2 QSA prepare")
+            # The fused Core preparation stores BF16 rows directly.
+            self.use_fused_qsa_prepare = False
             if options is not None:
                 if (self.num_kv_heads != 2 or self.head_dim != 256
                         or self.indexer.token_topk != 2048 or self.indexer.compress_ratio != 4):
@@ -236,54 +187,6 @@ def install():
         if host is None or not host.resident_size:
             return spec
         return host.offload_spec(spec)
-
-    @wraps(fused_prepare_core)
-    def fused_prepare(
-        self, projected_q, raw_keys, positions, raw_metadata, compressed_metadata,
-        attn, qkv, slot_mapping, gate_out,
-    ):
-        e5m2_prepare = getattr(self, "_hcu_e5m2_fused_prepare", None)
-        if e5m2_prepare is None or getattr(attn, "kv_cache_dtype", None) != _E5M2:
-            return fused_prepare_core(
-                self, projected_q, raw_keys, positions, raw_metadata,
-                compressed_metadata, attn, qkv, slot_mapping, gate_out,
-            )
-        num_tokens = raw_metadata.num_actual_tokens
-        raw_key_cache = self.raw_key_cache
-        q = projected_q.new_empty(num_tokens, self.index_n_heads, self.index_head_dim)
-        key_cache, value_cache = _cache_views(attn.kv_cache, attn.head_dim)
-        main_outputs = e5m2_prepare(
-            projected_q,
-            raw_keys,
-            positions,
-            self.rotary_emb.cos_sin_cache,
-            self.q_layernorm.weight,
-            self.k_layernorm.weight,
-            self.q_layernorm.variance_epsilon,
-            q,
-            raw_key_cache.kv_cache,
-            raw_metadata.slot_mapping,
-            raw_metadata.block_table,
-            raw_metadata.query_start_loc,
-            raw_metadata.logical_positions,
-            self.compressed_key_cache.kv_cache,
-            compressed_metadata.slot_mapping,
-            compressed_metadata.k_work_metadata,
-            compress_ratio=self.compress_ratio,
-            mrope_section=getattr(self.rotary_emb, "mrope_section", None),
-            cache_has_rope_pos=bool(raw_key_cache.cache_rope_positions),
-            main_qkv=qkv[:num_tokens],
-            main_q_norm_weight=attn.q_norm.weight,
-            main_k_norm_weight=attn.k_norm.weight,
-            main_eps=attn.q_norm.variance_epsilon,
-            main_k_cache=key_cache,
-            main_v_cache=value_cache,
-            main_slot_mapping=slot_mapping[:num_tokens],
-            main_k_scale=attn._k_scale,
-            main_v_scale=attn._v_scale,
-            main_gate_out=None if gate_out is None else gate_out[:num_tokens],
-        )
-        return q, main_outputs
 
     @wraps(select_tokens)
     def select(self, query, metadata, out):
@@ -469,7 +372,6 @@ def install():
     attention.__init__ = initialize
     if cache_spec is not None:
         attention.get_kv_cache_spec = get_spec
-    QSAIndexer._fused_prepare = fused_prepare
     QSAIndexer._select = select
     impl.do_kv_cache_update = update
     impl.forward_qsa = attend
