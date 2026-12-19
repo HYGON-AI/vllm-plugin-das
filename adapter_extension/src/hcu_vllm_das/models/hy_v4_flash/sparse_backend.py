@@ -600,9 +600,10 @@ class FlashSparseImpl(CoreSinkImpl):
         )
 
     def _use_fp8_small_heads(self, q, cache, indices):
-        if (getattr(self, "_hcu_use_resident_hisparse", False) and self.num_heads == 8
-                and (indices.ndim != 3 or indices.shape[-1] != 2048)):
-            return False
+        # DFly adds its own six positions to the target's 2048 entries
+        # and rounds the physical row to 128. Keep the entire 2176-wide row.
+        resident_h8 = getattr(self, "_hcu_use_resident_hisparse", False) and self.num_heads == 8
+        widths = (2048, 2176) if resident_h8 else (512, 2048)
         # The public sparse API takes the real query head count. Qualification
         # covers the admitted gfx938/TP4 and gfx936/TP8 BF16 Q576 worker pairs;
         # other layouts retain Core's padding. No device/env probe during replay.
@@ -626,7 +627,7 @@ class FlashSparseImpl(CoreSinkImpl):
             ))
             and indices.ndim == 3
             and indices.shape[:2] == q.shape[:2]
-            and indices.shape[-1] in (512, 2048)
+            and indices.shape[-1] in widths
             and indices.dtype == torch.int32 and indices.device == q.device
             and indices.stride(-1) == 1
         )
@@ -637,7 +638,7 @@ class FlashSparseImpl(CoreSinkImpl):
         # Core's shared (possibly H64) metadata. No table or lengths are used.
         if ((self._hcu_fp8_grouped_batch and q.shape[2] == 16 and width == 512)
                 or (self._hcu_use_resident_hisparse and self._hcu_h8_decode
-                    and q.shape[2] == 8 and width == 2048)):
+                    and q.shape[2] == 8 and width in (2048, 2176))):
             from vllm.forward_context import get_forward_context, is_forward_context_available
 
             context = get_forward_context() if is_forward_context_available() else None
