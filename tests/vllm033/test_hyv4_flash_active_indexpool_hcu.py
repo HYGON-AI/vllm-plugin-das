@@ -512,3 +512,35 @@ def test_fwht_expand_changing_input_hip_graph(active):
         torch.testing.assert_close(
             indices.cpu(), _expand_reference(groups, positions, 4, mask), rtol=0, atol=0
         )
+
+
+@pytest.mark.parametrize("heads", [1, 16])
+def test_indexpool_rotate_exact_on_graph(active, heads):
+    from hcu_vllm_das.models.hy_v4_flash.indexpool_rotate import rotate
+
+    params = dict(rope_theta=10000000, mrope_section=[12, 10, 10],
+                  mrope_interleaved=True, rope_type="default")
+    inverse = params["rope_theta"] ** (
+        -torch.arange(0, 64, 2, device="cuda", dtype=torch.float32) / 64
+    )
+    pos = torch.zeros(3, 101, dtype=torch.int64, device="cuda")[:, :96]
+    shape = (96, 128) if heads == 1 else (96, 16, 128)
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    assert rotate(x, pos[0], inverse) is None
+    assert rotate(x, pos, None) is None
+    assert rotate(x.float(), pos, inverse) is None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        rotate(x, pos, inverse)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = rotate(x, pos, inverse)
+        for _ in range(3):
+            x.normal_()
+            pos.random_(0, 67584)
+            pos[:, 0] = -1
+            pos[:, 1] = 67583
+            graph.replay()
+            expected = active.indexpool_ops.rotate_indexer(x, pos, 64, params)
+            assert torch.equal(out.view(torch.int16), expected.view(torch.int16))

@@ -100,6 +100,15 @@ class FlashCompressedIndexer(nn.Module):
             self.ratio,
             tail=True,
         )
+        from .indexpool_rotate import indexer_inverse
+
+        inv = None
+        if is_hcu_platform():
+            inv = indexer_inverse(
+                vllm_config, self.intra_group_ape.device, self.rope_parameters,
+                self.rope_dim, self.num_heads,
+            )
+        self.register_buffer("_index_rope_inverse", inv, persistent=False)
         self.num_sms = num_compute_units()
         self.varlen = self.use_mx_scales
         self._deepgemm_scorer = (
@@ -110,6 +119,15 @@ class FlashCompressedIndexer(nn.Module):
             resolve_lightop_scorer(vllm_config, self.num_heads, self.ratio)
             if is_hcu_platform() and not self.use_mx_scales else None
         )
+
+    def _rotate(self, x, positions):
+        if self._index_rope_inverse is not None:
+            from .indexpool_rotate import rotate
+
+            out = rotate(x, positions, self._index_rope_inverse)
+            if out is not None:
+                return out
+        return rotate_indexer(x, positions, self.rope_dim, self.rope_parameters)
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
@@ -160,9 +178,7 @@ class FlashCompressedIndexer(nn.Module):
                 values, gates, self.intra_group_ape, self.key_norm.weight, self.eps
             ).bfloat16()
             quant, scales = fwht_quantize(
-                rotate_indexer(
-                    pooled, group_positions, self.rope_dim, self.rope_parameters
-                )
+                self._rotate(pooled, group_positions)
             )
             if self.use_mx_scales:
                 scales = (scales.view(torch.int32) >> 23) * 0x01010101
@@ -195,9 +211,7 @@ class FlashCompressedIndexer(nn.Module):
         query = self.query_projection(q_c)[0][:tokens].reshape(
             tokens, self.num_heads, 128
         )
-        query = rotate_indexer(
-            query, positions[..., :tokens], self.rope_dim, self.rope_parameters
-        )
+        query = self._rotate(query, positions[..., :tokens])
         quant_q, scales_q = fwht_quantize(query.reshape(-1, 128).bfloat16())
         score_max_seq_len = scoring_max_seq_len(self, max_seq_len)
         width = max(

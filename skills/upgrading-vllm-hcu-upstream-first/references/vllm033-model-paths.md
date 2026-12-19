@@ -104,8 +104,9 @@ On gfx936/80CU, start with the TP4 HiSparse text profile and add
 `--enable-expert-parallel`. Keep DP1, linear placement, the default
 `allgather_reducescatter`, `--moe-backend aiter`, BF16 activations,
 `fp8_ds_mla`, DFly5 and `FULL_AND_PIECEWISE`. Leave the expert weights
-resident. Engram CPU offload is independent. The TP-only router and late
-reduction options are bypassed with EP. This profile excludes DP+EP, TP8+EP,
+resident. Engram CPU offload is independent. Set `hyv4_flash_fused_router`
+to true in `--additional-config` to enable the optional single-group router.
+Late TP reduction is bypassed with EP. This profile excludes DP+EP, TP8+EP,
 EPLB, expert offload and redundant experts.
 
 Check every routed layer on all four workers. Attention stays TP4. Routed
@@ -117,7 +118,11 @@ final routed reduction. No additional AITER tuning file is needed.
 
 Test mixed and remote-only routing, partial and full padding and changed
 inputs during Graph replay. Report HumanEval at concurrency 64 and performance
-against TP4 separately. The four local calls can increase decode latency.
+against TP4 separately. With fusions enabled, batches of 6, 12, 24, 48, 96
+or 192 token rows can run the four tiles in a single AITER call. Check
+the projection counts and the additional scale memory. Other sizes still
+make four calls. For the three-axis IndexPool path, verify interleaved
+position selection and exact BF16 and FP8 outputs before comparing speed.
 [Server and validation](https://github.com/HYGON-AI/vllm-plugin-das/pull/716)
 
 ### Measuring 8K input and 1K output on gfx936 TP4

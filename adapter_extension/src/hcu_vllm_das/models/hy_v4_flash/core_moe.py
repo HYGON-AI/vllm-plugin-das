@@ -289,7 +289,7 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
             from hcu_vllm_das.models.hy_v4_flash.router import HYV4FlashStableRouter
 
             self.experts.router = HYV4FlashStableRouter.from_router(self.experts.router)
-        elif latent is not None and not parallel.enable_expert_parallel:
+        elif latent is not None:
             _maybe_fuse_router(self, config, quant_config, prefix)
         self.combine_output_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)

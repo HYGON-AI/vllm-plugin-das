@@ -349,3 +349,17 @@ def test_ep_gate_and_up_tiles_keep_corresponding_scale_rows():
     for i in range(4):
         assert torch.equal(y[i, :, :4], x[:, 4*i:4*i+4])
         assert torch.equal(y[i, :, 4:], x[:, 16+4*i:20+4*i])
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_ep_batched_routes(rank):
+    ids = torch.arange(512, dtype=torch.int32).view(32, 16).T.contiguous().view(32, 16)
+    offsets = (torch.arange(4, dtype=torch.int32) * 128).view(4, 1, 1)
+    padding = torch.arange(512, 528, dtype=torch.int32)
+    got = provider()._tile_routes(ids, rank, offsets, padding)
+    assert got.dtype == torch.int32 and got.shape == (128, 16)
+    assert all(row.unique().numel() == 16 for row in got)
+    for tile, group in enumerate(got.chunk(4, dim=0)):
+        local = ids // 128 == rank
+        assert torch.equal(group[local], (ids % 128 + tile * 128)[local])
+        assert torch.equal(group[~local], padding.expand_as(ids)[~local])

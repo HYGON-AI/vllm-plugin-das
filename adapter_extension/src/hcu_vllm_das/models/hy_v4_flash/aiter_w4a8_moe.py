@@ -123,6 +123,12 @@ def _w4a8_config(query, tokens, experts, intermediate, hidden, topk, quant_type,
     return config
 
 
+def _tile_routes(ids, rank, offsets, remote):
+    local = ids - rank * 128
+    in_range = (local >= 0) & (local < 128)
+    return torch.where(in_range, local + offsets, remote).reshape(-1, 16)
+
+
 def _split_gate_up(tensor, parts):
     # CT stores the two projections consecutively per expert. Each local
     # tile must include the matching rows of both projections and scales.
@@ -285,6 +291,20 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         # swaps in fresh device tensors during forward. Raw mode must not retain
         # the temporary GPU weights or PreparedMoe's strong scale references.
         self._native_weights = None if raw_offload else (w1, w2)
+        self._batched_tiles = None
+        if (self._expert_parallel and self._use_packed_routes
+                and self.intermediate == self.hidden == 1536):
+            device = w1.device
+            local = torch.arange(528, dtype=torch.int32, device=device)
+            local[512:] = -1
+            offsets = torch.arange(4, dtype=torch.int32, device=device) * 128
+            self._batched_tiles = SimpleNamespace(
+                w1=w1.flatten(0, 1), w2=w2.flatten(0, 1),
+                scales=layer.w13_weight_scale.view(512, 768, 1),
+                down_scales=layer.w2_weight_scale.repeat(4, 1, 1),
+                expert_map=local, offsets=offsets.view(4, 1, 1),
+                remote=torch.arange(512, 528, dtype=torch.int32, device=device),
+            )
         self._prepared = None if raw_offload else prepared
         self._api = api
         self._limit = limit
@@ -323,6 +343,24 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         weights = torch.where(valid, topk_weights, 0)
         ids = _unique_padded_route_ids(topk_ids)
         return values, weights, ids, active
+
+    def _run_batched_tiles(self, values, weights, ids):
+        # Each token visits four disjoint banks of 128 local expert tiles.
+        # Distinct masked IDs retain the sorter's per-token uniqueness.
+        b = self._batched_tiles
+        tokens = ids.shape[0]
+        plan = shared_plan(
+            self._api.config, _w4a8_config, tokens * 4, 512, 384, 1536, 16,
+            self._api.w4a8, self._api.moe_c,
+        )
+        routes = _tile_routes(ids, self.moe.ep_rank, b.offsets, b.remote)
+        out = self._api.execute(
+            values.repeat(4, 1), b.w1, b.w2, weights.repeat(4, 1), routes,
+            moe_config=plan, activation='silu', w1_scale=b.scales, w2_scale=b.down_scales,
+            use_weight_shuffle=True, output_dtype=torch.bfloat16, gemm1_limit=self._limit,
+            global_num_experts=528, expert_map=b.expert_map,
+        )
+        return out.view(4, tokens, self.hidden).sum(0, dtype=torch.float32).to(values.dtype)
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         raw_offload = getattr(self, '_raw_offload', False)
@@ -372,6 +410,8 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 quant_type=self._api.quant_type, quant_dtype_a=torch.int8,
                 gemm1_limit=self._limit, prepared=None, **scales,
             )
+        elif self._batched_tiles is not None and x.shape[0] in (6, 12, 24, 48, 96, 192):
+            result = self._run_batched_tiles(values, weights, ids)
         elif self._expert_parallel:
             config = self._config_for_tokens(x.shape[0])
             scales = layer.w13_weight_scale.view(self._partitions, self._experts, -1, 1)
