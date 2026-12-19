@@ -91,6 +91,28 @@ def test_child_switch_passes_strict_validation_and_tracks_master(
         Platform.validate_environ(hard_fail=True)
 
 
+@pytest.mark.parametrize("stage", ["PREFILL", "DECODE"])
+def test_gdn_backend_passes_strict_validation_and_tracks_master(monkeypatch, stage):
+    from vllm import envs
+    from vllm.platforms.interface import Platform
+
+    switch = f"VLLM_HCU_GDN_{stage}_BACKEND"
+    registry = envs.environment_variables.copy()
+    monkeypatch.setattr(envs, "environment_variables", registry)
+    register_compile_factors(envs)
+    settings = {switch: " HCU-AITER ", "VLLM_HCU_USE_CUSTOM_OPS": "0"}
+    monkeypatch.setattr(os, "environ", settings)
+    Platform.validate_environ(hard_fail=True)
+    assert registry[switch]() == "triton"
+    settings["VLLM_HCU_USE_CUSTOM_OPS"] = "1"
+    assert registry[switch]() == "hcu-aiter"
+    settings[switch] = " TRITON "
+    assert registry[switch]() == "triton"
+    settings[switch] = "unknown"
+    with pytest.raises(ValueError, match=switch):
+        registry[switch]()
+
+
 def test_actual_vllm_aot_hash_tracks_effective_policy():
     # Exercise the target's actual AOT cache-key function, not a copy of it.
     target = Path(os.environ["VLLM_TARGET_ROOT"]).resolve()
