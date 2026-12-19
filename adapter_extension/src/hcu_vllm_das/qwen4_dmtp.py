@@ -106,205 +106,6 @@ def _patch_dmtp_prefix_dependency():
     SpeculativeConfig.needs_eagle_block_drop = needs_eagle_block_drop
 
 
-def _patch_qwen4_config_verification() -> None:
-    from vllm.model_executor.models.config import (
-        Qwen4ExpForConditionalGenerationConfig,
-    )
-
-    orig = Qwen4ExpForConditionalGenerationConfig.verify_and_update_config
-    if getattr(orig, "_hcu_qwen4_dmtp_patched", False):
-        return
-
-    @staticmethod
-    def wrapped_verify_and_update_config(vllm_config) -> None:
-        spec_config = vllm_config.speculative_config
-        if (
-            spec_config is not None
-            and spec_config.method == "dflash"
-            and spec_config.draft_model_config is not None
-            and _is_qwen4_dmtp_draft_config(spec_config.draft_model_config.hf_config)
-        ):
-            if (
-                vllm_config.cache_config.enable_prefix_caching
-                and spec_config.disable_eagle_block_drop
-            ):
-                raise ValueError(
-                    "Qwen4 DMTP prefix caching requires disable_eagle_block_drop=False "
-                    "to protect Native MTP's next-token dependency"
-                )
-            # Temporarily hide speculative_config while running the rest of
-            # Qwen4Exp's verification (PP/PLE/MRoPE checks), then restore.
-            vllm_config.speculative_config = None
-            try:
-                orig(vllm_config)
-            finally:
-                vllm_config.speculative_config = spec_config
-            return
-        orig(vllm_config)
-
-    wrapped_verify_and_update_config._hcu_qwen4_dmtp_patched = True  # type: ignore[attr-defined]
-    Qwen4ExpForConditionalGenerationConfig.verify_and_update_config = (
-        wrapped_verify_and_update_config
-    )
-
-
-def _patch_qwen4_target_aux_hidden_states() -> None:
-    """Expose SupportsEagle3 aux_hidden_states (post_next_hc_mix) on Qwen4Exp."""
-    from itertools import islice
-    from vllm.distributed import get_pp_group
-    from vllm.model_executor.models.interfaces import SupportsEagle3
-    from vllm.models.qwen4_exp.amd.model import (
-        Qwen4ExpDecoderLayer,
-        Qwen4ExpForCausalLM,
-        Qwen4ExpForConditionalGeneration,
-        Qwen4ExpModel,
-        sp_all_gather,
-        sp_shard,
-    )
-    from vllm.sequence import IntermediateTensors
-
-    if getattr(Qwen4ExpModel, "_hcu_qwen4_dmtp_aux_patched", False):
-        return
-
-    # Patch Qwen4ExpDecoderLayer.forward to optionally record block_input
-    # right after attn_hyper_connection.combine_and_mix (post_next_hc_mix).
-    orig_layer_forward = Qwen4ExpDecoderLayer.forward
-
-    def wrapped_layer_forward(self, *args, **kwargs):
-        capture_list = getattr(self, "_hcu_dmtp_capture_sink", None)
-        if capture_list is None:
-            return orig_layer_forward(self, *args, **kwargs)
-
-        # Hook attn_hyper_connection once per call to record block_input.
-        attn_hc = self.attn_hyper_connection
-        orig_cam = attn_hc.combine_and_mix
-        orig_mix = attn_hc.mix
-
-        def _cap_cam(*a, **kw):
-            hs, bi, inj = orig_cam(*a, **kw)
-            capture_list.append(bi)
-            return hs, bi, inj
-
-        def _cap_mix(*a, **kw):
-            hs, bi, inj = orig_mix(*a, **kw)
-            capture_list.append(bi)
-            return hs, bi, inj
-
-        attn_hc.combine_and_mix = _cap_cam
-        attn_hc.mix = _cap_mix
-        try:
-            return orig_layer_forward(self, *args, **kwargs)
-        finally:
-            attn_hc.combine_and_mix = orig_cam
-            attn_hc.mix = orig_mix
-
-    Qwen4ExpDecoderLayer.forward = wrapped_layer_forward  # type: ignore[method-assign]
-
-    # Patch Qwen4ExpModel.forward to collect aux hidden states when configured.
-    # AOT pickles the forward closure. The displaced method no longer
-    # resolves by its original qualified name, so bind it on the class.
-    Qwen4ExpModel._hcu_pre_dmtp_forward = Qwen4ExpModel.forward
-
-    def wrapped_model_forward(
-        self,
-        input_ids: torch.Tensor | None,
-        positions: torch.Tensor,
-        intermediate_tensors: IntermediateTensors | None = None,
-        inputs_embeds: torch.Tensor | None = None,
-        query_start_loc: torch.Tensor | None = None,
-        ngram_context: torch.Tensor | None = None,
-        deepstack_input_embeds: IntermediateTensors | None = None,
-    ):
-        aux_layers: tuple[int, ...] = getattr(self, "_aux_hidden_state_layers", ())
-        if not aux_layers:
-            return self._hcu_pre_dmtp_forward(
-                input_ids,
-                positions,
-                intermediate_tensors,
-                inputs_embeds,
-                query_start_loc,
-                ngram_context,
-                deepstack_input_embeds,
-            )
-
-        num_layers = len(self.layers)
-        # vLLM's get_eagle3_aux_layers_from_config converts 0-indexed
-        # target_layer_ids [0, 10, 20, 30, 39] to 1-indexed (1, 11, 21, 31, 40).
-        # For 1-indexed lid < num_layers, post_next_hc_mix after layer (lid - 1)
-        # is the block_input produced by layers[lid].attn_hyper_connection.
-        # For lid == num_layers, it is sample_hidden_states from final_mixer.
-        sinks: dict[int, list[torch.Tensor]] = {}
-        for lid in aux_layers:
-            if 1 <= lid < num_layers:
-                sink: list[torch.Tensor] = []
-                sinks[lid] = sink
-                self.layers[lid]._hcu_dmtp_capture_sink = sink
-
-        try:
-            out = self._hcu_pre_dmtp_forward(
-                input_ids,
-                positions,
-                intermediate_tensors,
-                inputs_embeds,
-                query_start_loc,
-                ngram_context,
-                deepstack_input_embeds,
-            )
-        finally:
-            for lid in sinks:
-                self.layers[lid]._hcu_dmtp_capture_sink = None
-
-        if isinstance(out, IntermediateTensors):
-            return out
-
-        aux_outputs: list[torch.Tensor] = []
-        for lid in aux_layers:
-            if lid >= num_layers:
-                aux_outputs.append(out)
-            elif lid in sinks and sinks[lid]:
-                feat = sinks[lid][-1]
-                if self.use_hc_sequence_parallel:
-                    feat = sp_all_gather(feat)[: positions.shape[-1]]
-                aux_outputs.append(feat)
-            else:
-                aux_outputs.append(out)
-        return out, aux_outputs
-
-    Qwen4ExpModel.forward = wrapped_model_forward  # type: ignore[method-assign]
-    Qwen4ExpModel._hcu_qwen4_dmtp_aux_patched = True
-
-    def _set_aux_layers(self, layers: tuple[int, ...]) -> None:
-        inner = (
-            self.language_model.model
-            if hasattr(self, "language_model")
-            else self.model
-        )
-        inner._aux_hidden_state_layers = tuple(int(x) for x in layers)
-
-    def _get_aux_layers(self) -> tuple[int, ...]:
-        inner = (
-            self.language_model.model
-            if hasattr(self, "language_model")
-            else self.model
-        )
-        return getattr(inner, "_aux_hidden_state_layers", ())
-
-    def _get_default_aux_layers(self) -> tuple[int, ...]:
-        inner = (
-            self.language_model.model
-            if hasattr(self, "language_model")
-            else self.model
-        )
-        n = len(inner.layers)
-        return (0, n // 4, n // 2, (3 * n) // 4, n - 1)
-
-    for cls in (Qwen4ExpForCausalLM, Qwen4ExpForConditionalGeneration):
-        cls.supports_eagle3 = True
-        cls.set_aux_hidden_state_layers = _set_aux_layers
-        cls.get_eagle3_aux_hidden_state_layers = _get_aux_layers
-        cls.get_eagle3_default_aux_hidden_state_layers = _get_default_aux_layers
-
-
 def _build_qwen4_dmtp_draft_classes():
     """Build Qwen4 DMTP DFlash2 draft model classes lazily on demand."""
     from vllm.model_executor.layers.attention import Attention
@@ -1196,7 +997,7 @@ def _patch_dflash2_model_and_speculator() -> None:
             ):
                 dmtp_cls = _build_qwen4_dmtp_draft_classes()
                 return dmtp_cls(vllm_config=vllm_config, prefix=prefix)
-            return super().__new__(orig_cls)
+            return super().__new__(cls)
 
     _DFlash2DispatchProxy.__name__ = orig_cls.__name__
     _DFlash2DispatchProxy.__qualname__ = orig_cls.__qualname__
@@ -1919,7 +1720,7 @@ def _patch_dflash2_model_and_speculator() -> None:
                 and _is_qwen4_dmtp_draft_config(spec_cfg.draft_model_config.hf_config)
             ):
                 return Qwen4DMTPSpeculator(vllm_config, device)
-            return super().__new__(orig_dflash2_cls)
+            return super().__new__(cls)
 
     dflash2_spec.DFlash2Speculator = _DFlash2SpeculatorProxy  # type: ignore[assignment]
 
@@ -1931,8 +1732,9 @@ def install_qwen4_dmtp() -> None:
     if os.environ.get("VLLM_HCU_QWEN4_DMTP", "1") == "0":
         return
     _patch_dmtp_prefix_dependency()
-    _patch_qwen4_config_verification()
-    _patch_qwen4_target_aux_hidden_states()
+    from . import qwen4_aux
+
+    qwen4_aux.install()
     _patch_dflash2_model_and_speculator()
     _INSTALLED = True
     logger.info("Qwen4 DMTP (DFlash2 + HC) plugin support installed.")
