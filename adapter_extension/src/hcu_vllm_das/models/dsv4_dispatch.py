@@ -1,4 +1,4 @@
-"""Keep the official main/draft models with load-scoped channel-scale aliases."""
+"""Keep Core V4 models with channel-scale aliases and INT8 MTP shape handling."""
 
 from vllm.models.deepseek_v4.amd import dspark as core_dspark
 from vllm.models.deepseek_v4.amd import model as core_model
@@ -44,6 +44,12 @@ class DeepSeekV4MTP(ChannelScaleParameters, core_mtp.DeepSeekV4MTP):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._hcu_channel_scales = _is_ct_channel_int8(vllm_config.quant_config)
+        if self._hcu_channel_scales:
+            from ..quantization.mtp_int8 import configure_hc_int8
+
+            # Only h_proj receives [tokens, hc_mult, hidden] after fused RMSNorm.
+            for layer in self.model.layers.values():
+                configure_hc_int8(layer.h_proj)
 
     def load_weights(self, weights):
         if not self._hcu_channel_scales:

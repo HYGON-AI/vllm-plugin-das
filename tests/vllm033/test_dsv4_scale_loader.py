@@ -156,10 +156,14 @@ def test_ct_int8_scales_use_real_core_loader(monkeypatch, role):
         target = "layers.0.attn.indexer.wq_b.weight_scale"
     else:
         projection = block.attn
-        monkeypatch.setattr(mtp.DeepSeekV4MTP, "__init__", lambda self, **kw: torch.nn.Module.__init__(self))
+        def init(self, **kw):
+            torch.nn.Module.__init__(self)
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleDict({"1": torch.nn.Module()})
+            self.model.layers["1"].h_proj = torch.nn.Identity()
+
+        monkeypatch.setattr(mtp.DeepSeekV4MTP, "__init__", init)
         model = candidate.DeepSeekV4MTP(vllm_config=cfg)
-        model.model = torch.nn.Module()
-        model.model.layers = torch.nn.ModuleDict({"1": torch.nn.Module()})
         model.model.layers["1"].mtp_block = block
         model.model.mtp_start_layer_idx = model.model.num_mtp_layers = 1
         key = "mtp.0.attn.wq_b.scale"
@@ -173,6 +177,63 @@ def test_ct_int8_scales_use_real_core_loader(monkeypatch, role):
     assert model.load_weights(iter([(key, data)])) == {target}
     assert torch.equal(param, data)
     assert list(dict(model.named_parameters())) == [target]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_mtp_only_flattens_channel_int8_h_proj(monkeypatch, enabled):
+    from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+        TritonInt8ScaledMMLinearKernel,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+        CompressedTensorsW8A8Int8,
+    )
+
+    quant = _int8_config()
+    original = CompressedTensorsLinearMethod(quant)
+
+    def projection():
+        scheme = CompressedTensorsW8A8Int8("channel", False, True)
+        kernel = TritonInt8ScaledMMLinearKernel
+        scheme.kernel = kernel.__new__(kernel)
+        return SimpleNamespace(quant_method=original, scheme=scheme, logical_widths=[6])
+
+    def init(self, **kw):
+        torch.nn.Module.__init__(self)
+        self.model = SimpleNamespace(layers={
+            str(i): SimpleNamespace(h_proj=projection(), e_proj=projection())
+            for i in (43, 44)
+        })
+
+    weight = torch.randn(8, 6)
+
+    def apply(self, layer, x, bias):
+        rows, width = x.shape
+        assert width == 8 and rows % 4 == 0
+        return x @ weight + bias
+
+    monkeypatch.setattr(candidate.core_mtp.DeepSeekV4MTP, "__init__", init)
+    monkeypatch.setattr(CompressedTensorsLinearMethod, "apply", apply)
+    cfg = SimpleNamespace(quant_config=quant if enabled else None)
+    model = candidate.DeepSeekV4MTP(vllm_config=cfg)
+    for block in model.model.layers.values():
+        assert block.e_proj.quant_method is original
+        layer = block.h_proj
+        if not enabled:
+            assert layer.quant_method is original
+            continue
+        bias = torch.randn(6)
+        for tokens in (0, 1, 5):
+            x = torch.randn(tokens, 8, 4).transpose(1, 2)
+            out = layer.quant_method.apply(layer, x, bias)
+            torch.testing.assert_close(out, x @ weight + bias)
+        assert layer.quant_method.quantization_config is quant
+        assert (
+            type(layer.quant_method).process_weights_after_loading
+            is type(original).process_weights_after_loading
+        )
 
 
 def test_mtp_without_channel_int8_delegates_unchanged(monkeypatch):

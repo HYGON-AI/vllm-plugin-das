@@ -23,10 +23,10 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
 )
 
 from ..moe import int8_experts
-from ..qwen4.mtp_int8 import HcInt8LinearMethod
 from ..qwen4_channel_int8_activation import QUANTIZATION
 from .channel_int8_ipc_moe import ChannelInt8IpcMoEMethod, is_channel_int8
 from .channel_kv_cache import channel_kv_method
+from .mtp_int8 import HcInt8LinearMethod
 
 
 class Qwen4ChannelInt8Config(CompressedTensorsConfig):
