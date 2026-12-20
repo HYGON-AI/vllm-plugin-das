@@ -118,6 +118,81 @@ def test_real_loader_failure_leaves_no_alias_or_instance_mutation():
     assert "named_parameters" not in vars(model)
 
 
+def _int8_config(strategy="channel", group_format=None):
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+
+    return CompressedTensorsConfig.from_config({
+        "format": "int-quantized", "quant_method": "compressed-tensors",
+        "config_groups": {"group_0": {
+            "targets": ["Linear"], "format": group_format,
+            "weights": {"num_bits": 8, "type": "int", "strategy": strategy,
+                        "symmetric": True, "dynamic": False},
+            "input_activations": {"num_bits": 8, "type": "int", "strategy": "token",
+                                  "symmetric": True, "dynamic": True},
+        }},
+    })
+
+
+@pytest.mark.parametrize("role", ["main", "mtp"])
+def test_ct_int8_scales_use_real_core_loader(monkeypatch, role):
+    from vllm.models.deepseek_v4.amd import mtp
+
+    cfg = SimpleNamespace(quant_config=_int8_config())
+    block = torch.nn.Module()
+    block.attn = torch.nn.Module()
+    block.ffn = torch.nn.Module()
+    block.ffn.use_mega_moe = False
+    if role == "main":
+        block.attn.indexer = torch.nn.Module()
+        projection = block.attn.indexer
+        monkeypatch.setattr(core.DeepseekV4Model, "__init__", lambda self, **kw: torch.nn.Module.__init__(self))
+        model = candidate.ChannelDeepseekV4Model(vllm_config=cfg)
+        model.layers = torch.nn.ModuleList([block])
+        model.is_fused_shared_expert_enabled = False
+        model.use_mega_moe = False
+        key = "layers.0.attn.indexer.wq_b.weight_scale_inv"
+        target = "layers.0.attn.indexer.wq_b.weight_scale"
+    else:
+        projection = block.attn
+        monkeypatch.setattr(mtp.DeepSeekV4MTP, "__init__", lambda self, **kw: torch.nn.Module.__init__(self))
+        model = candidate.DeepSeekV4MTP(vllm_config=cfg)
+        model.model = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleDict({"1": torch.nn.Module()})
+        model.model.layers["1"].mtp_block = block
+        model.model.mtp_start_layer_idx = model.model.num_mtp_layers = 1
+        key = "mtp.0.attn.wq_b.scale"
+        target = "model.layers.1.mtp_block.attn.wq_b.weight_scale"
+    model.config = SimpleNamespace(num_hidden_layers=1, num_nextn_predict_layers=1,
+                                   n_routed_experts=8, n_shared_experts=1, expert_dtype="fp8")
+    param = torch.nn.Parameter(torch.zeros(8, 1), requires_grad=False)
+    projection.wq_b = torch.nn.Module()
+    projection.wq_b.weight_scale = param
+    data = torch.arange(1, 9, dtype=torch.float32).reshape(8, 1)
+    assert model.load_weights(iter([(key, data)])) == {target}
+    assert torch.equal(param, data)
+    assert list(dict(model.named_parameters())) == [target]
+
+
+def test_mtp_without_channel_int8_delegates_unchanged(monkeypatch):
+    from vllm.models.deepseek_v4.amd import mtp
+
+    monkeypatch.setattr(mtp.DeepSeekV4MTP, "__init__", lambda self, **kw: torch.nn.Module.__init__(self))
+    monkeypatch.setattr(mtp.DeepSeekV4MTP, "load_weights", lambda self, weights: weights)
+    model = candidate.DeepSeekV4MTP(vllm_config=SimpleNamespace(quant_config=None))
+    weights = iter([("unknown", object())])
+    assert model.load_weights(weights) is weights
+
+
+def test_int8_scale_eligibility_preserves_other_schemes():
+    assert candidate._is_ct_channel_int8(_int8_config())
+    assert candidate._is_ct_channel_int8(_int8_config(group_format="int-quantized"))
+    assert not candidate._is_ct_channel_int8(_int8_config(strategy="tensor"))
+    assert not candidate._is_ct_channel_int8(None)
+    assert not candidate._is_ct_channel_int8(SimpleNamespace(get_name=lambda: "compressed-tensors"))
+
+
 class TinyLookup(ChannelScaleParameters, torch.nn.Module):
     def __init__(self):
         super().__init__()
