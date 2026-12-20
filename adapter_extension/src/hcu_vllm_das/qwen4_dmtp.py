@@ -122,10 +122,10 @@ def _patch_qwen4_config_verification() -> None:
             spec_config is not None
             and spec_config.method == "dflash"
             and spec_config.draft_model_config is not None
-            and _is_qwen4_dmtp_draft_config(spec_config.draft_model_config.hf_config)
         ):
             if (
-                vllm_config.cache_config.enable_prefix_caching
+                _is_qwen4_dmtp_draft_config(spec_config.draft_model_config.hf_config)
+                and vllm_config.cache_config.enable_prefix_caching
                 and spec_config.disable_eagle_block_drop
             ):
                 raise ValueError(
@@ -1207,7 +1207,7 @@ def _patch_dflash2_model_and_speculator() -> None:
             ):
                 dmtp_cls = _build_qwen4_dmtp_draft_classes()
                 return dmtp_cls(vllm_config=vllm_config, prefix=prefix)
-            return super().__new__(orig_cls)
+            return object.__new__(cls)
 
     _DFlash2DispatchProxy.__name__ = orig_cls.__name__
     _DFlash2DispatchProxy.__qualname__ = orig_cls.__qualname__
@@ -1930,7 +1930,7 @@ def _patch_dflash2_model_and_speculator() -> None:
                 and _is_qwen4_dmtp_draft_config(spec_cfg.draft_model_config.hf_config)
             ):
                 return Qwen4DMTPSpeculator(vllm_config, device)
-            return super().__new__(orig_dflash2_cls)
+            return object.__new__(cls)
 
     dflash2_spec.DFlash2Speculator = _DFlash2SpeculatorProxy  # type: ignore[assignment]
 
