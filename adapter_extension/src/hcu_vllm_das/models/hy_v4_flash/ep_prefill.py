@@ -92,6 +92,12 @@ def _gemm(moe, a, b, out, a_scale, b_scale, weights, ids, routing, config, down)
     )
 
 
+def _known_pair(up, down, key, mode):
+    return (up.get("selected_m_key") == down.get("selected_m_key") == key
+            and up.get("MODE") == mode and down.get("MODE") == 21201101
+            and up.get("BLOCK_SIZE_M") == down.get("BLOCK_SIZE_M") and up.get("BLOCK_SIZE_M", 0) > 0)
+
+
 def _run(moe, method, layer, x, weights, ids):
     tokens = x.shape[0]
     method._config_for_tokens(tokens)
@@ -100,13 +106,20 @@ def _run(moe, method, layer, x, weights, ids):
     if not ep:
         w1, w2 = (w1,), (w2,)
 
-    def config(down):
+    def config(down, rows=tokens):
         return moe.try_get_optimal_moe_config_marlin(
-            w1[0].shape, w2[0].shape, 16, "int8_w4a8", tokens, is_bottom=down,
+            w1[0].shape, w2[0].shape, 16, "int8_w4a8", rows, is_bottom=down,
             use_moe_wna16_cuda=True, indtype=str(torch.bfloat16),
         )
 
     up, down = config(False), config(True)
+    if (not ep and tokens in (96, 144, 168, 192)
+            and _known_pair(up, down, 128, 11001104)):
+        # Query AITER for the qualified up mode only. Do not rewrite
+        # the global tuning table or alter the real number of tokens.
+        trial = config(False, 256), config(True, 256)
+        if _known_pair(*trial, 256, 11201101):
+            up, down = trial
     if up["BLOCK_SIZE_M"] != down["BLOCK_SIZE_M"]:
         return None
     mapping = layer.expert_map if ep else None

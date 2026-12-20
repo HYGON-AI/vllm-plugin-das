@@ -74,5 +74,8 @@ def make_flash_hc_layer(config, layer_idx, *, prefix):
             and config.hc_mult == 4 and not envs.VLLM_BATCH_INVARIANT
             and is_hcu_platform() and torch.cuda.is_available()
             and torch.cuda.get_device_properties().gcnArchName.split(":")[0] == "gfx936"):
+        from .wave30 import prepare
+
+        prepare()
         layer = _FlashHCLayer
     return layer(config, layer_idx, prefix=prefix)

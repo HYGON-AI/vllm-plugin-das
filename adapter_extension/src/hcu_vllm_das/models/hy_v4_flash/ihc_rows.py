@@ -50,6 +50,11 @@ class _StageOne:
                     and partial.dtype == torch.float32 and kwargs == dict(
                         K_TOTAL=12288, HC_MULT=4, HC_POW2=4, NUM_SPLITS=12,
                         BLOCK_K=1024, PARTIAL_STRIDE=9, num_warps=8, enable_fp_fusion=False)):
+                from . import wave30
+
+                if rows and tokens >= 192 and wave30.supported(x, weight):
+                    partial.copy_(wave30.operator(x, weight))
+                    return
                 return _pre_rows[(triton.cdiv(tokens, rows), 12)](
                     x, weight, partial, tokens, rows, num_warps=8, enable_fp_fusion=False,
                 )

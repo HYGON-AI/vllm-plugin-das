@@ -23,7 +23,7 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from .head30 import make_processor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
@@ -580,7 +580,7 @@ class HYV4DFlyForCausalLM(nn.Module):
             })
         self.has_own_embed_tokens = False
         self.lm_head: ParallelLMHead | None = None
-        self.logits_processor = LogitsProcessor(self.config.vocab_size)
+        self.logits_processor = make_processor(self.config.vocab_size)
         self.logits_processor.use_all_gather = True
         # Resolve hardware once, outside the captured draft loop. The 120832
         # token head has four equal 30208-token shards without padding.

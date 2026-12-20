@@ -147,11 +147,21 @@ different inputs and compare both INT8 values and FP32 scales. Include
 side of the 25 million element switch. Repeat with overridden quantization
 settings to check the fallback.
 
-For iHC with four channels of width 3072, look for `_pre_rows` on
-96 through 8192 rows. Check the FP32 partial sums and the BF16 output
-against Core. Keep the original single-row kernel for smaller batches.
-Compare TP4 to TP4 on the same cards. Record draft acceptance separately
-for the random benchmark and HumanEval.
+For iHC with four channels of width 3072, compare FP32 partial sums and
+BF16 output against Core. On gfx936 with 80 CUs, check for the HIP
+wave reduction at 192 through 8192 rows when hipcc and Ninja are available.
+At 96 through 191 rows, or without the optional provider, expect the Triton
+row kernel. Keep Core's single-row kernel for smaller batches.
+
+For TP4 without EP, check the paired AITER Marlin modes at 96, 144, 168
+and 192 rows. Only use the alternative pair if both selected keys, modes
+and matching block sizes are present. Check 16-head window prefill on
+unpadded batches between 1024 and 8192 rows. Compare the direct BF16
+query projection and the RoPE tail with the regular MLA path. Keep the
+resident 8-head path separate. Validate the FP32 vocabulary projection
+at 16/17, 32/33 and 768/769 rows with the 120832-token head. Compare TP4
+to TP4 on the same cards. Record draft acceptance separately for the random
+benchmark and HumanEval.
 
 ### Measuring 8K input and 1K output on gfx936 TP4
 
