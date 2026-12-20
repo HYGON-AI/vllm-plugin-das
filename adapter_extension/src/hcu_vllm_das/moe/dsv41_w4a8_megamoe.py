@@ -60,6 +60,27 @@ def native_w4a8_provider(*, hang_fix=False):
     return mega
 
 
+def _use_hang_fix(moe):
+    override = os.getenv("W4A8_HANG_FIX")
+    if override is not None:
+        if override not in ("0", "1"):
+            raise ValueError("W4A8_HANG_FIX must be 0 or 1")
+        return override == "1"
+
+    # Match DeepGEMM's symmetric buffer policy before sizing the workspace.
+    # Older wheels only support explicit opt-in. Use physical experts for EPLB.
+    select = getattr(native_w4a8_provider(hang_fix=False), "w4a8_hang_fix_enabled_for_config", None)
+    if select is None:
+        return False
+    return select(
+        num_experts=moe.num_experts,
+        num_topk=moe.experts_per_token,
+        hidden=moe.hidden_dim,
+        intermediate_hidden=moe.intermediate_size_per_partition,
+        num_ranks=moe.ep_size,
+    )
+
+
 def _native_w4a8_scales(mega, gate_up, down):
     # The DeepGEMM scale cache reads Tensor._version on older builds.
     with torch.inference_mode(False):
@@ -244,6 +265,7 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
     short_capacity = 256
 
     def _buffer_capacity(self, config, moe):
+        self.hang_fix = _use_hang_fix(moe)
         sched = config.scheduler_config
         capacity = min(moe.max_num_tokens, local_token_bound(
             sched.max_num_batched_tokens, sched.max_num_seqs, moe.pcp_size))
@@ -267,10 +289,6 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
         return capacity
 
     def __init__(self, weight_quant, input_quant, moe, prefix):
-        hang_fix = os.getenv("W4A8_HANG_FIX", "0")
-        if hang_fix not in ("0", "1"):
-            raise ValueError("W4A8_HANG_FIX must be 0 or 1")
-        self.hang_fix = hang_fix == "1"
         super().__init__(weight_quant, input_quant, moe, prefix)
         self.mega = native_w4a8_provider(hang_fix=self.hang_fix)
         self.experts_cls = W4A8MegaExperts

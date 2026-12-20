@@ -123,6 +123,18 @@ def test_w4a8_requires_loaded_state_before_packing(state):
     assert not method._processed
 
 
+def _workspace_config(monkeypatch):
+    from test_dsv41_megamoe_cpu import mega_config
+    from hcu_vllm_das.moe import dsv41_megamoe as common
+
+    config, moe = mega_config()
+    config.model_config.quantization = "hcu_dsv41_ct_w4a8"
+    config.scheduler_config = NS(max_num_batched_tokens=32768, max_num_seqs=128)
+    moe.max_num_tokens = 32768
+    monkeypatch.setattr(common, "get_current_vllm_config", lambda: config)
+    return config, moe
+
+
 @pytest.mark.parametrize("method_name", [
     "HcuDSV41PCP4W4A8MegaMoEMethod", "HcuDSV41W4A8MegaMoEMethod",
 ])
@@ -133,13 +145,53 @@ def test_deepgemm_provider_selected_with_standalone_present(monkeypatch, method_
     standalone = NS(w4a8=NS(w4a8_mega_moe=lambda *args: None))
     monkeypatch.setitem(sys.modules, "megamoe", standalone)
     monkeypatch.delenv("W4A8_HANG_FIX", raising=False)
-    monkeypatch.setattr(w4.DSV41MegaMoEMethodMixin, "__init__", lambda *args: None)
+    monkeypatch.delattr(mega, "w4a8_hang_fix_enabled_for_config", raising=False)
+    config, moe = _workspace_config(monkeypatch)
+    moe.ep_size = moe.pcp_size = getattr(w4, method_name).pcp_size
+    config.parallel_config.prefill_context_parallel_size = moe.pcp_size
     cuda_initialized = torch.cuda.is_initialized()
-    method = getattr(w4, method_name)(None, None, None, "experts")
+    method = getattr(w4, method_name)(None, None, moe, "experts")
 
     assert method.mega is mega
+    assert not method.hang_fix
     assert method.experts_cls is w4.W4A8MegaExperts
     assert torch.cuda.is_initialized() == cuda_initialized
+
+
+@pytest.mark.parametrize("override,auto,expected", [
+    (None, True, True), (None, False, False), ("0", True, False), ("1", False, True),
+])
+def test_hang_fix_matches_buffer_before_capacity_selection(monkeypatch, override, auto, expected):
+    if override is None:
+        monkeypatch.delenv("W4A8_HANG_FIX", raising=False)
+    else:
+        monkeypatch.setenv("W4A8_HANG_FIX", override)
+    calls = []
+    policies = []
+    mega = NS(w4a8_hang_fix_enabled_for_config=lambda **shape: calls.append(shape) or auto)
+
+    def provider(*, hang_fix=False):
+        policies.append(hang_fix)
+        return mega
+
+    monkeypatch.setattr(w4, "native_w4a8_provider", provider)
+    config, moe = _workspace_config(monkeypatch)
+    from hcu_vllm_das import fp4_workspace
+    monkeypatch.setattr(fp4_workspace, "uses_bounded_workspace", lambda device: True)
+    config.device_config = NS(device="cuda:0")
+    method = w4.HcuDSV41W4A8MegaMoEMethod(None, None, moe, "experts")
+    assert method.mega is mega and policies[-1] is expected
+    assert method.hang_fix is expected
+    assert method.buffer_capacity == (2048 if expected else 4096)
+    shape = dict(num_experts=384, num_topk=6, hidden=5120, intermediate_hidden=2304, num_ranks=8)
+    assert calls == ([shape] if override is None else [])
+
+
+def test_hang_fix_invalid_override(monkeypatch):
+    _, moe = _workspace_config(monkeypatch)
+    monkeypatch.setenv("W4A8_HANG_FIX", "invalid")
+    with pytest.raises(ValueError, match="W4A8_HANG_FIX must be 0 or 1"):
+        w4.HcuDSV41W4A8MegaMoEMethod(None, None, moe, "experts")
 
 
 def test_hang_fix_requires_native_wheel_symbol(monkeypatch):
@@ -339,7 +391,7 @@ def test_mixed_ep_workspace_policy_fails_before_collectives(monkeypatch, rank):
     for device in memory:
         config.device_config = NS(device=device)
         local = object.__new__(w4.HcuDSV41W4A8MegaMoEMethod)
-        local.hang_fix = True
+        monkeypatch.setenv("W4A8_HANG_FIX", "1")
         capacity = local._buffer_capacity(config, moe)
         policies.append((capacity, local.short_capacity, local.descriptorless_extent, local.hang_fix))
     assert policies == [(2048, 0, 4096, True), (4608, 256, 0, True)]
