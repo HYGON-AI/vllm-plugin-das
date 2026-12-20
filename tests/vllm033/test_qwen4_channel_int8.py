@@ -12,6 +12,50 @@ from hcu_vllm_das.quantization import channel_int8_ipc_moe
 from hcu_vllm_das.quantization import qwen4_channel_int8 as provider
 
 
+@pytest.mark.parametrize("source", ["quantization/mtp_int8.py", "qwen4/mtp_int8.py"])
+def test_channel_policy_tracks_mtp_implementation(monkeypatch, source):
+    from pathlib import Path
+
+    from vllm import envs
+    from vllm.model_executor.layers import quantization as registry
+
+    from hcu_vllm_das import qwen4_channel_int8_activation as activation
+
+    target = Path(activation.__file__).parent / source
+    read = Path.read_bytes
+
+    def factor():
+        with monkeypatch.context() as patch:
+            entries = []
+
+            def register(name):
+                def publish(cls):
+                    entries.append(name)
+                    return cls
+
+                return publish
+
+            patch.setattr(registry, "QUANTIZATION_METHODS", entries)
+            patch.setattr(registry, "register_quantization_config", register)
+            patch.setattr(registry, "get_quantization_config",
+                          lambda name: provider.Qwen4ChannelInt8Config)
+            patch.setattr(envs, "environment_variables", dict(envs.environment_variables))
+            envs.environment_variables.pop(activation.FACTOR, None)
+            patch.setattr(activation, "_publication", None)
+            patch.setattr(activation, "_lifecycle", SimpleNamespace(
+                run_once=lambda name, publish: publish(),
+                require_runtime_healthy=lambda: None,
+            ))
+            patch.setattr(activation, "version", lambda name: "test")
+            activation.activate(SimpleNamespace(vllm_version="0.33.0"))
+            return activation.compile_factor()
+
+    before = factor()
+    assert factor() == before
+    monkeypatch.setattr(Path, "read_bytes", lambda p: read(p) + (b" " if p == target else b""))
+    assert factor() != before
+
+
 @pytest.mark.parametrize(
     ("family", "format_name", "requested", "expected"),
     [
