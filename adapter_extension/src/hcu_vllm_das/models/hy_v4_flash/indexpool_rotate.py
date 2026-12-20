@@ -28,13 +28,15 @@ def indexer_inverse(config, device, params, rope_dim, heads):
     )
 
 
-@triton.jit
-def _frequencies(P, I, F, AXIS: tl.constexpr, TOKEN: tl.constexpr):
+# M-RoPE plane stride varies with the live token count. It is address
+# metadata, not a tiling parameter.
+@triton.jit(do_not_specialize=["AXIS"])
+def _frequencies(P, I, F, AXIS, TOKEN: tl.constexpr):
     token = tl.program_id(0)
     col = tl.arange(0, 32)
     # Core's interleaved [12, 10, 10] layout ends with two time channels.
     axis = tl.where(col < 30, col % 3, 0)
-    pos = tl.load(P + axis * AXIS + token * TOKEN).to(tl.float32)
+    pos = tl.load(P + axis.to(tl.int64) * AXIS + token * TOKEN).to(tl.float32)
     tl.store(F + token * 32 + col, pos * tl.load(I + col))
 
 

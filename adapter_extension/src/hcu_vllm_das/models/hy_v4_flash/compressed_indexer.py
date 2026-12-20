@@ -65,6 +65,7 @@ class FlashCompressedIndexer(nn.Module):
         self.eps = config.rms_norm_eps
         self.topk_indices_buffer = topk_indices_buffer
         self.max_model_len = vllm_config.model_config.max_model_len
+        self._share_indexpool = False
         self._hcu_fullgraph_capture_bound = None
         self._hcu_fullgraph_scoring_bound = None
         self.logits_budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024 // 4
@@ -247,6 +248,26 @@ class FlashCompressedIndexer(nn.Module):
         mx_scales = None
         if self.use_mx_scales:
             mx_scales, weights = mqa_logits_mx_inputs(quant_q, None, weights)
+        share = False
+        if self._share_indexpool:
+            from .indexpool_tp import use_shared_rows
+
+            share = use_shared_rows(self._share_indexpool, tokens, width)
+        if share:
+            from vllm.distributed import (
+                get_tensor_model_parallel_rank, tensor_model_parallel_all_gather,
+            )
+            from .indexpool_tp import share_selection, shard_rows
+
+            # A single common chunk was qualified in the constructor.
+            rank = get_tensor_model_parallel_rank()
+            use_lightop = False
+            if use_deepgemm:
+                quant_q = shard_rows(quant_q, rank)
+                weights = shard_rows(weights, rank)
+                upper = shard_rows(upper, rank)
+                owner = shard_rows(owner, rank)
+            logger.info_once("HYV4 TP4 IndexPool interleaved prefill active")
         if use_lightop:
             chunk = min(chunk, LIGHTOP_QUERY_CHUNK)
             # Core shares the IndexPool metadata across the layers of this group.
@@ -289,6 +310,8 @@ class FlashCompressedIndexer(nn.Module):
                     indices=indices,
                 )
                 recalled = select_groups(logits, bounds, self.group_budget)
+            if share:
+                recalled = share_selection(recalled, rank, tensor_model_parallel_all_gather)
             output[begin:end].copy_(
                 expand_groups(
                     recalled,

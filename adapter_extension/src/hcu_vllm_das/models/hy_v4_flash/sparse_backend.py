@@ -48,6 +48,7 @@ class _CompactPrefill:
     slots: torch.Tensor
     lengths: torch.Tensor
     rows: int
+    window_suffix: bool = False
 
 
 @dataclass
@@ -61,6 +62,7 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._use_compact_prefill = False
+        self._window_size = getattr(kv_cache_spec, "sliding_window", None)
         # Core disables mixed metadata globally under HiSparse. The SWA
         # builder restores it after this constructor: its pages are GPU-only.
         self._compact_window = (
@@ -98,25 +100,45 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
             return metadata
         first = metadata.num_decodes
         last = first + metadata.num_prefills
-        offsets = compact_prefill_offsets(
-            seq_lens[first:last].tolist(),
-            metadata.num_actual_tokens - metadata.num_decode_tokens,
-            max_batched_tokens=self.vllm_config.scheduler_config.max_num_batched_tokens,
-        )
-        if offsets is None:
-            return metadata
+        lengths = seq_lens[first:last].tolist()
+        tokens = metadata.num_actual_tokens - metadata.num_decode_tokens
+        budget = self.vllm_config.scheduler_config.max_num_batched_tokens
+        suffix = self._compact_window and sum(lengths) != tokens
+        if suffix:
+            # The CPU upper bound can overestimate speculative decode lengths.
+            # Only actual prefill requests have exact CPU bounds in Core V2.
+            from .compact_prefill import window_prefill_layout
+
+            queries = getattr(common_attn_metadata, "query_start_loc_cpu", None)
+            flags = getattr(common_attn_metadata, "is_prefilling", None)
+            if (self._window_size != 512 or queries is None or flags is None
+                    or queries.device.type != "cpu" or flags.device.type != "cpu"
+                    or len(flags) < last or not all(flags[first:last].tolist())
+                    or len(lengths) != metadata.num_prefills):
+                return metadata
+            plan = window_prefill_layout(
+                lengths, queries[first:last + 1].tolist(), metadata.num_decode_tokens,
+                metadata.num_actual_tokens, budget,
+            )
+            if plan is None:
+                return metadata
+            offsets, bases = plan
+        else:
+            offsets = compact_prefill_offsets(lengths, tokens, max_batched_tokens=budget)
+            if offsets is None:
+                return metadata
+            bases = offsets[:-1]
         rows = offsets[-1]
-        # A sliding request with a previous prefix may have evicted blocks.
-        # Only gather complete prompts; keep prefix/chunk extensions on FP8.
-        if self._compact_window and rows != metadata.num_actual_tokens - metadata.num_decode_tokens:
-            return metadata
-        starts = torch.tensor(offsets[:-1], dtype=torch.int32, pin_memory=True).to(
+        data = [bases, offsets[:-1]] if suffix else [bases]
+        starts_and_offsets = torch.tensor(data, dtype=torch.int32, pin_memory=True).to(
             self.device, non_blocking=True
         )
+        starts = starts_and_offsets[0]
+        packed = starts_and_offsets[-1]
         padded_rows = ((rows + _GATHER_GROUP_SIZE - 1) // _GATHER_GROUP_SIZE) * _GATHER_GROUP_SIZE
         row = torch.arange(padded_rows, dtype=torch.int32, device=self.device)
         live = row.clamp_max(rows - 1)
-        request = torch.bucketize(live, starts[1:], right=True)
+        request = torch.bucketize(live, packed[1:], right=True)
         position = live - starts[request]
         block_size = metadata.block_size
         pages = metadata.block_table[first:last]
@@ -124,7 +146,7 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
         slots.masked_fill_(row >= rows, -1)
         lengths = (rows - row[::_GATHER_GROUP_SIZE]).clamp_(0, _GATHER_GROUP_SIZE)
         metadata.compact_prefill = _CompactPrefill(
-            starts, slots.view(-1, _GATHER_GROUP_SIZE), lengths, rows,
+            starts, slots.view(-1, _GATHER_GROUP_SIZE), lengths, rows, suffix,
         )
         return metadata
 
@@ -478,11 +500,13 @@ class FlashSparseImpl(CoreSinkImpl):
         if gather is None or prefill.slots.numel() > workspace.shape[0]:
             return fp8_fallback(q, cache, topk_indices, attn_metadata, kernel_metadata)
 
+        window = self._use_window_fp8_prefix(q.unsqueeze(0), pages, topk_indices.unsqueeze(0))
+        if prefill.window_suffix and not window:
+            return fp8_fallback(q, cache, topk_indices, attn_metadata, kernel_metadata)
         num_decode = attn_metadata.num_decode_tokens
         decoded = None
         if num_decode:
             decoded, _ = fp8_fallback(q[:num_decode], cache, topk_indices[:num_decode], attn_metadata)
-        window = self._use_window_fp8_prefix(q.unsqueeze(0), pages, topk_indices.unsqueeze(0))
         logical = topk_indices[num_decode:, :512] if window else topk_indices[num_decode:]
         request = attn_metadata.req_id_per_token[num_decode: q.shape[0]]
         indices, counts = triton_convert_req_index_to_global_index(
@@ -510,6 +534,8 @@ class FlashSparseImpl(CoreSinkImpl):
             q_prefill, compact.unsqueeze(1), indices.unsqueeze(1), self.softmax_scale,
             attn_sink=sinks, topk_length=counts,
         )
+        if prefill.window_suffix:
+            logger.info_once("HYV4 gfx936 compact SWA chunk active")
         logger.info_once("HYV4 gfx936 compact BF16 sparse prefill active (H=%d K=%d)",
                          q_prefill.shape[1], indices.shape[1])
         return (out if decoded is None else torch.cat((decoded, out))), None

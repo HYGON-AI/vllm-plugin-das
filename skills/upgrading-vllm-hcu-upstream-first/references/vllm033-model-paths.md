@@ -98,6 +98,37 @@ reported 65,536 input tokens, 256 output tokens, 161/164 HumanEval at concurrenc
 64 after correcting reasoning-parser publication, and lower throughput than
 the device-only control under its memory budget. [Qualification results](https://github.com/HYGON-AI/vllm-plugin-das/pull/549#validation-on-02-gfx936-tp4)
 
+### HY4 Flash channel W4A8 with TP4 prefill sharding
+
+For gfx936/80CU TP4 with EP disabled, use the 64K text profile above with
+8192 batched and scheduled tokens. With DFly5 and HiSparse enabled, keep
+the Engram and fused router settings and add both options to the same
+`--additional-config` object for the combined experiment.
+
+```json
+{"hyv4_flash_engram_cpu_offload":true,"hyv4_flash_fused_router":true,"hyv4_flash_compact_hisparse":true,"hyv4_flash_share_indexpool":true}
+```
+
+The compact layout groups the 30 sliding-window layers into three groups
+of ten. Verify that the IndexPool page stride is 503808 bytes and that
+the scheduler and all workers use the same configuration. Restart the
+service when changing this layout. For the shared selection path, compare
+logical indices on every worker with independent scoring at 8192 rows.
+Each worker owns interleaved 128-row tiles and gathers 511 indices per row.
+Keep the original path outside the supported widths.
+
+The TP4 iHC fast path activates automatically on eligible workers after
+a group vote. For 6144 through 8192 rows check the local residual lengths
+and full restoration before Engram and the final head. Test an uneven row
+count and a subsequent short decode on the same compiled model. Recheck
+cache reuse with a worker voting against the optimization.
+
+Benchmark 8192 input and 1024 output tokens with prefix caching disabled,
+12 GiB device KV and a 64 GiB host pool. Warm long inputs and the full
+batch before each measurement. Record JIT activity, TTFT, TPOT, draft
+acceptance and preemptions. Check all 164 HumanEval tasks at concurrency 64
+against the same-card baseline. Report host cache misses separately.
+
 ### HY4 Flash channel W4A8 with TP4 and EP4
 
 On gfx936/80CU, start with the TP4 HiSparse text profile and add

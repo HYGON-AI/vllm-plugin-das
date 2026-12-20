@@ -59,7 +59,7 @@ def test_hy4_graph_all_top16_padding_masks(dtype):
 def test_ep_prefill_local_activation_replay(rank, rows, monkeypatch):
     from aiter.fused_moe_c import per_token_quant_int8
     from aiter.ops.triton.moe_activation import _apply_activation
-    from hcu_vllm_das.models.hy_v4_flash.ep_prefill import _local_act_quant
+    from hcu_vllm_das.models.hy_v4_flash.ep_prefill import _activate
 
     for k in ("AITER_PTQ_I8_BACKEND", "AITER_PTQ_I8_HIP_MAX_ELEMS"):
         monkeypatch.delenv(k, raising=False)
@@ -71,10 +71,8 @@ def test_ep_prefill_local_activation_replay(rank, rows, monkeypatch):
     first = 0 if rank is None else rank * 128
 
     def launch():
-        _local_act_quant[(n,)](
-            x, ids, y, scales, None if rank is None else first, 10.,
-            HIP_SCALE=y.numel() < 25_000_000, num_warps=2,
-        )
+        _activate(x.view(rows, 16, 768), ids, y, scales,
+                  None if rank is None else first, 10.)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())

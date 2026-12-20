@@ -17,3 +17,24 @@ def compact_prefill_offsets(
     if offsets[-1] > min(row_limit, 2 * num_prefill_tokens):
         return None
     return offsets
+
+
+def window_prefill_layout(seq_lens, query_starts, first_token, end_token, budget):
+    """Pack the current chunk and the 511 keys before its first query."""
+    if (len(query_starts) != len(seq_lens) + 1
+            or query_starts[0] != first_token or query_starts[-1] != end_token):
+        return None
+    lengths, omitted = [], []
+    for length, start, end in zip(seq_lens, query_starts, query_starts[1:]):
+        query = end - start
+        if not 0 < query <= length:
+            return None
+        skip = max(0, length - query - 511)
+        lengths.append(length - skip)
+        omitted.append(skip)
+    offsets = compact_prefill_offsets(lengths, end_token - first_token, max_batched_tokens=budget)
+    if offsets is None:
+        return None
+    # Core adds the original logical key to the signed workspace base.
+    # The first live key is at least skip, even if the base is negative.
+    return offsets, [start - skip for start, skip in zip(offsets, omitted)]

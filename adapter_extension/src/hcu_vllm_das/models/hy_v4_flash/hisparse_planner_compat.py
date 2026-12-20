@@ -314,6 +314,14 @@ def _is_indexpool_spec(spec):
             and spec.tokens_per_state > 1)
 
 
+def _compact_pool(config):
+    # Only opt in through the same VllmConfig on the worker and scheduler.
+    extra = getattr(config, "additional_config", None)
+    return (isinstance(extra, dict)
+            and extra.get("hyv4_flash_compact_hisparse") is True
+            and config.parallel_config.tensor_parallel_size == 4)
+
+
 def _can_pack_graph_indexpool(config, source, indexers):
     """Keep compressed, full-indexer and differing source layouts separate."""
     from .hisparse_config_compat import _graph_requested
@@ -329,7 +337,7 @@ def _can_pack_graph_indexpool(config, source, indexers):
             and mla.cache_dtype_str == 'fp8_ds_mla' and mla.topk_buffer_width == 2048
             and (mla.state_content_size_bytes, mla.page_size_bytes) == (656, 41984)
             and (pool.block_size, pool.tokens_per_state, pool.page_size_bytes) == (256, 4, 8448)
-            and pool.get_block_stride_alignment() == 8448)
+            and pool.get_block_stride_alignment() == (16 if _compact_pool(config) else 8448))
 
 
 def _indexpool_groups(config, specs):
@@ -361,12 +369,15 @@ def _indexpool_groups(config, specs):
         raise ValueError('IndexPool source specs are not uniform')
     groups = [KVCacheGroupSpec(list(source), source_spec, host_resident=True,
         enable_kv_transfer=True, role=KVCacheGroupRole.HISPARSE_SOURCE)]
+    packed = _can_pack_graph_indexpool(config, source, indexers)
+    compact = _compact_pool(config)
+    if compact and not packed:
+        raise ValueError("Compact HiSparse requires the twelve paired TP4 IndexPool layers")
     for spec in indexers.values():
         if _is_indexpool_spec(spec):
             kernel_page = spec.copy_with_new_block_size(int(spec.tokens_per_state)*64).page_size_bytes
-            if spec.get_block_stride_alignment() % kernel_page:
+            if not compact and spec.get_block_stride_alignment() % kernel_page:
                 raise ValueError('IndexPool specs must be worker-resolved with physical kernel-page alignment')
-    packed = _can_pack_graph_indexpool(config, source, indexers)
     if packed:
         indexer_spec = UniformTypeKVCacheSpecs.from_specs(indexers)
         if indexer_spec is None:
@@ -407,15 +418,29 @@ def _indexpool_groups(config, specs):
         if not isinstance(v, (MLAAttentionSpec, HiSparseResidentSpec, HiSparseHotSpec))}
     windows = {n: v for n, v in regular.items()
                if isinstance(v, SlidingWindowMLASpec) and v.cache_dtype_str == 'fp8_ds_mla'}
+    if compact:
+        if (len(windows) != 30 or len(set(windows.values())) != 1
+                or any((v.block_size, v.page_size_bytes) != (64, 41984)
+                       for v in windows.values())
+                or len(regular) != 42
+                or not all(isinstance(v, CircularBufferSpec)
+                           for n, v in regular.items() if n not in windows)):
+            raise ValueError("Compact HiSparse requires 30 SWA layers and 12 tail rings")
     if windows and len(set(windows.values())) == 1 and len(windows) < len(regular):
         tails = {n: v for n, v in regular.items() if n not in windows}
         if all(isinstance(v, CircularBufferSpec) for v in tails.values()):
             # Mixed page sizes can split identical SWA layers into singleton
             # groups. Each would reserve its own full-width device pool blocks.
-            window_spec = UniformTypeKVCacheSpecs.from_specs(windows)
-            if window_spec is None:
-                raise ValueError('HiSparse SWA layers must retain uniform cache geometry')
-            groups.append(KVCacheGroupSpec(list(windows), window_spec))
+            # Ten SWA pages fit under the twelve resident pages. Each of
+            # the three groups receives its own block table and reservation.
+            width = 10 if compact else len(windows)
+            names = list(windows)
+            for start in range(0, len(names), width):
+                layers = names[start:start + width]
+                window_spec = UniformTypeKVCacheSpecs.from_specs({n: windows[n] for n in layers})
+                if window_spec is None:
+                    raise ValueError('HiSparse SWA layers must retain uniform cache geometry')
+                groups.append(KVCacheGroupSpec(layers, window_spec))
             regular = tails
     if regular:
         groups.extend(planning.get_kv_cache_groups(config, regular))
@@ -461,6 +486,14 @@ def _resolve_indexpool_specs(config, specs, attn_layers):
                 raise ValueError('IndexPool must retain 64-state kernel pages')
             alignment = math.lcm(spec.get_block_stride_alignment(),
                 spec.copy_with_new_block_size(kernel).page_size_bytes)
+            if _compact_pool(config):
+                # One manager block is exactly one 64-state kernel page.
+                # AttentionGroup never subdivides this layout. Consumers
+                # address the next page by byte stride, not page count.
+                if (spec.block_size != kernel or ratio != 4
+                        or 16 % spec.get_block_stride_alignment()):
+                    raise ValueError("Compact IndexPool must have one strided page per block")
+                alignment = 16
             result[name] = replace(spec, block_stride_alignment=alignment)
         elif isinstance(spec, MLAAttentionSpec):
             backend = attn_layers[name].get_attn_backend()
@@ -519,6 +552,9 @@ def _make_types(planning, layout, native_connector):
             if role is native_connector.KVConnectorRole.WORKER:
                 from .hisparse_dma import install_row_dma_batching
                 install_row_dma_batching(self.connector_worker)
+                if hasattr(self.connector_worker, "invalidate_blocks"):
+                    from .hisparse_invalidate import install
+                    install(self.connector_worker)
             if role is native_connector.KVConnectorRole.SCHEDULER:
                 arm_hisparse_engine_handshake(vllm_config)
 
@@ -569,6 +605,8 @@ def _make_types(planning, layout, native_connector):
             if not kv_cache_groups:
                 raise ValueError("HiSparse planner requires real sparse/indexer specs")
             pool_bytes = planning._pool_bytes_per_block(vllm_config, kv_cache_groups)
+            if _compact_pool(vllm_config) and pool_bytes != 12 * 41984:
+                raise ValueError("Unexpected compact HiSparse physical stride")
             result = layout.get_hisparse_kv_cache_config(
                 vllm_config, kv_cache_groups, num_blocks * pool_bytes,
                 _host_bytes(vllm_config.kv_transfer_config))

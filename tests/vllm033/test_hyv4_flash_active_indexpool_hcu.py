@@ -544,3 +544,41 @@ def test_indexpool_rotate_exact_on_graph(active, heads):
             graph.replay()
             expected = active.indexpool_ops.rotate_indexer(x, pos, 64, params)
             assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("batch", [1, 3, 4, 5, 31, 32, 33, 64, 127, 128])
+def test_prepare_variable_batch_and_plane_stride(active, batch):
+    """Empty interior requests and a final live row at each search-depth boundary."""
+    counts = torch.arange(batch, dtype=torch.int32) % 5
+    counts[-1] = 7
+    starts = torch.cat((counts.new_zeros(1), counts.cumsum(0, dtype=torch.int32)))
+    n = int(starts[-1])
+    keys = torch.arange(n * 128, device="cuda").reshape(n, 128).bfloat16()
+    storage = torch.arange(3 * (n + batch), device="cuda").reshape(3, -1)
+    positions = storage[:, :n]
+    tail = torch.zeros(batch, 16, 131, device="cuda")
+    table = torch.arange(batch, dtype=torch.int32, device="cuda")[:, None]
+    result = active.indexpool_prepare.prepare_groups(
+        keys, positions, tail, table, starts.cuda(), counts.cuda(), n, 4
+    )
+    raw, xyz, requests, groups, valid, owners, logical, upper, live = result
+    req = torch.repeat_interleave(torch.arange(batch), counts.long())
+    pos = torch.arange(n) - starts[req]
+    assert torch.equal(owners.cpu().long(), req)
+    assert torch.equal(logical.cpu().long(), pos)
+    assert torch.equal(upper.cpu().long(), pos // 4)
+    assert live.all()
+    starts4 = (pos == 3).nonzero().flatten() - 3
+    nr = len(starts4)
+    assert valid[:nr].all() and not valid[nr:].any()
+    assert torch.equal(requests[:nr].cpu().long(), req[starts4])
+    assert not groups[:nr].any()
+    rows = starts4[:, None] + torch.arange(4)
+    assert torch.equal(raw[:nr].cpu(), keys.cpu()[rows])
+    assert torch.equal(xyz[:, :nr].cpu(), positions.cpu()[:, starts4])
+    active.indexpool_prepare.write_tails(
+        keys, positions, tail, table, starts.cuda(), counts.cuda()
+    )
+    actual = tail.cpu()[req, pos]
+    assert torch.equal(actual[:, :128], keys.cpu().float())
+    assert torch.equal(actual[:, 128:], positions.cpu().T.float())

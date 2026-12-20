@@ -84,6 +84,50 @@ def _local_act_quant(X, Ids, Out, Scale, FIRST: tl.constexpr, LIMIT: tl.constexp
         tl.store(Scale + row, peak / 127.0)
 
 
+@triton.jit
+def _gate_slice(ptr,LIMIT:tl.constexpr):
+    g=tl.load(ptr).to(tl.float32)
+    u=tl.load(ptr+384).to(tl.float32)
+    g=tl.minimum(g,LIMIT)
+    u=tl.minimum(tl.maximum(u,-LIMIT),LIMIT)
+    y=(g*(1.0/(1.0+tl.exp(-g))))*u
+    return y.to(tl.bfloat16).to(tl.float32)
+
+@triton.jit
+def _tp4_act_quant(X,Out,S,LIMIT:tl.constexpr,HIP:tl.constexpr,R:tl.constexpr):
+    rows=tl.program_id(0)*R+tl.arange(0,R)
+    cols=tl.arange(0,128)
+    src=X+rows[:,None]*768+cols[None,:]
+    y0=_gate_slice(src,LIMIT)
+    y1=_gate_slice(src+128,LIMIT)
+    y2=_gate_slice(src+256,LIMIT)
+    peak=tl.maximum(tl.max(tl.maximum(tl.abs(y0),tl.maximum(tl.abs(y1),tl.abs(y2))),axis=1),1.0e-10)
+    dst=Out+rows[:,None]*384+cols[None,:]
+    scale=(127.0/peak)[:,None]
+    tl.store(dst,libdevice.nearbyint(y0*scale).to(tl.int8))
+    tl.store(dst+128,libdevice.nearbyint(y1*scale).to(tl.int8))
+    tl.store(dst+256,libdevice.nearbyint(y2*scale).to(tl.int8))
+    if HIP:
+        tl.store(S+rows,peak*(1.0/127.0))
+    else:
+        tl.store(S+rows,peak/127.0)
+
+def _activate(gate, ids, mid, scales, first, limit):
+    # _prefill_geometry and process_weights_after_loading already qualify
+    # TP4, gfx936, BF16, 16 experts per token and clamped SiLU.
+    tokens = gate.shape[0]
+    hip_scale = mid.numel() < 25_000_000
+    if first is None and 96 <= tokens <= 8192:
+        # Every token has 16 rows, so there are no incomplete 8-row groups.
+        _tp4_act_quant[(tokens * 2,)](
+            gate, mid, scales, limit, hip_scale, 8, num_warps=4,
+        )
+        return
+    _local_act_quant[(tokens * 16,)](
+        gate, ids, mid, scales, first, limit, HIP_SCALE=hip_scale, num_warps=2,
+    )
+
+
 def _gemm(moe, a, b, out, a_scale, b_scale, weights, ids, routing, config, down):
     moe.invoke_fused_moe_kernel_marlin(
         a, b, out, a_scale, b_scale, None, weights, ids, *routing, down, 16,
@@ -137,10 +181,7 @@ def _run(moe, method, layer, x, weights, ids):
     acc = None
     for i in range(method._partitions):
         _gemm(moe, q, w1[i], gate, scale, scales[i], weights, ids, routing, up, False)
-        _local_act_quant[(tokens * 16,)](
-            gate, ids, mid, ms, first, method._limit,
-            HIP_SCALE=mid.numel() < 25_000_000, num_warps=2,
-        )
+        _activate(gate, ids, mid, ms, first, method._limit)
         _gemm(moe, mid, w2[i], scratch, ms, layer.w2_weight_scale, weights, ids, routing, down, True)
         moe.triton_moe_sum(scratch, part, 1., topk_ids=ids, num_experts=512, expert_mask=local)
         if not ep:

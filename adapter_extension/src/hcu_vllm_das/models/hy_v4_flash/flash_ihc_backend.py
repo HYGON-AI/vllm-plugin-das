@@ -40,8 +40,15 @@ direct_register_custom_op("hcu_hyv4_flash_ihc_post", _post, fake_impl=_post_fake
 
 
 class _FlashHCPre(hc.HYV4HCPreLayer):
-    def forward(self, x):
+    _sp_prefill = False
+
+    def forward(self, x, tokens=None):
         w = self.hc_fn.weight
+        if self._sp_prefill:
+            return torch.ops.vllm.hcu_hyv4_sp_pre(
+                x, tokens, w, self.hc_scale, self.hc_base, self.magnitude, self.hc_eps,
+                self.layernorm_epsilon,
+            )
         if (x.is_cuda and x.ndim == 3 and x.is_contiguous()
                 and x.dtype == torch.bfloat16 and w.dtype == torch.float32
                 and w.is_contiguous() and self.hpc_op is None):
@@ -53,7 +60,12 @@ class _FlashHCPre(hc.HYV4HCPreLayer):
 
 
 class _FlashHCPost(hc.HYV4HCPostLayer):
+    _sp_prefill = False
+    _sp_restore = False
+
     def forward(self, x, residual, post):
+        if self._sp_prefill:
+            return torch.ops.vllm.hcu_hyv4_sp_post(x, residual, post, self._sp_restore)
         if (x.is_cuda and x.ndim == 2 and x.is_contiguous()
                 and x.dtype == torch.bfloat16 and residual.is_contiguous()
                 and post.dtype == torch.float32 and post.is_contiguous()
