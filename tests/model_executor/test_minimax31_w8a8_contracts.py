@@ -52,7 +52,7 @@ class W8A8Contracts(unittest.TestCase):
 
     def test_actual_native_single_batch_output_view_is_zero_copy(self):
         cls=next(n for n in ast.parse(KERNEL.read_text()).body if isinstance(n,ast.ClassDef))
-        fn=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="apply_weights")
+        fn=next(n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name=="_apply_quantized")
         start=next(i for i,n in enumerate(fn.body) if isinstance(n,ast.If)
                    and "unexpected hipBLASLt W8A8 return ABI" in ast.unparse(n))
         code=compile(ast.Module(body=fn.body[start:start+2],type_ignores=[]),str(KERNEL),"exec")
@@ -60,13 +60,13 @@ class W8A8Contracts(unittest.TestCase):
         for shape in ((17,512),(1,17,512)):
             out=torch.empty(shape,dtype=x.dtype)
             ptr=out.data_ptr()
-            ns={"ok":True,"out":out,"m":17,"n":512,"x":x}
+            ns={"ok":True,"out":out,"m":17,"n":512,"dtype":x.dtype,"q":x}
             exec(code,ns)
             self.assertEqual(ns["out"].shape,(17,512))
             self.assertEqual(ns["out"].data_ptr(),ptr)
         with self.assertRaises(RuntimeError):
             exec(code,{"ok":True,"out":torch.empty((17,512,1),dtype=x.dtype),
-                       "m":17,"n":512,"x":x})
+                       "m":17,"n":512,"dtype":x.dtype,"q":x})
 
     def test_config_selects_w8_without_changing_routed_backend(self):
         body=method("MiniMax31SlimQuantConfig","from_config").body

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qualify row-major VERIFY output and gate/up plans against deployed transposed Lt."""
+"""Qualify row-major VERIFY output and gate/up plans against the default projection."""
 
 import argparse
 import json
@@ -70,7 +70,18 @@ def screen(rows, width, k, trials):
         qs.uniform_(0.0005, 0.005)
         ws.uniform_(0.0005, 0.005)
 
+    # Screen against the actual default so a grouped-scale Lt plan cannot
+    # silently reintroduce the O projection rounding difference.
+    from hcu_vllm_das.parallel.minimax31_verify_int8 import uses_ordered_verify_mm
+
+    ordered = uses_ordered_verify_mm(rows, width, k, q.device)
+    if ordered:
+        from hcu_vllm_das.parallel.minimax31_blas import ORDERED_KERNELS, fused_mm, verify_library
+        verify_library(q.device)
+
     def deployed():
+        if ordered:
+            return fused_mm(q, w.t(), qs, ws)
         ok, out = hipblaslt_w8a8_channelwise_gemm(
             w, q, ws, qs, width, rows, k, "NT", torch.bfloat16
         )
@@ -83,6 +94,8 @@ def screen(rows, width, k, trials):
     # Reject unsupported solutions before graph capture on this stream.
     valid = []
     for solution in candidates:
+        if ordered and solution not in ORDERED_KERNELS:
+            continue
         try:
             project(None, w, ws, q, qs, solution)
         except RuntimeError:
@@ -92,8 +105,15 @@ def screen(rows, width, k, trials):
     for solution in valid:
         graphs[solution] = capture(lambda: project(None, w, ws, q, qs, solution))
 
-    for _ in range(trials):
+    for trial in range(trials):
         refill()
+        if ordered and trial == 0:
+            # Dot 45659 distinguishes ordered scaling from pre-multiplied scales.
+            q[0].zero_()
+            q[0, :4] = q.new_tensor([127, 127, 105, 66])
+            w[0, :4] = w.new_tensor([127, 127, 127, 1])
+            qs[0] = 1 / 127
+            ws[0] = 0.0027
         for graph, _ in graphs.values():
             graph.replay()
         expected = graphs["deployed"][1]

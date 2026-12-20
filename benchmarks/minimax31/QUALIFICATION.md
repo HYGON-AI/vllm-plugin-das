@@ -112,6 +112,63 @@ with row-major dispatch enabled / disabled.
 The model replay above used no explicit binding. This check covers dispatch
 and output correctness for the two projections independently of HumanEval.
 
+### Ordered BLAS scaling for attention O and dense Down
+
+An eight-rank BS128 replay on `5c84177` with a temporary patch used INT32
+BLAS accumulation and ordered FP32 scaling for 60 attention O and three
+dense Down projections per rank. The explicit plan map was empty. The
+FlashMLA extension hash matched the paired run above on all eight ranks.
+
+HumanEval improved from 155/164 to 158/164 (96.34%), above the 156/164
+threshold. Tasks 32, 47, 84 and 135 recovered. Task 160 newly failed, and
+75, 116, 134, 145 and 163 still failed. Tasks 116, 145 and 160 reached the
+generation limit. This score belongs to the patched replay on `5c84177`.
+The integrated implementation is checked separately against Triton at
+the BF16 output boundary, including graph replay with changed inputs.
+
+### Fused gfx938 BLAS for all positive projection row counts
+
+The final candidate changes four kernel epilogues in a private copy of
+the DTK 26.10 code object. A broader experimental image also changed
+rounding in native dense Gate/Up and draft calls. It scored 155/164
+and measured 4,842.00 tok/s with 26.414 ms TPOT. That image is excluded
+from the release.
+
+On the same eight gfx938 devices and IPC generation, the final BS128
+candidate passed **157/164 (95.73%)**. Relative to 155/164 on `5c84177`,
+tasks 47, 84 and 135 recovered and 110 newly failed. Relative to the
+158/164 two-step replay, 160 recovered and 32 and 110 newly failed.
+Tasks 32, 75, 110, 116 and 145 reached 16,384 tokens without final code.
+Tasks 134 and 163 returned code that failed the reference tests.
+
+| BS128 frozen pass | Baseline | Fused | Change |
+|---|---:|---:|---:|
+| Full batch tok/s | 5124.62 | 5113.04 | -0.23% |
+| Mean TPOT (ms) | 24.961 | 25.017 | +0.23% |
+
+Both full-model runs used the existing `5c84177` preload owners and their
+hash-bound weight loader. Consumers used the seven MiniMax execution files
+from the corresponding candidate over that installation. The final seven
+files match the tested plugin wheel. The score does not qualify a cold
+start of the complete wheel. Neither run overrides the VERIFY solution
+map. Graph capture recorded all 60 O, three dense Down, 57 shared Gate/Up
+and 57 shared Down projections per rank. The FlashMLA extension digest
+matched the preceding paired replay.
+
+The final wheel passed 135 deployment and benchmark checks, 15 cache and
+quantization checks and 44 device checks, including default backend
+selection, IPC layout, changed-input graph replay and unchanged native
+rounding. At N=6144, all four K values matched vLLM Triton exactly on
+M=1 through 513 and M in {640, 768, 896, 1024, 1536, 2048, 3072, 4096,
+6144, 8192}. This is operator coverage. The end-to-end batch was 128.
+
+For M128, isolated O, dense Down, shared Gate/Up and shared Down took
+55.11, 92.36, 50.85 and 30.22 microseconds respectively. These are median
+graph replay times over nine rounds of 64 iterations with prequantized
+input. The split INT32 GEMM and scale control took 71.96, 100.64, 56.85
+and 35.02 microseconds. At M144 the first three fused projections were
+9.6%, 20.5% and 16.2% slower than this split control.
+
 ## Online PCP8 / EP8 prefill
 
 The November 23 11:27 reference uses logical MSA pages. Each full sweep includes 53 workloads and 1,347 requests with 147,456 input tokens per request. The two prefix chunks use 65,536 tokens each. The suffix budget is 49,152. The comparison checks each request ID, prompt length and cache hit count against the paired run.

@@ -12,7 +12,7 @@ def supports(proj, rows, device):
         return False
     w, ws, ins, zp, correction = kernel._get_layer_params(proj)
     return (
-        rows in (64, 80, 96, 128, 144) and proj.tp_size == 1 and proj.bias is None
+        rows > 0 and proj.tp_size == 1 and proj.bias is None
         and w.shape == (8192, 6144) and w.dtype == torch.int8 and w.stride() == (1, 8192)
         and ws.shape == (6144, 1) and ws.dtype == torch.float32 and ws.is_contiguous()
         and w.device == ws.device == device and all(x is None for x in (ins, zp, correction))
@@ -24,6 +24,10 @@ def _lt_configuration():
     solution = solutions.get("8192")
     if solution is None:
         return None, None
+    from ..minimax31_blas import ORDERED_KERNELS
+
+    if type(solution) is not int or not 0 <= solution < 2**31 or solution not in ORDERED_KERNELS:
+        raise ValueError("Invalid VERIFY O projection solution")
     directory = os.environ.get("M31_CROSS_LT_DIR")
     if directory is None:
         # Current LightOp exposes the Lt plans from its installed extension.
@@ -60,7 +64,20 @@ def bind_projector():
         rows = q.numel() // 8192
         if not supports(proj, rows, q.device) or q.dtype != torch.int8 or scale.dtype != torch.float32:
             raise ValueError("Unexpected Verify8 O projection input")
-        w, ws, _, _, _ = proj.scheme.kernel._get_layer_params(proj)
+        from ..minimax31_verify_int8 import VerifyTransposeInt8Kernel, supports_w8a8_fusion
+
+        kernel = proj.scheme.kernel
+        if (solution is None and isinstance(kernel, VerifyTransposeInt8Kernel)
+                and supports_w8a8_fusion(q.device)):
+            return kernel.apply_prequantized(
+                proj, q.view(rows, 8192), scale.view(rows, 1), torch.bfloat16,
+            )
+        w, ws, _, _, _ = kernel._get_layer_params(proj)
+        if solution is None and getattr(kernel, "ordered", False):
+            return kernel._apply_quantized(
+                w, ws, q.view(rows, 8192), scale.view(rows, 1), torch.bfloat16, None,
+                quantizer="attention",
+            )
         return project(q.view(rows, 8192), w, scale.view(rows, 1), ws)
 
     return apply

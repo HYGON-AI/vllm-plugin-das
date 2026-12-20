@@ -149,7 +149,7 @@ def test_adaptive_launch_config_is_scoped(monkeypatch):
         workspace.configure_adaptive_verify(64)
 
 
-@pytest.mark.parametrize("plans", [{6144: -1}, {6144: True}, {8192: 2**31}, {1: 1}, {"6144": 1}])
+@pytest.mark.parametrize("plans", [{6144: -1}, {6144: True}, {8192: 27123}, {8192: 2**31}, {1: 1}, {"6144": 1}])
 def test_verify_plan_validation(plans):
     from hcu_vllm_das.parallel.minimax31_verify_int8 import bind_verify_plans
 
@@ -176,12 +176,12 @@ def test_verify_plan_binding(monkeypatch):
     model = SimpleNamespace(modules=lambda: [None, layer])
     monkeypatch.setattr(VerifyTransposeInt8Kernel, "supports_shape", lambda *args: False)
     with pytest.raises(ValueError, match="layout"):
-        bind_verify_plans(model, {6144: 9}, device)
+        bind_verify_plans(model, {6144: 27278}, device)
     with pytest.raises(ValueError, match="No matching"):
-        bind_verify_plans(model, {8192: 9}, device)
+        bind_verify_plans(model, {8192: 27278}, device)
     monkeypatch.setattr(VerifyTransposeInt8Kernel, "supports_shape", lambda *args: True)
     with pytest.raises(ValueError, match="different device"):
-        bind_verify_plans(model, {6144: 9}, device, shared_stream=SimpleNamespace(device=torch.device("cuda:1")))
+        bind_verify_plans(model, {6144: 27278}, device, shared_stream=SimpleNamespace(device=torch.device("cuda:1")))
     streams = []
     monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext(streams.append(s)))
 
@@ -191,19 +191,39 @@ def test_verify_plan_binding(monkeypatch):
 
     monkeypatch.setattr(lt, "warmup", fail_on_second_stream)
     with pytest.raises(RuntimeError, match="unavailable"):
-        bind_verify_plans(model, {6144: 9}, device, shared_stream=auxiliary)
+        bind_verify_plans(model, {6144: 27278}, device, shared_stream=auxiliary)
     assert kernel._verify_solution is None
     assert streams == [None, auxiliary]
     calls = []
     monkeypatch.setattr(lt, "warmup", lambda *args: calls.append(args))
-    assert bind_verify_plans(model, {6144: 9}, device, shared_stream=auxiliary) == 1
-    assert calls == [(None, device, 6144, 128, 6144, 9)] * 2
-    assert kernel._verify_solution == (6144, 9)
+    assert bind_verify_plans(model, {6144: 27278}, device, shared_stream=auxiliary) == 1
+    assert calls == [(None, device, 6144, 128, 6144, 27278)] * 2
+    assert kernel._verify_solution == (6144, 27278)
 
 
-@pytest.mark.parametrize("k", [6144, 8192])
+@pytest.mark.parametrize("m,n,k,supported,expected", [
+    (128, 6144, 8192, True, True),
+    (128, 6144, 12288, True, True),
+    (80, 6144, 8192, True, True),
+    (1, 6144, 8192, True, True),
+    (129, 6144, 12288, True, True),
+    (0, 6144, 8192, True, False),
+    (128, 3072, 8192, True, False),
+    (128, 6144, 3072, True, True),
+    (128, 6144, 6144, True, True),
+    (128, 6144, 12288, False, False),
+])
+def test_ordered_verify_shapes(monkeypatch, m, n, k, supported, expected):
+    from hcu_vllm_das.parallel import minimax31_verify_int8 as verify
+
+    monkeypatch.setattr(verify, "supports_w8a8_fusion", lambda device: supported)
+    assert verify.uses_ordered_verify_mm(m, n, k, torch.device("cuda")) is expected
+    assert not verify.uses_ordered_verify_mm(m, n, k, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("k,ordered", [(6144, False), (6144, True), (8192, False), (8192, True)])
 @pytest.mark.parametrize("row_major", [True, False])
-def test_bound_plan_dispatch(monkeypatch, k, row_major):
+def test_bound_plan_dispatch(monkeypatch, k, ordered, row_major):
     import sys
     from contextlib import nullcontext
     from unittest.mock import Mock
@@ -223,24 +243,72 @@ def test_bound_plan_dispatch(monkeypatch, k, row_major):
     monkeypatch.setattr(kernel, "supports_shape", lambda *a: True)
     monkeypatch.setattr(kernel, "_get_layer_params", lambda layer: (weight, ws, None, None, None))
     q, scales = torch.empty(128, k, dtype=torch.int8), torch.empty(128, 1)
+    from hcu_vllm_das.parallel import minimax31_blas, minimax31_w8a8_fused as fused
+
     direct = Mock()
+    scaled = Mock()
+    monkeypatch.setattr(verify, "uses_ordered_verify_mm", lambda *args: ordered)
+    monkeypatch.setattr(minimax31_blas, "fused_mm", scaled)
     native = Mock(return_value=(True, torch.empty(6144, 128, dtype=torch.bfloat16)))
     monkeypatch.setitem(sys.modules, "hcu_vllm_das.parallel.minimax31_w8a8_direct",
                         SimpleNamespace(scaled_mm_row_major=direct))
     monkeypatch.setitem(sys.modules, "lightop._lmslim_native.quantize.quant_ops",
                         SimpleNamespace(hipblaslt_w8a8_channelwise_gemm=native))
     kernel.apply_prequantized(layer, q, scales, torch.bfloat16, row_major=row_major)
-    expect_direct = row_major and k == 6144
-    assert direct.called == expect_direct and native.called != expect_direct
+    expect_direct = row_major and k == 6144 and not ordered
+    assert direct.called == expect_direct
+    assert scaled.called == ordered
+    assert native.called == (not expect_direct and not ordered)
     lt.project.assert_not_called()
-    assert verify.bind_verify_plans(model, {k: 0}, device) == 1
+    assert verify.bind_verify_plans(model, {k: 27278}, device) == 1
     out = kernel.apply_prequantized(layer, q, scales, torch.bfloat16, row_major=row_major)
     assert out is lt.project.return_value
-    assert direct.call_count + native.call_count == 1
+    assert direct.call_count + native.call_count + scaled.call_count == 1
     lt.project.assert_called_once()
-    assert lt.project.call_args.args[-1] == 0
+    assert lt.project.call_args.args[-1] == 27278
     if k == 6144:
-        from hcu_vllm_das.parallel import minimax31_w8a8_fused as fused
-
         mlp = SimpleNamespace(gate_up_proj=layer, down_proj=layer)
         assert fused.shared_w8a8_kernels(mlp, q) is None
+
+
+def test_mismatched_library_is_not_patched(tmp_path, monkeypatch):
+    from hcu_vllm_das.parallel import minimax31_blas as blas
+
+    co = tmp_path / blas.OBJECT
+    co.write_bytes(b"unsupported")
+    with pytest.raises(RuntimeError, match="Unsupported gfx938"):
+        blas.build(co)
+    assert co.read_bytes() == b"unsupported"
+    monkeypatch.setattr(blas, "_check_runtime", lambda: None)
+    monkeypatch.setenv(blas.ENV, str(tmp_path))
+    with pytest.raises(RuntimeError, match="Conflicting"):
+        blas.activate.__wrapped__()
+
+
+def test_ignore_qkv_and_nonzero_workspace_solutions(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.parallel import minimax31_blas as blas
+
+    lib = SimpleNamespace(
+        create_plan=lambda *args: 55, plan_count=lambda plan: 3,
+        solution_id=lambda plan, idx: (27123, 27278, 27278)[idx],
+        solution_workspace=lambda plan, idx: (0, 4096, 0)[idx],
+        destroy_plan=Mock(),
+    )
+    monkeypatch.setitem(sys.modules, "lightop.minimax31_decode_lt", SimpleNamespace(_library=lambda _: lib))
+    assert blas._solution.__wrapped__(torch.device("cpu"), 79, 8192) == 27278
+    lib.destroy_plan.assert_called_once_with(55)
+    lib.plan_count = lambda plan: 2
+    with pytest.raises(RuntimeError, match="No ordered"):
+        blas._solution.__wrapped__(torch.device("cpu"), 79, 8192)
+    assert lib.destroy_plan.call_count == 2
+
+
+def test_attention_rejects_qkv_solution(monkeypatch):
+    from hcu_vllm_das.parallel.minimax31_decode_ops.verify_output import bind_projector
+
+    monkeypatch.setenv("M31_CROSS_VERIFY_LT", '{"8192":27123}')
+    with pytest.raises(ValueError, match="Invalid VERIFY"):
+        bind_projector()

@@ -261,13 +261,89 @@ With `--strict`, a valid comparison prints JSON with `required` and
 Strict quality checks require the full suite for the selected thinking mode.
 Omit `--strict` for report-only comparisons. Invalid receipts fail in both modes.
 
+## Fused W8A8 projections on gfx938
+
+For the MiniMax M3.1 Flash target, the default `hipblaslt_v1` backend
+uses a single hipBLASLt GEMM for each of the following bias-free, TP1
+projections. This applies to **every positive local row count** within
+the backend's dimension and storage limits. There is no batch-size table.
+M counts rows at the projection boundary, which may differ from the number
+of requests. Attention scheduling, supported replay fixtures and graph
+capture sizes have their own constraints.
+
+| Projection | K | N |
+|---|---:|---:|
+| Attention O | 8192 | 6144 |
+| Dense Down | 12288 | 6144 |
+| Shared Gate/Up | 6144 | 6144 |
+| Shared Down | 3072 | 6144 |
+
+The epilogue computes `((float(acc_i32) * token_scale) * channel_scale)`
+in FP32 and stores BF16 directly. There is no temporary INT32 output
+matrix or extra scaling launch. Input quantization and shared SwiGLU
+are separate operations. The weights retain the existing KN IPC layout.
+This change does not replace the W4 routed experts or draft model.
+
+The wheel includes the private library builder
+`hcu_vllm_das.parallel.minimax31_blas`. The builder rewrites the
+epilogues of 4 channelwise kernels in one code object from the installed
+DTK 26.10 hipBLASLt 0.10.0 build. It requires GNU readelf and the exact
+library and code object hashes in the module. It leaves the system library
+unchanged. The fused object SHA256 must be
+`6ea9ce26816324a16454d26b9b50059b1193e132eb20592018c421a2c3037405`.
+The default selection checks zero-workspace eligibility for the current
+shape. Rows 1–32, 33–64, 65–96 and 97 or more prefer solutions 27223,
+27290, 27301 and 27278 respectively. If the preferred tile is unavailable,
+the worker checks the remaining qualified tiles. The frozen QKV recipe
+(27123), native dense Gate/Up and draft orientations retain their original
+epilogues. Do not reuse plan maps from an earlier installation.
+
+Install the same wheel in the preload owner and the consumer. Start new
+owners when upgrading the weight loader. An existing IPC manifest includes
+the original quantization source hash and rejects a mixed installation.
+
+Use a dedicated MiniMax worker. The hipBLASLt library path applies to
+the whole process and other GEMMs that select these kernels can observe
+the changed rounding. The plugin prepares the image under
+`$XDG_CACHE_HOME/hcu_vllm_das` (default `~/.cache/hcu_vllm_das`) before
+first use. For a read-only worker or a launcher that initializes Lt early,
+prepare it in the same image and export the path **before** worker startup.
+
+```bash
+BLAS_DIR="$(mktemp -d)"
+python -m hcu_vllm_das.parallel.minimax31_blas "$BLAS_DIR"
+export HIPBLASLT_TENSILE_LIBPATH="$BLAS_DIR"
+export M31_CROSS_VERIFY_LT='{}'
+```
+
+The first use verifies a rounding-sensitive output and prints
+`MINIMAX_FUSED_BLAS` with the image digest. A conflicting path, an
+unqualified image or a failed canary is an error. Start a fresh process
+after correcting the configuration. Warm each shape and stream before
+graph capture.
+
+The full decode CLI enables `--verify-transpose-int8` in VERIFY mode by
+default. For a target projection comparison use
+`--no-verify-transpose-int8`, an empty plan map and
+`M31_FUSE_ATTN_OUTPUT_QUANT=0`. For the checkpoint loader, select
+`hcu_minimax_w8a8_backend=triton` explicitly in the quantization
+configuration to compare with the vLLM reference. The shared activation
+fusion switch does not choose the GEMM backend.
+
+Some legacy external replays replace every target N6144 kernel after
+loading with a local `DirectTriton` class for batches other than 64 and
+128. Omit that target `bind_int8_fallback` override when benchmarking
+the plugin defaults. Keep the draft recipe unchanged. Check actual
+projection calls during capture, since a startup log precedes any such
+replacement.
+
 ## Optional BS128 VERIFY projections
 
 Use a fresh work directory for each trial. The test uses the same request
-trace, maximum output length, rank placement, two passes, and judge as the
+trace, maximum output length, rank placement, two passes and judge as the
 unconfigured BS128 run. Measure solutions for the current LightOp build and
-device before pinning the independent histories. Do not carry indices between
-different devices or builds.
+device before pinning the independent histories. The screen compares with
+the deployed fused kernel and includes a rounding-sensitive input.
 
 Only verified plans with a lower median replay time than the deployed kernel
 are written to the plan map. Ties and slower alternatives keep the deployed
@@ -300,14 +376,12 @@ print("M31_VERIFY_BOUND", rank, bound, flush=True)
 The stock fixture loader reads `verify-lt-m128.json` from the selected replay
 directory. For a fresh replay copy the newly selected file into that directory
 and put the comma-separated widths in the recipe's `M31_LT_ROW_MAJOR`. Keep
-the rank log and check the module paths on all eight ranks. The lt2 recipe
-sets `HCU_MINIMAX31_DECODE_W8A8_FUSED=1` in the worker launcher. The lt3
-control sets it to `0` for the entire run, including both performance and
-HumanEval. That switch controls shared expert fusion and row-major VERIFY
-dispatch. At 128 rows an explicit binding takes precedence over automatic
-row-major dispatch. Binding the shared gate/up projection bypasses the fused
-INT32 path for that call so the selected plan actually runs. Leaving the
-plan map empty retains the previous dispatch.
+the rank log and check the module paths on all eight ranks. The historical lt2 and
+lt3 recipes use `HCU_MINIMAX31_DECODE_W8A8_FUSED` to control shared
+activation fusion and row-major optimizations. A bound M128 plan for
+O or Gate/Up takes priority for that shape. Binding Gate/Up bypasses
+the shared activation shortcut so that the selected plan runs. An empty
+plan map retains automatic dispatch.
 
 ```bash
 # In a new fixture with the driver call above and a fresh output tree.

@@ -14,24 +14,35 @@ def supports_w8a8_fusion(device):
     return getattr(torch.cuda.get_device_properties(device), "gcnArchName", "").split(":")[0] == "gfx938"
 
 
+def uses_ordered_verify_mm(m, n, k, device):
+    """Automatic gfx938 Verify8 output projections with a BF16 rounding boundary."""
+    return (
+        m > 0 and n == 6144 and k in (3072, 6144, 8192, 12288)
+        and device.type == "cuda" and supports_w8a8_fusion(device)
+    )
+
+
 class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
-    """Compute (W_NK @ Q_MK.T).T for the four qualified M128 shapes."""
+    """Compute (W_NK @ Q_MK.T).T for any positive VERIFY row count."""
 
     def __init__(self, config, layer_param_names, *, row_major=False):
         super().__init__(config, layer_param_names)
         self._row_major = row_major
         self._verify_solution = None
 
-    def supports_shape(self, layer, shape, dtype, device, bias=None, *, rows=128):
+    def supports_shape(self, layer, shape, dtype, device, bias=None, *, rows=None):
         w, ws, ins, izp, azp = self._get_layer_params(layer)
         if (len(shape) < 2 or dtype != torch.bfloat16 or device.type != "cuda"
                 or w.ndim != 2 or w.shape[1] != 6144
                 or w.shape[0] not in (3072, 6144, 8192, 12288)
-                or torch.Size(shape).numel() != rows * w.shape[0]
+                or (rows is not None and torch.Size(shape).numel() != rows * w.shape[0])
                 or shape[-1] != w.shape[0]
                 or any(value is not None for value in (bias, ins, izp, azp))):
             return False
         k, n = w.shape
+        m = torch.Size(shape).numel() // k
+        if m != 128 and not uses_ordered_verify_mm(m, n, k, device):
+            return False
         if (w.dtype != torch.int8 or w.stride() != (1, k)
                 or ws.dtype != torch.float32 or ws.shape != (n, 1)
                 or not ws.is_contiguous() or ws.device != device or w.device != device):
@@ -68,13 +79,13 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
     def apply_prequantized(self, layer, q, scales, dtype, *, row_major=False):
         w, ws, _, _, _ = self._get_layer_params(layer)
         k, n = w.shape
-        m = 128
-        if (q.shape != (m, k) or q.dtype != torch.int8 or not q.is_contiguous()
+        m = q.shape[0] if q.ndim == 2 else 0
+        if (m <= 0 or q.shape != (m, k) or q.dtype != torch.int8 or not q.is_contiguous()
                 or scales.shape != (m, 1) or scales.dtype != torch.float32
                 or not scales.is_contiguous() or scales.device != q.device or q.device != w.device):
             raise RuntimeError("unexpected dynamic symmetric INT8 quantizer ABI")
         # An explicitly qualified plan already produces row-major output.
-        if self._verify_solution is not None:
+        if m == 128 and self._verify_solution is not None:
             from lightop.minimax31_decode_lt import project
 
             width, solution = self._verify_solution
@@ -82,6 +93,17 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
                     or not self.supports_shape(layer, q.shape, dtype, q.device)):
                 raise ValueError("VERIFY projection changed after plan binding")
             return project(None, w.t(), ws, q, scales, solution)
+
+        # Attention O receives quantized FlashMLA output directly. Dense Down
+        # reaches this same boundary after quantization in apply_weights.
+        if uses_ordered_verify_mm(m, n, k, q.device):
+            from .minimax31_blas import fused_mm
+
+            if not self.supports_shape(layer, q.shape, dtype, q.device):
+                raise ValueError("Unsupported fused MiniMax W8A8 input")
+            return fused_mm(q, w, scales, ws)
+        if m != 128:
+            raise ValueError("Unqualified VERIFY shape")
 
         if row_major and k in (3072, 6144):
             from .minimax31_w8a8_direct import scaled_mm_row_major
@@ -92,7 +114,6 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
             hipblaslt_w8a8_channelwise_gemm,
         )
 
-        # Keep the library's assembly GEMM and its native output for larger K.
         ok, out = hipblaslt_w8a8_channelwise_gemm(w.t(), q, ws, scales, n, m, k, "NT", dtype)
         if (not ok or out.shape not in ((n, m), (1, n, m)) or not out.is_contiguous()
                 or out.dtype != dtype or out.device != q.device):
@@ -109,9 +130,12 @@ def bind_verify_plans(model, solutions, device, *, shared_stream=None):
     """
     if not solutions:
         return 0
+    from .minimax31_blas import ORDERED_KERNELS
+
     for width, solution in solutions.items():
         if (type(width) is not int or width not in (6144, 8192)
-                or type(solution) is not int or not 0 <= solution < 2**31):
+                or type(solution) is not int or not 0 <= solution < 2**31
+                or solution not in ORDERED_KERNELS):
             raise ValueError("Invalid VERIFY projection width or solution")
     from lightop.minimax31_decode_lt import warmup
 

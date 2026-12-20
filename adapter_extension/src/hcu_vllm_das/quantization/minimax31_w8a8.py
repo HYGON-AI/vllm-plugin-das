@@ -7,10 +7,11 @@ from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8Scaled
 
 
 class MiniMax31HipBlasLtInt8Kernel(TritonInt8ScaledMMLinearKernel):
-    def __init__(self,c,layer_param_names,*,fallback="error"):
+    def __init__(self,c,layer_param_names,*,fallback="error",ordered=False):
         super().__init__(c,layer_param_names)
         if fallback not in ("error","triton"):
             raise ValueError("unknown MiniMax W8A8 fallback")
+        self.ordered = ordered
         self.fallback=fallback
         self._fallback_kernel=TritonInt8ScaledMMLinearKernel(c,layer_param_names)
         self._logged=set()
@@ -96,6 +97,11 @@ class MiniMax31HipBlasLtInt8Kernel(TritonInt8ScaledMMLinearKernel):
                 or q.device != w.device or qs.device != q.device or qs.shape != (m, 1)
                 or qs.dtype != torch.float32 or not qs.is_contiguous()):
             raise RuntimeError("unexpected vLLM dynamic symmetric INT8 quant ABI")
+        if self.ordered and bias is None:
+            from ..parallel.minimax31_blas import fused_mm, verify_library
+
+            verify_library(q.device)
+            return fused_mm(q, w, qs, ws)
         # Existing processed weight is KN stride(1,K). Its transpose is the
         # original contiguous NK storage, a view with no copy/repack.
         b=w.t()
