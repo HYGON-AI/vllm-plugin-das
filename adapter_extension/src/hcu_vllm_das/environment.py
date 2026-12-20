@@ -34,6 +34,12 @@ def _flag(name: str, *, default: bool) -> bool:
 def custom_ops_enabled() -> bool:
     """Return the process-wide rollback state for DAS custom operators."""
 
+def qwen4_optional_ops_enabled() -> bool:
+    """Respect the master veto without changing mandatory FP8 or MoE backends."""
+
+    return _flag(_MASTER_SWITCH, default=True)
+
+
     return _flag(_MASTER_SWITCH, default=False)
 
 

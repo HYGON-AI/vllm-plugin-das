@@ -163,6 +163,8 @@ def activate(context):
             from .ct_w4a8 import NAME, Qwen4CTW4A8Config
 
             register_quantization_config(NAME)(Qwen4CTW4A8Config)
+            from ..qwen4_dmtp import install_qwen4_dmtp
+            install_qwen4_dmtp()
             _active = True
             check_health()
             from .ht_worker_defaults import install_worker_defaults
