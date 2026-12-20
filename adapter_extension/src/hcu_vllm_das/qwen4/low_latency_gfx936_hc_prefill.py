@@ -124,7 +124,6 @@ def enable_hc_prefill(module, dtype):
     if (config is None or type(config.quant_config) is not Qwen4CTW4A8Config
             or config.lora_config is not None
             or config.parallel_config.tensor_parallel_size != 1
-            or config.parallel_config.enable_expert_parallel
             or 'Qwen4ExpForConditionalGeneration' not in
                 (getattr(config.model_config.hf_config, 'architectures', None) or [])):
         return

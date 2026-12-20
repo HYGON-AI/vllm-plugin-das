@@ -92,6 +92,7 @@ def activate(context):
         os.environ.setdefault(name, value)
     if not _ll:
         os.environ.setdefault("HCU_QWEN4_CT_DEEPEP_HT", "1")
+        os.environ.setdefault("HCU_QWEN4_GFX936_HC_PREFILL", "1")
     if Version(context.vllm_version).release[:2] == (0, 33):
         # Keep the established single-request fused decode path. The plugin
         # attention wrapper owns its graph boundary and output-buffer ABI.
