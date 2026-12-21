@@ -102,6 +102,22 @@ def test_gather_preflight_is_opt_in_and_fails_before_any_publication(provider,mo
     assert activation._failure is None
 
 
+@pytest.mark.parametrize("setting", ["invalid", "1"])
+def test_split_pd_preflight_fails_before_publication(provider, monkeypatch, setting):
+    calls, flags = provider
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", setting)
+
+    def missing_builder():
+        raise ImportError("missing builder")
+
+    monkeypatch.setattr(flags["backend"], "get_builder_cls", staticmethod(missing_builder), raising=False)
+    message = "boolean" if setting == "invalid" else "missing builder"
+    with pytest.raises(activation.FlashActivationError, match=message):
+        activation.activate(context())
+    assert "publish" not in calls
+    assert flags["envs"].environment_variables == {}
+
+
 def test_disabled_gather_does_not_import_native_dependency(provider,monkeypatch):
     calls,flags=provider
     monkeypatch.setenv('VLLM_HCU_FLASH_PREFILL_GATHER','0')

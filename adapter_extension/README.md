@@ -827,6 +827,15 @@ copy costs; it is not a native paged-decode performance claim. D256/KV4 E4M3
 also uses this bounded composition because the tested native PA exceeds the
 existing non-unit-scale numerical gate; D256/KV1 retains native PA.
 
+Set `VLLM_HCU_FLASH_ATTN_SPLIT_PD=1` to split mixed D256 decoder batches
+into a leading single-token decode call and a paged prefill call. Both use
+the same KV cache, including shared layers. This opt-in requires BF16/FP16
+queries and matching KV, 64-token kernel pages, and no speculative decoding,
+ALiBi or soft cap. It keeps mixed batches out of full graph replay and
+leaves uniform decode eligible for the original graph path. The default is
+off. Set it to `0` and restart to roll back. The effective policy respects
+`VLLM_HCU_USE_CUSTOM_OPS=0` and participates in normal and AOT cache keys.
+
 An additional prefill composition is available as an explicit candidate:
 `VLLM_HCU_FLASH_PREFILL_GATHER=1`. It reuses vLLM's existing C++
 `cp_gather_cache` per head, then the public contiguous vendor varlen call.

@@ -1,0 +1,120 @@
+from types import SimpleNamespace
+
+import pytest
+import torch
+from compressed_tensors.quantization import QuantizationArgs
+
+from hcu_vllm_das.qwen4 import ple
+
+
+def select(schemes):
+    config = SimpleNamespace(get_scheme_dict=lambda linear, layer_name: schemes.pop(0))
+    return ple._compressed_tensors_embedding_method(config, "test", len(schemes))
+
+
+def test_channel_int8_requires_consistent_shards():
+    weights = QuantizationArgs(num_bits=8, type="int", strategy="channel", symmetric=True)
+    scheme = {"weights": weights, "format": "int-quantized"}
+    method = select([scheme, scheme])
+    assert type(method) is ple.Qwen4ExpPLEPerRowEmbeddingMethod
+    assert method.storage_dtype == torch.int8
+    assert select([{**scheme, "format": "pack-quantized"}]) is None
+    with pytest.raises(ValueError, match="same weight scheme"):
+        select([scheme, None])
+    for field, value in (("num_bits", 4), ("dynamic", True), ("symmetric", False),
+                         ("strategy", "tensor")):
+        assert select([{**scheme, "weights": weights.model_copy(update={field: value})}]) is None
+    floating = weights.model_copy(update={"type": "float"})
+    method = select([{"weights": floating, "format": "float-quantized"}])
+    assert type(method) is ple.Qwen4ExpPLEChannelFp8EmbeddingMethod
+
+
+@pytest.fixture
+def int8_table(monkeypatch):
+    from vllm.model_executor import parameter
+    from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
+    from hcu_vllm_das.qwen4.ple_amd import HcuQwen4NGramEmbedding
+
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 2)
+    layer = HcuQwen4NGramEmbedding.__new__(HcuQwen4NGramEmbedding)
+    torch.nn.Module.__init__(layer)
+    layer.split_ngram_parts = 2
+    for name in ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes"):
+        layer.register_buffer(name, torch.zeros(1))
+    table = layer.ngram_embedding = PLEVocabParallelEmbedding.__new__(PLEVocabParallelEmbedding)
+    torch.nn.Module.__init__(table)
+    table.org_vocab_size = 4
+    table.shard_indices = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=2)
+    weights = QuantizationArgs(num_bits=8, type="int", strategy="channel", symmetric=True)
+    table.quant_method = select([{"weights": weights, "format": "int-quantized"}] * 2)
+    table.allocate_embedding_weight = lambda r, c, dtype: torch.zeros(r, c, dtype=dtype)
+    table.quant_method.create_weights(
+        table, 2, [2], 2, 4, torch.bfloat16, weight_loader=table.weight_loader,
+    )
+    return layer
+
+
+@pytest.mark.parametrize("whole", [False, True])
+def test_int8_ple_rejects_wrong_storage_before_cast(int8_table, whole):
+    layer = int8_table
+    name = "ngram_embedding.weight" if whole else "ngram_embedding.shard_0.weight"
+    with pytest.raises(ValueError, match="Expected INT8 PLE weight"):
+        layer.load_weights([(name, torch.full((4 if whole else 2, 2), 128., dtype=torch.bfloat16))])
+    assert not layer.ngram_embedding.weight.any()
+    rows = torch.tensor([[-128, 127], [-1, 0]], dtype=torch.int8)
+    scales = torch.tensor([[0.5], [0.25]])
+    layer.load_weights([("ngram_embedding.shard_0.weight", rows),
+                        ("ngram_embedding.shard_0.weight_scale", scales)])
+    assert torch.equal(layer.ngram_embedding.weight, rows)
+    assert torch.equal(layer.ngram_embedding.weight_scale, scales)
+
+
+@pytest.mark.parametrize("name,shape", [
+    ("weight", (4, 1)),  # copy_ would silently broadcast the missing column.
+    ("weight", (2, 2)),  # TP-local rows cannot stand in for the entire table.
+    ("weight_scale", (4,)),
+    ("weight_scale", (4, 2)),
+])
+def test_int8_ple_whole_table_checks_shape_before_copy(int8_table, name, shape):
+    table = int8_table.ngram_embedding
+    rows = torch.arange(8, dtype=torch.int8).reshape(4, 2)
+    scales = torch.arange(1, 5, dtype=torch.float32).reshape(4, 1)
+    valid = {"weight": rows, "weight_scale": scales}
+    invalid = {**valid, name: torch.ones(shape, dtype=valid[name].dtype)}
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        int8_table.load_weights([("ngram_embedding." + k, v) for k, v in invalid.items()])
+    assert not table.weight.any() and torch.all(table.weight_scale < 0)
+    int8_table.load_weights([("ngram_embedding." + k, v) for k, v in valid.items()])
+    assert torch.equal(table.weight, rows[:2])
+    assert torch.equal(table.weight_scale, scales[:2])
+
+
+@pytest.mark.parametrize("name,invalid,reason", [
+    ("shard_1.weight", torch.ones(2, 2, dtype=torch.uint8), "Expected INT8 PLE weight"),
+    ("shard_1.weight", torch.ones(2, 1, dtype=torch.int8), "Shape mismatch"),
+    ("shard_1.weight_scale", torch.ones(2, 2), "Shape mismatch"),
+    ("weight", torch.ones(4, 1, dtype=torch.int8), "Shape mismatch"),
+    ("weight_scale", torch.ones(4, 2), "Shape mismatch"),
+])
+def test_int8_ple_invalid_broadcast_drains_before_rejection(
+    monkeypatch, int8_table, name, invalid, reason,
+):
+    from hcu_vllm_das.qwen4 import ple_amd
+
+    layer = int8_table
+    runtime = SimpleNamespace(weight_transfer_config=SimpleNamespace(backend="nccl"))
+    monkeypatch.setattr(ple_amd, "get_current_vllm_config_or_none", lambda: runtime)
+    ple_amd.ple_weight_update(layer, "start")
+    try:
+        # Both owned and non-local defects must be rejected only after the
+        # transfer drains. Even complete subsequent rows must not be replayed.
+        layer.load_weights([("ngram_embedding." + name, invalid)])
+        layer.load_weights([("ngram_embedding.weight", torch.ones(4, 2, dtype=torch.int8))])
+        layer.load_weights([("ngram_embedding.weight_scale", torch.ones(4, 1))])
+        with pytest.raises(ValueError, match=reason):
+            ple_amd.ple_weight_update(layer, "validate")
+        assert not layer.ngram_embedding.weight.any()
+        assert torch.all(layer.ngram_embedding.weight_scale < 0)
+    finally:
+        ple_amd.ple_weight_update(layer, "abort")
