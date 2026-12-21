@@ -98,6 +98,60 @@ def _load_hcu_fa_utils_module(
     module = importlib.import_module("vllm_hcu.v1.attention.backends.fa_utils")
     return module, calls
 
+
+@pytest.mark.parametrize("master", [None, "0", "1"])
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_prefill_workspace_respects_master(monkeypatch, master, enabled):
+    if master is None:
+        monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", enabled)
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    assert fa._PREFILL_WORKSPACE is (master != "0" and enabled == "1")
+
+
+def test_prefill_workspace_ignores_aliased_vendor_entries(monkeypatch):
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    from vllm_hcu.v1.attention.backends import prefill_workspace
+
+    monkeypatch.setattr(fa, "_PREFILL_WORKSPACE", True)
+    monkeypatch.setattr(prefill_workspace, "try_prefill_workspace", lambda args: "workspace")
+
+    def vendor(*, layout, **kwargs):
+        return "vendor"
+
+    for name in ("flash_attn_varlen_func", "hg_flash_attn_varlen_func", "varlen_fwd_unified"):
+        entry = fa._with_kv_cache_layout(vendor, name)
+        result = entry(block_table=torch.zeros(1, 1, dtype=torch.int32), max_seqlen_q=16)
+        assert result == ("workspace" if name == "flash_attn_varlen_func" else "vendor")
+
+
+@pytest.mark.parametrize("change", [
+    {"max_seqlen_q": 15}, {"causal": False}, {"layout": "bhsd"},
+    {"s_aux": torch.ones(16)}, {"softcap": 1.0}, {"return_softmax_lse": True},
+    {"window_size": (32, 0)}, {"cp_world_size": 2}, {"fa_version": 3},
+    {"k_descale": torch.ones(2)}, {"scheduler_metadata": object()},
+    {"max_seqlen_k": 131073}, {"block_table": torch.zeros(2, 1, dtype=torch.int32)},
+    {"out": None}, {"v": torch.empty(8, 64, 2, 256, dtype=torch.float16)},
+])
+def test_prefill_workspace_admission(monkeypatch, change):
+    _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    from vllm_hcu.v1.attention.backends.prefill_workspace import _supported
+
+    q = torch.zeros(32, 16, 256, dtype=torch.bfloat16)
+    k, v = torch.zeros(8, 2, 64, 2, 256, dtype=q.dtype).unbind(1)
+    args = dict(
+        q=q, k=k, v=v, out=torch.empty_like(q), layout="bshd", causal=True,
+        cu_seqlens_q=torch.tensor([0, 16, 32], dtype=torch.int32),
+        seqused_k=torch.tensor([31, 129], dtype=torch.int32),
+        block_table=torch.zeros(2, 2049, dtype=torch.int32),
+        max_seqlen_q=16, max_seqlen_k=129,
+    )
+    assert _supported(args)
+    assert not _supported(args | change)
+
+
 @pytest.mark.parametrize("loader", ["backend", "fa_utils"])
 def test_cpu_attention_loaders_restore_module_cache(monkeypatch, loader):
     names = (
