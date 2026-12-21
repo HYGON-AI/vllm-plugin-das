@@ -849,6 +849,48 @@ def test_failed_batch_releases_holds_only_after_transfer_stops(mooncake, monkeyp
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("outcome", ["late_error", "cancelled"])
+def test_cancelled_sender_defers_exception_and_release(mooncake, monkeypatch, outcome):
+    worker, meta, reply, replies = _kda_sender(mooncake, monkeypatch)
+
+    async def run():
+        submitted = asyncio.Event()
+        observed = []
+
+        class Transfer(asyncio.Future):
+            def exception(self):
+                observed.append((self.done(), self.cancelled()))
+                return super().exception()
+
+        transfer = Transfer()
+
+        def submit(*args):
+            submitted.set()
+            return transfer
+
+        worker.sender_loop = SimpleNamespace(run_in_executor=submit)
+        held = list(worker.reqs_need_send.values())
+        sender = asyncio.create_task(worker.send_kv_to_decode(
+            b"id", SimpleNamespace(send_multipart=reply), meta,
+        ))
+        await asyncio.wait_for(submitted.wait(), 5)
+        sender.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sender
+        assert not transfer.done() and not observed
+        assert all(send.sending == 1 for send in held)
+        if outcome == "late_error":
+            transfer.set_exception(RuntimeError("late write failure"))
+        else:
+            transfer.cancel()
+        await asyncio.sleep(0)
+        assert observed == ([(True, False)] if outcome == "late_error" else [])
+        assert all(send.sending == send.sent == 0 for send in held)
+        assert not replies and not worker.finished_sending_reqs
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_duplicate_pull_cannot_retire_inflight_pages(mooncake, monkeypatch, cancel):
     worker, meta, reply, replies = _kda_sender(mooncake, monkeypatch)

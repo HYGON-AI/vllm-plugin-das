@@ -14,6 +14,7 @@ from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import IntEnum
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -2024,22 +2025,6 @@ class MooncakeConnectorWorker:
                 sources.append((send_meta, (rank, tuple(req_ids))))
                 ready_reqs.extend((req_id, send_meta) for req_id in req_ids)
 
-            def release_batch(done_transfer, batch=sources):
-                if done_transfer is not None and not done_transfer.cancelled():
-                    # Observe a late executor error after sender cancellation.
-                    done_transfer.exception()
-                for held, key in batch:
-                    del held.active_pulls[key]
-                    if (held.sent == held.need_send and not held.sending
-                            and self.reqs_need_send.get(held.transfer_id) is held):
-                        log_ttft_event(
-                            "p_send_kv_done",
-                            transfer_id=held.transfer_id,
-                            req_id=held.p_req_id or None,
-                        )
-                        del self.reqs_need_send[held.transfer_id]
-                        self.finished_sending_reqs.add(held.p_req_id)
-
             for send_meta, key in sources:
                 send_meta.active_pulls[key] = meta
             transfer = None
@@ -2091,12 +2076,7 @@ class MooncakeConnectorWorker:
                 for _, send_meta in ok_ready_reqs:
                     send_meta.sent_ranks.add(rank)
             finally:
-                # Cancelling the coroutine cannot stop a synchronous RDMA write
-                # already running on the pool. Keep its pages pinned until done.
-                if transfer is not None and not transfer.done():
-                    transfer.add_done_callback(release_batch)
-                else:
-                    release_batch(transfer)
+                self._release_send_batch(sources, transfer)
 
             response = MooncakeXferResponse(
                 status=response_status,
@@ -2106,6 +2086,31 @@ class MooncakeConnectorWorker:
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
         return None
+
+    def _release_send_batch(
+        self,
+        batch: list[tuple[SendBlockMeta, tuple[int, tuple[ReqId, ...]]]],
+        transfer: asyncio.Future | None,
+    ) -> None:
+        if transfer is not None:
+            # Cancelling the sender cannot stop an executor's synchronous
+            # write. Hold this exact batch until its result can be observed.
+            if not transfer.done():
+                transfer.add_done_callback(partial(self._release_send_batch, batch))
+                return
+            if not transfer.cancelled():
+                transfer.exception()
+        for held, key in batch:
+            del held.active_pulls[key]
+            if (held.sent == held.need_send and not held.sending
+                    and self.reqs_need_send.get(held.transfer_id) is held):
+                log_ttft_event(
+                    "p_send_kv_done",
+                    transfer_id=held.transfer_id,
+                    req_id=held.p_req_id or None,
+                )
+                del self.reqs_need_send[held.transfer_id]
+                self.finished_sending_reqs.add(held.p_req_id)
 
     def resolve_need_send(
         self,
