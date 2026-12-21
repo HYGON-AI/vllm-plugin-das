@@ -102,7 +102,7 @@ class _MTPChannelInt8Linear(CompressedTensorsLinearMethod):
 
 class DeepSeekV4MTP(ChannelScaleParameters, core_mtp.DeepSeekV4MTP):
     def __init__(self, *, vllm_config, prefix=""):
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        super().__init__(vllm_config=_projection_config(vllm_config), prefix=prefix)
         if _uses_channel_int8_scales(self.quant_config):
             for block in self.model.layers.values():
                 method = block.h_proj.quant_method

@@ -298,7 +298,7 @@ def test_dspark_ct_int8_uses_channel_loader(monkeypatch):
 @pytest.mark.parametrize("dtype,scaled,skip", [
     (torch.bfloat16, False, True), (torch.int8, True, False), (torch.int8, False, False),
 ])
-def test_channel_wo_a_native_precision(tmp_path, dtype, scaled, skip):
+def test_channel_wo_a_native_precision(tmp_path, monkeypatch, dtype, scaled, skip):
     import json
     from safetensors.torch import save_file
     from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
@@ -311,12 +311,28 @@ def test_channel_wo_a_native_precision(tmp_path, dtype, scaled, skip):
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
         "weight_map": dict.fromkeys(data, "w.safetensors"),
     }))
-    cfg = SimpleNamespace(model_config=SimpleNamespace(model=str(tmp_path)), quant_config=_ct_config())
+    hf = SimpleNamespace(num_hidden_layers=1, num_nextn_predict_layers=1)
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(model=str(tmp_path), hf_config=hf),
+        quant_config=_ct_config(),
+    )
     local = candidate._projection_config(cfg)
     assert cfg.quant_config.ignore == []
     for name in (prefix, "model.layers.0.attn.wo_a", "mtp.0.attn.wo_a"):
         assert should_ignore_layer(name, local.quant_config.ignore) == skip
     assert not should_ignore_layer("model.layers.0.attn.wo_b", local.quant_config.ignore)
+
+    # Exercise Core's MTP constructor and prefix remapping without allocating layers.
+    def predictor(*, vllm_config, prefix):
+        ignore = vllm_config.quant_config.ignore
+        assert should_ignore_layer(f"{prefix}.layers.1.attn.wo_a", ignore) == skip
+        assert not should_ignore_layer(f"{prefix}.layers.1.attn.wo_b", ignore)
+        return SimpleNamespace(layers={})
+
+    monkeypatch.setattr(candidate.core_mtp, "DeepSeekV4MultiTokenPredictor", predictor)
+    draft = candidate.DeepSeekV4MTP(vllm_config=cfg)
+    assert (draft.quant_config is cfg.quant_config) == (not skip)
+    assert cfg.quant_config.ignore == []
 
 
 def test_dspark_projects_in_local_context(monkeypatch):
