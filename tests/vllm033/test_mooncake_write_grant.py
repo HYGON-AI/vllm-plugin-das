@@ -295,6 +295,79 @@ def test_commit_cannot_cross_memory_reregistration(cpu_sender):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('timing', [
+    'before_sleep', 'anonymous_waiter', 'before_allocation', 'after_allocation', 'after_publish',
+])
+@pytest.mark.parametrize('mixed', [False, True])
+def test_release_ticket_does_not_follow_reused_transfer_id(cpu_sender, timing, mixed):
+    async def run():
+        w = cpu_sender
+        w._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        w.seen_base_addresses = []
+        w._kv_unregistered = False
+        early = timing in ('before_sleep', 'anonymous_waiter')
+        requests = {'release': ('t', [])}
+        if mixed:
+            # Before sleep reject the write immediately via the same-ID release.
+            requests['write'] = ('t' if early else 'other', [[1]])
+        raw = w._encoder.encode(m.core.MooncakeXferMetadata('host', 1, 1, 0, requests, [], [], []))
+        ctx = zmq.asyncio.Context()
+        with ctx, ctx.socket(zmq.ROUTER) as router, ctx.socket(zmq.DEALER) as peer:
+            port = router.bind_to_random_port('tcp://127.0.0.1')
+            peer.connect(f'tcp://127.0.0.1:{port}')
+
+            async def exchange(op, ticket, data):
+                await m.fence.send(peer, op, w.engine_id, ticket, data)
+                identity, encoded = await router.recv_multipart()
+                task = await w._grant_message(identity, router, encoded)
+                if task:
+                    await task
+                return await m.fence.reply(peer)
+
+            async def commit():
+                frame = await exchange('commit', offer.ticket, raw)
+                assert frame.state == 'result' and frame.ticket == offer.ticket
+                response = msgspec.msgpack.decode(frame.result, type=m.core.MooncakeXferResponse)
+                assert response.status == m.core.MooncakeXferResponseStatus.FINISH
+                assert response.ok_reqs == ['release']
+                assert (response.err_reqs or []) == (['write'] if mixed else [])
+
+            if timing == 'after_publish':
+                await record_sender_pages(w, t=[])
+                await record_sender_pages(w, t=[[1]])
+            if timing == 'anonymous_waiter':
+                meta = SimpleNamespace(req_blocks={'waiting': ('t', [[7]])})
+                pending = SimpleNamespace(meta=meta, outstanding=w._reserve_payloads(meta), grant=None)
+            offer = await exchange('open', '' if mixed else m.fence.CLEANUP_OFFER, hashlib.sha256(raw).digest())
+            assert offer.state == 'issued'
+            if early:
+                await commit()
+            w.unregister_kv_caches()
+            w.restore_kv_caches()
+            if timing == 'before_allocation':
+                await commit()
+            meta = m.core.MooncakeConnectorMetadata()
+            meta.reqs_to_send['new'] = ('t', [])
+            await w.record_send_reqs(meta)
+            if timing == 'anonymous_waiter':
+                w._settle_payload(pending, 'waiting')
+            if timing == 'after_publish':
+                assert await w.fetch_finished_sending_reqs() == {'p-t'}
+            if timing == 'after_allocation':
+                await commit()
+            meta.reqs_to_send['new'] = ('t', [[2]])
+            await w.record_send_reqs(meta)
+            if timing == 'after_publish':
+                await commit()
+            assert not await w.fetch_finished_sending_reqs()
+            assert w.reqs_need_send['t'].local_block_ids == [[2]]
+            assert not w._grants.live and not w._registration.active
+            assert w._classify_pull({'fresh': ('t', [])}, set()) == (['fresh'], [], [])
+            assert await w.fetch_finished_sending_reqs() == {'new'}
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
 @pytest.mark.parametrize('owns_memory,unregister_fails', [
     pytest.param(False, False, id='ack-only'),
     pytest.param(True, False, id='registered'),

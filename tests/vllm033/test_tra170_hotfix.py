@@ -534,6 +534,80 @@ def test_sleep_reclaims_unpublished_handoff_after_gpu_fence(path, peer):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('path', ['original', 'late_fallback', 'fifo'])
+@pytest.mark.parametrize('order', ['old_first', 'new_first', 'new_released'])
+@pytest.mark.parametrize('pull', ['absent', 'settle_before_fence', 'settle_after_fence'])
+def test_reuse_unpublished_transfer_id_after_wake(path, order, pull):
+    async def run():
+        worker = bare_worker()
+        worker.sender_loop = asyncio.get_running_loop()
+        worker.pcp_rank = 0
+        worker.reqs_need_send = {}
+        worker.finished_sending_reqs = set()
+        worker.seen_base_addresses = []
+        worker._kv_unregistered = False
+
+        async def submit(req_id, blocks):
+            meta = m.core.MooncakeConnectorMetadata()
+            meta.reqs_to_send[req_id] = ('t', blocks)
+            worker._start_load_kv_async_fence(meta, None)
+            await asyncio.gather(*(asyncio.wrap_future(f) for f in worker._tra170_publications))
+            worker._check_sender()
+
+        await submit('old', [])
+        old = worker.reqs_need_send['t']
+        if pull != 'absent':
+            meta = NS(req_blocks={'d': ('t', [[7]])})
+            pending = NS(meta=meta, outstanding=worker._reserve_payloads(meta), grant=None)
+        receiver = m.PrefillHandoffReceiver(worker._publish_prefill_handoff, lambda: worker._registration)
+        written = asyncio.Event()
+        event = NS(query=written.is_set)
+        message = NS(step=1, tables={'old': ('t', [[1]])})
+        if path == 'original':
+            receiver._submit(message)
+            receiver.record_fence(1, event, worker._registration)
+        worker.unregister_kv_caches()
+        worker.restore_kv_caches()
+        await submit('new', [])
+        new = worker.reqs_need_send['t']
+        assert new is not old and new.p_req_id == 'new' and not new.ready.is_set()
+        if path == 'late_fallback':
+            receiver.retire(1, [message], event, worker._registration)
+        if pull == 'settle_before_fence':
+            worker._settle_payload(pending, 'd')
+        assert not await worker.fetch_finished_sending_reqs()
+
+        async def release_new():
+            assert worker._classify_pull({'fresh': ('t', [])}, set()) == (['fresh'], [], [])
+            assert await worker.fetch_finished_sending_reqs() == {'new'}
+
+        if order != 'old_first':
+            await submit('new', [[2]])
+            if order == 'new_released':
+                await release_new()
+        written.set()
+        if path == 'fifo':
+            await submit('old', [[1]])
+        else:
+            await asyncio.gather(*receiver._tasks)
+        if pull == 'settle_after_fence':
+            await old.ready.wait()
+            assert not await worker.fetch_finished_sending_reqs()
+            worker._settle_payload(pending, 'd')
+        assert not old.ready.is_set() and not old.local_block_ids
+        assert await worker.fetch_finished_sending_reqs() == {'old'}
+        if order == 'old_first':
+            await submit('new', [[2]])
+        assert new.ready.is_set() and new.local_block_ids == [[2]]
+        if order != 'new_released':
+            assert worker.reqs_need_send['t'] is new
+            await release_new()
+        assert not worker.reqs_need_send and not await worker.fetch_finished_sending_reqs()
+        worker._check_sender()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
 @pytest.mark.parametrize('order', ['publish_first', 'expire_first', 'pending_pull'])
 def test_reuse_published_transfer_id_after_wake(order):
     async def run():

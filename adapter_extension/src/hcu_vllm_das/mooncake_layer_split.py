@@ -805,17 +805,13 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         # while updating Core, never while waiting for the allocation.
         if registration is not self._registration or not registration.acquire():
             for req_id, (tid, _) in handoff.tables.items():
-                self._discard_unpublished(self.reqs_need_send.get(tid), req_id, registration)
+                if not self._retire_replaced_handoff(tid, req_id, registration):
+                    self._discard_unpublished(self.reqs_need_send.get(tid), req_id, registration)
             return
         try:
             metadata = core.MooncakeConnectorMetadata()
             metadata.reqs_to_send = handoff.tables
-            for req_id, (transfer_id, _) in handoff.tables.items():
-                if transfer_id not in self.reqs_need_send:
-                    self.reqs_need_send[transfer_id] = core.SendBlockMeta(
-                        p_req_id=req_id, transfer_id=transfer_id, local_block_ids=[],
-                        ready=asyncio.Event())
-            await self.record_send_reqs(metadata)
+            await self.record_send_reqs(metadata, handoff=True)
         finally:
             registration.release()
         core.logger.debug('PCP Mooncake processed handoff step=%d owner=%d requests=%s',
@@ -830,20 +826,69 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             send.hcu_handoff_discarded = True
             self._request_release(send)
 
-    def _finish_requested_release(self, transfer_id):
-        # All callers run on the sender loop. Keep the entry until any pull
-        # awaiting publication has reported its result to D.
-        send = self.reqs_need_send.get(transfer_id)
-        if (send is not None and getattr(send, 'hcu_release_requested', False)
+    def _replace_allocation(self, send):
+        # Core allocates only for an unused key. A detached allocation is
+        # owned by its pending GPU fence and/or pull, never by the new ID.
+        del self.reqs_need_send[send.transfer_id]
+        if not send.p_req_id:
+            # Anonymous waiters have no P pages or GPU fence to retire.
+            self._request_release(send)
+            return
+        send.hcu_replaced = True
+        if not send.ready.is_set() and not getattr(send, 'hcu_handoff_discarded', False):
+            if not hasattr(self, '_replaced_handoffs'):
+                self._replaced_handoffs = {}
+            key = (send.transfer_id, send.p_req_id)
+            self._replaced_handoffs.setdefault(key, {})[send.hcu_registration] = send
+        self._request_release(send)
+
+    def _retire_replaced_handoff(self, tid, req_id, registration):
+        pending = getattr(self, '_replaced_handoffs', None)
+        if not pending or not (owners := pending.get((tid, req_id))):
+            return False
+        owner = registration
+        if owner not in owners:
+            # A fallback fence can be recorded after wake. Only use it for
+            # an older request if it cannot name the live allocation.
+            current = self.reqs_need_send.get(tid)
+            if (current is not None and current.p_req_id == req_id
+                    and getattr(current, 'hcu_registration', None) is registration):
+                return False
+            owner = next((r for r in owners if r.generation < registration.generation), None)
+            if owner is None:
+                return False
+        send = owners.pop(owner)
+        if not owners:
+            del pending[tid, req_id]
+        self._discard_unpublished(send, req_id, registration)
+        return True
+
+    def _finish_requested_release(self, send):
+        # All callers run on the sender loop. Both the GPU fence and any
+        # reserved pull must finish before the scheduler can reuse the pages.
+        if (getattr(send, 'hcu_release_requested', False)
                 and (send.ready.is_set() or getattr(send, 'hcu_handoff_discarded', False))
                 and not send.sending
                 and not getattr(send, 'hcu_pull_pending', False)):
-            del self.reqs_need_send[transfer_id]
+            if self.reqs_need_send.get(send.transfer_id) is send:
+                del self.reqs_need_send[send.transfer_id]
+            elif not getattr(send, 'hcu_replaced', False):
+                return
             self.finished_sending_reqs.add(send.p_req_id)
 
-    def _remember_early_release(self, tid):
+    def _sync_early_releases(self, registration):
+        # Sender-loop only. Timers from the previous generation must neither
+        # release a new allocation nor remove a new intent for the same ID.
+        if getattr(self, '_intent_registration', None) is not registration:
+            for timer in self._early_seeded_releases.values():
+                timer.cancel()
+            self._early_seeded_releases.clear()
+            self._intent_registration = registration
+
+    def _remember_early_release(self, tid, registration=None):
         # Sender-loop only. A gateway may have lost P's response before the
         # scheduler even allocated the request. No KV or Core waiter is needed.
+        self._sync_early_releases(registration if registration is not None else self._registration)
         intents = self._early_seeded_releases
         if tid in intents:
             return True
@@ -853,8 +898,9 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT, intents.pop, tid, None)
         return True
 
-    async def record_send_reqs(self, metadata):
+    async def record_send_reqs(self, metadata, *, handoff=False):
         registration = self._registration
+        self._sync_early_releases(registration)
         cancelled = metadata.reqs_not_processed
         if cancelled:
             metadata = copy.copy(metadata)
@@ -865,28 +911,26 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         tables = metadata.reqs_to_send
         for req_id, (tid, blocks) in tables.items():
             send = self.reqs_need_send.get(tid)
-            if blocks and send is not None and (
-                    getattr(send, 'hcu_registration', registration) is not registration
-                    or (send.p_req_id and send.p_req_id != req_id)):
+            stale = getattr(send, 'hcu_registration', registration) is not registration
+            if not blocks:
+                if stale:
+                    self._replace_allocation(send)
+                elif send is not None and not send.p_req_id:
+                    # Claim an anonymous early D placeholder on allocation so a
+                    # waiter timing out cannot remove it.
+                    send.p_req_id = req_id
+                continue
+            replaced = self._retire_replaced_handoff(tid, req_id, registration)
+            if replaced or stale or (send is not None and send.p_req_id and send.p_req_id != req_id):
                 if metadata.reqs_to_send is tables:
                     metadata = copy.copy(metadata)
                     metadata.reqs_to_send = tables.copy()
                 del metadata.reqs_to_send[req_id]
-                self._discard_unpublished(send, req_id, registration)
-            elif (not blocks and send is not None and send.ready.is_set()
-                  and getattr(send, 'hcu_registration', registration) is not registration):
-                # Core creates an empty allocation only for an unused key.
-                # A published pre-sleep entry cannot be written again. Detach
-                # it now, but let any reserved pull retire its own reference.
-                del self.reqs_need_send[tid]
-                if getattr(send, 'hcu_pull_pending', False):
-                    send.hcu_replaced = True
-                elif not send.sending:
-                    self.finished_sending_reqs.add(send.p_req_id)
-            elif not blocks and send is not None and not send.p_req_id:
-                # Claim an anonymous early D placeholder on allocation so a
-                # waiter timing out cannot remove it.
-                send.p_req_id = req_id
+                if not replaced:
+                    self._discard_unpublished(send, req_id, registration)
+            elif handoff and send is None:
+                # Never recreate a detached request from its late fallback.
+                self.reqs_need_send[tid] = core.SendBlockMeta(req_id, tid, [], asyncio.Event())
         await super().record_send_reqs(metadata)
         # A request can be aborted before its first allocation reaches this
         # worker. Settle the rest of the batch even if that ID never existed.
@@ -914,13 +958,13 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 timer.cancel()
                 send.hcu_release_requested = True
             if blocks:
-                self._finish_requested_release(transfer_id)
+                self._finish_requested_release(send)
 
     def _request_release(self, send):
         send.hcu_release_requested = True
         if isinstance(send.ready, _PullReadiness):
             send.ready.reject()
-        self._finish_requested_release(send.transfer_id)
+        self._finish_requested_release(send)
 
     def _reserve_payloads(self, meta):
         outstanding = {}
@@ -929,6 +973,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             if send is None:
                 # A legacy pull can precede P's allocation.
                 send = core.SendBlockMeta('', tid, [], asyncio.Event())
+                send.hcu_registration = self._registration
                 self.reqs_need_send[tid] = send
             if not send.ready.is_set():
                 # A previous pull may have been interrupted before publication.
@@ -947,14 +992,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._waiting_for_publication.discard(send.ready)
         send.hcu_pull_pending = False
         tid = send.transfer_id
-        if self.reqs_need_send.get(tid) is send:
-            if not send.p_req_id:
-                del self.reqs_need_send[tid]
-            else:
-                self._finish_requested_release(tid)
-        elif getattr(send, 'hcu_replaced', False) and not send.sending:
-            # Only the detached allocation is done. The ID may be live again.
-            self.finished_sending_reqs.add(send.p_req_id)
+        if not send.p_req_id and self.reqs_need_send.get(tid) is send:
+            del self.reqs_need_send[tid]
+        else:
+            self._finish_requested_release(send)
 
     def _can_write(self, batch, send):
         registration = self._registration
@@ -1201,17 +1242,19 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
             registration = grant.registration if has_pages else None
             if registration is not None and not registration.acquire():
-                # This owner never submitted a write under the old registration.
-                # Offer a separate retry for releases, which carry no addresses.
-                releases, writes = [], []
-                for req, (_, blocks) in meta.req_blocks.items():
-                    (writes if blocks else releases).append(req)
+                # Retrying a mixed grant's releases under a fresh ticket would
+                # lose their original owner. Settle them here without writes.
+                releases, rejected = [], []
+                for req, (tid, blocks) in meta.req_blocks.items():
+                    if not blocks and self._release_transfer(tid, registration):
+                        releases.append(req)
+                    else:
+                        rejected.append(req)
                 closed = self._grants.finish(ticket, grant)
                 if releases:
-                    await retry_releases(releases)
                     response = core.MooncakeXferResponse(
                         status=core.MooncakeXferResponseStatus.FINISH,
-                        err_reqs=writes, err_msg='Mooncake source registration closed')
+                        ok_reqs=releases, err_reqs=rejected, err_msg='Mooncake source registration closed')
                     await respond(fence.Reply('result', ticket, self._encoder.encode(response)))
                 else:
                     await respond(closed)
@@ -1297,21 +1340,34 @@ class OwnerWorker(core.MooncakeConnectorWorker):
     async def send_kv_to_decode(self, identity, sock, meta):
         await self._dispatch_pull(identity, sock, meta, None)
 
-    def _classify_pull(self, pending, release_ids):
+    def _release_transfer(self, tid, registration):
+        send = self.reqs_need_send.get(tid)
+        if registration is not None:
+            # A late COMMIT can still release its own entry, but never a
+            # replacement or an early intent in a subsequent registration.
+            owner = getattr(send, 'hcu_registration', self._registration)
+            if owner is not registration:
+                return True
+        if send is None or not send.p_req_id:
+            # An anonymous Core waiter is not a P allocation. Keep the
+            # intent independently so a payload timeout cannot erase it.
+            if registration is not None and registration is not self._registration:
+                return True
+            if not self._remember_early_release(tid, registration):
+                return False
+        if send is not None:
+            self._request_release(send)
+        return True
+
+    def _classify_pull(self, pending, release_ids, registration=None):
         # Keep temporary references to page tables out of the suspended sender.
+        self._sync_early_releases(self._registration)
         released, rejected, retry = [], [], []
         pulls = set()
         for req, (tid, blocks) in pending.items():
             send = self.reqs_need_send.get(tid)
-            if not blocks and send is not None and send.p_req_id:
-                self._request_release(send)
-                released.append(req)
-            elif not blocks:
-                # An anonymous Core waiter is not a P allocation. Keep the
-                # intent independently so a payload timeout cannot erase it.
-                if self._remember_early_release(tid):
-                    if send is not None:
-                        self._request_release(send)
+            if not blocks:
+                if self._release_transfer(tid, registration):
                     released.append(req)
                 else:
                     retry.append(req)
@@ -1349,7 +1405,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         # page list counts as a successful send in Core and can retire it.
         release_ids = {tid for tid, blocks in pending.values() if not blocks}
         while pending:
-            released, rejected, retry = self._classify_pull(pending, release_ids)
+            released, rejected, retry = self._classify_pull(
+                pending, release_ids, grant.registration if grant is not None else None)
             if grant is None:
                 rejected.extend(retry)
                 retry = []
