@@ -325,7 +325,7 @@ class HcuMegaMoEMethod(FusedMoEMethodBase):
             raise RuntimeError(
                 "--moe-backend deep_gemm_mega_moe on HCU requires the optional "
                 "standalone megamoe package. Build and install a compatible wheel "
-                "in the serving environment using the DCU/HIP instructions at "
+                "in the serving environment using the HCU/HIP instructions at "
                 "https://github.com/Sherlolo/DeepGEMM-megamoe-w8a8. "
                 "The standard image does not install this package automatically."
             ) from exc
