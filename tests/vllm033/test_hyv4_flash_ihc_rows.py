@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Portable checks for the Flash iHC stage-one specialization."""
+import logging
+import subprocess
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
 
@@ -50,8 +52,10 @@ def test_launch_uses_tail_and_preserves_unknown_layout(monkeypatch):
     grid = (97, 12)
     launch = op._StageOne()[grid]
     args = NS(shape=(97, 4, 3072)), object(), torch.empty(97, 12, 9)
-    config = dict(K_TOTAL=12288, HC_MULT=4, HC_POW2=4, NUM_SPLITS=12,
-                  BLOCK_K=1024, PARTIAL_STRIDE=9, num_warps=8, enable_fp_fusion=False)
+    config = {
+        "K_TOTAL": 12288, "HC_MULT": 4, "HC_POW2": 4, "NUM_SPLITS": 12,
+        "BLOCK_K": 1024, "PARTIAL_STRIDE": 9, "num_warps": 8, "enable_fp_fusion": False,
+    }
     launch(*args, **config)
     tiled.__getitem__.assert_called_once_with((49, 12))
     tiled[(49, 12)].assert_called_once_with(*args, 97, 2, num_warps=8, enable_fp_fusion=False)
@@ -59,3 +63,52 @@ def test_launch_uses_tail_and_preserves_unknown_layout(monkeypatch):
     config["PARTIAL_STRIDE"] = 10
     launch(*args, **config)
     native[grid].assert_called_once_with(*args, **config)
+
+
+@pytest.mark.parametrize("failure", [
+    PermissionError("cache is read-only"),
+    RuntimeError("ninja build failed"),
+    subprocess.CalledProcessError(1, ["hipcc"]),
+    OSError("shared object could not be loaded"),
+])
+def test_wave_build_failure_falls_back_once(monkeypatch, tmp_path, caplog, failure):
+    from hcu_vllm_das.models.hy_v4_flash import ihc_rows, wave30
+    from torch.utils import cpp_extension
+
+    props = NS(gcnArchName="gfx936:xnack-", multi_processor_count=80)
+    monkeypatch.setattr(wave30, "operator", None)
+    monkeypatch.setattr(wave30, "fp8_fusions_enabled", lambda: True)
+    monkeypatch.setattr(wave30.shutil, "which", lambda name: name)
+    monkeypatch.setattr(torch.version, "hip", "test")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    folder = MagicMock(return_value=str(tmp_path))
+    if isinstance(failure, PermissionError):
+        folder.side_effect = failure
+    build = MagicMock(side_effect=failure)
+    monkeypatch.setattr(cpp_extension, "_get_build_directory", folder)
+    monkeypatch.setattr(cpp_extension, "load", build)
+    tiled = MagicMock()
+    monkeypatch.setattr(ihc_rows, "_pre_rows", tiled)
+    wave30.prepare.cache_clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger=wave30.__name__):
+            wave30.prepare()
+            wave30.prepare()
+        assert wave30.operator is None
+        folder.assert_called_once()
+        assert build.call_count == int(not isinstance(failure, PermissionError))
+        messages = [r.getMessage() for r in caplog.records if r.name == wave30.__name__]
+        assert len(messages) == 1 and "Triton" in messages[0] and str(failure) in messages[0]
+        # Use a HIP-eligible token count so this exercises build fallback.
+        args = NS(shape=(240, 4, 3072)), object(), torch.empty(240, 12, 9)
+        ihc_rows._StageOne()[(240, 12)](
+            *args, K_TOTAL=12288, HC_MULT=4, HC_POW2=4, NUM_SPLITS=12,
+            BLOCK_K=1024, PARTIAL_STRIDE=9, num_warps=8, enable_fp_fusion=False,
+        )
+        tiled[(120, 12)].assert_called_once_with(
+            *args, 240, 2, num_warps=8, enable_fp_fusion=False,
+        )
+    finally:
+        wave30.prepare.cache_clear()

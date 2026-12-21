@@ -2,14 +2,18 @@
 """Prepare a private reduction before the first iHC layer is constructed."""
 
 import hashlib
+import logging
+import shutil
+import subprocess
+import tempfile
 from functools import lru_cache
 from pathlib import Path
-import shutil
 
 import torch
 
 from ...environment import fp8_fusions_enabled
 
+logger = logging.getLogger(__name__)
 operator = None
 
 
@@ -27,6 +31,16 @@ def prepare():
     gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
     if (gpu.gcnArchName.split(":")[0], gpu.multi_processor_count) != ("gfx936", 80):
         return
+    try:
+        _load_extension()
+    except (OSError, RuntimeError, subprocess.SubprocessError, ImportError) as exc:
+        # Cache the fallback as well as success. Never catch a kernel launch.
+        logger.warning("Could not build or load the optional iHC HIP extension. Using Triton. %s", exc)
+        return
+    operator = torch.ops.hcu_vllm_das.hy4_wave_partials
+
+
+def _load_extension():
     from torch.utils.cpp_extension import _get_build_directory, load
 
     asset = Path(__file__).resolve().parents[2] / "csrc" / "hy4_partials.cu"
@@ -40,8 +54,6 @@ def prepare():
     folder.mkdir(parents=True, exist_ok=True)
     dst = folder / asset.name
     # Write a complete immutable copy before hipify sees it.
-    import tempfile
-
     if not dst.exists():
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
             tmp.write(src)
@@ -56,7 +68,6 @@ def prepare():
         is_python_module=False,
         verbose=False,
     )
-    operator = torch.ops.hcu_vllm_das.hy4_wave_partials
 
 
 def supported(x, weight):
