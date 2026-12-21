@@ -6,6 +6,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import copy
+from enum import Enum, auto
 import gc
 from pathlib import Path
 import threading
@@ -77,11 +78,14 @@ def worker_fixture():
     envs = NS(VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=480)
     core = NS(MooncakeConnectorWorker=CoreWorker, NULL_BLOCK_ID=0)
     cuda = NS(Event=Mock())
+    fence = load_definitions('mooncake_write_grant', {'Registration'}, threading=threading)
     module = load_definitions('mooncake_layer_split', {
-        'OwnerWorker', 'PeerRegions', '_as_int64_block_array', '_build_owner_transfer_params_sync',
+        'OwnerWorker', 'PeerRegions', '_GrantState', '_as_int64_block_array', '_build_owner_transfer_params_sync',
     }, core=core, torch=NS(cuda=cuda), time=clock, envs=envs, asyncio=asyncio,
-       copy=copy, threading=threading, SEEDED_TRANSFER_PREFIX='seed:')
+       copy=copy, threading=threading, SEEDED_TRANSFER_PREFIX='seed:', fence=fence, Enum=Enum, auto=auto)
     worker = object.__new__(module.OwnerWorker)
+    worker._registration = fence.Registration()
+    worker._grant_state = module._GrantState.ACTIVE
     worker.is_kv_producer, worker.is_kv_consumer = True, False
     worker.reqs_need_send = {'p': send_meta('p'), 'q': send_meta('q')}
     worker._early_seeded_releases = {}
@@ -214,6 +218,7 @@ class FenceTests(unittest.TestCase):
         self.drain()
         self.worker._tra170_page_counts = ('old', {})
         fresh = object.__new__(self.module.OwnerWorker)
+        fresh._registration = self.module.fence.Registration()
         fresh.is_kv_producer, fresh.is_kv_consumer = True, False
         fresh._early_seeded_releases = {}
         fresh.sender_loop = self.loop

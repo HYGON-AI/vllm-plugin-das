@@ -300,7 +300,7 @@ def test_commit_cannot_cross_memory_reregistration(cpu_sender):
     pytest.param(True, False, id='registered'),
     pytest.param(True, True, id='unregister-failed'),
 ])
-def test_owner_grants_after_sleep_wake(cpu_sender, owns_memory, unregister_fails):
+def test_owner_grants_after_sleep_wake(cpu_sender, monkeypatch, owns_memory, unregister_fails):
     async def run():
         w = cpu_sender
         w.seen_base_addresses = [123] if owns_memory else []
@@ -326,6 +326,7 @@ def test_owner_grants_after_sleep_wake(cpu_sender, owns_memory, unregister_fails
             return frames.pop()
 
         stale = [await message('open')]
+        cancel_first = await message('open')
         if unregister_fails:
             prior = w._registration
             w.engine.batch_unregister_memory.side_effect = [1, 0]
@@ -347,16 +348,32 @@ def test_owner_grants_after_sleep_wake(cpu_sender, owns_memory, unregister_fails
         stale.append(await message('open'))
         w.restore_kv_caches()
         assert not w._kv_unregistered
+        fresh = await message('open')
+        assert (await message('cancel', cancel_first.ticket)).state == 'closed'
+        assert (await message('commit', cancel_first.ticket)).state == 'closed'
         for offer in stale:
             assert offer.state == 'issued'
-            # Restoring KV storage starts a new ticket generation. A stale
-            # ticket must not be accepted against the new registration.
-            assert (await message('commit', offer.ticket)).state == 'unknown'
+            # D can lose the first response and retry CANCEL until closed.
+            assert (await message('commit', offer.ticket)).state == 'closed'
+            assert (await message('cancel', offer.ticket)).state == 'closed'
+            assert (await message('commit', offer.ticket)).state == 'closed'
+        assert set(w._grants.live) == {fresh.ticket}
+
+        # Exercise D's real cancellation loop after losing the COMMIT reply.
+        async def send(encoded):
+            await w._grant_message(b'peer', SimpleNamespace(send_multipart=reply), encoded)
+
+        async def recv():
+            return w._encoder.encode(frames.pop())
+
+        socket = SimpleNamespace(send=send, recv=recv)
+        monkeypatch.setattr(m.fence, 'dealer', lambda *_: nullcontext(socket))
+        await asyncio.wait_for(m.fence.wait_closed(
+            None, 'peer', w.engine_id, stale[0].ticket, lambda _: False), timeout=1)
 
         # D sends a nonempty table even to a PCP peer with no local regions.
         await record_sender_pages(w, x=[])
         await record_sender_pages(w, x=[[1]])
-        fresh = await message('open')
         current = w._registration
         w.restore_kv_caches()  # A redundant wake must not invalidate a live offer.
         assert w._registration is current

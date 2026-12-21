@@ -365,6 +365,35 @@ def test_fast_handoff_waits_for_queued_allocation_before_pull():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('arrival', ['message', 'fence', 'both'])
+def test_fast_handoff_cannot_publish_across_restore(arrival):
+    async def run():
+        worker = bare_worker()
+        worker.pcp_rank = 0
+        worker.reqs_need_send = {}
+        receiver = m.PrefillHandoffReceiver(worker._publish_prefill_handoff, lambda: worker._registration)
+        old = worker._registration
+        event = NS(query=lambda: True)
+        message = NS(step=1, tables={'p': ('t', [[1]])})
+        if arrival != 'fence':
+            receiver._submit(message)
+        if arrival != 'message':
+            receiver.record_fence(1, event, old)
+        old.close()
+        worker._registration = m.fence.Registration()
+        receiver.retire(1, [message], event, worker._registration)
+        await asyncio.wait_for(asyncio.gather(*receiver._tasks), 5)
+        assert not worker.reqs_need_send
+
+        fresh = NS(step=2, tables={'q': ('new', [[2]])})
+        receiver.retire(2, [fresh], event, worker._registration)
+        await asyncio.wait_for(asyncio.gather(*receiver._tasks), 5)
+        assert worker.reqs_need_send['new'].local_block_ids == [[2]]
+        assert not worker._registration.active
+
+    asyncio.run(run())
+
+
 def test_fast_handoff_skips_unrelated_registrations_and_shields_matching_ones():
     from concurrent.futures import Future
 

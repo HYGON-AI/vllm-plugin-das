@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -53,6 +54,79 @@ def test_public_shutdown_propagates_unconfirmed_write(monkeypatch):
     finally:
         reg.release()
         worker.shutdown()
+
+
+def test_suspend_drains_publication_and_fences_old_pages(monkeypatch):
+    worker = bare_worker()
+    worker.is_kv_producer = True
+    worker.reqs_need_send = {}
+    worker.sender_loop = loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    queried, ready, draining = threading.Event(), threading.Event(), threading.Event()
+    unregister = Mock()
+    monkeypatch.setattr(m.core.MooncakeConnectorWorker, 'unregister_kv_caches', unregister)
+    monkeypatch.setattr(m.core.MooncakeConnectorWorker, 'restore_kv_caches', Mock())
+    monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 10)
+    gate = worker._publication_condition()
+    wait = gate.wait
+
+    def observe_wait(timeout):
+        draining.set()
+        return wait(timeout)
+
+    def query():
+        queried.set()
+        return ready.is_set()
+
+    monkeypatch.setattr(gate, 'wait', observe_wait)
+    meta = m.core.MooncakeConnectorMetadata()
+    meta.reqs_to_send['p'] = ('t', [])
+    old = worker._registration
+    thread.start()
+    try:
+        asyncio.run_coroutine_threadsafe(worker.record_send_reqs(meta), loop).result(5)
+        meta.reqs_to_send['p'] = ('t', [[1]])
+        worker._start_load_kv_async_fence(meta, Mock(query=query))
+        assert queried.wait(5) and not old.active
+        monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0)
+        with pytest.raises(RuntimeError, match='publications not drained'):
+            worker.unregister_kv_caches()
+        unregister.assert_not_called()
+        assert old.open
+        monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 10)
+        with ThreadPoolExecutor(1) as pool:
+            result = pool.submit(worker.unregister_kv_caches)
+            try:
+                assert draining.wait(5) and not result.done()
+                unregister.assert_not_called()
+                with pytest.raises(RuntimeError, match='admission closed'):
+                    worker._start_load_kv_async_fence(meta, None)
+            finally:
+                ready.set()
+            result.result(5)
+        unregister.assert_called_once()
+        assert not worker._tra170_publications and not old.open
+        with pytest.raises(RuntimeError, match='admission closed'):
+            worker._start_load_kv_async_fence(meta, None)
+        worker.restore_kv_caches()
+        batch = SimpleNamespace(grant=SimpleNamespace(cancelled=False), stopping=False)
+        send = worker.reqs_need_send['t']
+        assert send.ready.is_set() and not worker._can_write(batch, send)
+        assert not worker._can_write(SimpleNamespace(grant=None, stopping=False), send)
+        with pytest.raises(RuntimeError, match='admission closed'):
+            worker._start_load_kv_async_fence(meta, None, old)
+        for blocks in ([], [[2]]):
+            fresh = m.core.MooncakeConnectorMetadata()
+            fresh.reqs_to_send['new'] = ('new', blocks)
+            worker._start_load_kv_async_fence(fresh, None)
+        with gate:
+            assert gate.wait_for(lambda: not worker._tra170_publications, timeout=5)
+        assert worker._can_write(batch, worker.reqs_need_send['new'])
+    finally:
+        ready.set()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.close()
 
 
 @pytest.mark.parametrize('outcome', ['delayed', 'timeout', 'failed'])

@@ -74,21 +74,12 @@ class Grants:
     """Sender-loop only. Only OPEN can mint a ticket; it has no page addresses."""
 
     def __init__(self):
+        # Keep this sequence for the sender's lifetime. A retired ticket
+        # must still answer CLOSED after sleep/wake if D lost the reply.
+        # Each live grant pins its original, permanently closable registration.
         self.epoch = secrets.token_hex(24)
         self.issued = 0
         self.live: dict[str, Grant] = {}
-
-    def rotate(self):
-        """Start a new ticket generation without dropping old transfers.
-
-        A successful KV unregister/restore creates a new registration. Tickets
-        issued before that boundary must never be able to commit against the
-        restored registration. Keep their Grant objects reachable by the
-        sender loop until their timers or transfer callbacks retire them, but
-        make them invisible to lookup in the new generation.
-        """
-        self.epoch = secrets.token_hex(24)
-        self.issued = 0
 
     def issue(self, digest, registration, *, cleanup_only=False):
         capacity = MAX_GRANTS + (MAX_CLEANUP_GRANTS if cleanup_only else 0)

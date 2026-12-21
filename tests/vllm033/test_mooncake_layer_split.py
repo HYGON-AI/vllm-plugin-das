@@ -272,8 +272,8 @@ def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch, 
 
             publish = worker._publish_prefill_handoff
 
-            async def published(message, publish=publish, done=completions[rank]):
-                await publish(message)
+            async def published(message, registration, publish=publish, done=completions[rank]):
+                await publish(message, registration)
                 done.set()
 
             worker._prefill_handoff._publish = published

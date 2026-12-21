@@ -53,8 +53,9 @@ class PrefillHandoffPublisher:
 
 class PrefillHandoffReceiver:
     """Join scheduler confirmation and the local GPU fence on the sender loop."""
-    def __init__(self, publish):
+    def __init__(self, publish, current_registration):
         self._publish = publish
+        self._current_registration = current_registration
         self._retired = 0
         self._fences = {}
         self._submitted = set()
@@ -80,34 +81,41 @@ class PrefillHandoffReceiver:
             fence = self._fences[step] = asyncio.get_running_loop().create_future()
         return fence
 
-    def record_fence(self, step, event):
+    def record_fence(self, step, event, registration):
         if step > self._retired:
             fence = self._fence(step)
             if not fence.done():
-                fence.set_result(event)
+                fence.set_result((event, registration))
 
     def _submit(self, handoff):
         step = handoff.step
         if step <= self._retired or step in self._submitted:
             return
         self._submitted.add(step)
-        task = asyncio.create_task(self._publish_after_write(handoff, self._fence(step)))
+        task = asyncio.create_task(self._publish_after_write(
+            handoff, self._fence(step), self._current_registration()))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _publish_after_write(self, handoff, fence):
-        event = await fence
+    async def _publish_after_write(self, handoff, fence, registration):
+        # Either the IPC message or the local GPU fence may arrive first.
+        # Never pair a pre-sleep message with a post-wake fence, or vice versa.
+        event, written_under = await fence
+        if written_under is not registration:
+            return
         while not event.query():
+            if not registration.open:
+                return
             await asyncio.sleep(0.001)
-        await self._publish(handoff)
+        await self._publish(handoff, registration)
 
-    def retire(self, step, handoffs, fallback_event):
+    def retire(self, step, handoffs, fallback_event, registration):
         # The FIFO copy is authoritative too. Install it before rejecting
         # late IPC messages and removing bookkeeping for consumed steps.
         if step <= self._retired:
             return
         for handoff in handoffs:
-            self.record_fence(handoff.step, fallback_event)
+            self.record_fence(handoff.step, fallback_event, registration)
             self._submit(handoff)
         self._retired = step
         self._submitted = {s for s in self._submitted if s > step}

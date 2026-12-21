@@ -417,14 +417,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         # A publication can precede the first pull and own no write grant.
         # Keep Core's loop alive through the last Future completion callback.
         with gate:
-            while getattr(self, '_tra170_publications', None):
-                self._check_sender()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RuntimeError('Mooncake KV publications not drained; keeping KV storage registered')
-                gate.wait(remaining)
-            if getattr(self, '_tra170_send_error', None) is not None:
-                self._check_sender()
+            self._drain_publications(gate, deadline)
         handoff = getattr(self, '_prefill_handoff', None)
         if handoff is not None:
             self._prefill_handoff = None
@@ -455,11 +448,39 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             self._l3_store = None
             l3.close()
 
+    def _drain_publications(self, gate, deadline):
+        # Called with admission blocked. Never wait on the sender loop itself.
+        while getattr(self, '_tra170_publications', None):
+            self._check_sender()
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or loop is self.sender_loop:
+                raise RuntimeError('Mooncake KV publications not drained; keeping KV storage registered')
+            gate.wait(remaining)
+        if getattr(self, '_tra170_send_error', None) is not None:
+            self._check_sender()
+
+    def _close_registration(self):
+        gate = self._publication_condition()
+        with gate:
+            self._check_sender(unregister=True)
+            if getattr(self, '_draining_publications', False):
+                raise RuntimeError('Mooncake KV publication drain already in progress')
+            self._draining_publications = True
+            try:
+                timeout = min(90, envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT)
+                self._drain_publications(gate, time.monotonic() + timeout)
+                self._registration.close()
+            finally:
+                # On success registration.open stays false until restore. On
+                # failure the caller can finish outstanding work and retry.
+                self._draining_publications = False
+
     def unregister_kv_caches(self):
-        self._check_sender(unregister=True)
-        if getattr(self, '_publications_closed', False) and getattr(self, '_tra170_publications', None):
-            raise RuntimeError('Mooncake KV publications not drained; keeping KV storage registered')
-        self._registration.close()
+        self._close_registration()
         # Core leaves _kv_unregistered false on a batch failure. A subsequent
         # no-op restore cannot prove that every address is still registered.
         # Teardown after shutdown or failed setup must not become resumable.
@@ -482,12 +503,12 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         super().restore_kv_caches()
         if self._grant_state is _GrantState.SUSPENDED:
             # Leave pre-sleep and mid-sleep tickets bound to the closed generation.
-            self._registration = fence.Registration()
-            self._grants.rotate()
-            self._grant_state = _GrantState.ACTIVE
+            with self._publication_condition():
+                self._registration = fence.Registration()
+                self._grant_state = _GrantState.ACTIVE
 
     def register_kv_caches(self, kv_caches):
-        self._registration.close()
+        self._close_registration()
         self._grant_state = _GrantState.CLOSED
         all_regions, self._manifest = describe_caches(self.kv_cache_config, kv_caches)
         if getattr(self, '_l3_layout', None) is not None:
@@ -522,8 +543,9 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 self.is_kv_producer, self.pcp_rank, tuple(self._draft_groups),
                 tuple(i for i in range(len(self.kv_cache_config.transfer_groups))
                       if i not in self._draft_groups))
-        self._registration = fence.Registration()
-        self._grant_state = _GrantState.ACTIVE
+        with self._publication_condition():
+            self._registration = fence.Registration()
+            self._grant_state = _GrantState.ACTIVE
         if self.is_kv_consumer:
             return
         ready = threading.Event()
@@ -597,14 +619,19 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             core.logger.info('DSpark Mooncake received req=%s transfer=%s draft_pages=%s bytes=%d',
                 pull_meta.d_req_id, pull_meta.transfer_id, sizes, draft_bytes)
 
-    def start_load_kv(self, metadata):
-        if getattr(self, '_publications_closed', False):
+    def _check_publication_admission(self, registration):
+        if (getattr(self, '_publications_closed', False) or getattr(self, '_draining_publications', False)
+                or registration is not self._registration or not registration.open):
             raise RuntimeError('Mooncake publication admission closed')
+
+    def start_load_kv(self, metadata):
+        registration = self._registration
+        self._check_publication_admission(registration)
         self._check_sender()
         if self.is_kv_consumer:
             for pulls in metadata.reqs_to_recv.values():
                 for pull in pulls.values():
-                    pull.hcu_registration = self._registration
+                    pull.hcu_registration = registration
         l3 = getattr(self, '_l3_store', None)
         if l3 is not None and (metadata.hcu_l3_loads or metadata.hcu_l3_saves):
             ready = torch.cuda.Event()
@@ -634,7 +661,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             self.sender_loop.call_soon_threadsafe(
                 handoff.retire, retired,
                 [PrefillHandoff(step, tables) for step, tables in fallback.items()],
-                written)
+                written, registration)
         if not self.is_kv_producer or not (metadata.reqs_to_send or metadata.reqs_not_processed):
             return super().start_load_kv(metadata)
         loop = getattr(self, 'sender_loop', None)
@@ -654,7 +681,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 raise RuntimeError('Mooncake sender loop stopped, worker restart required')
             return super().start_load_kv(metadata)
         # Include initial empty registrations and cancellations in the same FIFO.
-        self._start_load_kv_async_fence(metadata, written)
+        self._start_load_kv_async_fence(metadata, written, registration)
 
     def _check_sender(self, *, unregister=False):
         error = getattr(self, '_tra170_send_error', None)
@@ -703,16 +730,17 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 self._tra170_publications.pop(future, None)
                 gate.notify_all()
 
-    def _start_load_kv_async_fence(self, metadata, written):
-        # Serialize admission with shutdown, including immediate completion.
+    def _start_load_kv_async_fence(self, metadata, written, registration=None):
+        # Serialize admission with suspend and shutdown, including immediate completion.
         with self._publication_condition():
-            if getattr(self, '_publications_closed', False):
-                raise RuntimeError('Mooncake publication admission closed')
+            if registration is None:
+                registration = self._registration
+            self._check_publication_admission(registration)
             if not hasattr(self, '_tra170_send_lock'):
                 self._tra170_send_lock = asyncio.Lock()
                 self._tra170_publications = {}
             timeout = min(90, envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT)
-            publish = self._record_send_reqs_ordered(metadata, written, time.monotonic() + timeout)
+            publish = self._record_send_reqs_ordered(metadata, written, time.monotonic() + timeout, registration)
             try:
                 future = asyncio.run_coroutine_threadsafe(publish, self.sender_loop)
             except BaseException as exc:
@@ -726,7 +754,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             self._tra170_publications[future] = registrations
             future.add_done_callback(self._send_done)
 
-    async def _record_send_reqs_ordered(self, metadata, written, deadline):
+    async def _record_send_reqs_ordered(self, metadata, written, deadline, registration):
         async with self._tra170_send_lock:
             self._check_sender()
             try:
@@ -736,6 +764,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                             raise TimeoutError('Mooncake KV write fence timed out')
                         await asyncio.sleep(0.0005)
                 self._check_sender()
+                # Shutdown may close write admission while draining this FIFO.
+                # The original storage must still be registered until we finish.
+                if registration is not self._registration:
+                    raise RuntimeError('Mooncake KV registration changed during publication')
                 await self.record_send_reqs(metadata)
             except BaseException as exc:
                 # Latch before releasing the lock, not just in the Future callback.
@@ -744,17 +776,21 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
     def bind_prefill_handoff(self, endpoints):
         if self._prefill_handoff is None:
-            handoff = self._prefill_handoff = PrefillHandoffReceiver(self._publish_prefill_handoff)
+            handoff = self._prefill_handoff = PrefillHandoffReceiver(
+                self._publish_prefill_handoff, lambda: self._registration)
             self.sender_loop.call_soon_threadsafe(
                 handoff.start, self.async_zmq_ctx, endpoints[self.pcp_rank])
 
     def record_prefill_fence(self, step):
+        registration = self._registration
         written = torch.cuda.Event()
         written.record()
-        self.sender_loop.call_soon_threadsafe(self._prefill_handoff.record_fence, step, written)
+        self.sender_loop.call_soon_threadsafe(self._prefill_handoff.record_fence, step, written, registration)
 
-    async def _publish_prefill_handoff(self, handoff):
+    async def _publish_prefill_handoff(self, handoff, registration=None):
         self._check_sender()
+        if registration is None:
+            registration = self._registration
         # The device fence can finish before the allocation reaches the sender
         # FIFO. A late empty registration would recreate an already consumed
         # transfer. Snapshot pending submissions and wait only for matching IDs.
@@ -765,14 +801,21 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 if not registrations.isdisjoint(transfers):
                     await asyncio.shield(asyncio.wrap_future(future))
             self._check_sender()
-        metadata = core.MooncakeConnectorMetadata()
-        metadata.reqs_to_send = handoff.tables
-        for req_id, (transfer_id, _) in handoff.tables.items():
-            if transfer_id not in self.reqs_need_send:
-                self.reqs_need_send[transfer_id] = core.SendBlockMeta(
-                    p_req_id=req_id, transfer_id=transfer_id, local_block_ids=[],
-                    ready=asyncio.Event())
-        await self.record_send_reqs(metadata)
+        # Fast handoffs bypass the FIFO. Pin the original registration only
+        # while updating Core, never while waiting for the allocation.
+        if registration is not self._registration or not registration.acquire():
+            return
+        try:
+            metadata = core.MooncakeConnectorMetadata()
+            metadata.reqs_to_send = handoff.tables
+            for req_id, (transfer_id, _) in handoff.tables.items():
+                if transfer_id not in self.reqs_need_send:
+                    self.reqs_need_send[transfer_id] = core.SendBlockMeta(
+                        p_req_id=req_id, transfer_id=transfer_id, local_block_ids=[],
+                        ready=asyncio.Event())
+            await self.record_send_reqs(metadata)
+        finally:
+            registration.release()
         core.logger.debug('PCP Mooncake ready step=%d owner=%d requests=%s',
                           handoff.step, self.pcp_rank, list(handoff.tables))
 
@@ -799,6 +842,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         return True
 
     async def record_send_reqs(self, metadata):
+        registration = self._registration
         cancelled = metadata.reqs_not_processed
         if cancelled:
             metadata = copy.copy(metadata)
@@ -828,6 +872,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 timer.cancel()
                 self.reqs_need_send[transfer_id].hcu_release_requested = True
             if blocks:
+                self.reqs_need_send[transfer_id].hcu_registration = registration
                 self._finish_requested_release(transfer_id)
 
     def _request_release(self, send):
@@ -868,7 +913,9 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 self._finish_requested_release(tid)
 
     def _can_write(self, batch, send):
-        if batch.grant and (batch.grant.cancelled or not self._registration.open):
+        registration = self._registration
+        if (not registration.open or getattr(send, 'hcu_registration', registration) is not registration
+                or (batch.grant and batch.grant.cancelled)):
             return False
         return (not batch.stopping
                 and self.reqs_need_send.get(send.transfer_id) is send
@@ -1226,6 +1273,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                     retry.append(req)
             elif (tid in pulls or tid in release_ids or tid in self._early_seeded_releases
                   or (send is None and tid.startswith(SEEDED_TRANSFER_PREFIX))
+                  or getattr(send, 'hcu_registration', self._registration) is not self._registration
                   or getattr(send, 'hcu_release_requested', False) or getattr(send, 'hcu_pull_pending', False)):
                 rejected.append(req)
             else:
