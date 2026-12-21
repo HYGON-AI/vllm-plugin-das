@@ -101,7 +101,7 @@ def _install_config():
         layers = (getattr(draft, "dflash_config", None) or {}).get("target_layer_ids")
         dspark = getattr(draft, "dspark_target_layer_ids", None)
         native_dmtp = _has_native_mtp_prefix(self)
-        key = (base, "hcu-qwen4-aux-v3", _source(self), layers, dspark, native_dmtp)
+        key = (base, "hcu-qwen4-aux-v4", _source(self), layers, dspark, native_dmtp)
         return sha256(repr(key).encode()).hexdigest()
 
     verify._hcu_qwen4_aux = True
@@ -320,10 +320,12 @@ def _install_model():
     def default_layers(self):
         inner = getattr(self, "language_model", self).model
         if getattr(inner, "_hcu_native_dmtp", False):
-            # Old DMTP checkpoints project five concatenated streams. These
-            # are capture boundaries, not zero-based DFlash target_layer_ids.
             n = len(inner.layers)
-            return (0, n // 4, n // 2, (3 * n) // 4, n - 1)
+            # Legacy hc_mix had no capture sink at zero, so the first FC
+            # feature was the final mixer output (boundary n). Keep this
+            # ordering local to the default, never remap explicit layers.
+            first = n if inner._hcu_aux_source == "hc_mix" else 0
+            return (first, n // 4, n // 2, (3 * n) // 4, n - 1)
         return SupportsEagle3.get_eagle3_default_aux_hidden_state_layers(self)
 
     @wraps(original_init)

@@ -182,7 +182,7 @@ def test_hc_mix_preserves_decoder_prefetch(installed, monkeypatch):
 @pytest.mark.parametrize(
     "method, native, explicit, expected",
     [
-        ("dflash", True, None, (0, 10, 20, 30, 39)),
+        ("dflash", True, None, (40, 10, 20, 30, 39)),
         ("dflash", True, [3, 5], (4, 6)),
         ("dflash", False, None, (2, 20, 37)),
         ("dspark", False, None, (2, 20, 37)),
@@ -208,6 +208,51 @@ def test_default_aux_layers(installed, multimodal, method, native, explicit, exp
         model = wrapper
     set_eagle3_aux_hidden_state_layers(model, cfg)
     assert model.get_eagle3_aux_hidden_state_layers() == expected
+
+
+@pytest.mark.parametrize(
+    "selection, expected",
+    [
+        ("default", [443, 116, 226, 336, 435]),
+        ("target_ids", [17, 127, 237, 347, 443]),
+        ("boundaries", [6, 116, 226, 336, 435]),
+    ],
+)
+def test_native_dmtp_fc_input_order(installed, selection, expected):
+    from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+        set_eagle3_aux_hidden_state_layers,
+    )
+
+    cfg = spec("dflash", None)
+    dc = {
+        "use_hc": True,
+        "mtp_prefix": True,
+        "target_hidden_source": "post_next_hc_mix",
+    }
+    layer_ids = [0, 10, 20, 30, 39]
+    if selection == "target_ids":
+        dc["target_layer_ids"] = layer_ids
+    elif selection == "boundaries":
+        cfg.draft_model_config.hf_config.eagle_aux_hidden_state_layer_ids = layer_ids
+    cfg.draft_model_config.hf_config.dflash_config = dc
+    model = installed.Qwen4ExpForCausalLM()
+    inner = installed.Qwen4ExpModel(vllm_config=NS(speculative_config=cfg))
+    model.model = inner
+    inner.layers = torch.nn.ModuleList(Layer() for _ in range(40))
+    inner.use_hc_sequence_parallel = False
+    inner.config = NS(hc_count=2, hidden_size=1)
+    inner.hyper_connection_mixer = Mixer()
+    set_eagle3_aux_hidden_state_layers(model, cfg)
+
+    ids = torch.arange(1)
+    out, taps = inner(
+        ids, ids, inputs_embeds=torch.ones(1, 1), query_start_loc=ids, ngram_context=ids
+    )
+    # The old decoder had no sink at boundary zero and emitted the final
+    # output in its place. Check feature values and order, not just FC width.
+    assert inner.layers[0].seen.item() == 6
+    assert out.item() == 443
+    assert torch.cat(taps, dim=-1).tolist() == [expected]
 
 
 def test_native_dmtp_default_layers_change_cache_key(patched):
