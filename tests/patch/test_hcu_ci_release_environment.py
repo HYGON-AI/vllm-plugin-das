@@ -465,21 +465,24 @@ def test_qwen3_fa_reference_checks(fault):
         (False, 64, None),
     ],
 )
-def test_qwen3_fa_cache_controls(isolated, hits, error):
+def test_qwen3_fa_cache_controls(isolated, hits, error, tmp_path):
     from types import SimpleNamespace
 
-    from tests.integration.server.test_qwen3_fa_bi import LIMIT, _run_round
+    from tests.integration.server.test_qwen3_fa_bi import LIMIT, _run_and_report
 
     def post(path, payload, timeout_s):
-        assert ("cache_salt" in payload) == isolated
+        assert payload["min_tokens"] == payload["max_tokens"] == LIMIT
+        assert payload["ignore_eos"] is True
+        salted = "cache_salt" in payload
+        observed = hits if salted == isolated else (0 if salted else 64)
         prompts = payload["prompt"]
         single = isinstance(prompts[0], int)
         if single:
             prompts = [prompts]
         usage = {"completion_tokens": LIMIT * len(prompts)}
-        if hits is not None:
+        if observed is not None:
             # Duplicate prompts can hit within one salted request.
-            cached = hits if single else (64 if prompts[0] == prompts[1] else 0)
+            cached = observed if single else (64 if prompts[0] == prompts[1] else 0)
             usage["prompt_tokens_details"] = {"cached_tokens": cached}
         choices = [
             {
@@ -494,14 +497,45 @@ def test_qwen3_fa_cache_controls(isolated, hits, error):
         ]
         return SimpleNamespace(status=200, body={"choices": choices, "usage": usage})
 
-    server = SimpleNamespace(model_name="test", post=post)
+    server = SimpleNamespace(model_name="test", post=post, log_path=tmp_path / "log")
     prompts = [[q] * 72 for q in range(4)]
+    report_path = tmp_path / "qwen3-fa-auto.json"
     if error:
         with pytest.raises(AssertionError, match=error):
-            _run_round(server, prompts, isolated=isolated)
+            _run_and_report(server, prompts, "auto")
+        report = json.loads(report_path.read_text())
+        assert report["error"]["stage"] == ("salted" if isolated else "default")
+        assert report["error"]["case"] == "single"
+        assert report["error"]["repeat"] == (0 if isolated else 1)
+        assert report["error"]["type"] == "AssertionError"
     else:
-        rows, total = _run_round(server, prompts, isolated=isolated)
-        assert len(rows) == 88 and total > 0
+        _run_and_report(server, prompts, "auto")
+        report = json.loads(report_path.read_text())
+        assert "error" not in report
+        assert report["matches"]["cross_round"] == 88
+        assert report["cached_tokens"]["salted"] > 0
+
+
+@pytest.mark.parametrize("status", [503, None])
+def test_qwen3_fa_http_failure_report(tmp_path, status):
+    from types import SimpleNamespace
+
+    from tests.integration.server.test_qwen3_fa_bi import _run_and_report
+
+    def post(path, payload, timeout_s):
+        if status is None:
+            raise TimeoutError("private server details")
+        return SimpleNamespace(status=status)
+
+    server = SimpleNamespace(model_name="test", post=post, log_path=tmp_path / "log")
+    with pytest.raises(TimeoutError if status is None else AssertionError):
+        _run_and_report(server, [[1] * 72], "fp8_e5m2")
+    raw = (tmp_path / "qwen3-fa-fp8_e5m2.json").read_text()
+    assert "private server details" not in raw
+    error = json.loads(raw)["error"]
+    assert error["stage"] == "default"
+    assert error["check"] == "HTTP request"
+    assert error.get("http_status") == status
 
 
 def test_nightly_and_patch_coverage_use_v0281_environment() -> None:

@@ -56,9 +56,11 @@ def _result(choice, prompt):
     )
 
 
-def _run_round(server: OpenAIServer, questions, *, isolated: bool):
+def _run_round(server: OpenAIServer, questions, *, isolated: bool, progress=None):
     rows = {}
     cached = 0
+    if progress is None:
+        progress = {}
     for case, repeat, batch in _cases():
         prompts = [questions[q] for q in batch]
         payload = {
@@ -68,6 +70,8 @@ def _run_round(server: OpenAIServer, questions, *, isolated: bool):
             "top_p": 1.0,
             "seed": 42,
             "max_tokens": LIMIT,
+            "min_tokens": LIMIT,
+            "ignore_eos": True,
             "logprobs": 0,
             "return_token_ids": True,
             "add_special_tokens": False,
@@ -75,23 +79,33 @@ def _run_round(server: OpenAIServer, questions, *, isolated: bool):
         if isolated:
             # The four slots of one HTTP request still share a salt.
             payload["cache_salt"] = uuid.uuid4().hex
+        progress.clear()
+        progress.update(case=case, repeat=repeat, batch=batch, check="HTTP request")
         response = server.post("/v1/completions", payload, timeout_s=600)
+        progress["http_status"] = response.status
         assert response.status == 200, (case, repeat, response.status, server.log_path)
+        progress["check"] = "completion token count"
         usage = response.body["usage"]
         assert usage["completion_tokens"] == LIMIT * len(batch)
+        progress["check"] = "cached_tokens metadata"
         hits = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
         context = (isolated, case, repeat, batch, hits)
         assert type(hits) is int and hits >= 0, ("invalid cached_tokens", context)
+        progress["cached_tokens"] = hits
         # Only singletons exclude legitimate reuse within the same HTTP call.
         if case == "single":
             if isolated:
+                progress["check"] = "salted singleton must miss"
                 assert hits == 0, ("salted cache hit", context)
             elif repeat:
+                progress["check"] = "repeated singleton must hit"
                 assert hits > 0, ("missing prefix reuse", context)
         cached += hits
+        progress["check"] = "completion choices"
         choices = sorted(response.body["choices"], key=lambda c: c["index"])
         assert [c["index"] for c in choices] == list(range(len(batch)))
         for slot, choice in enumerate(choices):
+            progress["slot"] = slot
             key = (case, repeat, batch[slot], slot)
             assert key not in rows
             rows[key] = _result(choice, prompts[slot])
@@ -121,6 +135,30 @@ def _compare(shared, isolated):
     counts["cross_round"] = len(shared) - len(mismatches)
     failures.extend(("cross_round", *key) for key in mismatches)
     return counts, failures
+
+
+def _run_and_report(server: OpenAIServer, questions, kv: str):
+    path = server.log_path.with_name(f"qwen3-fa-{kv}.json")
+    progress = {}
+    report = {"kv_cache_dtype": kv, "cached_tokens": {}}
+    stage = "default"
+    try:
+        shared, hits = _run_round(server, questions, isolated=False, progress=progress)
+        report["cached_tokens"][stage] = hits
+        stage = "salted"
+        isolated, hits = _run_round(server, questions, isolated=True, progress=progress)
+        report["cached_tokens"][stage] = hits
+        stage = "comparison"
+        progress.clear()
+        counts, failures = _compare(shared, isolated)
+        report.update(matches=counts, first_mismatches=failures[:5])
+        assert not failures, (report, path)
+    except Exception as exc:
+        # CI publishes this JSON. Keep raw responses and exceptions in pytest logs.
+        report["error"] = {"stage": stage, "type": type(exc).__name__, **progress}
+        raise
+    finally:
+        path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 
 @pytest.mark.hcu
@@ -178,16 +216,4 @@ def test_qwen3_fa_batch_invariance(
     with serve_openai_protocol_model(
         model, required_hcu_count=2, use_protocol_defaults=False, extra_args=args
     ) as server:
-        shared, shared_hits = _run_round(server, questions, isolated=False)
-        isolated, isolated_hits = _run_round(server, questions, isolated=True)
-
-    counts, failures = _compare(shared, isolated)
-    report = {
-        "kv_cache_dtype": kv,
-        "matches": counts,
-        "cached_tokens": {"default": shared_hits, "salted": isolated_hits},
-        "first_mismatches": failures[:5],
-    }
-    path = server.log_path.with_name(f"qwen3-fa-{kv}.json")
-    path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    assert not failures, (report, path)
+        _run_and_report(server, questions, kv)

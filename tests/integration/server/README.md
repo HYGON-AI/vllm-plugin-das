@@ -120,7 +120,8 @@ python3 -I .github/scripts/hcu_ci/run_release_wheel_tests.py \
   including BS1 and repeat controls. The operator test needs no model.
 - **Server**. Each KV dtype (BF16 via auto, FP8 E5M2) runs independently
   with FLASH_ATTN, HND, TP2, prefix caching, seed 42 and greedy generation.
-  Each round has 31 HTTP calls and 88 completions of 256 tokens. Check
+  Each round has 31 HTTP calls and 88 completions. Each request ignores EOS
+  and sets both token limits to 256 to keep the decode length fixed. Check
   12/12 matched single versus four-prompt pairs in each round and 88/88
   corresponding outputs across rounds, including slot rotations and repeated
   prompts. All 88 outputs in each round must also match the first default
@@ -130,6 +131,8 @@ python3 -I .github/scripts/hcu_ci/run_release_wheel_tests.py \
   Prompts in the same call may still reuse cache. Compare token IDs, text,
   raw logprobs (numeric equality and FP32 bits), finish and stop reasons.
   A four-prompt call does not guarantee a specific internal scheduler batch.
+  If a request or cache check fails, the per-dtype JSON report records the
+  failing round, case and check. See the pytest log for the full exception.
 
 The original replay used flash-attn 2.8.4+dtk2610.torch2110.2612211255.g6bcb82.
 On the historical image the BF16 service passed only after the framework
