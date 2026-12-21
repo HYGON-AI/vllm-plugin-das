@@ -32,6 +32,7 @@ entries = tomllib.loads(Path(sys.argv[1]).read_text())["project"]["entry-points"
 names = {
     "das_hcu_qwen3_channel_fp8", "das_hcu_qwen4_channel_fp8",
     "das_hcu_mimo_channel_int8",
+    "das_hcu_glm53_channel_int4",
     "das_hcu_qwen3_channel_int8", "das_hcu_qwen4_channel_int8",
     "das_hcu_qwen25_vl_channel_int8", "das_hcu_aiter_ep4",
 }

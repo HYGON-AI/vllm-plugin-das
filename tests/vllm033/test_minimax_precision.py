@@ -42,6 +42,28 @@ def test_fp32_reduction_defaults_off(scoped_config):
     assert not precision.enabled()
 
 
+@pytest.mark.parametrize("opt_in", (False, True))
+def test_core_normalizes_compression_config(scoped_config, opt_in):
+    from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
+
+    model = scoped_config.model_config
+    hf = model.hf_config
+    hf.compression_config = hf.quantization_config
+    hf.compression_config["quant_method"] = "compressed-tensors"
+    del hf.quantization_config
+    hf.minimax_int8_fp32_reduce = opt_in
+    model.model_arch_config = SimpleNamespace(
+        quantization_config=ModelArchConfigConvertorBase(hf, hf).get_quantization_config()
+    )
+    assert precision.enabled() is opt_in
+
+
+def test_core_quantization_precedence(scoped_config):
+    model = scoped_config.model_config
+    model.model_arch_config = SimpleNamespace(quantization_config={"config_groups": {}})
+    assert not precision.enabled()
+
+
 @pytest.mark.parametrize('backend', ('auto', 'triton', None))
 def test_other_backends_skip_minimax_opt_in(scoped_config, monkeypatch, backend):
     scoped_config.kernel_config.moe_backend = backend

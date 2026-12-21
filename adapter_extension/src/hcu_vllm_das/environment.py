@@ -8,6 +8,7 @@ import os
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _MASTER_SWITCH = "VLLM_HCU_USE_CUSTOM_OPS"
+_MHC_TILELANG_SWITCH = "VLLM_HCU_USE_AITER_TILELANG_MHC"
 WO_A_TOKEN_MAJOR_SWITCH = "HCU_VLLM_WO_A_TOKEN_MAJOR"
 _RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_RMS_NORM"
 _RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_ENABLED"
@@ -71,6 +72,13 @@ def distill_qwen_nn_enabled() -> bool:
     master = optional_custom_ops_allowed()
     nn_enabled = _flag("VLLM_USE_NN", default=True)
     return master and nn_enabled
+
+
+def _mhc_tilelang_enabled() -> bool:
+    """Keep strict Core validation and cache keys aligned with Adapter policy."""
+    from hcu_adapter.infra import hcu_env
+
+    return optional_custom_ops_allowed() and hcu_env.enabled(_MHC_TILELANG_SWITCH)
 
 
 def rms_norm_enabled() -> bool:
@@ -268,6 +276,7 @@ def register_compile_factors(vllm_envs: object) -> None:
         # Use the same effective getters as the compile factors so a disabled
         # master masks child settings in the cache key as well as dispatch.
         _MASTER_SWITCH: optional_custom_ops_allowed,
+        _MHC_TILELANG_SWITCH: _mhc_tilelang_enabled,
         _RMS_NORM_SWITCH: rms_norm_enabled,
         _GEMMA_RMS_NORM_SWITCH: gemma_rms_norm_enabled,
         _RMS_NORM_GATED_SWITCH: rms_norm_gated_enabled,

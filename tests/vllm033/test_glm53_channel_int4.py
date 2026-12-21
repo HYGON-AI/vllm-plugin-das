@@ -1,0 +1,248 @@
+# SPDX-License-Identifier: Apache-2.0
+"""GLM packed expert admission and the unsharded CT loader contract."""
+from types import SimpleNamespace as NS
+
+import pytest
+import torch
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+from hcu_vllm_das.quantization import glm53_channel_int4 as owner
+
+
+def checkpoint():
+    return {
+        "quant_method": "compressed-tensors",
+        "format": "pack-quantized",
+        "config_groups": {
+            "packed": {
+                "targets": [r"re:.*\.layers\.3\.mlp\.experts\.\d+\.(?:gate|down|up)_proj$"],
+                "weights": dict(type="int", num_bits=4, symmetric=True,
+                                strategy="channel", group_size=-1, dynamic=False),
+                "input_activations": dict(type="int", num_bits=8, symmetric=True,
+                                          strategy="token", dynamic=True),
+            },
+            "other": {
+                "targets": ["Linear"],
+                "weights": dict(type="int", num_bits=8, strategy="channel"),
+                "input_activations": dict(type="int", num_bits=8, strategy="token", dynamic=True),
+                "format": "int-quantized",
+            },
+        },
+    }
+
+
+def profile(flash):
+    text = NS(model_type="glm5_next_text" if flash else "glm_moe_dsa",
+              hidden_size=4096 if flash else 6144,
+              num_hidden_layers=45 if flash else 78,
+              n_routed_experts=288 if flash else 256,
+              moe_intermediate_size=2048, num_experts_per_tok=8, hidden_act="silu")
+    return NS(model_type="glm5_next", text_config=text) if flash else text
+
+
+@pytest.mark.parametrize("flash", [False, True])
+def test_explicit_only(flash):
+    hf = profile(flash)
+    q = checkpoint()
+    select = owner.Glm53PackedConfig.override_quantization_method
+    assert select(q, None, hf_config=hf) is None
+    assert select(q, "compressed-tensors", hf_config=hf) is None
+    assert select(q, owner.QUANTIZATION, hf_config=hf) == owner.QUANTIZATION
+    with pytest.raises(ValueError):
+        select(q, owner.QUANTIZATION, hf_config=NS(model_type="deepseek_v32"))
+    with pytest.raises(ValueError):
+        select(dict(q, format="float-quantized"), owner.QUANTIZATION, hf_config=hf)
+    getattr(hf, "text_config", hf).num_experts_per_tok = 4
+    with pytest.raises(ValueError):
+        select(q, owner.QUANTIZATION, hf_config=hf)
+
+
+def setup(monkeypatch, flash=False):
+    hf = profile(flash)
+    text = getattr(hf, "text_config", hf)
+    cfg = NS(model_config=NS(hf_config=hf), parallel_config=NS(pipeline_parallel_size=1),
+             speculative_config=None, offload_config=None, load_config=NS(load_format="auto"))
+    p = NS(tp_size=8, use_ep=False, dp_size=1, sp_size=1, pcp_size=1, enable_eplb=False)
+    e = text.n_routed_experts
+    layer = RoutedExperts.__new__(RoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.moe_config = NS(moe_parallel_config=p, hidden_dim=text.hidden_size,
+                          num_logical_experts=e, num_local_experts=e, experts_per_token=8,
+                          intermediate_size_per_partition=256, in_dtype=torch.bfloat16,
+                          activation=MoEActivation.SILU, moe_backend="aiter",
+                          is_lora_enabled=False, has_bias=False, tp_size=8)
+    layer.ckpt_gate_proj_name = "gate_proj"
+    layer.ckpt_down_proj_name = "down_proj"
+    layer.ckpt_up_proj_name = "up_proj"
+    monkeypatch.setattr(owner, "get_current_vllm_config", lambda: cfg)
+    monkeypatch.setattr(owner, "_device_architecture", lambda: "gfx936")
+    monkeypatch.setattr(owner, "current_platform", NS(device_name="hcu"))
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    return cfg, layer
+
+
+PREFIX = "model.layers.3.mlp.experts"
+
+
+def test_flash_nested_text_worker_keeps_outer_admission(monkeypatch):
+    cfg, layer = setup(monkeypatch, flash=True)
+    inner = cfg.model_config.hf_config.text_config
+    inner.architectures = ["Glm5NextForCausalLM"]
+    cfg.model_config.hf_config = inner
+    provider = owner.Glm53PackedConfig
+    # Core creates a nested VllmConfig only after the outer model is admitted.
+    with pytest.raises(ValueError, match="text configuration"):
+        provider.override_quantization_method(checkpoint(), owner.QUANTIZATION, hf_config=inner)
+    config = provider.from_config(checkpoint())
+    method = config.get_quant_method(layer, "language_model." + PREFIX)
+    assert isinstance(method, owner.Glm53PackedMethod)
+    inner.architectures = ["OtherForCausalLM"]
+    with pytest.raises(ValueError, match="text configuration"):
+        config.get_quant_method(layer, "language_model." + PREFIX)
+
+
+@pytest.mark.parametrize("flash", [True, False])
+def test_real_ct_target_resolution(monkeypatch, flash):
+    _, layer = setup(monkeypatch, flash)
+    config = owner.Glm53PackedConfig.from_config(checkpoint())
+    method = config.get_quant_method(layer, PREFIX)
+    assert isinstance(method, owner.Glm53PackedMethod)
+    config.ignore.append(PREFIX + ".1.gate_proj")
+    with pytest.raises(ValueError, match="uniform"):
+        config.get_quant_method(layer, PREFIX)
+
+
+@pytest.mark.parametrize("case", ["ep", "tp", "pp", "mtp", "arch", "master", "w4a16",
+                                  "layout", "ipc", "auto", "bias", "offload", "partial"])
+def test_reject_unsupported(monkeypatch, case):
+    cfg, layer = setup(monkeypatch)
+    moe = layer.moe_config
+    q = checkpoint()
+    if case == "ep":
+        moe.moe_parallel_config.use_ep = True
+    if case == "tp":
+        moe.moe_parallel_config.tp_size = 4
+    if case == "pp":
+        cfg.parallel_config.pipeline_parallel_size = 2
+    if case == "mtp":
+        cfg.speculative_config = NS()
+    if case == "arch":
+        monkeypatch.setattr(owner, "_device_architecture", lambda: "gfx938")
+    if case == "master":
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    if case == "w4a16":
+        q["config_groups"]["packed"]["input_activations"] = None
+    if case == "layout":
+        moe.intermediate_size_per_partition = 512
+    if case == "ipc":
+        cfg.load_config.load_format = "ipc_cache"
+    if case == "auto":
+        moe.moe_backend = "auto"
+    if case == "bias":
+        moe.has_bias = True
+    if case == "offload":
+        cfg.offload_config = NS(uva=NS(cpu_offload_gb=1), prefetch=NS(offload_group_size=0))
+    if case == "partial":
+        moe.num_local_experts -= 1
+    with pytest.raises(ValueError, match="GLM"):
+        owner.Glm53PackedConfig.from_config(q).get_quant_method(layer, PREFIX)
+
+
+def test_loader_requires_every_projection_and_full_tp_source(monkeypatch):
+    _, layer = setup(monkeypatch)
+    method = owner.Glm53PackedMethod(layer.moe_config)
+    method._missing = {(0, "w2", "packed")}
+    success = False
+
+    def load(*args, return_success=False):
+        assert return_success
+        return success
+
+    wrapped = method._track(load, "w2_weight_packed")
+    good = torch.empty(6144, 256, dtype=torch.int32, device="meta")
+    for wrong in [good[:, :32], good.to(torch.uint8)]:
+        with pytest.raises(ValueError):
+            wrapped(None, wrong, "w2_weight_packed", "w2", 0)
+    assert wrapped(None, good, "w2_weight_packed", "w2", 0, return_success=True) is False
+    with pytest.raises(ValueError, match="incomplete"):
+        method.process_weights_after_loading(layer)
+    success = True
+    assert wrapped(None, good, "w2_weight_packed", "w2", 0) is None
+    assert not method._missing
+
+
+def test_w4a16_preserves_source_and_expands_only_channel_scales(monkeypatch):
+    _, layer = setup(monkeypatch)
+    q = checkpoint()
+    q["config_groups"]["packed"]["input_activations"] = None
+    cfg = owner.Glm53PackedConfig.from_config(q)
+    layer.moe_config.moe_backend = "triton"
+    selected = []
+
+    def init(self, weight, activation, moe, prefix):
+        selected.append((weight.strategy, weight.group_size, activation, prefix))
+        self.moe = moe
+
+    monkeypatch.setattr(owner.CompressedTensorsWNA16MoEMethod, "__init__", init)
+    method = cfg.get_quant_method(layer, PREFIX)
+    assert isinstance(method, owner.Glm53W4A16Method)
+    assert selected == [("group", 128, None, PREFIX)]
+    assert cfg.get_scheme_dict(layer, PREFIX + ".0.down_proj")["weights"].strategy == "channel"
+    method._missing = set()
+    for shard, stem, n, k in [("w2", "w2", 6144, 2048), ("w1", "w13", 2048, 6144)]:
+        scale = torch.arange(1, n + 1).to(torch.bfloat16).view(n, 1)
+        name = stem + "_weight_scale"
+        seen = []
+
+        def load(param, value, weight_name, shard_id, expert_id, return_success=False):
+            seen.append(value)
+            return True
+
+        wrapped = method._track(load, name)
+        assert wrapped(None, scale, name, shard, 0, return_success=True)
+        assert torch.equal(seen[0], scale.repeat(1, k // 128))
+        with pytest.raises(ValueError):
+            wrapped(None, seen[0], name, shard, 0)
+
+
+@pytest.mark.parametrize("rank", [0, 3, 7])
+def test_triton_layout_with_core_tp_loader(monkeypatch, rank):
+    from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import WNA16MoEBackend
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
+        compressed_tensors_moe_wna16 as core,
+    )
+
+    # Small synthetic dimensions exercise both axes of the Core loader.
+    # Only the device-dependent backend lookup is replaced.
+    monkeypatch.setattr(core, "select_wna16_moe_backend",
+                        lambda **kw: (WNA16MoEBackend.TRITON, None))
+    _, layer = setup(monkeypatch)
+    moe = layer.moe_config
+    moe.tp_rank, moe.tp_shard_with_padding, moe.is_act_and_mul = rank, False, True
+    moe.hidden_dim, moe.intermediate_size_per_partition = 256, 128
+    moe.num_logical_experts = moe.num_local_experts = 1
+    moe.moe_backend = "triton"
+    layer._fused_shared_expert_quantizer = None
+    layer.expert_map_manager = NS(map_global_to_local=lambda i: i)
+    layer.quant_config = owner.Glm53PackedConfig.from_config(checkpoint())
+    weight = owner.QuantizationArgs(num_bits=4, type="int", strategy="group",
+                                    group_size=128, symmetric=True)
+    method = layer.quant_method = owner.Glm53W4A16Method(weight, None, moe, PREFIX)
+    method.create_weights(layer, 1, 256, 128, torch.bfloat16, weight_loader=layer.weight_loader)
+    for shard, stem, n, k in [("w1", "w13", 1024, 256), ("w2", "w2", 256, 1024),
+                              ("w3", "w13", 1024, 256)]:
+        scales = torch.arange(1, n + 1).view(n, 1).bfloat16()
+        words = torch.arange(n * k // 8, dtype=torch.int32).reshape(n, -1)
+        if shard == "w3":
+            words = -words
+        for kind, src in [("scale", scales), ("packed", words), ("shape", torch.tensor([n, k]))]:
+            name = f"{stem}_weight_{kind}"
+            param = getattr(layer, name)
+            assert param.weight_loader(param, src, name, shard, 0, return_success=True)
+            if kind != "shape":
+                expected = scales.repeat(1, k // 128) if kind == "scale" else words
+                expected = expected.chunk(8, dim=int(shard == "w2"))[rank]
+                actual = param[0] if shard == "w2" else param[0].chunk(2)[int(shard == "w3")]
+                assert torch.equal(actual, expected)
+    assert not method._missing

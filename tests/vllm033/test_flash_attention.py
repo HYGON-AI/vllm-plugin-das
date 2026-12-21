@@ -283,6 +283,44 @@ def make_impl(flash, **kwargs):
     return flash.HcuFlashAttentionImpl(**arguments)
 
 
+def test_encoder_only_runs_bidirectional_varlen_without_kv_cache(monkeypatch):
+    flash = load_flash_attention(monkeypatch)
+    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder_only")
+    impl = make_impl(flash, attn_type="encoder_only")
+    q, k, v = torch.randn(6, 3, 4, 64, dtype=torch.bfloat16).unbind(1)
+    out = torch.full_like(q, -99)
+    meta = metadata(tokens=5)
+    meta.query_start_loc = torch.tensor([0, 2, 5], dtype=torch.int32)
+    meta.max_query_len = 3
+    meta.causal = False
+    calls = []
+
+    def varlen(**args):
+        calls.append(args)
+        args["out"].copy_(args["v"])
+        return args["out"]
+
+    monkeypatch.setattr(flash, "_vendor_varlen_func", lambda: varlen)
+    impl.do_kv_cache_update(None, k, v, None, None)
+    assert impl.forward(None, q, k, v, None, meta, out) is out
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["causal"] is False and call.get("block_table") is None
+    assert call["cu_seqlens_q"] is call["cu_seqlens_k"] is meta.query_start_loc
+    assert call["max_seqlen_q"] == call["max_seqlen_k"] == 3
+    assert call["softmax_scale"] == impl.scale
+    for name, tensor in zip(("q", "k", "v"), (q, k, v)):
+        assert torch.equal(call[name], tensor[:5])
+    assert torch.equal(out[:5], v[:5]) and (out[5] == -99).all()
+
+
+@pytest.mark.parametrize("dtype", ["fp8_e5m2", "fp8_e4m3"])
+def test_encoder_only_rejects_quantized_kv(monkeypatch, dtype):
+    flash = load_flash_attention(monkeypatch)
+    with pytest.raises(NotImplementedError, match="quantiz"):
+        make_impl(flash, attn_type="encoder_only", kv_cache_dtype=dtype)
+
+
 @pytest.mark.parametrize(
     (
         "layout",

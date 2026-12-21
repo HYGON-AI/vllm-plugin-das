@@ -185,8 +185,13 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         kv_sharing_target_layer_name: str | None = None,
         sinks: torch.Tensor | None = None,
     ) -> None:
-        if attn_type != "decoder" or sliding_window is not None or sinks is not None:
-            raise NotImplementedError("HCU Flash supports full decoder attention only")
+        if (not HcuFlashAttentionBackend.supports_attn_type(attn_type)
+                or sliding_window is not None or sinks is not None):
+            raise NotImplementedError("HCU Flash requires full decoder or encoder-only attention")
+        if attn_type == "encoder_only" and kv_cache_dtype in (
+            _E5M2_KV_CACHE_DTYPE, _E4M3_KV_CACHE_DTYPE
+        ):
+            raise NotImplementedError("encoder-only attention does not support quantized KV")
         if self.dcp_world_size != 1 or self.pcp_world_size != 1:
             raise NotImplementedError("HCU Flash does not support context parallelism")
         if not HcuFlashAttentionBackend.supports_head_size(head_size):
@@ -239,7 +244,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         if attn_metadata is None:
             return output.fill_(0)
         if (
-            attn_metadata.causal is not True
+            (self.attn_type == "decoder" and attn_metadata.causal is not True)
             or attn_metadata.mm_prefix_query_range_tensor is not None
             or attn_metadata.rswa_prefix_lens is not None
             or attn_metadata.dcp_context_kv_lens is not None
@@ -247,6 +252,19 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             raise NotImplementedError("unsupported HCU Flash attention metadata")
         tokens = attn_metadata.num_actual_tokens
         if tokens == 0:
+            return output
+        if self.attn_type == "encoder_only":
+            # Core encoder-only attention uses packed Q/K/V and identical
+            # sequence boundaries for both sides, without paging or KV writes.
+            starts = attn_metadata.query_start_loc
+            length = attn_metadata.max_query_len
+            _vendor_varlen_func()(
+                q=query[:tokens], k=key[:tokens], v=value[:tokens], out=output[:tokens],
+                cu_seqlens_q=starts, cu_seqlens_k=starts,
+                max_seqlen_q=length, max_seqlen_k=length,
+                softmax_scale=self.scale, causal=False,
+                alibi_slopes=self.alibi_slopes, softcap=self.logits_soft_cap,
+            )
             return output
         key_cache, value_cache = self._get_kv_cache_views(kv_cache)
         descale_shape = (attn_metadata.query_start_loc.shape[0] - 1, self.num_kv_heads)
@@ -311,6 +329,8 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
+        if self.attn_type == "encoder_only":
+            return
         key_cache, value_cache = self._get_kv_cache_write_views(kv_cache)
         if self.kv_cache_dtype != _E5M2_KV_CACHE_DTYPE:
             from vllm._custom_ops import reshape_and_cache_flash
@@ -482,7 +502,7 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
 
     @classmethod
     def supports_attn_type(cls, attn_type: str) -> bool:
-        return attn_type == "decoder"
+        return attn_type in ("decoder", "encoder_only")
 
     @classmethod
     def supports_sliding_window(cls) -> bool:

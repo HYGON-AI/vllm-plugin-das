@@ -15,6 +15,19 @@ sys.path.insert(0, os.fspath(PLUGIN_SOURCE_ROOT))
 from hcu_vllm_das.environment import register_compile_factors, rms_norm_enabled
 
 
+@pytest.mark.parametrize("master,setting,expected", [
+    ("1", "0", False), ("1", "1", True), ("0", "1", False), ("0", "0", False),
+])
+def test_mhc_tilelang_switch_is_registered_and_master_gated(monkeypatch, master, setting, expected):
+    name = "VLLM_HCU_USE_AITER_TILELANG_MHC"
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setenv(name, setting)
+    envs = SimpleNamespace(environment_variables={}, compile_factors=lambda: {})
+    register_compile_factors(envs)
+    register_compile_factors(envs)
+    assert envs.environment_variables[name]() is expected
+
+
 @pytest.mark.parametrize('raw,expected', [(None, True), ('1', True), ('yes', True),
                                          ('0', False), (' OFF ', False), ('false', False)])
 def test_master_worker_and_prefill_policy(monkeypatch, raw, expected):
