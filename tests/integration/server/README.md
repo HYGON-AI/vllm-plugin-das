@@ -90,3 +90,31 @@ shared YAML with `VLLM_HCU_DEEPSEEK_V4_DSPARK_MOONCAKE_PD_CONFIG` and point
 Mooncake proxy. See
 `docs/deepseek_v4_flash_0731_dspark_mooncake_pd_validation.md` for the exact P,
 D, proxy, curl, and pytest commands.
+
+## Qwen3-32B Triton release regression
+
+The v0.28.1 BW1000 image validation runs `test_qwen3_32b_triton_release.py`
+with the published image's installed Plugin and Core. The case uses one
+gfx936 card, a local Qwen3-32B BF16 checkpoint, TP1, HND, TRITON_ATTN, E4M3 KV,
+prefix caching, and batch invariance. It sends four fixed prompts twice in
+cold serial requests and validates each response against its input token IDs.
+The image under test supplies its normal BI startup support.
+
+The release check requires all four first-token IDs to match the recorded H20
+reference and the HCU repeats to match exactly. The summary reports each
+Log-Prob error and the number below the exclusive `1e-4` limit. The recorded
+comparison was 4/4 for first-token IDs and 0/4 for Log-Prob. Set the repository
+variable `VLLM_HCU_QWEN3_TRITON_STRICT_LOGPROB=1` to require Log-Prob parity
+for the release as well. The pinned H20 reference uses the matching TP1
+E4M3 Triton profile. A change to that profile requires a new H20 capture.
+
+Set `HCU_CI_MODEL_ROOT` on the release runner when the checkpoint is outside
+the default model roots. For a direct test in a compatible environment:
+
+```bash
+VLLM_HCU_QWEN3_32B_MODEL=/models/llm-models/qwen3/Qwen3-32B \
+  python -m pytest -q -s tests/integration/server/test_qwen3_32b_triton_release.py
+```
+
+This test covers first-token precision and same-device cold repeats. Batch
+invariance under changing BS and multi-step decode need separate cases.

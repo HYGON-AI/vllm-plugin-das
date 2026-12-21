@@ -169,6 +169,62 @@ jobs:
                 -o cache_dir=/tmp/hcu-ci-pytest-cache-hcu
             '
 
+      - name: Run Qwen3-32B Triton first-token regression on gfx936
+        timeout-minutes: 50
+        env:
+          DIGEST_IMAGE: ${{ steps.image.outputs.digest }}
+          HCU_CI_MODEL_ROOT: ${{ vars.HCU_CI_MODEL_ROOT }}
+          STRICT_LOGPROB: ${{ vars.VLLM_HCU_QWEN3_TRITON_STRICT_LOGPROB }}
+        run: |
+          set -euo pipefail
+          model_dir=
+          for root in "$HCU_CI_MODEL_ROOT" /public/opendas/DL_DATA/llm-models /public4/opendas/DL_DATA/llm-models /models/llm-models; do
+            if [[ -n "$root" && -s "$root/qwen3/Qwen3-32B/model.safetensors.index.json" ]]; then
+              model_dir="$(realpath "$root/qwen3/Qwen3-32B")"
+              break
+            fi
+          done
+          if [[ -z "$model_dir" ]]; then
+            echo "Qwen3-32B weights are missing; configure HCU_CI_MODEL_ROOT on the release runner." >&2
+            exit 2
+          fi
+
+          artifact_root="/tmp/vllm-hcu-ci/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$artifact_root"
+          report_dir="$(mktemp -d "$artifact_root/image-qwen3-triton.XXXXXXXX")"
+          result=0
+          docker run --rm --init --network none --shm-size 16g \
+            --device /dev/kfd --device /dev/dri --group-add video \
+            -v /opt/hyhal:/opt/hyhal:ro \
+            -v "$GITHUB_WORKSPACE:/vllm-plugin-das:ro" \
+            -v "$model_dir:/model:ro" -v "$report_dir:/results" \
+            -e VLLM_HCU_QWEN3_32B_MODEL=/model \
+            -e "VLLM_HCU_QWEN3_TRITON_STRICT_LOGPROB=${STRICT_LOGPROB:-0}" \
+            -e HCU_CI_JOB_ROOT=/results -e HCU_CI_GPU_MEMORY_WAIT_TIMEOUT_S=600 \
+            -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 \
+            -e NO_PROXY=127.0.0.1,localhost -e no_proxy=127.0.0.1,localhost \
+            -e VLLM_HOST_IP=127.0.0.1 -e VLLM_WORKER_MULTIPROC_METHOD=spawn \
+            -w /results --entrypoint /bin/bash "$DIGEST_IMAGE" -lc '
+              set -euo pipefail
+              source /opt/dtk/env.sh
+              python3 -I /vllm-plugin-das/.github/scripts/hcu_ci/run_release_wheel_tests.py \
+                --repository /vllm-plugin-das --artifact-root /results --mode qwen3-triton
+            ' || result=$?
+
+          {
+            echo "### Qwen3-32B Triton first-token regression"
+            echo
+            if [[ -f "$report_dir/integration/qwen3-triton-first-token.json" ]]; then
+              echo '```json'
+              cat "$report_dir/integration/qwen3-triton-first-token.json"
+              echo '```'
+            else
+              echo "No precision report was produced. See the runner logs."
+            fi
+            echo "Runner logs retained in $report_dir"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
+
       - name: Clean workspace
         if: always()
         run: rm -rf "${GITHUB_WORKSPACE}"/* "${GITHUB_WORKSPACE}"/.[!.]* || true
