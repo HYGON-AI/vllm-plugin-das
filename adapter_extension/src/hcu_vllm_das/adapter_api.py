@@ -55,6 +55,8 @@ def optional_adapter_module(qualified_name):
     try:
         return importlib.import_module(qualified_name)
     except ModuleNotFoundError as error:
-        if error.name != qualified_name:
+        if error.name != qualified_name and not (
+            error.name and qualified_name.startswith(error.name + ".")
+        ):
             raise
         return None

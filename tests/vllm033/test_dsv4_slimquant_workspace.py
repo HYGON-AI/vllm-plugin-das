@@ -37,6 +37,7 @@ def test_profile_reserves_ht_even_if_only_ll_runs_before_lock(monkeypatch, topk)
                             w2_weight_scale=None, activation=None, expert_map=None,
                             global_num_experts=256, apply_router_weight_on_input=False)
     method = object.__new__(candidate.HcuDSV4SlimQuantMoEMethod)
+    method._pro_tp16 = False
     method.moe, method._backend, method._failed = moe, 'deepep_auto', False
     method._weights = SimpleNamespace(state='ready', bundle=SimpleNamespace(validate=lambda *args: None))
     method.moe_kernel = SimpleNamespace(apply=lambda **kwargs: allocate(masked, 384 * 8))
