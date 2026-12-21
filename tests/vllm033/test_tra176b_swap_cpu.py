@@ -62,6 +62,7 @@ class SimulatedJit:
 def delivery_source(candidate):
     prefix = candidate[:candidate.index("def _broadcast_pages(")]
     source = prefix.replace("from vllm.triton_utils import HAS_TRITON, tl, triton\n", "", 1)
+    source = source.replace("from .environment import custom_ops_enabled\n", "", 1)
     source += DELIVERY_BROADCAST
     assert hashlib.sha256(source.encode()).hexdigest() == BASE_SHA256
     return source
@@ -104,8 +105,8 @@ def check_swap(tmp_path, exercise):
         assert [(item["q"], item["line"]) for item in analysis["added"]] == [
             ("_copy_pages_u64_kernel", kernel_line)
         ]
-        assert [item["names"] for item in analysis["imports"] if item["changed"]] == [
-            ["HAS_TRITON", "tl", "triton"]
+        assert sorted(item["names"] for item in analysis["imports"] if item["changed"]) == [
+            ["HAS_TRITON", "tl", "triton"], ["custom_ops_enabled"]
         ]
 
         path = tmp_path / MODULE_PATH.name
@@ -140,6 +141,6 @@ def check_swap(tmp_path, exercise):
             assert undone["ok"] and changes.mark() == mark, undone
         assert module._broadcast_pages is original and original.__code__ is original_code
         assert not counters.counts
-        for symbol in ("_copy_pages_u64_kernel", "HAS_TRITON", "triton", "tl"):
+        for symbol in ("_copy_pages_u64_kernel", "HAS_TRITON", "triton", "tl", "custom_ops_enabled"):
             assert not hasattr(module, symbol), symbol
         return per_rank, undone["undone"]

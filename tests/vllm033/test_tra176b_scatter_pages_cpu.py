@@ -139,9 +139,10 @@ swap_helpers = runpy.run_path(str(Path(__file__).with_name("test_tra176b_swap_cp
 
 
 @pytest.fixture
-def accelerated():
+def accelerated(monkeypatch):
     from vllm import triton_utils
 
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     compiled = _FakeTritonCompiledKernel()
     if importlib.util.find_spec("triton") is None:
         def launch(grid, *args, **kwargs):
@@ -346,14 +347,21 @@ def test_triton_gather_and_scatter_parity_real_widths(width, ids_dtype, whole_pa
         ("ids_non_contiguous", 64, 128, 128, 1024, 512, False),
         ("mixed_tail", 64, 128, 100, 1024, 96, True),
         ("no_triton", 64, 128, 128, 1024, 512, True),
+        ("master_unset", 64, 128, 128, 1024, 512, True),
+        ("master_off", 64, 128, 128, 1024, 512, True),
     ],
 )
 @pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
 def test_alignment_stride_and_dtype_guards_fall_back_safely(
-    case_name, byte_offset, byte_stride, page_bytes, wire_offset, capacity, ids_dtype, contig_ids, accelerated
+    case_name, byte_offset, byte_stride, page_bytes, wire_offset, capacity, ids_dtype, contig_ids,
+    accelerated, monkeypatch,
 ):
     runtime = accelerated
     runtime.HAS_TRITON = case_name != "no_triton"
+    if case_name == "master_unset":
+        monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
+    elif case_name == "master_off":
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     num_blocks = 5
     total_bytes = wire_offset + capacity + 512
     owner_buf = torch.zeros(total_bytes, dtype=torch.uint8)
@@ -393,7 +401,10 @@ def test_alignment_stride_and_dtype_guards_fall_back_safely(
         dst.copy_(wire_queue.pop(0))
 
     real_select = torch.index_select
+    torch_calls = []
+
     def patched_select(inp, dim, idx, *, out=None):
+        torch_calls.append(dim)
         inp_r = inp._inner if isinstance(inp, _FakeCudaTensorProxy) else inp
         idx_r = idx._inner if isinstance(idx, _FakeCudaTensorProxy) else idx
         out_r = out._inner if isinstance(out, _FakeCudaTensorProxy) else out
@@ -420,6 +431,8 @@ def test_alignment_stride_and_dtype_guards_fall_back_safely(
     assert not wire_queue
     expected = [12] * 4 if case_name == "mixed_tail" else []
     assert triton_calls == expected, case_name
+    if case_name in ("master_unset", "master_off"):
+        assert torch_calls == [0]
     assert torch.all(peer_pages[1] == 55)
     assert torch.all(peer_pages[3] == 66)
     assert torch.all(peer_pages[[0, 2, 4]] == 9)
