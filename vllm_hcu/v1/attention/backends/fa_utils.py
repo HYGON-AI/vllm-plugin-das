@@ -575,6 +575,27 @@ def requires_e4m3_stride_aware_paged_attention(
     )
 
 
+def prepare_native_pa_pages(
+    key_cache: torch.Tensor, value_cache: torch.Tensor, block_table: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Return zero-copy PA views and matching IDs, or require 64-bit addressing.
+
+    Check the full physical span, including gaps between interleaved pages,
+    before remapping IDs or launching any part of a mixed batch.
+    """
+    key, key_ratio = _page_view(key_cache)
+    value, value_ratio = _page_view(value_cache)
+    if key_ratio != value_ratio:
+        raise ValueError("HCU PA requires K and V to have the same page stride")
+    if key_ratio is None or max(
+        key.numel() * key.element_size(), value.numel() * value.element_size(),
+    ) > torch.iinfo(torch.int32).max:
+        return None
+    if key_ratio != 1:
+        block_table = block_table * key_ratio
+    return key, value, block_table.contiguous()
+
+
 def run_paged_attention(
     vendor: Callable[..., Any], kwargs: dict[str, Any]
 ) -> Any:
@@ -613,14 +634,8 @@ def run_paged_attention(
     if not _uses_direct_paged_attention(kwargs):
         return vendor(**kwargs)
 
-    arguments = dict(kwargs)
-    key, key_ratio = _page_view(arguments["k"])
-    value, value_ratio = _page_view(arguments["v"])
-    if key_ratio != value_ratio:
-        raise ValueError("HCU PA requires K and V to have the same page stride")
-    if key_ratio is None or max(
-        key.numel() * key.element_size(), value.numel() * value.element_size(),
-    ) > torch.iinfo(torch.int32).max:
+    pages = prepare_native_pa_pages(kwargs["k"], kwargs["v"], kwargs["block_table"])
+    if pages is None:
         # Virtual pages double the addressable span for fused K/V storage.
         # Avoid the vendor's signed-32-bit indexing limit and never copy the
         # full cache. LSE consumers need the bounded B16 varlen composition;
@@ -628,12 +643,8 @@ def run_paged_attention(
         if kwargs.get("return_softmax_lse", False):
             return _run_gathered_paged_attention_with_lse(vendor, kwargs)
         return _run_stride_aware_paged_attention(kwargs)
-    arguments.update(k=key, v=value)
-
-    block_table = arguments["block_table"]
-    if key_ratio is not None and key_ratio != 1:
-        block_table = block_table * key_ratio
-    arguments["block_table"] = block_table.contiguous()
+    key, value, block_table = pages
+    arguments = dict(kwargs, k=key, v=value, block_table=block_table)
 
     for name in (
         "q",

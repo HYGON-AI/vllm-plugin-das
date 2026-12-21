@@ -19,12 +19,12 @@ def _copy_rows(X,Y,MAP,UNPACK: constexpr):
     ...
 
 
-def grouped(p, lead, lengths, width):
-    q,k,v=(p[n] for n in ("q","k","v"))
+def grouped(p, lead, lengths, width, pa_pages):
+    q = p["q"]
+    k, v, table = pa_pages
     out=p["out"]
     scale=p["softmax_scale"]
     max_k=p["max_seqlen_k"]
-    table=p["block_table"]
     scales=(p.get("q_descale"),p.get("k_descale"),p.get("v_descale"))
     extras=lengths[lead:]
     num_groups=sum(triton.cdiv(n,width) for n in extras)

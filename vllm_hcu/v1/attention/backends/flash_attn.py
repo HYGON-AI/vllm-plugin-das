@@ -143,6 +143,9 @@ if TYPE_CHECKING:
 # reordered batch).  Varlen mode only; other modes keep their native dispatch.
 _SPLIT_PD = os.environ.get("VLLM_HCU_DISABLE_QSA", "0") == "1"
 
+# Installed only when the optional gfx936 provider is enabled.
+_gfx936_prefill = None
+
 
 def _get_flash_attn_mode() -> str:
     # Lazy import avoids a platform/backend import cycle at module load time.
@@ -1151,6 +1154,20 @@ class FlashAttentionImpl(AttentionImpl):
                     v_descale=v_descale,
                     layer=layer,
                 )
+                return output
+
+            # Select on the original geometry. Split-PD rebases cu_seqlens_q
+            # and slices the page table, so neither child owns the full batch.
+            if (
+                _gfx936_prefill is not None and max_seqlen_q > 1
+                and _get_flash_attn_mode() == "varlen"
+                and _gfx936_prefill(
+                    self, layer, query, key_cache, value_cache, output, attn_metadata,
+                    _get_native_sliding_window(
+                        attn_metadata.sliding_window, self.sliding_window, attn_metadata.causal
+                    ),
+                )
+            ):
                 return output
 
             if _SPLIT_PD and _get_flash_attn_mode() == "varlen":

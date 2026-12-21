@@ -15,15 +15,14 @@ def _pack(K, V, LENGTH, TAB, CU, KBUF, VBUF, CK, CQ,
     ...
 
 
-def compact(p, lead, rows, capacity=None, max_k_prefix=None, fixed=False):
+def compact(p, lead, rows, capacity, max_k, fixed, pa_pages):
     q,k,v = (p[n] for n in ("q","k","v"))
     n = p["cu_seqlens_q"].numel()-1-lead
     out = p["out"]
-    max_k = p["max_seqlen_k"]
     scale = p["softmax_scale"]
-    if max_k_prefix is not None:
-        max_k = max_k_prefix
-    cap = triton.cdiv(capacity if capacity is not None else n*max_k,64)*64
+    if fixed and (n != 1 or capacity != max_k):
+        raise ValueError("Fixed dense launch requires one exact KV length")
+    cap = triton.cdiv(capacity, 64) * 64
     buf = torch.empty((2,cap,2,256),device=q.device,dtype=torch.bfloat16)
     kbuf,vbuf = buf.unbind(0)
     ck,cq = torch.empty((2,n+1),device=q.device,dtype=torch.int32).unbind(0)
@@ -33,13 +32,13 @@ def compact(p, lead, rows, capacity=None, max_k_prefix=None, fixed=False):
         k.stride(1),v.stride(1),k.stride(2),v.stride(2),p["block_table"].stride(0),
         rows,triton.next_power_of_2(n),num_warps=4)
     if lead:
-        native.paged_attention(out[:lead].unsqueeze(1),q[:lead].unsqueeze(1),k,v,
-                               scale,p["block_table"][:lead],p["seqused_k"][:lead],
+        # _pack uses the original strides. Only native PA needs virtual pages.
+        pa_key, pa_value, pa_table = pa_pages
+        native.paged_attention(out[:lead].unsqueeze(1),q[:lead].unsqueeze(1),pa_key,pa_value,
+                               scale,pa_table[:lead],p["seqused_k"][:lead],
                                None,"",p.get("q_descale"),p.get("k_descale"),
                                p.get("v_descale"),p["max_seqlen_k"],None,1,-1,-1,True)
     if fixed:
-        if n != 1 or capacity != max_k:
-            raise ValueError("Fixed dense launch requires one exact KV length")
         native.fwd(q[lead:].unsqueeze(0),kbuf[:max_k].unsqueeze(0),vbuf[:max_k].unsqueeze(0),
                    out[lead:].unsqueeze(0),None,0.,scale,True,-1,-1,0.,False,None,False,None,0.)
         return out

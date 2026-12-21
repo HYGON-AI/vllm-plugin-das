@@ -1,5 +1,4 @@
 """Process-scoped dispatch for the qualified gfx936 vLLM inference profile."""
-import contextvars
 import functools
 import hashlib
 import json
@@ -9,15 +8,15 @@ from pathlib import Path
 import torch
 
 from ..aot import BinaryUnavailable
+from ..model import eager
 from .contracts import text_class
 
-_active = contextvars.ContextVar("gfx936_attention_step", default=None)
 _audit_after = os.environ.get("VLLM_HCU_GFX936_AUDIT_AFTER")
 
 
 def install_hcu_metadata(module):
     build = module.FlashAttentionMetadataBuilder.build
-    forward = module.FlashAttentionImpl.forward
+    policy = load_policy()
 
     @functools.wraps(build)
     def with_geometry(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
@@ -43,22 +42,14 @@ def install_hcu_metadata(module):
         # decode. Only the fixed-length FA call requires an exact KV length.
         engine = getattr(self, "vllm_config", None)
         no_speculation = getattr(engine, "speculative_config", True) is None
-        meta._gfx936_attention_geometry = (lengths,lead,cell,bounds,meta.query_start_loc,no_speculation)
+        meta._gfx936_attention_geometry = (
+            lengths, lead, cell, bounds, no_speculation,
+            meta.query_start_loc, meta.seq_lens,
+        )
         return meta
 
-    @functools.wraps(forward)
-    def with_layer(self, layer, query, key, value, kv_cache, attn_metadata, *args, **kwargs):
-        step = getattr(attn_metadata, "_gfx936_attention_geometry", None)
-        if step is None or getattr(layer, "_k_scale_float", None) != 1. or getattr(layer, "_v_scale_float", None) != 1.:
-            return forward(self,layer,query,key,value,kv_cache,attn_metadata,*args,**kwargs)
-        token = _active.set(step)
-        try:
-            return forward(self,layer,query,key,value,kv_cache,attn_metadata,*args,**kwargs)
-        finally:
-            _active.reset(token)
-
     module.FlashAttentionMetadataBuilder.build = with_geometry
-    module.FlashAttentionImpl.forward = with_layer
+    module._gfx936_prefill = functools.partial(try_prefill, policy)
 
 
 @functools.lru_cache(maxsize=1)
@@ -70,12 +61,6 @@ def load_policy():
         if hashlib.file_digest(stream,"sha256").hexdigest() != policy["backend_sha256"]:
             raise RuntimeError("FlashAttention binary differs from microbench backend")
     return policy["cells"]
-
-
-@functools.lru_cache(maxsize=4)
-def is_gfx936(device):
-    arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
-    return arch.split(":")[0] == "gfx936"
 
 
 @functools.lru_cache(maxsize=2)
@@ -98,91 +83,94 @@ def record(cell,name,count):
         stream.write(f"{cell}\t{name}\t{count}\n")
 
 
-def common_flags(p):
-    window = p.get("window_size")
-    return ((window is None or tuple(window)==(-1,-1))
-            and not any(p.get(key) for key in ("dropout_p","softcap","num_splits",
-                                                "return_attn_probs","return_softmax_lse"))
-            and all(p.get(key) is None for key in ("alibi_slopes","q_v","s_aux","cp_tot_seqused_k",
-                                                   "scheduler_metadata"))
-            and p.get("cp_world_size",1)==1 and p.get("cp_rank",0)==0)
+def try_prefill(policy, impl, layer, query, key, value, output, meta, window):
+    """Run a qualified full batch before Split-PD, or leave it to the backend."""
+    from vllm_hcu.v1.attention.backends import fa_utils
 
+    geometry = getattr(meta, "_gfx936_attention_geometry", None)
+    if (geometry is None or torch.compiler.is_compiling() or not eager(query)
+            or fa_utils._flash_attn_layout() != "bhsd"
+            or impl.supports_quant_query_input or impl.scale != 0.0625
+            or impl.alibi_slopes is not None or impl.logits_soft_cap or impl.sinks is not None
+            or meta.scheduler_metadata is not None or meta.causal is not True
+            or meta.use_cascade or (window is not None and tuple(window) != (-1, -1))
+            or getattr(layer, "_k_scale_float", None) != 1.0
+            or getattr(layer, "_v_scale_float", None) != 1.0
+            or layer._k_scale.numel() != 1 or layer._v_scale.numel() != 1):
+        return False
 
-def select(p,policy):
-    q,k,v = (p[n] for n in ("q","k","v"))
-    cu = p["cu_seqlens_q"]
-    maxq = p["max_seqlen_q"]
-    if (not common_flags(p) or q.ndim != 3 or q.dtype!=torch.bfloat16 or
-            not q.is_cuda or not is_gfx936(q.device) or cu is None or cu.dtype!=torch.int32 or
-            not cu.is_contiguous() or cu.device!=q.device or k.device!=q.device or v.device!=q.device or
-            not all(t.stride(-1)==1 for t in (q,k,v))):
-        return None
-    step = _active.get()
-    if step is None or p.get("layout")!="bhsd" or q.shape[1:]!=(16,256):
-        return None
-    lengths,lead,cell,bounds,meta_cu,exact_bounds = step
-    b = len(lengths)
-    table, lens, out = p.get("block_table"),p.get("seqused_k"),p.get("out")
-    if (cu is not meta_cu or maxq!=max(lengths) or sum(lengths)!=q.size(0)
-            or not p["causal"] or p.get("q_descale") is not None or p.get("cu_seqlens_k") is not None
-            or p.get("softmax_scale")!=0.0625 or k.ndim!=4 or k.shape[1:]!=(2,64,256)
-            or k.dtype!=torch.float8_e5m2 or k.dtype!=v.dtype or k.shape!=v.shape
-            or k.stride()[1:]!=(16384,256,1) or v.stride()[1:]!=(16384,256,1)
-            or table is None or table.dtype!=torch.int32 or table.stride(1)!=1 or table.size(0)!=b
-            or lens is None or lens.dtype!=torch.int32 or lens.device!=q.device
-            or lens.numel()!=b or not lens.is_contiguous() or table.device!=q.device
-            or out is None or out.dtype!=q.dtype or out.device!=q.device or out.shape!=q.shape or not out.is_contiguous()
-            or not q.is_contiguous() or p["max_seqlen_k"]>40960
-            or any(p.get(n) is not None and p[n].numel()!=1 for n in ("k_descale","v_descale"))):
-        return None
-    if q.size(0)==maxq*b and maxq<=8:
-        # The deployed backend already dispatches this uniform MTP geometry to PA.
-        return None
-    config=policy.get(cell)
+    lengths, lead, cell, bounds, exact, cu, lens = geometry
+    # update_block_table may replace the full table for a different layer.
+    table = meta.block_table
+    count, batch = meta.num_actual_tokens, len(lengths)
+    max_q, max_k = meta.max_query_len, meta.max_seq_len
+    # A sliced or rebased batch cannot reuse the parent's CPU geometry.
+    if (cu is not meta.query_start_loc or lens is not meta.seq_lens
+            or max_q != max(lengths)
+            or count != sum(lengths) or max_k > 40960
+            or (count == max_q * batch and max_q <= 8)
+            or table is None or table.ndim != 2 or table.size(0) != batch
+            or table.size(1) * 64 < max_k
+            or lens is None or lens.numel() != batch or cu.numel() != batch + 1
+            or not cu.is_contiguous() or not lens.is_contiguous()
+            or any(t.dtype != torch.int32 or t.device != query.device for t in (cu, lens, table))):
+        return False
+
+    q, out = query[:count], output[:count]
+    if (q.shape != (count, 16, 256) or out.shape != q.shape or out.dtype != q.dtype
+            or out.device != q.device or not q.is_contiguous() or not out.is_contiguous()
+            or key.ndim != 4 or key.shape != value.shape or key.shape[1:] != (64, 2, 256)
+            or key.dtype != torch.float8_e5m2 or value.dtype != key.dtype
+            or key.device != q.device or value.device != q.device):
+        return False
+    k, v = key.transpose(1, 2), value.transpose(1, 2)
+    if k.stride()[1:] != (16384, 256, 1) or v.stride()[1:] != (16384, 256, 1):
+        return False
+
+    config = policy.get(cell)
     if config is None:
-        return None
-    name=config["name"]
-    if name.startswith("compact_"):
-        from .compact_prefill import compact
-        cap=sum(bounds) if bounds is not None else (b-lead)*p["max_seqlen_k"]
-        maxk=max(bounds) if bounds else p["max_seqlen_k"]
-        fixed=config.get("fixed",False)
-        if not 0<cap<=262144 or (fixed and (not exact_bounds or bounds is None or len(bounds)!=1)):
-            return None
-        return cell,name,lambda:compact(p,lead,config["rows"],cap,maxk,fixed)
-    if name.startswith("grouped_"):
-        from .grouped_rows import grouped
-        return cell,name,lambda:grouped(p,lead,lengths,config["width"])
-    return None
+        record(cell, "installed", count)
+        return False
+    name = config["name"]
+    use_grouped = name.startswith("grouped_")
+    if not use_grouped:
+        if not name.startswith("compact_"):
+            return False
+        capacity = sum(bounds) if bounds is not None else (batch - lead) * max_k
+        max_suffix = max(bounds) if bounds else max_k
+        fixed = config.get("fixed", False)
+        if (not 0 < capacity <= 262144
+                or (fixed and (not exact or not bounds or len(bounds) != 1))):
+            return False
 
+    # Packing reads logical IDs with the original cache strides. Native PA
+    # needs dense virtual pages and remapped IDs, including the decode prefix.
+    params = dict(
+        q=q, k=k, v=v, out=out, cu_seqlens_q=cu, seqused_k=lens,
+        block_table=table if table.stride(1) == 1 else table.contiguous(),
+        max_seqlen_q=max_q, max_seqlen_k=max_k, causal=True,
+        layout="bhsd", softmax_scale=impl.scale,
+        k_descale=layer._k_scale.reshape(1), v_descale=layer._v_scale.reshape(1),
+    )
+    pages = None
+    if lead or use_grouped:
+        pages = fa_utils.prepare_native_pa_pages(k, v, params["block_table"])
+        if pages is None:
+            # Decide before _pack, prefix PA or any other write to the output.
+            fa_utils._run_stride_aware_paged_attention(params)
+            record(cell, "stride_aware", count)
+            return True
+    try:
+        if use_grouped:
+            from .grouped_rows import grouped
 
-def wrap(original):
-    import inspect
-    signature=inspect.signature(original)
-    policy=load_policy()
+            grouped(params, lead, lengths, config["width"], pages)
+        else:
+            from .compact_prefill import compact
 
-    @functools.wraps(original)
-    def dispatched(*args,**kwargs):
-        if (kwargs.get("max_seqlen_q",0)<=1 or torch.is_grad_enabled()
-                or torch.cuda.is_current_stream_capturing()):
-            return original(*args,**kwargs)
-        call=signature.bind(*args,**kwargs)
-        call.apply_defaults()
-        choice=select(call.arguments,policy)
-        q = call.arguments["q"]
-        if choice is not None:
-            cell, name, launch = choice
-            try:
-                result = launch()
-            except BinaryUnavailable:
-                pass
-            else:
-                record(cell, name, q.size(0))
-                return result
-        if q.ndim == 3 and tuple(q.shape[1:]) in ((16, 72), (16, 256)):
-            step = _active.get()
-            cell = step[2] if step is not None and q.size(-1) == 256 else f"d{q.size(-1)}"
-            record(cell, "installed", q.size(0))
-        return original(*args, **kwargs)
-
-    return dispatched
+            compact(params, lead, config["rows"], capacity, max_suffix, fixed, pages)
+    except BinaryUnavailable:
+        record(cell, "installed", count)
+        return False
+    record(cell, name, count)
+    return True
