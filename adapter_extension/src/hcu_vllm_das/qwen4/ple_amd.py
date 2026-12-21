@@ -215,7 +215,7 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
             reduce_results=not self.use_reduce_scatter,
         )
         logger.info(
-            "Initialized AMD PLE embedding %s: "
+            "Initialized PLE embedding %s: "
             "quantization_config=%s, quantization_method=%s, "
             "weight_dtype=%s, weight_device=%s, pinned=%s",
             embedding_prefix,
