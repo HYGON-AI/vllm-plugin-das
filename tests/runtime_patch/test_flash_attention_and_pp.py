@@ -3334,3 +3334,108 @@ def _check_mixed_pd_forward(monkeypatch, fa, builder, starts, case, expected):
         torch.testing.assert_close(kw["block_table"], common.block_table_tensor[lo:hi])
         torch.testing.assert_close(kw["seqused_k"], common.seq_lens[lo:hi])
         assert kw["k_descale"].shape == kw["v_descale"].shape == (hi - lo, 1)
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e5m2])
+@pytest.mark.parametrize("qlens", [(1, 1), (1, 72)])
+def test_qwen3_fa_bi_preserves_public_pages(monkeypatch, cache_dtype, qlens):
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    monkeypatch.setattr(fa, "_public_fa_bi_enabled", lambda: True)
+    # vLLM passes logical BSHD views of interleaved BHSD pages.
+    physical = torch.zeros((4, 2, 4, 64, 128), dtype=cache_dtype)
+    key, value = physical.transpose(2, 3).unbind(1)
+    q = torch.empty(sum(qlens), 32, 128, dtype=torch.bfloat16)
+    out = torch.empty_like(q)
+    table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    scale = torch.tensor([0.5])
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        assert layout == "bhsd"
+        assert k.shape == v.shape == (4, 4, 64, 128)
+        assert k.data_ptr() == key.data_ptr() and v.data_ptr() == value.data_ptr()
+        assert kwargs["block_table"] is table
+        assert kwargs["k_descale"].item() == kwargs["v_descale"].item() == 0.5
+        return kwargs["out"].fill_(7)
+
+    wrapped = fa._with_kv_cache_layout(vendor, "flash_attn_varlen_func")
+    result = wrapped(
+        q,
+        key,
+        value,
+        out=out,
+        causal=True,
+        block_table=table,
+        max_seqlen_q=max(qlens),
+        max_seqlen_k=128,
+        cu_seqlens_q=torch.tensor([0, 1, sum(qlens)], dtype=torch.int32),
+        seqused_k=torch.tensor([128, 72], dtype=torch.int32),
+        k_descale=scale.expand(2, 4),
+        v_descale=scale.expand(2, 4),
+    )
+    assert result is out and torch.all(out == 7)
+
+
+@pytest.mark.parametrize(
+    "enabled, layout, heads, lse",
+    [
+        (False, "HND", 32, False),
+        (True, "NHD", 32, False),
+        (True, "HND", 16, False),
+        (True, "HND", 32, True),
+    ],
+)
+def test_qwen3_fa_bi_keeps_strided_fallback(monkeypatch, enabled, layout, heads, lse):
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout=layout)
+    monkeypatch.setattr(fa, "_public_fa_bi_enabled", lambda: enabled)
+    monkeypatch.setattr(fa, "_strided_b16_paged_fwd", lambda params: "strided")
+    physical = torch.empty(4, 2, 4, 64, 128, dtype=torch.bfloat16)
+    key, value = physical.transpose(2, 3).unbind(1)
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        pytest.fail("unexpected public FA routing")
+
+    wrapped = fa._with_kv_cache_layout(vendor, "flash_attn_varlen_func")
+    result = wrapped(
+        q=torch.empty(2, heads, 128, dtype=torch.bfloat16),
+        k=key,
+        v=value,
+        causal=True,
+        return_softmax_lse=lse,
+        max_seqlen_q=1,
+        max_seqlen_k=128,
+        cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
+        seqused_k=torch.tensor([128, 72], dtype=torch.int32),
+        block_table=torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
+    )
+    assert result == "strided"
+
+
+@pytest.mark.parametrize(
+    "vllm_bi, fa_bi, arch, expected",
+    [
+        (False, True, "gfx936", False),
+        (True, False, "gfx936", False),
+        (True, None, "gfx936", False),
+        (True, True, "gfx938", False),
+        (True, True, "gfx936", True),
+    ],
+)
+def test_qwen3_fa_bi_switches(monkeypatch, vllm_bi, fa_bi, arch, expected):
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    interface = SimpleNamespace()
+    if fa_bi is not None:
+        interface.FA_BATCH_INVARIANCE_ENABLE = fa_bi
+    monkeypatch.setattr(
+        sys.modules["flash_attn"], "flash_attn_interface", interface, raising=False
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm",
+        SimpleNamespace(envs=SimpleNamespace(VLLM_BATCH_INVARIANT=vllm_bi)),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_hcu.platforms.hcu",
+        SimpleNamespace(_get_gcn_arch_name=lambda: arch),
+    )
+    assert fa._public_fa_bi_enabled() is expected

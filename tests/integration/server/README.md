@@ -134,7 +134,18 @@ python3 -I .github/scripts/hcu_ci/run_release_wheel_tests.py \
   If a request or cache check fails, the per-dtype JSON report records the
   failing round, case and check. See the pytest log for the full exception.
 
-The original replay used flash-attn 2.8.4+dtk2610.torch2110.2612211255.g6bcb82.
-On the historical image the BF16 service passed only after the framework
-routed strided KV through the public FA interface. The release check applies
-no runtime patches. A passing operator sweep alone cannot validate that route.
+## Runtime requirements for BI on gfx936
+
+The reference wheel is flash-attn 2.8.4+dtk2610.torch2110.2612211255.g6bcb82.
+Start a new process after setting both BI flags. The FA module reads its
+switch at import time. In the standard varlen backend, 64-token HND pages
+with 32 BF16 query heads, 4 KV heads and D128 use the public FA entry point
+for supported causal BF16 and E5M2 calls. This keeps the original KV pages
+and scale handling for the vendor BI path. Other geometries and calls
+requesting LSE keep their existing dispatch.
+
+With vLLM BI enabled, the worker also adjusts Core's fallback BF16 persistent
+GEMM tile (128 x 128 x 64) from three stages to two on gfx936. The three-stage
+kernel requested 96 KiB of shared memory, exceeding the 64 KiB limit.
+Core's tuned entries take priority. No Core file edit or command-line
+`num_stages` override is needed. Keep the tested `VLLM_USE_NN=0` setting.

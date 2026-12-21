@@ -35,6 +35,50 @@ def _flash_attn_layout() -> str:
     raise ValueError(f"Unknown cache layout format {cache_layout}.")
 
 
+def _public_fa_bi_enabled() -> bool:
+    # FA latches this switch at import time. Older wheels lack the switch.
+    from vllm import envs
+
+    if not envs.VLLM_BATCH_INVARIANT:
+        return False
+    from flash_attn import flash_attn_interface
+
+    from vllm_hcu.platforms.hcu import _get_gcn_arch_name
+
+    return (
+        getattr(flash_attn_interface, "FA_BATCH_INVARIANCE_ENABLE", False)
+        and _get_gcn_arch_name() == "gfx936"
+    )
+
+
+def _supports_public_fa_bi(parameters: dict[str, Any]) -> bool:
+    """Validated Qwen3-32B TP2 geometry before logical BSHD -> physical BHSD."""
+    q, k, v = (parameters.get(name) for name in ("q", "k", "v"))
+    out = parameters.get("out")
+    return (
+        isinstance(q, torch.Tensor)
+        and q.shape[1:] == (32, 128)
+        and q.dtype == torch.bfloat16
+        and isinstance(v, torch.Tensor)
+        and v.shape == k.shape
+        and v.dtype == k.dtype
+        and parameters.get("causal", False)
+        and parameters.get("block_table") is not None
+        and parameters.get("seqused_k") is not None
+        and parameters.get("cu_seqlens_q") is not None
+        and parameters.get("cp_world_size", 1) == 1
+        and parameters.get("q_v") is None
+        and parameters.get("s_aux") is None
+        and parameters.get("alibi_slopes") is None
+        and not parameters.get("softcap")
+        and not parameters.get("dropout_p")
+        and not parameters.get("return_attn_probs")
+        and not parameters.get("return_softmax_lse")
+        and (out is None or out.is_contiguous())
+        and _flash_attn_layout() == "bhsd"
+    )
+
+
 def _strided_b16_paged_fwd(parameters: dict[str, Any]):
     """Use the stride-aware D128 prefix kernel without copying the KV cache."""
     q, k, v = (parameters[name] for name in ("q", "k", "v"))
@@ -170,6 +214,15 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
         is inspect.Parameter.POSITIONAL_OR_KEYWORD
     }
 
+    def bind_parameters(args, kwargs):
+        bound = signature.bind_partial(*args, **kwargs)
+        bound.apply_defaults()
+        parameters = dict(bound.arguments)
+        for parameter in signature.parameters.values():
+            if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+                parameters.update(parameters.pop(parameter.name, {}))
+        return parameters
+
     @functools.wraps(function)
     def wrapped(*args: Any, **kwargs: Any):
         # Core expands layer-global scales to [batch, kv_heads]. The vendor
@@ -197,24 +250,35 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
                     else:
                         kwargs[parameter] = scalar
             args = tuple(positional)
+        # In BI mode FA gathers the original interleaved pages itself. Both
+        # the raw BF16 extension and direct-PA scale/page rewrites bypass or
+        # change that contract. Keep the common layout conversion below.
+        public_bi = False
+        parameters = None
+        if (
+            name == "flash_attn_varlen_func"
+            and isinstance(key_cache, torch.Tensor)
+            and key_cache.shape[1:] == (64, 4, 128)
+            and key_cache.dtype in (torch.bfloat16, torch.float8_e5m2)
+            and _public_fa_bi_enabled()
+        ):
+            parameters = bind_parameters(args, kwargs)
+            public_bi = _supports_public_fa_bi(parameters)
         # vLLM's [block, K/V, token, head, channel] allocation interleaves
         # K/V pages. Its unbound caches are strided even in native NHD/HND
         # order. The gfx938 direct PA ABI rejects those views. The B16 D128
         # prefix kernel accepts their strides, so retain the original logical
         # bshd views instead of materializing the entire cache each decode.
         if (
-            isinstance(key_cache, torch.Tensor)
+            not public_bi
+            and isinstance(key_cache, torch.Tensor)
             and key_cache.ndim == 4
             and key_cache.shape[1] == 64
             and key_cache.shape[-1] in (128, 256)
             and key_cache.dtype in (torch.bfloat16, torch.float16)
         ):
-            bound = signature.bind_partial(*args, **kwargs)
-            bound.apply_defaults()
-            parameters = dict(bound.arguments)
-            for parameter in signature.parameters.values():
-                if parameter.kind is inspect.Parameter.VAR_KEYWORD:
-                    parameters.update(parameters.pop(parameter.name, {}))
+            if parameters is None:
+                parameters = bind_parameters(args, kwargs)
             q, v = parameters.get("q"), parameters.get("v")
             cu = parameters.get("cu_seqlens_q")
             max_q = parameters.get("max_seqlen_q", 0)
@@ -307,6 +371,8 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
             kwargs.pop("layout", None)
         else:
             kwargs["layout"] = layout
+        if public_bi:
+            return function(*args, **kwargs)
         # The HCU paged-attention ABI requires every PA tensor to be
         # contiguous. Keep the layout normalization above zero-copy, then
         # adapt the interleaved K/V pages and the small metadata tensors before
