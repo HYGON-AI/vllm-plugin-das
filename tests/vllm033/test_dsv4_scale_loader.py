@@ -191,6 +191,35 @@ def _ct_config(strategy="channel", bits=8, kind="int"):
     return CompressedTensorsConfig({"Linear": {"weights": weights}}, [], "int-quantized")
 
 
+@pytest.mark.parametrize("missing", [
+    "hcu_adapter.features.dsv4",
+    "hcu_adapter.features.dsv4.vllm_channel_int8",
+])
+def test_missing_int8_bridge_keeps_core_path(monkeypatch, missing):
+    from hcu_vllm_das import adapter_api
+
+    def unavailable(name):
+        assert name == "hcu_adapter.features.dsv4.vllm_channel_int8"
+        raise ModuleNotFoundError(name=missing)
+
+    quant = _ct_config()
+    monkeypatch.setattr(adapter_api.importlib, "import_module", unavailable)
+    assert not candidate._uses_channel_int8_scales(quant)
+
+
+def test_int8_bridge_dependency_error_propagates(monkeypatch):
+    from hcu_vllm_das import adapter_api
+
+    def broken_bridge(name):
+        raise ModuleNotFoundError(name="hcu_adapter.features.dsv4.kernels")
+
+    quant = _ct_config()
+    monkeypatch.setattr(adapter_api.importlib, "import_module", broken_bridge)
+    with pytest.raises(ModuleNotFoundError) as exc:
+        candidate._uses_channel_int8_scales(quant)
+    assert exc.value.name == "hcu_adapter.features.dsv4.kernels"
+
+
 def test_channel_int8_admission():
     assert candidate._uses_channel_int8_scales(_ct_config())
     for other in (None, _ct_config("tensor"), _ct_config(bits=4), _ct_config(kind="float"),
