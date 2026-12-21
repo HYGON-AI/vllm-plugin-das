@@ -3667,8 +3667,12 @@ def test_ple_worker_whole_padding(linear_ipc, monkeypatch, tmp_path, kind, rank)
         entries.append(("ngram_embedding.weight_scale", torch.full((72, 1), 0.25)))
     for name, value in entries:
         worker.start_weight_update()
+        # The Worker must drain the rest of the broadcast before rejecting
+        # local-sized tensors sent in place of global checkpoint rows.
+        remaining = [entry for entry in entries if entry[0] != name]
+        send([(name, value[:36]), *remaining])
         with pytest.raises(ValueError, match="Shape mismatch"):
-            send([(name, value[:36])])  # Local size is not a valid global shape.
+            worker.finish_weight_update()
         assert not worker._weight_update_active
         assert torch.all(table.weight[:36] == (7 if rank == 0 else 11))
         assert torch.all(table.weight[36:] == -17)

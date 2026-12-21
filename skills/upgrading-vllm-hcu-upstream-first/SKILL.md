@@ -5,6 +5,34 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+MiMo-V2-Flash Channel INT8 on BW1000: trace `TRITON_ATTN_DIFFKV` via the
+Core registry even when the outer command names `FLASH_ATTN`. Do not change
+the global platform FP8 default. For E5M2 both the packed writer and reader
+must view the same bytes as E5M2, keep Q unquantized and propagate the Core
+V width. Verify separate K/V scales, prefix reuse, MTP3 and Graph replay;
+check `tests/vllm033/test_bw1000_diffkv.py` before the full service run.
+Earlier isolated Core edits do not qualify the Plugin implementation.
+With the Plugin on the 1216 image, TP8/EP8 and MTP3 returned 42 and scored
+96/100 on HumanEval 0–99 (no request errors or truncation), matching the
+same-image isolated Core run in score, not in failed IDs. The older 1215
+run scored 98/100. Record AITER unsupported-layout fallbacks separately.
+
+Qwen3.8-Flash-Next Channel INT8 on BW1000: check *every* split PLE shard for
+the same static symmetric channel INT8 scheme and `int-quantized` format before
+selecting per-row scales. Preserve FP8 and explicit dtype paths. Run
+`tests/vllm033/test_bw1000_ple.py` and inspect actual checkpoint scales.
+
+For its TP4 MTP3 path, verify gathered `fc_hidden` on the default compressed
+tensors Triton kernel. Project a matrix of token × HC rows and restore the
+branch axis; never truncate or broadcast a dropped branch. Run
+`tests/vllm033/test_bw1000_mtp.py`, then verify compiled service and generation.
+Do not enable the separate TP2 IPC quantizer. The legacy fine-grained prefix
+flag maps to `--enable-mamba-shared-prefix-checkpoint` on 0.33; record both
+argv forms, keeping the 64-token match unit and prefix caching enabled.
+With both PLE and MTP changes, BW1000 TP4 served real chat and scored
+99/100 on HumanEval 0–99 (1215 reference: 100/100). Task 32 failed with
+a normal stop. No requests failed and no outputs hit the token limit.
+
 For DeepSeek-R1-W4A8-V2_6 on nmz gfx938 or 811 BW1000 gfx936, read
 [the combined qualification and checkpoint-scale MOE_C bridge](references/r1-w4a8-gfx936-ep8.md).
 Keep the nmz E4M3/expert-TP and 811 E5M2/EP8 commands and evidence separate.
