@@ -1,14 +1,27 @@
-# HY4 Flash W4A8 · 811 项目代码备份
+# HY4 Flash W4A8 · unified P/D deployment
 
-此分支保存截至 2026-12-18 的 P、D 和 PD 代理代码历史。P 和 D 在各自的实际部署中验证。分支工作区保留 P 端的 `7af89bac` 版本。D 端及代理通过保留历史的合并提交纳入同一备份分支，没有将两个部署分支的文件直接混成一份运行代码。
+The `proj_033_hy4_flash_w4a8` branch now contains both P and D implementations in one source tree. Install `adapter_extension` from the same revision on all roles; select the role with its launch configuration. Separate plugin branches or P/D checkouts are no longer required.
 
-| 用途 | 提交 | 验证范围 | 查看方法 |
-|---|---|---|---|
-| P 端 PCP8＋EP8＋MegaMoE，以及截至 12 月 16 日的 iHC、FlashMLA 和 IndexPool 优化 | `7af89bacb4f5c64bb3ced9991ba8702a16c804aa` | 12、18 号节点实际 P 服务。通过原生 PD 功能检查和 HumanEval32。性能测试以项目原始记录为准 | 当前分支工作区 |
-| D 端 TP2＋DP2、无 EP、Graph＋固定 DFly5，以及窗口注意力、路由优化 | `5a7cafef9d7d8bae229d23d429e3a2dd0464e144` | 13 号节点实际 D 服务。与上述 P 端联测，通过原生 PD 功能检查和 HumanEval32 | `git show 5a7cafef:<文件路径>` 或从该提交建立独立工作区 |
-| Mooncake PD 代理异常处理与 P 连接策略实验 | `5f21a793` | 独立代理通过 CPU 测试及 44 条原生 PD 请求，HumanEval32 为 32/32。性能和稳定性结论以逐档原始结果为准 | `git show 5f21a793:experiments/hy4_pd_proxy/README.md` |
-| P 端 IndexPool 网格顺序候选 | `78ce6b8c` | 在空闲单卡完成逐位一致性与两轮六种形状微测。尚未完成整模型精度与正式吞吐对照，暂不作为已验证服务版本 | `git show 78ce6b8c:adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/pcp_grouped_mqa.py` |
+The integrated adapter tree was qualified at `fc84eabb0033dc2280fed0b8a581b5c429563cd5` on 2026-12-21. Subsequent packaging adds this note and the exact proxy files used for qualification without changing that adapter tree.
 
-两个保留历史的合并提交使用 Git 的 `ours` 策略。它们使 D、代理和单算子候选的提交对象随这个分支一起推送，同时维持当前工作区为已经部署过的 P 端源码。还原 D 端或代理时，从相应提交检出，按对应的 P/D 角色部署。不能直接将当前工作区当作 D 端源码。
+| Role | Qualified configuration |
+|---|---|
+| P × 2 | Each uses eight BW1000/gfx936 cards, TP1/PCP8/EP8, DP1/PP1, MegaMoE high-throughput, PIECEWISE Graph, 16 GiB KV per card |
+| D × 1 | Four cards, TP2/DP2, no EP, expert TP4, AITER, FULL_AND_PIECEWISE Graph, fixed DFly5, 24 GiB KV per card |
 
-仓库仅备份已提交的框架插件代码、单元测试和代理实验代码。模型权重、算子 wheel、节点镜像、启动配置、客户请求数据和本地性能原始记录不在此分支。完整性能数字与适用范围仍以项目实测报告为准。
+Both producers and the decoder loaded the same manifest of 346 adapter files. The integration preserves the P kernels from `7af89bac` and incorporates the D TP/DP Graph, routing and window optimizations from `5a7cafef`. Unlike the earlier history-only `ours` merges, this is a combined runtime tree.
+
+Validation completed for this integrated tree:
+
+- CPU regressions: 450 passed, 10 device tests skipped, and 175 subtests passed. Skipped cases are not counted as device passes.
+- Native PD: 12 known-answer requests plus 32 HumanEval requests; all 44 transfers verified.
+- HumanEval32: 32/32, zero request or scoring errors, no output-token-limit hits.
+- Actual worker inspection: both eight-rank PCP/EP producers, decoder TP/DP Graph and DFly, source hashes, captured window sizes and routing slots checked.
+
+Full-length performance revalidation is running for 61440/6144 and 256000/1280, actual APC 85%, C=1/2/4/8/16/32, with separate full-output warmup and 2C measured requests. The functional and accuracy checks above do not establish a throughput gain, production tail-latency capacity or customer SLA acceptance. Historical curves from the earlier separate source revisions remain historical results until replaced by this run.
+
+The exact qualified proxy is included at `experiments/hy4_pd_proxy/phase4_proxy_fresh_20261218_v1/mooncake_connector_proxy.py`, SHA256 `eb5ece79778d7d57a97bd78cef1dcabec290efb775cb418d682db3e36a3c23b3`. Run `experiments/hy4_pd_proxy/serve_pd_fresh_20261218.py` for the qualified health/model-discovery wrapper. It uses paired stream cleanup and fresh producer connections; it does not retry failed generations. The original patches and CPU tests are retained alongside it.
+
+This unifies the plugin revision, not every external dependency. Use the matching Python 3.12 / Torch 2.13.0 / DTK26.10 / Core0.33 image and driver, DeepGEMM MegaMoE, DeepEP and AITER versions. P still requires the role-specific Core PCP backport in `experiments/hy4_flash_pcp_20261209/core033_pcp_global_write.patch`; D keeps the qualified original Core. No alternate plugin branch is needed for either role.
+
+Weights, binary wheels, images, client data and private raw performance records are not included. The public cookbook contains the role commands and environment requirements. Local validation evidence is under `hy4_maas_opt_20261207/unified_pd_validation_20261221_v1` and the corresponding `_he32` directory.
