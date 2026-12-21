@@ -20,6 +20,10 @@ def prepare() -> None:
         raise RuntimeError("official cp_gather_cache ABI is unavailable")
 
 
+def within_capacity(batch: int, max_k: int) -> bool:
+    return 0 < batch * max_k <= _MAX_CAPACITY
+
+
 def can_run(kwargs: dict[str, Any], layout: str) -> bool:
     q, k, v = (kwargs.get(name) for name in ("q", "k", "v"))
     cuq = kwargs.get("cu_seqlens_q")
@@ -29,7 +33,7 @@ def can_run(kwargs: dict[str, Any], layout: str) -> bool:
         and type(max_q) is int and max_q > 1
         and type(max_k) is int and max_k > 0
         and isinstance(cuq, torch.Tensor) and cuq.ndim == 1
-        and 0 < (cuq.shape[0] - 1) * max_k <= _MAX_CAPACITY
+        and within_capacity(cuq.shape[0] - 1, max_k)
         and isinstance(q, torch.Tensor) and q.ndim == 3
         and isinstance(kwargs.get("out"), torch.Tensor)
         and q.dtype in (torch.float16, torch.bfloat16)

@@ -74,7 +74,10 @@ def test_factor_ownership_and_disabled_values(monkeypatch):
         register_prefill_compile_factor(envs)
 
 
-def test_actual_aot_factors_distinguish_prefill_policy():
+@pytest.mark.parametrize("switch", [
+    "VLLM_HCU_FLASH_PREFILL_GATHER", "VLLM_HCU_FLASH_ATTN_SPLIT_PD",
+])
+def test_actual_aot_factors_distinguish_prefill_policy(switch):
     target=Path(os.environ['VLLM_TARGET_ROOT']).resolve()
     code=f'''
 import os,sys
@@ -91,7 +94,7 @@ register_prefill_compile_factor(envs)
 config=SimpleNamespace(compute_hash=lambda:'same-model')
 observed={{}}
 for raw in ('0','false','1','yes'):
-    os.environ['VLLM_HCU_FLASH_PREFILL_GATHER']=raw
+    os.environ[{switch!r}]=raw
     observed[raw]=aot_compile_hash_factors(config)
 assert observed['0']==observed['false']
 assert observed['1']==observed['yes']
