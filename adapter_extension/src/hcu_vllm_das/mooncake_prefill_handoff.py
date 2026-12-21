@@ -92,20 +92,24 @@ class PrefillHandoffReceiver:
         if step <= self._retired or step in self._submitted:
             return
         self._submitted.add(step)
-        task = asyncio.create_task(self._publish_after_write(
-            handoff, self._fence(step), self._current_registration()))
+        # The first arrival owns the step. In particular, a fallback queued
+        # after wake must retain the original fence's registration even if
+        # another sleep happens before the task runs.
+        fence = self._fence(step)
+        registration = fence.result()[1] if fence.done() else self._current_registration()
+        task = asyncio.create_task(self._publish_after_write(handoff, fence, registration))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
     async def _publish_after_write(self, handoff, fence, registration):
-        # Either the IPC message or the local GPU fence may arrive first.
-        # Never pair a pre-sleep message with a post-wake fence, or vice versa.
         event, written_under = await fence
-        if written_under is not registration:
-            return
+        # An already queued pre-sleep fence callback can run after the IPC
+        # message. Never promote that fence to the current registration.
+        if registration is self._current_registration():
+            registration = written_under
+        # Even discarded pages must not be recycled while GPU stores are
+        # pending. Let the owner retire the allocation once the fence signals.
         while not event.query():
-            if not registration.open:
-                return
             await asyncio.sleep(0.001)
         await self._publish(handoff, registration)
 

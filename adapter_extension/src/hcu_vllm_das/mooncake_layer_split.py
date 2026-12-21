@@ -804,6 +804,14 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         # Fast handoffs bypass the FIFO. Pin the original registration only
         # while updating Core, never while waiting for the allocation.
         if registration is not self._registration or not registration.acquire():
+            # The GPU fence has completed, but publishing the old page table
+            # is unsafe. Retire only the allocation from that registration.
+            for req_id, (tid, _) in handoff.tables.items():
+                send = self.reqs_need_send.get(tid)
+                if (send is not None and send.p_req_id == req_id and not send.ready.is_set()
+                        and getattr(send, 'hcu_registration', None) is registration):
+                    send.hcu_handoff_discarded = True
+                    self._request_release(send)
             return
         try:
             metadata = core.MooncakeConnectorMetadata()
@@ -824,7 +832,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         # awaiting publication has reported its result to D.
         send = self.reqs_need_send.get(transfer_id)
         if (send is not None and getattr(send, 'hcu_release_requested', False)
-                and send.ready.is_set() and not send.sending
+                and (send.ready.is_set() or getattr(send, 'hcu_handoff_discarded', False))
+                and not send.sending
                 and not getattr(send, 'hcu_pull_pending', False)):
             del self.reqs_need_send[transfer_id]
             self.finished_sending_reqs.add(send.p_req_id)
@@ -868,11 +877,17 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 else:
                     del self.reqs_need_send[transfer_id]
         for transfer_id, blocks in metadata.reqs_to_send.values():
+            # Tag empty allocations too. A late handoff must not release a
+            # replacement that reused the same request and transfer IDs.
+            send = self.reqs_need_send.get(transfer_id)
+            if send is None:  # Cancelled in the same batch.
+                continue
+            if blocks or not hasattr(send, 'hcu_registration'):
+                send.hcu_registration = registration
             if timer := self._early_seeded_releases.pop(transfer_id, None):
                 timer.cancel()
-                self.reqs_need_send[transfer_id].hcu_release_requested = True
+                send.hcu_release_requested = True
             if blocks:
-                self.reqs_need_send[transfer_id].hcu_registration = registration
                 self._finish_requested_release(transfer_id)
 
     def _request_release(self, send):
