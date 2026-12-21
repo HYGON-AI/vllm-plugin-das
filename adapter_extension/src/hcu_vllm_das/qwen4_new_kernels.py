@@ -312,11 +312,14 @@ def _load_gdn_conv_ssm_mtp_nt():
         replay_fn.argtypes = [*launch_fn.argtypes, ctypes.c_void_p, ctypes.c_void_p]
         replay_fn.restype = ctypes.c_int
 
-    # torch.library retains the first closure for a name. Keep ABI bindings
-    # separate so loading a v1 library cannot poison a later replay wrapper.
+    # torch.library keeps the first closure for each name. Distinguish v2
+    # libraries by canonical path, stable across workers and AOT cache hits.
     op_name = "fused_gdn_conv_ssm_mtp_decode"
     if replay_fn is not None:
-        op_name += "_v2"
+        from hashlib import sha256
+
+        library_key = sha256(os.fsencode(lib_path.resolve())).hexdigest()
+        op_name += f"_v2_{library_key}"
     if not hasattr(torch.ops.hcu_gdn_nt, op_name):
         @torch.library.custom_op(
             f"hcu_gdn_nt::{op_name}",
@@ -431,6 +434,11 @@ def _load_gdn_conv_ssm_mtp_nt():
         ) -> None:
             return None
 
+        # Keep the commit owner with the registered launch, including when
+        # another CDLL wrapper is later created for the same path.
+        if replay_fn is not None:
+            getattr(torch.ops.hcu_gdn_nt, op_name)._hcu_replay_lib = lib
+
     op = getattr(torch.ops.hcu_gdn_nt, op_name)
 
     def fused_gdn_conv_ssm_mtp_nt_decode(
@@ -473,7 +481,10 @@ def _load_gdn_conv_ssm_mtp_nt():
 
     logger.info("Qwen4 enabled pure-HIP NT float4 gdn_conv_ssm_mtp_decode (%s)", lib_path)
     fused_gdn_conv_ssm_mtp_nt_decode._hcu_nt = True
-    fused_gdn_conv_ssm_mtp_nt_decode._replay_lib = lib if replay_fn else None
+    fused_gdn_conv_ssm_mtp_nt_decode._replay_lib = (
+        op._hcu_replay_lib if replay_fn is not None else None
+    )
+    fused_gdn_conv_ssm_mtp_nt_decode._hcu_nt_op_name = op_name
     return fused_gdn_conv_ssm_mtp_nt_decode
 
 
@@ -524,7 +535,7 @@ def _gdn_provider():
     if fn is None:
         return "core"
     if getattr(fn, "_replay_lib", None) is not None:
-        return "hip_nt_v2"
+        return fn._hcu_nt_op_name
     return "hip_nt" if getattr(fn, "_hcu_nt", False) is True else "external"
 
 
