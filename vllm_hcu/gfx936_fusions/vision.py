@@ -114,11 +114,17 @@ class Vision:
 
         @functools.wraps(self.original_mlp)
         def mlp_forward(layer, x):
+            if torch.compiler.is_compiling():
+                return hooks.original_mlp(layer, x)
             return hooks.run_mlp(layer, x)
 
         @functools.wraps(original_block)
         def block_forward(layer, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
                           max_seqlen, sequence_lengths):
+            # Dynamic token counts must never reach the eager policy lookup.
+            if torch.compiler.is_compiling():
+                return original_block(layer, x, cu_seqlens, rotary_pos_emb_cos,
+                                      rotary_pos_emb_sin, max_seqlen, sequence_lengths)
             m = x.numel() // x.shape[-1]
             cfg = hooks.policy.config("norm_add", m)
             if (not cfg or not eager(x) or not x.is_contiguous()
@@ -173,7 +179,8 @@ class Vision:
         attention_cls.forward = _compile(native, tree, lineno, {"_gfx936_vision_rope": self.vision_rope})
 
     def vision_rope(self, layer, packed, cosine, sine):
-        if packed.ndim != 3:
+        # The original block still calls the patched attention class.
+        if torch.compiler.is_compiling() or packed.ndim != 3:
             return None
         rows = packed.shape[0] * packed.shape[1]
         cfg = self.policy.config("rope", rows)
