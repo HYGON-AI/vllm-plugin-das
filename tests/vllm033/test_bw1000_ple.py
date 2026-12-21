@@ -70,7 +70,36 @@ def test_int8_ple_rejects_wrong_storage_before_cast(int8_table, whole):
     assert torch.equal(layer.ngram_embedding.weight_scale, scales)
 
 
-def test_int8_ple_invalid_nonlocal_broadcast_drains_before_rejection(monkeypatch, int8_table):
+@pytest.mark.parametrize("name,shape", [
+    ("weight", (4, 1)),  # copy_ would silently broadcast the missing column.
+    ("weight", (2, 2)),  # TP-local rows cannot stand in for the entire table.
+    ("weight_scale", (4,)),
+    ("weight_scale", (4, 2)),
+])
+def test_int8_ple_whole_table_checks_shape_before_copy(int8_table, name, shape):
+    table = int8_table.ngram_embedding
+    rows = torch.arange(8, dtype=torch.int8).reshape(4, 2)
+    scales = torch.arange(1, 5, dtype=torch.float32).reshape(4, 1)
+    valid = {"weight": rows, "weight_scale": scales}
+    invalid = {**valid, name: torch.ones(shape, dtype=valid[name].dtype)}
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        int8_table.load_weights([("ngram_embedding." + k, v) for k, v in invalid.items()])
+    assert not table.weight.any() and torch.all(table.weight_scale < 0)
+    int8_table.load_weights([("ngram_embedding." + k, v) for k, v in valid.items()])
+    assert torch.equal(table.weight, rows[:2])
+    assert torch.equal(table.weight_scale, scales[:2])
+
+
+@pytest.mark.parametrize("name,invalid,reason", [
+    ("shard_1.weight", torch.ones(2, 2, dtype=torch.uint8), "Expected INT8 PLE weight"),
+    ("shard_1.weight", torch.ones(2, 1, dtype=torch.int8), "Shape mismatch"),
+    ("shard_1.weight_scale", torch.ones(2, 2), "Shape mismatch"),
+    ("weight", torch.ones(4, 1, dtype=torch.int8), "Shape mismatch"),
+    ("weight_scale", torch.ones(4, 2), "Shape mismatch"),
+])
+def test_int8_ple_invalid_broadcast_drains_before_rejection(
+    monkeypatch, int8_table, name, invalid, reason,
+):
     from hcu_vllm_das.qwen4 import ple_amd
 
     layer = int8_table
@@ -78,14 +107,12 @@ def test_int8_ple_invalid_nonlocal_broadcast_drains_before_rejection(monkeypatch
     monkeypatch.setattr(ple_amd, "get_current_vllm_config_or_none", lambda: runtime)
     ple_amd.ple_weight_update(layer, "start")
     try:
-        # Rank 0 owns only shard 0. A malformed shard 1 must still prevent
-        # publishing shard 0, even when later scales arrive in another RPC.
-        layer.load_weights([
-            ("ngram_embedding.shard_0.weight", torch.ones(2, 2, dtype=torch.int8)),
-            ("ngram_embedding.shard_1.weight", torch.ones(2, 2, dtype=torch.uint8)),
-        ])
+        # Both owned and non-local defects must be rejected only after the
+        # transfer drains. Even complete subsequent rows must not be replayed.
+        layer.load_weights([("ngram_embedding." + name, invalid)])
+        layer.load_weights([("ngram_embedding.weight", torch.ones(4, 2, dtype=torch.int8))])
         layer.load_weights([("ngram_embedding.weight_scale", torch.ones(4, 1))])
-        with pytest.raises(ValueError, match="Expected INT8 PLE weight"):
+        with pytest.raises(ValueError, match=reason):
             ple_amd.ple_weight_update(layer, "validate")
         assert not layer.ngram_embedding.weight.any()
         assert torch.all(layer.ngram_embedding.weight_scale < 0)

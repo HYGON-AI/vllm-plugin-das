@@ -64,8 +64,8 @@ def _validate_checkpoint(model):
 
     update = getattr(model, "_hcu_ple_update_state", None)
     session = _PLE_CHECKPOINT_LOAD.get() if update is None else update
-    if "invalid_int8_weight" in session:
-        raise ValueError(session["invalid_int8_weight"])
+    if "invalid_ple_row" in session:
+        raise ValueError(session["invalid_ple_row"])
     validate_ple_checkpoint(model)
     broadcast = session.get("broadcast", False)
     completed = []
@@ -431,7 +431,7 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
                     raise ValueError(error)
                 # All ranks must finish receiving before validate rejects the
                 # update. Never stage or replay this tensor, even on its owner.
-                scale_load.setdefault("invalid_int8_weight", error)
+                scale_load.setdefault("invalid_ple_row", error)
                 continue
             if name in persistent_buffers:
                 if name in supplied_buffers:
@@ -485,12 +485,16 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
                     min(shard_size, embedding.org_vocab_size - checkpoint_start),
                 )
                 description = f"embedding shard {shard_index}"
-            elif (
-                broadcast and leaf_name in names and name == f"ngram_embedding.{leaf_name}"
+            elif name == f"ngram_embedding.{leaf_name}" and (
+                (broadcast and leaf_name in names)
+                or (
+                    leaf_name in ("weight", "weight_scale")
+                    and embedding.weight.dtype == torch.int8
+                )
             ):
                 parameter_name = leaf_name
                 parameter = embedding.get_parameter(parameter_name)
-                checkpoint_start = 0
+                checkpoint_start = 0 if broadcast else None
                 expected_rows = embedding.org_vocab_size
                 description = parameter_name
             else:
@@ -511,15 +515,27 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
                 regular_weights.append((name, loaded_weight))
                 continue
 
+            # Validate before recording coverage. Core's whole-table copy_ can
+            # otherwise broadcast a single checkpoint column across the row.
             expected_shape = (expected_rows, *parameter.shape[1:])
             if tuple(loaded_weight.shape) != expected_shape:
-                raise ValueError(
+                error = (
                     f"Shape mismatch for PLE {description}: "
                     f"expected {expected_shape}, got {tuple(loaded_weight.shape)}"
                 )
-            loaded.add(f"ngram_embedding.{parameter_name}")
+                if not broadcast:
+                    raise ValueError(error)
+                # Keep receiving subsequent broadcasts. Reject the transaction
+                # before replay, even on ranks that do not own these rows.
+                scale_load.setdefault("invalid_ple_row", error)
+                continue
             if record_rows is not None:
                 record_rows(embedding, parameter_name, checkpoint_start, expected_rows)
+            if checkpoint_start is None:
+                # Retain Core's TP slicing and padding for a whole disk table.
+                regular_weights.append((name, loaded_weight))
+                continue
+            loaded.add(f"ngram_embedding.{parameter_name}")
             stage = broadcast and parameter_name in names
             if stage and parameter_name == "weight_scale":
                 # Check the stored dtype on every rank, including non-local
