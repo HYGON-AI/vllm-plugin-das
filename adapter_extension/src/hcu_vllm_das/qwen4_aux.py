@@ -85,6 +85,10 @@ def _install_config():
             original(vllm_config)
         finally:
             vllm_config.speculative_config = spec
+        if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
+            from .qwen4_gdn_replay import configure
+
+            configure(vllm_config)
 
     compute_hash = SpeculativeConfig.compute_hash
 
@@ -102,6 +106,9 @@ def _install_config():
         dspark = getattr(draft, "dspark_target_layer_ids", None)
         native_dmtp = _has_native_mtp_prefix(self)
         key = (base, "hcu-qwen4-aux-v4", _source(self), layers, dspark, native_dmtp)
+        # Keep the caller's additional_config (including SupportsHash) intact.
+        if getattr(self, "_hcu_qwen4_replay", False):
+            key += ("hcu-qwen4-gdn-replay-v1",)
         return sha256(repr(key).encode()).hexdigest()
 
     verify._hcu_qwen4_aux = True
@@ -360,3 +367,6 @@ def _install_model():
 def install():
     _install_config()
     _install_model()
+    from .qwen4_gdn_replay import install
+
+    install()

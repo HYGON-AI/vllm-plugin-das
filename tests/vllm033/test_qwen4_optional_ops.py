@@ -254,3 +254,103 @@ def test_gdn_decode_patch_preserves_core_selection(monkeypatch, gdn_layer):
             assert layer._forward_core_decode_spec_fused_norm(
                 None, None, None, None, None, None
             ) == "core"
+
+
+def test_gdn_nt_reload_keeps_abi_bindings(monkeypatch, tmp_path):
+    import ctypes
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from hcu_vllm_das.qwen4_gdn_replay import _Replay
+
+    # Isolate the real torch.library registrations from the device tests.
+    register = torch.library.custom_op
+    prefix = f"hcu_gdn_nt_reload_test_{uuid4().hex}"
+    monkeypatch.setattr(torch.ops, "hcu_gdn_nt", getattr(torch.ops, prefix))
+    monkeypatch.setattr(
+        torch.library,
+        "custom_op",
+        lambda name, **kw: register(name.replace("hcu_gdn_nt::", prefix + "::"), **kw),
+    )
+    monkeypatch.setenv("VLLM_HCU_GDN_NT_SSM", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    v1 = SimpleNamespace(gdn_conv_ssm_mtp_nt_launch=Mock(return_value=0))
+
+    def v2():
+        return SimpleNamespace(
+            gdn_conv_ssm_mtp_nt_launch=Mock(return_value=0),
+            gdn_conv_ssm_mtp_nt_launch_v2=Mock(return_value=0),
+            gdn_replay_commit=Mock(return_value=0),
+        )
+
+    libs = {"old": v1, "a": v2(), "b": v2()}
+    providers = {}
+    wrappers = {}
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda _: SimpleNamespace(cuda_stream=0)
+    )
+    args = [
+        torch.empty(*shape)
+        for shape in (
+            (32, 8192),
+            (33, 8192, 6),
+            (8192, 4),
+            (32, 32),
+            (32, 32),
+            (32,),
+            (32,),
+            (8, 4),
+            (9,),
+            (8,),
+            (33, 32, 128, 128),
+            (32, 32, 128),
+            (128,),
+        )
+    ]
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(gcnArchName="gfx936"),
+    )
+    layer = SimpleNamespace(
+        _hcu_fused_gdn_mtp_enabled=True,
+        num_k_heads=16,
+        num_v_heads=32,
+        tp_size=1,
+        conv1d=SimpleNamespace(bias=None),
+        activation="silu",
+    )
+    model = SimpleNamespace(modules=lambda: [layer])
+    for name in ("old", "a", "b", "a", "old"):
+        lib = libs[name]
+        path = tmp_path / name / "gdn.so"
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+        monkeypatch.setenv("VLLM_HCU_GDN_NT_SSM_LIB", str(path))
+        with monkeypatch.context() as patch:
+            # Opening A again creates a new Python wrapper for the same path.
+            opened = v2() if name in wrappers else lib
+            patch.setattr(ctypes, "CDLL", Mock(return_value=opened))
+            run = kernels._load_gdn_conv_ssm_mtp_nt()
+            patch.setattr(kernels, "_selected_gdn_decode", Mock(return_value=run))
+            provider = kernels._gdn_provider()
+            if lib is not v1:
+                state = _Replay(model, 8, torch.device("cpu"))
+                current = (layer._hcu_gdn_replay_decode, state)
+        assert providers.setdefault(name, provider) == provider
+        if lib is v1:
+            assert run._replay_lib is None
+            run(*args)
+            continue
+        # Both the current wrapper and an earlier one retained by a layer
+        # must record into the exact library used for the commit.
+        for decode, state in (current, wrappers.setdefault(name, current)):
+            assert decode._replay_lib is lib
+            before = lib.gdn_replay_commit.call_count
+            state.active = True
+            decode(*args, replay=(state.rows[0], state.history[0]))
+            state.finish(torch.arange(8), torch.ones(8), torch.zeros(8), 2176)
+            assert lib.gdn_replay_commit.call_count == before + 1
+            assert lib.gdn_conv_ssm_mtp_nt_launch_v2.call_count == before + 1
+    assert v1.gdn_conv_ssm_mtp_nt_launch.call_count == 2
+    assert providers["a"] != providers["b"]

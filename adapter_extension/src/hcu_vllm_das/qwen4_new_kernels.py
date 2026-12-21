@@ -307,13 +307,23 @@ def _load_gdn_conv_ssm_mtp_nt():
         + [ctypes.c_void_p]
     )
     launch_fn.restype = ctypes.c_int
+    replay_fn = getattr(lib, "gdn_conv_ssm_mtp_nt_launch_v2", None)
+    if replay_fn is not None:
+        replay_fn.argtypes = [*launch_fn.argtypes, ctypes.c_void_p, ctypes.c_void_p]
+        replay_fn.restype = ctypes.c_int
 
-    if not hasattr(torch.ops, "hcu_gdn_nt") or not hasattr(
-        torch.ops.hcu_gdn_nt, "fused_gdn_conv_ssm_mtp_decode"
-    ):
+    # torch.library keeps the first closure for each name. Distinguish v2
+    # libraries by canonical path, stable across workers and AOT cache hits.
+    op_name = "fused_gdn_conv_ssm_mtp_decode"
+    if replay_fn is not None:
+        from hashlib import sha256
+
+        library_key = sha256(os.fsencode(lib_path.resolve())).hexdigest()
+        op_name += f"_v2_{library_key}"
+    if not hasattr(torch.ops.hcu_gdn_nt, op_name):
         @torch.library.custom_op(
-            "hcu_gdn_nt::fused_gdn_conv_ssm_mtp_decode",
-            mutates_args=("conv_state", "ssm_state", "out"),
+            f"hcu_gdn_nt::{op_name}",
+            mutates_args=("conv_state", "ssm_state", "out", "rows", "history"),
         )
         def _gdn_nt_op(
             raw_qkv: torch.Tensor,
@@ -336,6 +346,8 @@ def _load_gdn_conv_ssm_mtp_nt():
             norm_eps: float,
             apply_silu: bool,
             output_gate_activation: str,
+            rows: torch.Tensor | None = None,
+            history: torch.Tensor | None = None,
         ) -> None:
             L = int(raw_qkv.size(0))
             num_reqs = int(state_indices.size(0))
@@ -354,7 +366,17 @@ def _load_gdn_conv_ssm_mtp_nt():
             ssm_is_fp32 = 1 if ssm_state.dtype == torch.float32 else 0
             use_sigmoid = 1 if output_gate_activation == "sigmoid" else 0
             stream = torch.cuda.current_stream(raw_qkv.device).cuda_stream
-            rc = launch_fn(
+            launch = launch_fn
+            extra = ()
+            if rows is not None:
+                from .qwen4_gdn_replay import validate_buffers
+
+                if replay_fn is None:
+                    raise ValueError("Qwen4 GDN replay requires the HIP NT v2 ABI")
+                validate_buffers(rows, history, ssm_state, num_reqs)
+                launch = replay_fn
+                extra = (rows.data_ptr(), history.data_ptr())
+            rc = launch(
                 raw_qkv.data_ptr(),
                 conv_state.data_ptr(),
                 conv_weight.data_ptr(),
@@ -398,6 +420,7 @@ def _load_gdn_conv_ssm_mtp_nt():
                 int(output_gate.stride(0)),
                 int(ssm_state.stride(0)),
                 stream,
+                *extra,
             )
             if rc != 0:
                 raise RuntimeError(f"gdn_conv_ssm_mtp_nt_launch failed with rc={rc}")
@@ -407,9 +430,16 @@ def _load_gdn_conv_ssm_mtp_nt():
             raw_qkv, conv_state, conv_weight, conv_bias, a, b, A_log, dt_bias,
             state_indices, cu_seqlens, num_accepted_tokens, ssm_state,
             output_gate, norm_weight, out, max_query_len, scale, norm_eps,
-            apply_silu, output_gate_activation,
+            apply_silu, output_gate_activation, rows=None, history=None,
         ) -> None:
             return None
+
+        # Keep the commit owner with the registered launch, including when
+        # another CDLL wrapper is later created for the same path.
+        if replay_fn is not None:
+            getattr(torch.ops.hcu_gdn_nt, op_name)._hcu_replay_lib = lib
+
+    op = getattr(torch.ops.hcu_gdn_nt, op_name)
 
     def fused_gdn_conv_ssm_mtp_nt_decode(
         raw_qkv: torch.Tensor,
@@ -432,6 +462,7 @@ def _load_gdn_conv_ssm_mtp_nt():
         norm_eps: float = 1e-6,
         apply_silu: bool = True,
         output_gate_activation: str = "sigmoid",
+        replay=None,
     ) -> torch.Tensor:
         if scale is None:
             scale = 1.0 / math.sqrt(128.0)
@@ -439,16 +470,21 @@ def _load_gdn_conv_ssm_mtp_nt():
             max_query_len = int(state_indices.size(1))
         if out is None:
             out = torch.empty_like(output_gate)
-        torch.ops.hcu_gdn_nt.fused_gdn_conv_ssm_mtp_decode(
+        op(
             raw_qkv, conv_state, conv_weight, conv_bias, a, b, A_log, dt_bias,
             state_indices, cu_seqlens, num_accepted_tokens, ssm_state,
             output_gate, norm_weight, out, int(max_query_len), float(scale),
             float(norm_eps), bool(apply_silu), str(output_gate_activation),
+            *(replay or ()),
         )
         return out
 
     logger.info("Qwen4 enabled pure-HIP NT float4 gdn_conv_ssm_mtp_decode (%s)", lib_path)
     fused_gdn_conv_ssm_mtp_nt_decode._hcu_nt = True
+    fused_gdn_conv_ssm_mtp_nt_decode._replay_lib = (
+        op._hcu_replay_lib if replay_fn is not None else None
+    )
+    fused_gdn_conv_ssm_mtp_nt_decode._hcu_nt_op_name = op_name
     return fused_gdn_conv_ssm_mtp_nt_decode
 
 
@@ -498,6 +534,8 @@ def _gdn_provider():
     fn = _selected_gdn_decode()
     if fn is None:
         return "core"
+    if getattr(fn, "_replay_lib", None) is not None:
+        return fn._hcu_nt_op_name
     return "hip_nt" if getattr(fn, "_hcu_nt", False) is True else "external"
 
 
@@ -650,7 +688,23 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
         if gate_act == "swish":
             gate_act = "silu"
 
-        fused_fn(
+        decode = fused_fn
+        replay_args = {}
+        replay = getattr(self, "_hcu_gdn_replay", None)
+        if replay is not None:
+            from .qwen4_gdn_replay import MIN_BATCH
+
+            if (
+                MIN_BATCH <= num_requests <= replay[0].size(0)
+                and state_indices.size(1) == 4
+                and attn_metadata.num_prefills == 0
+                and attn_metadata.num_decodes == 0
+            ):
+                decode = self._hcu_gdn_replay_decode
+                replay_args["replay"] = replay
+
+        decode(
+            **replay_args,
             raw_qkv=mixed_qkv[:num_actual_tokens],
             conv_state=conv_state,
             conv_weight=conv_weights,

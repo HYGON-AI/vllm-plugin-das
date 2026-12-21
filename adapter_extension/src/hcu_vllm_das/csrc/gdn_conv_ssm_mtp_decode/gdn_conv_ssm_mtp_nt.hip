@@ -251,7 +251,25 @@ __global__ void gdn_mtp_conv1d_qk_prep_kernel(
     }
 }
 
-template <typename StateT, int ValueHeadsPerKeyHead, bool HAS_BIAS, bool APPLY_SILU>
+// A single verification step. The five pointers are the original source
+// followed by the four destination pages. Never carry them across steps.
+struct ReplayRow {
+    float* src;
+    float* dst[4];
+};
+
+struct ReplayUpdate {
+    float k[128];
+    float delta[128];
+    float decay;
+    float padding[3];
+};
+
+static_assert(sizeof(ReplayRow) == 5 * sizeof(int64_t));
+static_assert(sizeof(ReplayUpdate) == 260 * sizeof(float));
+
+template <typename StateT, int ValueHeadsPerKeyHead, bool HAS_BIAS, bool APPLY_SILU,
+          bool REPLAY = false>
 __launch_bounds__(256, 4)
 __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
     const uint16_t* __restrict__ raw_qkv,
@@ -275,7 +293,9 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
     int conv_state_len,
     int max_query_len,
     int dt_bias_type,
-    ConvSsmMtpStrides strides) {
+    ConvSsmMtpStrides strides,
+    ReplayRow* rows,
+    ReplayUpdate* history) {
     constexpr int kChunkV = 32;
     constexpr int kRowsPerSubWarp = 4;
 
@@ -302,7 +322,7 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
             : 0;
     const int conv_slot = state_indices[req * state_indices_width];
 
-    if (source_slot <= 0 || conv_slot <= 0 || num_tokens > kMaxMtpTokens) {
+    if (source_slot <= 0 || conv_slot <= 0 || num_tokens > (REPLAY ? 4 : kMaxMtpTokens)) {
         if (sub_warp < num_tokens) {
             const int token = bos + sub_warp;
             const int64_t out_offset =
@@ -313,12 +333,24 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
     }
 
     const int key_head = value_head / ValueHeadsPerKeyHead;
+    const bool record = REPLAY && num_tokens == 4;
+    if constexpr (REPLAY) {
+        if (record && value_head == 0 && v_tile == 0 && tid == 0) {
+            rows[req].src = ssm_state + int64_t(source_slot) * strides.ssm_slot;
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int slot = state_indices[req * 4 + t];
+                rows[req].dst[t] = slot > 0
+                    ? ssm_state + int64_t(slot) * strides.ssm_slot : nullptr;
+            }
+        }
+    }
 
-    __shared__ float shared_q[kMaxMtpTokens][kDimK];
-    __shared__ float shared_k[kMaxMtpTokens][kDimK];
-    __shared__ uint16_t shared_v[kMaxMtpTokens][kChunkV];
-    __shared__ float shared_decay[kMaxMtpTokens];
-    __shared__ float shared_beta[kMaxMtpTokens];
+    __shared__ float shared_q[REPLAY ? 4 : kMaxMtpTokens][kDimK];
+    __shared__ float shared_k[REPLAY ? 4 : kMaxMtpTokens][kDimK];
+    __shared__ uint16_t shared_v[REPLAY ? 4 : kMaxMtpTokens][kChunkV];
+    __shared__ float shared_decay[REPLAY ? 4 : kMaxMtpTokens];
+    __shared__ float shared_beta[REPLAY ? 4 : kMaxMtpTokens];
 
     if (sub_warp < num_tokens) {
         const int t = sub_warp;
@@ -363,7 +395,7 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
             }
         }
 
-        uint16_t x_bits[kMaxMtpTokens];
+        uint16_t x_bits[REPLAY ? 4 : kMaxMtpTokens];
         for (int t = 0; t < num_tokens; ++t) {
             x_bits[t] = raw_qkv[static_cast<int64_t>(bos + t) * strides.raw_qkv_row + ch];
         }
@@ -412,7 +444,9 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
         h[r] = load_state4<StateT>(source_state + static_cast<int64_t>(v_base + r) * kDimK + k_base);
     }
 
-    for (int t = 0; t < num_tokens; ++t) {
+    #pragma unroll
+    for (int t = 0; t < (REPLAY ? 4 : num_tokens); ++t) {
+        if (REPLAY && t >= num_tokens) break;
         const float4 q4 = *reinterpret_cast<const float4*>(&shared_q[t][k_base]);
         const float4 k4 = *reinterpret_cast<const float4*>(&shared_k[t][k_base]);
         const float decay = shared_decay[t];
@@ -424,6 +458,7 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
                static_cast<int64_t>(value_head) * (kDimV * kDimK))
             : nullptr;
 
+        float deltas[kRowsPerSubWarp];
         float dot_hk[kRowsPerSubWarp];
         #pragma unroll
         for (int r = 0; r < kRowsPerSubWarp; ++r) {
@@ -439,13 +474,24 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
         for (int r = 0; r < kRowsPerSubWarp; ++r) {
             const float v_val = bf16_bits_to_float(shared_v[t][v_local_base + r]);
             const float delta = (v_val - dot_hk[r]) * beta;
+            if constexpr (REPLAY) deltas[r] = delta;
             h[r].x += delta * k4.x;
             h[r].y += delta * k4.y;
             h[r].z += delta * k4.z;
             h[r].w += delta * k4.w;
         }
 
-        if (dest_state != nullptr) {
+        if (record) {
+            ReplayUpdate& u = history[(req * 4 + t) * HV + value_head];
+            if (v_tile == 0 && sub_warp == 0) {
+                *reinterpret_cast<float4*>(u.k + k_base) = k4;
+                if (sub_lane == 0) u.decay = decay;
+            }
+            if (sub_lane == 0) {
+                *reinterpret_cast<float4*>(u.delta + v_base) =
+                    make_float4(deltas[0], deltas[1], deltas[2], deltas[3]);
+            }
+        } else if (dest_state != nullptr) {
             #pragma unroll
             for (int r = 0; r < kRowsPerSubWarp; ++r) {
                 store_state4<StateT>(dest_state + static_cast<int64_t>(v_base + r) * kDimK + k_base, h[r]);
@@ -525,11 +571,53 @@ __global__ void gdn_mtp_rmsnorm_gated_inplace_kernel(
     *reinterpret_cast<bf16x4*>(out + out_base) = out_pack;
 }
 
+// Restore exactly the accepted state and, when required, the state at
+// the prefix boundary which Core is about to publish. One grid for all layers.
+__global__ void replay_accepted(
+    const ReplayRow* rows, const ReplayUpdate* history, const int* sampled,
+    const int64_t* mapping, const int* computed, int capacity, int block_size) {
+    const int req = blockIdx.y;
+    const int row = blockIdx.z * capacity + req;
+    const ReplayRow& pages = rows[row];
+    if (pages.src == nullptr) return;
+    const int count = sampled[req];
+    const int slot = mapping[req];
+    if (slot < 0 || count < 1 || count > 4) return;
+    const int boundary = count - 1 - computed[slot] % block_size;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int head = i / (128 * 32);
+    const int v = (i / 32) % 128;
+    const int k = (i % 32) * 4;
+    float4 h = load_state4(pages.src + i * 4);
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (t >= count) return;
+        const ReplayUpdate& u = history[(row * 4 + t) * 32 + head];
+        const float4 key = *reinterpret_cast<const float4*>(u.k + k);
+        const float delta = u.delta[v];
+        h.x *= u.decay; h.x += delta * key.x;
+        h.y *= u.decay; h.y += delta * key.y;
+        h.z *= u.decay; h.z += delta * key.z;
+        h.w *= u.decay; h.w += delta * key.w;
+        if ((t == count - 1 || t == boundary) && pages.dst[t]) {
+            store_state4(pages.dst[t] + i * 4, h);
+        }
+    }
+}
+
 }  // namespace
 
-extern "C" {
+extern "C" int gdn_replay_commit(
+    ReplayRow* rows, ReplayUpdate* history, const int* sampled, const int64_t* mapping,
+    const int* computed, int capacity, int layers, int requests, int block_size,
+    hipStream_t stream) {
+    if (requests <= 0 || requests > capacity || block_size <= 0) return -1;
+    hipLaunchKernelGGL(replay_accepted, dim3(512, requests, layers), dim3(256),
+                       0, stream, rows, history, sampled, mapping, computed, capacity, block_size);
+    return hipGetLastError();
+}
 
-int gdn_conv_ssm_mtp_nt_launch(
+extern "C" int gdn_conv_ssm_mtp_nt_launch_v2(
     const void* raw_qkv_ptr,
     void* conv_state_ptr,
     const void* conv_weight_ptr,
@@ -572,8 +660,12 @@ int gdn_conv_ssm_mtp_nt_launch(
     int64_t b_row,
     int64_t gate_row,
     int64_t ssm_slot,
-    void* stream_ptr) {
+    void* stream_ptr, ReplayRow* rows, ReplayUpdate* history) {
     if (num_requests <= 0 || L <= 0) return 0;
+    if (rows) {
+        if (!history || HV != 32 || HK != 16 || mql != 4 || !ssm_is_fp32 ||
+            sidx_w != 4 || has_bias || !apply_silu) return -2;
+    }
     const int ratio = HV / HK;
     if (ratio != 1 && ratio != 2 && ratio != 3 && ratio != 4 && ratio != 8) return -1;
 
@@ -621,25 +713,27 @@ int gdn_conv_ssm_mtp_nt_launch(
     dim3 ssm_grid(4, HV, num_requests);
     dim3 ssm_block(256);
 
-#define LAUNCH_V_SSM(STATE_T, RATIO, HB, AS)                                              \
+#define LAUNCH_V_SSM(STATE_T, RATIO, HB, AS, REPLAY)                                              \
     hipLaunchKernelGGL(                                                                   \
-        (gdn_mtp_conv1d_v_ssm_v32_nt_kernel<STATE_T, RATIO, HB, AS>),                     \
+        (gdn_mtp_conv1d_v_ssm_v32_nt_kernel<STATE_T, RATIO, HB, AS, REPLAY>),                     \
         ssm_grid, ssm_block, 0, stream,                                                   \
         qkv_p, cs_p, cw_p, bias_p, wsq_p, wsk_p, a_p, b_p, alog_p, dt_bias_ptr,           \
         sidx_p, cu_p, acc_p, reinterpret_cast<STATE_T*>(ssm_state_ptr), out_p,            \
-        HK, HV, sidx_w, conv_state_len, mql, dt_bias_type, strides)
+        HK, HV, sidx_w, conv_state_len, mql, dt_bias_type, strides, rows, history)
 
 #define DISPATCH_BIAS_SILU(STATE_T, RATIO)                                                \
-    if (has_bias && apply_silu)       { LAUNCH_V_SSM(STATE_T, RATIO, true, true); }       \
-    else if (!has_bias && apply_silu) { LAUNCH_V_SSM(STATE_T, RATIO, false, true); }      \
-    else if (has_bias && !apply_silu) { LAUNCH_V_SSM(STATE_T, RATIO, true, false); }      \
-    else                              { LAUNCH_V_SSM(STATE_T, RATIO, false, false); }
+    if (has_bias && apply_silu)       { LAUNCH_V_SSM(STATE_T, RATIO, true, true, false); }       \
+    else if (!has_bias && apply_silu) { LAUNCH_V_SSM(STATE_T, RATIO, false, true, false); }      \
+    else if (has_bias && !apply_silu) { LAUNCH_V_SSM(STATE_T, RATIO, true, false, false); }      \
+    else                              { LAUNCH_V_SSM(STATE_T, RATIO, false, false, false); }
 
 #define DISPATCH_STATE(RATIO)                                                             \
     if (ssm_is_fp32) { DISPATCH_BIAS_SILU(float, RATIO); }                                \
     else             { DISPATCH_BIAS_SILU(uint16_t, RATIO); }
 
-    switch (ratio) {
+    if (rows) {
+        LAUNCH_V_SSM(float, 2, false, true, true);
+    } else switch (ratio) {
         case 1: DISPATCH_STATE(1); break;
         case 2: DISPATCH_STATE(2); break;
         case 3: DISPATCH_STATE(3); break;
@@ -668,4 +762,57 @@ int gdn_conv_ssm_mtp_nt_launch(
     return 0;
 }
 
-}  // extern "C"
+// Preserve the installed v1 entry point for existing callers.
+extern "C" int gdn_conv_ssm_mtp_nt_launch(
+    const void* raw_qkv_ptr,
+    void* conv_state_ptr,
+    const void* conv_weight_ptr,
+    const void* conv_bias_ptr,
+    const void* a_ptr,
+    const void* b_ptr,
+    const void* a_log_ptr,
+    const void* dt_bias_ptr,
+    const void* state_indices_ptr,
+    const void* cu_seqlens_ptr,
+    const void* num_accepted_ptr,
+    void* ssm_state_ptr,
+    const void* output_gate_ptr,
+    const void* norm_weight_ptr,
+    void* ws_q_norm_ptr,
+    void* ws_k_norm_ptr,
+    void* out_ptr,
+    int num_requests,
+    int L,
+    int HK,
+    int HV,
+    int sidx_w,
+    int conv_state_len,
+    int mql,
+    int has_bias,
+    int apply_silu,
+    int ssm_is_fp32,
+    int dt_bias_type,
+    int nw_is_bf16,
+    int use_sigmoid,
+    float scale,
+    float norm_eps,
+    int64_t raw_qkv_row,
+    int64_t conv_slot,
+    int64_t conv_dim,
+    int64_t conv_tok,
+    int64_t conv_w_dim,
+    int64_t conv_w_width,
+    int64_t a_row,
+    int64_t b_row,
+    int64_t gate_row,
+    int64_t ssm_slot,
+    void* stream_ptr) {
+    return gdn_conv_ssm_mtp_nt_launch_v2(
+        raw_qkv_ptr, conv_state_ptr, conv_weight_ptr, conv_bias_ptr, a_ptr, b_ptr, a_log_ptr,
+        dt_bias_ptr, state_indices_ptr, cu_seqlens_ptr, num_accepted_ptr, ssm_state_ptr,
+        output_gate_ptr, norm_weight_ptr, ws_q_norm_ptr, ws_k_norm_ptr, out_ptr,
+        num_requests, L, HK, HV, sidx_w, conv_state_len, mql, has_bias, apply_silu,
+        ssm_is_fp32, dt_bias_type, nw_is_bf16, use_sigmoid, scale, norm_eps, raw_qkv_row,
+        conv_slot, conv_dim, conv_tok, conv_w_dim, conv_w_width, a_row, b_row, gate_row,
+        ssm_slot, stream_ptr, nullptr, nullptr);
+}
