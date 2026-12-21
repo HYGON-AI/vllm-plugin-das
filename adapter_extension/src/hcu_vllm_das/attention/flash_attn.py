@@ -251,6 +251,36 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         key_cache, value_cache = self._get_kv_cache_views(kv_cache)
         descale_shape = (attn_metadata.query_start_loc.shape[0] - 1, self.num_kv_heads)
         uses_fp8 = self.kv_cache_dtype in (_E5M2_KV_CACHE_DTYPE, _E4M3_KV_CACHE_DTYPE)
+        # Check physical pages here: the manager's block size may be larger.
+        split = getattr(attn_metadata, "_hcu_mixed_pd", None)
+        if (
+            split is not None
+            and self.head_size == 256
+            and not uses_fp8
+            and kv_cache.shape[2] == _KERNEL_BLOCK_SIZE
+            and query.dtype == kv_cache.dtype
+            and query.dtype in (torch.bfloat16, torch.float16)
+            and self.alibi_slopes is None
+            and self.logits_soft_cap == 0
+        ):
+            # Use the same cache views for both segments, including shared KV.
+            # The existing dispatcher owns PA remapping and short-prefill guards.
+            d, n = split.decodes, split.requests
+            for rows, span, offsets, maximum in (
+                (slice(d), slice(d), attn_metadata.query_start_loc[: d + 1], 1),
+                (slice(d, n), slice(d, tokens), split.prefill_offsets, split.prefill_max),
+            ):
+                self._run_flash_attention(
+                    q=query[span], k=key_cache, v=value_cache, out=output[span],
+                    cu_seqlens_q=offsets, max_seqlen_q=maximum,
+                    seqused_k=attn_metadata.seq_lens[rows],
+                    max_seqlen_k=attn_metadata.max_seq_len,
+                    block_table=attn_metadata.block_table[rows],
+                    softmax_scale=self.scale, causal=True, alibi_slopes=None,
+                    window_size=(-1, -1), softcap=0.0,
+                    q_descale=None, k_descale=None, v_descale=None,
+                )
+            return output
         self._run_flash_attention(
             q=query[:tokens],
             k=key_cache,
@@ -523,6 +553,16 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
     def get_preferred_block_size(cls, default_block_size: int) -> int:
         del default_block_size
         return _KERNEL_BLOCK_SIZE
+
+    @staticmethod
+    def get_builder_cls():
+        from hcu_vllm_das.environment import split_pd_enabled
+
+        if not split_pd_enabled():
+            return FlashAttentionBackend.get_builder_cls()
+        from hcu_vllm_das.attention.mixed_pd import HcuMixedPDMetadataBuilder
+
+        return HcuMixedPDMetadataBuilder
 
     @staticmethod
     def get_impl_cls() -> type[HcuFlashAttentionImpl]:

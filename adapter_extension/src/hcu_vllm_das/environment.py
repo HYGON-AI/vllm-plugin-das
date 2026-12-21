@@ -27,7 +27,7 @@ _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _SHARED_OVERLAP_SWITCH = "HCU_DSV41_LL_SHARED_OVERLAP"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
-_PREFILL_GATHER_FACTOR = "VLLM_HCU_FLASH_PREFILL_GATHER_ENABLED"
+_SPLIT_PD_SWITCH = "VLLM_HCU_FLASH_ATTN_SPLIT_PD"
 _PREFILL_EP_IDLE_SWITCH = "VLLM_HCU_PREFILL_EP_IDLE"
 _PREFILL_DELAYER_SWITCH = "VLLM_HCU_PREFILL_DELAYER"
 _PREFILL_DELAYER_MAX_WAIT_MS = "VLLM_HCU_PREFILL_DELAYER_MAX_WAIT_MS"
@@ -218,28 +218,40 @@ def prefill_gather_enabled() -> bool:
     return optional_custom_ops_allowed() and _flag(_PREFILL_GATHER_SWITCH, default=False)
 
 
+def split_pd_enabled() -> bool:
+    """Opt in to splitting D256 decode rows from mixed batches."""
+    return optional_custom_ops_allowed() and _flag(_SPLIT_PD_SWITCH, default=False)
+
+
+_PREFILL_FACTORS = {
+    "VLLM_HCU_FLASH_PREFILL_GATHER_ENABLED": prefill_gather_enabled,
+    "VLLM_HCU_FLASH_ATTN_SPLIT_PD_ENABLED": split_pd_enabled,
+}
+
+
 def validate_prefill_compile_factor(vllm_envs: object) -> None:
     registry = getattr(vllm_envs, "environment_variables", None)
     if not isinstance(registry, dict) or not callable(
         getattr(vllm_envs, "compile_factors", None)
     ):
         raise RuntimeError("vLLM environment compile-factor registry is unavailable")
-    existing = registry.get(_PREFILL_GATHER_FACTOR)
-    if existing is not None and existing is not prefill_gather_enabled:
-        raise RuntimeError("HCU Flash prefill compile factor already has another owner")
+    for name, factor in _PREFILL_FACTORS.items():
+        existing = registry.get(name)
+        if existing is not None and existing is not factor:
+            raise RuntimeError(f"HCU Flash compile factor {name} already has another owner")
 
 
 def register_prefill_compile_factor(vllm_envs: object) -> None:
     """Publish policy through official normal/AOT factors before model loading."""
     validate_prefill_compile_factor(vllm_envs)
-    vllm_envs.environment_variables[_PREFILL_GATHER_FACTOR] = prefill_gather_enabled
+    vllm_envs.environment_variables.update(_PREFILL_FACTORS)
 
 
 def owns_prefill_compile_factor(vllm_envs: object) -> bool:
     registry = getattr(vllm_envs, "environment_variables", None)
-    return isinstance(registry, dict) and registry.get(
-        _PREFILL_GATHER_FACTOR
-    ) is prefill_gather_enabled
+    return isinstance(registry, dict) and all(
+        registry.get(name) is factor for name, factor in _PREFILL_FACTORS.items()
+    )
 
 
 def register_compile_factors(vllm_envs: object) -> None:
