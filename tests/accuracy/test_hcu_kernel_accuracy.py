@@ -1172,45 +1172,52 @@ def test_hcu_mixed_pd_matches_paged_fp32(monkeypatch, dtype, decodes, prefill, p
 
 
 @torch.inference_mode()
-def test_hcu_prefill_workspace_reuses_only_current_stream(monkeypatch):
+def test_hcu_prefill_workspace_releases_scratch_between_layers(monkeypatch):
+    import weakref
+
     device = _hcu_device()
     from vllm import forward_context
     from vllm_hcu.v1.attention.backends import fa_utils, prefill_workspace
 
     if not prefill_workspace._is_gfx936(device):
         pytest.skip("gfx936 only")
-    ctx = SimpleNamespace()
-    monkeypatch.setattr(forward_context, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(forward_context, "get_forward_context", lambda: ctx)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setattr(fa_utils, "get_kv_cache_layout", lambda: "NHD")
+    ctx = forward_context.ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    native = fa_utils.flash_attn_2_cuda
+    gather = native.pagedkv_to_contiguouskv
+    scratch = []
+
+    def poison(k, v, *args):
+        for buffer in (k, v):
+            buffer.fill_(float("nan"))
+            scratch.append(weakref.ref(buffer))
+        return gather(k, v, *args)
+
     q = torch.randn(48, 16, 256, device=device, dtype=torch.bfloat16)
     table = torch.arange(16, device=device, dtype=torch.int32).view(2, 8)
-    workspace = None
-    for lengths in ([511, 257], [64, 33]):
+    for lengths, window in (([511, 257], (-1, -1)), ([64, 33], (127, 0)), ([64, 33], (-1, -1))):
         k, v = torch.randn(16, 2, 64, 2, 256, device=device, dtype=q.dtype).unbind(1)
         args = dict(
-            q=q, k=k, v=v, causal=True, block_table=table,
+            q=q, k=k, v=v, causal=True, block_table=table, window_size=window,
             cu_seqlens_q=torch.tensor([0, 32, 48], device=device, dtype=torch.int32),
             seqused_k=torch.tensor(lengths, device=device, dtype=torch.int32),
             max_seqlen_q=32, max_seqlen_k=512, softmax_scale=1 / 16,
         )
-        monkeypatch.setattr(fa_utils, "_PREFILL_WORKSPACE", False)
+        monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", "0")
         expected = fa_utils.flash_attn_varlen_func(**args, out=torch.empty_like(q))
-        if workspace is not None:
-            for buffer in workspace[1:3]:
-                buffer.fill_(float("nan"))
-        monkeypatch.setattr(fa_utils, "_PREFILL_WORKSPACE", True)
+        monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", "1")
         out = torch.empty_like(q)
-        fa_utils.flash_attn_varlen_func(**args, out=out)
+        scratch.clear()
+        with forward_context.override_forward_context(ctx), monkeypatch.context() as patch:
+            if window == (-1, -1):
+                patch.setattr(native, "pagedkv_to_contiguouskv", poison)
+            fa_utils.flash_attn_varlen_func(**args, out=out)
+            if window == (-1, -1):
+                assert len(scratch) == 2 and all(ref() is None for ref in scratch)
         assert torch.isfinite(out).all()
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
-        if workspace is not None:
-            assert ctx._hcu_prefill_workspace is workspace
-            for buffer in workspace[1:3]:
-                assert torch.isfinite(buffer[:sum(lengths)]).all()
-                assert not buffer[sum(lengths):sum(lengths) + 256].count_nonzero()
-        workspace = ctx._hcu_prefill_workspace
-    with torch.cuda.stream(torch.cuda.Stream(device=device)):
+    with forward_context.override_forward_context(ctx), torch.cuda.stream(torch.cuda.Stream(device=device)):
         result = prefill_workspace.try_prefill_workspace(dict(args, layout="bshd", out=out))
         assert result is NotImplemented
 

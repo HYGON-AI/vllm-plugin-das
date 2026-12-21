@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reuse the gfx936 vendor's contiguous BF16 prefill buffers within one forward."""
+"""Use allocator-backed scratch space for gfx936 BF16 paged prefill."""
 
 from functools import cache
 from threading import get_ident
@@ -112,21 +112,19 @@ def try_prefill_workspace(args: dict[str, Any]):
     ):
         return NotImplemented
 
-    # No process-wide cache. Other threads/streams must not overwrite in-flight KV.
+    # Only the owner is kept across layers. Pinning K/V on the context would
+    # overlap the next MoE layer or a vendor fallback's own 512 MiB scratch.
     context = get_forward_context()
     owner = (get_ident(), q.device, torch.cuda.current_stream(q.device).cuda_stream)
-    workspace = getattr(context, "_hcu_prefill_workspace", None)
-    if workspace is None:
-        shape = (_CAPACITY + _TILE, 2, 256)
-        k = q.new_zeros(shape)
-        v = q.new_zeros(shape)
-        offsets = torch.arange(_TILE, device=q.device)
-        context._hcu_prefill_workspace = (owner, k, v, offsets)
-    else:
-        previous, k, v, offsets = workspace
-        if previous != owner:
-            return NotImplemented
+    if vars(context).setdefault("_hcu_prefill_owner", owner) != owner:
+        return NotImplemented
 
+    # Let the stream-aware caching allocator recycle these between calls.
+    # Gather overwrites the packed prefix. Only masked tail lanes need zeros.
+    bound = args["seqused_k"].numel() * args["max_seqlen_k"]
+    shape = (max(_CAPACITY, bound + _TILE), 2, 256)
+    k = q.new_empty(shape)
+    v = q.new_empty(shape)
     cu_q = args["cu_seqlens_q"]
     cu_k = torch.empty_like(cu_q)
     native.pagedkv_to_contiguouskv(
@@ -135,7 +133,7 @@ def try_prefill_workspace(args: dict[str, Any]):
     )
     # Masked lanes can still read the final tile. Its start depends on the
     # actual gathered length, even if max_seqlen_k is much larger.
-    tail = offsets + cu_k[-1]
+    tail = torch.arange(_TILE, device=q.device) + cu_k[-1]
     k.index_fill_(0, tail, 0)
     v.index_fill_(0, tail, 0)
     out = args["out"]

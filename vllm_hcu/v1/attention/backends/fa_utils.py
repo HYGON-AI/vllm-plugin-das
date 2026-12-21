@@ -25,8 +25,6 @@ from vllm_hcu.v1.attention._flash_attn_compat import (
 
 _require_compatible_flash_attn()
 
-_PREFILL_WORKSPACE = hcu_envs.VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE
-
 
 def _flash_attn_layout() -> str:
     cache_layout = get_kv_cache_layout()
@@ -332,8 +330,9 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
         # Some vendor wheels alias the HG and unified symbols to the same
         # callable. Only the ordinary varlen entry point opts into this ABI.
         if (
-            _PREFILL_WORKSPACE and name == "flash_attn_varlen_func"
+            name == "flash_attn_varlen_func"
             and type(max_seqlen_q) is int and max_seqlen_q >= 16
+            and hcu_envs.VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE
         ):
             from .prefill_workspace import try_prefill_workspace
 

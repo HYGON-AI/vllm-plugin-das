@@ -100,22 +100,37 @@ def _load_hcu_fa_utils_module(
 
 
 @pytest.mark.parametrize("master", [None, "0", "1"])
-@pytest.mark.parametrize("enabled", ["0", "1"])
-def test_prefill_workspace_respects_master(monkeypatch, master, enabled):
-    if master is None:
-        monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
-    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", enabled)
+@pytest.mark.parametrize("enabled", [None, "0", "1"])
+def test_prefill_workspace_respects_live_switches(monkeypatch, master, enabled):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", "1")
     fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
-    assert fa._PREFILL_WORKSPACE is (master != "0" and enabled == "1")
+    from vllm_hcu.v1.attention.backends import prefill_workspace
+
+    monkeypatch.setattr(prefill_workspace, "try_prefill_workspace", lambda args: "workspace")
+    args = dict(block_table=torch.zeros(1, 1, dtype=torch.int32), max_seqlen_q=16)
+    assert fa.flash_attn_varlen_func(**args) == "workspace"
+    for key, value in (
+        ("VLLM_HCU_USE_CUSTOM_OPS", master),
+        ("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", enabled),
+    ):
+        if value is None:
+            monkeypatch.delenv(key)
+        else:
+            monkeypatch.setenv(key, value)
+    result = fa.flash_attn_varlen_func(**args)
+    assert result == ("workspace" if master != "0" and enabled == "1" else None)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", "1")
+    assert fa.flash_attn_varlen_func(**args) == "workspace"
 
 
 def test_prefill_workspace_ignores_aliased_vendor_entries(monkeypatch):
     fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
     from vllm_hcu.v1.attention.backends import prefill_workspace
 
-    monkeypatch.setattr(fa, "_PREFILL_WORKSPACE", True)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", "1")
     monkeypatch.setattr(prefill_workspace, "try_prefill_workspace", lambda args: "workspace")
 
     def vendor(*, layout, **kwargs):
