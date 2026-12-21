@@ -351,11 +351,24 @@ def _prepare_decode_attention_oot(qwen, importer):
 
         @property
         def enable_fused_gdn_spec_decode(self):
+            if getattr(self, "_hcu_gdn_replay", None) is not None:
+                return True
             return self._hcu_core_fused_spec_decode and gdn_core_fused_mtp_allowed()
 
         @enable_fused_gdn_spec_decode.setter
         def enable_fused_gdn_spec_decode(self, enabled):
             self._hcu_core_fused_spec_decode = enabled
+
+        def _forward_core_fused_norm(self, mixed_qkv, b, a, output_gate, core_attn_out):
+            replay = getattr(self, "_hcu_gdn_replay", None)
+            if replay is not None:
+                if replay.decode(self, mixed_qkv, b, a, output_gate, core_attn_out):
+                    return
+                # Core's packed path splits off the gate, leaving strided QKV.
+                mixed_qkv = mixed_qkv.contiguous()
+            return super()._forward_core_fused_norm(
+                mixed_qkv, b, a, output_gate, core_attn_out
+            )
 
         def _can_use_fused_gdn_mtp_decode(self, attn_metadata):
             return (gdn_core_fused_mtp_allowed()

@@ -74,4 +74,4 @@ where = ["src"]
 include = ["hcu_vllm_das", "hcu_vllm_das.*", "triton_tmp_dir"]
 
 [tool.setuptools.package-data]
-hcu_vllm_das = ["csrc/*.cpp", "csrc/*.cu"]
+hcu_vllm_das = ["csrc/*.cpp", "csrc/*.cu", "csrc/gdn_conv_ssm_mtp_decode/*.hip"]

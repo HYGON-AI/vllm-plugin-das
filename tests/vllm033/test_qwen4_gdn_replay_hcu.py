@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compare accepted and checkpoint states against direct stores on gfx936."""
+
+import os
+from pathlib import Path
+
+import pytest
+import torch
+
+
+@pytest.mark.hcu
+@pytest.mark.skipif(os.getenv("VLLM033_HCU_TEST") != "1", reason="requires HCU")
+def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
+    import subprocess
+    from types import SimpleNamespace as NS
+
+    import numpy as np
+    import vllm.forward_context as context
+    from hcu_vllm_das import qwen4_gdn_replay as ops
+    from vllm.model_executor.layers.mamba import mamba_utils
+
+    library = ops._LIBRARY
+    if not library.is_file():
+        source = (
+            Path(ops.__file__).parent
+            / "csrc/gdn_conv_ssm_mtp_decode/gdn_conv_ssm_mtp_nt.hip"
+        )
+        library = tmp_path / library.name
+        subprocess.run(
+            [
+                "hipcc",
+                "-x",
+                "hip",
+                "--offload-arch=gfx936",
+                "-O3",
+                "-std=c++17",
+                "-fPIC",
+                "-shared",
+                str(source),
+                "-o",
+                str(library),
+            ],
+            check=True,
+        )
+        monkeypatch.setattr(ops, "_LIBRARY", library)
+
+    metadata = NS(
+        num_prefills=0,
+        num_decodes=0,
+        spec_sequence_masks=True,
+        num_spec_decodes=8,
+        num_actual_tokens=32,
+    )
+    monkeypatch.setattr(mamba_utils, "is_conv_state_dim_first", lambda: True)
+    monkeypatch.setattr(
+        context, "get_forward_context", lambda: NS(attn_metadata={"l0": metadata})
+    )
+    layer = NS(
+        _hcu_gdn_decode_owner=True,
+        prefix="l0",
+        gqa_interleaved_layout=False,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_kernel_size=4,
+        norm=NS(norm_before_gate=True, bias=None, group_size=None, activation="silu"),
+        layer_norm_epsilon=1e-6,
+        num_k_heads=16,
+        num_v_heads=32,
+        tp_size=1,
+        conv1d=NS(bias=None),
+        activation="silu",
+    )
+    device = torch.device("cuda", torch.cuda.current_device())
+    replay = ops._Replay(NS(modules=lambda: [layer]), 8, device)
+    batch = NS(
+        num_reqs_after_padding=8,
+        num_tokens_after_padding=32,
+        decode_graph_eligible=True,
+        num_draft_tokens=24,
+        num_draft_tokens_per_req=np.full(8, 3),
+    )
+
+    def rand(*shape):
+        return torch.randn(*shape, device=device, dtype=torch.bfloat16)
+
+    slots = torch.arange(1, 33, dtype=torch.int32, device=device).view(8, 4)
+    counts = torch.arange(8, dtype=torch.int32, device=device) % 4 + 1
+    mapping = torch.arange(7, -1, -1, device=device)
+    computed = torch.arange(2176, 2184, device=device, dtype=torch.int32)
+    inputs = {
+        "raw_qkv": rand(32, 8192),
+        "conv_state": rand(33, 8192, 6),
+        "conv_weight": rand(8192, 4),
+        "a": rand(32, 32),
+        "b": rand(32, 32),
+        "A_log": torch.zeros(32, device=device),
+        "dt_bias": torch.zeros(32, device=device),
+        "state_indices": slots,
+        "num_accepted_tokens": counts.flip(0),
+        "cu_seqlens": torch.arange(0, 33, 4, device=device, dtype=torch.int32),
+        "ssm_state": torch.randn(33, 32, 128, 128, device=device),
+        "output_gate": rand(32, 32, 128),
+        "norm_weight": torch.ones(128, device=device),
+        "out": rand(32, 32, 128),
+    }
+
+    def run(values, *, direct=False):
+        metadata.spec_state_indices_tensor = values["state_indices"]
+        metadata.spec_query_start_loc = values["cu_seqlens"]
+        metadata.num_accepted_tokens = values["num_accepted_tokens"]
+        layer.kv_cache = (values["conv_state"], values["ssm_state"])
+        layer.conv1d.weight = values["conv_weight"].unsqueeze(1)
+        layer.norm.weight = values["norm_weight"]
+        layer.dt_bias = values["dt_bias"]
+        layer.A_log = values["A_log"]
+        runner = layer._hcu_gdn_replay
+        if direct:
+            # Null replay pointers select direct per-token state stores.
+            from copy import copy
+
+            runner = copy(runner)
+            runner.launch = lambda *args: replay.launch(*args[:-2], 0, 0)
+        assert runner.decode(
+            layer,
+            values["raw_qkv"],
+            values["b"],
+            values["a"],
+            values["output_gate"],
+            values["out"],
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(inputs)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run(inputs)
+
+    for offset in range(4):
+        inputs["raw_qkv"].normal_()
+        computed.add_(1)
+        if offset == 3:
+            # Padded last row, short penultimate row (direct stores).
+            inputs["cu_seqlens"][-2:].fill_(27)
+            counts[-2] = 3
+        direct = {k: v.clone() for k, v in inputs.items()}
+        original = inputs["ssm_state"].clone()
+        run(direct, direct=True)
+        replay.begin(batch)
+        graph.replay()
+        recorded = replay.rows[0, :, 0] != 0
+        assert recorded.sum().item() == (6 if offset == 3 else 8)
+        torch.testing.assert_close(
+            inputs["ssm_state"][:25], original[:25], rtol=0, atol=0
+        )
+        replay.finish(mapping, counts, computed, 2176)
+        for key in ("out", "conv_state"):
+            torch.testing.assert_close(inputs[key], direct[key], rtol=0, atol=0)
+        boundary = counts - 1 - computed[mapping] % 2176
+        for i in range(7 if offset == 3 else 8):
+            for pos in {counts[i].item() - 1, boundary[i].item()}:
+                if pos >= 0:
+                    slot = slots[i, pos]
+                    torch.testing.assert_close(
+                        inputs["ssm_state"][slot],
+                        direct["ssm_state"][slot],
+                        rtol=0,
+                        atol=0,
+                    )
+        # An intervening prefill must not consume the previous graph's rows.
+        replay.begin(NS(num_reqs_after_padding=8, decode_graph_eligible=False))
+        assert not replay.active
+        replay.finish(mapping, torch.zeros_like(counts), computed, 2176)
+        replay.begin(batch)
+        assert not replay.rows.any()
