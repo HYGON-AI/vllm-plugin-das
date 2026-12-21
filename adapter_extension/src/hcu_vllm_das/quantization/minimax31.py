@@ -257,7 +257,7 @@ def restore_minimax31_scratch(model, device):
              if type(m).__name__ == "MiniMaxM3Model"
              and type(m).__module__ == "vllm.models.minimax_m3.amd.model"]
     if len(roots) != 1:
-        raise RuntimeError("expected exactly one AMD MiniMax M3 model scratch owner")
+        raise RuntimeError("expected exactly one MiniMax M3 model scratch owner")
     root = roots[0]
     old = root.topk_indices_buffer
     if old is None or not old.is_meta:
