@@ -53,6 +53,7 @@ def qualified_geometry(moe, layer):
         and parallel.ep_size == 8
         and parallel.tp_size == 1
         and parallel.dp_size == 1
+        and getattr(parallel, "pcp_size", 1) == 1
         and parallel.all2all_backend == "allgather_reducescatter"
     )
 

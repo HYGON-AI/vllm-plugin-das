@@ -99,13 +99,12 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
                 "packed SlimQuant requires Core derived-buffer reload APIs and weight-update preflight"
             )
         parallel = moe.moe_parallel_config
-        unsupported = any(
-            getattr(parallel, name, 1) != 1
-            for name in ("pcp_size", "sp_size")
-        )
-        # Preserve Core's supported DP all-gather/reduce-scatter dispatch.
-        if parallel.dp_size > 1:
+        pcp_size = getattr(parallel, "pcp_size", 1)
+        unsupported = getattr(parallel, "sp_size", 1) != 1
+        if parallel.dp_size > 1 or pcp_size > 1:
             unsupported |= not parallel.use_ag_rs_all2all_kernels
+        if pcp_size > 1:
+            unsupported |= parallel.ep_size != parallel.dp_size * pcp_size
         unsupported |= bool(parallel.enable_eplb)
         if parallel.use_ep:
             # Local AITER outputs require a reducing dispatcher even for DP1.
@@ -134,10 +133,11 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         if unsupported:
             raise ValueError(
                 "Packed SlimQuant requires SiLU with plain TP or rank-local EP, "
-                "using allgather_reducescatter for EP/DP, without bias, "
-                "activation overrides, LoRA, PCP, SP or EPLB"
+                "using allgather_reducescatter for EP/DP/PCP, without bias, "
+                "activation overrides, LoRA, SP or EPLB"
             )
         self._use_ep = parallel.use_ep
+        self._dispatch_pcp = pcp_size > 1 and parallel.dp_size == 1
         self._provider = None
         self._legacy_moec = None
 
@@ -455,6 +455,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         shared_experts=None,
         shared_experts_input=None,
     ):
+        """Core 0.33 dispatches DP batches, but leaves DP1 PCP/EP routes local."""
         lifecycle.check_health()
         if self._provider is None or not layer._slimquant_ready:
             raise RuntimeError(
@@ -476,6 +477,17 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             raise ValueError("packed SlimQuant route metadata is incompatible")
         # Core has already scheduled shared experts and merges/reduces its
         # output after this routed-only return. Do not execute them twice.
+        group = None
+        if self._dispatch_pcp:
+            from vllm.distributed import get_ep_group
+
+            group = get_ep_group()
+            expected_rows = x.shape[0] * self.moe.moe_parallel_config.pcp_size
+            x, topk_weights, topk_ids = group.dispatch(
+                x, topk_weights.contiguous(), topk_ids.contiguous()
+            )
+            if x.shape[0] != expected_rows:
+                raise RuntimeError("Packed SlimQuant PCP dispatch missed peer rows")
         if self._use_ep:
             topk_ids = map_packed_ep_expert_ids(topk_ids, layer.expert_map)
         x, topk_weights, topk_ids = prepare_packed_provider_inputs(
@@ -484,7 +496,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         if self._legacy_moec is not None:
             return self._legacy_moec(x, topk_weights, topk_ids)
         p1, p2, prepared = self._prepared
-        return self._provider(
+        output = self._provider(
             x,
             p1,
             p2,
@@ -496,3 +508,4 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             activation="silu",
             prepared=prepared,
         )
+        return group.combine(output) if group is not None else output

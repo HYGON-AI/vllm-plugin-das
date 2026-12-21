@@ -28,9 +28,14 @@ def activate(context) -> None:
     if not checkpoint_on:
         return
 
-    from . import mamba_checkpoint_cache, mamba_prefill_checkpoint
+    from . import (
+        mamba_checkpoint_cache,
+        mamba_checkpoint_step,
+        mamba_prefill_checkpoint,
+    )
 
     mamba_checkpoint_cache.apply_all()
+    mamba_checkpoint_step.apply_worker_patches()
     mamba_prefill_checkpoint.patch_gdn()
     mamba_prefill_checkpoint.patch_ple()
 

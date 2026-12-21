@@ -33,6 +33,7 @@ def geometry():
     ("parallel", "ep_size", 4),
     ("parallel", "tp_size", 2),
     ("parallel", "dp_size", 2),
+    ("parallel", "pcp_size", 8),
     ("parallel", "all2all_backend", "deepep_high_throughput"),
 ])
 def test_only_qualified_geometry(owner, name, value):
