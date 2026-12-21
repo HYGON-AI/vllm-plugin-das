@@ -407,6 +407,22 @@ def test_image_validation_runs_portable_and_hcu_contracts() -> None:
     ) in command
 
 
+def test_image_validation_runs_qwen3_triton_on_published_digest() -> None:
+    job = _workflow("validate-docker-image.yml")["jobs"]["validate"]
+    step = _named_step(job, "Run Qwen3-32B Triton first-token regression on gfx936")
+    assert "bw1000" in job["runs-on"]
+    assert step["env"]["DIGEST_IMAGE"] == "${{ steps.image.outputs.digest }}"
+    assert "continue-on-error" not in step
+    assert "if" not in step
+    command = step["run"]
+    assert '--entrypoint /bin/bash "$DIGEST_IMAGE"' in command
+    assert "--network none" in command
+    assert '"$model_dir:/model:ro"' in command
+    assert "run_release_wheel_tests.py" in command
+    assert "--mode qwen3-triton" in command
+    assert 'exit "$result"' in command
+
+
 def test_nightly_and_patch_coverage_use_v0281_environment() -> None:
     nightly = _workflow("nightly-hcu.yml")
     patch_coverage = _workflow("patch-coverage.yml")
