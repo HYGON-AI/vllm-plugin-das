@@ -20,7 +20,7 @@ def make_inputs(n, dtype):
     return q, k.to(dtype).to(BF), v.to(dtype).to(BF)
 
 
-def run(inputs, dtype, batch, mixed=False):
+def run(inputs, dtype, batch, mixed=False, *, target=None):
     q0, k0, v0 = inputs
     n = len(k0)
     pages = (n + 63) // 64
@@ -30,11 +30,24 @@ def run(inputs, dtype, batch, mixed=False):
     t = torch.arange(n)
     cache[table[:, t // 64], 0, :, t % 64, :] = k0
     cache[table[:, t // 64], 1, :, t % 64, :] = v0
+    slot = 0 if target is None else target
+    qlens = [72 if mixed else 1] * batch
+    klens = [72 if mixed else n] * batch
+    qlens[slot], klens[slot] = 1, n
+    offset = sum(qlens[:slot])
+    q = q0.expand(sum(qlens), -1, -1).clone()
+    if target is not None:
+        # Preserve the target exactly, with distinct deterministic neighbours.
+        generator = torch.Generator().manual_seed(735 + n)
+        q.normal_(generator=generator)
+        q[offset] = q0
+        blocks = cache.view(batch, pages, 2, 4, 64, 128)
+        for index in range(batch):
+            if index != slot:
+                blocks[index].normal_(generator=generator)
     k, v = cache.to(dtype).cuda().unbind(1)
     assert k.shape[1:] == (4, 64, 128)
-    qlens = [1] + [72 if mixed else 1] * (batch - 1)
-    klens = [n] + [72 if mixed else n] * (batch - 1)
-    q = q0.expand(sum(qlens), -1, -1).contiguous().cuda()
+    q = q.cuda()
     scale = torch.ones(1, device="cuda", dtype=torch.float32)
     out = torch.full_like(q, float("nan"))
     flash_attn_varlen_func(
@@ -58,7 +71,7 @@ def run(inputs, dtype, batch, mixed=False):
         v_descale=scale,
         num_splits=0,
     )
-    y = out[0].cpu()
+    y = out[offset].cpu()
     assert y.dtype == BF and y.isfinite().all()
     return y
 
@@ -112,8 +125,15 @@ if __name__ == "__main__":
             inputs = make_inputs(n, dt)
             ref = run(inputs, dt, 1)
             cases = [("decode", b) for b in (1, 2, 4, 8, 10, 12, 16, 32, 64)]
-            for mode, b in [*cases, ("mixed", 4), ("repeat", 1)]:
-                y = run(inputs, dt, b, mixed=mode == "mixed")
+            controls = [("decode-moved", 4), ("mixed-moved", 4)]
+            for mode, b in [*cases, ("mixed", 4), ("repeat", 1), *controls]:
+                y = run(
+                    inputs,
+                    dt,
+                    b,
+                    mixed=mode.startswith("mixed"),
+                    target=2 if mode.endswith("-moved") else None,
+                )
                 report(ref, y, mode, b)
                 if not torch.equal(ref.view(torch.int16), y.view(torch.int16)):
                     failures.append((str(dt), n, mode, b))

@@ -423,7 +423,85 @@ def test_image_validation_runs_qwen3_fa_on_published_digest() -> None:
     assert "FA_BATCH_INVARIANCE_ENABLE=1" in command
     assert "VLLM_BATCH_INVARIANT=1" in command
     assert "repro_public.py --sweep --check" in command
+    assert "-eq 260" in command
     assert 'exit "$result"' in command
+
+
+@pytest.mark.parametrize("fault", ["none", "repeat", "rotate", "same", "salted"])
+def test_qwen3_fa_reference_checks(fault):
+    from tests.integration.server.test_qwen3_fa_bi import _cases, _compare
+
+    shared = {
+        (case, repeat, q, slot): q
+        for case, repeat, batch in _cases()
+        for slot, q in enumerate(batch)
+    }
+    salted = shared.copy()
+    keys = {
+        "none": [],
+        "repeat": [("single", 1, 1, 0), ("fixed", 1, 1, 1)],
+        "rotate": [("rotate", 3, 0, 1)],
+        "same": [("same", 2, 1, 1)],
+        "salted": [("fixed", 0, 2, 2)],
+    }[fault]
+    for key in keys:
+        salted[key] = -1
+        if fault != "salted":
+            shared[key] = -1
+    counts, failures = _compare(shared, salted)
+    assert counts["cross_round"] == (87 if fault == "salted" else 88)
+    assert counts["salted_vs_reference"] == 88 - len(keys)
+    rounds = ("salted", "cross_round") if fault == "salted" else ("default", "salted")
+    assert set(failures) == {(name, *key) for name in rounds for key in keys}
+
+
+@pytest.mark.parametrize(
+    "isolated, hits, error",
+    [
+        (False, 0, "missing prefix reuse"),
+        (True, 1, "salted cache hit"),
+        (True, None, "invalid cached_tokens"),
+        (True, 0, None),
+        (False, 64, None),
+    ],
+)
+def test_qwen3_fa_cache_controls(isolated, hits, error):
+    from types import SimpleNamespace
+
+    from tests.integration.server.test_qwen3_fa_bi import LIMIT, _run_round
+
+    def post(path, payload, timeout_s):
+        assert ("cache_salt" in payload) == isolated
+        prompts = payload["prompt"]
+        single = isinstance(prompts[0], int)
+        if single:
+            prompts = [prompts]
+        usage = {"completion_tokens": LIMIT * len(prompts)}
+        if hits is not None:
+            # Duplicate prompts can hit within one salted request.
+            cached = hits if single else (64 if prompts[0] == prompts[1] else 0)
+            usage["prompt_tokens_details"] = {"cached_tokens": cached}
+        choices = [
+            {
+                "index": i,
+                "prompt_token_ids": p,
+                "token_ids": [1] * LIMIT,
+                "logprobs": {"token_logprobs": [-0.25] * LIMIT},
+                "finish_reason": "length",
+                "text": "ok",
+            }
+            for i, p in enumerate(prompts)
+        ]
+        return SimpleNamespace(status=200, body={"choices": choices, "usage": usage})
+
+    server = SimpleNamespace(model_name="test", post=post)
+    prompts = [[q] * 72 for q in range(4)]
+    if error:
+        with pytest.raises(AssertionError, match=error):
+            _run_round(server, prompts, isolated=isolated)
+    else:
+        rows, total = _run_round(server, prompts, isolated=isolated)
+        assert len(rows) == 88 and total > 0
 
 
 def test_nightly_and_patch_coverage_use_v0281_environment() -> None:

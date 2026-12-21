@@ -114,14 +114,19 @@ python3 -I .github/scripts/hcu_ci/run_release_wheel_tests.py \
   BHSD pages, 32 query heads, 4 KV heads and head dimension 128. For each
   cache dtype it compares the first request's BF16 output bits with BS1
   over 10 lengths, 8 other decode batch sizes and mixed queries [1,72,72,72].
-  CI repeats the sweep in a new process and compares all 220 output hashes,
+  Additional decode and mixed controls move the target to slot 2 with
+  distinct neighbouring Q/K/V data. The mixed target starts at query row 144.
+  CI repeats the sweep in a new process and compares all 260 output hashes,
   including BS1 and repeat controls. The operator test needs no model.
 - **Server**. Each KV dtype (BF16 via auto, FP8 E5M2) runs independently
   with FLASH_ATTN, HND, TP2, prefix caching, seed 42 and greedy generation.
   Each round has 31 HTTP calls and 88 completions of 256 tokens. Check
   12/12 matched single versus four-prompt pairs in each round and 88/88
   corresponding outputs across rounds, including slot rotations and repeated
-  prompts. The second round sets one unique cache salt per HTTP call.
+  prompts. All 88 outputs in each round must also match the first default
+  singleton for their prompt. Repeated default singletons must hit the cache.
+  The second round sets one unique cache salt per HTTP call and requires
+  zero cache hits for every singleton.
   Prompts in the same call may still reuse cache. Compare token IDs, text,
   raw logprobs (numeric equality and FP32 bits), finish and stop reasons.
   A four-prompt call does not guarantee a specific internal scheduler batch.

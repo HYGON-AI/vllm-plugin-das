@@ -211,7 +211,7 @@ jobs:
                 python3 -I /vllm-plugin-das/tests/integration/server/repro_public.py --sweep --check \
                   | tee "/results/operator-$run.log"
                 grep " sha256 " "/results/operator-$run.log" > "/results/operator-$run.hashes"
-                test "$(wc -l < "/results/operator-$run.hashes")" -eq 220
+                test "$(wc -l < "/results/operator-$run.hashes")" -eq 260
               done
               diff -u /results/operator-1.hashes /results/operator-2.hashes
               python3 -I /vllm-plugin-das/.github/scripts/hcu_ci/run_release_wheel_tests.py \

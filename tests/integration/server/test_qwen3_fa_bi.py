@@ -79,7 +79,16 @@ def _run_round(server: OpenAIServer, questions, *, isolated: bool):
         assert response.status == 200, (case, repeat, response.status, server.log_path)
         usage = response.body["usage"]
         assert usage["completion_tokens"] == LIMIT * len(batch)
-        cached += (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+        hits = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        context = (isolated, case, repeat, batch, hits)
+        assert type(hits) is int and hits >= 0, ("invalid cached_tokens", context)
+        # Only singletons exclude legitimate reuse within the same HTTP call.
+        if case == "single":
+            if isolated:
+                assert hits == 0, ("salted cache hit", context)
+            elif repeat:
+                assert hits > 0, ("missing prefix reuse", context)
+        cached += hits
         choices = sorted(response.body["choices"], key=lambda c: c["index"])
         assert [c["index"] for c in choices] == list(range(len(batch)))
         for slot, choice in enumerate(choices):
@@ -95,16 +104,19 @@ def _compare(shared, isolated):
     counts = {}
     failures = []
     for name, rows in (("default", shared), ("salted", isolated)):
-        matches = []
+        matches = 0
+        fixed_matches = 0
         for key, row in rows.items():
             case, repeat, q, _ = key
+            # Use a stable reference even if both rounds drift at the same repeat.
+            if row == shared["single", 0, q, 0]:
+                matches += 1
+            else:
+                failures.append((name, *key))
             if case == "fixed":
-                equal = row == rows["single", repeat, q, 0]
-                matches.append(equal)
-                if not equal:
-                    failures.append((name, *key))
-        assert len(matches) == 12
-        counts[name + "_single_vs_fixed"] = sum(matches)
+                fixed_matches += row == rows["single", repeat, q, 0]
+        counts[name + "_single_vs_fixed"] = fixed_matches
+        counts[name + "_vs_reference"] = matches
     mismatches = [key for key in shared if shared[key] != isolated[key]]
     counts["cross_round"] = len(shared) - len(mismatches)
     failures.extend(("cross_round", *key) for key in mismatches)
