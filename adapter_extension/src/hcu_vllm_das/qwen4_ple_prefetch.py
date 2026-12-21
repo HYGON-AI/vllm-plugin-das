@@ -110,7 +110,7 @@ def _ensure_prefetch_state(ngram) -> None:
             * ngram._hcu_prefetch_rows_buffer.element_size()
         )
         logger.info(
-            "Qwen4Exp AMD PLE UVA prefetch active: %.3f MiB workspace for %s "
+            "Qwen4Exp PLE UVA prefetch active: %.3f MiB workspace for %s "
             "(ids=%s, rows=%s)",
             ws_bytes / (1024**2),
             ngram.layer_name,
@@ -526,5 +526,5 @@ def install() -> bool:
         _patch_amd_ple_layer(amd_ple_mod)
         _patch_cudagraph_wrapper(cg_mod)
         _INSTALLED = True
-        logger.info("Installed HCU Qwen4Exp AMD PLE async prefetch stream")
+        logger.info("Installed HCU Qwen4Exp PLE async prefetch stream")
         return True
