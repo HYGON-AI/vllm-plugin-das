@@ -81,32 +81,29 @@ class PrefillHandoffReceiver:
             fence = self._fences[step] = asyncio.get_running_loop().create_future()
         return fence
 
-    def record_fence(self, step, event, registration):
+    def record_fence(self, step, event, registration, *, fallback=False):
         if step > self._retired:
             fence = self._fence(step)
             if not fence.done():
-                fence.set_result((event, registration))
+                fence.set_result((event, registration, fallback))
 
     def _submit(self, handoff):
         step = handoff.step
         if step <= self._retired or step in self._submitted:
             return
         self._submitted.add(step)
-        # The first arrival owns the step. In particular, a fallback queued
-        # after wake must retain the original fence's registration even if
-        # another sleep happens before the task runs.
-        fence = self._fence(step)
-        registration = fence.result()[1] if fence.done() else self._current_registration()
-        task = asyncio.create_task(self._publish_after_write(handoff, fence, registration))
+        task = asyncio.create_task(self._publish_after_write(
+            handoff, self._fence(step), self._current_registration()))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
     async def _publish_after_write(self, handoff, fence, registration):
-        event, written_under = await fence
-        # An already queued pre-sleep fence callback can run after the IPC
-        # message. Never promote that fence to the current registration.
-        if registration is self._current_registration():
-            registration = written_under
+        event, fence_registration, fallback = await fence
+        # The original GPU fence identifies the write. A fallback only orders
+        # previous stores, so keep the earlier of IPC admission and fallback
+        # recording. Both can be stale by the time this coroutine runs.
+        if not fallback or fence_registration.generation < registration.generation:
+            registration = fence_registration
         # Even discarded pages must not be recycled while GPU stores are
         # pending. Let the owner retire the allocation once the fence signals.
         while not event.query():
@@ -119,7 +116,7 @@ class PrefillHandoffReceiver:
         if step <= self._retired:
             return
         for handoff in handoffs:
-            self.record_fence(handoff.step, fallback_event, registration)
+            self.record_fence(handoff.step, fallback_event, registration, fallback=True)
             self._submit(handoff)
         self._retired = step
         self._submitted = {s for s in self._submitted if s > step}

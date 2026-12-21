@@ -6,6 +6,7 @@ import asyncio
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 import hashlib
+from itertools import count
 import secrets
 import threading
 
@@ -140,7 +141,12 @@ class Grants:
 class Registration:
     """Interlock registration changes on the main thread with transport workers."""
 
+    _generations = count()
+
     def __init__(self):
+        # Local ordering only. A delayed sender may observe multiple closed
+        # registrations and cannot tell which came first from open alone.
+        self.generation = next(self._generations)
         self.lock = threading.Condition()
         self.active = 0
         self.open = True

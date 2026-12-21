@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import patch
+import threading
 import time
 
 import pytest
@@ -402,6 +403,67 @@ def test_fast_handoff_cannot_publish_across_restore(arrival):
         assert not worker._registration.active
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('second_sleep', [False, True])
+@pytest.mark.parametrize('source', ['original', 'fallback', 'delayed_fallback'])
+def test_handoff_registration_survives_delayed_sender(source, second_sleep):
+    worker = bare_worker()
+    worker.pcp_rank = 0
+    worker.reqs_need_send = {}
+    worker.finished_sending_reqs = set()
+    worker.seen_base_addresses = []
+    worker._kv_unregistered = False
+    old = worker._registration
+    allocated, awake = threading.Event(), threading.Event()
+    queued, resume = threading.Event(), threading.Event()
+
+    async def sender():
+        worker.sender_loop = asyncio.get_running_loop()
+        receiver = m.PrefillHandoffReceiver(worker._publish_prefill_handoff, lambda: worker._registration)
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['p'] = ('t', [])
+        await worker.record_send_reqs(allocation)
+        send = worker.reqs_need_send['t']
+        message = NS(step=1, tables={'p': ('t', [[1]])})
+        event = NS(query=lambda: True)
+        if source == 'fallback':
+            receiver._submit(message)
+        allocated.set()
+        assert awake.wait(5)
+        if source != 'fallback':
+            # IPC arrives on the first wake, before the delayed GPU callback.
+            receiver._submit(message)
+        if source == 'original':
+            receiver.record_fence(1, event, old)
+        fallback = old if source == 'delayed_fallback' else worker._registration
+        receiver.retire(1, [message], event, fallback)
+        queued.set()
+        # Do not yield to the queued publication until the last wake.
+        assert resume.wait(5)
+        assert worker._classify_pull({'d': ('t', [])}, set()) == (['d'], [], [])
+        assert not await worker.fetch_finished_sending_reqs()
+        await asyncio.wait_for(asyncio.gather(*receiver._tasks), 5)
+        assert not send.ready.is_set() and not send.local_block_ids
+        assert 't' not in worker.reqs_need_send
+        assert await worker.fetch_finished_sending_reqs() == {'p'}
+        assert not await worker.fetch_finished_sending_reqs()
+
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(asyncio.run, sender())
+        try:
+            assert allocated.wait(5)
+            worker.unregister_kv_caches()
+            worker.restore_kv_caches()
+            awake.set()
+            assert queued.wait(5)
+            if second_sleep:
+                worker.unregister_kv_caches()
+                worker.restore_kv_caches()
+        finally:
+            awake.set()
+            resume.set()
+        result.result(10)
 
 
 @pytest.mark.parametrize('path', ['fast', 'fallback'])

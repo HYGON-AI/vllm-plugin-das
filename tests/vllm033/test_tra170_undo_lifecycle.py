@@ -8,6 +8,7 @@ from contextlib import nullcontext
 import copy
 from enum import Enum, auto
 import gc
+from itertools import count
 from pathlib import Path
 import threading
 import time
@@ -78,7 +79,7 @@ def worker_fixture():
     envs = NS(VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=480)
     core = NS(MooncakeConnectorWorker=CoreWorker, NULL_BLOCK_ID=0)
     cuda = NS(Event=Mock())
-    fence = load_definitions('mooncake_write_grant', {'Registration'}, threading=threading)
+    fence = load_definitions('mooncake_write_grant', {'Registration'}, threading=threading, count=count)
     module = load_definitions('mooncake_layer_split', {
         'OwnerWorker', 'PeerRegions', '_GrantState', '_as_int64_block_array', '_build_owner_transfer_params_sync',
     }, core=core, torch=NS(cuda=cuda), time=clock, envs=envs, asyncio=asyncio,
