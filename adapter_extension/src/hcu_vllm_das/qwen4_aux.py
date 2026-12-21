@@ -85,6 +85,10 @@ def _install_config():
             original(vllm_config)
         finally:
             vllm_config.speculative_config = spec
+        if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
+            from .qwen4_gdn_replay import configure
+
+            configure(vllm_config)
 
     compute_hash = SpeculativeConfig.compute_hash
 
@@ -360,3 +364,6 @@ def _install_model():
 def install():
     _install_config()
     _install_model()
+    from .qwen4_gdn_replay import install
+
+    install()

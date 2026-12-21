@@ -307,13 +307,17 @@ def _load_gdn_conv_ssm_mtp_nt():
         + [ctypes.c_void_p]
     )
     launch_fn.restype = ctypes.c_int
+    replay_fn = getattr(lib, "gdn_conv_ssm_mtp_nt_launch_v2", None)
+    if replay_fn is not None:
+        replay_fn.argtypes = [*launch_fn.argtypes, ctypes.c_void_p, ctypes.c_void_p]
+        replay_fn.restype = ctypes.c_int
 
     if not hasattr(torch.ops, "hcu_gdn_nt") or not hasattr(
         torch.ops.hcu_gdn_nt, "fused_gdn_conv_ssm_mtp_decode"
     ):
         @torch.library.custom_op(
             "hcu_gdn_nt::fused_gdn_conv_ssm_mtp_decode",
-            mutates_args=("conv_state", "ssm_state", "out"),
+            mutates_args=("conv_state", "ssm_state", "out", "rows", "history"),
         )
         def _gdn_nt_op(
             raw_qkv: torch.Tensor,
@@ -336,6 +340,8 @@ def _load_gdn_conv_ssm_mtp_nt():
             norm_eps: float,
             apply_silu: bool,
             output_gate_activation: str,
+            rows: torch.Tensor | None = None,
+            history: torch.Tensor | None = None,
         ) -> None:
             L = int(raw_qkv.size(0))
             num_reqs = int(state_indices.size(0))
@@ -354,7 +360,15 @@ def _load_gdn_conv_ssm_mtp_nt():
             ssm_is_fp32 = 1 if ssm_state.dtype == torch.float32 else 0
             use_sigmoid = 1 if output_gate_activation == "sigmoid" else 0
             stream = torch.cuda.current_stream(raw_qkv.device).cuda_stream
-            rc = launch_fn(
+            launch = launch_fn
+            extra = ()
+            if rows is not None:
+                from .qwen4_gdn_replay import validate_buffers
+
+                validate_buffers(rows, history, ssm_state, num_reqs)
+                launch = replay_fn
+                extra = (rows.data_ptr(), history.data_ptr())
+            rc = launch(
                 raw_qkv.data_ptr(),
                 conv_state.data_ptr(),
                 conv_weight.data_ptr(),
@@ -398,6 +412,7 @@ def _load_gdn_conv_ssm_mtp_nt():
                 int(output_gate.stride(0)),
                 int(ssm_state.stride(0)),
                 stream,
+                *extra,
             )
             if rc != 0:
                 raise RuntimeError(f"gdn_conv_ssm_mtp_nt_launch failed with rc={rc}")
@@ -407,7 +422,7 @@ def _load_gdn_conv_ssm_mtp_nt():
             raw_qkv, conv_state, conv_weight, conv_bias, a, b, A_log, dt_bias,
             state_indices, cu_seqlens, num_accepted_tokens, ssm_state,
             output_gate, norm_weight, out, max_query_len, scale, norm_eps,
-            apply_silu, output_gate_activation,
+            apply_silu, output_gate_activation, rows=None, history=None,
         ) -> None:
             return None
 
@@ -432,6 +447,7 @@ def _load_gdn_conv_ssm_mtp_nt():
         norm_eps: float = 1e-6,
         apply_silu: bool = True,
         output_gate_activation: str = "sigmoid",
+        replay=None,
     ) -> torch.Tensor:
         if scale is None:
             scale = 1.0 / math.sqrt(128.0)
@@ -444,11 +460,13 @@ def _load_gdn_conv_ssm_mtp_nt():
             state_indices, cu_seqlens, num_accepted_tokens, ssm_state,
             output_gate, norm_weight, out, int(max_query_len), float(scale),
             float(norm_eps), bool(apply_silu), str(output_gate_activation),
+            *(replay or ()),
         )
         return out
 
     logger.info("Qwen4 enabled pure-HIP NT float4 gdn_conv_ssm_mtp_decode (%s)", lib_path)
     fused_gdn_conv_ssm_mtp_nt_decode._hcu_nt = True
+    fused_gdn_conv_ssm_mtp_nt_decode._replay_lib = lib if replay_fn else None
     return fused_gdn_conv_ssm_mtp_nt_decode
 
 
@@ -650,7 +668,21 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
         if gate_act == "swish":
             gate_act = "silu"
 
+        replay_args = {}
+        replay = getattr(self, "_hcu_gdn_replay", None)
+        if replay is not None:
+            from .qwen4_gdn_replay import MIN_BATCH
+
+            if (
+                MIN_BATCH <= num_requests <= replay[0].size(0)
+                and state_indices.size(1) == 4
+                and attn_metadata.num_prefills == 0
+                and attn_metadata.num_decodes == 0
+            ):
+                replay_args["replay"] = replay
+
         fused_fn(
+            **replay_args,
             raw_qkv=mixed_qkv[:num_actual_tokens],
             conv_state=conv_state,
             conv_weight=conv_weights,

@@ -442,3 +442,80 @@ def test_dflash_target_layer_offset():
         "target_layer_ids": [19, 23, 27, 31, 35]
     }
     assert get_eagle3_aux_layers_from_config(cfg) == (20, 24, 28, 32, 36)
+
+
+def _replay_config():
+    return NS(
+        speculative_config=NS(method="dflash", num_speculative_tokens=3),
+        parallel_config=NS(
+            tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1
+        ),
+        cache_config=NS(
+            enable_prefix_caching=True, replayssm_buffer_len=16, use_replayssm=True
+        ),
+        use_v2_model_runner=True,
+        kv_transfer_config=None,
+        scheduler_config=NS(max_num_seqs=64),
+        additional_config={"existing": True},
+    )
+
+
+def test_replay_owns_state_and_separates_compile_key():
+    from hcu_vllm_das.qwen4_gdn_replay import configure
+
+    cfg = _replay_config()
+    configure(cfg)
+    assert cfg.cache_config._hcu_qwen4_replay
+    assert not cfg.cache_config.use_replayssm
+    assert cfg.additional_config == {"existing": True, "hcu_qwen4_replay": True}
+
+
+@pytest.mark.parametrize(
+    "part,key,value",
+    [
+        ("parallel_config", "tensor_parallel_size", 2),
+        ("parallel_config", "data_parallel_size", 2),
+        ("parallel_config", "enable_dbo", True),
+        ("cache_config", "enable_prefix_caching", False),
+        ("cache_config", "replayssm_buffer_len", 8),
+        ("cache_config", "kv_offloading_size", 8),
+        ("cache_config", "mamba_ssm_cache_dtype", "bfloat16"),
+        ("speculative_config", "num_speculative_tokens", 5),
+        ("speculative_config", "method", "mtp"),
+        ("scheduler_config", "max_num_seqs", 128),
+        (None, "use_v2_model_runner", False),
+        (None, "kv_transfer_config", object()),
+    ],
+)
+def test_replay_rejects_unsupported_configs_without_mutation(part, key, value):
+    from hcu_vllm_das.qwen4_gdn_replay import configure
+
+    cfg = _replay_config()
+    setattr(getattr(cfg, part) if part else cfg, key, value)
+    with pytest.raises(ValueError, match="Qwen4"):
+        configure(cfg)
+    assert cfg.additional_config == {"existing": True}
+    assert cfg.cache_config.use_replayssm
+
+
+def test_replay_layout_and_padded_graph():
+    from hcu_vllm_das.qwen4_gdn_replay import _Replay, validate_buffers
+
+    replay = _Replay.__new__(_Replay)
+    replay.rows = torch.ones(1, 8, 5, dtype=torch.int64)
+    replay.begin(NS(num_reqs_after_padding=4, num_tokens_after_padding=16))
+    assert not replay.active
+    replay.begin(NS(num_reqs_after_padding=8, num_tokens_after_padding=32))
+    assert replay.active and not replay.rows.any()
+    rows = replay.rows[0]
+    hist = torch.empty(8, 4, 32, 260)
+    state = torch.empty(1, 32, 128, 128)
+    validate_buffers(rows, hist, state, 8)
+    for args in [
+        (rows, hist, state, 9),
+        (rows, hist[..., :259], state, 8),
+        (rows, hist, state.transpose(2, 3), 8),
+        (rows.int(), hist, state, 8),
+    ]:
+        with pytest.raises(ValueError):
+            validate_buffers(*args)
