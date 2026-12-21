@@ -96,6 +96,131 @@ def test_other_methods_use_core(patched, method):
     assert compute(cfg) == "original"
 
 
+@pytest.fixture
+def installed(monkeypatch):
+    from vllm.models.qwen4_exp.amd import model as core
+
+    class Model(torch.nn.Module):
+        def __init__(self, *, vllm_config):
+            super().__init__()
+            self.layers = range(40)
+
+    class Wrapper:
+        has_own_lm_head = has_own_embed_tokens = False
+
+    # Install the production patches without modifying Core classes globally.
+    class Decoder(core.Qwen4ExpDecoderLayer):
+        pass
+
+    monkeypatch.setattr(core, "Qwen4ExpModel", Model)
+    monkeypatch.setattr(core, "Qwen4ExpDecoderLayer", Decoder)
+    monkeypatch.setattr(core, "Qwen4ExpForCausalLM", Wrapper)
+    monkeypatch.setattr(
+        core, "Qwen4ExpForConditionalGeneration", type("MM", (Wrapper,), {})
+    )
+    aux._install_model()
+    aux._install_model()
+    return core
+
+
+def test_hc_mix_preserves_decoder_prefetch(installed, monkeypatch):
+    from vllm.model_executor.offloader.prefetch import PrefetchOffloader
+
+    events = []
+    for name in ("wait_prefetch", "start_prefetch"):
+        monkeypatch.setattr(
+            torch.ops.vllm,
+            name,
+            lambda tensor, idx, name=name: events.append((name, idx)),
+            raising=False,
+        )
+
+    class TracedLayer(Layer):
+        def linear_attn(self, hidden_states):
+            events.append(("compute", self.idx))
+            return super().linear_attn(hidden_states)
+
+    layers = [TracedLayer(), TracedLayer()]
+    offloader = NS(prefetch_step=1, module_offloaders=layers)
+    for idx, layer in enumerate(layers):
+        layer.idx = idx
+        PrefetchOffloader._hook_module_forward(offloader, idx, layer)
+    model = NS(
+        layers=layers,
+        _hcu_aux_source="hc_mix",
+        _aux_hidden_state_layers=(0,),
+        use_hc_sequence_parallel=False,
+        config=NS(hc_count=2, hidden_size=1),
+        hyper_connection_mixer=Mixer(),
+    )
+    ids = torch.arange(2)
+    for _ in range(2):
+        _, taps = aux._forward(
+            model,
+            ids,
+            ids,
+            inputs_embeds=ids.float()[:, None],
+            query_start_loc=ids,
+            ngram_context=ids,
+        )
+        torch.testing.assert_close(taps[0], layers[0].seen)
+    assert (
+        events
+        == [
+            ("wait_prefetch", 0),
+            ("compute", 0),
+            ("start_prefetch", 1),
+            ("wait_prefetch", 1),
+            ("compute", 1),
+            ("start_prefetch", 0),
+        ]
+        * 2
+    )
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize(
+    "method, native, explicit, expected",
+    [
+        ("dflash", True, None, (0, 10, 20, 30, 39)),
+        ("dflash", True, [3, 5], (4, 6)),
+        ("dflash", False, None, (2, 20, 37)),
+        ("dspark", False, None, (2, 20, 37)),
+    ],
+)
+def test_default_aux_layers(installed, multimodal, method, native, explicit, expected):
+    from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+        set_eagle3_aux_hidden_state_layers,
+    )
+
+    cfg = spec(method, "hc_mix")
+    if native:
+        cfg.draft_model_config.hf_config.dflash_config = {
+            "use_hc": True,
+            "mtp_prefix": True,
+            "target_layer_ids": explicit,
+        }
+    model = installed.Qwen4ExpForCausalLM()
+    model.model = installed.Qwen4ExpModel(vllm_config=NS(speculative_config=cfg))
+    if multimodal:
+        wrapper = installed.Qwen4ExpForConditionalGeneration()
+        wrapper.language_model = model
+        model = wrapper
+    set_eagle3_aux_hidden_state_layers(model, cfg)
+    assert model.get_eagle3_aux_hidden_state_layers() == expected
+
+
+def test_native_dmtp_default_layers_change_cache_key(patched):
+    _, compute, _, _ = patched
+    cfg = spec("dflash", "hc_mix")
+    before = compute(cfg)
+    cfg.draft_model_config.hf_config.dflash_config = {
+        "use_hc": True,
+        "mtp_prefix": True,
+    }
+    assert compute(cfg) != before
+
+
 class Mixer:
     def combine(self, x, y, inj):
         return x + torch.cat((y, 2 * y), dim=-1)
@@ -108,7 +233,7 @@ class Mixer:
         return self.mix(self.combine(x, y, inj))
 
 
-class Layer:
+class Layer(torch.nn.Module):
     use_hc_sequence_parallel = use_sequence_parallel = False
     layer_type = "linear_attention"
     attn_hyper_connection = mlp_hyper_connection = Mixer()
@@ -123,14 +248,14 @@ class Layer:
     def mlp(self, x):
         return torch.ones_like(x)
 
-    def __call__(self, **kwargs):
+    def forward(self, **kwargs):
         from vllm.models.qwen4_exp.amd.model import Qwen4ExpDecoderLayer
 
         return Qwen4ExpDecoderLayer.forward(self, **kwargs)
 
 
 @pytest.mark.parametrize("source", ["hc_mean", "hc_mix"])
-def test_capture_matches_decoder_and_final_boundary(source):
+def test_capture_matches_decoder_and_final_boundary(installed, source):
     layers = [Layer(), Layer()]
     layers[1].ple = None
     model = NS(
@@ -229,7 +354,7 @@ def test_sequence_parallel_gathers_selected_taps_once(monkeypatch):
 
 
 @pytest.mark.parametrize("sp", [False, True])
-def test_dmtp_publishes_pre_mixer_streams_on_every_forward(monkeypatch, sp):
+def test_dmtp_publishes_pre_mixer_streams_on_every_forward(installed, monkeypatch, sp):
     from vllm.models.qwen4_exp.amd import model as core
 
     if sp:

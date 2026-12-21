@@ -53,6 +53,8 @@ def _install_config():
     )
     from vllm.platforms import current_platform
 
+    from .qwen4_dmtp import _has_native_mtp_prefix
+
     original = Config.verify_and_update_config
     if getattr(original, "_hcu_qwen4_aux", False):
         return
@@ -66,8 +68,6 @@ def _install_config():
             return original(vllm_config)
         if vllm_config.parallel_config.pipeline_parallel_size != 1:
             raise ValueError("Qwen4Exp auxiliary hidden states require PP=1")
-        from .qwen4_dmtp import _has_native_mtp_prefix
-
         if (
             _has_native_mtp_prefix(spec)
             and vllm_config.cache_config.enable_prefix_caching
@@ -100,7 +100,8 @@ def _install_config():
         draft = self.draft_model_config.hf_config
         layers = (getattr(draft, "dflash_config", None) or {}).get("target_layer_ids")
         dspark = getattr(draft, "dspark_target_layer_ids", None)
-        key = (base, "hcu-qwen4-aux-v2", _source(self), layers, dspark)
+        native_dmtp = _has_native_mtp_prefix(self)
+        key = (base, "hcu-qwen4-aux-v3", _source(self), layers, dspark, native_dmtp)
         return sha256(repr(key).encode()).hexdigest()
 
     verify._hcu_qwen4_aux = True
@@ -238,7 +239,9 @@ def _forward(
             "ngram_context": ngram_context,
         }
         if mixed and idx in selected:
-            hidden, pending, injection, taps[idx] = _mixed_layer(layer, **args)
+            # Enter the module so Core can wait for weights and prefetch the
+            # next decoder around this computation, just as for untapped layers.
+            hidden, pending, injection, taps[idx] = layer(_hcu_capture_mix=True, **args)
         else:
             hidden, pending, injection = layer(**args)
 
@@ -295,14 +298,33 @@ def _get_layers(self):
 def _install_model():
     from vllm.model_executor.models.interfaces import SupportsEagle3
     from vllm.models.qwen4_exp.amd.model import (
+        Qwen4ExpDecoderLayer,
         Qwen4ExpForCausalLM,
         Qwen4ExpForConditionalGeneration,
         Qwen4ExpModel,
     )
 
+    from .qwen4_dmtp import _has_native_mtp_prefix
+
     if getattr(Qwen4ExpModel, "_hcu_qwen4_dmtp_aux_patched", False):
         return
     original_init = Qwen4ExpModel.__init__
+    original_decoder = Qwen4ExpDecoderLayer.forward
+
+    @wraps(original_decoder)
+    def decoder(self, *args, _hcu_capture_mix=False, **kwargs):
+        if _hcu_capture_mix:
+            return _mixed_layer(self, *args, **kwargs)
+        return original_decoder(self, *args, **kwargs)
+
+    def default_layers(self):
+        inner = getattr(self, "language_model", self).model
+        if getattr(inner, "_hcu_native_dmtp", False):
+            # Old DMTP checkpoints project five concatenated streams. These
+            # are capture boundaries, not zero-based DFlash target_layer_ids.
+            n = len(inner.layers)
+            return (0, n // 4, n // 2, (3 * n) // 4, n - 1)
+        return SupportsEagle3.get_eagle3_default_aux_hidden_state_layers(self)
 
     @wraps(original_init)
     def init(self, *args, **kwargs):
@@ -310,8 +332,10 @@ def _install_model():
         spec = getattr(config, "speculative_config", None)
         if getattr(spec, "method", None) in _METHODS:
             self._hcu_aux_source = _source(spec)
+            self._hcu_native_dmtp = _has_native_mtp_prefix(spec)
         original_init(self, *args, **kwargs)
 
+    Qwen4ExpDecoderLayer.forward = decoder
     Qwen4ExpModel.__init__ = init
     Qwen4ExpModel._aux_hidden_state_layers = ()
     Qwen4ExpModel.supports_aux_hidden_states_over_pp = False
@@ -328,9 +352,7 @@ def _install_model():
         cls.supports_eagle3 = True
         cls.set_aux_hidden_state_layers = _set_layers
         cls.get_eagle3_aux_hidden_state_layers = _get_layers
-        cls.get_eagle3_default_aux_hidden_state_layers = (
-            SupportsEagle3.get_eagle3_default_aux_hidden_state_layers
-        )
+        cls.get_eagle3_default_aux_hidden_state_layers = default_layers
 
 
 def install():
