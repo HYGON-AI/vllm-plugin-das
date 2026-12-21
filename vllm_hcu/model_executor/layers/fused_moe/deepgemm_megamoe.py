@@ -193,18 +193,23 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
             raise ValueError("MegaMoE weight preparation requires canonical [E,N,K] weights")
         if layer.w13_weight.dtype != torch.float8_e4m3fn or layer.w2_weight.dtype != torch.float8_e4m3fn:
             raise ValueError("deepgemm.mega requires E4M3FN expert weights")
+        self._capacity = math.ceil(int(self.moe.max_num_tokens) / tp.world_size)
+        # Packing precedes buffer creation and also runs on cache hits. Give
+        # DeepGEMM the same per-rank capacity for both layout decisions.
+        set_capacity = getattr(mega, "set_megamoe_w8a8_decode_opt_max_tokens", None)
+        if callable(set_capacity):
+            set_capacity(self._capacity)
         packed = mega.transform_weights_for_mega_moe(
             (layer.w13_weight, layer.w13_weight_scale.reshape(-1, 2 * intermediate).float().contiguous()),
             (layer.w2_weight, layer.w2_weight_scale.reshape(-1, hidden).float().contiguous()))
         # Core restores the original Parameters after layerwise reload. Keep
-        # the entire kernel layout there, including W6's reordered L1 scales.
+        # the exact layout, including interleaved pair32 axes and W6 scales.
         # A cached tuple here would instead pin temporary reload allocations.
         layer.w13_weight.data, layer.w2_weight.data = packed[0][0], packed[1][0]
         layer.w13_weight_scale.data = packed[0][1].view_as(layer.w13_weight_scale)
         layer.w2_weight_scale.data = packed[1][1].view_as(layer.w2_weight_scale)
         # RoutedExperts initializes the metadata from the restored Parameters.
         self.moe_quant_config = None
-        self._capacity = math.ceil(int(self.moe.max_num_tokens) / tp.world_size)
         if cache is None:
             cache = ep._hcu_deepgemm_mega_buffers = {}
         key = (layer.w13_weight.device, experts, self.moe.experts_per_token,

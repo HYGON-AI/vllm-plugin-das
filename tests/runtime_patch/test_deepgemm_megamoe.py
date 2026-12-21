@@ -156,29 +156,41 @@ def test_source_capacity_rejected_before_collective(adapter):
             sys.modules["deepgemm"] = previous
 
 
+@pytest.mark.parametrize("layout", [(2, 4), (4, 2)])
 @pytest.mark.parametrize("experts,hidden,intermediate", [(352, 4096, 1536), (256, 4096, 2048)])
 def test_weight_preparation_uses_public_api_and_releases_canonical_storage(
-    adapter, monkeypatch, experts, hidden, intermediate,
+    adapter, monkeypatch, experts, hidden, intermediate, layout,
 ):
     # Tiny canonical tensors; model geometry is independently passed to factory.
     layer = NS(w13_weight=torch.nn.Parameter(torch.zeros(1, 4, 4, dtype=torch.float8_e4m3fn), requires_grad=False),
                w2_weight=torch.nn.Parameter(torch.zeros(1, 4, 2, dtype=torch.float8_e4m3fn), requires_grad=False),
                w13_weight_scale=torch.ones(1, 2 * intermediate, 1),
                w2_weight_scale=torch.ones(1, hidden, 1), swiglu_limit=7.)
-    packed = ((torch.zeros(1, 1, 1, 2, 4, 1, 1, dtype=torch.float8_e4m3fn), torch.ones(1, 2 * intermediate)),
-              (torch.zeros(1, 1, 1, 2, 4, 1, 1, dtype=torch.float8_e4m3fn), torch.ones(1, hidden)))
+    packed = ((torch.zeros(1, 1, 1, *layout, 1, 1, dtype=torch.float8_e4m3fn), torch.ones(1, 2 * intermediate)),
+              (torch.zeros(1, 1, 1, *layout, 1, 1, dtype=torch.float8_e4m3fn), torch.ones(1, hidden)))
     mega = NS(transform_weights_for_mega_moe=Mock(return_value=packed),
               get_symm_buffer_for_mega_moe=Mock(return_value=object()))
+    events = []
+
+    def pack(*args):
+        events.append("pack")
+        return packed
+
+    if layout == (4, 2):
+        mega.set_megamoe_w8a8_decode_opt_max_tokens = events.append
+        mega.transform_weights_for_mega_moe.side_effect = pack
     package = ModuleType("deepgemm")
     package.mega = mega
     monkeypatch.setitem(sys.modules, "deepgemm", package)
     ep = NS(world_size=8, rank_in_group=0, cpu_group=object())
-    tp = NS(world_size=1, rank_in_group=0)
+    tp = NS(world_size=4, rank_in_group=0, cpu_group=object())
+    monkeypatch.setitem(sys.modules, "vllm_hcu.distributed.device_communicators.ipc_all_gather",
+                        NS(IpcAllGather=Mock()))
     monkeypatch.setattr(adapter, "get_ep_group", lambda: ep)
     monkeypatch.setattr(adapter, "get_tp_group", lambda: tp)
     monkeypatch.setattr(adapter.DeepGemmMegaMoEMethod, "get_fused_moe_quant_config", lambda *args: object())
     moe = NS(num_experts=experts, hidden_dim=hidden, intermediate_size_per_partition=intermediate,
-             max_num_tokens=64, experts_per_token=8)
+             max_num_tokens=253, experts_per_token=8)
     method = adapter.DeepGemmMegaMoEMethod(moe, None)
     layer.expert_map = torch.full((experts,), -1, dtype=torch.int32)
     layer.expert_map[:experts // 8] = torch.arange(experts // 8)
@@ -189,6 +201,7 @@ def test_weight_preparation_uses_public_api_and_releases_canonical_storage(
         method.process_weights_after_loading(layer)
     mega.transform_weights_for_mega_moe.assert_called_once()
     for prefix, (weight, scale) in zip(("w13", "w2"), packed):
+        assert getattr(layer, prefix + "_weight").shape == weight.shape
         assert getattr(layer, prefix + "_weight").data_ptr() == weight.data_ptr()
         assert getattr(layer, prefix + "_weight_scale").data_ptr() == scale.data_ptr()
     # Later layers share the IPC allocation and must not repeat the collective.
@@ -199,6 +212,8 @@ def test_weight_preparation_uses_public_api_and_releases_canonical_storage(
     same_node.assert_called_once_with(ep.cpu_group, source_rank=0)
     mega.get_symm_buffer_for_mega_moe.assert_called_once()
     assert mega.transform_weights_for_mega_moe.call_count == 2
+    if layout == (4, 2):
+        assert events == [64, "pack", 64, "pack"]
     assert mega.transform_weights_for_mega_moe.call_args.kwargs == {}
     assert mega.get_symm_buffer_for_mega_moe.call_args.args == (ep.cpu_group, experts, 64, 8, hidden, intermediate)
     assert mega.get_symm_buffer_for_mega_moe.call_args.kwargs == {

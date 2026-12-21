@@ -29,13 +29,31 @@ def quantize(x, *, floor=1e-4):
     return (x.float() / scale).to(torch.float8_e4m3fn), scale.squeeze(-1)
 
 
+if torch.version.hip:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _rcp_f32(src, dst, n):
+        i = tl.program_id(0) * 128 + tl.arange(0, 128)
+        x = tl.load(src + i, mask=i < n, other=1.)
+        y = tl.inline_asm_elementwise("v_rcp_f32 $0, $1", constraints="=v,v",
+                                      args=[x], dtype=tl.float32, is_pure=True, pack=1)
+        tl.store(dst + i, y, mask=i < n)
+
+
 def reference_input(x):
     """Model the FP8 dispatch conversion independently of the tested buffer."""
     x = x.float()
     amax = x.abs().amax(-1, keepdim=True).clamp_min(1e-4)
-    # The preprocess kernel rounds the reciprocal of amax to FP32 before
-    # multiplying by 448. Dividing by the rounded scale can change FP8 ties.
-    inv_scale = 448. * amax.double().reciprocal().float()
+    # DTK's __frcp_rn uses the hardware reciprocal. Rounding an FP64
+    # reciprocal to FP32 can change which way an FP8 tie rounds.
+    if x.is_cuda and torch.version.hip and amax.numel():
+        inv = torch.empty_like(amax)
+        _rcp_f32[(triton.cdiv(amax.numel(), 128),)](amax, inv, amax.numel(), num_warps=1)
+    else:
+        inv = amax.double().reciprocal().float()
+    inv_scale = 448. * inv
     encoded = (x * inv_scale).clamp(-448., 448.).to(torch.float8_e4m3fn)
     return encoded.float() * (amax * (1. / 448.))
 
@@ -142,11 +160,17 @@ def main():
     device = torch.device('cuda', rank)
     w1, s1 = quantize(torch.randn(44, 2 * I, H, device=device, dtype=torch.bfloat16) * .03)
     w2, s2 = quantize(torch.randn(44, H, I, device=device, dtype=torch.bfloat16) * .03)
+    set_capacity = getattr(mega, "set_megamoe_w8a8_decode_opt_max_tokens", None)
+    if callable(set_capacity):
+        set_capacity(CAP)
     packed = mega.transform_weights_for_mega_moe((w1, s1), (w2, s2))
     buffer = mega.get_symm_buffer_for_mega_moe(dist.group.WORLD, E, CAP, K, H, I,
         use_fp8_dispatch=True, activation='swiglu', peer_memory_mode='ipc')
     if not buffer.decode or not all(p[0].ndim == 7 for p in packed):
         raise AssertionError("Expected the packed FP8 MegaMoE decode path")
+    if os.getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE") == "1":
+        if not all(p[0].shape[3:] == (4, 2, 16, 16) for p in packed):
+            raise AssertionError("Expected full-byte interleaved FP8 decode weights")
     ROOT.mkdir(parents=True, exist_ok=True)
     records, retained = [], []
     boundary = clamp_boundary(device)
