@@ -85,7 +85,11 @@ def extend(w,mode,info):
         pc=w.vllm_config.parallel_config;mr=w.model_runner
         assert not hasattr(w,'_ht_joint_idle') and w.use_v2_model_runner
         assert not pc.enable_eplb and not pc.enable_dbo and not should_skip_dp_coordination()
-        assert mr.lora_config is None and not mr.is_pooling_model and not mr.supports_mm_inputs
+        # Qwen4's multimodal-capable class reports supports_mm_inputs=True
+        # unless --language-model-only is passed. Text-only requests still use
+        # this path, and a real multimodal request has scheduled tokens>0 so
+        # it votes REAL and is never skipped here.
+        assert mr.lora_config is None and not mr.is_pooling_model
         assert w.vllm_config.kv_transfer_config is None and not w.randomize_dummy_inputs
         assert pc.data_parallel_size==2 and pc.enable_expert_parallel and pc.all2all_backend=='deepep_high_throughput'
         assert pc.tensor_parallel_size==pc.pipeline_parallel_size==pc.prefill_context_parallel_size==1

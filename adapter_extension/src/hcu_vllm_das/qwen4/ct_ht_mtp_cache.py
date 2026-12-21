@@ -101,7 +101,10 @@ class CacheOnly:
         self.layer=layer=net.layers[0];self.attn=a=layer.self_attn
         self.idx=a.indexer
         cfg=worker.vllm_config;pc=cfg.parallel_config
-        assert not s.supports_mm_inputs and not self.idx.skip_topk
+        # Text-only Qwen4 deployments may still report supports_mm_inputs=True
+        # without --language-model-only. The runtime legal() check below
+        # already requires mm_inputs is None.
+        assert not self.idx.skip_topk
         assert cfg.model_config.enforce_eager and not pc.enable_dbo and not pc.enable_eplb
         assert pc.enable_expert_parallel and pc.all2all_backend=='deepep_high_throughput'
         assert (pc.tensor_parallel_size,pc.data_parallel_size,pc.pipeline_parallel_size,pc.prefill_context_parallel_size)==(1,2,1,1)
