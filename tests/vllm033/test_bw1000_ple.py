@@ -27,3 +27,67 @@ def test_channel_int8_requires_consistent_shards():
     floating = weights.model_copy(update={"type": "float"})
     method = select([{"weights": floating, "format": "float-quantized"}])
     assert type(method) is ple.Qwen4ExpPLEChannelFp8EmbeddingMethod
+
+
+@pytest.fixture
+def int8_table(monkeypatch):
+    from vllm.model_executor import parameter
+    from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
+    from hcu_vllm_das.qwen4.ple_amd import HcuQwen4NGramEmbedding
+
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 2)
+    layer = HcuQwen4NGramEmbedding.__new__(HcuQwen4NGramEmbedding)
+    torch.nn.Module.__init__(layer)
+    layer.split_ngram_parts = 2
+    for name in ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes"):
+        layer.register_buffer(name, torch.zeros(1))
+    table = layer.ngram_embedding = PLEVocabParallelEmbedding.__new__(PLEVocabParallelEmbedding)
+    torch.nn.Module.__init__(table)
+    table.org_vocab_size = 4
+    table.shard_indices = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=2)
+    weights = QuantizationArgs(num_bits=8, type="int", strategy="channel", symmetric=True)
+    table.quant_method = select([{"weights": weights, "format": "int-quantized"}] * 2)
+    table.allocate_embedding_weight = lambda r, c, dtype: torch.zeros(r, c, dtype=dtype)
+    table.quant_method.create_weights(
+        table, 2, [2], 2, 4, torch.bfloat16, weight_loader=table.weight_loader,
+    )
+    return layer
+
+
+@pytest.mark.parametrize("whole", [False, True])
+def test_int8_ple_rejects_wrong_storage_before_cast(int8_table, whole):
+    layer = int8_table
+    name = "ngram_embedding.weight" if whole else "ngram_embedding.shard_0.weight"
+    with pytest.raises(ValueError, match="Expected INT8 PLE weight"):
+        layer.load_weights([(name, torch.full((4 if whole else 2, 2), 128., dtype=torch.bfloat16))])
+    assert not layer.ngram_embedding.weight.any()
+    rows = torch.tensor([[-128, 127], [-1, 0]], dtype=torch.int8)
+    scales = torch.tensor([[0.5], [0.25]])
+    layer.load_weights([("ngram_embedding.shard_0.weight", rows),
+                        ("ngram_embedding.shard_0.weight_scale", scales)])
+    assert torch.equal(layer.ngram_embedding.weight, rows)
+    assert torch.equal(layer.ngram_embedding.weight_scale, scales)
+
+
+def test_int8_ple_invalid_nonlocal_broadcast_drains_before_rejection(monkeypatch, int8_table):
+    from hcu_vllm_das.qwen4 import ple_amd
+
+    layer = int8_table
+    runtime = SimpleNamespace(weight_transfer_config=SimpleNamespace(backend="nccl"))
+    monkeypatch.setattr(ple_amd, "get_current_vllm_config_or_none", lambda: runtime)
+    ple_amd.ple_weight_update(layer, "start")
+    try:
+        # Rank 0 owns only shard 0. A malformed shard 1 must still prevent
+        # publishing shard 0, even when later scales arrive in another RPC.
+        layer.load_weights([
+            ("ngram_embedding.shard_0.weight", torch.ones(2, 2, dtype=torch.int8)),
+            ("ngram_embedding.shard_1.weight", torch.ones(2, 2, dtype=torch.uint8)),
+        ])
+        layer.load_weights([("ngram_embedding.weight_scale", torch.ones(4, 1))])
+        with pytest.raises(ValueError, match="Expected INT8 PLE weight"):
+            ple_amd.ple_weight_update(layer, "validate")
+        assert not layer.ngram_embedding.weight.any()
+        assert torch.all(layer.ngram_embedding.weight_scale < 0)
+    finally:
+        ple_amd.ple_weight_update(layer, "abort")

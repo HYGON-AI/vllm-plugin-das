@@ -38,9 +38,29 @@ class HcuDiffKVImpl(TritonAttentionDiffKVImpl):
     def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
         if self.kv_cache_dtype != "fp8_e5m2":
             return super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
-        cache = kv_cache.transpose(1, 2).view(self.fp8_dtype)
         heads, key_width = key.shape[1:]
         value_width = value.shape[2]
+        if (
+            value.shape[1] != heads
+            or slot_mapping.ndim != 1
+            or slot_mapping.numel() > min(key.shape[0], value.shape[0])
+            or kv_cache.ndim != 4
+            or kv_cache.shape[1] != heads
+            or kv_cache.shape[-1] < key_width + value_width
+            or kv_cache.element_size() != 1
+            or kv_cache.stride(-1) != 1
+        ):
+            raise ValueError("Incompatible packed DiffKV E5M2 cache or input layout")
+        if not slot_mapping.numel():
+            return
+        # The kernel accepts a token stride but indexes heads, channels and
+        # slots as packed arrays. Keep ordinary fused QKV token views zero-copy.
+        if key.stride()[1:] != (key_width, 1):
+            key = key.contiguous()
+        if value.stride()[1:] != (value_width, 1):
+            value = value.contiguous()
+        slot_mapping = slot_mapping.contiguous()
+        cache = kv_cache.transpose(1, 2).view(self.fp8_dtype)
         reshape_and_cache_kernel_flash_diffkv[(slot_mapping.shape[0], heads)](
             key, value, cache, slot_mapping, layer._k_scale, layer._v_scale,
             key_stride=key.stride(0), value_stride=value.stride(0),

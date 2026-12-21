@@ -62,9 +62,11 @@ def _clear_broadcast_padding(session):
 def _validate_checkpoint(model):
     from .ple import _validate_row_intervals, validate_ple_checkpoint
 
-    validate_ple_checkpoint(model)
     update = getattr(model, "_hcu_ple_update_state", None)
     session = _PLE_CHECKPOINT_LOAD.get() if update is None else update
+    if "invalid_int8_weight" in session:
+        raise ValueError(session["invalid_int8_weight"])
+    validate_ple_checkpoint(model)
     broadcast = session.get("broadcast", False)
     completed = []
     embeddings = []
@@ -415,6 +417,21 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
         for name, loaded_weight in weights:
             leaf_name = name.rsplit(".", 1)[-1]
             if leaf_name.startswith("hashstats_") or leaf_name == "token_lookup":
+                continue
+            # Core casts to the destination dtype while copying rows. A cast
+            # cannot reconstruct the serialized INT8 codes from float weights.
+            if (
+                leaf_name == "weight"
+                and (name == "ngram_embedding.weight" or name.startswith(shard_prefix))
+                and embedding.weight.dtype == torch.int8
+                and loaded_weight.dtype != torch.int8
+            ):
+                error = f"Expected INT8 PLE weight for {name}, got {loaded_weight.dtype}"
+                if not broadcast:
+                    raise ValueError(error)
+                # All ranks must finish receiving before validate rejects the
+                # update. Never stage or replay this tensor, even on its owner.
+                scale_load.setdefault("invalid_int8_weight", error)
                 continue
             if name in persistent_buffers:
                 if name in supplied_buffers:

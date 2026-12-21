@@ -28,13 +28,24 @@ def activate(context):
     from .extension import _require_vllm_033_release_line
 
     _require_vllm_033_release_line(context.vllm_version)
+    _lifecycle.require_runtime_healthy()
     backend = AttentionBackendEnum.TRITON_ATTN_DIFFKV
     if backend.is_overridden() and backend.get_path() != BACKEND:
         raise RuntimeError("Refusing to replace a foreign DiffKV backend")
+    needs_override = "fp8_e5m2" not in backend.get_class().supported_kv_cache_dtypes
+    if needs_override:
+        # Resolve the optional Triton dependencies before mutating Core's
+        # registry. An unavailable kernel must leave the native backend usable.
+        from .diffkv_e5m2 import HcuDiffKVBackend
+
+        if "fp8_e5m2" not in HcuDiffKVBackend.supported_kv_cache_dtypes:
+            raise RuntimeError("DiffKV provider does not advertise E5M2")
 
     def publish():
-        if "fp8_e5m2" not in backend.get_class().supported_kv_cache_dtypes:
+        if needs_override:
             register_backend(backend, BACKEND)
+            if backend.get_class() is not HcuDiffKVBackend:
+                raise ExtensionCommitError("DiffKV registration did not select the HCU backend")
         check_health()
 
     _lifecycle.run_once(ENTRY, publish)
