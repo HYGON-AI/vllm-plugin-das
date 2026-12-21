@@ -32,6 +32,26 @@ NAME = "hcu_minimax_m2_channel_fp8"
 _EXPERT_PARAMS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
 
 
+def _validate_expert_reload(records, num_experts):
+    # Core can finalize a short layer to allow for padding. TP8 has every
+    # expert locally and requires one weight and one scale for each projection.
+    missing = {
+        (expert, name, shard)
+        for expert in range(num_experts)
+        for name in _EXPERT_PARAMS
+        for shard in (("w1", "w3") if name.startswith("w13_") else ("w2",))
+    }
+    for name, bound in records:
+        if name not in _EXPERT_PARAMS:
+            continue
+        key = (bound.arguments.get("expert_id"), name, bound.arguments.get("shard_id"))
+        if key not in missing:
+            raise RuntimeError(f"MiniMax M2.5 duplicate or invalid expert shard {key}")
+        missing.remove(key)
+    if missing:
+        raise RuntimeError(f"MiniMax M2.5 missing expert shard {min(missing)}")
+
+
 def _field(value, name):
     if isinstance(value, dict):
         return value.get(name)
@@ -280,13 +300,14 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
         if self.prepared is None or not self.prepared.is_current(tensors):
             from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 
-            selected = common.shared_config(
-                _problem(self.moe, 1), use_shuffle=True, solution_type=None
-            )
             info = get_layerwise_info(layer)
             owners = tensors
             if info.kernel_tensors is not None:
+                _validate_expert_reload(info.loaded_weights, self.moe.num_logical_experts)
                 owners = tuple(info.kernel_tensors[0][name] for name in _EXPERT_PARAMS)
+            selected = common.shared_config(
+                _problem(self.moe, 1), use_shuffle=True, solution_type=None
+            )
             packed = common.prepare_weights(*tensors, selected)
             self.moe_kernel = None
             self.prepared = packed.copy_into(owners)

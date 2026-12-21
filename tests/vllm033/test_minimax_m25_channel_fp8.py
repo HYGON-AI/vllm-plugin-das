@@ -68,6 +68,15 @@ def test_aliases_share_channel_fp8_admission(monkeypatch, invalid):
         assert select(config, "slimquant_marlin", model) == fallback
 
 
+def _expert_records(count):
+    return [
+        (name + suffix, SimpleNamespace(arguments={"expert_id": expert, "shard_id": shard}))
+        for expert in range(count)
+        for name, shard in (("w13_weight", "w1"), ("w13_weight", "w3"), ("w2_weight", "w2"))
+        for suffix in ("", "_scale")
+    ]
+
+
 @pytest.mark.parametrize("reload", [False, True])
 def test_kernel_retry_does_not_repack_or_publish_incomplete_state(monkeypatch, reload):
     from vllm.model_executor.model_loader.reload import layerwise
@@ -80,7 +89,8 @@ def test_kernel_retry_does_not_repack_or_publish_incomplete_state(monkeypatch, r
     )
     layer.register_parameter = lambda name, value: setattr(layer, name, value)
     owners = {name: object() if reload else getattr(layer, name) for name in names}
-    info = SimpleNamespace(kernel_tensors=(owners, {}) if reload else None)
+    info = SimpleNamespace(kernel_tensors=(owners, {}) if reload else None,
+                           loaded_weights=_expert_records(2) if reload else [])
     monkeypatch.setattr(layerwise, "get_layerwise_info", lambda _: info)
     monkeypatch.setattr(candidate, "_is_hcu_gfx938", lambda: True)
     monkeypatch.setattr(candidate, "_require_aiter_experts", lambda: None)
@@ -95,7 +105,8 @@ def test_kernel_retry_does_not_repack_or_publish_incomplete_state(monkeypatch, r
     build = Mock(side_effect=[RuntimeError("build failed"), kernel])
     monkeypatch.setattr(candidate, "make_fp8_moe_kernel", build)
     method = SimpleNamespace(
-        prepared=None, moe=None, experts_cls=None, fp8_backend=None,
+        prepared=None, moe=SimpleNamespace(num_logical_experts=2),
+        experts_cls=None, fp8_backend=None,
         moe_kernel=object(), get_fused_moe_quant_config=lambda _: object(),
     )
     process = candidate.MiniMaxM2ChannelMethod.process_weights_after_loading
@@ -109,6 +120,42 @@ def test_kernel_retry_does_not_repack_or_publish_incomplete_state(monkeypatch, r
     assert build.call_count == 2
     assert method.moe_kernel.fused_experts.prepared is prepared
     assert method.moe_kernel.fused_experts.prepared_config is selected
+
+
+@pytest.mark.parametrize("fault", ["weight", "scale", "duplicate", "wrong_projection"])
+def test_partial_reload_fails_before_packing_or_mutating_owners(monkeypatch, fault):
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    records = _expert_records(2)
+    if fault == "weight":
+        records.pop(-2)
+    elif fault == "scale":
+        records.pop()
+    elif fault == "duplicate":
+        # Replace w3 with a second w1. The total element count still matches.
+        records[9] = records[7]
+    else:
+        records[-1] = ("w13_weight_scale", records[-1][1])
+    owners = {name: object() for name in candidate._EXPERT_PARAMS}
+    info = SimpleNamespace(kernel_tensors=(owners, {}), loaded_weights=records)
+    monkeypatch.setattr(layerwise, "get_layerwise_info", lambda _: info)
+    monkeypatch.setattr(candidate, "_is_hcu_gfx938", lambda: True)
+    monkeypatch.setattr(candidate, "_require_aiter_experts", lambda: None)
+    monkeypatch.setattr(candidate, "_problem", lambda *_: None)
+    monkeypatch.setattr(candidate.common, "shared_config", Mock())
+    prepare = Mock(side_effect=AssertionError("packed incomplete expert weights"))
+    monkeypatch.setattr(candidate.common, "prepare_weights", prepare)
+    layer = SimpleNamespace(**{name: object() for name in owners},
+                            expert_map=None, apply_router_weight_on_input=False)
+    previous = Mock()
+    previous.is_current.return_value = False
+    kernel = object()
+    method = SimpleNamespace(prepared=previous, moe=SimpleNamespace(num_logical_experts=2),
+                             moe_kernel=kernel)
+    with pytest.raises(RuntimeError, match="expert shard"):
+        candidate.MiniMaxM2ChannelMethod.process_weights_after_loading(method, layer)
+    prepare.assert_not_called()
+    assert method.moe_kernel is kernel and method.prepared is previous
 
 
 def test_operator_disable_precedes_packing(monkeypatch):
