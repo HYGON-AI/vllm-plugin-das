@@ -117,6 +117,15 @@ logical indices on every worker with independent scoring at 8192 rows.
 Each worker owns interleaved 128-row tiles and gathers 511 indices per row.
 Keep the original path outside the supported widths.
 
+With compact HiSparse and FP8 fusions enabled, the host writer can reuse
+a completed 12-layer row mirror for a subsequent full-page spill. Check
+that all 12 source and destination ranges match, the event covers every
+layer and the transfer IDs belong to the same forward step. Check partial
+pages, draft layers and restore transfers against the original DMA path.
+Retain the normal completion event even when all pages match. For BS4,
+repeat the 8192/1024 test and compare per-request draft rounds and time
+to the last completion alongside mean TPOT.
+
 The TP4 iHC fast path activates automatically on eligible workers after
 a group vote. For 6144 through 8192 rows check the local residual lengths
 and full restoration before Engram and the final head. Test an uneven row

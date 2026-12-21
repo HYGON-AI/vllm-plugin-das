@@ -551,7 +551,14 @@ def _make_types(planning, layout, native_connector):
             super().__init__(vllm_config, role, kv_cache_config)
             if role is native_connector.KVConnectorRole.WORKER:
                 from .hisparse_dma import install_row_dma_batching
-                install_row_dma_batching(self.connector_worker)
+                if _compact_pool(vllm_config):
+                    from hcu_vllm_das.environment import fp8_fusions_enabled
+
+                    install_row_dma_batching(
+                        self.connector_worker, sealed_pages=fp8_fusions_enabled()
+                    )
+                else:
+                    install_row_dma_batching(self.connector_worker)
                 if hasattr(self.connector_worker, "invalidate_blocks"):
                     from .hisparse_invalidate import install
                     install(self.connector_worker)
