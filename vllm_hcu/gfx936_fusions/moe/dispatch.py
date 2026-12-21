@@ -1,7 +1,7 @@
 """Install a process-local replacement for the channel-wise Marlin MoE bridge."""
 
+import ast
 from functools import lru_cache
-import hashlib
 import inspect
 import json
 import os
@@ -10,6 +10,9 @@ from textwrap import indent
 
 import torch
 
+from vllm_hcu.patch.import_coordinator import OptionalPatchUnavailable
+
+from . import verified_policy
 from ..aot import BinaryUnavailable
 from .epilogue import Schedule, TOP_K, fuse, native_quant_backend
 
@@ -19,11 +22,6 @@ _ACTIVATION = '        if (activation == "silu" and is_gated\n'
 _AFTER_ACTIVATION = "\n        if use_w16a16:\n"
 _DOWN = "invoke_fused_moe_kernel_marlin(intermediate_cache2,"
 _SCALE = "                                curr_a2_scale,"
-
-
-def fingerprint(module):
-    with open(module.__file__, "rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 @lru_cache(maxsize=None)
@@ -118,19 +116,35 @@ def rewrite(original, namespace):
         "                                intermediate_cache2 if _gfx936_moe_bridge is None else _gfx936_moe_bridge[0],")
     after = after.replace(
         _SCALE, "                                curr_a2_scale if _gfx936_moe_bridge is None else _gfx936_moe_bridge[1],")
-    code = "\n" * (first_line - 1) + before + indent(native, "    ") + "\n" + after
+    code = before + indent(native, "    ") + "\n" + after
+    # Release both tensors after their last use, before the next chunk can
+    # allocate a new pair. Locate the complete call, including keyword args.
+    calls = [
+        node for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "invoke_fused_moe_kernel_marlin"
+        and any(kw.arg == "is_bottom" and isinstance(kw.value, ast.Constant)
+                and kw.value.value is True for kw in node.value.keywords)
+    ]
+    if len(calls) != 1:
+        raise ValueError("AITER Marlin down-projection call site changed")
+    lines = code.splitlines()
+    lines.insert(calls[0].end_lineno, " " * calls[0].col_offset + "del _gfx936_moe_bridge")
+    code = "\n" * (first_line - 1) + "\n".join(lines)
     replacement = {}
     exec(compile(code, original.__code__.co_filename, "exec"), namespace, replacement)
     return replacement[original.__name__]
 
 
-def install(module, policy_path, audit, after):
-    policy = json.loads(Path(policy_path).read_text())
-    if fingerprint(module) != policy["aiter_sha256"]:
-        raise ValueError("MoE bridge policy was measured with different AITER source")
+def install(module):
+    policy = verified_policy(module)
+    if policy is None:
+        raise OptionalPatchUnavailable("Unrecognized AITER Marlin source")
     if hasattr(module, _DISPATCH_NAME):
         raise RuntimeError("MoE bridge has already been installed in this process")
-    dispatch = Dispatch(policy, audit, after)
+    dispatch = Dispatch(policy, os.environ.get("VLLM_HCU_GFX936_MOE_AUDIT"),
+                        os.environ.get("VLLM_HCU_GFX936_AUDIT_AFTER"))
     replacement = rewrite(module.fused_experts_impl_marlin, vars(module))
     setattr(module, _DISPATCH_NAME, dispatch)
     module.fused_experts_impl_marlin = replacement

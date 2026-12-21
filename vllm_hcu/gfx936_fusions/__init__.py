@@ -1,44 +1,59 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in gfx936 dispatch for Marlin expert fusions."""
+"""Register the installed gfx936 providers once, including combined builds."""
 
-import os
-from pathlib import Path
-
-
-def _install_marlin_bridge(module):
-    from .moe.dispatch import install
-
-    policy = Path(__file__).resolve().parent / "policy" / "moe.json"
-    install(module, policy, os.environ.get("VLLM_HCU_GFX936_MOE_AUDIT"),
-            os.environ.get("VLLM_HCU_GFX936_AUDIT_AFTER"))
+from importlib import import_module
+from importlib.util import find_spec
+from types import ModuleType
 
 
-def _install_model_fusions(module):
+def _available(name: str) -> bool:
+    # Each feature can ship independently. Only probe immediate children,
+    # without importing device code or accepting a broken provider as absent.
+    # A branch switch may leave an empty namespace directory with bytecode.
+    spec = find_spec(f"{__name__}.{name}")
+    return spec is not None and spec.origin is not None
+
+
+def _install_flash_geometry(module: ModuleType) -> None:
+    import_module(".attention.dispatch", __name__).install_hcu_metadata(module)
+
+
+def _install_marlin_bridge(module: ModuleType) -> None:
+    import_module(".moe.dispatch", __name__).install(module)
+
+
+def _install_model_fusions(module: ModuleType) -> None:
     from .model import install
-    from .moe.reduction import install as install_fusion
 
-    install(module, (install_fusion,))
+    installers = []
+    for provider in ("gdn", "moe.reduction", "vision"):
+        if _available(provider.partition(".")[0]):
+            installers.append(import_module(f".{provider}", __name__).install)
+    install(module, installers)
 
 
-def _register_callbacks():
+def _register_callbacks() -> None:
     from vllm_hcu.patch.import_coordinator import IMPORT_COORDINATOR
 
     from .aot import install
 
     install()
+    callbacks = []
+    if _available("attention"):
+        callbacks.append(("vllm_hcu.v1.attention.backends.flash_attn", _install_flash_geometry))
+    if _available("moe"):
+        callbacks.append(("aiter.fused_moe_c", _install_marlin_bridge))
+    callbacks.append(("vllm.model_executor.models.qwen3_5", _install_model_fusions))
+
     with IMPORT_COORDINATOR.registration_batch():
         IMPORT_COORDINATOR.install()
-        IMPORT_COORDINATOR.register_callback(
-            "gfx936_fusions._install_marlin_bridge", "aiter.fused_moe_c", _install_marlin_bridge
-        )
-        IMPORT_COORDINATOR.register_callback(
-            "gfx936_fusions._install_model_fusions",
-            "vllm.model_executor.models.qwen3_5",
-            _install_model_fusions,
-        )
+        for target, callback in callbacks:
+            IMPORT_COORDINATOR.register_callback(
+                f"gfx936_fusions.{callback.__name__}", target, callback
+            )
 
 
-def activate():
+def activate() -> None:
     from vllm_hcu.patch.runtime_state import run_patch
 
     run_patch("gfx936_fusions.bootstrap", ("vllm_hcu.gfx936_fusions",), _register_callbacks)

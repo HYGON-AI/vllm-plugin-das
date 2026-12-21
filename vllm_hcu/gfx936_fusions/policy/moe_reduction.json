@@ -36,7 +36,6 @@
     }
   },
   "source_sha256": {
-    "aiter.fused_moe_c": "27f30444af14920dbd4bb42efc428d4445bb5d303d29b036dd4930c978c64458",
     "vllm.model_executor.models.qwen3_5": "3abeac36180df7bd1bd96b1a7c698a8f212d92c063026420cbdd16d1980e90e6",
     "vllm_hcu.model_executor.layers.fused_moe.moe_runner": "39fe8ea5caa37e6812f0dd9fda854213a0467e827df964ea5337c5a4ddaff28b"
   }

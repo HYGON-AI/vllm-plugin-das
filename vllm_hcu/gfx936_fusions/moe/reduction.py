@@ -9,6 +9,7 @@ import torch
 import triton
 from triton.language import constexpr
 
+from . import verified_policy
 from ..aot import BinaryUnavailable, binary_kernel
 from ..model import Policy, _compile, _name, _source, eager
 
@@ -126,8 +127,12 @@ class Reduction:
 
 
 def install(module, model, audit):
-    moe = importlib.import_module("vllm_hcu.model_executor.layers.fused_moe.moe_runner")
     aiter = importlib.import_module("aiter.fused_moe_c")
+    bridge = verified_policy(aiter)
+    if bridge is None:
+        return
+    moe = importlib.import_module("vllm_hcu.model_executor.layers.fused_moe.moe_runner")
     policy = Policy("moe_reduction", audit)
-    policy.verify((module, moe, aiter))
+    policy.verify((module, moe))
+    audit.source_sha256[aiter.__name__] = bridge["aiter_sha256"]
     Reduction(policy).install_moe(moe.MoERunner, aiter)
