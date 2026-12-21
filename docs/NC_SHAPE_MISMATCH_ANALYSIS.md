@@ -284,7 +284,7 @@ flash_fwd_splitkv_mla_kernel_fp8<
 
 两个 `true` 处于**不同模板层次**：第一个是 traits 类型的第 8 个模板实参；第二个是 kernel 函数的第 2 个模板实参。其正式参数名与语义必须对照匹配版本的定义；不能把两个都叫 Is_causal，也不能套用普通 FlashAttention 另一种签名。
 
-**本轮模板核验的实际限制：**已检索本机 lightop、flash_mla、flash-attention 源码树及 /pod、/tmp、/opt 等目录的 C++/HIP 头文件，未找到这两个精确模板的定义。已用静态 `strings` + `c++filt` 在已安装 `flash_mla/cuda.cpython-310-x86_64-linux-gnu.so` 中核对到完全匹配的 bf16-query traits，以及外层 bool 的 true/false 两种实例，见 [`NC_SHAPE_MISMATCH_KERNEL_SYMBOLS.txt`](NC_SHAPE_MISMATCH_KERNEL_SYMBOLS.txt)。二进制记录的源码路径是 `/builds/dcutoolkit/deeplearing/flashmla/csrc/extension/flash_fwd_mla_kernel_fp8_hip.h` 及 `csrc/gfx93/decode/dense_qkvfp8/instantiations/../splitkv_mla_hip.cuh`；本机无 `/builds`，host 与抽查的 embedded AMDGPU ELF 均无 `.debug_info`。符号只保留模板值，不保留形参名。
+**本轮模板核验的实际限制：**已检索本机 lightop、flash_mla、flash-attention 源码树及 /pod、/tmp、/opt 等目录的 C++/HIP 头文件，未找到这两个精确模板的定义。已用静态 `strings` + `c++filt` 在已安装 `flash_mla/cuda.cpython-310-x86_64-linux-gnu.so` 中核对到完全匹配的 bf16-query traits，以及外层 bool 的 true/false 两种实例，见 [`NC_SHAPE_MISMATCH_KERNEL_SYMBOLS.txt`](NC_SHAPE_MISMATCH_KERNEL_SYMBOLS.txt)。二进制记录的源码路径是 `vendor build path` 及 `csrc/gfx93/decode/dense_qkvfp8/instantiations/../splitkv_mla_hip.cuh`；本机无 `/builds`，host 与抽查的 embedded AMDGPU ELF 均无 `.debug_info`。符号只保留模板值，不保留形参名。
 
 因此当前能确认的是**runtime causal=True 与 Python native 调用传 causal=True**，不能写“已通过头文件证实该符号中第 X 个 true 就是 Is_causal”。现场 kernel 的 native mask 模板语义还缺匹配源码这一跳。已请求提供源码路径，同时继续完成其它分析；未联网搜索、未加载二进制执行，也未为此使用 GPU。若后续定义确认相应实参是 Is_causal=true，则最终表述应为“metadata/table 走了 NC 构造，kernel 仍是 causal”，不是“checkpoint 被改成非因果”。
 

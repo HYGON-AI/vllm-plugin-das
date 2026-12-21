@@ -399,7 +399,7 @@ def test_load_branch_invalidates_cache(fused_on):
 _CUDA_ROWS, _CUDA_COLS, _CUDA_GATE = 64, 128, 192
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a DCU/GPU")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a HCU/GPU")
 def test_fused_matches_stock_on_cuda(fused_on):
     dev = "cuda"
     proj = object.__new__(KimiK3MixedKDAProjection)
