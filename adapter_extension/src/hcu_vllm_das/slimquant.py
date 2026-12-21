@@ -236,6 +236,40 @@ class SlimQuantConfig(CompressedTensorsConfig):
             raise ValueError("SlimQuant mixed-precision module lists must be non-empty")
 
     @classmethod
+    def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
+        if (
+            getattr(hf_config, "model_type", None) != "minimax_m2"
+            or user_quant not in (None, "compressed-tensors", "slimquant_marlin")
+            or not isinstance(hf_quant_cfg, dict)
+            or hf_quant_cfg.get("quant_method") != "compressed-tensors"
+        ):
+            return None
+        groups = hf_quant_cfg.get("config_groups")
+        if not isinstance(groups, dict):
+            return None
+        for group in groups.values():
+            if not isinstance(group, dict):
+                continue
+            weights = group.get("weights", {})
+            inputs = group.get("input_activations", {})
+            if (
+                (group.get("format") or hf_quant_cfg.get("format")) == "float-quantized"
+                and weights.get("type") == "float"
+                and weights.get("num_bits") == 8
+                and weights.get("strategy") == "channel"
+                and weights.get("dynamic") is False
+                and weights.get("symmetric") is True
+                and inputs.get("type") == "float"
+                and inputs.get("num_bits") == 8
+                and inputs.get("strategy") == "token"
+                and inputs.get("dynamic") is True
+                and inputs.get("symmetric") is True
+                and group.get("output_activations") is None
+            ):
+                return "hcu_minimax_m2_channel_fp8"
+        return None
+
+    @classmethod
     def from_config(cls, config):
         return cls(config)
 

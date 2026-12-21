@@ -1,0 +1,296 @@
+"""MiniMax M2.5 channel-FP8 MoE admission over the public AITER ABI."""
+from __future__ import annotations
+
+from dataclasses import replace
+
+import torch
+from compressed_tensors.quantization import QuantizationStrategy
+from vllm.config import get_current_vllm_config
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+    AiterFp8ChannelExperts,
+)
+from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+    Fp8MoeBackend,
+    make_fp8_moe_kernel,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+    CompressedTensorsConfig,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
+    CompressedTensorsMoEMethod,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_fp8 import (
+    CompressedTensorsW8A8Fp8MoEMethod,
+)
+
+from ..moe import aiter_fp8 as common
+
+NAME = "hcu_minimax_m2_channel_fp8"
+
+
+def _field(value, name):
+    if isinstance(value, dict):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+def _is_hcu_gfx938():
+    from vllm.platforms import current_platform
+
+    if current_platform.device_name != "hcu" or torch.version.hip is None:
+        return False
+    if not torch.cuda.is_available():
+        return False
+    return (
+        torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0]
+        == "gfx938"
+    )
+
+
+def _is_channel_fp8_scheme(scheme, quant_format):
+    if scheme is None:
+        return False
+    weights = _field(scheme, "weights")
+    inputs = _field(scheme, "input_activations")
+    return (
+        (_field(scheme, "format") or quant_format) == "float-quantized"
+        and _field(scheme, "output_activations") is None
+        and all(
+            _field(value, name) == expected
+            for value, fields in (
+                (
+                    weights,
+                    {
+                        "type": "float",
+                        "num_bits": 8,
+                        "strategy": "channel",
+                        "dynamic": False,
+                        "symmetric": True,
+                    },
+                ),
+                (
+                    inputs,
+                    {
+                        "type": "float",
+                        "num_bits": 8,
+                        "strategy": "token",
+                        "dynamic": True,
+                        "symmetric": True,
+                    },
+                ),
+            )
+            for name, expected in fields.items()
+        )
+        and all(
+            _field(value, name) is None
+            for value in (weights, inputs)
+            for name in ("block_structure", "group_size", "actorder")
+        )
+    )
+
+
+def _expert_schemes(config, layer, prefix):
+    config._add_fused_moe_to_target_scheme_map()
+    return [
+        config.get_scheme_dict(layer, f"{prefix}.{expert}.{projection}")
+        for expert in range(layer.moe_config.num_logical_experts)
+        for projection in (
+            layer.ckpt_gate_proj_name,
+            layer.ckpt_up_proj_name,
+            layer.ckpt_down_proj_name,
+        )
+    ]
+
+
+def _validate_moe(moe):
+    parallel = moe.moe_parallel_config
+    if not (
+        moe.moe_backend == "aiter"
+        and moe.in_dtype == torch.bfloat16
+        and moe.activation == MoEActivation.SILU
+        and parallel.tp_size == 8
+        and parallel.dp_size == 1
+        and not parallel.use_ep
+        and parallel.pcp_size == 1
+        and parallel.sp_size == 1
+        and not parallel.enable_eplb
+        and moe.num_logical_experts == 256
+        and moe.hidden_dim == 3072
+        and moe.intermediate_size_per_partition == 192
+        and moe.experts_per_token == 8
+        and not moe.has_bias
+        and not moe.is_lora_enabled
+    ):
+        raise ValueError(
+            "MiniMax M2.5 channel FP8 requires ordinary TP8, H3072/I192/E256/top8, "
+            "BF16 gated SiLU"
+        )
+
+
+def _problem(moe, tokens):
+    return common.Problem(
+        tokens,
+        moe.num_logical_experts,
+        2 * moe.intermediate_size_per_partition,
+        moe.hidden_dim,
+        moe.hidden_dim,
+        moe.experts_per_token,
+        torch.bfloat16,
+        architecture="gfx938",
+    )
+
+
+class MiniMaxM2ChannelExperts(AiterFp8ChannelExperts):
+    @staticmethod
+    def _supports_current_device():
+        return _is_hcu_gfx938()
+
+    @staticmethod
+    def _supports_parallel_config(parallel):
+        return parallel.tp_size == 8 and parallel.dp_size == 1 and not parallel.use_ep and parallel.pcp_size == 1
+
+    def __init__(self, moe_config, quant_config):
+        _validate_moe(moe_config)
+        super().__init__(moe_config, quant_config)
+        self.prepared = None
+        self.prepared_config = None
+
+    def apply(
+        self,
+        output,
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation,
+        global_num_experts,
+        expert_map,
+        a1q_scale,
+        a2_scale,
+        workspace13,
+        workspace2,
+        expert_tokens_meta,
+        apply_router_weight_on_input,
+    ):
+        if (
+            activation != MoEActivation.SILU
+            or global_num_experts != 256
+            or expert_map is not None
+            or a1q_scale is not None
+            or a2_scale is not None
+            or expert_tokens_meta is not None
+            or apply_router_weight_on_input
+        ):
+            raise ValueError("MiniMax M2.5 AITER input/routing mode is unsupported")
+        if self.prepared is None:
+            raise RuntimeError("MiniMax M2.5 AITER weights are not prepared")
+        self.prepared.validate_bindings(
+            (w1, w2, self.quant_config.w1_scale, self.quant_config.w2_scale)
+        )
+        tokens = hidden_states.shape[0]
+        if tokens == 0:
+            return
+        if self.prepared_config is None:
+            raise RuntimeError("MiniMax M2.5 AITER config is not prepared")
+        config = replace(
+            self.prepared_config,
+            problem=_problem(self.moe_config, tokens),
+        )
+        common.run(hidden_states, topk_weights, topk_ids, self.prepared, config, output=output)
+
+
+class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
+    def __init__(self, weight_quant, input_quant, moe):
+        _validate_moe(moe)
+        CompressedTensorsMoEMethod.__init__(self, moe)
+        self.weight_quant = weight_quant
+        self.input_quant = input_quant
+        self.weight_block_size = None
+        self.block_quant = self.static_input_scales = False
+        self.fp8_backend = Fp8MoeBackend.AITER
+        self.experts_cls = MiniMaxM2ChannelExperts
+        self.prepared = None
+
+    def process_weights_after_loading(self, layer):
+        if not _is_hcu_gfx938():
+            raise ValueError("MiniMax M2.5 AITER requires genuine gfx938 HCU")
+        if (
+            layer.apply_router_weight_on_input
+            or layer.expert_map is not None
+            or getattr(layer, "swiglu_limit", None) not in (None, 0.0)
+            or getattr(layer, "swiglu_alpha", None) not in (None, 1.0)
+            or getattr(layer, "swiglu_beta", None) not in (None, 0.0)
+        ):
+            raise ValueError("MiniMax M2.5 AITER does not admit custom SwiGLU")
+        tensors = (
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+        )
+        if self.prepared is not None and self.prepared.is_current(tensors):
+            return
+        selected = common.shared_config(
+            _problem(self.moe, 1), use_shuffle=True, solution_type=None
+        )
+        self.prepared_config = selected
+        self.prepared = common.prepare_weights(*tensors, selected).copy_into(tensors)
+        from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+
+        info = get_layerwise_info(layer)
+        if info.kernel_tensors is not None:
+            names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+            retained = tuple(info.kernel_tensors[0][name] for name in names)
+            self.prepared = self.prepared.copy_into(retained)
+            for name, parameter in zip(names, retained):
+                layer.register_parameter(name, parameter)
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        self.moe_kernel = make_fp8_moe_kernel(
+            self.moe_quant_config,
+            self.moe,
+            self.experts_cls,
+            self.fp8_backend,
+            routing_tables=layer._expert_routing_tables(),
+        )
+        self.moe_kernel.fused_experts.prepared = self.prepared
+        self.moe_kernel.fused_experts.prepared_config = self.prepared_config
+
+
+class MiniMaxM2ChannelConfig(CompressedTensorsConfig):
+    @classmethod
+    def get_name(cls):
+        return NAME
+
+    @classmethod
+    def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
+        if (
+            not _is_hcu_gfx938()
+            or _field(hf_config, "model_type") != "minimax_m2"
+            or user_quant not in (None, "compressed-tensors", "slimquant_marlin", NAME)
+            or not isinstance(hf_quant_cfg, dict)
+            or hf_quant_cfg.get("quant_method") != "compressed-tensors"
+        ):
+            return None
+        groups = hf_quant_cfg.get("config_groups")
+        if not isinstance(groups, dict):
+            return None
+        if any(_is_channel_fp8_scheme(group, hf_quant_cfg.get("format")) for group in groups.values()):
+            return NAME
+        return None
+
+    def get_quant_method(self, layer, prefix):
+        if not isinstance(layer, RoutedExperts):
+            return super().get_quant_method(layer, prefix)
+        _validate_moe(layer.moe_config)
+        schemes = _expert_schemes(self, layer, prefix)
+        if not schemes or schemes[0] is None or any(s != schemes[0] for s in schemes[1:]):
+            raise ValueError("MiniMax M2.5 FP8 requires identical expert schemes")
+        scheme = schemes[0]
+        if not _is_channel_fp8_scheme(scheme, self.quant_format):
+            return super().get_quant_method(layer, prefix)
+        weights = _field(scheme, "weights")
+        inputs = _field(scheme, "input_activations")
+        return MiniMaxM2ChannelMethod(weights, inputs, layer.moe_config)

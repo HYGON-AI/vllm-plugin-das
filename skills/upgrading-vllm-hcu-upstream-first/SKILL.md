@@ -941,3 +941,26 @@ Retain Core storage for individually UVA-marked weights, regardless of the
 offload configuration. For sharded export, preflight aliases before copying
 and bound logical CPU conversions to the current shard; test real Core reload
 and weak-reference copy lifetimes rather than only inspecting tensor shapes.
+
+## MiniMax M2.5 Channel-FP8 on vLLM 0.33
+
+The `MiniMax-M2.5-Channel-FP8-w8a8` checkpoint uses channel-FP8 expert
+weights, token-FP8 activations, BF16 gated SiLU, 256 experts and top-8 routing.
+The production owner is `adapter_extension`: the provider is selected only for
+`model_type=minimax_m2` and the exact channel/token scheme, then uses the
+existing public AITER FP8 MoE ABI. It requires genuine HCU `gfx938`, ordinary
+TP8, DP1, no EP/PCP/SP, and `--moe-backend aiter`; it must fail closed for
+other geometries instead of silently falling back to a different quantization
+layout.
+
+Validated checkpoint and command:
+
+```text
+/llm-models/MiniMax-M2.5-Channel-FP8-w8a8
+vllm serve /llm-models/MiniMax-M2.5-Channel-FP8-w8a8 --host 127.0.0.1 --port 8253 --served-model-name default_model --trust-remote-code --tensor-parallel-size 8 --quantization slimquant_marlin --attention-backend FLASH_ATTN --moe-backend aiter --kv-cache-dtype fp8_e4m3 --enable-prefix-caching --enable-auto-tool-choice --tool-call-parser minimax_m2 --reasoning-parser minimax_m2 --compilation-config '{"pass_config":{"fuse_act_quant":false},"cudagraph_mode":"FULL_AND_PIECEWISE","custom_ops":["all"]}' --max-model-len 65536 --max-num-batched-tokens 16384 --max-num-seqs 64
+```
+
+The service returned `/v1/models` and a non-empty generation. Fixed
+HumanEval-100 scored `99/100` (`Pass@1=0.99`), with zero request errors and
+one truncated answer. Evidence is retained outside the repository; the commit
+contains only the reusable implementation and contract tests.
