@@ -8,12 +8,40 @@ import torch
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
 
+from hcu_vllm_das.environment import prefill_gather_enabled
+
+from .prefill_gather import within_capacity
+
 
 class _Split(NamedTuple):
     decodes: int
     requests: int
     prefill_max: int
     prefill_offsets: torch.Tensor
+    prefill_max_k: int | None
+
+
+def _prefill_max_k(
+    common, metadata, decodes: int, prefill_lengths: list[int]
+) -> int | None:
+    # A short extend can still attend to a long cached prefix. Read only
+    # Core's host bounds, never the device lengths or padded graph rows.
+    bounds = getattr(common, "seq_lens_cpu_upper_bound", None)
+    if (
+        isinstance(bounds, torch.Tensor)
+        and bounds.device.type == "cpu"
+        and bounds.dtype in (torch.int32, torch.int64)
+        and bounds.ndim == 1
+        and bounds.numel() >= common.num_reqs
+    ):
+        upper = bounds[decodes : common.num_reqs].tolist()
+        if all(k >= q for k, q in zip(upper, prefill_lengths, strict=True)):
+            return min(max(upper), metadata.max_seq_len)
+
+    # Without row bounds, splitting must not newly admit an oversized gather.
+    if within_capacity(metadata.query_start_loc.shape[0] - 1, metadata.max_seq_len):
+        return metadata.max_seq_len
+    return None
 
 
 def _eligible(config, spec) -> bool:
@@ -30,7 +58,7 @@ def _eligible(config, spec) -> bool:
     )
 
 
-def _plan(common, metadata) -> _Split | None:
+def _plan(common, metadata, *, gather: bool) -> _Split | None:
     rows = common.num_reqs
     starts = common.query_start_loc_cpu
     if (
@@ -52,11 +80,14 @@ def _plan(common, metadata) -> _Split | None:
     # Positive lengths and this prefix sum imply all singletons lead the batch.
     if not 0 < decodes < rows or min(lengths) < 1 or offsets[decodes] != decodes:
         return None
+    prefill_lengths = lengths[decodes:]
     return _Split(
         decodes,
         rows,
-        max(lengths[decodes:]),
+        max(prefill_lengths),
         metadata.query_start_loc[decodes : rows + 1] - decodes,
+        _prefill_max_k(common, metadata, decodes, prefill_lengths)
+        if gather else metadata.max_seq_len,
     )
 
 
@@ -72,13 +103,16 @@ class HcuMixedPDMetadataBuilder(FlashAttentionMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._mixed_pd = _eligible(vllm_config, kv_cache_spec)
+        self._prefill_gather = prefill_gather_enabled()
         if self._mixed_pd:
             self._init_reorder_batch_threshold(reorder_batch_threshold=1)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
         if self._mixed_pd and not fast_build and not common_prefix_len:
-            metadata._hcu_mixed_pd = _plan(common_attn_metadata, metadata)
+            metadata._hcu_mixed_pd = _plan(
+                common_attn_metadata, metadata, gather=self._prefill_gather
+            )
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata):

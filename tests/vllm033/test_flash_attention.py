@@ -1238,3 +1238,70 @@ def test_split_pd_slices_only_real_rows_and_keeps_shared_cache(monkeypatch, layo
         assert call["cu_seqlens_q"].tolist() == offsets
         torch.testing.assert_close(call["block_table"], batch.block_table[rows])
         torch.testing.assert_close(call["seqused_k"], batch.seq_lens[rows])
+
+
+@pytest.mark.parametrize("layout", ["LBNHC", "LBHNC"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "lengths,bounds,max_k,capacity",
+    [
+        ([2], [2], 2, 256),
+        ([514], [514], 514, 768),
+        ([514, 3], [520, 3], 520, 1288),
+        ([2], None, 131072, None),
+        ([514], [1], 131072, None),
+    ],
+)
+def test_split_pd_bounds_prefill_gather(
+    monkeypatch, layout, dtype, lengths, bounds, max_k, capacity
+):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_FLASH_PREFILL_GATHER", "1")
+    flash, config, spec = _mixed_backend(monkeypatch, layout)
+    spec.dtype = dtype
+    builder = flash.HcuFlashAttentionBackend.get_builder_cls()(spec, [], config, "cpu")
+    common = _mixed_batch([0, 1, 2, 4] if len(lengths) == 1 else [0, 1, 2, 4, 7])
+    batch = common.result
+    batch.seq_lens = torch.tensor([131072, 64, *lengths], dtype=torch.int32)
+    batch.max_seq_len = 131072
+    batch.block_table = torch.zeros(common.num_reqs, 2048, dtype=torch.int32)
+    if bounds is not None:
+        # Neither the long decode nor trailing graph padding belongs to prefill.
+        common.seq_lens_cpu_upper_bound = torch.tensor(
+            [131072, 64, *bounds, 131072], dtype=torch.int32
+        )
+    meta = builder.build(0, common)
+    impl = make_impl(flash, head_size=256, num_kv_heads=2)
+    cache = torch.ones(1, 2, 64, 512, dtype=dtype)
+    if layout == "LBNHC":
+        cache = cache.transpose(1, 2).contiguous().transpose(1, 2)
+    q = torch.zeros(batch.num_actual_tokens + 2, 4, 256, dtype=dtype)
+    out = torch.full_like(q, -1)
+    calls = []
+
+    def gather(src, dst, table, cu, rows):
+        assert rows == len(lengths)
+        dst[: int(cu[-1])].copy_(src[0, 0])
+
+    def vendor(**kw):
+        calls.append(kw)
+        return kw["out"].fill_(len(calls))
+
+    ops = SimpleNamespace(cp_gather_cache=gather)
+    monkeypatch.setitem(sys.modules, "vllm._custom_ops", ops)
+    monkeypatch.setattr(flash, "_vendor_varlen_func", lambda: vendor)
+    assert impl.forward(None, q, None, None, cache, meta, out) is out
+    decode, prefill = calls
+    assert decode["max_seqlen_k"] == 131072 and "block_table" in decode
+    assert prefill["max_seqlen_k"] == max_k
+    assert torch.all(out[:2] == 1) and torch.all(out[2:-2] == 2)
+    assert torch.all(out[-2:] == -1)
+    if capacity is None:
+        assert "block_table" in prefill and "cu_seqlens_k" not in prefill
+        return
+    expected = torch.tensor([0, *lengths]).cumsum(0)
+    assert prefill["cu_seqlens_k"].tolist() == expected.tolist()
+    for name in ("k", "v"):
+        assert prefill[name].shape == (capacity, 2, 256)
+        assert torch.all(prefill[name][: sum(lengths)] == 1)
+        assert torch.count_nonzero(prefill[name][sum(lengths) :]) == 0

@@ -266,15 +266,18 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             # Use the same cache views for both segments, including shared KV.
             # The existing dispatcher owns PA remapping and short-prefill guards.
             d, n = split.decodes, split.requests
-            for rows, span, offsets, maximum in (
-                (slice(d), slice(d), attn_metadata.query_start_loc[: d + 1], 1),
-                (slice(d, n), slice(d, tokens), split.prefill_offsets, split.prefill_max),
+            batch_max_k = attn_metadata.max_seq_len
+            for rows, span, offsets, max_q, max_k in (
+                (slice(d), slice(d), attn_metadata.query_start_loc[: d + 1], 1, batch_max_k),
+                (slice(d, n), slice(d, tokens), split.prefill_offsets,
+                 split.prefill_max, split.prefill_max_k),
             ):
                 self._run_flash_attention(
                     q=query[span], k=key_cache, v=value_cache, out=output[span],
-                    cu_seqlens_q=offsets, max_seqlen_q=maximum,
+                    cu_seqlens_q=offsets, max_seqlen_q=max_q,
                     seqused_k=attn_metadata.seq_lens[rows],
-                    max_seqlen_k=attn_metadata.max_seq_len,
+                    max_seqlen_k=max_k if max_k is not None else batch_max_k,
+                    allow_gather=max_k is not None,
                     block_table=attn_metadata.block_table[rows],
                     softmax_scale=self.scale, causal=True, alibi_slopes=None,
                     window_size=(-1, -1), softcap=0.0,
@@ -366,14 +369,14 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             layer._v_scale,
         )
 
-    def _run_flash_attention(self, **kwargs: Any) -> Any:
+    def _run_flash_attention(self, *, allow_gather: bool = True, **kwargs: Any) -> Any:
         for name in _FA4_ONLY_ARGUMENTS:
             value = kwargs.pop(name, None)
             if value is not None:
                 raise NotImplementedError(
                     f"HCU FlashAttention FA2 does not support {name}"
                 )
-        if (getattr(self, "_prefill_gather_enabled", False)
+        if (allow_gather and getattr(self, "_prefill_gather_enabled", False)
                 and self.kv_cache_dtype != _E5M2_KV_CACHE_DTYPE):
             from hcu_vllm_das.attention import prefill_gather
 
