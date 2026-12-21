@@ -136,15 +136,20 @@ def test_zero_query_segment_can_supply_longest_context():
     assert_equivalent(old, new)
 
 
-@pytest.mark.parametrize('segment_rows,expected_changed', [(80, True), (189, True), (200, False)])
-def test_actual_native_128mib_chunker_controls_eligibility(segment_rows, expected_changed):
+@pytest.mark.parametrize('budget_mib,segment_rows,expected_changed', [
+    (128, 80, True), (128, 189, True), (128, 200, False), (192, 200, True),
+])
+def test_actual_native_chunker_controls_eligibility(
+        budget_mib, segment_rows, expected_changed, monkeypatch):
+    from vllm import envs
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerMetadataBuilder, build_prefill_chunk_metadata,
     )
+    monkeypatch.setattr(envs, 'VLLM_SPARSE_INDEXER_MAX_LOGITS_MB', budget_mib)
     b, c, old = case(lengths=(79354, 84835), queries=(segment_rows, segment_rows))
     b.max_prefill_buffer_size = 440000
     specs = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks(
-        c.seq_lens_cpu_upper_bound, torch.diff(c.query_start_loc_cpu), 440000, 128*1024**2)
+        c.seq_lens_cpu_upper_bound, torch.diff(c.query_start_loc_cpu), 440000, budget_mib*1024**2)
     old.prefill.chunks = [build_prefill_chunk_metadata(
         req.start, req.stop, c.query_start_loc, c.query_start_loc_cpu,
         c.seq_lens, c.seq_lens, c.seq_lens_cpu_upper_bound, c.block_table_tensor,
@@ -152,10 +157,10 @@ def test_actual_native_128mib_chunker_controls_eligibility(segment_rows, expecte
     new = apply(b, c, old)
     assert (new is not old) == expected_changed
     assert_equivalent(old, new)
-    if segment_rows == 189:
+    if segment_rows >= 189 and expected_changed:
         assert [x.num_reqs for x in old.prefill.chunks] == [1, 1]
         assert len(new.prefill.chunks) == 1
-        assert new.prefill.chunks[0].token_end == 378
+        assert new.prefill.chunks[0].token_end == 2*segment_rows
         assert new.prefill.chunks[0].total_seq_lens == 84835
 
 

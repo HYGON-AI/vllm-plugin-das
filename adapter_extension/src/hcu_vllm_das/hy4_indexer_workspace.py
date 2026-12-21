@@ -117,7 +117,7 @@ def coalesce_indexer_prefill(builder, common, metadata):
     for (lo, hi), chunks in chains:
         if chunks[-1].token_end != int(q[hi]):
             return metadata
-    budget = min(128, envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB) * 1024 * 1024
+    budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
     grouped = []
     cursor = 0
     while cursor < len(chains):

@@ -4,14 +4,29 @@
 import ast
 import hashlib
 import inspect
+import os
 import textwrap
+from functools import lru_cache
 
+import torch
+from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
 from vllm.models.hy_v4.nvidia import attention as native
 
 from ...hy4_constructor import bind_constructor
 from ...hy4_d576_backend import make_attention
 from ..hy_v4_flash.dfly_rotary import HYV4StandardRotaryEmbedding
+
+logger = init_logger("vllm.hy4.gated_output")
+
+
+@lru_cache
+def _gate_stream(device):
+    stream = torch.cuda.Stream(device=device, priority=-1)
+    logger.info_once("HY4 attention gate stream priority %s", stream.priority)
+    return stream
 
 
 def raw_constructor(function):
@@ -132,6 +147,22 @@ class HYV4SnapshotIndexer(_STOCK_INDEXER):
         _snapshot_indexer_constructor()(self, *args, **kwargs)
         self.topk_snapshot = None
 
+    def _prepare_fp8_inputs(self, hidden_states, qr, positions, rotary_emb):
+        if (hidden_states.ndim != 2 or hidden_states.shape[0] == 0
+                or hidden_states.dtype != torch.bfloat16 or not hidden_states.is_cuda):
+            return super().prepare_inputs(hidden_states, qr, positions, rotary_emb)
+        from .indexer_fp8_query import pack_query
+
+        query, _ = self.wq_b(qr)
+        q_nope, q_pe = query.view(-1, 32, 128).split(64, dim=-1)
+        key_weights, _ = self.wk_weights_proj(hidden_states)
+        k_nope, k_pe = self.k_norm(key_weights[:, :128]).split(64, dim=-1)
+        q_pe, k_pe = rotary_emb(positions, q_pe, k_pe.unsqueeze(1))
+        q_fp8, weights = pack_query(q_nope, q_pe, key_weights[:, 128:], self.softmax_scale)
+        key = torch.cat((k_nope, k_pe.squeeze(1)), dim=-1)
+        logger.info_once("HY4 fused Indexer FP8 query and weight preparation active")
+        return hidden_states, q_fp8, key, weights
+
     def forward(self, hidden_states, qr, positions, rotary_emb):
         result = super().forward(hidden_states, qr, positions, rotary_emb)
         if self.topk_snapshot is not None:
@@ -186,6 +217,100 @@ class HYV4StandardAttention(_STOCK_ATTENTION):
             if getattr(config, "attn_post_proj_norm", False)
             else None
         )
+        self._gated_quant_forward = None
+        self._shared_query_int8 = None
+        self._shared_int8_pending = False
+        self._shared_gate_int8 = None
+        self._pending_gate = None
+        if (os.getenv("HCU_VLLM_HY4_GATED_OUTPUT_QUANT") == "1"
+                and self.gated_mla and not self.use_hpc_gated_mla
+                and self.linear_gate is not None and self.linear_gate.bias is None
+                and config.gating_type == "elementwise"):
+            from vllm.config import get_current_vllm_config
+            from ...hy4_dense_fusion import enabled
+
+            cfg = get_current_vllm_config()
+            p = cfg.parallel_config
+            if (enabled(cfg) and cfg.kv_transfer_config is None
+                    and cfg.model_config.enforce_eager
+                    and not cfg.scheduler_config.async_scheduling
+                    and (p.tensor_parallel_size, p.pipeline_parallel_size,
+                         p.prefill_context_parallel_size, p.decode_context_parallel_size,
+                         p.data_parallel_size) == (1, 1, 16, 1, 1)):
+                self._gated_quant_forward = bind_constructor(
+                    _STOCK_FORWARD, {"hpc_gated_mla_gemm": self._quantize_gated_output})
+                if os.getenv("HCU_VLLM_HY4_GATE_OVERLAP") == "1":
+                    self._indexer_and_attn = self._indexer_and_attn_with_gate
+                if not self.external_topk and os.getenv("HCU_VLLM_HY4_STRIDED_MROPE") == "1":
+                    from .strided_mrope import StridedMRotaryEmbedding
+
+                    self.rotary_emb = StridedMRotaryEmbedding(self.rotary_emb.rotary)
+                    if self.indexer_rope_emb is not None:
+                        self.indexer_rope_emb = StridedMRotaryEmbedding(self.indexer_rope_emb.rotary)
+                self._reuse_mla_output = (not self.external_topk
+                    and os.getenv("HCU_VLLM_HY4_REUSE_MLA_OUTPUT") == "1")
+                self._shared_int8_pending = (
+                    not self.external_topk
+                    and os.getenv("HCU_VLLM_HY4_SHARE_QUERY_INT8") == "1"
+                )
+
+                indexer = self.indexer
+                if (not self.external_topk and indexer is not None
+                        and os.getenv("HCU_VLLM_HY4_FUSED_INDEXER_FP8") == "1"
+                        and (indexer.n_head, indexer.head_dim, indexer.rope_dim,
+                             indexer.quant_block_size, indexer.scale_fmt) == (32, 128, 64, 128, "ue8m0")):
+                    indexer.prepare_inputs = indexer._prepare_fp8_inputs
+
+    def _init_shared_int8(self):
+        from .shared_query_int8 import SharedQueryInt8
+
+        if (self.is_sparse and not self.skip_topk and self.indexer is not None
+                and self.q_b_proj is not None
+                and SharedQueryInt8.supports(self.q_b_proj, self.indexer.wq_b)):
+            self._shared_query_int8 = SharedQueryInt8(
+                self.q_b_proj, self.indexer.wq_b, 2048, "Indexer query")
+        if (self.fused_qkv_a_proj is not None and self.linear_gate is not None
+                and SharedQueryInt8.supports(self.fused_qkv_a_proj, self.linear_gate)):
+            self._shared_gate_int8 = SharedQueryInt8(
+                self.fused_qkv_a_proj, self.linear_gate, 6144, "gate")
+        self._shared_int8_pending = False
+
+    def _indexer_and_attn_with_gate(self, hidden_states, q_c, positions, q, kv_c_normed, k_pe, out):
+        if self.use_hpc_gated_mla and hidden_states.shape[0] >= 1024:
+            stream = _gate_stream(hidden_states.device)
+            stream.wait_stream(torch.cuda.current_stream(hidden_states.device))
+            with torch.cuda.stream(stream):
+                hidden_states.record_stream(stream)
+                self._pending_gate = self.linear_gate(hidden_states)[0]
+            logger.info_once("HY4 attention gate projection on auxiliary stream active")
+        if not self._reuse_mla_output or not self.use_hpc_gated_mla:
+            return super()._indexer_and_attn(hidden_states, q_c, positions, q, kv_c_normed, k_pe, out)
+        if self.indexer is not None and self.is_sparse and not self.skip_topk:
+            self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+        if self.is_sparse:
+            self.mla_attn.impl.record_logical_topk_ready()
+        result = self.mla_attn(q, kv_c_normed, k_pe, output_shape=out.shape)
+        if result.shape == out.shape and result.dtype == out.dtype and result.device == out.device:
+            out.set_(result)
+            logger.info_once("HY4 reuses attention output storage before gating")
+        else:
+            out.copy_(result)
+
+    def _quantize_gated_output(self, hidden_states, _weight, attention):
+        from .gated_output import quantize_gated_output
+
+        gate = self._pending_gate
+        if gate is None:
+            gate = self.linear_gate(hidden_states)[0]
+        else:
+            stream = torch.cuda.current_stream(hidden_states.device)
+            stream.wait_stream(_gate_stream(hidden_states.device))
+            gate.record_stream(stream)
+        quantized = quantize_gated_output(attention, gate)
+        if quantized is None:
+            return attention * gate.sigmoid()
+        logger.info_once("HY4 fused attention output gating and token INT8 quantization active")
+        return quantized
 
     @property
     def topk_snapshot(self):
@@ -198,7 +323,26 @@ class HYV4StandardAttention(_STOCK_ATTENTION):
             self.indexer.topk_snapshot = value
 
     def forward(self, positions, hidden_states, llama_4_scaling=None):
-        output = super().forward(positions, hidden_states, llama_4_scaling)
+        if self._shared_int8_pending:
+            self._init_shared_int8()
+        if self._shared_query_int8 is not None:
+            self._shared_query_int8.cached = None
+        if self._shared_gate_int8 is not None:
+            self._shared_gate_int8.cached = None
+        if (self._gated_quant_forward is not None and hidden_states.is_contiguous()
+                and get_input_quant_key(self.o_proj) == kInt8DynamicTokenSym):
+            self.use_hpc_gated_mla = True
+            try:
+                output = self._gated_quant_forward(self, positions, hidden_states, llama_4_scaling)
+            finally:
+                self.use_hpc_gated_mla = False
+                self._pending_gate = None
+                if self._shared_query_int8 is not None:
+                    self._shared_query_int8.cached = None
+                if self._shared_gate_int8 is not None:
+                    self._shared_gate_int8.cached = None
+        else:
+            output = super().forward(positions, hidden_states, llama_4_scaling)
         return (
             self.post_proj_norm(output) if self.post_proj_norm is not None else output
         )
