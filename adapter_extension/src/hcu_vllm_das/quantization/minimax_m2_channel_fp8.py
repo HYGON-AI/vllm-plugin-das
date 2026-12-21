@@ -4,8 +4,6 @@ from __future__ import annotations
 from dataclasses import replace
 
 import torch
-from compressed_tensors.quantization import QuantizationStrategy
-from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
@@ -231,32 +229,41 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
             layer.w13_weight_scale,
             layer.w2_weight_scale,
         )
-        if self.prepared is not None and self.prepared.is_current(tensors):
-            return
-        selected = common.shared_config(
-            _problem(self.moe, 1), use_shuffle=True, solution_type=None
-        )
-        self.prepared_config = selected
-        self.prepared = common.prepare_weights(*tensors, selected).copy_into(tensors)
-        from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+        if self.prepared is None or not self.prepared.is_current(tensors):
+            from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 
-        info = get_layerwise_info(layer)
-        if info.kernel_tensors is not None:
+            selected = common.shared_config(
+                _problem(self.moe, 1), use_shuffle=True, solution_type=None
+            )
+            info = get_layerwise_info(layer)
+            owners = tensors
             names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
-            retained = tuple(info.kernel_tensors[0][name] for name in names)
-            self.prepared = self.prepared.copy_into(retained)
-            for name, parameter in zip(names, retained):
-                layer.register_parameter(name, parameter)
-        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
-        self.moe_kernel = make_fp8_moe_kernel(
-            self.moe_quant_config,
+            if info.kernel_tensors is not None:
+                owners = tuple(info.kernel_tensors[0][name] for name in names)
+            packed = common.prepare_weights(*tensors, selected)
+            self.moe_kernel = None
+            self.prepared = packed.copy_into(owners)
+            self.prepared_config = selected
+            if info.kernel_tensors is not None:
+                for name, parameter in zip(names, owners):
+                    layer.register_parameter(name, parameter)
+        elif self.moe_kernel is not None:
+            return
+
+        # Packing is in-place. Retry a failed kernel build without shuffling
+        # the already packed parameters a second time.
+        quant_config = self.get_fused_moe_quant_config(layer)
+        kernel = make_fp8_moe_kernel(
+            quant_config,
             self.moe,
             self.experts_cls,
             self.fp8_backend,
             routing_tables=layer._expert_routing_tables(),
         )
-        self.moe_kernel.fused_experts.prepared = self.prepared
-        self.moe_kernel.fused_experts.prepared_config = self.prepared_config
+        kernel.fused_experts.prepared = self.prepared
+        kernel.fused_experts.prepared_config = self.prepared_config
+        self.moe_quant_config = quant_config
+        self.moe_kernel = kernel
 
 
 class MiniMaxM2ChannelConfig(CompressedTensorsConfig):
@@ -267,8 +274,7 @@ class MiniMaxM2ChannelConfig(CompressedTensorsConfig):
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
         if (
-            not _is_hcu_gfx938()
-            or _field(hf_config, "model_type") != "minimax_m2"
+            _field(hf_config, "model_type") != "minimax_m2"
             or user_quant not in (None, "compressed-tensors", "slimquant_marlin", NAME)
             or not isinstance(hf_quant_cfg, dict)
             or hf_quant_cfg.get("quant_method") != "compressed-tensors"
@@ -277,16 +283,20 @@ class MiniMaxM2ChannelConfig(CompressedTensorsConfig):
         groups = hf_quant_cfg.get("config_groups")
         if not isinstance(groups, dict):
             return None
-        if any(_is_channel_fp8_scheme(group, hf_quant_cfg.get("format")) for group in groups.values()):
+        if any(
+            _is_channel_fp8_scheme(group, hf_quant_cfg.get("format"))
+            for group in groups.values()
+        ) and _is_hcu_gfx938():
             return NAME
         return None
 
     def get_quant_method(self, layer, prefix):
         if not isinstance(layer, RoutedExperts):
             return super().get_quant_method(layer, prefix)
-        _validate_moe(layer.moe_config)
         schemes = _expert_schemes(self, layer, prefix)
-        if not schemes or schemes[0] is None or any(s != schemes[0] for s in schemes[1:]):
+        if not schemes or all(s is None for s in schemes):
+            return super().get_quant_method(layer, prefix)
+        if any(s != schemes[0] for s in schemes[1:]):
             raise ValueError("MiniMax M2.5 FP8 requires identical expert schemes")
         scheme = schemes[0]
         if not _is_channel_fp8_scheme(scheme, self.quant_format):

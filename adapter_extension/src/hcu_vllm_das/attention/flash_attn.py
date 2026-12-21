@@ -239,18 +239,17 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             raise NotImplementedError(
                 "HCU Flash does not support fused output quantization"
             )
-        if self.attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY):
-            return self._forward_encoder(
-                query, key, value, attn_metadata, output
-            )
         if attn_metadata is None:
             return output.fill_(0)
         if (
-            attn_metadata.causal is not True
-            or attn_metadata.mm_prefix_query_range_tensor is not None
+            attn_metadata.mm_prefix_query_range_tensor is not None
             or attn_metadata.rswa_prefix_lens is not None
             or attn_metadata.dcp_context_kv_lens is not None
         ):
+            raise NotImplementedError("unsupported HCU Flash attention metadata")
+        if self.attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY):
+            return self._forward_encoder(query, key, value, attn_metadata, output)
+        if attn_metadata.causal is not True:
             raise NotImplementedError("unsupported HCU Flash attention metadata")
         tokens = attn_metadata.num_actual_tokens
         if tokens == 0:
@@ -315,14 +314,14 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        attn_metadata: FlashAttentionMetadata | None,
+        attn_metadata: FlashAttentionMetadata,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        if attn_metadata is None:
-            return output.fill_(0)
         tokens = attn_metadata.num_actual_tokens
         if tokens == 0:
             return output
+        if not 0 < tokens <= min(x.shape[0] for x in (query, key, value, output)):
+            raise ValueError("Invalid encoder token count for Q/K/V or output buffer")
         query_start_loc = attn_metadata.query_start_loc
         max_seqlen = attn_metadata.max_query_len
         _vendor_varlen_func()(
@@ -353,6 +352,8 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
+        if self.attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY):
+            return
         key_cache, value_cache = self._get_kv_cache_write_views(kv_cache)
         if self.kv_cache_dtype != _E5M2_KV_CACHE_DTYPE:
             from vllm._custom_ops import reshape_and_cache_flash
@@ -533,7 +534,8 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
 
     @classmethod
     def supports_non_causal(cls) -> bool:
-        return True
+        # vLLM checks this flag for non-causal decoder attention with paged KV.
+        return False
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:

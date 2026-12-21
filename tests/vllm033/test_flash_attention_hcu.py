@@ -152,6 +152,7 @@ def _make_impl(layout_name: str, head_size: int):
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     impl = object.__new__(HcuFlashAttentionImpl)
+    impl.attn_type = "decoder"
     impl.head_size = head_size
     impl.kv_cache_dtype = "auto"
     layout = getattr(KVCacheLayout, layout_name)

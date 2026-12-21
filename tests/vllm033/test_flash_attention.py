@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from abc import ABC, abstractmethod
+from enum import Enum
 from typing import ClassVar, Generic, TypeVar
 
 import pytest
@@ -14,6 +15,13 @@ import torch
 
 PLUGIN_SOURCE_ROOT = Path(__file__).resolve().parents[2] / "adapter_extension" / "src"
 sys.path.insert(0, os.fspath(PLUGIN_SOURCE_ROOT))
+
+
+class AttentionType(str, Enum):
+    DECODER = "decoder"
+    ENCODER = "encoder"
+    ENCODER_ONLY = "encoder_only"
+    ENCODER_DECODER = "encoder_decoder"
 
 
 def load_flash_attention(
@@ -67,6 +75,7 @@ def load_flash_attention(
     official.FlashAttentionMetadata = SimpleNamespace
     public_api = ModuleType("vllm.v1.attention.backend")
     public_api.AttentionImpl = AttentionImpl
+    public_api.AttentionType = AttentionType
     official.FlashAttentionBackend = FlashAttentionBackend
     layouts = ModuleType("vllm.v1.kv_cache_layout")
     layouts.KVCacheLayout = SimpleNamespace(LBHNC="LBHNC", LBNHC="LBNHC")
@@ -121,7 +130,7 @@ def test_constructs_against_target_public_abstract_base(monkeypatch):
         Generic=Generic,
         ClassVar=ClassVar,
         T=TypeVar("T"),
-        AttentionType=SimpleNamespace(DECODER="decoder"),
+        AttentionType=AttentionType,
     )
     # Compile annotations without evaluating framework-only type names.
     import __future__
@@ -263,7 +272,7 @@ def test_forward_rejects_fused_output_quantization(monkeypatch, argument):
 @pytest.mark.parametrize(
     "kwargs",
     (
-        {"attn_type": "encoder"},
+        {"attn_type": "encoder_decoder"},
         {"sliding_window": 128},
         {"sinks": torch.empty(4)},
         {"kv_cache_dtype": "fp8_e4m3fnuz"},
@@ -481,7 +490,9 @@ def test_backend_selects_fa2_dual_layout_and_64_token_pages(monkeypatch):
     assert flash.HcuFlashAttentionBackend.supports_sink() is False
     assert flash.HcuFlashAttentionBackend.supports_rswa() is False
     assert flash.HcuFlashAttentionBackend.supports_attn_type("decoder") is True
-    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder") is False
+    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder") is True
+    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder_only") is True
+    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder_decoder") is False
     assert flash.HcuFlashAttentionBackend.supports_sliding_window() is False
     assert flash.HcuFlashAttentionBackend.supports_non_causal() is False
     assert flash.HcuFlashAttentionBackend.supports_batch_invariance() is False
