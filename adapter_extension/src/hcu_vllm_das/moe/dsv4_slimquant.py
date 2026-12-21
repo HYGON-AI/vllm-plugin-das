@@ -1,4 +1,4 @@
-"""V4 SlimQuant HIPC experts using Core routing and modular kernels."""
+"""V4 SlimQuant HIPC and tensor-parallel experts using Core routing and modular kernels."""
 
 from dataclasses import replace
 from math import prod
@@ -16,6 +16,27 @@ from .ct_w4a8_runtime import (
 )
 from .deepep_auto import DeepEPAutoKernel
 from .packed_reload import require_update_preflight
+
+
+def _is_tp8_ep8(parallel, target):
+    # Core folds the TP group into EP. Each rank holds complete local experts
+    # and sees all tokens, so no DP dispatch/combine manager is needed.
+    return (
+        parallel.use_ep and parallel.tp_size == 1 and parallel.ep_size == 8
+        and parallel.dp_size == 1 and parallel.pcp_size == 1
+        and target.tensor_parallel_size == 8 and target.data_parallel_size == 1
+        and parallel.all2all_backend == "allgather_reducescatter"
+        and not parallel.use_all2all_kernels
+    )
+
+
+def _is_pro_tp16(parallel, target):
+    return (
+        not parallel.use_ep and parallel.tp_size == 16 and parallel.ep_size == 1
+        and parallel.pcp_size == parallel.dp_size == parallel.sp_size == 1
+        and target.tensor_parallel_size == 16 and target.data_parallel_size == 1
+        and parallel.all2all_backend == "allgather_reducescatter"
+    )
 
 
 def _reserve_ht_workspace(moe):
@@ -45,9 +66,18 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
         target = config.parallel_config
         backend = parallel.all2all_backend
         draft = is_owned_draft(config)
-        if not (
-            parallel.use_ep and parallel.tp_size == 1 and parallel.dp_size == 8
+        local_ep = not draft and _is_tp8_ep8(parallel, target)
+        dp8 = parallel.dp_size == 8 and (
+            (backend == "deepep_auto" and not draft)
+            or (backend == "allgather_reducescatter" and draft)
+        )
+        self._pro_tp16 = _is_pro_tp16(parallel, target)
+        flash = (
+            parallel.use_ep and parallel.tp_size == 1 and (local_ep or dp8)
             and parallel.ep_size == 8 and parallel.pcp_size == 1
+        )
+        if not (
+            (flash or self._pro_tp16)
             and target.pipeline_parallel_size == 1 and target.decode_context_parallel_size == 1
             and not target.enable_dbo and not target.enable_eplb and not target.enable_elastic_ep
             and not moe.is_lora_enabled and not moe.has_bias
@@ -55,10 +85,8 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
             and getattr(moe.activation, "value", moe.activation) == "silu"
             and moe.swiglu_limit == 10 and moe.swiglu_alpha in (None, 1.0)
             and moe.swiglu_beta in (None, 0.0)
-            and ((backend == "deepep_auto" and not draft)
-                 or (backend == "allgather_reducescatter" and draft))
         ):
-            raise ValueError("V4 SlimQuant requires BF16 SiLU/clamp10, TP1/DP8/EP8 and owned auto/draft transport")
+            raise ValueError("V4 SlimQuant requires BF16 SiLU/clamp10, TP16, TP8/EP8 or DP8/EP8 with owned auto/draft transport")
         offload = config.offload_config
         if offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size:
             raise ValueError("V4 packed expert offload/reload is not qualified")
@@ -68,13 +96,22 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
             raise ValueError("V4 DeepEP auto requires the Core V2 decode Graph policy")
         self._config = config
         self._backend = backend
-        self._ops = get_ops()
-        validate_ops(self._ops, "deepep_high_throughput", 10)
-        validate_ops(self._ops, "deepep_low_latency", 10)
+        self._local_ep = local_ep
         self._weights = None
         self._failed = False
+        if self._pro_tp16:
+            self._ops = None
+            return
+        self._ops = get_ops()
+        validate_ops(self._ops, "deepep_high_throughput", 10)
+        if not local_ep:
+            validate_ops(self._ops, "deepep_low_latency", 10)
 
     def maybe_roundup_sizes(self, hidden_size, intermediate_size_per_partition, act_dtype, moe_parallel_config):
+        if self._pro_tp16:
+            if (hidden_size, intermediate_size_per_partition) != (7168, 192):
+                raise ValueError("V4 Pro TP16 requires H7168/I192")
+            return hidden_size, intermediate_size_per_partition
         if (hidden_size, intermediate_size_per_partition) != (4096, 2048):
             raise ValueError("V4 SlimQuant is qualified only for H4096/I2048")
         return hidden_size, intermediate_size_per_partition
@@ -83,6 +120,15 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
                        params_dtype, **extra_weight_attrs):
         if self._weights is not None:
             raise RuntimeError("V4 packed expert parameters already exist")
+        if self._pro_tp16:
+            if ((num_experts, hidden_size, intermediate_size_per_partition) != (384, 7168, 192)
+                    or layer.global_num_experts != 384 or layer.apply_router_weight_on_input):
+                raise ValueError("V4 Pro TP16 requires 384 experts and output routing weights")
+            self._weights = SlimQuantWeights(
+                layer, num_experts, hidden_size, intermediate_size_per_partition,
+                extra_weight_attrs.get("weight_loader"), extra_weight_attrs, tp_size=16,
+            )
+            return
         if (num_experts, hidden_size, intermediate_size_per_partition) != (32, 4096, 2048):
             raise ValueError("V4 SlimQuant requires 32 local experts, H4096/I2048")
         if layer.global_num_experts != 256 or layer.apply_router_weight_on_input:
@@ -109,10 +155,14 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
         if self._weights.state == "ready":
             self._weights.bundle.validate(layer.w13_weight, layer.w2_weight,
                                           layer.w13_weight_scale, layer.w2_weight_scale)
-            if self.moe_kernel is None:
+            if not self._pro_tp16 and self.moe_kernel is None:
                 raise RuntimeError("V4 packed weights have no initialized kernel")
             return
         quant = self.get_fused_moe_quant_config(layer)
+        if self._pro_tp16:
+            self._weights.pack(None)
+            self.moe_quant_config = quant
+            return
         tables = layer._expert_routing_tables()
         try:
             if self._backend == "deepep_auto":
@@ -132,6 +182,16 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
                 ht_prepare = make_prepare(ht_moe, quant, tables, config=self._config)
                 if ht_prepare.buffer is not ll_prepare.buffer:
                     raise RuntimeError("V4 auto HT/LL must share their native buffer")
+            elif self._local_ep:
+                from vllm.model_executor.layers.fused_moe.all2all_utils import (
+                    maybe_make_prepare_finalize,
+                )
+
+                ht_moe = self.moe
+                ht_prepare = maybe_make_prepare_finalize(
+                    moe=ht_moe, quant_config=quant, routing_tables=tables,
+                    allow_new_interface=True,
+                )
             else:
                 ht_moe = self.moe
                 ht_prepare = make_prepare(ht_moe, quant, tables, config=self._config)
@@ -156,13 +216,28 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
             raise
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
-        if self._failed or self.moe_kernel is None or self._weights.state != "ready":
+        if (self._failed or self._weights is None or self._weights.state != "ready"
+                or (not self._pro_tp16 and self.moe_kernel is None)):
             raise RuntimeError("V4 SlimQuant weights/kernel are not ready")
         if x.shape[0] > self.moe.max_num_tokens:
             raise ValueError("V4 input exceeds the checked MoE capacity")
         weights = self._weights.bundle
         weights.validate(layer.w13_weight, layer.w2_weight,
                          layer.w13_weight_scale, layer.w2_weight_scale)
+        if self._pro_tp16:
+            from boltops.fused_moe import fused_experts
+
+            if x.shape[0] == 0:
+                return torch.empty_like(x)
+            # Signed high-nibble first. SlimQuant stores scales divided by 16.
+            # Core owns the shared experts and TP reduction.
+            return fused_experts(
+                x, weights.w1, weights.w2, topk_weights, topk_ids,
+                inplace=False, activation="silu", is_gated=True,
+                apply_router_weight_on_input=False, use_int4_w4a8=True,
+                per_channel_quant=True, w1_scale=weights.s1 * 16.0,
+                w2_scale=weights.s2 * 16.0, gemm1_limit=10., output_dtype=x.dtype,
+            )
         if self._backend == "deepep_auto":
             _reserve_ht_workspace(self.moe)
         return self.moe_kernel.apply(

@@ -181,3 +181,141 @@ def test_real_merged_linear_scale_loader_keeps_both_shards(role, monkeypatch):
     torch.testing.assert_close(scales, torch.cat((first, second)))
     assert len(loaded) == 1
     assert all(name.endswith("gate_up_proj.weight_scale") for name in loaded)
+
+
+def _ct_config(strategy="channel", bits=8, kind="int"):
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+    weights = SimpleNamespace(strategy=strategy, num_bits=bits, type=kind)
+    return CompressedTensorsConfig({"Linear": {"weights": weights}}, [], "int-quantized")
+
+
+def test_channel_int8_admission():
+    assert candidate._uses_channel_int8_scales(_ct_config())
+    for other in (None, _ct_config("tensor"), _ct_config(bits=4), _ct_config(kind="float"),
+                  SimpleNamespace(get_name=lambda: "compressed-tensors")):
+        assert not candidate._uses_channel_int8_scales(other)
+
+
+def test_channel_int8_indexer_scale():
+    model, _ = tiny("main")
+    model._hcu_channel_scales = candidate._uses_channel_int8_scales(_ct_config())
+    block = model.layers[0]
+    block.attn = torch.nn.Module()
+    block.attn.indexer = torch.nn.Module()
+    block.attn.indexer.wq_b = torch.nn.Module()
+    scale = torch.nn.Parameter(torch.zeros(4, 1), requires_grad=False)
+    block.attn.indexer.wq_b.weight_scale = scale
+    name = "layers.0.attn.indexer.wq_b.weight_scale"
+    values = torch.arange(4).float().view(-1, 1)
+    assert model.load_weights(iter([(name + "_inv", values)])) == {name}
+    torch.testing.assert_close(scale, values)
+    assert name + "_inv" not in dict(model.named_parameters())
+
+
+def test_channel_int8_mtp_scale():
+    draft = candidate.DeepSeekV4MTP.__new__(candidate.DeepSeekV4MTP)
+    torch.nn.Module.__init__(draft)
+    draft.quant_config = _ct_config()
+    draft.config = SimpleNamespace(num_hidden_layers=4, num_nextn_predict_layers=1,
+                                   n_routed_experts=8, model_type="deepseek_v4")
+    draft.model = torch.nn.Module()
+    draft.model.mtp_start_layer_idx = 4
+    draft.model.num_mtp_layers = 1
+    layer = torch.nn.Module()
+    draft.model.layers = torch.nn.ModuleDict({"4": layer})
+    layer.mtp_block = torch.nn.Module()
+    layer.mtp_block.ffn = torch.nn.Module()
+    layer.mtp_block.ffn.use_mega_moe = False
+    layer.e_proj = torch.nn.Module()
+    layer.e_proj.weight_scale = torch.nn.Parameter(torch.zeros(4, 1), requires_grad=False)
+    values = torch.arange(4).float().view(-1, 1)
+    loaded = draft.load_weights(iter([("mtp.0.e_proj.scale", values)]))
+    assert loaded == {"model.layers.4.e_proj.weight_scale"}
+    torch.testing.assert_close(layer.e_proj.weight_scale, values)
+
+
+@pytest.mark.parametrize("shape", [(1, 4, 16), (7, 4, 16), (0, 4, 16), (3, 16)])
+def test_mtp_channel_int8_projection_preserves_streams(shape):
+    weight = torch.randn(16, 8)
+    bias = torch.randn(8)
+    x = torch.randn(*shape[:-1], 32)[..., ::2]
+
+    def project(layer, rows, bias):
+        assert rows.ndim == 2 and rows.shape[-1] == 16
+        return rows @ weight + bias
+
+    layer = SimpleNamespace(scheme=SimpleNamespace(apply_weights=project))
+    method = candidate._MTPChannelInt8Linear(_ct_config())
+    torch.testing.assert_close(method.apply(layer, x, bias), x @ weight + bias)
+
+
+def test_dspark_ct_int8_uses_channel_loader(monkeypatch):
+    def init(self, *, vllm_config, prefix=""):
+        torch.nn.Module.__init__(self)
+
+    monkeypatch.setattr(candidate.core_dspark.DSparkDeepseekV4ForCausalLM, "__init__", init)
+    config = SimpleNamespace(quant_config=_ct_config())
+    draft = candidate.DSparkDeepseekV4ForCausalLM(vllm_config=config)
+    model, layer = tiny("draft")
+    model.config.expert_dtype = "int8"
+    model._hcu_channel_scales = draft._hcu_channel_scales
+    scale = torch.arange(8, dtype=torch.float32).reshape(-1, 1)
+    model.load_weights(iter([("mtp.0.ffn.experts.7.w1.scale", scale)]))
+    torch.testing.assert_close(layer.w13_weight_scale[7, :8], scale)
+
+
+@pytest.mark.parametrize("dtype,scaled,skip", [
+    (torch.bfloat16, False, True), (torch.int8, True, False), (torch.int8, False, False),
+])
+def test_channel_wo_a_native_precision(tmp_path, dtype, scaled, skip):
+    import json
+    from safetensors.torch import save_file
+    from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
+
+    prefix = "layers.0.attn.wo_a"
+    data = {prefix + ".weight": torch.ones(4, 4, dtype=dtype)}
+    if scaled:
+        data[prefix + ".scale"] = torch.ones(4, 1)
+    save_file(data, tmp_path / "w.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": dict.fromkeys(data, "w.safetensors"),
+    }))
+    cfg = SimpleNamespace(model_config=SimpleNamespace(model=str(tmp_path)), quant_config=_ct_config())
+    local = candidate._projection_config(cfg)
+    assert cfg.quant_config.ignore == []
+    for name in (prefix, "model.layers.0.attn.wo_a", "mtp.0.attn.wo_a"):
+        assert should_ignore_layer(name, local.quant_config.ignore) == skip
+    assert not should_ignore_layer("model.layers.0.attn.wo_b", local.quant_config.ignore)
+
+
+def test_dspark_projects_in_local_context(monkeypatch):
+    from contextlib import contextmanager
+    import vllm.config as runtime
+
+    config = SimpleNamespace(quant_config=_ct_config())
+    local = SimpleNamespace(quant_config=_ct_config())
+    local.quant_config.ignore = ["wo_a"]
+    contexts = [config]
+
+    @contextmanager
+    def scoped(value):
+        contexts.append(value)
+        try:
+            yield
+        finally:
+            contexts.pop()
+
+    def init(self, *, vllm_config, prefix):
+        torch.nn.Module.__init__(self)
+        assert contexts[-1].quant_config is local.quant_config
+        assert vllm_config is local
+
+    monkeypatch.setattr(candidate, "_projection_config", lambda cfg: local)
+    monkeypatch.setattr(runtime, "get_current_vllm_config", lambda: contexts[-1])
+    monkeypatch.setattr(runtime, "set_current_vllm_config", scoped)
+    monkeypatch.setattr(candidate.core_dspark.DSparkDeepseekV4ForCausalLM, "__init__", init)
+    candidate.DSparkDeepseekV4ForCausalLM(vllm_config=config)
+    assert contexts == [config]
+    assert config.quant_config.ignore == []
