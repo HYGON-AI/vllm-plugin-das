@@ -17,6 +17,8 @@ MIN_BATCH = 8
 
 
 def configure(cfg):
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
+
     spec = cfg.speculative_config
     parallel = cfg.parallel_config
     if not (
@@ -28,8 +30,6 @@ def configure(cfg):
         and not getattr(parallel, "enable_dbo", False)
         and cfg.kv_transfer_config is None
         and not getattr(cfg.cache_config, "kv_offloading_size", None)
-        and getattr(cfg.cache_config, "mamba_ssm_cache_dtype", "auto")
-        in ("auto", "float32")
         and cfg.cache_config.replayssm_buffer_len == 16
         and cfg.cache_config.enable_prefix_caching
         and 8 <= cfg.scheduler_config.max_num_seqs <= 64
@@ -38,11 +38,23 @@ def configure(cfg):
             "Qwen4 --use-replayssm requires V2, DFlash3, TP=PP=DP=1, "
             "8-64 sequences, FP32 SSM, local prefix caching, no DBO and default buffer length"
         )
+    # Core resolves the HF SSM preference first. A remaining "auto" inherits
+    # the convolution cache dtype, which can be BF16 even on a W8A8 model.
+    dtypes = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+        cfg.model_config.dtype,
+        cfg.cache_config.mamba_cache_dtype,
+        cfg.cache_config.mamba_ssm_cache_dtype,
+    )
+    if dtypes != (torch.bfloat16, torch.float32):
+        raise ValueError(
+            "Qwen4 GDN replay requires BF16 convolution and FP32 SSM caches, "
+            f"got {dtypes}. Set --mamba-cache-dtype bfloat16 "
+            "--mamba-ssm-cache-dtype float32."
+        )
     # Stock 0.33 only implements the Mamba2 allocator. Select our own
     # lifecycle instead, and separate compiled graphs from the direct path.
+    spec._hcu_qwen4_replay = True
     cfg.cache_config.use_replayssm = False
-    cfg.cache_config._hcu_qwen4_replay = True
-    cfg.additional_config = dict(cfg.additional_config or {}, hcu_qwen4_replay=True)
 
 
 def validate_buffers(rows, history, state, requests):
@@ -67,7 +79,8 @@ class _Replay:
     def __init__(self, model, capacity, device):
         from .qwen4_new_kernels import _selected_gdn_decode
 
-        lib = getattr(_selected_gdn_decode(), "_replay_lib", None)
+        decode = _selected_gdn_decode()
+        lib = getattr(decode, "_replay_lib", None)
         self.commit = getattr(lib, "gdn_replay_commit", None)
         arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
         layers = [
@@ -104,12 +117,22 @@ class _Replay:
         self.active = False
         for i, layer in enumerate(layers):
             layer._hcu_gdn_replay = self.rows[i], self.history[i]
+            layer._hcu_gdn_replay_decode = decode
         logger.warning("Qwen4 GDN one-step replay enabled for %d layers", len(layers))
 
     def begin(self, batch):
         # A captured graph can have more rows than real requests. Clear all
         # pointers on every potential replay, including after a dummy run.
-        self.active = batch.num_reqs_after_padding >= MIN_BATCH
+        # Mirror V2's decode classification, including one-token prefix
+        # extensions. A record requires a target token plus three drafts.
+        # CPU draft counts are upper bounds under adaptive verification.
+        self.active = (
+            batch.num_reqs_after_padding >= MIN_BATCH
+            and batch.decode_graph_eligible
+            and batch.num_draft_tokens >= 3
+            and batch.num_draft_tokens_per_req is not None
+            and int(batch.num_draft_tokens_per_req.max()) >= 3
+        )
         if self.active:
             self.rows.zero_()
 
@@ -161,7 +184,7 @@ def install():
     def initialize(self, vllm_config, model, encoder_cache, device):
         init(self, vllm_config, model, encoder_cache, device)
         self._replay = None
-        if getattr(vllm_config.cache_config, "_hcu_qwen4_replay", False):
+        if getattr(vllm_config.speculative_config, "_hcu_qwen4_replay", False):
             if not self._align_mode:
                 raise ValueError("Qwen4 GDN replay requires aligned prefix caching")
             self._replay = _Replay(model, self.max_num_reqs, device)

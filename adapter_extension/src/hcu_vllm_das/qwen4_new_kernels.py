@@ -312,11 +312,14 @@ def _load_gdn_conv_ssm_mtp_nt():
         replay_fn.argtypes = [*launch_fn.argtypes, ctypes.c_void_p, ctypes.c_void_p]
         replay_fn.restype = ctypes.c_int
 
-    if not hasattr(torch.ops, "hcu_gdn_nt") or not hasattr(
-        torch.ops.hcu_gdn_nt, "fused_gdn_conv_ssm_mtp_decode"
-    ):
+    # torch.library retains the first closure for a name. Keep ABI bindings
+    # separate so loading a v1 library cannot poison a later replay wrapper.
+    op_name = "fused_gdn_conv_ssm_mtp_decode"
+    if replay_fn is not None:
+        op_name += "_v2"
+    if not hasattr(torch.ops.hcu_gdn_nt, op_name):
         @torch.library.custom_op(
-            "hcu_gdn_nt::fused_gdn_conv_ssm_mtp_decode",
+            f"hcu_gdn_nt::{op_name}",
             mutates_args=("conv_state", "ssm_state", "out", "rows", "history"),
         )
         def _gdn_nt_op(
@@ -365,6 +368,8 @@ def _load_gdn_conv_ssm_mtp_nt():
             if rows is not None:
                 from .qwen4_gdn_replay import validate_buffers
 
+                if replay_fn is None:
+                    raise ValueError("Qwen4 GDN replay requires the HIP NT v2 ABI")
                 validate_buffers(rows, history, ssm_state, num_reqs)
                 launch = replay_fn
                 extra = (rows.data_ptr(), history.data_ptr())
@@ -426,6 +431,8 @@ def _load_gdn_conv_ssm_mtp_nt():
         ) -> None:
             return None
 
+    op = getattr(torch.ops.hcu_gdn_nt, op_name)
+
     def fused_gdn_conv_ssm_mtp_nt_decode(
         raw_qkv: torch.Tensor,
         conv_state: torch.Tensor,
@@ -455,7 +462,7 @@ def _load_gdn_conv_ssm_mtp_nt():
             max_query_len = int(state_indices.size(1))
         if out is None:
             out = torch.empty_like(output_gate)
-        torch.ops.hcu_gdn_nt.fused_gdn_conv_ssm_mtp_decode(
+        op(
             raw_qkv, conv_state, conv_weight, conv_bias, a, b, A_log, dt_bias,
             state_indices, cu_seqlens, num_accepted_tokens, ssm_state,
             output_gate, norm_weight, out, int(max_query_len), float(scale),
@@ -516,6 +523,8 @@ def _gdn_provider():
     fn = _selected_gdn_decode()
     if fn is None:
         return "core"
+    if getattr(fn, "_replay_lib", None) is not None:
+        return "hip_nt_v2"
     return "hip_nt" if getattr(fn, "_hcu_nt", False) is True else "external"
 
 
@@ -668,6 +677,7 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
         if gate_act == "swish":
             gate_act = "silu"
 
+        decode = fused_fn
         replay_args = {}
         replay = getattr(self, "_hcu_gdn_replay", None)
         if replay is not None:
@@ -679,9 +689,10 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
                 and attn_metadata.num_prefills == 0
                 and attn_metadata.num_decodes == 0
             ):
+                decode = self._hcu_gdn_replay_decode
                 replay_args["replay"] = replay
 
-        fused_fn(
+        decode(
             **replay_args,
             raw_qkv=mixed_qkv[:num_actual_tokens],
             conv_state=conv_state,

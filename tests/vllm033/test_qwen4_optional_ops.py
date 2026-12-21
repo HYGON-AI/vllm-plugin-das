@@ -254,3 +254,61 @@ def test_gdn_decode_patch_preserves_core_selection(monkeypatch, gdn_layer):
             assert layer._forward_core_decode_spec_fused_norm(
                 None, None, None, None, None, None
             ) == "core"
+
+
+def test_gdn_nt_reload_keeps_abi_bindings(monkeypatch):
+    import ctypes
+    from unittest.mock import Mock
+
+    # Isolate the real torch.library registrations from the device tests.
+    register = torch.library.custom_op
+    prefix = "hcu_gdn_nt_reload_test"
+    monkeypatch.setattr(torch.ops, "hcu_gdn_nt", getattr(torch.ops, prefix))
+    monkeypatch.setattr(
+        torch.library,
+        "custom_op",
+        lambda name, **kw: register(name.replace("hcu_gdn_nt::", prefix + "::"), **kw),
+    )
+    monkeypatch.setenv("VLLM_HCU_GDN_NT_SSM_LIB", __file__)
+    monkeypatch.setenv("VLLM_HCU_GDN_NT_SSM", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    v1 = SimpleNamespace(gdn_conv_ssm_mtp_nt_launch=Mock(return_value=0))
+    v2 = SimpleNamespace(
+        gdn_conv_ssm_mtp_nt_launch=Mock(return_value=0),
+        gdn_conv_ssm_mtp_nt_launch_v2=Mock(return_value=0),
+        gdn_replay_commit=Mock(return_value=0),
+    )
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda _: SimpleNamespace(cuda_stream=0)
+    )
+    args = [
+        torch.empty(*shape)
+        for shape in (
+            (32, 8192),
+            (33, 8192, 6),
+            (8192, 4),
+            (32, 32),
+            (32, 32),
+            (32,),
+            (32,),
+            (8, 4),
+            (9,),
+            (8,),
+            (33, 32, 128, 128),
+            (32, 32, 128),
+            (128,),
+        )
+    ]
+    replay = torch.zeros(8, 5, dtype=torch.int64), torch.empty(8, 4, 32, 260)
+    for lib in (v1, v2, v2, v1):
+        with monkeypatch.context() as patch:
+            patch.setattr(ctypes, "CDLL", Mock(return_value=lib))
+            run = kernels._load_gdn_conv_ssm_mtp_nt()
+        if lib is v1:
+            assert run._replay_lib is None
+            run(*args)
+        else:
+            assert run._replay_lib is v2
+            run(*args, replay=replay)
+    assert v1.gdn_conv_ssm_mtp_nt_launch.call_count == 2
+    assert v2.gdn_conv_ssm_mtp_nt_launch_v2.call_count == 2

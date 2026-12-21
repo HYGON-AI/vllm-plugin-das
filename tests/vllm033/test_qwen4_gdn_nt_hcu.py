@@ -81,6 +81,7 @@ def test_gdn_nt_graph_survives_workspace_growth(monkeypatch, tmp_path):
 def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
     from types import SimpleNamespace as NS
 
+    import numpy as np
     from hcu_vllm_das import qwen4_new_kernels as kernels
     from hcu_vllm_das.build_qwen4_gfx936 import build_library
     from hcu_vllm_das.qwen4_gdn_replay import _Replay
@@ -104,7 +105,13 @@ def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
     )
     device = torch.device("cuda", torch.cuda.current_device())
     replay = _Replay(NS(modules=lambda: [layer]), 8, device)
-    batch = NS(num_reqs_after_padding=8, num_tokens_after_padding=32)
+    batch = NS(
+        num_reqs_after_padding=8,
+        num_tokens_after_padding=32,
+        decode_graph_eligible=True,
+        num_draft_tokens=24,
+        num_draft_tokens_per_req=np.full(8, 3),
+    )
 
     def rand(*shape):
         return torch.randn(*shape, device=device, dtype=torch.bfloat16)
@@ -169,5 +176,9 @@ def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
                         rtol=0,
                         atol=0,
                     )
+        # An intervening prefill must not consume the previous graph's rows.
+        replay.begin(NS(num_reqs_after_padding=8, decode_graph_eligible=False))
+        assert not replay.active
+        replay.finish(mapping, torch.zeros_like(counts), computed, 2176)
         replay.begin(batch)
         assert not replay.rows.any()
