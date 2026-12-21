@@ -136,12 +136,34 @@ if TYPE_CHECKING:
 # accurate). VLLM_HCU_SWA_DECODE=0 restores the cutlass path. The effective
 # switch is resolved above so the provider is imported only when enabled.
 
-# The dense-QSA replacement and the mixed-batch split ship as one switch:
+# Keep the original QSA replacement and its split policy together:
 # VLLM_HCU_DISABLE_QSA=1 makes full-attention layers dense (see
 # patch_qwen4_exp_disable_qsa) and splits mixed decode/prefill batches into
 # two varlen calls, each with its own max_query_len (decode rows lead the
 # reordered batch).  Varlen mode only; other modes keep their native dispatch.
 _SPLIT_PD = os.environ.get("VLLM_HCU_DISABLE_QSA", "0") == "1"
+
+
+def _use_mixed_pd(config: VllmConfig, spec: AttentionSpec) -> bool:
+    """Opt in to the existing varlen split without replacing QSA."""
+    if _SPLIT_PD or not henvs.VLLM_HCU_FLASH_ATTN_SPLIT_PD:
+        return False
+    # Graph planning can see a group while builders see individual layer specs.
+    layers = getattr(spec, "kv_cache_specs", None)
+    if layers is not None:
+        return any(_use_mixed_pd(config, layer) for layer in layers.values())
+    from vllm_hcu.platforms.hcu import get_hcu_flash_attn_mode
+
+    return (
+        getattr(spec, "head_size", None) == 256
+        and config.speculative_config is None
+        and config.parallel_config.prefill_context_parallel_size == 1
+        and config.parallel_config.decode_context_parallel_size == 1
+        and not envs.VLLM_BATCH_INVARIANT
+        and spec.dtype in (torch.float16, torch.bfloat16)
+        and getattr(spec, "sliding_window", None) is None
+        and get_hcu_flash_attn_mode(config) == "varlen"
+    )
 
 
 def _get_flash_attn_mode() -> str:
@@ -430,11 +452,13 @@ class FlashAttentionMetadata:
 
     sliding_window: tuple[int, int] | None = None
 
-    # Decode/prefill batch split (populated only when VLLM_HCU_DISABLE_QSA=1).
+    # Decode/prefill batch split. Only the independent opt-in sets split_num_reqs.
     num_decodes: int = 0
     num_decode_tokens: int = 0
     decode_query_len: int = 0
     prefill_max_query_len: int = 0
+    split_num_reqs: int = 0
+    prefill_query_start_loc: torch.Tensor | None = None
 
 
 def _get_sliding_window_configs(
@@ -515,6 +539,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
     )
     supports_update_block_table: bool = True
     supports_pcp_plan: bool = True
+    _mixed_pd = False
 
     @classmethod
     def get_cudagraph_support(
@@ -524,6 +549,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
     ) -> AttentionCGSupport:
         if vllm_config.parallel_config.prefill_context_parallel_size > 1:
             return AttentionCGSupport.NEVER
+        if _use_mixed_pd(vllm_config, kv_cache_spec):
+            # A mixed FULL graph would freeze the host-side split boundary.
+            return AttentionCGSupport.UNIFORM_BATCH
         if _SPLIT_PD:
             from vllm_hcu.platforms.hcu import get_hcu_flash_attn_mode
 
@@ -558,7 +586,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             vllm_config.parallel_config.decode_context_parallel_size,
         )
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        if _SPLIT_PD:
+        self._mixed_pd = _use_mixed_pd(vllm_config, kv_cache_spec)
+        if _SPLIT_PD or self._mixed_pd:
             # Decode-first batch reordering gives the split a contiguous
             # decode prefix; the threshold is bumped for spec decode
             # (MTP=3 -> decode_query_len 4) by _init_reorder_batch_threshold.
@@ -835,6 +864,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         num_decode_tokens = 0
         decode_query_len = 0
         prefill_max_query_len = 0
+        split_num_reqs = 0
+        prefill_query_start_loc = None
         if _SPLIT_PD and not use_cascade:
             num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common_attn_metadata,
@@ -854,6 +885,37 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     torch.diff(
                         common_attn_metadata.query_start_loc_cpu[num_decodes:]
                     ).max().item()
+                )
+
+        elif (
+            self._mixed_pd
+            and not use_cascade
+            and pcp_plan is None
+            and scheduler_metadata is None
+            and causal
+            and max_query_len > 1
+            and num_reqs > 1
+        ):
+            # Use only real host rows. A padded or interleaved batch must not
+            # enter the one-query-per-row paged decode path.
+            starts = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
+            lengths = torch.diff(starts).tolist()
+            decode_rows = lengths.count(1)
+            if (
+                0 < decode_rows < num_reqs
+                and int(starts[0]) == 0
+                and int(starts[-1]) == num_actual_tokens
+                and min(lengths) > 0
+                # With positive lengths, this prefix can contain only ones.
+                and int(starts[decode_rows]) == decode_rows
+            ):
+                split_num_reqs = num_reqs
+                num_decodes = num_decode_tokens = decode_rows
+                decode_query_len = 1
+                prefill_max_query_len = max(lengths[decode_rows:])
+                # Rebase only real prefill rows once for all layers in this batch.
+                prefill_query_start_loc = (
+                    query_start_loc[decode_rows : num_reqs + 1] - num_decode_tokens
                 )
 
         group_sliding_window = getattr(self.kv_cache_spec, "sliding_window", None)
@@ -876,6 +938,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             num_decode_tokens=num_decode_tokens,
             decode_query_len=decode_query_len,
             prefill_max_query_len=prefill_max_query_len,
+            split_num_reqs=split_num_reqs,
+            prefill_query_start_loc=prefill_query_start_loc,
             max_dcp_context_kv_len=max_dcp_context_kv_len,
             dcp_context_kv_lens=dcp_context_kv_lens,
             pcp_plan=pcp_plan,
@@ -1153,7 +1217,26 @@ class FlashAttentionImpl(AttentionImpl):
                 )
                 return output
 
-            if _SPLIT_PD and _get_flash_attn_mode() == "varlen":
+            real_reqs = getattr(attn_metadata, "split_num_reqs", 0)
+            split_mixed = (
+                real_reqs > 0
+                and attn_type == AttentionType.DECODER
+                and key_cache.shape[1] == 64
+                and query.dtype == key_cache.dtype == value_cache.dtype
+                and self.sinks is None
+                and self.alibi_slopes is None
+                and self.logits_soft_cap == 0
+                and self.sliding_window == (-1, -1)
+                and scheduler_metadata is None
+            )
+            if (_SPLIT_PD or split_mixed) and _get_flash_attn_mode() == "varlen":
+                if split_mixed:
+                    cu_seqlens_q = cu_seqlens_q[: real_reqs + 1]
+                    seqused_k = seqused_k[:real_reqs]
+                    block_table = block_table[:real_reqs]
+                    q_descale = None if q_descale is None else q_descale[:real_reqs]
+                    k_descale = k_descale[:real_reqs]
+                    v_descale = v_descale[:real_reqs]
                 return self._forward_split_pd(
                     query,
                     key_cache,
@@ -1388,10 +1471,13 @@ class FlashAttentionImpl(AttentionImpl):
                 **common,
             )
             # Prefill/extends follow with their own varlen layout.
+            prefill_cu = getattr(attn_metadata, "prefill_query_start_loc", None)
+            if prefill_cu is None:  # Legacy QSA split, including multi-token decode.
+                prefill_cu = cu_seqlens_q[num_decodes:] - num_decode_tokens
             fa_func(
                 q=query[num_decode_tokens:num_actual_tokens],
                 out=output[num_decode_tokens:num_actual_tokens],
-                cu_seqlens_q=cu_seqlens_q[num_decodes:] - num_decode_tokens,
+                cu_seqlens_q=prefill_cu,
                 max_seqlen_q=attn_metadata.prefill_max_query_len,
                 seqused_k=seqused_k[num_decodes:],
                 max_seqlen_k=attn_metadata.max_seq_len,
