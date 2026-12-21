@@ -86,6 +86,7 @@ def config_rejection(config):
             (4, 256, 256, 64, 3072, 1024, 8),
             (4, 128, 128, 32, 4096, 1536, 8),
             (8, 512, 512, 64, 4096, 1024, 10),
+            (8, 160, 160, 20, 6144, 2560, 8),  # Qwen3-Coder-480B W8A8
         }
         if bw1000_qwen and (m.moe_backend != 'aiter' or not 0 <= p.ep_rank < p.ep_size):
             return 'BW1000 INT8 Qwen EP requires explicit AITER and a valid EP rank'
