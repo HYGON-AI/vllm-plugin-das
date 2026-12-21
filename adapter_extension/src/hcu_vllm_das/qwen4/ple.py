@@ -204,13 +204,15 @@ def _compressed_tensors_embedding_method(
         return per_row(torch.int8)
     if (
         isinstance(weight_quant, QuantizationArgs)
-        and weight_quant.type == "float"
         and weight_quant.num_bits == 8
         and weight_quant.strategy == "channel"
         and not weight_quant.dynamic
         and weight_quant.symmetric
     ):
-        return Qwen4ExpPLEChannelFp8EmbeddingMethod()
+        if weight_quant.type == "float":
+            return Qwen4ExpPLEChannelFp8EmbeddingMethod()
+        if weight_quant.type == "int" and scheme.get("format") == "int-quantized":
+            return Qwen4ExpPLEPerRowEmbeddingMethod(torch.int8)
     return None
 
 

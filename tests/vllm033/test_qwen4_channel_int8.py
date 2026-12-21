@@ -12,7 +12,7 @@ from hcu_vllm_das.quantization import channel_int8_ipc_moe
 from hcu_vllm_das.quantization import qwen4_channel_int8 as provider
 
 
-@pytest.mark.parametrize("source", ["quantization/mtp_int8.py", "qwen4/mtp_int8.py"])
+@pytest.mark.parametrize("source", ["quantization/mtp_int8.py", "qwen4/model.py"])
 def test_channel_policy_tracks_mtp_implementation(monkeypatch, source):
     from pathlib import Path
 
@@ -302,16 +302,14 @@ def test_linear_preserves_hc_branch_shape_under_compile(shape):
 
 
 def test_disk_mtp_preserves_hc_axis_and_core_weight_handling(monkeypatch):
-    from hcu_vllm_das.qwen4.mtp_int8 import configure_mtp_fc_hidden
+    from hcu_vllm_das.quantization.mtp_int8 import configure_hc_int8
 
     scheme = provider.CompressedTensorsW8A8Int8("channel", False, True)
     kernel = provider.TritonInt8ScaledMMLinearKernel
     scheme.kernel = kernel.__new__(kernel)
     method = provider.CompressedTensorsLinearMethod(object())
     layer = SimpleNamespace(quant_method=method, scheme=scheme, logical_widths=[6])
-    other = SimpleNamespace(quant_method=method, scheme=scheme)
-    configure_mtp_fc_hidden(SimpleNamespace(fc_hidden=layer, fc_embedding=other))
-    assert other.quant_method is method
+    configure_hc_int8(layer)
     wrapped = layer.quant_method
     assert wrapped.quantization_config is method.quantization_config
     assert (
@@ -341,7 +339,7 @@ def test_disk_mtp_preserves_hc_axis_and_core_weight_handling(monkeypatch):
     "other", ["kernel", "scheme", "ipc", "static", "asymmetric", "tensor"]
 )
 def test_disk_mtp_preserves_other_providers(other):
-    from hcu_vllm_das.qwen4.mtp_int8 import configure_mtp_fc_hidden
+    from hcu_vllm_das.quantization.mtp_int8 import configure_hc_int8
 
     strategy = "tensor" if other == "tensor" else "channel"
     scheme = provider.CompressedTensorsW8A8Int8(
@@ -357,7 +355,7 @@ def test_disk_mtp_preserves_other_providers(other):
     layer = SimpleNamespace(
         quant_method=method, scheme=None if other == "scheme" else scheme
     )
-    configure_mtp_fc_hidden(SimpleNamespace(fc_hidden=layer))
+    configure_hc_int8(layer)
     assert layer.quant_method is method
 
 

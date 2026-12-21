@@ -69,6 +69,7 @@ das_hcu_glm53_channel_int4 = "hcu_vllm_das.glm53_channel_int4_activation:extensi
 das_hcu_glm5next_kpool = "hcu_vllm_das.glm5next_kpool_activation:extension_spec"
 das_hcu_qwen3_channel_int8 = "hcu_vllm_das.qwen3_channel_int8_activation:extension_spec"
 das_hcu_aiter_ep4 = "hcu_vllm_das.ep4_activation:extension_spec"
+das_hcu_diffkv_e5m2 = "hcu_vllm_das.diffkv_activation:extension_spec"
 das_hcu_strict_preload = "hcu_vllm_das.strict_preload.activation:extension_spec"
 
 [tool.setuptools.packages.find]
