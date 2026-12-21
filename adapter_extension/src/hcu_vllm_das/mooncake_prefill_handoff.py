@@ -53,8 +53,9 @@ class PrefillHandoffPublisher:
 
 class PrefillHandoffReceiver:
     """Join scheduler confirmation and the local GPU fence on the sender loop."""
-    def __init__(self, publish):
+    def __init__(self, publish, current_registration):
         self._publish = publish
+        self._current_registration = current_registration
         self._retired = 0
         self._fences = {}
         self._submitted = set()
@@ -80,34 +81,42 @@ class PrefillHandoffReceiver:
             fence = self._fences[step] = asyncio.get_running_loop().create_future()
         return fence
 
-    def record_fence(self, step, event):
+    def record_fence(self, step, event, registration, *, fallback=False):
         if step > self._retired:
             fence = self._fence(step)
             if not fence.done():
-                fence.set_result(event)
+                fence.set_result((event, registration, fallback))
 
     def _submit(self, handoff):
         step = handoff.step
         if step <= self._retired or step in self._submitted:
             return
         self._submitted.add(step)
-        task = asyncio.create_task(self._publish_after_write(handoff, self._fence(step)))
+        task = asyncio.create_task(self._publish_after_write(
+            handoff, self._fence(step), self._current_registration()))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _publish_after_write(self, handoff, fence):
-        event = await fence
+    async def _publish_after_write(self, handoff, fence, registration):
+        event, fence_registration, fallback = await fence
+        # The original GPU fence identifies the write. A fallback only orders
+        # previous stores, so keep the earlier of IPC admission and fallback
+        # recording. Both can be stale by the time this coroutine runs.
+        if not fallback or fence_registration.generation < registration.generation:
+            registration = fence_registration
+        # Even discarded pages must not be recycled while GPU stores are
+        # pending. Let the owner retire the allocation once the fence signals.
         while not event.query():
             await asyncio.sleep(0.001)
-        await self._publish(handoff)
+        await self._publish(handoff, registration)
 
-    def retire(self, step, handoffs, fallback_event):
+    def retire(self, step, handoffs, fallback_event, registration):
         # The FIFO copy is authoritative too. Install it before rejecting
         # late IPC messages and removing bookkeeping for consumed steps.
         if step <= self._retired:
             return
         for handoff in handoffs:
-            self.record_fence(handoff.step, fallback_event)
+            self.record_fence(handoff.step, fallback_event, registration, fallback=True)
             self._submit(handoff)
         self._retired = step
         self._submitted = {s for s in self._submitted if s > step}
