@@ -19,11 +19,12 @@ class _Split(NamedTuple):
     prefill_max: int
     prefill_offsets: torch.Tensor
     prefill_max_k: int | None
+    prefill_total_k_bound: int | None
 
 
-def _prefill_max_k(
+def _prefill_k_bounds(
     common, metadata, decodes: int, prefill_lengths: list[int]
-) -> int | None:
+) -> tuple[int | None, int | None]:
     # A short extend can still attend to a long cached prefix. Read only
     # Core's host bounds, never the device lengths or padded graph rows.
     bounds = getattr(common, "seq_lens_cpu_upper_bound", None)
@@ -36,12 +37,12 @@ def _prefill_max_k(
     ):
         upper = bounds[decodes : common.num_reqs].tolist()
         if all(k >= q for k, q in zip(upper, prefill_lengths, strict=True)):
-            return min(max(upper), metadata.max_seq_len)
+            return min(max(upper), metadata.max_seq_len), sum(upper)
 
     # Without row bounds, splitting must not newly admit an oversized gather.
     if within_capacity(metadata.query_start_loc.shape[0] - 1, metadata.max_seq_len):
-        return metadata.max_seq_len
-    return None
+        return metadata.max_seq_len, None
+    return None, None
 
 
 def _eligible(config, spec) -> bool:
@@ -81,13 +82,16 @@ def _plan(common, metadata, *, gather: bool) -> _Split | None:
     if not 0 < decodes < rows or min(lengths) < 1 or offsets[decodes] != decodes:
         return None
     prefill_lengths = lengths[decodes:]
+    max_k, total_k_bound = metadata.max_seq_len, None
+    if gather:
+        max_k, total_k_bound = _prefill_k_bounds(common, metadata, decodes, prefill_lengths)
     return _Split(
         decodes,
         rows,
         max(prefill_lengths),
         metadata.query_start_loc[decodes : rows + 1] - decodes,
-        _prefill_max_k(common, metadata, decodes, prefill_lengths)
-        if gather else metadata.max_seq_len,
+        max_k,
+        total_k_bound,
     )
 
 

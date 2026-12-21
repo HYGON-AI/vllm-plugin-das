@@ -663,8 +663,9 @@ def test_hcu_e5m2_writer_and_vendor_replay_changed_graph_inputs(layout_name):
 @pytest.mark.parametrize("layout_name", ["LBHNC", "LBNHC"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("gather", [False, True])
+@pytest.mark.parametrize("ragged", [False, True])
 @torch.inference_mode()
-def test_d256_mixed_pd_matches_paged_reference(monkeypatch, layout_name, dtype, gather):
+def test_d256_mixed_pd_matches_paged_reference(monkeypatch, layout_name, dtype, gather, ragged):
     from hcu_vllm_das.attention.mixed_pd import _plan
 
     torch.manual_seed(713)
@@ -674,26 +675,27 @@ def test_d256_mixed_pd_matches_paged_reference(monkeypatch, layout_name, dtype, 
     impl.scale = 256 ** -0.5
     impl.alibi_slopes = None
     impl.logits_soft_cap = 0.0
-    # Two decodes and an extend, each crossing a page boundary.
+    # The ragged case packs 1024 KV tokens but the last tile ends at 1279.
+    lengths = torch.tensor([65, 80, 767, 257] if ragged else [65, 80, 68], dtype=torch.int32)
+    offsets = torch.tensor([0, 1, 2, 7, 9] if ragged else [0, 1, 2, 7], dtype=torch.int32)
+    rows, pages = len(lengths), (int(lengths.max()) + 63) // 64
+    table = torch.randperm(rows * pages, device="cuda", dtype=torch.int32).view(rows, pages)
     cache = _make_packed_cache(
-        layout_name=layout_name, num_blocks=6, num_heads=2, block_size=64,
+        layout_name=layout_name, num_blocks=rows * pages, num_heads=2, block_size=64,
         head_size=256, device=torch.device("cuda"), dtype=dtype,
     )
     cache.normal_()
     key, value = impl._get_kv_cache_write_views(cache)
-    query = torch.randn(7, 4, 256, device="cuda", dtype=dtype)
+    query = torch.randn(int(offsets[-1]), 4, 256, device="cuda", dtype=dtype)
     out = torch.full_like(query, -99)
-    offsets = torch.tensor([0, 1, 2, 7], dtype=torch.int32)
-    table = torch.tensor([[4, 1], [5, 3], [2, 0]], device="cuda", dtype=torch.int32)
-    lengths = torch.tensor([65, 80, 68], dtype=torch.int32)
     batch = SimpleNamespace(
-        num_actual_tokens=7, query_start_loc=offsets.cuda(), max_query_len=5,
-        block_table=table, max_seq_len=80, causal=True, scheduler_metadata=None,
+        num_actual_tokens=len(query), query_start_loc=offsets.cuda(), max_query_len=5,
+        block_table=table, max_seq_len=int(lengths.max()), causal=True, scheduler_metadata=None,
         seq_lens=lengths.cuda(),
         mm_prefix_query_range_tensor=None, rswa_prefix_lens=None, dcp_context_kv_lens=None,
     )
     common = SimpleNamespace(
-        num_reqs=3, query_start_loc_cpu=offsets, seq_lens_cpu_upper_bound=lengths
+        num_reqs=rows, query_start_loc_cpu=offsets, seq_lens_cpu_upper_bound=lengths
     )
     batch._hcu_mixed_pd = _plan(common, batch, gather=gather)
     calls = []
@@ -705,8 +707,10 @@ def test_d256_mixed_pd_matches_paged_reference(monkeypatch, layout_name, dtype, 
 
     monkeypatch.setattr(impl, "_run_flash_attention", record)
     assert impl.forward(None, query, None, None, cache, batch, out) is out
-    assert calls == [(1, 80), (5, 68 if gather else 80)]
-    for row, (lo, hi, length) in enumerate(((0, 1, 65), (1, 2, 80), (2, 7, 68))):
+    max_k = int(lengths[2:].max()) if gather else batch.max_seq_len
+    assert calls == [(1, batch.max_seq_len), (5, max_k)]
+    for row, length in enumerate(lengths.tolist()):
+        lo, hi = offsets[row : row + 2].tolist()
         pages = table[row].long()
         expected = _reference_attention(
             query[lo:hi],
