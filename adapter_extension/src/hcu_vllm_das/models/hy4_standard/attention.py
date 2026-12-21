@@ -222,6 +222,8 @@ class HYV4StandardAttention(_STOCK_ATTENTION):
         self._shared_int8_pending = False
         self._shared_gate_int8 = None
         self._pending_gate = None
+        self._gate_overlap = False
+        self._reuse_mla_output = False
         if (os.getenv("HCU_VLLM_HY4_GATED_OUTPUT_QUANT") == "1"
                 and self.gated_mla and not self.use_hpc_gated_mla
                 and self.linear_gate is not None and self.linear_gate.bias is None
@@ -239,7 +241,10 @@ class HYV4StandardAttention(_STOCK_ATTENTION):
                          p.data_parallel_size) == (1, 1, 16, 1, 1)):
                 self._gated_quant_forward = bind_constructor(
                     _STOCK_FORWARD, {"hpc_gated_mla_gemm": self._quantize_gated_output})
-                if os.getenv("HCU_VLLM_HY4_GATE_OVERLAP") == "1":
+                self._gate_overlap = os.getenv("HCU_VLLM_HY4_GATE_OVERLAP") == "1"
+                self._reuse_mla_output = (not self.external_topk
+                    and os.getenv("HCU_VLLM_HY4_REUSE_MLA_OUTPUT") == "1")
+                if self._gate_overlap or self._reuse_mla_output:
                     self._indexer_and_attn = self._indexer_and_attn_with_gate
                 if not self.external_topk and os.getenv("HCU_VLLM_HY4_STRIDED_MROPE") == "1":
                     from .strided_mrope import StridedMRotaryEmbedding
@@ -247,8 +252,6 @@ class HYV4StandardAttention(_STOCK_ATTENTION):
                     self.rotary_emb = StridedMRotaryEmbedding(self.rotary_emb.rotary)
                     if self.indexer_rope_emb is not None:
                         self.indexer_rope_emb = StridedMRotaryEmbedding(self.indexer_rope_emb.rotary)
-                self._reuse_mla_output = (not self.external_topk
-                    and os.getenv("HCU_VLLM_HY4_REUSE_MLA_OUTPUT") == "1")
                 self._shared_int8_pending = (
                     not self.external_topk
                     and os.getenv("HCU_VLLM_HY4_SHARE_QUERY_INT8") == "1"
@@ -276,7 +279,7 @@ class HYV4StandardAttention(_STOCK_ATTENTION):
         self._shared_int8_pending = False
 
     def _indexer_and_attn_with_gate(self, hidden_states, q_c, positions, q, kv_c_normed, k_pe, out):
-        if self.use_hpc_gated_mla and hidden_states.shape[0] >= 1024:
+        if self._gate_overlap and self.use_hpc_gated_mla and hidden_states.shape[0] >= 1024:
             stream = _gate_stream(hidden_states.device)
             stream.wait_stream(torch.cuda.current_stream(hidden_states.device))
             with torch.cuda.stream(stream):

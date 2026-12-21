@@ -5,29 +5,25 @@
 | 文件 | 改动 |
 |---|---|
 | [`hy4_standard/attention.py`](../../adapter_extension/src/hcu_vllm_das/models/hy4_standard/attention.py) | 标准 HY4 独立 P 在 PCP16、同步 eager、BF16 等条件下，可启用已有的 Indexer prefill 工作区复用。保留对 Mooncake producer 的 connector 和角色检查。 |
+| [`hy4_standard/attention.py`](../../adapter_extension/src/hcu_vllm_das/models/hy4_standard/attention.py) | 纯 P 可启用门控量化融合、strided MRoPE、INT8 Query 复用和 FP8 Indexer Query 打包。门控投影辅助流和 MLA 输出存储复用可分别开启。 |
+| [`hy4_indexer_workspace.py`](../../adapter_extension/src/hcu_vllm_das/hy4_indexer_workspace.py) | 保留 `min(128, VLLM_SPARSE_INDEXER_MAX_LOGITS_MB)` MiB 的分组合并上限。vLLM 0.33 在计算下一块时仍持有上一块 logits；Core 自身仍按该环境变量进行分块。 |
 | [`hy4_ihc_launch.py`](../../adapter_extension/src/hcu_vllm_das/hy4_ihc_launch.py) | 标准 HY4 VL 的纯文本独立 P 可在原有设备、张量和执行模式检查下调用 Adapter 提供的 BoltOps iHC。用 `HCU_VLLM_HY4_IHC_VENDOR=1` 启用，vendor 路径的最低行数为 378。 |
 | [`hy4_megamoe_method.py`](../../adapter_extension/src/hcu_vllm_das/moe/hy4_megamoe_method.py) | W4A8 MegaMoE 的 hang-fix prefill 路径支持通过 `additional_config.hy4_megamoe_prefill_max_rows` 指定每卡缓冲上限，默认 2,560 行，配置范围为 64 到 4,096 且须为 64 的倍数。测试配置使用 3,072 行。 |
 
-代码变更位于 `vllm-plugin-das`，复用现有 Adapter 和 vLLM Core 接口。R16 JSON 属于部署配置。在独立的 160 条标定请求上采集专家路由负载后的第 20 个引擎 step 生成新布局。按副本均匀分流估算，77 层的最忙卡与平均卡负载比的均值从 1.879 降到 1.002。正式测试沿用原 `best_p` 的 400 条请求。
+插件复用现有 Adapter 和 vLLM Core 接口，可在原 Adapter 上独立使用。[Adapter #399](https://github.com/HYGON-AI/adapter-das/pull/399) 提供额外的原生行窗口直通优化；只有单块纯 prefill 可以使用 compact 输出及 vendor tile 的合计预算，多块和混合 decode 保持原直通预算。R16 JSON 属于部署配置。在独立的 160 条标定请求上采集专家路由负载后的第 20 个引擎 step 生成新布局。按副本均匀分流估算，77 层的最忙卡与平均卡负载比的均值从 1.879 降到 1.002。正式测试沿用原 `best_p` 的 400 条请求。
 
-## 测试脚本与复现
+## 历史 128 MiB、并发 20 测试
 
-使用随 PR 提供的 `hy4-standalone-p-repro.zip`。包内的 `serve_p.sh`、`launch_126.py`、`stop.py`、`run_token_ids.sh`、`p_concurrency_sweep.py` 和 `bench_token_ids.py` 取自实际验收归档，`r16.json` 为最终布局。在原测试环境中，也可以从 `/home/shantf/hy4_test/xiabo/033/1216/best_p_optimized` 获取脚本和原始日志。
+原测试归档为 `1216/best_p_optimized`。其中的 `serve_p.sh`、`launch_126.py`、`stop.py`、`run_token_ids.sh`、`p_concurrency_sweep.py` 和 `bench_token_ids.py` 用于复现，`r16.json` 为该轮布局。历史启动使用 vLLM 0.33 和容器内 Adapter，`PYTHONPATH` 只加载归档中的插件 `overlay`。归档未附独立的 Core 和 Adapter 构建清单。
 
 在配有兼容的 vLLM 0.33、HCU Adapter、BoltOps 和 DeepGEMM 的 16 卡 HCU 容器中执行。在其他节点复现时，按实际环境调整 `serve_p.sh` 的 P 节点 IP、RoCE 网卡、可见设备和模型路径，并让 `bench_token_ids.py` 使用同一模型路径。客户端需要 `aiohttp` 和 `transformers`。
 
 ```bash
-# 当前目录为复现包解压目录。先设置 PLUGIN_REPO 指向本 PR 的仓库检出目录。
-export PLUGIN_REPO=/path/to/vllm-plugin-das
+# 当前目录为 1216/best_p_optimized 归档。
 mkdir -p logs runs datasets
 
-# 可从验收归档复用评测集，或使用本地 pdbench kit 重新生成。
-cp /home/shantf/hy4_test/xiabo/033/1216/best_p_optimized/datasets/hy4official_410.jsonl datasets/
-# 重新生成时设置 PDBENCH_KIT=/path/to/inference_bench/pd_single/kit 后执行
-# bash prepare_data.sh datasets/hy4official_410.jsonl
-
 HCU_VLLM_HY4_IHC_VENDOR=1 \
-  PYTHONPATH="$PLUGIN_REPO/adapter_extension/src${PYTHONPATH:+:$PYTHONPATH}" \
+  PYTHONPATH="$PWD/overlay" \
   P_MAX_BATCHED_TOKENS=49152 \
   python3 launch_126.py p
 
@@ -44,9 +40,9 @@ python3 stop.py p
 
 评测集 SHA-256 为 `c26b0ec51e218da7aebe46824353271aa487a1a3cce467c4d815b365cb355e48`。两轮请求指纹文件的 SHA-256 均为 `9e4f8a433b10b8328697db1c1e4cbf2d6eab30f8c614fd25b3f903f60a67811e`，与原 `best_p` 的请求指纹一致。
 
-## 验证结果
+### 实测结果
 
-三组 CPU 回归在本 PR 源码和 HCU 测试环境下通过，共 **103 项**。性能表来自先前保存的 16 卡实测归档，三处插件实现文件与本 PR 一致。下表的 15.30% 增益包含调度参数和新 R16 布局的共同效果。
+该阶段在 HCU 测试环境下通过 103 项 CPU 回归。性能表来自该阶段的 16 卡归档，15.30% 的增益包含调度参数和新 R16 布局的共同效果。
 
 | 配置 | 并发 | 成功 / 失败 | 平均 TTFT（ms） | P95 TTFT（ms） | PC 命中率 | 实际 RPS | 整机总吞吐（tok/s） | 抢占 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -57,11 +53,41 @@ python3 stop.py p
 
 两轮均满足实际 RPS ≥ 3 且平均 TTFT < 7,000 ms。确认轮单卡输入 TPM 为 1,442,630，单卡未命中输入 TPM 为 72,585，对应 1,500,000 和 77,000 门槛的达成率分别为 96.18% 和 94.27%。原、新 R16 布局的 24 条固定贪心输出 token 一致。
 
+## 历史 192 MiB、并发 23 测试
+
+该轮归档为 `1218_1/best_tpm`。复测容器的 Core wheel 为 `0.33.0+dtk2610.torch2130.2611101131.g7364da`，Adapter 基础 wheel 为 `0.0.1+dtk2610.torch2130.2612141107.g87391f`。归档脚本以 `PYTHONPATH` 同时加载 Adapter `window_ab` 和插件 `hy4_1221_gate_high_shared_fp8`。两仓改动文件对应 [Adapter `465c791`](https://github.com/kahakuka/adapter-das/commit/465c791f45c263728e2c70e2704919fd5d09c543) 和 [插件 `13e6aae`](https://github.com/kahakuka/vllm-plugin-das/commit/13e6aaeef0752f4e7c1752640a62fadb9d4cf1eb)。
+
+`start_p.sh` 配置 49,152 batch tokens、3,072 行 MegaMoE 和 192 MiB Indexer，启用 `HCU_VLLM_HY4_IHC_VENDOR`、`HCU_VLLM_HY4_GATED_OUTPUT_QUANT`、`HCU_VLLM_HY4_GATE_OVERLAP`、`HCU_VLLM_HY4_STRIDED_MROPE`、`HCU_VLLM_HY4_REUSE_MLA_OUTPUT`、`HCU_VLLM_HY4_SHARE_QUERY_INT8` 和 `HCU_VLLM_HY4_FUSED_INDEXER_FP8`，DFly 使用 5 个草稿 token。
+
+```bash
+# 当前目录为 1218_1/best_tpm 归档。
+sha256sum -c logs/inputs.sha256 && sha256sum -c logs/archive.sha256 && bash start_p.sh
+# P 的 /health 返回成功后运行。
+bash run_token_ids.sh --dataset datasets/hy4official_410.jsonl \
+  --num-prompts 400 --offset 10 --warmup-prompts 10 --unique-suffix-markers \
+  --label "tpm_repro_$(date +%Y%m%d_%H%M%S)" 23
+python3 stop.py p
+```
+
+`runs/dfly_1221_gate_high_shared_fp8_verify_c23/summary.json` 记录历史最佳轮。400 条请求全部完成，零失败、零抢占，实际 3.3478 RPS，平均 TTFT 6,732.90 ms，总吞吐 408,806.02 tok/s。确认轮 `reconfirm_c23` 为 3.3103 RPS、平均 TTFT 6,810.77 ms。上述性能数字来自 review 修复前的归档。
+
+## Review 回归
+
+两仓联合通过 172 项 CPU 用例。多块回归通过弱引用确认下一次打分时 Core 仍持有上一块 logits，并覆盖两个实际请求分别尝试合并的情况。gfx938 选定套件通过 7 项。
+
+在 gfx938 上用 LightOp FP8 打分与原生 Top-K 对照连续两块 `384 × 131072` logits。修复前的直通路径和修复后的分块压紧路径，PyTorch 记录的增量峰值分别为 384 MiB 和 320 MiB。带非零起点的逐行 Top-K 索引集合一致，返回顺序有差异。
+
+修复后的两仓在同一台 16 卡节点按上述并发 23、预热 10 条、正式 400 条的口径复测了一轮。400 条全部完成，零失败、零抢占。全轮 RPS 为 **2.7123**，脚本报告的稳态 RPS 为 **3.2663**，平均 TTFT 为 **8,342.60 ms**，总吞吐为 **331,203.81 tok/s**。原始摘要和服务日志保存在 `1218_1/pr_review_725_399_cbae6982ae`。该轮未达到 3.3 RPS 和平均 TTFT 7 秒的目标。
+
 ```bash
 HCU_ADAPTER_HOST=none HIP_VISIBLE_DEVICES=-1 VLLM_PLUGINS=__disabled__ \
   PYTHONPATH="$PWD/adapter_extension/src${PYTHONPATH:+:$PYTHONPATH}" \
-  python3 -m pytest -q \
+  python3 -m pytest -q -k 'not cuda' \
   tests/vllm033/test_hy4_ihc_vendor_policy.py \
+  tests/vllm033/test_hy4_indexer_workspace.py \
   tests/vllm033/test_hy4_megamoe.py \
-  tests/vllm033/test_hy4_standard_indexer_workspace_cpu.py
+  tests/vllm033/test_hy4_standard_indexer_workspace_cpu.py \
+  tests/vllm033/test_hy4_standalone_gate_flags.py
 ```
+
+在 gfx938 环境中去掉 `HIP_VISIBLE_DEVICES=-1`，运行 `test_hy4_standalone_gate_flags.py` 和 `gfx938/test_hy4_gated_output.py`。前者覆盖四种 overlap/reuse 组合，并在 1,024 行时执行实际辅助流路径，对照 Top-K 和门控 INT8 输出。

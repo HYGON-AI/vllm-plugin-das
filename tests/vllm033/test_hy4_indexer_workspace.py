@@ -137,7 +137,7 @@ def test_zero_query_segment_can_supply_longest_context():
 
 
 @pytest.mark.parametrize('budget_mib,segment_rows,expected_changed', [
-    (128, 80, True), (128, 189, True), (128, 200, False), (192, 200, True),
+    (128, 80, True), (128, 189, True), (128, 200, False), (192, 200, False),
 ])
 def test_actual_native_chunker_controls_eligibility(
         budget_mib, segment_rows, expected_changed, monkeypatch):
@@ -181,6 +181,25 @@ def test_adjacent_native_chunks_merge_only_within_one_real_request():
     assert len(new.prefill.chunks) == 2
     assert [(x.token_start, x.token_end, x.total_seq_lens) for x in new.prefill.chunks] == [(0, 6, 51), (6, 12, 53)]
     assert_equivalent(old, new)
+
+
+def test_two_request_merges_keep_the_original_cap_with_a_larger_core_budget(monkeypatch):
+    from vllm import envs
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadataBuilder, build_prefill_chunk_metadata,
+    )
+    monkeypatch.setattr(envs, 'VLLM_SPARSE_INDEXER_MAX_LOGITS_MB', 192)
+    b, c, old = case((0, 0, 1, 1), (116160, 122112, 116160, 122112), (192,) * 4)
+    b.max_prefill_buffer_size = 440000
+    specs = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks(
+        c.seq_lens_cpu_upper_bound, torch.diff(c.query_start_loc_cpu), 440000, 192*1024**2)
+    old.prefill.chunks = [build_prefill_chunk_metadata(
+        req.start, req.stop, c.query_start_loc, c.query_start_loc_cpu,
+        c.seq_lens, c.seq_lens, c.seq_lens_cpu_upper_bound, c.block_table_tensor,
+        1, query_slice=query) for req, query in specs]
+    assert len(old.prefill.chunks) == 4
+    assert 128*1024**2 < 384*122112*4 <= 192*1024**2
+    assert apply(b, c, old) is old
 
 
 def test_85k_trace_derived_segments_keep_all_causal_widths(monkeypatch):
