@@ -534,6 +534,61 @@ def test_sleep_reclaims_unpublished_handoff_after_gpu_fence(path, peer):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('order', ['publish_first', 'expire_first', 'pending_pull'])
+def test_reuse_published_transfer_id_after_wake(order):
+    async def run():
+        worker = bare_worker()
+        worker.sender_loop = asyncio.get_running_loop()
+        worker.reqs_need_send = {}
+        worker.finished_sending_reqs = set()
+        worker.seen_base_addresses = []
+        worker._kv_unregistered = False
+
+        async def submit(req_id, blocks):
+            meta = m.core.MooncakeConnectorMetadata()
+            meta.reqs_to_send[req_id] = ('t', blocks)
+            worker._start_load_kv_async_fence(meta, None)
+            await asyncio.gather(*(asyncio.wrap_future(f) for f in worker._tra170_publications))
+            worker._check_sender()
+
+        await submit('old', [])
+        await submit('old', [[1]])
+        old = worker.reqs_need_send['t']
+        assert old.ready.is_set()
+        if order == 'pending_pull':
+            meta = NS(req_blocks={'d': ('t', [[7]])})
+            pending = NS(meta=meta, outstanding=worker._reserve_payloads(meta), grant=None)
+        worker.unregister_kv_caches()
+        worker.restore_kv_caches()
+        assert worker.reqs_need_send['t'] is old
+        await submit('new', [])
+        new = worker.reqs_need_send['t']
+        assert new is not old and new.p_req_id == 'new'
+        assert not new.ready.is_set() and new.expire_time == float('inf')
+        assert not new.local_block_ids and new.ready is not old.ready
+        if order == 'expire_first':
+            old.expire_time = 0
+            assert await worker.fetch_finished_sending_reqs() == {'old'}
+        await submit('new', [[2]])
+        assert worker.reqs_need_send['t'] is new and new.ready.is_set()
+        assert new.hcu_registration is worker._registration
+        assert new.local_block_ids == [[2]] and old.local_block_ids == [[1]]
+        batch = NS(grant=m.fence.Grant(b'digest', worker._registration), stopping=False)
+        assert not worker._can_write(batch, old) and worker._can_write(batch, new)
+        if order == 'pending_pull':
+            assert not await worker.fetch_finished_sending_reqs()
+            worker._settle_payload(pending, 'd')
+            assert worker.reqs_need_send['t'] is new
+        if order != 'expire_first':
+            assert await worker.fetch_finished_sending_reqs() == {'old'}
+        assert worker._classify_pull({'d': ('t', [])}, set()) == (['d'], [], [])
+        assert await worker.fetch_finished_sending_reqs() == {'new'}
+        assert not worker.reqs_need_send and not await worker.fetch_finished_sending_reqs()
+        worker._check_sender()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
 @pytest.mark.parametrize('path', ['fallback', 'fallback_second_sleep', 'fifo'])
 @pytest.mark.parametrize('peer', ['absent', 'release', 'waiting'])
 def test_late_publication_cannot_rebind_pre_sleep_allocation(path, peer):

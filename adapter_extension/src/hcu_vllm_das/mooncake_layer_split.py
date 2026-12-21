@@ -873,6 +873,16 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                     metadata.reqs_to_send = tables.copy()
                 del metadata.reqs_to_send[req_id]
                 self._discard_unpublished(send, req_id, registration)
+            elif (not blocks and send is not None and send.ready.is_set()
+                  and getattr(send, 'hcu_registration', registration) is not registration):
+                # Core creates an empty allocation only for an unused key.
+                # A published pre-sleep entry cannot be written again. Detach
+                # it now, but let any reserved pull retire its own reference.
+                del self.reqs_need_send[tid]
+                if getattr(send, 'hcu_pull_pending', False):
+                    send.hcu_replaced = True
+                elif not send.sending:
+                    self.finished_sending_reqs.add(send.p_req_id)
             elif not blocks and send is not None and not send.p_req_id:
                 # Claim an anonymous early D placeholder on allocation so a
                 # waiter timing out cannot remove it.
@@ -942,6 +952,9 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 del self.reqs_need_send[tid]
             else:
                 self._finish_requested_release(tid)
+        elif getattr(send, 'hcu_replaced', False) and not send.sending:
+            # Only the detached allocation is done. The ID may be live again.
+            self.finished_sending_reqs.add(send.p_req_id)
 
     def _can_write(self, batch, send):
         registration = self._registration
