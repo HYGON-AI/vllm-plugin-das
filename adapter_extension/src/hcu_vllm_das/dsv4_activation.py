@@ -35,7 +35,7 @@ def identity():
         "dspark_agrs.py", "dspark_graph.py",
         "dsv4_config.py", "dsv4_graph.py", "dsv4_runner.py",
         "dsv4_registration.py", "models/dsv4_dispatch.py", "dsv4_breakable.py",
-        "moe/dsv4_communicator.py", "quantization/mtp_int8.py",
+        "moe/dsv4_communicator.py",
     ):
         digest.update(relative.encode())
         digest.update((root / relative).read_bytes())

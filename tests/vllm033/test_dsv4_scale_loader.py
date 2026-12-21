@@ -118,67 +118,6 @@ def test_real_loader_failure_leaves_no_alias_or_instance_mutation():
     assert "named_parameters" not in vars(model)
 
 
-def _int8_config(strategy="channel", group_format=None):
-    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
-        CompressedTensorsConfig,
-    )
-
-    return CompressedTensorsConfig.from_config({
-        "format": "int-quantized", "quant_method": "compressed-tensors",
-        "config_groups": {"group_0": {
-            "targets": ["Linear"], "format": group_format,
-            "weights": {"num_bits": 8, "type": "int", "strategy": strategy,
-                        "symmetric": True, "dynamic": False},
-            "input_activations": {"num_bits": 8, "type": "int", "strategy": "token",
-                                  "symmetric": True, "dynamic": True},
-        }},
-    })
-
-
-@pytest.mark.parametrize("role", ["main", "mtp"])
-def test_ct_int8_scales_use_real_core_loader(monkeypatch, role):
-    from vllm.models.deepseek_v4.amd import mtp
-
-    cfg = SimpleNamespace(quant_config=_int8_config())
-    block = torch.nn.Module()
-    block.attn = torch.nn.Module()
-    block.ffn = torch.nn.Module()
-    block.ffn.use_mega_moe = False
-    if role == "main":
-        block.attn.indexer = torch.nn.Module()
-        projection = block.attn.indexer
-        monkeypatch.setattr(core.DeepseekV4Model, "__init__", lambda self, **kw: torch.nn.Module.__init__(self))
-        model = candidate.ChannelDeepseekV4Model(vllm_config=cfg)
-        model.layers = torch.nn.ModuleList([block])
-        model.is_fused_shared_expert_enabled = False
-        model.use_mega_moe = False
-        key = "layers.0.attn.indexer.wq_b.weight_scale_inv"
-        target = "layers.0.attn.indexer.wq_b.weight_scale"
-    else:
-        projection = block.attn
-        def init(self, **kw):
-            torch.nn.Module.__init__(self)
-            self.model = torch.nn.Module()
-            self.model.layers = torch.nn.ModuleDict({"1": torch.nn.Module()})
-            self.model.layers["1"].h_proj = torch.nn.Identity()
-
-        monkeypatch.setattr(mtp.DeepSeekV4MTP, "__init__", init)
-        model = candidate.DeepSeekV4MTP(vllm_config=cfg)
-        model.model.layers["1"].mtp_block = block
-        model.model.mtp_start_layer_idx = model.model.num_mtp_layers = 1
-        key = "mtp.0.attn.wq_b.scale"
-        target = "model.layers.1.mtp_block.attn.wq_b.weight_scale"
-    model.config = SimpleNamespace(num_hidden_layers=1, num_nextn_predict_layers=1,
-                                   n_routed_experts=8, n_shared_experts=1, expert_dtype="fp8")
-    param = torch.nn.Parameter(torch.zeros(8, 1), requires_grad=False)
-    projection.wq_b = torch.nn.Module()
-    projection.wq_b.weight_scale = param
-    data = torch.arange(1, 9, dtype=torch.float32).reshape(8, 1)
-    assert model.load_weights(iter([(key, data)])) == {target}
-    assert torch.equal(param, data)
-    assert list(dict(model.named_parameters())) == [target]
-
-
 @pytest.mark.parametrize("enabled", [True, False])
 def test_mtp_only_flattens_channel_int8_h_proj(monkeypatch, enabled):
     from vllm.model_executor.kernels.linear.scaled_mm.triton import (
@@ -191,7 +130,7 @@ def test_mtp_only_flattens_channel_int8_h_proj(monkeypatch, enabled):
         CompressedTensorsW8A8Int8,
     )
 
-    quant = _int8_config()
+    quant = _ct_config()
     original = CompressedTensorsLinearMethod(quant)
 
     def projection():
@@ -202,6 +141,7 @@ def test_mtp_only_flattens_channel_int8_h_proj(monkeypatch, enabled):
 
     def init(self, **kw):
         torch.nn.Module.__init__(self)
+        self.quant_config = kw["vllm_config"].quant_config
         self.model = SimpleNamespace(layers={
             str(i): SimpleNamespace(h_proj=projection(), e_proj=projection())
             for i in (43, 44)
@@ -234,24 +174,6 @@ def test_mtp_only_flattens_channel_int8_h_proj(monkeypatch, enabled):
             type(layer.quant_method).process_weights_after_loading
             is type(original).process_weights_after_loading
         )
-
-
-def test_mtp_without_channel_int8_delegates_unchanged(monkeypatch):
-    from vllm.models.deepseek_v4.amd import mtp
-
-    monkeypatch.setattr(mtp.DeepSeekV4MTP, "__init__", lambda self, **kw: torch.nn.Module.__init__(self))
-    monkeypatch.setattr(mtp.DeepSeekV4MTP, "load_weights", lambda self, weights: weights)
-    model = candidate.DeepSeekV4MTP(vllm_config=SimpleNamespace(quant_config=None))
-    weights = iter([("unknown", object())])
-    assert model.load_weights(weights) is weights
-
-
-def test_int8_scale_eligibility_preserves_other_schemes():
-    assert candidate._is_ct_channel_int8(_int8_config())
-    assert candidate._is_ct_channel_int8(_int8_config(group_format="int-quantized"))
-    assert not candidate._is_ct_channel_int8(_int8_config(strategy="tensor"))
-    assert not candidate._is_ct_channel_int8(None)
-    assert not candidate._is_ct_channel_int8(SimpleNamespace(get_name=lambda: "compressed-tensors"))
 
 
 class TinyLookup(ChannelScaleParameters, torch.nn.Module):
@@ -317,3 +239,273 @@ def test_real_merged_linear_scale_loader_keeps_both_shards(role, monkeypatch):
     torch.testing.assert_close(scales, torch.cat((first, second)))
     assert len(loaded) == 1
     assert all(name.endswith("gate_up_proj.weight_scale") for name in loaded)
+
+
+def _ct_config(strategy="channel", bits=8, kind="int"):
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+    weights = SimpleNamespace(strategy=strategy, num_bits=bits, type=kind)
+    return CompressedTensorsConfig({"Linear": {"weights": weights}}, [], "int-quantized")
+
+
+@pytest.mark.parametrize("missing", [
+    "hcu_adapter.features.dsv4",
+    "hcu_adapter.features.dsv4.vllm_channel_int8",
+])
+def test_missing_int8_bridge_keeps_core_path(monkeypatch, missing):
+    from hcu_vllm_das import adapter_api
+
+    def unavailable(name):
+        assert name == "hcu_adapter.features.dsv4.vllm_channel_int8"
+        raise ModuleNotFoundError(name=missing)
+
+    quant = _ct_config()
+    monkeypatch.setattr(adapter_api.importlib, "import_module", unavailable)
+    assert not candidate._uses_channel_int8_scales(quant)
+
+
+def test_int8_bridge_dependency_error_propagates(monkeypatch):
+    from hcu_vllm_das import adapter_api
+
+    def broken_bridge(name):
+        raise ModuleNotFoundError(name="hcu_adapter.features.dsv4.kernels")
+
+    quant = _ct_config()
+    monkeypatch.setattr(adapter_api.importlib, "import_module", broken_bridge)
+    with pytest.raises(ModuleNotFoundError) as exc:
+        candidate._uses_channel_int8_scales(quant)
+    assert exc.value.name == "hcu_adapter.features.dsv4.kernels"
+
+
+def test_channel_int8_admission():
+    assert candidate._uses_channel_int8_scales(_ct_config())
+    for other in (None, _ct_config("tensor"), _ct_config(bits=4), _ct_config(kind="float"),
+                  SimpleNamespace(get_name=lambda: "compressed-tensors")):
+        assert not candidate._uses_channel_int8_scales(other)
+
+
+@pytest.mark.parametrize("role", ["main", "draft"])
+@pytest.mark.parametrize("rows,width", [(4, 4), (2048, 4096)])
+def test_channel_int8_grouped_wo_a(role, rows, width, monkeypatch):
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.kernels import linear as kernels
+    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+    from vllm.models.deepseek_v4.amd.rocm import DeepseekV4ROCMAiterMLAAttention
+
+    group = SimpleNamespace(rank_in_group=0, world_size=1)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
+    monkeypatch.setattr(CompressedTensorsConfig, "_check_scheme_supported", lambda *a, **kw: True)
+    monkeypatch.setattr(TritonInt8ScaledMMLinearKernel, "is_supported", lambda *a, **kw: (True, None))
+    monkeypatch.setattr(kernels, "choose_scaled_mm_linear_kernel", lambda *a, **kw: TritonInt8ScaledMMLinearKernel)
+    quant = CompressedTensorsConfig.from_config({
+        "quant_method": "compressed-tensors", "format": "int-quantized", "ignore": [],
+        "config_groups": {"linear": {
+            "targets": ["Linear"],
+            "weights": dict(num_bits=8, type="int", symmetric=True, dynamic=False, strategy="channel"),
+            "input_activations": dict(num_bits=8, type="int", symmetric=True, dynamic=True, strategy="token"),
+        }},
+    })
+    wo_a = ColumnParallelLinear(width, rows, bias=False, disable_tp=True,
+                                quant_config=quant, prefix="model.layers.0.attn.wo_a")
+    model, _ = tiny(role)
+    block = model.layers[0] if role == "main" else model.model.layers[0]
+    block.attn = torch.nn.Module()
+    block.attn.wo_a = wo_a
+    candidate._bind_grouped_wo_a(model)
+    prefix = "layers.0.attn.wo_a" if role == "main" else "mtp.0.attn.wo_a"
+    suffix = ".weight_scale_inv" if role == "main" else ".scale"
+    weight = torch.arange(rows * width, dtype=torch.int8).view(rows, width)
+    scale = torch.tensor([1., 2., 3., 1.]).repeat(rows // 4).view(rows, 1) / 8
+    model.load_weights(iter([(prefix + ".weight", weight), (prefix + suffix, scale)]))
+    wo_a.quant_method.process_weights_after_loading(wo_a)
+    torch.testing.assert_close(wo_a.weight, weight)
+    torch.testing.assert_close(wo_a.weight_scale, scale)
+
+    attn = SimpleNamespace(wo_a=wo_a, wo_b=torch.nn.Identity(), _wo_b_scale=None,
+                           _wo_a_fp8_weight=None, rotary_emb=None, rope_head_dim=0,
+                           n_local_groups=2, o_lora_rank=rows // 2)
+    reference = (weight.float() * scale).bfloat16().view(2, rows // 2, width)
+    x = torch.zeros(1, 2, width, dtype=torch.bfloat16)
+    for col in (0, 1):
+        x.zero_()
+        x[:, :, col] = 1
+        actual = DeepseekV4ROCMAiterMLAAttention._o_proj(attn, x, None)
+        expected = torch.einsum("tgk,grk->tgr", x, reference).flatten(1)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        if col == 0:
+            cached = wo_a._dsv4_wo_a_bf16
+        else:
+            assert wo_a._dsv4_wo_a_bf16 is cached
+
+
+def test_channel_int8_indexer_scale():
+    model, _ = tiny("main")
+    model._hcu_channel_scales = candidate._uses_channel_int8_scales(_ct_config())
+    block = model.layers[0]
+    block.attn = torch.nn.Module()
+    block.attn.indexer = torch.nn.Module()
+    block.attn.indexer.wq_b = torch.nn.Module()
+    scale = torch.nn.Parameter(torch.zeros(4, 1), requires_grad=False)
+    block.attn.indexer.wq_b.weight_scale = scale
+    name = "layers.0.attn.indexer.wq_b.weight_scale"
+    values = torch.arange(4).float().view(-1, 1)
+    assert model.load_weights(iter([(name + "_inv", values)])) == {name}
+    torch.testing.assert_close(scale, values)
+    assert name + "_inv" not in dict(model.named_parameters())
+
+
+def test_channel_int8_mtp_scale():
+    draft = candidate.DeepSeekV4MTP.__new__(candidate.DeepSeekV4MTP)
+    torch.nn.Module.__init__(draft)
+    draft.quant_config = _ct_config()
+    draft.config = SimpleNamespace(num_hidden_layers=4, num_nextn_predict_layers=1,
+                                   n_routed_experts=8, model_type="deepseek_v4")
+    draft.model = torch.nn.Module()
+    draft.model.mtp_start_layer_idx = 4
+    draft.model.num_mtp_layers = 1
+    layer = torch.nn.Module()
+    draft.model.layers = torch.nn.ModuleDict({"4": layer})
+    layer.mtp_block = torch.nn.Module()
+    layer.mtp_block.ffn = torch.nn.Module()
+    layer.mtp_block.ffn.use_mega_moe = False
+    layer.e_proj = torch.nn.Module()
+    layer.e_proj.weight_scale = torch.nn.Parameter(torch.zeros(4, 1), requires_grad=False)
+    values = torch.arange(4).float().view(-1, 1)
+    loaded = draft.load_weights(iter([("mtp.0.e_proj.scale", values)]))
+    assert loaded == {"model.layers.4.e_proj.weight_scale"}
+    torch.testing.assert_close(layer.e_proj.weight_scale, values)
+
+
+@pytest.mark.parametrize("shape", [(1, 4, 16), (7, 4, 16), (0, 4, 16), (3, 16)])
+def test_mtp_channel_int8_projection_preserves_streams(shape):
+    weight = torch.randn(16, 8)
+    bias = torch.randn(8)
+    x = torch.randn(*shape[:-1], 32)[..., ::2]
+
+    def project(layer, rows, bias):
+        assert rows.ndim == 2 and rows.shape[-1] == 16
+        return rows @ weight + bias
+
+    layer = SimpleNamespace(scheme=SimpleNamespace(apply_weights=project))
+    method = candidate._MTPChannelInt8Linear(_ct_config())
+    torch.testing.assert_close(method.apply(layer, x, bias), x @ weight + bias)
+
+
+def test_dspark_ct_int8_uses_channel_loader(monkeypatch):
+    def init(self, *, vllm_config, prefix=""):
+        torch.nn.Module.__init__(self)
+
+    monkeypatch.setattr(candidate.core_dspark.DSparkDeepseekV4ForCausalLM, "__init__", init)
+    config = SimpleNamespace(quant_config=_ct_config())
+    draft = candidate.DSparkDeepseekV4ForCausalLM(vllm_config=config)
+    model, layer = tiny("draft")
+    model.config.expert_dtype = "int8"
+    model._hcu_channel_scales = draft._hcu_channel_scales
+    scale = torch.arange(8, dtype=torch.float32).reshape(-1, 1)
+    model.load_weights(iter([("mtp.0.ffn.experts.7.w1.scale", scale)]))
+    torch.testing.assert_close(layer.w13_weight_scale[7, :8], scale)
+
+
+@pytest.mark.parametrize("main_bf16,draft_bf16,scale", [
+    (True, True, None), (False, False, None), (False, False, ".scale"),
+    (False, True, ".scale"), (True, False, ".scale"),
+    (True, False, ".weight_scale"), (False, True, ".weight_scale_inv"),
+])
+def test_channel_wo_a_native_precision(tmp_path, monkeypatch, main_bf16, draft_bf16, scale):
+    import json
+    from safetensors.torch import save_file
+    from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
+
+    weight_map = {}
+    for group, bf16 in (("layers", main_bf16), ("mtp", draft_bf16)):
+        prefix = f"{group}.0.attn.wo_a"
+        data = {prefix + ".weight": (torch.full((4, 4), 0.25, dtype=torch.bfloat16)
+                                     if bf16 else torch.ones(4, 4, dtype=torch.int8))}
+        if not bf16 and scale:
+            data[prefix + scale] = torch.ones(4, 1)
+        # Another unscaled INT8 layer in the same shard must not inherit the exclusion.
+        data[f"{group}.1.attn.wo_a.weight"] = torch.ones(4, 4, dtype=torch.int8)
+        shard = f"{group}.safetensors"
+        save_file(data, tmp_path / shard)
+        weight_map.update(dict.fromkeys(data, shard))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    hf = SimpleNamespace(num_hidden_layers=2, num_nextn_predict_layers=2)
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(model=str(tmp_path), hf_config=hf),
+        quant_config=_ct_config(),
+    )
+    local = candidate._projection_config(cfg)
+    assert cfg.quant_config.ignore == []
+    ignore = local.quant_config.ignore
+    for name in ("layers.0.attn.wo_a", "model.layers.0.attn.wo_a"):
+        assert should_ignore_layer(name, ignore) == main_bf16
+    for name in ("mtp.0.attn.wo_a", "model.layers.2.attn.wo_a"):
+        assert should_ignore_layer(name, ignore) == draft_bf16
+    for name in ("model.layers.0.attn.wo_b", "model.layers.1.attn.wo_a", "model.layers.3.attn.wo_a"):
+        assert not should_ignore_layer(name, ignore)
+
+    # A wrong INT8 destination would silently round 0.25 to zero.
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+
+    group = SimpleNamespace(rank_in_group=0, world_size=1)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
+
+    for idx, bf16 in ((0, main_bf16), (2, draft_bf16)):
+        if bf16:
+            layer = ColumnParallelLinear(
+                4, 4, bias=False, disable_tp=True, params_dtype=torch.bfloat16,
+                quant_config=local.quant_config, prefix=f"model.layers.{idx}.attn.wo_a",
+            )
+            value = torch.full((4, 4), 0.25, dtype=torch.bfloat16)
+            layer.weight.weight_loader(layer.weight, value)
+            torch.testing.assert_close(layer.weight, value)
+            assert not hasattr(layer, "weight_scale")
+
+    # Exercise Core's MTP constructor and prefix remapping without allocating layers.
+    def predictor(*, vllm_config, prefix):
+        ignore = vllm_config.quant_config.ignore
+        assert should_ignore_layer(f"{prefix}.layers.2.attn.wo_a", ignore) == draft_bf16
+        assert not should_ignore_layer(f"{prefix}.layers.2.attn.wo_b", ignore)
+        return SimpleNamespace(layers={})
+
+    monkeypatch.setattr(candidate.core_mtp, "DeepSeekV4MultiTokenPredictor", predictor)
+    draft = candidate.DeepSeekV4MTP(vllm_config=cfg)
+    assert (draft.quant_config is cfg.quant_config) == (not main_bf16 and not draft_bf16)
+    assert cfg.quant_config.ignore == []
+
+
+def test_dspark_projects_in_local_context(monkeypatch):
+    from contextlib import contextmanager
+    import vllm.config as runtime
+
+    config = SimpleNamespace(quant_config=_ct_config())
+    local = SimpleNamespace(quant_config=_ct_config())
+    local.quant_config.ignore = ["wo_a"]
+    contexts = [config]
+
+    @contextmanager
+    def scoped(value):
+        contexts.append(value)
+        try:
+            yield
+        finally:
+            contexts.pop()
+
+    def init(self, *, vllm_config, prefix):
+        torch.nn.Module.__init__(self)
+        assert contexts[-1].quant_config is local.quant_config
+        assert vllm_config is local
+
+    monkeypatch.setattr(candidate, "_projection_config", lambda cfg: local)
+    monkeypatch.setattr(runtime, "get_current_vllm_config", lambda: contexts[-1])
+    monkeypatch.setattr(runtime, "set_current_vllm_config", scoped)
+    monkeypatch.setattr(candidate.core_dspark.DSparkDeepseekV4ForCausalLM, "__init__", init)
+    candidate.DSparkDeepseekV4ForCausalLM(vllm_config=config)
+    assert contexts == [config]
+    assert config.quant_config.ignore == []

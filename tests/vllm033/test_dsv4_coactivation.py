@@ -13,17 +13,6 @@ from types import SimpleNamespace as S
 import pytest
 
 
-@pytest.mark.parametrize("name", ["dsv4_activation", "dsv4_slimquant_activation"])
-def test_v4_identity_tracks_shared_mtp_int8(monkeypatch, name):
-    activation = importlib.import_module(f"hcu_vllm_das.{name}")
-    target = Path(activation.__file__).parent / "quantization/mtp_int8.py"
-    read = Path.read_bytes
-    before = activation.identity()
-    assert activation.identity() == before
-    monkeypatch.setattr(Path, "read_bytes", lambda p: read(p) + (b" " if p == target else b""))
-    assert activation.identity() != before
-
-
 def optional_peer(monkeypatch):
     peer = os.environ.get("HCU_DSV4_PEER_SOURCE")
     if peer:

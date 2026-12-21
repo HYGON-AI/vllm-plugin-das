@@ -5,9 +5,17 @@ The base owns native PCP preparation, scoring and query extents. This extension
 only owns cache write filtering, cache broadcasts and placement metadata.
 """
 import copy
+from contextvars import ContextVar
 from functools import cache
 
-from vllm.forward_context import get_forward_context, override_forward_context
+from vllm.forward_context import (
+    get_forward_context,
+    is_forward_context_available,
+    override_forward_context,
+)
+
+
+_short_extend_blocked = ContextVar("hcu_layer_split_short_extend_blocked", default=False)
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from hcu_adapter.kernels import pcp_fork
 from .dsa_prefill_pages import active_prefill_pages
@@ -51,6 +59,24 @@ class LayerSplitAttentionMixin:
         pages = active_prefill_pages()
         return pages.kv_allgather_stream if pages is not None else None
 
+    def _pcp_short_extends_are_prefill(self, attn_metadata):
+        # Only PCP8 mixed short extends were qualified on the producer.
+        state = layer_split_state()
+        if state is None or state[0] != 8 or _short_extend_blocked.get():
+            return False
+        pages = active_prefill_pages()
+        if pages is None or not pages.can_fill_swa(self.swa_cache_layer.prefix, attn_metadata):
+            return False
+        replay = pages.replay_layers.replay_batch if pages.replay_layers is not None else None
+        if is_forward_context_available():
+            current = get_forward_context().attn_metadata
+            if current is not None:
+                if replay is not None and current is replay.forward_context.attn_metadata:
+                    return False
+                if attn_metadata is not current:
+                    return False
+        return replay is None or attn_metadata is not replay.forward_context.attn_metadata
+
     def _forward_prefill(self, q, positions, compressed_k_cache, swa_k_cache, output,
                          attn_metadata, swa_metadata, mxfp8_out=None):
         from .dsv41.prefill_workspace import layer_split_prefill
@@ -67,13 +93,60 @@ class LayerSplitAttentionMixin:
         rows = hidden_states.shape[0]
         if (projection_rows is None or rows >= projection_rows
                 or get_forward_context().attn_metadata is not replay.forward_context.attn_metadata):
-            return super()._run_parallel_input_projections(hidden_states)
-        # Preserve the native projection's reduction order while exchanging
-        # only the replay batch's shorter KV and hidden-state buffers.
-        wide = hidden_states.new_zeros((projection_rows, hidden_states.shape[1]))
-        wide[:rows].copy_(hidden_states)
-        projected = super()._run_parallel_input_projections(wide)
-        return tuple(v[:rows] if v is not None else None for v in projected)
+            inp = hidden_states
+            slice_rows = False
+        else:
+            # Preserve the native projection's reduction order while exchanging
+            # only the replay batch's shorter KV and hidden-state buffers.
+            inp = hidden_states.new_zeros((projection_rows, hidden_states.shape[1]))
+            inp[:rows].copy_(hidden_states)
+            slice_rows = True
+
+        projected = None
+        if (getattr(self, 'compressor', None) is not None
+                and getattr(self, 'aux_stream_list', None) is None):
+            linear = getattr(self.compressor, 'fused_wkv_wgate', None)
+            weight = getattr(linear, 'weight', None)
+            from .adapter_api import adapter_module, optional_adapter_module
+            from .environment import fp8_fusions_enabled
+
+            # Dispatch on the actual (possibly replay-padded) input. SPLIT_K
+            # describes only the small-batch API, never the prefill backend.
+            mod = None
+            if (weight is not None and fp8_fusions_enabled()
+                    and not adapter_module('kill_switch').op_disabled('vllm_compressor_gemm')):
+                mod = optional_adapter_module('hcu_adapter.kernels.compressor_gemm_triton')
+            supported = project = None
+            if inp.shape[0] <= 256:
+                if getattr(mod, 'SPLIT_K', None) == 8:
+                    supported = getattr(mod, 'supported', None)
+                    project = getattr(mod, 'bf16_to_fp32_mm', None)
+            elif mod is not None and pages is not None:
+                from .environment import compressor_prefill_enabled
+
+                if compressor_prefill_enabled():
+                    supported = getattr(mod, 'prefill_supported', None)
+                    project = getattr(mod, 'prefill_bf16_to_fp32_mm', None)
+            kv_score = None
+            if callable(supported) and callable(project) and supported(inp, weight) is True:
+                kv_score = project(inp, weight)
+            if kv_score is not None and kv_score is not NotImplemented:
+                qr_kv = self._fused_wqa_wkv_gemm(inp)
+                indexer = getattr(self, 'indexer', None)
+                indexer_weights = indexer.weights_proj(inp)[0] if indexer is not None else None
+                projected = (qr_kv, kv_score, indexer_weights)
+
+        if projected is None:
+            projected = super()._run_parallel_input_projections(inp)
+
+        if not slice_rows:
+            return projected
+        qr_kv, kv_score, indexer_weights = projected
+        return (
+            qr_kv[:rows] if qr_kv is not None else None,
+            kv_score[:rows] if kv_score is not None else None,
+            indexer_weights[:rows] if indexer_weights is not None else None,
+        )
 
     def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
         prefix = self.swa_cache_layer.prefix
@@ -86,7 +159,11 @@ class LayerSplitAttentionMixin:
             pages.local_swa_write = (prefix, attn_metadata)
             return query
         metadata = owner_swa_write_metadata(attn_metadata, prefix)
-        return super()._fused_qnorm_rope_kv_insert(q, kv, positions, metadata)
+        token = _short_extend_blocked.set(True)
+        try:
+            return super()._fused_qnorm_rope_kv_insert(q, kv, positions, metadata)
+        finally:
+            _short_extend_blocked.reset(token)
 
     def forward_kv(self, positions, hidden_states):
         # Decoder replay first writes all rows at the cut layer, then reruns

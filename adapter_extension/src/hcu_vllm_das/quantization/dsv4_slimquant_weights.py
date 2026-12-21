@@ -1,4 +1,4 @@
-"""Load signed packed V4 experts without changing the checkpoint scale domain."""
+"""Load signed packed V4 experts and prepare scales for the selected kernel."""
 
 from dataclasses import dataclass
 from weakref import ref
@@ -22,10 +22,13 @@ class WeightBundle:
 
 
 class SlimQuantWeights:
-    def __init__(self, layer, experts, hidden, intermediate, loader, extra_attrs):
+    def __init__(self, layer, experts, hidden, intermediate, loader, extra_attrs, *, tp_size=1):
         if any(type(value) is not int or value <= 0 for value in (experts, hidden, intermediate)):
             raise ValueError("V4 packed expert dimensions must be positive integers")
-        if hidden % 512 or intermediate % 256 or not callable(loader):
+        self.tp_size = tp_size
+        if tp_size not in (1, 16):
+            raise ValueError("V4 SlimQuant requires whole experts or TP16")
+        if hidden % 512 or intermediate % (64 if tp_size == 16 else 256) or not callable(loader):
             raise ValueError("V4 HIPC requires aligned dimensions and the Core expert loader")
         self.layer = layer
         self.loader = loader
@@ -61,8 +64,11 @@ class SlimQuantWeights:
                     raise ValueError("V4 expert projection does not match its destination")
                 if type(expert_id) is not int or not 0 <= expert_id < layer.global_num_experts:
                     raise ValueError("V4 loader received an invalid global expert ID")
-                channels = hidden if shard_id == "w2" else intermediate
-                width = intermediate // 2 if shard_id == "w2" else hidden // 2
+                # Core slices full checkpoint rows (w1/w3) or packed columns
+                # (w2) for TP. The w2 output scale is replicated.
+                full_intermediate = intermediate * tp_size
+                channels = hidden if shard_id == "w2" else full_intermediate
+                width = full_intermediate // 2 if shard_id == "w2" else hidden // 2
                 expected_shape = (channels, 1 if scale else width)
                 if loaded_weight.dtype != param.dtype or tuple(loaded_weight.shape) != expected_shape:
                     raise ValueError(f"V4 {parameter_name} requires {expected_shape} {param.dtype}")
@@ -103,6 +109,14 @@ class SlimQuantWeights:
         scales = self.begin_packing()
         experts, _, _ = self.shape
         try:
+            if self.tp_size == 16:
+                # BoltOps uses the original packed bytes but needs full scales.
+                # Convert once in place so parameter identity and storage are stable.
+                for scale in scales:
+                    scale.mul_(16.0)
+                self.bundle = WeightBundle(self.layer.w13_weight, self.layer.w2_weight, *scales)
+                self.state = "ready"
+                return
             packed_values, views = [], []
             for name in ("w13_weight", "w2_weight"):
                 raw = getattr(self.layer, name)

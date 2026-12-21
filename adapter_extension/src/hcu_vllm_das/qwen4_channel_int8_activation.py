@@ -45,15 +45,13 @@ def activate(context):
         from vllm import envs
         from vllm.model_executor.layers import quantization as registry
         from .attention import qwen4_qsa
-        from .quantization import channel_kv_cache, mtp_int8, qwen4_channel_int8
+        from .quantization import channel_kv_cache, qwen4_channel_int8
 
         factors = envs.environment_variables
         if QUANTIZATION in registry.QUANTIZATION_METHODS or FACTOR in factors:
             raise RuntimeError("Qwen4 channel INT8 found an existing registry owner")
         digest = sha256()
-        for module in (
-            qwen4_channel_int8, channel_kv_cache, qwen4_qsa, mtp_int8,
-        ):
+        for module in (qwen4_channel_int8, channel_kv_cache, qwen4_qsa):
             digest.update(Path(module.__file__).read_bytes())
         digest.update((Path(__file__).parent / "qwen4" / "model.py").read_bytes())
         policy = f"{QUANTIZATION}:{version('flash-attn')}:{digest.hexdigest()}"

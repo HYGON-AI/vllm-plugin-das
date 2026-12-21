@@ -12,7 +12,7 @@ from hcu_vllm_das.quantization import channel_int8_ipc_moe
 from hcu_vllm_das.quantization import qwen4_channel_int8 as provider
 
 
-@pytest.mark.parametrize("source", ["quantization/mtp_int8.py", "qwen4/model.py"])
+@pytest.mark.parametrize("source", ["quantization/qwen4_channel_int8.py", "qwen4/model.py"])
 def test_channel_policy_tracks_mtp_implementation(monkeypatch, source):
     from pathlib import Path
 
@@ -305,64 +305,6 @@ def test_linear_preserves_hc_branch_shape_under_compile(shape):
     for tokens in (shape[0], shape[0] + 2):
         inputs = torch.randn((tokens, *shape[1:]))
         torch.testing.assert_close(project(inputs), inputs @ weight + bias)
-
-
-def test_disk_mtp_preserves_hc_axis_and_core_weight_handling(monkeypatch):
-    from hcu_vllm_das.quantization.mtp_int8 import configure_hc_int8
-
-    scheme = provider.CompressedTensorsW8A8Int8("channel", False, True)
-    kernel = provider.TritonInt8ScaledMMLinearKernel
-    scheme.kernel = kernel.__new__(kernel)
-    method = provider.CompressedTensorsLinearMethod(object())
-    layer = SimpleNamespace(quant_method=method, scheme=scheme, logical_widths=[6])
-    configure_hc_int8(layer)
-    wrapped = layer.quant_method
-    assert wrapped.quantization_config is method.quantization_config
-    assert (
-        type(wrapped).process_weights_after_loading
-        is type(method).process_weights_after_loading
-    )
-    assert wrapped.supports_pre_processed_weights == method.supports_pre_processed_weights
-
-    weight = torch.randn(8, 6)
-
-    def matrix_only(layer, x, bias=None):
-        assert x.ndim == 2
-        return x @ weight
-
-    monkeypatch.setattr(scheme, "apply_weights", matrix_only)
-
-    @torch.compile(backend="eager", fullgraph=True, dynamic=True)
-    def project(x):
-        return wrapped.apply(layer, x)
-
-    for rows in (1, 5, 9):
-        x = torch.randn((rows, 8, 4)).transpose(1, 2)
-        torch.testing.assert_close(project(x), x @ weight)
-
-
-@pytest.mark.parametrize(
-    "other", ["kernel", "scheme", "ipc", "static", "asymmetric", "tensor"]
-)
-def test_disk_mtp_preserves_other_providers(other):
-    from hcu_vllm_das.quantization.mtp_int8 import configure_hc_int8
-
-    strategy = "tensor" if other == "tensor" else "channel"
-    scheme = provider.CompressedTensorsW8A8Int8(
-        strategy, other == "static", other != "asymmetric"
-    )
-    kernel = provider.TritonInt8ScaledMMLinearKernel
-    scheme.kernel = object() if other == "kernel" else kernel.__new__(kernel)
-    method = (
-        provider.Qwen4Int8LinearMethod(None)
-        if other == "ipc"
-        else provider.CompressedTensorsLinearMethod(None)
-    )
-    layer = SimpleNamespace(
-        quant_method=method, scheme=None if other == "scheme" else scheme
-    )
-    configure_hc_int8(layer)
-    assert layer.quant_method is method
 
 
 @pytest.mark.parametrize("available", (False, True))
