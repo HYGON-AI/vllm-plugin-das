@@ -227,6 +227,64 @@ def test_channel_int8_admission():
         assert not candidate._uses_channel_int8_scales(other)
 
 
+@pytest.mark.parametrize("role", ["main", "draft"])
+@pytest.mark.parametrize("rows,width", [(4, 4), (2048, 4096)])
+def test_channel_int8_grouped_wo_a(role, rows, width, monkeypatch):
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.kernels import linear as kernels
+    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+    from vllm.models.deepseek_v4.amd.rocm import DeepseekV4ROCMAiterMLAAttention
+
+    group = SimpleNamespace(rank_in_group=0, world_size=1)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
+    monkeypatch.setattr(CompressedTensorsConfig, "_check_scheme_supported", lambda *a, **kw: True)
+    monkeypatch.setattr(TritonInt8ScaledMMLinearKernel, "is_supported", lambda *a, **kw: (True, None))
+    monkeypatch.setattr(kernels, "choose_scaled_mm_linear_kernel", lambda *a, **kw: TritonInt8ScaledMMLinearKernel)
+    quant = CompressedTensorsConfig.from_config({
+        "quant_method": "compressed-tensors", "format": "int-quantized", "ignore": [],
+        "config_groups": {"linear": {
+            "targets": ["Linear"],
+            "weights": dict(num_bits=8, type="int", symmetric=True, dynamic=False, strategy="channel"),
+            "input_activations": dict(num_bits=8, type="int", symmetric=True, dynamic=True, strategy="token"),
+        }},
+    })
+    wo_a = ColumnParallelLinear(width, rows, bias=False, disable_tp=True,
+                                quant_config=quant, prefix="model.layers.0.attn.wo_a")
+    model, _ = tiny(role)
+    block = model.layers[0] if role == "main" else model.model.layers[0]
+    block.attn = torch.nn.Module()
+    block.attn.wo_a = wo_a
+    candidate._bind_grouped_wo_a(model)
+    prefix = "layers.0.attn.wo_a" if role == "main" else "mtp.0.attn.wo_a"
+    suffix = ".weight_scale_inv" if role == "main" else ".scale"
+    weight = torch.arange(rows * width, dtype=torch.int8).view(rows, width)
+    scale = torch.tensor([1., 2., 3., 1.]).repeat(rows // 4).view(rows, 1) / 8
+    model.load_weights(iter([(prefix + ".weight", weight), (prefix + suffix, scale)]))
+    wo_a.quant_method.process_weights_after_loading(wo_a)
+    torch.testing.assert_close(wo_a.weight, weight)
+    torch.testing.assert_close(wo_a.weight_scale, scale)
+
+    attn = SimpleNamespace(wo_a=wo_a, wo_b=torch.nn.Identity(), _wo_b_scale=None,
+                           _wo_a_fp8_weight=None, rotary_emb=None, rope_head_dim=0,
+                           n_local_groups=2, o_lora_rank=rows // 2)
+    reference = (weight.float() * scale).bfloat16().view(2, rows // 2, width)
+    x = torch.zeros(1, 2, width, dtype=torch.bfloat16)
+    for col in (0, 1):
+        x.zero_()
+        x[:, :, col] = 1
+        actual = DeepseekV4ROCMAiterMLAAttention._o_proj(attn, x, None)
+        expected = torch.einsum("tgk,grk->tgr", x, reference).flatten(1)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        if col == 0:
+            cached = wo_a._dsv4_wo_a_bf16
+        else:
+            assert wo_a._dsv4_wo_a_bf16 is cached
+
+
 def test_channel_int8_indexer_scale():
     model, _ = tiny("main")
     model._hcu_channel_scales = candidate._uses_channel_int8_scales(_ct_config())
