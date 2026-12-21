@@ -295,6 +295,110 @@ def test_commit_cannot_cross_memory_reregistration(cpu_sender):
     asyncio.run(run())
 
 
+def test_sender_queue_capture_before_backpressure(cpu_sender):
+    async def run():
+        p = cpu_sender
+        p.sender_worker_queue = asyncio.Queue(maxsize=1)
+        queue = p.sender_worker_queue
+        original = p._registration
+        queue.put_nowait((b'one', b'first'))
+        blocked = asyncio.create_task(queue.put((b'two', b'second')))
+        await asyncio.sleep(0)
+        assert not blocked.done()
+        original.close()
+        p._registration = m.fence.Registration(resumed=True)
+        assert await queue.get() == (b'one', b'first', original)
+        queue.task_done()
+        await blocked
+        assert await queue.get() == (b'two', b'second', original)
+        queue.task_done()
+        await queue.put((b'three', b'fresh'))
+        assert await queue.get() == (b'three', b'fresh', p._registration)
+        queue.task_done()
+        await queue.join()
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+@pytest.mark.parametrize('order', ['keep_old', 'reuse', 'expire_then_reuse', 'mixed'])
+def test_listener_binds_open_before_sender_dequeue(cpu_sender, order):
+    async def run():
+        p = cpu_sender
+        p.hostname = '127.0.0.1'
+        p.seen_base_addresses = []
+        p._kv_unregistered = False
+        p.sender_loop = asyncio.get_running_loop()
+        p.sender_worker_queue = asyncio.Queue()
+        p.num_sender_tasks = 1
+        p._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        p.register_worker_with_bootstrap = lambda: asyncio.sleep(0)
+        ready, resume = asyncio.Event(), asyncio.Event()
+        sender = p._sender_worker
+
+        async def paused_sender(sock):
+            await resume.wait()
+            await sender(sock)
+
+        p._sender_worker = paused_sender
+
+        async def publish(req, page):
+            for blocks in ([], [[page]]):
+                meta = m.core.MooncakeConnectorMetadata()
+                meta.reqs_to_send[req] = ('t', blocks)
+                await p.record_send_reqs(meta)
+
+        await publish('old', 1)
+        old = p._registration
+        requests = {'release': ('t', [])}
+        if order == 'mixed':
+            requests['write'] = ('other', [[3]])
+        raw = p._encoder.encode(m.core.MooncakeXferMetadata('host', 1, 1, 0, requests, [], [], []))
+        with zmq.asyncio.Context() as ctx, ctx.socket(zmq.DEALER) as peer:
+            p.async_zmq_ctx = ctx
+            listener = asyncio.create_task(p._mooncake_sender_listener(ready))
+            try:
+                await ready.wait()
+                peer.connect(f'tcp://{p.hostname}:{p.side_channel_port}')
+                await m.fence.send(peer, 'open', p.engine_id, '' if order == 'mixed' else m.fence.CLEANUP_OFFER,
+                                   hashlib.sha256(raw).digest(), release_id=b'a' * 16)
+                while p.sender_worker_queue.empty():
+                    await asyncio.sleep(0)
+                assert not p._grants.live
+                p.unregister_kv_caches()
+                p.restore_kv_caches()
+                resume.set()
+                offer = await m.fence.reply(peer)
+                assert offer.state == 'issued'
+                assert p._grants.live[offer.ticket].registration is old
+                if order != 'keep_old':
+                    if order == 'expire_then_reuse':
+                        p.reqs_need_send['t'].expire_time = 0
+                    else:
+                        await publish('new', 2)
+                    assert await p.fetch_finished_sending_reqs() == {'old'}
+                await m.fence.send(peer, 'commit', p.engine_id, offer.ticket, raw)
+                frame = await m.fence.reply(peer, offer.ticket)
+                assert frame.state == 'result'
+                result = msgspec.msgpack.decode(frame.result, type=m.core.MooncakeXferResponse)
+                assert result.ok_reqs == ['release']
+                assert (result.err_reqs or []) == (['write'] if order == 'mixed' else [])
+                await p.sender_worker_queue.join()
+                assert not p._early_seeded_releases and not p._grants.release_origins
+                if order == 'keep_old':
+                    assert await p.fetch_finished_sending_reqs() == {'old'}
+                else:
+                    if order == 'expire_then_reuse':
+                        await publish('new', 2)
+                    assert not await p.fetch_finished_sending_reqs()
+                    assert p.reqs_need_send['t'].local_block_ids == [[2]]
+            finally:
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
+                del p.async_zmq_ctx
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
 def test_release_origin_capacity_and_expiry(monkeypatch):
     async def run():
         grants = m.fence.Grants()

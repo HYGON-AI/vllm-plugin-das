@@ -1178,7 +1178,18 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         except Exception:
             core.logger.exception('Could not send Mooncake pull error response')
 
-    async def _grant_message(self, identity, sock, encoded):
+    @property
+    def sender_worker_queue(self):
+        return self._sender_worker_queue
+
+    @sender_worker_queue.setter
+    def sender_worker_queue(self, queue):
+        # Core creates the queue and puts (identity, bytes) directly into it.
+        self._sender_worker_queue = fence.SenderQueue(queue, self)
+
+    async def _grant_message(self, identity, sock, encoded, *, received_registration=...):
+        if received_registration is ...:  # Direct delivery without queuing.
+            received_registration = self._registration
         command = msgspec.msgpack.decode(encoded, type=fence.Command)
         ticket = command.ticket
 
@@ -1188,11 +1199,14 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         if command.engine != self.engine_id:
             await respond(fence.Reply('unknown', ticket))
         elif command.operation == 'open':
+            if received_registration is None:
+                await respond(fence.Reply('invalid', ''))
+                return
             if self._grant_state is _GrantState.CLOSED and ticket != fence.CLEANUP_OFFER:
                 await respond(fence.Reply('refused', ''))
                 return
             await respond(self._grants.issue(
-                command.data, self._registration, cleanup_only=ticket == fence.CLEANUP_OFFER,
+                command.data, received_registration, cleanup_only=ticket == fence.CLEANUP_OFFER,
                 release_id=command.release_id, release_retry=command.release_retry))
         elif command.operation == 'cancel':
             reply = self._grants.cancel(ticket)
@@ -1302,17 +1316,18 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             queue.task_done()
         try:
             while True:
-                identity, encoded = await queue.get()
+                identity, encoded, received_registration = await queue.get()
                 task = None
                 try:
-                    task = await self._grant_message(identity, sock, encoded)
+                    task = await self._grant_message(
+                        identity, sock, encoded, received_registration=received_registration)
                     if task is not None:
                         active.add(task)
                         task.add_done_callback(finished)
                 except Exception as exc:
                     await self._send_error(identity, sock, exc)
                 finally:
-                    del encoded
+                    del encoded, received_registration
                     if task is None:
                         queue.task_done()
         finally:

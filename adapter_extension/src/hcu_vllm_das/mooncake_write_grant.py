@@ -9,6 +9,7 @@ import hashlib
 from itertools import count
 import secrets
 import threading
+import weakref
 
 import msgspec
 import zmq
@@ -36,6 +37,29 @@ class Reply(msgspec.Struct, array_like=True):
     state: str
     ticket: str
     result: bytes = b''
+
+
+class SenderQueue:
+    """Stamp Core's incoming frames before queue backpressure or a sleep."""
+
+    def __init__(self, queue, owner):
+        self._queue = queue
+        self._owner = weakref.proxy(owner)
+
+    def put(self, frame):
+        return self._queue.put((*frame, self._owner._registration))
+
+    def put_nowait(self, frame):
+        return self._queue.put_nowait((*frame, self._owner._registration))
+
+    async def get(self):
+        frame = await self._queue.get()
+        # Already queued Core pairs have no proven OPEN generation. Existing
+        # COMMIT and CANCEL messages still carry their own ticket.
+        return (*frame, None) if len(frame) == 2 else frame
+
+    def __getattr__(self, name):
+        return getattr(self._queue, name)
 
 
 @dataclass
