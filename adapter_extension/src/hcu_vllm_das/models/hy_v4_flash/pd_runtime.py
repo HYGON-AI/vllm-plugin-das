@@ -10,7 +10,7 @@ import os
 
 
 def parallel_pd_enabled(config):
-    """Admit bounded eager topology trials using Core's native DP-aware PD.
+    """Admit bounded topology trials using Core's native DP-aware PD.
 
     This adds no connector, routing or KV-layout override. Each topology's own
     validator still owns expert geometry, token capacity and local execution.
@@ -78,6 +78,12 @@ def parallel_pd_enabled(config):
         graph = requested(config)
         if graph:
             validate_config(config, require_splitting=True)
+    if model.enforce_eager is False and tp_dp:
+        from .tp_dp_graph import native_pd_consumer_requested, validate_config
+
+        graph = native_pd_consumer_requested(config)
+        if graph:
+            validate_config(config)
     if ((model.enforce_eager is not True and not graph) or not config.use_v2_model_runner
             or hf.model_type != "hy_v4_flash" or model.quantization != "compressed-tensors"
             or (mm is not None and mm.language_model_only is not True)
@@ -87,7 +93,7 @@ def parallel_pd_enabled(config):
             or config.cache_config.cache_dtype != "fp8_ds_mla"
             or not priority.rms_norm or priority.rms_norm[0] != "native"
             or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != "native"):
-        raise ValueError("Parallel Flash PD requires eager W4A8, native norms and FP8 MLA without DFly/HiSparse")
+        raise ValueError("Parallel Flash PD requires bounded eager/consumer-Graph W4A8, native norms and FP8 MLA; DFly needs explicit admission and HiSparse is unsupported")
     return True
 
 

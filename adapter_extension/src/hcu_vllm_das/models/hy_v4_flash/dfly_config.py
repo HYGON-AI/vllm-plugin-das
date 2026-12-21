@@ -176,6 +176,8 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
             raise ValueError("DFly requires bfloat16 compute")
         from .ep_dfly_graph import requested as ep_dfly_graph_requested
         ep_graph = ep_dfly_graph_requested(target, parallel)
+        from .tp_dp_dfly_graph import requested as tp_dp_dfly_requested
+        tp_dp_graph = tp_dp_dfly_requested(target, parallel)
         if family == "hy_v4":
             from ..hy4_standard.decode_graph import requested
             decode_graph = requested(target, parallel)
@@ -187,12 +189,12 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
                         and parallel.prefill_context_parallel_size == 16)
             validate_standard_dfly_parallel(parallel, enforce_eager=target.enforce_eager,
                 allow_pcp_producer=producer, allow_decode_graph=decode_graph)
-        elif not ep_graph:
+        elif not (ep_graph or tp_dp_graph):
             for name in ("data_parallel_size", "pipeline_parallel_size",
                          "prefill_context_parallel_size", "decode_context_parallel_size"):
                 if getattr(parallel, name) != 1:
                     raise ValueError(f"HCU v0.33 DFly requires {name}=1")
-        if family == "hy_v4_flash" and target.supports_multimodal_inputs and not ep_graph:
+        if family == "hy_v4_flash" and target.supports_multimodal_inputs and not (ep_graph or tp_dp_graph):
             mm = target.multimodal_config
             if (parallel.tensor_parallel_size != 4
                     or target.enforce_eager
@@ -207,18 +209,19 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
                     "HYV4 Flash multimodal DFly requires TP4, single-image "
                     "W4A8 and a non-eager DFly5 draft"
                 )
-        if ep_graph and (self.enforce_eager is True or self.num_speculative_tokens != 5
+        if (ep_graph or tp_dp_graph) and (self.enforce_eager is True or self.num_speculative_tokens != 5
                          or target.multimodal_config is None
                          or target.multimodal_config.language_model_only is not True):
-            raise ValueError('Flash EP DFly requires a language-only target and non-eager DFly5')
+            raise ValueError('Flash distributed DFly requires a language-only target and non-eager DFly5')
         # None inherits the target policy; an explicitly eager draft is still
         # useful with target graphs. Never force target graphs off for DFly.
         draft_eager = (target.enforce_eager if self.enforce_eager is None
                        else self.enforce_eager)
         if target.enforce_eager and not draft_eager:
             raise ValueError("DFly draft graphs require target graphs to be enabled")
+        from .dfly_adaptive import requested as adaptive_requested
+        adaptive_requested(self)
         if (self.parallel_drafting
-                or self.enable_adaptive_verification
                 or self.rejection_sample_method not in ("standard", "synthetic")
                 or self.use_local_argmax_reduction
                 or self.draft_lm_head_quantization is not None
@@ -306,7 +309,7 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
         )
         self.draft_parallel_config = self.create_draft_parallel_config(
             parallel, parallel.tensor_parallel_size, self.draft_model_config)
-        if ep_graph or (family == "hy_v4" and parallel.data_parallel_size > 1):
+        if ep_graph or tp_dp_graph or (family == "hy_v4" and parallel.data_parallel_size > 1):
             from .dfly_topology import make_rank_local_draft_parallel
             self.draft_parallel_config = make_rank_local_draft_parallel(parallel)
         elif family == "hy_v4" and parallel.prefill_context_parallel_size == 16:

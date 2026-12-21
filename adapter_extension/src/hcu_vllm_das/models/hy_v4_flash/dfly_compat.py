@@ -219,13 +219,16 @@ def validate_dfly_runtime(vllm_config) -> None:
                                 and vllm_config.speculative_config.enforce_eager is True))
     elif target.hf_text_config.model_type == 'hy_v4_flash':
         from .ep_dfly_graph import requested, validate_runtime_parallel
+        from .tp_dp_dfly_graph import requested as tp_dp_requested, validate_runtime_parallel as validate_tp_dp
         owner = vllm_config.speculative_config.target_parallel_config
         if requested(target, owner):
             validate_runtime_parallel(p, target, owner)
+        elif tp_dp_requested(target, owner):
+            validate_tp_dp(p, target, owner)
         elif any(getattr(p, field, 1) != 1 for field in (
                 'data_parallel_size', 'pipeline_parallel_size',
                 'prefill_context_parallel_size', 'decode_context_parallel_size')):
-            raise ValueError('DFly requires DP/PP/PCP/DCP=1 outside the explicit EP Graph trial')
+            raise ValueError('DFly requires DP/PP/PCP/DCP=1 outside explicit distributed Graph trials')
     elif any(getattr(p, field, 1) != 1 for field in (
         "data_parallel_size", "pipeline_parallel_size",
         "prefill_context_parallel_size", "decode_context_parallel_size")):

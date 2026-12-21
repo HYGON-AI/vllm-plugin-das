@@ -9,7 +9,7 @@ from torch import nn
 
 from vllm.forward_context import get_forward_context
 from .sparse_backend import CompactPrefillMetadataBuilder, FlashSparseKernelBackend
-from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backend import AttentionCGSupport, max_decode_query_len
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadata
 from .runtime import is_hcu_platform
@@ -32,8 +32,20 @@ class FlashSparseMetadataBuilder(CompactPrefillMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     _window_owned_kv = False
 
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec):
+        from .dfly_adaptive import requested
+
+        if requested(vllm_config.speculative_config):
+            return max_decode_query_len(vllm_config)
+        return None
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        from .dfly_adaptive import requested
+
+        if requested(vllm_config.speculative_config):
+            self.require_uniform_decodes = False
         # SWA owns device pages. DSA with host backing must keep Core's
         # separate prefill/decode metadata so it resolves the hot view first.
         if self._window_owned_kv or not self.use_hisparse:

@@ -36,15 +36,26 @@ def is_active():
     return state['active']
 
 
-def mask_graph_inputs(active, x, weights, ids):
-    """Replay reads one stable device scalar; no capture-time Python branch."""
+def mask_graph_inputs(active, x, weights, ids, padding=None):
+    """Exclude idle ranks and padded rows using replay-varying device metadata."""
     import torch
 
-    if (active.shape != () or active.dtype != torch.bool
-            or active.device != x.device or weights.device != x.device or ids.device != x.device):
+    if weights.device != x.device or ids.device != x.device:
         raise RuntimeError('Native1536 LL Graph mask must share its input device')
-    return (torch.where(active, x, 0), torch.where(active, weights, 0),
-            torch.where(active, ids, -1))
+    if active is not None and (active.shape != () or active.dtype != torch.bool
+                               or active.device != x.device):
+        raise RuntimeError('Native1536 LL Graph mask must share its input device')
+    live = active
+    if padding is not None:
+        if (padding.ndim != 1 or padding.dtype != torch.bool
+                or padding.device != x.device or padding.shape[0] < x.shape[0]):
+            raise ValueError('Native1536 LL requires matching unsharded padding metadata')
+        rows = ~padding[:x.shape[0]].unsqueeze(1)
+        live = rows if live is None else live & rows
+    if live is None:
+        return x, weights, ids
+    return (torch.where(live, x, 0), torch.where(live, weights, 0),
+            torch.where(live, ids, -1))
 
 
 def bind_runner(runner, native_class, *, graph=False):

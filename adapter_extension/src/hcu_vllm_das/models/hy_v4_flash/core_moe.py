@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Core033 Flash FFN and unfused, reduction-safe latent MoE.
+"""Core033 Flash FFN and reduction-safe latent MoE.
 
-The routed factory owns its latent-space TP reduction. Shared experts own a
-separate hidden-space TP reduction. Neither replicated up nor the final sum
-performs another collective. No legacy runner or transform hooks are used.
+By default the routed factory and shared experts reduce separately. The opt-in
+latent path delegates the up projection and a single combined TP sum to Core.
 """
 
 import torch
@@ -73,8 +72,13 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
         quant_config = _check_quantization(config, quant_config, for_moe=True)
         if quant_config is not None and enable_eplb:
             raise NotImplementedError("Flash quantized MoE does not admit EPLB")
+        from .latent_reduction import requested as latent_reduce_requested
+
+        self._late_latent_reduce = latent_reduce_requested(get_current_vllm_config())
         latent = getattr(config, "routed_expert_hidden_size", None)
         if latent is None:
+            if self._late_latent_reduce:
+                raise ValueError("Flash latent reduction requires routed_expert_hidden_size")
             super().__init__(
                 config,
                 quant_config=quant_config,
@@ -102,6 +106,11 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 if enable_eplb:
                     raise ValueError("Flash HT does not support EPLB")
                 validate_ht(current)
+            from .tp_dp_runtime import requested as tp_dp_requested, validate_config as validate_tp_dp
+
+            mixed_tp_dp = tp_dp_requested(current)
+            if mixed_tp_dp:
+                validate_tp_dp(current, enable_eplb=enable_eplb)
             if native_ll:
                 validate_config(current, enable_eplb=enable_eplb)
                 from .deepep1536_phase import prepare_runner_binding
@@ -117,7 +126,7 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 or parallel.enable_eplb
                 or enable_eplb
                 or parallel.eplb_config.num_redundant_experts != 0
-            ) and not (native_ll or native_ht or pcp):
+            ) and not (native_ll or native_ht or pcp or mixed_tp_dp):
                 raise NotImplementedError(
                     "Core033 Flash latent MoE currently requires ordinary TP "
                     "(no EP/DP/PCP/DCP/SP/EPLB)"
@@ -173,6 +182,12 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 quant_config=quant_config,
                 prefix=f"{prefix}.routed_expert_up_proj",
             )
+            transform_options = {}
+            if self._late_latent_reduce:
+                from .latent_reduction import bind_projection
+
+                bind_projection(current, self.routed_expert_up_proj)
+                transform_options["routed_output_transform"] = self.routed_expert_up_proj
             self.shared_experts = (
                 CoreHYV4FeedForward(
                     hidden_size=config.hidden_size,
@@ -180,7 +195,7 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                     * config.num_shared_experts,
                     hidden_act=config.hidden_act,
                     quant_config=quant_config,
-                    reduce_results=True,
+                    reduce_results=not self._late_latent_reduce,
                     prefix=f"{prefix}.shared_experts",
                 )
                 if config.num_shared_experts > 0
@@ -203,12 +218,13 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 topk_group=1,
                 routed_scaling_factor=getattr(config, "router_scaling_factor", 1.0),
                 e_score_correction_bias=self.expert_bias,
-                shared_experts=None,
+                shared_experts=self.shared_experts if self._late_latent_reduce else None,
                 reduce_results=True,
                 # Keep replicated TP token rows; Core's SP eligibility hint
                 # does not select this model's expert activation layout.
                 is_sequence_parallel=False,
                 swiglu_limit=float(limit) if limit and float(limit) > 0 else None,
+                **transform_options,
             )
             if (config.hidden_size, config.num_experts, config.num_experts_per_tok) == (3072, 512, 16):
                 from hcu_vllm_das.models.hy_v4_flash.fused_routing import bind_native_fused_router
@@ -234,11 +250,19 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
             flat = hidden_states.reshape(-1, orig_shape[-1])
             router_logits, _ = self.gate(flat)
             latent, _ = self.routed_expert_down_proj(flat)
-            # Core returns globally reduced latent states, not TP partials.
-            routed = self.experts(hidden_states=latent, router_logits=router_logits)
-            result, _ = self.routed_expert_up_proj(routed)
-            if self.shared_experts is not None:
-                result = result + self.shared_experts(flat)
+            if self._late_latent_reduce:
+                # Dispatch/combine keep latent width. Core transforms the local
+                # output and reduces routed+shared once, after their addition.
+                result = self.experts(
+                    hidden_states=latent,
+                    router_logits=router_logits,
+                    shared_experts_input=flat,
+                )
+            else:
+                routed = self.experts(hidden_states=latent, router_logits=router_logits)
+                result, _ = self.routed_expert_up_proj(routed)
+                if self.shared_experts is not None:
+                    result = result + self.shared_experts(flat)
             result = result.reshape(orig_shape)
         return (
             self.combine_output_norm(result)

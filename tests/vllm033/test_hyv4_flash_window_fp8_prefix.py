@@ -191,7 +191,7 @@ def invoke(values):
     return obj._fp8_flash_mla_kernel(q,cache,indices,metadata)
 
 
-def test_only_window_metadata_forces_fp8_mixed_on_hisparse():
+def test_only_window_metadata_forces_fp8_mixed_on_hisparse(monkeypatch):
     source = (Path(__file__).resolve().parents[2] /
               'adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/swa.py')
     names = {'FlashSparseMetadataBuilder', 'FlashSWAMetadataBuilder'}
@@ -203,13 +203,17 @@ def test_only_window_metadata_forces_fp8_mixed_on_hisparse():
             self.use_hisparse = config.hisparse
             self.fp8_use_mixed_batch = False
 
-    ns = {'CompactPrefillMetadataBuilder':CoreBuilder, 'is_hcu_platform':lambda:False,
+    package = '_hy4_window_metadata'
+    monkeypatch.setitem(sys.modules, package, ModuleType(package))
+    monkeypatch.setitem(sys.modules, package+'.dfly_adaptive', NS(requested=lambda spec: False))
+    ns = {'__package__':package, '__name__':package+'.swa',
+          'CompactPrefillMetadataBuilder':CoreBuilder, 'is_hcu_platform':lambda:False,
           'AttentionCGSupport':NS(UNIFORM_BATCH=object())}
     exec(compile(ast.Module(body=builders,type_ignores=[]),str(source),'exec'),ns)
     sparse, window = (ns[name] for name in ('FlashSparseMetadataBuilder','FlashSWAMetadataBuilder'))
-    assert not sparse(None,[],NS(hisparse=True),None).fp8_use_mixed_batch
-    assert sparse(None,[],NS(hisparse=False),None).fp8_use_mixed_batch
-    assert window(None,[],NS(hisparse=True),None).fp8_use_mixed_batch
+    assert not sparse(None,[],NS(hisparse=True, speculative_config=None),None).fp8_use_mixed_batch
+    assert sparse(None,[],NS(hisparse=False, speculative_config=None),None).fp8_use_mixed_batch
+    assert window(None,[],NS(hisparse=True, speculative_config=None),None).fp8_use_mixed_batch
 
 
 def test_window_uses_private512_clone_and_fresh_scheduler(setup):
@@ -323,7 +327,7 @@ def test_unqualified_owners_and_layouts_keep_original_call(setup,mutation):
     elif mutation=='index-rows':indices.shape=(1,383,2048)
     # Bad q rank is outside even the existing API, so inspect eligibility only.
     if mutation in ['q-rank','index-rank']:
-        assert not obj._use_window_fp8_prefix(q,cache,indices)
+        assert obj._window_fp8_width(q,cache,indices) is None
         return
     invoke(values)
     call=setup.provider.calls[-1]
@@ -413,3 +417,124 @@ def test_h32_reuses_only_real_head_leaf(setup, case):
     assert (call['tile_scheduler_metadata'] is not meta.scheduler_metadata) == (case == 'on')
     assert call['indices'].shape[-1] == width
     assert out.shape == (1, 1024, 32, 512) and lse.shape == (1, 32, 1024)
+
+
+def d4_window(setup, monkeypatch, *, flag=True, small=False, consumer=True, dfly=True, adaptive=False, invariant=False):
+    setup.cuda.current = 0
+    setup.cuda.is_current_stream_capturing = lambda: True
+    device = Device('cuda', 0)
+    ns = setup.namespace
+    for name, fn in [
+        ('tp_dp_graph', {'native_pd_consumer_requested': lambda cfg: consumer}),
+        ('tp_dp_dfly_graph', {'enabled': lambda cfg: dfly}),
+    ]:
+        monkeypatch.setitem(sys.modules, ns['__package__']+'.'+name, NS(**fn))
+    config = ns['get_current_vllm_config']()
+    parallel = config.parallel_config
+    parallel.tensor_parallel_size = parallel.data_parallel_size = 2
+    parallel.pipeline_parallel_size = 1
+    parallel.enable_expert_parallel = False
+    config.speculative_config = NS(enable_adaptive_verification=adaptive)
+    ns['get_current_vllm_config'] = lambda: config
+    flags = {
+        'HCU_HY4_FLASH_D4_SWA_H32': flag,
+        'HCU_HY4_FLASH_D4_SWA_SMALL_H32': small,
+    }
+    ns['_flag'] = lambda key, default: flags.get(key, default)
+    ns['fp8_fusions_enabled'] = lambda: True
+    ns['envs'] = NS(VLLM_BATCH_INVARIANT=invariant)
+    obj, _, _, _, metadata = setup.make(WindowProducer(device=device), 32)
+    cache = Tensor((256, 64, 656), 'uint8', device)
+    return obj, cache, metadata, device
+
+
+@pytest.mark.parametrize('t', [6, 24, 36, 42, 48, 54, 96, 1024])
+def test_d4_window_shape_and_ownership(setup, monkeypatch, t):
+    obj, cache, metadata, device = d4_window(setup, monkeypatch)
+    q = Tensor((1, t, 32, 576), device=device)
+    indices = Tensor((1, t, 2048), 'int32', device)
+    out, lse = invoke((obj, q, cache, indices, metadata))
+    assert out.shape == (1, t, 32, 512) and lse.shape == (1, 32, t)
+    call = setup.provider.calls[-1]
+    use = t in (48, 96)
+    assert obj._hcu_d4_capture_rows == ({t} if use else set())
+    assert call['q'].shape[2] == (32 if use else 64)
+    assert call['indices'].shape[2] == (512 if use else 2048)
+    assert (call['tile_scheduler_metadata'] is metadata.scheduler_metadata) == (not use)
+    assert metadata.scheduler_metadata.config.topk == 2048
+    assert indices.shape[-1] == 2048
+    obj.topk_indices_buffer = obj.topk_indices_buffer
+    invoke((obj, q, cache, indices, metadata))
+    assert setup.provider.calls[-1]['q'].shape[2] == 64
+    assert setup.provider.calls[-1]['indices'].shape[2] == 2048
+
+
+@pytest.mark.parametrize('kwargs', [
+    {'flag': False}, {'consumer': False}, {'dfly': False}, {'adaptive': True}, {'invariant': True},
+])
+def test_d4_preserves_default_and_nonconsumer(setup, monkeypatch, kwargs):
+    obj, cache, metadata, device = d4_window(setup, monkeypatch, **kwargs)
+    assert not obj._hcu_d4_window
+    q = Tensor((1, 48, 32, 576), device=device)
+    indices = Tensor((1, 48, 2048), 'int32', device)
+    invoke((obj, q, cache, indices, metadata))
+    call = setup.provider.calls[-1]
+    assert call['q'].shape[2] == 64 and call['indices'].shape[2] == 2048
+
+
+@pytest.mark.parametrize('heads,width', [(16, 2048), (16, 2176), (32, 2176)])
+def test_d4_preserves_compressed_and_draft(setup, monkeypatch, heads, width):
+    obj, cache, _, device = d4_window(setup, monkeypatch)
+    q = Tensor((1, 48, heads, 576), device=device)
+    indices = Tensor((1, 48, width), 'int32', device)
+    invoke((obj, q, cache, indices, None))
+    call = setup.provider.calls[-1]
+    assert call['q'].shape[2] == 64 and call['indices'].shape[2] == width
+    assert not obj._hcu_d4_capture_rows
+
+
+@pytest.mark.parametrize('t', [1, 6, 8, 12, 18, 24, 32, 42, 48, 64, 96, 192])
+def test_d4_small_preserves_split_k_and_scheduler(setup, monkeypatch, t):
+    obj, cache, metadata, device = d4_window(setup, monkeypatch, small=True)
+    q = Tensor((1, t, 32, 576), device=device)
+    indices = Tensor((1, t, 2048), 'int32', device)
+    small = t in (6, 12, 24)
+    cropped = t in (48, 96)
+    for meta in (metadata, None):
+        out, lse = invoke((obj, q, cache, indices, meta))
+        call = setup.provider.calls[-1]
+        assert out.shape == (1, t, 32, 512) and lse.shape == (1, 32, t)
+        assert call['q'].shape[2] == (32 if small or cropped else 64)
+        assert call['indices'] is not indices
+        assert call['indices'].shape[-1] == (512 if cropped else 2048)
+        reused = call['tile_scheduler_metadata'] is metadata.scheduler_metadata
+        assert reused == (meta is not None and not (small or cropped))
+        assert metadata.scheduler_metadata.config.topk == 2048
+    assert obj._hcu_d4_capture_rows == ({t} if cropped else set())
+    assert obj._hcu_d4_full_width_rows == ({t} if small else set())
+    obj.topk_indices_buffer = obj.topk_indices_buffer
+    invoke((obj, q, cache, indices, metadata))
+    assert setup.provider.calls[-1]['q'].shape[2] == 64
+
+
+@pytest.mark.parametrize('kwargs', [
+    {'flag': False}, {'consumer': False}, {'dfly': False},
+    {'adaptive': True}, {'invariant': True},
+])
+def test_small_requires_qualified_consumer(setup, monkeypatch, kwargs):
+    obj, cache, metadata, device = d4_window(setup, monkeypatch, small=True, **kwargs)
+    q = Tensor((1, 6, 32, 576), device=device)
+    ids = Tensor((1, 6, 2048), 'int32', device)
+    invoke((obj, q, cache, ids, metadata))
+    assert setup.provider.calls[-1]['q'].shape[2] == 64
+
+
+@pytest.mark.parametrize('heads,width', [(16, 2048), (16, 2176), (32, 2176)])
+def test_small_keeps_draft_and_compressed_layout(setup, monkeypatch, heads, width):
+    obj, cache, metadata, device = d4_window(setup, monkeypatch, small=True)
+    q = Tensor((1, 12, heads, 576), device=device)
+    ids = Tensor((1, 12, width), 'int32', device)
+    invoke((obj, q, cache, ids, metadata))
+    call = setup.provider.calls[-1]
+    assert call['q'].shape[2] == 64 and call['indices'].shape[-1] == width
+    assert not obj._hcu_d4_full_width_rows

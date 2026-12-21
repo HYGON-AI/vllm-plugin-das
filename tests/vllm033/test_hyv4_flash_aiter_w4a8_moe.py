@@ -273,6 +273,33 @@ def test_core_pcp_dispatch_capacity_is_bounded_after_gather(monkeypatch, pcp_siz
                      torch.tensor([[0, 1]] * oversized, dtype=torch.int32), None, None)
 
 
+def test_gathered_dp_capacity_reaches_vendor_but_overflow_is_rejected(monkeypatch):
+    module, method, layer, calls, vendor = fixture(monkeypatch)
+    method._max_input_tokens = 4 * method.moe.max_num_tokens
+    method.process_weights_after_loading(layer)
+    assert [c[1][0] for c in calls if c[0] == 'config'] == [1, 256]
+    for m in (65, 256):
+        method.apply(layer, torch.ones(m, 8, dtype=torch.bfloat16),
+                     torch.ones(m, 2) / 2,
+                     torch.tensor([[0, 1]] * m, dtype=torch.int32), None, None)
+        assert calls[-1][0] == 'execute' and calls[-1][1][0].shape[0] == m
+    count = len(calls)
+    with pytest.raises(ValueError, match='capacity=256'):
+        method.apply(layer, torch.ones(257, 8, dtype=torch.bfloat16),
+                     torch.ones(257, 2) / 2,
+                     torch.tensor([[0, 1]] * 257, dtype=torch.int32), None, None)
+    assert len(calls) == count
+
+
+def test_ordinary_tp_still_rejects_above_its_local_capacity(monkeypatch):
+    module, method, layer, calls, vendor = fixture(monkeypatch)
+    method.process_weights_after_loading(layer)
+    with pytest.raises(ValueError, match='capacity=64'):
+        method.apply(layer, torch.ones(65, 8, dtype=torch.bfloat16),
+                     torch.ones(65, 2) / 2,
+                     torch.tensor([[0, 1]] * 65, dtype=torch.int32), None, None)
+
+
 def test_partial_padding_does_not_collide_with_valid_expert_zero(monkeypatch):
     module, method, layer, calls, vendor = fixture(monkeypatch)
     method.process_weights_after_loading(layer)

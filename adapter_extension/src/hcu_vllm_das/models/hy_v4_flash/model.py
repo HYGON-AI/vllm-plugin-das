@@ -53,13 +53,18 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         validate_ht(vllm_config)
     if native_ll:
         validate_config(vllm_config)
+    from .tp_dp_runtime import requested as tp_dp_requested, validate_config as validate_tp_dp
+
+    mixed_tp_dp = tp_dp_requested(vllm_config)
+    if mixed_tp_dp:
+        validate_tp_dp(vllm_config)
     for field in (
         "data_parallel_size",
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
     ):
-        if getattr(parallel, field) != 1 and not (native_ll or native_ht or pcp):
+        if getattr(parallel, field) != 1 and not (native_ll or native_ht or pcp or mixed_tp_dp):
             raise ValueError(f"HYV4 Flash requires {field}=1; only TP+EP is supported")
     if parallel.enable_eplb or parallel.enable_dbo:
         raise ValueError("HYV4 Flash does not support EPLB or dual batch overlap")

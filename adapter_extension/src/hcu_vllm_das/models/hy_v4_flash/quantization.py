@@ -199,6 +199,11 @@ def validate_flash_quant_parallelism(vllm_config, *, enable_eplb=False):
             raise ValueError('Flash HT does not support EPLB')
         validate_ht(vllm_config)
         return
+    from .tp_dp_runtime import requested as tp_dp_requested, validate_config as validate_tp_dp
+
+    if tp_dp_requested(vllm_config):
+        validate_tp_dp(vllm_config, enable_eplb=enable_eplb)
+        return
     if requested(vllm_config.model_config):
         validate_config(vllm_config, enable_eplb=enable_eplb)
         return
@@ -301,6 +306,11 @@ def validate_w4a8_execution(vllm_config):
     if ep_dfly_graph(vllm_config):
         if breakable:
             raise ValueError('Flash EP DFly trial uses the native non-breakable Graph manager')
+        return True
+    from .tp_dp_graph import requested as tp_dp_graph_requested, validate_config as validate_tp_dp_graph
+
+    if tp_dp_graph_requested(vllm_config):
+        validate_tp_dp_graph(vllm_config, breakable=breakable)
         return True
     if not (is_qualified_config(vllm_config, breakable=breakable)
             or _admits_image_prefix_graph(vllm_config, breakable=breakable)):

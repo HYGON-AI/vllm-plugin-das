@@ -172,6 +172,9 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         self._allows_graph_target = standard_decode_graph(vllm_config)
         from .ep_dfly_graph import enabled as ep_dfly_graph
         self._flash_ep_graph = ep_dfly_graph(vllm_config)
+        self._flash_ep_target_tp_size = spec.target_parallel_config.tensor_parallel_size
+        from .tp_dp_dfly_graph import enabled as tp_dp_dfly_graph
+        self._flash_tp_dp_graph = tp_dp_dfly_graph(vllm_config)
         if not hisparse and (
             vllm_config.kv_transfer_config is not None
             or vllm_config.parallel_config.prefill_context_parallel_size != 1
@@ -569,6 +572,18 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
 
     def _sample_step(self, step: int, hidden: torch.Tensor) -> torch.Tensor:
         """The draft tokens at query offset `step + 1` of every row."""
+        if self.enable_adaptive_verification:
+            batch = hidden.shape[0]
+            # Core's sampler also updates the online acceptance estimator.
+            return self.sample_draft(
+                hidden,
+                self.anchors[:batch] + step,
+                self.idx_mapping[:batch],
+                self.temperature,
+                self.seeds,
+                self._step_cols[step],
+                self.draft_logits,
+            )
         if self.draft_logits is None:
             return self.model.greedy_draft_tokens(hidden)
         batch = hidden.shape[0]
@@ -680,7 +695,9 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         positions = (
             self.input_buffers.positions[:count]
             if self.mrope_positions is None
-            else self.mrope_positions[:, :count]
+            # A shortened 3-axis view retains the capacity row stride. The
+            # compiled query graph requires densely packed position rows.
+            else self.mrope_positions[:, :count].contiguous()
         )
         model_inputs = dict(
             input_ids=self.input_buffers.input_ids[:count],
@@ -741,7 +758,13 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         if getattr(self, '_flash_ep_graph', False):
             from .ep_dfly_graph import validate_step
             validate_step(self.dp_size, self.dp_rank, dp_sync_state,
-                          local_reqs=input_batch.num_reqs, dummy_run=dummy_run)
+                          local_reqs=input_batch.num_reqs, dummy_run=dummy_run,
+                          target_tp_size=self._flash_ep_target_tp_size)
+        elif getattr(self, '_flash_tp_dp_graph', False):
+            from .tp_dp_dfly_graph import validate_step
+            validate_step(self.dp_size, self.dp_rank, dp_sync_state,
+                          local_reqs=input_batch.num_reqs, dummy_run=dummy_run,
+                          target_tp_size=self._flash_ep_target_tp_size)
         else:
             validate_rank_local_dfly_step(
                 self.dp_size, self.dp_rank, dp_sync_state,

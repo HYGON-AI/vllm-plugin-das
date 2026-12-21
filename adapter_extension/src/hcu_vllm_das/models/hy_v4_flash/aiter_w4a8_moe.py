@@ -135,12 +135,16 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             raise ValueError('Flash AITER W4A8 requires explicit moe_backend=aiter')
         from vllm.config import get_current_vllm_config
         from .quantization import _validate_aiter_w4a8_weight_residency
+        from .tp_dp_runtime import moe_input_capacity
 
         # Core only guarantees its current config while constructing weights.
+        config = get_current_vllm_config()
         self._raw_offload = _validate_aiter_w4a8_weight_residency(
-            get_current_vllm_config()
+            config
         )
-        return super().create_weights(layer, *args, **kwargs)
+        result = super().create_weights(layer, *args, **kwargs)
+        self._max_input_tokens = moe_input_capacity(config, self.moe)
+        return result
 
     def process_weights_after_loading(self, layer):
         if getattr(self, '_weights_processed', False) or getattr(self, '_prepared', None) is not None:
@@ -170,6 +174,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         if (self.moe.pcp_size > 1
                 and not self.moe.moe_parallel_config.use_all2all_kernels):
             self._max_num_tokens *= self.moe.pcp_size
+        self._max_num_tokens = max(self._max_num_tokens, getattr(self, '_max_input_tokens', 0))
         self._api, self._experts, self._configs = api, experts, {}
         if raw_offload:
             ok, self._vendor_config = api.config(

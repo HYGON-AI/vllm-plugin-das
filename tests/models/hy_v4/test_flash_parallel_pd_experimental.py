@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 SOURCE = (Path(__file__).resolve().parents[3] / "adapter_extension/src/"
           "hcu_vllm_das/models/hy_v4_flash/pd_runtime.py")
-SPEC = importlib.util.spec_from_file_location("flash_parallel_pd", SOURCE)
+SPEC = importlib.util.spec_from_file_location("hcu_vllm_das.models.hy_v4_flash.flash_parallel_pd", SOURCE)
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 FLAGS = {"HCU_HY4_FLASH_EXPERIMENTAL_PD": "1",

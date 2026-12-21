@@ -101,6 +101,12 @@ class IndexPoolBackend(DeepseekV32IndexerBackend):
     def get_builder_cls():
         return IndexPoolMetadataBuilder
 
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls):
+        # This local indexer derives each scoring row and cache write from
+        # device query_start_loc; Core's indexer uses a different kernel path.
+        return True
+
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None):
         if kv_cache_spec is None:
@@ -131,6 +137,11 @@ class IndexPoolTailBackend(KpoolTailBackend):
     @staticmethod
     def get_builder_cls():
         return IndexPoolMetadataBuilder
+
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls):
+        # Tail ownership uses the same device boundaries as the pool pages.
+        return True
 
     @classmethod
     def supports_pcp(cls):
