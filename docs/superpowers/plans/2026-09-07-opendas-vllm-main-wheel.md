@@ -35,7 +35,7 @@
 
 - [ ] **Step 1: Add the failing static build contract**
 
-Create tests that require `gfx928`, `gfx936`, and `gfx938`; DTK detection through `ATen/dtk_macros.h`; the `DCU_ASM` definition; DTK-safe stable ABI handling; a 1024-thread HIP compiler flag; guarded qknorm and GPTQ compatibility shims; and CUDA-only bundled `triton_kernels` packaging. Assert that main wheel versioning contains no hardcoded RC4 version.
+Create tests that require `gfx928`, `gfx936`, and `gfx938`; DTK detection through `ATen/dtk_macros.h`; the vendor assembly compiler definition; DTK-safe stable ABI handling; a 1024-thread HIP compiler flag; guarded qknorm and GPTQ compatibility shims; and CUDA-only bundled `triton_kernels` packaging. Assert that main wheel versioning contains no hardcoded RC4 version.
 
 - [ ] **Step 2: Add the failing build-helper contract**
 
@@ -87,7 +87,7 @@ Classify each hunk from `a20aa339f` as upstream-equivalent, still required, or o
 
 - [ ] **Step 2: Add DTK architecture and compiler detection**
 
-Extend the supported HIP architectures with `gfx928;gfx936;gfx938`. After `find_package(Torch REQUIRED)`, detect `ATen/dtk_macros.h`, define `DCU_ASM`, and disable the torch stable ABI target version only for DTK torch.
+Extend the supported HIP architectures with `gfx928;gfx936;gfx938`. After `find_package(Torch REQUIRED)`, detect `ATen/dtk_macros.h`, enable the vendor assembly compiler definition, and disable the torch stable ABI target version only for DTK torch.
 
 - [ ] **Step 3: Preserve main's stable ABI behavior outside DTK**
 
@@ -126,7 +126,7 @@ git commit -m "build: configure official main for DTK"
 - Modify: `/models/.worktrees/vllm-main-58ad1f3-hcu/csrc/libtorch_stable/quantization/gptq/q_gemm.cu`
 
 **Interfaces:**
-- Consumes: `DCU_ASM` from Task 2.
+- Consumes: the vendor assembly compiler definition from Task 2.
 - Produces: DTK-safe source selection while preserving main's newer activation implementation.
 
 - [ ] **Step 1: Map main activation call sites by semantic condition**
@@ -135,7 +135,7 @@ Locate every main call site that selects `VecTraits<true>::ARCH_MAX_VEC_SIZE` us
 
 - [ ] **Step 2: Add one DTK-aware activation predicate**
 
-Define one source-level predicate or constexpr owner for DTK versus CUDA toolkit support, and use it at every semantically equivalent max-vector selection site. Avoid duplicating independent `DCU_ASM` branches.
+Define one source-level predicate or constexpr owner for DTK versus CUDA toolkit support, and use it at every semantically equivalent max-vector selection site. Avoid duplicating independent vendor assembly preprocessor branches.
 
 - [ ] **Step 3: Guard qknorm and GPTQ compatibility definitions**
 
