@@ -91,30 +91,42 @@ Mooncake proxy. See
 `docs/deepseek_v4_flash_0731_dspark_mooncake_pd_validation.md` for the exact P,
 D, proxy, curl, and pytest commands.
 
-## Qwen3-32B Triton release regression
+## Qwen3-32B FlashAttention batch invariance on gfx936
 
-The v0.28.1 BW1000 image validation runs `test_qwen3_32b_triton_release.py`
-with the published image's installed Plugin and Core. The case uses one
-gfx936 card, a local Qwen3-32B BF16 checkpoint, TP1, HND, TRITON_ATTN, E4M3 KV,
-prefix caching, and batch invariance. It sends four fixed prompts twice in
-cold serial requests and validates each response against its input token IDs.
-The image under test supplies its normal BI startup support.
+The v0.28.1 published-image check runs the DTK2610 FlashAttention regression
+with the image's installed packages. It uses two gfx936 cards for TP2 and
+a local Qwen3-32B BF16 checkpoint. Set the repository variable
+`HCU_CI_MODEL_ROOT` if the checkpoint is outside the default model roots.
 
-The release check requires all four first-token IDs to match the recorded H20
-reference and the HCU repeats to match exactly. The summary reports each
-Log-Prob error and the number below the exclusive `1e-4` limit. The recorded
-comparison was 4/4 for first-token IDs and 0/4 for Log-Prob. Set the repository
-variable `VLLM_HCU_QWEN3_TRITON_STRICT_LOGPROB=1` to require Log-Prob parity
-for the release as well. The pinned H20 reference uses the matching TP1
-E4M3 Triton profile. A change to that profile requires a new H20 capture.
-
-Set `HCU_CI_MODEL_ROOT` on the release runner when the checkpoint is outside
-the default model roots. For a direct test in a compatible environment:
+Set the switches before Python imports FlashAttention. To reproduce inside
+the image from the repository root, use the following commands.
 
 ```bash
-VLLM_HCU_QWEN3_32B_MODEL=/models/llm-models/qwen3/Qwen3-32B \
-  python -m pytest -q -s tests/integration/server/test_qwen3_32b_triton_release.py
+export FA_BATCH_INVARIANCE_ENABLE=1 VLLM_BATCH_INVARIANT=1
+export VLLM_KV_CACHE_LAYOUT=HND VLLM_USE_NN=0
+export VLLM_HCU_QWEN3_32B_MODEL=/models/llm-models/qwen3/Qwen3-32B
+python3 -I tests/integration/server/repro_public.py --sweep --check
+python3 -I .github/scripts/hcu_ci/run_release_wheel_tests.py \
+  --repository "$PWD" --artifact-root /tmp/qwen3-fa-results --mode qwen3-fa
 ```
 
-This test covers first-token precision and same-device cold repeats. Batch
-invariance under changing BS and multi-step decode need separate cases.
+- **Operator**. The standalone script calls `flash_attn_varlen_func` with
+  BHSD pages, 32 query heads, 4 KV heads and head dimension 128. For each
+  cache dtype it compares the first request's BF16 output bits with BS1
+  over 10 lengths, 8 other decode batch sizes and mixed queries [1,72,72,72].
+  CI repeats the sweep in a new process and compares all 220 output hashes,
+  including BS1 and repeat controls. The operator test needs no model.
+- **Server**. Each KV dtype (BF16 via auto, FP8 E5M2) runs independently
+  with FLASH_ATTN, HND, TP2, prefix caching, seed 42 and greedy generation.
+  Each round has 31 HTTP calls and 88 completions of 256 tokens. Check
+  12/12 matched single versus four-prompt pairs in each round and 88/88
+  corresponding outputs across rounds, including slot rotations and repeated
+  prompts. The second round sets one unique cache salt per HTTP call.
+  Prompts in the same call may still reuse cache. Compare token IDs, text,
+  raw logprobs (numeric equality and FP32 bits), finish and stop reasons.
+  A four-prompt call does not guarantee a specific internal scheduler batch.
+
+The original replay used flash-attn 2.8.4+dtk2610.torch2110.2612211255.g6bcb82.
+On the historical image the BF16 service passed only after the framework
+routed strided KV through the public FA interface. The release check applies
+no runtime patches. A passing operator sweep alone cannot validate that route.

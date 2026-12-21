@@ -407,9 +407,9 @@ def test_image_validation_runs_portable_and_hcu_contracts() -> None:
     ) in command
 
 
-def test_image_validation_runs_qwen3_triton_on_published_digest() -> None:
+def test_image_validation_runs_qwen3_fa_on_published_digest() -> None:
     job = _workflow("validate-docker-image.yml")["jobs"]["validate"]
-    step = _named_step(job, "Run Qwen3-32B Triton first-token regression on gfx936")
+    step = _named_step(job, "Run Qwen3-32B FlashAttention batch invariance on gfx936")
     assert "bw1000" in job["runs-on"]
     assert step["env"]["DIGEST_IMAGE"] == "${{ steps.image.outputs.digest }}"
     assert "continue-on-error" not in step
@@ -419,7 +419,10 @@ def test_image_validation_runs_qwen3_triton_on_published_digest() -> None:
     assert "--network none" in command
     assert '"$model_dir:/model:ro"' in command
     assert "run_release_wheel_tests.py" in command
-    assert "--mode qwen3-triton" in command
+    assert "--mode qwen3-fa" in command
+    assert "FA_BATCH_INVARIANCE_ENABLE=1" in command
+    assert "VLLM_BATCH_INVARIANT=1" in command
+    assert "repro_public.py --sweep --check" in command
     assert 'exit "$result"' in command
 
 

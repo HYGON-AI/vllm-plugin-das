@@ -169,12 +169,11 @@ jobs:
                 -o cache_dir=/tmp/hcu-ci-pytest-cache-hcu
             '
 
-      - name: Run Qwen3-32B Triton first-token regression on gfx936
-        timeout-minutes: 50
+      - name: Run Qwen3-32B FlashAttention batch invariance on gfx936
+        timeout-minutes: 120
         env:
           DIGEST_IMAGE: ${{ steps.image.outputs.digest }}
           HCU_CI_MODEL_ROOT: ${{ vars.HCU_CI_MODEL_ROOT }}
-          STRICT_LOGPROB: ${{ vars.VLLM_HCU_QWEN3_TRITON_STRICT_LOGPROB }}
         run: |
           set -euo pipefail
           model_dir=
@@ -191,15 +190,16 @@ jobs:
 
           artifact_root="/tmp/vllm-hcu-ci/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
           mkdir -p "$artifact_root"
-          report_dir="$(mktemp -d "$artifact_root/image-qwen3-triton.XXXXXXXX")"
+          report_dir="$(mktemp -d "$artifact_root/image-qwen3-fa.XXXXXXXX")"
           result=0
-          docker run --rm --init --network none --shm-size 16g \
+          docker run --rm --init --network none --shm-size 32g \
             --device /dev/kfd --device /dev/dri --group-add video \
             -v /opt/hyhal:/opt/hyhal:ro \
             -v "$GITHUB_WORKSPACE:/vllm-plugin-das:ro" \
             -v "$model_dir:/model:ro" -v "$report_dir:/results" \
             -e VLLM_HCU_QWEN3_32B_MODEL=/model \
-            -e "VLLM_HCU_QWEN3_TRITON_STRICT_LOGPROB=${STRICT_LOGPROB:-0}" \
+            -e FA_BATCH_INVARIANCE_ENABLE=1 -e VLLM_BATCH_INVARIANT=1 \
+            -e VLLM_KV_CACHE_LAYOUT=HND -e VLLM_USE_NN=0 \
             -e HCU_CI_JOB_ROOT=/results -e HCU_CI_GPU_MEMORY_WAIT_TIMEOUT_S=600 \
             -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 \
             -e NO_PROXY=127.0.0.1,localhost -e no_proxy=127.0.0.1,localhost \
@@ -207,20 +207,30 @@ jobs:
             -w /results --entrypoint /bin/bash "$DIGEST_IMAGE" -lc '
               set -euo pipefail
               source /opt/dtk/env.sh
+              for run in 1 2; do
+                python3 -I /vllm-plugin-das/tests/integration/server/repro_public.py --sweep --check \
+                  | tee "/results/operator-$run.log"
+                grep " sha256 " "/results/operator-$run.log" > "/results/operator-$run.hashes"
+                test "$(wc -l < "/results/operator-$run.hashes")" -eq 220
+              done
+              diff -u /results/operator-1.hashes /results/operator-2.hashes
               python3 -I /vllm-plugin-das/.github/scripts/hcu_ci/run_release_wheel_tests.py \
-                --repository /vllm-plugin-das --artifact-root /results --mode qwen3-triton
+                --repository /vllm-plugin-das --artifact-root /results --mode qwen3-fa
             ' || result=$?
 
           {
-            echo "### Qwen3-32B Triton first-token regression"
-            echo
-            if [[ -f "$report_dir/integration/qwen3-triton-first-token.json" ]]; then
-              echo '```json'
-              cat "$report_dir/integration/qwen3-triton-first-token.json"
-              echo '```'
-            else
-              echo "No precision report was produced. See the runner logs."
-            fi
+            echo "### Qwen3-32B FlashAttention batch invariance"
+            for kv in auto fp8_e5m2; do
+              report="$report_dir/integration/qwen3-fa-$kv.json"
+              if [[ -s "$report" ]]; then
+                echo '```json'
+                cat "$report"
+                echo '```'
+              else
+                echo "Missing $kv report. Check operator and server logs."
+                result=1
+              fi
+            done
             echo "Runner logs retained in $report_dir"
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$result"
