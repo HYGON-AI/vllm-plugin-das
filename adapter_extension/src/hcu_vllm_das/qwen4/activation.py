@@ -46,6 +46,10 @@ def activate(context):
     # Qwen4 runtime defaults live with the plugin, with explicit user overrides
     # retaining precedence. These process defaults apply when it is activated.
     _ll = os.environ.get("HCU_QWEN4_CT_DEEPEP_LL") == "1"
+    # HT is a DP2+EP fast path and must be explicitly requested.  Without
+    # this, a single-card IFB (DP1) would inherit DP2-only HT defaults and
+    # hit their topology assertions during model init.
+    _ht = os.environ.get("HCU_QWEN4_CT_DEEPEP_HT") == "1"
     for name, value in {
         "VLLM_USE_V2_MODEL_RUNNER": "1",
         "VLLM_ROCM_MOE_PADDING": "0",
@@ -87,11 +91,10 @@ def activate(context):
         "HCU_QWEN4_GFX936_SHARED_SILU_EXACT_GRID": "1",
         "HCU_QWEN4_LONG_COMPLETION_IDS": "1",
     }.items():
-        if _ll and name.startswith("DAS_QWEN4_HT_"):
+        if name.startswith("DAS_QWEN4_HT_") and (_ll or not _ht):
             continue
         os.environ.setdefault(name, value)
     if not _ll:
-        os.environ.setdefault("HCU_QWEN4_CT_DEEPEP_HT", "1")
         os.environ.setdefault("HCU_QWEN4_GFX936_HC_PREFILL", "1")
     if Version(context.vllm_version).release[:2] == (0, 33):
         # Keep the established single-request fused decode path. The plugin
