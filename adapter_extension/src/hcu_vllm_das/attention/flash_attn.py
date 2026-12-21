@@ -278,6 +278,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
                     seqused_k=attn_metadata.seq_lens[rows],
                     max_seqlen_k=max_k if max_k is not None else batch_max_k,
                     allow_gather=max_k is not None,
+                    total_k_bound=split.prefill_total_k_bound if max_q > 1 else None,
                     block_table=attn_metadata.block_table[rows],
                     softmax_scale=self.scale, causal=True, alibi_slopes=None,
                     window_size=(-1, -1), softcap=0.0,
@@ -369,7 +370,9 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             layer._v_scale,
         )
 
-    def _run_flash_attention(self, *, allow_gather: bool = True, **kwargs: Any) -> Any:
+    def _run_flash_attention(
+        self, *, allow_gather: bool = True, total_k_bound: int | None = None, **kwargs: Any
+    ) -> Any:
         for name in _FA4_ONLY_ARGUMENTS:
             value = kwargs.pop(name, None)
             if value is not None:
@@ -382,7 +385,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
 
             layout = _layout_name(self.kv_cache_layout)
             if prefill_gather.can_run(kwargs, layout):
-                return prefill_gather.run(_vendor_varlen_func(), kwargs, layout)
+                return prefill_gather.run(_vendor_varlen_func(), kwargs, layout, total_k_bound)
         max_query_len = kwargs.get("max_seqlen_q")
         query = kwargs.get("q")
         cu_query_lens = kwargs.get("cu_seqlens_q")

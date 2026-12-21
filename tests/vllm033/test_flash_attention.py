@@ -845,7 +845,7 @@ def test_opt_in_prefill_composition_keeps_decode_fp8_and_capacity_fallbacks(monk
     impl._prefill_gather_enabled=True
     calls=[]
     monkeypatch.setattr(flash,'_vendor_varlen_func',lambda:lambda **kw:calls.append(('vendor',kw)))
-    monkeypatch.setattr(prefill_gather,'run',lambda vendor,kw,layout:calls.append(('gather',kw)))
+    monkeypatch.setattr(prefill_gather,'run',lambda vendor,kw,layout,bound:calls.append(('gather',kw)))
     nq=1 if mode=='decode' else 4
     if mode=='fp8':
         impl.kv_cache_dtype='fp8_e5m2'
@@ -1247,7 +1247,12 @@ def test_split_pd_slices_only_real_rows_and_keeps_shared_cache(monkeypatch, layo
     [
         ([2], [2], 2, 256),
         ([514], [514], 514, 768),
-        ([514, 3], [520, 3], 520, 1288),
+        ([514, 3], [520, 3], 520, 778),
+        ([3, 514], [3, 514], 514, 772),
+        ([767, 257], [767, 257], 767, 1279),  # 1024 valid tokens, full 255-token tail
+        ([514, 514], [514, 514], 514, 1282),  # Never grow the old capacity.
+        ([4096, 3, 2], [4096, 3, 2], 4096, 4356),
+        ([87382, 3, 2], [87382, 3, 2], 87382, None),  # Keep original admission.
         ([2], None, 131072, None),
         ([514], [1], 131072, None),
     ],
@@ -1260,7 +1265,7 @@ def test_split_pd_bounds_prefill_gather(
     flash, config, spec = _mixed_backend(monkeypatch, layout)
     spec.dtype = dtype
     builder = flash.HcuFlashAttentionBackend.get_builder_cls()(spec, [], config, "cpu")
-    common = _mixed_batch([0, 1, 2, 4] if len(lengths) == 1 else [0, 1, 2, 4, 7])
+    common = _mixed_batch([0, 1, 2, *range(4, 4 + 2 * len(lengths), 2)])
     batch = common.result
     batch.seq_lens = torch.tensor([131072, 64, *lengths], dtype=torch.int32)
     batch.max_seq_len = 131072
@@ -1284,6 +1289,7 @@ def test_split_pd_bounds_prefill_gather(
         dst[: int(cu[-1])].copy_(src[0, 0])
 
     def vendor(**kw):
+        assert "total_k_bound" not in kw
         calls.append(kw)
         return kw["out"].fill_(len(calls))
 

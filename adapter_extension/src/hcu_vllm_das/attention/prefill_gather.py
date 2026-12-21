@@ -1,8 +1,8 @@
 """Bounded BF16/FP16 prefill composition using existing official C++ gather.
 
 No custom gather kernel. Single-token paged decode and FP8 stay on their
-existing paths. Device lengths determine cumulative offsets inside Graph;
-allocation capacity uses the official static maximum and batch shape only.
+existing paths. Device lengths determine cumulative offsets. Mixed prefill
+can tighten the static allocation using Core's per-row host bounds.
 """
 from typing import Any, Callable
 
@@ -46,7 +46,10 @@ def can_run(kwargs: dict[str, Any], layout: str) -> bool:
     )
 
 
-def run(vendor: Callable[..., Any], kwargs: dict[str, Any], layout: str) -> Any:
+def run(
+    vendor: Callable[..., Any], kwargs: dict[str, Any], layout: str,
+    total_k_bound: int | None = None,
+) -> Any:
     from vllm._custom_ops import cp_gather_cache
 
     cuq = kwargs["cu_seqlens_q"]
@@ -57,6 +60,10 @@ def run(vendor: Callable[..., Any], kwargs: dict[str, Any], layout: str) -> Any:
     max_k = kwargs["max_seqlen_k"]
     # Vendor varlen may read masked V lanes in its final 256-token tile.
     capacity = (batch - 1) * max_k + ((max_k + 255) // 256) * 256
+    if total_k_bound is not None:
+        # Tiles start at each row's packed offset, not a multiple of 256.
+        # Any row's final tile ends at most 255 tokens past the total.
+        capacity = min(capacity, total_k_bound + 255)
     gathered_k = torch.zeros((capacity, k.shape[2], k.shape[3]), device=k.device, dtype=k.dtype)
     gathered_v = torch.zeros_like(gathered_k)
     cuk = torch.zeros_like(cuq)
