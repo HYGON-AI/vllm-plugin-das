@@ -3151,6 +3151,7 @@ def test_mixed_pd_graph_policy(monkeypatch, setting):
     from vllm_hcu.platforms import hcu
 
     monkeypatch.delenv("VLLM_HCU_DISABLE_QSA", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", raising=False)
     if setting != "off":
         monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", "1")
@@ -3183,6 +3184,67 @@ def test_mixed_pd_graph_policy(monkeypatch, setting):
 
 
 @pytest.mark.parametrize(
+    "master,split,legacy,expected",
+    [
+        (None, "0", False, [5]),
+        (None, "1", False, [1, 5]),
+        ("0", "0", False, [5]),
+        ("0", "1", False, [5]),
+        ("1", "0", False, [5]),
+        ("1", "1", False, [1, 5]),
+        ("0", "1", True, [1, 5]),  # The original QSA policy stays independent.
+        ("1", "1", True, [1, 5]),
+    ],
+)
+def test_mixed_pd_switches(monkeypatch, master, split, legacy, expected):
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm_hcu.platforms import hcu
+
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    if master is not None:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", split)
+    monkeypatch.delenv("VLLM_HCU_DISABLE_QSA", raising=False)
+    if legacy:
+        monkeypatch.setenv("VLLM_HCU_DISABLE_QSA", "1")
+    fa = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(fa.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(hcu, "get_hcu_flash_attn_mode", lambda config=None: "varlen")
+    cls = fa.FlashAttentionMetadataBuilder
+    monkeypatch.setattr(cls, "_cudagraph_support", AttentionCGSupport.ALWAYS)
+    config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=1,
+            cp_kv_cache_interleave_size=1,
+        ),
+        model_config=SimpleNamespace(
+            get_num_attention_heads=lambda _: 1, get_num_kv_heads=lambda _: 1,
+            get_head_size=lambda: 256,
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False),
+            max_cudagraph_capture_size=None,
+        ),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        attention_config=SimpleNamespace(),
+    )
+    spec = SimpleNamespace(
+        head_size=256, num_kv_heads=1, dtype=torch.bfloat16, block_size=64,
+        sliding_window=None,
+    )
+    builder = cls(spec, ["layer"], config, torch.device("cpu"))
+    splits = len(expected) == 2
+    assert builder._mixed_pd is (splits and not legacy)
+    assert builder.reorder_batch_threshold == (1 if splits else None)
+    support = AttentionCGSupport.UNIFORM_BATCH if splits else AttentionCGSupport.ALWAYS
+    assert cls.get_cudagraph_support(config, spec) is support
+    group = SimpleNamespace(kv_cache_specs={"layer": spec})
+    assert cls.get_cudagraph_support(config, group) is support
+    _check_mixed_pd_forward(monkeypatch, fa, builder, [0, 1, 6], "switch", expected)
+
+
+@pytest.mark.parametrize(
     "starts,case,expected",
     [
         ([0, 1, 2, 7, 10], "mixed", [1, 5]),
@@ -3193,6 +3255,7 @@ def test_mixed_pd_graph_policy(monkeypatch, setting):
         ([0, 1, 6], "softcap", [5]),
         ([0, 1, 6], "alibi", [5]),
         ([0, 1, 6], "scheduler", [5]),
+        ([0, 1, 6], "late_scheduler", [5]),
         ([0, 1, 6], "large_page", [5]),
         ([0, 1, 6], "pcp", [5]),
         ([0, 1, 2], "decode", [1]),
@@ -3205,10 +3268,17 @@ def test_mixed_pd_forward_uses_real_paged_rows(monkeypatch, starts, case, expect
     fa = _load_hcu_flash_attention_module(monkeypatch)
     monkeypatch.setattr(fa, "_SPLIT_PD", False)
     monkeypatch.setattr(fa, "_get_flash_attn_mode", lambda: "varlen")
+    monkeypatch.setattr(fa.envs, "VLLM_BATCH_INVARIANT", False)
     builder = _bare_flash_attention_builder(fa)
-    builder.aot_schedule = False
+    builder.aot_schedule = case == "scheduler"
+    if builder.aot_schedule:
+        monkeypatch.setattr(fa, "get_scheduler_metadata", lambda **kw: torch.tensor([1]))
     builder.kv_cache_spec.sliding_window = None
     builder._mixed_pd = case != "off"
+    _check_mixed_pd_forward(monkeypatch, fa, builder, starts, case, expected)
+
+
+def _check_mixed_pd_forward(monkeypatch, fa, builder, starts, case, expected):
     total = starts[-1]
     common = _padded_draft_metadata(num_actual_tokens=total, query_start_loc=starts)
     common.causal = case != "noncausal"
@@ -3220,8 +3290,13 @@ def test_mixed_pd_forward_uses_real_paged_rows(monkeypatch, starts, case, expect
         common.seq_lens = torch.tensor([8, 9, 10, 11, 0], dtype=torch.int32)
         common.block_table_tensor = torch.arange(5, dtype=torch.int32)[:, None]
     meta = builder.build(0, common, pcp_plan=object() if case == "pcp" else None)
+    assert common.query_start_loc[: common.num_reqs + 1].tolist() == starts
     if case == "scheduler":
+        assert meta.split_num_reqs == 0
+    if case == "late_scheduler":
         meta.scheduler_metadata = torch.tensor([1])
+    if not meta.split_num_reqs:
+        assert meta.prefill_query_start_loc is None
     impl = _split_pd_impl(monkeypatch, fa, head_size=256)
     impl.dcp_world_size = 1
     impl.kv_sharing_target_layer_name = "producer" if case == "shared" else None
@@ -3250,6 +3325,8 @@ def test_mixed_pd_forward_uses_real_paged_rows(monkeypatch, starts, case, expect
     if len(calls) == 1:
         assert "scheduler_metadata" in calls[0]
         return
+    if builder._mixed_pd:
+        assert calls[1]["cu_seqlens_q"] is meta.prefill_query_start_loc
     boundary = meta.num_decodes
     assert torch.all(out[:boundary] == 1) and torch.all(out[boundary:total] == 2)
     for kw, lo, hi in ((calls[0], 0, boundary), (calls[1], boundary, common.num_reqs)):

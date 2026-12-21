@@ -355,7 +355,9 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
              ("true", "1")),
     # Split mixed D256 decoder batches without changing QSA model selection.
     "VLLM_HCU_FLASH_ATTN_SPLIT_PD":
-    lambda: os.environ.get("VLLM_HCU_FLASH_ATTN_SPLIT_PD", "0").lower() in ("1", "true"),
+    lambda: optional_custom_op_enabled(
+        _environment_flag(os.environ.get("VLLM_HCU_FLASH_ATTN_SPLIT_PD", "0"))
+    ),
     # vLLM will use FlashMLA Backend on hcu
     "VLLM_HCU_USE_FLASHMLA":
     lambda: (os.environ.get("VLLM_HCU_USE_FLASHMLA", "False").lower() in

@@ -458,6 +458,7 @@ class FlashAttentionMetadata:
     decode_query_len: int = 0
     prefill_max_query_len: int = 0
     split_num_reqs: int = 0
+    prefill_query_start_loc: torch.Tensor | None = None
 
 
 def _get_sliding_window_configs(
@@ -864,6 +865,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         decode_query_len = 0
         prefill_max_query_len = 0
         split_num_reqs = 0
+        prefill_query_start_loc = None
         if _SPLIT_PD and not use_cascade:
             num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common_attn_metadata,
@@ -889,6 +891,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             self._mixed_pd
             and not use_cascade
             and pcp_plan is None
+            and scheduler_metadata is None
             and causal
             and max_query_len > 1
             and num_reqs > 1
@@ -910,6 +913,10 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 num_decodes = num_decode_tokens = decode_rows
                 decode_query_len = 1
                 prefill_max_query_len = max(lengths[decode_rows:])
+                # Rebase only real prefill rows once for all layers in this batch.
+                prefill_query_start_loc = (
+                    query_start_loc[decode_rows : num_reqs + 1] - num_decode_tokens
+                )
 
         group_sliding_window = getattr(self.kv_cache_spec, "sliding_window", None)
         base_window = (
@@ -932,6 +939,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             decode_query_len=decode_query_len,
             prefill_max_query_len=prefill_max_query_len,
             split_num_reqs=split_num_reqs,
+            prefill_query_start_loc=prefill_query_start_loc,
             max_dcp_context_kv_len=max_dcp_context_kv_len,
             dcp_context_kv_lens=dcp_context_kv_lens,
             pcp_plan=pcp_plan,
@@ -1463,10 +1471,13 @@ class FlashAttentionImpl(AttentionImpl):
                 **common,
             )
             # Prefill/extends follow with their own varlen layout.
+            prefill_cu = getattr(attn_metadata, "prefill_query_start_loc", None)
+            if prefill_cu is None:  # Legacy QSA split, including multi-token decode.
+                prefill_cu = cu_seqlens_q[num_decodes:] - num_decode_tokens
             fa_func(
                 q=query[num_decode_tokens:num_actual_tokens],
                 out=output[num_decode_tokens:num_actual_tokens],
-                cu_seqlens_q=cu_seqlens_q[num_decodes:] - num_decode_tokens,
+                cu_seqlens_q=prefill_cu,
                 max_seqlen_q=attn_metadata.prefill_max_query_len,
                 seqused_k=seqused_k[num_decodes:],
                 max_seqlen_k=attn_metadata.max_seq_len,
