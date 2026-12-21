@@ -123,7 +123,8 @@ def test_ple_requires_all_int8_shards(monkeypatch, ignored_shard):
 
 
 @pytest.mark.parametrize("target", ["re:.*ngram_embedding.*", None, "re:.*shard_0$"])
-def test_disk_ple_requires_named_int8_shards(target):
+@pytest.mark.parametrize("weight_only", [True, False])
+def test_disk_ple_requires_named_int8_shards(target, weight_only):
     from hcu_vllm_das.qwen4 import ple
 
     # The default Linear group must not turn a BF16 table into an INT8 one,
@@ -141,6 +142,11 @@ def test_disk_ple_requires_named_int8_shards(target):
     config = provider.CompressedTensorsConfig.from_config({
         "config_groups": groups, "format": "int-quantized",
     })
+    if weight_only:
+        # Exercise the resolved scheme API. Core's JSON parser separately
+        # requires input activations for the int-quantized file format.
+        for resolved in config.target_scheme_map.values():
+            resolved["input_activations"] = None
     prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
     explicit = ple.from_quant_config(config, prefix, "fp8_e4m3", split_ngram_parts=2)
     assert type(explicit) is ple.Qwen4ExpPLEFp8EmbeddingMethod

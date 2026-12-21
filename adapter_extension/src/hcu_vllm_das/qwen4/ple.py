@@ -185,8 +185,6 @@ def _compressed_tensors_embedding_method(
     ):
         from vllm.models.qwen4_exp.common import ngram_embedding
 
-        from ..quantization.channel_int8_ipc_moe import is_channel_int8
-
         # A Linear catch-all is not evidence that the PLE table is quantized.
         # Resolve the serialized names without the Linear class fallback.
         probe = nn.Module()
@@ -196,7 +194,21 @@ def _compressed_tensors_embedding_method(
         ]
         if all(item is None for item in named):
             return Qwen4ExpPLEUnquantizedEmbeddingMethod()
-        if not is_channel_int8(named[0]) or any(other != named[0] for other in named):
+        # PLE gathers rows. Only the stored weights and format matter here,
+        # independently of any activation scheme for Linear or MoE layers.
+        if (
+            weight_quant.strategy != "channel"
+            or weight_quant.dynamic
+            or not weight_quant.symmetric
+            or weight_quant.block_structure is not None
+            or scheme.get("format") != "int-quantized"
+            or any(
+                item is None
+                or item.get("weights") != weight_quant
+                or item.get("format") != scheme["format"]
+                for item in named
+            )
+        ):
             raise ValueError("INT8 PLE shards must use uniform channelwise INT8")
         per_row = getattr(
             ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod", Qwen4ExpPLEPerRowEmbeddingMethod
