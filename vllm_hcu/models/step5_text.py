@@ -20,7 +20,7 @@ The three deltas that matter:
 Two fp8 checkpoint layouts load through this file unchanged:
 
 ===============  ===========================  ==============================
-                 block (the released weights) channel (converted for DCU)
+                 block (the released weights) channel (converted for HCU)
 ===============  ===========================  ==============================
 quant_method     ``fp8``                      ``compressed-tensors``
 weight scale     ``weight_scale_inv`` (M/128, ``weight_scale`` (M, 1)
