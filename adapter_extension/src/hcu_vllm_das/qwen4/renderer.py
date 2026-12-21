@@ -116,25 +116,31 @@ class Qwen4Renderer(BaseHfRenderer):
         return parse_dec_only_prompt(ids)
 
     def render_messages(self, messages, params):
-        conversation, mm_data, _ = parse_chat_messages(
+        conversation, mm_data, mm_uuids = parse_chat_messages(
             messages,
             self.model_config,
             content_format="string",
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
-        if mm_data:
-            raise VLLMValidationError("Qwen4 native chat currently accepts text only.")
-        return conversation, self._render(conversation, params)
+        prompt = self._render(conversation, params)
+        if mm_data is not None:
+            prompt["multi_modal_data"] = mm_data
+        if mm_uuids is not None:
+            prompt["multi_modal_uuids"] = mm_uuids
+        return conversation, prompt
 
     async def render_messages_async(self, messages, params):
-        conversation, mm_data, _ = await parse_chat_messages_async(
+        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
             messages,
             self.model_config,
             content_format="string",
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
-        if mm_data:
-            raise VLLMValidationError("Qwen4 native chat currently accepts text only.")
-        return conversation, await self._render_async(conversation, params)
+        prompt = await self._render_async(conversation, params)
+        if mm_data is not None:
+            prompt["multi_modal_data"] = mm_data
+        if mm_uuids is not None:
+            prompt["multi_modal_uuids"] = mm_uuids
+        return conversation, prompt
