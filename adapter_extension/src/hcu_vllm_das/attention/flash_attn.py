@@ -19,6 +19,7 @@ _FA4_ONLY_ARGUMENTS = ("dynamic_causal", "mask_mod", "aux_tensors")
 _E5M2_KV_CACHE_DTYPE = "fp8_e5m2"
 _E4M3_KV_CACHE_DTYPE = "fp8_e4m3"
 _KERNEL_BLOCK_SIZE = 64
+_VARLEN_KV_TILE = 256
 # DTK FlashAttention fixes the total gathered KV workspace at this size in a graph.
 _CAPTURE_GATHER_KV_TOKENS = 16384
 
@@ -324,11 +325,29 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             raise ValueError("Invalid encoder token count for Q/K/V or output buffer")
         query_start_loc = attn_metadata.query_start_loc
         max_seqlen = attn_metadata.max_query_len
-        _vendor_varlen_func()(
-            q=query[:tokens],
-            k=key[:tokens],
-            v=value[:tokens],
-            out=output[:tokens],
+        # The final tile starts relative to the last sequence, not the batch.
+        # Its masked V lanes must be initialized even for a one-token tail.
+        # Keep the logical lengths on device for changed-length graph replay.
+        unused = torch.arange(tokens, device=key.device) >= query_start_loc[-1]
+
+        def padded_kv(source):
+            scratch = source.new_empty(
+                (tokens + _VARLEN_KV_TILE - 1, *source.shape[1:])
+            )
+            scratch[:tokens].copy_(source[:tokens])
+            scratch[:tokens].masked_fill_(unused[:, None, None], 0)
+            scratch[tokens:].zero_()
+            return scratch
+
+        out = output[:tokens]
+        native_out = out if out.is_contiguous() else torch.empty_like(
+            out, memory_format=torch.contiguous_format
+        )
+        result = _vendor_varlen_func()(
+            q=query[:tokens].contiguous(),
+            k=padded_kv(key),
+            v=padded_kv(value),
+            out=native_out,
             cu_seqlens_q=query_start_loc,
             cu_seqlens_k=query_start_loc,
             max_seqlen_q=max_seqlen,
@@ -342,6 +361,11 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             layout="bshd",
             num_splits=1,
         )
+        produced = result[0] if isinstance(result, tuple) else result
+        if produced is None:
+            produced = native_out
+        if produced is not out:
+            out.copy_(produced)
         return output
 
     def do_kv_cache_update(

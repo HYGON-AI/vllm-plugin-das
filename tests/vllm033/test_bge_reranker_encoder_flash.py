@@ -59,3 +59,45 @@ def test_encoder_forward_is_bidirectional_varlen(monkeypatch, kind):
     with pytest.raises(NotImplementedError, match="metadata"):
         instance.forward(None, query, key, value, None, metadata, output)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("result_kind", ["tensor", "tuple", "in_place"])
+@pytest.mark.parametrize("tokens", [256, 257])
+def test_encoder_copies_vendor_result_and_initializes_last_tile(
+    monkeypatch, result_kind, tokens
+):
+    candidate = load_flash_attention(monkeypatch)
+    instance = make_impl(candidate, attn_type="encoder_only")
+    query = torch.randn(tokens + 2, 4, 64)
+    key, value = torch.randn_like(query), torch.randn_like(query)
+    live = tokens - 1
+    key[live:] = value[live:] = float("nan")
+    backing = torch.full((tokens + 2, 4, 128), -99.0)
+    out = backing[:, :, ::2]
+    offsets = torch.tensor([0, live - 1, live], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_actual_tokens=tokens, query_start_loc=offsets, max_query_len=live - 1,
+        mm_prefix_query_range_tensor=None, rswa_prefix_lens=None,
+        dcp_context_kv_lens=None,
+    )
+
+    def vendor(**kwargs):
+        assert kwargs["cu_seqlens_k"] is offsets
+        for name, src in (("k", key), ("v", value)):
+            kv = kwargs[name]
+            assert kv.shape[0] >= live - 1 + 256
+            assert torch.equal(kv[:live], src[:live])
+            assert torch.all(kv[live:] == 0)
+        assert kwargs["out"].is_contiguous()
+        result = kwargs["q"] + 1
+        if result_kind == "in_place":
+            kwargs["out"].copy_(result)
+            return None
+        return (result, None) if result_kind == "tuple" else result
+
+    monkeypatch.setattr(candidate, "_vendor_varlen_func", lambda: vendor)
+    assert instance.forward(None, query, key, value, None, metadata, out) is out
+    assert torch.equal(out[:tokens], query[:tokens] + 1)
+    assert torch.all(out[tokens:] == -99)
+    assert torch.all(backing[:, :, 1::2] == -99)
+    assert torch.isnan(value[live:]).all()

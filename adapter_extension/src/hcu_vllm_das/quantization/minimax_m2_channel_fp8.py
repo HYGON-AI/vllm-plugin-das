@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import torch
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
@@ -23,9 +24,12 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     CompressedTensorsW8A8Fp8MoEMethod,
 )
 
+from ..adapter_api import adapter_module
 from ..moe import aiter_fp8 as common
+from ..moe.packed_reload import require_update_preflight
 
 NAME = "hcu_minimax_m2_channel_fp8"
+_EXPERT_PARAMS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
 
 
 def _field(value, name):
@@ -42,9 +46,38 @@ def _is_hcu_gfx938():
     if not torch.cuda.is_available():
         return False
     return (
-        torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0]
+        torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":", 1)[0]
         == "gfx938"
     )
+
+
+def _offloads_expert_weights(offload):
+    backend = offload.offload_backend
+    if backend == "auto":
+        backend = "prefetch" if offload.prefetch.offload_group_size else "uva"
+    if backend == "prefetch" and offload.prefetch.offload_group_size:
+        selectors = offload.prefetch.offload_params
+    elif backend == "uva" and offload.uva.cpu_offload_gb:
+        selectors = offload.uva.cpu_offload_params
+    else:
+        return False
+    # MiniMax uses block_sparse_moe in named_parameters(), but passes
+    # "mlp" as the logical prefix. Match complete path components as Core does.
+    return not selectors or any(
+        f".{selector}." in f".{prefix}.experts.routed_experts.{name}."
+        for selector in selectors
+        for prefix in ("block_sparse_moe", "mlp")
+        for name in _EXPERT_PARAMS
+    )
+
+
+def _require_aiter_experts():
+    if adapter_module("kill_switch").op_disabled("vllm_aiter_fp8_moe"):
+        raise ValueError("MiniMax M2.5 channel FP8 AITER operator is disabled")
+    context = get_current_vllm_config_or_none()
+    offload = getattr(context, "offload_config", None)
+    if offload is not None and _offloads_expert_weights(offload):
+        raise ValueError("MiniMax M2.5 AITER requires resident expert weights and scales")
 
 
 def _is_channel_fp8_scheme(scheme, quant_format):
@@ -203,6 +236,13 @@ class MiniMaxM2ChannelExperts(AiterFp8ChannelExperts):
 class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
     def __init__(self, weight_quant, input_quant, moe):
         _validate_moe(moe)
+        _require_aiter_experts()
+        try:
+            require_update_preflight()
+        except (ImportError, RuntimeError) as exc:
+            raise RuntimeError(
+                "MiniMax M2.5 AITER requires OpenDAS Core weight update preflight"
+            ) from exc
         CompressedTensorsMoEMethod.__init__(self, moe)
         self.weight_quant = weight_quant
         self.input_quant = input_quant
@@ -212,7 +252,15 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
         self.experts_cls = MiniMaxM2ChannelExperts
         self.prepared = None
 
+    def validate_weight_update(self, layer, *, operation):
+        if operation == "kernel_reload":
+            raise RuntimeError(
+                "MiniMax M2.5 AITER requires checkpoint reload to rebind prepared weights"
+            )
+        return super().validate_weight_update(layer, operation=operation)
+
     def process_weights_after_loading(self, layer):
+        _require_aiter_experts()
         if not _is_hcu_gfx938():
             raise ValueError("MiniMax M2.5 AITER requires genuine gfx938 HCU")
         if (
@@ -237,15 +285,14 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
             )
             info = get_layerwise_info(layer)
             owners = tensors
-            names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
             if info.kernel_tensors is not None:
-                owners = tuple(info.kernel_tensors[0][name] for name in names)
+                owners = tuple(info.kernel_tensors[0][name] for name in _EXPERT_PARAMS)
             packed = common.prepare_weights(*tensors, selected)
             self.moe_kernel = None
             self.prepared = packed.copy_into(owners)
             self.prepared_config = selected
             if info.kernel_tensors is not None:
-                for name, parameter in zip(names, owners):
+                for name, parameter in zip(_EXPERT_PARAMS, owners):
                     layer.register_parameter(name, parameter)
         elif self.moe_kernel is not None:
             return
