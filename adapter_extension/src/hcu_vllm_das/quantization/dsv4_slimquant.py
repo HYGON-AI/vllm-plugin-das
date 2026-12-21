@@ -74,7 +74,13 @@ class HcuDSV4SlimQuantConfig(SlimQuantConfig):
             from vllm.config import get_current_vllm_config
             from ..moe.dsv4_slimquant import HcuDSV4SlimQuantMoEMethod
 
-            return HcuDSV4SlimQuantMoEMethod(layer.moe_config, get_current_vllm_config())
+            config = get_current_vllm_config()
+            if (layer.moe_config.moe_backend == "aiter"
+                    and config.parallel_config.tensor_parallel_size == 8):
+                from ..moe.dsv4_aiter import V4AiterTP8Method
+
+                return V4AiterTP8Method(layer.moe_config, config)
+            return HcuDSV4SlimQuantMoEMethod(layer.moe_config, config)
         if isinstance(layer, LinearBase):
             if not prefix.endswith(_INT8_SUFFIXES):
                 return UnquantizedLinearMethod()

@@ -103,6 +103,37 @@ def test_core_loader_and_pack_preserve_signed_bytes_and_raw_scales(rank):
         load_expert(layer, rank)
 
 
+def test_tp8_prepare_preserves_raw_scales_and_single_packed_owner():
+    from hcu_vllm_das.moe.dsv4_aiter import V4AiterTP8Method
+
+    layer, weights = layer_and_weights()
+    load_expert(layer, 0)
+    method = V4AiterTP8Method.__new__(V4AiterTP8Method)
+    method._weights = weights
+    method._failed = False
+    method._plan = lambda tokens: tokens
+    calls = []
+
+    def prepare(w1, w2, plan):
+        assert w1 is layer.w13_weight and w2 is layer.w2_weight
+        assert w1[0, 0, 0] == 3 and w2[0, 0, 0] == 7
+        calls.append(plan)
+        return w1.clone().view(torch.uint8), w2.clone().view(torch.uint8)
+
+    method._api = SimpleNamespace(prepare=prepare)
+    method.process_weights_after_loading(layer)
+    method.process_weights_after_loading(layer)
+    assert calls == [1]
+    assert weights.state == "ready"
+    assert weights.views[0].data_ptr() == layer.w13_weight.data_ptr()
+    assert weights.views[1].data_ptr() == layer.w2_weight.data_ptr()
+    assert torch.all(layer.w13_weight_scale[0, :256] == 3)
+    assert torch.all(layer.w13_weight_scale[0, 256:] == 5)
+    assert torch.all(layer.w2_weight_scale == 7)
+    with pytest.raises(RuntimeError, match="reload"):
+        load_expert(layer, 0)
+
+
 def test_core_reload_metadata_does_not_retain_packed_layers():
     import gc
     import weakref
