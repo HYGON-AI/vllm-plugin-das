@@ -6,7 +6,7 @@
 
 **Architecture:** Resolve every optional provider as `custom_ops_enabled() and child_enabled` before layout mutation, registration, allocation, or execution. Keep Step5 model support and DSA semantics always available; reject HY4 TP1/PCP8 early when the effective gate shard is disabled because its unsharded layout is not a usable fallback.
 
-**Tech Stack:** Python 3, PyTorch, vLLM 0.28.1 HCU runtime adapters, pytest, eight-card DCU/HCU service validation.
+**Tech Stack:** Python 3, PyTorch, vLLM 0.28.1 HCU runtime adapters, pytest, eight-card HCU service validation.
 
 **Spec:** `docs/superpowers/specs/2026-10-15-step5-custom-ops-master-gating-design.md`
 
