@@ -703,7 +703,7 @@ def test_checkpoint_reload_refreshes_captured_scale_cache(
     monkeypatch, native_wna16, group_size, device, runner_kind, inference_warmup,
 ):
     if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires a DCU for graph replay")
+        pytest.skip("requires a HCU for graph replay")
     from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
     from vllm.model_executor.model_loader.reload.layerwise import (
         record_metadata_for_reloading, initialize_layerwise_reload, finalize_layerwise_reload,

@@ -334,7 +334,7 @@ def test_gemma4_native_packed_prefill_matches_fp32(
     attention, layout, query_lengths, kv_lengths
 ):
     if not torch.cuda.is_available():
-        pytest.skip("requires a live DCU")
+        pytest.skip("requires a live HCU")
     arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
     if not arch.startswith(("gfx936", "gfx938")):
         pytest.skip("requires gfx936 or gfx938")
