@@ -106,7 +106,7 @@ silently ignored.
 Start from the fixed official main SHA. Port the RC4 build contract as a small
 reviewable series:
 
-- DTK/DCU CMake detection and compiler definitions.
+- DTK/HCU CMake detection and compiler definitions.
 - HCU-compatible libtorch stable kernel compilation guards.
 - DAS local wheel version metadata.
 - A build wrapper that creates

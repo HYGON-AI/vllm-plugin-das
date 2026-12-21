@@ -19,9 +19,8 @@ The installed HCU AITER package (`0.1.5+das185...`) already exposes
 `get_aiter_moe_config()` chooses among supported candidates when
 `spec_sol_type` is omitted, and `aiter_moe()` dispatches the selected solution.
 The implementation will treat that public API as the source of truth. The
-internal AITER GitLab repository at
-`http://42.228.13.241:10068/dcutoolkit/deeplearing/aiter/-/tree/main` is a
-reference for the same contract; access credentials must never be stored in
+internal AITER GitLab repository is a reference for the same contract;
+access credentials must never be stored in
 this repository, a Git remote, a plan, or test output.
 
 ## Goals
