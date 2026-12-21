@@ -295,43 +295,72 @@ def test_dspark_ct_int8_uses_channel_loader(monkeypatch):
     torch.testing.assert_close(layer.w13_weight_scale[7, :8], scale)
 
 
-@pytest.mark.parametrize("dtype,scaled,skip", [
-    (torch.bfloat16, False, True), (torch.int8, True, False), (torch.int8, False, False),
+@pytest.mark.parametrize("main_bf16,draft_bf16,scale", [
+    (True, True, None), (False, False, None), (False, False, ".scale"),
+    (False, True, ".scale"), (True, False, ".scale"),
+    (True, False, ".weight_scale"), (False, True, ".weight_scale_inv"),
 ])
-def test_channel_wo_a_native_precision(tmp_path, monkeypatch, dtype, scaled, skip):
+def test_channel_wo_a_native_precision(tmp_path, monkeypatch, main_bf16, draft_bf16, scale):
     import json
     from safetensors.torch import save_file
     from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
 
-    prefix = "layers.0.attn.wo_a"
-    data = {prefix + ".weight": torch.ones(4, 4, dtype=dtype)}
-    if scaled:
-        data[prefix + ".scale"] = torch.ones(4, 1)
-    save_file(data, tmp_path / "w.safetensors")
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
-        "weight_map": dict.fromkeys(data, "w.safetensors"),
-    }))
-    hf = SimpleNamespace(num_hidden_layers=1, num_nextn_predict_layers=1)
+    weight_map = {}
+    for group, bf16 in (("layers", main_bf16), ("mtp", draft_bf16)):
+        prefix = f"{group}.0.attn.wo_a"
+        data = {prefix + ".weight": (torch.full((4, 4), 0.25, dtype=torch.bfloat16)
+                                     if bf16 else torch.ones(4, 4, dtype=torch.int8))}
+        if not bf16 and scale:
+            data[prefix + scale] = torch.ones(4, 1)
+        # Another unscaled INT8 layer in the same shard must not inherit the exclusion.
+        data[f"{group}.1.attn.wo_a.weight"] = torch.ones(4, 4, dtype=torch.int8)
+        shard = f"{group}.safetensors"
+        save_file(data, tmp_path / shard)
+        weight_map.update(dict.fromkeys(data, shard))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    hf = SimpleNamespace(num_hidden_layers=2, num_nextn_predict_layers=2)
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(model=str(tmp_path), hf_config=hf),
         quant_config=_ct_config(),
     )
     local = candidate._projection_config(cfg)
     assert cfg.quant_config.ignore == []
-    for name in (prefix, "model.layers.0.attn.wo_a", "mtp.0.attn.wo_a"):
-        assert should_ignore_layer(name, local.quant_config.ignore) == skip
-    assert not should_ignore_layer("model.layers.0.attn.wo_b", local.quant_config.ignore)
+    ignore = local.quant_config.ignore
+    for name in ("layers.0.attn.wo_a", "model.layers.0.attn.wo_a"):
+        assert should_ignore_layer(name, ignore) == main_bf16
+    for name in ("mtp.0.attn.wo_a", "model.layers.2.attn.wo_a"):
+        assert should_ignore_layer(name, ignore) == draft_bf16
+    for name in ("model.layers.0.attn.wo_b", "model.layers.1.attn.wo_a", "model.layers.3.attn.wo_a"):
+        assert not should_ignore_layer(name, ignore)
+
+    # A wrong INT8 destination would silently round 0.25 to zero.
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+
+    group = SimpleNamespace(rank_in_group=0, world_size=1)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
+
+    for idx, bf16 in ((0, main_bf16), (2, draft_bf16)):
+        if bf16:
+            layer = ColumnParallelLinear(
+                4, 4, bias=False, disable_tp=True, params_dtype=torch.bfloat16,
+                quant_config=local.quant_config, prefix=f"model.layers.{idx}.attn.wo_a",
+            )
+            value = torch.full((4, 4), 0.25, dtype=torch.bfloat16)
+            layer.weight.weight_loader(layer.weight, value)
+            torch.testing.assert_close(layer.weight, value)
+            assert not hasattr(layer, "weight_scale")
 
     # Exercise Core's MTP constructor and prefix remapping without allocating layers.
     def predictor(*, vllm_config, prefix):
         ignore = vllm_config.quant_config.ignore
-        assert should_ignore_layer(f"{prefix}.layers.1.attn.wo_a", ignore) == skip
-        assert not should_ignore_layer(f"{prefix}.layers.1.attn.wo_b", ignore)
+        assert should_ignore_layer(f"{prefix}.layers.2.attn.wo_a", ignore) == draft_bf16
+        assert not should_ignore_layer(f"{prefix}.layers.2.attn.wo_b", ignore)
         return SimpleNamespace(layers={})
 
     monkeypatch.setattr(candidate.core_mtp, "DeepSeekV4MultiTokenPredictor", predictor)
     draft = candidate.DeepSeekV4MTP(vllm_config=cfg)
-    assert (draft.quant_config is cfg.quant_config) == (not skip)
+    assert (draft.quant_config is cfg.quant_config) == (not main_bf16 and not draft_bf16)
     assert cfg.quant_config.ignore == []
 
 

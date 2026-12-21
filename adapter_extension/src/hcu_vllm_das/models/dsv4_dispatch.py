@@ -2,6 +2,7 @@
 
 from copy import copy
 import json
+import re
 from pathlib import Path
 
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
@@ -36,18 +37,36 @@ def _projection_config(config):
     if not index.is_file():
         return config
     weights = json.loads(index.read_text())["weight_map"]
-    keys = [k for k in weights if k.endswith(".attn.wo_a.weight")]
-    if not keys or any(k.endswith((".wo_a.scale", ".wo_a.weight_scale",
-                                   ".wo_a.weight_scale_inv")) for k in weights):
-        return config
     from safetensors import safe_open
 
-    with safe_open(root / weights[keys[0]], framework="pt", device="cpu") as f:
-        if f.get_slice(keys[0]).get_dtype() != "BF16":
-            return config
+    # Read each shard header once. A scale applies only to its own projection.
+    shards = {}
+    for key, shard in weights.items():
+        if not key.endswith(".attn.wo_a.weight"):
+            continue
+        prefix = key.removesuffix(".weight")
+        if any(prefix + suffix in weights for suffix in (".scale", ".weight_scale", ".weight_scale_inv")):
+            continue
+        shards.setdefault(shard, []).append(key)
+
+    ignore = []
+    for shard, keys in shards.items():
+        with safe_open(root / shard, framework="pt", device="cpu") as f:
+            for key in keys:
+                if f.get_slice(key).get_dtype() != "BF16":
+                    continue
+                prefix = key.removesuffix(".weight").removeprefix("model.")
+                ignore.append(r"re:^(?:.*\.)?" + re.escape(prefix) + "$")
+                # Both MTP and DSpark construct draft layers after the main layers.
+                match = re.fullmatch(r"mtp\.(\d+)\.attn\.wo_a", prefix)
+                if match:
+                    idx = config.model_config.hf_config.num_hidden_layers + int(match[1])
+                    ignore.append(rf"re:^(?:.*\.)?layers\.{idx}\.attn\.wo_a$")
+    if not ignore:
+        return config
     local = copy(config)
     local.quant_config = copy(config.quant_config)
-    local.quant_config.ignore = [*config.quant_config.ignore, r"re:.*\.attn\.wo_a$"]
+    local.quant_config.ignore = [*config.quant_config.ignore, *ignore]
     return local
 
 

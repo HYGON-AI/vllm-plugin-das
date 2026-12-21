@@ -216,7 +216,10 @@ def test_tp8_ep8_admission_uses_core_local_experts():
 
 
 @pytest.mark.parametrize("rank", [0, 7, 15])
-def test_pro_tp16_packed_shards_and_replicated_down_scale(rank):
+def test_pro_tp16_packed_shards_and_replicated_down_scale(rank, monkeypatch):
+    import sys
+    from hcu_vllm_das.moe.dsv4_slimquant import HcuDSV4SlimQuantMoEMethod
+
     layer, _ = layer_and_weights()
     for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
         delattr(layer, name)
@@ -237,6 +240,30 @@ def test_pro_tp16_packed_shards_and_replicated_down_scale(rank):
             p.weight_loader(p, full, name, shard, 0)
             actual = p[0] if shard == "w2" else p[0].chunk(2)[int(shard == "w3")]
             torch.testing.assert_close(actual, parts[0 if shard == "w2" and scale else rank])
-    weights.pack(None)
+    scales = (layer.w13_weight_scale, layer.w2_weight_scale)
+    expected = [s * 16.0 for s in scales]
+    pointers = [s.data_ptr() for s in scales]
+    method = object.__new__(HcuDSV4SlimQuantMoEMethod)
+    method._weights = weights
+    method._failed = False
+    method._pro_tp16 = True
+    method.moe = SimpleNamespace(max_num_tokens=32)
+    method.process_weights_after_loading(layer)
+    method.process_weights_after_loading(layer)
     assert weights.state == "ready"
     assert weights.bundle.w1 is layer.w13_weight
+
+    def fused(x, *args, w1_scale, w2_scale, **kwargs):
+        assert w1_scale is scales[0] and w2_scale is scales[1]
+        return x
+
+    monkeypatch.setitem(sys.modules, "boltops.fused_moe", SimpleNamespace(fused_experts=fused))
+    for rows in (1, 1, 4, 32):
+        x = torch.ones(rows, 512)
+        assert method.apply(layer, x, None, None, None, None) is x
+    for actual, reference, ptr in zip(scales, expected, pointers):
+        assert actual.data_ptr() == ptr
+        torch.testing.assert_close(actual, reference)
+    layer.w2_weight_scale = torch.nn.Parameter(scales[1].clone(), requires_grad=False)
+    with pytest.raises(RuntimeError, match="parameters changed"):
+        method.process_weights_after_loading(layer)

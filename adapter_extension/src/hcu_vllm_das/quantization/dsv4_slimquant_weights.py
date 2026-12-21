@@ -1,4 +1,4 @@
-"""Load signed packed V4 experts without changing the checkpoint scale domain."""
+"""Load signed packed V4 experts and prepare scales for the selected kernel."""
 
 from dataclasses import dataclass
 from weakref import ref
@@ -105,7 +105,10 @@ class SlimQuantWeights:
         self.state = "packing"
         try:
             if self.tp_size == 16:
-                # BoltOPs consumes the checkpoint byte layout directly.
+                # BoltOps uses the original packed bytes but needs full scales.
+                # Convert once in place so parameter identity and storage are stable.
+                for scale in scales:
+                    scale.mul_(16.0)
                 self.bundle = WeightBundle(self.layer.w13_weight, self.layer.w2_weight, *scales)
                 self.state = "ready"
                 return

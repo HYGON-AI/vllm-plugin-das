@@ -229,14 +229,14 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
 
             if x.shape[0] == 0:
                 return torch.empty_like(x)
-            # Signed high-nibble first. SlimQuant stores scales divided by 16.
+            # Signed high-nibble first. Scales are converted during packing.
             # Core owns the shared experts and TP reduction.
             return fused_experts(
                 x, weights.w1, weights.w2, topk_weights, topk_ids,
                 inplace=False, activation="silu", is_gated=True,
                 apply_router_weight_on_input=False, use_int4_w4a8=True,
-                per_channel_quant=True, w1_scale=weights.s1 * 16.0,
-                w2_scale=weights.s2 * 16.0, gemm1_limit=10., output_dtype=x.dtype,
+                per_channel_quant=True, w1_scale=weights.s1,
+                w2_scale=weights.s2, gemm1_limit=10., output_dtype=x.dtype,
             )
         if self._backend == "deepep_auto":
             _reserve_ht_workspace(self.moe)
