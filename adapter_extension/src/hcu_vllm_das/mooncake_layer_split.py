@@ -804,14 +804,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         # Fast handoffs bypass the FIFO. Pin the original registration only
         # while updating Core, never while waiting for the allocation.
         if registration is not self._registration or not registration.acquire():
-            # The GPU fence has completed, but publishing the old page table
-            # is unsafe. Retire only the allocation from that registration.
             for req_id, (tid, _) in handoff.tables.items():
-                send = self.reqs_need_send.get(tid)
-                if (send is not None and send.p_req_id == req_id and not send.ready.is_set()
-                        and getattr(send, 'hcu_registration', None) is registration):
-                    send.hcu_handoff_discarded = True
-                    self._request_release(send)
+                self._discard_unpublished(self.reqs_need_send.get(tid), req_id, registration)
             return
         try:
             metadata = core.MooncakeConnectorMetadata()
@@ -824,8 +818,17 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             await self.record_send_reqs(metadata)
         finally:
             registration.release()
-        core.logger.debug('PCP Mooncake ready step=%d owner=%d requests=%s',
+        core.logger.debug('PCP Mooncake processed handoff step=%d owner=%d requests=%s',
                           handoff.step, self.pcp_rank, list(handoff.tables))
+
+    def _discard_unpublished(self, send, req_id, registration):
+        # The GPU fence has completed. A fallback may postdate the allocation
+        # and itself be stale, but must never retire a newer replacement.
+        owner = getattr(send, 'hcu_registration', None)
+        if (owner is not None and owner.generation <= registration.generation
+                and send.p_req_id == req_id and not send.ready.is_set()):
+            send.hcu_handoff_discarded = True
+            self._request_release(send)
 
     def _finish_requested_release(self, transfer_id):
         # All callers run on the sender loop. Keep the entry until any pull
@@ -856,10 +859,23 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         if cancelled:
             metadata = copy.copy(metadata)
             metadata.reqs_not_processed = set()
-        # Core leaves an early D placeholder anonymous until publication.
-        # Claim it on allocation so a D waiter timing out cannot remove it.
-        for req_id, (tid, blocks) in metadata.reqs_to_send.items():
-            if not blocks and (send := self.reqs_need_send.get(tid)) is not None and not send.p_req_id:
+        # Without IPC or the original GPU fence, the allocation is the only
+        # record of ownership. Filter before Core installs any pages or sets
+        # ready. Copy only on mismatch so valid siblings still publish.
+        tables = metadata.reqs_to_send
+        for req_id, (tid, blocks) in tables.items():
+            send = self.reqs_need_send.get(tid)
+            if blocks and send is not None and (
+                    getattr(send, 'hcu_registration', registration) is not registration
+                    or (send.p_req_id and send.p_req_id != req_id)):
+                if metadata.reqs_to_send is tables:
+                    metadata = copy.copy(metadata)
+                    metadata.reqs_to_send = tables.copy()
+                del metadata.reqs_to_send[req_id]
+                self._discard_unpublished(send, req_id, registration)
+            elif not blocks and send is not None and not send.p_req_id:
+                # Claim an anonymous early D placeholder on allocation so a
+                # waiter timing out cannot remove it.
                 send.p_req_id = req_id
         await super().record_send_reqs(metadata)
         # A request can be aborted before its first allocation reaches this
@@ -882,7 +898,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             send = self.reqs_need_send.get(transfer_id)
             if send is None:  # Cancelled in the same batch.
                 continue
-            if blocks or not hasattr(send, 'hcu_registration'):
+            if not hasattr(send, 'hcu_registration'):
                 send.hcu_registration = registration
             if timer := self._early_seeded_releases.pop(transfer_id, None):
                 timer.cancel()

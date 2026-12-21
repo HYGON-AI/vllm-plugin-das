@@ -534,6 +534,73 @@ def test_sleep_reclaims_unpublished_handoff_after_gpu_fence(path, peer):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('path', ['fallback', 'fallback_second_sleep', 'fifo'])
+@pytest.mark.parametrize('peer', ['absent', 'release', 'waiting'])
+def test_late_publication_cannot_rebind_pre_sleep_allocation(path, peer):
+    async def run():
+        worker = bare_worker()
+        worker.pcp_rank = 0
+        worker.reqs_need_send = {}
+        worker.finished_sending_reqs = set()
+        worker.seen_base_addresses = []
+        worker._kv_unregistered = False
+        receiver = m.PrefillHandoffReceiver(worker._publish_prefill_handoff, lambda: worker._registration)
+        allocation = m.core.MooncakeConnectorMetadata()
+        allocation.reqs_to_send['old'] = ('t', [])
+        await worker.record_send_reqs(allocation)
+        old = worker.reqs_need_send['t']
+        original = worker._registration
+        if peer == 'waiting':
+            meta = NS(req_blocks={'d': ('t', [[2]])})
+            pending = NS(meta=meta, outstanding=worker._reserve_payloads(meta), grant=None)
+        worker.unregister_kv_caches()
+        worker.restore_kv_caches()
+        if peer == 'release':
+            assert worker._classify_pull({'d': ('t', [])}, set()) == (['d'], [], [])
+
+        # No IPC or original write fence. Mix a stale allocation, a current
+        # request and a reused transfer ID in the first batch after wake.
+        fresh = m.core.MooncakeConnectorMetadata()
+        fresh.reqs_to_send['new'] = ('u', [])
+        fresh.reqs_to_send['replacement'] = ('reused', [])
+        await worker.record_send_reqs(fresh)
+        replacement = worker.reqs_need_send['reused']
+        tables = {'old': ('t', [[1]]), 'new': ('u', [[3]]), 'prior': ('reused', [[4]])}
+        if path == 'fifo':
+            publication = m.core.MooncakeConnectorMetadata()
+            publication.reqs_to_send = tables
+            await worker.record_send_reqs(publication)
+        else:
+            receiver.retire(1, [NS(step=1, tables=tables)], NS(query=lambda: True), worker._registration)
+            if path == 'fallback_second_sleep':
+                worker.unregister_kv_caches()
+                worker.restore_kv_caches()
+            await asyncio.wait_for(asyncio.gather(*receiver._tasks), 5)
+
+        batch = NS(grant=m.fence.Grant(b'digest', worker._registration), stopping=False)
+        assert not worker._can_write(batch, old)
+        assert not old.ready.is_set() and not old.local_block_ids
+        assert old.hcu_registration is original
+        assert set(tables) == {'old', 'new', 'prior'}
+        assert worker.reqs_need_send['reused'] is replacement
+        assert replacement.p_req_id == 'replacement' and not replacement.ready.is_set()
+        if peer == 'waiting':
+            await asyncio.wait_for(old.ready.wait(), 1)
+            assert 'old' not in worker.finished_sending_reqs
+            worker._settle_payload(pending, 'd')
+        assert 't' not in worker.reqs_need_send
+        if path == 'fallback_second_sleep':
+            assert set(worker.reqs_need_send) == {'reused'}
+            assert await worker.fetch_finished_sending_reqs() == {'old', 'new'}
+        else:
+            current = worker.reqs_need_send['u']
+            assert worker._can_write(batch, current) and current.local_block_ids == [[3]]
+            assert await worker.fetch_finished_sending_reqs() == {'old'}
+        assert not await worker.fetch_finished_sending_reqs()
+
+    asyncio.run(run())
+
+
 def test_fast_handoff_skips_unrelated_registrations_and_shields_matching_ones():
     from concurrent.futures import Future
 
