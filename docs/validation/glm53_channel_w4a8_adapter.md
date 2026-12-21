@@ -55,7 +55,7 @@ so the intermediate packed storage is not retained as a second weight copy.
 
 CPU contract tests and the repository patch coverage gate were run on nmz10
 in `gf_test_vllm_028_1022`. A separate process imported this source tree and
-checked small DCU MoE outputs at 1, 9, and 64 tokens against the existing
+checked small HCU MoE outputs at 1, 9, and 64 tokens against the existing
 Triton INT8 reference; outputs were equal for these cases.
 
 The earlier isolated launcher was also validated with GLM-sized experts
@@ -125,7 +125,7 @@ Validation on nmz30 in `gf_test_vllm_028_1022`, using plugin base
 These are CPU regressions using the real compressed-tensors package, WNA16
 loader, SlimQuant delegate post-load, and native layerwise reload helpers.
 Accelerator backend selection and kernel preparation are replaced in these
-tests. Actual DCU kernel execution, IPC transport, a rebuilt wheel, and full
+tests. Actual HCU kernel execution, IPC transport, a rebuilt wheel, and full
 model accuracy/performance were not tested in this follow-up.
 
 ## Mixed-checkpoint MTP prefix compatibility (2026-10-30)
@@ -149,7 +149,7 @@ Validation:
 - Combined MTP, W4A8, WNA16 and INT8 regression selection: 131 passed,
   219 deselected. This includes real compressed-tensors matching, constructor
   propagation, main-config isolation, legacy ignores, and multiple MTP indices.
-- A real DCU probe on otherwise-idle device 2 constructed the MTP model through
+- A real HCU probe on otherwise-idle device 2 constructed the MTP model through
   native `initialize_model`, read its 2336 checkpoint entries from 5 shards,
   called HCU `load_weights` and native `process_weights_after_loading`, and
   completed with `MTP_CHECKPOINT_AND_POSTLOAD_OK` (about 8.56 GiB allocated).
@@ -201,7 +201,7 @@ model using a `deepseek_mtp` draft.
 - Regression selection: 135 passed, 219 deselected. Added coverage uses the real
   HF-config conversion, MTP construction with the converted config, and the HCU
   Eagle wrapper. Converted DeepSeek V3/V3.2 targets remain excluded.
-- A real single-DCU MTP probe now also sets the current config to the converted
+- A real single-HCU MTP probe now also sets the current config to the converted
   draft, retaining the original target only in `SpeculativeConfig`. It printed
   `TARGET_MODEL_TYPE glm_moe_dsa`, `DRAFT_MODEL_TYPE deepseek_mtp`, and
   `MTP_CHECKPOINT_AND_POSTLOAD_OK` after reading 2336 entries from 5 shards.
@@ -230,7 +230,7 @@ python3 -m pytest -q tests/runtime_patch/test_compressed_tensors_w4a8.py tests/r
 Result: 58 passed. This includes checkpoint reload lifecycle, channel group-size
 normalization, opt-in MTP prefix matching, and converted draft target identity
 regressions. These CPU tests do not establish full-model service readiness,
-DCU kernel numerical accuracy, IPC transport correctness, or benchmark scores.
+HCU kernel numerical accuracy, IPC transport correctness, or benchmark scores.
 
 ## Final scale ownership and default MTP aliases (2026-11-05)
 
@@ -285,7 +285,7 @@ intermediates. CPU tests check bitwise equivalence and bound temporary storage
 for contiguous and strided inputs in both orientations.
 
 Validation was run on nmz105. The two affected CPU contract files passed all
-81 tests. A single BW1101 DCU converted a random signed-INT32 tensor of shape
+81 tests. A single BW1101 HCU converted a random signed-INT32 tensor of shape
 `[32, 768, 4096]`, corresponding to 32 experts with H=6144 and I=2048. Old and
 new outputs were bitwise identical. Peak allocated-memory increments, excluding
 the already-allocated input, were:
@@ -311,7 +311,7 @@ MTP matching now canonicalizes layer names rather than rewriting regex text.
 Validation on nmz105:
 
 - Added CPU regressions reproduced nine failures on the previous implementation.
-- Both affected CPU contract files passed: 96 tests, with two DCU cases excluded.
+- Both affected CPU contract files passed: 96 tests, with two HCU cases excluded.
 - The current CI image passed 331 related portable contract tests, including
   shared AITER scale handling and the actual MoERunner capability query. The
   patch coverage, dependency lock and HCU registry checks also passed.
