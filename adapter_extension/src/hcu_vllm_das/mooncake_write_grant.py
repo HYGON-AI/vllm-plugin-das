@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_conne
 
 MAX_GRANTS = 8192
 MAX_CLEANUP_GRANTS = 64
+MAX_RELEASE_ORIGINS = 2 * MAX_GRANTS
 CLEANUP_OFFER = 'release_only'
 _CANCEL_RETRY_DELAY = 0.05
 
@@ -27,6 +28,8 @@ class Command(msgspec.Struct, array_like=True):
     engine: str
     ticket: str
     data: bytes
+    release_id: bytes = b''
+    release_retry: bool = False
 
 
 class Reply(msgspec.Struct, array_like=True):
@@ -47,6 +50,7 @@ class Grant:
     writers: set[str] = field(default_factory=set)
     preparing: asyncio.Task | None = None
     interrupted: bool = False
+    release_id: bytes = b''
 
     async def prepare(self, operation):
         """Allow shutdown to interrupt only the pre-submission part of a pull."""
@@ -81,14 +85,39 @@ class Grants:
         self.epoch = secrets.token_hex(24)
         self.issued = 0
         self.live: dict[str, Grant] = {}
+        self.release_origins: dict[bytes, tuple[Registration, asyncio.TimerHandle]] = {}
 
-    def issue(self, digest, registration, *, cleanup_only=False):
+    def issue(self, digest, registration, *, cleanup_only=False, release_id=b'', release_retry=False):
+        if len(digest) != 32:
+            return Reply('refused', '')
+        if release_retry and (not cleanup_only or not release_id):
+            return Reply('invalid', '')
+        if release_id:
+            if len(release_id) != 16:
+                return Reply('invalid', '')
+            # Pin the first OPEN even when admission fails or the issued
+            # reply is lost. Only address-free retries can inherit its owner.
+            origin = self.release_origins.get(release_id)
+            if origin is not None:
+                if not release_retry:
+                    return Reply('invalid', '')
+                registration = origin[0]
+            else:
+                # An OPEN lost before arrival leaves no evidence of its
+                # generation. After a wake, never guess the current one.
+                if release_retry and registration.resumed:
+                    return Reply('invalid', '')
+                if len(self.release_origins) >= MAX_RELEASE_ORIGINS:
+                    return Reply('refused', '')
+                timer = asyncio.get_running_loop().call_later(
+                    envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT, self.release_origins.pop, release_id, None)
+                self.release_origins[release_id] = registration, timer
         capacity = MAX_GRANTS + (MAX_CLEANUP_GRANTS if cleanup_only else 0)
-        if len(digest) != 32 or len(self.live) >= capacity:
+        if len(self.live) >= capacity:
             return Reply('refused', '')
         self.issued += 1
         ticket = f'{self.epoch}:{self.issued}'
-        grant = self.live[ticket] = Grant(digest, registration, cleanup_only=cleanup_only)
+        grant = self.live[ticket] = Grant(digest, registration, cleanup_only=cleanup_only, release_id=release_id)
         # Expire only unused offers. A late COMMIT cannot recreate this ID.
         grant.timer = asyncio.get_running_loop().call_later(
             envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT, self.live.pop, ticket, None)
@@ -133,6 +162,8 @@ class Grants:
 
     def finish(self, ticket, grant):
         grant.task = None
+        if grant.release_id and (origin := self.release_origins.pop(grant.release_id, None)):
+            origin[1].cancel()
         if not grant.writers:
             self.live.pop(ticket, None)
         return Reply('unknown' if grant.writers else 'closed', ticket)
@@ -143,7 +174,8 @@ class Registration:
 
     _generations = count()
 
-    def __init__(self):
+    def __init__(self, *, resumed=False):
+        self.resumed = resumed
         # Local ordering only. A delayed sender may observe multiple closed
         # registrations and cannot tell which came first from open alone.
         self.generation = next(self._generations)
@@ -211,8 +243,8 @@ def dealer(worker, addr):
     return sock
 
 
-async def send(sock, operation, engine, ticket='', data=b''):
-    await sock.send(msgspec.msgpack.encode(Command(operation, engine, ticket, data)))
+async def send(sock, operation, engine, ticket='', data=b'', *, release_id=b'', release_retry=False):
+    await sock.send(msgspec.msgpack.encode(Command(operation, engine, ticket, data, release_id, release_retry)))
 
 
 async def reply(sock, ticket=None):
@@ -254,6 +286,9 @@ async def receive(worker, addr, pull_metas):
     # The default socket timeout outlasts the entire cleanup budget. Leave
     # room for a fresh handshake if the initial OPEN is silently lost.
     first_open_deadline = deadline - budget / 2
+    # Shared by every retry and the cleanup subset of a mixed grant.
+    # The metadata digest changes when write requests drop out.
+    release_id = secrets.token_bytes(16) if any(not p.local_block_ids for p in pull_metas.values()) else b''
 
     async with asyncio.TaskGroup() as tasks:
         def defer_cleanup(releases):
@@ -275,6 +310,7 @@ async def receive(worker, addr, pull_metas):
                     # socket I/O shares the backoff budget, independent of KV writes.
                     async with asyncio.timeout_at(deadline if delay else None):
                         pulls = await _receive_once(worker, addr, engine, registration, pulls, defer_cleanup,
+                                                    release_id=release_id, release_retry=bool(delay),
                                                     open_deadline=None if delay else first_open_deadline)
                 except TimeoutError:
                     # _receive_once already settled the notifications on cancellation.
@@ -284,7 +320,8 @@ async def receive(worker, addr, pull_metas):
         await attempts(pull_metas)
 
 
-async def _receive_once(worker, addr, engine, registration, remaining, defer_cleanup, *, open_deadline=None):
+async def _receive_once(worker, addr, engine, registration, remaining, defer_cleanup, *,
+                        release_id=b'', release_retry=False, open_deadline=None):
     write_ids = {req for req, pull in remaining.items() if pull.local_block_ids}
     remaining_writes = len(write_ids)
 
@@ -389,7 +426,7 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
     awaiting_offer = False
     ticket = None
     try:
-        # OPEN sends only a digest. Do not hold a reference during this
+        # OPEN carries no addresses. Do not hold a reference during this
         # handshake, or for cleanup-only traffic at any stage.
         raw = worker._encoder.encode(worker._build_pull_metadata(remaining, include_layout=has_pages))
         awaiting_offer = True
@@ -397,8 +434,12 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
             sock = connection.enter_context(dealer(worker, addr))
             # Do not shorten the timeout for data-only pulls or for COMMIT.
             async with asyncio.timeout_at(open_deadline if len(remaining) > remaining_writes else None):
-                await send(sock, 'open', engine, ticket='' if has_pages else CLEANUP_OFFER,
-                           data=hashlib.sha256(raw).digest())
+                digest = hashlib.sha256(raw).digest()
+                if release_id:
+                    await send(sock, 'open', engine, ticket='' if has_pages else CLEANUP_OFFER,
+                               data=digest, release_id=release_id, release_retry=release_retry)
+                else:
+                    await send(sock, 'open', engine, data=digest)
                 offer = await reply(sock)
             awaiting_offer = False
             if offer.state == 'refused':
@@ -468,7 +509,7 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
         raise
     except Exception as exc:
         if awaiting_offer:
-            # P has at most a digest, never the transfer IDs. Only retry
+            # P has no transfer IDs or destination addresses yet. Only retry
             # releases. A failed COMMIT send is already ambiguous, even for
             # cleanup-only grants where no destination pages were exposed.
             settle_writes(str(exc) or 'Mooncake OPEN failed')

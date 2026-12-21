@@ -295,8 +295,133 @@ def test_commit_cannot_cross_memory_reregistration(cpu_sender):
     asyncio.run(run())
 
 
+def test_release_origin_capacity_and_expiry(monkeypatch):
+    async def run():
+        grants = m.fence.Grants()
+        monkeypatch.setattr(m.fence, 'MAX_RELEASE_ORIGINS', 1)
+        monkeypatch.setattr(m.fence, 'MAX_GRANTS', 0)
+        monkeypatch.setattr(m.fence.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 0.01)
+        old = m.fence.Registration()
+        digest, key = hashlib.sha256(b'open').digest(), b'a' * 16
+        assert grants.issue(digest, old, release_id=key).state == 'refused'
+        assert grants.issue(digest, old, release_id=b'b' * 16, cleanup_only=True).state == 'refused'
+        old.close()
+        new = m.fence.Registration(resumed=True)
+        assert grants.issue(digest, new, release_id=key, release_retry=True).state == 'invalid'
+        assert grants.release_origins[key][0] is old and not old.active
+        await asyncio.sleep(0.03)
+        assert not grants.release_origins
+        assert grants.issue(digest, new, cleanup_only=True, release_id=key, release_retry=True).state == 'invalid'
+        assert not grants.live
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', [
+    'first_after_wake', 'refused', 'refused_before_alloc', 'lost_reply',
+    'mixed_refused', 'mixed_split', 'lost_open',
+])
+def test_release_origin_survives_reopen(cpu_sender, monkeypatch, case):
+    async def run():
+        p, d = cpu_sender, bare_worker()
+        p.seen_base_addresses = []
+        p._kv_unregistered = False
+        p._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
+        d._encoder = p._encoder
+        d._xfer_resp_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferResponse)
+        d._build_pull_metadata = lambda pulls, include_layout: m.core.MooncakeXferMetadata(
+            'host', 1, 1, 0, {r: (v.transfer_id, v.local_block_ids) for r, v in pulls.items()}, [], [], [])
+
+        async def publish(req, page):
+            for blocks in ([], [[page]]):
+                meta = m.core.MooncakeConnectorMetadata()
+                meta.reqs_to_send[req] = ('t', blocks)
+                await p.record_send_reqs(meta)
+
+        def wake():
+            p.unregister_kv_caches()
+            p.restore_kv_caches()
+
+        split = case == 'mixed_split'
+        if split:
+            # Force P to retry only the early release from a committed batch.
+            monkeypatch.setattr(m, 'MAX_EARLY_RELEASES', 0)
+        else:
+            await publish('old', 1)
+        if case == 'first_after_wake':
+            wake()
+        if 'refused' in case:
+            monkeypatch.setattr(m.fence, 'MAX_GRANTS', 0)
+            monkeypatch.setattr(m.fence, 'MAX_CLEANUP_GRANTS', 0)
+        if case.startswith('lost'):
+            monkeypatch.setattr(m.fence.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 1)
+
+        release = m.core.PullReqMeta('release', 't', [], 'p', '', pull_tasks_count=1)
+        pulls = {'release': release}
+        if case.startswith('mixed'):
+            pulls['write'] = m.core.PullReqMeta('write', 'xfer-seeded-missing', [[7]], 'p', '', pull_tasks_count=1)
+        ctx = d.async_zmq_ctx = zmq.asyncio.Context()
+        with ctx, ctx.socket(zmq.ROUTER) as router:
+            port = router.bind_to_random_port('tcp://127.0.0.1')
+            receive = asyncio.create_task(m.fence.receive(d, f'tcp://127.0.0.1:{port}', pulls))
+
+            async def drop(parts):
+                assert msgspec.msgpack.decode(parts[1], type=m.fence.Reply).state == 'issued'
+
+            async def process(op):
+                peer, raw = await router.recv_multipart()
+                cmd = msgspec.msgpack.decode(raw, type=m.fence.Command)
+                assert cmd.operation == op
+                if not cmd.release_retry and case == 'lost_open':
+                    return cmd
+                lose_reply = op == 'open' and not cmd.release_retry and case == 'lost_reply'
+                sock = SimpleNamespace(send_multipart=drop) if lose_reply else router
+                job = await p._grant_message(peer, sock, raw)
+                if job:
+                    await job
+                return cmd
+
+            try:
+                first = await process('open')
+                if case == 'first_after_wake':
+                    await process('commit')
+                    await receive
+                    assert await p.fetch_finished_sending_reqs() == {'old'}
+                    assert not p.reqs_need_send and not release.failed
+                    return
+                if split:
+                    await process('commit')
+                    monkeypatch.setattr(m, 'MAX_EARLY_RELEASES', 1)
+                monkeypatch.setattr(m.fence, 'MAX_GRANTS', 8)
+                wake()
+                if case == 'refused_before_alloc':
+                    p.reqs_need_send['t'].expire_time = 0
+                else:
+                    await publish('new', 2)
+                assert await p.fetch_finished_sending_reqs() == (set() if split else {'old'})
+                retry = await process('open')
+                assert first.release_id and retry.release_id == first.release_id
+                assert not first.release_retry and retry.release_retry
+                if case != 'lost_open':
+                    await process('commit')
+                await receive
+                assert release.pull_tasks_count == 0 and release.failed == (case == 'lost_open')
+                if case == 'refused_before_alloc':
+                    await publish('new', 2)
+                assert not await p.fetch_finished_sending_reqs()
+                assert p.reqs_need_send['t'].local_block_ids == [[2]]
+                assert not p._grants.release_origins and not p._early_seeded_releases
+            finally:
+                receive.cancel()
+                await asyncio.gather(receive, return_exceptions=True)
+                del d.async_zmq_ctx
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
 @pytest.mark.parametrize('timing', [
-    'before_sleep', 'anonymous_waiter', 'before_allocation', 'after_allocation', 'after_publish',
+    'before_sleep', 'anonymous_waiter', 'anonymous_after_wake',
+    'before_allocation', 'after_allocation', 'after_publish',
 ])
 @pytest.mark.parametrize('mixed', [False, True])
 def test_release_ticket_does_not_follow_reused_transfer_id(cpu_sender, timing, mixed):
@@ -308,8 +433,8 @@ def test_release_ticket_does_not_follow_reused_transfer_id(cpu_sender, timing, m
         early = timing in ('before_sleep', 'anonymous_waiter')
         requests = {'release': ('t', [])}
         if mixed:
-            # Before sleep reject the write immediately via the same-ID release.
-            requests['write'] = ('t' if early else 'other', [[1]])
+            # For a live registration reject the write via the same-ID release.
+            requests['write'] = ('t' if early or timing == 'anonymous_after_wake' else 'other', [[1]])
         raw = w._encoder.encode(m.core.MooncakeXferMetadata('host', 1, 1, 0, requests, [], [], []))
         ctx = zmq.asyncio.Context()
         with ctx, ctx.socket(zmq.ROUTER) as router, ctx.socket(zmq.DEALER) as peer:
@@ -335,21 +460,25 @@ def test_release_ticket_does_not_follow_reused_transfer_id(cpu_sender, timing, m
             if timing == 'after_publish':
                 await record_sender_pages(w, t=[])
                 await record_sender_pages(w, t=[[1]])
-            if timing == 'anonymous_waiter':
+            if timing.startswith('anonymous'):
                 meta = SimpleNamespace(req_blocks={'waiting': ('t', [[7]])})
                 pending = SimpleNamespace(meta=meta, outstanding=w._reserve_payloads(meta), grant=None)
+            if timing == 'anonymous_after_wake':
+                w.unregister_kv_caches()
+                w.restore_kv_caches()
             offer = await exchange('open', '' if mixed else m.fence.CLEANUP_OFFER, hashlib.sha256(raw).digest())
             assert offer.state == 'issued'
             if early:
                 await commit()
-            w.unregister_kv_caches()
-            w.restore_kv_caches()
-            if timing == 'before_allocation':
+            if timing != 'anonymous_after_wake':
+                w.unregister_kv_caches()
+                w.restore_kv_caches()
+            if timing in ('before_allocation', 'anonymous_after_wake'):
                 await commit()
             meta = m.core.MooncakeConnectorMetadata()
             meta.reqs_to_send['new'] = ('t', [])
             await w.record_send_reqs(meta)
-            if timing == 'anonymous_waiter':
+            if timing.startswith('anonymous'):
                 w._settle_payload(pending, 'waiting')
             if timing == 'after_publish':
                 assert await w.fetch_finished_sending_reqs() == {'p-t'}
@@ -601,7 +730,7 @@ def test_cleanup_retries_only_before_commit(monkeypatch, mixed, fault):
             layouts.append(include_layout)
             return {req: meta.transfer_id for req, meta in batch.items()}
 
-        async def send(sock, op, engine, ticket='', data=b''):
+        async def send(sock, op, engine, ticket='', data=b'', **release):
             operations.append(op)
             if op == 'commit':
                 commits.append(msgspec.msgpack.decode(data))
@@ -819,12 +948,12 @@ def test_full_grant_table_retries_release_only_until_admitted(cpu_sender, monkey
             if frame.state == 'refused' and len(attempts) == 2:
                 refused_twice.set()
             await replies.put(frame)
-        async def send(_sock, op, engine, ticket='', data=b''):
+        async def send(_sock, op, engine, ticket='', data=b'', **release):
             if op == 'open':
                 attempts.append(data)
             elif op == 'commit':
                 commits.append(p._xfer_meta_decoder.decode(data).req_blocks)
-            raw = p._encoder.encode(m.fence.Command(op, engine, ticket, data))
+            raw = p._encoder.encode(m.fence.Command(op, engine, ticket, data, **release))
             job = await p._grant_message(b'peer', SimpleNamespace(send_multipart=deliver), raw)
             if job:
                 jobs.append(job)

@@ -504,12 +504,13 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         if self._grant_state is _GrantState.SUSPENDED:
             # Leave pre-sleep and mid-sleep tickets bound to the closed generation.
             with self._publication_condition():
-                self._registration = fence.Registration()
+                self._registration = fence.Registration(resumed=True)
                 self._grant_state = _GrantState.ACTIVE
 
     def register_kv_caches(self, kv_caches):
         self._close_registration()
         self._grant_state = _GrantState.CLOSED
+        replacing = hasattr(self, '_manifest')
         all_regions, self._manifest = describe_caches(self.kv_cache_config, kv_caches)
         if getattr(self, '_l3_layout', None) is not None:
             self._l3_regions = all_regions
@@ -544,7 +545,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 tuple(i for i in range(len(self.kv_cache_config.transfer_groups))
                       if i not in self._draft_groups))
         with self._publication_condition():
-            self._registration = fence.Registration()
+            self._registration = fence.Registration(resumed=replacing)
             self._grant_state = _GrantState.ACTIVE
         if self.is_kv_consumer:
             return
@@ -1190,8 +1191,9 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             if self._grant_state is _GrantState.CLOSED and ticket != fence.CLEANUP_OFFER:
                 await respond(fence.Reply('refused', ''))
                 return
-            await respond(self._grants.issue(command.data, self._registration,
-                                             cleanup_only=ticket == fence.CLEANUP_OFFER))
+            await respond(self._grants.issue(
+                command.data, self._registration, cleanup_only=ticket == fence.CLEANUP_OFFER,
+                release_id=command.release_id, release_retry=command.release_retry))
         elif command.operation == 'cancel':
             reply = self._grants.cancel(ticket)
             grant = self._grants.live.get(ticket)
@@ -1238,6 +1240,9 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 await respond(fence.Reply('result', ticket, parts[1]))
 
             async def retry_releases(req_ids):
+                # Leave the origin for the release-only retry. The write
+                # portion of this grant may finish before or after that retry.
+                grant.release_id = b''
                 await respond(fence.Reply('retry_releases', ticket, self._encoder.encode(req_ids)))
 
             registration = grant.registration if has_pages else None
@@ -1343,10 +1348,14 @@ class OwnerWorker(core.MooncakeConnectorWorker):
     def _release_transfer(self, tid, registration):
         send = self.reqs_need_send.get(tid)
         if registration is not None:
-            # A late COMMIT can still release its own entry, but never a
-            # replacement or an early intent in a subsequent registration.
+            # A first release after wake can still target the outstanding
+            # pre-sleep allocation. Only a newer owner is out of reach.
             owner = getattr(send, 'hcu_registration', self._registration)
-            if owner is not registration:
+            if owner.generation > registration.generation:
+                return True
+            if owner is not registration and send is not None and not send.p_req_id:
+                # A pre-sleep placeholder has no allocation to retire. It
+                # must not seed an early release for a future allocation.
                 return True
         if send is None or not send.p_req_id:
             # An anonymous Core waiter is not a P allocation. Keep the
