@@ -2,7 +2,7 @@
 
 The `proj_033_hy4_flash_w4a8` branch now contains both P and D implementations in one source tree. Install `adapter_extension` from the same revision on all roles; select the role with its launch configuration. Separate plugin branches or P/D checkouts are no longer required.
 
-The integrated adapter tree was qualified at `fc84eabb0033dc2280fed0b8a581b5c429563cd5` on 2026-12-21. Subsequent packaging adds this note and the exact proxy files used for qualification without changing that adapter tree.
+The integrated adapter tree was qualified at `fc84eabb0033dc2280fed0b8a581b5c429563cd5` on 2026-12-21. Packaging commit `4c69831e` adds this note and the exact proxy files used for qualification without changing that adapter tree. The delivery branch also preserves upstream naming revision `80ec0c84`: its only adapter change is a MiniMax-specific error message. Every other adapter file, including all HY4 Flash implementations, is byte-identical to the qualified tree. No HY4 arithmetic, launch policy or communication code changes in this final integration.
 
 | Role | Qualified configuration |
 |---|---|
