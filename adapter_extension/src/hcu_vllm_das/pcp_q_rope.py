@@ -167,17 +167,21 @@ def _supports_table(cache):
 
 def initialize(cos_sin_cache):
     """Reserve the shared FP32 table and load the extension during profiling."""
-    # Use the default-on master policy only for the optional short extension.
-    # Include it in the cache key so reinitialization cannot reuse an old binding.
-    short_extend = os.environ.get("AX_TRA160_EXACT_ROPE") == "1" and fp8_fusions_enabled()
+    if not _supports_table(cos_sin_cache):
+        return None
+    # Key the binding by actual eligibility. A skipped probe during graph
+    # capture must not disable a later eager initialization of the same table.
+    short_extend = (
+        os.environ.get("AX_TRA160_EXACT_ROPE") == "1"
+        and fp8_fusions_enabled()
+        and cos_sin_cache.is_cuda and cos_sin_cache.is_contiguous()
+        and _qualify_short_extend(cos_sin_cache.device)
+    )
     return _initialize(cos_sin_cache, short_extend)
 
 
 @lru_cache(maxsize=4)
 def _initialize(cos_sin_cache, short_extend):
-    if not _supports_table(cos_sin_cache):
-        return None
-
     operator = load_operator()
     # Layer closures retain the table even if this sharing cache evicts it.
     table = forward_table(cos_sin_cache)
@@ -192,8 +196,7 @@ def _initialize(cos_sin_cache, short_extend):
             return None
         return partial(operator, q[..., -64:], positions, table)
 
-    if (short_extend and cos_sin_cache.is_cuda
-            and cos_sin_cache.is_contiguous() and _qualify_short_extend(cos_sin_cache.device)):
+    if short_extend:
         prepare.short_extend = _packed_forward
     return prepare
 

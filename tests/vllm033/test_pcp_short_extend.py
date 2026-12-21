@@ -245,10 +245,11 @@ def test_pcp_q_rope_initialize_skips_capture_without_poisoning_and_propagates_oo
     monkeypatch.setattr(pcp_q_rope, "_probe_device", lambda dev: torch.device("cpu"))
     monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
 
-    state = {"capturing": True, "mode": "match"}
+    state = {"capturing": True, "mode": "match", "probes": 0}
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: state["capturing"])
 
     def fake_insert(query, *args, **kwargs):
+        state["probes"] += 1
         if state["mode"] == "oom":
             raise torch.OutOfMemoryError("HIP out of memory")
         return query.clone()
@@ -264,14 +265,23 @@ def test_pcp_q_rope_initialize_skips_capture_without_poisoning_and_propagates_oo
     )
     monkeypatch.setattr(pcp_q_rope, "_packed_forward", fake_packed)
     try:
-        during_capture = pcp_q_rope.initialize(_fake_cuda_cos_sin())
+        table = _fake_cuda_cos_sin()
+        during_capture = pcp_q_rope.initialize(table)
         assert during_capture is not None
         assert getattr(during_capture, "short_extend", None) is None
+        assert state["probes"] == 0
 
         state["capturing"] = False
-        eager = pcp_q_rope.initialize(_fake_cuda_cos_sin())
+        eager = pcp_q_rope.initialize(table)
         assert eager is not None
         assert getattr(eager, "short_extend", None) is fake_packed
+        assert pcp_q_rope.initialize(table) is eager
+        assert state["probes"] == 1
+
+        state["capturing"] = True
+        assert not hasattr(pcp_q_rope.initialize(table), "short_extend")
+        assert state["probes"] == 1
+        state["capturing"] = False
 
         pcp_q_rope._matches_packed_forward.cache_clear()
         state["mode"] = "oom"
