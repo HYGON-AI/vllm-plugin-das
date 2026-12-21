@@ -48,6 +48,7 @@ _FATAL_RUNTIME_MARKERS = (
 registry = _adapter_module('registry')
 
 from . import inverse_rope_hcu
+from .environment import fp8_fusions_enabled
 
 
 @triton.jit
@@ -164,9 +165,16 @@ def _supports_table(cache):
     )
 
 
-@lru_cache(maxsize=4)
 def initialize(cos_sin_cache):
     """Reserve the shared FP32 table and load the extension during profiling."""
+    # Use the default-on master policy only for the optional short extension.
+    # Include it in the cache key so reinitialization cannot reuse an old binding.
+    short_extend = os.environ.get("AX_TRA160_EXACT_ROPE") == "1" and fp8_fusions_enabled()
+    return _initialize(cos_sin_cache, short_extend)
+
+
+@lru_cache(maxsize=4)
+def _initialize(cos_sin_cache, short_extend):
     if not _supports_table(cos_sin_cache):
         return None
 
@@ -184,7 +192,10 @@ def initialize(cos_sin_cache):
             return None
         return partial(operator, q[..., -64:], positions, table)
 
-    if (os.environ.get("AX_TRA160_EXACT_ROPE") == "1" and cos_sin_cache.is_cuda
+    if (short_extend and cos_sin_cache.is_cuda
             and cos_sin_cache.is_contiguous() and _qualify_short_extend(cos_sin_cache.device)):
         prepare.short_extend = _packed_forward
     return prepare
+
+
+initialize.cache_clear = _initialize.cache_clear

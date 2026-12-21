@@ -7,21 +7,12 @@ from hcu_adapter.kernels import pcp_fork
 from vllm import distributed
 
 
-@pytest.mark.parametrize("route", [
-    "mixed", "no_provider", "true_decode", "no_plan", "boundary", "padding",
-    "unsupported", "replay", "plain", "too_many_rows", "bad_extent",
-])
-def test_short_extend(monkeypatch, route):
+def _short_extend_layer(monkeypatch, count, route, calls):
     from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 
     cls = pcp_fork.build_classes()["attention"]
     layer = cls.__new__(cls)
     torch.nn.Module.__init__(layer)
-    count = 256 if route == "boundary" else 257
-    query = torch.zeros(count, 64, 512, dtype=torch.bfloat16)
-    latent = torch.zeros(count, 512, dtype=query.dtype)
-    positions = torch.arange(count)
-    calls = []
     layer.swa_cache_layer = SimpleNamespace(prefix="swa", kv_cache=torch.zeros(1, 64, 584, dtype=torch.uint8))
     layer.rotary_emb = SimpleNamespace(is_neox_style=False, cos_sin_cache=torch.ones(count, 64))
     layer.use_pcp = True
@@ -38,6 +29,21 @@ def test_short_extend(monkeypatch, route):
         all_gather=lambda tensor, dim: calls.append("gather") or tensor))
     monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert",
                         lambda *args: calls.append("insert"), raising=False)
+
+    return layer
+
+
+@pytest.mark.parametrize("route", [
+    "mixed", "no_provider", "true_decode", "no_plan", "boundary", "padding",
+    "unsupported", "replay", "plain", "too_many_rows", "bad_extent",
+])
+def test_short_extend(monkeypatch, route):
+    count = 256 if route == "boundary" else 257
+    query = torch.zeros(count, 64, 512, dtype=torch.bfloat16)
+    latent = torch.zeros(count, 512, dtype=query.dtype)
+    positions = torch.arange(count)
+    calls = []
+    layer = _short_extend_layer(monkeypatch, count, route, calls)
 
     def prepare(*args):
         return None if route == "unsupported" else lambda: calls.append("plain")
@@ -67,7 +73,7 @@ def test_short_extend(monkeypatch, route):
         return
     assert result is query
     assert calls[:2] == ["gather", "insert"]
-    supports_short_extend = "short_extend" in inspect.getsource(cls._fused_qnorm_rope_kv_insert)
+    supports_short_extend = "short_extend" in inspect.getsource(type(layer)._fused_qnorm_rope_kv_insert)
     if route in ("no_provider", "bad_extent", "too_many_rows", "padding") or not supports_short_extend:
         assert calls[2:] == [256] * (query.shape[0] // 256) + [1]
     else:
@@ -75,15 +81,15 @@ def test_short_extend(monkeypatch, route):
     assert (swa.num_prefill_tokens, swa.num_decode_tokens) == (prefill, decode)
 
 
-def _fake_cuda_cos_sin():
+def _fake_cuda_cos_sin(rows=4):
     class FakeCudaTable:
         def __init__(self):
             self.device = torch.device("cuda:0")
             self.dtype = torch.float32
             self.ndim = 2
-            self.shape = (4, 64)
+            self.shape = (rows, 64)
             self.is_cuda = True
-            self._backing = torch.ones((4, 64), dtype=torch.float32)
+            self._backing = torch.ones((rows, 64), dtype=torch.float32)
 
         def is_contiguous(self):
             return True
@@ -94,12 +100,77 @@ def _fake_cuda_cos_sin():
     return FakeCudaTable()
 
 
+@pytest.mark.parametrize("master", [None, "0", "1", " off "])
+@pytest.mark.parametrize("exact", ["0", "1"])
+@torch.inference_mode()
+def test_short_extend_switches_preserve_tiled_pcp(monkeypatch, master, exact):
+    from unittest.mock import Mock
+    from hcu_vllm_das import pcp_q_rope
+
+    if master is None:
+        monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setenv("AX_TRA160_EXACT_ROPE", exact)
+    enabled = exact == "1" and master in (None, "1")
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(pcp_q_rope, "_supports_table", lambda _: True)
+    monkeypatch.setattr(pcp_q_rope, "load_operator", lambda: lambda *args: None)
+    monkeypatch.setattr(pcp_q_rope, "_qualify_short_extend", probe)
+
+    calls = []
+    layer = _short_extend_layer(monkeypatch, 257, "mixed", calls)
+    table = layer.rotary_emb.cos_sin_cache = _fake_cuda_cos_sin(257)
+    positions = torch.arange(257)
+    query = torch.zeros(257, 64, 512, dtype=torch.bfloat16)
+    kv = positions[:, None].expand(-1, 512).to(query.dtype).contiguous()
+    inserted = torch.empty_like(kv)
+    swa = SimpleNamespace(num_prefill_tokens=251, num_decode_tokens=6,
+                          cache_slot_mapping=positions, cache_positions=positions, block_size=64)
+
+    def insert(gathered, *args):
+        calls.append("insert")
+        inserted.copy_(gathered)
+
+    def rotate(q, pos):
+        # Use identical row markers for both simulated kernels, including the tail.
+        q[..., -64:].copy_(pos[:, None, None])
+        return q
+
+    def tile(q, latent, pos, meta):
+        calls.append(len(q))
+        return rotate(q, pos)
+
+    packed = Mock(side_effect=lambda q, pos, cache: rotate(q, pos))
+    monkeypatch.setattr(pcp_q_rope, "_packed_forward", packed)
+    monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert", insert)
+    layer._packed_query = tile
+    try:
+        prepare = layer._prepare_q_rope = pcp_q_rope.initialize(table)
+        assert prepare is not None and hasattr(prepare, "short_extend") == enabled
+        assert probe.call_count == int(enabled)
+        result = layer._fused_qnorm_rope_kv_insert(query, kv, positions, {"swa": swa})
+        supported = "short_extend" in inspect.getsource(type(layer)._fused_qnorm_rope_kv_insert)
+        assert packed.call_count == int(enabled and supported)
+        assert calls == ["gather", "insert"] + ([] if enabled and supported else [256, 1])
+        assert torch.equal(inserted, kv)
+        assert torch.equal(result[..., -64:], positions[:, None, None].expand(-1, 64, 64))
+        assert not torch.count_nonzero(result[..., :-64])
+        if enabled:
+            monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+            assert not hasattr(pcp_q_rope.initialize(table), "short_extend")
+            assert probe.call_count == 1
+    finally:
+        pcp_q_rope.initialize.cache_clear()
+
+
 def test_pcp_q_rope_initialize_degrades_on_recoverable_probe_error(monkeypatch, caplog):
     from contextlib import nullcontext
     from hcu_vllm_das import pcp_q_rope
 
     pcp_q_rope.initialize.cache_clear()
     pcp_q_rope._matches_packed_forward.cache_clear()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("AX_TRA160_EXACT_ROPE", "1")
     monkeypatch.setattr(pcp_q_rope, "_supports_table", lambda cache: True)
     monkeypatch.setattr(pcp_q_rope, "load_operator", lambda: lambda *a, **kw: None)
@@ -167,6 +238,7 @@ def test_pcp_q_rope_initialize_skips_capture_without_poisoning_and_propagates_oo
 
     pcp_q_rope.initialize.cache_clear()
     pcp_q_rope._matches_packed_forward.cache_clear()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("AX_TRA160_EXACT_ROPE", "1")
     monkeypatch.setattr(pcp_q_rope, "_supports_table", lambda cache: True)
     monkeypatch.setattr(pcp_q_rope, "load_operator", lambda: lambda *a, **kw: None)
