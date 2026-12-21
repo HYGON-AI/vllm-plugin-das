@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Kimi-K3 NCCL communicator role separation (auxiliary eager-AR comm).
 
-DCU/RCCL requirement: one NCCL communicator must host only ONE collective
+HCU/RCCL requirement: one NCCL communicator must host only ONE collective
 role -- captured (CUDA-graph) collectives or eager collectives, never both.
 Mixing replayed decode-phase collectives with eager prefill-phase
 collectives on the same communicator deadlocks the RCCL LL protocol
@@ -76,7 +76,7 @@ if TYPE_CHECKING:
 # state is unknowable from server logs (patch_kimi_k3_sp_moe.py:334).
 logger = init_logger("vllm.hcu.rolesep")
 
-# Factory default is on: this fix ships with the Kimi-K3 DCU deployment,
+# Factory default is on: this fix ships with the Kimi-K3 HCU deployment,
 # where mixed-role communicators deadlock the RCCL stack. Set
 # VLLM_ROLE_SEP=0 to restore the legacy single-communicator behavior.
 _ROLE_SEP_ENV = "VLLM_ROLE_SEP"
