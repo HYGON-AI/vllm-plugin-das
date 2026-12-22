@@ -72,7 +72,11 @@ def hip():
             raise OSError(exc.errno, message) from None
         raise OSError(message) from None
     bus = ctypes.create_string_buffer(64)
-    assert library.hipDeviceGetPCIBusId(bus, 64, 0) == 0
+    try:
+        get_bus_id = library.hipDeviceGetPCIBusId
+    except AttributeError:
+        raise RuntimeError("Missing HIP runtime symbol: hipDeviceGetPCIBusId") from None
+    assert get_bus_id(bus, 64, 0) == 0
     if standalone:
         assert bus.value.decode().lower() == "0000:5e:00.0"
     assert torch.version.hip and torch.cuda.device_count() == 1
