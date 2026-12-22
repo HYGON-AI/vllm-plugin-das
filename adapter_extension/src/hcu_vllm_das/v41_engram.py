@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 from types import FunctionType
+import weakref
 import torch
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
@@ -83,6 +84,52 @@ def _embedding_factory():
     return clone
 
 
+def _engram_prefetch_streams(_streams={}):
+    return _streams
+
+
+def _engram_prefetch_events(_events=weakref.WeakKeyDictionary()):
+    return _events
+
+
+def _wait_prefetch(layer):
+    events = _engram_prefetch_events()
+    try:
+        entry = events.get(layer)
+    except TypeError:
+        return
+    if entry is None:
+        return
+    stream, done = entry
+    if done is None:
+        # Lookup may have enqueued work before failing to record its event.
+        stream.synchronize()
+    else:
+        with torch.cuda.device(stream.device):
+            layer._finish_prefetch(done)
+    del events[layer]
+
+
+def _drain_prefetch(stream, packed, _quarantine=[]):
+    # HIP-mapped CPU storage is outside the device caching allocator. Keep its
+    # owner alive through the last lookup even when embed was never reached.
+    try:
+        stream.synchronize()
+    except BaseException:
+        _quarantine.append(packed)
+        logger.exception('Engram prefetch drain failed, retaining mapped storage until exit')
+
+
+def _engram_prefetch_stream(device):
+    streams = _engram_prefetch_streams()
+    key = (device.type, device.index)
+    stream = streams.get(key)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        streams[key] = stream
+    return stream
+
+
 class HcuV41PcpEngram(native.Engram):
     # Exact native argument forwarding through a private class-name substitution,
     # rather than mirroring the embedding constructor's argument list.
@@ -102,8 +149,7 @@ class HcuV41PcpEngram(native.Engram):
             get_current_vllm_config(), table._hcu_pcp_size, max_tokens)
         self.staged_rows = torch.empty(slot * table._hcu_pcp_size,
                                        table.part_n_hash_cols, head_dim, dtype=torch.bfloat16)
-        # Synchronous staging keeps eager PCP collectives ordered and avoids
-        # a lookup stream retaining temporary hashes past their ownership scope.
+        # The PCP path manages its own per-layer completion events.
         self._prefetch_stream = self._prefetch_done = None
         self._hcu_prepared = None
 
@@ -117,6 +163,7 @@ class HcuV41PcpEngram(native.Engram):
 
     def prepare_embeddings(self, hash_ids):
         self._hcu_prepared = None
+        _wait_prefetch(self)
         table, group = self.embed_tokens, self._group()
         if (hash_ids.ndim != 2 or hash_ids.dtype != torch.int32
                 or hash_ids.shape[1] != table.n_hash_cols):
@@ -129,9 +176,10 @@ class HcuV41PcpEngram(native.Engram):
         desc = get_forward_context().batch_descriptor if pages is not None else None
         if desc is None:
             counts = group.all_gather(torch.tensor([count], dtype=torch.int64, device=hash_ids.device), dim=0)
-            if counts.numel() != group.world_size or bool((counts < 0).any().item()):
+            vals = counts.tolist()
+            if len(vals) != group.world_size or any(v < 0 for v in vals):
                 raise RuntimeError('HCU PCP Engram count collective has incompatible membership')
-            slot = int(counts.max().item())
+            slot = max(vals)
         else:
             slot = desc.num_tokens
             if slot < count:
@@ -146,11 +194,59 @@ class HcuV41PcpEngram(native.Engram):
             gathered = group.all_gather(padded.contiguous(), dim=0)
             if gathered.shape != (slot * group.world_size, table.n_hash_cols):
                 raise RuntimeError('HCU PCP Engram hash collective returned an invalid row layout')
-            super().prepare_embeddings(gathered)
+            if gathered.is_cuda and self.embed_tokens.cpu_offload:
+                self._prefetch_lookup(gathered)
+            else:
+                super().prepare_embeddings(gathered)
         self._hcu_prepared = (count, slot)
+
+    def _prefetch_lookup(self, gathered):
+        events = _engram_prefetch_events()
+        try:
+            weakref.ref(self)
+        except TypeError:
+            native.Engram.prepare_embeddings(self, gathered)
+            return
+        rows = self.staged_rows[: gathered.shape[0]]
+        assert rows.shape[0] == gathered.shape[0], 'engram staging buffer too small'
+        # In PCP/DP1 Core may inline a large host lookup. Pin the mapped
+        # storage on that stream as well as on the background path.
+        _, inline_min = native._engram_lookup_thresholds(gathered.device)
+        if inline_min is not None and gathered.shape[0] >= inline_min:
+            stream = torch.cuda.current_stream(gathered.device)
+        else:
+            stream = _engram_prefetch_stream(gathered.device)
+        packed = self.embed_tokens._packed
+        # current_stream() may rewrap the same device stream on every call.
+        # Finalizers retain both objects until teardown, even across path switches.
+        guards = getattr(self, '_hcu_prefetch_guards', None)
+        if guards is None:
+            self._hcu_prefetch_guards = guards = set()
+        handle = getattr(stream, 'cuda_stream', id(stream))
+        guard_key = (gathered.device.type, gathered.device.index, handle, id(packed))
+        if guard_key not in guards:
+            guard = weakref.finalize(self, _drain_prefetch, stream, packed)
+            guard.atexit = False
+            guards.add(guard_key)
+        # Core owns the stream dependency, lookup policy and event recording.
+        # Keep its fields scoped to this call: _ready_rows must not wait twice.
+        with torch.cuda.device(gathered.device):
+            rows.record_stream(stream)
+            done = torch.cuda.Event()
+            self._prefetch_stream, self._prefetch_done = stream, done
+            try:
+                super().prepare_embeddings(gathered)
+            except BaseException:
+                events[self] = (stream, None)
+                _wait_prefetch(self)
+                raise
+            finally:
+                self._prefetch_stream = self._prefetch_done = None
+            events[self] = (stream, done)
 
     def embed(self, hash_ids):
         state, self._hcu_prepared = self._hcu_prepared, None
+        _wait_prefetch(self)
         if state is None:
             raise RuntimeError('HCU PCP Engram embed requires successful prepare for this step')
         count, slot = state

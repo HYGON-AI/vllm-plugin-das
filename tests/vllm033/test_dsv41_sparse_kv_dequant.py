@@ -334,7 +334,9 @@ def test_temporary_oom_falls_back_to_existing_gather(
                 raise torch.OutOfMemoryError("injected native workspace OOM")
 
             monkeypatch.setattr(sparse_kv_dequant, "_load_ops", lambda: (fail_sparse_op, None))
-        source = types.SimpleNamespace(used=prefill._BUDGET, buffers={})
+        # Exhaust the configured reuse pool before injecting a sparse OOM.
+        monkeypatch.setenv("HCU_DSV41_PREFILL_KV_BUDGET_MB", "1536")
+        source = types.SimpleNamespace(used=1536 * 1024**2, buffers={})
         state = types.SimpleNamespace(
             source=source, buffer=None, pending_swa=None,
             pending_compressed=(out, cache, seq_lens, block_table, 64, total_rows, "key"),

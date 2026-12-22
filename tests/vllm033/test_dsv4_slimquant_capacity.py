@@ -32,7 +32,7 @@ def test_auto_postload_without_speculation(tokens,graph_mode):
             CUDAGraphMode=S(NONE=0))
     exec(compile(ast.Module(body=[method],type_ignores=[]),str(path),"exec"),ns)
     packed=[]
-    obj=S(_failed=False,_weights=S(state="loaded",bundle=S(w1=object(),w2=object()),
+    obj=S(_failed=False,_pro_tp16=False,_weights=S(state="loaded",bundle=S(w1=object(),w2=object()),
           views=object(),pack=lambda op:packed.append(True)),_ops=object(),
           _backend="deepep_auto",moe=Moe(Parallel()),
           _config=S(scheduler_config=S(max_num_seqs=17),
