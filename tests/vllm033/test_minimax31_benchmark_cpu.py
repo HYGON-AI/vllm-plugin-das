@@ -190,6 +190,20 @@ def test_prefill_requires_actual_suffix_budget(prefill_runs, side, change):
         api["prefill"](*prefill_runs, 0.05)
 
 
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("status", [False, 1, "true", None])
+def test_prefill_requires_success_on_both_sides(prefill_runs, side, status):
+    path = prefill_runs[side] / "case/requests.json"
+    request, = api["read"](path)
+    if status is None:
+        del request["success"]
+    else:
+        request["success"] = status
+    path.write_text(json.dumps([request]))
+    with pytest.raises(ValueError, match="Unmatched request"):
+        api["prefill"](*prefill_runs, 0.05)
+
+
 def test_scheduler_records_timed_requests(prefill_runs, monkeypatch):
     """Round-trip the scheduler writer, including mixed new/cached suffix work."""
     from types import SimpleNamespace
@@ -225,26 +239,19 @@ def test_scheduler_records_timed_requests(prefill_runs, monkeypatch):
 
 
 def test_equal_score_can_hide_regressions(tmp_path):
-    ref = tmp_path / "reference.json"
-    base = dict(total=3, completed=3, passed=1, failed_ids=["HumanEval/1", "HumanEval/2"],
-                thinking_mode="disabled", reasoning_present=0, evalscope="test",
-                evaluator_sha="a", extractor_sha="b", parser_sha=None)
+    ref, run = quality_run(tmp_path, None, 1)
+    base = api["read"](run / "summary.json")
+    base["failed_ids"][0] = "HumanEval/0"
     ref.write_text(json.dumps(base))
-    actual = dict(base, failed_ids=["HumanEval/0", "HumanEval/2"])
-    (tmp_path / "summary.json").write_text(json.dumps(actual))
-    rows = []
-    for i in range(3):
-        task = f"HumanEval/{i}"
-        rows.append(json.dumps(dict(task_id=task, result=dict(task_id=task, passed=i == 1))))
-    samples = tmp_path / "samples.jsonl"
-    samples.write_text("\n".join(rows))
-    result = api["quality"](ref, tmp_path)
-    assert result["regressions"] == ["HumanEval/0"]
-    assert result["improved"] == ["HumanEval/1"]
-    assert result["still_failing"] == ["HumanEval/2"]
+    samples = run / "samples.jsonl"
+    rows = samples.read_text().splitlines()
+    result = api["quality"](ref, run)
+    assert result["regressions"] == ["HumanEval/1"]
+    assert result["improved"] == ["HumanEval/0"]
+    assert result["still_failing"] == [f"HumanEval/{i}" for i in range(2, 32)]
     samples.write_text("\n".join(rows + rows[:1]))
     with pytest.raises(ValueError, match="unique"):
-        api["quality"](ref, tmp_path)
+        api["quality"](ref, run)
 
 
 def generation_receipts(root, bs, tasks):
@@ -252,9 +259,6 @@ def generation_receipts(root, bs, tasks):
     (root / "matrix_second.json").write_text(json.dumps(matrix))
     rows = [dict(task_id=t, output_ids=[i], finish_reason="stop") for i, t in enumerate(tasks)]
     (root / "generated.json").write_text(json.dumps(rows))
-    rendered = [dict(task_id=t, finish_reason="stop", completion_tokens=1,
-                     message=dict(content=t)) for t in tasks]
-    (root / "rendered.json").write_text(json.dumps(dict(rows=rendered)))
     for wave, start in enumerate(range(0, len(tasks), bs)):
         for rank in range(8):
             partial = dict(completed=rows[start:start + bs][rank::8])
@@ -267,10 +271,13 @@ def quality_run(tmp_path, bs, passed):
     run = tmp_path / "score"
     run.mkdir(exist_ok=True)
     base = dict(total=total, completed=total, passed=total, failed_ids=[], thinking_mode=mode,
-                reasoning_present=total if mode == "enabled" else 0, evalscope="test",
-                evaluator_sha="a", extractor_sha="b", parser_sha=None)
+                reasoning_present=total if mode == "enabled" else 0, evalscope="1.9.1",
+                evaluator_sha="a", extractor_sha=api["EXTRACTOR_SHA"], parser_sha=None)
     ref.write_text(json.dumps(base))
     tasks = [f"HumanEval/{i}" for i in range(total)]
+    rendered = [dict(task_id=t, finish_reason="stop", completion_tokens=1,
+                     message=dict(content=t)) for t in tasks]
+    (tmp_path / "rendered.json").write_text(json.dumps(dict(rows=rendered)))
     if bs:
         generation_receipts(tmp_path, bs, tasks)
     summary = dict(base, passed=passed, failed_ids=tasks[passed:])
@@ -342,6 +349,53 @@ def test_quality_checks_generation_evidence(tmp_path, change):
         path = run / "samples.jsonl"
         path.write_text(path.read_text().replace('"completion": "HumanEval/0"', '"completion": "other"'))
     with pytest.raises(ValueError, match="HumanEval"):
+        api["quality"](ref, run, 80)
+
+
+@pytest.mark.parametrize("bs", [None, 128])
+@pytest.mark.parametrize("answer,completion", [
+    ("return 123", ""), ("return 123", "return 1"), ("return 123", None),
+    (None, ""), ("   ", "   "), ("```python\n```", ""),
+    ("prefix\n```python\nreturn 1\n```", "return 1"),
+    ("```python\nfirst\n```\n```python\nsecond\n```", "second\n"),
+])
+def test_quality_rejects_wrong_or_empty_passing_code(tmp_path, bs, answer, completion):
+    ref, run = quality_run(tmp_path, bs, 164 if bs else 32)
+    rendered = api["read"](tmp_path / "rendered.json")
+    rendered["rows"][0]["message"]["content"] = answer
+    (tmp_path / "rendered.json").write_text(json.dumps(rendered))
+    scores = run / "samples.jsonl"
+    rows = [json.loads(line) for line in scores.read_text().splitlines()]
+    rows[0]["completion"] = completion
+    scores.write_text("\n".join(json.dumps(row) for row in rows))
+    with pytest.raises(ValueError, match="HumanEval completion"):
+        api["quality"](ref, run, bs)
+
+
+@pytest.mark.parametrize("change", [{"extractor_sha": "0" * 64}, {"evalscope": "unknown"}])
+def test_quality_rejects_unsupported_extractor_even_if_paired(tmp_path, change):
+    ref, run = quality_run(tmp_path, None, 32)
+    for path in (ref, run / "summary.json"):
+        path.write_text(json.dumps(dict(api["read"](path), **change)))
+    with pytest.raises(ValueError, match="extractor"):
+        api["quality"](ref, run)
+
+
+def test_quality_matches_first_code_block_and_keeps_empty_failures(tmp_path):
+    ref, run = quality_run(tmp_path, 80, 163)
+    rendered = api["read"](tmp_path / "rendered.json")
+    rendered["rows"][0]["message"]["content"] = "Answer:\n```python\n    return 1\n```\n```\nother\n```"
+    rendered["rows"][-1]["message"]["content"] = None
+    (tmp_path / "rendered.json").write_text(json.dumps(rendered))
+    scores = run / "samples.jsonl"
+    rows = [json.loads(line) for line in scores.read_text().splitlines()]
+    rows[0]["completion"] = "    return 1\n"
+    rows[-1]["completion"] = ""
+    scores.write_text("\n".join(json.dumps(row) for row in rows))
+    assert api["quality"](ref, run, 80)["passed"] == 163
+    rows[-1]["completion"] = "other"
+    scores.write_text("\n".join(json.dumps(row) for row in rows))
+    with pytest.raises(ValueError, match="HumanEval completion"):
         api["quality"](ref, run, 80)
 
 

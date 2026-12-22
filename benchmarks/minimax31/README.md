@@ -161,7 +161,8 @@ Keep `audit.jsonl` alongside each `measurement/` directory, including the
 reference. The audit scheduler records the active token budget and request
 spans on every nonempty step. The comparator joins these records to
 `measurement.json` by the unique cache salt and checks the warmup ID and
-steps against `scheduler_budget.json`. Every timed request must cover the
+steps against `scheduler_budget.json`. Both the reference and candidate must report JSON
+`success: true` for each matching request. Every timed request must cover the
 16,384-token suffix starting at 131,072 without gaps or overlaps. Each
 suffix step must have a 49,152-token budget and stay within it, even when
 the scheduler splits a request across steps.
@@ -276,6 +277,13 @@ Prefill uses greedy non-thinking chat completions with seed 42, two
 concurrent requests and a 4,096-token limit. Require 32 of 32. Decode
 uses the thinking prompt fixture, real generated completions and a
 16,384-token limit. Require at least 156 of 164 for each batch size.
+
+For both suites, preserve `rendered.json` beside `score/`. The comparator
+checks the EvalScope 1.9.1 extractor digest and reproduces its extraction
+from each final answer. The scored completion must match the first complete
+fenced code block or, if none is found, the entire answer. Whitespace and
+trailing newlines must match exactly. Empty or whitespace-only completions
+can only be recorded as failures. The comparator never executes completions.
 
 For Decode, pass the expected reference batch with `--batch-size` when
 using an exported score without a `batch_size` field. An archived

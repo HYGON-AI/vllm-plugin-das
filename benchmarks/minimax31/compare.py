@@ -135,7 +135,8 @@ def prefill(ref, run, tolerance):
             raise ValueError(f"Incomplete batch for {case}")
         for key, request in after.items():
             fields = ("prompt_tokens", "cached_tokens", "completion_tokens")
-            if not request["success"] or any(request[k] != before[key][k] for k in fields):
+            if (before[key].get("success") is not True or request.get("success") is not True
+                    or any(request[k] != before[key][k] for k in fields)):
                 raise ValueError(f"Unmatched request {case}/{key}")
         validate_budget(ref / case, old_audit, before)
         validate_budget(run / case, new_audit, after)
@@ -280,7 +281,33 @@ def generation_batch(path, total):
     return case["case"]
 
 
-def quality_batch(ref, base, summary, run, samples, batch_size):
+# Source digest of EvalScope 1.9.1 HumanevalAdapter._postprocess in the CPU judge.
+EXTRACTOR_SHA = "0f8804e68e20aa550f90ea2ce15e29cb73806a89dd099d66fb24c90f827b1e1c"
+
+
+def validate_completions(run, summary, samples):
+    """Reproduce the pinned text extraction without executing any model output."""
+    if summary["evalscope"] != "1.9.1" or summary["extractor_sha"] != EXTRACTOR_SHA:
+        raise ValueError("Unsupported HumanEval code extractor")
+    rendered = indexed(read(run.parent / "rendered.json")["rows"], "task_id")
+    if rendered.keys() != samples.keys():
+        raise ValueError("Incomplete HumanEval rendered answers")
+    for task, sample in samples.items():
+        if summary["thinking_mode"] == "enabled" and sample["finish_reason"] != rendered[task]["finish_reason"]:
+            raise ValueError(f"HumanEval score does not match generation for {task}")
+        content = rendered[task]["message"]["content"]
+        if content is None:
+            content = ""  # The judge receives no final answer for some truncated generations.
+        if not isinstance(content, str):
+            raise ValueError(f"Invalid HumanEval completion for {task}")
+        block = re.search(r"```\w*\n(.*?)```", content, re.DOTALL)
+        expected = block.group(1) if block else content
+        if sample.get("completion") != expected or (sample["result"]["passed"] and not expected.strip()):
+            raise ValueError(f"Invalid HumanEval completion for {task}")
+    return rendered
+
+
+def quality_batch(ref, base, summary, run, rendered, batch_size):
     """Pair the requested Decode batch with the actual per-rank generation waves."""
     keys = ("batch_size", "bs", "concurrency")
     labels = [row[key] for row in (base, summary) for key in keys if key in row]
@@ -290,7 +317,7 @@ def quality_batch(ref, base, summary, run, samples, batch_size):
     # independent expected batch, never inferred from the candidate.
     archived = ref.parent.parent / "matrix_second.json"
     if ref.parent.name == "score" and ref.name == "summary.json" and archived.is_file():
-        original = generation_batch(archived, len(samples))
+        original = generation_batch(archived, len(rendered))
         labels.append(original)
         if batch_size is None:
             batch_size = original
@@ -302,20 +329,18 @@ def quality_batch(ref, base, summary, run, samples, batch_size):
         raise ValueError("Missing or inconsistent HumanEval reference batch size (use --batch-size)")
 
     root = run.parent
-    if generation_batch(root / "matrix_second.json", len(samples)) != batch_size:
+    if generation_batch(root / "matrix_second.json", len(rendered)) != batch_size:
         raise ValueError("HumanEval generation batch size differs from reference")
     generated = indexed(read(root / "generated.json"), "task_id")
-    rendered = indexed(read(root / "rendered.json")["rows"], "task_id")
-    if generated.keys() != samples.keys() or rendered.keys() != samples.keys():
+    if generated.keys() != rendered.keys():
         raise ValueError("Incomplete HumanEval generation records")
-    for task, sample in samples.items():
-        output, answer = generated[task], rendered[task]
-        if (not output["finish_reason"] == answer["finish_reason"] == sample["finish_reason"]
-                or not 0 < len(output["output_ids"]) == answer["completion_tokens"] <= 16384
-                or sample["completion"] not in (answer["message"]["content"] or "")):
+    for task, answer in rendered.items():
+        output = generated[task]
+        if (output["finish_reason"] != answer["finish_reason"]
+                or not 0 < len(output["output_ids"]) == answer["completion_tokens"] <= 16384):
             raise ValueError(f"HumanEval score does not match generation for {task}")
 
-    ids = [f"HumanEval/{i}" for i in range(len(samples))]
+    ids = [f"HumanEval/{i}" for i in range(len(rendered))]
     files = set(root.glob("rank*.wave*.partial.json"))
     waves = []
     for wave, offset in enumerate(range(0, len(ids), batch_size)):
@@ -358,9 +383,10 @@ def quality(ref, run, batch_size=None):
     def ordered(task_ids):
         return sorted(task_ids, key=lambda key: int(key.split("/")[-1]))
 
+    rendered = validate_completions(run, summary, samples)
     batch = {}
     if summary["thinking_mode"] == "enabled":
-        size, waves = quality_batch(ref, base, summary, run, samples, batch_size)
+        size, waves = quality_batch(ref, base, summary, run, rendered, batch_size)
         batch = dict(batch_size=size, waves=waves)
     elif batch_size is not None:
         raise ValueError("--batch-size is only for Decode HumanEval")
