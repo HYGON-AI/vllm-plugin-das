@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import functools
-import importlib
 import inspect
 from types import ModuleType
 
@@ -14,6 +13,7 @@ import torch
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_hcu.platforms.envs import custom_ops_enabled
 
+from ..._diagnostics import import_target
 from ._common import PatchCompatibilityError, require_class
 
 TARGET_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
@@ -248,7 +248,7 @@ def _run_ple_ngram_custom_op(
 
 def _load_ple_module(module: ModuleType | None) -> ModuleType:
     if module is None:
-        module = importlib.import_module(TARGET_MODULE)
+        module = import_target(TARGET_MODULE)
     if module.__name__ not in (TARGET_MODULE, REPLACEMENT_MODULE):
         raise PatchCompatibilityError(
             f"expected module {TARGET_MODULE} or {REPLACEMENT_MODULE}, "
