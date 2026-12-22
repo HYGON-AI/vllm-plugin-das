@@ -146,7 +146,11 @@ def test_factory_reuses_session_and_releases_op_before_communicator(monkeypatch,
 
 @pytest.fixture
 def session():
+    def check_combine_output(*args, out):
+        assert out.is_contiguous()
+
     op = Mock(max_tokens=72, world_size=16)
+    op.low_latency_combine.side_effect = check_combine_output
     op.low_latency_dispatch.return_value = (
         (sentinel.data, sentinel.scales), sentinel.counts, sentinel.handle)
     return NS(op=op, pending=None)
@@ -175,7 +179,7 @@ def test_dispatch_and_weighted_combine(session, spec, rows, dtype):
     assert idx.dtype == torch.int64
     assert torch.equal(a, x) and torch.equal(idx, ids) and torch.equal(wt, weights)
 
-    output = torch.empty_like(x)
+    output = x.new_empty(x.shape)
     layer.finalize(output, sentinel.down, None, None, False, ll.TopKWeightAndReduceDelegate())
     session.op.low_latency_combine.assert_called_once_with(
         sentinel.down, idx, wt, sentinel.handle, out=output)
