@@ -132,6 +132,21 @@ def test_d_instance_keeps_native_bindings(monkeypatch):
     assert '_forward_ihc' not in model.layer.__dict__
 
 
+@pytest.mark.parametrize('mode', ['text_only', 'image', 'video', 'no_limits', 'pd'])
+def test_standard_vl_only_binds_for_local_text_prefill(monkeypatch, mode):
+    monkeypatch.setenv('HCU_VLLM_HY4_IHC_VENDOR', '1')
+    monkeypatch.setattr(policy, 'enabled', lambda cfg: True)
+    model, cfg = tiny_backbone()
+    cfg.model_config.is_multimodal_model = True
+    cfg.model_config.hf_config.hy4_standard_vl = True
+    cfg.model_config.multimodal_config = (
+        None if mode == 'no_limits' else NS(get_limit_per_prompt=lambda kind: int(kind == mode))
+    )
+    cfg.kv_transfer_config = object() if mode == 'pd' else None
+    policy.attach_vendor(model, cfg)
+    assert getattr(model.layer, '_hcu_vendor_ihc', False) is (mode == 'text_only')
+
+
 def test_foreign_binding_is_rejected_before_any_owner_changes(monkeypatch):
     monkeypatch.setenv('HCU_VLLM_HY4_IHC_VENDOR','1')
     monkeypatch.setattr(policy,'enabled',lambda cfg:True)

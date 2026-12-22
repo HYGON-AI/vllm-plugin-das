@@ -49,11 +49,17 @@ tuned_chain = bind_constructor(kernels.triton_ihc_post_pre_rms_norm, _LAUNCH)
 
 def _vendor_topology(cfg):
     model, parallel = cfg.model_config, cfg.parallel_config
-    return (getattr(model.hf_config, 'model_type', None) == 'hy_v4'
-            and not model.is_multimodal_model and model.enforce_eager
-            and (parallel.tensor_parallel_size, parallel.pipeline_parallel_size,
-                 parallel.prefill_context_parallel_size, parallel.decode_context_parallel_size,
-                 parallel.data_parallel_size) == (1, 1, 16, 1, 1))
+    hf = model.hf_config
+    if (getattr(hf, 'model_type', None) != 'hy_v4' or not model.enforce_eager
+            or (parallel.tensor_parallel_size, parallel.pipeline_parallel_size,
+                parallel.prefill_context_parallel_size, parallel.decode_context_parallel_size,
+                parallel.data_parallel_size) != (1, 1, 16, 1, 1)):
+        return False
+    if getattr(hf, 'hy4_standard_vl', False) is True:
+        mm = model.multimodal_config
+        return (cfg.kv_transfer_config is None and mm is not None
+                and all(mm.get_limit_per_prompt(kind) == 0 for kind in ('image', 'video')))
+    return not model.is_multimodal_model
 
 
 def _use_vendor(x):

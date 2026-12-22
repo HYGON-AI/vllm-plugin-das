@@ -28,8 +28,9 @@ def configuration(inner=False):
 
 
 @pytest.mark.parametrize('mode', ['enabled_outer', 'enabled_inner', 'enabled_bf16',
+    'enabled_standalone', 'standalone_decode',
     'off', 'master_off', 'kill', 'image', 'video', 'no_mm_limits', 'foreign_model',
-    'consumer', 'foreign_owner', 'foreign_connector', 'no_transfer', 'other_spec',
+    'consumer', 'foreign_owner', 'foreign_connector', 'other_spec',
     'hisparse', 'lora', 'pcp8', 'dcp', 'tp', 'dp', 'no_ep', 'eplb', 'dbo',
     'ubatching', 'async', 'graph', 'other_kv', 'old_runner'])
 def test_standard_snapshot_indexer_constructor_selection(monkeypatch, mode):
@@ -54,7 +55,7 @@ def test_standard_snapshot_indexer_constructor_selection(monkeypatch, mode):
         'consumer': (cfg.kv_transfer_config, 'kv_role', 'kv_consumer'),
         'foreign_owner': (cfg.kv_transfer_config, 'kv_connector_module_path', 'other'),
         'foreign_connector': (cfg.kv_transfer_config, 'kv_connector', 'other'),
-        'no_transfer': (cfg, 'kv_transfer_config', None),
+        'standalone_decode': (cfg.parallel_config, 'prefill_context_parallel_size', 1),
         'other_spec': (cfg.speculative_config, 'method', 'mtp'),
         'hisparse': (cfg.attention_config, 'hisparse_config', object()),
         'lora': (cfg, 'lora_config', object()),
@@ -74,6 +75,8 @@ def test_standard_snapshot_indexer_constructor_selection(monkeypatch, mode):
     if mode in changes:
         owner, name, value = changes[mode]
         setattr(owner, name, value)
+    if mode in ('enabled_standalone', 'standalone_decode'):
+        cfg.kv_transfer_config = None
     if mode in ('image', 'video'):
         cfg.model_config.multimodal_config.get_limit_per_prompt = lambda kind: int(kind == mode)
     monkeypatch.setattr(config, 'get_current_vllm_config', lambda: cfg)

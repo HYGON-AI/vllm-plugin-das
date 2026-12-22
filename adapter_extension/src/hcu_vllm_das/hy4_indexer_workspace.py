@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Share a native Indexer K prefix between one request's PCP query segments."""
 from dataclasses import replace
+from itertools import accumulate, pairwise
 
 
 def make_indexer(*args, **kwargs):
@@ -43,6 +44,43 @@ def _request_slice(chunk, base):
     lo = offset // base.stride(0)
     hi = lo + table.shape[0]
     return (lo, hi) if hi <= base.shape[0] else None
+
+
+def _prefill_logits_fit(plans, prefill, num_rows, core_budget, tile_budget):
+    shapes = []
+    for chunks, plan, merge in plans:
+        if merge:
+            shapes.append((chunks[0].token_start, chunks[-1].token_end, plan[3],
+                           max(chunk.max_seqlen_k for chunk in chunks)))
+        else:
+            for chunk in chunks:
+                columns = chunk.total_seq_lens if plan is None else plan[3]
+                shapes.append((chunk.token_start, chunk.token_end, columns, chunk.max_seqlen_k))
+    if len(shapes) <= 1:
+        return True
+
+    # Core's rank windows are contiguous. A skipped chunk on a rank leaves
+    # that rank's previous logits alive until its next score allocation.
+    row_ranges = pairwise(accumulate(prefill.row_shard_sizes or [num_rows], initial=0))
+    for start, end in row_ranges:
+        live = 0
+        for lo, hi, columns, compact_width in shapes:
+            rows = min(hi, end) - max(lo, start)
+            if rows <= 0:
+                continue
+            full = rows * columns * 4
+            compact = rows * compact_width * 4
+            if full <= tile_budget:
+                # The Adapter can return the whole matrix to native Top-K.
+                # Also cover Core's compact result when the Adapter is absent.
+                retained = peak = max(full, compact)
+            else:
+                retained = compact
+                peak = compact + tile_budget
+            if live + peak > core_budget + tile_budget:
+                return False
+            live = retained
+    return True
 
 
 def coalesce_indexer_prefill(builder, common, metadata):
@@ -117,7 +155,10 @@ def coalesce_indexer_prefill(builder, common, metadata):
     for (lo, hi), chunks in chains:
         if chunks[-1].token_end != int(q[hi]):
             return metadata
-    budget = min(128, envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB) * 1024 * 1024
+    # Core 0.33 retains the previous chunk's logits while scoring the next one.
+    # Keep the original merge limit even when Core's chunking budget is larger.
+    core_budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024**2
+    budget = min(128 * 1024**2, core_budget)
     grouped = []
     cursor = 0
     while cursor < len(chains):
@@ -159,6 +200,10 @@ def coalesce_indexer_prefill(builder, common, metadata):
         virtual_offsets = np.repeat(offsets, np.diff(bounds))
         q_offsets = np.repeat(virtual_offsets, np.diff(q[lo:hi+1]))
         plans.append((chunks, (lo, representatives, sizes, total, q_offsets), merge))
+
+    if not _prefill_logits_fit(plans, metadata.prefill, common.num_actual_tokens,
+                               core_budget, budget):
+        return metadata
 
     result = []
     changed = False
