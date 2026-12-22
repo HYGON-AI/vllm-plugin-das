@@ -232,6 +232,13 @@ rebalancing. All ranks must agree on the resulting global layout, which
 must remain frozen throughout the second pass. Only the second pass
 contributes performance metrics. Report-only mode also validates both passes.
 
+The comparator reconstructs the expected rebalance steps from the window,
+interval and longest rank schedule. Every rank must report the same sequence
+of steps, placement hashes, generations and movement counts. A changed map
+advances the generation by one. A no-op keeps its generation. The last map
+and generation must match the frozen pass. The summary reports the maximum
+rebalance time across ranks for each step.
+
 The offline driver, frozen request data and CPU judge are external fixtures.
 Use their pinned versions. The suite runs in the isolated acceptance workspace.
 On its host, set `CONTAINER` to the service container. Run the prefill commands
@@ -290,7 +297,9 @@ LightOp Smooth first and uses transposed hipBLASLt if Smooth declines.
 Other row counts use native zero-workspace hipBLASLt plans for these
 shapes. If automatic selection finds no plan or no qualified zero-workspace
 tile, it warns and uses the MiniMax Triton INT8 kernel with the same scale
-order as native BLAS. A failed launch or invalid explicit plan still raises.
+order as native BLAS. This kernel takes M as a runtime argument to reuse
+the compiled variant across row counts for a given K and N. A failed launch
+or invalid explicit plan still raises.
 Warm each shape and stream before graph capture. The IPC weight layout,
 W4 routed experts and draft recipe are unchanged.
 
@@ -361,9 +370,24 @@ activation fusion. The current launcher keeps the GEMM selection independent. A 
 O or Gate/Up takes priority for that shape. Binding Gate/Up bypasses
 the shared activation shortcut so that the selected plan runs. An empty
 plan map retains automatic dispatch. The legacy `M31_CROSS_VERIFY_LT`
-O projection entry applies only to unbound M128 layers. Pass `proj=layer.o_proj`
-to the legacy `verify_output.warmup` helper to skip an already bound layer.
-Other row counts ignore the map during warmup and execution.
+O projection entry applies only to unbound M128 layers. Other row counts
+ignore the map during warmup and execution.
+
+For explicit warmup, keep one projector per replay. Its solution map and
+library directory are captured together at bind time. Pass the layer so
+warmup can skip plans already prepared by `bind_verify_plans`.
+
+```python
+from hcu_vllm_das.parallel.minimax31_decode_ops.verify_output import bind_projector
+
+project = bind_projector()
+project.warmup(rows, device, proj=layer.o_proj)
+out = project(layer.o_proj, q, scales)
+```
+
+The standalone `verify_output.warmup(rows, device, proj=layer.o_proj)`
+also returns a callable projector. Use that returned object for execution.
+Calling `bind_projector()` again starts a new snapshot.
 
 ```bash
 # In a new fixture with the driver call above and a fresh output tree.

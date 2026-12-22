@@ -256,3 +256,22 @@ def test_missing_plan_preserves_native_rounding(device, width, rows, monkeypatch
     q[-1].zero_()
     graph.replay()
     torch.testing.assert_close(replayed, native_reference(q, w, qs, ws), atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_fallback_reuses_one_variant_across_rows(device):
+    from hcu_vllm_das.parallel.minimax31_w8a8_direct import _gemm_direct, scaled_mm_row_major
+
+    k = 3072
+    q = torch.ones((257, k), dtype=torch.int8, device=device)
+    w = torch.ones((6144, k), dtype=torch.int8, device=device).t()
+    qs = torch.ones((257, 1), device=device)
+    ws = torch.ones((6144, 1), device=device)
+    cache = _gemm_direct.device_caches[torch.cuda.current_device()][0]
+    before = len(cache)
+    for m in (1, 7, 16, 63, 64, 65, 80, 128, 143, 257):
+        out = scaled_mm_row_major(q[:m], w, qs[:m], ws)
+        assert out.shape == (m, 6144)
+        assert (out == k).all().item()
+    print(f"MiniMax W8A8 variants for K={k}, 10 row counts: {len(cache) - before} new")
+    assert len(cache) - before <= 1

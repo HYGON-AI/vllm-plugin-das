@@ -34,19 +34,24 @@ def decode_run(tmp_path):
     last = first.parent / "repeat2"
     first.mkdir(parents=True)
     last.mkdir()
-    row = dict(base, repeat=2, completed=8, eplb_mode="frozen", eplb_changed_layouts=0,
+    row = dict(base, repeat=2, completed=8, eplb_mode="frozen", eplb_changed_layouts=0, eplb_start_generation=1,
                eplb_rebalance_ms_by_step=[], output_tps=50)
     for i in range(8):
-        layout = dict(mode="frozen", start_map_sha256="a" * 64, end_map_sha256="a" * 64, rebalances=[])
-        rank = dict(rank=i, concurrency=8, requests_per_rank=1, repeat=2, output_len=8,
+        layout = dict(mode="frozen", window=1, interval=1, start_generation=1, end_generation=1,
+                      start_map_sha256="a" * 64, end_map_sha256="a" * 64, rebalances=[])
+        rank = dict(rank=i, graph_steps=2, concurrency=8, requests_per_rank=1, repeat=2, output_len=8,
                     strict_target_and_draft_ipc=True, input_len=64,
                     accepted_per_step=[4, 4], decode_eplb=layout)
         (last / f"rank{i}.json").write_text(json.dumps(rank))
         rank["repeat"] = 1
-        layout["mode"] = "dynamic"
-        layout["rebalances"] = [{"step": 1}]
+        layout.update(mode="dynamic", start_generation=0, start_map_sha256="c" * 64)
+        event = dict(step=1, generation=1, map_sha256="a" * 64, experts_moved_across_ranks=2,
+                     window_rows=1024, migration_ms=0.25, rebalance_ms=1.0)
+        # The second rebalance keeps the learned placement.
+        layout["rebalances"] = [event, dict(event, step=2, experts_moved_across_ranks=0)]
         (first / f"rank{i}.json").write_text(json.dumps(rank))
-    initial = dict(row, repeat=1, eplb_mode="dynamic", eplb_rebalance_ms_by_step=[1])
+    initial = dict(row, repeat=1, eplb_mode="dynamic", eplb_start_generation=0,
+                   eplb_changed_layouts=1, eplb_rebalance_ms_by_step=[1, 1])
     (first / "summary.json").write_text(json.dumps(initial))
     summary = last / "summary.json"
     summary.write_text(json.dumps(row))
@@ -75,7 +80,12 @@ def test_decode_rejects_rank_local_placement(tmp_path, decode_run):
     for repeat in ("repeat1", "repeat2"):
         path = summary.parents[1] / repeat / "rank7.json"
         record = api["read"](path)
-        record["decode_eplb"].update(start_map_sha256="b" * 64, end_map_sha256="b" * 64)
+        placement = record["decode_eplb"]
+        placement["end_map_sha256"] = "b" * 64
+        if repeat == "repeat2":
+            placement["start_map_sha256"] = "b" * 64
+        for event in placement["rebalances"]:
+            event["map_sha256"] = "b" * 64
         path.write_text(json.dumps(record))
     with pytest.raises(ValueError, match="across ranks"):
         api["decode"](ref, tmp_path, 0.05)
@@ -197,4 +207,49 @@ def test_decode_requires_learning_summary(tmp_path, decode_run, update):
     path = summary.parents[1] / "repeat1/summary.json"
     path.write_text(json.dumps(dict(api["read"](path), **update)))
     with pytest.raises(ValueError, match="dynamic"):
+        api["decode"](ref, tmp_path, 0.05)
+
+
+@pytest.mark.parametrize("update", [
+    None, {}, {"step": 0}, {"step": -1}, {"step": True}, {"step": 2.0}, {"step": 1},
+    {"step": 3}, {"generation": 2}, {"map_sha256": ""}, {"map_sha256": "b" * 64},
+    {"window_rows": 0}, {"experts_moved_across_ranks": 7}, {"rebalance_ms": float("nan")},
+    {"migration_ms": -1}, {"rebalance_ms": 5},
+])
+def test_decode_rejects_invalid_rebalance(tmp_path, decode_run, update):
+    ref, summary = decode_run
+    path = summary.parents[1] / "repeat1/rank5.json"
+    rank = api["read"](path)
+    events = rank["decode_eplb"]["rebalances"]
+    events[-1] = dict(events[-1], **update) if update else update
+    path.write_text(json.dumps(rank))
+    with pytest.raises(ValueError, match="placement|rebalance"):
+        api["decode"](ref, tmp_path, 0.05)
+
+
+def test_decode_rejects_intermediate_map_disagreement(tmp_path, decode_run):
+    ref, summary = decode_run
+    first = summary.parents[1] / "repeat1"
+    for rank in range(8):
+        path = first / f"rank{rank}.json"
+        record = api["read"](path)
+        layout = record["decode_eplb"]
+        layout["rebalances"][0]["map_sha256"] = ("b" if rank else "d") * 64
+        layout["rebalances"][1]["generation"] = layout["end_generation"] = 2
+        path.write_text(json.dumps(record))
+    initial = first / "summary.json"
+    initial.write_text(json.dumps(dict(api["read"](initial), eplb_changed_layouts=2)))
+    with pytest.raises(ValueError, match="across ranks"):
+        api["decode"](ref, tmp_path, 0.05)
+
+
+def test_decode_rejects_discontinuous_generation(tmp_path, decode_run):
+    ref, summary = decode_run
+    for rank in range(8):
+        path = summary.parent / f"rank{rank}.json"
+        record = api["read"](path)
+        record["decode_eplb"].update(start_generation=0, end_generation=0)
+        path.write_text(json.dumps(record))
+    summary.write_text(json.dumps(dict(api["read"](summary), eplb_start_generation=0)))
+    with pytest.raises(ValueError, match="between passes"):
         api["decode"](ref, tmp_path, 0.05)

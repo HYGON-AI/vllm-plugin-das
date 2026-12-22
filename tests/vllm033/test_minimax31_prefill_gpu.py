@@ -235,3 +235,36 @@ def test_pack_profile_budget_and_same_stream_consumption(monkeypatch):
     with pytest.raises(RuntimeError,match='profiled'):opt.pack_rows((biga,bigb))
     with torch.cuda.stream(torch.cuda.Stream()):
         with pytest.raises(RuntimeError,match='profiled'):opt.pack_rows((a,b))
+
+
+@pytest.mark.gfx938
+@pytest.mark.parametrize("rows", [2048, 2049])
+def test_paged_prefill_matches_disabled_path(monkeypatch, rows):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.parallel import minimax31_msa as msa
+
+    ops = pytest.importorskip("flash_mla.cuda")
+    if (not getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").startswith("gfx938")
+            or not hasattr(ops, "msa128_paged_prefill")):
+        pytest.skip("requires gfx938 FlashMLA paged prefill")
+    paged = Mock(wraps=ops.msa128_paged_prefill)
+    adapter = msa.TeacherMSAPrefill(ops, paged_prefill=paged)
+    rng = torch.Generator(device="cuda").manual_seed(682)
+    q = torch.randn(rows, 64, 128, dtype=torch.bfloat16, device="cuda", generator=rng)
+    kv = torch.randn(32 * 128, 4, 256, device="cuda", generator=rng).to(torch.float8_e4m3fn)
+    k, v = kv.chunk(2, dim=-1)
+    cache = SimpleNamespace(layout=msa.LAYOUT, key=k, value=v)
+    selected = torch.arange(16, device="cuda", dtype=torch.int32).repeat(rows, 4, 1)
+    table = torch.randperm(32, device="cuda", generator=rng).int().view(1, -1)
+    meta = msa.prepare_pcp_forward(table, [0] * rows, list(range(rows)), [rows])
+    scale = torch.ones((), device="cuda")
+    scales = dict(q_scale=scale, k_scale=scale, v_scale=scale, p_scale=scale)
+    monkeypatch.setattr(msa, "_prefill_enabled", lambda: False)
+    expected = adapter.attend(q, cache, selected, meta, **scales)
+    paged.assert_not_called()
+    monkeypatch.setattr(msa, "_prefill_enabled", lambda: True)
+    actual = adapter.attend(q, cache, selected, meta, **scales)
+    paged.assert_called_once()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

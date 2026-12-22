@@ -72,20 +72,93 @@ def prefill(ref, run, tolerance):
     return result
 
 
+def valid_hash(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def nonnegative(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def validate_eplb(records, row, repeat):
+    """Replay the shared placement history, allowing rank-local timing differences."""
+    case = f'{row["concurrency"]}, repeat {repeat}'
+    steps = max(len(rec["accepted_per_step"]) for rec in records)
+    timings = row.get("eplb_rebalance_ms_by_step")
+    initial = row.get("eplb_start_generation")
+    changes = row.get("eplb_changed_layouts")
+    if (not isinstance(timings, list) or bool(timings) != (repeat == 1)
+            or not all(nonnegative(t) for t in timings)
+            or type(initial) is not int or initial < 0
+            or type(changes) is not int or not 0 <= changes <= len(timings)):
+        raise ValueError(f"Placement summary inconsistent at {case}")
+
+    histories = set()
+    maxima = [0.0] * len(timings)
+    for rank, rec in enumerate(records):
+        placement = rec.get("decode_eplb")
+        error = f"Invalid placement at {case}, rank {rank}"
+        if not isinstance(placement, dict):
+            raise ValueError(error)
+        start = placement.get("start_map_sha256")
+        end = placement.get("end_map_sha256")
+        window, interval = placement.get("window"), placement.get("interval")
+        events = placement.get("rebalances")
+        if (placement.get("mode") != row["eplb_mode"] or not valid_hash(start) or not valid_hash(end)
+                or type(rec.get("graph_steps")) is not int or rec["graph_steps"] != steps
+                or type(window) is not int or type(interval) is not int or not 1 <= window <= interval
+                or type(placement.get("start_generation")) is not int or placement["start_generation"] != initial
+                or type(placement.get("end_generation")) is not int or placement["end_generation"] != initial + changes
+                or not isinstance(events, list) or len(events) != len(timings)):
+            raise ValueError(error)
+
+        # The controller first rebalances after one window, then every interval.
+        expected = range(window, steps + 1, interval) if repeat == 1 else ()
+        if len(events) != len(expected):
+            raise ValueError(error)
+        current, generation = start, initial
+        history = []
+        for index, (event, step) in enumerate(zip(events, expected)):
+            if not isinstance(event, dict):
+                raise ValueError(error)
+            digest = event.get("map_sha256")
+            elapsed = event.get("rebalance_ms")
+            moved = event.get("experts_moved_across_ranks")
+            if (type(event.get("step")) is not int or event["step"] != step or not valid_hash(digest)
+                    or type(event.get("generation")) is not int
+                    or type(moved) is not int or moved < 0 or (digest == current and moved != 0)
+                    or type(event.get("window_rows")) is not int or event["window_rows"] <= 0
+                    or not nonnegative(elapsed) or not nonnegative(event.get("migration_ms"))
+                    or event["migration_ms"] > elapsed):
+                raise ValueError(error)
+            # A rebalance may leave the placement unchanged.
+            generation += int(digest != current)
+            if event["generation"] != generation:
+                raise ValueError(error)
+            current = digest
+            maxima[index] = max(maxima[index], elapsed)
+            history.append((step, digest, generation, moved, event["window_rows"]))
+        if current != end or generation != placement["end_generation"]:
+            raise ValueError(error)
+        histories.add((window, interval, start, end, tuple(history)))
+    if len(histories) != 1:
+        raise ValueError(f"Inconsistent expert placement history across ranks at {case}")
+    if maxima != timings:
+        raise ValueError(f"Inconsistent rebalance timings at {case}")
+    window, interval, start, end, _ = histories.pop()
+    return (window, interval, initial, start), (window, interval, initial + changes, end)
+
+
 def decode_pass(directory, base, repeat):
     bs = base["concurrency"]
     mode = "dynamic" if repeat == 1 else "frozen"
     row = read(directory / "summary.json")
     expected = dict(concurrency=bs, repeat=repeat, output_len=base["output_len"])
-    if (any(row.get(k) != v for k, v in expected.items()) or row.get("completed") != bs
+    if (any(type(row.get(k)) is not int or row[k] != v for k, v in expected.items())
+            or type(row.get("completed")) is not int or row["completed"] != bs
             or row.get("eplb_mode") != mode or row.get("input_len", base["input_len"]) != base["input_len"]):
         raise ValueError(f"Expected a complete {mode} pass at {bs}, repeat {repeat}")
-    timings = row["eplb_rebalance_ms_by_step"]
-    if (not isinstance(timings, list) or bool(timings) != (repeat == 1)
-            or (repeat == 2 and row["eplb_changed_layouts"] != 0)):
-        raise ValueError(f"Placement changed unexpectedly at {bs}, repeat {repeat}")
-
-    hashes, layouts = [], set()
+    hashes, records = [], []
     for rank in range(8):
         rec = read(directory / f"rank{rank}.json")
         workload = dict(expected, rank=rank, requests_per_rank=bs // 8, input_len=base["input_len"])
@@ -97,19 +170,10 @@ def decode_pass(directory, base, repeat):
                 or sum(schedule) != base["output_len"]):
             raise ValueError(f"Invalid workload at {bs}, repeat {repeat}, rank {rank}")
         hashes.append(hashlib.sha256(json.dumps(schedule).encode()).hexdigest())
-        placement = rec["decode_eplb"]
-        start, end = placement["start_map_sha256"], placement["end_map_sha256"]
-        if (placement.get("mode") != mode or not isinstance(placement.get("rebalances"), list)
-                or len(placement["rebalances"]) != len(timings)
-                or (repeat == 2 and start != end)
-                or not all(isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h) for h in (start, end))):
-            raise ValueError(f"Invalid placement at {bs}, repeat {repeat}, rank {rank}")
-        layouts.add((start, end))
-    if len(layouts) != 1:
-        raise ValueError(f"Inconsistent expert layout across ranks at {bs}, repeat {repeat}")
+        records.append(rec)
     if hashes != base.get("schedule_sha256"):
         raise ValueError(f"Acceptance schedule changed at {bs}, repeat {repeat}")
-    return row, layouts.pop()
+    return row, validate_eplb(records, row, repeat)
 
 
 def decode(ref, run, tolerance):

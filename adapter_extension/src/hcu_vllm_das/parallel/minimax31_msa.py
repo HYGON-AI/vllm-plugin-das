@@ -180,7 +180,7 @@ class TeacherMSAPrefill:
             raise ValueError('expected BF16 Q and native selected int32[Q,4,16]')
         for s,n in ((q_scale,'Q'),(k_scale,'K'),(v_scale,'V'),(p_scale,'P')):_scalar(s,q.device,n+' scale')
         if q.shape[0]!=meta.k_end.numel():raise ValueError('query metadata rows disagree')
-        if self.paged_prefill is not None and q.shape[0] >= 2048:
+        if self.paged_prefill is not None and q.shape[0] >= 2048 and _prefill_enabled():
             q8 = _quantize_query(q, q_scale)
             return self.paged_prefill(
                 q8, cache.key, cache.value, selected.contiguous(),
@@ -303,14 +303,15 @@ def _forward_meta(sub,req_start,req_count):
               req_start, req_count)
     # Stock keeps per-wrapper reuse; physical identity also protects it against
     # wrapper id recycling without retaining unrelated wrapper-owned tensors.
-    key=physical if _prefill_enabled() else (id(sub), physical)
+    optimized = _prefill_enabled()
+    key = physical if optimized else (id(sub), physical)
 
     if key in _META:return _META[key]
     lens,starts,_=_HOST
     lengths=lens[req_start:req_start+req_count];offsets=starts[req_start:req_start+req_count]
     if len(lengths)!=req_count or sub.block_table.shape[0]!=req_count or any(n<=0 for n in lengths):
         raise RuntimeError('native MSA split metadata differs from planner rows')
-    if _ADAPTER is not None and _ADAPTER.paged_prefill is not None:
+    if optimized and _ADAPTER is not None and _ADAPTER.paged_prefill is not None:
         # The planner already split the batch into contiguous request spans.
         from .minimax31_prefill_ops.prefill_compact_meta import _build
         from dataclasses import replace

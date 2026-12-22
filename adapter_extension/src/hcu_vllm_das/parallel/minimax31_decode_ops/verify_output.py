@@ -1,5 +1,5 @@
 """O projection for the fused Verify8 attention result."""
-from functools import cache
+from functools import cached_property
 import json
 import os
 from pathlib import Path
@@ -40,30 +40,28 @@ def _lt_configuration(raw, directory):
     return path, solution
 
 
-def warmup(rows, device, *, proj=None):
-    # bind_verify_plans already warms the model's streams. The legacy replay
-    # map contains only M128 plans, even when this driver runs multiple cases.
-    if rows != 128 or (proj is not None and getattr(proj.scheme.kernel, "_verify_solution", None) is not None):
-        return
-    path, solution = _lt_configuration(
-        os.environ.get("M31_CROSS_VERIFY_LT", "{}"), os.environ.get("M31_CROSS_LT_DIR")
-    )
-    if solution is not None:
-        from lightop.minimax31_decode_lt import warmup as lt_warmup
+class _OutputProjector:
+    """One legacy plan snapshot per replay, shared by warmup and execution."""
 
-        lt_warmup(path, torch.device(device), 6144, rows, 8192, solution)
+    def __init__(self):
+        self._raw = os.environ.get("M31_CROSS_VERIFY_LT", "{}")
+        self._directory = os.environ.get("M31_CROSS_LT_DIR")
 
+    @cached_property
+    def _legacy_plan(self):
+        # Never resolve a stale map for a bound layer or a different M.
+        return _lt_configuration(self._raw, self._directory)
 
-def bind_projector():
-    """Snapshot legacy M128 settings, resolving them only for unbound layers."""
-    raw = os.environ.get("M31_CROSS_VERIFY_LT", "{}")
-    directory = os.environ.get("M31_CROSS_LT_DIR")
+    def warmup(self, rows, device, *, proj=None):
+        if rows != 128 or (proj is not None and getattr(proj.scheme.kernel, "_verify_solution", None) is not None):
+            return
+        path, solution = self._legacy_plan
+        if solution is not None:
+            from lightop.minimax31_decode_lt import warmup as lt_warmup
 
-    @cache
-    def legacy_plan():
-        return _lt_configuration(raw, directory)
+            lt_warmup(path, torch.device(device), 6144, rows, 8192, solution)
 
-    def apply(proj, q, scale):
+    def __call__(self, proj, q, scale):
         rows = q.numel() // 8192
         if not supports(proj, rows, q.device) or q.dtype != torch.int8 or scale.dtype != torch.float32:
             raise ValueError("Unexpected Verify8 O projection input")
@@ -74,7 +72,7 @@ def bind_projector():
         verify = isinstance(kernel, VerifyTransposeInt8Kernel)
         bound = rows == 128 and verify and kernel._verify_solution is not None
         if rows == 128 and not bound:
-            path, solution = legacy_plan()
+            path, solution = self._legacy_plan
             if solution is not None:
                 from lightop.minimax31_decode_lt import project
 
@@ -90,4 +88,14 @@ def bind_projector():
 
         return triton_scaled_mm(q, w, scale_a=scale, scale_b=ws, out_dtype=torch.bfloat16).contiguous()
 
-    return apply
+
+def bind_projector():
+    return _OutputProjector()
+
+
+def warmup(rows, device, *, proj=None, projector=None):
+    """Warm an existing projector or return a new one for the caller to use."""
+    if projector is None:
+        projector = bind_projector()
+    projector.warmup(rows, device, proj=proj)
+    return projector

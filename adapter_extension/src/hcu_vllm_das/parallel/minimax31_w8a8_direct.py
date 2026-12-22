@@ -6,9 +6,9 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _gemm_direct(
-    q, w, q_scale, w_scale, out, M: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
+    q, w, q_scale, w_scale, out, M, K: tl.constexpr, N: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):
     m = tl.program_id(0) * BM + tl.arange(0, BM)

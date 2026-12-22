@@ -362,20 +362,22 @@ def test_attention_legacy_plan_is_unbound_m128_only(monkeypatch):
     project = verify_output.bind_projector()
     q = torch.empty((128, 8192), dtype=torch.int8, device=w.device)
     qs = torch.empty((128, 1), device=w.device)
-    verify_output.warmup(128, w.device, proj=layer)
+    monkeypatch.setenv("M31_CROSS_VERIFY_LT", '{"8192":27290}')
+    monkeypatch.setenv("M31_CROSS_LT_DIR", "/missing-after-bind")
+    assert verify_output.warmup(128, w.device, proj=layer, projector=project) is project
     lt.warmup.assert_called_once_with(None, w.device, 6144, 128, 8192, 27301)
     assert project(layer, q, qs) is lt.project.return_value
     assert lt.project.call_args.args[-1] == 27301
 
     # Binding can happen after the runtime has captured the environment.
     kernel._verify_solution = (8192, 27278)
-    verify_output.warmup(128, w.device, proj=layer)
+    project.warmup(128, w.device, proj=layer)
     project(layer, q, qs)
     assert lt.project.call_args.args[-1] == 27278
     for bound in (True, False):
         if not bound:
             kernel._verify_solution = None
-        verify_output.warmup(80, w.device, proj=layer)
+        project.warmup(80, w.device, proj=layer)
         project(layer, q[:80], qs[:80])
     assert native.call_count == 2
     assert lt.project.call_count == 2 and lt.warmup.call_count == 1
@@ -403,3 +405,31 @@ def test_selected_plan_execution_errors_propagate(monkeypatch):
     w = torch.empty((6144, 8192), dtype=torch.int8, device=q.device).t()
     with pytest.raises(RuntimeError, match="launch failed"):
         blas.native_mm(q, w, torch.ones(80, 1, device=q.device), torch.ones(6144, 1, device=q.device))
+
+
+def test_warmup_returns_the_frozen_projector(monkeypatch, tmp_path):
+    import sys
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.parallel.minimax31_decode_ops import verify_output
+
+    path = tmp_path / "lt_plans.so"
+    path.touch()
+    monkeypatch.setenv("M31_CROSS_LT_DIR", str(tmp_path))
+    monkeypatch.setenv("M31_CROSS_VERIFY_LT", '{"8192":27290}')
+    lt = SimpleNamespace(warmup=Mock(), project=Mock())
+    monkeypatch.setitem(sys.modules, "lightop.minimax31_decode_lt", lt)
+    project = verify_output.warmup(128, "meta")
+    lt.warmup.assert_called_once_with(path, torch.device("meta"), 6144, 128, 8192, 27290)
+    monkeypatch.delenv("M31_CROSS_LT_DIR")
+    monkeypatch.setenv("M31_CROSS_VERIFY_LT", '{"8192":27301}')
+    w = torch.empty((6144, 8192), device="meta", dtype=torch.int8).t()
+    ws = torch.empty((6144, 1), device="meta")
+    kernel = SimpleNamespace(_get_layer_params=lambda _: (w, ws, None, None, None))
+    layer = SimpleNamespace(scheme=SimpleNamespace(kernel=kernel), tp_size=1, bias=None)
+    q = torch.empty((128, 8192), device="meta", dtype=torch.int8)
+    qs = torch.ones((128, 1), device="meta")
+    project(layer, q, qs)
+    assert lt.project.call_args.args[0] == path and lt.project.call_args.args[-1] == 27290
+    verify_output.bind_projector()(layer, q, qs)
+    assert lt.project.call_args.args[0] is None and lt.project.call_args.args[-1] == 27301
