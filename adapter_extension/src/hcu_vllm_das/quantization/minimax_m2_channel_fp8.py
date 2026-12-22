@@ -87,11 +87,16 @@ def _guard_empty_reload(layer):
         return
     # Core holds records in a weak-key dictionary. Do not retain the layer.
     name = getattr(layer, "layer_name", "MiniMax M2.5")
+    missing = False
 
     def checked_reset():
-        missing = (
-            info.kernel_tensors is not None and info.can_load() and info.load_numel == 0
-        )
+        nonlocal missing
+        # A failed finish can be retried after Core has cleared the counters
+        # and restored the old owners. An idle reset must repeat the failure.
+        # Only an active reload reaching reset after processing new weights
+        # can clear it. Keep releasing Core's per-attempt buffers either way.
+        if info.kernel_tensors is not None and info.can_load():
+            missing = info.load_numel == 0
         reset()
         if missing:
             raise RuntimeError(

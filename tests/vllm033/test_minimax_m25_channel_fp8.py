@@ -437,6 +437,54 @@ def test_core_rejects_entire_missing_expert_layer(monkeypatch, load_format):
         assert all(getattr(target, name) is owner for name, owner in owners.items())
 
 
+@torch.no_grad()
+def test_missing_expert_failure_survives_finish_retries():
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    def copy_weight(param, loaded_weight):
+        param.copy_(loaded_weight)
+
+    model = torch.nn.Module()
+    model.ordinary = torch.nn.Linear(1, 1, bias=False)
+    model.ordinary.weight.weight_loader = copy_weight
+    model.experts = layer = torch.nn.Module()
+    layer.layer_name = "layers.3.experts"
+    for name in candidate._EXPERT_PARAMS:
+        param = torch.nn.Parameter(torch.ones(1), requires_grad=False)
+        param.weight_loader = copy_weight
+        layer.register_parameter(name, param)
+    owners = dict(layer.named_parameters())
+    candidate._guard_empty_reload(layer)
+    layerwise.record_metadata_for_reloading(model)
+    config = SimpleNamespace()
+
+    def send(param, value):
+        param.weight_loader(param, torch.full(param.shape, value, dtype=param.dtype))
+
+    layerwise.initialize_layerwise_reload(model)
+    send(model.ordinary.weight, 2)
+    # NCCL and IPC both call this finalizer again on a bare finish retry.
+    # Ordinary weights are already live, so accepting the old experts is unsafe.
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="missing expert layer.*layers.3.experts"):
+            layerwise.finalize_layerwise_reload(model, config)
+        info = layerwise.get_layerwise_info(layer)
+        assert not info.can_load() and info.kernel_tensors is None
+        assert model.ordinary.weight.item() == 2
+        for name, param in owners.items():
+            assert getattr(layer, name) is param and param.item() == 1
+
+    # A new, complete reload must recover without replacing the live owners.
+    layerwise.initialize_layerwise_reload(model)
+    send(model.ordinary.weight, 3)
+    for name in owners:
+        send(getattr(layer, name), 3)
+    layerwise.finalize_layerwise_reload(model, config)
+    assert model.ordinary.weight.item() == 3
+    for name, param in owners.items():
+        assert getattr(layer, name) is param and param.item() == 3
+
+
 def test_reject_kernel_reload_before_mutation(monkeypatch):
     method = object.__new__(candidate.MiniMaxM2ChannelMethod)
     parent_check = Mock()
