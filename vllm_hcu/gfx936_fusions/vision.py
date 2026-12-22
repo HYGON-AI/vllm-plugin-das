@@ -37,6 +37,8 @@ def _use_prequant(input, packed):
 
 def _patch_int8_runtime(module):
     native = module.apply_int8_linear
+    if getattr(native, "_gfx936_prequant_installed", False):
+        return
     tree, lineno = _source(native)
     matches = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                and any(_name(t, "use_fused_input") for t in n.targets)]
@@ -47,6 +49,7 @@ def _patch_int8_runtime(module):
     replacement = _compile(native, tree, lineno, {"_gfx936_vision_use_prequant": _use_prequant})
     # Schemes can hold an imported alias to the public function.
     native.__code__ = replacement.__code__
+    native._gfx936_prequant_installed = True
 
 
 def _supports_packed(layer):
@@ -108,6 +111,8 @@ class Vision:
 
     def install_vision(self, block):
         block_cls, mlp_cls, attention_cls = type(block), type(block.mlp), type(block.attn)
+        if getattr(block_cls.forward, "_gfx936_vision_installed", False):
+            return
         self.original_mlp = mlp_cls.forward
         original_block = block_cls.forward
         hooks = self
@@ -159,10 +164,21 @@ class Vision:
             hooks.policy.observe("norm_add", m)
             return residual + output
 
+        self._install_attention(attention_cls)
+        block_forward._gfx936_vision_installed = True
         mlp_cls.forward = mlp_forward
         block_cls.forward = block_forward
-        # Read and rebuild the same function even when legacy vision wraps it.
+
+    def _install_attention(self, attention_cls):
+        # Keep the installed entry point and its markers. A strided-RoPE
+        # wrapper gets first choice in either order, and calls the native
+        # function it captured when its own guard misses.
         native = inspect.unwrap(attention_cls.forward)
+        if getattr(native, "_gfx936_rope_installed", False):
+            return
+        if not inspect.isfunction(native) or native.__closure__:
+            # Recompiling a standalone function cannot preserve closure cells.
+            return
         tree, lineno = _source(native)
         branches = [n for n in ast.walk(tree) if isinstance(n, ast.If)
                     and any(isinstance(child, ast.Name) and child.id == "qk_reshaped"
@@ -176,7 +192,9 @@ class Vision:
         branch = ast.parse("if _roi_result is None:\n    pass\nelse:\n    q, k, v = _roi_result").body[0]
         branch.body = block.body
         block.body = [assign, branch]
-        attention_cls.forward = _compile(native, tree, lineno, {"_gfx936_vision_rope": self.vision_rope})
+        replacement = _compile(native, tree, lineno, {"_gfx936_vision_rope": self.vision_rope})
+        native.__code__ = replacement.__code__
+        native._gfx936_rope_installed = True
 
     def vision_rope(self, layer, packed, cosine, sine):
         # The original block still calls the patched attention class.

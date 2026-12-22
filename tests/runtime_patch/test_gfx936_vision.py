@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dynamic vision tracing must bypass all concrete row lookups."""
 
+import functools
 import sys
 
+import pytest
 import torch
 
 from tests.fixtures.gfx936 import load_provider, stub_fusion_binaries
@@ -60,3 +62,67 @@ def test_dynamic_fullgraph_matches_native_block(monkeypatch):
         lookups.clear()
         torch.testing.assert_close(compiled(*args), expected, rtol=0, atol=0)
         assert not lookups
+
+
+@pytest.mark.parametrize("wrapper_first", [True, False])
+@pytest.mark.parametrize("route", ["wrapper", "fusion", "native"])
+def test_attention_preserves_existing_entry_and_fallback(monkeypatch, wrapper_first, route):
+    stub_fusion_binaries(monkeypatch)
+    vision = load_provider(monkeypatch, "vision")
+    monkeypatch.setattr(sys.modules[__name__], "_gfx936_vision_rope", None, raising=False)
+
+    class Attention:
+        def forward(self, x, rotary_pos_emb_cos, rotary_pos_emb_sin):
+            if rotary_pos_emb_cos is not None:
+                qk_reshaped = x
+                q, k, v = qk_reshaped, rotary_pos_emb_cos, rotary_pos_emb_sin
+            return q + k + v
+
+    class MLP:
+        def forward(self, x):
+            return x
+
+    class Block:
+        def forward(self, *args):
+            return self.attn.forward(*args)
+
+    block = Block()
+    block.attn, block.mlp = Attention(), MLP()
+    calls = []
+
+    def install_wrapper():
+        original = Attention.forward
+        if getattr(original, "_wrapped_attention", False):
+            return False
+
+        @functools.wraps(original)
+        def forward(*args):
+            calls.append("wrapper")
+            if route == "wrapper":
+                return 100
+            return original(*args)
+
+        forward._wrapped_attention = True
+        Attention.forward = forward
+        return True
+
+    def rope(*args):
+        calls.append("fusion")
+        return (10, 20, 30) if route == "fusion" else None
+
+    hooks = vision.Vision(None, "")
+    monkeypatch.setattr(hooks, "vision_rope", rope)
+    if wrapper_first:
+        assert install_wrapper()
+    entry = Attention.forward
+    hooks.install_vision(block)
+    assert Attention.forward is entry
+    if not wrapper_first:
+        assert install_wrapper()
+    installed = (Attention.forward, MLP.forward, Block.forward)
+    hooks.install_vision(block)
+    vision.Vision(None, "").install_vision(block)
+    assert not install_wrapper()
+    assert (Attention.forward, MLP.forward, Block.forward) == installed
+    assert block.attn.forward(1, 2, 3) == {"wrapper": 100, "fusion": 60, "native": 6}[route]
+    assert calls == (["wrapper"] if route == "wrapper" else ["wrapper", "fusion"])
