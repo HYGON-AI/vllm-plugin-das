@@ -120,15 +120,21 @@ def test_real_pcp_attention_keeps_native_schedule_and_source_cache(chain, ratio)
 
 
 @pytest.mark.parametrize('memory_gib,enabled', [(96, False), (144, True)])
-def test_w4a8_pcp8_short_prefill_row_policy(chain, monkeypatch, memory_gib, enabled):
+@pytest.mark.parametrize('producer', [True, False])
+def test_w4a8_pcp8_short_prefill_row_policy(chain, monkeypatch, memory_gib, enabled, producer):
     cfg = pcp_config(chain.cfg)
     cfg.model_config.quantization = 'hcu_dsv41_ct_w4a8'
+    if producer:
+        # Exercise the real reader constructor without setting up transport.
+        monkeypatch.setattr(v41_pcp.pcp_fork, 'validate_kv_transfer_config', lambda cfg: None)
+        cfg.kv_transfer_config = NS(kv_role='kv_producer')
     monkeypatch.setattr(torch.cuda, 'get_device_properties',
                         lambda _device: NS(total_memory=memory_gib * 1024**3))
     attention = impl.Fp4PcpAttention(
         vllm_config=cfg, prefix='model.layers.0.self_attn',
         topk_indices_buffer=torch.full((16, 4), -77, dtype=torch.int32))
     assert attention.indexer.indexer_op.fp4_widen_short_prefill is enabled
+    assert attention.indexer.indexer_op.fp4_prefill_default is producer
 
 
 @pytest.mark.parametrize('widen_short_prefill,expected_rows', [(False, [2, 2, 1]), (True, [5])])

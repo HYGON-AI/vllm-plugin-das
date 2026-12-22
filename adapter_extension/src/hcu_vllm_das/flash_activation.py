@@ -21,7 +21,7 @@ from hcu_adapter.extensions import (
 from packaging.version import InvalidVersion, Version
 from hcu_vllm_das.version import TARGET_VLLM_RELEASE
 from hcu_vllm_das.environment import (
-    owns_prefill_compile_factor, prefill_gather_enabled,
+    owns_prefill_compile_factor, prefill_gather_enabled, split_pd_enabled,
     register_prefill_compile_factor, validate_prefill_compile_factor,
 )
 
@@ -166,7 +166,11 @@ def activate(context: ExtensionContext) -> None:
             vendor = backend._vendor_varlen_func()
             envs = import_module("vllm.envs")
             validate_prefill_compile_factor(envs)
-            if prefill_gather_enabled():
+            gather = prefill_gather_enabled()
+            if split_pd_enabled() or gather:
+                # Both features depend on the custom metadata builder.
+                cls.get_builder_cls()
+            if gather:
                 import_module("hcu_vllm_das.attention.prefill_gather").prepare()
             if not isinstance(cls, type) or not callable(cls.validate_configuration) or not callable(vendor):
                 raise TypeError("invalid backend class/validation/vendor callable")

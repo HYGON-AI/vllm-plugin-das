@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import inspect
+import os
 from importlib import import_module
 
 import torch
@@ -17,6 +18,7 @@ from vllm.forward_context import get_forward_context
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from .adapter_api import optional_adapter_module
 from .dsa_prefill_pages import active_prefill_pages
+from .environment import optional_custom_ops_allowed
 from .fp4_workspace import prefill_chunk_rows, query_chunk_rows, workspace_bytes
 
 
@@ -38,8 +40,7 @@ class Fp4Query(tuple):
         if self._bf16 is not None:
             return self._bf16
         if self._lazy_bf16 is not None:
-            q, positions, rope = self._lazy_bf16
-            return rotate_bf16(q, positions, rope)
+            return rotate_bf16(*self._lazy_bf16)
         return None
 
     def _bf16_meta(self):
@@ -47,7 +48,7 @@ class Fp4Query(tuple):
             t = self._bf16
             return t.dtype, t.shape, t.device
         if self._lazy_bf16 is not None:
-            q, _, _ = self._lazy_bf16
+            q = self._lazy_bf16[0]
             return q.dtype, q.shape, q.device
         return None, None, None
 
@@ -397,11 +398,22 @@ def stage_decode_pages(cache, block_table, row_ends, max_context_len, gather, *,
     return pool, table
 
 
-def rotate_bf16(q, positions, rope):
+def _prefill_enabled(name, producer):
+    return os.getenv(name, "1" if producer else "0") == "1" and optional_custom_ops_allowed()
+
+
+def rotate_bf16(q, positions, rope, producer=False):
     if q.dtype != torch.bfloat16 or q.ndim != 3 or q.shape[-1] != 128:
         raise ValueError('FP4 query requires BF16 [T,H,128]')
     if rope.ndim != 2 or rope.shape[1] != 64:
         raise ValueError('FP4 GPT-J RoPE table requires 64 columns')
+    if q.is_cuda and _prefill_enabled("HCU_DSV41_PREFILL_ROPE", producer):
+        ops = optional_adapter_module("hcu_adapter.kernels.dsv41_prefill_ops_triton")
+        rotate = getattr(ops, "rotate_prefill", None)
+        if rotate is not None:
+            rotated = rotate(q, positions, rope)
+            if rotated is not None:
+                return rotated
     pairs = q[..., -64:].float().reshape(*q.shape[:2], 32, 2)
     cs = rope.index_select(0, positions.long()).float().unsqueeze(1)
     even, odd = pairs[..., 0], pairs[..., 1]
@@ -467,7 +479,14 @@ def _validate(layer, meta, hidden, cache, query, weights):
     return actual
 
 
-def _gather_prefill_chunk(flat, chunk, page_records, gather):
+def _gather_prefill_chunk(flat, chunk, page_records, gather, producer=False):
+    if flat.is_cuda and _prefill_enabled("HCU_DSV41_PREFILL_SLOTS", producer):
+        ops = optional_adapter_module("hcu_adapter.kernels.dsv41_prefill_ops_triton")
+        lookup = getattr(ops, "slots_for_prefill", None)
+        if lookup is not None:
+            slots = lookup(chunk, flat.device, page_records)
+            if slots is not None:
+                return gather(flat, slots, page_records)
     total = chunk.total_seq_lens
     positions = torch.arange(total, dtype=torch.int64, device=flat.device)
     requests = chunk.token_to_seq[:total].long()
@@ -560,7 +579,8 @@ def execute(layer, hidden, query, weights):
                 layer.max_model_len, prefill_width, layer.fp4_max_logits_bytes,
                 widen_short_prefill=layer.fp4_widen_short_prefill)
             if gathered is None:
-                gathered = _gather_prefill_chunk(flat, chunk, page_records, p.gather)
+                gathered = _gather_prefill_chunk(
+                    flat, chunk, page_records, p.gather, getattr(layer, 'fp4_prefill_default', False))
             for row_start in range(start, end, rows):
                 row_end = min(end, row_start + rows)
                 lo, hi = row_start - start, row_end - start
@@ -573,7 +593,7 @@ def execute(layer, hidden, query, weights):
                     False, prefill_width, None, None)
                 # LightOp columns are relative to each query's K window.
                 lengths = ke - ks
-                starts = torch.zeros_like(lengths)
+                starts = _zero_starts(lengths.shape[0], lengths.device)
                 bank = None if candidates is None else candidates[row_start:row_end]
                 selected = out[row_start:row_end]
                 if bank is not None:
@@ -589,13 +609,24 @@ def execute(layer, hidden, query, weights):
                     _select(logits, starts, lengths, selected, bank,
                             layer.candidate_block_size, layer.candidate_write, bounded=True)
                 else:
+                    wide = logits.shape[1] > 32768
                     compact = False
-                    if pages is not None and pages.has_cached_prefix:
+                    master = __import__('os').environ.get(
+                        'VLLM_HCU_USE_CUSTOM_OPS', '1').strip().lower()
+                    if (master not in ('0', 'false', 'no', 'off') and wide
+                            and logits.shape[0] >= 2
+                            and layer.topk_tokens == 512):
                         kernel = optional_adapter_module(
                             'hcu_adapter.kernels.indexer_prefill_wide_topk_triton')
                         compact = kernel is not None and kernel.select_wide_prefill_topk(
                             logits, starts, lengths, selected)
                     if not compact:
+                        if wide:
+                            # Mask unwritten columns without opting into ragged TopK.
+                            # Single rows and other K retain torch.topk tie selection.
+                            columns = torch.arange(logits.shape[1], dtype=lengths.dtype,
+                                                   device=logits.device)
+                            logits.masked_fill_(columns[None, :] >= lengths[:, None], -float('inf'))
                         _select(logits, starts, lengths, selected, None,
                                 layer.candidate_block_size, False)
                 del logits, lengths, starts

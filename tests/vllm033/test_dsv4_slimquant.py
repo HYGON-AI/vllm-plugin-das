@@ -151,6 +151,7 @@ def test_preflight_rejects_updates_before_parameter_replacement(operation):
                                     1, tensor.shape[2] // 32, tensor.shape[1] // 32, 4, 32, 8)))
     method = layer.quant_method
     method._failed = False
+    method._pro_tp16 = False
     method._backend = 'allgather_reducescatter'
     method.moe = SimpleNamespace(max_num_tokens=1)
     method.moe_kernel = SimpleNamespace(apply=lambda **args: args['w1'].float().sum() + args['w2'].float().sum())
@@ -188,3 +189,81 @@ def test_wrong_checkpoint_geometry_or_dtype_is_rejected(dtype, shape):
     with pytest.raises(ValueError, match="requires"):
         layer.w13_weight.weight_loader(layer.w13_weight, torch.ones(shape, dtype=dtype),
                                        "w13_weight", "w1", 0)
+
+
+def test_tp8_ep8_admission_uses_core_local_experts():
+    from vllm.model_executor.layers.fused_moe.all2all_utils import maybe_make_prepare_finalize
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+    from hcu_vllm_das.moe.dsv4_slimquant import _is_tp8_ep8
+
+    parallel = FusedMoEParallelConfig(
+        tp_size=1, tp_rank=0, pcp_size=1, pcp_rank=0, dp_size=1, dp_rank=0,
+        ep_size=8, ep_rank=0, sp_size=1, use_ep=True,
+        all2all_backend="allgather_reducescatter", enable_eplb=False,
+    )
+    target = SimpleNamespace(tensor_parallel_size=8, data_parallel_size=1)
+    assert _is_tp8_ep8(parallel, target)
+    prepare = maybe_make_prepare_finalize(
+        moe=SimpleNamespace(moe_parallel_config=parallel), quant_config=None,
+        allow_new_interface=True,
+    )
+    assert prepare.num_dispatchers() == 1
+    assert not prepare.output_is_reduced()
+    from dataclasses import replace
+    for change in (dict(dp_size=8), dict(ep_size=4), dict(sp_size=8),
+                   dict(pcp_size=2), dict(all2all_backend="deepep_auto")):
+        assert not _is_tp8_ep8(replace(parallel, **change), target)
+
+
+@pytest.mark.parametrize("rank", [0, 7, 15])
+def test_pro_tp16_packed_shards_and_replicated_down_scale(rank, monkeypatch):
+    import sys
+    from hcu_vllm_das.moe.dsv4_slimquant import HcuDSV4SlimQuantMoEMethod
+
+    layer, _ = layer_and_weights()
+    for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+        delattr(layer, name)
+    layer.moe_config.tp_rank = rank
+    layer.moe_config.moe_parallel_config.tp_size = 16
+    weights = SlimQuantWeights(layer, 1, 512, 192, layer.weight_loader, {}, tp_size=16)
+    for shard, base in (("w1", 1), ("w3", 21), ("w2", 41)):
+        stem = "w2" if shard == "w2" else "w13"
+        for scale in (False, True):
+            name = stem + ("_weight_scale" if scale else "_weight")
+            p = getattr(layer, name)
+            if shard == "w2":
+                shape = (512, 1 if scale else 96)
+            else:
+                shape = (192, 1 if scale else 256)
+            parts = [torch.full(shape, base+i, dtype=p.dtype) for i in range(16)]
+            full = parts[0] if shard == "w2" and scale else torch.cat(parts, dim=int(shard == "w2"))
+            p.weight_loader(p, full, name, shard, 0)
+            actual = p[0] if shard == "w2" else p[0].chunk(2)[int(shard == "w3")]
+            torch.testing.assert_close(actual, parts[0 if shard == "w2" and scale else rank])
+    scales = (layer.w13_weight_scale, layer.w2_weight_scale)
+    expected = [s * 16.0 for s in scales]
+    pointers = [s.data_ptr() for s in scales]
+    method = object.__new__(HcuDSV4SlimQuantMoEMethod)
+    method._weights = weights
+    method._failed = False
+    method._pro_tp16 = True
+    method.moe = SimpleNamespace(max_num_tokens=32)
+    method.process_weights_after_loading(layer)
+    method.process_weights_after_loading(layer)
+    assert weights.state == "ready"
+    assert weights.bundle.w1 is layer.w13_weight
+
+    def fused(x, *args, w1_scale, w2_scale, **kwargs):
+        assert w1_scale is scales[0] and w2_scale is scales[1]
+        return x
+
+    monkeypatch.setitem(sys.modules, "boltops.fused_moe", SimpleNamespace(fused_experts=fused))
+    for rows in (1, 1, 4, 32):
+        x = torch.ones(rows, 512)
+        assert method.apply(layer, x, None, None, None, None) is x
+    for actual, reference, ptr in zip(scales, expected, pointers):
+        assert actual.data_ptr() == ptr
+        torch.testing.assert_close(actual, reference)
+    layer.w2_weight_scale = torch.nn.Parameter(scales[1].clone(), requires_grad=False)
+    with pytest.raises(RuntimeError, match="parameters changed"):
+        method.process_weights_after_loading(layer)

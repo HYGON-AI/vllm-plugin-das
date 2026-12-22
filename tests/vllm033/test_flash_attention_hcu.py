@@ -18,7 +18,7 @@ pytestmark = [pytest.mark.hcu, pytest.mark.skipif(
 @torch.inference_mode()
 def test_bounded_prefill_gather_ragged_writer_reader_graph(layout_name,dtype):
     import vllm._C_stable_libtorch  # noqa: F401
-    from hcu_vllm_das.attention.prefill_gather import prepare
+    from hcu_vllm_das.attention.prefill_gather import GatherOffsets, prepare
 
     prepare()
     torch.manual_seed(713)
@@ -58,18 +58,23 @@ def test_bounded_prefill_gather_ragged_writer_reader_graph(layout_name,dtype):
                 at+=nq
         assert at==len(query)
         return torch.cat(expected)
-    def run():
+    def run(gather_k_offsets=None):
         impl.do_kv_cache_update(SimpleNamespace(_k_scale=scale,_v_scale=scale),keys,values,packed,slots)
         result=impl._run_flash_attention(q=query,k=kc,v=vc,out=output,cu_seqlens_q=cuq,
             seqused_k=lens,max_seqlen_q=4,max_seqlen_k=capacity,softmax_scale=dim**-.5,
-            causal=True,block_table=table)
+            causal=True,block_table=table,gather_k_offsets=gather_k_offsets)
         assert result.data_ptr()==output.data_ptr()
     expected=produce(0)
     for _ in range(3):run()
     torch.cuda.synchronize()
     torch.testing.assert_close(output,expected,atol=1.6e-2,rtol=1.6e-2)
     graph=torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):run()
+    # Even if given the first batch's offsets, replay must track live lengths.
+    initial_offsets = torch.zeros_like(cuq)
+    torch.cumsum(lens, dim=0, out=initial_offsets[1:])
+    offsets = GatherOffsets(initial_offsets)
+    with torch.cuda.graph(graph):run(offsets)
+    assert offsets.value is initial_offsets
     addresses=[x.data_ptr() for x in (query,keys,values,packed,cuq,lens,table,slots,output)]
     previous=output.clone()
     for wave in (1,2,3):
@@ -659,3 +664,63 @@ def test_hcu_e5m2_writer_and_vendor_replay_changed_graph_inputs(layout_name):
         rtol=3.0e-2,
     )
     assert not torch.equal(output, first_output)
+
+
+@pytest.mark.parametrize("layout_name", ["LBHNC", "LBNHC"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("gather", [False, True])
+@pytest.mark.parametrize("ragged", [False, True])
+@torch.inference_mode()
+def test_d256_mixed_pd_matches_paged_reference(monkeypatch, layout_name, dtype, gather, ragged):
+    from hcu_vllm_das.attention.mixed_pd import _plan
+
+    torch.manual_seed(713)
+    impl = _make_impl(layout_name, 256)
+    impl._prefill_gather_enabled = gather
+    impl.num_kv_heads = 2
+    impl.scale = 256 ** -0.5
+    impl.alibi_slopes = None
+    impl.logits_soft_cap = 0.0
+    # The ragged case packs 1024 KV tokens but the last tile ends at 1279.
+    lengths = torch.tensor([65, 80, 767, 257] if ragged else [65, 80, 68], dtype=torch.int32)
+    offsets = torch.tensor([0, 1, 2, 7, 9] if ragged else [0, 1, 2, 7], dtype=torch.int32)
+    rows, pages = len(lengths), (int(lengths.max()) + 63) // 64
+    table = torch.randperm(rows * pages, device="cuda", dtype=torch.int32).view(rows, pages)
+    cache = _make_packed_cache(
+        layout_name=layout_name, num_blocks=rows * pages, num_heads=2, block_size=64,
+        head_size=256, device=torch.device("cuda"), dtype=dtype,
+    )
+    cache.normal_()
+    key, value = impl._get_kv_cache_write_views(cache)
+    query = torch.randn(int(offsets[-1]), 4, 256, device="cuda", dtype=dtype)
+    out = torch.full_like(query, -99)
+    batch = SimpleNamespace(
+        num_actual_tokens=len(query), query_start_loc=offsets.cuda(), max_query_len=5,
+        block_table=table, max_seq_len=int(lengths.max()), causal=True, scheduler_metadata=None,
+        seq_lens=lengths.cuda(),
+        mm_prefix_query_range_tensor=None, rswa_prefix_lens=None, dcp_context_kv_lens=None,
+    )
+    common = SimpleNamespace(
+        num_reqs=rows, query_start_loc_cpu=offsets, seq_lens_cpu_upper_bound=lengths
+    )
+    batch._hcu_mixed_pd = _plan(common, batch, gather=gather)
+    calls = []
+    run = impl._run_flash_attention
+
+    def record(**kwargs):
+        calls.append((kwargs["max_seqlen_q"], kwargs["max_seqlen_k"]))
+        return run(**kwargs)
+
+    monkeypatch.setattr(impl, "_run_flash_attention", record)
+    assert impl.forward(None, query, None, None, cache, batch, out) is out
+    max_k = int(lengths[2:].max()) if gather else batch.max_seq_len
+    assert calls == [(1, batch.max_seq_len), (5, max_k)]
+    for row, length in enumerate(lengths.tolist()):
+        lo, hi = offsets[row : row + 2].tolist()
+        pages = table[row].long()
+        expected = _reference_attention(
+            query[lo:hi],
+            key[pages].flatten(0, 1)[:length],
+            value[pages].flatten(0, 1)[:length],
+        )
+        torch.testing.assert_close(out[lo:hi], expected, atol=0.015, rtol=0.03)

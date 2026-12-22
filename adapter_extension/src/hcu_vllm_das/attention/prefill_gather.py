@@ -1,9 +1,10 @@
 """Bounded BF16/FP16 prefill composition using existing official C++ gather.
 
 No custom gather kernel. Single-token paged decode and FP8 stay on their
-existing paths. Device lengths determine cumulative offsets inside Graph;
-allocation capacity uses the official static maximum and batch shape only.
+existing paths. Device lengths determine cumulative offsets. Mixed prefill
+can tighten the static allocation using Core's per-row host bounds.
 """
+from dataclasses import dataclass
 from typing import Any, Callable
 
 import torch
@@ -20,6 +21,10 @@ def prepare() -> None:
         raise RuntimeError("official cp_gather_cache ABI is unavailable")
 
 
+def within_capacity(batch: int, max_k: int) -> bool:
+    return 0 < batch * max_k <= _MAX_CAPACITY
+
+
 def can_run(kwargs: dict[str, Any], layout: str) -> bool:
     q, k, v = (kwargs.get(name) for name in ("q", "k", "v"))
     cuq = kwargs.get("cu_seqlens_q")
@@ -29,7 +34,7 @@ def can_run(kwargs: dict[str, Any], layout: str) -> bool:
         and type(max_q) is int and max_q > 1
         and type(max_k) is int and max_k > 0
         and isinstance(cuq, torch.Tensor) and cuq.ndim == 1
-        and 0 < (cuq.shape[0] - 1) * max_k <= _MAX_CAPACITY
+        and within_capacity(cuq.shape[0] - 1, max_k)
         and isinstance(q, torch.Tensor) and q.ndim == 3
         and isinstance(kwargs.get("out"), torch.Tensor)
         and q.dtype in (torch.float16, torch.bfloat16)
@@ -42,7 +47,33 @@ def can_run(kwargs: dict[str, Any], layout: str) -> bool:
     )
 
 
-def run(vendor: Callable[..., Any], kwargs: dict[str, Any], layout: str) -> Any:
+@dataclass(slots=True)
+class GatherOffsets:
+    """One batch and one row range, populated only if a layer runs Gather."""
+
+    value: torch.Tensor | None = None
+
+
+def _kv_offsets(
+    cuq: torch.Tensor, seq_lens: torch.Tensor, cache: GatherOffsets | None
+) -> torch.Tensor:
+    # Replay needs live lengths. Never read or populate a cache during capture.
+    if cache is not None and cuq.is_cuda and torch.cuda.is_current_stream_capturing():
+        cache = None
+    if cache is not None and cache.value is not None:
+        return cache.value
+    cuk = torch.zeros_like(cuq)
+    torch.cumsum(seq_lens, dim=0, out=cuk[1:])
+    if cache is not None:
+        cache.value = cuk
+    return cuk
+
+
+def run(
+    vendor: Callable[..., Any], kwargs: dict[str, Any], layout: str,
+    total_k_bound: int | None = None,
+    offsets: GatherOffsets | None = None,
+) -> Any:
     from vllm._custom_ops import cp_gather_cache
 
     cuq = kwargs["cu_seqlens_q"]
@@ -53,10 +84,13 @@ def run(vendor: Callable[..., Any], kwargs: dict[str, Any], layout: str) -> Any:
     max_k = kwargs["max_seqlen_k"]
     # Vendor varlen may read masked V lanes in its final 256-token tile.
     capacity = (batch - 1) * max_k + ((max_k + 255) // 256) * 256
+    if total_k_bound is not None:
+        # Tiles start at each row's packed offset, not a multiple of 256.
+        # Any row's final tile ends at most 255 tokens past the total.
+        capacity = min(capacity, total_k_bound + 255)
     gathered_k = torch.zeros((capacity, k.shape[2], k.shape[3]), device=k.device, dtype=k.dtype)
     gathered_v = torch.zeros_like(gathered_k)
-    cuk = torch.zeros_like(cuq)
-    torch.cumsum(kwargs["seqused_k"], dim=0, out=cuk[1:])
+    cuk = _kv_offsets(cuq, kwargs["seqused_k"], offsets)
     # Each head slice has a contiguous page/content plane. The official C++
     # helper retains actual page and destination token strides.
     for head in range(k.shape[2]):

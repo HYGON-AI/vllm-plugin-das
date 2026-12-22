@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from test_pcp_merge_contracts import prefill_runtime_targets  # noqa: F401
 
 hcu_config = _adapter_module('hcu_config')
 from hcu_adapter.kernels import pcp_fork, pcp_rope_policy
@@ -276,6 +277,35 @@ def test_owned_prefill_routes_q_and_keeps_native_kv(monkeypatch, isolated_q_rope
         assert torch.count_nonzero(q) == 0
 
 
+@pytest.mark.parametrize("route", ["fresh", "continued", "missing", "unknown", "replay", "expired"])
+@pytest.mark.parametrize("width", [None, 4, 8])
+def test_layer_split_short_extend_requires_current_prefill_plan(monkeypatch, route, width):
+    from hcu_vllm_das import dsa_cache_layer_split
+    monkeypatch.setattr(dsa_cache_layer_split, "_state", (width, (), 0) if width else None)
+    from hcu_vllm_das.dsa_prefill_pages import PrefillPages, prefill_pages_scope
+    from hcu_vllm_das.v41_pcp_layer_split import LayerSplitAttentionMixin
+
+    prefix = "layer.swa_cache"
+    layer = SimpleNamespace(swa_cache_layer=SimpleNamespace(prefix=prefix))
+    metadata = {prefix: SimpleNamespace(num_decode_tokens=6, num_prefill_tokens=4096)}
+    pages = PrefillPages({prefix: ()}, {}, transport_only=route == "continued")
+    if route != "unknown":
+        pages.swa_history_by_prefix[prefix] = None
+    if route == "replay":
+        pages.swa_replay_by_prefix[prefix] = ()
+        pages.swa_replay_history_by_prefix[prefix] = ()
+        replay = SimpleNamespace(forward_context=SimpleNamespace(attn_metadata=metadata))
+        pages.replay_layers = SimpleNamespace(first_swa_prefix="first", replay_batch=replay)
+    check = LayerSplitAttentionMixin._pcp_short_extends_are_prefill
+    with prefill_pages_scope(None if route == "missing" else pages):
+        if route != "expired":
+            assert check(layer, metadata) == (width == 8 and route in ("fresh", "continued"))
+    assert not check(layer, metadata)
+    assert metadata[prefix].num_decode_tokens == 6
+
+
+# Activation also publishes process-wide prefill hooks. Restore them at teardown.
+@pytest.mark.usefixtures("prefill_runtime_targets")
 @pytest.mark.parametrize("change", ["policy", "provider"])
 def test_plugin_owner_latches_q_rope_binding_drift(monkeypatch, isolated_q_rope, change):
     from hcu_adapter.extensions import ExtensionCommitError, ExtensionContext
@@ -336,3 +366,137 @@ def test_loader_preserves_forward_q_rounding(monkeypatch):
         assert calls == [(("rope", "positions", "table"), {"fuse_cosine": False})]
     finally:
         pcp_q_rope.load_operator.cache_clear()
+
+
+@pytest.mark.parametrize("case", [
+    "owner_prefill",
+    "non_owner_prefill",
+    "non_owner_bare",
+    "owner_replay",
+    "owner_mirrored_replay",
+])
+def test_layer_split_non_owner_copied_swa_metadata_excludes_short_extend(monkeypatch, case):
+    from vllm.forward_context import override_forward_context
+    from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+    from hcu_vllm_das import dsa_cache_layer_split
+    from hcu_vllm_das.dsa_prefill_pages import PrefillPages, prefill_pages_scope
+    from hcu_vllm_das.v41_pcp_layer_split import LayerSplitAttentionMixin
+
+    cls = pcp_fork.build_classes()["attention"]
+
+    class SyntheticLayerSplit(LayerSplitAttentionMixin, cls):
+        pass
+
+    prefix = "model.layers.0.attn.swa_cache"
+    layer = SyntheticLayerSplit.__new__(SyntheticLayerSplit)
+    torch.nn.Module.__init__(layer)
+    layer.swa_cache_layer = SimpleNamespace(
+        prefix=prefix, kv_cache=torch.zeros(1, 64, 584, dtype=torch.uint8))
+    layer.rotary_emb = SimpleNamespace(is_neox_style=False, cos_sin_cache=torch.ones(257, 64))
+    layer.use_pcp = True
+    layer.kv_mxfp8 = False
+    layer.kv_cache_torch_dtype = torch.uint8
+    layer.n_local_heads = layer.padded_heads = 64
+    layer.rope_head_dim = 64
+    layer._initialize_q_rope = None
+
+    calls = []
+    short_extend_calls = []
+
+    def fake_prepare(q, positions, cos_sin):
+        calls.append("prepare")
+        return lambda *a, **kw: calls.append("rotate")
+
+    fake_prepare.short_extend = lambda q, positions, cos_sin: short_extend_calls.append(q.shape[0])
+    layer._prepare_q_rope = fake_prepare
+    layer._packed_query = lambda tensor, *args: calls.append(("tile", tensor.shape[0])) or tensor
+    from vllm import distributed
+    monkeypatch.setattr(cls, "accepts_unnormed_unroped_query", property(lambda self: False))
+    monkeypatch.setattr(
+        DeepseekV41ROCMAiterMLAAttention,
+        "_fused_qnorm_rope_kv_insert",
+        lambda self, q, kv, positions, meta: (calls.append(("native", meta is base_meta)), q)[1],
+    )
+    monkeypatch.setattr(distributed, "get_pcp_group", lambda: SimpleNamespace(
+        all_gather=lambda tensor, dim: calls.append("gather") or tensor))
+    monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert",
+                        lambda *args: calls.append("insert"), raising=False)
+
+    pos = torch.arange(257)
+    swa = SimpleNamespace(
+        num_prefill_tokens=251,
+        num_decode_tokens=6,
+        cache_slot_mapping=torch.arange(257, dtype=torch.int32),
+        cache_positions=pos,
+        block_size=64,
+    )
+    base_meta = {prefix: swa}
+    if case.startswith("non_owner"):
+        # On a non-owner PCP rank, this rank does not own `prefix` in `by_prefix`,
+        # so LayerSplit copies metadata via `owner_swa_write_metadata`.
+        pages = PrefillPages({}, {})
+    else:
+        pages = PrefillPages({prefix: ()}, {})
+        pages.swa_history_by_prefix[prefix] = None
+    if case in ("owner_replay", "owner_mirrored_replay"):
+        replay = SimpleNamespace(forward_context=SimpleNamespace(attn_metadata=base_meta))
+        pages.replay_layers = SimpleNamespace(first_swa_prefix="other", replay_batch=replay)
+        if case == "owner_mirrored_replay":
+            pages.swa_replay_by_prefix[prefix] = ()
+            pages.swa_replay_history_by_prefix[prefix] = ()
+
+    owner_rank = dsa_cache_layer_split.swa_cache_owner_rank(prefix, 8)
+    rank = owner_rank if case.startswith("owner") else 1 - owner_rank
+    monkeypatch.setattr(dsa_cache_layer_split, "_state", (8, 0, rank))
+    monkeypatch.setattr(pcp_fork, "_forward_context_resolver", None)
+
+    q = torch.zeros(257, 64, 512, dtype=torch.bfloat16)
+    kv = torch.zeros(257, 512, dtype=torch.bfloat16)
+
+    with prefill_pages_scope(pages):
+        if case == "non_owner_bare":
+            layer._fused_qnorm_rope_kv_insert(q, kv, pos, base_meta)
+        else:
+            with override_forward_context(SimpleNamespace(attn_metadata=base_meta)):
+                layer._fused_qnorm_rope_kv_insert(q, kv, pos, base_meta)
+
+    if case == "owner_prefill":
+        assert calls == ["prepare", "gather", "insert"]
+        assert short_extend_calls == [257]
+        assert pages.local_swa_write == (prefix, base_meta)
+    elif case == "owner_mirrored_replay":
+        assert calls == ["native"] or calls == [("native", True)]
+        assert short_extend_calls == []
+    else:
+        assert calls == [("native", case == "owner_replay")]
+        assert short_extend_calls == []
+        assert pages.local_swa_write is None
+
+
+@pytest.mark.parametrize("rows", [257, 320])
+def test_packed_launch_uses_query_device_and_restores_caller(monkeypatch, rows):
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+
+    current = 0
+    streams = {0: "caller", 3: "non-default"}
+    launches = []
+
+    @contextmanager
+    def device(target):
+        nonlocal current
+        previous, current = current, target.index
+        try:
+            yield
+        finally:
+            current = previous
+
+    kernel = MagicMock()
+    kernel.__getitem__.return_value.side_effect = lambda *a, **kw: launches.append(
+        (current, streams[current]))
+    monkeypatch.setattr(torch.cuda, "device", device)
+    monkeypatch.setattr(pcp_q_rope, "_packed_forward_kernel", kernel)
+    q = SimpleNamespace(shape=(rows, 8), device=torch.device("cuda:3"))
+    pcp_q_rope._packed_forward(q, object(), object())
+    kernel.__getitem__.assert_called_once_with((rows * 8,))
+    assert launches == [(3, "non-default")] and current == 0

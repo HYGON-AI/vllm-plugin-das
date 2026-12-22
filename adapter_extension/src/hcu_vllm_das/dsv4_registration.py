@@ -5,6 +5,7 @@ from threading import RLock
 
 _MODELS = {
     "DeepseekV4ForCausalLM": "DeepseekV4ForCausalLM",
+    "DeepSeekV4MTPModel": "DeepSeekV4MTP",
     "DSparkDraftModel": "DSparkDeepseekV4ForCausalLM",
 }
 _QUANT_CONFIGS = {

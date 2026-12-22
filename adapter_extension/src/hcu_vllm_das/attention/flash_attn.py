@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from importlib import import_module
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from vllm.config import get_current_vllm_config_or_none
@@ -14,6 +14,9 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadata,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
+
+if TYPE_CHECKING:
+    from .prefill_gather import GatherOffsets
 
 _FA4_ONLY_ARGUMENTS = ("dynamic_causal", "mask_mod", "aux_tensors")
 _E5M2_KV_CACHE_DTYPE = "fp8_e5m2"
@@ -258,6 +261,41 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         key_cache, value_cache = self._get_kv_cache_views(kv_cache)
         descale_shape = (attn_metadata.query_start_loc.shape[0] - 1, self.num_kv_heads)
         uses_fp8 = self.kv_cache_dtype in (_E5M2_KV_CACHE_DTYPE, _E4M3_KV_CACHE_DTYPE)
+        # Check physical pages here: the manager's block size may be larger.
+        split = getattr(attn_metadata, "_hcu_mixed_pd", None)
+        if (
+            split is not None
+            and self.head_size == 256
+            and not uses_fp8
+            and kv_cache.shape[2] == _KERNEL_BLOCK_SIZE
+            and query.dtype == kv_cache.dtype
+            and query.dtype in (torch.bfloat16, torch.float16)
+            and self.alibi_slopes is None
+            and self.logits_soft_cap == 0
+        ):
+            # Use the same cache views for both segments, including shared KV.
+            # The existing dispatcher owns PA remapping and short-prefill guards.
+            d, n = split.decodes, split.requests
+            batch_max_k = attn_metadata.max_seq_len
+            for rows, span, offsets, max_q, max_k in (
+                (slice(d), slice(d), attn_metadata.query_start_loc[: d + 1], 1, batch_max_k),
+                (slice(d, n), slice(d, tokens), split.prefill_offsets,
+                 split.prefill_max, split.prefill_max_k),
+            ):
+                self._run_flash_attention(
+                    q=query[span], k=key_cache, v=value_cache, out=output[span],
+                    cu_seqlens_q=offsets, max_seqlen_q=max_q,
+                    seqused_k=attn_metadata.seq_lens[rows],
+                    max_seqlen_k=max_k if max_k is not None else batch_max_k,
+                    allow_gather=max_k is not None,
+                    total_k_bound=split.prefill_total_k_bound if max_q > 1 else None,
+                    gather_k_offsets=split.prefill_k_offsets if max_q > 1 else None,
+                    block_table=attn_metadata.block_table[rows],
+                    softmax_scale=self.scale, causal=True, alibi_slopes=None,
+                    window_size=(-1, -1), softcap=0.0,
+                    q_descale=None, k_descale=None, v_descale=None,
+                )
+            return output
         self._run_flash_attention(
             q=query[:tokens],
             k=key_cache,
@@ -267,6 +305,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             max_seqlen_q=attn_metadata.max_query_len,
             seqused_k=attn_metadata.seq_lens,
             max_seqlen_k=attn_metadata.max_seq_len,
+            gather_k_offsets=getattr(attn_metadata, "_hcu_gather_k_offsets", None),
             block_table=attn_metadata.block_table,
             softmax_scale=self.scale,
             causal=True,
@@ -403,20 +442,29 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             layer._v_scale,
         )
 
-    def _run_flash_attention(self, **kwargs: Any) -> Any:
+    def _run_flash_attention(
+        self,
+        *,
+        allow_gather: bool = True,
+        total_k_bound: int | None = None,
+        gather_k_offsets: GatherOffsets | None = None,
+        **kwargs: Any,
+    ) -> Any:
         for name in _FA4_ONLY_ARGUMENTS:
             value = kwargs.pop(name, None)
             if value is not None:
                 raise NotImplementedError(
                     f"HCU FlashAttention FA2 does not support {name}"
                 )
-        if (getattr(self, "_prefill_gather_enabled", False)
+        if (allow_gather and getattr(self, "_prefill_gather_enabled", False)
                 and self.kv_cache_dtype != _E5M2_KV_CACHE_DTYPE):
             from hcu_vllm_das.attention import prefill_gather
 
             layout = _layout_name(self.kv_cache_layout)
             if prefill_gather.can_run(kwargs, layout):
-                return prefill_gather.run(_vendor_varlen_func(), kwargs, layout)
+                return prefill_gather.run(
+                    _vendor_varlen_func(), kwargs, layout, total_k_bound, gather_k_offsets
+                )
         max_query_len = kwargs.get("max_seqlen_q")
         query = kwargs.get("q")
         cu_query_lens = kwargs.get("cu_seqlens_q")
@@ -592,6 +640,16 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
     def get_preferred_block_size(cls, default_block_size: int) -> int:
         del default_block_size
         return _KERNEL_BLOCK_SIZE
+
+    @staticmethod
+    def get_builder_cls():
+        from hcu_vllm_das.environment import prefill_gather_enabled, split_pd_enabled
+
+        if not (split_pd_enabled() or prefill_gather_enabled()):
+            return FlashAttentionBackend.get_builder_cls()
+        from hcu_vllm_das.attention.mixed_pd import HcuMixedPDMetadataBuilder
+
+        return HcuMixedPDMetadataBuilder
 
     @staticmethod
     def get_impl_cls() -> type[HcuFlashAttentionImpl]:

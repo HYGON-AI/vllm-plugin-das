@@ -160,6 +160,8 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
         assert "hcu_vllm_das/quantization/minimax_m2_activation.py" in names
         assert "hcu_vllm_das/quantization/minimax_m2_channel_fp8.py" in names
         assert prefill_kernel in names
+        assert "hcu_vllm_das/qwen4_gdn_replay.py" in names
+        assert "hcu_vllm_das/csrc/qwen4_gdn_replay.hip" in names
         assert "hcu_vllm_das/attention/qwen4_graph_dispatch.py" in names
         assert "triton_tmp_dir/minimax31_decode_remap.py" in names
         assert "triton_tmp_dir/minimax31_dspark_attention.py" in names

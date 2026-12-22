@@ -142,10 +142,13 @@ class HcuV41SparseAttnIndexer(_api['base']):
         if self._hcu_fp4:
             import torch
             from vllm import envs
+            from .dsv41.prefill_defaults import indexer_logits_default, use_prefill_kernels
+            from .environment import configure_prefill_top512
             from .fp4_indexer_lightop import decode_rows, staging_plan
             from .fp4_workspace import bounded_prefill_rows, uses_bounded_workspace
             cfg = current_config()
-            self.fp4_max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024**2
+            self.fp4_max_logits_bytes = (
+                indexer_logits_default(cfg) or envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024**2)
             self.fp4_decode_rows = min(
                 cfg.scheduler_config.max_num_batched_tokens,
                 decode_rows(cfg))
@@ -168,6 +171,8 @@ class HcuV41SparseAttnIndexer(_api['base']):
                 cfg, self.max_model_len, self.compress_ratio,
                 fused=supports_staging_device(torch.device(cfg.device_config.device)),
             )
+            self.fp4_prefill_default = use_prefill_kernels(cfg)
+            configure_prefill_top512(torch.device(device), self.fp4_prefill_default)
 
     def _fp4_preflight(self, cfg):
         from .fp4_indexer import preflight

@@ -9,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import ClassVar, Generic, TypeVar
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -856,7 +857,7 @@ def test_opt_in_prefill_composition_keeps_decode_fp8_and_capacity_fallbacks(monk
     impl._prefill_gather_enabled=True
     calls=[]
     monkeypatch.setattr(flash,'_vendor_varlen_func',lambda:lambda **kw:calls.append(('vendor',kw)))
-    monkeypatch.setattr(prefill_gather,'run',lambda vendor,kw,layout:calls.append(('gather',kw)))
+    monkeypatch.setattr(prefill_gather,'run',lambda vendor,kw,layout,bound,cuk:calls.append(('gather',kw)))
     nq=1 if mode=='decode' else 4
     if mode=='fp8':
         impl.kv_cache_dtype='fp8_e5m2'
@@ -1099,3 +1100,329 @@ def test_non_m3_bf16_retains_64_token_kernel(monkeypatch, model_type, architectu
     monkeypatch.setattr(flash, "get_current_vllm_config_or_none", lambda: None)
     assert flash.HcuFlashAttentionBackend.get_supported_kernel_block_sizes(
         SimpleNamespace(dtype=torch.bfloat16)) == [64]
+
+
+class _CoreBuilder:
+    support = SimpleNamespace(ALWAYS=object(), UNIFORM_BATCH=object(), NEVER=object())
+
+    def __init__(self, spec, names, config, device):
+        self.reorder_batch_threshold = None
+
+    @classmethod
+    def get_cudagraph_support(cls, config, spec):
+        return config.graph_support
+
+    def _init_reorder_batch_threshold(self, reorder_batch_threshold):
+        self.reorder_batch_threshold = reorder_batch_threshold
+
+    def build(self, prefix, common, fast_build=False):
+        return SimpleNamespace(**vars(common.result))
+
+
+def _mixed_backend(monkeypatch, layout="LBNHC"):
+    flash = load_flash_attention(monkeypatch, kv_cache_layout=layout)
+    core = sys.modules["vllm.v1.attention.backends.flash_attn"]
+    api = sys.modules["vllm.v1.attention.backend"]
+    core.FlashAttentionMetadataBuilder = _CoreBuilder
+    core.FlashAttentionBackend.get_builder_cls = staticmethod(lambda: _CoreBuilder)
+    api.AttentionCGSupport = _CoreBuilder.support
+    monkeypatch.delitem(sys.modules, "hcu_vllm_das.attention.mixed_pd", raising=False)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", "1")
+    config = SimpleNamespace(
+        graph_support=_CoreBuilder.support.ALWAYS,
+        speculative_config=None,
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=1
+        ),
+    )
+    spec = SimpleNamespace(head_size=256, dtype=torch.bfloat16, block_size=1088)
+    return flash, config, spec
+
+
+def _mixed_batch(offsets):
+    starts = torch.tensor(offsets, dtype=torch.int32)
+    batch = metadata(offsets[-1])
+    batch.query_start_loc = starts
+    batch.seq_lens = torch.arange(65, 65 + len(offsets) - 1, dtype=torch.int32)
+    batch.block_table = torch.arange(len(offsets) * 2 - 2, dtype=torch.int32).view(-1, 2)
+    batch.max_query_len = int(starts.diff().max())
+    batch.max_seq_len = int(batch.seq_lens.max())
+    batch.scheduler_metadata = None
+    return SimpleNamespace(
+        num_reqs=len(offsets) - 1, query_start_loc_cpu=starts, result=batch
+    )
+
+
+def test_split_pd_builder_and_graph_policy(monkeypatch):
+    flash, config, spec = _mixed_backend(monkeypatch)
+    backend = flash.HcuFlashAttentionBackend
+    monkeypatch.delenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD")
+    monkeypatch.delenv("VLLM_HCU_FLASH_PREFILL_GATHER", raising=False)
+    assert backend.get_builder_cls() is _CoreBuilder
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", "1")
+    builder = backend.get_builder_cls()
+    group = SimpleNamespace(kv_cache_specs={"other": object(), "full": spec})
+    support = _CoreBuilder.support
+    assert builder.get_cudagraph_support(config, group) is support.UNIFORM_BATCH
+    assert builder(spec, [], config, "cpu").reorder_batch_threshold == 1
+    config.graph_support = support.NEVER
+    assert builder.get_cudagraph_support(config, spec) is support.NEVER
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    monkeypatch.setenv("VLLM_HCU_FLASH_PREFILL_GATHER", "1")
+    assert backend.get_builder_cls() is _CoreBuilder
+
+
+def _gather_builder_and_calls(monkeypatch, split):
+    flash, config, spec = _mixed_backend(monkeypatch, "LBHNC")
+    monkeypatch.setenv("VLLM_HCU_FLASH_PREFILL_GATHER", "1")
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", str(int(split)))
+    cls = flash.HcuFlashAttentionBackend.get_builder_cls()
+    builder = cls(spec, [], config, "cpu")
+    if not split:
+        assert cls.get_cudagraph_support(config, spec) is _CoreBuilder.support.ALWAYS
+        assert builder.reorder_batch_threshold is None
+
+    gathered = []
+
+    def vendor(**kw):
+        assert "gather_k_offsets" not in kw
+        if "cu_seqlens_k" in kw:
+            gathered.append(kw["cu_seqlens_k"])
+        return kw["out"]
+
+    ops = SimpleNamespace(cp_gather_cache=lambda *args: None)
+    monkeypatch.setitem(sys.modules, "vllm._custom_ops", ops)
+    monkeypatch.setattr(flash, "_vendor_varlen_func", lambda: vendor)
+    return flash, builder, gathered
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("pure", [False, True])
+def test_gather_reuses_only_this_batch_and_row_range(monkeypatch, split, pure):
+    flash, builder, gathered = _gather_builder_and_calls(monkeypatch, split)
+    common = _mixed_batch([0, 2, 7, 7] if pure else [0, 1, 4, 7])
+    common.seq_lens_cpu_upper_bound = torch.full((3,), 67, dtype=torch.int32)
+    cache = torch.zeros(6, 2, 64, 512, dtype=torch.bfloat16)
+    q = torch.zeros(7, 4, 256, dtype=cache.dtype)
+    layers = [make_impl(flash, head_size=256, num_kv_heads=2) for _ in range(2)]
+    for lengths in ([65, 66, 0 if pure else 67], [65, 12, 0 if pure else 7]):
+        # Core reuses the same storage for a new step with different lengths.
+        common.result.seq_lens.copy_(torch.tensor(lengths))
+        with patch.object(torch, "cumsum", wraps=torch.cumsum) as cumsum:
+            meta = builder.build(0, common)
+            for layer in layers:
+                layer.forward(None, q, None, None, cache, meta, torch.empty_like(q))
+            assert cumsum.call_count == 1
+        assert gathered[-1] is gathered[-2]
+        rows = lengths[1:] if split and not pure else lengths
+        assert gathered[-1].tolist() == torch.tensor([0, *rows]).cumsum(0).tolist()
+    assert gathered[0] is not gathered[-1]
+
+
+@pytest.mark.parametrize("case", ["softcap", "alibi", "large_page", "mixed_layers", "oversized"])
+def test_gather_only_builds_offsets_for_ranges_used_by_layers(monkeypatch, case):
+    flash, builder, gathered = _gather_builder_and_calls(monkeypatch, split=True)
+    common = _mixed_batch([0, 1, 4, 7])
+    if case == "oversized":
+        # A suffix would fit, but no layer can split or gather the full batch.
+        common.result.max_seq_len = 131072
+        common.result.seq_lens[0] = common.result.max_seq_len
+        common.seq_lens_cpu_upper_bound = common.result.seq_lens.clone()
+    page = 128 if case == "large_page" else 64
+    cache = torch.zeros(6, 2, page, 512, dtype=torch.bfloat16)
+    q = torch.zeros(7, 4, 256, dtype=cache.dtype)
+    first, second = [make_impl(flash, head_size=256, num_kv_heads=2) for _ in range(2)]
+    if case == "alibi":
+        first.alibi_slopes = torch.ones(4)
+    elif case != "large_page":
+        first.logits_soft_cap = 1.0
+    layers = [first]
+    expected = [] if case == "oversized" else [[0, 65, 131, 198]]
+    if case == "mixed_layers":
+        layers.append(second)
+        expected.append([0, 66, 133])
+    repeats = 10 // len(layers)
+    with patch.object(torch, "cumsum", wraps=torch.cumsum) as cumsum:
+        meta = builder.build(0, common)
+        cumsum.assert_not_called()
+        for layer in layers * repeats:
+            layer.forward(None, q, None, None, cache, meta, torch.empty_like(q))
+        assert cumsum.call_count == len(expected)
+    assert [cu.tolist() for cu in gathered] == expected * repeats
+
+
+@pytest.mark.parametrize("case", ["capture", "fast", "prefix", "spec", "fp8", "decode", "capacity"])
+def test_gather_skips_offset_preparation(monkeypatch, case):
+    flash, config, spec = _mixed_backend(monkeypatch)
+    monkeypatch.setenv("VLLM_HCU_FLASH_PREFILL_GATHER", "1")
+    if case == "spec":
+        config.speculative_config = object()
+    if case == "fp8":
+        spec.dtype = torch.uint8
+    builder = flash.HcuFlashAttentionBackend.get_builder_cls()(spec, [], config, "cpu")
+    common = _mixed_batch([0, 1, 2] if case == "decode" else [0, 1, 6])
+    if case == "capacity":
+        common.result.max_seq_len = 262145
+    if case == "capture":
+        meta = builder.build_for_cudagraph_capture(common)
+    else:
+        meta = builder.build(int(case == "prefix"), common, case == "fast")
+    assert getattr(meta, "_hcu_gather_k_offsets", None) is None
+    split = getattr(meta, "_hcu_mixed_pd", None)
+    assert split is None or split.prefill_k_offsets is None
+
+
+@pytest.mark.parametrize("case", [
+    "d128", "fp8", "window", "pcp", "dcp", "spec", "prefix", "fast_build",
+    "capture", "noncausal", "scheduler", "padding", "decode", "prefill",
+    "empty", "interleaved", "bad_origin",
+])
+def test_split_pd_preserves_core_fallbacks(monkeypatch, case):
+    flash, config, spec = _mixed_backend(monkeypatch)
+    cls = flash.HcuFlashAttentionBackend.get_builder_cls()
+    offsets = {
+        "decode": [0, 1, 2], "prefill": [0, 2, 5], "empty": [0, 1, 6, 6],
+        "interleaved": [0, 1, 5, 6], "bad_origin": [1, 2, 6],
+    }.get(case, [0, 1, 6])
+    common = _mixed_batch(offsets)
+    if case == "d128":
+        spec.head_size = 128
+    elif case == "fp8":
+        spec.dtype = torch.uint8
+    elif case == "window":
+        spec.sliding_window = 64
+    elif case == "spec":
+        config.speculative_config = object()
+    elif case == "pcp":
+        config.parallel_config.prefill_context_parallel_size = 2
+    elif case == "dcp":
+        config.parallel_config.decode_context_parallel_size = 2
+    elif case == "noncausal":
+        common.result.causal = False
+    elif case == "scheduler":
+        common.result.scheduler_metadata = torch.ones(1)
+    elif case == "padding":
+        common.result.num_actual_tokens += 1
+    builder = cls(spec, [], config, "cpu")
+    if case == "capture":
+        result = builder.build_for_cudagraph_capture(common)
+    else:
+        result = builder.build(int(case == "prefix"), common, case == "fast_build")
+    assert getattr(result, "_hcu_mixed_pd", None) is None
+
+
+@pytest.mark.parametrize("layout", ["LBNHC", "LBHNC"])
+@pytest.mark.parametrize("case", ["mixed", "large_page", "softcap", "alibi", "dtype"])
+def test_split_pd_slices_only_real_rows_and_keeps_shared_cache(monkeypatch, layout, case):
+    flash, config, spec = _mixed_backend(monkeypatch, layout)
+    builder = flash.HcuFlashAttentionBackend.get_builder_cls()(spec, [], config, "cpu")
+    common = _mixed_batch([0, 1, 2, 7, 10])
+    batch = builder.build(0, common)
+    impl = make_impl(flash, head_size=256, num_kv_heads=2, kv_sharing_target_layer_name="producer")
+    if case == "softcap":
+        impl.logits_soft_cap = 1.0
+    if case == "alibi":
+        impl.alibi_slopes = torch.ones(4)
+    page = 128 if case == "large_page" else 64
+    dtype = torch.float16 if case == "dtype" else torch.bfloat16
+    cache = torch.zeros(8, 2, page, 512, dtype=dtype)
+    if layout == "LBNHC":
+        cache = cache.transpose(1, 2).contiguous().transpose(1, 2)
+    q = torch.zeros(12, 4, 256, dtype=torch.bfloat16)
+    out = torch.full_like(q, -1)
+    calls = []
+
+    def record(**kw):
+        calls.append(kw)
+        assert kw["k"].data_ptr() == cache.data_ptr()
+        assert kw["v"].storage_offset() == page * 2 * 256
+        kw["out"].fill_(len(calls))
+
+    monkeypatch.setattr(impl, "_run_flash_attention", record)
+    assert impl.forward(None, q, None, None, cache, batch, out) is out
+    assert torch.all(out[10:] == -1)
+    if case != "mixed":
+        assert len(calls) == 1 and calls[0]["block_table"] is batch.block_table
+        return
+    assert [call["max_seqlen_q"] for call in calls] == [1, 5]
+    assert torch.all(out[:2] == 1) and torch.all(out[2:10] == 2)
+    for call, rows, offsets in (
+        (calls[0], slice(2), [0, 1, 2]), (calls[1], slice(2, 4), [0, 5, 8])
+    ):
+        assert call["cu_seqlens_q"].tolist() == offsets
+        torch.testing.assert_close(call["block_table"], batch.block_table[rows])
+        torch.testing.assert_close(call["seqused_k"], batch.seq_lens[rows])
+
+
+@pytest.mark.parametrize("layout", ["LBNHC", "LBHNC"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "lengths,bounds,max_k,capacity",
+    [
+        ([2], [2], 2, 256),
+        ([514], [514], 514, 768),
+        ([514, 3], [520, 3], 520, 778),
+        ([3, 514], [3, 514], 514, 772),
+        ([767, 257], [767, 257], 767, 1279),  # 1024 valid tokens, full 255-token tail
+        ([514, 514], [514, 514], 514, 1282),  # Never grow the old capacity.
+        ([4096, 3, 2], [4096, 3, 2], 4096, 4356),
+        ([87382, 3, 2], [87382, 3, 2], 87382, None),  # Keep original admission.
+        ([2], None, 131072, None),
+        ([514], [1], 131072, None),
+    ],
+)
+def test_split_pd_bounds_prefill_gather(
+    monkeypatch, layout, dtype, lengths, bounds, max_k, capacity
+):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_FLASH_PREFILL_GATHER", "1")
+    flash, config, spec = _mixed_backend(monkeypatch, layout)
+    spec.dtype = dtype
+    builder = flash.HcuFlashAttentionBackend.get_builder_cls()(spec, [], config, "cpu")
+    common = _mixed_batch([0, 1, 2, *range(4, 4 + 2 * len(lengths), 2)])
+    batch = common.result
+    batch.seq_lens = torch.tensor([131072, 64, *lengths], dtype=torch.int32)
+    batch.max_seq_len = 131072
+    batch.block_table = torch.zeros(common.num_reqs, 2048, dtype=torch.int32)
+    if bounds is not None:
+        # Neither the long decode nor trailing graph padding belongs to prefill.
+        common.seq_lens_cpu_upper_bound = torch.tensor(
+            [131072, 64, *bounds, 131072], dtype=torch.int32
+        )
+    meta = builder.build(0, common)
+    impl = make_impl(flash, head_size=256, num_kv_heads=2)
+    cache = torch.ones(1, 2, 64, 512, dtype=dtype)
+    if layout == "LBNHC":
+        cache = cache.transpose(1, 2).contiguous().transpose(1, 2)
+    q = torch.zeros(batch.num_actual_tokens + 2, 4, 256, dtype=dtype)
+    out = torch.full_like(q, -1)
+    calls = []
+
+    def gather(src, dst, table, cu, rows):
+        assert rows == len(lengths)
+        dst[: int(cu[-1])].copy_(src[0, 0])
+
+    def vendor(**kw):
+        assert "total_k_bound" not in kw
+        calls.append(kw)
+        return kw["out"].fill_(len(calls))
+
+    ops = SimpleNamespace(cp_gather_cache=gather)
+    monkeypatch.setitem(sys.modules, "vllm._custom_ops", ops)
+    monkeypatch.setattr(flash, "_vendor_varlen_func", lambda: vendor)
+    assert impl.forward(None, q, None, None, cache, meta, out) is out
+    decode, prefill = calls
+    assert decode["max_seqlen_k"] == 131072 and "block_table" in decode
+    assert prefill["max_seqlen_k"] == max_k
+    assert torch.all(out[:2] == 1) and torch.all(out[2:-2] == 2)
+    assert torch.all(out[-2:] == -1)
+    if capacity is None:
+        assert "block_table" in prefill and "cu_seqlens_k" not in prefill
+        return
+    expected = torch.tensor([0, *lengths]).cumsum(0)
+    assert prefill["cu_seqlens_k"].tolist() == expected.tolist()
+    for name in ("k", "v"):
+        assert prefill[name].shape == (capacity, 2, 256)
+        assert torch.all(prefill[name][: sum(lengths)] == 1)
+        assert torch.count_nonzero(prefill[name][sum(lengths) :]) == 0

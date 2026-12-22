@@ -75,14 +75,39 @@ class _SparsePending:
         self.swa = None
 
 
-def _alloc_source_buffer(source, out):
+def _alloc_source_buffer(source, out, key):
+    import os
     size = out.numel() * out.element_size()
-    if size <= _BUDGET - source.used:
-        try:
-            return torch.empty_like(out, memory_format=torch.contiguous_format), size
-        except torch.OutOfMemoryError:
-            return None, 0
-    return None, 0
+    raw = os.environ.get('HCU_DSV41_PREFILL_KV_BUDGET_MB')
+    try:
+        budget = max(0, int(raw)) * 1024**2 if raw else 2 * _BUDGET
+    except ValueError:
+        budget = 2 * _BUDGET
+    if not budget or size > budget - source.used:
+        return None, 0
+    # Existing sources may predate this policy. Avoid retaining selector objects.
+    if not hasattr(source, 'blocked_keys'):
+        source.blocked_keys = set()
+    if key in source.blocked_keys:
+        return None, 0
+    if out.is_cuda:
+        free, _ = torch.cuda.mem_get_info(out.device)
+        # Large contiguous requests cannot count on fragmented allocator slack.
+        # Suppress retries for this source and block-table layout only.
+        if size > _BUDGET:
+            if free < size + 2 * _BUDGET:
+                source.blocked_keys.add(key)
+                return None, 0
+        elif free < size + _BUDGET:
+            cached = max(0, torch.cuda.memory_reserved(out.device)
+                         - torch.cuda.memory_allocated(out.device))
+            if free + cached < size + _BUDGET:
+                return None, 0
+    try:
+        return torch.empty_like(out, memory_format=torch.contiguous_format), size
+    except torch.OutOfMemoryError:
+        source.blocked_keys.add(key)
+        return None, 0
 
 
 def _gather(out, k_cache, seq_lens, gather_lens, block_table, block_size, offset,
@@ -111,7 +136,7 @@ def _gather(out, k_cache, seq_lens, gather_lens, block_table, block_size, offset
             )
             state.pending_swa = None
             return
-        buf, size = _alloc_source_buffer(source, out)
+        buf, size = _alloc_source_buffer(source, out, key)
         if buf is not None:
             original(buf, k_cache, seq_lens, gather_lens, block_table, block_size,
                      offset, use_fnuz, max_gather_len)
@@ -149,7 +174,7 @@ def _flush_prepared_pending(state, combined_indices, combined_lens, topk, select
     else:
         has_batch = _selector_context().get() is not None
         if has_batch:
-            buf, size = _alloc_source_buffer(source, out)
+            buf, size = _alloc_source_buffer(source, out, dense_key)
         else:
             buf, size = None, 0
         target = buf if buf is not None else out
@@ -163,7 +188,7 @@ def _flush_prepared_pending(state, combined_indices, combined_lens, topk, select
         )
         if not used_sparse:
             if not has_batch:
-                buf, size = _alloc_source_buffer(source, out)
+                buf, size = _alloc_source_buffer(source, out, dense_key)
                 target = buf if buf is not None else out
             original(target, k_cache, seq_lens, None, block_table, block_size,
                      0, False, max_gather_len)

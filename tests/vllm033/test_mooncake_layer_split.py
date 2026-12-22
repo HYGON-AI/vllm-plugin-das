@@ -272,8 +272,8 @@ def test_async_handoff_can_publish_while_next_forward_is_in_flight(monkeypatch, 
 
             publish = worker._publish_prefill_handoff
 
-            async def published(message, publish=publish, done=completions[rank]):
-                await publish(message)
+            async def published(message, registration, publish=publish, done=completions[rank]):
+                await publish(message, registration)
                 done.set()
 
             worker._prefill_handoff._publish = published
@@ -960,11 +960,12 @@ def test_l3_native_hash_unit_can_cover_multiple_swa_pages():
     assert scheduler.loads[reader.request_id].pages == saved
 
 
-def test_pcp_bootstrap_elects_only_rank_zero_without_mutating_config(monkeypatch):
+@pytest.mark.parametrize("options", [{}, {"hcu_sender_wait_slots": 1}, {"hcu_sender_wait_slots": 160}])
+def test_pcp_bootstrap_elects_only_rank_zero_without_mutating_config(monkeypatch, options):
     cfg = config()
     cfg.model_config.use_mla = True
     cfg.kv_transfer_config = KVTransferConfig(kv_connector=m.CONNECTOR,
-        kv_connector_module_path=m.MODULE, kv_role='kv_producer')
+        kv_connector_module_path=m.MODULE, kv_role='kv_producer', kv_connector_extra_config=options.copy())
     plan = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
         cfg, hybrid_groups(), 7)
     started = []
@@ -980,7 +981,8 @@ def test_pcp_bootstrap_elects_only_rank_zero_without_mutating_config(monkeypatch
         monkeypatch.setattr(m, 'get_pcp_group', lambda: NS(rank_in_group=rank))
         worker = m.OwnerWorker(cfg, 'p', plan)
         assert worker.pcp_rank == rank and worker.pcp_size == 8
-        assert cfg.kv_transfer_config.kv_connector_extra_config == {}
+        assert cfg.kv_transfer_config.kv_connector_extra_config == options
+        assert worker._max_deferred_pulls == options.get('hcu_sender_wait_slots', m.MAX_DEFERRED_PULLS)
         worker.shutdown()
     assert len(started) == 1
 
@@ -1055,6 +1057,10 @@ def test_legacy_payload_only_retires_anonymous_waiters(cpu_sender, monkeypatch, 
 
 @pytest.fixture
 def cpu_sender():
+    return make_cpu_sender()
+
+
+def make_cpu_sender():
     worker = bare_worker()
     worker.transfer_topo = NS(handshake_target_ranks=lambda _: [0], local_replicates_kv_cache=True)
     worker.opaque_packed_storages = set()
@@ -1244,8 +1250,8 @@ def test_stopping_sender_drains_active_copy(cpu_sender, path, copy_status):
             assert resume.wait(5)
             return copy_status
 
-        async def descriptors(ready, *_, descriptor_owners):
-            descriptor_owners.add('A')
+        async def descriptors(ready, *_, descriptor_spans):
+            descriptor_spans['A'] = slice(0, 1)
             assert [req for req, _ in ready] == ['A']
             return [1], [2], [1], [], None
 
@@ -1347,6 +1353,77 @@ def test_saturated_sender_queue_processes_releases(cpu_sender, monkeypatch, wait
             await asyncio.gather(*workers, return_exceptions=True)
 
     monkeypatch.setattr(m.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 30)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["release", "release_all", "replace", "cancel"])
+def test_revalidate_payloads_after_descriptor_build(cpu_sender, monkeypatch, action):
+    async def run():
+        worker = cpu_sender
+        worker.sender_loop = asyncio.get_running_loop()
+        worker.kv_cache_config = NS(transfer_groups=[NS(kv_cache_spec=object())])
+        worker._cache_page_count = lambda name: 64
+        worker._get_sender_transfer_plan = lambda **kw: (True, 0, 0, 64)
+
+        def region(base):
+            return NS(layer_name='layer', group_index=0, base_addr=base,
+                      block_len=64, kv_block_len=64)
+
+        regions = [region(1024)], m.PeerRegions([region(2048)], 1)
+        await record_sender_pages(worker, a=[], b=[])
+        await record_sender_pages(worker, a=[[1, 3]], b=[[4, 5]])
+        meta = m.core.MooncakeXferMetadata('localhost', 1, 1, 0, {
+            'A': ('a', [[7, 9]]), 'B': ('b', [[10, 11]])}, [], [], [])
+        sends = worker._reserve_payloads(meta)
+        a, b = sends.values()
+        grant = NS(cancelled=False, writers=set())
+        batch = m._PullBatch(meta, sends, grant)
+        worker._reserved_pull_count = 2
+        started, resume = threading.Event(), threading.Event()
+        build = m._build_owner_transfer_params_sync
+
+        def pause(*args):
+            result = build(*args)
+            started.set()
+            assert resume.wait(10)
+            return result
+
+        monkeypatch.setattr(m, '_build_owner_transfer_params_sync', pause)
+        writes = []
+        worker._send_blocks = lambda peer, *args: writes.append(args) or 0
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker._sender_executor = pool
+            task = asyncio.create_task(worker._write_ready(batch, ['A', 'B'], regions))
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                if action == 'cancel':
+                    grant.cancelled = True
+                elif action == 'replace':
+                    worker.reqs_need_send['a'] = m.core.SendBlockMeta(
+                        'new', 'a', [], asyncio.Event())
+                else:
+                    releases = {'ra': ('a', [])}
+                    if action == 'release_all':
+                        releases['rb'] = ('b', [])
+                    assert worker._classify_pull(releases, set()) == (list(releases), [], [])
+            finally:
+                resume.set()
+            ok, rejected, _ = await task
+        if action in ('cancel', 'release_all'):
+            assert not ok and rejected == ['A', 'B'] and not writes
+        else:
+            assert ok == ['B'] and rejected == ['A']
+            assert writes == [([1024 + 4 * 64], [2048 + 10 * 64], [128])]
+        assert a.sending == b.sending == 0 and not grant.writers
+        for req in ('A', 'B'):
+            worker._settle_payload(batch, req)
+        assert not worker._reserved_pull_count
+        if action in ('release', 'release_all'):
+            assert await worker.fetch_finished_sending_reqs() == {'p-a', 'p-b'}
+            assert not await worker.fetch_finished_sending_reqs()
+        if action == 'replace':
+            assert worker.reqs_need_send['a'].p_req_id == 'new'
+
     asyncio.run(run())
 
 
@@ -1478,11 +1555,11 @@ def test_failed_pull_retires_while_batch_sibling_waits(cpu_sender, monkeypatch, 
         worker._send_blocks = lambda *args: 1
         native_build = worker._build_transfer_params
 
-        async def build(ready, *args, descriptor_owners):
+        async def build(ready, *args, descriptor_spans):
             if [req for req, _ in ready] == ['a']:
-                descriptor_owners.add('a')
+                descriptor_spans['a'] = slice(0, 1)
                 return [1], [2], [1], [], None  # Drive Core's transfer-engine error branch.
-            return await native_build(ready, *args, descriptor_owners=descriptor_owners)
+            return await native_build(ready, *args, descriptor_spans=descriptor_spans)
         worker._build_transfer_params = build
 
         allocation = m.core.MooncakeConnectorMetadata()
