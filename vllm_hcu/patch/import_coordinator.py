@@ -27,7 +27,7 @@ from enum import Enum
 from types import ModuleType
 from typing import Callable, Literal
 
-from ._diagnostics import display_path, import_target
+from ._diagnostics import check_failure, display_path, import_target
 from .runtime_state import PATCH_REGISTRY, LatchedPatchError, PatchRegistry, PatchStatus
 
 
@@ -61,7 +61,7 @@ class OptionalPatchUnavailable(RuntimeError):
     def __init__(self, reason: str) -> None:
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("optional patch reason must be a non-empty string")
-        super().__init__(reason.strip())
+        super().__init__(display_path(reason.strip()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +115,7 @@ class _PostLoadLoader(importlib.abc.Loader):
                 self._delegate.exec_module(module)
         except BaseException as exc:
             self._coordinator._module_load_failed(self._fullname, exc)
+            check_failure(exc)
             raise
         self._coordinator._module_loaded(self._fullname, module)
 
@@ -621,6 +622,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             return
         except BaseException as exc:
             self._registry.mark_failed(entry.patch_id, exc)
+            check_failure(exc)
             raise
         self._registry.mark_applied(
             entry.patch_id,
@@ -643,6 +645,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             module = self._resolve_replacement(entry.payload)
         except BaseException as exc:
             self._registry.mark_failed(entry.patch_id, exc)
+            check_failure(exc)
             raise
         entry.previous_module = _MISSING
         entry.replacement_module = module
@@ -670,6 +673,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                 sys.modules[entry.module_name] = replacement
         except BaseException as exc:
             self._registry.mark_failed(entry.patch_id, exc)
+            check_failure(exc)
             raise
         self._registry.mark_applied(
             entry.patch_id,

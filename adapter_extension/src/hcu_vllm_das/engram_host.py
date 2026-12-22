@@ -25,7 +25,11 @@ class _HipRuntime:
             self.lib = ctypes.CDLL(path)
         except OSError as exc:
             detail = str(exc).lower()
-            if "undefined symbol" in detail or "symbol not found" in detail:
+            if "version" in detail and "not found" in detail:
+                reason = "incompatible runtime version"
+            elif "file too short" in detail:
+                reason = "truncated binary"
+            elif "undefined symbol" in detail or "symbol not found" in detail:
                 reason = "missing symbol or incompatible runtime version"
             elif "elf" in detail or "invalid image" in detail:
                 reason = "incompatible or corrupt binary"
