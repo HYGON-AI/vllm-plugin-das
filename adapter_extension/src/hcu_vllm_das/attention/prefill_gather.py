@@ -4,6 +4,7 @@ No custom gather kernel. Single-token paged decode and FP8 stay on their
 existing paths. Device lengths determine cumulative offsets. Mixed prefill
 can tighten the static allocation using Core's per-row host bounds.
 """
+from dataclasses import dataclass
 from typing import Any, Callable
 
 import torch
@@ -46,9 +47,32 @@ def can_run(kwargs: dict[str, Any], layout: str) -> bool:
     )
 
 
+@dataclass(slots=True)
+class GatherOffsets:
+    """One batch and one row range, populated only if a layer runs Gather."""
+
+    value: torch.Tensor | None = None
+
+
+def _kv_offsets(
+    cuq: torch.Tensor, seq_lens: torch.Tensor, cache: GatherOffsets | None
+) -> torch.Tensor:
+    # Replay needs live lengths. Never read or populate a cache during capture.
+    if cache is not None and cuq.is_cuda and torch.cuda.is_current_stream_capturing():
+        cache = None
+    if cache is not None and cache.value is not None:
+        return cache.value
+    cuk = torch.zeros_like(cuq)
+    torch.cumsum(seq_lens, dim=0, out=cuk[1:])
+    if cache is not None:
+        cache.value = cuk
+    return cuk
+
+
 def run(
     vendor: Callable[..., Any], kwargs: dict[str, Any], layout: str,
     total_k_bound: int | None = None,
+    offsets: GatherOffsets | None = None,
 ) -> Any:
     from vllm._custom_ops import cp_gather_cache
 
@@ -66,8 +90,7 @@ def run(
         capacity = min(capacity, total_k_bound + 255)
     gathered_k = torch.zeros((capacity, k.shape[2], k.shape[3]), device=k.device, dtype=k.dtype)
     gathered_v = torch.zeros_like(gathered_k)
-    cuk = torch.zeros_like(cuq)
-    torch.cumsum(kwargs["seqused_k"], dim=0, out=cuk[1:])
+    cuk = _kv_offsets(cuq, kwargs["seqused_k"], offsets)
     # Each head slice has a contiguous page/content plane. The official C++
     # helper retains actual page and destination token strides.
     for head in range(k.shape[2]):

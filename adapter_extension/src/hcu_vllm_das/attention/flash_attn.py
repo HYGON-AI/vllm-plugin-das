@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from importlib import import_module
 from inspect import signature
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from vllm.config import get_current_vllm_config_or_none
@@ -15,6 +15,9 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadata,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
+
+if TYPE_CHECKING:
+    from .prefill_gather import GatherOffsets
 
 _FA4_ONLY_ARGUMENTS = ("dynamic_causal", "mask_mod", "aux_tensors")
 _E5M2_KV_CACHE_DTYPE = "fp8_e5m2"
@@ -303,6 +306,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
                     max_seqlen_k=max_k if max_k is not None else batch_max_k,
                     allow_gather=max_k is not None,
                     total_k_bound=split.prefill_total_k_bound if max_q > 1 else None,
+                    gather_k_offsets=split.prefill_k_offsets if max_q > 1 else None,
                     block_table=attn_metadata.block_table[rows],
                     softmax_scale=self.scale, causal=True, alibi_slopes=None,
                     window_size=(-1, -1), softcap=0.0,
@@ -318,6 +322,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             max_seqlen_q=attn_metadata.max_query_len,
             seqused_k=attn_metadata.seq_lens,
             max_seqlen_k=attn_metadata.max_seq_len,
+            gather_k_offsets=getattr(attn_metadata, "_hcu_gather_k_offsets", None),
             block_table=attn_metadata.block_table,
             softmax_scale=self.scale,
             causal=True,
@@ -397,7 +402,12 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         )
 
     def _run_flash_attention(
-        self, *, allow_gather: bool = True, total_k_bound: int | None = None, **kwargs: Any
+        self,
+        *,
+        allow_gather: bool = True,
+        total_k_bound: int | None = None,
+        gather_k_offsets: GatherOffsets | None = None,
+        **kwargs: Any,
     ) -> Any:
         for name in _FA4_ONLY_ARGUMENTS:
             value = kwargs.pop(name, None)
@@ -411,7 +421,9 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
 
             layout = _layout_name(self.kv_cache_layout)
             if prefill_gather.can_run(kwargs, layout):
-                return prefill_gather.run(_vendor_varlen_func(), kwargs, layout, total_k_bound)
+                return prefill_gather.run(
+                    _vendor_varlen_func(), kwargs, layout, total_k_bound, gather_k_offsets
+                )
         max_query_len = kwargs.get("max_seqlen_q")
         query = kwargs.get("q")
         cu_query_lens = kwargs.get("cu_seqlens_q")
@@ -594,9 +606,9 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        from hcu_vllm_das.environment import split_pd_enabled
+        from hcu_vllm_das.environment import prefill_gather_enabled, split_pd_enabled
 
-        if not split_pd_enabled():
+        if not (split_pd_enabled() or prefill_gather_enabled()):
             return FlashAttentionBackend.get_builder_cls()
         from hcu_vllm_das.attention.mixed_pd import HcuMixedPDMetadataBuilder
 
