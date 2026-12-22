@@ -11,13 +11,32 @@ and orders attention on its compute stream before the next MoE handoff.
 from __future__ import annotations
 
 import os
+import weakref
 from typing import Any
 
 import torch
 
 from vllm_hcu.platforms import envs as henvs
 
-_FLAT_BUFFERS: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+class _FlatWorkspace(dict):
+    """One scratch pool per runner KV binding, shared by its sparse layers."""
+
+
+def bind_workspace(runner: Any) -> None:
+    # The runner and attention layers receive the same bound cache tensors.
+    # A layer or connector may outlive the runner and must not pin its pool.
+    pool = _FlatWorkspace()
+    runner._step5_flat_workspace = pool
+    for cache in runner.kv_caches:
+        if isinstance(cache, torch.Tensor) and cache.ndim == 4:
+            cache._step5_flat_workspace = weakref.ref(pool)
+
+
+def release_workspace(runner: Any) -> None:
+    # Called after runner synchronization. Returned views retain their own
+    # storage until the last reader drops them.
+    runner._step5_flat_workspace = None
 
 
 def _read_blocks(metadata: Any, blocks: int, page: int, device: torch.device):
@@ -86,13 +105,18 @@ def write_paged_kv_and_get_flat(
     # need independent storage. The connector validates producer DBO ownership.
     stream = torch.cuda.current_stream(base.device).cuda_stream if base.is_cuda else 0
     workspace_key = (base.device, base.dtype, blocks, heads, page, dim, stream)
-    if workspace_key not in _FLAT_BUFFERS:
+    ref = getattr(cache, "_step5_flat_workspace", None)
+    pool = ref() if ref is not None else None
+    if pool is None:
+        # Standalone calls and detached tensors have no persistent owner.
+        pool = {}
+    if workspace_key not in pool:
         shape = (blocks, page, heads, dim)
-        _FLAT_BUFFERS[workspace_key] = (
+        pool[workspace_key] = (
             torch.empty(shape, dtype=base.dtype, device=base.device),
             torch.empty(shape, dtype=base.dtype, device=base.device),
         )
-    flat_k, flat_v = _FLAT_BUFFERS[workspace_key]
+    flat_k, flat_v = pool[workspace_key]
     used = _read_blocks(metadata, blocks, page, base.device)
     if (
         base.is_cuda and base.dtype == torch.float8_e4m3fn

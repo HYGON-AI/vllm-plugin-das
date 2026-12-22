@@ -65,7 +65,6 @@ def test_group_major_copy_obeys_custom_op_master(
     monkeypatch.setenv("HCU_STEP5_EP8_SPARSE_GROUP_MAJOR", child)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=1))
-    monkeypatch.setattr(paged, "_FLAT_BUFFERS", {})
     logger = ModuleType("vllm.logger")
     logger.init_logger = Mock()
     monkeypatch.setitem(sys.modules, logger.__name__, logger)
@@ -154,3 +153,62 @@ def test_gpu_fp8_paged_storage_matches_reference(paged, heads):
     logical = cache.view(torch.float8_e4m3fn)
     expected = logical[..., :dim].transpose(1, 2).contiguous().view(blocks * page, heads, dim)
     assert torch.equal(k.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_paged_workspace_follows_runner_and_surviving_views(paged):
+    import gc
+    import weakref
+
+    def read(cache):
+        md = SimpleNamespace(seq_lens_cpu=torch.tensor([1]), block_table_np=[[0]])
+        x = torch.ones((1, 4, 192))
+        return paged.write_paged_kv_and_get_flat(cache, x, x, torch.tensor([0]), metadata=md)
+
+    def bind(n):
+        runner = SimpleNamespace(kv_caches=[torch.zeros((n, 4, 64, 384), dtype=torch.uint8)])
+        paged.bind_workspace(runner)
+        return runner
+
+    other = bind(64)
+    live, _ = read(other.kv_caches[0])
+    for blocks in (64, 64, 128, 256):
+        runner = bind(blocks)
+        cache = runner.kv_caches[0]
+        k, v = read(cache)
+        assert k.data_ptr() != live.data_ptr()
+        assert read(cache)[0].data_ptr() == k.data_ptr()
+        ref = weakref.ref(k._base)
+        paged.release_workspace(runner)
+        assert k[0, 0, 0].float() == 1
+        assert read(other.kv_caches[0])[0].data_ptr() == live.data_ptr()
+        del k, v, runner
+        gc.collect()
+        assert ref() is None
+    paged.release_workspace(other)
+
+
+def test_rebinding_or_dropping_runner_does_not_pin_scratch(paged):
+    import gc
+    import weakref
+
+    caches = [torch.zeros((4, 2, 8, 8)) for _ in range(2)]
+    runner = SimpleNamespace(kv_caches=caches)
+    paged.bind_workspace(runner)
+    x = torch.ones((1, 2, 4))
+
+    def read(cache):
+        return paged.write_paged_kv_and_get_flat(cache, x, x, torch.tensor([0]))[0]
+
+    k = read(caches[0])
+    ref = weakref.ref(k._base)
+    assert read(caches[1]).data_ptr() == k.data_ptr()
+    del k
+    assert ref() is not None
+    paged.bind_workspace(runner)
+    gc.collect()
+    assert ref() is None
+    ref = weakref.ref(read(caches[1])._base)
+    assert ref() is not None
+    del runner
+    gc.collect()
+    assert ref() is None

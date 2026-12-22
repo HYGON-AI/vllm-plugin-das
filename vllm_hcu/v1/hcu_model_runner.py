@@ -6274,6 +6274,10 @@ class GPUModelRunner(
 
     def _cleanup_profiling_kv_cache(self) -> None:
         torch.accelerator.synchronize()
+        if getattr(self, "_step5_flat_workspace", None) is not None:
+            from vllm_hcu.model_executor.layers.step5_paged_kv import release_workspace
+
+            release_workspace(self)
         if hasattr(self, "kv_caches") and self.kv_caches:
             for i in range(len(self.kv_caches)):
                 self.kv_caches[i] = None  # type: ignore
@@ -7343,6 +7347,12 @@ class GPUModelRunner(
         kv_caches = self.initialize_kv_cache_tensors(
             kv_cache_config, kernel_block_sizes
         )
+        from vllm_hcu.runtime_compat.step5 import is_step5_pd_config
+
+        if is_step5_pd_config(self.vllm_config):
+            from vllm_hcu.model_executor.layers.step5_paged_kv import bind_workspace
+
+            bind_workspace(self)
         if not is_profiling:
             from vllm_hcu.runtime_compat.step5 import initialize_step5_ll_dsa
 

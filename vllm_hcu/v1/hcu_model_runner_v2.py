@@ -371,6 +371,12 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
                     "kv_cache_allocation_context"
                 ] = kv_cache_allocation_context
             super_initialize_kv_cache(kv_cache_config, **initialize_kwargs)
+        from vllm_hcu.runtime_compat.step5 import is_step5_pd_config
+
+        if is_step5_pd_config(self.vllm_config):
+            from vllm_hcu.model_executor.layers.step5_paged_kv import bind_workspace
+
+            bind_workspace(self)
         if pcp_size > 1 and self.pcp_manager is None:
             raise RuntimeError(
                 "official MRV2 did not initialize the selected HCU PCP manager"
@@ -577,6 +583,10 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
                 release_profile(self)
         finally:
             super().shutdown()
+            if getattr(self, "_step5_flat_workspace", None) is not None:
+                from vllm_hcu.model_executor.layers.step5_paged_kv import release_workspace
+
+                release_workspace(self)
 
     def profile_run(self) -> None:
         """Profile PCP target locally; profile MTP at the full global batch.

@@ -172,3 +172,19 @@ def test_other_topologies_do_not_touch_ep_group(monkeypatch):
     config.parallel_config.data_parallel_size = 2
     monkeypatch.setattr(distributed, "get_ep_group", lambda: pytest.fail("unexpected EP access"))
     step5.initialize_step5_ll_dsa(config, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_paged_workspace_rebinds_with_runner_kv_cache(monkeypatch, version):
+    config = _config()
+    config.parallel_config.data_parallel_size = 2
+    config.kv_transfer_config = NS(kv_connector="MooncakeConnector", kv_role="kv_consumer")
+    runner = _runner(version, monkeypatch, config, lambda: None)
+    refs = []
+    for blocks in (64, 128):
+        cache = torch.empty((blocks, 4, 64, 384), device="meta")
+        runner.kv_caches = [cache]
+        runner.initialize_kv_cache(NS())
+        refs.append(cache._step5_flat_workspace)
+        assert refs[-1]() is runner._step5_flat_workspace
+    assert refs[0]() is None
