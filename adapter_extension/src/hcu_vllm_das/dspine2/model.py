@@ -6,11 +6,12 @@ The model owns no persistent KV cache. Each call conditions seven proposals
 on a verified target prefix. Shapes and layer maps are checkpoint-specific.
 """
 
-import logging
-
 import torch
 from torch import nn
 from torch.nn import functional as F
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 QSA_LAYERS = (23, 27, 31, 35, 39)
 GDN_LAYERS = (34, 38)
@@ -332,7 +333,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 output = self.correct(*buffers)
             current.wait_stream(stream)
             self._tails[n] = graph, buffers, output
-            logging.getLogger(__name__).info("Captured DSpine2 tail for %d requests", n)
+            logger.info("Captured DSpine2 tail for %d requests", n)
         if n not in self._tails:
             return self.correct(*args)
         graph, buffers, output = self._tails[n]

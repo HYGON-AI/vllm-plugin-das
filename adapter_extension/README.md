@@ -69,12 +69,14 @@ Prefix caching, disaggregated serving, target graph capture, adaptive verificati
 ReplaySSM and probabilistic drafting are unsupported. The drafter uses
 two-request chunks to bound temporary memory.
 
-To replay only the seven-step draft corrector, set
-`VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=1` before launch. Keep `--enforce-eager`
+On gfx936 the seven-step draft corrector automatically uses graph replay.
+Other architectures keep eager correction unless explicitly enabled with
+`VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=1`. Keep `--enforce-eager`
 for the target. The draft profiles one- and two-request chunks before KV
 allocation. Each captured shape retains a graph and scratch buffers. QSA and
-GDN reads remain eager. Unprofiled sizes use eager correction. Leaving the
-flag unset or setting `VLLM_HCU_USE_CUSTOM_OPS=0` disables this optimization.
+GDN reads remain eager. Unprofiled sizes use eager correction.
+Set `VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=0` to disable replay only.
+`VLLM_HCU_USE_CUSTOM_OPS=0` takes precedence over the replay flag.
 Unset `VLLM_HCU_QWEN4_DSPINE2` and remove the draft configuration to disable it.
 
 For an offline check, set `DSPINE2_TEST_TARGET` to a BF16 Qwen4 directory

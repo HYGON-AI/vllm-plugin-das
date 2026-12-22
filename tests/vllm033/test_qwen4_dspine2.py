@@ -23,6 +23,36 @@ from hcu_vllm_das.dspine2.model import (
 )
 
 
+@pytest.mark.parametrize(
+    "arch,override,master,expected",
+    [
+        ("gfx936:sramecc+", None, None, True),
+        ("gfx936", "0", None, False),
+        ("gfx936", None, "0", False),
+        ("gfx936", "1", "false", False),
+        ("gfx938", None, "1", False),
+        ("gfx938", "1", None, True),
+        ("", None, None, False),
+    ],
+)
+def test_tail_graph_policy(monkeypatch, arch, override, master, expected):
+    from hcu_vllm_das.dspine2.speculator import _tail_graph_enabled
+
+    for key, value in (
+        ("VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH", override),
+        ("VLLM_HCU_USE_CUSTOM_OPS", master),
+    ):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda device: NS(gcnArchName=arch)
+    )
+    assert _tail_graph_enabled(torch.device("cuda:0")) is expected
+    assert not _tail_graph_enabled(torch.device("cpu"))
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @torch.inference_mode()
 def test_tail_refresh_and_chunk_isolation(device):

@@ -8,8 +8,19 @@ import torch
 from safetensors.torch import load_file
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
+from ..environment import qwen4_optional_ops_enabled
 from .memory import advance_boundary, gather_qsa, selected_positions, ssm_slots
 from .model import GDN_LAYERS, QSA_LAYERS, TAPS, Qwen4DSpine2DraftModel
+
+
+def _tail_graph_enabled(device):
+    if not qwen4_optional_ops_enabled() or device.type != "cuda":
+        return False
+    override = os.getenv("VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH")
+    if override is not None:
+        return override == "1"
+    props = torch.cuda.get_device_properties(device)
+    return getattr(props, "gcnArchName", "").split(":")[0] == "gfx936"
 
 
 class DSpine2Speculator(DraftModelSpeculator):
@@ -64,10 +75,7 @@ class DSpine2Speculator(DraftModelSpeculator):
             last=zeros(2048),
             aux=zeros(5, 2048),
             qsa_memory=lambda _: memory,
-            capture_tail=(
-                os.getenv("VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH") == "1"
-                and os.getenv("VLLM_HCU_USE_CUSTOM_OPS", "1") != "0"
-            ),
+            capture_tail=_tail_graph_enabled(self.device),
             gdn_memory={
                 i: (zeros(32, 128, 128, dtype=torch.float32), zeros(3, 2048))
                 for i in GDN_LAYERS
