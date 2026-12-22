@@ -455,6 +455,50 @@ def test_qwen3_fa_server_rejects_inactive_plugin(monkeypatch):
         server.test_qwen3_fa_batch_invariance("auto", None, monkeypatch)
 
 
+@pytest.mark.parametrize("kv,dtype", [("auto", "bfloat16"), ("fp8_e5m2", "float8_e5m2")])
+@pytest.mark.parametrize("both_ranks", [True, False])
+def test_qwen3_fa_worker_dispatch(monkeypatch, tmp_path, kv, dtype, both_ranks):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from tests.integration.server import test_qwen3_fa_bi as server
+
+    monkeypatch.setenv("VLLM_HCU_USE_FLASH_ATTN", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_FLASH_ATTN_UNIFIED", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_FLASH_ATTN_VARLEN", "0")
+    monkeypatch.setattr(server, "require_gfx_arch", lambda *args: None)
+    monkeypatch.setattr(server, "require_model_runtime", lambda *args, **kwargs: "/model")
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_hcu.v1.attention.backends.fa_utils",
+        SimpleNamespace(_public_fa_bi_enabled=lambda: True),
+    )
+    monkeypatch.setattr(server, "_run_round", lambda *args, **kwargs: ({}, 0))
+    monkeypatch.setattr(server, "_compare", lambda *args: ({}, []))
+
+    def serve(*args, **kwargs):
+        assert not kwargs["use_protocol_defaults"]
+        assert os.environ["VLLM_HCU_USE_FLASH_ATTN_VARLEN"] == "1"
+        assert "VLLM_HCU_USE_FLASH_ATTN_UNIFIED" not in os.environ
+        assert "VLLM_HCU_USE_FLASH_ATTN" not in os.environ
+        probe = os.environ["HCU_CI_FA_BI_PROBE"]
+        marker = f"public FA BI {probe} torch.{dtype} rank="
+        path = tmp_path / "server.log"
+        path.write_text(
+            f"{marker}0\npublic FA BI stale torch.{dtype} rank=1\n"
+            f"public FA BI {probe} torch.float16 rank=1\n"
+            + (f"{marker}1\n" if both_ranks else "")
+        )
+        return nullcontext(SimpleNamespace(log_path=path))
+
+    monkeypatch.setattr(server, "serve_openai_protocol_model", serve)
+    if both_ranks:
+        server.test_qwen3_fa_batch_invariance(kv, None, monkeypatch)
+    else:
+        with pytest.raises(AssertionError, match="public FA BI dispatch"):
+            server.test_qwen3_fa_batch_invariance(kv, None, monkeypatch)
+
+
 def test_image_validation_runs_qwen3_fa_on_published_digest() -> None:
     job = _workflow("validate-docker-image.yml")["jobs"]["validate"]
     step = _named_step(job, "Run Qwen3-32B FlashAttention batch invariance on gfx936")
@@ -550,14 +594,17 @@ def test_qwen3_fa_cache_controls(isolated, hits, error, tmp_path):
     report_path = tmp_path / "qwen3-fa-auto.json"
     if error:
         with pytest.raises(AssertionError, match=error):
-            _run_and_report(server, prompts, "auto")
+            _run_and_report(server, prompts, "auto", probe="test")
         report = json.loads(report_path.read_text())
         assert report["error"]["stage"] == ("salted" if isolated else "default")
         assert report["error"]["case"] == "single"
         assert report["error"]["repeat"] == (0 if isolated else 1)
         assert report["error"]["type"] == "AssertionError"
     else:
-        _run_and_report(server, prompts, "auto")
+        server.log_path.write_text(
+            "public FA BI test torch.bfloat16 rank=0\npublic FA BI test torch.bfloat16 rank=1\n"
+        )
+        _run_and_report(server, prompts, "auto", probe="test")
         report = json.loads(report_path.read_text())
         assert "error" not in report
         assert report["matches"]["cross_round"] == 88
@@ -577,7 +624,7 @@ def test_qwen3_fa_http_failure_report(tmp_path, status):
 
     server = SimpleNamespace(model_name="test", post=post, log_path=tmp_path / "log")
     with pytest.raises(TimeoutError if status is None else AssertionError):
-        _run_and_report(server, [[1] * 72], "fp8_e5m2")
+        _run_and_report(server, [[1] * 72], "fp8_e5m2", probe="test")
     raw = (tmp_path / "qwen3-fa-fp8_e5m2.json").read_text()
     assert "private server details" not in raw
     error = json.loads(raw)["error"]

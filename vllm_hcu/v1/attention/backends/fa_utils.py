@@ -5,6 +5,7 @@
 import functools
 import importlib
 import inspect
+import os
 from collections.abc import Callable
 from math import prod
 from typing import Any
@@ -24,6 +25,16 @@ from vllm_hcu.v1.attention._flash_attn_compat import (
 )
 
 _require_compatible_flash_attn()
+
+_BI_PROBE = os.environ.get("HCU_CI_FA_BI_PROBE")
+
+
+@functools.cache
+def _report_public_bi(probe: str, dtype: torch.dtype) -> None:
+    """Emit one dispatch receipt per worker and cache dtype for the TP2 test."""
+    if len(probe) == 32 and all(c in "0123456789abcdef" for c in probe):
+        rank = torch.distributed.get_rank()
+        print(f"public FA BI {probe} {dtype} rank={rank}", flush=True)
 
 
 def _flash_attn_layout() -> str:
@@ -378,7 +389,10 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
         else:
             kwargs["layout"] = layout
         if public_bi:
-            return function(*args, **kwargs)
+            result = function(*args, **kwargs)
+            if _BI_PROBE:
+                _report_public_bi(_BI_PROBE, key_cache.dtype)
+            return result
         # The HCU paged-attention ABI requires every PA tensor to be
         # contiguous. Keep the layout normalization above zero-copy, then
         # adapt the interleaved K/V pages and the small metadata tensors before

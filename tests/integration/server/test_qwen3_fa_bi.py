@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
 import uuid
 from pathlib import Path
@@ -137,7 +138,7 @@ def _compare(shared, isolated):
     return counts, failures
 
 
-def _run_and_report(server: OpenAIServer, questions, kv: str):
+def _run_and_report(server: OpenAIServer, questions, kv: str, *, probe: str):
     path = server.log_path.with_name(f"qwen3-fa-{kv}.json")
     progress = {}
     report = {"kv_cache_dtype": kv, "cached_tokens": {}}
@@ -153,6 +154,13 @@ def _run_and_report(server: OpenAIServer, questions, kv: str):
         counts, failures = _compare(shared, isolated)
         report.update(matches=counts, first_mismatches=failures[:5])
         assert not failures, (report, path)
+        stage = "public FA BI dispatch"
+        dtype = "bfloat16" if kv == "auto" else "float8_e5m2"
+        marker = re.compile(rf"public FA BI {probe} torch\.{dtype} rank=(\d+)\b")
+        with server.log_path.open(encoding="utf-8", errors="replace") as log:
+            ranks = {rank for line in log for rank in marker.findall(line)}
+        report["public_bi_ranks"] = sorted(ranks)
+        assert ranks == {"0", "1"}, (stage, ranks, server.log_path)
     except Exception as exc:
         # CI publishes this JSON. Keep raw responses and exceptions in pytest logs.
         report["error"] = {"stage": stage, "type": type(exc).__name__, **progress}
@@ -184,6 +192,12 @@ def test_qwen3_fa_batch_invariance(
     monkeypatch.setenv("FA_BATCH_INVARIANCE_ENABLE", "1")
     monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
     monkeypatch.setenv("VLLM_USE_NN", "0")
+    monkeypatch.setenv("VLLM_HCU_USE_FLASH_ATTN_VARLEN", "1")
+    monkeypatch.delenv("VLLM_HCU_USE_FLASH_ATTN_UNIFIED", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_FLASH_ATTN", raising=False)
+    # Ignore receipts from any earlier server using the same log file.
+    probe = uuid.uuid4().hex
+    monkeypatch.setenv("HCU_CI_FA_BI_PROBE", probe)
 
     # Check the installed plugin and the flag read by FA at import time.
     from vllm_hcu.v1.attention.backends.fa_utils import _public_fa_bi_enabled
@@ -223,4 +237,4 @@ def test_qwen3_fa_batch_invariance(
     with serve_openai_protocol_model(
         model, required_hcu_count=2, use_protocol_defaults=False, extra_args=args
     ) as server:
-        _run_and_report(server, questions, kv)
+        _run_and_report(server, questions, kv, probe=probe)

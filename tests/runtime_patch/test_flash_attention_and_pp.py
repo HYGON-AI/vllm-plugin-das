@@ -3407,9 +3407,11 @@ def _check_mixed_pd_forward(monkeypatch, fa, builder, starts, case, expected):
 
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e5m2])
 @pytest.mark.parametrize("qlens", [(1, 1), (1, 72)])
-def test_qwen3_fa_bi_preserves_public_pages(monkeypatch, cache_dtype, qlens):
+def test_qwen3_fa_bi_preserves_public_pages(monkeypatch, cache_dtype, qlens, capsys):
     fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
     monkeypatch.setattr(fa, "_public_fa_bi_enabled", lambda: True)
+    monkeypatch.setattr(fa, "_BI_PROBE", "a" * 32)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
     # vLLM passes logical BSHD views of interleaved BHSD pages.
     physical = torch.zeros((4, 2, 4, 64, 128), dtype=cache_dtype)
     key, value = physical.transpose(2, 3).unbind(1)
@@ -3442,6 +3444,7 @@ def test_qwen3_fa_bi_preserves_public_pages(monkeypatch, cache_dtype, qlens):
         v_descale=scale.expand(2, 4),
     )
     assert result is out and torch.all(out == 7)
+    assert f"public FA BI {fa._BI_PROBE} {cache_dtype} rank=1" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("missing", ["k", "v"])
@@ -3469,8 +3472,9 @@ def test_qwen3_fa_bi_rejects_malformed_cache_without_raising(monkeypatch, missin
         (True, "HND", 32, True),
     ],
 )
-def test_qwen3_fa_bi_keeps_strided_fallback(monkeypatch, enabled, layout, heads, lse):
+def test_qwen3_fa_bi_keeps_strided_fallback(monkeypatch, enabled, layout, heads, lse, capsys):
     fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout=layout)
+    monkeypatch.setattr(fa, "_BI_PROBE", "a" * 32)
     monkeypatch.setattr(fa, "_public_fa_bi_enabled", lambda: enabled)
     monkeypatch.setattr(fa, "_strided_b16_paged_fwd", lambda params: "strided")
     physical = torch.empty(4, 2, 4, 64, 128, dtype=torch.bfloat16)
@@ -3493,6 +3497,7 @@ def test_qwen3_fa_bi_keeps_strided_fallback(monkeypatch, enabled, layout, heads,
         block_table=torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
     )
     assert result == "strided"
+    assert "public FA BI" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
