@@ -65,9 +65,16 @@ vllm serve /models/Qwen4-35B-A3B-w8a8-compressed-tensors-ple-mtp \
 ```
 
 Use local text-only inference with TP, PP, PCP and DCP all set to 1.
-Prefix caching, disaggregated serving, graph capture, adaptive verification,
-ReplaySSM and probabilistic drafting are unsupported. The eager path uses
-two-request chunks to bound temporary memory. It has no measured speedup.
+Prefix caching, disaggregated serving, target graph capture, adaptive verification,
+ReplaySSM and probabilistic drafting are unsupported. The drafter uses
+two-request chunks to bound temporary memory.
+
+To replay only the seven-step draft corrector, set
+`VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=1` before launch. Keep `--enforce-eager`
+for the target. The draft profiles one- and two-request chunks before KV
+allocation. Each captured shape retains a graph and scratch buffers. QSA and
+GDN reads remain eager. Unprofiled sizes use eager correction. Leaving the
+flag unset or setting `VLLM_HCU_USE_CUSTOM_OPS=0` disables this optimization.
 Unset `VLLM_HCU_QWEN4_DSPINE2` and remove the draft configuration to disable it.
 
 For an offline check, set `DSPINE2_TEST_TARGET` to a BF16 Qwen4 directory

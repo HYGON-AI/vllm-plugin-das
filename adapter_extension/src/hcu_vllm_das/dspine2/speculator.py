@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4 DSpine2 integration for the vLLM 0.33 V2 runner."""
 
+import os
 from pathlib import Path
 
 import torch
@@ -63,6 +64,10 @@ class DSpine2Speculator(DraftModelSpeculator):
             last=zeros(2048),
             aux=zeros(5, 2048),
             qsa_memory=lambda _: memory,
+            capture_tail=(
+                os.getenv("VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH") == "1"
+                and os.getenv("VLLM_HCU_USE_CUSTOM_OPS", "1") != "0"
+            ),
             gdn_memory={
                 i: (zeros(32, 128, 128, dtype=torch.float32), zeros(3, 2048))
                 for i in GDN_LAYERS
@@ -119,7 +124,7 @@ class DSpine2Speculator(DraftModelSpeculator):
             batch = slice(start, min(start + chunk, n))
             indices = rows[batch]
 
-            def qsa_memory(i):
+            def qsa_memory(i, batch=batch, indices=indices):
                 layer = self.qsa[i]
                 meta = attn_metadata[layer.layer_name]
                 table = meta.block_table[batch]

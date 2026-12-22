@@ -6,7 +6,6 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
-
 from hcu_vllm_das import dspine2, qwen4_aux
 from hcu_vllm_das.dspine2.memory import (
     advance_boundary,
@@ -18,9 +17,30 @@ from hcu_vllm_das.dspine2.model import (
     GDN_LAYERS,
     QSA_LAYERS,
     TAPS,
+    Qwen4DSpine2DraftModel,
     causal_attention,
     gdn_read,
 )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@torch.inference_mode()
+def test_tail_refresh_and_chunk_isolation(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires graph-capable device")
+    config = NS(speculative_config=NS(draft_model_config=NS(hf_config=None)))
+    model = Qwen4DSpine2DraftModel(vllm_config=config)
+    model.correct = lambda h, tok, spine, exp: h + tok[:, None] + spine + exp
+    results = []
+    for i, n in enumerate([2, 1, 2, 1]):
+        x = torch.arange(n * 7, device=device).view(n, 7) + i
+        args = x, x[:, 0], x * 3, x * 5
+        expected = model.correct(*args)
+        out = model._run_tail(*args, capture=device == "cuda" and i < 2)
+        results.append((expected, out))
+    assert set(model._tails) == ({1, 2} if device == "cuda" else set())
+    for expected, out in results:
+        torch.testing.assert_close(out, expected)
 
 
 def test_dense_and_long_selection():
@@ -116,8 +136,8 @@ def test_taps_and_width(arch):
 @torch.inference_mode()
 def test_checkpoint_propose():
     """Real BF16 weights and target vocabulary, synthetic mixed verification batch."""
-    from safetensors import safe_open
     from hcu_vllm_das.dspine2.speculator import DSpine2Speculator
+    from safetensors import safe_open
 
     root = Path(os.environ["DSPINE2_TEST_TARGET"])
     draft = Path(os.environ["DSPINE2_TEST_DRAFT"])
@@ -211,9 +231,10 @@ def test_checkpoint_propose():
 def test_registration_and_dispatch(monkeypatch):
     """Cover the factory binding both before and after model_runner import."""
     import sys
+
+    from hcu_vllm_das.dspine2 import speculator
     from vllm.model_executor.models.registry import ModelRegistry
     from vllm.v1.worker.gpu import spec_decode
-    from hcu_vllm_das.dspine2 import speculator
 
     registered = {}
     monkeypatch.setattr(ModelRegistry, "register_model", registered.__setitem__)
