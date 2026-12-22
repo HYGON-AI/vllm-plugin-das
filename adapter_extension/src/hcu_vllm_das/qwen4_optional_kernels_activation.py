@@ -52,6 +52,10 @@ def activate(context) -> None:
 
     install_skinny_lm_head()
 
+    from .qwen4.low_latency_qsa_top512_hip import enable as _enable_qsa_top512_hip
+
+    _enable_qsa_top512_hip()
+
 
 def extension_spec() -> ExtensionSpec:
     return ExtensionSpec(
