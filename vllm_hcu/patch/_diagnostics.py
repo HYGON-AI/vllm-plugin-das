@@ -6,7 +6,8 @@ import builtins
 import importlib
 import linecache
 import re
-from types import ModuleType
+from itertools import islice
+from types import ModuleType, TracebackType
 
 _BACKEND = re.compile(
     r"(?<![a-z0-9])(?:lib)?amd(?:hip64|smi|gpu)?(?![a-z0-9])", re.IGNORECASE
@@ -27,10 +28,10 @@ def _display_arg(value: object) -> object:
     return value
 
 
-def _clean_error(exc: Exception) -> Exception:
+def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
     """Rebuild a detached exception without the original traceback or notes."""
     if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
-        children = [safe_cause(child) for child in exc.exceptions]
+        children = [safe_cause(child, _ancestors=ancestors) for child in exc.exceptions]
         if not _BACKEND.search(exc.message):
             return exc.derive(children)
         return builtins.ExceptionGroup(display_path(exc.message), children)
@@ -58,8 +59,11 @@ def _clean_error(exc: Exception) -> Exception:
             args.extend((None, display_path(exc.filename2)))
         return type(exc)(*args)
     if isinstance(exc, AttributeError):
-        return AttributeError(display_path(exc), name=exc.name, obj=exc.obj)
-    if isinstance(exc, (ValueError, TypeError, LookupError, RuntimeError, AssertionError)):
+        # Do not let traceback formatting look up candidates on the original object.
+        return AttributeError(display_path(exc), name=exc.name)
+    if isinstance(
+        exc, (ValueError, TypeError, LookupError, RuntimeError, AssertionError, MemoryError, EOFError)
+    ):
         try:
             return type(exc)(*(_display_arg(a) for a in exc.args))
         except (TypeError, ValueError):
@@ -67,7 +71,45 @@ def _clean_error(exc: Exception) -> Exception:
     return RuntimeError(display_path(exc))
 
 
-def safe_cause(exc: BaseException) -> BaseException:
+def _visible_cause(exc: BaseException) -> BaseException | None:
+    if exc.__cause__ is not None:
+        return exc.__cause__
+    return None if exc.__suppress_context__ else exc.__context__
+
+
+def _clean_error(exc: Exception, ancestors: set[int] | None) -> Exception:
+    # Detach every visible link. An implicit context would be overwritten
+    # when raising inside an except block, so make it an explicit cause.
+    seen = set(ancestors or ())
+    seen.add(id(exc))
+    head = tail = _copy_error(exc, seen)
+    cause = _visible_cause(exc)
+    while isinstance(cause, Exception) and id(cause) not in seen:
+        seen.add(id(cause))
+        tail.__cause__ = _copy_error(cause, seen)
+        tail = tail.__cause__
+        cause = _visible_cause(cause)
+    return head
+
+
+def _unsafe_frame(tb: TracebackType) -> bool:
+    code = tb.tb_frame.f_code
+    if _BACKEND.search(code.co_filename) or _BACKEND.search(code.co_name):
+        return True
+    start = end = tb.tb_lineno
+    if hasattr(code, "co_positions") and tb.tb_lasti >= 0:
+        # Match traceback's instruction span (two bytes per code unit on CPython).
+        position = next(islice(code.co_positions(), tb.tb_lasti // 2, None), None)
+        if position is not None:
+            start = position[0] or start
+            end = position[1] or start
+    return bool(start) and any(
+        _BACKEND.search(linecache.getline(code.co_filename, number))
+        for number in range(start, (end or start) + 1)
+    )
+
+
+def safe_cause(exc: BaseException, *, _ancestors: set[int] | None = None) -> BaseException:
     """Check visible causes, nested groups, notes and frame names before logging."""
     if not isinstance(exc, Exception):
         return exc
@@ -75,42 +117,40 @@ def safe_cause(exc: BaseException) -> BaseException:
     seen: set[int] = set()
     while pending:
         current = pending.pop()
+        if _ancestors and id(current) in _ancestors:
+            return _clean_error(exc, _ancestors)
         if id(current) in seen:
             continue
         seen.add(id(current))
         if isinstance(current, SyntaxError) and any(
             _BACKEND.search(field) for field in (current.filename, current.text) if field
         ):
-            return _clean_error(exc)
+            return _clean_error(exc, _ancestors)
+        # Even a neutral lookup can suggest a backend-qualified sibling.
+        # Avoid calling arbitrary __dir__ implementations to predict suggestions.
+        if isinstance(current, AttributeError) and current.obj is not None:
+            return _clean_error(exc, _ancestors)
         frame = current.__traceback__
         while frame is not None:
-            # A neutral exception can still expose an operator in the
-            # function label or the line of source shown by traceback.
-            code = frame.tb_frame.f_code
-            if _BACKEND.search(code.co_filename) or _BACKEND.search(code.co_name):
-                return _clean_error(exc)
-            if frame.tb_lineno and _BACKEND.search(
-                linecache.getline(code.co_filename, frame.tb_lineno)
-            ):
-                return _clean_error(exc)
+            if _unsafe_frame(frame):
+                return _clean_error(exc, _ancestors)
             frame = frame.tb_next
         if _BACKEND.search(str(current)) or any(
             _BACKEND.search(str(note)) for note in getattr(current, "__notes__", ())
         ):
-            return _clean_error(exc)
+            return _clean_error(exc, _ancestors)
         if isinstance(current, getattr(builtins, "ExceptionGroup", ())):
             pending.extend(current.exceptions)
-        if current.__cause__ is not None:
-            pending.append(current.__cause__)
-        elif not current.__suppress_context__ and current.__context__ is not None:
-            pending.append(current.__context__)
+        cause = _visible_cause(current)
+        if cause is not None:
+            pending.append(cause)
     return exc
 
 
 def check_failure(exc: BaseException) -> None:
     error = safe_cause(exc)
     if error is not exc:
-        raise error from None
+        raise error from error.__cause__
 
 
 def import_target(name: str) -> ModuleType:
