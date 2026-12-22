@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native Indexer metadata replay with CPU device-kernel leaves isolated."""
 from types import SimpleNamespace as NS
+from weakref import ref
 
 import numpy as np
 import pytest
@@ -136,15 +137,20 @@ def test_zero_query_segment_can_supply_longest_context():
     assert_equivalent(old, new)
 
 
-@pytest.mark.parametrize('segment_rows,expected_changed', [(80, True), (189, True), (200, False)])
-def test_actual_native_128mib_chunker_controls_eligibility(segment_rows, expected_changed):
+@pytest.mark.parametrize('budget_mib,segment_rows,expected_changed', [
+    (128, 80, True), (128, 189, True), (128, 200, False), (192, 200, False),
+])
+def test_actual_native_chunker_controls_eligibility(
+        budget_mib, segment_rows, expected_changed, monkeypatch):
+    from vllm import envs
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerMetadataBuilder, build_prefill_chunk_metadata,
     )
+    monkeypatch.setattr(envs, 'VLLM_SPARSE_INDEXER_MAX_LOGITS_MB', budget_mib)
     b, c, old = case(lengths=(79354, 84835), queries=(segment_rows, segment_rows))
     b.max_prefill_buffer_size = 440000
     specs = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks(
-        c.seq_lens_cpu_upper_bound, torch.diff(c.query_start_loc_cpu), 440000, 128*1024**2)
+        c.seq_lens_cpu_upper_bound, torch.diff(c.query_start_loc_cpu), 440000, budget_mib*1024**2)
     old.prefill.chunks = [build_prefill_chunk_metadata(
         req.start, req.stop, c.query_start_loc, c.query_start_loc_cpu,
         c.seq_lens, c.seq_lens, c.seq_lens_cpu_upper_bound, c.block_table_tensor,
@@ -152,10 +158,10 @@ def test_actual_native_128mib_chunker_controls_eligibility(segment_rows, expecte
     new = apply(b, c, old)
     assert (new is not old) == expected_changed
     assert_equivalent(old, new)
-    if segment_rows == 189:
+    if segment_rows >= 189 and expected_changed:
         assert [x.num_reqs for x in old.prefill.chunks] == [1, 1]
         assert len(new.prefill.chunks) == 1
-        assert new.prefill.chunks[0].token_end == 378
+        assert new.prefill.chunks[0].token_end == 2*segment_rows
         assert new.prefill.chunks[0].total_seq_lens == 84835
 
 
@@ -176,6 +182,112 @@ def test_adjacent_native_chunks_merge_only_within_one_real_request():
     assert len(new.prefill.chunks) == 2
     assert [(x.token_start, x.token_end, x.total_seq_lens) for x in new.prefill.chunks] == [(0, 6, 51), (6, 12, 53)]
     assert_equivalent(old, new)
+
+
+def test_two_request_merges_keep_the_original_cap_with_a_larger_core_budget(monkeypatch):
+    from vllm import envs
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadataBuilder, build_prefill_chunk_metadata,
+    )
+    monkeypatch.setattr(envs, 'VLLM_SPARSE_INDEXER_MAX_LOGITS_MB', 192)
+    b, c, old = case((0, 0, 1, 1), (116160, 122112, 116160, 122112), (192,) * 4)
+    b.max_prefill_buffer_size = 440000
+    specs = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks(
+        c.seq_lens_cpu_upper_bound, torch.diff(c.query_start_loc_cpu), 440000, 192*1024**2)
+    old.prefill.chunks = [build_prefill_chunk_metadata(
+        req.start, req.stop, c.query_start_loc, c.query_start_loc_cpu,
+        c.seq_lens, c.seq_lens, c.seq_lens_cpu_upper_bound, c.block_table_tensor,
+        1, query_slice=query) for req, query in specs]
+    assert len(old.prefill.chunks) == 4
+    assert 128*1024**2 < 384*122112*4 <= 192*1024**2
+    assert apply(b, c, old) is old
+
+
+def _unequal_pcp_continuations(core_budget):
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadataBuilder, build_prefill_chunk_metadata,
+    )
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
+
+    scheduled = np.array([512, 3072, 3072])
+    manager = PCPManager.__new__(PCPManager)
+    manager.pcp_world_size = 16
+    manager.dcp_world_size = 1
+    manager.shard_decode_requests = False
+    segments = list(manager._iter_rank_chunks(0, scheduled, np.ones(3, dtype=bool)))
+    ids, offsets, rows = zip(*segments)
+    lengths = [122112 - scheduled[i] + offset + count
+               for i, offset, count in segments]
+    b, c, old = case(ids, lengths, rows)
+    b.max_prefill_buffer_size = 440000
+    specs = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks(
+        c.seq_lens_cpu_upper_bound, torch.diff(c.query_start_loc_cpu),
+        b.max_prefill_buffer_size, core_budget)
+    old.prefill.chunks = [build_prefill_chunk_metadata(
+        req.start, req.stop, c.query_start_loc, c.query_start_loc_cpu,
+        c.seq_lens, c.seq_lens, c.seq_lens_cpu_upper_bound, c.block_table_tensor,
+        1, query_slice=query, skip_kv_gather=query.start > 0) for req, query in specs]
+    return b, c, old
+
+
+def _live_prefill_logits(chunks, tile_budget, monkeypatch):
+    from hcu_adapter.features.dsa.hy4_sparse_indexer import PrefillWindows, make_prefill
+
+    allocations = []
+    live = []
+    empty = torch.empty
+
+    def allocate(shape, **kwargs):
+        tensor = empty(shape, **kwargs)
+        if tensor.dtype == torch.float32 and tensor.ndim == 2:
+            allocations.append((tensor.numel() * tensor.element_size(), ref(tensor)))
+            live.append(sum(size for size, target in allocations if target() is not None))
+        return tensor
+
+    windows = PrefillWindows(NS(top_k_per_row_prefill=lambda *args: None))
+    prefill = make_prefill(
+        lambda q, k, *args: torch.empty((len(q), len(k)), dtype=torch.float32, device=q.device),
+        lambda *args: None, tile_budget, windows=windows)
+
+    def native_lifetime(dcp_world_size=1, candidate_blocks=None, use_fp4_cache=False):
+        for chunk in chunks:
+            rows = chunk.token_end - chunk.token_start
+            cols = chunk.total_seq_lens
+            q = empty((rows, 1), dtype=torch.float8_e4m3fn, device='meta')
+            k = empty((cols, 1), dtype=q.dtype, device=q.device)
+            scales = empty(cols, dtype=torch.float32, device=q.device)
+            weights = empty(rows, dtype=torch.float32, device=q.device)
+            starts, ends = chunk.cu_seqlen_ks, chunk.cu_seqlen_ke
+            logits = prefill((q, None), (k, scales), weights, starts, ends, chunk.max_seqlen_k)
+            windows.top_k_per_row_prefill(logits, starts, ends)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, 'empty', allocate)
+        windows.scope(native_lifetime)()
+    return max(live)
+
+
+@pytest.mark.parametrize('budget_mib', [128, 192])
+def test_unequal_pcp_continuations_keep_adjacent_logits_in_budget(budget_mib, monkeypatch):
+    from vllm import envs
+    from hcu_vllm_das import hy4_indexer_workspace as workspace
+
+    monkeypatch.setattr(envs, 'VLLM_SPARSE_INDEXER_MAX_LOGITS_MB', budget_mib)
+    core_budget, tile_budget = budget_mib * 1024**2, 128 * 1024**2
+    b, c, old = _unequal_pcp_continuations(core_budget)
+    safe = apply(b, c, old)
+    assert _live_prefill_logits(safe.prefill.chunks, tile_budget, monkeypatch) <= core_budget + tile_budget
+    if budget_mib == 128:
+        assert safe is not old
+    else:
+        assert safe is old
+        with monkeypatch.context() as patch:
+            patch.setattr(workspace, '_prefill_logits_fit', lambda *args: True)
+            unsafe = apply(b, c, old)
+        assert len(old.prefill.chunks) == len(unsafe.prefill.chunks) == 3
+        assert old.prefill.chunks[0].total_seq_lens == 362864
+        assert unsafe.prefill.chunks[0].total_seq_lens == 241248
+        assert _live_prefill_logits(unsafe.prefill.chunks, tile_budget, monkeypatch) > core_budget + tile_budget
 
 
 def test_85k_trace_derived_segments_keep_all_causal_widths(monkeypatch):
