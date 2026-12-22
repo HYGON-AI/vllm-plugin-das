@@ -274,6 +274,65 @@ def test_swiglustep_limit_reaches_quant_metadata(adapter, monkeypatch):
     assert config.FusedMoEQuantConfig.make.call_args.kwargs["per_out_ch_quant"]
 
 
+@pytest.mark.parametrize("weight_bits,activation_bits,exception", [
+    (8, 8, None), (4, 8, None), (8, 4, None),
+    (8, 8, "ignored"), (8, 8, "wildcard"), (8, 8, "int8"), (8, 8, "regex"),
+])
+def test_channel_fp8_resolves_all_logical_experts(
+    monkeypatch, request, weight_bits, activation_bits, exception,
+):
+    # Import Core before the isolated adapter fixture stubs vLLM modules.
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+
+    class RoutedExperts(torch.nn.Module):
+        layer_name = "model.layers.0.mlp.experts"
+        expert_map_manager = NS(num_fused_shared_experts=0)
+
+    def scheme(target, kind, wbits, abits):
+        return {
+            "targets": [target],
+            "format": "float-quantized" if kind == "float" else "int-quantized",
+            "weights": dict(num_bits=wbits, type=kind, strategy="channel",
+                            symmetric=True, dynamic=False),
+            "input_activations": dict(num_bits=abits, type=kind, strategy="token",
+                                      symmetric=True, dynamic=True),
+        }
+
+    name = RoutedExperts.layer_name + ".1.down_proj"
+    groups = {"default": scheme("Linear", "float", weight_bits, activation_bits)}
+    if exception == "int8":
+        groups["override"] = scheme(name, "int", 8, 8)
+    if exception == "regex":
+        groups["override"] = scheme(r"re:.*\.experts\.1\.down_proj$", "int", 8, 8)
+    ignore = {"ignored": [name], "wildcard": ["*.experts.1.down_proj"]}
+    quant = CompressedTensorsConfig.from_config({
+        "quant_method": "compressed-tensors",
+        "quantization_status": "compressed",
+        "format": "float-quantized",
+        "config_groups": groups,
+        "ignore": ignore.get(exception, []),
+    })
+    adapter = request.getfixturevalue("adapter")
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=Mock()))
+    config = NS(model_config=NS(enable_sleep_mode=False), parallel_config=NS(
+        enable_expert_parallel=True, enable_eplb=False, enable_dbo=False))
+    monkeypatch.setattr(adapter, "get_current_vllm_config", lambda: config)
+    moe = NS(has_bias=False, is_lora_enabled=False, pcp_size=1, is_sequence_parallel=False,
+             num_experts=2, num_logical_experts=2, num_local_experts=1,
+             in_dtype=torch.bfloat16, skip_final_all_reduce=False, activation="swiglustep")
+    layer = RoutedExperts()
+    if (weight_bits, activation_bits) != (8, 8):
+        with pytest.raises(ValueError, match=r"experts\.0\.gate_proj"):
+            adapter.select_method(layer, quant, moe)
+    elif exception:
+        with pytest.raises(ValueError, match=r"experts\.1\.down_proj"):
+            adapter.select_method(layer, quant, moe)
+    else:
+        assert isinstance(adapter.select_method(layer, quant, moe), adapter.DeepGemmMegaMoEMethod)
+
+
 @pytest.mark.parametrize("model_type", ["step5", "deepseek_v4", "future_model"])
 def test_selection_uses_quantization_contract_not_model_name(adapter, monkeypatch, model_type):
     monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=Mock()))
@@ -289,15 +348,15 @@ def test_selection_uses_quantization_contract_not_model_name(adapter, monkeypatc
     config = NS(model_config=NS(hf_config=NS(model_type=model_type)),
                 parallel_config=NS(enable_expert_parallel=True, enable_eplb=False, enable_dbo=False))
     monkeypatch.setattr(adapter, "get_current_vllm_config", lambda: config)
-    weight = NS(strategy="channel", dynamic=False, symmetric=True)
+    weight = NS(num_bits=8, strategy="channel", dynamic=False, symmetric=True)
     scheme = {"weights": weight,
-              "input_activations": NS(strategy="token", dynamic=True, symmetric=True)}
+              "input_activations": NS(num_bits=8, strategy="token", dynamic=True, symmetric=True)}
     quant = NS(get_name=lambda: "compressed-tensors", ignore=[], packed_modules_mapping={},
                _add_fused_moe_to_target_scheme_map=lambda: None,
                get_scheme_dict=lambda *args: scheme, _is_fp8_w8a8=lambda *args: True)
     layer = NS(layer_name="layers.0.experts", expert_map_manager=NS(num_fused_shared_experts=0))
     moe = NS(has_bias=False, is_lora_enabled=False, pcp_size=1, is_sequence_parallel=False,
-             in_dtype=torch.bfloat16, skip_final_all_reduce=False, activation="swiglustep")
+             num_logical_experts=2, in_dtype=torch.bfloat16, skip_final_all_reduce=False, activation="swiglustep")
     assert isinstance(adapter.select_method(layer, quant, moe), adapter.DeepGemmMegaMoEMethod)
     # Explicit microbatching activates Core's UBatchRunner even with DBO off.
     config.parallel_config.use_ubatching = True

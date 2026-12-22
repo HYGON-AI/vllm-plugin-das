@@ -58,23 +58,13 @@ def select_method(layer, quant_config, moe):
     transfer = getattr(config, "kv_transfer_config", None)
     if moe.pcp_size > 1 or getattr(transfer, "kv_role", None) == "kv_producer":
         return None
-    from compressed_tensors.quantization import QuantizationStrategy
     from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
     if should_ignore_layer(layer.layer_name, ignore=quant_config.ignore,
                           fused_mapping=quant_config.packed_modules_mapping, use_fnmatch=True):
         raise ValueError("deepgemm.mega requires quantized expert projections")
-    quant_config._add_fused_moe_to_target_scheme_map()
-    schemes = [quant_config.get_scheme_dict(layer, layer.layer_name + f".0.{name}_proj")
-               for name in ("gate", "up", "down")]
-    if schemes[0] is None or any(value != schemes[0] for value in schemes[1:]):
-        raise ValueError("deepgemm.mega requires matching gate/up/down quantization")
-    weights, activations = schemes[0].get("weights"), schemes[0].get("input_activations")
-    if not (quant_config._is_fp8_w8a8(weights, activations)
-            and weights.strategy == QuantizationStrategy.CHANNEL
-            and activations.strategy == QuantizationStrategy.TOKEN
-            and activations.dynamic and weights.symmetric and activations.symmetric
-            and not weights.dynamic):
-        raise ValueError("deepgemm.mega requires symmetric Channel-FP8/dynamic-token FP8")
+    from vllm_hcu.model_executor.layers.fused_moe.megamoe_quant import channel_fp8_weights
+
+    weights = channel_fp8_weights(layer, quant_config, moe)
     # Packed weights and scales outlive parameter storage transitions.
     if weight_offloading_enabled(config):
         raise ValueError("deepgemm.mega does not support model weight offloading")

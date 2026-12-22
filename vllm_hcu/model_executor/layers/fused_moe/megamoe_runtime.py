@@ -167,27 +167,9 @@ def select_method(layer, quant_config, moe):
     if name == "slimquant_w4a8":
         validate_config(config, moe, layer, "int8")
         return HcuMegaMoEMethod(moe, "int8")
-    quant_config._add_fused_moe_to_target_scheme_map()
-    schemes = [
-        quant_config.get_scheme_dict(layer, layer.layer_name + f".0.{proj}_proj")
-        for proj in ("gate", "up", "down")
-    ]
-    if schemes[0] is None or any(s != schemes[0] for s in schemes[1:]):
-        raise ValueError("HCU MegaMoE requires matching quantized expert projections")
-    weight = schemes[0].get("weights")
-    activation = schemes[0].get("input_activations")
-    from compressed_tensors.quantization import QuantizationStrategy
+    from vllm_hcu.model_executor.layers.fused_moe.megamoe_quant import channel_fp8_weights
 
-    if not (
-        quant_config._is_fp8_w8a8(weight, activation)
-        and weight.strategy == QuantizationStrategy.CHANNEL
-        and activation.strategy == QuantizationStrategy.TOKEN
-        and activation.dynamic
-        and weight.symmetric
-        and not weight.dynamic
-        and activation.symmetric
-    ):
-        raise ValueError("HCU MegaMoE requires symmetric Channel-FP8/dynamic-token FP8")
+    weight = channel_fp8_weights(layer, quant_config, moe)
     kv_transfer = getattr(config, "kv_transfer_config", None)
     prefill_only = kv_transfer is not None and kv_transfer.kv_role == "kv_producer"
     graph_tokens = 0

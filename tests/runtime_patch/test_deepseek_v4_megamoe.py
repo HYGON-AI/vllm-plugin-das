@@ -402,8 +402,8 @@ def megamoe_hook(monkeypatch, request):
     ct = ModuleType("compressed_tensors.quantization")
     ct.QuantizationStrategy = NS(CHANNEL="channel", TOKEN="token")
     monkeypatch.setitem(sys.modules, ct.__name__, ct)
-    scheme = dict(weights=NS(strategy="channel", symmetric=True, dynamic=False),
-                  input_activations=NS(strategy="token", symmetric=True, dynamic=True))
+    scheme = dict(weights=NS(num_bits=8, strategy="channel", symmetric=True, dynamic=False),
+                  input_activations=NS(num_bits=8, strategy="token", symmetric=True, dynamic=True))
     quant = NS(get_name=lambda: "compressed-tensors", ignore=[], packed_modules_mapping={},
                _add_fused_moe_to_target_scheme_map=lambda: None,
                get_scheme_dict=lambda *args: scheme, _is_fp8_w8a8=lambda *args: True)
@@ -638,8 +638,8 @@ def test_selects_channel_fp8_and_rejects_mismatched_projections(runtime, monkeyp
     config, moe, layer = valid_config()
     layer.layer_name = "model.layers.0.ffn.experts"
     monkeypatch.setattr(runtime, "get_current_vllm_config", lambda: config)
-    weight = NS(strategy=Strategy.CHANNEL, symmetric=True, dynamic=False)
-    activation = NS(strategy=Strategy.TOKEN, dynamic=True, symmetric=True)
+    weight = NS(num_bits=8, strategy=Strategy.CHANNEL, symmetric=True, dynamic=False)
+    activation = NS(num_bits=8, strategy=Strategy.TOKEN, dynamic=True, symmetric=True)
     scheme = {"weights": weight, "input_activations": activation}
     names = []
     def get_scheme(layer, name):
@@ -650,16 +650,30 @@ def test_selects_channel_fp8_and_rejects_mismatched_projections(runtime, monkeyp
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
     quant = NS(get_name=lambda: "compressed-tensors", ignore=[], packed_modules_mapping={},
                _add_fused_moe_to_target_scheme_map=lambda: None,
-               get_scheme_dict=get_scheme, _is_fp8_w8a8=lambda *args: True)
+               target_scheme_map={"Linear": scheme}, get_scheme_dict=get_scheme, _is_fp8_w8a8=lambda *args: True)
     method = runtime.select_method(layer, quant, moe)
     assert method.quant_mode == "fp8" and method.weight_quant is weight
     assert set(names) == {layer.layer_name+f".0.{p}_proj" for p in ("gate", "up", "down")}
     activation.dynamic = False
     with pytest.raises(ValueError, match="Channel-FP8"):
         runtime.select_method(layer, quant, moe)
+    activation.dynamic = True
     quant.get_scheme_dict = lambda layer, name: scheme if "gate" in name else None
     with pytest.raises(ValueError, match="matching"):
         runtime.select_method(layer, quant, moe)
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_channel_fp8_hook_checks_remote_expert_override(megamoe_hook, role):
+    hook = megamoe_hook
+    hook.config.kv_transfer_config = NS(kv_role=role)
+    name = hook.owner.layer_name + ".255.up_proj"
+    default = hook.quant.get_scheme_dict(hook.owner, name)
+    override = dict(default, weights=NS(num_bits=4, strategy="channel", symmetric=True, dynamic=False))
+    hook.quant.target_scheme_map = {"Linear": default, name: override}
+    hook.quant.get_scheme_dict = lambda layer, key: override if key == name else default
+    with pytest.raises(ValueError, match=r"experts\.255\.up_proj"):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
 
 
 def test_fp8_graph_has_fixed_workspace_and_updates_token_count(runtime, monkeypatch):
