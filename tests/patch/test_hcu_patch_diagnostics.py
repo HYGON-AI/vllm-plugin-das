@@ -145,3 +145,37 @@ def test_group_children_are_sanitized():
         import_target(TARGET_MODULE)
     assert isinstance(caught.value.exceptions[0].exceptions[0], ValueError)
     assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ValueError(Path(TARGET_MODULE.replace(".", "/"))),
+        KeyError((TARGET_MODULE, "missing")),
+        ValueError({"modules": [TARGET_MODULE]}),
+        AttributeError(TARGET_MODULE),
+    ],
+    ids=["path", "tuple", "mapping", "attribute"],
+)
+def test_structured_error_display(failure):
+    original = str(failure)
+    with (
+        patch("importlib.import_module", side_effect=failure),
+        pytest.raises(type(failure)) as caught,
+    ):
+        import_target(TARGET_MODULE)
+    output = "".join(traceback.format_exception(caught.value))
+    assert str(failure) == original
+    assert "<backend>" in output
+    assert display_path(output) == output
+
+
+@pytest.mark.skipif(not hasattr(builtins, "ExceptionGroup"), reason="requires Python 3.11")
+def test_group_keeps_clean_sibling():
+    sibling = AttributeError("missing", name="field")
+    group = builtins.ExceptionGroup
+    failure = group("outer", [ValueError({"target": TARGET_MODULE}), sibling])
+    with patch("importlib.import_module", side_effect=failure), pytest.raises(group) as caught:
+        import_target(TARGET_MODULE)
+    assert caught.value.exceptions[1] is sibling
+    assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
