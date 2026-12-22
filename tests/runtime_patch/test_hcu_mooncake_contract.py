@@ -1352,6 +1352,78 @@ def test_notified_timeout_blocks_orphan_retry_but_not_new_consumers(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("evict_history", [False, True])
+def test_step5_timed_out_consumer_does_not_reopen_or_reject_another_pull(
+    mooncake, sender, monkeypatch, evict_history,
+):
+    worker, _, transfer = sender
+    worker._step5_pd = True
+    worker._retired_transfers = mooncake._RetiredTransfers(capacity=1)
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.05)
+
+    async def run():
+        waiting = mooncake.MooncakeConnectorMetadata()
+        waiting.reqs_to_send["late-p"] = ("late", [])
+        await worker.record_send_reqs(waiting)
+        old = {"cancelled": ("late", [[2]])}
+        timeout = await transfer(0, old)
+        assert timeout.err_reqs == timeout.retired_reqs == ["cancelled"]
+        if evict_history:
+            worker._retired_transfers.remember_consumer("other", "another")
+            assert not worker._retired_transfers.completed("late", "cancelled")
+        # Publication after the timeout must not write into released blocks,
+        # even if a delayed consumer message accompanies a fresh request.
+        waiting.reqs_to_send["late-p"] = ("late", [[3]])
+        await worker.record_send_reqs(waiting)
+        await transfer(0, {"cancelled": ("late", [])})
+        assert not worker.reqs_need_send["late"].sent_ranks
+        response = await transfer(1, {**old, "live": ("x", [[1]])})
+        assert response.ok_reqs == ["live"]
+        assert response.err_reqs == response.retired_reqs == ["cancelled"]
+        assert not worker.reqs_need_send["late"].sent_ranks
+        worker._send_blocks.assert_called_once()
+        # A different consumer can still pull the published snapshot.
+        fresh = await transfer(0, {"fresh": ("late", [[2]])})
+        assert fresh.ok_reqs == ["fresh"]
+
+    asyncio.run(run())
+
+
+def test_step5_ready_timeout_still_fails_a_live_consumer(
+    mooncake, sender, receiver, monkeypatch,
+):
+    worker, _, transfer = sender
+    worker._step5_pd = receiver._step5_pd = True
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.05)
+    pull = mooncake.PullReqMeta("live", "absent", [[1]], "engine", "addr", pull_tasks_count=1)
+
+    async def run():
+        timeout = await transfer(0, {"live": ("absent", [[1]])})
+        assert timeout.retired_reqs == ["live"]
+        receiver.process_pulling_result(timeout, {"live": pull})
+        assert not receiver.finished_recving_reqs
+        with pytest.raises(RuntimeError, match="already retired"):
+            await receiver.fetch_finished_recving_reqs()
+        worker._send_blocks.assert_not_called()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("in_flight", ["waiting", "writing"])
+def test_step5_completed_consumer_cannot_confirm_a_busy_rank(sender, mooncake, in_flight):
+    worker, entry, transfer = sender
+    worker._step5_pd = True
+    worker._retired_transfers.remember_consumer("x", "d")
+    if in_flight == "waiting":
+        entry.waiters[0] = 1
+    else:
+        entry.sending_ranks.add(0)
+    result = asyncio.run(transfer(0))
+    assert result.status == mooncake.MooncakeXferResponseStatus.ERROR
+    assert not result.retired_reqs
+    worker._send_blocks.assert_not_called()
+
+
 def test_worker_rejects_overlapping_producer_ids(mooncake, sender):
     worker, old, _ = sender
     meta = mooncake.MooncakeConnectorMetadata()
@@ -2095,6 +2167,8 @@ def bootstrap_transport(mooncake, receiver, monkeypatch):
                 sock.recv.side_effect = [
                     call.args[0][1] for call in reply.send_multipart.await_args_list
                 ]
+                if hasattr(io, "replied"):
+                    io.replied.set()
                 return
             sock.recv.return_value = msgspec.msgpack.encode(mooncake.MooncakeXferResponse(
                 mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=list(msg.req_blocks),
@@ -3003,10 +3077,10 @@ def test_distinct_attempts_are_safe_after_retirement_history_eviction(mooncake, 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("expiry", [False, True])
+@pytest.mark.parametrize("retirement", ["abort", "expiry", "ready_timeout"])
 @pytest.mark.parametrize("mixed", [False, True])
 def test_cancelled_pull_does_not_poison_same_decode_worker(
-    mooncake, receiver, bootstrap_transport, mixed, expiry,
+    mooncake, receiver, bootstrap_transport, monkeypatch, mixed, retirement,
 ):
     from vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake.step5_aux import (
         Step5AuxManager, _ImportLease,
@@ -3056,7 +3130,7 @@ def test_cancelled_pull_does_not_poison_same_decode_worker(
         a, b = request(0, True), request(1, True)
         da, db = request(0, False), request(1, False)
         _allocate_pd(producer, a, 0, 0)
-        if expiry:
+        if retirement == "expiry":
             publish(a, 1)
         meta = producer.build_connector_meta(batch())
         tid, _ = meta.reqs_to_send[a.request_id]
@@ -3075,9 +3149,12 @@ def test_cancelled_pull_does_not_poison_same_decode_worker(
         assert aux._imports[da.request_id].finished
         reservation.release_reservation.assert_not_called()
         assert not aux.take_released_imports()
-        if expiry:
+        if retirement == "expiry":
             worker.reqs_need_send[tid].expire_time = 0
             assert await worker.fetch_finished_sending_reqs() == {a.request_id}
+        elif retirement == "ready_timeout":
+            # D cancelled A after allocation. P has not yet published A.
+            monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.05)
         else:
             a.status = mooncake.RequestStatus.FINISHED_ABORTED
             producer.request_finished_all_groups(a, ())
@@ -3085,7 +3162,11 @@ def test_cancelled_pull_does_not_poison_same_decode_worker(
         _allocate_pd(producer, b, 2, 0)
         publish(b, 3)
         await worker.record_send_reqs(producer.build_connector_meta(batch()))
+        # The mock runs the producer on D's event loop. Wait for its reply
+        # before draining D so we don't gather P's cancelled readiness waiter.
+        io.replied = asyncio.Event()
         io.gate.set()
+        await asyncio.wait_for(io.replied.wait(), 2)
         await _drain_bootstrap(receiver)
         if not mixed:
             allocate(db, 1)
@@ -3106,6 +3187,8 @@ def test_cancelled_pull_does_not_poison_same_decode_worker(
         assert not stage._step5_active_pulls
         assert aux.take_released_imports() == {da.request_id}
         assert not await receiver.fetch_finished_recving_reqs()
+        if retirement == "ready_timeout":
+            assert worker._retired_transfers.completed(tid, da.request_id)
 
     asyncio.run(run())
 

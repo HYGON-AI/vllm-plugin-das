@@ -1076,6 +1076,9 @@ class SendBlockMeta:
     sending_ranks: set[int] = field(default_factory=set)
     snapshot_generation: object | None = None
     ttft_send_start_logged: bool = False
+    # A publication can take longer than the bounded retirement history.
+    # Keep rejected destinations fenced until this producer itself retires.
+    timed_out_consumers: set[ReqId] = field(default_factory=set)
 
     def drop_waiter(self, rank: int) -> None:
         self.waiters[rank] -= 1
@@ -2655,12 +2658,25 @@ class MooncakeConnectorWorker:
         # over duplicate cleanup notices, regardless of their order on wire.
         transfer_ids = set()
         retired: list[ReqId] = []
+        step5 = getattr(self, "_step5_pd", False)
+        rank = meta.remote_tp_rank
         cleanups: dict[TransferId, set[ReqId]] = defaultdict(set)
         for rid, (transfer_id, destinations) in meta.req_blocks.items():
             if any(destinations):
-                if getattr(self, "_step5_pd", False) and transfer_id in self._retired_transfers:
+                completed = self._retired_transfers.completed(transfer_id, rid)
+                entry = self.reqs_need_send.get(transfer_id)
+                if step5 and (
+                    transfer_id in self._retired_transfers
+                    or completed
+                    or (entry is not None and rid in entry.timed_out_consumers)
+                ):
+                    # A different TP rank may have timed out first. Never
+                    # promise no further writes on behalf of a running pull.
+                    if entry is not None and (rank in entry.waiters or rank in entry.sending_ranks):
+                        await reject_metadata("Mooncake consumer still has an active pull")
+                        return
                     retired.append(rid)
-                elif self._retired_transfers.completed(transfer_id, rid):
+                elif completed:
                     await reject_metadata("Mooncake consumer already completed this transfer")
                     return
                 if transfer_id in transfer_ids:
@@ -2669,7 +2685,6 @@ class MooncakeConnectorWorker:
                 transfer_ids.add(transfer_id)
             else:
                 cleanups[transfer_id].add(rid)
-        rank = meta.remote_tp_rank
         for d_req_id, (transfer_id, destinations) in meta.req_blocks.items():
             if d_req_id in retired:
                 continue
@@ -2682,6 +2697,8 @@ class MooncakeConnectorWorker:
                     continue
                 transfer_ids.add(transfer_id)
                 entry = self.reqs_need_send.get(transfer_id)
+                if step5 and entry is not None and d_req_id in entry.timed_out_consumers:
+                    continue
                 if entry is None or not entry.ready.is_set():
                     self._early_releases.remember(
                         transfer_id, meta.remote_tp_size, rank, cleanups[transfer_id]
@@ -2767,18 +2784,33 @@ class MooncakeConnectorWorker:
                     ]
                     if failed:
                         logger.warning("Timeout waiting for P side ready: %s", failed)
+                    if step5:
+                        # Only the sole waiter for an unpublished destination
+                        # can certify no DMA. Fence a replay before yielding
+                        # to the socket or a late producer publication.
+                        for rid in failed:
+                            entry = pending_reqs[rid]
+                            if (
+                                not entry.ready.is_set()
+                                and entry.waiters.get(rank) == 1
+                                and rank not in entry.sending_ranks
+                                and rank not in entry.sent_ranks
+                            ):
+                                entry.timed_out_consumers.add(rid)
+                                self._retired_transfers.remember_consumer(entry.transfer_id, rid)
+                                retired.append(rid)
                     response = MooncakeXferResponse(
                         status=MooncakeXferResponseStatus.FINISH,
-                        err_reqs=failed or None,
+                        err_reqs=[rid for rid in failed if rid not in retired] or None,
                         err_msg="Timeout waiting for P side ready." if failed else None,
                     )
                     await reply(response)
-                    # A delivered timeout is terminal for this D request.
-                    # Merely cancelling a waiting task must still allow retry.
-                    for rid in failed:
-                        entry = pending_reqs[rid]
-                        if not entry.p_req_id:
-                            self._retired_transfers.remember_consumer(entry.transfer_id, rid)
+                    # Preserve legacy orphan retry protection after delivery.
+                    if not step5:
+                        for rid in failed:
+                            entry = pending_reqs[rid]
+                            if not entry.p_req_id:
+                                self._retired_transfers.remember_consumer(entry.transfer_id, rid)
                     break
 
                 wait_tasks = list(pending)
@@ -2794,7 +2826,7 @@ class MooncakeConnectorWorker:
                     send_meta.drop_waiter(rank)
                     if self.reqs_need_send.get(send_meta.transfer_id) is not send_meta:
                         # This waiter never acquired a source or submitted DMA.
-                        if getattr(self, "_step5_pd", False) and any(meta.req_blocks[d_req_id][1]):
+                        if step5 and any(meta.req_blocks[d_req_id][1]):
                             retired.append(d_req_id)
                         continue
                     if (
