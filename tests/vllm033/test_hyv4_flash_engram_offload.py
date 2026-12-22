@@ -27,6 +27,9 @@ def test_offload_is_opt_in_and_preserves_the_core_configuration(offload):
     assert not offload(None, additional_config={key: False})
     assert offload(None, additional_config={key: True})
     assert offload(SimpleNamespace(cpu_offload=True))
+    custom = SimpleNamespace(compute_hash=lambda: "custom")
+    assert not offload(None, additional_config=custom)
+    assert offload(SimpleNamespace(cpu_offload=True), additional_config=custom)
 
 
 def test_offload_rejects_invalid_and_conflicting_configuration(offload):

@@ -114,11 +114,12 @@ def install(model, config):
     if parallel.tensor_parallel_size != 4:
         return
     layers = model.layers
-    opt = config.additional_config or {}
+    opt = config.additional_config
     bound = config.scheduler_config.max_num_batched_tokens
     enabled = agree_tp4_fast_path(
         4, bool(
-            _uses_flash_experts(layers, HYV4FlashAiterW4A8Method)
+            isinstance(opt, dict)
+            and _uses_flash_experts(layers, HYV4FlashAiterW4A8Method)
             and parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
             and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
             and not parallel.enable_expert_parallel and not parallel.enable_dbo
@@ -136,7 +137,8 @@ def install(model, config):
         ), require_80_cu=True,
     )
     # Include peer votes in normal and user-specified cache directories.
-    config.additional_config = {**opt, "_hcu_hyv4_sp_prefill_v3": enabled}
+    if isinstance(opt, dict):
+        config.additional_config = {**opt, "_hcu_hyv4_sp_prefill_v3": enabled}
     compilation = config.compilation_config
     if compilation.cache_dir:
         from pathlib import Path

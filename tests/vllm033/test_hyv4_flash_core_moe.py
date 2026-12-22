@@ -632,6 +632,35 @@ def test_fused_router_admission(monkeypatch, case):
     assert current.additional_config["_hcu_hyv4_fused_router_v1_mlp"] is (case == "enabled")
 
 
+@pytest.mark.parametrize("truthy", [True, False])
+def test_custom_additional_config_preserves_hash_and_votes(monkeypatch, truthy):
+    class HashOnly:
+        def compute_hash(self):
+            return "custom"
+
+        def __bool__(self):
+            return truthy
+
+    votes = []
+
+    def vote(tp, eligible):
+        votes.append((tp, eligible))
+        return eligible
+
+    h = _Harness(monkeypatch, tp=4)
+    current, layer, cfg, quant = _admission_harness(h, monkeypatch, vote)
+    current.additional_config = options = HashOnly()
+    cfg.num_experts, cfg.num_experts_per_tok = 512, 16
+    router = object()
+    layer.experts = SimpleNamespace(router=router)
+    assert not h.active._late_reduce_policy(layer, cfg, quant, "mlp")
+    h.active._maybe_fuse_router(layer, cfg, quant, "mlp")
+    assert votes == [(4, False), (4, False)]
+    assert layer.experts.router is router
+    assert current.additional_config is options
+    assert options.compute_hash() == "custom"
+
+
 def _late_worker(rank, tp, rendezvous):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank,
@@ -653,6 +682,15 @@ def _late_worker(rank, tp, rendezvous):
                 assert h.active._late_reduce_policy(layer, cfg, quant, "mlp") is unanimous
                 key = "_hcu_hyv4_late_reduce_v1_mlp"
                 assert current.additional_config[key] is unanimous
+            # Only the last rank uses Core's opaque SupportsHash alternative.
+            options = SimpleNamespace(compute_hash=lambda: "custom")
+            if rank == 3:
+                current.additional_config = options
+            assert not h.active._late_reduce_policy(layer, cfg, quant, "mlp")
+            if rank == 3:
+                assert current.additional_config is options
+            else:
+                assert current.additional_config[key] is False
             h.late = True
             # Exercise the composition separately from gfx936 admission.
             mpctx.setattr(h.active, "_late_reduce_policy", lambda *args: True)

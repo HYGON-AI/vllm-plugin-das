@@ -42,9 +42,11 @@ def _late_reduce_policy(layer, config, quant_config, prefix):
     from hcu_vllm_das.models.hy_v4_flash.tp_policy import agree_tp4_fast_path
 
     current = get_current_vllm_config()
-    options = current.additional_config or {}
+    # Core also accepts an opaque SupportsHash. It cannot carry a TP
+    # decision in its cache key, so vote no without replacing the object.
+    options = current.additional_config
     eligible = False
-    if options.get("hyv4_flash_late_moe_reduce") is True:
+    if isinstance(options, dict) and options.get("hyv4_flash_late_moe_reduce") is True:
         from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
         from hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe import (
@@ -64,10 +66,11 @@ def _late_reduce_policy(layer, config, quant_config, prefix):
     # All ranks must vote even on a local opt-out. Both normal and AOT
     # compilation need the group decision to invalidate stale graphs.
     decision = agree_tp4_fast_path(layer.tp_size, eligible)
-    current.additional_config = {
-        **options,
-        f"_hcu_hyv4_late_reduce_v1_{prefix}": decision,
-    }
+    if isinstance(options, dict):
+        current.additional_config = {
+            **options,
+            f"_hcu_hyv4_late_reduce_v1_{prefix}": decision,
+        }
     return decision
 
 
@@ -81,9 +84,9 @@ def _maybe_fuse_router(layer, config, quant_config, prefix):
     from hcu_vllm_das.models.hy_v4_flash.tp_policy import agree_tp4_fast_path
 
     current = get_current_vllm_config()
-    options = current.additional_config or {}
+    options = current.additional_config
     eligible = False
-    if options.get("hyv4_flash_fused_router") is True:
+    if isinstance(options, dict) and options.get("hyv4_flash_fused_router") is True:
         from vllm import envs
         from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
             GroupedTopKRouter,
@@ -101,10 +104,11 @@ def _maybe_fuse_router(layer, config, quant_config, prefix):
             and hasattr(torch.ops._moe_C, "topk_sigmoid")
         )
     enabled = agree_tp4_fast_path(layer.tp_size, eligible)
-    current.additional_config = {
-        **options,
-        f"_hcu_hyv4_fused_router_v1_{prefix}": enabled,
-    }
+    if isinstance(options, dict):
+        current.additional_config = {
+            **options,
+            f"_hcu_hyv4_fused_router_v1_{prefix}": enabled,
+        }
     if enabled:
         from hcu_vllm_das.models.hy_v4_flash.router import HYV4FlashFusedRouter
 

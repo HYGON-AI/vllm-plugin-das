@@ -28,11 +28,12 @@ def use_shared_rows(enabled, tokens, width):
 
 
 def eligible(indexers, config):
-    opt = config.additional_config or {}
+    opt = config.additional_config
     # The existing iHC vote already certifies unpartitioned context, no
     # offload, no EP or DP, TP4 and the W4A8 8192-token scheduler contract.
     return (
-        opt.get("hyv4_flash_share_indexpool") is True
+        isinstance(opt, dict)
+        and opt.get("hyv4_flash_share_indexpool") is True
         and opt.get("_hcu_hyv4_sp_prefill_v3") is True
         and len(indexers) == 12
         and all(
@@ -56,9 +57,10 @@ def install(model, config):
         return
     indexers = [m for m in model.modules() if isinstance(m, FlashCompressedIndexer)]
     enabled = agree_tp4_fast_path(tp, eligible(indexers, config), require_80_cu=True)
-    config.additional_config = {
-        **(config.additional_config or {}), "_hcu_hyv4_indexpool_tp_v1": enabled
-    }
+    if isinstance(config.additional_config, dict):
+        config.additional_config = {
+            **config.additional_config, "_hcu_hyv4_indexpool_tp_v1": enabled
+        }
     c = config.compilation_config
     if c.cache_dir:
         c.cache_dir = str(Path(c.cache_dir) / f"indexpool-tp-v1-{int(enabled)}")

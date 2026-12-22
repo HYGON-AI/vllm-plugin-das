@@ -16,7 +16,7 @@ from vllm.triton_utils import tl, triton
 def get_engram_cpu_offload(storage, *, additional_config=None) -> bool:
     option = "hyv4_flash_engram_cpu_offload"
     selected = None
-    if additional_config is not None and option in additional_config:
+    if isinstance(additional_config, dict) and option in additional_config:
         selected = additional_config[option]
         if type(selected) is not bool:
             raise ValueError(f"{option} must be a boolean")

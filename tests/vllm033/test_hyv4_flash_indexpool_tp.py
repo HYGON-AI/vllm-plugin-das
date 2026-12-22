@@ -54,6 +54,7 @@ def test_eligibility(tp):
     idx = [NS(_deepgemm_scorer=object(), use_mx_scales=False, num_heads=16,
               ratio=4, group_budget=511, logits_budget=8192*2304) for _ in range(12)]
     assert tp.eligible(idx, cfg)
+    assert not tp.eligible(idx, NS(additional_config=NS(compute_hash=lambda: "custom")))
     stale = NS(additional_config=dict(hyv4_flash_share_indexpool=True,
                                       _hcu_hyv4_sp_prefill_v2=True))
     assert not tp.eligible(idx, stale)

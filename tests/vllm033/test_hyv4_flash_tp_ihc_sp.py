@@ -106,8 +106,10 @@ def test_tp4_expert_ownership(monkeypatch):
                  compilation_config=NS(cache_dir="test-cache"))
         return model,cfg
 
-    for scenario in ("ok","wrong-level","wrong-method","no-expert","missing-moe","peer-no","core-sp","offload","ep"):
+    for scenario in ("ok","wrong-level","wrong-method","no-expert","missing-moe","peer-no","core-sp","offload","ep","custom"):
         model,cfg=fixture()
+        if scenario=="custom":
+            cfg.additional_config = custom = NS(compute_hash=lambda: "custom")
         if scenario=="wrong-method":
             model.layers[41].mlp.experts.routed_experts.quant_method=object()
         elif scenario=="wrong-level":
@@ -132,6 +134,16 @@ def test_tp4_expert_ownership(monkeypatch):
         sp.install(model,cfg)
         assert votes==[(4,scenario in ("ok","peer-no"),True)]
         active=scenario=="ok"
+        if scenario=="custom":
+            from hcu_vllm_das.models.hy_v4_flash import indexpool_tp, tp_policy
+
+            monkeypatch.setattr(tp_policy, "agree_tp4_fast_path", vote)
+            model.modules = lambda: []
+            indexpool_tp.install(model, cfg)
+            assert votes == [(4, False, True)] * 2
+            assert cfg.additional_config is custom
+            assert not any(getattr(l, "_sp_prefill", False) for l in model.layers)
+            continue
         assert cfg.additional_config["_hcu_hyv4_sp_prefill_v3"] is active
         assert cfg.compilation_config.cache_dir.endswith("sp-prefill-v3-"+str(int(active)))
         from hcu_vllm_das.models.hy_v4_flash import indexpool_tp

@@ -152,6 +152,7 @@ def _check_tp4_collectives(torch, production):
             ([149] * 16, [384] * 4, "mixed"),
             ([149] * 16, [384] * 4, "off"),
             ([149] * 16, [384] * 4, "low_capacity"),
+            ([149] * 16, [384] * 4, "custom"),
         ):
             all_eligible = mode == "uniform"
             expected = [(30, 3072)] if all_eligible else [(6, 3072)] * 5
@@ -161,6 +162,9 @@ def _check_tp4_collectives(torch, production):
             layout = NS(layer_ids=[0], primes=[[sizes]], head_dim=96)
             for rank, width in enumerate(widths):
                 config = make_config()
+                if mode == "custom":
+                    config.additional_config = custom = NS(compute_hash=lambda: "custom")
+                    config.engram_config = NS(cpu_offload=True, compute_hash=fixed.compute_hash)
                 if mode == "one_off" and rank == 3:
                     os.environ["VLLM_HCU_USE_CUSTOM_OPS"] = "0"
                 calls, votes = [], []
@@ -174,6 +178,8 @@ def _check_tp4_collectives(torch, production):
                     assert votes == [int(local)], (mode, rank, votes)
                     model(hidden, hashes)
                 assert len(votes) == 1
+                if mode == "custom":
+                    assert config.additional_config is custom
                 assert calls == expected, (widths, rank, calls)
                 # Retain per-rank decisions across new instances, just like
                 # guard-free AOT reuse. Ranks 0-2 have identical local settings.
