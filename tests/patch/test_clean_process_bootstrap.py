@@ -86,6 +86,7 @@ from vllm_hcu.patch import (
     apply_worker_patches,
     patch_report,
 )
+from vllm_hcu.patch._diagnostics import display_path
 
 assert vllm_hcu.hcu_platform_plugin() == (
     "vllm_hcu.platforms.hcu.HCUPlatform"
@@ -122,7 +123,10 @@ callback_count = sum(
 assert replacement_count > 0
 assert callback_count > 0
 assert replacement_count + callback_count == len(first_registrations)
-assert set(first_report["patches"]) - set(first) == {{
+# The coordinator stores real IDs, while the public report uses display names.
+reported_ids = {{display_path(patch_id) for patch_id in first}}
+assert len(reported_ids) == len(first)
+assert set(first_report["patches"]) == reported_ids | {{
     "plugin.general.model_registry"
 }}
 assert first_report["patches"]["plugin.general.model_registry"]["status"] == (

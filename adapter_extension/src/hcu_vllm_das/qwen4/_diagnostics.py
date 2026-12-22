@@ -6,7 +6,8 @@ import builtins
 import importlib
 import linecache
 import re
-from types import ModuleType
+from itertools import islice
+from types import ModuleType, TracebackType
 
 _BACKEND = re.compile(
     r"(?<![a-z0-9])(?:lib)?amd(?:hip64|smi|gpu)?(?![a-z0-9])", re.IGNORECASE
@@ -58,7 +59,8 @@ def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
             args.extend((None, display_path(exc.filename2)))
         return type(exc)(*args)
     if isinstance(exc, AttributeError):
-        return AttributeError(display_path(exc), name=exc.name, obj=exc.obj)
+        # Do not let traceback formatting look up candidates on the original object.
+        return AttributeError(display_path(exc), name=exc.name)
     if isinstance(
         exc, (ValueError, TypeError, LookupError, RuntimeError, AssertionError, MemoryError, EOFError)
     ):
@@ -90,6 +92,23 @@ def _clean_error(exc: Exception, ancestors: set[int] | None) -> Exception:
     return head
 
 
+def _unsafe_frame(tb: TracebackType) -> bool:
+    code = tb.tb_frame.f_code
+    if _BACKEND.search(code.co_filename) or _BACKEND.search(code.co_name):
+        return True
+    start = end = tb.tb_lineno
+    if hasattr(code, "co_positions") and tb.tb_lasti >= 0:
+        # Match traceback's instruction span (two bytes per code unit on CPython).
+        position = next(islice(code.co_positions(), tb.tb_lasti // 2, None), None)
+        if position is not None:
+            start = position[0] or start
+            end = position[1] or start
+    return bool(start) and any(
+        _BACKEND.search(linecache.getline(code.co_filename, number))
+        for number in range(start, (end or start) + 1)
+    )
+
+
 def safe_cause(exc: BaseException, *, _ancestors: set[int] | None = None) -> BaseException:
     """Check visible causes, nested groups, notes and frame names before logging."""
     if not isinstance(exc, Exception):
@@ -107,16 +126,13 @@ def safe_cause(exc: BaseException, *, _ancestors: set[int] | None = None) -> Bas
             _BACKEND.search(field) for field in (current.filename, current.text) if field
         ):
             return _clean_error(exc, _ancestors)
+        # Even a neutral lookup can suggest a backend-qualified sibling.
+        # Avoid calling arbitrary __dir__ implementations to predict suggestions.
+        if isinstance(current, AttributeError) and current.obj is not None:
+            return _clean_error(exc, _ancestors)
         frame = current.__traceback__
         while frame is not None:
-            # A neutral exception can still expose an operator in the
-            # function label or the line of source shown by traceback.
-            code = frame.tb_frame.f_code
-            if _BACKEND.search(code.co_filename) or _BACKEND.search(code.co_name):
-                return _clean_error(exc, _ancestors)
-            if frame.tb_lineno and _BACKEND.search(
-                linecache.getline(code.co_filename, frame.tb_lineno)
-            ):
+            if _unsafe_frame(frame):
                 return _clean_error(exc, _ancestors)
             frame = frame.tb_next
         if _BACKEND.search(str(current)) or any(

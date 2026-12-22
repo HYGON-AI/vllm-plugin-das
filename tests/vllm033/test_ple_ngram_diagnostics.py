@@ -300,3 +300,15 @@ def test_ple_constructor_diagnostics(runtime):
         assert runtime["_BACKEND"].search(rendered) is None
         assert ("ngram_size" if size == 1 else "<backend>") in rendered
     assert calls == [4, 1, 64]
+
+
+def test_missing_pinned_operator_suggestion(runtime, monkeypatch):
+    name = runtime["_PINNED"]
+    namespace = SimpleNamespace(**{runtime["_EMBEDDING"]: object()})
+    monkeypatch.setattr(torch.ops, "vllm", namespace)
+    with pytest.raises(AttributeError) as caught:
+        runtime["_call_op"](name, torch.arange(3), torch.zeros(3), "test")
+    output = "".join(traceback.format_exception(caught.value))
+    assert caught.value.obj is None
+    assert "<backend>" in output
+    assert runtime["_BACKEND"].search(output) is None
