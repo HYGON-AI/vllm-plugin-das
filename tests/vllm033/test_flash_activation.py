@@ -22,12 +22,22 @@ POINT = EntryPoint(name="das_hcu_flash", value="hcu_vllm_das.flash_activation:ex
 
 @pytest.fixture
 def provider(monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.delenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", raising=False)
+    monkeypatch.delenv("VLLM_HCU_FLASH_PREFILL_GATHER", raising=False)
     calls = []
     failure = {}
 
     vendor = lambda **kwargs: None
     class Backend:
         validate_configuration = classmethod(lambda cls, **kwargs: [])
+
+        @staticmethod
+        def get_builder_cls():
+            calls.append("builder-preflight")
+            if failure.get("builder"):
+                raise ImportError("missing builder")
+            return object
 
     class Enum:
         path = None
@@ -102,20 +112,38 @@ def test_gather_preflight_is_opt_in_and_fails_before_any_publication(provider,mo
     assert activation._failure is None
 
 
+@pytest.mark.parametrize(
+    "switch", ["VLLM_HCU_FLASH_ATTN_SPLIT_PD", "VLLM_HCU_FLASH_PREFILL_GATHER"]
+)
 @pytest.mark.parametrize("setting", ["invalid", "1"])
-def test_split_pd_preflight_fails_before_publication(provider, monkeypatch, setting):
+def test_builder_preflight_fails_before_publication(provider, monkeypatch, switch, setting):
     calls, flags = provider
-    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", setting)
-
-    def missing_builder():
-        raise ImportError("missing builder")
-
-    monkeypatch.setattr(flags["backend"], "get_builder_cls", staticmethod(missing_builder), raising=False)
+    monkeypatch.setenv(switch, setting)
+    flags["builder"] = True
     message = "boolean" if setting == "invalid" else "missing builder"
     with pytest.raises(activation.FlashActivationError, match=message):
         activation.activate(context())
     assert "publish" not in calls
     assert flags["envs"].environment_variables == {}
+    assert activation._published is None
+    assert activation._failure is None
+
+
+@pytest.mark.parametrize(
+    "master,split,gather,builders,gathers",
+    [(1, 0, 0, 0, 0), (1, 1, 0, 1, 0), (1, 0, 1, 1, 1), (1, 1, 1, 1, 1), (0, 1, 1, 0, 0)],
+)
+def test_flash_preflights_only_enabled_dependencies(
+    provider, monkeypatch, master, split, gather, builders, gathers
+):
+    calls, _ = provider
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", str(master))
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", str(split))
+    monkeypatch.setenv("VLLM_HCU_FLASH_PREFILL_GATHER", str(gather))
+    activation.activate(context())
+    assert calls.count("builder-preflight") == builders
+    assert calls.count("gather-preflight") == gathers
+    assert calls.count("publish") == 1
 
 
 def test_disabled_gather_does_not_import_native_dependency(provider,monkeypatch):

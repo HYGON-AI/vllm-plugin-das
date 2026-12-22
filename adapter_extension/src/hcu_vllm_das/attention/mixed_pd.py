@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Plan the optional D256 paged split and Gather offsets once per batch."""
+"""Plan the optional D256 paged split and scope Gather reuse to one batch."""
 
 from itertools import pairwise
 from typing import NamedTuple
@@ -10,7 +10,7 @@ from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
 
 from hcu_vllm_das.environment import prefill_gather_enabled, split_pd_enabled
 
-from .prefill_gather import kv_offsets, within_capacity
+from .prefill_gather import GatherOffsets, within_capacity
 
 
 class _Split(NamedTuple):
@@ -20,7 +20,7 @@ class _Split(NamedTuple):
     prefill_offsets: torch.Tensor
     prefill_max_k: int | None
     prefill_total_k_bound: int | None
-    prefill_k_offsets: torch.Tensor | None
+    prefill_k_offsets: GatherOffsets | None
 
 
 def _prefill_k_bounds(
@@ -85,11 +85,11 @@ def _plan(common, metadata, *, gather: bool) -> _Split | None:
     prefill_lengths = lengths[decodes:]
     cuq = metadata.query_start_loc[decodes : rows + 1] - decodes
     max_k, total_k_bound = metadata.max_seq_len, None
-    cuk = None
+    prefill_k_offsets = None
     if gather:
         max_k, total_k_bound = _prefill_k_bounds(common, metadata, decodes, prefill_lengths)
         if max_k is not None and within_capacity(rows - decodes, max_k):
-            cuk = kv_offsets(cuq, metadata.seq_lens[decodes:rows])
+            prefill_k_offsets = GatherOffsets()
     return _Split(
         decodes,
         rows,
@@ -97,7 +97,7 @@ def _plan(common, metadata, *, gather: bool) -> _Split | None:
         cuq,
         max_k,
         total_k_bound,
-        cuk,
+        prefill_k_offsets,
     )
 
 
@@ -128,11 +128,10 @@ class HcuMixedPDMetadataBuilder(FlashAttentionMetadataBuilder):
         if fast_build or common_prefix_len or metadata.max_query_len <= 1:
             return metadata
         if self._mixed_pd:
-            split = _plan(common_attn_metadata, metadata, gather=self._prefill_gather)
-            if split is not None:
-                metadata._hcu_mixed_pd = split
-                return metadata
-        # Keep whole-batch offsets separate from a split's prefill suffix.
+            metadata._hcu_mixed_pd = _plan(
+                common_attn_metadata, metadata, gather=self._prefill_gather
+            )
+        # Some layers may fall back to the full batch even with a split plan.
         cuq = metadata.query_start_loc
         if (
             self._prefill_gather
@@ -140,7 +139,7 @@ class HcuMixedPDMetadataBuilder(FlashAttentionMetadataBuilder):
             and metadata.seq_lens.shape == (cuq.shape[0] - 1,)
             and within_capacity(cuq.shape[0] - 1, metadata.max_seq_len)
         ):
-            metadata._hcu_gather_k_offsets = kv_offsets(cuq, metadata.seq_lens)
+            metadata._hcu_gather_k_offsets = GatherOffsets()
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata):

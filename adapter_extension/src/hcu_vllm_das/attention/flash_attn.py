@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from importlib import import_module
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from vllm.config import get_current_vllm_config_or_none
@@ -14,6 +14,9 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadata,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
+
+if TYPE_CHECKING:
+    from .prefill_gather import GatherOffsets
 
 _FA4_ONLY_ARGUMENTS = ("dynamic_causal", "mask_mod", "aux_tensors")
 _E5M2_KV_CACHE_DTYPE = "fp8_e5m2"
@@ -377,7 +380,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         *,
         allow_gather: bool = True,
         total_k_bound: int | None = None,
-        gather_k_offsets: torch.Tensor | None = None,
+        gather_k_offsets: GatherOffsets | None = None,
         **kwargs: Any,
     ) -> Any:
         for name in _FA4_ONLY_ARGUMENTS:

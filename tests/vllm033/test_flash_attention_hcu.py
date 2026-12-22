@@ -18,7 +18,7 @@ pytestmark = [pytest.mark.hcu, pytest.mark.skipif(
 @torch.inference_mode()
 def test_bounded_prefill_gather_ragged_writer_reader_graph(layout_name,dtype):
     import vllm._C_stable_libtorch  # noqa: F401
-    from hcu_vllm_das.attention.prefill_gather import prepare
+    from hcu_vllm_das.attention.prefill_gather import GatherOffsets, prepare
 
     prepare()
     torch.manual_seed(713)
@@ -72,7 +72,9 @@ def test_bounded_prefill_gather_ragged_writer_reader_graph(layout_name,dtype):
     # Even if given the first batch's offsets, replay must track live lengths.
     initial_offsets = torch.zeros_like(cuq)
     torch.cumsum(lens, dim=0, out=initial_offsets[1:])
-    with torch.cuda.graph(graph):run(initial_offsets)
+    offsets = GatherOffsets(initial_offsets)
+    with torch.cuda.graph(graph):run(offsets)
+    assert offsets.value is initial_offsets
     addresses=[x.data_ptr() for x in (query,keys,values,packed,cuq,lens,table,slots,output)]
     previous=output.clone()
     for wave in (1,2,3):
