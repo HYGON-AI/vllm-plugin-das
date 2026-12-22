@@ -67,7 +67,9 @@ def summarize_pd(rows, events, concurrency, *, proxy_finish_fallback=False):
         if finish is None and proxy_finish_fallback and transfer in done and last is not None:
             finish = max(last, done[transfer]['perf_counter'])
         output_tokens = row['completion_tokens']
-        success = bool(row['strict_stream_valid'])
+        success = row['strict_stream_valid']
+        if not isinstance(success, bool):
+            raise ValueError(f'invalid strict_stream_valid for request {request_id!r}')
         if success:
             if None in (admitted, first, last, finish):
                 raise ValueError(f'missing timestamps for request {request_id!r}')

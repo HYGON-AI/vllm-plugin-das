@@ -49,6 +49,14 @@ def test_duplicate_proxy_events_are_ambiguous(kind, attributes):
         METRICS["summarize_pd"]([_row("A", **attributes)], events + [_event(kind, 10.2, **attributes)], 1)
 
 
+@pytest.mark.parametrize("value", ["false", "true", 1, None])
+def test_invalid_validation_flag_cannot_count_as_a_success(value):
+    with pytest.raises(ValueError, match="strict_stream_valid"):
+        METRICS["summarize_pd"](
+            [_row("A", strict_stream_valid=value)], [_event("request", 10.1)], 1,
+        )
+
+
 def test_duplicate_client_row_cannot_double_throughput():
     with pytest.raises(ValueError, match="duplicate"):
         METRICS["summarize_pd"]([_row("A"), _row("B")], [_event("request", 10.1)], 2)

@@ -47,15 +47,17 @@ async def request(client, args, request_index, seed):
         }) as reply:
             reply.raise_for_status()
             async for line in reply.aiter_lines():
-                if not line.startswith('data: '):
+                if not line.startswith('data:'):
                     continue
                 if ended:
                     raise ValueError('stream sent data after the terminal event')
-                if line == 'data: [DONE]':
+                # The space after the SSE field separator is optional.
+                payload = line[5:].removeprefix(' ')
+                if payload == '[DONE]':
                     ended = True
                     continue
                 now = time.monotonic()
-                chunk = json.loads(line[6:])
+                chunk = json.loads(payload)
                 if chunk.get('error'):
                     raise RuntimeError(str(chunk['error']))
                 if chunk.get('usage') is not None:

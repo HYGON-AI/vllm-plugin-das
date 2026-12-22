@@ -93,6 +93,31 @@ def test_slo_requires_one_valid_completion(bench, monkeypatch, choices, usage, v
     assert bench.summarize([record], 1)["slo_met"] is valid
 
 
+@pytest.mark.parametrize("prefix,extra,valid", [
+    ("data:", None, True),
+    ("data: ", 'data:{"error":"late failure"}', False),
+    ("data: ", 'data:{"choices":[{"index":0,"token_ids":[3]}]}', False),
+])
+def test_slo_reads_sse_data_with_or_without_a_space(bench, monkeypatch, prefix, extra, valid):
+    monkeypatch.setattr(bench, "make_prompt", lambda seed: [123])
+    monkeypatch.setattr(bench, "OUTPUT_TOKENS", 2)
+    client = MagicMock()
+    reply = MagicMock()
+    client.stream.return_value.__aenter__.return_value = reply
+
+    async def lines():
+        yield prefix + json.dumps({"choices": [{"index": 0, "token_ids": [1, 2]}]})
+        yield prefix + json.dumps({"usage": {"prompt_tokens": bench.INPUT_TOKENS, "completion_tokens": 2}})
+        yield prefix + "[DONE]"
+        if extra:
+            yield extra
+
+    reply.aiter_lines = lines
+    args = SimpleNamespace(endpoint="http://local", model="step5")
+    record = asyncio.run(bench.request(client, args, 1, 44))
+    assert record["success"] is valid
+
+
 def test_request_failure_drains_workers_before_final_snapshot(bench, tmp_path, monkeypatch):
     events = []
     args = SimpleNamespace(output_dir=tmp_path, quick_pd=True, quick_pd_sweep=False,
