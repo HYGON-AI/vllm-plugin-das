@@ -35,6 +35,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 HCU_AITER = "hcu-aiter"
+HCU_CK = "hcu-ck"
 TRITON = "triton"
 ADDITIONAL_CONFIG_KEY = "hcu_gdn_prefill_backend"
 
@@ -73,6 +74,8 @@ def _normalize_backend(raw: str | None) -> str | None:
         return None
     if normalized in ("aiter", HCU_AITER):
         return HCU_AITER
+    if normalized in ("ck", HCU_CK, "hcu_ck"):
+        return HCU_CK
     return normalized
 
 
@@ -108,6 +111,11 @@ def requested_prefill_backend() -> str:
         if value is not None:
             return value
     return HCU_AITER
+
+
+def aiter_prefill_selected() -> bool:
+    """Return whether AITER HIP prefill kernels back the GDN frontend."""
+    return requested_prefill_backend() in (HCU_AITER, HCU_CK)
 
 
 def requested_decode_backend() -> str:
@@ -252,8 +260,11 @@ def patch_engine_args(module: ModuleType | None = None) -> bool:
         for action in getattr(result, "_actions", ()):
             if getattr(action, "dest", None) == "gdn_prefill_backend":
                 choices = getattr(action, "choices", None)
-                if choices is not None and HCU_AITER not in choices:
-                    action.choices = list(choices) + [HCU_AITER]
+                if choices is not None:
+                    for extra in (HCU_AITER, HCU_CK):
+                        if extra not in choices:
+                            choices = list(choices) + [extra]
+                    action.choices = choices
                 break
         return result
 
@@ -266,10 +277,14 @@ def patch_engine_args(module: ModuleType | None = None) -> bool:
             if isinstance(extra, dict)
             else None
         )
-        if requested == HCU_AITER or extra_req == HCU_AITER:
+        selected = next(
+            (value for value in (requested, extra_req) if value in (HCU_AITER, HCU_CK)),
+            None,
+        )
+        if selected is not None:
             self.gdn_prefill_backend = TRITON
             updated = dict(extra) if isinstance(extra, dict) else {}
-            updated[ADDITIONAL_CONFIG_KEY] = HCU_AITER
+            updated[ADDITIONAL_CONFIG_KEY] = selected
             updated["gdn_prefill_backend"] = TRITON
             self.additional_config = updated
         return original_create_engine_config(self, *args, **kwargs)
@@ -307,7 +322,7 @@ def patch_fla_prefill(module: ModuleType | None = None) -> bool:
         chunk_offsets=None,
         use_exp2=False,
     ):
-        if requested_prefill_backend() == HCU_AITER:
+        if aiter_prefill_selected():
             kernel = _resolve_aiter_kernel(
                 "chunk_gated_delta_rule_fwd_vllm_hip_blockdim64"
             )
@@ -382,7 +397,7 @@ def patch_fla_prefill(module: ModuleType | None = None) -> bool:
         chunk_size=default_chunk_size,
         core_attn_out=None,
     ):
-        if requested_prefill_backend() == HCU_AITER:
+        if aiter_prefill_selected():
             kernel = _resolve_aiter_kernel("chunk_fwd_o_vllm_hip_blockdim64")
             if kernel is None:
                 _warn_once(
@@ -464,12 +479,12 @@ def patch_gdn_module(module: ModuleType | None = None) -> bool:
             recorded = record_prefill_backend(vllm_config)
             additional = getattr(vllm_config, "additional_config", None)
             if (
-                recorded == HCU_AITER
+                recorded in (HCU_AITER, HCU_CK)
                 and isinstance(additional, dict)
                 and _normalize_backend(additional.get("gdn_prefill_backend"))
-                == HCU_AITER
+                in (HCU_AITER, HCU_CK)
             ):
-                return HCU_AITER, TRITON
+                return recorded, TRITON
             return original_resolve(vllm_config)
 
         module._hcu_original_resolve_gdn_prefill_backend = original_resolve
@@ -481,10 +496,12 @@ def patch_gdn_module(module: ModuleType | None = None) -> bool:
         def hcu_log_gdn_backend_decision(
             vllm_config, requested_backend_name, active_backend
         ):
-            if active_backend == TRITON and requested_prefill_backend() == HCU_AITER:
+            if active_backend == TRITON and aiter_prefill_selected():
                 module.logger.info_once(
-                    "Using Triton/FLA GDN prefill frontend with HCU AITER HIP "
-                    "kernels (hcu-aiter)."
+                    "Using Triton/FLA GDN prefill frontend with HCU %s HIP "
+                    "kernels (%s).",
+                    "CK" if requested_prefill_backend() == HCU_CK else "AITER",
+                    requested_prefill_backend(),
                 )
                 return
             return original_log(vllm_config, requested_backend_name, active_backend)
@@ -574,7 +591,9 @@ def install() -> None:
 __all__ = [
     "ADDITIONAL_CONFIG_KEY",
     "HCU_AITER",
+    "HCU_CK",
     "TRITON",
+    "aiter_prefill_selected",
     "install",
     "patch_engine_args",
     "patch_fla_prefill",

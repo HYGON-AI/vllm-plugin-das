@@ -19,6 +19,12 @@ def activate(context) -> None:
     from . import gdn_aiter
 
     gdn_aiter.install()
+    from .environment import gdn_ck_prefill_enabled
+
+    if gdn_ck_prefill_enabled():
+        from . import gdn_ck
+
+        gdn_ck.install()
 
 
 def extension_spec() -> ExtensionSpec:

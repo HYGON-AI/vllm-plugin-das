@@ -38,6 +38,20 @@ def activate(context) -> None:
 
         _install_mtp_local_argmax()
 
+    qwen4_new_kernels.install_qsa_output_gate()
+
+    from .qwen4_fast_qsa_select import install_fast_qsa_select
+
+    install_fast_qsa_select()
+
+    from .qwen4_fast_metadata import install_fast_metadata
+
+    install_fast_metadata()
+
+    from .qwen4_skinny_lm_head import install_skinny_lm_head
+
+    install_skinny_lm_head()
+
 
 def extension_spec() -> ExtensionSpec:
     return ExtensionSpec(
