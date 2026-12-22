@@ -28,6 +28,9 @@ _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _SHARED_OVERLAP_SWITCH = "HCU_DSV41_LL_SHARED_OVERLAP"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
+DSV41_SLO_SWITCH = "VLLM_HCU_DSV41_SLO_SCHEDULING"
+_TOP512 = "HCU_DSV41_PREFILL_TOP512"
+_top512_auto: bool | None = None
 _SPLIT_PD_SWITCH = "VLLM_HCU_FLASH_ATTN_SPLIT_PD"
 _PREFILL_EP_IDLE_SWITCH = "VLLM_HCU_PREFILL_EP_IDLE"
 _PREFILL_DELAYER_SWITCH = "VLLM_HCU_PREFILL_DELAYER"
@@ -264,9 +267,38 @@ def _scheduler_only_factor() -> None:
     return None
 
 
+def configure_prefill_top512(device, producer: bool) -> None:
+    """Supply Adapter's process-wide default only on pure producer workers."""
+    global _top512_auto
+    if device.type != "cuda" or _top512_auto is False:
+        return
+    if _top512_auto is None and _TOP512 in os.environ:
+        return  # An explicit driver setting always wins.
+    if not producer or not optional_custom_ops_allowed():
+        # A mixed worker cannot opt in one reader without affecting the rest.
+        if _top512_auto and os.getenv(_TOP512) == "1":
+            del os.environ[_TOP512]
+        _top512_auto = False
+    elif _top512_auto is None:
+        os.environ[_TOP512] = "1"
+        _top512_auto = True
+
+
+def _prefill_kernel_factor(name: str) -> str:
+    if not optional_custom_ops_allowed():
+        return "0"
+    value = os.getenv(name)
+    if value is None or (name == _TOP512 and _top512_auto and value == "1"):
+        # FP4 auto-selection depends on the model/role. At AOT lookup time
+        # Core may not yet have installed the model's configuration.
+        return "1" if name == "AX_TRA160_EXACT_ROPE" else "auto"
+    return "1" if value == "1" else "0"
+
+
 # Use stable getter identities for repeated registration. Only the kernel
 # switches below can change the compiled prefill graph.
 _DSV41_PREFILL_OVERRIDES = {
+    DSV41_SLO_SWITCH: _scheduler_only_factor,
     "AX_TRA155_SPF": _scheduler_only_factor,
     "AX_PREFIX_MODE": _scheduler_only_factor,
     "AX_TRA158_WAIT_S": _scheduler_only_factor,
@@ -279,12 +311,12 @@ _DSV41_PREFILL_OVERRIDES = {
     "AX_SPF_HEADROOM": _scheduler_only_factor,
     "AX_SPF_MEDIUM_DEADLINE": _scheduler_only_factor,
     **{
-        name: partial(os.getenv, name, "1")
+        name: partial(_prefill_kernel_factor, name)
         for name in (
             "AX_TRA160_EXACT_ROPE",
             "HCU_DSV41_PREFILL_SLOTS",
             "HCU_DSV41_PREFILL_ROPE",
-            "HCU_DSV41_PREFILL_TOP512",
+            _TOP512,
         )
     },
 }

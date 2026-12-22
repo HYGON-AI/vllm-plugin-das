@@ -21,7 +21,7 @@ from .dsa_cache_pools import IndependentKVCacheConfig
 from .dsa_prefill_pages import (
     PrefillRequest, is_layer_split_mooncake_producer, keeps_prompt_rows,
 )
-from .environment import _flag
+from .environment import DSV41_SLO_SWITCH, _flag
 
 
 class PoolCollection:
@@ -390,7 +390,7 @@ class IndependentScheduler(Scheduler):
         self._prefill_deadline = None
         # Supply defaults locally. Legacy per-feature settings still win and
         # incompatible combinations go through the same checks as before.
-        preset = _flag("VLLM_HCU_DSV41_SLO_SCHEDULING", default=False)
+        preset = _flag(DSV41_SLO_SWITCH, default=False)
 
         def enabled(name):
             return os.getenv(name, "1" if preset else "0") == "1"

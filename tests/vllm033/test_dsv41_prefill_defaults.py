@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU contracts for the PCP8 producer's memory budgets."""
 from copy import copy
+import sys
 from types import ModuleType, SimpleNamespace as NS
 
 import pytest
 
 from hcu_vllm_das import deepep_ht_sm as ht
-from hcu_vllm_das.dsv41.prefill_defaults import indexer_logits_default, use_prefill_ht_buffer
+from hcu_vllm_das.dsv41.prefill_defaults import (
+    indexer_logits_default, prefill_ht_model, use_prefill_kernels,
+)
 
 
 @pytest.fixture
@@ -26,12 +29,14 @@ def producer(monkeypatch):
 
 def test_explicit_settings_are_independent(producer, monkeypatch):
     assert indexer_logits_default(producer) == 128 << 20
-    assert use_prefill_ht_buffer(producer)
+    assert prefill_ht_model(producer) is producer.model_config
+    assert use_prefill_kernels(producer)
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "64")
     assert indexer_logits_default(producer) is None
-    assert use_prefill_ht_buffer(producer)
+    assert prefill_ht_model(producer) is producer.model_config
     monkeypatch.setenv("VLLM_DEEPEP_BUFFER_SIZE_MB", "768")
-    assert not use_prefill_ht_buffer(producer)
+    assert prefill_ht_model(producer) is None
+    assert use_prefill_kernels(producer)
 
 
 @pytest.mark.parametrize("field,value", [
@@ -49,7 +54,8 @@ def test_non_target_keeps_core_budgets(producer, field, value):
     parent, _, name = field.rpartition(".")
     setattr(getattr(producer, parent) if parent else producer, name, value)
     assert indexer_logits_default(producer) is None
-    assert not use_prefill_ht_buffer(producer)
+    assert prefill_ht_model(producer) is None
+    assert not use_prefill_kernels(producer)
 
 
 @pytest.mark.parametrize("override_mib,rows", [
@@ -81,17 +87,19 @@ def test_draft_uses_target_ep_only(producer):
     from hcu_vllm_das.pcp_dspark_draft import _KEY
 
     draft = copy(producer)
+    draft.model_config = NS()
     draft.parallel_config = copy(producer.parallel_config)
     draft.parallel_config.prefill_context_parallel_size = 1
     draft.speculative_config = NS(target_model_config=producer.model_config,
                                   target_parallel_config=producer.parallel_config)
-    assert not use_prefill_ht_buffer(draft)
+    assert prefill_ht_model(draft) is None
     draft.additional_config = {_KEY: {"pcp_size": 8, "target_fixed_ht": True}}
-    assert use_prefill_ht_buffer(draft)
+    assert prefill_ht_model(draft) is producer.model_config
+    assert not use_prefill_kernels(draft)
     assert indexer_logits_default(draft) is None
     producer.parallel_config.all2all_backend = "deepep_low_latency"
-    assert not use_prefill_ht_buffer(draft)
-    assert not use_prefill_ht_buffer(producer)
+    assert prefill_ht_model(draft) is None
+    assert prefill_ht_model(producer) is None
 
 
 def test_ht_buffer_scope_and_rollback(producer, monkeypatch):
@@ -106,6 +114,10 @@ def test_ht_buffer_scope_and_rollback(producer, monkeypatch):
         set_num_sms = all2all.DeepEPHTAll2AllManager.set_num_sms
 
     module = ModuleType(ht.TARGET_MODULE)
+    producer.model_config.get_hidden_size = lambda: 5120
+    hint = NS(get_nvl_buffer_size_hint=lambda hidden, ranks: 384 << 20)
+    buffer = NS(num_sms=24, get_dispatch_config=lambda ranks: hint, get_combine_config=lambda ranks: hint)
+    monkeypatch.setitem(sys.modules, "deep_ep", NS(Buffer=buffer))
     module.DeepEPHTAll2AllManager = Manager
     monkeypatch.setattr(ht, "import_module", lambda name: module)
     monkeypatch.setattr(all2all.envs, "VLLM_DEEPEP_BUFFER_SIZE_MB", 1024)
@@ -138,3 +150,45 @@ def test_ht_capacity_check_can_raise_default(producer, monkeypatch):
     with ht.prefill_ht_buffer(producer):
         assert manager._make_all2all_kwargs()["num_nvl_bytes"] == 768 << 20
     assert manager._make_all2all_kwargs()["num_nvl_bytes"] == 1024 << 20
+
+
+@pytest.mark.parametrize("dispatch,combine,expected", [
+    (384, 256, 512), (768, 384, 768), (384, 896, 896), (1280, 700, 1280),
+    (0, 384, 1024), (384, None, 1024),
+])
+def test_default_sms_checks_both_hints_without_rebinding(
+        producer, monkeypatch, dispatch, combine, expected):
+    from test_deepep_ht_sm import _nvl_only_manager
+
+    manager, buffer, baseline = _nvl_only_manager(
+        monkeypatch, 1024, ranks=8, hidden_size=8192, sms=24, hint=dispatch << 20)
+    monkeypatch.delenv("VLLM_HCU_DEEPEP_NUM_SMS")
+    monkeypatch.setattr(ht, "apply", lambda: False)
+    monkeypatch.setattr(buffer, "set_num_sms", lambda *args: pytest.fail("unexpected SM write"))
+    config = NS() if combine is None else NS(get_nvl_buffer_size_hint=lambda h, n: combine << 20)
+    monkeypatch.setattr(buffer, "get_combine_config", lambda ranks: config)
+    with ht.prefill_ht_buffer(producer):
+        assert manager._make_all2all_kwargs() == dict(baseline, num_nvl_bytes=expected << 20)
+    assert (manager.num_sms, buffer.num_sms) == (20, 24)
+
+
+@pytest.mark.parametrize("case", ["shape", "sms", "config", "oversize"])
+def test_default_sms_capacity_guard(producer, monkeypatch, case):
+    from test_deepep_ht_sm import _nvl_only_manager
+
+    manager, buffer, baseline = _nvl_only_manager(
+        monkeypatch, 1024, ranks=8, hidden_size=8192, sms=24, hint=2048 << 20)
+    monkeypatch.delenv("VLLM_HCU_DEEPEP_NUM_SMS")
+    monkeypatch.setattr(ht, "apply", lambda: False)
+    if case == "shape":
+        manager.hidden_bytes = None
+    elif case == "sms":
+        monkeypatch.delattr(buffer, "num_sms")
+    elif case == "config":
+        monkeypatch.delattr(buffer, "get_dispatch_config")
+    with ht.prefill_ht_buffer(producer):
+        if case == "oversize":
+            with pytest.raises(ValueError, match="safe buffer budget"):
+                manager._make_all2all_kwargs()
+        else:
+            assert manager._make_all2all_kwargs() == baseline

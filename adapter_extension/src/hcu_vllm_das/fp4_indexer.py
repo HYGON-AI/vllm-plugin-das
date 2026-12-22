@@ -187,7 +187,9 @@ class Fp4Indexer(common.DeepseekV4Indexer):
             positions, q, rotary_emb.cos_sin_cache, indexer_weights,
             self.softmax_scale, self.n_head**-0.5, use_fp4=True,
             weights_out_dtype=torch.float32)
-        return Fp4Query(*packed, lazy_bf16=(q, positions, rotary_emb.cos_sin_cache)), None, weights
+        reader = getattr(self, 'indexer_op', None)
+        lazy = (q, positions, rotary_emb.cos_sin_cache, getattr(reader, 'fp4_prefill_default', False))
+        return Fp4Query(*packed, lazy_bf16=lazy), None, weights
 
 
 def _compressor_factory(*args, **kwargs):

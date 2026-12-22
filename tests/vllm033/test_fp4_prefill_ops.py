@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from hcu_vllm_das import fp4_indexer_lightop as reader
+from hcu_vllm_das import environment, fp4_indexer_lightop as reader
 
 
 class _DeviceTensor(torch.Tensor):
@@ -48,15 +48,16 @@ def test_reference_fallback(monkeypatch, case):
             monkeypatch.delenv('HCU_DSV41_PREFILL_' + name, raising=False)
     expected = q.clone()
     expected[..., 64::2] = -1
-    assert torch.equal(reader.rotate_bf16(q, pos, rope), expected)
-    result = reader._gather_prefill_chunk(q, chunk, 64, lambda flat, slots, page: slots)
+    assert torch.equal(reader.rotate_bf16(q, pos, rope, True), expected)
+    result = reader._gather_prefill_chunk(q, chunk, 64, lambda flat, slots, page: slots, True)
     assert result.tolist() == [192, 64]
 
 
 @pytest.mark.parametrize('master', ['0', 'off', None, '1'])
 @pytest.mark.parametrize('rope_flag', [None, '0', '1'])
 @pytest.mark.parametrize('slots_flag', [None, '0', '1'])
-def test_independent_prefill_switches(monkeypatch, master, rope_flag, slots_flag):
+@pytest.mark.parametrize('producer', [True, False])
+def test_independent_prefill_switches(monkeypatch, master, rope_flag, slots_flag, producer):
     q, pos, rope, chunk = inputs()
     rotated = q.clone()
     rotated[..., 64::2] = -1
@@ -78,10 +79,10 @@ def test_independent_prefill_switches(monkeypatch, master, rope_flag, slots_flag
             monkeypatch.delenv('HCU_DSV41_PREFILL_' + name, raising=False)
         else:
             monkeypatch.setenv('HCU_DSV41_PREFILL_' + name, value)
-    use_rope = rope_flag != '0'
-    use_slots = slots_flag != '0'
-    actual_q = reader.rotate_bf16(q, pos, rope)
-    actual_slots = reader._gather_prefill_chunk(q, chunk, 64, lambda f, s, p: s)
+    use_rope = producer if rope_flag is None else rope_flag == '1'
+    use_slots = producer if slots_flag is None else slots_flag == '1'
+    actual_q = reader.Fp4Query(None, None, lazy_bf16=(q, pos, rope, producer)).bf16
+    actual_slots = reader._gather_prefill_chunk(q, chunk, 64, lambda f, s, p: s, producer)
     assert torch.equal(actual_q, rotated) and torch.equal(actual_slots, slots)
     allowed = master in (None, '1')
     assert lookup.call_count == (use_rope + use_slots if allowed else 0)
@@ -94,7 +95,9 @@ def test_independent_prefill_switches(monkeypatch, master, rope_flag, slots_flag
 @pytest.mark.parametrize('master', [None, '0', 'off', '1'])
 @pytest.mark.parametrize('flag', [None, '0', '1'])
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
-def test_top512_worker_default(master, flag, device):
+@pytest.mark.parametrize('producer', [True, False])
+def test_top512_worker_default(monkeypatch, master, flag, device, producer):
+    monkeypatch.setattr(environment, '_top512_auto', None)
     key = 'HCU_DSV41_PREFILL_TOP512'
     with patch.dict(os.environ):
         for name, value in [('VLLM_HCU_USE_CUSTOM_OPS', master), (key, flag)]:
@@ -102,11 +105,27 @@ def test_top512_worker_default(master, flag, device):
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
-        reader.configure_prefill_defaults(torch.device(device))
+        environment.configure_prefill_top512(torch.device(device), producer)
         expected = flag
-        if device == 'cuda' and master in (None, '1') and flag is None:
+        if producer and device == 'cuda' and master in (None, '1') and flag is None:
             expected = '1'
         assert os.getenv(key) == expected
+
+
+@pytest.mark.parametrize('first', [True, False])
+@pytest.mark.parametrize('flag', [None, '1', '0'])
+def test_mixed_worker_does_not_leak_top512(monkeypatch, first, flag):
+    key = 'HCU_DSV41_PREFILL_TOP512'
+    monkeypatch.setattr(environment, '_top512_auto', None)
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
+    with patch.dict(os.environ):
+        if flag is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = flag
+        for producer in (first, not first, True):
+            environment.configure_prefill_top512(torch.device('cuda'), producer)
+        assert os.getenv(key) == flag
 
 
 def test_provider_failure_is_visible(monkeypatch):
@@ -119,4 +138,4 @@ def test_provider_failure_is_visible(monkeypatch):
     monkeypatch.delenv('HCU_DSV41_PREFILL_ROPE', raising=False)
     monkeypatch.setattr(reader, 'optional_adapter_module', lambda name: SimpleNamespace(rotate_prefill=broken))
     with pytest.raises(RuntimeError, match='provider failed'):
-        reader.rotate_bf16(q, pos, rope)
+        reader.rotate_bf16(q, pos, rope, True)

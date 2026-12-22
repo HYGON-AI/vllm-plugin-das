@@ -35,7 +35,8 @@ _OVERRIDES = {**_SCHEDULER, **_KERNELS}
 
 @pytest.fixture
 def actor_env(monkeypatch):
-    registry = {k: v for k, v in envs.environment_variables.items() if k not in _OVERRIDES}
+    registry = {k: v for k, v in envs.environment_variables.items()
+                if k not in _OVERRIDES and k != _PRESET}
     monkeypatch.setattr(envs, "environment_variables", registry)
     monkeypatch.setattr(envs, "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "")
     monkeypatch.setattr(envs, "VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY", "")
@@ -50,6 +51,18 @@ def actor_env(monkeypatch):
             return {k: os.environ[k] for k in names if k in os.environ}
 
     return copy
+
+
+@pytest.mark.parametrize("value", ["0", "1"])
+def test_strict_core_validation_accepts_only_registered_switches(actor_env, monkeypatch, value):
+    from vllm.platforms.interface import Platform
+
+    monkeypatch.setattr(os, "environ", {_PRESET: value})
+    Platform.validate_environ(hard_fail=True)
+    unknown = _PRESET + "_TYPO"
+    os.environ[unknown] = "1"
+    with pytest.raises(ValueError, match=unknown):
+        Platform.validate_environ(hard_fail=True)
 
 
 def test_only_explicit_overrides_are_forwarded(actor_env):
@@ -67,6 +80,7 @@ def test_ray_exclusions_take_precedence(actor_env, monkeypatch):
 
 
 @pytest.mark.parametrize("initial, override", [
+    ({}, {_PRESET: "1"}),
     ({_PRESET: "1"}, {"AX_TRA158_WAIT_S": "90"}),
     ({"AX_TRA155_SPF": "0"}, {"AX_SPF_HEADROOM": "0"}),
     ({}, _SCHEDULER),
@@ -88,18 +102,45 @@ def test_scheduler_overrides_preserve_compile_keys(actor_env, monkeypatch, initi
 
 
 @pytest.mark.parametrize("name", list(_KERNELS))
-def test_kernel_overrides_still_affect_compile_keys(actor_env, monkeypatch, name):
+@pytest.mark.parametrize("master", ["0", "1"])
+def test_kernel_overrides_still_affect_compile_keys(actor_env, monkeypatch, name, master):
     from vllm.compilation.caching import aot_compile_hash_factors
 
     cfg = SimpleNamespace(compute_hash=lambda: "fixed-model")
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
     monkeypatch.delenv(name, raising=False)
     default = aot_compile_hash_factors(cfg)
     monkeypatch.setenv(name, "1")
-    assert aot_compile_hash_factors(cfg) == default
+    enabled = aot_compile_hash_factors(cfg)
     assert actor_env({name: "0"}) == {name: "0"}
     monkeypatch.setenv(name, "0")
-    assert aot_compile_hash_factors(cfg) != default
+    disabled = aot_compile_hash_factors(cfg)
+    if master == "0":
+        assert enabled == default == disabled
+    elif name == "AX_TRA160_EXACT_ROPE":
+        assert enabled == default != disabled
+    else:
+        # A forced opt-in outside PCP8 must not reuse an automatic fallback.
+        assert enabled != default and default != disabled and enabled != disabled
+
+
+def test_worker_top512_default_keeps_driver_cache_key(actor_env, monkeypatch):
+    from vllm.compilation.caching import aot_compile_hash_factors
+
+    key = "HCU_DSV41_PREFILL_TOP512"
+    cfg = SimpleNamespace(compute_hash=lambda: "fixed-model")
+    device = SimpleNamespace(type="cuda")
+    monkeypatch.setattr(environment, "_top512_auto", None)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    os.environ.pop(key, None)
+    before = aot_compile_hash_factors(cfg)
+    environment.configure_prefill_top512(device, True)
+    assert os.environ[key] == "1"
+    assert aot_compile_hash_factors(cfg) == before
+    environment.configure_prefill_top512(device, False)
+    assert key not in os.environ
+    assert aot_compile_hash_factors(cfg) == before
 
 
 def test_ray_actor_applies_legacy_overrides(actor_env, monkeypatch):
