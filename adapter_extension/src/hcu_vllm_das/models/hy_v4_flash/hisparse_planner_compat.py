@@ -229,7 +229,8 @@ def _make_residency_check(original, resolved_type):
         device_index = device.index if device.index is not None else torch.cuda.current_device()
         properties = torch.cuda.get_device_properties(device_index)
         arch = str(getattr(properties, "gcnArchName", "")).split(":", 1)[0]
-        if arch != "gfx936" or getattr(properties, "multi_processor_count", None) != 80:
+        if (arch, getattr(properties, "multi_processor_count", None)) not in {
+                ("gfx936", 80), ("gfx938", 64)}:
             return original(device, config)
 
         try:
@@ -332,6 +333,72 @@ def _can_pack_graph_indexpool(config, source, indexers):
             and pool.get_block_stride_alignment() == 8448)
 
 
+def _indexpool_page_count():
+    value = os.environ.get("HY4_HISPARSE_INDEX_PAGES", "1")
+    if value not in ("1", "8"):
+        raise ValueError("HY4_HISPARSE_INDEX_PAGES must be 1 or 8")
+    return int(value)
+
+
+def _pack_indexpool_pages(config, indexers, packed):
+    """Grow manager blocks only. Workers still address 64-state kernel pages."""
+    pages = _indexpool_page_count()
+    if pages == 1:
+        return indexers
+    if (not packed or config.parallel_config.tensor_parallel_size != 4
+            or config.cache_config.enable_prefix_caching):
+        raise ValueError(
+            "HY4 IndexPool x8 requires the 12-layer FP8 TP4 HiSparse graph "
+            "with prefix caching disabled"
+        )
+
+    # The graph predicate checked the original 256-token / 8448-byte pages.
+    # Retain that alignment so the worker can split a manager block into
+    # subpages with the original page geometry. The scorer can still change.
+    return {name: spec.copy_with_new_block_size(spec.block_size * pages)
+            for name, spec in indexers.items()}
+
+
+def _check_indexpool_storage(plan):
+    """Check the physical page mapping before publishing the x8 plan."""
+    if _indexpool_page_count() == 1:
+        return
+
+    from vllm.logger import init_logger
+    from vllm.v1.kv_cache_interface import KVCacheGroupRole
+
+    group, = (g for g in plan.kv_cache_groups
+              if g.role is KVCacheGroupRole.HISPARSE_INDEXER)
+    tensor, = (t for t in plan.kv_cache_tensors
+               if set(t.layers) == set(group.layer_names))
+    spec = group.kv_cache_spec.first_spec
+    page_bytes = 8448
+    # Worker block tables store int32 page IDs. For each layer the virtual
+    # page address is block_id * physical_stride_in_pages + subpage_id.
+    stride, remainder = divmod(tensor.block_stride, page_bytes)
+    if (len(tensor.layers) != 12 or tensor.host_resident or tensor.offset != 0
+            or (spec.block_size, spec.tokens_per_state, spec.page_size_bytes)
+            != (2048, 4, 8 * page_bytes)
+            or spec.get_block_stride_alignment() != page_bytes
+            or tensor.layer_stride != spec.page_size_bytes or remainder
+            or tensor.layer_stride * len(tensor.layers) > tensor.block_stride
+            or tensor.block_stride * plan.num_blocks > tensor.size
+            or plan.num_blocks * stride >= 2**31):
+        raise ValueError("Invalid physical storage for HY4 IndexPool x8")
+    # Core's uint8 kernel view spans the gaps between manager blocks. Its
+    # numel can exceed the adapter's signed int32 limit even when all page
+    # IDs fit. Report the layout here and leave dispatch to the provider.
+    view_numel = max(0, (plan.num_blocks - 1) * tensor.block_stride + tensor.layer_stride)
+    init_logger(f"vllm.{__name__}").info(
+        "HY4_INDEX_PACK pages=8 layers=%d manager_tokens=%d kernel_tokens=256 "
+        "layer_bytes=%d block_bytes=%d page_stride=%d gpu_blocks=%d host_blocks=%d "
+        "kernel_view_numel=%d exceeds_int32=%s kernel_page_stride=%d",
+        len(tensor.layers), spec.block_size, tensor.layer_stride, tensor.block_stride,
+        stride, plan.num_blocks, plan.hisparse_host_num_blocks,
+        view_numel, view_numel >= 2**31, page_bytes,
+    )
+
+
 def _indexpool_groups(config, specs):
     """Native groups preserving sparse, compressed, and ring block sizes.
 
@@ -367,6 +434,7 @@ def _indexpool_groups(config, specs):
             if spec.get_block_stride_alignment() % kernel_page:
                 raise ValueError('IndexPool specs must be worker-resolved with physical kernel-page alignment')
     packed = _can_pack_graph_indexpool(config, source, indexers)
+    indexers = _pack_indexpool_pages(config, indexers, packed)
     if packed:
         indexer_spec = UniformTypeKVCacheSpecs.from_specs(indexers)
         if indexer_spec is None:
@@ -577,6 +645,7 @@ def _make_types(planning, layout, native_connector):
             from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
             pages = {group.kv_cache_spec.page_size_bytes for group in kv_cache_groups
                 if isinstance(group.kv_cache_spec, (HiSparseHotSpec, HiSparseResidentSpec))}
+            _check_indexpool_storage(result)
             return _align_device_backing(result, pages)
 
     return HCUHiSparseConnector, HCUHiSparsePlanner

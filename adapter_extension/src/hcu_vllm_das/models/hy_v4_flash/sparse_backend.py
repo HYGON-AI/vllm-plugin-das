@@ -131,7 +131,8 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
 
 class FlashSparseImpl(CoreSinkImpl):
     def __init__(self, *args, **kwargs):
-        parallel = get_current_vllm_config().parallel_config
+        cfg = get_current_vllm_config()
+        parallel = cfg.parallel_config
         if (
             parallel.prefill_context_parallel_size != 1
             or parallel.decode_context_parallel_size != 1
@@ -154,7 +155,17 @@ class FlashSparseImpl(CoreSinkImpl):
             device = torch.cuda.current_device()
             properties = torch.cuda.get_device_properties(device)
             arch = properties.gcnArchName.split(":")[0]
-            self._hcu_fp8_ds_mla_writer = arch == "gfx936"
+            gfx938_hisparse = False
+            if arch == "gfx938" and getattr(cfg, "kv_transfer_config", None) is not None:
+                from .fullgraph_runner import _uses_hisparse_graph
+
+                gfx938_hisparse = (
+                    getattr(properties, "multi_processor_count", None) == 64
+                    and _uses_hisparse_graph(cfg)
+                    and parallel.tensor_parallel_size == 4
+                    and self.kv_cache_dtype == "fp8_ds_mla"
+                )
+            self._hcu_fp8_ds_mla_writer = arch == "gfx936" or gfx938_hisparse
             qualified_worker = arch == "gfx938"
             if arch == "gfx936":
                 from .fullgraph_runner import _qualified_worker_tuple
@@ -169,10 +180,9 @@ class FlashSparseImpl(CoreSinkImpl):
                     and self.num_heads == 8 and self.kv_cache_dtype == "fp8_ds_mla"
                 )
                 self._hcu_fp8_grouped_batch = (
-                    arch == "gfx936" and parallel.tensor_parallel_size == 4
-                    and properties.multi_processor_count == 80
+                    self._hcu_fp8_ds_mla_writer and parallel.tensor_parallel_size == 4
                     and self.num_heads == 16 and self.kv_cache_dtype == "fp8_ds_mla"
-                    and get_current_vllm_config().attention_config.hisparse_config is not None
+                    and cfg.attention_config.hisparse_config is not None
                 )
                 self._hcu_small_head_counts = (
                     (4, 8) if arch == "gfx936" and parallel.tensor_parallel_size == 8
