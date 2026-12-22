@@ -172,7 +172,11 @@ def test_kernel_retry_does_not_repack_or_publish_incomplete_state(monkeypatch, r
             getattr(layer, name)._minimax_shards.append(
                 (data.arguments["expert_id"], data.arguments["shard_id"])
             )
-    owners = {name: object() if reload else getattr(layer, name) for name in names}
+    owners = {name: _param(name) if reload else getattr(layer, name) for name in names}
+    raw_loader = Mock(return_value=True)
+    for owner in owners.values():
+        owner.weight_loader = candidate._load_initial_shard
+        owner._minimax_loader = raw_loader
     info = SimpleNamespace(kernel_tensors=(owners, {}) if reload else None,
                            loaded_weights=_expert_records(2) if reload else [])
     monkeypatch.setattr(layerwise, "get_layerwise_info", lambda _: info)
@@ -204,6 +208,15 @@ def test_kernel_retry_does_not_repack_or_publish_incomplete_state(monkeypatch, r
     assert build.call_count == 2
     assert method.moe_kernel.fused_experts.prepared is prepared
     assert method.moe_kernel.fused_experts.prepared_config is selected
+
+    # Core restores the live owners as soon as a layer is complete, even
+    # when the next chunk belongs to the same checkpoint reload.
+    for name, owner in owners.items():
+        assert getattr(layer, name) is owner
+        shard = "w2" if name.startswith("w2") else "w1"
+        with pytest.raises(RuntimeError, match="already packed"):
+            owner.weight_loader(owner, _projection(name), name, shard, 0, True)
+    raw_loader.assert_not_called()
 
 
 @pytest.mark.parametrize("reload", [False, True])

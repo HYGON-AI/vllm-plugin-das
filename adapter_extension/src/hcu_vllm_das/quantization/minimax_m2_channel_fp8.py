@@ -65,6 +65,16 @@ def _load_initial_shard(param, loaded_weight, weight_name, shard_id, expert_id,
     return loaded if return_success else None
 
 
+def _reject_packed_shard(param, loaded_weight, weight_name, shard_id, expert_id,
+                         return_success=False):
+    # Core restores the live owners immediately after processing a full
+    # layer. Later checkpoint chunks must never write into shuffled storage.
+    raise RuntimeError(
+        f"MiniMax M2.5 expert layer already packed: unexpected {weight_name} "
+        f"shard {expert_id}/{shard_id}. Reload the complete checkpoint."
+    )
+
+
 def _guard_empty_reload(layer):
     from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 
@@ -423,8 +433,8 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
             self.prepared = packed.copy_into(owners)
             self.prepared_config = selected
             for param in owners:
-                if getattr(param, "weight_loader", None) is _load_initial_shard:
-                    param.weight_loader = param._minimax_loader
+                # Future reloads use Core's separate pre-packing meta snapshot.
+                param.weight_loader = _reject_packed_shard
                 for attr in ("_minimax_shards", "_minimax_loader"):
                     if hasattr(param, attr):
                         delattr(param, attr)
