@@ -1,8 +1,6 @@
 """MiniMax M2.5 channel-FP8 MoE admission over the public AITER ABI."""
 from __future__ import annotations
 
-from dataclasses import replace
-
 import torch
 from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -155,6 +153,14 @@ def _require_aiter_experts():
     if adapter_module("kill_switch").op_disabled("vllm_aiter_fp8_moe"):
         raise ValueError("MiniMax M2.5 channel FP8 AITER operator is disabled")
     context = get_current_vllm_config_or_none()
+    transfer = getattr(context, "weight_transfer_config", None)
+    if _field(transfer, "backend") == "sharded_rdt":
+        # RDT's dry run and direct scatter bypass the per-shard loaders.
+        # Reject before any parameters are moved to meta for the copy plan.
+        raise ValueError(
+            "MiniMax M2.5 channel FP8 AITER does not support sharded_rdt. "
+            "Use a full checkpoint reload with expert weights and scales."
+        )
     offload = getattr(context, "offload_config", None)
     if offload is not None and _offloads_expert_weights(offload):
         raise ValueError("MiniMax M2.5 AITER requires resident expert weights and scales")
@@ -306,10 +312,13 @@ class MiniMaxM2ChannelExperts(AiterFp8ChannelExperts):
             return
         if self.prepared_config is None:
             raise RuntimeError("MiniMax M2.5 AITER config is not prepared")
-        config = replace(
-            self.prepared_config,
-            problem=_problem(self.moe_config, tokens),
-        )
+        # Packing uses M=1. Other token counts can select different tiles.
+        # common.run checks layout_key before dispatch and never repacks.
+        config = self.prepared_config
+        if tokens != config.problem.tokens:
+            config = common.shared_config(
+                _problem(self.moe_config, tokens), use_shuffle=True, solution_type=None
+            )
         common.run(hidden_states, topk_weights, topk_ids, self.prepared, config, output=output)
 
 

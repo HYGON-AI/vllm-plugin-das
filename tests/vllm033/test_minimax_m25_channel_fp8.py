@@ -254,6 +254,75 @@ def test_partial_load_fails_before_packing_or_mutating_owners(monkeypatch, fault
     assert method.moe_kernel is kernel and method.prepared is (previous if reload else None)
 
 
+def test_reject_sharded_rdt_before_creating_experts(monkeypatch):
+    config = SimpleNamespace(weight_transfer_config=SimpleNamespace(backend="sharded_rdt"))
+    monkeypatch.setattr(candidate, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(candidate, "adapter_module", lambda _: SimpleNamespace(op_disabled=lambda _: False))
+    monkeypatch.setattr(candidate, "_validate_moe", lambda _: None)
+    preflight = Mock(side_effect=AssertionError("unexpected expert construction"))
+    monkeypatch.setattr(candidate, "require_update_preflight", preflight)
+    with pytest.raises(ValueError, match="sharded_rdt"):
+        candidate.MiniMaxM2ChannelMethod(None, None, None)
+    preflight.assert_not_called()
+    config.weight_transfer_config.backend = "nccl"
+    candidate._require_aiter_experts()
+
+
+def test_prefill_uses_cached_token_plan_and_preserves_packed_layout(monkeypatch):
+    common = candidate.common
+    queries, executed = [], []
+
+    def query(tokens, *args, **kwargs):
+        queries.append(tokens)
+        return True, SimpleNamespace(
+            quant_type="fp8_w8a8", solution_type="moe_c", dtype=torch.bfloat16,
+            need_shuffle=True, need_shuffle_scale=False,
+            config={"BLOCK_SIZE_M": 128 if tokens >= 4096 else 16,
+                    "PADDED_K": 64 if tokens == 512 else 0},
+        )
+
+    def run(hidden, w1, w2, weights, ids, config, **kwargs):
+        executed.append((hidden.shape[0], config.config["BLOCK_SIZE_M"]))
+        return hidden
+
+    vendor = SimpleNamespace(
+        get_aiter_moe_config=query, aiter_moe=run,
+        MoeQuantType=SimpleNamespace(FP8_W8A8="fp8_w8a8"),
+    )
+    monkeypatch.setattr(common, "_vendor", lambda: vendor)
+    monkeypatch.setattr(common, "prepare_weights", Mock(side_effect=AssertionError("repacked")))
+    monkeypatch.setattr(candidate, "MoEActivation", SimpleNamespace(SILU="silu"))
+    moe = SimpleNamespace(num_logical_experts=256, intermediate_size_per_partition=192,
+                          hidden_dim=3072, experts_per_token=8)
+    initial = common.shared_config(candidate._problem(moe, 1), solution_type=None)
+    param = torch.empty(1, device="meta")
+    prepared = SimpleNamespace(
+        tensors=(param,) * 4, w1=param, w2=param, s1=param, s2=param,
+        layout_key=initial.layout_key, validate_bindings=Mock(),
+    )
+    experts = SimpleNamespace(
+        moe_config=moe, prepared=prepared, prepared_config=initial,
+        quant_config=SimpleNamespace(w1_scale=param, w2_scale=param),
+    )
+
+    def apply(tokens):
+        x = torch.empty(tokens, 3072, device="meta", dtype=torch.bfloat16)
+        routes = torch.empty(tokens, 8, device="meta")
+        candidate.MiniMaxM2ChannelExperts.apply(
+            experts, torch.empty_like(x), x, param, param, routes, routes.int(),
+            "silu", 256, None, None, None, None, None, None, False,
+        )
+
+    for tokens in (0, 1, 64, 4096, 4096):
+        apply(tokens)
+    assert queries == [1, 64, 4096]
+    assert executed == [(1, 16), (64, 16), (4096, 128), (4096, 128)]
+    with pytest.raises(ValueError, match="incompatible with the prepared weight layout"):
+        apply(512)
+    assert len(executed) == 4
+    assert experts.prepared is prepared and experts.prepared_config is initial
+
+
 def test_operator_disable_precedes_packing(monkeypatch):
     check = Mock(return_value=True)
     monkeypatch.setattr(candidate, "adapter_module", lambda _: SimpleNamespace(op_disabled=check))
