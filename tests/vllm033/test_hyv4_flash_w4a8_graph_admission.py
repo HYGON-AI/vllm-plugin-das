@@ -59,9 +59,11 @@ def validate(api, cfg):
 
 @pytest.mark.parametrize("tensor_parallel_size", [4, 8])
 @pytest.mark.parametrize("disable_custom_all_reduce", [True, False])
+@pytest.mark.parametrize("prefix", [False, True])
 def test_qualified_fullpiecewise_preserves_config(
-        api, disable_custom_all_reduce, tensor_parallel_size):
+        api, disable_custom_all_reduce, tensor_parallel_size, prefix):
     cfg = current()
+    cfg.cache_config.enable_prefix_caching = prefix
     cfg.parallel_config.disable_custom_all_reduce = disable_custom_all_reduce
     cfg.parallel_config.tensor_parallel_size = tensor_parallel_size
     before = deepcopy(cfg)
@@ -97,7 +99,8 @@ def test_eager_retains_reference_execution(api):
     ("speculative_config", "method", "mtp"),
     ("speculative_config", "num_speculative_tokens", 3),
     ("cache_config", "cache_dtype", "auto"),
-    ("cache_config", "enable_prefix_caching", True),
+    ("cache_config", "enable_prefix_caching", None),
+    ("cache_config", "enable_prefix_caching", 1),
     ("model_config", "enable_prompt_embeds", True),
 ])
 def test_unqualified_graph_fails_closed(api, section, field, value):
@@ -262,8 +265,20 @@ def _ep_config():
     return cfg
 
 
-def test_ep_only_for_w4a8(api):
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@pytest.mark.parametrize("prefix", [False, True])
+def test_hisparse_graph_ordinary_tp(api, tp, prefix):
     cfg = _ep_config()
+    cfg.parallel_config.enable_expert_parallel = False
+    cfg.parallel_config.tensor_parallel_size = tp
+    cfg.cache_config.enable_prefix_caching = prefix
+    assert validate(api, cfg)
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+def test_ep_only_for_w4a8(api, prefix):
+    cfg = _ep_config()
+    cfg.cache_config.enable_prefix_caching = prefix
     assert validate(api, cfg)
     with pytest.raises(NotImplementedError):
         api[0].validate_flash_quant_parallelism(cfg)

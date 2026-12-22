@@ -278,7 +278,8 @@ def validate_config_scope(value, *, final=False) -> None:
                     or spec.draft_model_config.enforce_eager is not (not graph)
                     or spec.kv_cache_dtype not in admitted_dtypes
                     or (graph and (spec.enforce_eager is not False
-                        or spec.draft_parallel_config.tensor_parallel_size != 4
+                        or spec.draft_parallel_config.tensor_parallel_size
+                        != value.parallel_config.tensor_parallel_size
                         or spec.draft_model_config.max_model_len != value.model_config.max_model_len))):
                 raise ValueError("HiSparse planner requires intact owned DFly5 matching the cache and graph mode")
     else:
@@ -317,9 +318,8 @@ def _is_indexpool_spec(spec):
 def _compact_pool(config):
     # Only opt in through the same VllmConfig on the worker and scheduler.
     extra = getattr(config, "additional_config", None)
-    return (isinstance(extra, dict)
-            and extra.get("hyv4_flash_compact_hisparse") is True
-            and config.parallel_config.tensor_parallel_size == 4)
+    # Replicated cache layout is checked per worker in _can_pack_graph_indexpool.
+    return isinstance(extra, dict) and extra.get("hyv4_flash_compact_hisparse") is True
 
 
 def _can_pack_graph_indexpool(config, source, indexers):
@@ -372,7 +372,7 @@ def _indexpool_groups(config, specs):
     packed = _can_pack_graph_indexpool(config, source, indexers)
     compact = _compact_pool(config)
     if compact and not packed:
-        raise ValueError("Compact HiSparse requires the twelve paired TP4 IndexPool layers")
+        raise ValueError("Compact HiSparse requires the twelve paired IndexPool layers")
     for spec in indexers.values():
         if _is_indexpool_spec(spec):
             kernel_page = spec.copy_with_new_block_size(int(spec.tokens_per_state)*64).page_size_bytes

@@ -25,7 +25,7 @@ from .core_model import (
     HYV4ModelWithFactories,
 )
 from .core_moe import HYV4FlashFeedForward, HYV4FlashMoE, _check_quantization
-from .fullgraph_runner import _admits_hisparse_graph
+from .fullgraph_runner import _admits_hisparse_graph, _is_decode_bench
 from .runtime import is_hcu_platform
 
 _EXPERT_WEIGHT = re.compile(
@@ -58,7 +58,8 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     if not vllm_config.use_v2_model_runner:
         raise ValueError("HYV4 Flash requires the V2 model runner")
     hisparse = _admits_hisparse_graph(vllm_config)
-    if ((vllm_config.kv_transfer_config is not None and not hisparse)
+    if ((vllm_config.kv_transfer_config is not None and not hisparse
+            and not _is_decode_bench(vllm_config))
             or vllm_config.lora_config is not None):
         raise ValueError("HYV4 Flash does not support KV transfer or LoRA")
     if vllm_config.attention_config.hisparse_config is not None and not hisparse:

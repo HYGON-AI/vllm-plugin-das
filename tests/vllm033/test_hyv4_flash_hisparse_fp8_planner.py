@@ -225,7 +225,36 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
         self.assertEqual(set(window_tensor.layers), window_names)
         self.assertEqual((window_tensor.layer_stride, window_tensor.block_stride), (41984, 1385472))
         self._assert_four_context_plan(config, worker_specs, plan)
-        self._assert_compact_pool(config, layers, specs, window_names, builder)
+        for tp in (1, 2, 4, 8):
+            with self.subTest(tp=tp):
+                config.parallel_config.tensor_parallel_size = tp
+                config.parallel_config.world_size = tp
+                self._assert_graph_draft_tp(config, planner)
+                self._assert_compact_pool(config, layers, specs, window_names, builder)
+
+    def _assert_graph_draft_tp(self, config, planner):
+        from copy import copy
+        from hcu_vllm_das.models.hy_v4_flash import dfly_compat, dfly_config
+
+        config = copy(config)
+        config.model_config = copy(config.model_config)
+        config.model_config.enforce_eager = False
+        config.num_lookahead_tokens = 6
+        spec = config.speculative_config = copy(config.speculative_config)
+        spec.target_model_config = config.model_config
+        spec.target_parallel_config = config.parallel_config
+        spec.draft_model_config = copy(config.model_config)
+        spec.draft_parallel_config = copy(config.parallel_config)
+        spec.enforce_eager = False
+        spec.kv_cache_dtype = "fp8_ds_mla"
+        with (patch.object(planner, "check_health"),
+              patch.object(dfly_compat, "check_health"),
+              patch.object(dfly_config, "HCUDFlySpeculativeConfig", SimpleNamespace)):
+            planner.validate_config_scope(config, final=True)
+            spec.draft_parallel_config.tensor_parallel_size = (
+                4 if config.parallel_config.tensor_parallel_size != 4 else 2)
+            with self.assertRaisesRegex(ValueError, "intact owned DFly5"):
+                planner.validate_config_scope(config, final=True)
 
     def _assert_compact_pool(self, config, layers, specs, window_names, builder):
         from copy import copy
@@ -258,14 +287,15 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
         broken.pop(next(iter(window_names)))
         with self.assertRaisesRegex(ValueError, "30 SWA"):
             planner._indexpool_groups(config, broken)
-        maps = [dict(resolved) for _ in range(4)]
+        tp = config.parallel_config.tensor_parallel_size
+        maps = [dict(resolved) for _ in range(tp)]
         with (patch.object(planner, "_validate_owned", return_value=None),
               patch.object(kv_cache_config_builder, "get_kv_cache_config_builder",
                            return_value=builder)):
             groups = kv_cache_planning.get_global_kv_cache_groups(config, maps)
             plans = kv_cache_planning.get_kv_cache_configs(
-                config, maps, [12 << 30] * 4, groups)
-        self.assertEqual([p.num_blocks for p in plans], [25575] * 4)
+                config, maps, [12 << 30] * tp, groups)
+        self.assertEqual([p.num_blocks for p in plans], [25575] * tp)
         plan = copy(plans[0])
         windows = [g for g in plan.kv_cache_groups if window_names.intersection(g.layer_names)]
         self.assertEqual([len(g.layer_names) for g in windows], [10, 10, 10])

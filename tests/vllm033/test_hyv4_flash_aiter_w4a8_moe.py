@@ -205,14 +205,33 @@ def test_callable_adapter_missing_sentinel_is_not_a_vendor_api(monkeypatch):
         module._vendor_api()
 
 
-@pytest.mark.parametrize('change', ['missing', 'triton', 'dtype', 'no_shuffle'])
+@pytest.mark.parametrize("missing_at", [1, 64])
+def test_missing_aiter_plan_retains_ct_for_triton(monkeypatch, missing_at):
+    module, method, layer, calls, vendor = fixture(monkeypatch)
+    original = vendor.config
+    before = module._identity(layer)
+    vendor.config = lambda *a, **kw: ((False, None) if a[0] == missing_at else original(*a, **kw))
+    method.process_weights_after_loading(layer)
+    assert method._triton_fallback and module._identity(layer) == before
+    assert not any(c[0] == 'prepare' for c in calls)
+    seen = []
+    def triton(self, owner, x, weights, ids, *args):
+        seen.append((owner, ids))
+        return x
+    monkeypatch.setattr(module.HYV4FlashChannelW4A8Method, 'apply', triton)
+    x = torch.ones(2, 8, dtype=torch.bfloat16)
+    ids = torch.tensor([[1, 0], [-1, -1]], dtype=torch.int32)
+    assert method.apply(layer, x, torch.ones(2, 2), ids, None, None) is x
+    assert seen == [(layer, ids)]
+    assert not any(c[0] == 'execute' for c in calls)
+
+
+@pytest.mark.parametrize('change', ['triton', 'dtype', 'no_shuffle'])
 def test_native_config_cannot_silently_fall_back(monkeypatch, change):
     module, method, layer, calls, vendor = fixture(monkeypatch)
     original = vendor.config
     def config(*args, **kwargs):
         ok, result = original(*args, **kwargs)
-        if change == 'missing':
-            return False, None
         if change == 'triton':
             result.solution_type = 'triton'
         if change == 'dtype':

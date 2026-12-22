@@ -110,6 +110,10 @@ class HYV4FlashAiterW4A8Config(HYV4FlashW4A8Config):
         return method
 
 
+class _MissingShape(RuntimeError):
+    """AITER reported no plan. Malformed plans and launch errors still propagate."""
+
+
 def _w4a8_config(query, tokens, experts, intermediate, hidden, topk, quant_type, solution):
     ok, config = query(
         tokens, experts, 2 * intermediate, hidden, hidden, topk, 0, torch.bfloat16,
@@ -118,7 +122,8 @@ def _w4a8_config(query, tokens, experts, intermediate, hidden, topk, quant_type,
     if (not ok or config.solution_type != solution or config.quant_type != quant_type
             or config.dtype != torch.bfloat16 or not config.need_shuffle
             or config.need_shuffle_scale):
-        raise RuntimeError(
+        error = RuntimeError if ok else _MissingShape
+        raise error(
             'AITER MOE_C W4A8 configuration unavailable/incompatible: '
             f'M={tokens}, E={experts}, N={intermediate}, K={hidden}, topk={topk}')
     return config
@@ -245,6 +250,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         if not 0 < self.moe.experts_per_token <= experts:
             raise ValueError('AITER W4A8 requires 0 < topk <= number of experts')
         self._api, self._experts = api, experts
+        self._triton_fallback = False
         if raw_offload:
             ok, _ = api.config(
                 1, experts, 2 * self.intermediate, self.hidden, self.hidden,
@@ -252,10 +258,25 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 activation='silu', gated=True,
             )
             if not ok:
-                raise RuntimeError('AITER has no W4A8 configuration for these experts')
+                self._triton_fallback = True
         else:
-            vendor_config = self._config_for_tokens(1)
-            self._config_for_tokens(self.moe.max_num_tokens)
+            try:
+                vendor_config = self._config_for_tokens(1)
+                self._config_for_tokens(self.moe.max_num_tokens)
+            except _MissingShape:
+                self._triton_fallback = True
+        if self._triton_fallback:
+            # Keep CT offset-binary storage, including its original scales.
+            # Never pass a shuffled AITER parameter to the Triton reader.
+            self._weights_processed = True
+            self._limit = limit
+            self._lifecycle = None if raw_offload else _identity(layer)
+            self._schema = _parameter_schema(layer)
+            logger.info_once(
+                "HYV4 W4A8 has no AITER configuration for E=%d N=%d K=%d, using Triton MoE",
+                experts, self.intermediate, self.hidden,
+            )
+            return
         w1 = ct_to_aiter_packed(packed_byte_view(layer.w13_weight_packed))
         w2 = ct_to_aiter_packed(packed_byte_view(layer.w2_weight_packed))
         if raw_offload:
@@ -407,7 +428,9 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         raw_offload = getattr(self, '_raw_offload', False)
-        if not self._weights_processed or (not raw_offload and getattr(self, '_prepared', None) is None):
+        triton = getattr(self, '_triton_fallback', False)
+        if not self._weights_processed or (
+                not raw_offload and not triton and getattr(self, '_prepared', None) is None):
             raise RuntimeError('AITER W4A8 weights must be processed after CT loading')
         if (not raw_offload and _identity(layer) != self._lifecycle) or layer.swiglu_limit != self._limit:
             raise RuntimeError('AITER W4A8 storage/lifecycle changed; rebuild the method')
@@ -432,6 +455,15 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             raise RuntimeError('Eager AITER W4A8 configuration cannot capture a Graph')
         if x.shape[0] == 0:
             return torch.empty_like(x)
+        if triton:
+            if self._expert_parallel:
+                # The CT reader expects local IDs and -1 for every remote route.
+                torch._assert_async(torch.all((topk_ids >= -1) & (topk_ids < 512)),
+                                    'W4A8 EP expert ID out of range')
+                local = topk_ids - self.moe.ep_rank * self._experts
+                topk_ids = torch.where((local >= 0) & (local < self._experts), local, -1)
+            return super().apply(layer, x, topk_weights, topk_ids,
+                                 shared_experts, shared_experts_input)
         # Plan GEMMs with local E=128, but validate routes in the global
         # domain so remote experts and Graph padding remain distinguishable.
         experts = layer.w13_weight_packed.shape[0]
