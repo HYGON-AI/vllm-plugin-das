@@ -57,9 +57,15 @@ export TRITON_CACHE_DIR="$cache_base/triton" STEP5_TRITON_KERNEL_CACHE="$cache_b
 export VLLM_CACHE_ROOT="$cache_base/vllm" TORCHINDUCTOR_CACHE_DIR="$cache_base/inductor"
 export VLLM_USE_AOT_COMPILE=0 VLLM_DISABLE_COMPILE_CACHE=1
 export TORCHINDUCTOR_FX_GRAPH_CACHE=0 TORCHINDUCTOR_AUTOGRAD_CACHE=0
-export VLLM_SERVER_DEV_MODE=1
+# Development routes include worker RPC. Never expose them on the DP network.
+export VLLM_SERVER_DEV_MODE="${VLLM_SERVER_DEV_MODE:-0}"
+case "$VLLM_SERVER_DEV_MODE" in
+  0) api_host="${STEP5_API_HOST:-$VLLM_HOST_IP}" ;;
+  1) api_host=127.0.0.1 ;;
+  *) echo 'VLLM_SERVER_DEV_MODE must be 0 or 1' >&2; exit 2 ;;
+esac
 command=(vllm serve "$MODEL_DIR" --tokenizer "$TOKENIZER_DIR" --served-model-name step5
-  --host 0.0.0.0 --data-parallel-address "${NODE_IPS[0]}" --distributed-executor-backend mp
+  --host "$api_host" --data-parallel-address "${NODE_IPS[0]}" --distributed-executor-backend mp
   --enable-expert-parallel --max-model-len 70000 --max-num-seqs 64
   --max-cudagraph-capture-size 64 --no-enable-prefix-caching --kv-cache-dtype fp8_e4m3
   --compilation-config "$STEP5_COMPILATION_CONFIG" --limit-mm-per-prompt '{"image":0}'

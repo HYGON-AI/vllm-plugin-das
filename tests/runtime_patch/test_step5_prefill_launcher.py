@@ -9,6 +9,22 @@ import pytest
 
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="requires bash")
+@pytest.mark.parametrize("profile", ["prefill", "prefill-wasp128", "decode", "decode-perf"])
+@pytest.mark.parametrize("dev", [None, "0", "1"])
+def test_dualnode_development_routes_stay_local(profile, dev):
+    folder = Path(__file__).parents[2] / "scripts/step5_dualnode"
+    env = {"PATH": "/usr/bin:/bin", "NODE_RANK": "0",
+           "STEP5_CONFIG_FILE": str(folder / "config.env.example")}
+    if dev is not None:
+        env["VLLM_SERVER_DEV_MODE"] = dev
+        env["STEP5_API_HOST"] = "0.0.0.0"
+    result = subprocess.run(["bash", str(folder / "serve.sh"), profile, "--dry-run"],
+                            env=env, check=True, timeout=15, text=True, capture_output=True)
+    host = {None: "192.0.2.1", "0": "0.0.0.0", "1": "127.0.0.1"}[dev]
+    assert f"--host {host} --data-parallel-address 192.0.2.1" in result.stdout
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="requires bash")
 def test_prefill_restart_reuses_only_the_matching_profile(tmp_path, monkeypatch):
     script = Path(__file__).parents[2] / "benchmarks/step5_pd128/serve_ep8_wasp128_prefill.sh"
     run = tmp_path / "run with spaces"
