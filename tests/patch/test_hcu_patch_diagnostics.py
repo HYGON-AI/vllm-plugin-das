@@ -249,3 +249,22 @@ def test_syntax_error_display(field):
     assert "<backend>" in output
     assert display_path(output) == output
     assert failure.filename == filename and failure.text == text
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "patch_deepseek_v4_dspark_target",
+        "patch_deepseek_v4_eplb",
+        "patch_deepseek_v4_load_weights",
+        "patch_deepseek_v4_mtp_eplb",
+    ],
+)
+def test_missing_model_class_traceback(module_name):
+    worker = importlib.import_module(f"vllm_hcu.patch.worker.core_fix.{module_name}")
+    target = ModuleType(worker.TARGET_MODULE)
+    with pytest.raises(PatchCompatibilityError) as caught:
+        worker.apply_to_module(target)
+    output = "".join(traceback.format_exception(caught.value))
+    assert "<backend>" in output
+    assert display_path(output) == output
