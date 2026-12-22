@@ -392,7 +392,7 @@ def test_custom_ops_zero_does_not_import_fused_ple_ops():
         "from vllm_hcu.patch.worker import prepare_worker_patches; "
         "apply_platform_patches(); prepare_worker_patches(); "
         "names={'ops':'vllm_hcu.models.qwen4_exp.common.ops.ple',"
-        "'replacement':'vllm_hcu.models.qwen4_exp.amd.ple_layer'}; "
+        "'replacement':'vllm_hcu.models.qwen4_exp.ple_layer'}; "
         "print(json.dumps({key:value in sys.modules for key,value in names.items()}))"
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -415,7 +415,7 @@ def test_official_ple_fallback_remains_importable():
         "'official':not hasattr(module,'_vllm_hcu_qwen4_exp_ple_conv_applied'),"
         "'model_fused':hasattr(model,'_vllm_hcu_qwen4_exp_fused_ple_applied'),"
         "'ops_loaded':'vllm_hcu.models.qwen4_exp.common.ops.ple' in sys.modules,"
-        "'replacement_loaded':'vllm_hcu.models.qwen4_exp.amd.ple_layer' in sys.modules}))",
+        "'replacement_loaded':'vllm_hcu.models.qwen4_exp.ple_layer' in sys.modules}))",
         timeout=180,
     )
     assert result.returncode == 0, result.stdout + result.stderr
