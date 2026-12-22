@@ -3375,6 +3375,22 @@ def test_qwen3_fa_bi_preserves_public_pages(monkeypatch, cache_dtype, qlens):
     assert result is out and torch.all(out == 7)
 
 
+@pytest.mark.parametrize("missing", ["k", "v"])
+def test_qwen3_fa_bi_rejects_malformed_cache_without_raising(monkeypatch, missing):
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    parameters = {
+        "q": torch.empty(1, 32, 128, dtype=torch.bfloat16),
+        "k": torch.empty(4, 64, 4, 128, dtype=torch.bfloat16),
+        "v": torch.empty(4, 64, 4, 128, dtype=torch.bfloat16),
+        "causal": True,
+        "block_table": torch.zeros(1, 1, dtype=torch.int32),
+        "seqused_k": torch.ones(1, dtype=torch.int32),
+        "cu_seqlens_q": torch.tensor([0, 1], dtype=torch.int32),
+    }
+    parameters[missing] = None
+    assert fa._supports_public_fa_bi(parameters) is False
+
+
 @pytest.mark.parametrize(
     "enabled, layout, heads, lse",
     [

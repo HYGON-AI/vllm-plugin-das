@@ -57,15 +57,21 @@ def _supports_public_fa_bi(parameters: dict[str, Any]) -> bool:
     out = parameters.get("out")
     return (
         isinstance(q, torch.Tensor)
+        and q.ndim == 3
         and q.shape[1:] == (32, 128)
         and q.dtype == torch.bfloat16
+        and isinstance(k, torch.Tensor)
         and isinstance(v, torch.Tensor)
+        and k.ndim == 4
+        and v.ndim == 4
+        and k.shape[1:] == (64, 4, 128)
+        and k.dtype in (torch.bfloat16, torch.float8_e5m2)
         and v.shape == k.shape
         and v.dtype == k.dtype
         and parameters.get("causal", False)
-        and parameters.get("block_table") is not None
-        and parameters.get("seqused_k") is not None
-        and parameters.get("cu_seqlens_q") is not None
+        and isinstance(parameters.get("block_table"), torch.Tensor)
+        and isinstance(parameters.get("seqused_k"), torch.Tensor)
+        and isinstance(parameters.get("cu_seqlens_q"), torch.Tensor)
         and parameters.get("cp_world_size", 1) == 1
         and parameters.get("q_v") is None
         and parameters.get("s_aux") is None
