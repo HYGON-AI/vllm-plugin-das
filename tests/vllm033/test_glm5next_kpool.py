@@ -221,3 +221,80 @@ def test_prefill_tiles_bound_head_scores_without_regather(length, skip):
 def test_too_small_logits_budget_rejects_before_scoring():
     with pytest.raises(ValueError, match="one query row"):
         list(owner._tiles(NS(total_seq_lens=16384), 32, 1))
+
+
+@pytest.mark.parametrize("page", [32, 64])
+@pytest.mark.parametrize("permuted", [False, True])
+def test_decode_reads_shuffled_pools(config, monkeypatch, page, permuted):
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepSeekV32IndexerDecodeMetadata, DeepseekV32IndexerMetadata,
+    )
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    rng = torch.Generator().manual_seed(715)
+    count, heads, dim = 1024, 32, 128
+    pages = count // page
+    order = torch.randperm(pages, generator=rng) if permuted else torch.arange(pages)
+    table = order.int().unsqueeze(0)
+    values = torch.randn(pages, page, dim, generator=rng).to(ops.FP8_DTYPE)
+    scales = torch.rand(pages, page, generator=rng) if permuted else torch.ones(pages, page)
+    cache = torch.empty(pages, page * (dim + 4), dtype=torch.uint8)
+    # The writer packs each 16-row group as [column tile, row, column].
+    packed = values.view(torch.uint8).view(pages, page // 16, 16, dim // 16, 16)
+    cache[:, :page * dim] = packed.transpose(2, 3).reshape(pages, -1)
+    cache[:, page * dim:] = scales.view(torch.uint8)
+    q = torch.randn(1, heads, dim, generator=rng).to(ops.FP8_DTYPE)
+    weights = torch.rand(1, heads, generator=rng)
+
+    def score(keys, scale):
+        logits = (keys.float()[order].reshape(-1, dim) @ q[0].float().T).relu()
+        return ((logits * weights).sum(1) * scale[order].flatten()).unsqueeze(0)
+
+    expected = score(values, scales)
+    launches = []
+
+    class Kernel:
+        # Emulate only Core's Triton launch; exercise the real dispatch and
+        # Torch fallback so a regression to the row-major reader fails here.
+        def __getitem__(self, grid):
+            def run(query, keys, scale, w, lens, blocks, out, *args, **kw):
+                assert kw["SHUFFLE_CACHE"] and kw["BLOCK_KV"] == kw["BLOCK_SIZE"] == page
+                assert args[6] == page * dim // 4 and torch.equal(blocks, table)
+                raw = keys[:, :page * dim].view(pages, page // 16, dim // 16, 16, 16)
+                out.copy_(score(raw.transpose(2, 3).reshape(pages, page, dim), scale[:, args[6]:]))
+                launches.append(grid)
+            return run
+
+    native = owner.native
+    monkeypatch.setattr(ops, "_fp8_paged_mqa_logits_decode_kernel", Kernel())
+    monkeypatch.setattr(ops, "_decode_cu_count", lambda: 64)
+    monkeypatch.setattr(ops, "current_workspace_manager", lambda: NS(
+        get_simultaneous=lambda spec: (torch.empty(spec[0], dtype=spec[1]),)))
+    monkeypatch.setattr(native.rocm_aiter_ops, "is_rdna_aiter_enabled", lambda: False)
+    lens = torch.tensor([count], dtype=torch.int32)
+    dec = DeepSeekV32IndexerDecodeMetadata(table, lens, torch.ones_like(lens), False, None)
+    meta = DeepseekV32IndexerMetadata(lens * 4, count * 4, torch.tensor([-1]), 1, 1, 0, 0, decode=dec)
+    ctx = NS(attn_metadata={"k": meta}, cudagraph_runtime_mode=native.CUDAGraphMode.FULL)
+    monkeypatch.setattr(native, "get_forward_context", lambda: ctx)
+    observed = []
+
+    def topk(logits, lengths, n, out, k, maximum):
+        observed.append(logits.clone())
+        out.copy_(logits.topk(k).indices)
+
+    monkeypatch.setattr(native, "get_indexer_topk", lambda backend: topk)
+    monkeypatch.setattr(native.kpool_ops, "expand_pools_and_append_tail", lambda ids, *args: ids)
+    original = ops.rocm_fp8_paged_mqa_logits
+    out = torch.empty(1, 2048, dtype=torch.int32)
+    owner._pooled(q, "k", cache.view(pages, page, dim + 4), q, None, None, weights,
+                  dim, "ue8m0", 2048, dim, count, count, out, True, False, None, None, 4,
+                  None, tail_kv_cache=None, tail_prefix="tail", topk_backend="auto")
+    assert ops.rocm_fp8_paged_mqa_logits is original
+    actual = out[0, :512].tolist()
+    wrong = len(set(expected.topk(512).indices[0].tolist()) - set(actual))
+    mismatch = (expected != observed[0]).sum().item()
+    assert (mismatch, wrong) == (0, 0)
+    assert len(launches) == 1
+    with pytest.raises(ValueError, match="decode page"):
+        owner._pooled(q, "k", cache.view(-1, 16, dim + 4), q,
+                      tail_kv_cache=None, tail_prefix="tail", topk_backend="auto")

@@ -47,8 +47,10 @@ def activate(context):
         factors = envs.environment_variables
         if original.__name__ in op_registry_oot or FACTOR in factors:
             raise RuntimeError("GLM5Next Kpool found an existing registry owner")
+        from vllm.v1.attention.ops import rocm_aiter_mla_sparse
+
         digest = sha256()
-        for file in (__file__, impl.__file__, impl.native.__file__):
+        for file in (__file__, impl.__file__, impl.native.__file__, rocm_aiter_mla_sparse.__file__):
             digest.update(Path(file).read_bytes())
         try:
             original.register_oot()(replacement)

@@ -4,6 +4,7 @@ from copy import copy
 from dataclasses import replace
 from functools import partial
 from inspect import unwrap
+from types import FunctionType, SimpleNamespace
 
 import torch
 from vllm.models.glm5next.amd import sparse_indexer as native
@@ -79,6 +80,58 @@ def _insert(k, gate_score, ape, kv_cache, slot_mapping, kpool, head_dim, round_s
     )
 
 
+def _paged32(q, cache, weights, lengths, tables, schedule, max_model_len):
+    # Core's public launcher fixes BLOCK_KV=64. A 32-pool page instead
+    # reaches its row-major Torch fallback, but Kpool writes 16x16 SHUFFLE.
+    # Reuse the same Core kernel with one tile per physical page. No host
+    # reads of sequence lengths, reshuffling or whole-cache conversions.
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    batch, steps, heads, dim = q.shape
+    page = cache.shape[1]
+    if (page, heads, dim) != (32, 32, 128) or cache.dtype != torch.uint8:
+        raise ValueError("Unexpected GLM5Next SHUFFLE decode geometry")
+    rows = batch * steps
+    flat = cache.view(cache.shape[0], page * (dim + 4))
+    keys = flat.view(ops.FP8_DTYPE)
+    scales = flat.view(torch.float32)
+    lens = lengths.reshape(-1)
+    (out,) = ops.current_workspace_manager().get_simultaneous(
+        ((rows, max_model_len), torch.float32),
+    )
+    splits = max(1, min(ops._decode_cu_count(), native.cdiv(max_model_len, page), 1024 // rows))
+    ops._fp8_paged_mqa_logits_decode_kernel[(rows, splits)](
+        q, keys, scales, weights, lens, tables, out,
+        q.stride(0), q.stride(1), q.stride(2), weights.stride(0),
+        keys.stride(0), scales.stride(0), page * dim // 4,
+        tables.stride(0), out.stride(0), tables.shape[1], max_model_len,
+        NUM_HEADS=heads, HEAD_SIZE=dim, BLOCK_SIZE=page, BLOCK_KV=page,
+        N_SPLITS=splits, NEXT_N=steps, CTX_PER_ROW=steps == 1 or lens.numel() != batch,
+        SHUFFLE_CACHE=True, num_warps=4, num_stages=2,
+    )
+    return out
+
+
+def _bind_paged32(run):
+    # Core imports the scorer *inside* the decode branch. Scope the binding
+    # to this callable; never replace a process-wide module or import hook.
+    module = "vllm.v1.attention.ops.rocm_aiter_mla_sparse"
+    names = ("rocm_fp8_paged_mqa_logits",)
+    if module not in run.__code__.co_names or names not in run.__code__.co_consts:
+        raise RuntimeError("GLM5Next Core decode import changed")
+    original = run.__builtins__["__import__"]
+
+    def resolve(name, globals=None, locals=None, fromlist=(), level=0):
+        if level == 0 and name == module and fromlist == names:
+            return SimpleNamespace(rocm_fp8_paged_mqa_logits=_paged32)
+        return original(name, globals, locals, fromlist, level)
+
+    namespace = dict(run.__globals__, __builtins__=dict(run.__builtins__, __import__=resolve))
+    bound = FunctionType(run.__code__, namespace, run.__name__, run.__defaults__, run.__closure__)
+    bound.__kwdefaults__ = run.__kwdefaults__
+    return bound
+
+
 @native.eager_break_during_capture
 def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
             tail_kv_cache, tail_prefix, topk_backend):
@@ -105,6 +158,14 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
             "get_forward_context": lambda: private,
             "_kpool_compress_insert": partial(_insert, tail=tail_kv_cache, tail_slots=slots),
         })
+    if isinstance(metadata, dict) and metadata[prefix].num_decodes:
+        page = kv_cache.shape[1]
+        if page == 32:
+            run = _bind_paged32(run)
+        elif page != 64:
+            raise ValueError(f"Unsupported GLM5Next Kpool decode page: {page} pools")
+        native.logger.info_once("HCU GLM5Next Kpool decode: %d pools/page, SHUFFLE, %s",
+                                page, "Core Triton tile32" if page == 32 else "Core dispatch")
     return run(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
                tail_kv_cache, tail_prefix, topk_backend)
 
