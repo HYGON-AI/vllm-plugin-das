@@ -202,3 +202,64 @@ def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
         replay.finish(mapping, torch.zeros_like(counts), computed, 2176)
         replay.begin(batch)
         assert not replay.rows.any()
+
+    _check_decay_against_aiter(inputs, graph, replay, batch)
+
+
+def _check_decay_against_aiter(inputs, graph, replay, batch):
+    """Isolate decay with zero Q/K/V, then chain 544 four-token commits."""
+    from aiter.ops.fla import vllm_fused_sigmoid_gating_delta_rule_update
+
+    state = inputs["ssm_state"]
+    device = state.device
+    slots = inputs["state_indices"]
+    accepted = inputs["num_accepted_tokens"]
+    cu = inputs["cu_seqlens"]
+    # Reuse the captured addresses, including the last two padded rows.
+    cu.copy_(torch.arange(0, 33, 4, dtype=cu.dtype, device=device))
+    accepted.fill_(4)
+    inputs["raw_qkv"].zero_()
+    inputs["conv_state"].zero_()
+    inputs["conv_weight"].zero_()
+    inputs["A_log"].fill_(4)
+    inputs["a"].fill_(-16)
+    inputs["a"][:, 1] = -15
+    inputs["dt_bias"].fill_(-1)
+    inputs["b"].zero_()
+    state.fill_(1)
+
+    # x=-17 rounds 1 + exp(x) to 1 in FP32. Head 1 uses x=-16 as a
+    # positive control so a skipped update cannot pass the comparison.
+    native = state.clone()
+    q = torch.zeros(1, 32, 16, 128, dtype=torch.bfloat16, device=device)
+    vllm_fused_sigmoid_gating_delta_rule_update(
+        A_log=inputs["A_log"],
+        a=inputs["a"],
+        b=inputs["b"],
+        dt_bias=inputs["dt_bias"].bfloat16(),
+        q=q,
+        k=torch.zeros_like(q),
+        v=torch.zeros(1, 32, 32, 128, dtype=q.dtype, device=device),
+        initial_state=native,
+        inplace_final_state=True,
+        cu_seqlens=cu,
+        ssm_state_indices=slots,
+        num_accepted_tokens=accepted,
+        use_qk_l2norm_in_kernel=True,
+    )
+    assert native[4, 0, 0, 0].item() == 1
+    assert native[4, 1, 0, 0].item() < 1
+
+    mapping = torch.arange(8, device=device)
+    computed = torch.zeros_like(accepted)
+    for step in range(2176 // 4):
+        replay.begin(batch)
+        graph.replay()
+        computed.add_(4)
+        replay.finish(mapping, accepted, computed, 2176)
+        if step == 0:
+            torch.testing.assert_close(
+                state[4::4, :2], native[4::4, :2], rtol=0, atol=0
+            )
+    torch.testing.assert_close(state[4::4, 0], native[4::4, 0], rtol=0, atol=0)
+    assert state[4, 1, 0, 0].item() < native[4, 1, 0, 0].item()

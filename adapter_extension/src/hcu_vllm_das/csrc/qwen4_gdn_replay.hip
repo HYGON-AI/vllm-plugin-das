@@ -45,7 +45,9 @@ __device__ __forceinline__ float fast_sigmoid(float x) {
 }
 
 __device__ __forceinline__ float fast_softplus(float x) {
-    return (x > 20.0f) ? x : log1pf(__expf(x));
+    // Match AITER softplus_th with beta=1 and threshold=20. The FP32
+    // addition must round before log; log1pf would change long-lived states.
+    return x <= 20.0f ? __logf(1.0f + __expf(x)) : x;
 }
 
 __device__ __forceinline__ float subwave32_reduce_sum(float val) {
