@@ -28,6 +28,12 @@ def _source(spec):
             if isinstance(nested, Mapping):
                 source = nested.get("aux_hidden_state", source)
             source = overrides.get("aux_hidden_state", source)
+    from .dspine2 import is_dspine2
+
+    if is_dspine2(spec):
+        if source not in (None, "hc_mix"):
+            raise ValueError("Qwen4 DSpine2 requires hc_mix")
+        return "hc_mix"
     dc = getattr(draft, "dflash_config", None) or {}
     if (
         spec.method == "dflash"
@@ -76,6 +82,10 @@ def _install_config():
             raise ValueError(
                 "Qwen4 DMTP prefix caching requires disable_eagle_block_drop=False"
             )
+        from . import dspine2
+
+        if dspine2.is_dspine2(spec):
+            dspine2.validate(vllm_config)
         source = _source(spec)
         spec.draft_model_config.hf_config.aux_hidden_state = source
         # 0.33 checks a fixed method allowlist after PLE, QSA and MRoPE.
