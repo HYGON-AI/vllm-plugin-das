@@ -32,6 +32,7 @@ from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
 from vllm.utils.math_utils import round_up
 
 from .ple_ngram import forward as _ngram_forward
+from .ple_ngram import guard_ple_init
 
 logger = init_logger(__name__)
 
@@ -196,6 +197,7 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
         # Keep the public base class for isinstance checks during loading.
         return ple_layer.Qwen4ExpPLEPinnedHostEmbedding
 
+    @guard_ple_init
     def __init__(
         self,
         config: Qwen4ExpTextConfig,
