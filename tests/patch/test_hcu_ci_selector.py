@@ -1506,7 +1506,6 @@ def test_non_hcu_document_does_not_add_fallback_to_classified_change() -> None:
         ],
     )
     assert {job["registry_job"] for job in jobs} == {
-        "integration-smoke-gfx938",
         "lora",
     }
     assert groups == ["lora"]

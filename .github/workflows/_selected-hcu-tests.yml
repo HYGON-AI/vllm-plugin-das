@@ -273,6 +273,7 @@ jobs:
         id: upload
         if: always() && steps.artifacts.outcome == 'success'
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: hcu-${{ matrix.id }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.artifacts.outputs.path }}

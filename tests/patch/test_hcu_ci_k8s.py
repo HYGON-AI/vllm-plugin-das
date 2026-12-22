@@ -507,7 +507,15 @@ def test_arc_container_contract_and_failure_artifacts():
         if step.get("uses", "").startswith("actions/upload-artifact@")
     )
     assert upload["if"] == "always()"
+    assert upload["continue-on-error"] == "true"
     assert upload["with"]["path"] == "${{ runner.temp }}/hcu-ci-${{ matrix.id }}"
+    selected = workflow("_selected-hcu-tests.yml")["jobs"]["hcu"]
+    selected_upload = next(
+        step
+        for step in selected["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    )
+    assert selected_upload["continue-on-error"] == "true"
     source = (REPOSITORY / ".github/workflows/_hcu-pr-ci-k8s.yml").read_text()
     assert "secrets." not in source and "secrets: inherit" not in source
     assert "docker " not in source and "--privileged" not in source
