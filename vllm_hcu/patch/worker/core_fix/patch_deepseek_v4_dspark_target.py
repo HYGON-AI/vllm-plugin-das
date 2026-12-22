@@ -16,7 +16,7 @@ from ._common import (
 )
 
 TARGET_MODULE = "vllm.models.deepseek_v4.amd.model"
-PATCH_ID = "worker.core_fix.deepseek_v4_amd.dspark_target_interface"
+PATCH_ID = "worker.core_fix.deepseek_v4_hcu.dspark_target_interface"
 TARGET_SYMBOL = f"{TARGET_MODULE}.DeepseekV4ForCausalLM"
 _MARKER = "_vllm_hcu_dspark_target_interface_applied"
 _WRAPPER_MARKER = "_vllm_hcu_dspark_target_forward_wrapper"
