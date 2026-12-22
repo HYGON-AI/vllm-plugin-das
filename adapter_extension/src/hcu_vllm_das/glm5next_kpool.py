@@ -95,7 +95,7 @@ def _paged32(q, cache, weights, lengths, tables, schedule, max_model_len):
     flat = cache.view(cache.shape[0], page * (dim + 4))
     keys = flat.view(ops.FP8_DTYPE)
     scales = flat.view(torch.float32)
-    lens = lengths.reshape(-1)
+    lens = lengths.reshape(-1).contiguous()
     (out,) = ops.current_workspace_manager().get_simultaneous(
         ((rows, max_model_len), torch.float32),
     )
@@ -143,22 +143,28 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
     context = native.get_forward_context()
     metadata = context.attn_metadata
     prefix = native._resolve_layer_name(k_cache_prefix)
-    if isinstance(metadata, dict) and metadata[prefix].num_prefills:
-        meta = metadata[prefix]
+    meta = metadata[prefix] if isinstance(metadata, dict) else None
+    changes, bindings = {}, {}
+    if meta is not None and meta.num_prefills:
         tail_meta = metadata[native._resolve_layer_name(tail_prefix)]
         prefill = meta.prefill
         budget = native.envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024**2
         chunks = [tile for chunk in prefill.chunks
                   for tile in _tiles(chunk, q_quant.shape[1], budget)]
+        changes["prefill"] = replace(prefill, chunks=chunks)
+        slots = tail_meta.slot_mapping[meta.num_decode_tokens:meta.slot_mapping.shape[0]]
+        bindings["_kpool_compress_insert"] = partial(_insert, tail=tail_kv_cache, tail_slots=slots)
+    # Core passes the same lengths to paged logits and TopK. Neither kernel
+    # takes a row stride, so normalize once, including mixed prefill/decode.
+    if meta is not None and meta.num_decodes and not meta.decode.seq_lens.is_contiguous():
+        changes["decode"] = replace(meta.decode, seq_lens=meta.decode.seq_lens.contiguous())
+    if changes:
         private = copy(context)
         private.attn_metadata = metadata.copy()
-        private.attn_metadata[prefix] = replace(meta, prefill=replace(prefill, chunks=chunks))
-        slots = tail_meta.slot_mapping[meta.num_decode_tokens:meta.slot_mapping.shape[0]]
-        run = bind_native(run, {
-            "get_forward_context": lambda: private,
-            "_kpool_compress_insert": partial(_insert, tail=tail_kv_cache, tail_slots=slots),
-        })
-    if isinstance(metadata, dict) and metadata[prefix].num_decodes:
+        private.attn_metadata[prefix] = replace(meta, **changes)
+        bindings["get_forward_context"] = lambda: private
+        run = bind_native(run, bindings)
+    if meta is not None and meta.num_decodes:
         page = kv_cache.shape[1]
         if page == 32:
             run = _bind_paged32(run)

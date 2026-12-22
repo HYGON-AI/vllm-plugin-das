@@ -259,7 +259,11 @@ class _FrozenNamespaceLoader(NamespaceLoader):
 
 
 class _LazyImports:
-    binding = None
+    def __init__(self):
+        self.lock = RLock()
+        self.users = 0
+        self.binding = None
+        self.installed_here = False
 
     def find_spec(self, fullname, path=None, target=None):
         global _FAILED_IDENTITY
@@ -317,17 +321,31 @@ def active_identity_healthy():
 
 @contextmanager
 def _verified_imports(identity):
-    previous = _LAZY_IMPORTS.binding
-    _LAZY_IMPORTS.binding = identity
-    installed = _LAZY_IMPORTS not in sys.meta_path
-    if installed:
-        sys.meta_path.insert(0, _LAZY_IMPORTS)
+    # Registration and preflight can overlap and exit in either order.
+    # Never hold the state lock across imports (or acquire _BIND_LOCK here).
+    guard = _LAZY_IMPORTS
+    with guard.lock:
+        if any(item is not None and item is not identity
+               for item in (guard.binding, _live_identity())):
+            raise RuntimeError('MiniMax conflicting BoltOps identity; restart the process')
+        if not guard.users:
+            guard.binding = identity
+            guard.installed_here = guard not in sys.meta_path
+            if guard.installed_here:
+                sys.meta_path.insert(0, guard)
+        elif guard not in sys.meta_path:
+            raise RuntimeError('BoltOps lazy import guard was removed')
+        guard.users += 1
     try:
         yield
     finally:
-        _LAZY_IMPORTS.binding = previous
-        if installed and _live_identity() is None and _LAZY_IMPORTS in sys.meta_path:
-            sys.meta_path.remove(_LAZY_IMPORTS)
+        with guard.lock:
+            guard.users -= 1
+            if not guard.users:
+                guard.binding = None
+                if guard.installed_here and _live_identity() is None and guard in sys.meta_path:
+                    sys.meta_path.remove(guard)
+                guard.installed_here = False
 
 
 @contextmanager

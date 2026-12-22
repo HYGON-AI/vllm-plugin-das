@@ -1092,6 +1092,56 @@ def test_gdn_preflight_before_int8_registration(
         assert owner._discovery.cache_info().currsize == 0
 
 
+@pytest.mark.parametrize('installed', [False, True])
+def test_verified_imports_interleaved_exit(monkeypatch, discovery, installed):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    guard = owner._LazyImports()
+    monkeypatch.setattr(owner, '_LAZY_IMPORTS', guard)
+    initial = [object(), guard] if installed else [object()]
+    path = initial.copy()
+    monkeypatch.setattr(owner, 'sys', SimpleNamespace(meta_path=path))
+    identity = object()
+    entered, exited = Event(), Event()
+
+    def second():
+        with owner._verified_imports(identity):
+            entered.set()
+            assert exited.wait(10)
+            assert path.count(guard) == 1 and guard.binding is identity
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with owner._verified_imports(identity):
+                other = pool.submit(second)
+                assert entered.wait(10)
+        finally:
+            exited.set()
+        other.result(timeout=10)
+    assert path == initial and guard.binding is None
+
+
+def test_verified_imports_rejects_conflicting_identity(monkeypatch, discovery):
+    guard = owner._LazyImports()
+    monkeypatch.setattr(owner, '_LAZY_IMPORTS', guard)
+    identity = object()
+    with owner._verified_imports(identity):
+        with pytest.raises(RuntimeError, match='conflicting BoltOps'):
+            with owner._verified_imports(object()):
+                pytest.fail('accepted a different package')
+        with pytest.raises(ValueError):
+            with owner._verified_imports(identity):
+                raise ValueError
+        assert guard.binding is identity and sys.meta_path.count(guard) == 1
+        monkeypatch.setattr(owner, '_live_identity', lambda: identity)
+    assert guard.binding is None and sys.meta_path.count(guard) == 1
+    with pytest.raises(RuntimeError, match='conflicting BoltOps'):
+        with owner._verified_imports(object()):
+            pytest.fail('replaced a live package')
+    assert guard.binding is None and sys.meta_path.count(guard) == 1
+
+
 def test_registration_import_verifies_vendor_modules_before_prepare(lazy_package):
     from importlib import import_module
 

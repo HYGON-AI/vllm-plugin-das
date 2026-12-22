@@ -225,7 +225,8 @@ def test_too_small_logits_budget_rejects_before_scoring():
 
 @pytest.mark.parametrize("page", [32, 64])
 @pytest.mark.parametrize("permuted", [False, True])
-def test_decode_reads_shuffled_pools(config, monkeypatch, page, permuted):
+@pytest.mark.parametrize("strided", [False, True])
+def test_decode_reads_shuffled_pools(config, monkeypatch, page, permuted, strided):
     from vllm.v1.attention.backends.mla.indexer import (
         DeepSeekV32IndexerDecodeMetadata, DeepseekV32IndexerMetadata,
     )
@@ -269,6 +270,7 @@ def test_decode_reads_shuffled_pools(config, monkeypatch, page, permuted):
                 assert args == (*query.stride()[:3], w.stride(0), keys.stride(0), scale.stride(0),
                                 page * dim // 4, blocks.stride(0), out.stride(0), pages, count)
                 assert lengths.shape == (batch,) and lengths.is_contiguous()
+                assert torch.equal(lengths, lens)
                 raw = keys[:, :page * dim].view(pages, page // 16, dim // 16, 16, 16)
                 decoded = raw.transpose(2, 3).reshape(pages, page, dim).float()
                 for row, length in enumerate(lengths.tolist()):
@@ -286,7 +288,11 @@ def test_decode_reads_shuffled_pools(config, monkeypatch, page, permuted):
     monkeypatch.setattr(ops, "current_workspace_manager", lambda: NS(
         get_simultaneous=lambda spec: (torch.full(spec[0], sentinel, dtype=spec[1]),)))
     monkeypatch.setattr(native.rocm_aiter_ops, "is_rdna_aiter_enabled", lambda: False)
-    dec = DeepSeekV32IndexerDecodeMetadata(table, lens[:, None], torch.ones_like(lens), False, None)
+    seq = lens[:, None]
+    if strided:
+        seq = torch.stack((lens, lens.new_tensor([12, 5, 7])), dim=1)[:, :1]
+        assert seq.reshape(-1).stride() == (2,)
+    dec = DeepSeekV32IndexerDecodeMetadata(table, seq, torch.ones_like(lens), False, None)
     meta = DeepseekV32IndexerMetadata(lens * 4, count * 4, torch.full((batch,), -1),
                                      batch, batch, 0, 0, decode=dec)
     ctx = NS(attn_metadata={"k": meta}, cudagraph_runtime_mode=native.CUDAGraphMode.FULL)
@@ -294,6 +300,7 @@ def test_decode_reads_shuffled_pools(config, monkeypatch, page, permuted):
     observed = []
 
     def topk(logits, lengths, n, out, k, maximum):
+        assert lengths.is_contiguous() and torch.equal(lengths.flatten(), lens)
         observed.append(logits.clone())
         for row, length in enumerate(lengths.flatten().tolist()):
             out[row].copy_(logits[row, :length].topk(k).indices)
@@ -305,6 +312,7 @@ def test_decode_reads_shuffled_pools(config, monkeypatch, page, permuted):
     owner._pooled(q, "k", cache.view(pages, page, dim + 4), q, None, None, weights,
                   dim, "ue8m0", 2048, dim, count, count, out, True, False, None, None, 4,
                   None, tail_kv_cache=None, tail_prefix="tail", topk_backend="auto")
+    assert ctx.attn_metadata["k"] is meta and meta.decode is dec and dec.seq_lens is seq
     assert ops.rocm_fp8_paged_mqa_logits is original
     for row, length in enumerate(lens.tolist()):
         actual = observed[0][row]
