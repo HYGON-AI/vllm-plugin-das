@@ -38,7 +38,7 @@ def discovery(monkeypatch):
     monkeypatch.setattr(owner, '_ACTIVE', WeakSet())
     monkeypatch.setattr(owner, '_VERIFIED_CACHES', {})
     monkeypatch.setattr(sys, 'meta_path', list(sys.meta_path))
-    monkeypatch.setattr(owner, '_discovery', cache(owner._discovery.__wrapped__))
+    monkeypatch.setattr(owner, '_cached_discovery', cache(owner._cached_discovery.__wrapped__))
     monkeypatch.setattr(owner, '_FAILED_IDENTITY', None)
     for name in tuple(sys.modules):
         if name == 'boltops' or name.startswith('boltops.'):
@@ -475,7 +475,7 @@ def test_optional_source_identity_includes_kernel_and_tuning_bytes(monkeypatch, 
     assert owner.include_optional_identity(base).digest == frozen.digest
     with pytest.raises(RuntimeError, match='requires.*BoltOps'):
         owner.prepare()
-    owner._discovery.cache_clear()
+    owner._cached_discovery.cache_clear()
     refreshed = owner.include_optional_identity(base)
     assert refreshed.digest != frozen.digest
     refreshed.validate()
@@ -1089,7 +1089,56 @@ def test_gdn_preflight_before_int8_registration(
     if verified:
         assert owner.prepare() is not None
     else:
-        assert owner._discovery.cache_info().currsize == 0
+        assert owner._cached_discovery.cache_info().currsize == 0
+
+
+def test_verified_imports_share_cold_discovery(lazy_package, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+
+    guard = owner._LazyImports()
+    monkeypatch.setattr(owner, '_LAZY_IMPORTS', guard)
+    initial = list(sys.meta_path)
+    capture = owner._capture_package
+    lock = owner._DISCOVERY_LOCK
+    capturing, contending = Event(), Event()
+    overlapping = Barrier(2, timeout=10)
+    captures = []
+
+    class ObservedLock:
+        def __enter__(self):
+            if capturing.is_set():
+                contending.set()
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    def paused_capture():
+        capturing.set()
+        assert contending.wait(10)
+        result = capture()
+        captures.append(result[2])
+        return result
+
+    def enter():
+        with owner.verified_imports():
+            overlapping.wait()
+            assert guard.users == 2 and sys.meta_path.count(guard) == 1
+            identity = guard.binding
+            overlapping.wait()
+            return identity
+
+    monkeypatch.setattr(owner, '_DISCOVERY_LOCK', ObservedLock())
+    monkeypatch.setattr(owner, '_capture_package', paused_capture)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(enter)
+        assert capturing.wait(10)
+        second = pool.submit(enter)
+        identity = first.result(timeout=15)
+        assert identity is not None and second.result(timeout=15) is identity
+    assert len(captures) == 1 and captures[0] is identity
+    assert guard.binding is None and guard.users == 0 and sys.meta_path == initial
 
 
 @pytest.mark.parametrize('installed', [False, True])

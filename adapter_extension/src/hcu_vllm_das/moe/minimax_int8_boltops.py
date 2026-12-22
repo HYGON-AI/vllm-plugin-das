@@ -27,6 +27,7 @@ from .int8_identity import FrozenFiles
 _MODULE = 'boltops.fused_moe.triton.fused_moe'
 _ACTIVE = WeakSet()
 _BIND_LOCK = RLock()
+_DISCOVERY_LOCK = RLock()
 _FAILED_IDENTITY = None
 _VERIFIED_CACHES = {}
 # Values passed by _triton_fallback on the symmetric, dynamic INT8 EP8 path.
@@ -124,8 +125,15 @@ def _capture_package():
     return root, files, identity
 
 
-@cache
 def _discovery():
+    # Concurrent cache misses can capture equal but distinct identities. Lock
+    # around both lookup and publication, not the subsequent vendor imports.
+    with _DISCOVERY_LOCK:
+        return _cached_discovery()
+
+
+@cache
+def _cached_discovery():
     """Freeze success or failure before publishing the shared INT8 backend."""
     if not optional_custom_ops_allowed():
         return None, MappingProxyType({}), None
