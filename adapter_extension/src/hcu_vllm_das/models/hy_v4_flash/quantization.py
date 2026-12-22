@@ -183,11 +183,32 @@ _validate_fp8_config = validate_fp8_config
 _validate_channel_w4a8_config = validate_channel_w4a8_config
 
 
-def validate_flash_quant_parallelism(vllm_config, *, enable_eplb=False):
-    """Admission only: ordinary TP; not an assertion of distributed acceptance."""
+def is_ep_w4a8_config(config):
+    from .aiter_w4a8_moe import HYV4FlashAiterW4A8Config
+
+    return isinstance(config, HYV4FlashAiterW4A8Config)
+
+
+def _admits_w4a8_ep(cfg):
+    # DP1 shares the same token rows across the four TP ranks. Core owns
+    # linear expert placement and the routed output's single TP reduction.
+    p = cfg.parallel_config
+    if (getattr(p, "tensor_parallel_size", None) != 4
+            or getattr(p, "expert_placement_strategy", None) != "linear"
+            or getattr(p, "all2all_backend", None) != "allgather_reducescatter"
+            or getattr(getattr(cfg, "kernel_config", None), "moe_backend", None) != "aiter"
+            or cfg.model_config.enforce_eager):
+        return False
+    from .fullgraph_runner import _admits_hisparse_graph
+    return (_admits_hisparse_graph(cfg)
+            and not _validate_aiter_w4a8_weight_residency(cfg))
+
+
+def validate_flash_quant_parallelism(vllm_config, *, enable_eplb=False, w4a8=False):
+    """Keep EP opt-in specific to the AITER channel-W4A8 path."""
     p = vllm_config.parallel_config
     if (
-        p.enable_expert_parallel
+        (p.enable_expert_parallel and not (w4a8 and _admits_w4a8_ep(vllm_config)))
         or p.enable_elastic_ep
         or p.data_parallel_size != 1
         or p.prefill_context_parallel_size != 1
@@ -201,7 +222,7 @@ def validate_flash_quant_parallelism(vllm_config, *, enable_eplb=False):
         or vllm_config.lora_config is not None
     ):
         raise NotImplementedError(
-            "Flash quantized MoE requires ordinary TP (no EP/DP/PCP/DCP/PP/SP/EPLB/DBO/LoRA)"
+            "Flash quantized MoE requires ordinary TP or AITER W4A8 TP4/EP4 HiSparse DFly5 (no DP/PCP/DCP/PP/SP/EPLB/DBO/LoRA)"
         )
 
 
@@ -255,7 +276,7 @@ def validate_w4a8_execution(vllm_config):
     The text DFly runner has its own admission. The single-image prefix-cache
     lane uses the native decoder Graph manager and the normal encoder path.
     """
-    validate_flash_quant_parallelism(vllm_config)
+    validate_flash_quant_parallelism(vllm_config, w4a8=True)
     if vllm_config.model_config.enforce_eager:
         return False
     from vllm.compilation.breakable_cudagraph import (
@@ -324,7 +345,6 @@ def prepare_flash_quant_config(config, quant_config, *, for_moe: bool = False):
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
     current = get_current_vllm_config()
-    validate_flash_quant_parallelism(current)
     if isinstance(quant_config, Fp8Config):
         if not quant_config.is_checkpoint_fp8_serialized:
             raise ValueError("Flash FP8 requires a serialized checkpoint")
@@ -355,6 +375,9 @@ def prepare_flash_quant_config(config, quant_config, *, for_moe: bool = False):
         raise NotImplementedError(
             "Flash requires real Core FP8 or compressed-tensors config"
         )
+    validate_flash_quant_parallelism(
+        current, w4a8=family == "channel_w4a8" and backend == "disabled",
+    )
     if family == "channel_w4a8":
         from .runtime import is_hcu_platform
 

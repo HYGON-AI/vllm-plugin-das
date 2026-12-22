@@ -207,7 +207,11 @@ class HYV4FlashAttention(HYV4MLAAttention):
             self.num_local_heads, torch.float32
         )
         self._force_sparse_mqa()
-        self.mla_attn = MLAAttention(
+        attention_cls = MLAAttention
+        if self.is_window_layer and self.num_local_heads == 16:
+            from .direct32 import DirectSWA
+            attention_cls = DirectSWA
+        self.mla_attn = attention_cls(
             num_heads=self.num_local_heads,
             scale=self.scaling,
             qk_nope_head_dim=self.qk_nope_head_dim,

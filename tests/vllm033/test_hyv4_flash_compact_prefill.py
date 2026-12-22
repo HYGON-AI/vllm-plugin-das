@@ -93,6 +93,7 @@ def test_hisparse_window_admission_precedes_mixed_batch_override(monkeypatch):
     runner = util.module_from_spec(spec)
     spec.loader.exec_module(runner)
     monkeypatch.setitem(sys.modules, spec.name, runner)
+    monkeypatch.setitem(sys.modules, 'window_fixture.compact_prefill', _LEAF)
     namespace['__package__'] = 'window_fixture'
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), 'exec'), namespace)
     builder = namespace[node.name]
@@ -116,3 +117,37 @@ def test_hisparse_window_admission_precedes_mixed_batch_override(monkeypatch):
     assert obj.build(0, SimpleNamespace(seq_lens_cpu_upper_bound=Lengths())).compact_prefill is None
     parallel.tensor_parallel_size = 8
     assert not window(None, [], config, 0)._use_compact_prefill
+
+
+@pytest.mark.parametrize("ctx,queries", [
+    ([8192, 8162], [18, 8162]),
+    ([8192, 7928], [216, 7928]),
+    ([1024, 8192], [513, 6000]),
+    ([67584], [8192]),
+    ([1000, 2000, 3000], [489, 1488, 2487]),
+])
+def test_chunked_window_never_reads_evicted_blocks(ctx, queries):
+    starts = [12]
+    for n in queries:
+        starts.append(starts[-1] + n)
+    offsets, bases = _LEAF.window_prefill_layout(ctx, starts, 12, starts[-1], 8192)
+    for i, (length, q) in enumerate(zip(ctx, queries)):
+        first_key = max(0, length - q - 511)
+        assert bases[i] + first_key == offsets[i]
+        assert bases[i] + length == offsets[i + 1]
+        for pos in range(length - q, length):
+            assert offsets[i] <= bases[i] + max(0, pos - 511)
+            assert bases[i] + pos < offsets[i + 1]
+
+
+@pytest.mark.parametrize("ctx,starts,end", [
+    ([8192], [0, 8192], 8192),
+    ([8192], [6, 8192], 8198),
+    ([8192], [6], 8198),
+    ([8191], [6, 8198], 8198),
+    ([8192, 8192], [6, 6, 8198], 8198),
+    ([8192], [6, 518], 518),
+    ([8192] * 32, list(range(6, 6 + 33 * 256, 256)), 8198),
+])
+def test_window_suffix_rejects_bad_bounds_or_excess_workspace(ctx, starts, end):
+    assert _LEAF.window_prefill_layout(ctx, starts, 6, end, 8192) is None

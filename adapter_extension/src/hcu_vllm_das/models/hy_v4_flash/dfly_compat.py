@@ -186,7 +186,7 @@ def validate_dfly_runtime(vllm_config) -> None:
     from .dfly_config import HCUDFlySpeculativeConfig
     if not isinstance(vllm_config.speculative_config, HCUDFlySpeculativeConfig):
         raise ValueError("DFly requires the owned speculative config")
-    from .fullgraph_runner import _is_hisparse_connector
+    from .fullgraph_runner import _is_decode_bench, _is_hisparse_connector
 
     # EngineArgs temporarily holds the connector before its resolved HiSparse config.
     hisparse = _is_hisparse_connector(vllm_config)
@@ -225,7 +225,8 @@ def validate_dfly_runtime(vllm_config) -> None:
         raise ValueError("DFly requires V2 model runner")
     if getattr(vllm_config, "lora_config", None) is not None:
         raise ValueError("DFly does not admit LoRA")
-    if getattr(vllm_config, "kv_transfer_config", None) is not None and not hisparse:
+    if (getattr(vllm_config, "kv_transfer_config", None) is not None
+            and not hisparse and not _is_decode_bench(vllm_config)):
         from ..hy4_standard.pd_runtime import runtime_role
         runtime_role(vllm_config)
     if vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16", "fp8_ds_mla"):

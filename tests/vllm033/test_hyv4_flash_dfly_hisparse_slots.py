@@ -48,7 +48,7 @@ class DraftModelSpeculator:
         self.attn_groups = groups
 
 
-def make_speculator(enabled, *, scheduler=None):
+def make_speculator(enabled, *, scheduler=None, decode_bench=False):
     calls = []
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"), filename=str(SOURCE))
     target = next(node for node in tree.body if isinstance(node, ast.ClassDef)
@@ -68,6 +68,7 @@ def make_speculator(enabled, *, scheduler=None):
                  DraftModelSpeculator=DraftModelSpeculator, nullcontext=nullcontext,
                  torch=SimpleNamespace(int64="int64", full=lambda shape, *_a, **_k: SlotMappings(*shape)),
                  copy=copy, _admits_hisparse_graph=lambda _: enabled,
+                 _is_decode_bench=lambda _: decode_bench,
                  PAD_SLOT_ID=-1, write_dfly_query_slots=lambda dst, *_: calls.append(dst))
     exec(compile(tree, str(SOURCE), "exec"), scope)
     if scheduler is None:
@@ -85,7 +86,8 @@ def make_speculator(enabled, *, scheduler=None):
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=1, use_ubatching=False,
         ),
-        scheduler_config=scheduler, kv_transfer_config=None, lora_config=None,
+        scheduler_config=scheduler, kv_transfer_config=object() if decode_bench else None,
+        lora_config=None,
     )
     instance = scope[target.name](vllm_config, "device")
     instance.reuse = SimpleNamespace(validate_groups=lambda _: None)
@@ -105,6 +107,10 @@ def make_speculator(enabled, *, scheduler=None):
 
 
 class TestDFlyHiSparseSlots(unittest.TestCase):
+    def test_synthetic_decode_does_not_acquire_a_standard_pd_role(self):
+        speculator, _, _, _ = make_speculator(False, decode_bench=True)
+        self.assertIsNone(speculator._hy4_pd_role)
+
     def test_hisparse_writes_bound_resident_group_even_without_a_draft_layer(self):
         speculator, config, tables, calls = make_speculator(True)
         original = tables.slot_mappings

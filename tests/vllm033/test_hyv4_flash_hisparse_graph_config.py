@@ -165,8 +165,16 @@ class TestHiSparseGraphConfig(unittest.TestCase):
             self.assertTrue(OWNER._request_bounds(args, bindings))
             with patch.object(args, "block_size", None):
                 self.assertTrue(OWNER._request_bounds(args, bindings))
-            for name, value in (("tensor_parallel_size", 8), ("max_model_len", 65536), ("block_size", 256),
-                                ("enable_prefix_caching", True), ("enforce_eager", True)):
+            for tp in (1, 2, 4, 8):
+                for prefix in (False, True):
+                    with (self.subTest(tp=tp, prefix=prefix),
+                          patch.object(args, "tensor_parallel_size", tp),
+                          patch.object(args, "enable_prefix_caching", prefix)):
+                        self.assertTrue(OWNER._request_bounds(args, bindings))
+            for name, value in (("tensor_parallel_size", 3), ("tensor_parallel_size", True),
+                                ("tensor_parallel_size", 16), ("max_model_len", 65536),
+                                ("block_size", 256), ("enable_prefix_caching", None),
+                                ("enable_prefix_caching", 1), ("enforce_eager", True)):
                 with self.subTest(name=name), patch.object(args, name, value):
                     with self.assertRaisesRegex(ValueError, "HiSparse FP8 graph"):
                         OWNER._request_bounds(args, bindings)

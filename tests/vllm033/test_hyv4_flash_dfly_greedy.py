@@ -20,7 +20,8 @@ def greedy():
 
 
 @pytest.mark.parametrize("rows,wide,expected", [
-    (1, True, "full"), (4, True, "full"), (8, False, "local"),
+    (0, True, "full"), (1, False, "full"), (1, True, "local"),
+    (4, True, "local"), (7, True, "local"), (7, False, "full"), (8, False, "local"),
     (16, False, "local"), (17, False, "full"), (17, True, "local"),
     (64, True, "local"), (128, True, "local"), (129, True, "full"),
 ])
