@@ -39,7 +39,13 @@ def select(bdf,allowed,root=Path('/sys')):
 
 
 def device_bdf(index):
-    api=ctypes.CDLL('/opt/dtk/lib/libamdhip64.so').hipDeviceGetPCIBusId
+    library_path = '/opt/dtk/lib/libamdhip64.so'
+    try:
+        api = ctypes.CDLL(library_path).hipDeviceGetPCIBusId
+    except OSError as exc:
+        raise OSError(
+            f"Cannot load the HIP runtime (errno={exc.errno}). Check the DTK library path."
+        ) from None
     api.argtypes=[ctypes.POINTER(ctypes.c_char),ctypes.c_int,ctypes.c_int]
     api.restype=ctypes.c_int
     buf=ctypes.create_string_buffer(64)
