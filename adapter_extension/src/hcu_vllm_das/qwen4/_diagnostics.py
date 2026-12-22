@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+"""Keep import identifiers intact and normalize only HCU diagnostics."""
+
+import builtins
+import importlib
+import linecache
+import re
+from types import ModuleType
+
+_BACKEND = re.compile(
+    r"(?<![a-z0-9])(?:lib)?amd(?:hip64|smi|gpu)?(?![a-z0-9])", re.IGNORECASE
+)
+
+
+def display_path(value: object) -> str:
+    return _BACKEND.sub("<backend>", str(value))
+
+
+def _display_arg(value: object) -> object:
+    # Paths and nested containers can expose names via repr as well as str.
+    # Render only affected arguments, without changing the caller's objects.
+    if isinstance(value, str):
+        return display_path(value)
+    if _BACKEND.search(str(value)) or _BACKEND.search(repr(value)):
+        return display_path(value)
+    return value
+
+
+def _clean_error(exc: Exception) -> Exception:
+    """Rebuild a detached exception without the original traceback or notes."""
+    if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
+        children = [safe_cause(child) for child in exc.exceptions]
+        if not _BACKEND.search(exc.message):
+            return exc.derive(children)
+        return builtins.ExceptionGroup(display_path(exc.message), children)
+    if isinstance(exc, SyntaxError):
+        # The formatter prints the full source path and line, even when
+        # str(exc) contains only the basename. Preserve the original span.
+        message = display_path(exc.msg) if exc.msg is not None else None
+        if exc.filename is None and exc.text is None and exc.lineno is None:
+            return type(exc)(message)
+        filename = display_path(exc.filename) if exc.filename is not None else None
+        text = display_path(exc.text) if exc.text is not None else None
+        location = (filename, exc.lineno, exc.offset, text, exc.end_lineno, exc.end_offset)
+        return type(exc)(message, location)
+    if isinstance(exc, ImportError):
+        kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
+        return kind(display_path(exc), name=exc.name, path=exc.path)
+    if isinstance(exc, OSError):
+        if exc.errno is None:
+            return type(exc)(display_path(exc))
+        # str(exc) already includes errno and filename. Format each field once.
+        args = [exc.errno, display_path(exc.strerror)]
+        if exc.filename is not None:
+            args.append(display_path(exc.filename))
+        if exc.filename2 is not None:
+            args.extend((None, display_path(exc.filename2)))
+        return type(exc)(*args)
+    if isinstance(exc, AttributeError):
+        return AttributeError(display_path(exc), name=exc.name, obj=exc.obj)
+    if isinstance(exc, (ValueError, TypeError, LookupError, RuntimeError, AssertionError)):
+        try:
+            return type(exc)(*(_display_arg(a) for a in exc.args))
+        except (TypeError, ValueError):
+            pass
+    return RuntimeError(display_path(exc))
+
+
+def safe_cause(exc: BaseException) -> BaseException:
+    """Check visible causes, nested groups, notes and frame names before logging."""
+    if not isinstance(exc, Exception):
+        return exc
+    pending = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, SyntaxError) and any(
+            _BACKEND.search(field) for field in (current.filename, current.text) if field
+        ):
+            return _clean_error(exc)
+        frame = current.__traceback__
+        while frame is not None:
+            # A neutral exception can still expose an operator in the
+            # function label or the line of source shown by traceback.
+            code = frame.tb_frame.f_code
+            if _BACKEND.search(code.co_filename) or _BACKEND.search(code.co_name):
+                return _clean_error(exc)
+            if frame.tb_lineno and _BACKEND.search(
+                linecache.getline(code.co_filename, frame.tb_lineno)
+            ):
+                return _clean_error(exc)
+            frame = frame.tb_next
+        if _BACKEND.search(str(current)) or any(
+            _BACKEND.search(str(note)) for note in getattr(current, "__notes__", ())
+        ):
+            return _clean_error(exc)
+        if isinstance(current, getattr(builtins, "ExceptionGroup", ())):
+            pending.extend(current.exceptions)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        elif not current.__suppress_context__ and current.__context__ is not None:
+            pending.append(current.__context__)
+    return exc
+
+
+def check_failure(exc: BaseException) -> None:
+    error = safe_cause(exc)
+    if error is not exc:
+        raise error from None
+
+
+def import_target(name: str) -> ModuleType:
+    try:
+        return importlib.import_module(name)
+    except Exception as exc:
+        check_failure(exc)
+        raise
