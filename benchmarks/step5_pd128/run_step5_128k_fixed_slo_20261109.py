@@ -70,6 +70,11 @@ async def request(client, args, request_index, seed):
                 for choice in choices:
                     if choice.get('index', 0) != 0:
                         raise ValueError('unexpected completion index')
+                    # A terminal error may arrive in a separate, tokenless
+                    # choice even after the requested token count was met.
+                    reason = choice.get('finish_reason')
+                    if reason not in (None, 'stop', 'length'):
+                        raise ValueError(f'unexpected completion finish reason: {reason!r}')
                     ids = choice.get('token_ids')
                     if ids is None:
                         continue

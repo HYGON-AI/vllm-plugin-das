@@ -1,6 +1,7 @@
 """Per-request and batch metrics for the colocated 3P8/D16 proxy benchmark."""
 
 import json
+import math
 from pathlib import Path
 
 
@@ -73,7 +74,8 @@ def summarize_pd(rows, events, concurrency, *, proxy_finish_fallback=False):
         if success:
             if None in (admitted, first, last, finish):
                 raise ValueError(f'missing timestamps for request {request_id!r}')
-            if not (start <= admitted <= first <= last <= finish and output_tokens > 0):
+            if not (all(math.isfinite(t) for t in (start, admitted, first, last, finish))
+                    and start <= admitted <= first <= last <= finish and output_tokens > 0):
                 raise ValueError(f'invalid timestamps or output count for request {request_id!r}')
         relative = lambda value: None if value is None else value - origin
         records.append({'request_id': request_id, 'concurrency': concurrency, 'mode': 'PD',
@@ -88,16 +90,22 @@ def summarize_pd(rows, events, concurrency, *, proxy_finish_fallback=False):
              for r in successful if r['output_tokens'] > 1]
     input_tokens = sum(r['input_tokens'] for r in successful)
     output_tokens = sum(r['output_tokens'] for r in successful)
-    finishes = [r['t_finish'] for r in records if r['t_finish'] is not None]
-    duration = max(finishes, default=0.0)
+    # Even a failed request contributes to wall time. A missing EOF makes
+    # the batch end unknown, so preserve counts and latencies but withhold TPS.
+    finishes = [r['t_finish'] for r in records
+                if r['t_finish'] is not None and math.isfinite(r['t_finish'])
+                and r['t_finish'] >= r['t_submit']]
+    missing_finishes = len(records) - len(finishes)
+    duration = None if missing_finishes else max(finishes)
     return records, {
         'mode': 'PD', 'concurrency': concurrency, 'request_count': len(records),
         'success_count': len(successful), 'tpot_sample_count': len(tpots), 'batch_seconds': duration,
+        'missing_finish_count': missing_finishes,
         'input_tokens': input_tokens, 'output_tokens': output_tokens,
         'ttft_p50_ms': percentile(ttfts, .50), 'ttft_p90_ms': percentile(ttfts, .90),
         'tpot_p50_ms': percentile(tpots, .50), 'tpot_p90_ms': percentile(tpots, .90),
-        'output_tps': output_tokens / duration if duration > 0 else None,
-        'total_tps': (input_tokens + output_tokens) / duration if duration > 0 else None,
+        'output_tps': output_tokens / duration if duration is not None and duration > 0 else None,
+        'total_tps': (input_tokens + output_tokens) / duration if duration is not None and duration > 0 else None,
         'finish_clock': 'max(last_token,proxy_done)' if proxy_finish_fallback else 'client_stream_eof',
     }
 

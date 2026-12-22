@@ -71,6 +71,23 @@ def test_unrelated_attempt_cannot_supply_missing_timestamps(missing):
         METRICS["summarize_pd"]([row], events, 1, proxy_finish_fallback=True)
 
 
+@pytest.mark.parametrize("end", [None, float("inf"), 21., 25.])
+def test_late_failed_request_never_shortens_batch(end):
+    rows = [_row("A"), _row("B", transfer_id=None, strict_stream_valid=False,
+                            request_start_timestamp=22., request_finish_timestamp=end,
+                            first_token_timestamp=None, last_token_timestamp=None,
+                            completion_tokens=0)]
+    _, result = METRICS["summarize_pd"](rows, [_event("request", 10.1)], 1)
+    assert result["success_count"] == 1
+    if end == 25.:
+        assert result["missing_finish_count"] == 0
+        assert result["batch_seconds"] == 15.
+        assert result["output_tps"] == pytest.approx(4096 / 15.)
+    else:
+        assert result["missing_finish_count"] == 1
+        assert result["batch_seconds"] is result["output_tps"] is result["total_tps"] is None
+
+
 def test_legacy_metrics_and_failures_without_transfer_ids(tmp_path):
     rows = [_row("A"), _row("B", transfer_id=None, strict_stream_valid=False),
             _row("C", transfer_id=None, strict_stream_valid=False)]

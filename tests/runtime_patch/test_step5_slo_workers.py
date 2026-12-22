@@ -62,6 +62,9 @@ def test_failure_boundaries_in_report_and_stdout(
 
 @pytest.mark.parametrize("choices,usage,valid", [
     ([{"index": 0, "token_ids": [0, 1, 2, 3]}], None, True),
+    ([{"token_ids": [0, 1, 2, 3], "finish_reason": "length"}], None, True),
+    ([{"token_ids": [0, 1, 2, 3], "finish_reason": "error"}], None, False),
+    ([{"token_ids": [0, 1, 2, 3], "finish_reason": "abort"}], None, False),
     ([{"index": 0, "token_ids": [0, 1, 2, 3]}], ["bad"], False),
     ([{"index": 0, "token_ids": "1234"}], None, False),
     ([{"index": 0, "token_ids": [1, None, 3, 4]}], None, False),
@@ -95,6 +98,7 @@ def test_slo_requires_one_valid_completion(bench, monkeypatch, choices, usage, v
 
 @pytest.mark.parametrize("prefix,extra,valid", [
     ("data:", None, True),
+    ("data:", "error", False),
     ("data: ", 'data:{"error":"late failure"}', False),
     ("data: ", 'data:{"choices":[{"index":0,"token_ids":[3]}]}', False),
 ])
@@ -107,9 +111,11 @@ def test_slo_reads_sse_data_with_or_without_a_space(bench, monkeypatch, prefix, 
 
     async def lines():
         yield prefix + json.dumps({"choices": [{"index": 0, "token_ids": [1, 2]}]})
+        if extra == "error":
+            yield prefix + json.dumps({"choices": [{"finish_reason": "error"}]})
         yield prefix + json.dumps({"usage": {"prompt_tokens": bench.INPUT_TOKENS, "completion_tokens": 2}})
         yield prefix + "[DONE]"
-        if extra:
+        if extra and extra != "error":
             yield extra
 
     reply.aiter_lines = lines
