@@ -266,3 +266,22 @@ def test_engram_missing_runtime_symbol(monkeypatch):
     with pytest.raises(RuntimeError, match="Missing HIP runtime symbol: hipHost") as caught:
         host["_HipRuntime"]()
     assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "patch_deepseek_v4_dspark_target",
+        "patch_deepseek_v4_eplb",
+        "patch_deepseek_v4_load_weights",
+        "patch_deepseek_v4_mtp_eplb",
+    ],
+)
+def test_missing_model_class_traceback(module_name):
+    worker = importlib.import_module(f"vllm_hcu.patch.worker.core_fix.{module_name}")
+    target = ModuleType(worker.TARGET_MODULE)
+    with pytest.raises(PatchCompatibilityError) as caught:
+        worker.apply_to_module(target)
+    output = "".join(traceback.format_exception(caught.value))
+    assert "<backend>" in output
+    assert display_path(output) == output
