@@ -5,6 +5,39 @@ import torch
 from hcu_vllm_das.parallel import minimax31_deepep_runner as runner
 from hcu_vllm_das.parallel import minimax31_static_runtime as runtime
 
+
+@pytest.mark.parametrize("experts", [128, 136])
+@pytest.mark.parametrize("alignment", [None, 128, 256])
+def test_runner_passes_alignment_to_aligned_moe(monkeypatch, experts, alignment):
+    import vllm.config
+    from triton_tmp_dir import minimax31_hipc_moe as hipc
+    from triton_tmp_dir import minimax31_moe_sglang_v1 as aligned
+
+    options = {} if alignment is None else {"prefill_expert_alignment": alignment}
+    config = SimpleNamespace(additional_config={"minimax31": options})
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config", lambda: config)
+    method = SimpleNamespace(quant_config=SimpleNamespace(routed_backend="deepgemm_hipc_v1"),
+                             moe=SimpleNamespace(swiglu_alpha=1.702, swiglu_beta=1.0, swiglu_limit=7.0))
+    layer = SimpleNamespace(global_num_experts=experts, quant_method=method,
+                            _minimax31_expert_layout=hipc.LAYOUT, _minimax31_aligned_weights=object(),
+                            w13_weight=SimpleNamespace(shape=(experts // 8, 1)), layer_name="test")
+
+    def init(self):
+        torch.nn.Module.__init__(self)
+        self.routed_experts = layer
+
+    monkeypatch.setattr(runner.MiniMax31PcpEpMoERunner, "__init__", init)
+    monkeypatch.setattr(runner, "_aligned_moe", None)
+    monkeypatch.setattr(runner, "_aligned_identity", None)
+    monkeypatch.setattr(runner, "get_ep_group", lambda: SimpleNamespace(device_group=object()))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: SimpleNamespace(cuda_stream=1))
+    monkeypatch.setattr(aligned, "AlignedMoE", lambda *args, **kwargs: kwargs)
+    instance = runner.MiniMax31DeepEpRunner()
+    options.clear()
+    executor, _ = runner._get_aligned_moe(instance.routed_experts, torch.empty(1, 1))
+    assert executor["alignment"] == (alignment or 256)
+
+
 def test_static_completion_is_inside_lock_after_shared_join(monkeypatch):
     events=[]
     def forward(*args):

@@ -34,7 +34,7 @@ def _prepare_dspark(Prefix,Positions,Indices):
 
 
 def prepare_dspark(prefix,positions,indices):
-    _prepare_dspark[(16,)](prefix,positions,indices,num_warps=4)
+    _prepare_dspark[(prefix.numel(),)](prefix,positions,indices,num_warps=4)
 
 
 @triton.jit
@@ -52,7 +52,7 @@ def _store_dspark_context(K,V,Positions,Accepted,KC,VC,KS:tl.constexpr,VS:tl.con
 
 
 def store_dspark_context(k,v,positions,accepted,kc,vc):
-    _store_dspark_context[(128,)](k,v,positions,accepted,kc,vc,k.stride(0),v.stride(0),num_warps=4)
+    _store_dspark_context[(positions.numel(),)](k,v,positions,accepted,kc,vc,k.stride(0),v.stride(0),num_warps=4)
 
 @triton.jit
 def _expand_indices(

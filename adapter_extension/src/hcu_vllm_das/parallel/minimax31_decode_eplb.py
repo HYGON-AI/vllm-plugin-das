@@ -23,7 +23,7 @@ class DecodeEplb:
     """Collect logical routes in graph and migrate at an explicit step boundary."""
 
     @torch.inference_mode()
-    def __init__(self, model, ep, *, window, interval):
+    def __init__(self, model, ep, *, window, interval, placement_policy=None):
         from .minimax31_decode import PermutedDecodeExperts
         from vllm.distributed.eplb.eplb_communicator import TorchDistNcclEplbCommunicator
 
@@ -34,6 +34,7 @@ class DecodeEplb:
                         key=lambda layer: layer.decode_layer_id)
         if [layer.decode_layer_id for layer in layers] != list(range(3, 60)):
             raise ValueError("decode EPLB requires all 57 permuted MiniMax layers")
+        self.placement_policy = placement_policy
         self.ep = ep
         self.window = window
         self.interval = interval
@@ -114,9 +115,43 @@ class DecodeEplb:
         self.next_update = self.window
         self.receipts.clear()
 
+    def _shared_placement(self, load):
+        # Replay policy is local to EP rank zero. Publish both sides of the
+        # migration so a stale rank cannot skip a collective its peers enter.
+        old = self.placement
+        plan = torch.stack((old, old))
+        new = plan[1]
+        error = None
+        if self.ep.rank_in_group == 0:
+            try:
+                policy = self.placement_policy
+                candidate = policy(self.step_number) if policy is not None else None
+                if candidate is None:
+                    from vllm.distributed.eplb.policy.default import DefaultEplbPolicy
+
+                    candidate = DefaultEplbPolicy.rebalance_experts(
+                        load, 128, 1, 1, 8, old_global_expert_indices=old
+                    )
+                if (candidate.device != old.device or candidate.dtype != old.dtype
+                        or candidate.shape != old.shape):
+                    raise ValueError("incompatible expert placement")
+                new.copy_(candidate)
+            except Exception as exc:
+                # Still enter the broadcast so every rank rejects this step.
+                error = exc
+                new.fill_(-1)
+        group = self.ep.cpu_group
+        dist.broadcast(plan, src=self.ep.ranks[0], group=group)
+        if not torch.equal(new.sort(dim=1).values, torch.arange(128, device="cpu").expand_as(old)):
+            raise RuntimeError("EPLB policy returned an invalid 128-slot mapping") from error
+        stale = torch.tensor([int(not torch.equal(old, plan[0]))], device="cpu")
+        dist.all_reduce(stale, group=group)
+        if stale.item():
+            raise RuntimeError("EP ranks disagree on the current expert placement")
+        return new
+
     @torch.inference_mode()
     def _rebalance(self):
-        from vllm.distributed.eplb.policy.default import DefaultEplbPolicy
         from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
 
         self.pause()
@@ -127,9 +162,7 @@ class DecodeEplb:
         if (load.sum(dim=1) <= 0).any():
             raise RuntimeError("EPLB window did not collect every target MoE layer")
         old = self.placement
-        new = DefaultEplbPolicy.rebalance_experts(load, 128, 1, 1, 8, old_global_expert_indices=old)
-        if not torch.equal(new.sort(dim=1).values, torch.arange(128).expand_as(old)):
-            raise RuntimeError("EPLB policy returned an invalid 128-slot mapping")
+        new = self._shared_placement(load)
         moved = int((old.argsort(dim=1) // 16 != new.argsort(dim=1) // 16).sum())
         torch.cuda.synchronize(self.device)
         transfer = time.perf_counter()
@@ -164,10 +197,11 @@ class DecodeEplb:
         print("MINIMAX_DECODE_EPLB " + json.dumps(receipt), flush=True)
 
 
-def attach_decode_eplb(model, *, window=16, interval=96):
+def attach_decode_eplb(model, *, window=16, interval=96, placement_policy=None):
     from vllm.distributed.parallel_state import get_ep_group
 
-    state = DecodeEplb(model, get_ep_group(), window=window, interval=interval)
+    state = DecodeEplb(model, get_ep_group(), window=window, interval=interval,
+                       placement_policy=placement_policy)
     model._minimax31_decode_eplb = state
     print("MINIMAX_DECODE_EPLB_PRIVATE " + json.dumps({
         "rank": state.ep.rank_in_group, "window": window, "interval": interval,

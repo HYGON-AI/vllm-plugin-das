@@ -12,6 +12,22 @@ class RuntimeArtifacts:
     loading_receipts: str | None = None
     ready_manifest: str | None = None
     consumer_receipts: str | None = None
+    msa_backend: str | None = None
+    prefill_expert_alignment: int = 256
+
+    def __post_init__(self):
+        if (type(self.prefill_expert_alignment) is not int
+                or self.prefill_expert_alignment not in (128, 256)):
+            raise ValueError("prefill_expert_alignment must be 128 or 256")
+        if self.msa_backend is not None:
+            if self.msa_backend != "flash_mla_paged":
+                raise ValueError("unknown MiniMax msa_backend")
+            if self.msa_extension_dir or self.msa_stage2_receipt:
+                raise ValueError("flash_mla_paged cannot mix wheel and external MSA artifacts")
+
+    @property
+    def uses_native_msa(self):
+        return self.msa_extension_dir is not None or self.msa_backend is not None
 
     def require(self, name):
         value = getattr(self, name)
@@ -33,7 +49,8 @@ def artifacts(config=None):
     allowed = {f.name for f in fields(RuntimeArtifacts)}
     if not isinstance(value, dict) or set(value) - allowed:
         raise ValueError('unknown MiniMax deployment artifact option')
-    if any(not isinstance(v, str) or not v.strip() for v in value.values()):
+    if any(not isinstance(v, str) or not v.strip() for k, v in value.items()
+           if k != "prefill_expert_alignment"):
         raise ValueError('MiniMax deployment artifact paths must be nonempty strings')
     return RuntimeArtifacts(**value)
 

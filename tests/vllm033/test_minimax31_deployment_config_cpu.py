@@ -180,3 +180,38 @@ def test_runner_fails_before_serving_when_native_msa_receipts_are_missing(monkey
     with pytest.raises(RuntimeError, match='native MSA build receipts') as error:
         pcp.MiniMax31PCPModelRunner(cfg)
     assert isinstance(error.value.__cause__, FileNotFoundError)
+
+
+def test_paged_flash_mla_is_opt_in():
+    assert not artifacts(SimpleNamespace()).uses_native_msa
+    config = SimpleNamespace(additional_config={"minimax31": {"msa_backend": "flash_mla_paged"}})
+    selected = artifacts(config)
+    assert selected.uses_native_msa and selected.msa_extension_dir is None
+    for key in ("msa_extension_dir", "msa_stage2_receipt"):
+        with pytest.raises(ValueError, match="cannot mix"):
+            artifacts(SimpleNamespace(additional_config={
+                "minimax31": {"msa_backend": "flash_mla_paged", key: "/old"}
+            }))
+    with pytest.raises(ValueError, match="unknown MiniMax msa_backend"):
+        artifacts(SimpleNamespace(additional_config={"minimax31": {"msa_backend": "typo"}}))
+
+
+@pytest.mark.parametrize("requests", (False, 1.5, -1, 0, 2**19))
+def test_invalid_dspark_request_count_is_rejected_before_allocation(requests):
+    from hcu_vllm_das.parallel.minimax31_dspark_decode import DSparkDecodeRuntime
+
+    with pytest.raises(ValueError, match="int32 KV indptr"):
+        DSparkDecodeRuntime(None, requests=requests, fake_zero_history=True)
+
+
+def test_prefill_expert_alignment():
+    def select(alignment):
+        return artifacts(SimpleNamespace(additional_config={
+            "minimax31": {"prefill_expert_alignment": alignment}
+        }))
+
+    assert artifacts(SimpleNamespace()).prefill_expert_alignment == 256
+    assert select(128).prefill_expert_alignment == 128
+    for invalid in (0, 64, None, 128.0, "128"):
+        with pytest.raises(ValueError, match="prefill_expert_alignment"):
+            select(invalid)

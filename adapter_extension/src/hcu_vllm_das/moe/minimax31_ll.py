@@ -43,6 +43,7 @@ class MaskedExperts:
         self.verify_gemm_config = (
             _verify_gemm_config(device, self.geometry) if hipc_verify_tuned else None
         )
+        self._verify_gate_config = None
         self._verify_gemm_rows = (128,)
         self._activation_tuned_rows = (64, 128)
         self.activation = swiglu_oai_int8_quant_masked_flat
@@ -62,6 +63,24 @@ class MaskedExperts:
         self.down = (self.gateup if hidden==2*intermediate else
                      torch.empty((experts, capacity, hidden),device=device,dtype=torch.bfloat16))
 
+    def configure_adaptive_verify(self, rows):
+        """Opt into DeepGEMM adaptive tiles on this offline Verify8 workspace."""
+        experts, hidden, intermediate, capacity = self.geometry
+        if ((experts, hidden, intermediate) != (16, 6144, 3072)
+                or capacity not in (1024, 2048)
+                or type(rows) is not int or rows <= 0 or rows % 8 or rows * 8 > capacity):
+            raise ValueError("unsupported adaptive Verify8 workspace or row count")
+        device = torch.cuda.get_device_properties(self.gateup.device)
+        if device.gcnArchName.split(":", 1)[0] != "gfx938":
+            raise ValueError("adaptive Verify8 requires gfx938")
+        # The two projections use different K dimensions. Keep the original
+        # grouped GEMM callable and pass a per-projection launch configuration.
+        self._verify_gate_config = {"MODE": 1662, "PERSISTENT_MULTIPLIER": 12}
+        self.verify_gemm_config = {"MODE": 1662, "PERSISTENT_MULTIPLIER": 5}
+        self._verify_gemm_rows = (rows,)
+        self._activation_tuned_rows = (rows,)
+        self.tune_activation_grid = True
+
     def configure_expanded_verify(self, rows, bind_gemm):
         """Bind the offline tuned kernels to this workspace only."""
         if rows not in (64, 80, 96, 144):
@@ -71,6 +90,7 @@ class MaskedExperts:
             raise ValueError(f"Unsupported expert geometry {self.geometry}")
         config = {"MODE": 1642, "PERSISTENT_MULTIPLIER": 5}
         self.gemm = bind_gemm(self.gemm, config)
+        self._verify_gate_config = None
         self.verify_gemm_config = config
         self._verify_gemm_rows = (rows,)
         self._activation_tuned_rows = (rows,)
@@ -93,7 +113,10 @@ class MaskedExperts:
         gemm_options = {}
         if local_tokens in self._verify_gemm_rows and self.verify_gemm_config is not None:
             gemm_options["config"] = self.verify_gemm_config
-        self.gemm((q, scale), (w13, s13), self.gateup, counts, expected_m, **gemm_options)
+        gate_options = gemm_options
+        if gemm_options and self._verify_gate_config is not None:
+            gate_options = {"config": self._verify_gate_config}
+        self.gemm((q, scale), (w13, s13), self.gateup, counts, expected_m, **gate_options)
         progress=getattr(self,'gpu_progress',None)
         if progress:progress.moe(progress.moe_index-1,3)
         launch = {"grid_blocks": 512} if (

@@ -71,7 +71,7 @@ def _replay_decode_config():
         "hipc_verify_tuned": os.environ.get("HCU_MINIMAX31_COMBINE_GEMM_TUNED", "1") == "1",
         "lightop_moe_tuned": on("HCU_MINIMAX31_LIGHTOP_MOE_TUNED"),
     }
-    return options, w8a8
+    return options
 
 
 def verify8_replay_options():
@@ -89,7 +89,7 @@ def verify8_replay_options():
     )
 
 
-def load_models(root,*,verify_transpose=False,load_draft=True):
+def load_models(root,*,verify_transpose=True,load_draft=True):
     import torch
     rank=int(os.environ['LOCAL_RANK'])
     local_device=device_index();torch.cuda.set_device(local_device)
@@ -105,7 +105,7 @@ def load_models(root,*,verify_transpose=False,load_draft=True):
     socket_dir=os.environ.get('M31_DECODE_SOCKET_DIR','/tmp/m31d20')
     extra={'socket_dir':socket_dir,'mode':'zero_copy','fallback':False,
            'decode_ready_manifest':str(root/('dual_ready_v2.json' if load_draft else 'target_ready_v1.json'))}
-    options, verify_row_major = _replay_decode_config()
+    options = _replay_decode_config()
     argv=['--model',str(root/'config_target_v1'),'--trust-remote-code',
           '--quantization','slimquant_w4a8','--tensor-parallel-size','1',
           '--pipeline-parallel-size','1','--data-parallel-size','8',
@@ -144,8 +144,8 @@ def load_models(root,*,verify_transpose=False,load_draft=True):
     if load_draft:
         with set_current_vllm_config(cfg):draft=load_dspark_model(target,cfg)
     from hcu_vllm_das.parallel.minimax31_int8_runtime import select_qualified_int8
-    select_qualified_int8(target, verify_transpose=verify_transpose, verify_row_major=verify_row_major)
-    if draft is not None:select_qualified_int8(draft)
+    select_qualified_int8(target, verify_transpose=verify_transpose)
+    if draft is not None:select_qualified_int8(draft, verify_transpose=False)
     return consumer,cfg,target,draft
 
 
@@ -386,7 +386,7 @@ def main():
     p.add_argument('--host-history-ready',type=Path)
     p.add_argument('--execution-pool-library',type=Path)
     p.add_argument('--gpu-progress',action='store_true')
-    p.add_argument('--verify-transpose-int8',action='store_true')
+    p.add_argument('--verify-transpose-int8',action=argparse.BooleanOptionalAction,default=None)
     p.add_argument('--preinitialize-moe',action='store_true')
     p.add_argument('--diagnostic-layer-sync',action='store_true')
     p.add_argument('--resident-eager',action='store_true')
@@ -398,6 +398,8 @@ def main():
     p.add_argument('--eager-layer-sync',action='store_true',help='diagnostic per-layer stream sync retained in all eager forwards')
     p.add_argument('--resident-idle-seconds',type=int,default=3600)
     args=p.parse_args();args.output.mkdir(parents=True,exist_ok=True)
+    if args.verify_transpose_int8 is None:
+        args.verify_transpose_int8 = args.mode == 'verify'
     if args.verify_transpose_int8 and args.mode!='verify':
         p.error('--verify-transpose-int8 is specific to VERIFY')
     if (args.resident_eager or args.eager_profile_startup) and not (args.mode=='verify' and args.verify_eager_only):
