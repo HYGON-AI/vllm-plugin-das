@@ -1353,8 +1353,9 @@ def test_notified_timeout_blocks_orphan_retry_but_not_new_consumers(
 
 
 @pytest.mark.parametrize("evict_history", [False, True])
+@pytest.mark.parametrize("admitted", [False, True])
 def test_step5_timed_out_consumer_does_not_reopen_or_reject_another_pull(
-    mooncake, sender, monkeypatch, evict_history,
+    mooncake, sender, monkeypatch, evict_history, admitted,
 ):
     worker, _, transfer = sender
     worker._step5_pd = True
@@ -1363,18 +1364,25 @@ def test_step5_timed_out_consumer_does_not_reopen_or_reject_another_pull(
 
     async def run():
         waiting = mooncake.MooncakeConnectorMetadata()
-        waiting.reqs_to_send["late-p"] = ("late", [])
-        await worker.record_send_reqs(waiting)
+        if admitted:
+            waiting.reqs_to_send["late-p"] = ("late", [])
+            await worker.record_send_reqs(waiting)
         old = {"cancelled": ("late", [[2]])}
         timeout = await transfer(0, old)
         assert timeout.err_reqs == timeout.retired_reqs == ["cancelled"]
         if evict_history:
             worker._retired_transfers.remember_consumer("other", "another")
-            assert not worker._retired_transfers.completed("late", "cancelled")
+            assert worker._retired_transfers.completed("late", "cancelled") is not admitted
+        if not admitted:
+            assert "late" not in worker.reqs_need_send
+            assert (await transfer(0, old)).retired_reqs == ["cancelled"]
         # Publication after the timeout must not write into released blocks,
         # even if a delayed consumer message accompanies a fresh request.
         waiting.reqs_to_send["late-p"] = ("late", [[3]])
         await worker.record_send_reqs(waiting)
+        assert not worker._retired_transfers._unclaimed
+        assert (await transfer(0, old)).retired_reqs == ["cancelled"]
+        worker._send_blocks.assert_not_called()
         await transfer(0, {"cancelled": ("late", [])})
         assert not worker.reqs_need_send["late"].sent_ranks
         response = await transfer(1, {**old, "live": ("x", [[1]])})
@@ -1385,6 +1393,28 @@ def test_step5_timed_out_consumer_does_not_reopen_or_reject_another_pull(
         # A different consumer can still pull the published snapshot.
         fresh = await transfer(0, {"fresh": ("late", [[2]])})
         assert fresh.ok_reqs == ["fresh"]
+
+    asyncio.run(run())
+
+
+def test_step5_unclaimed_retirement_capacity_and_abort(mooncake, sender, monkeypatch):
+    worker, _, transfer = sender
+    worker._step5_pd = True
+    history = worker._retired_transfers = mooncake._RetiredTransfers(capacity=1)
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.02)
+
+    async def run():
+        assert (await transfer(0, {"a": ("first", [[1]])})).retired_reqs == ["a"]
+        second = {"b": ("second", [[2]])}
+        failed = await transfer(0, second)
+        assert failed.err_reqs == ["b"] and not failed.retired_reqs
+        assert history.completed("first", "a")
+        abort = mooncake.MooncakeConnectorMetadata()
+        abort.reqs_not_processed.add("first")
+        await worker.record_send_reqs(abort)
+        assert "first" in history
+        assert (await transfer(0, second)).retired_reqs == ["b"]
+        worker._send_blocks.assert_not_called()
 
     asyncio.run(run())
 

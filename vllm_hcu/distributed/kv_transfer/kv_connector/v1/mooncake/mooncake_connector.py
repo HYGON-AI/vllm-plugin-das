@@ -990,9 +990,31 @@ class _RetiredTransfers:
     def __init__(self, capacity: int = 4096):
         self._ids: OrderedDict[TransferId, None] = OrderedDict()
         self._completed: OrderedDict[tuple[TransferId, ReqId], None] = OrderedDict()
+        # Before P admission there is no durable SendBlockMeta to own the
+        # no-write promise. Keep these identities out of the evictable LRU.
+        self._unclaimed: dict[TransferId, set[ReqId]] = {}
+        self._unclaimed_count = 0
         self._capacity = capacity
 
+    def fence_unclaimed(self, transfer_id: TransferId, req_id: ReqId) -> bool:
+        if req_id in self._unclaimed.get(transfer_id, ()):
+            return True
+        if self._unclaimed_count >= self._capacity:
+            # Report a normal failure instead of certifying a safe release
+            # when we cannot retain the fence until publication or abort.
+            return False
+        self._unclaimed.setdefault(transfer_id, set()).add(req_id)
+        self._unclaimed_count += 1
+        return True
+
+    def claim(self, transfer_id: TransferId) -> set[ReqId]:
+        consumers = self._unclaimed.pop(transfer_id, set())
+        self._unclaimed_count -= len(consumers)
+        return consumers
+
     def add(self, transfer_id: TransferId, consumers=()) -> None:
+        for req_id in self.claim(transfer_id):
+            self.remember_consumer(transfer_id, req_id)
         self._ids[transfer_id] = None
         self._ids.move_to_end(transfer_id)
         if len(self._ids) > self._capacity:
@@ -1009,7 +1031,8 @@ class _RetiredTransfers:
             self._completed.popitem(last=False)
 
     def completed(self, transfer_id: TransferId, req_id: ReqId) -> bool:
-        return (transfer_id, req_id) in self._completed
+        return ((transfer_id, req_id) in self._completed
+                or req_id in self._unclaimed.get(transfer_id, ()))
 
     def discard(self, transfer_id: TransferId) -> None:
         # Only clear the current transfer marker, not retired D identities.
@@ -2797,6 +2820,10 @@ class MooncakeConnectorWorker:
                                 and rank not in entry.sending_ranks
                                 and rank not in entry.sent_ranks
                             ):
+                                if not entry.p_req_id and not self._retired_transfers.fence_unclaimed(
+                                    entry.transfer_id, rid
+                                ):
+                                    continue
                                 entry.timed_out_consumers.add(rid)
                                 self._retired_transfers.remember_consumer(entry.transfer_id, rid)
                                 retired.append(rid)
@@ -4051,6 +4078,10 @@ class MooncakeConnectorWorker:
             elif not send_meta.p_req_id:
                 # Adopt an early D query before any readiness wait.
                 send_meta.p_req_id = p_req_id
+            if getattr(self, "_step5_pd", False):
+                fenced = self._retired_transfers.claim(transfer_id)
+                send_meta.timed_out_consumers.update(fenced)
+                send_meta.consumers.update(fenced)
             if block_ids:
                 pending.append((transfer_id, send_meta, p_req_id, block_ids))
         for transfer_id in metadata.reqs_not_processed:
