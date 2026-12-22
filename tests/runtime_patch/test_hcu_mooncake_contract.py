@@ -3003,6 +3003,198 @@ def test_distinct_attempts_are_safe_after_retirement_history_eviction(mooncake, 
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("expiry", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_cancelled_pull_does_not_poison_same_decode_worker(
+    mooncake, receiver, bootstrap_transport, mixed, expiry,
+):
+    from vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake.step5_aux import (
+        Step5AuxManager, _ImportLease,
+    )
+
+    io = bootstrap_transport
+    worker = _producer_worker(mooncake)
+    worker._step5_pd = receiver._step5_pd = True
+    io.producers = {"tcp://bootstrap-0": worker}
+    receiver.tp_size = 1
+    receiver.transfer_topo = _worker(mooncake, blocks_first=True, tp_size=1).transfer_topo
+    receiver.kv_caches_base_addr = [2000]
+    receiver.block_len_per_layer = receiver.kv_block_len_per_layer = [16]
+    receiver.registered_layer_names = worker.registered_layer_names
+    receiver.registered_layer_indices = receiver.registered_group_indices = [0]
+    receiver.num_blocks_per_layer = [4]
+    receiver._step5_aux = aux = object.__new__(Step5AuxManager)
+    aux._imports = {"req-0": _ImportLease()}
+    reservation = Mock()
+    owner = aux._imports["req-0"].owner
+    aux._imports["req-0"].rows.append((SimpleNamespace(pending=reservation), 7))
+    aux._released_imports = set()
+    producer = _pd_scheduler(mooncake, "kv_producer", 4)
+    decoder = _pd_scheduler(mooncake, "kv_consumer", 4)
+    stage = object.__new__(mooncake.MooncakeConnector)
+    stage.connector_worker = receiver
+
+    def request(i, send):
+        req = _pd_request(i, producer=send)
+        req.kv_transfer_params["transfer_attempt_id"] = f"try-{i}"
+        return req
+
+    def batch(*done):
+        return SimpleNamespace(finished_req_ids=set(done), num_scheduled_tokens={})
+
+    def allocate(req, i):
+        decoder.on_new_request(req)
+        assert decoder.get_num_new_matched_tokens(req, 0) == (5, True)
+        _allocate_pd(decoder, req, i, 5)
+
+    def publish(req, block):
+        req.status = mooncake.RequestStatus.FINISHED_LENGTH_CAPPED
+        assert producer.request_finished_all_groups(req, ([block],)) == (True, None)
+
+    async def run():
+        worker.sender_loop = asyncio.get_running_loop()
+        a, b = request(0, True), request(1, True)
+        da, db = request(0, False), request(1, False)
+        _allocate_pd(producer, a, 0, 0)
+        if expiry:
+            publish(a, 1)
+        meta = producer.build_connector_meta(batch())
+        tid, _ = meta.reqs_to_send[a.request_id]
+        await worker.record_send_reqs(meta)
+        allocate(da, 0)
+        if mixed:
+            allocate(db, 1)
+        io.started, io.gate = asyncio.Event(), asyncio.Event()
+        pulls = decoder.build_connector_meta(batch())
+        stage.bind_connector_metadata(pulls)
+        await receiver._start_load_kv(pulls.reqs_to_recv)
+        await asyncio.wait_for(io.started.wait(), 2)
+        da.status = mooncake.RequestStatus.FINISHED_ABORTED
+        decoder.request_finished_all_groups(da, ([1],))
+        stage.bind_connector_metadata(decoder.build_connector_meta(batch(da.request_id)))
+        assert aux._imports[da.request_id].finished
+        reservation.release_reservation.assert_not_called()
+        assert not aux.take_released_imports()
+        if expiry:
+            worker.reqs_need_send[tid].expire_time = 0
+            assert await worker.fetch_finished_sending_reqs() == {a.request_id}
+        else:
+            a.status = mooncake.RequestStatus.FINISHED_ABORTED
+            producer.request_finished_all_groups(a, ())
+            await worker.record_send_reqs(producer.build_connector_meta(batch()))
+        _allocate_pd(producer, b, 2, 0)
+        publish(b, 3)
+        await worker.record_send_reqs(producer.build_connector_meta(batch()))
+        io.gate.set()
+        await _drain_bootstrap(receiver)
+        if not mixed:
+            allocate(db, 1)
+            later = decoder.build_connector_meta(batch())
+            stage.bind_connector_metadata(later)
+            await _load_first_batch(receiver, later)
+        worker._send_blocks.assert_called_once()
+        assert worker._send_blocks.call_args.args[1:] == ([1048], [2032], [16])
+        assert await worker.fetch_finished_sending_reqs() == {b.request_id}
+        # Core uses A's terminal notification to free delayed blocks, and
+        # only B is still waiting for remote KV and can proceed to decode.
+        assert receiver.finished_recving_reqs == {db.request_id}
+        reservation.release_reservation.assert_not_called()
+        done = await receiver.fetch_finished_recving_reqs()
+        receiver.get_finished = lambda: (None, done)
+        assert stage.get_finished(set()) == (None, {da.request_id, db.request_id})
+        reservation.release_reservation.assert_called_once_with(7, owner)
+        assert not stage._step5_active_pulls
+        assert aux.take_released_imports() == {da.request_id}
+        assert not await receiver.fetch_finished_recving_reqs()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("retired_first", [False, True])
+def test_cancelled_pull_waits_for_every_sender(mooncake, receiver, monkeypatch, retired_first):
+    receiver._step5_pd = True
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", pull_tasks_count=2)
+    pull.cancelled = True
+    status = mooncake.MooncakeXferResponseStatus
+    reply = mooncake.MooncakeXferResponse
+    retired = reply(status.FINISH, err_reqs=["d"], retired_reqs=["d"])
+    written = reply(status.FINISH, ok_reqs=["d"])
+    first, last = (retired, written) if retired_first else (written, retired)
+    entered, gate = asyncio.Event(), asyncio.Event()
+
+    def socket(ctx, addr, *args, **kwargs):
+        async def receive():
+            if addr == "last":
+                entered.set()
+                await gate.wait()
+            return msgspec.msgpack.encode(first if addr == "first" else last)
+
+        sock = AsyncMock()
+        sock.setsockopt = Mock()
+        sock.recv = receive
+        return nullcontext(sock)
+
+    monkeypatch.setattr(mooncake, "make_zmq_socket", socket)
+
+    async def run():
+        pending = asyncio.create_task(receiver.receive_kv_from_single_worker("last", {"d": pull}))
+        await asyncio.wait_for(entered.wait(), 2)
+        await receiver.receive_kv_from_single_worker("first", {"d": pull})
+        assert pull.pull_tasks_count == 1
+        assert not await receiver.fetch_finished_recving_reqs()
+        gate.set()
+        await pending
+        assert pull.pull_tasks_count == 0
+        assert not receiver.finished_recving_reqs
+        assert await receiver.fetch_finished_recving_reqs() == {"d"}
+        assert not await receiver.fetch_finished_recving_reqs()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("bad", ["duplicate", "unknown", "overlap", "missing", "replay", "transport"])
+def test_retirement_requires_a_distinct_confirmed_reply(mooncake, receiver, monkeypatch, bad):
+    receiver._step5_pd = True
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", pull_tasks_count=2)
+    pull.cancelled = True
+    status = mooncake.MooncakeXferResponseStatus
+    reply = mooncake.MooncakeXferResponse
+    replies = []
+    if bad == "replay":
+        replies.append(reply(status.CONTINUE, err_reqs=["d"], retired_reqs=["d"]))
+    retired = {"duplicate": ["d", "d"], "unknown": ["unknown"]}.get(bad, ["d"])
+    replies.append(reply(
+        status.ERROR if bad == "transport" else status.FINISH,
+        ok_reqs=["d"] if bad == "overlap" else None,
+        err_reqs=None if bad == "missing" else retired,
+        retired_reqs=retired,
+    ))
+    sock = AsyncMock()
+    sock.setsockopt = Mock()
+    sock.recv.side_effect = [msgspec.msgpack.encode(r) for r in replies]
+    monkeypatch.setattr(mooncake, "make_zmq_socket", lambda *a, **kw: nullcontext(sock))
+    asyncio.run(receiver.receive_kv_from_single_worker("addr", {"d": pull}))
+    assert pull.pull_tasks_count == (1 if bad == "replay" else 2)
+    with pytest.raises(RuntimeError, match="Mooncake KV receive failed"):
+        asyncio.run(receiver.fetch_finished_recving_reqs())
+    assert not receiver.finished_recving_reqs
+
+
+def test_late_cancel_releases_retired_pull_without_hiding_missing_live_kv(mooncake, receiver):
+    receiver._step5_pd = True
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", pull_tasks_count=1)
+    response = mooncake.MooncakeXferResponse(
+        mooncake.MooncakeXferResponseStatus.FINISH, err_reqs=["d"], retired_reqs=["d"],
+    )
+    receiver.process_pulling_result(response, {"d": pull})
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="already retired"):
+            asyncio.run(receiver.fetch_finished_recving_reqs())
+    pull.cancelled = True
+    assert asyncio.run(receiver.fetch_finished_recving_reqs()) == {"d"}
+    assert not asyncio.run(receiver.fetch_finished_recving_reqs())
+
+
 @pytest.mark.parametrize("cleanup", [False, True])
 @pytest.mark.parametrize("reuse_business_id", [False, True])
 def test_late_first_decode_message_cannot_take_replacement_kv(
@@ -4180,195 +4372,3 @@ def test_mamba_guard_premise_tp_ratio_detects_heterogeneous_tp(mooncake):
     worker, _ = _mamba_worker(mooncake, name, spec, tp_size=2)
     assert worker.transfer_topo.tp_ratio(1) != 1
     assert worker.transfer_topo.tp_ratio(2) == 1
-
-
-@pytest.mark.parametrize("expiry", [False, True])
-@pytest.mark.parametrize("mixed", [False, True])
-def test_cancelled_pull_does_not_poison_same_decode_worker(
-    mooncake, receiver, bootstrap_transport, mixed, expiry,
-):
-    from vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake.step5_aux import (
-        Step5AuxManager, _ImportLease,
-    )
-
-    io = bootstrap_transport
-    worker = _producer_worker(mooncake)
-    worker._step5_pd = receiver._step5_pd = True
-    io.producers = {"tcp://bootstrap-0": worker}
-    receiver.tp_size = 1
-    receiver.transfer_topo = _worker(mooncake, blocks_first=True, tp_size=1).transfer_topo
-    receiver.kv_caches_base_addr = [2000]
-    receiver.block_len_per_layer = receiver.kv_block_len_per_layer = [16]
-    receiver.registered_layer_names = worker.registered_layer_names
-    receiver.registered_layer_indices = receiver.registered_group_indices = [0]
-    receiver.num_blocks_per_layer = [4]
-    receiver._step5_aux = aux = object.__new__(Step5AuxManager)
-    aux._imports = {"req-0": _ImportLease()}
-    reservation = Mock()
-    owner = aux._imports["req-0"].owner
-    aux._imports["req-0"].rows.append((SimpleNamespace(pending=reservation), 7))
-    aux._released_imports = set()
-    producer = _pd_scheduler(mooncake, "kv_producer", 4)
-    decoder = _pd_scheduler(mooncake, "kv_consumer", 4)
-    stage = object.__new__(mooncake.MooncakeConnector)
-    stage.connector_worker = receiver
-
-    def request(i, send):
-        req = _pd_request(i, producer=send)
-        req.kv_transfer_params["transfer_attempt_id"] = f"try-{i}"
-        return req
-
-    def batch(*done):
-        return SimpleNamespace(finished_req_ids=set(done), num_scheduled_tokens={})
-
-    def allocate(req, i):
-        decoder.on_new_request(req)
-        assert decoder.get_num_new_matched_tokens(req, 0) == (5, True)
-        _allocate_pd(decoder, req, i, 5)
-
-    def publish(req, block):
-        req.status = mooncake.RequestStatus.FINISHED_LENGTH_CAPPED
-        assert producer.request_finished_all_groups(req, ([block],)) == (True, None)
-
-    async def run():
-        worker.sender_loop = asyncio.get_running_loop()
-        a, b = request(0, True), request(1, True)
-        da, db = request(0, False), request(1, False)
-        _allocate_pd(producer, a, 0, 0)
-        if expiry:
-            publish(a, 1)
-        meta = producer.build_connector_meta(batch())
-        tid, _ = meta.reqs_to_send[a.request_id]
-        await worker.record_send_reqs(meta)
-        allocate(da, 0)
-        if mixed:
-            allocate(db, 1)
-        io.started, io.gate = asyncio.Event(), asyncio.Event()
-        pulls = decoder.build_connector_meta(batch())
-        stage.bind_connector_metadata(pulls)
-        await receiver._start_load_kv(pulls.reqs_to_recv)
-        await asyncio.wait_for(io.started.wait(), 2)
-        da.status = mooncake.RequestStatus.FINISHED_ABORTED
-        decoder.request_finished_all_groups(da, ([1],))
-        stage.bind_connector_metadata(decoder.build_connector_meta(batch(da.request_id)))
-        assert aux._imports[da.request_id].finished
-        reservation.release_reservation.assert_not_called()
-        assert not aux.take_released_imports()
-        if expiry:
-            worker.reqs_need_send[tid].expire_time = 0
-            assert await worker.fetch_finished_sending_reqs() == {a.request_id}
-        else:
-            a.status = mooncake.RequestStatus.FINISHED_ABORTED
-            producer.request_finished_all_groups(a, ())
-            await worker.record_send_reqs(producer.build_connector_meta(batch()))
-        _allocate_pd(producer, b, 2, 0)
-        publish(b, 3)
-        await worker.record_send_reqs(producer.build_connector_meta(batch()))
-        io.gate.set()
-        await _drain_bootstrap(receiver)
-        if not mixed:
-            allocate(db, 1)
-            later = decoder.build_connector_meta(batch())
-            stage.bind_connector_metadata(later)
-            await _load_first_batch(receiver, later)
-        worker._send_blocks.assert_called_once()
-        assert worker._send_blocks.call_args.args[1:] == ([1048], [2032], [16])
-        assert await worker.fetch_finished_sending_reqs() == {b.request_id}
-        # Core uses A's terminal notification to free delayed blocks, and
-        # only B is still waiting for remote KV and can proceed to decode.
-        assert receiver.finished_recving_reqs == {db.request_id}
-        reservation.release_reservation.assert_not_called()
-        done = await receiver.fetch_finished_recving_reqs()
-        receiver.get_finished = lambda: (None, done)
-        assert stage.get_finished(set()) == (None, {da.request_id, db.request_id})
-        reservation.release_reservation.assert_called_once_with(7, owner)
-        assert not stage._step5_active_pulls
-        assert aux.take_released_imports() == {da.request_id}
-        assert not await receiver.fetch_finished_recving_reqs()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("retired_first", [False, True])
-def test_cancelled_pull_waits_for_every_sender(mooncake, receiver, monkeypatch, retired_first):
-    receiver._step5_pd = True
-    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", pull_tasks_count=2)
-    pull.cancelled = True
-    status = mooncake.MooncakeXferResponseStatus
-    reply = mooncake.MooncakeXferResponse
-    retired = reply(status.FINISH, err_reqs=["d"], retired_reqs=["d"])
-    written = reply(status.FINISH, ok_reqs=["d"])
-    first, last = (retired, written) if retired_first else (written, retired)
-    entered, gate = asyncio.Event(), asyncio.Event()
-
-    def socket(ctx, addr, *args, **kwargs):
-        async def receive():
-            if addr == "last":
-                entered.set()
-                await gate.wait()
-            return msgspec.msgpack.encode(first if addr == "first" else last)
-
-        sock = AsyncMock()
-        sock.setsockopt = Mock()
-        sock.recv = receive
-        return nullcontext(sock)
-
-    monkeypatch.setattr(mooncake, "make_zmq_socket", socket)
-
-    async def run():
-        pending = asyncio.create_task(receiver.receive_kv_from_single_worker("last", {"d": pull}))
-        await asyncio.wait_for(entered.wait(), 2)
-        await receiver.receive_kv_from_single_worker("first", {"d": pull})
-        assert pull.pull_tasks_count == 1
-        assert not await receiver.fetch_finished_recving_reqs()
-        gate.set()
-        await pending
-        assert pull.pull_tasks_count == 0
-        assert not receiver.finished_recving_reqs
-        assert await receiver.fetch_finished_recving_reqs() == {"d"}
-        assert not await receiver.fetch_finished_recving_reqs()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("bad", ["duplicate", "unknown", "overlap", "missing", "replay", "transport"])
-def test_retirement_requires_a_distinct_confirmed_reply(mooncake, receiver, monkeypatch, bad):
-    receiver._step5_pd = True
-    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", pull_tasks_count=2)
-    pull.cancelled = True
-    status = mooncake.MooncakeXferResponseStatus
-    reply = mooncake.MooncakeXferResponse
-    replies = []
-    if bad == "replay":
-        replies.append(reply(status.CONTINUE, err_reqs=["d"], retired_reqs=["d"]))
-    retired = {"duplicate": ["d", "d"], "unknown": ["unknown"]}.get(bad, ["d"])
-    replies.append(reply(
-        status.ERROR if bad == "transport" else status.FINISH,
-        ok_reqs=["d"] if bad == "overlap" else None,
-        err_reqs=None if bad == "missing" else retired,
-        retired_reqs=retired,
-    ))
-    sock = AsyncMock()
-    sock.setsockopt = Mock()
-    sock.recv.side_effect = [msgspec.msgpack.encode(r) for r in replies]
-    monkeypatch.setattr(mooncake, "make_zmq_socket", lambda *a, **kw: nullcontext(sock))
-    asyncio.run(receiver.receive_kv_from_single_worker("addr", {"d": pull}))
-    assert pull.pull_tasks_count == (1 if bad == "replay" else 2)
-    with pytest.raises(RuntimeError, match="Mooncake KV receive failed"):
-        asyncio.run(receiver.fetch_finished_recving_reqs())
-    assert not receiver.finished_recving_reqs
-
-
-def test_late_cancel_releases_retired_pull_without_hiding_missing_live_kv(mooncake, receiver):
-    receiver._step5_pd = True
-    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", pull_tasks_count=1)
-    response = mooncake.MooncakeXferResponse(
-        mooncake.MooncakeXferResponseStatus.FINISH, err_reqs=["d"], retired_reqs=["d"],
-    )
-    receiver.process_pulling_result(response, {"d": pull})
-    for _ in range(2):
-        with pytest.raises(RuntimeError, match="already retired"):
-            asyncio.run(receiver.fetch_finished_recving_reqs())
-    pull.cancelled = True
-    assert asyncio.run(receiver.fetch_finished_recving_reqs()) == {"d"}
-    assert not asyncio.run(receiver.fetch_finished_recving_reqs())
