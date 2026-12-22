@@ -29,6 +29,7 @@ _SHARED_OVERLAP_SWITCH = "HCU_DSV41_LL_SHARED_OVERLAP"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
 _SPLIT_PD_SWITCH = "VLLM_HCU_FLASH_ATTN_SPLIT_PD"
+_VISION_POS_EMBED_REUSE_SWITCH = "VLLM_HCU_VISION_POS_EMBED_REUSE"
 _PREFILL_EP_IDLE_SWITCH = "VLLM_HCU_PREFILL_EP_IDLE"
 _PREFILL_DELAYER_SWITCH = "VLLM_HCU_PREFILL_DELAYER"
 _PREFILL_DELAYER_MAX_WAIT_MS = "VLLM_HCU_PREFILL_DELAYER_MAX_WAIT_MS"
@@ -219,6 +220,13 @@ def dsv41_profile_worker_enabled() -> bool:
     tokens, so PCP8 reserves K/V memory for tokens one rank never sees.
     """
     return _flag(_DSV41_PROFILE_WORKER_SWITCH, default=True)
+
+
+def vision_pos_embed_reuse_enabled() -> bool:
+    """Opt in to reusing Qwen3-VL position embeddings within one call."""
+    return optional_custom_ops_allowed() and _flag(
+        _VISION_POS_EMBED_REUSE_SWITCH, default=False
+    )
 
 
 def prefill_gather_enabled() -> bool:

@@ -357,6 +357,16 @@ def _prepare_decode_attention_oot(qwen, importer):
         def enable_fused_gdn_spec_decode(self, enabled):
             self._hcu_core_fused_spec_decode = enabled
 
+        def _forward_core(self, mixed_qkv, b, a, core_attn_out):
+            # Keep Core's normal frontend and output projection for every batch.
+            # A fallback must see the original QKV view, including its row stride.
+            replay = getattr(self, "_hcu_gdn_replay", None)
+            if replay is not None and replay.decode(
+                self, mixed_qkv, b, a, core_attn_out, qwen.causal_conv1d_update
+            ):
+                return
+            return super()._forward_core(mixed_qkv, b, a, core_attn_out)
+
         def _can_use_fused_gdn_mtp_decode(self, attn_metadata):
             return (gdn_core_fused_mtp_allowed()
                     and super()._can_use_fused_gdn_mtp_decode(attn_metadata))
