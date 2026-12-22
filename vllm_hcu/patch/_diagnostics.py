@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Keep import identifiers intact and normalize only HCU diagnostics."""
 
+import builtins
 import importlib
 import re
 from types import ModuleType
@@ -15,32 +16,58 @@ def display_path(value: object) -> str:
     return _BACKEND.sub("<backend>", str(value))
 
 
+def _clean_error(exc: Exception) -> Exception:
+    """Rebuild a detached exception without the original traceback or notes."""
+    if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
+        children = [_clean_error(child) for child in exc.exceptions]
+        return type(exc)(display_path(exc.message), children)
+    if isinstance(exc, ImportError):
+        kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
+        return kind(display_path(exc), name=exc.name, path=exc.path)
+    if isinstance(exc, OSError):
+        if exc.errno is None:
+            return type(exc)(display_path(exc))
+        # str(exc) already includes errno and filename. Format each field once.
+        args = [exc.errno, display_path(exc.strerror)]
+        if exc.filename is not None:
+            args.append(display_path(exc.filename))
+        if exc.filename2 is not None:
+            args.extend((None, display_path(exc.filename2)))
+        return type(exc)(*args)
+    if isinstance(exc, (ValueError, TypeError, LookupError, RuntimeError, AssertionError)):
+        try:
+            return type(exc)(*(display_path(a) if isinstance(a, str) else a for a in exc.args))
+        except (TypeError, ValueError):
+            pass
+    return RuntimeError(display_path(exc))
+
+
 def safe_cause(exc: BaseException) -> BaseException:
-    """Replace unsafe diagnostics only. Leave unrelated exceptions untouched."""
+    """Check visible causes, nested groups, notes and frame names before logging."""
     if not isinstance(exc, Exception):
         return exc
-    current: BaseException | None = exc
+    pending = [exc]
     seen: set[int] = set()
-    while current is not None and id(current) not in seen:
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
         seen.add(id(current))
         frame = current.__traceback__
-        while frame is not None and not _BACKEND.search(frame.tb_frame.f_code.co_filename):
+        while frame is not None:
+            if _BACKEND.search(frame.tb_frame.f_code.co_filename):
+                return _clean_error(exc)
             frame = frame.tb_next
-        if frame is not None or _BACKEND.search(str(current)) or any(
+        if _BACKEND.search(str(current)) or any(
             _BACKEND.search(str(note)) for note in getattr(current, "__notes__", ())
         ):
-            message = display_path(exc)
-            if isinstance(exc, ImportError):
-                kind = (
-                    ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
-                )
-                return kind(message, name=exc.name, path=exc.path)
-            if isinstance(exc, OSError):
-                return OSError(message) if exc.errno is None else OSError(exc.errno, message)
-            return RuntimeError(message)
-        current = current.__cause__ or (
-            None if current.__suppress_context__ else current.__context__
-        )
+            return _clean_error(exc)
+        if isinstance(current, getattr(builtins, "ExceptionGroup", ())):
+            pending.extend(current.exceptions)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        elif not current.__suppress_context__ and current.__context__ is not None:
+            pending.append(current.__context__)
     return exc
 
 

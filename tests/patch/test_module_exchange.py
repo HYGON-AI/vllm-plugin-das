@@ -101,7 +101,7 @@ def test_exchange_inventory_arms_dependencies_before_canonical_consumers():
 
 def test_fused_ple_exchange_requires_custom_ops_master(monkeypatch):
     canonical = "vllm.models.qwen4_exp.amd.ple_layer"
-    replacement = "vllm_hcu.models.qwen4_exp.amd.ple_layer"
+    replacement = "vllm_hcu.models.qwen4_exp.ple_layer"
     monkeypatch.delitem(sys.modules, canonical, raising=False)
     monkeypatch.delitem(sys.modules, replacement, raising=False)
     coordinator = ExactImportCoordinator(registry=PatchRegistry())
