@@ -134,6 +134,8 @@ def test_real_constructor_prepares_only_the_target_model(monkeypatch, placement)
 
 @pytest.mark.parametrize('ep_size,experts_count,hidden_dim,intermediate_size,asm_only', (
     (2, 256, 2048, 512, True),
+    (4, 256, 3072, 1024, True),
+    (4, 128, 4096, 1536, False),
     (8, 256, 3072, 1536, True),
     (8, 256, 4096, 2048, False),
     (8, 192, 4096, 1536, False),

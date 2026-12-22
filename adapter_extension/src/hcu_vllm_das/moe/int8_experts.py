@@ -60,6 +60,15 @@ def is_glm53_flash_clamped_profile(config):
     )
 
 
+_QWEN3_235B_EP4 = (4, 128, 128, 32, 4096, 1536, 8)
+
+
+def _ep_geometry(m):
+    return (m.moe_parallel_config.ep_size, m.num_experts, m.num_logical_experts,
+            m.num_local_experts, m.hidden_dim, m.intermediate_size_per_partition,
+            m.experts_per_token)
+
+
 def config_rejection(config):
     m = config
     if m.in_dtype not in (torch.bfloat16, torch.float16):
@@ -73,9 +82,7 @@ def config_rejection(config):
     if not _parallel_supported(p):
         return 'INT8 ASM topology is not validated (TP-only EP2/EP4/EP8 with allgather_reducescatter or ordinary TP)'
     if p.use_ep:
-        geometry = (p.ep_size, m.num_experts, m.num_logical_experts,
-                    m.num_local_experts, m.hidden_dim,
-                    m.intermediate_size_per_partition, m.experts_per_token)
+        geometry = _ep_geometry(m)
         profiles = {
             (2, 256, 256, 128, 2048, 512, 8),
             (8, 256, 256, 32, 4096, 2048, 8),
@@ -84,7 +91,7 @@ def config_rejection(config):
         }
         bw1000_qwen = geometry in {
             (4, 256, 256, 64, 3072, 1024, 8),
-            (4, 128, 128, 32, 4096, 1536, 8),
+            _QWEN3_235B_EP4,
             (8, 512, 512, 64, 4096, 1024, 10),
             (8, 160, 160, 20, 6144, 2560, 8),  # Qwen3-Coder-480B W8A8
         }
@@ -246,6 +253,8 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
             asm_only=self.required_vendor_solution is None and not (
                 (ep and self.moe_config.moe_parallel_config.ep_size == 8
                  and self.moe_config.hidden_dim != 3072)
+                # Local EP4 weights have a raw AITER Triton plan but no ASM plan.
+                or (ep and _ep_geometry(self.moe_config) == _QWEN3_235B_EP4)
                 or (not ep and self.moe_config.swiglu_limit == 10)
             ),
             required_vendor_solution=self.required_vendor_solution,
