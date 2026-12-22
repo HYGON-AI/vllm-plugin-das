@@ -184,6 +184,13 @@ def test_qwen3_fa_batch_invariance(
     monkeypatch.setenv("FA_BATCH_INVARIANCE_ENABLE", "1")
     monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
     monkeypatch.setenv("VLLM_USE_NN", "0")
+
+    # Check the installed plugin and the flag read by FA at import time.
+    from vllm_hcu.v1.attention.backends.fa_utils import _public_fa_bi_enabled
+
+    if not _public_fa_bi_enabled():
+        pytest.fail("The installed plugin has not enabled the gfx936 public FA BI path")
+
     args = [
         "--host",
         "127.0.0.1",

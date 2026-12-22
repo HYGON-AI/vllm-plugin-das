@@ -11,7 +11,6 @@ from flash_attn import flash_attn_varlen_func
 
 BF = torch.bfloat16
 E5 = torch.float8_e5m2
-torch.set_num_threads(1)
 
 
 def make_inputs(n, dtype):
@@ -110,8 +109,18 @@ if __name__ == "__main__":
         help="Fail on any bit difference with BI enabled",
     )
     a = ap.parse_args()
-    if a.check and os.environ.get("FA_BATCH_INVARIANCE_ENABLE") != "1":
-        ap.error("Set FA_BATCH_INVARIANCE_ENABLE=1 before starting Python")
+    if a.check:
+        if os.environ.get("FA_BATCH_INVARIANCE_ENABLE") != "1":
+            ap.error("Set FA_BATCH_INVARIANCE_ENABLE=1 before starting Python")
+        # An older wheel can ignore the environment and still return stable bits.
+        try:
+            from flash_attn import flash_attn_interface
+        except ImportError:
+            ap.error("The installed FlashAttention wheel lacks flash_attn_interface")
+        enabled = getattr(flash_attn_interface, "FA_BATCH_INVARIANCE_ENABLE", None)
+        if enabled not in (True, "1"):
+            ap.error("FlashAttention batch invariance is not active in the installed wheel")
+    torch.set_num_threads(1)
     failures = []
     print(version("flash-attn"), torch.__version__, torch.cuda.get_device_properties(0))
     lengths = (

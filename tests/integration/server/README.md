@@ -98,8 +98,11 @@ with the image's installed packages. It uses two gfx936 cards for TP2 and
 a local Qwen3-32B BF16 checkpoint. Set the repository variable
 `HCU_CI_MODEL_ROOT` if the checkpoint is outside the default model roots.
 
-Set the switches before Python imports FlashAttention. To reproduce inside
-the image from the repository root, use the following commands.
+The operator check requires the installed FlashAttention wheel to report BI
+as enabled after import. The server test also checks the plugin's BI switch
+before startup. Set both switches before Python imports FlashAttention.
+
+To reproduce inside the image, run these commands from the repository root.
 
 ```bash
 export FA_BATCH_INVARIANCE_ENABLE=1 VLLM_BATCH_INVARIANT=1

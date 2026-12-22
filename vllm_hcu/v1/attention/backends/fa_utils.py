@@ -46,7 +46,7 @@ def _public_fa_bi_enabled() -> bool:
     from vllm_hcu.platforms.hcu import _get_gcn_arch_name
 
     return (
-        getattr(flash_attn_interface, "FA_BATCH_INVARIANCE_ENABLE", False)
+        getattr(flash_attn_interface, "FA_BATCH_INVARIANCE_ENABLE", False) in (True, "1")
         and _get_gcn_arch_name() == "gfx936"
     )
 

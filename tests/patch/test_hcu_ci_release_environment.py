@@ -407,6 +407,54 @@ def test_image_validation_runs_portable_and_hcu_contracts() -> None:
     ) in command
 
 
+@pytest.mark.parametrize("flag", [None, False, 0, "0", True, 1, "1"])
+def test_qwen3_fa_check_requires_active_wheel(monkeypatch, capsys, flag):
+    import runpy
+    from types import SimpleNamespace
+
+    interface = SimpleNamespace()
+    if flag is not None:
+        interface.FA_BATCH_INVARIANCE_ENABLE = flag
+    wheel = SimpleNamespace(flash_attn_interface=interface, flash_attn_varlen_func=None)
+    monkeypatch.setitem(sys.modules, "flash_attn", wheel)
+    monkeypatch.setenv("FA_BATCH_INVARIANCE_ENABLE", "1")
+    script = REPOSITORY / "tests/integration/server/repro_public.py"
+    monkeypatch.setattr(sys, "argv", [str(script), "--sweep", "--check"])
+
+    class SweepStarted(Exception):
+        pass
+
+    def start(threads):
+        raise SweepStarted
+
+    fake_torch = SimpleNamespace(bfloat16=None, float8_e5m2=None, set_num_threads=start)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    if flag in (True, "1"):
+        with pytest.raises(SweepStarted):
+            runpy.run_path(str(script), run_name="__main__")
+    else:
+        with pytest.raises(SystemExit) as error:
+            runpy.run_path(str(script), run_name="__main__")
+        assert error.value.code == 2
+        assert "batch invariance is not active" in capsys.readouterr().err
+
+
+def test_qwen3_fa_server_rejects_inactive_plugin(monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.integration.server import test_qwen3_fa_bi as server
+
+    monkeypatch.setattr(server, "require_gfx_arch", lambda *args: None)
+    monkeypatch.setattr(server, "require_model_runtime", lambda *args, **kwargs: "/model")
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_hcu.v1.attention.backends.fa_utils",
+        SimpleNamespace(_public_fa_bi_enabled=lambda: False),
+    )
+    with pytest.raises(pytest.fail.Exception, match="has not enabled"):
+        server.test_qwen3_fa_batch_invariance("auto", None, monkeypatch)
+
+
 def test_image_validation_runs_qwen3_fa_on_published_digest() -> None:
     job = _workflow("validate-docker-image.yml")["jobs"]["validate"]
     step = _named_step(job, "Run Qwen3-32B FlashAttention batch invariance on gfx936")
