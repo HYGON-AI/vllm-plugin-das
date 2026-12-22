@@ -233,35 +233,50 @@ def test_decode_reads_shuffled_pools(config, monkeypatch, page, permuted):
 
     rng = torch.Generator().manual_seed(715)
     count, heads, dim = 1024, 32, 128
-    pages = count // page
-    order = torch.randperm(pages, generator=rng) if permuted else torch.arange(pages)
-    table = order.int().unsqueeze(0)
+    lens = torch.tensor([513, 777, count], dtype=torch.int32)
+    batch, pages = len(lens), count // page
+    order = torch.stack([
+        torch.randperm(pages, generator=rng) if permuted else torch.arange(pages)
+        for _ in range(batch)
+    ])
+    # Exercise real row and page strides, not just tightly packed storage.
+    table = torch.full((batch, pages + 1), -1, dtype=torch.int32)[:, :pages]
+    table.copy_(order)
     values = torch.randn(pages, page, dim, generator=rng).to(ops.FP8_DTYPE)
     scales = torch.rand(pages, page, generator=rng) if permuted else torch.ones(pages, page)
-    cache = torch.empty(pages, page * (dim + 4), dtype=torch.uint8)
+    width = page * (dim + 4)
+    cache = torch.zeros(pages, width + 128, dtype=torch.uint8)[:, :width]
     # The writer packs each 16-row group as [column tile, row, column].
     packed = values.view(torch.uint8).view(pages, page // 16, 16, dim // 16, 16)
     cache[:, :page * dim] = packed.transpose(2, 3).reshape(pages, -1)
     cache[:, page * dim:] = scales.view(torch.uint8)
-    q = torch.randn(1, heads, dim, generator=rng).to(ops.FP8_DTYPE)
-    weights = torch.rand(1, heads, generator=rng)
-
-    def score(keys, scale):
-        logits = (keys.float()[order].reshape(-1, dim) @ q[0].float().T).relu()
-        return ((logits * weights).sum(1) * scale[order].flatten()).unsqueeze(0)
-
-    expected = score(values, scales)
+    q = torch.randn(batch, heads + 1, dim, generator=rng).to(ops.FP8_DTYPE)[:, :heads]
+    weights = torch.rand(batch, heads + 2, generator=rng)[:, :heads]
+    sentinel = -12345.0
+    expected = torch.full((batch, count), sentinel)
+    for row, length in enumerate(lens.tolist()):
+        keys = values.float()[order[row]].reshape(-1, dim)[:length]
+        logits = (keys @ q[row].float().T).relu()
+        expected[row, :length] = (logits * weights[row]).sum(1) * scales[order[row]].flatten()[:length]
     launches = []
 
     class Kernel:
-        # Emulate only Core's Triton launch; exercise the real dispatch and
-        # Torch fallback so a regression to the row-major reader fails here.
+        # Emulate the launch with its own arguments, independent of the reference.
         def __getitem__(self, grid):
-            def run(query, keys, scale, w, lens, blocks, out, *args, **kw):
+            def run(query, keys, scale, w, lengths, blocks, out, *args, **kw):
                 assert kw["SHUFFLE_CACHE"] and kw["BLOCK_KV"] == kw["BLOCK_SIZE"] == page
-                assert args[6] == page * dim // 4 and torch.equal(blocks, table)
+                assert kw["NEXT_N"] == 1 and kw["CTX_PER_ROW"] and grid[0] == batch
+                assert args == (*query.stride()[:3], w.stride(0), keys.stride(0), scale.stride(0),
+                                page * dim // 4, blocks.stride(0), out.stride(0), pages, count)
+                assert lengths.shape == (batch,) and lengths.is_contiguous()
                 raw = keys[:, :page * dim].view(pages, page // 16, dim // 16, 16, 16)
-                out.copy_(score(raw.transpose(2, 3).reshape(pages, page, dim), scale[:, args[6]:]))
+                decoded = raw.transpose(2, 3).reshape(pages, page, dim).float()
+                for row, length in enumerate(lengths.tolist()):
+                    ids = blocks[row, :(length + page - 1) // page].long()
+                    x = decoded[ids].flatten(0, 1)[:length]
+                    logits = (x @ query[row, 0].float().T).relu()
+                    scores = (logits * w[row]).sum(1)
+                    out[row, :length] = scores * scale[ids, args[6]:].flatten()[:length]
                 launches.append(grid)
             return run
 
@@ -269,32 +284,34 @@ def test_decode_reads_shuffled_pools(config, monkeypatch, page, permuted):
     monkeypatch.setattr(ops, "_fp8_paged_mqa_logits_decode_kernel", Kernel())
     monkeypatch.setattr(ops, "_decode_cu_count", lambda: 64)
     monkeypatch.setattr(ops, "current_workspace_manager", lambda: NS(
-        get_simultaneous=lambda spec: (torch.empty(spec[0], dtype=spec[1]),)))
+        get_simultaneous=lambda spec: (torch.full(spec[0], sentinel, dtype=spec[1]),)))
     monkeypatch.setattr(native.rocm_aiter_ops, "is_rdna_aiter_enabled", lambda: False)
-    lens = torch.tensor([count], dtype=torch.int32)
-    dec = DeepSeekV32IndexerDecodeMetadata(table, lens, torch.ones_like(lens), False, None)
-    meta = DeepseekV32IndexerMetadata(lens * 4, count * 4, torch.tensor([-1]), 1, 1, 0, 0, decode=dec)
+    dec = DeepSeekV32IndexerDecodeMetadata(table, lens[:, None], torch.ones_like(lens), False, None)
+    meta = DeepseekV32IndexerMetadata(lens * 4, count * 4, torch.full((batch,), -1),
+                                     batch, batch, 0, 0, decode=dec)
     ctx = NS(attn_metadata={"k": meta}, cudagraph_runtime_mode=native.CUDAGraphMode.FULL)
     monkeypatch.setattr(native, "get_forward_context", lambda: ctx)
     observed = []
 
     def topk(logits, lengths, n, out, k, maximum):
         observed.append(logits.clone())
-        out.copy_(logits.topk(k).indices)
+        for row, length in enumerate(lengths.flatten().tolist()):
+            out[row].copy_(logits[row, :length].topk(k).indices)
 
     monkeypatch.setattr(native, "get_indexer_topk", lambda backend: topk)
     monkeypatch.setattr(native.kpool_ops, "expand_pools_and_append_tail", lambda ids, *args: ids)
     original = ops.rocm_fp8_paged_mqa_logits
-    out = torch.empty(1, 2048, dtype=torch.int32)
+    out = torch.empty(batch, 2048, dtype=torch.int32)
     owner._pooled(q, "k", cache.view(pages, page, dim + 4), q, None, None, weights,
                   dim, "ue8m0", 2048, dim, count, count, out, True, False, None, None, 4,
                   None, tail_kv_cache=None, tail_prefix="tail", topk_backend="auto")
     assert ops.rocm_fp8_paged_mqa_logits is original
-    actual = out[0, :512].tolist()
-    wrong = len(set(expected.topk(512).indices[0].tolist()) - set(actual))
-    mismatch = (expected != observed[0]).sum().item()
-    assert (mismatch, wrong) == (0, 0)
+    for row, length in enumerate(lens.tolist()):
+        actual = observed[0][row]
+        assert torch.equal(actual[:length], expected[row, :length])
+        assert (actual[length:] == sentinel).all()
+        assert set(out[row, :512].tolist()) == set(expected[row, :length].topk(512).indices.tolist())
     assert len(launches) == 1
     with pytest.raises(ValueError, match="decode page"):
-        owner._pooled(q, "k", cache.view(-1, 16, dim + 4), q,
+        owner._pooled(q, "k", cache.reshape(-1, 16, dim + 4), q,
                       tail_kv_cache=None, tail_prefix="tail", topk_backend="auto")
