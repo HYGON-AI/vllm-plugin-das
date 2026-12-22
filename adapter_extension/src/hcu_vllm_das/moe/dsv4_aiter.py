@@ -16,6 +16,7 @@ from .dsv4_slimquant import SlimQuantMethodBase
 from .int8_experts import _device_architecture
 
 logger = init_logger(f"vllm.{__name__}")
+_MAX_TOKENS = 16384
 
 
 def supported(moe, config, arch):
@@ -25,6 +26,7 @@ def supported(moe, config, arch):
     # and unsharded. Sequence parallel inputs would require a different path.
     return (
         arch == "gfx936" and optional_custom_ops_allowed()
+        and 0 < moe.max_num_tokens <= _MAX_TOKENS
         and target.tensor_parallel_size == 8 and target.enable_expert_parallel
         and target.data_parallel_size == target.pipeline_parallel_size == 1
         and target.decode_context_parallel_size == 1
@@ -54,6 +56,9 @@ def local_routes(x, weights, ids, mapping):
 
 class V4AiterTP8Method(SlimQuantMethodBase):
     def __init__(self, moe, config):
+        # Core sets max_num_tokens from the scheduler's max_num_batched_tokens.
+        if not 0 < moe.max_num_tokens <= _MAX_TOKENS:
+            raise ValueError(f"V4 AITER TP8/EP8 requires --max-num-batched-tokens in [1, {_MAX_TOKENS}]")
         super().__init__(moe)
         if not supported(moe, config, _device_architecture()):
             raise ValueError("V4 AITER requires gfx936 BF16 TP8/EP8 SiLU/clamp10 with custom ops")
@@ -106,7 +111,7 @@ class V4AiterTP8Method(SlimQuantMethodBase):
         mapping = layer.expert_map
         if (
             x.ndim != 2 or x.shape[1] != 4096 or x.dtype != torch.bfloat16
-            or x.shape[0] > min(16384, self.moe.max_num_tokens)
+            or x.shape[0] > min(_MAX_TOKENS, self.moe.max_num_tokens)
             or topk_ids.shape != (x.shape[0], 6) or topk_weights.shape != topk_ids.shape
             or topk_ids.dtype not in (torch.int32, torch.int64)
             or topk_weights.dtype != torch.float32

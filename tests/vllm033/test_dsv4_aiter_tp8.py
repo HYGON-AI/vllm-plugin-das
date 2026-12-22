@@ -12,7 +12,7 @@ from hcu_vllm_das.moe import dsv4_aiter as local
 def inputs():
     parallel = NS(use_ep=True, tp_size=1, dp_size=1, ep_size=8, pcp_size=1,
                   sp_size=1, ep_rank=3, enable_eplb=False, use_passthrough_all2all=False)
-    moe = NS(moe_backend="aiter", moe_parallel_config=parallel,
+    moe = NS(moe_backend="aiter", max_num_tokens=16384, moe_parallel_config=parallel,
              hidden_dim=4096, intermediate_size_per_partition=2048,
              num_experts=256, num_logical_experts=256, num_local_experts=32, experts_per_token=6,
              in_dtype=torch.bfloat16, is_act_and_mul=True, activation="silu",
@@ -22,7 +22,7 @@ def inputs():
                 pipeline_parallel_size=1, decode_context_parallel_size=1,
                 enable_expert_parallel=True, enable_eplb=False,
                 enable_elastic_ep=False, enable_dbo=False)
-    return moe, NS(parallel_config=target)
+    return moe, NS(parallel_config=target, scheduler_config=NS(max_num_batched_tokens=16384))
 
 
 def test_only_tp8_ep8(monkeypatch):
@@ -81,3 +81,15 @@ def test_invalid_global_route_rejected(value):
     with pytest.raises(RuntimeError, match="global expert"):
         local.local_routes(torch.ones(1, 4), torch.ones(1, 6),
                            torch.full((1, 6), value), torch.arange(256))
+
+
+@pytest.mark.parametrize("budget", [1, 16384, 16385, 32768])
+def test_tp8_budget_checked_before_packing(budget, monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    moe, config = inputs()
+    moe.max_num_tokens = config.scheduler_config.max_num_batched_tokens = budget
+    assert local.supported(moe, config, "gfx936") is (budget <= 16384)
+    if budget > 16384:
+        monkeypatch.setattr(local, "_device_architecture", lambda: "gfx936")
+        with pytest.raises(ValueError, match="max-num-batched-tokens.*16384"):
+            local.V4AiterTP8Method(moe, config)
