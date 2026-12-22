@@ -166,10 +166,11 @@ def activate(context: ExtensionContext) -> None:
             vendor = backend._vendor_varlen_func()
             envs = import_module("vllm.envs")
             validate_prefill_compile_factor(envs)
-            if split_pd_enabled():
-                # Fail before publishing if Core lacks the metadata builder.
+            gather = prefill_gather_enabled()
+            if split_pd_enabled() or gather:
+                # Both features depend on the custom metadata builder.
                 cls.get_builder_cls()
-            if prefill_gather_enabled():
+            if gather:
                 import_module("hcu_vllm_das.attention.prefill_gather").prepare()
             if not isinstance(cls, type) or not callable(cls.validate_configuration) or not callable(vendor):
                 raise TypeError("invalid backend class/validation/vendor callable")
