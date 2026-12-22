@@ -12,8 +12,11 @@ FROM ${BASE_IMAGE}
 
 ENV ROCM_PATH=/opt/dtk
 
-RUN echo "source /opt/dtk/env.sh" >> ~/.bashrc && \
-    echo 'export LD_LIBRARY_PATH=/usr/local/lib/python3.10/dist-packages/amdsmi:$LD_LIBRARY_PATH' >> ~/.bashrc
+COPY requirements-hcu-management.txt /opt/hcu-management.txt
+RUN package="$(cut -d= -f1 /opt/hcu-management.txt)" && \
+    ln -s "/usr/local/lib/python3.10/dist-packages/$package" /opt/hcu-management && \
+    echo "source /opt/dtk/env.sh" >> ~/.bashrc && \
+    echo 'export LD_LIBRARY_PATH=/opt/hcu-management:$LD_LIBRARY_PATH' >> ~/.bashrc
 
 SHELL ["/bin/bash", "-c"]
 
@@ -67,7 +70,7 @@ RUN wget -q "${RESOURCE_SERVER_URL}/Jenkins/CI_scripts/dtk_blas_cut_installer.sh
 ARG VLLM_VERSION
 RUN pip install --no-cache-dir ninja wheel setuptools \
     && pip install --no-cache-dir ray[data,train,tune,serve] -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \
-    && { pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty >/dev/null 2>&1 || { \
+    && { pip install --no-cache-dir -r /opt/hcu-management.txt >/dev/null 2>&1 || { \
         echo "Failed to install the HCU management dependency" >&2; exit 1; }; } \
     && pip install --no-cache-dir cupy \
     && pip install --no-cache-dir apache-tvm-ffi==0.1.11 -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \
@@ -105,9 +108,9 @@ RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
 # 构建完成后移除内网 pip 源, 避免运行时意外拉取内网依赖
 RUN rm -rf ~/.pip/pip.conf
 
-# amdsmi 库路径固化到镜像 ENV: ~/.bashrc 只对交互/登录 shell 生效,
-# docker run 直接给命令或 k8s 启动时读不到, amdsmi 动态库会找不到
-ENV LD_LIBRARY_PATH=/usr/local/lib/python3.10/dist-packages/amdsmi:$LD_LIBRARY_PATH
+# HCU 管理 库路径固化到镜像 ENV: ~/.bashrc 只对交互/登录 shell 生效,
+# docker run 直接给命令或 k8s 启动时读不到, HCU 管理 动态库会找不到
+ENV LD_LIBRARY_PATH=/opt/hcu-management:$LD_LIBRARY_PATH
 
 # /etc/image.info (口径同基础镜像 dtk 段: ASCII 大字 + 名称/构建时间, 容器启动时由
 # ENTRYPOINT /usr/local/bin/hcu_image_info 打印); 大字换成 vllm, 覆盖基础镜像的 DTK 记录;
