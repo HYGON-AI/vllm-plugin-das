@@ -217,3 +217,38 @@ def test_fused_ngram_operator_failure_display(monkeypatch, include_name):
     output = "".join(traceback.format_exception(caught.value))
     assert conv._NGRAM_OP not in output
     assert ("<backend>" if include_name else "kernel unavailable") in output
+
+
+def test_compiled_embedding_failure(monkeypatch):
+    mirror = load_ple_layer_contract()
+    failure = None
+
+    def kernel(ids, output, layer):
+        if failure:
+            raise RuntimeError(failure)
+        output.fill_(2)
+
+    # The CPU fixture suppresses production registrations. Use a local schema
+    # with the same mutable output and the real dispatch function.
+    library = torch.library.Library("hcu_ple_test", "FRAGMENT")
+    library.define("embed(Tensor ids, Tensor(a!) output, str layer) -> ()")
+    library.impl("embed", mirror._dispatch_ngram_embedding, "CPU")
+    library.impl("embed", lambda *args: None, "Meta")
+    monkeypatch.setattr(
+        torch.ops.vllm, "hcu_ple_embedding", torch.ops.hcu_ple_test.embed, raising=False
+    )
+    monkeypatch.setattr(torch.ops.vllm, mirror._NGRAM_OP, kernel, raising=False)
+    call = torch.compile(mirror._run_ngram_embedding, backend="eager", fullgraph=True)
+    ids = torch.arange(3)
+    output = torch.zeros(3)
+    call(ids, output, "test")
+    assert torch.all(output == 2)
+    for failure, expected in (
+        ("kernel unavailable", "kernel unavailable"),
+        (mirror._NGRAM_OP, "<backend>"),
+    ):
+        with pytest.raises(RuntimeError) as caught:
+            call(ids, output, "test")
+        rendered = "".join(traceback.format_exception(caught.value))
+        assert mirror._NGRAM_OP not in rendered
+        assert expected in rendered

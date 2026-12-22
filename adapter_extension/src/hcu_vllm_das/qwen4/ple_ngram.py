@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4 PLE execution shared by the normal and pinned embedding paths."""
 
+import builtins
 import re
 
 import torch
@@ -13,31 +14,92 @@ _EMBEDDING = "qwen4_exp_amd_ple_ngram_embedding"
 _BACKEND = re.compile(r"(?<![a-z0-9])(?:lib)?amd(?:hip64|smi|gpu)?(?![a-z0-9])", re.IGNORECASE)
 
 
-def _call_op(name, *args):
+def _visible_backend(error):
+    """Inspect the rendered exception chain without touching clean failures."""
+    pending = [error]
+    seen = set()
+    while pending:
+        exc = pending.pop()
+        if id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        if _BACKEND.search(str(exc)) or any(
+            _BACKEND.search(str(note)) for note in getattr(exc, "__notes__", ())
+        ):
+            return True
+        if isinstance(exc, SyntaxError) and any(
+            _BACKEND.search(field) for field in (exc.filename, exc.text) if field
+        ):
+            return True
+        frame = exc.__traceback__
+        while frame:
+            if _BACKEND.search(frame.tb_frame.f_code.co_filename):
+                return True
+            frame = frame.tb_next
+        if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
+            pending.extend(exc.exceptions)
+        if exc.__cause__ is not None:
+            pending.append(exc.__cause__)
+        elif not exc.__suppress_context__ and exc.__context__ is not None:
+            pending.append(exc.__context__)
+    return False
+
+
+def _safe_error(exc):
+    if not _visible_backend(exc):
+        return exc
+    if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
+        return builtins.ExceptionGroup(
+            _BACKEND.sub("<backend>", exc.message),
+            [_safe_error(child) for child in exc.exceptions],
+        )
+    message = _BACKEND.sub("<backend>", str(exc))
+    if isinstance(exc, torch.OutOfMemoryError):
+        return torch.OutOfMemoryError(message)
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return OSError(exc.errno, _BACKEND.sub("<backend>", str(exc.strerror)))
+    if isinstance(exc, (AttributeError, ValueError, TypeError, RuntimeError,
+                        AssertionError, LookupError, ImportError)):
+        try:
+            return type(exc)(message)
+        except (TypeError, ValueError):
+            pass
+    return RuntimeError(message)
+
+
+def _dispatch(name, *args):
     try:
         getattr(torch.ops.vllm, name)(*args)
     except Exception as exc:
-        # The extension also runs without the legacy plugin installed.
-        detail = str(exc)
-        message = _BACKEND.sub("<backend>", detail)
-        if (
-            message == detail
-            and exc.__cause__ is None
-            and exc.__context__ is None
-            and not getattr(exc, "__notes__", None)
-        ):
-            frame = exc.__traceback__
-            while frame and not _BACKEND.search(frame.tb_frame.f_code.co_filename):
-                frame = frame.tb_next
-            if frame is None:
-                raise
-        if isinstance(exc, torch.OutOfMemoryError):
-            raise torch.OutOfMemoryError(message) from None
-        if isinstance(exc, OSError) and exc.errno is not None:
-            raise OSError(exc.errno, _BACKEND.sub("<backend>", str(exc.strerror))) from None
-        if type(exc) in (AttributeError, ValueError, TypeError, NotImplementedError, AssertionError):
-            raise type(exc)(message) from None
-        raise RuntimeError(message) from None
+        error = _safe_error(exc)
+        if error is exc:
+            raise
+        raise error from None
+
+
+# FX must capture the wrapper, not inline the dispatcher and lose its handler.
+@torch.library.custom_op("hcu_vllm_das::ple_ids", mutates_args={"output"})
+def _graph_ids(
+    inputs: torch.Tensor, starts: torch.Tensor, context: torch.Tensor,
+    output: torch.Tensor, layer: str,
+) -> None:
+    _dispatch(_IDS, inputs, starts, context, output, layer)
+
+
+@torch.library.custom_op("hcu_vllm_das::ple_embedding", mutates_args={"output"})
+def _graph_embedding(
+    ids: torch.Tensor, output: torch.Tensor, layer: str, pinned: bool,
+) -> None:
+    _dispatch(_PINNED if pinned else _EMBEDDING, ids, output, layer)
+
+
+def _call_op(name, *args):
+    if not torch.compiler.is_compiling():
+        _dispatch(name, *args)
+    elif name == _IDS:
+        _graph_ids(*args)
+    else:
+        _graph_embedding(*args, name == _PINNED)
 
 
 def forward(
