@@ -136,6 +136,65 @@ def test_clean_chain_is_preserved(runtime, monkeypatch):
     assert caught.value.__cause__ is cause
 
 
+@pytest.mark.parametrize("kind", [MemoryError, EOFError])
+def test_checkpoint_stream_failure_kind(runtime, kind):
+    def load(self, weights):
+        return list(weights)
+
+    def weights():
+        yield 1
+        raise kind()
+
+    load.__code__ = load.__code__.replace(co_filename=f"/models/{runtime['_IDS']}.py")
+    with pytest.raises(kind) as caught:
+        runtime["guard_ple_errors"](load)(object(), weights())
+    assert caught.value.args == ()
+    assert runtime["_BACKEND"].search("".join(traceback.format_exception(caught.value))) is None
+
+
+@pytest.mark.parametrize("mode", ["explicit", "implicit", "suppressed"])
+def test_checkpoint_failure_chain(runtime, mode):
+    name = runtime["_IDS"]
+    missing = FileNotFoundError(2, "not found", f"/models/{name}/shard-0002.safetensors")
+
+    def load(self):
+        try:
+            raise missing
+        except FileNotFoundError as exc:
+            if mode == "suppressed":
+                raise RuntimeError("checkpoint read failed") from None
+            if mode == "explicit":
+                raise RuntimeError("checkpoint read failed") from exc
+            raise RuntimeError("checkpoint read failed")
+
+    load.__code__ = load.__code__.replace(co_filename=f"/models/{name}.py")
+    with pytest.raises(RuntimeError, match="checkpoint read failed") as caught:
+        runtime["guard_ple_errors"](load)(object())
+    rendered = "".join(traceback.format_exception(caught.value))
+    assert runtime["_BACKEND"].search(rendered) is None
+    cause = caught.value.__cause__
+    if mode == "suppressed":
+        assert cause is None
+        assert "shard-0002" not in rendered
+    else:
+        assert isinstance(cause, FileNotFoundError) and cause.errno == 2
+        assert cause.filename == runtime["_BACKEND"].sub("<backend>", missing.filename)
+        assert cause.filename in rendered
+        assert cause.__traceback__ is None
+
+
+def test_cyclic_cause_is_detached(runtime):
+    failure = RuntimeError(runtime["_IDS"])
+    cause = EOFError("truncated checkpoint")
+    failure.__cause__ = cause
+    cause.__cause__ = failure
+    with pytest.raises(RuntimeError) as caught:
+        runtime["check_failure"](failure)
+    assert isinstance(caught.value.__cause__, EOFError)
+    assert caught.value.__cause__.__cause__ is None
+    assert runtime["_BACKEND"].search("".join(traceback.format_exception(caught.value))) is None
+
+
 @pytest.mark.parametrize("compiled", [False, True])
 def test_neutral_error_in_named_kernel(runtime, monkeypatch, compiled):
     name = runtime["_EMBEDDING"]
