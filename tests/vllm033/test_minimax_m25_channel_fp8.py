@@ -77,7 +77,19 @@ def _expert_records(count):
     ]
 
 
-@pytest.mark.parametrize("load_format", ["auto", "dummy", "sharded_state"])
+def test_reject_sharded_state_before_allocating_or_packing(monkeypatch):
+    method = object.__new__(candidate.MiniMaxM2ChannelMethod)
+    config = SimpleNamespace(load_config=SimpleNamespace(load_format="sharded_state"))
+    monkeypatch.setattr(candidate, "get_current_vllm_config_or_none", lambda: config)
+    create = Mock()
+    monkeypatch.setattr(candidate.CompressedTensorsW8A8Fp8MoEMethod,
+                        "create_weights", create, raising=False)
+    with pytest.raises(ValueError, match="sharded_state.*original checkpoint"):
+        method.create_weights(layer=SimpleNamespace())
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize("load_format", ["auto", "dummy"])
 def test_initial_loader_records_only_successful_writes(monkeypatch, load_format):
     method = object.__new__(candidate.MiniMaxM2ChannelMethod)
     layer = SimpleNamespace()

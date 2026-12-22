@@ -285,12 +285,19 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
         self.prepared = None
 
     def create_weights(self, layer, *args, **kwargs):
-        super().create_weights(layer, *args, **kwargs)
-        # These loaders initialize complete tensors directly, without
-        # per-expert checkpoint callbacks. Reload still validates Core records.
         config = get_current_vllm_config_or_none()
         load_format = getattr(getattr(config, "load_config", None), "load_format", None)
-        self._direct_load = load_format in ("dummy", "sharded_state")
+        # Core saves live (possibly shuffled) parameters without a layout tag
+        # and accepts partial tensors on restore. Shape cannot prove either
+        # canonical order or complete expert coverage.
+        if load_format == "sharded_state":
+            raise ValueError(
+                "MiniMax M2.5 Channel-FP8 AITER cannot load sharded_state "
+                "without expert layout and completeness metadata. "
+                "Load the original checkpoint with --load-format auto."
+            )
+        super().create_weights(layer, *args, **kwargs)
+        self._direct_load = load_format == "dummy"
         if not self._direct_load:
             for name in _EXPERT_PARAMS:
                 param = getattr(layer, name)

@@ -972,6 +972,11 @@ and weak-reference copy lifetimes rather than only inspecting tensor shapes.
 
 ## MiniMax M2.5 Channel-FP8 on vLLM 0.33
 
+Use the original checkpoint with `--load-format auto`. The AITER path rejects
+`sharded_state` because a saved runtime shard can contain shuffled weights
+with no layout tag, and Core permits short tensors. Do not use
+`save_sharded_state` as a reloadable checkpoint for this method.
+
 The `MiniMax-M2.5-Channel-FP8-w8a8` checkpoint uses channel-FP8 expert
 weights, token-FP8 activations, BF16 gated SiLU, 256 experts and top-8 routing.
 The production owner is `adapter_extension`: the provider is selected only for
