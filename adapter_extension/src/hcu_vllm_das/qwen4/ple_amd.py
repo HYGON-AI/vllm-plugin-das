@@ -50,6 +50,8 @@ from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
 from .ple import Qwen4ExpPLEPerRowEmbeddingMethod
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpNGramEmbedding as _UpstreamNGramEmbedding
 
+from .ple_ngram import forward as _ngram_forward
+
 logger = init_logger(__name__)
 
 
@@ -169,48 +171,7 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
             self.ngram_embedding.weight.is_pinned(),
         )
 
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        ngram_context: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return full embeddings or a token shard after combining vocabulary owners."""
-        input_ids = input_ids.reshape(-1)
-        ngram_ids = input_ids.new_empty(
-            (input_ids.shape[0], self.ngram_heads), dtype=torch.int64
-        )
-        torch.ops.vllm.qwen4_exp_amd_ple_ngram_ids(
-            input_ids,
-            query_start_loc,
-            ngram_context,
-            ngram_ids,
-            self.layer_name,
-        )
-        embedding = self.ngram_embedding
-        if embedding.supports_prefetch:
-            output = ngram_ids.new_empty(
-                (ngram_ids.shape[0], self.embedding_dim),
-                dtype=embedding.embedding_method.lookup_dtype(embedding),
-            )
-            torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding_pinned(
-                ngram_ids,
-                output,
-                self.layer_name,
-            )
-        else:
-            output = ngram_ids.new_empty(
-                (ngram_ids.shape[0], self.embedding_dim),
-                dtype=embedding.params_dtype,
-            )
-            torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding(
-                ngram_ids,
-                output,
-                self.layer_name,
-            )
-        if not self.use_sequence_parallel:
-            return output
-        return self._sp_shard_embeddings(output)
+    forward = _ngram_forward
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load hash buffers and checkpoint-split embedding rows."""
