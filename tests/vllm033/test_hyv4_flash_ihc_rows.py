@@ -112,3 +112,23 @@ def test_wave_build_failure_falls_back_once(monkeypatch, tmp_path, caplog, failu
         )
     finally:
         wave30.prepare.cache_clear()
+
+
+def test_hip_writes_core_partial_buffer(monkeypatch):
+    from hcu_vllm_das.models.hy_v4_flash import ihc_rows, wave30
+
+    partial = torch.empty(240, 12, 9)
+    seen = []
+
+    def write(x, w, dst):
+        seen.append(dst is partial)
+        dst.fill_(9)
+
+    monkeypatch.setattr(wave30, "operator", write)
+    monkeypatch.setattr(wave30, "supported", lambda x, w: True)
+    ihc_rows._StageOne()[(240, 12)](
+        NS(shape=(240, 4, 3072)), object(), partial,
+        K_TOTAL=12288, HC_MULT=4, HC_POW2=4, NUM_SPLITS=12,
+        BLOCK_K=1024, PARTIAL_STRIDE=9, num_warps=8, enable_fp_fusion=False,
+    )
+    assert seen == [True] and (partial == 9).all()

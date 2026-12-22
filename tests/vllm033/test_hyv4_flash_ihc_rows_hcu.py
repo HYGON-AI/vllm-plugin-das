@@ -21,9 +21,9 @@ def test_ihc_rows_exact(tokens, monkeypatch):
         native = wave30.operator
         assert native is not None, "gfx936/80CU test requires the HIP iHC extension"
 
-        def counted(x, weight):
+        def counted(x, weight, partial):
             calls.append(x.shape[0])
-            return native(x, weight)
+            assert native(x, weight, partial) is None
 
         monkeypatch.setattr(wave30, "operator", counted)
 

@@ -53,7 +53,7 @@ class _StageOne:
                 from . import wave30
 
                 if rows and tokens >= 192 and wave30.supported(x, weight):
-                    partial.copy_(wave30.operator(x, weight))
+                    wave30.operator(x, weight, partial)
                     return
                 return _pre_rows[(triton.cdiv(tokens, rows), 12)](
                     x, weight, partial, tokens, rows, num_warps=8, enable_fp_fusion=False,

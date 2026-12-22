@@ -316,7 +316,7 @@ def test_dummy_ids_preserve_valid_routes_and_fill_distinct_free_ids(experts, top
 
 @pytest.mark.parametrize("rank", range(4))
 def test_ep_global_routes_and_local_config(monkeypatch, rank):
-    _, method, layer, calls, _ = fixture(monkeypatch)
+    _, method, layer, calls, vendor = fixture(monkeypatch)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device:
                         SimpleNamespace(gcnArchName="gfx936", multi_processor_count=80))
     method._expert_parallel = True
@@ -347,6 +347,32 @@ def test_ep_global_routes_and_local_config(monkeypatch, rank):
     assert kwargs["expert_map"] is layer.expert_map
     assert torch.equal(args[4][:2], ids[:2])
     assert not args[0][-1].any() and not args[3][-1].any()
+
+    # The optional batched plan can be absent after the E=128 layout was
+    # prepared. Never send these shuffled weights to the CT reader.
+    original = vendor.config
+    attempts = []
+
+    def missing_batch(*args, **kwargs):
+        if args[1] == 512:
+            attempts.append(args[0])
+            return False, None
+        return original(*args, **kwargs)
+
+    method._batched_tiles = object()
+    vendor.config = missing_batch
+    calls.clear()
+    method.apply(layer, x.repeat(2, 1), torch.ones(6, 2), ids.repeat(2, 1), None, None)
+    assert attempts == [24]
+    assert len([c for c in calls if c[0] == "execute"]) == 4
+    assert not method._triton_fallback
+
+    def broken_batch(*args, **kwargs):
+        raise RuntimeError("invalid vendor plan")
+
+    vendor.config = broken_batch
+    with pytest.raises(RuntimeError, match="invalid vendor plan"):
+        method.apply(layer, x.repeat(2, 1), torch.ones(6, 2), ids.repeat(2, 1), None, None)
 
 
 def test_ep_missing_plan_preserves_quant_groups(monkeypatch):
@@ -387,9 +413,12 @@ def test_ep_missing_plan_preserves_quant_groups(monkeypatch):
     assert any("E=128 N=384 K=8" in line for line in logs), logs
     assert method._triton_fallback and not any(c[0] == "prepare" for c in calls)
 
-    def reference(x, weights, ids, w13, w2, s13, s2, *, swiglu_limit):
+    from hcu_adapter.kernels import w4a8_int8_native_triton as kernels
+    from unittest.mock import Mock
+
+    def reference(x, w13, w2, s13, s2, counts, *, swiglu_limit):
         i = len(seen) % 4
-        assert torch.equal(ids, torch.tensor([[0, 127], [-1, -1], [-1, -1]], dtype=ids.dtype))
+        assert counts[0] == counts[127] == 1 and counts.sum() == 2
         assert w13.is_contiguous() and w2.is_contiguous() and s13.is_contiguous()
         assert w13.shape == (128, 768, 4) and w2.shape == (128, 8, 192)
         for tensor in (w13.view(torch.int32), s13):
@@ -398,15 +427,20 @@ def test_ep_missing_plan_preserves_quant_groups(monkeypatch):
         assert s2 is layer.w2_weight_scale and swiglu_limit == layer.swiglu_limit
         seen.append((w13.data_ptr(), w2.data_ptr(), s13.data_ptr()))
         partial = torch.zeros_like(x)
-        partial[0] = (256., 1., -256., 1.)[i]
+        partial[:, 0] = (256., 1., -256., 1.)[i]
         return partial
 
-    monkeypatch.setattr(module, "routed_reference", reference)
+    monkeypatch.setattr(kernels, "w4a8_int8_native_masked_experts", reference)
+    sort = Mock(wraps=torch.argsort)
+    monkeypatch.setattr(torch, "argsort", sort)
     ids = torch.tensor([[256, 383], [0, 511], [-1, -1]], dtype=torch.int32)
     x = torch.ones(3, 8, dtype=torch.bfloat16)
+    weights = torch.full((3, 2), 0.5)
+    weights[-1] = float('nan')
     for _ in range(2):
-        out = method.apply(layer, x, torch.ones(3, 2), ids, None, None)
+        out = method.apply(layer, x, weights, ids, None, None)
         assert out.dtype == x.dtype and (out[0] == 2).all() and not out[1:].any()
+    assert sort.call_count == 4  # One order/inverse pair per forward.
     assert len(seen) == 8 and seen[:4] == seen[4:]
 
 

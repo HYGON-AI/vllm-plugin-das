@@ -56,7 +56,16 @@ def routed_reference(x, weights, ids, w13, w2, s13, s2, *, swiglu_limit=None):
         raise ValueError("W4A8 expects x [M, H] and matching route tensors [M, K]")
     if ids.dtype not in (torch.int32, torch.int64) or weights.dtype != torch.float32:
         raise ValueError("W4A8 requires integer expert IDs and FP32 router weights")
-    experts = w13.shape[0]
+    # A fourth axis is EP4's tile-major CT layout. Expert ownership and
+    # routing stay identical across its four independent quantization groups.
+    if w13.ndim == 4:
+        if (w2.ndim != 4 or s13.ndim != 4 or w13.shape[0] != 4
+                or w13.shape[:2] != w2.shape[:2] or w13.shape[:2] != s13.shape[:2]):
+            raise ValueError("W4A8 EP expects four matching expert tiles")
+        tiles = tuple(zip(w13.unbind(), w2.unbind(), s13.unbind()))
+    else:
+        tiles = ((w13, w2, s13),)
+    experts = tiles[0][0].shape[0]
     if experts < 1 or ids.shape[1] < 1:
         raise ValueError("W4A8 needs nonempty experts and router slots")
     torch._assert_async(
@@ -79,21 +88,30 @@ def routed_reference(x, weights, ids, w13, w2, s13, s2, *, swiglu_limit=None):
         order = torch.argsort((~selected).to(torch.int32), dim=1, stable=True)
         inverse = torch.argsort(order, dim=1)
         values = x[begin:end][order].contiguous()
-        result = w4a8_int8_native_masked_experts(
-            values, w13, w2, s13, s2, counts, swiglu_limit=swiglu_limit
-        )
         active = torch.arange(rows, device=x.device)[None, :] < counts[:, None]
-        result = torch.where(active[:, :, None], result, 0)
         token = torch.arange(rows, device=x.device)[:, None]
         valid_routes = local_ids >= 0
         safe_ids = local_ids.clamp_min(0).long()
-        slot_output = result[safe_ids, inverse[safe_ids, token]]
-        # The router uses -1 for skipped padding. Mask both operands before
-        # multiplication: zero times a NaN padding value is still NaN.
-        slot_output = torch.where(valid_routes[:, :, None], slot_output, 0)
+        slots = inverse[safe_ids, token]
         local_weights = torch.where(valid_routes, local_weights, 0)
-        combined = (slot_output.float() * local_weights[:, :, None]).sum(1)
-        output[begin:end].copy_(combined.to(x.dtype))
+        total = None
+        for gate, down, scales in tiles:
+            result = w4a8_int8_native_masked_experts(
+                values, gate, down, scales, s2, counts, swiglu_limit=swiglu_limit
+            )
+            result = torch.where(active[:, :, None], result, 0)
+            slot_output = result[safe_ids, slots]
+            # Mask both operands before multiplying, including NaN padding.
+            slot_output = torch.where(valid_routes[:, :, None], slot_output, 0)
+            combined = (slot_output.float() * local_weights[:, :, None]).sum(1)
+            partial = combined.to(x.dtype)
+            if len(tiles) == 1:
+                total = partial
+            elif total is None:
+                total = partial.float()
+            else:
+                total.add_(partial)
+        output[begin:end].copy_(total)
     return output
 
 

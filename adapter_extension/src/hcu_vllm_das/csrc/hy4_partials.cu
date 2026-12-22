@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // gfx936 implementation of the BF16 four-channel partial reductions.
 #include <ATen/ATen.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/library.h>
@@ -69,7 +70,7 @@ template<int R> __global__ void stages(const u16* __restrict__ X,const float* __
 }
 
 namespace {
-at::Tensor hy4_partials(const at::Tensor& x, const at::Tensor& weight) {
+void hy4_partials_out(const at::Tensor& x, const at::Tensor& weight, at::Tensor& storage) {
     TORCH_CHECK(x.is_cuda() && x.device() == weight.device() &&
                 x.scalar_type() == at::kBFloat16 && weight.scalar_type() == at::kFloat &&
                 x.dim() == 3 && x.size(1) == 4 && x.size(2) == 3072 &&
@@ -80,7 +81,11 @@ at::Tensor hy4_partials(const at::Tensor& x, const at::Tensor& weight) {
                 (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0, "Unaligned iHC input");
     c10::cuda::CUDAGuard guard(x.device());
     int m = static_cast<int>(x.size(0));
-    at::Tensor storage = at::empty({m,12,9}, weight.options());
+    TORCH_CHECK(storage.device() == x.device() && storage.scalar_type() == at::kFloat &&
+                storage.dim() == 3 && storage.size(0) == m && storage.size(1) == 12 &&
+                storage.size(2) == 9 && storage.is_contiguous(), "Invalid HY4 iHC output");
+    at::assert_no_overlap(storage, x);
+    at::assert_no_overlap(storage, weight);
     const u16* src = reinterpret_cast<const u16*>(x.data_ptr());
     const float* w = weight.data_ptr<float>();
     float* dst = storage.data_ptr<float>();
@@ -91,12 +96,11 @@ at::Tensor hy4_partials(const at::Tensor& x, const at::Tensor& weight) {
     else { LAUNCH_ROWS(2); }
     #undef LAUNCH_ROWS
     TORCH_CHECK(hipGetLastError() == hipSuccess, "Failed to launch HY4 iHC partial reduction");
-    return storage;
 }
 }
 TORCH_LIBRARY_FRAGMENT(hcu_vllm_das, m) {
-  m.def("hy4_wave_partials(Tensor x, Tensor weight) -> Tensor");
+  m.def("hy4_wave_partials_out(Tensor x, Tensor weight, Tensor(a!) partial) -> ()");
 }
 TORCH_LIBRARY_IMPL(hcu_vllm_das, CUDA, m) {
-  m.impl("hy4_wave_partials", &hy4_partials);
+  m.impl("hy4_wave_partials_out", &hy4_partials_out);
 }

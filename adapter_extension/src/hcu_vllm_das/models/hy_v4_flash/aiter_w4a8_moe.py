@@ -413,10 +413,15 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         # Distinct masked IDs retain the sorter's per-token uniqueness.
         b = self._batched_tiles
         tokens = ids.shape[0]
-        plan = shared_plan(
-            self._api.config, _w4a8_config, tokens * 4, 512, 384, 1536, 16,
-            self._api.w4a8, self._api.moe_c,
-        )
+        try:
+            plan = shared_plan(
+                self._api.config, _w4a8_config, tokens * 4, 512, 384, 1536, 16,
+                self._api.w4a8, self._api.moe_c,
+            )
+        except _MissingShape:
+            # The optional E=512 fusion uses the prepared E=128 tiles.
+            # Reuse them separately. CT storage is no longer available.
+            return None
         routes = _tile_routes(ids, self.moe.ep_rank, b.offsets, b.remote)
         out = self._api.execute(
             values.repeat(4, 1), b.w1, b.w2, weights.repeat(4, 1), routes,
@@ -445,13 +450,10 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         gates = packed_byte_view(layer.w13_weight_packed).view(parts, experts, -1, self.hidden // 2)
         downs = packed_byte_view(layer.w2_weight_packed).view(parts, experts, self.hidden, -1)
         scales = layer.w13_weight_scale.view(parts, experts, -1, 1)
-        total = torch.zeros_like(x, dtype=torch.float32)
-        for i in range(parts):
-            total.add_(routed_reference(
-                x, weights, ids, gates[i], downs[i], scales[i], layer.w2_weight_scale,
-                swiglu_limit=self._limit,
-            ))
-        return total.to(x.dtype)
+        return routed_reference(
+            x, weights, ids, gates, downs, scales, layer.w2_weight_scale,
+            swiglu_limit=self._limit,
+        )
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         raw_offload = getattr(self, '_raw_offload', False)
@@ -513,14 +515,16 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             result = self._prefill(self, layer, values, weights, ids)
             if result is not None:
                 return self._mask_output(result, active)
+        if self._batched_tiles is not None and x.shape[0] in (6, 12, 24, 48, 96, 192):
+            result = self._run_batched_tiles(values, weights, ids)
+            if result is not None:
+                return self._mask_output(result, active)
         if raw_offload:
             result = self._api.execute(
                 values, *native_weights, weights, ids,
                 quant_type=self._api.quant_type, quant_dtype_a=torch.int8,
                 gemm1_limit=self._limit, prepared=None, **scales,
             )
-        elif self._batched_tiles is not None and x.shape[0] in (6, 12, 24, 48, 96, 192):
-            result = self._run_batched_tiles(values, weights, ids)
         elif self._expert_parallel:
             config = self._config_for_tokens(x.shape[0])
             scales = layer.w13_weight_scale.view(self._partitions, self._experts, -1, 1)

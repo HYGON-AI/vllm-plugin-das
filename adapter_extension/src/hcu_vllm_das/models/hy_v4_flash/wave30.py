@@ -37,7 +37,7 @@ def prepare():
         # Cache the fallback as well as success. Never catch a kernel launch.
         logger.warning("Could not build or load the optional iHC HIP extension. Using Triton. %s", exc)
         return
-    operator = torch.ops.hcu_vllm_das.hy4_wave_partials
+    operator = torch.ops.hcu_vllm_das.hy4_wave_partials_out
 
 
 def _load_extension():
