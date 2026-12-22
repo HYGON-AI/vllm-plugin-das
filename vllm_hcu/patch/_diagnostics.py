@@ -16,11 +16,23 @@ def display_path(value: object) -> str:
     return _BACKEND.sub("<backend>", str(value))
 
 
+def _display_arg(value: object) -> object:
+    # Paths and nested containers can expose names via repr as well as str.
+    # Render only affected arguments, without changing the caller's objects.
+    if isinstance(value, str):
+        return display_path(value)
+    if _BACKEND.search(str(value)) or _BACKEND.search(repr(value)):
+        return display_path(value)
+    return value
+
+
 def _clean_error(exc: Exception) -> Exception:
     """Rebuild a detached exception without the original traceback or notes."""
     if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
-        children = [_clean_error(child) for child in exc.exceptions]
-        return type(exc)(display_path(exc.message), children)
+        children = [safe_cause(child) for child in exc.exceptions]
+        if not _BACKEND.search(exc.message):
+            return exc.derive(children)
+        return builtins.ExceptionGroup(display_path(exc.message), children)
     if isinstance(exc, ImportError):
         kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
         return kind(display_path(exc), name=exc.name, path=exc.path)
@@ -34,9 +46,11 @@ def _clean_error(exc: Exception) -> Exception:
         if exc.filename2 is not None:
             args.extend((None, display_path(exc.filename2)))
         return type(exc)(*args)
+    if isinstance(exc, AttributeError):
+        return AttributeError(display_path(exc), name=exc.name, obj=exc.obj)
     if isinstance(exc, (ValueError, TypeError, LookupError, RuntimeError, AssertionError)):
         try:
-            return type(exc)(*(display_path(a) if isinstance(a, str) else a for a in exc.args))
+            return type(exc)(*(_display_arg(a) for a in exc.args))
         except (TypeError, ValueError):
             pass
     return RuntimeError(display_path(exc))
