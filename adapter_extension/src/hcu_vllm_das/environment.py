@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from functools import partial
 
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -25,6 +26,29 @@ _GDN_MODEL_ROUTING_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_MODEL_ROUTING"
 _GDN_BACKENDS = frozenset({"triton", "hcu-boltops", "hcu-aiter"})
 _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _SHARED_OVERLAP_SWITCH = "HCU_DSV41_LL_SHARED_OVERLAP"
+# Ray DP copies registered names from the driver, not the getters' results.
+# Keep the getters stable across repeated registration. The scheduler resolves
+# absent legacy options against its preset; the four kernels default to "1".
+_DSV41_PREFILL_OVERRIDES = {
+    name: partial(os.getenv, name, default)
+    for name, default in (
+        ("AX_TRA155_SPF", None),
+        ("AX_PREFIX_MODE", None),
+        ("AX_TRA158_WAIT_S", None),
+        ("AX_SPF_MEDIUM_SLOT", None),
+        ("AX_SPF_SLACK", None),
+        ("AX_SPF_FAIR", None),
+        ("AX_SPF_COHORT", None),
+        ("AX_SPF_SLO", None),
+        ("AX_SPF_BALANCE", None),
+        ("AX_SPF_HEADROOM", None),
+        ("AX_SPF_MEDIUM_DEADLINE", None),
+        ("AX_TRA160_EXACT_ROPE", "1"),
+        ("HCU_DSV41_PREFILL_SLOTS", "1"),
+        ("HCU_DSV41_PREFILL_ROPE", "1"),
+        ("HCU_DSV41_PREFILL_TOP512", "1"),
+    )
+}
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
 _SPLIT_PD_SWITCH = "VLLM_HCU_FLASH_ATTN_SPLIT_PD"
@@ -281,6 +305,7 @@ def register_compile_factors(vllm_envs: object) -> None:
         _MASTER_SWITCH: optional_custom_ops_allowed,
         _SHARED_OVERLAP_SWITCH: shared_expert_overlap_mode,
         "VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE": shared_expert_overlap_mode,
+        **_DSV41_PREFILL_OVERRIDES,
     }
     # Validate every owner before publishing anything, including on re-entry.
     for name, getter in factors.items():
