@@ -12,7 +12,9 @@ from types import ModuleType
 from typing import Any
 
 # This file also runs as a standalone module without the patch package.
-_BACKEND = re.compile(r"(?<=[_./\\])amd(?=[./\\'\"]|$)", re.IGNORECASE)
+_BACKEND = re.compile(
+    r"(?<![a-z0-9])(?:lib)?amd(?:hip64|smi|gpu)?(?![a-z0-9])", re.IGNORECASE
+)
 
 
 class PatchCompatibilityError(RuntimeError):
@@ -29,13 +31,21 @@ def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
         try:
             module = importlib.import_module(target)
         except Exception as exc:
-            cause = exc
-            if isinstance(exc, ImportError) and _BACKEND.search(str(exc)):
+            message = _BACKEND.sub("<backend>", str(exc))
+            cause: Exception
+            if message == str(exc) and not (
+                exc.__cause__ or exc.__context__ or getattr(exc, "__notes__", None)
+            ):
+                cause = exc
+            elif isinstance(exc, ImportError):
                 kind = (
                     ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
                 )
-                message = _BACKEND.sub("<backend>", str(exc))
                 cause = kind(message, name=exc.name, path=exc.path)
+            elif isinstance(exc, OSError):
+                cause = OSError(message)
+            else:
+                cause = RuntimeError(message)
             raise PatchCompatibilityError(
                 f"required HCU patch target {target!r} could not be imported"
             ) from cause
@@ -74,10 +84,10 @@ def require_exact_signature(
     defaults = defaults or {}
     try:
         signature = inspect.signature(function)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError):
         raise PatchCompatibilityError(
             f"cannot inspect required HCU patch target {target}"
-        ) from exc
+        ) from None
 
     parameters = tuple(signature.parameters.values())
     expected_names = tuple(positional) + tuple(keyword_only)
@@ -143,10 +153,10 @@ def get_hf_config(vllm_config: object, target: str) -> object:
     try:
         model_config = getattr(vllm_config, "model_config")
         return getattr(model_config, "hf_config")
-    except AttributeError as exc:
+    except AttributeError:
         raise PatchCompatibilityError(
             f"required HCU patch runtime input {target} has no model_config.hf_config"
-        ) from exc
+        ) from None
 
 
 __all__ = [

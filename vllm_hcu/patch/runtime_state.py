@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Callable, Iterator, Sequence, TypeVar
 
-from ._diagnostics import display_path
+from ._diagnostics import check_failure, display_path
 
 
 class ProcessRole(str, Enum):
@@ -231,7 +231,7 @@ class PatchRegistry:
                 # This distinguishes "disabled and therefore skipped" from
                 # "requested but unavailable" in the process report.
                 feature_enabled=record.feature_enabled,
-                failure_reason=reason,
+                failure_reason=display_path(reason) if reason is not None else None,
                 updated_at=time.time(),
             )
             self._finish(patch_id, updated)
@@ -255,7 +255,7 @@ class PatchRegistry:
                 # so diagnostics can distinguish a disabled path from an
                 # enabled feature whose required patch failed.
                 feature_enabled=record.feature_enabled,
-                failure_reason=reason,
+                failure_reason=display_path(reason) if reason is not None else None,
                 updated_at=time.time(),
             )
             self._finish(patch_id, updated)
@@ -301,12 +301,23 @@ class PatchRegistry:
         pid = os.getpid()
         role = self.process_role().value
         patches: dict[str, object] = {}
-        for record in self.snapshot():
-            patches[record.patch_id] = {
+        records = self.snapshot()
+        # Preserve original lookup keys in get()/snapshot(), and never
+        # overwrite another record when two display names coincide.
+        reserved = {record.patch_id for record in records}
+        for record in records:
+            key = display_path(record.patch_id)
+            if key != record.patch_id:
+                base = key
+                index = 1
+                while key in patches or key in reserved:
+                    index += 1
+                    key = f"{base}#{index}"
+            patches[key] = {
                 "pid": pid,
                 "process_role": role,
                 "status": record.status.value,
-                "targets": list(record.targets),
+                "targets": [display_path(target) for target in record.targets],
                 "failure_reason": record.failure_reason,
                 "feature_enabled": record.feature_enabled,
                 "updated_at": record.updated_at,
@@ -383,6 +394,7 @@ def run_patch(
         result = callback()
     except BaseException as exc:
         registry.mark_failed(patch_id, exc)
+        check_failure(exc)
         raise
     registry.mark_applied(patch_id, feature_enabled=feature_enabled)
     return result
@@ -407,6 +419,7 @@ def applying_patch(
         yield True
     except BaseException as exc:
         registry.mark_failed(patch_id, exc)
+        check_failure(exc)
         raise
     else:
         registry.mark_applied(patch_id, feature_enabled=feature_enabled)

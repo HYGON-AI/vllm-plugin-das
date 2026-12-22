@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from types import ModuleType
 from typing import Any
 
-from ..._diagnostics import display_path, import_target
+from ..._diagnostics import display_path, import_target, safe_cause
 
 
 class PatchCompatibilityError(RuntimeError):
@@ -26,7 +26,7 @@ def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
         except Exception as exc:
             raise PatchCompatibilityError(
                 f"required HCU patch target {target!r} could not be imported"
-            ) from exc
+            ) from safe_cause(exc)
     actual = getattr(module, "__name__", None)
     if actual != target:
         raise PatchCompatibilityError(
@@ -65,7 +65,7 @@ def require_exact_signature(
     except (TypeError, ValueError) as exc:
         raise PatchCompatibilityError(
             f"cannot inspect required HCU patch target {target}"
-        ) from exc
+        ) from safe_cause(exc)
 
     expected: list[tuple[str, inspect._ParameterKind]] = [
         (name, inspect.Parameter.POSITIONAL_OR_KEYWORD) for name in positional
