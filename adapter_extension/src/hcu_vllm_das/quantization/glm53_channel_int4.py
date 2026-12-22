@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit GLM-5.3 packed CT experts. Core owns model, routing and TP."""
-from functools import wraps
+from functools import partial, wraps
+from types import MethodType
 
 import torch
 from compressed_tensors.quantization import QuantizationArgs
@@ -155,22 +156,35 @@ class _CheckpointInputs:
             "scale": ((n, 1), torch.bfloat16),
         }[kind]
 
-        @wraps(loader)
-        def load(param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
-            if (shard_id not in shards or not 0 <= expert_id < self.moe.num_logical_experts
+        # Core sanitizes bound methods in reload metadata. Do not retain the
+        # original layer or its quantization method via a closure or __wrapped__.
+        num_experts = self.moe.num_logical_experts
+        group_scales = self._group_scales
+        missing = self._missing
+
+        def checked(load, param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
+            if (shard_id not in shards or not 0 <= expert_id < num_experts
                     or loaded_weight.shape != shape or loaded_weight.dtype != dtype):
                 raise ValueError(f"Invalid GLM packed expert {expert_id} {shard_id} for {name}")
             if kind == "shape":
                 expected = loaded_weight.new_tensor((n, k))
                 torch._assert_async(torch.all(loaded_weight == expected), "Invalid GLM expert dimensions")
-            if kind == "scale" and self._group_scales:
+            if kind == "scale" and group_scales:
                 loaded_weight = loaded_weight.expand(n, k // _GROUP_SIZE)
-            ok = loader(param, loaded_weight, weight_name, shard_id, expert_id, return_success=True)
+            ok = load(param, loaded_weight, weight_name, shard_id, expert_id, return_success=True)
             if ok:
-                self._missing.discard((expert_id, shard_id, kind))
+                missing.discard((expert_id, shard_id, kind))
             return ok if return_success else None
 
-        return load
+        if not isinstance(loader, MethodType):
+            return wraps(loader)(partial(checked, loader))
+        unbound = loader.__func__
+
+        @wraps(unbound)
+        def load(layer, *args, **kwargs):
+            return checked(unbound.__get__(layer), *args, **kwargs)
+
+        return MethodType(load, loader.__self__)
 
     def process_weights_after_loading(self, layer):
         if self._missing:

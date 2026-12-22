@@ -246,3 +246,42 @@ def test_triton_layout_with_core_tp_loader(monkeypatch, rank):
                 actual = param[0] if shard == "w2" else param[0].chunk(2)[int(shard == "w3")]
                 assert torch.equal(actual, expected)
     assert not method._missing
+
+
+def test_reload_metadata_releases_layer_and_rebinds_loader(monkeypatch):
+    import gc
+    import inspect
+    import weakref
+
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        get_layerwise_info, record_metadata_for_reloading,
+    )
+    from vllm.model_executor.model_loader.reload.sanitize import restore_layer_refs
+
+    _, experts = setup(monkeypatch)
+
+    class Layer(torch.nn.Module):
+        def weight_loader(self, param, loaded_weight, weight_name, shard_id, expert_id,
+                          return_success=False):
+            self.loaded = (weight_name, shard_id, expert_id)
+            return return_success
+
+    layer = Layer()
+    layer.weight = torch.nn.Parameter(torch.ones(1))
+    method = layer.quant_method = owner.Glm53PackedMethod(experts.moe_config)
+    method._missing = {(0, "w2", "packed")}
+    method.prepared_weight = layer.weight
+    layer.weight.weight_loader = method._track(layer.weight_loader, "w2_weight_packed")
+    record_metadata_for_reloading(layer)
+    meta = get_layerwise_info(layer).restore_metadata[0]["weight"]
+    refs = [weakref.ref(x) for x in (layer, layer.weight, method)]
+    del method, layer
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+    replacement = Layer()
+    restore_layer_refs(meta, replacement)
+    assert inspect.signature(meta.weight_loader) == inspect.signature(replacement.weight_loader)
+    packed = torch.empty(6144, 256, dtype=torch.int32, device="meta")
+    assert meta.weight_loader(meta, packed, "w2_weight_packed", "w2", 0, return_success=True)
+    assert replacement.loaded == ("w2_weight_packed", "w2", 0)
