@@ -9,14 +9,14 @@ import runpy
 import sys
 import traceback
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from vllm_hcu.patch._diagnostics import display_path, import_target
 from vllm_hcu.patch.import_coordinator import ExactImportCoordinator
-from vllm_hcu.patch.runtime_state import PatchRegistry
+from vllm_hcu.patch.runtime_state import PatchRegistry, run_patch
 from vllm_hcu.patch.worker.core_fix._common import (
     PatchCompatibilityError,
     load_exact_module,
@@ -94,6 +94,7 @@ def test_nested_exception_display(loader):
     rendered = "".join(traceback.format_exception(type(error), error, error.__traceback__))
     assert TARGET_MODULE not in rendered
     assert "initialization failed" in rendered
+    assert display_path(TARGET_MODULE) in rendered
 
 
 def test_report_preserves_distinct_records_and_internal_keys():
@@ -310,3 +311,71 @@ def test_neutral_error_in_backend_frame(monkeypatch, field):
     rendered = "".join(traceback.format_exception(caught.value))
     assert symbol not in rendered
     assert display_path(rendered) == rendered
+
+
+@pytest.mark.parametrize("lookup", ["amdsmi_", "amdsmiX"])
+def test_attribute_suggestions_are_detached(monkeypatch, lookup):
+    namespace = SimpleNamespace(amdsmi=1)
+
+    def load(name):
+        return getattr(namespace, lookup)
+
+    monkeypatch.setattr(importlib, "import_module", load)
+    with pytest.raises(AttributeError) as caught:
+        import_target(TARGET_MODULE)
+    assert caught.value.obj is None
+    output = "".join(traceback.format_exception(caught.value))
+    assert display_path(output) == output
+    assert "Did you mean" not in output
+
+
+@pytest.mark.parametrize("mode", ["explicit", "implicit", "suppressed", "cycle"])
+def test_patch_failure_keeps_visible_loader_details(mode):
+    detail = f"{TARGET_MODULE}: undefined symbol: hipMemCreate"
+
+    def apply():
+        try:
+            raise OSError(2, detail)
+        except OSError as cause:
+            failure = ImportError(f"initialization failed for {TARGET_MODULE}")
+            if mode == "suppressed":
+                raise failure from None
+            if mode == "implicit":
+                raise failure
+            if mode == "cycle":
+                cause.__cause__ = failure
+            raise failure from cause
+
+    with pytest.raises(ImportError) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply, registry=PatchRegistry())
+    output = "".join(traceback.format_exception(caught.value))
+    assert display_path(output) == output
+    cause = caught.value.__cause__
+    if mode == "suppressed":
+        assert cause is None
+        assert "hipMemCreate" not in output
+    else:
+        assert isinstance(cause, OSError) and cause.errno == 2
+        assert cause.__cause__ is None and cause.__traceback__ is None
+        assert "undefined symbol: hipMemCreate" in output
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="requires instruction positions")
+def test_backend_name_on_continuation_line(monkeypatch):
+    def fail():
+        raise RuntimeError("kernel unavailable")
+
+    def load(name):
+        return getattr(
+            namespace,
+            "qwen4_exp_amd_ple_ngram_embedding",
+        )()
+
+    namespace = SimpleNamespace(qwen4_exp_amd_ple_ngram_embedding=fail)
+    monkeypatch.setattr(importlib, "import_module", load)
+    with pytest.raises(RuntimeError, match="kernel unavailable") as caught:
+        import_target(TARGET_MODULE)
+    frames = traceback.extract_tb(caught.value.__traceback__)
+    assert not any(frame.name == "load" for frame in frames)
+    output = "".join(traceback.format_exception(caught.value))
+    assert display_path(output) == output
