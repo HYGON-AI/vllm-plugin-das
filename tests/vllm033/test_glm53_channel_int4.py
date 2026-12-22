@@ -180,6 +180,63 @@ def test_loader_requires_every_projection_and_full_tp_source(monkeypatch):
             method.process_weights_after_loading(layer)
 
 
+@pytest.mark.parametrize("rank", range(8))
+def test_w4a8_rejects_late_checkpoint_writes(monkeypatch, rank):
+    import vllm.config as config
+    from hcu_vllm_das.models.hy_v4_flash import aiter_w4a8_moe as aiter, w4a8
+
+    cfg, layer = setup(monkeypatch, flash=True)
+    cfg.compilation_config = NS(cudagraph_mode=owner.CUDAGraphMode.NONE)
+    monkeypatch.setattr(config, "get_current_vllm_config", lambda: cfg)
+    monkeypatch.setattr(w4a8, "get_current_vllm_config", lambda: cfg)
+    # Stub device and vendor calls; keep Core's TP loader,
+    # CT conversion, FP32 scale compensation and runtime parameter bindings.
+    monkeypatch.setattr(aiter, "_device_supported", lambda weight: True)
+    monkeypatch.setattr(aiter, "_vendor_api", lambda: NS(prepare=lambda a, b, plan: (a, b)))
+    monkeypatch.setattr(owner.Glm53PackedMethod, "_config_for_tokens", lambda self, n: None)
+    moe = layer.moe_config
+    moe.tp_rank, moe.tp_shard_with_padding, moe.is_act_and_mul = rank, False, True
+    moe.hidden_dim, moe.intermediate_size_per_partition = 256, 128
+    moe.num_logical_experts = moe.num_local_experts = moe.experts_per_token = 1
+    moe.ep_size = moe.dp_size = moe.pcp_size = moe.max_num_tokens = 1
+    moe.is_sequence_parallel = layer.apply_router_weight_on_input = False
+    moe.swiglu_alpha = moe.swiglu_beta = layer.swiglu_limit = None
+    layer._fused_shared_expert_quantizer = None
+    layer.expert_map_manager = NS(map_global_to_local=lambda i: i)
+    layer.quant_config = owner.Glm53PackedConfig.from_config(checkpoint())
+    method = layer.quant_method = owner.Glm53PackedMethod(moe)
+    method.create_weights(layer, 1, moe.hidden_dim, moe.intermediate_size_per_partition,
+                          torch.bfloat16, weight_loader=layer.weight_loader)
+
+    writes = []
+    hidden = moe.hidden_dim
+    full_i = moe.intermediate_size_per_partition * moe.tp_size
+    for shard, stem, n, k in (("w1", "w13", full_i, hidden), ("w2", "w2", hidden, full_i),
+                              ("w3", "w13", full_i, hidden)):
+        for kind, src in (("scale", torch.ones(n, 1, dtype=torch.bfloat16)),
+                          ("packed", torch.zeros(n, k // 8, dtype=torch.int32)),
+                          ("shape", torch.tensor([n, k], dtype=torch.int32))):
+            name = f"{stem}_weight_{kind}"
+            param = getattr(layer, name)
+            assert param.weight_loader(param, src, name, shard, 0, return_success=True)
+            writes.append((param, src, name, shard))
+
+    method.process_weights_after_loading(layer)
+    assert method._prepared.w1_scale.data_ptr() == layer.w13_weight_scale.data_ptr()
+    assert method._prepared.w2_scale.data_ptr() == layer.w2_weight_scale.data_ptr()
+    assert torch.all(method._prepared.w1_scale == 1 / 16)
+    assert torch.all(method._prepared.w2_scale == 1 / 16)
+    for param, src, name, shard in writes:
+        before = param.view(torch.uint8).clone()
+        with pytest.raises(ValueError, match="already processed"):
+            param.weight_loader(param, src, name, shard, 0, return_success=True)
+        assert torch.equal(param.view(torch.uint8), before)
+        assert not hasattr(param, "_glm_loaded_shards")
+    assert aiter._identity(layer) == method._lifecycle
+    with pytest.raises(NotImplementedError, match="requires restart"):
+        method.validate_weight_update(layer, operation="reload")
+
+
 def test_w4a16_preserves_source_and_expands_only_channel_scales(monkeypatch):
     _, layer = setup(monkeypatch)
     q = checkpoint()

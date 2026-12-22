@@ -192,13 +192,21 @@ class _CheckpointInputs:
     def process_weights_after_loading(self, layer):
         # Each of the three input kinds needs w1 and w3 in w13, and w2
         # separately. Consume all receipts before packing, even on failure.
+        inputs = tuple(self._inputs(layer))
         missing = 0
-        for name, param in self._inputs(layer):
+        for name, param in inputs:
             expected = self.moe.num_logical_experts * (2 if name.startswith("w13_") else 1)
             missing += expected - len(param.__dict__.pop("_glm_loaded_shards", ()))
         if missing:
             raise ValueError(f"GLM INT4 incomplete expert checkpoint ({missing} missing)")
-        return super().process_weights_after_loading(layer)
+        result = super().process_weights_after_loading(layer)
+        # AITER reuses the parameters with repacked weights and /16 scales;
+        # Triton may replace them with views. Seal both sets after success,
+        # not the loader: a fresh W4A16 meta restore must remain writable.
+        for name, param in inputs:
+            param._glm_processed = True
+            getattr(layer, name)._glm_processed = True
+        return result
 
 
 class Glm53W4A16Method(_CheckpointInputs, CompressedTensorsWNA16MoEMethod):
@@ -220,17 +228,6 @@ class Glm53W4A16Method(_CheckpointInputs, CompressedTensorsWNA16MoEMethod):
                 and layerwise.get_layerwise_info(layer).kernel_tensors is not None):
             return
         super()._setup_kernel(layer)
-
-    def process_weights_after_loading(self, layer):
-        inputs = tuple(self._inputs(layer))
-        result = super().process_weights_after_loading(layer)
-        # Core can restore runtime parameters before the last checkpoint chunk.
-        # Seal both sides of the int32 -> uint8 view, not the loader or method:
-        # the next reload reuses those with fresh tensors from the meta snapshot.
-        for name, param in inputs:
-            param._glm_processed = True
-            getattr(layer, name)._glm_processed = True
-        return result
 
 
 class Glm53PackedMethod(_CheckpointInputs, HYV4FlashAiterW4A8Method):
