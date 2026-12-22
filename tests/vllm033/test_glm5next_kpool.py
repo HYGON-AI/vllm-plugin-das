@@ -68,24 +68,25 @@ def test_other_profiles_retain_native(config, monkeypatch, case):
     assert not owner._eligible(config)
 
 
-@pytest.mark.parametrize("length", [8192, 8193, 16384, 65536])
+@pytest.mark.parametrize("length", [8192, 8193, 8194, 8195, 16384, 65536])
 def test_forward_uses_exact_core_arguments(config, monkeypatch, length):
     config.model_config.max_model_len = length
     native = owner.native
     call = Mock()
+    monkeypatch.setattr(native, "get_forward_context", lambda: NS(attn_metadata=None))
     monkeypatch.setattr(native, "sparse_attn_indexer_kpool", call)
     monkeypatch.setattr(native, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(native.CustomOp, "__init__", torch.nn.Module.__init__)
     cache = NS(prefix="layer.k", kv_cache=object())
     tail = NS(prefix="layer.tail", kv_cache=object())
-    layer = owner.HcuGlm5NextKpool(cache, 128, "ue8m0", 2048, 128, (length + 3) // 4,
+    layer = owner.HcuGlm5NextKpool(cache, 128, "ue8m0", 2048, 128, length // 4,
                                   4096, object(), tail_cache=tail)
     q = torch.empty(2, 32, 128)
     args = (object(), q, object(), object())
     kwargs = dict(gate_score=object(), compress_ape=object(), positions=object(), index_kpool=4)
     assert layer.forward_native(*args, **kwargs) is call.return_value
     received = call.call_args
-    assert received.args[11] == (length + 3) // 4
+    assert received.args[11] == length // 4
     call.reset_mock()
     monkeypatch.setattr(native.rocm_aiter_ops, "is_enabled", lambda: True)
     native.SparseAttnIndexerKpool.forward_hip(layer, *args, **kwargs)
@@ -137,3 +138,86 @@ def test_registration_is_process_local(case, monkeypatch):
     del registry[key]
     with pytest.raises(ExtensionCommitError, match="changed owner"):
         hook.check_health()
+
+
+@pytest.mark.parametrize("split", [4095, 4096, 4097, 4098])
+def test_prefill_resumes_each_request_from_its_own_tail(config, monkeypatch, split):
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadata, DeepseekV32IndexerPrefillMetadata,
+    )
+
+    # The request follows another request in the same prefill batch. A local
+    # row >= 3 is not proof that all four tokens belong to the same request.
+    n = 8190
+    key = torch.arange(n).view(-1, 1).float()
+    saved = torch.full((3, 2, 4, 1), -99.)
+    written = torch.full((n // 4, 4), -1.)
+
+    def compress(cache, keys, scores, ape, slots, *, write_mask, **kwargs):
+        assert torch.equal(scores[write_mask], keys[write_mask] + 17)
+        cache[slots[write_mask]] = keys[write_mask, :, 0]
+
+    native = owner.native
+    monkeypatch.setattr(native, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(native.CustomOp, "__init__", torch.nn.Module.__init__)
+    monkeypatch.setattr(native, "current_platform", NS(fp8_dtype=lambda: torch.uint8))
+    monkeypatch.setattr(native, "current_workspace_manager",
+                        lambda: NS(get_simultaneous=lambda *specs: (None, None)))
+    monkeypatch.setattr(native.kpool_ops, "kpool_compress_and_write_cache", compress)
+    monkeypatch.setattr(native.kpool_ops, "kpool_seed_tail_cache", Mock())
+    cache = NS(prefix="k", kv_cache=written)
+    tail = NS(prefix="t", kv_cache=saved)
+    layer = owner.HcuGlm5NextKpool(cache, 128, "ue8m0", 2048, 128, n // 4,
+                                  n, torch.empty(n, 1), tail_cache=tail)
+    for start, end in [(0, split), (split, n)]:
+        positions = torch.arange(start, end)
+        slots = torch.where(positions % 4 == 3, positions // 4, -1)
+        tail_slots = 8 + positions % 4
+        rows = key[start:end]
+        if start:
+            # Three rows from a different request, plus a padded row.
+            slots = torch.cat((torch.full((4,), -1), slots))
+            tail_slots = torch.cat((torch.tensor([-1, 4, 5, 6]), tail_slots))
+            rows = torch.cat((torch.full((4, 1), -100.), rows))
+
+        def meta(mapping):
+            return DeepseekV32IndexerMetadata(
+                seq_lens=torch.tensor([end]), max_seq_len=end, slot_mapping=mapping,
+                num_decodes=0, num_decode_tokens=0, num_prefills=2 if start else 1,
+                num_prefill_tokens=len(rows), prefill=DeepseekV32IndexerPrefillMetadata(
+                    chunks=[], max_prefill_seq_len=end))
+
+        ctx = NS(attn_metadata={"k": meta(slots), "t": meta(tail_slots)})
+        monkeypatch.setattr(native, "get_forward_context", lambda: ctx)
+        layer.forward_native(rows, torch.empty(len(rows), 32, 1), rows, None,
+                             gate_score=rows + 17, compress_ape=object(), index_kpool=4)
+        for i in range(end - 4, end):
+            saved[2, 0, i % 4] = key[i]
+            saved[2, 1, i % 4] = key[i] + 17
+    assert torch.equal(written.flatten(), key[:n // 4 * 4, 0])
+
+
+@pytest.mark.parametrize("length", [32768, 65536])
+@pytest.mark.parametrize("skip", [False, True])
+def test_prefill_tiles_bound_head_scores_without_regather(length, skip):
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerPrefillChunkMetadata
+
+    rows = torch.arange(8192)
+    chunk = DeepseekV32IndexerPrefillChunkMetadata(
+        block_table=None, cu_seqlen_ks=rows, cu_seqlen_ke=rows + 1,
+        cu_seq_lens=None, token_to_seq=None, total_seq_lens=length // 4,
+        max_seqlen_k=length // 4, token_start=7, token_end=8199,
+        num_reqs=2, skip_kv_gather=skip)
+    tiles = list(owner._tiles(chunk, 32, 512 * 1024**2))
+    assert tiles[0].skip_kv_gather == skip and all(t.skip_kv_gather for t in tiles[1:])
+    assert [t.token_start for t in tiles] == [7] + [t.token_end for t in tiles[:-1]]
+    assert tiles[-1].token_end == 8199 and chunk.token_start == 7
+    assert torch.equal(torch.cat([t.cu_seqlen_ks for t in tiles]), rows)
+    assert torch.equal(torch.cat([t.cu_seqlen_ke for t in tiles]), rows + 1)
+    assert all(4 * 32 * (t.token_end - t.token_start) * t.total_seq_lens * 4
+               <= 512 * 1024**2 for t in tiles)
+
+
+def test_too_small_logits_budget_rejects_before_scoring():
+    with pytest.raises(ValueError, match="one query row"):
+        list(owner._tiles(NS(total_seq_lens=16384), 32, 1))
