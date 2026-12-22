@@ -166,9 +166,10 @@ FP8 outputs before comparing speed.
 
 For 4096 through 8192 contiguous rows and a SwiGLU limit of 10, EP can
 share sorting and input quantization across all four tiles. Each tile still
-uses two AITER W4A8 GEMMs. Check for four `_local_act_quant` launches per
-routed layer on the prefill trace. This kernel rounds to BF16 before INT8
-quantization. Check both values and scales on local and masked rows. Keep
+uses two AITER W4A8 GEMMs. On each TP4 + EP4 worker, check for four
+`_local_act_quant` launches per routed layer per prefill step, one per
+tile. The kernel rounds to BF16 before INT8 quantization. Check both
+values and scales on local and masked rows. Keep
 the default AITER quantizer and disable tuning overrides for this test.
 If prequantized Marlin inputs are unavailable, the block sizes differ or
 the quantizer is overridden, expect the original per-tile AITER calls.
@@ -180,9 +181,10 @@ Compare with the same TP4+EP4 profile and identical graph capture sizes.
 For TP4 without EP, keep all 512 experts on each worker with a local width
 of 384. The fused path accepts 96 through 8192 contiguous token rows with
 the default AITER quantizer, top-16 routing and a SwiGLU limit of 10.
-Expect one `_local_act_quant` launch per routed layer. For 16 requests
-and DFly5, check the actual 96-row FULL replay. Capture and replay with
-different inputs and compare both INT8 values and FP32 scales. Include
+On each TP4 worker without EP, expect one `_tp4_act_quant` launch per
+routed layer per step. For 16 requests and DFly5, check the actual
+96-row FULL replay. Capture and replay with different inputs and compare
+both INT8 values and FP32 scales. Include
 4069 and 4070 rows to exercise the HIP and Triton rounding rules on either
 side of the 25 million element switch. Repeat with overridden quantization
 settings to check the fallback.
