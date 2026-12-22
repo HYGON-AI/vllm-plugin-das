@@ -116,6 +116,30 @@ def test_mooncake_metadata_separates_recv_send_and_groups_recv_by_engine(
     assert metadata.reqs_to_send == {"prefill-1": ("xfer-3", [[7, 8]])}
 
 
+@pytest.mark.parametrize("key", ["remote_engine_id", "remote_bootstrap_addr", "transfer_id"])
+@pytest.mark.parametrize("invalid", [None, "", "  ", []])
+def test_invalid_pull_never_reserves_or_notifies(mooncake_module, key, invalid):
+    scheduler = _scheduler(mooncake_module, role="consumer")
+    params = dict(do_remote_prefill=True, transfer_id="transfer",
+                  remote_engine_id="producer", remote_bootstrap_addr="host:8800")
+    if invalid is None:
+        del params[key]
+    else:
+        params[key] = invalid
+    for admitted in (False, True):
+        request = _request("decoder")
+        request.kv_transfer_params = params
+        if admitted:
+            scheduler.on_new_request(request)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert not request.kv_transfer_params["do_remote_prefill"]
+        scheduler.update_state_after_alloc(request, _Blocks([1]), 0)
+    scheduler.request_finished(_request("aborted", **params), ())
+    assert not scheduler.build_connector_meta(SimpleNamespace()).reqs_to_recv
+    assert not scheduler._queued_pulls
+    assert params["do_remote_prefill"]
+
+
 def test_mooncake_remote_prefill_state_moves_to_metadata_once(
     mooncake_module,
 ) -> None:

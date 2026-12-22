@@ -1232,16 +1232,24 @@ class MooncakeConnectorScheduler:
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode") and self._has_mamba:
             self._truncate_mamba_request_for_prefill(request)
-        if (params and params.get("do_remote_prefill") and params.get("transfer_id")
-                and "remote_engine_id" in params and "remote_bootstrap_addr" in params):
+        if params and params.get("do_remote_prefill"):
             # A sibling already in the waiting queue can outlive the RPC
             # timeout. Give each child a private flag before any allocation.
             request.kv_transfer_params = params.copy()
-            if self._pull_dispatched(params):
+            if not self._valid_pull(params) or self._pull_dispatched(params):
                 request.kv_transfer_params["do_remote_prefill"] = False
             else:
                 key = (params["remote_engine_id"], params["transfer_id"])
                 self._queued_pulls.setdefault(key, []).append(request.kv_transfer_params)
+
+    @staticmethod
+    def _valid_pull(params: dict[str, Any]) -> bool:
+        # The scheduler cannot undo an async KV reservation at allocation
+        # time. Only promise a pull if we can construct its metadata.
+        return all(
+            isinstance(params.get(key), str) and params[key].strip()
+            for key in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
+        )
 
     def _pull_dispatched(self, params: dict[str, Any]) -> bool:
         now = time.monotonic()
@@ -1281,7 +1289,7 @@ class MooncakeConnectorScheduler:
         if params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
             assert not self.is_kv_producer
-            if self._pull_dispatched(params):
+            if not self._valid_pull(params) or self._pull_dispatched(params):
                 # Fall back before reserving external blocks. Sampling
                 # children can share the original kv_transfer_params dict.
                 request.kv_transfer_params = dict(params, do_remote_prefill=False)
@@ -1313,10 +1321,7 @@ class MooncakeConnectorScheduler:
 
         if params.get("do_remote_prefill"):
             assert not self.is_kv_producer
-            if all(
-                p in params
-                for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
-            ):
+            if self._valid_pull(params):
                 # If remote_blocks and num_external_tokens = 0, we have
                 # a full prefix cache hit on the D worker. We need to call
                 # send_notif in _read_blocks to free the memory on the P.
@@ -1415,7 +1420,7 @@ class MooncakeConnectorScheduler:
             # we must add empty block_ids to _reqs_need_recv so that our
             # worker side will notify and free blocks in the prefill instance.
             assert not self.is_kv_producer
-            if not self._pull_dispatched(params):
+            if self._valid_pull(params) and not self._pull_dispatched(params):
                 self._reqs_need_recv[request.request_id] = (request, [])
             request.kv_transfer_params = dict(params, do_remote_prefill=False)
             return False, None
