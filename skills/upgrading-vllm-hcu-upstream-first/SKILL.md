@@ -984,8 +984,10 @@ and load into FP32 storage. Test a checkpoint missing an entire expert layer
 through Core's layerwise finalizer. Core 0.33 skips the quantization callback
 in that case, so the layer's reload record must reject reuse of old weights.
 After a failed in-place reload, reload the full model before serving.
-Reject `sharded_rdt` before creating channel-FP8 experts. Its dry run and
-scatter do not supply the per-expert weight and scale records used here.
+Reject `sharded_rdt` and `sparse_nccl` before creating channel-FP8 experts.
+RDT skips per-expert load records. Sparse NCCL writes checkpoint indices
+directly into shuffled weights and scales. Use a full checkpoint reload
+to repack both tensors.
 Check decode and prefill with their actual token counts. Only execution
 plans matching the packed M=1 layout may run, without repacking during forward.
 

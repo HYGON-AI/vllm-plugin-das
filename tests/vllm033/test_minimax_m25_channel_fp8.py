@@ -254,14 +254,15 @@ def test_partial_load_fails_before_packing_or_mutating_owners(monkeypatch, fault
     assert method.moe_kernel is kernel and method.prepared is (previous if reload else None)
 
 
-def test_reject_sharded_rdt_before_creating_experts(monkeypatch):
-    config = SimpleNamespace(weight_transfer_config=SimpleNamespace(backend="sharded_rdt"))
+@pytest.mark.parametrize("backend", ["sharded_rdt", "sparse_nccl"])
+def test_reject_unsafe_transfer_before_creating_experts(monkeypatch, backend):
+    config = SimpleNamespace(weight_transfer_config=SimpleNamespace(backend=backend))
     monkeypatch.setattr(candidate, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(candidate, "adapter_module", lambda _: SimpleNamespace(op_disabled=lambda _: False))
     monkeypatch.setattr(candidate, "_validate_moe", lambda _: None)
     preflight = Mock(side_effect=AssertionError("unexpected expert construction"))
     monkeypatch.setattr(candidate, "require_update_preflight", preflight)
-    with pytest.raises(ValueError, match="sharded_rdt"):
+    with pytest.raises(ValueError, match=backend):
         candidate.MiniMaxM2ChannelMethod(None, None, None)
     preflight.assert_not_called()
     config.weight_transfer_config.backend = "nccl"

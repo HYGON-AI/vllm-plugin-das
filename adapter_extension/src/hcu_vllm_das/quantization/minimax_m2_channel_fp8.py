@@ -154,11 +154,12 @@ def _require_aiter_experts():
         raise ValueError("MiniMax M2.5 channel FP8 AITER operator is disabled")
     context = get_current_vllm_config_or_none()
     transfer = getattr(context, "weight_transfer_config", None)
-    if _field(transfer, "backend") == "sharded_rdt":
-        # RDT's dry run and direct scatter bypass the per-shard loaders.
-        # Reject before any parameters are moved to meta for the copy plan.
+    backend = _field(transfer, "backend")
+    if backend in ("sharded_rdt", "sparse_nccl"):
+        # RDT scatters directly and sparse NCCL patches checkpoint coordinates
+        # in place. Both bypass repacking shuffled expert weights and scales.
         raise ValueError(
-            "MiniMax M2.5 channel FP8 AITER does not support sharded_rdt. "
+            f"MiniMax M2.5 channel FP8 AITER does not support {backend}. "
             "Use a full checkpoint reload with expert weights and scales."
         )
     offload = getattr(context, "offload_config", None)
