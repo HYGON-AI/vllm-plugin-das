@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Per-run scheduler budget and prefix receipts for the isolated PCP benchmark."""
+"""Per-run scheduler budget and request receipts for the isolated PCP benchmark."""
 
 import json
 import os
@@ -37,12 +37,7 @@ class PrefillAuditAsyncScheduler(AsyncScheduler):
 
         plan = super().schedule(*args, **kwargs)
         self.calls += 1
-        tags = {}
-        for req_id in plan.num_scheduled_tokens:
-            match = WARMUP.match(req_id)
-            if match:
-                tags[req_id] = match.group(1)
-        if not tags:
+        if not plan.num_scheduled_tokens:
             return plan
 
         starts = {r.req_id: (r.num_computed_tokens, "new") for r in plan.scheduled_new_reqs}
@@ -52,7 +47,12 @@ class PrefillAuditAsyncScheduler(AsyncScheduler):
         rows = []
         for req_id, tokens in plan.num_scheduled_tokens.items():
             computed, origin = starts.get(req_id, (None, None))
-            rows.append(dict(id=tags.get(req_id), computed=computed, origin=origin, tokens=tokens))
+            match = WARMUP.match(req_id)
+            # Preserve the prefix driver's tag and distinguish every timed
+            # request, including continuations of a chunked suffix.
+            rows.append(dict(id=match.group(1) if match else req_id,
+                             cache_salt=self.requests[req_id].cache_salt,
+                             computed=computed, origin=origin, tokens=tokens))
         receipt = dict(step=self.calls, wall_ns=time.time_ns(),
                        token_budget=self.max_num_scheduled_tokens, rows=rows)
         with self.receipts.open("a") as out:

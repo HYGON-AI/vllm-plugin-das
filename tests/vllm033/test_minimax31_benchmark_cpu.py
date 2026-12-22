@@ -107,28 +107,121 @@ def test_decode_requires_fixed_schedule(tmp_path, decode_run, missing):
         api["decode"](ref, tmp_path, 0.05)
 
 
-def test_strict_prefill_checks_all_metrics(tmp_path):
-    ref = tmp_path / "reference"
-    run = tmp_path / "run"
+@pytest.fixture
+def prefill_runs(tmp_path):
+    ref = tmp_path / "reference/measurement"
+    run = tmp_path / "run/measurement"
     row = dict(id="case", bs=1, completed=1, rate=1, rows_sha256="a", cache_min=131072,
                input_throughput=100, mean_ttft_ms=100, p95_ttft_ms=100)
     client = dict(native_serving_sha256="a", original_backend_source_sha256="b",
                   adapted_backend_source_sha256="c")
-    req = dict(id=1, prompt_tokens=147456, cached_tokens=131072, completion_tokens=1,
+    req = dict(id=0, prompt_tokens=147456, cached_tokens=131072, completion_tokens=1,
                success=True)
     for root in (ref, run):
-        (root / "case").mkdir(parents=True)
+        case = root / "case"
+        case.mkdir(parents=True)
+        (root / "summary.json").write_text(json.dumps([row]))
         (root / "client_provenance.json").write_text(json.dumps(client))
-        (root / "case/requests.json").write_text(json.dumps([req]))
-    budget = dict(prewarm_budget=65536, suffix_budget=49152,
-                  steps=[dict(computed=c, tokens=65536, token_budget=65536) for c in (0, 65536)])
-    (run / "case/scheduler_budget.json").write_text(json.dumps(budget))
-    (ref / "summary.json").write_text(json.dumps([row]))
+        (case / "requests.json").write_text(json.dumps([req]))
+        salt = root.parent.name
+        (case / "measurement.json").write_text(json.dumps(dict(id="case", cache_salt=salt)))
+        warm = "pfwarm-" + "a" * 32
+        steps = []
+        prefix = []
+        for i, (req_id, computed, tokens) in enumerate([
+            (warm, 0, 65536), (warm, 65536, 65536),
+            ("timed", 131072, 4096), ("timed", 135168, 12288),
+        ]):
+            item = dict(id=req_id, computed=computed, tokens=tokens, cache_salt=salt,
+                        origin="new" if i % 2 == 0 else "cached")
+            step = dict(step=i + 1, token_budget=65536 if i < 2 else 49152)
+            steps.append(dict(step, rows=[item]))
+            if i < 2:
+                prefix.append(dict(item, **step))
+        (root.parent / "audit.jsonl").write_text("".join(json.dumps(s) + "\n" for s in steps))
+        budget = dict(request_id=warm, prewarm_budget=65536, suffix_budget=49152, steps=prefix)
+        (case / "scheduler_budget.json").write_text(json.dumps(budget))
+    return ref, run
+
+
+def test_strict_prefill_checks_all_metrics(prefill_runs):
+    ref, run = prefill_runs
+    row, = api["read"](ref / "summary.json")
     for throughput, p95, code in [(95, 105, 0), (94, 105, 1), (95, 106, 1)]:
         actual = dict(row, input_throughput=throughput, p95_ttft_ms=p95)
         (run / "summary.json").write_text(json.dumps([actual]))
         report = compare_cli("prefill", ref, "--strict", run=run, code=code)
         assert report["qualified"] == (code == 0)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("change", [
+    "missing", "prefix_only", "first_budget", "later_budget", "incomplete",
+    "wrong_case", "duplicate", "gap", "extra_request", "over_budget",
+])
+def test_prefill_requires_actual_suffix_budget(prefill_runs, side, change):
+    path = prefill_runs[side].parent / "audit.jsonl"
+    steps = [json.loads(line) for line in path.read_text().splitlines()]
+    last = steps[-1]["rows"][0]
+    if change == "missing":
+        path.unlink()
+    elif change == "prefix_only":
+        steps = steps[:2]
+    elif change == "first_budget":
+        steps[2]["token_budget"] = 65536
+    elif change == "later_budget":
+        steps[-1]["token_budget"] = 65536
+    elif change == "incomplete":
+        last["tokens"] -= 1
+    elif change == "wrong_case":
+        last["cache_salt"] = "other"
+    elif change == "duplicate":
+        steps.append(steps[-1])
+    elif change == "gap":
+        last["computed"] -= 1
+    elif change == "extra_request":
+        steps[-1]["rows"].append(dict(last, id="other", origin="new", computed=131072, tokens=16384))
+    elif change == "over_budget":
+        steps[-1]["rows"].extend(dict(last, id=str(i), origin="new", computed=131072, tokens=16384)
+                                 for i in range(3))
+    if path.exists():
+        path.write_text("".join(json.dumps(s) + "\n" for s in steps))
+    with pytest.raises(ValueError, match="scheduler"):
+        api["prefill"](*prefill_runs, 0.05)
+
+
+def test_scheduler_records_timed_requests(prefill_runs, monkeypatch):
+    """Round-trip the scheduler writer, including mixed new/cached suffix work."""
+    from types import SimpleNamespace
+
+    class Scheduler:
+        max_num_scheduled_tokens = 65536
+
+        def schedule(self, new, cached):
+            self.requests = {k: SimpleNamespace(cache_salt="run") for k in (*new, *cached)}
+            return SimpleNamespace(
+                num_scheduled_tokens={k: v[1] for k, v in {**new, **cached}.items()},
+                scheduled_new_reqs=[SimpleNamespace(req_id=k, num_computed_tokens=v[0])
+                                    for k, v in new.items()],
+                scheduled_cached_reqs=SimpleNamespace(req_ids=list(cached),
+                                                       num_computed_tokens=[v[0] for v in cached.values()]),
+            )
+
+    monkeypatch.setitem(sys.modules, "vllm.v1.core.sched.async_scheduler",
+                        SimpleNamespace(AsyncScheduler=Scheduler))
+    _, run = prefill_runs
+    log = run.parent / "audit.jsonl"
+    log.unlink()
+    monkeypatch.setenv("MINIMAX_PREFILL_SCHEDULE_AUDIT", str(log))
+    scheduler = runpy.run_path(str(BENCH / "prefill_schedule_audit.py"))["PrefillAuditAsyncScheduler"]()
+    warm = "cmpl-pfwarm-" + "a" * 32 + "-0"
+    scheduler.schedule({warm: (0, 65536)}, {})
+    scheduler.schedule({}, {warm: (65536, 65536)})
+    scheduler.budget.write_text("49152")
+    scheduler.schedule({"a": (131072, 4096)}, {})
+    scheduler.schedule({"b": (131072, 16384)}, {"a": (135168, 12288)})
+    requests = api["read"](run / "case/requests.json")
+    api["validate_budget"](run / "case", api["scheduler_audit"](run), {0: requests[0], 1: requests[0]})
 
 
 def test_equal_score_can_hide_regressions(tmp_path):
@@ -154,25 +247,102 @@ def test_equal_score_can_hide_regressions(tmp_path):
         api["quality"](ref, tmp_path)
 
 
-@pytest.mark.parametrize("mode,total,required", [("enabled", 164, 156), ("disabled", 32, 32)])
-def test_strict_quality(tmp_path, mode, total, required):
+def generation_receipts(root, bs, tasks):
+    matrix = {str(bs): dict(case=bs, completed=len(tasks))}
+    (root / "matrix_second.json").write_text(json.dumps(matrix))
+    rows = [dict(task_id=t, output_ids=[i], finish_reason="stop") for i, t in enumerate(tasks)]
+    (root / "generated.json").write_text(json.dumps(rows))
+    rendered = [dict(task_id=t, finish_reason="stop", completion_tokens=1,
+                     message=dict(content=t)) for t in tasks]
+    (root / "rendered.json").write_text(json.dumps(dict(rows=rendered)))
+    for wave, start in enumerate(range(0, len(tasks), bs)):
+        for rank in range(8):
+            partial = dict(completed=rows[start:start + bs][rank::8])
+            (root / f"rank{rank}.wave{wave}.partial.json").write_text(json.dumps(partial))
+
+
+def quality_run(tmp_path, bs, passed):
+    mode, total = ("enabled", 164) if bs else ("disabled", 32)
     ref = tmp_path / "reference.json"
+    run = tmp_path / "score"
+    run.mkdir(exist_ok=True)
     base = dict(total=total, completed=total, passed=total, failed_ids=[], thinking_mode=mode,
                 reasoning_present=total if mode == "enabled" else 0, evalscope="test",
                 evaluator_sha="a", extractor_sha="b", parser_sha=None)
     ref.write_text(json.dumps(base))
     tasks = [f"HumanEval/{i}" for i in range(total)]
+    if bs:
+        generation_receipts(tmp_path, bs, tasks)
+    summary = dict(base, passed=passed, failed_ids=tasks[passed:])
+    (run / "summary.json").write_text(json.dumps(summary))
+    (run / "samples.jsonl").write_text("\n".join(
+        json.dumps(dict(task_id=t, completion=t, finish_reason="stop",
+                        result=dict(task_id=t, passed=i < passed))) for i, t in enumerate(tasks)
+    ))
+    return ref, run
+
+
+@pytest.mark.parametrize("bs,waves", [(80, [80, 80, 4]), (128, [128, 36]), (None, None)])
+def test_strict_quality(tmp_path, bs, waves):
+    required = 156 if bs else 32
+    options = ["--batch-size", str(bs)] if bs else []
     for passed, code in [(required - 1, 1), (required, 0)]:
-        summary = dict(base, passed=passed, failed_ids=tasks[passed:])
-        (tmp_path / "summary.json").write_text(json.dumps(summary))
-        (tmp_path / "samples.jsonl").write_text("\n".join(
-            json.dumps(dict(task_id=t, result=dict(task_id=t, passed=i < passed)))
-            for i, t in enumerate(tasks)
-        ))
-        assert compare_cli("quality", ref)["passed"] == passed
-        report = compare_cli("quality", ref, "--strict", "--tolerance", "0.5", code=code)
+        ref, run = quality_run(tmp_path, bs, passed)
+        assert compare_cli("quality", ref, *options, run=run)["passed"] == passed
+        report = compare_cli("quality", ref, "--strict", *options, run=run, code=code)
         assert report["required"] == required
         assert report["qualified"] == (code == 0)
+        if bs:
+            assert report["batch_size"] == bs and report["waves"] == waves
+
+
+@pytest.mark.parametrize("bs,other", [(80, 128), (128, 80)])
+def test_quality_rejects_mismatched_batches(tmp_path, bs, other):
+    total = 164
+    ref, run = quality_run(tmp_path, bs, total)
+    base = api["read"](ref)
+    summary = api["read"](run / "summary.json")
+    with pytest.raises(ValueError, match="batch size"):
+        api["quality"](ref, run)
+    with pytest.raises(ValueError, match="batch size"):
+        api["quality"](ref, run, other)
+    assert api["quality"](run / "summary.json", run)["batch_size"] == bs
+    with pytest.raises(ValueError, match="batch size"):
+        api["quality"](run / "summary.json", run, other)
+    wrong_ref = tmp_path / f"score{other}.json"
+    wrong_ref.write_text(json.dumps(base))
+    with pytest.raises(ValueError, match="batch size"):
+        api["quality"](wrong_ref, run, bs)
+    ref.write_text(json.dumps(dict(base, batch_size=bs)))
+    assert api["quality"](ref, run)["batch_size"] == bs
+    with pytest.raises(ValueError, match="batch size"):
+        api["quality"](ref, run, other)
+    (run / "summary.json").write_text(json.dumps(dict(summary, bs=other)))
+    with pytest.raises(ValueError, match="batch size"):
+        api["quality"](ref, run)
+    (run / "summary.json").write_text(json.dumps(summary))
+    # Even a relabelled matrix cannot hide the wrong per-rank wave size.
+    ref.write_text(json.dumps(dict(base, batch_size=other)))
+    (tmp_path / "matrix_second.json").write_text(json.dumps({str(other): dict(case=other, completed=total)}))
+    with pytest.raises(ValueError, match="wave"):
+        api["quality"](ref, run)
+
+
+@pytest.mark.parametrize("change", ["missing", "extra", "swapped", "score"])
+def test_quality_checks_generation_evidence(tmp_path, change):
+    ref, run = quality_run(tmp_path, 80, 164)
+    path = tmp_path / "rank7.wave2.partial.json"
+    if change == "missing":
+        path.unlink()  # Even a rank with no final tasks must report completion.
+    elif change == "extra":
+        (tmp_path / "rank0.wave3.partial.json").write_text(path.read_text())
+    elif change == "swapped":
+        (tmp_path / "rank0.wave0.partial.json").write_text((tmp_path / "rank1.wave0.partial.json").read_text())
+    else:
+        path = run / "samples.jsonl"
+        path.write_text(path.read_text().replace('"completion": "HumanEval/0"', '"completion": "other"'))
+    with pytest.raises(ValueError, match="HumanEval"):
+        api["quality"](ref, run, 80)
 
 
 def test_projection_requires_a_strict_speedup():

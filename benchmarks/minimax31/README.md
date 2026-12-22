@@ -157,6 +157,19 @@ python "$CLIENT/run_prefill_budget_driver.py" "$MINIMAX_PREFILL_BUDGET_FILE" 491
 python "$BENCH/compare.py" prefill "$REFERENCE/official_53/measurement" "$RUN/measurement" --strict
 ```
 
+Keep `audit.jsonl` alongside each `measurement/` directory, including the
+reference. The audit scheduler records the active token budget and request
+spans on every nonempty step. The comparator joins these records to
+`measurement.json` by the unique cache salt and checks the warmup ID and
+steps against `scheduler_budget.json`. Every timed request must cover the
+16,384-token suffix starting at 131,072 without gaps or overlaps. Each
+suffix step must have a 49,152-token budget and stay within it, even when
+the scheduler splits a request across steps.
+
+Collect both sides with the same audit scheduler on an isolated server.
+Historical prefix-only receipts cannot establish the timed budget. Rerun
+such workloads before using them for acceptance.
+
 The client interpreter must have the matching native SGLang benchmark
 dependencies and access to the same files. The acceptance setup runs it
 in an isolated CPU-only environment.
@@ -255,7 +268,7 @@ bash scripts/score.sh results/prefill-quality 32
 python "$BENCH/compare.py" quality "$REFERENCE/score32.json" results/prefill-quality/score --strict || exit 1
 for bs in 80 128; do
     bash scripts/quality-packaged.sh "$CONTAINER" "$bs" "quality-bs$bs"
-    python "$BENCH/compare.py" quality "$REFERENCE/score$bs.json" "results/quality-bs$bs/score" --strict || exit 1
+    python "$BENCH/compare.py" quality "$REFERENCE/score$bs.json" "results/quality-bs$bs/score" --batch-size "$bs" --strict || exit 1
 done
 ```
 
@@ -263,6 +276,18 @@ Prefill uses greedy non-thinking chat completions with seed 42, two
 concurrent requests and a 4,096-token limit. Require 32 of 32. Decode
 uses the thinking prompt fixture, real generated completions and a
 16,384-token limit. Require at least 156 of 164 for each batch size.
+
+For Decode, pass the expected reference batch with `--batch-size` when
+using an exported score without a `batch_size` field. An archived
+`score/summary.json` can also supply it through the adjacent run's
+`matrix_second.json`. Conflicting labels fail validation. Preserve
+`matrix_second.json`, `generated.json`, `rendered.json` and all eight ranks'
+`rank<R>.wave<W>.partial.json` files beside the candidate's `score/`
+directory. The comparator checks task assignment and generated outputs
+for every wave, including empty final ranks. BS80 must yield 80, 80 and 4
+tasks. BS128 must yield 128 and 36. The report includes `batch_size` and
+`waves`. The 32-task non-thinking run does not use Decode batches.
+
 Execute generated Python only in the disposable CPU judge with networking
 disabled, read-only inputs and resource limits. Compare verdicts by task
 ID and retain newly failing, recovered and persistently failing IDs. A

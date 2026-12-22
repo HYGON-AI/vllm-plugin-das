@@ -242,6 +242,11 @@ and 35.02 microseconds. At M144 the first three fused projections were
 
 The November 23 11:27 reference uses logical MSA pages. Each full sweep includes 53 workloads and 1,347 requests with 147,456 input tokens per request. The two prefix chunks use 65,536 tokens each. The suffix budget is 49,152. The comparison checks each request ID, prompt length and cache hit count against the paired run.
 
+These historical sweeps recorded the configured suffix budget and observed
+prefix steps. They predate the per-request suffix audit. A new strict
+comparison requires fresh scheduler evidence for both sides as described
+in the [benchmark instructions](README.md).
+
 Reference summary SHA-256 is `f4d60eb7b68357c9aaed485c45583ec4b8d2797ce993ab46d7c311c51d0073a8`.
 
 ### Initial sweep
