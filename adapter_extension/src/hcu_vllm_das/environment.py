@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from functools import partial
 
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -27,6 +28,9 @@ _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _SHARED_OVERLAP_SWITCH = "HCU_DSV41_LL_SHARED_OVERLAP"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
+DSV41_SLO_SWITCH = "VLLM_HCU_DSV41_SLO_SCHEDULING"
+_TOP512 = "HCU_DSV41_PREFILL_TOP512"
+_top512_auto: bool | None = None
 _SPLIT_PD_SWITCH = "VLLM_HCU_FLASH_ATTN_SPLIT_PD"
 _VISION_POS_EMBED_REUSE_SWITCH = "VLLM_HCU_VISION_POS_EMBED_REUSE"
 _PREFILL_EP_IDLE_SWITCH = "VLLM_HCU_PREFILL_EP_IDLE"
@@ -262,6 +266,70 @@ def owns_prefill_compile_factor(vllm_envs: object) -> bool:
     )
 
 
+def _scheduler_only_factor() -> None:
+    """Keep scheduling policy out of graph identity.
+
+    Ray uses the registered names to copy explicit values from os.environ.
+    IndependentScheduler reads those values directly and applies its preset.
+    """
+    return None
+
+
+def configure_prefill_top512(device, producer: bool) -> None:
+    """Supply Adapter's process-wide default only on pure producer workers."""
+    global _top512_auto
+    if device.type != "cuda" or _top512_auto is False:
+        return
+    if _top512_auto is None and _TOP512 in os.environ:
+        return  # An explicit driver setting always wins.
+    if not producer or not optional_custom_ops_allowed():
+        # A mixed worker cannot opt in one reader without affecting the rest.
+        if _top512_auto and os.getenv(_TOP512) == "1":
+            del os.environ[_TOP512]
+        _top512_auto = False
+    elif _top512_auto is None:
+        os.environ[_TOP512] = "1"
+        _top512_auto = True
+
+
+def _prefill_kernel_factor(name: str) -> str:
+    if not optional_custom_ops_allowed():
+        return "0"
+    value = os.getenv(name)
+    if value is None or (name == _TOP512 and _top512_auto and value == "1"):
+        # FP4 auto-selection depends on the model/role. At AOT lookup time
+        # Core may not yet have installed the model's configuration.
+        return "1" if name == "AX_TRA160_EXACT_ROPE" else "auto"
+    return "1" if value == "1" else "0"
+
+
+# Use stable getter identities for repeated registration. Only the kernel
+# switches below can change the compiled prefill graph.
+_DSV41_PREFILL_OVERRIDES = {
+    DSV41_SLO_SWITCH: _scheduler_only_factor,
+    "AX_TRA155_SPF": _scheduler_only_factor,
+    "AX_PREFIX_MODE": _scheduler_only_factor,
+    "AX_TRA158_WAIT_S": _scheduler_only_factor,
+    "AX_SPF_MEDIUM_SLOT": _scheduler_only_factor,
+    "AX_SPF_SLACK": _scheduler_only_factor,
+    "AX_SPF_FAIR": _scheduler_only_factor,
+    "AX_SPF_COHORT": _scheduler_only_factor,
+    "AX_SPF_SLO": _scheduler_only_factor,
+    "AX_SPF_BALANCE": _scheduler_only_factor,
+    "AX_SPF_HEADROOM": _scheduler_only_factor,
+    "AX_SPF_MEDIUM_DEADLINE": _scheduler_only_factor,
+    **{
+        name: partial(_prefill_kernel_factor, name)
+        for name in (
+            "AX_TRA160_EXACT_ROPE",
+            "HCU_DSV41_PREFILL_SLOTS",
+            "HCU_DSV41_PREFILL_ROPE",
+            _TOP512,
+        )
+    },
+}
+
+
 def register_compile_factors(vllm_envs: object) -> None:
     """Include effective RMS and FP8 policy in normal and AOT cache keys.
 
@@ -289,6 +357,7 @@ def register_compile_factors(vllm_envs: object) -> None:
         _MASTER_SWITCH: optional_custom_ops_allowed,
         _SHARED_OVERLAP_SWITCH: shared_expert_overlap_mode,
         "VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE": shared_expert_overlap_mode,
+        **_DSV41_PREFILL_OVERRIDES,
     }
     # Validate every owner before publishing anything, including on re-entry.
     for name, getter in factors.items():

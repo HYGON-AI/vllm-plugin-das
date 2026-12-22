@@ -172,7 +172,7 @@ def initialize(cos_sin_cache):
     # Key the binding by actual eligibility. A skipped probe during graph
     # capture must not disable a later eager initialization of the same table.
     short_extend = (
-        os.environ.get("AX_TRA160_EXACT_ROPE") == "1"
+        os.environ.get("AX_TRA160_EXACT_ROPE", "1") == "1"
         and fp8_fusions_enabled()
         and cos_sin_cache.is_cuda and cos_sin_cache.is_contiguous()
         and _qualify_short_extend(cos_sin_cache.device)

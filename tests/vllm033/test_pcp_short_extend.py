@@ -101,7 +101,7 @@ def _fake_cuda_cos_sin(rows=4):
 
 
 @pytest.mark.parametrize("master", [None, "0", "1", " off "])
-@pytest.mark.parametrize("exact", ["0", "1"])
+@pytest.mark.parametrize("exact", [None, "0", "1"])
 @torch.inference_mode()
 def test_short_extend_switches_preserve_tiled_pcp(monkeypatch, master, exact):
     from unittest.mock import Mock
@@ -111,8 +111,11 @@ def test_short_extend_switches_preserve_tiled_pcp(monkeypatch, master, exact):
         monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     else:
         monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
-    monkeypatch.setenv("AX_TRA160_EXACT_ROPE", exact)
-    enabled = exact == "1" and master in (None, "1")
+    if exact is None:
+        monkeypatch.delenv("AX_TRA160_EXACT_ROPE", raising=False)
+    else:
+        monkeypatch.setenv("AX_TRA160_EXACT_ROPE", exact)
+    enabled = exact != "0" and master in (None, "1")
     probe = Mock(return_value=True)
     monkeypatch.setattr(pcp_q_rope, "_supports_table", lambda _: True)
     monkeypatch.setattr(pcp_q_rope, "load_operator", lambda: lambda *args: None)

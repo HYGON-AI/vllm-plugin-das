@@ -35,6 +35,37 @@ The kernel page is 64
 tokens. It neither copies nor replaces the official Flash forward method and
 does not require private HCU hooks in the Core.
 
+## DeepSeek V4.1 prefill defaults
+
+For AgentX on a synchronous LayerSplit Mooncake producer, set
+`VLLM_HCU_DSV41_SLO_SCHEDULING=1` to select the existing PCP8 SLO policy.
+It requires the V2 runner, DP1, chunked FCFS prefill and a 32768-token
+budget. The preset is off by default. It enables SPF, prefix probing,
+90-second aging, medium slots, slack, fairness, cohorts, SLO, balance
+and headroom. Explicit legacy settings take precedence and must satisfy
+the existing dependency checks. Medium deadline remains a separate opt-in.
+
+The W4A8 PCP8 producer (TP1, DP1, PP1, DCP1) uses 128 MiB for FP4 indexer
+logits in both chunk planning and execution. Its single-node DeepEP HT
+EP8 shared buffer uses the largest of 512 MiB and DeepEP's dispatch and
+combine size hints, subject to the existing safety limit. This applies to
+both default and explicit SM counts. If the shape or sizing metadata is
+unavailable, the shared buffer retains Core's allocation.
+The private DSpark buffer keeps its own sizing. Set
+`VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` or `VLLM_DEEPEP_BUFFER_SIZE_MB` to
+override the corresponding default.
+
+Eligible PCP short extensions try exact Q RoPE after device qualification.
+Set `AX_TRA160_EXACT_ROPE=0` to disable it. Only the V4.1 W4A8 PCP8
+producer described above defaults to FP4 prefill SLOTS, BF16 query RoPE
+and direct wide Top512 writes. Adapter reads Top512 from the process
+environment, so workers mixing producer and other FP4 readers leave
+automatic direct writes off. Explicit settings still take precedence.
+Use `HCU_DSV41_PREFILL_SLOTS=0`, `HCU_DSV41_PREFILL_ROPE=0` or
+`HCU_DSV41_PREFILL_TOP512=0` to disable them individually. Set a switch
+to `1` to opt in on other configurations. Device, layout and master
+switch checks still apply.
+
 ## K100_AI: optional operator fallback on vLLM 0.33
 
 Set `export VLLM_HCU_USE_CUSTOM_OPS=0` before launching the driver and all
