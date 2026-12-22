@@ -117,7 +117,13 @@ def _component(dtype_name, tokens, small):
     assert architecture in {'gfx936', 'gfx938'}
     budget = int(os.environ.get('HCU_INT8_TEST_ALLOCATOR_MIB', '6144'))
     torch.cuda.set_per_process_memory_fraction(budget * 1024**2 / props.total_memory)
-    hip = ctypes.CDLL('/opt/dtk/hip/lib/libamdhip64.so')
+    library_path = '/opt/dtk/hip/lib/libamdhip64.so'
+    try:
+        hip = ctypes.CDLL(library_path)
+    except OSError as exc:
+        raise OSError(
+            f"Cannot load the HIP runtime (errno={exc.errno}). Check the DTK library path."
+        ) from None
     pci = ctypes.create_string_buffer(64)
     assert hip.hipDeviceGetPCIBusId(pci, 64, 0) == 0
     if os.environ.get('HCU_AITER_EXPECTED_PCI'):
