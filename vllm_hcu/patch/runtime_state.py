@@ -18,6 +18,8 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Callable, Iterator, Sequence, TypeVar
 
+from ._diagnostics import display_path
+
 
 class ProcessRole(str, Enum):
     """The vLLM process in which a patch was observed."""
@@ -144,7 +146,7 @@ class PatchRegistry:
             if existing is not None:
                 if existing.targets != target_tuple:
                     raise ValueError(
-                        f"patch id {patch_id!r} is already bound to "
+                        f"patch id {display_path(patch_id)!r} is already bound to "
                         f"{existing.targets!r}, not {target_tuple!r}"
                     )
                 return existing
@@ -169,16 +171,16 @@ class PatchRegistry:
         current_thread = threading.get_ident()
         with self._condition:
             if patch_id not in self._records:
-                raise KeyError(f"patch {patch_id!r} has not been declared")
+                raise KeyError(f"patch {display_path(patch_id)!r} has not been declared")
             while self._records[patch_id].status is PatchStatus.APPLYING:
                 if self._owners.get(patch_id) == current_thread:
-                    raise RuntimeError(f"re-entrant application of patch {patch_id!r}")
+                    raise RuntimeError(f"re-entrant application of patch {display_path(patch_id)!r}")
                 self._condition.wait()
 
             record = self._records[patch_id]
             if record.status is PatchStatus.FAILED:
                 raise LatchedPatchError(
-                    f"patch {patch_id!r} previously failed: {record.failure_reason}"
+                    f"patch {display_path(patch_id)!r} previously failed: {record.failure_reason}"
                 )
             if record.status in {PatchStatus.APPLIED, PatchStatus.SKIPPED}:
                 return False
@@ -201,7 +203,7 @@ class PatchRegistry:
                 return record
             if record.status is not PatchStatus.APPLYING:
                 raise RuntimeError(
-                    f"cannot mark patch {patch_id!r} applied from {record.status.value!r}"
+                    f"cannot mark patch {display_path(patch_id)!r} applied from {record.status.value!r}"
                 )
             updated = replace(
                 record,
@@ -220,7 +222,7 @@ class PatchRegistry:
                 return record
             if record.status not in {PatchStatus.ARMED, PatchStatus.APPLYING}:
                 raise RuntimeError(
-                    f"cannot skip patch {patch_id!r} from {record.status.value!r}"
+                    f"cannot skip patch {display_path(patch_id)!r} from {record.status.value!r}"
                 )
             updated = replace(
                 record,
@@ -243,7 +245,7 @@ class PatchRegistry:
                 return record
             if record.status in {PatchStatus.APPLIED, PatchStatus.SKIPPED}:
                 raise RuntimeError(
-                    f"cannot fail patch {patch_id!r} from {record.status.value!r}"
+                    f"cannot fail patch {display_path(patch_id)!r} from {record.status.value!r}"
                 )
             updated = replace(
                 record,
@@ -329,7 +331,7 @@ class PatchRegistry:
         try:
             return self._records[patch_id]
         except KeyError as exc:
-            raise KeyError(f"patch {patch_id!r} has not been declared") from exc
+            raise KeyError(f"patch {display_path(patch_id)!r} has not been declared") from exc
 
     def _finish(self, patch_id: str, record: PatchRecord) -> None:
         self._records[patch_id] = record
@@ -339,11 +341,11 @@ class PatchRegistry:
     @staticmethod
     def _format_failure(error: BaseException | str) -> str:
         if isinstance(error, BaseException):
-            message = str(error)
+            message = display_path(error)
             return f"{type(error).__name__}: {message}" if message else type(error).__name__
         if not isinstance(error, str) or not error.strip():
             raise ValueError("failure reason must be a non-empty string or exception")
-        return error.strip()
+        return display_path(error.strip())
 
 
 _T = TypeVar("_T")
