@@ -43,9 +43,19 @@ def device_bdf(index):
     try:
         api = ctypes.CDLL(library_path).hipDeviceGetPCIBusId
     except OSError as exc:
-        raise OSError(
-            f"Cannot load the HIP runtime (errno={exc.errno}). Check the DTK library path."
-        ) from None
+        detail = str(exc).lower()
+        if "undefined symbol" in detail or "symbol not found" in detail:
+            reason = "missing symbol or incompatible runtime version"
+        elif "elf" in detail or "invalid image" in detail:
+            reason = "incompatible or corrupt binary"
+        elif exc.errno == 2 or "no such file" in detail or "not found" in detail:
+            reason = "runtime or dependency missing from the library path"
+        elif exc.errno in (1, 13) or "permission denied" in detail:
+            reason = "permission denied"
+        else:
+            reason = "dynamic loader failure"
+        code = f" (errno={exc.errno})" if exc.errno is not None else ""
+        raise OSError(f"Cannot load the HIP runtime: {reason}{code}") from None
     api.argtypes=[ctypes.POINTER(ctypes.c_char),ctypes.c_int,ctypes.c_int]
     api.restype=ctypes.c_int
     buf=ctypes.create_string_buffer(64)
