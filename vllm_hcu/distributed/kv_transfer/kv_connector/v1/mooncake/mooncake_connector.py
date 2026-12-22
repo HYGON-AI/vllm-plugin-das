@@ -960,6 +960,9 @@ class MooncakeXferResponse(
     ok_reqs: list[ReqId] | None = None
     err_reqs: list[ReqId] | None = None
     err_msg: str | None = None
+    # Subset of err_reqs for which this sender guarantees no further writes.
+    # Older consumers still see an error, never a successful KV transfer.
+    retired_reqs: list[ReqId] | None = None
 
 
 @dataclass
@@ -973,6 +976,7 @@ class PullReqMeta:
     expire_time: float = float("inf")
     # Designed for one D pairing to multiple P
     pull_tasks_count: int = 0
+    cancelled: bool = field(default=False, init=False)
     num_prompt_tokens: int = 0
     dsa_aux: dict[str, tuple[int, int, int, int, int, int, int, int]] = field(
         default_factory=dict
@@ -1105,6 +1109,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.dsa_source_blocks: dict[TransferId, list[list[int]]] = {}
         self.dsa_preempted: set[TransferId] = set()
         self.dsa_finished: set[ReqId] = set()
+        self.cancelled_pulls: set[ReqId] = set()
 
     def add_new_req(
         self,
@@ -1289,7 +1294,13 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[set[str] | None, set[str] | None]:
         """Get the finished recving and sending requests."""
         assert self.connector_worker is not None
+        active = getattr(self, "_step5_active_pulls", {})
+        for rid in finished_req_ids:
+            if rid in active:
+                active[rid].cancelled = True
         result = self.connector_worker.get_finished()
+        for rid in result[1] or ():
+            active.pop(rid, None)
         auxiliary = getattr(self.connector_worker, "_step5_aux", None)
         if auxiliary is not None:
             auxiliary.finish_pulls(result[1] or set(), finished_req_ids)
@@ -1319,6 +1330,17 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         # Snapshot capture must know the source blocks before indexer forward.
         worker = self.connector_worker
         auxiliary = getattr(worker, "_step5_aux", None)
+        if getattr(worker, "_step5_pd", False) and not worker.is_kv_producer:
+            # Only the model worker owns this map. Keep the actual pending
+            # object so cancellation cannot attach to a later pull by ID.
+            active = self.__dict__.setdefault("_step5_active_pulls", {})
+            for pulls in connector_metadata.reqs_to_recv.values():
+                for rid, pull in pulls.items():
+                    if any(pull.local_block_ids):
+                        active[rid] = pull
+            for rid in connector_metadata.cancelled_pulls:
+                if rid in active:
+                    active[rid].cancelled = True
         if (
             auxiliary is not None
             and not worker.is_kv_producer
@@ -1931,6 +1953,8 @@ class MooncakeConnectorScheduler:
             if self._imports:
                 retired = scheduler_output.finished_req_ids | preempted
                 meta.dsa_finished = self._imports.keys() & retired
+                # Preemption alone does not authorize a failed KV receipt.
+                meta.cancelled_pulls = meta.dsa_finished & scheduler_output.finished_req_ids
             for req_id in preempted:
                 transfer_id = self._snapshots.get(req_id)
                 if transfer_id is None:
@@ -2279,6 +2303,7 @@ class MooncakeConnectorWorker:
         self.finished_sending_reqs: set[ReqId] = set()
         self.finished_recving_reqs: set[ReqId] = set()
         self._kv_load_error: str | None = None
+        self._retired_pulls: dict[ReqId, PullReqMeta] = {}
         self._kv_send_error: str | None = None
 
         self.xfer_stats = MooncakeKVConnectorStats()
@@ -2629,13 +2654,13 @@ class MooncakeConnectorWorker:
         # Never count the same consumer twice. A live request takes priority
         # over duplicate cleanup notices, regardless of their order on wire.
         transfer_ids = set()
+        retired: list[ReqId] = []
         cleanups: dict[TransferId, set[ReqId]] = defaultdict(set)
         for rid, (transfer_id, destinations) in meta.req_blocks.items():
             if any(destinations):
                 if getattr(self, "_step5_pd", False) and transfer_id in self._retired_transfers:
-                    await reject_metadata("Step5 KV transfer attempt already retired")
-                    return
-                if self._retired_transfers.completed(transfer_id, rid):
+                    retired.append(rid)
+                elif self._retired_transfers.completed(transfer_id, rid):
                     await reject_metadata("Mooncake consumer already completed this transfer")
                     return
                 if transfer_id in transfer_ids:
@@ -2646,6 +2671,8 @@ class MooncakeConnectorWorker:
                 cleanups[transfer_id].add(rid)
         rank = meta.remote_tp_rank
         for d_req_id, (transfer_id, destinations) in meta.req_blocks.items():
+            if d_req_id in retired:
+                continue
             if not any(destinations):
                 if (
                     transfer_id in transfer_ids
@@ -2696,12 +2723,20 @@ class MooncakeConnectorWorker:
             elif entry is not None:
                 entry.consumers.update(ids)
 
-        if not pending_reqs:
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.FINISH,
-                ok_reqs=list(meta.req_blocks),
-            )
+        async def reply(response: MooncakeXferResponse) -> None:
+            # Send retired IDs exactly once, alongside the next ready batch.
+            if retired:
+                response.err_reqs = [*(response.err_reqs or ()), *retired]
+                response.retired_reqs = retired.copy()
+                response.err_msg = response.err_msg or "Step5 KV transfer attempt already retired"
+                retired.clear()
             await sock.send_multipart((identity, self._encoder.encode(response)))
+
+        if not pending_reqs:
+            await reply(MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.FINISH,
+                ok_reqs=[rid for rid in meta.req_blocks if rid not in retired] or None,
+            ))
             return
 
         async def wait_and_ret(
@@ -2737,7 +2772,7 @@ class MooncakeConnectorWorker:
                         err_reqs=failed or None,
                         err_msg="Timeout waiting for P side ready." if failed else None,
                     )
-                    await sock.send_multipart((identity, self._encoder.encode(response)))
+                    await reply(response)
                     # A delivered timeout is terminal for this D request.
                     # Merely cancelling a waiting task must still allow retry.
                     for rid in failed:
@@ -2758,7 +2793,9 @@ class MooncakeConnectorWorker:
                     del pending_reqs[d_req_id]
                     send_meta.drop_waiter(rank)
                     if self.reqs_need_send.get(send_meta.transfer_id) is not send_meta:
-                        # Cancelled or replaced while waiting for the producer.
+                        # This waiter never acquired a source or submitted DMA.
+                        if getattr(self, "_step5_pd", False) and any(meta.req_blocks[d_req_id][1]):
+                            retired.append(d_req_id)
                         continue
                     if (
                         meta.remote_tp_rank in send_meta.sending_ranks
@@ -2778,7 +2815,7 @@ class MooncakeConnectorWorker:
                     ready_reqs, meta, local_regions, remote_regions,
                     remote_tp_ranks, response_status,
                 )
-                await sock.send_multipart((identity, self._encoder.encode(response)))
+                await reply(response)
         finally:
             for task in wait_tasks:
                 if not task.done():
@@ -3449,7 +3486,18 @@ class MooncakeConnectorWorker:
             # raising in an unobserved background asyncio task. HMA recompute
             # is unsupported by v0.28, so never mark invalid KV as ready.
             raise RuntimeError(self._kv_load_error)
+        # A retired transfer is never valid KV. Core only uses its terminal
+        # notification to free the delayed blocks of an already finished request.
+        retired = getattr(self, "_retired_pulls", {})
+        for rid, pull in retired.items():
+            if not pull.cancelled:
+                raise RuntimeError(f"Mooncake KV receive failed for {rid}: "
+                                   "Step5 KV transfer attempt already retired")
         finished_recving_reqs = self.finished_recving_reqs
+        for rid, pull in list(retired.items()):
+            if pull.pull_tasks_count == 0:
+                finished_recving_reqs.add(rid)
+                del retired[rid]
         self.finished_recving_reqs = set()
         return finished_recving_reqs
 
@@ -3587,10 +3635,25 @@ class MooncakeConnectorWorker:
                         # Earlier CONTINUE acknowledgements remain valid.
                         response.err_reqs = list(pending.union(response.err_reqs or ()))
                         response.ok_reqs = None
+                        response.retired_reqs = None
                         if not self.process_pulling_result(response, pull_metas):
                             self.xfer_stats.record_failed_recv()
                         return
                     acknowledgements = response.ok_reqs or ()
+                    retired = response.retired_reqs or ()
+                    if retired and (
+                        not getattr(self, "_step5_pd", False)
+                        or len(set(retired)) != len(retired)
+                        or not set(retired).issubset(response.err_reqs or ())
+                        or set(retired).intersection(acknowledgements)
+                        or any(rid not in pending or not any(pull_metas[rid].local_block_ids)
+                               for rid in retired)
+                    ):
+                        self._fail_pull_metas(
+                            pull_metas, f"Invalid retirement acknowledgement from {worker_addr}"
+                        )
+                        self.xfer_stats.record_failed_recv()
+                        return
                     unique = set()
                     for rid in acknowledgements:
                         if rid in pending and rid not in unique:
@@ -3620,7 +3683,7 @@ class MooncakeConnectorWorker:
                     if not self.process_pulling_result(response, pull_metas):
                         self.xfer_stats.record_failed_recv()
                         return
-                    pending.difference_update(unique)
+                    pending.difference_update(unique, retired)
                     if finished:
                         break
         except zmq.ContextTerminated:
@@ -3640,9 +3703,10 @@ class MooncakeConnectorWorker:
         # Ignore only known empty destinations, never an unknown ID or a
         # transfer with data in any KV group (including block number zero).
         ok_reqs: list[ReqId] = response.ok_reqs or []
+        retired = set(getattr(response, "retired_reqs", None) or ())
         err_reqs = [
             rid for rid in response.err_reqs or ()
-            if rid not in pull_metas or any(pull_metas[rid].local_block_ids)
+            if rid not in retired and (rid not in pull_metas or any(pull_metas[rid].local_block_ids))
         ]
 
         if err_reqs:
@@ -3652,7 +3716,13 @@ class MooncakeConnectorWorker:
             logger.error("%s", self._kv_load_error)
             return False
 
-        for req_id in dict.fromkeys(ok_reqs):
+        # All TP/PP partners share this pull object. Only a validated reply
+        # from each partner may consume its completion slot.
+        if retired:
+            self.__dict__.setdefault("_retired_pulls", {}).update(
+                (rid, pull_metas[rid]) for rid in retired
+            )
+        for req_id in dict.fromkeys([*ok_reqs, *retired]):
             pull_meta = pull_metas[req_id]
             # No race because we are in async loop.
             pull_meta.pull_tasks_count -= 1
@@ -3661,6 +3731,8 @@ class MooncakeConnectorWorker:
                 # after an abort before allocation. The scheduler has already
                 # retired that request; no decoder KV became ready.
                 if not any(pull_meta.local_block_ids):
+                    continue
+                if req_id in getattr(self, "_retired_pulls", {}):
                     continue
                 self.finished_recving_reqs.add(pull_meta.d_req_id)
                 log_ttft_event(
@@ -3929,13 +4001,16 @@ class MooncakeConnectorWorker:
                 pending.append((transfer_id, send_meta, p_req_id, block_ids))
         for transfer_id in metadata.reqs_not_processed:
             early = self._early_releases.pop(transfer_id)
-            send_meta = self.reqs_need_send.pop(transfer_id, None)
+            send_meta = self.reqs_need_send.get(transfer_id)
+            if send_meta is not None:
+                if send_meta.ready.is_set() or getattr(send_meta, "sending_ranks", None):
+                    raise RuntimeError("Cannot retire a published Mooncake transfer on abort")
+                del self.reqs_need_send[transfer_id]
             consumers = early[2] if early else set()
             if send_meta is not None:
                 consumers.update(send_meta.consumers)
             self._retired_transfers.add(transfer_id, consumers)
             if send_meta is not None:
-                assert not send_meta.ready.is_set()
                 if getattr(send_meta, "waiters", 0):
                     # The waiting task checks identity before touching pages.
                     send_meta.ready.set()
