@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import importlib
 import inspect
-from types import ModuleType
+import traceback
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -182,3 +183,20 @@ def test_fused_ple_patch_fails_closed_on_signature_drift() -> None:
     decoder_cls.forward = drifted_forward
     with pytest.raises(PatchCompatibilityError, match="incompatible signature"):
         patch.apply_to_module(module)
+
+
+@pytest.mark.parametrize("include_name", [False, True])
+def test_ngram_operator_failure_display(monkeypatch, include_name):
+    mirror = load_ple_layer_contract()
+
+    def fail(*args):
+        detail = mirror._NGRAM_OP if include_name else "kernel unavailable"
+        raise RuntimeError(detail)
+
+    ops = SimpleNamespace(vllm=SimpleNamespace(**{mirror._NGRAM_OP: fail}))
+    monkeypatch.setattr(mirror, "torch", SimpleNamespace(ops=ops))
+    with pytest.raises(RuntimeError) as caught:
+        mirror._run_ngram_embedding(None, None, "test")
+    output = "".join(traceback.format_exception(caught.value))
+    assert mirror._NGRAM_OP not in output
+    assert ("<backend>" if include_name else "kernel unavailable") in output
