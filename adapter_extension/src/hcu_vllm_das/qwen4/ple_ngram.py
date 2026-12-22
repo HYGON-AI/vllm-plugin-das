@@ -14,12 +14,13 @@ _PINNED = "qwen4_exp_amd_ple_ngram_embedding_pinned"
 _EMBEDDING = "qwen4_exp_amd_ple_ngram_embedding"
 
 
-def guard_ple_init(init):
-    """Handle construction failures outside the backend-specific module."""
-    @wraps(init)
+def guard_ple_errors(method):
+    """Sanitize construction and weight-loading failures outside the backend module."""
+
+    @wraps(method)
     def guarded(self, *args, **kwargs):
         try:
-            return init(self, *args, **kwargs)
+            return method(self, *args, **kwargs)
         except Exception as exc:
             check_failure(exc)
             raise

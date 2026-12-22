@@ -51,13 +51,13 @@ from .ple import Qwen4ExpPLEPerRowEmbeddingMethod
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpNGramEmbedding as _UpstreamNGramEmbedding
 
 from .ple_ngram import forward as _ngram_forward
-from .ple_ngram import guard_ple_init
+from .ple_ngram import guard_ple_errors
 
 logger = init_logger(__name__)
 
 
 class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
-    @guard_ple_init
+    @guard_ple_errors
     def __init__(
         self,
         config: Qwen4ExpTextConfig,
@@ -175,6 +175,7 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
 
     forward = _ngram_forward
 
+    @guard_ple_errors
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load hash buffers and checkpoint-split embedding rows."""
         persistent_buffers = {

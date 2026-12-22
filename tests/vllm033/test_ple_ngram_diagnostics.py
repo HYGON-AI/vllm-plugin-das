@@ -232,7 +232,7 @@ def test_ple_constructor_diagnostics(runtime):
         self.size = size
 
     init.__code__ = init.__code__.replace(co_filename=f"/models/{name}.py")
-    embedding = type("Embedding", (), {"__init__": runtime["guard_ple_init"](init)})
+    embedding = type("Embedding", (), {"__init__": runtime["guard_ple_errors"](init)})
     assert embedding(size=4).size == 4
     for size, kind in ((1, ValueError), (64, torch.OutOfMemoryError)):
         with pytest.raises(kind) as caught:
