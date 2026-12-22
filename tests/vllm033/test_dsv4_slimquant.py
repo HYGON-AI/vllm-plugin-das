@@ -67,6 +67,32 @@ def layer_and_weights(rank=0):
     return layer, weights
 
 
+@pytest.mark.parametrize("backend,tp,arch,expected", [
+    ("aiter", 8, "gfx936", "aiter"),
+    ("aiter", 8, "gfx938", "hipc"),
+    ("aiter", 8, None, "hipc"),
+    ("aiter", 4, "gfx936", "hipc"),
+    ("auto", 8, "gfx936", "hipc"),
+])
+def test_tp8_aiter_override_is_arch_scoped(monkeypatch, backend, tp, arch, expected):
+    import vllm.config
+    from hcu_vllm_das.moe import dsv4_aiter, dsv4_slimquant, int8_experts
+
+    layer, _ = layer_and_weights()
+    layer.moe_config.moe_backend = backend
+    current = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=tp))
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config", lambda: current)
+
+    def probe():
+        assert backend == "aiter" and tp == 8
+        return arch
+
+    monkeypatch.setattr(int8_experts, "_device_architecture", probe)
+    monkeypatch.setattr(dsv4_aiter, "V4AiterTP8Method", lambda moe, cfg: "aiter")
+    monkeypatch.setattr(dsv4_slimquant, "HcuDSV4SlimQuantMoEMethod", lambda moe, cfg: "hipc")
+    assert config().get_quant_method(layer, "model.layers.0.ffn.experts") == expected
+
+
 def load_expert(layer, expert):
     for shard in ("w1", "w3", "w2"):
         stem = "w2" if shard == "w2" else "w13"
