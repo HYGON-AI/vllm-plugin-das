@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """CPU contracts for displayed names versus real import identifiers."""
 
+import importlib
 import json
 import runpy
+import sys
 import traceback
 from pathlib import Path
 from types import ModuleType
@@ -103,3 +105,39 @@ def test_report_preserves_distinct_records_and_internal_keys():
     assert PATCH_ID not in json.dumps(report)
     assert TARGET_MODULE not in json.dumps(report)
     assert registry.get(PATCH_ID).targets == (TARGET_MODULE,)
+
+
+def test_missing_ple_source_first_and_latched_import(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    (mirror,) = (root / "vllm_hcu/models/qwen4_exp").glob("*/ple_layer.py")
+    upstream = ModuleType("vllm")
+    upstream.__file__ = str(tmp_path / "__init__.py")
+    torch = ModuleType("torch")
+    torch.nn = ModuleType("torch.nn")
+    canonical = "_hcu_test_ple_source"
+
+    def load():
+        runpy.run_path(str(mirror))
+
+    coordinator = ExactImportCoordinator(registry=PatchRegistry())
+    coordinator.register_replacement("test.ple", canonical, load)
+    coordinator.install()
+    try:
+        with patch.dict(sys.modules, {"vllm": upstream, "torch": torch}):
+            with pytest.raises(RuntimeError) as direct:
+                load()
+            assert str(tmp_path) not in str(direct.value)
+            assert direct.value.__suppress_context__
+            for _ in range(2):
+                with pytest.raises(RuntimeError) as caught:
+                    importlib.import_module(canonical)
+                error = caught.value
+                output = "".join(
+                    traceback.format_exception(type(error), error, error.__traceback__)
+                )
+                assert "FileNotFoundError" in output
+                assert "qwen4_exp/<backend>/ple_layer.py" in output
+                assert str(mirror) not in output
+                assert str(tmp_path) not in output
+    finally:
+        coordinator.uninstall()
