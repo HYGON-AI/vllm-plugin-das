@@ -44,7 +44,6 @@ def apply_to_module(module: ModuleType) -> bool:
             or self.training
             or torch.is_grad_enabled()
             or not envs.VLLM_HCU_VISION_POS_EMBED_REUSE
-            or (self.pos_embed.weight.is_cuda and torch.cuda.is_current_stream_capturing())
         ):
             return original(self, grid_thw)
 
@@ -67,6 +66,14 @@ def apply_to_module(module: ModuleType) -> bool:
         # reuse eliminates at least half of the original interpolation work.
         sizes = [t * h * w for t, h, w in unique]
         if 2 * sum(sizes) > sum(t * h * w for t, h, w in grids):
+            return original(self, grid_thw)
+
+        # The capture query only covers the calling thread's current device.
+        weight = self.pos_embed.weight
+        if weight.is_cuda and (
+            weight.device.index != torch.cuda.current_device()
+            or torch.cuda.is_current_stream_capturing()
+        ):
             return original(self, grid_thw)
 
         # Core emits t*h*w rows per grid. Keep all views local to this call.
