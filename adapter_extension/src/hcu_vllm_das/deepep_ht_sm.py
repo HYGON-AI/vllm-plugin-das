@@ -9,11 +9,14 @@
    ``DeepEPHTPrepareAndFinalize._receiver`` (upstream v0.33 hardcodes
    ``per_act_token_quant=False`` with a TODO, which crashes dynamic per-token
    INT8 MoE such as Qwen4Exp SlimQuant with a BF16 scalar scale error).
+3. Scope the PCP8 W4A8 producer buffer default to HT handle construction.
 """
 
 from __future__ import annotations
 
 import functools
+from contextlib import contextmanager
+from contextvars import ContextVar
 from importlib import import_module
 import logging
 import os
@@ -28,6 +31,22 @@ _MARKER = "_hcu_deepep_ht_sm_applied"
 _WRAPPER = "_hcu_deepep_ht_sm_wrapper"
 _QUANT_MARKER = "_hcu_deepep_ht_per_token_quant_applied"
 _QUANT_WRAPPER = "_hcu_deepep_ht_per_token_quant_wrapper"
+_PREFILL_HT = ContextVar("dsv41_prefill_ht", default=False)
+
+
+@contextmanager
+def prefill_ht_buffer(config):
+    """Limit the default to native HT handle creation, before SM safety checks."""
+    from .dsv41.prefill_defaults import use_prefill_ht_buffer
+
+    enabled = use_prefill_ht_buffer(config)
+    if enabled:
+        apply()  # Idempotent, also needed when there is no explicit SM override.
+    token = _PREFILL_HT.set(enabled)
+    try:
+        yield
+    finally:
+        _PREFILL_HT.reset(token)
 
 
 class DeepEPHTSMCompatibilityError(RuntimeError):
@@ -81,6 +100,9 @@ def apply_to_module(module: ModuleType) -> bool:
     @functools.wraps(orig_make)
     def make_all2all_kwargs(self):
         kwargs = orig_make(self)
+        if (_PREFILL_HT.get() and self.world_size == 8 and not self.internode
+                and kwargs["num_rdma_bytes"] == 0):
+            kwargs["num_nvl_bytes"] = 512 * 1024**2
         sms = deepep_num_sms()
         if sms is not None:
             import deep_ep  # type: ignore[import-not-found]

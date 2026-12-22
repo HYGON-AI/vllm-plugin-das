@@ -1,8 +1,9 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 """CPU dispatch tests. The Tensor double exercises the CUDA branch without launching a kernel."""
+import os
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -41,7 +42,10 @@ def test_reference_fallback(monkeypatch, case):
 
     monkeypatch.setattr(reader, 'optional_adapter_module', resolve)
     for name in ('SLOTS', 'ROPE'):
-        monkeypatch.setenv('HCU_DSV41_PREFILL_' + name, '0' if case == 'disabled' else '1')
+        if case == 'disabled':
+            monkeypatch.setenv('HCU_DSV41_PREFILL_' + name, '0')
+        else:
+            monkeypatch.delenv('HCU_DSV41_PREFILL_' + name, raising=False)
     expected = q.clone()
     expected[..., 64::2] = -1
     assert torch.equal(reader.rotate_bf16(q, pos, rope), expected)
@@ -50,9 +54,9 @@ def test_reference_fallback(monkeypatch, case):
 
 
 @pytest.mark.parametrize('master', ['0', 'off', None, '1'])
-@pytest.mark.parametrize('use_rope', [False, True])
-@pytest.mark.parametrize('use_slots', [False, True])
-def test_independent_prefill_switches(monkeypatch, master, use_rope, use_slots):
+@pytest.mark.parametrize('rope_flag', [None, '0', '1'])
+@pytest.mark.parametrize('slots_flag', [None, '0', '1'])
+def test_independent_prefill_switches(monkeypatch, master, rope_flag, slots_flag):
     q, pos, rope, chunk = inputs()
     rotated = q.clone()
     rotated[..., 64::2] = -1
@@ -69,8 +73,13 @@ def test_independent_prefill_switches(monkeypatch, master, use_rope, use_slots):
         monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS', raising=False)
     else:
         monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', master)
-    monkeypatch.setenv('HCU_DSV41_PREFILL_ROPE', '1' if use_rope else '0')
-    monkeypatch.setenv('HCU_DSV41_PREFILL_SLOTS', '1' if use_slots else '0')
+    for name, value in [('ROPE', rope_flag), ('SLOTS', slots_flag)]:
+        if value is None:
+            monkeypatch.delenv('HCU_DSV41_PREFILL_' + name, raising=False)
+        else:
+            monkeypatch.setenv('HCU_DSV41_PREFILL_' + name, value)
+    use_rope = rope_flag != '0'
+    use_slots = slots_flag != '0'
     actual_q = reader.rotate_bf16(q, pos, rope)
     actual_slots = reader._gather_prefill_chunk(q, chunk, 64, lambda f, s, p: s)
     assert torch.equal(actual_q, rotated) and torch.equal(actual_slots, slots)
@@ -82,6 +91,24 @@ def test_independent_prefill_switches(monkeypatch, master, use_rope, use_slots):
     assert (actual_slots is slots) == (allowed and use_slots)
 
 
+@pytest.mark.parametrize('master', [None, '0', 'off', '1'])
+@pytest.mark.parametrize('flag', [None, '0', '1'])
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+def test_top512_worker_default(master, flag, device):
+    key = 'HCU_DSV41_PREFILL_TOP512'
+    with patch.dict(os.environ):
+        for name, value in [('VLLM_HCU_USE_CUSTOM_OPS', master), (key, flag)]:
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        reader.configure_prefill_defaults(torch.device(device))
+        expected = flag
+        if device == 'cuda' and master in (None, '1') and flag is None:
+            expected = '1'
+        assert os.getenv(key) == expected
+
+
 def test_provider_failure_is_visible(monkeypatch):
     monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS', raising=False)
 
@@ -89,7 +116,7 @@ def test_provider_failure_is_visible(monkeypatch):
         raise RuntimeError('provider failed')
 
     q, pos, rope, _ = inputs()
-    monkeypatch.setenv('HCU_DSV41_PREFILL_ROPE', '1')
+    monkeypatch.delenv('HCU_DSV41_PREFILL_ROPE', raising=False)
     monkeypatch.setattr(reader, 'optional_adapter_module', lambda name: SimpleNamespace(rotate_prefill=broken))
     with pytest.raises(RuntimeError, match='provider failed'):
         reader.rotate_bf16(q, pos, rope)

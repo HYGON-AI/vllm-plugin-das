@@ -110,6 +110,55 @@ def test_core_first_token_only_once():
     assert e._spf_slo.late == 1 and not e._spf_slo.starts
 
 
+def test_slo_preset_matches_legacy_and_keeps_overrides(monkeypatch):
+    import os
+
+    legacy = dict(AX_TRA155_SPF="1", AX_PREFIX_MODE="probe", AX_TRA158_WAIT_S="90",
+                  AX_SPF_MEDIUM_SLOT="1", AX_SPF_SLACK="1", AX_SPF_FAIR="1",
+                  AX_SPF_COHORT="1", AX_SPF_SLO="1", AX_SPF_BALANCE="1", AX_SPF_HEADROOM="1")
+    switch = "VLLM_HCU_DSV41_SLO_SCHEDULING"
+    for name in (*legacy, switch, "AX_SPF_MEDIUM_DEADLINE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(plugin, "is_layer_split_mooncake_producer", lambda cfg: True)
+    assert not big_scheduler(False, False)._spf
+
+    def settings():
+        s = big_scheduler(False, False)
+        return (s._spf, s._spf_medium, s._spf_slack, s._spf_fair, s._spf_cohort,
+                s._spf_max_wait, s._spf_slo.balance, s._spf_slo.headroom, s._spf_slo.medium)
+
+    with monkeypatch.context() as old:
+        for name, value in legacy.items():
+            old.setenv(name, value)
+        expected = settings()
+    monkeypatch.setenv(switch, "1")
+    assert settings() == expected == (True, True, True, True, True, 90, True, True, False)
+    assert not legacy.keys() & os.environ.keys()
+    monkeypatch.setenv("AX_SPF_HEADROOM", "0")
+    assert settings()[-3:] == (True, False, False)
+    monkeypatch.setenv("AX_TRA158_WAIT_S", "12")
+    with pytest.raises(ValueError, match="90s"):
+        big_scheduler(False, False)
+    monkeypatch.setenv("AX_SPF_SLO", "0")
+    assert big_scheduler(False, False)._spf_slo is None
+    monkeypatch.setenv("AX_TRA155_SPF", "0")
+    assert not big_scheduler(False, False)._spf
+
+
+def test_slo_preset_checks_role_and_dependencies(monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_DSV41_SLO_SCHEDULING", "1")
+    monkeypatch.setattr(plugin, "is_layer_split_mooncake_producer", lambda cfg: False)
+    assert not big_scheduler(False, False)._spf
+    monkeypatch.setattr(plugin, "is_layer_split_mooncake_producer", lambda cfg: True)
+    monkeypatch.setenv("AX_PREFIX_MODE", "off")
+    with pytest.raises(ValueError, match="prefix probing"):
+        big_scheduler(False, False)
+    monkeypatch.setenv("AX_PREFIX_MODE", "probe")
+    monkeypatch.setenv("AX_SPF_COHORT", "0")
+    with pytest.raises(ValueError, match="cohort"):
+        big_scheduler(False, False)
+
+
 def test_slo_mode_requires_cohort_and_90s(monkeypatch):
     for key in ("AX_TRA155_SPF", "AX_SPF_MEDIUM_SLOT", "AX_SPF_SLACK",
                 "AX_SPF_FAIR", "AX_SPF_COHORT", "AX_SPF_SLO"):

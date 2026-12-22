@@ -399,12 +399,20 @@ def stage_decode_pages(cache, block_table, row_ends, max_context_len, gather, *,
     return pool, table
 
 
+def configure_prefill_defaults(device):
+    # Top512 is gated inside Adapter, which reads the worker environment.
+    # Set its default only for an initialized FP4 worker, never during import
+    # or a provider probe. Keep explicit overrides and Adapter's layout checks.
+    if device.type == 'cuda' and optional_custom_ops_allowed():
+        os.environ.setdefault('HCU_DSV41_PREFILL_TOP512', '1')
+
+
 def rotate_bf16(q, positions, rope):
     if q.dtype != torch.bfloat16 or q.ndim != 3 or q.shape[-1] != 128:
         raise ValueError('FP4 query requires BF16 [T,H,128]')
     if rope.ndim != 2 or rope.shape[1] != 64:
         raise ValueError('FP4 GPT-J RoPE table requires 64 columns')
-    if q.is_cuda and os.getenv("HCU_DSV41_PREFILL_ROPE") == "1" and optional_custom_ops_allowed():
+    if q.is_cuda and os.getenv("HCU_DSV41_PREFILL_ROPE", "1") == "1" and optional_custom_ops_allowed():
         ops = optional_adapter_module("hcu_adapter.kernels.dsv41_prefill_ops_triton")
         rotate = getattr(ops, "rotate_prefill", None)
         if rotate is not None:
@@ -477,7 +485,7 @@ def _validate(layer, meta, hidden, cache, query, weights):
 
 
 def _gather_prefill_chunk(flat, chunk, page_records, gather):
-    if flat.is_cuda and os.getenv("HCU_DSV41_PREFILL_SLOTS") == "1" and optional_custom_ops_allowed():
+    if flat.is_cuda and os.getenv("HCU_DSV41_PREFILL_SLOTS", "1") == "1" and optional_custom_ops_allowed():
         ops = optional_adapter_module("hcu_adapter.kernels.dsv41_prefill_ops_triton")
         lookup = getattr(ops, "slots_for_prefill", None)
         if lookup is not None:

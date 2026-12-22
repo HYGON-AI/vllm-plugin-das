@@ -21,6 +21,7 @@ from .dsa_cache_pools import IndependentKVCacheConfig
 from .dsa_prefill_pages import (
     PrefillRequest, is_layer_split_mooncake_producer, keeps_prompt_rows,
 )
+from .environment import _flag
 
 
 class PoolCollection:
@@ -387,21 +388,28 @@ class IndependentScheduler(Scheduler):
                                     and kv_config.kv_role == "kv_producer"
                                     and cfg.parallel_config.data_parallel_size == 1 else 0)
         self._prefill_deadline = None
-        self._spf = (os.getenv("AX_TRA155_SPF") == "1"
+        # Supply defaults locally. Legacy per-feature settings still win and
+        # incompatible combinations go through the same checks as before.
+        preset = _flag("VLLM_HCU_DSV41_SLO_SCHEDULING", default=False)
+
+        def enabled(name):
+            return os.getenv(name, "1" if preset else "0") == "1"
+
+        self._spf = (enabled("AX_TRA155_SPF")
                      and is_layer_split_mooncake_producer(cfg))
         self._spf_max_wait = 0.0
         self._spf_arrivals = OrderedDict()
         self._spf_aged_misses = {}
-        self._spf_medium = self._spf and os.getenv("AX_SPF_MEDIUM_SLOT") == "1"
-        self._spf_slack = self._spf_medium and os.getenv("AX_SPF_SLACK") == "1"
-        self._spf_fair = self._spf_slack and os.getenv("AX_SPF_FAIR") == "1"
-        self._spf_cohort = self._spf_fair and os.getenv("AX_SPF_COHORT") == "1"
+        self._spf_medium = self._spf and enabled("AX_SPF_MEDIUM_SLOT")
+        self._spf_slack = self._spf_medium and enabled("AX_SPF_SLACK")
+        self._spf_fair = self._spf_slack and enabled("AX_SPF_FAIR")
+        self._spf_cohort = self._spf_fair and enabled("AX_SPF_COHORT")
         self._spf_slo = None
         if self._spf:
-            self._spf_max_wait = float(os.getenv("AX_TRA158_WAIT_S", "0"))
+            self._spf_max_wait = float(os.getenv("AX_TRA158_WAIT_S", "90" if preset else "0"))
             if not 0 <= self._spf_max_wait <= 240:
                 raise ValueError("AX_TRA158_WAIT_S must be between 0 and 240 seconds")
-            if (os.getenv("AX_PREFIX_MODE") != "probe"
+            if (os.getenv("AX_PREFIX_MODE", "probe" if preset else None) != "probe"
                     or cfg.parallel_config.prefill_context_parallel_size != 8
                     or cfg.parallel_config.data_parallel_size != 1 or not self.use_v2_model_runner
                     or self.scheduler_config.async_scheduling
@@ -410,15 +418,15 @@ class IndependentScheduler(Scheduler):
                     or self.scheduler_config.policy != "fcfs"):
                 raise ValueError("SPF requires a synchronous PCP8 producer with FCFS and prefix probing")
 
-            if os.getenv("AX_SPF_SLO") == "1":
+            if enabled("AX_SPF_SLO"):
                 if (not self._spf_cohort
                         or self._spf_max_wait != 90 or self.need_mamba_block_aligned_split
                         or min(self.max_num_scheduled_tokens,
                                self.scheduler_config.max_num_batched_tokens) != 32768):
                     raise ValueError("AX_SPF_SLO requires cohort PCP8, 32K budget and 90s aging")
                 self._spf_slo = PrefillSLO(
-                    balance=os.getenv("AX_SPF_BALANCE") == "1",
-                    headroom=os.getenv("AX_SPF_HEADROOM") == "1",
+                    balance=enabled("AX_SPF_BALANCE"),
+                    headroom=enabled("AX_SPF_HEADROOM"),
                     medium=os.getenv("AX_SPF_MEDIUM_DEADLINE") == "1",
                 )
 
