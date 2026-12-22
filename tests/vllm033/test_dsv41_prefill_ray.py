@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ray DP must preserve driver overrides before applying the PCP8 preset."""
 import os
+from types import SimpleNamespace
 
 import pytest
 from vllm import envs
@@ -10,7 +11,7 @@ from hcu_vllm_das import environment
 
 
 _PRESET = "VLLM_HCU_DSV41_SLO_SCHEDULING"
-_OVERRIDES = {
+_SCHEDULER = {
     "AX_TRA155_SPF": "0",
     "AX_PREFIX_MODE": "off",
     "AX_TRA158_WAIT_S": "12",
@@ -22,11 +23,14 @@ _OVERRIDES = {
     "AX_SPF_BALANCE": "0",
     "AX_SPF_HEADROOM": "0",
     "AX_SPF_MEDIUM_DEADLINE": "1",
+}
+_KERNELS = {
     "AX_TRA160_EXACT_ROPE": "0",
     "HCU_DSV41_PREFILL_SLOTS": "0",
     "HCU_DSV41_PREFILL_ROPE": "0",
     "HCU_DSV41_PREFILL_TOP512": "0",
 }
+_OVERRIDES = {**_SCHEDULER, **_KERNELS}
 
 
 @pytest.fixture
@@ -60,6 +64,42 @@ def test_ray_exclusions_take_precedence(actor_env, monkeypatch):
     monkeypatch.setattr(ray_env, "RAY_NON_CARRY_OVER_ENV_VARS", {"AX_SPF_HEADROOM"})
     driver = {_PRESET: "1", "AX_SPF_HEADROOM": "0", "HCU_DSV41_PREFILL_ROPE": "0"}
     assert actor_env(driver, exclude_vars={"HCU_DSV41_PREFILL_ROPE"}) == {_PRESET: "1"}
+
+
+@pytest.mark.parametrize("initial, override", [
+    ({_PRESET: "1"}, {"AX_TRA158_WAIT_S": "90"}),
+    ({"AX_TRA155_SPF": "0"}, {"AX_SPF_HEADROOM": "0"}),
+    ({}, _SCHEDULER),
+])
+def test_scheduler_overrides_preserve_compile_keys(actor_env, monkeypatch, initial, override):
+    from vllm.compilation.caching import aot_compile_hash_factors
+
+    cfg = SimpleNamespace(compute_hash=lambda: "fixed-model")
+    for name in (*_OVERRIDES, _PRESET):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in initial.items():
+        monkeypatch.setenv(name, value)
+    before = aot_compile_hash_factors(cfg)
+    driver = {**initial, **override}
+    assert actor_env(driver) == driver
+    for name, value in override.items():
+        monkeypatch.setenv(name, value)
+    assert aot_compile_hash_factors(cfg) == before
+
+
+@pytest.mark.parametrize("name", list(_KERNELS))
+def test_kernel_overrides_still_affect_compile_keys(actor_env, monkeypatch, name):
+    from vllm.compilation.caching import aot_compile_hash_factors
+
+    cfg = SimpleNamespace(compute_hash=lambda: "fixed-model")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.delenv(name, raising=False)
+    default = aot_compile_hash_factors(cfg)
+    monkeypatch.setenv(name, "1")
+    assert aot_compile_hash_factors(cfg) == default
+    assert actor_env({name: "0"}) == {name: "0"}
+    monkeypatch.setenv(name, "0")
+    assert aot_compile_hash_factors(cfg) != default
 
 
 def test_ray_actor_applies_legacy_overrides(actor_env, monkeypatch):

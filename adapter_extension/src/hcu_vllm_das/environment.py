@@ -26,29 +26,6 @@ _GDN_MODEL_ROUTING_COMPILE_FACTOR = "VLLM_HCU_DAS_GDN_MODEL_ROUTING"
 _GDN_BACKENDS = frozenset({"triton", "hcu-boltops", "hcu-aiter"})
 _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _SHARED_OVERLAP_SWITCH = "HCU_DSV41_LL_SHARED_OVERLAP"
-# Ray DP copies registered names from the driver, not the getters' results.
-# Keep the getters stable across repeated registration. The scheduler resolves
-# absent legacy options against its preset; the four kernels default to "1".
-_DSV41_PREFILL_OVERRIDES = {
-    name: partial(os.getenv, name, default)
-    for name, default in (
-        ("AX_TRA155_SPF", None),
-        ("AX_PREFIX_MODE", None),
-        ("AX_TRA158_WAIT_S", None),
-        ("AX_SPF_MEDIUM_SLOT", None),
-        ("AX_SPF_SLACK", None),
-        ("AX_SPF_FAIR", None),
-        ("AX_SPF_COHORT", None),
-        ("AX_SPF_SLO", None),
-        ("AX_SPF_BALANCE", None),
-        ("AX_SPF_HEADROOM", None),
-        ("AX_SPF_MEDIUM_DEADLINE", None),
-        ("AX_TRA160_EXACT_ROPE", "1"),
-        ("HCU_DSV41_PREFILL_SLOTS", "1"),
-        ("HCU_DSV41_PREFILL_ROPE", "1"),
-        ("HCU_DSV41_PREFILL_TOP512", "1"),
-    )
-}
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
 _SPLIT_PD_SWITCH = "VLLM_HCU_FLASH_ATTN_SPLIT_PD"
@@ -276,6 +253,41 @@ def owns_prefill_compile_factor(vllm_envs: object) -> bool:
     return isinstance(registry, dict) and all(
         registry.get(name) is factor for name, factor in _PREFILL_FACTORS.items()
     )
+
+
+def _scheduler_only_factor() -> None:
+    """Keep scheduling policy out of graph identity.
+
+    Ray uses the registered names to copy explicit values from os.environ.
+    IndependentScheduler reads those values directly and applies its preset.
+    """
+    return None
+
+
+# Use stable getter identities for repeated registration. Only the kernel
+# switches below can change the compiled prefill graph.
+_DSV41_PREFILL_OVERRIDES = {
+    "AX_TRA155_SPF": _scheduler_only_factor,
+    "AX_PREFIX_MODE": _scheduler_only_factor,
+    "AX_TRA158_WAIT_S": _scheduler_only_factor,
+    "AX_SPF_MEDIUM_SLOT": _scheduler_only_factor,
+    "AX_SPF_SLACK": _scheduler_only_factor,
+    "AX_SPF_FAIR": _scheduler_only_factor,
+    "AX_SPF_COHORT": _scheduler_only_factor,
+    "AX_SPF_SLO": _scheduler_only_factor,
+    "AX_SPF_BALANCE": _scheduler_only_factor,
+    "AX_SPF_HEADROOM": _scheduler_only_factor,
+    "AX_SPF_MEDIUM_DEADLINE": _scheduler_only_factor,
+    **{
+        name: partial(os.getenv, name, "1")
+        for name in (
+            "AX_TRA160_EXACT_ROPE",
+            "HCU_DSV41_PREFILL_SLOTS",
+            "HCU_DSV41_PREFILL_ROPE",
+            "HCU_DSV41_PREFILL_TOP512",
+        )
+    },
+}
 
 
 def register_compile_factors(vllm_envs: object) -> None:
