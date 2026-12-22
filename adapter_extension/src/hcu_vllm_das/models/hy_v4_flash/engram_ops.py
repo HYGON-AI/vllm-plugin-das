@@ -8,6 +8,8 @@ unrelated model implementation. CPU lookup is an explicit eager reference
 path, not evidence for UVA, GPU hashing, or graph capture correctness.
 """
 
+from collections.abc import Mapping
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -16,7 +18,9 @@ from vllm.triton_utils import tl, triton
 def get_engram_cpu_offload(storage, *, additional_config=None) -> bool:
     option = "hyv4_flash_engram_cpu_offload"
     selected = None
-    if isinstance(additional_config, dict) and option in additional_config:
+    # A Core SupportsHash can also expose options without being a plain dict.
+    # Reading the offload policy must not require writing TP cache factors.
+    if isinstance(additional_config, Mapping) and option in additional_config:
         selected = additional_config[option]
         if type(selected) is not bool:
             raise ValueError(f"{option} must be a boolean")
