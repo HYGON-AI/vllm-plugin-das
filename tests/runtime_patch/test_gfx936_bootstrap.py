@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Process-level contracts shared by standalone and combined fusion packages."""
 
+import hashlib
 import sys
 from functools import partial
 from importlib.machinery import ModuleSpec
@@ -23,8 +24,9 @@ def test_disabled_fusions_do_not_import_package(monkeypatch, master, feature):
     vllm_hcu._apply_platform_preserving_role()
 
 
-def test_register_installed_features_once(monkeypatch):
+def test_register_installed_features_once(monkeypatch, tmp_path):
     from vllm_hcu import gfx936_fusions as gfx
+    from vllm_hcu.gfx936_fusions import aot
 
     registry = runtime_state.PatchRegistry()
     coordinator = import_coordinator.ExactImportCoordinator(registry=registry)
@@ -48,8 +50,11 @@ def test_register_installed_features_once(monkeypatch):
     stub("vllm.model_executor.models.qwen3_5").Qwen3_5MoeForConditionalGeneration = Model
     stub("vllm_hcu.v1.attention.backends.flash_attn")
     stub("aiter.fused_moe_c")
-    stub(f"{gfx.__name__}.aot").install = lambda: calls.append("aot")
-    expected = ["aot"]
+    # Exercise the real loader and shipped archives without a compiler/device.
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(aot, "_binaries", {})
+    monkeypatch.setattr(aot, "version", lambda package: aot._TRITON_VERSION)
+    expected = []
     root = Path(gfx.__file__).parent
     for provider, method in (
         ("attention.dispatch", "install_hcu_metadata"),
@@ -69,6 +74,37 @@ def test_register_installed_features_once(monkeypatch):
         Model()
         Model()
         assert sorted(calls) == sorted(expected)
+        assert registry.get("gfx936_fusions.bootstrap").status is runtime_state.PatchStatus.APPLIED
+        assert aot._binaries
+        for archive in aot._ASSETS.glob("gfx936-*.tar.gz"):
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            kernels = tmp_path / f".gfx936-fusions-{digest}" / "kernels"
+            assert kernels.is_dir()
+            for folder in kernels.iterdir():
+                assert aot._binaries[folder.name] == folder
+                assert list(folder.glob("*.hsaco")) and list(folder.glob("*.json"))
         assert len([r for r in registry.snapshot() if "model_fusions" in r.patch_id]) == 1
     finally:
         coordinator.uninstall()
+
+
+def test_file_fingerprint_and_model_guard(tmp_path):
+    from vllm_hcu.gfx936_fusions import model
+    from vllm_hcu.gfx936_fusions._hash import sha256_file
+
+    module = ModuleType("sample")
+    path = tmp_path / "sample.py"
+    module.__file__ = str(path)
+    for payload in (b"", b"x" * (2 * 1024 * 1024) + b"tail"):
+        path.write_bytes(payload)
+        expected = hashlib.sha256(payload).hexdigest()
+        assert sha256_file(path) == expected
+    audit = model._Audit()
+    policy = model.Policy.__new__(model.Policy)
+    policy.data = {"source_sha256": {"sample": expected}}
+    policy.audit = audit
+    policy.verify([module])
+    assert audit.source_sha256 == {"sample": expected}
+    path.write_bytes(payload[:-1])
+    with pytest.raises(RuntimeError, match="differ"):
+        policy.verify([module])

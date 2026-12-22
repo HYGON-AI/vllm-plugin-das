@@ -4,7 +4,6 @@
 import ast
 import __future__
 import functools
-import hashlib
 import inspect
 import json
 import os
@@ -12,6 +11,8 @@ from pathlib import Path
 from textwrap import dedent
 
 import torch
+
+from ._hash import sha256_file
 
 
 _POLICY = Path(__file__).resolve().with_name("policy")
@@ -61,10 +62,7 @@ class Policy:
         self.audit = audit
 
     def verify(self, modules):
-        digests = {}
-        for module in modules:
-            with open(module.__file__, "rb") as source:
-                digests[module.__name__] = hashlib.file_digest(source, "sha256").hexdigest()
+        digests = {module.__name__: sha256_file(module.__file__) for module in modules}
         if digests != self.data["source_sha256"]:
             raise RuntimeError("The installed fusion interfaces differ from the qualified runtime")
         self.audit.source_sha256.update(digests)

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared source guard for the Marlin bridge and the deferred reduction."""
 
-import hashlib
 import json
 import logging
 from functools import cache
 from pathlib import Path
+
+from .._hash import sha256_file
 
 _POLICY_PATH = Path(__file__).resolve().parents[1] / "policy" / "moe.json"
 
@@ -24,8 +25,7 @@ def verified_policy(aiter):
     source = getattr(aiter, "__file__", None)
     if source:
         try:
-            with open(source, "rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            digest = sha256_file(source)
         except OSError:
             pass
         else:

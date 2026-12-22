@@ -3,21 +3,14 @@
 
 from __future__ import annotations
 
-import base64
 import fcntl
-import hashlib
 from importlib.metadata import version
 import os
 from pathlib import Path
 import tarfile
 import tempfile
 
-from triton.compiler.compiler import (
-    CompiledKernel,
-    get_cache_invalidating_env_vars,
-    get_cache_key,
-)
-from triton.runtime.jit import JITFunction
+from ._hash import sha256_file
 
 
 _ASSETS = Path(__file__).resolve().with_name("assets")
@@ -29,28 +22,13 @@ class BinaryUnavailable(RuntimeError):
     """A call has no packaged binary for its exact specialization."""
 
 
-class _BinaryKernel(JITFunction):
-    def _do_compile(self, key, signature, device, constexprs, options, attrs, warmup):
-        kernel_cache, _, _, backend, _ = self.device_caches[device]
-        source = self.ASTSource(self, signature, constexprs, attrs)
-        env = get_cache_invalidating_env_vars()
-        options = backend.parse_options(options.__dict__)
-        digest = hashlib.sha256(get_cache_key(source, backend, options, env).encode())
-        cache_key = base64.b32encode(digest.digest()).decode().rstrip("=")
-        folder = _binaries.get(cache_key)
-        if folder is None:
-            raise BinaryUnavailable(source.name)
-        metadata = f"{source.name}.json"
-        binary = f"{source.name}.hsaco"
-        kernel = CompiledKernel(source, {metadata: str(folder / metadata),
-                                         binary: str(folder / binary)}, digest.hexdigest())
-        kernel_cache[key] = kernel
-        return kernel
-
-
 def binary_kernel(source_key):
     """Bind a host argument declaration to its existing Triton cache identity."""
     def bind(declaration):
+        # Bootstrap only validates the distribution and unpacks files. Loading
+        # the compiler here keeps its native dependencies out of plugin discovery.
+        from ._triton import _BinaryKernel
+
         kernel = _BinaryKernel(declaration)
         kernel.hash = source_key
         return kernel
@@ -59,8 +37,7 @@ def binary_kernel(source_key):
 
 
 def _unpack(archive: Path, cache: Path) -> Path:
-    with archive.open("rb") as stream:
-        release = hashlib.file_digest(stream, "sha256").hexdigest()
+    release = sha256_file(archive)
     release_dir = cache / f".gfx936-fusions-{release}"
     with release_dir.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
