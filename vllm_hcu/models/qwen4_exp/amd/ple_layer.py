@@ -30,8 +30,9 @@ def _verify_upstream_source() -> None:
         digest = hashlib.sha256(source.read_bytes()).hexdigest()
     except OSError as exc:
         raise RuntimeError(
-            f"cannot verify Qwen4Exp PLE source for HCU mirror at {source}"
-        ) from exc
+            "cannot verify Qwen4Exp PLE source for HCU mirror "
+            f"(models/qwen4_exp/<backend>/ple_layer.py): {type(exc).__name__}"
+        ) from None
     if digest != _UPSTREAM_SHA256:
         raise RuntimeError(
             "Qwen4Exp PLE source changed since the HCU mirror was audited: "

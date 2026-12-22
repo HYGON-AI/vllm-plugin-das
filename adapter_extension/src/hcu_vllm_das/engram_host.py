@@ -25,22 +25,29 @@ class _HipRuntime:
             self.lib = ctypes.CDLL(path)
         except OSError as exc:
             detail = str(exc).lower()
-            if "version" in detail and "not found" in detail:
+            if exc.errno in (1, 13) or "permission denied" in detail:
+                reason = "permission denied"
+            elif "not found" in detail and (
+                "version " in detail or "glibcxx_" in detail or "glibc_" in detail
+            ):
                 reason = "incompatible runtime version"
-            elif "file too short" in detail:
-                reason = "truncated binary"
             elif "undefined symbol" in detail or "symbol not found" in detail:
                 reason = "missing symbol or incompatible runtime version"
-            elif "elf" in detail or "invalid image" in detail:
-                reason = "incompatible or corrupt binary"
             elif exc.errno == 2 or "no such file" in detail or "not found" in detail:
                 reason = "runtime or dependency missing from the library path"
-            elif exc.errno in (1, 13) or "permission denied" in detail:
-                reason = "permission denied"
+            elif "file too short" in detail:
+                reason = "truncated binary"
+            elif any(
+                marker in detail
+                for marker in ("wrong elf", "invalid elf", "elf class", "invalid image", "exec format")
+            ):
+                reason = "incompatible or corrupt binary"
             else:
                 reason = "dynamic loader failure"
-            code = f" (errno={exc.errno})" if exc.errno is not None else ""
-            raise OSError(f"Cannot load the HIP runtime: {reason}{code}") from None
+            message = f"Cannot load the HIP runtime: {reason}"
+            if exc.errno is not None:
+                raise OSError(exc.errno, message) from None
+            raise OSError(message) from None
         self._register = self.lib.hipHostRegister
         self._register.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint)
         self._register.restype = ctypes.c_int
