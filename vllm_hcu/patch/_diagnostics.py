@@ -23,7 +23,10 @@ def safe_cause(exc: BaseException) -> BaseException:
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if _BACKEND.search(str(current)) or any(
+        frame = current.__traceback__
+        while frame is not None and not _BACKEND.search(frame.tb_frame.f_code.co_filename):
+            frame = frame.tb_next
+        if frame is not None or _BACKEND.search(str(current)) or any(
             _BACKEND.search(str(note)) for note in getattr(current, "__notes__", ())
         ):
             message = display_path(exc)
