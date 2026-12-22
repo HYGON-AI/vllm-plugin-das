@@ -26,6 +26,12 @@ Each rank captured 120 native hipBLASLt projections (60 attention O,
 projections. The VERIFY plan map was empty. This result measures that
 configuration. The updated wheel has not had a fresh end-to-end run.
 
+The native INT8 path multiplies the two FP32 scales before scaling the
+accumulator. A BF16 rounding difference from vLLM Triton's sequential
+scaling is accepted for this review based on the 28/30 result above.
+The device tests still require exact agreement with the native arithmetic
+reference, including on the no-plan fallback path.
+
 A separate 16-sample-per-question comparison capped output at 32,768
 tokens and recorded 436/480 (90.83%) for native BLAS and 435/480
 (90.63%) for Triton, with 32 truncations each. Those samples are excluded

@@ -303,17 +303,18 @@ def test_ignore_qkv_and_nonzero_workspace_solutions(monkeypatch):
     assert blas._solution.__wrapped__(torch.device("cpu"), 79, 8192) == 27278
     lib.destroy_plan.assert_called_once_with(55)
     lib.plan_count = lambda plan: 2
-    with pytest.raises(RuntimeError, match="No eligible"):
-        blas._solution.__wrapped__(torch.device("cpu"), 79, 8192)
+    assert blas._solution.__wrapped__(torch.device("cpu"), 79, 8192) is None
+    lib.create_plan = lambda *args: None
+    assert blas._solution.__wrapped__(torch.device("cpu"), 79, 8192) is None
     assert lib.destroy_plan.call_count == 2
 
 
 def test_attention_rejects_qkv_solution(monkeypatch):
-    from hcu_vllm_das.parallel.minimax31_decode_ops.verify_output import bind_projector
+    from hcu_vllm_das.parallel.minimax31_decode_ops.verify_output import warmup
 
     monkeypatch.setenv("M31_CROSS_VERIFY_LT", '{"8192":27123}')
     with pytest.raises(ValueError, match="Invalid VERIFY"):
-        bind_projector()
+        warmup(128, "cpu")
 
 
 def test_verify_default_uses_blas_and_allows_explicit_triton():
@@ -334,3 +335,71 @@ def test_verify_default_uses_blas_and_allows_explicit_triton():
     layer.scheme.kernel = src
     assert select_qualified_int8(model, verify_transpose=False) == 1
     assert type(layer.scheme.kernel) is TritonInt8ScaledMMLinearKernel
+
+
+def test_attention_legacy_plan_is_unbound_m128_only(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.parallel import minimax31_blas as blas, minimax31_verify_int8 as verify
+    from hcu_vllm_das.parallel.minimax31_decode_ops import verify_output
+
+    kernel = object.__new__(verify.VerifyTransposeInt8Kernel)
+    kernel._verify_solution = None
+    w = torch.empty((6144, 8192), dtype=torch.int8, device="meta").t()
+    ws = torch.empty((6144, 1), device=w.device)
+    layer = SimpleNamespace(scheme=SimpleNamespace(kernel=kernel), tp_size=1, bias=None)
+    monkeypatch.setattr(kernel, "_get_layer_params", lambda _: (w, ws, None, None, None))
+    monkeypatch.setattr(kernel, "supports_shape", lambda *args: True)
+    monkeypatch.setattr(verify, "supports_w8a8_fusion", lambda _: True)
+    monkeypatch.setattr(verify, "supports_native_verify_mm", lambda *args: True)
+    native = Mock()
+    monkeypatch.setattr(blas, "native_mm", native)
+    lt = SimpleNamespace(warmup=Mock(), project=Mock())
+    monkeypatch.setitem(sys.modules, "lightop.minimax31_decode_lt", lt)
+    monkeypatch.delenv("M31_CROSS_LT_DIR", raising=False)
+    monkeypatch.setenv("M31_CROSS_VERIFY_LT", '{"8192":27301}')
+    project = verify_output.bind_projector()
+    q = torch.empty((128, 8192), dtype=torch.int8, device=w.device)
+    qs = torch.empty((128, 1), device=w.device)
+    verify_output.warmup(128, w.device, proj=layer)
+    lt.warmup.assert_called_once_with(None, w.device, 6144, 128, 8192, 27301)
+    assert project(layer, q, qs) is lt.project.return_value
+    assert lt.project.call_args.args[-1] == 27301
+
+    # Binding can happen after the runtime has captured the environment.
+    kernel._verify_solution = (8192, 27278)
+    verify_output.warmup(128, w.device, proj=layer)
+    project(layer, q, qs)
+    assert lt.project.call_args.args[-1] == 27278
+    for bound in (True, False):
+        if not bound:
+            kernel._verify_solution = None
+        verify_output.warmup(80, w.device, proj=layer)
+        project(layer, q[:80], qs[:80])
+    assert native.call_count == 2
+    assert lt.project.call_count == 2 and lt.warmup.call_count == 1
+
+    # An irrelevant stale map must not break a bound or non-M128 graph.
+    monkeypatch.setenv("M31_CROSS_VERIFY_LT", "invalid")
+    project = verify_output.bind_projector()
+    verify_output.warmup(80, w.device)
+    project(layer, q[:80], qs[:80])
+    kernel._verify_solution = (8192, 27278)
+    project(layer, q, qs)
+    assert lt.project.call_args.args[-1] == 27278
+
+
+def test_selected_plan_execution_errors_propagate(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.parallel import minimax31_blas as blas
+
+    monkeypatch.setattr(blas, "_solution", lambda *args: 27278)
+    lt = SimpleNamespace(project=Mock(side_effect=RuntimeError("launch failed")))
+    monkeypatch.setitem(sys.modules, "lightop.minimax31_decode_lt", lt)
+    q = torch.empty((80, 8192), dtype=torch.int8, device="meta")
+    w = torch.empty((6144, 8192), dtype=torch.int8, device=q.device).t()
+    with pytest.raises(RuntimeError, match="launch failed"):
+        blas.native_mm(q, w, torch.ones(80, 1, device=q.device), torch.ones(6144, 1, device=q.device))

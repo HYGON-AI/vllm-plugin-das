@@ -126,8 +126,6 @@ def test_verify_native_output_on_graph_replay(device, width, rows, monkeypatch):
     def run():
         if width == 8192:
             # The attention producer already emitted INT8 values and token scales.
-            if rows == 128:
-                return kernel.apply_prequantized(layer, q, scales, x.dtype).contiguous()
             return projector(layer, q, scales)
         return kernel.apply_weights(layer, x)
 
@@ -231,3 +229,30 @@ def test_native_draft_and_dense_gate_up_preserve_stock_rounding(device, rows, n)
     ok, out = hipblaslt_w8a8_channelwise_gemm(q, w, qs, ws, rows, n, k, "NT", torch.bfloat16, None)
     assert ok
     torch.testing.assert_close(out.view(rows, n), original, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width,rows", [(3072, 1), (6144, 65), (8192, 128), (12288, 143)])
+@torch.inference_mode()
+def test_missing_plan_preserves_native_rounding(device, width, rows, monkeypatch):
+    from hcu_vllm_das.parallel import minimax31_blas as blas
+
+    monkeypatch.setattr(blas, "_solution", lambda *args: None)
+    rng = torch.Generator(device=device).manual_seed(682)
+    q = torch.randint(-127, 128, (rows, width), dtype=torch.int8, device=device, generator=rng)
+    w = torch.randint(-127, 128, (6144, width), dtype=torch.int8, device=device, generator=rng).t()
+    qs = torch.rand(rows, 1, device=device, generator=rng) * 0.005
+    ws = torch.rand(6144, 1, device=device, generator=rng) * 0.005
+    q[0].zero_()
+    q[0, :4] = q.new_tensor([127, 127, 105, 66])
+    w[:4, 0] = w.new_tensor([127, 127, 127, 1])
+    qs[0] = 1 / 127
+    ws[0] = 0.0027
+    with pytest.warns(RuntimeWarning, match="No qualified"):
+        out = blas.native_mm(q, w, qs, ws)
+    torch.testing.assert_close(out, native_reference(q, w, qs, ws), atol=0, rtol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+        replayed = blas.native_mm(q, w, qs, ws)
+    q[-1].zero_()
+    graph.replay()
+    torch.testing.assert_close(replayed, native_reference(q, w, qs, ws), atol=0, rtol=0)

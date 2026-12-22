@@ -224,8 +224,13 @@ python "$BENCH/compare.py" decode "$REFERENCE/decode.json" "$DECODE_OUTPUT" --st
 Each decode reference row must include `schedule_sha256` in rank order.
 Hash each rank's fixed acceptance list with
 `hashlib.sha256(json.dumps(accepted_per_step).encode()).hexdigest()`.
-The eight ranks must share one global expert layout from the end of the
-first pass through the second pass. Both checks apply in report-only mode too.
+Keep both `repeat1` (dynamic) and `repeat2` (frozen), each with a
+`summary.json` and eight rank receipts. Both passes must complete the same
+batch, use strict target and draft IPC, match the reference lengths and
+replay the reference schedule on every rank. The first pass must record
+rebalancing. All ranks must agree on the resulting global layout, which
+must remain frozen throughout the second pass. Only the second pass
+contributes performance metrics. Report-only mode also validates both passes.
 
 The offline driver, frozen request data and CPU judge are external fixtures.
 Use their pinned versions. The suite runs in the isolated acceptance workspace.
@@ -283,8 +288,11 @@ At 128 local VERIFY rows the default uses transposed channelwise
 hipBLASLt. With shared activation fusion enabled, shared Down calls
 LightOp Smooth first and uses transposed hipBLASLt if Smooth declines.
 Other row counts use native zero-workspace hipBLASLt plans for these
-shapes. Warm each shape and stream before graph capture. The IPC weight
-layout, W4 routed experts and draft recipe are unchanged.
+shapes. If automatic selection finds no plan or no qualified zero-workspace
+tile, it warns and uses the MiniMax Triton INT8 kernel with the same scale
+order as native BLAS. A failed launch or invalid explicit plan still raises.
+Warm each shape and stream before graph capture. The IPC weight layout,
+W4 routed experts and draft recipe are unchanged.
 
 The plugin leaves the installed code objects and library path unchanged.
 When upgrading from the experimental patched build, remove any launcher
@@ -352,7 +360,10 @@ lt3 recipes use `HCU_MINIMAX31_DECODE_W8A8_FUSED` to control shared
 activation fusion. The current launcher keeps the GEMM selection independent. A bound M128 plan for
 O or Gate/Up takes priority for that shape. Binding Gate/Up bypasses
 the shared activation shortcut so that the selected plan runs. An empty
-plan map retains automatic dispatch.
+plan map retains automatic dispatch. The legacy `M31_CROSS_VERIFY_LT`
+O projection entry applies only to unbound M128 layers. Pass `proj=layer.o_proj`
+to the legacy `verify_output.warmup` helper to skip an already bound layer.
+Other row counts ignore the map during warmup and execution.
 
 ```bash
 # In a new fixture with the driver call above and a fresh output tree.

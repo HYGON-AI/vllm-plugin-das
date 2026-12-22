@@ -15,7 +15,11 @@ Permanent weight processing remains in process_weights_after_loading on fresh lo
 The default uses the installed hipBLASLt library. For the four eligible
 N6144 projections the checkpoint loader selects a native transposed Lt
 plan to avoid unsupported channelwise layouts. The VERIFY replay has a
-dedicated M128 path. See [dispatch and deployment](../benchmarks/minimax31/README.md#native-w8a8-projections-on-gfx938)
+dedicated M128 path. If automatic plan discovery returns no compatible
+zero-workspace tile, the plugin warns and uses its local Triton INT8 kernel
+for that shape. It keeps native FP32 scaling order (`acc * (sA * sW)`)
+before BF16 conversion. This is separate from unsupported input handling
+and does not intercept plan execution errors. See [dispatch and deployment](../benchmarks/minimax31/README.md#native-w8a8-projections-on-gfx938)
 and the [single-run AIME26 record](../benchmarks/minimax31/QUALIFICATION.md#aime26-accuracy-with-native-blas).
 
 ## General native interface for other shapes

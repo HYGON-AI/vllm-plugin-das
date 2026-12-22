@@ -72,45 +72,60 @@ def prefill(ref, run, tolerance):
     return result
 
 
+def decode_pass(directory, base, repeat):
+    bs = base["concurrency"]
+    mode = "dynamic" if repeat == 1 else "frozen"
+    row = read(directory / "summary.json")
+    expected = dict(concurrency=bs, repeat=repeat, output_len=base["output_len"])
+    if (any(row.get(k) != v for k, v in expected.items()) or row.get("completed") != bs
+            or row.get("eplb_mode") != mode or row.get("input_len", base["input_len"]) != base["input_len"]):
+        raise ValueError(f"Expected a complete {mode} pass at {bs}, repeat {repeat}")
+    timings = row["eplb_rebalance_ms_by_step"]
+    if (not isinstance(timings, list) or bool(timings) != (repeat == 1)
+            or (repeat == 2 and row["eplb_changed_layouts"] != 0)):
+        raise ValueError(f"Placement changed unexpectedly at {bs}, repeat {repeat}")
+
+    hashes, layouts = [], set()
+    for rank in range(8):
+        rec = read(directory / f"rank{rank}.json")
+        workload = dict(expected, rank=rank, requests_per_rank=bs // 8, input_len=base["input_len"])
+        schedule = rec.get("accepted_per_step")
+        if (any(type(rec.get(k)) is not int or rec[k] != v for k, v in workload.items())
+                or rec.get("strict_target_and_draft_ipc") is not True
+                or not isinstance(schedule, list) or not schedule
+                or any(type(n) is not int or not 1 <= n <= 8 for n in schedule)
+                or sum(schedule) != base["output_len"]):
+            raise ValueError(f"Invalid workload at {bs}, repeat {repeat}, rank {rank}")
+        hashes.append(hashlib.sha256(json.dumps(schedule).encode()).hexdigest())
+        placement = rec["decode_eplb"]
+        start, end = placement["start_map_sha256"], placement["end_map_sha256"]
+        if (placement.get("mode") != mode or not isinstance(placement.get("rebalances"), list)
+                or len(placement["rebalances"]) != len(timings)
+                or (repeat == 2 and start != end)
+                or not all(isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h) for h in (start, end))):
+            raise ValueError(f"Invalid placement at {bs}, repeat {repeat}, rank {rank}")
+        layouts.add((start, end))
+    if len(layouts) != 1:
+        raise ValueError(f"Inconsistent expert layout across ranks at {bs}, repeat {repeat}")
+    if hashes != base.get("schedule_sha256"):
+        raise ValueError(f"Acceptance schedule changed at {bs}, repeat {repeat}")
+    return row, layouts.pop()
+
+
 def decode(ref, run, tolerance):
     old = indexed(read(ref), "concurrency")
     new = {}
-    for bs in old:
-        path = run / f"c{bs}/repeat2/summary.json"
-        if not path.exists():
-            path = run / f"bs{bs}" / path.relative_to(run)
-        row = read(path)
-        if (row["concurrency"] != bs or row["completed"] != bs or row["repeat"] != 2
-                or row["eplb_mode"] != "frozen" or row["output_len"] != old[bs]["output_len"]):
-            raise ValueError(f"Expected a complete second pass with frozen placement at {bs}")
-        if row["eplb_changed_layouts"] or row["eplb_rebalance_ms_by_step"]:
-            raise ValueError(f"Placement changed during measurement at {bs}")
-        previous = path.parent.parent / "repeat1"
-        hashes = []
-        layouts = set()
-        for rank in range(8):
-            rec = read(path.parent / f"rank{rank}.json")
-            initial = read(previous / f"rank{rank}.json")
-            first = initial["decode_eplb"]
-            frozen = rec["decode_eplb"]
-            if (rec["input_len"] != old[bs]["input_len"] or rec["rank"] != rank
-                    or initial["rank"] != rank
-                    or sum(rec["accepted_per_step"]) != row["output_len"]
-                    or not rec["strict_target_and_draft_ipc"]
-                    or not first["rebalances"] or frozen["rebalances"]
-                    or first["end_map_sha256"] != frozen["start_map_sha256"]
-                    or frozen["start_map_sha256"] != frozen["end_map_sha256"]):
-                raise ValueError(f"Invalid placement or workload at {bs}, rank {rank}")
-            layout = frozen["start_map_sha256"]
-            if not isinstance(layout, str) or not re.fullmatch(r"[0-9a-f]{64}", layout):
-                raise ValueError(f"Invalid global layout hash at {bs}, rank {rank}")
-            layouts.add(layout)
-            hashes.append(hashlib.sha256(json.dumps(rec["accepted_per_step"]).encode()).hexdigest())
-        if len(layouts) != 1:
-            raise ValueError(f"Inconsistent frozen expert layout across ranks at {bs}")
-        if hashes != old[bs].get("schedule_sha256"):
-            raise ValueError(f"Acceptance schedule changed at {bs}")
-        new[bs] = row
+    for bs, base in old.items():
+        if (any(type(base[k]) is not int or base[k] <= 0 for k in ("concurrency", "input_len", "output_len"))
+                or bs % 8):
+            raise ValueError("Expected a positive workload distributed across eight ranks")
+        case = run / f"c{bs}"
+        if not case.exists():
+            case = run / f"bs{bs}" / case.name
+        _, (_, learned) = decode_pass(case / "repeat1", base, 1)
+        new[bs], (frozen, _) = decode_pass(case / "repeat2", base, 2)
+        if learned != frozen:
+            raise ValueError(f"Placement changed between passes at {bs}")
     return compare(old, new, dict(full_batch_output_tps=1, mean_tpot_ms=-1), tolerance)
 
 

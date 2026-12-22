@@ -37,12 +37,17 @@ def decode_run(tmp_path):
     row = dict(base, repeat=2, completed=8, eplb_mode="frozen", eplb_changed_layouts=0,
                eplb_rebalance_ms_by_step=[], output_tps=50)
     for i in range(8):
-        layout = dict(start_map_sha256="a" * 64, end_map_sha256="a" * 64, rebalances=[])
-        rank = dict(rank=i, strict_target_and_draft_ipc=True, input_len=64,
+        layout = dict(mode="frozen", start_map_sha256="a" * 64, end_map_sha256="a" * 64, rebalances=[])
+        rank = dict(rank=i, concurrency=8, requests_per_rank=1, repeat=2, output_len=8,
+                    strict_target_and_draft_ipc=True, input_len=64,
                     accepted_per_step=[4, 4], decode_eplb=layout)
         (last / f"rank{i}.json").write_text(json.dumps(rank))
+        rank["repeat"] = 1
+        layout["mode"] = "dynamic"
         layout["rebalances"] = [{"step": 1}]
         (first / f"rank{i}.json").write_text(json.dumps(rank))
+    initial = dict(row, repeat=1, eplb_mode="dynamic", eplb_rebalance_ms_by_step=[1])
+    (first / "summary.json").write_text(json.dumps(initial))
     summary = last / "summary.json"
     summary.write_text(json.dumps(row))
     return ref, summary
@@ -169,3 +174,27 @@ def test_projection_requires_a_strict_speedup():
     for bad in (0, -1, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="timings"):
             select({"deployed": bad, 1: 9})
+
+
+@pytest.mark.parametrize("repeat", [1, 2])
+@pytest.mark.parametrize("update", [
+    {"strict_target_and_draft_ipc": False}, {"strict_target_and_draft_ipc": 1},
+    {"input_len": 0}, {"output_len": 7}, {"repeat": 3}, {"concurrency": 16},
+    {"requests_per_rank": 2}, {"accepted_per_step": [4, 3]}, {"accepted_per_step": [5, 3]},
+])
+def test_decode_checks_each_pass(tmp_path, decode_run, repeat, update):
+    ref, summary = decode_run
+    path = summary.parents[1] / f"repeat{repeat}" / "rank5.json"
+    path.write_text(json.dumps(dict(api["read"](path), **update)))
+    with pytest.raises(ValueError, match="workload|schedule"):
+        api["decode"](ref, tmp_path, 0.05)
+
+
+@pytest.mark.parametrize("update", [{"repeat": 2}, {"completed": 7}, {"eplb_mode": "frozen"},
+                                    {"output_len": 9}, {"concurrency": 16}])
+def test_decode_requires_learning_summary(tmp_path, decode_run, update):
+    ref, summary = decode_run
+    path = summary.parents[1] / "repeat1/summary.json"
+    path.write_text(json.dumps(dict(api["read"](path), **update)))
+    with pytest.raises(ValueError, match="dynamic"):
+        api["decode"](ref, tmp_path, 0.05)
