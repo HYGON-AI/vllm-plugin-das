@@ -232,34 +232,42 @@ def _check_decay_against_aiter(inputs, graph, replay, batch):
     # positive control so a skipped update cannot pass the comparison.
     native = state.clone()
     q = torch.zeros(1, 32, 16, 128, dtype=torch.bfloat16, device=device)
-    vllm_fused_sigmoid_gating_delta_rule_update(
-        A_log=inputs["A_log"],
-        a=inputs["a"],
-        b=inputs["b"],
-        dt_bias=inputs["dt_bias"].bfloat16(),
-        q=q,
-        k=torch.zeros_like(q),
-        v=torch.zeros(1, 32, 32, 128, dtype=q.dtype, device=device),
-        initial_state=native,
-        inplace_final_state=True,
-        cu_seqlens=cu,
-        ssm_state_indices=slots,
-        num_accepted_tokens=accepted,
-        use_qk_l2norm_in_kernel=True,
-    )
-    assert native[4, 0, 0, 0].item() == 1
-    assert native[4, 1, 0, 0].item() < 1
-
+    k = torch.zeros_like(q)
+    v = torch.zeros(1, 32, 32, 128, dtype=q.dtype, device=device)
+    dt_bias = inputs["dt_bias"].bfloat16()
     mapping = torch.arange(8, device=device)
     computed = torch.zeros_like(accepted)
+    # Each request reads its previous fourth slot (accepted=4) and writes
+    # four new states. Carry both independent state pools through the full
+    # checkpoint interval. Only the fourth slot is committed by both paths.
     for step in range(2176 // 4):
+        vllm_fused_sigmoid_gating_delta_rule_update(
+            A_log=inputs["A_log"],
+            a=inputs["a"],
+            b=inputs["b"],
+            dt_bias=dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            initial_state=native,
+            inplace_final_state=True,
+            cu_seqlens=cu,
+            ssm_state_indices=slots,
+            num_accepted_tokens=accepted,
+            use_qk_l2norm_in_kernel=True,
+        )
         replay.begin(batch)
         graph.replay()
         computed.add_(4)
         replay.finish(mapping, accepted, computed, 2176)
         if step == 0:
+            assert native[4, 0, 0, 0].item() == 1
+            assert native[4, 1, 0, 0].item() < 1
             torch.testing.assert_close(
                 state[4::4, :2], native[4::4, :2], rtol=0, atol=0
             )
-    torch.testing.assert_close(state[4::4, 0], native[4::4, 0], rtol=0, atol=0)
-    assert state[4, 1, 0, 0].item() < native[4, 1, 0, 0].item()
+
+    # Guard against a stalled reference as well as a missed replay commit.
+    assert native[4, 0, 0, 0].item() == 1
+    assert 0.985 < native[4, 1, 0, 0].item() < 0.986
+    torch.testing.assert_close(state[4::4], native[4::4], rtol=0, atol=0)
