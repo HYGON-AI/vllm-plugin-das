@@ -1,0 +1,1 @@
+amdsmi==1.0.0+630c16a6.dirty
