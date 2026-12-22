@@ -200,3 +200,20 @@ def test_ngram_operator_failure_display(monkeypatch, include_name):
     output = "".join(traceback.format_exception(caught.value))
     assert mirror._NGRAM_OP not in output
     assert ("<backend>" if include_name else "kernel unavailable") in output
+
+
+@pytest.mark.parametrize("include_name", [False, True])
+def test_fused_ngram_operator_failure_display(monkeypatch, include_name):
+    from vllm_hcu.patch.worker.core_fix import patch_qwen4_exp_ple_conv as conv
+
+    def fail(*args):
+        raise RuntimeError(conv._NGRAM_OP if include_name else "kernel unavailable")
+
+    ops = SimpleNamespace(vllm=SimpleNamespace(**{conv._NGRAM_OP: fail}))
+    monkeypatch.setattr(conv, "torch", SimpleNamespace(ops=ops))
+    ngram = SimpleNamespace(compute_ngram_ids=lambda *args: None)
+    with pytest.raises(RuntimeError) as caught:
+        conv._run_fused_ngram_forward(ngram, torch.zeros(1), None, None, None, "test")
+    output = "".join(traceback.format_exception(caught.value))
+    assert conv._NGRAM_OP not in output
+    assert ("<backend>" if include_name else "kernel unavailable") in output
