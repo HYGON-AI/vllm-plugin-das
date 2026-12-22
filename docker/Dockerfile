@@ -65,8 +65,17 @@ RUN wget -q "${RESOURCE_SERVER_URL}/Jenkins/CI_scripts/dtk_blas_cut_installer.sh
 ARG VLLM_VERSION
 RUN pip install --no-cache-dir ninja wheel setuptools \
     && pip install --no-cache-dir ray[data,train,tune,serve] -i https://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com \
-    && { pip install --no-cache-dir -r /opt/hcu-management.txt >/dev/null 2>&1 || { \
-        echo "Failed to install the HCU management dependency" >&2; exit 1; }; } \
+    && { log="$(pip install --no-cache-dir -r /opt/hcu-management.txt 2>&1)" || { \
+        status=$?; \
+        case "${log,,}" in \
+            *"401 unauthorized"*|*"403 forbidden"*|*"credentials not correct"*) reason="index authentication failed" ;; \
+            *"connection"*|*"timed out"*|*"certificate verify failed"*|*"name resolution"*) reason="network or TLS failure" ;; \
+            *"resolutionimpossible"*|*"conflicting dependencies"*) reason="dependency conflict" ;; \
+            *"no matching distribution"*|*"could not find a version"*) reason="no compatible distribution" ;; \
+            *"no space left"*) reason="insufficient disk space" ;; \
+            *) reason="installer failure" ;; \
+        esac; \
+        echo "HCU management dependency: $reason (pip exit $status)" >&2; exit "$status"; }; } \
     && pip install --no-cache-dir cupy \
     && pip install --no-cache-dir vllm==0.28.1 \
     && pip install --no-cache-dir --pre "vllm-hcu>0.28.0,<=0.28.1" \
