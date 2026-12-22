@@ -40,7 +40,7 @@ def _import_cause(exc: Exception) -> BaseException:
         return kind(message, name=exc.name, path=exc.path)
     if isinstance(exc, OSError) and exc.errno is not None:
         return OSError(exc.errno, _BACKEND.sub("<backend>", str(exc.strerror)))
-    if type(exc) in (ValueError, TypeError, OSError):
+    if type(exc) in (AttributeError, ValueError, TypeError, LookupError, KeyError, OSError):
         return type(exc)(message)
     return RuntimeError(message)
 
