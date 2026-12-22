@@ -1349,3 +1349,32 @@ def test_split_pd_bounds_prefill_gather(
         assert prefill[name].shape == (capacity, 2, 256)
         assert torch.all(prefill[name][: sum(lengths)] == 1)
         assert torch.count_nonzero(prefill[name][sum(lengths) :]) == 0
+
+
+@pytest.mark.parametrize("dtype", ["auto", "bfloat16", "fp8_e5m2", "fp8_e4m3"])
+@pytest.mark.parametrize("kind", ["encoder_only", "decoder"])
+@pytest.mark.parametrize("positional", [True, False])
+def test_validate_encoder_kv_matches_constructor(monkeypatch, dtype, kind, positional):
+    flash = load_flash_attention(monkeypatch)
+    backend = flash.HcuFlashAttentionBackend
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.flash_activation",
+                        SimpleNamespace(require_published=lambda cls: None))
+
+    def validate(cls, head_size, dtype, kv_cache_dtype, block_size, use_mla, has_sink,
+                 use_sparse, use_mm_prefix, use_per_head_quant_scales, device_capability, attn_type):
+        return ["native reason"]
+
+    monkeypatch.setattr(flash.FlashAttentionBackend, "validate_configuration",
+                        classmethod(validate), raising=False)
+    args = (128, torch.bfloat16, dtype, 64, False, False, False, False, False, None)
+    if positional:
+        reasons = backend.validate_configuration(*args, kind)
+    else:
+        reasons = backend.validate_configuration(*args[:2], kv_cache_dtype=dtype, block_size=64,
+            use_mla=False, has_sink=False, use_sparse=False, use_mm_prefix=False,
+            use_per_head_quant_scales=False, device_capability=None, attn_type=kind)
+    assert reasons[0] == "native reason"
+    if kind == "encoder_only" and dtype.startswith("fp8"):
+        assert any("encoder-only" in reason for reason in reasons)
+    else:
+        assert reasons == ["native reason"]

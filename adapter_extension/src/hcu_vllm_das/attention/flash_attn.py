@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from importlib import import_module
+from inspect import signature
 from typing import Any, ClassVar
 
 import torch
@@ -18,9 +19,16 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 _FA4_ONLY_ARGUMENTS = ("dynamic_causal", "mask_mod", "aux_tensors")
 _E5M2_KV_CACHE_DTYPE = "fp8_e5m2"
 _E4M3_KV_CACHE_DTYPE = "fp8_e4m3"
+_ENCODER_KV_ERROR = "encoder-only attention does not support quantized KV"
 _KERNEL_BLOCK_SIZE = 64
 # DTK FlashAttention fixes the total gathered KV workspace at this size in a graph.
 _CAPTURE_GATHER_KV_TOKENS = 16384
+
+
+def _unsupported_encoder_kv(attn_type: str, kv_cache_dtype: str | None) -> bool:
+    return attn_type == "encoder_only" and kv_cache_dtype in (
+        _E5M2_KV_CACHE_DTYPE, _E4M3_KV_CACHE_DTYPE
+    )
 
 
 def _vendor_varlen_func() -> Callable[..., Any]:
@@ -188,10 +196,8 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         if (not HcuFlashAttentionBackend.supports_attn_type(attn_type)
                 or sliding_window is not None or sinks is not None):
             raise NotImplementedError("HCU Flash requires full decoder or encoder-only attention")
-        if attn_type == "encoder_only" and kv_cache_dtype in (
-            _E5M2_KV_CACHE_DTYPE, _E4M3_KV_CACHE_DTYPE
-        ):
-            raise NotImplementedError("encoder-only attention does not support quantized KV")
+        if _unsupported_encoder_kv(attn_type, kv_cache_dtype):
+            raise NotImplementedError(_ENCODER_KV_ERROR)
         if self.dcp_world_size != 1 or self.pcp_world_size != 1:
             raise NotImplementedError("HCU Flash does not support context parallelism")
         if not HcuFlashAttentionBackend.supports_head_size(head_size):
@@ -479,7 +485,13 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
         from hcu_vllm_das.flash_activation import require_published
 
         require_published(cls)
-        return super().validate_configuration(*args, **kwargs)
+        validate = super().validate_configuration
+        reasons = validate(*args, **kwargs)
+        # Core's supports_combination does not receive the attention type.
+        options = signature(validate).bind(*args, **kwargs).arguments if args else kwargs
+        if _unsupported_encoder_kv(options["attn_type"], options["kv_cache_dtype"]):
+            reasons.append(_ENCODER_KV_ERROR)
+        return reasons
 
     supported_kv_cache_dtypes: ClassVar[list[str]] = [
         "auto",
