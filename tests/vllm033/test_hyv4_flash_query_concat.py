@@ -95,6 +95,9 @@ def harness(tp=8, arch='gfx936', cu=80, master=True, provider='native', availabl
                 if isinstance(n, ast.FunctionDef) and n.name == '_qualified_worker_tuple')
     exec(compile(ast.Module(body=[node], type_ignores=[]), 'actual-runner', 'exec'), runner_ns)
     modules = {}
+    direct = ModuleType('_concat_contract.query_concat')
+    direct.concat_query = lambda *args: calls.append(('direct', args))
+    modules[direct.__name__] = direct
     for name in ('lightop.kvcache', 'hcu_adapter._base',
                  'vllm.v1.attention.backends.mla.index_group', '_concat_contract.fullgraph_runner'):
         modules[name] = ModuleType(name)
@@ -161,7 +164,17 @@ class QueryConcatTests(unittest.TestCase):
                 self.assertIs(result.owner, buffers[0])
                 self.assertEqual(result.shape, (33, heads, 576))
                 self.assertEqual(obj.seen[1:], ('cache', 'metadata', 'layer'))
-                self.assertEqual([op for op, _ in calls], ['native'])
+                self.assertEqual([op for op, _ in calls], ['direct'])
+                self.assertIs(calls[0][1][2], result)
+
+    def test_tp4_dense_boundary_and_switch(self):
+        for master, rows, op in ((True, 96, 'direct'), (True, 97, 'native'),
+                                 (False, 6, 'native')):
+            with harness(tp=4, master=master) as (Impl, buffers, calls, _):
+                obj = Impl(num_heads=16)
+                buffers[0] = Tensor((128, 16, 576))
+                obj.forward_mqa(query(rows, 16), None, None, None)
+                self.assertEqual([name for name, _ in calls], [op])
 
     def test_unsupported_devices_keep_original_tuple(self):
         for tp, arch, cu in ((4, 'gfx938', 64), (8, 'gfx938', 80),
@@ -186,7 +199,7 @@ class QueryConcatTests(unittest.TestCase):
             buffers[0] = Tensor((64, 8, 576))
             q = obj.forward_mqa(query(24, 8), None, None, None)
             self.assertEqual(q.shape, (24, 8, 576))
-            self.assertEqual([name for name, _ in calls], ['native'])
+            self.assertEqual([name for name, _ in calls], ['direct'])
 
     def test_master_off_keeps_compatibility_copy(self):
         with harness(master=False) as (Impl, buffers, calls, state):

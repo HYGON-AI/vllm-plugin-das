@@ -59,9 +59,11 @@ def validate(api, cfg):
 
 @pytest.mark.parametrize("tensor_parallel_size", [4, 8])
 @pytest.mark.parametrize("disable_custom_all_reduce", [True, False])
+@pytest.mark.parametrize("prefix", [False, True])
 def test_qualified_fullpiecewise_preserves_config(
-        api, disable_custom_all_reduce, tensor_parallel_size):
+        api, disable_custom_all_reduce, tensor_parallel_size, prefix):
     cfg = current()
+    cfg.cache_config.enable_prefix_caching = prefix
     cfg.parallel_config.disable_custom_all_reduce = disable_custom_all_reduce
     cfg.parallel_config.tensor_parallel_size = tensor_parallel_size
     before = deepcopy(cfg)
@@ -97,7 +99,8 @@ def test_eager_retains_reference_execution(api):
     ("speculative_config", "method", "mtp"),
     ("speculative_config", "num_speculative_tokens", 3),
     ("cache_config", "cache_dtype", "auto"),
-    ("cache_config", "enable_prefix_caching", True),
+    ("cache_config", "enable_prefix_caching", None),
+    ("cache_config", "enable_prefix_caching", 1),
     ("model_config", "enable_prompt_embeds", True),
 ])
 def test_unqualified_graph_fails_closed(api, section, field, value):
@@ -244,5 +247,56 @@ def test_image_prefix_graph_rejects_unqualified_dfly(api, field, value):
     cfg.speculative_config = NS(method="dfly", num_speculative_tokens=5,
                                 enforce_eager=False, kv_cache_dtype="fp8_ds_mla")
     setattr(cfg.speculative_config, field, value)
+    with pytest.raises(NotImplementedError):
+        validate(api, cfg)
+
+
+def _ep_config():
+    cfg = current()
+    cfg.parallel_config.enable_expert_parallel = True
+    cfg.parallel_config.expert_placement_strategy = "linear"
+    cfg.parallel_config.all2all_backend = "allgather_reducescatter"
+    cfg.kernel_config = NS(moe_backend="aiter")
+    cfg.attention_config = NS(hisparse_config=NS())
+    cfg.kv_transfer_config = NS(
+        kv_connector="HCUHiSparseConnector",
+        kv_connector_module_path="hcu_vllm_das.models.hy_v4_flash.hisparse_planner_compat",
+    )
+    return cfg
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@pytest.mark.parametrize("prefix", [False, True])
+def test_hisparse_graph_ordinary_tp(api, tp, prefix):
+    cfg = _ep_config()
+    cfg.parallel_config.enable_expert_parallel = False
+    cfg.parallel_config.tensor_parallel_size = tp
+    cfg.cache_config.enable_prefix_caching = prefix
+    assert validate(api, cfg)
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+def test_ep_only_for_w4a8(api, prefix):
+    cfg = _ep_config()
+    cfg.cache_config.enable_prefix_caching = prefix
+    assert validate(api, cfg)
+    with pytest.raises(NotImplementedError):
+        api[0].validate_flash_quant_parallelism(cfg)
+
+
+@pytest.mark.parametrize("part,key,value", [
+    ("parallel_config", "tensor_parallel_size", 8),
+    ("parallel_config", "expert_placement_strategy", "round_robin"),
+    ("parallel_config", "all2all_backend", "deepep_high_throughput"),
+    ("parallel_config", "data_parallel_size", 2),
+    ("parallel_config", "enable_eplb", True),
+    ("parallel_config", "use_sequence_parallel_moe", True),
+    ("kernel_config", "moe_backend", "auto"),
+    ("model_config", "enforce_eager", True),
+    ("attention_config", "hisparse_config", None),
+])
+def test_ep_rejects_unsupported_topology(api, part, key, value):
+    cfg = _ep_config()
+    setattr(getattr(cfg, part), key, value)
     with pytest.raises(NotImplementedError):
         validate(api, cfg)

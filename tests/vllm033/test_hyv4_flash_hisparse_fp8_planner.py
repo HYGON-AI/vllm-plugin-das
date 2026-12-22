@@ -225,6 +225,98 @@ class TestHYV4FlashHiSparseFP8Planner(unittest.TestCase):
         self.assertEqual(set(window_tensor.layers), window_names)
         self.assertEqual((window_tensor.layer_stride, window_tensor.block_stride), (41984, 1385472))
         self._assert_four_context_plan(config, worker_specs, plan)
+        for tp in (1, 2, 4, 8):
+            with self.subTest(tp=tp):
+                config.parallel_config.tensor_parallel_size = tp
+                config.parallel_config.world_size = tp
+                self._assert_graph_draft_tp(config, planner)
+                self._assert_compact_pool(config, layers, specs, window_names, builder)
+
+    def _assert_graph_draft_tp(self, config, planner):
+        from copy import copy
+        from hcu_vllm_das.models.hy_v4_flash import dfly_compat, dfly_config
+
+        config = copy(config)
+        config.model_config = copy(config.model_config)
+        config.model_config.enforce_eager = False
+        config.num_lookahead_tokens = 6
+        spec = config.speculative_config = copy(config.speculative_config)
+        spec.target_model_config = config.model_config
+        spec.target_parallel_config = config.parallel_config
+        spec.draft_model_config = copy(config.model_config)
+        spec.draft_parallel_config = copy(config.parallel_config)
+        spec.enforce_eager = False
+        spec.kv_cache_dtype = "fp8_ds_mla"
+        with (patch.object(planner, "check_health"),
+              patch.object(dfly_compat, "check_health"),
+              patch.object(dfly_config, "HCUDFlySpeculativeConfig", SimpleNamespace)):
+            planner.validate_config_scope(config, final=True)
+            spec.draft_parallel_config.tensor_parallel_size = (
+                4 if config.parallel_config.tensor_parallel_size != 4 else 2)
+            with self.assertRaisesRegex(ValueError, "intact owned DFly5"):
+                planner.validate_config_scope(config, final=True)
+
+    def _assert_compact_pool(self, config, layers, specs, window_names, builder):
+        from copy import copy
+        from dataclasses import replace
+
+        import torch
+        from vllm.v1.core import kv_cache_config_builder, kv_cache_planning
+        from vllm.v1.worker import utils as worker
+
+        from hcu_vllm_das.models.hy_v4_flash import hisparse_planner_compat as planner
+
+        config = copy(config)
+        config.additional_config = {"hyv4_flash_compact_hisparse": True}
+        config.scheduler_config = copy(config.scheduler_config)
+        config.scheduler_config.max_num_seqs = 128
+        config.scheduler_config.max_num_batched_tokens = 8192
+        config.kv_transfer_config = copy(config.kv_transfer_config)
+        config.kv_transfer_config.kv_connector_extra_config = {"host_pool_gib": 64}
+        resolved = planner._resolve_indexpool_specs(config, specs, layers)
+        indexers = [n for n in resolved if n.endswith(".indexer.k_cache")]
+        self.assertEqual(len(indexers), 12)
+        for n in indexers:
+            self.assertEqual(resolved[n].get_block_stride_alignment(), 16)
+            self.assertEqual(specs[n].get_block_stride_alignment(), 1)
+        broken = dict(resolved)
+        broken[indexers[0]] = replace(broken[indexers[0]], block_stride_alignment=8448)
+        with self.assertRaisesRegex(ValueError, "twelve paired"):
+            planner._indexpool_groups(config, broken)
+        broken = dict(resolved)
+        broken.pop(next(iter(window_names)))
+        with self.assertRaisesRegex(ValueError, "30 SWA"):
+            planner._indexpool_groups(config, broken)
+        tp = config.parallel_config.tensor_parallel_size
+        maps = [dict(resolved) for _ in range(tp)]
+        with (patch.object(planner, "_validate_owned", return_value=None),
+              patch.object(kv_cache_config_builder, "get_kv_cache_config_builder",
+                           return_value=builder)):
+            groups = kv_cache_planning.get_global_kv_cache_groups(config, maps)
+            plans = kv_cache_planning.get_kv_cache_configs(
+                config, maps, [12 << 30] * tp, groups)
+        self.assertEqual([p.num_blocks for p in plans], [25575] * tp)
+        plan = copy(plans[0])
+        windows = [g for g in plan.kv_cache_groups if window_names.intersection(g.layer_names)]
+        self.assertEqual([len(g.layer_names) for g in windows], [10, 10, 10])
+        self.assertEqual({n for g in windows for n in g.layer_names}, window_names)
+        plan.kv_cache_tensors = [t for t in plan.kv_cache_tensors if not t.host_resident]
+        for tensor in plan.kv_cache_tensors:
+            self.assertEqual(tensor.block_stride, 503808)
+            self.assertLessEqual(tensor.size, 12 << 30)
+        with (patch.object(worker.current_platform, "is_rocm", return_value=True),
+              patch.object(worker, "warmup_rocm_skinny_gemm_workspaces")):
+            caches = worker.allocate_kv_cache(
+                plan, torch.device("meta"), config.cache_config.get_resolved_kv_cache_layout())
+        for n in indexers:
+            view = caches[n]
+            self.assertEqual(tuple(view.shape), (25575, 1, 64, 132))
+            self.assertEqual(view.stride(0), 503808)
+            group = worker.AttentionGroup.__new__(worker.AttentionGroup)
+            group.kernel_block_size = 256
+            group.kv_cache_spec = resolved[n]
+            self.assertIs(group.map_kv_cache_to_kernel_blocks(view), view)
+
 
     def _assert_four_context_plan(self, config, worker_specs, legacy):
         from copy import deepcopy

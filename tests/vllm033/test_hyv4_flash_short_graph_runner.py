@@ -48,6 +48,30 @@ def test_current_configuration_and_text_only_multimodal_shell(api):
     assert not api.is_qualified_config(cfg, breakable=False)
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_resident_graph_worker_independent_of_bank_and_small_heads(api, tp):
+    assert api._graph_worker_supported(tp, "gfx936", 80)
+    assert api._qualified_worker_tuple(tp, "gfx936", 80) is (tp in (4, 8))
+    assert not api._graph_worker_supported(tp, "gfx936", 64)
+    assert not api._graph_worker_supported(tp, "other", 80)
+
+
+def test_builtin_decode_benchmark_owns_only_target_kv(api):
+    cfg = configuration()
+    cfg.attention_config = NS(hisparse_config=None)
+    kv = cfg.kv_transfer_config = NS(kv_connector="DecodeBenchConnector", kv_role="kv_both")
+    assert api.is_qualified_config(cfg, breakable=False)
+    assert not api._admits_hisparse_graph(cfg)
+    kv.kv_role = "kv_consumer"
+    assert not api.is_qualified_config(cfg, breakable=False)
+    kv.kv_role = "kv_both"
+    kv.kv_connector_module_path = "other"
+    assert not api.is_qualified_config(cfg, breakable=False)
+    kv.kv_connector_module_path = None
+    cfg.attention_config.hisparse_config = NS()
+    assert not api.is_qualified_config(cfg, breakable=False)
+
+
 @pytest.mark.parametrize("tp_size", [4, 8])
 @pytest.mark.parametrize("disable_custom_all_reduce", [True, False])
 def test_supported_tp_and_all_reduce_policy(api, tp_size, disable_custom_all_reduce):
@@ -73,7 +97,8 @@ def test_supported_tp_and_all_reduce_policy(api, tp_size, disable_custom_all_red
     ("speculative_config", "method", "mtp"),
     ("speculative_config", "num_speculative_tokens", 6),
     ("cache_config", "cache_dtype", "auto"),
-    ("cache_config", "enable_prefix_caching", True),
+    ("cache_config", "enable_prefix_caching", None),
+    ("cache_config", "enable_prefix_caching", 1),
 ])
 def test_unqualified_options_retain_original_runner(api, owner, field, value):
     cfg = configuration()

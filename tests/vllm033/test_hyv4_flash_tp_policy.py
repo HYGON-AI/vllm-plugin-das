@@ -32,7 +32,7 @@ def test_dfly_tp4_agreement_at_init(monkeypatch, mode):
     monkeypatch.setattr(dfly, "is_hcu_platform", lambda: True)
     monkeypatch.setattr(dfly_compat, "validate_dfly_runtime", lambda cfg: None)
     monkeypatch.setattr(dfly, "HYV4DFlyModel", lambda **kw: NS(config=NS(vocab_size=120832)))
-    monkeypatch.setattr(dfly, "LogitsProcessor", lambda n: NS(
+    monkeypatch.setattr(dfly, "make_processor", lambda n: NS(
         org_vocab_size=n, scale=1.0, soft_cap=None, logits_as_input=False,
         get_top_tokens=lambda head, x: "local"))
     cfg = NS(parallel_config=NS(tensor_parallel_size=4))
@@ -48,7 +48,7 @@ def test_dfly_tp4_agreement_at_init(monkeypatch, mode):
         model.compute_logits = lambda x: NS(argmax=lambda dim: "full")
         assert len(votes) == rank + 1
         assert votes[-1] == int(mode == "uniform" or (rank != 3 and mode != "off"))
-        for rows in (17, 32, 128):
+        for rows in (1, 4, 7, 17, 32, 128):
             x = NS(shape=(rows, 3072), dtype=torch.bfloat16)
             assert model.greedy_draft_tokens(x) == ("local" if mode == "uniform" else "full")
         assert len(votes) == rank + 1
@@ -73,7 +73,7 @@ def test_master_binds_optional_leaves_once(monkeypatch, enabled):
     monkeypatch.setattr(moe.HYV4FlashChannelW4A8Method, "create_weights", lambda *a: None)
     cls = moe.HYV4FlashAiterW4A8Method
     method = cls.__new__(cls)
-    method.moe = NS(moe_backend="aiter")
+    method.moe = NS(moe_backend="aiter", moe_parallel_config=NS(use_ep=False))
     method.create_weights(None)
     buffer = torch.empty(2, 2048, dtype=torch.int32)
     indexer = swa.FlashWindowIndexer(512, buffer, "attn")

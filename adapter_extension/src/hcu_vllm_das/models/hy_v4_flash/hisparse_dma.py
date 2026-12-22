@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Owned-worker adaptation of upstream vLLM PR #70259 (b4c1439a).
 
-Only descriptor preparation changes. Core owns the descriptor buffers, DMA
+Only descriptor preparation and redundant full-page copies change. Core owns the descriptor buffers, DMA
 submission, ready/completion events and registered tensor lifetimes. Import
 does not load Core or Torch. Multiple HCU layer groups keep bounded geometry
 entries until Core rebinds the caches through _init_dma.
@@ -71,11 +71,18 @@ class _State:
         self.geometry_builder, self.descriptor_fill = _geometry, _fill
         self.geometry_code, self.fill_code = _geometry.__code__, _fill.__code__
         self.geometries = {}
+        self.sealed = None
 
     def check(self):
         if self.pid != os.getpid():
             raise RuntimeError('HiSparse DMA batching belongs to another process')
         worker = self.worker
+        if self.sealed is not None and (
+                worker._submit_dma_descriptors != self.sealed.submit_checked
+                or worker._finish_previous_step != self.sealed.finish_previous
+                or type(worker)._submit_dma_descriptors is not self.sealed.submit.__func__
+                or type(worker)._finish_previous_step is not self.sealed.finish.__func__):
+            raise RuntimeError('HiSparse sealed-page ownership changed; restart the worker')
         if (worker._hcu_row_dma_state is not self
                 or worker._init_dma != self.init_wrapper
                 or worker._enqueue_row_dma != self.enqueue_wrapper
@@ -90,6 +97,8 @@ def _owned_init(worker):
     state = worker._hcu_row_dma_state
     state.check()
     state.geometries.clear()
+    if state.sealed is not None:
+        state.sealed.reset()
     return state.original_init()
 
 
@@ -111,6 +120,8 @@ def _owned_enqueue(worker, layer_indices, ready_event=None):
     _fill(descriptors, geometry, worker._row_mirror_source_starts,
           worker._row_mirror_destination_starts, worker._row_mirror_counts,
           worker.kernel_block_size)
+    if state.sealed is not None:
+        return state.sealed.mirror(descriptors, count, layers, ready_event)
     return worker._submit_dma_descriptors(descriptors, count, ready_event=ready_event)
 
 
@@ -122,12 +133,18 @@ def check_row_dma_batching(worker):
     state.check()
 
 
-def install_row_dma_batching(worker):
+def install_row_dma_batching(worker, *, sealed_pages=False):
     """Bind only the explicit HCU connector's worker; Core classes stay intact."""
     previous = getattr(worker, '_hcu_row_dma_state', None)
     if previous is not None:
         check_row_dma_batching(worker)
         return
     state = _State(worker)
+    if sealed_pages:
+        from .hisparse_sealed import SealedPages
+
+        state.sealed = SealedPages(worker)
+        worker._submit_dma_descriptors = state.sealed.submit_checked
+        worker._finish_previous_step = state.sealed.finish_previous
     worker._hcu_row_dma_state = state
     worker._init_dma, worker._enqueue_row_dma = state.init_wrapper, state.enqueue_wrapper

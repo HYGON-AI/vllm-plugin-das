@@ -1,4 +1,4 @@
-"""FP32 TP reductions for the qualified MiniMax M2.5 INT8 EP8 path."""
+"""FP32 TP reductions for qualified MiniMax M2 INT8 EP8 checkpoints."""
 
 import torch
 
@@ -43,7 +43,10 @@ def enabled():
         or getattr(config, 'speculative_config', None) is not None
     ):
         return False
-    quantization = getattr(hf_config, 'quantization_config', None)
+    # Core normalizes both quantization_config and compression_config.
+    # Prefer the same resolved scheme that admitted the checkpoint.
+    arch = getattr(model, 'model_arch_config', None)
+    quantization = getattr(arch if arch is not None else hf_config, 'quantization_config', None)
     if not isinstance(quantization, dict):
         return False
     groups = quantization.get('config_groups', {})

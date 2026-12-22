@@ -87,10 +87,10 @@ class SlimQuantWeights:
             attrs.update(weight_loader=load, is_transposed=False, quant_method="channel")
             set_weight_attrs(parameter, attrs)
 
-    def pack(self, ops):
+    def begin_packing(self):
         if self.state != "loading":
             raise RuntimeError("V4 HIPC packing is a single checked transition")
-        experts, hidden, intermediate = self.shape
+        experts, _, _ = self.shape
         expected = {
             (name, expert, shard)
             for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
@@ -103,6 +103,11 @@ class SlimQuantWeights:
         if any(not bool(torch.isfinite(value).all() & (value >= 0).all()) for value in scales):
             raise ValueError("V4 channel scales must be finite and nonnegative")
         self.state = "packing"
+        return scales
+
+    def pack(self, ops):
+        scales = self.begin_packing()
+        experts, _, _ = self.shape
         try:
             if self.tp_size == 16:
                 # BoltOps uses the original packed bytes but needs full scales.

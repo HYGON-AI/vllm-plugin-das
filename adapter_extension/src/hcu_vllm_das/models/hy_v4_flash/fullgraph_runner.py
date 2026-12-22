@@ -18,16 +18,25 @@ def _qualified_worker_tuple(tp, arch, compute_units):
     ))
 
 
+def _graph_worker_supported(tp, arch, compute_units):
+    # Resident HiSparse uses Core's graph manager. It does not need a
+    # scoring bank or a specialized small-head FlashMLA kernel.
+    return (type(tp) is int and (
+        (arch == "gfx936" and compute_units == 80 and tp in (1, 2, 4, 8))
+        or _qualified_worker_tuple(tp, arch, compute_units)
+    ))
+
+
 def _require_qualified_graph_worker(tp, device):
     """Check the actual worker after weights reside on its HCU device."""
     import torch
 
     properties = torch.cuda.get_device_properties(device)
-    if not _qualified_worker_tuple(
+    if not _graph_worker_supported(
             tp, str(getattr(properties, "gcnArchName", "")).split(":")[0],
             getattr(properties, "multi_processor_count", None)):
         raise NotImplementedError(
-            "Flash W4A8 Graph worker requires gfx938/64CU TP4 or gfx936/80CU TP4/TP8")
+            "Flash W4A8 Graph worker requires gfx938/64CU TP4 or gfx936/80CU TP1/2/4/8")
 
 
 def _is_hisparse_connector(cfg):
@@ -37,6 +46,16 @@ def _is_hisparse_connector(cfg):
         and getattr(kv, "kv_connector_module_path", None)
         == "hcu_vllm_das.models.hy_v4_flash.hisparse_planner_compat"
     )
+
+
+def _is_decode_bench(cfg):
+    """Core's synthetic decode-only connector. No second KV owner on DFly."""
+    kv = getattr(cfg, "kv_transfer_config", None)
+    return (getattr(kv, "kv_connector", None) == "DecodeBenchConnector"
+            and getattr(kv, "kv_role", None) == "kv_both"
+            and getattr(kv, "kv_connector_module_path", None) is None
+            and getattr(getattr(cfg, "attention_config", None), "hisparse_config", None) is None
+            and cfg.model_config.hf_text_config.model_type == "hy_v4_flash")
 
 
 def _uses_hisparse_graph(cfg):
@@ -65,19 +84,19 @@ def is_qualified_config(cfg, *, breakable):
                 or model.hf_text_config.model_type != "hy_v4_flash"
                 or compilation.mode.name != "VLLM_COMPILE"
                 or compilation.cudagraph_mode.name != "FULL_AND_PIECEWISE"
-                or parallel.tensor_parallel_size not in (4, 8)
+                or type(parallel.tensor_parallel_size) is not int
+                or parallel.tensor_parallel_size not in ((1, 2, 4, 8) if hisparse else (4, 8))
                 or any(getattr(parallel, field) != 1 for field in (
                     "data_parallel_size", "pipeline_parallel_size",
                     "prefill_context_parallel_size", "decode_context_parallel_size"))
                 or parallel.enable_dbo or parallel.enable_eplb
                 or type(parallel.disable_custom_all_reduce) is not bool
                 or cfg.lora_config is not None
-                or (cfg.kv_transfer_config is not None and not hisparse)
-                or (hisparse and parallel.tensor_parallel_size != 4)
+                or (cfg.kv_transfer_config is not None and not hisparse and not _is_decode_bench(cfg))
                 or spec is None or spec.method != "dfly"
                 or spec.num_speculative_tokens != 5
                 or cache.cache_dtype != "fp8_ds_mla"
-                or cache.enable_prefix_caching is not False):
+                or type(cache.enable_prefix_caching) is not bool):
             return False
         mm = model.multimodal_config
         return mm is None or all(
@@ -171,12 +190,11 @@ def matches(cfg):
         return False
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
     arch = str(getattr(properties, "gcnArchName", "")).split(":")[0]
-    if _uses_hisparse_graph(cfg) and (arch != "gfx936" or not _admits_hisparse_graph(cfg)):
-        return False
-    return _qualified_worker_tuple(
-        cfg.parallel_config.tensor_parallel_size,
-        arch,
-        getattr(properties, "multi_processor_count", None))
+    tp = cfg.parallel_config.tensor_parallel_size
+    units = getattr(properties, "multi_processor_count", None)
+    if _uses_hisparse_graph(cfg):
+        return arch == "gfx936" and _graph_worker_supported(tp, arch, units)
+    return _qualified_worker_tuple(tp, arch, units)
 
 
 def runner_class():

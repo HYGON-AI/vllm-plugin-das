@@ -73,6 +73,34 @@ def runtime(monkeypatch):
                            original_loader=original_loader)
 
 
+@pytest.mark.parametrize("slots,stride,claimed", [
+    (210, 20_471_808, True),   # Last addressable BLNHC block is 209.
+    (211, 20_471_808, False),
+    (747, 20_471_808, False),
+    (3, (2**32 - 12) // 2, True),
+    (3, (2**32 - 12) // 2 + 1, False),  # The row fits, its tail does not.
+])
+def test_conv1d_state_span_in_elements(runtime, monkeypatch, slots, stride, claimed):
+    assert provider.install(importer=runtime.modules.__getitem__)
+    # Exercise huge strided views without allocating their backing storage.
+    inputs = {
+        k: CudaTensor(v.to("meta")) if isinstance(v, torch.Tensor) else v
+        for k, v in runtime.inputs.items()
+    }
+    states = torch.empty_strided((slots, 4, 3), (stride, 1, 4), device="meta")
+    inputs["conv_states"] = CudaTensor(states)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    result = runtime.owner.causal_conv1d_fn(**inputs)
+    if claimed:
+        assert result is runtime.native_result
+        assert len(runtime.native_calls) == 1
+    else:
+        assert result is runtime.official_result
+        assert not runtime.imports
+        assert runtime.official_calls[0][3] is inputs["conv_states"]
+        assert runtime.official_calls[0][5] is inputs["cache_indices"]
+
+
 def test_conv1d_serialized_admission_and_out_of_place_null_mapping(runtime):
     with ThreadPoolExecutor(max_workers=8) as pool:
         assert all(pool.map(lambda _: provider.install(importer=runtime.modules.__getitem__), range(32)))

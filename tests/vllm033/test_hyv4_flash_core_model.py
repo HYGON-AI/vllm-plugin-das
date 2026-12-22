@@ -292,6 +292,10 @@ def test_constructor_matches_installed_core_except_explicit_dispatch(
     expected = expected.replace("super().__init__()", "nn.Module.__init__(self)")
     assert dispatch[0] in expected
     expected = expected.replace(*dispatch)
+    if plugin_cls is port.HYV4ForCausalLMWithFactories:
+        original = "self.logits_processor = LogitsProcessor(config.vocab_size)"
+        assert expected.count(original) == 1
+        expected = expected.replace(original, "self.logits_processor = make_processor(config.vocab_size)")
     actual = textwrap.dedent(inspect.getsource(plugin_cls.__init__))
     assert ast.dump(ast.parse(actual)) == ast.dump(ast.parse(expected))
 

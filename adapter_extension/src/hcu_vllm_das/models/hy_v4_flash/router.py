@@ -102,7 +102,7 @@ class HYV4FlashStableRouter(GroupedTopKRouter):
             or router_logits.shape[-1] != self.global_num_experts
         ):
             raise ValueError("Flash routing token/expert dimensions do not match")
-        weights, ids = stable_sigmoid_topk(
+        weights, ids = self._select(
             router_logits,
             self.e_score_correction_bias,
             self.top_k,
@@ -120,4 +120,40 @@ class HYV4FlashStableRouter(GroupedTopKRouter):
                 weights = weights.masked_fill(padding, 0)
                 ids = ids.masked_fill(padding, -1)
         # BaseRouter applies capture -> EPLB -> requested index dtype conversion.
+        return weights, ids
+
+    _select = staticmethod(stable_sigmoid_topk)
+
+
+class HYV4FlashFusedRouter(HYV4FlashStableRouter):
+    """Keep the grouped routing contract while skipping the sole group mask."""
+
+    @staticmethod
+    def _select(logits, bias, top_k, renormalize, routed_scaling_factor):
+        from vllm import _custom_ops as ops
+
+        if (
+            logits.ndim != 2
+            or logits.shape[1] != 512
+            or top_k != 16
+            or logits.dtype != torch.float32
+            or bias.dtype != torch.float32
+            or bias.shape != (512,)
+            or logits.device != bias.device
+            or not logits.is_cuda
+            or not logits.is_contiguous()
+            or not bias.is_contiguous()
+            or logits.shape[0] == 0
+        ):
+            return stable_sigmoid_topk(
+                logits, bias, top_k, renormalize, routed_scaling_factor
+            )
+        shape = (logits.shape[0], top_k)
+        weights = torch.empty(shape, dtype=torch.float32, device=logits.device)
+        ids = torch.empty(shape, dtype=torch.int32, device=logits.device)
+        # GroupedTopKRouter owns padding. The common wrapper applies it once.
+        ops.topk_sigmoid(
+            weights, ids, torch.empty_like(ids), logits, renormalize,
+            bias, routed_scaling_factor,
+        )
         return weights, ids

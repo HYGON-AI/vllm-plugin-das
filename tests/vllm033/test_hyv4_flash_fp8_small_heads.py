@@ -255,6 +255,13 @@ class SmallHeadContracts(unittest.TestCase):
             short = schedule(resident)
             self.assertIsNot(first, short)
             self.assertIs(short, schedule(resident))
+            draft = list(resident)
+            draft[3] = Tensor((2, 6, 2176), "int32")
+            extended = schedule(draft)
+            self.assertIsNot(extended, short)
+            self.assertIs(extended, schedule(draft))
+            self.assertEqual(self.provider.calls[-1]["indices"].shape, (2, 6, 2176))
+            self.assertEqual(self.provider.calls[-1]["q"].shape, (2, 6, 8, 576))
             other[1] = Tensor((1, 6, 16, 576))
             other[3] = Tensor((1, 6, 2048), "int32")
             self.assertIsNot(first, schedule(other))
@@ -300,6 +307,27 @@ class SmallHeadContracts(unittest.TestCase):
             self.assertIsNot(schedule(window), schedule(window))
             forward.is_forward_context_available = lambda: False
             self.assertIsNot(schedule(window), schedule(window))
+
+    def test_extended_width_is_resident_h8_decode_only(self):
+        for batch, rows, heads, width, active, resident, expected in (
+            (1, 6, 8, 2176, True, True, True),
+            (128, 6, 8, 2176, True, True, True),
+            (129, 6, 8, 2176, True, True, False),
+            (2, 5, 8, 2176, True, True, False),
+            (1, 6, 16, 2176, True, True, False),
+            (1, 6, 8, 2176, True, False, False),
+            (1, 6, 8, 2176, False, True, False),
+            (1, 6, 8, 2175, True, True, False),
+        ):
+            obj, _, cache, _, _ = self.make(heads, width)
+            obj.num_heads = heads
+            obj._hcu_h8_decode = active
+            obj._hcu_use_resident_hisparse = resident
+            q = Tensor((batch, rows, heads, 576))
+            ids = Tensor((batch, rows, width), "int32")
+            self.assertEqual(obj._use_fp8_small_heads(q, cache, ids), expected)
+            obj._hcu_small_head_device = None
+            self.assertFalse(obj._use_fp8_small_heads(q, cache, ids))
 
     def test_real_heads_and_independent_scheduler(self):
         for heads, width in ((8, 2048), (16, 512)):

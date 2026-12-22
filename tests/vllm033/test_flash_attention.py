@@ -293,6 +293,46 @@ def make_impl(flash, **kwargs):
     return flash.HcuFlashAttentionImpl(**arguments)
 
 
+def test_encoder_only_runs_bidirectional_varlen_without_kv_cache(monkeypatch):
+    flash = load_flash_attention(monkeypatch)
+    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder_only")
+    impl = make_impl(flash, attn_type="encoder_only")
+    q, k, v = torch.randn(6, 3, 4, 64, dtype=torch.bfloat16).unbind(1)
+    out = torch.full_like(q, -99)
+    meta = metadata(tokens=5)
+    meta.query_start_loc = torch.tensor([0, 2, 5], dtype=torch.int32)
+    meta.max_query_len = 3
+    meta.causal = False
+    calls = []
+
+    def varlen(**args):
+        calls.append(args)
+        args["out"].copy_(args["v"][:args["out"].shape[0]])
+        return args["out"]
+
+    monkeypatch.setattr(flash, "_vendor_varlen_func", lambda: varlen)
+    impl.do_kv_cache_update(None, k, v, None, None)
+    assert impl.forward(None, q, k, v, None, meta, out) is out
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["causal"] is False and call.get("block_table") is None
+    assert call["cu_seqlens_q"] is call["cu_seqlens_k"] is meta.query_start_loc
+    assert call["max_seqlen_q"] == call["max_seqlen_k"] == 3
+    assert call["softmax_scale"] == impl.scale
+    for name, tensor in zip(("q", "k", "v"), (q, k, v)):
+        assert torch.equal(call[name][:5], tensor[:5])
+        if name in ("k", "v"):
+            assert torch.count_nonzero(call[name][5:]) == 0
+    assert torch.equal(out[:5], v[:5]) and (out[5] == -99).all()
+
+
+@pytest.mark.parametrize("dtype", ["fp8_e5m2", "fp8_e4m3"])
+def test_encoder_only_rejects_quantized_kv(monkeypatch, dtype):
+    flash = load_flash_attention(monkeypatch)
+    with pytest.raises(NotImplementedError, match="quantiz"):
+        make_impl(flash, attn_type="encoder_only", kv_cache_dtype=dtype)
+
+
 @pytest.mark.parametrize(
     (
         "layout",
@@ -1426,3 +1466,32 @@ def test_split_pd_bounds_prefill_gather(
         assert prefill[name].shape == (capacity, 2, 256)
         assert torch.all(prefill[name][: sum(lengths)] == 1)
         assert torch.count_nonzero(prefill[name][sum(lengths) :]) == 0
+
+
+@pytest.mark.parametrize("dtype", ["auto", "bfloat16", "fp8_e5m2", "fp8_e4m3"])
+@pytest.mark.parametrize("kind", ["encoder_only", "encoder", "decoder"])
+@pytest.mark.parametrize("positional", [True, False])
+def test_validate_encoder_kv_matches_constructor(monkeypatch, dtype, kind, positional):
+    flash = load_flash_attention(monkeypatch)
+    backend = flash.HcuFlashAttentionBackend
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.flash_activation",
+                        SimpleNamespace(require_published=lambda cls: None))
+
+    def validate(cls, head_size, dtype, kv_cache_dtype, block_size, use_mla, has_sink,
+                 use_sparse, use_mm_prefix, use_per_head_quant_scales, device_capability, attn_type):
+        return ["native reason"]
+
+    monkeypatch.setattr(flash.FlashAttentionBackend, "validate_configuration",
+                        classmethod(validate), raising=False)
+    args = (128, torch.bfloat16, dtype, 64, False, False, False, False, False, None)
+    if positional:
+        reasons = backend.validate_configuration(*args, kind)
+    else:
+        reasons = backend.validate_configuration(*args[:2], kv_cache_dtype=dtype, block_size=64,
+            use_mla=False, has_sink=False, use_sparse=False, use_mm_prefix=False,
+            use_per_head_quant_scales=False, device_capability=None, attn_type=kind)
+    assert reasons[0] == "native reason"
+    if kind in ("encoder_only", "encoder") and dtype.startswith("fp8"):
+        assert flash._ENCODER_KV_ERROR in reasons
+    else:
+        assert reasons == ["native reason"]

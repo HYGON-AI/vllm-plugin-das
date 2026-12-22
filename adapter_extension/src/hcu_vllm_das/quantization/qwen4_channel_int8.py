@@ -22,6 +22,7 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEPerRowEmbeddingMethod,
 )
 
+from ..moe import int8_experts
 from ..qwen4_channel_int8_activation import QUANTIZATION
 from .channel_int8_ipc_moe import ChannelInt8IpcMoEMethod, is_channel_int8
 from .channel_kv_cache import channel_kv_method
@@ -136,14 +137,27 @@ class Qwen4Int8LinearMethod(CompressedTensorsLinearMethod):
 class Qwen4Int8MoeMethod(ChannelInt8IpcMoEMethod):
     def __init__(self, weight_quant, input_quant, moe, layer_name):
         parallel = moe.moe_parallel_config
+        width = moe.intermediate_size_per_partition
+        tp2 = parallel.tp_size == 2 and width == 320
+        # The BW1000 TP4 checkpoint has tuned raw ASM plans. Do not reuse
+        # the TP2 vendor Triton path or silently accept an untuned fallback.
+        tp4 = (
+            parallel.tp_size == 4 and width == 160
+            and 0 <= parallel.tp_rank < 4 and not parallel.enable_eplb
+            and moe.num_experts == moe.num_local_experts == 512
+            and int8_experts._device_architecture() == "gfx936"
+        )
         if not (
             moe.moe_backend == "aiter"
             and moe.in_dtype == torch.bfloat16
-            and parallel.tp_size == 2
+            and (tp2 or tp4)
             and parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
             and not parallel.use_ep
             and moe.num_logical_experts == 512 and moe.experts_per_token == 10
-            and moe.hidden_dim == 2560 and moe.intermediate_size_per_partition == 320
+            and moe.hidden_dim == 2560
         ):
-            raise ValueError("Qwen4 Channel INT8 requires AITER TP2 on its validated shape")
-        super().__init__(weight_quant, input_quant, moe, layer_name, vendor_solution="triton")
+            raise ValueError("Qwen4 Channel INT8 requires AITER TP2 or gfx936 TP4 on a validated shape")
+        super().__init__(
+            weight_quant, input_quant, moe, layer_name,
+            vendor_solution="asm" if tp4 else "triton",
+        )
