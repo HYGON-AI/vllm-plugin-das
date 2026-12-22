@@ -3,9 +3,11 @@
 
 import builtins
 import importlib
+import importlib.util
+import sys
 import traceback
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -16,7 +18,9 @@ def runtime():
     source = Path(__file__).resolve().parents[2] / "adapter_extension/src"
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(source))
-        return vars(importlib.import_module("hcu_vllm_das.qwen4.ple_ngram"))
+        ops = importlib.import_module("hcu_vllm_das.qwen4.ple_ngram")
+        diagnostics = importlib.import_module("hcu_vllm_das.qwen4._diagnostics")
+        return {**vars(ops), "_BACKEND": diagnostics._BACKEND}
 
 
 def _run(runtime, monkeypatch, *, pinned, fail=None):
@@ -130,3 +134,86 @@ def test_clean_chain_is_preserved(runtime, monkeypatch):
         _run(runtime, monkeypatch, pinned=False, fail=fail)
     assert caught.value is failure
     assert caught.value.__cause__ is cause
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_neutral_error_in_named_kernel(runtime, monkeypatch, compiled):
+    name = runtime["_EMBEDDING"]
+    fail = False
+
+    def kernel(ids, output, layer):
+        if fail:
+            raise RuntimeError("kernel unavailable")
+        output.fill_(2)
+
+    kernel.__code__ = kernel.__code__.replace(co_name=name)
+    monkeypatch.setattr(torch.ops.vllm, name, kernel, raising=False)
+    call = runtime["_call_op"]
+    if compiled:
+        call = torch.compile(call, backend="eager", fullgraph=True)
+    ids, output = torch.arange(3), torch.zeros(3)
+    call(name, ids, output, "test")
+    assert torch.all(output == 2)
+    fail = True
+    with pytest.raises(RuntimeError, match="kernel unavailable") as caught:
+        call(name, ids, output, "test")
+    assert name not in "".join(traceback.format_exception(caught.value))
+
+
+def test_diagnostics_match_standalone_package():
+    # These packages ship independently, including in images without the plugin.
+    root = Path(__file__).resolve().parents[2]
+    plugin = root / "vllm_hcu/patch/_diagnostics.py"
+    adapter = root / "adapter_extension/src/hcu_vllm_das/qwen4/_diagnostics.py"
+    assert plugin.read_text(encoding="utf-8") == adapter.read_text(encoding="utf-8")
+
+
+def test_structured_operator_errors(runtime, monkeypatch):
+    name = runtime["_IDS"]
+    path = f"/plugins/{name}.so"
+    for error in (
+        FileNotFoundError(2, "not found", path),
+        KeyError(name),
+        ModuleNotFoundError(name, name=name, path=path),
+    ):
+        def fail(op, failure=error):
+            raise failure
+
+        with pytest.raises(type(error)) as caught:
+            _run(runtime, monkeypatch, pinned=False, fail=fail)
+        clean = caught.value
+        assert name not in "".join(traceback.format_exception(clean))
+        if isinstance(clean, OSError):
+            assert clean.errno == 2
+            assert clean.filename == runtime["_BACKEND"].sub("<backend>", path)
+        elif isinstance(clean, KeyError):
+            assert clean.args == (runtime["_BACKEND"].sub("<backend>", name),)
+        else:
+            assert (clean.name, clean.path) == (name, path)
+
+
+def test_missing_backend_during_model_import(runtime, monkeypatch):
+    # Load the real adapter entry point without a vLLM or hardware dependency.
+    package = runtime["__package__"]
+    parent = sys.modules[package]
+    monkeypatch.setattr(parent, "ple", SimpleNamespace(from_quant_config=None), raising=False)
+    for key in ("vllm", "vllm.models", "vllm.models.qwen4_exp",
+                "vllm.models.qwen4_exp.common", "vllm.platforms"):
+        module = ModuleType(key)
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, key, module)
+    common = sys.modules["vllm.models.qwen4_exp.common"]
+    common.ngram_embedding = SimpleNamespace(Qwen4ExpPLEEmbeddingMethod=SimpleNamespace())
+    sys.modules["vllm.platforms"].current_platform = SimpleNamespace(is_rocm=lambda: True)
+    backend = runtime["_IDS"].removeprefix("qwen4_exp_").split("_")[0]
+    target = f"vllm.models.qwen4_exp.{backend}"
+    monkeypatch.delitem(sys.modules, target, raising=False)
+    path = Path(runtime["__file__"]).with_name("model.py")
+    spec = importlib.util.spec_from_file_location(f"{package}._test_model", path)
+    for _ in range(2):
+        with pytest.raises(ModuleNotFoundError) as caught:
+            spec.loader.exec_module(importlib.util.module_from_spec(spec))
+        assert caught.value.name == target
+        rendered = "".join(traceback.format_exception(caught.value))
+        assert "<backend>" in rendered
+        assert runtime["_BACKEND"].search(rendered) is None
