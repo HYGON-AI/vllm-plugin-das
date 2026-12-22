@@ -17,6 +17,7 @@ import torch
 
 from vllm_hcu.v1.attention.backends.qsa import get_qsa_fp8_reader
 
+from ..._diagnostics import import_target
 from ._common import (
     PatchCompatibilityError,
     load_exact_module,
@@ -114,7 +115,8 @@ def _fp8_view_dtype(cache_dtype: str) -> torch.dtype:
 
 
 def _upstream_triton_fp8_reader():
-    ops = importlib.import_module("vllm.models.qwen4_exp.amd.ops.qsa")
+    target = "vllm.models.qwen4_exp.amd.ops.qsa"
+    ops = import_target(target)
     reader = getattr(ops, "qsa_sparse_paged_attention_fp8", None)
     return reader if callable(reader) else None
 
