@@ -467,9 +467,11 @@ class MiniMaxM2ChannelConfig(CompressedTensorsConfig):
 
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
+        # This hook runs before the parallel and MoE backend configuration
+        # is available. Keep automatic and ordinary CT selection with Core.
         if (
             _field(hf_config, "model_type") != "minimax_m2"
-            or user_quant not in (None, "compressed-tensors", "slimquant_marlin", NAME)
+            or user_quant not in ("slimquant_marlin", NAME)
             or not isinstance(hf_quant_cfg, dict)
             or hf_quant_cfg.get("quant_method") != "compressed-tensors"
         ):

@@ -19,6 +19,14 @@ def test_backend_admits_encoder_only_without_relaxing_special_cases(monkeypatch)
 
 
 @pytest.mark.parametrize("kind", [AttentionType.ENCODER_ONLY, "encoder"])
+@pytest.mark.parametrize("dtype", ["fp8_e5m2", "fp8_e4m3"])
+def test_encoder_rejects_quantized_kv_before_dispatch(monkeypatch, kind, dtype):
+    candidate = load_flash_attention(monkeypatch)
+    with pytest.raises(NotImplementedError, match="quantized KV"):
+        make_impl(candidate, attn_type=kind, kv_cache_dtype=dtype)
+
+
+@pytest.mark.parametrize("kind", [AttentionType.ENCODER_ONLY, "encoder"])
 def test_encoder_forward_is_bidirectional_varlen(monkeypatch, kind):
     candidate = load_flash_attention(monkeypatch)
     calls = []

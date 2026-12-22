@@ -33,6 +33,20 @@ def test_channel_fp8_scheme_is_exact():
     )
 
 
+@pytest.mark.parametrize("requested", [None, "compressed-tensors"])
+def test_default_ct_keeps_core_backend_selection(monkeypatch, requested):
+    from hcu_vllm_das.slimquant import SlimQuantConfig, SlimQuantMarlinConfig
+
+    model = SimpleNamespace(model_type="minimax_m2")
+    config = {"quant_method": "compressed-tensors", "config_groups": {"group": scheme()}}
+    monkeypatch.setattr(candidate, "_is_hcu_gfx938", lambda: True)
+    for owner in (SlimQuantConfig, SlimQuantMarlinConfig, candidate.MiniMaxM2ChannelConfig):
+        assert owner.override_quantization_method(config, requested, model) is None
+    assert candidate.MiniMaxM2ChannelConfig.override_quantization_method(
+        config, candidate.NAME, model
+    ) == candidate.NAME
+
+
 def test_quantization_override_is_model_and_device_scoped(monkeypatch):
     monkeypatch.setattr(candidate, "_is_hcu_gfx938", lambda: True)
     config = {"quant_method": "compressed-tensors", "config_groups": {"group_0": scheme()}}

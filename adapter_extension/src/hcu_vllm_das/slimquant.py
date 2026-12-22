@@ -131,7 +131,7 @@ def _minimax_m2_override(hf_quant_cfg, user_quant, hf_config):
                   else getattr(hf_config, "model_type", None))
     if (
         model_type != "minimax_m2"
-        or user_quant not in (None, "compressed-tensors", "slimquant_marlin")
+        or user_quant != "slimquant_marlin"
         or not isinstance(hf_quant_cfg, dict)
         or hf_quant_cfg.get("quant_method") != "compressed-tensors"
     ):
