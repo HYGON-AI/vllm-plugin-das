@@ -88,7 +88,7 @@ def error_report(actual, expected, *, enforce=True):
     error = (actual - expected).abs()
     # A high-amplitude token must not hide a missing low-amplitude row.
     amax = expected.abs().amax(dim=-1, keepdim=True)
-    # Gate on the backend contract. Report native drift separately.
+    # Require native SWIGLUSTEP. Keep pre-SiLU clamping as a diagnostic.
     tolerance = .00355 + .03 * amax + .02 * expected.abs()
     result = dict(finite=bool(torch.isfinite(actual).all() and torch.isfinite(expected).all()),
                   max_abs=error.max().item(),
@@ -101,8 +101,8 @@ def error_report(actual, expected, *, enforce=True):
 
 def compare_references(output, expected):
     native, backend = expected
-    return dict(swiglustep=error_report(output, native, enforce=False),
-                swiglu_nv=error_report(output, backend))
+    return dict(swiglustep=error_report(output, native),
+                swiglu_nv=error_report(output, backend, enforce=False))
 
 
 def replay_variants(inputs):
@@ -166,7 +166,7 @@ def main():
     packed = mega.transform_weights_for_mega_moe((w1, s1), (w2, s2))
     buffer = mega.get_symm_buffer_for_mega_moe(dist.group.WORLD, E, CAP, K, H, I,
         use_fp8_dispatch=True, activation='swiglu', peer_memory_mode='ipc')
-    if not buffer.decode or not all(p[0].ndim == 7 for p in packed):
+    if not getattr(buffer, "decode", False) or not all(p[0].ndim == 7 for p in packed):
         raise AssertionError("Expected the packed FP8 MegaMoE decode path")
     if os.getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE") == "1":
         if not all(p[0].shape[3:] == (4, 2, 16, 16) for p in packed):
@@ -217,7 +217,7 @@ def main():
         output = torch.full_like(x, float("nan"))
         def run():
             mega.mega_moe_preprocess(x, ids, weights, buffer, actual_count)
-            mega.fp8_mega_moe(output, *packed, buffer, activation_clamp=7., fast_math=True)
+            mega.fp8_mega_moe(output, *packed, buffer, activation_clamp=7., fast_math=True, clamp_after_silu=True)
         run()
         torch.cuda.synchronize()
         eager = compare_references(output, references[0])
@@ -318,11 +318,11 @@ def main():
     torch.testing.assert_close(expected, probe_reference, atol=0, rtol=0)
     output = torch.full_like(x, float("nan"))
     mega.mega_moe_preprocess(x, ids, weights, buffer, 1)
-    mega.fp8_mega_moe(output, *probe_weights, buffer, activation_clamp=7., fast_math=True)
+    mega.fp8_mega_moe(output, *probe_weights, buffer, activation_clamp=7., fast_math=True, clamp_after_silu=True)
     boundary["output"] = dict(actual=output[0, 0].item(), native=expected[0, 0, 0].item(),
                               backend=expected[1, 0, 0].item(),
                               errors=compare_references(output, expected))
-    report = dict(rank=rank, passed=True, pass_reference="swiglu_nv",
+    report = dict(rank=rank, passed=True, pass_reference="swiglustep",
                   clamp_boundary=boundary, records=records)
     torch.cuda.synchronize()
     dist.barrier()

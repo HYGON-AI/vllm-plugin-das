@@ -7,6 +7,7 @@ PCP continue to use the standalone adapter where supported.
 """
 from __future__ import annotations
 
+import inspect
 import math
 import torch
 
@@ -16,20 +17,22 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEM
 from vllm_hcu.runtime_compat.weight_offload import weight_offloading_enabled
 
 
+def _clamp_after_silu(moe) -> bool:
+    activation = getattr(moe, "activation", "silu")
+    return str(getattr(activation, "value", activation)).lower() in ("swiglustep", "swiglu_step")
+
+
 def activation_clamp(moe, layer):
     """Resolve both explicit limits and the intrinsic SWIGLUSTEP activation."""
     limit = getattr(layer, "swiglu_limit", None)
     if limit is None:
         limit = getattr(moe, "swiglu_limit", None)
-    if limit is None:
-        activation = getattr(moe, "activation", "silu")
-        activation = str(getattr(activation, "value", activation)).lower()
-        if activation in ("swiglustep", "swiglu_step"):
-            limit = 7.0
+    if limit is None and _clamp_after_silu(moe):
+        limit = 7.0
     return float("inf") if limit is None else float(limit)
 
 
-def _require_mega_api() -> None:
+def _require_mega_api(*, clamp_after_silu=False) -> None:
     """Check the selected worker dependency before allocating expert weights."""
     hint = (
         "--moe-backend deep_gemm_mega_moe for Channel-FP8 requires deepgemm.mega. "
@@ -44,6 +47,21 @@ def _require_mega_api() -> None:
                  "mega_moe_preprocess", "fp8_mega_moe"):
         if not callable(getattr(mega, name, None)):
             raise RuntimeError(f"{hint} Missing callable deepgemm.mega.{name}.")
+    if clamp_after_silu:
+        # Old wheels clamp the input to SiLU. Passing the same scalar limit
+        # cannot reproduce SWIGLUSTEP at FP8 quantization boundaries.
+        try:
+            param = inspect.signature(mega.fp8_mega_moe).parameters.get("clamp_after_silu")
+        except (TypeError, ValueError):
+            param = None
+        if param is None or param.kind not in (
+            inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD
+        ):
+            raise RuntimeError(
+                "SWIGLUSTEP requires a DeepGEMM W8A8 pair32 decode wheel with "
+                "fp8_mega_moe(clamp_after_silu=True). Use --moe-backend deep_gemm "
+                "when that capability is unavailable."
+            )
 
 
 def select_method(layer, quant_config, moe):
@@ -96,7 +114,7 @@ def select_method(layer, quant_config, moe):
             raise ValueError(
                 f"deepgemm.mega does not support parameterized SwiGLU ({parameter})"
             )
-    _require_mega_api()
+    _require_mega_api(clamp_after_silu=_clamp_after_silu(moe))
     return DeepGemmMegaMoEMethod(moe, weights)
 
 
@@ -109,13 +127,14 @@ def release_buffers():
     for group, name in ((tp, "_hcu_deepgemm_mega_gathers"),
                         (ep, "_hcu_deepgemm_mega_buffers")):
         cache = getattr(group, name, {})
-        values = list(cache.values())
-        cache.clear()
-        for value in values:
+        # Keep failed and unvisited entries reachable for coordinated retry.
+        # Never advance to EP teardown after a failed TP close.
+        for key, value in list(cache.items()):
             if name.endswith("gathers"):
                 value.close()
             else:
                 value.destroy()
+            del cache[key]
 
 
 class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
@@ -192,14 +211,10 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
         packed = mega.transform_weights_for_mega_moe(
             (layer.w13_weight, layer.w13_weight_scale.reshape(-1, 2 * intermediate).float().contiguous()),
             (layer.w2_weight, layer.w2_weight_scale.reshape(-1, hidden).float().contiguous()))
-        # Core restores the original Parameters after layerwise reload. Keep
-        # the exact layout, including interleaved pair32 axes and W6 scales.
-        # A cached tuple here would instead pin temporary reload allocations.
-        layer.w13_weight.data, layer.w2_weight.data = packed[0][0], packed[1][0]
-        layer.w13_weight_scale.data = packed[0][1].view_as(layer.w13_weight_scale)
-        layer.w2_weight_scale.data = packed[1][1].view_as(layer.w2_weight_scale)
-        # RoutedExperts initializes the metadata from the restored Parameters.
-        self.moe_quant_config = None
+        # A decode-capable buffer alone does not guarantee pair32. DeepGEMM
+        # can otherwise route W6 weights through its unified pre-SiLU kernel.
+        if _clamp_after_silu(self.moe) and not all(w.ndim == 7 for w, _ in packed):
+            raise RuntimeError("SWIGLUSTEP requires DeepGEMM W8A8 pair32 decode weights")
         if cache is None:
             cache = ep._hcu_deepgemm_mega_buffers = {}
         key = (layer.w13_weight.device, experts, self.moe.experts_per_token,
@@ -209,7 +224,18 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
                 ep.cpu_group, experts, self._capacity, self.moe.experts_per_token,
                 hidden, intermediate, use_fp8_dispatch=True, activation="swiglu",
                 peer_memory_mode="ipc")
-        self._buffer = cache[key]
+        buffer = cache[key]
+        if _clamp_after_silu(self.moe) and not getattr(buffer, "decode", False):
+            raise RuntimeError("SWIGLUSTEP requires DeepGEMM W8A8 pair32 decode buffers")
+        # Core restores the original Parameters after layerwise reload. Keep
+        # the exact layout, including interleaved pair32 axes and W6 scales.
+        # A cached tuple here would instead pin temporary reload allocations.
+        layer.w13_weight.data, layer.w2_weight.data = packed[0][0], packed[1][0]
+        layer.w13_weight_scale.data = packed[0][1].view_as(layer.w13_weight_scale)
+        layer.w2_weight_scale.data = packed[1][1].view_as(layer.w2_weight_scale)
+        # RoutedExperts initializes the metadata from the restored Parameters.
+        self.moe_quant_config = None
+        self._buffer = buffer
         self._tp_size, self._tp_rank = tp.world_size, tp.rank_in_group
         if self._tp_size > 1:
             from vllm_hcu.distributed.device_communicators.ipc_all_gather import IpcAllGather
@@ -258,7 +284,8 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
         output = torch.empty((local_rows, x.shape[1]), dtype=x.dtype, device=x.device)
         # Decode publishes actual source counts; unused capacity is never read.
         # The original unified flow can inspect capacity rows, so clear its tail.
-        if not self._buffer.decode:
+        # Older unified-only wheels predate the decode attribute.
+        if not getattr(self._buffer, "decode", False):
             self._buffer.topk_idx[valid:].fill_(-1)
             self._buffer.topk_weights[valid:].zero_()
         mega.mega_moe_preprocess(local_x, indices, scores.contiguous(), self._buffer, valid)
@@ -266,7 +293,8 @@ class DeepGemmMegaMoEMethod(FusedMoEMethodBase):
         l2 = (layer.w2_weight, layer.w2_weight_scale.flatten(1))
         mega.fp8_mega_moe(output[:valid], l1, l2, self._buffer,
                           activation_clamp=activation_clamp(self.moe, layer),
-                          fast_math=True, tokens_all_ranks=-1)
+                          fast_math=True, tokens_all_ranks=-1,
+                          **({"clamp_after_silu": True} if _clamp_after_silu(self.moe) else {}))
         if valid < local_rows:
             output[valid:].zero_()
         if self._gather is not None:

@@ -53,7 +53,7 @@ def test_tp_slices_preserve_every_row_and_empty_ranks_participate(adapter, monke
     chunks = (rows + 3) // 4
     for rank in range(4):
         method = adapter.DeepGemmMegaMoEMethod(
-            NS(experts_per_token=2, activation="swiglustep", hidden_dim=8), None
+            NS(experts_per_token=2, activation="swiglustep" if decode else "silu", hidden_dim=8), None
         )
         method._capacity, method._tp_size, method._tp_rank = 64, 4, rank
         method._buffer = NS(decode=decode, topk_idx=torch.ones(64, 2, dtype=torch.int64),
@@ -67,7 +67,13 @@ def test_tp_slices_preserve_every_row_and_empty_ranks_participate(adapter, monke
                 assert (buffer.topk_weights[valid:] == 0).all()
         def run(output, *args, **kwargs):
             calls.append((rank, len(output)))
-            assert kwargs == {"activation_clamp": 7. if clamp is None else 0., "fast_math": True, "tokens_all_ranks": -1}
+            expected = {"activation_clamp": 7. if decode else float("inf"),
+                        "fast_math": True, "tokens_all_ranks": -1}
+            if clamp is not None:
+                expected["activation_clamp"] = clamp
+            if decode:
+                expected["clamp_after_silu"] = True
+            assert kwargs == expected
             output.copy_(state["x"])
         mega.mega_moe_preprocess, mega.fp8_mega_moe = preprocess, run
         def gather(tensors, sizes):
@@ -136,6 +142,42 @@ def test_invalid_layout_fails_before_preprocess(adapter, monkeypatch):
             method.apply(NS(), *args)
     mega.mega_moe_preprocess.assert_not_called()
     mega.fp8_mega_moe.assert_not_called()
+
+
+def test_legacy_unified_buffer_clears_tail_without_decode_attribute(adapter, monkeypatch):
+    mega = Mock()
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=mega))
+    method = adapter.DeepGemmMegaMoEMethod(NS(experts_per_token=2, hidden_dim=8, activation="silu"), None)
+    method._capacity, method._tp_size, method._tp_rank = 4, 1, 0
+    buffer = method._buffer = NS(topk_idx=torch.ones(4, 2, dtype=torch.int64),
+                                 topk_weights=torch.ones(4, 2))
+    method.apply(_packed_layer(), torch.zeros(2, 8, dtype=torch.bfloat16),
+                 torch.ones(2, 2), torch.zeros(2, 2, dtype=torch.int64))
+    assert buffer.topk_idx[2:].eq(-1).all() and buffer.topk_weights[2:].eq(0).all()
+    assert "clamp_after_silu" not in mega.fp8_mega_moe.call_args.kwargs
+
+
+@pytest.mark.parametrize("failure", ["gather", "buffer"])
+def test_release_retries_from_first_failed_resource(adapter, monkeypatch, failure):
+    gathers, buffers = [Mock() for _ in range(3)], [Mock() for _ in range(3)]
+    tp = NS(_hcu_deepgemm_mega_gathers=dict(enumerate(gathers)))
+    ep = NS(_hcu_deepgemm_mega_buffers=dict(enumerate(buffers)))
+    monkeypatch.setattr(adapter, "get_ep_group", lambda: ep)
+    monkeypatch.setattr(adapter, "get_tp_group", lambda: tp)
+    failing = gathers[1].close if failure == "gather" else buffers[1].destroy
+    failing.side_effect = [RuntimeError("IPC failure"), None]
+    with pytest.raises(RuntimeError, match="IPC failure"):
+        adapter.release_buffers()
+    if failure == "gather":
+        assert list(tp._hcu_deepgemm_mega_gathers) == [1, 2]
+        assert len(ep._hcu_deepgemm_mega_buffers) == 3
+    else:
+        assert not tp._hcu_deepgemm_mega_gathers
+        assert list(ep._hcu_deepgemm_mega_buffers) == [1, 2]
+    adapter.release_buffers()
+    adapter.release_buffers()
+    for call in [g.close for g in gathers] + [b.destroy for b in buffers]:
+        assert call.call_count == (2 if call is failing else 1)
 
 
 def test_source_capacity_rejected_before_collective(adapter):
@@ -209,15 +251,46 @@ def test_weight_preparation_uses_public_api_and_releases_canonical_storage(
     second.w13_weight = torch.zeros(1, 4, 4, dtype=torch.float8_e4m3fn)
     second.w2_weight = torch.zeros(1, 4, 2, dtype=torch.float8_e4m3fn)
     adapter.DeepGemmMegaMoEMethod(moe, None).process_weights_after_loading(second)
+    # A mixed model can reuse a unified buffer from an ordinary SiLU layer.
+    # Reject it before replacing any SWIGLUSTEP parameters.
+    moe.activation = "swiglu_step"
+    previous = second.w13_weight = torch.zeros(1, 4, 4, dtype=torch.float8_e4m3fn)
+    second.w2_weight = torch.zeros(1, 4, 2, dtype=torch.float8_e4m3fn)
+    with pytest.raises(RuntimeError, match="pair32 decode"):
+        adapter.DeepGemmMegaMoEMethod(moe, None).process_weights_after_loading(second)
+    assert second.w13_weight is previous and second.w13_weight.ndim == 3
     same_node.assert_called_once_with(ep.cpu_group, source_rank=0)
     mega.get_symm_buffer_for_mega_moe.assert_called_once()
-    assert mega.transform_weights_for_mega_moe.call_count == 2
+    assert mega.transform_weights_for_mega_moe.call_count == 3
     if layout == (4, 2):
-        assert events == [64, "pack", 64, "pack"]
+        assert events == [64, "pack"] * 3
     assert mega.transform_weights_for_mega_moe.call_args.kwargs == {}
     assert mega.get_symm_buffer_for_mega_moe.call_args.args == (ep.cpu_group, experts, 64, 8, hidden, intermediate)
     assert mega.get_symm_buffer_for_mega_moe.call_args.kwargs == {
         "use_fp8_dispatch": True, "activation": "swiglu", "peer_memory_mode": "ipc"}
+
+
+@pytest.mark.parametrize("w6_projection", [0, 1])
+def test_swiglustep_rejects_w6_before_replacing_weights(adapter, monkeypatch, w6_projection):
+    ep = NS(world_size=1, rank_in_group=0, cpu_group=object())
+    monkeypatch.setattr(adapter, "get_ep_group", lambda: ep)
+    monkeypatch.setattr(adapter, "get_tp_group", lambda: ep)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state",
+                        NS(in_the_same_node_as=lambda *a, **kw: [True]))
+    layer = NS(w13_weight=torch.zeros(1, 4, 4, dtype=torch.float8_e4m3fn),
+               w2_weight=torch.zeros(1, 4, 2, dtype=torch.float8_e4m3fn),
+               w13_weight_scale=torch.ones(1, 4), w2_weight_scale=torch.ones(1, 4))
+    mega = Mock()
+    mega.transform_weights_for_mega_moe.return_value = tuple(
+        (torch.empty([1] * (6 if i == w6_projection else 7)), None) for i in range(2)
+    )
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=mega))
+    moe = NS(num_experts=1, hidden_dim=4, intermediate_size_per_partition=2,
+             max_num_tokens=64, experts_per_token=1, activation="swiglustep")
+    with pytest.raises(RuntimeError, match="pair32 decode weights"):
+        adapter.DeepGemmMegaMoEMethod(moe, None).process_weights_after_loading(layer)
+    assert layer.w13_weight.ndim == layer.w2_weight.ndim == 3
+    mega.get_symm_buffer_for_mega_moe.assert_not_called()
 
 
 def test_multi_node_ep_rejected_before_weight_packing(adapter, monkeypatch):
@@ -315,7 +388,7 @@ def test_channel_fp8_resolves_all_logical_experts(
         "ignore": ignore.get(exception, []),
     })
     adapter = request.getfixturevalue("adapter")
-    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=Mock()))
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=Mock(fp8_mega_moe=lambda *, clamp_after_silu: None)))
     config = NS(model_config=NS(enable_sleep_mode=False), parallel_config=NS(
         enable_expert_parallel=True, enable_eplb=False, enable_dbo=False))
     monkeypatch.setattr(adapter, "get_current_vllm_config", lambda: config)
@@ -335,7 +408,7 @@ def test_channel_fp8_resolves_all_logical_experts(
 
 @pytest.mark.parametrize("model_type", ["step5", "deepseek_v4", "future_model"])
 def test_selection_uses_quantization_contract_not_model_name(adapter, monkeypatch, model_type):
-    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=Mock()))
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=Mock(fp8_mega_moe=lambda *, clamp_after_silu: None)))
     strategy = NS(CHANNEL="channel", TOKEN="token")
     for name, fields in {
         "compressed_tensors.quantization": {"QuantizationStrategy": strategy},
