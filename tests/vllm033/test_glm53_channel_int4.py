@@ -152,7 +152,10 @@ def test_reject_unsupported(monkeypatch, case):
 def test_loader_requires_every_projection_and_full_tp_source(monkeypatch):
     _, layer = setup(monkeypatch)
     method = owner.Glm53PackedMethod(layer.moe_config)
-    method._missing = {(0, "w2", "packed")}
+    for stem in ("w13", "w2"):
+        for kind in ("packed", "scale", "shape"):
+            setattr(layer, f"{stem}_weight_{kind}", torch.empty(1))
+    param = layer.w2_weight_packed
     success = False
 
     def load(*args, return_success=False):
@@ -164,12 +167,17 @@ def test_loader_requires_every_projection_and_full_tp_source(monkeypatch):
     for wrong in [good[:, :32], good.to(torch.uint8)]:
         with pytest.raises(ValueError):
             wrapped(None, wrong, "w2_weight_packed", "w2", 0)
-    assert wrapped(None, good, "w2_weight_packed", "w2", 0, return_success=True) is False
+    assert wrapped(param, good, "w2_weight_packed", "w2", 0, return_success=True) is False
     with pytest.raises(ValueError, match="incomplete"):
         method.process_weights_after_loading(layer)
     success = True
-    assert wrapped(None, good, "w2_weight_packed", "w2", 0) is None
-    assert not method._missing
+    assert wrapped(param, good, "w2_weight_packed", "w2", 0) is None
+    # Duplicate writes do not cover another expert or a previous attempt.
+    wrapped(param, good, "w2_weight_packed", "w2", 0)
+    count = 9 * layer.moe_config.num_logical_experts
+    for absent in (count - 1, count):
+        with pytest.raises(ValueError, match=f"{absent} missing"):
+            method.process_weights_after_loading(layer)
 
 
 def test_w4a16_preserves_source_and_expands_only_channel_scales(monkeypatch):
@@ -189,7 +197,6 @@ def test_w4a16_preserves_source_and_expands_only_channel_scales(monkeypatch):
     assert isinstance(method, owner.Glm53W4A16Method)
     assert selected == [("group", 128, None, PREFIX)]
     assert cfg.get_scheme_dict(layer, PREFIX + ".0.down_proj")["weights"].strategy == "channel"
-    method._missing = set()
     for shard, stem, n, k in [("w2", "w2", 6144, 2048), ("w1", "w13", 2048, 6144)]:
         scale = torch.arange(1, n + 1).to(torch.bfloat16).view(n, 1)
         name = stem + "_weight_scale"
@@ -200,14 +207,13 @@ def test_w4a16_preserves_source_and_expands_only_channel_scales(monkeypatch):
             return True
 
         wrapped = method._track(load, name)
-        assert wrapped(None, scale, name, shard, 0, return_success=True)
+        assert wrapped(torch.empty(1), scale, name, shard, 0, return_success=True)
         assert torch.equal(seen[0], scale.repeat(1, k // 128))
         with pytest.raises(ValueError):
             wrapped(None, seen[0], name, shard, 0)
 
 
-@pytest.mark.parametrize("rank", [0, 3, 7])
-def test_triton_layout_with_core_tp_loader(monkeypatch, rank):
+def _triton_layer(monkeypatch, rank, hidden=256, intermediate=128):
     from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import WNA16MoEBackend
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
         compressed_tensors_moe_wna16 as core,
@@ -220,7 +226,7 @@ def test_triton_layout_with_core_tp_loader(monkeypatch, rank):
     _, layer = setup(monkeypatch)
     moe = layer.moe_config
     moe.tp_rank, moe.tp_shard_with_padding, moe.is_act_and_mul = rank, False, True
-    moe.hidden_dim, moe.intermediate_size_per_partition = 256, 128
+    moe.hidden_dim, moe.intermediate_size_per_partition = hidden, intermediate
     moe.num_logical_experts = moe.num_local_experts = 1
     moe.moe_backend = "triton"
     layer._fused_shared_expert_quantizer = None
@@ -229,7 +235,14 @@ def test_triton_layout_with_core_tp_loader(monkeypatch, rank):
     weight = owner.QuantizationArgs(num_bits=4, type="int", strategy="group",
                                     group_size=128, symmetric=True)
     method = layer.quant_method = owner.Glm53W4A16Method(weight, None, moe, PREFIX)
-    method.create_weights(layer, 1, 256, 128, torch.bfloat16, weight_loader=layer.weight_loader)
+    method.create_weights(layer, 1, hidden, intermediate, torch.bfloat16,
+                          weight_loader=layer.weight_loader)
+    return layer
+
+
+@pytest.mark.parametrize("rank", [0, 3, 7])
+def test_triton_layout_with_core_tp_loader(monkeypatch, rank):
+    layer = _triton_layer(monkeypatch, rank)
     for shard, stem, n, k in [("w1", "w13", 1024, 256), ("w2", "w2", 256, 1024),
                               ("w3", "w13", 1024, 256)]:
         scales = torch.arange(1, n + 1).view(n, 1).bfloat16()
@@ -245,7 +258,9 @@ def test_triton_layout_with_core_tp_loader(monkeypatch, rank):
                 expected = expected.chunk(8, dim=int(shard == "w2"))[rank]
                 actual = param[0] if shard == "w2" else param[0].chunk(2)[int(shard == "w3")]
                 assert torch.equal(actual, expected)
-    assert not method._missing
+    monkeypatch.setattr(owner.CompressedTensorsWNA16MoEMethod, "process_weights_after_loading",
+                        lambda self, layer: True)
+    assert layer.quant_method.process_weights_after_loading(layer)
 
 
 def test_reload_metadata_releases_layer_and_rebinds_loader(monkeypatch):
@@ -269,7 +284,6 @@ def test_reload_metadata_releases_layer_and_rebinds_loader(monkeypatch):
     layer = Layer()
     layer.weight = torch.nn.Parameter(torch.ones(1))
     method = layer.quant_method = owner.Glm53PackedMethod(experts.moe_config)
-    method._missing = {(0, "w2", "packed")}
     method.prepared_weight = layer.weight
     layer.weight.weight_loader = method._track(layer.weight_loader, "w2_weight_packed")
     record_metadata_for_reloading(layer)
@@ -285,3 +299,51 @@ def test_reload_metadata_releases_layer_and_rebinds_loader(monkeypatch):
     packed = torch.empty(6144, 256, dtype=torch.int32, device="meta")
     assert meta.weight_loader(meta, packed, "w2_weight_packed", "w2", 0, return_success=True)
     assert replacement.loaded == ("w2_weight_packed", "w2", 0)
+
+
+@pytest.mark.parametrize("omit", [None, ("w3", "scale"), ("w1", "shape"), ("w2", "packed")])
+def test_w4a16_layerwise_reload_requires_fresh_shards(monkeypatch, omit):
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    layer = _triton_layer(monkeypatch, 3, 6144, 256)
+    packed = []
+
+    def pack(self, layer):
+        packed.append(layer.w13_weight_scale.detach().clone())
+
+    monkeypatch.setattr(owner.CompressedTensorsWNA16MoEMethod, "process_weights_after_loading", pack)
+    layerwise.record_metadata_for_reloading(layer)
+
+    def load(value, skip=None):
+        for shard, stem, n, k in (("w1", "w13", 2048, 6144), ("w2", "w2", 6144, 2048),
+                                  ("w3", "w13", 2048, 6144)):
+            for kind, src in (("shape", torch.tensor([n, k])),
+                              ("scale", torch.full((n, 1), value, dtype=torch.bfloat16)),
+                              ("packed", torch.zeros(n, k // 8, dtype=torch.int32))):
+                if (shard, kind) == skip:
+                    continue
+                name = f"{stem}_weight_{kind}"
+                param = getattr(layer, name)
+                assert param.weight_loader(param, src, name, shard, 0, return_success=True)
+
+    load(1)
+    layer.quant_method.process_weights_after_loading(layer)
+    assert len(packed) == 1 and torch.all(packed[0] == 1)
+    layerwise.initialize_layerwise_reload(layer)
+
+    def reload():
+        load(2, omit)
+        layerwise.finalize_layerwise_processing(layer, None)
+
+    if omit is None:
+        reload()
+        assert len(packed) == 2 and torch.all(packed[1] == 2)
+    else:
+        with pytest.raises(ValueError, match="incomplete.*1 missing"):
+            reload()
+        assert len(packed) == 1
+        # A complementary partial retry must not complete the failed round.
+        load(3, ("w2", "scale"))
+        with pytest.raises(ValueError, match="incomplete.*1 missing"):
+            layer.quant_method.process_weights_after_loading(layer)
+        assert len(packed) == 1

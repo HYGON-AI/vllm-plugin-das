@@ -68,8 +68,20 @@ def test_other_profiles_retain_native(config, monkeypatch, case):
     assert not owner._eligible(config)
 
 
+@pytest.fixture
+def shuffle_abi(monkeypatch):
+    # Isolate constructor tests from the installed Core build. Both APIs
+    # have the same names but no layout keywords on vanilla v0.33.0.
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    kernel = NS(fn=lambda *, SHUFFLE_CACHE: None)
+    monkeypatch.setattr(ops, "_fp8_paged_mqa_logits_decode_kernel", kernel)
+    monkeypatch.setattr(ops, "rocm_fp8_paged_mqa_logits_triton", lambda *, cache_layout: None)
+    return ops
+
+
 @pytest.mark.parametrize("length", [8192, 8193, 8194, 8195, 16384, 65536])
-def test_forward_uses_exact_core_arguments(config, monkeypatch, length):
+def test_forward_uses_exact_core_arguments(config, monkeypatch, length, shuffle_abi):
     config.model_config.max_model_len = length
     native = owner.native
     call = Mock()
@@ -141,7 +153,7 @@ def test_registration_is_process_local(case, monkeypatch):
 
 
 @pytest.mark.parametrize("split", [4095, 4096, 4097, 4098])
-def test_prefill_resumes_each_request_from_its_own_tail(config, monkeypatch, split):
+def test_prefill_resumes_each_request_from_its_own_tail(config, monkeypatch, split, shuffle_abi):
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerMetadata, DeepseekV32IndexerPrefillMetadata,
     )
@@ -323,3 +335,27 @@ def test_decode_reads_shuffled_pools(config, monkeypatch, page, permuted, stride
     with pytest.raises(ValueError, match="decode page"):
         owner._pooled(q, "k", cache.reshape(-1, 16, dim + 4), q,
                       tail_kv_cache=None, tail_prefix="tail", topk_backend="auto")
+
+
+@pytest.mark.parametrize("missing", ["SHUFFLE_CACHE", "cache_layout"])
+def test_incompatible_core_rejected_before_decode(config, monkeypatch, missing, shuffle_abi):
+    ops = shuffle_abi
+
+    monkeypatch.setattr(owner.native, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(owner.native.CustomOp, "__init__", torch.nn.Module.__init__)
+    if missing == "SHUFFLE_CACHE":
+        def legacy(q, *, BLOCK_KV, CTX_PER_ROW):
+            pytest.fail("legacy kernel launched")
+
+        monkeypatch.setattr(ops, "_fp8_paged_mqa_logits_decode_kernel", NS(fn=legacy))
+    else:
+        monkeypatch.setattr(ops, "rocm_fp8_paged_mqa_logits_triton", lambda *a, **kw: None)
+
+    def make():
+        return owner.HcuGlm5NextKpool(object(), 128, "ue8m0", 2048, 128, 2048,
+                                      4096, object(), tail_cache=object())
+
+    with pytest.raises(RuntimeError, match="DTK.*SHUFFLE_CACHE"):
+        make()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not make()._hcu_kpool

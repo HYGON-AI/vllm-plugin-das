@@ -3,7 +3,7 @@
 from copy import copy
 from dataclasses import replace
 from functools import partial
-from inspect import unwrap
+from inspect import Parameter, signature, unwrap
 from types import FunctionType, SimpleNamespace
 
 import torch
@@ -78,6 +78,25 @@ def _insert(k, gate_score, ape, kv_cache, slot_mapping, kpool, head_dim, round_s
         head_dim=head_dim, write_mask=(slot_mapping >= 0) & (tail_slots >= 0),
         round_scale=round_scale, write_cache=True, return_compressed=False,
     )
+
+
+def _require_shuffle_decode():
+    # Upstream 0.33 and DTK expose the same kernel name. The 32-pool
+    # launcher and native 64-pool dispatch must both understand tiled KV.
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    kernel = getattr(ops, "_fp8_paged_mqa_logits_decode_kernel", None)
+    dispatch = getattr(ops, "rocm_fp8_paged_mqa_logits_triton", None)
+    for fn, key in ((getattr(kernel, "fn", kernel), "SHUFFLE_CACHE"), (dispatch, "cache_layout")):
+        try:
+            param = signature(fn).parameters.get(key)
+        except (TypeError, ValueError):
+            param = None
+        if param is None or param.kind not in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY):
+            raise RuntimeError(
+                "GLM5Next Kpool requires DTK Core with SHUFFLE_CACHE and cache_layout "
+                f"(tested on 3e7a4fe4); missing explicit {key} support"
+            )
 
 
 def _paged32(q, cache, weights, lengths, tables, schedule, max_model_len):
@@ -187,6 +206,7 @@ class HcuGlm5NextKpool(native.SparseAttnIndexerKpool):
             and _eligible(native.get_current_vllm_config_or_none())
         )
         if self._hcu_kpool:
+            _require_shuffle_decode()
             native.logger.info_once("HCU gfx936 GLM5Next using Core FP8 Kpool indexer")
 
     def forward_hip(self, hidden_states, q_quant, k, weights, *, gate_score=None,

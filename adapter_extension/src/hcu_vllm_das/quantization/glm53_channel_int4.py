@@ -131,15 +131,15 @@ class _CheckpointInputs:
 
     def create_weights(self, layer, *args, **kwargs):
         super().create_weights(layer, *args, **kwargs)
-        self._missing = {
-            (i, shard, kind) for i in range(self.moe.num_logical_experts)
-            for shard in ("w1", "w2", "w3") for kind in ("packed", "shape", "scale")
-        }
+        for name, param in self._inputs(layer):
+            param.weight_loader = self._track(param.weight_loader, name)
+
+    @staticmethod
+    def _inputs(layer):
         for stem in ("w13", "w2"):
             for kind in ("packed", "shape", "scale"):
                 name = f"{stem}_weight_{kind}"
-                param = getattr(layer, name)
-                param.weight_loader = self._track(param.weight_loader, name)
+                yield name, getattr(layer, name)
 
     def _track(self, loader, name):
         # Core receives full checkpoint tensors, then slices each TP rank.
@@ -160,7 +160,6 @@ class _CheckpointInputs:
         # original layer or its quantization method via a closure or __wrapped__.
         num_experts = self.moe.num_logical_experts
         group_scales = self._group_scales
-        missing = self._missing
 
         def checked(load, param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
             if (shard_id not in shards or not 0 <= expert_id < num_experts
@@ -172,8 +171,10 @@ class _CheckpointInputs:
             if kind == "scale" and group_scales:
                 loaded_weight = loaded_weight.expand(n, k // _GROUP_SIZE)
             ok = load(param, loaded_weight, weight_name, shard_id, expert_id, return_success=True)
-            if ok:
-                missing.discard((expert_id, shard_id, kind))
+            # Core reuses the loader across reloads, including a counting pass
+            # on meta. Only credit writes to this round's materialized tensor.
+            if ok and not param.is_meta:
+                param.__dict__.setdefault("_glm_loaded_shards", set()).add((expert_id, shard_id))
             return ok if return_success else None
 
         if not isinstance(loader, MethodType):
@@ -187,8 +188,14 @@ class _CheckpointInputs:
         return MethodType(load, loader.__self__)
 
     def process_weights_after_loading(self, layer):
-        if self._missing:
-            raise ValueError(f"GLM INT4 incomplete expert checkpoint ({len(self._missing)} missing)")
+        # Each of the three input kinds needs w1 and w3 in w13, and w2
+        # separately. Consume all receipts before packing, even on failure.
+        missing = 0
+        for name, param in self._inputs(layer):
+            expected = self.moe.num_logical_experts * (2 if name.startswith("w13_") else 1)
+            missing += expected - len(param.__dict__.pop("_glm_loaded_shards", ()))
+        if missing:
+            raise ValueError(f"GLM INT4 incomplete expert checkpoint ({missing} missing)")
         return super().process_weights_after_loading(layer)
 
 
