@@ -460,8 +460,8 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         with self._lock:
             try:
                 entry = self._entries[patch_id]
-            except KeyError as exc:
-                raise KeyError(f"unknown import registration {display_path(patch_id)!r}") from exc
+            except KeyError:
+                raise KeyError(f"unknown import registration {display_path(patch_id)!r}") from None
             entry.feature_enabled = enabled
             self._registry.set_feature_enabled(patch_id, enabled)
             return self._view(entry)
