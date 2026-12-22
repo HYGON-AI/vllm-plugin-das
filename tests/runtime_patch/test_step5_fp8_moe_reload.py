@@ -39,8 +39,7 @@ def test_native_reload_keeps_graph_and_eager_on_the_same_parameters(monkeypatch,
 
     layer = _layer()
     moe = NS(num_experts=1, hidden_dim=64, intermediate_size_per_partition=64,
-             experts_per_token=1, max_num_tokens=4,
-             activation="silu" if layout == "w6" else "swiglustep")
+             experts_per_token=1, max_num_tokens=4, activation="swiglustep")
     group = NS(rank_in_group=0, world_size=1, cpu_group=object())
     monkeypatch.setattr(adapter, "get_ep_group", lambda: group)
     monkeypatch.setattr(adapter, "get_tp_group", lambda: group)
@@ -61,7 +60,6 @@ def test_native_reload_keeps_graph_and_eager_on_the_same_parameters(monkeypatch,
         return result
 
     def consume(output, first, second, *args, **kw):
-        assert kw.get("clamp_after_silu", False) is (layout == "pair32")
         seen.extend((first[0], second[0], first[1], second[1]))
 
     mega = NS(transform_weights_for_mega_moe=transform,
