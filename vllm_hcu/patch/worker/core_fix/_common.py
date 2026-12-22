@@ -4,19 +4,22 @@
 
 from __future__ import annotations
 
+import importlib
 import inspect
+import re
 from collections.abc import Callable, Sequence
 from types import ModuleType
 from typing import Any
 
-from ..._diagnostics import display_path, import_target
+# This file also runs as a standalone module without the patch package.
+_BACKEND = re.compile(r"(?<=[_./\\])amd(?=[./\\'\"]|$)", re.IGNORECASE)
 
 
 class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""
 
     def __init__(self, message: str) -> None:
-        super().__init__(display_path(message))
+        super().__init__(_BACKEND.sub("<backend>", message))
 
 
 def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
@@ -24,11 +27,18 @@ def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
 
     if module is None:
         try:
-            module = import_target(target)
+            module = importlib.import_module(target)
         except Exception as exc:
+            cause = exc
+            if isinstance(exc, ImportError) and _BACKEND.search(str(exc)):
+                kind = (
+                    ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
+                )
+                message = _BACKEND.sub("<backend>", str(exc))
+                cause = kind(message, name=exc.name, path=exc.path)
             raise PatchCompatibilityError(
                 f"required HCU patch target {target!r} could not be imported"
-            ) from exc
+            ) from cause
     actual = getattr(module, "__name__", None)
     if actual != target:
         raise PatchCompatibilityError(
