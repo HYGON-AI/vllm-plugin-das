@@ -523,3 +523,27 @@ def test_core_fused_mtp_counterexamples(model_runtime, counterexample):
     if counterexample == "over-capacity":
         r.metadata.spec_state_indices_tensor = torch.ones(1, 9, dtype=torch.int32)
     assert not (model.enable_fused_gdn_spec_decode and model._can_use_fused_gdn_mtp_decode(r.metadata))
+
+
+@pytest.mark.parametrize("use_replay", [False, True])
+def test_qwen4_replay_preserves_core_norm_dispatch(model_runtime, monkeypatch, use_replay):
+    r = model_runtime
+    monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", "hcu-aiter")
+    r.decode_mode.append(True)
+    assert gdn_decode.install(importer=r.leaves.__getitem__, aiter_importer=lambda _: r.aiter,
+                              boltops_importer=lambda _: r.boltops)
+    model = r.construct(speculative=True)
+
+    def decode(layer, qkv, b, a, out, conv_update):
+        assert conv_update is r.core.causal_conv1d_update
+        if use_replay:
+            out.fill_(0.5)
+        return use_replay
+
+    model._hcu_gdn_replay = SimpleNamespace(decode=decode)
+    assert not model.enable_fused_gdn_spec_decode
+    with torch.no_grad():
+        model(CudaTensor(torch.randn(4, 32)))
+    assert ("lightop", (64, 128)) in r.calls
+    assert any(name == "hcu-aiter" for name, _ in r.calls) == (not use_replay)
+    assert not any(name == "core-fused-mtp" for name, _ in r.calls)
