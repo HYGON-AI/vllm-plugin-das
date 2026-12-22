@@ -347,3 +347,50 @@ def test_w4a16_layerwise_reload_requires_fresh_shards(monkeypatch, omit):
         with pytest.raises(ValueError, match="incomplete.*1 missing"):
             layer.quant_method.process_weights_after_loading(layer)
         assert len(packed) == 1
+
+
+@pytest.mark.parametrize("order", [
+    ("shape", "scale", "packed"), ("shape", "packed", "scale"),
+    ("scale", "shape", "packed"), ("scale", "packed", "shape"),
+    ("packed", "shape", "scale"), ("packed", "scale", "shape"),
+])
+def test_w4a16_layerwise_chunk_order(monkeypatch, order):
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    layer = _triton_layer(monkeypatch, 3, 6144, 256)
+    # Keep Core's real Triton int32 -> uint8 views, skip only kernel setup.
+    monkeypatch.setattr(owner.Glm53W4A16Method, "_setup_kernel", lambda self, layer: None)
+    layerwise.record_metadata_for_reloading(layer)
+
+    def write(shard, kind, value):
+        stem, n, k = ("w2", 6144, 2048) if shard == "w2" else ("w13", 2048, 6144)
+        if kind == "shape":
+            src = torch.tensor([n, k])
+        elif kind == "scale":
+            src = torch.full((n, 1), value, dtype=torch.bfloat16)
+        else:
+            src = torch.full((n, k // 8), value, dtype=torch.int32)
+        name = f"{stem}_weight_{kind}"
+        param = getattr(layer, name)
+        assert param.weight_loader(param, src, name, shard, 0, return_success=True)
+
+    for value in (1, 2, 3):
+        if value != 1:
+            layerwise.initialize_layerwise_reload(layer)
+        for shard in ("w1", "w2", "w3"):
+            for kind in order:
+                write(shard, kind, value)
+        if value == 1:
+            layer.quant_method.process_weights_after_loading(layer)
+            ptr = layer.w13_weight_packed.data_ptr()
+            continue
+        runtime = layer.w13_weight_packed
+        assert runtime.dtype == torch.uint8 and runtime.data_ptr() == ptr
+        assert torch.all(runtime.view(torch.int32) == value)
+        before = runtime.clone()
+        # A subsequent chunk can arrive after Core restored the kernel tensors
+        # but before finalize. Even an identical int32 source corrupts uint8.
+        with pytest.raises(ValueError, match="already processed"):
+            write("w1", "packed", value)
+        assert torch.equal(runtime, before)
+        layerwise.finalize_layerwise_processing(layer, None)

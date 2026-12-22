@@ -165,6 +165,8 @@ class _CheckpointInputs:
             if (shard_id not in shards or not 0 <= expert_id < num_experts
                     or loaded_weight.shape != shape or loaded_weight.dtype != dtype):
                 raise ValueError(f"Invalid GLM packed expert {expert_id} {shard_id} for {name}")
+            if getattr(param, "_glm_processed", False):
+                raise ValueError(f"GLM INT4 already processed; refusing late shard for {name}")
             if kind == "shape":
                 expected = loaded_weight.new_tensor((n, k))
                 torch._assert_async(torch.all(loaded_weight == expected), "Invalid GLM expert dimensions")
@@ -201,6 +203,23 @@ class _CheckpointInputs:
 
 class Glm53W4A16Method(_CheckpointInputs, CompressedTensorsWNA16MoEMethod):
     _group_scales = True
+
+    def create_weights(self, layer, *args, **kwargs):
+        super().create_weights(layer, *args, **kwargs)
+        # Core counts both gate and up writes to the same shape parameter.
+        shape = layer.w13_weight_shape
+        shape.weight_loader_numel = 2 * shape.numel()
+
+    def process_weights_after_loading(self, layer):
+        inputs = tuple(self._inputs(layer))
+        result = super().process_weights_after_loading(layer)
+        # Core can restore runtime parameters before the last checkpoint chunk.
+        # Seal both sides of the int32 -> uint8 view, not the loader or method:
+        # the next reload reuses those with fresh tensors from the meta snapshot.
+        for name, param in inputs:
+            param._glm_processed = True
+            getattr(layer, name)._glm_processed = True
+        return result
 
 
 class Glm53PackedMethod(_CheckpointInputs, HYV4FlashAiterW4A8Method):
