@@ -21,7 +21,7 @@ from .patch_deepseek_v4_eplb import (
 )
 
 TARGET_MODULE = "vllm.models.deepseek_v4.amd.mtp"
-PATCH_ID = "worker.core_fix.deepseek_v4_amd.mtp_eplb"
+PATCH_ID = "worker.core_fix.deepseek_v4_hcu.mtp_eplb"
 TARGETS = (
     f"{TARGET_MODULE}.DeepSeekV4MTP.__init__",
     f"{TARGET_MODULE}.fused_moe_make_expert_params_mapping",
