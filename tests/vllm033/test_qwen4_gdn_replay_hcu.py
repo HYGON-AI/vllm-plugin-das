@@ -18,13 +18,13 @@ def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
     import vllm.forward_context as context
     from hcu_vllm_das import qwen4_gdn_replay as ops
     from vllm.model_executor.layers.mamba import mamba_utils
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        causal_conv1d_update,
+    )
 
     library = ops._LIBRARY
     if not library.is_file():
-        source = (
-            Path(ops.__file__).parent
-            / "csrc/gdn_conv_ssm_mtp_decode/gdn_conv_ssm_mtp_nt.hip"
-        )
+        source = Path(ops.__file__).parent / "csrc/qwen4_gdn_replay.hip"
         library = tmp_path / library.name
         subprocess.run(
             [
@@ -62,8 +62,6 @@ def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
         head_k_dim=128,
         head_v_dim=128,
         conv_kernel_size=4,
-        norm=NS(norm_before_gate=True, bias=None, group_size=None, activation="silu"),
-        layer_norm_epsilon=1e-6,
         num_k_heads=16,
         num_v_heads=32,
         tp_size=1,
@@ -99,8 +97,6 @@ def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
         "num_accepted_tokens": counts.flip(0),
         "cu_seqlens": torch.arange(0, 33, 4, device=device, dtype=torch.int32),
         "ssm_state": torch.randn(33, 32, 128, 128, device=device),
-        "output_gate": rand(32, 32, 128),
-        "norm_weight": torch.ones(128, device=device),
         "out": rand(32, 32, 128),
     }
 
@@ -110,7 +106,6 @@ def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
         metadata.num_accepted_tokens = values["num_accepted_tokens"]
         layer.kv_cache = (values["conv_state"], values["ssm_state"])
         layer.conv1d.weight = values["conv_weight"].unsqueeze(1)
-        layer.norm.weight = values["norm_weight"]
         layer.dt_bias = values["dt_bias"]
         layer.A_log = values["A_log"]
         runner = layer._hcu_gdn_replay
@@ -125,9 +120,41 @@ def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
             values["raw_qkv"],
             values["b"],
             values["a"],
-            values["output_gate"],
             values["out"],
+            causal_conv1d_update,
         )
+
+    # Cancellation in head 0 distinguishes a widened convolution from
+    # the installed Core provider. Compare its actual K, independently of
+    # the direct-store mode of our verification kernel.
+    probe = {k: v.clone() for k, v in inputs.items()}
+    probe["num_accepted_tokens"].fill_(1)
+    probe["raw_qkv"] = rand(32, 12288)[:, :8192]
+    probe["conv_weight"][2048:2176].zero_()
+    probe["conv_weight"][2048, 0] = 1.4375
+    probe["conv_weight"][2048, 1] = 1.0
+    probe["conv_state"][1, 2048, 0] = 1.0078125
+    probe["conv_state"][1, 2048, 1] = -1.4453125
+    reference = causal_conv1d_update(
+        probe["raw_qkv"].clone(),
+        probe["conv_state"].clone(),
+        probe["conv_weight"],
+        None,
+        "silu",
+        conv_state_indices=slots[:, 0],
+        num_accepted_tokens=probe["num_accepted_tokens"],
+        query_start_loc=probe["cu_seqlens"],
+        max_query_len=4,
+        validate_data=False,
+    )
+    key = reference[0, 2048:2176].float()
+    run(probe)
+    torch.testing.assert_close(
+        layer._hcu_gdn_replay.k[0, 0],
+        key * torch.rsqrt(key.square().sum() + 1e-6),
+        rtol=1e-5,
+        atol=1e-6,
+    )
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())

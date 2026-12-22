@@ -49,7 +49,7 @@ Omit `--use-replayssm` for the control. For cold-cache testing only, start both 
 - Core validates the draft method first. This change does not install a draft model or bypass Core's method checks. DFlash needs a separate compatible provider such as [#718](https://github.com/HYGON-AI/vllm-plugin-das/pull/718).
 - Require V2, three drafts, TP/PP/DP of one, 8–64 sequences, aligned local prefix caching, default replay buffer length, BF16 activations and convolution cache, FP32 SSM, and the HCU AITER decode selection. Disable replay when requesting Triton, disabling custom ops, using DBO, or transferring/offloading KV. An incompatible explicit opt-in raises an error.
 - Only the Qwen4 state owner binds replay. Core keeps its four paged slots. The plugin consumes the flag after model validation to avoid using Core's Mamba2 state layout. The speculative compile key includes the library digest.
-- Pure speculative decode batches with at least eight rows can record four-token updates. Short rows store directly. Commit the accepted state and any crossed prefix checkpoint on the same stream before Core migrates pages. Prefill and mixed batches use Core's fallback.
+- Pure speculative decode batches with at least eight rows can record four-token updates. Short rows store directly. Commit the accepted state and any crossed prefix checkpoint on the same stream before Core migrates pages. Core selects the convolution and gated RMSNorm providers for both replay and ordinary batches. The HIP verifier consumes Core's BF16 convolution result. Prefill, mixed batches and small decode batches pass the original QKV view to Core without a replay-specific copy.
 - The fixed history buffer uses `layers × max_num_seqs × 4 × 32 × 260 × 4` bytes. At 30 layers this is 30.47 MiB for 8 sequences or 243.75 MiB for 64, plus row pointers and a shared Q/K workspace.
 
 ## Regression tests
@@ -59,4 +59,4 @@ python -m pytest -q tests/vllm033/test_qwen4_gdn_replay.py tests/vllm033/test_gd
 VLLM033_HCU_TEST=1 python -m pytest -q tests/vllm033/test_qwen4_gdn_replay_hcu.py
 ```
 
-The device test compares replay with direct stores in the same HIP kernel. This isolates the replay algorithm. It does not establish equivalence with the stock AITER path, HumanEval accuracy, or a throughput gain.
+The device test compares a cancellation-sensitive normalized K vector with the installed Core convolution, then compares replay with direct stores in the same SSM kernel. This isolates the replay algorithm. It does not establish equivalence with the stock AITER path, HumanEval accuracy, or a throughput gain.

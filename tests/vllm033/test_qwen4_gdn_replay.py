@@ -224,29 +224,115 @@ def test_replay_no_empty_commit_and_no_stale_rows(monkeypatch):
     assert calls == [(64, 30, 7, 2176)] * 2
 
 
-def test_only_bound_oot_layer_enters_replay(monkeypatch):
+@pytest.mark.parametrize(
+    "prefills,decodes,spec",
+    [(1, 0, 0), (1, 0, 8), (0, 1, 0), (0, 0, 7)],
+)
+def test_replay_fallback_passes_original_qkv_view(monkeypatch, prefills, decodes, spec):
+    import vllm.forward_context as context
     from hcu_vllm_das import gdn_decode
     from tests.vllm033.test_gdn_decode import _make_fake_core
 
     qwen, modules = _make_fake_core([])
+    qwen.causal_conv1d_update = lambda *args: pytest.fail("unexpected replay")
     _, cls, parent = gdn_decode._prepare_decode_attention_oot(qwen, modules.__getitem__)
     monkeypatch.setattr(gdn_decode, "gdn_core_fused_mtp_allowed", lambda: False)
+    m = NS(
+        num_prefills=prefills,
+        num_decodes=decodes,
+        num_spec_decodes=spec,
+        spec_sequence_masks=True if spec else None,
+    )
+    monkeypatch.setattr(
+        context, "get_forward_context", lambda: NS(attn_metadata={"l": m})
+    )
     calls = []
     monkeypatch.setattr(
-        parent,
-        "_forward_core_fused_norm",
-        lambda self, qkv, *rest: calls.append(qkv.is_contiguous()),
-        raising=False,
+        parent, "_forward_core", lambda self, *args: calls.append(args), raising=False
     )
-    plain, bound = cls(None, None), cls(None, None)
-    hits = []
-    bound._hcu_gdn_replay = NS(decode=lambda *args: hits.append(args[0]) or True)
-    assert not plain.enable_fused_gdn_spec_decode
-    assert bound.enable_fused_gdn_spec_decode
-    qkv = torch.zeros(2, 4)[:, :2]
-    for layer in (plain, bound):
-        layer._forward_core_fused_norm(qkv, None, None, None, None)
-    assert hits == [bound] and calls == [False]
-    bound._hcu_gdn_replay.decode = lambda *args: False
-    bound._forward_core_fused_norm(qkv, None, None, None, None)
-    assert calls == [False, True]
+    layer = cls(None, None)
+    layer.prefix = "l"
+    layer._hcu_gdn_replay = ops._Layer.__new__(ops._Layer)
+    assert not layer.enable_fused_gdn_spec_decode
+    qkv = torch.zeros(32, 12288)[:, :8192]
+    assert not qkv.is_contiguous()
+    layer._forward_core(qkv, None, None, None)
+    assert len(calls) == 1 and calls[0][0] is qkv
+
+
+def test_replay_consumes_native_bf16_convolution(monkeypatch):
+    import vllm.forward_context as context
+    from vllm.model_executor.layers.mamba import mamba_utils
+
+    slots = torch.arange(1, 33, dtype=torch.int32).view(8, 4)
+    cu = torch.arange(0, 33, 4, dtype=torch.int32)
+    accepted = torch.ones(8, dtype=torch.int32)
+    m = NS(
+        num_prefills=0,
+        num_decodes=0,
+        spec_sequence_masks=True,
+        num_spec_decodes=8,
+        num_actual_tokens=32,
+        spec_state_indices_tensor=slots,
+        spec_query_start_loc=cu,
+        num_accepted_tokens=accepted,
+    )
+    monkeypatch.setattr(
+        context, "get_forward_context", lambda: NS(attn_metadata={"l": m})
+    )
+    monkeypatch.setattr(mamba_utils, "is_conv_state_dim_first", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: NS(cuda_stream=0))
+    dtype = torch.bfloat16
+    raw = torch.zeros(32, 12288, dtype=dtype)[:, :8192]
+    conv = torch.zeros(33, 8192, 6, dtype=dtype)
+    weights = torch.zeros(8192, 1, 4, dtype=dtype)
+    conv[1, 2048, :2] = torch.tensor([1.0078125, -1.4453125])
+    weights[2048, 0, :2] = torch.tensor([1.4375, 1.0])
+    layer = NS(
+        prefix="l",
+        kv_cache=(conv, torch.empty(33, 32, 128, 128)),
+        conv1d=NS(weight=weights, bias=None),
+        activation="silu",
+        dt_bias=torch.zeros(32),
+        A_log=torch.zeros(32),
+    )
+    projected = torch.zeros(32, 8192, dtype=dtype)
+    calls = []
+
+    def native(x, cache, w, bias, activation, **kwargs):
+        assert x.data_ptr() == raw.data_ptr() and x.stride() == raw.stride()
+        assert cache is conv and bias is None and activation == "silu"
+        assert torch.equal(kwargs["conv_state_indices"], slots[:, 0])
+        assert torch.equal(kwargs["num_accepted_tokens"], accepted)
+        assert torch.equal(kwargs["query_start_loc"], cu)
+        assert kwargs["max_query_len"] == 4 and not kwargs["validate_data"]
+        # The previous kernel widened the products before cancellation.
+        key = cache[1, 2048, :2]
+        weight = w[2048, :2]
+        native_sum = (key * weight).float().sum()
+        wide_sum = (key.float() * weight.float()).sum()
+        y = torch.nn.functional.silu(wide_sum).bfloat16().float()
+        assert (y / torch.sqrt(y * y + 1e-6)).item() == pytest.approx(0.86309837)
+        assert native_sum.item() == 0
+        projected[0, 2048] = torch.nn.functional.silu(native_sum)
+        calls.append("conv")
+        return projected
+
+    def verify(*args):
+        assert args[0] == projected.data_ptr()
+        assert args[15] == projected.stride(0)
+        assert len(args) == 22
+        calls.append("verify")
+        return 0
+
+    runner = ops._Layer(
+        verify,
+        torch.zeros(8, 5, dtype=torch.int64),
+        torch.empty(8, 4, 32, 260),
+        torch.empty(2, 32, 16, 128),
+    )
+    ab = torch.zeros(32, 32, dtype=dtype)
+    assert runner.decode(
+        layer, raw, ab, ab, torch.empty(32, 32, 128, dtype=dtype), native
+    )
+    assert calls == ["conv", "verify"]

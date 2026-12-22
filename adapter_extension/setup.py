@@ -16,9 +16,7 @@ if os.environ.get("HCU_BUILD_QWEN4_GFX936") == "1":
             super().run()
             dest = Path(self.install_dir) / "hcu_vllm_das" / "_gfx936"
             dest.mkdir(parents=True, exist_ok=True)
-            source = Path(
-                "src/hcu_vllm_das/csrc/gdn_conv_ssm_mtp_decode/gdn_conv_ssm_mtp_nt.hip"
-            )
+            source = Path("src/hcu_vllm_das/csrc/qwen4_gdn_replay.hip")
             subprocess.run(
                 [
                     os.environ.get("HIPCC", "hipcc"),
@@ -31,7 +29,7 @@ if os.environ.get("HCU_BUILD_QWEN4_GFX936") == "1":
                     "-shared",
                     str(source),
                     "-o",
-                    str(dest / "libgdn_conv_ssm_mtp_nt_v1.so"),
+                    str(dest / "libqwen4_gdn_replay.so"),
                 ],
                 check=True,
             )

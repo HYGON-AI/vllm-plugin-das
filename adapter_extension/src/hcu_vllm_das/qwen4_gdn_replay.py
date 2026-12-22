@@ -18,7 +18,7 @@ import torch
 from .environment import gdn_decode_backend
 
 logger = logging.getLogger(__name__)
-_LIBRARY = Path(__file__).parent / "_gfx936/libgdn_conv_ssm_mtp_nt_v1.so"
+_LIBRARY = Path(__file__).parent / "_gfx936/libqwen4_gdn_replay.so"
 MIN_BATCH = 8
 
 
@@ -90,7 +90,7 @@ def validate_buffers(rows, history, state, requests):
 
 
 class _Layer:
-    """Called inside Core's existing opaque packed GDN operation."""
+    """Called inside Core's existing opaque GDN operation."""
 
     def __init__(self, launch, rows, history, workspace):
         self.launch = launch
@@ -98,7 +98,7 @@ class _Layer:
         self.history = history
         self.q, self.k = workspace.unbind()
 
-    def decode(self, layer, qkv, b, a, gate, out):
+    def decode(self, layer, qkv, b, a, out, conv_update):
         from vllm.forward_context import get_forward_context
         from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
@@ -138,30 +138,47 @@ class _Layer:
             == weights.dtype
             == a.dtype
             == b.dtype
-            == gate.dtype
             == out.dtype
             == torch.bfloat16
-            and layer.norm.weight.dtype in (torch.bfloat16, torch.float32)
             and layer.dt_bias.dtype in (torch.bfloat16, torch.float32, torch.float16)
             and layer.A_log.dtype == torch.float32
             and qkv.shape[1] == 8192
             and a.shape[1] == b.shape[1] == 32
-            and gate.shape[1:] == out.shape[1:] == (32, 128)
+            and out.shape[1:] == (32, 128)
             and conv.shape[1] == 8192
             and weights.shape == (8192, 4)
             and qkv.stride(-1) == a.stride(-1) == b.stride(-1) == 1
-            and gate.stride()[1:] == (128, 1)
+            and 0 < length <= min(qkv.size(0), a.size(0), b.size(0), out.size(0))
             and out.is_contiguous()
         ):
             raise ValueError("Unsupported Qwen4 ReplaySSM input layout")
         slots = slots[:n].int().contiguous()
         cu = m.spec_query_start_loc[: n + 1].int().contiguous()
         accepted = m.num_accepted_tokens[:n].int().contiguous()
-        tensors = (
-            qkv,
+        # Use exactly the update provider bound by Core. Its BF16 product
+        # rounding matters before cancellation, SiLU and L2 normalization.
+        # No fallback is allowed after this call updates the convolution cache.
+        projected = conv_update(
+            qkv[:length],
             conv,
             weights,
-            None,
+            layer.conv1d.bias,
+            layer.activation,
+            conv_state_indices=slots[:, 0],
+            num_accepted_tokens=accepted,
+            query_start_loc=cu,
+            max_query_len=slots.size(-1),
+            validate_data=False,
+        )
+        if (
+            projected.shape != (length, 8192)
+            or projected.dtype != torch.bfloat16
+            or projected.device != state.device
+            or projected.stride(-1) != 1
+        ):
+            raise ValueError("Invalid Qwen4 ReplaySSM convolution result")
+        tensors = (
+            projected,
             a,
             b,
             layer.A_log,
@@ -170,37 +187,20 @@ class _Layer:
             cu,
             accepted,
             state,
-            gate,
-            layer.norm.weight,
             self.q,
             self.k,
             out,
         )
         rc = self.launch(
-            *(t.data_ptr() if t is not None else 0 for t in tensors),
+            *(t.data_ptr() for t in tensors),
             n,
             length,
-            16,
-            32,
-            4,
-            conv.size(2),
-            4,
-            0,
-            1,
-            1,
             {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}[
                 layer.dt_bias.dtype
             ],
-            int(layer.norm.weight.dtype == torch.bfloat16),
-            int(layer.norm.activation == "sigmoid"),
-            128**-0.5,
-            float(layer.layer_norm_epsilon),
-            qkv.stride(0),
-            *conv.stride(),
-            *weights.stride(),
+            projected.stride(0),
             a.stride(0),
             b.stride(0),
-            gate.stride(0),
             state.stride(0),
             torch.cuda.current_stream(qkv.device).cuda_stream,
             self.rows.data_ptr(),
@@ -215,12 +215,11 @@ class _Replay:
     def __init__(self, model, capacity, device):
         lib = ctypes.CDLL(str(_LIBRARY))
         self.commit = lib.gdn_replay_commit
-        self.launch = lib.gdn_conv_ssm_mtp_nt_launch_v2
+        self.launch = lib.qwen4_gdn_verify
         self.launch.argtypes = (
-            [ctypes.c_void_p] * 17
-            + [ctypes.c_int] * 13
-            + [ctypes.c_float] * 2
-            + [ctypes.c_int64] * 10
+            [ctypes.c_void_p] * 12
+            + [ctypes.c_int] * 3
+            + [ctypes.c_int64] * 4
             + [ctypes.c_void_p] * 3
         )
         self.launch.restype = ctypes.c_int
@@ -240,17 +239,13 @@ class _Replay:
                 and not layer.gqa_interleaved_layout
                 and layer.head_k_dim == layer.head_v_dim == 128
                 and layer.conv_kernel_size == 4
-                and layer.norm.norm_before_gate
-                and layer.norm.bias is None
-                and layer.norm.group_size is None
-                and layer.norm.activation in ("silu", "swish", "sigmoid")
                 and layer.conv1d.bias is None
                 and layer.activation in ("silu", "swish")
                 for layer in layers
             )
         ):
             raise ValueError(
-                "Qwen4 GDN replay requires gfx936, 16/32 heads and HIP NT v2"
+                "Qwen4 GDN replay requires gfx936, 16/32 heads and the SSM replay library"
             )
         self.commit.argtypes = (
             [ctypes.c_void_p] * 5 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
@@ -348,7 +343,7 @@ def _install_config():
         key = getattr(self, "_hcu_qwen4_replay", None)
         if not key:
             return base
-        return sha256(repr((base, "qwen4-gdn-replay-v1", key)).encode()).hexdigest()
+        return sha256(repr((base, "qwen4-gdn-replay-v2", key)).encode()).hexdigest()
 
     verify._hcu_replay_installed = True
     Config.verify_and_update_config = staticmethod(verify)
