@@ -16,7 +16,7 @@ from ._common import (
 )
 
 TARGET_MODULE = "vllm.models.deepseek_v4.amd.model"
-PATCH_ID = "worker.core_fix.deepseek_v4_amd.load_weights_scale_remap"
+PATCH_ID = "worker.core_fix.deepseek_v4_hcu.load_weights_scale_remap"
 TARGET_SYMBOL = f"{TARGET_MODULE}.DeepseekV4Model.load_weights"
 _CLASS_MARKER = "_vllm_hcu_deepseek_v4_load_weights_applied"
 _WRAPPER_MARKER = "_vllm_hcu_deepseek_v4_load_weights_wrapper"

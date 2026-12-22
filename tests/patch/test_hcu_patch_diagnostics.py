@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """CPU contracts for displayed names versus real import identifiers."""
 
+import builtins
 import importlib
 import json
 import runpy
@@ -47,7 +48,7 @@ def test_import_identity_and_failure_display():
 
 def test_display_path_preserves_unrelated_names():
     assert display_path("vllm.models.example.model") == "vllm.models.example.model"
-    assert "<backend>" in display_path(PATCH_ID)
+    assert display_path(PATCH_ID) == PATCH_ID
     assert "<backend>" in display_path(TARGET_MODULE.replace(".", "/"))
 
 
@@ -62,7 +63,7 @@ def test_worker_helpers_load_without_parent_package():
 def test_registry_traceback_hides_backend(case):
     registry = PatchRegistry()
     coordinator = ExactImportCoordinator(registry=registry)
-    patch_id = PATCH_ID
+    patch_id = TARGET_MODULE + ".test"
     second = TARGET_MODULE + ".second"
     if case == "conflict":
         registry.declare(patch_id, TARGET_MODULE)
@@ -97,19 +98,20 @@ def test_nested_exception_display(loader):
 
 def test_report_preserves_distinct_records_and_internal_keys():
     registry = PatchRegistry()
-    registry.declare(PATCH_ID, TARGET_MODULE)
-    registry.mark_skipped(PATCH_ID, f"unavailable {TARGET_MODULE}")
-    registry.declare(display_path(PATCH_ID), "other.module")
+    patch_id = TARGET_MODULE + ".test"
+    registry.declare(patch_id, TARGET_MODULE)
+    registry.mark_skipped(patch_id, f"unavailable {TARGET_MODULE}")
+    registry.declare(display_path(patch_id), "other.module")
     report = registry.report()
     assert len(report["patches"]) == 2
-    assert PATCH_ID not in json.dumps(report)
+    assert patch_id not in json.dumps(report)
     assert TARGET_MODULE not in json.dumps(report)
-    assert registry.get(PATCH_ID).targets == (TARGET_MODULE,)
+    assert registry.get(patch_id).targets == (TARGET_MODULE,)
 
 
 def test_missing_ple_source_first_and_latched_import(tmp_path):
     root = Path(__file__).resolve().parents[2]
-    (mirror,) = (root / "vllm_hcu/models/qwen4_exp").glob("*/ple_layer.py")
+    mirror = root / "vllm_hcu/models/qwen4_exp/ple_layer.py"
     upstream = ModuleType("vllm")
     upstream.__file__ = str(tmp_path / "__init__.py")
     torch = ModuleType("torch")
@@ -128,6 +130,17 @@ def test_missing_ple_source_first_and_latched_import(tmp_path):
                 load()
             assert str(tmp_path) not in str(direct.value)
             assert direct.value.__suppress_context__
+            output = "".join(traceback.format_exception(direct.value))
+            assert display_path(output) == output
+            source = tmp_path / "models" / "qwen4_exp" / TARGET_MODULE.split(".")[-2]
+            source.mkdir(parents=True)
+            upstream_file = source / "ple_layer.py"
+            upstream_file.write_bytes(b"changed")
+            with pytest.raises(RuntimeError, match="source changed") as mismatch:
+                load()
+            output = "".join(traceback.format_exception(mismatch.value))
+            assert display_path(output) == output
+            upstream_file.unlink()
             for _ in range(2):
                 with pytest.raises(RuntimeError) as caught:
                     importlib.import_module(canonical)
@@ -137,7 +150,48 @@ def test_missing_ple_source_first_and_latched_import(tmp_path):
                 )
                 assert "FileNotFoundError" in output
                 assert "qwen4_exp/<backend>/ple_layer.py" in output
-                assert str(mirror) not in output
+                assert display_path(output) == output
                 assert str(tmp_path) not in output
     finally:
         coordinator.uninstall()
+
+
+def test_report_matches_registered_patch_ids():
+    registry = PatchRegistry()
+    coordinator = ExactImportCoordinator(registry=registry)
+    registry.declare("plugin.general.model_registry", "example")
+    try:
+        coordinator.register_callback(PATCH_ID, TARGET_MODULE, lambda module: None)
+        registered = {item.patch_id for item in coordinator.registrations()}
+        assert registered == {PATCH_ID}
+        assert set(registry.report()["patches"]) - registered == {"plugin.general.model_registry"}
+    finally:
+        coordinator.uninstall()
+
+
+@pytest.mark.parametrize("loader", [import_target, lambda name: load_exact_module(name, None)])
+def test_error_kind_and_errno(loader):
+    for failure in (ValueError(TARGET_MODULE), PermissionError(13, "denied", TARGET_MODULE)):
+        with (
+            patch("importlib.import_module", side_effect=failure),
+            pytest.raises((ValueError, PermissionError, PatchCompatibilityError)) as caught,
+        ):
+            loader(TARGET_MODULE)
+        error = caught.value
+        if isinstance(error, PatchCompatibilityError):
+            error = error.__cause__
+        assert type(error) is type(failure)
+        assert TARGET_MODULE not in str(error)
+        if isinstance(error, OSError):
+            assert error.errno == 13
+            assert str(error).count("[Errno 13]") == 1
+
+
+@pytest.mark.skipif(not hasattr(builtins, "ExceptionGroup"), reason="requires Python 3.11")
+def test_group_children_are_sanitized():
+    group = builtins.ExceptionGroup
+    failure = group("outer", [group("inner", [ValueError(TARGET_MODULE)])])
+    with patch("importlib.import_module", side_effect=failure), pytest.raises(group) as caught:
+        import_target(TARGET_MODULE)
+    assert isinstance(caught.value.exceptions[0].exceptions[0], ValueError)
+    assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
