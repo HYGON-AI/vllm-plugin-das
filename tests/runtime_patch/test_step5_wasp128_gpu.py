@@ -6,7 +6,14 @@ from pathlib import Path
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="gfx938 GPU required")
+
+@pytest.fixture(scope="module", autouse=True)
+def _require_gfx938():
+    if not torch.cuda.is_available():
+        pytest.skip("gfx938 GPU required")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if str(getattr(props, "gcnArchName", "")).partition(":")[0] != "gfx938":
+        pytest.skip("gfx938 GPU required")
 
 
 def _provider():
@@ -20,8 +27,6 @@ def _provider():
 @pytest.mark.parametrize("experts", [22, 23])
 @pytest.mark.parametrize("k,n", [(4096, 3072), (1536, 4096)])
 def test_nightly_wasp128_ep16_matches_fp32_and_graph(experts, k, n):
-    if "gfx938" not in torch.cuda.get_device_properties(0).gcnArchName:
-        pytest.skip("gfx938 required")
     mod = _provider()
     from deepgemm.group_gemm_weight_pack import pack_fp8_weight_pair32
 
