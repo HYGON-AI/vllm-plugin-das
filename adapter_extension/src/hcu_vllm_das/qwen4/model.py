@@ -18,6 +18,9 @@ if current_platform.is_rocm():
     from .fp8_ple import install as _install_fp8_ple
 
     _install_fp8_ple(ple_layer.Qwen4ExpPLELayer)
+    from .. import qwen4_ple_prefetch as _qwen4_ple_prefetch
+
+    _qwen4_ple_prefetch.install()
 else:
     from vllm.models.qwen4_exp.nvidia import ngram_embedding as nvidia_ngram
 

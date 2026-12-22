@@ -33,6 +33,11 @@ def activate(context) -> None:
     qwen4_new_kernels.install_hc_combine_norm_boltops()
     qwen4_new_kernels.install_hc_combine_mix_tp1()
 
+    if os.environ.get("VLLM_HCU_QWEN4_MTP_LOCAL_ARGMAX", "1") != "0":
+        from .qwen4_mtp_local_argmax import install as _install_mtp_local_argmax
+
+        _install_mtp_local_argmax()
+
 
 def extension_spec() -> ExtensionSpec:
     return ExtensionSpec(
