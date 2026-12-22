@@ -119,18 +119,14 @@ class MiniMax31W8A8LinearMethod(SlimQuantW4A8Int8LinearMethod):
         if backend == "hipblaslt_v1":
             from .minimax31_w8a8 import MiniMax31HipBlasLtInt8Kernel
 
-            ordered = False
+            use_plan = False
             if layer.weight.device.type == "cuda" and n == 6144:
-                from ..parallel.minimax31_verify_int8 import uses_ordered_verify_mm
+                from ..parallel.minimax31_verify_int8 import supports_native_verify_mm
 
-                ordered = uses_ordered_verify_mm(1, n, k, layer.weight.device)
-                if ordered:
-                    from ..parallel.minimax31_blas import activate
-
-                    activate()
+                use_plan = supports_native_verify_mm(1, n, k, layer.weight.device)
             layer.scheme.kernel = MiniMax31HipBlasLtInt8Kernel(
                 layer.scheme.kernel.config, layer.scheme.kernel.layer_param_names,
-                fallback=self.quantization_config.w8a8_fallback, ordered=ordered)
+                fallback=self.quantization_config.w8a8_fallback, use_plan=use_plan)
         elif backend == "triton":
             # Explicit retained comparison backend, using the same processed
             # weight storage and input quantization ABI.

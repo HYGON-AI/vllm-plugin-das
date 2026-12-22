@@ -14,8 +14,8 @@ def supports_w8a8_fusion(device):
     return getattr(torch.cuda.get_device_properties(device), "gcnArchName", "").split(":")[0] == "gfx938"
 
 
-def uses_ordered_verify_mm(m, n, k, device):
-    """Automatic gfx938 Verify8 output projections with a BF16 rounding boundary."""
+def supports_native_verify_mm(m, n, k, device):
+    """Shapes supported by the native gfx938 transposed hipBLASLt path."""
     return (
         m > 0 and n == 6144 and k in (3072, 6144, 8192, 12288)
         and device.type == "cuda" and supports_w8a8_fusion(device)
@@ -41,7 +41,7 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
             return False
         k, n = w.shape
         m = torch.Size(shape).numel() // k
-        if m != 128 and not uses_ordered_verify_mm(m, n, k, device):
+        if m != 128 and not supports_native_verify_mm(m, n, k, device):
             return False
         if (w.dtype != torch.int8 or w.stride() != (1, k)
                 or ws.dtype != torch.float32 or ws.shape != (n, 1)
@@ -96,12 +96,12 @@ class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
 
         # Attention O receives quantized FlashMLA output directly. Dense Down
         # reaches this same boundary after quantization in apply_weights.
-        if uses_ordered_verify_mm(m, n, k, q.device):
-            from .minimax31_blas import fused_mm
+        if m != 128 and supports_native_verify_mm(m, n, k, q.device):
+            from .minimax31_blas import native_mm
 
             if not self.supports_shape(layer, q.shape, dtype, q.device):
-                raise ValueError("Unsupported fused MiniMax W8A8 input")
-            return fused_mm(q, w, scales, ws)
+                raise ValueError("Unsupported native MiniMax W8A8 input")
+            return native_mm(q, w, scales, ws)
         if m != 128:
             raise ValueError("Unqualified VERIFY shape")
 
@@ -130,12 +130,12 @@ def bind_verify_plans(model, solutions, device, *, shared_stream=None):
     """
     if not solutions:
         return 0
-    from .minimax31_blas import ORDERED_KERNELS
+    from .minimax31_blas import VERIFY_SOLUTIONS
 
     for width, solution in solutions.items():
         if (type(width) is not int or width not in (6144, 8192)
                 or type(solution) is not int or not 0 <= solution < 2**31
-                or solution not in ORDERED_KERNELS):
+                or solution not in VERIFY_SOLUTIONS):
             raise ValueError("Invalid VERIFY projection width or solution")
     from lightop.minimax31_decode_lt import warmup
 

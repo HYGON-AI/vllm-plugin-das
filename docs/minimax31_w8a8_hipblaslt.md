@@ -1,4 +1,4 @@
-# MiniMax W8A8 hipBLASLt candidate
+# MiniMax W8A8 hipBLASLt
 
 This model-specific candidate replaces only the scaled INT8 matrix multiplication inside MiniMax W8A8 Linear schemes. The high-precision router and the routed W4A8 DeepGEMM backend retain their existing paths. It is not a global framework operator replacement.
 
@@ -10,7 +10,15 @@ The task configuration builder accepts --w8a8-backend hipblaslt_v1 --w8a8-fallba
 
 Permanent weight processing remains in process_weights_after_loading on fresh load. The stock W8A8 processor transposes the original contiguous NK INT8 weight into KN stride(1,K). IPC restore skips that processing, validates the same parameters and recreates only the kernel Python object. At apply time, w.t() is a contiguous NK view with the same data_ptr; there is no persistent weight allocation, repack or scale permutation.
 
-## Actual native interface
+## gfx938 target projections
+
+The default uses the installed hipBLASLt library. For the four eligible
+N6144 projections the checkpoint loader selects a native transposed Lt
+plan to avoid unsupported channelwise layouts. The VERIFY replay has a
+dedicated M128 path. See [dispatch and deployment](../benchmarks/minimax31/README.md#native-w8a8-projections-on-gfx938)
+and the [single-run AIME26 record](../benchmarks/minimax31/QUALIFICATION.md#aime26-accuracy-with-native-blas).
+
+## General native interface for other shapes
 
 The candidate calls LightOP hipblaslt_w8a8_channelwise_gemm, which directly calls torch.ops.lmslim.hipblaslt_gemm_channelwise and the LightOP native hipBLASLt entry. It deliberately avoids the *_kme Python wrapper whose gfx938 branch performs FP32 torch.matmul.
 

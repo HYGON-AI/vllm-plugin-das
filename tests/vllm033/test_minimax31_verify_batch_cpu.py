@@ -213,17 +213,17 @@ def test_verify_plan_binding(monkeypatch):
     (128, 6144, 6144, True, True),
     (128, 6144, 12288, False, False),
 ])
-def test_ordered_verify_shapes(monkeypatch, m, n, k, supported, expected):
+def test_native_verify_shapes(monkeypatch, m, n, k, supported, expected):
     from hcu_vllm_das.parallel import minimax31_verify_int8 as verify
 
     monkeypatch.setattr(verify, "supports_w8a8_fusion", lambda device: supported)
-    assert verify.uses_ordered_verify_mm(m, n, k, torch.device("cuda")) is expected
-    assert not verify.uses_ordered_verify_mm(m, n, k, torch.device("cpu"))
+    assert verify.supports_native_verify_mm(m, n, k, torch.device("cuda")) is expected
+    assert not verify.supports_native_verify_mm(m, n, k, torch.device("cpu"))
 
 
-@pytest.mark.parametrize("k,ordered", [(6144, False), (6144, True), (8192, False), (8192, True)])
+@pytest.mark.parametrize("k", [6144, 8192])
 @pytest.mark.parametrize("row_major", [True, False])
-def test_bound_plan_dispatch(monkeypatch, k, ordered, row_major):
+def test_bound_plan_dispatch(monkeypatch, k, row_major):
     import sys
     from contextlib import nullcontext
     from unittest.mock import Mock
@@ -243,27 +243,23 @@ def test_bound_plan_dispatch(monkeypatch, k, ordered, row_major):
     monkeypatch.setattr(kernel, "supports_shape", lambda *a: True)
     monkeypatch.setattr(kernel, "_get_layer_params", lambda layer: (weight, ws, None, None, None))
     q, scales = torch.empty(128, k, dtype=torch.int8), torch.empty(128, 1)
-    from hcu_vllm_das.parallel import minimax31_blas, minimax31_w8a8_fused as fused
+    from hcu_vllm_das.parallel import minimax31_w8a8_fused as fused
 
     direct = Mock()
-    scaled = Mock()
-    monkeypatch.setattr(verify, "uses_ordered_verify_mm", lambda *args: ordered)
-    monkeypatch.setattr(minimax31_blas, "fused_mm", scaled)
     native = Mock(return_value=(True, torch.empty(6144, 128, dtype=torch.bfloat16)))
     monkeypatch.setitem(sys.modules, "hcu_vllm_das.parallel.minimax31_w8a8_direct",
                         SimpleNamespace(scaled_mm_row_major=direct))
     monkeypatch.setitem(sys.modules, "lightop._lmslim_native.quantize.quant_ops",
                         SimpleNamespace(hipblaslt_w8a8_channelwise_gemm=native))
     kernel.apply_prequantized(layer, q, scales, torch.bfloat16, row_major=row_major)
-    expect_direct = row_major and k == 6144 and not ordered
+    expect_direct = row_major and k == 6144
     assert direct.called == expect_direct
-    assert scaled.called == ordered
-    assert native.called == (not expect_direct and not ordered)
+    assert native.called == (not expect_direct)
     lt.project.assert_not_called()
     assert verify.bind_verify_plans(model, {k: 27278}, device) == 1
     out = kernel.apply_prequantized(layer, q, scales, torch.bfloat16, row_major=row_major)
     assert out is lt.project.return_value
-    assert direct.call_count + native.call_count + scaled.call_count == 1
+    assert direct.call_count + native.call_count == 1
     lt.project.assert_called_once()
     assert lt.project.call_args.args[-1] == 27278
     if k == 6144:
@@ -271,18 +267,24 @@ def test_bound_plan_dispatch(monkeypatch, k, ordered, row_major):
         assert fused.shared_w8a8_kernels(mlp, q) is None
 
 
-def test_mismatched_library_is_not_patched(tmp_path, monkeypatch):
-    from hcu_vllm_das.parallel import minimax31_blas as blas
+def test_m128_shared_down_uses_smooth(monkeypatch):
+    import sys
+    from unittest.mock import Mock
 
-    co = tmp_path / blas.OBJECT
-    co.write_bytes(b"unsupported")
-    with pytest.raises(RuntimeError, match="Unsupported gfx938"):
-        blas.build(co)
-    assert co.read_bytes() == b"unsupported"
-    monkeypatch.setattr(blas, "_check_runtime", lambda: None)
-    monkeypatch.setenv(blas.ENV, str(tmp_path))
-    with pytest.raises(RuntimeError, match="Conflicting"):
-        blas.activate.__wrapped__()
+    from hcu_vllm_das.parallel import minimax31_w8a8_fused as fused
+
+    gate = torch.empty(6144, 128, dtype=torch.bfloat16).t()
+    down = SimpleNamespace(weight=torch.empty(3072, 6144, device="meta"), weight_scale=object())
+    mlp = SimpleNamespace(down_proj=down, swiglu_alpha=1.702, swiglu_beta=1.0, swiglu_limit=7.0)
+    q, scales = torch.empty(128, 3072, dtype=torch.int8), torch.empty(128, 1)
+    monkeypatch.setattr(fused, "_swiglu_oai_int8_tiled", lambda *args: (q, scales))
+    output = torch.empty(128, 6144, dtype=gate.dtype)
+    smooth = Mock(return_value=(True, output))
+    monkeypatch.setitem(sys.modules, "lightop.gemmopt", SimpleNamespace(gemm_w8a8_smooth=smooth))
+    kernel = Mock()
+    assert fused.project_shared_down(mlp, gate, kernel) is output
+    smooth.assert_called_once_with(q, down.weight, scales, down.weight_scale, None, gate.dtype)
+    kernel.apply_prequantized.assert_not_called()
 
 
 def test_ignore_qkv_and_nonzero_workspace_solutions(monkeypatch):
@@ -301,7 +303,7 @@ def test_ignore_qkv_and_nonzero_workspace_solutions(monkeypatch):
     assert blas._solution.__wrapped__(torch.device("cpu"), 79, 8192) == 27278
     lib.destroy_plan.assert_called_once_with(55)
     lib.plan_count = lambda plan: 2
-    with pytest.raises(RuntimeError, match="No ordered"):
+    with pytest.raises(RuntimeError, match="No eligible"):
         blas._solution.__wrapped__(torch.device("cpu"), 79, 8192)
     assert lib.destroy_plan.call_count == 2
 
@@ -312,3 +314,23 @@ def test_attention_rejects_qkv_solution(monkeypatch):
     monkeypatch.setenv("M31_CROSS_VERIFY_LT", '{"8192":27123}')
     with pytest.raises(ValueError, match="Invalid VERIFY"):
         bind_projector()
+
+
+def test_verify_default_uses_blas_and_allows_explicit_triton():
+    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+    from hcu_vllm_das.parallel.minimax31_int8_runtime import select_qualified_int8
+    from hcu_vllm_das.parallel.minimax31_verify_int8 import VerifyTransposeInt8Kernel
+    from hcu_vllm_das.quantization.minimax31_w8a8 import MiniMax31HipBlasLtInt8Kernel
+
+    src = object.__new__(MiniMax31HipBlasLtInt8Kernel)
+    src.config = SimpleNamespace(is_channelwise=True, is_static_input_scheme=False, input_symmetric=True)
+    src.layer_param_names = ("weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj")
+    layer = SimpleNamespace(weight=torch.empty(6144, 8192, dtype=torch.int8, device="meta").t(),
+                            scheme=SimpleNamespace(kernel=src))
+    model = SimpleNamespace(named_modules=lambda: [("o_proj", layer)])
+    assert select_qualified_int8(model) == 1
+    assert type(layer.scheme.kernel) is VerifyTransposeInt8Kernel
+    assert not layer.scheme.kernel._row_major
+    layer.scheme.kernel = src
+    assert select_qualified_int8(model, verify_transpose=False) == 1
+    assert type(layer.scheme.kernel) is TritonInt8ScaledMMLinearKernel

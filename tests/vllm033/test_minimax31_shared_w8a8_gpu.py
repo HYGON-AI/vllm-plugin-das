@@ -19,9 +19,6 @@ def device():
     dev = torch.device("cuda", torch.cuda.current_device())
     if not fused.supports_w8a8_fusion(dev):
         pytest.skip("shared VERIFY requires gfx938")
-    from hcu_vllm_das.parallel.minimax31_blas import verify_library
-
-    verify_library(dev)
     stream = torch.cuda.Stream(device=dev)
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -29,12 +26,16 @@ def device():
     stream.synchronize()
 
 
+def native_reference(q, weight, scales, ws):
+    # Stock channelwise hipBLASLt multiplies both FP32 scales first.
+    # FP64 gives the exact integer sum even for ragged rows outside _int_mm.
+    acc = (q.double() @ weight.double()).float()
+    return (acc * (scales * ws.t())).bfloat16()
+
+
 @pytest.mark.parametrize("rows", [1, 2, 4, 7, 64, 72, 80, 96, 128, 144, 257])
 @torch.inference_mode()
 def test_shared_verify_matches_reference_on_graph_replay(device, rows):
-    from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
-        triton_scaled_mm,
-    )
     from vllm.models.minimax_m3.amd.ops.swiglu_oai import swiglu_oai_split
 
     rng = torch.Generator(device=device).manual_seed(8002)
@@ -73,13 +74,7 @@ def test_shared_verify_matches_reference_on_graph_replay(device, rows):
         from vllm import _custom_ops as ops
 
         q, scales, _ = ops.scaled_int8_quant(inputs, None, None, symmetric=True)
-        return triton_scaled_mm(
-            q,
-            layer.weight,
-            scale_a=scales,
-            scale_b=layer.weight_scale,
-            out_dtype=x.dtype,
-        ).contiguous()
+        return native_reference(q, layer.weight, scales, layer.weight_scale)
 
     def check(y, count):
         gate = reference(mlp.gate_up_proj, x[:count])
@@ -105,10 +100,7 @@ def test_shared_verify_matches_reference_on_graph_replay(device, rows):
 @pytest.mark.parametrize("rows", [1, 2, 3, 4, 7, 64, 72, 80, 96, 128, 132, 144, 257])
 @pytest.mark.parametrize("width", [8192, 12288], ids=["attention_o", "dense_down"])
 @torch.inference_mode()
-def test_verify_ordered_output_on_graph_replay(device, width, rows, monkeypatch):
-    from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
-        triton_scaled_mm,
-    )
+def test_verify_native_output_on_graph_replay(device, width, rows, monkeypatch):
 
     rng = torch.Generator(device=device).manual_seed(682)
     kernel = object.__new__(fused.VerifyTransposeInt8Kernel)
@@ -135,19 +127,16 @@ def test_verify_ordered_output_on_graph_replay(device, width, rows, monkeypatch)
         if width == 8192:
             # The attention producer already emitted INT8 values and token scales.
             if rows == 128:
-                return kernel.apply_prequantized(layer, q, scales, x.dtype)
+                return kernel.apply_prequantized(layer, q, scales, x.dtype).contiguous()
             return projector(layer, q, scales)
         return kernel.apply_weights(layer, x)
 
     def check(out):
-        expected = triton_scaled_mm(
-            q, layer.weight, scale_a=scales, scale_b=ws, out_dtype=x.dtype
-        )
+        expected = native_reference(q, layer.weight, scales, ws)
         assert out.shape == (rows, 6144) and out.dtype == x.dtype and out.is_contiguous()
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
     actual = run()
-    assert actual[0, 0].item() == 0.97265625
     check(actual)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
@@ -167,9 +156,6 @@ def test_verify_ordered_output_on_graph_replay(device, width, rows, monkeypatch)
 def test_default_w8a8_ipc_projection(device, width, rows, monkeypatch):
     """Exercise the target checkpoint loader without offline kernel replacement."""
     from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
-    from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
-        triton_scaled_mm,
-    )
     from vllm.model_executor.utils import weights_already_processed
 
     from hcu_vllm_das.parallel import minimax31_blas as blas
@@ -189,19 +175,19 @@ def test_default_w8a8_ipc_projection(device, width, rows, monkeypatch):
     with weights_already_processed():
         MiniMax31W8A8LinearMethod.process_weights_after_loading(method, layer)
     kernel = layer.scheme.kernel
-    assert type(kernel) is MiniMax31HipBlasLtInt8Kernel and kernel.ordered
+    assert type(kernel) is MiniMax31HipBlasLtInt8Kernel and kernel.use_plan
     assert w.data_ptr() == layer.weight.data_ptr()
     x = torch.randn((rows, width), device=device, generator=rng, dtype=torch.bfloat16)
     q, qs = fused.VerifyTransposeInt8Kernel._quantize(x)
-    expected = triton_scaled_mm(q, layer.weight, scale_a=qs, scale_b=ws, out_dtype=x.dtype)
+    expected = native_reference(q, layer.weight, qs, ws)
     calls = []
-    native = blas.fused_mm
+    native = blas.native_mm
 
     def record(*args):
         calls.append(args[0].shape)
         return native(*args)
 
-    monkeypatch.setattr(blas, "fused_mm", record)
+    monkeypatch.setattr(blas, "native_mm", record)
     actual = kernel.apply_weights(layer, x)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert calls == [(rows, width)]
@@ -229,7 +215,7 @@ def test_default_w8a8_ipc_projection(device, width, rows, monkeypatch):
 @pytest.mark.parametrize("rows,n", [(112, 9216), (112, 24576), (128, 24576)])
 @torch.inference_mode()
 def test_native_draft_and_dense_gate_up_preserve_stock_rounding(device, rows, n):
-    """The Lt directory is process-wide. Check the unmodified projection shapes too."""
+    """Check the unmodified projection shapes too."""
     from lightop._lmslim_native.quantize.quant_ops import hipblaslt_w8a8_channelwise_gemm
 
     k = 6144

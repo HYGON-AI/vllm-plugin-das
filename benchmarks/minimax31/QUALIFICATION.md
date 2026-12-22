@@ -2,6 +2,73 @@
 
 Use the [build and replay instructions](README.md) with the pinned daily image and paired workload fixtures. A passing row requires input or output throughput at least 95% of the paired baseline and each latency at most 105%. Each full run is reported separately.
 
+## AIME26 accuracy with native BLAS
+
+On December 22, 2026, MiniMax M3.1 Flash answered **28 of 30 questions
+correctly (93.33% ACC)**, meeting the 93% single-run threshold. Each
+question received one new completion. All 30 contained reasoning and a
+final answer, with 306,470 generated tokens and no truncations. The two
+misses were question 7 (316 vs 396) and question 15 (123 vs 83).
+
+| Setting | Value |
+|---|---|
+| Hardware and runtime | Eight gfx938 devices, DP8/EP8, TP1, vLLM 0.33.0 daily `20261215-2203`, FlashMLA `53b20fa` |
+| Workload | Fixed BS128 graph, one wave of 30 requests, D-Spark 7 / Verify8 |
+| Sampling | Thinking enabled, target-model sampling, temperature 1.0, top_p 0.95, seeds 42–71, max_tokens 128000 |
+| Scoring | MiniMax M3 final-answer parser, EvalScope 1.9.1 AIME26 extraction, normalization and rule-based grading |
+| Dataset | [EvalScope AIME26](https://www.modelscope.cn/datasets/evalscope/aime26), JSONL SHA-256 `52822957957a3f577d1e9706c36a66a8108a3f99b6aff424cfb72dff0094a9ee` |
+| Prompt fixture | SHA-256 `0d83bdb8cc09699d8bb503a27af68e8cc887c8fe6405b09a7acab24c9b3034a5` |
+
+The run used the p7 loader and the two W8A8 execution modules
+`minimax31_verify_int8.py` and `minimax31_w8a8_fused.py` from `9b4bc33`.
+Each rank captured 120 native hipBLASLt projections (60 attention O,
+3 dense Down and 57 shared Gate/Up) and 57 LightOp Smooth shared Down
+projections. The VERIFY plan map was empty. This result measures that
+configuration. The updated wheel has not had a fresh end-to-end run.
+
+A separate 16-sample-per-question comparison capped output at 32,768
+tokens and recorded 436/480 (90.83%) for native BLAS and 435/480
+(90.63%) for Triton, with 32 truncations each. Those samples are excluded
+from the single-run score.
+
+<details>
+<summary>Per-question results in dataset order</summary>
+
+| Question | Seed | Generated tokens | Finish | Score |
+|---:|---:|---:|---|---:|
+| 1 | 42 | 1,603 | stop | 1 |
+| 2 | 43 | 2,111 | stop | 1 |
+| 3 | 44 | 1,593 | stop | 1 |
+| 4 | 45 | 2,272 | stop | 1 |
+| 5 | 46 | 1,783 | stop | 1 |
+| 6 | 47 | 1,929 | stop | 1 |
+| 7 | 48 | 1,613 | stop | 0 |
+| 8 | 49 | 1,687 | stop | 1 |
+| 9 | 50 | 6,744 | stop | 1 |
+| 10 | 51 | 13,735 | stop | 1 |
+| 11 | 52 | 20,474 | stop | 1 |
+| 12 | 53 | 7,744 | stop | 1 |
+| 13 | 54 | 4,761 | stop | 1 |
+| 14 | 55 | 20,931 | stop | 1 |
+| 15 | 56 | 79,058 | stop | 0 |
+| 16 | 57 | 629 | stop | 1 |
+| 17 | 58 | 8,349 | stop | 1 |
+| 18 | 59 | 10,206 | stop | 1 |
+| 19 | 60 | 1,948 | stop | 1 |
+| 20 | 61 | 1,519 | stop | 1 |
+| 21 | 62 | 3,999 | stop | 1 |
+| 22 | 63 | 10,452 | stop | 1 |
+| 23 | 64 | 5,838 | stop | 1 |
+| 24 | 65 | 8,417 | stop | 1 |
+| 25 | 66 | 3,577 | stop | 1 |
+| 26 | 67 | 24,755 | stop | 1 |
+| 27 | 68 | 5,040 | stop | 1 |
+| 28 | 69 | 18,933 | stop | 1 |
+| 29 | 70 | 10,782 | stop | 1 |
+| 30 | 71 | 23,988 | stop | 1 |
+
+</details>
+
 ## Offline Fake PD decode
 
 The November 23 09:49 reference uses eight independent ranks, DP8, EP8 and a frozen second pass. TPS counts output tokens in the fully occupied portion of the batch. TPOT is in milliseconds. Each request uses a 147,456-token history and 1,024 output tokens.
@@ -69,7 +136,7 @@ The judge executed generated Python in an isolated CPU environment. Task numbers
 | lt2 BS128 | 154/164 | 93.90% | 39, 81, 93, 110, 163 | 47 | 32, 75, 106, 116, 145 | Miss |
 | lt3 BS128 | 154/164 | 93.90% | 39, 81, 93, 110, 163 | 47 | 32, 75, 106, 116, 145 | Miss |
 
-### Ordered shared INT8 replay on December 20
+### Historical ordered shared INT8 replay on December 20
 
 The paired replay used Plugin `5c84177`, merged FlashMLA `53b20fa` and the
 `20261215-2203` image. Both batches used the same preloaded target and draft,
@@ -112,7 +179,7 @@ with row-major dispatch enabled / disabled.
 The model replay above used no explicit binding. This check covers dispatch
 and output correctness for the two projections independently of HumanEval.
 
-### Ordered BLAS scaling for attention O and dense Down
+### Historical ordered BLAS scaling for attention O and dense Down
 
 An eight-rank BS128 replay on `5c84177` with a temporary patch used INT32
 BLAS accumulation and ordered FP32 scaling for 60 attention O and three
@@ -123,18 +190,14 @@ HumanEval improved from 155/164 to 158/164 (96.34%), above the 156/164
 threshold. Tasks 32, 47, 84 and 135 recovered. Task 160 newly failed, and
 75, 116, 134, 145 and 163 still failed. Tasks 116, 145 and 160 reached the
 generation limit. This score belongs to the patched replay on `5c84177`.
-The integrated implementation is checked separately against Triton at
-the BF16 output boundary, including graph replay with changed inputs.
 
-### Fused gfx938 BLAS for all positive projection row counts
+### Historical patched gfx938 BLAS experiment
 
-The final candidate changes four kernel epilogues in a private copy of
-the DTK 26.10 code object. A broader experimental image also changed
-rounding in native dense Gate/Up and draft calls. It scored 155/164
-and measured 4,842.00 tok/s with 26.414 ms TPOT. That image is excluded
-from the release.
+Commit `7993afa` used a private code object with four modified epilogues.
+The following HumanEval, throughput and operator results apply only to
+that experiment. The current default uses the installed BLAS unchanged.
 
-On the same eight gfx938 devices and IPC generation, the final BS128
+On the same eight gfx938 devices and IPC generation, the patched BS128
 candidate passed **157/164 (95.73%)**. Relative to 155/164 on `5c84177`,
 tasks 47, 84 and 135 recovered and 110 newly failed. Relative to the
 158/164 two-step replay, 160 recovered and 32 and 110 newly failed.
@@ -148,14 +211,14 @@ Tasks 134 and 163 returned code that failed the reference tests.
 
 Both full-model runs used the existing `5c84177` preload owners and their
 hash-bound weight loader. Consumers used the seven MiniMax execution files
-from the corresponding candidate over that installation. The final seven
+from the corresponding candidate over that installation. The experimental seven
 files match the tested plugin wheel. The score does not qualify a cold
 start of the complete wheel. Neither run overrides the VERIFY solution
 map. Graph capture recorded all 60 O, three dense Down, 57 shared Gate/Up
 and 57 shared Down projections per rank. The FlashMLA extension digest
 matched the preceding paired replay.
 
-The final wheel passed 135 deployment and benchmark checks, 15 cache and
+The experimental wheel passed 135 deployment and benchmark checks, 15 cache and
 quantization checks and 44 device checks, including default backend
 selection, IPC layout, changed-input graph replay and unchanged native
 rounding. At N=6144, all four K values matched vLLM Triton exactly on

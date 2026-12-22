@@ -71,7 +71,7 @@ def _replay_decode_config():
         "hipc_verify_tuned": os.environ.get("HCU_MINIMAX31_COMBINE_GEMM_TUNED", "1") == "1",
         "lightop_moe_tuned": on("HCU_MINIMAX31_LIGHTOP_MOE_TUNED"),
     }
-    return options, w8a8
+    return options
 
 
 def verify8_replay_options():
@@ -93,11 +93,6 @@ def load_models(root,*,verify_transpose=True,load_draft=True):
     import torch
     rank=int(os.environ['LOCAL_RANK'])
     local_device=device_index();torch.cuda.set_device(local_device)
-    if verify_transpose:
-        from hcu_vllm_das.parallel.minimax31_blas import activate
-        from hcu_vllm_das.parallel.minimax31_verify_int8 import supports_w8a8_fusion
-        if supports_w8a8_fusion(torch.device("cuda", local_device)):
-            activate()
     from vllm.entrypoints.common.startup import cli_env_setup
     cli_env_setup()
     from vllm.plugins import load_general_plugins
@@ -110,7 +105,7 @@ def load_models(root,*,verify_transpose=True,load_draft=True):
     socket_dir=os.environ.get('M31_DECODE_SOCKET_DIR','/tmp/m31d20')
     extra={'socket_dir':socket_dir,'mode':'zero_copy','fallback':False,
            'decode_ready_manifest':str(root/('dual_ready_v2.json' if load_draft else 'target_ready_v1.json'))}
-    options, verify_row_major = _replay_decode_config()
+    options = _replay_decode_config()
     argv=['--model',str(root/'config_target_v1'),'--trust-remote-code',
           '--quantization','slimquant_w4a8','--tensor-parallel-size','1',
           '--pipeline-parallel-size','1','--data-parallel-size','8',
@@ -149,7 +144,7 @@ def load_models(root,*,verify_transpose=True,load_draft=True):
     if load_draft:
         with set_current_vllm_config(cfg):draft=load_dspark_model(target,cfg)
     from hcu_vllm_das.parallel.minimax31_int8_runtime import select_qualified_int8
-    select_qualified_int8(target, verify_transpose=verify_transpose, verify_row_major=verify_row_major)
+    select_qualified_int8(target, verify_transpose=verify_transpose)
     if draft is not None:select_qualified_int8(draft, verify_transpose=False)
     return consumer,cfg,target,draft
 

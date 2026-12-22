@@ -70,18 +70,14 @@ def screen(rows, width, k, trials):
         qs.uniform_(0.0005, 0.005)
         ws.uniform_(0.0005, 0.005)
 
-    # Screen against the actual default so a grouped-scale Lt plan cannot
-    # silently reintroduce the O projection rounding difference.
-    from hcu_vllm_das.parallel.minimax31_verify_int8 import uses_ordered_verify_mm
+    from hcu_vllm_das.parallel.minimax31_blas import VERIFY_SOLUTIONS, native_mm
+    from hcu_vllm_das.parallel.minimax31_verify_int8 import supports_native_verify_mm
 
-    ordered = uses_ordered_verify_mm(rows, width, k, q.device)
-    if ordered:
-        from hcu_vllm_das.parallel.minimax31_blas import ORDERED_KERNELS, fused_mm, verify_library
-        verify_library(q.device)
+    native = supports_native_verify_mm(rows, width, k, q.device)
 
     def deployed():
-        if ordered:
-            return fused_mm(q, w.t(), qs, ws)
+        if native and rows != 128:
+            return native_mm(q, w.t(), qs, ws)
         ok, out = hipblaslt_w8a8_channelwise_gemm(
             w, q, ws, qs, width, rows, k, "NT", torch.bfloat16
         )
@@ -94,7 +90,7 @@ def screen(rows, width, k, trials):
     # Reject unsupported solutions before graph capture on this stream.
     valid = []
     for solution in candidates:
-        if ordered and solution not in ORDERED_KERNELS:
+        if native and solution not in VERIFY_SOLUTIONS:
             continue
         try:
             project(None, w, ws, q, qs, solution)
@@ -107,7 +103,7 @@ def screen(rows, width, k, trials):
 
     for trial in range(trials):
         refill()
-        if ordered and trial == 0:
+        if native and trial == 0:
             # Dot 45659 distinguishes ordered scaling from pre-multiplied scales.
             q[0].zero_()
             q[0, :4] = q.new_tensor([127, 127, 105, 66])

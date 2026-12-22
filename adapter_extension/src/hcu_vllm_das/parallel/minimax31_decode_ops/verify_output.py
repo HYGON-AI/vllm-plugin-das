@@ -24,9 +24,9 @@ def _lt_configuration():
     solution = solutions.get("8192")
     if solution is None:
         return None, None
-    from ..minimax31_blas import ORDERED_KERNELS
+    from ..minimax31_blas import VERIFY_SOLUTIONS
 
-    if type(solution) is not int or not 0 <= solution < 2**31 or solution not in ORDERED_KERNELS:
+    if type(solution) is not int or not 0 <= solution < 2**31 or solution not in VERIFY_SOLUTIONS:
         raise ValueError("Invalid VERIFY O projection solution")
     directory = os.environ.get("M31_CROSS_LT_DIR")
     if directory is None:
@@ -71,9 +71,9 @@ def bind_projector():
                 and supports_w8a8_fusion(q.device)):
             return kernel.apply_prequantized(
                 proj, q.view(rows, 8192), scale.view(rows, 1), torch.bfloat16,
-            )
+            ).contiguous()
         w, ws, _, _, _ = kernel._get_layer_params(proj)
-        if solution is None and getattr(kernel, "ordered", False):
+        if solution is None and getattr(kernel, "use_plan", False):
             return kernel._apply_quantized(
                 w, ws, q.view(rows, 8192), scale.view(rows, 1), torch.bfloat16, None,
                 quantizer="attention",

@@ -15,6 +15,8 @@ def _swiglu_tile_amax(
     activation,
     amax,
     M,
+    STRIDE_M: tl.constexpr,
+    STRIDE_N: tl.constexpr,
     N: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -28,9 +30,9 @@ def _swiglu_tile_amax(
     columns = tile * BLOCK_N + tl.arange(0, BLOCK_N)
     valid = rows < M
     mask = valid[:, None] & (columns[None, :] < N)
-    offsets = rows[:, None] * (2 * N) + columns[None, :]
+    offsets = rows[:, None] * STRIDE_M + columns[None, :] * STRIDE_N
     gate = tl.load(gate_up + offsets, mask, 0).to(tl.float32)
-    up = tl.load(gate_up + offsets + N, mask, 0).to(tl.float32)
+    up = tl.load(gate_up + offsets + N * STRIDE_N, mask, 0).to(tl.float32)
     if HAS_LIMIT:
         gate = tl.minimum(gate, limit)
         up = tl.minimum(tl.maximum(up, -limit), limit)
@@ -81,6 +83,8 @@ def _swiglu_oai_int8_tiled(
         activation,
         amax,
         m,
+        gate_up.stride(0),
+        gate_up.stride(1),
         n,
         block_m,
         block_n,
@@ -137,11 +141,26 @@ def shared_w8a8_kernels(mlp, x):
 
 
 def project_shared_gate_up(mlp, x, kernel):
-    return kernel.apply_weights(mlp.gate_up_proj, x)
+    return kernel.apply_weights_strided(mlp.gate_up_proj, x)
 
 
 def project_shared_down(mlp, gate_up, kernel):
     q, scales = _swiglu_oai_int8_tiled(
         gate_up, mlp.swiglu_alpha, mlp.swiglu_beta, mlp.swiglu_limit,
     )
-    return kernel.apply_prequantized(mlp.down_proj, q, scales, gate_up.dtype)
+    down = mlp.down_proj
+    if q.shape[0] == 128:
+        from lightop.gemmopt import gemm_w8a8_smooth
+
+        # LightOP accepts the existing KN weight view and writes [M, N] directly.
+        ok, output = gemm_w8a8_smooth(
+            q, down.weight, scales, down.weight_scale, None, gate_up.dtype,
+        )
+        if ok:
+            if (not isinstance(output, torch.Tensor)
+                    or output.shape != (q.shape[0], down.weight.shape[1])
+                    or output.dtype != gate_up.dtype or output.device != gate_up.device
+                    or not output.is_contiguous()):
+                raise RuntimeError("unexpected LightOP shared down GEMM return ABI")
+            return output
+    return kernel.apply_prequantized(down, q, scales, gate_up.dtype).contiguous()
