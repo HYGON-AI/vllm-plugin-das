@@ -291,7 +291,13 @@ def _patch_thread_device() -> None:
     orig_enter = UBatchContext.__enter__
     if getattr(orig_enter, "_hcu_dbo", False):
         return
-    hip = ctypes.CDLL("libamdhip64.so")
+    library_path = "libamdhip64.so"
+    try:
+        hip = ctypes.CDLL(library_path)
+    except OSError as exc:
+        raise OSError(
+            f"Cannot load the HIP runtime (errno={exc.errno}). Check the DTK library path."
+        ) from None
     ctxs: dict[int, ctypes.c_void_p] = {}
 
     def set_context(index: int) -> None:

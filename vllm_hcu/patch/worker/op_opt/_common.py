@@ -4,21 +4,25 @@
 
 from __future__ import annotations
 
-import importlib
 import inspect
 from collections.abc import Callable, Sequence
 from types import ModuleType
 from typing import Any
 
+from ..._diagnostics import display_path, import_target
+
 
 class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(display_path(message))
 
 
 def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
     if module is None:
         try:
-            module = importlib.import_module(target)
+            module = import_target(target)
         except Exception as exc:
             raise PatchCompatibilityError(
                 f"required HCU patch target {target!r} could not be imported"
