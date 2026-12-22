@@ -13,6 +13,7 @@ from ._common import (
     require_callable,
     require_class,
 )
+from .patch_deepseek_v4_eplb import TARGET_MODULE as MODEL_MODULE
 from .patch_deepseek_v4_eplb import (
     _capture_eplb_config,
     _collect_moe,
@@ -31,12 +32,12 @@ _WRAPPER = "_vllm_hcu_deepseek_v4_mtp_eplb_wrapper"
 
 
 def apply_to_module(module: ModuleType) -> bool:
-    amd_mtp = load_exact_module(TARGET_MODULE, module)
-    mtp_cls = require_class(amd_mtp, "DeepSeekV4MTP", TARGETS[0].rsplit(".", 1)[0])
-    if getattr(amd_mtp, _MARKER, False):
+    target_mtp = load_exact_module(TARGET_MODULE, module)
+    mtp_cls = require_class(target_mtp, "DeepSeekV4MTP", TARGETS[0].rsplit(".", 1)[0])
+    if getattr(target_mtp, _MARKER, False):
         for owner, name, target in (
             (mtp_cls, "__init__", TARGETS[0]),
-            (amd_mtp, "fused_moe_make_expert_params_mapping", TARGETS[1]),
+            (target_mtp, "fused_moe_make_expert_params_mapping", TARGETS[1]),
         ):
             if not getattr(require_callable(owner, name, target), _WRAPPER, False):
                 raise PatchCompatibilityError(
@@ -46,10 +47,12 @@ def apply_to_module(module: ModuleType) -> bool:
 
     mtp_init = require_callable(mtp_cls, "__init__", TARGETS[0])
     mtp_make_mapping = require_callable(
-        amd_mtp, "fused_moe_make_expert_params_mapping", TARGETS[1]
+        target_mtp, "fused_moe_make_expert_params_mapping", TARGETS[1]
     )
     from vllm.model_executor.models.interfaces import MixtureOfExperts
-    from vllm.models.deepseek_v4.amd.model import DeepseekV4MoE
+
+    target_model = load_exact_module(MODEL_MODULE, None)
+    moe_cls = require_class(target_model, "DeepseekV4MoE", f"{MODEL_MODULE}.DeepseekV4MoE")
 
     @functools.wraps(mtp_init)
     def hcu_mtp_init(self, *args, **kwargs):
@@ -78,11 +81,11 @@ def apply_to_module(module: ModuleType) -> bool:
     for function in (hcu_mtp_init, hcu_mtp_make_mapping):
         setattr(function, _WRAPPER, True)
     mtp_cls.__init__ = hcu_mtp_init
-    amd_mtp.fused_moe_make_expert_params_mapping = hcu_mtp_make_mapping
-    mtp_cls._vllm_hcu_moe_cls = DeepseekV4MoE
+    target_mtp.fused_moe_make_expert_params_mapping = hcu_mtp_make_mapping
+    mtp_cls._vllm_hcu_moe_cls = moe_cls
     mtp_cls.set_eplb_state = MixtureOfExperts.set_eplb_state
     mtp_cls.update_physical_experts_metadata = _update_physical_experts_metadata
-    setattr(amd_mtp, _MARKER, True)
+    setattr(target_mtp, _MARKER, True)
     return True
 
 
