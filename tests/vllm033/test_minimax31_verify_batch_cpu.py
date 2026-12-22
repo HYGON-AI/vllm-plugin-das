@@ -433,3 +433,82 @@ def test_warmup_returns_the_frozen_projector(monkeypatch, tmp_path):
     assert lt.project.call_args.args[0] == path and lt.project.call_args.args[-1] == 27290
     verify_output.bind_projector()(layer, q, qs)
     assert lt.project.call_args.args[0] is None and lt.project.call_args.args[-1] == 27301
+
+
+def _bind_fused_verify_runtime(module, proj, q, scales):
+    """Exercise the actual bind and attend paths with a single stubbed attention layer."""
+    from unittest.mock import MagicMock, Mock
+
+    class MiniMaxM3SparseAttention(SimpleNamespace):
+        __module__ = "vllm.models.minimax_m3.amd.model"
+
+    norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
+    layer = MiniMaxM3SparseAttention(
+        num_heads=64, num_kv_heads=4, num_idx_heads=4, head_dim=128,
+        skip_index_topk=False, _k_scale=torch.ones(()), _v_scale=torch.ones(()),
+        rotary_emb=SimpleNamespace(rotary_dim=64, cos_sin_cache=None),
+        q_norm=norm, k_norm=norm, index_q_norm=norm, index_k_norm=norm,
+        forward=None, o_proj=proj,
+    )
+    runtime = object.__new__(module.Verify8Runtime)
+    runtime.bound = []
+    runtime.layers, runtime.requests = 1, 16
+    runtime.fuse_qkv_input, runtime.fuse_attn_output = False, True
+    runtime.positions = torch.arange(128, device=q.device)
+    runtime.bind(SimpleNamespace(modules=lambda: [layer]))
+
+    # Bypass paging and FlashMLA, retaining the real fused O projection.
+    runtime.main = [MagicMock()]
+    runtime.index = [MagicMock()]
+    runtime.states = [MagicMock()]
+    runtime.backing = MagicMock()
+    runtime.locations = runtime.mapping = runtime.ends = runtime.unit = None
+    runtime.stitched_paging = runtime.delta_swap = runtime.original_spans = None
+    runtime.msa_page_selector = MagicMock()
+    runtime.qk_fp8_cache = Mock(return_value=(q, MagicMock()))
+    runtime.original_span_plan = Mock()
+    runtime.original_span_attention = Mock(return_value=(q, scales))
+    hidden = torch.empty(128, 6144, device=q.device, dtype=torch.bfloat16)
+    return lambda: runtime.attend(layer, 0, runtime.positions, hidden, qkv=object())
+
+
+@pytest.mark.parametrize("module", [attention_bs128, attention_expanded])
+@pytest.mark.parametrize("legacy,bound,expected", [
+    ('{"8192":27301}', None, 27301),
+    ('{"8192":27301}', (8192, 27278), 27278),
+    ('{}', None, None),
+])
+def test_fused_verify_entrypoint_plan(monkeypatch, module, legacy, bound, expected):
+    import sys
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.parallel import minimax31_verify_int8 as verify
+
+    kernel = object.__new__(verify.VerifyTransposeInt8Kernel)
+    kernel._verify_solution = bound
+    proj = SimpleNamespace(scheme=SimpleNamespace(kernel=kernel), tp_size=1, bias=None)
+    w = torch.empty(6144, 8192, device="meta", dtype=torch.int8).t()
+    ws = torch.empty(6144, 1, device=w.device)
+    monkeypatch.setattr(kernel, "_get_layer_params", lambda _: (w, ws, None, None, None))
+    monkeypatch.setattr(kernel, "supports_shape", lambda *args: True)
+    monkeypatch.setattr(verify, "supports_w8a8_fusion", lambda _: True)
+    project = Mock(return_value=torch.empty(128, 6144, device=w.device, dtype=torch.bfloat16))
+    gemm = Mock(return_value=(True, torch.empty(6144, 128, device=w.device, dtype=torch.bfloat16)))
+    monkeypatch.setitem(sys.modules, "lightop.minimax31_decode_lt", SimpleNamespace(project=project))
+    monkeypatch.setitem(sys.modules, "lightop._lmslim_native.quantize.quant_ops",
+                        SimpleNamespace(hipblaslt_w8a8_channelwise_gemm=gemm))
+    monkeypatch.delenv("M31_CROSS_LT_DIR", raising=False)
+    monkeypatch.setenv("M31_CROSS_VERIFY_LT", legacy)
+    q = torch.empty(16, 8, 64, 128, device=w.device, dtype=torch.int8)
+    scales = torch.empty(128, 1, device=w.device)
+    run = _bind_fused_verify_runtime(module, proj, q, scales)
+    monkeypatch.setenv("M31_CROSS_VERIFY_LT", '{"8192":27290}')
+    out = run()
+    assert out.shape == (128, 6144) and out.is_contiguous()
+    if expected is None:
+        project.assert_not_called()
+        gemm.assert_called_once()
+    else:
+        gemm.assert_not_called()
+        project.assert_called_once()
+        assert project.call_args.args[-1] == expected

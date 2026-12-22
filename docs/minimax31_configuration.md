@@ -10,18 +10,52 @@ existing upstream interfaces, not new Plugin knobs.
 | `HCU_MINIMAX_CAPTURE_CONFIG`, `HCU_MINIMAX_LOG_ALL_PCP_LAYOUT`, `HCU_MINIMAX_STATIC_ROUTE_CONTROL`, `HCU_MINIMAX_ROUTE_COUNTS_ANNOTATION` | Removed capture hooks, per-batch layout logs, route diagnostic module and annotations. No replacement debug switch. |
 | `HCU_MINIMAX_DEEPEP_FIXEDCOUNTS`, `HCU_MINIMAX_SHARED_OVERLAP`, `HCU_MINIMAX_HIPC_PACK_TILED`, `HCU_MINIMAX_ALIGNED_MOE` | Fixed-count DeepEP and guarded shared overlap are defaults for the admitted PCP8/EP8 runner. HIPC uses the aligned executor and tiled movement by default. Short shared batches retain the stock lifecycle. |
 | `HCU_MINIMAX_FP8_PCP`, `HCU_MINIMAX_FP8_INDEX` | Follow public `--kv-cache-dtype fp8` and `--attention-config '{"indexer_kv_dtype":"fp8_e4m3"}'`. No second boolean gate. BF16 deployments are not silently converted to FP8. |
-| `HCU_MINIMAX_NATIVE_MSA`, `HCU_MINIMAX_MSA_EXTENSION_DIR` | A matching `additional_config.minimax31.msa_extension_dir` automatically enables native MSA. FP8 index requires it; ABI/hash checks remain mandatory. |
+| `HCU_MINIMAX_NATIVE_MSA`, `HCU_MINIMAX_MSA_EXTENSION_DIR` | For FP8 index, select either `msa_backend: "flash_mla_paged"` or a verified `msa_extension_dir` under `additional_config.minimax31`. |
 | `HCU_MINIMAX_STATIC_EPLB` | A validated `quantization_config.hcu_minimax_static_placement` automatically activates static136. No map means the 128-expert layout; no fabricated map or online EPLB. |
 | `HCU_MINIMAX_ROUTED_BACKEND`, `HCU_MINIMAX_W8A8_BACKEND` | Versioned quantization configuration selects backends. Defaults: `deepgemm_hipc_v1` and `hipblaslt_v1`; explicit `bolt` / `triton` comparison configurations remain supported. Fallback defaults to `error`. |
 | `HCU_MINIMAX_STATIC_DATASET_MANIFEST`, `HCU_MINIMAX_STATIC_RECEIPTS`, `HCU_MINIMAX_STATIC_READY_MANIFEST`, `HCU_MINIMAX_STATIC_CONSUMER_RECEIPTS` | Artifact paths in public `--additional-config`; required identity/evidence inputs, not switches. |
 | `HCU_MINIMAX_STATIC_GENERATION` | Preload supervisor creates one fresh UUID generation for all eight spawn workers. Consumers verify the READY generation; no user environment override. |
 
-## Artifact configuration
+## Artifact configuration and Prefill options
 
-Use official vLLM `--additional-config` on producer and server. Only these five
-keys under `minimax31` are accepted. Unknown keys, including debug/performance
-flags, and non-string/empty paths fail closed. Other plugins' top-level
-additional configuration is left untouched.
+Pass the following options under `minimax31` in vLLM `--additional-config`.
+Unknown keys in this object are rejected. Other plugins' top-level options
+are left untouched. Supply paths as nonempty strings.
+
+### Native MSA and expert alignment
+
+Native MSA is off by default. It requires `--kv-cache-dtype fp8` and the
+non-AITER PCP cache. To use an FP8 index, also pass
+`--attention-config '{"indexer_kv_dtype":"fp8_e4m3"}'` and select one of
+the two native providers below.
+
+For the installed FlashMLA wheel, use the following configuration to match
+the benchmark's 128-row expert alignment.
+
+```json
+{
+  "minimax31": {
+    "msa_backend": "flash_mla_paged",
+    "prefill_expert_alignment": 128
+  }
+}
+```
+
+`flash_mla_paged` is the only accepted value of `msa_backend`. The worker
+checks for `flash_mla.cuda.msa128_paged_prefill` at startup. Paged Prefill
+requires at least 2,048 query rows and an enabled `vllm_minimax_prefill`
+policy. Omit both `msa_extension_dir` and `msa_stage2_receipt` with this backend.
+
+`prefill_expert_alignment` accepts the JSON integers `128` and `256` (default).
+The DeepEP runner reads it once at startup to align token rows per expert
+for both the 128-expert and static 136-slot HIPC layouts.
+
+### External MSA and loading artifacts
+
+For the external provider, omit `msa_backend` and set `msa_extension_dir` to
+the ABI- and hash-verified build directory. The optional `msa_stage2_receipt`
+requires that directory. The example below includes the separate paths for
+static loading and IPC and uses the default expert alignment.
 
 ```json
 {
@@ -35,8 +69,7 @@ additional configuration is left untouched.
 }
 ```
 
-`msa_extension_dir` is necessary for native MSA / FP8 index; `dataset_manifest`
-and `loading_receipts` are required for fresh static loading. IPC consumers
+Fresh static loading requires `dataset_manifest` and `loading_receipts`. IPC consumers
 additionally need a matching `ready_manifest` and their own `consumer_receipts`.
 Receipts are part of the loading/publication contract, not debug logging.
 Normal safetensors loading does not require a producer, READY file or IPC.
@@ -73,6 +106,11 @@ all EP ranks can advance EPLB together at the real VERIFY boundary.
 The frozen second replay remains controlled by its saved placement.
 
 Replay launchers can translate legacy switches for historical A/B runs.
+At 128 VERIFY rows, both BS128 and expanded replays prefer the model-bound
+INT8 solution for the fused attention O projection. If the model has no
+binding, both use the `8192` entry from `M31_CROSS_VERIFY_LT` captured at
+runtime binding, or the default projection when that entry is absent.
+Other row counts ignore this legacy map.
 Markov fusion, Verify8 QK/quantization and MSA implementations, HiSparse
 layout and tuning, and artifact receipts remain explicit replay inputs.
 The isolated Prefill experiments pass provider-specific MSA settings via the

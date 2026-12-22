@@ -270,6 +270,7 @@ class Verify8Runtime:
         if self.fuse_qkv_input and not qkv_bindings:
             raise RuntimeError("VERIFY has no eligible MiniMax Gemma W8A8 QKV projections")
         if self.fuse_attn_output:
+            from hcu_vllm_das.parallel.minimax31_decode_ops.verify_output import bind_projector
             from hcu_vllm_das.parallel.minimax31_verify_int8 import VerifyTransposeInt8Kernel
 
             for layer in layers:
@@ -279,6 +280,7 @@ class Verify8Runtime:
                         or proj.bias is not None or not kernel.supports_shape(
                             proj, (128, 8192), torch.bfloat16, self.positions.device)):
                     raise RuntimeError("fused attention output needs the TP1 VERIFY INT8 O projection")
+            self.output_projection = bind_projector()
             print("VERIFY_ATTN_FUSED_OUTPUT_QUANT", flush=True)
         for index,layer in enumerate(layers):
             original=layer.forward
@@ -473,10 +475,7 @@ class Verify8Runtime:
             self.scheduler[index]=(meta,splits)
         if progress:progress.attention(index,7)
         if self.fuse_attn_output:
-            proj = layer.o_proj
-            output = proj.scheme.kernel.apply_prequantized(
-                proj, out.reshape(128, 8192), output_scale, torch.bfloat16,
-            ).contiguous()
+            output = self.output_projection(layer.o_proj, out, output_scale)
         else:
             output = layer.o_proj(out.reshape(-1,8192))[0]
         if progress:progress.attention(index,8)
