@@ -4,6 +4,7 @@
 
 import builtins
 import importlib
+import linecache
 import re
 from types import ModuleType
 
@@ -83,7 +84,14 @@ def safe_cause(exc: BaseException) -> BaseException:
             return _clean_error(exc)
         frame = current.__traceback__
         while frame is not None:
-            if _BACKEND.search(frame.tb_frame.f_code.co_filename):
+            # A neutral exception can still expose an operator in the
+            # function label or the line of source shown by traceback.
+            code = frame.tb_frame.f_code
+            if _BACKEND.search(code.co_filename) or _BACKEND.search(code.co_name):
+                return _clean_error(exc)
+            if frame.tb_lineno and _BACKEND.search(
+                linecache.getline(code.co_filename, frame.tb_lineno)
+            ):
                 return _clean_error(exc)
             frame = frame.tb_next
         if _BACKEND.search(str(current)) or any(

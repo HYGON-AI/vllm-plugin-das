@@ -285,3 +285,28 @@ def test_missing_model_class_traceback(module_name):
     output = "".join(traceback.format_exception(caught.value))
     assert "<backend>" in output
     assert display_path(output) == output
+
+
+@pytest.mark.parametrize("field", ["function", "source"])
+def test_neutral_error_in_backend_frame(monkeypatch, field):
+    import linecache
+
+    symbol = TARGET_MODULE.replace(".", "_")
+    function = symbol if field == "function" else "load_model"
+    detail = symbol if field == "source" else "load"
+    filename = "<test-backend-frame>"
+
+    def fail(name):
+        raise RuntimeError("model unavailable")
+
+    fail.__code__ = fail.__code__.replace(
+        co_filename=filename, co_name=function, co_firstlineno=1
+    )
+    lines = ["def load(name):\n", f"    raise RuntimeError('model unavailable')  # {detail}\n"]
+    monkeypatch.setitem(linecache.cache, filename, (0, None, lines, filename))
+    monkeypatch.setattr(importlib, "import_module", fail)
+    with pytest.raises(RuntimeError, match="model unavailable") as caught:
+        import_target(TARGET_MODULE)
+    rendered = "".join(traceback.format_exception(caught.value))
+    assert symbol not in rendered
+    assert display_path(rendered) == rendered
