@@ -17,7 +17,7 @@ import torch
 
 from vllm_hcu.v1.attention.backends.qsa import get_qsa_fp8_reader
 
-from ..._diagnostics import import_target
+from ..._diagnostics import import_target, safe_cause
 from ._common import (
     PatchCompatibilityError,
     load_exact_module,
@@ -92,7 +92,7 @@ def _require_variadic_init(function) -> None:
     except (TypeError, ValueError) as exc:
         raise PatchCompatibilityError(
             f"cannot inspect required HCU patch target {_IMPL_INIT_TARGET}"
-        ) from exc
+        ) from safe_cause(exc)
     parameters = tuple(signature.parameters.values())
     expected = (
         ("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
@@ -130,7 +130,7 @@ def _load_hcu_cache_writer():
             "torch.ops.hcu_ops.reshape_and_cache_flash; failed to load "
             "vllm_hcu.hcu_ops, so rebuild or reinstall vllm_hcu so the "
             "native extension matches this source checkout"
-        ) from exc
+        ) from safe_cause(exc)
 
     native_writer = getattr(
         getattr(torch.ops, "hcu_ops", None),
@@ -160,7 +160,7 @@ def _load_hcu_cache_writer():
             "QSA FP8 cache writer has no inspectable native operator schema; "
             "rebuild or reinstall vllm_hcu so the native extension matches "
             "this source checkout"
-        ) from exc
+        ) from safe_cause(exc)
     if arguments != _EXPECTED_CACHE_WRITER_ARGUMENTS or returns:
         raise RuntimeError(
             "QSA FP8 cache writer has incompatible schema "
