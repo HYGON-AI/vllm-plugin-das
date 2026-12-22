@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from hcu_vllm_das.quantization import minimax_m2_channel_fp8 as candidate
 
@@ -68,18 +69,53 @@ def test_aliases_share_channel_fp8_admission(monkeypatch, invalid):
         assert select(config, "slimquant_marlin", model) == fallback
 
 
+def _param(name):
+    scale = name.endswith("_scale")
+    return SimpleNamespace(
+        shape=(2, 8 if name.startswith("w13") else 4, 1 if scale else 4),
+        dtype=torch.float32 if scale else torch.float8_e4m3fn,
+        is_meta=False, _minimax_shards=[],
+    )
+
+
+def _projection(name):
+    scale = name.endswith("_scale")
+    rows, cols = (4, 32) if name.startswith("w2") else (32, 4)
+    return torch.empty(rows, 1 if scale else cols, dtype=_param(name).dtype)
+
+
 def _expert_records(count):
     return [
-        (name + suffix, SimpleNamespace(arguments={"expert_id": expert, "shard_id": shard}))
+        (name + suffix, SimpleNamespace(arguments={
+            "expert_id": expert, "shard_id": shard, "loaded_weight": _projection(name + suffix),
+        }))
         for expert in range(count)
         for name, shard in (("w13_weight", "w1"), ("w13_weight", "w3"), ("w2_weight", "w2"))
         for suffix in ("", "_scale")
     ]
 
 
-def test_reject_sharded_state_before_allocating_or_packing(monkeypatch):
+@pytest.mark.parametrize("name", candidate._EXPERT_PARAMS)
+@pytest.mark.parametrize("bad", ["rows", "cols", "dtype", "extra"])
+def test_reject_bad_projection_before_write(name, bad):
+    param = _param(name)
+    param._minimax_loader = Mock(return_value=True)
+    value = _projection(name)
+    shard = "w2" if name.startswith("w2") else "w3"
+    invalid = {
+        "rows": value[:-1], "cols": value[:, :-1],
+        "dtype": torch.empty_like(value, dtype=torch.int32), "extra": value.unsqueeze(0),
+    }[bad]
+    with pytest.raises(RuntimeError, match="invalid expert shard"):
+        candidate._load_initial_shard(param, invalid, name, shard, 0, True)
+    param._minimax_loader.assert_not_called()
+    assert not param._minimax_shards
+
+
+@pytest.mark.parametrize("fmt", ["sharded_state", "runai_streamer_sharded"])
+def test_reject_sharded_state_before_allocating_or_packing(monkeypatch, fmt):
     method = object.__new__(candidate.MiniMaxM2ChannelMethod)
-    config = SimpleNamespace(load_config=SimpleNamespace(load_format="sharded_state"))
+    config = SimpleNamespace(load_config=SimpleNamespace(load_format=fmt))
     monkeypatch.setattr(candidate, "get_current_vllm_config_or_none", lambda: config)
     create = Mock()
     monkeypatch.setattr(candidate.CompressedTensorsW8A8Fp8MoEMethod,
@@ -97,7 +133,9 @@ def test_initial_loader_records_only_successful_writes(monkeypatch, load_format)
 
     def create(self, layer, **kwargs):
         for name in candidate._EXPERT_PARAMS:
-            setattr(layer, name, SimpleNamespace(weight_loader=loader, is_meta=False))
+            param = _param(name)
+            param.weight_loader = loader
+            setattr(layer, name, param)
 
     monkeypatch.setattr(candidate.CompressedTensorsW8A8Fp8MoEMethod,
                         "create_weights", create, raising=False)
@@ -108,11 +146,12 @@ def test_initial_loader_records_only_successful_writes(monkeypatch, load_format)
     if load_format != "auto":
         assert method._direct_load and param.weight_loader is loader
         return
-    assert not param.weight_loader(param, None, "scale", "w2", 0, True)
+    scale = _projection("w2_weight_scale")
+    assert not param.weight_loader(param, scale, "scale", "w2", 0, True)
     param.is_meta = True
-    assert param.weight_loader(param, None, "scale", "w2", 1, True)
+    assert param.weight_loader(param, scale, "scale", "w2", 1, True)
     param.is_meta = False
-    assert param.weight_loader(param=param, loaded_weight=None, weight_name="scale",
+    assert param.weight_loader(param=param, loaded_weight=scale, weight_name="scale",
                                shard_id="w2", expert_id=1) is None
     assert param._minimax_shards == [(1, "w2")]
 
@@ -123,7 +162,7 @@ def test_kernel_retry_does_not_repack_or_publish_incomplete_state(monkeypatch, r
 
     names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
     layer = SimpleNamespace(
-        **{name: SimpleNamespace(_minimax_shards=[]) for name in names},
+        **{name: _param(name) for name in names},
         expert_map=None, apply_router_weight_on_input=False,
         _expert_routing_tables=lambda: None,
     )
@@ -168,7 +207,7 @@ def test_kernel_retry_does_not_repack_or_publish_incomplete_state(monkeypatch, r
 
 
 @pytest.mark.parametrize("reload", [False, True])
-@pytest.mark.parametrize("fault", ["weight", "scale", "duplicate", "wrong_projection", "empty"])
+@pytest.mark.parametrize("fault", ["weight", "scale", "duplicate", "wrong_projection", "empty", "short"])
 def test_partial_load_fails_before_packing_or_mutating_owners(monkeypatch, fault, reload):
     from vllm.model_executor.model_loader.reload import layerwise
 
@@ -179,6 +218,8 @@ def test_partial_load_fails_before_packing_or_mutating_owners(monkeypatch, fault
         records.pop(-2)
     elif fault == "scale":
         records.pop()
+    elif fault == "short":
+        records[-1][1].arguments["loaded_weight"] = _projection("w2_weight_scale")[:-1]
     elif fault == "duplicate":
         # Replace w3 with a second w1. The total element count still matches.
         records[9] = records[7]
@@ -194,13 +235,8 @@ def test_partial_load_fails_before_packing_or_mutating_owners(monkeypatch, fault
     monkeypatch.setattr(candidate.common, "shared_config", Mock())
     prepare = Mock(side_effect=AssertionError("packed incomplete expert weights"))
     monkeypatch.setattr(candidate.common, "prepare_weights", prepare)
-    layer = SimpleNamespace(**{name: SimpleNamespace(is_meta=False) for name in owners},
+    layer = SimpleNamespace(**{name: _param(name) for name in owners},
                             expert_map=None, apply_router_weight_on_input=False)
-    if not reload:
-        for name, data in records:
-            param = getattr(layer, name)
-            param._minimax_loader = Mock(return_value=True)
-            candidate._load_initial_shard(param, None, name, **data.arguments)
     previous = Mock()
     previous.is_current.return_value = False
     kernel = object()
@@ -208,6 +244,11 @@ def test_partial_load_fails_before_packing_or_mutating_owners(monkeypatch, fault
                              moe=SimpleNamespace(num_logical_experts=2),
                              moe_kernel=kernel)
     with pytest.raises(RuntimeError, match="expert shard"):
+        if not reload:
+            for name, data in records:
+                param = getattr(layer, name)
+                param._minimax_loader = Mock(return_value=True)
+                candidate._load_initial_shard(param, weight_name=name, **data.arguments)
         candidate.MiniMaxM2ChannelMethod.process_weights_after_loading(method, layer)
     prepare.assert_not_called()
     assert method.moe_kernel is kernel and method.prepared is (previous if reload else None)

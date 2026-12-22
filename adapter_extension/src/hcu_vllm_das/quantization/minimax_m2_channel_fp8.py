@@ -32,10 +32,30 @@ NAME = "hcu_minimax_m2_channel_fp8"
 _EXPERT_PARAMS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
 
 
+def _validate_projection(param, loaded_weight, shard_id):
+    # Core accepts partial writes for padded models. This method admits
+    # only unpadded TP8. W2 channel scales are replicated, not TP-sliced.
+    rows, cols = param.shape[1:]
+    scale = param.dtype == torch.float32
+    if shard_id in ("w1", "w3"):
+        rows = (rows // 2) * 8
+    elif shard_id == "w2" and not scale:
+        cols *= 8
+    valid_dtypes = ((torch.float32, torch.bfloat16, torch.float16) if scale
+                    else (torch.float8_e4m3fn,))
+    if loaded_weight.shape != (rows, cols) or loaded_weight.dtype not in valid_dtypes:
+        raise RuntimeError(
+            f"MiniMax M2.5 invalid expert shard {shard_id}: expected "
+            f"{(rows, cols)} {valid_dtypes}, got {tuple(loaded_weight.shape)} "
+            f"{loaded_weight.dtype}"
+        )
+
+
 def _load_initial_shard(param, loaded_weight, weight_name, shard_id, expert_id,
                         return_success=False):
     # Keep Core's bound loader on the parameter so its meta snapshot can
     # detach and restore the layer reference. Never retain checkpoint tensors.
+    _validate_projection(param, loaded_weight, shard_id)
     loaded = param._minimax_loader(
         param=param, loaded_weight=loaded_weight, weight_name=weight_name,
         shard_id=shard_id, expert_id=expert_id, return_success=True,
@@ -290,7 +310,7 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
         # Core saves live (possibly shuffled) parameters without a layout tag
         # and accepts partial tensors on restore. Shape cannot prove either
         # canonical order or complete expert coverage.
-        if load_format == "sharded_state":
+        if load_format in ("sharded_state", "runai_streamer_sharded"):
             raise ValueError(
                 "MiniMax M2.5 Channel-FP8 AITER cannot load sharded_state "
                 "without expert layout and completeness metadata. "
@@ -340,6 +360,14 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
                     for name, bound in info.loaded_weights if name in _EXPERT_PARAMS
                 )
                 _validate_expert_shards(keys, self.moe.num_logical_experts)
+                # Dummy construction can leave Core's unwrapped loader in
+                # the meta snapshot. Check all buffered inputs before packing.
+                for name, bound in info.loaded_weights:
+                    if name in _EXPERT_PARAMS:
+                        _validate_projection(
+                            getattr(layer, name), bound.arguments["loaded_weight"],
+                            bound.arguments["shard_id"],
+                        )
                 owners = tuple(info.kernel_tensors[0][name] for name in _EXPERT_PARAMS)
             elif not getattr(self, "_direct_load", False):
                 keys = (
