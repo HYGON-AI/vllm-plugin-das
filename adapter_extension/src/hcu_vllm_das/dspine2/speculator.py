@@ -23,8 +23,18 @@ def _tail_graph_enabled(device):
     return getattr(props, "gcnArchName", "").split(":")[0] == "gfx936"
 
 
+def _chunks(n, limit):
+    # Only dispatch exact profiled shapes. Do not pad with another request's state.
+    start = 0
+    while start < n:
+        size = 1 << (min(limit, n - start).bit_length() - 1)
+        yield slice(start, start + size)
+        start += size
+
+
 class DSpine2Speculator(DraftModelSpeculator):
     num_query_per_req = 8
+    _chunk_limit = 2
 
     def load_draft_model(self, target_model, target_attn_layer_names):
         lm = getattr(target_model, "language_model", target_model)
@@ -43,6 +53,10 @@ class DSpine2Speculator(DraftModelSpeculator):
         path = Path(self.draft_model_config.model) / "model.safetensors"
         weights = load_file(str(path), device=str(self.device))
         draft.bind(weights, lm.model.embed_tokens.weight, lm.lm_head.weight)
+        if _tail_graph_enabled(self.device):
+            props = torch.cuda.get_device_properties(self.device)
+            if getattr(props, "gcnArchName", "").split(":")[0] == "gfx936":
+                self._chunk_limit = 8
         return draft.eval()
 
     def set_attn(
@@ -105,10 +119,10 @@ class DSpine2Speculator(DraftModelSpeculator):
     ):
         n = input_batch.num_reqs
         # Bound the eager vocab gathers and SSM workspaces independently of batch size.
-        chunk = 2
+        chunk = self._chunk_limit
         if dummy_run:
-            if is_profile:
-                self._profile(min(chunk, n))
+            if is_profile and n:
+                self._profile(next(_chunks(n, chunk)).stop)
             return self.draft_tokens[:n]
         if aux_hidden_states is None or len(aux_hidden_states) != 7:
             raise RuntimeError("DSpine2 requires five HC mix and two GDN input taps")
@@ -128,8 +142,7 @@ class DSpine2Speculator(DraftModelSpeculator):
             )
             slots[i] = ssm_slots(attn_metadata[self.gdn[i].prefix], ends - starts)
 
-        for start in range(0, n, chunk):
-            batch = slice(start, min(start + chunk, n))
+        for batch in _chunks(n, chunk):
             indices = rows[batch]
 
             def qsa_memory(i, batch=batch, indices=indices):

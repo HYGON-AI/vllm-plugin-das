@@ -66,16 +66,19 @@ vllm serve /models/Qwen4-35B-A3B-w8a8-compressed-tensors-ple-mtp \
 
 Use local text-only inference with TP, PP, PCP and DCP all set to 1.
 Prefix caching, disaggregated serving, target graph capture, adaptive verification,
-ReplaySSM and probabilistic drafting are unsupported. The drafter uses
-two-request chunks to bound temporary memory.
+ReplaySSM and probabilistic drafting are unsupported. On gfx936 with tail replay
+enabled, the drafter processes up to eight requests per chunk. Other configurations
+retain two-request chunks. The bridge reduces weighted vocabulary embeddings
+in pairs of requests to bound temporary memory without splitting the candidate axis.
 
 On gfx936 the seven-step draft corrector automatically uses graph replay.
 Other architectures keep eager correction unless explicitly enabled with
 `VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=1`. Keep `--enforce-eager`
-for the target. The draft profiles one- and two-request chunks before KV
-allocation. Each captured shape retains a graph and scratch buffers. QSA and
+for the target. Before KV allocation the draft profiles powers of two up to
+the chunk limit and available batch size. Each captured shape retains a graph
+and scratch buffers. QSA and
 GDN reads remain eager. Unprofiled sizes use eager correction.
-Set `VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=0` to disable replay only.
+Set `VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=0` to disable replay and restore two-request chunks.
 `VLLM_HCU_USE_CUSTOM_OPS=0` takes precedence over the replay flag.
 Unset `VLLM_HCU_QWEN4_DSPINE2` and remove the draft configuration to disable it.
 

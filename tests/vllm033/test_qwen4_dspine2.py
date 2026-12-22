@@ -18,9 +18,33 @@ from hcu_vllm_das.dspine2.model import (
     QSA_LAYERS,
     TAPS,
     Qwen4DSpine2DraftModel,
+    _weighted_embedding,
     causal_attention,
     gdn_read,
 )
+
+
+def test_draft_chunks_cover_each_request_once():
+    from hcu_vllm_das.dspine2.speculator import _chunks
+
+    for n in range(129):
+        for limit in (2, 8):
+            batches = list(_chunks(n, limit))
+            assert [i for s in batches for i in range(s.start, s.stop)] == list(
+                range(n)
+            )
+            assert all(s.stop - s.start in (1, 2, 4, 8) for s in batches)
+            assert all(s.stop - s.start <= limit for s in batches)
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 7, 8])
+def test_embedding_reduction_preserves_rows(n):
+    gen = torch.Generator().manual_seed(47)
+    emb = torch.randn(64, 16, dtype=torch.bfloat16, generator=gen)
+    ids = torch.randint(64, (n, 6, 512), generator=gen)
+    weights = torch.rand(n, 6, 512, dtype=torch.bfloat16, generator=gen)
+    expected = (weights.float()[..., None] * emb[ids].float()).sum(-2)
+    assert torch.equal(_weighted_embedding(emb, ids, weights), expected)
 
 
 @pytest.mark.parametrize(

@@ -71,6 +71,19 @@ def gdn_read(state, q, update=None):
     return torch.stack(outputs, 1) * q.size(-1) ** -0.5
 
 
+def _weighted_embedding(embedding, ids, dynamic):
+    # gfx936's FP32 reduction workspace peaks above 6 GiB for eight
+    # requests. Split only the batch axis, keeping the 512-way sum intact.
+    def reduce_rows(indices, weights):
+        return (weights.float()[..., None] * embedding[indices].float()).sum(-2)
+
+    if ids.size(0) <= 2:
+        return reduce_rows(ids, dynamic)
+    return torch.cat(
+        [reduce_rows(i, w) for i, w in zip(ids.split(2), dynamic.split(2), strict=True)]
+    )
+
+
 class Qwen4DSpine2DraftModel(nn.Module):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
@@ -242,7 +255,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
         probs = (torch.cat((core.float(), scores), -1) * beta).softmax(-1).bfloat16()
         p, dynamic = probs.split((8192, 512), -1)
         predicted = p @ self.core_emb
-        extra = (dynamic.float()[..., None] * self.embedding[ids].float()).sum(-2)
+        extra = _weighted_embedding(self.embedding, ids, dynamic)
         embedded = torch.cat((anchor[:, None], (predicted + extra).bfloat16()), 1)
         e = self.norm(embedded, f"bridge.emb_norms.{i}")
         x = self.norm(h, f"bridge.state_norms.{i}")
@@ -396,6 +409,8 @@ class Qwen4DSpine2DraftModel(nn.Module):
             if i < 4:
                 h, steer, spine, expected = self.bridge(h, anchor, i, spine)
         args = self.norm(h, "norm"), input_ids.long(), spine, expected
-        if capture_tail and len(input_ids) == 2:
-            self._run_tail(*(x[:1] for x in args), capture=True)
+        if capture_tail:
+            for size in (1, 2, 4):
+                if size < len(input_ids):
+                    self._run_tail(*(x[:size] for x in args), capture=True)
         return self._run_tail(*args, capture=capture_tail)
