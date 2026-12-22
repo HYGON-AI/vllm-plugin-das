@@ -355,11 +355,19 @@ def test_w4a16_layerwise_reload_requires_fresh_shards(monkeypatch, omit):
     ("packed", "shape", "scale"), ("packed", "scale", "shape"),
 ])
 def test_w4a16_layerwise_chunk_order(monkeypatch, order):
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonWNA16Experts
     from vllm.model_executor.model_loader.reload import layerwise
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
     layer = _triton_layer(monkeypatch, 3, 6144, 256)
-    # Keep Core's real Triton int32 -> uint8 views, skip only kernel setup.
-    monkeypatch.setattr(owner.Glm53W4A16Method, "_setup_kernel", lambda self, layer: None)
+    # Build the actual Core kernel and quant config, without launching Triton.
+    method = layer.quant_method
+    method.experts_cls = TritonWNA16Experts
+    moe = layer.moe_config
+    moe.moe_parallel_config.use_passthrough_all2all = False
+    moe.moe_parallel_config.use_all2all_kernels = False
+    moe.swiglu_limit = moe.swiglu_alpha = moe.swiglu_beta = None
+    moe.activation_situ_beta = moe.activation_situ_linear_beta = 1.0
     layerwise.record_metadata_for_reloading(layer)
 
     def write(shard, kind, value):
@@ -374,7 +382,15 @@ def test_w4a16_layerwise_chunk_order(monkeypatch, order):
         param = getattr(layer, name)
         assert param.weight_loader(param, src, name, shard, 0, return_success=True)
 
-    for value in (1, 2, 3):
+    def check_scales(value):
+        config = method.moe_kernel.fused_experts.quant_config
+        assert config is method.moe_quant_config
+        assert config.w1_scale is layer.w13_weight_scale
+        assert config.w2_scale is layer.w2_weight_scale
+        assert torch.all(config.w1_scale == value)
+        assert torch.all(config.w2_scale == value)
+
+    for value in (1, 2, 4):
         if value != 1:
             layerwise.initialize_layerwise_reload(layer)
         for shard in ("w1", "w2", "w3"):
@@ -382,6 +398,8 @@ def test_w4a16_layerwise_chunk_order(monkeypatch, order):
                 write(shard, kind, value)
         if value == 1:
             layer.quant_method.process_weights_after_loading(layer)
+            kernel = method.moe_kernel
+            check_scales(value)
             ptr = layer.w13_weight_packed.data_ptr()
             continue
         runtime = layer.w13_weight_packed
@@ -394,3 +412,14 @@ def test_w4a16_layerwise_chunk_order(monkeypatch, order):
             write("w1", "packed", value)
         assert torch.equal(runtime, before)
         layerwise.finalize_layerwise_processing(layer, None)
+        check_scales(value)
+        assert method.moe_kernel is kernel
+
+        # Kernel-format updates write the restored parameters, not the
+        # temporary tensors used during checkpoint conversion.
+        config = NS(model_config=NS(quantization=owner.QUANTIZATION),
+                    load_config=None, lora_config=None)
+        updates = [(name, torch.full_like(getattr(layer, name), value + 1))
+                   for name in ("w13_weight_scale", "w2_weight_scale")]
+        reload_weights(config, layer, updates, None, is_checkpoint_format=False)
+        check_scales(value + 1)

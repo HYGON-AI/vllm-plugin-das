@@ -210,6 +210,17 @@ class Glm53W4A16Method(_CheckpointInputs, CompressedTensorsWNA16MoEMethod):
         shape = layer.w13_weight_shape
         shape.weight_loader_numel = 2 * shape.numel()
 
+    def _setup_kernel(self, layer):
+        from vllm.model_executor.model_loader.reload import layerwise
+
+        # During checkpoint reload Core copies the converted tensors into the
+        # original parameters after this hook. Rebuilding here would bind the
+        # Triton kernel to temporary scales, missing later in-place updates.
+        if (self.moe_kernel is not None
+                and layerwise.get_layerwise_info(layer).kernel_tensors is not None):
+            return
+        super()._setup_kernel(layer)
+
     def process_weights_after_loading(self, layer):
         inputs = tuple(self._inputs(layer))
         result = super().process_weights_after_loading(layer)
