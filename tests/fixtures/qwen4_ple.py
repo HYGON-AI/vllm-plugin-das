@@ -22,7 +22,7 @@ def load_ple_layer_contract():
         # These tests call Python orchestration methods with explicit kernel
         # doubles. Registering the mirrored schemas clashes with upstream PLE.
 
-    path = Path(__file__).resolve().parents[2] / "vllm_hcu/models/qwen4_exp/amd/ple_layer.py"
+    path = Path(__file__).resolve().parents[2] / "vllm_hcu/models/qwen4_exp/ple_layer.py"
     spec = importlib.util.spec_from_file_location("hcu_ple_cpu_contract", path)
     module = importlib.util.module_from_spec(spec)
     with pytest.MonkeyPatch.context() as patch:

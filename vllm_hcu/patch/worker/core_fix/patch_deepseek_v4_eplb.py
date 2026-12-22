@@ -30,7 +30,7 @@ from ._common import (
 )
 
 TARGET_MODULE = "vllm.models.deepseek_v4.amd.model"
-PATCH_ID = "worker.core_fix.deepseek_v4_amd.eplb"
+PATCH_ID = "worker.core_fix.deepseek_v4_hcu.eplb"
 TARGETS = (
     f"{TARGET_MODULE}.FusedMoEFactory",
     f"{TARGET_MODULE}.DeepseekV4MoE.__init__",
