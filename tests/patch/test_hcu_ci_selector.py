@@ -851,13 +851,13 @@ def test_incomplete_primary_model_falls_back_in_preflight_and_smoke(
 
     first, second = tmp_path / "public", tmp_path / "public4"
     relative = "qwen3/Qwen3-4B"
-    env = "VLLM_HCU_LORA_BASE_MODEL"
+    lora_env = "VLLM_HCU_LORA_BASE_MODEL"
     kv_env = "VLLM_HCU_KV_TRANSFER_MODEL"
     item = {"kind": "model", "env": kv_env, "relative": relative}
     monkeypatch.delenv(kv_env, raising=False)
     for root in (first, second):
         (root / relative).mkdir(parents=True)
-    monkeypatch.delenv(env, raising=False)
+    monkeypatch.delenv(lora_env, raising=False)
     monkeypatch.setenv(
         "VLLM_HCU_TEST_MODEL_ROOTS", os.pathsep.join(map(str, (first, second)))
     )
@@ -866,7 +866,7 @@ def test_incomplete_primary_model_falls_back_in_preflight_and_smoke(
     def smoke() -> Path:
         return require_model_runtime(
             TestResources(model_root=first, strict=True),
-            env_name=env, relative_path=relative, label="Qwen3-4B",
+            env_name=lora_env, relative_path=relative, label="Qwen3-4B",
         )
 
     def preflight() -> Path:
@@ -880,14 +880,13 @@ def test_incomplete_primary_model_falls_back_in_preflight_and_smoke(
         smoke()
     (second / relative / marker).write_text("{}", encoding="utf-8")
     assert preflight() == smoke() == (second / relative).resolve()
-    monkeypatch.setenv(env, str(first / relative))
-    monkeypatch.setenv(kv_env, str(first / relative))
-    with pytest.raises(PreflightError, match="not loadable"):
-        preflight()
-    with pytest.raises(pytest.fail.Exception, match="not a loadable"):
-        smoke()
-    monkeypatch.delenv(env)
-    monkeypatch.delenv(kv_env)
+    with monkeypatch.context() as overrides:
+        overrides.setenv(lora_env, str(first / relative))
+        overrides.setenv(kv_env, str(first / relative))
+        with pytest.raises(PreflightError, match="not loadable"):
+            preflight()
+        with pytest.raises(pytest.fail.Exception, match="not a loadable"):
+            smoke()
     (first / relative / marker).write_text("{}", encoding="utf-8")
     assert preflight() == smoke() == (first / relative).resolve()
 
