@@ -9,11 +9,14 @@
    ``DeepEPHTPrepareAndFinalize._receiver`` (upstream v0.33 hardcodes
    ``per_act_token_quant=False`` with a TODO, which crashes dynamic per-token
    INT8 MoE such as Qwen4Exp SlimQuant with a BF16 scalar scale error).
+3. Scope the PCP8 W4A8 producer buffer default to HT handle construction.
 """
 
 from __future__ import annotations
 
 import functools
+from contextlib import contextmanager
+from contextvars import ContextVar
 from importlib import import_module
 import logging
 import os
@@ -28,6 +31,22 @@ _MARKER = "_hcu_deepep_ht_sm_applied"
 _WRAPPER = "_hcu_deepep_ht_sm_wrapper"
 _QUANT_MARKER = "_hcu_deepep_ht_per_token_quant_applied"
 _QUANT_WRAPPER = "_hcu_deepep_ht_per_token_quant_wrapper"
+_PREFILL_HT = ContextVar("dsv41_prefill_ht", default=None)
+
+
+@contextmanager
+def prefill_ht_buffer(config):
+    """Limit the default to native HT handle creation, before SM safety checks."""
+    from .dsv41.prefill_defaults import prefill_ht_model
+
+    model = prefill_ht_model(config)
+    if model is not None:
+        apply()  # Idempotent, also needed when there is no explicit SM override.
+    token = _PREFILL_HT.set(model)
+    try:
+        yield
+    finally:
+        _PREFILL_HT.reset(token)
 
 
 class DeepEPHTSMCompatibilityError(RuntimeError):
@@ -81,10 +100,20 @@ def apply_to_module(module: ModuleType) -> bool:
     @functools.wraps(orig_make)
     def make_all2all_kwargs(self):
         kwargs = orig_make(self)
+        prefill = (_PREFILL_HT.get() is not None and self.world_size == 8
+                   and not self.internode and kwargs["num_rdma_bytes"] == 0)
         sms = deepep_num_sms()
-        if sms is not None:
-            import deep_ep  # type: ignore[import-not-found]
+        if sms is None and not prefill:
+            return kwargs
+        import deep_ep  # type: ignore[import-not-found]
 
+        if sms is None:
+            # DeepEP's config factories read the class budget, which can
+            # differ from manager.num_sms. Never rebind it on this path.
+            active_sms = getattr(deep_ep.Buffer, "num_sms", None)
+            if isinstance(active_sms, int) and active_sms > 0:
+                _ensure_buffer_capacity(self, deep_ep, kwargs, active_sms, prefill=True)
+        else:
             uses_rdma = _uses_rdma(kwargs)
             if uses_rdma:
                 kwargs["num_qps_per_rank"] = max(1, sms // 2)
@@ -93,7 +122,7 @@ def apply_to_module(module: ModuleType) -> bool:
             previous_sms = deep_ep.Buffer.num_sms
             deep_ep.Buffer.set_num_sms(sms)
             try:
-                _ensure_buffer_capacity(self, deep_ep, kwargs, sms)
+                _ensure_buffer_capacity(self, deep_ep, kwargs, sms, prefill=prefill)
             except Exception:
                 deep_ep.Buffer.set_num_sms(previous_sms)
                 raise
@@ -245,8 +274,9 @@ def _resolve_model_shape(manager: object) -> tuple[int | None, int | None]:
     try:
         from vllm.config import get_current_vllm_config
 
-        vllm_config = get_current_vllm_config()
-        model_config = getattr(vllm_config, "model_config", None)
+        model_config = _PREFILL_HT.get()
+        if model_config is None:
+            model_config = getattr(get_current_vllm_config(), "model_config", None)
         if model_config is None:
             return None, None
         hidden_size = model_config.get_hidden_size()
@@ -296,7 +326,7 @@ def _internode_nvl_bytes(
 
 
 def _ensure_buffer_capacity(
-    manager: object, deep_ep: object, kwargs: dict, sms: int
+    manager: object, deep_ep: object, kwargs: dict, sms: int, *, prefill: bool = False
 ) -> None:
     """Cap automatic growth, preserving larger 64-bit NVL buffers without RDMA."""
     buffer_cls = getattr(deep_ep, "Buffer", None)
@@ -327,11 +357,17 @@ def _ensure_buffer_capacity(
         current = int(kwargs.get(key, 0))
         if uses_rdma and current >= (1 << 31) - 1:
             raise ValueError(f"DeepEP HT {key}={current} must be below INT_MAX")
-        target = current
+        # Only commit the smaller default after *both* hints succeed.
+        # Missing shape/config/hints leave Core's original allocation intact.
+        target = 512 << 20 if prefill else current
         limit = max(current, _MAX_AUTO_BUFFER_BYTES)
         for phase, config in (("dispatch", dispatch_cfg), ("combine", combine_cfg)):
-            get_hint = getattr(config, f"get_{kind}_buffer_size_hint")
-            hint = int(get_hint(hidden_bytes, num_ranks))
+            hint_method = f"get_{kind}_buffer_size_hint"
+            if prefill and not callable(getattr(config, hint_method, None)):
+                return
+            hint = int(getattr(config, hint_method)(hidden_bytes, num_ranks))
+            if prefill and hint <= 0:
+                return
             if hint <= limit:
                 target = max(target, hint)
                 continue
@@ -355,9 +391,9 @@ def _ensure_buffer_capacity(
                 )
             if required > target:
                 target = limit
-        if target > current:
+        if target != current:
             logger.info(
-                "HCU DeepEP HT raised %s %d -> %d for sms=%d, ep=%d, hidden_bytes=%d",
+                "HCU DeepEP HT sized %s %d -> %d for sms=%d, ep=%d, hidden_bytes=%d",
                 key,
                 current,
                 target,

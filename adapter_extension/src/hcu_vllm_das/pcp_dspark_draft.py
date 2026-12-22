@@ -81,6 +81,11 @@ def draft_config(cfg):
     return result
 
 
+def is_pcp_draft(cfg):
+    extra = getattr(cfg, 'additional_config', None) or {}
+    return isinstance(extra, dict) and isinstance(extra.get(_KEY), dict)
+
+
 def needs_isolated_ht_buffer(cfg):
     extra = getattr(cfg, 'additional_config', None) or {}
     marker = extra.get(_KEY)
