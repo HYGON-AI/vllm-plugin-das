@@ -147,7 +147,7 @@ class PatchRegistry:
                 if existing.targets != target_tuple:
                     raise ValueError(
                         f"patch id {display_path(patch_id)!r} is already bound to "
-                        f"{existing.targets!r}, not {target_tuple!r}"
+                        f"{display_path(existing.targets)}, not {display_path(target_tuple)}"
                     )
                 return existing
             record = PatchRecord(
@@ -330,8 +330,8 @@ class PatchRegistry:
         patch_id = self._validate_patch_id(patch_id)
         try:
             return self._records[patch_id]
-        except KeyError as exc:
-            raise KeyError(f"patch {display_path(patch_id)!r} has not been declared") from exc
+        except KeyError:
+            raise KeyError(f"patch {display_path(patch_id)!r} has not been declared") from None
 
     def _finish(self, patch_id: str, record: PatchRecord) -> None:
         self._records[patch_id] = record
