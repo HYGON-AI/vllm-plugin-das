@@ -60,7 +60,8 @@ ARG TORCH_VERSION
 RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
     && pip install --no-cache-dir ninja wheel setuptools \
     && pip install --no-cache-dir ray[data,train,tune,serve] -i https://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com \
-    && pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty \
+    && { pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty >/dev/null 2>&1 || { \
+        echo "Failed to install the HCU management dependency" >&2; exit 1; }; } \
     && pip install --no-cache-dir cupy \
     && das-install --pre vllm==${VLLM_VERSION} ${TORCH_TAG} \
     && das-install --pre vllm-hcu==${VLLM_VERSION} ${TORCH_TAG} \
