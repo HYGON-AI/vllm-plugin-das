@@ -130,6 +130,12 @@ def make_mori_ll_prepare(moe, descriptor, routing_tables, config):
     _check_quant(descriptor)
     if config is None or not is_hy4(config.model_config.hf_config):
         raise ValueError("MORI EP-LL is available only for HY4 CT W4A8")
+    # vLLM queries the native DeepEP buffer for EP faults. MORI never creates it.
+    if config.parallel_config.enable_fault_tolerance:
+        raise ValueError(
+            "MORI EP-LL does not support --enable-fault-tolerance. "
+            "Set HCU_VLLM_HY4_MORI_LL=0 to use DeepEP with fault tolerance."
+        )
     parallel = moe.moe_parallel_config
     kv = config.kv_transfer_config
     if (parallel.all2all_backend != "deepep_low_latency"

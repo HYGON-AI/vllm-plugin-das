@@ -28,12 +28,13 @@ def spec():
     quant = NS(quant_dtype=torch.int8, per_act_token_quant=True, block_shape=None)
     config = NS(model_config=NS(hf_config=NS(model_type="hy_v4")),
                 kv_transfer_config=NS(kv_role="kv_consumer"),
-                parallel_config=NS(use_ubatching=False))
+                parallel_config=NS(use_ubatching=False, enable_fault_tolerance=False))
     return NS(moe=moe, parallel=parallel, quant=quant, config=config)
 
 
 @pytest.mark.parametrize("value", [None, "0"])
-def test_native_ll_without_mori(monkeypatch, spec, value):
+@pytest.mark.parametrize("fault_tolerance", [False, True])
+def test_native_ll_without_mori(monkeypatch, spec, value, fault_tolerance):
     if value is None:
         monkeypatch.delenv(FLAG, raising=False)
     else:
@@ -48,7 +49,10 @@ def test_native_ll_without_mori(monkeypatch, spec, value):
     factory = Mock(return_value=native)
     monkeypatch.setattr(runtime, "native_make_prepare_finalize", factory)
 
-    result = runtime.make_prepare(spec.moe, spec.quant, None)
+    spec.config.parallel_config.enable_fault_tolerance = fault_tolerance
+    config = spec.config if fault_tolerance else None
+    result = runtime.make_prepare(spec.moe, spec.quant, None, config)
+    assert spec.config.parallel_config.enable_fault_tolerance is fault_tolerance
     factory.assert_called_once()
     assert isinstance(result, runtime.HcuCTLLPrepareAndFinalize)
     assert result.buffer is buffer
@@ -58,6 +62,7 @@ def test_native_ll_without_mori(monkeypatch, spec, value):
     ("config.model_config.hf_config.model_type", "other", "only for HY4"),
     ("config.kv_transfer_config.kv_role", "kv_producer", "Decode"),
     ("config.parallel_config.use_ubatching", True, "no DBO"),
+    ("config.parallel_config.enable_fault_tolerance", True, "--enable-fault-tolerance"),
     ("parallel.all2all_backend", "deepep_high_throughput", "DeepGEMM LL"),
     ("moe.moe_backend", "triton", "DeepGEMM LL"),
     ("parallel.dp_size", 8, "DP16"),
