@@ -53,6 +53,7 @@ def activate(context):
         digest = sha256()
         for module in (qwen4_channel_int8, channel_kv_cache, qwen4_qsa):
             digest.update(Path(module.__file__).read_bytes())
+        digest.update((Path(__file__).parent / "qwen4" / "model.py").read_bytes())
         policy = f"{QUANTIZATION}:{version('flash-attn')}:{digest.hexdigest()}"
         config = qwen4_channel_int8.Qwen4ChannelInt8Config
         try:

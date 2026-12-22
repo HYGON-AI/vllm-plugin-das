@@ -56,9 +56,47 @@ def _reserve_ht_workspace(moe):
     manager.get_simultaneous(((shared,), moe.in_dtype), (intermediate, moe.in_dtype))
 
 
-class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
-    def __init__(self, moe, config):
+class SlimQuantMethodBase(FusedMoEMethodBase):
+    """Shared Core loader for signed channel weights, before backend packing."""
+
+    def __init__(self, moe):
         require_update_preflight()
+        super().__init__(moe)
+        self._weights = None
+        self._failed = False
+
+    def maybe_roundup_sizes(self, hidden_size, intermediate_size_per_partition, act_dtype, moe_parallel_config):
+        if (hidden_size, intermediate_size_per_partition) != (4096, 2048):
+            raise ValueError("V4 SlimQuant is qualified only for H4096/I2048")
+        return hidden_size, intermediate_size_per_partition
+
+    def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition,
+                       params_dtype, **extra_weight_attrs):
+        if self._weights is not None:
+            raise RuntimeError("V4 packed expert parameters already exist")
+        if (num_experts, hidden_size, intermediate_size_per_partition) != (32, 4096, 2048):
+            raise ValueError("V4 SlimQuant requires 32 local experts, H4096/I2048")
+        if layer.global_num_experts != 256 or layer.apply_router_weight_on_input:
+            raise ValueError("V4 SlimQuant requires 256 routed experts and output routing weights")
+        self._weights = SlimQuantWeights(layer, num_experts, hidden_size,
+                                        intermediate_size_per_partition,
+                                        extra_weight_attrs.get("weight_loader"), extra_weight_attrs)
+
+    def validate_weight_update(self, layer, *, operation):
+        raise RuntimeError(f"V4 packed experts do not support {operation}; restart the worker")
+
+    def get_fused_moe_quant_config(self, layer):
+        if self._weights is None:
+            return None
+        return FusedMoEQuantConfig.make(
+            torch.int8, weight_dtype="int4", per_act_token_quant=True,
+            per_out_ch_quant=False, block_shape=None, gemm1_clamp_limit=10,
+            w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
+        )
+
+
+class HcuDSV4SlimQuantMoEMethod(SlimQuantMethodBase):
+    def __init__(self, moe, config):
         super().__init__(moe)
         from ..dspark_agrs import is_owned_draft
 
@@ -97,8 +135,6 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
         self._config = config
         self._backend = backend
         self._local_ep = local_ep
-        self._weights = None
-        self._failed = False
         if self._pro_tp16:
             self._ops = None
             return
@@ -112,41 +148,25 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
             if (hidden_size, intermediate_size_per_partition) != (7168, 192):
                 raise ValueError("V4 Pro TP16 requires H7168/I192")
             return hidden_size, intermediate_size_per_partition
-        if (hidden_size, intermediate_size_per_partition) != (4096, 2048):
-            raise ValueError("V4 SlimQuant is qualified only for H4096/I2048")
-        return hidden_size, intermediate_size_per_partition
+        return super().maybe_roundup_sizes(
+            hidden_size, intermediate_size_per_partition, act_dtype, moe_parallel_config,
+        )
 
     def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition,
                        params_dtype, **extra_weight_attrs):
+        if not self._pro_tp16:
+            return super().create_weights(
+                layer, num_experts, hidden_size, intermediate_size_per_partition,
+                params_dtype, **extra_weight_attrs,
+            )
         if self._weights is not None:
             raise RuntimeError("V4 packed expert parameters already exist")
-        if self._pro_tp16:
-            if ((num_experts, hidden_size, intermediate_size_per_partition) != (384, 7168, 192)
-                    or layer.global_num_experts != 384 or layer.apply_router_weight_on_input):
-                raise ValueError("V4 Pro TP16 requires 384 experts and output routing weights")
-            self._weights = SlimQuantWeights(
-                layer, num_experts, hidden_size, intermediate_size_per_partition,
-                extra_weight_attrs.get("weight_loader"), extra_weight_attrs, tp_size=16,
-            )
-            return
-        if (num_experts, hidden_size, intermediate_size_per_partition) != (32, 4096, 2048):
-            raise ValueError("V4 SlimQuant requires 32 local experts, H4096/I2048")
-        if layer.global_num_experts != 256 or layer.apply_router_weight_on_input:
-            raise ValueError("V4 SlimQuant requires 256 routed experts and output routing weights")
-        self._weights = SlimQuantWeights(layer, num_experts, hidden_size,
-                                        intermediate_size_per_partition,
-                                        extra_weight_attrs.get("weight_loader"), extra_weight_attrs)
-
-    def validate_weight_update(self, layer, *, operation):
-        raise RuntimeError(f"V4 packed experts do not support {operation}; restart the worker")
-
-    def get_fused_moe_quant_config(self, layer):
-        if self._weights is None:
-            return None
-        return FusedMoEQuantConfig.make(
-            torch.int8, weight_dtype="int4", per_act_token_quant=True,
-            per_out_ch_quant=False, block_shape=None, gemm1_clamp_limit=10,
-            w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
+        if ((num_experts, hidden_size, intermediate_size_per_partition) != (384, 7168, 192)
+                or layer.global_num_experts != 384 or layer.apply_router_weight_on_input):
+            raise ValueError("V4 Pro TP16 requires 384 experts and output routing weights")
+        self._weights = SlimQuantWeights(
+            layer, num_experts, hidden_size, intermediate_size_per_partition,
+            extra_weight_attrs.get("weight_loader"), extra_weight_attrs, tp_size=16,
         )
 
     def process_weights_after_loading(self, layer):

@@ -1,5 +1,6 @@
 """CPU admission contracts for the public INT8 owner; no hardware acceptance."""
 
+from dataclasses import replace
 from pathlib import Path
 import subprocess
 import sys
@@ -202,6 +203,34 @@ def test_static_ep2_config_is_admitted_for_qualified_bf16_geometry(qualified_ep2
     actual = ep_config()
     assert config_rejection(actual) is None
     assert HcuAiterInt8Experts._supports_parallel_config(actual.moe_parallel_config)
+
+
+@pytest.mark.parametrize('size,experts,hidden,width,topk', [
+    (4, 256, 3072, 1024, 8),
+    (4, 128, 4096, 1536, 8),
+    (8, 512, 4096, 1024, 10),
+    (8, 160, 6144, 2560, 8),
+])
+def test_bw1000_qwen_int8_ep_profiles(monkeypatch, size, experts, hidden, width, topk):
+    from hcu_vllm_das.moe import int8_experts
+
+    parallel = replace(ep_config().moe_parallel_config, ep_size=size, ep_rank=size - 1)
+    actual = config(num_experts=experts, num_logical_experts=experts,
+                    num_local_experts=experts // size, experts_per_token=topk,
+                    hidden_dim=hidden, intermediate_size=width, moe_parallel_config=parallel)
+    monkeypatch.setattr(int8_experts, '_device_architecture', lambda: 'gfx936')
+    assert config_rejection(actual) is None
+    assert int8_experts.HcuAiterInt8Experts._supports_parallel_config(parallel)
+    for changes in (dict(in_dtype=torch.float16), dict(num_local_experts=1),
+                    dict(moe_backend='auto'), dict(experts_per_token=10 if topk == 8 else 8),
+                    dict(intermediate_size=width + 128)):
+        assert config_rejection(replace(actual, **changes)) is not None
+    for changes in (dict(ep_rank=-1), dict(ep_rank=size), dict(tp_size=2),
+                    dict(enable_eplb=True), dict(all2all_backend='passthrough')):
+        other = replace(parallel, **changes)
+        assert config_rejection(replace(actual, moe_parallel_config=other)) is not None
+    monkeypatch.setattr(int8_experts, '_device_architecture', lambda: 'gfx938')
+    assert config_rejection(actual) is not None
 
 
 @pytest.mark.parametrize('assigned_arch', ['gfx936', 'gfx938', 'gfx942'])

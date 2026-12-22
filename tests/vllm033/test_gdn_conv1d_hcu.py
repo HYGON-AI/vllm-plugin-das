@@ -3,10 +3,9 @@
 
 """Qwen3.5 GDN causal conv1d provider: ownership, gating and numerics.
 
-Core's Triton ``causal_conv1d_fn`` returns all zeros on this platform, so the
-provider is a correctness requirement rather than an optimization. The live
-case therefore compares against Core's own CPU implementation, which is the
-only independent reference that agrees with a plain PyTorch derivation.
+Use Core's CPU implementation as the independent reference for both the
+optional provider and the large-stride fallback. Some HCU builds have
+returned all zeros from Triton, so a device-to-device comparison is insufficient.
 """
 
 from __future__ import annotations
@@ -62,6 +61,47 @@ def _track_native(monkeypatch, provider):
         return native(*args, **kwargs)
     monkeypatch.setattr(provider, "_hcu_conv1d_fn", lambda: tracked)
     return calls
+
+
+def test_large_blnhc_state_uses_core_without_wrapping(monkeypatch):
+    import torch
+    from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
+        causal_conv1d_fn_cpu,
+    )
+
+    provider, gdn = _provider_and_module(monkeypatch, enabled=True)
+    if torch.cuda.mem_get_info()[0] < 10 * 2**30:
+        pytest.skip("requires an 8 GiB strided BF16 state view")
+    monkeypatch.setattr(provider, "_hcu_conv1d_fn",
+                        lambda: pytest.fail("unsafe HCU offset"))
+    assert provider.install()
+    torch.manual_seed(318)
+    # Qwen Flash-Next BLNHC. Slot 210 crosses 2**32 BF16 elements.
+    stride = 20_471_808
+    dim = 10_240
+    x = torch.randn(90, dim, dtype=torch.bfloat16).T
+    weight = torch.randn(dim, 4, dtype=x.dtype) * 0.25
+    lengths = torch.tensor([0, 26, 90], dtype=torch.int32)
+    initial = torch.tensor([False, True])
+    slots = torch.tensor([209, 210], dtype=torch.int32)
+    states = torch.empty_strided(
+        (211, dim, 3), (stride, 1, dim), device="cuda", dtype=x.dtype
+    )
+    reference = torch.randn(3, 3, dim, dtype=x.dtype).transpose(1, 2)
+    states[209:].copy_(reference[1:])
+    expected = causal_conv1d_fn_cpu(
+        x, weight, None, conv_states=reference, query_start_loc=lengths,
+        cache_indices=torch.tensor([1, 2], dtype=torch.int32),
+        has_initial_state=initial, activation="silu",
+    )
+    actual = gdn.causal_conv1d_fn(
+        x.cuda(), weight.cuda(), None, states, lengths.cuda(),
+        cache_indices=slots.cuda(), has_initial_state=initial.cuda(),
+        activation="silu",
+    )
+    torch.testing.assert_close(actual.cpu().float(), expected.float(),
+                               rtol=4e-2, atol=4e-2)
+    assert torch.equal(states[209:].cpu(), reference[1:])
 
 
 def test_disabled_switch_leaves_core_symbol_untouched(

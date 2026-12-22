@@ -9,6 +9,7 @@ from functools import partial
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _MASTER_SWITCH = "VLLM_HCU_USE_CUSTOM_OPS"
+_MHC_TILELANG_SWITCH = "VLLM_HCU_USE_AITER_TILELANG_MHC"
 WO_A_TOKEN_MAJOR_SWITCH = "HCU_VLLM_WO_A_TOKEN_MAJOR"
 _RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_RMS_NORM"
 _RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_ENABLED"
@@ -76,6 +77,13 @@ def distill_qwen_nn_enabled() -> bool:
     master = optional_custom_ops_allowed()
     nn_enabled = _flag("VLLM_USE_NN", default=True)
     return master and nn_enabled
+
+
+def _mhc_tilelang_enabled() -> bool:
+    """Keep strict Core validation and cache keys aligned with Adapter policy."""
+    from hcu_adapter.infra import hcu_env
+
+    return optional_custom_ops_allowed() and hcu_env.enabled(_MHC_TILELANG_SWITCH)
 
 
 def rms_norm_enabled() -> bool:
@@ -352,9 +360,17 @@ def register_compile_factors(vllm_envs: object) -> None:
         _GDN_DECODE_BACKEND_COMPILE_FACTOR: gdn_decode_compile_identity,
         _GDN_MODEL_ROUTING_COMPILE_FACTOR: gdn_model_routing_compile_identity,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
-        # Ray DP forwards registered variable names from the driver's
-        # environment. Register the actual switch with the normalized getter.
+        # Core validates public names and Ray forwards registered variables.
+        # Use the same effective getters as the compile factors so a disabled
+        # master masks child settings in the cache key as well as dispatch.
         _MASTER_SWITCH: optional_custom_ops_allowed,
+        _MHC_TILELANG_SWITCH: _mhc_tilelang_enabled,
+        _RMS_NORM_SWITCH: rms_norm_enabled,
+        _GEMMA_RMS_NORM_SWITCH: gemma_rms_norm_enabled,
+        _RMS_NORM_GATED_SWITCH: rms_norm_gated_enabled,
+        _CAUSAL_CONV1D_SWITCH: causal_conv1d_enabled,
+        _GDN_PREFILL_BACKEND_SWITCH: gdn_prefill_backend,
+        _GDN_DECODE_BACKEND_SWITCH: gdn_decode_backend,
         _SHARED_OVERLAP_SWITCH: shared_expert_overlap_mode,
         "VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE": shared_expert_overlap_mode,
         **_DSV41_PREFILL_OVERRIDES,

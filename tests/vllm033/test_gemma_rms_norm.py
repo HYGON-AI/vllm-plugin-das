@@ -11,8 +11,9 @@ kernel numerics. No implementation is copied into the test.
 
 from __future__ import annotations
 
-import pytest
+import multiprocessing
 
+import pytest
 
 
 SUPPORTED_LIVE_ARCHITECTURES = frozenset({"gfx936", "gfx938"})
@@ -72,22 +73,34 @@ def test_disabled_switch_falls_back_to_official_forward(
 def test_master_switch_off_disables_gemma_kernel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The Adapter freezes the master policy at registration. Changing it in
+    # a live process invalidates its health checks for all subsequent tests.
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "1")
+    child = multiprocessing.get_context("spawn").Process(target=_check_master_off)
+    child.start()
+    try:
+        child.join(timeout=180)
+        assert child.exitcode == 0, f"Gemma master-off probe: {child.exitcode=}"
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+        child.close()
+
+
+def _check_master_off() -> None:
     import torch
 
     from hcu_vllm_das.environment import gemma_rms_norm_enabled
 
     VllmConfig, set_config, GemmaRMSNorm, _ = _loaded_layers()
-
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "1")
     assert gemma_rms_norm_enabled() is False
 
     with set_config(VllmConfig()):
         layer = GemmaRMSNorm(256)
         value = torch.randn((4, 256), dtype=torch.float32)
         torch.testing.assert_close(layer.forward_hip(value), layer.forward_native(value))
-
-
 
 
 def test_keyword_only_gemma_provider_returns_owned_output(monkeypatch):

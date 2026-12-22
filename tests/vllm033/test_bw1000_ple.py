@@ -29,6 +29,22 @@ def test_channel_int8_requires_consistent_shards():
     assert type(method) is ple.Qwen4ExpPLEChannelFp8EmbeddingMethod
 
 
+@pytest.mark.parametrize("field,value", [
+    ("strategy", "tensor"), ("dynamic", True), ("symmetric", False),
+    ("block_structure", [1, 128]), ("format", "pack-quantized"),
+])
+def test_inferred_int8_rejects_unsupported_storage(field, value):
+    weights = QuantizationArgs(num_bits=8, type="int", strategy="channel", symmetric=True)
+    scheme = {"weights": weights, "format": "int-quantized"}
+    if field == "format":
+        scheme[field] = value
+    else:
+        scheme["weights"] = weights.model_copy(update={field: value})
+    config = SimpleNamespace(get_scheme_dict=lambda linear, layer_name: scheme)
+    with pytest.raises(ValueError, match="uniform channelwise INT8"):
+        ple._compressed_tensors_embedding_method(config, "test", 2, infer_int8=True)
+
+
 @pytest.fixture
 def int8_table(monkeypatch):
     from vllm.model_executor import parameter

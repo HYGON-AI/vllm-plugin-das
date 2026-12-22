@@ -1,5 +1,6 @@
 """Scoped v0.28 BoltOps whole-call fallback for MiniMax M2.5 INT8 EP8."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
 from hashlib import sha256
@@ -26,6 +27,7 @@ from .int8_identity import FrozenFiles
 _MODULE = 'boltops.fused_moe.triton.fused_moe'
 _ACTIVE = WeakSet()
 _BIND_LOCK = RLock()
+_DISCOVERY_LOCK = RLock()
 _FAILED_IDENTITY = None
 _VERIFIED_CACHES = {}
 # Values passed by _triton_fallback on the symmetric, dynamic INT8 EP8 path.
@@ -123,8 +125,15 @@ def _capture_package():
     return root, files, identity
 
 
-@cache
 def _discovery():
+    # Concurrent cache misses can capture equal but distinct identities. Lock
+    # around both lookup and publication, not the subsequent vendor imports.
+    with _DISCOVERY_LOCK:
+        return _cached_discovery()
+
+
+@cache
+def _cached_discovery():
     """Freeze success or failure before publishing the shared INT8 backend."""
     if not optional_custom_ops_allowed():
         return None, MappingProxyType({}), None
@@ -258,7 +267,11 @@ class _FrozenNamespaceLoader(NamespaceLoader):
 
 
 class _LazyImports:
-    binding = None
+    def __init__(self):
+        self.lock = RLock()
+        self.users = 0
+        self.binding = None
+        self.installed_here = False
 
     def find_spec(self, fullname, path=None, target=None):
         global _FAILED_IDENTITY
@@ -312,6 +325,47 @@ def active_identity_healthy():
         logging.getLogger(__name__).error('%s', str(error))
         return False
     return True
+
+
+@contextmanager
+def _verified_imports(identity):
+    # Registration and preflight can overlap and exit in either order.
+    # Never hold the state lock across imports (or acquire _BIND_LOCK here).
+    guard = _LAZY_IMPORTS
+    with guard.lock:
+        if any(item is not None and item is not identity
+               for item in (guard.binding, _live_identity())):
+            raise RuntimeError('MiniMax conflicting BoltOps identity; restart the process')
+        if not guard.users:
+            guard.binding = identity
+            guard.installed_here = guard not in sys.meta_path
+            if guard.installed_here:
+                sys.meta_path.insert(0, guard)
+        elif guard not in sys.meta_path:
+            raise RuntimeError('BoltOps lazy import guard was removed')
+        guard.users += 1
+    try:
+        yield
+    finally:
+        with guard.lock:
+            guard.users -= 1
+            if not guard.users:
+                guard.binding = None
+                if guard.installed_here and _live_identity() is None and guard in sys.meta_path:
+                    sys.meta_path.remove(guard)
+                guard.installed_here = False
+
+
+@contextmanager
+def verified_imports():
+    """Verify vendor modules that INT8 registration itself imports."""
+    identity = _discovery()[2]
+    if identity is None:
+        yield
+        return
+    _require_healthy(identity)
+    with _verified_imports(identity):
+        yield
 
 
 def target_geometry(config, architecture):
@@ -545,17 +599,9 @@ def _prepare_locked():
     # Registration and expert construction can be far apart. Install the
     # source guard before checking for intervening imports, including __init__.
     _validate_identity(identity)
-    _LAZY_IMPORTS.binding = identity
-    installed = _LAZY_IMPORTS not in sys.meta_path
-    if installed:
-        sys.meta_path.insert(0, _LAZY_IMPORTS)
-    try:
+    with _verified_imports(identity):
         _reject_unverified_imports(identity)
         return _bind_entry(root, files, identity)
-    finally:
-        _LAZY_IMPORTS.binding = None
-        if installed and _live_identity() is None and _LAZY_IMPORTS in sys.meta_path:
-            sys.meta_path.remove(_LAZY_IMPORTS)
 
 
 def _bind_entry(root, files, identity):

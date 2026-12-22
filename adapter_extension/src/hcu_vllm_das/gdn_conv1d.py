@@ -30,6 +30,7 @@ from .gdn_installation import installation
 _OWNER = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
 _CANONICAL = "vllm.model_executor.layers.mamba.ops.causal_conv1d"
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_MAX_STATE_OFFSET = (1 << 32) - 1
 _UNSUPPORTED_ACTIVATION = object()
 _installed = None
 _installing = False
@@ -117,6 +118,16 @@ def _claims(x, weight, bias, conv_states, query_start_loc, cache_indices,
         or (conv_states.stride(1) != 1 and conv_states.stride(2) != 1)
     ):
         return False
+    if conv_states is not None:
+        # The HCU kernel wraps state offsets at 2**32 elements. BLNHC
+        # interleaves layers, so numel() can be small even when the stride
+        # between blocks is very large. Bound the entire view without
+        # synchronizing on the device's cache indices during graph capture.
+        last = sum((size - 1) * stride for size, stride in zip(
+            conv_states.shape, conv_states.stride()
+        ))
+        if last > _MAX_STATE_OFFSET:
+            return False
     if has_initial_state is not None and (
         conv_states is None or not _matches(has_initial_state, x, 1, torch.bool)
         or has_initial_state.numel() != batch or not has_initial_state.is_contiguous()
