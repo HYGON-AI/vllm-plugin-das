@@ -6,12 +6,13 @@
 
 ```bash
 set -eu
+lock="$PWD/experiments/hy4_tp8/run_tp8.lock"
 w=$(mktemp -d /opt/hy4-dfly.XXXXXX)
 cp -a experiments/hy4_tp8/. "$w/"
 cp -a /usr/local/lib/python3.12/site-packages/hcu_vllm_das "$w/"
 cd "$w"
 patch -F0 -p1 < dfly/dfly.patch
-flock -n /home/shantf/hy4_test/xiabo/033/1222_tp8/run_tp8.lock bash cudagraph/serve_tp8_cudagraph.sh
+flock -n -E 75 "$lock" bash cudagraph/serve_tp8_cudagraph.sh
 ```
 
 主模型 FULL_DECODE_ONLY，草稿模型 eager，每次提议 5 个 token。

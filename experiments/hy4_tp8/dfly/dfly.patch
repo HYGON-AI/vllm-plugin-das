@@ -11,7 +11,7 @@
  class HYV4TP8ForCausalLM(HYV4ForCausalLM):
 --- a/cudagraph/hy4_tp8_graph.py
 +++ b/cudagraph/hy4_tp8_graph.py
-@@ -26,7 +26,9 @@
+@@ -20,7 +20,9 @@
          or config.compilation_config.mode.name != "NONE"
          or config.kernel_config.moe_backend != "aiter"
          or config.kv_transfer_config is not None
@@ -78,7 +78,7 @@
 +export HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES=hy4-ct-w4a8,hy4-vl,hy4-dfly
  export VLLM_USE_V2_MODEL_RUNNER=1
  export VLLM_WORKER_MULTIPROC_METHOD=spawn
- export VLLM_HCU_USE_CUSTOM_OPS=1
+ export VLLM_HCU_USE_CUSTOM_OPS="${VLLM_HCU_USE_CUSTOM_OPS-1}"
 @@ -23,8 +23,8 @@
    --dtype bfloat16 \
    --quantization hcu_hy4_tp8_graph_w4a8 \

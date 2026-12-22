@@ -3,14 +3,8 @@ import torch
 from hcu_vllm_das.hy4_constructor import bind_constructor
 from hcu_vllm_das.models.hy4_standard.vl_model import HYV4VLForConditionalGeneration
 from hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe import HYV4FlashAiterW4A8Method
-from hcu_vllm_das.models.hy_v4_flash.quantization import (
-    _validate_aiter_w4a8_weight_residency,
-    validate_flash_quant_parallelism,
-)
-from hcu_vllm_das.models.hy_v4_flash.w4a8 import (
-    HYV4FlashChannelW4A8Method,
-    HYV4FlashW4A8Config,
-)
+from hcu_vllm_das.models.hy_v4_flash.quantization import validate_flash_quant_parallelism
+from hcu_vllm_das.models.hy_v4_flash.w4a8 import HYV4FlashW4A8Config
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
 from hy4_tp8_model import HY4TP8W4A8Config, HYV4TP8VLForConditionalGeneration
@@ -46,32 +40,17 @@ class HYV4TP8GraphVLForConditionalGeneration(HYV4TP8VLForConditionalGeneration):
     )
 
 
-_create_graph_weights = bind_constructor(
-    HYV4FlashChannelW4A8Method.create_weights,
-    {"validate_w4a8_execution": validate_graph_execution},
-)
-
-
 class TP8GraphAiterMethod(HYV4FlashAiterW4A8Method):
-    def create_weights(self, layer, *args, **kwargs):
-        from vllm.config import get_current_vllm_config
-
-        self._raw_offload = _validate_aiter_w4a8_weight_residency(get_current_vllm_config())
+    def _admit_graph(self, config):
         if self._raw_offload:
             raise ValueError("The TP8 graph experiment requires resident expert weights")
-        return _create_graph_weights(self, layer, *args, **kwargs)
+        return validate_graph_execution(config)
 
-    def process_weights_after_loading(self, layer):
-        properties = torch.cuda.get_device_properties(layer.w13_weight_packed.device)
+    def _check_graph_worker(self, device):
+        properties = torch.cuda.get_device_properties(device)
         arch = properties.gcnArchName.split(":")[0]
         if (self.moe.tp_size, arch, properties.multi_processor_count) != (8, "gfx938", 64):
             raise ValueError("This capture experiment targets gfx938/64CU TP8")
-        # Reuse AITER's resident INT4 packing before the local capture experiment.
-        self._graph_admitted = False
-        try:
-            super().process_weights_after_loading(layer)
-        finally:
-            self._graph_admitted = True
 
 
 class HY4TP8GraphW4A8Config(HY4TP8W4A8Config):
