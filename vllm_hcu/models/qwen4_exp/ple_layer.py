@@ -543,7 +543,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             (ngram_ids.shape[0], self.embedding_dim),
             dtype=self.ngram_embedding.params_dtype,
         )
-        torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding(
+        _run_ngram_embedding(
             ngram_ids,
             output,
             self.layer_name,
@@ -957,7 +957,22 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         return gated_output
 
 
-def qwen4_exp_amd_ple_ngram_embedding(
+_NGRAM_OP = "qwen4_exp_amd_ple_ngram_embedding"
+
+
+def _run_ngram_embedding(
+    ngram_ids: torch.Tensor, output: torch.Tensor, layer_name: str
+) -> None:
+    try:
+        getattr(torch.ops.vllm, _NGRAM_OP)(ngram_ids, output, layer_name)
+    except Exception as exc:
+        from vllm_hcu.patch._diagnostics import check_failure
+
+        check_failure(exc)
+        raise
+
+
+def _ngram_embedding_impl(
     ngram_ids: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
@@ -986,8 +1001,8 @@ def qwen4_exp_ple_short_conv(
 
 
 direct_register_custom_op(
-    op_name="qwen4_exp_amd_ple_ngram_embedding",
-    op_func=qwen4_exp_amd_ple_ngram_embedding,
+    op_name=_NGRAM_OP,
+    op_func=_ngram_embedding_impl,
     mutates_args=["output"],
 )
 
