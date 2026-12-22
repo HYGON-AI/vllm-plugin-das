@@ -67,6 +67,34 @@ def _load_initial_shard(param, loaded_weight, weight_name, shard_id, expert_id,
     return loaded if return_success else None
 
 
+def _guard_empty_reload(layer):
+    from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+
+    # Core 0.33 restores old kernel tensors for an empty layer and skips
+    # process_weights_after_loading. Its last step on both paths is reset().
+    # Scope the check to this layer's record, never the shared Core class.
+    info = get_layerwise_info(layer)
+    reset = info.reset
+    if getattr(reset, "_minimax_checked", False):
+        return
+    # Core holds records in a weak-key dictionary. Do not retain the layer.
+    name = getattr(layer, "layer_name", "MiniMax M2.5")
+
+    def checked_reset():
+        missing = (
+            info.kernel_tensors is not None and info.can_load() and info.load_numel == 0
+        )
+        reset()
+        if missing:
+            raise RuntimeError(
+                f"MiniMax M2.5 missing expert layer {name} during checkpoint reload. "
+                "Reload the complete model before serving."
+            )
+
+    checked_reset._minimax_checked = True
+    info.reset = checked_reset
+
+
 def _validate_expert_shards(keys, num_experts):
     # Core can finalize a short layer to allow for padding. TP8 has every
     # expert locally and requires one weight and one scale for each projection.
@@ -317,6 +345,7 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
                 "Load the original checkpoint with --load-format auto."
             )
         super().create_weights(layer, *args, **kwargs)
+        _guard_empty_reload(layer)
         self._direct_load = load_format == "dummy"
         if not self._direct_load:
             for name in _EXPERT_PARAMS:

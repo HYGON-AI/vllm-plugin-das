@@ -980,7 +980,10 @@ with no layout tag, and Core permits short tensors. Do not use
 Each expert projection must cover the full unpadded TP8 input before slicing.
 W1 and W3 split by row, W2 splits by column, and W2 channel scales are
 replicated. Weights use E4M3FN. Channel scales accept FP16, BF16 or FP32
-and load into FP32 storage.
+and load into FP32 storage. Test a checkpoint missing an entire expert layer
+through Core's layerwise finalizer. Core 0.33 skips the quantization callback
+in that case, so the layer's reload record must reject reuse of old weights.
+After a failed in-place reload, reload the full model before serving.
 
 The `MiniMax-M2.5-Channel-FP8-w8a8` checkpoint uses channel-FP8 expert
 weights, token-FP8 activations, BF16 gated SiLU, 256 experts and top-8 routing.

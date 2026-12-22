@@ -128,7 +128,7 @@ def test_reject_sharded_state_before_allocating_or_packing(monkeypatch, fmt):
 @pytest.mark.parametrize("load_format", ["auto", "dummy"])
 def test_initial_loader_records_only_successful_writes(monkeypatch, load_format):
     method = object.__new__(candidate.MiniMaxM2ChannelMethod)
-    layer = SimpleNamespace()
+    layer = torch.nn.Module()
     loader = Mock(side_effect=[False, True, True])
 
     def create(self, layer, **kwargs):
@@ -293,6 +293,51 @@ def test_missing_update_preflight_rejected_before_loading(monkeypatch):
     monkeypatch.setattr(candidate, "require_update_preflight", Mock(side_effect=RuntimeError))
     with pytest.raises(RuntimeError, match="Core weight update preflight"):
         candidate.MiniMaxM2ChannelMethod(None, None, None)
+
+
+@pytest.mark.parametrize("load_format", ["auto", "dummy"])
+def test_core_rejects_entire_missing_expert_layer(monkeypatch, load_format):
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    def create(self, layer):
+        for name in candidate._EXPERT_PARAMS:
+            param = torch.nn.Parameter(torch.ones(1))
+            param.weight_loader = Mock()
+            layer.register_parameter(name, param)
+
+    monkeypatch.setattr(candidate.CompressedTensorsW8A8Fp8MoEMethod,
+                        "create_weights", create, raising=False)
+    config = SimpleNamespace(load_config=SimpleNamespace(load_format=load_format))
+    monkeypatch.setattr(candidate, "get_current_vllm_config_or_none", lambda: config)
+    layer = torch.nn.Module()
+    layer.layer_name = "layers.3.experts"
+    method = object.__new__(candidate.MiniMaxM2ChannelMethod)
+    method.create_weights(layer)
+    info = layerwise.get_layerwise_info(layer)
+    owners = dict(layer.named_parameters())
+
+    # Core resets completed layers again during finalization. Neither reset
+    # should disarm validation for a later checkpoint.
+    info.kernel_tensors = (owners, {})
+    info.load_numel = info.load_numel_total = 4
+    info.reset()
+    layerwise.finalize_layerwise_reload(layer, config)
+
+    for target in (torch.nn.Module(), layer, layer):
+        state = layerwise.get_layerwise_info(target)
+        state.kernel_tensors = (owners, {})
+        state.load_numel_total = 4
+        for name in owners:
+            target.register_parameter(name, torch.nn.Parameter(torch.empty(1, device="meta")))
+        # No loader was called. Core restores the old owners without invoking
+        # process_weights_after_loading, including on the unguarded layer.
+        if target is layer:
+            with pytest.raises(RuntimeError, match="missing expert layer.*layers.3.experts"):
+                layerwise.finalize_layerwise_reload(target, config)
+        else:
+            layerwise.finalize_layerwise_reload(target, config)
+        assert not state.can_load()
+        assert all(getattr(target, name) is owner for name, owner in owners.items())
 
 
 def test_reject_kernel_reload_before_mutation(monkeypatch):
