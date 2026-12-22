@@ -88,6 +88,14 @@ def test_selector_configuration_is_valid() -> None:
     assert "accuracy-gfx936" in jobs
     assert "deepseek-tp-ep" in jobs
     assert "single-node-topology" in jobs
+    kv_requirements = jobs["kv-transfer"]["requirements"]
+    assert kv_requirements == [
+        {
+            "kind": "model",
+            "env": "VLLM_HCU_KV_TRANSFER_MODEL",
+            "relative": "Qwen/Qwen3-4B",
+        }
+    ]
 
 
 def test_v0281_contract_job_deselects_v0251_only_bootstrap_tests() -> None:

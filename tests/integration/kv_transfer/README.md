@@ -5,7 +5,7 @@ belongs in `tests/distributed/multi_node/`; model-free metadata and scheduler
 state contracts remain under `runtime_patch/`.
 
 The initial coverage starts a real vLLM engine with `ExampleConnector`,
-`qwen3/Qwen3-4B`, and a local shared-storage directory under
+`Qwen/Qwen3-4B`, and a local shared-storage directory under
 `/tmp/vllm-hcu-integration/kv-transfer`, then runs a short generation request.
 
 `ExampleConnector` does not support HMA, so the test intentionally uses a
