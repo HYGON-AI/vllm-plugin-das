@@ -46,9 +46,17 @@ def can_run(kwargs: dict[str, Any], layout: str) -> bool:
     )
 
 
+def kv_offsets(cuq: torch.Tensor, seq_lens: torch.Tensor) -> torch.Tensor:
+    """Use actual device lengths, including cached prefixes, never host bounds."""
+    cuk = torch.zeros_like(cuq)
+    torch.cumsum(seq_lens, dim=0, out=cuk[1:])
+    return cuk
+
+
 def run(
     vendor: Callable[..., Any], kwargs: dict[str, Any], layout: str,
     total_k_bound: int | None = None,
+    cuk: torch.Tensor | None = None,
 ) -> Any:
     from vllm._custom_ops import cp_gather_cache
 
@@ -66,8 +74,9 @@ def run(
         capacity = min(capacity, total_k_bound + 255)
     gathered_k = torch.zeros((capacity, k.shape[2], k.shape[3]), device=k.device, dtype=k.dtype)
     gathered_v = torch.zeros_like(gathered_k)
-    cuk = torch.zeros_like(cuq)
-    torch.cumsum(kwargs["seqused_k"], dim=0, out=cuk[1:])
+    # A captured graph must recompute offsets from its live lengths on replay.
+    if cuk is None or (cuq.is_cuda and torch.cuda.is_current_stream_capturing()):
+        cuk = kv_offsets(cuq, kwargs["seqused_k"])
     # Each head slice has a contiguous page/content plane. The official C++
     # helper retains actual page and destination token strides.
     for head in range(k.shape[2]):

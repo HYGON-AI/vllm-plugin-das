@@ -58,18 +58,21 @@ def test_bounded_prefill_gather_ragged_writer_reader_graph(layout_name,dtype):
                 at+=nq
         assert at==len(query)
         return torch.cat(expected)
-    def run():
+    def run(gather_k_offsets=None):
         impl.do_kv_cache_update(SimpleNamespace(_k_scale=scale,_v_scale=scale),keys,values,packed,slots)
         result=impl._run_flash_attention(q=query,k=kc,v=vc,out=output,cu_seqlens_q=cuq,
             seqused_k=lens,max_seqlen_q=4,max_seqlen_k=capacity,softmax_scale=dim**-.5,
-            causal=True,block_table=table)
+            causal=True,block_table=table,gather_k_offsets=gather_k_offsets)
         assert result.data_ptr()==output.data_ptr()
     expected=produce(0)
     for _ in range(3):run()
     torch.cuda.synchronize()
     torch.testing.assert_close(output,expected,atol=1.6e-2,rtol=1.6e-2)
     graph=torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):run()
+    # Even if given the first batch's offsets, replay must track live lengths.
+    initial_offsets = torch.zeros_like(cuq)
+    torch.cumsum(lens, dim=0, out=initial_offsets[1:])
+    with torch.cuda.graph(graph):run(initial_offsets)
     addresses=[x.data_ptr() for x in (query,keys,values,packed,cuq,lens,table,slots,output)]
     previous=output.clone()
     for wave in (1,2,3):
