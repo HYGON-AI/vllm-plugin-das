@@ -229,3 +229,23 @@ def test_group_keeps_clean_sibling():
         import_target(TARGET_MODULE)
     assert caught.value.exceptions[1] is sibling
     assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("field", ["filename", "text"])
+def test_syntax_error_display(field):
+    filename = TARGET_MODULE.replace(".", "/") + ".py" if field == "filename" else "model.py"
+    text = f"import {TARGET_MODULE}" if field == "text" else "x = )"
+    failure = IndentationError("invalid syntax", (filename, 4, 5, text, 4, 6))
+    with (
+        patch("importlib.import_module", side_effect=failure),
+        pytest.raises(IndentationError) as caught,
+    ):
+        import_target(TARGET_MODULE)
+    error = caught.value
+    assert error.filename == display_path(filename)
+    assert error.text == display_path(text)
+    assert (error.lineno, error.offset, error.end_lineno, error.end_offset) == (4, 5, 4, 6)
+    output = "".join(traceback.format_exception(error))
+    assert "<backend>" in output
+    assert display_path(output) == output
+    assert failure.filename == filename and failure.text == text

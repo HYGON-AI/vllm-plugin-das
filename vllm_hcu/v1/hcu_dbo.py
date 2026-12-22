@@ -319,17 +319,26 @@ def _patch_thread_device() -> None:
         if exc.errno is not None:
             raise OSError(exc.errno, message) from None
         raise OSError(message) from None
+    # Resolve both symbols before installing hooks or starting either thread.
+    def require_symbol(name):
+        try:
+            return getattr(hip, name)
+        except AttributeError:
+            raise RuntimeError(f"Missing HIP runtime symbol: {name}") from None
+
+    retain_context = require_symbol("hipDevicePrimaryCtxRetain")
+    set_current = require_symbol("hipCtxSetCurrent")
     ctxs: dict[int, ctypes.c_void_p] = {}
 
     def set_context(index: int) -> None:
         ctx = ctxs.get(index)
         if ctx is None:
             ctx = ctypes.c_void_p()
-            err = hip.hipDevicePrimaryCtxRetain(ctypes.byref(ctx), index)
+            err = retain_context(ctypes.byref(ctx), index)
             if err:
                 raise RuntimeError(f"hipDevicePrimaryCtxRetain({index}) failed: {err}")
             ctxs[index] = ctx
-        err = hip.hipCtxSetCurrent(ctx)
+        err = set_current(ctx)
         if err:
             raise RuntimeError(f"hipCtxSetCurrent failed: {err}")
 

@@ -258,3 +258,32 @@ def test_hcu_auto_enable_marks_owner_and_installs_hooks_once(monkeypatch, model)
     assert runtime.dsa_state.schedule is wrapped_schedule
     for patch in runtime.patches.values():
         patch.assert_called_once_with()
+
+
+@pytest.mark.parametrize("missing", ["hipDevicePrimaryCtxRetain", "hipCtxSetCurrent"])
+def test_dbo_missing_runtime_symbol(monkeypatch, missing):
+    import ctypes
+    import traceback
+
+    hooks = _load_functions("vllm_hcu/v1/hcu_dbo.py", {"_patch_thread_device"}, {})
+    private_path = "/vendor/runtime.so"
+
+    class IncompleteLibrary:
+        def __getattr__(self, name):
+            if name == missing:
+                raise AttributeError(f"{private_path}: undefined symbol: {name}")
+            return object()
+
+    class Context:
+        def __enter__(self):
+            return self
+
+    module = ModuleType("vllm.v1.worker.ubatching")
+    module.UBatchContext = Context
+    original = Context.__enter__
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: IncompleteLibrary())
+    with pytest.raises(RuntimeError, match=f"Missing HIP runtime symbol: {missing}") as caught:
+        hooks["_patch_thread_device"]()
+    assert private_path not in "".join(traceback.format_exception(caught.value))
+    assert Context.__enter__ is original
