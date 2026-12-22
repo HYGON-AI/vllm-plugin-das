@@ -33,6 +33,16 @@ def _clean_error(exc: Exception) -> Exception:
         if not _BACKEND.search(exc.message):
             return exc.derive(children)
         return builtins.ExceptionGroup(display_path(exc.message), children)
+    if isinstance(exc, SyntaxError):
+        # The formatter prints the full source path and line, even when
+        # str(exc) contains only the basename. Preserve the original span.
+        message = display_path(exc.msg) if exc.msg is not None else None
+        if exc.filename is None and exc.text is None and exc.lineno is None:
+            return type(exc)(message)
+        filename = display_path(exc.filename) if exc.filename is not None else None
+        text = display_path(exc.text) if exc.text is not None else None
+        location = (filename, exc.lineno, exc.offset, text, exc.end_lineno, exc.end_offset)
+        return type(exc)(message, location)
     if isinstance(exc, ImportError):
         kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
         return kind(display_path(exc), name=exc.name, path=exc.path)
@@ -67,6 +77,10 @@ def safe_cause(exc: BaseException) -> BaseException:
         if id(current) in seen:
             continue
         seen.add(id(current))
+        if isinstance(current, SyntaxError) and any(
+            _BACKEND.search(field) for field in (current.filename, current.text) if field
+        ):
+            return _clean_error(exc)
         frame = current.__traceback__
         while frame is not None:
             if _BACKEND.search(frame.tb_frame.f_code.co_filename):
