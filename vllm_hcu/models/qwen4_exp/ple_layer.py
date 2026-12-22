@@ -963,6 +963,16 @@ _NGRAM_OP = "qwen4_exp_amd_ple_ngram_embedding"
 def _run_ngram_embedding(
     ngram_ids: torch.Tensor, output: torch.Tensor, layer_name: str
 ) -> None:
+    # Keep the exception handler inside the opaque op during graph replay.
+    if torch.compiler.is_compiling():
+        torch.ops.vllm.hcu_ple_embedding(ngram_ids, output, layer_name)
+    else:
+        _dispatch_ngram_embedding(ngram_ids, output, layer_name)
+
+
+def _dispatch_ngram_embedding(
+    ngram_ids: torch.Tensor, output: torch.Tensor, layer_name: str
+) -> None:
     try:
         getattr(torch.ops.vllm, _NGRAM_OP)(ngram_ids, output, layer_name)
     except Exception as exc:
@@ -1003,6 +1013,13 @@ def qwen4_exp_ple_short_conv(
 direct_register_custom_op(
     op_name=_NGRAM_OP,
     op_func=_ngram_embedding_impl,
+    mutates_args=["output"],
+)
+
+
+direct_register_custom_op(
+    op_name="hcu_ple_embedding",
+    op_func=_dispatch_ngram_embedding,
     mutates_args=["output"],
 )
 
