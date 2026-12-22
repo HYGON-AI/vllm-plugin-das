@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     VLLM_HCU_USE_FLASH_ATTN_VARLEN: bool = True
     VLLM_HCU_FLASH_ATTN_SPLIT_PD: bool = False
     VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE: bool = False
+    VLLM_HCU_VISION_POS_EMBED_REUSE: bool = False
     VLLM_HCU_USE_FLASHMLA: bool = False
     VLLM_USE_OPT_CAT: bool = False
     VLLM_HCU_USE_CAT_MLA: bool = True
@@ -362,6 +363,10 @@ hcu_vllm_environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE":
     lambda: optional_custom_op_enabled(
         _environment_flag(os.environ.get("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", "0"))
+    ),
+    "VLLM_HCU_VISION_POS_EMBED_REUSE":
+    lambda: optional_custom_op_enabled(
+        _environment_flag(os.environ.get("VLLM_HCU_VISION_POS_EMBED_REUSE", "0"))
     ),
     # vLLM will use FlashMLA Backend on hcu
     "VLLM_HCU_USE_FLASHMLA":
