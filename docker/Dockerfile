@@ -67,7 +67,8 @@ RUN wget -q "${RESOURCE_SERVER_URL}/Jenkins/CI_scripts/dtk_blas_cut_installer.sh
 ARG VLLM_VERSION
 RUN pip install --no-cache-dir ninja wheel setuptools \
     && pip install --no-cache-dir ray[data,train,tune,serve] -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \
-    && pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty \
+    && { pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty >/dev/null 2>&1 || { \
+        echo "Failed to install the HCU management dependency" >&2; exit 1; }; } \
     && pip install --no-cache-dir cupy \
     && pip install --no-cache-dir apache-tvm-ffi==0.1.11 -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \
     && pip install --no-cache-dir vllm==${VLLM_VERSION} \
