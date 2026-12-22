@@ -17,6 +17,7 @@ from .w4a8 import (
     HYV4FlashChannelW4A8Method,
     HYV4FlashW4A8Config,
     packed_byte_view,
+    routed_reference,
 )
 
 logger = init_logger(__name__)
@@ -144,6 +145,12 @@ def _split_gate_up(tensor, parts):
             .view(parts, experts, rows // parts, tail))
 
 
+def _split_down(tensor, parts):
+    experts, hidden, packed = tensor.shape
+    return (tensor.view(experts, hidden, parts, packed // parts)
+            .permute(2, 0, 1, 3).contiguous())
+
+
 def _prefill_geometry(method, experts):
     if method.hidden != 1536 or method.moe.experts_per_token != 16:
         return False
@@ -266,15 +273,21 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             except _MissingShape:
                 self._triton_fallback = True
         if self._triton_fallback:
-            # Keep CT offset-binary storage, including its original scales.
-            # Never pass a shuffled AITER parameter to the Triton reader.
+            # Retain CT encoding and scales. EP needs the same independent
+            # activation quantizers as TP4, including after SwiGLU.
+            if self._expert_parallel:
+                parts = self._partitions
+                for param in (layer.w13_weight_packed, layer.w13_weight_scale):
+                    param.data = _split_gate_up(param, parts).view_as(param)
+                down = layer.w2_weight_packed
+                down.data = _split_down(down, parts).view_as(down)
             self._weights_processed = True
             self._limit = limit
             self._lifecycle = None if raw_offload else _identity(layer)
             self._schema = _parameter_schema(layer)
             logger.info_once(
                 "HYV4 W4A8 has no AITER configuration for E=%d N=%d K=%d, using Triton MoE",
-                experts, self.intermediate, self.hidden,
+                experts, self.intermediate // self._partitions, self.hidden,
             )
             return
         w1 = ct_to_aiter_packed(packed_byte_view(layer.w13_weight_packed))
@@ -295,8 +308,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 # Prepare the slices once. Forward only reads aliased views.
                 parts = self._partitions
                 gates = _split_gate_up(w1, parts)
-                downs = (w2.view(experts, self.hidden, parts, -1)
-                         .permute(2, 0, 1, 3).contiguous())
+                downs = _split_down(w2, parts)
                 scale1 = _split_gate_up(scale1, parts).view_as(scale1)
                 packed = [api.prepare(g.view(torch.int8), d.view(torch.int8), vendor_config)
                           for g, d in zip(gates, downs)]
@@ -426,6 +438,21 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             return mask_inactive(result, active)
         return torch.where(active, result, 0)
 
+    def _triton_ep(self, layer, x, weights, ids):
+        # The packed parameters own contiguous tile-major CT storage. No
+        # weight copies or new collectives belong in the decode loop.
+        parts, experts = self._partitions, self._experts
+        gates = packed_byte_view(layer.w13_weight_packed).view(parts, experts, -1, self.hidden // 2)
+        downs = packed_byte_view(layer.w2_weight_packed).view(parts, experts, self.hidden, -1)
+        scales = layer.w13_weight_scale.view(parts, experts, -1, 1)
+        total = torch.zeros_like(x, dtype=torch.float32)
+        for i in range(parts):
+            total.add_(routed_reference(
+                x, weights, ids, gates[i], downs[i], scales[i], layer.w2_weight_scale,
+                swiglu_limit=self._limit,
+            ))
+        return total.to(x.dtype)
+
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         raw_offload = getattr(self, '_raw_offload', False)
         triton = getattr(self, '_triton_fallback', False)
@@ -462,6 +489,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                                     'W4A8 EP expert ID out of range')
                 local = topk_ids - self.moe.ep_rank * self._experts
                 topk_ids = torch.where((local >= 0) & (local < self._experts), local, -1)
+                return self._triton_ep(layer, x, topk_weights, topk_ids)
             return super().apply(layer, x, topk_weights, topk_ids,
                                  shared_experts, shared_experts_input)
         # Plan GEMMs with local E=128, but validate routes in the global

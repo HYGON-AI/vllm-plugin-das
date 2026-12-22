@@ -349,6 +349,67 @@ def test_ep_global_routes_and_local_config(monkeypatch, rank):
     assert not args[0][-1].any() and not args[3][-1].any()
 
 
+def test_ep_missing_plan_preserves_quant_groups(monkeypatch):
+    module, method, layer, calls, vendor = fixture(monkeypatch)
+    rank = 2
+    method._expert_parallel = True
+    method.moe.moe_parallel_config.use_ep = True
+    method.moe.tp_size = 1
+    method.moe.ep_rank = rank
+    method.moe.ep_size = 4
+    method.moe.num_logical_experts = 512
+    method.intermediate = 1536
+    layer.expert_map = torch.full((512,), -1, dtype=torch.int32)
+    layer.expert_map[256:384] = torch.arange(128)
+    layer.w13_weight_shape.data[:, 0] = 1536
+    layer.w2_weight_shape.data[:, 1] = 1536
+    for name, field in layer.named_parameters():
+        field.data = field.data.repeat(64, 1, 1) if field.ndim == 3 else field.data.repeat(64, 1)
+    for field in (layer.w13_weight_packed, layer.w13_weight_scale):
+        field.data = field.data.repeat(1, 192, 1)
+        for i, tile in enumerate(field.chunk(8, dim=1)):
+            tile.data.fill_(i + 1)
+    layer.w2_weight_packed.data = layer.w2_weight_packed.data.repeat(1, 1, 192)
+    for i, tile in enumerate(layer.w2_weight_packed.chunk(4, dim=2)):
+        tile.data.fill_(10 + i)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev:
+                        SimpleNamespace(gcnArchName="gfx936", multi_processor_count=80))
+    plans, logs, seen = [], [], []
+
+    def missing(*args, **kwargs):
+        plans.append(args[2] // 2)
+        return False, None
+
+    vendor.config = missing
+    monkeypatch.setattr(module.logger, "info_once", lambda fmt, *args: logs.append(fmt % args))
+    method.process_weights_after_loading(layer)
+    assert plans == [384]
+    assert any("E=128 N=384 K=8" in line for line in logs), logs
+    assert method._triton_fallback and not any(c[0] == "prepare" for c in calls)
+
+    def reference(x, weights, ids, w13, w2, s13, s2, *, swiglu_limit):
+        i = len(seen) % 4
+        assert torch.equal(ids, torch.tensor([[0, 127], [-1, -1], [-1, -1]], dtype=ids.dtype))
+        assert w13.is_contiguous() and w2.is_contiguous() and s13.is_contiguous()
+        assert w13.shape == (128, 768, 4) and w2.shape == (128, 8, 192)
+        for tensor in (w13.view(torch.int32), s13):
+            assert (tensor[:, :384] == i + 1).all() and (tensor[:, 384:] == i + 5).all()
+        assert (w2.view(torch.int32) == i + 10).all()
+        assert s2 is layer.w2_weight_scale and swiglu_limit == layer.swiglu_limit
+        seen.append((w13.data_ptr(), w2.data_ptr(), s13.data_ptr()))
+        partial = torch.zeros_like(x)
+        partial[0] = (256., 1., -256., 1.)[i]
+        return partial
+
+    monkeypatch.setattr(module, "routed_reference", reference)
+    ids = torch.tensor([[256, 383], [0, 511], [-1, -1]], dtype=torch.int32)
+    x = torch.ones(3, 8, dtype=torch.bfloat16)
+    for _ in range(2):
+        out = method.apply(layer, x, torch.ones(3, 2), ids, None, None)
+        assert out.dtype == x.dtype and (out[0] == 2).all() and not out[1:].any()
+    assert len(seen) == 8 and seen[:4] == seen[4:]
+
+
 def test_ep_refuses_mask_in_place_of_map(monkeypatch):
     _, method, layer, _, _ = fixture(monkeypatch)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device:
