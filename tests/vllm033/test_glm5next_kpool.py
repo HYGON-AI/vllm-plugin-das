@@ -35,7 +35,7 @@ def config(monkeypatch):
 
 @pytest.mark.parametrize("case", [
     "master", "vendor", "arch", "tp", "pcp", "dcp", "pp", "dp", "mtp",
-    "model", "pool", "compress", "dim", "heads", "topk", "context", "dtype",
+    "model", "pool", "compress", "dim", "heads", "topk", "dtype",
 ])
 def test_other_profiles_retain_native(config, monkeypatch, case):
     assert owner._eligible(config)
@@ -62,14 +62,15 @@ def test_other_profiles_retain_native(config, monkeypatch, case):
             "dim": (text, "index_head_dim", 64),
             "heads": (text, "index_n_heads", 16),
             "topk": (text, "index_topk", 1024),
-            "context": (model, "max_model_len", 16384),
             "dtype": (model, "dtype", torch.float16),
         }[case]
         setattr(obj, key, value)
     assert not owner._eligible(config)
 
 
-def test_forward_uses_exact_core_arguments(config, monkeypatch):
+@pytest.mark.parametrize("length", [8192, 8193, 16384, 65536])
+def test_forward_uses_exact_core_arguments(config, monkeypatch, length):
+    config.model_config.max_model_len = length
     native = owner.native
     call = Mock()
     monkeypatch.setattr(native, "sparse_attn_indexer_kpool", call)
@@ -77,13 +78,14 @@ def test_forward_uses_exact_core_arguments(config, monkeypatch):
     monkeypatch.setattr(native.CustomOp, "__init__", torch.nn.Module.__init__)
     cache = NS(prefix="layer.k", kv_cache=object())
     tail = NS(prefix="layer.tail", kv_cache=object())
-    layer = owner.HcuGlm5NextKpool(cache, 128, "ue8m0", 2048, 128, 2048,
+    layer = owner.HcuGlm5NextKpool(cache, 128, "ue8m0", 2048, 128, (length + 3) // 4,
                                   4096, object(), tail_cache=tail)
     q = torch.empty(2, 32, 128)
     args = (object(), q, object(), object())
     kwargs = dict(gate_score=object(), compress_ape=object(), positions=object(), index_kpool=4)
     assert layer.forward_native(*args, **kwargs) is call.return_value
     received = call.call_args
+    assert received.args[11] == (length + 3) // 4
     call.reset_mock()
     monkeypatch.setattr(native.rocm_aiter_ops, "is_enabled", lambda: True)
     native.SparseAttnIndexerKpool.forward_hip(layer, *args, **kwargs)

@@ -20,7 +20,9 @@ def _eligible(cfg):
         and text.index_kpool == 4 and text.index_kpool_compress
         and text.index_head_dim == 128 and text.index_n_heads == 32
         and text.index_topk == 2048 and model.dtype == torch.bfloat16
-        and model.max_model_len <= 8192 and p.tensor_parallel_size == 8
+        # Core sizes the pooled index from max_pool_len, including long
+        # contexts. The unpooled HIP entry requires global AITER even here.
+        and p.tensor_parallel_size == 8
         and p.data_parallel_size == p.pipeline_parallel_size == 1
         and p.prefill_context_parallel_size == p.decode_context_parallel_size == 1
         and _device_architecture() == "gfx936"
