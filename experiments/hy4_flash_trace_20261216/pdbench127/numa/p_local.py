@@ -41,7 +41,7 @@ def select(bdf,allowed,root=Path('/sys')):
 def device_bdf(index):
     library_path = '/opt/dtk/lib/libamdhip64.so'
     try:
-        api = ctypes.CDLL(library_path).hipDeviceGetPCIBusId
+        library = ctypes.CDLL(library_path)
     except OSError as exc:
         detail = str(exc).lower()
         if exc.errno in (1, 13) or "permission denied" in detail:
@@ -67,6 +67,10 @@ def device_bdf(index):
         if exc.errno is not None:
             raise OSError(exc.errno, message) from None
         raise OSError(message) from None
+    try:
+        api = library.hipDeviceGetPCIBusId
+    except AttributeError:
+        raise RuntimeError("Missing HIP runtime symbol: hipDeviceGetPCIBusId") from None
     api.argtypes=[ctypes.POINTER(ctypes.c_char),ctypes.c_int,ctypes.c_int]
     api.restype=ctypes.c_int
     buf=ctypes.create_string_buffer(64)
