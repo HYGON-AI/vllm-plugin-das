@@ -77,17 +77,50 @@ def _expert_records(count):
     ]
 
 
+@pytest.mark.parametrize("load_format", ["auto", "dummy", "sharded_state"])
+def test_initial_loader_records_only_successful_writes(monkeypatch, load_format):
+    method = object.__new__(candidate.MiniMaxM2ChannelMethod)
+    layer = SimpleNamespace()
+    loader = Mock(side_effect=[False, True, True])
+
+    def create(self, layer, **kwargs):
+        for name in candidate._EXPERT_PARAMS:
+            setattr(layer, name, SimpleNamespace(weight_loader=loader, is_meta=False))
+
+    monkeypatch.setattr(candidate.CompressedTensorsW8A8Fp8MoEMethod,
+                        "create_weights", create, raising=False)
+    config = SimpleNamespace(load_config=SimpleNamespace(load_format=load_format))
+    monkeypatch.setattr(candidate, "get_current_vllm_config_or_none", lambda: config)
+    method.create_weights(layer=layer)
+    param = layer.w2_weight_scale
+    if load_format != "auto":
+        assert method._direct_load and param.weight_loader is loader
+        return
+    assert not param.weight_loader(param, None, "scale", "w2", 0, True)
+    param.is_meta = True
+    assert param.weight_loader(param, None, "scale", "w2", 1, True)
+    param.is_meta = False
+    assert param.weight_loader(param=param, loaded_weight=None, weight_name="scale",
+                               shard_id="w2", expert_id=1) is None
+    assert param._minimax_shards == [(1, "w2")]
+
+
 @pytest.mark.parametrize("reload", [False, True])
 def test_kernel_retry_does_not_repack_or_publish_incomplete_state(monkeypatch, reload):
     from vllm.model_executor.model_loader.reload import layerwise
 
     names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
     layer = SimpleNamespace(
-        **{name: object() for name in names},
+        **{name: SimpleNamespace(_minimax_shards=[]) for name in names},
         expert_map=None, apply_router_weight_on_input=False,
         _expert_routing_tables=lambda: None,
     )
     layer.register_parameter = lambda name, value: setattr(layer, name, value)
+    if not reload:
+        for name, data in _expert_records(2):
+            getattr(layer, name)._minimax_shards.append(
+                (data.arguments["expert_id"], data.arguments["shard_id"])
+            )
     owners = {name: object() if reload else getattr(layer, name) for name in names}
     info = SimpleNamespace(kernel_tensors=(owners, {}) if reload else None,
                            loaded_weights=_expert_records(2) if reload else [])
@@ -122,12 +155,15 @@ def test_kernel_retry_does_not_repack_or_publish_incomplete_state(monkeypatch, r
     assert method.moe_kernel.fused_experts.prepared_config is selected
 
 
-@pytest.mark.parametrize("fault", ["weight", "scale", "duplicate", "wrong_projection"])
-def test_partial_reload_fails_before_packing_or_mutating_owners(monkeypatch, fault):
+@pytest.mark.parametrize("reload", [False, True])
+@pytest.mark.parametrize("fault", ["weight", "scale", "duplicate", "wrong_projection", "empty"])
+def test_partial_load_fails_before_packing_or_mutating_owners(monkeypatch, fault, reload):
     from vllm.model_executor.model_loader.reload import layerwise
 
     records = _expert_records(2)
-    if fault == "weight":
+    if fault == "empty":
+        records.clear()
+    elif fault == "weight":
         records.pop(-2)
     elif fault == "scale":
         records.pop()
@@ -137,7 +173,8 @@ def test_partial_reload_fails_before_packing_or_mutating_owners(monkeypatch, fau
     else:
         records[-1] = ("w13_weight_scale", records[-1][1])
     owners = {name: object() for name in candidate._EXPERT_PARAMS}
-    info = SimpleNamespace(kernel_tensors=(owners, {}), loaded_weights=records)
+    info = SimpleNamespace(kernel_tensors=(owners, {}) if reload else None,
+                           loaded_weights=records if reload else [])
     monkeypatch.setattr(layerwise, "get_layerwise_info", lambda _: info)
     monkeypatch.setattr(candidate, "_is_hcu_gfx938", lambda: True)
     monkeypatch.setattr(candidate, "_require_aiter_experts", lambda: None)
@@ -145,17 +182,23 @@ def test_partial_reload_fails_before_packing_or_mutating_owners(monkeypatch, fau
     monkeypatch.setattr(candidate.common, "shared_config", Mock())
     prepare = Mock(side_effect=AssertionError("packed incomplete expert weights"))
     monkeypatch.setattr(candidate.common, "prepare_weights", prepare)
-    layer = SimpleNamespace(**{name: object() for name in owners},
+    layer = SimpleNamespace(**{name: SimpleNamespace(is_meta=False) for name in owners},
                             expert_map=None, apply_router_weight_on_input=False)
+    if not reload:
+        for name, data in records:
+            param = getattr(layer, name)
+            param._minimax_loader = Mock(return_value=True)
+            candidate._load_initial_shard(param, None, name, **data.arguments)
     previous = Mock()
     previous.is_current.return_value = False
     kernel = object()
-    method = SimpleNamespace(prepared=previous, moe=SimpleNamespace(num_logical_experts=2),
+    method = SimpleNamespace(prepared=previous if reload else None,
+                             moe=SimpleNamespace(num_logical_experts=2),
                              moe_kernel=kernel)
     with pytest.raises(RuntimeError, match="expert shard"):
         candidate.MiniMaxM2ChannelMethod.process_weights_after_loading(method, layer)
     prepare.assert_not_called()
-    assert method.moe_kernel is kernel and method.prepared is previous
+    assert method.moe_kernel is kernel and method.prepared is (previous if reload else None)
 
 
 def test_operator_disable_precedes_packing(monkeypatch):

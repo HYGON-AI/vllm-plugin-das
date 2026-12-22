@@ -32,7 +32,22 @@ NAME = "hcu_minimax_m2_channel_fp8"
 _EXPERT_PARAMS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
 
 
-def _validate_expert_reload(records, num_experts):
+def _load_initial_shard(param, loaded_weight, weight_name, shard_id, expert_id,
+                        return_success=False):
+    # Keep Core's bound loader on the parameter so its meta snapshot can
+    # detach and restore the layer reference. Never retain checkpoint tensors.
+    loaded = param._minimax_loader(
+        param=param, loaded_weight=loaded_weight, weight_name=weight_name,
+        shard_id=shard_id, expert_id=expert_id, return_success=True,
+    )
+    if loaded and not param.is_meta:
+        if not hasattr(param, "_minimax_shards"):
+            param._minimax_shards = []
+        param._minimax_shards.append((expert_id, shard_id))
+    return loaded if return_success else None
+
+
+def _validate_expert_shards(keys, num_experts):
     # Core can finalize a short layer to allow for padding. TP8 has every
     # expert locally and requires one weight and one scale for each projection.
     missing = {
@@ -41,10 +56,7 @@ def _validate_expert_reload(records, num_experts):
         for name in _EXPERT_PARAMS
         for shard in (("w1", "w3") if name.startswith("w13_") else ("w2",))
     }
-    for name, bound in records:
-        if name not in _EXPERT_PARAMS:
-            continue
-        key = (bound.arguments.get("expert_id"), name, bound.arguments.get("shard_id"))
+    for key in keys:
         if key not in missing:
             raise RuntimeError(f"MiniMax M2.5 duplicate or invalid expert shard {key}")
         missing.remove(key)
@@ -272,6 +284,19 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
         self.experts_cls = MiniMaxM2ChannelExperts
         self.prepared = None
 
+    def create_weights(self, layer, *args, **kwargs):
+        super().create_weights(layer, *args, **kwargs)
+        # These loaders initialize complete tensors directly, without
+        # per-expert checkpoint callbacks. Reload still validates Core records.
+        config = get_current_vllm_config_or_none()
+        load_format = getattr(getattr(config, "load_config", None), "load_format", None)
+        self._direct_load = load_format in ("dummy", "sharded_state")
+        if not self._direct_load:
+            for name in _EXPERT_PARAMS:
+                param = getattr(layer, name)
+                param._minimax_loader = param.weight_loader
+                param.weight_loader = _load_initial_shard
+
     def validate_weight_update(self, layer, *, operation):
         if operation == "kernel_reload":
             raise RuntimeError(
@@ -303,8 +328,19 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
             info = get_layerwise_info(layer)
             owners = tensors
             if info.kernel_tensors is not None:
-                _validate_expert_reload(info.loaded_weights, self.moe.num_logical_experts)
+                keys = (
+                    (bound.arguments.get("expert_id"), name, bound.arguments.get("shard_id"))
+                    for name, bound in info.loaded_weights if name in _EXPERT_PARAMS
+                )
+                _validate_expert_shards(keys, self.moe.num_logical_experts)
                 owners = tuple(info.kernel_tensors[0][name] for name in _EXPERT_PARAMS)
+            elif not getattr(self, "_direct_load", False):
+                keys = (
+                    (expert, name, shard)
+                    for name, param in zip(_EXPERT_PARAMS, tensors)
+                    for expert, shard in getattr(param, "_minimax_shards", ())
+                )
+                _validate_expert_shards(keys, self.moe.num_logical_experts)
             selected = common.shared_config(
                 _problem(self.moe, 1), use_shuffle=True, solution_type=None
             )
@@ -312,6 +348,12 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
             self.moe_kernel = None
             self.prepared = packed.copy_into(owners)
             self.prepared_config = selected
+            for param in owners:
+                if getattr(param, "weight_loader", None) is _load_initial_shard:
+                    param.weight_loader = param._minimax_loader
+                for attr in ("_minimax_shards", "_minimax_loader"):
+                    if hasattr(param, attr):
+                        delattr(param, attr)
             if info.kernel_tensors is not None:
                 for name, parameter in zip(_EXPERT_PARAMS, owners):
                     layer.register_parameter(name, parameter)
