@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host contracts for mixed prefill, independent of device kernel execution."""
 
+import hashlib
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -11,6 +13,9 @@ import torch
 
 from tests.fixtures.flash_attention import stub_flash_attn_extensions
 from tests.fixtures.gfx936 import load_provider, stub_fusion_binaries
+from vllm_hcu.gfx936_fusions import _install_flash_geometry
+from vllm_hcu.patch.import_coordinator import ExactImportCoordinator, OptionalPatchUnavailable
+from vllm_hcu.patch.runtime_state import PatchRegistry, PatchStatus
 
 
 @pytest.fixture
@@ -39,22 +44,26 @@ def runtime(monkeypatch):
     return SimpleNamespace(backend=backend, utils=fa_utils, routes=routes, builder=Builder())
 
 
-def _batch(runtime, suffix, blocks=64, interleaved=True, device="meta"):
-    starts = torch.tensor([0, 1, 2, 2 + suffix], dtype=torch.int32)
-    lengths = torch.full((3,), 4096, dtype=torch.int32)
+def _batch(runtime, suffix, blocks=64, interleaved=True, device="meta", *,
+           lead=2, prompts=1, padding=0):
+    batch = lead + prompts
+    count = lead + prompts * suffix
+    sizes = [0] + [1] * lead + [suffix] * prompts + [64] * padding
+    starts = torch.tensor(sizes).cumsum(0, dtype=torch.int32)
+    lengths = torch.full((batch + padding,), 4096, dtype=torch.int32)
     # Last physical page, with a non-contiguous row stride.
-    table = torch.full((3, 68), blocks - 1, dtype=torch.int32, device=device)[:, :64]
+    table = torch.full((batch + padding, 68), blocks - 1, dtype=torch.int32, device=device)[:, :64]
     meta = runtime.builder.build(0, SimpleNamespace(
-        num_reqs=3, num_actual_tokens=2 + suffix, max_query_len=suffix, max_seq_len=4096,
+        num_reqs=batch, num_actual_tokens=count, max_query_len=suffix, max_seq_len=4096,
         query_start_loc_cpu=starts, query_start_loc=starts.to(device),
         seq_lens_cpu_upper_bound=lengths, seq_lens=lengths.to(device), block_table=table,
         causal=True, use_cascade=False, scheduler_metadata=None, sliding_window=None,
-        num_decodes=2, num_decode_tokens=2, decode_query_len=1, prefill_max_query_len=suffix,
+        num_decodes=lead, num_decode_tokens=lead, decode_query_len=1, prefill_max_query_len=suffix,
     ))
     axes = (blocks, 2) if interleaved else (2, blocks)
     cache = torch.empty(*axes, 2, 64, 256, dtype=torch.float8_e5m2, device=device)
     k, v = cache.transpose(-2, -3).unbind(int(interleaved))
-    query = torch.empty(2 + suffix, 16, 256, dtype=torch.bfloat16, device=device)
+    query = torch.empty(count + padding, 16, 256, dtype=torch.bfloat16, device=device)
     impl = SimpleNamespace(
         supports_quant_query_input=False, scale=0.0625, alibi_slopes=None,
         logits_soft_cap=0.0, sinks=None, sliding_window=(-1, -1),
@@ -65,16 +74,16 @@ def _batch(runtime, suffix, blocks=64, interleaved=True, device="meta"):
     return impl, layer, query, k, v, torch.empty_like(query), meta, [-1, -1]
 
 
-@pytest.mark.parametrize("suffix", [5, 129, 2049])
+@pytest.mark.parametrize("lead,suffix", [(1, 5), (2, 5), (2, 129), (2, 2049)])
 @pytest.mark.parametrize("interleaved,limit", [(False, 65535), (True, 32768)])
-def test_page_span_checked_before_any_subcall(runtime, monkeypatch, suffix, interleaved, limit):
+def test_page_span_checked_before_any_subcall(runtime, monkeypatch, lead, suffix, interleaved, limit):
     calls = []
     monkeypatch.setattr(runtime.utils, "_run_stride_aware_paged_attention", calls.append)
-    args = _batch(runtime, suffix, limit + 1, interleaved)
+    args = _batch(runtime, suffix, limit + 1, interleaved, lead=lead)
     assert runtime.backend._gfx936_prefill(*args)
     assert runtime.routes == ["stride_aware"]
     (params,) = calls
-    assert params["q"].size(0) == 2 + suffix
+    assert params["q"].size(0) == lead + suffix
     assert params["block_table"] is args[6].block_table
     assert params["k"].stride(0) == 32768 * (2 if interleaved else 1)
     small = _batch(runtime, suffix, limit, interleaved)
@@ -163,3 +172,117 @@ def test_full_batch_selected_before_split_pd(runtime, monkeypatch, split, suffix
     layer._k_scale_float = 2.0
     assert impl.forward(layer, q, q, q, cache, meta, out) is out
     assert native == ([2, suffix] if split else [2 + suffix])
+
+
+@pytest.mark.parametrize("prompts", [1, 2])
+@pytest.mark.parametrize("interleaved,blocks,expected", [
+    (False, 65535, "compact_8"), (False, 65536, "stride_aware"),
+    (True, 32768, "compact_8"), (True, 32769, "stride_aware"),
+    (True, 65537, "stride_aware"),
+])
+def test_pure_prompt_checks_span_before_pack(
+    runtime, monkeypatch, prompts, interleaved, blocks, expected,
+):
+    args = _batch(runtime, 129, blocks, interleaved, lead=0, prompts=prompts)
+    compact = load_provider(monkeypatch, "attention.compact_prefill")
+    calls = []
+
+    def pack(params, lead, *rest):
+        assert lead == 0
+        assert rest[-1][2] is None  # no native PA table for pure prefill
+        calls.append(("compact_8", params))
+
+    monkeypatch.setattr(compact, "compact", pack)
+    monkeypatch.setattr(runtime.utils, "_run_stride_aware_paged_attention",
+                        lambda params: calls.append(("stride_aware", params)))
+    assert runtime.backend._gfx936_prefill(*args)
+    assert runtime.routes == [expected]
+    ((route, params),) = calls
+    assert route == expected
+    assert params["q"].size(0) == 129 * prompts
+    assert params["block_table"] is args[6].block_table
+    for name in ("k", "v"):
+        cache = params[name]
+        assert cache.size(0) == blocks
+        assert cache.stride(0) == (65536 if interleaved else 32768)
+        if blocks == 65537:
+            assert (blocks - 1) * cache.stride(0) * cache.element_size() == 2**32
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("overflow", [False, True])
+def test_padded_mixed_batch_only_writes_real_tokens(runtime, monkeypatch, split, overflow):
+    from vllm_hcu.v1.attention.backends import flash_attn as fa
+
+    # Small CPU buffers let us check output sentinels on both dispatch paths.
+    cfg, layer, q, k, v, out, meta, _ = _batch(runtime, 5, device="cpu", padding=2)
+    meta.split_num_reqs = 0 if split else 3
+    out.fill_(-1)
+    impl = object.__new__(fa.FlashAttentionImpl)
+    vars(impl).update(vars(cfg), attn_type=fa.AttentionType.DECODER)
+    cache = torch.stack((k, v), dim=1).transpose(2, 3).contiguous().transpose(2, 3)
+    if overflow:
+        monkeypatch.setattr(runtime.utils, "prepare_native_pa_pages", lambda *a: None)
+
+    def consume(p, *args):
+        assert p["cu_seqlens_q"].tolist() == [0, 1, 2, 7]
+        assert p["seqused_k"].numel() == p["block_table"].size(0) == 3
+        assert p["q"].size(0) == 7
+        p["out"].fill_(1)
+
+    grouped = load_provider(monkeypatch, "attention.grouped_rows")
+    monkeypatch.setattr(grouped, "grouped", consume)
+    monkeypatch.setattr(runtime.utils, "_run_stride_aware_paged_attention", consume)
+    monkeypatch.setattr(fa, "_gfx936_prefill", runtime.backend._gfx936_prefill)
+    monkeypatch.setattr(fa, "_SPLIT_PD", split)
+    monkeypatch.setattr(fa, "_get_flash_attn_mode", lambda: "varlen")
+    assert impl.forward(layer, q, q, q, cache, meta, out) is out
+    assert runtime.routes == ["stride_aware" if overflow else "grouped_4"]
+    assert (out[:7] == 1).all() and (out[7:] == -1).all()
+    assert meta.query_start_loc.numel() == 6 and meta.block_table.size(0) == 5
+
+
+@pytest.mark.parametrize("binary", ["matched", "different", "unreadable", "no_path"])
+def test_backend_import_requires_verified_binary(monkeypatch, tmp_path, caplog, binary):
+    stub_flash_attn_extensions(monkeypatch)
+    stub_fusion_binaries(monkeypatch)
+    dispatch = load_provider(monkeypatch, "attention.dispatch")
+    path = tmp_path / "backend.so"
+    if binary in ("matched", "different"):
+        path.write_bytes(binary.encode())
+    if binary != "no_path":
+        sys.modules["flash_attn_2_cuda"].__file__ = str(path)
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({
+        "backend_sha256": hashlib.sha256(b"matched").hexdigest(), "cells": {},
+    }))
+    monkeypatch.setattr(dispatch, "_POLICY_PATH", policy)
+    registry = PatchRegistry()
+    coordinator = ExactImportCoordinator(registry=registry)
+    name = "vllm_hcu.v1.attention.backends.flash_attn"
+    original = []
+
+    def install(module):
+        original.append((module.FlashAttentionMetadataBuilder.build, module._gfx936_prefill))
+        _install_flash_geometry(module)
+
+    try:
+        coordinator.install()
+        coordinator.register_callback("test.gfx936", name, install)
+        backend = importlib.import_module(name)
+        assert importlib.import_module(name) is backend
+        ((build, hook),) = original
+        if binary == "matched":
+            assert registry.get("test.gfx936").status is PatchStatus.APPLIED
+            assert backend.FlashAttentionMetadataBuilder.build.__wrapped__ is build
+            assert callable(backend._gfx936_prefill)
+            assert "Skipping gfx936 prefill" not in caplog.text
+        else:
+            assert registry.get("test.gfx936").status is PatchStatus.SKIPPED
+            with pytest.raises(OptionalPatchUnavailable):
+                _install_flash_geometry(backend)
+            assert backend.FlashAttentionMetadataBuilder.build is build
+            assert backend._gfx936_prefill is hook is None
+            assert caplog.text.count("Skipping gfx936 prefill") == 1
+    finally:
+        coordinator.uninstall()

@@ -2,21 +2,26 @@
 import functools
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 
 import torch
+
+from vllm_hcu.patch.import_coordinator import OptionalPatchUnavailable
 
 from ..aot import BinaryUnavailable
 from ..model import eager
 from .contracts import text_class
 
 _audit_after = os.environ.get("VLLM_HCU_GFX936_AUDIT_AFTER")
+_POLICY_PATH = Path(__file__).resolve().parents[1] / "policy" / "attention.json"
 
 
 def install_hcu_metadata(module):
-    build = module.FlashAttentionMetadataBuilder.build
+    # Verify the backend before touching either of its dispatch entry points.
     policy = load_policy()
+    build = module.FlashAttentionMetadataBuilder.build
 
     @functools.wraps(build)
     def with_geometry(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
@@ -32,7 +37,7 @@ def install_hcu_metadata(module):
         lead, cell = text_class(lengths, meta.max_query_len)
         if cell is None or starts[0] != 0 or starts[-1] != meta.num_actual_tokens:
             return meta
-        upper = common_attn_metadata.seq_lens_cpu_upper_bound
+        upper = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
         bounds = None
         if upper is not None and upper.device.type == "cpu" and upper.numel() >= n:
             bounds = upper[lead:n].tolist()
@@ -52,14 +57,29 @@ def install_hcu_metadata(module):
     module._gfx936_prefill = functools.partial(try_prefill, policy)
 
 
-@functools.lru_cache(maxsize=1)
+@functools.cache
+def _warn_unavailable():
+    logging.getLogger(__name__).warning(
+        "Skipping gfx936 prefill: FlashAttention binary could not be verified "
+        "against the measured backend. Keeping native attention."
+    )
+
+
 def load_policy():
     import flash_attn_2_cuda
-    path = Path(__file__).resolve().parents[1] / "policy" / "attention.json"
-    policy = json.loads(path.read_text())
-    with open(flash_attn_2_cuda.__file__, "rb") as stream:
-        if hashlib.file_digest(stream,"sha256").hexdigest() != policy["backend_sha256"]:
-            raise RuntimeError("FlashAttention binary differs from microbench backend")
+
+    policy = json.loads(_POLICY_PATH.read_text())
+    binary = getattr(flash_attn_2_cuda, "__file__", None)
+    digest = None
+    if binary:
+        try:
+            with open(binary, "rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        except OSError:
+            pass
+    if digest is None or digest != policy["backend_sha256"]:
+        _warn_unavailable()
+        raise OptionalPatchUnavailable("Unverified FlashAttention binary for gfx936 prefill")
     return policy["cells"]
 
 
@@ -106,16 +126,22 @@ def try_prefill(policy, impl, layer, query, key, value, output, meta, window):
     max_q, max_k = meta.max_query_len, meta.max_seq_len
     # A sliced or rebased batch cannot reuse the parent's CPU geometry.
     if (cu is not meta.query_start_loc or lens is not meta.seq_lens
+            or getattr(meta, "split_num_reqs", 0) not in (0, batch)
             or max_q != max(lengths)
             or count != sum(lengths) or max_k > 40960
             or (count == max_q * batch and max_q <= 8)
-            or table is None or table.ndim != 2 or table.size(0) != batch
+            or table is None or table.ndim != 2 or table.size(0) < batch
             or table.size(1) * 64 < max_k
-            or lens is None or lens.numel() != batch or cu.numel() != batch + 1
+            or lens is None or lens.ndim != 1 or cu.ndim != 1
+            or lens.numel() != table.size(0) or cu.numel() != lens.numel() + 1
             or not cu.is_contiguous() or not lens.is_contiguous()
             or any(t.dtype != torch.int32 or t.device != query.device for t in (cu, lens, table))):
         return False
 
+    # A graph buffer can contain extra rows. Trim only after confirming the
+    # original tensors and aligned capacities, without changing shared metadata.
+    if table.size(0) > batch:
+        cu, lens, table = cu[:batch + 1], lens[:batch], table[:batch]
     q, out = query[:count], output[:count]
     if (q.shape != (count, 16, 256) or out.shape != q.shape or out.dtype != q.dtype
             or out.device != q.device or not q.is_contiguous() or not out.is_contiguous()
@@ -152,14 +178,14 @@ def try_prefill(policy, impl, layer, query, key, value, output, meta, window):
         layout="bhsd", softmax_scale=impl.scale,
         k_descale=layer._k_scale.reshape(1), v_descale=layer._v_scale.reshape(1),
     )
-    pages = None
-    if lead or use_grouped:
-        pages = fa_utils.prepare_native_pa_pages(k, v, params["block_table"])
-        if pages is None:
-            # Decide before _pack, prefix PA or any other write to the output.
-            fa_utils._run_stride_aware_paged_attention(params)
-            record(cell, "stride_aware", count)
-            return True
+    # Pure prompts also run _pack. Apply the same physical address limit
+    # before any launch, but only materialize virtual IDs for an actual PA.
+    pa_table = params["block_table"] if lead or use_grouped else None
+    pages = fa_utils.prepare_native_pa_pages(k, v, pa_table)
+    if pages is None:
+        fa_utils._run_stride_aware_paged_attention(params)
+        record(cell, "stride_aware", count)
+        return True
     try:
         if use_grouped:
             from .grouped_rows import grouped

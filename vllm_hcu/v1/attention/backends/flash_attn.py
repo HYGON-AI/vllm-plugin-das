@@ -103,6 +103,9 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
 
+# Installed only when the optional gfx936 provider is enabled.
+_gfx936_prefill = None
+
 
 def _split_kv_cache(
     kv_cache: torch.Tensor,
@@ -142,9 +145,6 @@ if TYPE_CHECKING:
 # two varlen calls, each with its own max_query_len (decode rows lead the
 # reordered batch).  Varlen mode only; other modes keep their native dispatch.
 _SPLIT_PD = os.environ.get("VLLM_HCU_DISABLE_QSA", "0") == "1"
-
-# Installed only when the optional gfx936 provider is enabled.
-_gfx936_prefill = None
 
 
 def _get_flash_attn_mode() -> str:
@@ -1131,6 +1131,21 @@ class FlashAttentionImpl(AttentionImpl):
             block_table = attn_metadata.block_table
             scheduler_metadata = attn_metadata.scheduler_metadata
 
+            # Select on the original geometry. Split-PD rebases cu_seqlens_q
+            # and slices the page table, so neither child owns the full batch.
+            if (
+                _gfx936_prefill is not None and max_seqlen_q > 1
+                and self.dcp_world_size == 1 and attn_type == AttentionType.DECODER
+                and _get_flash_attn_mode() == "varlen"
+                and _gfx936_prefill(
+                    self, layer, query, key_cache, value_cache, output, attn_metadata,
+                    _get_native_sliding_window(
+                        attn_metadata.sliding_window, self.sliding_window, attn_metadata.causal
+                    ),
+                )
+            ):
+                return output
+
             descale_shape = (cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
             q_descale = (
                 layer._q_scale.expand(descale_shape)
@@ -1154,20 +1169,6 @@ class FlashAttentionImpl(AttentionImpl):
                     v_descale=v_descale,
                     layer=layer,
                 )
-                return output
-
-            # Select on the original geometry. Split-PD rebases cu_seqlens_q
-            # and slices the page table, so neither child owns the full batch.
-            if (
-                _gfx936_prefill is not None and max_seqlen_q > 1
-                and _get_flash_attn_mode() == "varlen"
-                and _gfx936_prefill(
-                    self, layer, query, key_cache, value_cache, output, attn_metadata,
-                    _get_native_sliding_window(
-                        attn_metadata.sliding_window, self.sliding_window, attn_metadata.causal
-                    ),
-                )
-            ):
                 return output
 
             if _SPLIT_PD and _get_flash_attn_mode() == "varlen":
