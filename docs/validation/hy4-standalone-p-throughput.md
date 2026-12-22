@@ -6,7 +6,7 @@
 |---|---|
 | [`hy4_standard/attention.py`](../../adapter_extension/src/hcu_vllm_das/models/hy4_standard/attention.py) | 标准 HY4 独立 P 在 PCP16、同步 eager、BF16 等条件下，可启用已有的 Indexer prefill 工作区复用。保留对 Mooncake producer 的 connector 和角色检查。 |
 | [`hy4_standard/attention.py`](../../adapter_extension/src/hcu_vllm_das/models/hy4_standard/attention.py) | 纯 P 可启用门控量化融合、strided MRoPE、INT8 Query 复用和 FP8 Indexer Query 打包。门控投影辅助流和 MLA 输出存储复用可分别开启。 |
-| [`hy4_indexer_workspace.py`](../../adapter_extension/src/hcu_vllm_das/hy4_indexer_workspace.py) | 保留 `min(128, VLLM_SPARSE_INDEXER_MAX_LOGITS_MB)` MiB 的分组合并上限。vLLM 0.33 在计算下一块时仍持有上一块 logits；Core 自身仍按该环境变量进行分块。 |
+| [`hy4_indexer_workspace.py`](../../adapter_extension/src/hcu_vllm_das/hy4_indexer_workspace.py) | 保留 `min(128, VLLM_SPARSE_INDEXER_MAX_LOGITS_MB)` MiB 的分组合并上限。块内去重和跨块合并都检查每个 rank 的相邻 logits 峰值，超预算时沿用原生 metadata。 |
 | [`hy4_ihc_launch.py`](../../adapter_extension/src/hcu_vllm_das/hy4_ihc_launch.py) | 标准 HY4 VL 的纯文本独立 P 可在原有设备、张量和执行模式检查下调用 Adapter 提供的 BoltOps iHC。用 `HCU_VLLM_HY4_IHC_VENDOR=1` 启用，vendor 路径的最低行数为 378。 |
 | [`hy4_megamoe_method.py`](../../adapter_extension/src/hcu_vllm_das/moe/hy4_megamoe_method.py) | W4A8 MegaMoE 的 hang-fix prefill 路径支持通过 `additional_config.hy4_megamoe_prefill_max_rows` 指定每卡缓冲上限，默认 2,560 行，配置范围为 64 到 4,096 且须为 64 的倍数。测试配置使用 3,072 行。 |
 
@@ -59,6 +59,19 @@ python3 stop.py p
 
 `start_p.sh` 配置 49,152 batch tokens、3,072 行 MegaMoE 和 192 MiB Indexer，启用 `HCU_VLLM_HY4_IHC_VENDOR`、`HCU_VLLM_HY4_GATED_OUTPUT_QUANT`、`HCU_VLLM_HY4_GATE_OVERLAP`、`HCU_VLLM_HY4_STRIDED_MROPE`、`HCU_VLLM_HY4_REUSE_MLA_OUTPUT`、`HCU_VLLM_HY4_SHARE_QUERY_INT8` 和 `HCU_VLLM_HY4_FUSED_INDEXER_FP8`，DFly 使用 5 个草稿 token。
 
+归档的 `start_p.sh` 和 `serve_p.sh` 一起向 worker 传入以下开关。独立复现时，Vendor iHC 需要 iHC launch，门控子优化需要 Dense Fusion 和门控量化，Indexer 工作区去重有独立开关。
+
+```bash
+export VLLM_HCU_USE_CUSTOM_OPS=1
+export HCU_VLLM_HY4_IHC_LAUNCH=1 HCU_VLLM_HY4_IHC_VENDOR=1
+export HCU_VLLM_HY4_DENSE_FUSION=1 HCU_VLLM_HY4_GATED_OUTPUT_QUANT=1
+export HCU_VLLM_HY4_GATE_OVERLAP=1 HCU_VLLM_HY4_REUSE_MLA_OUTPUT=1
+export HCU_VLLM_HY4_STRIDED_MROPE=1 HCU_VLLM_HY4_SHARE_QUERY_INT8=1
+export HCU_VLLM_HY4_FUSED_INDEXER_FP8=1
+export VLLM_HCU_SPARSE_MLA_PREFILL_WORKSPACE_DEDUP=1
+export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=192
+```
+
 ```bash
 # 当前目录为 1218_1/best_tpm 归档。
 sha256sum -c logs/inputs.sha256 && sha256sum -c logs/archive.sha256 && bash start_p.sh
@@ -91,3 +104,14 @@ HCU_ADAPTER_HOST=none HIP_VISIBLE_DEVICES=-1 VLLM_PLUGINS=__disabled__ \
 ```
 
 在 gfx938 环境中去掉 `HIP_VISIBLE_DEVICES=-1`，运行 `test_hy4_standalone_gate_flags.py` 和 `gfx938/test_hy4_gated_output.py`。前者覆盖四种 overlap/reuse 组合，并在 1,024 行时执行实际辅助流路径，对照 Top-K 和门控 INT8 输出。
+
+### 不等长 PCP 续算回归
+
+三个请求的结束长度均为 122,112 tokens，本轮分别调度 512、3,072 和 3,072 tokens。测试使用 vLLM 0.33 的 PCP16 rank 0 分段和原生 Indexer metadata，并用弱引用跟踪上一块 logits 在下一次分配时的存活量。此轮共 174 项 CPU 用例通过。
+
+| Core 分块预算 | 显存预留总量 | 原生 metadata 峰值 | 修复后峰值 | 修复后逐行 Top-K 集合 |
+| --- | ---: | ---: | ---: | --- |
+| 128 MiB | 256 MiB | 88.72 MiB | 180.00 MiB | 一致 |
+| 192 MiB | 320 MiB | 277.63 MiB | 277.63 MiB | 一致 |
+
+峰值取自 gfx938 的 PyTorch 分配统计。192 MiB 配置在绕过峰值检查时达到 335.80 MiB，修复后退回原生 metadata。128 MiB 配置仍可使用通过预算检查的去重。本轮验证覆盖算子显存和 Top-K，整机吞吐记录沿用上述历史轮次。
