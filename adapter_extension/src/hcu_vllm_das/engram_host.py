@@ -18,6 +18,13 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+def _hip_symbol(library, name):
+    try:
+        return getattr(library, name)
+    except AttributeError:
+        raise RuntimeError(f"Missing HIP runtime symbol: {name}") from None
+
+
 class _HipRuntime:
     def __init__(self):
         path = ctypes.util.find_library('amdhip64') or 'libamdhip64.so'
@@ -48,19 +55,19 @@ class _HipRuntime:
             if exc.errno is not None:
                 raise OSError(exc.errno, message) from None
             raise OSError(message) from None
-        self._allocate = self.lib.hipHostMalloc
+        self._allocate = _hip_symbol(self.lib, 'hipHostMalloc')
         self._allocate.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint)
         self._allocate.restype = ctypes.c_int
-        self._free = self.lib.hipHostFree
+        self._free = _hip_symbol(self.lib, 'hipHostFree')
         self._free.argtypes = (ctypes.c_void_p,)
         self._free.restype = ctypes.c_int
-        self._register = self.lib.hipHostRegister
+        self._register = _hip_symbol(self.lib, 'hipHostRegister')
         self._register.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint)
         self._register.restype = ctypes.c_int
-        self._unregister = self.lib.hipHostUnregister
+        self._unregister = _hip_symbol(self.lib, 'hipHostUnregister')
         self._unregister.argtypes = (ctypes.c_void_p,)
         self._unregister.restype = ctypes.c_int
-        self._pointer = self.lib.hipHostGetDevicePointer
+        self._pointer = _hip_symbol(self.lib, 'hipHostGetDevicePointer')
         self._pointer.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint)
         self._pointer.restype = ctypes.c_int
 

@@ -146,7 +146,11 @@ def _component(dtype_name, tokens, small):
             raise OSError(exc.errno, message) from None
         raise OSError(message) from None
     pci = ctypes.create_string_buffer(64)
-    assert hip.hipDeviceGetPCIBusId(pci, 64, 0) == 0
+    try:
+        get_bus_id = hip.hipDeviceGetPCIBusId
+    except AttributeError:
+        raise RuntimeError("Missing HIP runtime symbol: hipDeviceGetPCIBusId") from None
+    assert get_bus_id(pci, 64, 0) == 0
     if os.environ.get('HCU_AITER_EXPECTED_PCI'):
         assert pci.value.decode() == os.environ['HCU_AITER_EXPECTED_PCI']
     from hcu_adapter.bridges.vllm import hcu_runtime_plugin, extension_reports
