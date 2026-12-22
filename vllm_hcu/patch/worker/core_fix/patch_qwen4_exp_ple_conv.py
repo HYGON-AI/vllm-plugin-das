@@ -17,7 +17,7 @@ from ..._diagnostics import import_target
 from ._common import PatchCompatibilityError, require_class
 
 TARGET_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
-REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.amd.ple_layer"
+REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.ple_layer"
 PATCH_ID = "worker.core_fix.qwen4_exp.ple_depthwise_conv1d"
 _MARKER = "_vllm_hcu_qwen4_exp_ple_conv_applied"
 _WRAPPER = "_vllm_hcu_qwen4_exp_ple_fallback_wrapper"
