@@ -64,12 +64,17 @@ def test_disabled_keeps_original(monkeypatch, vision, master, child):
     assert type(model).fast_pos_embed_interpolate is original
 
 
-def test_unknown_signature_keeps_original(vision):
+@pytest.mark.parametrize("kind", ["keyword_only", "invalid", "cycle"])
+def test_unknown_signature_keeps_original(vision, kind):
     module, model = vision
 
     def changed(self, *, grid_thw):
         return grid_thw
 
+    if kind == "invalid":
+        changed.__signature__ = object()
+    elif kind == "cycle":
+        changed.__wrapped__ = changed
     module.Qwen3_VisionTransformer.fast_pos_embed_interpolate = changed
     guard.install()
     guard.check_health()
@@ -98,7 +103,7 @@ def test_reuse_is_ordered_and_local_to_one_call(vision):
     "case",
     [
         "short", "unique", "sparse", "tensor", "scalar", "training",
-        "grad", "compile", "capture", "master_off", "feature_off",
+        "grad", "compile", "capture", "other_device", "master_off", "feature_off",
     ],
 )
 def test_bypass(monkeypatch, vision, case):
@@ -119,11 +124,24 @@ def test_bypass(monkeypatch, vision, case):
         model.train()
     elif case == "compile":
         monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    elif case == "capture":
-        monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
-        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     elif case in ("master_off", "feature_off"):
         monkeypatch.setenv(_MASTER if case == "master_off" else _SWITCH, "0")
+
+    if case in ("capture", "other_device", "unique", "sparse", "scalar", "tensor"):
+        # Simulate a CUDA weight without requiring an accelerator in CI.
+        monkeypatch.setattr(torch.nn.Parameter, "is_cuda", True)
+        monkeypatch.setattr(torch.nn.Parameter, "device", torch.device("cuda:1"))
+
+        def current_device():
+            assert case in ("capture", "other_device")
+            return 1 if case == "capture" else 0
+
+        def capturing():
+            assert case == "capture", "unexpected stream query"
+            return True
+
+        monkeypatch.setattr(torch.cuda, "current_device", current_device)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", capturing)
 
     with torch.set_grad_enabled(case == "grad"):
         result = model.fast_pos_embed_interpolate(grids)

@@ -15,10 +15,16 @@ _MARKER = "_hcu_pos_embed_reuse_wrapper"
 
 def install(module: ModuleType) -> None:
     cls = getattr(module, "Qwen3_VisionTransformer", None)
-    original = getattr(cls, "fast_pos_embed_interpolate", None)
+    if not isinstance(cls, type):
+        return
+    original = vars(cls).get("fast_pos_embed_interpolate")
     if not inspect.isfunction(original) or getattr(original, _MARKER, False):
         return
-    params = inspect.signature(original).parameters
+    try:
+        params = inspect.signature(original).parameters
+    except (TypeError, ValueError):
+        # Optional reuse must not break the shared Qwen3-VL import hook.
+        return
     if tuple(params) != ("self", "grid_thw") or any(
         p.kind != p.POSITIONAL_OR_KEYWORD or p.default is not p.empty
         for p in params.values()
@@ -34,7 +40,6 @@ def install(module: ModuleType) -> None:
             or self.training
             or torch.is_grad_enabled()
             or not vision_pos_embed_reuse_enabled()
-            or (self.pos_embed.weight.is_cuda and torch.cuda.is_current_stream_capturing())
         ):
             return original(self, grid_thw)
 
@@ -57,6 +62,14 @@ def install(module: ModuleType) -> None:
         # reuse eliminates at least half of the original interpolation work.
         sizes = [t * h * w for t, h, w in unique]
         if 2 * sum(sizes) > sum(t * h * w for t, h, w in grids):
+            return original(self, grid_thw)
+
+        # The capture query only covers the calling thread's current device.
+        weight = self.pos_embed.weight
+        if weight.is_cuda and (
+            weight.device.index != torch.cuda.current_device()
+            or torch.cuda.is_current_stream_capturing()
+        ):
             return original(self, grid_thw)
 
         # Core emits t*h*w rows per grid. Keep all views local to this call.
