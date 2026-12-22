@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run the EP8 prefill launcher without loading a model or touching GPUs."""
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,16 +9,23 @@ import pytest
 
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="requires bash")
-def test_prefill_restart_reuses_only_the_matching_profile(tmp_path):
+def test_prefill_restart_reuses_only_the_matching_profile(tmp_path, monkeypatch):
     script = Path(__file__).parents[2] / "benchmarks/step5_pd128/serve_ep8_wasp128_prefill.sh"
     run = tmp_path / "run with spaces"
     library = tmp_path / "library_gfx938"
     library.mkdir()
     (library / "hipblasltExtOpLibrary.dat").touch()
-    env = dict(os.environ, STEP5_PYTHON="/bin/echo", STEP5_RUN_DIR=str(run),
-               STEP5_MODEL_DIR=str(tmp_path), STEP5_TOKENIZER_DIR=str(tmp_path),
-               STEP5_HIPBLASLT_DIR=str(tmp_path), STEP5_EXPERT_MAP=str(tmp_path),
-               STEP5_DENSE_TUNING="")
+    # Keep the launcher's inputs independent of the developer or CI runner.
+    monkeypatch.setenv("STEP5_PORT", "19001")
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "STEP5_PYTHON": "/bin/echo",
+        "STEP5_RUN_DIR": str(run),
+        "STEP5_MODEL_DIR": str(tmp_path),
+        "STEP5_TOKENIZER_DIR": str(tmp_path),
+        "STEP5_HIPBLASLT_DIR": str(tmp_path),
+        "STEP5_EXPERT_MAP": str(tmp_path),
+    }
 
     def invoke(*args):
         return subprocess.run(["bash", str(script), *args], env=env, capture_output=True,
@@ -29,6 +35,7 @@ def test_prefill_restart_reuses_only_the_matching_profile(tmp_path):
     assert dry_run.returncode == 0 and not run.exists()
     first = invoke()
     assert first.returncode == 0 and "vllm.entrypoints.cli.main" in first.stdout
+    assert "--port 28302" in first.stdout
     config = run / "communication.json"
     assert json.loads(config.read_text()) == json.loads(dry_run.stdout.splitlines()[0])
     stamp = config.stat().st_mtime_ns
