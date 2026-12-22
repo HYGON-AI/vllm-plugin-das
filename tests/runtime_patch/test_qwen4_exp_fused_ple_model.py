@@ -218,6 +218,53 @@ def test_fused_ngram_operator_failure_display(monkeypatch, include_name):
     assert ("<backend>" if include_name else "kernel unavailable") in output
 
 
+def test_fused_ngram_missing_operator_suggestion(monkeypatch):
+    import sys
+
+    from vllm_hcu.patch.worker.core_fix import patch_qwen4_exp_ple_conv as conv
+
+    class Layer:
+        def _short_conv(self, inputs, residual, outer_residual):
+            raise AssertionError("unexpected convolution")
+
+    class Embedding:
+        embedding_dim = 4
+        layer_name = "test"
+        ngram_embedding = SimpleNamespace(params_dtype=torch.float32)
+
+        def compute_ngram_ids(self, *args):
+            return torch.zeros(1, dtype=torch.long)
+
+        def forward(self, input_ids, query_start_loc, ngram_context):
+            raise AssertionError("worker patch was not installed")
+
+    ple = ModuleType(conv.TARGET_MODULE)
+    ple.Qwen4ExpPLELayer = Layer
+    ple.Qwen4ExpNGramEmbedding = Embedding
+    embedding = Embedding()
+    context = SimpleNamespace(no_compile_layers={"test": SimpleNamespace(ple_embedding=embedding)})
+    monkeypatch.setitem(
+        sys.modules, "vllm.forward_context", SimpleNamespace(get_forward_context=lambda: context)
+    )
+    namespace = SimpleNamespace()
+    setattr(namespace, conv._NGRAM_OP + "_pinned", object())
+    monkeypatch.setattr(torch.ops, "vllm", namespace)
+    monkeypatch.setattr(conv, "custom_ops_enabled", lambda: True)
+    monkeypatch.setattr(conv, "_NGRAM_OP_REGISTERED", False)
+
+    def register(*, op_name, op_func, mutates_args):
+        setattr(namespace, op_name, op_func)
+
+    monkeypatch.setattr(conv, "direct_register_custom_op", register)
+    assert conv.apply_to_module(ple)
+    with pytest.raises(AttributeError) as caught:
+        embedding.forward(torch.zeros(1), None, None)
+    output = "".join(traceback.format_exception(caught.value))
+    assert caught.value.obj is None
+    assert "<backend>" in output
+    assert conv._NGRAM_OP not in output
+
+
 def test_compiled_embedding_failure(monkeypatch):
     mirror = load_ple_layer_contract()
     failure = None
