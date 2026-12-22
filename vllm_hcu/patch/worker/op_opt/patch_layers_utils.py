@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import sys
 from types import ModuleType
 
 # Module level, not lazy: torch.library.infer_schema evaluates the custom op's
@@ -105,7 +106,34 @@ def _bolt_gemm_op(layer, x, weight, bias=None):
 
     if not _bolt_gemm_accepts(x, weight, bias):
         return default_unquantized_gemm(layer, x, weight, bias)
-    return torch.ops.vllm.hcu_bolt_gemm_a16w16(x.reshape(-1, x.shape[-1]), weight, bias)
+    output = torch.ops.vllm.hcu_bolt_gemm_a16w16(
+        x.reshape(-1, x.shape[-1]), weight, bias
+    )
+    return output.reshape((*x.shape[:-1], weight.shape[0]))
+
+
+_WORKER_GEMM_BACKEND: str | None = None
+
+
+def configure_gemm_backend(backend: str) -> None:
+    """Keep the serialized Worker policy available outside model contexts."""
+    global _WORKER_GEMM_BACKEND
+    if backend not in ("AUTO", BOLT_GEEM):
+        raise ValueError("gemm_backend must be AUTO or BOLT_GEEM")
+    _WORKER_GEMM_BACKEND = backend
+
+
+def _repair_dispatch_aliases(original, replacement) -> None:
+    # These exact Core modules may import the dispatcher before Worker setup.
+    # Preserve third-party replacements by updating only the original object.
+    for name in (
+        "vllm.model_executor.layers.linear",
+        "vllm.model_executor.layers.vocab_parallel_embedding",
+        "vllm.model_executor.layers.quantization.compressed_tensors.transform.module",
+    ):
+        module = sys.modules.get(name)
+        if module is not None and getattr(module, "dispatch_unquantized_gemm", None) is original:
+            module.dispatch_unquantized_gemm = replacement
 
 
 def select_bolt_gemm(platform):
@@ -115,7 +143,11 @@ def select_bolt_gemm(platform):
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    if get_hcu_config(config).gemm_backend != BOLT_GEEM:
+    backend = (
+        get_hcu_config(config).gemm_backend
+        if config is not None else _WORKER_GEMM_BACKEND
+    )
+    if backend != BOLT_GEEM:
         return None
     _ensure_bolt_op_registered()
     return _bolt_gemm_op
@@ -128,6 +160,10 @@ def apply_to_module(module: ModuleType) -> bool:
         _MODULE_MARKER,
         ((layer_utils, "dispatch_unquantized_gemm", TARGETS[0], _WRAPPER_MARKER),),
     ):
+        _repair_dispatch_aliases(
+            layer_utils._vllm_hcu_original_dispatch_unquantized_gemm,
+            layer_utils.dispatch_unquantized_gemm,
+        )
         return False
 
     original = require_callable(layer_utils, "dispatch_unquantized_gemm", TARGETS[0])
@@ -152,6 +188,7 @@ def apply_to_module(module: ModuleType) -> bool:
     setattr(hcu_dispatch_unquantized_gemm, _WRAPPER_MARKER, True)
     setattr(layer_utils, "_vllm_hcu_original_dispatch_unquantized_gemm", original)
     setattr(layer_utils, "dispatch_unquantized_gemm", hcu_dispatch_unquantized_gemm)
+    _repair_dispatch_aliases(original, hcu_dispatch_unquantized_gemm)
     setattr(layer_utils, _MODULE_MARKER, True)
     return True
 
