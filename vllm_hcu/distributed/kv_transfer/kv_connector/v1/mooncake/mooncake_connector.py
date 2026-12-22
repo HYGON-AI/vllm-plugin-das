@@ -977,6 +977,7 @@ class PullReqMeta:
     # Designed for one D pairing to multiple P
     pull_tasks_count: int = 0
     cancelled: bool = field(default=False, init=False)
+    bootstrap_error: str | None = field(default=None, init=False)
     num_prompt_tokens: int = 0
     dsa_aux: dict[str, tuple[int, int, int, int, int, int, int, int]] = field(
         default_factory=dict
@@ -3523,6 +3524,10 @@ class MooncakeConnectorWorker:
         retired = getattr(self, "_retired_pulls", {})
         for rid, pull in retired.items():
             if not pull.cancelled:
+                if pull.bootstrap_error is not None:
+                    raise RuntimeError(
+                        f"Mooncake KV receive setup failed for {rid}: {pull.bootstrap_error}"
+                    )
                 raise RuntimeError(f"Mooncake KV receive failed for {rid}: "
                                    "Step5 KV transfer attempt already retired")
         finished_recving_reqs = self.finished_recving_reqs
@@ -3955,7 +3960,24 @@ class MooncakeConnectorWorker:
                 query.add_done_callback(forget)
 
             # Cancelling one waiter must not cancel the shared HTTP request.
-            agent = await asyncio.shield(query)
+            try:
+                agent = await asyncio.shield(query)
+            except Exception as exc:
+                if not live or not getattr(self, "_step5_pd", False):
+                    raise
+                # This query failed before receive_kv could submit any local
+                # pull. Only this rank can retire here. Other ranks must drain
+                # their own writes. Check cancellation at poll time because
+                # the model worker can bind it after this callback has run.
+                retired = self.__dict__.setdefault("_retired_pulls", {})
+                for rid, pull in pull_metas.items():
+                    if not any(pull.local_block_ids):
+                        continue
+                    if pull.pull_tasks_count or rid in retired:
+                        raise
+                    pull.bootstrap_error = str(exc)
+                    retired[rid] = pull
+                return
 
         self.receive_kv(agent, pull_metas)
 

@@ -3193,6 +3193,123 @@ def test_cancelled_pull_does_not_poison_same_decode_worker(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("failure", ["http", "timeout"])
+@pytest.mark.parametrize("cancel", ["during", "after", "shared_live"])
+def test_cancelled_bootstrap_is_local_to_the_failed_pull(
+    mooncake, receiver, bootstrap_transport, failure, cancel, monkeypatch,
+):
+    from vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake.step5_aux import (
+        Step5AuxManager, _ImportLease,
+    )
+
+    receiver._step5_pd = True
+    receiver.tp_size = 1
+    receiver.transfer_topo = _worker(mooncake, blocks_first=True, tp_size=1).transfer_topo
+    stage = object.__new__(mooncake.MooncakeConnector)
+    stage.connector_worker = receiver
+    aux = receiver._step5_aux = object.__new__(Step5AuxManager)
+    aux._released_imports = set()
+    lease = _ImportLease()
+    aux._imports = {"req-0": lease}
+    receiver.bootstrap_tp_rank = 0
+    state = SimpleNamespace(pending=Mock())
+    lease.rows.append((state, 7))
+    decoder = _pd_scheduler(mooncake, "kv_consumer", 4)
+
+    def metadata(*done):
+        return decoder.build_connector_meta(SimpleNamespace(finished_req_ids=set(done)))
+
+    def cancel_request(req):
+        req.status = mooncake.RequestStatus.FINISHED_ABORTED
+        decoder.request_finished_all_groups(req, ([1],))
+        stage.bind_connector_metadata(metadata(req.request_id))
+        assert lease.finished
+
+    async def run():
+        io = bootstrap_transport
+        io.started, io.gate = asyncio.Event(), asyncio.Event()
+        if failure == "timeout":
+            monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.2)
+        a, b = _pd_request(0), _pd_request(1)
+        a.kv_transfer_params.update(remote_engine_id="missing", remote_bootstrap_addr="http://stale")
+        if cancel == "shared_live":
+            b.kv_transfer_params.update(remote_engine_id="missing", remote_bootstrap_addr="http://stale")
+        for i, req in enumerate((a, b)):
+            req.kv_transfer_params["transfer_attempt_id"] = f"attempt-{i}"
+            decoder.on_new_request(req)
+            _allocate_pd(decoder, req, i, 5)
+        batch = metadata()
+        stage.bind_connector_metadata(batch)
+        pull = batch.reqs_to_recv["missing"][a.request_id]
+        await receiver._start_load_kv({"missing": batch.reqs_to_recv["missing"]})
+        # Await the outer dispatch task only. The shared HTTP task itself
+        # fails by design and its exception belongs to the dispatcher.
+        dispatch = asyncio.all_tasks() - {asyncio.current_task()}
+        await asyncio.wait_for(io.started.wait(), 2)
+        if cancel != "after":
+            cancel_request(a)
+            assert pull.cancelled
+        assert not await receiver.fetch_finished_recving_reqs()
+        state.pending.release_reservation.assert_not_called()
+        if failure == "http":
+            io.gate.set()
+        await asyncio.wait_for(asyncio.gather(*dispatch), 3)
+        assert not receiver._pending_bootstrap_queries
+        assert pull.pull_tasks_count == 0 and not io.sends
+        if cancel == "shared_live":
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="req-1"):
+                    await receiver.fetch_finished_recving_reqs()
+            return
+        if cancel == "after":
+            with pytest.raises(RuntimeError, match="req-0"):
+                await receiver.fetch_finished_recving_reqs()
+            cancel_request(a)
+        io.gate.set()
+        await receiver._start_load_kv({"remote": batch.reqs_to_recv["remote"]})
+        await _drain_bootstrap(receiver)
+        assert len(io.sends) == 1 and set(io.sends[0][1]) == {b.request_id}
+        assert receiver.finished_recving_reqs == {b.request_id}
+        assert receiver._kv_load_error is None
+        done = await receiver.fetch_finished_recving_reqs()
+        receiver.get_finished = lambda: (None, done)
+        assert stage.get_finished(set()) == (None, {a.request_id, b.request_id})
+        state.pending.release_reservation.assert_called_once_with(7, lease.owner)
+        released = stage.build_connector_worker_meta()
+        assert released.ranks == {a.request_id: {(0, 0)}}
+        assert stage.build_connector_worker_meta() is None
+        decoder.update_connector_output(mooncake.KVConnectorOutput(kv_connector_worker_meta=released))
+        # Another rank may already be writing its destination. Keep the
+        # import charged until that rank sends its own terminal notification.
+        assert a.request_id in decoder.connector_scheduler._imports
+        decoder.update_connector_output(mooncake.KVConnectorOutput(
+            kv_connector_worker_meta=mooncake.Step5ImportReleases({a.request_id: {(0, 1)}}),
+        ))
+        assert a.request_id not in decoder.connector_scheduler._imports
+        assert not stage._step5_active_pulls
+        assert not await receiver.fetch_finished_recving_reqs()
+
+    asyncio.run(run())
+
+
+def test_cancelled_receive_timeout_after_send_is_not_a_bootstrap_failure(
+    mooncake, receiver, monkeypatch,
+):
+    receiver._step5_pd = True
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", pull_tasks_count=1)
+    pull.cancelled = True
+    sock = AsyncMock()
+    sock.setsockopt = Mock()
+    sock.recv.side_effect = TimeoutError("unconfirmed DMA")
+    monkeypatch.setattr(mooncake, "make_zmq_socket", lambda *a, **kw: nullcontext(sock))
+    asyncio.run(receiver.receive_kv_from_single_worker("addr", {"d": pull}))
+    sock.send.assert_awaited_once()
+    with pytest.raises(RuntimeError, match="unconfirmed DMA"):
+        asyncio.run(receiver.fetch_finished_recving_reqs())
+    assert pull.pull_tasks_count == 1
+    assert not receiver.finished_recving_reqs
+
+
 @pytest.mark.parametrize("retired_first", [False, True])
 def test_cancelled_pull_waits_for_every_sender(mooncake, receiver, monkeypatch, retired_first):
     receiver._step5_pd = True
