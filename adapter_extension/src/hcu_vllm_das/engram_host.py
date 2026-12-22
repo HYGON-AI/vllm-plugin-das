@@ -21,7 +21,12 @@ logger = logging.getLogger(__name__)
 class _HipRuntime:
     def __init__(self):
         path = ctypes.util.find_library('amdhip64') or 'libamdhip64.so'
-        self.lib = ctypes.CDLL(path)
+        try:
+            self.lib = ctypes.CDLL(path)
+        except OSError as exc:
+            raise OSError(
+                f"Cannot load the HIP runtime (errno={exc.errno}). Check the DTK library path."
+            ) from None
         self._register = self.lib.hipHostRegister
         self._register.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint)
         self._register.restype = ctypes.c_int
