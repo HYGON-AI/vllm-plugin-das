@@ -51,11 +51,13 @@ from .ple import Qwen4ExpPLEPerRowEmbeddingMethod
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpNGramEmbedding as _UpstreamNGramEmbedding
 
 from .ple_ngram import forward as _ngram_forward
+from .ple_ngram import guard_ple_init
 
 logger = init_logger(__name__)
 
 
 class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
+    @guard_ple_init
     def __init__(
         self,
         config: Qwen4ExpTextConfig,

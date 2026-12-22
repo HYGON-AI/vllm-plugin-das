@@ -217,3 +217,27 @@ def test_missing_backend_during_model_import(runtime, monkeypatch):
         rendered = "".join(traceback.format_exception(caught.value))
         assert "<backend>" in rendered
         assert runtime["_BACKEND"].search(rendered) is None
+
+
+def test_ple_constructor_diagnostics(runtime):
+    name = runtime["_EMBEDDING"]
+    calls = []
+
+    def init(self, *, size):
+        calls.append(size)
+        if size < 2:
+            raise ValueError("ngram_size must be >= 2")
+        if size > 32:
+            raise torch.OutOfMemoryError(name)
+        self.size = size
+
+    init.__code__ = init.__code__.replace(co_filename=f"/models/{name}.py")
+    embedding = type("Embedding", (), {"__init__": runtime["guard_ple_init"](init)})
+    assert embedding(size=4).size == 4
+    for size, kind in ((1, ValueError), (64, torch.OutOfMemoryError)):
+        with pytest.raises(kind) as caught:
+            embedding(size=size)
+        rendered = "".join(traceback.format_exception(caught.value))
+        assert runtime["_BACKEND"].search(rendered) is None
+        assert ("ngram_size" if size == 1 else "<backend>") in rendered
+    assert calls == [4, 1, 64]
