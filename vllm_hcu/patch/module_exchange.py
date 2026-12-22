@@ -83,7 +83,7 @@ _QWEN4_EXP_PLE: tuple[_Entry, ...] = (
     (
         "module_exchange.qwen4_exp.fused_ple",
         "vllm.models.qwen4_exp.amd.ple_layer",
-        "vllm_hcu.models.qwen4_exp.amd.ple_layer",
+        "vllm_hcu.models.qwen4_exp.ple_layer",
     ),
 )
 

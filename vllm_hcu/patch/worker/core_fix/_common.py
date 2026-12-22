@@ -24,6 +24,27 @@ class PatchCompatibilityError(RuntimeError):
         super().__init__(_BACKEND.sub("<backend>", message))
 
 
+def _import_cause(exc: Exception) -> BaseException:
+    # Standalone adapter tests provide only this file, without the parent package.
+    if __package__ == "vllm_hcu.patch.worker.core_fix":
+        try:
+            from ..._diagnostics import safe_cause
+        except ModuleNotFoundError as missing:
+            if missing.name != "vllm_hcu.patch._diagnostics":
+                raise
+        else:
+            return safe_cause(exc)
+    message = _BACKEND.sub("<backend>", str(exc))
+    if isinstance(exc, ImportError):
+        kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
+        return kind(message, name=exc.name, path=exc.path)
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return OSError(exc.errno, _BACKEND.sub("<backend>", str(exc.strerror)))
+    if type(exc) in (ValueError, TypeError, OSError):
+        return type(exc)(message)
+    return RuntimeError(message)
+
+
 def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
     """Import *target* or validate a module delivered by the coordinator."""
 
@@ -31,21 +52,7 @@ def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
         try:
             module = importlib.import_module(target)
         except Exception as exc:
-            message = _BACKEND.sub("<backend>", str(exc))
-            cause: Exception
-            if message == str(exc) and not (
-                exc.__cause__ or exc.__context__ or getattr(exc, "__notes__", None)
-            ):
-                cause = exc
-            elif isinstance(exc, ImportError):
-                kind = (
-                    ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
-                )
-                cause = kind(message, name=exc.name, path=exc.path)
-            elif isinstance(exc, OSError):
-                cause = OSError(message)
-            else:
-                cause = RuntimeError(message)
+            cause = _import_cause(exc)
             raise PatchCompatibilityError(
                 f"required HCU patch target {target!r} could not be imported"
             ) from cause
