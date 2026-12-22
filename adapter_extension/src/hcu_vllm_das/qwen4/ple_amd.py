@@ -33,6 +33,7 @@ from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
 from vllm.utils.math_utils import round_up
 
 from .ple_ngram import forward as _ngram_forward
+from .ple_ngram import guard_ple_init
 
 logger = init_logger(__name__)
 
@@ -113,6 +114,7 @@ def _load_scalar_scale(parameter, loaded_weight, name, scalar_scales):
 
 
 class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
+    @guard_ple_init
     def __init__(
         self,
         config: Qwen4ExpTextConfig,

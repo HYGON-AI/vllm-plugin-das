@@ -45,7 +45,11 @@ class _PLECheckpointLoader:
         from .fp8_ple import reset_checkpoint_metadata
 
         reset_checkpoint_metadata()
-        super().__init__(*args, **kwargs)
+        try:
+            super().__init__(*args, **kwargs)
+        except Exception as exc:
+            check_failure(exc)
+            raise
 
     def load_weights(self, weights):
         try:

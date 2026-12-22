@@ -193,8 +193,7 @@ def test_ngram_operator_failure_display(monkeypatch, include_name):
         detail = mirror._NGRAM_OP if include_name else "kernel unavailable"
         raise RuntimeError(detail)
 
-    ops = SimpleNamespace(vllm=SimpleNamespace(**{mirror._NGRAM_OP: fail}))
-    monkeypatch.setattr(mirror, "torch", SimpleNamespace(ops=ops))
+    monkeypatch.setattr(mirror.torch.ops.vllm, mirror._NGRAM_OP, fail, raising=False)
     with pytest.raises(RuntimeError) as caught:
         mirror._run_ngram_embedding(None, None, "test")
     output = "".join(traceback.format_exception(caught.value))

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4 PLE execution shared by the normal and pinned embedding paths."""
 
+from functools import wraps
+
 import torch
 
 from ._diagnostics import check_failure
@@ -10,6 +12,19 @@ from ._diagnostics import check_failure
 _IDS = "qwen4_exp_amd_ple_ngram_ids"
 _PINNED = "qwen4_exp_amd_ple_ngram_embedding_pinned"
 _EMBEDDING = "qwen4_exp_amd_ple_ngram_embedding"
+
+
+def guard_ple_init(init):
+    """Handle construction failures outside the backend-specific module."""
+    @wraps(init)
+    def guarded(self, *args, **kwargs):
+        try:
+            return init(self, *args, **kwargs)
+        except Exception as exc:
+            check_failure(exc)
+            raise
+
+    return guarded
 
 
 def _dispatch(name, *args):
