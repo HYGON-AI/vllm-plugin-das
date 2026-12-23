@@ -1769,6 +1769,9 @@ def install_qwen4_dmtp() -> None:
         from . import qwen4_boundary
 
         qwen4_boundary.install()
+    from . import mooncake_divergent
+
+    mooncake_divergent.install()
     from . import qwen4_aux
 
     qwen4_aux.install()
