@@ -604,3 +604,68 @@ def test_nested_error_retains_safe_frames_only(explicit):
     ]
     output = "".join(traceback.format_exception(error))
     assert display_path(output) == output and "Did you mean" not in output
+
+
+def test_loader_source_failure_preserves_original_error(tmp_path):
+    from vllm_hcu.patch._diagnostics import check_failure
+
+    class Loader:
+        def get_source(self, name):
+            raise RuntimeError(f"cannot inspect {TARGET_MODULE}")
+
+    filename = str(tmp_path / "virtual_module.py")
+    namespace = {"__loader__": Loader(), "__name__": "virtual_module"}
+    code = compile("raise OverflowError('capacity exceeded')", filename, "exec")
+    with pytest.raises(OverflowError, match="capacity exceeded") as caught:
+        try:
+            exec(code, namespace)
+        except Exception as exc:
+            check_failure(exc)
+            raise
+    output = "".join(traceback.format_exception(caught.value))
+    assert filename not in output
+    assert TARGET_MODULE not in output
+
+
+@pytest.mark.skipif(not hasattr(builtins, "ExceptionGroup"), reason="requires Python 3.11")
+def test_group_filters_source_of_neutral_sibling():
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    def fail():
+        raise ArithmeticError("capacity exceeded")
+
+    api = SimpleNamespace(amdsmi_init=fail)
+    try:
+        api.amdsmi_init()
+    except ArithmeticError as exc:
+        group = builtins.ExceptionGroup("patch", [ValueError(TARGET_MODULE), exc])
+    result = safe_cause(group)
+    assert isinstance(result.exceptions[1], ArithmeticError)
+    output = "".join(traceback.format_exception(result))
+    assert "capacity exceeded" in output
+    assert "amdsmi_init" not in output
+    assert TARGET_MODULE not in output
+
+
+@pytest.mark.parametrize("source", ["amd = )", "from amdsmi import )", "amd + libamdhip64 + )"])
+def test_syntax_error_columns_follow_displayed_token(source):
+    with pytest.raises(SyntaxError) as original:
+        compile(source, "model.py", "exec")
+    failure = original.value
+    with patch("importlib.import_module", side_effect=failure), pytest.raises(SyntaxError) as caught:
+        import_target(TARGET_MODULE)
+    error = caught.value
+    assert error.text == display_path(failure.text)
+    assert error.offset == error.text.index(")") + 1
+    assert failure.offset == source.index(")") + 1
+
+
+@pytest.mark.parametrize("last_line, expected_end", [(2, 17), (3, 11)])
+def test_syntax_error_exclusive_end(last_line, expected_end):
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    failure = SyntaxError("invalid", ("model.py", 2, 7, "amd + name", last_line, 11))
+    error = safe_cause(failure)
+    assert error.text == "<backend> + name"
+    assert (error.offset, error.end_offset) == (13, expected_end)
+    assert (failure.offset, failure.end_offset) == (7, 11)
