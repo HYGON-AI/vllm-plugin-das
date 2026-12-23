@@ -478,16 +478,41 @@ def test_channel_fp8_hook_rejects_sleep_mode(megamoe_hook):
         hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
 
 
+@pytest.mark.parametrize("activation", ["swiglustep", "swiglu_step"])
+def test_swiglustep_rejects_input_only_clamp_before_packing(megamoe_hook, activation):
+    hook = megamoe_hook
+    hook.moe.activation = NS(value=activation)
+    hook.owner.swiglu_alpha = hook.owner.swiglu_beta = None
+    hook.moe.swiglu_alpha = hook.moe.swiglu_beta = None
+    mega = sys.modules["deepgemm"].mega
+    mega.fp8_mega_moe = lambda *, activation_clamp: None
+    with pytest.raises(RuntimeError, match="clamp_after_silu"):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+    mega.transform_weights_for_mega_moe.assert_not_called()
+
+
 def test_channel_fp8_hook_keeps_intrinsic_swiglustep_clamp(megamoe_hook):
     hook = megamoe_hook
     hook.config.model_config.hf_config.model_type = "step5"
+    sys.modules["deepgemm"].mega.fp8_mega_moe = lambda *, clamp_after_silu: None
     hook.moe.activation = NS(value="swiglustep")
+    hook.moe.experts_per_token = 8
+    hook.moe.hidden_dim = 4096
+    hook.moe.intermediate_size_per_partition = 1536
     hook.owner.swiglu_limit = hook.moe.swiglu_limit = None
     hook.owner.swiglu_alpha = hook.owner.swiglu_beta = None
     hook.moe.swiglu_alpha = hook.moe.swiglu_beta = None
     method = hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
     assert isinstance(method, hook.standard.DeepGemmMegaMoEMethod)
     assert hook.standard.activation_clamp(method.moe, hook.owner) == 7.0
+    # A valid pair32 shape for ordinary SiLU need not support SWIGLUSTEP.
+    hook.moe.experts_per_token = 6
+    hook.moe.hidden_dim = 5120
+    hook.moe.intermediate_size_per_partition = 2304
+    with pytest.raises(ValueError, match="topk, hidden, intermediate"):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+    hook.moe.activation = NS(value="silu")
+    hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v4_dspark"])

@@ -59,7 +59,7 @@ def reference_input(x):
 
 
 def activation_references(gate, up):
-    """Return the native Step5 and pinned DeepGEMM BF16 activations."""
+    """Return native Step5 and legacy pre-SiLU-clamp BF16 activations."""
     gate, up = gate.float(), up.float().clamp(-7., 7.)
     native = torch.nn.functional.silu(gate).clamp(max=7.) * up
     backend = torch.nn.functional.silu(gate.clamp(max=7.)) * up
@@ -88,7 +88,7 @@ def error_report(actual, expected, *, enforce=True):
     error = (actual - expected).abs()
     # A high-amplitude token must not hide a missing low-amplitude row.
     amax = expected.abs().amax(dim=-1, keepdim=True)
-    # Gate on the backend contract. Report native drift separately.
+    # Require native SWIGLUSTEP. Keep pre-SiLU clamping as a diagnostic.
     tolerance = .00355 + .03 * amax + .02 * expected.abs()
     result = dict(finite=bool(torch.isfinite(actual).all() and torch.isfinite(expected).all()),
                   max_abs=error.max().item(),
@@ -101,8 +101,8 @@ def error_report(actual, expected, *, enforce=True):
 
 def compare_references(output, expected):
     native, backend = expected
-    return dict(swiglustep=error_report(output, native, enforce=False),
-                swiglu_nv=error_report(output, backend))
+    return dict(swiglustep=error_report(output, native),
+                swiglu_nv=error_report(output, backend, enforce=False))
 
 
 def replay_variants(inputs):
@@ -217,7 +217,7 @@ def main():
         output = torch.full_like(x, float("nan"))
         def run():
             mega.mega_moe_preprocess(x, ids, weights, buffer, actual_count)
-            mega.fp8_mega_moe(output, *packed, buffer, activation_clamp=7., fast_math=True)
+            mega.fp8_mega_moe(output, *packed, buffer, activation_clamp=7., fast_math=True, clamp_after_silu=True)
         run()
         torch.cuda.synchronize()
         eager = compare_references(output, references[0])
@@ -303,8 +303,13 @@ def main():
     raw2[0, :1, 0].copy_(unit)
     s1.fill_(1.)
     s2.fill_(1.)
-    s1[0, :2] = s1.new_tensor([8., 4.])
-    s1[0, I:I + 2] = s1.new_tensor([.640625, 3.03125])
+    s1[0, :2] = s1.new_tensor([8., 2.])
+    s1[0, I:I + 2] = s1.new_tensor([.640625, 6.78125])
+    # The second output channel changes sign with the clamp order.
+    down = s2.new_tensor([1., -.375, 1.75])
+    down_q, down_sf = quantize(down[None, :])
+    raw2[0, 1, :3].copy_(down_q[0].view(torch.uint8))
+    s2[0, 1] = down_sf[0]
     probe_weights = mega.transform_weights_for_mega_moe((w1, s1), (w2, s2))
     x = torch.zeros((1, H), dtype=torch.bfloat16, device=device)
     x[0, 0] = 1.
@@ -315,14 +320,17 @@ def main():
     # A bad scale or route must not make the reference and probe both zero.
     probe_reference = torch.zeros_like(expected)
     probe_reference[:, 0, 0] = expected.new_tensor([4.6875, 4.25])
+    probe_reference[:, 0, 1] = expected.new_tensor([.212890625, -.212890625])
     torch.testing.assert_close(expected, probe_reference, atol=0, rtol=0)
     output = torch.full_like(x, float("nan"))
     mega.mega_moe_preprocess(x, ids, weights, buffer, 1)
-    mega.fp8_mega_moe(output, *probe_weights, buffer, activation_clamp=7., fast_math=True)
-    boundary["output"] = dict(actual=output[0, 0].item(), native=expected[0, 0, 0].item(),
+    mega.fp8_mega_moe(output, *probe_weights, buffer, activation_clamp=7., fast_math=True, clamp_after_silu=True)
+    torch.testing.assert_close(output[:, :2], expected[0, :, :2], atol=0, rtol=0)
+    boundary["output"] = dict(actual=output[0, 0].item(), signed_channel=output[0, 1].item(),
+                              native=expected[0, 0, 0].item(),
                               backend=expected[1, 0, 0].item(),
                               errors=compare_references(output, expected))
-    report = dict(rank=rank, passed=True, pass_reference="swiglu_nv",
+    report = dict(rank=rank, passed=True, pass_reference="swiglustep",
                   clamp_boundary=boundary, records=records)
     torch.cuda.synchronize()
     dist.barrier()

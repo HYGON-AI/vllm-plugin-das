@@ -24,9 +24,12 @@ def test_native_and_backend_fp8_boundary(replay):
     assert native["scale"] == backend["scale"] == pytest.approx(11.9375 / 448)
     assert (native["bf16"], backend["bf16"]) == (4.5, 4.46875)
     assert (native["fp8"], backend["fp8"]) == (176., 160.)
-    report = replay.compare_references(torch.tensor([160.]), torch.tensor([[176.], [160.]]))
-    assert report["swiglustep"]["max_abs"] == 16.
-    assert report["swiglu_nv"]["max_abs"] == 0.
+    expected = torch.tensor([[176.], [160.]])
+    with pytest.raises(AssertionError):
+        replay.compare_references(expected[1], expected)
+    report = replay.compare_references(expected[0], expected)
+    assert report["swiglustep"]["max_abs"] == 0.
+    assert report["swiglu_nv"]["max_abs"] == 16.
 
 
 def test_reference_input_and_one_hot_probe_are_independent_of_preprocess(replay):
@@ -44,8 +47,27 @@ def test_reference_input_and_one_hot_probe_are_independent_of_preprocess(replay)
         expected.append((q.float()[:, 0] * scale).bfloat16())
     expected = torch.stack(expected)
     assert expected[:, 0].tolist() == [4.6875, 4.25]
+    replay.compare_references(expected[0], expected)
+    for invalid in (expected[1], torch.zeros_like(expected[1])):
+        with pytest.raises(AssertionError):
+            replay.compare_references(invalid, expected)
+
+
+def test_swiglustep_down_projection_sign_flip(replay):
+    # The third activation is zero. Its weight fixes the down scale to 1/256.
+    x = replay.reference_input(torch.tensor([[1.]]))
+    w1, s1 = replay.quantize(torch.tensor([[8.], [2.], [0.], [.640625], [6.78125], [0.]]))
+    w2, s2 = replay.quantize(torch.tensor([[1., -.375, 1.75]]))
+    gate, up = (x @ (w1.float() * s1[:, None]).T).bfloat16().chunk(2, dim=-1)
+    outputs = []
+    for activation in replay.activation_references(gate, up):
+        q, scale = replay.quantize(activation, floor=1e-10)
+        outputs.append(((q.float() * scale[:, None]) @ (w2.float() * s2[:, None]).T).bfloat16())
+    expected = torch.stack(outputs)
+    assert expected.flatten().tolist() == [.212890625, -.212890625]
+    replay.compare_references(expected[0], expected)
     with pytest.raises(AssertionError):
-        replay.compare_references(torch.zeros_like(expected[1]), expected)
+        replay.compare_references(expected[1], expected)
 
 
 def test_python_entry_starts_standalone_torchrun(replay, monkeypatch):
