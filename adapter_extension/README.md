@@ -65,7 +65,7 @@ vllm serve /models/Qwen4-35B-A3B-w8a8-compressed-tensors-ple-mtp \
 ```
 
 Use local text-only inference with TP, PP, PCP and DCP all set to 1.
-Disaggregated serving, adaptive verification, ReplaySSM and probabilistic
+Disaggregated serving, adaptive verification and probabilistic
 drafting are unsupported. The experimental gfx936 path also accepts FP8
 E5M2 target KV, prefix caching and FULL_AND_PIECEWISE target capture.
 For this configuration remove `--enforce-eager --no-enable-prefix-caching`
@@ -96,8 +96,8 @@ the PyTorch reader. Other vocabulary layouts use tail-only
 replay in power-of-two chunks when enabled. Unprofiled sizes use eager
 computation.
 
-Set `VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=0` to disable replay and restore two-request chunks.
-`VLLM_HCU_USE_CUSTOM_OPS=0` takes precedence over the replay flag.
+Set `VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=0` to disable draft graph replay and restore two-request chunks.
+`VLLM_HCU_USE_CUSTOM_OPS=0` takes precedence over the draft graph flag.
 Unset `VLLM_HCU_QWEN4_DSPINE2` and remove the draft configuration to disable it.
 
 To build a wheel with Tencent's packed BF16 draft, use the pinned checkout
@@ -112,6 +112,20 @@ git -C ../DSpine checkout --detach 63d70e56a381c0e11c648a1a57746f9bbdb273a7
 python tools/build_qwen4_dspine2.py ../DSpine --wheel-dir dist-dspine2
 python -m pip install --no-deps --force-reinstall dist-dspine2/hcu_vllm_das_plugin-*.whl
 ```
+
+For optional seven-token GDN ReplaySSM, prefix the build command above with
+`HCU_BUILD_QWEN4_GFX936=1` on a gfx936 builder with hipcc. Use the aligned
+prefix-cache configuration above, replace `--max-num-seqs 2` with a value
+from 8 to 64, and add `--use-replayssm`. Keep DP at 1, BF16 convolution
+state, FP32 SSM state and the default replay buffer length. This path
+requires the plugin's HIP GDN kernel. Omit `--use-replayssm` when disabling
+custom ops or selecting Triton decode.
+
+ReplaySSM records the updates for the anchor and seven proposals, then
+commits only the accepted state and any crossed prefix checkpoint. This
+reduces the number of running pages per request. It can increase throughput
+at high concurrency while raising per-token latency. Leave it off for the
+default direct-write path.
 
 The packed implementation activates on gfx936 with the standard b8 geometry,
 contiguous BF16 vocabulary weights and draft replay enabled.
