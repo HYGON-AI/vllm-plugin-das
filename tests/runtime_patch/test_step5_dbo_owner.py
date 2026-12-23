@@ -295,6 +295,8 @@ def test_dbo_missing_runtime_symbol(monkeypatch, missing):
         ("libnuma.so.1: cannot open shared object file: No such file or directory", "libnuma.so.1"),
         ("undefined symbol: hipMemAddressReserve", "hipMemAddressReserve"),
         ("libhsakmt.so.1: No such file or directory", "libhsakmt.so.1"),
+        ("/private/project CUSTOMER_2026 build/libelf.so.1: not found", "libelf.so.1"),
+        ("undefined symbol: hsa_init, version HSA_1.0", "HSA_1.0"),
         ("undefined symbol: hsa_init", "hsa_init"),
         ("symbol not found: new_api_v2", "new_api_v2"),
         ("/private/libnew-api.so.2.4: file too short", "libnew-api.so.2.4"),
@@ -324,4 +326,5 @@ def test_hip_loader_diagnostic_keeps_public_detail(monkeypatch, detail, expected
     assert expected in str(caught.value)
     output = "".join(traceback.format_exception(caught.value))
     assert "/private/" not in output
+    assert "CUSTOMER_2026" not in output
     assert attempted and attempted[0] not in output
