@@ -12,7 +12,6 @@ from torch import nn
 from transformers import Qwen4ExpTextConfig
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_etp_group, get_tp_group
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
 )
@@ -33,9 +32,7 @@ from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
 from vllm.utils.math_utils import round_up
 
 from .ple_ngram import forward as _ngram_forward
-from .ple_ngram import guard_ple_init
-
-logger = init_logger(__name__)
+from .ple_ngram import guard_ple_init, log_ple_init
 
 _PLE_CHECKPOINT_LOAD = ContextVar("qwen4_ple_checkpoint_load", default=None)
 
@@ -218,16 +215,8 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
             data_parallel_rank=data_parallel_rank,
             reduce_results=not self.use_reduce_scatter,
         )
-        logger.info(
-            "Initialized PLE embedding %s: "
-            "quantization_config=%s, quantization_method=%s, "
-            "weight_dtype=%s, weight_device=%s, pinned=%s",
-            embedding_prefix,
-            type(quant_config).__name__,
-            type(embedding_quant_method).__name__,
-            self.ngram_embedding.weight.dtype,
-            self.ngram_embedding.weight.device,
-            self.ngram_embedding.weight.is_pinned(),
+        log_ple_init(
+            embedding_prefix, quant_config, embedding_quant_method, self.ngram_embedding.weight
         )
 
     forward = _ngram_forward
