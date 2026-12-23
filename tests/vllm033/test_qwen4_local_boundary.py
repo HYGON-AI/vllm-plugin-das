@@ -1373,6 +1373,30 @@ def test_cow_admission_ordinary_decode_pressure(
         (0, 8193, 125056, 104, [124032], 1024),
         (2176, 4352, 126208, 110, [124032], 2176),
         (2176, 8192, 126208, 114, [124032], 2176),
+        # Two consecutive 2176-token chunks need seven pages each.
+        *[
+            (2176, 8704, 126208, pages, [121856, 124032], 4352)
+            for pages in (106, 107, 108)
+        ],
+        # Enough for the fork's first decode alongside the next chunk.
+        # Follow later outputs to observe the subsequent re-entry.
+        *[
+            (2176, 8704, 126208, pages, [124032, 126208], 2178)
+            for pages in range(109, 114)
+        ],
+        (2176, 8704, 126208, 114, [124032, 126208], 2179),
+        (2176, 8704, 126208, 115, [124032], 2176),
+        (2176, 8704, 126208, 116, [124032], 2176),
+        # The first 2047 tokens are still in flight at fork admission.
+        # The next 129 have already moved the state to an aligned boundary.
+        *[
+            (2047, 4096, 125832, pages, [121856, 121856, 124032], 6023)
+            for pages in (99, 100, 101)
+        ],
+        *[
+            (2047, 4096, 125832, pages, [124032], 1800)
+            for pages in (102, 103, 104)
+        ],
     ],
 )
 def test_cow_admission_behind_chunked_prefill(
@@ -1387,17 +1411,30 @@ def test_cow_admission_behind_chunked_prefill(
     scheduler.scheduler_config.long_prefill_token_threshold = threshold
     scheduler.vllm_config.speculative_config.max_num_new_slots_for_drafting = 0
     enqueue("front", [3] * front).max_tokens = 8
+    pending = None
+    if threshold == 2047:
+        # A lone request bypasses the normal threshold. Give its first
+        # batch an explicit budget before admitting the fork.
+        budget = scheduler.max_num_scheduled_tokens
+        scheduler.max_num_scheduled_tokens = threshold
+        step = scheduler.schedule()
+        scheduler.max_num_scheduled_tokens = budget
+        assert step.num_scheduled_tokens == {"front": 2047}
+        pending = step, ModelRunnerOutput(["front"], {"front": 0}, [[]])
     fork = enqueue("fork", [1] * 124032 + [2] * (length - 124032))
     fork.max_tokens = 256
-    pending = None
     actual_hits = []
     computed = 0
-    for turn in range(20):
+    outputs = 8 if front == 8704 else 2
+    for turn in range(24):
         step = scheduler.schedule()
         ids = list(step.num_scheduled_tokens)
         if turn == 0:
             assert 0 < step.num_scheduled_tokens["front"] < front
-        if turn == 1 and threshold and capacity == 104:
+            if threshold == 2047:
+                assert step.num_scheduled_tokens["front"] == 129
+                assert scheduler.requests["front"].num_computed_tokens == 2176
+        if turn == 1 and threshold == 2176 and capacity == 104:
             assert step.num_scheduled_tokens == {"front": 2176}
         for row in step.scheduled_new_reqs:
             if row.req_id == "fork":
@@ -1411,12 +1448,14 @@ def test_cow_admission_behind_chunked_prefill(
             step,
             ModelRunnerOutput(ids, {r: i for i, r in enumerate(ids)}, tokens),
         )
-        if fork.num_output_tokens >= 2:
+        if fork.num_output_tokens >= outputs:
             break
     assert actual_hits == hits
     assert computed == prefill
     assert fork.num_preemptions == len(hits) - 1
-    assert fork.num_output_tokens >= 2
+    assert fork.num_output_tokens >= outputs
+    if threshold == 2047:
+        assert turn + 2 <= 11
     scheduler.update_from_output(*pending)
     scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == capacity - 1

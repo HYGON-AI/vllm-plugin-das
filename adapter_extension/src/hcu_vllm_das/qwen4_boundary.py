@@ -627,7 +627,9 @@ def configure_local(
             # Account for the overlapping pair per aligned state group, but
             # never hold back the first request or change native admission.
             if running and async_budget:
-                limit, prior_pages = async_budget(selected[main][-1])
+                limit, prior_pages = async_budget(
+                    selected[main][-1], len(checkpoint_managers), full, full - end
+                )
                 # An earlier chunk or decode can evict the last request even if
                 # that victim itself skips the next scheduling opportunity.
                 required += prior_pages
@@ -655,10 +657,12 @@ def _next_step_pages(scheduler, req, start, drafts):
     """Read-only marginal cost on the already allocated tables."""
     cache = scheduler.kv_cache_manager
     if start < req.num_tokens:
-        # Use Core's in-flight reservation on the already allocated tables.
-        # A prompt spanning several more chunks can evict the fork's cache
-        # even after we defer its first decode. Probe without changing the
-        # current checkpoint plan or calling the scheduling hooks again.
+        # Before _update_after_schedule the tables already reflect this
+        # chunk, but Core reads the checkpoint start from the old request
+        # cursor. Project only the cursor on a shallow copy for admission.
+        if req.num_computed_tokens != start:
+            req = copy(req)
+            req.num_computed_tokens = start
         return max(0, scheduler._request_remaining_blocks(req))
     end = min(start + 1 + drafts, cache.max_model_len - 1)
     if end <= start:
@@ -753,15 +757,15 @@ def _track_prefill_budget(scheduler):
     config = scheduler.scheduler_config
     start = cache.new_step_starts
     reserve = scheduler._reserve_prefill_lookahead
-    used = count = demand = 0
+    used = count = demand = overlap = 0
     # Account only when a fork is actually probed. Allocation of each
     # preceding request has completed by then, and each is counted once.
     prior = []
 
     @wraps(start)
     def reset():
-        nonlocal used, count, demand
-        used = count = demand = 0
+        nonlocal used, count, demand, overlap
+        used = count = demand = overlap = 0
         prior.clear()
         return start()
 
@@ -781,31 +785,58 @@ def _track_prefill_budget(scheduler):
                 prior.append((request, end))
         return tokens
 
-    def remaining(source):
-        nonlocal demand
+    def remaining(source, checkpoint_groups, full, suffix):
+        nonlocal demand, overlap
         slots = scheduler.vllm_config.speculative_config.max_num_new_slots_for_drafting
-        limit = (
-            min(
-                scheduler.max_num_scheduled_tokens,
-                config.max_num_batched_tokens - (count + 1) * slots,
-            )
-            - used
+        # A request at the head of the next batch gets a fresh budget.
+        # Don't apply the candidate fork's *current* residual limit to it.
+        chunk_limit = min(
+            scheduler.max_num_scheduled_tokens, config.max_num_batched_tokens - slots
         )
+        batch_limit = min(
+            scheduler.max_num_scheduled_tokens,
+            config.max_num_batched_tokens - (count + 1) * slots,
+        )
+        limit = batch_limit - used
         # A configured threshold is a safe lower bound even if Core raises
         # it adaptively. A replay window consumes query budget as well.
         if config.long_prefill_token_threshold > 0:
             limit = min(limit, config.long_prefill_token_threshold)
-        demand += sum(
-            _next_step_pages(scheduler, req, end, scheduler.num_spec_tokens)
-            for req, end in prior
-        )
+            chunk_limit = min(chunk_limit, config.long_prefill_token_threshold)
+        limit -= scheduler.prefix_replay_tokens
+        for req, end in prior:
+            demand += _next_step_pages(scheduler, req, end, scheduler.num_spec_tokens)
+            # Core counts remaining attention pages, but caps aligned
+            # state at a single allocation. A second prefill can need
+            # another state and checkpoint before the first is retired.
+            # Charge this overlap only at admission, not again when
+            # fencing the immediately following decode.
+            if req.num_tokens - end > chunk_limit:
+                overlap += 2 * checkpoint_groups
         prior.clear()
+        extra = overlap
+        if overlap and count == 1 and suffix <= limit:
+            # If the fork can decode alongside the next chunk, its first
+            # output publishes the private page before a second chunk can
+            # evict it. Reserve the decode state instead of both writes
+            # only when no new attention page or checkpoint is needed.
+            size = cache.coordinator.scheduler_block_size
+            decode = 1 + scheduler.num_spec_tokens
+            lookahead = scheduler.num_lookahead_tokens
+            if (
+                not scheduler.adaptive_long_prefill_threshold
+                and chunk_limit + decode <= batch_limit
+                and decode <= cache.coordinator.hash_block_size
+                and full % size == 0
+                and 0 < lookahead <= size - decode
+            ):
+                extra = checkpoint_groups
         # With local (non-deferred) CoW, Core drops the source hold at
         # the end of schedule(). Credit only a previously free main source
         # against *next step* demand, never against this step's allocation.
         if demand and not scheduler.defer_block_free and source.ref_cnt == 0:
-            return limit - scheduler.prefix_replay_tokens, demand - 1
-        return limit - scheduler.prefix_replay_tokens, demand
+            return limit, demand + extra - 1
+        return limit, demand + extra
 
     cache.new_step_starts = reset
     scheduler._reserve_prefill_lookahead = account
