@@ -10,6 +10,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .fused import indexed_scores, load_vocab_ops, weighted_embedding
+
 QSA_LAYERS = (23, 27, 31, 35, 39)
 GDN_LAYERS = (34, 38)
 TAPS = (20, 24, 28, 32, 36)
@@ -83,6 +85,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
             )
         self.embedding = embedding[:248320].detach()
         self.head = head[:248320].detach()
+        self.vocab_ops = load_vocab_ops(self.head, self.embedding)
         self.w = weights
         for i in range(4):
             for projection, scales in (
@@ -232,13 +235,13 @@ class Qwen4DSpine2DraftModel(nn.Module):
         ids = w["bridge.cluster_token_ids"][clusters].flatten(-2).long()
         novel = w["bridge.cluster_is_novel"][clusters].flatten(-2).bool()
         ids = ids.clamp(0, len(self.head) - 1)
-        scores = (self.head[ids].float() * query.float().unsqueeze(-2)).sum(-1)
+        scores = indexed_scores(self.vocab_ops, self.head, query, ids)
         scores.masked_fill_(~novel, -torch.inf)
         beta = 0.5 + 11.5 * w["bridge.raw_inv_temp"][i].sigmoid()
         probs = (torch.cat((core.float(), scores), -1) * beta).softmax(-1).bfloat16()
         p, dynamic = probs.split((8192, 512), -1)
         predicted = p @ self.core_emb
-        extra = (dynamic.float()[..., None] * self.embedding[ids].float()).sum(-2)
+        extra = weighted_embedding(self.vocab_ops, self.embedding, dynamic, ids)
         embedded = torch.cat((anchor[:, None], (predicted + extra).bfloat16()), 1)
         e = self.norm(embedded, f"bridge.emb_norms.{i}")
         x = self.norm(h, f"bridge.state_norms.{i}")
@@ -276,6 +279,8 @@ class Qwen4DSpine2DraftModel(nn.Module):
         tile = torch.arange(ids.size(-2), device=h.device)
         ids = (ids // 4 * len(tile) + tile[:, None]) * 4 + ids % 4
         candidates = ids.flatten(-2).gather(-1, values.flatten(-2).topk(1024).indices)
+        # Never index a padded vocabulary row, even with non-finite logits.
+        candidates.clamp_max_(len(self.head) - 1)
         keys, vals, result = [], [], []
         for i in range(7):
             emb = self.embed_input_ids(token)
@@ -308,7 +313,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
             )
             hidden = base + self.linear(y[:, 0], "tail_corrector.pfx_o")
             shortlist = candidates[:, i]
-            scores = (self.head[shortlist].float() * hidden[:, None].float()).sum(-1)
+            scores = indexed_scores(self.vocab_ops, self.head, hidden, shortlist)
             token = shortlist.gather(1, scores.argmax(-1, keepdim=True)).squeeze(1)
             result.append(token)
         return torch.stack(result, 1)

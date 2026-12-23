@@ -217,6 +217,12 @@ def _checkpoint_propose(device):
     if device.type == "cuda":
         from hcu_vllm_das.dspine2.graph import DraftGraphs
 
+        if os.getenv("VLLM_HCU_DSPINE2_FUSED") == "1":
+            lib = obj.model.vocab_ops
+            assert lib is not None
+            obj.model.vocab_ops = None
+            assert torch.equal(first, run())
+            obj.model.vocab_ops = lib
         graphs = object.__new__(DraftGraphs)
         graphs.device, graphs.graphs = device, {}
         graphs.capture_draft(obj.model, 2)
@@ -344,3 +350,35 @@ def test_graph_staging_clears_long_history():
     for target, mask in buf.qsa.values():
         assert target[:, :2].eq(1).all() and target[:, 2:].eq(0).all()
         assert mask.sum() == 2
+
+
+@pytest.mark.skipif(not os.getenv("DSPINE2_TEST_HCU"), reason="needs gfx936")
+def test_hip_vocab(monkeypatch):
+    from hcu_vllm_das.dspine2.fused import (
+        indexed_scores,
+        load_vocab_ops,
+        weighted_embedding,
+    )
+
+    monkeypatch.setenv("VLLM_HCU_DSPINE2_FUSED", "1")
+    torch.manual_seed(42)
+    table = torch.randn(8192, 2048, dtype=torch.bfloat16, device="cuda")
+    lib = load_vocab_ops(table, table)
+    assert lib is not None
+    for batch, slots, width in [(1, 6, 512), (3, 6, 512), (8, 1, 1024)]:
+        q = torch.randn(batch, slots, 2048, dtype=torch.bfloat16, device="cuda")
+        ids = torch.randint(8192, (batch, slots, width), device="cuda")
+        ids[..., 0] = 8191
+        ids[..., 1] = 0
+        actual = indexed_scores(lib, table, q, ids)
+        ref = indexed_scores(None, table, q, ids)
+        torch.testing.assert_close(actual, ref, rtol=1e-5, atol=5e-5)
+        if width == 512:
+            p = (
+                torch.randn(batch, slots, 8704, device="cuda")
+                .softmax(-1)
+                .bfloat16()[..., -512:]
+            )
+            actual = weighted_embedding(lib, table, p, ids)
+            ref = weighted_embedding(None, table, p, ids)
+            torch.testing.assert_close(actual, ref, rtol=1e-5, atol=1e-7)

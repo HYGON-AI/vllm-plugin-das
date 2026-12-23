@@ -63,6 +63,7 @@ include = ["hcu_vllm_das", "hcu_vllm_das.*", "triton_tmp_dir"]
 hcu_vllm_das = [
     "csrc/*.cpp", "csrc/*.cu", "csrc/gdn_ck/*.hip", "csrc/gdn_ck/build.sh", "csrc/gdn_ck/README.md",
     "csrc/fast_metadata/fast_metadata.hip",
+    "csrc/dspine2/*.hip",
     "csrc/skinny_lm_head/skinny_lm_head.hip",
     "csrc/gdn_conv_ssm_mtp_decode/gdn_conv_ssm_mtp_nt.hip",
     "csrc/moe_sort/moe_map_sort.hip",
