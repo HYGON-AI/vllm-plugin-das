@@ -84,15 +84,16 @@ can change proposals compared with recomputing the entire prompt.
 
 On gfx936 the drafter processes up to eight requests per chunk. With
 contiguous vocabulary rows, Triton kernels reduce gathered embeddings
-and score candidate IDs. The draft captures independent powers of two
-during profiling, sharing a scratch pool. The runner replays them serially
-and copies each result before the next replay. Target QSA page selection
+and score candidate IDs. During profiling the draft captures each batch
+size from one to the profiled limit, sharing a scratch pool. The runner replays
+them serially and copies each result before the next replay. Target QSA page selection
 and state gathers stay outside these graphs. For E5M2 KV with 2051
 indices per request and a batch context above 2048 tokens, the drafter
 uses Triton to compact positions in order and read selected pages with
 separate K and V scales. Other cache layouts or unsupported scales keep
 the PyTorch reader. Other vocabulary layouts use tail-only
-replay when enabled. Unprofiled sizes use eager computation.
+replay in power-of-two chunks when enabled. Unprofiled sizes use eager
+computation.
 
 Set `VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=0` to disable replay and restore two-request chunks.
 `VLLM_HCU_USE_CUSTOM_OPS=0` takes precedence over the replay flag.

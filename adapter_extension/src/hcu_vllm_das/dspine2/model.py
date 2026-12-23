@@ -412,7 +412,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
             # and every output is cloned on the same stream before the next replay.
             pool = torch.cuda.graph_pool_handle()
             stream = torch.cuda.Stream(device=input_ids.device)
-            for size in (8, 4, 2, 1):
+            for size in range(min(n, 8), 0, -1):
                 if size > n or size in self._full:
                     continue
                 buf = [

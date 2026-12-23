@@ -427,7 +427,7 @@ def test_draft_graph_shared_pool_dynamic_inputs():
 
     model._compute = compute
     results = []
-    for step, n in enumerate((8, 1, 4, 2, 8, 4, 1, 8)):
+    for step, n in enumerate((8, 1, 4, 2, 8, 3, 5, 6, 7, 1, 8)):
         a = torch.arange(n, device="cuda") + step
         data = a[:, None].expand(-1, 64 - step).contiguous()
         kw = {
@@ -437,7 +437,7 @@ def test_draft_graph_shared_pool_dynamic_inputs():
             "gdn_memory": {i: (a + i, a * i) for i in GDN_LAYERS},
         }
         results.append((compute(a, a, **kw), model(a, a, **kw, capture_tail=step == 0)))
-    assert set(model._full) == {1, 2, 4, 8}
+    assert set(model._full) == set(range(1, 9))
     for expected, actual in results:
         torch.testing.assert_close(actual, expected)
 
@@ -478,3 +478,12 @@ def test_draft_qsa_read_vs_torch(dtype):
     assert read(kv, table, raw, lens, None, v) is None
     assert read(kv, table, raw[:, :-1], lens, k, v) is None
     assert read(kv, table, raw, lens, k, v.cpu()) is None
+
+
+def test_exact_draft_graph_chunks_cover_ragged_batches():
+    from hcu_vllm_das.dspine2.speculator import _chunks
+
+    for n in range(129):
+        chunks = list(_chunks(n, 8, exact_graphs=True))
+        assert len(chunks) == (n + 7) // 8
+        assert [i for s in chunks for i in range(s.start, s.stop)] == list(range(n))

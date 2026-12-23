@@ -26,11 +26,13 @@ def _tail_graph_enabled(device):
     return getattr(props, "gcnArchName", "").split(":")[0] == "gfx936"
 
 
-def _chunks(n, limit):
+def _chunks(n, limit, *, exact_graphs=False):
     # Only dispatch exact profiled shapes. Do not pad with another request's state.
     start = 0
     while start < n:
-        size = 1 << (min(limit, n - start).bit_length() - 1)
+        size = min(limit, n - start)
+        if not exact_graphs:
+            size = 1 << (size.bit_length() - 1)
         yield slice(start, start + size)
         start += size
 
@@ -39,6 +41,7 @@ class DSpine2Speculator(DraftModelSpeculator):
     num_query_per_req = 8
     _chunk_limit = 2
     _read_qsa = None
+    _exact_graphs = False
 
     def load_draft_model(self, target_model, target_attn_layer_names):
         lm = getattr(target_model, "language_model", target_model)
@@ -64,6 +67,7 @@ class DSpine2Speculator(DraftModelSpeculator):
                 from .qsa_read import read
 
                 self._read_qsa = read
+                self._exact_graphs = draft._lookup is not None
                 self._chunk_limit = 8
         return draft.eval()
 
@@ -79,7 +83,7 @@ class DSpine2Speculator(DraftModelSpeculator):
         self.model_state = model_state
 
     def init_cudagraph_manager(self, cudagraph_mode):
-        # Target replay is managed by Core. Only the draft tail owns a graph.
+        # Target replay is managed by Core. The draft captures during profiling.
         pass
 
     def capture(self):
@@ -130,7 +134,9 @@ class DSpine2Speculator(DraftModelSpeculator):
         chunk = self._chunk_limit
         if dummy_run:
             if is_profile and n:
-                self._profile(next(_chunks(n, chunk)).stop)
+                self._profile(
+                    next(_chunks(n, chunk, exact_graphs=self._exact_graphs)).stop
+                )
             return self.draft_tokens[:n]
         if aux_hidden_states is None or len(aux_hidden_states) != 7:
             raise RuntimeError("DSpine2 requires five HC mix and two GDN input taps")
@@ -164,7 +170,7 @@ class DSpine2Speculator(DraftModelSpeculator):
             )
             slots[i] = ssm_slots(attn_metadata[self.gdn[i].prefix], ends - starts)
 
-        for batch in _chunks(n, chunk):
+        for batch in _chunks(n, chunk, exact_graphs=self._exact_graphs):
             indices = rows[batch]
 
             def qsa_memory(i, batch=batch, indices=indices):
