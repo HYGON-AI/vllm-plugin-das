@@ -1,6 +1,8 @@
 """MiniMax M2.5 channel-FP8 MoE admission over the public AITER ABI."""
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 import torch
 from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -27,6 +29,7 @@ from ..moe import aiter_fp8 as common
 from ..moe.packed_reload import require_update_preflight
 
 NAME = "hcu_minimax_m2_channel_fp8"
+_RELOAD_LAYERS = ContextVar("minimax_reload_layers", default=frozenset())
 _EXPERT_PARAMS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
 
 
@@ -627,6 +630,11 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
         if operation == "kernel_reload":
             raise RuntimeError(
                 "MiniMax M2.5 AITER requires checkpoint reload to rebind prepared weights"
+            )
+        if operation == "checkpoint_reload" and layer not in _RELOAD_LAYERS.get():
+            raise RuntimeError(
+                "MiniMax M2.5 checkpoint reload requires the guarded Adapter Worker. "
+                "Reload the full model instead."
             )
         return super().validate_weight_update(layer, operation=operation)
 

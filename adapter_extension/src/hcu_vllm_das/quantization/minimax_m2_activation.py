@@ -208,14 +208,88 @@ def _guard_receives(worker, guards, parallel):
     worker.finish_weight_update = guarded_finish
 
 
+def _uses_checkpoint_updates(context):
+    if _uses_checkpoint_transfer(context):
+        return True
+    if getattr(context.vllm_config.model_config, "quantization", None) != NAME:
+        return False
+    # Do not change cold-start admission for workers without this seam.
+    # Core preflight rejects unguarded in-place reloads on those workers.
+    from hcu_adapter.bridges.vllm_model_load import post_model_load_unavailable_reason
+
+    return post_model_load_unavailable_reason(context.vllm_config) is None
+
+
+def _reload_checkpoint(guard, reload, args, kwargs):
+    from .minimax_m2_channel_fp8 import _RELOAD_LAYERS
+
+    model = guard.model()
+    load = model.load_weights
+    overridden = "load_weights" in vars(model)
+    started = False
+
+    @wraps(load)
+    def checked_load(*a, **kw):
+        nonlocal started
+        # Core calls load_weights after installing meta tensors and before
+        # finalize_layerwise_reload discards the layerwise coverage records.
+        if not started:
+            started = True
+            guard("start")
+        result = load(*a, **kw)
+        guard("validate")
+        return result
+
+    token = _RELOAD_LAYERS.set(frozenset(model.modules()))
+    try:
+        model.load_weights = checked_load
+        result = reload(*args, **kwargs)
+        if not started:
+            raise RuntimeError("MiniMax checkpoint reload bypassed model.load_weights")
+        guard("end")
+        return result
+    except BaseException:
+        if started:
+            guard("abort")
+        raise
+    finally:
+        _RELOAD_LAYERS.reset(token)
+        if overridden:
+            model.load_weights = load
+        elif "load_weights" in vars(model):
+            del model.load_weights
+
+
+def _guard_reload(worker, guards, parallel):
+    reload = worker.reload_weights
+
+    @wraps(reload)
+    def checked(*args, **kwargs):
+        guard = guards.get("target")
+        if guard is None:
+            return reload(*args, **kwargs)
+        if getattr(worker, "_weight_update_active", False):
+            raise RuntimeError("Cannot reload MiniMax during an active weight update")
+        checkpoint = args[2] if len(args) > 2 else kwargs.get("is_checkpoint_format", True)
+        if not checkpoint:
+            raise RuntimeError("MiniMax M2.5 AITER requires checkpoint reload")
+        guard.ready = False
+        guard.pending_dispatch = True
+        return _transfer_stage(worker, guard, parallel, "reload_weights",
+                               lambda: _reload_checkpoint(guard, reload, args, kwargs))
+
+    worker.reload_weights = checked
+
+
 def _install_transfer_guard(context):
     from .minimax_m2_channel_fp8 import install_transfer_guard
 
     worker = context.worker
-    engine = worker.weight_transfer_engine
-    if not callable(getattr(worker, "_abort_ple_update", None)):
+    transfer = _uses_checkpoint_transfer(context)
+    engine = worker.weight_transfer_engine if transfer else None
+    if transfer and not callable(getattr(worker, "_abort_ple_update", None)):
         raise RuntimeError("MiniMax checkpoint transfer requires Adapter update abort support")
-    if not callable(getattr(engine, "drain_pending", None)):
+    if transfer and not callable(getattr(engine, "drain_pending", None)):
         raise RuntimeError("MiniMax checkpoint transfer requires Core drain_pending support")
     if not callable(getattr(worker, "_check_graph_dispatch", None)):
         raise RuntimeError("MiniMax checkpoint transfer requires Adapter dispatch checks")
@@ -223,10 +297,15 @@ def _install_transfer_guard(context):
     if guards is None:
         guards = worker._minimax_transfer_guards = {}
         _guard_dispatch(worker, guards, context.vllm_config.parallel_config)
-        _guard_receives(worker, guards, context.vllm_config.parallel_config)
+        _guard_reload(worker, guards, context.vllm_config.parallel_config)
+        if transfer:
+            _guard_receives(worker, guards, context.vllm_config.parallel_config)
     if getattr(context.vllm_config.model_config, "quantization", None) == NAME:
-        install_transfer_guard(engine.model)
-        guards["target"] = engine.model._hcu_ple_weight_update
+        model = engine.model if transfer else worker.model_runner.get_model()
+        install_transfer_guard(model)
+        guards["target"] = model._hcu_ple_weight_update
+    if not transfer:
+        return
     draft = getattr(getattr(context.vllm_config, "speculative_config", None),
                     "draft_model_config", None)
     if getattr(draft, "quantization", None) == NAME and engine.supports_draft_weight_update:
@@ -254,7 +333,7 @@ def activate(context):
         raise RuntimeError(f"{NAME} quantization method already has another owner")
     from hcu_adapter.bridges.vllm_model_load import register_post_model_load
 
-    register_post_model_load(NAME, _install_transfer_guard, applies_to=_uses_checkpoint_transfer)
+    register_post_model_load(NAME, _install_transfer_guard, applies_to=_uses_checkpoint_updates)
     registry.register_quantization_config(NAME)(config)
     _published = config
     check_health()

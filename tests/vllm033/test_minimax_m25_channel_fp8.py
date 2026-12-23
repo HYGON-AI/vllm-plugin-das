@@ -946,6 +946,7 @@ def test_transfer_guard_is_scoped_and_does_not_replace_foreign_hook():
     worker._start_weight_update = Mock()
     worker.update_weights = Mock()
     worker.finish_weight_update = Mock()
+    worker.reload_weights = Mock()
     for backend in ("nccl", "ipc"):
         config.weight_transfer_config = SimpleNamespace(backend=backend)
         assert activation._uses_checkpoint_transfer(context)
@@ -978,7 +979,14 @@ def test_reject_kernel_reload_before_mutation(monkeypatch):
     with pytest.raises(RuntimeError, match="requires checkpoint reload"):
         method.validate_weight_update(layer, operation="kernel_reload")
     parent_check.assert_not_called()
-    method.validate_weight_update(layer, operation="checkpoint_reload")
+    with pytest.raises(RuntimeError, match="guarded Adapter Worker"):
+        method.validate_weight_update(layer, operation="checkpoint_reload")
+    parent_check.assert_not_called()
+    token = candidate._RELOAD_LAYERS.set(frozenset([layer]))
+    try:
+        method.validate_weight_update(layer, operation="checkpoint_reload")
+    finally:
+        candidate._RELOAD_LAYERS.reset(token)
     parent_check.assert_called_once_with(layer, operation="checkpoint_reload")
 
 
@@ -1083,3 +1091,110 @@ def test_transfer_peer_failure_allows_full_retry(monkeypatch, backend, stage, ra
     for _, call in calls:
         call()
     assert guard.ready and not worker._weight_update_active
+
+
+@pytest.mark.parametrize("transfer", [False, True])
+@pytest.mark.parametrize("missing", ["bias", "gate", "duplicate"])
+@torch.no_grad()
+def test_worker_checkpoint_reload_validates_router_and_recovers(transfer, missing):
+    from vllm.model_executor.model_loader.reload import layerwise
+    from hcu_vllm_das.quantization import minimax_m2_activation as activation
+
+    def copy(param, loaded_weight):
+        param.copy_(loaded_weight)
+
+    model = torch.nn.Module()
+    model.gate = torch.nn.Linear(1, 256, bias=False)
+    model.gate.weight.weight_loader = copy
+    model.e_score_correction_bias = torch.nn.Parameter(torch.zeros(256))
+    model.e_score_correction_bias.weight_loader = copy
+    layerwise.record_metadata_for_reloading(model)
+    method = object.__new__(candidate.MiniMaxM2ChannelMethod)
+
+    def load(rows):
+        for name, value in rows:
+            param = model.gate.weight if name == "gate" else model.e_score_correction_bias
+            param.weight_loader(param, value)
+
+    model.load_weights = load
+
+    def reload(rows):
+        assert model in candidate._RELOAD_LAYERS.get()
+        layerwise.initialize_layerwise_reload(model)
+        model.load_weights(rows)
+        layerwise.finalize_layerwise_reload(model, SimpleNamespace())
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(quantization=candidate.NAME),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        weight_transfer_config=SimpleNamespace(backend="nccl") if transfer else None,
+    )
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(get_model=lambda: model),
+        weight_transfer_engine=(
+            SimpleNamespace(model=model, drain_pending=Mock()) if transfer else None
+        ),
+        _abort_ple_update=Mock(), _check_graph_dispatch=Mock(), _start_weight_update=Mock(),
+        update_weights=Mock(), finish_weight_update=Mock(), reload_weights=reload,
+    )
+    activation._install_transfer_guard(SimpleNamespace(worker=worker, vllm_config=config))
+    gate = torch.arange(256).float().view(-1, 1) * 0.01
+    bias = torch.zeros(256)
+    bias[:8] = 2
+    rows = [("gate", gate), ("bias", bias)]
+    bad = [row for row in rows if row[0] != missing]
+    if missing == "duplicate":
+        bad.append(("gate", -gate))
+    with pytest.raises(RuntimeError, match="routing bias|resending|duplicate"):
+        worker.reload_weights(bad)
+    assert model.load_weights is load and not candidate._RELOAD_LAYERS.get()
+    assert model.e_score_correction_bias.weight_loader is copy
+    with pytest.raises(RuntimeError, match="before serving"):
+        worker._check_graph_dispatch()
+    worker.reload_weights(rows)
+    worker._check_graph_dispatch()
+    scores = model.gate.weight[:, 0].sigmoid() + model.e_score_correction_bias
+    assert scores.topk(8).indices.tolist() == list(range(7, -1, -1))
+    assert model.load_weights is load and not candidate._RELOAD_LAYERS.get()
+    with pytest.raises(RuntimeError, match="guarded Adapter Worker"):
+        method.validate_weight_update(model, operation="checkpoint_reload")
+
+
+@torch.no_grad()
+def test_abort_records_materialized_projection_before_reset():
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    model = torch.nn.Module()
+    model.projection = torch.nn.Parameter(torch.ones(3, 1))
+
+    fail = True
+
+    def load(param, loaded_weight, loaded_shard_id):
+        if fail and loaded_shard_id == 1 and param is model.projection and not param.is_meta:
+            raise RuntimeError("materialized shard failed")
+        param[loaded_shard_id].copy_(loaded_weight)
+
+    model.projection.weight_loader = load
+    layerwise.record_metadata_for_reloading(model)
+    candidate.install_transfer_guard(model)
+    hook = model._hcu_ple_weight_update
+    layerwise.initialize_layerwise_reload(model)
+    hook("start")
+    with pytest.raises(RuntimeError, match="materialized shard failed"):
+        for shard in range(3):
+            model.projection.weight_loader(model.projection, torch.tensor([2.0]), shard)
+    hook("abort")
+    fail = False
+    layerwise.initialize_layerwise_reload(model)
+    hook("start")
+    with pytest.raises(RuntimeError, match="resending"):
+        hook("validate")
+    hook("abort")
+    layerwise.initialize_layerwise_reload(model)
+    hook("start")
+    for shard in range(3):
+        model.projection.weight_loader(model.projection, torch.tensor([3.0]), shard)
+    hook("validate")
+    layerwise.finalize_layerwise_reload(model, SimpleNamespace())
+    hook("end")
+    assert model.projection.tolist() == [[3.0]] * 3
