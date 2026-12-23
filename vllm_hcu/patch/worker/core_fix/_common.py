@@ -27,16 +27,25 @@ class PatchCompatibilityError(RuntimeError):
         super().__init__(_BACKEND.sub("<backend>", message))
 
 
-def _import_cause(exc: Exception) -> BaseException:
+def _import_cause(exc: BaseException) -> BaseException:
     # Standalone adapter tests provide only this file, without the parent package.
     if __package__ == "vllm_hcu.patch.worker.core_fix":
         try:
             from ..._diagnostics import safe_cause
         except ModuleNotFoundError as missing:
-            if missing.name != "vllm_hcu.patch._diagnostics":
+            if missing.name not in ("vllm_hcu", "vllm_hcu.patch", "vllm_hcu.patch._diagnostics"):
                 raise
         else:
             return safe_cause(exc)
+    # Standalone copies cannot import the shared traceback sanitizer.
+    # Construct detached children so neither their frames nor their notes
+    # expose the original import path. Keep cancellation and exit semantics.
+    if isinstance(exc, getattr(builtins, "BaseExceptionGroup", ())):
+        children = [_import_cause(child) for child in exc.exceptions]
+        return builtins.BaseExceptionGroup(_BACKEND.sub("<backend>", exc.message), children)
+    if not isinstance(exc, Exception):
+        args = tuple(_BACKEND.sub("<backend>", a) if isinstance(a, str) else a for a in exc.args)
+        return type(exc)(*args)
     message = _BACKEND.sub("<backend>", str(exc))
     if isinstance(exc, ImportError):
         kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
@@ -61,10 +70,9 @@ def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
             ) from cause
         except getattr(builtins, "BaseExceptionGroup", ()) as group:
             # A mixed group must reach the caller with cancellation intact.
-            if __package__ == "vllm_hcu.patch.worker.core_fix":
-                from ..._diagnostics import check_failure
-
-                check_failure(group)
+            cleaned = _import_cause(group)
+            if cleaned is not group:
+                raise cleaned from cleaned.__cause__
             raise
     actual = getattr(module, "__name__", None)
     if actual != target:

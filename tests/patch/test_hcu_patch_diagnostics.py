@@ -940,3 +940,84 @@ def test_import_keeps_direct_control_signal(signal):
     with patch("importlib.import_module", side_effect=signal), pytest.raises(type(signal)) as caught:
         import_target("example")
     assert caught.value is signal
+
+
+@pytest.mark.parametrize("case", ["http", "tls", "dns"])
+def test_network_error_fields_survive_patch_cleanup(case):
+    import io
+    import socket
+    import ssl
+
+    detail = f"failed to load {TARGET_MODULE}"
+    if case == "http":
+        response = io.BytesIO(b"response")
+        failure = HTTPError("https://example.invalid", 404, detail, {"X-Test": "1"}, response)
+    elif case == "tls":
+        failure = ssl.SSLCertVerificationError(1, detail)
+        failure.verify_code = 62
+        failure.verify_message = detail
+    else:
+        failure = socket.gaierror(socket.EAI_NONAME, detail)
+
+    def fail():
+        raise failure
+
+    registry = PatchRegistry()
+    with pytest.raises(type(failure)) as caught:
+        run_patch("test.patch", "example", fail, registry=registry)
+    error = caught.value
+    assert type(error) is type(failure)
+    assert error is not failure and error.errno == failure.errno
+    assert TARGET_MODULE in str(failure)
+    rendered = "".join(traceback.format_exception(error))
+    assert "<backend>" in rendered and TARGET_MODULE not in rendered
+    assert TARGET_MODULE not in registry.get("test.patch").failure_reason
+    if case == "http":
+        assert error.code == 404 and error.headers["X-Test"] == "1"
+        assert error.read() == b"response"
+        error.close()
+        assert response.closed
+    elif case == "tls":
+        assert error.verify_code == 62
+        assert error.verify_message == display_path(detail)
+    else:
+        assert error.strerror == display_path(detail)
+
+
+@pytest.mark.skipif(not hasattr(builtins, "BaseExceptionGroup"), reason="requires Python 3.11")
+@pytest.mark.parametrize("package", ["_standalone", "vllm_hcu.patch.worker.core_fix"])
+def test_mixed_group_without_diagnostics(monkeypatch, package):
+    from asyncio import CancelledError
+
+    path = Path(__file__).resolve().parents[2] / "vllm_hcu/patch/worker/core_fix/_common.py"
+    loader = runpy.run_path(str(path), run_name=f"{package}._common")["load_exact_module"]
+    monkeypatch.setitem(sys.modules, "vllm_hcu.patch._diagnostics", None)
+    failure = OSError(f"{TARGET_MODULE} missing hipMemCreate")
+    failure.add_note(TARGET_MODULE)
+    nested = builtins.ExceptionGroup(TARGET_MODULE, [failure])
+    group = builtins.BaseExceptionGroup("load", [CancelledError("cancel"), nested])
+    with patch("importlib.import_module", side_effect=group), pytest.raises(type(group)) as caught:
+        loader("example", None)
+    cancelled, inner = caught.value.exceptions
+    assert isinstance(cancelled, CancelledError) and str(cancelled) == "cancel"
+    assert isinstance(inner.exceptions[0], OSError)
+    rendered = "".join(traceback.format_exception(caught.value))
+    assert TARGET_MODULE not in rendered and "hipMemCreate" in rendered
+    assert failure.__notes__ == [TARGET_MODULE]
+
+
+def test_url_error_keeps_nested_dns_failure():
+    import socket
+    from urllib.error import URLError
+
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    original = socket.gaierror(socket.EAI_NONAME, f"cannot resolve {TARGET_MODULE}")
+    failure = URLError(original)
+    error = safe_cause(failure)
+    assert isinstance(error, URLError)
+    assert isinstance(error.reason, socket.gaierror)
+    assert error.reason.errno == socket.EAI_NONAME
+    assert error.args[0] is error.reason
+    assert TARGET_MODULE not in str(error) and "cannot resolve" in str(error)
+    assert failure.reason is original and TARGET_MODULE in str(original)
