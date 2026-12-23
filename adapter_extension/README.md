@@ -63,8 +63,17 @@ tokens and page rounding for each request. With one exclusive compressor
 ring per request, the number of usable rings bounds these tails, including
 requests awaiting Mooncake release. Without such a pool the planner uses
 `max_num_seqs`. The floor is capped at the native reservation.
-Small pools may fit fewer maximum-length requests
-than with a budget that only accounts for two individual long prompts.
+Small pools may fit fewer maximum-length requests than with a budget
+that only accounts for two individual long prompts.
+
+After fixing the maximum-length request capacity and compressor slots,
+the byte-budget planner spends spare bytes on up to one batch of extra
+SWA space. This lets short prompts enter before a long prompt whose full
+input must still fit. All workers use the same token allowance, priced
+across all SWA pools within the smallest worker budget. A tight budget
+or the native page cap can still delay the long prompt. A block count
+alone carries no spare-byte information, so direct calls to `materialize`
+use the base reservation unless given the planned `swa_headroom_tokens`.
 Core keeps its two-batch per-request limit and each pool checks available
 pages before allocation. Automatic model length and explicit GPU block
 overrides keep the original reservations.

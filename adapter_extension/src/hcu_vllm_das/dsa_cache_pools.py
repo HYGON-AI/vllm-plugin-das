@@ -40,6 +40,7 @@ class IndependentKVCacheConfig(KVCacheConfig):
     wire_bytes: int = 0
     layer_pool: dict[str, int] = field(default_factory=dict)
     compressor_slot_floor: int | None = None
+    swa_headroom_tokens: int = 0
 
     @property
     def needs_kv_cache_zeroing(self):
@@ -192,6 +193,7 @@ class _PoolLayout(NamedTuple):
 
 class _SwaPeak(NamedTuple):
     in_flight_pages: int
+    block_size: int
     tail_pages: int
     compressor_pool: int | None
     fallback_slots: int
@@ -215,6 +217,7 @@ class _PoolSizing:
     minimums: tuple[int, ...]
     # One-step pages per bundle and the aggregate in-flight floor, per pool.
     async_swa: tuple[tuple[int, _SwaPeak | None], ...] = ()
+    swa_headroom_tokens: int = 0
 
     @property
     def units(self):
@@ -228,6 +231,9 @@ class _PoolSizing:
             native = bundles * demand
             if peak is not None:
                 floor = peak.reservation(bundles, self.minimums, demand)
+                # Short jobs admitted ahead of the next long prompt can
+                # consume part of the current batch before its full-fit check.
+                floor += cdiv(self.swa_headroom_tokens, peak.block_size)
                 native = min(native, max(bundles * single, floor))
             pages.append(native)
         return tuple(pages)
@@ -308,7 +314,7 @@ def _shared_swa_pages(config, groups, demands):
                 budget, config.model_config.max_model_len)
             tail = cdiv(spec.num_retained_tokens + config.num_lookahead_tokens,
                         spec.block_size) + 1
-            peak = _SwaPeak(config.max_in_flight_tokens // spec.block_size, tail,
+            peak = _SwaPeak(config.max_in_flight_tokens // spec.block_size, spec.block_size, tail,
                             compressor, scheduler.max_num_seqs)
             shared.append((min(demand, single), peak))
         else:
@@ -329,10 +335,11 @@ def unit_cost(config, groups):
     return cdiv(sizing.layout(1).total_bytes, sizing.units)
 
 
-def materialize(config, groups, num_blocks, rank, *, compressor_slot_floor=None):
+def materialize(config, groups, num_blocks, rank, *, compressor_slot_floor=None,
+                swa_headroom_tokens=0):
     offsets, pitches, costs, demands = pool_geometry(config, groups)
     sizing = _PoolSizing(costs, demands, _pool_minimums(config, groups),
-                         _shared_swa_pages(config, groups, demands))
+                         _shared_swa_pages(config, groups, demands), swa_headroom_tokens)
     if compressor_slot_floor is not None:
         sizing = sizing.with_compressor_slot_floor(groups, compressor_slot_floor)
     bundles = num_blocks // sizing.units
@@ -359,7 +366,8 @@ def materialize(config, groups, num_blocks, rank, *, compressor_slot_floor=None)
         kv_cache_groups=groups, prefix_cache_retention_interval=config.cache_config.prefix_cache_retention_interval,
         pool_blocks=counts, pool_pitches=costs, pool_demands=demands,
         pool_offsets=tuple(starts), wire_offset=wire_offset, wire_bytes=wire_bytes,
-        layer_pool=layer_pool, compressor_slot_floor=compressor_slot_floor)
+        layer_pool=layer_pool, compressor_slot_floor=compressor_slot_floor,
+        swa_headroom_tokens=swa_headroom_tokens)
 
 
 def separate_draft_groups(groups, draft_names, *, mark_eagle=False):
@@ -400,10 +408,12 @@ class IndependentDSACacheBuilder(DefaultKVCacheConfigBuilder):
         return unit_cost(vllm_config, kv_cache_groups)
 
     def get_kv_cache_config_from_groups(
-        self, vllm_config, kv_cache_groups, num_blocks, *, compressor_slot_floor=None
+        self, vllm_config, kv_cache_groups, num_blocks, *, compressor_slot_floor=None,
+        swa_headroom_tokens=0,
     ):
         return materialize(vllm_config, kv_cache_groups, num_blocks, rank=0,
-                           compressor_slot_floor=compressor_slot_floor)
+                           compressor_slot_floor=compressor_slot_floor,
+                           swa_headroom_tokens=swa_headroom_tokens)
 
 
 def select_scheduler(config):
@@ -420,7 +430,8 @@ def select_scheduler(config):
 def localize(config, cache_config, rank):
     from .dsa_cache_layer_split import register_transport_regions
     local = materialize(config, cache_config.kv_cache_groups, cache_config.num_blocks, rank,
-                        compressor_slot_floor=cache_config.compressor_slot_floor)
+                        compressor_slot_floor=cache_config.compressor_slot_floor,
+                        swa_headroom_tokens=cache_config.swa_headroom_tokens)
     if (local.pool_blocks, local.pool_offsets) != (cache_config.pool_blocks, cache_config.pool_offsets):
         raise ValueError('Worker independent-pool geometry differs from engine plan')
     register_transport_regions({n: (local.wire_offset, local.wire_bytes,

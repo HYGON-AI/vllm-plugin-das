@@ -6,7 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace as NS
 
 import pytest
-from test_dsa_cache_pools import request, setup
+from test_dsa_cache_pools import _budget_plans, request, setup
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config, get_kv_cache_capacity
 from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
@@ -145,19 +145,7 @@ def test_async_swa_tail_tracks_physical_slots_and_budget():
     assert fallback.counts(4)[index] - 1 == 5637
 
 
-@pytest.mark.parametrize(('bundles', 'shorts', 'handoffs'), [
-    (3, 1, 0), (4, 11, 0), (30, 11, 0), (4, 11, 3),
-])
-def test_mixed_final_batch_leaves_full_admission_room(bundles, shorts, handoffs):
-    cfg, groups = async_groups()
-    if handoffs:
-        cfg.scheduler_config.max_num_active_seqs = 16
-    sizing = pools._sizing(cfg, groups)
-    budget = 1_400_000_000 if handoffs else sizing.layout(bundles).total_bytes
-    blocks = sizing.blocks_for_budget(budget)
-    plan = pools.materialize(cfg, groups, blocks, 0)
-    assert plan.kv_cache_tensors[0].size <= budget
-    assert get_kv_cache_capacity(cfg, plan)[1] == bundles
+def _prefill_manager(plan):
     scheduler_plan = generate_scheduler_kv_cache_config([plan])
     manager = KVCacheManager(scheduler_plan, 204800, 64, 8,
                              max_in_flight_tokens=65536, enable_caching=False, pcp_world_size=8)
@@ -179,6 +167,93 @@ def test_mixed_final_batch_leaves_full_admission_room(bundles, shorts, handoffs)
         if req.num_computed_tokens == req.num_prompt_tokens:
             req.num_output_placeholders = 1
 
+    return manager, prompt, submit
+
+
+@pytest.mark.parametrize(('budget', 'extra_pages'), [(1_400_000_000, 201), (1_600_000_000, 1024)])
+@pytest.mark.parametrize('short_tokens', [0, 2880, 2912, 4096])
+def test_short_first_in_next_batch(budget, extra_pages, short_tokens):
+    cfg, groups = async_groups()
+    cfg.scheduler_config.max_num_active_seqs = 16
+    sizing = pools._sizing(cfg, groups)
+    plan, other = _budget_plans(cfg, groups, [budget, budget * 2])
+    assert plan.pool_blocks == other.pool_blocks
+    assert plan.num_blocks == 4 * sizing.units
+    assert get_kv_cache_capacity(cfg, plan)[1] == 4
+    assert plan.kv_cache_tensors[0].size <= budget
+    index = next(i for i, (_, peak) in enumerate(sizing.async_swa) if peak)
+    assert plan.pool_blocks[index] - sizing.counts(4)[index] == extra_pages
+    assert plan.swa_headroom_tokens == extra_pages * 32
+    manager, prompt, submit = _prefill_manager(plan)
+    first = prompt('first', 98304)
+    submit(first, 32768)
+    submit(first, 32768)
+    first.num_in_flight_tokens -= 32768
+    submit(first, 32768)
+    first.num_in_flight_tokens -= 32768
+    # The previous prompt still holds its last two chunks. SPF admits
+    # the short prompt before checking the new long prompt's full input.
+    if short_tokens:
+        submit(prompt('short', short_tokens), short_tokens)
+    submit(prompt('next', 98304), 32768 - short_tokens)
+
+
+@pytest.mark.parametrize('bundles', [2, 4, 30])
+def test_no_growth_without_spare_bytes_or_when_already_covered(bundles):
+    cfg, groups = async_groups()
+    cfg.scheduler_config.max_num_active_seqs = 16
+    sizing = pools._sizing(cfg, groups)
+    base = sizing.layout(bundles)
+    # Two bundles already hit the native cap. Thirty already cover
+    # the next mixed batch. Four have no spare bytes at the boundary.
+    budget = base.total_bytes if bundles == 4 else sizing.layout(bundles + 1).total_bytes - 1
+    plan, = _budget_plans(cfg, groups, [budget])
+    assert plan.num_blocks == bundles * sizing.units
+    assert plan.swa_headroom_tokens == 0
+    assert plan.pool_blocks == base.counts
+
+
+def test_swa_headroom_is_shared_across_pools_and_workers():
+    cfg, groups = async_groups()
+    cfg.scheduler_config.max_num_active_seqs = 16
+    group, spec = next((g, s) for g in groups for _, s in pools._specs(g)
+                       if isinstance(s, SlidingWindowMLASpec))
+    draft = {'model.layers.40.attn.swa_cache': replace(spec, block_size=64, is_draft=True)}
+    groups.append(replace(group, layer_names=list(draft), is_eagle_group=True,
+                          kv_cache_spec=type(group.kv_cache_spec).from_specs(draft)))
+    sizing = pools._sizing(cfg, groups)
+    expected = replace(sizing, swa_headroom_tokens=6432).layout(4)
+    budget = expected.total_bytes
+    exact, = _budget_plans(cfg, groups, [budget])
+    assert exact.swa_headroom_tokens == 6432
+    assert exact.pool_blocks == expected.counts
+    assert exact.wire_bytes == expected.wire_bytes
+    clone = pickle.loads(pickle.dumps(exact))
+    for rank in range(8):
+        view = pools.localize(cfg, clone, rank)
+        assert view.pool_blocks == exact.pool_blocks
+        assert view.pool_offsets == exact.pool_offsets
+        assert view.kv_cache_tensors[0].size == budget
+    for plan in _budget_plans(cfg, groups, [budget, budget - 1]):
+        assert plan.num_blocks == exact.num_blocks
+        assert plan.swa_headroom_tokens < 6432
+        assert plan.kv_cache_tensors[0].size < budget
+
+
+@pytest.mark.parametrize(('bundles', 'shorts', 'handoffs'), [
+    (3, 1, 0), (4, 11, 0), (30, 11, 0), (4, 11, 3),
+])
+def test_mixed_final_batch_leaves_full_admission_room(bundles, shorts, handoffs):
+    cfg, groups = async_groups()
+    if handoffs:
+        cfg.scheduler_config.max_num_active_seqs = 16
+    sizing = pools._sizing(cfg, groups)
+    budget = 1_400_000_000 if handoffs else sizing.layout(bundles).total_bytes
+    blocks = sizing.blocks_for_budget(budget)
+    plan = pools.materialize(cfg, groups, blocks, 0)
+    assert plan.kv_cache_tensors[0].size <= budget
+    assert get_kv_cache_capacity(cfg, plan)[1] == bundles
+    manager, prompt, submit = _prefill_manager(plan)
     held = {}
     for i in range(handoffs):
         req = prompt(f'held-{i}', 1024)
