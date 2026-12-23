@@ -80,6 +80,22 @@ def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
     return error
 
 
+def _syntax_column(text: str, column: int | None, *, end: bool = False) -> int | None:
+    """Map one-based columns, including the exclusive end, to the displayed line."""
+    if column is None or column <= 0:
+        return column
+    index = column - 1
+    shift = 0
+    for match in _BACKEND.finditer(text):
+        if index <= match.start():
+            break
+        width = len("<backend>")
+        if index < match.end():
+            return match.start() + shift + 1 + (width if end else 0)
+        shift += width - len(match.group())
+    return column + shift
+
+
 def _rebuild_error(exc: Exception, ancestors: set[int]) -> Exception:
     if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
         children = [safe_cause(child, _ancestors=ancestors) for child in exc.exceptions]
@@ -109,7 +125,12 @@ def _rebuild_error(exc: Exception, ancestors: set[int]) -> Exception:
             return kind(message)
         filename = display_path(exc.filename) if exc.filename is not None else None
         text = display_path(exc.text) if exc.text is not None else None
-        location = (filename, exc.lineno, exc.offset, text, exc.end_lineno, exc.end_offset)
+        offset, end_offset = exc.offset, exc.end_offset
+        if exc.text and text != exc.text:
+            offset = _syntax_column(exc.text, offset)
+            if exc.end_lineno in (None, exc.lineno):
+                end_offset = _syntax_column(exc.text, end_offset, end=True)
+        location = (filename, exc.lineno, offset, text, exc.end_lineno, end_offset)
         return kind(message, location)
     if isinstance(exc, ImportError):
         kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
@@ -174,10 +195,15 @@ def _unsafe_frame(tb: TracebackType) -> bool:
         if position is not None:
             start = position[0] or start
             end = position[1] or start
-    return bool(start) and any(
-        _BACKEND.search(linecache.getline(code.co_filename, number, tb.tb_frame.f_globals))
-        for number in range(start, (end or start) + 1)
-    )
+    # linecache can invoke a custom loader's get_source(). A failed lookup
+    # must not replace the patch failure or leak the loader's diagnostic.
+    try:
+        return bool(start) and any(
+            _BACKEND.search(linecache.getline(code.co_filename, number, tb.tb_frame.f_globals))
+            for number in range(start, (end or start) + 1)
+        )
+    except Exception:
+        return True
 
 
 def safe_cause(exc: BaseException, *, _ancestors: set[int] | None = None) -> BaseException:

@@ -218,7 +218,8 @@ def test_fused_ngram_operator_failure_display(monkeypatch, include_name):
     assert ("<backend>" if include_name else "kernel unavailable") in output
 
 
-def test_fused_ngram_missing_operator_suggestion(monkeypatch):
+@pytest.mark.parametrize("stage", ["lookup", "start", "consume", "ids"])
+def test_fused_ngram_missing_operator_suggestion(monkeypatch, stage):
     import sys
 
     from vllm_hcu.patch.worker.core_fix import patch_qwen4_exp_ple_conv as conv
@@ -257,6 +258,25 @@ def test_fused_ngram_missing_operator_suggestion(monkeypatch):
 
     monkeypatch.setattr(conv, "direct_register_custom_op", register)
     assert conv.apply_to_module(ple)
+
+    def fail(*args):
+        raise OverflowError(f"{conv._NGRAM_OP} capacity exceeded")
+
+    if stage == "start":
+        embedding._hcu_prefetch_successor = SimpleNamespace(_start_prefetch_impl=fail)
+    elif stage == "consume":
+        embedding._hcu_prefetch_enabled = True
+        embedding._consume_prefetched_impl = fail
+    elif stage == "ids":
+        embedding.compute_ngram_ids = fail
+    if stage != "lookup":
+        with pytest.raises(OverflowError, match="capacity exceeded") as failure:
+            embedding.forward(torch.zeros(1), None, None)
+        rendered = "".join(traceback.format_exception(failure.value))
+        assert conv._NGRAM_OP not in rendered
+        assert "<backend>" in rendered
+        return
+
     with pytest.raises(AttributeError) as caught:
         embedding.forward(torch.zeros(1), None, None)
     output = "".join(traceback.format_exception(caught.value))
