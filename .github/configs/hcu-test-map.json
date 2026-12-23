@@ -320,7 +320,7 @@
         {
           "kind": "model",
           "env": "VLLM_HCU_PROTOCOL_MODEL",
-          "relative": "qwen3/Qwen3-4B"
+          "relative": "qwen3/Qwen3-8B"
         }
       ]
     },

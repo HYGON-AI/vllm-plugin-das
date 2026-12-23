@@ -286,6 +286,7 @@ def serve_openai_protocol_model(
     enable_qwen3_parsers: bool = False,
     extra_args: list[str] | None = None,
     required_hcu_count: int = 1,
+    use_protocol_defaults: bool = True,
 ) -> Iterator[OpenAIServer]:
     """Use the caller's explicit card budget when waiting before startup."""
     if enable_qwen3_parsers:
@@ -305,19 +306,24 @@ def serve_openai_protocol_model(
         "--served-model-name",
         model_name,
         "--trust-remote-code",
-        "--enforce-eager",
         "--log-error-stack",
-        "--max-model-len",
-        "512",
-        "--max-num-batched-tokens",
-        "512",
-        "--max-num-seqs",
-        "4",
-        "--gpu-memory-utilization",
-        gpu_memory_utilization,
         "--port",
         str(port),
     ]
+    if use_protocol_defaults:
+        command.extend(
+            [
+                "--enforce-eager",
+                "--max-model-len",
+                "512",
+                "--max-num-batched-tokens",
+                "512",
+                "--max-num-seqs",
+                "4",
+                "--gpu-memory-utilization",
+                gpu_memory_utilization,
+            ]
+        )
     if enable_qwen3_parsers:
         command[5:5] = [
             "--enable-auto-tool-choice",
@@ -330,7 +336,8 @@ def serve_openai_protocol_model(
         command.extend(extra_args)
     env = os.environ.copy()
     env.pop("VLLM_PLUGINS", None)
-    env["VLLM_HCU_USE_FLASH_ATTN_UNIFIED"] = "1"
+    if use_protocol_defaults:
+        env["VLLM_HCU_USE_FLASH_ATTN_UNIFIED"] = "1"
     env.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     if os.environ.get("VLLM_HCU_RELEASE_WHEEL") == "1":
         server_cwd = Path(
@@ -347,7 +354,8 @@ def serve_openai_protocol_model(
     log_path = log_dir / f"{timestamp}_{model_name}_openai-protocol.log"
     with log_path.open("ab") as log:
         log.write(("server command: " + " ".join(command) + "\n").encode())
-        log.write(b"server environment: VLLM_HCU_USE_FLASH_ATTN_UNIFIED=1\n")
+        if use_protocol_defaults:
+            log.write(b"server environment: VLLM_HCU_USE_FLASH_ATTN_UNIFIED=1\n")
         log.flush()
 
         def report_memory(message: str) -> None:
