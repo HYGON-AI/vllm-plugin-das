@@ -1,4 +1,5 @@
-"""Isolated decode-only CUDA Graph experiment on gfx938 TP8."""
+# SPDX-License-Identifier: Apache-2.0
+"""Decode-only CUDA Graph for gfx938 TP8 with optional eager DFly5."""
 import torch
 from hcu_vllm_das.hy4_constructor import bind_constructor
 from hcu_vllm_das.models.hy4_standard.vl_model import HYV4VLForConditionalGeneration
@@ -7,11 +8,17 @@ from hcu_vllm_das.models.hy_v4_flash.quantization import validate_flash_quant_pa
 from hcu_vllm_das.models.hy_v4_flash.w4a8 import HYV4FlashW4A8Config
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
-from hy4_tp8_model import HY4TP8W4A8Config, HYV4TP8VLForConditionalGeneration
+from .tp8 import HY4TP8W4A8Config, HYV4TP8VLForConditionalGeneration
 
 
 def validate_graph_execution(config):
     validate_flash_quant_parallelism(config)
+    spec = config.speculative_config
+    if spec is not None and (
+        spec.method != "dfly" or spec.enforce_eager is not True
+        or spec.num_speculative_tokens != 5
+    ):
+        raise ValueError("TP8 Graph only supports an eager DFly5 draft")
     if (
         config.parallel_config.tensor_parallel_size != 8
         or not config.use_v2_model_runner
@@ -20,7 +27,7 @@ def validate_graph_execution(config):
         or config.compilation_config.mode.name != "NONE"
         or config.kernel_config.moe_backend != "aiter"
         or config.kv_transfer_config is not None
-        or config.speculative_config is not None
+        or config.model_config.quantization != HY4TP8GraphW4A8Config.get_name()
     ):
         raise ValueError("Expected ordinary TP8 with V2, AITER and FULL_DECODE_ONLY")
     return True
@@ -30,7 +37,7 @@ def validate_graph_model(config):
     validate_graph_execution(config)
     multimodal = config.model_config.get_multimodal_config()
     if any(multimodal.get_limit_per_prompt(kind) for kind in ("image", "video")):
-        raise ValueError("This graph experiment is configured for text")
+        raise ValueError("TP8 Graph is configured for text")
     return "standalone_tp8_graph"
 
 
@@ -43,14 +50,14 @@ class HYV4TP8GraphVLForConditionalGeneration(HYV4TP8VLForConditionalGeneration):
 class TP8GraphAiterMethod(HYV4FlashAiterW4A8Method):
     def _admit_graph(self, config):
         if self._raw_offload:
-            raise ValueError("The TP8 graph experiment requires resident expert weights")
+            raise ValueError("TP8 Graph requires resident expert weights")
         return validate_graph_execution(config)
 
     def _check_graph_worker(self, device):
         properties = torch.cuda.get_device_properties(device)
         arch = properties.gcnArchName.split(":")[0]
         if (self.moe.tp_size, arch, properties.multi_processor_count) != (8, "gfx938", 64):
-            raise ValueError("This capture experiment targets gfx938/64CU TP8")
+            raise ValueError("Graph capture requires gfx938/64CU TP8")
 
 
 class HY4TP8GraphW4A8Config(HY4TP8W4A8Config):
@@ -65,14 +72,3 @@ class HY4TP8GraphW4A8Config(HY4TP8W4A8Config):
             self._tp_experts.get_quant_method(layer, prefix)
             return TP8GraphAiterMethod(layer.moe_config)
         return super().get_quant_method(layer, prefix)
-
-
-def register():
-    from vllm.model_executor.layers.quantization import register_quantization_config
-    from vllm.model_executor.models import ModelRegistry
-
-    register_quantization_config(HY4TP8GraphW4A8Config.get_name())(HY4TP8GraphW4A8Config)
-    ModelRegistry.register_model(
-        "HYV4TP8GraphVLForConditionalGeneration",
-        "hy4_tp8_graph:HYV4TP8GraphVLForConditionalGeneration",
-    )

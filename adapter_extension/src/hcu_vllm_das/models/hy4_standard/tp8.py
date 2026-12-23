@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """TP8 composition using the installed HY4 checkpoint loaders and W4A8 experts."""
 from hcu_vllm_das.hy4_constructor import bind_constructor
 from hcu_vllm_das.models.hy4_standard.model import (
@@ -21,6 +22,8 @@ def validate_tp8(config):
     validate_flash_quant_parallelism(config)
     if (
         config.parallel_config.tensor_parallel_size != 8
+        or not config.model_config.enforce_eager
+        or config.model_config.quantization != HY4TP8W4A8Config.get_name()
         or config.kv_transfer_config is not None
         or config.speculative_config is not None
     ):
@@ -34,7 +37,7 @@ def validate_tp8(config):
 class HYV4TP8Backbone(HYV4StandardModel):
     def __init__(self, *, vllm_config, prefix=""):
         _BOUND_MODEL_INIT(self, vllm_config=vllm_config, prefix=prefix)
-        self.dfly_enabled = False
+        self.dfly_enabled = getattr(vllm_config.speculative_config, "method", None) == "dfly"
 
 
 class HYV4TP8ForCausalLM(HYV4ForCausalLM):

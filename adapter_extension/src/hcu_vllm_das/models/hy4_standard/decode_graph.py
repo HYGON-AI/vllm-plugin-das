@@ -9,6 +9,13 @@ from ...environment import _flag
 
 def requested(model, parallel):
     """Partial config gate, usable while deriving the speculative config."""
+    if getattr(model, "quantization", None) == "hcu_hy4_tp8_graph_w4a8":
+        return (
+            model.architectures == ["HYV4TP8GraphVLForConditionalGeneration"]
+            and model.enforce_eager is False
+            and parallel.tensor_parallel_size == 8
+            and parallel.data_parallel_size == 1
+        )
     if not _flag("HCU_VLLM_HY4_STANDARD_DECODE_GRAPH", default=False):
         return False
     from .pd_policy import is_standard_vl_target

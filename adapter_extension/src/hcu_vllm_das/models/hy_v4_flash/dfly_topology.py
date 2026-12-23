@@ -23,6 +23,14 @@ def validate_standard_hy4_parallel(parallel, *, enforce_eager, allow_pcp_produce
             raise ValueError(f"Standard DFly requires {field}=1")
     dp = parallel.data_parallel_size
     if (
+        allow_decode_graph and not enforce_eager
+        and parallel.tensor_parallel_size == 8 and dp == 1
+        and parallel.data_parallel_rank == 0 and not parallel.enable_expert_parallel
+        and not any(getattr(parallel, name, False) for name in (
+            "enable_dbo", "enable_eplb", "enable_elastic_ep", "use_ubatching"))
+    ):
+        return
+    if (
         type(dp) is not int
         or dp != 16
         or parallel.tensor_parallel_size != 1
