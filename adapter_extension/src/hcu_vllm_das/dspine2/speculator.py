@@ -43,6 +43,7 @@ class DSpine2Speculator(DraftModelSpeculator):
         self.gdn = {i: layers[i].linear_attn for i in GDN_LAYERS}
         # Append GDN convolution inputs after the five normal DFlash taps.
         target_model.set_aux_hidden_state_layers(TAPS + GDN_LAYERS)
+        self._owners = [None] * self.max_num_reqs
         self.boundaries = {
             i: torch.zeros(
                 self.max_num_reqs, 3, 2048, device=self.device, dtype=torch.bfloat16
@@ -71,7 +72,7 @@ class DSpine2Speculator(DraftModelSpeculator):
         self.model_state = model_state
 
     def init_cudagraph_manager(self, cudagraph_mode):
-        # Eager only, checked during config validation.
+        # Target replay is managed by Core. Only the draft tail owns a graph.
         pass
 
     def capture(self):
@@ -127,6 +128,20 @@ class DSpine2Speculator(DraftModelSpeculator):
         if aux_hidden_states is None or len(aux_hidden_states) != 7:
             raise RuntimeError("DSpine2 requires five HC mix and two GDN input taps")
         reqs = input_batch.idx_mapping.long()
+        if self.vllm_config.cache_config.enable_prefix_caching:
+            # A prefix hit can start at a nonzero position with fewer than
+            # three fresh rows. Never borrow a previous request's GDN taps.
+            fresh = []
+            for slot, name in zip(
+                input_batch.idx_mapping_np[:n], input_batch.req_ids[:n]
+            ):
+                if self._owners[slot] != name:
+                    fresh.append(slot)
+                    self._owners[slot] = name
+            if fresh:
+                slots_to_clear = torch.tensor(fresh, device=self.device)
+                for pool in self.boundaries.values():
+                    pool.index_fill_(0, slots_to_clear, 0)
         starts = input_batch.query_start_loc[:n]
         ends = input_batch.query_start_loc[1 : n + 1] - num_rejected[:n]
         rows = ends.long() - 1
@@ -158,7 +173,13 @@ class DSpine2Speculator(DraftModelSpeculator):
                     logical = selected_positions(
                         layer.topk_indices_buffer[indices], lengths[batch]
                     )
-                return gather_qsa(layer.kv_cache, table, logical)
+                return gather_qsa(
+                    layer.kv_cache,
+                    table,
+                    logical,
+                    getattr(layer, "_k_scale", None),
+                    getattr(layer, "_v_scale", None),
+                )
 
             gdn = {
                 i: (self.gdn[i].kv_cache[1][slots[i][batch]], boundaries[i][batch])

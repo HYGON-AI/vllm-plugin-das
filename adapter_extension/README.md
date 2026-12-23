@@ -65,19 +65,31 @@ vllm serve /models/Qwen4-35B-A3B-w8a8-compressed-tensors-ple-mtp \
 ```
 
 Use local text-only inference with TP, PP, PCP and DCP all set to 1.
-Prefix caching, disaggregated serving, target graph capture, adaptive verification,
-ReplaySSM and probabilistic drafting are unsupported. On gfx936 with tail replay
-enabled, the drafter processes up to eight requests per chunk. Other configurations
-retain two-request chunks. The bridge reduces weighted vocabulary embeddings
-in pairs of requests to bound temporary memory without splitting the candidate axis.
+Disaggregated serving, adaptive verification, ReplaySSM and probabilistic
+drafting are unsupported. The experimental gfx936 path also accepts FP8
+E5M2 target KV, prefix caching and FULL_AND_PIECEWISE target capture.
+For this configuration remove `--enforce-eager --no-enable-prefix-caching`
+and replace `--kv-cache-dtype auto` with these arguments.
 
-On gfx936 the seven-step draft corrector automatically uses graph replay.
-Other architectures keep eager correction unless explicitly enabled with
-`VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=1`. Keep `--enforce-eager`
-for the target. Before KV allocation the draft profiles powers of two up to
-the chunk limit and available batch size. Each captured shape retains a graph
-and scratch buffers. QSA and
-GDN reads remain eager. Unprofiled sizes use eager correction.
+```bash
+--kv-cache-dtype fp8_e5m2 --block-size 2304 --enable-prefix-caching \
+--prefix-match-unit 64 --prefix-cache-retention-interval 2304 \
+--enable-mamba-shared-prefix-checkpoint
+```
+
+The b8 raw-key ring holds 12 rows. The 2304-token block is divisible by
+both 12 and the 64-token prefix unit. If a prefix hit leaves fewer than
+three fresh rows, the draft zero pads missing convolution history. This
+can change proposals compared with recomputing the entire prompt.
+
+On gfx936 the drafter processes up to eight requests per chunk. With
+contiguous vocabulary rows, Triton kernels reduce gathered embeddings
+and score candidate IDs. The draft captures independent powers of two
+during profiling, sharing a scratch pool. The runner replays them serially
+and copies each result before the next replay. Target QSA page selection
+and state gathers stay outside these graphs. Other layouts use tail-only
+replay when enabled. Unprofiled sizes use eager computation.
+
 Set `VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=0` to disable replay and restore two-request chunks.
 `VLLM_HCU_USE_CUSTOM_OPS=0` takes precedence over the replay flag.
 Unset `VLLM_HCU_QWEN4_DSPINE2` and remove the draft configuration to disable it.

@@ -89,6 +89,8 @@ class Qwen4DSpine2DraftModel(nn.Module):
         super().__init__()
         self.config = vllm_config.speculative_config.draft_model_config.hf_config
         self._tails = {}
+        self._full = {}
+        self._lookup = None
 
     def bind(self, weights, embedding, head):
         if any(
@@ -99,6 +101,19 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 "DSpine2 requires unsharded BF16 Qwen4 embedding and LM head"
             )
         self.embedding = embedding[:248320].detach()
+        from .speculator import _tail_graph_enabled
+
+        if (
+            _tail_graph_enabled(embedding.device)
+            and embedding.stride(1) == head.stride(1) == 1
+            and getattr(
+                torch.cuda.get_device_properties(embedding.device), "gcnArchName", ""
+            ).split(":")[0]
+            == "gfx936"
+        ):
+            from . import lookup
+
+            self._lookup = lookup
         self.head = head[:248320].detach()
         self.w = weights
         for i in range(4):
@@ -249,13 +264,21 @@ class Qwen4DSpine2DraftModel(nn.Module):
         ids = w["bridge.cluster_token_ids"][clusters].flatten(-2).long()
         novel = w["bridge.cluster_is_novel"][clusters].flatten(-2).bool()
         ids = ids.clamp(0, len(self.head) - 1)
-        scores = (self.head[ids].float() * query.float().unsqueeze(-2)).sum(-1)
+        scores = (
+            self._lookup.score(self.head, ids, query)
+            if self._lookup is not None
+            else (self.head[ids].float() * query.float().unsqueeze(-2)).sum(-1)
+        )
         scores.masked_fill_(~novel, -torch.inf)
         beta = 0.5 + 11.5 * w["bridge.raw_inv_temp"][i].sigmoid()
         probs = (torch.cat((core.float(), scores), -1) * beta).softmax(-1).bfloat16()
         p, dynamic = probs.split((8192, 512), -1)
         predicted = p @ self.core_emb
-        extra = _weighted_embedding(self.embedding, ids, dynamic)
+        extra = (
+            self._lookup.reduce_embedding(self.embedding, ids, dynamic)
+            if self._lookup is not None
+            else _weighted_embedding(self.embedding, ids, dynamic)
+        )
         embedded = torch.cat((anchor[:, None], (predicted + extra).bfloat16()), 1)
         e = self.norm(embedded, f"bridge.emb_norms.{i}")
         x = self.norm(h, f"bridge.state_norms.{i}")
@@ -324,8 +347,14 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 16,
             )
             hidden = base + self.linear(y[:, 0], "tail_corrector.pfx_o")
-            shortlist = candidates[:, i]
-            scores = (self.head[shortlist].float() * hidden[:, None].float()).sum(-1)
+            # Padded logits must never address a row beyond the vocabulary
+            # even when non-finite logits tie with the padding.
+            shortlist = candidates[:, i].clamp_max(len(self.head) - 1)
+            scores = (
+                self._lookup.score(self.head, shortlist, hidden)
+                if self._lookup is not None
+                else (self.head[shortlist].float() * hidden[:, None].float()).sum(-1)
+            )
             token = shortlist.gather(1, scores.argmax(-1, keepdim=True)).squeeze(1)
             result.append(token)
         return torch.stack(result, 1)
@@ -357,6 +386,93 @@ class Qwen4DSpine2DraftModel(nn.Module):
         return output.clone()
 
     def forward(
+        self,
+        input_ids,
+        positions,
+        *,
+        last,
+        aux,
+        qsa_memory,
+        gdn_memory,
+        capture_tail=False,
+    ):
+        n = len(input_ids)
+        if self._lookup is None:
+            return self._compute(
+                input_ids,
+                positions,
+                last=last,
+                aux=aux,
+                qsa_memory=qsa_memory,
+                gdn_memory=gdn_memory,
+                capture_tail=capture_tail,
+            )
+        if capture_tail:
+            # Independent graphs share scratch. Inputs live outside the pool,
+            # and every output is cloned on the same stream before the next replay.
+            pool = torch.cuda.graph_pool_handle()
+            stream = torch.cuda.Stream(device=input_ids.device)
+            for size in (8, 4, 2, 1):
+                if size > n or size in self._full:
+                    continue
+                buf = [
+                    x[:size].contiguous().clone()
+                    for x in (input_ids, positions, last, aux)
+                ]
+                kv = {
+                    i: tuple(x[:size].clone() for x in qsa_memory(i))
+                    for i in QSA_LAYERS
+                }
+                state = {
+                    i: tuple(x[:size].clone() for x in gdn_memory[i])
+                    for i in GDN_LAYERS
+                }
+                current = torch.cuda.current_stream(input_ids.device)
+                stream.wait_stream(current)
+                with torch.cuda.stream(stream):
+                    self._compute(
+                        *buf[:2],
+                        last=buf[2],
+                        aux=buf[3],
+                        qsa_memory=kv.get,
+                        gdn_memory=state,
+                    )
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream, pool=pool):
+                    output = self._compute(
+                        *buf[:2],
+                        last=buf[2],
+                        aux=buf[3],
+                        qsa_memory=kv.get,
+                        gdn_memory=state,
+                    )
+                current.wait_stream(stream)
+                self._full[size] = graph, buf, kv, state, output
+                logger.info("DSpine2 captured full draft graph for %d requests", size)
+        if n not in self._full:
+            return self._compute(
+                input_ids,
+                positions,
+                last=last,
+                aux=aux,
+                qsa_memory=qsa_memory,
+                gdn_memory=gdn_memory,
+            )
+        graph, buf, kv, state, output = self._full[n]
+        for dst, src in zip(buf, (input_ids, positions, last, aux)):
+            dst.copy_(src)
+        for i, pair in kv.items():
+            for dst, src in zip(pair, qsa_memory(i)):
+                if src.size(1) < dst.size(1):
+                    dst[:, src.size(1) :].zero_()
+                dst[:, : src.size(1)].copy_(src)
+        for i, pair in state.items():
+            for dst, src in zip(pair, gdn_memory[i]):
+                dst.copy_(src)
+        graph.replay()
+        return output.clone()
+
+    def _compute(
         self,
         input_ids,
         positions,

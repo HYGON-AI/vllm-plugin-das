@@ -242,7 +242,8 @@ def test_checkpoint_propose():
         hf_config=NS(**json.loads((draft / "config.json").read_text())),
     )
     obj.vllm_config = NS(
-        speculative_config=NS(draft_model_config=obj.draft_model_config)
+        cache_config=NS(enable_prefix_caching=False),
+        speculative_config=NS(draft_model_config=obj.draft_model_config),
     )
     obj.model = obj.load_draft_model(target, set())
     assert tuple(taps) == TAPS + GDN_LAYERS
@@ -311,3 +312,131 @@ def test_registration_and_dispatch(monkeypatch):
     assert installed(cfg, "cpu", None) == "b8"
     hf.architectures = ["DFlash2DraftModel"]
     assert installed(cfg, "cpu", None) == "original"
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e5m2])
+def test_gather_e5m2_scales_and_padding(dtype):
+    pages = torch.ones(3, 2, 4, 512)
+    pages[2] = 2
+    pages[0] = float("nan")
+    raw = pages.to(torch.float8_e5m2).view(dtype)
+    table = torch.tensor([[2, 1]])
+    logical = torch.tensor([[3, 4, -1]])
+    with pytest.raises(ValueError, match="scales"):
+        gather_qsa(raw, table, logical)
+    rows, valid = gather_qsa(
+        raw, table, logical, torch.tensor([0.5]), torch.tensor(2.0)
+    )
+    assert valid.tolist() == [[True, True, False]]
+    assert rows.dtype == torch.bfloat16
+    assert rows[0, :, 0, 0].tolist() == [1, 0.5, 0]
+    assert rows[0, :, 1, 256].tolist() == [4, 2, 0]
+
+
+def test_prefix_hit_slot_reuse_clears_only_new_owner():
+    from hcu_vllm_das.dspine2.speculator import DSpine2Speculator
+
+    obj = object.__new__(DSpine2Speculator)
+    obj.device = torch.device("cpu")
+    obj.vllm_config = NS(cache_config=NS(enable_prefix_caching=True))
+    obj._owners = ["gone", "active"]
+    obj.boundaries = {i: torch.full((2, 3, 1), 9.0) for i in GDN_LAYERS}
+    obj.gdn = {i: NS(prefix=i, kv_cache=(None, torch.zeros(2))) for i in GDN_LAYERS}
+    obj.draft_tokens = torch.zeros(2, 7, dtype=torch.long)
+    obj.model = lambda *args, **kwargs: torch.zeros(2, 7, dtype=torch.long)
+    batch = NS(
+        num_reqs=2,
+        req_ids=["active", "fresh"],
+        idx_mapping_np=[1, 0],
+        idx_mapping=torch.tensor([1, 0]),
+        query_start_loc=torch.arange(3),
+        positions=torch.tensor([2304, 2304]),
+    )
+    meta = NS(
+        spec_state_indices_tensor=None, non_spec_state_indices_tensor=torch.arange(2)
+    )
+    taps = [torch.ones(2, 1) for _ in range(7)]
+    obj.propose(
+        batch,
+        dict.fromkeys(GDN_LAYERS, meta),
+        {},
+        taps[0],
+        taps,
+        torch.ones(2, dtype=torch.long),
+        torch.zeros(2, dtype=torch.long),
+        torch.zeros(2, 1),
+        torch.zeros(1, 2),
+        None,
+        None,
+    )
+    for pool in obj.boundaries.values():
+        assert pool[:, :, 0].tolist() == [[0, 0, 1], [9, 9, 1]]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires gfx936")
+def test_dspine2_lookup_ragged_strides():
+    if (
+        getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0]
+        != "gfx936"
+    ):
+        pytest.skip("requires gfx936")
+    from hcu_vllm_das.dspine2 import lookup
+
+    torch.manual_seed(19)
+    weight = torch.randn(4096, 2048, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="512 candidates"):
+        lookup.reduce_embedding(
+            weight,
+            torch.zeros(1, 511, device="cuda", dtype=torch.long),
+            torch.ones(1, 511, device="cuda"),
+        )
+    with pytest.raises(ValueError, match="matching queries"):
+        lookup.score(
+            weight,
+            torch.zeros(1, 512, device="cuda", dtype=torch.long),
+            torch.ones(1, 256, device="cuda"),
+        )
+    for n in (1, 2, 4, 8):
+        ids = torch.randint(0, 4096, (n, 7, 1024), device="cuda")
+        query = torch.randn(n, 7, 2048, device="cuda", dtype=torch.bfloat16)
+        scores = lookup.score(weight, ids[:, 4], query[:, 4])
+        ref = (weight[ids[:, 4]].float() * query[:, 4, None].float()).sum(-1)
+        torch.testing.assert_close(scores, ref, atol=1e-4, rtol=1e-4)
+        selected = ids[:, :6, :512]
+        prob = torch.randn(n, 6, 8704, device="cuda").softmax(-1).bfloat16()[..., -512:]
+        got = lookup.reduce_embedding(weight, selected, prob)
+        ref = _weighted_embedding(weight, selected, prob)
+        torch.testing.assert_close(got, ref, atol=1e-6, rtol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU replay")
+def test_draft_graph_shared_pool_dynamic_inputs():
+    cfg = NS(speculative_config=NS(draft_model_config=NS(hf_config=None)))
+    model = Qwen4DSpine2DraftModel(vllm_config=cfg)
+    model._lookup = object()
+
+    def compute(tokens, pos, *, last, aux, qsa_memory, gdn_memory):
+        result = tokens + pos + last + aux
+        for layer in QSA_LAYERS:
+            kv, valid = qsa_memory(layer)
+            result = result + (kv * valid).sum(-1)
+        for layer in GDN_LAYERS:
+            state, history = gdn_memory[layer]
+            result = result + state + history
+        return result
+
+    model._compute = compute
+    results = []
+    for step, n in enumerate((8, 1, 4, 2, 8, 4, 1, 8)):
+        a = torch.arange(n, device="cuda") + step
+        data = a[:, None].expand(-1, 64 - step).contiguous()
+        kw = {
+            "last": a + 2,
+            "aux": a + 3,
+            "qsa_memory": lambda i, data=data: (data + i, data > 0),
+            "gdn_memory": {i: (a + i, a * i) for i in GDN_LAYERS},
+        }
+        results.append((compute(a, a, **kw), model(a, a, **kw, capture_tail=step == 0)))
+    assert set(model._full) == {1, 2, 4, 8}
+    for expected, actual in results:
+        torch.testing.assert_close(actual, expected)

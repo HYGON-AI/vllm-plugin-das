@@ -16,6 +16,7 @@ def is_dspine2(spec):
 
 def validate(config):
     import torch
+
     from .model import QSA_LAYERS, TAPS
 
     spec = config.speculative_config
@@ -54,7 +55,6 @@ def validate(config):
         raise ValueError("DSpine2 b8 requires the Qwen4-35B-A3B target")
     if not (
         config.use_v2_model_runner
-        and config.model_config.enforce_eager
         and config.model_config.dtype == torch.bfloat16
         and parallel.tensor_parallel_size
         == parallel.pipeline_parallel_size
@@ -62,8 +62,7 @@ def validate(config):
         == parallel.decode_context_parallel_size
         == 1
         and not parallel.enable_dbo
-        and not cache.enable_prefix_caching
-        and cache.cache_dtype in ("auto", "bfloat16")
+        and cache.cache_dtype in ("auto", "bfloat16", "fp8_e5m2")
         and not config.kv_transfer_config
         and not getattr(cache, "use_replayssm", False)
         and not config.watermark_config
@@ -71,8 +70,8 @@ def validate(config):
         and spec.draft_sample_method == "greedy"
     ):
         raise ValueError(
-            "Qwen4 DSpine2 requires V2 eager, BF16 target and KV, TP=PP=PCP=DCP=1, "
-            "greedy drafting, no prefix caching, PD, DBO, watermarking, ReplaySSM "
+            "Qwen4 DSpine2 requires V2, BF16 target and BF16/E5M2 KV, TP=PP=PCP=DCP=1, "
+            "greedy drafting, no PD, DBO, watermarking, ReplaySSM "
             "or adaptive verification"
         )
 
