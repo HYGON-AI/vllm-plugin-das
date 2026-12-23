@@ -6,13 +6,45 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import re
 from collections.abc import Callable, Sequence
 from types import ModuleType
 from typing import Any
 
+# This file also runs as a standalone module without the patch package.
+_BACKEND = re.compile(
+    # Keep device indices and exception suffixes when masking a leading backend label.
+    r"(?<![a-z0-9])(?:lib)?(?:a[_.-]?m[_.-]?d(?:hip64|smi|gpu)?|d[_.-]?c[_.-]?u)",
+    re.IGNORECASE,
+)
+
 
 class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(_BACKEND.sub("<backend>", message))
+
+
+def _import_cause(exc: Exception) -> BaseException:
+    # Standalone adapter tests provide only this file, without the parent package.
+    if __package__ == "vllm_hcu.patch.worker.core_fix":
+        try:
+            from ..._diagnostics import safe_cause
+        except ModuleNotFoundError as missing:
+            if missing.name != "vllm_hcu.patch._diagnostics":
+                raise
+        else:
+            return safe_cause(exc)
+    message = _BACKEND.sub("<backend>", str(exc))
+    if isinstance(exc, ImportError):
+        kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
+        return kind(message, name=exc.name, path=exc.path)
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return OSError(exc.errno, _BACKEND.sub("<backend>", str(exc.strerror)))
+    if type(exc) in (AttributeError, ValueError, TypeError, LookupError, KeyError, OSError):
+        return type(exc)(message)
+    return RuntimeError(message)
 
 
 def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
@@ -22,9 +54,10 @@ def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
         try:
             module = importlib.import_module(target)
         except Exception as exc:
+            cause = _import_cause(exc)
             raise PatchCompatibilityError(
                 f"required HCU patch target {target!r} could not be imported"
-            ) from exc
+            ) from cause
     actual = getattr(module, "__name__", None)
     if actual != target:
         raise PatchCompatibilityError(
@@ -60,10 +93,10 @@ def require_exact_signature(
     defaults = defaults or {}
     try:
         signature = inspect.signature(function)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError):
         raise PatchCompatibilityError(
             f"cannot inspect required HCU patch target {target}"
-        ) from exc
+        ) from None
 
     parameters = tuple(signature.parameters.values())
     expected_names = tuple(positional) + tuple(keyword_only)
@@ -129,10 +162,10 @@ def get_hf_config(vllm_config: object, target: str) -> object:
     try:
         model_config = getattr(vllm_config, "model_config")
         return getattr(model_config, "hf_config")
-    except AttributeError as exc:
+    except AttributeError:
         raise PatchCompatibilityError(
             f"required HCU patch runtime input {target} has no model_config.hf_config"
-        ) from exc
+        ) from None
 
 
 __all__ = [

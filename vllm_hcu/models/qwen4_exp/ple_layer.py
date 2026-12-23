@@ -7,7 +7,9 @@ Upstream source: vLLM commit 4574da606553cad5c22448d498f144630a23641e
 Upstream SHA256: 8bb2e441dad2e9f3c8686bc48aa95001e5adc81b91199cc68b2e4bbe9eb69292
 """
 
+import errno
 import hashlib
+import os
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -29,9 +31,17 @@ def _verify_upstream_source() -> None:
     try:
         digest = hashlib.sha256(source.read_bytes()).hexdigest()
     except OSError as exc:
+        # Use the system description, never a loader-provided message or filename.
+        reason = type(exc).__name__
+        if exc.errno is not None:
+            detail = f"Errno {exc.errno}"
+            if exc.errno in errno.errorcode:
+                detail += f" {errno.errorcode[exc.errno]}: {os.strerror(exc.errno)}"
+            reason += f" [{detail}]"
         raise RuntimeError(
-            f"cannot verify Qwen4Exp PLE source for HCU mirror at {source}"
-        ) from exc
+            "cannot verify Qwen4Exp PLE source for HCU mirror "
+            f"(models/qwen4_exp/<backend>/ple_layer.py): {reason}"
+        ) from None
     if digest != _UPSTREAM_SHA256:
         raise RuntimeError(
             "Qwen4Exp PLE source changed since the HCU mirror was audited: "
@@ -542,7 +552,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             (ngram_ids.shape[0], self.embedding_dim),
             dtype=self.ngram_embedding.params_dtype,
         )
-        torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding(
+        _run_ngram_embedding(
             ngram_ids,
             output,
             self.layer_name,
@@ -956,7 +966,32 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         return gated_output
 
 
-def qwen4_exp_amd_ple_ngram_embedding(
+_NGRAM_OP = "qwen4_exp_amd_ple_ngram_embedding"
+
+
+def _run_ngram_embedding(
+    ngram_ids: torch.Tensor, output: torch.Tensor, layer_name: str
+) -> None:
+    # Keep the exception handler inside the opaque op during graph replay.
+    if torch.compiler.is_compiling():
+        torch.ops.vllm.hcu_ple_embedding(ngram_ids, output, layer_name)
+    else:
+        _dispatch_ngram_embedding(ngram_ids, output, layer_name)
+
+
+def _dispatch_ngram_embedding(
+    ngram_ids: torch.Tensor, output: torch.Tensor, layer_name: str
+) -> None:
+    try:
+        getattr(torch.ops.vllm, _NGRAM_OP)(ngram_ids, output, layer_name)
+    except Exception as exc:
+        from vllm_hcu.patch._diagnostics import check_failure
+
+        check_failure(exc)
+        raise
+
+
+def _ngram_embedding_impl(
     ngram_ids: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
@@ -985,8 +1020,15 @@ def qwen4_exp_ple_short_conv(
 
 
 direct_register_custom_op(
-    op_name="qwen4_exp_amd_ple_ngram_embedding",
-    op_func=qwen4_exp_amd_ple_ngram_embedding,
+    op_name=_NGRAM_OP,
+    op_func=_ngram_embedding_impl,
+    mutates_args=["output"],
+)
+
+
+direct_register_custom_op(
+    op_name="hcu_ple_embedding",
+    op_func=_dispatch_ngram_embedding,
     mutates_args=["output"],
 )
 

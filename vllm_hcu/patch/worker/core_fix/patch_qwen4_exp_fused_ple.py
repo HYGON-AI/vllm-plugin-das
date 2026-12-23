@@ -120,7 +120,7 @@ def apply_to_module(module: ModuleType) -> bool:
         "Qwen4ExpPLELayer",
         f"{TARGET_MODULE}.Qwen4ExpPLELayer",
     )
-    if ple_class.__module__ != "vllm_hcu.models.qwen4_exp.amd.ple_layer":
+    if ple_class.__module__ != "vllm_hcu.models.qwen4_exp.ple_layer":
         raise PatchCompatibilityError(
             "Qwen4Exp fused PLE model patch requires the HCU PLE replacement"
         )

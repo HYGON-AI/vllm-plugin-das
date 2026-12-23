@@ -1,36 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
 """Load Core Qwen4 after installing checkpoint-format compatibility."""
 
-from vllm.models.qwen4_exp.common import ngram_embedding
-from vllm.platforms import current_platform
+from ._diagnostics import check_failure
 
-from . import ple
+# Backend imports and hook installation can fail before the first forward.
+try:
+    from vllm.models.qwen4_exp.common import ngram_embedding
+    from vllm.platforms import current_platform
 
-ngram_embedding.Qwen4ExpPLEEmbeddingMethod.from_quant_config = staticmethod(
-    ple.from_quant_config
-)
-if current_platform.is_rocm():
-    from vllm.models.qwen4_exp.amd import ple_layer
+    from . import ple
 
-    from .fp8_ple import install as install_ple_precision
-    from .ple_amd import HcuQwen4NGramEmbedding
+    ngram_embedding.Qwen4ExpPLEEmbeddingMethod.from_quant_config = staticmethod(
+        ple.from_quant_config
+    )
+    if current_platform.is_rocm():
+        from vllm.models.qwen4_exp.amd import ple_layer
 
-    ple_layer.Qwen4ExpNGramEmbedding = HcuQwen4NGramEmbedding
-    install_ple_precision(ple_layer.Qwen4ExpPLELayer)
+        from .fp8_ple import install as install_ple_precision
+        from .ple_amd import HcuQwen4NGramEmbedding
 
-from vllm.models.qwen4_exp import (
-    Qwen4ExpForCausalLM as CoreQwen4ExpForCausalLM,
-)
-from vllm.models.qwen4_exp import (
-    Qwen4ExpForConditionalGeneration as CoreQwen4ExpForConditionalGeneration,
-)
-from vllm.models.qwen4_exp import (
-    Qwen4ExpMTP as CoreQwen4ExpMTP,
-)
+        ple_layer.Qwen4ExpNGramEmbedding = HcuQwen4NGramEmbedding
+        install_ple_precision(ple_layer.Qwen4ExpPLELayer)
 
-from .compat033_weights import install as install_expert_metadata
+    from vllm.models.qwen4_exp import (
+        Qwen4ExpForCausalLM as CoreQwen4ExpForCausalLM,
+    )
+    from vllm.models.qwen4_exp import (
+        Qwen4ExpForConditionalGeneration as CoreQwen4ExpForConditionalGeneration,
+    )
+    from vllm.models.qwen4_exp import (
+        Qwen4ExpMTP as CoreQwen4ExpMTP,
+    )
 
-install_expert_metadata()
+    from .compat033_weights import install as install_expert_metadata
+
+    install_expert_metadata()
+except Exception as exc:
+    check_failure(exc)
+    raise
 
 
 class _PLECheckpointLoader:
@@ -38,18 +45,30 @@ class _PLECheckpointLoader:
         from .fp8_ple import reset_checkpoint_metadata
 
         reset_checkpoint_metadata()
-        super().__init__(*args, **kwargs)
+        try:
+            super().__init__(*args, **kwargs)
+        except Exception as exc:
+            check_failure(exc)
+            raise
 
     def load_weights(self, weights):
-        from .ple_amd import ple_checkpoint_loading
+        try:
+            from .ple_amd import ple_checkpoint_loading
 
-        with ple_checkpoint_loading(self):
-            return super().load_weights(weights)
+            with ple_checkpoint_loading(self):
+                return super().load_weights(weights)
+        except Exception as exc:
+            check_failure(exc)
+            raise
 
     def _hcu_ple_weight_update(self, action):
-        from .ple_amd import ple_weight_update
+        try:
+            from .ple_amd import ple_weight_update
 
-        ple_weight_update(self, action)
+            ple_weight_update(self, action)
+        except Exception as exc:
+            check_failure(exc)
+            raise
 
 
 class Qwen4ExpForCausalLM(_PLECheckpointLoader, CoreQwen4ExpForCausalLM):
