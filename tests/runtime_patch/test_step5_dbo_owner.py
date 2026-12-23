@@ -54,7 +54,8 @@ def _runtime(monkeypatch, *, threshold=4096, master=True):
     # so a rejected runner fails on unwanted mutation, never on missing vLLM.
     modules = {}
     for name in (
-        "vllm", "vllm.v1", "vllm.v1.worker", "vllm.v1.worker.gpu",
+        "vllm", "vllm.config", "vllm.config.parallel", "vllm.config.vllm",
+        "vllm.v1", "vllm.v1.worker", "vllm.v1.worker.gpu", "vllm.v1.worker.gpu.dp_utils",
         "vllm.v1.worker.gpu.ubatch_utils", "vllm.v1.worker.workspace",
         "vllm.v1.worker.ubatching", "vllm.utils", "vllm.utils.torch_utils",
     ):
@@ -67,6 +68,18 @@ def _runtime(monkeypatch, *, threshold=4096, master=True):
             setattr(modules[parent], child, module)
     uu = modules["vllm.v1.worker.gpu.ubatch_utils"]
     ws = modules["vllm.v1.worker.workspace"]
+    def native_hook(*args):
+        return None
+
+    modules["vllm.config.parallel"].ParallelConfig = type(
+        "ParallelConfig", (), {"compute_hash": native_hook}
+    )
+    modules["vllm.config.vllm"].VllmConfig = type("VllmConfig", (), {"__post_init__": native_hook})
+    modules["vllm.v1.worker.gpu.dp_utils"].check_ubatch_thresholds = native_hook
+    modules["vllm.v1.worker.ubatching"].UBatchContext = type(
+        "UBatchContext", (), {"__enter__": native_hook, "__exit__": native_hook}
+    )
+    uu._slice_input_batch = native_hook
     uu.create_sm_control_context = Mock(name="native_sm_control")
     ws.dbo_current_ubatch_id = Mock(name="native_ubatch_id")
     modules["vllm.utils.torch_utils"].current_stream = Mock(name="current_stream")
@@ -304,3 +317,59 @@ def test_hip_preflight_failure_allows_retry(monkeypatch, missing):
     assert Context.__enter__ is not enter and Context.__exit__ is not leave
     assert runtime.enable(config) is False
     assert loader.call_count == 2
+
+
+@pytest.mark.parametrize("stage", ["missing_slice", "install_thread", "config"])
+def test_worker_install_is_retryable_after_late_failure(monkeypatch, stage):
+    runtime = _runtime(monkeypatch)
+    config = _config(enabled=False)
+    if stage == "config":
+        class RejectOnce(SimpleNamespace):
+            def __setattr__(self, name, value):
+                if name == "enable_dbo" and value and rejected:
+                    rejected.pop()
+                    raise RuntimeError("config rejected")
+                super().__setattr__(name, value)
+
+        rejected = [True]
+        config.parallel_config = RejectOnce(**vars(config.parallel_config))
+    pc = config.parallel_config
+    initial = vars(pc).copy()
+    ns = runtime.enable.__globals__
+    _load_functions("vllm_hcu/v1/hcu_dbo.py", {
+        "_patch_compute_hash", "_patch_revalidation", "_patch_dp_threshold", "_patch_slicing",
+    }, ns)
+    context = sys.modules["vllm.v1.worker.ubatching"].UBatchContext
+    targets = [
+        (sys.modules["vllm.config.parallel"].ParallelConfig, "compute_hash"),
+        (sys.modules["vllm.config.vllm"].VllmConfig, "__post_init__"),
+        (sys.modules["vllm.v1.worker.gpu.dp_utils"], "check_ubatch_thresholds"),
+        (runtime.uu, "_slice_input_batch"),
+        (runtime.uu, "create_sm_control_context"),
+        (runtime.ws, "dbo_current_ubatch_id"),
+        (context, "__enter__"), (context, "__exit__"),
+    ]
+    native = [getattr(owner, name) for owner, name in targets]
+    failures = [True] if stage == "install_thread" else []
+
+    def install():
+        assert not pc.enable_dbo
+        context.__enter__ = Mock()
+        if failures:
+            failures.pop()
+            raise RuntimeError("thread hook failed")
+        context.__exit__ = Mock()
+
+    runtime.patches["_prepare_thread_device"].return_value = install
+    if stage == "missing_slice":
+        del runtime.uu._slice_input_batch
+    with pytest.raises(AttributeError if stage == "missing_slice" else RuntimeError):
+        runtime.enable(config)
+    if stage == "missing_slice":
+        runtime.uu._slice_input_batch = native[3]
+    assert vars(pc) == initial
+    assert all(getattr(obj, name) is old for (obj, name), old in zip(targets, native))
+    assert runtime.enable(config) is True
+    assert pc.enable_dbo and pc._hcu_step5_dbo
+    assert all(getattr(obj, name) is not old for (obj, name), old in zip(targets, native))
+    assert runtime.enable(config) is False

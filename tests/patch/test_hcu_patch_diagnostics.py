@@ -822,3 +822,56 @@ def test_structured_failure_with_private_command_or_package():
     assert isinstance(command, CalledProcessError)
     assert command.cmd == ["hipcc", display_path(TARGET_MODULE)]
     assert command.returncode == 7 and command.stderr == b"failed"
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+@pytest.mark.parametrize("case", ["timeout", "frozen"])
+def test_patch_preserves_timeout_and_frozen_errors(hidden, case):
+    from dataclasses import FrozenInstanceError
+    from subprocess import TimeoutExpired
+
+    if case == "timeout":
+        failure = TimeoutExpired(["hipcc", TARGET_MODULE], 30, output=b"out", stderr=b"err")
+    else:
+        failure = FrozenInstanceError("cannot assign to field", name="field", obj=object())
+    path = "/amd/model.py" if hidden else "/public/model.py"
+    namespace = {"failure": failure}
+    exec(compile("def apply(): raise failure", path, "exec"), namespace)
+    with pytest.raises(type(failure)) as caught:
+        run_patch("test.patch", "example", namespace["apply"], registry=PatchRegistry())
+    error = caught.value
+    assert type(error) is type(failure)
+    if case == "timeout":
+        assert error.cmd == ["hipcc", display_path(TARGET_MODULE)]
+        assert error.timeout == 30
+        assert (error.output, error.stderr) == (b"out", b"err")
+        assert failure.cmd[1] == TARGET_MODULE
+    else:
+        assert error.obj is None and error.name == "field"
+        assert failure.obj is not None
+    rendered = "".join(traceback.format_exception(error))
+    assert TARGET_MODULE not in rendered
+    assert (path in rendered) is not hidden
+
+
+@pytest.mark.skipif(not hasattr(builtins, "BaseExceptionGroup"), reason="requires Python 3.11")
+@pytest.mark.parametrize("loader", [import_target, lambda name: load_exact_module(name, None)])
+def test_import_sanitizes_mixed_group_without_swallowing_cancellation(loader):
+    from asyncio import CancelledError
+
+    cancelled = CancelledError("cancelled")
+    failure = OSError(f"{TARGET_MODULE} missing hipMemCreate")
+    group = builtins.BaseExceptionGroup("load", [cancelled, failure])
+    with patch("importlib.import_module", side_effect=group), pytest.raises(type(group)) as caught:
+        loader("example")
+    assert caught.value.exceptions[0] is cancelled
+    assert isinstance(caught.value.exceptions[1], OSError)
+    rendered = "".join(traceback.format_exception(caught.value))
+    assert TARGET_MODULE not in rendered and "hipMemCreate" in rendered
+
+
+@pytest.mark.parametrize("signal", [KeyboardInterrupt(), SystemExit(3)])
+def test_import_keeps_direct_control_signal(signal):
+    with patch("importlib.import_module", side_effect=signal), pytest.raises(type(signal)) as caught:
+        import_target("example")
+    assert caught.value is signal

@@ -72,28 +72,55 @@ def enable_in_worker(vllm_config) -> bool:
     pc = vllm_config.parallel_config
     if DBO_MIN_TOKENS <= 0 or pc.data_parallel_size <= 1 or pc.enable_dbo:
         return False
-    # Resolve HIP entry points before changing config or process-wide hooks.
-    install_thread_device = _prepare_thread_device()
-    _patch_compute_hash()
-    _patch_revalidation()
-    pc.enable_dbo = True
-    pc._hcu_step5_dbo = True
-    _patch_dp_threshold()
-    _patch_slicing()
-    # No CU partitioning: the NCCL kernels already take few CUs
-    # (NCCL_MAX_NCHANNELS), and its assert trips on HCU.
+    # Resolve all Core and HIP dependencies before touching process-wide hooks.
+    import vllm.v1.worker.gpu.dp_utils as dpu
     import vllm.v1.worker.gpu.ubatch_utils as uu
-
-    uu.create_sm_control_context = lambda parallel_config: contextlib.nullcontext()
-    # One workspace for both microbatches. The second's is never sized (warmup
-    # runs unsplit, then the manager locks) and would cost ~4.3 GB. Sharing is
-    # safe because the workspace is scratch inside compute-stream segments --
-    # no view lives across a microbatch handoff (MoE results go to the pipe's
-    # own buffers) -- and both microbatches' compute is ordered on one stream.
     import vllm.v1.worker.workspace as ws
+    from vllm.config.parallel import ParallelConfig
+    from vllm.config.vllm import VllmConfig
+    from vllm.v1.worker.ubatching import UBatchContext
 
-    ws.dbo_current_ubatch_id = lambda: 0
-    install_thread_device()
+    install_thread_device = _prepare_thread_device()
+    targets = (
+        (ParallelConfig, "compute_hash"),
+        (VllmConfig, "__post_init__"),
+        (dpu, "check_ubatch_thresholds"),
+        (uu, "_slice_input_batch"),
+        (uu, "create_sm_control_context"),
+        (ws, "dbo_current_ubatch_id"),
+        (UBatchContext, "__enter__"),
+        (UBatchContext, "__exit__"),
+    )
+    # Keep the original descriptors, including inherited hooks and any
+    # wrappers already installed for a different worker in this process.
+    missing = object()
+    previous = []
+    for owner, name in targets:
+        if not callable(getattr(owner, name)):
+            raise TypeError(f"DBO requires callable {name}")
+        previous.append((owner, name, vars(owner).get(name, missing)))
+    previous.append((pc, "_hcu_step5_dbo", getattr(pc, "_hcu_step5_dbo", missing)))
+    previous.append((pc, "enable_dbo", pc.enable_dbo))
+    try:
+        _patch_compute_hash()
+        _patch_revalidation()
+        _patch_dp_threshold()
+        _patch_slicing()
+        # No CU partitioning on HCU. Both microbatches share one scratch
+        # workspace because their compute-stream segments are ordered.
+        uu.create_sm_control_context = lambda parallel_config: contextlib.nullcontext()
+        ws.dbo_current_ubatch_id = lambda: 0
+        install_thread_device()
+        pc._hcu_step5_dbo = True
+        pc.enable_dbo = True
+    except BaseException:
+        for owner, name, original in reversed(previous):
+            if original is missing:
+                if name in vars(owner):
+                    delattr(owner, name)
+            elif getattr(owner, name, missing) is not original:
+                setattr(owner, name, original)
+        raise
     logger.warning(
         "HCU DBO on: steps with >= %d tokens on every DP rank run as two "
         "microbatches",
