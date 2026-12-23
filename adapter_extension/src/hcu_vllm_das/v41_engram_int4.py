@@ -27,6 +27,10 @@ def map_embedding_weights(weights, layers):
     fields = {"weight_packed", "weight_scale", "weight_shape"}
     pending = {(key, field) for key in tables for field in fields}
     for name, tensor in weights:
+        # Runtime names bypass the checkpoint keys in pending but can load
+        # the same parameters after AMD mapping and native scale remapping.
+        if ".engram.embed_tokens." in name:
+            raise ValueError(f"Unexpected INT4 Engram parameter alias: {name}")
         if ".engram.embed." not in name:
             yield name, tensor
             continue

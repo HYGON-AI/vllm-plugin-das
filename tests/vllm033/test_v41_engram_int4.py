@@ -68,6 +68,20 @@ def test_native_pcp_shard_and_amd_mapper(monkeypatch, rank):
         table._storage()
 
 
+@pytest.mark.parametrize("field", ["weight", "weight_scale_inv", "weight_scale", "scale"])
+@pytest.mark.parametrize("alias_first", [True, False])
+def test_reject_runtime_embedding_alias(monkeypatch, field, alias_first):
+    table = table_for_rank(monkeypatch, 0)
+    data = tensors()
+    entries = [("layers.1.engram.embed." + k, v) for k, v in data.items()]
+    target = "weight_packed" if field == "weight" else "weight_scale"
+    alias = ("layers.1.engram.embed_tokens." + field, torch.zeros_like(data[target]))
+    entries.insert(0 if alias_first else len(entries), alias)
+    layers = [NS(), NS(engram=NS(embed_tokens=table))]
+    with pytest.raises(ValueError, match="INT4 Engram.*embed_tokens"):
+        list(map_embedding_weights(entries, layers))
+
+
 def test_native_fp8_unchanged(monkeypatch):
     table = table_for_rank(monkeypatch, 0, int4=False)
     assert table.weight.dtype == torch.float8_e4m3fn
@@ -95,11 +109,12 @@ def test_invalid_or_missing_tensor(monkeypatch, field):
 
 def test_unrelated_weights_and_empty_lookup(monkeypatch):
     table = table_for_rank(monkeypatch, 0)
-    extra = ('layers.1.engram.wkv.weight', torch.ones(1))
-    result = map_embedding_weights([extra, *(('layers.1.engram.embed.' + k, v)
-                                           for k, v in tensors().items())],
-                                   [NS(), NS(engram=NS(embed_tokens=table))])
-    assert list(result)[0] == extra
+    extra = [('layers.1.engram.wkv.weight', torch.ones(1)),
+             ('model.embed_tokens.weight', torch.ones(1))]
+    entries = [('layers.1.engram.embed.' + k, v) for k, v in tensors().items()]
+    layers = [NS(), NS(engram=NS(embed_tokens=table))]
+    result = map_embedding_weights(extra + entries, layers)
+    assert list(result)[:2] == extra
     table.lookup(torch.empty(0, 24, dtype=torch.int32), torch.empty(0, 3, 256, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match='contiguous BF16'):
         table.lookup(torch.empty(1, 24, dtype=torch.int32), torch.empty(1, 3, 256, dtype=torch.uint8))
