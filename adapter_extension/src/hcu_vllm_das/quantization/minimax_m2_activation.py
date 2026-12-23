@@ -1,6 +1,9 @@
 """Publish the MiniMax M2.5 channel-FP8 quantization provider."""
 from __future__ import annotations
 
+import logging
+from contextlib import contextmanager
+from functools import wraps
 from importlib import import_module
 
 from hcu_adapter.extensions import ExtensionSpec
@@ -75,6 +78,136 @@ def _guard_dispatch(worker, guards, parallel):
     worker._check_graph_dispatch = checked_dispatch
 
 
+@contextmanager
+def _drain_broadcasts(model):
+    # Both packed and unpacked NCCL call load_weights between broadcasts.
+    # A PP stage can reject a tensor that its peers legitimately skip.
+    load = model.load_weights
+    overridden = "load_weights" in vars(model)
+    error = None
+
+    @wraps(load)
+    def receive(*args, **kwargs):
+        nonlocal error
+        if error is None:
+            try:
+                return load(*args, **kwargs)
+            except Exception as exc:
+                # Do not pin checkpoint tensors through a saved traceback.
+                error = f"{type(exc).__name__}: {exc}"
+        return set()
+
+    model.load_weights = receive
+    try:
+        yield
+    finally:
+        if overridden:
+            model.load_weights = load
+        else:
+            del model.load_weights
+    if error is not None:
+        raise RuntimeError(f"MiniMax checkpoint receive failed: {error}")
+
+
+def _transfer_stage(worker, guard, parallel, operation, call):
+    if guard is None:
+        return call()
+    group = None
+    # MiniMax channel FP8 supports DP=PCP=1. Include all TP and PP ranks.
+    if (getattr(parallel, "tensor_parallel_size", 1) > 1
+            or getattr(parallel, "pipeline_parallel_size", 1) > 1):
+        from vllm.distributed.parallel_state import get_world_group
+
+        group = get_world_group()
+        if group.world_size != parallel.world_size or group.cpu_group is None:
+            raise RuntimeError("MiniMax transfer requires the executor CPU group")
+
+    result = error = None
+    try:
+        result = call()
+    except Exception as exc:
+        error = exc
+
+    if group is None and error is None:
+        return result
+    if group is not None:
+        import torch
+
+        rank = group.rank_in_group
+        with torch.inference_mode(False):
+            vote = torch.tensor([rank if error is not None else group.world_size],
+                                dtype=torch.int32, device="cpu")
+            torch.distributed.all_reduce(
+                vote, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group,
+            )
+        failed = vote.item()
+        if failed == group.world_size:
+            return result
+
+    # Core resets only the rank that threw. Retire successful peers' sessions
+    # too, so the next full checkpoint starts with no live partial updates.
+    guard.ready = False
+    guard.pending_dispatch = True
+    if getattr(worker, "_ple_update", None) is guard:
+        from vllm.config import set_current_vllm_config
+
+        try:
+            with set_current_vllm_config(worker.vllm_config):
+                worker._abort_ple_update()
+        except Exception as exc:
+            # Cleanup errors must follow the same MP reply ordering.
+            logging.getLogger(__name__).exception("MiniMax transfer cleanup failed")
+            if error is None:
+                error = exc
+
+    # v0.33 MP stops reading ordered replies at the first error. Leave no
+    # stale responses queued for the retry.
+    if (group is not None and parallel.distributed_executor_backend == "mp"
+            and not getattr(parallel, "enable_fault_tolerance", False)
+            and rank != group.world_size - 1):
+        if error is not None:
+            logging.getLogger(__name__).error(
+                "MiniMax %s failed on rank %d: %s", operation, rank, error,
+            )
+        return None
+    if error is not None:
+        raise error
+    raise RuntimeError(f"MiniMax {operation} failed on rank {failed}")
+
+
+def _guard_receives(worker, guards, parallel):
+    start = worker._start_weight_update
+    update = worker.update_weights
+    finish = worker.finish_weight_update
+
+    def guarded_start(is_draft=False):
+        guard = guards.get("draft" if is_draft else "target")
+        return _transfer_stage(worker, guard, parallel, "start_weight_update",
+                               lambda: start(is_draft=is_draft))
+
+    def current_guard():
+        return guards.get("draft" if worker._weight_update_is_draft else "target")
+
+    def guarded_update(update_info):
+        guard = current_guard()
+
+        def receive():
+            if (guard is not None and worker._weight_update_active
+                    and worker.vllm_config.weight_transfer_config.backend == "nccl"):
+                with _drain_broadcasts(worker.weight_transfer_engine.model):
+                    return update(update_info)
+            return update(update_info)
+
+        return _transfer_stage(worker, guard, parallel, "update_weights", receive)
+
+    def guarded_finish():
+        return _transfer_stage(worker, current_guard(), parallel, "finish_weight_update", finish)
+
+    worker._start_weight_update = guarded_start
+    worker.update_weights = guarded_update
+    worker.finish_weight_update = guarded_finish
+
+
 def _install_transfer_guard(context):
     from .minimax_m2_channel_fp8 import install_transfer_guard
 
@@ -90,6 +223,7 @@ def _install_transfer_guard(context):
     if guards is None:
         guards = worker._minimax_transfer_guards = {}
         _guard_dispatch(worker, guards, context.vllm_config.parallel_config)
+        _guard_receives(worker, guards, context.vllm_config.parallel_config)
     if getattr(context.vllm_config.model_config, "quantization", None) == NAME:
         install_transfer_guard(engine.model)
         guards["target"] = engine.model._hcu_ple_weight_update

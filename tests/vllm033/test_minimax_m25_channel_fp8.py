@@ -944,6 +944,8 @@ def test_transfer_guard_is_scoped_and_does_not_replace_foreign_hook():
     config.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     worker._check_graph_dispatch = Mock()
     worker._start_weight_update = Mock()
+    worker.update_weights = Mock()
+    worker.finish_weight_update = Mock()
     for backend in ("nccl", "ipc"):
         config.weight_transfer_config = SimpleNamespace(backend=backend)
         assert activation._uses_checkpoint_transfer(context)
@@ -978,3 +980,106 @@ def test_reject_kernel_reload_before_mutation(monkeypatch):
     parent_check.assert_not_called()
     method.validate_weight_update(layer, operation="checkpoint_reload")
     parent_check.assert_called_once_with(layer, operation="checkpoint_reload")
+
+
+@pytest.mark.parametrize("override", [True, False])
+def test_nccl_drains_after_router_error_and_restores_loader(override):
+    from hcu_vllm_das.quantization import minimax_m2_activation as activation
+
+    writes = []
+
+    class Model:
+        def load_weights(self, name):
+            writes.append(name)
+            if name == "duplicate":
+                raise ValueError("duplicate gate")
+            return {name}
+
+    model = Model()
+    if override:
+        model.load_weights = model.load_weights
+    original = model.load_weights
+    received = []
+    with pytest.raises(RuntimeError, match="duplicate gate"):
+        with activation._drain_broadcasts(model):
+            load = model.load_weights
+            for name in ("gate", "duplicate", "next"):
+                received.append(name)
+                assert load(name) == ({"gate"} if name == "gate" else set())
+    assert received == ["gate", "duplicate", "next"]
+    assert writes == ["gate", "duplicate"]
+    assert model.load_weights == original
+    assert ("load_weights" in vars(model)) == override
+
+
+@pytest.mark.parametrize("backend", ["nccl", "ipc"])
+@pytest.mark.parametrize("stage", ["start", "receive", "finish"])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_transfer_peer_failure_allows_full_retry(monkeypatch, backend, stage, rank):
+    import sys
+    from contextlib import nullcontext
+
+    from vllm import config
+    from hcu_vllm_das.quantization import minimax_m2_activation as activation
+
+    group = SimpleNamespace(cpu_group=object(), world_size=2, rank_in_group=rank)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state",
+                        SimpleNamespace(get_world_group=lambda: group))
+    parallel = SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=2,
+                               world_size=2, distributed_executor_backend="mp")
+    guard = SimpleNamespace(ready=True, pending_dispatch=False)
+    model = SimpleNamespace(load_weights=Mock())
+    worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(weight_transfer_config=SimpleNamespace(backend=backend)),
+        weight_transfer_engine=SimpleNamespace(model=model),
+        _weight_update_is_draft=False, _weight_update_active=False, _ple_update=None,
+    )
+
+    monkeypatch.setattr(config, "set_current_vllm_config", lambda _: nullcontext(), raising=False)
+
+    def fail_local():
+        if current == stage and rank == 0:
+            raise ValueError("local error")
+
+    def start(is_draft=False):
+        assert not worker._weight_update_active
+        worker._weight_update_active = True
+        worker._ple_update = guard
+        fail_local()
+
+    def clear():
+        worker._weight_update_active = False
+        worker._ple_update = None
+
+    def finish():
+        clear()
+        guard.ready = True
+        fail_local()
+
+    def vote(tensor, *, op, group):
+        assert group is not None and op == torch.distributed.ReduceOp.MIN
+        if current == stage:
+            assert tensor.item() == (0 if rank == 0 else 2)
+            tensor.fill_(0)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", vote)
+    worker._start_weight_update = start
+    worker.update_weights = lambda _: fail_local()
+    worker.finish_weight_update = finish
+    worker._abort_ple_update = Mock(side_effect=clear)
+    activation._guard_receives(worker, {"target": guard}, parallel)
+    calls = [("start", worker._start_weight_update), ("receive", lambda: worker.update_weights({})),
+             ("finish", worker.finish_weight_update)]
+    for current, call in calls:
+        if current == stage:
+            with pytest.raises(RuntimeError, match="rank 0") if rank else nullcontext():
+                call()
+            break
+        call()
+    assert not guard.ready and guard.pending_dispatch
+    assert not worker._weight_update_active and worker._ple_update is None
+    assert worker._abort_ple_update.call_count == int(stage != "finish")
+    current = "retry"
+    for _, call in calls:
+        call()
+    assert guard.ready and not worker._weight_update_active
