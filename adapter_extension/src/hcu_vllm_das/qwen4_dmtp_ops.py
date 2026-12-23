@@ -57,6 +57,7 @@ def install_bounded_cow(model_runner, speculator_cls):
         boundary = getattr(self.speculator, "_boundary", None)
         if boundary is not None and (
             not boundary.selective or scheduler_output.scheduled_new_reqs
+            or scheduler_output.finished_req_ids or scheduler_output.preempted_req_ids
         ):
             boundary.update(scheduler_output)
         elif boundary is None and any(

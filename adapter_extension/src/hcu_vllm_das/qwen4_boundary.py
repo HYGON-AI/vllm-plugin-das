@@ -218,6 +218,7 @@ def _plain_prompt(req):
         and req.lora_request is None
         and req.prompt_token_ids is not None
         and not req.resumable
+        and not req.skip_reading_prefix_cache
         and not req.num_preemptions
     )
 
@@ -315,6 +316,7 @@ def configure_local(cache):
     request hashes or install alternate keys in the block pool.
     """
     from vllm.v1.core.kv_cache_utils import get_block_hash
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.request import RequestStatus
 
     coord = cache.coordinator
@@ -327,7 +329,15 @@ def configure_local(cache):
         log.warning("DMTP local boundary unavailable for this cache layout")
         return
     main, index = boundary_groups(coord.kv_cache_config)
-    managers = {g: coord.single_type_managers[g] for g in (main, index)}
+    # A separate causal full-attention group also needs a fork key to
+    # cross the junction on replay. Copy, but do not recompute, that page.
+    # Exclude specialized managers (e.g. circular buffers) and small state.
+    managers = {
+        g: manager
+        for g, manager in enumerate(coord.single_type_managers)
+        if g in (main, index)
+        or (type(manager) is FullAttentionManager and manager.block_size == size)
+    }
     for manager in managers.values():
         private_tail(manager, selective=True)
 
@@ -417,6 +427,9 @@ def configure_local(cache):
     def get(request, max_cache_hit_length=None):
         normal = original(request, max_cache_hit_length)
         if not _plain_prompt(request) or not cache.prefix_cache_lookup_enabled(request):
+            if hasattr(request, "_das_local_hit"):
+                del request._das_local_hit
+                request._das_repaired_tail = False
             return normal
         request._das_local_hit = normal[1]
         request._das_repaired_tail = False
@@ -483,6 +496,10 @@ def _mark_local_repairs(scheduler):
     def update(scheduler_output):
         for data in scheduler_output.scheduled_new_reqs:
             req = scheduler.requests[data.req_id]
+            # Cold misses (hit == 0) are sources too. A streaming input may
+            # resume inside the final four rows after unsaved decode steps.
+            if hasattr(req, "_das_local_hit") and _plain_prompt(req):
+                data._das_hc_source = True
             if getattr(req, "_das_repaired_tail", False) and not req.num_preemptions:
                 data._das_repair_end = req._das_local_hit
         return original(scheduler_output)
@@ -578,6 +595,7 @@ class Boundary:
         (layer,) = self.model.layers
         if layer.ple is not None or layer.self_attn.indexer.compress_ratio != 4:
             raise ValueError("Unsupported MTP boundary layer")
+        self.sources = set()
         self.pages = {}
         self.copies = {}
         self.pending = {}
@@ -586,12 +604,25 @@ class Boundary:
             log.info("DMTP local worker ready groups=%s", (self.main, self.index))
 
     def update(self, output):
-        self.copies = {dst: src for src, dst in output.kv_cache_block_copies or ()}
         if self.pending:
             raise RuntimeError("Previous DMTP boundary repair was not consumed")
+        if self.selective:
+            # MRV2 admits resumed requests as new, possibly reusing an ID
+            # retired in this very output. Keep the decision across chunks.
+            self.sources.difference_update(getattr(output, "finished_req_ids", ()))
+            self.sources.difference_update(
+                getattr(output, "preempted_req_ids", None) or ()
+            )
+            if not output.scheduled_new_reqs:
+                return
+        self.copies = {dst: src for src, dst in output.kv_cache_block_copies or ()}
         for req in output.scheduled_new_reqs:
             end = req.num_computed_tokens
             if self.selective:
+                if getattr(req, "_das_hc_source", False):
+                    self.sources.add(req.req_id)
+                else:
+                    self.sources.discard(req.req_id)
                 expected = getattr(req, "_das_repair_end", None)
                 if expected is None:
                     continue
@@ -625,13 +656,10 @@ class Boundary:
         for i, rid in enumerate(batch.req_ids[: batch.num_reqs]):
             if not batch.is_prefilling_np[i]:
                 continue
-            if self.selective and batch.prefill_len_np[i] < _LOCAL_MIN_TOKENS:
+            save = not self.selective or rid in self.sources
+            if not save and rid not in self.pending:
                 continue
             start = int(batch.num_computed_tokens_np[i])
-            stop = min(
-                start + int(batch.num_scheduled_tokens[i]), int(batch.prefill_len_np[i])
-            )
-            offset = int(batch.query_start_loc_np[i])
             if rid in self.pending:
                 end, main, index, ids = self.pending.pop(rid)
                 src = self.copies[main]
@@ -652,6 +680,12 @@ class Boundary:
                     log.warning(
                         "DMTP repaired private boundary=%d count=%d", end, self.count
                     )
+            if not save:
+                continue
+            stop = min(
+                start + int(batch.num_scheduled_tokens[i]), int(batch.prefill_len_np[i])
+            )
+            offset = int(batch.query_start_loc_np[i])
             for col in range(start // self.size, (stop - 1) // self.size + 1):
                 end = (col + 1) * self.size
                 lo, hi = max(start, end - 4), min(stop, end)

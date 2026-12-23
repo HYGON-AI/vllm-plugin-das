@@ -148,9 +148,9 @@ def test_local_fork_and_replay(setup):
     assert cache.allocate_slots(fork, fork.num_tokens - hit, hit, blocks) is not None
     copies, retained = cache.take_kv_cache_block_copies()
     private = cache.get_block_ids(fork.request_id)
-    assert private[0][1] == source[0][1]
-    assert set(copies) == {(source[g][1], private[g][1]) for g in (1, 2)}
-    assert len(retained) == 4
+    assert private[0][1] != source[0][1]
+    assert set(copies) == {(source[g][1], private[g][1]) for g in (0, 1, 2)}
+    assert len(retained) == 6
     cache.block_pool.free_blocks(retained)
     cache.free(fork)
     replay = request("replay")
@@ -172,9 +172,9 @@ def test_only_completed_fork_publishes_its_own_hash(setup, state):
     assert hit == 512
     assert cache.allocate_slots(fork, fork.num_tokens - hit, hit, blocks) is not None
     copies, retained = cache.take_kv_cache_block_copies()
-    assert len(copies) == 2
+    assert len(copies) == 3
     pool = cache.block_pool
-    groups = [1, 2]
+    groups = [0, 1, 2]
     original = pool.get_cached_block(src.block_hashes[7], groups)
     private = [cache.get_blocks("fork").blocks[g][1] for g in groups]
     assert pool.get_cached_block(fork.block_hashes[7], groups) is None
@@ -217,7 +217,7 @@ def test_local_ineligible_and_evicted(setup):
 
 
 @pytest.fixture
-def long_prefix():
+def long_prefix(request):
     from hcu_vllm_das import mamba_checkpoint_cache as ck
     from hcu_vllm_das import mamba_checkpoint_step as step
     from vllm.model_executor.layers.mamba import checkpoint
@@ -254,13 +254,16 @@ def long_prefix():
         "mtp.layers.40.self_attn.attn",
         "mtp.layers.40.self_attn.indexer.compressed_key_cache",
     ]
+    groups = [
+        KVCacheGroupSpec(names, attention, is_eagle_group=True),
+        KVCacheGroupSpec(["gdn"], recurrent),
+    ]
+    if getattr(request, "param", None) == "split":
+        groups.append(KVCacheGroupSpec(["target.attn"], attention))
     cfg = KVCacheConfig(
         1024,
         [],
-        [
-            KVCacheGroupSpec(names, attention, is_eagle_group=True),
-            KVCacheGroupSpec(["gdn"], recurrent),
-        ],
+        groups,
         prefix_cache_retention_interval=size,
     )
     cache = KVCacheManager(
@@ -369,7 +372,7 @@ def test_chunk_checkpoint_and_lookahead(long_prefix, shared, expected):
 
 def test_selective_worker_ignores_native_hits_and_checks_both_copies(monkeypatch):
     monkeypatch.setattr(b, "_LOCAL_MIN_TOKENS", 0)
-    layer = NS(ple=None, self_attn=NS(indexer=NS(compress_ratio=4)))
+    layer = NS(ple=None, self_attn=NS(layer_name="mtp", indexer=NS(compress_ratio=4)))
     cfg = NS(
         kv_cache_groups=[
             NS(
@@ -395,7 +398,16 @@ def test_selective_worker_ignores_native_hits_and_checks_both_copies(monkeypatch
     )
     obj.update(batch)
     assert obj.pending == {"fork": (256, 5, 6, [253, 254, 255, 256])}
-    obj.pending.clear()
+    # No source permission must never silently suppress a promised repair.
+    step = NS(
+        has_prefill=True,
+        num_reqs=1,
+        req_ids=["fork"],
+        is_prefilling_np=[True],
+        num_computed_tokens_np=[256],
+    )
+    with pytest.raises(RuntimeError, match="Missing MTP boundary checkpoint"):
+        obj.step(step, {"mtp": NS(block_table=None)}, None)
     for pairs in ([(1, 5)], [(2, 6)], [(7, 3)], None):
         batch.kv_cache_block_copies = pairs
         with pytest.raises(RuntimeError, match="shared MTP"):
@@ -430,6 +442,7 @@ def test_short_prompt_neither_probes_nor_publishes(setup, monkeypatch):
 def test_short_prefill_does_not_read_device_page_ids():
     repair = object.__new__(b.Boundary)
     repair.selective = True
+    repair.sources = set()
     repair.pending = {}
     repair.model = NS(layers=[NS(self_attn=NS(layer_name="mtp"))])
     batch = NS(
@@ -507,8 +520,7 @@ def test_bounded_cow_tracks_complete_plan(long_prefix, monkeypatch, repairs, ord
     monkeypatch.setattr(utils, "async_tensor_h2d", torch.as_tensor)
     cache, request = long_prefix
     cfg = cache.kv_cache_config
-    layer = NS(ple=None, self_attn=NS(layer_name="mtp", indexer=NS(compress_ratio=4)))
-    boundary = b.Boundary(cfg, NS(model=NS(model=NS(layers=[layer]))), selective=True)
+    boundary = _worker(cache)
     pages = torch.ones(cfg.num_blocks, 1, dtype=torch.long)
     end = 124032
     col = end // boundary.size - 1
@@ -558,6 +570,7 @@ def test_bounded_cow_tracks_complete_plan(long_prefix, monkeypatch, repairs, ord
     assert output.kv_cache_block_copies is pairs
     assert all(pages[dst].item() == 1 for _, dst in pairs)
     assert len(boundary.pending) == repairs
+    assert boundary.sources == set(reqs)
 
     def write(model, hidden, ids, pos, main, index, size):
         assert pos == end and main == index
@@ -628,6 +641,7 @@ def test_first_preemption_via_scheduler(long_prefix):
     resumed = NS(req_id="fork")
     scheduler._update_after_schedule(NS(scheduled_new_reqs=[resumed]))
     assert not hasattr(resumed, "_das_repair_end")
+    assert not hasattr(resumed, "_das_hc_source")
 
 
 def test_worker_uniform_group_matches_scheduler(setup, monkeypatch):
@@ -701,3 +715,159 @@ def test_only_completed_duplicate_can_supply_snapshot(setup):
     assert hit == 512 and blocks.blocks[1][1] is second
     cache.block_pool.evict_blocks({second.block_id})
     assert cache.get_computed_blocks(request("next", 9))[1] < 512
+
+
+@pytest.mark.parametrize("long_prefix", ["split"], indirect=True)
+def test_replay_with_separate_target_group(long_prefix):
+    from vllm.v1.request import RequestStatus
+
+    cache, request = long_prefix
+    end = 124032
+    fork = request("fork", [1] * end + [2] * (131072 - end))
+    blocks, hit, _ = cache.get_computed_blocks(fork)
+    assert hit == end
+    source = blocks.blocks[0][-1]
+    target = blocks.blocks[2][-1]
+    original_hash = target.block_hash
+    assert cache.allocate_slots(fork, 7040, hit, blocks) is not None
+    fork.num_computed_tokens = 131072
+    _, retained = cache.take_kv_cache_block_copies()
+    cache.block_pool.free_blocks(retained)
+    fork.append_output_token_ids(7)
+    fork.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    cache.free(fork)
+    cache.new_step_starts()
+    assert target.block_hash is original_hash
+    for evict in (False, True):
+        if evict:
+            cache.block_pool.evict_blocks({source.block_id})
+        replay, hit, _ = cache.get_computed_blocks(
+            request("again", fork.prompt_token_ids.copy())
+        )
+        assert hit == 131008
+        assert all(not isinstance(g, b._RepairBlocks) for g in replay.blocks)
+        assert replay.blocks[2][end // 2176 - 1] is not target
+
+
+def _worker(cache):
+    layer = NS(ple=None, self_attn=NS(layer_name="mtp", indexer=NS(compress_ratio=4)))
+    return b.Boundary(
+        cache.kv_cache_config, NS(model=NS(model=NS(layers=[layer]))), selective=True
+    )
+
+
+def _admit(worker, requests, **kwargs):
+    scheduler = NS(
+        requests={r.request_id: r for r in requests},
+        _update_after_schedule=lambda out: None,
+    )
+    b._mark_local_repairs(scheduler)
+    output = NS(
+        scheduled_new_reqs=[
+            NS(req_id=r.request_id, num_computed_tokens=r.num_computed_tokens)
+            for r in requests
+        ],
+        kv_cache_block_copies=None,
+        **kwargs,
+    )
+    scheduler._update_after_schedule(output)
+    worker.update(output)
+
+
+@pytest.mark.parametrize("remaining", [3, 2, 1])
+def test_streaming_input_at_tail(long_prefix, remaining):
+    from collections import deque
+
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import StreamingUpdate
+
+    cache, request = long_prefix
+    worker = _worker(cache)
+    req = request("stream", [3] * 67451)
+    req.resumable = True
+    assert cache.get_computed_blocks(req)[1] == 0
+    _admit(worker, [req])
+    scheduler = object.__new__(Scheduler)
+    scheduler.log_stats = False
+    scheduler.cache_config = NS(block_size=2176)
+    scheduler.hash_block_size = scheduler.mamba_prefill_checkpoint_alignment = 64
+    scheduler.mamba_partial_cache_hit = scheduler.mamba_shared_prefix_checkpoint = True
+    scheduler.mamba_has_prefill_checkpoint_blocks = True
+    scheduler.use_eagle_block_drop = False
+    scheduler.num_hash_lookahead_tokens = 1
+    scheduler.scheduler_config = NS(long_prefill_token_threshold=0)
+    scheduler.max_num_scheduled_tokens = 8192
+
+    def prefill(count):
+        cache.new_step_starts()
+        assert cache.allocate_slots(req, count) is not None
+        table = torch.tensor([cache.get_block_ids(req.request_id)[0]])
+        batch = NS(
+            has_prefill=True,
+            req_ids=[req.request_id],
+            num_reqs=1,
+            is_prefilling_np=[True],
+            prefill_len_np=[req.num_prompt_tokens],
+            num_computed_tokens_np=[req.num_computed_tokens],
+            num_scheduled_tokens=[count],
+            query_start_loc_np=[0],
+        )
+        worker.step(batch, {"mtp": NS(block_table=table)}, torch.zeros(count, 2))
+        req.num_computed_tokens += count
+
+    for count in [6528] * 10 + [2171]:
+        prefill(count)
+    req.append_output_token_ids([9] * (6 - remaining))
+    req.num_computed_tokens = req.num_tokens - 1
+    update = request("stream", [4] * 128)
+    update.resumable = True
+    req.streaming_queue = deque([StreamingUpdate.from_request(update)])
+    assert not scheduler._handle_stopped_request(req)
+    assert req.num_computed_tokens == 67456 - remaining
+    _admit(worker, [req])
+    count = scheduler._mamba_block_aligned_split(req, 128)
+    assert count == remaining
+    prefill(count)
+    assert not worker.pages
+
+
+def test_mixed_source_admission_and_id_reuse(setup):
+    cache, request, _ = setup
+    worker = _worker(cache)
+    cold = request("cold", salt="new")
+    assert cache.get_computed_blocks(cold)[1] == 0
+    others = []
+    for attr, value in (
+        ("resumable", True),
+        ("lora_request", object()),
+        ("num_preemptions", 1),
+        ("skip_reading_prefix_cache", True),
+    ):
+        req = request(attr)
+        setattr(req, attr, value)
+        cache.get_computed_blocks(req)
+        others.append(req)
+    _admit(worker, [cold, *others])
+    batch = NS(
+        has_prefill=True,
+        req_ids=[cold.request_id, *(r.request_id for r in others)],
+        num_reqs=5,
+        is_prefilling_np=[True] * 5,
+        prefill_len_np=[583] * 5,
+        num_computed_tokens_np=[252] * 5,
+        num_scheduled_tokens=[4] * 5,
+        query_start_loc_np=list(range(0, 20, 4)),
+    )
+    # Only the cold source has a readable page table row.
+    worker.step(batch, {"mtp": NS(block_table=torch.tensor([[1]]))}, torch.ones(20, 2))
+    assert set(worker.pages) == {1}
+    _admit(worker, [], preempted_req_ids={"cold"})
+    worker.step(batch, {"mtp": NS(block_table=None)}, None)
+    _admit(worker, [cold])
+    _admit(worker, [], finished_req_ids={"cold"})
+    worker.step(batch, {"mtp": NS(block_table=None)}, None)
+    _admit(worker, [cold])
+    reused = request("cold")
+    reused.resumable = True
+    _admit(worker, [reused])
+    worker.step(batch, {"mtp": NS(block_table=None)}, None)
