@@ -120,17 +120,35 @@ def require_gfx_arch(required_arch: str, label: str) -> None:
         pytest.skip(f"{label} requires {required_arch}, got {current_arch}")
 
 
+def _has_model_config(path: Path) -> bool:
+    return path.is_dir() and (
+        (path / "config.json").is_file() or (path / "params.json").is_file()
+    )
+
+
 def resolve_model_path(
     resources: HcuTestResources,
     *,
     env_name: str,
     relative_path: str,
+    is_model: bool = True,
 ) -> Path:
     override = os.environ.get(env_name)
     if override:
         return Path(override).expanduser().resolve()
     if resources.model_root is not None:
-        return resources.resolve_model(relative_path)
+        primary = resources.resolve_model(relative_path)
+        # Integration partitions can run targets not listed in preflight.
+        # Respect explicit overrides above and keep adapter paths distinct.
+        valid = _has_model_config if is_model else Path.exists
+        if valid(primary):
+            return primary
+        for root in os.environ.get("VLLM_HCU_TEST_MODEL_ROOTS", "").split(os.pathsep):
+            if root:
+                candidate = (Path(root).expanduser() / relative_path).resolve()
+                if candidate != primary and valid(candidate):
+                    return candidate
+        return primary
     default_path = DEFAULT_MODEL_ROOT / relative_path
     if default_path.exists():
         return default_path.resolve()
@@ -170,10 +188,7 @@ def _require_loadable_local_model(
     model_path: Path,
     label: str,
 ) -> None:
-    if model_path.is_dir() and (
-        (model_path / "config.json").is_file()
-        or (model_path / "params.json").is_file()
-    ):
+    if _has_model_config(model_path):
         return
     message = (
         f"{label} model path is not a loadable local model directory: "
@@ -231,6 +246,7 @@ def require_resource_path(
         resources,
         env_name=env_name,
         relative_path=relative_path,
+        is_model=False,
     )
     if path.exists():
         return path

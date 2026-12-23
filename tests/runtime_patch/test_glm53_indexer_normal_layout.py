@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
 from types import ModuleType
 
 import pytest
@@ -195,6 +196,9 @@ def test_glm5next_layout_env_selects_writers_and_decode_reader(
     assert logs[0][0] == "info"
     expected_layout = "normal" if normal else "preshuffle"
     assert f"layout: {expected_layout} " in logs[0][1]
+    monkeypatch.setitem(sys.modules, glm_patch.KPOOL_MODULE, kpool)
+    monkeypatch.setenv(henvs.INDEXER_KCACHE_LAYOUT_ENV, "preshuffle" if normal else "normal")
+    assert glm_patch.installed_indexer_kcache_layout() == expected_layout
 
 
 def test_glm5next_normal_layout_is_ignored_off_gfx938(monkeypatch) -> None:
@@ -215,6 +219,8 @@ def test_glm5next_normal_layout_is_ignored_off_gfx938(monkeypatch) -> None:
     assert [level for level, _ in logs] == ["warning", "info"]
     assert "only applies to gfx938" in logs[0][1]
     assert "layout: preshuffle " in logs[1][1]
+    monkeypatch.setitem(sys.modules, glm_patch.KPOOL_MODULE, kpool)
+    assert glm_patch.installed_indexer_kcache_layout() == "preshuffle"
 
 
 def test_dispatcher_rejects_normal_layout_off_gfx938(monkeypatch) -> None:

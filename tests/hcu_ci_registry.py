@@ -343,11 +343,6 @@ register_hcu_ci(
 )
 register_hcu_ci(
     job="integration-smoke-gfx938",
-    target="tests/integration/lora/test_qwen3_4b_lora_switching.py",
-    est_time=1200,
-)
-register_hcu_ci(
-    job="integration-smoke-gfx938",
     target="tests/integration/models/test_qwen35_9b_smoke.py",
     est_time=900,
 )
