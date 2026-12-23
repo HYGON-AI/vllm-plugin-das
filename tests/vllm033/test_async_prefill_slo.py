@@ -11,6 +11,8 @@ from unittest.mock import Mock, patch
 import pytest
 from test_dsa_cache_pools import request
 from test_spf_port import big_scheduler
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -113,6 +115,55 @@ def test_async_wait_does_not_discount_missing_or_stale_hits(producer):
     assert not scheduler._wait_before_submit()
     scheduler._spf_slo = None
     assert not scheduler._wait_before_submit()
+
+
+@pytest.mark.parametrize("scheduled, batched", [
+    (65536, 32768), (32768, 65536), (32768, 32768),
+])
+def test_async_wait_respects_both_token_limits(producer, scheduled, batched):
+    scheduler, _ = producer
+    scheduler.max_num_scheduled_tokens = scheduled
+    scheduler.scheduler_config.max_num_batched_tokens = batched
+    add(scheduler, "full", 32768)
+    assert not scheduler._wait_before_submit()
+    assert scheduler.schedule().num_scheduled_tokens == {"full": 32768}
+
+
+def test_failed_local_reset_preserves_async_window(producer, monkeypatch):
+    scheduler, _ = producer
+    add(scheduler, "small", 1024)
+    assert scheduler._wait_before_submit()
+    monkeypatch.setattr(scheduler.kv_cache_manager, "reset_prefix_cache", lambda: False)
+    assert not scheduler.reset_prefix_cache()
+    assert scheduler._wait_before_submit()
+
+
+@pytest.mark.parametrize("connector_failure", [False, True])
+def test_reset_during_async_window_stops_waiting_for_cached_work(
+        producer, monkeypatch, connector_failure):
+    scheduler = big_scheduler(True, True, caching=True)
+    scheduler._prefill_batch_wait = 0.008
+    manager = scheduler.kv_cache_manager
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(8, sha256)
+    seed = request("seed", 32768)
+    seed.block_hashes = hasher(seed)
+    assert manager.allocate_slots(seed, 32768) is not None
+    manager.free(seed)
+    req = request("cached", 33792)
+    req.max_tokens = req.sampling_params.max_tokens = 1
+    req.block_hashes = hasher(req)
+    scheduler.add_request(req)
+    assert scheduler._spf_arrivals["cached"][1] == 32768
+    assert scheduler._wait_before_submit()
+    started = scheduler._spf_arrivals["cached"][2]
+    if connector_failure:
+        monkeypatch.setattr(scheduler, "reset_connector_cache", lambda: False)
+    assert scheduler.reset_prefix_cache(reset_connector=connector_failure) is not connector_failure
+    assert scheduler._spf_arrivals["cached"][2] == started
+    assert manager.get_computed_blocks(req)[1] == 0
+    assert not scheduler._wait_before_submit()
+    assert scheduler.schedule().num_scheduled_tokens == {"cached": 32768}
 
 
 def test_real_batch_queue_waits_then_submits_one_sorted_batch(producer, monkeypatch):

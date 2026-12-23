@@ -59,8 +59,11 @@ LayerSplit Mooncake producers with TP1, DCP1 and chunked prefill, the
 physical sliding-window pools can share the second batch's token budget.
 The planner budgets for both in-flight batches and the next full prompt
 admission. A pending mixed batch can still pin retained context, draft
-tokens and page rounding for each request. This floor is capped at the
-native reservation. Small pools may fit fewer maximum-length requests
+tokens and page rounding for each request. With one exclusive compressor
+ring per request, the number of usable rings bounds these tails, including
+requests awaiting Mooncake release. Without such a pool the planner uses
+`max_num_seqs`. The floor is capped at the native reservation.
+Small pools may fit fewer maximum-length requests
 than with a budget that only accounts for two individual long prompts.
 Core keeps its two-batch per-request limit and each pool checks available
 pages before allocation. Automatic model length and explicit GPU block
@@ -75,6 +78,9 @@ For a positive asynchronous window the plugin wraps the v0.33
 The window begins at the first arrival into an empty waiting queue.
 With prefix probing enabled, the asynchronous scheduler estimates batch
 work from uncached prompt tokens plus any replayed prefix tokens.
+The smaller of the scheduling and batch token limits determines when
+the batch is full. Resetting the local prefix cache ends the current
+wait so planning can check the prefix again with the original arrival time.
 An idle engine may return to its input loop until that deadline, subject
 to the engine's polling interval. Full batches, urgent requests, running
 work, outstanding batches and pending KV transfers bypass the wait.

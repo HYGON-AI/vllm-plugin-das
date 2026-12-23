@@ -190,13 +190,31 @@ class _PoolLayout(NamedTuple):
     total_bytes: int
 
 
+class _SwaPeak(NamedTuple):
+    in_flight_pages: int
+    tail_pages: int
+    compressor_pool: int | None
+    fallback_slots: int
+
+    def reservation(self, bundles, minimums, demand):
+        # Each request holds one exclusive ring until free, including
+        # finished requests awaiting Mooncake handoff. Exclude the null
+        # page and account for any later increase in the compressor floor.
+        slots = self.fallback_slots
+        if self.compressor_pool is not None:
+            slots = max(bundles, minimums[self.compressor_pool])
+        pinned = self.in_flight_pages + slots * self.tail_pages
+        # Admit a full prompt before the mixed final batch retires.
+        return max(pinned, demand) + demand
+
+
 @dataclass(frozen=True)
 class _PoolSizing:
     costs: tuple[int, ...]
     demands: tuple[int, ...]
     minimums: tuple[int, ...]
     # One-step pages per bundle and the aggregate in-flight floor, per pool.
-    async_swa: tuple[tuple[int, int], ...] = ()
+    async_swa: tuple[tuple[int, _SwaPeak | None], ...] = ()
 
     @property
     def units(self):
@@ -205,8 +223,14 @@ class _PoolSizing:
     def _reservations(self, bundles):
         if not self.async_swa:
             return tuple(bundles * demand for demand in self.demands)
-        return tuple(min(bundles * demand, max(bundles * single, peak))
-                     for demand, (single, peak) in zip(self.demands, self.async_swa, strict=True))
+        pages = []
+        for demand, (single, peak) in zip(self.demands, self.async_swa, strict=True):
+            native = bundles * demand
+            if peak is not None:
+                floor = peak.reservation(bundles, self.minimums, demand)
+                native = min(native, max(bundles * single, floor))
+            pages.append(native)
+        return tuple(pages)
 
     def counts(self, bundles):
         return tuple(max(pages, floor) + 1 for pages, floor in zip(
@@ -270,6 +294,8 @@ def _shared_swa_pages(config, groups, demands):
             or config.model_config.original_max_model_len == -1):
         return ()
     budget = scheduler.max_num_batched_tokens
+    compressor = next((i for i, group in enumerate(groups)
+                       if demands[i] == 1 and _is_compressor_pool(group)), None)
     shared = []
     for group, demand in zip(groups, demands, strict=True):
         spec = next(iter(_specs(group)))[1]
@@ -282,14 +308,11 @@ def _shared_swa_pages(config, groups, demands):
                 budget, config.model_config.max_model_len)
             tail = cdiv(spec.num_retained_tokens + config.num_lookahead_tokens,
                         spec.block_size) + 1
-            peak = config.max_in_flight_tokens // spec.block_size + scheduler.max_num_seqs * tail
-            # A mixed final batch can pin more than one request's cap:
-            # each short prompt adds lookahead and independent page rounding.
-            # Core checks the next full prompt before retiring those pages.
-            pinned = max(peak, demand)
-            shared.append((min(demand, single), pinned + demand))
+            peak = _SwaPeak(config.max_in_flight_tokens // spec.block_size, tail,
+                            compressor, scheduler.max_num_seqs)
+            shared.append((min(demand, single), peak))
         else:
-            shared.append((demand, 0))
+            shared.append((demand, None))
     return tuple(shared)
 
 

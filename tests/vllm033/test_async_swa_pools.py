@@ -124,11 +124,36 @@ def test_async_two_chunks_still_use_native_cap_and_distinct_pages():
     assert swa.block_pool.get_num_free_blocks() == free - 3072
 
 
-@pytest.mark.parametrize(('bundles', 'shorts'), [(3, 1), (4, 11), (30, 11)])
-def test_mixed_final_batch_leaves_full_admission_room(bundles, shorts):
+def test_async_swa_tail_tracks_physical_slots_and_budget():
     cfg, groups = async_groups()
+    cfg.scheduler_config.max_num_active_seqs = 16
     sizing = pools._sizing(cfg, groups)
-    budget = sizing.layout(bundles).total_bytes
+    index = next(i for i, (_, peak) in enumerate(sizing.async_swa) if peak)
+    layout = sizing.layout(4)
+    assert layout.counts[index] - 1 == 4197
+    assert sizing.blocks_for_budget(layout.total_bytes) == 4 * sizing.units
+    assert sizing.blocks_for_budget(layout.total_bytes - 1) == 3 * sizing.units
+    raised = sizing.with_compressor_slot_floor(groups, 256)
+    assert raised.counts(4)[index] - 1 == 5637
+    assert raised.blocks_for_budget(1_400_000_000) == 3 * sizing.units
+
+    # Without an exclusive ring the active limit alone cannot bound
+    # the number of tails still awaiting transfer.
+    no_ring = [g for g in groups if not pools._is_compressor_pool(g)]
+    fallback = pools._sizing(cfg, no_ring)
+    index = next(i for i, (_, peak) in enumerate(fallback.async_swa) if peak)
+    assert fallback.counts(4)[index] - 1 == 5637
+
+
+@pytest.mark.parametrize(('bundles', 'shorts', 'handoffs'), [
+    (3, 1, 0), (4, 11, 0), (30, 11, 0), (4, 11, 3),
+])
+def test_mixed_final_batch_leaves_full_admission_room(bundles, shorts, handoffs):
+    cfg, groups = async_groups()
+    if handoffs:
+        cfg.scheduler_config.max_num_active_seqs = 16
+    sizing = pools._sizing(cfg, groups)
+    budget = 1_400_000_000 if handoffs else sizing.layout(bundles).total_bytes
     blocks = sizing.blocks_for_budget(budget)
     plan = pools.materialize(cfg, groups, blocks, 0)
     assert plan.kv_cache_tensors[0].size <= budget
@@ -154,6 +179,15 @@ def test_mixed_final_batch_leaves_full_admission_room(bundles, shorts):
         if req.num_computed_tokens == req.num_prompt_tokens:
             req.num_output_placeholders = 1
 
+    held = {}
+    for i in range(handoffs):
+        req = prompt(f'held-{i}', 1024)
+        submit(req, 1024)
+        req.num_in_flight_tokens = req.num_output_placeholders = 0
+        req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        manager.remove_skipped_blocks(req.request_id, 1024, 1024)
+        held[req.request_id] = (req, tuple(map(tuple, manager.get_block_ids(req.request_id))))
+
     tail = 32768 - 1024 * shorts
     first = prompt('first', 65536 + tail)
     submit(first, 32768)
@@ -170,6 +204,15 @@ def test_mixed_final_batch_leaves_full_admission_room(bundles, shorts):
             pool = manager.coordinator.single_type_managers[i].block_pool
             assert pool.get_num_free_blocks() >= sizing.demands[i]
     submit(prompt('next', 98304), 32768)
+    if handoffs:
+        # Three transfers, a mixed batch of twelve and the new prompt
+        # together occupy all sixteen compressor slots.
+        overflow = prompt('overflow', 1024)
+        assert manager.allocate_slots(overflow, 1024) is None
+        for rid, (_, pages) in held.items():
+            assert tuple(map(tuple, manager.get_block_ids(rid))) == pages
+        manager.free(held['held-0'][0])
+        submit(overflow, 1024)
 
 
 def test_small_pool_admits_next_long_prompt_before_final_output():

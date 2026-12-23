@@ -425,8 +425,7 @@ class _PrefillPolicy:
             if enabled("AX_SPF_SLO"):
                 if (not self._spf_cohort
                         or self._spf_max_wait != 90 or self.need_mamba_block_aligned_split
-                        or min(self.max_num_scheduled_tokens,
-                               self.scheduler_config.max_num_batched_tokens) != 32768):
+                        or self._prefill_token_budget() != 32768):
                     raise ValueError("AX_SPF_SLO requires cohort PCP8, 32K budget and 90s aging")
                 self._spf_slo = PrefillSLO(
                     balance=enabled("AX_SPF_BALANCE"),
@@ -448,6 +447,9 @@ class _PrefillPolicy:
         install_independent_pools(self.kv_cache_manager, self.kv_cache_config)
         if self._async_prefill and window_ms:
             _install_async_prefill_wait()
+
+    def _prefill_token_budget(self):
+        return min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens)
 
     def _prune_spf_arrivals(self):
         arrivals = self._spf_arrivals
@@ -600,7 +602,7 @@ class _PrefillPolicy:
             return super().schedule(throttle_prefills)
         spec = self.vllm_config.speculative_config
         slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
-        budget = min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens)
+        budget = self._prefill_token_budget()
         allow_medium = (
             getattr(self, "_spf_medium", False)
             and budget == 32768 and getattr(self, "_spf_max_wait", 0) > 0
@@ -791,6 +793,8 @@ class _PrefillPolicy:
         # deadline. Reprobing the cache on every engine poll is expensive.
         arrivals = self._spf_arrivals if self._async_prefill and self._spf else None
         slo = self._spf_slo if self._async_prefill else None
+        budget = (self._prefill_token_budget() if self._async_prefill
+                  else self.max_num_scheduled_tokens)
         pending = 0
         for req in self.waiting:
             work = req.num_prompt_tokens
@@ -809,7 +813,7 @@ class _PrefillPolicy:
                 # No reliable deadline for this request. Do not delay it.
                 return False
             pending += work
-            if pending >= self.max_num_scheduled_tokens:
+            if pending >= budget:
                 return False
         return True
 
@@ -820,6 +824,15 @@ class IndependentScheduler(_PrefillPolicy, Scheduler):
 
 class IndependentAsyncScheduler(_PrefillPolicy, AsyncScheduler):
     _async_prefill = True
+
+    def reset_prefix_cache(self, reset_running_requests: bool = False,
+                           reset_connector: bool = False) -> bool:
+        success = super().reset_prefix_cache(reset_running_requests, reset_connector)
+        # A connector failure can mask a successful local reset. End the
+        # window without losing arrival times. Planning probes APC again.
+        if success or reset_connector:
+            self._prefill_deadline = None
+        return success
 
     def _wait_before_submit(self):
         # Only add_request can arm an async window. Never start a second
