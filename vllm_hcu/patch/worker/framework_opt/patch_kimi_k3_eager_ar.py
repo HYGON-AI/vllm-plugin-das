@@ -5,7 +5,7 @@
 The Kimi-K3 target decode graph captures its TP all_reduces on the TP
 communicator. Eager-phase forwards of the SAME model (prefill, profile,
 ducible warmup) all_reduce on that same communicator by default, forming
-the captured-x-eager same-communicator pair that deadlocks RCCL on DCUs
+the captured-x-eager same-communicator pair that deadlocks RCCL on HCUs
 (16/16 ranks spinning in ``runRing<hip_bfloat16, FuncSum<...>,
 ProtoSimple<2, 2, 4, 0, 0>, 4>``). Wrapping ``forward`` with
 :eattr:`vllm_hcu.patch.worker.framework_opt._role_separation.\
