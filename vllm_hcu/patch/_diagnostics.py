@@ -131,16 +131,18 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
             except Exception:
                 pass
     from importlib.metadata import PackageNotFoundError
-    from subprocess import CalledProcessError
+    from subprocess import CalledProcessError, TimeoutExpired
 
     if isinstance(exc, PackageNotFoundError):
         return PackageNotFoundError(*(display_path(arg) for arg in exc.args))
-    if isinstance(exc, CalledProcessError):
+    if isinstance(exc, (CalledProcessError, TimeoutExpired)):
         cmd = exc.cmd
         if isinstance(cmd, (list, tuple)):
             cmd = type(cmd)(_display_arg(arg) for arg in cmd)
         else:
             cmd = _display_arg(cmd)
+        if isinstance(exc, TimeoutExpired):
+            return TimeoutExpired(cmd, exc.timeout, output=exc.output, stderr=exc.stderr)
         return CalledProcessError(exc.returncode, cmd, output=exc.output, stderr=exc.stderr)
     # Keep the closest built-in category for backend-defined exceptions.
     kind = type(exc)
@@ -196,7 +198,10 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
         return kind(display_path(exc))
     if isinstance(exc, AttributeError):
         # Do not let traceback formatting look up candidates on the original object.
-        return AttributeError(display_path(exc), name=exc.name)
+        error = kind(display_path(exc))
+        error.name = exc.name
+        error.obj = None
+        return error
     if isinstance(
         exc, (ValueError, TypeError, LookupError, RuntimeError, AssertionError,
               MemoryError, EOFError, ArithmeticError)
@@ -309,6 +314,8 @@ def check_failure(exc: BaseException) -> None:
 def import_target(name: str) -> ModuleType:
     try:
         return importlib.import_module(name)
-    except Exception as exc:
-        check_failure(exc)
+    except BaseException as exc:
+        # Preserve direct cancellation and process-control signals unchanged.
+        if isinstance(exc, (Exception, getattr(builtins, "BaseExceptionGroup", ()))):
+            check_failure(exc)
         raise
