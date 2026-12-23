@@ -14,8 +14,19 @@ Permanent weight processing remains in process_weights_after_loading on fresh lo
 
 The default uses the installed hipBLASLt library. For the four eligible
 N6144 projections the checkpoint loader selects a native transposed Lt
-plan to avoid unsupported channelwise layouts. The VERIFY replay has a
-dedicated M128 path. If automatic plan discovery returns no compatible
+plan for small rows. For M>96 automatic dispatch asks
+`hipblasLtMatmulAlgoGetHeuristic` for one zero-workspace solution using
+the same TN layouts and outer-vector scaling as the projection. It checks
+the hipBLASLt 0.10.0 result ABI and verifies the solution ID against the
+zero-workspace plans available in LightOp. If the linked library lacks a
+required heuristic or cleanup symbol, large rows take the same logged
+Triton fallback as a missing plan, before any query handles are allocated.
+Small rows need only the basic plan API. Both automatic paths submit
+through `lightop.minimax31_decode_lt.project` and propagate nonzero
+`run_plan` status. LightOp 0.6.0's generic channelwise wrapper cannot report
+such failures. A successful submission does not synchronize the stream.
+VERIFY retains its dedicated M128 path
+and explicit bindings. If automatic plan discovery returns no compatible
 zero-workspace tile, the plugin warns and uses its local Triton INT8 kernel
 for that shape. It keeps native FP32 scaling order (`acc * (sA * sW)`)
 before BF16 conversion. This is separate from unsupported input handling

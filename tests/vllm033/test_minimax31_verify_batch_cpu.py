@@ -287,6 +287,47 @@ def test_m128_shared_down_uses_smooth(monkeypatch):
     kernel.apply_prequantized.assert_not_called()
 
 
+@pytest.mark.parametrize("rows,expected", [
+    (32, 27223), (33, 27290), (64, 27290), (65, 27301), (96, 27301),
+    (97, None), (128, None), (144, None), (6144, None),
+])
+def test_automatic_blas_dispatch(monkeypatch, rows, expected):
+    import sys
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.parallel import minimax31_blas as blas
+    from hcu_vllm_das.parallel import minimax31_blas_heuristic as heuristic
+
+    ids = (27097, 27278, 27301, 27290, 27223, 27208)
+    lib = SimpleNamespace(
+        create_plan=Mock(return_value=55), plan_count=lambda plan: len(ids),
+        solution_id=lambda plan, i: ids[i],
+        solution_workspace=lambda plan, i: 0, destroy_plan=Mock(),
+    )
+    lt = SimpleNamespace(_library=lambda _: lib, project=Mock())
+    monkeypatch.setitem(sys.modules, "lightop.minimax31_decode_lt", lt)
+    monkeypatch.setattr(blas, "_solution", blas._solution.__wrapped__)
+    default = Mock(return_value=27208)
+    monkeypatch.setattr(heuristic, "default_solution", default)
+    q = torch.empty(rows, 8192, dtype=torch.int8, device="meta")
+    w = torch.empty(6144, 8192, dtype=torch.int8, device=q.device)
+    qs, ws = torch.ones(rows, 1, device=q.device), torch.ones(6144, 1, device=q.device)
+
+    assert blas.native_mm(q, w.t(), qs, ws) is lt.project.return_value
+    assert lib.create_plan.call_args.args[:3] == (6144, rows, 8192)
+    lib.destroy_plan.assert_called_once_with(55)
+    if expected is None:
+        # The heuristic wins over both the first enumerated ID and 27278.
+        default.assert_called_once_with(lib, *lib.create_plan.call_args.args[:-1])
+        expected = 27208
+    else:
+        default.assert_not_called()
+    lt.project.assert_called_once()
+    path, left, left_scale, right, right_scale, solution = lt.project.call_args.args
+    assert path is None and left.shape == w.shape and left.is_contiguous()
+    assert left_scale is ws and right is q and right_scale is qs and solution == expected
+
+
 def test_ignore_qkv_and_nonzero_workspace_solutions(monkeypatch):
     import sys
     from unittest.mock import Mock
@@ -307,6 +348,10 @@ def test_ignore_qkv_and_nonzero_workspace_solutions(monkeypatch):
     lib.create_plan = lambda *args: None
     assert blas._solution.__wrapped__(torch.device("cpu"), 79, 8192) is None
     assert lib.destroy_plan.call_count == 2
+    lib.create_plan = lambda *args: 56
+    lib.solution_workspace = lambda plan, idx: 4096
+    assert blas._solution.__wrapped__(torch.device("cpu"), 6144, 8192) is None
+    lib.destroy_plan.assert_called_with(56)
 
 
 def test_attention_rejects_qkv_solution(monkeypatch):
