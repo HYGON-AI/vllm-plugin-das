@@ -196,6 +196,9 @@ def apply_completion_serving(module: ModuleType | None = None) -> bool:
         finally:
             await chunks.aclose()
 
+    from .mooncake_parallel_seed import install
+
+    install(serving)
     setattr(stream, _COMPLETION_WRAPPER, True)
     serving._hcu_original_completion_stream_generator = original
     serving.completion_stream_generator = stream
