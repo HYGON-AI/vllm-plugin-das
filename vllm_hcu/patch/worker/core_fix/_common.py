@@ -13,7 +13,9 @@ from typing import Any
 
 # This file also runs as a standalone module without the patch package.
 _BACKEND = re.compile(
-    r"(?<![a-z0-9])(?:lib)?amd(?:hip64|smi|gpu)?(?![a-z0-9])", re.IGNORECASE
+    # Keep device indices and exception suffixes when masking a leading backend label.
+    r"(?<![a-z0-9])(?:lib)?(?:a[_.-]?m[_.-]?d(?:hip64|smi|gpu)?|d[_.-]?c[_.-]?u)",
+    re.IGNORECASE,
 )
 
 
