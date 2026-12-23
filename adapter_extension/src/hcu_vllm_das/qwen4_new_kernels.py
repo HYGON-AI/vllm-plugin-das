@@ -373,7 +373,11 @@ def _load_gdn_conv_ssm_mtp_nt():
 
                 if replay_fn is None:
                     raise ValueError("Qwen4 GDN replay requires the HIP NT v2 ABI")
-                validate_buffers(rows, history, ssm_state, num_reqs)
+                if max_query_len != state_indices.size(1) or (
+                    max_query_len == 8 and not hasattr(lib, "gdn_replay7_commit")
+                ):
+                    raise ValueError("incompatible GDN replay width or library")
+                validate_buffers(rows, history, ssm_state, num_reqs, max_query_len)
                 launch = replay_fn
                 extra = (rows.data_ptr(), history.data_ptr())
             rc = launch(
@@ -694,7 +698,12 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
         if replay is not None:
             from .qwen4_gdn_replay import MIN_BATCH
 
-            if (
+            if replay[1].size(1) == 8:
+                if state_indices.size(1) != 8:
+                    raise ValueError("DSpine2 requires eight logical GDN slots")
+                decode = self._hcu_gdn_replay_decode
+                replay_args["replay"] = replay
+            elif (
                 MIN_BATCH <= num_requests <= replay[0].size(0)
                 and state_indices.size(1) == 4
                 and attn_metadata.num_prefills == 0
@@ -745,6 +754,26 @@ def install_gdn_conv_ssm_mtp_decode() -> None:
                 if isinstance(attn_metadata_raw, dict)
                 else None
             )
+            replay = getattr(self, "_hcu_gdn_replay", None)
+            if (
+                replay is not None
+                and replay[1].size(1) == 8
+                and attn_metadata is not None
+                and attn_metadata.num_spec_decodes
+            ):
+                if not self._can_use_fused_gdn_mtp_decode(attn_metadata):
+                    raise RuntimeError("Cannot fall back with compact GDN state")
+                if attn_metadata.num_prefills:
+                    from .qwen4_replay7 import mixed_step
+
+                    return mixed_step(
+                        self,
+                        attn_metadata_raw,
+                        patched_decode_spec,
+                        orig_core_fused_norm,
+                        (mixed_qkv, b, a, output_gate),
+                        core_attn_out,
+                    )
             if (
                 attn_metadata is not None
                 and not (

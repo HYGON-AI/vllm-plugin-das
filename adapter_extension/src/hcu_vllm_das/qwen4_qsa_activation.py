@@ -45,7 +45,7 @@ def activate(context):
     from .qwen4_mtp_local_argmax import install as install_mtp_local_argmax
     from .qwen4_skinny_lm_head import install_skinny_lm_head
     from .qwen4_ipc_agrs import install_ipc_agrs
-    from .qwen4_fast_metadata import install_fast_metadata
+    from .qwen4_fast_metadata import install_fast_metadata, install_ple_graph_boundaries
     from .qwen4_fast_qsa_select import install_fast_qsa_select
     from .qwen4_dmtp import install_qwen4_dmtp
     from .qwen4_new_kernels import (
@@ -67,6 +67,10 @@ def activate(context):
         mooncake_divergent.install()
     # Register the resolved GDN mode even when the master switch disables it.
     install_gdn_conv_ssm_mtp_decode()
+    if optional:
+        install_fast_metadata()
+    # Both Core and the HIP metadata provider write only the active slice.
+    install_ple_graph_boundaries()
     if not optional:
         install_qwen4_dmtp()
         return
@@ -76,7 +80,6 @@ def activate(context):
     install_mtp_local_argmax()
     install_skinny_lm_head()
     install_ipc_agrs()
-    install_fast_metadata()
     install_moe_shared_expert_gated()
     if os.environ.get("VLLM_HCU_QWEN4_STABLE_PREFIX") == "1":
         from .qwen4_stable_prefix import install as install_stable_prefix

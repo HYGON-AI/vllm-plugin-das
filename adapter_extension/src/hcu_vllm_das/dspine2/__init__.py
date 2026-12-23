@@ -14,8 +14,9 @@ def is_dspine2(spec):
     )
 
 
-def validate(config):
+def validate(config, *, configuring=False):
     import torch
+
     from .model import QSA_LAYERS, TAPS
 
     spec = config.speculative_config
@@ -67,22 +68,26 @@ def validate(config):
             or config.kv_transfer_config.kv_connector
             in ("MooncakeConnector", "DecodeBenchConnector")
         )
-        and not getattr(cache, "use_replayssm", False)
+        and (
+            not getattr(cache, "use_replayssm", False)
+            or (configuring and not config.kv_transfer_config)
+        )
         and not config.watermark_config
         and not spec.enable_adaptive_verification
         and spec.draft_sample_method == "greedy"
     ):
         raise ValueError(
             "Qwen4 DSpine2 requires V2, BF16 activations, BF16/E5M2 KV, TP=PP=PCP=DCP=1, "
-            "greedy drafting, local or Mooncake/DecodeBench, no DBO, watermarking, ReplaySSM "
+            "greedy drafting, local or Mooncake/DecodeBench, no DBO, watermarking, remote ReplaySSM "
             "or adaptive verification"
         )
 
 
 def install():
-    from . import prefix
     from vllm.model_executor.models.registry import ModelRegistry
     from vllm.v1.worker.gpu import spec_decode
+
+    from . import prefix
 
     original = spec_decode.init_speculator
     if getattr(original, "_hcu_dspine2", False):
@@ -91,6 +96,7 @@ def install():
 
     if mamba_prefill_checkpoint_enabled():
         from vllm.platforms import current_platform
+
         from . import checkpoint
 
         checkpoint.install(type(current_platform))

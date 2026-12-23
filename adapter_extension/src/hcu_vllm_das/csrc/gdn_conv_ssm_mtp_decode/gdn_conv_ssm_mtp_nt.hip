@@ -251,8 +251,9 @@ __global__ void gdn_mtp_conv1d_qk_prep_kernel(
     }
 }
 
-// A single verification step. The five pointers are the original source
-// followed by the four destination pages. Never carry them across steps.
+// DFlash3 uses four destination pointers. DSpine2 commits in place and
+// resolves a crossed prefix page through its persistent per-layer table.
+// Never carry these pointers across steps.
 struct ReplayRow {
     float* src;
     float* dst[4];
@@ -269,7 +270,7 @@ static_assert(sizeof(ReplayRow) == 5 * sizeof(int64_t));
 static_assert(sizeof(ReplayUpdate) == 260 * sizeof(float));
 
 template <typename StateT, int ValueHeadsPerKeyHead, bool HAS_BIAS, bool APPLY_SILU,
-          bool REPLAY = false>
+          int LogWidth = 0>
 __launch_bounds__(256, 4)
 __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
     const uint16_t* __restrict__ raw_qkv,
@@ -299,6 +300,7 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
     constexpr int kChunkV = 32;
     constexpr int kRowsPerSubWarp = 4;
 
+    constexpr bool REPLAY = LogWidth != 0;
     const int v_tile = blockIdx.x;
     const int value_head = blockIdx.y;
     const int req = blockIdx.z;
@@ -322,7 +324,7 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
             : 0;
     const int conv_slot = state_indices[req * state_indices_width];
 
-    if (source_slot <= 0 || conv_slot <= 0 || num_tokens > (REPLAY ? 4 : kMaxMtpTokens)) {
+    if (source_slot <= 0 || conv_slot <= 0 || num_tokens > (REPLAY ? LogWidth : kMaxMtpTokens)) {
         if (sub_warp < num_tokens) {
             const int token = bos + sub_warp;
             const int64_t out_offset =
@@ -333,24 +335,26 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
     }
 
     const int key_head = value_head / ValueHeadsPerKeyHead;
-    const bool record = REPLAY && num_tokens == 4;
+    const bool record = REPLAY && (LogWidth == 8 || num_tokens == 4);
     if constexpr (REPLAY) {
         if (record && value_head == 0 && v_tile == 0 && tid == 0) {
             rows[req].src = ssm_state + int64_t(source_slot) * strides.ssm_slot;
-            #pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                const int slot = state_indices[req * 4 + t];
-                rows[req].dst[t] = slot > 0
-                    ? ssm_state + int64_t(slot) * strides.ssm_slot : nullptr;
+            if constexpr (LogWidth == 4) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const int slot = state_indices[req * 4 + t];
+                    rows[req].dst[t] = slot > 0
+                        ? ssm_state + int64_t(slot) * strides.ssm_slot : nullptr;
+                }
             }
         }
     }
 
-    __shared__ float shared_q[REPLAY ? 4 : kMaxMtpTokens][kDimK];
-    __shared__ float shared_k[REPLAY ? 4 : kMaxMtpTokens][kDimK];
-    __shared__ uint16_t shared_v[REPLAY ? 4 : kMaxMtpTokens][kChunkV];
-    __shared__ float shared_decay[REPLAY ? 4 : kMaxMtpTokens];
-    __shared__ float shared_beta[REPLAY ? 4 : kMaxMtpTokens];
+    __shared__ float shared_q[REPLAY ? LogWidth : kMaxMtpTokens][kDimK];
+    __shared__ float shared_k[REPLAY ? LogWidth : kMaxMtpTokens][kDimK];
+    __shared__ uint16_t shared_v[REPLAY ? LogWidth : kMaxMtpTokens][kChunkV];
+    __shared__ float shared_decay[REPLAY ? LogWidth : kMaxMtpTokens];
+    __shared__ float shared_beta[REPLAY ? LogWidth : kMaxMtpTokens];
 
     if (sub_warp < num_tokens) {
         const int t = sub_warp;
@@ -395,7 +399,7 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
             }
         }
 
-        uint16_t x_bits[REPLAY ? 4 : kMaxMtpTokens];
+        uint16_t x_bits[REPLAY ? LogWidth : kMaxMtpTokens];
         for (int t = 0; t < num_tokens; ++t) {
             x_bits[t] = raw_qkv[static_cast<int64_t>(bos + t) * strides.raw_qkv_row + ch];
         }
@@ -445,7 +449,7 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
     }
 
     #pragma unroll
-    for (int t = 0; t < (REPLAY ? 4 : num_tokens); ++t) {
+    for (int t = 0; t < (REPLAY ? LogWidth : num_tokens); ++t) {
         if (REPLAY && t >= num_tokens) break;
         const float4 q4 = *reinterpret_cast<const float4*>(&shared_q[t][k_base]);
         const float4 k4 = *reinterpret_cast<const float4*>(&shared_k[t][k_base]);
@@ -482,7 +486,7 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
         }
 
         if (record) {
-            ReplayUpdate& u = history[(req * 4 + t) * HV + value_head];
+            ReplayUpdate& u = history[(req * LogWidth + t) * HV + value_head];
             if (v_tile == 0 && sub_warp == 0) {
                 *reinterpret_cast<float4*>(u.k + k_base) = k4;
                 if (sub_lane == 0) u.decay = decay;
@@ -573,16 +577,18 @@ __global__ void gdn_mtp_rmsnorm_gated_inplace_kernel(
 
 // Restore exactly the accepted state and, when required, the state at
 // the prefix boundary which Core is about to publish. One grid for all layers.
+template<int Width>
 __global__ void replay_accepted(
     const ReplayRow* rows, const ReplayUpdate* history, const int* sampled,
-    const int64_t* mapping, const int* computed, int capacity, int block_size) {
+    const int64_t* mapping, const int* computed, int capacity, int block_size,
+    const int64_t* tables, int table_stride) {
     const int req = blockIdx.y;
     const int row = blockIdx.z * capacity + req;
     const ReplayRow& pages = rows[row];
     if (pages.src == nullptr) return;
     const int count = sampled[req];
     const int slot = mapping[req];
-    if (slot < 0 || count < 1 || count > 4) return;
+    if (slot < 0 || count < 1 || count > Width) return;
     const int boundary = count - 1 - computed[slot] % block_size;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int head = i / (128 * 32);
@@ -590,16 +596,31 @@ __global__ void replay_accepted(
     const int k = (i % 32) * 4;
     float4 h = load_state4(pages.src + i * 4);
     #pragma unroll
-    for (int t = 0; t < 4; ++t) {
+    for (int t = 0; t < Width; ++t) {
         if (t >= count) return;
-        const ReplayUpdate& u = history[(row * 4 + t) * 32 + head];
+        const ReplayUpdate& u = history[(row * Width + t) * 32 + head];
         const float4 key = *reinterpret_cast<const float4*>(u.k + k);
         const float delta = u.delta[v];
         h.x *= u.decay; h.x += delta * key.x;
         h.y *= u.decay; h.y += delta * key.y;
         h.z *= u.decay; h.z += delta * key.z;
         h.w *= u.decay; h.w += delta * key.w;
-        if ((t == count - 1 || t == boundary) && pages.dst[t]) {
+        if constexpr (Width == 8) {
+            // The active page is the last scheduled page, which can be
+            // different from the accepted prefix checkpoint.
+            if (t == boundary) {
+                const int col = computed[slot] / block_size - 1;
+                if (col >= 0 && col < table_stride) {
+                    const int64_t* layer = tables + blockIdx.z * 3;
+                    const int page = reinterpret_cast<const int*>(layer[0])[slot * table_stride + col];
+                    if (page > 0) {
+                        float* dst = reinterpret_cast<float*>(layer[1]) + page * layer[2];
+                        if (dst != pages.src) store_state4(dst + i * 4, h);
+                    }
+                }
+            }
+            if (t == count - 1) store_state4(pages.src + i * 4, h);
+        } else if ((t == count - 1 || t == boundary) && pages.dst[t]) {
             store_state4(pages.dst[t] + i * 4, h);
         }
     }
@@ -607,13 +628,25 @@ __global__ void replay_accepted(
 
 }  // namespace
 
+extern "C" int gdn_replay7_commit(
+    ReplayRow* rows, ReplayUpdate* history, const int* sampled, const int64_t* mapping,
+    const int* computed, const int64_t* tables, int table_stride,
+    int capacity, int layers, int requests, int block_size, hipStream_t stream) {
+    if (!tables || table_stride <= 0 || requests <= 0 || requests > capacity ||
+        layers <= 0 || block_size < 8) return -1;
+    hipLaunchKernelGGL((replay_accepted<8>), dim3(512, requests, layers), dim3(256),
+                       0, stream, rows, history, sampled, mapping, computed,
+                       capacity, block_size, tables, table_stride);
+    return hipGetLastError();
+}
+
 extern "C" int gdn_replay_commit(
     ReplayRow* rows, ReplayUpdate* history, const int* sampled, const int64_t* mapping,
     const int* computed, int capacity, int layers, int requests, int block_size,
     hipStream_t stream) {
     if (requests <= 0 || requests > capacity || block_size <= 0) return -1;
-    hipLaunchKernelGGL(replay_accepted, dim3(512, requests, layers), dim3(256),
-                       0, stream, rows, history, sampled, mapping, computed, capacity, block_size);
+    hipLaunchKernelGGL((replay_accepted<4>), dim3(512, requests, layers), dim3(256),
+                       0, stream, rows, history, sampled, mapping, computed, capacity, block_size, nullptr, 0);
     return hipGetLastError();
 }
 
@@ -663,8 +696,8 @@ extern "C" int gdn_conv_ssm_mtp_nt_launch_v2(
     void* stream_ptr, ReplayRow* rows, ReplayUpdate* history) {
     if (num_requests <= 0 || L <= 0) return 0;
     if (rows) {
-        if (!history || HV != 32 || HK != 16 || mql != 4 || !ssm_is_fp32 ||
-            sidx_w != 4 || has_bias || !apply_silu) return -2;
+        if (!history || HV != 32 || HK != 16 || (mql != 4 && mql != 8) || !ssm_is_fp32 ||
+            sidx_w != mql || has_bias || !apply_silu) return -2;
     }
     const int ratio = HV / HK;
     if (ratio != 1 && ratio != 2 && ratio != 3 && ratio != 4 && ratio != 8) return -1;
@@ -732,7 +765,8 @@ extern "C" int gdn_conv_ssm_mtp_nt_launch_v2(
     else             { DISPATCH_BIAS_SILU(uint16_t, RATIO); }
 
     if (rows) {
-        LAUNCH_V_SSM(float, 2, false, true, true);
+        if (mql == 8) { LAUNCH_V_SSM(float, 2, false, true, 8); }
+        else { LAUNCH_V_SSM(float, 2, false, true, 4); }
     } else switch (ratio) {
         case 1: DISPATCH_STATE(1); break;
         case 2: DISPATCH_STATE(2); break;

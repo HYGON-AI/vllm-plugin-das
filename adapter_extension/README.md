@@ -78,7 +78,7 @@ vllm serve /models/Qwen4-35B-A3B-w8a8-compressed-tensors-ple-mtp \
 
 A full verification step occupies eight target token slots per request.
 The draft gathers only verified target rows outside the graph and replays
-the seven-proposal network in request buckets up to eight. Eager drafting
+the seven-proposal network in request buckets up to eight on the standard path. Eager drafting
 uses chunks of two. Graph inputs are independent of the target KV pool.
 On a local prefix hit or remote load, any unavailable GDN convolution
 history is zero-filled until three local committed rows are available.
@@ -144,9 +144,75 @@ intervals between chunks. Each `outstanding_ms` interval includes pending
 work in the async pipeline. These intervals can overlap, so do not add
 them or interpret them as kernel times.
 
-Keep TP, PP, PCP and DCP at one. DBO, adaptive verification, ReplaySSM,
+Keep TP, PP, PCP and DCP at one. DBO, adaptive verification,
 watermarking and probabilistic draft sampling are unsupported. Unset
 `VLLM_HCU_QWEN4_DSPINE2` and remove the speculative config to disable it.
+
+The b8 raw-key ring holds 12 rows. The 2304-token block is divisible by
+both 12 and the 64-token prefix unit. If a prefix hit leaves fewer than
+three fresh rows, the draft zero pads missing convolution history. This
+can change proposals compared with recomputing the entire prompt.
+
+On gfx936 the default drafter processes up to eight requests per chunk. With
+contiguous vocabulary rows, Triton kernels reduce gathered embeddings
+and score candidate IDs. During profiling the draft captures each batch
+size from one to eight up to the profiled limit, sharing a scratch pool.
+The optional packed build can also capture a 16-request graph. The runner replays
+them serially and copies each result before the next replay. Target QSA page selection
+and state gathers stay outside these graphs. For E5M2 KV with 2051
+indices per request and a batch context above 2048 tokens, the drafter
+uses Triton to compact positions in order and read selected pages with
+separate K and V scales. Other cache layouts or unsupported scales keep
+the PyTorch reader. Other vocabulary layouts use tail-only
+replay in power-of-two chunks when enabled. Unprofiled sizes use eager
+computation.
+
+Set `VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=0` to disable draft graph replay and restore two-request chunks.
+`VLLM_HCU_USE_CUSTOM_OPS=0` takes precedence over the draft graph flag.
+Unset `VLLM_HCU_QWEN4_DSPINE2` and remove the draft configuration to disable it.
+
+To build a wheel with Tencent's packed BF16 draft, use the pinned checkout
+below from the Plugin repository root. Use a fresh output directory and a
+virtual environment with the paired HCU dependencies. The builder verifies
+the source hashes and packages the draft modules and license in a temporary
+copy of the plugin. It does not install SGLang or change the source checkout.
+
+```bash
+git clone https://github.com/Tencent/DSpine.git ../DSpine
+git -C ../DSpine checkout --detach 63d70e56a381c0e11c648a1a57746f9bbdb273a7
+python tools/build_qwen4_dspine2.py ../DSpine --wheel-dir dist-dspine2
+python -m pip install --no-deps --force-reinstall dist-dspine2/hcu_vllm_das_plugin-*.whl
+```
+
+For optional seven-token GDN ReplaySSM, prefix the build command above with
+`HCU_BUILD_QWEN4_GFX936=1` on a gfx936 builder with hipcc. Use the aligned
+prefix-cache configuration with `--block-size 2304 --prefix-match-unit 64
+--prefix-cache-retention-interval 2304`. Use a standalone TP1, DP1 service
+without KV transfer or EP, set `--max-num-seqs` between 8 and 64 and add
+`--use-replayssm`. Keep BF16 convolution
+state, FP32 SSM state and the default replay buffer length. This path
+requires the plugin's HIP GDN kernel. Omit `--use-replayssm` when disabling
+custom ops or selecting Triton decode.
+
+ReplaySSM records the updates for the anchor and seven proposals, then
+commits only the accepted state and any crossed prefix checkpoint. This
+reduces the number of running pages per request. It can increase throughput
+at high concurrency while raising per-token latency. Leave it off for the
+default direct-write path.
+
+The packed implementation activates on gfx936 with the standard b8 geometry,
+contiguous BF16 vocabulary weights and draft replay enabled.
+When the runner supports at least 16 requests, the packed draft reserves
+workspace for 16 before capture. It runs full groups of 16, then splits the
+remainder into groups of at most eight without padding. Each request still
+gets seven proposals. The extra graph and workspace can reduce available KV
+memory, so measure queueing as well as throughput at the target concurrency.
+For the W8A8 target the native vLLM argument
+`--hf-overrides '{"head_dtype":"float32"}'` selects FP32 output logits.
+This option does not change the BF16 draft weights.
+The packed and
+PyTorch kernels can round differently and produce different proposals.
+The ordinary wheel keeps the PyTorch implementation.
 
 For offline tests, point `DSPINE2_TEST_TARGET` and `DSPINE2_TEST_DRAFT`
 at the local checkpoint directories. The tests use real weights and
