@@ -7,7 +7,9 @@ Upstream source: vLLM commit 4574da606553cad5c22448d498f144630a23641e
 Upstream SHA256: 8bb2e441dad2e9f3c8686bc48aa95001e5adc81b91199cc68b2e4bbe9eb69292
 """
 
+import errno
 import hashlib
+import os
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -29,9 +31,16 @@ def _verify_upstream_source() -> None:
     try:
         digest = hashlib.sha256(source.read_bytes()).hexdigest()
     except OSError as exc:
+        # Use the system description, never a loader-provided message or filename.
+        reason = type(exc).__name__
+        if exc.errno is not None:
+            detail = f"Errno {exc.errno}"
+            if exc.errno in errno.errorcode:
+                detail += f" {errno.errorcode[exc.errno]}: {os.strerror(exc.errno)}"
+            reason += f" [{detail}]"
         raise RuntimeError(
             "cannot verify Qwen4Exp PLE source for HCU mirror "
-            f"(models/qwen4_exp/<backend>/ple_layer.py): {type(exc).__name__}"
+            f"(models/qwen4_exp/<backend>/ple_layer.py): {reason}"
         ) from None
     if digest != _UPSTREAM_SHA256:
         raise RuntimeError(
