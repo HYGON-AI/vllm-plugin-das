@@ -871,3 +871,163 @@ def test_mixed_source_admission_and_id_reuse(setup):
     reused.resumable = True
     _admit(worker, [reused])
     worker.step(batch, {"mtp": NS(block_table=None)}, None)
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("with_short", [False, True])
+@pytest.mark.parametrize(
+    "long_prefix,capacity,repair",
+    [
+        ("split", 131, False),
+        ("split", 132, True),
+        ("combined", 68, False),
+        ("combined", 69, True),
+    ],
+    indirect=["long_prefix"],
+)
+def test_cow_admission_progress(long_prefix, async_mode, with_short, capacity, repair):
+    from vllm.config import SchedulerConfig
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.kv_cache_interface import (
+        CircularBufferSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+    )
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    template, request = long_prefix
+    groups = list(template.kv_cache_config.kv_cache_groups)
+    if len(groups) == 3:
+        ring = CircularBufferSpec(
+            block_size=8, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        )
+        groups.append(KVCacheGroupSpec(["qsa.raw"], ring))
+    cfg = KVCacheConfig(capacity, [], groups, prefix_cache_retention_interval=2176)
+    config = NS(
+        scheduler_config=SchedulerConfig(
+            max_model_len=132096,
+            is_encoder_decoder=False,
+            max_num_batched_tokens=8192,
+            max_num_seqs=64,
+            enable_chunked_prefill=True,
+            watermark=0.0,
+            scheduler_reserve_full_isl=True,
+            async_scheduling=async_mode,
+        ),
+        cache_config=NS(
+            num_gpu_blocks=capacity,
+            block_size=2176,
+            enable_prefix_caching=True,
+            mamba_cache_mode="align",
+            enable_mamba_shared_prefix_checkpoint=True,
+        ),
+        model_config=NS(
+            uses_mrope=False,
+            is_encoder_decoder=False,
+            max_model_len=132096,
+            runner_type="generate",
+            is_diffusion=False,
+            supports_multimodal_inputs=False,
+            return_sampling_mask=False,
+        ),
+        parallel_config=NS(
+            data_parallel_index=0,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+        ),
+        observability_config=NS(
+            per_request_spec_decode_metrics="none",
+            kv_cache_metrics=False,
+            enable_logging_iteration_details=False,
+        ),
+        speculative_config=NS(
+            max_num_new_slots_for_drafting=4,
+            num_speculative_tokens_per_batch_size=None,
+            use_eagle=lambda: True,
+            use_eagle_block_drop=lambda: False,
+            needs_eagle_block_drop=lambda: False,
+        ),
+        aux_output_config=NS(enabled=False),
+        ec_manager_config=NS(get_encoder_cache_manager_obj=lambda: None),
+        is_mm_encoder_only=False,
+        lora_config=None,
+        kv_events_config=None,
+        kv_transfer_config=None,
+        ec_transfer_config=None,
+        num_speculative_tokens=3,
+        num_lookahead_tokens=4,
+        num_prefill_lookahead_tokens=1,
+        num_hash_lookahead_tokens=1,
+        use_v2_model_runner=True,
+        max_in_flight_tokens=8192,
+    )
+    scheduler = (AsyncScheduler if async_mode else Scheduler)(
+        config, cfg, NS(accept_tokens=lambda *args: True), 2176, 64
+    )
+    cache = scheduler.kv_cache_manager
+    native = cache.get_computed_blocks
+    b.configure_local(cache, num_lookahead_tokens=scheduler.num_lookahead_tokens)
+    b._mark_local_repairs(scheduler)
+
+    def enqueue(rid, ids):
+        r = request(rid, ids)
+        r.max_tokens = 1
+        scheduler.add_request(r)
+        return r
+
+    def complete(step):
+        ids = list(step.num_scheduled_tokens)
+        assert ids
+        tokens = [
+            [] if scheduler.requests[rid].is_prefill_chunk else [9] for rid in ids
+        ]
+        scheduler.update_from_output(
+            step, ModelRunnerOutput(ids, {rid: i for i, rid in enumerate(ids)}, tokens)
+        )
+
+    enqueue("A", [1] * 131072)
+    for _ in range(20):
+        complete(scheduler.schedule())
+    assert (
+        not scheduler.running and cache.block_pool.get_num_free_blocks() == capacity - 1
+    )
+    fork = enqueue("B", [1] * 124032 + [2] * 7040)
+    if with_short:
+        enqueue("C", [3] * 128)
+    _, normal, junction = native(fork)
+    step = scheduler.schedule()
+    # Core's junction stop depends on which source pages survived eviction.
+    native_chunk = 4352 if len(groups) == 4 else 6528
+    assert step.num_scheduled_tokens.get("B") == (7040 if repair else native_chunk)
+    data = step.scheduled_new_reqs[0]
+    assert (
+        data.num_computed_tokens
+        == fork._das_local_hit
+        == (124032 if repair else normal)
+    )
+    assert fork._das_repaired_tail is repair
+    if repair:
+        assert data._das_repair_end == 124032 and step.kv_cache_block_copies
+    else:
+        assert fork.shared_prefix_boundary == junction
+        if len(groups) == 4:
+            assert normal == 117504
+        assert not hasattr(data, "_das_repair_end") and not step.kv_cache_block_copies
+        if with_short:
+            assert step.num_scheduled_tokens["C"] == 128
+    complete(step)
+    if repair:
+        # Check before admitting C: its allocations may evict B at capacity.
+        replay, hit, _ = cache.get_computed_blocks(
+            request("replay", fork.prompt_token_ids.copy())
+        )
+        assert hit == 131008 and not isinstance(replay.blocks[0], b._RepairBlocks)
+    for _ in range(20):
+        if not scheduler.requests:
+            break
+        complete(scheduler.schedule())
+    assert not scheduler.requests and fork.num_computed_tokens == 131072
+    assert not fork.num_preemptions

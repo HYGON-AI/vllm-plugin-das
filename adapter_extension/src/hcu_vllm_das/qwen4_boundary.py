@@ -308,7 +308,7 @@ def local_for_cache(config, kv_config):
     return _local_layout(kv_config, *resolve_kv_cache_block_sizes(kv_config, config))
 
 
-def configure_local(cache):
+def configure_local(cache, *, num_lookahead_tokens=0):
     """Probe the *source* lookahead hash only at a proven text junction.
 
     The previous Core hash covers the salt and all preceding tokens. Verify
@@ -471,6 +471,25 @@ def configure_local(cache):
                 for i, group in enumerate(blocks)
             )
             selected[main][-1] = page
+            # A longer hit can need MORE free slots than native admission:
+            # the private tail and its source coexist until CoW completes.
+            # Probe with Core's admission cap (no per-step checkpoint plan),
+            # including the draft slots that can cross a page on the last
+            # chunk. Fall back before the scheduler picks the chunk size.
+            full = min(request.num_tokens, cache.max_model_len)
+            required = coord.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=min(full + num_lookahead_tokens, cache.max_model_len),
+                new_computed_blocks=selected,
+                num_encoder_tokens=0,
+                total_computed_tokens=end,
+                num_local_computed_tokens=end,
+                num_tokens_main_model=full,
+                apply_admission_cap=True,
+                prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+            )
+            if required > cache.block_pool.get_num_free_blocks():
+                return normal
             request._das_local_hit = end
             request._das_repaired_tail = True
             return cache.create_kv_cache_blocks(selected), end, 0
@@ -522,7 +541,9 @@ def install():
                 raise ValueError("DMTP repair requires a common hit boundary")
             configure_cache(self.kv_cache_manager)
         elif local_for_cache(self.vllm_config, self.kv_cache_manager.kv_cache_config):
-            configure_local(self.kv_cache_manager)
+            configure_local(
+                self.kv_cache_manager, num_lookahead_tokens=self.num_lookahead_tokens
+            )
             _mark_local_repairs(self)
 
     setup._das_boundary = True
