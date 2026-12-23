@@ -14,8 +14,10 @@ Permanent weight processing remains in process_weights_after_loading on fresh lo
 
 The default uses the installed hipBLASLt library. For the four eligible
 N6144 projections the checkpoint loader selects a native transposed Lt
-plan to avoid unsupported channelwise layouts. The VERIFY replay has a
-dedicated M128 path. If automatic plan discovery returns no compatible
+plan for small rows. For M>96 automatic dispatch checks zero-workspace
+support and lets the native channelwise BLAS call choose the solution.
+VERIFY retains its dedicated M128 path
+and explicit bindings. If automatic plan discovery returns no compatible
 zero-workspace tile, the plugin warns and uses its local Triton INT8 kernel
 for that shape. It keeps native FP32 scaling order (`acc * (sA * sW)`)
 before BF16 conversion. This is separate from unsupported input handling

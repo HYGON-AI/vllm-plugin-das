@@ -287,6 +287,49 @@ def test_m128_shared_down_uses_smooth(monkeypatch):
     kernel.apply_prequantized.assert_not_called()
 
 
+@pytest.mark.parametrize("rows,expected", [
+    (32, 27223), (33, 27290), (64, 27290), (65, 27301), (96, 27301),
+    (97, None), (128, None), (144, None), (6144, None),
+])
+def test_automatic_blas_dispatch(monkeypatch, rows, expected):
+    import sys
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.parallel import minimax31_blas as blas
+
+    ids = (27097, 27278, 27301, 27290, 27223)
+    lib = SimpleNamespace(
+        create_plan=Mock(return_value=55), plan_count=lambda plan: len(ids),
+        solution_id=Mock(side_effect=lambda plan, i: ids[i]),
+        solution_workspace=lambda plan, i: 0, destroy_plan=Mock(),
+    )
+    lt = SimpleNamespace(_library=lambda _: lib, project=Mock())
+    monkeypatch.setitem(sys.modules, "lightop.minimax31_decode_lt", lt)
+    monkeypatch.setattr(blas, "_solution", blas._solution.__wrapped__)
+    q = torch.empty(rows, 8192, dtype=torch.int8, device="meta")
+    w = torch.empty(6144, 8192, dtype=torch.int8, device=q.device)
+    qs, ws = torch.ones(rows, 1, device=q.device), torch.ones(6144, 1, device=q.device)
+    native = Mock(return_value=(True, torch.empty(1, rows, 6144, device=q.device, dtype=torch.bfloat16)))
+    monkeypatch.setitem(sys.modules, "lightop._lmslim_native.quantize.quant_ops",
+                        SimpleNamespace(hipblaslt_w8a8_channelwise_gemm=native))
+
+    out = blas.native_mm(q, w.t(), qs, ws)
+    assert lib.create_plan.call_args.args[:3] == (6144, rows, 8192)
+    lib.destroy_plan.assert_called_once_with(55)
+    if expected is not None:
+        native.assert_not_called()
+        assert lt.project.call_args.args[-1] == expected
+    else:
+        # Even when 27278 is available, BLAS must choose the algorithm.
+        lt.project.assert_not_called()
+        lib.solution_id.assert_not_called()
+        native.assert_called_once()
+        a, b, *rest = native.call_args.args
+        assert a is q and b.shape == w.shape and b.is_contiguous()
+        assert rest == [qs, ws, rows, 6144, 8192, "NT", torch.bfloat16, None]
+        assert out.shape == (rows, 6144) and out.is_contiguous()
+
+
 def test_ignore_qkv_and_nonzero_workspace_solutions(monkeypatch):
     import sys
     from unittest.mock import Mock
@@ -307,6 +350,10 @@ def test_ignore_qkv_and_nonzero_workspace_solutions(monkeypatch):
     lib.create_plan = lambda *args: None
     assert blas._solution.__wrapped__(torch.device("cpu"), 79, 8192) is None
     assert lib.destroy_plan.call_count == 2
+    lib.create_plan = lambda *args: 56
+    lib.solution_workspace = lambda plan, idx: 4096
+    assert blas._solution.__wrapped__(torch.device("cpu"), 6144, 8192) is None
+    lib.destroy_plan.assert_called_with(56)
 
 
 def test_attention_rejects_qkv_solution(monkeypatch):
