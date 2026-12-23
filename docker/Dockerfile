@@ -12,8 +12,11 @@ FROM ${BASE_IMAGE}
 
 ENV ROCM_PATH=/opt/dtk
 
-RUN echo "source /opt/dtk/env.sh" >> ~/.bashrc && \
-    echo 'export LD_LIBRARY_PATH=/usr/local/lib/python3.10/dist-packages/amdsmi:$LD_LIBRARY_PATH' >> ~/.bashrc
+COPY requirements-hcu-management.txt /opt/hcu-management.txt
+RUN package="$(cut -d= -f1 /opt/hcu-management.txt)" && \
+    ln -s "/usr/local/lib/python3.10/dist-packages/$package" /opt/hcu-management && \
+    echo "source /opt/dtk/env.sh" >> ~/.bashrc && \
+    echo 'export LD_LIBRARY_PATH=/opt/hcu-management:$LD_LIBRARY_PATH' >> ~/.bashrc
 
 SHELL ["/bin/bash", "-c"]
 
@@ -60,7 +63,17 @@ ARG TORCH_VERSION
 RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
     && pip install --no-cache-dir ninja wheel setuptools \
     && pip install --no-cache-dir ray[data,train,tune,serve] -i https://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com \
-    && pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty \
+    && { log="$(pip install --no-cache-dir -r /opt/hcu-management.txt 2>&1)" || { \
+        status=$?; \
+        case "${log,,}" in \
+            *"401 unauthorized"*|*"403 forbidden"*|*"credentials not correct"*) reason="index authentication failed" ;; \
+            *"connection"*|*"timed out"*|*"certificate verify failed"*|*"name resolution"*) reason="network or TLS failure" ;; \
+            *"resolutionimpossible"*|*"conflicting dependencies"*) reason="dependency conflict" ;; \
+            *"no matching distribution"*|*"could not find a version"*) reason="no compatible distribution" ;; \
+            *"no space left"*) reason="insufficient disk space" ;; \
+            *) reason="installer failure" ;; \
+        esac; \
+        echo "HCU management dependency: $reason (pip exit $status)" >&2; exit "$status"; }; } \
     && pip install --no-cache-dir cupy \
     && das-install --pre vllm==${VLLM_VERSION} ${TORCH_TAG} \
     && das-install --pre vllm-hcu==${VLLM_VERSION} ${TORCH_TAG} \

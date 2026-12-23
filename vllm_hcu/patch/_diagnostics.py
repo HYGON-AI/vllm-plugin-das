@@ -1,0 +1,239 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+"""Keep import identifiers intact and normalize only HCU diagnostics."""
+
+import builtins
+import importlib
+import linecache
+import re
+from itertools import islice
+from json import JSONDecodeError
+from types import ModuleType, TracebackType
+
+_BACKEND = re.compile(
+    # Keep device indices and exception suffixes when masking a leading backend label.
+    r"(?<![a-z0-9])(?:lib)?(?:a[_.-]?m[_.-]?d(?:hip64|smi|gpu)?|d[_.-]?c[_.-]?u)",
+    re.IGNORECASE,
+)
+
+
+def display_path(value: object) -> str:
+    return _BACKEND.sub("<backend>", str(value))
+
+
+def _display_arg(value: object) -> object:
+    # Paths and nested containers can expose names via repr as well as str.
+    # Render only affected arguments, without changing the caller's objects.
+    if isinstance(value, str):
+        return display_path(value)
+    if _BACKEND.search(str(value)) or _BACKEND.search(repr(value)):
+        return display_path(value)
+    return value
+
+
+def _unsafe_type(exc: BaseException) -> bool:
+    # Tracebacks display the fully qualified type even for a neutral message.
+    cls = type(exc)
+    return bool(_BACKEND.search(f"{cls.__module__}.{cls.__qualname__}"))
+
+
+def _compatible_error(exc: Exception) -> Exception:
+    # Custom constructors may require state not present in args. Keep a
+    # catchable built-in category without running another custom constructor.
+    message = display_path(exc)
+    for cls in type(exc).__mro__:
+        if cls is Exception:
+            break
+        if cls.__module__ == "builtins" and getattr(builtins, cls.__name__, None) is cls:
+            try:
+                return cls(message)
+            except (TypeError, ValueError):
+                continue
+    return RuntimeError(message)
+
+
+def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
+    """Rebuild each visible exception with safe frames and sanitized notes."""
+    try:
+        error = _rebuild_error(exc, ancestors)
+        if _unsafe_type(error) or _BACKEND.search(str(error)):
+            error = _compatible_error(exc)
+    except Exception:
+        # Third-party constructors need not accept the original exception args.
+        error = _compatible_error(exc)
+    if hasattr(BaseException, "add_note"):
+        for note in getattr(exc, "__notes__", ()):
+            if isinstance(note, str):
+                BaseException.add_note(error, display_path(note))
+    # Copy each link separately. Reusing a traceback tail would also
+    # restore any excluded frames after the last safe call site.
+    frames = []
+    frame = exc.__traceback__
+    while frame is not None:
+        if not _unsafe_frame(frame):
+            frames.append(frame)
+        frame = frame.tb_next
+    for frame in reversed(frames):
+        error.__traceback__ = TracebackType(
+            error.__traceback__, frame.tb_frame, frame.tb_lasti, frame.tb_lineno
+        )
+    return error
+
+
+def _rebuild_error(exc: Exception, ancestors: set[int]) -> Exception:
+    if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
+        children = [safe_cause(child, _ancestors=ancestors) for child in exc.exceptions]
+        if not _unsafe_type(exc) and not _BACKEND.search(exc.message):
+            return exc.derive(children)
+        return builtins.ExceptionGroup(display_path(exc.message), children)
+    # Keep the closest built-in category for backend-defined exceptions.
+    kind = type(exc)
+    if _unsafe_type(exc):
+        kind = next(cls for cls in kind.__mro__ if cls.__module__ == "builtins")
+    # Codec offsets index the original bytes or text. Replacing a label in
+    # that payload changes the offending character (and can turn bytes into str).
+    if isinstance(exc, (UnicodeDecodeError, UnicodeEncodeError)):
+        return kind(display_path(exc.encoding), exc.object, exc.start, exc.end,
+                    display_path(exc.reason))
+    if isinstance(exc, UnicodeTranslateError):
+        return kind(exc.object, exc.start, exc.end, display_path(exc.reason))
+    if isinstance(exc, JSONDecodeError):
+        # args only contains the rendered message. doc and pos determine
+        # the exact line and column, including after a multibyte character.
+        return JSONDecodeError(display_path(exc.msg), exc.doc, exc.pos)
+    if isinstance(exc, SyntaxError):
+        # The formatter prints the full source path and line, even when
+        # str(exc) contains only the basename. Preserve the original span.
+        message = display_path(exc.msg) if exc.msg is not None else None
+        if exc.filename is None and exc.text is None and exc.lineno is None:
+            return kind(message)
+        filename = display_path(exc.filename) if exc.filename is not None else None
+        text = display_path(exc.text) if exc.text is not None else None
+        location = (filename, exc.lineno, exc.offset, text, exc.end_lineno, exc.end_offset)
+        return kind(message, location)
+    if isinstance(exc, ImportError):
+        kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
+        return kind(display_path(exc), name=exc.name, path=exc.path)
+    if isinstance(exc, OSError):
+        # HTTPError and other external subclasses have incompatible signatures.
+        if kind.__module__ != "builtins":
+            kind = OSError
+        if exc.errno is None:
+            return kind(display_path(exc))
+        # str(exc) already includes errno and filename. Format each field once.
+        args = [exc.errno, display_path(exc.strerror)]
+        if exc.filename is not None:
+            args.append(display_path(exc.filename))
+        if exc.filename2 is not None:
+            args.extend((None, display_path(exc.filename2)))
+        return kind(*args)
+    if isinstance(exc, NameError):
+        # A name lookup on the replacement traceback can suggest another
+        # symbol. Keep the error category and message, not the lookup key.
+        return kind(display_path(exc))
+    if isinstance(exc, AttributeError):
+        # Do not let traceback formatting look up candidates on the original object.
+        return AttributeError(display_path(exc), name=exc.name)
+    if isinstance(
+        exc, (ValueError, TypeError, LookupError, RuntimeError, AssertionError,
+              MemoryError, EOFError, ArithmeticError)
+    ):
+        return kind(*(_display_arg(a) for a in exc.args))
+    return _compatible_error(exc)
+
+
+def _visible_cause(exc: BaseException) -> BaseException | None:
+    if exc.__cause__ is not None:
+        return exc.__cause__
+    return None if exc.__suppress_context__ else exc.__context__
+
+
+def _clean_error(exc: Exception, ancestors: set[int] | None) -> Exception:
+    # Detach every visible link. An implicit context would be overwritten
+    # when raising inside an except block, so make it an explicit cause.
+    seen = set(ancestors or ())
+    seen.add(id(exc))
+    head = tail = _copy_error(exc, seen)
+    cause = _visible_cause(exc)
+    while isinstance(cause, Exception) and id(cause) not in seen:
+        seen.add(id(cause))
+        tail.__cause__ = _copy_error(cause, seen)
+        tail = tail.__cause__
+        cause = _visible_cause(cause)
+    return head
+
+
+def _unsafe_frame(tb: TracebackType) -> bool:
+    code = tb.tb_frame.f_code
+    if _BACKEND.search(code.co_filename) or _BACKEND.search(code.co_name):
+        return True
+    start = end = tb.tb_lineno
+    if hasattr(code, "co_positions") and tb.tb_lasti >= 0:
+        # Match traceback's instruction span (two bytes per code unit on CPython).
+        position = next(islice(code.co_positions(), tb.tb_lasti // 2, None), None)
+        if position is not None:
+            start = position[0] or start
+            end = position[1] or start
+    return bool(start) and any(
+        _BACKEND.search(linecache.getline(code.co_filename, number, tb.tb_frame.f_globals))
+        for number in range(start, (end or start) + 1)
+    )
+
+
+def safe_cause(exc: BaseException, *, _ancestors: set[int] | None = None) -> BaseException:
+    """Check visible causes, nested groups, notes and frame names before logging."""
+    if not isinstance(exc, Exception):
+        return exc
+    pending = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if _ancestors and id(current) in _ancestors:
+            return _clean_error(exc, _ancestors)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if _unsafe_type(current):
+            return _clean_error(exc, _ancestors)
+        if isinstance(current, SyntaxError) and any(
+            _BACKEND.search(field) for field in (current.filename, current.text) if field
+        ):
+            return _clean_error(exc, _ancestors)
+        # Even a neutral lookup can suggest a backend-qualified sibling.
+        # Avoid calling arbitrary __dir__ implementations to predict suggestions.
+        if isinstance(current, NameError) and current.name is not None:
+            return _clean_error(exc, _ancestors)
+        if isinstance(current, ImportError) and getattr(current, "name_from", None) is not None:
+            # Rebuilding preserves name/path without the from-import hint.
+            return _clean_error(exc, _ancestors)
+        if isinstance(current, AttributeError) and current.obj is not None:
+            return _clean_error(exc, _ancestors)
+        frame = current.__traceback__
+        while frame is not None:
+            if _unsafe_frame(frame):
+                return _clean_error(exc, _ancestors)
+            frame = frame.tb_next
+        if _BACKEND.search(str(current)) or any(
+            _BACKEND.search(str(note)) for note in getattr(current, "__notes__", ())
+        ):
+            return _clean_error(exc, _ancestors)
+        if isinstance(current, getattr(builtins, "ExceptionGroup", ())):
+            pending.extend(current.exceptions)
+        cause = _visible_cause(current)
+        if cause is not None:
+            pending.append(cause)
+    return exc
+
+
+def check_failure(exc: BaseException) -> None:
+    error = safe_cause(exc)
+    if error is not exc:
+        raise error from error.__cause__
+
+
+def import_target(name: str) -> ModuleType:
+    try:
+        return importlib.import_module(name)
+    except Exception as exc:
+        check_failure(exc)
+        raise

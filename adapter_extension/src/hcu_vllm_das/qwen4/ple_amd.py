@@ -12,7 +12,6 @@ from torch import nn
 from transformers import Qwen4ExpTextConfig
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_etp_group, get_tp_group
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
 )
@@ -31,7 +30,8 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
 from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
 from vllm.utils.math_utils import round_up
 
-logger = init_logger(__name__)
+from .ple_ngram import forward as _ngram_forward
+from .ple_ngram import guard_ple_init, log_ple_init
 
 _PLE_CHECKPOINT_LOAD = ContextVar("qwen4_ple_checkpoint_load", default=None)
 
@@ -198,6 +198,7 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
         # Keep the public base class for isinstance checks during loading.
         return ple_layer.Qwen4ExpPLEPinnedHostEmbedding
 
+    @guard_ple_init
     def __init__(
         self,
         config: Qwen4ExpTextConfig,
@@ -301,71 +302,11 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
             data_parallel_rank=data_parallel_rank,
             reduce_results=not self.use_reduce_scatter,
         )
-        logger.info(
-            "Initialized PLE embedding %s: "
-            "quantization_config=%s, quantization_method=%s, "
-            "weight_dtype=%s, weight_device=%s, pinned=%s",
-            embedding_prefix,
-            type(quant_config).__name__,
-            type(embedding_quant_method).__name__,
-            self.ngram_embedding.weight.dtype,
-            self.ngram_embedding.weight.device,
-            self.ngram_embedding.weight.is_pinned(),
+        log_ple_init(
+            embedding_prefix, quant_config, embedding_quant_method, self.ngram_embedding.weight
         )
 
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        ngram_context: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return full embeddings or a token shard after combining vocabulary owners."""
-        input_ids = input_ids.reshape(-1)
-        if self._lookahead:
-            ids, self._pending_ids = self._pending_ids, None
-            mlp, self._previous_mlp = self._previous_mlp, None
-            if ids is None or mlp is None or ids.shape[0] != input_ids.shape[0]:
-                raise RuntimeError("Missing or mismatched Qwen4Exp PLE lookahead")
-            table = self.ngram_embedding
-            output = torch.ops.vllm.hcu_ple_finish(
-                ids, mlp, self.layer_name, self.embedding_dim,
-                table.embedding_method.lookup_dtype(table),
-            )
-            return self._sp_shard_embeddings(output) if self.use_sequence_parallel else output
-        ngram_ids = input_ids.new_empty(
-            (input_ids.shape[0], self.ngram_heads), dtype=torch.int64
-        )
-        torch.ops.vllm.qwen4_exp_amd_ple_ngram_ids(
-            input_ids,
-            query_start_loc,
-            ngram_context,
-            ngram_ids,
-            self.layer_name,
-        )
-        embedding = self.ngram_embedding
-        if embedding.supports_prefetch:
-            output = ngram_ids.new_empty(
-                (ngram_ids.shape[0], self.embedding_dim),
-                dtype=embedding.embedding_method.lookup_dtype(embedding),
-            )
-            torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding_pinned(
-                ngram_ids,
-                output,
-                self.layer_name,
-            )
-        else:
-            output = ngram_ids.new_empty(
-                (ngram_ids.shape[0], self.embedding_dim),
-                dtype=embedding.params_dtype,
-            )
-            torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding(
-                ngram_ids,
-                output,
-                self.layer_name,
-            )
-        if not self.use_sequence_parallel:
-            return output
-        return self._sp_shard_embeddings(output)
+    forward = _ngram_forward
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         with ple_checkpoint_loading(self):

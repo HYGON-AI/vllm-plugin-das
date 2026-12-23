@@ -12,7 +12,7 @@ class VisibleNamingTests(unittest.TestCase):
         expected = {
             "adapter_extension/src/hcu_vllm_das/quantization/minimax31.py":
                 "expected exactly one MiniMax M3 model scratch owner",
-            "adapter_extension/src/hcu_vllm_das/qwen4/ple_amd.py":
+            "adapter_extension/src/hcu_vllm_das/qwen4/ple_ngram.py":
                 "Initialized PLE embedding %s: ",
             "vllm_hcu/model_executor/layers/fused_moe/megamoe_runtime.py":
                 "in the serving environment using the HCU/HIP instructions at ",
