@@ -470,3 +470,24 @@ def test_loader_typo_does_not_suggest_backend(tmp_path, monkeypatch, error_type)
     else:
         assert caught.value.name == module.__name__
         assert getattr(caught.value, "name_from", None) is None
+
+
+@pytest.mark.skipif(not hasattr(BaseException, "add_note"), reason="requires Python 3.11")
+def test_patch_preserves_sanitized_notes_and_causes():
+    cause = OSError(2, "load failed")
+    cause.add_note(f"{TARGET_MODULE}: missing config.json")
+    failure = RuntimeError("initialization failed")
+    failure.add_note("check node 3")
+    failure.add_note(f"while importing {TARGET_MODULE}")
+
+    def apply():
+        raise failure from cause
+
+    with pytest.raises(RuntimeError) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply, registry=PatchRegistry())
+    error = caught.value
+    assert error.__notes__ == ["check node 3", f"while importing {display_path(TARGET_MODULE)}"]
+    assert error.__cause__.__notes__ == [f"{display_path(TARGET_MODULE)}: missing config.json"]
+    assert cause.__notes__ == [f"{TARGET_MODULE}: missing config.json"]
+    output = "".join(traceback.format_exception(error))
+    assert "missing config.json" in output and TARGET_MODULE not in output
