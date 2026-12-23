@@ -18,9 +18,23 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+def _hip_symbol(library, name):
+    try:
+        return getattr(library, name)
+    except AttributeError:
+        raise RuntimeError(f"Missing HIP runtime symbol: {name}") from None
+
+
 class _HipRuntime:
     def __init__(self):
-        path = ctypes.util.find_library('amdhip64') or 'libamdhip64.so'
+        library_name = 'amdhip64'
+        try:
+            path = ctypes.util.find_library(library_name) or f'lib{library_name}.so'
+        except OSError as exc:
+            message = "Cannot locate the HIP runtime: library search failed"
+            if exc.errno is not None:
+                raise OSError(exc.errno, message) from None
+            raise OSError(message) from None
         try:
             self.lib = ctypes.CDLL(path)
         except OSError as exc:
@@ -45,16 +59,33 @@ class _HipRuntime:
             else:
                 reason = "dynamic loader failure"
             message = f"Cannot load the HIP runtime: {reason}"
+            # Keep SONAMEs, missing symbols and ABI versions, never complete paths.
+            import re
+
+            fields = re.findall(
+                r"(?:(?<![\w+.-])([a-z0-9_][\w+.-]*\.so(?:\.[0-9]+)*)"
+                r"|(?:undefined symbol|symbol not found)\s*:\s*['\"\x60]?([a-z_$][\w$@.]*)"
+                r"|\bversion\s+['\"\x60]([\w.-]+)"
+                r"|\bversion\s+([a-z][a-z0-9_]*_[0-9]+(?:\.[0-9]+)*))"
+                r"(?=$|[\s,;:'\")\x60])",
+                str(exc),
+                flags=re.IGNORECASE | re.ASCII,
+            )
+            # Filter backend labels even when embedded in a name or separated by punctuation.
+            private = re.compile(r"a[_.-]?m[_.-]?d|d[_.-]?c[_.-]?u", re.IGNORECASE)
+            tokens = [token for row in fields for token in row if token and not private.search(token)]
+            if tokens:
+                message += " (" + ", ".join(dict.fromkeys(tokens)) + ")"
             if exc.errno is not None:
                 raise OSError(exc.errno, message) from None
             raise OSError(message) from None
-        self._register = self.lib.hipHostRegister
+        self._register = _hip_symbol(self.lib, 'hipHostRegister')
         self._register.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint)
         self._register.restype = ctypes.c_int
-        self._unregister = self.lib.hipHostUnregister
+        self._unregister = _hip_symbol(self.lib, 'hipHostUnregister')
         self._unregister.argtypes = (ctypes.c_void_p,)
         self._unregister.restype = ctypes.c_int
-        self._pointer = self.lib.hipHostGetDevicePointer
+        self._pointer = _hip_symbol(self.lib, 'hipHostGetDevicePointer')
         self._pointer.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint)
         self._pointer.restype = ctypes.c_int
 

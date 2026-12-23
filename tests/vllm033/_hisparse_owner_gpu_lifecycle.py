@@ -68,11 +68,32 @@ def hip():
         else:
             reason = "dynamic loader failure"
         message = f"Cannot load the HIP runtime: {reason}"
+        # Keep SONAMEs, missing symbols and ABI versions, never complete paths.
+        import re
+
+        fields = re.findall(
+            r"(?:(?<![\w+.-])([a-z0-9_][\w+.-]*\.so(?:\.[0-9]+)*)"
+            r"|(?:undefined symbol|symbol not found)\s*:\s*['\"\x60]?([a-z_$][\w$@.]*)"
+            r"|\bversion\s+['\"\x60]([\w.-]+)"
+            r"|\bversion\s+([a-z][a-z0-9_]*_[0-9]+(?:\.[0-9]+)*))"
+            r"(?=$|[\s,;:'\")\x60])",
+            str(exc),
+            flags=re.IGNORECASE | re.ASCII,
+        )
+        # Filter backend labels even when embedded in a name or separated by punctuation.
+        private = re.compile(r"a[_.-]?m[_.-]?d|d[_.-]?c[_.-]?u", re.IGNORECASE)
+        tokens = [token for row in fields for token in row if token and not private.search(token)]
+        if tokens:
+            message += " (" + ", ".join(dict.fromkeys(tokens)) + ")"
         if exc.errno is not None:
             raise OSError(exc.errno, message) from None
         raise OSError(message) from None
     bus = ctypes.create_string_buffer(64)
-    assert library.hipDeviceGetPCIBusId(bus, 64, 0) == 0
+    try:
+        get_bus_id = library.hipDeviceGetPCIBusId
+    except AttributeError:
+        raise RuntimeError("Missing HIP runtime symbol: hipDeviceGetPCIBusId") from None
+    assert get_bus_id(bus, 64, 0) == 0
     if standalone:
         assert bus.value.decode().lower() == "0000:5e:00.0"
     assert torch.version.hip and torch.cuda.device_count() == 1
