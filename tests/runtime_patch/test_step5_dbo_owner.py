@@ -287,3 +287,32 @@ def test_dbo_missing_runtime_symbol(monkeypatch, missing):
         hooks["_patch_thread_device"]()
     assert private_path not in "".join(traceback.format_exception(caught.value))
     assert Context.__enter__ is original
+
+
+@pytest.mark.parametrize(
+    ("detail", "expected"),
+    [
+        ("libnuma.so.1: cannot open shared object file: No such file or directory", "libnuma.so.1"),
+        ("undefined symbol: hipMemAddressReserve", "hipMemAddressReserve"),
+        ("libstdc++.so.6: version 'GLIBCXX_3.4.32' not found", "GLIBCXX_3.4.32"),
+    ],
+)
+def test_hip_loader_diagnostic_keeps_public_detail(monkeypatch, detail, expected):
+    import ctypes
+    import traceback
+
+    hooks = _load_functions("vllm_hcu/v1/hcu_dbo.py", {"_patch_thread_device"}, {})
+    module = ModuleType("vllm.v1.worker.ubatching")
+    module.UBatchContext = SimpleNamespace(__enter__=None)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    def unavailable(path):
+        raise OSError(22, f"/private/{path}: {detail}")
+
+    monkeypatch.setattr(ctypes, "CDLL", unavailable)
+    with pytest.raises(OSError) as caught:
+        hooks["_patch_thread_device"]()
+    assert caught.value.errno == 22
+    assert expected in str(caught.value)
+    output = "".join(traceback.format_exception(caught.value))
+    assert "/private/" not in output
