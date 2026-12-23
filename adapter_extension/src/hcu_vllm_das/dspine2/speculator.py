@@ -17,16 +17,23 @@ from .model import GDN_LAYERS, QSA_LAYERS, TAPS, Qwen4DSpine2DraftModel
 logger = init_logger(__name__)
 
 
+_TAIL_GRAPH = "VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH"
+
+
+def _draft_graphs_enabled():
+    return (
+        qwen4_optional_ops_enabled()
+        and _flag("VLLM_HCU_DSPINE2_GRAPH", default=True)
+        and _flag(_TAIL_GRAPH, default=True)
+    )
+
+
 def _tail_graph_enabled(device):
-    if (
-        not qwen4_optional_ops_enabled()
-        or device.type != "cuda"
-        or not _flag("VLLM_HCU_DSPINE2_GRAPH", default=True)
-    ):
+    if device.type != "cuda" or not _draft_graphs_enabled():
         return False
-    override = os.getenv("VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH")
-    if override is not None:
-        return override == "1"
+    # An explicit true opts into tail graphs beyond the default architecture.
+    if _TAIL_GRAPH in os.environ:
+        return True
     props = torch.cuda.get_device_properties(device)
     return getattr(props, "gcnArchName", "").split(":")[0] == "gfx936"
 
@@ -118,9 +125,7 @@ class DSpine2Speculator(DraftModelSpeculator):
             cudagraph_mode != CUDAGraphMode.NONE
             and not self.vllm_config.model_config.enforce_eager
             and not self.speculative_config.enforce_eager
-            and qwen4_optional_ops_enabled()
-            and os.getenv("VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH") != "0"
-            and _flag("VLLM_HCU_DSPINE2_GRAPH", default=True)
+            and _draft_graphs_enabled()
         )
 
     def init_cudagraph_manager(self, cudagraph_mode):

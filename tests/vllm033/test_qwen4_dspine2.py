@@ -52,6 +52,8 @@ def test_embedding_reduction_preserves_rows(n):
     [
         ("gfx936:sramecc+", None, None, True),
         ("gfx936", "0", None, False),
+        ("gfx936", " On ", None, True),
+        ("gfx936", " OFF ", None, False),
         ("gfx936", None, "0", False),
         ("gfx936", "1", "false", False),
         ("gfx938", None, "1", False),
@@ -490,25 +492,37 @@ def test_draft_qsa_read_vs_torch(dtype):
     # Non-contiguous pages, padding, repeated sink tokens and sparse holes.
     kv = torch.randn(6, 2304, 2, 512, device=device).to(torch.float8_e5m2)
     kv = kv.transpose(1, 2)[::2].view(dtype)
-    lens = torch.tensor([1, 2048, 2049, 4608, 5300, 5200, 3000, 5000], device=device)
+    lens = torch.tensor(
+        [1, 2048, 2049, 4608, 5300, 5200, 3000, 5000], device=device
+    ).repeat(2)
     table = (
         torch.tensor([[2, 1, 0, -1]], device=device, dtype=torch.int32)
-        .expand(8, -1)
+        .expand(16, -1)
         .clone()
     )
     table[3, 1] = -1
-    raw = torch.arange(2051, dtype=torch.int32, device=device).repeat(8, 1)
+    raw = torch.arange(2051, dtype=torch.int32, device=device).repeat(16, 1)
     raw[:, 4:7] = raw[:, :3]
     raw[4].fill_(-1)
     raw[6, 800:] = -1
     k = torch.tensor(0.137, device=device)
     v = torch.tensor([1.834], device=device)
-    for n in (1, 2, 4, 8):
+    for n in (1, 2, 4, 8, 16):
         expected = gather_qsa(
             kv, table[:n], selected_positions(raw[:n], lens[:n]), k, v
         )
         actual = read(kv, table[:n], raw[:n], lens[:n], k, v)
+        assert actual is not None
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = read(kv, table, raw, lens, k, v)
+    raw[15].fill_(-1)
+    lens[8] = 5300
+    graph.replay()
+    expected = gather_qsa(kv, table, selected_positions(raw, lens), k, v)
+    torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+    assert read(kv, table[:9], raw[:9], lens[:9], k, v) is None
     assert read(kv, table, raw, lens, None, v) is None
     assert read(kv, table, raw[:, :-1], lens, k, v) is None
     assert read(kv, table, raw, lens, k, v.cpu()) is None
@@ -657,6 +671,10 @@ def test_hip_vocab(monkeypatch):
         ("0", "1", "1", False),
         ("1", "0", "1", False),
         ("1", "1", "0", False),
+        ("1", "yes", " OFF ", False),
+        ("on", "1", "false", False),
+        ("1", "1", "No", False),
+        ("1", "1", " TRUE ", True),
     ],
 )
 def test_exact_graph_has_one_owner(monkeypatch, master, graph, tail, enabled):

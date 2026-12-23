@@ -691,3 +691,38 @@ def test_dspine_compact_mixed_accept_order(monkeypatch):
     replay.record(NS(num_spec_decodes=0, num_prefills=2))
     replay.finish(torch.tensor([0, 1]), 0, None, 2304)
     assert len(received) == 1
+
+
+def test_dspine_intermediate_prefill_commits_only_real_extension(monkeypatch):
+    from hcu_vllm_das.qwen4_gdn_replay import _Replay
+    from hcu_vllm_das.qwen4_replay7 import CompactReplay
+
+    replay = CompactReplay.__new__(CompactReplay)
+    replay.rows = torch.ones(2, 5, 5)
+    received = []
+    monkeypatch.setattr(
+        _Replay,
+        "finish",
+        lambda self, mapping, counts, *args: received.append(
+            (mapping.tolist(), counts.tolist())
+        ),
+    )
+    # Plain prefill, intermediate extension, decode, final extension, padding.
+    flags = torch.tensor([False, True, False, True, False]).numpy()
+    replay.begin(NS(prefill_runs_as_decode_np=flags))
+    replay.record(
+        NS(
+            num_spec_decodes=4,
+            num_prefills=1,
+            spec_sequence_masks_cpu=torch.tensor([False, True, True, True, True]),
+        )
+    )
+    sampled = torch.tensor([0, 0, 7, 1, 0])
+    mapping = torch.tensor([3, 0, 1, 2, -1])
+    replay.finish(mapping, sampled, torch.zeros(5), 2304)
+    assert received == [([0, 1, 2, -1], [1, 7, 1, 0])]
+    assert sampled.tolist() == [0, 0, 7, 1, 0]
+    replay.begin(NS(prefill_runs_as_decode_np=None))
+    replay.record(NS(num_spec_decodes=5, num_prefills=0))
+    replay.finish(mapping, sampled, torch.zeros(5), 2304)
+    assert received[-1] == (mapping.tolist(), sampled.tolist())

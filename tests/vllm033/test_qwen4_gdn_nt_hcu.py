@@ -253,7 +253,7 @@ def test_dspine_replay7_graph_and_prefix(monkeypatch, tmp_path):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         run(**inputs, replay=layer._hcu_gdn_replay)
-    for offset in range(9):
+    for offset in range(10):
         inputs["raw_qkv"].normal_()
         direct = inputs.copy()
         direct["out"] = inputs["out"].clone()
@@ -267,17 +267,28 @@ def test_dspine_replay7_graph_and_prefix(monkeypatch, tmp_path):
         if offset == 8:
             # The last two verification sequences are short and padded.
             inputs["cu_seqlens"][-2:].fill_(51)
+        if offset == 9:
+            # One real intermediate prompt token and one padding row.
+            inputs["cu_seqlens"][-2:].fill_(49)
         run(**direct)
         original = state.clone()
-        replay.begin(None)
+        flags = torch.zeros(8, dtype=torch.bool)
+        flags[6] = offset == 9
+        replay.begin(NS(prefill_runs_as_decode_np=flags.numpy()))
         graph.replay()
         torch.testing.assert_close(state, original, rtol=0, atol=0)
         used = counts.clone()
         if offset == 8:
             used[-2:] = torch.tensor([3, 0], device=device)
+        if offset == 9:
+            used[-2:] = 0
+            offset = 0  # The intermediate token also crosses a checkpoint.
         computed = torch.full_like(counts, 2304 + offset)
         replay.record(NS(num_spec_decodes=8, num_prefills=0))
         replay.finish(mapping, used, computed, 2304)
+        if flags[6]:
+            assert used[6].item() == 0
+            used[6] = 1
         torch.testing.assert_close(inputs["out"], direct["out"], rtol=0, atol=0)
         torch.testing.assert_close(
             inputs["conv_state"][1:9], direct["conv_state"][slots[:, 0]], rtol=0, atol=0

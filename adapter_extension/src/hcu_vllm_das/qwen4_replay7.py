@@ -95,6 +95,7 @@ class CompactReplay(_Replay):
     def begin(self, batch):
         self.active = False
         self.order = None
+        self.prefill_extension = getattr(batch, "prefill_runs_as_decode_np", None)
         self.rows.zero_()
 
     def record(self, meta):
@@ -113,6 +114,14 @@ class CompactReplay(_Replay):
     def finish(self, mapping, sampled, computed, block_size):
         if not self.active:
             return
+        # V2 can route one prompt token (plus placeholder drafts) through
+        # verification. An intermediate chunk advances SSM without sampling.
+        # Correct only replay counts in request order, before mixed packing.
+        mask = self.prefill_extension
+        if mask is not None and mask.any() and isinstance(sampled, torch.Tensor):
+            extension = torch.from_numpy(mask).to(sampled.device, non_blocking=True)
+            counts = sampled[: mapping.numel()]
+            sampled = torch.where(extension & (counts == 0), 1, counts)
         if self.order is not None:
             mapping = mapping.index_select(0, self.order)
             sampled = sampled.index_select(0, self.order)

@@ -66,7 +66,7 @@ def _read(
 def read(cache, table, raw, lengths, ks, vs):
     n = len(lengths)
     if not (
-        0 < n <= 8
+        (0 < n <= 8 or n == 16)
         and raw.shape == (n, 2051)
         and lengths.shape == (n,)
         and raw.dtype in (torch.int32, torch.int64)
