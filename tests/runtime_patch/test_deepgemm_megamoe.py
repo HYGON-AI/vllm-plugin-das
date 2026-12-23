@@ -51,6 +51,16 @@ def test_tp_slices_preserve_every_row_and_empty_ranks_participate(adapter, monke
     weights = torch.ones(rows, 2)
     results, calls = [], []
     chunks = (rows + 3) // 4
+    # Poison the local output so missing zero-fill cannot pass by chance.
+    empty = torch.empty
+
+    def empty_output(*args, **kwargs):
+        tensor = empty(*args, **kwargs)
+        if tensor.shape == (chunks, 8) and tensor.dtype == torch.bfloat16:
+            tensor.fill_(float("nan"))
+        return tensor
+
+    monkeypatch.setattr(torch, "empty", empty_output)
     for rank in range(4):
         method = adapter.DeepGemmMegaMoEMethod(
             NS(experts_per_token=2, activation="swiglustep" if decode else "silu", hidden_dim=8), None
@@ -78,14 +88,22 @@ def test_tp_slices_preserve_every_row_and_empty_ranks_participate(adapter, monke
         mega.mega_moe_preprocess, mega.fp8_mega_moe = preprocess, run
         def gather(tensors, sizes):
             assert sizes == [chunks] * 4
+            # Inspect the full send buffer before apply trims the gather.
+            assert tensors[0].shape == (chunks, 8)
             results.append(tensors[0].clone())
-            return [torch.zeros(chunks * 4, 8, dtype=torch.bfloat16)]
+            # Supply the other ranks from the reference and the current
+            # rank from the real local buffer, including its padding.
+            gathered = x.new_zeros(chunks * 4, 8)
+            gathered[:rows].copy_(x)
+            gathered[rank * chunks:(rank + 1) * chunks].copy_(tensors[0])
+            return [gathered]
         method._gather = NS(gather=gather)
-        assert method.apply(_packed_layer(clamp), x, weights, ids).shape == x.shape
+        output = method.apply(_packed_layer(clamp), x, weights, ids)
+        torch.testing.assert_close(output, x)
     assert len(calls) == 4
-    torch.testing.assert_close(torch.cat(results)[:rows], x)
-    if chunks * 4 > rows:
-        assert (torch.cat(results)[rows:] == 0).all()
+    padding = torch.cat(results)[rows:]
+    assert padding.shape == (chunks * 4 - rows, 8)
+    assert (padding == 0).all()
 
 
 @pytest.mark.parametrize("layout", [

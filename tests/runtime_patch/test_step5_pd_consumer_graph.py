@@ -30,6 +30,7 @@ def test_graph_replay_reads_new_imports_and_reused_pending_rows():
     manager = aux.Step5AuxManager(worker, {'layer': SimpleNamespace(state=state, slot=0)}, {'layer': cache})
     pointers = tuple(t.data_ptr() for t in (state.summary, state.pending_key, state.pending_z))
     summary_ids = torch.zeros(1, dtype=torch.int64, device='cuda')
+    imported_rows = torch.zeros_like(summary_ids)
     graph = None;rows_seen = set();schedule_pointer = None
     # Revisit physical blocks after different-length prompts, including both
     # sides of region/page boundaries. No Python indexer runs during replay.
@@ -49,6 +50,7 @@ def test_graph_replay_reads_new_imports_and_reused_pending_rows():
         state.summary[0, slot].copy_(torch.full((1,32), i + 1, device='cuda').to(torch.float8_e4m3fn))
         manager.finish_pulls({request_id}, set())
         summary_ids.fill_(slot)
+        imported_rows.fill_(row)
         table_cpu = torch.tensor([blocks], dtype=torch.int32)
         starts = torch.tensor([0,4], dtype=torch.int32)
         md = SimpleNamespace(num_decodes=1, num_decode_tokens=4,
@@ -66,12 +68,24 @@ def test_graph_replay_reads_new_imports_and_reused_pending_rows():
             with torch.cuda.graph(graph):
                 seen_k = state.pending_key.index_select(1, schedule.pending_in)
                 seen_z = state.pending_z.index_select(1, schedule.pending_in)
+                imported_k = state.pending_key.index_select(1, imported_rows)
+                imported_z = state.pending_z.index_select(1, imported_rows)
                 seen_summary = state.summary[0].view(torch.uint8).index_select(0, summary_ids)
         graph.replay();torch.cuda.synchronize()
-        head = tokens % 8
-        expected_k = torch.zeros_like(seen_k);expected_z = torch.zeros_like(seen_z)
-        expected_k[:, :, :head].fill_(i + 1);expected_z[:, :, :head].fill_(i + 11)
-        assert torch.equal(seen_k, expected_k) and torch.equal(seen_z, expected_z)
+        # Check the imported row even when the last region was filled exactly.
+        expected_k = torch.zeros_like(imported_k)
+        expected_z = torch.zeros_like(imported_z)
+        expected_k[:, :, :length].fill_(i + 1)
+        expected_z[:, :, :length].fill_(i + 11)
+        assert torch.equal(imported_k, expected_k) and torch.equal(imported_z, expected_z)
+        # The following decode step resumes only a partial region. At 8/16
+        # tokens it starts a new region and must not reuse the completed head.
+        if length == 8:
+            assert schedule.pending_in.item() == state.pending_trash_row
+            assert not seen_k.count_nonzero() and not seen_z.count_nonzero()
+        else:
+            assert schedule.pending_in.item() == row
+            assert torch.equal(seen_k, expected_k) and torch.equal(seen_z, expected_z)
         assert torch.equal(seen_summary, state.summary[0,slot:slot+1].view(torch.uint8))
         assert state._spec_raw.data_ptr() == schedule_pointer
         assert tuple(t.data_ptr() for t in (state.summary,state.pending_key,state.pending_z)) == pointers
