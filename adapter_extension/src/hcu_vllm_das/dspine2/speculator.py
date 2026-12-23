@@ -9,7 +9,8 @@ from safetensors.torch import load_file
 from vllm.logger import init_logger
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
-from ..environment import qwen4_optional_ops_enabled
+from ..environment import _flag, qwen4_optional_ops_enabled
+from .graph import DraftGraphs, DraftInputs
 from .memory import advance_boundary, gather_qsa, selected_positions, ssm_slots
 from .model import GDN_LAYERS, QSA_LAYERS, TAPS, Qwen4DSpine2DraftModel
 
@@ -17,7 +18,11 @@ logger = init_logger(__name__)
 
 
 def _tail_graph_enabled(device):
-    if not qwen4_optional_ops_enabled() or device.type != "cuda":
+    if (
+        not qwen4_optional_ops_enabled()
+        or device.type != "cuda"
+        or not _flag("VLLM_HCU_DSPINE2_GRAPH", default=True)
+    ):
         return False
     override = os.getenv("VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH")
     if override is not None:
@@ -42,10 +47,12 @@ def _chunks(n, limit, *, exact_graphs=False):
 
 
 class DSpine2Speculator(DraftModelSpeculator):
+    draft_graphs = None
     num_query_per_req = 8
     _chunk_limit = 2
     _read_qsa = None
     _exact_graphs = False
+    _capture_local = False
 
     def load_draft_model(self, target_model, target_attn_layer_names):
         lm = getattr(target_model, "language_model", target_model)
@@ -90,16 +97,72 @@ class DSpine2Speculator(DraftModelSpeculator):
     ):
         # No draft cache or draft metadata builders. propose reads target metadata.
         self.model_state = model_state
+        # A prefix hit / PD import can start at nonzero positions. Clear the
+        # missing taps on slot reuse even if the new request skips prefill.
+        if getattr(model_state, "_dspine2_reset", False):
+            return
+        add = model_state.add_request
+
+        def add_request(req_index, new_req_data):
+            for pool in self.boundaries.values():
+                pool[req_index].zero_()
+            return add(req_index, new_req_data)
+
+        model_state.add_request = add_request
+        model_state._dspine2_reset = True
+
+    def _graphs_enabled(self, cudagraph_mode):
+        from vllm.config.compilation import CUDAGraphMode
+
+        return (
+            cudagraph_mode != CUDAGraphMode.NONE
+            and not self.vllm_config.model_config.enforce_eager
+            and not self.speculative_config.enforce_eager
+            and qwen4_optional_ops_enabled()
+            and os.getenv("VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH") != "0"
+            and _flag("VLLM_HCU_DSPINE2_GRAPH", default=True)
+        )
 
     def init_cudagraph_manager(self, cudagraph_mode):
-        # Target replay is managed by Core. The draft captures during profiling.
-        pass
+        from vllm.config.compilation import CUDAGraphMode
 
+        self.draft_graphs = None
+        self._capture_local = False
+        if self._graphs_enabled(cudagraph_mode):
+            # Only one manager may capture a given draft forward. The packed
+            # gfx936 path stages exact shapes, including the 16-request graph.
+            if self._exact_graphs:
+                self._capture_local = True
+                return
+            self.draft_graphs = DraftGraphs(
+                self.vllm_config, self.device, CUDAGraphMode.FULL_DECODE_ONLY, 8
+            )
+        else:
+            if self._exact_graphs and getattr(self, "model", None) is not None:
+                self.model._full.clear()
+            logger.info("DSpine2 eager draft, target graph mode %s", cudagraph_mode)
+
+    @torch.inference_mode()
     def capture(self):
-        pass
+        if self._capture_local:
+            # Explicit KV capacity can skip the initial memory profile.
+            limit = next(
+                _chunks(self.max_num_reqs, self._chunk_limit, exact_graphs=True)
+            ).stop
+            if limit not in self.model._full:
+                self._profile(limit)
+        elif self.draft_graphs is not None:
+            self.draft_graphs.capture_draft(self.model, min(8, self.max_num_reqs))
+            logger.info(
+                "DSpine2 captured HIP graphs, request buckets %s",
+                self.draft_graphs.sizes,
+            )
 
     def _profile(self, n):
-        # Profile the same peak workspace before target cache allocation.
+        if not self._capture_local:
+            return DraftInputs(n, self.device).forward(self.model, n)
+
+        # The exact graph clones each layer input. Reuse one profiling buffer.
         def zeros(*shape, dtype=torch.bfloat16):
             return torch.zeros(n, *shape, device=self.device, dtype=dtype)
 
@@ -110,7 +173,7 @@ class DSpine2Speculator(DraftModelSpeculator):
             last=zeros(2048),
             aux=zeros(5, 2048),
             qsa_memory=lambda _: memory,
-            capture_tail=_tail_graph_enabled(self.device),
+            capture_tail=True,
             gdn_memory={
                 i: (zeros(32, 128, 128, dtype=torch.float32), zeros(3, 2048))
                 for i in GDN_LAYERS
@@ -140,7 +203,17 @@ class DSpine2Speculator(DraftModelSpeculator):
     ):
         n = input_batch.num_reqs
         # Bound the eager vocab gathers and SSM workspaces independently of batch size.
-        chunk = self._chunk_limit
+        if dummy_run and is_profile and self._exact_graphs:
+            # V2 profiles memory before initialize_kv_cache sets up graph managers.
+            self._capture_local = self._graphs_enabled(
+                self.vllm_config.compilation_config.cudagraph_mode
+            )
+        graphs = self.draft_graphs
+        replay = graphs is not None and bool(graphs.graphs)
+        chunk = self._chunk_limit if self._capture_local else 2
+        if replay:
+            chunk = min(8, self.max_num_reqs)
+        forward = graphs.replay_draft if replay else self.model
         if dummy_run:
             if is_profile and n:
                 self._profile(
@@ -150,7 +223,9 @@ class DSpine2Speculator(DraftModelSpeculator):
         if aux_hidden_states is None or len(aux_hidden_states) != 7:
             raise RuntimeError("DSpine2 requires five HC mix and two GDN input taps")
         reqs = input_batch.idx_mapping.long()
-        if self.vllm_config.cache_config.enable_prefix_caching:
+        if self.vllm_config.cache_config.enable_prefix_caching and not getattr(
+            getattr(self, "model_state", None), "_dspine2_reset", False
+        ):
             # A prefix hit can start at a nonzero position with fewer than
             # three fresh rows. Never borrow a previous request's GDN taps.
             fresh = []
@@ -218,7 +293,7 @@ class DSpine2Speculator(DraftModelSpeculator):
                 i: (self.gdn[i].kv_cache[1][slots[i][batch]], boundaries[i][batch])
                 for i in GDN_LAYERS
             }
-            self.draft_tokens[batch] = self.model(
+            self.draft_tokens[batch] = forward(
                 token[batch],
                 lengths[batch],
                 last=last_hidden_states[indices],

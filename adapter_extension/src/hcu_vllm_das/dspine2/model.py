@@ -11,6 +11,9 @@ from torch import nn
 from torch.nn import functional as F
 from vllm.logger import init_logger
 
+from ..environment import qwen4_optional_ops_enabled
+from .fused import indexed_scores, load_vocab_ops, weighted_embedding
+
 logger = init_logger(__name__)
 
 QSA_LAYERS = (23, 27, 31, 35, 39)
@@ -91,6 +94,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self._tails = {}
         self._full = {}
         self._lookup = None
+        self.vocab_ops = None
         self._packed = None
 
     @property
@@ -106,10 +110,14 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 "DSpine2 requires unsharded BF16 Qwen4 embedding and LM head"
             )
         self.embedding = embedding[:248320].detach()
+        self.head = head[:248320].detach()
+        if qwen4_optional_ops_enabled():
+            self.vocab_ops = load_vocab_ops(self.head, self.embedding)
         from .speculator import _tail_graph_enabled
 
         if (
-            _tail_graph_enabled(embedding.device)
+            self.vocab_ops is None
+            and _tail_graph_enabled(embedding.device)
             and embedding.stride(1) == head.stride(1) == 1
             and getattr(
                 torch.cuda.get_device_properties(embedding.device), "gcnArchName", ""
@@ -119,7 +127,6 @@ class Qwen4DSpine2DraftModel(nn.Module):
             from . import lookup
 
             self._lookup = lookup
-        self.head = head[:248320].detach()
         if self._lookup is not None:
             from .packed import pack
 
@@ -281,18 +288,19 @@ class Qwen4DSpine2DraftModel(nn.Module):
         scores = (
             self._lookup.score(self.head, ids, query)
             if self._lookup is not None
-            else (self.head[ids].float() * query.float().unsqueeze(-2)).sum(-1)
+            else indexed_scores(self.vocab_ops, self.head, query, ids)
         )
         scores.masked_fill_(~novel, -torch.inf)
         beta = 0.5 + 11.5 * w["bridge.raw_inv_temp"][i].sigmoid()
         probs = (torch.cat((core.float(), scores), -1) * beta).softmax(-1).bfloat16()
         p, dynamic = probs.split((8192, 512), -1)
         predicted = p @ self.core_emb
-        extra = (
-            self._lookup.reduce_embedding(self.embedding, ids, dynamic)
-            if self._lookup is not None
-            else _weighted_embedding(self.embedding, ids, dynamic)
-        )
+        if self._lookup is not None:
+            extra = self._lookup.reduce_embedding(self.embedding, ids, dynamic)
+        elif self.vocab_ops is not None:
+            extra = weighted_embedding(self.vocab_ops, self.embedding, dynamic, ids)
+        else:
+            extra = _weighted_embedding(self.embedding, ids, dynamic)
         embedded = torch.cat((anchor[:, None], (predicted + extra).bfloat16()), 1)
         e = self.norm(embedded, f"bridge.emb_norms.{i}")
         x = self.norm(h, f"bridge.state_norms.{i}")
@@ -330,6 +338,8 @@ class Qwen4DSpine2DraftModel(nn.Module):
         tile = torch.arange(ids.size(-2), device=h.device)
         ids = (ids // 4 * len(tile) + tile[:, None]) * 4 + ids % 4
         candidates = ids.flatten(-2).gather(-1, values.flatten(-2).topk(1024).indices)
+        # Never index a padded vocabulary row, even with non-finite logits.
+        candidates.clamp_max_(len(self.head) - 1)
         keys, vals, result = [], [], []
         for i in range(7):
             emb = self.embed_input_ids(token)
@@ -363,11 +373,11 @@ class Qwen4DSpine2DraftModel(nn.Module):
             hidden = base + self.linear(y[:, 0], "tail_corrector.pfx_o")
             # Padded logits must never address a row beyond the vocabulary
             # even when non-finite logits tie with the padding.
-            shortlist = candidates[:, i].clamp_max(len(self.head) - 1)
+            shortlist = candidates[:, i]
             scores = (
                 self._lookup.score(self.head, shortlist, hidden)
                 if self._lookup is not None
-                else (self.head[shortlist].float() * hidden[:, None].float()).sum(-1)
+                else indexed_scores(self.vocab_ops, self.head, hidden, shortlist)
             )
             token = shortlist.gather(1, scores.argmax(-1, keepdim=True)).squeeze(1)
             result.append(token)

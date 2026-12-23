@@ -63,15 +63,22 @@ def validate(config, *, configuring=False):
         == 1
         and not parallel.enable_dbo
         and cache.cache_dtype in ("auto", "bfloat16", "fp8_e5m2")
-        and not config.kv_transfer_config
-        and (configuring or not getattr(cache, "use_replayssm", False))
+        and (
+            not config.kv_transfer_config
+            or config.kv_transfer_config.kv_connector
+            in ("MooncakeConnector", "DecodeBenchConnector")
+        )
+        and (
+            not getattr(cache, "use_replayssm", False)
+            or (configuring and not config.kv_transfer_config)
+        )
         and not config.watermark_config
         and not spec.enable_adaptive_verification
         and spec.draft_sample_method == "greedy"
     ):
         raise ValueError(
-            "Qwen4 DSpine2 requires V2, BF16 target and BF16/E5M2 KV, TP=PP=PCP=DCP=1, "
-            "greedy drafting, no PD, DBO, watermarking, unconfigured ReplaySSM "
+            "Qwen4 DSpine2 requires V2, BF16 activations, BF16/E5M2 KV, TP=PP=PCP=DCP=1, "
+            "greedy drafting, local or Mooncake/DecodeBench, no DBO, watermarking, remote ReplaySSM "
             "or adaptive verification"
         )
 
@@ -80,9 +87,20 @@ def install():
     from vllm.model_executor.models.registry import ModelRegistry
     from vllm.v1.worker.gpu import spec_decode
 
+    from . import prefix
+
     original = spec_decode.init_speculator
     if getattr(original, "_hcu_dspine2", False):
         return
+    from ..environment import mamba_prefill_checkpoint_enabled
+
+    if mamba_prefill_checkpoint_enabled():
+        from vllm.platforms import current_platform
+
+        from . import checkpoint
+
+        checkpoint.install(type(current_platform))
+    prefix.install()
     # ModelConfig inspects both the checkpoint and EAGLEConfig's wrapped name.
     for name in (ARCH, "DFlash" + ARCH):
         ModelRegistry.register_model(name, f"{__name__}.model:{ARCH}")

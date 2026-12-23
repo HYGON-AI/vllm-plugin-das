@@ -49,33 +49,104 @@ One target anchor plus seven draft proposals make an eight-token block.
 The draft reads the target's BF16 embedding, LM head, sparse KV pages and
 GDN states. It does not load the target's native MTP head or require SGLang.
 
-Run in an isolated HCU environment with the paired Adapter and this plugin.
-Set the environment before importing vLLM in all processes. The example assumes
-the checkpoints are mounted at `/models` and uses a W8A8 target with BF16
-activations, embedding, LM head and KV cache. Adjust for available device memory.
+The following text inference example uses two gfx936 devices with TP1, DP2
+and EP2. The paired HCU Adapter and plugin must be visible to every worker.
+The target uses W8A8 weights, BF16 activations, BF16 embedding and LM head,
+and E5M2 KV. BF16 KV is also supported.
 
 ```bash
-export VLLM_HCU_QWEN4_DSPINE2=1
-export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_HCU_QWEN4_DSPINE2=1 VLLM_HCU_QWEN4_DMTP=0
+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_KV_CACHE_LAYOUT=BLHNC
+export VLLM_HCU_QSA_FUSED_PREPARE=flash_attn
 vllm serve /models/Qwen4-35B-A3B-w8a8-compressed-tensors-ple-mtp \
-  --language-model-only --enforce-eager --no-enable-prefix-caching \
-  --dtype bfloat16 --kv-cache-dtype auto --tensor-parallel-size 1 \
-  --max-model-len 4096 --max-num-seqs 2 --port 18640 \
+  --trust-remote-code --kv-cache-dtype fp8_e5m2 -tp 1 -dp 2 \
+  --enable-expert-parallel --enable-ep-weight-filter --moe-backend aiter \
+  --all2all-backend allgather_reducescatter --gdn-prefill-backend hcu-ck \
+  --engram-config.embedding_across_dp=true --engram-config.cpu_offload=true \
+  --enable-prefix-caching --prefix-match-unit 32 --enable-mamba-shared-prefix-checkpoint \
+  --max-model-len 8192 --max-num-seqs 4 --max-num-batched-tokens 4096 --port 18640 \
+  --compilation-config '{"mode":3,"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[8,16,24,32],"max_cudagraph_capture_size":32}' \
   --speculative-config '{"method":"dflash","model":"/models/Qwen4-35B-A3B-DSpine2-b8","num_speculative_tokens":7,"draft_sample_method":"greedy"}'
 ```
 
-Use local text-only inference with TP, PP, PCP and DCP all set to 1.
-Disaggregated serving, adaptive verification and probabilistic
-drafting are unsupported. The experimental gfx936 path also accepts FP8
-E5M2 target KV, prefix caching and FULL_AND_PIECEWISE target capture.
-For this configuration remove `--enforce-eager --no-enable-prefix-caching`
-and replace `--kv-cache-dtype auto` with these arguments.
+| Execution | Configuration |
+| --- | --- |
+| Target and draft eager | Add `--enforce-eager` and omit the compilation config. |
+| Target graphs with eager draft | Set `VLLM_HCU_DSPINE2_GRAPH=0` or use `"enforce_eager":true` inside the speculative config. |
+| Target and draft graphs | Use the example above. The draft follows graph-enabled targets by default. |
+| Optional gfx936 HIP vocabulary kernels | Set `VLLM_HCU_DSPINE2_FUSED=1` before startup. Workers compile the packaged sources with DTK hipcc and fall back to PyTorch if unavailable. |
+
+A full verification step occupies eight target token slots per request.
+The draft gathers only verified target rows outside the graph and replays
+the seven-proposal network in request buckets up to eight on the standard path. Eager drafting
+uses chunks of two. Graph inputs are independent of the target KV pool.
+On a local prefix hit or remote load, any unavailable GDN convolution
+history is zero-filled until three local committed rows are available.
+The target always verifies proposals.
+
+For Mooncake, use the same target, draft, cache dtype and speculative width
+on producers and consumers. DSpine2 owns no private draft KV and needs no
+native DMTP tail repair or HC seed. With `DAS_MOONCAKE_DIVERGENT_HITS=1`
+on a consumer, a validated first-token transfer can reuse local dense pages
+while reserving a full remote suffix. Unsafe layouts and unaligned hits use
+the standard lookup. The DecodeBench connector is also admitted.
+
+For shared text prefixes on a Mooncake producer, use
+`--enable-prefix-caching --prefix-match-unit 32 --enable-mamba-shared-prefix-checkpoint`.
+The producer learns where full-length prompts diverge inside a cache page.
+A subsequent prefill can stop there to save the recurrent states. Reuse
+starts only when all required cache groups agree. The match rounds down to
+the hash unit and leaves at least one prompt token for logits. No special
+warmup prompt or change to the physical page size is required.
+
+Each rank keeps up to 65,536 recent hash entries for discovery. Eviction
+can delay reuse. This path requires one full-attention group, matching
+recurrent page sizes and no KV cache events. It leaves consumers and native
+DMTP unchanged. Omit `--enable-mamba-shared-prefix-checkpoint` to restore
+the default DSpine2 lookup.
+
+On gfx936, enable `VLLM_HCU_MAMBA_PREFILL_CHECKPOINT=1` with
+`--gdn-prefill-backend hcu-ck` on **all** Mooncake peers to export GDN and
+PLE states inside a prefill. Restart the deployment together and let vLLM
+select the physical page size. For the b8 E5M2 setup the 64-token kernel
+alignment and 12-token QSA ring require a multiple of 192. The plugin
+rounds the native 2,240-token minimum to 2,304 and recomputes Mamba
+padding. The hash unit stays at 32. A 51,456-token hit on a 60,000-token
+prompt can now export the 59,968 state while computing the full suffix if
+the batch has space. Other offsets retain the scheduler's alignment checks.
+Leaving the switch off preserves the original page layout.
+
+With internal checkpoints and shared prefix lookup enabled, set
+`DAS_DSPINE2_WHOLE_SUFFIX=1` on producers to defer a sub-page first
+fragment at most once. This applies to a new text request with a local
+prefix hit and no pending fork. The suffix must use more than half the
+batch capacity and fit in a fresh batch under the native alignment rules.
+The option leaves the token budget unchanged. It can leave slots idle
+and increase queueing for mixed workloads, so it is off by default.
+Unset it and restart producers to restore the usual scheduling policy.
+
+Set `DAS_DSPINE2_PREFILL_TRACE_DIR` on a Mooncake producer to collect
+per-rank scheduling traces. Use a fresh, private directory for each run.
+The JSONL files include request IDs, lengths, batch offsets and monotonic
+host timestamps. They contain no token IDs or prompt text. Tracing is off
+by default and adds synchronous log writes.
 
 ```bash
---kv-cache-dtype fp8_e5m2 --block-size 2304 --enable-prefix-caching \
---prefix-match-unit 64 --prefix-cache-retention-interval 2304 \
---enable-mamba-shared-prefix-checkpoint
+python3 tools/dspine2_prefill_trace.py /path/to/run/prefill-*.jsonl > requests.csv
 ```
+
+Run the converter from the repository root after the requests finish.
+It skips incomplete or replayed prefills. `queue_ms` measures scheduler
+admission through first dispatch. `service_ms` runs from that dispatch
+until the scheduler receives the last prefill result. Their sum is
+`engine_ms`, excluding HTTP and tokenization. `gaps_ms` counts uncovered
+intervals between chunks. Each `outstanding_ms` interval includes pending
+work in the async pipeline. These intervals can overlap, so do not add
+them or interpret them as kernel times.
+
+Keep TP, PP, PCP and DCP at one. DBO, adaptive verification,
+watermarking and probabilistic draft sampling are unsupported. Unset
+`VLLM_HCU_QWEN4_DSPINE2` and remove the speculative config to disable it.
 
 The b8 raw-key ring holds 12 rows. The 2304-token block is divisible by
 both 12 and the 64-token prefix unit. If a prefix hit leaves fewer than
@@ -115,8 +186,10 @@ python -m pip install --no-deps --force-reinstall dist-dspine2/hcu_vllm_das_plug
 
 For optional seven-token GDN ReplaySSM, prefix the build command above with
 `HCU_BUILD_QWEN4_GFX936=1` on a gfx936 builder with hipcc. Use the aligned
-prefix-cache configuration above, replace `--max-num-seqs 2` with a value
-from 8 to 64, and add `--use-replayssm`. Keep DP at 1, BF16 convolution
+prefix-cache configuration with `--block-size 2304 --prefix-match-unit 64
+--prefix-cache-retention-interval 2304`. Use a standalone TP1, DP1 service
+without KV transfer or EP, set `--max-num-seqs` between 8 and 64 and add
+`--use-replayssm`. Keep BF16 convolution
 state, FP32 SSM state and the default replay buffer length. This path
 requires the plugin's HIP GDN kernel. Omit `--use-replayssm` when disabling
 custom ops or selecting Triton decode.
@@ -141,19 +214,16 @@ The packed and
 PyTorch kernels can round differently and produce different proposals.
 The ordinary wheel keeps the PyTorch implementation.
 
-For an offline check, set `DSPINE2_TEST_TARGET` to a BF16 Qwen4 directory
-with a safetensors index and `DSPINE2_TEST_DRAFT` to the local b8 directory.
-From the repository root run the following command in the CPU test environment.
+For offline tests, point `DSPINE2_TEST_TARGET` and `DSPINE2_TEST_DRAFT`
+at the local checkpoint directories. The tests use real weights and
+synthetic target states. Add `DSPINE2_TEST_HCU=1` on gfx936 to compare
+graph replay with eager outputs. Set `VLLM_HCU_DSPINE2_FUSED=1` to include
+the fused network in the comparison.
 
 ```bash
 PYTHONPATH=adapter_extension/src HCU_ADAPTER_HOST=none VLLM_PLUGINS=__disabled__ \
   VLLM_TARGET_DEVICE=cpu python3 -m pytest -q tests/vllm033/test_qwen4_dspine2.py
 ```
-
-The checkpoint test uses synthetic hidden states and cache pages. HCU
-validation still requires comparing greedy completions to the same target
-without speculation, inspecting accepted tokens per step and measuring
-decode latency under identical prompts and concurrency.
 
 ## V4.1 indexer cache default
 

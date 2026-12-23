@@ -22,9 +22,9 @@ def selected_positions(indices, lengths):
     return torch.where(lengths <= 2048, torch.where(dense < lengths, dense, -1), long)
 
 
-def gather_qsa(cache, block_table, logical, k_scale=None, v_scale=None):
+def gather_qsa(cache, block_table, logical, scales=None, v_scale=None):
     # [page, kv_head, offset, key+value], with potentially non-contiguous pages.
-    if cache.shape[1::2] != (2, 512):
+    if cache.ndim != 4 or cache.shape[1::2] != (2, 512):
         raise ValueError("DSpine2 expects Qwen4 TP1 QSA pages")
     block_size = cache.size(2)
     pos = logical.clamp_min(0).long()
@@ -32,17 +32,26 @@ def gather_qsa(cache, block_table, logical, k_scale=None, v_scale=None):
     valid = (logical >= 0) & (pages >= 0)
     fp8 = cache.dtype in (torch.uint8, torch.float8_e5m2)
     if fp8:
-        if k_scale is None or v_scale is None:
-            raise ValueError("E5M2 QSA requires separate K and V scales")
+        if v_scale is not None:
+            scales = (scales, v_scale)
+        if (
+            not isinstance(scales, (tuple, list))
+            or len(scales) != 2
+            or any(
+                not isinstance(s, torch.Tensor) or s.numel() not in (1, 2)
+                for s in scales
+            )
+        ):
+            raise ValueError("E5M2 pages require scalar or per-head K/V scales")
         cache = cache.view(torch.uint8)
     elif cache.dtype != torch.bfloat16:
-        raise ValueError("Unsupported DSpine2 QSA cache dtype")
+        raise ValueError("DSpine2 requires BF16 or E5M2 QSA")
     data = cache.transpose(1, 2)[pages.clamp_min(0), pos % block_size]
     if fp8:
-        # Gather bytes first, then dequantize only selected logical positions.
-        scales = torch.stack((k_scale.reshape(()), v_scale.reshape(())))
-        values = data.view(torch.float8_e5m2).float().unflatten(-1, (2, 256))
-        data = (values * scales[:, None]).flatten(-2).bfloat16()
+        k, v = data.view(torch.float8_e5m2).float().chunk(2, -1)
+        data = torch.cat(
+            (k * scales[0].reshape(-1, 1), v * scales[1].reshape(-1, 1)), -1
+        ).bfloat16()
     return data.masked_fill_(~valid[..., None, None], 0), valid
 
 
