@@ -627,10 +627,10 @@ def configure_local(
             # Account for the overlapping pair per aligned state group, but
             # never hold back the first request or change native admission.
             if running and async_budget:
-                limit, prior_decode = async_budget(selected[main][-1])
-                # An ordinary decode can evict the last request even if
+                limit, prior_pages = async_budget(selected[main][-1])
+                # An earlier chunk or decode can evict the last request even if
                 # that victim itself skips the next scheduling opportunity.
-                required += prior_decode
+                required += prior_pages
                 if full - end > limit:
                     required += 2 * len(checkpoint_managers)
             if required > cache.block_pool.get_num_free_blocks():
@@ -651,16 +651,22 @@ def configure_local(
     )
 
 
-def _decode_pages(scheduler, rid, start, drafts):
+def _next_step_pages(scheduler, req, start, drafts):
     """Read-only marginal cost on the already allocated tables."""
     cache = scheduler.kv_cache_manager
+    if start < req.num_tokens:
+        # Use Core's in-flight reservation on the already allocated tables.
+        # A prompt spanning several more chunks can evict the fork's cache
+        # even after we defer its first decode. Probe without changing the
+        # current checkpoint plan or calling the scheduling hooks again.
+        return max(0, scheduler._request_remaining_blocks(req))
     end = min(start + 1 + drafts, cache.max_model_len - 1)
     if end <= start:
         return 0
     return max(
         0,
         cache.coordinator.get_num_blocks_to_allocate(
-            request_id=rid,
+            request_id=req.request_id,
             num_tokens=min(end + scheduler.num_lookahead_tokens, cache.max_model_len),
             new_computed_blocks=cache.empty_kv_cache_blocks.blocks,
             num_encoder_tokens=0,
@@ -673,24 +679,26 @@ def _decode_pages(scheduler, rid, start, drafts):
 
 
 def _fence_first_decode(scheduler, output):
-    """Budget earlier ordinary decodes before deciding which forks can overlap."""
+    """Budget earlier chunks and decodes before allowing a fork to decode."""
     free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     for req in scheduler.running:
         rid = req.request_id
+        if rid not in output.num_scheduled_tokens:
+            continue
         if (
-            rid not in output.num_scheduled_tokens
-            or req.is_prefill_chunk
-            or req.num_computed_tokens + 2 - req.num_output_placeholders
+            not req.is_prefill_chunk
+            and req.num_computed_tokens + 2 - req.num_output_placeholders
             >= req.num_prompt_tokens + req.max_tokens
         ):
             continue
         # AsyncScheduler has installed the actual draft placeholders. State
         # groups ignore attention's lookahead when computing their page count.
-        needed = _decode_pages(
-            scheduler, rid, req.num_computed_tokens, len(req.spec_token_ids)
+        needed = _next_step_pages(
+            scheduler, req, req.num_computed_tokens, len(req.spec_token_ids)
         )
         if (
             needed > free
+            and not req.is_prefill_chunk
             and getattr(req, "_das_repaired_tail", False)
             and req.num_computed_tokens == req.num_prompt_tokens
             and not req.num_preemptions
@@ -769,8 +777,8 @@ def _track_prefill_budget(scheduler):
             used += tokens
             count += 1
             end = num_computed_tokens + tokens
-            if end >= request.num_tokens and request.max_tokens > 1:
-                prior.append((request.request_id, end))
+            if end < request.num_tokens or request.max_tokens > 1:
+                prior.append((request, end))
         return tokens
 
     def remaining(source):
@@ -788,8 +796,8 @@ def _track_prefill_budget(scheduler):
         if config.long_prefill_token_threshold > 0:
             limit = min(limit, config.long_prefill_token_threshold)
         demand += sum(
-            _decode_pages(scheduler, rid, end, scheduler.num_spec_tokens)
-            for rid, end in prior
+            _next_step_pages(scheduler, req, end, scheduler.num_spec_tokens)
+            for req, end in prior
         )
         prior.clear()
         # With local (non-deferred) CoW, Core drops the source hold at

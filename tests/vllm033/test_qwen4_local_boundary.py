@@ -1359,6 +1359,70 @@ def test_cow_admission_ordinary_decode_pressure(
 
 
 @pytest.mark.parametrize("reserve_full", [False, True])
+@pytest.mark.parametrize(
+    "threshold,front,length,capacity,hits,prefill",
+    [
+        (0, 8193, 125056, 101, [121856], 3200),
+        # Seven pages remain after the copy. All seven are needed by
+        # front's final chunk. Deferring fork's decode lets it publish
+        # the prompt before a later preemption, so only one token replays.
+        (2176, 4352, 126208, 104, [124032, 126208], 2177),
+        # More than one chunk remains. The front request can evict even
+        # a published prompt before fork is readmitted.
+        (2176, 8192, 126208, 104, [121856, 124032], 4352),
+        (0, 8193, 125056, 104, [124032], 1024),
+        (2176, 4352, 126208, 110, [124032], 2176),
+        (2176, 8192, 126208, 114, [124032], 2176),
+    ],
+)
+def test_cow_admission_behind_chunked_prefill(
+    long_prefix, reserve_full, threshold, front, length, capacity, hits, prefill
+):
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import RequestStatus
+
+    scheduler, _, enqueue, _ = _admission_scheduler(
+        long_prefix, True, capacity, reserve_full, 0.0, five_groups=True
+    )
+    scheduler.scheduler_config.long_prefill_token_threshold = threshold
+    scheduler.vllm_config.speculative_config.max_num_new_slots_for_drafting = 0
+    enqueue("front", [3] * front).max_tokens = 8
+    fork = enqueue("fork", [1] * 124032 + [2] * (length - 124032))
+    fork.max_tokens = 256
+    pending = None
+    actual_hits = []
+    computed = 0
+    for turn in range(20):
+        step = scheduler.schedule()
+        ids = list(step.num_scheduled_tokens)
+        if turn == 0:
+            assert 0 < step.num_scheduled_tokens["front"] < front
+        if turn == 1 and threshold and capacity == 104:
+            assert step.num_scheduled_tokens == {"front": 2176}
+        for row in step.scheduled_new_reqs:
+            if row.req_id == "fork":
+                actual_hits.append(row.num_computed_tokens)
+        n = step.num_scheduled_tokens.get("fork", 0)
+        computed += min(n, max(0, fork.num_tokens - fork.num_computed_tokens + n))
+        tokens = [[] if scheduler.requests[r].is_prefill_chunk else [9] for r in ids]
+        if pending:
+            scheduler.update_from_output(*pending)
+        pending = (
+            step,
+            ModelRunnerOutput(ids, {r: i for i, r in enumerate(ids)}, tokens),
+        )
+        if fork.num_output_tokens >= 2:
+            break
+    assert actual_hits == hits
+    assert computed == prefill
+    assert fork.num_preemptions == len(hits) - 1
+    assert fork.num_output_tokens >= 2
+    scheduler.update_from_output(*pending)
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == capacity - 1
+
+
+@pytest.mark.parametrize("reserve_full", [False, True])
 @pytest.mark.parametrize("capacity", [106, 113])
 @pytest.mark.parametrize(
     "threshold,first",
