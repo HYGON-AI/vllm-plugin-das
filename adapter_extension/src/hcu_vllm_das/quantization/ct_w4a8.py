@@ -94,7 +94,15 @@ class HcuDSV41CTW4A8Config(CompressedTensorsConfig):
             raise ValueError('HCU CT W4A8 requires the native compressed-tensors checkpoint schema')
         from hcu_vllm_das.ct_w4a8_activation import check_health
         check_health()
-        return super().from_config(config)
+        embed = config.get("engram_embed_quant")
+        if embed is not None and (
+            embed != "int4" or config.get("engram_embed_block_size") != 32
+            or config.get("engram_embed_scale_dtype") != "bf16"
+        ):
+            raise ValueError("Expected INT4 Engram embeddings with BF16 scales per 32 values")
+        result = super().from_config(config)
+        result.engram_embed_int4 = embed == "int4"
+        return result
 
     def get_quant_method(self, layer, prefix):
         from hcu_vllm_das.ct_w4a8_activation import check_health

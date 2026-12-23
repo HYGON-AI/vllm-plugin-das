@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """V41 private Engram tables sharded TP-major across PCP, via owned classes.
 
-Native hashing, vocabulary validation, bucket loader, lookup and residual gate
-are retained. PCP hash/head collectives stay on the eager default stream.
+Native hashing, bucket loading and residual gate are retained. PCP hash/head
+collectives stay on the eager default stream.
 """
 from __future__ import annotations
 
@@ -17,7 +17,8 @@ from vllm.distributed import (get_pcp_group, get_tensor_model_parallel_rank,
                               tensor_model_parallel_all_gather)
 from vllm.models.deepseek_v41.common import engram as native
 from vllm.logger import init_logger
-from .engram_host import allocate_mapped, allocate_table, check_table_storage
+from .engram_host import allocate_mapped
+from .v41_engram_int4 import PrivateEngramEmbedding
 from .dsa_prefill_pages import active_prefill_pages
 
 logger = init_logger(__name__)
@@ -34,7 +35,9 @@ def validate_engram_config(cfg):
         raise ValueError('HCU PCP Engram requires DP1; DP and PCP shards cannot be mixed')
 
 
-class HcuV41PcpEmbedding(native.ParallelEngramEmbedding):
+class HcuV41PcpEmbedding(PrivateEngramEmbedding):
+    _allocator = staticmethod(allocate_mapped)
+
     def __init__(self, *args, **kwargs):
         cfg = get_current_vllm_config()
         validate_engram_config(cfg)
@@ -48,9 +51,9 @@ class HcuV41PcpEmbedding(native.ParallelEngramEmbedding):
                 or flags.arguments['use_thp']):
             raise ValueError('HCU PCP Engram constructor flags do not select private registered storage')
         self._hcu_pcp_size, self._hcu_pcp_rank = p, group.rank_in_group
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, **kwargs, quant_config=getattr(cfg, "quant_config", None))
         logger.info('HCU_V41_PCP_ENGRAM: %.2f GiB/rank, heads=%d, shards=%d, shard=%d',
-                    self.part_num_embeddings * (self.dim + self.dim // self.block_size) / 1024**3,
+                    self.table_bytes / 1024**3,
                     self.part_n_hash_cols, self.tp_size * p,
                     get_tensor_model_parallel_rank() * p + group.rank_in_group)
 
@@ -59,17 +62,6 @@ class HcuV41PcpEmbedding(native.ParallelEngramEmbedding):
             raise RuntimeError('HCU PCP Engram does not support Engram-DP shards')
         return (self.tp_size * self._hcu_pcp_size,
                 get_tensor_model_parallel_rank() * self._hcu_pcp_size + self._hcu_pcp_rank)
-
-    def _allocate_weights(self):
-        if torch.get_default_device().type == 'meta':
-            return super()._allocate_weights()
-        return allocate_table(self, allocator=allocate_mapped)
-
-    def _storage(self):
-        check_table_storage(self)
-        # Native op queries hipified HostGetDevicePointer and retains each CPU
-        # tensor, rather than assuming host VA == device VA or making a copy.
-        return super()._storage()
 
 
 def _embedding_factory():

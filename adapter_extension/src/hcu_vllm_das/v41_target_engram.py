@@ -14,7 +14,7 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.models.deepseek_v41.common import engram as native
 from vllm.logger import init_logger
-from .engram_host import allocate_table, check_table_storage
+from .v41_engram_int4 import PrivateEngramEmbedding
 
 logger = init_logger(__name__)
 
@@ -42,7 +42,7 @@ def use_host_target(cfg):
     return True
 
 
-class HcuV41HostEmbedding(native.ParallelEngramEmbedding):
+class HcuV41HostEmbedding(PrivateEngramEmbedding):
     def __init__(self, *args, **kwargs):
         cfg = get_current_vllm_config()
         validate_host_config(cfg)
@@ -51,19 +51,10 @@ class HcuV41HostEmbedding(native.ParallelEngramEmbedding):
         if (not bound.arguments['cpu_offload'] or bound.arguments['dp_shared_memory']
                 or bound.arguments['use_thp']):
             raise ValueError('HCU target Engram constructor does not select private registered host storage')
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, **kwargs, quant_config=getattr(cfg, "quant_config", None))
         logger.info('HCU_V41_TARGET_ENGRAM_HOST: %.2f GiB/rank, TP=%d, EDP=%d, heads=%d',
-                    self.part_num_embeddings * (self.dim + self.dim // self.block_size) / 1024**3,
+                    self.table_bytes / 1024**3,
                     self.tp_size, self.dp_size, self.part_n_hash_cols)
-
-    def _allocate_weights(self):
-        if torch.get_default_device().type == 'meta':
-            return super()._allocate_weights()
-        return allocate_table(self)
-
-    def _storage(self):
-        check_table_storage(self)
-        return super()._storage()
 
 
 def _factory():
