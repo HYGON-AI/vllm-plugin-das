@@ -80,12 +80,14 @@ def validate(config):
 
 
 def install():
+    from . import prefix
     from vllm.model_executor.models.registry import ModelRegistry
     from vllm.v1.worker.gpu import spec_decode
 
     original = spec_decode.init_speculator
     if getattr(original, "_hcu_dspine2", False):
         return
+    prefix.install()
     # ModelConfig inspects both the checkpoint and EAGLEConfig's wrapped name.
     for name in (ARCH, "DFlash" + ARCH):
         ModelRegistry.register_model(name, f"{__name__}.model:{ARCH}")

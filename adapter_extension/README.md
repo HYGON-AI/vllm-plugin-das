@@ -91,6 +91,20 @@ on a consumer, a validated first-token transfer can reuse local dense pages
 while reserving a full remote suffix. Unsafe layouts and unaligned hits use
 the standard lookup. The DecodeBench connector is also admitted.
 
+For shared text prefixes on a Mooncake producer, use
+`--enable-prefix-caching --prefix-match-unit 32 --enable-mamba-shared-prefix-checkpoint`.
+The producer learns where full-length prompts diverge inside a cache page.
+A subsequent prefill can stop there to save the recurrent states. Reuse
+starts only when all required cache groups agree. The match rounds down to
+the hash unit and leaves at least one prompt token for logits. No special
+warmup prompt or change to the physical page size is required.
+
+Each rank keeps up to 65,536 recent hash entries for discovery. Eviction
+can delay reuse. This path requires one full-attention group, matching
+recurrent page sizes and no KV cache events. It leaves consumers and native
+DMTP unchanged. Omit `--enable-mamba-shared-prefix-checkpoint` to restore
+the default DSpine2 lookup.
+
 Keep TP, PP, PCP and DCP at one. DBO, adaptive verification, ReplaySSM,
 watermarking and probabilistic draft sampling are unsupported. Unset
 `VLLM_HCU_QWEN4_DSPINE2` and remove the speculative config to disable it.
