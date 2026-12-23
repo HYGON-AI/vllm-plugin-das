@@ -294,6 +294,11 @@ def test_dbo_missing_runtime_symbol(monkeypatch, missing):
     [
         ("libnuma.so.1: cannot open shared object file: No such file or directory", "libnuma.so.1"),
         ("undefined symbol: hipMemAddressReserve", "hipMemAddressReserve"),
+        ("libhsakmt.so.1: No such file or directory", "libhsakmt.so.1"),
+        ("undefined symbol: hsa_init", "hsa_init"),
+        ("symbol not found: new_api_v2", "new_api_v2"),
+        ("/private/libnew-api.so.2.4: file too short", "libnew-api.so.2.4"),
+        ("version 'NEW_ABI_2.1' not found", "NEW_ABI_2.1"),
         ("libstdc++.so.6: version 'GLIBCXX_3.4.32' not found", "GLIBCXX_3.4.32"),
     ],
 )
@@ -306,7 +311,10 @@ def test_hip_loader_diagnostic_keeps_public_detail(monkeypatch, detail, expected
     module.UBatchContext = SimpleNamespace(__enter__=None)
     monkeypatch.setitem(sys.modules, module.__name__, module)
 
+    attempted = []
+
     def unavailable(path):
+        attempted.append(path)
         raise OSError(22, f"/private/{path}: {detail}")
 
     monkeypatch.setattr(ctypes, "CDLL", unavailable)
@@ -316,3 +324,4 @@ def test_hip_loader_diagnostic_keeps_public_detail(monkeypatch, detail, expected
     assert expected in str(caught.value)
     output = "".join(traceback.format_exception(caught.value))
     assert "/private/" not in output
+    assert attempted and attempted[0] not in output
