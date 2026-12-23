@@ -28,46 +28,67 @@ def _display_arg(value: object) -> object:
     return value
 
 
+def _unsafe_type(exc: BaseException) -> bool:
+    # Tracebacks display the fully qualified type even for a neutral message.
+    cls = type(exc)
+    return bool(_BACKEND.search(f"{cls.__module__}.{cls.__qualname__}"))
+
+
 def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
     """Rebuild a detached exception without the original traceback or notes."""
+    try:
+        error = _rebuild_error(exc, ancestors)
+        if not _unsafe_type(error) and not _BACKEND.search(str(error)):
+            return error
+    except Exception:
+        # Third-party constructors need not accept the original exception args.
+        pass
+    return RuntimeError(display_path(exc))
+
+
+def _rebuild_error(exc: Exception, ancestors: set[int]) -> Exception:
     if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
         children = [safe_cause(child, _ancestors=ancestors) for child in exc.exceptions]
-        if not _BACKEND.search(exc.message):
+        if not _unsafe_type(exc) and not _BACKEND.search(exc.message):
             return exc.derive(children)
         return builtins.ExceptionGroup(display_path(exc.message), children)
+    # Keep the closest built-in category for backend-defined exceptions.
+    kind = type(exc)
+    if _unsafe_type(exc):
+        kind = next(cls for cls in kind.__mro__ if cls.__module__ == "builtins")
     if isinstance(exc, SyntaxError):
         # The formatter prints the full source path and line, even when
         # str(exc) contains only the basename. Preserve the original span.
         message = display_path(exc.msg) if exc.msg is not None else None
         if exc.filename is None and exc.text is None and exc.lineno is None:
-            return type(exc)(message)
+            return kind(message)
         filename = display_path(exc.filename) if exc.filename is not None else None
         text = display_path(exc.text) if exc.text is not None else None
         location = (filename, exc.lineno, exc.offset, text, exc.end_lineno, exc.end_offset)
-        return type(exc)(message, location)
+        return kind(message, location)
     if isinstance(exc, ImportError):
         kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
         return kind(display_path(exc), name=exc.name, path=exc.path)
     if isinstance(exc, OSError):
+        # HTTPError and other external subclasses have incompatible signatures.
+        if kind.__module__ != "builtins":
+            kind = OSError
         if exc.errno is None:
-            return type(exc)(display_path(exc))
+            return kind(display_path(exc))
         # str(exc) already includes errno and filename. Format each field once.
         args = [exc.errno, display_path(exc.strerror)]
         if exc.filename is not None:
             args.append(display_path(exc.filename))
         if exc.filename2 is not None:
             args.extend((None, display_path(exc.filename2)))
-        return type(exc)(*args)
+        return kind(*args)
     if isinstance(exc, AttributeError):
         # Do not let traceback formatting look up candidates on the original object.
         return AttributeError(display_path(exc), name=exc.name)
     if isinstance(
         exc, (ValueError, TypeError, LookupError, RuntimeError, AssertionError, MemoryError, EOFError)
     ):
-        try:
-            return type(exc)(*(_display_arg(a) for a in exc.args))
-        except (TypeError, ValueError):
-            pass
+        return kind(*(_display_arg(a) for a in exc.args))
     return RuntimeError(display_path(exc))
 
 
@@ -122,6 +143,8 @@ def safe_cause(exc: BaseException, *, _ancestors: set[int] | None = None) -> Bas
         if id(current) in seen:
             continue
         seen.add(id(current))
+        if _unsafe_type(current):
+            return _clean_error(exc, _ancestors)
         if isinstance(current, SyntaxError) and any(
             _BACKEND.search(field) for field in (current.filename, current.text) if field
         ):

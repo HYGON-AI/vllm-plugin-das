@@ -9,7 +9,6 @@ from transformers import Qwen4ExpTextConfig
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_etp_group, get_tp_group
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.checkpoint import (
@@ -51,9 +50,7 @@ from .ple import Qwen4ExpPLEPerRowEmbeddingMethod
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpNGramEmbedding as _UpstreamNGramEmbedding
 
 from .ple_ngram import forward as _ngram_forward
-from .ple_ngram import guard_ple_errors
-
-logger = init_logger(__name__)
+from .ple_ngram import guard_ple_errors, log_ple_init
 
 
 class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
@@ -161,16 +158,8 @@ class HcuQwen4NGramEmbedding(_UpstreamNGramEmbedding):
             data_parallel_rank=data_parallel_rank,
             reduce_results=not self.use_reduce_scatter,
         )
-        logger.info(
-            "Initialized PLE embedding %s: "
-            "quantization_config=%s, quantization_method=%s, "
-            "weight_dtype=%s, weight_device=%s, pinned=%s",
-            embedding_prefix,
-            type(quant_config).__name__,
-            type(embedding_quant_method).__name__,
-            self.ngram_embedding.weight.dtype,
-            self.ngram_embedding.weight.device,
-            self.ngram_embedding.weight.is_pinned(),
+        log_ple_init(
+            embedding_prefix, quant_config, embedding_quant_method, self.ngram_embedding.weight
         )
 
     forward = _ngram_forward
