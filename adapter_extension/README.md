@@ -49,40 +49,62 @@ One target anchor plus seven draft proposals make an eight-token block.
 The draft reads the target's BF16 embedding, LM head, sparse KV pages and
 GDN states. It does not load the target's native MTP head or require SGLang.
 
-Run in an isolated HCU environment with the paired Adapter and this plugin.
-Set the environment before importing vLLM in all processes. The example assumes
-the checkpoints are mounted at `/models` and uses a W8A8 target with BF16
-activations, embedding, LM head and KV cache. Adjust for available device memory.
+The following text inference example uses two gfx936 devices with TP1, DP2
+and EP2. The paired HCU Adapter and plugin must be visible to every worker.
+The target uses W8A8 weights, BF16 activations, BF16 embedding and LM head,
+and E5M2 KV. BF16 KV is also supported.
 
 ```bash
-export VLLM_HCU_QWEN4_DSPINE2=1
-export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_HCU_QWEN4_DSPINE2=1 VLLM_HCU_QWEN4_DMTP=0
+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_KV_CACHE_LAYOUT=BLHNC
+export VLLM_HCU_QSA_FUSED_PREPARE=flash_attn
 vllm serve /models/Qwen4-35B-A3B-w8a8-compressed-tensors-ple-mtp \
-  --language-model-only --enforce-eager --no-enable-prefix-caching \
-  --dtype bfloat16 --kv-cache-dtype auto --tensor-parallel-size 1 \
-  --max-model-len 4096 --max-num-seqs 2 --port 18640 \
+  --trust-remote-code --kv-cache-dtype fp8_e5m2 -tp 1 -dp 2 \
+  --enable-expert-parallel --enable-ep-weight-filter --moe-backend aiter \
+  --all2all-backend allgather_reducescatter --gdn-prefill-backend hcu-ck \
+  --engram-config.embedding_across_dp=true --engram-config.cpu_offload=true \
+  --enable-prefix-caching --prefix-match-unit 32 --enable-mamba-shared-prefix-checkpoint \
+  --max-model-len 8192 --max-num-seqs 4 --max-num-batched-tokens 4096 --port 18640 \
+  --compilation-config '{"mode":3,"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[8,16,24,32],"max_cudagraph_capture_size":32}' \
   --speculative-config '{"method":"dflash","model":"/models/Qwen4-35B-A3B-DSpine2-b8","num_speculative_tokens":7,"draft_sample_method":"greedy"}'
 ```
 
-Use local text-only inference with TP, PP, PCP and DCP all set to 1.
-Prefix caching, disaggregated serving, graph capture, adaptive verification,
-ReplaySSM and probabilistic drafting are unsupported. The eager path uses
-two-request chunks to bound temporary memory. It has no measured speedup.
-Unset `VLLM_HCU_QWEN4_DSPINE2` and remove the draft configuration to disable it.
+| Execution | Configuration |
+| --- | --- |
+| Target and draft eager | Add `--enforce-eager` and omit the compilation config. |
+| Target graphs with eager draft | Set `VLLM_HCU_DSPINE2_GRAPH=0` or use `"enforce_eager":true` inside the speculative config. |
+| Target and draft graphs | Use the example above. The draft follows graph-enabled targets by default. |
+| Optional gfx936 HIP vocabulary kernels | Set `VLLM_HCU_DSPINE2_FUSED=1` before startup. Workers compile the packaged sources with DTK hipcc and fall back to PyTorch if unavailable. |
 
-For an offline check, set `DSPINE2_TEST_TARGET` to a BF16 Qwen4 directory
-with a safetensors index and `DSPINE2_TEST_DRAFT` to the local b8 directory.
-From the repository root run the following command in the CPU test environment.
+A full verification step occupies eight target token slots per request.
+The draft gathers only verified target rows outside the graph and replays
+the seven-proposal network in request buckets up to eight. Eager drafting
+uses chunks of two. Graph inputs are independent of the target KV pool.
+On a local prefix hit or remote load, any unavailable GDN convolution
+history is zero-filled until three local committed rows are available.
+The target always verifies proposals.
+
+For Mooncake, use the same target, draft, cache dtype and speculative width
+on producers and consumers. DSpine2 owns no private draft KV and needs no
+native DMTP tail repair or HC seed. With `DAS_MOONCAKE_DIVERGENT_HITS=1`
+on a consumer, a validated first-token transfer can reuse local dense pages
+while reserving a full remote suffix. Unsafe layouts and unaligned hits use
+the standard lookup. The DecodeBench connector is also admitted.
+
+Keep TP, PP, PCP and DCP at one. DBO, adaptive verification, ReplaySSM,
+watermarking and probabilistic draft sampling are unsupported. Unset
+`VLLM_HCU_QWEN4_DSPINE2` and remove the speculative config to disable it.
+
+For offline tests, point `DSPINE2_TEST_TARGET` and `DSPINE2_TEST_DRAFT`
+at the local checkpoint directories. The tests use real weights and
+synthetic target states. Add `DSPINE2_TEST_HCU=1` on gfx936 to compare
+graph replay with eager outputs. Set `VLLM_HCU_DSPINE2_FUSED=1` to include
+the fused network in the comparison.
 
 ```bash
 PYTHONPATH=adapter_extension/src HCU_ADAPTER_HOST=none VLLM_PLUGINS=__disabled__ \
   VLLM_TARGET_DEVICE=cpu python3 -m pytest -q tests/vllm033/test_qwen4_dspine2.py
 ```
-
-The checkpoint test uses synthetic hidden states and cache pages. HCU
-validation still requires comparing greedy completions to the same target
-without speculation, inspecting accepted tokens per step and measuring
-decode latency under identical prompts and concurrency.
 
 ## V4.1 indexer cache default
 
