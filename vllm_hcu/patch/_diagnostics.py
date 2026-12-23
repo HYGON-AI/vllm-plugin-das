@@ -7,6 +7,7 @@ import importlib
 import linecache
 import re
 from itertools import islice
+from json import JSONDecodeError
 from types import ModuleType, TracebackType
 
 _BACKEND = re.compile(
@@ -36,15 +37,30 @@ def _unsafe_type(exc: BaseException) -> bool:
     return bool(_BACKEND.search(f"{cls.__module__}.{cls.__qualname__}"))
 
 
+def _compatible_error(exc: Exception) -> Exception:
+    # Custom constructors may require state not present in args. Keep a
+    # catchable built-in category without running another custom constructor.
+    message = display_path(exc)
+    for cls in type(exc).__mro__:
+        if cls is Exception:
+            break
+        if cls.__module__ == "builtins" and getattr(builtins, cls.__name__, None) is cls:
+            try:
+                return cls(message)
+            except (TypeError, ValueError):
+                continue
+    return RuntimeError(message)
+
+
 def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
     """Rebuild without the original traceback and retain sanitized diagnostic notes."""
     try:
         error = _rebuild_error(exc, ancestors)
         if _unsafe_type(error) or _BACKEND.search(str(error)):
-            error = RuntimeError(display_path(exc))
+            error = _compatible_error(exc)
     except Exception:
         # Third-party constructors need not accept the original exception args.
-        error = RuntimeError(display_path(exc))
+        error = _compatible_error(exc)
     if hasattr(BaseException, "add_note"):
         for note in getattr(exc, "__notes__", ()):
             if isinstance(note, str):
@@ -62,6 +78,10 @@ def _rebuild_error(exc: Exception, ancestors: set[int]) -> Exception:
     kind = type(exc)
     if _unsafe_type(exc):
         kind = next(cls for cls in kind.__mro__ if cls.__module__ == "builtins")
+    if isinstance(exc, JSONDecodeError):
+        # args only contains the rendered message. doc and pos determine
+        # the exact line and column, including after a multibyte character.
+        return JSONDecodeError(display_path(exc.msg), exc.doc, exc.pos)
     if isinstance(exc, SyntaxError):
         # The formatter prints the full source path and line, even when
         # str(exc) contains only the basename. Preserve the original span.
@@ -96,10 +116,11 @@ def _rebuild_error(exc: Exception, ancestors: set[int]) -> Exception:
         # Do not let traceback formatting look up candidates on the original object.
         return AttributeError(display_path(exc), name=exc.name)
     if isinstance(
-        exc, (ValueError, TypeError, LookupError, RuntimeError, AssertionError, MemoryError, EOFError)
+        exc, (ValueError, TypeError, LookupError, RuntimeError, AssertionError,
+              MemoryError, EOFError, ArithmeticError)
     ):
         return kind(*(_display_arg(a) for a in exc.args))
-    return RuntimeError(display_path(exc))
+    return _compatible_error(exc)
 
 
 def _visible_cause(exc: BaseException) -> BaseException | None:
@@ -114,6 +135,19 @@ def _clean_error(exc: Exception, ancestors: set[int] | None) -> Exception:
     seen = set(ancestors or ())
     seen.add(id(exc))
     head = tail = _copy_error(exc, seen)
+    if isinstance(exc, AttributeError):
+        # Removing obj disables suggestions. Retain safe call sites without
+        # linking the replacement traceback back to excluded frames.
+        frames = []
+        frame = exc.__traceback__
+        while frame is not None:
+            if not _unsafe_frame(frame):
+                frames.append(frame)
+            frame = frame.tb_next
+        for frame in reversed(frames):
+            head.__traceback__ = TracebackType(
+                head.__traceback__, frame.tb_frame, frame.tb_lasti, frame.tb_lineno
+            )
     cause = _visible_cause(exc)
     while isinstance(cause, Exception) and id(cause) not in seen:
         seen.add(id(cause))
