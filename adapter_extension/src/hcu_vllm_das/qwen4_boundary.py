@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in, producer-only repair of a one-step Qwen4 DMTP prefix.
+"""Opt-in, producer or local repair of a one-step Qwen4 DMTP prefix.
 
 The target and DFlash context are causal. Only Native MTP consumes the
 successor. Its last QSA compression group must be regenerated on private
@@ -8,13 +8,20 @@ pages. No change to the token hashes exchanged with Mooncake.
 
 import logging
 import os
+from array import array
+from collections import OrderedDict
 from copy import copy
 from functools import wraps
+from hashlib import sha256
 from types import SimpleNamespace
 
 import torch
 
 log = logging.getLogger(__name__)
+
+# Scope extra checkpoint retention and HC snapshots to long requests. Keeping
+# them for short conversations competes with the ordinary prefix working set.
+_LOCAL_MIN_TOKENS = 64 * 1024
 
 
 def producer(config):
@@ -33,6 +40,26 @@ def producer(config):
         and config.cache_config.enable_prefix_caching
         and pc.pipeline_parallel_size == pc.tensor_parallel_size == 1
         and pc.prefill_context_parallel_size == pc.decode_context_parallel_size == 1
+        and config.model_config.hf_text_config.mtp_num_hidden_layers == 1
+    )
+
+
+def local(config):
+    from .qwen4_dmtp import _has_native_mtp_prefix
+
+    pc = config.parallel_config
+    sp = config.speculative_config
+    return (
+        os.getenv("DAS_DMTP_LOCAL_BOUNDARY") == "1"
+        and config.kv_transfer_config is None
+        and sp is not None
+        and _has_native_mtp_prefix(sp)
+        and config.use_v2_model_runner
+        and config.cache_config.enable_prefix_caching
+        and config.num_hash_lookahead_tokens == 1
+        and pc.pipeline_parallel_size == pc.tensor_parallel_size == 1
+        and pc.prefill_context_parallel_size == pc.decode_context_parallel_size == 1
+        and pc.data_parallel_size == 1
         and config.model_config.hf_text_config.mtp_num_hidden_layers == 1
     )
 
@@ -57,19 +84,26 @@ def boundary_groups(config):
     return main[0], index[0]
 
 
-def private_tail(manager):
+class _RepairBlocks(list):
+    """Tag only a successful alternate lookup, not ordinary or partial hits."""
+
+
+def private_tail(manager, *, selective=False):
     """Use Core's reserved CoW slots, retention and retirement protocol.
 
-    Keep num_cached_block unchanged: never publish the repaired private copy
-    under the shared hash. The immutable source stays in the prefix pool.
+    Keep num_cached_block unchanged during admission. Never publish a pending
+    copy or change the hash on the immutable source page.
     """
     count = manager.get_num_blocks_to_allocate
     admit = manager.add_local_computed_blocks
 
+    def needs_copy(blocks):
+        return bool(blocks) and (not selective or isinstance(blocks, _RepairBlocks))
+
     @wraps(count)
     def reserve(request_id, num_tokens, new_computed_blocks, *args, **kwargs):
         n = count(request_id, num_tokens, new_computed_blocks, *args, **kwargs)
-        return n + int(bool(new_computed_blocks))
+        return n + int(needs_copy(new_computed_blocks))
 
     @wraps(admit)
     def redirect(
@@ -78,7 +112,7 @@ def private_tail(manager):
         num_local_computed_tokens,
         num_external_computed_tokens,
     ):
-        if new_computed_blocks and (
+        if needs_copy(new_computed_blocks) and (
             num_external_computed_tokens
             or new_computed_blocks[-1].is_null
             or len(new_computed_blocks) * manager.block_size
@@ -91,7 +125,7 @@ def private_tail(manager):
             num_local_computed_tokens,
             num_external_computed_tokens,
         )
-        if new_computed_blocks:
+        if needs_copy(new_computed_blocks):
             manager._partial_hit_reqs[request_id] = (
                 len(new_computed_blocks) - 1,
                 new_computed_blocks[-1],
@@ -160,6 +194,209 @@ def configure_cache(cache):
     )
 
 
+def _plain_prompt(req):
+    return (
+        req.num_prompt_tokens >= _LOCAL_MIN_TOKENS
+        and not req.mm_features
+        and req.prompt_embeds is None
+        and req.lora_request is None
+        and req.prompt_token_ids is not None
+        and not req.resumable
+        and not req.num_preemptions
+    )
+
+
+def _align_checkpoint(manager):
+    """Spend a discarded, interior GDN/PLE checkpoint on the previous page.
+
+    The HCU checkpoint adapter already reserves a slot and transports explicit
+    (physical block, start, end, position) targets to the worker. Change both
+    the exported position and its cache key, never just the latter.
+    """
+    from .mamba_checkpoint_cache import is_mamba_prefill_checkpoint_valid
+
+    original = manager.cache_blocks
+    size = manager.block_size
+    unit = manager.block_pool.hash_block_size
+
+    @wraps(original)
+    def cache_blocks(request, num_tokens, *args, **kwargs):
+        rid = request.request_id
+        chunk = manager._req_chunk_ranges.get(rid)
+        if chunk and _plain_prompt(request):
+            start, end = chunk
+            pos = end - size
+            if (
+                start % size == end % size == 0
+                and end == num_tokens < request.num_prompt_tokens - unit
+                and request.shared_prefix_boundary != end - unit
+                and is_mamba_prefill_checkpoint_valid(
+                    start,
+                    end,
+                    pos,
+                    unit,
+                    size,
+                    manager.kv_cache_spec.prefill_checkpoint_alignment,
+                )
+            ):
+                target = manager._hcu_checkpoint_targets.get(rid)
+                checkpoint = manager._checkpoints.get(rid)
+                if target is not None and target[1:] == (start, end, end - unit):
+                    manager._hcu_checkpoint_targets[rid] = (target[0], start, end, pos)
+                elif target is None and checkpoint == (end - unit, pos // size - 1):
+                    col = checkpoint[1]
+                    block = manager.req_to_blocks[rid][col]
+                    if not block.is_null and block.block_hash is None:
+                        manager._checkpoints[rid] = (pos, col)
+                        manager._hcu_checkpoint_targets[rid] = (block, start, end, pos)
+        return original(request, num_tokens, *args, **kwargs)
+
+    manager.cache_blocks = cache_blocks
+
+
+def configure_local(cache):
+    """Probe the *source* lookahead hash only at a proven text junction.
+
+    The previous Core hash covers the salt and all preceding tokens. Verify
+    the final hash unit separately, excluding only its successor. Never alter
+    request hashes or install alternate keys in the block pool.
+    """
+    from vllm.v1.core.kv_cache_utils import get_block_hash
+
+    coord = cache.coordinator
+    size, unit = coord.scheduler_block_size, coord.hash_block_size
+    main, index = boundary_groups(coord.kv_cache_config)
+    managers = {g: coord.single_type_managers[g] for g in (main, index)}
+    if (
+        cache.enable_kv_cache_events
+        or cache.retained_hit_group_ids
+        or size % unit
+        or unit % 4
+        or size <= unit
+        or any(m.block_size != size for m in managers.values())
+    ):
+        log.warning("DMTP local boundary unavailable for this cache layout")
+        return
+    for manager in managers.values():
+        private_tail(manager, selective=True)
+
+    if coord.retention_interval == size:
+        for manager in coord.single_type_managers:
+            if (
+                hasattr(manager, "_hcu_checkpoint_targets")
+                and manager.block_size == size
+                and manager.cache_hit_alignment_tokens == unit
+                and manager.has_prefill_checkpoint_blocks
+            ):
+                _align_checkpoint(manager)
+                log.warning(
+                    "DMTP page-aligned checkpoint group=%d", manager.kv_cache_group_id
+                )
+
+    # Hints are not cache ownership. Bound their lifetime and retain no text.
+    hints = OrderedDict()
+    capacity = coord.kv_cache_config.num_blocks
+    original, free = cache.get_computed_blocks, cache.free
+
+    def key(req, end):
+        tail = array("I", req.prompt_token_ids[end - unit : end])
+        return req.block_hashes[end // unit - 2], sha256(tail).digest()
+
+    def finish_repair(request, col):
+        # The first output proves that the prefill (and the private KV
+        # rewrite) has run. Only now can a later exact replay cross the
+        # junction. Use the fork's own lookahead hash, not a source alias.
+        for group, manager in managers.items():
+            pages = manager.req_to_blocks.get(request.request_id, ())
+            if col >= len(pages):
+                continue
+            page = pages[col]
+            if page.is_null or page.ref_cnt != 1 or page.block_hash is not None:
+                continue
+            manager.block_pool.cache_full_blocks(
+                request=request,
+                blocks=pages,
+                num_cached_blocks=col,
+                num_full_blocks=col + 1,
+                block_size=size,
+                kv_cache_group_id=group,
+            )
+
+    @wraps(free)
+    def publish(request):
+        # Only completed, newly prefilled pages have a worker HC snapshot.
+        start = getattr(request, "_das_local_hit", None)
+        if start is not None and request.num_output_tokens and _plain_prompt(request):
+            if getattr(request, "_das_repaired_tail", False):
+                finish_repair(request, start // size - 1)
+            pages = managers[main].req_to_blocks.get(request.request_id, ())
+            stop = min(len(pages), (request.num_prompt_tokens - 1) // size)
+            for col in range(start // size, stop):
+                end = (col + 1) * size
+                page = pages[col]
+                tag = page.block_hash
+                if (
+                    tag is None
+                    or get_block_hash(tag) != request.block_hashes[end // unit - 1]
+                ):
+                    continue
+                k = key(request, end)
+                hints[k] = (page.block_id, tag)
+                hints.move_to_end(k)
+                if len(hints) > capacity:
+                    hints.popitem(last=False)
+        return free(request)
+
+    @wraps(original)
+    def get(request, max_cache_hit_length=None):
+        normal = original(request, max_cache_hit_length)
+        if not _plain_prompt(request) or not cache.prefix_cache_lookup_enabled(request):
+            return normal
+        request._das_local_hit = normal[1]
+        request._das_repaired_tail = False
+        limit = request.num_prompt_tokens - 1
+        if max_cache_hit_length is not None:
+            limit = min(limit, max_cache_hit_length)
+        for col in range(limit // size, normal[1] // size, -1):
+            end = col * size
+            hint = hints.get(key(request, end))
+            if hint is None:
+                continue
+            page_id, tag = hint
+            source_hash = get_block_hash(tag)
+            n = end // unit
+            if source_hash == request.block_hashes[n - 1]:
+                continue
+            probe = request.block_hashes[: n - 1] + [source_hash]
+            blocks, hit, _ = coord.find_longest_cache_hit(probe, end)
+            if hit != end or any(
+                len(blocks[g]) != col or blocks[g][-1].is_null for g in managers
+            ):
+                return normal
+            page = blocks[main][-1]
+            # Object identity also rejects eviction + reinsertion of the same hash.
+            if page.block_id != page_id or page.block_hash is not tag:
+                return normal
+            selected = tuple(
+                _RepairBlocks(group) if i in managers else group
+                for i, group in enumerate(blocks)
+            )
+            request._das_local_hit = end
+            request._das_repaired_tail = True
+            return cache.create_kv_cache_blocks(selected), end, 0
+        return normal
+
+    cache.get_computed_blocks = get
+    cache.free = publish
+    log.warning(
+        "DMTP local boundary enabled groups=%s block=%d unit=%d min_prompt=%d",
+        tuple(managers),
+        size,
+        unit,
+        _LOCAL_MIN_TOKENS,
+    )
+
+
 def install():
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -175,6 +412,8 @@ def install():
             if self.connector.supports_divergent_local_hybrid_hits:
                 raise ValueError("DMTP repair requires a common hit boundary")
             configure_cache(self.kv_cache_manager)
+        elif local(self.vllm_config):
+            configure_local(self.kv_cache_manager)
 
     update = GPUModelRunner.update_requests
 
@@ -182,7 +421,9 @@ def install():
     def track(self, scheduler_output):
         result = update(self, scheduler_output)
         repair = getattr(self.speculator, "_boundary", None)
-        if repair is not None:
+        if repair is not None and (
+            not repair.selective or scheduler_output.scheduled_new_reqs
+        ):
             repair.update(scheduler_output)
         return result
 
@@ -249,7 +490,8 @@ def write_group(model, hidden, ids, end, main_page, index_page, page_size):
 class Boundary:
     """One retained compression group per physical MTP page, TP1 text only."""
 
-    def __init__(self, config, helper):
+    def __init__(self, config, helper, *, selective=False):
+        self.selective = selective
         self.main, self.index = boundary_groups(config)
         self.size = config.kv_cache_groups[self.main].kv_cache_spec.block_size
         self.model = helper.model.model
@@ -266,7 +508,11 @@ class Boundary:
         self.pending.clear()
         for req in output.scheduled_new_reqs:
             end = req.num_computed_tokens
-            if not end:
+            if not end or (self.selective and (end % self.size or not self.copies)):
+                continue
+            i = end // self.size - 1
+            main, index = (req.block_ids[g][i] for g in (self.main, self.index))
+            if self.selective and main not in self.copies and index not in self.copies:
                 continue
             if (
                 end % self.size
@@ -274,8 +520,6 @@ class Boundary:
                 or end >= len(req.prompt_token_ids)
             ):
                 raise RuntimeError("Unexpected DMTP prefix boundary")
-            i = end // self.size - 1
-            main, index = (req.block_ids[g][i] for g in (self.main, self.index))
             if main not in self.copies or index not in self.copies:
                 raise RuntimeError("Refusing to repair a shared MTP cache page")
             self.pending[req.req_id] = (
@@ -293,6 +537,8 @@ class Boundary:
         saves = []
         for i, rid in enumerate(batch.req_ids[: batch.num_reqs]):
             if not batch.is_prefilling_np[i]:
+                continue
+            if self.selective and batch.prefill_len_np[i] < _LOCAL_MIN_TOKENS:
                 continue
             start = int(batch.num_computed_tokens_np[i])
             stop = min(
