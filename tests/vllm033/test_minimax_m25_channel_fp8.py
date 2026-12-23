@@ -392,6 +392,21 @@ def test_missing_update_preflight_rejected_before_loading(monkeypatch):
         candidate.MiniMaxM2ChannelMethod(None, None, None)
 
 
+def test_transfer_without_adapter_worker_rejected_at_construction(monkeypatch):
+    from hcu_adapter.bridges.vllm_model_load import PostModelLoadError
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(worker_cls="vllm.v1.worker.gpu_worker.Worker"),
+        weight_transfer_config=SimpleNamespace(backend="ipc"),
+    )
+    monkeypatch.setattr(candidate, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(candidate, "_validate_moe", lambda _: None)
+    monkeypatch.setattr(candidate, "_require_aiter_experts", lambda: None)
+    monkeypatch.setattr(candidate, "require_update_preflight", lambda: None)
+    with pytest.raises(PostModelLoadError, match="Adapter load seam"):
+        candidate.MiniMaxM2ChannelMethod(None, None, None)
+
+
 @pytest.mark.parametrize("load_format", ["auto", "dummy"])
 def test_core_rejects_entire_missing_expert_layer(monkeypatch, load_format):
     from vllm.model_executor.model_loader.reload import layerwise
@@ -483,6 +498,193 @@ def test_missing_expert_failure_survives_finish_retries():
     assert model.ordinary.weight.item() == 3
     for name, param in owners.items():
         assert getattr(layer, name) is param and param.item() == 3
+
+
+@torch.no_grad()
+def test_retry_rejects_equal_size_duplicate_fused_shard():
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    def copy_shard(param, loaded_weight, loaded_shard_id):
+        param[loaded_shard_id].copy_(loaded_weight)
+
+    model = torch.nn.Linear(1, 3, bias=False)
+    model.weight.weight_loader = copy_shard
+    layerwise.record_metadata_for_reloading(model)
+    candidate.install_transfer_guard(model)
+    hook = model._hcu_ple_weight_update
+    info = layerwise.get_layerwise_info(model)
+    original = info.reset
+
+    def send(value, shards):
+        layerwise.initialize_layerwise_reload(model)
+        hook("start")
+        for shard in shards:
+            model.weight.weight_loader(model.weight, torch.tensor([value]), shard)
+
+    send(2.0, (0, 1, 2))
+    hook("abort")
+    assert info.reset == original
+    send(3.0, (0, 0, 2))
+    with pytest.raises(RuntimeError, match="resending"):
+        hook("validate")
+    hook("abort")
+    send(4.0, (2, 1, 0))
+    hook("validate")
+    layerwise.finalize_layerwise_reload(model, SimpleNamespace())
+    hook("end")
+    assert info.reset == original
+    assert model.weight.tolist() == [[4.0], [4.0], [4.0]]
+
+
+@torch.no_grad()
+def test_interrupted_dense_copy_requires_complete_resend():
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    def copy_weight(param, loaded_weight):
+        param.copy_(loaded_weight)
+
+    model = torch.nn.Sequential(torch.nn.Linear(1, 1))
+    for param in model.parameters():
+        param.weight_loader = copy_weight
+    layerwise.record_metadata_for_reloading(model)
+    candidate.install_transfer_guard(model)
+    hook = model._hcu_ple_weight_update
+
+    for value in (2, 3, 4):
+        layerwise.initialize_layerwise_reload(model)
+        hook("start")
+        weight = model[0].weight
+        weight.weight_loader(weight, torch.full_like(weight, value, device="cpu"))
+        if value == 3:
+            # Core normally allows short layers for padding. A retry must
+            # not accept fewer elements than were copied before the abort.
+            with pytest.raises(RuntimeError, match="resending"):
+                hook("validate")
+            hook("abort")
+            continue
+        bias = model[0].bias
+        bias.weight_loader(bias, torch.full_like(bias, value, device="cpu"))
+        if value == 2:
+            hook("abort")
+        else:
+            hook("validate")
+            layerwise.finalize_layerwise_reload(model, SimpleNamespace())
+            hook("end")
+    assert model[0].weight.item() == model[0].bias.item() == 4
+
+
+@pytest.mark.parametrize("fault", ["receive", "finish", "materialized"])
+@torch.no_grad()
+def test_transfer_abort_discards_shards_and_allows_fresh_reload(fault):
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    def copy_weight(param, loaded_weight):
+        param.copy_(loaded_weight)
+
+    model = torch.nn.Module()
+    model.dense = torch.nn.Linear(1, 1, bias=False)
+    model.dense.weight.weight_loader = copy_weight
+    model.experts = experts = torch.nn.Module()
+    for name in candidate._EXPERT_PARAMS:
+        param = torch.nn.Parameter(torch.ones(1), requires_grad=False)
+        param.weight_loader = copy_weight
+        experts.register_parameter(name, param)
+    owners = dict(experts.named_parameters())
+    candidate._guard_empty_reload(experts)
+    layerwise.record_metadata_for_reloading(model)
+    candidate.install_transfer_guard(model)
+    hook = model._hcu_ple_weight_update
+    info = layerwise.get_layerwise_info(experts)
+
+    def start():
+        layerwise.initialize_layerwise_reload(model)
+        hook("start")
+
+    def send(param, value):
+        param.weight_loader(param, torch.full(param.shape, value, dtype=param.dtype))
+
+    start()
+    send(model.dense.weight, 2)
+    first, *remaining = owners
+    if fault == "finish":
+        with pytest.raises(RuntimeError, match="missing expert layer"):
+            hook("validate")
+    else:
+        send(getattr(experts, first), 2)
+        assert info.loaded_weights
+        if fault == "materialized":
+            # A shard validation failure can occur after materialization,
+            # with all elements counted but before copy-back to live owners.
+            layerwise.materialize_layer(experts, info)
+            info.load_numel = info.load_numel_total
+    hook("abort")
+    assert not info.can_load() and not info.loaded_weights and info.kernel_tensors is None
+    assert experts not in layerwise.LOADING_LAYERS
+    assert all(getattr(experts, name) is owner for name, owner in owners.items())
+
+    start()
+    send(model.dense.weight, 3)
+    for name in remaining:
+        send(getattr(experts, name), 3)
+    # The first shard from the interrupted update must not complete this layer.
+    assert info.can_load() and len(info.loaded_weights) == len(remaining)
+    hook("abort")
+
+    start()
+    for name in owners:
+        send(getattr(experts, name), 4)
+    with pytest.raises(RuntimeError, match="resending"):
+        hook("validate")
+    hook("abort")
+
+    start()
+    send(model.dense.weight, 5)
+    for name in owners:
+        send(getattr(experts, name), 5)
+    hook("validate")
+    layerwise.finalize_layerwise_reload(model, SimpleNamespace())
+    hook("end")
+    assert model.dense.weight.item() == 5
+    for name, owner in owners.items():
+        assert getattr(experts, name) is owner and owner.item() == 5
+
+
+def test_transfer_guard_is_scoped_and_does_not_replace_foreign_hook():
+    from hcu_vllm_das.quantization import minimax_m2_activation as activation
+
+    model = torch.nn.Module()
+    config = SimpleNamespace(model_config=SimpleNamespace(quantization=candidate.NAME))
+    engine = SimpleNamespace(model=model)
+    worker = SimpleNamespace(weight_transfer_engine=engine)
+    context = SimpleNamespace(vllm_config=config, worker=worker)
+    assert not activation._uses_checkpoint_transfer(context)
+    config.weight_transfer_config = SimpleNamespace(backend="nccl")
+    with pytest.raises(RuntimeError, match="abort support"):
+        activation._install_transfer_guard(context)
+    worker._abort_ple_update = Mock()
+    with pytest.raises(RuntimeError, match="drain_pending"):
+        activation._install_transfer_guard(context)
+    assert not hasattr(model, "_hcu_ple_weight_update")
+    engine.drain_pending = Mock()
+    for backend in ("nccl", "ipc"):
+        config.weight_transfer_config = SimpleNamespace(backend=backend)
+        assert activation._uses_checkpoint_transfer(context)
+        activation._install_transfer_guard(context)
+    config.model_config.quantization = "other"
+    assert not activation._uses_checkpoint_transfer(context)
+    draft = torch.nn.Module()
+    config.speculative_config = SimpleNamespace(
+        draft_model_config=SimpleNamespace(quantization=candidate.NAME)
+    )
+    engine.supports_draft_weight_update = True
+    worker.get_draft_model = lambda: draft
+    assert activation._uses_checkpoint_transfer(context)
+    activation._install_transfer_guard(context)
+    assert draft._hcu_ple_weight_update is not model._hcu_ple_weight_update
+    foreign = model._hcu_ple_weight_update = Mock()
+    with pytest.raises(RuntimeError, match="another owner"):
+        candidate.install_transfer_guard(model)
+    assert model._hcu_ple_weight_update is foreign
 
 
 def test_reject_kernel_reload_before_mutation(monkeypatch):

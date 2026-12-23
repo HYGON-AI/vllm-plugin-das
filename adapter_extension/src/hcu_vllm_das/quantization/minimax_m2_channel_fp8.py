@@ -105,7 +105,111 @@ def _guard_empty_reload(layer):
             )
 
     checked_reset._minimax_checked = True
+    # Explicit abort must release storage without reporting a second error.
+    checked_reset._minimax_abort = reset
     info.reset = checked_reset
+
+
+class _CheckpointTransfer:
+    """Adapter calls this on the selected model, including on receive failures."""
+
+    def __init__(self, model):
+        from weakref import ref
+
+        self.model = ref(model)
+        self.active = {}
+        self.require_resend = {}
+
+    @staticmethod
+    def _record(info, coverage):
+        # Core can finish a fused layer on element count alone. A repeated Q
+        # shard must not stand in for a missing K shard during recovery.
+        if not info.load_numel:
+            return
+        for name, bound in info.loaded_weights:
+            args = bound.arguments
+            shard = args.get("loaded_shard_id", args.get("shard_id"))
+            # Standard linear loaders use string or integer shard IDs.
+            key = (name, shard if isinstance(shard, (str, int)) else None)
+            weight = args.get("loaded_weight")
+            size = weight.numel() if isinstance(weight, torch.Tensor) else 1
+            coverage[key] = max(coverage.get(key, 0), size)
+
+    @staticmethod
+    def _track_reset(info, reset, coverage):
+        # Completed layers reset during receive, before validate. Capture only
+        # scalar metadata, never a layer or checkpoint tensor in Core's record.
+        def tracked_reset():
+            _CheckpointTransfer._record(info, coverage)
+            reset()
+
+        info.reset = tracked_reset
+
+    def __call__(self, action):
+        from vllm.model_executor.model_loader.reload import layerwise
+
+        model = self.model()
+        if action == "start":
+            # Core has just replaced live parameters with meta tensors.
+            for layer in model.modules():
+                info = layerwise.get_layerwise_info(layer)
+                self.active[layer] = (info, info.reset, {})
+            for info, reset, coverage in self.active.values():
+                if info.loaded_weights or info.load_numel:
+                    raise RuntimeError("MiniMax reload found buffered weights from a prior update")
+                if info.load_numel_total and not getattr(reset, "_minimax_checked", False):
+                    self._track_reset(info, reset, coverage)
+        elif action == "validate":
+            for layer, (info, reset, coverage) in self.active.items():
+                if getattr(reset, "_minimax_checked", False):
+                    # Nonempty experts check their exact shard set before packing.
+                    if info.can_load() and not info.load_numel:
+                        name = getattr(layer, "layer_name", "MiniMax M2.5")
+                        raise RuntimeError(f"MiniMax M2.5 missing expert layer {name}")
+                    continue
+                self._record(info, coverage)
+                for key, size in self.require_resend.get(layer, {}).items():
+                    if coverage.get(key, -1) < size:
+                        raise RuntimeError(f"MiniMax recovery requires resending {key}")
+        elif action in ("abort", "end"):
+            # Restore per-record callbacks even if restoring an owner fails.
+            for info, reset, _ in self.active.values():
+                info.reset = reset
+            if action == "end":
+                self.require_resend.clear()
+            else:
+                # Core skips records still marked loadable on the next start.
+                # Restore owners and discard shards. Values already copied
+                # cannot be undone, so require a fresh resend on retry.
+                if hasattr(model, "_original_do_torchao_reload"):
+                    model._do_torchao_reload = model._original_do_torchao_reload
+                for layer, (info, reset, coverage) in self.active.items():
+                    if coverage:
+                        required = self.require_resend.setdefault(layer, {})
+                        for key, size in coverage.items():
+                            required[key] = max(required.get(key, 0), size)
+                    if info.kernel_tensors is not None:
+                        layerwise._place_kernel_tensors(layer, info)
+                        layerwise.LOADING_LAYERS.discard(layer)
+                        getattr(reset, "_minimax_abort", reset)()
+            self.active.clear()
+        else:
+            raise ValueError(f"Unknown MiniMax weight update action {action!r}")
+
+
+def install_transfer_guard(model):
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    if not callable(getattr(layerwise, "_place_kernel_tensors", None)) or not hasattr(
+        layerwise, "LOADING_LAYERS"
+    ):
+        raise RuntimeError("MiniMax checkpoint transfer requires Core layerwise recovery")
+    hook = getattr(model, "_hcu_ple_weight_update", None)
+    if isinstance(hook, _CheckpointTransfer) and hook.model() is model:
+        return
+    if hook is not None:
+        raise RuntimeError("MiniMax weight update hook already has another owner")
+    model._hcu_ple_weight_update = _CheckpointTransfer(model)
 
 
 def _validate_expert_shards(keys, num_experts):
@@ -348,6 +452,12 @@ class MiniMaxM2ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
             raise RuntimeError(
                 "MiniMax M2.5 AITER requires OpenDAS Core weight update preflight"
             ) from exc
+        config = get_current_vllm_config_or_none()
+        transfer = getattr(config, "weight_transfer_config", None)
+        if getattr(transfer, "backend", None) in ("nccl", "ipc"):
+            from hcu_adapter.bridges.vllm_model_load import require_post_model_load
+
+            require_post_model_load(config)
         CompressedTensorsMoEMethod.__init__(self, moe)
         self.weight_quant = weight_quant
         self.input_quant = input_quant
