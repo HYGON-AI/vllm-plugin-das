@@ -24,6 +24,8 @@ from importlib.abc import MetaPathFinder
 from threading import RLock
 from types import ModuleType
 
+from .environment import vision_pos_embed_reuse_enabled
+
 DENSE_MODULE = "vllm.model_executor.models.qwen3_vl"
 MOE_MODULE = "vllm.model_executor.models.qwen3_vl_moe"
 
@@ -138,6 +140,11 @@ def _publish(module: ModuleType) -> None:
         raise Qwen3VLTieEmbeddingsError(
             f"Qwen3-VL guard could not wrap all constructors in {module.__name__!r}"
         )
+    # Share the existing post-import hook for qwen3_vl.
+    if module.__name__ == DENSE_MODULE and vision_pos_embed_reuse_enabled():
+        from .qwen3_vl_pos_embed import install
+
+        install(module)
     _publication[module.__name__] = constructors
 
 
