@@ -1094,6 +1094,14 @@ def _patch_dflash2_model_and_speculator() -> None:
                 return orig_sample_draft(sample_hidden_states, *a, **kw)
 
             self.mtp_helper.sample_draft = _capture_sample_draft
+            from . import qwen4_seed
+
+            self._seed_hc = None
+            if (
+                qwen4_seed.enabled(vllm_config)
+                and vllm_config.kv_transfer_config.kv_role == "kv_producer"
+            ):
+                self._seed_hc = qwen4_seed.capture(self.mtp_helper)
             self._target_inner = None
 
         def load_model(self, target_model: nn.Module) -> None:
@@ -1409,6 +1417,17 @@ def _patch_dflash2_model_and_speculator() -> None:
                 is_profile=is_profile,
                 num_speculative_tokens=1 if num_speculative_tokens != 0 else 0,
             )
+            if self._seed_hc is not None and not dummy_run and not is_profile:
+                from .qwen4_seed import publish
+
+                publish(
+                    getattr(self, "_seed_worker", None),
+                    self._seed_hc,
+                    input_batch,
+                    attn_metadata,
+                    self.mtp_helper.model.model.layers[0].self_attn,
+                    last_sampled,
+                )
             if num_reqs > 0:
                 self._stage1_t1_buf[:num_reqs].copy_(mtp_draft[:num_reqs, 0])
                 self._stage1_t1_buf[:num_reqs].clamp_(
@@ -1742,6 +1761,10 @@ def install_qwen4_dmtp() -> None:
     if os.environ.get("VLLM_HCU_QWEN4_DMTP", "1") == "0":
         return
     _patch_dmtp_prefix_dependency()
+    if os.getenv("DAS_DMTP_SEED") == "1":
+        from . import qwen4_seed
+
+        qwen4_seed.install()
     if os.getenv("DAS_DMTP_BOUNDARY") == "1":
         from . import qwen4_boundary
 
