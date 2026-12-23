@@ -333,7 +333,9 @@ default zero-workspace solution and checks the ID against LightOp's
 supported plans. Plan enumeration order does not determine the default.
 Both automatic paths use LightOp `minimax31_decode_lt.project`, which
 checks the native `run_plan` submission status. The heuristic query uses
-the hipBLASLt 0.10.0 ABI from DTK 26.10. An unrecognized ABI is a plan miss.
+the hipBLASLt 0.10.0 ABI from DTK 26.10. Missing query or cleanup symbols
+and an unrecognized ABI count as plan misses for M above 96. Smaller
+shapes use only the basic LightOp plan interface.
 Explicit M128 VERIFY bindings retain priority.
 If automatic selection finds no plan or no qualified zero-workspace
 tile, it warns and uses the MiniMax Triton INT8 kernel with the same scale

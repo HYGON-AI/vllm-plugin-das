@@ -86,3 +86,55 @@ def test_heuristic_error_releases_resources():
     lib.hipblasLtMatmulDescDestroy.assert_called_once()
     lib.hipblasLtDestroy.assert_called_once()
     lib.destroy_plan.assert_called_once_with(55)
+
+
+@pytest.mark.parametrize("missing", [
+    "Create", "Destroy", "GetVersion",
+    "MatmulDescCreate", "MatmulDescDestroy", "MatmulDescSetAttribute",
+    "MatmulPreferenceCreate", "MatmulPreferenceDestroy", "MatmulPreferenceSetAttribute",
+    "MatrixLayoutCreate", "MatrixLayoutDestroy",
+    "MatmulAlgoGetHeuristic", "MatmulAlgoConfigGetAttribute",
+])
+def test_missing_heuristic_symbol_falls_back_before_allocation(monkeypatch, missing):
+    lib = _library()
+    create = lib.hipblasLtCreate
+    delattr(lib, "hipblasLt" + missing)
+    lt = SimpleNamespace(_library=lambda _: lib, project=Mock())
+    monkeypatch.setitem(sys.modules, "lightop.minimax31_decode_lt", lt)
+    monkeypatch.setattr(blas, "_solution", blas._solution.__wrapped__)
+    fallback = Mock()
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.parallel.minimax31_w8a8_direct",
+                        SimpleNamespace(scaled_mm_row_major=fallback))
+
+    q = torch.empty(97, 3072, dtype=torch.int8, device="meta")
+    w = torch.empty(6144, 3072, dtype=torch.int8, device=q.device).t()
+    qs = torch.ones(97, 1, device=q.device)
+    ws = torch.ones(6144, 1, device=q.device)
+    with pytest.warns(RuntimeWarning, match="No qualified hipBLASLt plan"):
+        assert blas.native_mm(q, w, qs, ws) is fallback.return_value
+    fallback.assert_called_once_with(q, w, qs, ws)
+    lt.project.assert_not_called()
+    create.assert_not_called()
+    lib.destroy_plan.assert_called_once_with(55)
+    # Small-row selection only depends on the basic LightOp plan interface.
+    assert blas._select(lib, 96, 3072, 100, 200) == 27278
+
+
+def test_error_inside_available_heuristic_is_not_a_missing_symbol():
+    lib = _library()
+    lib.hipblasLtMatmulAlgoGetHeuristic.side_effect = AttributeError("query internal error")
+    with pytest.raises(AttributeError, match="query internal error"):
+        blas._select(lib, 97, 3072, 100, 200)
+    lib.hipblasLtDestroy.assert_called_once()
+    lib.destroy_plan.assert_called_once_with(55)
+
+
+@pytest.mark.parametrize("unavailable", [None, OSError("unresolved symbol")])
+def test_unavailable_query_entry(unavailable):
+    from unittest.mock import PropertyMock
+
+    lib = _library()
+    type(lib).hipblasLtMatmulAlgoGetHeuristic = PropertyMock(side_effect=unavailable, return_value=None)
+    assert blas._select(lib, 6144, 8192, 100, 200) is None
+    lib.hipblasLtCreate.assert_not_called()
+    lib.destroy_plan.assert_called_once_with(55)

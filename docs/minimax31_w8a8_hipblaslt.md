@@ -18,7 +18,10 @@ plan for small rows. For M>96 automatic dispatch asks
 `hipblasLtMatmulAlgoGetHeuristic` for one zero-workspace solution using
 the same TN layouts and outer-vector scaling as the projection. It checks
 the hipBLASLt 0.10.0 result ABI and verifies the solution ID against the
-zero-workspace plans available in LightOp. Both automatic paths submit
+zero-workspace plans available in LightOp. If the linked library lacks a
+required heuristic or cleanup symbol, large rows take the same logged
+Triton fallback as a missing plan, before any query handles are allocated.
+Small rows need only the basic plan API. Both automatic paths submit
 through `lightop.minimax31_decode_lt.project` and propagate nonzero
 `run_plan` status. LightOp 0.6.0's generic channelwise wrapper cannot report
 such failures. A successful submission does not synchronize the stream.

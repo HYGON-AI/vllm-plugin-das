@@ -17,6 +17,14 @@ _OUTER_VEC_32F = 3
 _MAX_WORKSPACE_BYTES = 1
 _ALGO_CONFIG_ID = 0
 
+_QUERY_SYMBOLS = (
+    "Create", "Destroy", "GetVersion",
+    "MatmulDescCreate", "MatmulDescDestroy", "MatmulDescSetAttribute",
+    "MatmulPreferenceCreate", "MatmulPreferenceDestroy", "MatmulPreferenceSetAttribute",
+    "MatrixLayoutCreate", "MatrixLayoutDestroy",
+    "MatmulAlgoGetHeuristic", "MatmulAlgoConfigGetAttribute",
+)
+
 
 class _Algo(ct.Structure):
     _fields_ = [("data", ct.c_uint8 * 16), ("max_workspace_bytes", ct.c_size_t)]
@@ -31,8 +39,18 @@ class _Result(ct.Structure):
 
 def default_solution(lib, n, m, k, channel_ptr, token_ptr):
     """Query the same library linked by LightOp. Never submit a GEMM here."""
+    # LightOp can expose its basic plan API without exporting the underlying
+    # Lt symbols. Resolve even the destructors before allocating any handles.
+    # Only lookup failures are plan misses. Do not catch errors from calls.
+    try:
+        api = {name: getattr(lib, "hipblasLt" + name) for name in _QUERY_SYMBOLS}
+    except (AttributeError, OSError):
+        return None
+    if not all(callable(fn) for fn in api.values()):
+        return None
+
     def check(name, *args):
-        status = getattr(lib, "hipblasLt" + name)(*args)
+        status = api[name](*args)
         if status:
             raise RuntimeError(f"hipblasLt{name} failed for {n}/{m}/{k} with status {status}")
 
@@ -70,7 +88,7 @@ def default_solution(lib, n, m, k, channel_ptr, token_ptr):
         a, b = layout(_R_8I, k, n), layout(_R_8I, k, m)
         c, d = layout(_R_32I, n, m), layout(_R_16BF, n, m)
         result, count = _Result(), ct.c_int()
-        status = lib.hipblasLtMatmulAlgoGetHeuristic(
+        status = api["MatmulAlgoGetHeuristic"](
             handle, desc, a, b, c, d, pref, 1, ct.byref(result), ct.byref(count),
         )
         if status == _NOT_SUPPORTED:
