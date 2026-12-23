@@ -1,14 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Decode-only CUDA Graph for gfx938 TP8 with optional eager DFly5."""
 import torch
-from hcu_vllm_das.hy4_constructor import bind_constructor
-from hcu_vllm_das.models.hy4_standard.vl_model import HYV4VLForConditionalGeneration
 from hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe import HYV4FlashAiterW4A8Method
 from hcu_vllm_das.models.hy_v4_flash.quantization import validate_flash_quant_parallelism
-from hcu_vllm_das.models.hy_v4_flash.w4a8 import HYV4FlashW4A8Config
-from vllm.model_executor.layers.fused_moe import RoutedExperts
-
-from .tp8 import HY4TP8W4A8Config, HYV4TP8VLForConditionalGeneration
 
 
 def validate_graph_execution(config):
@@ -27,24 +21,10 @@ def validate_graph_execution(config):
         or config.compilation_config.mode.name != "NONE"
         or config.kernel_config.moe_backend != "aiter"
         or config.kv_transfer_config is not None
-        or config.model_config.quantization != HY4TP8GraphW4A8Config.get_name()
+        or config.model_config.quantization != "hcu_hy4_tp8_w4a8"
     ):
         raise ValueError("Expected ordinary TP8 with V2, AITER and FULL_DECODE_ONLY")
     return True
-
-
-def validate_graph_model(config):
-    validate_graph_execution(config)
-    multimodal = config.model_config.get_multimodal_config()
-    if any(multimodal.get_limit_per_prompt(kind) for kind in ("image", "video")):
-        raise ValueError("TP8 Graph is configured for text")
-    return "standalone_tp8_graph"
-
-
-class HYV4TP8GraphVLForConditionalGeneration(HYV4TP8VLForConditionalGeneration):
-    __init__ = bind_constructor(
-        HYV4VLForConditionalGeneration.__init__, {"validate_vl_runtime": validate_graph_model}
-    )
 
 
 class TP8GraphAiterMethod(HYV4FlashAiterW4A8Method):
@@ -58,17 +38,3 @@ class TP8GraphAiterMethod(HYV4FlashAiterW4A8Method):
         arch = properties.gcnArchName.split(":")[0]
         if (self.moe.tp_size, arch, properties.multi_processor_count) != (8, "gfx938", 64):
             raise ValueError("Graph capture requires gfx938/64CU TP8")
-
-
-class HY4TP8GraphW4A8Config(HY4TP8W4A8Config):
-    @classmethod
-    def get_name(cls):
-        return "hcu_hy4_tp8_graph_w4a8"
-
-    def get_quant_method(self, layer, prefix):
-        if isinstance(layer, RoutedExperts):
-            if not hasattr(self, "_tp_experts"):
-                self._tp_experts = HYV4FlashW4A8Config.for_moe(self)
-            self._tp_experts.get_quant_method(layer, prefix)
-            return TP8GraphAiterMethod(layer.moe_config)
-        return super().get_quant_method(layer, prefix)

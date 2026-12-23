@@ -2,11 +2,7 @@
 """Opt-in HY4 TP8 architectures and channel W4A8 quantization."""
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
 
-_MODELS = {
-    "HYV4TP8ForCausalLM": "tp8",
-    "HYV4TP8VLForConditionalGeneration": "tp8",
-    "HYV4TP8GraphVLForConditionalGeneration": "tp8_graph",
-}
+_ARCH = "HYV4TP8ForCausalLM"
 _publication = None
 
 
@@ -16,9 +12,9 @@ def check_health():
     from vllm.model_executor.layers.quantization import get_quantization_config
     from vllm.model_executor.models import ModelRegistry
 
-    entries, configs = _publication
-    if (any(ModelRegistry.models.get(name) is not entry for name, entry in entries.items())
-            or any(get_quantization_config(cls.get_name()) is not cls for cls in configs)):
+    entry, config = _publication
+    if (ModelRegistry.models.get(_ARCH) is not entry
+            or get_quantization_config(config.get_name()) is not config):
         raise ExtensionCommitError("HY4 TP8 registration changed owner")
 
 
@@ -37,18 +33,14 @@ def activate(context):
     from vllm.model_executor.models import ModelRegistry
 
     from .models.hy4_standard.tp8 import HY4TP8W4A8Config
-    from .models.hy4_standard.tp8_graph import HY4TP8GraphW4A8Config
 
-    configs = (HY4TP8W4A8Config, HY4TP8GraphW4A8Config)
-    if (any(name in ModelRegistry.models for name in _MODELS)
-            or any(cls.get_name() in QUANTIZATION_METHODS for cls in configs)):
+    name = HY4TP8W4A8Config.get_name()
+    if _ARCH in ModelRegistry.models or name in QUANTIZATION_METHODS:
         raise RuntimeError("HY4 TP8 model or quantization already registered")
     try:
-        for cls in configs:
-            register_quantization_config(cls.get_name())(cls)
-        for name, module in _MODELS.items():
-            ModelRegistry.register_model(name, f"hcu_vllm_das.models.hy4_standard.{module}:{name}")
-        _publication = ({name: ModelRegistry.models[name] for name in _MODELS}, configs)
+        register_quantization_config(name)(HY4TP8W4A8Config)
+        ModelRegistry.register_model(_ARCH, f"hcu_vllm_das.models.hy4_standard.tp8:{_ARCH}")
+        _publication = (ModelRegistry.models[_ARCH], HY4TP8W4A8Config)
         check_health()
     except BaseException as error:
         raise ExtensionCommitError("HY4 TP8 publication failed") from error

@@ -175,6 +175,11 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
         if family == "hy_v4":
             from ..hy4_standard.decode_graph import requested
             decode_graph = requested(target, parallel)
+            if decode_graph and target.quantization == "hcu_hy4_tp8_w4a8":
+                if self.enforce_eager is None:
+                    self.enforce_eager = True
+                if self.num_speculative_tokens is None:
+                    self.num_speculative_tokens = 5
             if not target.enforce_eager and not (decode_graph and self.enforce_eager is True):
                 raise ValueError("Standard HY4 DFly on stock Core requires explicit eager execution")
             from ..hy4_standard.pd_policy import is_standard_vl_target
@@ -252,7 +257,7 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
         if self.quantization not in (None, target.quantization):
             raise ValueError("DFly must preserve checkpoint quantization")
         checkpoint_quant = target.quantization
-        if family == "hy_v4" and checkpoint_quant == "hcu_hy4_tp8_graph_w4a8":
+        if family == "hy_v4" and checkpoint_quant == "hcu_hy4_tp8_w4a8":
             if not decode_graph or n != 5 or self.rejection_sample_method != "standard":
                 raise ValueError("TP8 Graph requires standard DFly5 verification")
             checkpoint_quant = "compressed-tensors"
