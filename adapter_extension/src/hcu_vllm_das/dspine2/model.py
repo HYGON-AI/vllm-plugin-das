@@ -91,6 +91,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self._tails = {}
         self._full = {}
         self._lookup = None
+        self._packed = None
 
     def bind(self, weights, embedding, head):
         if any(
@@ -115,6 +116,13 @@ class Qwen4DSpine2DraftModel(nn.Module):
 
             self._lookup = lookup
         self.head = head[:248320].detach()
+        if self._lookup is not None:
+            from .packed import pack
+
+            self._packed = pack(self.config, weights, self.embedding, self.head)
+            if self._packed is not None:
+                logger.info("DSpine2 packed draft BF16 active")
+                return
         self.w = weights
         for i in range(4):
             for projection, scales in (
@@ -483,6 +491,12 @@ class Qwen4DSpine2DraftModel(nn.Module):
         gdn_memory,
         capture_tail=False,
     ):
+        if self._packed is not None:
+            from .packed import propose
+
+            return propose(
+                self._packed, QSA_LAYERS, input_ids, positions, last, aux, qsa_memory, gdn_memory
+            )
         anchor = self.embed_input_ids(input_ids)
         h, context = self.entry(anchor, last, aux)
         angle = positions[:, None] + torch.arange(7, device=h.device)

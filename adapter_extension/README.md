@@ -82,7 +82,7 @@ both 12 and the 64-token prefix unit. If a prefix hit leaves fewer than
 three fresh rows, the draft zero pads missing convolution history. This
 can change proposals compared with recomputing the entire prompt.
 
-On gfx936 the drafter processes up to eight requests per chunk. With
+On gfx936 the default drafter processes up to eight requests per chunk. With
 contiguous vocabulary rows, Triton kernels reduce gathered embeddings
 and score candidate IDs. During profiling the draft captures each batch
 size from one to the profiled limit, sharing a scratch pool. The runner replays
@@ -98,6 +98,29 @@ computation.
 Set `VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=0` to disable replay and restore two-request chunks.
 `VLLM_HCU_USE_CUSTOM_OPS=0` takes precedence over the replay flag.
 Unset `VLLM_HCU_QWEN4_DSPINE2` and remove the draft configuration to disable it.
+
+To build a wheel with Tencent's packed BF16 draft, use the pinned checkout
+below from the Plugin repository root. Use a fresh output directory and a
+virtual environment with the paired HCU dependencies. The builder verifies
+the source hashes and packages the draft modules and license in a temporary
+copy of the plugin. It does not install SGLang or change the source checkout.
+
+```bash
+git clone https://github.com/Tencent/DSpine.git ../DSpine
+git -C ../DSpine checkout --detach 63d70e56a381c0e11c648a1a57746f9bbdb273a7
+python tools/build_qwen4_dspine2.py ../DSpine --wheel-dir dist-dspine2
+python -m pip install --no-deps --force-reinstall dist-dspine2/hcu_vllm_das_plugin-*.whl
+```
+
+The packed implementation activates on gfx936 with the standard b8 geometry,
+contiguous BF16 vocabulary weights and draft replay enabled.
+Groups have at most eight requests with seven proposals per request.
+For the W8A8 target the native vLLM argument
+`--hf-overrides '{"head_dtype":"float32"}'` selects FP32 output logits.
+This option does not change the BF16 draft weights.
+The packed and
+PyTorch kernels can round differently and produce different proposals.
+The ordinary wheel keeps the PyTorch implementation.
 
 For an offline check, set `DSPINE2_TEST_TARGET` to a BF16 Qwen4 directory
 with a safetensors index and `DSPINE2_TEST_DRAFT` to the local b8 directory.
