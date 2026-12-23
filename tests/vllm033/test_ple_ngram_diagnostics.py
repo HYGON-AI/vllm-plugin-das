@@ -335,3 +335,27 @@ def test_ple_init_log_metadata(runtime, monkeypatch, caplog):
     assert "ple_ngram.py" in line
     assert "weight_dtype=bf16" in line
     assert runtime["_BACKEND"].search(line) is None
+
+
+@pytest.mark.parametrize("decode", [True, False])
+def test_checkpoint_codec_failure_keeps_original_input(runtime, decode):
+    label = runtime["_IDS"].split("_")[2]
+    data = label.encode() + b"-\xff" if decode else label + "-中"
+
+    def load(self, weights):
+        return list(weights)
+
+    def weights():
+        yield 1
+        if decode:
+            data.decode("utf-8")
+        else:
+            data.encode("ascii")
+
+    load.__code__ = load.__code__.replace(co_filename=f"/models/{label}/loader.py")
+    with pytest.raises(UnicodeDecodeError if decode else UnicodeEncodeError) as caught:
+        runtime["guard_ple_errors"](load)(object(), weights())
+    error = caught.value
+    assert error.object == data
+    assert error.object[error.start:error.end] == (b"\xff" if decode else "中")
+    assert runtime["_BACKEND"].search("".join(traceback.format_exception(error))) is None
