@@ -105,9 +105,14 @@ class _PostLoadLoader(importlib.abc.Loader):
         self._delegate = delegate
 
     def create_module(self, spec: importlib.machinery.ModuleSpec) -> ModuleType | None:
-        if self._delegate is not None and hasattr(self._delegate, "create_module"):
-            return self._delegate.create_module(spec)  # type: ignore[no-any-return]
-        return None
+        try:
+            if self._delegate is not None and hasattr(self._delegate, "create_module"):
+                return self._delegate.create_module(spec)  # type: ignore[no-any-return]
+            return None
+        except BaseException as exc:
+            self._coordinator._module_load_failed(self._fullname, exc)
+            check_failure(exc)
+            raise
 
     def exec_module(self, module: ModuleType) -> None:
         try:
@@ -411,7 +416,12 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             if entry.action is ImportAction.CALLBACK
         ):
             return None
-        spec = self._find_delegate_spec(fullname, path, target)
+        try:
+            spec = self._find_delegate_spec(fullname, path, target)
+        except BaseException as exc:
+            self._module_load_failed(fullname, exc)
+            check_failure(exc)
+            raise
         if spec is None:
             return None
         spec.loader = _PostLoadLoader(self, fullname, spec.loader)

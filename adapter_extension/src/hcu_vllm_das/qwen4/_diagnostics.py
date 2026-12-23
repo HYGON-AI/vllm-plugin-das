@@ -82,6 +82,10 @@ def _rebuild_error(exc: Exception, ancestors: set[int]) -> Exception:
         if exc.filename2 is not None:
             args.extend((None, display_path(exc.filename2)))
         return kind(*args)
+    if isinstance(exc, NameError):
+        # A name lookup on the replacement traceback can suggest another
+        # symbol. Keep the error category and message, not the lookup key.
+        return kind(display_path(exc))
     if isinstance(exc, AttributeError):
         # Do not let traceback formatting look up candidates on the original object.
         return AttributeError(display_path(exc), name=exc.name)
@@ -151,6 +155,11 @@ def safe_cause(exc: BaseException, *, _ancestors: set[int] | None = None) -> Bas
             return _clean_error(exc, _ancestors)
         # Even a neutral lookup can suggest a backend-qualified sibling.
         # Avoid calling arbitrary __dir__ implementations to predict suggestions.
+        if isinstance(current, NameError) and current.name is not None:
+            return _clean_error(exc, _ancestors)
+        if isinstance(current, ImportError) and getattr(current, "name_from", None) is not None:
+            # Rebuilding preserves name/path without the from-import hint.
+            return _clean_error(exc, _ancestors)
         if isinstance(current, AttributeError) and current.obj is not None:
             return _clean_error(exc, _ancestors)
         frame = current.__traceback__

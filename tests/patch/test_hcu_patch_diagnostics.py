@@ -439,3 +439,93 @@ def test_backend_class_in_nested_cause():
     output = "".join(traceback.format_exception(caught.value))
     assert "bad tensor" in output
     assert display_path(output) == output
+
+
+@pytest.mark.parametrize("stage", ["find_spec", "create_module", "exec_module"])
+def test_loader_failures_are_sanitized_and_latched(monkeypatch, stage):
+    registry = PatchRegistry()
+    coordinator = ExactImportCoordinator(registry=registry)
+    target = "_hcu_test_loader_target"
+    calls = []
+
+    class Loader:
+        def fail(self):
+            calls.append(stage)
+            raise ImportError(f"{TARGET_MODULE}: missing dependency")
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != "_hcu_test_loader_target":
+                return None
+            if stage == "find_spec":
+                self.fail()
+            return importlib.util.spec_from_loader(fullname, self)
+
+        def create_module(self, spec):
+            if stage == "create_module":
+                self.fail()
+
+        def exec_module(self, module):
+            self.fail()
+
+    monkeypatch.setattr(sys, "meta_path", [Loader(), *sys.meta_path])
+    coordinator.register_callback(PATCH_ID, target, lambda module: None)
+    coordinator.install()
+    try:
+        for error_type in (ImportError, RuntimeError):
+            with pytest.raises(error_type, match="missing dependency") as caught:
+                importlib.import_module(target)
+            output = "".join(traceback.format_exception(caught.value))
+            assert display_path(output) == output
+            assert registry.get(PATCH_ID).status.value == "failed"
+            assert target not in sys.modules
+        assert calls == [stage]
+    finally:
+        coordinator.uninstall()
+
+
+@pytest.mark.parametrize("error_type", [NameError, ImportError])
+def test_loader_typo_does_not_suggest_backend(tmp_path, monkeypatch, error_type):
+    symbol = TARGET_MODULE.split(".")[-2]
+    module = ModuleType("_hcu_test_exports")
+    setattr(module, symbol, 1)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    if error_type is NameError:
+        source = f"from {module.__name__} import *\n{symbol}X\n"
+    else:
+        source = f"from {module.__name__} import {symbol}X\n"
+    target = "_hcu_test_typo"
+    (tmp_path / f"{target}.py").write_text(source, encoding="utf-8")
+    with pytest.raises(error_type) as caught:
+        import_target(target)
+    output = "".join(traceback.format_exception(caught.value))
+    assert display_path(output) == output
+    if error_type is NameError:
+        assert caught.value.name is None
+    else:
+        assert caught.value.name == module.__name__
+        assert getattr(caught.value, "name_from", None) is None
+
+
+@pytest.mark.parametrize(
+    ("detail", "expected"),
+    [
+        ("libnuma.so.1: cannot open shared object file: No such file or directory", "libnuma.so.1"),
+        ("undefined symbol: hipMemAddressReserve", "hipMemAddressReserve"),
+        ("libstdc++.so.6: version 'GLIBCXX_3.4.32' not found", "GLIBCXX_3.4.32"),
+    ],
+)
+def test_hip_loader_diagnostic_keeps_public_detail(monkeypatch, detail, expected):
+    import ctypes.util
+
+    root = Path(__file__).resolve().parents[2]
+    host = runpy.run_path(str(root / "adapter_extension/src/hcu_vllm_das/engram_host.py"))
+    monkeypatch.setattr(ctypes.util, "find_library", lambda name: None)
+    failure = OSError(22, f"/private/{TARGET_MODULE}: {detail}")
+    with patch("ctypes.CDLL", side_effect=failure), pytest.raises(OSError) as caught:
+        host["_HipRuntime"]()
+    assert caught.value.errno == 22
+    assert expected in str(caught.value)
+    output = "".join(traceback.format_exception(caught.value))
+    assert "/private/" not in output
+    assert display_path(output) == output
