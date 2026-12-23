@@ -2990,6 +2990,56 @@ def _allocate_pd(connector, req, i, tokens):
     connector.update_state_after_alloc(req, blocks, tokens)
 
 
+@pytest.mark.parametrize("block", [0, 2])
+def test_duplicate_attention_destinations_rejected_before_dma(sender, block):
+    worker, entry, transfer = sender
+    worker._step5_aux = None
+    conflict = {"a": ("x", [[block]]), "b": ("x", [[block]])}
+
+    async def run():
+        result = await transfer(0, conflict, tp_size=2)
+        assert set(result.err_reqs or ()) == set(conflict)
+        worker._send_blocks.assert_not_called()
+        assert not entry.sent_ranks and not entry.sending
+        # An invalid first pull must not determine the next consumer's TP.
+        retry = await transfer(0, {"fresh": ("x", [[3]])}, tp_size=1)
+        assert retry.ok_reqs == ["fresh"]
+        assert await worker.fetch_finished_sending_reqs() == {"p"}
+
+    asyncio.run(run())
+
+
+def test_attention_page_zero_cannot_overlap_an_active_pull(sender):
+    worker, entry, transfer = sender
+    worker._step5_aux = None
+    started, release = threading.Event(), threading.Event()
+
+    def write(*args):
+        started.set()
+        assert release.wait(5)
+        return 0
+
+    worker._send_blocks.side_effect = write
+
+    async def run():
+        first = asyncio.create_task(transfer(0, {"a": ("x", [[0]])}))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            assert (await transfer(0, {"b": ("x", [[0]])})).err_reqs == ["b"]
+            assert entry.sending == 1
+            worker._send_blocks.assert_called_once()
+        finally:
+            release.set()
+            assert (await first).ok_reqs == ["a"]
+        # A successful rank still pins the original TP width.
+        assert (await transfer(0, {"retry": ("x", [[2]])}, tp_size=1)).err_reqs == ["retry"]
+        assert not await worker.fetch_finished_sending_reqs()
+        assert (await transfer(1, {"a": ("x", [[0]])})).ok_reqs == ["a"]
+        assert await worker.fetch_finished_sending_reqs() == {"p"}
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("overlap", [False, True])
 def test_sampling_siblings_and_independent_source_share_batch(mooncake, sender, receiver, overlap):
     worker, source, transfer = sender

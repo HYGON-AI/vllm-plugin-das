@@ -929,9 +929,10 @@ def test_duplicate_pull_cannot_retire_inflight_pages(mooncake, monkeypatch, canc
     asyncio.run(run())
 
 
-def test_same_batch_children_share_one_source_hold(mooncake, monkeypatch):
+@pytest.mark.parametrize("placeholders", [[], [0, 0]])
+def test_same_batch_children_share_one_source_hold(mooncake, monkeypatch, placeholders):
     worker, meta, reply, replies = _kda_sender(mooncake, monkeypatch)
-    meta.req_blocks = {"a": ("x", [[2]]), "b": ("x", [[3]])}
+    meta.req_blocks = {"a": ("x", [[*placeholders, 2]]), "b": ("x", [[*placeholders, 3]])}
     send = worker.reqs_need_send["x"]
     worker.reqs_need_send.pop("y")
     writes = []

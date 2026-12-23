@@ -1150,7 +1150,7 @@ class SendBlockMeta:
     def sending(self) -> int:
         return len(self.active_pulls)
 
-    def overlaps_pull(self, meta: MooncakeXferMetadata, req_ids: list[ReqId]) -> bool:
+    def overlaps_pull(self, meta: MooncakeXferMetadata, req_ids: list[ReqId], groups) -> bool:
         if len(req_ids) == 1 and not self.active_pulls:
             return False
 
@@ -1159,7 +1159,11 @@ class SendBlockMeta:
                 (index, block)
                 for req_id in ids
                 for index, group in enumerate(peer.req_blocks[req_id][1])
-                for block in group if block != NULL_BLOCK_ID
+                for block in group
+                # Match _build_transfer_params: only Mamba groups skip null
+                # placeholders. Attention can write to physical page zero.
+                if (block != NULL_BLOCK_ID or index >= len(groups)
+                    or not _is_mamba_group_spec(groups[index].kv_cache_spec))
             }
 
         claimed = set()
@@ -1190,8 +1194,9 @@ class SendBlockMeta:
         self.waiters[rank] -= 1
         if not self.waiters[rank]:
             del self.waiters[rank]
-        if not self.waiters and not self.local_block_ids:
-            # A cancelled wait has not published any data or topology.
+        if not self.waiters and not self.active_pulls and not self.sent_ranks:
+            # Waiters only reserve a provisional topology. _send_ready_batch
+            # commits it after validating the destinations, before any await.
             self.remote_tp_size = None
 
 
@@ -2982,7 +2987,7 @@ class MooncakeConnectorWorker:
                     if (rank in entry.sent_ranks
                             or entry.remote_tp_size not in (None, meta.remote_tp_size)
                             or ((step5 or not live) and rank in entry.sending_ranks)
-                            or entry.overlaps_pull(meta, ids)):
+                            or (live and entry.overlaps_pull(meta, ids, self.kv_cache_config.kv_cache_groups))):
                         if live or not step5:
                             rejected.extend(ids)
                         continue
