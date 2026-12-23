@@ -57,10 +57,11 @@ the synchronous scheduler.
 Check the reported KV capacity when sizing a deployment. On W4A8 DSpark
 LayerSplit Mooncake producers with TP1, DCP1 and chunked prefill, the
 physical sliding-window pools can share the second batch's token budget.
-The planner accounts for both in-flight batches, retained context, draft
-tokens and page rounding. Pools sized for one or two maximum-length
-requests keep their native reservations. A pending final output can still
-pin both chunks while Core checks admission for the next long prompt.
+The planner budgets for both in-flight batches and the next full prompt
+admission. A pending mixed batch can still pin retained context, draft
+tokens and page rounding for each request. This floor is capped at the
+native reservation. Small pools may fit fewer maximum-length requests
+than with a budget that only accounts for two individual long prompts.
 Core keeps its two-batch per-request limit and each pool checks available
 pages before allocation. Automatic model length and explicit GPU block
 overrides keep the original reservations.

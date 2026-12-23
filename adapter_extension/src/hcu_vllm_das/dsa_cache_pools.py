@@ -251,8 +251,8 @@ def _shared_swa_pages(config, groups, demands):
     The reader may still need both scheduled batches. Their combined token
     count is bounded globally. Allow retained history, draft lookahead and
     a page of alignment slack for every sequence in addition to both batches.
-    Keep at least the synchronous per-bundle provision. Small budgets that
-    cannot afford the shared floor keep their original two-step reservations.
+    The next admission can overlap that entire footprint. _reservations
+    caps the shared floor at the original per-bundle two-step reservations.
     """
     scheduler = config.scheduler_config
     parallel = config.parallel_config
@@ -283,11 +283,11 @@ def _shared_swa_pages(config, groups, demands):
             tail = cdiv(spec.num_retained_tokens + config.num_lookahead_tokens,
                         spec.block_size) + 1
             peak = config.max_in_flight_tokens // spec.block_size + scheduler.max_num_seqs * tail
-            # A final chunk waiting for its sole output can still pin both
-            # chunks' pages. Core checks the next prompt's full admission
-            # cap before allocating its first chunk. Protect both requests
-            # without exceeding the native layout for a one-bundle pool.
-            shared.append((min(demand, single), max(peak, 2 * demand)))
+            # A mixed final batch can pin more than one request's cap:
+            # each short prompt adds lookahead and independent page rounding.
+            # Core checks the next full prompt before retiring those pages.
+            pinned = max(peak, demand)
+            shared.append((min(demand, single), pinned + demand))
         else:
             shared.append((demand, 0))
     return tuple(shared)

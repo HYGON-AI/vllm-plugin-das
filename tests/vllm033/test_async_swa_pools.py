@@ -52,7 +52,7 @@ def test_async_swa_budget_boundaries_and_rank_views(dcp_sharded):
     assert sum(d - s for d, (s, _) in zip(sizing.demands, sizing.async_swa)) == 1024
     assert sizing.layout(1) == original.layout(1)
     assert sizing.layout(2) == original.layout(2)
-    for bundles in (1, 2, 3, 4, 20, 30):
+    for bundles in (1, 2, 3, 4, 5, 6, 20, 30):
         layout = sizing.layout(bundles)
         blocks = bundles * sizing.units
         assert sizing.blocks_for_budget(layout.total_bytes) == blocks
@@ -122,6 +122,54 @@ def test_async_two_chunks_still_use_native_cap_and_distinct_pages():
     assert manager.allocate_slots(request('overflow', 65536), 32768,
                                   full_sequence_must_fit=True) is None
     assert swa.block_pool.get_num_free_blocks() == free - 3072
+
+
+@pytest.mark.parametrize(('bundles', 'shorts'), [(3, 1), (4, 11), (30, 11)])
+def test_mixed_final_batch_leaves_full_admission_room(bundles, shorts):
+    cfg, groups = async_groups()
+    sizing = pools._sizing(cfg, groups)
+    budget = sizing.layout(bundles).total_bytes
+    blocks = sizing.blocks_for_budget(budget)
+    plan = pools.materialize(cfg, groups, blocks, 0)
+    assert plan.kv_cache_tensors[0].size <= budget
+    assert get_kv_cache_capacity(cfg, plan)[1] == bundles
+    scheduler_plan = generate_scheduler_kv_cache_config([plan])
+    manager = KVCacheManager(scheduler_plan, 204800, 64, 8,
+                             max_in_flight_tokens=65536, enable_caching=False, pcp_world_size=8)
+    install_independent_pools(manager, scheduler_plan)
+
+    def prompt(key, length):
+        req = request(key, length)
+        req.max_tokens = req.sampling_params.max_tokens = 1
+        return req
+
+    def submit(req, count):
+        assert manager.allocate_slots(
+            req, count, num_lookahead_tokens=5,
+            full_sequence_must_fit=req.status == RequestStatus.WAITING,
+        ) is not None
+        req.status = RequestStatus.RUNNING
+        req.num_computed_tokens += count
+        req.num_in_flight_tokens += count
+        if req.num_computed_tokens == req.num_prompt_tokens:
+            req.num_output_placeholders = 1
+
+    tail = 32768 - 1024 * shorts
+    first = prompt('first', 65536 + tail)
+    submit(first, 32768)
+    submit(first, 32768)
+    first.num_in_flight_tokens -= 32768
+    submit(first, tail)
+    for i in range(shorts):
+        submit(prompt(f'short-{i}', 1024), 1024)
+    # Only batch three remains in flight. None of its final outputs have
+    # retired, so the long prompt and every short prompt still hold pages.
+    first.num_in_flight_tokens -= 32768
+    for i, (_, floor) in enumerate(sizing.async_swa):
+        if floor:
+            pool = manager.coordinator.single_type_managers[i].block_pool
+            assert pool.get_num_free_blocks() >= sizing.demands[i]
+    submit(prompt('next', 98304), 32768)
 
 
 def test_small_pool_admits_next_long_prompt_before_final_output():
