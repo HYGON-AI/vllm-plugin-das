@@ -395,3 +395,56 @@ def test_proxy_keep_alive_default_and_override():
 
     with pytest.raises(SystemExit):
         proxy.parse_args(["--timeout-keep-alive", "-1"])
+
+
+@pytest.mark.parametrize('phase', ['receiving', 'sending', 'finished', 'send_error'])
+def test_disconnect_relay_closes_decode_iterator(phase):
+    proxy = _load_proxy_module()
+
+    async def run():
+        disconnect = asyncio.Event()
+        closed = asyncio.Event()
+        parked = asyncio.Event()
+        output = []
+
+        async def decode():
+            try:
+                if phase == 'receiving':
+                    disconnect.set()
+                    await parked.wait()
+                yield b'first'
+                yield b'second'
+            finally:
+                closed.set()
+
+        async def receive():
+            await disconnect.wait()
+            return {'type': 'http.disconnect'}
+
+        async def send(message):
+            if message['type'] != 'http.response.body':
+                return
+            output.append(message['body'])
+            if phase == 'sending':
+                disconnect.set()
+                await parked.wait()
+            if phase == 'send_error':
+                raise OSError('client closed')
+
+        prefill = asyncio.create_task(asyncio.sleep(0))
+        stream = proxy._stream_guarded_by_prefill(prefill, decode(), 'fake-id')
+        response = proxy._DisconnectAwareRelay(stream, media_type='application/json')
+        operation = asyncio.wait_for(response({'type': 'http'}, receive, send), timeout=2)
+        if phase == 'send_error':
+            with pytest.raises(OSError, match='client closed'):
+                await operation
+        else:
+            await operation
+        await prefill
+        assert closed.is_set()
+        if phase == 'finished':
+            assert output == [b'first', b'second', b'']
+        else:
+            assert output == ([] if phase == 'receiving' else [b'first'])
+
+    asyncio.run(run())
