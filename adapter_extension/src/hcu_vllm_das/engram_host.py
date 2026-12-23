@@ -52,6 +52,21 @@ class _HipRuntime:
             else:
                 reason = "dynamic loader failure"
             message = f"Cannot load the HIP runtime: {reason}"
+            # Keep actionable system ABI details without echoing private paths.
+            import re
+
+            tokens = re.findall(
+                r"\b(?:lib(?:numa|elf|stdc\+\+|gcc_s|c|m|drm|hsa-runtime64|z|tinfo|ffi|"
+                r"pthread|dl|gomp|atomic|unwind|pciaccess)\.so(?:\.\d+)*"
+                r"|(?:GLIBCXX|GLIBC|CXXABI|GCC)_[0-9]+(?:\.[0-9]+)+"
+                r"|hip(?:MemAddressReserve|MemAddressFree|MemCreate|MemRelease|MemMap|"
+                r"MemUnmap|MemSetAccess|HostMalloc|HostFree|HostRegister|HostUnregister|"
+                r"HostGetDevicePointer|DeviceGetPCIBusId|DevicePrimaryCtxRetain|"
+                r"CtxSetCurrent|GetDevice|SetDevice|Malloc|Free|Memcpy|Init))\b",
+                str(exc),
+            )
+            if tokens:
+                message += " (" + ", ".join(dict.fromkeys(tokens)) + ")"
             if exc.errno is not None:
                 raise OSError(exc.errno, message) from None
             raise OSError(message) from None
