@@ -110,6 +110,48 @@ def _guard_empty_reload(layer):
     info.reset = checked_reset
 
 
+class _DenseTransfer:
+    """Validate MiniMax checkpoint parameters before Core accepts a short layer."""
+
+    def __init__(self, layer):
+        # Inspect the pre-packing parameters, not generated buffers or the
+        # previous transfer. A failed copy-back may never reach info.reset().
+        self.required = {
+            name for name, param in layer.named_parameters(recurse=False)
+            if name in ("weight", "bias", "weight_scale") and param.numel()
+        }
+        self.received = {}
+        self.short = False
+
+    def record(self, info):
+        if not info.loaded_weights:
+            return
+        self.short = info.load_numel < info.load_numel_total
+        for name, bound in info.loaded_weights:
+            if name in self.required:
+                args = bound.arguments
+                shard = args.get("loaded_shard_id", args.get("shard_id"))
+                self.received.setdefault(name, []).append(shard)
+
+    def validate(self, layer):
+        for name in sorted(self.required):
+            shards = self.received.get(name, [])
+            # A single fused tensor is valid, including a padded vocabulary.
+            if shards == [None]:
+                continue
+            if shards and all(isinstance(s, str) for s in shards):
+                if sorted(shards) == ["k", "q", "v"]:
+                    continue
+            elif shards and all(isinstance(s, int) for s in shards):
+                if not self.short and sorted(shards) == list(range(len(shards))):
+                    continue
+            prefix = getattr(layer, "prefix", type(layer).__name__)
+            raise RuntimeError(
+                f"MiniMax checkpoint requires resending {prefix}.{name}: "
+                f"missing or duplicate shards {shards}"
+            )
+
+
 class _CheckpointTransfer:
     """Adapter calls this on the selected model, including on receive failures."""
 
@@ -119,6 +161,7 @@ class _CheckpointTransfer:
         self.model = ref(model)
         self.active = {}
         self.require_resend = {}
+        self.dense = {}
 
     @staticmethod
     def _record(info, coverage):
@@ -136,10 +179,12 @@ class _CheckpointTransfer:
             coverage[key] = max(coverage.get(key, 0), size)
 
     @staticmethod
-    def _track_reset(info, reset, coverage):
+    def _track_reset(info, reset, coverage, dense):
         # Completed layers reset during receive, before validate. Capture only
         # scalar metadata, never a layer or checkpoint tensor in Core's record.
         def tracked_reset():
+            if dense is not None:
+                dense.record(info)
             _CheckpointTransfer._record(info, coverage)
             reset()
 
@@ -154,11 +199,14 @@ class _CheckpointTransfer:
             for layer in model.modules():
                 info = layerwise.get_layerwise_info(layer)
                 self.active[layer] = (info, info.reset, {})
-            for info, reset, coverage in self.active.values():
+            for layer, (info, reset, coverage) in self.active.items():
                 if info.loaded_weights or info.load_numel:
                     raise RuntimeError("MiniMax reload found buffered weights from a prior update")
                 if info.load_numel_total and not getattr(reset, "_minimax_checked", False):
-                    self._track_reset(info, reset, coverage)
+                    dense = None
+                    if layer._parameters.get("weight") is not None:
+                        dense = self.dense[layer] = _DenseTransfer(layer)
+                    self._track_reset(info, reset, coverage, dense)
         elif action == "validate":
             for layer, (info, reset, coverage) in self.active.items():
                 if getattr(reset, "_minimax_checked", False):
@@ -167,8 +215,17 @@ class _CheckpointTransfer:
                         name = getattr(layer, "layer_name", "MiniMax M2.5")
                         raise RuntimeError(f"MiniMax M2.5 missing expert layer {name}")
                     continue
+                if layer in self.dense:
+                    dense = self.dense[layer]
+                    dense.record(info)
+                    dense.validate(layer)
                 self._record(info, coverage)
                 for key, size in self.require_resend.get(layer, {}).items():
+                    # A complete fused tensor can replace split projections
+                    # and vice versa. Still check sizes for matching keys.
+                    if (key not in coverage and layer in self.dense
+                            and key[0] in self.dense[layer].required):
+                        continue
                     if coverage.get(key, -1) < size:
                         raise RuntimeError(f"MiniMax recovery requires resending {key}")
         elif action in ("abort", "end"):
@@ -184,6 +241,10 @@ class _CheckpointTransfer:
                 if hasattr(model, "_original_do_torchao_reload"):
                     model._do_torchao_reload = model._original_do_torchao_reload
                 for layer, (info, reset, coverage) in self.active.items():
+                    # Capture pending records even when copy-back failed before
+                    # tracked_reset. Experts already validate all projections.
+                    if not getattr(reset, "_minimax_checked", False):
+                        self._record(info, coverage)
                     if coverage:
                         required = self.require_resend.setdefault(layer, {})
                         for key, size in coverage.items():
@@ -193,6 +254,7 @@ class _CheckpointTransfer:
                         layerwise.LOADING_LAYERS.discard(layer)
                         getattr(reset, "_minimax_abort", reset)()
             self.active.clear()
+            self.dense.clear()
         else:
             raise ValueError(f"Unknown MiniMax weight update action {action!r}")
 

@@ -500,6 +500,95 @@ def test_missing_expert_failure_survives_finish_retries():
         assert getattr(layer, name) is param and param.item() == 3
 
 
+@pytest.mark.parametrize("shards", [(), ("q",), ("q", "q", "v"), (0, 0, 2), (0, 1)])
+@torch.no_grad()
+def test_dense_coverage_required_even_without_abort_history(shards):
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    def load(param, loaded_weight, loaded_shard_id=None):
+        if loaded_shard_id is None:
+            param.copy_(loaded_weight)
+        else:
+            row = {"q": 0, "k": 1, "v": 2}.get(loaded_shard_id, loaded_shard_id)
+            param[row].copy_(loaded_weight)
+
+    layer = torch.nn.Linear(1, 3, bias=False)
+    layer.weight.weight_loader = load
+    layerwise.record_metadata_for_reloading(layer)
+    candidate.install_transfer_guard(layer)
+    hook = layer._hcu_ple_weight_update
+    for attempt in range(2):
+        layerwise.initialize_layerwise_reload(layer)
+        hook("start")
+        for shard in shards:
+            layer.weight.weight_loader(layer.weight, torch.tensor([2.0]), shard)
+        with pytest.raises(RuntimeError, match="resending"):
+            hook("validate")
+        hook("abort")
+
+        layerwise.initialize_layerwise_reload(layer)
+        hook("start")
+        if attempt == 0:
+            for shard in ("v", "q", "k"):
+                layer.weight.weight_loader(layer.weight, torch.tensor([3.0]), shard)
+        else:
+            layer.weight.weight_loader(layer.weight, torch.full((3, 1), 3.0))
+        hook("validate")
+        layerwise.finalize_layerwise_reload(layer, SimpleNamespace())
+        hook("end")
+        assert layer.weight.tolist() == [[3.0], [3.0], [3.0]]
+
+
+@torch.no_grad()
+def test_failed_copyback_requires_both_weight_and_scale(monkeypatch):
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    def copy(param, loaded_weight):
+        param.copy_(loaded_weight)
+
+    layer = torch.nn.Module()
+    for name in ("weight", "weight_scale"):
+        param = torch.nn.Parameter(torch.ones(1))
+        param.weight_loader = copy
+        layer.register_parameter(name, param)
+    layerwise.record_metadata_for_reloading(layer)
+    candidate.install_transfer_guard(layer)
+    hook = layer._hcu_ple_weight_update
+    weight, scale = layer.weight, layer.weight_scale
+    original = torch.Tensor.copy_
+
+    def fail_scale(dst, src, *args, **kwargs):
+        if dst.device.type == "cpu" and dst.data_ptr() == scale.data_ptr():
+            raise RuntimeError("scale copy failed")
+        return original(dst, src, *args, **kwargs)
+
+    layerwise.initialize_layerwise_reload(layer)
+    hook("start")
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "copy_", fail_scale)
+        with pytest.raises(RuntimeError, match="scale copy failed"):
+            for param in list(layer.parameters()):
+                param.weight_loader(param, torch.tensor([2.0]))
+    hook("abort")
+    assert layer.weight is weight and layer.weight_scale is scale
+    assert weight.item() == 2 and scale.item() == 1
+    for names in ((), ("weight",), ("weight", "weight_scale")):
+        layerwise.initialize_layerwise_reload(layer)
+        hook("start")
+        for name in names:
+            param = getattr(layer, name)
+            param.weight_loader(param, torch.tensor([3.0]))
+        if len(names) < 2:
+            with pytest.raises(RuntimeError, match="resending"):
+                hook("validate")
+            hook("abort")
+        else:
+            hook("validate")
+            layerwise.finalize_layerwise_reload(layer, SimpleNamespace())
+            hook("end")
+    assert weight.item() == scale.item() == 3
+
+
 @torch.no_grad()
 def test_retry_rejects_equal_size_duplicate_fused_shard():
     from vllm.model_executor.model_loader.reload import layerwise
