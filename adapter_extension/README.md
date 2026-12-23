@@ -105,6 +105,25 @@ recurrent page sizes and no KV cache events. It leaves consumers and native
 DMTP unchanged. Omit `--enable-mamba-shared-prefix-checkpoint` to restore
 the default DSpine2 lookup.
 
+Set `DAS_DSPINE2_PREFILL_TRACE_DIR` on a Mooncake producer to collect
+per-rank scheduling traces. Use a fresh, private directory for each run.
+The JSONL files include request IDs, lengths, batch offsets and monotonic
+host timestamps. They contain no token IDs or prompt text. Tracing is off
+by default and adds synchronous log writes.
+
+```bash
+python3 tools/dspine2_prefill_trace.py /path/to/run/prefill-*.jsonl > requests.csv
+```
+
+Run the converter from the repository root after the requests finish.
+It skips incomplete or replayed prefills. `queue_ms` measures scheduler
+admission through first dispatch. `service_ms` runs from that dispatch
+until the scheduler receives the last prefill result. Their sum is
+`engine_ms`, excluding HTTP and tokenization. `gaps_ms` counts uncovered
+intervals between chunks. Each `outstanding_ms` interval includes pending
+work in the async pipeline. These intervals can overlap, so do not add
+them or interpret them as kernel times.
+
 Keep TP, PP, PCP and DCP at one. DBO, adaptive verification, ReplaySSM,
 watermarking and probabilistic draft sampling are unsupported. Unset
 `VLLM_HCU_QWEN4_DSPINE2` and remove the speculative config to disable it.

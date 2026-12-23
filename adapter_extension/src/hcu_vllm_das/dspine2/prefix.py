@@ -200,6 +200,17 @@ def install():
     def setup(self, *args, **kwargs):
         init(self, *args, **kwargs)
         _configure(self)
+        cfg = self.vllm_config
+        kv = cfg.kv_transfer_config
+        if (
+            kv is not None
+            and kv.kv_role == "kv_producer"
+            and kv.kv_connector == "MooncakeConnector"
+            and is_dspine2(cfg.speculative_config)
+        ):
+            from . import prefill_trace
+
+            prefill_trace.configure(self)
 
     setup._das_dspine2_prefix = True
     Scheduler.__init__ = setup
