@@ -33,6 +33,15 @@ def test_ifb_opt_in_only():
     cfg.kv_transfer_config = NS()
     with pytest.raises(ValueError, match="colocated"):
         port.validate(cfg)
+    cfg.kv_transfer_config = NS(kv_connector="DecodeBenchConnector",
+                                kv_connector_module_path=None)
+    port.validate(cfg)
+    cfg.kv_transfer_config.kv_connector_module_path = "external"
+    with pytest.raises(ValueError, match="colocated"):
+        port.validate(cfg)
+    cfg.kv_transfer_config = NS(kv_connector="NixlConnector", kv_connector_module_path=None)
+    with pytest.raises(ValueError, match="colocated"):
+        port.validate(cfg)
     cfg.kv_transfer_config = None
     cfg.additional_config["dsv4_all2all_backend"] = "unknown"
     with pytest.raises(ValueError, match="deepep_auto"):
@@ -74,6 +83,9 @@ def test_ifb_mixed_capture_capacity(mode, limit, allowed):
             port.validate(cfg)
         cfg.model_config.enforce_eager = True
         port.validate(cfg)
+    cfg.model_config.enforce_eager = False
+    cfg.additional_config["dsv4_ll_capacity"] = 1024
+    port.validate(cfg)
 
 
 def test_ifb_route_across_ranks_and_graph_cleanup():
@@ -107,7 +119,8 @@ def test_ifb_route_across_ranks_and_graph_cleanup():
             _use_ll(ctx, buf, moe)
 
 
-def test_ifb_draft_skips_ht_but_keeps_ll_cleanup(monkeypatch):
+@pytest.mark.parametrize("capacity", [384, 1024])
+def test_ifb_draft_skips_ht_but_keeps_ll_cleanup(monkeypatch, capacity):
     import torch
     from hcu_vllm_das.moe import dsv4_auto as auto
 
@@ -127,14 +140,15 @@ def test_ifb_draft_skips_ht_but_keeps_ll_cleanup(monkeypatch):
     monkeypatch.setattr(base, "apply", lambda *a: events.append("ll"))
     monkeypatch.setattr(auto, "reserve_ht_workspace", lambda *a: pytest.fail("draft reserved HT"))
     moe = NS(max_num_tokens=8192, hidden_dim=4096, num_experts=256, experts_per_token=6)
-    method = auto.V4AutoMethod(None, None, moe, draft=True)
+    extra = {"dsv4_ll_capacity": capacity} if capacity != 384 else {}
+    method = auto.V4AutoMethod(None, None, moe, draft=True, extra=extra)
     method.process_weights_after_loading(None)
-    assert method.moe.max_num_tokens == 384 and moe.max_num_tokens == 8192
-    for peak in (320, 384, 385):
+    assert method.moe.max_num_tokens == capacity and moe.max_num_tokens == 8192
+    for peak in (320, capacity, capacity + 1):
         dp = NS(num_tokens_across_dp_cpu=torch.tensor([0, peak] + [6] * 6))
         ctx = NS(dp_metadata=dp, additional_kwargs={}, ubatch_slices=None, cudagraph_runtime_mode=None)
         monkeypatch.setattr(auto, "get_forward_context", lambda: ctx)
-        if peak > 384:
+        if peak > capacity:
             with pytest.raises(RuntimeError, match="draft exceeded"):
                 method.apply(*([None] * 6))
         else:
@@ -675,9 +689,10 @@ def test_decode_mhc_split_graph(rows):
                 torch.testing.assert_close(got, ref, atol=.02, rtol=.01)
 
 
-@pytest.mark.parametrize("m", [6, 12, 16, 48])
+@pytest.mark.parametrize("block_k", [256, 512])
+@pytest.mark.parametrize("m", [1, 6, 12, 16, 48])
 @pytest.mark.hcu
-def test_decode_scaled_mm_tiles(m):
+def test_decode_scaled_mm_tiles(m, block_k):
     import torch
     from hcu_vllm_das.models import dsv4_decode as dec
 
@@ -686,6 +701,7 @@ def test_decode_scaled_mm_tiles(m):
     assert dec.triton_scaled_mm.__globals__["scaled_mm_kernel"] is dec.scaled_mm_kernel
     assert dec._decode_mm.__code__ is dec.triton_scaled_mm.__code__
     kernel = object.__new__(dec._DecodeFP8)
+    kernel.narrow_block_k = block_k
     gen = torch.Generator(device="cuda").manual_seed(123)
     for n, k in [(1536, 4096), (32768, 1024), (4096, 8192),
                  (8192, 1024), (4096, 4096), (4096, 2048)]:
@@ -957,3 +973,31 @@ def test_explicit_role_precedes_shared_v4_registration(monkeypatch, role, provid
     assert Registry.models[port.ARCH].class_name == expected
     draft = "DSparkDeepseekV4ForCausalLM" if role is pre else "HcuV4DraftForCausalLM"
     assert Registry.models["DSparkDraftModel"].class_name == draft
+
+
+@pytest.mark.parametrize("rows", [0, 6, 513])
+def test_flash_decode_sender_quantization(rows):
+    import torch
+    from hcu_vllm_das.moe.dsv4_auto import _FlashDecodeHT
+    from hcu_vllm_das.moe.channel_fp8_prepare import ChannelFP8PrepareError
+    from vllm import _custom_ops as ops
+
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("Requires HIP")
+    ht = object.__new__(_FlashDecodeHT)
+    ht._do_dispatch = lambda **kwargs: kwargs
+    x = torch.randn(rows, 4096, dtype=torch.bfloat16, device="cuda")
+    ids = torch.arange(6, device="cuda").repeat(rows, 1)
+    w = torch.ones_like(ids, dtype=torch.float32)
+    cfg = NS(quant_dtype=torch.float8_e4m3fn, per_act_token_quant=True,
+             per_out_ch_quant=True, block_shape=None, a1_scale=None, is_scale_swizzled=False)
+    sent = ht.prepare_async(x, w, ids, 256, None, False, cfg)
+    assert sent["defer_input_quant"] and sent["rank_topk_ids"] is ids
+    q, s = sent["tokens"], sent["token_scales"]
+    assert q.shape == x.shape and s.shape == (rows, 1)
+    if rows:
+        expected, scale = ops.scaled_fp8_quant(x, use_per_token_if_dynamic=True)
+        assert torch.equal(q.view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(s, scale)
+    with pytest.raises(ChannelFP8PrepareError):
+        ht.prepare_async(x, w, ids, 272, None, False, cfg)

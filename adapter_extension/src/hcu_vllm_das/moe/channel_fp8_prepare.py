@@ -151,7 +151,7 @@ def _has_ht_sm_override() -> bool:
 
 
 class V4FlashHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
-    """Quantize once before PCP8 replication. Core owns the wire and combine."""
+    """Quantize each token once before HT dispatch. Core owns the wire and combine."""
 
     def __init__(self, buffer, num_dispatchers, dp_size, rank_expert_offset):
         import deep_ep
@@ -182,11 +182,16 @@ class V4FlashHTPrepareAndFinalize(DeepEPHTPrepareAndFinalize):
         _check_quant_config(quant_config)
         _check_input(a1, topk_weights, topk_ids, num_experts)
         if (defer_input_quant or apply_router_weight_on_input or a1.shape[1] != 4096
-                or num_experts != 272 or topk_ids.shape[1] != 6):
+                or num_experts != getattr(self, "routed_experts", 272)
+                or topk_ids.shape[1] != 6):
             raise ChannelFP8PrepareError("Expected static V4 Flash HT routing")
-        q, scale = moe_kernel_quantize_input(
-            a1.contiguous(), None, quant_dtype=quant_config.quant_dtype,
-            per_act_token_quant=True, block_shape=None, is_scale_swizzled=False)
+        if a1.shape[0] == 0:
+            q = a1.to(quant_config.quant_dtype)
+            scale = torch.empty((0, 1), dtype=torch.float32, device=a1.device)
+        else:
+            q, scale = moe_kernel_quantize_input(
+                a1.contiguous(), None, quant_dtype=quant_config.quant_dtype,
+                per_act_token_quant=True, block_shape=None, is_scale_swizzled=False)
         if (q.dtype != torch.float8_e4m3fn or q.shape != a1.shape
                 or scale.dtype != torch.float32 or scale.shape != (a1.shape[0], 1)):
             raise ChannelFP8PrepareError("Expected one FP32 scale per FP8 row")

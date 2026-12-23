@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in V4 Flash DSpark model entries for standalone DP8 decode."""
+import asyncio
+import os
+from functools import wraps
+
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
 
 from . import dsv4_prefill
@@ -13,11 +17,141 @@ _MODELS = {
     "DSparkDraftModel": ("DSparkDeepseekV4ForCausalLM", "HcuV4DraftForCausalLM"),
 }
 _entries = {}
+_dp_route = None
+_dp_add = None
 
 
-def ll_capacity(max_num_tokens):
+class _IdleBurst:
+    """Coalesce arrivals before registration with one bounded timer per burst.
+
+    With only a few established decoders, admitting a whole DP wave of long
+    prompts at once monopolizes every EP rank. Let those decoders finish if
+    they can do so within the queueing budget. Later arrivals cannot reset
+    the deadline. Don't hold ordinary, small or priority requests for a drain.
+    """
+
+    def __init__(self, engine, residents=(), grace=0.0):
+        self.engine = engine
+        self.ready = asyncio.Event()
+        self.count = self.tokens = 0
+        self.residents = frozenset(residents)
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        self.deadline = start + 0.060
+        self.drain_deadline = start + grace
+        if self.residents:
+            loop.call_at(self.deadline, self._release)
+        else:
+            loop.call_later(0.012, self._check)
+
+    def _check(self):
+        if self.count > 2:
+            asyncio.get_running_loop().call_at(self.deadline, self._release)
+        else:
+            self._release()
+
+    def _release(self):
+        if self.residents and self.count >= 8 and self.tokens >= 8 * 8192 * 2:
+            loop = asyncio.get_running_loop()
+            remaining = self.drain_deadline - loop.time()
+            active = self.engine.engine_core.reqs_in_flight
+            if remaining > 0 and not self.residents.isdisjoint(active):
+                loop.call_later(min(remaining, 0.020), self._release)
+                return
+        self.engine._dsv4_idle_burst = None
+        self.ready.set()
+
+    async def wait(self, tokens):
+        self.count += 1
+        self.tokens += tokens
+        try:
+            await self.ready.wait()
+        finally:
+            self.tokens -= tokens
+            self.count -= 1
+
+
+def _new_burst(engine, tokens):
+    active = engine.engine_core.reqs_in_flight
+    if not active:
+        return _IdleBurst(engine)
+    if len(active) > 8 or tokens <= 8192:
+        return None
+
+    # Only a single frontend can account for every live request. Do not
+    # split a burst already in prefill, or wait on streaming-input sessions.
+    states = engine.output_processor.request_states
+    for key in active:
+        state = states.get(key)
+        if state is None or state.is_prefilling or state.streaming_input:
+            return None
+        if state.max_tokens_param is None or state.detokenizer is None:
+            return None
+        if state.max_tokens_param - state.detokenizer.num_output_tokens() > 1024:
+            return None
+    grace = engine.vllm_config.additional_config.get("dsv4_decode_grace_ms", 0)
+    return _IdleBurst(engine, active, grace / 1000) if grace else None
+
+
+def _align_idle_burst(add):
+    """Wait before Core registration so cancellation leaves no queued work."""
+    @wraps(add)
+    async def enqueue(engine, request, prompt, parent_req, index, queue):
+        client = engine.engine_core
+        if (parent_req is None and not request.resumable
+                and request.data_parallel_rank is None
+                and request.prompt_token_ids and not getattr(request, "priority", 0)
+                and getattr(client, "client_count", None) == 1
+                and len(client.core_engines) == 8
+                and hasattr(client, "reqs_in_flight")):
+            tokens = len(request.prompt_token_ids)
+            burst = getattr(engine, "_dsv4_idle_burst", None)
+            if burst is None:
+                burst = _new_burst(engine, tokens)
+                engine._dsv4_idle_burst = burst
+            if burst is not None and (not burst.residents or tokens > 8192):
+                await burst.wait(tokens)
+        return await add(engine, request, prompt, parent_req, index, queue)
+
+    return enqueue
+
+
+def _single_client_route(route):
+    """Use exact local load between coordinator updates for standalone DP8."""
+    from vllm.logger import init_logger
+
+    logger = init_logger("vllm." + __name__)
+
+    @wraps(route)
+    def select(client, request):
+        snapshot = client.lb_engines
+        if (client.client_count != 1 or len(client.core_engines) != 8
+                or len(snapshot) != 8 or request.data_parallel_rank is not None
+                or request.resumable or request.request_id in client.reqs_in_flight
+                or any(usage > 0.5 for _, _, usage in snapshot)):
+            return route(client, request)
+
+        logger.info_once("V4 DP8 routing uses single-client in-flight counts")
+        # Core takes max(inflight, waiting + running). A delayed snapshot
+        # can count finished requests and leave a rank idle after a burst.
+        # This synchronous call cannot interleave with the stats coroutine.
+        # Let Core handle tie-breaking, affinity and in-flight bookkeeping.
+        client.lb_engines = [[0, 0, usage] for _, _, usage in snapshot]
+        try:
+            return route(client, request)
+        finally:
+            client.lb_engines = snapshot
+
+    return select
+
+
+def ll_capacity(max_num_tokens, extra=None):
     # At most 64 requests per rank, each verifying five drafts and one target.
-    return min(max_num_tokens, 64 * 6)
+    # The 144 GiB profile can also dispatch 1024-token prefill steps via LL.
+    limit = (extra or {}).get("dsv4_ll_capacity", 64 * 6)
+    if type(limit) is not int or limit not in (64 * 6, 1024):
+        raise ValueError("Expected dsv4_ll_capacity=384 or 1024")
+    return min(max_num_tokens, limit)
 
 
 def use_auto(cfg):
@@ -26,10 +160,23 @@ def use_auto(cfg):
         return False
     if extra["dsv4_all2all_backend"] != "deepep_auto":
         raise ValueError("Expected dsv4_all2all_backend=deepep_auto")
+    block_k = extra.get("dsv4_decode_block_k", 256)
+    if type(block_k) is not int or block_k not in (256, 512):
+        raise ValueError("Expected dsv4_decode_block_k=256 or 512")
+    if type(extra.get("dsv4_fp8_dispatch", False)) is not bool:
+        raise ValueError("Expected boolean dsv4_fp8_dispatch")
+    grace = extra.get("dsv4_decode_grace_ms", 0)
+    if type(grace) is not int or not 0 <= grace <= 10000:
+        raise ValueError("Expected dsv4_decode_grace_ms between 0 and 10000")
     # LL can remap round-robin IDs, but HT dispatch assumes contiguous experts.
     if cfg.parallel_config.expert_placement_strategy != "linear":
         raise ValueError("V4 DeepEP auto requires expert_placement_strategy=linear")
-    if cfg.kv_transfer_config is not None or cfg.scheduler_config.max_num_seqs > 64:
+    # The built-in decode benchmark fills blocks synchronously on this
+    # worker. Real transfers and external connector implementations stay out.
+    transfer = cfg.kv_transfer_config
+    local_fill = (getattr(transfer, "kv_connector", None) == "DecodeBenchConnector"
+                  and getattr(transfer, "kv_connector_module_path", None) is None)
+    if (transfer is not None and not local_fill) or cfg.scheduler_config.max_num_seqs > 64:
         raise ValueError("V4 DeepEP auto requires colocated IFB and at most 64 sequences")
     if not cfg.model_config.enforce_eager:
         compilation = cfg.compilation_config
@@ -37,7 +184,7 @@ def use_auto(cfg):
         # MRV2 bounds separate decode graphs by the query count. Mixed
         # graphs can use every capture size, including HT's CPU dispatch.
         if mode and mode.mixed_mode():
-            capacity = ll_capacity(cfg.scheduler_config.max_num_batched_tokens)
+            capacity = ll_capacity(cfg.scheduler_config.max_num_batched_tokens, extra)
             sizes = compilation.cudagraph_capture_sizes
             largest = max(sizes) if sizes else compilation.max_cudagraph_capture_size
             if largest and largest > capacity:
@@ -106,6 +253,12 @@ def is_active():
 
 
 def check_health():
+    if _dp_route is not None:
+        from vllm.v1.engine.core_client import DPLBAsyncMPClient
+        from vllm.v1.engine.async_llm import AsyncLLM
+        if (DPLBAsyncMPClient.get_core_engine_for_request is not _dp_route
+                or AsyncLLM._add_request is not _dp_add):
+            raise ExtensionCommitError("Lost V4 decode DP routing")
     registry = _registry()
     for name, (_, cls) in _MODELS.items():
         owner = registry.models.get(name)
@@ -114,6 +267,7 @@ def check_health():
 
 
 def activate(context):
+    global _dp_route, _dp_add
     if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("V4 decode must be explicitly selected")
     if (dsv4_prefill.ENTRY in context.requested_extensions
@@ -129,6 +283,13 @@ def activate(context):
         for name, (_, cls) in _MODELS.items():
             registry.register_model(name, f"{_MODULE}:{cls}")
             _entries[name] = registry.models[name]
+        if os.getenv("HCU_VLLM_DSV4_EXACT_DP_LOAD") == "1":
+            from vllm.v1.engine.core_client import DPLBAsyncMPClient
+            from vllm.v1.engine.async_llm import AsyncLLM
+            _dp_add = _align_idle_burst(AsyncLLM._add_request)
+            AsyncLLM._add_request = _dp_add
+            _dp_route = _single_client_route(DPLBAsyncMPClient.get_core_engine_for_request)
+            DPLBAsyncMPClient.get_core_engine_for_request = _dp_route
         check_health()
     except BaseException as exc:
         raise ExtensionCommitError("Failed to register standalone V4 decode") from exc
