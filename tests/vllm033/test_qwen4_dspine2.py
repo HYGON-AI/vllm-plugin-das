@@ -57,12 +57,15 @@ def test_embedding_reduction_preserves_rows(n):
         ("gfx936", None, "0", False),
         ("gfx936", "1", "false", False),
         ("gfx938", None, "1", False),
-        ("gfx938", "1", None, True),
+        ("gfx938", "1", None, False),
         ("", None, None, False),
     ],
 )
-def test_tail_graph_policy(monkeypatch, arch, override, master, expected):
-    from hcu_vllm_das.dspine2.speculator import _tail_graph_enabled
+def test_gfx936_graph_policy(monkeypatch, arch, override, master, expected):
+    from hcu_vllm_das.dspine2.speculator import DSpine2Speculator
+    from vllm.config.compilation import CUDAGraphMode
+
+    monkeypatch.delenv("VLLM_HCU_DSPINE2_GRAPH", raising=False)
 
     for key, value in (
         ("VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH", override),
@@ -75,8 +78,16 @@ def test_tail_graph_policy(monkeypatch, arch, override, master, expected):
     monkeypatch.setattr(
         torch.cuda, "get_device_properties", lambda device: NS(gcnArchName=arch)
     )
-    assert _tail_graph_enabled(torch.device("cuda:0")) is expected
-    assert not _tail_graph_enabled(torch.device("cpu"))
+    obj = object.__new__(DSpine2Speculator)
+    obj.vllm_config = NS(
+        compilation_config=NS(cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE),
+        model_config=NS(enforce_eager=False),
+    )
+    obj.speculative_config = NS(enforce_eager=False)
+    obj.device = torch.device("cuda:0")
+    assert obj._gfx936_graphs_enabled() is expected
+    obj.device = torch.device("cpu")
+    assert not obj._gfx936_graphs_enabled()
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -251,9 +262,16 @@ def _checkpoint_propose(device):
         model=str(draft),
         hf_config=NS(**json.loads((draft / "config.json").read_text())),
     )
+    from vllm.config.compilation import CUDAGraphMode
+
+    obj.speculative_config = NS(
+        draft_model_config=obj.draft_model_config, enforce_eager=False
+    )
     obj.vllm_config = NS(
         cache_config=NS(enable_prefix_caching=False),
-        speculative_config=NS(draft_model_config=obj.draft_model_config),
+        model_config=NS(enforce_eager=False),
+        compilation_config=NS(cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE),
+        speculative_config=obj.speculative_config,
     )
     obj.model = obj.load_draft_model(target, set())
     assert tuple(taps) == TAPS + GDN_LAYERS
@@ -586,7 +604,8 @@ def test_imported_prefix_resets_only_reused_request():
 @pytest.mark.parametrize(
     "mode,target_eager,draft_eager,switch,expected",
     [
-        ("NONE", True, False, "1", False),
+        ("NONE", False, False, "1", False),
+        ("FULL_AND_PIECEWISE", True, False, "1", False),
         ("FULL_AND_PIECEWISE", False, True, "1", False),
         ("FULL_AND_PIECEWISE", False, False, "0", False),
         ("FULL_AND_PIECEWISE", False, False, "1", True),
@@ -598,11 +617,20 @@ def test_graph_dispatch(monkeypatch, mode, target_eager, draft_eager, switch, ex
     from vllm.config.compilation import CUDAGraphMode
 
     obj = object.__new__(speculator.DSpine2Speculator)
-    obj.vllm_config = NS(model_config=NS(enforce_eager=target_eager))
+    obj.vllm_config = NS(
+        model_config=NS(enforce_eager=target_eager),
+        compilation_config=NS(cudagraph_mode=getattr(CUDAGraphMode, mode)),
+    )
     obj.speculative_config = NS(enforce_eager=draft_eager)
-    obj.device = "cpu"
+    obj.device = torch.device("cuda:0")
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda device: NS(gcnArchName="gfx936")
+    )
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH", "1")
     monkeypatch.setenv("VLLM_HCU_DSPINE2_GRAPH", switch)
     monkeypatch.setattr(speculator, "DraftGraphs", lambda *args: args)
+    assert obj._gfx936_graphs_enabled() is expected
     obj.init_cudagraph_manager(getattr(CUDAGraphMode, mode))
     assert (obj.draft_graphs is not None) == expected
     obj.init_cudagraph_manager(CUDAGraphMode.NONE)

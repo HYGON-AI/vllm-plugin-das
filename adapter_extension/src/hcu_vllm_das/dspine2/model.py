@@ -101,7 +101,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
     def chunk_limit(self):
         return 16 if self._packed is not None and self._packed._ws.max_bs >= 16 else 8
 
-    def bind(self, weights, embedding, head, *, max_batch=8):
+    def bind(self, weights, embedding, head, *, gfx936_graphs=False, max_batch=8):
         if any(
             x.shape[0] < 248320 or x.shape[1:] != (2048,) or x.dtype != torch.bfloat16
             for x in (embedding, head)
@@ -113,16 +113,10 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self.head = head[:248320].detach()
         if qwen4_optional_ops_enabled():
             self.vocab_ops = load_vocab_ops(self.head, self.embedding)
-        from .speculator import _tail_graph_enabled
-
         if (
-            self.vocab_ops is None
-            and _tail_graph_enabled(embedding.device)
+            gfx936_graphs
+            and self.vocab_ops is None
             and embedding.stride(1) == head.stride(1) == 1
-            and getattr(
-                torch.cuda.get_device_properties(embedding.device), "gcnArchName", ""
-            ).split(":")[0]
-            == "gfx936"
         ):
             from . import lookup
 

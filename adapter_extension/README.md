@@ -201,7 +201,10 @@ at high concurrency while raising per-token latency. Leave it off for the
 default direct-write path.
 
 The packed implementation activates on gfx936 with the standard b8 geometry,
-contiguous BF16 vocabulary weights and draft replay enabled.
+contiguous BF16 vocabulary weights and draft replay enabled at load time.
+Setting either the target or draft to eager, or selecting graph mode `NONE`
+before loading, skips packing and the 16-request workspace. Explicitly
+enabled HIP vocabulary kernels remain available in eager mode.
 When the runner supports at least 16 requests, the packed draft reserves
 workspace for 16 before capture. It runs full groups of 16, then splits the
 remainder into groups of at most eight without padding. Each request still

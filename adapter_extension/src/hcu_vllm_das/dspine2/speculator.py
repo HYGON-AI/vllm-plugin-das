@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4 DSpine2 integration for the vLLM 0.33 V2 runner."""
 
-import os
 from pathlib import Path
 
 import torch
@@ -28,16 +27,6 @@ def _draft_graphs_enabled():
     )
 
 
-def _tail_graph_enabled(device):
-    if device.type != "cuda" or not _draft_graphs_enabled():
-        return False
-    # An explicit true opts into tail graphs beyond the default architecture.
-    if _TAIL_GRAPH in os.environ:
-        return True
-    props = torch.cuda.get_device_properties(device)
-    return getattr(props, "gcnArchName", "").split(":")[0] == "gfx936"
-
-
 def _chunks(n, limit, *, exact_graphs=False):
     # Only dispatch exact profiled shapes. Do not pad with another request's state.
     start = 0
@@ -61,6 +50,15 @@ class DSpine2Speculator(DraftModelSpeculator):
     _exact_graphs = False
     _capture_local = False
 
+    def _gfx936_graphs_enabled(self):
+        # Binding packs the weights and reserves workspace before KV init.
+        if self.device.type != "cuda" or not self._graphs_enabled(
+            self.vllm_config.compilation_config.cudagraph_mode
+        ):
+            return False
+        props = torch.cuda.get_device_properties(self.device)
+        return getattr(props, "gcnArchName", "").split(":")[0] == "gfx936"
+
     def load_draft_model(self, target_model, target_attn_layer_names):
         lm = getattr(target_model, "language_model", target_model)
         layers = lm.model.layers
@@ -78,20 +76,20 @@ class DSpine2Speculator(DraftModelSpeculator):
         draft = Qwen4DSpine2DraftModel(vllm_config=self.vllm_config)
         path = Path(self.draft_model_config.model) / "model.safetensors"
         weights = load_file(str(path), device=str(self.device))
+        gfx936_graphs = self._gfx936_graphs_enabled()
         draft.bind(
             weights,
             lm.model.embed_tokens.weight,
             lm.lm_head.weight,
+            gfx936_graphs=gfx936_graphs,
             max_batch=16 if self.max_num_reqs >= 16 else 8,
         )
-        if _tail_graph_enabled(self.device):
-            props = torch.cuda.get_device_properties(self.device)
-            if getattr(props, "gcnArchName", "").split(":")[0] == "gfx936":
-                from .qsa_read import read
+        if gfx936_graphs:
+            from .qsa_read import read
 
-                self._read_qsa = read
-                self._exact_graphs = draft._lookup is not None
-                self._chunk_limit = draft.chunk_limit
+            self._read_qsa = read
+            self._exact_graphs = draft._lookup is not None
+            self._chunk_limit = draft.chunk_limit
         return draft.eval()
 
     def set_attn(
