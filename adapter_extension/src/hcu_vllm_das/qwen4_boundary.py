@@ -211,9 +211,12 @@ def configure_cache(cache):
 
 
 def _plain_prompt(req):
+    return req.num_prompt_tokens >= _LOCAL_MIN_TOKENS and _plain_text(req)
+
+
+def _plain_text(req):
     return (
-        req.num_prompt_tokens >= _LOCAL_MIN_TOKENS
-        and not req.mm_features
+        not req.mm_features
         and req.prompt_embeds is None
         and req.lora_request is None
         and req.prompt_token_ids is not None
@@ -252,15 +255,16 @@ def _skip_discarded_slots(manager, get_request):
     ):
         end = num_tokens_main_model
         if (
-            not apply_admission_cap
-            and end - total_computed_tokens > unit
+            end - total_computed_tokens > unit
             and (end - 1) // size == total_computed_tokens // size
         ):
             req = get_request(request_id)
             position = checkpoint(end)
             if (
-                getattr(req, "_das_repaired_tail", False)
-                and _plain_prompt(req)
+                # Retention discards these slots equally for cold prefills,
+                # ordinary hits and repaired forks sharing the same pool.
+                req is not None
+                and _plain_text(req)
                 and end < req.num_prompt_tokens
                 and position % size != 0
                 and position != checkpoint(req.num_prompt_tokens)
@@ -655,7 +659,6 @@ def configure_local(
 
 def _next_step_pages(scheduler, req, start, drafts):
     """Read-only marginal cost on the already allocated tables."""
-    cache = scheduler.kv_cache_manager
     if start < req.num_tokens:
         # Before _update_after_schedule the tables already reflect this
         # chunk, but Core reads the checkpoint start from the old request
@@ -664,7 +667,13 @@ def _next_step_pages(scheduler, req, start, drafts):
             req = copy(req)
             req.num_computed_tokens = start
         return max(0, scheduler._request_remaining_blocks(req))
-    end = min(start + 1 + drafts, cache.max_model_len - 1)
+    return _chunk_pages(scheduler, req, start, 1 + drafts)
+
+
+def _chunk_pages(scheduler, req, start, tokens):
+    """Project one allocation without changing the worker's checkpoint plan."""
+    cache = scheduler.kv_cache_manager
+    end = min(start + tokens, cache.max_model_len - 1)
     if end <= start:
         return 0
     return max(
@@ -758,14 +767,16 @@ def _track_prefill_budget(scheduler):
     start = cache.new_step_starts
     reserve = scheduler._reserve_prefill_lookahead
     used = count = demand = overlap = 0
+    next_chunk = None
     # Account only when a fork is actually probed. Allocation of each
     # preceding request has completed by then, and each is counted once.
     prior = []
 
     @wraps(start)
     def reset():
-        nonlocal used, count, demand, overlap
+        nonlocal used, count, demand, overlap, next_chunk
         used = count = demand = overlap = 0
+        next_chunk = None
         prior.clear()
         return start()
 
@@ -786,7 +797,7 @@ def _track_prefill_budget(scheduler):
         return tokens
 
     def remaining(source, checkpoint_groups, full, suffix):
-        nonlocal demand, overlap
+        nonlocal demand, overlap, next_chunk
         slots = scheduler.vllm_config.speculative_config.max_num_new_slots_for_drafting
         # A request at the head of the next batch gets a fresh budget.
         # Don't apply the candidate fork's *current* residual limit to it.
@@ -813,9 +824,11 @@ def _track_prefill_budget(scheduler):
             # fencing the immediately following decode.
             if req.num_tokens - end > chunk_limit:
                 overlap += 2 * checkpoint_groups
+                if count == 1:
+                    next_chunk = (req, end)
         prior.clear()
-        extra = overlap
-        if overlap and count == 1 and suffix <= limit:
+        required = demand + overlap
+        if next_chunk is not None and count == 1 and suffix <= limit:
             # If the fork can decode alongside the next chunk, its first
             # output publishes the private page before a second chunk can
             # evict it. Reserve the decode state instead of both writes
@@ -823,20 +836,31 @@ def _track_prefill_budget(scheduler):
             size = cache.coordinator.scheduler_block_size
             decode = 1 + scheduler.num_spec_tokens
             lookahead = scheduler.num_lookahead_tokens
+
+            def crosses_page(end):
+                return (end - 1) // size != (end + decode - 1) // size
+
             if (
                 not scheduler.adaptive_long_prefill_threshold
                 and chunk_limit + decode <= batch_limit
                 and decode <= cache.coordinator.hash_block_size
-                and full % size == 0
-                and 0 < lookahead <= size - decode
+                and not crosses_page(full + lookahead)
             ):
-                extra = checkpoint_groups
+                # State pages do not include attention's lookahead. A
+                # partial last page can absorb the entire first decode.
+                decode_pages = checkpoint_groups if crosses_page(full) else 0
+                # Only the next chunk competes with the first decode.
+                # Later attention pages in the full-input forecast
+                # need not coexist with that decode's state.
+                req, end = next_chunk
+                immediate = _chunk_pages(scheduler, req, end, chunk_limit)
+                required = max(demand, immediate + decode_pages)
         # With local (non-deferred) CoW, Core drops the source hold at
         # the end of schedule(). Credit only a previously free main source
         # against *next step* demand, never against this step's allocation.
         if demand and not scheduler.defer_block_free and source.ref_cnt == 0:
-            return limit, demand + extra - 1
-        return limit, demand + extra
+            required -= 1
+        return limit, required
 
     cache.new_step_starts = reset
     scheduler._reserve_prefill_lookahead = account

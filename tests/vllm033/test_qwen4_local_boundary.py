@@ -1363,50 +1363,103 @@ def test_cow_admission_ordinary_decode_pressure(
     "threshold,front,length,capacity,hits,prefill",
     [
         (0, 8193, 125056, 101, [121856], 3200),
-        # Seven pages remain after the copy. All seven are needed by
-        # front's final chunk. Deferring fork's decode lets it publish
-        # the prompt before a later preemption, so only one token replays.
-        (2176, 4352, 126208, 104, [124032, 126208], 2177),
-        # More than one chunk remains. The front request can evict even
-        # a published prompt before fork is readmitted.
-        (2176, 8192, 126208, 104, [121856, 124032], 4352),
+        # At 101 pages only the front's final chunk fits on step two.
+        # At 104 the first decode also fits. Follow the later re-entry.
+        (2176, 4352, 126208, 101, [124032, 126208], 2177),
+        (2176, 4352, 126208, 104, [124032, 126208], 2178),
+        (2176, 8192, 126208, 104, [124032, 126208], 2179),
         (0, 8193, 125056, 104, [124032], 1024),
         (2176, 4352, 126208, 110, [124032], 2176),
         (2176, 8192, 126208, 114, [124032], 2176),
-        # Two consecutive 2176-token chunks need seven pages each.
-        *[
-            (2176, 8704, 126208, pages, [121856, 124032], 4352)
-            for pages in (106, 107, 108)
-        ],
-        # Enough for the fork's first decode alongside the next chunk.
-        # Follow later outputs to observe the subsequent re-entry.
-        *[
-            (2176, 8704, 126208, pages, [124032, 126208], 2178)
-            for pages in range(109, 114)
-        ],
-        (2176, 8704, 126208, 114, [124032, 126208], 2179),
-        (2176, 8704, 126208, 115, [124032], 2176),
-        (2176, 8704, 126208, 116, [124032], 2176),
+        # Intermediate single-page chunks no longer hold discarded slots.
+        *[(2176, 8704, 126208, pages, [124032], 2176) for pages in range(106, 117)],
         # The first 2047 tokens are still in flight at fork admission.
         # The next 129 have already moved the state to an aligned boundary.
-        *[
-            (2047, 4096, 125832, pages, [121856, 121856, 124032], 6023)
-            for pages in (99, 100, 101)
-        ],
-        *[
-            (2047, 4096, 125832, pages, [124032], 1800)
-            for pages in (102, 103, 104)
-        ],
+        *[(2047, 4096, 125832, pages, [124032], 1800) for pages in range(99, 105)],
     ],
 )
 def test_cow_admission_behind_chunked_prefill(
     long_prefix, reserve_full, threshold, front, length, capacity, hits, prefill
 ):
+    _check_chunked_prefill(
+        long_prefix,
+        reserve_full,
+        threshold,
+        front,
+        length,
+        capacity,
+        hits,
+        prefill,
+        outputs=8 if threshold == 2176 else 2,
+    )
+
+
+@pytest.mark.parametrize("reserve_full", [False, True])
+@pytest.mark.parametrize(
+    "threshold,front,shared,length,capacity,hits,prefill,first",
+    [
+        # Both the first decode and its lookahead fit on existing pages.
+        (2048, 6528, 121856, 123656, 104, [121856], 1800, 2),
+        # Watch beyond the third output, when the fork used to lose its hit.
+        (2176, 13056, 124032, 126208, 114, [124032], 2176, 2),
+        # The successor matches. This is an ordinary hit, not a repaired fork.
+        (2176, 8704, 121857, 126208, 544, [121856, 126144], 4417, 3),
+    ],
+)
+def test_chunked_prefix_pressure(
+    long_prefix,
+    reserve_full,
+    threshold,
+    front,
+    shared,
+    length,
+    capacity,
+    hits,
+    prefill,
+    first,
+):
+    _check_chunked_prefill(
+        long_prefix,
+        reserve_full,
+        threshold,
+        front,
+        length,
+        capacity,
+        hits,
+        prefill,
+        outputs=8,
+        shared=shared,
+        background=capacity == 544,
+        first=first,
+    )
+
+
+def _check_chunked_prefill(
+    long_prefix,
+    reserve_full,
+    threshold,
+    front,
+    length,
+    capacity,
+    hits,
+    prefill,
+    *,
+    outputs,
+    shared=124032,
+    background=False,
+    first=None,
+):
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import RequestStatus
 
     scheduler, _, enqueue, _ = _admission_scheduler(
-        long_prefix, True, capacity, reserve_full, 0.0, five_groups=True
+        long_prefix,
+        True,
+        capacity,
+        reserve_full,
+        0.0,
+        five_groups=True,
+        background=background,
     )
     scheduler.scheduler_config.long_prefill_token_threshold = threshold
     scheduler.vllm_config.speculative_config.max_num_new_slots_for_drafting = 0
@@ -1421,11 +1474,11 @@ def test_cow_admission_behind_chunked_prefill(
         scheduler.max_num_scheduled_tokens = budget
         assert step.num_scheduled_tokens == {"front": 2047}
         pending = step, ModelRunnerOutput(["front"], {"front": 0}, [[]])
-    fork = enqueue("fork", [1] * 124032 + [2] * (length - 124032))
+    fork = enqueue("fork", [1] * shared + [2] * (length - shared))
     fork.max_tokens = 256
     actual_hits = []
     computed = 0
-    outputs = 8 if front == 8704 else 2
+    first_output = None
     for turn in range(24):
         step = scheduler.schedule()
         ids = list(step.num_scheduled_tokens)
@@ -1434,11 +1487,13 @@ def test_cow_admission_behind_chunked_prefill(
             if threshold == 2047:
                 assert step.num_scheduled_tokens["front"] == 129
                 assert scheduler.requests["front"].num_computed_tokens == 2176
-        if turn == 1 and threshold == 2176 and capacity == 104:
+        if turn == 1 and threshold == 2176 and capacity == 101:
             assert step.num_scheduled_tokens == {"front": 2176}
         for row in step.scheduled_new_reqs:
             if row.req_id == "fork":
                 actual_hits.append(row.num_computed_tokens)
+                if background:
+                    assert not hasattr(row, "_das_repair_end")
         n = step.num_scheduled_tokens.get("fork", 0)
         computed += min(n, max(0, fork.num_tokens - fork.num_computed_tokens + n))
         tokens = [[] if scheduler.requests[r].is_prefill_chunk else [9] for r in ids]
@@ -1448,8 +1503,12 @@ def test_cow_admission_behind_chunked_prefill(
             step,
             ModelRunnerOutput(ids, {r: i for i, r in enumerate(ids)}, tokens),
         )
+        if fork.num_output_tokens and first_output is None:
+            first_output = turn + 1
         if fork.num_output_tokens >= outputs:
             break
+    if first is not None:
+        assert first_output == first
     assert actual_hits == hits
     assert computed == prefill
     assert fork.num_preemptions == len(hits) - 1
@@ -1496,24 +1555,32 @@ def test_cow_admission_single_page_chunks(
     ]
 
 
-@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("kind", ["cold", "ordinary", "fork"])
+@pytest.mark.parametrize("target", ["discard", "shared", "final"])
 @pytest.mark.parametrize("chunk", [2048, 2176])
-def test_cow_admission_keeps_exported_single_page(long_prefix, shared, chunk):
+def test_single_page_checkpoint_retention(long_prefix, kind, target, chunk):
     scheduler, _, enqueue, _ = _admission_scheduler(
         long_prefix, True, 128, True, 0.0, five_groups=True
     )
     cache = scheduler.kv_cache_manager
-    start = 124032
+    start = 0 if kind == "cold" else 124032
     end = start + chunk
-    fork = enqueue("fork", [1] * start + [2] * (7040 if shared else chunk))
+    length = end if target == "final" else start + 7040
+    matched = start + int(kind == "ordinary")
+    fork = enqueue("fork", [1] * matched + [2] * (length - matched))
     blocks, hit, _ = cache.get_computed_blocks(fork)
-    assert hit == start and fork._das_repaired_tail
-    if shared:
+    assert hit == start
+    assert getattr(fork, "_das_repaired_tail", False) == (kind == "fork")
+    if target == "shared":
         fork.shared_prefix_boundary = end - 64
     assert cache.allocate_slots(fork, chunk, hit, blocks) is not None
     for manager in cache.coordinator.single_type_managers[:3]:
-        page, *target = manager._hcu_checkpoint_targets["fork"]
-        assert target == [start, end, end - 64]
+        if target == "discard":
+            assert "fork" not in manager._hcu_checkpoint_targets
+            assert not manager._hcu_checkpoint_blocks.get("fork")
+            continue
+        page, *bounds = manager._hcu_checkpoint_targets["fork"]
+        assert bounds == [start, end, end - 64]
         assert page.ref_cnt == 1 and page.block_hash_num_tokens == end - 64
     _, retained = cache.take_kv_cache_block_copies()
     cache.block_pool.free_blocks(retained)
