@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import random
 import re
@@ -177,14 +178,27 @@ async def run_round(client, args, metrics, concurrency):
     with ((folder / 'requests.jsonl').open('w', encoding='utf-8') as log,
           (folder / 'kv-cache-metrics.jsonl').open('w', encoding='utf-8') as trace):
         async def snapshot(phase):
-            row = await scrape(client, metrics, origin, phase)
+            try:
+                row = await scrape(client, metrics, origin, phase)
+            except Exception as exc:
+                if phase != 'during':
+                    raise
+                # Preserve the gap for each stage and retry on the next tick.
+                error = f'{type(exc).__name__}: {str(exc)[:400]}'
+                logging.warning('KV metrics sample failed at concurrency %d: %s', concurrency, error)
+                row = {'time_s': time.monotonic() - origin, 'phase': phase,
+                       'stages': {label: {'error': error} for label in metrics}}
             trace.write(json.dumps(row, separators=(',', ':'))+'\n')
             trace.flush()
 
         async def monitor():
-            while True:
-                await snapshot('during')
-                await asyncio.sleep(args.scrape_interval)
+            try:
+                while True:
+                    await snapshot('during')
+                    await asyncio.sleep(args.scrape_interval)
+            except Exception:
+                logging.exception('KV monitor stopped at concurrency %d', concurrency)
+                raise
 
         async def worker():
             for index in jobs:
@@ -208,8 +222,12 @@ async def run_round(client, args, metrics, concurrency):
             for task in workers:
                 task.cancel()
             recording.cancel()
-            await asyncio.gather(*workers, recording, return_exceptions=True)
+            *_, monitor_error = await asyncio.gather(*workers, recording, return_exceptions=True)
             await snapshot('after')
+        # Preserve a worker error if both tasks failed. A broken trace must
+        # never produce a normal summary, even if every request succeeded.
+        if isinstance(monitor_error, Exception):
+            raise monitor_error
     assert len(record_rows) == total
     summary = summarize(record_rows, concurrency, 'p50' if args.quick_pd else 'p90')
     summary['kv_cache'] = summarize_cache(folder/'kv-cache-metrics.jsonl')

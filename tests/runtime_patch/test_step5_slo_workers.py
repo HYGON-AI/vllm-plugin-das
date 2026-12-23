@@ -124,6 +124,87 @@ def test_slo_reads_sse_data_with_or_without_a_space(bench, monkeypatch, prefix, 
     assert record["success"] is valid
 
 
+def test_monitor_records_failed_sample_and_resumes(bench, tmp_path, monkeypatch, caplog):
+    args = SimpleNamespace(output_dir=tmp_path, quick_pd=True, quick_pd_sweep=False,
+                           seed=44, scrape_interval=.001)
+
+    async def run():
+        resumed = asyncio.Event()
+        attempts = 0
+
+        async def scrape(client, metrics, origin, phase):
+            nonlocal attempts
+            if phase == "during":
+                attempts += 1
+                if attempts == 1:
+                    raise RuntimeError("sample unavailable")
+                resumed.set()
+            return {"phase": phase, "stages": {"d": ["vllm:kv_cache_usage_perc 0.75"]}}
+
+        async def request(client, args, index, seed):
+            await asyncio.wait_for(resumed.wait(), 1)
+            return dict(t_submit=0., t_first_token=.1, t_last_token=.11, t_finish=.12,
+                        input_tokens=131072, output_tokens=4096, success=True)
+
+        monkeypatch.setattr(bench, "request", request)
+        monkeypatch.setattr(bench, "scrape", scrape)
+        return await bench.run_round(None, args, {"d": "http://local"}, 1)
+
+    summary = asyncio.run(run())
+    assert "sample unavailable" in caplog.text
+    assert summary["kv_cache"]["d"]["scrape_errors"] == 1
+    trace = tmp_path / "c0001/kv-cache-metrics.jsonl"
+    rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert rows[1]["phase"] == "during"
+    assert "sample unavailable" in rows[1]["stages"]["d"]["error"]
+    assert rows[2]["phase"] == "during" and isinstance(rows[2]["stages"]["d"], list)
+    assert rows[-1]["phase"] == "after"
+
+
+@pytest.mark.parametrize("worker_fails", [False, True])
+def test_monitor_write_error_is_visible_after_drain(bench, tmp_path, monkeypatch, caplog, worker_fails):
+    args = SimpleNamespace(output_dir=tmp_path, quick_pd=True, quick_pd_sweep=False,
+                           seed=44, scrape_interval=60)
+    phases = []
+    open_file = Path.open
+
+    def open_trace(path, *args, **kwargs):
+        stream = open_file(path, *args, **kwargs)
+        if path.name == "kv-cache-metrics.jsonl" and stream.writable():
+            write = stream.write
+
+            def write_sample(line):
+                if json.loads(line)["phase"] == "during":
+                    raise OSError("trace write failed")
+                return write(line)
+
+            stream.write = write_sample
+        return stream
+
+    async def scrape(client, metrics, origin, phase):
+        phases.append(phase)
+        return {"phase": phase, "stages": {}}
+
+    async def request(client, args, index, seed):
+        await asyncio.sleep(0)
+        # A long-running worker must not delay reporting a broken monitor.
+        assert "trace write failed" in caplog.text
+        if worker_fails:
+            raise RuntimeError("request failed")
+        return dict(t_submit=0., t_first_token=.1, t_last_token=.11, t_finish=.12,
+                    input_tokens=131072, output_tokens=4096, success=True)
+
+    monkeypatch.setattr(Path, "open", open_trace)
+    monkeypatch.setattr(bench, "request", request)
+    monkeypatch.setattr(bench, "scrape", scrape)
+    error = RuntimeError if worker_fails else OSError
+    with pytest.raises(error, match="request failed" if worker_fails else "trace write failed"):
+        asyncio.run(bench.run_round(None, args, {}, 1))
+    assert phases == ["before", "during", "after"]
+    assert "trace write failed" in caplog.text
+    assert not (tmp_path / "c0001/summary.json").exists()
+
+
 def test_request_failure_drains_workers_before_final_snapshot(bench, tmp_path, monkeypatch):
     events = []
     args = SimpleNamespace(output_dir=tmp_path, quick_pd=True, quick_pd_sweep=False,
