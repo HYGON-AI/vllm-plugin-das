@@ -618,3 +618,52 @@ def test_cold_zip_import_checks_loader_source(tmp_path, monkeypatch):
             assert target not in sys.modules
     finally:
         coordinator.uninstall()
+
+
+@pytest.mark.parametrize("kind", [json.JSONDecodeError, OverflowError, ZeroDivisionError])
+def test_loader_error_category_survives_hidden_frame(kind):
+    def apply():
+        if kind is json.JSONDecodeError:
+            json.loads("{\n  } trailing")
+        elif kind is OverflowError:
+            int(float("inf"))
+        else:
+            1 / 0
+
+    apply.__code__ = apply.__code__.replace(co_filename=f"/models/{TARGET_MODULE}/loader.py")
+    with pytest.raises(kind) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply, registry=PatchRegistry())
+    if kind is json.JSONDecodeError:
+        error = caught.value
+        assert (error.doc, error.pos, error.lineno, error.colno) == ("{\n  } trailing", 6, 2, 5)
+    assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+
+
+def test_specialized_value_error_preserves_catch_category():
+    class ConfigError(ValueError):
+        def __init__(self, field, detail):
+            super().__init__(f"{field}: {detail}")
+
+    def apply():
+        raise ConfigError(TARGET_MODULE, "invalid config")
+
+    with pytest.raises(ValueError, match="invalid config") as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply, registry=PatchRegistry())
+    assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+
+
+def test_attribute_error_keeps_safe_call_sites():
+    def read_config():
+        return SimpleNamespace().embedding_dim
+
+    def apply_model():
+        return read_config()
+
+    with pytest.raises(AttributeError) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply_model, registry=PatchRegistry())
+    assert caught.value.obj is None
+    frames = traceback.extract_tb(caught.value.__traceback__)
+    assert [(f.name, f.lineno) for f in frames[-2:]] == [
+        ("apply_model", apply_model.__code__.co_firstlineno + 1),
+        ("read_config", read_config.__code__.co_firstlineno + 1),
+    ]
