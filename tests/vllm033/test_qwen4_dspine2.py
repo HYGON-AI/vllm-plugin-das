@@ -440,3 +440,41 @@ def test_draft_graph_shared_pool_dynamic_inputs():
     assert set(model._full) == {1, 2, 4, 8}
     for expected, actual in results:
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an HCU")
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e5m2])
+def test_draft_qsa_read_vs_torch(dtype):
+    if (
+        getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0]
+        != "gfx936"
+    ):
+        pytest.skip("gfx936-only fast path")
+    from hcu_vllm_das.dspine2.qsa_read import read
+
+    device = "cuda"
+    # Non-contiguous pages, padding, repeated sink tokens and sparse holes.
+    kv = torch.randn(6, 2304, 2, 512, device=device).to(torch.float8_e5m2)
+    kv = kv.transpose(1, 2)[::2].view(dtype)
+    lens = torch.tensor([1, 2048, 2049, 4608, 5300, 5200, 3000, 5000], device=device)
+    table = (
+        torch.tensor([[2, 1, 0, -1]], device=device, dtype=torch.int32)
+        .expand(8, -1)
+        .clone()
+    )
+    table[3, 1] = -1
+    raw = torch.arange(2051, dtype=torch.int32, device=device).repeat(8, 1)
+    raw[:, 4:7] = raw[:, :3]
+    raw[4].fill_(-1)
+    raw[6, 800:] = -1
+    k = torch.tensor(0.137, device=device)
+    v = torch.tensor([1.834], device=device)
+    for n in (1, 2, 4, 8):
+        expected = gather_qsa(
+            kv, table[:n], selected_positions(raw[:n], lens[:n]), k, v
+        )
+        actual = read(kv, table[:n], raw[:n], lens[:n], k, v)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert read(kv, table, raw, lens, None, v) is None
+    assert read(kv, table, raw[:, :-1], lens, k, v) is None
+    assert read(kv, table, raw, lens, k, v.cpu()) is None

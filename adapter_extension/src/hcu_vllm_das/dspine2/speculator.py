@@ -6,11 +6,14 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import load_file
+from vllm.logger import init_logger
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 from ..environment import qwen4_optional_ops_enabled
 from .memory import advance_boundary, gather_qsa, selected_positions, ssm_slots
 from .model import GDN_LAYERS, QSA_LAYERS, TAPS, Qwen4DSpine2DraftModel
+
+logger = init_logger(__name__)
 
 
 def _tail_graph_enabled(device):
@@ -35,6 +38,7 @@ def _chunks(n, limit):
 class DSpine2Speculator(DraftModelSpeculator):
     num_query_per_req = 8
     _chunk_limit = 2
+    _read_qsa = None
 
     def load_draft_model(self, target_model, target_attn_layer_names):
         lm = getattr(target_model, "language_model", target_model)
@@ -57,6 +61,9 @@ class DSpine2Speculator(DraftModelSpeculator):
         if _tail_graph_enabled(self.device):
             props = torch.cuda.get_device_properties(self.device)
             if getattr(props, "gcnArchName", "").split(":")[0] == "gfx936":
+                from .qsa_read import read
+
+                self._read_qsa = read
                 self._chunk_limit = 8
         return draft.eval()
 
@@ -170,9 +177,20 @@ class DSpine2Speculator(DraftModelSpeculator):
                     col = torch.arange(meta.max_seq_len, device=self.device)
                     logical = torch.where(col < lengths[batch, None], col, -1)
                 else:
-                    logical = selected_positions(
-                        layer.topk_indices_buffer[indices], lengths[batch]
-                    )
+                    raw = layer.topk_indices_buffer[indices]
+                    if self._read_qsa is not None:
+                        result = self._read_qsa(
+                            layer.kv_cache,
+                            table,
+                            raw,
+                            lengths[batch],
+                            getattr(layer, "_k_scale", None),
+                            getattr(layer, "_v_scale", None),
+                        )
+                        if result is not None:
+                            logger.info_once("DSpine2 using fused E5M2 QSA prefix read")
+                            return result
+                    logical = selected_positions(raw, lengths[batch])
                 return gather_qsa(
                     layer.kv_cache,
                     table,
