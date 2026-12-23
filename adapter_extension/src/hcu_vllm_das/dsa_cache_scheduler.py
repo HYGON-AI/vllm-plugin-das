@@ -787,9 +787,28 @@ class _PrefillPolicy:
             self._prefill_deadline = now + self._prefill_batch_wait
         if now >= self._prefill_deadline:
             return False
+        # Reuse the enqueue probe for both the async budget and the SLO
+        # deadline. Reprobing the cache on every engine poll is expensive.
+        arrivals = self._spf_arrivals if self._async_prefill and self._spf else None
+        slo = self._spf_slo if self._async_prefill else None
         pending = 0
         for req in self.waiting:
-            pending += req.num_prompt_tokens
+            work = req.num_prompt_tokens
+            arrival = arrivals.get(req.request_id) if arrivals is not None else None
+            if (arrival is not None and req.status == RequestStatus.WAITING
+                    and not req.num_computed_tokens and arrival[0] == work
+                    and 0 <= arrival[1] < work):
+                size, hit, started = arrival
+                work = size - hit + min(hit, self.prefix_replay_tokens)
+                if slo is not None:
+                    steps = (work + slo.budget - 1) // slo.budget
+                    latest = started + slo.deadline - slo.margin - steps * slo.step_s
+                    if latest <= self._prefill_deadline:
+                        return False
+            elif slo is not None:
+                # No reliable deadline for this request. Do not delay it.
+                return False
+            pending += work
             if pending >= self.max_num_scheduled_tokens:
                 return False
         return True
@@ -814,19 +833,6 @@ class IndependentAsyncScheduler(_PrefillPolicy, AsyncScheduler):
                 or (self.connector is not None and self.connector.has_pending_push_work())
                 or (self.ec_connector is not None and self.ec_connector.has_pending_push_work())):
             return False
-        # Do not spend the last slack of a viable request on coalescing.
-        slo = self._spf_slo
-        if slo is not None:
-            for request in self.waiting:
-                arrival = self._spf_arrivals.get(request.request_id)
-                if arrival is None:
-                    return False
-                size, hit, started = arrival
-                work = max(1, size - hit) + min(hit, self.prefix_replay_tokens)
-                steps = (work + slo.budget - 1) // slo.budget
-                latest = started + slo.deadline - slo.margin - steps * slo.step_s
-                if latest <= self._prefill_deadline:
-                    return False
         return time.monotonic() < self._prefill_deadline
 
     def update_from_output(self, scheduler_output, model_runner_output):

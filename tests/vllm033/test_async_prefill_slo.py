@@ -73,6 +73,48 @@ def test_idle_gate_does_not_enqueue_empty_batches(producer, monkeypatch):
     step.assert_called_once_with(core)
 
 
+@pytest.mark.parametrize("hit, wait", [(0, False), (32768, True)])
+def test_async_wait_charges_uncached_tokens_and_replay(producer, monkeypatch, hit, wait):
+    scheduler, clock = producer
+    scheduler.prefix_replay_tokens = 128
+    req = request("cached", 33792)
+    req.max_tokens = req.sampling_params.max_tokens = 1
+    req.block_hashes = [bytes([i % 256]) * 16 for i in range(528)]
+    manager = scheduler.kv_cache_manager
+    monkeypatch.setattr(manager, "prefix_cache_lookup_enabled", lambda r: True)
+    with patch.object(manager.coordinator, "find_longest_cache_hit",
+                      return_value=(None, hit, 0)) as probe:
+        scheduler.add_request(req)
+        assert scheduler._wait_before_submit() is wait
+        if hit:
+            step = Mock(return_value=({}, True))
+            monkeypatch.setattr(EngineCore, "step_with_batch_queue", step)
+            sched._install_async_prefill_wait()
+            core = NS(scheduler=scheduler, batch_queue=deque([object()]))
+            assert EngineCore.step_with_batch_queue(core) == ({}, True)
+            step.assert_called_once_with(core)
+            # 1024 uncached + 128 replay + 31616 fresh exactly fills a step.
+            add(scheduler, "fresh", 31616)
+            assert not scheduler._wait_before_submit()
+            scheduler.finish_requests("fresh", RequestStatus.FINISHED_ABORTED)
+            scheduler.finished_req_ids.clear()
+            assert scheduler._wait_before_submit()
+        clock.now = scheduler._prefill_deadline
+        assert not scheduler._wait_before_submit()
+        probe.assert_called_once()
+
+
+def test_async_wait_does_not_discount_missing_or_stale_hits(producer):
+    scheduler, clock = producer
+    add(scheduler, "long", 33792)
+    scheduler._spf_arrivals.pop("long")
+    assert not scheduler._wait_before_submit()
+    scheduler._spf_arrivals["long"] = (33791, 32768, clock.now)
+    assert not scheduler._wait_before_submit()
+    scheduler._spf_slo = None
+    assert not scheduler._wait_before_submit()
+
+
 def test_real_batch_queue_waits_then_submits_one_sorted_batch(producer, monkeypatch):
     scheduler, clock = producer
     # Restore the class method after the test even if installation raises.

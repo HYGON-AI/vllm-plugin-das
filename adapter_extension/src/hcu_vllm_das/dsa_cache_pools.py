@@ -283,7 +283,11 @@ def _shared_swa_pages(config, groups, demands):
             tail = cdiv(spec.num_retained_tokens + config.num_lookahead_tokens,
                         spec.block_size) + 1
             peak = config.max_in_flight_tokens // spec.block_size + scheduler.max_num_seqs * tail
-            shared.append((min(demand, single), max(peak, demand)))
+            # A final chunk waiting for its sole output can still pin both
+            # chunks' pages. Core checks the next prompt's full admission
+            # cap before allocating its first chunk. Protect both requests
+            # without exceeding the native layout for a one-bundle pool.
+            shared.append((min(demand, single), max(peak, 2 * demand)))
         else:
             shared.append((demand, 0))
     return tuple(shared)

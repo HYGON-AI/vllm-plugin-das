@@ -58,9 +58,12 @@ Check the reported KV capacity when sizing a deployment. On W4A8 DSpark
 LayerSplit Mooncake producers with TP1, DCP1 and chunked prefill, the
 physical sliding-window pools can share the second batch's token budget.
 The planner accounts for both in-flight batches, retained context, draft
-tokens and page rounding. Core keeps its two-batch per-request limit and
-each pool checks available pages before allocation. Automatic model length
-and explicit GPU block overrides keep the original reservations.
+tokens and page rounding. Pools sized for one or two maximum-length
+requests keep their native reservations. A pending final output can still
+pin both chunks while Core checks admission for the next long prompt.
+Core keeps its two-batch per-request limit and each pool checks available
+pages before allocation. Automatic model length and explicit GPU block
+overrides keep the original reservations.
 
 Greedy first tokens can differ across dynamic AgentX batches. Compare
 identical schedules as well as normal arrivals before enabling this
@@ -69,6 +72,8 @@ experimental path in production.
 For a positive asynchronous window the plugin wraps the v0.33
 `EngineCore.step_with_batch_queue` entry point in the engine process.
 The window begins at the first arrival into an empty waiting queue.
+With prefix probing enabled, the asynchronous scheduler estimates batch
+work from uncached prompt tokens plus any replayed prefix tokens.
 An idle engine may return to its input loop until that deadline, subject
 to the engine's polling interval. Full batches, urgent requests, running
 work, outstanding batches and pending KV transfers bypass the wait.

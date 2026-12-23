@@ -10,6 +10,7 @@ from test_dsa_cache_pools import request, setup
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config, get_kv_cache_capacity
 from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+from vllm.v1.request import RequestStatus
 
 from hcu_vllm_das import dsa_cache_pools as pools
 from hcu_vllm_das.dsa_cache_scheduler import install_independent_pools
@@ -50,7 +51,8 @@ def test_async_swa_budget_boundaries_and_rank_views(dcp_sharded):
     original = replace(sizing, async_swa=())
     assert sum(d - s for d, (s, _) in zip(sizing.demands, sizing.async_swa)) == 1024
     assert sizing.layout(1) == original.layout(1)
-    for bundles in (1, 2, 20, 30):
+    assert sizing.layout(2) == original.layout(2)
+    for bundles in (1, 2, 3, 4, 20, 30):
         layout = sizing.layout(bundles)
         blocks = bundles * sizing.units
         assert sizing.blocks_for_budget(layout.total_bytes) == blocks
@@ -117,8 +119,39 @@ def test_async_two_chunks_still_use_native_cap_and_distinct_pages():
     assert len(set(after)) == len(after) == 2048
     assert manager.allocate_slots(request('next', 32768), 32768) is not None
     assert not set(after).intersection(manager.get_block_ids('next')[index])
-    assert manager.allocate_slots(request('overflow', 32768), 32768) is None
+    assert manager.allocate_slots(request('overflow', 65536), 32768,
+                                  full_sequence_must_fit=True) is None
     assert swa.block_pool.get_num_free_blocks() == free - 3072
+
+
+def test_small_pool_admits_next_long_prompt_before_final_output():
+    cfg, groups = async_groups()
+    sizing = pools._sizing(cfg, groups)
+    plan = pools.materialize(cfg, groups, 2 * sizing.units, 0)
+    scheduler_plan = generate_scheduler_kv_cache_config([plan])
+    manager = KVCacheManager(scheduler_plan, 204800, 64, 8,
+                             max_in_flight_tokens=65536, enable_caching=False, pcp_world_size=8)
+    install_independent_pools(manager, scheduler_plan)
+    index = next(i for i, (_, peak) in enumerate(sizing.async_swa) if peak)
+    first, second = request('first', 65536), request('second', 65536)
+    for req in (first, second):
+        req.max_tokens = req.sampling_params.max_tokens = 1
+    for chunk in range(2):
+        assert manager.allocate_slots(first, 32768, num_lookahead_tokens=5,
+                                      full_sequence_must_fit=chunk == 0) is not None
+        first.status = RequestStatus.RUNNING
+        first.num_computed_tokens += 32768
+        first.num_in_flight_tokens += 32768
+    # Only the first chunk retired. Core skips the pending final output
+    # without recycling the first chunk's window during this scheduling pass.
+    first.num_in_flight_tokens -= 32768
+    first.num_output_placeholders = 1
+    held = tuple(manager.get_block_ids('first')[index])
+    assert len(held) == 2049
+    assert manager.allocate_slots(second, 32768, num_lookahead_tokens=5,
+                                  full_sequence_must_fit=True) is not None
+    assert tuple(manager.get_block_ids('first')[index]) == held
+    assert set(held).isdisjoint(manager.get_block_ids('second')[index])
 
 
 def test_thirty_max_length_producer_handoffs_fit_the_sync_budget():
