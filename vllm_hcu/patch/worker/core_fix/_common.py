@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import builtins
 import importlib
 import inspect
 import re
@@ -58,6 +59,13 @@ def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
             raise PatchCompatibilityError(
                 f"required HCU patch target {target!r} could not be imported"
             ) from cause
+        except getattr(builtins, "BaseExceptionGroup", ()) as group:
+            # A mixed group must reach the caller with cancellation intact.
+            if __package__ == "vllm_hcu.patch.worker.core_fix":
+                from ..._diagnostics import check_failure
+
+                check_failure(group)
+            raise
     actual = getattr(module, "__name__", None)
     if actual != target:
         raise PatchCompatibilityError(
