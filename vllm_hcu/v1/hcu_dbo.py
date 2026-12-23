@@ -316,20 +316,46 @@ def _patch_thread_device() -> None:
         else:
             reason = "dynamic loader failure"
         message = f"Cannot load the HIP runtime: {reason}"
+        # Keep SONAMEs, missing symbols and ABI versions, never complete paths.
+        import re
+
+        fields = re.findall(
+            r"(?:(?<![\w+.-])([a-z0-9_][\w+.-]*\.so(?:\.[0-9]+)*)"
+            r"|(?:undefined symbol|symbol not found)\s*:\s*['\"\x60]?([a-z_$][\w$@.]*)"
+            r"|\bversion\s+['\"\x60]([\w.-]+)"
+            r"|\bversion\s+([a-z][a-z0-9_]*_[0-9]+(?:\.[0-9]+)*))"
+            r"(?=$|[\s,;:'\")\x60])",
+            str(exc),
+            flags=re.IGNORECASE | re.ASCII,
+        )
+        # Filter backend labels even when embedded in a name or separated by punctuation.
+        private = re.compile(r"a[_.-]?m[_.-]?d|d[_.-]?c[_.-]?u", re.IGNORECASE)
+        tokens = [token for row in fields for token in row if token and not private.search(token)]
+        if tokens:
+            message += " (" + ", ".join(dict.fromkeys(tokens)) + ")"
         if exc.errno is not None:
             raise OSError(exc.errno, message) from None
         raise OSError(message) from None
+    # Resolve both symbols before installing hooks or starting either thread.
+    def require_symbol(name):
+        try:
+            return getattr(hip, name)
+        except AttributeError:
+            raise RuntimeError(f"Missing HIP runtime symbol: {name}") from None
+
+    retain_context = require_symbol("hipDevicePrimaryCtxRetain")
+    set_current = require_symbol("hipCtxSetCurrent")
     ctxs: dict[int, ctypes.c_void_p] = {}
 
     def set_context(index: int) -> None:
         ctx = ctxs.get(index)
         if ctx is None:
             ctx = ctypes.c_void_p()
-            err = hip.hipDevicePrimaryCtxRetain(ctypes.byref(ctx), index)
+            err = retain_context(ctypes.byref(ctx), index)
             if err:
                 raise RuntimeError(f"hipDevicePrimaryCtxRetain({index}) failed: {err}")
             ctxs[index] = ctx
-        err = hip.hipCtxSetCurrent(ctx)
+        err = set_current(ctx)
         if err:
             raise RuntimeError(f"hipCtxSetCurrent failed: {err}")
 

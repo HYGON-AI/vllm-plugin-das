@@ -14,6 +14,7 @@ def load_ple_layer_contract():
 
     original = torch_utils.direct_register_custom_op
     owned_ops = {"qwen4_exp_amd_ple_ngram_embedding", "qwen4_exp_ple_short_conv"}
+    owned_ops.add("hcu_ple_embedding")
 
     def register(*args, **kwargs):
         name = kwargs.get("op_name", args[0] if args else None)

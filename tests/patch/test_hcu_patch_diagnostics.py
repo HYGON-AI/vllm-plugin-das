@@ -3,20 +3,24 @@
 """CPU contracts for displayed names versus real import identifiers."""
 
 import builtins
+import errno
 import importlib
 import json
+import os
 import runpy
 import sys
 import traceback
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
+from zipfile import ZipFile
 
 import pytest
 
 from vllm_hcu.patch._diagnostics import display_path, import_target
 from vllm_hcu.patch.import_coordinator import ExactImportCoordinator
-from vllm_hcu.patch.runtime_state import PatchRegistry
+from vllm_hcu.patch.runtime_state import PatchRegistry, run_patch
 from vllm_hcu.patch.worker.core_fix._common import (
     PatchCompatibilityError,
     load_exact_module,
@@ -94,6 +98,7 @@ def test_nested_exception_display(loader):
     rendered = "".join(traceback.format_exception(type(error), error, error.__traceback__))
     assert TARGET_MODULE not in rendered
     assert "initialization failed" in rendered
+    assert display_path(TARGET_MODULE) in rendered
 
 
 def test_report_preserves_distinct_records_and_internal_keys():
@@ -132,6 +137,17 @@ def test_missing_ple_source_first_and_latched_import(tmp_path):
             assert direct.value.__suppress_context__
             output = "".join(traceback.format_exception(direct.value))
             assert display_path(output) == output
+            for code in (errno.EIO, getattr(errno, "ESTALE", 116)):
+                error = OSError(code, f"failed reading {TARGET_MODULE}", str(tmp_path))
+                with patch.object(Path, "read_bytes", side_effect=error), pytest.raises(RuntimeError) as caught:
+                    load()
+                output = "".join(traceback.format_exception(caught.value))
+                assert f"Errno {code}" in output
+                if code in errno.errorcode:
+                    assert os.strerror(code) in output
+                assert str(tmp_path) not in output
+                assert TARGET_MODULE not in output
+                assert caught.value.__suppress_context__
             source = tmp_path / "models" / "qwen4_exp" / TARGET_MODULE.split(".")[-2]
             source.mkdir(parents=True)
             upstream_file = source / "ple_layer.py"
@@ -229,3 +245,424 @@ def test_group_keeps_clean_sibling():
         import_target(TARGET_MODULE)
     assert caught.value.exceptions[1] is sibling
     assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("field", ["filename", "text"])
+def test_syntax_error_display(field):
+    filename = TARGET_MODULE.replace(".", "/") + ".py" if field == "filename" else "model.py"
+    text = f"import {TARGET_MODULE}" if field == "text" else "x = )"
+    failure = IndentationError("invalid syntax", (filename, 4, 5, text, 4, 6))
+    with (
+        patch("importlib.import_module", side_effect=failure),
+        pytest.raises(IndentationError) as caught,
+    ):
+        import_target(TARGET_MODULE)
+    error = caught.value
+    assert error.filename == display_path(filename)
+    assert error.text == display_path(text)
+    assert (error.lineno, error.offset, error.end_lineno, error.end_offset) == (4, 5, 4, 6)
+    output = "".join(traceback.format_exception(error))
+    assert "<backend>" in output
+    assert display_path(output) == output
+    assert failure.filename == filename and failure.text == text
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "patch_deepseek_v4_dspark_target",
+        "patch_deepseek_v4_eplb",
+        "patch_deepseek_v4_load_weights",
+        "patch_deepseek_v4_mtp_eplb",
+    ],
+)
+def test_missing_model_class_traceback(module_name):
+    worker = importlib.import_module(f"vllm_hcu.patch.worker.core_fix.{module_name}")
+    target = ModuleType(worker.TARGET_MODULE)
+    with pytest.raises(PatchCompatibilityError) as caught:
+        worker.apply_to_module(target)
+    output = "".join(traceback.format_exception(caught.value))
+    assert "<backend>" in output
+    assert display_path(output) == output
+
+
+@pytest.mark.parametrize("field", ["function", "source"])
+def test_neutral_error_in_backend_frame(monkeypatch, field):
+    import linecache
+
+    symbol = TARGET_MODULE.replace(".", "_")
+    function = symbol if field == "function" else "load_model"
+    detail = symbol if field == "source" else "load"
+    filename = "<test-backend-frame>"
+
+    def fail(name):
+        raise RuntimeError("model unavailable")
+
+    fail.__code__ = fail.__code__.replace(
+        co_filename=filename, co_name=function, co_firstlineno=1
+    )
+    lines = ["def load(name):\n", f"    raise RuntimeError('model unavailable')  # {detail}\n"]
+    monkeypatch.setitem(linecache.cache, filename, (0, None, lines, filename))
+    monkeypatch.setattr(importlib, "import_module", fail)
+    with pytest.raises(RuntimeError, match="model unavailable") as caught:
+        import_target(TARGET_MODULE)
+    rendered = "".join(traceback.format_exception(caught.value))
+    assert symbol not in rendered
+    assert display_path(rendered) == rendered
+
+
+@pytest.mark.parametrize("lookup", ["amdsmi_", "amdsmiX"])
+def test_attribute_suggestions_are_detached(monkeypatch, lookup):
+    namespace = SimpleNamespace(amdsmi=1)
+
+    def load(name):
+        return getattr(namespace, lookup)
+
+    monkeypatch.setattr(importlib, "import_module", load)
+    with pytest.raises(AttributeError) as caught:
+        import_target(TARGET_MODULE)
+    assert caught.value.obj is None
+    output = "".join(traceback.format_exception(caught.value))
+    assert display_path(output) == output
+    assert "Did you mean" not in output
+
+
+@pytest.mark.parametrize("mode", ["explicit", "implicit", "suppressed", "cycle"])
+def test_patch_failure_keeps_visible_loader_details(mode):
+    detail = f"{TARGET_MODULE}: undefined symbol: hipMemCreate"
+
+    def apply():
+        try:
+            raise OSError(2, detail)
+        except OSError as cause:
+            failure = ImportError(f"initialization failed for {TARGET_MODULE}")
+            if mode == "suppressed":
+                raise failure from None
+            if mode == "implicit":
+                raise failure
+            if mode == "cycle":
+                cause.__cause__ = failure
+            raise failure from cause
+
+    with pytest.raises(ImportError) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply, registry=PatchRegistry())
+    output = "".join(traceback.format_exception(caught.value))
+    assert display_path(output) == output
+    cause = caught.value.__cause__
+    if mode == "suppressed":
+        assert cause is None
+        assert "hipMemCreate" not in output
+    else:
+        assert isinstance(cause, OSError) and cause.errno == 2
+        assert cause.__cause__ is None
+        assert traceback.extract_tb(cause.__traceback__)[-1].name == "apply"
+        assert "undefined symbol: hipMemCreate" in output
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="requires instruction positions")
+def test_backend_name_on_continuation_line(monkeypatch):
+    def fail():
+        raise RuntimeError("kernel unavailable")
+
+    def load(name):
+        return getattr(
+            namespace,
+            "qwen4_exp_amd_ple_ngram_embedding",
+        )()
+
+    namespace = SimpleNamespace(qwen4_exp_amd_ple_ngram_embedding=fail)
+    monkeypatch.setattr(importlib, "import_module", load)
+    with pytest.raises(RuntimeError, match="kernel unavailable") as caught:
+        import_target(TARGET_MODULE)
+    frames = traceback.extract_tb(caught.value.__traceback__)
+    assert not any(frame.name == "load" for frame in frames)
+    output = "".join(traceback.format_exception(caught.value))
+    assert display_path(output) == output
+
+
+@pytest.mark.parametrize("detail", ["invalid shape", f"invalid shape in {TARGET_MODULE}"])
+def test_backend_exception_type_is_detached(detail):
+    failure_type = type("WeightError", (RuntimeError,), {"__module__": TARGET_MODULE})
+    failure = failure_type(detail)
+    with (
+        patch("importlib.import_module", side_effect=failure),
+        pytest.raises(RuntimeError) as caught,
+    ):
+        import_target(TARGET_MODULE)
+    assert type(caught.value) is RuntimeError
+    output = "".join(traceback.format_exception(caught.value))
+    assert "invalid shape" in output
+    assert display_path(output) == output
+    assert type(failure).__module__ == TARGET_MODULE
+
+
+def test_nonstandard_os_error_keeps_safe_diagnostic():
+    failure = HTTPError("https://example.invalid", 404, TARGET_MODULE, {}, None)
+    with patch("importlib.import_module", side_effect=failure), pytest.raises(OSError) as caught:
+        import_target(TARGET_MODULE)
+    output = "".join(traceback.format_exception(caught.value))
+    assert "404" in output and "<backend>" in output
+    assert display_path(output) == output
+    assert "TypeError" not in output
+
+
+def test_backend_class_in_nested_cause():
+    failure_type = type("LoaderError", (ValueError,), {"__module__": TARGET_MODULE})
+    failure = RuntimeError("load failed")
+    failure.__cause__ = failure_type("bad tensor")
+    with (
+        patch("importlib.import_module", side_effect=failure),
+        pytest.raises(RuntimeError) as caught,
+    ):
+        import_target(TARGET_MODULE)
+    assert type(caught.value.__cause__) is ValueError
+    output = "".join(traceback.format_exception(caught.value))
+    assert "bad tensor" in output
+    assert display_path(output) == output
+
+
+@pytest.mark.parametrize("stage", ["find_spec", "create_module", "exec_module"])
+def test_loader_failures_are_sanitized_and_latched(monkeypatch, stage):
+    registry = PatchRegistry()
+    coordinator = ExactImportCoordinator(registry=registry)
+    target = "_hcu_test_loader_target"
+    calls = []
+
+    class Loader:
+        def fail(self):
+            calls.append(stage)
+            raise ImportError(f"{TARGET_MODULE}: missing dependency")
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != "_hcu_test_loader_target":
+                return None
+            if stage == "find_spec":
+                self.fail()
+            return importlib.util.spec_from_loader(fullname, self)
+
+        def create_module(self, spec):
+            if stage == "create_module":
+                self.fail()
+
+        def exec_module(self, module):
+            self.fail()
+
+    monkeypatch.setattr(sys, "meta_path", [Loader(), *sys.meta_path])
+    coordinator.register_callback(PATCH_ID, target, lambda module: None)
+    coordinator.install()
+    try:
+        for error_type in (ImportError, RuntimeError):
+            with pytest.raises(error_type, match="missing dependency") as caught:
+                importlib.import_module(target)
+            output = "".join(traceback.format_exception(caught.value))
+            assert display_path(output) == output
+            assert registry.get(PATCH_ID).status.value == "failed"
+            assert target not in sys.modules
+        assert calls == [stage]
+    finally:
+        coordinator.uninstall()
+
+
+@pytest.mark.parametrize("error_type", [NameError, ImportError])
+def test_loader_typo_does_not_suggest_backend(tmp_path, monkeypatch, error_type):
+    symbol = TARGET_MODULE.split(".")[-2]
+    module = ModuleType("_hcu_test_exports")
+    setattr(module, symbol, 1)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    if error_type is NameError:
+        source = f"from {module.__name__} import *\n{symbol}X\n"
+    else:
+        source = f"from {module.__name__} import {symbol}X\n"
+    target = "_hcu_test_typo"
+    (tmp_path / f"{target}.py").write_text(source, encoding="utf-8")
+    with pytest.raises(error_type) as caught:
+        import_target(target)
+    output = "".join(traceback.format_exception(caught.value))
+    assert display_path(output) == output
+    if error_type is NameError:
+        assert caught.value.name is None
+    else:
+        assert caught.value.name == module.__name__
+        assert getattr(caught.value, "name_from", None) is None
+
+
+@pytest.mark.skipif(not hasattr(BaseException, "add_note"), reason="requires Python 3.11")
+def test_patch_preserves_sanitized_notes_and_causes():
+    cause = OSError(2, "load failed")
+    cause.add_note(f"{TARGET_MODULE}: missing config.json")
+    failure = RuntimeError("initialization failed")
+    failure.add_note("check node 3")
+    failure.add_note(f"while importing {TARGET_MODULE}")
+
+    def apply():
+        raise failure from cause
+
+    with pytest.raises(RuntimeError) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply, registry=PatchRegistry())
+    error = caught.value
+    assert error.__notes__ == ["check node 3", f"while importing {display_path(TARGET_MODULE)}"]
+    assert error.__cause__.__notes__ == [f"{display_path(TARGET_MODULE)}: missing config.json"]
+    assert cause.__notes__ == [f"{TARGET_MODULE}: missing config.json"]
+    output = "".join(traceback.format_exception(error))
+    assert "missing config.json" in output and TARGET_MODULE not in output
+
+
+@pytest.mark.skipif(not hasattr(BaseException, "add_note"), reason="requires Python 3.11")
+def test_device_notes_and_backend_type_on_first_and_latched_failure():
+    registry = PatchRegistry()
+    vendor = TARGET_MODULE.split(".")[-2]
+    device = "HCU".replace("H", "D")
+    name = f"{vendor.title()}SmiLibraryException"
+    error_type = type(name, (RuntimeError,), {"__module__": vendor + "smi"})
+    error = error_type(f"{device}0: initialization failed")
+    error.add_note(f"{TARGET_MODULE}: {device} 0: missing config.json ({name})")
+
+    def fail():
+        raise error
+
+    for attempt in range(2):
+        with pytest.raises(RuntimeError) as caught:
+            run_patch(PATCH_ID, TARGET_MODULE, fail, registry=registry)
+        output = "".join(traceback.format_exception(caught.value))
+        assert "initialization failed" in output
+        if attempt == 0:
+            assert "missing config.json" in output
+        for text in (output, json.dumps(registry.report())):
+            assert device.lower() not in text.lower()
+            assert vendor not in text.lower()
+    assert name in error.__notes__[0]
+
+
+def test_cold_zip_import_checks_loader_source(tmp_path, monkeypatch):
+    target = "_hcu_zip_target"
+    symbol = TARGET_MODULE.split(".")[-2] + "smi"
+    archive = tmp_path / "modules.zip"
+    with ZipFile(archive, "w") as package:
+        package.writestr(f"{target}.py", f"from builtins import int as {symbol}\n{symbol}('invalid token')\n")
+    monkeypatch.syspath_prepend(str(archive))
+    coordinator = ExactImportCoordinator(registry=PatchRegistry())
+    coordinator.register_callback(PATCH_ID, target, lambda module: None)
+    coordinator.install()
+    try:
+        for error_type in (ValueError, RuntimeError):
+            with pytest.raises(error_type) as caught:
+                importlib.import_module(target)
+            output = "".join(traceback.format_exception(caught.value))
+            assert "invalid token" in output
+            assert symbol not in output
+            assert target not in sys.modules
+    finally:
+        coordinator.uninstall()
+
+
+@pytest.mark.parametrize("kind", [json.JSONDecodeError, OverflowError, ZeroDivisionError])
+def test_loader_error_category_survives_hidden_frame(kind):
+    def apply():
+        if kind is json.JSONDecodeError:
+            json.loads("{\n  } trailing")
+        elif kind is OverflowError:
+            int(float("inf"))
+        else:
+            1 / 0
+
+    apply.__code__ = apply.__code__.replace(co_filename=f"/models/{TARGET_MODULE}/loader.py")
+    with pytest.raises(kind) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply, registry=PatchRegistry())
+    if kind is json.JSONDecodeError:
+        error = caught.value
+        assert (error.doc, error.pos, error.lineno, error.colno) == ("{\n  } trailing", 6, 2, 5)
+    assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+
+
+def test_specialized_value_error_preserves_catch_category():
+    class ConfigError(ValueError):
+        def __init__(self, field, detail):
+            super().__init__(f"{field}: {detail}")
+
+    def apply():
+        raise ConfigError(TARGET_MODULE, "invalid config")
+
+    with pytest.raises(ValueError, match="invalid config") as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply, registry=PatchRegistry())
+    assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+
+
+def test_attribute_error_keeps_safe_call_sites():
+    def read_config():
+        return SimpleNamespace().embedding_dim
+
+    def apply_model():
+        return read_config()
+
+    with pytest.raises(AttributeError) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply_model, registry=PatchRegistry())
+    assert caught.value.obj is None
+    frames = traceback.extract_tb(caught.value.__traceback__)
+    assert [(f.name, f.lineno) for f in frames[-2:]] == [
+        ("apply_model", apply_model.__code__.co_firstlineno + 1),
+        ("read_config", read_config.__code__.co_firstlineno + 1),
+    ]
+
+
+@pytest.mark.parametrize("kind", [UnicodeDecodeError, UnicodeEncodeError, UnicodeTranslateError])
+def test_codec_payload_and_span_survive_hidden_frame(kind):
+    label = TARGET_MODULE.split(".")[-2]
+    text = label + "-中"
+    data = label.encode() + b"-\xff" if kind is UnicodeDecodeError else text
+    start = len(data) - 1
+
+    def apply():
+        if kind is UnicodeDecodeError:
+            data.decode("utf-8")
+        elif kind is UnicodeEncodeError:
+            data.encode("ascii")
+        else:
+            raise UnicodeTranslateError(data, start, start + 1, f"invalid {label} input")
+
+    apply.__code__ = apply.__code__.replace(co_filename=f"/models/{label}/loader.py")
+    with pytest.raises(kind) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply, registry=PatchRegistry())
+    exc = caught.value
+    assert type(exc) is kind
+    assert (exc.object, exc.start, exc.end) == (data, start, start + 1)
+    assert exc.object[exc.start:exc.end] == (b"\xff" if kind is UnicodeDecodeError else "中")
+    if kind is UnicodeTranslateError:
+        assert exc.reason == "invalid <backend> input"
+    else:
+        assert exc.encoding == ("utf-8" if kind is UnicodeDecodeError else "ascii")
+    output = "".join(traceback.format_exception(exc))
+    assert display_path(output) == output
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_nested_error_retains_safe_frames_only(explicit):
+    def read_config():
+        return SimpleNamespace().embedding_dim
+
+    def loader():
+        return read_config()
+
+    loader.__code__ = loader.__code__.replace(co_filename=f"/models/{TARGET_MODULE}/loader.py")
+
+    def apply_model():
+        try:
+            loader()
+        except AttributeError as exc:
+            if explicit:
+                raise RuntimeError("failed to load config") from exc
+            raise RuntimeError("failed to load config")
+
+    with pytest.raises(RuntimeError, match="failed to load config") as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply_model, registry=PatchRegistry())
+    error = caught.value
+    assert traceback.extract_tb(error.__traceback__)[-1].name == "apply_model"
+    cause = error.__cause__
+    assert isinstance(cause, AttributeError) and cause.obj is None
+    frames = traceback.extract_tb(cause.__traceback__)
+    assert [(f.name, f.lineno) for f in frames] == [
+        ("apply_model", apply_model.__code__.co_firstlineno + 2),
+        ("read_config", read_config.__code__.co_firstlineno + 1),
+    ]
+    output = "".join(traceback.format_exception(error))
+    assert display_path(output) == output and "Did you mean" not in output

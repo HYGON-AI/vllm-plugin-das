@@ -13,7 +13,7 @@ import torch
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_hcu.platforms.envs import custom_ops_enabled
 
-from ..._diagnostics import import_target
+from ..._diagnostics import check_failure, import_target
 from ._common import PatchCompatibilityError, require_class
 
 TARGET_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
@@ -23,6 +23,7 @@ _MARKER = "_vllm_hcu_qwen4_exp_ple_conv_applied"
 _WRAPPER = "_vllm_hcu_qwen4_exp_ple_fallback_wrapper"
 _NGRAM_WRAPPER = "_vllm_hcu_qwen4_exp_ple_ngram_wrapper"
 _NGRAM_OP_REGISTERED = False
+_NGRAM_OP = "qwen4_exp_amd_ple_ngram_embedding"
 
 
 def _single_int(value) -> int | None:
@@ -114,11 +115,11 @@ def _run_ngram_embedding(
     output: torch.Tensor,
     layer_name: str,
 ) -> None:
-    torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding(
-        ngram_ids,
-        output,
-        layer_name,
-    )
+    try:
+        getattr(torch.ops.vllm, _NGRAM_OP)(ngram_ids, output, layer_name)
+    except Exception as exc:
+        check_failure(exc)
+        raise
 
 
 def _run_fused_ngram_forward(
