@@ -494,6 +494,11 @@ def test_loader_typo_does_not_suggest_backend(tmp_path, monkeypatch, error_type)
     [
         ("libnuma.so.1: cannot open shared object file: No such file or directory", "libnuma.so.1"),
         ("undefined symbol: hipMemAddressReserve", "hipMemAddressReserve"),
+        ("libhsakmt.so.1: No such file or directory", "libhsakmt.so.1"),
+        ("undefined symbol: hsa_init", "hsa_init"),
+        ("symbol not found: new_api_v2", "new_api_v2"),
+        ("/private/libnew-api.so.2.4: file too short", "libnew-api.so.2.4"),
+        ("version 'NEW_ABI_2.1' not found", "NEW_ABI_2.1"),
         ("libstdc++.so.6: version 'GLIBCXX_3.4.32' not found", "GLIBCXX_3.4.32"),
     ],
 )
@@ -503,7 +508,8 @@ def test_hip_loader_diagnostic_keeps_public_detail(monkeypatch, detail, expected
     root = Path(__file__).resolve().parents[2]
     host = runpy.run_path(str(root / "adapter_extension/src/hcu_vllm_das/engram_host.py"))
     monkeypatch.setattr(ctypes.util, "find_library", lambda name: None)
-    failure = OSError(22, f"/private/{TARGET_MODULE}: {detail}")
+    backend = TARGET_MODULE.split(".")[-2].upper()
+    failure = OSError(22, f"/private/lib{backend}runtime.so.1: {detail}")
     with patch("ctypes.CDLL", side_effect=failure), pytest.raises(OSError) as caught:
         host["_HipRuntime"]()
     assert caught.value.errno == 22
@@ -511,3 +517,4 @@ def test_hip_loader_diagnostic_keeps_public_detail(monkeypatch, detail, expected
     output = "".join(traceback.format_exception(caught.value))
     assert "/private/" not in output
     assert display_path(output) == output
+    assert backend not in output
