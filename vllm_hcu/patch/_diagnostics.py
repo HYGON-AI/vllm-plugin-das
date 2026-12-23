@@ -35,15 +35,19 @@ def _unsafe_type(exc: BaseException) -> bool:
 
 
 def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
-    """Rebuild a detached exception without the original traceback or notes."""
+    """Rebuild without the original traceback and retain sanitized diagnostic notes."""
     try:
         error = _rebuild_error(exc, ancestors)
-        if not _unsafe_type(error) and not _BACKEND.search(str(error)):
-            return error
+        if _unsafe_type(error) or _BACKEND.search(str(error)):
+            error = RuntimeError(display_path(exc))
     except Exception:
         # Third-party constructors need not accept the original exception args.
-        pass
-    return RuntimeError(display_path(exc))
+        error = RuntimeError(display_path(exc))
+    if hasattr(BaseException, "add_note"):
+        for note in getattr(exc, "__notes__", ()):
+            if isinstance(note, str):
+                BaseException.add_note(error, display_path(note))
+    return error
 
 
 def _rebuild_error(exc: Exception, ancestors: set[int]) -> Exception:

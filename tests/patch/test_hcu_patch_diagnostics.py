@@ -495,6 +495,8 @@ def test_loader_typo_does_not_suggest_backend(tmp_path, monkeypatch, error_type)
         ("libnuma.so.1: cannot open shared object file: No such file or directory", "libnuma.so.1"),
         ("undefined symbol: hipMemAddressReserve", "hipMemAddressReserve"),
         ("libhsakmt.so.1: No such file or directory", "libhsakmt.so.1"),
+        ("/private/project CUSTOMER_2026 build/libelf.so.1: not found", "libelf.so.1"),
+        ("undefined symbol: hsa_init, version HSA_1.0", "HSA_1.0"),
         ("undefined symbol: hsa_init", "hsa_init"),
         ("symbol not found: new_api_v2", "new_api_v2"),
         ("/private/libnew-api.so.2.4: file too short", "libnew-api.so.2.4"),
@@ -516,5 +518,41 @@ def test_hip_loader_diagnostic_keeps_public_detail(monkeypatch, detail, expected
     assert expected in str(caught.value)
     output = "".join(traceback.format_exception(caught.value))
     assert "/private/" not in output
+    assert "CUSTOMER_2026" not in output
     assert display_path(output) == output
     assert backend not in output
+
+
+@pytest.mark.parametrize("code", [None, 2, 13])
+def test_hip_library_search_failure_is_sanitized(code):
+    root = Path(__file__).resolve().parents[2]
+    host = runpy.run_path(str(root / "adapter_extension/src/hcu_vllm_das/engram_host.py"))
+    failure = OSError(code, f"/private/{TARGET_MODULE}/tmp")
+    with patch("ctypes.util.find_library", side_effect=failure), pytest.raises(OSError) as caught:
+        host["_HipRuntime"]()
+    assert caught.value.errno == code
+    output = "".join(traceback.format_exception(caught.value))
+    assert "library search failed" in output
+    assert "/private/" not in output
+    assert TARGET_MODULE.split(".")[-2].lower() not in output.lower()
+
+
+@pytest.mark.skipif(not hasattr(BaseException, "add_note"), reason="requires Python 3.11")
+def test_patch_preserves_sanitized_notes_and_causes():
+    cause = OSError(2, "load failed")
+    cause.add_note(f"{TARGET_MODULE}: missing config.json")
+    failure = RuntimeError("initialization failed")
+    failure.add_note("check node 3")
+    failure.add_note(f"while importing {TARGET_MODULE}")
+
+    def apply():
+        raise failure from cause
+
+    with pytest.raises(RuntimeError) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply, registry=PatchRegistry())
+    error = caught.value
+    assert error.__notes__ == ["check node 3", f"while importing {display_path(TARGET_MODULE)}"]
+    assert error.__cause__.__notes__ == [f"{display_path(TARGET_MODULE)}: missing config.json"]
+    assert cause.__notes__ == [f"{TARGET_MODULE}: missing config.json"]
+    output = "".join(traceback.format_exception(error))
+    assert "missing config.json" in output and TARGET_MODULE not in output
