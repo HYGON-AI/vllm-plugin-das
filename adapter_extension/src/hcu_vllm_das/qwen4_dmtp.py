@@ -1245,6 +1245,14 @@ def _patch_dflash2_model_and_speculator() -> None:
                 target_attn_groups,
             )
 
+            from .qwen4_boundary import Boundary, producer
+
+            self._boundary = (
+                Boundary(kv_cache_config, self.mtp_helper)
+                if producer(self.vllm_config)
+                else None
+            )
+
         def init_cudagraph_manager(self, cudagraph_mode) -> None:
             if self._all_self_managed_kv:
                 from vllm.config.compilation import CUDAGraphMode
@@ -1380,6 +1388,8 @@ def _patch_dflash2_model_and_speculator() -> None:
                 and getattr(self._target_inner, "_mtp_hidden_buffer", None) is not None
                 else last_hidden_states
             )
+            if not dummy_run and not is_profile and self._boundary is not None:
+                self._boundary.step(input_batch, attn_metadata, mtp_target_hidden)
             mtp_draft = self.mtp_helper.propose(
                 input_batch,
                 attn_metadata,
@@ -1732,6 +1742,10 @@ def install_qwen4_dmtp() -> None:
     if os.environ.get("VLLM_HCU_QWEN4_DMTP", "1") == "0":
         return
     _patch_dmtp_prefix_dependency()
+    if os.getenv("DAS_DMTP_BOUNDARY") == "1":
+        from . import qwen4_boundary
+
+        qwen4_boundary.install()
     from . import qwen4_aux
 
     qwen4_aux.install()
