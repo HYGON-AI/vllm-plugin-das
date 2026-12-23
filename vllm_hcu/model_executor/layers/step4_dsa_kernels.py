@@ -63,7 +63,7 @@ def _shared_memory_limit() -> int:
     The sparse attention kernels stage a whole region-block of keys *and* values in
     shared memory, so their tile size is bounded by the device rather than by the
     geometry.  Hopper allows 227 KiB per block and the ``block_regions=16`` default is
-    sized for it; a 64 KiB device (CDNA/DCU) cannot launch that tile at all and Triton
+    sized for it; a 64 KiB device (CDNA/HCU) cannot launch that tile at all and Triton
     reports OutOfResources at first launch rather than at import.  Ask the driver
     instead of hardcoding either number.
     """
@@ -1491,7 +1491,7 @@ def region_topk_ids(
         logits.stride(0),
         out.stride(0),
         topk=int(topk),
-        # HCU: BLOCK_R must stay >= 2. The DCU Triton backend fails to lower a
+        # HCU: BLOCK_R must stay >= 2. The HCU Triton backend fails to lower a
         # 1-wide region tile (the scalar/vector compare at the packing site comes
         # out with a mismatched register class and clang rejects the module), and
         # next_power_of_2(1) == 1 does occur in practice: seq_regions is 1 for any
@@ -1598,7 +1598,7 @@ def region_topk_pack(
         region_size=int(region_size),
         regions_per_page=int(regions_per_page),
         WRITE_LOGICAL_IDS=_logical_out is not None,
-        # HCU: see region_topk_ids -- a 1-wide region tile does not compile on DCU.
+        # HCU: see region_topk_ids -- a 1-wide region tile does not compile on HCU.
         BLOCK_R=max(2, min(block_r, triton.next_power_of_2(seq_regions))),
         BLOCK_TOPK=triton.next_power_of_2(int(topk)),
     )
@@ -5286,7 +5286,7 @@ except ImportError:  # pragma: no cover - covered by the CPU import contract.
 
 
 # CUDA exposes the explicitly rounded scalar intrinsics (``add_rn``, ``mul_rn``,
-# ...); the HIP/DCU backend exposes no ``_rn``-suffixed symbol at all.  On HIP
+# ...); the HIP/HCU backend exposes no ``_rn``-suffixed symbol at all.  On HIP
 # the plain fp32 operators are already round-to-nearest-even and bit-identical
 # to the CUDA ``*_rn`` results, so the intrinsics' only remaining job is to stop
 # the compiler contracting a separate multiply and add into one FMA.  That is

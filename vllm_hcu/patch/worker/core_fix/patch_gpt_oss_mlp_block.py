@@ -68,7 +68,7 @@ def apply_to_module(module: ModuleType) -> bool:
     def hcu_rocm_unquantized_gemm(layer, x, weight, bias=None):
         if _use_nn_layout():
             transpose = getattr(weight, "t", None)
-            if not callable(transpose):
+            if not gpt_oss.torch.compiler.is_compiling() and not callable(transpose):
                 raise PatchCompatibilityError(
                     f"{TARGET_SYMBOL} received an NN-layout weight without t()"
                 )

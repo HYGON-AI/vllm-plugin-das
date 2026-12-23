@@ -206,22 +206,27 @@ def _require_hy4_pcp8_contract(vllm_config: object) -> None:
     )
     if bool(getattr(parallel_config, "enable_eplb", False)):
         raise ValueError("HY V4 PCP8 does not support EPLB.")
-    if (
+    expert_backend = (
         _require_hcu_pcp_attribute(
             parallel_config, "all2all_backend", "ParallelConfig"
-        )
-        != "deepep_high_throughput"
-        or _require_hcu_pcp_attribute(
+        ),
+        _require_hcu_pcp_attribute(
             kernel_config, "moe_backend", "KernelConfig"
-        )
-        != "deep_gemm"
+        ),
+    )
+    if (
+        expert_backend not in {
+            ("deepep_high_throughput", "deep_gemm"),
+            ("allgather_reducescatter", "aiter"),
+        }
         or _require_hcu_pcp_attribute(
             cache_config, "cache_dtype", "CacheConfig"
         )
         not in ("fp8_e4m3", "fp8_ds_mla")
     ):
         raise ValueError(
-            "HY V4 PCP8 requires DeepEP HT, DeepGEMM and FP8 E4M3 KV."
+            "HY V4 PCP8 requires DeepEP HT with DeepGEMM or "
+            "allgather_reducescatter with AITER, and FP8 E4M3 KV."
         )
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -481,8 +486,21 @@ def _require_mrv2_pcp_contract(vllm_config: object) -> None:
     if kv_transfer_config is not None and (
         is_hy4 or is_dsa_mla or kv_connector is not None
     ):
+        replicated_glm53 = is_glm53 or is_glm53_mtp
+        if replicated_glm53:
+            from vllm_hcu.v1.glm53_kda_cp_config import (
+                glm53_kda_cp_head_shard_enabled,
+            )
+
+            # Mooncake's PCP rank-0 sender needs a complete recurrent page.
+            # CP-head shards cannot be copied into the decoder's TP layout.
+            if glm53_kda_cp_head_shard_enabled(vllm_config):
+                raise ValueError(
+                    "GLM-5.3 PCP P/D requires replicated KDA state; set "
+                    "VLLM_HCU_GLM53_KDA_CP_HEAD_SHARD=0 on the producer."
+                )
         if not (
-            is_dsa_mla
+            (is_dsa_mla or replicated_glm53)
             and kv_connector == "MooncakeConnector"
             and getattr(kv_transfer_config, "kv_role", None) == "kv_producer"
             and getattr(kv_transfer_config, "kv_connector_module_path", None)
@@ -490,6 +508,7 @@ def _require_mrv2_pcp_contract(vllm_config: object) -> None:
         ):
             raise ValueError(
                 "HCU PCP P/D disaggregation requires a supported DSA MLA "
+                "or replicated-state GLM-5.3 "
                 "producer with the registered MooncakeConnector, "
                 "kv_role='kv_producer', and no custom connector module."
             )

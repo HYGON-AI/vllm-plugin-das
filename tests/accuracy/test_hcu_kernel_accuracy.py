@@ -81,6 +81,7 @@ def _hcu_device() -> torch.device:
     return torch.device("cuda", 0)
 
 
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
 @pytest.mark.parametrize(
     ("query_len", "causal"),
     [(8, True), (7, False)],
@@ -89,13 +90,13 @@ def _hcu_device() -> torch.device:
 def test_hcu_qwen3_dspark_vendor_kernel_replays_in_cuda_graph(
     query_len: int,
     causal: bool,
+    layout: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep the Qwen3 DSpark vendor paged-KV kernel graph-safe."""
-    from flash_attn import flash_attn_varlen_func as vendor_varlen
+    """Check DSpark's causal/noncausal semantics independently of vendor PA."""
     from vllm_hcu.v1.attention.backends import fa_utils
 
-    monkeypatch.setattr(fa_utils, "get_kv_cache_layout", lambda: "NHD")
+    monkeypatch.setattr(fa_utils, "get_kv_cache_layout", lambda: layout)
     hcu_varlen = fa_utils.flash_attn_varlen_func
 
     device = _hcu_device()
@@ -106,12 +107,10 @@ def test_hcu_qwen3_dspark_vendor_kernel_replays_in_cuda_graph(
         device=device,
         dtype=torch.bfloat16,
     )
-    kv = torch.randn(
-        (4, 2, 64, kv_heads, head_dim),
-        device=device,
-        dtype=torch.bfloat16,
-    )
-    k, v = kv.unbind(1)
+    shape = (64, kv_heads, head_dim) if layout == "NHD" else (kv_heads, 64, head_dim)
+    kv = torch.randn((4, 2, *shape), device=device, dtype=torch.bfloat16)
+    logical = kv if layout == "NHD" else kv.transpose(2, 3)
+    k, v = logical.unbind(1)
     cu_seqlens_q = torch.arange(
         0,
         (batch_size + 1) * query_len,
@@ -119,19 +118,13 @@ def test_hcu_qwen3_dspark_vendor_kernel_replays_in_cuda_graph(
         device=device,
         dtype=torch.int32,
     )
-    seqused_k = torch.tensor(
-        [query_len, 128], device=device, dtype=torch.int32
-    )
-    block_table = torch.tensor(
-        [[0, 1], [2, 3]], device=device, dtype=torch.int32
-    )
+    seqused_k = torch.tensor([query_len, 128], device=device, dtype=torch.int32)
+    block_table = torch.tensor([[0, 1], [2, 3]], device=device, dtype=torch.int32)
     scalar_descales = tuple(
         torch.tensor(1.0, device=device, dtype=torch.float32)
         for _ in range(3)
     )
-    descales = tuple(
-        scale.expand(batch_size, kv_heads) for scale in scalar_descales
-    )
+    descales = tuple(scale.expand(batch_size, kv_heads) for scale in scalar_descales)
     common = {
         "q": q,
         "k": k,
@@ -148,42 +141,115 @@ def test_hcu_qwen3_dspark_vendor_kernel_replays_in_cuda_graph(
         "k_descale": descales[1],
         "v_descale": descales[2],
     }
-    # The native paged ABI requires scalar FP32 scales. Keep expanded views
-    # on the HCU path to exercise its broadcast-to-scalar adapter, including
-    # graph capture and replay, against the same backing values.
-    reference_kwargs = {
-        **common,
-        "q_descale": scalar_descales[0],
-        "k_descale": scalar_descales[1],
-        "v_descale": scalar_descales[2],
-    }
-    reference_out = torch.empty_like(q)
-    actual_out = torch.empty_like(q)
 
-    reference = vendor_varlen(
-        out=reference_out, layout="bshd", **reference_kwargs
-    ).clone()
-    actual = hcu_varlen(out=actual_out, **common).clone()
-    torch.cuda.synchronize(device)
-    torch.testing.assert_close(actual, reference, rtol=1e-2, atol=1e-2)
+    def reference() -> torch.Tensor:
+        # Native direct PA on this runtime ignores causal=False. Comparing
+        # against it would reject the correct noncausal strided-prefix path.
+        # Gather logical pages and apply GQA/masking explicitly in FP32.
+        outputs = []
+        for batch in range(batch_size):
+            length = int(seqused_k[batch])
+            pages = block_table[batch, : (length + 63) // 64].long()
+            key = k.index_select(0, pages).flatten(0, 1)[:length].float()
+            value = v.index_select(0, pages).flatten(0, 1)[:length].float()
+            key = key.repeat_interleave(q_heads // kv_heads, dim=1)
+            value = value.repeat_interleave(q_heads // kv_heads, dim=1)
+            query = q[batch * query_len : (batch + 1) * query_len].float()
+            scores = torch.einsum("qhd,khd->hqk", query, key) * head_dim**-0.5
+            if causal:
+                positions = torch.arange(length, device=device)[None, :]
+                end = length - query_len + torch.arange(query_len, device=device)[:, None]
+                scores.masked_fill_((positions > end)[None], float("-inf"))
+            outputs.append(torch.einsum("hqk,khd->qhd", scores.softmax(-1), value))
+        return torch.cat(outputs)
 
-    hcu_varlen(out=actual_out, **common)
+    backing = torch.full((*q.shape[:-1], head_dim * 2), -7, device=device, dtype=q.dtype)
+    actual_out = backing[..., ::2]
+    assert hcu_varlen(out=actual_out, **common) is actual_out
+    torch.testing.assert_close(actual_out.float(), reference(), rtol=1e-2, atol=1e-2)
+    for _ in range(3):
+        hcu_varlen(out=actual_out, **common)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         hcu_varlen(out=actual_out, **common)
 
     q.neg_()
+    v.add_(0.125)
+    block_table.copy_(block_table.flip(1))
+    seqused_k[0] = query_len + 3
     actual_out.fill_(float("nan"))
     graph.replay()
-    replay_reference = vendor_varlen(
-        out=reference_out, layout="bshd", **reference_kwargs
-    ).clone()
     torch.cuda.synchronize(device)
-
     assert not torch.isnan(actual_out).any().item()
-    torch.testing.assert_close(
-        actual_out, replay_reference, rtol=1e-2, atol=1e-2
+    torch.testing.assert_close(actual_out.float(), reference(), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(backing[..., 1::2], torch.full_like(actual_out, -7))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+@pytest.mark.parametrize("query_len", [1, 3])
+@pytest.mark.parametrize("softcap", [0.0, 2.0])
+def test_hcu_d256_strided_decode_matches_reference_and_graph(
+    monkeypatch, dtype, layout, query_len, softcap,
+):
+    from vllm_hcu.v1.attention.backends import fa_utils
+
+    device = _hcu_device()
+    monkeypatch.setattr(fa_utils, "get_kv_cache_layout", lambda: layout)
+    torch.manual_seed(543)
+    physical = torch.randn(
+        (4, 2, 64, 2, 256) if layout == "NHD" else (4, 2, 2, 64, 256),
+        device=device, dtype=dtype,
     )
+    key, value = (physical if layout == "NHD" else physical.transpose(2, 3)).unbind(1)
+    query = torch.randn(2 * query_len, 4, 512, device=device, dtype=dtype)[..., ::2]
+    backing = torch.full_like(query, -7).repeat_interleave(2, dim=-1)
+    output = backing[..., ::2]
+    cu = torch.tensor([0, query_len, 2 * query_len], device=device, dtype=torch.int32)
+    seq = torch.tensor([65, 81], device=device, dtype=torch.int32)
+    table = torch.tensor([[0, 1], [2, 3]], device=device, dtype=torch.int32)
+    window = (7, 0) if softcap else (-1, -1)
+
+    def reference():
+        results = []
+        for batch, length in enumerate((65, 81)):
+            k = key[2 * batch:2 * batch + 2].reshape(128, 2, 256)[:length]
+            v = value[2 * batch:2 * batch + 2].reshape(128, 2, 256)[:length]
+            k = k.repeat_interleave(2, dim=1).float()
+            v = v.repeat_interleave(2, dim=1).float()
+            q = query[batch * query_len:(batch + 1) * query_len].float()
+            scores = torch.einsum("thd,shd->hts", q, k) / 16
+            if softcap:
+                scores = softcap * torch.tanh(scores / softcap)
+            positions = torch.arange(length, device=device)[None, :]
+            end = length - query_len + torch.arange(query_len, device=device)[:, None]
+            mask = positions <= end
+            if window[0] >= 0:
+                mask &= positions >= end - window[0]
+            scores.masked_fill_(~mask[None], float("-inf"))
+            results.append(torch.einsum("hts,shd->thd", scores.softmax(-1), v))
+        return torch.cat(results)
+
+    def run():
+        return fa_utils.varlen_fwd_unified(
+            q=query, k=key, v=value, out=output, cu_seqlens_q=cu,
+            seqused_k=seq, block_table=table, max_seqlen_q=query_len,
+            max_seqlen_k=81, causal=True, window_size=window, softcap=softcap,
+        )
+
+    assert run() is output
+    torch.testing.assert_close(output.float(), reference(), atol=0.015, rtol=0.03)
+    for _ in range(3):
+        run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    query.mul_(0.5)
+    value.add_(0.25)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(output.float(), reference(), atol=0.015, rtol=0.03)
+    torch.testing.assert_close(backing[..., 1::2], torch.full_like(output, -7))
 
 
 def test_concat_and_cache_mla_e5m2_matches_reference_and_graph() -> None:
@@ -971,3 +1037,207 @@ def test_lightop_deepseek_v4_fused_insert_updates_q_and_cache() -> None:
         token_scales = raw_cache[scale_start : scale_start + 8]
         assert torch.all(token_data == sentinel)
         assert torch.all(token_scales == sentinel)
+
+
+@pytest.mark.parametrize("next_n", [1, 8])
+def test_bf16_indexer_decode_ignores_interleaved_pages(next_n: int) -> None:
+    from vllm_hcu.v1.attention.ops.rocm_aiter_mla_sparse import (
+        _restore_collapsed_bf16_page,
+        rocm_fp8_paged_mqa_logits,
+    )
+
+    device = _hcu_device()
+    if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx936":
+        pytest.skip("requires the gfx936 BF16 indexer")
+    pages, page_size, heads, dim = 4, 64, 64, 128
+    stride = 585792  # Observed BLHNC page stride, in BF16 elements.
+    generator = torch.Generator().manual_seed(1126)
+    keys = torch.randn(pages, page_size, dim, generator=generator, dtype=torch.bfloat16)
+    q = torch.randn(2, next_n, heads, dim, generator=generator, dtype=torch.bfloat16)
+    weights = torch.rand(2 * next_n, heads, generator=generator)
+    table = torch.tensor([[3, 0, 2], [1, 2, 0]], dtype=torch.int32)
+    ends = torch.tensor([[128], [65]], dtype=torch.int32) + torch.arange(
+        next_n, dtype=torch.int32
+    )
+    expected = torch.full((2, next_n, 192), -torch.inf)
+    for batch, ids in enumerate(table):
+        logical_keys = keys[ids.long()].reshape(-1, dim).float()
+        for j, length in enumerate(ends[batch].tolist()):
+            dots = (q[batch, j].float() @ logical_keys[:length].T).relu()
+            expected[batch, j, :length] = (dots * weights[batch * next_n + j, :, None]).sum(0)
+
+    backing = torch.empty(pages * stride, dtype=torch.bfloat16, device=device)
+    cache = backing.as_strided((pages, page_size, 1, dim), (stride, dim, dim, 1))
+    # NaN sentinels make reads from another layer visible in every valid row.
+    backing.fill_(float("nan"))
+    cache[:, :, 0].copy_(keys)
+    lengths = ends[:, 0] if next_n == 1 else ends
+    actual = rocm_fp8_paged_mqa_logits(
+        q.to(device), cache, weights.to(device), lengths.to(device), table.to(device),
+        None, expected.shape[-1],
+    )
+    torch.testing.assert_close(
+        actual.cpu().reshape_as(expected), expected, atol=2e-4, rtol=1e-5
+    )
+    collapsed = cache[:, :1, 0]
+    restored = _restore_collapsed_bf16_page(collapsed, page_size, dim)
+    restored_logits = rocm_fp8_paged_mqa_logits(
+        q.to(device), restored.unsqueeze(-2), weights.to(device),
+        lengths.to(device), table.to(device), None, expected.shape[-1],
+    )
+    torch.testing.assert_close(restored_logits, actual, atol=0, rtol=0)
+
+    # Reuse pages to cross the capped launch grid with a small physical cache.
+    repeats = 45
+    long_table = table.repeat(1, repeats)
+    long_ends = ends + (repeats - 1) * expected.shape[-1]
+    long_logits = rocm_fp8_paged_mqa_logits(
+        q.to(device), cache, weights.to(device), long_ends.to(device),
+        long_table.to(device), None, long_table.shape[1] * page_size,
+        clean_logits=False,
+    ).cpu().reshape(2, next_n, -1)
+    for batch in range(2):
+        for j in range(next_n):
+            length = int(ends[batch, j])
+            start = int(long_ends[batch, j]) - length
+            torch.testing.assert_close(
+                long_logits[batch, j, start:start + length],
+                expected[batch, j, :length],
+                atol=2e-4, rtol=1e-5,
+            )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("decodes", [1, 3])
+@pytest.mark.parametrize("prefill", [5, 17])
+@pytest.mark.parametrize("prefix", [0, 61])
+def test_hcu_mixed_pd_matches_paged_fp32(monkeypatch, dtype, decodes, prefill, prefix):
+    device = _hcu_device()
+    from vllm_hcu.v1.attention.backends import fa_utils
+    from vllm_hcu.v1.attention.backends import flash_attn as fa
+
+    monkeypatch.setattr(fa_utils, "get_kv_cache_layout", lambda: "NHD")
+    monkeypatch.setattr(fa, "_SPLIT_PD", False)
+    monkeypatch.setattr(fa, "_get_flash_attn_mode", lambda: "varlen")
+    generator = torch.Generator(device=device).manual_seed(1234)
+    total = decodes + prefill
+    q = torch.randn(total, 4, 256, device=device, dtype=dtype, generator=generator)
+    cache = torch.randn(
+        2 * (decodes + 1), 2, 64, 2, 256, device=device, dtype=dtype, generator=generator
+    )
+    k, v = cache.unbind(1)
+    table = torch.arange(len(cache), device=device, dtype=torch.int32).flip(0).view(-1, 2)
+    lengths = [65] * decodes + [prefix + prefill]
+    seq = torch.tensor(lengths, device=device, dtype=torch.int32)
+    starts = list(range(decodes + 1)) + [total]
+    cu = torch.tensor(starts, device=device, dtype=torch.int32)
+    out = torch.full((total + 2, 4, 256), -99, device=device, dtype=dtype)
+    owner = fa.FlashAttentionImpl(
+        num_heads=4, head_size=256, scale=1 / 16, num_kv_heads=2,
+        alibi_slopes=None, sliding_window=None, kv_cache_dtype="auto",
+        kv_sharing_target_layer_name=None,
+    )
+    meta = SimpleNamespace(
+        split_num_reqs=decodes + 1, query_start_loc=cu, seq_lens=seq,
+        block_table=table, use_cascade=False, scheduler_metadata=None,
+        num_actual_tokens=total, num_decodes=decodes, num_decode_tokens=decodes,
+        decode_query_len=1, prefill_max_query_len=prefill,
+        max_query_len=prefill, max_seq_len=max(lengths),
+        causal=True, sliding_window=(-1, -1),
+    )
+    scale = torch.ones(1, device=device)
+    layer = SimpleNamespace(_q_scale=scale, _k_scale=scale, _v_scale=scale)
+    calls = []
+    vendor = fa._select_flash_attn_varlen_func()
+
+    def record(**kwargs):
+        calls.append(kwargs["max_seqlen_q"])
+        return vendor(**kwargs)
+
+    monkeypatch.setattr(fa, "_select_flash_attn_varlen_func", lambda: record)
+    step = torch.zeros(total, 2, 256, device=device, dtype=dtype)
+    assert owner.forward(layer, q, step, step, cache, meta, out) is out
+    assert calls == [1, prefill]
+    for i, length in enumerate(lengths):
+        sl = slice(starts[i], starts[i + 1])
+        pages = table[i].long()
+        keys = k[pages].flatten(0, 1)[:length].repeat_interleave(2, dim=1)
+        values = v[pages].flatten(0, 1)[:length].repeat_interleave(2, dim=1)
+        logits = torch.einsum("thd,shd->hts", q[sl].float(), keys.float()) / 16
+        mask = torch.ones_like(logits, dtype=torch.bool).triu(1 + length - len(q[sl]))
+        weights = logits.masked_fill(mask, -torch.inf).softmax(-1)
+        ref = torch.einsum("hts,shd->thd", weights, values.float())
+        torch.testing.assert_close(out[sl].float(), ref, atol=0.015, rtol=0.03)
+    assert torch.all(out[total:] == -99)
+
+
+@torch.inference_mode()
+def test_hcu_prefill_workspace_releases_scratch_between_layers(monkeypatch):
+    import weakref
+
+    device = _hcu_device()
+    from vllm import forward_context
+    from vllm_hcu.v1.attention.backends import fa_utils, prefill_workspace
+
+    if not prefill_workspace._is_gfx936(device):
+        pytest.skip("gfx936 only")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(fa_utils, "get_kv_cache_layout", lambda: "NHD")
+    ctx = forward_context.ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    native = fa_utils.flash_attn_2_cuda
+    gather = native.pagedkv_to_contiguouskv
+    scratch = []
+
+    def poison(k, v, *args):
+        for buffer in (k, v):
+            buffer.fill_(float("nan"))
+            scratch.append(weakref.ref(buffer))
+        return gather(k, v, *args)
+
+    q = torch.randn(48, 16, 256, device=device, dtype=torch.bfloat16)
+    table = torch.arange(16, device=device, dtype=torch.int32).view(2, 8)
+    for lengths, window in (([511, 257], (-1, -1)), ([64, 33], (127, 0)), ([64, 33], (-1, -1))):
+        k, v = torch.randn(16, 2, 64, 2, 256, device=device, dtype=q.dtype).unbind(1)
+        args = dict(
+            q=q, k=k, v=v, causal=True, block_table=table, window_size=window,
+            cu_seqlens_q=torch.tensor([0, 32, 48], device=device, dtype=torch.int32),
+            seqused_k=torch.tensor(lengths, device=device, dtype=torch.int32),
+            max_seqlen_q=32, max_seqlen_k=512, softmax_scale=1 / 16,
+        )
+        monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", "0")
+        expected = fa_utils.flash_attn_varlen_func(**args, out=torch.empty_like(q))
+        monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", "1")
+        out = torch.empty_like(q)
+        scratch.clear()
+        with forward_context.override_forward_context(ctx), monkeypatch.context() as patch:
+            if window == (-1, -1):
+                patch.setattr(native, "pagedkv_to_contiguouskv", poison)
+            fa_utils.flash_attn_varlen_func(**args, out=out)
+            if window == (-1, -1):
+                assert len(scratch) == 2 and all(ref() is None for ref in scratch)
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    with forward_context.override_forward_context(ctx), torch.cuda.stream(torch.cuda.Stream(device=device)):
+        result = prefill_workspace.try_prefill_workspace(dict(args, layout="bshd", out=out))
+        assert result is NotImplemented
+
+
+def test_hcu_d256_multiquery_preserves_sinks(monkeypatch):
+    device = _hcu_device()
+    from vllm_hcu.v1.attention.backends import fa_utils
+
+    monkeypatch.setattr(fa_utils, "get_kv_cache_layout", lambda: "NHD")
+    q = torch.zeros(2, 4, 256, dtype=torch.bfloat16, device=device)
+    k, v = torch.zeros(2, 2, 64, 2, 256, dtype=q.dtype, device=device).unbind(1)
+    v.fill_(1)
+    out = torch.empty_like(q)
+    fa_utils.varlen_fwd_unified(
+        q=q, k=k, v=v, out=out, causal=True, max_seqlen_q=2, max_seqlen_k=2,
+        cu_seqlens_q=torch.tensor([0, 2], device=device, dtype=torch.int32),
+        seqused_k=torch.tensor([2], device=device, dtype=torch.int32),
+        block_table=torch.zeros((1, 1), device=device, dtype=torch.int32),
+        s_aux=torch.zeros(4, device=device, dtype=q.dtype),
+    )
+    # A zero-logit sink adds one to the denominator. Ignoring it gives all ones.
+    expected = torch.tensor([0.5, 2 / 3], device=device)[:, None, None]
+    torch.testing.assert_close(out.float(), expected.expand_as(out), atol=0.003, rtol=0)

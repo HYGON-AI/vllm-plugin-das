@@ -10,6 +10,7 @@ import ast
 import ctypes
 import importlib.util
 import logging
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
@@ -37,7 +38,7 @@ def api():
     auxiliary = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(auxiliary)
     ns = dict(create_step5_aux_manager=auxiliary.create_step5_aux_manager,
-              torch=torch, AttentionSpec=AttentionSpec, MLAAttentionSpec=MLAAttentionSpec,
+              os=os, torch=torch, AttentionSpec=AttentionSpec, MLAAttentionSpec=MLAAttentionSpec,
               SlidingWindowMLASpec=SlidingWindowMLASpec, KpoolTailSpec=KpoolTailSpec,
               logger=logging.getLogger(__name__), extract_layer_index=lambda name:int(name.split('.')[2]))
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), 'exec'), ns)
@@ -58,7 +59,7 @@ def worker(layer_spec, group=1):
         _layer_group_indices={'model.layers.0.attn':group}, _pp_layer_range=None,
         dsa_layer_split_enabled=False, _physical_blocks_per_logical_kv_block=1,
         _log_debug_cache_registration=lambda *args:None, engine=engine,is_kv_consumer=True,
-        _step5_pd=True)
+        _step5_pd=True, _glm53_kda_transfer_supported=lambda *args: False)
 
 @pytest.mark.parametrize('dtype',[torch.uint8,torch.bfloat16])
 def test_explicit_kv_registration_preserves_storage_and_group(api,dtype):

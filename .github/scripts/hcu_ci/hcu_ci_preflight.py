@@ -101,6 +101,12 @@ def _distribution_version(name: str) -> str | None:
         return None
 
 
+def _has_model_config(path: Path) -> bool:
+    return path.is_dir() and (
+        (path / "config.json").is_file() or (path / "params.json").is_file()
+    )
+
+
 def _resolve_requirement(
     item: dict[str, Any],
     model_root: Path | None,
@@ -114,19 +120,29 @@ def _resolve_requirement(
         raise PreflightError(f"invalid requirement relative path: {item!r}")
     override = os.environ.get(env_name)
     if override:
-        return Path(override).expanduser().resolve()
-    model_roots = tuple(
-        dict.fromkeys(
-            root.resolve()
+        # An explicit job override is authoritative, even if it is invalid.
+        candidates = (Path(override).expanduser().resolve(),)
+    else:
+        candidates = tuple(dict.fromkeys(
+            (root / relative).resolve()
             for root in (model_root, *additional_model_roots)
             if root is not None
-        )
-    )
-    if not model_roots:
+        ))
+        if not candidates:
+            raise PreflightError(
+                f"{env_name} is unset and VLLM_HCU_TEST_MODEL_ROOT is unavailable"
+            )
+    if item.get("kind") == "model":
+        for path in candidates:
+            if _has_model_config(path):
+                return path
+        searched = ", ".join(str(path) for path in candidates)
+        if not any(path.exists() for path in candidates):
+            raise PreflightError(f"required resource is unavailable: {searched}")
         raise PreflightError(
-            f"{env_name} is unset and VLLM_HCU_TEST_MODEL_ROOT is unavailable"
+            f"model resource is not loadable: {searched}; expected "
+            "config.json or params.json"
         )
-    candidates = tuple((root / relative).resolve() for root in model_roots)
     return next((path for path in candidates if path.exists()), candidates[0])
 
 
@@ -192,15 +208,6 @@ def _check_requirements(
         path = _resolve_requirement(item, model_root, additional_model_roots)
         if not path.exists():
             raise PreflightError(f"required resource is unavailable: {path}")
-        if kind == "model":
-            if not path.is_dir() or not (
-                (path / "config.json").is_file()
-                or (path / "params.json").is_file()
-            ):
-                raise PreflightError(
-                    f"model resource is not loadable: {path}; expected "
-                    "config.json or params.json"
-                )
         resolved.append(
             {
                 "env": str(item["env"]),

@@ -3,7 +3,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # Modified by Hygon Information Technology Co., Ltd., 2026.
 import asyncio
+import hashlib
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -16,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -65,6 +68,7 @@ from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm_hcu.v1.attention.kv_cache_layout import get_kv_cache_layout
+from vllm_hcu.v1.glm53_kda_cp_config import glm53_kda_cp_head_shard_enabled
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -81,6 +85,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.block_table import BlockTable
 from vllm.v1.worker.utils import select_common_block_size
+from .glm53_kda_transfer import plan_tp_to_tp1, state_layout
 
 from vllm_hcu.distributed.kv_transfer.kv_connector.v1.mooncake.step5_aux import (
     create_step5_aux_manager,
@@ -107,6 +112,19 @@ def _is_mamba_group_spec(spec: KVCacheSpec) -> bool:
             f"{sorted(spec.kv_cache_specs)}."
         )
     return kinds.pop()
+
+
+def _uses_kernel_block_ids(spec: KVCacheSpec) -> bool:
+    """Attention expands logical pages; recurrent and K-pool state does not."""
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        kinds = {_uses_kernel_block_ids(s) for s in spec.kv_cache_specs.values()}
+        if len(kinds) != 1:
+            raise ValueError(
+                "Mooncake KV cache group mixes kernel-block and state-page IDs: "
+                f"{sorted(spec.kv_cache_specs)}."
+            )
+        return kinds.pop()
+    return isinstance(spec, AttentionSpec) and not isinstance(spec, KpoolTailSpec)
 
 
 def _uses_qwen4_exp_qsa(model_config) -> bool:
@@ -230,6 +248,11 @@ def _canonical_bootstrap_addr(addr: str) -> str:
     if not parsed.host or not url.hostname or url.port == 0:
         raise ValueError("Mooncake bootstrap requires an HTTP(S) host and valid port")
     return url._replace(path=url.path.rstrip("/"), fragment="").geturl()
+
+
+def _pull_timeout_seconds() -> float:
+    # Give the producer's ready wait time to expire before the ZMQ receive.
+    return envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60
 
 
 class HCURegisterWorkerPayload(RegisterWorkerPayload):
@@ -941,6 +964,16 @@ class MooncakeXferMetadata(
     dsa_aux: dict[str, dict[str, tuple[int, int, int, int, int, int, int, int]]] = (
         msgspec.field(default_factory=dict)
     )
+    glm53_kda_tp2_to_tp1: bool = False
+    glm53_kda_layouts: dict[str, dict[str, Any]] = msgspec.field(default_factory=dict)
+    glm53_physical_blocks_per_logical: int = 0
+    glm53_kernel_block_size: int = 0
+    glm53_prefill_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
+    glm53_kda_tp4_to_tp1: bool = False
+    # Indexed pulls withhold the old flags so an older P cannot silently
+    # ignore the indexer encoding when decoding a newer request.
+    glm53_indexer_producer_tp: int = 0
+    glm53_indexer_kcache_layout: str = ""
 
 
 class MooncakeXferResponseStatus(IntEnum):
@@ -982,6 +1015,10 @@ class PullReqMeta:
     dsa_aux: dict[str, tuple[int, int, int, int, int, int, int, int]] = field(
         default_factory=dict
     )
+    prefill_tokens: int = 0
+    # Snapshot alongside the endpoints. Bootstrap may refresh the same
+    # engine through another address before the socket tasks start.
+    producer_tp_size: int = 0
 
 
 class _RetiredTransfers:
@@ -1097,18 +1134,63 @@ class SendBlockMeta:
     remote_tp_size: int | None = None
     consumers: set[ReqId] = field(default_factory=set)
     sent_ranks: set[int] = field(default_factory=set)
-    sending_ranks: set[int] = field(default_factory=set)
     snapshot_generation: object | None = None
     ttft_send_start_logged: bool = False
     # A publication can take longer than the bounded retirement history.
     # Keep rejected destinations fenced until this producer itself retires.
     timed_out_consumers: set[ReqId] = field(default_factory=set)
 
+    need_send: int = 0
+    prefill_tokens: int = 0
+    # Multiple children can pull from the same rank in separate RPCs.
+    # Hold the source once per write, but count each TP rank only once.
+    active_pulls: dict[tuple[int, tuple[ReqId, ...]], MooncakeXferMetadata] = field(default_factory=dict)
+
+    @property
+    def sending(self) -> int:
+        return len(self.active_pulls)
+
+    def overlaps_pull(self, meta: MooncakeXferMetadata, req_ids: list[ReqId]) -> bool:
+        if len(req_ids) == 1 and not self.active_pulls:
+            return False
+
+        def pages(peer, ids):
+            return {
+                (index, block)
+                for req_id in ids
+                for index, group in enumerate(peer.req_blocks[req_id][1])
+                for block in group if block != NULL_BLOCK_ID
+            }
+
+        claimed = set()
+        for req_id in req_ids:
+            target = pages(meta, [req_id])
+            if not claimed.isdisjoint(target):
+                return True
+            claimed.update(target)
+        for (rank, ids), peer in self.active_pulls.items():
+            if rank != meta.remote_tp_rank:
+                continue
+            if not set(ids).isdisjoint(req_ids):
+                return True
+            if ((peer.remote_hostname, peer.remote_port) == (meta.remote_hostname, meta.remote_port)
+                    and not pages(peer, ids).isdisjoint(claimed)):
+                return True
+        return False
+
+    @property
+    def sent(self) -> int:
+        return len(self.sent_ranks)
+
+    @property
+    def sending_ranks(self) -> set[int]:
+        return {rank for rank, _ in self.active_pulls}
+
     def drop_waiter(self, rank: int) -> None:
         self.waiters[rank] -= 1
         if not self.waiters[rank]:
             del self.waiters[rank]
-        if not self.waiters and not self.ready.is_set():
+        if not self.waiters and not self.local_block_ids:
             # A cancelled wait has not published any data or topology.
             self.remote_tp_size = None
 
@@ -1137,6 +1219,8 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.dsa_preempted: set[TransferId] = set()
         self.dsa_finished: set[ReqId] = set()
         self.cancelled_pulls: set[ReqId] = set()
+        self.aborted_req_ids: set[ReqId] = set()
+        self.prefill_tokens: dict[ReqId, int] = {}
 
     def add_new_req(
         self,
@@ -1144,8 +1228,10 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         local_block_ids: list[list[int]],
         kv_transfer_params: dict[str, Any],
         load_remote_cache: bool = True,
+        prefill_tokens: int = 0,
     ):
         transfer_id = kv_transfer_params["transfer_id"]
+        self.prefill_tokens[request_id] = prefill_tokens
         if load_remote_cache:
             remote_engine_id = kv_transfer_params["remote_engine_id"]
             self.reqs_to_recv[remote_engine_id][request_id] = PullReqMeta(
@@ -1155,6 +1241,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
                 remote_bootstrap_addr=kv_transfer_params["remote_bootstrap_addr"],
                 transfer_id=transfer_id,
                 num_prompt_tokens=int(kv_transfer_params.get("_hcu_dsa_prompt_tokens", 0)),
+                prefill_tokens=prefill_tokens,
             )
         else:
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
@@ -1497,6 +1584,12 @@ class MooncakeConnectorScheduler:
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
         self._reqs_not_processed: set[TransferId] = set()
+        self._aborted_req_ids: set[ReqId] = set()
+        # A transfer can serve all children in one scheduler step. After
+        # dispatch, P may already have released the source. Remember the key
+        # for the pull timeout, including the consumer's ZMQ grace period.
+        self._dispatched_pulls: OrderedDict[tuple[EngineId, TransferId], float] = OrderedDict()
+        self._queued_pulls: dict[tuple[EngineId, TransferId], list[dict[str, Any]]] = {}
 
         # Compute sliding window block counts per KV cache group.
         sw_sizes_tokens: list[tuple[int, int]] = [
@@ -1800,6 +1893,33 @@ class MooncakeConnectorScheduler:
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode") and self._has_mamba:
             self._truncate_mamba_request_for_prefill(request)
+        if not self._needs_step5_aux and params and params.get("do_remote_prefill"):
+            # A sibling already in the waiting queue can outlive the RPC
+            # timeout. Give each child a private flag before any allocation.
+            request.kv_transfer_params = params.copy()
+            if not self._valid_pull(params) or self._pull_dispatched(params):
+                request.kv_transfer_params["do_remote_prefill"] = False
+            else:
+                key = (params["remote_engine_id"], params["transfer_id"])
+                self._queued_pulls.setdefault(key, []).append(request.kv_transfer_params)
+
+    @staticmethod
+    def _valid_pull(params: dict[str, Any]) -> bool:
+        # The scheduler cannot undo an async KV reservation at allocation
+        # time. Only promise a pull if we can construct its metadata.
+        return all(
+            isinstance(params.get(key), str) and params[key].strip()
+            for key in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
+        )
+
+    def _pull_dispatched(self, params: dict[str, Any]) -> bool:
+        # Step5 owns its route by engine, canonical bootstrap and wire attempt.
+        if self._needs_step5_aux:
+            return False
+        now = time.monotonic()
+        while self._dispatched_pulls and next(iter(self._dispatched_pulls.values())) <= now:
+            self._dispatched_pulls.popitem(last=False)
+        return (params.get("remote_engine_id"), params.get("transfer_id")) in self._dispatched_pulls
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -1836,6 +1956,11 @@ class MooncakeConnectorScheduler:
         if params and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
             assert not self.is_kv_producer
+            if not self._valid_pull(params) or self._pull_dispatched(params):
+                # Fall back before reserving external blocks. Sampling
+                # children can share the original kv_transfer_params dict.
+                request.kv_transfer_params = dict(params, do_remote_prefill=False)
+                return 0, False
             token_ids = request.prompt_token_ids or []
             count = self._get_remote_prefill_token_count(len(token_ids)) - (
                 num_computed_tokens
@@ -1892,10 +2017,7 @@ class MooncakeConnectorScheduler:
 
         if params.get("do_remote_prefill"):
             assert not self.is_kv_producer
-            if all(
-                p in params
-                for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
-            ):
+            if self._valid_pull(params):
                 # If remote_blocks and num_external_tokens = 0, we have
                 # a full prefix cache hit on the D worker. We need to call
                 # send_notif in _read_blocks to free the memory on the P.
@@ -1916,7 +2038,7 @@ class MooncakeConnectorScheduler:
                     params,
                 )
             # Only trigger 1 KV transfer per request.
-            params["do_remote_prefill"] = False
+            request.kv_transfer_params = dict(params, do_remote_prefill=False)
 
         elif params.get("do_remote_decode"):
             assert not self.is_kv_consumer
@@ -2001,9 +2123,16 @@ class MooncakeConnectorScheduler:
                     request_id=req_id,
                     local_block_ids=block_ids,
                     kv_transfer_params=self._wire_params(req),
+                    prefill_tokens=self._get_remote_prefill_token_count(req.num_prompt_tokens),
                 )
                 if self._needs_step5_aux and not any(block_ids):
                     self._forget_step5_transfer(req_id)
+                if not self._needs_step5_aux:
+                    key = (req.kv_transfer_params["remote_engine_id"], req.kv_transfer_params["transfer_id"])
+                    for child_params in self._queued_pulls.pop(key, ()):
+                        child_params["do_remote_prefill"] = False
+                    self._dispatched_pulls[key] = time.monotonic() + _pull_timeout_seconds()
+                    self._dispatched_pulls.move_to_end(key)
             self._reqs_need_recv.clear()
 
         if not self.is_kv_consumer:
@@ -2014,6 +2143,7 @@ class MooncakeConnectorScheduler:
                     local_block_ids=block_ids,
                     kv_transfer_params=self._wire_params(req),
                     load_remote_cache=False,
+                    prefill_tokens=req.num_computed_tokens if self._has_mamba else 0,
                 )
             self._reqs_need_send.clear()
             meta.reqs_not_processed = self._reqs_not_processed
@@ -2025,6 +2155,8 @@ class MooncakeConnectorScheduler:
                     owner = self._transfer_owners.get(("", "", tid))
                     if owner is not None:
                         self._forget_step5_transfer(owner)
+            meta.aborted_req_ids = self._aborted_req_ids
+            self._aborted_req_ids = set()
 
         return meta
 
@@ -2061,8 +2193,9 @@ class MooncakeConnectorScheduler:
             # we must add empty block_ids to _reqs_need_recv so that our
             # worker side will notify and free blocks in the prefill instance.
             assert not self.is_kv_producer
-            self._reqs_need_recv[request.request_id] = (request, [])
-            params["do_remote_prefill"] = False
+            if self._valid_pull(params) and not self._pull_dispatched(params):
+                self._reqs_need_recv[request.request_id] = (request, [])
+            request.kv_transfer_params = dict(params, do_remote_prefill=False)
             return False, None
 
         if not params.get("do_remote_decode"):
@@ -2075,6 +2208,7 @@ class MooncakeConnectorScheduler:
             # Also include the case of a P/D Prefill request with immediate
             # block free (eg abort). Stop tracking this request.
             self._reqs_not_processed.add(wire_id)
+            self._aborted_req_ids.add(request.request_id)
             if self._needs_step5_aux:
                 self._snapshots.pop(request.request_id, None)
                 self._reqs_need_send.pop(request.request_id, None)
@@ -2093,6 +2227,7 @@ class MooncakeConnectorScheduler:
             self._snapshots.pop(request.request_id, None)
             self._reqs_need_send.pop(request.request_id, None)
             self._reqs_not_processed.add(wire_id)
+            self._aborted_req_ids.add(request.request_id)
 
         return delay_free_blocks, None
 
@@ -2566,6 +2701,8 @@ class MooncakeConnectorWorker:
                 task.add_done_callback(completed)
                 if not self.sender_worker_queue.empty():
                     await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            return
         finally:
             for task in pending:
                 task.cancel()
@@ -2582,7 +2719,6 @@ class MooncakeConnectorWorker:
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
-        pending_reqs: dict[ReqId, SendBlockMeta] = {}
         if meta.remote_tp_size <= 0 or not 0 <= meta.remote_tp_rank < meta.remote_tp_size:
             await reject_metadata(
                 "Mooncake remote TP size/rank is invalid: "
@@ -2620,15 +2756,15 @@ class MooncakeConnectorWorker:
                 await reject_metadata(metadata_err)
                 return
         if self._has_mamba and self.transfer_topo.tp_ratio(meta.remote_tp_size) != 1:
-            # The TP offset math below slices a page by head. A GDN page packs
-            # conv and SSM state, so slicing it would copy the wrong bytes
-            # without raising. Only equal P/D TP is supported for now.
-            await reject_metadata(
-                "Mooncake Mamba/GDN state transfer requires equal producer and "
-                f"consumer TP size; producer={self.tp_size}, "
-                f"consumer={meta.remote_tp_size}."
-            )
-            return
+            try:
+                self._validate_glm53_kda_hetero(meta)
+            except ValueError as error:
+                await reject_metadata(
+                    "Mooncake Mamba/GDN state transfer requires equal producer and "
+                    f"consumer TP size; producer={self.tp_size}, "
+                    f"consumer={meta.remote_tp_size}. {error}"
+                )
+                return
         local_regions = self._get_transfer_regions(
             self.kv_caches_base_addr,
             self.block_len_per_layer,
@@ -2668,9 +2804,12 @@ class MooncakeConnectorWorker:
         if align_err is not None:
             await reject_metadata(align_err)
             return
+        hetero_kda = self._has_mamba and self.tp_size != meta.remote_tp_size
+        ordinary_pairs = [(local, remote) for local, remote in zip(local_regions, remote_regions)
+                          if not (hetero_kda and local.layer_name in self.glm53_kda_layouts)]
         validation_err = _validate_asymmetric_region_lengths(
-            local_regions=local_regions,
-            remote_regions=remote_regions,
+            local_regions=[local for local, _ in ordinary_pairs],
+            remote_regions=[remote for _, remote in ordinary_pairs],
             transfer_topo=self.transfer_topo,
             remote_tp_size=meta.remote_tp_size,
             producer_cache_replicated=self._producer_cache_is_replicated(),
@@ -2678,6 +2817,7 @@ class MooncakeConnectorWorker:
         if validation_err is not None:
             await reject_metadata(validation_err)
             return
+        pending_reqs: dict[TransferId, tuple[SendBlockMeta, list[ReqId]]] = {}
         # Never count the same consumer twice. A live request takes priority
         # over duplicate cleanup notices, regardless of their order on wire.
         transfer_ids = set()
@@ -2703,7 +2843,7 @@ class MooncakeConnectorWorker:
                 elif completed:
                     await reject_metadata("Mooncake consumer already completed this transfer")
                     return
-                if transfer_id in transfer_ids:
+                if step5 and transfer_id in transfer_ids:
                     await reject_metadata("Duplicate Mooncake transfer ID in one batch")
                     return
                 transfer_ids.add(transfer_id)
@@ -2741,15 +2881,16 @@ class MooncakeConnectorWorker:
                     ready=asyncio.Event(),
                 )
             send_meta = self.reqs_need_send[transfer_id]
-            if not send_meta.ready.is_set() and send_meta.remote_tp_size is None:
-                # Only real requests wait before publication. Their topology
-                # takes priority over an early cancellation from another D.
+            if send_meta.remote_tp_size is None:
+                # A live waiter takes priority over an early release notification.
                 send_meta.remote_tp_size = meta.remote_tp_size
             # A waiter can outlive the producer that it first addressed.
             # Remember its identity even if cancellation prevents the DMA.
             send_meta.consumers.add(d_req_id)
-            send_meta.waiters[rank] = send_meta.waiters.get(rank, 0) + 1
-            pending_reqs[d_req_id] = send_meta
+            if transfer_id not in pending_reqs:
+                pending_reqs[transfer_id] = (send_meta, [])
+                send_meta.waiters[rank] = send_meta.waiters.get(rank, 0) + 1
+            pending_reqs[transfer_id][1].append(d_req_id)
 
         # A skipped cleanup must never count as progress but its ID must
         # still be recognized if it is replayed after the transfer is reused.
@@ -2764,7 +2905,17 @@ class MooncakeConnectorWorker:
             elif entry is not None:
                 entry.consumers.update(ids)
 
+        # KDA requires a complete set of IDs, including release-only siblings.
+        # Other mixed batches acknowledge only the live pull for each source.
+        skipped = []
+        if not pending_reqs or self._glm53_pull():
+            skipped = [rid for tid, ids in cleanups.items() for rid in ids
+                       if tid not in pending_reqs or rid not in pending_reqs[tid][1]]
+
         async def reply(response: MooncakeXferResponse) -> None:
+            if skipped:
+                response.ok_reqs = [*(response.ok_reqs or ()), *skipped]
+                skipped.clear()
             # Send retired IDs exactly once, alongside the next ready batch.
             if retired:
                 response.err_reqs = [*(response.err_reqs or ()), *retired]
@@ -2774,122 +2925,92 @@ class MooncakeConnectorWorker:
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
         if not pending_reqs:
-            await reply(MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.FINISH,
-                ok_reqs=[rid for rid in meta.req_blocks if rid not in retired] or None,
-            ))
+            await reply(MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH))
             return
 
-        async def wait_and_ret(
-            d_req_id: ReqId, send_meta: SendBlockMeta
-        ) -> tuple[ReqId, SendBlockMeta]:
-            await send_meta.ready.wait()
-            return d_req_id, send_meta
-
-        wait_tasks = [
-            asyncio.create_task(wait_and_ret(d_req_id, send_meta))
-            for d_req_id, send_meta in pending_reqs.items()
-        ]
-
+        # All children of one source share a readiness event and one DMA hold.
+        waits = {asyncio.create_task(entry.ready.wait()): tid
+                 for tid, (entry, _) in pending_reqs.items()}
+        timeout_response = None
         try:
-            while wait_tasks:
-                done, pending = await asyncio.wait(
-                    wait_tasks,
-                    timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+            while waits:
+                done, _ = await asyncio.wait(
+                    waits, timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-
                 if not done:
-                    # Empty destinations only ask P to release its blocks.
-                    # Give an early notification time to pair with P, but a
-                    # transfer already cancelled or expired needs no data ACK.
-                    failed = [
-                        rid for rid in pending_reqs if any(meta.req_blocks[rid][1])
-                    ]
-                    if failed:
-                        logger.warning("Timeout waiting for P side ready: %s", failed)
-                    if step5:
-                        # Only the sole waiter for an unpublished destination
-                        # can certify no DMA. Fence a replay before yielding
-                        # to the socket or a late producer publication.
-                        for rid in failed:
-                            entry = pending_reqs[rid]
-                            if (
+                    failed = []
+                    for tid, (entry, ids) in pending_reqs.items():
+                        for rid in ids:
+                            if not any(meta.req_blocks[rid][1]):
+                                continue
+                            if not step5:
+                                if not entry.p_req_id and not self._glm53_pull():
+                                    self._retired_transfers.remember_consumer(tid, rid)
+                            elif (
                                 not entry.ready.is_set()
                                 and entry.waiters.get(rank) == 1
                                 and rank not in entry.sending_ranks
                                 and rank not in entry.sent_ranks
+                                and (entry.p_req_id or self._retired_transfers.fence_unclaimed(tid, rid))
                             ):
-                                if not entry.p_req_id and not self._retired_transfers.fence_unclaimed(
-                                    entry.transfer_id, rid
-                                ):
-                                    continue
                                 entry.timed_out_consumers.add(rid)
-                                self._retired_transfers.remember_consumer(entry.transfer_id, rid)
+                                self._retired_transfers.remember_consumer(tid, rid)
                                 retired.append(rid)
-                    response = MooncakeXferResponse(
-                        status=MooncakeXferResponseStatus.FINISH,
-                        err_reqs=[rid for rid in failed if rid not in retired] or None,
-                        err_msg="Timeout waiting for P side ready." if failed else None,
+                                continue
+                            failed.append(rid)
+                    timeout_response = MooncakeXferResponse(
+                        status=MooncakeXferResponseStatus.FINISH, err_reqs=failed or None,
+                        err_msg="Timeout waiting for P side ready.",
                     )
-                    await reply(response)
-                    # Preserve legacy orphan retry protection after delivery.
-                    if not step5:
-                        for rid in failed:
-                            entry = pending_reqs[rid]
-                            if not entry.p_req_id:
-                                self._retired_transfers.remember_consumer(entry.transfer_id, rid)
                     break
 
-                wait_tasks = list(pending)
-                response_status = (
-                    MooncakeXferResponseStatus.CONTINUE
-                    if wait_tasks
-                    else MooncakeXferResponseStatus.FINISH
-                )
-                ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+                ready_reqs = []
+                rejected = []
                 for task in done:
-                    d_req_id, send_meta = task.result()
-                    del pending_reqs[d_req_id]
-                    send_meta.drop_waiter(rank)
-                    if self.reqs_need_send.get(send_meta.transfer_id) is not send_meta:
-                        # This waiter never acquired a source or submitted DMA.
-                        if step5 and any(meta.req_blocks[d_req_id][1]):
-                            retired.append(d_req_id)
+                    task.result()
+                    tid = waits.pop(task)
+                    entry, ids = pending_reqs.pop(tid)
+                    entry.drop_waiter(rank)
+                    live = any(meta.req_blocks[ids[0]][1])
+                    if self.reqs_need_send.get(tid) is not entry:
+                        if live and step5:
+                            retired.extend(ids)
+                        elif live or self._glm53_pull():
+                            rejected.extend(ids)
                         continue
-                    if (
-                        meta.remote_tp_rank in send_meta.sending_ranks
-                        or meta.remote_tp_rank in send_meta.sent_ranks
-                        or send_meta.remote_tp_size not in (None, meta.remote_tp_size)
-                    ):
-                        if not any(meta.req_blocks[d_req_id][1]):
-                            # Repeated cleanup cannot take another rank's slot.
-                            continue
-                        await reject_metadata(
-                            f"Duplicate consumer or changed TP size for {send_meta.transfer_id}"
-                        )
-                        return
-                    ready_reqs.append((d_req_id, send_meta))
+                    if (rank in entry.sent_ranks
+                            or entry.remote_tp_size not in (None, meta.remote_tp_size)
+                            or ((step5 or not live) and rank in entry.sending_ranks)
+                            or entry.overlaps_pull(meta, ids)):
+                        if live or not step5:
+                            rejected.extend(ids)
+                        continue
+                    ready_reqs.extend((rid, entry) for rid in ids)
 
+                status = (MooncakeXferResponseStatus.CONTINUE if waits
+                          else MooncakeXferResponseStatus.FINISH)
                 response = await self._send_ready_batch(
-                    ready_reqs, meta, local_regions, remote_regions,
-                    remote_tp_ranks, response_status,
+                    ready_reqs, meta, local_regions, remote_regions, remote_tp_ranks, status,
                 )
+                if rejected:
+                    response.err_reqs = [*(response.err_reqs or ()), *rejected]
+                    response.err_msg = response.err_msg or "Expired, duplicate or incompatible Mooncake pull"
                 await reply(response)
         finally:
-            for task in wait_tasks:
-                if not task.done():
-                    task.cancel()
-            for send_meta in pending_reqs.values():
-                send_meta.drop_waiter(rank)
-                # A D query may precede P admission. Drop only unclaimed
-                # placeholders after the last waiter leaves.
-                if (
-                    not send_meta.p_req_id
-                    and not send_meta.waiters
-                    and self.reqs_need_send.get(send_meta.transfer_id) is send_meta
-                ):
-                    del self.reqs_need_send[send_meta.transfer_id]
+            for task in waits:
+                task.cancel()
+            for entry, _ in pending_reqs.values():
+                entry.drop_waiter(rank)
+                if (not entry.p_req_id and not entry.waiters
+                        and self.reqs_need_send.get(entry.transfer_id) is entry):
+                    del self.reqs_need_send[entry.transfer_id]
+            if waits:
+                await asyncio.gather(*waits, return_exceptions=True)
+
+        # A blocked socket must not keep orphan events or wait tasks alive.
+        if timeout_response is not None:
+            await reply(timeout_response)
 
     async def _send_ready_batch(
         self,
@@ -2901,9 +3022,18 @@ class MooncakeConnectorWorker:
         response_status: MooncakeXferResponseStatus,
     ) -> MooncakeXferResponse:
         rank = meta.remote_tp_rank
-        for _, send_meta in ready_reqs:
-            send_meta.remote_tp_size = meta.remote_tp_size
-            send_meta.sending_ranks.add(rank)
+        expected_ranks = set(remote_tp_ranks)
+        children = defaultdict(list)
+        for rid, entry in ready_reqs:
+            children[entry.transfer_id].append(rid)
+        holds = []
+        for tid, ids in children.items():
+            entry = self.reqs_need_send[tid]
+            entry.remote_tp_size = meta.remote_tp_size
+            entry.need_send = len(expected_ranks)
+            key = (rank, tuple(ids))
+            entry.active_pulls[key] = meta
+            holds.append((entry, key))
 
         auxiliary = getattr(self, "_step5_aux", None)
         pinned = []
@@ -2913,8 +3043,11 @@ class MooncakeConnectorWorker:
         def unpin(_future=None):
             for source in pinned:
                 auxiliary.unpin_source(source)
-            for _, entry in ready_reqs:
-                entry.sending_ranks.remove(rank)
+            if _future is not None and not _future.cancelled():
+                _future.exception()
+            for entry, key in holds:
+                del entry.active_pulls[key]
+                self._finish_send_if_complete(entry, expected_ranks)
             if acquired:
                 slots.release()
 
@@ -2988,6 +3121,8 @@ class MooncakeConnectorWorker:
                     err_reqs = list(err_reqs)
                     err_reqs.extend(d_req_id for d_req_id, _ in ok_ready_reqs)
                     ok_ready_reqs = []
+            for _, entry in ok_ready_reqs:
+                entry.sent_ranks.add(rank)
         finally:
             # Cancelling an asyncio task does not stop the synchronous DMA
             # already running in the executor. Keep its source alive until
@@ -2996,11 +3131,6 @@ class MooncakeConnectorWorker:
                 writing.add_done_callback(unpin)
             else:
                 unpin()
-
-        expected_ranks = set(remote_tp_ranks)
-        for _, send_meta in ok_ready_reqs:
-            send_meta.sent_ranks.add(rank)
-            self._finish_send_if_complete(send_meta, expected_ranks)
 
         return MooncakeXferResponse(
             status=response_status,
@@ -3011,7 +3141,7 @@ class MooncakeConnectorWorker:
 
     def _finish_send_if_complete(self, entry: SendBlockMeta, expected: set[int]) -> None:
         tid = entry.transfer_id
-        if entry.sent_ranks != expected or self.reqs_need_send.get(tid) is not entry:
+        if entry.sending or entry.sent_ranks != expected or self.reqs_need_send.get(tid) is not entry:
             return
         log_ttft_event("p_send_kv_done", transfer_id=tid, req_id=entry.p_req_id or None)
         del self.reqs_need_send[tid]
@@ -3026,9 +3156,9 @@ class MooncakeConnectorWorker:
     ) -> list[list[int]]:
         # For example, if a 544-token logical block is served by 32-token
         # FA kernel blocks, FA block id k expands to [17k, ..., 17k + 16],
-        # while the matching Mamba/GDN state block remains k. Only attention
-        # groups need logical block ids expanded to kernel block ids; Mamba/GDN
-        # state block ids stay in the logical/page-id space.
+        # while matching Mamba/GDN and K-pool tail state blocks remain k.
+        # KpoolTailSpec is an AttentionSpec but stores one tail-state page,
+        # not a sequence of physical MLA kernel blocks.
         if self._physical_blocks_per_logical_kv_block == 1:
             return block_ids
 
@@ -3042,7 +3172,7 @@ class MooncakeConnectorWorker:
                 self._physical_blocks_per_logical_kv_block,
                 block_arange,
             ).tolist()
-            if not _is_mamba_group_spec(group_specs[i].kv_cache_spec)
+            if _uses_kernel_block_ids(group_specs[i].kv_cache_spec)
             else group
             for i, group in enumerate(block_ids)
         ]
@@ -3088,9 +3218,32 @@ class MooncakeConnectorWorker:
             remote_block_ids_by_group: list[list[int]] = []
             has_block_error = False
             group_specs = self.kv_cache_config.kv_cache_groups
+            hetero_kda = (bool(getattr(self, "glm53_kda_layouts", {}))
+                          and self.tp_size != agent_meta.remote_tp_size)
             for group_index, (local_group, remote_group) in enumerate(
                 zip(send_meta.local_block_ids, remote_block_ids_per_group)
             ):
+                if hetero_kda and _uses_kernel_block_ids(group_specs[group_index].kv_cache_spec):
+                    from .glm53_kda_transfer import plan_attention_blocks
+
+                    try:
+                        prefill_tokens = agent_meta.glm53_prefill_tokens.get(d_req_id, 0)
+                        if send_meta.prefill_tokens != prefill_tokens or self.block_size != agent_meta.glm53_kernel_block_size:
+                            raise ValueError("GLM53 producer/consumer prefill token boundary or kernel block size mismatch")
+                        local_group, remote_group = plan_attention_blocks(
+                            local_group, remote_group,
+                            local_ratio=self._physical_blocks_per_logical_kv_block,
+                            remote_ratio=agent_meta.glm53_physical_blocks_per_logical,
+                            kernel_block_size=self.block_size, prefill_tokens=prefill_tokens,
+                        )
+                    except ValueError as error:
+                        logger.error("req %s: %s", d_req_id, error)
+                        has_block_error = True
+                        err_msg = str(error)
+                        break
+                    local_block_ids_by_group.append(local_group)
+                    remote_block_ids_by_group.append(remote_group)
+                    continue
                 is_mamba_group = _is_mamba_group_spec(
                     group_specs[group_index].kv_cache_spec
                 )
@@ -3147,12 +3300,9 @@ class MooncakeConnectorWorker:
             if not any(local_block_ids_by_group):
                 continue
 
-            local_block_ids_by_group = self._logical_to_kernel_block_ids(
-                local_block_ids_by_group
-            )
-            remote_block_ids_by_group = self._logical_to_kernel_block_ids(
-                remote_block_ids_by_group
-            )
+            if not hetero_kda:
+                local_block_ids_by_group = self._logical_to_kernel_block_ids(local_block_ids_by_group)
+                remote_block_ids_by_group = self._logical_to_kernel_block_ids(remote_block_ids_by_group)
 
             block_id_error = _validate_nonnegative_block_ids(
                 local_block_ids_by_group,
@@ -3228,6 +3378,26 @@ class MooncakeConnectorWorker:
                 local_block_ids = local_block_ids_by_group[group_index]
                 remote_block_ids = remote_block_ids_by_group[group_index]
                 if not local_block_ids:
+                    continue
+
+                if hetero_kda and local_region.layer_name in self.glm53_kda_layouts:
+                    segments = plan_tp_to_tp1(
+                        self.glm53_kda_layouts[local_region.layer_name],
+                        agent_meta.glm53_kda_layouts[remote_region.layer_name],
+                        producer_tp_size=self.tp_size, tp_rank=self.tp_rank,
+                        local_payload=local_region.kv_block_len,
+                        remote_payload=remote_region.kv_block_len,
+                    )
+                    ranked_segments = [(self.tp_rank, segments)]
+                    for local_block, remote_block in zip(local_block_ids, remote_block_ids):
+                        self._verify_glm53_kda_page(
+                            "P", d_req_id, local_region.layer_name,
+                            local_block, remote_block, ranked_segments,
+                        )
+                        for source, destination, length in segments:
+                            src_ptrs.append(local_region.base_addr + local_block * local_region.block_len + source)
+                            dst_ptrs.append(remote_region.base_addr + remote_block * remote_region.block_len + destination)
+                            lengths.append(length)
                     continue
 
                 # Group by indices within this region's KV-cache group only.
@@ -3372,6 +3542,11 @@ class MooncakeConnectorWorker:
         self.registered_layer_indices = []
         self.registered_group_indices = []
         self.num_blocks_per_layer = []
+        self.glm53_kda_layouts = {}
+        self._glm53_kda_verify_dir = os.environ.get("VLLM_HCU_GLM53_KDA_TRANSFER_VERIFY_DIR")
+        self._glm53_kda_verify_caches = {}
+        self.glm53_kda_tp2_to_tp1 = self._glm53_kda_transfer_supported()
+        self.glm53_kda_tp4_to_tp1 = self._glm53_kda_transfer_supported(4)
 
         for layer_name, cache in kv_caches.items():
             layer_index = extract_layer_index(layer_name)
@@ -3444,6 +3619,30 @@ class MooncakeConnectorWorker:
                 # page is therefore one region whose payload is the packed state
                 # content (stride(0) may exceed it when page_size_padded is set).
                 kv_block_len = layer_spec.state_content_size_bytes
+                if self.glm53_kda_tp2_to_tp1 or self.glm53_kda_tp4_to_tp1:
+                    from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
+
+                    try:
+                        layout = state_layout(
+                            layer_spec.shapes, layer_spec.dtypes, get_conv_state_layout(),
+                        )
+                        if (layout["heads"], layout["head_dim"], layout["conv_width"]) != (
+                            64 // self.tp_size, 128, 6,
+                        ):
+                            raise ValueError("unsupported GLM53 KDA state dimensions")
+                    except ValueError as error:
+                        # Registration precedes peer discovery. A whole-page
+                        # equal-TP transfer does not need component offsets.
+                        logger.warning("Disabling heterogeneous KDA transfer for %s: %s",
+                                       layer_name, error)
+                        self.glm53_kda_tp2_to_tp1 = False
+                        self.glm53_kda_tp4_to_tp1 = False
+                        self.glm53_kda_layouts.clear()
+                        self._glm53_kda_verify_caches.clear()
+                    else:
+                        self.glm53_kda_layouts[layer_name] = layout
+                        if self._glm53_kda_verify_dir:
+                            self._glm53_kda_verify_caches[layer_name] = cache
                 page_view_len = cache[0].numel() * cache.element_size()
                 if page_view_len < kv_block_len:
                     raise ValueError(
@@ -3518,6 +3717,27 @@ class MooncakeConnectorWorker:
 
         self.device_kv_caches = kv_caches
         self._step5_aux = create_step5_aux_manager(self, kv_caches)
+        self.glm53_indexer_kcache_layout = ""
+        if self.glm53_kda_tp2_to_tp1 or self.glm53_kda_tp4_to_tp1:
+            # Glm5NextIndexerCache uses a compressed MLA spec. Also cover
+            # uncompressed indexer layers, excluding the raw K-pool tail.
+            if any(
+                isinstance(self._layer_specs[name], MLAAttentionSpec)
+                and ("indexer" in name.split(".")
+                     or getattr(self._layer_specs[name], "tokens_per_state", 1) > 1)
+                for name in self.registered_layer_names
+            ):
+                from vllm_hcu.patch.worker.core_fix.patch_glm5next_channel_fp8 import (
+                    installed_indexer_kcache_layout,
+                )
+
+                self.glm53_indexer_kcache_layout = installed_indexer_kcache_layout()
+            logger.info(
+                "GLM53 KDA component-transfer cache registration: tp=%d, "
+                "state_layers=%d, layout=%s",
+                self.tp_size, len(self.glm53_kda_layouts),
+                next(iter(self.glm53_kda_layouts.values()), None),
+            )
         logger.debug(
             "registered block_lens=%s kv_block_lens=%s",
             self.block_len_per_layer,
@@ -3583,7 +3803,7 @@ class MooncakeConnectorWorker:
                 and not send_meta.sending_ranks
                 # A later item in the same batch can become ready while
                 # an earlier write is still running. It already has a peer.
-                and not send_meta.waiters
+                and (not send_meta.waiters or self._glm53_pull())
             ):
                 logger.warning(
                     "Request %s timed out after %d seconds without "
@@ -3648,9 +3868,23 @@ class MooncakeConnectorWorker:
         worker_addr: str,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
-        # Each producer may acknowledge a batch across several messages.
-        # Never let one producer consume another producer's completion slot.
+        if not pull_metas:
+            return
         pending = set(pull_metas)
+        # Bind the request to the fan-out selected for this engine. A TP1
+        # consumer can support both widths, but it must never advertise both
+        # on one pull, even if bootstrap returned only the first worker.
+        first = next(iter(pull_metas.values()))
+        producer_tp = first.producer_tp_size
+        if producer_tp <= 0 or any(
+            meta.remote_engine_id != first.remote_engine_id or meta.producer_tp_size != producer_tp
+            for meta in pull_metas.values()
+        ):
+            self._fail_pull_metas(pull_metas, "Missing or inconsistent Mooncake pull topology")
+            return
+        tp2 = producer_tp == 2 and getattr(self, "glm53_kda_tp2_to_tp1", False)
+        tp4 = producer_tp == 4 and getattr(self, "glm53_kda_tp4_to_tp1", False)
+        indexer_layout = getattr(self, "glm53_indexer_kcache_layout", "") if tp2 or tp4 else ""
         metadata = MooncakeXferMetadata(
             remote_hostname=self.hostname,
             remote_port=self.rpc_port,
@@ -3671,6 +3905,14 @@ class MooncakeConnectorWorker:
                 req_id: pull.dsa_aux for req_id, pull in pull_metas.items()
                 if pull.dsa_aux
             },
+            glm53_kda_tp2_to_tp1=tp2 and not indexer_layout,
+            glm53_kda_layouts=getattr(self, "glm53_kda_layouts", {}),
+            glm53_physical_blocks_per_logical=self._physical_blocks_per_logical_kv_block,
+            glm53_kernel_block_size=self.block_size,
+            glm53_prefill_tokens={req_id: pull_meta.prefill_tokens for req_id, pull_meta in pull_metas.items()},
+            glm53_kda_tp4_to_tp1=tp4 and not indexer_layout,
+            glm53_indexer_producer_tp=producer_tp if indexer_layout else 0,
+            glm53_indexer_kcache_layout=indexer_layout,
         )
 
         encoded_data = self._encoder.encode(metadata)
@@ -3686,11 +3928,10 @@ class MooncakeConnectorWorker:
             with make_zmq_socket(
                 self.async_zmq_ctx, worker_addr, zmq.DEALER, bind=False, linger=0
             ) as sock:
-                # If something goes wrong, let P wait timeout first (in asyncio.wait()).
-                sock.setsockopt(
-                    zmq.RCVTIMEO, (envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60) * 1000
-                )
+                sock.setsockopt(zmq.RCVTIMEO, int(_pull_timeout_seconds() * 1000))
                 await sock.send(encoded_data)
+                # Responses can span multiple messages. Count each request
+                # once per producer socket before updating shared TP progress.
                 while True:
                     ret_msg = await sock.recv()
                     response = self._xfer_resp_decoder.decode(ret_msg)
@@ -3718,12 +3959,17 @@ class MooncakeConnectorWorker:
                         )
                         self.xfer_stats.record_failed_recv()
                         return
+                    if response.status == MooncakeXferResponseStatus.CONTINUE and not (
+                        acknowledgements or response.err_reqs
+                    ):
+                        raise ValueError("Empty Mooncake CONTINUE response")
                     unique = set()
                     for rid in acknowledgements:
                         if rid in pending and rid not in unique:
                             unique.add(rid)
                             continue
-                        if rid in pull_metas and not any(pull_metas[rid].local_block_ids):
+                        if (not self._glm53_pull() and rid in pull_metas
+                                and not any(pull_metas[rid].local_block_ids)):
                             continue
                         self._fail_pull_metas(
                             pull_metas,
@@ -3738,11 +3984,11 @@ class MooncakeConnectorWorker:
                         # A release-only notification has no destination KV.
                         missing = [
                             rid for rid in pending.difference(unique, response.err_reqs or ())
-                            if any(pull_metas[rid].local_block_ids)
+                            if self._glm53_pull() or any(pull_metas[rid].local_block_ids)
                         ]
                         if missing:
                             raise ValueError(
-                                f"Missing acknowledgement for {missing} from {worker_addr}"
+                                f"Missing acknowledgement from {worker_addr}, missing request IDs: {missing}"
                             )
                     if not self.process_pulling_result(response, pull_metas):
                         self.xfer_stats.record_failed_recv()
@@ -3758,6 +4004,11 @@ class MooncakeConnectorWorker:
             self.xfer_stats.record_failed_recv()
             return
 
+    def _glm53_pull(self) -> bool:
+        """Whether this worker participates in the GLM53 KDA protocol."""
+        return (getattr(self, "glm53_kda_tp2_to_tp1", False)
+                or getattr(self, "glm53_kda_tp4_to_tp1", False))
+
     def process_pulling_result(
         self,
         response: MooncakeXferResponse,
@@ -3770,7 +4021,9 @@ class MooncakeConnectorWorker:
         retired = set(getattr(response, "retired_reqs", None) or ())
         err_reqs = [
             rid for rid in response.err_reqs or ()
-            if rid not in retired and (rid not in pull_metas or any(pull_metas[rid].local_block_ids))
+            if rid not in retired and (
+                self._glm53_pull() or rid not in pull_metas or any(pull_metas[rid].local_block_ids)
+            )
         ]
 
         if err_reqs:
@@ -3794,10 +4047,14 @@ class MooncakeConnectorWorker:
                 # Empty destinations only acknowledge producer-block release
                 # after an abort before allocation. The scheduler has already
                 # retired that request; no decoder KV became ready.
-                if not any(pull_meta.local_block_ids):
+                if not self._glm53_pull() and not any(pull_meta.local_block_ids):
                     continue
                 if req_id in getattr(self, "_retired_pulls", {}):
                     continue
+                if (self._glm53_pull()
+                        and getattr(self, "_glm53_kda_verify_dir", None)
+                        and any(pull_meta.local_block_ids)):
+                    self._verify_received_glm53_kda(req_id, pull_meta)
                 self.finished_recving_reqs.add(pull_meta.d_req_id)
                 log_ttft_event(
                     "d_kv_ready",
@@ -3872,6 +4129,13 @@ class MooncakeConnectorWorker:
                 pull_metas, f"Incomplete Mooncake producer topology for {remote_engine_id}"
             )
             return
+        if tp_size != self.tp_size and self._glm53_pull():
+            # A prefix of the replicated PCP ranks also passes the generic
+            # bootstrap stride check. Require one distinct PP1 endpoint per shard.
+            if (remote_layer_split or (tp_size, remote_pcp_size) not in ((2, 4), (4, 2))
+                    or count != tp_size or len(set(worker_addrs)) != tp_size):
+                self._fail_pull_metas(pull_metas, "Incomplete or incompatible GLM53 KDA producer topology")
+                return
         logger.debug(
             "Receiving Mooncake KV for engine %s from producer virtual TP "
             "ranks %s (pcp_size=%d, layer_split=%s) and PP ranks %s",
@@ -3882,6 +4146,7 @@ class MooncakeConnectorWorker:
             selected_remote_pp,
         )
         for pull_meta in pull_metas.values():
+            pull_meta.producer_tp_size = tp_size
             pull_meta.pull_tasks_count = count
         cleanup_only = not any(any(p.local_block_ids) for p in pull_metas.values())
         for worker_addr in worker_addrs:
@@ -4052,14 +4317,26 @@ class MooncakeConnectorWorker:
         # await. Establish all identities before a later batch can cancel or
         # finish a request that was allocated alongside a completed request.
         pending = []
+        step5 = getattr(self, "_step5_pd", False)
         for p_req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items():
             current = self.reqs_need_send.get(transfer_id)
-            if current is not None and current.p_req_id and current.p_req_id != p_req_id:
-                raise ValueError(f"Mooncake transfer {transfer_id} already has an active producer")
-            if getattr(self, "_step5_pd", False):
+            if current is not None and current.p_req_id:
+                if current.p_req_id != p_req_id:
+                    if step5:
+                        raise ValueError(f"Mooncake transfer {transfer_id} already has an active producer")
+                    if block_ids:
+                        self.finished_sending_reqs.add(p_req_id)
+                    continue
+                if current.ready.is_set():
+                    continue
+            if step5:
                 if transfer_id in self._retired_transfers:
                     raise ValueError("Cannot reopen a retired Step5 KV transfer attempt")
             else:
+                if block_ids and (current is None or not current.p_req_id) and transfer_id in self._retired_transfers:
+                    # Late publication by a sibling after the owner finished.
+                    self.finished_sending_reqs.add(p_req_id)
+                    continue
                 self._retired_transfers.discard(transfer_id)
             if block_ids and self._pcp_dummy_sender:
                 # Only CP rank zero transfers the replicated cache.
@@ -4078,15 +4355,24 @@ class MooncakeConnectorWorker:
             elif not send_meta.p_req_id:
                 # Adopt an early D query before any readiness wait.
                 send_meta.p_req_id = p_req_id
-            if getattr(self, "_step5_pd", False):
+            if step5:
                 fenced = self._retired_transfers.claim(transfer_id)
                 send_meta.timed_out_consumers.update(fenced)
                 send_meta.consumers.update(fenced)
             if block_ids:
                 pending.append((transfer_id, send_meta, p_req_id, block_ids))
         for transfer_id in metadata.reqs_not_processed:
-            early = self._early_releases.pop(transfer_id)
             send_meta = self.reqs_need_send.get(transfer_id)
+            # An abort can precede allocation or arrive while another owner
+            # is publishing the same ID. Check identity before touching state.
+            if send_meta is None and not step5:
+                continue
+            if send_meta is not None and send_meta.p_req_id:
+                if send_meta.p_req_id not in metadata.aborted_req_ids:
+                    continue
+                if send_meta.ready.is_set() and not step5:
+                    continue
+            early = self._early_releases.pop(transfer_id)
             if send_meta is not None:
                 if send_meta.ready.is_set() or getattr(send_meta, "sending_ranks", None):
                     raise RuntimeError("Cannot retire a published Mooncake transfer on abort")
@@ -4111,6 +4397,7 @@ class MooncakeConnectorWorker:
                 continue
             send_meta.p_req_id = p_req_id
             send_meta.local_block_ids = block_ids
+            send_meta.prefill_tokens = metadata.prefill_tokens.get(p_req_id, 0)
             send_meta.expire_time = (
                 time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
             )
@@ -4169,6 +4456,140 @@ class MooncakeConnectorWorker:
 
     def _producer_cache_is_replicated(self) -> bool:
         return self.transfer_topo.local_replicates_kv_cache
+
+    def _verify_received_glm53_kda(self, req_id, pull_meta):
+        # A single consumer can serve TP1, TP2 and TP4 peers. Only a successful
+        # heterogeneous transfer has per-producer KDA segments to digest.
+        producer_tp_size = pull_meta.producer_tp_size
+        if not ((producer_tp_size == 2 and getattr(self, "glm53_kda_tp2_to_tp1", False))
+                or (producer_tp_size == 4 and getattr(self, "glm53_kda_tp4_to_tp1", False))):
+            return
+        for name, remote_layout in self.glm53_kda_layouts.items():
+            local_layout = dict(remote_layout, heads=remote_layout["heads"] // producer_tp_size)
+            remote_payload = self.kv_block_len_per_layer[self.registered_layer_names.index(name)]
+            blocks = pull_meta.local_block_ids[self._layer_group_indices[name]]
+            ranked_segments = []
+            for rank in range(producer_tp_size):
+                segments = plan_tp_to_tp1(
+                    local_layout, remote_layout, tp_rank=rank,
+                    producer_tp_size=producer_tp_size,
+                    local_payload=remote_payload // producer_tp_size,
+                    remote_payload=remote_payload,
+                )
+                ranked_segments.append((rank, segments))
+            for block in blocks:
+                if block != NULL_BLOCK_ID:
+                    self._verify_glm53_kda_page("D", req_id, name, block, block, ranked_segments)
+
+    def _verify_glm53_kda_page(self, role, request_id, name, block,
+                               destination_block, ranked_segments):
+        directory = getattr(self, "_glm53_kda_verify_dir", None)
+        if not directory:
+            return
+        cache = self._glm53_kda_verify_caches[name]
+        page = memoryview(cache[block].contiguous().view(torch.uint8).cpu().numpy()).cast("B")
+        records = []
+        for producer_rank, segments in ranked_segments:
+            for source, destination, length in segments:
+                offset = source if role == "P" else destination
+                records.append({"request_id": request_id, "layer": name,
+                                "destination_block": destination_block,
+                                "producer_tp_rank": producer_rank,
+                                "destination_offset": destination, "length": length,
+                                "sha256": hashlib.sha256(page[offset:offset + length]).hexdigest()})
+        output = Path(directory)
+        output.mkdir(parents=True, exist_ok=True)
+        with (output / f"{role}.dp{self.dp_rank}.tp{self.tp_rank}.jsonl").open("a") as stream:
+            stream.write("".join(json.dumps(record) + "\n" for record in records))
+
+    def _glm53_kda_transfer_supported(self, producer_tp_size: int = 2) -> bool:
+        if producer_tp_size not in (2, 4):
+            return False
+        model = getattr(self, "model_config", None)
+        architectures = getattr(getattr(model, "hf_config", None), "architectures", [])
+        text_config = getattr(model, "hf_text_config", None) or getattr(
+            getattr(model, "hf_config", None), "text_config", None
+        )
+        config = self.vllm_config
+        parallel = getattr(config, "parallel_config", None)
+        speculative = getattr(config, "speculative_config", None)
+        if (
+            "Glm5NextForConditionalGeneration" not in architectures
+            or tuple(getattr(text_config, field, None) for field in (
+                "linear_num_heads", "linear_head_dim", "linear_conv_kernel_dim"
+            )) != (64, 128, 4)
+            or getattr(speculative, "num_speculative_tokens", 0) != 3
+            or getattr(self, "dsa_layer_split_enabled", False)
+            or glm53_kda_cp_head_shard_enabled(config)
+            or getattr(parallel, "pipeline_parallel_size", 1) != 1
+            or getattr(parallel, "decode_context_parallel_size", 1) != 1
+        ):
+            return False
+        topology = (
+            self.tp_size,
+            getattr(parallel, "prefill_context_parallel_size", 1),
+            getattr(parallel, "data_parallel_size", 1),
+            getattr(parallel, "data_parallel_size_local", 1),
+        )
+        return topology == ((1, 1, 8, 8) if self.is_kv_consumer else
+                            (producer_tp_size, 8 // producer_tp_size, 1, 1))
+
+    def _validate_glm53_kda_hetero(self, meta: MooncakeXferMetadata) -> None:
+        capability = {2: "glm53_kda_tp2_to_tp1", 4: "glm53_kda_tp4_to_tp1"}.get(self.tp_size)
+        local_encoding = getattr(self, "glm53_indexer_kcache_layout", "")
+        remote_encoding = meta.glm53_indexer_kcache_layout
+        if local_encoding or remote_encoding or meta.glm53_indexer_producer_tp:
+            if local_encoding not in ("normal", "preshuffle") or local_encoding != remote_encoding:
+                raise ValueError(
+                    "GLM53 indexer K-cache layout missing or incompatible: "
+                    f"producer={local_encoding or 'missing'}, consumer={remote_encoding or 'missing'}"
+                )
+            negotiated = (
+                meta.glm53_indexer_producer_tp == self.tp_size
+                and not meta.glm53_kda_tp2_to_tp1 and not meta.glm53_kda_tp4_to_tp1
+            )
+        else:
+            negotiated = (capability is not None and getattr(meta, capability, False)
+                          and meta.glm53_kda_tp2_to_tp1 != meta.glm53_kda_tp4_to_tp1)
+        if not (
+            capability is not None
+            and getattr(self, capability, False)
+            and negotiated
+            and meta.remote_tp_size == 1
+            and meta.remote_tp_rank == 0
+        ):
+            raise ValueError("GLM53 KDA TP2/PCP4 or TP4/PCP2 to TP1/DP8 capability not negotiated")
+        local_layouts = self.glm53_kda_layouts
+        if not local_layouts or set(local_layouts) != set(meta.glm53_kda_layouts):
+            raise ValueError("GLM53 KDA producer/consumer state layer sets differ")
+        for names in (self.registered_layer_names, meta.registered_layer_names):
+            if len(names) != len(set(names)):
+                raise ValueError("GLM53 KDA transfer requires unique registered layers")
+        # Generic PP alignment permits a subset. KDA requires PP1 on both
+        # sides, so a consumer-only attention layer would never be populated.
+        if set(self.registered_layer_names) != set(meta.registered_layer_names):
+            raise ValueError("GLM53 KDA producer/consumer registered layer sets differ")
+        for name, layout in local_layouts.items():
+            if name not in meta.registered_layer_names or name not in self.registered_layer_names:
+                raise ValueError("GLM53 KDA transfer references an unregistered state layer")
+            local_index = self.registered_layer_names.index(name)
+            remote_index = meta.registered_layer_names.index(name)
+            plan_tp_to_tp1(
+                layout,
+                meta.glm53_kda_layouts[name],
+                producer_tp_size=self.tp_size, tp_rank=self.tp_rank,
+                local_payload=self.kv_block_len_per_layer[local_index],
+                remote_payload=meta.kv_block_lens[remote_index],
+            )
+        logger.info(
+            "GLM53 KDA TP%d/PCP%d to TP1/DP8 state transfer negotiated: "
+            "producer_tp_rank=%d, state_layers=%d; component-wise conv/SSM copies; "
+            "producer_kernel=%d, producer_page_factor=%d, "
+            "consumer_kernel=%d, consumer_page_factor=%d",
+            self.tp_size, 8 // self.tp_size, self.tp_rank, len(local_layouts), self.block_size,
+            self._physical_blocks_per_logical_kv_block,
+            meta.glm53_kernel_block_size, meta.glm53_physical_blocks_per_logical,
+        )
 
     def _get_transfer_regions(
         self,

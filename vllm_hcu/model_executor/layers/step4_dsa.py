@@ -313,7 +313,7 @@ else:
     def _flash_attn_dsa_ops_available() -> bool:
         """Whether flash_attn here exposes the sparse ops at all.
 
-        DCU builds ship ``fa_sparse_attention_{prefill,decode}`` but not their
+        HCU builds ship ``fa_sparse_attention_{prefill,decode}`` but not their
         ``_fp8`` siblings, and the fp8 variants are what an fp8-KV step5 run
         needs. Probing once here turns "VLLM_HCU_USE_FLASH_ATTN is set" into an
         availability decision instead of an ImportError several minutes into
@@ -321,7 +321,7 @@ else:
         layers (which use a different flash_attn entry point and are unaffected).
         """
         # Probe exactly what _flash_attn_dsa_ops() imports, including the _fp8
-        # variants. Checking only the bf16 pair is not enough: a DCU build can
+        # variants. Checking only the bf16 pair is not enough: a HCU build can
         # ship fa_sparse_attention_{prefill,decode} and omit their _fp8
         # siblings, which is precisely the case this guard exists for.
         try:
@@ -392,7 +392,7 @@ if FLASH_ATTN_DSA_STAGES & BOLTOPS_STAGES:
 # restores the gated path.
 _FP8_MATH_MODES = {"off": (False, False), "qk": (True, False), "full": (True, True)}
 # HCU default is 'off', not the CUDA-tuned 'full'. The fp8-math branches cast the
-# query to e4m3 and feed the fp8 MMA, and DCU's Triton backend cannot lower them:
+# query to e4m3 and feed the fp8 MMA, and HCU's Triton backend cannot lower them:
 # the tiled hd192 prefill kernel fails in the MLIR pipeline with
 # "Unsupported conversion from 'f8E4M3FN' to 'f32' with rounding mode rtne".
 # That is a compile-time failure, not a numeric one, so the setting is not a

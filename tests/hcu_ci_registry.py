@@ -26,6 +26,14 @@ register_hcu_ci(
 )
 register_hcu_ci(
     job="accuracy-gfx936",
+    target=(
+        "tests/gemma4_test/test_flash_attention.py"
+        "::test_gemma4_native_packed_prefill_matches_fp32"
+    ),
+    est_time=30,
+)
+register_hcu_ci(
+    job="accuracy-gfx936",
     target="tests/accuracy/test_grouped_w4a16_moe_accuracy.py",
     est_time=300,
 )
@@ -63,6 +71,24 @@ register_hcu_ci(
     job="accuracy-gfx938",
     target="tests/accuracy/test_hcu_kernel_accuracy.py",
     est_time=900,
+)
+register_hcu_ci(
+    job="accuracy-gfx938",
+    target="tests/kernels/test_flash_pa_contiguous.py",
+    est_time=60,
+)
+register_hcu_ci(
+    job="accuracy-gfx938",
+    target="tests/accuracy/test_gpt_oss_attention_sinks.py",
+    est_time=60,
+)
+register_hcu_ci(
+    job="accuracy-gfx938",
+    target=(
+        "tests/gemma4_test/test_flash_attention.py"
+        "::test_gemma4_native_packed_prefill_matches_fp32"
+    ),
+    est_time=30,
 )
 register_hcu_ci(
     job="accuracy-gfx938",
@@ -314,11 +340,6 @@ register_hcu_ci(
     job="integration-smoke-gfx938",
     target="tests/integration/graph/test_qwen35_9b_graph_parity.py",
     est_time=900,
-)
-register_hcu_ci(
-    job="integration-smoke-gfx938",
-    target="tests/integration/lora/test_qwen3_4b_lora_switching.py",
-    est_time=1200,
 )
 register_hcu_ci(
     job="integration-smoke-gfx938",

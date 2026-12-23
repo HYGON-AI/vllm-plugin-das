@@ -93,7 +93,7 @@ def test_cleanup_ack_does_not_publish_a_retired_request(monkeypatch, empty_group
     events = []
     monkeypatch.setitem(worker_type.process_pulling_result.__globals__, "log_ttft_event",
                         lambda event, **data: events.append((event, data["req_id"])))
-    worker = SimpleNamespace(finished_recving_reqs=set())
+    worker = SimpleNamespace(finished_recving_reqs=set(), _glm53_pull=lambda: False)
     pulls = {
         "aborted": SimpleNamespace(local_block_ids=empty_groups, pull_tasks_count=2,
                                    d_req_id="retired", transfer_id="cleanup"),
@@ -212,7 +212,9 @@ def test_mixed_send_registration_precedes_readiness(monkeypatch, followup):
 
     def start(reqs, cancelled=()):
         worker_type.start_load_kv(worker, SimpleNamespace(
-            reqs_to_recv={}, reqs_to_send=reqs, reqs_not_processed=set(cancelled)))
+            reqs_to_recv={}, reqs_to_send=reqs, reqs_not_processed=set(cancelled),
+            aborted_req_ids={worker.reqs_need_send[tid].p_req_id for tid in cancelled},
+            prefill_tokens={}))
         return tasks[-1]
 
     async def run():
@@ -287,7 +289,7 @@ def test_completed_step5_send_is_published_before_forward_only_once(aux, monkeyp
     connector = connector_type()
     connector.connector_worker = worker
     metadata = SimpleNamespace(dsa_source_blocks={"x": [[7]]}, dsa_preempted=set(), reqs_not_processed=set(),
-                               reqs_to_recv={}, reqs_to_send={"done": ("x", [[7]])})
+                               reqs_to_recv={}, reqs_to_send={"done": ("x", [[7]])}, prefill_tokens={})
     connector.bind_connector_metadata(metadata)
     assert len(pending) == 1  # Before model forward.
     worker.start_load_kv(metadata)  # Runner V2's later post-forward hook.
@@ -305,7 +307,7 @@ def test_producer_readiness_fence_does_not_publish_or_block_event_loop(monkeypat
     def synchronize():
         started.set()
         assert completed.wait(5)
-    metadata = SimpleNamespace(reqs_to_send={"done": ("x", [[7]])}, reqs_not_processed=set())
+    metadata = SimpleNamespace(reqs_to_send={"done": ("x", [[7]])}, reqs_not_processed=set(), prefill_tokens={})
     async def run():
         task = asyncio.create_task(worker.record_send_reqs(
             metadata, SimpleNamespace(synchronize=synchronize)))
@@ -370,9 +372,11 @@ def test_preallocation_abort_notification_survives_mixed_worker_batch(aux, monke
     body = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), finish]
     exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])),
                  str(source), "exec"), namespace)
-    scheduler_state = SimpleNamespace(is_kv_producer=False, _needs_step5_aux=False, _reqs_need_recv={})
+    scheduler_state = SimpleNamespace(is_kv_producer=False, _needs_step5_aux=False, _reqs_need_recv={},
+                                      _valid_pull=lambda params: True, _pull_dispatched=lambda params: False)
     request = SimpleNamespace(request_id="cancelled", status="aborted",
-        kv_transfer_params={"transfer_id": "x", "do_remote_prefill": True})
+        kv_transfer_params={"transfer_id": "x", "do_remote_prefill": True,
+                            "remote_engine_id": "producer", "remote_bootstrap_addr": "bootstrap"})
     assert namespace['request_finished'](scheduler_state, request, ()) == (False, None)
     _, blocks = scheduler_state._reqs_need_recv['cancelled']
     assert blocks == []

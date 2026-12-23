@@ -66,6 +66,10 @@ def _worker(
     worker._kv_load_error = None
     # object.__new__ skips MooncakeConnectorWorker.__init__.
     worker.dsa_layer_split_enabled = False
+    worker.block_size = worker.transfer_topo.block_size
+    worker._retired_transfers = mooncake._RetiredTransfers()
+    worker._early_releases = mooncake._EarlyReleases()
+    worker._kv_send_error = None
     return worker
 
 
@@ -116,6 +120,14 @@ def test_target_metadata_schema_and_round_trip(mooncake):
         "registered_group_indices",
         "num_blocks_per_layer",
         "dsa_aux",
+        "glm53_kda_tp2_to_tp1",
+        "glm53_kda_layouts",
+        "glm53_physical_blocks_per_logical",
+        "glm53_kernel_block_size",
+        "glm53_prefill_tokens",
+        "glm53_kda_tp4_to_tp1",
+        "glm53_indexer_producer_tp",
+        "glm53_indexer_kcache_layout",
     )
     metadata = _metadata(
         mooncake,
@@ -346,7 +358,7 @@ def test_logical_attention_blocks_expand_to_physical_kernel_blocks(mooncake):
     worker = _worker(mooncake, blocks_first=True)
     worker._physical_blocks_per_logical_kv_block = 2
     worker.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())]
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object.__new__(mooncake.MLAAttentionSpec))]
     )
 
     assert worker._logical_to_kernel_block_ids([[2, 0, 1]]) == [
@@ -648,7 +660,7 @@ def sender(mooncake):
         meta = _metadata(
             mooncake, remote_tp_size=tp_size, remote_tp_rank=rank,
             req_blocks=requests or {"d": ("x", [[2]])},
-            kv_caches_base_addr=[2000], block_lens=[8], kv_block_lens=[16 // tp_size],
+            kv_caches_base_addr=[2000], block_lens=[16 // tp_size], kv_block_lens=[16 // tp_size],
             registered_layer_names=worker.registered_layer_names,
             registered_layer_indices=[0], registered_group_indices=[0],
             num_blocks_per_layer=[4],
@@ -781,8 +793,9 @@ def test_send_does_not_count_a_repeated_consumer_twice(sender):
     asyncio.run(run())
 
 
-def test_duplicate_transfer_in_one_message_never_reaches_dma(sender):
+def test_step5_duplicate_transfer_in_one_message_never_reaches_dma(sender):
     worker, _, transfer = sender
+    worker._step5_pd = True
     response = asyncio.run(transfer(requests={"d": ("x", [[2]]), "e": ("x", [[3]])}))
     assert not response.ok_reqs
     worker._send_blocks.assert_not_called()
@@ -875,6 +888,8 @@ def test_retired_id_fast_path_is_bounded_and_never_confirms_real_kv(
         assert set(worker.reqs_need_send) == {"x"}
         worker._send_blocks.assert_not_called()
         meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send["new"] = ("old", [])
+        await worker.record_send_reqs(meta)
         meta.reqs_to_send["new"] = ("old", [[1]])
         await worker.record_send_reqs(meta)
         assert "old" not in history
@@ -1167,6 +1182,8 @@ def test_completed_consumer_cannot_retire_or_read_another_generation(mooncake, s
         assert (await transfer(0, {"old": ("x", [[2]])})).status == mooncake.MooncakeXferResponseStatus.ERROR
         assert not worker.reqs_need_send
         meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send["new-p"] = ("x", [])
+        await worker.record_send_reqs(meta)
         meta.reqs_to_send["new-p"] = ("x", [[3]])
         await worker.record_send_reqs(meta)
         for rank in (0, 1):
@@ -1196,9 +1213,12 @@ def test_cancelled_producer_rejects_its_old_waiter_after_reuse(mooncake, sender)
         assert worker.reqs_need_send["shared"].waiters
         cancel = mooncake.MooncakeConnectorMetadata()
         cancel.reqs_not_processed.add("shared")
+        cancel.aborted_req_ids.add("old-p")
         await worker.record_send_reqs(cancel)
         assert not (await task).ok_reqs
         replacement = mooncake.MooncakeConnectorMetadata()
+        replacement.reqs_to_send["new-p"] = ("shared", [])
+        await worker.record_send_reqs(replacement)
         replacement.reqs_to_send["new-p"] = ("shared", [[3]])
         await worker.record_send_reqs(replacement)
         assert (await transfer(0, old)).status == mooncake.MooncakeXferResponseStatus.ERROR
@@ -1225,6 +1245,8 @@ def test_retired_release_cannot_claim_next_producers_nonwaiting_rank(mooncake, s
         await asyncio.sleep(0)
         await transfer(1, cleanup)
         meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send["new-p"] = ("x", [])
+        await worker.record_send_reqs(meta)
         meta.reqs_to_send["new-p"] = ("x", [[1]])
         await worker.record_send_reqs(meta)
         assert (await first).ok_reqs == ["new-d"]
@@ -1249,6 +1271,8 @@ def test_early_releases_preserve_identities_but_only_credit_a_rank_once(mooncake
         assert not worker.finished_sending_reqs
         await transfer(1, {"a": ("shared", [])})
         assert await worker.fetch_finished_sending_reqs() == {"first"}
+        meta.reqs_to_send = {"second": ("shared", [])}
+        await worker.record_send_reqs(meta)
         meta.reqs_to_send = {"second": ("shared", [[2]])}
         await worker.record_send_reqs(meta)
         for rank in (0, 1):
@@ -1267,6 +1291,8 @@ def test_ignored_cleanup_cannot_finish_a_reused_producer(mooncake, sender, order
 
     async def publish(owner):
         meta = mooncake.MooncakeConnectorMetadata()
+        meta.reqs_to_send[owner] = ("shared", [])
+        await worker.record_send_reqs(meta)
         meta.reqs_to_send[owner] = ("shared", [[1]])
         await worker.record_send_reqs(meta)
 
@@ -1425,7 +1451,7 @@ def test_step5_ready_timeout_still_fails_a_live_consumer(
     worker, _, transfer = sender
     worker._step5_pd = receiver._step5_pd = True
     monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.05)
-    pull = mooncake.PullReqMeta("live", "absent", [[1]], "engine", "addr", pull_tasks_count=1)
+    pull = mooncake.PullReqMeta("live", "absent", [[1]], "engine", "addr", producer_tp_size=2, pull_tasks_count=1)
 
     async def run():
         timeout = await transfer(0, {"live": ("absent", [[1]])})
@@ -1447,15 +1473,16 @@ def test_step5_completed_consumer_cannot_confirm_a_busy_rank(sender, mooncake, i
     if in_flight == "waiting":
         entry.waiters[0] = 1
     else:
-        entry.sending_ranks.add(0)
+        entry.active_pulls[0, ("d",)] = _metadata(mooncake)
     result = asyncio.run(transfer(0))
     assert result.status == mooncake.MooncakeXferResponseStatus.ERROR
     assert not result.retired_reqs
     worker._send_blocks.assert_not_called()
 
 
-def test_worker_rejects_overlapping_producer_ids(mooncake, sender):
+def test_step5_worker_rejects_overlapping_producer_ids(mooncake, sender):
     worker, old, _ = sender
+    worker._step5_pd = True
     meta = mooncake.MooncakeConnectorMetadata()
     meta.reqs_to_send["replacement"] = ("x", [[3]])
     with pytest.raises(ValueError, match="active producer"):
@@ -1466,6 +1493,7 @@ def test_worker_rejects_overlapping_producer_ids(mooncake, sender):
 
 def test_release_notification_before_producer_admission_still_releases_once(mooncake, sender):
     worker, _, transfer = sender
+    worker._step5_pd = True
     requests = {"cleanup": ("early", [[]])}
 
     async def run():
@@ -1935,7 +1963,7 @@ def test_receive_setup_failure_reaches_worker_poll(mooncake, receiver, stage):
     worker._pending_bootstrap_queries = {}
     worker.transfer_topo.handshake_target_ranks = lambda size: [0]
     worker.receiver_loop = asyncio.new_event_loop()
-    pull = mooncake.PullReqMeta("d", "transfer", [[0]], "engine", "bootstrap")
+    pull = mooncake.PullReqMeta("d", "transfer", [[0]], "engine", "bootstrap", producer_tp_size=2)
     if stage == "readiness":
         event = Mock()
         event.synchronize.side_effect = RuntimeError("readiness failed")
@@ -1989,11 +2017,11 @@ def test_receive_counts_each_producer_once_per_request(mooncake, receiver, monke
 
     monkeypatch.setattr(mooncake, "make_zmq_socket", lambda *a, **kw: nullcontext(Socket()))
     pulls = {
-        key: mooncake.PullReqMeta(key, key, [[0]], "engine", "addr", pull_tasks_count=2)
+        key: mooncake.PullReqMeta(key, key, [[0]], "engine", "addr", producer_tp_size=2, pull_tasks_count=2)
         for key in ("a", "b")
     }
     # The producer may have already retired the release-only notification.
-    pulls["aborted"] = mooncake.PullReqMeta("aborted", "z", [[]], "engine", "addr")
+    pulls["aborted"] = mooncake.PullReqMeta("aborted", "z", [[]], "engine", "addr", producer_tp_size=2)
     asyncio.run(worker.receive_kv_from_single_worker("addr", pulls))
     assert not worker.finished_recving_reqs
     assert pulls["a"].pull_tasks_count == 1
@@ -2031,6 +2059,7 @@ def test_throttled_cancel_after_producer_retirement(
         pulls.pop(active.request_id)
     for pull in pulls.values():
         pull.pull_tasks_count = 1
+        pull.producer_tp_size = 1
 
     receiver.kv_caches_base_addr = [2000]
     receiver.block_len_per_layer = receiver.kv_block_len_per_layer = [8]
@@ -2064,6 +2093,7 @@ def test_throttled_cancel_after_producer_retirement(
         elif retirement == "abort":
             abort = mooncake.MooncakeConnectorMetadata()
             abort.reqs_not_processed.add(tid)
+            abort.aborted_req_ids.add("retired")
             await producer.record_send_reqs(abort)
         assert tid not in producer.reqs_need_send
         assert (tid in producer._retired_transfers) == (retirement != "unknown")
@@ -2087,8 +2117,8 @@ def test_cleanup_failure_only_affects_unconfirmed_data(mooncake, receiver, monke
     status = mooncake.MooncakeXferResponseStatus
     response = mooncake.MooncakeXferResponse
     pulls = {
-        "live": mooncake.PullReqMeta("live", "x", [[], [0]], "e", "addr", pull_tasks_count=1),
-        "cleanup": mooncake.PullReqMeta("cleanup", "y", [[]], "e", "addr", pull_tasks_count=1),
+        "live": mooncake.PullReqMeta("live", "x", [[], [0]], "e", "addr", producer_tp_size=2, pull_tasks_count=1),
+        "cleanup": mooncake.PullReqMeta("cleanup", "y", [[]], "e", "addr", producer_tp_size=2, pull_tasks_count=1),
     }
     messages = []
     if last in ("legacy", "terminal", "socket"):
@@ -2145,8 +2175,8 @@ def test_cleanup_setup_failure_does_not_block_another_engine(mooncake, receiver,
 
     async def run():
         await receiver._start_load_kv({
-            "stale": {"old": mooncake.PullReqMeta("old", "x", [], "stale", "addr")},
-            "active": {"live": mooncake.PullReqMeta("live", "y", [[0]], "active", "addr")},
+            "stale": {"old": mooncake.PullReqMeta("old", "x", [], "stale", "addr", producer_tp_size=2)},
+            "active": {"live": mooncake.PullReqMeta("live", "y", [[0]], "active", "addr", producer_tp_size=2)},
         })
         await asyncio.sleep(0)
         assert await receiver.fetch_finished_recving_reqs() == {"live"}
@@ -2960,6 +2990,119 @@ def _allocate_pd(connector, req, i, tokens):
     connector.update_state_after_alloc(req, blocks, tokens)
 
 
+@pytest.mark.parametrize("overlap", [False, True])
+def test_sampling_siblings_and_independent_source_share_batch(mooncake, sender, receiver, overlap):
+    worker, source, transfer = sender
+    worker._step5_pd = False
+    worker._step5_aux = None
+    other = mooncake.SendBlockMeta("p-other", "y", [[3]], asyncio.Event())
+    other.ready.set()
+    worker.reqs_need_send["y"] = other
+    scheduler = _pd_scheduler(mooncake, "kv_consumer", 4, model="glm5")
+    for key, tid, block in [("a", "x", 2), ("b", "x", 2 if overlap else 3), ("other", "y", 1)]:
+        child = _pd_request(key)
+        child.request_id = key
+        child.kv_transfer_params["transfer_id"] = tid
+        scheduler.on_new_request(child)
+        assert scheduler.get_num_new_matched_tokens(child, 0) == (5, True)
+        _allocate_pd(scheduler, child, block - 1, 5)
+    pulls = scheduler.build_connector_meta(SimpleNamespace()).reqs_to_recv["remote"]
+    assert set(pulls) == {"a", "b", "other"}
+
+    async def run():
+        response = await transfer(0, {
+            k: (v.transfer_id, v.local_block_ids) for k, v in pulls.items()
+        }, tp_size=1)
+        assert set(response.ok_reqs) == ({"other"} if overlap else set(pulls))
+        assert set(response.err_reqs or ()) == ({"a", "b"} if overlap else set())
+        if not overlap:
+            for pull in pulls.values():
+                pull.pull_tasks_count = 1
+            assert receiver.process_pulling_result(response, pulls)
+            assert await receiver.fetch_finished_recving_reqs() == set(pulls)
+            assert not await receiver.fetch_finished_recving_reqs()
+        worker._send_blocks.assert_called_once()
+        _, src, dst, _ = worker._send_blocks.call_args.args
+        assert sorted(zip(src, dst)) == ([(1048, 2016)] if overlap else
+                                         [(1016, 2032), (1016, 2048), (1048, 2016)])
+        assert source.sent == int(not overlap) and other.sent == 1
+        assert await worker.fetch_finished_sending_reqs() == (
+            {"p-other"} if overlap else {"p", "p-other"})
+        assert not await worker.fetch_finished_sending_reqs()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_non_owner_abort_preserves_producer_and_worker_poll(mooncake, sender, published):
+    worker, source, transfer = sender
+    worker._step5_pd = False
+    worker._step5_aux = None
+    if not published:
+        source.ready.clear()
+        source.local_block_ids = []
+    scheduler = _pd_scheduler(mooncake, "kv_producer", 4, model="glm5")
+    duplicate = _pd_request(1, producer=True)
+    duplicate.kv_transfer_params["transfer_id"] = "x"
+    duplicate.status = mooncake.RequestStatus.FINISHED_ABORTED
+    scheduler.on_new_request(duplicate)
+    assert scheduler.request_finished_all_groups(duplicate, ()) == (False, None)
+    meta = scheduler.build_connector_meta(SimpleNamespace())
+    assert meta.aborted_req_ids == {duplicate.request_id}
+
+    async def run():
+        worker.sender_loop = asyncio.get_running_loop()
+        waiting = None
+        if not published:
+            waiting = asyncio.create_task(transfer(tp_size=1))
+            await asyncio.sleep(0)
+            assert source.waiters == {0: 1}
+        recorded = asyncio.Event()
+        record = worker.record_send_reqs
+
+        async def observe(*args):
+            try:
+                await record(*args)
+            finally:
+                recorded.set()
+
+        worker.record_send_reqs = observe
+        worker.start_load_kv(meta)
+        await asyncio.wait_for(recorded.wait(), timeout=2)
+        for _ in range(2):
+            assert not await worker.fetch_finished_sending_reqs()
+        assert worker.reqs_need_send["x"] is source
+        assert source.ready.is_set() == published
+        if not published:
+            assert not waiting.done() and source.waiters == {0: 1}
+            publish = mooncake.MooncakeConnectorMetadata()
+            publish.reqs_to_send[source.p_req_id] = ("x", [[1]])
+            await worker.record_send_reqs(publish)
+        result = await asyncio.wait_for(waiting or transfer(tp_size=1), timeout=2)
+        assert result.ok_reqs == ["d"]
+        assert await worker.fetch_finished_sending_reqs() == {"p"}
+        assert not await worker.fetch_finished_sending_reqs()
+
+    asyncio.run(run())
+
+
+def test_step5_first_batch_filter_does_not_hide_another_route_or_attempt(mooncake):
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4)
+    for i, (host, attempt) in enumerate([("one", "a"), ("two", "a"), ("one", "b")]):
+        req = _pd_request(i)
+        req.kv_transfer_params.update(transfer_id="same", transfer_attempt_id=attempt,
+                                      remote_bootstrap_addr=f"http://{host}")
+        connector.on_new_request(req)
+        assert connector.get_num_new_matched_tokens(req, 0) == (5, True)
+        _allocate_pd(connector, req, i, 5)
+        batch = connector.build_connector_meta(SimpleNamespace(finished_req_ids=set()))
+        pull = batch.reqs_to_recv["remote"][req.request_id]
+        assert pull.remote_bootstrap_addr == f"http://{host}"
+        assert pull.transfer_id == mooncake._step5_wire_id(req.kv_transfer_params)
+    assert not connector.connector_scheduler._dispatched_pulls
+    assert not connector.connector_scheduler._queued_pulls
+
+
 @pytest.mark.parametrize("finish", ["ack", "cancel", "preempt"])
 def test_step5_transfer_id_has_one_producer_until_cleanup(mooncake, finish):
     connector = _pd_scheduler(mooncake, "kv_producer", 4)
@@ -3326,7 +3469,7 @@ def test_cancelled_receive_timeout_after_send_is_not_a_bootstrap_failure(
     mooncake, receiver, monkeypatch,
 ):
     receiver._step5_pd = True
-    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", pull_tasks_count=1)
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", producer_tp_size=2, pull_tasks_count=1)
     pull.cancelled = True
     sock = AsyncMock()
     sock.setsockopt = Mock()
@@ -3343,7 +3486,7 @@ def test_cancelled_receive_timeout_after_send_is_not_a_bootstrap_failure(
 @pytest.mark.parametrize("retired_first", [False, True])
 def test_cancelled_pull_waits_for_every_sender(mooncake, receiver, monkeypatch, retired_first):
     receiver._step5_pd = True
-    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", pull_tasks_count=2)
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", producer_tp_size=2, pull_tasks_count=2)
     pull.cancelled = True
     status = mooncake.MooncakeXferResponseStatus
     reply = mooncake.MooncakeXferResponse
@@ -3385,7 +3528,7 @@ def test_cancelled_pull_waits_for_every_sender(mooncake, receiver, monkeypatch, 
 @pytest.mark.parametrize("bad", ["duplicate", "unknown", "overlap", "missing", "replay", "transport"])
 def test_retirement_requires_a_distinct_confirmed_reply(mooncake, receiver, monkeypatch, bad):
     receiver._step5_pd = True
-    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", pull_tasks_count=2)
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", producer_tp_size=2, pull_tasks_count=2)
     pull.cancelled = True
     status = mooncake.MooncakeXferResponseStatus
     reply = mooncake.MooncakeXferResponse
@@ -3412,7 +3555,7 @@ def test_retirement_requires_a_distinct_confirmed_reply(mooncake, receiver, monk
 
 def test_late_cancel_releases_retired_pull_without_hiding_missing_live_kv(mooncake, receiver):
     receiver._step5_pd = True
-    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", pull_tasks_count=1)
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", producer_tp_size=2, pull_tasks_count=1)
     response = mooncake.MooncakeXferResponse(
         mooncake.MooncakeXferResponseStatus.FINISH, err_reqs=["d"], retired_reqs=["d"],
     )
@@ -4035,7 +4178,7 @@ def test_receive_kv_selects_matching_remote_pp_workers(mooncake):
         calls.append((worker_addr, pull_metas))
 
     worker.receive_kv_from_single_worker = receive
-    pull_meta = mooncake.PullReqMeta("request", "x", [[0]], "engine", "addr")
+    pull_meta = mooncake.PullReqMeta("request", "x", [[0]], "engine", "addr", producer_tp_size=2)
     pull_metas = {"request": pull_meta}
 
     async def run():
@@ -4330,7 +4473,7 @@ def test_transfer_rejects_block_ids_at_or_above_capacity(
     worker = _worker(mooncake, blocks_first=False)
     worker._physical_blocks_per_logical_kv_block = kernel_ratio
     worker.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())]
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object.__new__(mooncake.MLAAttentionSpec))]
     )
     local, remote = _single_group_regions(mooncake)
     local = [replace(local[0], num_blocks=2)]
@@ -4447,7 +4590,8 @@ def _mamba_spec(mooncake, *, padded=False):
 
 
 def _mamba_worker(
-    mooncake, name, spec, *, tp_size=1, num_blocks=4, wrapped=False, kernel_ratio=1
+    mooncake, name, spec, *, tp_size=1, num_blocks=4, wrapped=False, kernel_ratio=1,
+    tp_rank=0,
 ):
     from vllm.v1.kv_cache_interface import (
         KVCacheTensor,
@@ -4456,7 +4600,7 @@ def _mamba_worker(
     )
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    worker = _worker(mooncake, blocks_first=False, tp_size=tp_size, tp_rank=0)
+    worker = _worker(mooncake, blocks_first=False, tp_size=tp_size, tp_rank=tp_rank)
     worker._has_mamba = True
     raw = torch.zeros(num_blocks * spec.page_size_bytes, dtype=torch.int8)
     placement = KVCacheTensor(
@@ -4475,6 +4619,7 @@ def _mamba_worker(
     worker._layer_specs[name] = spec
     worker._layer_group_indices[name] = 0
     worker._physical_blocks_per_logical_kv_block = kernel_ratio
+    worker.block_size = worker.transfer_topo.block_size
     worker.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[SimpleNamespace(kv_cache_spec=group_spec)]
     )
@@ -4602,3 +4747,35 @@ def test_mamba_guard_premise_tp_ratio_detects_heterogeneous_tp(mooncake):
     worker, _ = _mamba_worker(mooncake, name, spec, tp_size=2)
     assert worker.transfer_topo.tp_ratio(1) != 1
     assert worker.transfer_topo.tp_ratio(2) == 1
+
+
+@pytest.mark.parametrize("ratio", [1, 2, 8, 17])
+@pytest.mark.parametrize("ids", [[], [0], [338], [1, 2, 3]])
+def test_kpool_tail_pd_preserves_state_page_ids(mooncake, ratio, ids):
+    def spec(cls):
+        return object.__new__(cls)
+
+    mla = spec(mooncake.MLAAttentionSpec)
+    tail = spec(mooncake.KpoolTailSpec)
+    mamba = spec(mooncake.MambaSpec)
+    wrapped_tail = spec(mooncake.UniformTypeKVCacheSpecs)
+    object.__setattr__(wrapped_tail, "kv_cache_specs", {"tail": tail})
+    worker = object.__new__(mooncake.MooncakeConnectorWorker)
+    worker.shutdown = lambda: None
+    worker._physical_blocks_per_logical_kv_block = ratio
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[
+        SimpleNamespace(kv_cache_spec=s) for s in [mla, tail, mamba, wrapped_tail]
+    ])
+    result = worker._logical_to_kernel_block_ids([list(ids) for _ in range(4)])
+    expanded = [block * ratio + j for block in ids for j in range(ratio)]
+    assert result == [expanded, ids, ids, ids]
+
+
+def test_pd_rejects_mixed_kernel_and_state_page_ids(mooncake):
+    mixed = object.__new__(mooncake.UniformTypeKVCacheSpecs)
+    object.__setattr__(mixed, "kv_cache_specs", {
+        "mla": object.__new__(mooncake.MLAAttentionSpec),
+        "tail": object.__new__(mooncake.KpoolTailSpec),
+    })
+    with pytest.raises(ValueError, match="mixes"):
+        mooncake._uses_kernel_block_ids(mixed)
