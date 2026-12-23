@@ -93,7 +93,11 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self._lookup = None
         self._packed = None
 
-    def bind(self, weights, embedding, head):
+    @property
+    def chunk_limit(self):
+        return 16 if self._packed is not None and self._packed._ws.max_bs >= 16 else 8
+
+    def bind(self, weights, embedding, head, *, max_batch=8):
         if any(
             x.shape[0] < 248320 or x.shape[1:] != (2048,) or x.dtype != torch.bfloat16
             for x in (embedding, head)
@@ -119,7 +123,9 @@ class Qwen4DSpine2DraftModel(nn.Module):
         if self._lookup is not None:
             from .packed import pack
 
-            self._packed = pack(self.config, weights, self.embedding, self.head)
+            self._packed = pack(
+                self.config, weights, self.embedding, self.head, max_batch=max_batch
+            )
             if self._packed is not None:
                 logger.info("DSpine2 packed draft BF16 active")
                 return
@@ -420,7 +426,10 @@ class Qwen4DSpine2DraftModel(nn.Module):
             # and every output is cloned on the same stream before the next replay.
             pool = torch.cuda.graph_pool_handle()
             stream = torch.cuda.Stream(device=input_ids.device)
-            for size in range(min(n, 8), 0, -1):
+            sizes = list(range(min(n, 8), 0, -1))
+            if n >= 16 and self.chunk_limit == 16:
+                sizes.insert(0, 16)
+            for size in sizes:
                 if size > n or size in self._full:
                     continue
                 buf = [
@@ -495,7 +504,14 @@ class Qwen4DSpine2DraftModel(nn.Module):
             from .packed import propose
 
             return propose(
-                self._packed, QSA_LAYERS, input_ids, positions, last, aux, qsa_memory, gdn_memory
+                self._packed,
+                QSA_LAYERS,
+                input_ids,
+                positions,
+                last,
+                aux,
+                qsa_memory,
+                gdn_memory,
             )
         anchor = self.embed_input_ids(input_ids)
         h, context = self.entry(anchor, last, aux)

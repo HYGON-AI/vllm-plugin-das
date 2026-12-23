@@ -31,6 +31,10 @@ def _chunks(n, limit, *, exact_graphs=False):
     start = 0
     while start < n:
         size = min(limit, n - start)
+        # Only one extra graph above eight. A 9..15 tail needs two smaller
+        # replays so no request is padded or evaluated through the eager path.
+        if 8 < size < 16:
+            size = 8
         if not exact_graphs:
             size = 1 << (size.bit_length() - 1)
         yield slice(start, start + size)
@@ -60,7 +64,12 @@ class DSpine2Speculator(DraftModelSpeculator):
         draft = Qwen4DSpine2DraftModel(vllm_config=self.vllm_config)
         path = Path(self.draft_model_config.model) / "model.safetensors"
         weights = load_file(str(path), device=str(self.device))
-        draft.bind(weights, lm.model.embed_tokens.weight, lm.lm_head.weight)
+        draft.bind(
+            weights,
+            lm.model.embed_tokens.weight,
+            lm.lm_head.weight,
+            max_batch=16 if self.max_num_reqs >= 16 else 8,
+        )
         if _tail_graph_enabled(self.device):
             props = torch.cuda.get_device_properties(self.device)
             if getattr(props, "gcnArchName", "").split(":")[0] == "gfx936":
@@ -68,7 +77,7 @@ class DSpine2Speculator(DraftModelSpeculator):
 
                 self._read_qsa = read
                 self._exact_graphs = draft._lookup is not None
-                self._chunk_limit = 8
+                self._chunk_limit = draft.chunk_limit
         return draft.eval()
 
     def set_attn(

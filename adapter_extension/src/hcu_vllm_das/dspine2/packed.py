@@ -7,7 +7,7 @@ import torch
 from torch.nn import functional as F
 
 
-def pack(config, weights, embedding, head):
+def pack(config, weights, embedding, head, *, max_batch=8):
     if find_spec(f"{__package__}.dspine_local") is None:
         return None
     from .dspine_local.model import Qwen4DSpine2DraftModel
@@ -20,7 +20,7 @@ def pack(config, weights, embedding, head):
     if draft.cfg != type(draft.cfg)():
         return None
     draft.load_weights(weights.items())
-    draft.bind_target_vocab_and_pack(embedding, head, use_fp8=False, max_bs=8)
+    draft.bind_target_vocab_and_pack(embedding, head, use_fp8=False, max_bs=max_batch)
     return draft
 
 
@@ -44,8 +44,10 @@ def compact(prefix, valid):
 def propose(draft, layers, input_ids, positions, last, aux, qsa_memory, gdn_memory):
     n = len(input_ids)
     # The graph holds workspace addresses. Never grow that workspace after capture.
-    if not 1 <= n <= 8:
-        raise ValueError("DSpine2 packed draft requires a batch of 1 to 8")
+    if not (1 <= n <= 8 or n == 16) or n > draft._ws.max_bs:
+        raise ValueError(
+            "DSpine2 batch must fit the packed workspace and be 1..8 or 16"
+        )
     k, v, slots, counts = {}, {}, {}, {}
     for j in layers:
         k[j], v[j], slots[j], counts[j] = compact(*qsa_memory(j))

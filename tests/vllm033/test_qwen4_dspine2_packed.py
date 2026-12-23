@@ -40,7 +40,7 @@ def test_packed_gdn_valid_and_output_lifetime():
         assert kwargs["qsa_sel_slots"][23][1, :4].tolist() == [4, 5, 6, 7]
         return buf, None, None
 
-    draft = NS(forward_draft_step=forward)
+    draft = NS(forward_draft_step=forward, _ws=NS(max_bs=8))
     out = packed.propose(
         draft,
         [23],
@@ -55,10 +55,20 @@ def test_packed_gdn_valid_and_output_lifetime():
     assert out.eq(1).all()
 
 
-@pytest.mark.parametrize("n", [0, 9])
-def test_packed_workspace_must_not_resize(n):
+@pytest.mark.parametrize("n,capacity", [(0, 8), (9, 16), (15, 16), (16, 8), (17, 16)])
+def test_packed_workspace_must_not_resize(n, capacity):
+    draft = NS(_ws=NS(max_bs=capacity))
     with pytest.raises(ValueError, match="batch"):
-        packed.propose(None, [], torch.ones(n), None, None, None, None, None)
+        packed.propose(draft, [], torch.ones(n), None, None, None, None, None)
+
+
+def test_packed_wide_batch_keeps_seven_proposals():
+    buf = torch.arange(16 * 7).view(16, 7)
+    draft = NS(_ws=NS(max_bs=16), forward_draft_step=lambda **kw: (buf, None, None))
+    ids = torch.arange(16)
+    out = packed.propose(draft, [], ids, ids, None, None, None, {})
+    assert torch.equal(out, buf)
+    assert out.data_ptr() != buf.data_ptr()
 
 
 def test_plain_wheel(monkeypatch):

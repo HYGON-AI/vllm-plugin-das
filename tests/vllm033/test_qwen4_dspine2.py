@@ -410,10 +410,13 @@ def test_dspine2_lookup_ragged_strides():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU replay")
-def test_draft_graph_shared_pool_dynamic_inputs():
+@pytest.mark.parametrize("wide", [False, True])
+def test_draft_graph_shared_pool_dynamic_inputs(wide):
     cfg = NS(speculative_config=NS(draft_model_config=NS(hf_config=None)))
     model = Qwen4DSpine2DraftModel(vllm_config=cfg)
     model._lookup = object()
+    if wide:
+        model._packed = NS(_ws=NS(max_bs=16))
 
     def compute(tokens, pos, *, last, aux, qsa_memory, gdn_memory):
         result = tokens + pos + last + aux
@@ -427,7 +430,8 @@ def test_draft_graph_shared_pool_dynamic_inputs():
 
     model._compute = compute
     results = []
-    for step, n in enumerate((8, 1, 4, 2, 8, 3, 5, 6, 7, 1, 8)):
+    limit = 16 if wide else 8
+    for step, n in enumerate((limit, 1, 4, 2, 8, 3, 5, 6, 7, 1, limit)):
         a = torch.arange(n, device="cuda") + step
         data = a[:, None].expand(-1, 64 - step).contiguous()
         kw = {
@@ -437,7 +441,7 @@ def test_draft_graph_shared_pool_dynamic_inputs():
             "gdn_memory": {i: (a + i, a * i) for i in GDN_LAYERS},
         }
         results.append((compute(a, a, **kw), model(a, a, **kw, capture_tail=step == 0)))
-    assert set(model._full) == set(range(1, 9))
+    assert set(model._full) == set(range(1, 9)) | {limit}
     for expected, actual in results:
         torch.testing.assert_close(actual, expected)
 
@@ -486,4 +490,15 @@ def test_exact_draft_graph_chunks_cover_ragged_batches():
     for n in range(129):
         chunks = list(_chunks(n, 8, exact_graphs=True))
         assert len(chunks) == (n + 7) // 8
+        assert [i for s in chunks for i in range(s.start, s.stop)] == list(range(n))
+
+
+def test_packed_wide_graph_chunks_cover_ragged_batches():
+    from hcu_vllm_das.dspine2.speculator import _chunks
+
+    for n in range(129):
+        chunks = list(_chunks(n, 16, exact_graphs=True))
+        sizes = [s.stop - s.start for s in chunks]
+        assert sizes.count(16) == n // 16
+        assert all(1 <= k <= 8 or k == 16 for k in sizes)
         assert [i for s in chunks for i in range(s.start, s.stop)] == list(range(n))

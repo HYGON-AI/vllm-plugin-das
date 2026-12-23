@@ -85,7 +85,8 @@ can change proposals compared with recomputing the entire prompt.
 On gfx936 the default drafter processes up to eight requests per chunk. With
 contiguous vocabulary rows, Triton kernels reduce gathered embeddings
 and score candidate IDs. During profiling the draft captures each batch
-size from one to the profiled limit, sharing a scratch pool. The runner replays
+size from one to eight up to the profiled limit, sharing a scratch pool.
+The optional packed build can also capture a 16-request graph. The runner replays
 them serially and copies each result before the next replay. Target QSA page selection
 and state gathers stay outside these graphs. For E5M2 KV with 2051
 indices per request and a batch context above 2048 tokens, the drafter
@@ -114,7 +115,11 @@ python -m pip install --no-deps --force-reinstall dist-dspine2/hcu_vllm_das_plug
 
 The packed implementation activates on gfx936 with the standard b8 geometry,
 contiguous BF16 vocabulary weights and draft replay enabled.
-Groups have at most eight requests with seven proposals per request.
+When the runner supports at least 16 requests, the packed draft reserves
+workspace for 16 before capture. It runs full groups of 16, then splits the
+remainder into groups of at most eight without padding. Each request still
+gets seven proposals. The extra graph and workspace can reduce available KV
+memory, so measure queueing as well as throughput at the target concurrency.
 For the W8A8 target the native vLLM argument
 `--hf-overrides '{"head_dtype":"float32"}'` selects FP32 output logits.
 This option does not change the BF16 draft weights.
