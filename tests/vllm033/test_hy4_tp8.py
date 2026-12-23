@@ -10,18 +10,19 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[2] / "experiments/hy4_tp8/serve_tp8.sh"
 
 
-@pytest.mark.parametrize("options", [
-    [],
-    ["--enforce-eager"],
-    ["--speculative-config", '{"method": "dfly", "num_speculative_tokens": 5}'],
+@pytest.mark.parametrize("options, wants_dfly", [
+    ([], False),
+    (["--enforce-eager"], False),
+    (["--speculative-config", '{"method": "dfly", "num_speculative_tokens": 5}'], True),
 ])
-def test_installed_tp8_launch(tmp_path, options):
+def test_installed_tp8_launch(tmp_path, options, wants_dfly):
     cli = tmp_path / "vllm"
     cli.write_text("""#!/bin/bash
 set -eu
 test "$VLLM_PLUGINS" = hcu_adapter
 test -z "${PYTHONPATH-}"
 echo "$HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES"
+echo "${HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS-}"
 printf '%s\n' "$@"
 """)
     cli.chmod(0o755)
@@ -29,8 +30,10 @@ printf '%s\n' "$@"
     output = subprocess.check_output(
         ["bash", SCRIPT, *options], cwd=tmp_path, env=env, text=True,
     )
-    caps, *args = output.splitlines()
-    assert {"hy4-tp8", "hy4-dfly"} <= set(caps.split(","))
+    caps, extensions, *args = output.splitlines()
+    assert {"hy4-ct-w4a8", "hy4-vl", "hy4-tp8"} <= set(caps.split(","))
+    assert ("hy4-dfly" in caps.split(",")) is wants_dfly
+    assert extensions == "das_hcu_hy4_tp8"
     assert args[args.index("--quantization") + 1] == "hcu_hy4_tp8_w4a8"
     assert "--hf-overrides" not in args
     config = json.loads(args[args.index("--compilation-config") + 1])

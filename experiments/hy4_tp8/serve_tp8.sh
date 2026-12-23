@@ -3,7 +3,16 @@ set -euo pipefail
 
 export HCU_ADAPTER_HOST=vllm
 export VLLM_PLUGINS=hcu_adapter
-export HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES=hy4-ct-w4a8,hy4-vl,hy4-tp8,hy4-dfly
+required_capabilities=hy4-ct-w4a8,hy4-vl,hy4-tp8
+for ((index=1; index <= $#; index++)); do
+  if [[ "${!index}" == --speculative-config ]]; then
+    next=$((index + 1))
+    if [[ "${!next-}" =~ "method"[[:space:]]*:[[:space:]]*"dfly" ]]; then
+      required_capabilities+=,hy4-dfly
+    fi
+  fi
+done
+export HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES="$required_capabilities"
 export HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS=das_hcu_hy4_tp8
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
