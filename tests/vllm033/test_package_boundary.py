@@ -62,6 +62,7 @@ EXPECTED_ENTRY_POINTS = {
         "das_hcu_hy4_dfly": "hcu_vllm_das.hy4_dfly_activation:extension_spec",
         "das_hcu_hy4_hisparse": "hcu_vllm_das.hy4_hisparse:extension_spec",
         "das_hcu_hy4_vl": "hcu_vllm_das.hy4_vl_activation:extension_spec",
+        "das_hcu_hy4_tp8": "hcu_vllm_das.hy4_tp8_activation:extension_spec",
         "das_hcu_hy4_pcp_dfly": "hcu_vllm_das.hy4_pcp_dfly_activation:extension_spec",
         "das_hcu_hy4_static": "hcu_vllm_das.hy4_static_activation:extension_spec",
         "das_hcu_wo_a_token_major": "hcu_vllm_das.wo_a_token_major:extension_spec",
@@ -160,6 +161,9 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
         names = set(archive.namelist())
         prefill_kernel = "hcu_vllm_das/parallel/minimax31_prefill_triton.py"
         assert prefill_kernel in names
+        assert "hcu_vllm_das/hy4_tp8_activation.py" in names
+        assert "hcu_vllm_das/models/hy4_standard/tp8.py" in names
+        assert "hcu_vllm_das/models/hy4_standard/tp8_graph.py" in names
         assert "hcu_vllm_das/qwen4_gdn_replay.py" in names
         assert "hcu_vllm_das/csrc/qwen4_gdn_replay.hip" in names
         assert "hcu_vllm_das/attention/qwen4_graph_dispatch.py" in names

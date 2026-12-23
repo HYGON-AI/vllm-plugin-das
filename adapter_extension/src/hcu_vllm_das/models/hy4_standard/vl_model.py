@@ -144,7 +144,12 @@ class HYV4VLForConditionalGeneration(
         raise ValueError(f"Unsupported HYV4 VL modality: {modality}")
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        role = validate_vl_runtime(vllm_config)
+        if vllm_config.model_config.quantization == "hcu_hy4_tp8_w4a8":
+            from .tp8 import validate_tp8
+
+            role = validate_tp8(vllm_config)
+        else:
+            role = validate_vl_runtime(vllm_config)
         super().__init__()
         self._hy4_role = role
         self.model_config = vllm_config.model_config
@@ -153,6 +158,10 @@ class HYV4VLForConditionalGeneration(
         enabled = any(
             self.multimodal_config.get_limit_per_prompt(m) for m in ("image", "video")
         )
+        if role == "standalone_tp8":
+            if enabled:
+                raise ValueError("HY4 TP8 supports text only")
+            self.language_model_architecture = "HYV4TP8ForCausalLM"
         with self._mark_tower_model(vllm_config, {"image", "video"}):
             self.visual = None
             if enabled:
@@ -275,6 +284,9 @@ class HYV4VLForConditionalGeneration(
         return self.language_model.compute_logits(hidden_states)
 
     def get_model_state_cls(self):
+        if self._hy4_role == "standalone_tp8":
+            from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+            return DefaultModelState
         if self._hy4_role == "producer":
             from .pcp_model_state import HYV4PCPProducerModelState
             return HYV4PCPProducerModelState

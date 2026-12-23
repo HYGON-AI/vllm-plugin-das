@@ -175,6 +175,11 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
         if family == "hy_v4":
             from ..hy4_standard.decode_graph import requested
             decode_graph = requested(target, parallel)
+            if decode_graph and target.quantization == "hcu_hy4_tp8_w4a8":
+                if self.enforce_eager is None:
+                    self.enforce_eager = True
+                if self.num_speculative_tokens is None:
+                    self.num_speculative_tokens = 5
             if not target.enforce_eager and not (decode_graph and self.enforce_eager is True):
                 raise ValueError("Standard HY4 DFly on stock Core requires explicit eager execution")
             from ..hy4_standard.pd_policy import is_standard_vl_target
@@ -251,7 +256,12 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
             raise ValueError("DFly draft weights must come from the target checkpoint")
         if self.quantization not in (None, target.quantization):
             raise ValueError("DFly must preserve checkpoint quantization")
-        if target.quantization not in (None, "fp8", "compressed-tensors", "hcu_hy4_ct_w4a8") and not (
+        checkpoint_quant = target.quantization
+        if family == "hy_v4" and checkpoint_quant == "hcu_hy4_tp8_w4a8":
+            if not decode_graph or n != 5 or self.rejection_sample_method != "standard":
+                raise ValueError("TP8 Graph requires standard DFly5 verification")
+            checkpoint_quant = "compressed-tensors"
+        if checkpoint_quant not in (None, "fp8", "compressed-tensors", "hcu_hy4_ct_w4a8") and not (
             family == "hy_v4" and target.quantization == "hcu_hy4_channel_fp8"
         ):
             raise ValueError("Unsupported HCU DFly target quantization")
@@ -265,7 +275,7 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
                 from ...quantization.hy4_ct_policy import accepts_checkpoint
                 from ...quantization.hy4_channel_fp8 import HcuHY4ChannelFP8Config
                 recipe = target.model_arch_config.quantization_config
-                if not (accepts_checkpoint(recipe, target.quantization, target.hf_config)
+                if not (accepts_checkpoint(recipe, checkpoint_quant, target.hf_config)
                         or HcuHY4ChannelFP8Config.override_quantization_method(
                             recipe, target.quantization, target.hf_config)
                         == HcuHY4ChannelFP8Config.get_name()):
