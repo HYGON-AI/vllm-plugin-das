@@ -873,19 +873,7 @@ def test_mixed_source_admission_and_id_reuse(setup):
     worker.step(batch, {"mtp": NS(block_table=None)}, None)
 
 
-@pytest.mark.parametrize("async_mode", [False, True])
-@pytest.mark.parametrize("with_short", [False, True])
-@pytest.mark.parametrize(
-    "long_prefix,capacity,repair",
-    [
-        ("split", 131, False),
-        ("split", 132, True),
-        ("combined", 68, False),
-        ("combined", 69, True),
-    ],
-    indirect=["long_prefix"],
-)
-def test_cow_admission_progress(long_prefix, async_mode, with_short, capacity, repair):
+def _admission_scheduler(long_prefix, async_mode, capacity, reserve_full, watermark):
     from vllm.config import SchedulerConfig
     from vllm.v1.core.sched.async_scheduler import AsyncScheduler
     from vllm.v1.core.sched.scheduler import Scheduler
@@ -911,8 +899,8 @@ def test_cow_admission_progress(long_prefix, async_mode, with_short, capacity, r
             max_num_batched_tokens=8192,
             max_num_seqs=64,
             enable_chunked_prefill=True,
-            watermark=0.0,
-            scheduler_reserve_full_isl=True,
+            watermark=watermark,
+            scheduler_reserve_full_isl=reserve_full,
             async_scheduling=async_mode,
         ),
         cache_config=NS(
@@ -969,8 +957,7 @@ def test_cow_admission_progress(long_prefix, async_mode, with_short, capacity, r
     )
     cache = scheduler.kv_cache_manager
     native = cache.get_computed_blocks
-    b.configure_local(cache, num_lookahead_tokens=scheduler.num_lookahead_tokens)
-    b._mark_local_repairs(scheduler)
+    b._configure_local_scheduler(scheduler)
 
     def enqueue(rid, ids):
         r = request(rid, ids)
@@ -994,13 +981,38 @@ def test_cow_admission_progress(long_prefix, async_mode, with_short, capacity, r
     assert (
         not scheduler.running and cache.block_pool.get_num_free_blocks() == capacity - 1
     )
+    return scheduler, native, enqueue, complete
+
+
+@pytest.mark.parametrize("reserve_full", [False, True])
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("with_short", [False, True])
+@pytest.mark.parametrize(
+    "long_prefix,capacity,repair",
+    [
+        ("split", 131, False),
+        ("split", 132, True),
+        ("combined", 68, False),
+        ("combined", 69, True),
+    ],
+    indirect=["long_prefix"],
+)
+def test_cow_admission_progress(
+    long_prefix, async_mode, with_short, capacity, repair, reserve_full
+):
+    scheduler, native, enqueue, complete = _admission_scheduler(
+        long_prefix, async_mode, capacity, reserve_full, watermark=0.0
+    )
+    cache = scheduler.kv_cache_manager
+    _, request = long_prefix
     fork = enqueue("B", [1] * 124032 + [2] * 7040)
     if with_short:
         enqueue("C", [3] * 128)
     _, normal, junction = native(fork)
     step = scheduler.schedule()
     # Core's junction stop depends on which source pages survived eviction.
-    native_chunk = 4352 if len(groups) == 4 else 6528
+    split = len(cache.kv_cache_config.kv_cache_groups) == 4
+    native_chunk = 4352 if split else 6528
     assert step.num_scheduled_tokens.get("B") == (7040 if repair else native_chunk)
     data = step.scheduled_new_reqs[0]
     assert (
@@ -1013,7 +1025,7 @@ def test_cow_admission_progress(long_prefix, async_mode, with_short, capacity, r
         assert data._das_repair_end == 124032 and step.kv_cache_block_copies
     else:
         assert fork.shared_prefix_boundary == junction
-        if len(groups) == 4:
+        if split:
             assert normal == 117504
         assert not hasattr(data, "_das_repair_end") and not step.kv_cache_block_copies
         if with_short:
@@ -1031,3 +1043,56 @@ def test_cow_admission_progress(long_prefix, async_mode, with_short, capacity, r
         complete(scheduler.schedule())
     assert not scheduler.requests and fork.num_computed_tokens == 131072
     assert not fork.num_preemptions
+
+
+@pytest.mark.parametrize("long_prefix", ["split"], indirect=True)
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("reserve_full", [False, True])
+@pytest.mark.parametrize(
+    "capacity,watermark,decoding,repair",
+    [
+        (140, 0.015, True, False),  # 131 free: native 129 + 2 fits, CoW does not.
+        (142, 0.015, True, True),  # CoW 131 + 2 fits exactly.
+        (140, 0.0, True, True),  # No headroom requested.
+        (132, 0.016, False, True),  # No running request: do not charge watermark.
+    ],
+)
+def test_cow_admission_watermark(
+    long_prefix, async_mode, reserve_full, capacity, watermark, decoding, repair
+):
+    scheduler, native, enqueue, complete = _admission_scheduler(
+        long_prefix, async_mode, capacity, reserve_full, watermark
+    )
+    cache = scheduler.kv_cache_manager
+    assert cache.watermark_blocks == (2 if watermark else 0)
+    if decoding:
+        decode = enqueue("D", [4] * 128)
+        decode.max_tokens = 129
+        complete(scheduler.schedule())
+        assert scheduler.running == [decode]
+    assert cache.block_pool.get_num_free_blocks() == capacity - (9 if decoding else 1)
+    fork = enqueue("B", [1] * 124032 + [2] * 7040)
+    enqueue("C", [3] * 128)
+    _, normal, junction = native(fork)
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens.get("B") == (7040 if repair else 6528)
+    data = next(r for r in step.scheduled_new_reqs if r.req_id == "B")
+    assert fork._das_repaired_tail is repair
+    if repair:
+        assert data._das_repair_end == fork._das_local_hit == 124032
+        assert step.kv_cache_block_copies
+    else:
+        assert normal == fork._das_local_hit == data.num_computed_tokens == 121856
+        assert fork.shared_prefix_boundary == junction
+        assert not hasattr(data, "_das_repair_end") and not step.kv_cache_block_copies
+    short_turn = None
+    for turn in range(1, 132):
+        if "C" in step.num_scheduled_tokens:
+            assert not decoding or "D" in step.num_scheduled_tokens
+            short_turn = turn
+        complete(step)
+        if not scheduler.requests:
+            break
+        step = scheduler.schedule()
+    assert short_turn == (2 if repair else 3)
+    assert not scheduler.requests and not fork.num_preemptions

@@ -308,7 +308,7 @@ def local_for_cache(config, kv_config):
     return _local_layout(kv_config, *resolve_kv_cache_block_sizes(kv_config, config))
 
 
-def configure_local(cache, *, num_lookahead_tokens=0):
+def configure_local(cache, *, num_lookahead_tokens=0, has_scheduled_reqs=None):
     """Probe the *source* lookahead hash only at a proven text junction.
 
     The previous Core hash covers the salt and all preceding tokens. Verify
@@ -488,6 +488,16 @@ def configure_local(cache, *, num_lookahead_tokens=0):
                 apply_admission_cap=True,
                 prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
             )
+            # Match KVCacheManager.allocate_slots: the first admission is
+            # exempt, even with a nonzero watermark. Scheduler.running may
+            # be replaced or grow between admissions in the same step.
+            if (
+                cache.watermark_blocks
+                and has_scheduled_reqs is not None
+                and has_scheduled_reqs()
+                and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            ):
+                required += cache.watermark_blocks
             if required > cache.block_pool.get_num_free_blocks():
                 return normal
             request._das_local_hit = end
@@ -526,6 +536,15 @@ def _mark_local_repairs(scheduler):
     scheduler._update_after_schedule = update
 
 
+def _configure_local_scheduler(scheduler):
+    configure_local(
+        scheduler.kv_cache_manager,
+        num_lookahead_tokens=scheduler.num_lookahead_tokens,
+        has_scheduled_reqs=lambda: bool(scheduler.running),
+    )
+    _mark_local_repairs(scheduler)
+
+
 def install():
     from vllm.v1.core.sched.scheduler import Scheduler
 
@@ -541,10 +560,7 @@ def install():
                 raise ValueError("DMTP repair requires a common hit boundary")
             configure_cache(self.kv_cache_manager)
         elif local_for_cache(self.vllm_config, self.kv_cache_manager.kv_cache_config):
-            configure_local(
-                self.kv_cache_manager, num_lookahead_tokens=self.num_lookahead_tokens
-            )
-            _mark_local_repairs(self)
+            _configure_local_scheduler(self)
 
     setup._das_boundary = True
     Scheduler.__init__ = setup
