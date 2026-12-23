@@ -1,5 +1,9 @@
 # Qwen3-VL-8B-Instruct on gfx946
 
+For the DTK 1222 build, see [phase GEMM with native small-M text projections](qwen3_vl_phase_gemm.md).
+
+## NN launcher
+
 Use this optional rocBLAS profile for single-card BF16 inference with DTK 27.04 and
 vLLM 0.28.1. Reinstall the plugin to register the launcher. Keep the rest
 of your usual serve arguments.

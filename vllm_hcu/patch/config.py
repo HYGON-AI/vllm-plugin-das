@@ -28,6 +28,7 @@ _FEATURE_FIELDS = (
     "vision_rope",
     "vision_bias",
     "qwen3_vl_mlp",
+    "qwen3_vl_phase_gemm",
     "glm53_kda_cp_head_shard",
     "glm53_pcp_mtp_sync",
     "dp_int8_allgather",
@@ -43,6 +44,7 @@ _FEATURE_FIELDS = (
 # Enumerate booleans explicitly so inserting a feature field cannot silently
 # drop qwen4_exp_hc_sp, enable_dsa_cache_layer_split, or dp_int8_allgather.
 _BOOLEAN_FIELDS = (
+    "qwen3_vl_phase_gemm",
     "enable_lightly_cp",
     "enable_lightly_cplb",
     "enable_custom_sp",
@@ -128,6 +130,8 @@ class HcuFeatureConfig:
     vision_rope: bool | None = None
     vision_bias: bool | None = None
     qwen3_vl_mlp: bool | None = None
+    # Opt-in: the packed and original weights coexist throughout serving.
+    qwen3_vl_phase_gemm: bool = False
     # None means unresolved at the EngineArgs boundary. Platform validation
     # freezes the effective CP-head mode to bool before compilation hashing;
     # workers consume that serialized value instead of their local environment.

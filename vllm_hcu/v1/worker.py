@@ -298,6 +298,12 @@ class HcuGPUWorker(Worker):
             torch.accelerator.set_device_index(self.device)
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
+            from vllm_hcu.patch.config import get_hcu_config
+
+            if get_hcu_config(self.vllm_config).qwen3_vl_phase_gemm:
+                from vllm_hcu.gemm_tuning.launcher import prepare_qwen3_vl
+
+                prepare_qwen3_vl(self.vllm_config, self.device)
 
             # Initialize the distributed environment BEFORE taking
             # memory snapshot

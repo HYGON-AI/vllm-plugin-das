@@ -3058,3 +3058,29 @@ def test_hcu_gathered_lse_scales_padding_and_aliases(
         torch.testing.assert_close(output[begin:end].float(), expected, atol=0.002, rtol=0.04)
         torch.testing.assert_close(result[1][:, begin:end], logits.logsumexp(-1), atol=0.003, rtol=0.003)
     assert torch.all(output[6:] == 9)  # caller-owned padded tail is untouched
+
+
+def test_prefill_page_map_reuses_indices_only(monkeypatch):
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    mapping = fa.PrefillPageMap()
+    cache = torch.randn(5, 2, 128, 1, 2)
+    args = dict(
+        q=torch.randn(17, 1, 2),
+        k=cache[:, 0],
+        v=cache[:, 1],
+        seqused_k=torch.tensor([129, 1]),
+        block_table=torch.tensor([[3, 2, 99], [2, 99, 99]], dtype=torch.int32),
+        max_seqlen_q=16,
+    )
+    assert fa._gather_prefill_pages(args, mapping) is None
+    assert mapping.mapping is None
+    args["max_seqlen_q"] = 17
+    first = fa._gather_prefill_pages(args, mapping)
+    assert first["block_table"].tolist() == [[1, 0, 0], [0, 0, 0]]
+    cache.add_(1)
+    second = fa._gather_prefill_pages(args, mapping)
+    assert second["block_table"] is first["block_table"]
+    reference = fa._gather_prefill_pages(args)
+    for key in ("k", "v"):
+        torch.testing.assert_close(second[key], first[key] + 1)
+        torch.testing.assert_close(second[key], reference[key])

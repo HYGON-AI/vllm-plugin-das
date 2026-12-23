@@ -33,7 +33,9 @@ TARGETS = (
     f"{TARGET_MODULE}.VllmConfig._maybe_enable_breakable_cudagraph",
 )
 _MARKER = "_vllm_hcu_feature_config_patch_applied"
-_QWEN3_VL_SWITCHES = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
+_QWEN3_VL_SWITCHES = (
+    "vision_rope", "vision_bias", "qwen3_vl_mlp", "qwen3_vl_phase_gemm",
+)
 _HCU_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "HYV4ForCausalLM",
