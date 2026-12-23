@@ -53,7 +53,7 @@ def _compatible_error(exc: Exception) -> Exception:
 
 
 def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
-    """Rebuild without the original traceback and retain sanitized diagnostic notes."""
+    """Rebuild each visible exception with safe frames and sanitized notes."""
     try:
         error = _rebuild_error(exc, ancestors)
         if _unsafe_type(error) or _BACKEND.search(str(error)):
@@ -65,6 +65,18 @@ def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
         for note in getattr(exc, "__notes__", ()):
             if isinstance(note, str):
                 BaseException.add_note(error, display_path(note))
+    # Copy each link separately. Reusing a traceback tail would also
+    # restore any excluded frames after the last safe call site.
+    frames = []
+    frame = exc.__traceback__
+    while frame is not None:
+        if not _unsafe_frame(frame):
+            frames.append(frame)
+        frame = frame.tb_next
+    for frame in reversed(frames):
+        error.__traceback__ = TracebackType(
+            error.__traceback__, frame.tb_frame, frame.tb_lasti, frame.tb_lineno
+        )
     return error
 
 
@@ -78,6 +90,13 @@ def _rebuild_error(exc: Exception, ancestors: set[int]) -> Exception:
     kind = type(exc)
     if _unsafe_type(exc):
         kind = next(cls for cls in kind.__mro__ if cls.__module__ == "builtins")
+    # Codec offsets index the original bytes or text. Replacing a label in
+    # that payload changes the offending character (and can turn bytes into str).
+    if isinstance(exc, (UnicodeDecodeError, UnicodeEncodeError)):
+        return kind(display_path(exc.encoding), exc.object, exc.start, exc.end,
+                    display_path(exc.reason))
+    if isinstance(exc, UnicodeTranslateError):
+        return kind(exc.object, exc.start, exc.end, display_path(exc.reason))
     if isinstance(exc, JSONDecodeError):
         # args only contains the rendered message. doc and pos determine
         # the exact line and column, including after a multibyte character.
@@ -135,19 +154,6 @@ def _clean_error(exc: Exception, ancestors: set[int] | None) -> Exception:
     seen = set(ancestors or ())
     seen.add(id(exc))
     head = tail = _copy_error(exc, seen)
-    if isinstance(exc, AttributeError):
-        # Removing obj disables suggestions. Retain safe call sites without
-        # linking the replacement traceback back to excluded frames.
-        frames = []
-        frame = exc.__traceback__
-        while frame is not None:
-            if not _unsafe_frame(frame):
-                frames.append(frame)
-            frame = frame.tb_next
-        for frame in reversed(frames):
-            head.__traceback__ = TracebackType(
-                head.__traceback__, frame.tb_frame, frame.tb_lasti, frame.tb_lineno
-            )
     cause = _visible_cause(exc)
     while isinstance(cause, Exception) and id(cause) not in seen:
         seen.add(id(cause))
