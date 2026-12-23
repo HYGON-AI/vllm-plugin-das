@@ -75,7 +75,9 @@ def engine(
         ),
         kv_transfer_config=NS(kv_role=role, kv_connector="MooncakeConnector"),
         speculative_config=NS(
-            method="dflash", draft_model_config=NS(hf_config=NS(architectures=[arch]))
+            method="dflash",
+            max_num_new_slots_for_drafting=0,
+            draft_model_config=NS(hf_config=NS(architectures=[arch])),
         ),
     )
     scheduler = NS(
@@ -83,7 +85,10 @@ def engine(
         vllm_config=cfg,
         kv_cache_manager=cache,
         cache_config=cfg.cache_config,
-        scheduler_config=NS(long_prefill_token_threshold=0),
+        scheduler_config=NS(
+            long_prefill_token_threshold=0, max_num_batched_tokens=10240
+        ),
+        num_prefill_lookahead=1,
         max_num_scheduled_tokens=10240,
         use_eagle_block_drop=False,
         num_hash_lookahead_tokens=0,
@@ -92,6 +97,9 @@ def engine(
         mamba_prefill_checkpoint_alignment=alignment,
         mamba_partial_cache_hit=cache.coordinator.enable_partial_hash_hits,
         mamba_shared_prefix_checkpoint=cache.mamba_shared_prefix_checkpoint,
+    )
+    scheduler._mamba_block_aligned_split = Scheduler._mamba_block_aligned_split.__get__(
+        scheduler
     )
     prefix._configure(scheduler)
     return scheduler
@@ -274,3 +282,41 @@ def test_internal_checkpoint_preserves_fork_and_prompt_tail(shared, retention):
     assert (
         s.kv_cache_manager.get_computed_blocks(request(3, shared=shared))[1] == shared
     )
+
+
+@pytest.mark.parametrize("shared,expected", [(51456, 0), (51424, 1568), (214400, 2176)])
+def test_defer_only_when_whole_suffix_can_finish(shared, expected, monkeypatch):
+    from hcu_vllm_das import mamba_checkpoint_cache
+
+    mamba_checkpoint_cache.apply_all()
+    monkeypatch.setenv("DAS_DSPINE2_WHOLE_SUFFIX", "1")
+    s = engine(page=2304, alignment=64, retention=0)
+    length = 250000 if shared > 60000 else 60000
+    req = request(3, shared, length)
+    budget = 2304 - shared % 2304
+    assert s._mamba_block_aligned_split(req, budget, shared, 0) == expected
+    assert s._mamba_block_aligned_split(req, budget, shared, 0) == budget
+    assert (
+        s._mamba_block_aligned_split(request(4, shared, length), budget, 0, shared)
+        == budget
+    )
+    if not expected:
+        assert (
+            s._mamba_block_aligned_split(req, length - shared, shared, 0)
+            == length - shared
+        )
+        other = request(4, shared, length)
+        other.shared_prefix_boundary = shared + 512
+        assert s._mamba_block_aligned_split(other, budget, shared, 0) == 512
+
+
+def test_whole_suffix_requires_opt_in_and_internal_checkpoints(monkeypatch):
+    from hcu_vllm_das import mamba_checkpoint_cache
+
+    mamba_checkpoint_cache.apply_all()
+    monkeypatch.delenv("DAS_DSPINE2_WHOLE_SUFFIX", raising=False)
+    s = engine(page=2304, alignment=64)
+    assert s._mamba_block_aligned_split(request(5), 1536, 51456, 0) == 1536
+    monkeypatch.setenv("DAS_DSPINE2_WHOLE_SUFFIX", "1")
+    s = engine(page=2304, alignment=None)
+    assert s._mamba_block_aligned_split(request(6), 1536, 51456, 0) == 1536

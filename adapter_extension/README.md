@@ -116,6 +116,15 @@ prompt can now export the 59,968 state while computing the full suffix if
 the batch has space. Other offsets retain the scheduler's alignment checks.
 Leaving the switch off preserves the original page layout.
 
+With internal checkpoints and shared prefix lookup enabled, set
+`DAS_DSPINE2_WHOLE_SUFFIX=1` on producers to defer a sub-page first
+fragment at most once. This applies to a new text request with a local
+prefix hit and no pending fork. The suffix must use more than half the
+batch capacity and fit in a fresh batch under the native alignment rules.
+The option leaves the token budget unchanged. It can leave slots idle
+and increase queueing for mixed workloads, so it is off by default.
+Unset it and restart producers to restore the usual scheduling policy.
+
 Set `DAS_DSPINE2_PREFILL_TRACE_DIR` on a Mooncake producer to collect
 per-rank scheduling traces. Use a fresh, private directory for each run.
 The JSONL files include request IDs, lengths, batch offsets and monotonic

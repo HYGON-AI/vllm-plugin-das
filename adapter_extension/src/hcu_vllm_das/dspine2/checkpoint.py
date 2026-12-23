@@ -102,3 +102,50 @@ def protect_junction(manager, requests):
         )
 
     manager.get_num_blocks_to_allocate = count
+
+
+def prefer_whole_suffix(scheduler):
+    """Defer a small first fragment once when an idle batch can finish it."""
+    config = scheduler.scheduler_config
+    if config.long_prefill_token_threshold or scheduler.num_prefill_lookahead > 1:
+        return
+    draft = scheduler.vllm_config.speculative_config
+    capacity = min(
+        scheduler.max_num_scheduled_tokens,
+        config.max_num_batched_tokens - draft.max_num_new_slots_for_drafting,
+    )
+    split = scheduler._mamba_block_aligned_split
+
+    @wraps(split)
+    def choose(
+        request,
+        num_new_tokens,
+        num_new_local_computed_tokens=0,
+        num_external_computed_tokens=0,
+    ):
+        local = num_new_local_computed_tokens
+        n = split(request, num_new_tokens, local, num_external_computed_tokens)
+        remaining = request.num_prompt_tokens - local
+        if (
+            0 < n < scheduler.cache_config.block_size
+            and local > 0
+            and not num_external_computed_tokens
+            and not request.num_computed_tokens
+            and request.num_tokens == request.num_prompt_tokens
+            and not request.shared_prefix_boundary
+            and not request.mm_features
+            and request.prompt_embeds is None
+            and request.lora_request is None
+            and capacity // 2 < remaining <= capacity
+            and num_new_tokens < remaining
+            and not getattr(request, "_das_deferred_suffix", False)
+            and split(request, remaining, local, 0) == remaining
+        ):
+            # Returning zero leaves the waiting head queued. Never let a
+            # second deferral stall this request under a smaller live budget.
+            request._das_deferred_suffix = True
+            return 0
+        return n
+
+    scheduler._mamba_block_aligned_split = choose
+    logger.info("DSpine2 whole-suffix prefill enabled (capacity=%d)", capacity)

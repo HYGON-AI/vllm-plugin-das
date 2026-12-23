@@ -4,6 +4,7 @@
 from collections import OrderedDict
 from functools import wraps
 import logging
+import os
 
 from . import is_dspine2
 
@@ -185,6 +186,13 @@ def _configure(scheduler):
             from .checkpoint import protect_junction
 
             protect_junction(manager, scheduler.requests)
+    if (
+        scheduler.mamba_has_prefill_checkpoint_blocks
+        and os.getenv("DAS_DSPINE2_WHOLE_SUFFIX") == "1"
+    ):
+        from .checkpoint import prefer_whole_suffix
+
+        prefer_whole_suffix(scheduler)
     logger.info(
         "DSpine2 shared prefix enabled (page=%d, unit=%d, recurrent=%d)",
         dense.block_size,
