@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Physical SWA pages with two in-flight PCP prefill batches."""
+
+import pickle
+from dataclasses import replace
+from types import SimpleNamespace as NS
+
+import pytest
+from test_dsa_cache_pools import request, setup
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config, get_kv_cache_capacity
+from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+
+from hcu_vllm_das import dsa_cache_pools as pools
+from hcu_vllm_das.dsa_cache_scheduler import install_independent_pools
+from hcu_vllm_das.mooncake_layer_split import CONNECTOR, MODULE
+
+
+def async_groups(*, dcp_sharded=True):
+    cfg, _, original = setup(replay=True)
+    cfg.max_in_flight_tokens = 65536
+    cfg.use_v2_model_runner = True
+    cfg.model_config.original_max_model_len = cfg.model_config.max_model_len = 204800
+    cfg.model_config.quantization = 'hcu_dsv41_ct_w4a8'
+    cfg.scheduler_config.max_num_batched_tokens = 32768
+    cfg.scheduler_config.async_scheduling = True
+    cfg.scheduler_config.enable_chunked_prefill = True
+    cfg.scheduler_config.max_num_seqs = 256
+    cfg.num_lookahead_tokens = 5
+    cfg.kv_transfer_config = NS(kv_role='kv_producer', kv_connector=CONNECTOR,
+                                kv_connector_module_path=MODULE)
+    cfg.speculative_config = NS(method='dspark', num_speculative_tokens=5,
+                                draft_model_config=NS(enforce_eager=True,
+                                                      hf_config=NS(model_type='deepseek_v41')))
+    groups = []
+    for group in original.kv_cache_groups:
+        specs = {
+            name: replace(spec, block_size=32, dcp_sharded=dcp_sharded)
+            if isinstance(spec, SlidingWindowMLASpec) else spec
+            for name, spec in pools._specs(group)
+        }
+        groups.append(replace(group, kv_cache_spec=type(group.kv_cache_spec).from_specs(specs)))
+    return cfg, groups
+
+
+@pytest.mark.parametrize('dcp_sharded', [False, True])
+def test_async_swa_budget_boundaries_and_rank_views(dcp_sharded):
+    cfg, groups = async_groups(dcp_sharded=dcp_sharded)
+    sizing = pools._sizing(cfg, groups)
+    original = replace(sizing, async_swa=())
+    assert sum(d - s for d, (s, _) in zip(sizing.demands, sizing.async_swa)) == 1024
+    assert sizing.layout(1) == original.layout(1)
+    for bundles in (1, 2, 20, 30):
+        layout = sizing.layout(bundles)
+        blocks = bundles * sizing.units
+        assert sizing.blocks_for_budget(layout.total_bytes) == blocks
+        assert sizing.blocks_for_budget(layout.total_bytes - 1) == blocks - sizing.units
+        plan = pools.materialize(cfg, groups, blocks, 0)
+        assert plan.pool_blocks == layout.counts
+        assert plan.pool_demands == original.demands
+        assert get_kv_cache_capacity(cfg, plan)[1] == bundles
+        assert plan.kv_cache_tensors[0].size == layout.total_bytes
+        clone = pickle.loads(pickle.dumps(plan))
+        for rank in range(8):
+            view = pools.localize(cfg, clone, rank)
+            assert view.pool_offsets == plan.pool_offsets
+            assert view.pool_blocks == plan.pool_blocks
+    assert sizing.blocks_for_budget(original.layout(20).total_bytes) > 20 * sizing.units
+
+
+@pytest.mark.parametrize('fallback', ['sync', 'consumer', 'override', 'no_chunk',
+                                       'automatic_length', 'runner', 'third_step', 'dcp'])
+def test_other_layouts_keep_native_reservations(fallback):
+    cfg, groups = async_groups()
+    demands = pools._pool_demands(cfg, groups)
+    if fallback == 'sync':
+        cfg.scheduler_config.async_scheduling = False
+    elif fallback == 'consumer':
+        cfg.kv_transfer_config.kv_role = 'kv_consumer'
+    elif fallback == 'override':
+        cfg.cache_config.num_gpu_blocks_override = 90000
+    elif fallback == 'no_chunk':
+        cfg.scheduler_config.enable_chunked_prefill = False
+    elif fallback == 'automatic_length':
+        cfg.model_config.original_max_model_len = -1
+    elif fallback == 'runner':
+        cfg.use_v2_model_runner = False
+    elif fallback == 'third_step':
+        cfg.max_in_flight_tokens = 98304
+    elif fallback == 'dcp':
+        cfg.parallel_config.decode_context_parallel_size = 2
+    assert not pools._shared_swa_pages(cfg, groups, demands)
+    if fallback == 'consumer':
+        with pytest.raises(ValueError, match='producer'):
+            pools._sizing(cfg, groups)
+
+
+def test_async_two_chunks_still_use_native_cap_and_distinct_pages():
+    cfg, groups = async_groups()
+    sizing = pools._sizing(cfg, groups)
+    plan = pools.materialize(cfg, groups, 2 * sizing.units, 0)
+    scheduler_plan = generate_scheduler_kv_cache_config([plan])
+    manager = KVCacheManager(scheduler_plan, 204800, 64, 8,
+                             max_in_flight_tokens=65536, enable_caching=False, pcp_world_size=8)
+    install_independent_pools(manager, scheduler_plan)
+    index = next(i for i, (_, peak) in enumerate(sizing.async_swa) if peak)
+    swa = manager.coordinator.single_type_managers[index]
+    assert swa.max_admission_blocks_per_request == sizing.demands[index]
+    free = swa.block_pool.get_num_free_blocks()
+    req = request('long', 204800)
+    assert manager.allocate_slots(req, 32768, full_sequence_must_fit=True) is not None
+    before = tuple(manager.get_block_ids('long')[index])
+    req.num_computed_tokens = req.num_in_flight_tokens = 32768
+    assert manager.allocate_slots(req, 32768) is not None
+    after = tuple(manager.get_block_ids('long')[index])
+    assert after[:len(before)] == before
+    assert len(set(after)) == len(after) == 2048
+    assert manager.allocate_slots(request('next', 32768), 32768) is not None
+    assert not set(after).intersection(manager.get_block_ids('next')[index])
+    assert manager.allocate_slots(request('overflow', 32768), 32768) is None
+    assert swa.block_pool.get_num_free_blocks() == free - 3072
+
+
+def test_thirty_max_length_producer_handoffs_fit_the_sync_budget():
+    cfg, groups = async_groups()
+    sizing = pools._sizing(cfg, groups)
+    cfg.scheduler_config.async_scheduling = False
+    cfg.max_in_flight_tokens = 32768
+    sync = pools._sizing(cfg, groups)
+    cfg.scheduler_config.async_scheduling = True
+    cfg.max_in_flight_tokens = 65536
+    budget = sync.layout(30).total_bytes
+    blocks = sizing.blocks_for_budget(budget)
+    plan = pools.materialize(cfg, groups, blocks, 0)
+    assert plan.kv_cache_tensors[0].size <= budget
+    assert plan.pool_blocks == sync.layout(30).counts
+    assert get_kv_cache_capacity(cfg, plan) == (6144000, 30)
+    scheduler_plan = generate_scheduler_kv_cache_config([plan])
+    manager = KVCacheManager(scheduler_plan, 204800, 64, 8,
+                             max_in_flight_tokens=65536, enable_caching=False, pcp_world_size=8)
+    install_independent_pools(manager, scheduler_plan)
+    before = manager.block_pool.get_num_free_blocks()
+    held = []
+    for i in range(30):
+        req = request(str(i), 204800)
+        while req.num_computed_tokens < 204800:
+            n = min(32768, 204800 - req.num_computed_tokens)
+            assert manager.allocate_slots(
+                req, n, full_sequence_must_fit=not req.num_computed_tokens,
+                num_lookahead_tokens=5 if n < 32768 else 0,
+            ) is not None
+            req.num_computed_tokens += n
+            # One earlier chunk retires only after the next one was submitted.
+            req.num_in_flight_tokens = n
+        req.num_in_flight_tokens = 0
+        # Mirror the scheduler's pre-handoff recycle. Keep every main cache
+        # allocation and live window pinned until all 30 transfers are ready.
+        manager.remove_skipped_blocks(req.request_id, 204800, 204800)
+        held.append(req)
+    assert manager.allocate_slots(request('overflow', 204800), 32768,
+                                  full_sequence_must_fit=True) is None
+    for req in held:
+        manager.free(req)
+    assert manager.block_pool.get_num_free_blocks() == before

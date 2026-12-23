@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional P-only deadline estimates for synchronous AgentX PCP8 scheduling."""
+"""Optional P-only deadline estimates for AgentX PCP8 scheduling."""
 from collections import Counter, deque
 from math import ceil
 
@@ -20,6 +20,7 @@ class PrefillSLO:
         self.late = 0
         self.step_s = 1.0
         self.now = 0.0
+        self._last_retired = None
         self.starts = {}
         self.bypasses = 0
 
@@ -33,8 +34,25 @@ class PrefillSLO:
         # Intervene before reaching 10%, with a sample floor for cold starts.
         return len(self.recent) >= 32 and self.late >= 0.08 * len(self.recent)
 
-    def observe(self, now, tokens, starts):
-        elapsed = now - self.now
+    def observe_async(self, now, tokens, starts, scheduled_at):
+        """Estimate service cadence from FIFO retirements, not GPU kernel time.
+
+        An overlapping batch spends part of its lifetime behind its predecessor.
+        Exclude that overlap as well as any idle gap before a new batch. An
+        empty connector-only step must not move the last compute boundary.
+        """
+        elapsed = 0.0
+        if tokens and scheduled_at is not None:
+            start = scheduled_at
+            if self._last_retired is not None:
+                start = max(start, self._last_retired)
+            elapsed = now - start
+            self._last_retired = now
+        self.observe(now, tokens, starts, elapsed=elapsed)
+
+    def observe(self, now, tokens, starts, *, elapsed=None):
+        if elapsed is None:
+            elapsed = now - self.now
         if tokens >= self.budget * 0.90 and 0.01 <= elapsed <= 10:
             self.step_s += 0.125 * (elapsed - self.step_s)
         for start in starts:

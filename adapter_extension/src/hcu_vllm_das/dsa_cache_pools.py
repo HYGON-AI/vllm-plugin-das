@@ -3,7 +3,8 @@
 
 ``num_blocks`` is an admission accounting unit, not a tensor's page count.
 Each pool has its own native block IDs and an explicitly sized byte interval.
-One reservation bundle holds one maximum-length request in every pool. The
+Each bundle accounts for one maximum-length request. Async PCP producers
+share the second batch's sliding-window allowance across requests. The
 compressor state pool can hold more requests because its per-request demand
 does not grow with the context length.
 """
@@ -22,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
 
 from .dsa_cache_layout import _owner, _specs
 from .dsa_cache_layer_split import split_config, transport_payload_offset
+from .dsa_prefill_pages import is_layer_split_mooncake_producer
 
 WIRE_BYTES_PER_UNIT = 256
 BACKING_ALIGNMENT = 4096  # native ROCm allocator/RDMA registration granularity
@@ -193,14 +195,22 @@ class _PoolSizing:
     costs: tuple[int, ...]
     demands: tuple[int, ...]
     minimums: tuple[int, ...]
+    # One-step pages per bundle and the aggregate in-flight floor, per pool.
+    async_swa: tuple[tuple[int, int], ...] = ()
 
     @property
     def units(self):
         return sum(self.demands)
 
+    def _reservations(self, bundles):
+        if not self.async_swa:
+            return tuple(bundles * demand for demand in self.demands)
+        return tuple(min(bundles * demand, max(bundles * single, peak))
+                     for demand, (single, peak) in zip(self.demands, self.async_swa, strict=True))
+
     def counts(self, bundles):
-        return tuple(max(bundles * demand, floor) + 1
-                     for demand, floor in zip(self.demands, self.minimums))
+        return tuple(max(pages, floor) + 1 for pages, floor in zip(
+            self._reservations(bundles), self.minimums, strict=True))
 
     def with_compressor_slot_floor(self, groups, slots):
         return replace(self, minimums=tuple(
@@ -214,7 +224,7 @@ class _PoolSizing:
         # Keep the normal transfer chunk even for a small admission budget.
         # Floor and null pages have physical IDs and also need header slots.
         payload_start = transport_payload_offset(wire_offset, max(counts))
-        wire_bytes = max(WIRE_BYTES_PER_UNIT * bundles * self.units,
+        wire_bytes = max(WIRE_BYTES_PER_UNIT * sum(self._reservations(bundles)),
                          payload_start - wire_offset + WIRE_BYTES_PER_UNIT)
         total = cdiv(wire_offset + wire_bytes, BACKING_ALIGNMENT) * BACKING_ALIGNMENT
         return _PoolLayout(counts, wire_offset, wire_bytes, total)
@@ -222,8 +232,9 @@ class _PoolSizing:
     def blocks_for_budget(self, budget):
         # Without floors, null pages and alignment this is a lower bound on
         # the price of each additional maximum-length request.
-        slope = sum(c * d for c, d in zip(self.costs, self.demands))
-        slope += WIRE_BYTES_PER_UNIT * self.units
+        growth = tuple(s for s, _ in self.async_swa) if self.async_swa else self.demands
+        slope = sum((cost + WIRE_BYTES_PER_UNIT) * d
+                    for cost, d in zip(self.costs, growth, strict=True))
         low, high = 0, budget // slope
         while low < high:
             mid = (low + high + 1) // 2
@@ -234,9 +245,54 @@ class _PoolSizing:
         return low * self.units
 
 
+def _shared_swa_pages(config, groups, demands):
+    """Bound a producer's shared window without reducing Core admission caps.
+
+    The reader may still need both scheduled batches. Their combined token
+    count is bounded globally. Allow retained history, draft lookahead and
+    a page of alignment slack for every sequence in addition to both batches.
+    Keep at least the synchronous per-bundle provision. Small budgets that
+    cannot afford the shared floor keep their original two-step reservations.
+    """
+    scheduler = config.scheduler_config
+    parallel = config.parallel_config
+    if (not getattr(scheduler, 'async_scheduling', False)
+            or not getattr(config, 'use_v2_model_runner', False)
+            or not is_layer_split_mooncake_producer(config)
+            or parallel.prefill_context_parallel_size != 8
+            or parallel.data_parallel_size != 1 or parallel.pipeline_parallel_size != 1
+            or parallel.tensor_parallel_size != 1 or parallel.decode_context_parallel_size != 1
+            or getattr(config.model_config, 'quantization', None) != 'hcu_dsv41_ct_w4a8'
+            or getattr(getattr(config, 'speculative_config', None), 'method', None) != 'dspark'
+            or not scheduler.enable_chunked_prefill
+            or config.max_in_flight_tokens != 2 * scheduler.max_num_batched_tokens
+            or config.cache_config.num_gpu_blocks_override is not None
+            or config.model_config.original_max_model_len == -1):
+        return ()
+    budget = scheduler.max_num_batched_tokens
+    shared = []
+    for group, demand in zip(groups, demands, strict=True):
+        spec = next(iter(_specs(group)))[1]
+        # DCP width is one above. The spec may still advertise sharding,
+        # which does not partition the window on a single DCP rank.
+        if (isinstance(spec, SlidingWindowMLASpec)
+                and budget % spec.block_size == 0
+                and all(s == spec for _, s in _specs(group))):
+            single = spec.max_admission_blocks_per_request(
+                budget, config.model_config.max_model_len)
+            tail = cdiv(spec.num_retained_tokens + config.num_lookahead_tokens,
+                        spec.block_size) + 1
+            peak = config.max_in_flight_tokens // spec.block_size + scheduler.max_num_seqs * tail
+            shared.append((min(demand, single), max(peak, demand)))
+        else:
+            shared.append((demand, 0))
+    return tuple(shared)
+
+
 def _sizing(config, groups):
     _, _, costs, demands = pool_geometry(config, groups)
-    return _PoolSizing(costs, demands, _pool_minimums(config, groups))
+    return _PoolSizing(costs, demands, _pool_minimums(config, groups),
+                       _shared_swa_pages(config, groups, demands))
 
 
 def unit_cost(config, groups):
@@ -248,7 +304,8 @@ def unit_cost(config, groups):
 
 def materialize(config, groups, num_blocks, rank, *, compressor_slot_floor=None):
     offsets, pitches, costs, demands = pool_geometry(config, groups)
-    sizing = _PoolSizing(costs, demands, _pool_minimums(config, groups))
+    sizing = _PoolSizing(costs, demands, _pool_minimums(config, groups),
+                         _shared_swa_pages(config, groups, demands))
     if compressor_slot_floor is not None:
         sizing = sizing.with_compressor_slot_floor(groups, compressor_slot_floor)
     bundles = num_blocks // sizing.units
