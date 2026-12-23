@@ -18,6 +18,14 @@ from pathlib import Path
 
 
 def method_from_value(value):
+    if isinstance(value, dict):
+        if "method" in value:
+            return value["method"]
+        for key in ("speculative-config", "speculative_config"):
+            method = method_from_value(value.get(key))
+            if method is not None:
+                return method
+        return None
     try:
         value = json.loads(value)
     except (TypeError, json.JSONDecodeError):
@@ -27,13 +35,6 @@ def method_from_value(value):
         except (ImportError, OSError, TypeError, ValueError):
             match = re.search(r'(?m)^[\x20\t]*method[\x20\t]*:[\x20\t]*["\']?([^\s"\']+)', str(value))
             return match.group(1) if match else None
-    if isinstance(value, dict):
-        if "method" in value:
-            return value["method"]
-        for key in ("speculative-config", "speculative_config"):
-            method = method_from_value(value.get(key))
-            if method is not None:
-                return method
     return None
 
 
