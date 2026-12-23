@@ -4,6 +4,7 @@
 import builtins
 import importlib
 import importlib.util
+import json
 import logging
 import sys
 import traceback
@@ -137,19 +138,24 @@ def test_clean_chain_is_preserved(runtime, monkeypatch):
     assert caught.value.__cause__ is cause
 
 
-@pytest.mark.parametrize("kind", [MemoryError, EOFError])
+@pytest.mark.parametrize("kind", [MemoryError, EOFError, OverflowError, json.JSONDecodeError])
 def test_checkpoint_stream_failure_kind(runtime, kind):
     def load(self, weights):
         return list(weights)
 
     def weights():
         yield 1
+        if kind is json.JSONDecodeError:
+            json.loads("{")
         raise kind()
 
     load.__code__ = load.__code__.replace(co_filename=f"/models/{runtime['_IDS']}.py")
     with pytest.raises(kind) as caught:
         runtime["guard_ple_errors"](load)(object(), weights())
-    assert caught.value.args == ()
+    if kind is json.JSONDecodeError:
+        assert caught.value.pos == 1
+    else:
+        assert caught.value.args == ()
     assert runtime["_BACKEND"].search("".join(traceback.format_exception(caught.value))) is None
 
 
