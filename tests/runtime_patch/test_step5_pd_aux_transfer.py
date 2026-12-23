@@ -198,7 +198,7 @@ def test_mixed_send_registration_precedes_readiness(monkeypatch, followup):
 
     events = iter([SimpleNamespace(synchronize=synchronize), None])
     worker._step5_aux = SimpleNamespace(prepare_pulls=lambda pulls: None,
-                                        prepare_send=lambda: next(events))
+                                        prepare_send=lambda ids: next(events))
     worker.is_kv_producer, worker.is_kv_consumer = True, False
     worker.sender_loop = object()
     tasks = []
@@ -257,7 +257,7 @@ def test_failed_send_fence_reaches_worker_poll(monkeypatch):
         raise RuntimeError("fence failed")
 
     worker._step5_aux = SimpleNamespace(prepare_pulls=lambda pulls: None,
-                                        prepare_send=lambda: SimpleNamespace(synchronize=fail))
+                                        prepare_send=lambda ids: SimpleNamespace(synchronize=fail))
     from concurrent.futures import Future
     def submit(coro, loop):
         future = Future()
@@ -297,6 +297,7 @@ def test_completed_step5_send_is_published_before_forward_only_once(aux, monkeyp
     asyncio.run(pending.pop())
     assert send.ready.is_set() and send.local_block_ids == [[7]]
     assert send.p_req_id == "done"
+    assert manager._sources["x"].sealed
 
 
 def test_producer_readiness_fence_does_not_publish_or_block_event_loop(monkeypatch):
@@ -324,6 +325,7 @@ def test_producer_readiness_fence_does_not_publish_or_block_event_loop(monkeypat
 @pytest.mark.parametrize('capturing', [False, True])
 def test_producer_fence_records_the_worker_stream_before_next_forward(aux, monkeypatch, capturing):
     manager = object.__new__(aux.Step5AuxManager)
+    manager._lock = threading.RLock()
     first = SimpleNamespace(is_cuda=True, device='producer-device')
     manager._allocations = {0: (None, [first], None)}
     manager._validate_allocations = lambda: None
@@ -335,10 +337,10 @@ def test_producer_fence_records_the_worker_stream_before_next_forward(aux, monke
     monkeypatch.setattr(torch.cuda, 'Event', lambda: event)
     if capturing:
         with pytest.raises(RuntimeError, match='outside CUDA graphs'):
-            manager.prepare_send()
+            manager.prepare_send([])
         assert not recorded
     else:
-        assert manager.prepare_send() is event
+        assert manager.prepare_send([]) is event
         assert recorded == [stream]
 
 
@@ -498,6 +500,61 @@ def test_nonleader_producer_does_not_race_replicated_auxiliary_writes(aux):
     manager, _, _, worker = make_manager(aux, True, rank=1)
     worker.transfer_topo.tp_ratio = lambda other: 2
     assert manager.transfer_parameters("d", SimpleNamespace(remote_tp_size=1, dsa_aux={}), [[1]], [[2]]) == ([], [], [])
+
+
+def test_snapshot_publication_excludes_partial_writes_and_late_capture(aux, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    manager, state, indexers, _ = make_manager(aux, True)
+    manager.track_source("x", [[7]])
+    manager.track_source("y", [[8]])
+    indexer = next(iter(indexers.values()))
+    md = SimpleNamespace(query_start_loc=torch.tensor([0, 3]), seq_lens=torch.tensor([3]),
+                         block_table=torch.tensor([[7]]))
+    schedule = SimpleNamespace(decode=False, spec=False,
+                               requests=[SimpleNamespace(row=0, pending_row_in=-1)])
+    k = torch.full((3, 1, 4), 3, dtype=torch.bfloat16)
+    z = k + 1
+    writing, resume = threading.Event(), threading.Event()
+    copy = torch.Tensor.copy_
+
+    def pause_before_z(dest, src, *args, **kwargs):
+        if src.data_ptr() == z.data_ptr():
+            writing.set()
+            assert resume.wait(5)
+        return copy(dest, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", pause_before_z)
+    with ThreadPoolExecutor(1) as executor:
+        capture = executor.submit(manager.capture, indexer, md, schedule, k, z)
+        try:
+            assert writing.wait(5)
+            # This is the lock used by pin_source, release and rebind. Test
+            # from another thread while K is written but Z is still zero.
+            acquired = manager._lock.acquire(blocking=False)
+            if acquired:
+                manager._lock.release()
+            assert not acquired
+        finally:
+            resume.set()
+        capture.result()
+
+    manager.prepare_send(["x"])
+    # No reader is pinned yet, but a later write would miss the send fence.
+    with pytest.raises(RuntimeError, match="overwrite"):
+        manager.capture(indexer, md, schedule, z, k)
+    source = manager.pin_source("x")
+    try:
+        pool = manager.pools[id(state)]
+        row = pool.tensor[indexer.slot, pool.get((0, 7))]
+        assert torch.equal(row[0, :3], k[:, 0])
+        assert torch.equal(row[1, :3], z[:, 0])
+    finally:
+        manager.unpin_source(source)
+    # The next generation of the same allocation remains writable.
+    manager.release("x")
+    manager.track_source("y", [[7]])
+    manager.capture(indexer, md, schedule, z, k)
 
 
 def test_snapshot_pool_never_evicts_an_unacknowledged_transfer(aux):

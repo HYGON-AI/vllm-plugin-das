@@ -412,7 +412,8 @@ def test_consumer_digests_use_actual_producer_tp(mooncake, monkeypatch, tmp_path
         worker.process_pulling_result(response, {"d": pull})
         assert not reads
     worker.process_pulling_result(response, {"d": pull})
-    assert worker.finished_recving_reqs == {"d"}
+    assert worker.finished_recving_reqs == ({"d"} if any(blocks) else set())
+    assert pull.pull_tasks_count == 0
     assert worker._kv_load_error is None
     output = tmp_path / "D.dp0.tp0.jsonl"
     if producer_tp_size == 1 or not any(blocks):
@@ -598,7 +599,7 @@ def test_pull_advertises_only_the_selected_producer_width(mooncake, monkeypatch,
         worker.glm53_indexer_kcache_layout = "normal"
     response = mooncake.MooncakeXferResponse(status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["d"])
     socket.recv.return_value = msgspec.msgpack.encode(response)
-    pull = mooncake.PullReqMeta("d", "x", [], "engine", "bootstrap")
+    pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "bootstrap")
 
     async def run():
         worker.receive_kv(agent, {"d": pull})
@@ -630,6 +631,28 @@ def test_reject_missing_or_mixed_pull_topology(mooncake, monkeypatch, engine, wi
     assert "pull topology" in worker._kv_load_error and not worker.finished_recving_reqs
 
 
+@pytest.mark.parametrize("width", [1, 2, 4])
+@pytest.mark.parametrize("indexer_layout", ["", "normal"])
+def test_release_ack_required_only_for_negotiated_kda(mooncake, monkeypatch, width, indexer_layout):
+    worker, socket = _pull_receiver(mooncake, monkeypatch, width)
+    worker.glm53_indexer_kcache_layout = indexer_layout
+    pulls = {
+        rid: mooncake.PullReqMeta(rid, "x", blocks, "engine", "bootstrap",
+                                  pull_tasks_count=width, producer_tp_size=width)
+        for rid, blocks in (("release", [[]]), ("live", [[1]]))
+    }
+    socket.recv.return_value = msgspec.msgpack.encode(mooncake.MooncakeXferResponse(
+        status=mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=["live"],
+    ))
+    asyncio.run(worker.receive_kv_from_single_worker("p0", pulls))
+    if width == 1:
+        assert asyncio.run(worker.fetch_finished_recving_reqs()) == {"live"}
+    else:
+        with pytest.raises(RuntimeError, match="missing request IDs.*release"):
+            asyncio.run(worker.fetch_finished_recving_reqs())
+        assert pulls["live"].pull_tasks_count == width
+
+
 @pytest.mark.parametrize("last_ids", [["a", "b"], ["b", "b"], ["unknown"], []])
 def test_peer_must_ack_each_request_once(mooncake, monkeypatch, last_ids):
     worker, socket = _pull_receiver(mooncake, monkeypatch, 2)
@@ -650,8 +673,8 @@ def test_peer_must_ack_each_request_once(mooncake, monkeypatch, last_ids):
 
 def test_two_peers_can_ack_the_same_requests_in_different_orders(mooncake, monkeypatch):
     worker, socket = _pull_receiver(mooncake, monkeypatch, 2)
-    pulls = {key: mooncake.PullReqMeta(key, key, [], "engine", "bootstrap", pull_tasks_count=2, producer_tp_size=2)
-             for key in ("a", "b")}
+    pulls = {key: mooncake.PullReqMeta(key, key, [[i]], "engine", "bootstrap", pull_tasks_count=2, producer_tp_size=2)
+             for i, key in enumerate(("a", "b"), start=1)}
     status = mooncake.MooncakeXferResponseStatus
     socket.recv.side_effect = [
         msgspec.msgpack.encode(mooncake.MooncakeXferResponse(status=state, ok_reqs=[key]))
@@ -742,6 +765,110 @@ def _kda_sender(mooncake, monkeypatch, failure=None):
         replies.append(msgspec.msgpack.decode(parts[1], type=mooncake.MooncakeXferResponse))
 
     return worker, meta, reply, replies
+
+
+@pytest.mark.parametrize("producer_tp,dp", [(4, 8), (1, 8), (1, 1)])
+@pytest.mark.parametrize("case", ["unregistered", "ready", "mixed"])
+def test_preallocation_abort_never_reaches_decode_scheduler(
+    mooncake, monkeypatch, producer_tp, dp, case,
+):
+    from unittest.mock import Mock
+    from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from tests.runtime_patch.test_hcu_mooncake_contract import (
+        _allocate_pd, _pd_request, _pd_scheduler, _producer_worker,
+    )
+
+    connector = _pd_scheduler(mooncake, "kv_consumer", 4, model="glm5")
+    core = object.__new__(Scheduler)
+    core.connector = connector
+    core.vllm_config = SimpleNamespace(kv_transfer_config=None)
+    core.waiting, core.skipped_waiting = Mock(), Mock()
+    core.kv_cache_manager, core.encoder_cache_manager = Mock(), Mock()
+    core.kv_cache_manager.get_block_ids_for_computed_tokens.return_value = ([],)
+    core.finished_req_ids, core.finished_recving_kv_req_ids = set(), set()
+    core._inflight_prefills = set()
+    core.ec_connector = core.finished_req_ids_dict = None
+    core.defer_block_free = False
+    status = mooncake.RequestStatus
+    a = Mock(**vars(_pd_request("a")), status=status.WAITING,
+             num_computed_tokens=0, num_in_flight_tokens=0)
+    a.is_finished.side_effect = lambda: status.is_finished(a.status)
+    a.kv_transfer_params["transfer_id"] = "x"
+    core.requests = {a.request_id: a}
+    connector.on_new_request(a)
+    core.finish_requests(a.request_id, status.FINISHED_ABORTED)
+    assert a.request_id not in core.requests
+    expected = set()
+    if case == "mixed":
+        b = _pd_request("b")
+        b.kv_transfer_params["transfer_id"] = "x"
+        connector.on_new_request(b)
+        _allocate_pd(connector, b, 1, 5)
+        b.status = status.WAITING_FOR_REMOTE_KVS
+        core.requests[b.request_id] = b
+        expected.add(b.request_id)
+    pulls = connector.build_connector_meta(SimpleNamespace()).reqs_to_recv["remote"]
+    assert not pulls[a.request_id].local_block_ids
+    receiver, socket = _pull_receiver(mooncake, monkeypatch, producer_tp)
+    receiver.glm53_kda_tp2_to_tp1 = receiver.glm53_kda_tp4_to_tp1 = dp == 8
+    for pull in pulls.values():
+        pull.pull_tasks_count = pull.producer_tp_size = producer_tp
+
+    async def run():
+        for rank in range(producer_tp):
+            if producer_tp == 4:
+                p, template, reply, replies = _kda_sender(mooncake, monkeypatch)
+                p.tp_rank = rank
+                p.transfer_topo = _worker(mooncake, blocks_first=False, tp_size=4, tp_rank=rank).transfer_topo
+                receiver.glm53_kda_layouts = template.glm53_kda_layouts
+                receiver.kv_caches_base_addr = template.kv_caches_base_addr
+                receiver.block_len_per_layer = template.block_lens
+                receiver.kv_block_len_per_layer = template.kv_block_lens
+            else:
+                p = _producer_worker(mooncake)
+                p._step5_aux = None
+                p.reqs_need_send["x"] = mooncake.SendBlockMeta("p", "x", [[1]], asyncio.Event())
+                p.reqs_need_send["x"].ready.set()
+                receiver.kv_caches_base_addr = [8192]
+                receiver.block_len_per_layer = receiver.kv_block_len_per_layer = [16]
+                replies = []
+
+                async def reply(parts):
+                    replies.append(receiver._xfer_resp_decoder.decode(parts[1]))
+
+            if case == "unregistered":
+                p.reqs_need_send.clear()
+            receiver.registered_layer_names = p.registered_layer_names
+            receiver.registered_layer_indices = receiver.registered_group_indices = [0]
+            receiver.num_blocks_per_layer = [4]
+            p.sender_loop = asyncio.get_running_loop()
+            p._send_blocks = Mock(return_value=0)
+
+            async def send(data):
+                meta = msgspec.msgpack.decode(data, type=mooncake.MooncakeXferMetadata)
+                await p.send_kv_to_decode(b"id", SimpleNamespace(send_multipart=reply), meta)
+                socket.recv.return_value = msgspec.msgpack.encode(replies[0])
+
+            socket.send.side_effect = send
+            await receiver.receive_kv_from_single_worker(f"p{rank}", pulls)
+            assert p._send_blocks.call_count == int(case == "mixed")
+            assert len(replies) == 1 and not replies[0].err_reqs
+            assert set(replies[0].ok_reqs) == (
+                expected if producer_tp == 1 and case == "mixed" else set(pulls)
+            )
+            if rank < producer_tp - 1:
+                assert not await receiver.fetch_finished_recving_reqs()
+        aggregator = KVOutputAggregator(1)
+        for wanted in (expected, set()):
+            done = await receiver.fetch_finished_recving_reqs()
+            output = mooncake.KVConnectorOutput(finished_recving=done)
+            result = aggregator.aggregate([SimpleNamespace(kv_connector_output=output)])
+            core._update_from_kv_xfer_finished(result.kv_connector_output)
+            assert done == wanted
+        assert core.finished_recving_kv_req_ids == expected
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("indexer_layout", ["", "normal"])

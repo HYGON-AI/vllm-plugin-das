@@ -101,6 +101,7 @@ class _SnapshotSource:
         self.transfer_id = transfer_id
         self.keys = keys
         self.readers = 0
+        self.sealed = False
         self.retired = False
 
 
@@ -173,16 +174,23 @@ class Step5AuxManager:
                     "re-register KV caches before restoring or sending state"
                 )
 
-    def prepare_send(self):
-        """Fence completed producer writes before the next forward is enqueued."""
+    def prepare_send(self, transfer_ids: list[str]):
+        """Seal completed generations before recording the producer stream."""
         self._validate_allocations()
         first = next(iter(self._allocations.values()))[1][0]
-        if first.is_cuda:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("Step5 PD send readiness must run outside CUDA graphs")
-            readiness = torch.cuda.Event()
-            readiness.record(torch.cuda.current_stream(first.device))
-            return readiness
+        if first.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Step5 PD send readiness must run outside CUDA graphs")
+        # The sender waits for this event before publishing ready. Keep the
+        # snapshot immutable even between that publication and its first pin.
+        with self._lock:
+            for tid in transfer_ids:
+                source = self._sources.get(tid)
+                if source is not None:
+                    source.sealed = True
+            if first.is_cuda:
+                readiness = torch.cuda.Event()
+                readiness.record(torch.cuda.current_stream(first.device))
+                return readiness
         return None
 
     def prepare_pulls(self, pulls: list[Any]):
@@ -260,28 +268,26 @@ class Step5AuxManager:
                 continue
             first_block = int(table[row][0])
             key = (group, first_block)
+            last_len = (lengths[row] - 1) % region + 1
+            prefix = max(last_len - qlen, 0)
             with self._lock:
                 source_owner = self._owners.get(key)
                 if source_owner is None or source_owner.retired:
                     continue
-                if source_owner.readers:
+                if source_owner.readers or source_owner.sealed:
                     raise RuntimeError("Cannot overwrite a Step5 snapshot during transfer")
-                snapshot_row = pool.acquire(key)
-            last_len = (lengths[row] - 1) % region + 1
-            prefix = max(last_len - qlen, 0)
-            destination = pool.tensor[indexer.slot, snapshot_row]
-            destination.zero_()
-            if prefix:
-                source_row = pending[row]
-                if source_row < 0:
+                if prefix and pending[row] < 0:
                     raise RuntimeError("Step5 PD capture is missing the indexer prefix")
-                destination[0, :prefix].copy_(state.pending_key[indexer.slot, source_row, :prefix])
-                destination[1, :prefix].copy_(state.pending_z[indexer.slot, source_row, :prefix])
-                source = slice(start, end)
-            else:
-                source = slice(end - last_len, end)
-            destination[0, prefix:last_len].copy_(index_k[source, 0])
-            destination[1, prefix:last_len].copy_(index_z[source, 0])
+                # Pin, retire and reuse must see the entire K/Z update.
+                destination = pool.tensor[indexer.slot, pool.acquire(key)]
+                destination.zero_()
+                if prefix:
+                    source_row = pending[row]
+                    destination[0, :prefix].copy_(state.pending_key[indexer.slot, source_row, :prefix])
+                    destination[1, :prefix].copy_(state.pending_z[indexer.slot, source_row, :prefix])
+                source = slice(max(start, end - last_len), end)
+                destination[0, prefix:last_len].copy_(index_k[source, 0])
+                destination[1, prefix:last_len].copy_(index_z[source, 0])
 
     def track_source(self, transfer_id: str, block_ids: list[list[int]]) -> None:
         groups = self.worker._logical_to_kernel_block_ids(block_ids)

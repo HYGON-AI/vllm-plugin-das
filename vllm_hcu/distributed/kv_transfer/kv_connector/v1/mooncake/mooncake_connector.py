@@ -2913,7 +2913,7 @@ class MooncakeConnectorWorker:
         # KDA requires a complete set of IDs, including release-only siblings.
         # Other mixed batches acknowledge only the live pull for each source.
         skipped = []
-        if not pending_reqs or self._glm53_pull():
+        if not pending_reqs or hetero_kda:
             skipped = [rid for tid, ids in cleanups.items() for rid in ids
                        if tid not in pending_reqs or rid not in pending_reqs[tid][1]]
 
@@ -2950,7 +2950,7 @@ class MooncakeConnectorWorker:
                             if not any(meta.req_blocks[rid][1]):
                                 continue
                             if not step5:
-                                if not entry.p_req_id and not self._glm53_pull():
+                                if not entry.p_req_id and not hetero_kda:
                                     self._retired_transfers.remember_consumer(tid, rid)
                             elif (
                                 not entry.ready.is_set()
@@ -2981,7 +2981,7 @@ class MooncakeConnectorWorker:
                     if self.reqs_need_send.get(tid) is not entry:
                         if live and step5:
                             retired.extend(ids)
-                        elif live or self._glm53_pull():
+                        elif live or hetero_kda:
                             rejected.extend(ids)
                         continue
                     if (rank in entry.sent_ranks
@@ -3887,9 +3887,12 @@ class MooncakeConnectorWorker:
         ):
             self._fail_pull_metas(pull_metas, "Missing or inconsistent Mooncake pull topology")
             return
-        tp2 = producer_tp == 2 and getattr(self, "glm53_kda_tp2_to_tp1", False)
-        tp4 = producer_tp == 4 and getattr(self, "glm53_kda_tp4_to_tp1", False)
-        indexer_layout = getattr(self, "glm53_indexer_kcache_layout", "") if tp2 or tp4 else ""
+        # The same TP1 decoder can also receive ordinary TP1 pulls. Only
+        # negotiated KDA connections require ACKs for release-only siblings.
+        kda = self._glm53_pull(producer_tp)
+        tp2 = kda and producer_tp == 2
+        tp4 = kda and producer_tp == 4
+        indexer_layout = getattr(self, "glm53_indexer_kcache_layout", "") if kda else ""
         metadata = MooncakeXferMetadata(
             remote_hostname=self.hostname,
             remote_port=self.rpc_port,
@@ -3973,7 +3976,7 @@ class MooncakeConnectorWorker:
                         if rid in pending and rid not in unique:
                             unique.add(rid)
                             continue
-                        if (not self._glm53_pull() and rid in pull_metas
+                        if (not kda and rid in pull_metas
                                 and not any(pull_metas[rid].local_block_ids)):
                             continue
                         self._fail_pull_metas(
@@ -3989,7 +3992,7 @@ class MooncakeConnectorWorker:
                         # A release-only notification has no destination KV.
                         missing = [
                             rid for rid in pending.difference(unique, response.err_reqs or ())
-                            if self._glm53_pull() or any(pull_metas[rid].local_block_ids)
+                            if kda or any(pull_metas[rid].local_block_ids)
                         ]
                         if missing:
                             raise ValueError(
@@ -4009,10 +4012,13 @@ class MooncakeConnectorWorker:
             self.xfer_stats.record_failed_recv()
             return
 
-    def _glm53_pull(self) -> bool:
-        """Whether this worker participates in the GLM53 KDA protocol."""
-        return (getattr(self, "glm53_kda_tp2_to_tp1", False)
-                or getattr(self, "glm53_kda_tp4_to_tp1", False))
+    def _glm53_pull(self, producer_tp: int | None = None) -> bool:
+        """Check worker capability or the selected producer on a TP1 decoder."""
+        tp2 = getattr(self, "glm53_kda_tp2_to_tp1", False)
+        tp4 = getattr(self, "glm53_kda_tp4_to_tp1", False)
+        if producer_tp is None:
+            return tp2 or tp4
+        return self.tp_size == 1 and ((producer_tp == 2 and tp2) or (producer_tp == 4 and tp4))
 
     def process_pulling_result(
         self,
@@ -4027,7 +4033,8 @@ class MooncakeConnectorWorker:
         err_reqs = [
             rid for rid in response.err_reqs or ()
             if rid not in retired and (
-                self._glm53_pull() or rid not in pull_metas or any(pull_metas[rid].local_block_ids)
+                rid not in pull_metas or any(pull_metas[rid].local_block_ids)
+                or self._glm53_pull(pull_metas[rid].producer_tp_size)
             )
         ]
 
@@ -4052,13 +4059,11 @@ class MooncakeConnectorWorker:
                 # Empty destinations only acknowledge producer-block release
                 # after an abort before allocation. The scheduler has already
                 # retired that request; no decoder KV became ready.
-                if not self._glm53_pull() and not any(pull_meta.local_block_ids):
+                if not any(pull_meta.local_block_ids):
                     continue
                 if req_id in getattr(self, "_retired_pulls", {}):
                     continue
-                if (self._glm53_pull()
-                        and getattr(self, "_glm53_kda_verify_dir", None)
-                        and any(pull_meta.local_block_ids)):
+                if self._glm53_pull() and getattr(self, "_glm53_kda_verify_dir", None):
                     self._verify_received_glm53_kda(req_id, pull_meta)
                 self.finished_recving_reqs.add(pull_meta.d_req_id)
                 log_ttft_event(
@@ -4444,8 +4449,9 @@ class MooncakeConnectorWorker:
                 return
             send_readiness = None
             if early_producer:
-                if any(any(groups) for _, groups in metadata.reqs_to_send.values()):
-                    send_readiness = auxiliary.prepare_send()
+                completed = [tid for tid, groups in metadata.reqs_to_send.values() if any(groups)]
+                if completed:
+                    send_readiness = auxiliary.prepare_send(completed)
                 self._step5_send_metadata = metadata
 
             async def record_sends():
