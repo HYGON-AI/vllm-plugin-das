@@ -162,6 +162,32 @@ class _CheckpointTransfer:
         self.active = {}
         self.require_resend = {}
         self.dense = {}
+        self.ready = True
+        self.pending_dispatch = False
+        self.bias_loaders = {}
+        self.pending_bias = set()
+
+    def _track_bias(self, name, param):
+        # Core excludes e_score_correction_bias from both meta restoration
+        # and layerwise counters. The MoE parent and router can share it.
+        if param in self.bias_loaders:
+            return
+        loader = getattr(param, "weight_loader", None)
+        if not callable(loader):
+            raise RuntimeError(f"MiniMax routing bias has no checkpoint loader: {name}")
+
+        def load_bias(param, loaded_weight):
+            if param not in self.pending_bias:
+                raise RuntimeError(f"MiniMax duplicate routing bias: {name}")
+            if loaded_weight.shape != param.shape:
+                raise ValueError(f"MiniMax routing bias shape mismatch: {name}")
+            result = loader(param, loaded_weight)
+            self.pending_bias.remove(param)
+            return result
+
+        self.bias_loaders[param] = loader
+        self.pending_bias.add(param)
+        param.weight_loader = load_bias
 
     @staticmethod
     def _record(info, coverage):
@@ -195,11 +221,16 @@ class _CheckpointTransfer:
 
         model = self.model()
         if action == "start":
+            self.ready = False
+            self.pending_dispatch = True
             # Core has just replaced live parameters with meta tensors.
             for layer in model.modules():
                 info = layerwise.get_layerwise_info(layer)
                 self.active[layer] = (info, info.reset, {})
             for layer, (info, reset, coverage) in self.active.items():
+                bias = layer._parameters.get("e_score_correction_bias")
+                if bias is not None:
+                    self._track_bias("e_score_correction_bias", bias)
                 if info.loaded_weights or info.load_numel:
                     raise RuntimeError("MiniMax reload found buffered weights from a prior update")
                 if info.load_numel_total and not getattr(reset, "_minimax_checked", False):
@@ -208,6 +239,8 @@ class _CheckpointTransfer:
                         dense = self.dense[layer] = _DenseTransfer(layer)
                     self._track_reset(info, reset, coverage, dense)
         elif action == "validate":
+            if self.pending_bias:
+                raise RuntimeError("MiniMax missing routing bias e_score_correction_bias")
             for layer, (info, reset, coverage) in self.active.items():
                 if getattr(reset, "_minimax_checked", False):
                     # Nonempty experts check their exact shard set before packing.
@@ -229,6 +262,12 @@ class _CheckpointTransfer:
                     if coverage.get(key, -1) < size:
                         raise RuntimeError(f"MiniMax recovery requires resending {key}")
         elif action in ("abort", "end"):
+            self.ready = False
+            self.pending_dispatch = True
+            for param, loader in self.bias_loaders.items():
+                param.weight_loader = loader
+            self.bias_loaders.clear()
+            self.pending_bias.clear()
             # Restore per-record callbacks even if restoring an owner fails.
             for info, reset, _ in self.active.values():
                 info.reset = reset
@@ -255,6 +294,7 @@ class _CheckpointTransfer:
                         getattr(reset, "_minimax_abort", reset)()
             self.active.clear()
             self.dense.clear()
+            self.ready = action == "end"
         else:
             raise ValueError(f"Unknown MiniMax weight update action {action!r}")
 

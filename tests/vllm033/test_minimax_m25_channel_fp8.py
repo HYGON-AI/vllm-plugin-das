@@ -738,6 +738,96 @@ def test_transfer_abort_discards_shards_and_allows_fresh_reload(fault):
         assert getattr(experts, name) is owner and owner.item() == 5
 
 
+@torch.no_grad()
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "shape", "loader"])
+def test_routing_bias_required_once_per_transfer(fault):
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    def load(param, loaded_weight):
+        if loaded_weight.isnan().any():
+            raise RuntimeError("loader rejected bias")
+        param.copy_(loaded_weight)
+
+    model = torch.nn.Module()
+    bias = model.e_score_correction_bias = torch.nn.Parameter(torch.zeros(256))
+    bias.weight_loader = load
+    model.router = torch.nn.Module()
+    model.router.e_score_correction_bias = bias
+    layerwise.record_metadata_for_reloading(model)
+    candidate.install_transfer_guard(model)
+    hook = model._hcu_ple_weight_update
+    updated = torch.zeros_like(bias)
+    updated[:8] = 2
+    for attempt in range(2):
+        layerwise.initialize_layerwise_reload(model)
+        hook("start")
+        assert not hook.ready
+        if attempt == 0:
+            if fault == "duplicate":
+                bias.weight_loader(bias, updated)
+                with pytest.raises(RuntimeError, match="duplicate routing bias"):
+                    bias.weight_loader(bias, updated)
+            else:
+                if fault == "shape":
+                    with pytest.raises(ValueError, match="shape"):
+                        bias.weight_loader(bias, updated[:-1])
+                if fault == "loader":
+                    with pytest.raises(RuntimeError, match="loader rejected"):
+                        bias.weight_loader(bias, torch.full_like(bias, float("nan")))
+                with pytest.raises(RuntimeError, match="e_score_correction_bias"):
+                    hook("validate")
+            hook("abort")
+            assert not hook.ready
+        else:
+            bias.weight_loader(bias, updated)
+            hook("validate")
+            layerwise.finalize_layerwise_reload(model, SimpleNamespace())
+            hook("end")
+            assert hook.ready
+        assert bias.weight_loader is load
+        assert model.router.e_score_correction_bias is model.e_score_correction_bias
+    logits = torch.linspace(-2, 2, 256)
+    assert (logits.sigmoid() + bias).topk(8).indices.tolist() == list(range(7, -1, -1))
+
+
+def test_worker_dispatch_requires_all_ranks_to_recover(monkeypatch):
+    import vllm.distributed as dist
+    from hcu_vllm_das.quantization import minimax_m2_activation as activation
+
+    group = SimpleNamespace(cpu_group=object(), world_size=2)
+    monkeypatch.setattr(dist, "get_tp_group", lambda: group, raising=False)
+    votes = []
+
+    def gather(outputs, state, *, group):
+        outputs[:] = [state, votes.pop(0)]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    check = Mock()
+    worker = SimpleNamespace(_check_graph_dispatch=check, _start_weight_update=Mock())
+    target = SimpleNamespace(ready=True, pending_dispatch=False)
+    draft = SimpleNamespace(ready=True, pending_dispatch=False)
+    activation._guard_dispatch(worker, {"target": target, "draft": draft},
+                               SimpleNamespace(tensor_parallel_size=2))
+    worker._check_graph_dispatch()
+    target.pending_dispatch = True
+    votes.append({"target": False, "draft": True})
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="before serving"):
+            worker._check_graph_dispatch()
+    assert not target.ready and draft.ready and check.call_count == 1
+    target.ready = target.pending_dispatch = True
+    votes.append({"target": True, "draft": True})
+    worker._check_graph_dispatch()
+    worker._check_graph_dispatch()
+    assert check.call_count == 3 and not votes
+    # A rank may fail before the model hook sees "start".
+    worker._start_weight_update(is_draft=True)
+    votes.append({"target": True, "draft": True})
+    with pytest.raises(RuntimeError, match="before serving"):
+        worker._check_graph_dispatch()
+    assert target.ready and not draft.ready
+
+
 def test_transfer_guard_is_scoped_and_does_not_replace_foreign_hook():
     from hcu_vllm_das.quantization import minimax_m2_activation as activation
 
@@ -755,6 +845,11 @@ def test_transfer_guard_is_scoped_and_does_not_replace_foreign_hook():
         activation._install_transfer_guard(context)
     assert not hasattr(model, "_hcu_ple_weight_update")
     engine.drain_pending = Mock()
+    with pytest.raises(RuntimeError, match="dispatch checks"):
+        activation._install_transfer_guard(context)
+    config.parallel_config = SimpleNamespace(tensor_parallel_size=1)
+    worker._check_graph_dispatch = Mock()
+    worker._start_weight_update = Mock()
     for backend in ("nccl", "ipc"):
         config.weight_transfer_config = SimpleNamespace(backend=backend)
         assert activation._uses_checkpoint_transfer(context)
