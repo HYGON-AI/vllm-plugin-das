@@ -87,7 +87,7 @@ Classify each hunk from `a20aa339f` as upstream-equivalent, still required, or o
 
 - [ ] **Step 2: Add DTK architecture and compiler detection**
 
-Extend the supported HIP architectures with `gfx928;gfx936;gfx938`. After `find_package(Torch REQUIRED)`, detect `ATen/dtk_macros.h`, define `DCU_ASM`, and disable the torch stable ABI target version only for DTK torch.
+Extend the supported HIP architectures with `gfx928;gfx936;gfx938`. After `find_package(Torch REQUIRED)`, detect `ATen/dtk_macros.h`, enable the `DCU_ASM` definition, and disable the torch stable ABI target version only for DTK torch.
 
 - [ ] **Step 3: Preserve main's stable ABI behavior outside DTK**
 
@@ -126,7 +126,7 @@ git commit -m "build: configure official main for DTK"
 - Modify: `/models/.worktrees/vllm-main-58ad1f3-hcu/csrc/libtorch_stable/quantization/gptq/q_gemm.cu`
 
 **Interfaces:**
-- Consumes: `DCU_ASM` from Task 2.
+- Consumes: the `DCU_ASM` definition from Task 2.
 - Produces: DTK-safe source selection while preserving main's newer activation implementation.
 
 - [ ] **Step 1: Map main activation call sites by semantic condition**
