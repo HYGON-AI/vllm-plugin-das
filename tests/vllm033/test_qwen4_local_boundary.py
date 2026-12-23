@@ -873,7 +873,9 @@ def test_mixed_source_admission_and_id_reuse(setup):
     worker.step(batch, {"mtp": NS(block_table=None)}, None)
 
 
-def _admission_scheduler(long_prefix, async_mode, capacity, reserve_full, watermark):
+def _admission_scheduler(
+    long_prefix, async_mode, capacity, reserve_full, watermark, *, five_groups=False
+):
     from vllm.config import SchedulerConfig
     from vllm.v1.core.sched.async_scheduler import AsyncScheduler
     from vllm.v1.core.sched.scheduler import Scheduler
@@ -886,11 +888,15 @@ def _admission_scheduler(long_prefix, async_mode, capacity, reserve_full, waterm
 
     template, request = long_prefix
     groups = list(template.kv_cache_config.kv_cache_groups)
-    if len(groups) == 3:
+    if len(groups) == 3 or five_groups:
         ring = CircularBufferSpec(
             block_size=8, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
         )
         groups.append(KVCacheGroupSpec(["qsa.raw"], ring))
+        if five_groups:
+            groups = [
+                KVCacheGroupSpec([f"gdn{i}"], groups[1].kv_cache_spec) for i in range(3)
+            ] + [groups[-1], groups[0]]
     cfg = KVCacheConfig(capacity, [], groups, prefix_cache_retention_interval=2176)
     config = NS(
         scheduler_config=SchedulerConfig(
@@ -1096,3 +1102,136 @@ def test_cow_admission_watermark(
         step = scheduler.schedule()
     assert short_turn == (2 if repair else 3)
     assert not scheduler.requests and not fork.num_preemptions
+
+
+@pytest.mark.parametrize("long_prefix", ["combined", "split"], indirect=True)
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("end", [121856, 124032])
+def test_cow_admission_live_replay(long_prefix, async_mode, end):
+    scheduler, _, enqueue, complete = _admission_scheduler(
+        long_prefix, async_mode, 1024, True, 0.0
+    )
+    ids = [1] * end + [2] * (131072 - end)
+    fork = enqueue("B", ids.copy())
+    fork.max_tokens = 1024
+    cache = scheduler.kv_cache_manager
+    groups = [0, 2] if len(cache.kv_cache_config.kv_cache_groups) > 2 else [0]
+    tag = fork.block_hashes[end // 64 - 1]
+    for _ in range(4):
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens.get("B")
+        assert fork._das_repaired_tail
+        assert cache.block_pool.get_cached_block(tag, groups) is None
+        complete(step)
+        if fork.num_output_tokens:
+            break
+    assert fork.num_output_tokens and scheduler.running == [fork]
+    followers = [enqueue(str(i), ids.copy()) for i in range(31)]
+    for r in followers:
+        r.max_tokens = 1024
+    remaining = 0
+    for _ in range(80):
+        step = scheduler.schedule()
+        remaining += sum(
+            131072 - r.num_computed_tokens for r in step.scheduled_new_reqs
+        )
+        complete(step)
+        if all(r.num_output_tokens for r in followers):
+            break
+    assert len(scheduler.running) == 32 and all(r.num_output_tokens for r in followers)
+    assert remaining == 31 * 64
+    assert all(not r._das_repaired_tail for r in followers)
+    assert all(not r.num_preemptions for r in [fork, *followers])
+
+
+def test_cow_admission_async_capacity(long_prefix):
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import RequestStatus
+
+    # Reproduce the 128K C32 burst with the production scheduler layout:
+    # three state groups, one ring and one combined attention group.
+    scheduler, _, enqueue, _ = _admission_scheduler(
+        long_prefix, True, 540, True, 0.0, five_groups=True
+    )
+    cache = scheduler.kv_cache_manager
+    managers = cache.coordinator.single_type_managers[:3]
+    forks = []
+    for i in range(32):
+        fork = enqueue(str(i), [1] * 121856 + [2 + i] * 9216)
+        fork.max_tokens = 1024
+        forks.append(fork)
+    pending = None
+    observed = []
+    for _ in range(45):
+        step = scheduler.schedule()
+        ids = list(step.num_scheduled_tokens)
+        tokens = [
+            []
+            if scheduler.requests[rid].is_prefill_chunk
+            else [9] * (1 + min(2, len(step.scheduled_spec_decode_tokens.get(rid, ()))))
+            for rid in ids
+        ]
+        for rid in ids:
+            if not scheduler.requests[rid].num_output_tokens:
+                for m in managers:
+                    for p in m._hcu_checkpoint_blocks.get(rid, ()):
+                        assert p.ref_cnt >= 1
+                        observed.append((rid, m, p))
+        if pending:
+            scheduler.update_from_output(*pending)
+        pending = (
+            step,
+            ModelRunnerOutput(ids, {r: i for i, r in enumerate(ids)}, tokens),
+        )
+    scheduler.update_from_output(*pending)
+    assert observed
+    assert all(not r.num_preemptions for r in forks)
+    assert len(scheduler.running) >= 24
+    assert all(r.num_output_tokens for r in scheduler.running)
+    assert all(rid not in m._hcu_checkpoint_blocks for rid, m, _ in observed)
+    # Abort after publishing: no second release of the independent slots.
+
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert cache.block_pool.get_num_free_blocks() == 539
+    assert all(p.ref_cnt == 0 for p in cache.block_pool.blocks if not p.is_null)
+
+
+def test_cow_admission_pending_fence(setup):
+    from vllm.v1.request import RequestStatus
+
+    cache, request, src = setup
+    cache.free(src)
+    fork = request("fork", 9)
+    blocks, hit, _ = cache.get_computed_blocks(fork)
+    assert cache.allocate_slots(fork, fork.num_tokens - hit, hit, blocks) is not None
+    _, retained = cache.take_kv_cache_block_copies()
+    fork.status = RequestStatus.RUNNING
+    fork.num_output_tokens = 1
+    tag = fork.block_hashes[7]
+    pool = cache.block_pool
+    cache.cache_blocks(fork, fork.num_prompt_tokens)
+    assert all(pool.get_cached_block(tag, [g]) is None for g in range(3))
+    pool.free_blocks(retained)
+    cache.cache_blocks(fork, fork.num_prompt_tokens - 1)
+    assert pool.get_cached_block(tag, [0, 1, 2]) is None
+    cache.cache_blocks(fork, fork.num_prompt_tokens)
+    assert pool.get_cached_block(tag, [0, 1, 2]) is not None
+    cache.cache_blocks(fork, fork.num_prompt_tokens)
+    cache.free(fork)
+
+
+def test_discarded_checkpoints_keep_cached_and_active_slots():
+    cached = NS(block_hash=b"retained")
+    active = NS(block_hash=None)
+    unused = NS(block_hash=None)
+    freed = []
+    manager = NS(
+        _hcu_checkpoint_blocks={"B": [cached, active, unused]},
+        _hcu_checkpoint_targets={"B": (active, 0, 128, 64)},
+        block_pool=NS(free_blocks=freed.extend),
+    )
+    for _ in range(2):
+        b._release_discarded_checkpoints(manager, "B")
+    assert len(freed) == 1 and freed[0] is unused
+    kept = manager._hcu_checkpoint_blocks["B"]
+    assert len(kept) == 2 and kept[0] is cached and kept[1] is active

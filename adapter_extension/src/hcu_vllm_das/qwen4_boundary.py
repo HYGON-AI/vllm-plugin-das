@@ -308,7 +308,32 @@ def local_for_cache(config, kv_config):
     return _local_layout(kv_config, *resolve_kv_cache_block_sizes(kv_config, config))
 
 
-def configure_local(cache, *, num_lookahead_tokens=0, has_scheduled_reqs=None):
+def _release_discarded_checkpoints(manager, rid):
+    # Independent slots never enter the decode table. A short intermediate
+    # chunk can need a slot that sparse retention immediately declines to
+    # hash. Retire those writes only after prefill output, not at allocation.
+    slots = manager._hcu_checkpoint_blocks.get(rid)
+    if not slots:
+        return
+    target = manager._hcu_checkpoint_targets.get(rid)
+    discarded, keep = [], []
+    for page in slots:
+        if page.block_hash is not None or (target and page is target[0]):
+            keep.append(page)
+        else:
+            discarded.append(page)
+    if not discarded:
+        return
+    if keep:
+        manager._hcu_checkpoint_blocks[rid] = keep
+    else:
+        del manager._hcu_checkpoint_blocks[rid]
+    manager.block_pool.free_blocks(discarded)
+
+
+def configure_local(
+    cache, *, num_lookahead_tokens=0, has_scheduled_reqs=None, async_chunk_limit=0
+):
     """Probe the *source* lookahead hash only at a proven text junction.
 
     The previous Core hash covers the salt and all preceding tokens. Verify
@@ -341,6 +366,7 @@ def configure_local(cache, *, num_lookahead_tokens=0, has_scheduled_reqs=None):
     for manager in managers.values():
         private_tail(manager, selective=True)
 
+    checkpoint_managers = []
     if coord.retention_interval == size:
         for manager in coord.single_type_managers:
             if (
@@ -350,6 +376,7 @@ def configure_local(cache, *, num_lookahead_tokens=0, has_scheduled_reqs=None):
                 and manager.has_prefill_checkpoint_blocks
             ):
                 _align_checkpoint(manager)
+                checkpoint_managers.append(manager)
                 log.warning(
                     "DMTP page-aligned checkpoint group=%d", manager.kv_cache_group_id
                 )
@@ -370,13 +397,16 @@ def configure_local(cache, *, num_lookahead_tokens=0, has_scheduled_reqs=None):
         # The first output proves that the prefill (and the private KV
         # rewrite) has run. Only now can a later exact replay cross the
         # junction. Use the fork's own lookahead hash, not a source alias.
-        for group, manager in managers.items():
+        # Validate all groups before publishing any of them. A retained CoW
+        # reference defers publication to the next output or normal finish.
+        for manager in managers.values():
             pages = manager.req_to_blocks.get(request.request_id, ())
-            if col >= len(pages):
-                continue
-            page = pages[col]
-            if page.is_null or page.ref_cnt != 1 or page.block_hash is not None:
-                continue
+            if col >= len(pages) or not manager.block_pool.is_block_writable(
+                pages[col]
+            ):
+                return False
+        for group, manager in managers.items():
+            pages = manager.req_to_blocks[request.request_id]
             manager.block_pool.cache_full_blocks(
                 request=request,
                 blocks=pages,
@@ -385,6 +415,31 @@ def configure_local(cache, *, num_lookahead_tokens=0, has_scheduled_reqs=None):
                 block_size=size,
                 kv_cache_group_id=group,
             )
+
+        request._das_repaired_tail = False
+        return True
+
+    # With local speculation, Core calls this after non-stale model output,
+    # after the prefill writes have completed. allocate_slots uses the coordinator
+    # directly, so merely scheduling the final chunk cannot publish a page.
+    cache_blocks = cache.cache_blocks
+
+    @wraps(cache_blocks)
+    def on_output(request, num_computed_tokens):
+        result = cache_blocks(request, num_computed_tokens)
+        if (
+            getattr(request, "_das_repaired_tail", False)
+            and request.status == RequestStatus.RUNNING
+            and request.num_output_tokens
+            and num_computed_tokens >= request.num_prompt_tokens
+            and _plain_prompt(request)
+            and finish_repair(request, request._das_local_hit // size - 1)
+        ):
+            for manager in checkpoint_managers:
+                _release_discarded_checkpoints(manager, request.request_id)
+        return result
+
+    cache.cache_blocks = on_output
 
     @wraps(free)
     def publish(request):
@@ -491,13 +546,19 @@ def configure_local(cache, *, num_lookahead_tokens=0, has_scheduled_reqs=None):
             # Match KVCacheManager.allocate_slots: the first admission is
             # exempt, even with a nonzero watermark. Scheduler.running may
             # be replaced or grow between admissions in the same step.
+            running = has_scheduled_reqs is not None and has_scheduled_reqs()
             if (
                 cache.watermark_blocks
-                and has_scheduled_reqs is not None
-                and has_scheduled_reqs()
+                and running
                 and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
             ):
                 required += cache.watermark_blocks
+            # The full-input cap counts only one state + checkpoint. The next
+            # async chunk can start before the first chunk's state is retired.
+            # Account for the overlapping pair per aligned state group, but
+            # never hold back the first request or change native admission.
+            if async_chunk_limit and full - end > async_chunk_limit and running:
+                required += 2 * len(checkpoint_managers)
             if required > cache.block_pool.get_num_free_blocks():
                 return normal
             request._das_local_hit = end
@@ -541,6 +602,11 @@ def _configure_local_scheduler(scheduler):
         scheduler.kv_cache_manager,
         num_lookahead_tokens=scheduler.num_lookahead_tokens,
         has_scheduled_reqs=lambda: bool(scheduler.running),
+        async_chunk_limit=(
+            scheduler.max_num_scheduled_tokens
+            if scheduler.scheduler_config.async_scheduling
+            else 0
+        ),
     )
     _mark_local_repairs(scheduler)
 
