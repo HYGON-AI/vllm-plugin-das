@@ -27,7 +27,14 @@ def _hip_symbol(library, name):
 
 class _HipRuntime:
     def __init__(self):
-        path = ctypes.util.find_library('amdhip64') or 'libamdhip64.so'
+        library_name = 'amdhip64'
+        try:
+            path = ctypes.util.find_library(library_name) or f'lib{library_name}.so'
+        except OSError as exc:
+            message = "Cannot locate the HIP runtime: library search failed"
+            if exc.errno is not None:
+                raise OSError(exc.errno, message) from None
+            raise OSError(message) from None
         try:
             self.lib = ctypes.CDLL(path)
         except OSError as exc:
@@ -59,7 +66,7 @@ class _HipRuntime:
                 r"(?:(?<![\w+.-])([a-z0-9_][\w+.-]*\.so(?:\.[0-9]+)*)"
                 r"|(?:undefined symbol|symbol not found)\s*:\s*['\"\x60]?([a-z_$][\w$@.]*)"
                 r"|\bversion\s+['\"\x60]([\w.-]+)"
-                r"|(?<![\w/.-])([a-z][a-z0-9_]*_[0-9]+(?:\.[0-9]+)*))"
+                r"|\bversion\s+([a-z][a-z0-9_]*_[0-9]+(?:\.[0-9]+)*))"
                 r"(?=$|[\s,;:'\")\x60])",
                 str(exc),
                 flags=re.IGNORECASE | re.ASCII,
