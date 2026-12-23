@@ -22,13 +22,20 @@ from vllm.v1.kv_cache_interface import (
 PAGE, UNIT = 2208, 32
 
 
-def engine(role="kv_producer", enabled=True, arch=ARCH):
+def engine(
+    role="kv_producer",
+    enabled=True,
+    arch=ARCH,
+    page=PAGE,
+    alignment=None,
+    retention=None,
+):
     init_none_hash(sha256)
     groups = [
         KVCacheGroupSpec(
             ["kv"],
             FullAttentionSpec(
-                block_size=PAGE, num_kv_heads=1, head_size=1, dtype=torch.float32
+                block_size=page, num_kv_heads=1, head_size=1, dtype=torch.float32
             ),
         )
     ]
@@ -37,17 +44,24 @@ def engine(role="kv_producer", enabled=True, arch=ARCH):
             KVCacheGroupSpec(
                 [name],
                 MambaSpec(
-                    block_size=PAGE,
+                    block_size=page,
                     shapes=((i, 1),),
                     dtypes=(torch.float32,),
                     mamba_cache_mode="align",
+                    num_prefill_checkpoint_blocks=int(alignment is not None),
+                    prefill_checkpoint_alignment=alignment,
                 ),
             )
         )
     cache = KVCacheManager(
-        KVCacheConfig(num_blocks=2048, kv_cache_tensors=[], kv_cache_groups=groups),
+        KVCacheConfig(
+            num_blocks=2048,
+            kv_cache_tensors=[],
+            kv_cache_groups=groups,
+            prefix_cache_retention_interval=retention,
+        ),
         max_model_len=262144,
-        scheduler_block_size=PAGE,
+        scheduler_block_size=page,
         hash_block_size=UNIT,
         enable_caching=True,
         use_eagle=False,
@@ -55,7 +69,7 @@ def engine(role="kv_producer", enabled=True, arch=ARCH):
     )
     cfg = NS(
         cache_config=NS(
-            block_size=PAGE,
+            block_size=page,
             enable_prefix_caching=True,
             enable_mamba_shared_prefix_checkpoint=enabled,
         ),
@@ -65,6 +79,7 @@ def engine(role="kv_producer", enabled=True, arch=ARCH):
         ),
     )
     scheduler = NS(
+        requests={},
         vllm_config=cfg,
         kv_cache_manager=cache,
         cache_config=cfg.cache_config,
@@ -73,7 +88,8 @@ def engine(role="kv_producer", enabled=True, arch=ARCH):
         use_eagle_block_drop=False,
         num_hash_lookahead_tokens=0,
         hash_block_size=UNIT,
-        mamba_has_prefill_checkpoint_blocks=False,
+        mamba_has_prefill_checkpoint_blocks=alignment is not None,
+        mamba_prefill_checkpoint_alignment=alignment,
         mamba_partial_cache_hit=cache.coordinator.enable_partial_hash_hits,
         mamba_shared_prefix_checkpoint=cache.mamba_shared_prefix_checkpoint,
     )
@@ -95,6 +111,7 @@ def request(i, shared=51456, length=60000, salt=None):
 
 
 def prefill(s, req):
+    s.requests[req.request_id] = req
     cache = s.kv_cache_manager
     blocks, hit, req.shared_prefix_boundary = cache.get_computed_blocks(req)
     ends = []
@@ -122,6 +139,7 @@ def prefill(s, req):
             cache.block_pool.free_blocks(kept)
         cache.new_step_starts()
     cache.free(req)
+    s.requests.pop(req.request_id)
     return hit, ends
 
 
@@ -234,3 +252,25 @@ def test_index_drops_oldest_chain_without_touching_cached_blocks():
     assert list(index.pages) == [owner.block_hashes[index.width]]
     assert not index.extend(request(1, shared=512), 0, PAGE)
     assert cache.block_pool.get_cached_block(owner.block_hashes[index.width - 1], [0])
+
+
+@pytest.mark.parametrize("retention", [None, 0])
+@pytest.mark.parametrize("shared", [51456, 51424])
+def test_internal_checkpoint_preserves_fork_and_prompt_tail(shared, retention):
+    from hcu_vllm_das import mamba_checkpoint_cache
+
+    mamba_checkpoint_cache.apply_all()
+    s = engine(page=2304, alignment=64, retention=retention)
+    for i in range(2):
+        prefill(s, request(i, shared=shared))
+    hit, ends = prefill(s, request(2, shared=shared))
+    assert hit == shared
+    if shared == 51456:
+        assert ends == [60000]
+    else:
+        # The 8,544-token checkpoint offset misses the kernel's 64-token grid.
+        assert len(ends) > 1
+    assert s.kv_cache_manager.get_computed_blocks(request(2, shared=shared))[1] == 59968
+    assert (
+        s.kv_cache_manager.get_computed_blocks(request(3, shared=shared))[1] == shared
+    )

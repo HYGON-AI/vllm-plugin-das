@@ -181,6 +181,10 @@ def _configure(scheduler):
     cache.mamba_shared_prefix_checkpoint = True
     for manager in recurrent:
         manager.shared_prefix_checkpoint = True
+        if manager.has_prefill_checkpoint_blocks and coord.retention_interval != 0:
+            from .checkpoint import protect_junction
+
+            protect_junction(manager, scheduler.requests)
     logger.info(
         "DSpine2 shared prefix enabled (page=%d, unit=%d, recurrent=%d)",
         dense.block_size,

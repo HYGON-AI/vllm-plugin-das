@@ -105,6 +105,17 @@ recurrent page sizes and no KV cache events. It leaves consumers and native
 DMTP unchanged. Omit `--enable-mamba-shared-prefix-checkpoint` to restore
 the default DSpine2 lookup.
 
+On gfx936, enable `VLLM_HCU_MAMBA_PREFILL_CHECKPOINT=1` with
+`--gdn-prefill-backend hcu-ck` on **all** Mooncake peers to export GDN and
+PLE states inside a prefill. Restart the deployment together and let vLLM
+select the physical page size. For the b8 E5M2 setup the 64-token kernel
+alignment and 12-token QSA ring require a multiple of 192. The plugin
+rounds the native 2,240-token minimum to 2,304 and recomputes Mamba
+padding. The hash unit stays at 32. A 51,456-token hit on a 60,000-token
+prompt can now export the 59,968 state while computing the full suffix if
+the batch has space. Other offsets retain the scheduler's alignment checks.
+Leaving the switch off preserves the original page layout.
+
 Set `DAS_DSPINE2_PREFILL_TRACE_DIR` on a Mooncake producer to collect
 per-rank scheduling traces. Use a fresh, private directory for each run.
 The JSONL files include request IDs, lengths, batch offsets and monotonic

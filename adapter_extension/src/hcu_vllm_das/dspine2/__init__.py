@@ -87,6 +87,13 @@ def install():
     original = spec_decode.init_speculator
     if getattr(original, "_hcu_dspine2", False):
         return
+    from ..environment import mamba_prefill_checkpoint_enabled
+
+    if mamba_prefill_checkpoint_enabled():
+        from vllm.platforms import current_platform
+        from . import checkpoint
+
+        checkpoint.install(type(current_platform))
     prefix.install()
     # ModelConfig inspects both the checkpoint and EAGLEConfig's wrapped name.
     for name in (ARCH, "DFlash" + ARCH):
