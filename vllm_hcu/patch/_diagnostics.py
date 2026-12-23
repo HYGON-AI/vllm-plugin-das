@@ -107,12 +107,43 @@ def _syntax_column(text: str, column: int | None, *, end: bool = False) -> int |
     return column + shift
 
 
+def _copy_os_error(exc: OSError, ancestors: set[int]) -> OSError:
+    # Letting OSError(errno, ...) choose a subclass can turn an SSL code
+    # into an unrelated filesystem error. Do not reopen or re-wrap HTTP
+    # response streams by running a subclass constructor a second time.
+    error = OSError.__new__(type(exc))
+    # URLError exposes its underlying DNS/TLS failure through both
+    # reason and args. Keep the same sanitized object in both locations.
+    reason = vars(exc).get("reason")
+    if isinstance(reason, BaseException):
+        clean_reason = (
+            safe_cause(reason, _ancestors=ancestors)
+            if id(reason) not in ancestors else RuntimeError("cyclic network error")
+        )
+        error.reason = clean_reason
+        error.args = tuple(clean_reason if arg is reason else _display_arg(arg) for arg in exc.args)
+    else:
+        error.args = tuple(_display_arg(arg) for arg in exc.args)
+    for field in ("errno", "strerror", "filename", "filename2", "winerror", "characters_written"):
+        value = getattr(exc, field, None)
+        if value is not None:
+            setattr(error, field, _display_arg(value))
+    # Keep structured fields (HTTP status, headers, SSL verification code)
+    # and share the response's existing closer. Notes are copied separately.
+    for key, value in vars(exc).items():
+        if key != "__notes__" and not (key == "reason" and isinstance(reason, BaseException)):
+            vars(error)[key] = display_path(value) if isinstance(value, str) else value
+    return error
+
+
 def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
     if isinstance(exc, getattr(builtins, "BaseExceptionGroup", ())):
         children = [safe_cause(child, _ancestors=ancestors) for child in exc.exceptions]
         if not _unsafe_type(exc) and not _BACKEND.search(exc.message):
             return exc.derive(children)
         return builtins.BaseExceptionGroup(display_path(exc.message), children)
+    if isinstance(exc, OSError) and not _unsafe_type(exc):
+        return _copy_os_error(exc, ancestors)
     # If only the traceback or a nested cause needs cleaning, preserve
     # application exception classes and fields that cannot be inferred from args.
     if not _unsafe_type(exc) and not isinstance(exc, (NameError, AttributeError, SyntaxError)):
@@ -180,9 +211,7 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
         kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
         return kind(display_path(exc), name=exc.name, path=exc.path)
     if isinstance(exc, OSError):
-        # HTTPError and other external subclasses have incompatible signatures.
-        if kind.__module__ != "builtins":
-            kind = OSError
+        # Backend-defined exception names cannot appear in the traceback.
         if exc.errno is None:
             return kind(display_path(exc))
         # str(exc) already includes errno and filename. Format each field once.
