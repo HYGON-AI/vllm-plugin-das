@@ -1216,7 +1216,7 @@ def test_cow_admission_remaining_budget(
     assert (first_hit, prefill, step_no) == (hit, 131072 - hit, turn)
 
 
-def _decode_two(scheduler, enqueue, front, length, *, pipeline=True):
+def _decode_two(scheduler, enqueue, front, length, *, pipeline=True, fallback=False):
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import RequestStatus
 
@@ -1227,21 +1227,41 @@ def _decode_two(scheduler, enqueue, front, length, *, pipeline=True):
     cache = scheduler.kv_cache_manager
     pending = None
     prefill = 0
-    turns = []
-    for turn in range(1, 9):
+    turns, hits = [], []
+    target = length
+    for turn in range(1, 80):
         step = scheduler.schedule()
         ids = list(step.num_scheduled_tokens)
         assert "front" in ids
+        for data in step.scheduled_new_reqs:
+            if data.req_id == "fork":
+                hits.append(data.num_computed_tokens)
+                target = fork.num_tokens
         if turn == 1:
-            assert fork._das_local_hit == 124032 and step.kv_cache_block_copies
+            assert fork._das_local_hit == (121856 if fallback else 124032)
+            assert (
+                hasattr(
+                    next(r for r in step.scheduled_new_reqs if r.req_id == "fork"),
+                    "_das_repair_end",
+                )
+                is not fallback
+            )
         n = step.num_scheduled_tokens.get("fork", 0)
-        prefill += min(n, max(0, length - fork.num_computed_tokens + n))
-        assert not fork.num_preemptions
-        if n and fork.is_prefill_chunk and n == 2176:
+        start = fork.num_computed_tokens - n
+        prefill += min(n, max(0, target - start))
+        if not fallback:
+            assert not fork.num_preemptions
+        if (
+            fork._das_repaired_tail
+            and n
+            and fork.is_prefill_chunk
+            and start // 2176 == (fork.num_computed_tokens - 1) // 2176
+            and fork.num_computed_tokens < length - 64
+        ):
             for manager in cache.coordinator.single_type_managers[:3]:
                 assert "fork" not in manager._hcu_checkpoint_targets
                 assert not manager._hcu_checkpoint_blocks.get("fork")
-        if not fork.num_output_tokens:
+        if not fallback and not fork.num_output_tokens:
             assert fork._das_repaired_tail
         tokens = [[] if scheduler.requests[r].is_prefill_chunk else [9] for r in ids]
         if pending:
@@ -1257,7 +1277,15 @@ def _decode_two(scheduler, enqueue, front, length, *, pipeline=True):
             turns.append(turn)
         if len(turns) == 2:
             break
-    assert not fork._das_repaired_tail and prefill == length - 124032
+    assert not fork._das_repaired_tail
+    if fallback:
+        assert (hits, prefill, fork.num_preemptions) == (
+            [121856, 126208, 128320],
+            6593,
+            2,
+        )
+    else:
+        assert hits == [124032] and prefill == length - 124032
     if pending:
         scheduler.update_from_output(*pending)
     scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
@@ -1297,6 +1325,56 @@ def test_cow_admission_first_decode(
 
 
 @pytest.mark.parametrize("reserve_full", [False, True])
+@pytest.mark.parametrize(
+    "capacity,front,second",
+    [
+        (100, 2176, 8),
+        (101, 2176, 4),
+        (102, 2176, 4),
+        (103, 2176, 4),
+        (104, 2176, 3),
+        (540, 2176, 8),
+        (100, 2177, 4),
+        (101, 2177, 3),
+        (104, 2177, 3),
+    ],
+)
+def test_cow_admission_ordinary_decode_pressure(
+    long_prefix, reserve_full, capacity, front, second
+):
+    scheduler, _, enqueue, _ = _admission_scheduler(
+        long_prefix,
+        True,
+        capacity,
+        reserve_full,
+        0.0,
+        five_groups=True,
+        background=capacity == 540,
+    )
+    fallback = capacity in (100, 540) and front == 2176
+    assert _decode_two(scheduler, enqueue, front, 128384, fallback=fallback) == [
+        5 if fallback else 2,
+        second,
+    ]
+
+
+@pytest.mark.parametrize("reserve_full", [False, True])
+@pytest.mark.parametrize("capacity", [106, 113])
+@pytest.mark.parametrize(
+    "threshold,first",
+    [(128, 56), (1024, 10), (2047, 8), (2048, 7), (2112, 7), (2176, 5)],
+)
+def test_cow_admission_subpage_chunks(
+    long_prefix, reserve_full, capacity, threshold, first
+):
+    scheduler, _, enqueue, _ = _admission_scheduler(
+        long_prefix, True, capacity, reserve_full, 0.0, five_groups=True
+    )
+    scheduler.scheduler_config.long_prefill_token_threshold = threshold
+    assert _decode_two(scheduler, enqueue, 128, 131072) == [first, first + 1]
+
+
+@pytest.mark.parametrize("reserve_full", [False, True])
 @pytest.mark.parametrize("pipeline", [False, True])
 @pytest.mark.parametrize(
     "threshold,chunks", [(2176, 4), (4096, 3), (4351, 3), (4352, 2)]
@@ -1316,19 +1394,20 @@ def test_cow_admission_single_page_chunks(
 
 
 @pytest.mark.parametrize("shared", [False, True])
-def test_cow_admission_keeps_exported_single_page(long_prefix, shared):
+@pytest.mark.parametrize("chunk", [2048, 2176])
+def test_cow_admission_keeps_exported_single_page(long_prefix, shared, chunk):
     scheduler, _, enqueue, _ = _admission_scheduler(
         long_prefix, True, 128, True, 0.0, five_groups=True
     )
     cache = scheduler.kv_cache_manager
     start = 124032
-    end = start + 2176
-    fork = enqueue("fork", [1] * start + [2] * (7040 if shared else 2176))
+    end = start + chunk
+    fork = enqueue("fork", [1] * start + [2] * (7040 if shared else chunk))
     blocks, hit, _ = cache.get_computed_blocks(fork)
     assert hit == start and fork._das_repaired_tail
     if shared:
         fork.shared_prefix_boundary = end - 64
-    assert cache.allocate_slots(fork, 2176, hit, blocks) is not None
+    assert cache.allocate_slots(fork, chunk, hit, blocks) is not None
     for manager in cache.coordinator.single_type_managers[:3]:
         page, *target = manager._hcu_checkpoint_targets["fork"]
         assert target == [start, end, end - 64]

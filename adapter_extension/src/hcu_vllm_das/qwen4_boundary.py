@@ -224,10 +224,20 @@ def _plain_prompt(req):
 
 
 def _skip_discarded_slots(manager, get_request):
-    """Suppress only unpublishable one-page writes, before reserving a slot."""
+    """Suppress unpublishable writes confined to a single state page."""
+    from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
+
     count = manager.get_num_blocks_to_allocate
     size = manager.block_size
     unit = manager.block_pool.hash_block_size
+
+    def checkpoint(end):
+        return get_mamba_prefill_checkpoint_position(
+            end,
+            unit,
+            manager.drop_eagle_checkpoint_block,
+            num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+        )
 
     @wraps(count)
     def reserve(
@@ -243,20 +253,23 @@ def _skip_discarded_slots(manager, get_request):
         end = num_tokens_main_model
         if (
             not apply_admission_cap
-            and end % size == 0
-            and end - total_computed_tokens == size
+            and end - total_computed_tokens > unit
+            and (end - 1) // size == total_computed_tokens // size
         ):
             req = get_request(request_id)
+            position = checkpoint(end)
             if (
                 getattr(req, "_das_repaired_tail", False)
                 and _plain_prompt(req)
-                and end < req.num_prompt_tokens - unit
-                and req.shared_prefix_boundary != end - unit
+                and end < req.num_prompt_tokens
+                and position % size != 0
+                and position != checkpoint(req.num_prompt_tokens)
+                and position != req.shared_prefix_boundary
             ):
                 # Sparse retention clears prefill_end. Restore it for this
-                # chunk only: end-unit is discarded, and end-size is the
-                # input state. The worker's legacy column guard rejects
-                # that earlier column when there is no explicit target.
+                # chunk only. With start and end-1 in the same page the
+                # legacy column is strictly before the input column, so
+                # the worker rejects it without an explicit target.
                 prefill_end = req.num_prompt_tokens
         return count(
             request_id,
@@ -385,7 +398,7 @@ def configure_local(
     *,
     num_lookahead_tokens=0,
     has_scheduled_reqs=None,
-    async_chunk_limit=None,
+    async_budget=None,
     get_request=None,
 ):
     """Probe the *source* lookahead hash only at a proven text junction.
@@ -613,8 +626,13 @@ def configure_local(
             # async chunk can start before the first chunk's state is retired.
             # Account for the overlapping pair per aligned state group, but
             # never hold back the first request or change native admission.
-            if running and async_chunk_limit and full - end > async_chunk_limit():
-                required += 2 * len(checkpoint_managers)
+            if running and async_budget:
+                limit, prior_decode = async_budget(selected[main][-1])
+                # An ordinary decode can evict the last request even if
+                # that victim itself skips the next scheduling opportunity.
+                required += prior_decode
+                if full - end > limit:
+                    required += 2 * len(checkpoint_managers)
             if required > cache.block_pool.get_num_free_blocks():
                 return normal
             request._das_local_hit = end
@@ -633,27 +651,15 @@ def configure_local(
     )
 
 
-def _fence_first_decode(scheduler, output):
-    """Let the last prefill retire first if its overlapping decode cannot fit."""
+def _decode_pages(scheduler, rid, start, drafts):
+    """Read-only marginal cost on the already allocated tables."""
     cache = scheduler.kv_cache_manager
-    free = cache.block_pool.get_num_free_blocks()
-    for rid in output.num_scheduled_tokens:
-        req = scheduler.requests[rid]
-        if (
-            not getattr(req, "_das_repaired_tail", False)
-            or req.num_computed_tokens != req.num_prompt_tokens
-            or req.max_tokens <= 1
-            or req.num_preemptions
-        ):
-            continue
-        # AsyncScheduler has installed the actual draft placeholders. Probe
-        # the next forward on the allocated tables, not the original hit:
-        # aligned state groups ignore attention's lookahead for page counts.
-        start = req.num_computed_tokens
-        end = min(start + 1 + len(req.spec_token_ids), cache.max_model_len - 1)
-        if end <= start:
-            continue
-        needed = cache.coordinator.get_num_blocks_to_allocate(
+    end = min(start + 1 + drafts, cache.max_model_len - 1)
+    if end <= start:
+        return 0
+    return max(
+        0,
+        cache.coordinator.get_num_blocks_to_allocate(
             request_id=rid,
             num_tokens=min(end + scheduler.num_lookahead_tokens, cache.max_model_len),
             new_computed_blocks=cache.empty_kv_cache_blocks.blocks,
@@ -662,10 +668,33 @@ def _fence_first_decode(scheduler, output):
             num_local_computed_tokens=start,
             num_tokens_main_model=end,
             apply_admission_cap=True,
+        ),
+    )
+
+
+def _fence_first_decode(scheduler, output):
+    """Budget earlier ordinary decodes before deciding which forks can overlap."""
+    free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    for req in scheduler.running:
+        rid = req.request_id
+        if (
+            rid not in output.num_scheduled_tokens
+            or req.is_prefill_chunk
+            or req.num_computed_tokens + 2 - req.num_output_placeholders
+            >= req.num_prompt_tokens + req.max_tokens
+        ):
+            continue
+        # AsyncScheduler has installed the actual draft placeholders. State
+        # groups ignore attention's lookahead when computing their page count.
+        needed = _decode_pages(
+            scheduler, rid, req.num_computed_tokens, len(req.spec_token_ids)
         )
-        if needed > free:
-            # Skip one scheduling opportunity, not the whole batch. Do not
-            # free in-flight writes or publish the fork on a placeholder.
+        if (
+            needed > free
+            and getattr(req, "_das_repaired_tail", False)
+            and req.num_computed_tokens == req.num_prompt_tokens
+            and not req.num_preemptions
+        ):
             req.next_decode_eligible_step = max(
                 req.next_decode_eligible_step, scheduler.current_step + 2
             )
@@ -680,6 +709,7 @@ def _mark_local_repairs(scheduler, *, async_mode=False):
 
     @wraps(original)
     def update(scheduler_output):
+        new_repair = False
         for data in scheduler_output.scheduled_new_reqs:
             req = scheduler.requests[data.req_id]
             # Cold misses (hit == 0) are sources too. A streaming input may
@@ -688,10 +718,18 @@ def _mark_local_repairs(scheduler, *, async_mode=False):
                 data._das_hc_source = True
             if getattr(req, "_das_repaired_tail", False) and not req.num_preemptions:
                 data._das_repair_end = req._das_local_hit
+                new_repair = True
         # Core drops completed chunks from this set during update. Check
         # before it runs and avoid scanning pure decode batches.
-        check_decode = async_mode and bool(
-            scheduler_output.scheduled_new_reqs or scheduler._inflight_prefills
+        check_decode = async_mode and (
+            new_repair
+            or (
+                bool(scheduler._inflight_prefills)
+                and any(
+                    getattr(r, "_das_repaired_tail", False)
+                    for r in scheduler._inflight_prefills
+                )
+            )
         )
         result = original(scheduler_output)
         if check_decode:
@@ -707,12 +745,16 @@ def _track_prefill_budget(scheduler):
     config = scheduler.scheduler_config
     start = cache.new_step_starts
     reserve = scheduler._reserve_prefill_lookahead
-    used = count = 0
+    used = count = demand = 0
+    # Account only when a fork is actually probed. Allocation of each
+    # preceding request has completed by then, and each is counted once.
+    prior = []
 
     @wraps(start)
     def reset():
-        nonlocal used, count
-        used = count = 0
+        nonlocal used, count, demand
+        used = count = demand = 0
+        prior.clear()
         return start()
 
     @wraps(reserve)
@@ -726,9 +768,13 @@ def _track_prefill_budget(scheduler):
         if tokens:
             used += tokens
             count += 1
+            end = num_computed_tokens + tokens
+            if end >= request.num_tokens and request.max_tokens > 1:
+                prior.append((request.request_id, end))
         return tokens
 
-    def remaining():
+    def remaining(source):
+        nonlocal demand
         slots = scheduler.vllm_config.speculative_config.max_num_new_slots_for_drafting
         limit = (
             min(
@@ -741,7 +787,17 @@ def _track_prefill_budget(scheduler):
         # it adaptively. A replay window consumes query budget as well.
         if config.long_prefill_token_threshold > 0:
             limit = min(limit, config.long_prefill_token_threshold)
-        return limit - scheduler.prefix_replay_tokens
+        demand += sum(
+            _decode_pages(scheduler, rid, end, scheduler.num_spec_tokens)
+            for rid, end in prior
+        )
+        prior.clear()
+        # With local (non-deferred) CoW, Core drops the source hold at
+        # the end of schedule(). Credit only a previously free main source
+        # against *next step* demand, never against this step's allocation.
+        if demand and not scheduler.defer_block_free and source.ref_cnt == 0:
+            return limit - scheduler.prefix_replay_tokens, demand - 1
+        return limit - scheduler.prefix_replay_tokens, demand
 
     cache.new_step_starts = reset
     scheduler._reserve_prefill_lookahead = account
@@ -754,7 +810,7 @@ def _configure_local_scheduler(scheduler):
         num_lookahead_tokens=scheduler.num_lookahead_tokens,
         has_scheduled_reqs=lambda: bool(scheduler.running),
         get_request=scheduler.requests.get,
-        async_chunk_limit=(
+        async_budget=(
             _track_prefill_budget(scheduler)
             if scheduler.scheduler_config.async_scheduling
             else None
