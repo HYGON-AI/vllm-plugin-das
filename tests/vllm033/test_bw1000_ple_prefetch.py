@@ -90,6 +90,7 @@ def test_skip(setup, skip):
 @pytest.mark.parametrize("mode", ["NONE", "FULL", "PIECEWISE"])
 def test_lookahead_replay(setup, mode, monkeypatch):
     p, backbone, config, emb, ctx, events = setup
+    assert p.logger.name.startswith("vllm.")
     ctx.cudagraph_runtime_mode = getattr(p.CUDAGraphMode, mode)
     p.configure(backbone, config)
     p.configure(backbone, config)

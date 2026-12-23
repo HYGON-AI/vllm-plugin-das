@@ -12,7 +12,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from .ple_amd import HcuQwen4NGramEmbedding
 
-logger = init_logger(__name__)
+logger = init_logger("vllm.hcu_ple_prefetch")
 
 
 def _allow_overlap(ctx):
@@ -27,6 +27,7 @@ def _start(input_ids: torch.Tensor, starts: torch.Tensor, context: torch.Tensor,
     if _allow_overlap(ctx):
         table = ctx.no_compile_layers[name].ple_embedding.ngram_embedding
         table.start_prefetch(ids)
+        logger.info_once("HCU Qwen4Exp Core pinned PLE prefetch started: %s", name)
 
 
 def _finish(
