@@ -284,6 +284,11 @@ def _shared_swa_pages(config, groups, demands):
     The next admission can overlap that entire footprint. _reservations
     caps the shared floor at the original per-bundle two-step reservations.
     """
+    shared_pages = (config.additional_config or {}).get('hcu_async_swa_shared_pages', True)
+    if not isinstance(shared_pages, bool):
+        raise ValueError('hcu_async_swa_shared_pages requires a JSON boolean')
+    if not shared_pages:
+        return ()
     scheduler = config.scheduler_config
     parallel = config.parallel_config
     if (not getattr(scheduler, 'async_scheduling', False)

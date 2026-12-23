@@ -7,9 +7,11 @@ from types import SimpleNamespace as NS
 
 import pytest
 from test_dsa_cache_pools import _budget_plans, request, setup
+from test_spf_port import scheduler_for_plan
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config, get_kv_cache_capacity
 from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from hcu_vllm_das import dsa_cache_pools as pools
@@ -122,6 +124,76 @@ def test_async_two_chunks_still_use_native_cap_and_distinct_pages():
     assert manager.allocate_slots(request('overflow', 65536), 32768,
                                   full_sequence_must_fit=True) is None
     assert swa.block_pool.get_num_free_blocks() == free - 3072
+
+
+@pytest.mark.parametrize('invalid', [None, 0, 1, 'false', 'true'])
+def test_async_swa_switch_requires_boolean(invalid):
+    cfg, groups = async_groups()
+    cfg.additional_config['hcu_async_swa_shared_pages'] = invalid
+    with pytest.raises(ValueError, match='hcu_async_swa_shared_pages'):
+        pools._sizing(cfg, groups)
+
+
+@pytest.mark.parametrize('shared, budget, capacity, pages, long_tokens', [
+    (False, 1_400_000_000, 3, 6159, 20480),
+    (True, 1_400_000_000, 4, 4398, 0),
+    (True, 1_600_000_000, 4, 5221, 20480),
+])
+def test_async_fcfs_swa_layout_switch(monkeypatch, shared, budget, capacity, pages, long_tokens):
+    monkeypatch.setenv('VLLM_HCU_DSV41_SLO_SCHEDULING', '0')
+    monkeypatch.setenv('AX_TRA155_SPF', '0')
+    cfg, groups = async_groups()
+    cfg.scheduler_config.max_num_active_seqs = 16
+    cfg.additional_config.update(hcu_async_swa_shared_pages=shared, hcu_prefill_batch_wait_ms=0)
+    plan, = _budget_plans(cfg, groups, [budget])
+    assert get_kv_cache_capacity(cfg, plan)[1] == capacity
+    assert plan.kv_cache_tensors[0].size <= budget
+    index = next(i for i, g in enumerate(groups)
+                 if isinstance(next(iter(pools._specs(g)))[1], SlidingWindowMLASpec))
+    assert plan.pool_blocks[index] - 1 == pages
+    if not shared:
+        assert not pools._sizing(cfg, groups).async_swa
+        assert plan.swa_headroom_tokens == 0
+        assert pools.materialize(cfg, groups, plan.num_blocks, 0).pool_blocks == plan.pool_blocks
+    clone = pickle.loads(pickle.dumps(plan))
+    for rank in range(8):
+        view = pools.localize(cfg, clone, rank)
+        assert view.pool_blocks == plan.pool_blocks
+        assert view.pool_offsets == plan.pool_offsets
+        assert view.kv_cache_tensors[0].size == plan.kv_cache_tensors[0].size
+
+    # Exercise Core FCFS with local cold prompts and no RDMA peer.
+    cfg.kv_transfer_config = None
+    cfg.speculative_config.max_num_new_slots_for_drafting = 0
+    cfg.speculative_config.num_speculative_tokens_per_batch_size = None
+    cfg.speculative_config.use_eagle = lambda: False
+    cfg.speculative_config.use_eagle_block_drop = lambda: False
+    cfg.speculative_config.needs_eagle_block_drop = lambda: False
+    engine = scheduler_for_plan(cfg, plan, asynchronous=True, replay=True)
+    engine.scheduler_reserve_full_isl = True
+    assert not engine._spf and not engine._prefill_batch_wait
+    assert engine.max_num_active_reqs == 16 and engine.num_lookahead_tokens == 5
+
+    def enqueue(key, size):
+        req = request(key, size)
+        req.max_tokens = req.sampling_params.max_tokens = 1
+        engine.add_request(req)
+
+    enqueue('first', 98304)
+    previous = None
+    for _ in range(3):
+        batch = engine.schedule()
+        assert batch.num_scheduled_tokens == {'first': 32768}
+        if previous is not None:
+            engine.update_from_output(previous, ModelRunnerOutput(
+                req_ids=['first'], req_id_to_index={'first': 0}, sampled_token_ids=[[]]))
+        previous = batch
+    enqueue('short', 12288)
+    enqueue('long', 98304)
+    actual = engine.schedule().num_scheduled_tokens
+    assert actual.get('long', 0) == long_tokens
+    assert actual['short'] == 12288
+    assert sum(actual.values()) == 12288 + long_tokens
 
 
 def test_async_swa_tail_tracks_physical_slots_and_budget():

@@ -57,6 +57,19 @@ the synchronous scheduler.
 Check the reported KV capacity when sizing a deployment. On W4A8 DSpark
 LayerSplit Mooncake producers with TP1, DCP1 and chunked prefill, the
 physical sliding-window pools can share the second batch's token budget.
+Sharing defaults to enabled for eligible asynchronous producers, independently
+of the SLO preset and the batch wait window. To restore the original per-request
+reservation while keeping asynchronous scheduling, add
+`"hcu_async_swa_shared_pages": false` to the existing `--additional-config`
+JSON object and restart the service. Use a JSON boolean. Setting it to
+`true` or omitting it keeps the eligibility checks in effect.
+
+At startup, check `Independent DSA async SWA layout` for `shared` or
+`native`, the full-context capacity and extra pages above the base layout.
+With a tight budget, sharing can fit more maximum-length requests but
+leave too few pages to admit a long prompt behind a short one in the same
+step. Compare batch utilization and TTFT on the target workload.
+
 The planner budgets for both in-flight batches and the next full prompt
 admission. A pending mixed batch can still pin retained context, draft
 tokens and page rounding for each request. With one exclusive compressor

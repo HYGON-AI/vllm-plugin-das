@@ -142,6 +142,16 @@ def _plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
             vllm_config.parallel_config.decode_context_parallel_size,
         )
         plans.append(plan)
+    if getattr(vllm_config.scheduler_config, 'async_scheduling', False):
+        shared = any(peak is not None for _, peak in sizing.async_swa)
+        base = sizing.counts(blocks // sizing.units)
+        extra = {i: plans[0].pool_blocks[i] - base[i]
+                 for i, (_, peak) in enumerate(sizing.async_swa) if peak is not None}
+        logger.info(
+            'Independent DSA async SWA layout=%s, full-context bundles=%d, '
+            'extra SWA pages=%d, extra pages by pool=%s',
+            'shared' if shared else 'native', blocks // sizing.units, sum(extra.values()), extra,
+        )
     return plans
 
 
