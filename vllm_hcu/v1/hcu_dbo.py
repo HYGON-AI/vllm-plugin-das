@@ -29,7 +29,7 @@ What the framework's V2 microbatching misses for Step5, fixed here:
   at the shared split point and agrees to split only if both halves have a
   prefill row.
 - the microbatch threads run on GPU 0 unless given this rank's HIP context
-  (_patch_thread_device), and the second microbatch's workspace is never sized.
+  (_prepare_thread_device), and the second microbatch's workspace is never sized.
 
 DP8 prefill node, 32 x 65536 random / real-text prompts (2026-10-15, one server,
 interleaved): ~22.93k -> ~23.85k tok/s random (+3.9%), 23.2k -> 24.1k real
@@ -72,6 +72,8 @@ def enable_in_worker(vllm_config) -> bool:
     pc = vllm_config.parallel_config
     if DBO_MIN_TOKENS <= 0 or pc.data_parallel_size <= 1 or pc.enable_dbo:
         return False
+    # Resolve HIP entry points before changing config or process-wide hooks.
+    install_thread_device = _prepare_thread_device()
     _patch_compute_hash()
     _patch_revalidation()
     pc.enable_dbo = True
@@ -91,7 +93,7 @@ def enable_in_worker(vllm_config) -> bool:
     import vllm.v1.worker.workspace as ws
 
     ws.dbo_current_ubatch_id = lambda: 0
-    _patch_thread_device()
+    install_thread_device()
     logger.warning(
         "HCU DBO on: steps with >= %d tokens on every DP rank run as two "
         "microbatches",
@@ -277,7 +279,7 @@ def _patch_dp_threshold() -> None:
     dpu.check_ubatch_thresholds = check_ubatch_thresholds
 
 
-def _patch_thread_device() -> None:
+def _prepare_thread_device():
     """Microbatch threads are new threads: no current device and no HIP
     context. torch.cuda.set_device does not make a context current, and
     Inductor's static Triton launcher, finding none, makes device 0's primary
@@ -290,7 +292,7 @@ def _patch_thread_device() -> None:
 
     orig_enter = UBatchContext.__enter__
     if getattr(orig_enter, "_hcu_dbo", False):
-        return
+        return lambda: None
     library_path = "libamdhip64.so"
     try:
         hip = ctypes.CDLL(library_path)
@@ -366,8 +368,6 @@ def _patch_thread_device() -> None:
         return orig_enter(self)
 
     __enter__._hcu_dbo = True
-    UBatchContext.__enter__ = __enter__
-
     orig_exit = UBatchContext.__exit__
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -377,7 +377,11 @@ def _patch_thread_device() -> None:
             logger.error("HCU DBO: microbatch %d failed", self.id, exc_info=exc_val)
         return orig_exit(self, exc_type, exc_val, exc_tb)
 
-    UBatchContext.__exit__ = __exit__
+    def install():
+        UBatchContext.__enter__ = __enter__
+        UBatchContext.__exit__ = __exit__
+
+    return install
 
 
 def _patch_slicing() -> None:

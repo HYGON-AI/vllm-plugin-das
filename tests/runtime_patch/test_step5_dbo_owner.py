@@ -85,7 +85,7 @@ def _runtime(monkeypatch, *, threshold=4096, master=True):
     patches = {
         name: Mock(name=name) for name in (
             "_patch_compute_hash", "_patch_revalidation", "_patch_dp_threshold",
-            "_patch_slicing", "_patch_thread_device",
+            "_patch_slicing", "_prepare_thread_device",
         )
     }
     namespace = _load_functions("vllm_hcu/v1/hcu_dbo.py", {
@@ -258,3 +258,49 @@ def test_hcu_auto_enable_marks_owner_and_installs_hooks_once(monkeypatch, model)
     assert runtime.dsa_state.schedule is wrapped_schedule
     for patch in runtime.patches.values():
         patch.assert_called_once_with()
+
+
+@pytest.mark.parametrize("missing", ["hipDevicePrimaryCtxRetain", "hipCtxSetCurrent", "library"])
+def test_hip_preflight_failure_allows_retry(monkeypatch, missing):
+    import ctypes
+
+    runtime = _runtime(monkeypatch)
+    config = _config(enabled=False)
+    pc = config.parallel_config
+    original = vars(pc).copy()
+    sm = runtime.uu.create_sm_control_context
+    workspace = runtime.ws.dbo_current_ubatch_id
+
+    class Context:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    enter, leave = Context.__enter__, Context.__exit__
+    monkeypatch.setattr(sys.modules["vllm.v1.worker.ubatching"], "UBatchContext", Context, raising=False)
+    _load_functions("vllm_hcu/v1/hcu_dbo.py", {"_prepare_thread_device"}, runtime.enable.__globals__)
+    library = SimpleNamespace(hipDevicePrimaryCtxRetain=Mock(), hipCtxSetCurrent=Mock())
+    if missing == "library":
+        loader = Mock(side_effect=OSError("library not found"))
+    else:
+        delattr(library, missing)
+        loader = Mock(return_value=library)
+    monkeypatch.setattr(ctypes, "CDLL", loader)
+    with pytest.raises(OSError if missing == "library" else RuntimeError):
+        runtime.enable(config)
+    assert vars(pc) == original
+    assert runtime.uu.create_sm_control_context is sm
+    assert runtime.ws.dbo_current_ubatch_id is workspace
+    assert Context.__enter__ is enter and Context.__exit__ is leave
+    for hook in runtime.patches.values():
+        hook.assert_not_called()
+
+    loader.side_effect = None
+    loader.return_value = SimpleNamespace(hipDevicePrimaryCtxRetain=Mock(), hipCtxSetCurrent=Mock())
+    assert runtime.enable(config) is True
+    assert pc.enable_dbo and pc._hcu_step5_dbo
+    assert Context.__enter__ is not enter and Context.__exit__ is not leave
+    assert runtime.enable(config) is False
+    assert loader.call_count == 2
