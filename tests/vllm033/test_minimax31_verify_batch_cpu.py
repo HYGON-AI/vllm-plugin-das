@@ -296,38 +296,36 @@ def test_automatic_blas_dispatch(monkeypatch, rows, expected):
     from unittest.mock import Mock
 
     from hcu_vllm_das.parallel import minimax31_blas as blas
+    from hcu_vllm_das.parallel import minimax31_blas_heuristic as heuristic
 
-    ids = (27097, 27278, 27301, 27290, 27223)
+    ids = (27097, 27278, 27301, 27290, 27223, 27208)
     lib = SimpleNamespace(
         create_plan=Mock(return_value=55), plan_count=lambda plan: len(ids),
-        solution_id=Mock(side_effect=lambda plan, i: ids[i]),
+        solution_id=lambda plan, i: ids[i],
         solution_workspace=lambda plan, i: 0, destroy_plan=Mock(),
     )
     lt = SimpleNamespace(_library=lambda _: lib, project=Mock())
     monkeypatch.setitem(sys.modules, "lightop.minimax31_decode_lt", lt)
     monkeypatch.setattr(blas, "_solution", blas._solution.__wrapped__)
+    default = Mock(return_value=27208)
+    monkeypatch.setattr(heuristic, "default_solution", default)
     q = torch.empty(rows, 8192, dtype=torch.int8, device="meta")
     w = torch.empty(6144, 8192, dtype=torch.int8, device=q.device)
     qs, ws = torch.ones(rows, 1, device=q.device), torch.ones(6144, 1, device=q.device)
-    native = Mock(return_value=(True, torch.empty(1, rows, 6144, device=q.device, dtype=torch.bfloat16)))
-    monkeypatch.setitem(sys.modules, "lightop._lmslim_native.quantize.quant_ops",
-                        SimpleNamespace(hipblaslt_w8a8_channelwise_gemm=native))
 
-    out = blas.native_mm(q, w.t(), qs, ws)
+    assert blas.native_mm(q, w.t(), qs, ws) is lt.project.return_value
     assert lib.create_plan.call_args.args[:3] == (6144, rows, 8192)
     lib.destroy_plan.assert_called_once_with(55)
-    if expected is not None:
-        native.assert_not_called()
-        assert lt.project.call_args.args[-1] == expected
+    if expected is None:
+        # The heuristic wins over both the first enumerated ID and 27278.
+        default.assert_called_once_with(lib, *lib.create_plan.call_args.args[:-1])
+        expected = 27208
     else:
-        # Even when 27278 is available, BLAS must choose the algorithm.
-        lt.project.assert_not_called()
-        lib.solution_id.assert_not_called()
-        native.assert_called_once()
-        a, b, *rest = native.call_args.args
-        assert a is q and b.shape == w.shape and b.is_contiguous()
-        assert rest == [qs, ws, rows, 6144, 8192, "NT", torch.bfloat16, None]
-        assert out.shape == (rows, 6144) and out.is_contiguous()
+        default.assert_not_called()
+    lt.project.assert_called_once()
+    path, left, left_scale, right, right_scale, solution = lt.project.call_args.args
+    assert path is None and left.shape == w.shape and left.is_contiguous()
+    assert left_scale is ws and right is q and right_scale is qs and solution == expected
 
 
 def test_ignore_qkv_and_nonzero_workspace_solutions(monkeypatch):

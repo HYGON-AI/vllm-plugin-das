@@ -275,3 +275,19 @@ def test_fallback_reuses_one_variant_across_rows(device):
         assert (out == k).all().item()
     print(f"MiniMax W8A8 variants for K={k}, 10 row counts: {len(cache) - before} new")
     assert len(cache) - before <= 1
+
+
+@torch.inference_mode()
+def test_large_m_native_submission_failure(device, monkeypatch):
+    """Leave the output unwritten and let the installed project() check status."""
+    from lightop.minimax31_decode_lt import _library
+
+    from hcu_vllm_das.parallel import minimax31_blas as blas
+
+    q = torch.zeros(6144, 3072, dtype=torch.int8, device=device)
+    w = torch.zeros_like(q).t()
+    qs = torch.ones(6144, 1, device=device)
+    ws = torch.ones_like(qs)
+    monkeypatch.setattr(_library(None), "run_plan", lambda *args: 6)
+    with pytest.raises(RuntimeError, match="status 6"):
+        blas.native_mm(q, w, qs, ws)

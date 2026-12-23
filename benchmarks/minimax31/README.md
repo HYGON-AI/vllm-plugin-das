@@ -328,8 +328,12 @@ At 128 local VERIFY rows the default uses transposed channelwise
 hipBLASLt. With shared activation fusion enabled, shared Down calls
 LightOp Smooth first and uses transposed hipBLASLt if Smooth declines.
 Automatic selection uses tile preferences for M up to 96 only. For
-M above 96, including PCP prefill, the plugin checks for zero-workspace
-support and calls the native channelwise GEMM with no solution override.
+M above 96, including PCP prefill, the plugin queries hipBLASLt for its
+default zero-workspace solution and checks the ID against LightOp's
+supported plans. Plan enumeration order does not determine the default.
+Both automatic paths use LightOp `minimax31_decode_lt.project`, which
+checks the native `run_plan` submission status. The heuristic query uses
+the hipBLASLt 0.10.0 ABI from DTK 26.10. An unrecognized ABI is a plan miss.
 Explicit M128 VERIFY bindings retain priority.
 If automatic selection finds no plan or no qualified zero-workspace
 tile, it warns and uses the MiniMax Triton INT8 kernel with the same scale

@@ -14,8 +14,14 @@ Permanent weight processing remains in process_weights_after_loading on fresh lo
 
 The default uses the installed hipBLASLt library. For the four eligible
 N6144 projections the checkpoint loader selects a native transposed Lt
-plan for small rows. For M>96 automatic dispatch checks zero-workspace
-support and lets the native channelwise BLAS call choose the solution.
+plan for small rows. For M>96 automatic dispatch asks
+`hipblasLtMatmulAlgoGetHeuristic` for one zero-workspace solution using
+the same TN layouts and outer-vector scaling as the projection. It checks
+the hipBLASLt 0.10.0 result ABI and verifies the solution ID against the
+zero-workspace plans available in LightOp. Both automatic paths submit
+through `lightop.minimax31_decode_lt.project` and propagate nonzero
+`run_plan` status. LightOp 0.6.0's generic channelwise wrapper cannot report
+such failures. A successful submission does not synchronize the stream.
 VERIFY retains its dedicated M128 path
 and explicit bindings. If automatic plan discovery returns no compatible
 zero-workspace tile, the plugin warns and uses its local Triton INT8 kernel
