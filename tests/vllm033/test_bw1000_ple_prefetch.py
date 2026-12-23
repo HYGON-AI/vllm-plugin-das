@@ -34,6 +34,9 @@ class Previous(nn.Module):
 def setup(monkeypatch):
     from hcu_vllm_das.qwen4 import ple_prefetch as p
 
+    monkeypatch.setenv("VLLM_HCU_PLE_PREFETCH_STREAM", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(p, "get_etp_group", lambda: NS(world_size=1))
     cls = p.HcuQwen4NGramEmbedding
     emb = cls.__new__(cls)
     nn.Module.__init__(emb)
@@ -55,7 +58,8 @@ def setup(monkeypatch):
 
     def sync(ids):
         events.append("sync")
-        return ids.float().unsqueeze(-1)
+        table.rows = ids.float().unsqueeze(-1)
+        return table.rows
 
     table.start_prefetch, table.finalize_prefetch, table.sync_lookup = start, finish, sync
     owner = NS(ple_embedding=emb)
@@ -105,6 +109,58 @@ def test_lookahead_replay(setup, mode, monkeypatch):
         events.append("decoder")
         result = emb(x, x, x)
         assert events == (["decoder", "sync"] if mode == "PIECEWISE" else ["start", "decoder", "finish"])
+        assert result.data_ptr() == emb.ngram_embedding.rows.data_ptr()
         torch.testing.assert_close(result, x[:, None].expand(-1, 2).float())
         with pytest.raises(RuntimeError, match="lookahead"):
             emb(x, x, x)
+
+
+@pytest.mark.parametrize("case", ["master", "child", "arch", "api", "layer", "peer"])
+def test_etp_mismatch_before_hooks(setup, monkeypatch, case):
+    p, backbone, config, emb, _, events = setup
+    cpu = object()
+    monkeypatch.setattr(p, "get_etp_group", lambda: NS(world_size=2, cpu_group=cpu))
+    if case == "master":
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    elif case == "child":
+        monkeypatch.setenv("VLLM_HCU_PLE_PREFETCH_STREAM", "0")
+    elif case == "arch":
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: NS(gcnArchName="gfx938"))
+    elif case == "api":
+        emb.ngram_embedding.finalize_prefetch = None
+
+    def gather(plans, plan, group):
+        assert group is cpu
+        if case in ("master", "child", "arch"):
+            assert plan == ()
+        plans[:] = [plan, {"layer": (2,), "peer": ()}.get(case, (1,))]
+        events.append("agreed")
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with pytest.raises(RuntimeError, match="ETP PLE prefetch plans"):
+        p.configure(backbone, config)
+    assert events == ["agreed"] and not emb._lookahead
+    assert not backbone.layers[0]._forward_pre_hooks
+    assert not backbone.layers[0]._forward_hooks
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_etp_consensus(setup, monkeypatch, enabled):
+    p, backbone, config, emb, _, events = setup
+    monkeypatch.setenv("VLLM_HCU_PLE_PREFETCH_STREAM", str(int(enabled)))
+    monkeypatch.setattr(p, "get_etp_group", lambda: NS(world_size=4, cpu_group="etp"))
+
+    def gather(plans, plan, group):
+        assert group == "etp" and len(plans) == 4
+        plans[:] = [plan] * 4
+        events.append("agreed")
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    p.configure(backbone, config)
+    assert events == ["agreed"] and emb._lookahead is enabled
+
+
+def test_finish_meta(setup):
+    ids = torch.empty((11, 4), device="meta", dtype=torch.int64)
+    out = torch.ops.vllm.hcu_ple_finish(ids, ids, "ple", 256, torch.bfloat16)
+    assert out.shape == (11, 256) and out.dtype == torch.bfloat16 and out.is_meta

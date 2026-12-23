@@ -5,11 +5,13 @@ from functools import partial
 
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.distributed import get_etp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.models.qwen4_exp.amd import ple_layer
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from ..environment import ple_prefetch_enabled
 from .ple_amd import HcuQwen4NGramEmbedding
 
 logger = init_logger("vllm.hcu_ple_prefetch")
@@ -31,24 +33,27 @@ def _start(input_ids: torch.Tensor, starts: torch.Tensor, context: torch.Tensor,
 
 
 def _finish(
-    ids: torch.Tensor, previous_mlp: torch.Tensor, output: torch.Tensor, name: str
-) -> None:
+    ids: torch.Tensor, previous_mlp: torch.Tensor, name: str, width: int, dtype: torch.dtype
+) -> torch.Tensor:
     # Keep the join after the preceding decoder even if Inductor would
     # otherwise sink its independent computation past the lookup.
     del previous_mlp
     ctx = get_forward_context()
     table = ctx.no_compile_layers[name].ple_embedding.ngram_embedding
     if _allow_overlap(ctx):
-        result = table.finalize_prefetch(total_tokens=ids.shape[0])
-    else:
-        result = table.sync_lookup(ids).flatten(-2)
-    output.copy_(result)
+        # Core returns fresh storage, not a view of the reusable prefetch buffer.
+        return table.finalize_prefetch(total_tokens=ids.shape[0])
+    return table.sync_lookup(ids).flatten(-2)
+
+
+def _finish_fake(ids, previous_mlp, name, width, dtype):
+    return ids.new_empty((ids.shape[0], width), dtype=dtype)
 
 
 # Keep Core's stream and ETP handling opaque to Inductor. The ID tensor is a
 # graph edge, not a sentinel: it must remain live until the UVA read is joined.
 direct_register_custom_op("hcu_ple_start", _start, mutates_args=["ids"])
-direct_register_custom_op("hcu_ple_finish", _finish, mutates_args=["output"])
+direct_register_custom_op("hcu_ple_finish", _finish, fake_impl=_finish_fake)
 
 
 def _lookahead(ngram, module, args, kwargs):
@@ -66,21 +71,22 @@ def _after_decoder(ngram, module, args, output):
     ngram._previous_mlp = output[1]
 
 
-def configure(backbone, config):
-    """Only target decoders have a fixed predecessor; never hook draft layers."""
+def _local_plan(backbone, config):
     parallel = config.parallel_config
     if (
-        not config.engram_config or not config.engram_config.cpu_offload
+        not ple_prefetch_enabled()
+        or not config.engram_config or not config.engram_config.cpu_offload
         or parallel.enable_dbo or parallel.ubatch_size > 1
     ):
-        return
+        return ()
     device = torch.cuda.get_device_properties(torch.cuda.current_device())
     if device.gcnArchName.split(":")[0] != "gfx936":
-        return
+        return ()
+    layers = []
     for i in range(backbone.start_layer + 1, backbone.end_layer):
         ple = getattr(backbone.layers[i], "ple", None)
         ngram = getattr(ple, "ple_embedding", None)
-        if not isinstance(ngram, HcuQwen4NGramEmbedding) or ngram._lookahead:
+        if not isinstance(ngram, HcuQwen4NGramEmbedding):
             continue
         table = ngram.ngram_embedding
         if not table.supports_prefetch:
@@ -88,6 +94,33 @@ def configure(backbone, config):
         methods = ("start_prefetch", "finalize_prefetch")
         if not all(callable(getattr(table, f, None)) for f in methods):
             raise RuntimeError("Qwen4Exp PLE lookahead needs Core pinned-host prefetch")
+        layers.append(i)
+    return tuple(layers)
+
+
+def _agreed_plan(backbone, config):
+    # ETP may span DP ranks. Even disabled workers must join this one-time
+    # handshake before any rank can move a gather ahead of the decoder.
+    group = get_etp_group()
+    if group.world_size == 1:
+        return _local_plan(backbone, config)
+    try:
+        plan = _local_plan(backbone, config)
+    except (ValueError, RuntimeError) as exc:
+        plan = str(exc)
+    plans = [None] * group.world_size
+    torch.distributed.all_gather_object(plans, plan, group=group.cpu_group)
+    if isinstance(plan, str) or any(peer != plan for peer in plans):
+        raise RuntimeError(f"Inconsistent or invalid ETP PLE prefetch plans: {plans}")
+    return plan
+
+
+def configure(backbone, config):
+    """Only target decoders have a fixed predecessor; never hook draft layers."""
+    for i in _agreed_plan(backbone, config):
+        ngram = backbone.layers[i].ple.ple_embedding
+        if ngram._lookahead:
+            continue
         backbone.layers[i - 1].register_forward_pre_hook(
             partial(_lookahead, ngram), with_kwargs=True
         )

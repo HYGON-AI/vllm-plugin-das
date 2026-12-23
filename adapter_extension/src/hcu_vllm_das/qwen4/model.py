@@ -38,11 +38,10 @@ install_expert_metadata()
 
 
 def _configure_target(model, config):
-    from ..environment import ple_prefetch_enabled
     from .w4a8_head import configure_head
 
     configure_head(model, config)
-    if current_platform.is_rocm() and ple_prefetch_enabled():
+    if current_platform.is_rocm():
         from .ple_prefetch import configure
 
         configure(model.model, config)
