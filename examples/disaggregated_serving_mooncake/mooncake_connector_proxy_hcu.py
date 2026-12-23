@@ -458,6 +458,34 @@ async def _stream_guarded_by_prefill(
             await agen.aclose()
 
 
+class _DisconnectAwareRelay(StreamingResponse):
+    """Own and close the decode iterator even if the socket dies during send.
+
+    Only for the HTTP relay, not the first-token handoff protocol. Do not
+    cancel P independently: a queued D may still be waiting for its pages.
+    """
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http':
+            return await super().__call__(scope, receive, send)
+        stream = asyncio.create_task(self.stream_response(send))
+        disconnected = asyncio.create_task(self.listen_for_disconnect(receive))
+        try:
+            done, _ = await asyncio.wait((stream, disconnected), return_when=asyncio.FIRST_COMPLETED)
+            if stream in done:
+                await stream
+            else:
+                await disconnected
+        finally:
+            for task in (stream, disconnected):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stream, disconnected, return_exceptions=True)
+            await self.body_iterator.aclose()
+        if self.background is not None:
+            await self.background()
+
+
 async def _handle_completions(api: str, request: Request):
     if not app.state.ready.is_set():
         raise HTTPException(status_code=503, detail="Service Unavailable")
@@ -496,22 +524,17 @@ async def _handle_completions(api: str, request: Request):
         decode_client_info = get_next_client(request.app, "decode")
 
         # Stream response from decode service
-        async def generate_stream():
-            async for chunk in _stream_guarded_by_prefill(
-                prefill_task,
-                stream_service_response(
-                    prefill_client_info,
-                    prefill_dp_rank,
-                    decode_client_info,
-                    api,
-                    req_data,
-                    request_id=request_id,
-                ),
-                request_id,
-            ):
-                yield chunk
-
-        return StreamingResponse(generate_stream(), media_type="application/json")
+        chunks = _stream_guarded_by_prefill(
+            prefill_task,
+            stream_service_response(
+                prefill_client_info, prefill_dp_rank, decode_client_info,
+                api, req_data, request_id=request_id,
+            ),
+            request_id,
+        )
+        if os.environ.get("DAS_MOONCAKE_DISCONNECT_RELAY") == "1":
+            return _DisconnectAwareRelay(chunks, media_type="application/json")
+        return StreamingResponse(chunks, media_type="application/json")
 
     except Exception as e:
         import sys

@@ -163,9 +163,10 @@ def restore_qsa_installation(monkeypatch):
     ("fp8_e4m3", "gfx938"),
 ])
 @pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize("fused_available", [False, True])
 def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     monkeypatch, num_speculative_tokens, aligned_block_size, ring_capacity,
-    cache_dtype, arch, stable,
+    cache_dtype, arch, stable, fused_available,
 ):
     from hcu_vllm_das.attention import qwen4_qsa as provider
     from hcu_vllm_das.attention.qwen4_mixed_prefill import HcuMixedPrefillStateBackend
@@ -185,6 +186,9 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
         return select(*args, deterministic=deterministic, **kwargs)
 
     monkeypatch.setattr(provider, "_load_vendor_qsa", lambda: (selector, reader))
+    # Keep the provider matrix independent of optional extensions on the host.
+    fused = Mock() if fused_available else None
+    monkeypatch.setattr(provider, "_resolve_e5m2_prepare", lambda: fused)
     monkeypatch.setattr(provider, "reshape_and_cache_e5m2", writer)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
@@ -242,7 +246,11 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     assert cache_config.cache_dtype == cache_dtype
     assert layer.kv_cache_torch_dtype == torch.uint8
     assert layer.impl.kv_cache_dtype == cache_dtype
-    assert not layer.use_fused_qsa_prepare
+    if fused_available and cache_dtype == "fp8_e5m2":
+        assert layer.use_fused_qsa_prepare
+        assert layer.indexer._hcu_e5m2_fused_prepare is fused
+    else:
+        assert not layer.use_fused_qsa_prepare
     assert layer.attn_backend.supports_kv_cache_dtype(cache_dtype)
     assert layer.indexer.raw_key_cache.get_attn_backend() is HcuMixedPrefillStateBackend
 

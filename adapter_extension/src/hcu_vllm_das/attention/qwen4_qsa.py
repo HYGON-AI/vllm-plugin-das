@@ -223,6 +223,11 @@ def install():
             self.attn_backend = HcuFP8QSAFlashAttentionBackend
             self.impl.kv_cache_dtype = kv_cache_dtype
             self.impl._hcu_qsa_reader = read
+            g8_path = os.getenv("DAS_QWEN4_G8_READER")
+            if g8_path and not stable and kv_cache_dtype == _E5M2:
+                from . import qwen4_g8_reader
+
+                self.impl._hcu_g8_reader = qwen4_g8_reader.load(g8_path)
             self.indexer._hcu_qsa_selector = select
             if stable:
                 self.indexer._hcu_qsa_selector = _prefix_selector(select, cache)
@@ -432,6 +437,16 @@ def install():
                 attention_output = torch.empty_like(attention_query)
             chunk_rows = 64 if stable else int(os.getenv("VLLM_HCU_QSA_ATTN_CHUNK_ROWS", "40"))
             attn_n = attention_query.shape[0]
+            g8 = getattr(self, "_hcu_g8_reader", None)
+            if g8 is not None and not use_mmac and not start:
+                from .qwen4_g8_reader import dispatch
+
+                if dispatch(
+                    g8, attention_query, key_cache, value_cache, logical_indices,
+                    attn_metadata.block_table, token_to_req[:n], attention_output,
+                    layer._k_scale, layer._v_scale, getattr(attn_metadata, "max_query_len", None),
+                ):
+                    return output
             if (
                 not use_mmac
                 and self.kv_cache_dtype == _E5M2

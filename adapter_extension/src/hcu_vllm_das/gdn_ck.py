@@ -116,8 +116,16 @@ def run(metadata, state, q, k, v, g, beta, checkpoint=None):
                         dest.data_ptr() if dest is not None else None, state.stride(0), len(state))
         if status:
             raise RuntimeError(f"CK GDN prefill launch failed ({status}); refusing to replay a stateful step")
+    if os.getenv("DAS_QWEN4_PLAN2_RECEIPTS") == "1":
+        _log_plan2(batch, tokens, checkpoint is not None, torch.cuda.is_current_stream_capturing())
     _log_dispatch(checkpoint is not None)
     return tensors[-1]
+
+
+@functools.lru_cache(maxsize=256)
+def _log_plan2(batch, tokens, checkpoint, capture):
+    logger.info("Plan2 GDN library=%s batch=%d tokens=%d checkpoint=%s capture=%s",
+                os.environ.get("VLLM_HCU_GDN_CK_LIBRARY"), batch, tokens, checkpoint, capture)
 
 
 def _dispatch(layer, metadata, state, q, k, v, g, beta):
