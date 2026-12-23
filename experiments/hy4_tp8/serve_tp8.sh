@@ -4,6 +4,7 @@ set -euo pipefail
 export HCU_ADAPTER_HOST=vllm
 export VLLM_PLUGINS=hcu_adapter
 export HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES=hy4-ct-w4a8,hy4-vl,hy4-tp8,hy4-dfly
+export HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS=das_hcu_hy4_tp8
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_HCU_USE_CUSTOM_OPS="${VLLM_HCU_USE_CUSTOM_OPS-1}"
