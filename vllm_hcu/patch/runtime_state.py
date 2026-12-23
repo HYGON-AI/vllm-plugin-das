@@ -353,7 +353,8 @@ class PatchRegistry:
     def _format_failure(error: BaseException | str) -> str:
         if isinstance(error, BaseException):
             message = display_path(error)
-            return f"{type(error).__name__}: {message}" if message else type(error).__name__
+            name = display_path(type(error).__name__)
+            return f"{name}: {message}" if message else name
         if not isinstance(error, str) or not error.strip():
             raise ValueError("failure reason must be a non-empty string or exception")
         return display_path(error.strip())
