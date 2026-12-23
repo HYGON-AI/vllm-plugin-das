@@ -502,8 +502,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 if input_mask is not None:
                     rows.masked_fill_(input_mask.unsqueeze(-1), 0)
                 event.record(side)
-        except BaseException:
+        except BaseException as exc:
             self._hcu_prefetch_pending = False
+            if isinstance(exc, Exception):
+                from vllm_hcu.patch._diagnostics import check_failure
+
+                check_failure(exc)
             raise
         return True
 
@@ -526,6 +530,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 num_tokens,
                 slot_offset,
             )
+        except Exception as exc:
+            from vllm_hcu.patch._diagnostics import check_failure
+
+            check_failure(exc)
+            raise
         finally:
             self._hcu_prefetch_pending = False
 

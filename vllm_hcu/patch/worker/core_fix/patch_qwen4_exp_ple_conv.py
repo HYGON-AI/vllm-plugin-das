@@ -196,14 +196,14 @@ def _hcu_qwen4_exp_ple_ngram(
             raise RuntimeError(
                 f"PLE successor rows workspace mismatch for {layer_name}"
             )
-    _run_fused_ngram_forward(
-        ngram,
-        input_ids,
-        query_start_loc,
-        ngram_context,
-        output,
-        layer_name,
-    )
+    # Prefetch and ID computation can fail before the embedding op runs.
+    try:
+        _run_fused_ngram_forward(
+            ngram, input_ids, query_start_loc, ngram_context, output, layer_name
+        )
+    except Exception as exc:
+        check_failure(exc)
+        raise
 
 
 def _ensure_ngram_custom_op_registered() -> None:
