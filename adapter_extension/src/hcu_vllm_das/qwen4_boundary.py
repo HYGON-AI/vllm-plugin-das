@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in, producer or local repair of a one-step Qwen4 DMTP prefix.
+"""Producer or local repair of a one-step Qwen4 DMTP prefix.
 
 The target and DFlash context are causal. Only Native MTP consumes the
 successor. Its last QSA compression group must be regenerated on private
@@ -17,6 +17,8 @@ from types import SimpleNamespace
 
 import torch
 
+from .environment import qwen4_optional_ops_enabled
+
 log = logging.getLogger(__name__)
 
 # Scope extra checkpoint retention and HC snapshots to long requests. Keeping
@@ -31,7 +33,8 @@ def producer(config):
     sp = config.speculative_config
     pc = config.parallel_config
     return (
-        os.getenv("DAS_DMTP_BOUNDARY") == "1"
+        qwen4_optional_ops_enabled()
+        and os.getenv("DAS_DMTP_BOUNDARY") == "1"
         and kv is not None
         and kv.kv_role == "kv_producer"
         and kv.kv_connector == "MooncakeConnector"
@@ -40,7 +43,15 @@ def producer(config):
         and config.cache_config.enable_prefix_caching
         and pc.pipeline_parallel_size == pc.tensor_parallel_size == 1
         and pc.prefill_context_parallel_size == pc.decode_context_parallel_size == 1
-        and config.model_config.hf_text_config.mtp_num_hidden_layers == 1
+        and getattr(config.model_config.hf_text_config, "mtp_num_hidden_layers", None)
+        == 1
+    )
+
+
+def local_enabled():
+    return (
+        qwen4_optional_ops_enabled()
+        and os.getenv("DAS_DMTP_LOCAL_BOUNDARY", "1") == "1"
     )
 
 
@@ -49,18 +60,23 @@ def local(config):
 
     pc = config.parallel_config
     sp = config.speculative_config
+    events = getattr(config, "kv_events_config", None)
     return (
-        os.getenv("DAS_DMTP_LOCAL_BOUNDARY") == "1"
+        local_enabled()
+        and not (events and events.enable_kv_cache_events)
         and config.kv_transfer_config is None
         and sp is not None
         and _has_native_mtp_prefix(sp)
         and config.use_v2_model_runner
+        and getattr(config.model_config, "max_model_len", _LOCAL_MIN_TOKENS + 1)
+        > _LOCAL_MIN_TOKENS
         and config.cache_config.enable_prefix_caching
         and config.num_hash_lookahead_tokens == 1
         and pc.pipeline_parallel_size == pc.tensor_parallel_size == 1
         and pc.prefill_context_parallel_size == pc.decode_context_parallel_size == 1
         and pc.data_parallel_size == 1
-        and config.model_config.hf_text_config.mtp_num_hidden_layers == 1
+        and getattr(config.model_config.hf_text_config, "mtp_num_hidden_layers", None)
+        == 1
     )
 
 
@@ -254,6 +270,43 @@ def _align_checkpoint(manager):
     manager.cache_blocks = cache_blocks
 
 
+def _local_layout(config, size, unit):
+    if not unit or size <= unit or size % unit or unit % 4:
+        return False
+    try:
+        groups = boundary_groups(config)
+    except ValueError:
+        return False
+    return all(
+        config.kv_cache_groups[g].kv_cache_spec.block_size == size for g in groups
+    )
+
+
+def local_for_cache(config, kv_config):
+    """Use the same layout vetoes on the scheduler and the worker."""
+    if not local(config):
+        return False
+    from vllm.v1.core.kv_cache_utils import (
+        generate_scheduler_kv_cache_config,
+        resolve_kv_cache_block_sizes,
+    )
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+    from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+
+    # Worker groups can still be aggregated. Resolve the same per-layer
+    # manager and block sizes as Core without changing the worker layout.
+    if any(
+        isinstance(g.kv_cache_spec, UniformTypeKVCacheSpecs)
+        for g in kv_config.kv_cache_groups
+    ):
+        kv_config = generate_scheduler_kv_cache_config([kv_config])
+    for group in kv_config.kv_cache_groups:
+        cls = KVCacheSpecRegistry.get_manager_class(group.kv_cache_spec, group.role)
+        if cls is None or cls.retains_longer_hit:
+            return False
+    return _local_layout(kv_config, *resolve_kv_cache_block_sizes(kv_config, config))
+
+
 def configure_local(cache):
     """Probe the *source* lookahead hash only at a proven text junction.
 
@@ -262,21 +315,19 @@ def configure_local(cache):
     request hashes or install alternate keys in the block pool.
     """
     from vllm.v1.core.kv_cache_utils import get_block_hash
+    from vllm.v1.request import RequestStatus
 
     coord = cache.coordinator
     size, unit = coord.scheduler_block_size, coord.hash_block_size
-    main, index = boundary_groups(coord.kv_cache_config)
-    managers = {g: coord.single_type_managers[g] for g in (main, index)}
     if (
         cache.enable_kv_cache_events
         or cache.retained_hit_group_ids
-        or size % unit
-        or unit % 4
-        or size <= unit
-        or any(m.block_size != size for m in managers.values())
+        or not _local_layout(coord.kv_cache_config, size, unit)
     ):
         log.warning("DMTP local boundary unavailable for this cache layout")
         return
+    main, index = boundary_groups(coord.kv_cache_config)
+    managers = {g: coord.single_type_managers[g] for g in (main, index)}
     for manager in managers.values():
         private_tail(manager, selective=True)
 
@@ -295,6 +346,9 @@ def configure_local(cache):
 
     # Hints are not cache ownership. Bound their lifetime and retain no text.
     hints = OrderedDict()
+    # Duplicate hashes may resolve to any of several physical pages. Only
+    # trust a page whose exact registration produced a worker snapshot.
+    snapshots = {}
     capacity = coord.kv_cache_config.num_blocks
     original, free = cache.get_computed_blocks, cache.free
 
@@ -326,7 +380,18 @@ def configure_local(cache):
     def publish(request):
         # Only completed, newly prefilled pages have a worker HC snapshot.
         start = getattr(request, "_das_local_hit", None)
-        if start is not None and request.num_output_tokens and _plain_prompt(request):
+        # Core frees RUNNING requests *before* incrementing num_preemptions.
+        if (
+            start is not None
+            and request.status
+            in (
+                RequestStatus.FINISHED_STOPPED,
+                RequestStatus.FINISHED_LENGTH_CAPPED,
+                RequestStatus.FINISHED_REPETITION,
+            )
+            and request.num_output_tokens
+            and _plain_prompt(request)
+        ):
             if getattr(request, "_das_repaired_tail", False):
                 finish_repair(request, start // size - 1)
             pages = managers[main].req_to_blocks.get(request.request_id, ())
@@ -341,6 +406,7 @@ def configure_local(cache):
                 ):
                     continue
                 k = key(request, end)
+                snapshots[page.block_id] = tag
                 hints[k] = (page.block_id, tag)
                 hints.move_to_end(k)
                 if len(hints) > capacity:
@@ -374,13 +440,24 @@ def configure_local(cache):
             ):
                 return normal
             page = blocks[main][-1]
-            # Object identity also rejects eviction + reinsertion of the same hash.
-            if page.block_id != page_id or page.block_hash is not tag:
-                return normal
+            # Core returns the first duplicate. If it has no HC snapshot,
+            # use the hinted duplicate only while its registration is live.
+            if (
+                page.block_hash != tag
+                or snapshots.get(page.block_id) is not page.block_hash
+            ):
+                pool = managers[main].block_pool
+                page = pool.blocks[page_id]
+                if (
+                    page.block_hash is not tag
+                    or not pool.cached_block_hash_to_block.contain(tag, page_id)
+                ):
+                    return normal
             selected = tuple(
                 _RepairBlocks(group) if i in managers else group
                 for i, group in enumerate(blocks)
             )
+            selected[main][-1] = page
             request._das_local_hit = end
             request._das_repaired_tail = True
             return cache.create_kv_cache_blocks(selected), end, 0
@@ -397,9 +474,24 @@ def configure_local(cache):
     )
 
 
+def _mark_local_repairs(scheduler):
+    # Keep the repair obligation independent of the CoW plan: a missing
+    # plan must not turn an alternate hit into an ordinary replay.
+    original = scheduler._update_after_schedule
+
+    @wraps(original)
+    def update(scheduler_output):
+        for data in scheduler_output.scheduled_new_reqs:
+            req = scheduler.requests[data.req_id]
+            if getattr(req, "_das_repaired_tail", False) and not req.num_preemptions:
+                data._das_repair_end = req._das_local_hit
+        return original(scheduler_output)
+
+    scheduler._update_after_schedule = update
+
+
 def install():
     from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     init = Scheduler.__init__
     if getattr(init, "_das_boundary", False):
@@ -412,24 +504,12 @@ def install():
             if self.connector.supports_divergent_local_hybrid_hits:
                 raise ValueError("DMTP repair requires a common hit boundary")
             configure_cache(self.kv_cache_manager)
-        elif local(self.vllm_config):
+        elif local_for_cache(self.vllm_config, self.kv_cache_manager.kv_cache_config):
             configure_local(self.kv_cache_manager)
-
-    update = GPUModelRunner.update_requests
-
-    @wraps(update)
-    def track(self, scheduler_output):
-        result = update(self, scheduler_output)
-        repair = getattr(self.speculator, "_boundary", None)
-        if repair is not None and (
-            not repair.selective or scheduler_output.scheduled_new_reqs
-        ):
-            repair.update(scheduler_output)
-        return result
+            _mark_local_repairs(self)
 
     setup._das_boundary = True
     Scheduler.__init__ = setup
-    GPUModelRunner.update_requests = track
 
 
 def project(model, hidden, ids):
@@ -502,17 +582,22 @@ class Boundary:
         self.copies = {}
         self.pending = {}
         self.count = 0
+        if selective:
+            log.info("DMTP local worker ready groups=%s", (self.main, self.index))
 
     def update(self, output):
         self.copies = {dst: src for src, dst in output.kv_cache_block_copies or ()}
-        self.pending.clear()
+        if self.pending:
+            raise RuntimeError("Previous DMTP boundary repair was not consumed")
         for req in output.scheduled_new_reqs:
             end = req.num_computed_tokens
-            if not end or (self.selective and (end % self.size or not self.copies)):
-                continue
-            i = end // self.size - 1
-            main, index = (req.block_ids[g][i] for g in (self.main, self.index))
-            if self.selective and main not in self.copies and index not in self.copies:
+            if self.selective:
+                expected = getattr(req, "_das_repair_end", None)
+                if expected is None:
+                    continue
+                if end != expected or not end:
+                    raise RuntimeError("Inconsistent scheduled DMTP repair boundary")
+            elif not end:
                 continue
             if (
                 end % self.size
@@ -520,6 +605,8 @@ class Boundary:
                 or end >= len(req.prompt_token_ids)
             ):
                 raise RuntimeError("Unexpected DMTP prefix boundary")
+            i = end // self.size - 1
+            main, index = (req.block_ids[g][i] for g in (self.main, self.index))
             if main not in self.copies or index not in self.copies:
                 raise RuntimeError("Refusing to repair a shared MTP cache page")
             self.pending[req.req_id] = (
@@ -570,6 +657,8 @@ class Boundary:
                 lo, hi = max(start, end - 4), min(stop, end)
                 if hi > lo:
                     saves.append((i, col, end, lo, hi, offset + lo - start))
+        if self.pending:
+            raise RuntimeError("Missing scheduled DMTP boundary repair")
         if not saves:
             return
         # One batched D2H for page ownership, never one sync per token.

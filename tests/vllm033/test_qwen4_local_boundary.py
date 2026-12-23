@@ -9,7 +9,7 @@ import torch
 from hcu_vllm_das import qwen4_boundary as b
 
 
-def test_local_gate(monkeypatch):
+def _config(monkeypatch):
     from hcu_vllm_das import qwen4_dmtp
 
     monkeypatch.setattr(qwen4_dmtp, "_has_native_mtp_prefix", lambda sp: True)
@@ -24,17 +24,34 @@ def test_local_gate(monkeypatch):
         kv_transfer_config=None,
         speculative_config=NS(),
         parallel_config=pc,
-        cache_config=NS(enable_prefix_caching=True),
-        model_config=NS(hf_text_config=NS(mtp_num_hidden_layers=1)),
+        cache_config=NS(enable_prefix_caching=True, prefix_match_unit=64),
+        kv_events_config=None,
+        model_config=NS(
+            hf_text_config=NS(mtp_num_hidden_layers=1), max_model_len=131072
+        ),
         use_v2_model_runner=True,
         num_hash_lookahead_tokens=1,
     )
+    return config
+
+
+def test_local_gate(monkeypatch):
+    config = _config(monkeypatch)
+    pc = config.parallel_config
     monkeypatch.delenv("DAS_DMTP_LOCAL_BOUNDARY", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    assert b.local(config)
+    monkeypatch.setenv("DAS_DMTP_LOCAL_BOUNDARY", "0")
     assert not b.local(config)
     monkeypatch.setenv("DAS_DMTP_LOCAL_BOUNDARY", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not b.local(config)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     assert b.local(config)
     for obj, name, value in (
         (config, "kv_transfer_config", object()),
+        (config, "kv_events_config", NS(enable_kv_cache_events=True)),
+        (config.model_config, "max_model_len", 65536),
         (config, "use_v2_model_runner", False),
         (config, "num_hash_lookahead_tokens", 0),
         (config.cache_config, "enable_prefix_caching", False),
@@ -111,6 +128,7 @@ def setup(monkeypatch):
     src = request("source")
     assert cache.get_computed_blocks(src)[1] == 0
     assert cache.allocate_slots(src, src.num_tokens) is not None
+    src.status = RequestStatus.FINISHED_STOPPED
     src.num_output_tokens = 1
     return cache, request, src
 
@@ -143,7 +161,9 @@ def test_local_fork_and_replay(setup):
     assert all(ids[1] == source[i][1] for i, ids in enumerate(blocks.get_block_ids()))
 
 
-@pytest.mark.parametrize("state", ["completed", "aborted", "preempted", "pending"])
+@pytest.mark.parametrize(
+    "state", ["completed", "aborted", "preempted", "first_preempt", "pending"]
+)
 def test_only_completed_fork_publishes_its_own_hash(setup, state):
     cache, request, src = setup
     cache.free(src)
@@ -160,7 +180,13 @@ def test_only_completed_fork_publishes_its_own_hash(setup, state):
     assert pool.get_cached_block(fork.block_hashes[7], groups) is None
     if state != "pending":
         pool.free_blocks(retained)
-    fork.num_output_tokens = int(state != "aborted")
+    from vllm.v1.request import RequestStatus
+
+    fork.status = {
+        "first_preempt": RequestStatus.RUNNING,
+        "aborted": RequestStatus.FINISHED_ABORTED,
+    }.get(state, RequestStatus.FINISHED_LENGTH_CAPPED)
+    fork.num_output_tokens = 1
     fork.num_preemptions = int(state == "preempted")
     cache.free(fork)
     if state == "pending":
@@ -190,17 +216,8 @@ def test_local_ineligible_and_evicted(setup):
     assert cache.get_computed_blocks(request("after_reset", 9))[1] == 0
 
 
-@pytest.mark.parametrize(
-    "shared,expected",
-    [
-        (124031, 121856),
-        (124032, 124032),
-        (124033, 124032),
-        (121856, 121856),
-        (121857, 121856),
-    ],
-)
-def test_chunk_checkpoint_and_lookahead(shared, expected):
+@pytest.fixture
+def long_prefix():
     from hcu_vllm_das import mamba_checkpoint_cache as ck
     from hcu_vllm_das import mamba_checkpoint_step as step
     from vllm.model_executor.layers.mamba import checkpoint
@@ -214,7 +231,7 @@ def test_chunk_checkpoint_and_lookahead(shared, expected):
         KVCacheGroupSpec,
         MambaSpec,
     )
-    from vllm.v1.request import Request
+    from vllm.v1.request import Request, RequestStatus
 
     ck.apply_all()
     step.apply_checkpoint_builder()
@@ -238,7 +255,7 @@ def test_chunk_checkpoint_and_lookahead(shared, expected):
         "mtp.layers.40.self_attn.indexer.compressed_key_cache",
     ]
     cfg = KVCacheConfig(
-        512,
+        1024,
         [],
         [
             KVCacheGroupSpec(names, attention, is_eagle_group=True),
@@ -301,8 +318,27 @@ def test_chunk_checkpoint_and_lookahead(shared, expected):
             assert result.state_indices.tolist() == [page.block_id]
             assert page.block_hash_num_tokens == 121856
     src.append_output_token_ids(8)
+    src.status = RequestStatus.FINISHED_STOPPED
     cache.free(src)
     cache.new_step_starts()
+    return cache, req
+
+
+@pytest.mark.parametrize(
+    "shared,expected",
+    [
+        (124031, 121856),
+        (124032, 124032),
+        (124033, 124032),
+        (121856, 121856),
+        (121857, 121856),
+    ],
+)
+def test_chunk_checkpoint_and_lookahead(long_prefix, shared, expected):
+    from vllm.v1.request import RequestStatus
+
+    cache, req = long_prefix
+    length = 131072
     fork = req("fork", [1] * shared + [2] * (length - shared))
     blocks, hit, _ = cache.get_computed_blocks(fork)
     assert hit == expected
@@ -320,6 +356,7 @@ def test_chunk_checkpoint_and_lookahead(shared, expected):
             assert cache.allocate_slots(fork, remaining - first) is not None
             fork.num_computed_tokens = length
         fork.append_output_token_ids(7)
+        fork.status = RequestStatus.FINISHED_LENGTH_CAPPED
         cache.free(fork)
         cache.new_step_starts()
         again = req("again", fork.prompt_token_ids.copy())
@@ -347,6 +384,7 @@ def test_selective_worker_ignores_native_hits_and_checks_both_copies(monkeypatch
     partial = NS(req_id="partial", num_computed_tokens=192, block_ids=([3], [4]))
     fork = NS(
         req_id="fork",
+        _das_repair_end=256,
         num_computed_tokens=256,
         block_ids=([5], [6]),
         prompt_token_ids=list(range(257)),
@@ -357,8 +395,13 @@ def test_selective_worker_ignores_native_hits_and_checks_both_copies(monkeypatch
     )
     obj.update(batch)
     assert obj.pending == {"fork": (256, 5, 6, [253, 254, 255, 256])}
-    batch.kv_cache_block_copies.pop()
-    with pytest.raises(RuntimeError, match="shared MTP"):
+    obj.pending.clear()
+    for pairs in ([(1, 5)], [(2, 6)], [(7, 3)], None):
+        batch.kv_cache_block_copies = pairs
+        with pytest.raises(RuntimeError, match="shared MTP"):
+            obj.update(batch)
+    fork._das_repair_end = 512
+    with pytest.raises(RuntimeError, match="Inconsistent scheduled"):
         obj.update(batch)
 
 
@@ -387,6 +430,7 @@ def test_short_prompt_neither_probes_nor_publishes(setup, monkeypatch):
 def test_short_prefill_does_not_read_device_page_ids():
     repair = object.__new__(b.Boundary)
     repair.selective = True
+    repair.pending = {}
     repair.model = NS(layers=[NS(self_attn=NS(layer_name="mtp"))])
     batch = NS(
         has_prefill=True,
@@ -396,3 +440,264 @@ def test_short_prefill_does_not_read_device_page_ids():
         prefill_len_np=[65535],
     )
     repair.step(batch, {"mtp": NS(block_table=None)}, None)
+
+
+def test_duplicate_physical_pages_keep_live_snapshot(setup):
+    cache, request, src = setup
+    other = request("duplicate")
+    # Two simultaneous cold prefills register distinct pages for the same key.
+    assert cache.get_computed_blocks(other, 0)[1] == 0
+    assert cache.allocate_slots(other, other.num_tokens) is not None
+    other.num_output_tokens = 1
+    other.status = src.status
+    first, second = [cache.get_blocks(r.request_id).blocks[1][1] for r in (src, other)]
+    assert first is not second and first.block_hash == second.block_hash
+    cache.free(src)
+    cache.free(other)
+    blocks, hit, _ = cache.get_computed_blocks(request("fork", 9))
+    assert hit == 512 and blocks.blocks[1][1] is first
+    cache.block_pool.evict_blocks({first.block_id})
+    blocks, hit, _ = cache.get_computed_blocks(request("next", 9))
+    assert hit == 512 and blocks.blocks[1][1] is second
+
+
+def test_consecutive_forks_across_duplicate_page(long_prefix):
+    from vllm.v1.request import RequestStatus
+
+    cache, request = long_prefix
+    end = 119680
+    second = request("B", [1] * (end + 1) + [2] * (131072 - end - 1))
+    second.shared_prefix_boundary = end
+    blocks, hit, _ = cache.get_computed_blocks(second)
+    assert hit == 117504
+    key = second.block_hashes[end // 64 - 1]
+    first = cache.block_pool.get_cached_block(key, [0])[0]
+    assert cache.allocate_slots(second, 2176, hit, blocks) is not None
+    second.num_computed_tokens = end
+    for count in (6528, 4864):
+        cache.new_step_starts()
+        assert cache.allocate_slots(second, count) is not None
+        second.num_computed_tokens += count
+    duplicate = cache.get_blocks("B").blocks[0][54]
+    assert duplicate is not first and duplicate.block_hash == first.block_hash
+    second.append_output_token_ids(8)
+    second.status = RequestStatus.FINISHED_STOPPED
+    cache.free(second)
+    cache.new_step_starts()
+    for name, expected in (("C", first), ("D", duplicate)):
+        fork = request(name, [1] * end + [3] * (131072 - end))
+        blocks, hit, _ = cache.get_computed_blocks(fork)
+        assert hit == end and blocks.blocks[0][-1] is expected
+        cache.block_pool.evict_blocks({expected.block_id})
+
+
+@pytest.mark.parametrize(
+    "repairs,ordinary", [(1, 0), (64, 0), (65, 0), (1, 31), (1, 32)]
+)
+def test_bounded_cow_tracks_complete_plan(long_prefix, monkeypatch, repairs, ordinary):
+    import numpy as np
+    from hcu_vllm_das.qwen4_dmtp_ops import install_bounded_cow
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.worker import utils
+    from vllm.v1.worker.gpu import model_runner
+
+    # Keep Core's allocator, request payload, V2 update and page copy. Use
+    # successor IDs as KV markers instead of running the model projection.
+    monkeypatch.setattr(utils, "async_tensor_h2d", torch.as_tensor)
+    cache, request = long_prefix
+    cfg = cache.kv_cache_config
+    layer = NS(ple=None, self_attn=NS(layer_name="mtp", indexer=NS(compress_ratio=4)))
+    boundary = b.Boundary(cfg, NS(model=NS(model=NS(layers=[layer]))), selective=True)
+    pages = torch.ones(cfg.num_blocks, 1, dtype=torch.long)
+    end = 124032
+    col = end // boundary.size - 1
+    reqs, payload = {}, []
+    for i in range(ordinary + repairs):
+        tokens = [1] * 131072 if i < ordinary else [1] * end + [i + 2] * 128
+        req = request(str(i), tokens)
+        blocks, hit, _ = cache.get_computed_blocks(req)
+        assert hit == (131008 if i < ordinary else end)
+        assert cache.allocate_slots(req, len(tokens) - hit, hit, blocks) is not None
+        req.num_computed_tokens = hit
+        reqs[str(i)] = req
+        payload.append(NewRequestData.from_request(req, cache.get_block_ids(str(i))))
+    pairs, retained = cache.take_kv_cache_block_copies()
+    assert len(pairs) == repairs + 2 * ordinary
+    output = NS(
+        scheduled_new_reqs=payload,
+        scheduled_cached_reqs=NS(req_ids=[], num_computed_tokens=[], new_block_ids=[]),
+        new_block_ids_to_zero=None,
+        kv_cache_block_copies=pairs,
+    )
+    scheduler = NS(requests=reqs, _update_after_schedule=lambda out: None)
+    b._mark_local_repairs(scheduler)
+    scheduler._update_after_schedule(output)
+    for src, _ in pairs:
+        boundary.pages[src] = (end, torch.full((4, 2), src))
+
+    class Draft:
+        _boundary = boundary
+
+    class Runner:
+        speculator = Draft()
+        kv_caches = (pages,)
+        kv_cache_config = cfg
+        req_states = NS(
+            num_computed_tokens_np=np.zeros(1),
+            prefill_len=NS(np=np.zeros(1)),
+            num_computed_prefill_tokens=np.zeros(1),
+        )
+        update_requests = model_runner.GPUModelRunner.update_requests
+
+    monkeypatch.setattr(model_runner, "GPUModelRunner", Runner)
+    install_bounded_cow(model_runner, Draft)
+    for _, dst in pairs:
+        pages[dst] = -1
+    Runner().update_requests(output)
+    assert output.kv_cache_block_copies is pairs
+    assert all(pages[dst].item() == 1 for _, dst in pairs)
+    assert len(boundary.pending) == repairs
+
+    def write(model, hidden, ids, pos, main, index, size):
+        assert pos == end and main == index
+        pages[main] = ids[-1]
+
+    monkeypatch.setattr(b, "write_group", write)
+    n = len(reqs)
+    batch = NS(
+        has_prefill=True,
+        num_reqs=n,
+        req_ids=list(reqs),
+        is_prefilling_np=[True] * n,
+        prefill_len_np=[r.num_prompt_tokens for r in reqs.values()],
+        num_computed_tokens_np=[r.num_computed_tokens for r in reqs.values()],
+        num_scheduled_tokens=[1] * n,
+        query_start_loc_np=list(range(n)),
+    )
+    boundary.step(batch, {"mtp": NS(block_table=None)}, torch.zeros(n, 2))
+    assert not boundary.pending and boundary.count == repairs
+    assert all(pages[src].item() == 1 for src, _ in pairs)
+    cache.block_pool.free_blocks(retained)
+    for req in reqs.values():
+        req.num_computed_tokens = req.num_prompt_tokens
+        req.append_output_token_ids(8)
+        req.status = RequestStatus.FINISHED_STOPPED
+        cache.free(req)
+    cache.new_step_starts()
+    for i in range(ordinary, n):
+        replay = request("again", reqs[str(i)].prompt_token_ids.copy())
+        blocks, hit, _ = cache.get_computed_blocks(replay)
+        assert hit == end + 64 and not isinstance(blocks.blocks[0], b._RepairBlocks)
+        assert pages[blocks.blocks[0][col].block_id].item() == i + 2
+
+
+def test_first_preemption_via_scheduler(long_prefix):
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import RequestStatus
+
+    cache, request = long_prefix
+    fork = request("fork", [1] * 124032 + [2] * 128)
+    blocks, hit, _ = cache.get_computed_blocks(fork)
+    assert hit == 124032
+    assert cache.allocate_slots(fork, 128, hit, blocks) is not None
+    _, retained = cache.take_kv_cache_block_copies()
+    cache.block_pool.free_blocks(retained)
+    fork.num_computed_tokens = fork.num_prompt_tokens
+    fork.append_output_token_ids(8)
+    fork.status = RequestStatus.RUNNING
+    scheduler = object.__new__(Scheduler)
+    scheduler.aux_output_connector = None
+    scheduler.encoder_cache_manager = NS(free=lambda req: None)
+    scheduler.kv_cache_manager = cache
+    scheduler.defer_block_free = False
+    scheduler._pending_encoder_input_ids = {}
+    scheduler._inflight_prefills = set()
+    scheduler.log_stats = False
+    scheduler.waiting = NS(prepend_request=lambda req: None)
+    scheduler.reset_preempted_req_ids = set()
+    scheduler._preempt_request(fork, 0.0)
+    assert fork.num_preemptions == 1 and fork.status == RequestStatus.PREEMPTED
+    assert (
+        cache.block_pool.get_cached_block(fork.block_hashes[124032 // 64 - 1], [0])
+        is None
+    )
+    scheduler.requests = {"fork": fork}
+    scheduler._update_after_schedule = lambda output: None
+    b._mark_local_repairs(scheduler)
+    resumed = NS(req_id="fork")
+    scheduler._update_after_schedule(NS(scheduled_new_reqs=[resumed]))
+    assert not hasattr(resumed, "_das_repair_end")
+
+
+def test_worker_uniform_group_matches_scheduler(setup, monkeypatch):
+    from copy import deepcopy
+
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+    config = _config(monkeypatch)
+    cache, _, _ = setup
+    cfg = cache.kv_cache_config
+    worker = deepcopy(cfg)
+    for group in worker.kv_cache_groups:
+        spec = group.kv_cache_spec
+        group.kv_cache_spec = UniformTypeKVCacheSpecs(
+            block_size=spec.block_size,
+            kv_cache_specs={name: spec for name in group.layer_names},
+        )
+    assert b.local_for_cache(config, cfg)
+    assert b.local_for_cache(config, worker)
+    assert isinstance(worker.kv_cache_groups[0].kv_cache_spec, UniformTypeKVCacheSpecs)
+    config.kv_events_config = NS(enable_kv_cache_events=True)
+    assert not b.local_for_cache(config, worker)
+
+
+def test_layout_veto_for_both_scheduler_and_worker(setup, monkeypatch):
+    from vllm.v1.kv_cache_interface import KVCacheGroupRole
+
+    monkeypatch.delenv("DAS_DMTP_LOCAL_BOUNDARY", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    config = _config(monkeypatch)
+    cache, _, _ = setup
+    cfg = cache.kv_cache_config
+    assert b.local_for_cache(config, cfg)
+    config.kv_events_config = NS(enable_kv_cache_events=True)
+    assert not b.local_for_cache(config, cfg)
+    config.kv_events_config = None
+    config.cache_config.prefix_match_unit = 256
+    assert not b.local_for_cache(config, cfg)
+    config.cache_config.prefix_match_unit = 64
+    cfg.kv_cache_groups[0].role = KVCacheGroupRole.HISPARSE_SOURCE
+    assert not b.local_for_cache(config, cfg)
+    cfg.kv_cache_groups[0].role = KVCacheGroupRole.DEFAULT
+    cfg.kv_cache_groups[1].layer_names = ["other.attn"]
+    assert not b.local_for_cache(config, cfg)
+
+
+def test_first_preempt_does_not_advertise_source(setup):
+    from vllm.v1.request import RequestStatus
+
+    cache, request, src = setup
+    src.status = RequestStatus.RUNNING
+    assert src.num_preemptions == 0 and src.num_output_tokens
+    cache.free(src)
+    assert cache.get_computed_blocks(request("fork", 9))[1] < 512
+
+
+def test_only_completed_duplicate_can_supply_snapshot(setup):
+    from vllm.v1.request import RequestStatus
+
+    cache, request, src = setup
+    other = request("duplicate")
+    assert cache.get_computed_blocks(other, 0)[1] == 0
+    assert cache.allocate_slots(other, other.num_tokens) is not None
+    other.num_output_tokens = 1
+    other.status = RequestStatus.FINISHED_STOPPED
+    second = cache.get_blocks(other.request_id).blocks[1][1]
+    src.status = RequestStatus.RUNNING
+    cache.free(src)
+    cache.free(other)
+    blocks, hit, _ = cache.get_computed_blocks(request("fork", 9))
+    assert hit == 512 and blocks.blocks[1][1] is second
+    cache.block_pool.evict_blocks({second.block_id})
+    assert cache.get_computed_blocks(request("next", 9))[1] < 512
