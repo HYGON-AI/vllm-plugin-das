@@ -89,11 +89,15 @@ def _local_plan(backbone, config):
         if not isinstance(ngram, HcuQwen4NGramEmbedding):
             continue
         table = ngram.ngram_embedding
-        if not table.supports_prefetch:
+        supported = getattr(table, "supports_prefetch", None)
+        if supported is False:
             continue
-        methods = ("start_prefetch", "finalize_prefetch")
-        if not all(callable(getattr(table, f, None)) for f in methods):
-            raise RuntimeError("Qwen4Exp PLE lookahead needs Core pinned-host prefetch")
+        if supported is not True:
+            raise RuntimeError(f"PLE layer {i} needs a boolean supports_prefetch")
+        # A compiled model can also run PIECEWISE, which uses sync_lookup.
+        for method in ("start_prefetch", "finalize_prefetch", "sync_lookup"):
+            if not callable(getattr(table, method, None)):
+                raise RuntimeError(f"PLE layer {i} needs callable {method}")
         layers.append(i)
     return tuple(layers)
 
@@ -106,8 +110,10 @@ def _agreed_plan(backbone, config):
         return _local_plan(backbone, config)
     try:
         plan = _local_plan(backbone, config)
-    except (ValueError, RuntimeError) as exc:
-        plan = str(exc)
+    except Exception as exc:
+        # Capability properties may raise arbitrary exceptions. Report them
+        # to peers before failing; never catch errors from the collective.
+        plan = f"{type(exc).__name__}: {exc}"
     plans = [None] * group.world_size
     torch.distributed.all_gather_object(plans, plan, group=group.cpu_group)
     if isinstance(plan, str) or any(peer != plan for peer in plans):

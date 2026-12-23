@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from threading import Barrier
 from types import SimpleNamespace as NS
 
 import pytest
@@ -26,7 +29,12 @@ def test_policy(monkeypatch, master, child, want):
 
 
 class Previous(nn.Module):
+    def __init__(self, events):
+        super().__init__()
+        self.events = events
+
     def forward(self, **kwargs):
+        self.events.append("decoder")
         return None, kwargs["input_ids"] + 1, None
 
 
@@ -69,7 +77,7 @@ def setup(monkeypatch):
                         lambda x, starts, context, ids, name: ids.copy_(x[:, None]))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: NS(gcnArchName="gfx936"))
-    backbone = NS(start_layer=0, end_layer=2, layers=[Previous(), NS(ple=owner)])
+    backbone = NS(start_layer=0, end_layer=2, layers=[Previous(events), NS(ple=owner)])
     config = NS(engram_config=NS(cpu_offload=True), parallel_config=NS(enable_dbo=False, ubatch_size=0))
     return p, backbone, config, emb, ctx, events
 
@@ -102,11 +110,10 @@ def test_lookahead_replay(setup, mode, monkeypatch):
     assert len(prev._forward_pre_hooks) == 1
     monkeypatch.setattr(torch.ops.vllm, "hcu_ple_start", p._start)
     monkeypatch.setattr(torch.ops.vllm, "hcu_ple_finish", p._finish)
-    for n in (3, 1, 7):
+    for offset, n in enumerate((3, 3, 1, 7)):
         events.clear()
-        x = torch.arange(n) + n
+        x = torch.arange(n) + n + offset
         prev(input_ids=x, query_start_loc=x, ngram_context=x)
-        events.append("decoder")
         result = emb(x, x, x)
         assert events == (["decoder", "sync"] if mode == "PIECEWISE" else ["start", "decoder", "finish"])
         assert result.data_ptr() == emb.ngram_embedding.rows.data_ptr()
@@ -142,6 +149,48 @@ def test_etp_mismatch_before_hooks(setup, monkeypatch, case):
     assert events == ["agreed"] and not emb._lookahead
     assert not backbone.layers[0]._forward_pre_hooks
     assert not backbone.layers[0]._forward_hooks
+
+
+@pytest.mark.parametrize("fault", ["supports_prefetch", "sync_lookup", "property"])
+def test_etp_table_error_reaches_both_ranks(setup, monkeypatch, fault):
+    p, backbone, config, _, _, _ = setup
+    peers = [backbone, deepcopy(backbone)]
+    bad = peers[1].layers[1].ple.ple_embedding
+    if fault == "supports_prefetch":
+        del bad.ngram_embedding.supports_prefetch
+    elif fault == "sync_lookup":
+        bad.ngram_embedding.sync_lookup = None
+    else:
+        class BrokenTable:
+            @property
+            def supports_prefetch(self):
+                raise LookupError("broken capability property")
+
+        bad.ngram_embedding = BrokenTable()
+
+    # Simulate the rendezvous, not the result: neither rank can proceed
+    # unless both have submitted their own plan or error.
+    barrier = Barrier(2, timeout=5)
+    submitted = []
+    monkeypatch.setattr(p, "get_etp_group", lambda: NS(world_size=2, cpu_group="etp"))
+
+    def gather(plans, plan, group):
+        assert group == "etp"
+        submitted.append(plan)
+        barrier.wait()
+        plans[:] = submitted
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(p.configure, peer, config) for peer in peers]
+        for future in futures:
+            with pytest.raises(RuntimeError, match=fault):
+                future.result()
+    assert len(submitted) == 2 and (1,) in submitted
+    for peer in peers:
+        assert not peer.layers[1].ple.ple_embedding._lookahead
+        assert not peer.layers[0]._forward_pre_hooks
+        assert not peer.layers[0]._forward_hooks
 
 
 @pytest.mark.parametrize("enabled", [False, True])
