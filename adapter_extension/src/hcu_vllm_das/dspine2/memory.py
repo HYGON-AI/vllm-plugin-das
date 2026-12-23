@@ -22,15 +22,27 @@ def selected_positions(indices, lengths):
     return torch.where(lengths <= 2048, torch.where(dense < lengths, dense, -1), long)
 
 
-def gather_qsa(cache, block_table, logical):
+def gather_qsa(cache, block_table, logical, scales=None):
     # [page, kv_head, offset, key+value], with potentially non-contiguous pages.
-    if cache.dtype != torch.bfloat16 or cache.shape[1::2] != (2, 512):
-        raise ValueError("DSpine2 expects Qwen4 TP1 BF16 QSA pages")
+    if cache.ndim != 4 or cache.shape[1::2] != (2, 512):
+        raise ValueError("DSpine2 expects Qwen4 TP1 QSA pages")
     block_size = cache.size(2)
     pos = logical.clamp_min(0).long()
     pages = block_table.gather(1, pos // block_size).long()
     valid = (logical >= 0) & (pages >= 0)
+    fp8 = cache.dtype in (torch.uint8, torch.float8_e5m2)
+    if fp8:
+        if scales is None or any(s.numel() not in (1, 2) for s in scales):
+            raise ValueError("E5M2 pages require scalar or per-head K/V scales")
+        cache = cache.view(torch.uint8)
+    elif cache.dtype != torch.bfloat16:
+        raise ValueError("DSpine2 requires BF16 or E5M2 QSA")
     data = cache.transpose(1, 2)[pages.clamp_min(0), pos % block_size]
+    if fp8:
+        k, v = data.view(torch.float8_e5m2).float().chunk(2, -1)
+        data = torch.cat(
+            (k * scales[0].reshape(-1, 1), v * scales[1].reshape(-1, 1)), -1
+        ).bfloat16()
     return data.masked_fill_(~valid[..., None, None], 0), valid
 
 

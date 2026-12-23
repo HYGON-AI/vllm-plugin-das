@@ -62,17 +62,20 @@ def validate(config):
         == parallel.decode_context_parallel_size
         == 1
         and not parallel.enable_dbo
-        and not cache.enable_prefix_caching
-        and cache.cache_dtype in ("auto", "bfloat16")
-        and not config.kv_transfer_config
+        and cache.cache_dtype in ("auto", "bfloat16", "fp8_e5m2")
+        and (
+            not config.kv_transfer_config
+            or config.kv_transfer_config.kv_connector
+            in ("MooncakeConnector", "DecodeBenchConnector")
+        )
         and not getattr(cache, "use_replayssm", False)
         and not config.watermark_config
         and not spec.enable_adaptive_verification
         and spec.draft_sample_method == "greedy"
     ):
         raise ValueError(
-            "Qwen4 DSpine2 requires V2 eager, BF16 target and KV, TP=PP=PCP=DCP=1, "
-            "greedy drafting, no prefix caching, PD, DBO, watermarking, ReplaySSM "
+            "Qwen4 DSpine2 requires V2, BF16 activations, BF16/E5M2 KV, TP=PP=PCP=DCP=1, "
+            "greedy drafting, local or Mooncake/DecodeBench, no DBO, watermarking, ReplaySSM "
             "or adaptive verification"
         )
 

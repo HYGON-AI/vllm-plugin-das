@@ -43,9 +43,22 @@ class DSpine2Speculator(DraftModelSpeculator):
     ):
         # No draft cache or draft metadata builders. propose reads target metadata.
         self.model_state = model_state
+        # A prefix hit / PD import can start at nonzero positions. Clear the
+        # missing taps on slot reuse even if the new request skips prefill.
+        if getattr(model_state, "_dspine2_reset", False):
+            return
+        add = model_state.add_request
+
+        def add_request(req_index, new_req_data):
+            for pool in self.boundaries.values():
+                pool[req_index].zero_()
+            return add(req_index, new_req_data)
+
+        model_state.add_request = add_request
+        model_state._dspine2_reset = True
 
     def init_cudagraph_manager(self, cudagraph_mode):
-        # Eager only, checked during config validation.
+        # Target capture is independent of draft execution.
         pass
 
     def capture(self):
@@ -132,7 +145,10 @@ class DSpine2Speculator(DraftModelSpeculator):
                     logical = selected_positions(
                         layer.topk_indices_buffer[indices], lengths[batch]
                     )
-                return gather_qsa(layer.kv_cache, table, logical)
+                scales = None
+                if getattr(layer, "kv_cache_dtype", None) == "fp8_e5m2":
+                    scales = (layer._k_scale, layer._v_scale)
+                return gather_qsa(layer.kv_cache, table, logical, scales)
 
             gdn = {
                 i: (self.gdn[i].kv_cache[1][slots[i][batch]], boundaries[i][batch])

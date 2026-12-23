@@ -236,3 +236,38 @@ def test_registration_and_dispatch(monkeypatch):
     assert installed(cfg, "cpu", None) == "b8"
     hf.architectures = ["DFlash2DraftModel"]
     assert installed(cfg, "cpu", None) == "original"
+
+
+@pytest.mark.parametrize("per_head", [True, False])
+def test_paged_e5m2(per_head):
+    raw = torch.ones(3, 2, 4, 512)
+    raw[0] = torch.nan
+    raw[2] = 2
+    pages = raw.to(torch.float8_e5m2).view(torch.uint8)
+    k = torch.tensor([2.0, 3.0] if per_head else [2.0])
+    v = k * 4
+    data, mask = gather_qsa(
+        pages, torch.tensor([[2, 1, -1]]), torch.tensor([[3, 4, -1, 8]]), (k, v)
+    )
+    assert data.dtype == torch.bfloat16
+    assert mask.tolist() == [[True, True, False, False]]
+    assert torch.equal(data[0, 0, :, 0], 2 * k.expand(2))
+    assert torch.equal(data[0, 1, :, 256], v.expand(2))
+    assert data[0, 2:].eq(0).all()
+    with pytest.raises(ValueError, match="scales"):
+        gather_qsa(pages, torch.tensor([[1]]), torch.tensor([[1]]))
+
+
+def test_imported_prefix_resets_only_reused_request():
+    from hcu_vllm_das.dspine2.speculator import DSpine2Speculator
+
+    obj = object.__new__(DSpine2Speculator)
+    obj.boundaries = {34: torch.ones(2, 3, 5)}
+    calls = []
+    state = NS(add_request=lambda idx, req: calls.append((idx, req)))
+    for _ in range(2):
+        obj.set_attn(state, None, None, None, None)
+    state.add_request(1, "remote")
+    assert calls == [(1, "remote")]
+    assert obj.boundaries[34][1].eq(0).all()
+    assert obj.boundaries[34][0].eq(1).all()
