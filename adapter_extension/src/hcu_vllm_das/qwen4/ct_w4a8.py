@@ -12,6 +12,7 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
+    CompressedTensorsLinearMethod,
 )
 from vllm.model_executor.utils import set_weight_attrs
 
@@ -99,8 +100,7 @@ class Qwen4CTW4A8Config(CompressedTensorsConfig):
             if (
                 isinstance(layer, LinearBase)
                 and (prefix == "fc_hidden" or prefix.endswith(".fc_hidden"))
-                and method is not None
-                and hasattr(method, "apply")
+                and isinstance(method, CompressedTensorsLinearMethod)
             ):
                 # PLE-mtp no longer ignores mtp.fc_hidden: it is W8A8 INT8 and
                 # Qwen4ExpMTP calls it on [T, hc_count, H]. Only this linear is
