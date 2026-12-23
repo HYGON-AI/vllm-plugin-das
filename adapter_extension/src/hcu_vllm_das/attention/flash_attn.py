@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from importlib import import_module
-from typing import Any, ClassVar
+from inspect import signature
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from vllm.config import get_current_vllm_config_or_none
@@ -15,12 +16,22 @@ from vllm.v1.attention.backends.flash_attn import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+if TYPE_CHECKING:
+    from .prefill_gather import GatherOffsets
+
 _FA4_ONLY_ARGUMENTS = ("dynamic_causal", "mask_mod", "aux_tensors")
 _E5M2_KV_CACHE_DTYPE = "fp8_e5m2"
 _E4M3_KV_CACHE_DTYPE = "fp8_e4m3"
+_ENCODER_KV_ERROR = "encoder-only attention does not support quantized KV"
 _KERNEL_BLOCK_SIZE = 64
 # DTK FlashAttention fixes the total gathered KV workspace at this size in a graph.
 _CAPTURE_GATHER_KV_TOKENS = 16384
+
+
+def _unsupported_encoder_kv(attn_type: str, kv_cache_dtype: str | None) -> bool:
+    return attn_type == "encoder_only" and kv_cache_dtype in (
+        _E5M2_KV_CACHE_DTYPE, _E4M3_KV_CACHE_DTYPE
+    )
 
 
 def _vendor_varlen_func() -> Callable[..., Any]:
@@ -185,8 +196,11 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         kv_sharing_target_layer_name: str | None = None,
         sinks: torch.Tensor | None = None,
     ) -> None:
-        if attn_type != "decoder" or sliding_window is not None or sinks is not None:
-            raise NotImplementedError("HCU Flash supports full decoder attention only")
+        if (not HcuFlashAttentionBackend.supports_attn_type(attn_type)
+                or sliding_window is not None or sinks is not None):
+            raise NotImplementedError("HCU Flash requires full decoder or encoder-only attention")
+        if _unsupported_encoder_kv(attn_type, kv_cache_dtype):
+            raise NotImplementedError(_ENCODER_KV_ERROR)
         if self.dcp_world_size != 1 or self.pcp_world_size != 1:
             raise NotImplementedError("HCU Flash does not support context parallelism")
         if not HcuFlashAttentionBackend.supports_head_size(head_size):
@@ -239,7 +253,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         if attn_metadata is None:
             return output.fill_(0)
         if (
-            attn_metadata.causal is not True
+            (self.attn_type == "decoder" and attn_metadata.causal is not True)
             or attn_metadata.mm_prefix_query_range_tensor is not None
             or attn_metadata.rswa_prefix_lens is not None
             or attn_metadata.dcp_context_kv_lens is not None
@@ -247,6 +261,19 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             raise NotImplementedError("unsupported HCU Flash attention metadata")
         tokens = attn_metadata.num_actual_tokens
         if tokens == 0:
+            return output
+        if self.attn_type == "encoder_only":
+            # Core encoder-only attention uses packed Q/K/V and identical
+            # sequence boundaries for both sides, without paging or KV writes.
+            starts = attn_metadata.query_start_loc
+            length = attn_metadata.max_query_len
+            _vendor_varlen_func()(
+                q=query[:tokens], k=key[:tokens], v=value[:tokens], out=output[:tokens],
+                cu_seqlens_q=starts, cu_seqlens_k=starts,
+                max_seqlen_q=length, max_seqlen_k=length,
+                softmax_scale=self.scale, causal=False,
+                alibi_slopes=self.alibi_slopes, softcap=self.logits_soft_cap,
+            )
             return output
         key_cache, value_cache = self._get_kv_cache_views(kv_cache)
         descale_shape = (attn_metadata.query_start_loc.shape[0] - 1, self.num_kv_heads)
@@ -279,6 +306,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
                     max_seqlen_k=max_k if max_k is not None else batch_max_k,
                     allow_gather=max_k is not None,
                     total_k_bound=split.prefill_total_k_bound if max_q > 1 else None,
+                    gather_k_offsets=split.prefill_k_offsets if max_q > 1 else None,
                     block_table=attn_metadata.block_table[rows],
                     softmax_scale=self.scale, causal=True, alibi_slopes=None,
                     window_size=(-1, -1), softcap=0.0,
@@ -294,6 +322,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             max_seqlen_q=attn_metadata.max_query_len,
             seqused_k=attn_metadata.seq_lens,
             max_seqlen_k=attn_metadata.max_seq_len,
+            gather_k_offsets=getattr(attn_metadata, "_hcu_gather_k_offsets", None),
             block_table=attn_metadata.block_table,
             softmax_scale=self.scale,
             causal=True,
@@ -345,6 +374,8 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
+        if self.attn_type == "encoder_only":
+            return
         key_cache, value_cache = self._get_kv_cache_write_views(kv_cache)
         if self.kv_cache_dtype != _E5M2_KV_CACHE_DTYPE:
             from vllm._custom_ops import reshape_and_cache_flash
@@ -371,7 +402,12 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         )
 
     def _run_flash_attention(
-        self, *, allow_gather: bool = True, total_k_bound: int | None = None, **kwargs: Any
+        self,
+        *,
+        allow_gather: bool = True,
+        total_k_bound: int | None = None,
+        gather_k_offsets: GatherOffsets | None = None,
+        **kwargs: Any,
     ) -> Any:
         for name in _FA4_ONLY_ARGUMENTS:
             value = kwargs.pop(name, None)
@@ -385,7 +421,9 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
 
             layout = _layout_name(self.kv_cache_layout)
             if prefill_gather.can_run(kwargs, layout):
-                return prefill_gather.run(_vendor_varlen_func(), kwargs, layout, total_k_bound)
+                return prefill_gather.run(
+                    _vendor_varlen_func(), kwargs, layout, total_k_bound, gather_k_offsets
+                )
         max_query_len = kwargs.get("max_seqlen_q")
         query = kwargs.get("q")
         cu_query_lens = kwargs.get("cu_seqlens_q")
@@ -459,7 +497,13 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
         from hcu_vllm_das.flash_activation import require_published
 
         require_published(cls)
-        return super().validate_configuration(*args, **kwargs)
+        validate = super().validate_configuration
+        reasons = validate(*args, **kwargs)
+        # Core's supports_combination does not receive the attention type.
+        options = signature(validate).bind(*args, **kwargs).arguments if args else kwargs
+        if _unsupported_encoder_kv(options["attn_type"], options["kv_cache_dtype"]):
+            reasons.append(_ENCODER_KV_ERROR)
+        return reasons
 
     supported_kv_cache_dtypes: ClassVar[list[str]] = [
         "auto",
@@ -518,7 +562,7 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
 
     @classmethod
     def supports_attn_type(cls, attn_type: str) -> bool:
-        return attn_type == "decoder"
+        return attn_type in ("decoder", "encoder_only")
 
     @classmethod
     def supports_sliding_window(cls) -> bool:
@@ -562,9 +606,9 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        from hcu_vllm_das.environment import split_pd_enabled
+        from hcu_vllm_das.environment import prefill_gather_enabled, split_pd_enabled
 
-        if not split_pd_enabled():
+        if not (split_pd_enabled() or prefill_gather_enabled()):
             return FlashAttentionBackend.get_builder_cls()
         from hcu_vllm_das.attention.mixed_pd import HcuMixedPDMetadataBuilder
 

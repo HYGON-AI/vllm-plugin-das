@@ -54,7 +54,7 @@ def use_deepgemm_scorer(scorer, mode, cache, table, rows, width, chunk):
         and table.dtype == torch.int32 and table.device == cache.device
         and cache.device.type == "cuda" and cache.dtype == torch.uint8
         and cache.ndim == 3 and cache.shape[1:] == (64, 132)
-        and cache.stride() == (1385472, 132, 1) and cache.storage_offset() % 16 == 0
+        and cache.stride() in ((1385472, 132, 1), (503808, 132, 1)) and cache.storage_offset() % 16 == 0
     )
 
 

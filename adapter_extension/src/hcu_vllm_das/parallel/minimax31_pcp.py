@@ -195,7 +195,9 @@ class MiniMax31NativeIndexCache(_original_indexer):
         config = get_current_vllm_config()
         validate_scope(config, allow_text_model=True)
         from .minimax31_config import artifacts
-        artifacts(config).require("msa_extension_dir")
+        deployment = artifacts(config)
+        if not deployment.uses_native_msa:
+            raise ValueError("FP8 index requires msa_extension_dir or msa_backend")
         if config.cache_config.cache_dtype != "fp8":
             raise ValueError("FP8 index requires FP8 main cache")
         if (kwargs.get("topk_blocks") != 16 or kwargs.get("sparse_block_size") != 128
@@ -220,7 +222,7 @@ class MiniMax31PCPSparseAttention(_original_sparse):
         deployment = artifacts()
         self._hcu_msa_extension_dir = deployment.msa_extension_dir
         self._hcu_msa_stage2_receipt = deployment.msa_stage2_receipt
-        self._hcu_native_msa = self._hcu_msa_extension_dir is not None
+        self._hcu_native_msa = deployment.uses_native_msa
         self._hcu_fp8_index = self.indexer.index_cache.dtype == torch.float8_e4m3fn
         if self._hcu_fp8_index and not self._hcu_native_msa:
             raise ValueError("FP8 index requires a matching native MSA artifact")
@@ -452,7 +454,7 @@ class MiniMax31PCPModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             deployment = artifacts(self.vllm_config)
             prepare_native_prefill(deployment)
-            self.pcp_manager._hcu_native_msa = deployment.msa_extension_dir is not None
+            self.pcp_manager._hcu_native_msa = deployment.uses_native_msa
             self.pcp_manager._hcu_static = from_model_config(self.vllm_config.model_config) is not None
 
     @guard_model_forward

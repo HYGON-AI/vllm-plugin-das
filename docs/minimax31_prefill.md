@@ -17,7 +17,10 @@ model path. Use `stock` in a fresh process for the unfused comparison:
 
 Select that file through the existing `HCU_CONFIG` interface. The existing
 `HCU_DISABLE_OPS=vllm_minimax_prefill` startup veto wins over configuration.
-There is no new private environment variable or per-feature debug switch.
+With the FlashMLA wheel selected, stock mode and the startup veto use
+expanded token indices and the original planner metadata for all query
+lengths. The optimized mode uses compact metadata and switches to paged
+attention at 2,048 local query rows. Both modes retain the same KV layout.
 Policy is frozen/reported before model loading. Planner/profile entry checks
 reject later changes before mutating inputs; per-layer `enabled()` reads only the
 cached composition after a PID check. There are no per-feature selections.

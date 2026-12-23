@@ -7,10 +7,11 @@ from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8Scaled
 
 
 class MiniMax31HipBlasLtInt8Kernel(TritonInt8ScaledMMLinearKernel):
-    def __init__(self,c,layer_param_names,*,fallback="error"):
+    def __init__(self,c,layer_param_names,*,fallback="error",use_plan=False):
         super().__init__(c,layer_param_names)
         if fallback not in ("error","triton"):
             raise ValueError("unknown MiniMax W8A8 fallback")
+        self.use_plan = use_plan
         self.fallback=fallback
         self._fallback_kernel=TritonInt8ScaledMMLinearKernel(c,layer_param_names)
         self._logged=set()
@@ -66,6 +67,10 @@ class MiniMax31HipBlasLtInt8Kernel(TritonInt8ScaledMMLinearKernel):
                                     quantizer="vllm.scaled_int8_quant")
         return out.view(*x.shape[:-1], n)
 
+    @staticmethod
+    def supports_prequantized_qkv_rows(rows):
+        return rows in (64, 128)
+
     def supports_prequantized_qkv(self, layer, device):
         w, ws, ins, izp, azp = self._get_layer_params(layer)
         return (
@@ -77,7 +82,7 @@ class MiniMax31HipBlasLtInt8Kernel(TritonInt8ScaledMMLinearKernel):
         )
 
     def apply_prequantized_qkv(self, layer, q, qs):
-        if (q.ndim != 2 or q.shape[0] not in (64, 128)
+        if (q.ndim != 2 or not self.supports_prequantized_qkv_rows(q.shape[0])
                 or not self.supports_prequantized_qkv(layer, q.device)):
             raise ValueError("unsupported MiniMax VERIFY prequantized QKV")
         w, ws, _, _, _ = self._get_layer_params(layer)
@@ -92,6 +97,10 @@ class MiniMax31HipBlasLtInt8Kernel(TritonInt8ScaledMMLinearKernel):
                 or q.device != w.device or qs.device != q.device or qs.shape != (m, 1)
                 or qs.dtype != torch.float32 or not qs.is_contiguous()):
             raise RuntimeError("unexpected vLLM dynamic symmetric INT8 quant ABI")
+        if self.use_plan and bias is None:
+            from ..parallel.minimax31_blas import native_mm
+
+            return native_mm(q, w, qs, ws)
         # Existing processed weight is KN stride(1,K). Its transpose is the
         # original contiguous NK storage, a view with no copy/repack.
         b=w.t()

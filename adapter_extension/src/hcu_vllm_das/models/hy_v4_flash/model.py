@@ -25,7 +25,7 @@ from .core_model import (
     HYV4ModelWithFactories,
 )
 from .core_moe import HYV4FlashFeedForward, HYV4FlashMoE, _check_quantization
-from .fullgraph_runner import _admits_hisparse_graph
+from .fullgraph_runner import _admits_hisparse_graph, _is_decode_bench
 from .runtime import is_hcu_platform
 
 _EXPERT_WEIGHT = re.compile(
@@ -58,7 +58,8 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     if not vllm_config.use_v2_model_runner:
         raise ValueError("HYV4 Flash requires the V2 model runner")
     hisparse = _admits_hisparse_graph(vllm_config)
-    if ((vllm_config.kv_transfer_config is not None and not hisparse)
+    if ((vllm_config.kv_transfer_config is not None and not hisparse
+            and not _is_decode_bench(vllm_config))
             or vllm_config.lora_config is not None):
         raise ValueError("HYV4 Flash does not support KV transfer or LoRA")
     if vllm_config.attention_config.hisparse_config is not None and not hisparse:
@@ -166,6 +167,23 @@ def _promote_fp8_scale(name, parameter, value, quant_config, *, parameters=None)
 
 
 class HYV4FlashDecoderLayer(HYV4DecoderLayer):
+    _sp_prefill = False
+
+    def _forward_ihc(self, positions, hidden_states):
+        if not self._sp_prefill:
+            return super()._forward_ihc(positions, hidden_states)
+        # The residual between sub-blocks can be rank-local. Positions
+        # always carry the global token dimension, including M-RoPE.
+        n = positions.shape[-1]
+        attn, mlp = self.hc_attn_layer, self.hc_mlp_layer
+        residual = attn.prepare_input(hidden_states)
+        x, gate = attn.hc_pre(residual, n)
+        y = self.self_attn(positions=positions, hidden_states=self.input_layernorm(x))
+        residual = attn.post(y, residual, gate)
+        x, gate = mlp.hc_pre(residual, n)
+        y = self.mlp(self.post_attention_layernorm(x))
+        return mlp.post(y, residual, gate), None
+
     def __init__(
         self,
         config: HYV4FlashConfig,
@@ -258,6 +276,13 @@ class HYV4FlashModel(HYV4ModelWithFactories):
                 compilation.cache_dir = str(
                     Path(compilation.cache_dir) / f"hyv4-engram-v2-{policy}"
                 )
+        if self.engram_hash is not None:
+            from .ihc_sp import install
+
+            from .indexpool_tp import install as install_indexpool
+
+            install(self, vllm_config)
+            install_indexpool(self, vllm_config)
         self.token_lookback_depth = (
             self.config.engram_max_ngram_size - 1 if self.engram_hash is not None else 0
         )

@@ -20,6 +20,7 @@ from vllm.models.deepseek_v41.common.ops import indexer_k_store as store
 from vllm.v1.attention.backends.mla import indexer as metadata
 
 from . import fp4_packer, wo_a_layout
+from .dsv41.prefill_defaults import indexer_logits_default
 from .fp4_indexer_lightop import Fp4Query, cache_view, load_providers, providers, rotate_bf16
 from .fp4_workspace import bounded_prefill_rows, uses_bounded_workspace
 from .v41_pcp import HcuV41PcpAttention
@@ -91,9 +92,18 @@ _METADATA_INIT = _constructor(
 class Fp4MetadataBuilder(metadata.DeepseekV32IndexerMetadataBuilder):
     def __init__(self, *args, block_table_width: int, **kwargs) -> None:
         _METADATA_INIT(self, *args, block_table_width=block_table_width, **kwargs)
+        self._prefill_logits_bytes = indexer_logits_default(self.vllm_config)
         if uses_bounded_workspace(self.device):
             self.max_prefill_buffer_size = bounded_prefill_rows(
                 self.max_prefill_buffer_size, self.vllm_config.model_config.max_model_len)
+
+    def _split_indexer_prefill_chunks(
+        self, compressed_seq_lens_cpu, prefill_query_lens_cpu, workspace_size,
+        max_logits_bytes, request_offset=0,
+    ):
+        return super()._split_indexer_prefill_chunks(
+            compressed_seq_lens_cpu, prefill_query_lens_cpu, workspace_size,
+            self._prefill_logits_bytes or max_logits_bytes, request_offset)
 
 
 class Fp4IndexerBackend(metadata.DeepseekV41IndexerBackend):
@@ -177,7 +187,9 @@ class Fp4Indexer(common.DeepseekV4Indexer):
             positions, q, rotary_emb.cos_sin_cache, indexer_weights,
             self.softmax_scale, self.n_head**-0.5, use_fp4=True,
             weights_out_dtype=torch.float32)
-        return Fp4Query(*packed, lazy_bf16=(q, positions, rotary_emb.cos_sin_cache)), None, weights
+        reader = getattr(self, 'indexer_op', None)
+        lazy = (q, positions, rotary_emb.cos_sin_cache, getattr(reader, 'fp4_prefill_default', False))
+        return Fp4Query(*packed, lazy_bf16=lazy), None, weights
 
 
 def _compressor_factory(*args, **kwargs):

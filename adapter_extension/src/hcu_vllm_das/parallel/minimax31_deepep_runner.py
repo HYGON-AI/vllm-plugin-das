@@ -108,7 +108,8 @@ def _get_aligned_moe(layer, hidden):
     if (m.swiglu_alpha, m.swiglu_beta, m.swiglu_limit) != (1.702, 1.0, 7.0):
         raise RuntimeError("aligned MoE requires MiniMax31 split OAI parameters")
     group = get_ep_group()
-    identity = (id(group.device_group), hidden.device, hidden.shape[1],
+    alignment = layer._prefill_expert_alignment
+    identity = (id(group.device_group), hidden.device, hidden.shape[1], alignment,
                 torch.cuda.current_stream(hidden.device).cuda_stream,
                 layer.global_num_experts, layer.w13_weight.shape)
     weights = getattr(layer, "_minimax31_aligned_weights", None)
@@ -118,7 +119,7 @@ def _get_aligned_moe(layer, hidden):
         weights.validate()
         layer._minimax31_aligned_weights = weights
     if _aligned_moe is None:
-        _aligned_moe = AlignedMoE(group.device_group, weights, num_sms=64,
+        _aligned_moe = AlignedMoE(group.device_group, weights, num_sms=64, alignment=alignment,
                                  routed_scale=1.0, shared_fn=None)
         _aligned_identity = identity
     elif identity != _aligned_identity:
@@ -126,7 +127,7 @@ def _get_aligned_moe(layer, hidden):
     if not getattr(layer, "_minimax31_aligned_logged", False):
         print("MINIMAX_ALIGNED_MOE " + json.dumps({
             "layer": layer.layer_name, "backend": "sglang_aligned_v1",
-            "transport": "int8+fp32_scale", "alignment": 256, "num_sms": 64,
+            "transport": "int8+fp32_scale", "alignment": alignment, "num_sms": 64,
             "workspace_policy": "shared-across-serial-layers", "executor_id": id(_aligned_moe),
             "weight_shape": list(layer.w13_weight.shape), "weight_before_bf16_store": False,
             "weight_pack_repeated": False}), flush=True)
@@ -149,6 +150,12 @@ class MiniMax31DeepEpRunner(MiniMax31PcpEpMoERunner):
     forward retains routed scaling and final output semantics. This experiment
     assumes the local ID ABI checked by the dedicated eight-rank probe.
     """
+    def __init__(self, *args, **kwargs):
+        from .minimax31_config import artifacts
+
+        super().__init__(*args, **kwargs)
+        self.routed_experts._prefill_expert_alignment = artifacts().prefill_expert_alignment
+
     def _forward_impl(self, hidden_states, router_logits, shared_experts_input, input_ids=None):
         # One global DeepEP buffer and one auxiliary event slot: reject re-entry
         # before launching shared work, and hold the lock through the join.

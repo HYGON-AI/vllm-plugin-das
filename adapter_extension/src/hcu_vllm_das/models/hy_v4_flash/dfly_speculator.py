@@ -40,7 +40,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from .dfly import HYV4DFlyForCausalLM
 from .dfly_inputs import prepare_dfly_inputs, write_dfly_query_slots
 from .dfly_target_reuse import HYV4DFlyTargetReuse
-from .fullgraph_runner import _admits_hisparse_graph
+from .fullgraph_runner import _admits_hisparse_graph, _is_decode_bench
 
 logger = init_logger(__name__)
 
@@ -173,7 +173,8 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         self._hy4_pd_role = None
         from ..hy4_standard.decode_graph import enabled as standard_decode_graph
         self._allows_graph_target = standard_decode_graph(vllm_config)
-        if not hisparse and (
+        decode_bench = _is_decode_bench(vllm_config)
+        if not hisparse and not decode_bench and (
             vllm_config.kv_transfer_config is not None
             or vllm_config.parallel_config.prefill_context_parallel_size != 1
         ):
@@ -210,7 +211,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         if self._hy4_pd_role == "producer":
             from ..hy4_standard.pcp_draft import make_producer_draft_parallel
             config.parallel_config = make_producer_draft_parallel(vllm_config.parallel_config)
-        if self._hy4_pd_role is not None:
+        if self._hy4_pd_role is not None or decode_bench:
             # The connector belongs to the actual target runner. Dense draft
             # construction and metadata must never acquire a second PD owner.
             config.kv_transfer_config = None

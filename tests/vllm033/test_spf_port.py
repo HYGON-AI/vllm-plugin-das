@@ -33,12 +33,19 @@ def big_setup(replay=False, budget=2048 * 1024**2):
 
 
 def big_scheduler(asynchronous, replay, caching=False):
+    cfg, _, plan = big_setup(replay)
+    cfg.scheduler_config.max_num_seqs = 32
+    return scheduler_for_plan(cfg, plan, asynchronous, replay, caching)
+
+
+def scheduler_for_plan(cfg, plan, asynchronous, replay, caching=False):
     from vllm.config import CacheConfig, SchedulerConfig, ObservabilityConfig
     from hcu_vllm_das.dsa_cache_scheduler import IndependentScheduler, IndependentAsyncScheduler
-    cfg, _, plan = big_setup(replay)
-    cfg.scheduler_config = SchedulerConfig(max_num_seqs=32, max_num_batched_tokens=32768,
-                                          max_model_len=131072, is_encoder_decoder=False,
-                                          async_scheduling=asynchronous)
+    cfg.scheduler_config = SchedulerConfig(
+        max_num_seqs=cfg.scheduler_config.max_num_seqs,
+        max_num_active_seqs=getattr(cfg.scheduler_config, 'max_num_active_seqs', None),
+        max_num_batched_tokens=32768, max_model_len=cfg.model_config.max_model_len,
+        is_encoder_decoder=False, async_scheduling=asynchronous)
     cfg.cache_config = CacheConfig(block_size=64, enable_prefix_caching=caching,
                                   swa_bounded_replay=replay)
     cfg.cache_config.num_gpu_blocks = plan.num_blocks
@@ -54,7 +61,9 @@ def big_scheduler(asynchronous, replay, caching=False):
     cfg.is_mm_encoder_only = False
     cfg.ec_manager_config = NS(get_encoder_cache_manager_obj=lambda: None)
     cfg.aux_output_config = NS(enabled=False)
-    cfg.num_speculative_tokens = cfg.num_lookahead_tokens = cfg.num_hash_lookahead_tokens = 0
+    cfg.num_speculative_tokens = getattr(cfg.speculative_config, 'num_speculative_tokens', 0)
+    cfg.num_lookahead_tokens = getattr(cfg, 'num_lookahead_tokens', 0)
+    cfg.num_hash_lookahead_tokens = 0
     cfg.use_v2_model_runner = True
     cfg.max_concurrent_batches = 2 if asynchronous else 1
     cls = IndependentAsyncScheduler if asynchronous else IndependentScheduler

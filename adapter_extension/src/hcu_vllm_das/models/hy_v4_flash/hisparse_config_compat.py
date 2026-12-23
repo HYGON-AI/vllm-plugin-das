@@ -10,7 +10,7 @@ including the VL outer config. Non-Flash delegates the original input exactly on
 remote-code configs remain native-only; the selector never executes them twice.
 
 The existing eager V2 BF16 scope supports configuration and planner metadata.
-The opt-in FP8 graph candidate requires the explicit connector, W4A8 TP4 and
+The opt-in FP8 graph candidate requires the explicit connector, W4A8 and
 DFly5. The graph runner qualifies the actual worker device. Direct VllmConfig
 construction keeps Core's CUDA guard.
 
@@ -374,7 +374,8 @@ def _graph_snapshot(config):
         (parallel.tensor_parallel_size, parallel.pipeline_parallel_size,
          parallel.data_parallel_size, parallel.prefill_context_parallel_size,
          parallel.decode_context_parallel_size, parallel.enable_dbo,
-         parallel.enable_eplb, parallel.disable_custom_all_reduce),
+         parallel.enable_eplb, parallel.disable_custom_all_reduce,
+         getattr(parallel, "enable_expert_parallel", False)),
         (compilation.mode, compilation.cudagraph_mode, cache.cache_dtype, cache.user_specified_block_size,
          cache.enable_prefix_caching, cache.kv_cache_memory_bytes,
          cache.num_gpu_blocks_override, scheduler.scheduler_reserve_full_isl,
@@ -435,12 +436,13 @@ def _request_bounds(args, bindings):
     if graph:
         if args.block_size not in (None, 64):
             raise ValueError("HiSparse FP8 graph requires a 64-token MLA block size")
-        if (args.tensor_parallel_size != 4 or args.enable_eplb
-                or args.enforce_eager is not False or args.enable_prefix_caching is not False
+        if (type(args.tensor_parallel_size) is not int
+                or args.tensor_parallel_size not in (1, 2, 4, 8) or args.enable_eplb
+                or args.enforce_eager is not False or type(args.enable_prefix_caching) is not bool
                 or type(args.max_model_len) is not int or args.max_model_len < 65792
                 or compilation.mode is not bindings[3].CompilationMode.VLLM_COMPILE
                 or compilation.cudagraph_mode is not bindings[3].CUDAGraphMode.FULL_AND_PIECEWISE):
-            raise ValueError("HiSparse FP8 graph requires TP4, at least 65792 tokens and FULL_AND_PIECEWISE")
+            raise ValueError("HiSparse FP8 graph requires TP1/2/4/8, at least 65792 tokens and FULL_AND_PIECEWISE")
         return True
     if getattr(args, "enforce_eager", None) is not True:
         raise ValueError("HCU HiSparse requires explicit enforce_eager=True")

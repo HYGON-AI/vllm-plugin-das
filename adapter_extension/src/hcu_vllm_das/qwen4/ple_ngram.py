@@ -85,6 +85,18 @@ def forward(
 ) -> torch.Tensor:
     """Return full embeddings or a token shard after combining vocabulary owners."""
     input_ids = input_ids.reshape(-1)
+    if getattr(self, "_lookahead", False):
+        ids, self._pending_ids = self._pending_ids, None
+        mlp, self._previous_mlp = self._previous_mlp, None
+        if ids is None or mlp is None or ids.shape[0] != input_ids.shape[0]:
+            raise RuntimeError("Missing or mismatched Qwen4Exp PLE lookahead")
+        table = self.ngram_embedding
+        output = torch.ops.vllm.hcu_ple_finish(
+            ids, mlp, self.layer_name, self.embedding_dim,
+            table.embedding_method.lookup_dtype(table),
+        )
+        return self._sp_shard_embeddings(output) if self.use_sequence_parallel else output
+
     ngram_ids = input_ids.new_empty(
         (input_ids.shape[0], self.ngram_heads), dtype=torch.int64
     )

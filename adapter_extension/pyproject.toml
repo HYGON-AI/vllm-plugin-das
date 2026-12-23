@@ -64,6 +64,9 @@ das_hcu_qwen4_channel_fp8 = "hcu_vllm_das.qwen4_channel_fp8_activation:extension
 das_hcu_qwen4_channel_int8 = "hcu_vllm_das.qwen4_channel_int8_activation:extension_spec"
 das_hcu_qwen3_channel_fp8 = "hcu_vllm_das.qwen3_channel_fp8_activation:extension_spec"
 das_hcu_qwen25_vl_channel_int8 = "hcu_vllm_das.qwen25_vl_channel_int8_activation:extension_spec"
+das_hcu_mimo_channel_int8 = "hcu_vllm_das.mimo_channel_int8_activation:extension_spec"
+das_hcu_glm53_channel_int4 = "hcu_vllm_das.glm53_channel_int4_activation:extension_spec"
+das_hcu_glm5next_kpool = "hcu_vllm_das.glm5next_kpool_activation:extension_spec"
 das_hcu_qwen3_channel_int8 = "hcu_vllm_das.qwen3_channel_int8_activation:extension_spec"
 das_hcu_aiter_ep4 = "hcu_vllm_das.ep4_activation:extension_spec"
 das_hcu_diffkv_e5m2 = "hcu_vllm_das.diffkv_activation:extension_spec"
@@ -74,4 +77,4 @@ where = ["src"]
 include = ["hcu_vllm_das", "hcu_vllm_das.*", "triton_tmp_dir"]
 
 [tool.setuptools.package-data]
-hcu_vllm_das = ["csrc/*.cpp", "csrc/*.cu"]
+hcu_vllm_das = ["csrc/*.cpp", "csrc/*.cu", "csrc/qwen4_gdn_replay.hip"]

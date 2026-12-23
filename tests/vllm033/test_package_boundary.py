@@ -26,6 +26,9 @@ EXPECTED_ENTRY_POINTS = {
         "das_hcu_strict_preload": "hcu_vllm_das.strict_preload.activation:extension_spec",
         "das_hcu_qwen3_channel_fp8": "hcu_vllm_das.qwen3_channel_fp8_activation:extension_spec",
         "das_hcu_qwen25_vl_channel_int8": "hcu_vllm_das.qwen25_vl_channel_int8_activation:extension_spec",
+        "das_hcu_mimo_channel_int8": "hcu_vllm_das.mimo_channel_int8_activation:extension_spec",
+        "das_hcu_glm53_channel_int4": "hcu_vllm_das.glm53_channel_int4_activation:extension_spec",
+        "das_hcu_glm5next_kpool": "hcu_vllm_das.glm5next_kpool_activation:extension_spec",
         "das_hcu_qwen3_channel_int8": "hcu_vllm_das.qwen3_channel_int8_activation:extension_spec",
         "das_hcu": "hcu_vllm_das.extension:extension_spec",
         "das_hcu_glm4_nn": "hcu_vllm_das.glm4_nn:extension_spec",
@@ -157,6 +160,8 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
         names = set(archive.namelist())
         prefill_kernel = "hcu_vllm_das/parallel/minimax31_prefill_triton.py"
         assert prefill_kernel in names
+        assert "hcu_vllm_das/qwen4_gdn_replay.py" in names
+        assert "hcu_vllm_das/csrc/qwen4_gdn_replay.hip" in names
         assert "hcu_vllm_das/attention/qwen4_graph_dispatch.py" in names
         assert "triton_tmp_dir/minimax31_decode_remap.py" in names
         assert "triton_tmp_dir/minimax31_dspark_attention.py" in names

@@ -270,3 +270,32 @@ def test_ple_init_log_metadata(runtime, monkeypatch, caplog):
     assert "ple_ngram.py" in line
     assert "weight_dtype=bf16" in line
     assert runtime["_BACKEND"].search(line) is None
+
+
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_lookahead_consumes_pending_ids_once(runtime, monkeypatch, sequence_parallel):
+    ids = torch.arange(6).view(3, 2)
+    mlp = torch.zeros(3, 4)
+    output = torch.ones(3, 4, dtype=torch.float16)
+    calls = []
+
+    def finish(pending, previous, name, width, dtype):
+        assert pending is ids and previous is mlp
+        calls.append((name, width, dtype))
+        return output
+
+    monkeypatch.setattr(torch.ops, "vllm", SimpleNamespace(hcu_ple_finish=finish))
+    layer = SimpleNamespace(
+        _lookahead=True, _pending_ids=ids, _previous_mlp=mlp,
+        ngram_embedding=SimpleNamespace(
+            embedding_method=SimpleNamespace(lookup_dtype=lambda _: torch.float16),
+        ),
+        layer_name="test", embedding_dim=4, use_sequence_parallel=sequence_parallel,
+        _sp_shard_embeddings=lambda x: x[:1],
+    )
+    result = runtime["forward"](layer, torch.arange(3), None, None)
+    assert torch.equal(result, output[:1] if sequence_parallel else output)
+    assert layer._pending_ids is None and layer._previous_mlp is None
+    with pytest.raises(RuntimeError, match="lookahead"):
+        runtime["forward"](layer, torch.arange(3), None, None)
+    assert calls == [("test", 4, torch.float16)]

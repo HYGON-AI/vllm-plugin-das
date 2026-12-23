@@ -488,9 +488,10 @@ class FlashEngram(nn.Module):
         config = vllm_config.model_config.hf_text_config
         index = layout.layer_ids.index(layer_id)
         sizes = [p for order in layout.primes[index] for p in order]
+        options = getattr(vllm_config, "additional_config", None)
         cpu_offload = get_engram_cpu_offload(
             getattr(vllm_config, "engram_config", None),
-            additional_config=getattr(vllm_config, "additional_config", None),
+            additional_config=options,
         )
         dtype = None
         if vllm_config.load_config.load_format == "dummy":
@@ -532,7 +533,8 @@ class FlashEngram(nn.Module):
 
         self._pack_projections = agree_tp4_fast_path(
             self.multi_head_embedding.tp_size,
-            cpu_offload
+            isinstance(options, dict)
+            and cpu_offload
             and self.hc_mult == 4
             and self.hidden_size == 3072
             and _all_shards_have_width(
@@ -544,10 +546,11 @@ class FlashEngram(nn.Module):
         # can change it without any change to this rank's own environment.
         # Both normal and AOT compilation hash additional_config with sorted
         # keys. Replace (never mutate) a potentially shared caller dictionary.
-        vllm_config.additional_config = {
-            **(getattr(vllm_config, "additional_config", None) or {}),
-            f"_hcu_hyv4_engram_pack_v2_layer_{layer_id}": self._pack_projections,
-        }
+        if isinstance(options, dict):
+            vllm_config.additional_config = {
+                **options,
+                f"_hcu_hyv4_engram_pack_v2_layer_{layer_id}": self._pack_projections,
+            }
         for projection in [self.value_proj, *self.key_projs]:
             set_weight_attrs(
                 projection.weight, {"weight_loader": self._load_projection}

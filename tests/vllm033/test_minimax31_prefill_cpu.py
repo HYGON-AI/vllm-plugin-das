@@ -228,3 +228,37 @@ def test_non_profile_dummy_preparation_cannot_grow_pack_scratch(monkeypatch):
     manager._hcu_native_msa=True;manager._hcu_static=False
     batch=NS(num_tokens_after_padding=4096,positions=torch.arange(4096))
     assert manager.prepare_inputs_for_capture_or_profile(batch) is batch
+
+
+@pytest.mark.parametrize("mode", ["stock", "veto", "triton"])
+@pytest.mark.parametrize("rows", [2047, 2048, 4096])
+def test_paged_prefill_respects_policy(policy, monkeypatch, mode, rows):
+    from unittest.mock import Mock
+
+    if mode == "stock":
+        policy.write_text(json.dumps({"version": 1, "ops": {OP: "stock"}}))
+    elif mode == "veto":
+        monkeypatch.setenv("HCU_DISABLE_OPS", OP)
+    native = Mock()
+    native.sparse_prefill_fwd.return_value = ("expanded", None, None)
+    paged = Mock(return_value="paged")
+    adapter = msa.TeacherMSAPrefill(native, paged_prefill=paged)
+    monkeypatch.setattr(msa, "_ADAPTER", adapter)
+    monkeypatch.setattr(msa, "_quantize_query", lambda q, scale: q)
+    msa.set_forward_layout(NS(num_scheduled_tokens=torch.tensor([rows]),
+                              num_computed_tokens_np=torch.tensor([0]), num_tokens=rows))
+    sub = NS(block_table=torch.arange(32, dtype=torch.int32).view(1, -1),
+             seq_lens=torch.tensor([rows], dtype=torch.int32))
+    meta = msa._forward_meta(sub, 0, 1)
+    cache = NS(layout=msa.LAYOUT, key=None, value=None)
+    q = torch.empty((rows, 64, 128), dtype=torch.bfloat16, device="meta")
+    selected = torch.empty((rows, 4, 16), dtype=torch.int32, device="meta")
+    scale = torch.ones((), device="meta")
+    out = adapter.attend(q, cache, selected, meta, q_scale=scale, k_scale=scale,
+                         v_scale=scale, p_scale=scale)
+    use_paged = mode == "triton" and rows >= 2048
+    assert out == ("paged" if use_paged else "expanded")
+    assert paged.called == use_paged
+    assert native.msa128_expand_block_indexes.called != use_paged
+    assert native.sparse_prefill_fwd.called != use_paged
+    assert (meta.q_lens_device is not None) == (mode == "triton")

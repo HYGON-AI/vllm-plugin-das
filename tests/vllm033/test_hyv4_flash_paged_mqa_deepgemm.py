@@ -42,10 +42,11 @@ def api():
     ("PIECEWISE", 768, 2305, False),
     ("NONE", 8192, 2113, False),
 ])
-def test_dispatch(api, mode, rows, width, expected):
+@pytest.mark.parametrize("page_stride", [1385472, 503808])
+def test_dispatch(api, mode, rows, width, expected, page_stride):
     device = NS(type="cuda")
     cache = NS(ndim=3, shape=(9136, 64, 132), dtype=torch.uint8, device=device,
-               stride=lambda: (1385472, 132, 1), storage_offset=lambda: 41984)
+               stride=lambda: (page_stride, 132, 1), storage_offset=lambda: 41984)
     table = NS(ndim=2, shape=(128, 264), dtype=torch.int32, device=device)
 
     def allowed(scorer=object(), limit=8192):

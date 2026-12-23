@@ -188,6 +188,10 @@ def _load_scalar_scale(parameter, loaded_weight, name, scalar_scales):
 
 
 class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
+    _lookahead = False
+    _pending_ids = None
+    _previous_mlp = None
+
     @staticmethod
     def _pinned_embedding_cls():
         # Strict preload may install its shared allocator after model import.

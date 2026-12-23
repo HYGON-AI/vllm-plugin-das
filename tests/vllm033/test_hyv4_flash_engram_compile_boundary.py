@@ -77,6 +77,7 @@ def _check_packed_projection(torch, production):
 
 
 def _check_tp4_collectives(torch, production):
+    from collections import UserDict
     from types import SimpleNamespace as NS
     from unittest.mock import patch
 
@@ -89,6 +90,10 @@ def _check_tp4_collectives(torch, production):
 
         def __getattr__(self, key):
             return None
+
+    class MappedOptions(UserDict):
+        def compute_hash(self):
+            return repr(sorted(self.items()))
 
     fixed = NS(compute_hash=lambda: "fixed")
     options = {"hyv4_flash_engram_cpu_offload": True}
@@ -108,6 +113,7 @@ def _check_tp4_collectives(torch, production):
         # Keep the production partitioner, avoiding pinned allocations on CPU.
         def __init__(self, sizes, dim, dtype, cpu_offload):
             super().__init__()
+            assert cpu_offload is True
             self.tp_size = 4
             self.head_start, self.head_end = production.head_range(
                 sizes, self.tp_size, production.get_tensor_model_parallel_rank()
@@ -152,6 +158,8 @@ def _check_tp4_collectives(torch, production):
             ([149] * 16, [384] * 4, "mixed"),
             ([149] * 16, [384] * 4, "off"),
             ([149] * 16, [384] * 4, "low_capacity"),
+            ([149] * 16, [384] * 4, "custom"),
+            ([149] * 16, [384] * 4, "mapping"),
         ):
             all_eligible = mode == "uniform"
             expected = [(30, 3072)] if all_eligible else [(6, 3072)] * 5
@@ -161,6 +169,11 @@ def _check_tp4_collectives(torch, production):
             layout = NS(layer_ids=[0], primes=[[sizes]], head_dim=96)
             for rank, width in enumerate(widths):
                 config = make_config()
+                if mode == "custom":
+                    config.additional_config = custom = NS(compute_hash=lambda: "custom")
+                    config.engram_config = NS(cpu_offload=True, compute_hash=fixed.compute_hash)
+                if mode == "mapping":
+                    config.additional_config = custom = MappedOptions(options)
                 if mode == "one_off" and rank == 3:
                     os.environ["VLLM_HCU_USE_CUSTOM_OPS"] = "0"
                 calls, votes = [], []
@@ -174,6 +187,10 @@ def _check_tp4_collectives(torch, production):
                     assert votes == [int(local)], (mode, rank, votes)
                     model(hidden, hashes)
                 assert len(votes) == 1
+                if mode in ("custom", "mapping"):
+                    assert config.additional_config is custom
+                if mode == "mapping":
+                    assert custom == options
                 assert calls == expected, (widths, rank, calls)
                 # Retain per-rank decisions across new instances, just like
                 # guard-free AOT reuse. Ranks 0-2 have identical local settings.

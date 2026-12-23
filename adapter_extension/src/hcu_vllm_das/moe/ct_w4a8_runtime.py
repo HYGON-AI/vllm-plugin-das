@@ -164,8 +164,11 @@ def make_prepare(moe,descriptor,routing_tables,config=None):
             factory_args['all2all_manager'] = SharedIPCManager(get_ep_all2all_manager(), capacity)
             factory_moe = copy.copy(moe)
             factory_moe.max_num_tokens = capacity
-    native=native_make_prepare_finalize(moe=factory_moe,quant_config=descriptor,routing_tables=routing_tables,
-        allow_new_interface=True,use_monolithic=False,input_dtype=None,**factory_args)
+    from ..deepep_ht_sm import prefill_ht_buffer
+    with prefill_ht_buffer(config if backend == "deepep_high_throughput" else None):
+        native = native_make_prepare_finalize(
+            moe=factory_moe, quant_config=descriptor, routing_tables=routing_tables,
+            allow_new_interface=True, use_monolithic=False, input_dtype=None, **factory_args)
     if backend=='deepep_low_latency' and not isinstance(native,DeepEPLLPrepareAndFinalize):
         raise RuntimeError('HCU W4A8 requested LL but native preparation chose another format')
     if backend=='deepep_high_throughput' and not isinstance(native,DeepEPHTPrepareAndFinalize):

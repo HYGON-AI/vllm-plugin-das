@@ -1,6 +1,7 @@
 """Independent publication for Core's explicit ``moe_backend=aiter`` choice."""
 
 import ctypes
+from contextlib import nullcontext
 from dataclasses import dataclass
 from importlib import import_module
 import os
@@ -157,50 +158,54 @@ def _prepare_identity(native, moe, architecture):
         raise RuntimeError(
             f'INT8 ASM plan architecture {provider_architecture!r} differs from real HCU {architecture!r}'
         )
-    asm = import_module(module)
-    jit = import_module('aiter.jit.core')
-    # Prepare actual existing native modules before model capture and bind their
-    # contents plus ASM objects/configs; missing ABI refuses before publication.
-    modules = [native, moe, asm, jit, chip_info, import_module('hcu_vllm_das.moe.int8_experts'),
-               import_module('hcu_vllm_das.moe.fused_moe_aiter'),
-               import_module('hcu_vllm_das.moe.int8_asm'),
-               import_module('hcu_vllm_das.moe.int8_routes'),
-               import_module('hcu_vllm_das.moe.int8_identity'),
-               import_module(__name__)]
-    modules += [jit.get_module(name) for name in ('module_cpp_api', 'module_moe_asm')]
-    files = {module.__name__: module.__file__ for module in modules}
+    minimax = None
     if architecture == _MINIMAX_ARCHITECTURE:
-        from . import minimax_precision
         from .moe import minimax_int8_boltops
+        minimax = minimax_int8_boltops
+    with minimax.verified_imports() if minimax else nullcontext():
+        asm = import_module(module)
+        jit = import_module('aiter.jit.core')
+        # Prepare actual existing native modules before model capture and bind their
+        # contents plus ASM objects/configs; missing ABI refuses before publication.
+        modules = [native, moe, asm, jit, chip_info, import_module('hcu_vllm_das.moe.int8_experts'),
+                   import_module('hcu_vllm_das.moe.fused_moe_aiter'),
+                   import_module('hcu_vllm_das.moe.int8_asm'),
+                   import_module('hcu_vllm_das.moe.int8_routes'),
+                   import_module('hcu_vllm_das.moe.int8_identity'),
+                   import_module(__name__)]
+        modules += [jit.get_module(name) for name in ('module_cpp_api', 'module_moe_asm')]
+        files = {module.__name__: module.__file__ for module in modules}
+        if minimax is not None:
+            from . import minimax_precision
 
-        files[minimax_precision.__name__] = minimax_precision.__file__
-        files[minimax_int8_boltops.__name__] = minimax_int8_boltops.__file__
-    asm_dir = _getenv(b'AITER_ASM_DIR')
-    if (not asm_dir or not os.path.isabs(asm_dir) or not asm_dir.endswith(b'/')
-            or asm_dir != os.fsencode(jit.get_asm_dir())):
-        raise RuntimeError('INT8 ASM native loader directory differs from the vendor object root')
-    root = Path(os.fsdecode(asm_dir))
-    objects = sorted(_asm_objects(root))
-    if not objects:
-        raise RuntimeError('INT8 ASM native objects are unavailable')
-    files.update({'asm/' + str(path.relative_to(root)): path for path in objects})
-    path = asm.get_csv_path(asm.MoeQuantType.INT8_W8A8_C)
-    files['channel-raw-config'] = path
-    bindings = tuple((module, name, getattr(module, name)) for module, name in (
-        (native, 'moe_sorting_fwd'), (native, 'asm_fmoe_a8'),
-        (moe, 'get_aiter_moe_config'), (asm, 'get_moe_asm_solution'),
-        (asm, 'get_csv_path'), (jit, 'get_module'),
-        (chip_info, 'get_gfx'),
-    ))
-    if not all(callable(function) for _, _, function in bindings):
-        raise RuntimeError('INT8 ASM native API is unavailable')
-    identity = FrozenFiles.capture(files, watch_paths=(root,))
-    if not asm.load_and_cache_csv_for_quant(asm.MoeQuantType.INT8_W8A8_C, 0):
-        raise RuntimeError("INT8 ASM channel config is unavailable")
-    identity.validate()
-    if architecture == _MINIMAX_ARCHITECTURE:
-        identity = minimax_int8_boltops.include_optional_identity(identity)
-    return identity, bindings, chip_info, asm_dir
+            files[minimax_precision.__name__] = minimax_precision.__file__
+            files[minimax.__name__] = minimax.__file__
+        asm_dir = _getenv(b'AITER_ASM_DIR')
+        if (not asm_dir or not os.path.isabs(asm_dir) or not asm_dir.endswith(b'/')
+                or asm_dir != os.fsencode(jit.get_asm_dir())):
+            raise RuntimeError('INT8 ASM native loader directory differs from the vendor object root')
+        root = Path(os.fsdecode(asm_dir))
+        objects = sorted(_asm_objects(root))
+        if not objects:
+            raise RuntimeError('INT8 ASM native objects are unavailable')
+        files.update({'asm/' + str(path.relative_to(root)): path for path in objects})
+        path = asm.get_csv_path(asm.MoeQuantType.INT8_W8A8_C)
+        files['channel-raw-config'] = path
+        bindings = tuple((module, name, getattr(module, name)) for module, name in (
+            (native, 'moe_sorting_fwd'), (native, 'asm_fmoe_a8'),
+            (moe, 'get_aiter_moe_config'), (asm, 'get_moe_asm_solution'),
+            (asm, 'get_csv_path'), (jit, 'get_module'),
+            (chip_info, 'get_gfx'),
+        ))
+        if not all(callable(function) for _, _, function in bindings):
+            raise RuntimeError('INT8 ASM native API is unavailable')
+        identity = FrozenFiles.capture(files, watch_paths=(root,))
+        if not asm.load_and_cache_csv_for_quant(asm.MoeQuantType.INT8_W8A8_C, 0):
+            raise RuntimeError("INT8 ASM channel config is unavailable")
+        identity.validate()
+        if minimax is not None:
+            identity = minimax.include_optional_identity(identity)
+        return identity, bindings, chip_info, asm_dir
 
 
 def activate(context):

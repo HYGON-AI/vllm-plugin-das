@@ -65,6 +65,7 @@ class FlashCompressedIndexer(nn.Module):
         self.eps = config.rms_norm_eps
         self.topk_indices_buffer = topk_indices_buffer
         self.max_model_len = vllm_config.model_config.max_model_len
+        self._share_indexpool = False
         self._hcu_fullgraph_capture_bound = None
         self._hcu_fullgraph_scoring_bound = None
         self.logits_budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024 // 4
@@ -100,6 +101,15 @@ class FlashCompressedIndexer(nn.Module):
             self.ratio,
             tail=True,
         )
+        from .indexpool_rotate import indexer_inverse
+
+        inv = None
+        if is_hcu_platform():
+            inv = indexer_inverse(
+                vllm_config, self.intra_group_ape.device, self.rope_parameters,
+                self.rope_dim, self.num_heads,
+            )
+        self.register_buffer("_index_rope_inverse", inv, persistent=False)
         self.num_sms = num_compute_units()
         self.varlen = self.use_mx_scales
         self._deepgemm_scorer = (
@@ -110,6 +120,15 @@ class FlashCompressedIndexer(nn.Module):
             resolve_lightop_scorer(vllm_config, self.num_heads, self.ratio)
             if is_hcu_platform() and not self.use_mx_scales else None
         )
+
+    def _rotate(self, x, positions):
+        if self._index_rope_inverse is not None:
+            from .indexpool_rotate import rotate
+
+            out = rotate(x, positions, self._index_rope_inverse)
+            if out is not None:
+                return out
+        return rotate_indexer(x, positions, self.rope_dim, self.rope_parameters)
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
@@ -160,9 +179,7 @@ class FlashCompressedIndexer(nn.Module):
                 values, gates, self.intra_group_ape, self.key_norm.weight, self.eps
             ).bfloat16()
             quant, scales = fwht_quantize(
-                rotate_indexer(
-                    pooled, group_positions, self.rope_dim, self.rope_parameters
-                )
+                self._rotate(pooled, group_positions)
             )
             if self.use_mx_scales:
                 scales = (scales.view(torch.int32) >> 23) * 0x01010101
@@ -195,9 +212,7 @@ class FlashCompressedIndexer(nn.Module):
         query = self.query_projection(q_c)[0][:tokens].reshape(
             tokens, self.num_heads, 128
         )
-        query = rotate_indexer(
-            query, positions[..., :tokens], self.rope_dim, self.rope_parameters
-        )
+        query = self._rotate(query, positions[..., :tokens])
         quant_q, scales_q = fwht_quantize(query.reshape(-1, 128).bfloat16())
         score_max_seq_len = scoring_max_seq_len(self, max_seq_len)
         width = max(
@@ -233,6 +248,26 @@ class FlashCompressedIndexer(nn.Module):
         mx_scales = None
         if self.use_mx_scales:
             mx_scales, weights = mqa_logits_mx_inputs(quant_q, None, weights)
+        share = False
+        if self._share_indexpool:
+            from .indexpool_tp import use_shared_rows
+
+            share = use_shared_rows(self._share_indexpool, tokens, width)
+        if share:
+            from vllm.distributed import (
+                get_tensor_model_parallel_rank, tensor_model_parallel_all_gather,
+            )
+            from .indexpool_tp import share_selection, shard_rows
+
+            # A single common chunk was qualified in the constructor.
+            rank = get_tensor_model_parallel_rank()
+            use_lightop = False
+            if use_deepgemm:
+                quant_q = shard_rows(quant_q, rank)
+                weights = shard_rows(weights, rank)
+                upper = shard_rows(upper, rank)
+                owner = shard_rows(owner, rank)
+            logger.info_once("HYV4 TP4 IndexPool interleaved prefill active")
         if use_lightop:
             chunk = min(chunk, LIGHTOP_QUERY_CHUNK)
             # Core shares the IndexPool metadata across the layers of this group.
@@ -275,6 +310,8 @@ class FlashCompressedIndexer(nn.Module):
                     indices=indices,
                 )
                 recalled = select_groups(logits, bounds, self.group_budget)
+            if share:
+                recalled = share_selection(recalled, rank, tensor_model_parallel_all_gather)
             output[begin:end].copy_(
                 expand_groups(
                     recalled,

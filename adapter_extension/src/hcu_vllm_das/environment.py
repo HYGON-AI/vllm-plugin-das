@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+from functools import partial
 
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _MASTER_SWITCH = "VLLM_HCU_USE_CUSTOM_OPS"
+_PLE_PREFETCH_SWITCH = "VLLM_HCU_PLE_PREFETCH_STREAM"
+_MHC_TILELANG_SWITCH = "VLLM_HCU_USE_AITER_TILELANG_MHC"
 WO_A_TOKEN_MAJOR_SWITCH = "HCU_VLLM_WO_A_TOKEN_MAJOR"
 _RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_RMS_NORM"
 _RMS_NORM_COMPILE_FACTOR = "VLLM_HCU_DAS_RMS_NORM_ENABLED"
@@ -27,6 +30,9 @@ _FP8_FUSIONS_COMPILE_FACTOR = "VLLM_HCU_DAS_FP8_FUSIONS_ENABLED"
 _SHARED_OVERLAP_SWITCH = "HCU_DSV41_LL_SHARED_OVERLAP"
 _PREFILL_GATHER_SWITCH = "VLLM_HCU_FLASH_PREFILL_GATHER"
 _DSV41_PROFILE_WORKER_SWITCH = "VLLM_HCU_DSV41_PCP_PROFILE_WORKER"
+DSV41_SLO_SWITCH = "VLLM_HCU_DSV41_SLO_SCHEDULING"
+_TOP512 = "HCU_DSV41_PREFILL_TOP512"
+_top512_auto: bool | None = None
 _SPLIT_PD_SWITCH = "VLLM_HCU_FLASH_ATTN_SPLIT_PD"
 _VISION_POS_EMBED_REUSE_SWITCH = "VLLM_HCU_VISION_POS_EMBED_REUSE"
 _PREFILL_EP_IDLE_SWITCH = "VLLM_HCU_PREFILL_EP_IDLE"
@@ -61,6 +67,11 @@ def optional_custom_ops_allowed() -> bool:
     return _flag(_MASTER_SWITCH, default=True)
 
 
+def ple_prefetch_enabled() -> bool:
+    """Opt in to Qwen4Exp pinned-host lookahead, subject to master rollback."""
+    return optional_custom_ops_allowed() and _flag(_PLE_PREFETCH_SWITCH, default=False)
+
+
 def custom_ops_enabled() -> bool:
     """Require explicit master opt-in for historically gated operators."""
 
@@ -72,6 +83,13 @@ def distill_qwen_nn_enabled() -> bool:
     master = optional_custom_ops_allowed()
     nn_enabled = _flag("VLLM_USE_NN", default=True)
     return master and nn_enabled
+
+
+def _mhc_tilelang_enabled() -> bool:
+    """Keep strict Core validation and cache keys aligned with Adapter policy."""
+    from hcu_adapter.infra import hcu_env
+
+    return optional_custom_ops_allowed() and hcu_env.enabled(_MHC_TILELANG_SWITCH)
 
 
 def rms_norm_enabled() -> bool:
@@ -262,6 +280,70 @@ def owns_prefill_compile_factor(vllm_envs: object) -> bool:
     )
 
 
+def _scheduler_only_factor() -> None:
+    """Keep scheduling policy out of graph identity.
+
+    Ray uses the registered names to copy explicit values from os.environ.
+    IndependentScheduler reads those values directly and applies its preset.
+    """
+    return None
+
+
+def configure_prefill_top512(device, producer: bool) -> None:
+    """Supply Adapter's process-wide default only on pure producer workers."""
+    global _top512_auto
+    if device.type != "cuda" or _top512_auto is False:
+        return
+    if _top512_auto is None and _TOP512 in os.environ:
+        return  # An explicit driver setting always wins.
+    if not producer or not optional_custom_ops_allowed():
+        # A mixed worker cannot opt in one reader without affecting the rest.
+        if _top512_auto and os.getenv(_TOP512) == "1":
+            del os.environ[_TOP512]
+        _top512_auto = False
+    elif _top512_auto is None:
+        os.environ[_TOP512] = "1"
+        _top512_auto = True
+
+
+def _prefill_kernel_factor(name: str) -> str:
+    if not optional_custom_ops_allowed():
+        return "0"
+    value = os.getenv(name)
+    if value is None or (name == _TOP512 and _top512_auto and value == "1"):
+        # FP4 auto-selection depends on the model/role. At AOT lookup time
+        # Core may not yet have installed the model's configuration.
+        return "1" if name == "AX_TRA160_EXACT_ROPE" else "auto"
+    return "1" if value == "1" else "0"
+
+
+# Use stable getter identities for repeated registration. Only the kernel
+# switches below can change the compiled prefill graph.
+_DSV41_PREFILL_OVERRIDES = {
+    DSV41_SLO_SWITCH: _scheduler_only_factor,
+    "AX_TRA155_SPF": _scheduler_only_factor,
+    "AX_PREFIX_MODE": _scheduler_only_factor,
+    "AX_TRA158_WAIT_S": _scheduler_only_factor,
+    "AX_SPF_MEDIUM_SLOT": _scheduler_only_factor,
+    "AX_SPF_SLACK": _scheduler_only_factor,
+    "AX_SPF_FAIR": _scheduler_only_factor,
+    "AX_SPF_COHORT": _scheduler_only_factor,
+    "AX_SPF_SLO": _scheduler_only_factor,
+    "AX_SPF_BALANCE": _scheduler_only_factor,
+    "AX_SPF_HEADROOM": _scheduler_only_factor,
+    "AX_SPF_MEDIUM_DEADLINE": _scheduler_only_factor,
+    **{
+        name: partial(_prefill_kernel_factor, name)
+        for name in (
+            "AX_TRA160_EXACT_ROPE",
+            "HCU_DSV41_PREFILL_SLOTS",
+            "HCU_DSV41_PREFILL_ROPE",
+            _TOP512,
+        )
+    },
+}
+
+
 def register_compile_factors(vllm_envs: object) -> None:
     """Include effective RMS and FP8 policy in normal and AOT cache keys.
 
@@ -284,11 +366,21 @@ def register_compile_factors(vllm_envs: object) -> None:
         _GDN_DECODE_BACKEND_COMPILE_FACTOR: gdn_decode_compile_identity,
         _GDN_MODEL_ROUTING_COMPILE_FACTOR: gdn_model_routing_compile_identity,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
-        # Ray DP forwards registered variable names from the driver's
-        # environment. Register the actual switch with the normalized getter.
+        # Core validates public names and Ray forwards registered variables.
+        # Use the same effective getters as the compile factors so a disabled
+        # master masks child settings in the cache key as well as dispatch.
         _MASTER_SWITCH: optional_custom_ops_allowed,
+        _PLE_PREFETCH_SWITCH: ple_prefetch_enabled,
+        _MHC_TILELANG_SWITCH: _mhc_tilelang_enabled,
+        _RMS_NORM_SWITCH: rms_norm_enabled,
+        _GEMMA_RMS_NORM_SWITCH: gemma_rms_norm_enabled,
+        _RMS_NORM_GATED_SWITCH: rms_norm_gated_enabled,
+        _CAUSAL_CONV1D_SWITCH: causal_conv1d_enabled,
+        _GDN_PREFILL_BACKEND_SWITCH: gdn_prefill_backend,
+        _GDN_DECODE_BACKEND_SWITCH: gdn_decode_backend,
         _SHARED_OVERLAP_SWITCH: shared_expert_overlap_mode,
         "VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE": shared_expert_overlap_mode,
+        **_DSV41_PREFILL_OVERRIDES,
     }
     # Validate every owner before publishing anything, including on re-entry.
     for name, getter in factors.items():
