@@ -54,7 +54,6 @@ def validate(config):
         raise ValueError("DSpine2 b8 requires the Qwen4-35B-A3B target")
     if not (
         config.use_v2_model_runner
-        and config.model_config.enforce_eager
         and config.model_config.dtype == torch.bfloat16
         and parallel.tensor_parallel_size
         == parallel.pipeline_parallel_size

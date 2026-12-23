@@ -114,7 +114,15 @@ def test_taps_and_width(arch):
     not os.getenv("DSPINE2_TEST_DRAFT"), reason="needs local Qwen4 checkpoints"
 )
 @torch.inference_mode()
-def test_checkpoint_propose():
+@pytest.mark.parametrize(
+    "device", ["cpu"] + (["cuda:0"] if os.getenv("DSPINE2_TEST_HCU") else [])
+)
+def test_checkpoint_propose(device):
+    with torch.device(device):
+        _checkpoint_propose(torch.device(device))
+
+
+def _checkpoint_propose(device):
     """Real BF16 weights and target vocabulary, synthetic mixed verification batch."""
     from safetensors import safe_open
     from hcu_vllm_das.dspine2.speculator import DSpine2Speculator
@@ -127,7 +135,7 @@ def test_checkpoint_propose():
 
     def weight(key):
         with safe_open(root / index[key], framework="pt") as f:
-            return f.get_tensor(key)
+            return f.get_tensor(key).to(device)
 
     torch.manual_seed(123)
 
@@ -161,7 +169,7 @@ def test_checkpoint_propose():
     )
     obj = object.__new__(DSpine2Speculator)
     obj.max_num_reqs = 2
-    obj.device = torch.device("cpu")
+    obj.device = device
     obj.draft_tokens = torch.zeros(2, 7, dtype=torch.long)
     obj.draft_model_config = NS(
         model=str(draft),
@@ -206,6 +214,22 @@ def test_checkpoint_propose():
     for layer in obj.gdn.values():
         layer.kv_cache[1][4:9] = torch.nan
     assert torch.equal(first, run())
+    if device.type == "cuda":
+        from hcu_vllm_das.dspine2.graph import DraftGraphs
+
+        graphs = object.__new__(DraftGraphs)
+        graphs.device, graphs.graphs = device, {}
+        graphs.capture_draft(obj.model, 2)
+        obj.draft_graphs = graphs
+        assert torch.equal(first, run())
+        aux[0][2].neg_()
+        last[2].neg_()
+        obj.draft_graphs = None
+        second = run()
+        obj.draft_graphs = graphs
+        assert torch.equal(second, run())
+        assert torch.equal(first[1], second[1])
+        assert not torch.equal(first[0], second[0])
 
 
 def test_registration_and_dispatch(monkeypatch):
@@ -271,3 +295,52 @@ def test_imported_prefix_resets_only_reused_request():
     assert calls == [(1, "remote")]
     assert obj.boundaries[34][1].eq(0).all()
     assert obj.boundaries[34][0].eq(1).all()
+
+
+@pytest.mark.parametrize(
+    "mode,target_eager,draft_eager,switch,expected",
+    [
+        ("NONE", True, False, "1", False),
+        ("FULL_AND_PIECEWISE", False, True, "1", False),
+        ("FULL_AND_PIECEWISE", False, False, "0", False),
+        ("FULL_AND_PIECEWISE", False, False, "1", True),
+        ("PIECEWISE", False, False, "1", True),
+    ],
+)
+def test_graph_dispatch(monkeypatch, mode, target_eager, draft_eager, switch, expected):
+    from vllm.config.compilation import CUDAGraphMode
+    from hcu_vllm_das.dspine2 import speculator
+
+    obj = object.__new__(speculator.DSpine2Speculator)
+    obj.vllm_config = NS(model_config=NS(enforce_eager=target_eager))
+    obj.speculative_config = NS(enforce_eager=draft_eager)
+    obj.device = "cpu"
+    monkeypatch.setenv("VLLM_HCU_DSPINE2_GRAPH", switch)
+    monkeypatch.setattr(speculator, "DraftGraphs", lambda *args: args)
+    obj.init_cudagraph_manager(getattr(CUDAGraphMode, mode))
+    assert (obj.draft_graphs is not None) == expected
+    obj.init_cudagraph_manager(CUDAGraphMode.NONE)
+    assert obj.draft_graphs is None
+
+
+def test_graph_staging_clears_long_history():
+    from hcu_vllm_das.dspine2.graph import DraftInputs
+
+    buf = DraftInputs(1, "cpu")
+    for target, mask in buf.qsa.values():
+        target.fill_(torch.nan)
+        mask.fill_(True)
+    buf.stage(
+        torch.tensor([43]),
+        torch.tensor([2]),
+        last=buf.last,
+        aux=buf.aux,
+        qsa_memory=lambda _: (
+            torch.ones(1, 2, 2, 512),
+            torch.ones(1, 2, dtype=torch.bool),
+        ),
+        gdn_memory=buf.gdn,
+    )
+    for target, mask in buf.qsa.values():
+        assert target[:, :2].eq(1).all() and target[:, 2:].eq(0).all()
+        assert mask.sum() == 2

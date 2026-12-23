@@ -1,17 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4 DSpine2 integration for the vLLM 0.33 V2 runner."""
 
+import logging
 from pathlib import Path
 
 import torch
 from safetensors.torch import load_file
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
+from ..environment import _flag
+from .graph import DraftGraphs, DraftInputs
 from .memory import advance_boundary, gather_qsa, selected_positions, ssm_slots
 from .model import GDN_LAYERS, QSA_LAYERS, TAPS, Qwen4DSpine2DraftModel
 
 
+logger = logging.getLogger(f"vllm.{__name__}")
+
+
 class DSpine2Speculator(DraftModelSpeculator):
+    draft_graphs = None
     num_query_per_req = 8
 
     def load_draft_model(self, target_model, target_attn_layer_names):
@@ -58,29 +65,32 @@ class DSpine2Speculator(DraftModelSpeculator):
         model_state._dspine2_reset = True
 
     def init_cudagraph_manager(self, cudagraph_mode):
-        # Target capture is independent of draft execution.
-        pass
+        from vllm.config.compilation import CUDAGraphMode
 
+        self.draft_graphs = None
+        if (
+            cudagraph_mode != CUDAGraphMode.NONE
+            and not self.vllm_config.model_config.enforce_eager
+            and not self.speculative_config.enforce_eager
+            and _flag("VLLM_HCU_DSPINE2_GRAPH", default=True)
+        ):
+            self.draft_graphs = DraftGraphs(
+                self.vllm_config, self.device, CUDAGraphMode.FULL_DECODE_ONLY, 8
+            )
+        else:
+            logger.info("DSpine2 eager draft, target graph mode %s", cudagraph_mode)
+
+    @torch.inference_mode()
     def capture(self):
-        pass
+        if self.draft_graphs is not None:
+            self.draft_graphs.capture_draft(self.model, min(8, self.max_num_reqs))
+            logger.info(
+                "DSpine2 captured HIP graphs, request buckets %s",
+                self.draft_graphs.sizes,
+            )
 
     def _profile(self, n):
-        # Profile the same peak workspace before target cache allocation.
-        def zeros(*shape, dtype=torch.bfloat16):
-            return torch.zeros(n, *shape, device=self.device, dtype=dtype)
-
-        memory = (zeros(2048, 2, 512), zeros(2048, dtype=torch.bool))
-        return self.model(
-            zeros(dtype=torch.long),
-            zeros(dtype=torch.long),
-            last=zeros(2048),
-            aux=zeros(5, 2048),
-            qsa_memory=lambda _: memory,
-            gdn_memory={
-                i: (zeros(32, 128, 128, dtype=torch.float32), zeros(3, 2048))
-                for i in GDN_LAYERS
-            },
-        )
+        return DraftInputs(n, self.device).forward(self.model, n)
 
     @torch.inference_mode()
     def propose(
@@ -105,7 +115,10 @@ class DSpine2Speculator(DraftModelSpeculator):
     ):
         n = input_batch.num_reqs
         # Bound the eager vocab gathers and SSM workspaces independently of batch size.
-        chunk = 2
+        graphs = self.draft_graphs
+        replay = graphs is not None and bool(graphs.graphs)
+        chunk = min(8, self.max_num_reqs) if replay else 2
+        forward = graphs.replay_draft if replay else self.model
         if dummy_run:
             if is_profile:
                 self._profile(min(chunk, n))
@@ -154,7 +167,7 @@ class DSpine2Speculator(DraftModelSpeculator):
                 i: (self.gdn[i].kv_cache[1][slots[i][batch]], boundaries[i][batch])
                 for i in GDN_LAYERS
             }
-            self.draft_tokens[batch] = self.model(
+            self.draft_tokens[batch] = forward(
                 token[batch],
                 lengths[batch],
                 last=last_hidden_states[indices],
