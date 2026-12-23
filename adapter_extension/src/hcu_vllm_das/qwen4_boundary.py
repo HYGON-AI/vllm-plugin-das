@@ -223,6 +223,55 @@ def _plain_prompt(req):
     )
 
 
+def _skip_discarded_slots(manager, get_request):
+    """Suppress only unpublishable one-page writes, before reserving a slot."""
+    count = manager.get_num_blocks_to_allocate
+    size = manager.block_size
+    unit = manager.block_pool.hash_block_size
+
+    @wraps(count)
+    def reserve(
+        request_id,
+        num_tokens,
+        new_computed_blocks,
+        total_computed_tokens,
+        num_local_computed_tokens,
+        num_tokens_main_model,
+        apply_admission_cap=False,
+        prefill_end=0,
+    ):
+        end = num_tokens_main_model
+        if (
+            not apply_admission_cap
+            and end % size == 0
+            and end - total_computed_tokens == size
+        ):
+            req = get_request(request_id)
+            if (
+                getattr(req, "_das_repaired_tail", False)
+                and _plain_prompt(req)
+                and end < req.num_prompt_tokens - unit
+                and req.shared_prefix_boundary != end - unit
+            ):
+                # Sparse retention clears prefill_end. Restore it for this
+                # chunk only: end-unit is discarded, and end-size is the
+                # input state. The worker's legacy column guard rejects
+                # that earlier column when there is no explicit target.
+                prefill_end = req.num_prompt_tokens
+        return count(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            end,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+        )
+
+    manager.get_num_blocks_to_allocate = reserve
+
+
 def _align_checkpoint(manager):
     """Spend a discarded, interior GDN/PLE checkpoint on the previous page.
 
@@ -332,7 +381,12 @@ def _release_discarded_checkpoints(manager, rid):
 
 
 def configure_local(
-    cache, *, num_lookahead_tokens=0, has_scheduled_reqs=None, async_chunk_limit=None
+    cache,
+    *,
+    num_lookahead_tokens=0,
+    has_scheduled_reqs=None,
+    async_chunk_limit=None,
+    get_request=None,
 ):
     """Probe the *source* lookahead hash only at a proven text junction.
 
@@ -375,6 +429,8 @@ def configure_local(
                 and manager.cache_hit_alignment_tokens == unit
                 and manager.has_prefill_checkpoint_blocks
             ):
+                if get_request is not None:
+                    _skip_discarded_slots(manager, get_request)
                 _align_checkpoint(manager)
                 checkpoint_managers.append(manager)
                 log.warning(
@@ -577,7 +633,47 @@ def configure_local(
     )
 
 
-def _mark_local_repairs(scheduler):
+def _fence_first_decode(scheduler, output):
+    """Let the last prefill retire first if its overlapping decode cannot fit."""
+    cache = scheduler.kv_cache_manager
+    free = cache.block_pool.get_num_free_blocks()
+    for rid in output.num_scheduled_tokens:
+        req = scheduler.requests[rid]
+        if (
+            not getattr(req, "_das_repaired_tail", False)
+            or req.num_computed_tokens != req.num_prompt_tokens
+            or req.max_tokens <= 1
+            or req.num_preemptions
+        ):
+            continue
+        # AsyncScheduler has installed the actual draft placeholders. Probe
+        # the next forward on the allocated tables, not the original hit:
+        # aligned state groups ignore attention's lookahead for page counts.
+        start = req.num_computed_tokens
+        end = min(start + 1 + len(req.spec_token_ids), cache.max_model_len - 1)
+        if end <= start:
+            continue
+        needed = cache.coordinator.get_num_blocks_to_allocate(
+            request_id=rid,
+            num_tokens=min(end + scheduler.num_lookahead_tokens, cache.max_model_len),
+            new_computed_blocks=cache.empty_kv_cache_blocks.blocks,
+            num_encoder_tokens=0,
+            total_computed_tokens=start,
+            num_local_computed_tokens=start,
+            num_tokens_main_model=end,
+            apply_admission_cap=True,
+        )
+        if needed > free:
+            # Skip one scheduling opportunity, not the whole batch. Do not
+            # free in-flight writes or publish the fork on a placeholder.
+            req.next_decode_eligible_step = max(
+                req.next_decode_eligible_step, scheduler.current_step + 2
+            )
+        else:
+            free -= needed
+
+
+def _mark_local_repairs(scheduler, *, async_mode=False):
     # Keep the repair obligation independent of the CoW plan: a missing
     # plan must not turn an alternate hit into an ordinary replay.
     original = scheduler._update_after_schedule
@@ -592,7 +688,15 @@ def _mark_local_repairs(scheduler):
                 data._das_hc_source = True
             if getattr(req, "_das_repaired_tail", False) and not req.num_preemptions:
                 data._das_repair_end = req._das_local_hit
-        return original(scheduler_output)
+        # Core drops completed chunks from this set during update. Check
+        # before it runs and avoid scanning pure decode batches.
+        check_decode = async_mode and bool(
+            scheduler_output.scheduled_new_reqs or scheduler._inflight_prefills
+        )
+        result = original(scheduler_output)
+        if check_decode:
+            _fence_first_decode(scheduler, scheduler_output)
+        return result
 
     scheduler._update_after_schedule = update
 
@@ -649,13 +753,16 @@ def _configure_local_scheduler(scheduler):
         scheduler.kv_cache_manager,
         num_lookahead_tokens=scheduler.num_lookahead_tokens,
         has_scheduled_reqs=lambda: bool(scheduler.running),
+        get_request=scheduler.requests.get,
         async_chunk_limit=(
             _track_prefill_budget(scheduler)
             if scheduler.scheduler_config.async_scheduling
             else None
         ),
     )
-    _mark_local_repairs(scheduler)
+    _mark_local_repairs(
+        scheduler, async_mode=scheduler.scheduler_config.async_scheduling
+    )
 
 
 def install():

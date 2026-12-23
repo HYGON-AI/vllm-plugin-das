@@ -874,7 +874,14 @@ def test_mixed_source_admission_and_id_reuse(setup):
 
 
 def _admission_scheduler(
-    long_prefix, async_mode, capacity, reserve_full, watermark, *, five_groups=False
+    long_prefix,
+    async_mode,
+    capacity,
+    reserve_full,
+    watermark,
+    *,
+    five_groups=False,
+    background=False,
 ):
     from vllm.config import SchedulerConfig
     from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -981,12 +988,24 @@ def _admission_scheduler(
             step, ModelRunnerOutput(ids, {rid: i for i, rid in enumerate(ids)}, tokens)
         )
 
+    if background:
+        for i in range(25):
+            enqueue(f"bg{i}", [10 + i] * (40000 if i == 0 else 128)).max_tokens = 1024
+        for _ in range(12):
+            complete(scheduler.schedule())
+            if all(r.num_output_tokens for r in scheduler.requests.values()):
+                break
+        assert len(scheduler.running) == 25
     enqueue("A", [1] * 131072)
     for _ in range(20):
         complete(scheduler.schedule())
-    assert (
-        not scheduler.running and cache.block_pool.get_num_free_blocks() == capacity - 1
-    )
+    if background:
+        assert "A" not in scheduler.requests and len(scheduler.running) == 25
+    else:
+        assert (
+            not scheduler.running
+            and cache.block_pool.get_num_free_blocks() == capacity - 1
+        )
     return scheduler, native, enqueue, complete
 
 
@@ -1197,6 +1216,129 @@ def test_cow_admission_remaining_budget(
     assert (first_hit, prefill, step_no) == (hit, 131072 - hit, turn)
 
 
+def _decode_two(scheduler, enqueue, front, length, *, pipeline=True):
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import RequestStatus
+
+    scheduler.vllm_config.speculative_config.max_num_new_slots_for_drafting = 0
+    enqueue("front", [3] * front).max_tokens = 256
+    fork = enqueue("fork", [1] * 124032 + [2] * (length - 124032))
+    fork.max_tokens = 256
+    cache = scheduler.kv_cache_manager
+    pending = None
+    prefill = 0
+    turns = []
+    for turn in range(1, 9):
+        step = scheduler.schedule()
+        ids = list(step.num_scheduled_tokens)
+        assert "front" in ids
+        if turn == 1:
+            assert fork._das_local_hit == 124032 and step.kv_cache_block_copies
+        n = step.num_scheduled_tokens.get("fork", 0)
+        prefill += min(n, max(0, length - fork.num_computed_tokens + n))
+        assert not fork.num_preemptions
+        if n and fork.is_prefill_chunk and n == 2176:
+            for manager in cache.coordinator.single_type_managers[:3]:
+                assert "fork" not in manager._hcu_checkpoint_targets
+                assert not manager._hcu_checkpoint_blocks.get("fork")
+        if not fork.num_output_tokens:
+            assert fork._das_repaired_tail
+        tokens = [[] if scheduler.requests[r].is_prefill_chunk else [9] for r in ids]
+        if pending:
+            scheduler.update_from_output(*pending)
+        pending = (
+            step,
+            ModelRunnerOutput(ids, {r: i for i, r in enumerate(ids)}, tokens),
+        )
+        if not pipeline:
+            scheduler.update_from_output(*pending)
+            pending = None
+        if fork.num_output_tokens > len(turns):
+            turns.append(turn)
+        if len(turns) == 2:
+            break
+    assert not fork._das_repaired_tail and prefill == length - 124032
+    if pending:
+        scheduler.update_from_output(*pending)
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert (
+        cache.block_pool.get_num_free_blocks() == cache.kv_cache_config.num_blocks - 1
+    )
+    return turns
+
+
+@pytest.mark.parametrize("reserve_full", [False, True])
+@pytest.mark.parametrize(
+    "capacity,length,second",
+    [
+        (100, 130556, 3),
+        (100, 130557, 4),
+        (100, 130558, 4),
+        (100, 130559, 4),
+        (100, 130560, 4),
+        (100, 130561, 3),
+        (101, 130560, 3),
+        (540, 130560, 4),
+    ],
+)
+def test_cow_admission_first_decode(
+    long_prefix, reserve_full, capacity, length, second
+):
+    scheduler, _, enqueue, _ = _admission_scheduler(
+        long_prefix,
+        True,
+        capacity,
+        reserve_full,
+        0.0,
+        five_groups=True,
+        background=capacity == 540,
+    )
+    assert _decode_two(scheduler, enqueue, 1408, length) == [2, second]
+
+
+@pytest.mark.parametrize("reserve_full", [False, True])
+@pytest.mark.parametrize("pipeline", [False, True])
+@pytest.mark.parametrize(
+    "threshold,chunks", [(2176, 4), (4096, 3), (4351, 3), (4352, 2)]
+)
+def test_cow_admission_single_page_chunks(
+    long_prefix, reserve_full, pipeline, threshold, chunks
+):
+    scheduler, _, enqueue, _ = _admission_scheduler(
+        long_prefix, True, 106, reserve_full, 0.0, five_groups=True
+    )
+    scheduler.scheduler_config.long_prefill_token_threshold = threshold
+    first = chunks + int(pipeline)
+    assert _decode_two(scheduler, enqueue, 128, 131072, pipeline=pipeline) == [
+        first,
+        first + 1,
+    ]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_cow_admission_keeps_exported_single_page(long_prefix, shared):
+    scheduler, _, enqueue, _ = _admission_scheduler(
+        long_prefix, True, 128, True, 0.0, five_groups=True
+    )
+    cache = scheduler.kv_cache_manager
+    start = 124032
+    end = start + 2176
+    fork = enqueue("fork", [1] * start + [2] * (7040 if shared else 2176))
+    blocks, hit, _ = cache.get_computed_blocks(fork)
+    assert hit == start and fork._das_repaired_tail
+    if shared:
+        fork.shared_prefix_boundary = end - 64
+    assert cache.allocate_slots(fork, 2176, hit, blocks) is not None
+    for manager in cache.coordinator.single_type_managers[:3]:
+        page, *target = manager._hcu_checkpoint_targets["fork"]
+        assert target == [start, end, end - 64]
+        assert page.ref_cnt == 1 and page.block_hash_num_tokens == end - 64
+    _, retained = cache.take_kv_cache_block_copies()
+    cache.block_pool.free_blocks(retained)
+    cache.free(fork)
+    assert cache.block_pool.get_num_free_blocks() == 127
+
+
 def test_cow_admission_running_and_step_reset(long_prefix):
     scheduler, _, enqueue, complete = _admission_scheduler(
         long_prefix, True, 100, True, 0.0, five_groups=True
@@ -1231,7 +1373,7 @@ def test_cow_admission_async_capacity(long_prefix):
         fork.max_tokens = 1024
         forks.append(fork)
     pending = None
-    observed = []
+    single_page_chunks = 0
     for _ in range(45):
         step = scheduler.schedule()
         ids = list(step.num_scheduled_tokens)
@@ -1242,11 +1384,14 @@ def test_cow_admission_async_capacity(long_prefix):
             for rid in ids
         ]
         for rid in ids:
-            if not scheduler.requests[rid].num_output_tokens:
-                for m in managers:
-                    for p in m._hcu_checkpoint_blocks.get(rid, ()):
-                        assert p.ref_cnt >= 1
-                        observed.append((rid, m, p))
+            req = scheduler.requests[rid]
+            if (
+                req.is_prefill_chunk
+                and step.num_scheduled_tokens[rid] == 2176
+                and getattr(req, "_das_repaired_tail", False)
+            ):
+                single_page_chunks += 1
+                assert all(not m._hcu_checkpoint_blocks.get(rid) for m in managers)
         if pending:
             scheduler.update_from_output(*pending)
         pending = (
@@ -1254,11 +1399,11 @@ def test_cow_admission_async_capacity(long_prefix):
             ModelRunnerOutput(ids, {r: i for i, r in enumerate(ids)}, tokens),
         )
     scheduler.update_from_output(*pending)
-    assert observed
+    assert single_page_chunks
     assert all(not r.num_preemptions for r in forks)
     assert len(scheduler.running) >= 24
     assert all(r.num_output_tokens for r in scheduler.running)
-    assert all(rid not in m._hcu_checkpoint_blocks for rid, m, _ in observed)
+    assert all(not m._hcu_checkpoint_blocks for m in managers)
     # Abort after publishing: no second release of the independent slots.
 
     scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
