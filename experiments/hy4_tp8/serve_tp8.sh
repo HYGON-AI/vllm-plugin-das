@@ -4,28 +4,84 @@ set -euo pipefail
 export HCU_ADAPTER_HOST=vllm
 export VLLM_PLUGINS=hcu_adapter
 required_capabilities=hy4-ct-w4a8,hy4-vl,hy4-tp8
-dfly_method_re='"method"[[:space:]]*:[[:space:]]*"dfly"'
-for ((index=1; index <= $#; index++)); do
-  option="${!index}"
-  case "$option" in
-    --speculative-config|-sc|--speculative_config)
-      next=$((index + 1))
-      value="${!next-}"
-      ;;
-    --speculative-config=*) value="${option#*=}" ;;
-    --speculative_config=*) value="${option#*=}" ;;
-    --speculative-config.method|--speculative_config.method)
-      next=$((index + 1))
-      value="${!next-}"
-      ;;
-    --speculative-config.method=*|--speculative_config.method=*) value="${option#*=}" ;;
-    *) continue ;;
-  esac
-  if [[ "$value" =~ $dfly_method_re || "$value" == dfly ]]; then
-    required_capabilities+=,hy4-dfly
-    break
-  fi
-done
+config_python=""
+if command -v python3 >/dev/null 2>&1; then
+  config_python=python3
+elif command -v python >/dev/null 2>&1; then
+  config_python=python
+fi
+if [[ -n "$config_python" ]] && "$config_python" - "$@" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+
+def method_from_value(value):
+    try:
+        value = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        try:
+            import yaml
+            value = yaml.safe_load(value)
+        except (ImportError, OSError, TypeError, ValueError):
+            match = re.search(r'(?m)^[\x20\t]*method[\x20\t]*:[\x20\t]*["\']?([^\s"\']+)', str(value))
+            return match.group(1) if match else None
+    if isinstance(value, dict):
+        if "method" in value:
+            return value["method"]
+        for key in ("speculative-config", "speculative_config"):
+            method = method_from_value(value.get(key))
+            if method is not None:
+                return method
+    return None
+
+
+def config_method(path):
+    try:
+        return method_from_value(Path(path).read_text())
+    except (OSError, UnicodeError):
+        return None
+
+
+config_value = None
+cli_value = None
+cli_seen = False
+args = sys.argv[1:]
+index = 0
+while index < len(args):
+    option = args[index]
+    if option in ("--config",):
+        index += 1
+        if index < len(args):
+            config_value = config_method(args[index])
+    elif option.startswith("--config="):
+        config_value = config_method(option.split("=", 1)[1])
+    elif option in ("--speculative-config", "--speculative_config", "-sc"):
+        cli_seen = True
+        index += 1
+        if index < len(args):
+            cli_value = method_from_value(args[index])
+    elif option.startswith(("--speculative-config=", "--speculative_config=", "-sc=")):
+        cli_seen = True
+        cli_value = method_from_value(option.split("=", 1)[1])
+    elif option in ("--speculative-config.method", "--speculative_config.method", "-sc.method"):
+        cli_seen = True
+        index += 1
+        if index < len(args):
+            cli_value = args[index]
+    elif option.startswith(("--speculative-config.method=", "--speculative_config.method=", "-sc.method=")):
+        cli_seen = True
+        cli_value = option.split("=", 1)[1]
+    index += 1
+
+if (cli_value if cli_seen else config_value) == "dfly":
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+then
+  required_capabilities+=,hy4-dfly
+fi
 export HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES="$required_capabilities"
 export HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS=das_hcu_hy4_tp8
 export VLLM_USE_V2_MODEL_RUNNER=1
