@@ -110,6 +110,9 @@ def _guard_empty_reload(layer):
     info.reset = checked_reset
 
 
+_NO_LOADER = object()
+
+
 class _DenseTransfer:
     """Validate MiniMax checkpoint parameters before Core accepts a short layer."""
 
@@ -122,6 +125,25 @@ class _DenseTransfer:
         }
         self.received = {}
         self.short = False
+        self.duplicate = None
+
+    def seal(self, info, sealed):
+        # Core has already restored live parameters. A later load_weights
+        # call resolves those owners again and bypasses the online loader.
+        if info.kernel_tensors is None:
+            return
+        owners, _ = info.kernel_tensors
+        for name in self.required:
+            param = owners.get(name)
+            if param is None or param in sealed:
+                continue
+            sealed[param] = getattr(param, "weight_loader", _NO_LOADER)
+
+            def reject(*args, _name=name, **kwargs):
+                self.duplicate = _name
+                raise RuntimeError(f"MiniMax duplicate completed parameter: {_name}")
+
+            param.weight_loader = reject
 
     def record(self, info):
         if not info.loaded_weights:
@@ -134,6 +156,8 @@ class _DenseTransfer:
                 self.received.setdefault(name, []).append(shard)
 
     def validate(self, layer):
+        if self.duplicate is not None:
+            raise RuntimeError(f"MiniMax duplicate completed parameter: {self.duplicate}")
         for name in sorted(self.required):
             shards = self.received.get(name, [])
             # A single fused tensor is valid, including a padded vocabulary.
@@ -162,6 +186,7 @@ class _CheckpointTransfer:
         self.active = {}
         self.require_resend = {}
         self.dense = {}
+        self.sealed = {}
         self.ready = True
         self.pending_dispatch = False
         self.bias_loaders = {}
@@ -205,12 +230,13 @@ class _CheckpointTransfer:
             coverage[key] = max(coverage.get(key, 0), size)
 
     @staticmethod
-    def _track_reset(info, reset, coverage, dense):
+    def _track_reset(info, reset, coverage, dense, sealed):
         # Completed layers reset during receive, before validate. Capture only
-        # scalar metadata, never a layer or checkpoint tensor in Core's record.
+        # coverage and protect restored owners until the transaction ends.
         def tracked_reset():
             if dense is not None:
                 dense.record(info)
+                dense.seal(info, sealed)
             _CheckpointTransfer._record(info, coverage)
             reset()
 
@@ -237,7 +263,7 @@ class _CheckpointTransfer:
                     dense = None
                     if layer._parameters.get("weight") is not None:
                         dense = self.dense[layer] = _DenseTransfer(layer)
-                    self._track_reset(info, reset, coverage, dense)
+                    self._track_reset(info, reset, coverage, dense, self.sealed)
         elif action == "validate":
             if self.pending_bias:
                 raise RuntimeError("MiniMax missing routing bias e_score_correction_bias")
@@ -264,6 +290,13 @@ class _CheckpointTransfer:
         elif action in ("abort", "end"):
             self.ready = False
             self.pending_dispatch = True
+            # Shared parameters must be restored exactly once.
+            for param, loader in self.sealed.items():
+                if loader is _NO_LOADER:
+                    del param.weight_loader
+                else:
+                    param.weight_loader = loader
+            self.sealed.clear()
             for param, loader in self.bias_loaders.items():
                 param.weight_loader = loader
             self.bias_loaders.clear()

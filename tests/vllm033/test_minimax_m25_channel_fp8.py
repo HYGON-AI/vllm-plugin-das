@@ -790,6 +790,100 @@ def test_routing_bias_required_once_per_transfer(fault):
     assert (logits.sigmoid() + bias).topk(8).indices.tolist() == list(range(7, -1, -1))
 
 
+@pytest.mark.parametrize("property_loader", [False, True])
+@torch.no_grad()
+def test_completed_gate_rejects_second_chunk_and_restores_loader(property_loader):
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    def copy(param, loaded_weight):
+        param.copy_(loaded_weight)
+
+    model = torch.nn.Module()
+    class GateParameter(torch.nn.Parameter):
+        @property
+        def weight_loader(self):
+            return self._weight_loader
+
+        @weight_loader.setter
+        def weight_loader(self, loader):
+            self._weight_loader = loader
+
+    model.gate = torch.nn.Linear(1, 256, bias=False)
+    if property_loader:
+        model.gate.weight = GateParameter(model.gate.weight.detach())
+    owner = model.gate.weight
+    owner.weight_loader = copy
+    layerwise.record_metadata_for_reloading(model)
+    candidate.install_transfer_guard(model)
+    hook = model._hcu_ple_weight_update
+    weight = torch.arange(256, dtype=torch.float32).reshape(-1, 1) * 0.01
+
+    def send(value):
+        param = model.gate.weight
+        param.weight_loader(param, value)
+
+    for duplicate in (True, False):
+        layerwise.initialize_layerwise_reload(model)
+        hook("start")
+        send(weight)
+        assert model.gate.weight is owner
+        if duplicate:
+            with pytest.raises(RuntimeError, match="duplicate completed"):
+                send(-weight)
+            with pytest.raises(RuntimeError, match="duplicate completed"):
+                hook("validate")
+            hook("abort")
+            assert not hook.ready
+        else:
+            hook("validate")
+            layerwise.finalize_layerwise_reload(model, SimpleNamespace())
+            hook("end")
+            assert hook.ready
+        assert owner.weight_loader is copy
+        assert owner[:, 0].sigmoid().topk(8).indices.tolist() == list(range(255, 247, -1))
+
+
+@pytest.mark.parametrize("failed_rank", [0, 3])
+def test_pp_dispatch_propagates_stage_failure_before_serving(monkeypatch, failed_rank):
+    import vllm.distributed as dist
+    from hcu_vllm_das.quantization import minimax_m2_activation as activation
+
+    tp, pp = object(), object()
+    monkeypatch.setattr(dist, "get_tp_group", lambda: SimpleNamespace(
+        world_size=2, cpu_group=tp), raising=False)
+    monkeypatch.setattr(dist, "get_pp_group", lambda: SimpleNamespace(
+        world_size=2, cpu_group=pp), raising=False)
+    config = SimpleNamespace(tensor_parallel_size=2, pipeline_parallel_size=2)
+    for rank in range(4):
+        calls = []
+        guard = SimpleNamespace(ready=rank != failed_rank, pending_dispatch=True)
+        check = Mock()
+        worker = SimpleNamespace(_check_graph_dispatch=check, _start_weight_update=Mock())
+        activation._guard_dispatch(worker, {"target": guard}, config)
+
+        def gather(outputs, state, *, group):
+            calls.append(group)
+            if group is tp:
+                peer_ready = recovering or (rank ^ 1) != failed_rank
+            else:
+                assert group is pp
+                assert state["target"] == (recovering or rank // 2 != failed_rank // 2)
+                peer_ready = recovering or rank // 2 == failed_rank // 2
+            outputs[:] = [state, {"target": peer_ready}]
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+        recovering = False
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="before serving"):
+                worker._check_graph_dispatch()
+        assert calls == [tp, pp] and not guard.ready
+        check.assert_not_called()
+        recovering = guard.ready = guard.pending_dispatch = True
+        worker._check_graph_dispatch()
+        worker._check_graph_dispatch()
+        assert calls == [tp, pp, tp, pp] and check.call_count == 2
+
+
 def test_worker_dispatch_requires_all_ranks_to_recover(monkeypatch):
     import vllm.distributed as dist
     from hcu_vllm_das.quantization import minimax_m2_activation as activation

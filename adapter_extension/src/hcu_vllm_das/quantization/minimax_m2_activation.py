@@ -41,12 +41,21 @@ def _guard_dispatch(worker, guards, parallel):
         if pending:
             # Vote once before the first inference after a transfer, never
             # inside abort: other ranks can still be receiving weights there.
-            states = {role: guard.ready for role, guard in guards.items()}
+            groups = []
             if getattr(parallel, "tensor_parallel_size", 1) > 1:
-                import torch
                 from vllm.distributed import get_tp_group
 
-                group = get_tp_group()
+                groups.append(get_tp_group())
+            if getattr(parallel, "pipeline_parallel_size", 1) > 1:
+                from vllm.distributed import get_pp_group
+
+                groups.append(get_pp_group())
+            # Every TP peer must propagate the stage verdict along its PP
+            # lane. Never return early on failure before the second vote.
+            for group in groups:
+                import torch
+
+                states = {role: guard.ready for role, guard in guards.items()}
                 votes = [None] * group.world_size
                 with torch.inference_mode(False):
                     torch.distributed.all_gather_object(votes, states, group=group.cpu_group)
