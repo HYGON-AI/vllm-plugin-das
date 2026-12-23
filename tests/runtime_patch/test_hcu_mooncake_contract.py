@@ -113,6 +113,14 @@ def test_target_metadata_schema_and_round_trip(mooncake):
         "registered_layer_indices",
         "registered_group_indices",
         "num_blocks_per_layer",
+        "glm53_kda_tp2_to_tp1",
+        "glm53_kda_layouts",
+        "glm53_physical_blocks_per_logical",
+        "glm53_kernel_block_size",
+        "glm53_prefill_tokens",
+        "glm53_kda_tp4_to_tp1",
+        "glm53_indexer_producer_tp",
+        "glm53_indexer_kcache_layout",
     )
     metadata = _metadata(
         mooncake,
@@ -1342,7 +1350,8 @@ def _mamba_spec(mooncake, *, padded=False):
 
 
 def _mamba_worker(
-    mooncake, name, spec, *, tp_size=1, num_blocks=4, wrapped=False, kernel_ratio=1
+    mooncake, name, spec, *, tp_size=1, num_blocks=4, wrapped=False, kernel_ratio=1,
+    tp_rank=0,
 ):
     from vllm.v1.kv_cache_interface import (
         KVCacheTensor,
@@ -1351,7 +1360,7 @@ def _mamba_worker(
     )
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    worker = _worker(mooncake, blocks_first=False, tp_size=tp_size, tp_rank=0)
+    worker = _worker(mooncake, blocks_first=False, tp_size=tp_size, tp_rank=tp_rank)
     worker._has_mamba = True
     raw = torch.zeros(num_blocks * spec.page_size_bytes, dtype=torch.int8)
     placement = KVCacheTensor(
@@ -1370,6 +1379,7 @@ def _mamba_worker(
     worker._layer_specs[name] = spec
     worker._layer_group_indices[name] = 0
     worker._physical_blocks_per_logical_kv_block = kernel_ratio
+    worker.block_size = worker.transfer_topo.block_size
     worker.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[SimpleNamespace(kv_cache_spec=group_spec)]
     )

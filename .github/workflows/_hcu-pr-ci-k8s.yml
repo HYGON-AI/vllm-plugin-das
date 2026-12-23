@@ -117,6 +117,7 @@ jobs:
             python3 "$RUNNER_TEMP/hcu-ci-arc-bootstrap/prepare_hcu_k8s.py" matrix --github-output "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: hcu-arc-selection-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/hcu-selection.json
@@ -220,6 +221,7 @@ jobs:
       - name: Upload HCU logs and reports
         if: always()
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: hcu-${{ matrix.id }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/hcu-ci-${{ matrix.id }}

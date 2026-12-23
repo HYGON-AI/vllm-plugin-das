@@ -343,15 +343,6 @@ register_hcu_ci(
 )
 register_hcu_ci(
     job="integration-smoke-gfx938",
-    target="tests/integration/lora/test_qwen3_4b_lora_switching.py",
-    est_time=1200,
-    disabled=(
-        "the Qwen3-4B base checkpoint is unavailable in the configured CI "
-        "model roots, so the dependent LoRA smoke is not runnable"
-    ),
-)
-register_hcu_ci(
-    job="integration-smoke-gfx938",
     target="tests/integration/models/test_qwen35_9b_smoke.py",
     est_time=900,
 )
@@ -537,7 +528,7 @@ register_hcu_ci(
     est_time=5400,
     disabled=(
         "Runs in validate-docker-image.yml against the installed gfx936 "
-        "release image. The source qwen3-protocol job uses gfx938 and Qwen3-4B."
+        "release image. The source qwen3-protocol job uses gfx938 and Qwen3-8B."
     ),
 )
 register_hcu_ci(

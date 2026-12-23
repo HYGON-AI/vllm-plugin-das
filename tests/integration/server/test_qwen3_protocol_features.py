@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""OpenAI and Anthropic protocol feature coverage on one Qwen3 server."""
+"""OpenAI and Anthropic protocol feature coverage on Qwen3."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ pytestmark = [
 
 @pytest.fixture(scope="module")
 def qwen3_protocol_server(
+    request: pytest.FixtureRequest,
     hcu_test_resources: HcuTestResources,
 ) -> Iterator[OpenAIServer]:
     model_path = require_model_runtime(
@@ -39,7 +40,7 @@ def qwen3_protocol_server(
     )
     with serve_openai_protocol_model(
         model_path,
-        enable_qwen3_parsers=True,
+        enable_qwen3_parsers=getattr(request, "param", True),
     ) as server:
         yield server
 
@@ -246,26 +247,6 @@ def test_openai_json_mode_and_json_schema(
     assert parsed_schema == {"answer": 4}
 
 
-def test_openai_ebnf_structured_output(
-    qwen3_protocol_server: OpenAIServer,
-) -> None:
-    server = qwen3_protocol_server
-    body = _assert_success(
-        server.post(
-            "/v1/completions",
-            {
-                "model": server.model_name,
-                "prompt": "Output exactly the three letters HCU:",
-                "temperature": 0,
-                "max_tokens": 3,
-                "structured_outputs": {"grammar": 'root ::= "HCU"'},
-            },
-        ),
-        server,
-    )
-    assert body["choices"][0]["text"].strip() == "HCU"
-
-
 def test_openai_named_tool_choice(
     qwen3_protocol_server: OpenAIServer,
 ) -> None:
@@ -399,3 +380,36 @@ def test_openai_request_length_rejection_and_truncation(
         server,
     )
     assert truncated["usage"]["prompt_tokens"] <= 128
+
+
+# Raw completions have no Qwen3 reasoning-end marker. Run grammar checks
+# without the reasoning parser so the constraint applies from token one.
+# Reuse the same module fixture key to stop the first server before starting
+# the second on the single CI device.
+@pytest.mark.parametrize(
+    "qwen3_protocol_server", [False], indirect=True, scope="module", ids=["no-parser"]
+)
+@pytest.mark.parametrize(
+    "prompt",
+    ["Output exactly the three letters HCU:", "Output only the three letters XYZ:"],
+    ids=["matching", "conflicting"],
+)
+def test_openai_ebnf_structured_output(
+    qwen3_protocol_server: OpenAIServer,
+    prompt: str,
+) -> None:
+    server = qwen3_protocol_server
+    body = _assert_success(
+        server.post(
+            "/v1/completions",
+            {
+                "model": server.model_name,
+                "prompt": prompt,
+                "temperature": 0,
+                "max_tokens": 3,
+                "structured_outputs": {"grammar": 'root ::= "HCU"'},
+            },
+        ),
+        server,
+    )
+    assert body["choices"][0]["text"].strip() == "HCU"

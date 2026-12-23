@@ -4,7 +4,7 @@ This layer contains real OpenAI-compatible server tests.
 
 Current coverage:
 
-- `test_qwen3_protocol_features.py` starts one `Qwen3-8B` server and verifies
+- `test_qwen3_protocol_features.py` uses `Qwen3-8B` to verify
   completions, chat/Jinja rendering, reasoning and logprobs, JSON mode,
   JSON Schema, EBNF grammar, named function calls, Anthropic Messages,
   streaming, seeded top-k/top-p sampling, Prometheus metrics, request-length
@@ -50,6 +50,11 @@ The Qwen3-8B accuracy test needs one local HCU device, the checkpoint at
 The Qwen3.5-9B and Qwen3-VL-8B accuracy tests are selected with
 `-k qwen35_9b_gsm8k_evalscope_server` and
 `-k qwen3_vl_8b_mmmu_evalscope_server`.
+
+The protocol suite runs two server configurations sequentially on one device.
+The tool and reasoning tests use the Qwen3 parsers. The raw EBNF completions
+run without those parsers and must return `HCU` even when the prompt asks
+for `XYZ`.
 
 Run the protocol coverage with:
 
