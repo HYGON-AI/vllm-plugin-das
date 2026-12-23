@@ -373,3 +373,39 @@ def test_worker_install_is_retryable_after_late_failure(monkeypatch, stage):
     assert pc.enable_dbo and pc._hcu_step5_dbo
     assert all(getattr(obj, name) is not old for (obj, name), old in zip(targets, native))
     assert runtime.enable(config) is False
+
+
+@pytest.mark.parametrize("allow_marker", [False, True])
+def test_slotted_config_does_not_interrupt_hook_rollback(monkeypatch, allow_marker):
+    class Config:
+        __slots__ = ("data_parallel_size", "enable_dbo")
+
+    class WithMarker(Config):
+        __slots__ = ("_hcu_step5_dbo",)
+
+    runtime = _runtime(monkeypatch)
+    config = _config(enabled=False)
+    pc = WithMarker() if allow_marker else Config()
+    pc.enable_dbo = False
+    pc.data_parallel_size = 4
+    config.parallel_config = pc
+    sm = runtime.uu.create_sm_control_context
+    workspace = runtime.ws.dbo_current_ubatch_id
+    native_slice = runtime.uu._slice_input_batch
+    _load_functions("vllm_hcu/v1/hcu_dbo.py", {"_patch_slicing"}, runtime.enable.__globals__)
+    if allow_marker:
+        def reject(self, name, value):
+            if name == "enable_dbo" and value:
+                raise RuntimeError("enable rejected")
+            object.__setattr__(self, name, value)
+
+        monkeypatch.setattr(WithMarker, "__setattr__", reject)
+        with pytest.raises(RuntimeError, match="enable rejected"):
+            runtime.enable(config)
+    else:
+        with pytest.raises(AttributeError, match="_hcu_step5_dbo"):
+            runtime.enable(config)
+    assert not pc.enable_dbo and not hasattr(pc, "_hcu_step5_dbo")
+    assert runtime.uu.create_sm_control_context is sm
+    assert runtime.ws.dbo_current_ubatch_id is workspace
+    assert runtime.uu._slice_input_batch is native_slice

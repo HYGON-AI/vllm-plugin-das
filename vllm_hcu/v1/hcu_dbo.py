@@ -116,7 +116,10 @@ def enable_in_worker(vllm_config) -> bool:
     except BaseException:
         for owner, name, original in reversed(previous):
             if original is missing:
-                if name in vars(owner):
+                # Only class/module hooks need the inherited-attribute
+                # check. The config may use slots without an instance dict.
+                installed = hasattr(pc, name) if owner is pc else name in vars(owner)
+                if installed:
                     delattr(owner, name)
             elif getattr(owner, name, missing) is not original:
                 setattr(owner, name, original)
