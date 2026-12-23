@@ -37,6 +37,17 @@ from .compat033_weights import install as install_expert_metadata
 install_expert_metadata()
 
 
+def _configure_target(model, config):
+    from ..environment import ple_prefetch_enabled
+    from .w4a8_head import configure_head
+
+    configure_head(model, config)
+    if current_platform.is_rocm() and ple_prefetch_enabled():
+        from .ple_prefetch import configure
+
+        configure(model.model, config)
+
+
 class _PLECheckpointLoader:
     def __init__(self, *args, **kwargs):
         from .fp8_ple import reset_checkpoint_metadata
@@ -60,11 +71,9 @@ class Qwen4ExpForCausalLM(_PLECheckpointLoader, CoreQwen4ExpForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         from .fp8_moe import local_config
 
-        from .w4a8_head import configure_head
-
         config = local_config(vllm_config)
         super().__init__(vllm_config=config, prefix=prefix)
-        configure_head(self, config)
+        _configure_target(self, config)
 
 
 class Qwen4ExpForConditionalGeneration(
@@ -73,11 +82,9 @@ class Qwen4ExpForConditionalGeneration(
     def __init__(self, *, vllm_config, prefix=""):
         from .fp8_moe import local_config
 
-        from .w4a8_head import configure_head
-
         config = local_config(vllm_config)
         super().__init__(vllm_config=config, prefix=prefix)
-        configure_head(self.language_model, config)
+        _configure_target(self.language_model, config)
 
 
 def _project_hc_rows(project, hidden_states):

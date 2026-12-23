@@ -9,6 +9,7 @@ from functools import partial
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _MASTER_SWITCH = "VLLM_HCU_USE_CUSTOM_OPS"
+_PLE_PREFETCH_SWITCH = "VLLM_HCU_PLE_PREFETCH_STREAM"
 _MHC_TILELANG_SWITCH = "VLLM_HCU_USE_AITER_TILELANG_MHC"
 WO_A_TOKEN_MAJOR_SWITCH = "HCU_VLLM_WO_A_TOKEN_MAJOR"
 _RMS_NORM_SWITCH = "VLLM_HCU_USE_CUSTOM_RMS_NORM"
@@ -64,6 +65,11 @@ def _flag(name: str, *, default: bool) -> bool:
 def optional_custom_ops_allowed() -> bool:
     """Allow existing defaults unless the process explicitly requests rollback."""
     return _flag(_MASTER_SWITCH, default=True)
+
+
+def ple_prefetch_enabled() -> bool:
+    """Opt in to Qwen4Exp pinned-host lookahead, subject to master rollback."""
+    return optional_custom_ops_allowed() and _flag(_PLE_PREFETCH_SWITCH, default=False)
 
 
 def custom_ops_enabled() -> bool:
@@ -364,6 +370,7 @@ def register_compile_factors(vllm_envs: object) -> None:
         # Use the same effective getters as the compile factors so a disabled
         # master masks child settings in the cache key as well as dispatch.
         _MASTER_SWITCH: optional_custom_ops_allowed,
+        _PLE_PREFETCH_SWITCH: ple_prefetch_enabled,
         _MHC_TILELANG_SWITCH: _mhc_tilelang_enabled,
         _RMS_NORM_SWITCH: rms_norm_enabled,
         _GEMMA_RMS_NORM_SWITCH: gemma_rms_norm_enabled,
