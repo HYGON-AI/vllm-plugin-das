@@ -9,6 +9,7 @@ from types import MethodType
 import torch
 from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
@@ -18,6 +19,23 @@ from ..quantization.ct_w4a8_schema import schema_matches
 from ..slimquant_packed_aiter import SlimQuantPackedAiterExperts
 
 NAME = "hcu_qwen4_ct_w4a8"
+
+
+def _wrap_mtp_fc_hidden(method):
+    """Let the W8A8 MTP fc_hidden accept the multi-stream [T, hc, H] input."""
+    original = method.apply
+
+    def apply(layer, x, bias=None):
+        if x.ndim <= 2:
+            return original(layer, x, bias)
+        leading = x.shape[:-1]
+        out = original(layer, x.reshape(-1, x.shape[-1]), bias)
+        if isinstance(out, tuple):
+            return (out[0].reshape(*leading, out[0].shape[-1]), *out[1:])
+        return out.reshape(*leading, out.shape[-1])
+
+    method.apply = apply
+    return method
 
 
 def ct_to_signed_bytes(packed):
@@ -77,7 +95,22 @@ class Qwen4CTW4A8Config(CompressedTensorsConfig):
 
     def get_quant_method(self, layer, prefix):
         if not isinstance(layer, RoutedExperts):
-            return super().get_quant_method(layer, prefix)
+            method = super().get_quant_method(layer, prefix)
+            if (
+                isinstance(layer, LinearBase)
+                and (prefix == "fc_hidden" or prefix.endswith(".fc_hidden"))
+                and method is not None
+                and hasattr(method, "apply")
+            ):
+                # PLE-mtp no longer ignores mtp.fc_hidden: it is W8A8 INT8 and
+                # Qwen4ExpMTP calls it on [T, hc_count, H]. Only this linear is
+                # flattened and restored here; BF16 runs still pass through.
+                method = _wrap_mtp_fc_hidden(method)
+            return method
+        # RoutedExperts also covers MTP experts. Resolve schemes targeted at
+        # ``Linear`` through the native CT fused-module mapping; this is a
+        # no-op for the explicit group_int4 regex used by the main experts.
+        self._add_fused_moe_to_target_scheme_map()
         schemes = [self.get_scheme_dict(layer, f"{prefix}.0.{name}") for name in (
             layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name,
         )]
@@ -85,6 +118,18 @@ class Qwen4CTW4A8Config(CompressedTensorsConfig):
             s is not None and schema_matches(s.get("weights"), s.get("input_activations"))
             and s.get("format") == "pack-quantized" for s in schemes
         ) or not all(s == schemes[0] for s in schemes):
+            s = schemes[0]
+            if (
+                s is not None
+                and all(s == other for other in schemes)
+                and self._is_dynamic_token_w8a8(
+                    s.get("weights"), s.get("input_activations")
+                )
+            ):
+                # PLE-mtp checkpoints quantize the MTP experts to W8A8 INT8
+                # instead of W4A8. Keep the native CT INT8 MoE loader/runner
+                # for those layers (DMTp) while main experts stay on W4A8.
+                return super().get_quant_method(layer, prefix)
             raise ValueError(f"Qwen4 CT experts require uniform channel INT4/token INT8: {prefix}: {schemes}")
         if os.environ.get("HCU_QWEN4_CT_DEEPEP_LL") == "1":
             from ..quantization.ct_w4a8 import validate_topology
