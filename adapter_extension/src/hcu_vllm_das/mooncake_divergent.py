@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Request-scoped hybrid hits for Qwen4 DMTP Mooncake consumers on vLLM 0.33."""
+"""Request-scoped hybrid hits for Qwen4 Mooncake consumers on vLLM 0.33."""
 
 from functools import wraps
 import logging
@@ -10,9 +10,10 @@ from .first_token import handoff_params
 logger = logging.getLogger(f"vllm.{__name__}")
 
 
-def _supported_layout(coord):
+def _supported_layout(coord, *, dspine2=False):
     from vllm.v1.kv_cache_interface import (
         CircularBufferSpec,
+        FullAttentionSpec,
         MambaSpec,
         MLAAttentionSpec,
         SlidingWindowSpec,
@@ -23,8 +24,8 @@ def _supported_layout(coord):
     dense = getattr(coord, "full_attention_group_id", None)
     if (
         dense is None
-        or dense not in coord.drop_eagle_group_ids
-        or coord.enable_partial_hash_hits
+        or (not dspine2 and dense not in coord.drop_eagle_group_ids)
+        or (coord.enable_partial_hash_hits and not dspine2)
         or coord.num_reprefillable_tokens
         or len(cfg.transfer_group_ids) != len(cfg.kv_cache_groups)
     ):
@@ -39,7 +40,7 @@ def _supported_layout(coord):
         if spec.block_size != page:
             return False
         if i == dense:
-            if not isinstance(spec, MLAAttentionSpec):
+            if not isinstance(spec, FullAttentionSpec if dspine2 else MLAAttentionSpec):
                 return False
         elif isinstance(spec, MambaSpec):
             if spec.mamba_cache_mode != "align":
@@ -77,20 +78,29 @@ def _eligible(request):
 
 
 def _configure(scheduler):
+    from .dspine2 import is_dspine2
     from .qwen4_dmtp import _has_native_mtp_prefix
 
     config = scheduler.vllm_config
     kv = config.kv_transfer_config
     pc = config.parallel_config
     sp = config.speculative_config
+    dspine2 = (
+        getattr(sp, "method", None) == "dflash"
+        and is_dspine2(sp)
+        and sp.num_speculative_tokens == 7
+    )
     if (
         kv is None
         or kv.kv_role != "kv_consumer"
         or kv.kv_connector != "MooncakeConnector"
         or sp is None
-        or not _has_native_mtp_prefix(sp)
+        or not (dspine2 or _has_native_mtp_prefix(sp))
         or not config.cache_config.enable_prefix_caching
-        or getattr(config.model_config.hf_text_config, "mtp_num_hidden_layers", 0) != 1
+        or (
+            not dspine2
+            and getattr(config.model_config.hf_text_config, "mtp_num_hidden_layers", 0) != 1
+        )
         or pc.tensor_parallel_size != 1
         or pc.pipeline_parallel_size != 1
         or pc.prefill_context_parallel_size != 1
@@ -101,9 +111,9 @@ def _configure(scheduler):
 
     cache = scheduler.kv_cache_manager
     coord = cache.coordinator
-    if not _supported_layout(coord):
+    if not _supported_layout(coord, dspine2=dspine2):
         logger.warning(
-            "Mooncake DMTP independent hits disabled for layout %s",
+            "Mooncake Qwen4 independent hits disabled for layout %s",
             [type(g.kv_cache_spec).__name__ for g in coord.kv_cache_config.kv_cache_groups],
         )
         return
@@ -118,16 +128,24 @@ def _configure(scheduler):
         # With the proof page reserved, a prompt shorter than two pages
         # cannot reuse even one complete page. Keep short traffic untouched.
         if request.num_prompt_tokens >= 2 * page and _eligible(request):
-            result = cache.get_computed_blocks_for_connector(
-                request, max_cache_hit_length
-            )
+            limit = max_cache_hit_length
+            if dspine2:
+                # No native draft KV and no Eagle proof-page drop. Keep a
+                # full remote suffix for the sliding window and recurrent state.
+                cap = request.num_prompt_tokens - page
+                limit = cap if limit is None else min(limit, cap)
+                limit = limit // page * page
+            result = cache.get_computed_blocks_for_connector(request, limit)
             hit = result[1]
             if hit % page == 0 and request.num_prompt_tokens - hit >= page:
                 return result
         return original(request, max_cache_hit_length)
 
     scheduler._get_local_prefix_cache_hit = lookup
-    logger.info("Mooncake DMTP independent hits active on consumer, page=%d", page)
+    logger.info(
+        "Mooncake %s independent hits active on consumer, page=%d",
+        "DSpine2" if dspine2 else "DMTP", page,
+    )
 
 
 def install():
