@@ -371,7 +371,8 @@ def test_patch_failure_keeps_visible_loader_details(mode):
         assert "hipMemCreate" not in output
     else:
         assert isinstance(cause, OSError) and cause.errno == 2
-        assert cause.__cause__ is None and cause.__traceback__ is None
+        assert cause.__cause__ is None
+        assert traceback.extract_tb(cause.__traceback__)[-1].name == "apply"
         assert "undefined symbol: hipMemCreate" in output
 
 
@@ -694,3 +695,66 @@ def test_attribute_error_keeps_safe_call_sites():
         ("apply_model", apply_model.__code__.co_firstlineno + 1),
         ("read_config", read_config.__code__.co_firstlineno + 1),
     ]
+
+
+@pytest.mark.parametrize("kind", [UnicodeDecodeError, UnicodeEncodeError, UnicodeTranslateError])
+def test_codec_payload_and_span_survive_hidden_frame(kind):
+    label = TARGET_MODULE.split(".")[-2]
+    text = label + "-中"
+    data = label.encode() + b"-\xff" if kind is UnicodeDecodeError else text
+    start = len(data) - 1
+
+    def apply():
+        if kind is UnicodeDecodeError:
+            data.decode("utf-8")
+        elif kind is UnicodeEncodeError:
+            data.encode("ascii")
+        else:
+            raise UnicodeTranslateError(data, start, start + 1, f"invalid {label} input")
+
+    apply.__code__ = apply.__code__.replace(co_filename=f"/models/{label}/loader.py")
+    with pytest.raises(kind) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply, registry=PatchRegistry())
+    exc = caught.value
+    assert type(exc) is kind
+    assert (exc.object, exc.start, exc.end) == (data, start, start + 1)
+    assert exc.object[exc.start:exc.end] == (b"\xff" if kind is UnicodeDecodeError else "中")
+    if kind is UnicodeTranslateError:
+        assert exc.reason == "invalid <backend> input"
+    else:
+        assert exc.encoding == ("utf-8" if kind is UnicodeDecodeError else "ascii")
+    output = "".join(traceback.format_exception(exc))
+    assert display_path(output) == output
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_nested_error_retains_safe_frames_only(explicit):
+    def read_config():
+        return SimpleNamespace().embedding_dim
+
+    def loader():
+        return read_config()
+
+    loader.__code__ = loader.__code__.replace(co_filename=f"/models/{TARGET_MODULE}/loader.py")
+
+    def apply_model():
+        try:
+            loader()
+        except AttributeError as exc:
+            if explicit:
+                raise RuntimeError("failed to load config") from exc
+            raise RuntimeError("failed to load config")
+
+    with pytest.raises(RuntimeError, match="failed to load config") as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, apply_model, registry=PatchRegistry())
+    error = caught.value
+    assert traceback.extract_tb(error.__traceback__)[-1].name == "apply_model"
+    cause = error.__cause__
+    assert isinstance(cause, AttributeError) and cause.obj is None
+    frames = traceback.extract_tb(cause.__traceback__)
+    assert [(f.name, f.lineno) for f in frames] == [
+        ("apply_model", apply_model.__code__.co_firstlineno + 2),
+        ("read_config", read_config.__code__.co_firstlineno + 1),
+    ]
+    output = "".join(traceback.format_exception(error))
+    assert display_path(output) == output and "Did you mean" not in output
