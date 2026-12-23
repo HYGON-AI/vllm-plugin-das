@@ -149,7 +149,7 @@ def _component(dtype_name, tokens, small):
             r"(?:(?<![\w+.-])([a-z0-9_][\w+.-]*\.so(?:\.[0-9]+)*)"
             r"|(?:undefined symbol|symbol not found)\s*:\s*['\"\x60]?([a-z_$][\w$@.]*)"
             r"|\bversion\s+['\"\x60]([\w.-]+)"
-            r"|(?<![\w/.-])([a-z][a-z0-9_]*_[0-9]+(?:\.[0-9]+)*))"
+            r"|\bversion\s+([a-z][a-z0-9_]*_[0-9]+(?:\.[0-9]+)*))"
             r"(?=$|[\s,;:'\")\x60])",
             str(exc),
             flags=re.IGNORECASE | re.ASCII,
