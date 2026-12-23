@@ -10,7 +10,9 @@ from itertools import islice
 from types import ModuleType, TracebackType
 
 _BACKEND = re.compile(
-    r"(?<![a-z0-9])(?:lib)?amd(?:hip64|smi|gpu)?(?![a-z0-9])", re.IGNORECASE
+    # Keep device indices and exception suffixes when masking a leading backend label.
+    r"(?<![a-z0-9])(?:lib)?(?:a[_.-]?m[_.-]?d(?:hip64|smi|gpu)?|d[_.-]?c[_.-]?u)",
+    re.IGNORECASE,
 )
 
 
@@ -133,7 +135,7 @@ def _unsafe_frame(tb: TracebackType) -> bool:
             start = position[0] or start
             end = position[1] or start
     return bool(start) and any(
-        _BACKEND.search(linecache.getline(code.co_filename, number))
+        _BACKEND.search(linecache.getline(code.co_filename, number, tb.tb_frame.f_globals))
         for number in range(start, (end or start) + 1)
     )
 
