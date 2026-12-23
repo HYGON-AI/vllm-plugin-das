@@ -189,10 +189,12 @@ def test_checkpoint_propose(device):
         _checkpoint_propose(torch.device(device))
 
 
-def _checkpoint_propose(device):
-    """Real BF16 weights and target vocabulary, synthetic mixed verification batch."""
+def _load_checkpoint_speculator(
+    device, layers, capacity, *, target_eager=False, draft_eager=False
+):
     from hcu_vllm_das.dspine2.speculator import DSpine2Speculator
     from safetensors import safe_open
+    from vllm.config.compilation import CUDAGraphMode
 
     root = Path(os.environ["DSPINE2_TEST_TARGET"])
     draft = Path(os.environ["DSPINE2_TEST_DRAFT"])
@@ -204,6 +206,40 @@ def _checkpoint_propose(device):
         with safe_open(root / index[key], framework="pt") as f:
             return f.get_tensor(key).to(device)
 
+    taps = []
+    target = NS(
+        model=NS(
+            layers=layers,
+            embed_tokens=NS(weight=weight("model.language_model.embed_tokens.weight")),
+        ),
+        lm_head=NS(weight=weight("lm_head.weight")),
+        set_aux_hidden_state_layers=taps.extend,
+    )
+    obj = object.__new__(DSpine2Speculator)
+    obj.max_num_reqs = capacity
+    obj.device = device
+    obj.draft_tokens = torch.zeros(capacity, 7, dtype=torch.long, device=device)
+    obj.draft_model_config = NS(
+        model=str(draft),
+        hf_config=NS(**json.loads((draft / "config.json").read_text())),
+    )
+
+    obj.speculative_config = NS(
+        draft_model_config=obj.draft_model_config, enforce_eager=draft_eager
+    )
+    obj.vllm_config = NS(
+        cache_config=NS(enable_prefix_caching=False),
+        model_config=NS(enforce_eager=target_eager),
+        compilation_config=NS(cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE),
+        speculative_config=obj.speculative_config,
+    )
+    obj.model = obj.load_draft_model(target, set())
+    assert tuple(taps) == TAPS + GDN_LAYERS
+    return obj
+
+
+def _checkpoint_propose(device):
+    """Real BF16 weights and target vocabulary, synthetic mixed verification batch."""
     torch.manual_seed(123)
 
     def rand(*shape):
@@ -225,36 +261,7 @@ def _checkpoint_propose(device):
             spec_state_indices_tensor=torch.arange(1, 9)[None],
             non_spec_state_indices_tensor=torch.tensor([9]),
         )
-    taps = []
-    target = NS(
-        model=NS(
-            layers=layers,
-            embed_tokens=NS(weight=weight("model.language_model.embed_tokens.weight")),
-        ),
-        lm_head=NS(weight=weight("lm_head.weight")),
-        set_aux_hidden_state_layers=taps.extend,
-    )
-    obj = object.__new__(DSpine2Speculator)
-    obj.max_num_reqs = 2
-    obj.device = device
-    obj.draft_tokens = torch.zeros(2, 7, dtype=torch.long)
-    obj.draft_model_config = NS(
-        model=str(draft),
-        hf_config=NS(**json.loads((draft / "config.json").read_text())),
-    )
-    from vllm.config.compilation import CUDAGraphMode
-
-    obj.speculative_config = NS(
-        draft_model_config=obj.draft_model_config, enforce_eager=False
-    )
-    obj.vllm_config = NS(
-        cache_config=NS(enable_prefix_caching=False),
-        model_config=NS(enforce_eager=False),
-        compilation_config=NS(cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE),
-        speculative_config=obj.speculative_config,
-    )
-    obj.model = obj.load_draft_model(target, set())
-    assert tuple(taps) == TAPS + GDN_LAYERS
+    obj = _load_checkpoint_speculator(device, layers, 2)
     batch = NS(
         num_reqs=2,
         idx_mapping=torch.tensor([1, 0]),
@@ -311,6 +318,86 @@ def _checkpoint_propose(device):
         assert torch.equal(second, run())
         assert torch.equal(first[1], second[1])
         assert not torch.equal(first[0], second[0])
+
+
+@pytest.fixture
+def packed_checkpoint(monkeypatch):
+    from importlib.util import find_spec
+
+    if not (os.getenv("DSPINE2_TEST_HCU") and os.getenv("DSPINE2_TEST_DRAFT")):
+        pytest.skip("requires local Qwen4 checkpoints and HCU")
+    if find_spec("hcu_vllm_das.dspine2.dspine_local") is None:
+        pytest.skip("requires the packed DSpine2 build")
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx936":
+        pytest.skip("requires gfx936")
+    monkeypatch.setenv("VLLM_HCU_DSPINE2_FUSED", "0")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_DSPINE2_GRAPH", "1")
+    monkeypatch.setenv("VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH", "1")
+    layers = [NS(self_attn=None, linear_attn=None) for _ in range(40)]
+    return device, layers
+
+
+@pytest.mark.hcu
+@pytest.mark.parametrize("eager", ["target_eager", "draft_eager"])
+@torch.inference_mode()
+def test_packed_checkpoint_eager_binding(packed_checkpoint, eager):
+    device, layers = packed_checkpoint
+    obj = _load_checkpoint_speculator(device, layers, 16, **{eager: True})
+    obj.init_cudagraph_manager(obj.vllm_config.compilation_config.cudagraph_mode)
+    assert obj.model._packed is None and obj.model._lookup is None
+    assert obj._read_qsa is None and obj._chunk_limit == 2
+    assert not obj._capture_local and obj.draft_graphs is None
+
+
+@pytest.mark.hcu
+@torch.inference_mode()
+def test_packed_checkpoint_graph_replay(packed_checkpoint, monkeypatch):
+    """Exercise the production capture path and forbid eager fallback on replay."""
+    device, layers = packed_checkpoint
+    obj = _load_checkpoint_speculator(device, layers, 16)
+    assert obj.model._packed is not None and obj._chunk_limit == 16
+    obj.init_cudagraph_manager(obj.vllm_config.compilation_config.cudagraph_mode)
+    assert obj._capture_local and obj.draft_graphs is None
+    obj.capture()
+    assert set(obj.model._full) == {*range(1, 9), 16}
+
+    compute = obj.model._compute
+
+    def unexpected_fallback(*args, **kwargs):
+        pytest.fail("expected a captured graph")
+
+    monkeypatch.setattr(obj.model, "_compute", unexpected_fallback)
+    torch.manual_seed(82)
+
+    def rand(*shape):
+        return torch.randn(*shape, device=device, dtype=torch.bfloat16) * 0.1
+
+    results = []
+    for n, width in [(16, 2048), (3, 128), (1, 1), (8, 512), (16, 2048)]:
+        tokens = torch.randint(248320, (n,), device=device)
+        positions = torch.full((n,), width, device=device)
+        memory = {
+            i: (rand(n, width, 2, 512), torch.rand(n, width, device=device) > 0.3)
+            for i in QSA_LAYERS
+        }
+        kwargs = dict(
+            last=rand(n, 2048),
+            aux=rand(n, 5, 2048),
+            qsa_memory=memory.get,
+            gdn_memory={
+                i: (rand(n, 32, 128, 128).float(), rand(n, 3, 2048))
+                for i in GDN_LAYERS
+            },
+        )
+        expected = compute(tokens, positions, **kwargs)
+        results.append((expected, obj.model(tokens, positions, **kwargs)))
+
+    # Check after reusing the 16-row graph to catch aliased outputs.
+    for expected, actual in results:
+        assert actual.shape == (len(expected), 7)
+        assert torch.equal(expected, actual)
 
 
 def test_registration_and_dispatch(monkeypatch):

@@ -222,7 +222,10 @@ For offline tests, point `DSPINE2_TEST_TARGET` and `DSPINE2_TEST_DRAFT`
 at the local checkpoint directories. The tests use real weights and
 synthetic target states. Add `DSPINE2_TEST_HCU=1` on gfx936 to compare
 graph replay with eager outputs. Set `VLLM_HCU_DSPINE2_FUSED=1` to include
-the fused network in the comparison.
+the fused network in the comparison. With the packed build on gfx936, the
+checkpoint tests also check both eager settings and compare 16, 3, 1, 8
+and 16 requests against direct packed execution. Run against the installed
+packed package without the source-tree `PYTHONPATH` override below.
 
 ```bash
 PYTHONPATH=adapter_extension/src HCU_ADAPTER_HOST=none VLLM_PLUGINS=__disabled__ \
