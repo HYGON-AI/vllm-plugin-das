@@ -4,6 +4,7 @@ import os
 import time
 from collections import OrderedDict
 from copy import copy
+from functools import wraps
 from sys import float_info
 
 from vllm.v1.core.block_pool import BlockPool
@@ -377,13 +378,17 @@ def _spf_plan(waiting, running, arrivals, budget, slots, replay, page, max_wait=
     return None if plan is None else plan[:3]
 
 
-class IndependentScheduler(Scheduler):
+class _PrefillPolicy:
+    """Shared admission policy. Core owns the running queue and token accounting."""
+
+    _async_prefill = False
+    _prefill_batch_wait = 0.0
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        install_independent_pools(self.kv_cache_manager, self.kv_cache_config)
         cfg = self.vllm_config
         window_ms = _prefill_batch_wait_ms(cfg)
-        kv_config = cfg.kv_transfer_config
+        kv_config = getattr(cfg, "kv_transfer_config", None)
         self._prefill_batch_wait = (window_ms / 1000 if kv_config is not None
                                     and kv_config.kv_role == "kv_producer"
                                     and cfg.parallel_config.data_parallel_size == 1 else 0)
@@ -412,23 +417,39 @@ class IndependentScheduler(Scheduler):
             if (os.getenv("AX_PREFIX_MODE", "probe" if preset else None) != "probe"
                     or cfg.parallel_config.prefill_context_parallel_size != 8
                     or cfg.parallel_config.data_parallel_size != 1 or not self.use_v2_model_runner
-                    or self.scheduler_config.async_scheduling
                     or not self.scheduler_config.enable_chunked_prefill
                     or self.scheduler_config.long_prefill_token_threshold
                     or self.scheduler_config.policy != "fcfs"):
-                raise ValueError("SPF requires a synchronous PCP8 producer with FCFS and prefix probing")
+                raise ValueError("SPF requires a V2 PCP8 producer with FCFS and prefix probing")
 
             if enabled("AX_SPF_SLO"):
                 if (not self._spf_cohort
                         or self._spf_max_wait != 90 or self.need_mamba_block_aligned_split
-                        or min(self.max_num_scheduled_tokens,
-                               self.scheduler_config.max_num_batched_tokens) != 32768):
+                        or self._prefill_token_budget() != 32768):
                     raise ValueError("AX_SPF_SLO requires cohort PCP8, 32K budget and 90s aging")
                 self._spf_slo = PrefillSLO(
                     balance=enabled("AX_SPF_BALANCE"),
                     headroom=enabled("AX_SPF_HEADROOM"),
                     medium=os.getenv("AX_SPF_MEDIUM_DEADLINE") == "1",
                 )
+
+        if self._async_prefill and (window_ms or self._spf):
+            parallel = getattr(cfg, "parallel_config", None)
+            if (not is_layer_split_mooncake_producer(cfg)
+                    or not self.use_v2_model_runner
+                    or parallel.prefill_context_parallel_size != 8
+                    or parallel.data_parallel_size != 1
+                    or parallel.pipeline_parallel_size != 1):
+                raise ValueError(
+                    "Async SPF and hcu_prefill_batch_wait_ms require a V2 PCP8 "
+                    "LayerSplit Mooncake producer with DP1 and PP1. "
+                    "Use --no-async-scheduling for other configurations.")
+        install_independent_pools(self.kv_cache_manager, self.kv_cache_config)
+        if self._async_prefill and window_ms:
+            _install_async_prefill_wait()
+
+    def _prefill_token_budget(self):
+        return min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens)
 
     def _prune_spf_arrivals(self):
         arrivals = self._spf_arrivals
@@ -447,6 +468,12 @@ class IndependentScheduler(Scheduler):
                 misses.pop(rid, None)
 
     def add_request(self, request):
+        # Start the async window when the first waiter arrives, including time
+        # spent ingesting requests and probing prefixes. Later arrivals never
+        # extend it. A cancelled queue must not donate its deadline to a new one.
+        if (self._async_prefill and self._prefill_batch_wait
+                and not self.waiting and request.request_id not in self.requests):
+            self._prefill_deadline = time.monotonic() + self._prefill_batch_wait
         if not self._spf or request.request_id in self.requests:
             return super().add_request(request)
         if getattr(self, "_spf_arrivals", None) is not None:
@@ -472,11 +499,13 @@ class IndependentScheduler(Scheduler):
             self._prune_spf_arrivals()
         return result
 
-    def _spf_observations(self):
+    def _spf_observations(self, running=None):
         # Cache eviction can turn an apparent short extend into a full prompt.
         # Recheck the oldest and shortest cached jobs, never the entire 512K queue.
         arrivals = self._spf_arrivals
-        if len(self.running) > 1 or not isinstance(self.waiting, FCFSRequestQueue):
+        if running is None:
+            running = self.running
+        if len(running) > 1 or not isinstance(self.waiting, FCFSRequestQueue):
             return arrivals
         cached = []
         for req in self.waiting:
@@ -557,7 +586,8 @@ class IndependentScheduler(Scheduler):
         slo = getattr(self, "_spf_slo", None)
         if slo is not None:
             slo.begin(time.monotonic())
-        if self._prefill_batch_wait and self._should_wait_for_prefill():
+        if (not self._async_prefill and self._prefill_batch_wait
+                and self._should_wait_for_prefill()):
             # Allow the engine to ingest the next arrivals. Do not reorder the
             # waiting queue or delay requests which are already holding pages.
             self._pause_state = PauseState.PAUSED_NEW
@@ -572,7 +602,7 @@ class IndependentScheduler(Scheduler):
             return super().schedule(throttle_prefills)
         spec = self.vllm_config.speculative_config
         slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
-        budget = min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens)
+        budget = self._prefill_token_budget()
         allow_medium = (
             getattr(self, "_spf_medium", False)
             and budget == 32768 and getattr(self, "_spf_max_wait", 0) > 0
@@ -586,7 +616,24 @@ class IndependentScheduler(Scheduler):
             max_active = getattr(self.scheduler_config, "max_num_seqs", None)
         in_flight = len(self.running) + getattr(self, "num_waiting_for_streaming_input", 0)
         req_slots = None if max_active is None else max(0, max_active - in_flight)
-        plan = _plan_spf(self.waiting, self.running, self._spf_observations(), budget,
+        running = self.running
+        if self._async_prefill:
+            # A P-only request waiting for its sole output still owns a slot
+            # and KV pages. Core skips it in the next schedule. Ignore it only
+            # in the planning view, never in admission capacity or Core state.
+            if req_slots == 0:
+                return super().schedule(throttle_prefills)
+            running = []
+            for req in self.running:
+                if req.num_stale_output_tokens:
+                    return super().schedule(throttle_prefills)
+                if (req.num_in_flight_tokens and req.max_tokens == 1
+                        and req.num_output_placeholders == 1
+                        and req.num_computed_tokens == req.num_prompt_tokens
+                        and not req.num_output_tokens):
+                    continue
+                running.append(req)
+        plan = _plan_spf(self.waiting, running, self._spf_observations(running), budget,
                          slots, self.prefix_replay_tokens, 64, getattr(self, "_spf_max_wait", 0),
                          req_slots=req_slots, misses=getattr(self, "_spf_aged_misses", None),
                          allow_medium=allow_medium,
@@ -608,7 +655,7 @@ class IndependentScheduler(Scheduler):
             return self._record_spf_outcome(super().schedule(throttle_prefills), protected_id)
         try:
             if medium_slot:
-                self._spf_running_limit = (self.running[0], cap)
+                self._spf_running_limit = (running[0], cap)
             elif cap:
                 self.scheduler_config = copy(config)
                 self.scheduler_config.long_prefill_token_threshold = cap
@@ -660,9 +707,18 @@ class IndependentScheduler(Scheduler):
                     self._spf_slo.starts[request.req_id] = observed[2]
                 if misses:
                     misses.pop(request.req_id, None)
+        if self._async_prefill:
+            # Multiple outputs can be outstanding. Never use the next batch's
+            # begin() timestamp for this one. Do not send Request objects to workers.
+            if self._spf_slo is not None and output.total_num_scheduled_tokens:
+                output.hcu_slo_started_at = self._spf_slo.now
+            if not (self._spf or self._prefill_batch_wait):
+                return super()._update_after_schedule(output)
         # SchedulerOutput is pickled to the local multiprocessing workers.
         # Capture the full allocation after scheduling and before advancing
         # num_computed_tokens. Core's cached-request payload only has deltas.
+        # For async, freeze each batch's page IDs even if the preceding
+        # chunk is in flight. Both execute in FIFO order on each worker.
         cached = output.scheduled_cached_reqs
         config = self.vllm_config
         if (cached.req_ids and self.use_v2_model_runner
@@ -674,6 +730,10 @@ class IndependentScheduler(Scheduler):
             continuations = []
             for rid, start in zip(cached.req_ids, cached.num_computed_tokens, strict=True):
                 req = self.requests[rid]
+                if self._async_prefill and (
+                        req.status != RequestStatus.RUNNING or req.num_stale_output_tokens
+                        or req.num_output_placeholders or start != req.num_computed_tokens):
+                    break
                 end = start + output.num_scheduled_tokens[rid]
                 if (not 0 < start < end <= req.num_prompt_tokens or req.replay_start
                         or req.prompt_token_ids is None or req.mm_features):
@@ -694,19 +754,29 @@ class IndependentScheduler(Scheduler):
         slo = getattr(self, "_spf_slo", None)
         if slo is None:
             return super().update_from_output(scheduler_output, model_runner_output)
-        # Synchronous P-only proxy: first sampled output, not admission or a
-        # partial chunk. Core can remove completed requests during this call.
+        # Capture before Core drains stale counters and removes finished requests.
+        # Placeholders, prompt chunks and discarded batches are not first tokens.
         tokens = scheduler_output.num_scheduled_tokens
-        tracked = [(rid, self.requests[rid]) for rid in tokens
-                   if rid in slo.starts and rid in self.requests]
+        tracked = []
+        for rid in tokens:
+            req = self.requests.get(rid)
+            if req is not None and rid in slo.starts:
+                valid = not self._async_prefill or (
+                    req.status == RequestStatus.RUNNING and not req.num_stale_output_tokens
+                    and not req.num_output_tokens)
+                tracked.append((rid, req, valid))
         result = super().update_from_output(scheduler_output, model_runner_output)
         starts = []
-        for rid, req in tracked:
-            if req.num_output_tokens and rid in slo.starts:
+        for rid, req, valid in tracked:
+            if valid and req.num_output_tokens and rid in slo.starts:
                 starts.append(slo.starts.pop(rid))
-            elif rid not in self.requests:
+            elif rid not in self.requests or (self._async_prefill and req.is_finished()):
                 slo.starts.pop(rid, None)
-        slo.observe(time.monotonic(), sum(tokens.values()), starts)
+        if self._async_prefill:
+            slo.observe_async(time.monotonic(), sum(tokens.values()), starts,
+                              getattr(scheduler_output, "hcu_slo_started_at", None))
+        else:
+            slo.observe(time.monotonic(), sum(tokens.values()), starts)
         return result
 
     def _should_wait_for_prefill(self):
@@ -719,23 +789,64 @@ class IndependentScheduler(Scheduler):
             self._prefill_deadline = now + self._prefill_batch_wait
         if now >= self._prefill_deadline:
             return False
+        # Reuse the enqueue probe for both the async budget and the SLO
+        # deadline. Reprobing the cache on every engine poll is expensive.
+        arrivals = self._spf_arrivals if self._async_prefill and self._spf else None
+        slo = self._spf_slo if self._async_prefill else None
+        budget = (self._prefill_token_budget() if self._async_prefill
+                  else self.max_num_scheduled_tokens)
         pending = 0
         for req in self.waiting:
-            pending += req.num_prompt_tokens
-            if pending >= self.max_num_scheduled_tokens:
+            work = req.num_prompt_tokens
+            arrival = arrivals.get(req.request_id) if arrivals is not None else None
+            if (arrival is not None and req.status == RequestStatus.WAITING
+                    and not req.num_computed_tokens and arrival[0] == work
+                    and 0 <= arrival[1] < work):
+                size, hit, started = arrival
+                work = size - hit + min(hit, self.prefix_replay_tokens)
+                if slo is not None:
+                    steps = (work + slo.budget - 1) // slo.budget
+                    latest = started + slo.deadline - slo.margin - steps * slo.step_s
+                    if latest <= self._prefill_deadline:
+                        return False
+            elif slo is not None:
+                # No reliable deadline for this request. Do not delay it.
+                return False
+            pending += work
+            if pending >= budget:
                 return False
         return True
 
 
-class IndependentAsyncScheduler(AsyncScheduler):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        if _prefill_batch_wait_ms(self.vllm_config) > 0:
-            raise ValueError(
-                "hcu_prefill_batch_wait_ms requires synchronous scheduling. "
-                "Use --no-async-scheduling or set hcu_prefill_batch_wait_ms to 0."
-            )
-        install_independent_pools(self.kv_cache_manager, self.kv_cache_config)
+class IndependentScheduler(_PrefillPolicy, Scheduler):
+    """Synchronous independent-pool scheduler."""
+
+
+class IndependentAsyncScheduler(_PrefillPolicy, AsyncScheduler):
+    _async_prefill = True
+
+    def reset_prefix_cache(self, reset_running_requests: bool = False,
+                           reset_connector: bool = False) -> bool:
+        success = super().reset_prefix_cache(reset_running_requests, reset_connector)
+        # A connector failure can mask a successful local reset. End the
+        # window without losing arrival times. Planning probes APC again.
+        if success or reset_connector:
+            self._prefill_deadline = None
+        return success
+
+    def _wait_before_submit(self):
+        # Only add_request can arm an async window. Never start a second
+        # window for leftover work after a partial admission or KV stall.
+        if (not self._prefill_batch_wait or self._prefill_deadline is None
+                or not self._should_wait_for_prefill()
+                or len(self.waiting) + self.num_waiting_for_streaming_input
+                >= self.max_num_active_reqs):
+            return False
+        if (self.has_finished_requests()
+                or (self.connector is not None and self.connector.has_pending_push_work())
+                or (self.ec_connector is not None and self.ec_connector.has_pending_push_work())):
+            return False
+        return time.monotonic() < self._prefill_deadline
 
     def update_from_output(self, scheduler_output, model_runner_output):
         step = getattr(scheduler_output.kv_connector_metadata, 'hcu_pd_step', 0)
@@ -758,3 +869,29 @@ class IndependentAsyncScheduler(AsyncScheduler):
         outputs = super().update_from_output(scheduler_output, model_runner_output)
         connector_scheduler.publish_prefill_handoffs(step, eligible)
         return outputs
+
+
+def _install_async_prefill_wait():
+    """Install before v0.33 EngineCore binds step_fn, only for opt-in workers.
+
+    Core otherwise submits even a zero-token schedule to the worker queue.
+    Returning to the input loop lets it ingest arrivals/aborts and yield with
+    its normal idle backoff. Never hide requests via has_requests(), which
+    could put the engine to sleep without a deadline wakeup.
+    """
+    from vllm.v1.engine.core import EngineCore
+
+    original = EngineCore.step_with_batch_queue
+    if getattr(original, "_hcu_async_prefill_wait", False) is True:
+        return
+
+    @wraps(original)
+    def step_with_batch_queue(engine):
+        scheduler = engine.scheduler
+        if (isinstance(scheduler, IndependentAsyncScheduler)
+                and not engine.batch_queue and scheduler._wait_before_submit()):
+            return None, False
+        return original(engine)
+
+    step_with_batch_queue._hcu_async_prefill_wait = True
+    EngineCore.step_with_batch_queue = step_with_batch_queue

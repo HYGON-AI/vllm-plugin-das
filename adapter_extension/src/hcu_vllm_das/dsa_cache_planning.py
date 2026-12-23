@@ -65,6 +65,26 @@ def _grow_compressor_slots(config, groups, sizing, bundles, budget):
     return low
 
 
+def _grow_swa_headroom(sizing, bundles, budget, batch_tokens):
+    # Keep the bundle count and compressor slots fixed. Price the same
+    # token prefix in every SWA pool, including wire storage and alignment.
+    base = sizing.layout(bundles)
+    full = replace(sizing, swa_headroom_tokens=batch_tokens).layout(bundles)
+    if full.counts == base.counts:
+        return 0
+    if full.total_bytes <= budget:
+        return batch_tokens
+    low, high = 0, batch_tokens - 1
+    while low < high:
+        mid = (low + high + 1) // 2
+        trial = replace(sizing, swa_headroom_tokens=mid).layout(bundles)
+        if trial.total_bytes <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return low
+
+
 @wraps(_native_plan)
 def _plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups):
     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
@@ -102,18 +122,36 @@ def _plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
 
     blocks = sizing.blocks_for_budget(budget) if override is None else override
     compressor_slot_floor = None
+    swa_headroom_tokens = 0
     if override is None:
+        bundles = blocks // sizing.units
         compressor_slot_floor = _grow_compressor_slots(
-            vllm_config, groups, sizing, blocks // sizing.units, budget)
+            vllm_config, groups, sizing, bundles, budget)
+        if sizing.async_swa:
+            if compressor_slot_floor is not None:
+                sizing = sizing.with_compressor_slot_floor(groups, compressor_slot_floor)
+            swa_headroom_tokens = _grow_swa_headroom(
+                sizing, bundles, budget, vllm_config.scheduler_config.max_num_batched_tokens)
     plans = []
     for _ in kv_cache_specs:
         plan = builder.get_kv_cache_config_from_groups(
-            vllm_config, groups, blocks, compressor_slot_floor=compressor_slot_floor)
+            vllm_config, groups, blocks, compressor_slot_floor=compressor_slot_floor,
+            swa_headroom_tokens=swa_headroom_tokens)
         plan.kv_tp_replicas = planning.kv_cache_groups_tp_replicas(
             groups, vllm_config.parallel_config.tensor_parallel_size,
             vllm_config.parallel_config.decode_context_parallel_size,
         )
         plans.append(plan)
+    if getattr(vllm_config.scheduler_config, 'async_scheduling', False):
+        shared = any(peak is not None for _, peak in sizing.async_swa)
+        base = sizing.counts(blocks // sizing.units)
+        extra = {i: plans[0].pool_blocks[i] - base[i]
+                 for i, (_, peak) in enumerate(sizing.async_swa) if peak is not None}
+        logger.info(
+            'Independent DSA async SWA layout=%s, full-context bundles=%d, '
+            'extra SWA pages=%d, extra pages by pool=%s',
+            'shared' if shared else 'native', blocks // sizing.units, sum(extra.values()), extra,
+        )
     return plans
 
 

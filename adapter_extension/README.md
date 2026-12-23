@@ -37,13 +37,90 @@ does not require private HCU hooks in the Core.
 
 ## DeepSeek V4.1 prefill defaults
 
-For AgentX on a synchronous LayerSplit Mooncake producer, set
+For AgentX on a LayerSplit Mooncake producer, set
 `VLLM_HCU_DSV41_SLO_SCHEDULING=1` to select the existing PCP8 SLO policy.
 It requires the V2 runner, DP1, chunked FCFS prefill and a 32768-token
 budget. The preset is off by default. It enables SPF, prefix probing,
 90-second aging, medium slots, slack, fairness, cohorts, SLO, balance
 and headroom. Explicit legacy settings take precedence and must satisfy
 the existing dependency checks. Medium deadline remains a separate opt-in.
+
+### Experimental asynchronous prefill
+
+On the v0.33 V2 runner with PCP8, DP1 and PP1, the P worker can combine
+`--async-scheduling`, `VLLM_HCU_DSV41_SLO_SCHEDULING=1` and
+`"hcu_prefill_batch_wait_ms": 8` in the existing `--additional-config` object.
+Keep ROCm DeepEP HT DBO disabled. A zero or omitted window disables waiting
+independently of the SLO preset. Use `--no-async-scheduling` to return to
+the synchronous scheduler.
+
+Check the reported KV capacity when sizing a deployment. On W4A8 DSpark
+LayerSplit Mooncake producers with TP1, DCP1 and chunked prefill, the
+physical sliding-window pools can share the second batch's token budget.
+Sharing defaults to enabled for eligible asynchronous producers, independently
+of the SLO preset and the batch wait window. To restore the original per-request
+reservation while keeping asynchronous scheduling, add
+`"hcu_async_swa_shared_pages": false` to the existing `--additional-config`
+JSON object and restart the service. Use a JSON boolean. Setting it to
+`true` or omitting it keeps the eligibility checks in effect.
+
+At startup, check `Independent DSA async SWA layout` for `shared` or
+`native`, the full-context capacity and extra pages above the base layout.
+With a tight budget, sharing can fit more maximum-length requests but
+leave too few pages to admit a long prompt behind a short one in the same
+step. Compare batch utilization and TTFT on the target workload.
+
+The planner budgets for both in-flight batches and the next full prompt
+admission. A pending mixed batch can still pin retained context, draft
+tokens and page rounding for each request. With one exclusive compressor
+ring per request, the number of usable rings bounds these tails, including
+requests awaiting Mooncake release. Without such a pool the planner uses
+`max_num_seqs`. The floor is capped at the native reservation.
+Small pools may fit fewer maximum-length requests than with a budget
+that only accounts for two individual long prompts.
+
+After fixing the maximum-length request capacity and compressor slots,
+the byte-budget planner spends spare bytes on up to one batch of extra
+SWA space. This lets short prompts enter before a long prompt whose full
+input must still fit. All workers use the same token allowance, priced
+across all SWA pools within the smallest worker budget. A tight budget
+or the native page cap can still delay the long prompt. A block count
+alone carries no spare-byte information, so direct calls to `materialize`
+use the base reservation unless given the planned `swa_headroom_tokens`.
+Core keeps its two-batch per-request limit and each pool checks available
+pages before allocation. Automatic model length and explicit GPU block
+overrides keep the original reservations.
+
+Greedy first tokens can differ across dynamic AgentX batches. Compare
+identical schedules as well as normal arrivals before enabling this
+experimental path in production.
+
+For a positive asynchronous window the plugin wraps the v0.33
+`EngineCore.step_with_batch_queue` entry point in the engine process.
+The window begins at the first arrival into an empty waiting queue.
+With prefix probing enabled, the asynchronous scheduler estimates batch
+work from uncached prompt tokens plus any replayed prefix tokens.
+The smaller of the scheduling and batch token limits determines when
+the batch is full. Resetting the local prefix cache ends the current
+wait so planning can check the prefix again with the original arrival time.
+An idle engine may return to its input loop until that deadline, subject
+to the engine's polling interval. Full batches, urgent requests, running
+work, outstanding batches and pending KV transfers bypass the wait.
+The window never delays retirement to collect more requests.
+
+The planner retains all in-flight request slots. It can skip a single-token
+producer request awaiting its final result when estimating the next batch's
+work. Core still owns KV lifetime, speculative placeholders and execution.
+The SLO estimator uses the cadence of completed batches and the first
+accepted local token. Use client measurements to evaluate end-to-end TTFT.
+
+The opt-in asynchronous path snapshots continuation page IDs per batch
+before Core advances token counts. This lets the LayerSplit runner plan
+transport for chunked prefills while the previous batch is in flight.
+Stale requests and requests with pending output placeholders bypass this
+optimization.
+
+### Memory and operator defaults
 
 The W4A8 PCP8 producer (TP1, DP1, PP1, DCP1) uses 128 MiB for FP4 indexer
 logits in both chunk planning and execution. Its single-node DeepEP HT

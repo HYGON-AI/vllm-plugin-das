@@ -83,12 +83,33 @@ def test_async_scheduler_accepts_disabled_window(async_scheduler_config, additio
     install.assert_called_once_with(scheduler.kv_cache_manager, scheduler.kv_cache_config)
 
 
-def test_async_scheduler_rejects_enabled_window(async_scheduler_config):
+def test_async_scheduler_rejects_window_outside_producer(async_scheduler_config):
     async_scheduler_config.additional_config["hcu_prefill_batch_wait_ms"] = 100
     with patch.object(sched, "install_independent_pools") as install:
         with pytest.raises(ValueError, match=r"hcu_prefill_batch_wait_ms.*--no-async-scheduling"):
             sched.IndependentAsyncScheduler()
     install.assert_not_called()
+
+
+def test_async_scheduler_installs_wait_only_for_supported_producer(async_scheduler_config):
+    from hcu_vllm_das.mooncake_layer_split import CONNECTOR, MODULE
+
+    cfg = async_scheduler_config
+    cfg.kv_transfer_config = SimpleNamespace(
+        kv_role="kv_producer", kv_connector=CONNECTOR, kv_connector_module_path=MODULE)
+    cfg.parallel_config = SimpleNamespace(
+        prefill_context_parallel_size=8, data_parallel_size=1, pipeline_parallel_size=1)
+    cfg.additional_config = {"hcu_prefill_batch_wait_ms": 8}
+    with (patch.object(sched, "install_independent_pools"),
+          patch.object(sched, "_install_async_prefill_wait") as install,
+          patch.object(sched.IndependentAsyncScheduler, "use_v2_model_runner", True, create=True)):
+        scheduler = sched.IndependentAsyncScheduler()
+        assert scheduler._prefill_batch_wait == pytest.approx(0.008)
+        install.assert_called_once_with()
+        cfg.parallel_config.pipeline_parallel_size = 2
+        with pytest.raises(ValueError, match="PP1"):
+            sched.IndependentAsyncScheduler()
+        install.assert_called_once_with()
 
 
 @pytest.mark.parametrize("wait_ms", [-1, True, "100", float("inf"), float("nan"), 10**400])
