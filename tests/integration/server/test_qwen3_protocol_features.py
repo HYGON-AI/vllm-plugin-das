@@ -17,7 +17,7 @@ from tests.integration.server.openai_server import (
 )
 
 
-QWEN3_4B = "qwen3/Qwen3-4B"
+QWEN3_MODEL = "qwen3/Qwen3-8B"
 
 pytestmark = [
     pytest.mark.hcu,
@@ -34,8 +34,8 @@ def qwen3_protocol_server(
     model_path = require_model_runtime(
         hcu_test_resources,
         env_name="VLLM_HCU_PROTOCOL_MODEL",
-        relative_path=QWEN3_4B,
-        label="Qwen3-4B protocol",
+        relative_path=QWEN3_MODEL,
+        label="Qwen3 protocol",
     )
     with serve_openai_protocol_model(
         model_path,

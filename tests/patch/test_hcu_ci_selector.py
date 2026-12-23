@@ -800,6 +800,9 @@ def test_unavailable_model_tests_are_disabled_without_blocking_related_jobs() ->
         "tests/integration/server/test_qwen3_pooling_server.py::"
         "test_qwen3_reranker_score_and_rerank_server_smoke"
     ) in disabled_targets
+    assert (
+        "tests/integration/lora/test_qwen3_4b_lora_switching.py"
+    ) in disabled_targets
 
     environment_lock = json.loads(
         (
@@ -1437,10 +1440,7 @@ def test_non_hcu_document_does_not_add_fallback_to_classified_change() -> None:
             "tests/integration/lora/test_qwen3_4b_lora_switching.py",
         ],
     )
-    assert {job["registry_job"] for job in jobs} == {
-        "integration-smoke-gfx938",
-        "lora",
-    }
+    assert {job["registry_job"] for job in jobs} == {"lora"}
     assert groups == ["lora"]
     assert fallback is False
 

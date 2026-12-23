@@ -345,6 +345,10 @@ register_hcu_ci(
     job="integration-smoke-gfx938",
     target="tests/integration/lora/test_qwen3_4b_lora_switching.py",
     est_time=1200,
+    disabled=(
+        "the Qwen3-4B base checkpoint is unavailable in the configured CI "
+        "model roots, so the dependent LoRA smoke is not runnable"
+    ),
 )
 register_hcu_ci(
     job="integration-smoke-gfx938",

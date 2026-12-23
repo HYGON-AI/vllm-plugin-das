@@ -4,7 +4,7 @@ This layer contains real OpenAI-compatible server tests.
 
 Current coverage:
 
-- `test_qwen3_protocol_features.py` starts one `Qwen3-4B` server and verifies
+- `test_qwen3_protocol_features.py` starts one `Qwen3-8B` server and verifies
   completions, chat/Jinja rendering, reasoning and logprobs, JSON mode,
   JSON Schema, EBNF grammar, named function calls, Anthropic Messages,
   streaming, seeded top-k/top-p sampling, Prometheus metrics, request-length
@@ -57,7 +57,7 @@ Run the protocol coverage with:
 python tools/run_patch_tests.py --suite model -- -k qwen3_protocol
 ```
 
-Set `VLLM_HCU_PROTOCOL_MODEL` to override the default `qwen3/Qwen3-4B`
+Set `VLLM_HCU_PROTOCOL_MODEL` to override the default `qwen3/Qwen3-8B`
 checkpoint. Server output is stored under
 `/tmp/vllm-hcu-integration/logs` unless
 `VLLM_HCU_INTEGRATION_LOG_DIR` is set.
