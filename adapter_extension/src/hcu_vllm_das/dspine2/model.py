@@ -91,7 +91,6 @@ class Qwen4DSpine2DraftModel(nn.Module):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
         self.config = vllm_config.speculative_config.draft_model_config.hf_config
-        self._tails = {}
         self._full = {}
         self._lookup = None
         self.vocab_ops = None
@@ -377,32 +376,6 @@ class Qwen4DSpine2DraftModel(nn.Module):
             result.append(token)
         return torch.stack(result, 1)
 
-    def _run_tail(self, *args, capture=False):
-        # Capture only during memory profiling, never on a serving request.
-        # The target's dynamic QSA pages and recurrent state stay outside.
-        n = args[0].size(0)
-        if capture and n not in self._tails:
-            buffers = tuple(x.contiguous().clone() for x in args)
-            stream = torch.cuda.Stream(device=args[0].device)
-            current = torch.cuda.current_stream(args[0].device)
-            stream.wait_stream(current)
-            with torch.cuda.stream(stream):
-                self.correct(*buffers)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                output = self.correct(*buffers)
-            current.wait_stream(stream)
-            self._tails[n] = graph, buffers, output
-            logger.info("Captured DSpine2 tail for %d requests", n)
-        if n not in self._tails:
-            return self.correct(*args)
-        graph, buffers, output = self._tails[n]
-        for dst, src in zip(buffers, args, strict=True):
-            dst.copy_(src)
-        graph.replay()
-        # Consecutive chunks share the same static output storage.
-        return output.clone()
-
     def forward(
         self,
         input_ids,
@@ -412,20 +385,10 @@ class Qwen4DSpine2DraftModel(nn.Module):
         aux,
         qsa_memory,
         gdn_memory,
-        capture_tail=False,
+        capture_graphs=False,
     ):
         n = len(input_ids)
-        if self._lookup is None:
-            return self._compute(
-                input_ids,
-                positions,
-                last=last,
-                aux=aux,
-                qsa_memory=qsa_memory,
-                gdn_memory=gdn_memory,
-                capture_tail=capture_tail,
-            )
-        if capture_tail:
+        if capture_graphs:
             # Independent graphs share scratch. Inputs live outside the pool,
             # and every output is cloned on the same stream before the next replay.
             pool = torch.cuda.graph_pool_handle()
@@ -502,7 +465,6 @@ class Qwen4DSpine2DraftModel(nn.Module):
         aux,
         qsa_memory,
         gdn_memory,
-        capture_tail=False,
     ):
         if self._packed is not None:
             from .packed import propose
@@ -558,9 +520,4 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 h = h + conv2(y, kernel[:, :, 1])
             if i < 4:
                 h, steer, spine, expected = self.bridge(h, anchor, i, spine)
-        args = self.norm(h, "norm"), input_ids.long(), spine, expected
-        if capture_tail:
-            for size in (1, 2, 4):
-                if size < len(input_ids):
-                    self._run_tail(*(x[:size] for x in args), capture=True)
-        return self._run_tail(*args, capture=capture_tail)
+        return self.correct(self.norm(h, "norm"), input_ids.long(), spine, expected)

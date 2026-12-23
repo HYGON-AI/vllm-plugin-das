@@ -90,26 +90,6 @@ def test_gfx936_graph_policy(monkeypatch, arch, override, master, expected):
     assert not obj._gfx936_graphs_enabled()
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-@torch.inference_mode()
-def test_tail_refresh_and_chunk_isolation(device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires graph-capable device")
-    config = NS(speculative_config=NS(draft_model_config=NS(hf_config=None)))
-    model = Qwen4DSpine2DraftModel(vllm_config=config)
-    model.correct = lambda h, tok, spine, exp: h + tok[:, None] + spine + exp
-    results = []
-    for i, n in enumerate([2, 1, 2, 1]):
-        x = torch.arange(n * 7, device=device).view(n, 7) + i
-        args = x, x[:, 0], x * 3, x * 5
-        expected = model.correct(*args)
-        out = model._run_tail(*args, capture=device == "cuda" and i < 2)
-        results.append((expected, out))
-    assert set(model._tails) == ({1, 2} if device == "cuda" else set())
-    for expected, out in results:
-        torch.testing.assert_close(out, expected)
-
-
 def test_dense_and_long_selection():
     raw = torch.arange(2051, dtype=torch.int32).repeat(2, 1)
     raw[1, 4:8] = torch.tensor([1, 0, -1, 2999])
@@ -490,7 +470,7 @@ def test_draft_graph_shared_pool_dynamic_inputs(wide):
             "qsa_memory": lambda i, data=data: (data + i, data > 0),
             "gdn_memory": {i: (a + i, a * i) for i in GDN_LAYERS},
         }
-        results.append((compute(a, a, **kw), model(a, a, **kw, capture_tail=step == 0)))
+        results.append((compute(a, a, **kw), model(a, a, **kw, capture_graphs=step == 0)))
     assert set(model._full) == set(range(1, 9)) | {limit}
     for expected, actual in results:
         torch.testing.assert_close(actual, expected)

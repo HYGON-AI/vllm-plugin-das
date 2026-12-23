@@ -176,7 +176,7 @@ class DSpine2Speculator(DraftModelSpeculator):
             last=zeros(2048),
             aux=zeros(5, 2048),
             qsa_memory=lambda _: memory,
-            capture_tail=True,
+            capture_graphs=True,
             gdn_memory={
                 i: (zeros(32, 128, 128, dtype=torch.float32), zeros(3, 2048))
                 for i in GDN_LAYERS

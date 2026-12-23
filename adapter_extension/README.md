@@ -163,9 +163,10 @@ and state gathers stay outside these graphs. For E5M2 KV with 2051
 indices per request and a batch context above 2048 tokens, the drafter
 uses Triton to compact positions in order and read selected pages with
 separate K and V scales. Other cache layouts or unsupported scales keep
-the PyTorch reader. Other vocabulary layouts use tail-only
-replay in power-of-two chunks when enabled. Unprofiled sizes use eager
-computation.
+the PyTorch reader. When the exact-size path is unavailable,
+the standard draft graph manager replays the full seven-proposal network
+in power-of-two chunks of up to eight requests. Both paths keep dynamic
+target memory gathers outside the graph.
 
 Set `VLLM_HCU_QWEN4_DSPINE2_TAIL_GRAPH=0` to disable draft graph replay and restore two-request chunks.
 `VLLM_HCU_USE_CUSTOM_OPS=0` takes precedence over the draft graph flag.
