@@ -332,7 +332,7 @@ def _release_discarded_checkpoints(manager, rid):
 
 
 def configure_local(
-    cache, *, num_lookahead_tokens=0, has_scheduled_reqs=None, async_chunk_limit=0
+    cache, *, num_lookahead_tokens=0, has_scheduled_reqs=None, async_chunk_limit=None
 ):
     """Probe the *source* lookahead hash only at a proven text junction.
 
@@ -557,7 +557,7 @@ def configure_local(
             # async chunk can start before the first chunk's state is retired.
             # Account for the overlapping pair per aligned state group, but
             # never hold back the first request or change native admission.
-            if async_chunk_limit and full - end > async_chunk_limit and running:
+            if running and async_chunk_limit and full - end > async_chunk_limit():
                 required += 2 * len(checkpoint_managers)
             if required > cache.block_pool.get_num_free_blocks():
                 return normal
@@ -597,15 +597,62 @@ def _mark_local_repairs(scheduler):
     scheduler._update_after_schedule = update
 
 
+def _track_prefill_budget(scheduler):
+    """Mirror Core's remaining query and input budgets at local lookup."""
+    cache = scheduler.kv_cache_manager
+    config = scheduler.scheduler_config
+    start = cache.new_step_starts
+    reserve = scheduler._reserve_prefill_lookahead
+    used = count = 0
+
+    @wraps(start)
+    def reset():
+        nonlocal used, count
+        used = count = 0
+        return start()
+
+    @wraps(reserve)
+    def account(request, num_computed_tokens, num_new_tokens):
+        nonlocal used, count
+        # Final chunk size for both running and waiting requests, including
+        # replay tokens (allocate_slots sees only tokens past the hit).
+        # Failed allocation stops admission; a preemption skips the waiting
+        # loop entirely. Neither requires a refund before the next reset.
+        tokens = reserve(request, num_computed_tokens, num_new_tokens)
+        if tokens:
+            used += tokens
+            count += 1
+        return tokens
+
+    def remaining():
+        slots = scheduler.vllm_config.speculative_config.max_num_new_slots_for_drafting
+        limit = (
+            min(
+                scheduler.max_num_scheduled_tokens,
+                config.max_num_batched_tokens - (count + 1) * slots,
+            )
+            - used
+        )
+        # A configured threshold is a safe lower bound even if Core raises
+        # it adaptively. A replay window consumes query budget as well.
+        if config.long_prefill_token_threshold > 0:
+            limit = min(limit, config.long_prefill_token_threshold)
+        return limit - scheduler.prefix_replay_tokens
+
+    cache.new_step_starts = reset
+    scheduler._reserve_prefill_lookahead = account
+    return remaining
+
+
 def _configure_local_scheduler(scheduler):
     configure_local(
         scheduler.kv_cache_manager,
         num_lookahead_tokens=scheduler.num_lookahead_tokens,
         has_scheduled_reqs=lambda: bool(scheduler.running),
         async_chunk_limit=(
-            scheduler.max_num_scheduled_tokens
+            _track_prefill_budget(scheduler)
             if scheduler.scheduler_config.async_scheduling
-            else 0
+            else None
         ),
     )
     _mark_local_repairs(scheduler)

@@ -1144,6 +1144,76 @@ def test_cow_admission_live_replay(long_prefix, async_mode, end):
     assert all(not r.num_preemptions for r in [fork, *followers])
 
 
+@pytest.mark.parametrize("draft_slots,front", [(0, 1152), (4, 1144)])
+@pytest.mark.parametrize(
+    "extra,capacity,hit,turn",
+    [
+        (0, 100, 124032, 2),  # Exact fit: no need for overlapping states.
+        (1, 100, 121856, 4),  # One token over: fall back before CoW.
+        (1, 106, 124032, 3),  # Enough pages for the overlapped second chunk.
+    ],
+)
+def test_cow_admission_remaining_budget(
+    long_prefix, draft_slots, front, extra, capacity, hit, turn
+):
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    scheduler, _, enqueue, _ = _admission_scheduler(
+        long_prefix, True, capacity, True, 0.0, five_groups=True
+    )
+    scheduler.vllm_config.speculative_config.max_num_new_slots_for_drafting = (
+        draft_slots
+    )
+    enqueue("front", [3] * (front + extra))
+    fork = enqueue("fork", [1] * 124032 + [2] * 7040)
+    fork.max_tokens = 1024
+    pending = None
+    prefill = 0
+    first_hit = None
+    for step_no in range(1, 31):
+        step = scheduler.schedule()
+        ids = list(step.num_scheduled_tokens)
+        if step_no == 1:
+            assert step.num_scheduled_tokens["front"] == front + extra
+            first_hit = next(
+                r.num_computed_tokens
+                for r in step.scheduled_new_reqs
+                if r.req_id == "fork"
+            )
+        count = step.num_scheduled_tokens.get("fork", 0)
+        prefill += min(
+            count, max(0, fork.num_prompt_tokens - fork.num_computed_tokens + count)
+        )
+        tokens = [[] if scheduler.requests[r].is_prefill_chunk else [9] for r in ids]
+        if pending:
+            scheduler.update_from_output(*pending)
+        pending = (
+            step,
+            ModelRunnerOutput(ids, {r: i for i, r in enumerate(ids)}, tokens),
+        )
+        if fork.num_output_tokens:
+            break
+    assert fork.num_output_tokens
+    assert (first_hit, prefill, step_no) == (hit, 131072 - hit, turn)
+
+
+def test_cow_admission_running_and_step_reset(long_prefix):
+    scheduler, _, enqueue, complete = _admission_scheduler(
+        long_prefix, True, 100, True, 0.0, five_groups=True
+    )
+    front = enqueue("front", [3] * 1145)
+    front.max_tokens = 10
+    complete(scheduler.schedule())
+    fork = enqueue("fork", [1] * 124032 + [2] * 7040)
+    # The prior prefill is not part of this step's budget. Just the
+    # running decode and this admission's two sets of draft slots count.
+    step = scheduler.schedule()
+    assert 0 < step.num_scheduled_tokens["front"] <= 4
+    assert step.num_scheduled_tokens["fork"] == 7040
+    assert fork._das_local_hit == 124032
+    complete(step)
+
+
 def test_cow_admission_async_capacity(long_prefix):
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import RequestStatus
