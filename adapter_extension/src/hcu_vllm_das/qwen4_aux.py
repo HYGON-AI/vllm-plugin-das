@@ -85,7 +85,7 @@ def _install_config():
         from . import dspine2
 
         if dspine2.is_dspine2(spec):
-            dspine2.validate(vllm_config)
+            dspine2.validate(vllm_config, configuring=True)
         source = _source(spec)
         spec.draft_model_config.hf_config.aux_hidden_state = source
         # 0.33 checks a fixed method allowlist after PLE, QSA and MRoPE.
@@ -119,6 +119,8 @@ def _install_config():
         # Keep the caller's additional_config (including SupportsHash) intact.
         if getattr(self, "_hcu_qwen4_replay", False):
             key += ("hcu-qwen4-gdn-replay-v1",)
+        if getattr(self, "_hcu_dspine_replay7", False):
+            key += ("hcu-dspine-replay7-v1",)
         return sha256(repr(key).encode()).hexdigest()
 
     verify._hcu_qwen4_aux = True

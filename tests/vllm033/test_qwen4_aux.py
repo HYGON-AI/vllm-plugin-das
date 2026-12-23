@@ -599,3 +599,95 @@ def test_replay_no_empty_commit_and_no_stale_rows(monkeypatch):
             2176,
         )
     assert calls == [(64, 30, 7, 2176)] * 2
+
+
+def test_dspine_compact_replay_is_opt_in_and_separates_key(patched):
+    from hcu_vllm_das.qwen4_gdn_replay import configure
+
+    _, compute, _, _ = patched
+    cfg = _replay_config()
+    cfg.speculative_config = draft = spec("dflash", "hc_mix")
+    draft.num_speculative_tokens = 7
+    with pytest.raises(ValueError):
+        configure(cfg)
+    draft.draft_model_config.hf_config.architectures = ["Qwen4DSpine2DraftModel"]
+    original = compute(draft)
+    configure(cfg)
+    assert draft._hcu_dspine_replay7 and not cfg.cache_config.use_replayssm
+    assert compute(draft) != original
+
+
+def test_dspine_compact_migration_and_readback():
+    from hcu_vllm_das.dspine2.memory import ssm_slots
+    from hcu_vllm_das.qwen4_replay7 import AlignedContext
+
+    states = [torch.empty(8, 16) for _ in range(2)]
+    base = torch.tensor([0, states[1].data_ptr(), 0, 0, states[0].data_ptr()])
+    ctx = NS(
+        state_base_addrs=base,
+        state_conv_widths=torch.tensor([10, 0, 10, 3, 0]),
+        state_group_indices=torch.tensor([1, 1, 0, 0, 0]),
+        block_table_ptrs=torch.tensor([11, 22]),
+        block_table_stride_req=9,
+        aligned_state_indices=torch.tensor([[[4], [5]], [[6], [7]]]),
+        num_accepted_tokens_out=torch.empty(2, dtype=torch.int32),
+        compute_aligned_state_indices=lambda seq, n: ctx.aligned_state_indices[:, :n],
+    )
+    for name in (
+        "block_strides",
+        "elem_sizes",
+        "inner_sizes",
+        "dim_row_count",
+        "dim_row_stride",
+    ):
+        setattr(ctx, "state_" + name, torch.arange(5))
+    run = AlignedContext(ctx, [NS(kv_cache=(None, s)) for s in states])
+    assert run.tables[:, 0].tolist() == [11, 22]
+    assert (run.conv.num_states, run.temporal.num_states) == (3, 2)
+    offsets = []
+    for group in (run.conv, run.temporal):
+        group.run_fused_precopy = lambda n, idx, src, bias, order: offsets.append(
+            bias.tolist()
+        )
+    run.run_fused_precopy(2, None, None, torch.tensor([7, 3]), None)
+    assert offsets == [[7, 3], [0, 0]]
+    for ids, want in zip(
+        run.compute_aligned_state_indices(None, 2), [[4, 1, 5], [6, 1, 7]]
+    ):
+        meta = NS(
+            spec_state_indices_tensor=ids,
+            non_spec_state_indices_tensor=torch.tensor([1]),
+            spec_sequence_masks=torch.tensor([True, False, True]),
+        )
+        assert ssm_slots(meta, torch.tensor([8, 1, 3])).tolist() == want
+
+
+def test_dspine_compact_mixed_accept_order(monkeypatch):
+    from hcu_vllm_das.qwen4_gdn_replay import _Replay
+    from hcu_vllm_das.qwen4_replay7 import CompactReplay
+
+    replay = CompactReplay.__new__(CompactReplay)
+    replay.rows = torch.ones(2, 4, 5)
+    replay.begin(None)
+    assert not replay.rows.any()
+    replay.record(
+        NS(
+            num_spec_decodes=2,
+            num_prefills=2,
+            spec_sequence_masks_cpu=torch.tensor([False, True, False, True]),
+        )
+    )
+    received = []
+    monkeypatch.setattr(
+        _Replay,
+        "finish",
+        lambda self, mapping, counts, *args: received.append(
+            (mapping.tolist(), counts.tolist())
+        ),
+    )
+    replay.finish(torch.tensor([3, 0, 1, 2]), torch.tensor([1, 7, 1, 8]), None, 2304)
+    assert received == [([0, 2], [7, 8])]
+    replay.begin(None)
+    replay.record(NS(num_spec_decodes=0, num_prefills=2))
+    replay.finish(torch.tensor([0, 1]), 0, None, 2304)
+    assert len(received) == 1

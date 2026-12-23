@@ -182,3 +182,110 @@ def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
         replay.finish(mapping, torch.zeros_like(counts), computed, 2176)
         replay.begin(batch)
         assert not replay.rows.any()
+
+
+@pytest.mark.hcu
+@pytest.mark.skipif(os.getenv("VLLM033_HCU_TEST") != "1", reason="requires HCU")
+def test_dspine_replay7_graph_and_prefix(monkeypatch, tmp_path):
+    from types import SimpleNamespace as NS
+
+    from hcu_vllm_das import qwen4_new_kernels as kernels
+    from hcu_vllm_das.build_qwen4_gfx936 import build_library
+    from hcu_vllm_das.qwen4_replay7 import CompactReplay
+
+    library = Path(kernels.__file__).parent / "_gfx936/libgdn_conv_ssm_mtp_nt_v1.so"
+    if not library.is_file():
+        library = tmp_path / library.name
+        build_library("gdn_conv_ssm_mtp_nt", library)
+    monkeypatch.setenv("VLLM_HCU_GDN_NT_SSM_LIB", str(library))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_GDN_NT_SSM", "1")
+    run = kernels._load_gdn_conv_ssm_mtp_nt()
+    monkeypatch.setattr(kernels, "_selected_gdn_decode", lambda: run)
+    layer = NS(
+        _hcu_fused_gdn_mtp_enabled=True,
+        num_k_heads=16,
+        num_v_heads=32,
+        tp_size=1,
+        conv1d=NS(bias=None),
+        activation="silu",
+    )
+    device = torch.device("cuda", torch.cuda.current_device())
+    replay = CompactReplay(NS(modules=lambda: [layer]), 8, device)
+
+    def rand(*shape):
+        return torch.randn(*shape, device=device, dtype=torch.bfloat16)
+
+    slots = torch.arange(1, 65, dtype=torch.int32, device=device).view(8, 8)
+    counts = torch.arange(1, 9, dtype=torch.int32, device=device)
+    mapping = torch.arange(7, -1, -1, device=device)
+    table = torch.zeros(8, 3, device=device, dtype=torch.int32)
+    table[mapping, 0] = torch.arange(9, 17, device=device, dtype=torch.int32)
+    active = counts[:, None].expand(-1, 8).contiguous()
+    state = torch.randn(17, 32, 128, 128, device=device)
+    tables = torch.tensor(
+        [[table.data_ptr(), state.data_ptr(), state.stride(0)]],
+        dtype=torch.int64,
+        device=device,
+    )
+    replay.extra = (tables.data_ptr(), table.stride(0))
+    inputs = {
+        "raw_qkv": rand(64, 8192),
+        "conv_state": rand(17, 8192, 10),
+        "conv_weight": rand(8192, 4),
+        "a": rand(64, 32),
+        "b": rand(64, 32),
+        "A_log": torch.zeros(32, device=device),
+        "dt_bias": torch.zeros(32, device=device),
+        "state_indices": active,
+        "num_accepted_tokens": counts.flip(0),
+        "cu_seqlens": torch.arange(0, 65, 8, device=device, dtype=torch.int32),
+        "ssm_state": state,
+        "output_gate": rand(64, 32, 128),
+        "norm_weight": torch.ones(128, device=device),
+        "out": rand(64, 32, 128),
+    }
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(**inputs, replay=layer._hcu_gdn_replay)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run(**inputs, replay=layer._hcu_gdn_replay)
+    for offset in range(9):
+        inputs["raw_qkv"].normal_()
+        direct = inputs.copy()
+        direct["out"] = inputs["out"].clone()
+        direct["state_indices"] = slots
+        direct["ssm_state"] = state.new_zeros((65, 32, 128, 128))
+        direct["ssm_state"][
+            slots.gather(1, counts.flip(0)[:, None].long() - 1).flatten()
+        ] = state[1:9]
+        direct["conv_state"] = inputs["conv_state"].new_zeros((65, 8192, 10))
+        direct["conv_state"][slots[:, 0]] = inputs["conv_state"][1:9]
+        if offset == 8:
+            # The last two verification sequences are short and padded.
+            inputs["cu_seqlens"][-2:].fill_(51)
+        run(**direct)
+        original = state.clone()
+        replay.begin(None)
+        graph.replay()
+        torch.testing.assert_close(state, original, rtol=0, atol=0)
+        used = counts.clone()
+        if offset == 8:
+            used[-2:] = torch.tensor([3, 0], device=device)
+        computed = torch.full_like(counts, 2304 + offset)
+        replay.record(NS(num_spec_decodes=8, num_prefills=0))
+        replay.finish(mapping, used, computed, 2304)
+        torch.testing.assert_close(inputs["out"], direct["out"], rtol=0, atol=0)
+        torch.testing.assert_close(
+            inputs["conv_state"][1:9], direct["conv_state"][slots[:, 0]], rtol=0, atol=0
+        )
+        expected = original.clone()
+        for i, n in enumerate(used.tolist()):
+            if n:
+                expected[i + 1] = direct["ssm_state"][1 + i * 8 + n - 1]
+            if n > offset:
+                expected[i + 9] = direct["ssm_state"][1 + i * 8 + n - 1 - offset]
+        torch.testing.assert_close(state, expected, rtol=0, atol=0)
