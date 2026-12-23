@@ -343,11 +343,6 @@ register_hcu_ci(
 )
 register_hcu_ci(
     job="integration-smoke-gfx938",
-    target="tests/integration/lora/test_qwen3_4b_lora_switching.py",
-    est_time=1200,
-)
-register_hcu_ci(
-    job="integration-smoke-gfx938",
     target="tests/integration/models/test_qwen35_9b_smoke.py",
     est_time=900,
 )
@@ -526,6 +521,15 @@ register_hcu_ci(
     job="qwen3-protocol",
     target="tests/integration/server/test_qwen3_protocol_features.py",
     est_time=2700,
+)
+register_hcu_ci(
+    job="qwen3-protocol",
+    target="tests/integration/server/test_qwen3_fa_bi.py",
+    est_time=5400,
+    disabled=(
+        "Runs in validate-docker-image.yml against the installed gfx936 "
+        "release image. The source qwen3-protocol job uses gfx938 and Qwen3-8B."
+    ),
 )
 register_hcu_ci(
     job="qwen35-gsm8k",

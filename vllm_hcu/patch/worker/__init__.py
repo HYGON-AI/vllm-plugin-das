@@ -200,6 +200,7 @@ _MOE_FOUNDATION_CALLBACKS: tuple[_CallbackSpec, ...] = (
 
 
 _CORE_CALLBACKS: tuple[_CallbackSpec, ...] = (
+    _CallbackSpec(_adapter("core_fix", "patch_batch_invariant")),
     _CallbackSpec(_adapter("core_fix", "patch_mhc_backend")),
     _CallbackSpec(_adapter("core_fix", "patch_mhc_fused_rmsnorm")),
     _CallbackSpec(_adapter("core_fix", "patch_minimax_m3_aiter_cache")),
@@ -269,6 +270,7 @@ _OP_CALLBACKS: tuple[_CallbackSpec, ...] = (
     _CallbackSpec(_adapter("op_opt", "patch_flashmla_sparse")),
     _CallbackSpec(_adapter("op_opt", "patch_qwen4_exp_qsa_flash_attn")),
     _CallbackSpec(_adapter("op_opt", "patch_qwen3_attention")),
+    _CallbackSpec(_adapter("op_opt", "patch_qwen3_vl_pos_embed")),
     _CallbackSpec(_adapter("op_opt", "patch_fla_chunk_delta_h")),
     _CallbackSpec(_adapter("op_opt", "patch_fla_recompute_w_u")),
     _CallbackSpec(_adapter("op_opt", "patch_fla_chunk_o")),

@@ -627,6 +627,11 @@ def _install_normal_indexer_kcache_layout(
                 setattr(module, attr, _PinnedConstexprKernel(kernel, name, value))
 
 
+def installed_indexer_kcache_layout() -> str:
+    """Read the page encoding selected by the installed writers and reader."""
+    return getattr(sys.modules.get(KPOOL_MODULE), "_vllm_hcu_indexer_kcache_layout", "unknown")
+
+
 def _patch_sparse_indexer_kpool(kpool: ModuleType) -> bool:
     from vllm_hcu.v1.attention.ops.lightop_kpool_topk_transform import (
         install_lightop_kpool_topk_transform,
@@ -761,6 +766,9 @@ def _patch_sparse_indexer_kpool(kpool: ModuleType) -> bool:
     setattr(hcu_forward_hip, _KPOOL_WRAPPER_MARKER, True)
     setattr(indexer, "_vllm_hcu_original_forward_hip", original)
     setattr(indexer, "forward_hip", hcu_forward_hip)
+    # The master switch and architecture fallback have both taken effect.
+    # Changing the environment later cannot replace the installed kernels.
+    kpool._vllm_hcu_indexer_kcache_layout = "normal" if normal_layout else "preshuffle"
     setattr(indexer, _KPOOL_PATCH_MARKER, True)
     return True
 

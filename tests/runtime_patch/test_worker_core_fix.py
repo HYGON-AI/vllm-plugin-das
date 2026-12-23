@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from vllm_hcu.patch.worker.core_fix import (
+    patch_batch_invariant,
     patch_deepseek_v32_config,
     patch_gpt_oss_mlp_block,
     patch_qwen4_exp,
@@ -569,3 +570,48 @@ def test_import_callbacks_do_not_touch_runtime_registry(
     assert PATCH_REGISTRY.snapshot() == ()
     patch_gpt_oss_mlp_block.apply_to_module(module)
     assert PATCH_REGISTRY.snapshot() == ()
+
+
+@pytest.mark.parametrize(
+    "enabled, gfx936, dtype, stages, expected",
+    [
+        (True, True, torch.bfloat16, 3, 2),
+        (True, True, torch.bfloat16, 2, 2),
+        (True, True, torch.float16, 3, 3),
+        (True, True, torch.float32, 3, 3),
+        (True, False, torch.bfloat16, 3, 3),
+        (False, True, torch.bfloat16, 3, 3),
+    ],
+)
+def test_batch_invariant_bf16_default(
+    monkeypatch, enabled, gfx936, dtype, stages, expected
+):
+    tuned = {"num_stages": 4}
+
+    def select(M, N, K, dtype, default):
+        return tuned if N == 512 else default
+
+    bi = _module(
+        patch_batch_invariant.TARGET_MODULE,
+        envs=SimpleNamespace(VLLM_BATCH_INVARIANT=enabled),
+        torch=torch,
+        _get_matmul_config=select,
+    )
+    monkeypatch.setattr(patch_batch_invariant, "_on_gfx936", lambda: gfx936)
+    assert patch_batch_invariant.apply_to_module(bi) is enabled
+    assert not patch_batch_invariant.apply_to_module(bi)
+    default = {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 64,
+        "num_stages": stages,
+        "num_warps": 8,
+    }
+    assert bi._get_matmul_config(4, 128, 128, dtype, default) == {
+        **default,
+        "num_stages": expected,
+    }
+    assert default["num_stages"] == stages
+    assert bi._get_matmul_config(1, 512, 128, dtype, default) is tuned
+    other = {**default, "BLOCK_SIZE_K": 32}
+    assert bi._get_matmul_config(1, 128, 128, dtype, other) is other

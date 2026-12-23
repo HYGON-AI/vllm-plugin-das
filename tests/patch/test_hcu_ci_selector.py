@@ -88,6 +88,14 @@ def test_selector_configuration_is_valid() -> None:
     assert "accuracy-gfx936" in jobs
     assert "deepseek-tp-ep" in jobs
     assert "single-node-topology" in jobs
+    kv_requirements = jobs["kv-transfer"]["requirements"]
+    assert kv_requirements == [
+        {
+            "kind": "model",
+            "env": "VLLM_HCU_KV_TRANSFER_MODEL",
+            "relative": "Qwen/Qwen3-4B",
+        }
+    ]
 
 
 def test_v0281_contract_job_deselects_v0251_only_bootstrap_tests() -> None:
@@ -842,6 +850,74 @@ def test_distribution_requirement_is_checked_on_demand(
     ]
 
 
+@pytest.mark.parametrize("marker", ["config.json", "params.json"])
+def test_incomplete_primary_model_falls_back_in_preflight_and_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: str,
+) -> None:
+    from tests.fixtures.resources import TestResources
+    from tests.integration.model_runtime import require_model_runtime
+
+    first, second = tmp_path / "public", tmp_path / "public4"
+    relative = "qwen3/Qwen3-4B"
+    lora_env = "VLLM_HCU_LORA_BASE_MODEL"
+    kv_env = "VLLM_HCU_KV_TRANSFER_MODEL"
+    item = {"kind": "model", "env": kv_env, "relative": relative}
+    monkeypatch.delenv(kv_env, raising=False)
+    for root in (first, second):
+        (root / relative).mkdir(parents=True)
+    monkeypatch.delenv(lora_env, raising=False)
+    monkeypatch.setenv(
+        "VLLM_HCU_TEST_MODEL_ROOTS", os.pathsep.join(map(str, (first, second)))
+    )
+    monkeypatch.setattr("tests.integration.model_runtime.available_hcu_count", lambda: 1)
+
+    def smoke() -> Path:
+        return require_model_runtime(
+            TestResources(model_root=first, strict=True),
+            env_name=lora_env, relative_path=relative, label="Qwen3-4B",
+        )
+
+    def preflight() -> Path:
+        return Path(_check_requirements([item], first, (second,))[0]["path"])
+
+    # Missing everywhere must still fail, including an explicit invalid override.
+    with pytest.raises(PreflightError, match="not loadable") as missing:
+        preflight()
+    assert str((second / relative).resolve()) in str(missing.value)
+    with pytest.raises(pytest.fail.Exception, match="not a loadable"):
+        smoke()
+    (second / relative / marker).write_text("{}", encoding="utf-8")
+    assert preflight() == smoke() == (second / relative).resolve()
+    with monkeypatch.context() as overrides:
+        overrides.setenv(lora_env, str(first / relative))
+        overrides.setenv(kv_env, str(first / relative))
+        with pytest.raises(PreflightError, match="not loadable"):
+            preflight()
+        with pytest.raises(pytest.fail.Exception, match="not a loadable"):
+            smoke()
+    (first / relative / marker).write_text("{}", encoding="utf-8")
+    assert preflight() == smoke() == (first / relative).resolve()
+
+
+def test_lora_adapter_path_needs_no_base_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.fixtures.resources import TestResources
+    from tests.integration.model_runtime import require_resource_path
+
+    first, second = tmp_path / "public", tmp_path / "public4"
+    adapter = second / "lora" / "adapter"
+    adapter.mkdir(parents=True)
+    monkeypatch.setenv(
+        "VLLM_HCU_TEST_MODEL_ROOTS", os.pathsep.join(map(str, (first, second)))
+    )
+    monkeypatch.delenv("VLLM_HCU_QWEN3_4B_LORA_A", raising=False)
+    assert require_resource_path(
+        TestResources(model_root=first, strict=True),
+        env_name="VLLM_HCU_QWEN3_4B_LORA_A", relative_path="lora/adapter", label="LoRA",
+    ) == adapter.resolve()
+
+
 def test_model_requirement_searches_additional_model_roots(
     tmp_path: Path,
 ) -> None:
@@ -1438,7 +1514,6 @@ def test_non_hcu_document_does_not_add_fallback_to_classified_change() -> None:
         ],
     )
     assert {job["registry_job"] for job in jobs} == {
-        "integration-smoke-gfx938",
         "lora",
     }
     assert groups == ["lora"]
