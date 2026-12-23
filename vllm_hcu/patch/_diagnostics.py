@@ -3,6 +3,7 @@
 """Keep import identifiers intact and normalize only HCU diagnostics."""
 
 import builtins
+import copy
 import importlib
 import linecache
 import re
@@ -18,7 +19,11 @@ _BACKEND = re.compile(
 
 
 def display_path(value: object) -> str:
-    return _BACKEND.sub("<backend>", str(value))
+    try:
+        text = str(value)
+    except Exception:
+        text = "<unprintable diagnostic>"
+    return _BACKEND.sub("<backend>", text)
 
 
 def _display_arg(value: object) -> object:
@@ -37,7 +42,7 @@ def _unsafe_type(exc: BaseException) -> bool:
     return bool(_BACKEND.search(f"{cls.__module__}.{cls.__qualname__}"))
 
 
-def _compatible_error(exc: Exception) -> Exception:
+def _compatible_error(exc: BaseException) -> BaseException:
     # Custom constructors may require state not present in args. Keep a
     # catchable built-in category without running another custom constructor.
     message = display_path(exc)
@@ -49,10 +54,12 @@ def _compatible_error(exc: Exception) -> Exception:
                 return cls(message)
             except (TypeError, ValueError):
                 continue
+    if not isinstance(exc, Exception):
+        return BaseException(message)
     return RuntimeError(message)
 
 
-def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
+def _copy_error(exc: BaseException, ancestors: set[int]) -> BaseException:
     """Rebuild each visible exception with safe frames and sanitized notes."""
     try:
         error = _rebuild_error(exc, ancestors)
@@ -62,7 +69,11 @@ def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
         # Third-party constructors need not accept the original exception args.
         error = _compatible_error(exc)
     if hasattr(BaseException, "add_note"):
-        for note in getattr(exc, "__notes__", ()):
+        try:
+            notes = tuple(getattr(exc, "__notes__", ()))
+        except Exception:
+            notes = ()
+        for note in notes:
             if isinstance(note, str):
                 BaseException.add_note(error, display_path(note))
     # Copy each link separately. Reusing a traceback tail would also
@@ -96,18 +107,49 @@ def _syntax_column(text: str, column: int | None, *, end: bool = False) -> int |
     return column + shift
 
 
-def _rebuild_error(exc: Exception, ancestors: set[int]) -> Exception:
-    if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
+def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
+    if isinstance(exc, getattr(builtins, "BaseExceptionGroup", ())):
         children = [safe_cause(child, _ancestors=ancestors) for child in exc.exceptions]
         if not _unsafe_type(exc) and not _BACKEND.search(exc.message):
             return exc.derive(children)
-        return builtins.ExceptionGroup(display_path(exc.message), children)
+        return builtins.BaseExceptionGroup(display_path(exc.message), children)
+    # If only the traceback or a nested cause needs cleaning, preserve
+    # application exception classes and fields that cannot be inferred from args.
+    if not _unsafe_type(exc) and not isinstance(exc, (NameError, AttributeError, SyntaxError)):
+        if not _BACKEND.search(str(exc)) and getattr(exc, "name_from", None) is None:
+            try:
+                clone = copy.copy(exc)
+                if (
+                    clone is not exc
+                    and type(clone) is type(exc)
+                    and clone.__dict__ is not exc.__dict__
+                    and str(clone) == str(exc)
+                ):
+                    clone.__dict__.pop("__notes__", None)
+                    clone.__traceback__ = clone.__cause__ = clone.__context__ = None
+                    return clone
+            except Exception:
+                pass
+    from importlib.metadata import PackageNotFoundError
+    from subprocess import CalledProcessError
+
+    if isinstance(exc, PackageNotFoundError):
+        return PackageNotFoundError(*(display_path(arg) for arg in exc.args))
+    if isinstance(exc, CalledProcessError):
+        cmd = exc.cmd
+        if isinstance(cmd, (list, tuple)):
+            cmd = type(cmd)(_display_arg(arg) for arg in cmd)
+        else:
+            cmd = _display_arg(cmd)
+        return CalledProcessError(exc.returncode, cmd, output=exc.output, stderr=exc.stderr)
     # Keep the closest built-in category for backend-defined exceptions.
     kind = type(exc)
     if _unsafe_type(exc):
         kind = next(cls for cls in kind.__mro__ if cls.__module__ == "builtins")
     # Codec offsets index the original bytes or text. Replacing a label in
     # that payload changes the offending character (and can turn bytes into str).
+    if not isinstance(exc, Exception):
+        return kind(*(_display_arg(arg) for arg in exc.args))
     if isinstance(exc, (UnicodeDecodeError, UnicodeEncodeError)):
         return kind(display_path(exc.encoding), exc.object, exc.start, exc.end,
                     display_path(exc.reason))
@@ -169,14 +211,14 @@ def _visible_cause(exc: BaseException) -> BaseException | None:
     return None if exc.__suppress_context__ else exc.__context__
 
 
-def _clean_error(exc: Exception, ancestors: set[int] | None) -> Exception:
+def _clean_error(exc: BaseException, ancestors: set[int] | None) -> BaseException:
     # Detach every visible link. An implicit context would be overwritten
     # when raising inside an except block, so make it an explicit cause.
     seen = set(ancestors or ())
     seen.add(id(exc))
     head = tail = _copy_error(exc, seen)
     cause = _visible_cause(exc)
-    while isinstance(cause, Exception) and id(cause) not in seen:
+    while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
         tail.__cause__ = _copy_error(cause, seen)
         tail = tail.__cause__
@@ -208,8 +250,15 @@ def _unsafe_frame(tb: TracebackType) -> bool:
 
 def safe_cause(exc: BaseException, *, _ancestors: set[int] | None = None) -> BaseException:
     """Check visible causes, nested groups, notes and frame names before logging."""
-    if not isinstance(exc, Exception):
-        return exc
+    try:
+        return _scan_error(exc, _ancestors)
+    except Exception:
+        # Third-party exceptions can raise while reading suggestion metadata,
+        # formatting their message or iterating notes.
+        return _clean_error(exc, _ancestors)
+
+
+def _scan_error(exc: BaseException, _ancestors: set[int] | None) -> BaseException:
     pending = [exc]
     seen: set[int] = set()
     while pending:
@@ -243,7 +292,7 @@ def safe_cause(exc: BaseException, *, _ancestors: set[int] | None = None) -> Bas
             _BACKEND.search(str(note)) for note in getattr(current, "__notes__", ())
         ):
             return _clean_error(exc, _ancestors)
-        if isinstance(current, getattr(builtins, "ExceptionGroup", ())):
+        if isinstance(current, getattr(builtins, "BaseExceptionGroup", ())):
             pending.extend(current.exceptions)
         cause = _visible_cause(current)
         if cause is not None:

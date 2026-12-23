@@ -669,3 +669,94 @@ def test_syntax_error_exclusive_end(last_line, expected_end):
     assert error.text == "<backend> + name"
     assert (error.offset, error.end_offset) == (13, expected_end)
     assert (failure.offset, failure.end_offset) == (7, 11)
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+@pytest.mark.parametrize("case", ["package", "command"])
+def test_patch_keeps_exception_fields_when_filtering_frames(hidden, case):
+    from importlib.metadata import PackageNotFoundError
+    from subprocess import CalledProcessError
+
+    if case == "package":
+        failure = PackageNotFoundError("missing-public-provider-xyz")
+    else:
+        failure = CalledProcessError(7, ["hipcc", "op.hip"], output=b"out", stderr=b"err")
+    path = "/amd/model.py" if hidden else "/public/model.py"
+    namespace = {"failure": failure}
+    exec(compile("def apply(): raise failure", path, "exec"), namespace)
+    registry = PatchRegistry()
+    with pytest.raises(type(failure)) as caught:
+        run_patch("test.patch", "example", namespace["apply"], registry=registry)
+    error = caught.value
+    assert type(error) is type(failure)
+    assert type(error).__name__ in registry.get("test.patch").failure_reason
+    if case == "package":
+        assert error.name == "missing-public-provider-xyz"
+    else:
+        assert (error.returncode, error.cmd) == (7, ["hipcc", "op.hip"])
+        assert (error.output, error.stderr) == (b"out", b"err")
+    assert (path in "".join(traceback.format_exception(error))) is not hidden
+
+
+@pytest.mark.skipif(not hasattr(builtins, "BaseExceptionGroup"), reason="requires Python 3.11")
+def test_mixed_group_cleans_messages_and_notes():
+    from asyncio import CancelledError
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    cancelled = CancelledError("interrupted")
+    cancelled.add_note(TARGET_MODULE)
+    group = builtins.BaseExceptionGroup("mixed", [cancelled, ValueError(TARGET_MODULE)])
+    wrapper = RuntimeError("failed")
+    wrapper.__cause__ = group
+    for failure in (group, wrapper):
+        result = safe_cause(failure)
+        nested = result if failure is group else result.__cause__
+        assert isinstance(nested.exceptions[0], CancelledError)
+        assert isinstance(nested.exceptions[1], ValueError)
+        output = "".join(traceback.format_exception(result))
+        assert TARGET_MODULE not in output
+        assert "interrupted" in output and "<backend>" in output
+    assert cancelled.__notes__ == [TARGET_MODULE]
+
+
+@pytest.mark.parametrize("field", ["message", "notes", "obj"])
+def test_diagnostic_failure_does_not_mask_import_error(field):
+    class Broken(AttributeError):
+        def __str__(self):
+            if field == "message":
+                raise RuntimeError(TARGET_MODULE)
+            return "missing attribute"
+
+        @property
+        def obj(self):
+            if field == "obj":
+                raise RuntimeError(TARGET_MODULE)
+            return None
+
+    failure = Broken("missing attribute")
+    if field == "notes":
+        failure.__notes__ = 42
+
+    def fail():
+        raise failure
+
+    registry = PatchRegistry()
+    with pytest.raises(AttributeError) as caught:
+        run_patch("test.patch", "example", fail, registry=registry)
+    assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+    assert registry.get("test.patch").failure_reason
+
+
+def test_structured_failure_with_private_command_or_package():
+    from importlib.metadata import PackageNotFoundError
+    from subprocess import CalledProcessError
+
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    package = safe_cause(PackageNotFoundError(TARGET_MODULE))
+    assert isinstance(package, PackageNotFoundError)
+    assert package.name == display_path(TARGET_MODULE)
+    command = safe_cause(CalledProcessError(7, ["hipcc", TARGET_MODULE], stderr=b"failed"))
+    assert isinstance(command, CalledProcessError)
+    assert command.cmd == ["hipcc", display_path(TARGET_MODULE)]
+    assert command.returncode == 7 and command.stderr == b"failed"

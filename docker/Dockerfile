@@ -70,8 +70,17 @@ RUN wget -q "${RESOURCE_SERVER_URL}/Jenkins/CI_scripts/dtk_blas_cut_installer.sh
 ARG VLLM_VERSION
 RUN pip install --no-cache-dir ninja wheel setuptools \
     && pip install --no-cache-dir ray[data,train,tune,serve] -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \
-    && { pip install --no-cache-dir -r /opt/hcu-management.txt >/dev/null 2>&1 || { \
-        echo "Failed to install the HCU management dependency" >&2; exit 1; }; } \
+    && { log="$(pip install --no-cache-dir -r /opt/hcu-management.txt 2>&1)" || { \
+        status=$?; \
+        case "${log,,}" in \
+            *401*|*403*|*unauthorized*|*forbidden*) reason="index authentication or access denied" ;; \
+            *certificate*|*sslerror*) reason="TLS verification failed" ;; \
+            *connection*|*timed*out*|*name*resolution*) reason="index unreachable" ;; \
+            *no*matching*distribution*|*could*not*find*a*version*) reason="no matching distribution" ;; \
+            *) reason="installation failed" ;; \
+        esac; \
+        echo "HCU management dependency: $reason (pip exit $status)" >&2; exit "$status"; \
+    }; unset log; } \
     && pip install --no-cache-dir cupy \
     && pip install --no-cache-dir apache-tvm-ffi==0.1.11 -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \
     && pip install --no-cache-dir vllm==${VLLM_VERSION} \
