@@ -11,6 +11,7 @@ import traceback
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import pytest
 
@@ -378,4 +379,45 @@ def test_backend_name_on_continuation_line(monkeypatch):
     frames = traceback.extract_tb(caught.value.__traceback__)
     assert not any(frame.name == "load" for frame in frames)
     output = "".join(traceback.format_exception(caught.value))
+    assert display_path(output) == output
+
+
+@pytest.mark.parametrize("detail", ["invalid shape", f"invalid shape in {TARGET_MODULE}"])
+def test_backend_exception_type_is_detached(detail):
+    failure_type = type("WeightError", (RuntimeError,), {"__module__": TARGET_MODULE})
+    failure = failure_type(detail)
+    with (
+        patch("importlib.import_module", side_effect=failure),
+        pytest.raises(RuntimeError) as caught,
+    ):
+        import_target(TARGET_MODULE)
+    assert type(caught.value) is RuntimeError
+    output = "".join(traceback.format_exception(caught.value))
+    assert "invalid shape" in output
+    assert display_path(output) == output
+    assert type(failure).__module__ == TARGET_MODULE
+
+
+def test_nonstandard_os_error_keeps_safe_diagnostic():
+    failure = HTTPError("https://example.invalid", 404, TARGET_MODULE, {}, None)
+    with patch("importlib.import_module", side_effect=failure), pytest.raises(OSError) as caught:
+        import_target(TARGET_MODULE)
+    output = "".join(traceback.format_exception(caught.value))
+    assert "404" in output and "<backend>" in output
+    assert display_path(output) == output
+    assert "TypeError" not in output
+
+
+def test_backend_class_in_nested_cause():
+    failure_type = type("LoaderError", (ValueError,), {"__module__": TARGET_MODULE})
+    failure = RuntimeError("load failed")
+    failure.__cause__ = failure_type("bad tensor")
+    with (
+        patch("importlib.import_module", side_effect=failure),
+        pytest.raises(RuntimeError) as caught,
+    ):
+        import_target(TARGET_MODULE)
+    assert type(caught.value.__cause__) is ValueError
+    output = "".join(traceback.format_exception(caught.value))
+    assert "bad tensor" in output
     assert display_path(output) == output

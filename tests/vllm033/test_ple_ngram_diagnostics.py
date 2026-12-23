@@ -4,6 +4,7 @@
 import builtins
 import importlib
 import importlib.util
+import logging
 import sys
 import traceback
 from pathlib import Path
@@ -253,3 +254,19 @@ def test_missing_pinned_operator_suggestion(runtime, monkeypatch):
     assert caught.value.obj is None
     assert "<backend>" in output
     assert runtime["_BACKEND"].search(output) is None
+
+
+def test_ple_init_log_metadata(runtime, monkeypatch, caplog):
+    module = ModuleType("vllm.logger")
+    module.init_logger = logging.getLogger
+    monkeypatch.setitem(sys.modules, "vllm.logger", module)
+    weight = SimpleNamespace(dtype="bf16", device="cpu", is_pinned=lambda: False)
+    with caplog.at_level(logging.INFO, logger="hcu_vllm_das.qwen4.ple_ngram"):
+        runtime["log_ple_init"]("test_layer", None, None, weight)
+    record = next(
+        r for r in caplog.records if "Initialized PLE embedding test_layer" in r.getMessage()
+    )
+    line = logging.Formatter("%(name)s %(filename)s:%(lineno)d %(message)s").format(record)
+    assert "ple_ngram.py" in line
+    assert "weight_dtype=bf16" in line
+    assert runtime["_BACKEND"].search(line) is None

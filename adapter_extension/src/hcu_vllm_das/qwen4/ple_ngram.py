@@ -14,6 +14,23 @@ _PINNED = "qwen4_exp_amd_ple_ngram_embedding_pinned"
 _EMBEDDING = "qwen4_exp_amd_ple_ngram_embedding"
 
 
+def log_ple_init(prefix, config, method, weight):
+    # Log here so both the filename and logger name are backend-neutral.
+    from vllm.logger import init_logger
+
+    init_logger(__name__).info(
+        "Initialized PLE embedding %s: "
+        "quantization_config=%s, quantization_method=%s, "
+        "weight_dtype=%s, weight_device=%s, pinned=%s",
+        prefix,
+        type(config).__name__,
+        type(method).__name__,
+        weight.dtype,
+        weight.device,
+        weight.is_pinned(),
+    )
+
+
 def guard_ple_init(init):
     """Handle construction failures outside the backend-specific module."""
     @wraps(init)
