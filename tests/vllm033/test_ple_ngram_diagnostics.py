@@ -299,3 +299,74 @@ def test_lookahead_consumes_pending_ids_once(runtime, monkeypatch, sequence_para
     with pytest.raises(RuntimeError, match="lookahead"):
         runtime["forward"](layer, torch.arange(3), None, None)
     assert calls == [("test", 4, torch.float16)]
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("overlap", [False, True])
+def test_lookahead_diagnostics_after_warmup(runtime, monkeypatch, compiled, overlap):
+    package = runtime["__package__"]
+    backend = runtime["_IDS"].split("_")[2]
+    calls = []
+
+    def lookup(total_tokens):
+        calls.append(total_tokens)
+        if len(calls) == 2:
+            raise OSError(f"lib{backend}hip64.so: undefined symbol: hipMemCreate")
+        return torch.full((total_tokens, 4), float(len(calls)))
+
+    table = SimpleNamespace(
+        finalize_prefetch=lookup, sync_lookup=lambda ids: lookup(ids.shape[0]).view(-1, 2, 2),
+        embedding_method=SimpleNamespace(lookup_dtype=lambda _: torch.float32),
+    )
+    layer = SimpleNamespace(
+        _lookahead=True, layer_name="test", embedding_dim=4, use_sequence_parallel=False,
+        ngram_embedding=table,
+    )
+    ctx = SimpleNamespace(
+        cudagraph_runtime_mode="full" if overlap else "piecewise",
+        no_compile_layers={"test": SimpleNamespace(ple_embedding=layer)},
+    )
+    with monkeypatch.context() as patch:
+        def stub(name, **attrs):
+            patch.setitem(sys.modules, name, SimpleNamespace(**attrs))
+
+        stub("vllm.config", CUDAGraphMode=SimpleNamespace(PIECEWISE="piecewise"))
+        stub("vllm.distributed", get_etp_group=None)
+        stub("vllm.forward_context", get_forward_context=lambda: ctx)
+        stub("vllm.logger", init_logger=lambda _: None)
+        stub(f"vllm.models.qwen4_exp.{backend}", ple_layer=None)
+        stub("vllm.utils.torch_utils", direct_register_custom_op=lambda *a, **kw: None)
+        stub("hcu_vllm_das.environment", ple_prefetch_enabled=None)
+        stub(f"{package}.ple_{backend}", HcuQwen4NGramEmbedding=None)
+        path = Path(runtime["__file__"]).with_name("ple_prefetch.py")
+        spec = importlib.util.spec_from_file_location(f"{package}._test_prefetch", path)
+        prefetch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(prefetch)
+
+    name = f"hcu_test::finish_{compiled}_{overlap}"
+    op = torch.library.custom_op(name, mutates_args=())(prefetch._finish)
+    op.register_fake(prefetch._finish_fake)
+    monkeypatch.setattr(torch.ops.vllm, "hcu_ple_finish", op, raising=False)
+    forward = runtime["forward"]
+    if compiled:
+        forward = torch.compile(forward, backend="aot_eager", fullgraph=True)
+
+    def run():
+        layer._pending_ids = torch.ones(3, 2, dtype=torch.long)
+        layer._previous_mlp = torch.zeros(3, 4)
+        return forward(layer, torch.arange(3), None, None)
+
+    assert torch.equal(run(), torch.ones(3, 4))
+    assert layer._pending_ids is None and layer._previous_mlp is None
+    with pytest.raises(OSError) as caught:
+        run()
+    rendered = "".join(traceback.format_exception(caught.value))
+    assert "hipMemCreate" in rendered and "<backend>" in rendered
+    assert runtime["_BACKEND"].search(rendered) is None
+    # A failed compiled graph may not commit Python mutations. The preceding
+    # decoder supplies fresh IDs and MLP output before the next invocation.
+    if not compiled:
+        assert layer._pending_ids is None and layer._previous_mlp is None
+    assert torch.equal(run(), torch.full((3, 4), 3.0))
+    assert calls == [3, 3, 3]
+    assert layer._pending_ids is None and layer._previous_mlp is None

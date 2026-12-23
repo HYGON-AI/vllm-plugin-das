@@ -46,7 +46,7 @@ def guard_ple_init(init):
 
 def _dispatch(name, *args):
     try:
-        getattr(torch.ops.vllm, name)(*args)
+        return getattr(torch.ops.vllm, name)(*args)
     except Exception as exc:
         check_failure(exc)
         raise
@@ -91,10 +91,16 @@ def forward(
         if ids is None or mlp is None or ids.shape[0] != input_ids.shape[0]:
             raise RuntimeError("Missing or mismatched Qwen4Exp PLE lookahead")
         table = self.ngram_embedding
-        output = torch.ops.vllm.hcu_ple_finish(
-            ids, mlp, self.layer_name, self.embedding_dim,
-            table.embedding_method.lookup_dtype(table),
-        )
+        dtype = table.embedding_method.lookup_dtype(table)
+        # During replay the registered kernel handles failures inside the graph.
+        if torch.compiler.is_compiling():
+            output = torch.ops.vllm.hcu_ple_finish(
+                ids, mlp, self.layer_name, self.embedding_dim, dtype
+            )
+        else:
+            output = _dispatch(
+                "hcu_ple_finish", ids, mlp, self.layer_name, self.embedding_dim, dtype
+            )
         return self._sp_shard_embeddings(output) if self.use_sequence_parallel else output
 
     ngram_ids = input_ids.new_empty(
