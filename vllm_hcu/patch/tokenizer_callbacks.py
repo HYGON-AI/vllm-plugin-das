@@ -24,10 +24,47 @@ from .import_coordinator import (
 )
 
 TARGET_MODULE = "vllm.tokenizers.hf"
+MAX_TOKEN_ID_PATCH_ID = "post_import.tokenizer.max_token_id"
 KIMI_PATCH_ID = "post_import.tokenizer.kimi_k25_regex"
 DEEPSEEK_PATCH_ID = "post_import.tokenizer.deepseek_r1_distill_llama_70b"
+_MAX_TOKEN_ID_MARKER = "_hcu_max_token_id_patch_applied"
 _KIMI_MARKER = "_hcu_kimi_k25_regex_patch_applied"
 _DEEPSEEK_MARKER = "_hcu_deepseek_r1_distill_llama_70b_patch_applied"
+
+
+def apply_cached_tokenizer_max_token_id(module: ModuleType) -> bool:
+    """Backport vllm-project/vllm#59491 (GHSA-q97c-p368-75c4)."""
+
+    tokenizer_module = require_exact_module(module, TARGET_MODULE)
+    original = require_callable(
+        tokenizer_module,
+        "get_cached_tokenizer",
+        "vllm.tokenizers.hf.get_cached_tokenizer",
+    )
+    if getattr(original, _MAX_TOKEN_ID_MARKER, False):
+        return False
+
+    @functools.wraps(original)
+    def get_cached_tokenizer(tokenizer):
+        cached = original(tokenizer)
+        try:
+            vocab_size = tokenizer.vocab_size
+        except (AttributeError, NotImplementedError):
+            return cached
+
+        # Only the old count-as-ID bound can be wrong. An added token may
+        # legitimately have that exact ID, so consult the cached vocabulary.
+        if cached.max_token_id == vocab_size:
+            max_id = max(max(cached.get_vocab().values()), vocab_size - 1)
+            if max_id != cached.max_token_id:
+                # vLLM creates a fresh CachedTokenizer subclass per call.
+                # Keep its other cached properties and __reduce__ intact.
+                type(cached).max_token_id = property(lambda self: max_id)
+        return cached
+
+    setattr(get_cached_tokenizer, _MAX_TOKEN_ID_MARKER, True)
+    tokenizer_module.get_cached_tokenizer = get_cached_tokenizer
+    return True
 
 
 def _require_from_pretrained(tokenizer_class: type) -> tuple[classmethod, Any]:
@@ -329,8 +366,14 @@ def apply_deepseek_distill_tokenizer(module: ModuleType) -> bool:
 def register_tokenizer_callbacks(
     coordinator: ExactImportCoordinator = IMPORT_COORDINATOR,
 ) -> tuple[ImportRegistration, ...]:
-    """Register both wrappers in deterministic legacy-compatible order."""
+    """Patch the cache factory before the DeepSeek/Step wrapper captures it."""
 
+    max_token_id = coordinator.register_callback(
+        MAX_TOKEN_ID_PATCH_ID,
+        TARGET_MODULE,
+        apply_cached_tokenizer_max_token_id,
+        targets="vllm.tokenizers.hf.get_cached_tokenizer",
+    )
     kimi = coordinator.register_callback(
         KIMI_PATCH_ID,
         TARGET_MODULE,
@@ -346,10 +389,11 @@ def register_tokenizer_callbacks(
             "vllm.tokenizers.hf.get_cached_tokenizer",
         ),
     )
-    return kimi, deepseek
+    return max_token_id, kimi, deepseek
 
 
 __all__ = [
+    "apply_cached_tokenizer_max_token_id",
     "apply_deepseek_distill_tokenizer",
     "apply_kimi_k25_tokenizer",
     "register_tokenizer_callbacks",

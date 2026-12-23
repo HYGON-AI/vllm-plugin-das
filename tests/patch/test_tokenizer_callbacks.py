@@ -23,7 +23,9 @@ from vllm_hcu.patch.runtime_state import (
 from vllm_hcu.patch.tokenizer_callbacks import (
     DEEPSEEK_PATCH_ID,
     KIMI_PATCH_ID,
+    MAX_TOKEN_ID_PATCH_ID,
     TARGET_MODULE,
+    apply_cached_tokenizer_max_token_id,
     apply_deepseek_distill_tokenizer,
     apply_kimi_k25_tokenizer,
     register_tokenizer_callbacks,
@@ -57,6 +59,42 @@ def _tokenizer_module():
     module.CachedHfTokenizer = CachedHfTokenizer
     module.get_cached_tokenizer = lambda tokenizer: ("cached", tokenizer)
     return module, CachedHfTokenizer, calls
+
+
+@pytest.mark.parametrize(
+    ("vocab_size", "last_id", "expected"),
+    [
+        (32000, 31999, 31999),  # Dense vocabulary.
+        (32000, 31997, 31999),  # Some tokens are absent from get_vocab().
+        (32000, 32000, 32000),  # First added token.
+        (32000, 32007, 32007),  # Added tokens above the base vocabulary.
+        (None, 99, 99),  # No vocab_size property.
+    ],
+)
+def test_cached_tokenizer_max_token_id(vocab_size, last_id, expected):
+    module, _, _ = _tokenizer_module()
+
+    def get_cached_tokenizer(tokenizer):
+        # vLLM 0.28.1 creates a fresh subclass with a read-only cached bound.
+        class CachedTokenizer(type(tokenizer)):
+            @property
+            def max_token_id(self):
+                return max(last_id, getattr(tokenizer, "vocab_size", 0))
+
+            def get_vocab(self):
+                return {"first": 0, "last": last_id}
+
+        return CachedTokenizer()
+
+    module.get_cached_tokenizer = get_cached_tokenizer
+    tokenizer = SimpleNamespace()
+    if vocab_size is not None:
+        tokenizer.vocab_size = vocab_size
+    assert apply_cached_tokenizer_max_token_id(module) is True
+    assert apply_cached_tokenizer_max_token_id(module) is False
+    cached = module.get_cached_tokenizer(tokenizer)
+    assert cached.max_token_id == expected
+    assert not hasattr(tokenizer, "max_token_id")
 
 
 def test_kimi_callback_sets_regex_only_for_target_and_is_marker_idempotent():
@@ -206,9 +244,15 @@ def test_callbacks_apply_immediately_to_loaded_module_and_repeat_registration(
     first = register_tokenizer_callbacks(coordinator)
     second = register_tokenizer_callbacks(coordinator)
 
-    assert [item.status for item in first] == ["applied", "applied"]
-    assert [item.status for item in second] == ["applied", "applied"]
-    assert len(coordinator.registrations()) == 2
+    assert [item.patch_id for item in first] == [
+        MAX_TOKEN_ID_PATCH_ID,
+        KIMI_PATCH_ID,
+        DEEPSEEK_PATCH_ID,
+    ]
+    assert [item.status for item in first] == ["applied"] * 3
+    assert [item.status for item in second] == ["applied"] * 3
+    assert len(coordinator.registrations()) == 3
+    assert registry.get(MAX_TOKEN_ID_PATCH_ID).status is PatchStatus.APPLIED
     assert getattr(tokenizer_class, "_hcu_kimi_k25_regex_patch_applied")
     assert getattr(
         tokenizer_class,
@@ -254,7 +298,7 @@ def test_callbacks_arm_before_module_load_and_run_on_exact_import(
     registry = PatchRegistry()
     coordinator = ExactImportCoordinator(registry=registry)
     registrations = register_tokenizer_callbacks(coordinator)
-    assert [item.status for item in registrations] == ["armed", "armed"]
+    assert [item.status for item in registrations] == ["armed"] * 3
 
     coordinator.install()
     finder = _TokenizerFinder()
@@ -277,6 +321,7 @@ def test_callbacks_arm_before_module_load_and_run_on_exact_import(
         "_hcu_deepseek_r1_distill_llama_70b_patch_applied",
     )
     assert registry.get(KIMI_PATCH_ID).status is PatchStatus.APPLIED
+    assert registry.get(MAX_TOKEN_ID_PATCH_ID).status is PatchStatus.APPLIED
     assert registry.get(DEEPSEEK_PATCH_ID).status is PatchStatus.APPLIED
 
 
