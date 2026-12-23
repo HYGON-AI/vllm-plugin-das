@@ -23,6 +23,8 @@ DFly5 的目标模型使用 CUDA Graph，草稿模型使用 Eager，每步提议
 
 默认加载 `/model_copy/Hy4-Channel-INT4-w4a8`，最大上下文长度为 8192，最大并发序列数为 8。使用 vLLM 默认端口 8000，可追加 `--host 127.0.0.1 --port 29329` 等参数。图模式要求 gfx938 64 CU、V2 runner、AITER 和常驻显存的专家权重。
 
+脚本尊重部署环境已有的 `CUDA_VISIBLE_DEVICES`、`HIP_VISIBLE_DEVICES`、`VLLM_HOST_IP`、`NCCL_SOCKET_IFNAME` 和 `GLOO_SOCKET_IFNAME`。两种选卡变量都未设置时默认使用 0–7 卡。`start_tp8.sh` 只转发自定义算子开关，选卡和多机网络配置需要在容器环境中设置。
+
 从宿主机后台启动时，确保容器以相同路径挂载脚本目录。启动参数相同，日志写入脚本目录下的 `logs/`。
 
 ```bash

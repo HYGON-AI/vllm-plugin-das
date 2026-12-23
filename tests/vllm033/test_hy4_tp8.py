@@ -14,6 +14,11 @@ SCRIPT = Path(__file__).resolve().parents[2] / "experiments/hy4_tp8/serve_tp8.sh
     ([], False),
     (["--enforce-eager"], False),
     (["--speculative-config", '{"method": "dfly", "num_speculative_tokens": 5}'], True),
+    (["--speculative-config={\"method\":\"dfly\"}"], True),
+    (["-sc", '{"method":"dfly"}'], True),
+    (["--speculative_config.method", "dfly"], True),
+    (["--speculative-config.method=dfly"], True),
+    (["--speculative-config", '{"method": "mtp"}'], False),
 ])
 def test_installed_tp8_launch(tmp_path, options, wants_dfly):
     cli = tmp_path / "vllm"

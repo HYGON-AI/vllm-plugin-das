@@ -4,12 +4,26 @@ set -euo pipefail
 export HCU_ADAPTER_HOST=vllm
 export VLLM_PLUGINS=hcu_adapter
 required_capabilities=hy4-ct-w4a8,hy4-vl,hy4-tp8
+dfly_method_re='"method"[[:space:]]*:[[:space:]]*"dfly"'
 for ((index=1; index <= $#; index++)); do
-  if [[ "${!index}" == --speculative-config ]]; then
-    next=$((index + 1))
-    if [[ "${!next-}" =~ "method"[[:space:]]*:[[:space:]]*"dfly" ]]; then
-      required_capabilities+=,hy4-dfly
-    fi
+  option="${!index}"
+  case "$option" in
+    --speculative-config|-sc|--speculative_config)
+      next=$((index + 1))
+      value="${!next-}"
+      ;;
+    --speculative-config=*) value="${option#*=}" ;;
+    --speculative_config=*) value="${option#*=}" ;;
+    --speculative-config.method|--speculative_config.method)
+      next=$((index + 1))
+      value="${!next-}"
+      ;;
+    --speculative-config.method=*|--speculative_config.method=*) value="${option#*=}" ;;
+    *) continue ;;
+  esac
+  if [[ "$value" =~ $dfly_method_re || "$value" == dfly ]]; then
+    required_capabilities+=,hy4-dfly
+    break
   fi
 done
 export HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES="$required_capabilities"
@@ -17,10 +31,7 @@ export HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS=das_hcu_hy4_tp8
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_HCU_USE_CUSTOM_OPS="${VLLM_HCU_USE_CUSTOM_OPS-1}"
-export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
-export VLLM_HOST_IP=127.0.0.1
-export NCCL_SOCKET_IFNAME=lo
-export GLOO_SOCKET_IFNAME=lo
+export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}}"
 export GPU_MAX_HW_QUEUES=4
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128
 export TOKENIZERS_PARALLELISM=false
