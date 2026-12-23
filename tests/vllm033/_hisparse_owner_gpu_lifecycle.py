@@ -68,19 +68,21 @@ def hip():
         else:
             reason = "dynamic loader failure"
         message = f"Cannot load the HIP runtime: {reason}"
-        # Keep actionable system ABI details without echoing private paths.
+        # Keep SONAMEs, missing symbols and ABI versions, never complete paths.
         import re
 
-        tokens = re.findall(
-            r"\b(?:lib(?:numa|elf|stdc\+\+|gcc_s|c|m|drm|hsa-runtime64|z|tinfo|ffi|"
-            r"pthread|dl|gomp|atomic|unwind|pciaccess)\.so(?:\.\d+)*"
-            r"|(?:GLIBCXX|GLIBC|CXXABI|GCC)_[0-9]+(?:\.[0-9]+)+"
-            r"|hip(?:MemAddressReserve|MemAddressFree|MemCreate|MemRelease|MemMap|"
-            r"MemUnmap|MemSetAccess|HostMalloc|HostFree|HostRegister|HostUnregister|"
-            r"HostGetDevicePointer|DeviceGetPCIBusId|DevicePrimaryCtxRetain|"
-            r"CtxSetCurrent|GetDevice|SetDevice|Malloc|Free|Memcpy|Init))\b",
+        fields = re.findall(
+            r"(?:(?<![\w+.-])([a-z0-9_][\w+.-]*\.so(?:\.[0-9]+)*)"
+            r"|(?:undefined symbol|symbol not found)\s*:\s*['\"\x60]?([a-z_$][\w$@.]*)"
+            r"|\bversion\s+['\"\x60]([\w.-]+)"
+            r"|(?<![\w/.-])([a-z][a-z0-9_]*_[0-9]+(?:\.[0-9]+)*))"
+            r"(?=$|[\s,;:'\")\x60])",
             str(exc),
+            flags=re.IGNORECASE | re.ASCII,
         )
+        # Filter backend labels even when embedded in a name or separated by punctuation.
+        private = re.compile(r"a[_.-]?m[_.-]?d|d[_.-]?c[_.-]?u", re.IGNORECASE)
+        tokens = [token for row in fields for token in row if token and not private.search(token)]
         if tokens:
             message += " (" + ", ".join(dict.fromkeys(tokens)) + ")"
         if exc.errno is not None:
