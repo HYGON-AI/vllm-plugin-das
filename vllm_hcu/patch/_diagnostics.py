@@ -430,6 +430,8 @@ def _unsafe_frame(tb: TracebackType) -> bool:
     # linecache can invoke a custom loader's get_source(). A failed lookup
     # must not replace the patch failure or leak the loader's diagnostic.
     try:
+        # Match traceback's cache validation before trusting the source line.
+        linecache.checkcache(code.co_filename)
         return bool(start) and any(
             _BACKEND.search(linecache.getline(code.co_filename, number, tb.tb_frame.f_globals))
             for number in range(start, (end or start) + 1)
