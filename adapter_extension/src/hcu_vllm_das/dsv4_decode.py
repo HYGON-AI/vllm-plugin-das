@@ -26,6 +26,7 @@ _dp_resume = None
 _dp_wake = None
 _dp_sleep = None
 _IDLE_PREFILL = "_hcu_dsv4_idle_prefill"
+_IDLE_EPOCH = "_hcu_dsv4_idle_epoch"
 
 
 def _uses_decode_scheduler(cfg):
@@ -76,17 +77,19 @@ class _IdleBurst:
         self._arrivals = {}
         self.shortest = self.longest = 0
         self.rank_depth = 0
+        self.epoch = None
         self.residents = frozenset(residents)
         loop = asyncio.get_running_loop()
         start = loop.time()
         self.last_arrival = start
-        self.deadline = start + 0.060
-        self.idle_limit = start + 0.600
+        window = 0.600 if self.residents else _idle_burst_ms(engine.vllm_config) / 1000
+        self.idle_limit = start + window
+        self.deadline = min(start + 0.060, self.idle_limit)
         self.drain_deadline = start + grace
         if self.residents:
             self._timer = loop.call_at(min(self.deadline, self.drain_deadline), self._release)
         else:
-            self._timer = loop.call_later(0.012, self._check)
+            self._timer = loop.call_later(min(0.012, window), self._check)
 
     def _check(self):
         if self.ready.is_set():  # A pause already released this burst.
@@ -122,6 +125,10 @@ class _IdleBurst:
         # Snapshot once before any waiter can charge its rank.
         self.rank_depth = _idle_rank_depth(
             self.engine, self.count, self.shortest, self.longest)
+        client = self.engine.engine_core
+        if self.rank_depth and hasattr(client, "call_utility_all_async"):
+            self.epoch = getattr(client, "_dsv4_next_epoch", 0) + 1
+            client._dsv4_next_epoch = client._dsv4_idle_epoch = self.epoch
         self._finish()
 
     def _finish(self):
@@ -177,6 +184,14 @@ class _IdleBurst:
                 self._after_cancel()
 
 
+def _idle_burst_ms(cfg):
+    extra = getattr(cfg, "additional_config", None)
+    limit = extra.get("dsv4_idle_burst_ms", 600) if isinstance(extra, dict) else 600
+    if type(limit) is not int or not 0 <= limit <= 600:
+        raise ValueError("Expected dsv4_idle_burst_ms between 0 and 600")
+    return limit
+
+
 def _decode_grace_ms(cfg):
     extra = getattr(cfg, "additional_config", None)
     if not isinstance(extra, dict):
@@ -190,7 +205,7 @@ def _decode_grace_ms(cfg):
 def _new_burst(engine, tokens):
     active = engine.engine_core.reqs_in_flight
     if not active:
-        return _IdleBurst(engine)
+        return _IdleBurst(engine) if _idle_burst_ms(engine.vllm_config) else None
     if len(active) > 8 or tokens <= 8192:
         return None
 
@@ -252,6 +267,33 @@ async def _rollback_dispatch(client, rid, *, already_aborted):
             client.streaming_reqs.discard(rid)
 
 
+def _expire_idle(core, epoch):
+    scheduler = core.scheduler
+    scheduler._dsv4_expired_epoch = max(getattr(scheduler, "_dsv4_expired_epoch", 0), epoch)
+
+
+def _end_idle_wave(client, epoch):
+    # A new ADD can land on any rank. Notify once per overlapping wave,
+    # without delaying ADD or introducing a collective on each decode step.
+    client._dsv4_idle_epoch = None
+    if not client.reqs_in_flight:
+        return
+
+    async def notify():
+        try:
+            await client.call_utility_all_async("dsv4_expire_idle", epoch)
+        except Exception:
+            from vllm.v1.engine.async_llm import logger
+            logger.warning("Failed to expire DP idle prefill hint", exc_info=True)
+
+    tasks = getattr(client, "_dsv4_notifications", None)
+    if tasks is None:
+        tasks = client._dsv4_notifications = set()
+    task = asyncio.create_task(notify())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
 def _send_with_idle_depth(send):
     """Sanitize the reserved field at the last common ADD, including n > 1."""
     @wraps(send)
@@ -266,15 +308,21 @@ def _send_with_idle_depth(send):
 
         params = request.sampling_params
         extra = params.extra_args if params is not None else None
-        if _idle_depth or (extra and _IDLE_PREFILL in extra
+        epoch = getattr(client, "_dsv4_idle_epoch", None)
+        if epoch and not _idle_depth:
+            _end_idle_wave(client, epoch)
+        if _idle_depth or (extra and (_IDLE_PREFILL in extra or _IDLE_EPOCH in extra)
                            and _uses_decode_scheduler(client.vllm_config)):
             # Never mutate caller-owned parameters or the output processor's copy.
             request = copy(request)
             request.sampling_params = copy(params)
             clean = dict(extra or {})
             clean.pop(_IDLE_PREFILL, None)
+            clean.pop(_IDLE_EPOCH, None)
             if _idle_depth:
                 clean[_IDLE_PREFILL] = _idle_depth
+                if epoch:
+                    clean[_IDLE_EPOCH] = epoch
             request.sampling_params.extra_args = clean or None
         try:
             return await send(client, request)
@@ -343,8 +391,6 @@ class _DPControl:
         try:
             if clear:
                 await engine.renderer.clear_mm_cache_async()
-            if mode is not None:
-                await _settle_pending(engine, mode)
             await self.lock.acquire()
         except BaseException:
             self.preparing.pop(ticket, None)
@@ -353,6 +399,10 @@ class _DPControl:
 
         async def complete():
             try:
+                # Aborting an admitted request is irreversible. Do it only
+                # once the control task also owns the corresponding RPC.
+                if mode is not None:
+                    await _settle_pending(engine, mode)
                 return await rpc()
             finally:
                 self.preparing.pop(ticket, None)
@@ -378,6 +428,35 @@ class _DPControl:
         if not task.cancelled() and (error := task.exception()) is not None:
             from vllm.v1.engine.async_llm import logger
             logger.warning("DP control failed after caller cancellation", exc_info=error)
+
+
+def _core_admission(core):
+    """Read the actual Core policy, including a failed post-pause cleanup."""
+    if core.reject_new_requests:
+        return "reject"
+    return "keep" if core.is_scheduler_paused() else "running"
+
+
+async def _sync_admission(control, mode):
+    from vllm.v1.engine.async_llm import logger
+
+    client = control.client
+    try:
+        policies = await client.call_utility_all_async("dsv4_admission_policy")
+    except Exception:
+        logger.warning("Could not query DP admission after pause failure", exc_info=True)
+        return
+    if len(policies) != len(client.core_engines) or not policies or not all(
+            policy == policies[0] for policy in policies):
+        # No global decision is safe. Require an explicit successful
+        # recovery before accepting new requests across a split DP group.
+        control.committed = "abort"
+        logger.error("DP ranks disagree on admission after pause failure")
+    elif policies[0] == "reject":
+        if control.committed not in ("wait", "abort"):
+            control.committed = mode if mode != "keep" else "abort"
+    elif policies[0] in ("keep", "running"):
+        control.committed = "keep" if policies[0] == "keep" else None
 
 
 def _control(client):
@@ -416,7 +495,13 @@ def _pause_bursts(pause):
         control = _control(client)
 
         async def rpc():
-            await client.pause_generation_async(mode=mode, clear_cache=clear_cache)
+            try:
+                await client.pause_generation_async(mode=mode, clear_cache=clear_cache)
+            except Exception:
+                # DP applies its pause before the asynchronous device/cache
+                # cleanup. A failed RPC does not imply a rollback on Core.
+                await _sync_admission(control, mode)
+                raise
             control.committed = mode
 
         await control.run(engine, rpc, mode=mode, clear=clear_cache, pause=True)
@@ -510,6 +595,8 @@ def _align_idle_burst(add):
 
             dispatching = True
             depth = burst.rank_depth if burst is not None and request.sampling_params else 0
+            if depth and burst.epoch != getattr(client, "_dsv4_idle_epoch", None):
+                depth = 0  # An unrelated ADD arrived while waiters were resuming.
             await client.add_request_async(request, _idle_depth=depth)
         except BaseException:
             current = processor.request_states.get(rid)
@@ -570,6 +657,7 @@ def ll_capacity(max_num_tokens, extra=None):
 
 
 def use_auto(cfg):
+    _idle_burst_ms(cfg)
     _decode_grace_ms(cfg)
     extra = getattr(cfg, "additional_config", None)
     if not isinstance(extra, dict) or "dsv4_all2all_backend" not in extra:
@@ -672,7 +760,10 @@ def check_health():
     if _dp_route is not None:
         from vllm.v1.engine.core_client import DPLBAsyncMPClient
         from vllm.v1.engine.async_llm import AsyncLLM
-        if (DPLBAsyncMPClient.get_core_engine_for_request is not _dp_route
+        from vllm.v1.engine.core import DPEngineCoreProc
+        if (getattr(DPEngineCoreProc, "dsv4_admission_policy", None) is not _core_admission
+                or getattr(DPEngineCoreProc, "dsv4_expire_idle", None) is not _expire_idle
+                or DPLBAsyncMPClient.get_core_engine_for_request is not _dp_route
                 or AsyncLLM._add_request is not _dp_add
                 or AsyncLLM.pause_generation is not _dp_pause
                 or AsyncLLM.resume_generation is not _dp_resume
@@ -707,6 +798,13 @@ def activate(context):
         if os.getenv("HCU_VLLM_DSV4_EXACT_DP_LOAD") == "1":
             from vllm.v1.engine.core_client import DPLBAsyncMPClient
             from vllm.v1.engine.async_llm import AsyncLLM
+            from vllm.v1.engine.core import DPEngineCoreProc
+
+            if (getattr(DPEngineCoreProc, "dsv4_admission_policy", _core_admission) is not _core_admission
+                    or getattr(DPEngineCoreProc, "dsv4_expire_idle", _expire_idle) is not _expire_idle):
+                raise ExtensionCommitError("Refusing to replace a foreign DP utility")
+            DPEngineCoreProc.dsv4_admission_policy = _core_admission
+            DPEngineCoreProc.dsv4_expire_idle = _expire_idle
             _dp_send = _send_with_idle_depth(DPLBAsyncMPClient.add_request_async)
             DPLBAsyncMPClient.add_request_async = _dp_send
             _dp_pause = _pause_bursts(AsyncLLM.pause_generation)
