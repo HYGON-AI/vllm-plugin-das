@@ -89,4 +89,11 @@ def make_attention(*args, **kwargs):
     from hcu_adapter.kernels.vllm_sparse_flashmla_dtk import HcuSparseFlashMLABackend
     if issubclass(base, HcuSparseFlashMLABackend):
         kwargs['attn_backend'] = wrap_backend(base)
+        import os
+        if os.getenv("HCU_VLLM_HY4_PACK_KV") == "1":
+            from .hy4_pack_kv import packed_attention
+            MLAAttention = packed_attention(MLAAttention)
+        if os.getenv("HCU_VLLM_HY4_DIRECT_QUERY") == "1":
+            from .hy4_direct_query import direct_attention
+            MLAAttention = direct_attention(MLAAttention)
     return MLAAttention(*args, **kwargs)

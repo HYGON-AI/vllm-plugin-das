@@ -229,6 +229,9 @@ def install_fused_routing(model):
             continue
         router = runner.router
         router._validate_eplb_state()
+        if os.getenv('HCU_VLLM_HY4_PCP_ROUTING') == '1':
+            from ..hy4_fused_routing import attach_pcp_r16
+            attach_pcp_r16(router)
         method.moe_kernel.eplb = router.eplb_state
         router._hy4_mega_kernel = method.moe_kernel
         if not hasattr(router, '_hy4_mega_native_select'):

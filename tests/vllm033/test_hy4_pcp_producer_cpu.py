@@ -362,3 +362,65 @@ def test_request_and_sampling_max_tokens_cannot_diverge():
     req.sampling_params.max_tokens = 2
     with pytest.raises(ValueError, match="max_tokens=1"):
         validate_prefill_only_request(req)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_pcp_prompt_rpc_preserves_distinct_cached_tokens(monkeypatch, enabled):
+    import pickle
+    from types import SimpleNamespace
+
+    from hcu_vllm_das.models.hy4_standard.pcp_scheduler import HYV4PCPProducerScheduler
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    # Matching prefix endpoints alone do not establish identical cache contents.
+    prompts = [[1] * 4096 + [i] for i in range(3)]
+    prompts[-1][123] = 2
+    requests = [
+        NewRequestData(
+            req_id=str(i), prompt_token_ids=ids, prefill_token_ids=ids.copy(),
+            mm_features=[], sampling_params=None, pooling_params=None,
+            block_ids=([],), num_computed_tokens=4096, lora_request=None,
+        )
+        for i, ids in enumerate(prompts)
+    ]
+    output = SimpleNamespace(scheduled_new_reqs=requests)
+    monkeypatch.setattr(Scheduler, "schedule", lambda self, throttle: output)
+    monkeypatch.setenv("HCU_VLLM_HY4_PACK_PROMPTS", str(int(enabled)))
+    scheduler = object.__new__(HYV4PCPProducerScheduler)
+    scheduler.use_v2_model_runner = True
+    original = pickle.dumps(output)
+    wire = pickle.dumps(scheduler.schedule())
+    if enabled:
+        assert len(wire) < len(original)
+    else:
+        assert wire == original
+    for req, ids in zip(pickle.loads(wire).scheduled_new_reqs, prompts, strict=True):
+        assert type(req) is NewRequestData
+        assert req.prompt_token_ids == req.prefill_token_ids == ids
+        assert req.prompt_token_ids is not req.prefill_token_ids
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_typed_prefill_round_trip(shared):
+    import pickle
+    from array import array
+
+    from hcu_vllm_das.models.hy4_standard.typed_tokens import compact_prefill_tokens
+    from vllm.v1.core.sched.output import NewRequestData
+
+    ids = list(range(100000, 104096))
+    req = NewRequestData(
+        req_id="0", prompt_token_ids=ids, prefill_token_ids=ids if shared else ids.copy(),
+        mm_features=[], sampling_params=None, pooling_params=None,
+        block_ids=([],), num_computed_tokens=0, lora_request=None,
+    )
+    requests = [req]
+    compact_prefill_tokens(requests)
+    wire = pickle.dumps(requests[0])
+    assert len(wire) < len(pickle.dumps(req))
+    restored = pickle.loads(wire)
+    assert req.prompt_token_ids is ids
+    assert isinstance(restored.prompt_token_ids, array)
+    assert list(restored.prompt_token_ids) == list(restored.prefill_token_ids) == ids
+    assert (restored.prompt_token_ids is restored.prefill_token_ids) is shared
