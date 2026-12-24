@@ -3876,6 +3876,9 @@ class MooncakeConnectorWorker:
         if not pull_metas:
             return
         pending = set(pull_metas)
+        # Classify the whole route, not just IDs left after a CONTINUE.
+        # A mixed KDA pull must still satisfy the full ACK contract.
+        cleanup_only = not any(any(p.local_block_ids) for p in pull_metas.values())
         # Bind the request to the fan-out selected for this engine. A TP1
         # consumer can support both widths, but it must never advertise both
         # on one pull, even if bootstrap returned only the first worker.
@@ -4007,10 +4010,17 @@ class MooncakeConnectorWorker:
         except zmq.ContextTerminated:
             logger.debug("ZMQ context terminated, exiting Mooncake receiver thread.")
         except Exception as e:
+            self.xfer_stats.record_failed_recv()
+            if cleanup_only and isinstance(e, (OSError, asyncio.TimeoutError, zmq.ZMQError)):
+                # No destination was advertised. P either processed the release
+                # already or will expire the source in fetch_finished_sending_reqs.
+                logger.warning(
+                    "Mooncake release notification failed for engine %s at %s, requests %s: %r",
+                    first.remote_engine_id, worker_addr, pending, e,
+                )
+                return
             logger.error("MooncakeXferMetadata transfer failed for %s: %s", pending, e)
             self._fail_pull_metas({rid: pull_metas[rid] for rid in pending}, str(e))
-            self.xfer_stats.record_failed_recv()
-            return
 
     def _glm53_pull(self, producer_tp: int | None = None) -> bool:
         """Check worker capability or the selected producer on a TP1 decoder."""

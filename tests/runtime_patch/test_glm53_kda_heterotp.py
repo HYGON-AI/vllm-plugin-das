@@ -767,6 +767,128 @@ def _kda_sender(mooncake, monkeypatch, failure=None):
     return worker, meta, reply, replies
 
 
+@pytest.mark.parametrize("width", [1, 2, 4])
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("fault", ["timeout", "again", "disconnect"])
+def test_independent_release_transport_failure_does_not_poison_live_route(
+    mooncake, monkeypatch, width, live, fault, caplog,
+):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, MagicMock
+    from tests.runtime_patch.test_hcu_mooncake_contract import _drain_bootstrap
+
+    worker, _ = _pull_receiver(mooncake, monkeypatch, width)
+    pcp = 8 // width if width > 1 else 1
+    worker._pending_bootstrap_queries = {}
+    worker._remote_agents = {
+        ("engine", route): mooncake.HCUEngineEntry(
+            "engine", {i * pcp: {0: f"{route}-{i}"} for i in range(width)}, pcp_size=pcp,
+        ) for route in ("a", "b")
+    }
+    # Only A's first producer fails. Both routes use the same engine ID.
+    a = mooncake.PullReqMeta("a", "x", [[], [0]] if live else [[]], "engine", "a")
+    b = mooncake.PullReqMeta("b", "y", [[2]], "engine", "b")
+    sent = {}
+
+    def socket(ctx, address, *args, **kwargs):
+        sock = MagicMock()
+
+        async def send(data):
+            request = msgspec.msgpack.decode(data, type=mooncake.MooncakeXferMetadata)
+            sent[address] = set(request.req_blocks)
+            if address == "a-0" and fault == "disconnect":
+                raise ConnectionResetError("connection lost")
+            sock.recv.return_value = msgspec.msgpack.encode(mooncake.MooncakeXferResponse(
+                mooncake.MooncakeXferResponseStatus.FINISH, ok_reqs=list(request.req_blocks),
+            ))
+
+        sock.send = send
+        sock.recv = AsyncMock()
+        if address == "a-0":
+            sock.recv.side_effect = mooncake.zmq.Again() if fault == "again" else TimeoutError("no reply")
+        return nullcontext(sock)
+
+    async def run():
+        monkeypatch.setattr(mooncake, "make_zmq_socket", socket)
+        await worker._start_load_kv({"engine": {"a": a, "b": b}})
+        await _drain_bootstrap(worker)
+        assert sent == {f"{r}-{i}": {r} for r in ("a", "b") for i in range(width)}
+        worker.xfer_stats.record_failed_recv.assert_called_once()
+        assert a.pull_tasks_count == 1 and b.pull_tasks_count == 0
+        assert worker.finished_recving_reqs == {"b"}
+        if live:
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="KV receive failed"):
+                    await worker.fetch_finished_recving_reqs()
+        else:
+            assert await worker.fetch_finished_recving_reqs() == {"b"}
+            assert not await worker.fetch_finished_recving_reqs()
+            assert "a-0" in caplog.text
+
+    asyncio.run(run())
+
+
+def test_mixed_kda_timeout_after_live_ack_is_not_a_release_only_batch(mooncake, monkeypatch):
+    worker, socket = _pull_receiver(mooncake, monkeypatch, 2)
+    pulls = {
+        rid: mooncake.PullReqMeta(rid, rid, blocks, "engine", "addr",
+                                  pull_tasks_count=2, producer_tp_size=2)
+        for rid, blocks in (("live", [[1]]), ("release", []))
+    }
+    socket.recv.side_effect = [
+        msgspec.msgpack.encode(mooncake.MooncakeXferResponse(
+            mooncake.MooncakeXferResponseStatus.CONTINUE, ok_reqs=["live"],
+        )),
+        TimeoutError("missing final response"),
+    ]
+    asyncio.run(worker.receive_kv_from_single_worker("p0", pulls))
+    assert pulls["live"].pull_tasks_count == 1
+    assert not worker.finished_recving_reqs
+    with pytest.raises(RuntimeError, match="missing final response"):
+        asyncio.run(worker.fetch_finished_recving_reqs())
+
+
+@pytest.mark.parametrize("lost", ["notification", "reply"])
+def test_kda_release_timeout_reclaims_producer_once(mooncake, monkeypatch, lost):
+    producer, template, reply, replies = _kda_sender(mooncake, monkeypatch)
+    producer.reqs_need_send.pop("y")
+    source = producer.reqs_need_send["x"]
+    source.expire_time = float("inf")
+    receiver, socket = _pull_receiver(mooncake, monkeypatch, 4)
+    receiver.glm53_kda_layouts = template.glm53_kda_layouts
+    receiver.kv_caches_base_addr = template.kv_caches_base_addr
+    receiver.block_len_per_layer = template.block_lens
+    receiver.kv_block_len_per_layer = template.kv_block_lens
+    receiver.registered_layer_names = template.registered_layer_names
+    receiver.registered_layer_indices = template.registered_layer_indices
+    receiver.registered_group_indices = template.registered_group_indices
+    receiver.num_blocks_per_layer = template.num_blocks_per_layer
+    pull = mooncake.PullReqMeta("a", "x", [], "engine", "a", pull_tasks_count=4, producer_tp_size=4)
+
+    async def send(data):
+        if lost == "reply":
+            meta = producer._xfer_meta_decoder.decode(data)
+            await producer.send_kv_to_decode(b"id", SimpleNamespace(send_multipart=reply), meta)
+            assert replies[0].ok_reqs == ["a"]
+
+    async def run():
+        socket.send.side_effect = send
+        socket.recv.side_effect = mooncake.zmq.Again()
+        await receiver.receive_kv_from_single_worker("a-0", {"a": pull})
+        assert not await receiver.fetch_finished_recving_reqs()
+        assert not await receiver.fetch_finished_recving_reqs()
+        if lost == "notification":
+            assert not await producer.fetch_finished_sending_reqs()
+            source.expire_time = 0
+        assert await producer.fetch_finished_sending_reqs() == {"px"}
+        assert not await producer.fetch_finished_sending_reqs()
+        assert not producer.reqs_need_send
+        producer.engine.batch_transfer_sync_write.assert_not_called()
+        assert producer.xfer_stats.record_kv_expired_req.call_count == int(lost == "notification")
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("producer_tp,dp", [(4, 8), (1, 8), (1, 1)])
 @pytest.mark.parametrize("case", ["unregistered", "ready", "mixed"])
 def test_preallocation_abort_never_reaches_decode_scheduler(
