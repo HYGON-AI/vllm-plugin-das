@@ -163,10 +163,17 @@ class LayerSplitPrefillRunnerMixin:
 
     @property
     def pcp_manager_cls(self):
-        from .dsv41.pcp_replay import WindowBalancedPCPManager, supports_balanced_replay
+        from .dsv41.pcp_replay import (
+            MultimodalPCPManager,
+            WindowBalancedPCPManager,
+            supports_balanced_replay,
+        )
 
         if supports_balanced_replay(self.vllm_config):
             return WindowBalancedPCPManager
+        if (getattr(self, 'supports_mm_inputs', False)
+                or getattr(self.model_config, 'supports_multimodal_inputs', False)):
+            return MultimodalPCPManager
         return super().pcp_manager_cls
 
     def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras):

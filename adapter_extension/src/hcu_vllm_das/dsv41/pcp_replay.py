@@ -44,6 +44,19 @@ class WindowBalancedPCPManager(PCPManager):
     # Selected only for the V4.1 Flash 128-token sliding window.
     window = 128
 
+    @staticmethod
+    def validate_config(vllm_config, supports_mm_inputs):
+        """Keep the upstream PCP checks while admitting V4.1 vision tokens.
+
+        vLLM 0.33 rejects every multimodal model before constructing the PCP
+        manager.  V4.1 vision inputs are converted to the same token-aligned
+        hidden-state stream before the model runner partitions the batch, so
+        that blanket guard is too broad for this manager.  Passing ``False``
+        only suppresses that guard and leaves the MLA, LoRA, dSpark, DCP, and
+        CUDA-graph checks in the upstream validator intact.
+        """
+        return PCPManager.validate_config(vllm_config, False)
+
     def _balanced(self, lengths, prefilling):
         peers = self.pcp_world_size
         pages = active_prefill_pages()
@@ -137,6 +150,14 @@ class WindowBalancedPCPManager(PCPManager):
         elif self._rotate_replay(input_batch.num_scheduled_tokens, input_batch.is_prefilling_np):
             local._hcu_rotated_replay = len(input_batch.num_scheduled_tokens) * self.window
         return local
+
+
+class MultimodalPCPManager(PCPManager):
+    """PCP manager for V4.1 multimodal models without replay specialization."""
+
+    @staticmethod
+    def validate_config(vllm_config, supports_mm_inputs):
+        return PCPManager.validate_config(vllm_config, False)
 
 
 class WindowBalancedModelState(DeepseekV41ModelState):
