@@ -87,6 +87,15 @@ def hcu_platform_plugin() -> str:
         try:
             ensure_vllm_compatible()
             _apply_platform_preserving_role()
+            # Only combined builds have the optional prefill provider.
+            # Probe its package without importing Triton or native kernels.
+            from importlib.util import find_spec
+
+            provider = find_spec("vllm_hcu.gfx936_fusions")
+            if provider is not None and provider.origin is not None:
+                from vllm_hcu.patch.platform.prompt_pack import register
+
+                register()
         except Exception as exc:
             # The audited target vLLM invokes every platform plugin once inside a broad
             # exception-swallowing activation probe and invokes the selected
