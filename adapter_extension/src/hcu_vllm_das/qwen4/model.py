@@ -38,8 +38,12 @@ from vllm.models.qwen4_exp import (  # noqa: E402, F401
 import vllm as _vllm
 from packaging.version import Version as _Version
 if current_platform.is_rocm() and _Version(_vllm.__version__).release[:2] == (0, 33):
-    from .compat033_qsa import install as _install_compat033_qsa
-    _install_compat033_qsa()
+    import os as _os
+    # The opt-in W8A8 FP8 QSA provider replaces the compat033 QSA class and
+    # supports e5m2 on gfx936; keep the legacy e4m3 QSA path as the default.
+    if _os.environ.get("VLLM_HCU_QWEN4_W8A8_QSA") != "1":
+        from .compat033_qsa import install as _install_compat033_qsa
+        _install_compat033_qsa()
     from .compat033_weights import install as _install_compat033_weights
     _install_compat033_weights()
     from .compat033_mtp_padding import install as _install_mtp_padding
