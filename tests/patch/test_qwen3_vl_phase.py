@@ -81,7 +81,7 @@ def test_phase_admission(monkeypatch):
         cache_config=NS(block_size=128),
         lora_config=None,
     )
-    monkeypatch.setattr(launcher, "activate_worker", lambda device: None)
+    monkeypatch.setattr(launcher, "activate_worker", lambda device, **kwargs: None)
     for obj, key, value in (
         (config.model_config.hf_config, "model_type", "llama"),
         (config.model_config, "dtype", torch.float16),
@@ -100,3 +100,17 @@ def test_phase_admission(monkeypatch):
     with pytest.raises(ValueError, match="bundled"):
         launcher.prepare_qwen3_vl(config, 0)
     assert os.environ[launcher.LIBPATH] == "explicit"
+
+
+def test_checkpoint_repack_reuses_existing_storage():
+    layer = torch.nn.Linear(8, 16, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        packed = torch.zeros(8, 16, dtype=layer.weight.dtype)
+        layer.register_buffer("_qwen3_vl_kn", packed, persistent=False)
+    phase.pack_projection(layer)
+    assert layer._qwen3_vl_kn is packed
+    torch.testing.assert_close(packed, layer.weight.T)
+    assert "_qwen3_vl_kn" not in layer.state_dict()
+    layer.weight = torch.nn.Parameter(torch.ones(16, 7, dtype=torch.bfloat16))
+    with pytest.raises(RuntimeError, match="Incompatible Qwen3-VL"):
+        phase.refresh_projections(layer)

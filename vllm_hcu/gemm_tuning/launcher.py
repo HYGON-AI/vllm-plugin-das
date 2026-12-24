@@ -84,7 +84,7 @@ def _release(private):
     private.cleanup()
 
 
-def activate_worker(device):
+def activate_worker(device, *, owner=None):
     """Install a process-local profile after device selection, before model loading."""
     if LIBPATH in os.environ or PROFILE in os.environ:
         return
@@ -105,12 +105,16 @@ def activate_worker(device):
     # The worker already owns a HIP context. No child process or GPU probe needed.
     private = _prepare()
     if private is not None:
-        # Keep the directory alive until this worker exits, including mp workers
-        # that terminate via os._exit. Forked children must not clean it up.
-        Finalize(None, _release, args=(private,), exitpriority=-10)
+        # Shutdown invokes this handle explicitly. GC and multiprocessing exit
+        # are fallbacks. Finalize is one-shot and ignores forked children.
+        try:
+            return Finalize(owner, _release, args=(private,), exitpriority=-10)
+        except BaseException:
+            _release(private)
+            raise
 
 
-def prepare_qwen3_vl(config, device):
+def prepare_qwen3_vl(config, device, *, owner=None):
     """Reject unsupported opt-ins before allocating a second set of weights."""
     import torch
     from vllm import envs
@@ -146,9 +150,10 @@ def prepare_qwen3_vl(config, device):
             "qwen3_vl_phase_gemm requires the bundled profile. Unset "
             "ROCBLAS_TENSILE_LIBPATH and VLLM_HCU_GEMM_PROFILE."
         )
-    activate_worker(device)
-    if LIBPATH not in os.environ:
+    cleanup = activate_worker(device, owner=owner)
+    if cleanup is None:
         raise RuntimeError(
             "qwen3_vl_phase_gemm requires gfx946, 96 CU and the matching DTK 1222 tables"
         )
     LOG.info("Qwen3-VL phase GEMM enabled: native text M <= 256, packed NT otherwise")
+    return cleanup

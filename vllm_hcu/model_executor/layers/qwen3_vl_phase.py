@@ -11,7 +11,36 @@ VISION_SHAPES = frozenset({(3456, 1152), (4304, 1152), (1152, 4304)})
 MAX_NATIVE_ROWS = 256
 
 
+@torch.inference_mode()
+def _refresh_projection(layer: torch.nn.Module, packed: Tensor) -> None:
+    weight = layer.weight
+    if (
+        weight.ndim != 2
+        or weight.T.shape != packed.shape
+        or weight.dtype != packed.dtype
+        or weight.device != packed.device
+        or not weight.is_contiguous()
+        or not packed.is_contiguous()
+    ):
+        raise RuntimeError("Incompatible Qwen3-VL projection after weight update")
+    # Captured graphs still reference this allocation, including vision layers.
+    packed.copy_(weight.T)
+
+
+def refresh_projections(model: torch.nn.Module) -> None:
+    """Refresh non-persistent buffers after native or checkpoint-format updates."""
+    for layer in model.modules():
+        packed = getattr(layer, "_qwen3_vl_kn", None)
+        if packed is not None:
+            _refresh_projection(layer, packed)
+
+
 def pack_projection(layer: torch.nn.Module) -> None:
+    # Checkpoint loaders can call process_weights_after_loading again.
+    packed = getattr(layer, "_qwen3_vl_kn", None)
+    if packed is not None:
+        _refresh_projection(layer, packed)
+        return
     weight = layer.weight
     if (
         weight.dtype != torch.bfloat16

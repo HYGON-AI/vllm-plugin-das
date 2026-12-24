@@ -48,8 +48,13 @@ restart with the [original NN service recipe](qwen3_vl_gfx946.md), including
   remains a single projection. A custom op keeps the branch inside the runtime.
 - The worker checks the device, model and DTK file fingerprints before enabling
   the bundled table. It creates a private directory, reuses verified entries
-  and removes the directory on normal worker shutdown. No tuning runs at startup.
-  The installed DTK files are read-only inputs.
+  and releases the directory on shutdown or failed startup. A subsequent
+  engine in the same process can then initialize its own table. The plugin
+  clears only its own `ROCBLAS_TENSILE_LIBPATH` value. The installed DTK files
+  are read-only inputs. No tuning runs at startup.
+- Worker weight reloads and completed target weight transfers refresh the
+  packed text and vision buffers in place so captured addresses stay valid.
+  An incompatible projection layout raises an error during the update.
 - Each eligible prefill step builds a CPU map of active 128-token pages once
   per attention metadata instance. Layers gather their own K/V tensors.
   Updating the block table invalidates the map. Decode skips this map.
