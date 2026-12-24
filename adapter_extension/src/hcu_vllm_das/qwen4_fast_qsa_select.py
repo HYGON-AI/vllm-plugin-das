@@ -44,7 +44,7 @@ def _get_workspace(device: torch.device) -> tuple[torch.Tensor, ...]:
 
 @functools.lru_cache(maxsize=1)
 def _load_fast_qsa_select_lib():
-    if os.environ.get("VLLM_HCU_FAST_QSA_SELECT", "1") == "0":
+    if os.environ.get("VLLM_HCU_FAST_QSA_SELECT", "0") == "0":
         return None
     lib_path = Path(
         os.environ.get(
@@ -159,7 +159,7 @@ def _can_use_fast_select_reason(
 
 def install_fast_qsa_select() -> None:
     """Wrap QSAIndexer._select with pure-HIP v_mmac fast_qsa_select for decode batches."""
-    if os.environ.get("VLLM_HCU_FAST_QSA_SELECT", "1") == "0":
+    if os.environ.get("VLLM_HCU_FAST_QSA_SELECT", "0") == "0":
         return
     fn = _load_fast_qsa_select_lib()
     if fn is None:

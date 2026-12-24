@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -uo pipefail
+export VLLM_HCU_QWEN4_W8A8_QSA=0
 export VLLM_SERVER_DEV_MODE=1
 export VLLM_HCU_QSA_GATE_LIB=/root/.local/lib/vllm-hcu/libqsa_gate_v1.so
 export VLLM_HCU_FAST_QSA_SELECT_LIB=/root/.local/lib/vllm-hcu/libfast_qsa_select_v1.so

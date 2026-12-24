@@ -1271,7 +1271,7 @@ def install_moe_router_topk() -> None:
 
 @functools.lru_cache(maxsize=1)
 def _load_qsa_output_gate():
-    if os.environ.get("VLLM_HCU_QWEN4_FUSED_QSA_GATE", "1") == "0":
+    if os.environ.get("VLLM_HCU_QWEN4_FUSED_QSA_GATE", "0") == "0":
         return None
     import ctypes
     from pathlib import Path
@@ -1295,7 +1295,7 @@ def _load_qsa_output_gate():
 
 def install_qsa_output_gate() -> None:
     """Patch Qwen4ExpQSAAttention.forward to use 1-launch in-place HIP bf16x8 output gating."""
-    if os.environ.get("VLLM_HCU_QWEN4_FUSED_QSA_GATE", "1") == "0":
+    if os.environ.get("VLLM_HCU_QWEN4_FUSED_QSA_GATE", "0") == "0":
         return
     gate_fn = _load_qsa_output_gate()
     if gate_fn is None:

@@ -373,7 +373,7 @@ def install():
             start = 0
             use_mmac = False
             stable = getattr(self, "_stable_prefix", False)
-            pad_g12 = not stable and os.getenv("VLLM_HCU_QSA_PAD_G12", "0") == "1"
+            pad_g12 = not stable and os.getenv("VLLM_HCU_QSA_PAD_G12", "1") == "1"
             if (
                 pad_g12
                 and self.kv_cache_dtype in _FP8_ARCHES

@@ -30,7 +30,7 @@ def _default_lib_path() -> Path:
 def _load_fast_metadata_lib():
     if not qwen4_optional_ops_enabled():
         return None
-    if os.environ.get("VLLM_HCU_FAST_METADATA", "1") == "0":
+    if os.environ.get("VLLM_HCU_FAST_METADATA", "0") == "0":
         return None
     lib_path = _default_lib_path()
     if not lib_path.is_file():
@@ -81,7 +81,7 @@ def _load_fast_metadata_lib():
 
 def install_fast_metadata() -> None:
     """Install all three pre-graph pure-HIP metadata patches."""
-    if os.environ.get("VLLM_HCU_FAST_METADATA", "1") == "0":
+    if os.environ.get("VLLM_HCU_FAST_METADATA", "0") == "0":
         return
     lib = _load_fast_metadata_lib()
     if lib is None:

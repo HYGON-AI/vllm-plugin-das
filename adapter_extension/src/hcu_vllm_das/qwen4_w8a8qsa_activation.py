@@ -14,7 +14,7 @@ from hcu_adapter.extensions import ExtensionSpec
 
 
 def activate(context) -> None:
-    if os.environ.get("VLLM_HCU_QWEN4_W8A8_QSA") != "1":
+    if os.environ.get("VLLM_HCU_QWEN4_W8A8_QSA", "1") != "1":
         return
     from packaging.version import Version
     from vllm.platforms import current_platform
