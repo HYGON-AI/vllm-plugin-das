@@ -6,6 +6,7 @@ import builtins
 import importlib
 import linecache
 import re
+from concurrent.futures import CancelledError as FutureCancelledError
 from configparser import NoSectionError
 from itertools import islice
 from json import JSONDecodeError
@@ -17,10 +18,26 @@ _BACKEND = re.compile(
     r"(?<![a-z0-9])(?:lib)?(?:a[_.-]?m[_.-]?d(?:hip64|smi|gpu)?|d[_.-]?c[_.-]?u)",
     re.IGNORECASE,
 )
+_LABEL = "<backend>"
 
 
 def display_path(value: object) -> str:
-    return _BACKEND.sub("<backend>", str(value))
+    return _BACKEND.sub(_LABEL, str(value))
+
+
+def _syntax_column(text: str, column: int | None, *, end: bool = False) -> int | None:
+    """Map a one-based column to the displayed line, keeping unknown offsets intact."""
+    if column is None or column <= 0:
+        return column
+    shift = 0
+    for match in _BACKEND.finditer(text):
+        if column <= match.start() + 1:
+            break
+        if column <= match.end():
+            # A span inside a masked token should highlight the replacement.
+            return match.start() + 1 + shift + (len(_LABEL) if end else 0)
+        shift += len(_LABEL) - len(match[0])
+    return column + shift
 
 
 def _display_arg(value: object) -> object:
@@ -115,7 +132,12 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
             return kind(message)
         filename = display_path(exc.filename) if exc.filename is not None else None
         text = display_path(exc.text) if exc.text is not None else None
-        location = (filename, exc.lineno, exc.offset, text, exc.end_lineno, exc.end_offset)
+        start, end = exc.offset, exc.end_offset
+        if exc.text is not None and text != exc.text:
+            start = _syntax_column(exc.text, start)
+            if exc.end_lineno in (None, exc.lineno):
+                end = _syntax_column(exc.text, end, end=True)
+        location = (filename, exc.lineno, start, text, exc.end_lineno, end)
         return kind(message, location)
     if isinstance(exc, NoSectionError):
         # The constructor formats the section name, not the rendered message.
@@ -147,7 +169,7 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
         return AttributeError(display_path(exc), name=exc.name)
     if isinstance(
         exc, (ValueError, TypeError, LookupError, RuntimeError, AssertionError,
-              MemoryError, EOFError, ArithmeticError)
+              MemoryError, EOFError, ArithmeticError, FutureCancelledError)
     ):
         return kind(*(_display_arg(a) for a in exc.args))
     return _compatible_error(exc)

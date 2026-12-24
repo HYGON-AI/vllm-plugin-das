@@ -39,6 +39,12 @@ ModuleReplacement = str | ModuleType | ModuleFactory
 LateReplacementPolicy = Literal["fail", "replace"]
 
 
+def _cancelled_probe(exc: BaseException) -> bool:
+    if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
+        return all(_cancelled_probe(child) for child in exc.exceptions)
+    return isinstance(exc, FutureCancelledError)
+
+
 class ImportAction(str, Enum):
     CALLBACK = "callback"
     REPLACEMENT = "replacement"
@@ -423,7 +429,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         except BaseException as exc:
             # A cancelled probe ran neither the loader nor the patch callback.
             # Still sanitize mixed groups without latching a control signal.
-            if isinstance(exc, Exception) and not isinstance(exc, FutureCancelledError):
+            if isinstance(exc, Exception) and not _cancelled_probe(exc):
                 self._module_load_failed(fullname, exc)
             if isinstance(exc, (Exception, getattr(builtins, "BaseExceptionGroup", ()))):
                 check_failure(exc)

@@ -247,6 +247,18 @@ def test_group_keeps_clean_sibling():
     assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
 
 
+def test_syntax_error_span_after_backend_labels():
+    line = f"from {TARGET_MODULE} import )"
+    start = line.index(")") + 1
+    failure = SyntaxError("invalid syntax", ("model.py", 1, start, line, 1, start + 1))
+    with patch("importlib.import_module", side_effect=failure), pytest.raises(SyntaxError) as caught:
+        import_target(TARGET_MODULE)
+    error = caught.value
+    assert error.text == display_path(line)
+    assert error.text[error.offset - 1 : error.end_offset - 1] == ")"
+    assert failure.text == line and failure.offset == start
+
+
 @pytest.mark.parametrize("field", ["filename", "text"])
 def test_syntax_error_display(field):
     filename = TARGET_MODULE.replace(".", "/") + ".py" if field == "filename" else "model.py"
@@ -668,20 +680,30 @@ def test_nested_error_retains_safe_frames_only(explicit):
     assert display_path(output) == output and "Did you mean" not in output
 
 
-@pytest.mark.parametrize("signal", ["asyncio", "future", "interrupt", "exit", "mixed"])
+@pytest.mark.parametrize(
+    "signal", ["asyncio", "future", "redacted", "group", "nested", "interrupt", "exit", "mixed"]
+)
 def test_cancelled_spec_probe_can_be_retried(monkeypatch, signal):
     import asyncio
     from concurrent.futures import CancelledError
 
-    if signal == "mixed" and not hasattr(builtins, "BaseExceptionGroup"):
+    if signal in ("mixed", "group", "nested") and not hasattr(builtins, "BaseExceptionGroup"):
         pytest.skip("requires Python 3.11")
     cancelled = {
         "mixed": None,
         "asyncio": asyncio.CancelledError(),
         "future": CancelledError(),
+        "redacted": CancelledError(TARGET_MODULE),
+        "group": None,
+        "nested": None,
         "interrupt": KeyboardInterrupt(),
         "exit": SystemExit(3),
     }[signal]
+    if signal == "group":
+        cancelled = builtins.ExceptionGroup("probe", [CancelledError(), CancelledError()])
+    if signal == "nested":
+        nested = builtins.ExceptionGroup("nested", [CancelledError(TARGET_MODULE)])
+        cancelled = builtins.ExceptionGroup("probe", [CancelledError(), nested])
     if signal == "mixed":
         cancelled = builtins.BaseExceptionGroup(
             "probe", [asyncio.CancelledError(), ImportError(TARGET_MODULE)]
@@ -715,7 +737,12 @@ def test_cancelled_spec_probe_can_be_retried(monkeypatch, signal):
         before = registry.get(PATCH_ID)
         with pytest.raises(type(cancelled)) as caught:
             importlib.util.find_spec(target)
-        if signal == "mixed":
+        if signal in ("redacted", "nested"):
+            leaf = caught.value if signal == "redacted" else caught.value.exceptions[1].exceptions[0]
+            assert isinstance(leaf, CancelledError)
+            assert str(leaf) == display_path(TARGET_MODULE)
+            assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+        elif signal == "mixed":
             assert isinstance(caught.value.exceptions[0], asyncio.CancelledError)
             assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
         else:
