@@ -381,16 +381,24 @@ def _rebuild_error(exc: BaseException, state: _Cleanup) -> BaseException:
         # str(exc) contains only the basename. Preserve the original span.
         message = display_path(exc.msg) if exc.msg is not None else None
         if exc.filename is None and exc.text is None and exc.lineno is None:
-            return kind(message)
-        filename = display_path(exc.filename) if exc.filename is not None else None
-        text = display_path(exc.text) if exc.text is not None else None
-        offset, end_offset = exc.offset, exc.end_offset
-        if exc.text and text != exc.text:
-            offset = _syntax_column(exc.text, offset)
-            if exc.end_lineno in (None, exc.lineno):
-                end_offset = _syntax_column(exc.text, end_offset, end=True)
-        location = (filename, exc.lineno, offset, text, exc.end_lineno, end_offset)
-        return kind(message, location)
+            error = kind(message)
+        else:
+            filename = display_path(exc.filename) if exc.filename is not None else None
+            text = display_path(exc.text) if exc.text is not None else None
+            offset, end_offset = exc.offset, exc.end_offset
+            if exc.text and text != exc.text:
+                offset = _syntax_column(exc.text, offset)
+                if exc.end_lineno in (None, exc.lineno):
+                    end_offset = _syntax_column(exc.text, end_offset, end=True)
+            location = (filename, exc.lineno, offset, text, exc.end_lineno, end_offset)
+            error = kind(message, location)
+        # ElementTree attaches parser metadata after constructing the
+        # SyntaxError. Its column is zero-based and independent of offset.
+        if kind is getattr(sys.modules.get("xml.etree.ElementTree"), "ParseError", None):
+            for key in ("code", "position"):
+                if key in vars(exc):
+                    vars(error)[key] = vars(exc)[key]
+        return error
     # On Python 3.10 neither asyncio nor futures timeouts inherit OSError.
     # Use the original class without importing asyncio on the discovery path.
     if kind.__name__ == "TimeoutError" and kind.__module__ in (
