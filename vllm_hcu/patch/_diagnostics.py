@@ -449,11 +449,17 @@ def check_failure(exc: BaseException) -> None:
         raise error from error.__cause__
 
 
+def check_import_failure(exc: BaseException) -> None:
+    # Avoid importing asyncio during discovery. Direct process-control
+    # signals must pass through unchanged.
+    cancelled = getattr(sys.modules.get("asyncio.exceptions"), "CancelledError", ())
+    if isinstance(exc, (Exception, cancelled, getattr(builtins, "BaseExceptionGroup", ()))):
+        check_failure(exc)
+
+
 def import_target(name: str) -> ModuleType:
     try:
         return importlib.import_module(name)
     except BaseException as exc:
-        # Preserve direct cancellation and process-control signals unchanged.
-        if isinstance(exc, (Exception, getattr(builtins, "BaseExceptionGroup", ()))):
-            check_failure(exc)
+        check_import_failure(exc)
         raise
