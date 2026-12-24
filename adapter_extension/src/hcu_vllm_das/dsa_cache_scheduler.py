@@ -26,7 +26,7 @@ from .dsa_prefill_pages import (
 from .environment import DSV41_SLO_SWITCH, _flag
 from .layer_split_config import layer_split_enabled
 
-logger = init_logger(__name__)
+logger = init_logger("vllm." + __name__)
 
 
 class PoolCollection:

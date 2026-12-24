@@ -272,25 +272,20 @@ def _dsa_capability_error(model_config: Any | None) -> str:
     return "the HCU DSA runtime capability is unavailable"
 
 
-def _require_layer_split_worker(vllm_config: Any) -> None:
-    """Allow standalone PCP or the P side of a PD deployment.
-
-    A single-node PCP worker has no KV transfer config and can use Layer Split
-    entirely through the PCP owner broadcast.  In a PD deployment, only the P
-    worker may use the split layout.  A consumer or a bidirectional worker
-    reads every layer's cache locally during decode and cannot use the owner
-    broadcast layout safely.
-    """
+def _require_layer_split_worker(vllm_config: Any, pcp: int) -> None:
+    """Allow local V4.1 PCP8 while preserving the PD producer requirement elsewhere."""
     kv_transfer = getattr(vllm_config, "kv_transfer_config", None)
-    if kv_transfer is None:
-        return
+    if kv_transfer is None and pcp == 8:
+        model = getattr(vllm_config, "model_config", None)
+        architectures = getattr(model, "architectures", None) or ()
+        if architectures and architectures[0] == "DeepseekV41ForCausalLM":
+            return
     kv_role = getattr(kv_transfer, "kv_role", None)
     if kv_role != "kv_producer":
         raise ValueError(
-            "enable_dsa_cache_layer_split is supported on a standalone PCP "
-            "worker or a PD prefill worker with kv_role='kv_producer'; got "
-            f"kv_role={kv_role!r}. Consumers and workers that also run "
-            "decode require full local DSA cache."
+            "enable_dsa_cache_layer_split requires standalone DeepSeek V4.1 "
+            "PCP8 or a PD prefill worker with kv_role='kv_producer'; got "
+            f"kv_role={kv_role!r}."
         )
 
 
@@ -322,7 +317,7 @@ def validate_dsa_cache_layer_split(vllm_config: Any) -> None:
             "enable_dsa_cache_layer_split does not support "
             f"pipeline_parallel_size > 1 (got {pp})."
         )
-    _require_layer_split_worker(vllm_config)
+    _require_layer_split_worker(vllm_config, pcp)
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None:
         raise ValueError(

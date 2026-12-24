@@ -212,7 +212,7 @@ def test_hyv4_ignores_dsa_env_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
     validate_dsa_cache_layer_split(_pd_prefill_cfg(("HYV4ForCausalLM",)))
 
 
-@pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_both"])
+@pytest.mark.parametrize("kv_role", [None, "kv_consumer", "kv_both"])
 def test_validate_rejects_non_prefill_layer_split_worker(
     monkeypatch: pytest.MonkeyPatch, kv_role: str | None
 ) -> None:
@@ -227,7 +227,19 @@ def test_validate_allows_standalone_pcp_layer_split(
 ) -> None:
     """A single-node PCP worker needs no Mooncake connector for Layer Split."""
     _set_layer_split(monkeypatch, True)
-    validate_dsa_cache_layer_split(_pd_prefill_cfg(kv_role=None))
+    cfg = _pd_prefill_cfg(("DeepseekV41ForCausalLM",), kv_role=None)
+    with pytest.raises(ValueError, match="PCP8"):
+        validate_dsa_cache_layer_split(cfg)
+    cfg.parallel_config.prefill_context_parallel_size = 8
+    validate_dsa_cache_layer_split(cfg)
+    for role in ("kv_consumer", "kv_both"):
+        cfg.kv_transfer_config = SimpleNamespace(kv_role=role)
+        with pytest.raises(ValueError, match="kv_producer"):
+            validate_dsa_cache_layer_split(cfg)
+    cfg = _pd_prefill_cfg(("HYV4ForCausalLM",), kv_role=None)
+    cfg.parallel_config.prefill_context_parallel_size = 8
+    with pytest.raises(ValueError, match="kv_producer"):
+        validate_dsa_cache_layer_split(cfg)
 
 
 def test_validate_rejects_non_dsa(monkeypatch: pytest.MonkeyPatch) -> None:

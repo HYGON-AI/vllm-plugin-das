@@ -770,10 +770,8 @@ class HCUPlatform(Platform):
         if architectures.intersection(
             {"DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM"}
         ) and cache_config is not None:
-            # DeepSeek-V4/V4.1 sparse MLA and indexer backends require
-            # 256-token
-            # kernel blocks. Its compressed cache additionally requires the
-            # manager block to be divisible by every compression ratio.
+            # V4 and V4.1 sparse MLA and indexer kernels use 256-token blocks.
+            # The manager block must also be divisible by every compression ratio.
             compressor_alignment = 256
             for ratio in compress_ratios:
                 ratio = int(ratio)
