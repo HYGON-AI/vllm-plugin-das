@@ -12,7 +12,7 @@ import threading
 import traceback
 import weakref
 from concurrent.futures import CancelledError as FutureCancelledError
-from configparser import NoOptionError, NoSectionError
+from configparser import Error as ConfigError
 from itertools import islice
 from json import JSONDecodeError
 from pathlib import PosixPath, PurePosixPath, PureWindowsPath, WindowsPath
@@ -205,8 +205,18 @@ def _frame_line(frame: traceback.FrameSummary) -> str | None:
         linecache.checkcache(frame.filename)
         snapshot = copy.copy(frame)
         if hasattr(type(frame), "_original_lines"):
-            return snapshot._original_lines or ""
-        return getattr(snapshot, "_original_line", snapshot.line) or ""
+            cached = snapshot._original_lines or ""
+        else:
+            cached = getattr(snapshot, "_original_line", snapshot.line) or ""
+        # A formatter may re-read the whole span even when FrameSummary
+        # only cached its first line. Inspect both sources before reuse.
+        end = getattr(frame, "end_lineno", None)
+        if frame.lineno and end and end > frame.lineno:
+            lines = linecache.getlines(frame.filename)
+            source = "".join(lines[frame.lineno - 1:end])
+            if _BACKEND.search(source):
+                return source
+        return cached
     except Exception:
         # Force a detached frame so later rendering cannot retry an unsafe lookup.
         return None
@@ -219,8 +229,15 @@ def _display_stack(stack):
         if not isinstance(frame, traceback.FrameSummary):
             frames.append(frame)
             continue
-        line = _frame_line(frame) or ""
+        source = _frame_line(frame)
+        line = source or ""
         cleaned = display_path(line)
+        filename = display_path(frame.filename)
+        end = getattr(frame, "end_lineno", None)
+        if source is None or (cleaned != line and frame.lineno and end and end > frame.lineno):
+            # Keep the location readable but prevent linecache from reopening
+            # the unsanitized file. Never change the process-wide source cache.
+            filename = f"<redacted: {filename}>"
         span = {}
         if sys.version_info >= (3, 11) and frame.lineno is not None:
             end = frame.end_lineno or frame.lineno
@@ -229,17 +246,37 @@ def _display_stack(stack):
             lines = line.splitlines()
             last = end - frame.lineno
             # Older traceback versions only store and render the first line.
-            if lines and not hasattr(type(frame), "_original_lines"):
+            if len(lines) == 1 and not hasattr(type(frame), "_original_lines"):
                 last = 0
             if 0 <= last < len(lines):
                 span["end_lineno"] = end
-                if not (_BACKEND.search(lines[0]) or _BACKEND.search(lines[last])):
+                if cleaned == line or (hasattr(type(frame), "_original_lines") and not (
+                    _BACKEND.search(lines[0]) or _BACKEND.search(lines[last])
+                )):
                     span.update(colno=frame.colno, end_colno=frame.end_colno)
         frames.append(traceback.FrameSummary(
-            display_path(frame.filename), frame.lineno, display_path(frame.name),
+            filename, frame.lineno, display_path(frame.name),
             lookup_line=False, line=cleaned, **span,
         ))
     return traceback.StackSummary.from_list(frames)
+
+
+def _copy_structured_error(exc: BaseException) -> BaseException:
+    # ConfigParser stores the rendered message separately from args, and
+    # ParsingError accumulates (lineno, line) pairs after construction.
+    # Inductor versions differ in whether cmd/output are retained.
+    def clean(value):
+        if isinstance(value, str):
+            return display_path(value)
+        if type(value) in (tuple, list):
+            return type(value)(clean(item) for item in value)
+        return value
+
+    error = BaseException.__new__(type(exc), *clean(exc.args))
+    for key, value in vars(exc).items():
+        if key != "__notes__":
+            vars(error)[key] = clean(value)
+    return error
 
 
 def _rebuild_error(exc: BaseException, state: _Cleanup) -> BaseException:
@@ -248,6 +285,13 @@ def _rebuild_error(exc: BaseException, state: _Cleanup) -> BaseException:
         if not _unsafe_type(exc) and not _BACKEND.search(exc.message):
             return exc.derive(children)
         return builtins.BaseExceptionGroup(display_path(exc.message), children)
+    kind = type(exc)
+    # Do not import torch during plugin discovery.
+    if (kind.__module__ == "configparser" and isinstance(exc, ConfigError)) or (
+        kind.__module__ == "torch._inductor.exc"
+        and kind.__name__ in ("CppCompileError", "CUDACompileError")
+    ):
+        return _copy_structured_error(exc)
     if isinstance(exc, _async_cancelled_type()):
         # A subclass may require keyword-only arguments absent from args.
         # Avoid rerunning its constructor or demoting cancellation to BaseException.
@@ -313,7 +357,6 @@ def _rebuild_error(exc: BaseException, state: _Cleanup) -> BaseException:
             return TimeoutExpired(cmd, exc.timeout, output=exc.output, stderr=exc.stderr)
         return CalledProcessError(exc.returncode, cmd, output=exc.output, stderr=exc.stderr)
     # Keep the closest built-in category for backend-defined exceptions.
-    kind = type(exc)
     if _unsafe_type(exc):
         kind = next(cls for cls in kind.__mro__ if cls.__module__ == "builtins")
     # Codec offsets index the original bytes or text. Replacing a label in
@@ -357,11 +400,6 @@ def _rebuild_error(exc: BaseException, state: _Cleanup) -> BaseException:
     if isinstance(exc, FutureCancelledError):
         # Callers must still recognize cancellation after masking the message.
         return FutureCancelledError(*(_display_arg(arg) for arg in exc.args))
-    if isinstance(exc, NoOptionError):
-        return NoOptionError(display_path(exc.option), display_path(exc.section))
-    if isinstance(exc, NoSectionError):
-        # The constructor formats the section name, not the rendered message.
-        return NoSectionError(display_path(exc.section))
     if isinstance(exc, ZipImportError):
         return ZipImportError(display_path(exc), name=exc.name, path=exc.path)
     if isinstance(exc, ImportError):
