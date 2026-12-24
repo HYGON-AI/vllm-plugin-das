@@ -12,7 +12,7 @@ from tests.fixtures.resources import TestResources as HcuTestResources
 from tests.integration.model_runtime import require_non_hybrid_model, run_vllm_case
 
 
-QWEN3_4B = "qwen3/Qwen3-4B"
+QWEN3_4B = "Qwen/Qwen3-4B"
 
 pytestmark = [
     pytest.mark.hcu,

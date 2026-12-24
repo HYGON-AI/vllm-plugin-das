@@ -98,6 +98,75 @@ def _load_hcu_fa_utils_module(
     module = importlib.import_module("vllm_hcu.v1.attention.backends.fa_utils")
     return module, calls
 
+
+@pytest.mark.parametrize("master", [None, "0", "1"])
+@pytest.mark.parametrize("enabled", [None, "0", "1"])
+def test_prefill_workspace_respects_live_switches(monkeypatch, master, enabled):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", "1")
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    from vllm_hcu.v1.attention.backends import prefill_workspace
+
+    monkeypatch.setattr(prefill_workspace, "try_prefill_workspace", lambda args: "workspace")
+    args = dict(block_table=torch.zeros(1, 1, dtype=torch.int32), max_seqlen_q=16)
+    assert fa.flash_attn_varlen_func(**args) == "workspace"
+    for key, value in (
+        ("VLLM_HCU_USE_CUSTOM_OPS", master),
+        ("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", enabled),
+    ):
+        if value is None:
+            monkeypatch.delenv(key)
+        else:
+            monkeypatch.setenv(key, value)
+    result = fa.flash_attn_varlen_func(**args)
+    assert result == ("workspace" if master != "0" and enabled == "1" else None)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", "1")
+    assert fa.flash_attn_varlen_func(**args) == "workspace"
+
+
+def test_prefill_workspace_ignores_aliased_vendor_entries(monkeypatch):
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    from vllm_hcu.v1.attention.backends import prefill_workspace
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_PREFILL_WORKSPACE", "1")
+    monkeypatch.setattr(prefill_workspace, "try_prefill_workspace", lambda args: "workspace")
+
+    def vendor(*, layout, **kwargs):
+        return "vendor"
+
+    for name in ("flash_attn_varlen_func", "hg_flash_attn_varlen_func", "varlen_fwd_unified"):
+        entry = fa._with_kv_cache_layout(vendor, name)
+        result = entry(block_table=torch.zeros(1, 1, dtype=torch.int32), max_seqlen_q=16)
+        assert result == ("workspace" if name == "flash_attn_varlen_func" else "vendor")
+
+
+@pytest.mark.parametrize("change", [
+    {"max_seqlen_q": 15}, {"causal": False}, {"layout": "bhsd"},
+    {"s_aux": torch.ones(16)}, {"softcap": 1.0}, {"return_softmax_lse": True},
+    {"window_size": (32, 0)}, {"cp_world_size": 2}, {"fa_version": 3},
+    {"k_descale": torch.ones(2)}, {"scheduler_metadata": object()},
+    {"max_seqlen_k": 131073}, {"block_table": torch.zeros(2, 1, dtype=torch.int32)},
+    {"out": None}, {"v": torch.empty(8, 64, 2, 256, dtype=torch.float16)},
+])
+def test_prefill_workspace_admission(monkeypatch, change):
+    _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    from vllm_hcu.v1.attention.backends.prefill_workspace import _supported
+
+    q = torch.zeros(32, 16, 256, dtype=torch.bfloat16)
+    k, v = torch.zeros(8, 2, 64, 2, 256, dtype=q.dtype).unbind(1)
+    args = dict(
+        q=q, k=k, v=v, out=torch.empty_like(q), layout="bshd", causal=True,
+        cu_seqlens_q=torch.tensor([0, 16, 32], dtype=torch.int32),
+        seqused_k=torch.tensor([31, 129], dtype=torch.int32),
+        block_table=torch.zeros(2, 2049, dtype=torch.int32),
+        max_seqlen_q=16, max_seqlen_k=129,
+    )
+    assert _supported(args)
+    assert not _supported(args | change)
+
+
 @pytest.mark.parametrize("loader", ["backend", "fa_utils"])
 def test_cpu_attention_loaders_restore_module_cache(monkeypatch, loader):
     names = (
@@ -2164,13 +2233,13 @@ def test_hcu_flash_attention_e5m2_keeps_compute_dtype_queries(
     torch.testing.assert_close(output, query)
 
 
-def _split_pd_impl(monkeypatch: pytest.MonkeyPatch, flash_attn):
+def _split_pd_impl(monkeypatch: pytest.MonkeyPatch, flash_attn, head_size=64):
     monkeypatch.setattr(flash_attn, "get_flash_attn_version", lambda **kwargs: 3)
     monkeypatch.setattr(flash_attn, "get_current_vllm_config_or_none", lambda: None)
     monkeypatch.setattr(flash_attn, "flash_attn_supports_fp8", lambda: True)
     monkeypatch.setattr(flash_attn, "flash_attn_supports_quant_query_input", lambda: True)
     return flash_attn.FlashAttentionImpl(
-        num_heads=1, head_size=64, scale=0.125, num_kv_heads=1,
+        num_heads=1, head_size=head_size, scale=head_size**-0.5, num_kv_heads=1,
         alibi_slopes=None, sliding_window=None, kv_cache_dtype="auto",
     )
 
@@ -3139,3 +3208,326 @@ def test_encoder_attention_consumes_returned_output(monkeypatch, result_kind):
     )
     assert result is output
     torch.testing.assert_close(result, expected)
+
+
+@pytest.mark.parametrize(
+    "setting",
+    ["off", "enabled", "classic", "cutlass", "spec", "dcp", "fp8", "window",
+     "d128", "invariant"],
+)
+def test_mixed_pd_graph_policy(monkeypatch, setting):
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm_hcu.platforms import hcu
+
+    monkeypatch.delenv("VLLM_HCU_DISABLE_QSA", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.delenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", raising=False)
+    if setting != "off":
+        monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", "1")
+    fa = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(fa.envs, "VLLM_BATCH_INVARIANT", setting == "invariant")
+    mode = setting if setting in ("classic", "cutlass") else "varlen"
+    monkeypatch.setattr(hcu, "get_hcu_flash_attn_mode", lambda config: mode)
+    config = SimpleNamespace(
+        speculative_config=object() if setting == "spec" else None,
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=2 if setting == "dcp" else 1,
+        ),
+    )
+    spec = SimpleNamespace(
+        head_size=128 if setting == "d128" else 256,
+        dtype=torch.uint8 if setting == "fp8" else torch.bfloat16,
+        sliding_window=32 if setting == "window" else None,
+    )
+    builder = fa.FlashAttentionMetadataBuilder
+    assert not fa._SPLIT_PD
+    assert fa._use_mixed_pd(config, spec) == (setting == "enabled")
+    expected = (
+        AttentionCGSupport.UNIFORM_BATCH
+        if setting == "enabled" else builder._cudagraph_support
+    )
+    assert builder.get_cudagraph_support(config, spec) is expected
+    group = SimpleNamespace(kv_cache_specs={"other": object(), "attention": spec})
+    assert builder.get_cudagraph_support(config, group) is expected
+
+
+@pytest.mark.parametrize(
+    "master,split,legacy,expected",
+    [
+        (None, "0", False, [5]),
+        (None, "1", False, [1, 5]),
+        ("0", "0", False, [5]),
+        ("0", "1", False, [5]),
+        ("1", "0", False, [5]),
+        ("1", "1", False, [1, 5]),
+        ("0", "1", True, [1, 5]),  # The original QSA policy stays independent.
+        ("1", "1", True, [1, 5]),
+    ],
+)
+def test_mixed_pd_switches(monkeypatch, master, split, legacy, expected):
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm_hcu.platforms import hcu
+
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    if master is not None:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setenv("VLLM_HCU_FLASH_ATTN_SPLIT_PD", split)
+    monkeypatch.delenv("VLLM_HCU_DISABLE_QSA", raising=False)
+    if legacy:
+        monkeypatch.setenv("VLLM_HCU_DISABLE_QSA", "1")
+    fa = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(fa.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(hcu, "get_hcu_flash_attn_mode", lambda config=None: "varlen")
+    cls = fa.FlashAttentionMetadataBuilder
+    monkeypatch.setattr(cls, "_cudagraph_support", AttentionCGSupport.ALWAYS)
+    config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=1,
+            cp_kv_cache_interleave_size=1,
+        ),
+        model_config=SimpleNamespace(
+            get_num_attention_heads=lambda _: 1, get_num_kv_heads=lambda _: 1,
+            get_head_size=lambda: 256,
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False),
+            max_cudagraph_capture_size=None,
+        ),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        attention_config=SimpleNamespace(),
+    )
+    spec = SimpleNamespace(
+        head_size=256, num_kv_heads=1, dtype=torch.bfloat16, block_size=64,
+        sliding_window=None,
+    )
+    builder = cls(spec, ["layer"], config, torch.device("cpu"))
+    splits = len(expected) == 2
+    assert builder._mixed_pd is (splits and not legacy)
+    assert builder.reorder_batch_threshold == (1 if splits else None)
+    support = AttentionCGSupport.UNIFORM_BATCH if splits else AttentionCGSupport.ALWAYS
+    assert cls.get_cudagraph_support(config, spec) is support
+    group = SimpleNamespace(kv_cache_specs={"layer": spec})
+    assert cls.get_cudagraph_support(config, group) is support
+    _check_mixed_pd_forward(monkeypatch, fa, builder, [0, 1, 6], "switch", expected)
+
+
+@pytest.mark.parametrize(
+    "starts,case,expected",
+    [
+        ([0, 1, 2, 7, 10], "mixed", [1, 5]),
+        ([0, 1, 6], "shared", [1, 5]),
+        ([0, 1, 6], "off", [5]),
+        ([0, 1, 6], "noncausal", [5]),
+        ([0, 1, 6], "sinks", [5]),
+        ([0, 1, 6], "softcap", [5]),
+        ([0, 1, 6], "alibi", [5]),
+        ([0, 1, 6], "scheduler", [5]),
+        ([0, 1, 6], "late_scheduler", [5]),
+        ([0, 1, 6], "large_page", [5]),
+        ([0, 1, 6], "pcp", [5]),
+        ([0, 1, 2], "decode", [1]),
+        ([0, 5, 8], "prefill", [5]),
+        ([0, 1, 6, 7], "interleaved", [5]),
+        ([0, 1, 6, 6], "empty", [5]),
+    ],
+)
+def test_mixed_pd_forward_uses_real_paged_rows(monkeypatch, starts, case, expected):
+    fa = _load_hcu_flash_attention_module(monkeypatch)
+    monkeypatch.setattr(fa, "_SPLIT_PD", False)
+    monkeypatch.setattr(fa, "_get_flash_attn_mode", lambda: "varlen")
+    monkeypatch.setattr(fa.envs, "VLLM_BATCH_INVARIANT", False)
+    builder = _bare_flash_attention_builder(fa)
+    builder.aot_schedule = case == "scheduler"
+    if builder.aot_schedule:
+        monkeypatch.setattr(fa, "get_scheduler_metadata", lambda **kw: torch.tensor([1]))
+    builder.kv_cache_spec.sliding_window = None
+    builder._mixed_pd = case != "off"
+    _check_mixed_pd_forward(monkeypatch, fa, builder, starts, case, expected)
+
+
+def _check_mixed_pd_forward(monkeypatch, fa, builder, starts, case, expected):
+    total = starts[-1]
+    common = _padded_draft_metadata(num_actual_tokens=total, query_start_loc=starts)
+    common.causal = case != "noncausal"
+    if case == "mixed":
+        # Graph buffers can extend past the last real request.
+        common.query_start_loc = common.query_start_loc_cpu = torch.tensor(
+            starts + [total + 64], dtype=torch.int32
+        )
+        common.seq_lens = torch.tensor([8, 9, 10, 11, 0], dtype=torch.int32)
+        common.block_table_tensor = torch.arange(5, dtype=torch.int32)[:, None]
+    meta = builder.build(0, common, pcp_plan=object() if case == "pcp" else None)
+    assert common.query_start_loc[: common.num_reqs + 1].tolist() == starts
+    if case == "scheduler":
+        assert meta.split_num_reqs == 0
+    if case == "late_scheduler":
+        meta.scheduler_metadata = torch.tensor([1])
+    if not meta.split_num_reqs:
+        assert meta.prefill_query_start_loc is None
+    impl = _split_pd_impl(monkeypatch, fa, head_size=256)
+    impl.dcp_world_size = 1
+    impl.kv_sharing_target_layer_name = "producer" if case == "shared" else None
+    impl.sinks = torch.zeros(1) if case == "sinks" else None
+    impl.logits_soft_cap = 1.0 if case == "softcap" else 0.0
+    impl.alibi_slopes = torch.ones(1) if case == "alibi" else None
+    scale = torch.ones(1)
+    layer = SimpleNamespace(_q_scale=scale, _k_scale=scale, _v_scale=scale)
+    q = torch.zeros(total + 2, 1, 256, dtype=torch.bfloat16)
+    out = torch.full_like(q, -1)
+    page_size = 128 if case == "large_page" else 64
+    cache = torch.zeros(5, 2, page_size, 1, 256, dtype=q.dtype)
+    calls = []
+
+    def record(**kw):
+        calls.append(kw)
+        assert kw["k"].data_ptr() == cache[:, 0].data_ptr()
+        assert kw["v"].data_ptr() == cache[:, 1].data_ptr()
+        assert kw["s_aux"] is impl.sinks
+        kw["out"].fill_(len(calls))
+
+    monkeypatch.setattr(fa, "_select_flash_attn_varlen_func", lambda: record)
+    assert impl.forward(layer, q, q, q, cache, meta, out) is out
+    assert [kw["max_seqlen_q"] for kw in calls] == expected
+    assert torch.all(out[total:] == -1)
+    if len(calls) == 1:
+        assert "scheduler_metadata" in calls[0]
+        return
+    if builder._mixed_pd:
+        assert calls[1]["cu_seqlens_q"] is meta.prefill_query_start_loc
+    boundary = meta.num_decodes
+    assert torch.all(out[:boundary] == 1) and torch.all(out[boundary:total] == 2)
+    for kw, lo, hi in ((calls[0], 0, boundary), (calls[1], boundary, common.num_reqs)):
+        assert kw["cu_seqlens_q"].tolist() == [v - starts[lo] for v in starts[lo:hi + 1]]
+        torch.testing.assert_close(kw["block_table"], common.block_table_tensor[lo:hi])
+        torch.testing.assert_close(kw["seqused_k"], common.seq_lens[lo:hi])
+        assert kw["k_descale"].shape == kw["v_descale"].shape == (hi - lo, 1)
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e5m2])
+@pytest.mark.parametrize("qlens", [(1, 1), (1, 72)])
+def test_qwen3_fa_bi_preserves_public_pages(monkeypatch, cache_dtype, qlens, capsys):
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    monkeypatch.setattr(fa, "_public_fa_bi_enabled", lambda: True)
+    monkeypatch.setattr(fa, "_BI_PROBE", "a" * 32)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+    # vLLM passes logical BSHD views of interleaved BHSD pages.
+    physical = torch.zeros((4, 2, 4, 64, 128), dtype=cache_dtype)
+    key, value = physical.transpose(2, 3).unbind(1)
+    q = torch.empty(sum(qlens), 32, 128, dtype=torch.bfloat16)
+    out = torch.empty_like(q)
+    table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    scale = torch.tensor([0.5])
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        assert layout == "bhsd"
+        assert k.shape == v.shape == (4, 4, 64, 128)
+        assert k.data_ptr() == key.data_ptr() and v.data_ptr() == value.data_ptr()
+        assert kwargs["block_table"] is table
+        assert kwargs["k_descale"].item() == kwargs["v_descale"].item() == 0.5
+        return kwargs["out"].fill_(7)
+
+    wrapped = fa._with_kv_cache_layout(vendor, "flash_attn_varlen_func")
+    result = wrapped(
+        q,
+        key,
+        value,
+        out=out,
+        causal=True,
+        block_table=table,
+        max_seqlen_q=max(qlens),
+        max_seqlen_k=128,
+        cu_seqlens_q=torch.tensor([0, 1, sum(qlens)], dtype=torch.int32),
+        seqused_k=torch.tensor([128, 72], dtype=torch.int32),
+        k_descale=scale.expand(2, 4),
+        v_descale=scale.expand(2, 4),
+    )
+    assert result is out and torch.all(out == 7)
+    assert f"public FA BI {fa._BI_PROBE} {cache_dtype} rank=1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("missing", ["k", "v"])
+def test_qwen3_fa_bi_rejects_malformed_cache_without_raising(monkeypatch, missing):
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    parameters = {
+        "q": torch.empty(1, 32, 128, dtype=torch.bfloat16),
+        "k": torch.empty(4, 64, 4, 128, dtype=torch.bfloat16),
+        "v": torch.empty(4, 64, 4, 128, dtype=torch.bfloat16),
+        "causal": True,
+        "block_table": torch.zeros(1, 1, dtype=torch.int32),
+        "seqused_k": torch.ones(1, dtype=torch.int32),
+        "cu_seqlens_q": torch.tensor([0, 1], dtype=torch.int32),
+    }
+    parameters[missing] = None
+    assert fa._supports_public_fa_bi(parameters) is False
+
+
+@pytest.mark.parametrize(
+    "enabled, layout, heads, lse",
+    [
+        (False, "HND", 32, False),
+        (True, "NHD", 32, False),
+        (True, "HND", 16, False),
+        (True, "HND", 32, True),
+    ],
+)
+def test_qwen3_fa_bi_keeps_strided_fallback(monkeypatch, enabled, layout, heads, lse, capsys):
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout=layout)
+    monkeypatch.setattr(fa, "_BI_PROBE", "a" * 32)
+    monkeypatch.setattr(fa, "_public_fa_bi_enabled", lambda: enabled)
+    monkeypatch.setattr(fa, "_strided_b16_paged_fwd", lambda params: "strided")
+    physical = torch.empty(4, 2, 4, 64, 128, dtype=torch.bfloat16)
+    key, value = physical.transpose(2, 3).unbind(1)
+
+    def vendor(q, k, v, *, layout="bshd", **kwargs):
+        pytest.fail("unexpected public FA routing")
+
+    wrapped = fa._with_kv_cache_layout(vendor, "flash_attn_varlen_func")
+    result = wrapped(
+        q=torch.empty(2, heads, 128, dtype=torch.bfloat16),
+        k=key,
+        v=value,
+        causal=True,
+        return_softmax_lse=lse,
+        max_seqlen_q=1,
+        max_seqlen_k=128,
+        cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
+        seqused_k=torch.tensor([128, 72], dtype=torch.int32),
+        block_table=torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
+    )
+    assert result == "strided"
+    assert "public FA BI" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "vllm_bi, fa_bi, arch, expected",
+    [
+        (False, True, "gfx936", False),
+        (True, False, "gfx936", False),
+        (True, None, "gfx936", False),
+        (True, "0", "gfx936", False),
+        (True, "1", "gfx936", True),
+        (True, True, "gfx938", False),
+        (True, True, "gfx936", True),
+    ],
+)
+def test_qwen3_fa_bi_switches(monkeypatch, vllm_bi, fa_bi, arch, expected):
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    interface = SimpleNamespace()
+    if fa_bi is not None:
+        interface.FA_BATCH_INVARIANCE_ENABLE = fa_bi
+    monkeypatch.setattr(
+        sys.modules["flash_attn"], "flash_attn_interface", interface, raising=False
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm",
+        SimpleNamespace(envs=SimpleNamespace(VLLM_BATCH_INVARIANT=vllm_bi)),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_hcu.platforms.hcu",
+        SimpleNamespace(_get_gcn_arch_name=lambda: arch),
+    )
+    assert fa._public_fa_bi_enabled() is expected
