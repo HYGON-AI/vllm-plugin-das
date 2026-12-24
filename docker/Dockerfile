@@ -65,13 +65,18 @@ RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
     && pip install --no-cache-dir ray[data,train,tune,serve] -i https://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com \
     && { log="$(pip install --no-cache-dir -r /opt/hcu-management.txt 2>&1)" || { \
         status=$?; \
-        case "${log,,}" in \
-            *401*|*403*|*unauthorized*|*forbidden*) reason="index authentication or access denied" ;; \
-            *certificate*|*sslerror*) reason="TLS verification failed" ;; \
-            *connection*|*timed*out*|*name*resolution*) reason="index unreachable" ;; \
-            *no*matching*distribution*|*could*not*find*a*version*) reason="no matching distribution" ;; \
-            *) reason="installation failed" ;; \
-        esac; \
+        http_error='(^|[[:space:]])(401|403)[[:space:]]+(client[[:space:]]+error|error|unauthorized|forbidden)([[:space:]:,]|$)'; \
+        http_status='(^|[[:space:]])http(/[0-9.]+|[[:space:]]+status([[:space:]]+code)?)?[:[:space:]]+(401|403)([^0-9]|$)'; \
+        if [[ ${log,,} =~ $http_error || ${log,,} =~ $http_status ]]; then \
+            reason="index authentication or access denied"; \
+        else \
+            case "${log,,}" in \
+                *certificate*|*sslerror*) reason="TLS verification failed" ;; \
+                *connection*|*timed*out*|*name*resolution*) reason="index unreachable" ;; \
+                *no*matching*distribution*|*could*not*find*a*version*) reason="no matching distribution" ;; \
+                *) reason="installation failed" ;; \
+            esac; \
+        fi; \
         echo "HCU management dependency: $reason (pip exit $status)" >&2; exit "$status"; \
     }; unset log; } \
     && pip install --no-cache-dir cupy \
