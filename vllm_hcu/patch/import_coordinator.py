@@ -14,6 +14,7 @@ fatal.  A process restart is the supported way to obtain a fresh import graph.
 
 from __future__ import annotations
 
+import builtins
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -21,6 +22,7 @@ import importlib.util
 import sys
 import threading
 from collections.abc import Iterator, Sequence
+from concurrent.futures import CancelledError as FutureCancelledError
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -419,8 +421,12 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         try:
             spec = self._find_delegate_spec(fullname, path, target)
         except BaseException as exc:
-            self._module_load_failed(fullname, exc)
-            check_failure(exc)
+            # A cancelled probe ran neither the loader nor the patch callback.
+            # Still sanitize mixed groups without latching a control signal.
+            if isinstance(exc, Exception) and not isinstance(exc, FutureCancelledError):
+                self._module_load_failed(fullname, exc)
+            if isinstance(exc, (Exception, getattr(builtins, "BaseExceptionGroup", ()))):
+                check_failure(exc)
             raise
         if spec is None:
             return None
