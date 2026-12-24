@@ -7,6 +7,7 @@ import copy
 import importlib
 import linecache
 import re
+from concurrent.futures import CancelledError as FutureCancelledError
 from configparser import NoSectionError
 from itertools import islice
 from json import JSONDecodeError
@@ -226,6 +227,9 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
                 end_offset = _syntax_column(exc.text, end_offset, end=True)
         location = (filename, exc.lineno, offset, text, exc.end_lineno, end_offset)
         return kind(message, location)
+    if isinstance(exc, FutureCancelledError):
+        # Callers must still recognize cancellation after masking the message.
+        return FutureCancelledError(*(_display_arg(arg) for arg in exc.args))
     if isinstance(exc, NoSectionError):
         # The constructor formats the section name, not the rendered message.
         return NoSectionError(display_path(exc.section))
