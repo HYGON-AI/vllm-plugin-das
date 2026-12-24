@@ -1174,6 +1174,15 @@ def test_dynamo_failure_keeps_state_without_counting_twice(mode, monkeypatch):
     assert message in str(failure)
     assert TARGET_MODULE not in "".join(traceback.format_exception(error))
 
+    monkeypatch.setitem(counters, "graph_break", counters["graph_break"].copy())
+    breaks = counters["graph_break"]
+    prior_breaks = sum(breaks.values())
+    error.remove_from_stats()
+    error.add_to_stats("graph_break")
+    assert sum(stats.values()) == before
+    assert sum(breaks.values()) == prior_breaks + 1
+    assert TARGET_MODULE not in str(error)
+
     def failing_backend(gm, example_inputs):
         raise ValueError(f"bad shape: {label}")
 
@@ -1212,3 +1221,38 @@ def test_cancel_and_real_finder_error_still_latch(monkeypatch):
             importlib.import_module(target)
     finally:
         coordinator.uninstall()
+
+
+@pytest.mark.parametrize("source", ["asyncio", "futures"])
+def test_timeout_category_survives_cleanup(source):
+    import asyncio
+    import concurrent.futures
+
+    kind = asyncio.TimeoutError if source == "asyncio" else concurrent.futures.TimeoutError
+    failure = kind(f"{TARGET_MODULE} probe timed out")
+
+    def fail():
+        raise failure
+
+    with pytest.raises(kind) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, fail, registry=PatchRegistry())
+    assert type(caught.value) is kind
+    assert str(caught.value) == display_path(failure)
+    assert TARGET_MODULE in str(failure)
+    assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("section, option", [("runtime", TARGET_MODULE), (TARGET_MODULE, "enabled")])
+def test_missing_option_preserves_fields(section, option):
+    from configparser import ConfigParser, NoOptionError
+
+    config = ConfigParser()
+    config.add_section(section)
+    with pytest.raises(NoOptionError) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, lambda: config.get(section, option),
+                  registry=PatchRegistry())
+    error = caught.value
+    assert error.section == display_path(section)
+    assert error.option == display_path(config.optionxform(option))
+    assert TARGET_MODULE not in "".join(traceback.format_exception(error))
+    assert "<backend>" in str(error)
