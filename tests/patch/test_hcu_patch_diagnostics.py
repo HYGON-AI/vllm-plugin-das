@@ -1953,3 +1953,42 @@ def test_xml_parse_error_keeps_code_and_position(worker):
     assert error.position == original.value.position
     assert str(error) == str(original.value)
     assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("kind", [
+    "LoweringException", "MissingOperatorWithoutDecomp",
+    "MissingOperatorWithDecomp", "CppWrapperCodegenError",
+])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("folder", ["public", "amd"])
+def test_inductor_operator_failure_keeps_type_and_message(kind, nested, folder):
+    torch = pytest.importorskip("torch")
+    from torch._inductor import exc
+
+    cls = getattr(exc, kind)
+    target = torch.ops.aten.add.Tensor
+    if cls is exc.LoweringException:
+        original = cls(ValueError("shape"), target, [], {})
+    elif cls is exc.CppWrapperCodegenError:
+        original = cls("shape")
+    else:
+        original = cls(target, [], {})
+    wrapper = exc.InductorError(original, None) if nested else None
+
+    def fail():
+        if wrapper is not None:
+            raise wrapper from original
+        raise original
+
+    # Vary only the callback filename, leaving the diagnostic itself neutral.
+    fail.__code__ = fail.__code__.replace(co_filename=f"/models/{folder}/backend.py")
+    with pytest.raises(exc.InductorError if nested else cls) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, fail, registry=PatchRegistry())
+    error = caught.value
+    for item in (error.inner_exception, error.__cause__) if nested else (error,):
+        assert type(item) is cls
+        assert str(item) == str(original)
+    rendered = "".join(traceback.format_exception(error))
+    assert "/models/amd/" not in rendered
+    if folder == "public":
+        assert "/models/public/backend.py" in rendered

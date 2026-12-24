@@ -289,7 +289,13 @@ def _rebuild_error(exc: BaseException, state: _Cleanup) -> BaseException:
     # Do not import torch during plugin discovery.
     if (kind.__module__ == "configparser" and isinstance(exc, ConfigError)) or (
         kind.__module__ == "torch._inductor.exc"
-        and kind.__name__ in ("CppCompileError", "CUDACompileError")
+        # These constructors require operator details absent from args, add
+        # prefixes, or consult compiler settings. Copy the rendered error once.
+        and kind.__name__ in (
+            "CppCompileError", "CUDACompileError", "CppWrapperCodegenError",
+            "InvalidCxxCompiler", "LoweringException", "MissingOperatorWithDecomp",
+            "MissingOperatorWithoutDecomp",
+        )
     ):
         return _copy_structured_error(exc)
     if isinstance(exc, _async_cancelled_type()):
