@@ -32,12 +32,12 @@ def _import_cause(exc: BaseException) -> BaseException:
     # Standalone adapter tests provide only this file, without the parent package.
     if __package__ == "vllm_hcu.patch.worker.core_fix":
         try:
-            from ..._diagnostics import safe_cause
+            from ..._diagnostics import cause_for_raise
         except ModuleNotFoundError as missing:
             if missing.name not in ("vllm_hcu", "vllm_hcu.patch", "vllm_hcu.patch._diagnostics"):
                 raise
         else:
-            return safe_cause(exc)
+            return cause_for_raise(exc)
     # Standalone copies cannot import the shared traceback sanitizer.
     # Construct detached children so neither their frames nor their notes
     # expose the original import path. Keep cancellation and exit semantics.
