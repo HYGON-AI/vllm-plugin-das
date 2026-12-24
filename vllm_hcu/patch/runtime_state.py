@@ -13,10 +13,10 @@ import multiprocessing
 import os
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ContextDecorator
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Callable, Iterator, Sequence, TypeVar
+from typing import Callable, Sequence, TypeVar
 
 from ._diagnostics import check_failure, display_path
 
@@ -401,29 +401,42 @@ def run_patch(
     return result
 
 
-@contextmanager
+@dataclass
+class _ApplyingPatch(ContextDecorator):
+    # A generator context manager turns a replacement StopIteration into
+    # RuntimeError (PEP 479). Raise sanitized exceptions from __exit__ instead.
+    patch_id: str
+    targets: str | Sequence[str]
+    feature_enabled: bool
+    registry: PatchRegistry
+
+    def _recreate_cm(self) -> _ApplyingPatch:
+        return replace(self)
+
+    def __enter__(self) -> bool:
+        self.registry.declare(self.patch_id, self.targets)
+        self.should_apply = self.registry.begin(self.patch_id)
+        return self.should_apply
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if not self.should_apply:
+            return
+        if exc is not None:
+            self.registry.mark_failed(self.patch_id, exc)
+            check_failure(exc)
+        else:
+            self.registry.mark_applied(self.patch_id, feature_enabled=self.feature_enabled)
+
+
 def applying_patch(
     patch_id: str,
     targets: str | Sequence[str],
     *,
     feature_enabled: bool = True,
     registry: PatchRegistry = PATCH_REGISTRY,
-) -> Iterator[bool]:
+) -> _ApplyingPatch:
     """Context-manager form of :func:`run_patch`."""
-
-    registry.declare(patch_id, targets)
-    should_apply = registry.begin(patch_id)
-    if not should_apply:
-        yield False
-        return
-    try:
-        yield True
-    except BaseException as exc:
-        registry.mark_failed(patch_id, exc)
-        check_failure(exc)
-        raise
-    else:
-        registry.mark_applied(patch_id, feature_enabled=feature_enabled)
+    return _ApplyingPatch(patch_id, targets, feature_enabled, registry)
 
 
 __all__ = [
