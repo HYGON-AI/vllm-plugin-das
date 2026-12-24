@@ -1415,3 +1415,86 @@ def test_dynamo_repeated_raise_preserves_independent_count(monkeypatch):
     del first, caught
     gc.collect()
     assert ref() is None
+
+
+def test_applying_patch_preserves_stop_iteration_and_registry_state():
+    from vllm_hcu.patch.runtime_state import applying_patch
+
+    registry = PatchRegistry()
+    original = StopIteration(TARGET_MODULE)
+    with pytest.raises(StopIteration) as caught:
+        with applying_patch(PATCH_ID, TARGET_MODULE, registry=registry) as active:
+            assert active
+            raise original
+    assert caught.value.value == display_path(TARGET_MODULE)
+    assert original.value == TARGET_MODULE
+    assert registry.get(PATCH_ID).status.value == "failed"
+
+    registry = PatchRegistry()
+    with applying_patch(PATCH_ID, TARGET_MODULE, registry=registry) as active:
+        assert active
+    with pytest.raises(StopIteration) as skipped:
+        with applying_patch(PATCH_ID, TARGET_MODULE, registry=registry) as active:
+            assert not active
+            raise original
+    assert skipped.value is original
+    assert registry.get(PATCH_ID).status.value == "applied"
+
+
+def test_json_os_error_preserves_original_document_and_offsets():
+    # Requests combines OSError and JSONDecodeError with the same layout.
+    class ResponseError(OSError, json.JSONDecodeError):
+        def __init__(self, msg, doc, pos):
+            json.JSONDecodeError.__init__(self, msg, doc, pos)
+            OSError.__init__(self, *self.args)
+
+    doc = '{"' + TARGET_MODULE + '": ]}'
+    original = ResponseError(TARGET_MODULE, doc, doc.index("]"))
+
+    def fail():
+        raise original
+
+    with pytest.raises(ResponseError) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, fail, registry=PatchRegistry())
+    error = caught.value
+    assert TARGET_MODULE not in str(error)
+    assert error.doc == doc and error.doc[error.pos] == "]"
+    assert (error.lineno, error.colno) == (original.lineno, original.colno)
+
+
+@pytest.mark.skipif(not hasattr(builtins, "ExceptionGroup"), reason="requires Python 3.11")
+def test_nested_dynamo_events_move_once_on_reraise(monkeypatch):
+    pytest.importorskip("torch")
+    from torch._dynamo.exc import Unsupported
+    from torch._dynamo.utils import counters
+
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    for category in ("unimplemented", "graph_break"):
+        monkeypatch.setitem(counters, category, counters[category].copy())
+    stats = counters["unimplemented"]
+    message = f"{TARGET_MODULE} nested"
+    masked = display_path(message)
+    before = stats.copy()
+    first = Unsupported(message)
+    second = Unsupported(message)
+    independent = Unsupported(message)
+    group = builtins.ExceptionGroup("outer", [builtins.ExceptionGroup("inner", [first]), first])
+    group.__cause__ = second
+    safe_cause(group)
+    assert stats[message] == before[message] + 3
+
+    def fail():
+        raise group
+
+    for _ in range(2):
+        with pytest.raises(builtins.ExceptionGroup) as caught:
+            run_patch(PATCH_ID, TARGET_MODULE, fail, registry=PatchRegistry())
+        assert stats[message] == before[message] + 1
+        assert stats[masked] == before[masked] + 2
+    child = caught.value.exceptions[0].exceptions[0]
+    child.remove_from_stats()
+    child.add_to_stats("graph_break")
+    caught.value.__cause__.remove_from_stats()
+    independent.remove_from_stats()
+    assert stats == before
