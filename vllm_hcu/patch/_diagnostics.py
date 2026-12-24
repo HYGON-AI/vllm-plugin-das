@@ -8,6 +8,9 @@ import importlib
 import linecache
 import re
 import sys
+import threading
+import traceback
+import weakref
 from concurrent.futures import CancelledError as FutureCancelledError
 from configparser import NoOptionError, NoSectionError
 from itertools import islice
@@ -140,6 +143,36 @@ def _copy_os_error(exc: OSError, ancestors: set[int]) -> OSError:
     return error
 
 
+def _is_dynamo_error(exc: BaseException) -> bool:
+    return any(cls.__module__ == "torch._dynamo.exc" for cls in type(exc).__mro__)
+
+
+def _frame_line(frame: traceback.FrameSummary) -> str:
+    # Reading a lazy line must not mutate the original or mask the failure.
+    try:
+        return copy.copy(frame).line or ""
+    except Exception:
+        return ""
+
+
+def _display_stack(stack):
+    """Dynamo formats real_stack separately from the exception traceback."""
+    frames = []
+    for frame in stack:
+        if not isinstance(frame, traceback.FrameSummary):
+            frames.append(frame)
+            continue
+        line = _frame_line(frame)
+        span = {}
+        if sys.version_info >= (3, 11):
+            span = dict(end_lineno=frame.end_lineno, colno=frame.colno, end_colno=frame.end_colno)
+        frames.append(traceback.FrameSummary(
+            display_path(frame.filename), frame.lineno, display_path(frame.name),
+            lookup_line=False, line=display_path(line) if line else "", **span,
+        ))
+    return traceback.StackSummary.from_list(frames)
+
+
 def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
     if isinstance(exc, getattr(builtins, "BaseExceptionGroup", ())):
         children = [safe_cause(child, _ancestors=ancestors) for child in exc.exceptions]
@@ -151,14 +184,14 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
     # Dynamo constructors record statistics and may require arguments that
     # aren't in args. Avoid both __init__ and copy.copy's pickle constructor.
     # Do not import torch during plugin discovery.
-    if not _unsafe_type(exc) and any(
-        cls.__module__ == "torch._dynamo.exc" for cls in type(exc).__mro__
-    ):
+    if not _unsafe_type(exc) and _is_dynamo_error(exc):
         error = BaseException.__new__(type(exc), *(_display_arg(arg) for arg in exc.args))
         for key, value in vars(exc).items():
             if key == "__notes__":
                 continue
-            if key == "inner_exception" and isinstance(value, BaseException):
+            if key == "real_stack" and value:
+                value = _display_stack(value)
+            elif key == "inner_exception" and isinstance(value, BaseException):
                 if id(value) not in ancestors:
                     value = safe_cause(value, _ancestors=ancestors)
             elif key in ("msg", "message", "backend_name") and isinstance(value, str):
@@ -339,6 +372,13 @@ def _scan_error(exc: BaseException, _ancestors: set[int] | None) -> BaseExceptio
         if id(current) in seen:
             continue
         seen.add(id(current))
+        if _is_dynamo_error(current) and any(
+            _BACKEND.search(value)
+            for frame in vars(current).get("real_stack") or ()
+            if isinstance(frame, traceback.FrameSummary)
+            for value in (frame.filename, frame.name, _frame_line(frame))
+        ):
+            return _clean_error(exc, _ancestors)
         if _unsafe_type(current):
             return _clean_error(exc, _ancestors)
         if isinstance(current, SyntaxError) and any(
@@ -371,6 +411,12 @@ def _scan_error(exc: BaseException, _ancestors: set[int] | None) -> BaseExceptio
     return exc
 
 
+# Count an event once even if its original exception is raised again. Weak
+# values avoid retaining tracebacks and allow the interpreter to reuse ids.
+_moved_events = weakref.WeakValueDictionary()
+_move_lock = threading.RLock()
+
+
 def _move_dynamo_count(original: BaseException, cleaned: BaseException) -> None:
     # Dynamo uses msg for both GraphCompileReason and counter removal.
     # Transfer just this event on re-raise. Formatting a cause alone must
@@ -383,13 +429,17 @@ def _move_dynamo_count(original: BaseException, cleaned: BaseException) -> None:
     if not isinstance(old, str) or not isinstance(new, str) or old == new:
         return
     counters = getattr(sys.modules.get("torch._dynamo.utils"), "counters", {})
-    stats = counters.get(vars(original).get("category"))
-    if stats is None or stats.get(old, 0) <= 0:
-        return
-    stats[new] = stats.get(new, 0) + 1
-    stats[old] -= 1
-    if not stats[old]:
-        del stats[old]
+    with _move_lock:
+        if _moved_events.get(id(original)) is original:
+            return
+        stats = counters.get(vars(original).get("category"))
+        if stats is None or stats.get(old, 0) <= 0:
+            return
+        _moved_events[id(original)] = original
+        stats[new] = stats.get(new, 0) + 1
+        stats[old] -= 1
+        if not stats[old]:
+            del stats[old]
 
 
 def check_failure(exc: BaseException) -> None:
