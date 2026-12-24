@@ -983,7 +983,7 @@ def test_cancelled_spec_probe_can_be_retried(monkeypatch, signal):
     }[signal]
     if signal == "mixed":
         cancelled = builtins.BaseExceptionGroup(
-            "probe", [asyncio.CancelledError(), ImportError(TARGET_MODULE)]
+            "probe", [asyncio.CancelledError(), builtins.ExceptionGroup("inner", [CancelledError()])]
         )
     if signal in ("group", "nested"):
         cancelled = builtins.ExceptionGroup("cancel", [CancelledError(*args)])
@@ -1090,6 +1090,10 @@ def test_dynamo_failure_keeps_state_without_counting_twice(mode, monkeypatch):
     params = inspect.signature(Unsupported).parameters
     monkeypatch.setitem(counters, "unimplemented", counters["unimplemented"].copy())
     stats = counters["unimplemented"]
+    # Another event may already use either key. Only this event may move.
+    stats[message] += 2
+    stats[display_path(message)] += 3
+    original_stats = stats.copy()
     before = sum(stats.values())
     failure = Unsupported(message, **{k: v for k, v in options.items() if k in params})
     # Exercise the control fields on runtimes predating these constructor options.
@@ -1114,9 +1118,19 @@ def test_dynamo_failure_keeps_state_without_counting_twice(mode, monkeypatch):
     prior_breaks = sum(breaks.values())
     error.remove_from_stats()
     error.add_to_stats("graph_break")
-    assert sum(stats.values()) == before
+    assert stats == original_stats
     assert sum(breaks.values()) == prior_breaks + 1
     assert TARGET_MODULE not in str(error)
+
+    from torch._dynamo import output_graph
+    from torch._dynamo.backends.debugging import ExplainOutput
+
+    monkeypatch.setattr(output_graph, "graph_break_reasons", [], raising=False)
+    reason = output_graph.GraphCompileReason(error.msg, error.real_stack or [])
+    report = ExplainOutput([], 0, 1, [reason], 0, [], [], "")
+    assert display_path(message) in str(report)
+    assert TARGET_MODULE not in str(report)
+    assert failure.msg == message
 
     def failing_backend(gm, example_inputs):
         raise ValueError(f"bad shape: {label}")
@@ -1135,7 +1149,9 @@ def test_dynamo_failure_keeps_state_without_counting_twice(mode, monkeypatch):
 
 
 @pytest.mark.skipif(not hasattr(builtins, "ExceptionGroup"), reason="requires Python 3.11")
-def test_cancel_and_real_finder_error_still_latch(monkeypatch):
+@pytest.mark.parametrize("mode", ["future", "asyncio", "nested"])
+def test_cancel_and_real_finder_error_still_latch(monkeypatch, mode):
+    import asyncio
     from concurrent.futures import CancelledError
 
     registry = PatchRegistry()
@@ -1144,13 +1160,19 @@ def test_cancel_and_real_finder_error_still_latch(monkeypatch):
     coordinator.register_callback(PATCH_ID, target, lambda module: None)
 
     def fail(*args):
-        raise builtins.ExceptionGroup("probe", [CancelledError(), ImportError("missing")])
+        cancel = CancelledError() if mode == "future" else asyncio.CancelledError()
+        failure = ImportError(f"missing {TARGET_MODULE}")
+        if mode == "nested":
+            failure = builtins.ExceptionGroup("inner", [CancelledError(), failure])
+        raise builtins.BaseExceptionGroup("probe", [cancel, failure])
 
     monkeypatch.setattr(coordinator, "_find_delegate_spec", fail)
     coordinator.install()
     try:
-        with pytest.raises(builtins.ExceptionGroup):
+        with pytest.raises(builtins.BaseExceptionGroup) as caught:
             importlib.util.find_spec(target)
+        rendered = "".join(traceback.format_exception(caught.value))
+        assert TARGET_MODULE not in rendered and "missing" in rendered
         assert registry.get(PATCH_ID).status.value == "failed"
         with pytest.raises(RuntimeError, match="probe"):
             importlib.import_module(target)
