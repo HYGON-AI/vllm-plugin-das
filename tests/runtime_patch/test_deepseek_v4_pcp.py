@@ -77,15 +77,27 @@ def test_v4_interleaved_cache_is_rejected(architecture):
         _validate_hcu_pcp_scope(config)
 
 
-def test_v41_multimodal_pcp_is_admitted_by_the_hcu_scope():
-    """The native V4.1 VL outer model is valid on the existing PCP path."""
+def test_legacy_v41_multimodal_pcp_is_rejected_before_manager_construction():
+    from vllm_hcu.v1.pcp_manager import make_hcu_pcp_manager_cls
+
     config = _make_pcp_config(
         architecture="DeepseekV41ForCausalLM",
         pcp=8,
         tp=1,
         multimodal=True,
     )
+    with pytest.raises(ValueError, match="multimodal.*adapter_extension"):
+        _validate_hcu_pcp_scope(config)
+    with pytest.raises(ValueError, match="multimodal"):
+        make_hcu_pcp_manager_cls(config).validate_config(config, True)
+
+    config.model_config.supports_multimodal_inputs = False
     assert _validate_hcu_pcp_scope(config) is True
+    make_hcu_pcp_manager_cls(config).validate_config(config, False)
+
+    config.model_config.supports_multimodal_inputs = True
+    config.parallel_config.prefill_context_parallel_size = 1
+    assert _validate_hcu_pcp_scope(config) is False
 
 
 def test_v4_multimodal_pcp_remains_rejected():

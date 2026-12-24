@@ -4,10 +4,16 @@ The vLLM Core tree already provides the `DeepseekV41ForCausalLM` multimodal
 outer model. It owns the vision tower, image processor, image-span embedding
 merge, and the raw image-token path used by the V4.1 MoE router.
 
-The HCU sidecar previously rejected every multimodal model when PCP was
-enabled. This revision admits the V4.1 architecture on the existing PCP path.
-The older text-only `DeepseekV4ForCausalLM` path remains rejected for
-multimodal inputs because it has no validated vision outer model.
+Use the v0.33 [Adapter extension](../../adapter_extension/README.md)
+(`hcu-vllm-das-plugin`) with `adapter-das` for V4.1 multimodal PCP.
+The Adapter runner factory selects a Core PCP manager that accepts V4.1
+image inputs. Core constructs the manager before KV cache allocation and
+attaches block tables later through `set_block_tables()`.
+
+The repository-root `vllm_hcu` tree is a legacy reference with a different
+manager interface. Its `HcuGPUModelRunnerV2` path rejects V4.1 multimodal
+PCP during configuration. The older `DeepseekV4ForCausalLM` model also
+remains text-only.
 
 ## Required service shape
 
@@ -32,8 +38,7 @@ rank-local padding and workspace calculations.
 
 ## Scope of this change
 
-The change updates the HCU PCP admission predicates and adds CPU configuration
-contracts, including the Layer Split architecture admission. It does not claim
-that a particular checkpoint contains vision weights, and it does not add an
-image-generation diffusion model. The first hardware validation must therefore
-inspect the checkpoint metadata before starting the service.
+CPU tests cover the Adapter runner selection, Core manager construction,
+and delayed binding of block tables for regular and W4A8 profiling runners,
+with and without Layer Split. Check the checkpoint metadata and vision
+weights before hardware validation.
