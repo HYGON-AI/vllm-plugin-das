@@ -22,7 +22,7 @@ _dp_add = None
 
 
 class _IdleBurst:
-    """Coalesce arrivals before registration with one bounded timer per burst.
+    """Coalesce registered arrivals before dispatch with one bounded timer per burst.
 
     With only a few established decoders, admitting a whole DP wave of long
     prompts at once monopolizes every EP rank. Let those decoders finish if
@@ -40,7 +40,7 @@ class _IdleBurst:
         self.deadline = start + 0.060
         self.drain_deadline = start + grace
         if self.residents:
-            loop.call_at(self.deadline, self._release)
+            loop.call_at(min(self.deadline, self.drain_deadline), self._release)
         else:
             loop.call_later(0.012, self._check)
 
@@ -61,14 +61,30 @@ class _IdleBurst:
         self.engine._dsv4_idle_burst = None
         self.ready.set()
 
-    async def wait(self, tokens):
+    async def wait(self, tokens, queue):
         self.count += 1
         self.tokens += tokens
+        # Abort produces a terminal output. Wake the caller immediately,
+        # leaving that output in the collector for generate() to consume.
+        released = asyncio.create_task(self.ready.wait())
+        aborted = asyncio.create_task(queue.ready.wait())
         try:
-            await self.ready.wait()
+            await asyncio.wait((released, aborted), return_when=asyncio.FIRST_COMPLETED)
         finally:
+            released.cancel()
+            aborted.cancel()
             self.tokens -= tokens
             self.count -= 1
+
+
+def _decode_grace_ms(cfg):
+    extra = getattr(cfg, "additional_config", None)
+    if not isinstance(extra, dict):
+        return 0
+    grace = extra.get("dsv4_decode_grace_ms", 0)
+    if type(grace) is not int or not 0 <= grace <= 10000:
+        raise ValueError("Expected dsv4_decode_grace_ms between 0 and 10000")
+    return grace
 
 
 def _new_burst(engine, tokens):
@@ -89,29 +105,103 @@ def _new_burst(engine, tokens):
             return None
         if state.max_tokens_param - state.detokenizer.num_output_tokens() > 1024:
             return None
-    grace = engine.vllm_config.additional_config.get("dsv4_decode_grace_ms", 0)
+    grace = _decode_grace_ms(engine.vllm_config)
     return _IdleBurst(engine, active, grace / 1000) if grace else None
 
 
+def _local_kv(cfg):
+    # The built-in decode benchmark fills blocks synchronously on this
+    # worker. Real transfers and external connector implementations stay out.
+    transfer = cfg.kv_transfer_config
+    local_fill = (getattr(transfer, "kv_connector", None) == "DecodeBenchConnector"
+                  and getattr(transfer, "kv_connector_module_path", None) is None)
+    return transfer is None or local_fill
+
+
+def _supports_local_dp(client):
+    cfg = getattr(client, "vllm_config", None)
+    if (getattr(client, "client_count", None) != 1
+            or not hasattr(client, "reqs_in_flight") or len(client.core_engines) != 8
+            or not is_flash(cfg) or not _local_kv(cfg)):
+        return False
+    try:
+        validate(cfg)
+    except ValueError:
+        return False
+    return True
+
+
+async def _rollback_dispatch(client, rid, *, already_aborted):
+    from vllm.v1.engine.async_llm import logger
+
+    # Routing charges the rank before the transport can fail. A concurrent
+    # abort may already have sent ABORT and removed the frontend state.
+    if rid not in client.reqs_in_flight:
+        return
+    try:
+        if not already_aborted:
+            await client.abort_requests_async([rid])
+    except Exception:
+        logger.warning("Failed to abort after dispatch error", exc_info=True)
+    finally:
+        # A finished notification may have released the rank during abort.
+        rank = client.reqs_in_flight.pop(rid, None)
+        if rank is not None:
+            client.engine_inflight[rank] -= 1
+
+
 def _align_idle_burst(add):
-    """Wait before Core registration so cancellation leaves no queued work."""
+    """Delay only the EngineCore send, keeping AsyncLLM admission and abort visible."""
+    from vllm.v1.engine.async_llm import logger
+
     @wraps(add)
     async def enqueue(engine, request, prompt, parent_req, index, queue):
         client = engine.engine_core
-        if (parent_req is None and not request.resumable
-                and request.data_parallel_rank is None
-                and request.prompt_token_ids and not getattr(request, "priority", 0)
-                and getattr(client, "client_count", None) == 1
-                and len(client.core_engines) == 8
-                and hasattr(client, "reqs_in_flight")):
-            tokens = len(request.prompt_token_ids)
-            burst = getattr(engine, "_dsv4_idle_burst", None)
-            if burst is None:
-                burst = _new_burst(engine, tokens)
-                engine._dsv4_idle_burst = burst
-            if burst is not None and (not burst.residents or tokens > 8192):
-                await burst.wait(tokens)
-        return await add(engine, request, prompt, parent_req, index, queue)
+        if (not _supports_local_dp(client) or parent_req is not None
+                or request.resumable or request.data_parallel_rank is not None
+                or not request.prompt_token_ids or request.priority
+                or request.request_id in client.reqs_in_flight
+                or engine.output_processor.has_request(request.request_id)):
+            return await add(engine, request, prompt, parent_req, index, queue)
+
+        tokens = len(request.prompt_token_ids)
+        burst = getattr(engine, "_dsv4_idle_burst", None)
+        if burst is None:
+            burst = _new_burst(engine, tokens)
+            engine._dsv4_idle_burst = burst
+        if burst is None or (burst.residents and tokens <= 8192):
+            return await add(engine, request, prompt, parent_req, index, queue)
+
+        # Mirror AsyncLLM._add_request up to its first await. Calling add()
+        # again after the wait would register the same request twice.
+        rid = request.request_id
+        processor = engine.output_processor
+        engine.check_admission(request_id=rid)
+        processor.add_request(request, prompt, parent_req, index, queue)
+        state = processor.request_states[rid]
+        try:
+            await burst.wait(tokens, queue)
+        except BaseException:
+            if processor.request_states.get(rid) is state:
+                processor.abort_requests((rid,), internal=True)
+            raise
+        if processor.request_states.get(rid) is not state:
+            return  # Already aborted, possibly with a new request using this ID.
+        if queue.ready.is_set():  # Engine failure while waiting.
+            processor.abort_requests((rid,), internal=True)
+            return
+
+        try:
+            await client.add_request_async(request)
+        except BaseException:
+            current = processor.request_states.get(rid)
+            if current is state:
+                processor.abort_requests((rid,), internal=True)
+            if current is None or current is state:
+                await _rollback_dispatch(client, rid, already_aborted=current is None)
+            raise
+        if engine.log_requests:
+            logger.info("Added request %s.", rid)
 
     return enqueue
 
@@ -124,9 +214,10 @@ def _single_client_route(route):
 
     @wraps(route)
     def select(client, request):
+        if not _supports_local_dp(client):
+            return route(client, request)
         snapshot = client.lb_engines
-        if (client.client_count != 1 or len(client.core_engines) != 8
-                or len(snapshot) != 8 or request.data_parallel_rank is not None
+        if (len(snapshot) != 8 or request.data_parallel_rank is not None
                 or request.resumable or request.request_id in client.reqs_in_flight
                 or any(usage > 0.5 for _, _, usage in snapshot)):
             return route(client, request)
@@ -155,6 +246,7 @@ def ll_capacity(max_num_tokens, extra=None):
 
 
 def use_auto(cfg):
+    _decode_grace_ms(cfg)
     extra = getattr(cfg, "additional_config", None)
     if not isinstance(extra, dict) or "dsv4_all2all_backend" not in extra:
         return False
@@ -165,18 +257,10 @@ def use_auto(cfg):
         raise ValueError("Expected dsv4_decode_block_k=256 or 512")
     if type(extra.get("dsv4_fp8_dispatch", False)) is not bool:
         raise ValueError("Expected boolean dsv4_fp8_dispatch")
-    grace = extra.get("dsv4_decode_grace_ms", 0)
-    if type(grace) is not int or not 0 <= grace <= 10000:
-        raise ValueError("Expected dsv4_decode_grace_ms between 0 and 10000")
     # LL can remap round-robin IDs, but HT dispatch assumes contiguous experts.
     if cfg.parallel_config.expert_placement_strategy != "linear":
         raise ValueError("V4 DeepEP auto requires expert_placement_strategy=linear")
-    # The built-in decode benchmark fills blocks synchronously on this
-    # worker. Real transfers and external connector implementations stay out.
-    transfer = cfg.kv_transfer_config
-    local_fill = (getattr(transfer, "kv_connector", None) == "DecodeBenchConnector"
-                  and getattr(transfer, "kv_connector_module_path", None) is None)
-    if (transfer is not None and not local_fill) or cfg.scheduler_config.max_num_seqs > 64:
+    if not _local_kv(cfg) or cfg.scheduler_config.max_num_seqs > 64:
         raise ValueError("V4 DeepEP auto requires colocated IFB and at most 64 sequences")
     if not cfg.model_config.enforce_eager:
         compilation = cfg.compilation_config

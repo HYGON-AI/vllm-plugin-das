@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """DP-local budget transitions for V4 Flash without loading weights."""
+import asyncio
+from collections import Counter
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
 from hcu_vllm_das.dsv4_scheduler import DSV4DecodeScheduler
+from test_dsv4_decode import decode_config
 
 
 def make_scheduler():
@@ -69,11 +73,11 @@ def test_auto_ll_capacity():
 
 
 def test_single_client_stale_load():
-    from collections import Counter
     from vllm.v1.engine.core_client import DPLBAsyncMPClient
     from hcu_vllm_das.dsv4_decode import _single_client_route
 
     client = object.__new__(DPLBAsyncMPClient)
+    client.vllm_config = decode_config()
     client.client_count = 1
     client.core_engines = list(range(8))
     client.reqs_in_flight = {}
@@ -97,13 +101,22 @@ def test_single_client_stale_load():
     assert route(client, request(16)) == 3
     assert client.engine_inflight[3] == 3
 
+    # The very same wrapper must respect the coordinator on a non-target model.
+    client.vllm_config = decode_config()
+    client.vllm_config.model_config.hf_config.model_type = "other"
+    client.lb_engines = [[0, 1, 0.0]] + [[0, 0, 0.0] for _ in range(7)]
+    client.reqs_in_flight.clear()
+    client.engine_inflight.clear()
+    assert route(client, request(17)) == 1
+
 
 @pytest.mark.parametrize("clients,usage", [(1, 0.8), (2, 0.0), (1, 0.0)])
 def test_dp_snapshot_restored(clients, usage):
     from hcu_vllm_das.dsv4_decode import _single_client_route
 
     snapshot = [[1, 0, usage] for _ in range(8)]
-    client = SimpleNamespace(client_count=clients, lb_engines=snapshot,
+    client = SimpleNamespace(vllm_config=decode_config(), client_count=clients,
+                             lb_engines=snapshot,
                              core_engines=list(range(8)), reqs_in_flight={})
     request = SimpleNamespace(request_id="r", data_parallel_rank=None, resumable=False)
 
@@ -116,42 +129,175 @@ def test_dp_snapshot_restored(clients, usage):
     assert client.lb_engines is snapshot
 
 
-def test_idle_short_burst_and_cancellation():
-    import asyncio
+def make_frontend():
+    from vllm.v1.engine.async_llm import AsyncLLM
+    from vllm.v1.engine.output_processor import OutputProcessor
     from hcu_vllm_das.dsv4_decode import _align_idle_burst
 
+    cfg = decode_config()
+    cfg.additional_config = {"dsv4_decode_grace_ms": 10000}
+    cfg.scheduler_config = SimpleNamespace(max_num_queued_reqs=None, max_num_queued_tokens=None)
+    client = SimpleNamespace(vllm_config=cfg, client_count=1, core_engines=list(range(8)),
+                             reqs_in_flight={}, engine_inflight=Counter(),
+                             add_request_async=AsyncMock(), abort_requests_async=AsyncMock())
+    engine = SimpleNamespace(engine_core=client, vllm_config=cfg, log_requests=False,
+                             scheduler_config=cfg.scheduler_config, admission_stats=None,
+                             logger_manager=None, output_processor=OutputProcessor(None, log_stats=False))
+    for name in ("check_admission", "_record_admission_rejection", "get_num_unfinished_requests",
+                 "get_num_queued_tokens", "abort"):
+        setattr(engine, name, getattr(AsyncLLM, name).__get__(engine))
+    engine.add = _align_idle_burst(AsyncLLM._add_request).__get__(engine)
+    return engine
+
+
+def make_request(i, tokens=16384, rank=None):
+    from vllm import SamplingParams
+    from vllm.v1.engine import EngineCoreRequest
+    from vllm.v1.engine.output_processor import RequestOutputCollector
+
+    params = SamplingParams(max_tokens=1024, detokenize=False)
+    req = EngineCoreRequest(request_id=f"int{i}", external_req_id=f"ext{i}",
+                            prompt_token_ids=[1] * tokens, mm_features=None,
+                            sampling_params=params, pooling_params=None,
+                            arrival_time=0., lora_request=None, cache_salt=None,
+                            data_parallel_rank=rank)
+    return req, None, None, 0, RequestOutputCollector(params.output_kind, req.request_id)
+
+
+@pytest.mark.parametrize("internal", [False, True])
+def test_abort_during_decode_guard(internal):
+    from vllm.v1.engine.async_llm import MaxQueuedTokensError, QueueOverflowError
+
     async def check():
-        client = SimpleNamespace(client_count=1, core_engines=list(range(8)),
-                                 reqs_in_flight={})
-        engine = SimpleNamespace(engine_core=client)
-        calls = []
-
-        @_align_idle_burst
-        async def add(engine, request, prompt, parent_req, index, queue):
-            calls.append(index)
-
-        def send(index, length=4096, rank=None):
-            r = SimpleNamespace(resumable=False, data_parallel_rank=rank,
-                                prompt_token_ids=range(length))
-            return add(engine, r, None, None, index, None)
-
-        pending = [asyncio.create_task(send(i)) for i in range(3)]
+        engine = make_frontend()
+        client = engine.engine_core
+        processor = engine.output_processor
+        processor.add_request(*make_request(8, 1))
+        processor.request_states["int8"].is_prefilling = False
+        client.reqs_in_flight["int8"] = 0
+        wave = [make_request(i) for i in range(8)]
+        pending = [asyncio.create_task(engine.add(*args)) for args in wave]
         await asyncio.sleep(0)
-        assert not calls
-        pending[1].cancel()
-        await send(3, 16384, 2)
-        client.reqs_in_flight["other"] = 0
-        await send(4, rank=1)
-        assert calls == [3, 4]
-        await asyncio.gather(*pending, return_exceptions=True)
-        assert calls == [3, 4, 0, 2]
+        assert engine.get_num_unfinished_requests() == 9
+        assert engine.get_num_queued_tokens() == 8 * 16384
+        engine.scheduler_config.max_num_queued_reqs = 9
+        with pytest.raises(QueueOverflowError):
+            await engine.add(*make_request(9))
+        engine.scheduler_config.max_num_queued_tokens = 8 * 16384
+        engine.scheduler_config.max_num_queued_reqs = None
+        with pytest.raises(MaxQueuedTokensError):
+            await engine.add(*make_request(9))
+
+        await engine.abort("int0" if internal else "ext0", internal=internal)
+        await asyncio.wait_for(pending[0], 0.5)
+        assert (await asyncio.wait_for(wave[0][-1].get(), 0.5)).finished
+        client.abort_requests_async.assert_awaited_once_with(["int0"])
+        assert engine.get_num_unfinished_requests() == 8
+        assert engine.get_num_queued_tokens() == 7 * 16384
+        assert "ext0" not in processor.external_req_ids
+        assert "int0" not in processor.request_states
+        client.reqs_in_flight.clear()
+        await asyncio.wait_for(asyncio.gather(*pending), 1)
+        sent = [call.args[0].request_id for call in client.add_request_async.await_args_list]
+        assert sorted(sent) == [f"int{i}" for i in range(1, 8)]
         assert engine._dsv4_idle_burst is None
 
     asyncio.run(check())
 
 
+def test_idle_short_burst_and_cancellation():
+    async def check():
+        engine = make_frontend()
+        client = engine.engine_core
+        pending = [asyncio.create_task(engine.add(*make_request(i, 4096))) for i in range(3)]
+        await asyncio.sleep(0)
+        client.add_request_async.assert_not_awaited()
+        pending[1].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending[1]
+        assert engine.get_num_unfinished_requests() == 2
+        assert engine.get_num_queued_tokens() == 8192
+        await engine.add(*make_request(3, rank=2))
+        await asyncio.gather(pending[0], pending[2])
+        sent = [call.args[0].request_id for call in client.add_request_async.await_args_list]
+        assert sent == ["int3", "int0", "int2"]
+        assert engine._dsv4_idle_burst is None
+
+    asyncio.run(check())
+
+
+def test_engine_failure_during_wait():
+    async def check():
+        engine = make_frontend()
+        args = make_request(0)
+        pending = asyncio.create_task(engine.add(*args))
+        await asyncio.sleep(0)
+        engine.output_processor.propagate_error(RuntimeError("engine failed"))
+        await asyncio.wait_for(pending, 0.5)
+        with pytest.raises(RuntimeError, match="engine failed"):
+            await args[-1].get()
+        engine.engine_core.add_request_async.assert_not_awaited()
+        assert not engine.get_num_unfinished_requests()
+        assert not engine.get_num_queued_tokens()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("abort_first", [False, True])
+def test_dispatch_failure_releases_admission_and_rank(abort_first):
+    async def check():
+        engine = make_frontend()
+        client = engine.engine_core
+
+        async def fail(request):
+            client.reqs_in_flight[request.request_id] = 0
+            client.engine_inflight[0] += 1
+            if abort_first:
+                await engine.abort(request.external_req_id)
+            raise RuntimeError("send failed")
+
+        client.add_request_async.side_effect = fail
+        with pytest.raises(RuntimeError, match="send failed"):
+            await engine.add(*make_request(0))
+        assert not engine.get_num_unfinished_requests()
+        assert not engine.get_num_queued_tokens()
+        assert not engine.output_processor.external_req_ids
+        assert not client.reqs_in_flight and not client.engine_inflight[0]
+        client.abort_requests_async.assert_awaited_once_with(["int0"])
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("other", ["model", "dspark", "transfer", "external", "clients"])
+def test_other_instances_keep_native_frontend(other):
+    from hcu_vllm_das.dsv4_decode import _single_client_route
+
+    async def check():
+        engine = make_frontend()
+        cfg, client = engine.vllm_config, engine.engine_core
+        if other == "model":
+            cfg.model_config.hf_config.model_type = "other"
+        elif other == "dspark":
+            cfg.speculative_config = None
+        elif other == "clients":
+            client.client_count = 2
+        elif other == "transfer":
+            cfg.kv_transfer_config = SimpleNamespace(kv_connector="NixlConnector")
+        else:
+            cfg.kv_transfer_config = SimpleNamespace(kv_connector="DecodeBenchConnector",
+                                                     kv_connector_module_path="external")
+        snapshot = client.lb_engines = [[0, 1, 0.0]] + [[0, 0, 0.0] for _ in range(7)]
+        route = _single_client_route(lambda client, request: client.lb_engines)
+        args = make_request(0)
+        assert route(client, args[0]) is snapshot
+        await engine.add(*args)
+        assert not hasattr(engine, "_dsv4_idle_burst")
+        client.add_request_async.assert_awaited_once_with(args[0])
+
+    asyncio.run(check())
+
+
 def test_idle_burst_shared_deadline(monkeypatch):
-    import asyncio
     from hcu_vllm_das.dsv4_decode import _IdleBurst
 
     timers = []
@@ -176,7 +322,6 @@ def test_idle_burst_shared_deadline(monkeypatch):
 
 
 def test_live_decode_guard(monkeypatch):
-    import asyncio
     from hcu_vllm_das.dsv4_decode import _new_burst
 
     now, timers = [0.0], []
@@ -198,6 +343,17 @@ def test_live_decode_guard(monkeypatch):
     state.max_tokens_param = 10000
     assert _new_burst(engine, 51200) is None
     state.max_tokens_param = 1100
+    for grace in (1, 50):
+        engine.vllm_config.additional_config["dsv4_decode_grace_ms"] = grace
+        now[0] = 0.
+        burst = engine._dsv4_idle_burst = _new_burst(engine, 16384)
+        burst.count, burst.tokens = 8, 8 * 16384
+        when, check = timers.pop()
+        assert when == grace / 1000
+        now[0] = when
+        check()
+        assert burst.ready.is_set() and not timers
+    engine.vllm_config.additional_config["dsv4_decode_grace_ms"] = 10000
     for reason in ("drained", "deadline", "small", "cancelled"):
         now[0] = 0.
         active.clear()
@@ -223,6 +379,16 @@ def test_live_decode_guard(monkeypatch):
             poll()
         assert burst.ready.is_set() and engine._dsv4_idle_burst is None
         assert not timers
+
+
+@pytest.mark.parametrize("value", [True, -1, 10001, 10.1, "100"])
+def test_grace_validated_for_pure_ll(value):
+    from hcu_vllm_das.dsv4_decode import validate
+
+    cfg = decode_config()
+    cfg.additional_config = {"dsv4_decode_grace_ms": value}
+    with pytest.raises(ValueError, match="grace_ms"):
+        validate(cfg)
 
 
 def test_balanced_config_limits():
