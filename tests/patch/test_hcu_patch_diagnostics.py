@@ -1678,3 +1678,52 @@ def test_shared_dynamo_detail_formatted_once_per_cleanup(route, field):
     # A later report must not use results from the previous cleanup.
     safe_cause(failure)
     assert detail.calls == 2
+
+
+@pytest.mark.parametrize("case", ["multiline", "bytes", "unknown"])
+def test_regex_error_keeps_pattern_and_location(case):
+    import re
+
+    name = TARGET_MODULE.split(".")[-2] + "smi"
+    pattern = f"(?P<{name}>x)\n(?P<{name}>y)"
+    if case == "bytes":
+        pattern = pattern.encode("ascii")
+    elif case == "unknown":
+        pattern = f"(?P={name})"
+
+    def compile_pattern():
+        re.compile(pattern)
+
+    with pytest.raises(re.error) as original:
+        compile_pattern()
+    with pytest.raises(re.error) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, compile_pattern, registry=PatchRegistry())
+    error = caught.value
+    expected = original.value
+    assert type(error) is type(expected)
+    assert error.pattern == pattern
+    assert (error.pos, error.lineno, error.colno) == (expected.pos, expected.lineno, expected.colno)
+    assert name in expected.msg and error.msg == display_path(expected.msg)
+    assert str(error) == display_path(expected)
+    assert name not in "".join(traceback.format_exception(error))
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_worker_keeps_regex_error_as_import_cause(standalone):
+    import re
+
+    loader, wrapper = load_exact_module, PatchCompatibilityError
+    if standalone:
+        path = Path(__file__).resolve().parents[2] / "vllm_hcu/patch/worker/core_fix/_common.py"
+        helpers = runpy.run_path(str(path), run_name="_standalone._common")
+        loader, wrapper = helpers["load_exact_module"], helpers["PatchCompatibilityError"]
+    name = TARGET_MODULE.split(".")[-2]
+    pattern = f"(?P={name})"
+    with pytest.raises(re.error) as original:
+        re.compile(pattern)
+    with patch("importlib.import_module", side_effect=original.value), pytest.raises(wrapper) as caught:
+        loader("example", None)
+    cause = caught.value.__cause__
+    assert isinstance(cause, re.error)
+    assert cause.pattern == pattern and cause.pos == original.value.pos
+    assert name in original.value.msg and name not in str(cause)

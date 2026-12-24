@@ -323,6 +323,10 @@ def _rebuild_error(exc: BaseException, state: _Cleanup) -> BaseException:
                     display_path(exc.reason))
     if isinstance(exc, UnicodeTranslateError):
         return kind(exc.object, exc.start, exc.end, display_path(exc.reason))
+    if type(exc) is re.error:
+        # Positions index the original str or bytes pattern. The constructor
+        # appends location information, so sanitize only the raw message.
+        return re.error(display_path(exc.msg), exc.pattern, exc.pos)
     if isinstance(exc, JSONDecodeError):
         # args only contains the rendered message. doc and pos determine
         # the exact line and column, including after a multibyte character.
