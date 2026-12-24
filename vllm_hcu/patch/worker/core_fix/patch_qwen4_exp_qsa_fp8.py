@@ -9,6 +9,7 @@ sparse-GQA reader consumes an FP8 view of the vLLM-managed uint8 KV storage.
 from __future__ import annotations
 
 import functools
+import importlib
 import inspect
 from types import ModuleType
 
@@ -16,7 +17,6 @@ import torch
 
 from vllm_hcu.v1.attention.backends.qsa import get_qsa_fp8_reader
 
-from ..._diagnostics import import_target, safe_cause
 from ._common import (
     PatchCompatibilityError,
     load_exact_module,
@@ -91,7 +91,7 @@ def _require_variadic_init(function) -> None:
     except (TypeError, ValueError) as exc:
         raise PatchCompatibilityError(
             f"cannot inspect required HCU patch target {_IMPL_INIT_TARGET}"
-        ) from safe_cause(exc)
+        ) from exc
     parameters = tuple(signature.parameters.values())
     expected = (
         ("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
@@ -114,22 +114,21 @@ def _fp8_view_dtype(cache_dtype: str) -> torch.dtype:
 
 
 def _upstream_triton_fp8_reader():
-    target = "vllm.models.qwen4_exp.amd.ops.qsa"
-    ops = import_target(target)
+    ops = importlib.import_module("vllm.models.qwen4_exp.amd.ops.qsa")
     reader = getattr(ops, "qsa_sparse_paged_attention_fp8", None)
     return reader if callable(reader) else None
 
 
 def _load_hcu_cache_writer():
     try:
-        import_target("vllm_hcu.hcu_ops")
+        importlib.import_module("vllm_hcu.hcu_ops")
     except (ImportError, OSError) as exc:
         raise RuntimeError(
             "QSA FP8 cache writer requires "
             "torch.ops.hcu_ops.reshape_and_cache_flash; failed to load "
             "vllm_hcu.hcu_ops, so rebuild or reinstall vllm_hcu so the "
             "native extension matches this source checkout"
-        ) from safe_cause(exc)
+        ) from exc
 
     native_writer = getattr(
         getattr(torch.ops, "hcu_ops", None),
@@ -159,7 +158,7 @@ def _load_hcu_cache_writer():
             "QSA FP8 cache writer has no inspectable native operator schema; "
             "rebuild or reinstall vllm_hcu so the native extension matches "
             "this source checkout"
-        ) from safe_cause(exc)
+        ) from exc
     if arguments != _EXPECTED_CACHE_WRITER_ARGUMENTS or returns:
         raise RuntimeError(
             "QSA FP8 cache writer has incompatible schema "

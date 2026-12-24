@@ -29,7 +29,7 @@ What the framework's V2 microbatching misses for Step5, fixed here:
   at the shared split point and agrees to split only if both halves have a
   prefill row.
 - the microbatch threads run on GPU 0 unless given this rank's HIP context
-  (_prepare_thread_device), and the second microbatch's workspace is never sized.
+  (_patch_thread_device), and the second microbatch's workspace is never sized.
 
 DP8 prefill node, 32 x 65536 random / real-text prompts (2026-10-15, one server,
 interleaved): ~22.93k -> ~23.85k tok/s random (+3.9%), 23.2k -> 24.1k real
@@ -72,58 +72,26 @@ def enable_in_worker(vllm_config) -> bool:
     pc = vllm_config.parallel_config
     if DBO_MIN_TOKENS <= 0 or pc.data_parallel_size <= 1 or pc.enable_dbo:
         return False
-    # Resolve all Core and HIP dependencies before touching process-wide hooks.
-    import vllm.v1.worker.gpu.dp_utils as dpu
+    _patch_compute_hash()
+    _patch_revalidation()
+    pc.enable_dbo = True
+    pc._hcu_step5_dbo = True
+    _patch_dp_threshold()
+    _patch_slicing()
+    # No CU partitioning: the NCCL kernels already take few CUs
+    # (NCCL_MAX_NCHANNELS), and its assert trips on HCU.
     import vllm.v1.worker.gpu.ubatch_utils as uu
-    import vllm.v1.worker.workspace as ws
-    from vllm.config.parallel import ParallelConfig
-    from vllm.config.vllm import VllmConfig
-    from vllm.v1.worker.ubatching import UBatchContext
 
-    install_thread_device = _prepare_thread_device()
-    targets = (
-        (ParallelConfig, "compute_hash"),
-        (VllmConfig, "__post_init__"),
-        (dpu, "check_ubatch_thresholds"),
-        (uu, "_slice_input_batch"),
-        (uu, "create_sm_control_context"),
-        (ws, "dbo_current_ubatch_id"),
-        (UBatchContext, "__enter__"),
-        (UBatchContext, "__exit__"),
-    )
-    # Keep the original descriptors, including inherited hooks and any
-    # wrappers already installed for a different worker in this process.
-    missing = object()
-    previous = []
-    for owner, name in targets:
-        if not callable(getattr(owner, name)):
-            raise TypeError(f"DBO requires callable {name}")
-        previous.append((owner, name, vars(owner).get(name, missing)))
-    previous.append((pc, "_hcu_step5_dbo", getattr(pc, "_hcu_step5_dbo", missing)))
-    previous.append((pc, "enable_dbo", pc.enable_dbo))
-    try:
-        _patch_compute_hash()
-        _patch_revalidation()
-        _patch_dp_threshold()
-        _patch_slicing()
-        # No CU partitioning on HCU. Both microbatches share one scratch
-        # workspace because their compute-stream segments are ordered.
-        uu.create_sm_control_context = lambda parallel_config: contextlib.nullcontext()
-        ws.dbo_current_ubatch_id = lambda: 0
-        install_thread_device()
-        pc._hcu_step5_dbo = True
-        pc.enable_dbo = True
-    except BaseException:
-        for owner, name, original in reversed(previous):
-            if original is missing:
-                # Only class/module hooks need the inherited-attribute
-                # check. The config may use slots without an instance dict.
-                installed = hasattr(pc, name) if owner is pc else name in vars(owner)
-                if installed:
-                    delattr(owner, name)
-            elif getattr(owner, name, missing) is not original:
-                setattr(owner, name, original)
-        raise
+    uu.create_sm_control_context = lambda parallel_config: contextlib.nullcontext()
+    # One workspace for both microbatches. The second's is never sized (warmup
+    # runs unsplit, then the manager locks) and would cost ~4.3 GB. Sharing is
+    # safe because the workspace is scratch inside compute-stream segments --
+    # no view lives across a microbatch handoff (MoE results go to the pipe's
+    # own buffers) -- and both microbatches' compute is ordered on one stream.
+    import vllm.v1.worker.workspace as ws
+
+    ws.dbo_current_ubatch_id = lambda: 0
+    _patch_thread_device()
     logger.warning(
         "HCU DBO on: steps with >= %d tokens on every DP rank run as two "
         "microbatches",
@@ -309,7 +277,7 @@ def _patch_dp_threshold() -> None:
     dpu.check_ubatch_thresholds = check_ubatch_thresholds
 
 
-def _prepare_thread_device():
+def _patch_thread_device() -> None:
     """Microbatch threads are new threads: no current device and no HIP
     context. torch.cuda.set_device does not make a context current, and
     Inductor's static Triton launcher, finding none, makes device 0's primary
@@ -322,72 +290,19 @@ def _prepare_thread_device():
 
     orig_enter = UBatchContext.__enter__
     if getattr(orig_enter, "_hcu_dbo", False):
-        return lambda: None
-    library_path = "libamdhip64.so"
-    try:
-        hip = ctypes.CDLL(library_path)
-    except OSError as exc:
-        detail = str(exc).lower()
-        if exc.errno in (1, 13) or "permission denied" in detail:
-            reason = "permission denied"
-        elif "not found" in detail and (
-            "version " in detail or "glibcxx_" in detail or "glibc_" in detail
-        ):
-            reason = "incompatible runtime version"
-        elif "undefined symbol" in detail or "symbol not found" in detail:
-            reason = "missing symbol or incompatible runtime version"
-        elif exc.errno == 2 or "no such file" in detail or "not found" in detail:
-            reason = "runtime or dependency missing from the library path"
-        elif "file too short" in detail:
-            reason = "truncated binary"
-        elif any(
-            marker in detail
-            for marker in ("wrong elf", "invalid elf", "elf class", "invalid image", "exec format")
-        ):
-            reason = "incompatible or corrupt binary"
-        else:
-            reason = "dynamic loader failure"
-        message = f"Cannot load the HIP runtime: {reason}"
-        # Keep SONAMEs, missing symbols and ABI versions, never complete paths.
-        import re
-
-        fields = re.findall(
-            r"(?:(?<![\w+.-])([a-z0-9_][\w+.-]*\.so(?:\.[0-9]+)*)"
-            r"|(?:undefined symbol|symbol not found)\s*:\s*['\"\x60]?([a-z_$][\w$@.]*)"
-            r"|\bversion\s+['\"\x60]([\w.-]+)"
-            r"|\bversion\s+([a-z][a-z0-9_]*_[0-9]+(?:\.[0-9]+)*))"
-            r"(?=$|[\s,;:'\")\x60])",
-            str(exc),
-            flags=re.IGNORECASE | re.ASCII,
-        )
-        # Filter backend labels even when embedded in a name or separated by punctuation.
-        private = re.compile(r"a[_.-]?m[_.-]?d|d[_.-]?c[_.-]?u", re.IGNORECASE)
-        tokens = [token for row in fields for token in row if token and not private.search(token)]
-        if tokens:
-            message += " (" + ", ".join(dict.fromkeys(tokens)) + ")"
-        if exc.errno is not None:
-            raise OSError(exc.errno, message) from None
-        raise OSError(message) from None
-    # Resolve both symbols before installing hooks or starting either thread.
-    def require_symbol(name):
-        try:
-            return getattr(hip, name)
-        except AttributeError:
-            raise RuntimeError(f"Missing HIP runtime symbol: {name}") from None
-
-    retain_context = require_symbol("hipDevicePrimaryCtxRetain")
-    set_current = require_symbol("hipCtxSetCurrent")
+        return
+    hip = ctypes.CDLL("libamdhip64.so")
     ctxs: dict[int, ctypes.c_void_p] = {}
 
     def set_context(index: int) -> None:
         ctx = ctxs.get(index)
         if ctx is None:
             ctx = ctypes.c_void_p()
-            err = retain_context(ctypes.byref(ctx), index)
+            err = hip.hipDevicePrimaryCtxRetain(ctypes.byref(ctx), index)
             if err:
                 raise RuntimeError(f"hipDevicePrimaryCtxRetain({index}) failed: {err}")
             ctxs[index] = ctx
-        err = set_current(ctx)
+        err = hip.hipCtxSetCurrent(ctx)
         if err:
             raise RuntimeError(f"hipCtxSetCurrent failed: {err}")
 
@@ -398,6 +313,8 @@ def _prepare_thread_device():
         return orig_enter(self)
 
     __enter__._hcu_dbo = True
+    UBatchContext.__enter__ = __enter__
+
     orig_exit = UBatchContext.__exit__
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -407,11 +324,7 @@ def _prepare_thread_device():
             logger.error("HCU DBO: microbatch %d failed", self.id, exc_info=exc_val)
         return orig_exit(self, exc_type, exc_val, exc_tb)
 
-    def install():
-        UBatchContext.__enter__ = __enter__
-        UBatchContext.__exit__ = __exit__
-
-    return install
+    UBatchContext.__exit__ = __exit__
 
 
 def _patch_slicing() -> None:

@@ -54,8 +54,7 @@ def _runtime(monkeypatch, *, threshold=4096, master=True):
     # so a rejected runner fails on unwanted mutation, never on missing vLLM.
     modules = {}
     for name in (
-        "vllm", "vllm.config", "vllm.config.parallel", "vllm.config.vllm",
-        "vllm.v1", "vllm.v1.worker", "vllm.v1.worker.gpu", "vllm.v1.worker.gpu.dp_utils",
+        "vllm", "vllm.v1", "vllm.v1.worker", "vllm.v1.worker.gpu",
         "vllm.v1.worker.gpu.ubatch_utils", "vllm.v1.worker.workspace",
         "vllm.v1.worker.ubatching", "vllm.utils", "vllm.utils.torch_utils",
     ):
@@ -68,18 +67,6 @@ def _runtime(monkeypatch, *, threshold=4096, master=True):
             setattr(modules[parent], child, module)
     uu = modules["vllm.v1.worker.gpu.ubatch_utils"]
     ws = modules["vllm.v1.worker.workspace"]
-    def native_hook(*args):
-        return None
-
-    modules["vllm.config.parallel"].ParallelConfig = type(
-        "ParallelConfig", (), {"compute_hash": native_hook}
-    )
-    modules["vllm.config.vllm"].VllmConfig = type("VllmConfig", (), {"__post_init__": native_hook})
-    modules["vllm.v1.worker.gpu.dp_utils"].check_ubatch_thresholds = native_hook
-    modules["vllm.v1.worker.ubatching"].UBatchContext = type(
-        "UBatchContext", (), {"__enter__": native_hook, "__exit__": native_hook}
-    )
-    uu._slice_input_batch = native_hook
     uu.create_sm_control_context = Mock(name="native_sm_control")
     ws.dbo_current_ubatch_id = Mock(name="native_ubatch_id")
     modules["vllm.utils.torch_utils"].current_stream = Mock(name="current_stream")
@@ -98,7 +85,7 @@ def _runtime(monkeypatch, *, threshold=4096, master=True):
     patches = {
         name: Mock(name=name) for name in (
             "_patch_compute_hash", "_patch_revalidation", "_patch_dp_threshold",
-            "_patch_slicing", "_prepare_thread_device",
+            "_patch_slicing", "_patch_thread_device",
         )
     }
     namespace = _load_functions("vllm_hcu/v1/hcu_dbo.py", {
@@ -271,141 +258,3 @@ def test_hcu_auto_enable_marks_owner_and_installs_hooks_once(monkeypatch, model)
     assert runtime.dsa_state.schedule is wrapped_schedule
     for patch in runtime.patches.values():
         patch.assert_called_once_with()
-
-
-@pytest.mark.parametrize("missing", ["hipDevicePrimaryCtxRetain", "hipCtxSetCurrent", "library"])
-def test_hip_preflight_failure_allows_retry(monkeypatch, missing):
-    import ctypes
-
-    runtime = _runtime(monkeypatch)
-    config = _config(enabled=False)
-    pc = config.parallel_config
-    original = vars(pc).copy()
-    sm = runtime.uu.create_sm_control_context
-    workspace = runtime.ws.dbo_current_ubatch_id
-
-    class Context:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return None
-
-    enter, leave = Context.__enter__, Context.__exit__
-    monkeypatch.setattr(sys.modules["vllm.v1.worker.ubatching"], "UBatchContext", Context, raising=False)
-    _load_functions("vllm_hcu/v1/hcu_dbo.py", {"_prepare_thread_device"}, runtime.enable.__globals__)
-    library = SimpleNamespace(hipDevicePrimaryCtxRetain=Mock(), hipCtxSetCurrent=Mock())
-    if missing == "library":
-        loader = Mock(side_effect=OSError("library not found"))
-    else:
-        delattr(library, missing)
-        loader = Mock(return_value=library)
-    monkeypatch.setattr(ctypes, "CDLL", loader)
-    with pytest.raises(OSError if missing == "library" else RuntimeError):
-        runtime.enable(config)
-    assert vars(pc) == original
-    assert runtime.uu.create_sm_control_context is sm
-    assert runtime.ws.dbo_current_ubatch_id is workspace
-    assert Context.__enter__ is enter and Context.__exit__ is leave
-    for hook in runtime.patches.values():
-        hook.assert_not_called()
-
-    loader.side_effect = None
-    loader.return_value = SimpleNamespace(hipDevicePrimaryCtxRetain=Mock(), hipCtxSetCurrent=Mock())
-    assert runtime.enable(config) is True
-    assert pc.enable_dbo and pc._hcu_step5_dbo
-    assert Context.__enter__ is not enter and Context.__exit__ is not leave
-    assert runtime.enable(config) is False
-    assert loader.call_count == 2
-
-
-@pytest.mark.parametrize("stage", ["missing_slice", "install_thread", "config"])
-def test_worker_install_is_retryable_after_late_failure(monkeypatch, stage):
-    runtime = _runtime(monkeypatch)
-    config = _config(enabled=False)
-    if stage == "config":
-        class RejectOnce(SimpleNamespace):
-            def __setattr__(self, name, value):
-                if name == "enable_dbo" and value and rejected:
-                    rejected.pop()
-                    raise RuntimeError("config rejected")
-                super().__setattr__(name, value)
-
-        rejected = [True]
-        config.parallel_config = RejectOnce(**vars(config.parallel_config))
-    pc = config.parallel_config
-    initial = vars(pc).copy()
-    ns = runtime.enable.__globals__
-    _load_functions("vllm_hcu/v1/hcu_dbo.py", {
-        "_patch_compute_hash", "_patch_revalidation", "_patch_dp_threshold", "_patch_slicing",
-    }, ns)
-    context = sys.modules["vllm.v1.worker.ubatching"].UBatchContext
-    targets = [
-        (sys.modules["vllm.config.parallel"].ParallelConfig, "compute_hash"),
-        (sys.modules["vllm.config.vllm"].VllmConfig, "__post_init__"),
-        (sys.modules["vllm.v1.worker.gpu.dp_utils"], "check_ubatch_thresholds"),
-        (runtime.uu, "_slice_input_batch"),
-        (runtime.uu, "create_sm_control_context"),
-        (runtime.ws, "dbo_current_ubatch_id"),
-        (context, "__enter__"), (context, "__exit__"),
-    ]
-    native = [getattr(owner, name) for owner, name in targets]
-    failures = [True] if stage == "install_thread" else []
-
-    def install():
-        assert not pc.enable_dbo
-        context.__enter__ = Mock()
-        if failures:
-            failures.pop()
-            raise RuntimeError("thread hook failed")
-        context.__exit__ = Mock()
-
-    runtime.patches["_prepare_thread_device"].return_value = install
-    if stage == "missing_slice":
-        del runtime.uu._slice_input_batch
-    with pytest.raises(AttributeError if stage == "missing_slice" else RuntimeError):
-        runtime.enable(config)
-    if stage == "missing_slice":
-        runtime.uu._slice_input_batch = native[3]
-    assert vars(pc) == initial
-    assert all(getattr(obj, name) is old for (obj, name), old in zip(targets, native))
-    assert runtime.enable(config) is True
-    assert pc.enable_dbo and pc._hcu_step5_dbo
-    assert all(getattr(obj, name) is not old for (obj, name), old in zip(targets, native))
-    assert runtime.enable(config) is False
-
-
-@pytest.mark.parametrize("allow_marker", [False, True])
-def test_slotted_config_does_not_interrupt_hook_rollback(monkeypatch, allow_marker):
-    class Config:
-        __slots__ = ("data_parallel_size", "enable_dbo")
-
-    class WithMarker(Config):
-        __slots__ = ("_hcu_step5_dbo",)
-
-    runtime = _runtime(monkeypatch)
-    config = _config(enabled=False)
-    pc = WithMarker() if allow_marker else Config()
-    pc.enable_dbo = False
-    pc.data_parallel_size = 4
-    config.parallel_config = pc
-    sm = runtime.uu.create_sm_control_context
-    workspace = runtime.ws.dbo_current_ubatch_id
-    native_slice = runtime.uu._slice_input_batch
-    _load_functions("vllm_hcu/v1/hcu_dbo.py", {"_patch_slicing"}, runtime.enable.__globals__)
-    if allow_marker:
-        def reject(self, name, value):
-            if name == "enable_dbo" and value:
-                raise RuntimeError("enable rejected")
-            object.__setattr__(self, name, value)
-
-        monkeypatch.setattr(WithMarker, "__setattr__", reject)
-        with pytest.raises(RuntimeError, match="enable rejected"):
-            runtime.enable(config)
-    else:
-        with pytest.raises(AttributeError, match="_hcu_step5_dbo"):
-            runtime.enable(config)
-    assert not pc.enable_dbo and not hasattr(pc, "_hcu_step5_dbo")
-    assert runtime.uu.create_sm_control_context is sm
-    assert runtime.ws.dbo_current_ubatch_id is workspace
-    assert runtime.uu._slice_input_batch is native_slice

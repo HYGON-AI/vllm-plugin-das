@@ -12,11 +12,8 @@ FROM ${BASE_IMAGE}
 
 ENV ROCM_PATH=/opt/dtk
 
-COPY requirements-hcu-management.txt /opt/hcu-management.txt
-RUN package="$(cut -d= -f1 /opt/hcu-management.txt)" && \
-    ln -s "/usr/local/lib/python3.10/dist-packages/$package" /opt/hcu-management && \
-    echo "source /opt/dtk/env.sh" >> ~/.bashrc && \
-    echo 'export LD_LIBRARY_PATH=/opt/hcu-management:$LD_LIBRARY_PATH' >> ~/.bashrc
+RUN echo "source /opt/dtk/env.sh" >> ~/.bashrc && \
+    echo 'export LD_LIBRARY_PATH=/usr/local/lib/python3.10/dist-packages/amdsmi:$LD_LIBRARY_PATH' >> ~/.bashrc
 
 SHELL ["/bin/bash", "-c"]
 
@@ -63,22 +60,7 @@ ARG TORCH_VERSION
 RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
     && pip install --no-cache-dir ninja wheel setuptools \
     && pip install --no-cache-dir ray[data,train,tune,serve] -i https://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com \
-    && { log="$(pip install --no-cache-dir -r /opt/hcu-management.txt 2>&1)" || { \
-        status=$?; \
-        http_error='(^|[[:space:]])(401|403)[[:space:]]+(client[[:space:]]+error|error|unauthorized|forbidden)([[:space:]:,]|$)'; \
-        http_status='(^|[[:space:]])http(/[0-9.]+|[[:space:]]+status([[:space:]]+code)?)?[:[:space:]]+(401|403)([^0-9]|$)'; \
-        if [[ ${log,,} =~ $http_error || ${log,,} =~ $http_status ]]; then \
-            reason="index authentication or access denied"; \
-        else \
-            case "${log,,}" in \
-                *certificate*|*sslerror*) reason="TLS verification failed" ;; \
-                *connection*|*timed*out*|*name*resolution*) reason="index unreachable" ;; \
-                *no*matching*distribution*|*could*not*find*a*version*) reason="no matching distribution" ;; \
-                *) reason="installation failed" ;; \
-            esac; \
-        fi; \
-        echo "HCU management dependency: $reason (pip exit $status)" >&2; exit "$status"; \
-    }; unset log; } \
+    && pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty \
     && pip install --no-cache-dir cupy \
     && das-install --pre vllm==${VLLM_VERSION} ${TORCH_TAG} \
     && das-install --pre vllm-hcu==${VLLM_VERSION} ${TORCH_TAG} \
