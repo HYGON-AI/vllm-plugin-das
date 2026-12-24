@@ -1123,6 +1123,47 @@ class _EarlyReleases:
         return entry[1:]
 
 
+# A page number belongs to one KV group on one destination worker/rank.
+_Destination = tuple[str, int, int, int]
+
+
+def _destination_pages(meta: MooncakeXferMetadata, groups, retired: list[ReqId]):
+    """Check the complete RPC before any source can become ready and write."""
+    pages: dict[TransferId, dict[_Destination, set[int]]] = defaultdict(dict)
+    conflicts: set[TransferId] = set()
+    seen: dict[_Destination, set[int]] = defaultdict(set)
+    for rid, (tid, destinations) in meta.req_blocks.items():
+        if rid in retired:
+            continue
+        for index, blocks in enumerate(destinations):
+            if not blocks:
+                continue
+            key = (meta.remote_hostname, meta.remote_port, meta.remote_tp_rank, index)
+            unique = set(blocks)
+            count = len(blocks)
+            # Only Mamba strips null placeholders during transfer planning.
+            if (NULL_BLOCK_ID in unique and index < len(groups)
+                    and _is_mamba_group_spec(groups[index].kv_cache_spec)):
+                unique.discard(NULL_BLOCK_ID)
+                count -= blocks.count(NULL_BLOCK_ID)
+            if not unique:
+                continue
+            if len(unique) != count:
+                conflicts.add(tid)
+            if not seen[key].isdisjoint(unique):
+                # Only scan individual owners on the exceptional overlap path.
+                conflicts.add(tid)
+                conflicts.update(owner for owner, other in pages.items()
+                                 if key in other and not unique.isdisjoint(other[key]))
+            if len(meta.req_blocks) > 1:
+                seen[key].update(unique)
+            if key in pages[tid]:
+                pages[tid][key].update(unique)
+            else:
+                pages[tid][key] = unique
+    return pages, conflicts
+
+
 @dataclass
 class SendBlockMeta:
     p_req_id: ReqId
@@ -1150,37 +1191,12 @@ class SendBlockMeta:
     def sending(self) -> int:
         return len(self.active_pulls)
 
-    def overlaps_pull(self, meta: MooncakeXferMetadata, req_ids: list[ReqId], groups) -> bool:
-        if len(req_ids) == 1 and not self.active_pulls:
+    def has_active_child(self, rank: int, req_ids: list[ReqId]) -> bool:
+        if not self.active_pulls:
             return False
-
-        def pages(peer, ids):
-            return {
-                (index, block)
-                for req_id in ids
-                for index, group in enumerate(peer.req_blocks[req_id][1])
-                for block in group
-                # Match _build_transfer_params: only Mamba groups skip null
-                # placeholders. Attention can write to physical page zero.
-                if (block != NULL_BLOCK_ID or index >= len(groups)
-                    or not _is_mamba_group_spec(groups[index].kv_cache_spec))
-            }
-
-        claimed = set()
-        for req_id in req_ids:
-            target = pages(meta, [req_id])
-            if not claimed.isdisjoint(target):
-                return True
-            claimed.update(target)
-        for (rank, ids), peer in self.active_pulls.items():
-            if rank != meta.remote_tp_rank:
-                continue
-            if not set(ids).isdisjoint(req_ids):
-                return True
-            if ((peer.remote_hostname, peer.remote_port) == (meta.remote_hostname, meta.remote_port)
-                    and not pages(peer, ids).isdisjoint(claimed)):
-                return True
-        return False
+        requested = set(req_ids)
+        return any(other == rank and not requested.isdisjoint(ids)
+                   for other, ids in self.active_pulls)
 
     @property
     def sent(self) -> int:
@@ -2425,6 +2441,8 @@ class MooncakeConnectorWorker:
         self.kv_caches_base_addr: list[int] = []
         self.device_kv_caches: dict[str, torch.Tensor] = {}
         self.reqs_need_send: dict[TransferId, SendBlockMeta] = {}
+        # All sources on this sender share the destination worker's page pool.
+        self._active_destinations: dict[_Destination, set[int]] = {}
         self._retired_transfers = _RetiredTransfers()
         self._early_releases = _EarlyReleases()
 
@@ -2854,8 +2872,15 @@ class MooncakeConnectorWorker:
                 transfer_ids.add(transfer_id)
             else:
                 cleanups[transfer_id].add(rid)
+        pages, conflicts = _destination_pages(
+            meta, self.kv_cache_config.kv_cache_groups if has_transfer_blocks else (), retired
+        )
+        invalid = []
         for d_req_id, (transfer_id, destinations) in meta.req_blocks.items():
             if d_req_id in retired:
+                continue
+            if transfer_id in conflicts and any(destinations):
+                invalid.append(d_req_id)
                 continue
             if not any(destinations):
                 if (
@@ -2918,6 +2943,10 @@ class MooncakeConnectorWorker:
                        if tid not in pending_reqs or rid not in pending_reqs[tid][1]]
 
         async def reply(response: MooncakeXferResponse) -> None:
+            if invalid:
+                response.err_reqs = [*(response.err_reqs or ()), *invalid]
+                response.err_msg = response.err_msg or "Overlapping Mooncake destination pages"
+                invalid.clear()
             if skipped:
                 response.ok_reqs = [*(response.ok_reqs or ()), *skipped]
                 skipped.clear()
@@ -2927,6 +2956,12 @@ class MooncakeConnectorWorker:
                 response.retired_reqs = retired.copy()
                 response.err_msg = response.err_msg or "Step5 KV transfer attempt already retired"
                 retired.clear()
+            # A replayed cleanup can be the only ready event while another
+            # source is pending. Such a CONTINUE carries no progress and is
+            # invalid on the receiver. Wait for real IDs or the final reply.
+            if (response.status == MooncakeXferResponseStatus.CONTINUE
+                    and not response.ok_reqs and not response.err_reqs):
+                return
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
         if not pending_reqs:
@@ -2972,6 +3007,7 @@ class MooncakeConnectorWorker:
 
                 ready_reqs = []
                 rejected = []
+                claimed = []
                 for task in done:
                     task.result()
                     tid = waits.pop(task)
@@ -2984,19 +3020,26 @@ class MooncakeConnectorWorker:
                         elif live or hetero_kda:
                             rejected.extend(ids)
                         continue
+                    targets = pages.pop(tid, {})
+                    occupied = any(
+                        not blocks.isdisjoint(self._active_destinations.get(key, ()))
+                        for key, blocks in targets.items()
+                    )
                     if (rank in entry.sent_ranks
                             or entry.remote_tp_size not in (None, meta.remote_tp_size)
                             or ((step5 or not live) and rank in entry.sending_ranks)
-                            or (live and entry.overlaps_pull(meta, ids, self.kv_cache_config.kv_cache_groups))):
+                            or entry.has_active_child(rank, ids) or occupied):
                         if live or not step5:
                             rejected.extend(ids)
                         continue
+                    claimed.extend(targets.items())
                     ready_reqs.extend((rid, entry) for rid in ids)
 
                 status = (MooncakeXferResponseStatus.CONTINUE if waits
                           else MooncakeXferResponseStatus.FINISH)
                 response = await self._send_ready_batch(
                     ready_reqs, meta, local_regions, remote_regions, remote_tp_ranks, status,
+                    claimed=claimed,
                 )
                 if rejected:
                     response.err_reqs = [*(response.err_reqs or ()), *rejected]
@@ -3025,6 +3068,8 @@ class MooncakeConnectorWorker:
         remote_regions: list[TransferRegion],
         remote_tp_ranks: list[int],
         response_status: MooncakeXferResponseStatus,
+        *,
+        claimed: list[tuple[_Destination, set[int]]] | None = None,
     ) -> MooncakeXferResponse:
         rank = meta.remote_tp_rank
         expected_ranks = set(remote_tp_ranks)
@@ -3046,6 +3091,11 @@ class MooncakeConnectorWorker:
         acquired = False
 
         def unpin(_future=None):
+            for destination, blocks in claimed or ():
+                active = self._active_destinations[destination]
+                active.difference_update(blocks)
+                if not active:
+                    del self._active_destinations[destination]
             for source in pinned:
                 auxiliary.unpin_source(source)
             if _future is not None and not _future.cancelled():
@@ -3057,6 +3107,10 @@ class MooncakeConnectorWorker:
                 slots.release()
 
         writing = None
+        # No await since the overlap check. Keep the pages reserved even
+        # if the asyncio sender is cancelled before the executor returns.
+        for destination, blocks in claimed or ():
+            self._active_destinations.setdefault(destination, set()).update(blocks)
         try:
             if auxiliary is not None:
                 for rid, entry in ready_reqs:

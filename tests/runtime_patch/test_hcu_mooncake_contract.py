@@ -69,6 +69,7 @@ def _worker(
     worker.block_size = worker.transfer_topo.block_size
     worker._retired_transfers = mooncake._RetiredTransfers()
     worker._early_releases = mooncake._EarlyReleases()
+    worker._active_destinations = {}
     worker._kv_send_error = None
     return worker
 
@@ -813,6 +814,7 @@ def test_failed_send_does_not_pin_expired_snapshot(sender, stage):
     async def run():
         with pytest.raises(RuntimeError, match=stage):
             await transfer()
+        assert not worker._active_destinations
         send.expire_time = 0
         assert await worker.fetch_finished_sending_reqs() == {"p"}
         worker._step5_aux.release.assert_called_once_with("x", worker._step5_aux.pin_source.return_value)
@@ -1514,6 +1516,139 @@ def test_release_notification_before_producer_admission_still_releases_once(moon
         worker._send_blocks.assert_not_called()
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_replayed_cleanup_does_not_break_delayed_step5_pull(
+    mooncake, sender, receiver, monkeypatch,
+):
+    worker, entry, transfer = sender
+    worker._step5_pd = receiver._step5_pd = True
+    worker._step5_aux = None
+    receiver.kv_caches_base_addr = [2000]
+    receiver.block_len_per_layer = receiver.kv_block_len_per_layer = [8]
+    receiver.registered_layer_names = worker.registered_layer_names
+    receiver.registered_layer_indices = receiver.registered_group_indices = [0]
+    receiver.num_blocks_per_layer = [4]
+    pulls = {
+        rid: mooncake.PullReqMeta(rid, tid, blocks, "engine", "addr",
+                                  pull_tasks_count=1, producer_tp_size=1)
+        for rid, tid, blocks in (("cleanup", "x", []), ("live", "y", [[2]]))
+    }
+    replies = []
+    sock = AsyncMock()
+    sock.setsockopt = Mock()
+
+    async def send(data):
+        message = msgspec.msgpack.decode(data, type=mooncake.MooncakeXferMetadata)
+        reply = AsyncMock()
+        task = asyncio.create_task(worker.send_kv_to_decode(b"mixed", reply, message))
+        # The repeated release becomes ready before the live prefill publishes.
+        await asyncio.sleep(0)
+        while entry.waiters:
+            await asyncio.sleep(0)
+        publish = mooncake.MooncakeConnectorMetadata()
+        publish.reqs_to_send["p-y"] = ("y", [[3]])
+        await worker.record_send_reqs(publish)
+        await task
+        replies.extend(call.args[0][1] for call in reply.send_multipart.await_args_list)
+
+    async def run():
+        assert (await transfer(0, {"cleanup": ("x", [])})).ok_reqs == ["cleanup"]
+        sock.send = send
+        sock.recv.side_effect = lambda: replies.pop(0)
+        monkeypatch.setattr(mooncake, "make_zmq_socket", lambda *a, **kw: nullcontext(sock))
+        await receiver.receive_kv_from_single_worker("producer", pulls)
+        assert await receiver.fetch_finished_recving_reqs() == {"live"}
+        assert not await receiver.fetch_finished_recving_reqs()
+        assert not replies and entry.sent_ranks == {0}
+        assert not await worker.fetch_finished_sending_reqs()
+        worker._send_blocks.assert_called_once()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_destination_held_across_sources_until_executor_returns(mooncake, sender, cancel):
+    worker, first, transfer = sender
+    worker._step5_aux = None
+    other = mooncake.SendBlockMeta("second", "y", [[3]], asyncio.Event())
+    other.ready.set()
+    worker.reqs_need_send["y"] = other
+    started, release = threading.Event(), threading.Event()
+
+    def write(*args):
+        if not started.is_set():
+            started.set()
+            assert release.wait(5)
+        return 0
+
+    worker._send_blocks.side_effect = write
+
+    async def run():
+        task = asyncio.create_task(transfer(0, {"a": ("x", [[2]])}, tp_size=1))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            retry = {"b": ("y", [[2]])}
+            assert (await transfer(0, retry, tp_size=1)).err_reqs == ["b"]
+            worker._send_blocks.assert_called_once()
+            assert not other.sending and not other.sent
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        while first.sending:
+            await asyncio.sleep(0)
+        assert (await transfer(0, retry, tp_size=1)).ok_reqs == ["b"]
+        assert not worker._active_destinations
+
+    asyncio.run(asyncio.wait_for(run(), timeout=6))
+
+
+def test_destination_conflict_is_detected_before_late_source_publishes(mooncake, sender):
+    worker, first, transfer = sender
+    worker._step5_aux = None
+    other = mooncake.SendBlockMeta("p-z", "z", [[3]], asyncio.Event())
+    other.ready.set()
+    worker.reqs_need_send["z"] = other
+
+    async def run():
+        result = await transfer(0, {
+            "early": ("x", [[2]]), "late": ("y", [[2]]), "safe": ("z", [[1]]),
+        }, tp_size=1)
+        assert set(result.err_reqs) == {"early", "late"}
+        assert result.ok_reqs == ["safe"]
+        worker._send_blocks.assert_called_once_with("127.0.0.1:1234", [1048], [2016], [16])
+        assert not first.waiters and not first.sent
+        assert "y" not in worker.reqs_need_send
+        assert await worker.fetch_finished_sending_reqs() == {"p-z"}
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+@pytest.mark.parametrize("collision", ["distinct_sources", "within_request"])
+def test_conflicting_destination_pages_never_reach_dma(mooncake, sender, collision):
+    worker, first, transfer = sender
+    worker._step5_aux = None
+    second = mooncake.SendBlockMeta("p-y", "y", [[3]], asyncio.Event())
+    second.ready.set()
+    worker.reqs_need_send["y"] = second
+    if collision == "distinct_sources":
+        requests = {"a": ("x", [[2]]), "b": ("y", [[2]])}
+    else:
+        first.local_block_ids = [[1, 3]]
+        requests = {"a": ("x", [[2, 2]])}
+
+    async def run():
+        response = await transfer(0, requests, tp_size=1)
+        worker._send_blocks.assert_not_called()
+        assert not response.ok_reqs
+        assert not first.sent_ranks and not second.sent_ranks
+        assert not await worker.fetch_finished_sending_reqs()
+
+    asyncio.run(run())
 
 
 def test_duplicate_cleanup_does_not_take_a_live_consumers_slot(sender):
