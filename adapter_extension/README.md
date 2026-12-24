@@ -58,6 +58,9 @@ Standalone V4.1 requires `--enable-layer-split` for either SPF/SLO or a
 positive batch wait window. Without it, startup reports the requested
 options before scheduler selection. A Mooncake producer is required only
 for PD KV handoff.
+In both synchronous and asynchronous standalone scheduling, a positive
+wait window requires V2 PCP8 LayerSplit, DP1, PP1, chunked FCFS prefill
+and `long_prefill_token_threshold=0`, even with SPF/SLO disabled.
 Keep ROCm DeepEP HT DBO disabled. A zero or omitted window disables waiting
 independently of the SLO preset. Use `--no-async-scheduling` to return to
 the synchronous scheduler.

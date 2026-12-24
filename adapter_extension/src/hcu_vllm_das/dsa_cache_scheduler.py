@@ -384,6 +384,11 @@ class _PrefillPolicy:
         window_ms, preset, spf_requested = prefill_policy_options(cfg)
         transfer = getattr(cfg, "kv_transfer_config", None)
         local_error = self._local_prefill_error(cfg) if transfer is None else None
+        if local_error:
+            if window_ms > 0:
+                raise ValueError(f"Standalone hcu_prefill_batch_wait_ms requires {local_error}")
+            if spf_requested:
+                raise ValueError(f"Standalone SPF/SLO requires {local_error}")
         local_prefill = transfer is None and local_error is None
         producer = is_layer_split_mooncake_producer(cfg)
         can_wait = local_prefill or (
@@ -398,8 +403,6 @@ class _PrefillPolicy:
         def enabled(name):
             return os.getenv(name, "1" if preset else "0") == "1"
 
-        if spf_requested and local_error:
-            raise ValueError(f"Standalone SPF/SLO requires {local_error}")
         self._spf = spf_requested and (local_prefill or producer)
         self._spf_max_wait = 0.0
         self._spf_arrivals = OrderedDict()
@@ -458,7 +461,7 @@ class _PrefillPolicy:
         )
 
     def _local_prefill_error(self, cfg):
-        """Share standalone eligibility between SPF and the async wait window."""
+        """Check standalone SPF and batch waiting for both scheduler modes."""
         if not self._is_v2_pcp8_dp1_pp1(cfg) or not layer_split_enabled(cfg):
             return "V2 PCP8 LayerSplit with DP1 and PP1"
         scheduler = getattr(cfg, "scheduler_config", None)

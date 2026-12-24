@@ -64,7 +64,7 @@ def test_default_preserves_original_scheduling(scheduler):
 
 
 @pytest.fixture
-def async_scheduler_config(monkeypatch):
+def scheduler_config(monkeypatch):
     config = SimpleNamespace(additional_config={})
 
     def setup(obj):
@@ -72,30 +72,31 @@ def async_scheduler_config(monkeypatch):
         obj.kv_cache_manager = object()
         obj.kv_cache_config = object()
 
+    monkeypatch.setattr(sched.Scheduler, "__init__", setup)
     monkeypatch.setattr(sched.AsyncScheduler, "__init__", setup)
     return config
 
 
 @pytest.mark.parametrize("additional_config", [{}, {"hcu_prefill_batch_wait_ms": 0}])
-def test_async_scheduler_accepts_disabled_window(async_scheduler_config, additional_config):
-    async_scheduler_config.additional_config = additional_config
+def test_async_scheduler_accepts_disabled_window(scheduler_config, additional_config):
+    scheduler_config.additional_config = additional_config
     with patch.object(sched, "install_independent_pools") as install:
         scheduler = sched.IndependentAsyncScheduler()
     install.assert_called_once_with(scheduler.kv_cache_manager, scheduler.kv_cache_config)
 
 
-def test_async_scheduler_rejects_window_outside_producer(async_scheduler_config):
-    async_scheduler_config.additional_config["hcu_prefill_batch_wait_ms"] = 100
+def test_async_scheduler_rejects_window_outside_producer(scheduler_config):
+    scheduler_config.additional_config["hcu_prefill_batch_wait_ms"] = 100
     with patch.object(sched, "install_independent_pools") as install:
-        with pytest.raises(ValueError, match=r"hcu_prefill_batch_wait_ms.*--no-async-scheduling"):
+        with pytest.raises(ValueError, match=r"hcu_prefill_batch_wait_ms.*PCP8 LayerSplit"):
             sched.IndependentAsyncScheduler()
     install.assert_not_called()
 
 
-def test_async_scheduler_installs_wait_only_for_supported_producer(async_scheduler_config):
+def test_async_scheduler_installs_wait_only_for_supported_producer(scheduler_config):
     from hcu_vllm_das.mooncake_layer_split import CONNECTOR, MODULE
 
-    cfg = async_scheduler_config
+    cfg = scheduler_config
     cfg.kv_transfer_config = SimpleNamespace(
         kv_role="kv_producer", kv_connector=CONNECTOR, kv_connector_module_path=MODULE)
     cfg.parallel_config = SimpleNamespace(
@@ -114,8 +115,8 @@ def test_async_scheduler_installs_wait_only_for_supported_producer(async_schedul
 
 
 @pytest.fixture
-def local_slo_config(async_scheduler_config, monkeypatch):
-    cfg = async_scheduler_config
+def local_slo_config(scheduler_config, monkeypatch):
+    cfg = scheduler_config
     cfg.kv_transfer_config = None
     cfg.additional_config = {"hcu_layer_split": {"enabled": True}}
     cfg.parallel_config = SimpleNamespace(
@@ -126,6 +127,7 @@ def local_slo_config(async_scheduler_config, monkeypatch):
         max_num_batched_tokens=32768,
     )
     monkeypatch.setenv(DSV41_SLO_SWITCH, "1")
+    monkeypatch.setattr(sched.IndependentScheduler, "use_v2_model_runner", True, raising=False)
     cls = sched.IndependentAsyncScheduler
     monkeypatch.setattr(cls, "use_v2_model_runner", True, raising=False)
     monkeypatch.setattr(cls, "scheduler_config", cfg.scheduler_config, raising=False)
@@ -167,9 +169,39 @@ def test_local_slo_keeps_explicit_spf_opt_out(local_slo_config, monkeypatch):
     assert not scheduler._spf and scheduler._spf_slo is None
 
 
+@pytest.mark.parametrize("cls", [sched.IndependentScheduler, sched.IndependentAsyncScheduler])
+@pytest.mark.parametrize(("field", "value"), [
+    ("long_prefill_token_threshold", 4096), ("enable_chunked_prefill", False),
+    ("policy", "priority"),
+])
+def test_local_wait_checks_dependencies_without_spf(local_slo_config, monkeypatch, cls, field, value):
+    monkeypatch.setenv(DSV41_SLO_SWITCH, "0")
+    monkeypatch.setenv("AX_TRA155_SPF", "0")
+    local_slo_config.additional_config["hcu_prefill_batch_wait_ms"] = 8
+    setattr(local_slo_config.scheduler_config, field, value)
+    with patch.object(sched, "install_independent_pools") as install:
+        with pytest.raises(ValueError, match=rf"hcu_prefill_batch_wait_ms.*{field}"):
+            cls()
+        install.assert_not_called()
+
+
+@pytest.mark.parametrize(("threshold", "wait_ms"), [(0, 8), (4096, 0)])
+def test_sync_local_wait_without_spf(local_slo_config, monkeypatch, threshold, wait_ms):
+    monkeypatch.setenv(DSV41_SLO_SWITCH, "0")
+    monkeypatch.setenv("AX_TRA155_SPF", "0")
+    local_slo_config.scheduler_config.long_prefill_token_threshold = threshold
+    local_slo_config.additional_config["hcu_prefill_batch_wait_ms"] = wait_ms
+    with (patch.object(sched, "install_independent_pools"),
+          patch.object(sched, "_install_async_prefill_wait") as install):
+        scheduler = sched.IndependentScheduler()
+    assert not scheduler._spf and scheduler._spf_slo is None
+    assert scheduler._prefill_batch_wait == pytest.approx(wait_ms / 1000)
+    install.assert_not_called()
+
+
 @pytest.mark.parametrize("wait_ms", [-1, True, "100", float("inf"), float("nan"), 10**400])
-def test_async_scheduler_validates_window_value(async_scheduler_config, wait_ms):
-    async_scheduler_config.additional_config["hcu_prefill_batch_wait_ms"] = wait_ms
+def test_async_scheduler_validates_window_value(scheduler_config, wait_ms):
+    scheduler_config.additional_config["hcu_prefill_batch_wait_ms"] = wait_ms
     with pytest.raises(ValueError, match="finite, nonnegative number"):
         sched.IndependentAsyncScheduler()
 
