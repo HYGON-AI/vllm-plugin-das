@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 # Scope extra checkpoint retention and HC snapshots to long requests. Keeping
 # them for short conversations competes with the ordinary prefix working set.
 _LOCAL_MIN_TOKENS = 64 * 1024
+_MAX_SOURCES_PER_PREFIX = 4
 
 
 def producer(config):
@@ -55,12 +56,39 @@ def local_enabled():
     )
 
 
+def _validated_local_profile(config):
+    """Default only to the Qwen4 35B W8A8 / E5M2 profile tested on HCU."""
+    text = config.model_config.hf_text_config
+    schemes = getattr(getattr(config, "quant_config", None), "target_scheme_map", None)
+    if not (
+        getattr(config.cache_config, "cache_dtype", None) == "fp8_e5m2"
+        and getattr(config.model_config, "quantization", None) == "compressed-tensors"
+        and getattr(text, "num_hidden_layers", None) == 40
+        and getattr(text, "hidden_size", None) == 2048
+        and getattr(text, "hc_count", None) == 4
+        and getattr(text, "num_experts", None) == 256
+        and getattr(text, "num_experts_per_tok", None) == 8
+        and isinstance(schemes, dict)
+        and schemes
+    ):
+        return False
+    return all(
+        isinstance(scheme, dict)
+        and getattr(scheme.get(part), "num_bits", None) == 8
+        and getattr(scheme.get(part), "type", None) == "int"
+        for scheme in schemes.values()
+        for part in ("weights", "input_activations")
+    )
+
+
 def local(config):
     from .qwen4_dmtp import _has_native_mtp_prefix
 
     pc = config.parallel_config
     sp = config.speculative_config
     events = getattr(config, "kv_events_config", None)
+    text = getattr(config.model_config, "hf_text_config", None)
+    layers = getattr(text, "num_hidden_layers", None)
     return (
         local_enabled()
         and not (events and events.enable_kv_cache_events)
@@ -75,8 +103,15 @@ def local(config):
         and pc.pipeline_parallel_size == pc.tensor_parallel_size == 1
         and pc.prefill_context_parallel_size == pc.decode_context_parallel_size == 1
         and pc.data_parallel_size == 1
-        and getattr(config.model_config.hf_text_config, "mtp_num_hidden_layers", None)
-        == 1
+        and getattr(text, "mtp_num_hidden_layers", None) == 1
+        and getattr(text, "indexer_compress_ratio", None) == 4
+        # Decoder PLE IDs are one-based. The first MTP layer follows the backbone.
+        and isinstance(layers, int)
+        and layers + 1 not in (getattr(text, "ple_layer_ids", None) or ())
+        and (
+            os.getenv("DAS_DMTP_LOCAL_BOUNDARY") == "1"
+            or _validated_local_profile(config)
+        )
     )
 
 
@@ -398,7 +433,13 @@ def local_for_cache(config, kv_config):
         cls = KVCacheSpecRegistry.get_manager_class(group.kv_cache_spec, group.role)
         if cls is None or cls.retains_longer_hit:
             return False
-    return _local_layout(kv_config, *resolve_kv_cache_block_sizes(kv_config, config))
+    if not _local_layout(kv_config, *resolve_kv_cache_block_sizes(kv_config, config)):
+        return False
+    main, index = boundary_groups(kv_config)
+    # Combined groups expose a representative spec, not necessarily the
+    # compressed cache. The model compression check above applies to both.
+    ratio = kv_config.kv_cache_groups[index].kv_cache_spec.tokens_per_state
+    return ratio == 4 or (main == index and ratio == 1)
 
 
 def _release_discarded_checkpoints(manager, rid):
@@ -484,6 +525,7 @@ def configure_local(
 
     # Hints are not cache ownership. Bound their lifetime and retain no text.
     hints = OrderedDict()
+    hint_count = 0
     # Duplicate hashes may resolve to any of several physical pages. Only
     # trust a page whose exact registration produced a worker snapshot.
     snapshots = {}
@@ -544,6 +586,7 @@ def configure_local(
 
     @wraps(free)
     def publish(request):
+        nonlocal hint_count
         # Only completed, newly prefilled pages have a worker HC snapshot.
         start = getattr(request, "_das_local_hit", None)
         # Core frees RUNNING requests *before* incrementing num_preemptions.
@@ -573,11 +616,59 @@ def configure_local(
                     continue
                 k = key(request, end)
                 snapshots[page.block_id] = tag
-                hints[k] = (page.block_id, tag)
+                # Distinct successor hashes may have different surviving GDN
+                # checkpoints. A duplicate refreshes one slot, not the quota.
+                sources = hints.setdefault(k, OrderedDict())
                 hints.move_to_end(k)
-                if len(hints) > capacity:
-                    hints.popitem(last=False)
+                # Reinsert even an equal hash to retain the new tag object.
+                if sources.pop(tag, None) is None:
+                    hint_count += 1
+                sources[tag] = page.block_id
+                if len(sources) > _MAX_SOURCES_PER_PREFIX:
+                    sources.popitem(last=False)
+                    hint_count -= 1
+                if hint_count > capacity:
+                    oldest = next(iter(hints))
+                    hints[oldest].popitem(last=False)
+                    hint_count -= 1
+                    if not hints[oldest]:
+                        del hints[oldest]
         return free(request)
+
+    def find_source(request, col, sources):
+        end = col * size
+        n = end // unit
+        pool = managers[main].block_pool
+        for tag, page_id in reversed(sources.items()):
+            source_hash = get_block_hash(tag)
+            if source_hash == request.block_hashes[n - 1]:
+                continue
+            probe = request.block_hashes[: n - 1] + [source_hash]
+            blocks, hit, _ = coord.find_longest_cache_hit(probe, end)
+            if hit != end or any(
+                len(blocks[g]) != col or blocks[g][-1].is_null for g in managers
+            ):
+                continue
+            page = blocks[main][-1]
+            # Core returns the first duplicate. If it has no HC snapshot,
+            # use the hinted duplicate only while its registration is live.
+            if (
+                page.block_hash != tag
+                or snapshots.get(page.block_id) is not page.block_hash
+            ):
+                page = pool.blocks[page_id]
+                if (
+                    page.block_hash is not tag
+                    or not pool.cached_block_hash_to_block.contain(tag, page_id)
+                ):
+                    continue
+            selected = tuple(
+                _RepairBlocks(group) if i in managers else group
+                for i, group in enumerate(blocks)
+            )
+            selected[main][-1] = page
+            return selected
+        return None
 
     @wraps(original)
     def get(request, max_cache_hit_length=None):
@@ -602,39 +693,16 @@ def configure_local(
             limit = min(limit, max_cache_hit_length)
         for col in range(limit // size, normal[1] // size, -1):
             end = col * size
-            hint = hints.get(key(request, end))
-            if hint is None:
-                continue
-            page_id, tag = hint
-            source_hash = get_block_hash(tag)
-            n = end // unit
-            if source_hash == request.block_hashes[n - 1]:
-                continue
-            probe = request.block_hashes[: n - 1] + [source_hash]
-            blocks, hit, _ = coord.find_longest_cache_hit(probe, end)
-            if hit != end or any(
-                len(blocks[g]) != col or blocks[g][-1].is_null for g in managers
+            sources = hints.get(key(request, end))
+            if not sources or (
+                len(sources) == 1
+                and get_block_hash(next(iter(sources)))
+                == request.block_hashes[end // unit - 1]
             ):
+                continue
+            selected = find_source(request, col, sources)
+            if selected is None:
                 return normal
-            page = blocks[main][-1]
-            # Core returns the first duplicate. If it has no HC snapshot,
-            # use the hinted duplicate only while its registration is live.
-            if (
-                page.block_hash != tag
-                or snapshots.get(page.block_id) is not page.block_hash
-            ):
-                pool = managers[main].block_pool
-                page = pool.blocks[page_id]
-                if (
-                    page.block_hash is not tag
-                    or not pool.cached_block_hash_to_block.contain(tag, page_id)
-                ):
-                    return normal
-            selected = tuple(
-                _RepairBlocks(group) if i in managers else group
-                for i, group in enumerate(blocks)
-            )
-            selected[main][-1] = page
             # A longer hit can need MORE free slots than native admission:
             # the private tail and its source coexist until CoW completes.
             # Probe with Core's admission cap (no per-step checkpoint plan),

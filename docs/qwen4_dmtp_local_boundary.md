@@ -2,9 +2,13 @@
 
 满足下列条件时自动启用，原启动命令不需要增加环境变量。仅回退本地优化时设置 `DAS_DMTP_LOCAL_BOUNDARY=0` 并重启；移除该变量恢复自动选择。总开关 `VLLM_HCU_USE_CUSTOM_OPS=0` 优先级更高，显式设置本地开关为 1 也不能绕过。Mooncake P 端仍需独立设置 `DAS_DMTP_BOUNDARY=1`。两条路径都不修改 Core 的下一 token 哈希或调度预读长度。
 
-适用条件：V2、无 KV connector、模型最大长度大于 65536，来源与分叉请求的提示均至少为 65536 token，单层 Native MTP + DFlash、前缀缓存、1 token 哈希预读，TP/PP/DP/PCP/DCP 均为 1。验证配置为 gfx936、E5M2、BLHNC、`--max-num-batched-tokens 8192 --enable-prefix-caching --prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint --prefix-cache-retention-interval 2176`，以及 `VLLM_HCU_MAMBA_PREFILL_CHECKPOINT=1`。不支持的 MTP 层或缓存布局可能拒绝初始化。Worker 先用 Core 的调度器视图展开聚合缓存规格，保留原设备布局。调度器与 Worker 共用布局检查：启用 KV 事件、跨组保留不同命中长度、哈希单元不兼容或未识别到 MTP 缓存组时，不安装本地复用路径，也不分配 HC 快照。
+默认启用范围为 Qwen4 35B-A3B 的 W8A8 和 E5M2 KV 组合。插件检查 40 层、隐藏维度 2048、4 个 HC 分支、256 个专家、Top 8，以及 compressed-tensors 解析后的全部量化规则均为 INT8 权重和 INT8 输入。其他精度或模型规格默认沿用原生查找。显式设置 `DAS_DMTP_LOCAL_BOUNDARY=1` 可试验其他规格，仍须通过下列结构检查。
+
+本地路径要求 V2、无 KV connector、模型最大长度大于 65536，来源与分叉请求的提示均至少为 65536 token，单层 Native MTP + DFlash、前缀缓存、1 token 哈希预读，TP/PP/DP/PCP/DCP 均为 1。验证配置为 gfx936、E5M2、BLHNC、`--max-num-batched-tokens 8192 --enable-prefix-caching --prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint --prefix-cache-retention-interval 2176`，以及 `VLLM_HCU_MAMBA_PREFILL_CHECKPOINT=1`。MTP 索引压缩比必须是 4，MTP 层不能启用 PLE。配置不兼容时回退原生查找。Worker 先用 Core 的调度器视图展开聚合缓存规格，保留原设备布局。调度器与 Worker 共用布局检查。启用 KV 事件、跨组保留不同命中长度、哈希单元不兼容或未识别到 MTP 缓存组时，不安装本地复用路径，也不分配 HC 快照。
 
 ## 行为
+
+每个前缀最多保留 4 个不同后继哈希的来源，重复发布同一后继会刷新物理页及注册身份。候选总数不超过块池的物理页数。按最新发布优先探测，缺少 GDN 检查点、物理页已淘汰或快照身份无效时继续检查同一前缀的其他来源。均不可用时保留原生命中。
 
 - 先调用 Core 原始查找。对已生成输出且正常结束的纯文本来源，额外记录新预填整页的前序哈希、末个哈希单元的摘要、物理页及注册标识。索引有上限，不保存原文，也不能单独授权复用。短提示不参与额外保留、快照和探测，避免挤占普通前缀缓存。调度器按请求分别标记 HC 来源资格和必须修复的位置，冷算也能作为来源。多模态、LoRA、输入嵌入、流式追加输入、跳过前缀读取和抢占恢复不走替代查找，Worker 不为这些请求收集页号或保存 HC。资格跨预填分块保留，结束或抢占时清理，重新准入时重新判定。普通流式输出不受影响。
 - 当且仅当下一 token 不同且整页文本一致，使用来源请求的末个哈希构造临时探测列表。要求所有缓存组能共同恢复至该页、来源页面仍为同一次注册、命中长于原结果。不更改请求哈希，不在块池中注册别名。同一哈希有多份物理页时，优先验证 Core 返回页是否有同次注册的 HC 快照；否则只允许使用仍在块池中注册且有快照的来源副本。未找到时保留原命中，包括部分页和共享边界信息。

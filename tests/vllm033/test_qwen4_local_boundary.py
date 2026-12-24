@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Local DMTP lookahead fallback against the real Core block pool, CPU only."""
 
+from dataclasses import replace
 from hashlib import sha256
 from types import SimpleNamespace as NS
 
@@ -24,15 +25,60 @@ def _config(monkeypatch):
         kv_transfer_config=None,
         speculative_config=NS(),
         parallel_config=pc,
-        cache_config=NS(enable_prefix_caching=True, prefix_match_unit=64),
+        cache_config=NS(
+            enable_prefix_caching=True, prefix_match_unit=64, cache_dtype="fp8_e5m2"
+        ),
+        quant_config=NS(
+            target_scheme_map={
+                "Linear": {
+                    "weights": NS(num_bits=8, type="int"),
+                    "input_activations": NS(num_bits=8, type="int"),
+                }
+            }
+        ),
         kv_events_config=None,
         model_config=NS(
-            hf_text_config=NS(mtp_num_hidden_layers=1), max_model_len=131072
+            hf_text_config=NS(
+                mtp_num_hidden_layers=1,
+                indexer_compress_ratio=4,
+                num_hidden_layers=40,
+                ple_layer_ids=[2],
+                hidden_size=2048,
+                hc_count=4,
+                num_experts=256,
+                num_experts_per_tok=8,
+            ),
+            max_model_len=131072,
+            quantization="compressed-tensors",
         ),
         use_v2_model_runner=True,
         num_hash_lookahead_tokens=1,
     )
     return config
+
+
+def test_local_scope(monkeypatch):
+    config = _config(monkeypatch)
+    monkeypatch.delenv("DAS_DMTP_LOCAL_BOUNDARY", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    assert b.local(config)
+    text = config.model_config.hf_text_config
+    scheme = config.quant_config.target_scheme_map["Linear"]
+    for obj, name, value in (
+        (config.cache_config, "cache_dtype", "fp8_e4m3"),
+        (text, "hidden_size", 4096),
+        (text, "num_hidden_layers", 80),
+        (text, "num_experts", 128),
+        (text, "hc_count", 2),
+        (config, "quant_config", None),
+        (scheme["weights"], "num_bits", 4),
+        (scheme["input_activations"], "type", "float"),
+    ):
+        with monkeypatch.context() as m:
+            m.setattr(obj, name, value)
+            assert not b.local(config)
+            m.setenv("DAS_DMTP_LOCAL_BOUNDARY", "1")
+            assert b.local(config)
 
 
 def test_local_gate(monkeypatch):
@@ -83,7 +129,11 @@ def setup(monkeypatch):
         block_size=256, num_kv_heads=2, head_size=256, dtype=torch.float8_e5m2
     )
     groups = [
-        KVCacheGroupSpec([name], spec, is_eagle_group="mtp" in name)
+        KVCacheGroupSpec(
+            [name],
+            replace(spec, tokens_per_state=4) if "indexer" in name else spec,
+            is_eagle_group="mtp" in name,
+        )
         for name in (
             "target.attn",
             "mtp.layers.40.self_attn.attn",
@@ -131,6 +181,40 @@ def setup(monkeypatch):
     src.status = RequestStatus.FINISHED_STOPPED
     src.num_output_tokens = 1
     return cache, request, src
+
+
+@pytest.mark.parametrize("ratio,ple", [(8, [2]), (4, [2, 41]), (None, [])])
+def test_unsupported_mtp_layer_bypasses_local(setup, monkeypatch, ratio, ple):
+    config = _config(monkeypatch)
+    text = config.model_config.hf_text_config
+    text.indexer_compress_ratio = ratio
+    text.ple_layer_ids = ple
+    cache, _, _ = setup
+    assert not b.local_for_cache(config, cache.kv_cache_config)
+    assert not b.local(config)
+    monkeypatch.setenv("DAS_DMTP_LOCAL_BOUNDARY", "1")
+    assert not b.local_for_cache(config, cache.kv_cache_config)
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_unsupported_layout_compression(setup, monkeypatch, combined):
+    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+    config = _config(monkeypatch)
+    cache, _, _ = setup
+    worker = cache.kv_cache_config
+    group = worker.kv_cache_groups[2]
+    if combined:
+        group.layer_names.extend(worker.kv_cache_groups.pop(1).layer_names)
+    spec = replace(group.kv_cache_spec, tokens_per_state=8)
+    group.kv_cache_spec = UniformTypeKVCacheSpecs(
+        block_size=spec.block_size,
+        kv_cache_specs={name: spec for name in group.layer_names},
+    )
+    scheduler = generate_scheduler_kv_cache_config([worker])
+    assert not b.local_for_cache(config, scheduler)
+    assert not b.local_for_cache(config, worker)
 
 
 def test_local_fork_and_replay(setup):
@@ -472,6 +556,82 @@ def test_duplicate_physical_pages_keep_live_snapshot(setup):
     cache.block_pool.evict_blocks({first.block_id})
     blocks, hit, _ = cache.get_computed_blocks(request("next", 9))
     assert hit == 512 and blocks.blocks[1][1] is second
+
+
+def test_bounded_sources_keep_recent_alternatives(setup):
+    cache, request, first = setup
+    pages = [cache.get_blocks(first.request_id).blocks[1][1]]
+    cache.free(first)
+    for successor in range(8, 12):
+        src = request(str(successor), successor)
+        assert cache.get_computed_blocks(src, 0)[1] == 0
+        assert cache.allocate_slots(src, src.num_tokens) is not None
+        pages.append(cache.get_blocks(src.request_id).blocks[1][1])
+        src.status = first.status
+        src.num_output_tokens = 1
+        cache.free(src)
+        cache.new_step_starts()
+    # Re-register the newest successor. It must not crowd out another
+    # successor, or retain the old physical registration as the hint.
+    newest = pages.pop()
+    cache.block_pool.evict_blocks({newest.block_id})
+    duplicate = request("newest", 11)
+    assert cache.get_computed_blocks(duplicate, 0)[1] == 0
+    assert cache.allocate_slots(duplicate, duplicate.num_tokens) is not None
+    pages.append(cache.get_blocks(duplicate.request_id).blocks[1][1])
+    duplicate.status = first.status
+    duplicate.num_output_tokens = 1
+    cache.free(duplicate)
+    cache.new_step_starts()
+    for page in reversed(pages[1:]):
+        blocks, hit, _ = cache.get_computed_blocks(request("fork", 12))
+        assert hit == 512 and blocks.blocks[1][-1] is page
+        cache.block_pool.evict_blocks({page.block_id})
+    # The oldest remains physically registered but is outside the four hints.
+    assert cache.block_pool.get_cached_block(first.block_hashes[7], [1])
+    assert cache.get_computed_blocks(request("fork", 12))[1] < 512
+
+
+@pytest.mark.parametrize("missing_group", [0, 1])
+def test_earlier_source_survives_incomplete_successor(long_prefix, missing_group):
+    from vllm.v1.request import RequestStatus
+
+    cache, request = long_prefix
+    end = 124032
+    pool = cache.block_pool
+    original = request("A", [1] * 131072)
+    tag = original.block_hashes[end // 64 - 1]
+    source = pool.get_cached_block(tag, [0, 1])
+    assert source is not None
+
+    # A second cold prefill shares the text through the page, but its
+    # successor (and therefore its native lookahead hash) differs.
+    other = request("B", [1] * end + [2] * 7040)
+    assert cache.get_computed_blocks(other, 0)[1] == 0
+    for count in [6528] * 19 + [7040]:
+        cache.new_step_starts()
+        assert cache.allocate_slots(other, count) is not None
+        other.num_computed_tokens += count
+    other.append_output_token_ids(8)
+    other.status = RequestStatus.FINISHED_STOPPED
+    cache.free(other)
+    cache.new_step_starts()
+    other_tag = other.block_hashes[end // 64 - 1]
+    assert tag != other_tag
+    other_pages = pool.get_cached_block(other_tag, [0, 1])
+    assert other_pages is not None
+    pool.evict_blocks({other_pages[missing_group].block_id})
+    assert pool.get_cached_block(other_tag, [1 - missing_group]) is not None
+    assert cache.get_computed_blocks(original)[1] == 131008
+    fork = request("C", [1] * end + [3] * 7040)
+    blocks, hit, _ = cache.get_computed_blocks(fork)
+    assert hit == end
+    assert blocks.blocks[0][-1] is source[0]
+    assert blocks.blocks[1][-1] is source[1]
+    assert fork._das_repaired_tail
+    pool.evict_blocks({source[0].block_id})
+    assert cache.get_computed_blocks(fork)[1] == 121856
+    assert not fork._das_repaired_tail
 
 
 def test_consecutive_forks_across_duplicate_page(long_prefix):
