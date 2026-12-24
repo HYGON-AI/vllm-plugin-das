@@ -95,10 +95,24 @@ def _display_detail(value: object) -> object:
     return text
 
 
-def _copy_error(exc: BaseException, ancestors: set[int]) -> BaseException:
+class _Cleanup:
+    """Share rendered fields across branches, but keep cycle detection local."""
+
+    def __init__(self, parent: "_Cleanup | None" = None) -> None:
+        self.ancestors: set[int] = set() if parent is None else parent.ancestors.copy()
+        self.details: dict[tuple[int, str], object] = {} if parent is None else parent.details
+
+    def detail(self, exc: BaseException, key: str) -> object:
+        token = (id(exc), key)
+        if token not in self.details:
+            self.details[token] = _display_detail(vars(exc)[key])
+        return self.details[token]
+
+
+def _copy_error(exc: BaseException, state: _Cleanup) -> BaseException:
     """Rebuild each visible exception with safe frames and sanitized notes."""
     try:
-        error = _rebuild_error(exc, ancestors)
+        error = _rebuild_error(exc, state)
         if _unsafe_type(error) or _BACKEND.search(str(error)):
             error = _compatible_error(exc)
     except Exception:
@@ -106,7 +120,7 @@ def _copy_error(exc: BaseException, ancestors: set[int]) -> BaseException:
         error = _compatible_error(exc)
     for key in _DYNAMO_DETAILS:
         if key in vars(exc):
-            vars(error)[key] = _display_detail(vars(exc)[key])
+            vars(error)[key] = state.detail(exc, key)
     if hasattr(BaseException, "add_note"):
         try:
             notes = tuple(getattr(exc, "__notes__", ()))
@@ -146,7 +160,7 @@ def _syntax_column(text: str, column: int | None, *, end: bool = False) -> int |
     return column + shift
 
 
-def _copy_os_error(exc: OSError, ancestors: set[int]) -> OSError:
+def _copy_os_error(exc: OSError, state: _Cleanup) -> OSError:
     # Letting OSError(errno, ...) choose a subclass can turn an SSL code
     # into an unrelated filesystem error. Do not reopen or re-wrap HTTP
     # response streams by running a subclass constructor a second time.
@@ -156,8 +170,8 @@ def _copy_os_error(exc: OSError, ancestors: set[int]) -> OSError:
     reason = vars(exc).get("reason")
     if isinstance(reason, BaseException):
         clean_reason = (
-            safe_cause(reason, _ancestors=ancestors)
-            if id(reason) not in ancestors else RuntimeError("cyclic network error")
+            safe_cause(reason, _state=state)
+            if id(reason) not in state.ancestors else RuntimeError("cyclic network error")
         )
         error.reason = clean_reason
         error.args = tuple(clean_reason if arg is reason else _display_arg(arg) for arg in exc.args)
@@ -226,9 +240,9 @@ def _display_stack(stack):
     return traceback.StackSummary.from_list(frames)
 
 
-def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
+def _rebuild_error(exc: BaseException, state: _Cleanup) -> BaseException:
     if isinstance(exc, getattr(builtins, "BaseExceptionGroup", ())):
-        children = [safe_cause(child, _ancestors=ancestors) for child in exc.exceptions]
+        children = [safe_cause(child, _state=state) for child in exc.exceptions]
         if not _unsafe_type(exc) and not _BACKEND.search(exc.message):
             return exc.derive(children)
         return builtins.BaseExceptionGroup(display_path(exc.message), children)
@@ -243,7 +257,7 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
                 vars(error)[key] = display_path(value) if isinstance(value, str) else value
         return error
     if isinstance(exc, OSError) and not _unsafe_type(exc):
-        return _copy_os_error(exc, ancestors)
+        return _copy_os_error(exc, state)
     # Dynamo constructors record statistics and may require arguments that
     # aren't in args. Avoid both __init__ and copy.copy's pickle constructor.
     # Do not import torch during plugin discovery.
@@ -255,10 +269,10 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
             if key == "real_stack" and value:
                 value = _display_stack(value)
             elif key == "inner_exception" and isinstance(value, BaseException):
-                if id(value) in ancestors:
+                if id(value) in state.ancestors:
                     value = RuntimeError("cyclic compiler failure")
                 else:
-                    value = safe_cause(value, _ancestors=ancestors)
+                    value = safe_cause(value, _state=state)
             elif key == "innermost_user_frame_summary" and isinstance(value, traceback.FrameSummary):
                 value = _display_stack([value])[0]
             elif key in ("msg", "message", "backend_name") and isinstance(value, str):
@@ -382,16 +396,17 @@ def _visible_cause(exc: BaseException) -> BaseException | None:
     return None if exc.__suppress_context__ else exc.__context__
 
 
-def _clean_error(exc: BaseException, ancestors: set[int] | None) -> BaseException:
+def _clean_error(exc: BaseException, parent: _Cleanup) -> BaseException:
     # Detach every visible link. An implicit context would be overwritten
     # when raising inside an except block, so make it an explicit cause.
-    seen = set(ancestors or ())
+    state = _Cleanup(parent)
+    seen = state.ancestors
     seen.add(id(exc))
-    head = tail = _copy_error(exc, seen)
+    head = tail = _copy_error(exc, state)
     cause = _visible_cause(exc)
     while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
-        tail.__cause__ = _copy_error(cause, seen)
+        tail.__cause__ = _copy_error(cause, state)
         tail = tail.__cause__
         cause = _visible_cause(cause)
     return head
@@ -419,35 +434,36 @@ def _unsafe_frame(tb: TracebackType) -> bool:
         return True
 
 
-def safe_cause(exc: BaseException, *, _ancestors: set[int] | None = None) -> BaseException:
+def safe_cause(exc: BaseException, *, _state: _Cleanup | None = None) -> BaseException:
     """Check visible causes, nested groups, notes and frame names before logging."""
+    state = _state or _Cleanup()
     try:
-        return _scan_error(exc, _ancestors)
+        return _scan_error(exc, state)
     except Exception:
         # Third-party exceptions can raise while reading suggestion metadata,
         # formatting their message or iterating notes.
-        return _clean_error(exc, _ancestors)
+        return _clean_error(exc, state)
 
 
-def _scan_error(exc: BaseException, _ancestors: set[int] | None) -> BaseException:
+def _scan_error(exc: BaseException, state: _Cleanup) -> BaseException:
     pending = [exc]
     seen: set[int] = set()
     while pending:
         current = pending.pop()
-        if _ancestors and id(current) in _ancestors:
-            return _clean_error(exc, _ancestors)
+        if id(current) in state.ancestors:
+            return _clean_error(exc, state)
         if id(current) in seen:
             continue
         seen.add(id(current))
         fields = vars(current)
         # Defer arbitrary formatters to the guarded copy path. A second
         # call could fail or return different text.
-        if any(
-            value is not None
-            and (type(value) not in _STABLE_DETAILS or _display_detail(value) is not value)
-            for value in (fields.get(key) for key in _DYNAMO_DETAILS)
-        ):
-            return _clean_error(exc, _ancestors)
+        for key in _DYNAMO_DETAILS:
+            value = fields.get(key)
+            if value is not None and (
+                type(value) not in _STABLE_DETAILS or state.detail(current, key) is not value
+            ):
+                return _clean_error(exc, state)
         if _is_dynamo_error(current):
             inner = fields.get("inner_exception")
             if isinstance(inner, BaseException):
@@ -456,38 +472,38 @@ def _scan_error(exc: BaseException, _ancestors: set[int] | None) -> BaseExceptio
                 isinstance(fields.get(key), str) and _BACKEND.search(fields[key])
                 for key in ("msg", "message", "backend_name")
             ):
-                return _clean_error(exc, _ancestors)
+                return _clean_error(exc, state)
             frames = fields.get("real_stack") or ()
             for frame in (*frames, fields.get("innermost_user_frame_summary")):
                 if isinstance(frame, traceback.FrameSummary) and any(
                     _BACKEND.search(value)
                     for value in (frame.filename, frame.name, _frame_line(frame))
                 ):
-                    return _clean_error(exc, _ancestors)
+                    return _clean_error(exc, state)
         if _unsafe_type(current):
-            return _clean_error(exc, _ancestors)
+            return _clean_error(exc, state)
         if isinstance(current, SyntaxError) and any(
             _BACKEND.search(field) for field in (current.filename, current.text) if field
         ):
-            return _clean_error(exc, _ancestors)
+            return _clean_error(exc, state)
         # Even a neutral lookup can suggest a backend-qualified sibling.
         # Avoid calling arbitrary __dir__ implementations to predict suggestions.
         if isinstance(current, NameError) and current.name is not None:
-            return _clean_error(exc, _ancestors)
+            return _clean_error(exc, state)
         if isinstance(current, ImportError) and getattr(current, "name_from", None) is not None:
             # Rebuilding preserves name/path without the from-import hint.
-            return _clean_error(exc, _ancestors)
+            return _clean_error(exc, state)
         if isinstance(current, AttributeError) and current.obj is not None:
-            return _clean_error(exc, _ancestors)
+            return _clean_error(exc, state)
         frame = current.__traceback__
         while frame is not None:
             if _unsafe_frame(frame):
-                return _clean_error(exc, _ancestors)
+                return _clean_error(exc, state)
             frame = frame.tb_next
         if _BACKEND.search(str(current)) or any(
             _BACKEND.search(str(note)) for note in getattr(current, "__notes__", ())
         ):
-            return _clean_error(exc, _ancestors)
+            return _clean_error(exc, state)
         if isinstance(current, getattr(builtins, "BaseExceptionGroup", ())):
             pending.extend(current.exceptions)
         cause = _visible_cause(current)
