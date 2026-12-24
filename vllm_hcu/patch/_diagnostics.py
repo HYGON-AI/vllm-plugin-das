@@ -74,6 +74,10 @@ def _compatible_error(exc: BaseException) -> BaseException:
     return RuntimeError(message)
 
 
+# augment_exc_message reads these even on a non-Dynamo inner exception.
+_DYNAMO_DETAILS = ("minifier_path", "buck_command", "record_filename")
+
+
 def _copy_error(exc: BaseException, ancestors: set[int]) -> BaseException:
     """Rebuild each visible exception with safe frames and sanitized notes."""
     try:
@@ -83,6 +87,10 @@ def _copy_error(exc: BaseException, ancestors: set[int]) -> BaseException:
     except Exception:
         # Third-party constructors need not accept the original exception args.
         error = _compatible_error(exc)
+    for key in _DYNAMO_DETAILS:
+        value = vars(exc).get(key)
+        if value is not None and _BACKEND.search(str(value)):
+            vars(error)[key] = display_path(value)
     if hasattr(BaseException, "add_note"):
         try:
             notes = tuple(getattr(exc, "__notes__", ()))
@@ -231,8 +239,12 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
             if key == "real_stack" and value:
                 value = _display_stack(value)
             elif key == "inner_exception" and isinstance(value, BaseException):
-                if id(value) not in ancestors:
+                if id(value) in ancestors:
+                    value = RuntimeError("cyclic compiler failure")
+                else:
                     value = safe_cause(value, _ancestors=ancestors)
+            elif key == "innermost_user_frame_summary" and isinstance(value, traceback.FrameSummary):
+                value = _display_stack([value])[0]
             elif key in ("msg", "message", "backend_name") and isinstance(value, str):
                 value = display_path(value)
             vars(error)[key] = value
@@ -411,13 +423,25 @@ def _scan_error(exc: BaseException, _ancestors: set[int] | None) -> BaseExceptio
         if id(current) in seen:
             continue
         seen.add(id(current))
-        if _is_dynamo_error(current) and any(
-            _BACKEND.search(value)
-            for frame in vars(current).get("real_stack") or ()
-            if isinstance(frame, traceback.FrameSummary)
-            for value in (frame.filename, frame.name, _frame_line(frame))
-        ):
+        fields = vars(current)
+        if any(_BACKEND.search(str(fields[k])) for k in _DYNAMO_DETAILS if k in fields):
             return _clean_error(exc, _ancestors)
+        if _is_dynamo_error(current):
+            inner = fields.get("inner_exception")
+            if isinstance(inner, BaseException):
+                pending.append(inner)
+            if any(
+                isinstance(fields.get(key), str) and _BACKEND.search(fields[key])
+                for key in ("msg", "message", "backend_name")
+            ):
+                return _clean_error(exc, _ancestors)
+            frames = fields.get("real_stack") or ()
+            for frame in (*frames, fields.get("innermost_user_frame_summary")):
+                if isinstance(frame, traceback.FrameSummary) and any(
+                    _BACKEND.search(value)
+                    for value in (frame.filename, frame.name, _frame_line(frame))
+                ):
+                    return _clean_error(exc, _ancestors)
         if _unsafe_type(current):
             return _clean_error(exc, _ancestors)
         if isinstance(current, SyntaxError) and any(
@@ -497,15 +521,27 @@ def _move_dynamo_counts(original: BaseException, cleaned: BaseException) -> None
         _move_dynamo_count(old, new)
         if isinstance(old, group) and isinstance(new, group):
             pending.extend(zip(old.exceptions, new.exceptions))
+        if _is_dynamo_error(old):
+            inner = vars(old).get("inner_exception")
+            replacement = vars(new).get("inner_exception")
+            if isinstance(inner, BaseException) and isinstance(replacement, BaseException):
+                pending.append((inner, replacement))
         cause = _visible_cause(old)
         if cause is not None and new.__cause__ is not None:
             pending.append((cause, new.__cause__))
 
 
-def check_failure(exc: BaseException) -> None:
+def cause_for_raise(exc: BaseException) -> BaseException:
+    """Commit counter changes only when raising or chaining the cleaned failure."""
     error = safe_cause(exc)
     if error is not exc:
         _move_dynamo_counts(exc, error)
+    return error
+
+
+def check_failure(exc: BaseException) -> None:
+    error = cause_for_raise(exc)
+    if error is not exc:
         raise error from error.__cause__
 
 
