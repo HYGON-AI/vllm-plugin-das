@@ -98,7 +98,7 @@ class HcuDSV41PcpWorker(Worker):
                 from ..environment import _flag
                 _tune_v4_zeroing(
                     self.model_runner.kv_block_zeroer,
-                    compact=_flag("HCU_DSV4_PCP_COMPACT_ZERO", default=False),
+                    compact=_flag("HCU_DSV4_PCP_COMPACT_ZERO", default=True),
                 )
         return result
 

@@ -722,7 +722,6 @@ def test_expert_checkpoint_schemes(monkeypatch, role, rule):
 
 
 def test_pcp_draft_publication(monkeypatch, request):
-    monkeypatch.setenv("HCU_DSV4_PCP_DSPARK", "1")
     _, registry = request.getfixturevalue("prefill_platform")
     assert registry.models["DSparkDraftModel"].class_name == "HcuV4DraftForCausalLM"
     registry.models["DSparkDraftModel"] = object()
@@ -734,8 +733,7 @@ def test_pcp_draft_publication(monkeypatch, request):
     ("method", "mtp"), ("num_speculative_tokens", 4), ("moe_backend", "auto"),
     ("enable_adaptive_verification", True), ("draft_model_config", NS(enforce_eager=False)),
 ])
-def test_pcp_dspark_scope(key, value, monkeypatch):
-    monkeypatch.setenv("HCU_DSV4_PCP_DSPARK", "1")
+def test_pcp_dspark_scope(key, value):
     cfg = config()
     spec = cfg.speculative_config = NS(method="dspark", moe_backend="deep_gemm",
         num_speculative_tokens=5, draft_model_config=NS(enforce_eager=True))
@@ -754,7 +752,6 @@ def test_pcp_dspark_private_draft_config(monkeypatch, request):
     from hcu_vllm_das.models import dsv4_decode
     from hcu_vllm_das.pcp_dspark_draft import moe_pcp_size
 
-    monkeypatch.setenv("HCU_DSV4_PCP_DSPARK", "1")
     request.getfixturevalue("prefill_platform")
     cfg = native_draft_config()
     cfg.quant_config = _draft_quant_config(monkeypatch, []).quant_config
@@ -904,3 +901,102 @@ def test_direct_prefill_scope(monkeypatch, rows, actual, decode, pcp, expected):
 
     assert attn._direct_prefill(forward)(layer, output, None, None, output) is output
     assert mla._ZERO_COPY_ROOT.get() is None and not mla._DSV4_DIRECT.get()
+
+
+def test_foreign_draft_does_not_block_plain_prefill(prefill_platform, monkeypatch):
+    monkeypatch.setattr(port, "_draft_entry", None)
+    port.validate(config())
+    cfg = config()
+    cfg.speculative_config = NS(method="dspark")
+    with pytest.raises(ValueError, match="foreign DSpark"):
+        port.validate(cfg)
+
+
+def test_prefill_accepts_older_mla_adapter(monkeypatch):
+    from hcu_adapter.kernels import mla_sparse_prefill_dtk as mla
+    from hcu_vllm_das.models import dsv4_attention as attn
+
+    monkeypatch.setattr(mla, "zero_copy_output_scope", lambda output: None)
+    forward = object()
+    assert attn._direct_prefill(forward) is forward
+
+
+def test_flash_draft_projector_keeps_pcp_order(prefill_platform):
+    import torch
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    proj = ReplicatedLinear.__new__(ReplicatedLinear)
+    torch.nn.Module.__init__(proj)
+    kernel = object.__new__(dec.TritonFP8ScaledMMLinearKernel)
+    kernel.config = NS(activation_quant_key=dec.kFp8DynamicTokenSym)
+    proj.scheme = NS(fp8_linear=kernel)
+    draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.model = NS(main_proj=proj, combine_hidden_states=lambda x: x.sum(-1, keepdim=True))
+    draft._pcp_prefill = False
+    cfg = config()
+    assert draft.get_pcp_context_projector(cfg) is None
+    draft._pcp_prefill = True
+    projector = draft.get_pcp_context_projector(cfg)
+    aux = [torch.arange(24).reshape(8, 3) + i for i in range(3)]
+    idx = torch.tensor([2, 7, 5, 3, 0, 4])
+    expected = draft.combine_hidden_states(torch.cat([a[idx] for a in aux], dim=-1))
+    assert torch.equal(projector(aux)[idx], expected)
+    cfg.parallel_config.prefill_context_parallel_size = 1
+    assert draft.get_pcp_context_projector(cfg) is None
+    cfg.parallel_config.prefill_context_parallel_size = 8
+    kernel.config.activation_quant_key = None
+    assert draft.get_pcp_context_projector(cfg) is None
+
+
+@pytest.mark.parametrize("case", ["profile", "decode", "missing", "bf16"])
+def test_flash_draft_context_falls_back(monkeypatch, case):
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    calls = []
+    monkeypatch.setattr(dec.dspark.DSparkDeepseekV4ForCausalLM, "precompute_and_store_context_kv",
+                        lambda self, *args: calls.append(args))
+    monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert",
+                        None if case == "missing" else object(), raising=False)
+    draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft._pcp_prefill = case != "decode"
+    draft.model = NS(layers=[NS(attn=NS(swa_cache_layer=NS(kv_cache=torch.zeros(1, dtype=torch.bfloat16))))])
+    slots = None if case == "profile" else [object()]
+    states, positions = object(), object()
+    draft.precompute_and_store_context_kv(states, positions, slots)
+    assert calls == [(states, positions, slots)]
+
+
+@pytest.mark.hcu
+@pytest.mark.parametrize("rows", [17, 4096])
+def test_flash_draft_kv_only_matches_core(rows):
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("Requires HIP")
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    states = torch.randn(rows, 512, generator=gen, device="cuda", dtype=torch.bfloat16)
+    angles = torch.randn(rows, 32, generator=gen, device="cuda")
+    positions = torch.arange(rows, device="cuda")
+    slots = positions.clone()
+    slots[::7] = -1
+    original = torch.zeros((rows + 255) // 256, 256, 584, dtype=torch.uint8, device="cuda")
+    actual = original.clone()
+    attn = NS(swa_cache_layer=NS(kv_cache=original, block_size=256), n_local_heads=64,
+              padded_heads=64, head_dim=512, eps=1e-6, q_lora_rank=2,
+              rotary_emb=NS(cos_sin_cache=torch.cat((angles.cos(), angles.sin()), dim=1)),
+              fused_wqa_wkv=lambda x: (torch.cat((x[:, :2], x), dim=1), None),
+              kv_norm=lambda kv: kv.contiguous())
+    dec.dspark._insert_context_kv(attn, states, positions, slots)
+    attn.swa_cache_layer.kv_cache = actual
+    draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.model = NS(layers=[NS(attn=attn), NS(attn=attn)])
+    draft._pcp_prefill = True
+    draft.precompute_and_store_context_kv(states, positions, [slots, None])
+    assert torch.count_nonzero(actual) > 0
+    assert torch.equal(original, actual)

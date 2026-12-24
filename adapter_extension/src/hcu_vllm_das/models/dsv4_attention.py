@@ -276,6 +276,11 @@ def _direct_prefill(forward):
         can_swap_prefill_output, zero_copy_output_scope,
     )
 
+    # An older adapter can still serve V4 via the original tiled path.
+    from inspect import signature
+    if "dsv4_direct" not in signature(zero_copy_output_scope).parameters:
+        return forward
+
     def run(self, q, kv, positions, output):
         # ROCm allocates o_padded in forward. Keep that exact tensor alive
         # through attention, in-place inverse RoPE and the output projection.
@@ -307,16 +312,16 @@ class V4Attention(rocm.DeepseekV4ROCMAiterMLAAttention):
         # All ranks must launch collectives in identical order, even when
         # only some have reached the short-context indexer threshold.
         forward = _forward_mqa(self.q_norm.weight.device)
-        if _flag("HCU_DSV4_PCP_DIRECT_MLA", default=False):
+        if _flag("HCU_DSV4_PCP_DIRECT_MLA", default=True):
             forward = _direct_prefill(forward)
         self.forward_mqa = MethodType(forward, self)
         self.aux_stream_list = None
         self._use_aiter_sparse_mla = False
+        pair = _flag("HCU_DSV4_PCP_PAIR_SCORES", default=False)
         self._bundle_kv = (self.compressor is not None
-                           and _flag("HCU_DSV4_PCP_BUNDLE_KV", default=False))
-        self._pair_scores = (not self._bundle_kv and self.indexer is not None
-                             and self.compressor is not None
-                             and _flag("HCU_DSV4_PCP_PAIR_SCORES", default=False))
+                           and _flag("HCU_DSV4_PCP_BUNDLE_KV", default=not pair))
+        self._pair_scores = (pair and not self._bundle_kv and self.indexer is not None
+                             and self.compressor is not None)
         paired = self._pair_scores or self._bundle_kv
         if self.compressor is not None:
             _bind_global_compressor(self.compressor, paired=paired)

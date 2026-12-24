@@ -260,7 +260,7 @@ def _tune_prefill(model):
     from vllm.model_executor.kernels.linear.scaled_mm import triton as backend
     route = getattr(backend, "_hcu_lightop_scaled_mm", None)
     use_lt = bool(route) and backend.triton_scaled_mm is route[0]
-    stream_fp8 = (use_lt and _flag("HCU_DSV4_PCP_STREAM_FP8", default=False)
+    stream_fp8 = (use_lt and _flag("HCU_DSV4_PCP_STREAM_FP8", default=True)
                   and callable(getattr(torch, "_scaled_mm", None)))
     count = 0
     for layer in model.modules():
@@ -312,7 +312,7 @@ class HcuV4PrefillForCausalLM(core.DeepseekV4ForCausalLM, DeepseekV4MixtureOfExp
         cfg.quant_config = copy(cfg.quant_config)
         cfg.quant_config.get_quant_method = MethodType(_method, cfg.quant_config)
         super().__init__(vllm_config=cfg, prefix=prefix)
-        if _flag("HCU_DSV4_PCP_LARGE_FP8", default=False):
+        if _flag("HCU_DSV4_PCP_LARGE_FP8", default=True):
             _tune_prefill(self.model)
         self._placement_config = cfg
         self.moe_mlp_layers = [layer.ffn for layer in self.model.layers]

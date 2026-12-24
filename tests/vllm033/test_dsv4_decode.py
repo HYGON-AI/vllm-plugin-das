@@ -935,6 +935,7 @@ def test_explicit_role_precedes_shared_v4_registration(monkeypatch, role, provid
 
     pre = port.dsv4_prefill
     monkeypatch.setattr(pre, "_entry", None)
+    monkeypatch.setattr(pre, "_draft_entry", None)
     monkeypatch.setattr(port, "_entries", {})
     monkeypatch.setattr(role, "_registry", lambda: Registry)
     monkeypatch.setattr(pre.profile_worker, "install", lambda platform: True)
@@ -955,5 +956,8 @@ def test_explicit_role_precedes_shared_v4_registration(monkeypatch, role, provid
     role.check_health()
     expected = "HcuV4PrefillForCausalLM" if role is pre else "HcuV4DecodeForCausalLM"
     assert Registry.models[port.ARCH].class_name == expected
-    draft = "DSparkDeepseekV4ForCausalLM" if role is pre else "HcuV4DraftForCausalLM"
-    assert Registry.models["DSparkDraftModel"].class_name == draft
+    # The explicitly selected role owns the lazy draft entry. Only a
+    # speculative configuration constructs it.
+    draft = Registry.models["DSparkDraftModel"]
+    assert draft.module_name == "hcu_vllm_das.models.dsv4_decode"
+    assert draft.class_name == "HcuV4DraftForCausalLM"

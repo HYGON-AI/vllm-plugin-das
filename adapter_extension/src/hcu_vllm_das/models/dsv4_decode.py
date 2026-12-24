@@ -355,6 +355,50 @@ class HcuV4DraftForCausalLM(dspark.DSparkDeepseekV4ForCausalLM):
         # Core draft layer construction also reads the active configuration.
         with set_current_vllm_config(local):
             _init_draft(self, vllm_config=local, prefix=prefix)
+        self._pcp_prefill = scope.dsv4_prefill.is_active()
+
+    def get_pcp_context_projector(self, config):
+        """Use the runner's compact sampling hook for pure PCP8 prefill."""
+        from vllm.model_executor.layers.linear import ReplicatedLinear
+
+        if (not self._pcp_prefill or not scope.dsv4_prefill.requires_pcp_worker(config)
+                or not isinstance(self.model.main_proj, ReplicatedLinear)):
+            return None
+        # A dynamic per-token scale and RMSNorm depend only on the current
+        # row. Project before restoring token order, never across tokens.
+        scheme = getattr(self.model.main_proj, "scheme", None)
+        kernel = getattr(scheme, "fp8_linear", None)
+        if (type(kernel) is not TritonFP8ScaledMMLinearKernel
+                or kernel.config.activation_quant_key != kFp8DynamicTokenSym):
+            return None
+        core.logger.info_once("V4 Flash DSpark: projecting local PCP context before gather")
+        return self._project_pcp_context
+
+    def _project_pcp_context(self, aux_hidden_states):
+        return self.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
+
+    @torch.inference_mode()
+    def precompute_and_store_context_kv(
+        self, context_states, context_positions, context_slot_mappings=None,
+    ):
+        # Core creates a dummy [tokens, heads, 512] query for each draft
+        # layer. The FP8 SWA cache can be populated by the KV-only op.
+        insert = getattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert", None)
+        if (not self._pcp_prefill or context_slot_mappings is None or insert is None
+                or any(layer.attn.swa_cache_layer.kv_cache.dtype != torch.uint8
+                       for layer in self.model.layers)):
+            return super().precompute_and_store_context_kv(
+                context_states, context_positions, context_slot_mappings)
+        core.logger.info_once("V4 Flash DSpark: inserting context KV without dummy queries")
+        for layer, slots in zip(self.model.layers, context_slot_mappings, strict=True):
+            if slots is None:
+                continue
+            attn = layer.attn
+            qr_kv, _ = attn.fused_wqa_wkv(context_states)
+            kv = attn.kv_norm(qr_kv[..., attn.q_lora_rank:])
+            swa = attn.swa_cache_layer
+            insert(kv.contiguous(), swa.kv_cache, slots, context_positions,
+                   attn.rotary_emb.cos_sin_cache, swa.block_size, None, False)
 
     def load_weights(self, weights):
         return super().load_weights(_weights(weights))

@@ -3,7 +3,6 @@
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
 
 from .dsv41 import profile_worker
-from .environment import _flag
 
 ENTRY = "das_hcu_dsv4_prefill"
 ARCH = "DeepseekV4ForCausalLM"
@@ -22,10 +21,6 @@ _ROLE_OPTIONS = (
     })}
     if hasattr(ExtensionSpec, "optional_alternatives") else {}
 )
-
-
-def dspark_enabled():
-    return _flag("HCU_DSV4_PCP_DSPARK", default=False)
 
 
 def is_v4(cfg):
@@ -68,9 +63,9 @@ def validate(cfg):
             or m.quantization != "compressed-tensors"):
         raise ValueError("V4 prefill requires standalone eager MRV2 with Channel FP8 and FP8 KV")
     spec = cfg.speculative_config
-    if dspark_enabled() != (spec is not None):
-        raise ValueError("Set HCU_DSV4_PCP_DSPARK=1 together with --speculative-config for DSpark 5")
     if spec is not None:
+        if _entry is not None and _draft_entry is None:
+            raise ValueError("V4 prefill cannot use a foreign DSpark draft registration")
         if (getattr(spec, "method", None) != "dspark"
                 or getattr(m.hf_config, "dspark_block_size", None) != 5
                 or spec.num_speculative_tokens != 5
@@ -100,8 +95,8 @@ def is_active():
 def check_health():
     if _entry is None or _registry().models.get(ARCH) is not _entry or _key(_entry) != _TARGET:
         raise ExtensionCommitError("DeepSeek V4 prefill model registration changed")
-    if dspark_enabled() and (
-            _draft_entry is None or _registry().models.get("DSparkDraftModel") is not _draft_entry
+    if _draft_entry is not None and (
+            _registry().models.get("DSparkDraftModel") is not _draft_entry
             or _key(_draft_entry) != _DRAFT):
         raise ExtensionCommitError("DeepSeek V4 prefill draft registration changed")
 
@@ -118,15 +113,16 @@ def activate(context):
     registry = _registry()
     if _key(registry.models.get(ARCH)) != ("vllm.models.deepseek_v4", ARCH):
         raise RuntimeError("Refusing to overwrite foreign DeepSeek V4 registration")
-    if dspark_enabled() and _key(registry.models.get("DSparkDraftModel")) != (
-            "vllm.models.deepseek_v4", "DSparkDeepseekV4ForCausalLM"):
-        raise RuntimeError("Refusing to overwrite foreign DSpark registration")
+    # Activation precedes CLI parsing. Publish the lazy draft class alongside
+    # the target, but only --speculative-config actually builds a drafter.
+    native_draft = _key(registry.models.get("DSparkDraftModel")) == (
+        "vllm.models.deepseek_v4", "DSparkDeepseekV4ForCausalLM")
     from vllm.platforms import current_platform
 
     try:
         profile_worker.install(current_platform)
         registry.register_model(ARCH, ":".join(_TARGET))
-        if dspark_enabled():
+        if native_draft:
             registry.register_model("DSparkDraftModel", ":".join(_DRAFT))
             _draft_entry = registry.models["DSparkDraftModel"]
         _entry = registry.models[ARCH]
