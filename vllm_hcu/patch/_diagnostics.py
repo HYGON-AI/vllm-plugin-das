@@ -146,7 +146,11 @@ def _copy_os_error(exc: OSError, ancestors: set[int]) -> OSError:
     # Keep structured fields (HTTP status, headers, SSL verification code)
     # and share the response's existing closer. Notes are copied separately.
     for key, value in vars(exc).items():
-        if key != "__notes__" and not (key == "reason" and isinstance(reason, BaseException)):
+        # Requests JSONDecodeError is also an OSError. The document is
+        # input data indexed by pos, not part of the displayed diagnostic.
+        if key == "doc" and hasattr(exc, "pos"):
+            vars(error)[key] = value
+        elif key != "__notes__" and not (key == "reason" and isinstance(reason, BaseException)):
             vars(error)[key] = display_path(value) if isinstance(value, str) else value
     return error
 
@@ -477,10 +481,31 @@ def _move_dynamo_count(original: BaseException, cleaned: BaseException) -> None:
             del stats[old]
 
 
+def _move_dynamo_counts(original: BaseException, cleaned: BaseException) -> None:
+    # Follow only visible links copied by _clean_error. A child can also
+    # occur as a cause, or in several groups, but represents one event.
+    if "torch._dynamo.exc" not in sys.modules:
+        return
+    group = getattr(builtins, "BaseExceptionGroup", ())
+    pending = [(original, cleaned)]
+    seen = set()
+    while pending:
+        old, new = pending.pop()
+        if old is new or id(old) in seen:
+            continue
+        seen.add(id(old))
+        _move_dynamo_count(old, new)
+        if isinstance(old, group) and isinstance(new, group):
+            pending.extend(zip(old.exceptions, new.exceptions))
+        cause = _visible_cause(old)
+        if cause is not None and new.__cause__ is not None:
+            pending.append((cause, new.__cause__))
+
+
 def check_failure(exc: BaseException) -> None:
     error = safe_cause(exc)
     if error is not exc:
-        _move_dynamo_count(exc, error)
+        _move_dynamo_counts(exc, error)
         raise error from error.__cause__
 
 
