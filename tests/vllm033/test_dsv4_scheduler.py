@@ -801,3 +801,131 @@ def test_parallel_sampling_send_failure_does_not_leak_rank():
         client.abort_requests_async.assert_awaited_once_with([req.request_id])
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("mode", ["abort", "wait", "keep"])
+def test_wake_up_reopens_admission_only_when_fully_awake(mode):
+    from hcu_vllm_das.dsv4_decode import _pause_bursts, _resume_bursts
+    from vllm.exceptions import RetryableRequestError
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    async def check():
+        engine = make_frontend()
+        client = engine.engine_core
+        engine.renderer = SimpleNamespace(clear_mm_cache_async=AsyncMock())
+        client.pause_generation_async = AsyncMock()
+        client.release_kv_cache_memory_async = AsyncMock()
+        client.wake_up_async = AsyncMock(side_effect=[False, RuntimeError("wake failed"), True])
+        pause = _pause_bursts(AsyncLLM.pause_generation)
+        wake = _resume_bursts(AsyncLLM.wake_up, wake_up=True)
+        await pause(engine, mode=mode, clear_cache=False)
+        await AsyncLLM.release_kv_cache_memory(engine)
+        assert not await wake(engine, tags=["weights"])
+        assert client._dsv4_pause_mode == mode
+        with pytest.raises(RuntimeError, match="wake failed"):
+            await wake(engine, ["kv_cache"])
+        assert client._dsv4_pause_mode == mode
+        if mode != "keep":
+            with pytest.raises(RetryableRequestError):
+                await engine.add(*make_request(1, 32))
+        assert await wake(engine, ["kv_cache"])
+        assert client._dsv4_pause_mode is None
+        await engine.add(*make_request(2, 32))
+        client.add_request_async.assert_awaited_once()
+        assert client.add_request_async.await_args.args[0].request_id == "int2"
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("wake_up", [True, False])
+def test_stale_recovery_keeps_new_pause(wake_up):
+    from hcu_vllm_das.dsv4_decode import _pause_bursts, _resume_bursts
+    from vllm.exceptions import RetryableRequestError
+
+    async def check():
+        engine = make_frontend()
+        pause = _pause_bursts(AsyncMock())
+
+        async def recover(engine):
+            # A second pause with the same mode wins while the RPC is in flight.
+            await pause(engine, mode="wait")
+            return True if wake_up else None
+
+        await pause(engine, mode="wait")
+        await _resume_bursts(recover, wake_up=wake_up)(engine)
+        with pytest.raises(RetryableRequestError):
+            await engine.add(*make_request(3, 32))
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("survivor_first", [False, True])
+@pytest.mark.parametrize("cancel_task", [False, True])
+@pytest.mark.parametrize("length", [32, 4096])
+def test_cancel_long_recomputes_deadline(monkeypatch, survivor_first, cancel_task, length):
+    from unittest.mock import Mock
+
+    async def check():
+        engine = make_frontend()
+        engine.vllm_config.additional_config["dsv4_decode_grace_ms"] = 0
+        loop = asyncio.get_running_loop()
+        now = [0.]
+        timers = []
+
+        def arm(when, callback, *args, **kwargs):
+            handle = Mock(_source_traceback=None)
+            timers.append((when, callback, handle))
+            return handle
+
+        async def start(index, length):
+            task = asyncio.create_task(engine.add(*make_request(index, length)))
+            await asyncio.sleep(0)
+            return task
+
+        with monkeypatch.context() as clock:
+            clock.setattr(loop, "time", lambda: now[0])
+            clock.setattr(loop, "call_at", arm)
+            long = await start(0, 51200)
+            first = engine._dsv4_idle_burst
+            now[0], check_burst, _ = timers.pop()
+            assert now[0] == pytest.approx(.012)
+            check_burst()
+            deadline, stale, handle = timers.pop()
+            assert deadline == pytest.approx(.300)
+            now[0] = .030
+            if survivor_first:
+                survivor = await start(1, length)
+            if cancel_task:
+                long.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await long
+            else:
+                await engine.abort("ext0")
+                await long
+            if not survivor_first:
+                assert engine._dsv4_idle_burst is None
+                survivor = await start(1, length)
+            handle.cancel.assert_called_once()
+            current = engine._dsv4_idle_burst
+            assert (current is first) == survivor_first
+            assert current.shortest == current.longest == length
+            assert current.count == 1 and current.tokens == length
+            if not survivor_first:
+                stale()  # Even a late callback cannot detach the next wave.
+                assert engine._dsv4_idle_burst is current
+            now[0], release, _ = timers.pop()
+            assert now[0] == pytest.approx(.042)
+            release()
+            if length > 1024:
+                # Keep only the surviving prompt's quiet period.
+                assert not current.ready.is_set()
+                now[0], release, _ = timers.pop()
+                assert now[0] == pytest.approx(.090)
+                release()
+            assert current.ready.is_set()
+        await asyncio.wait_for(survivor, 1)
+        assert engine._dsv4_idle_burst is None
+        engine.engine_core.add_request_async.assert_awaited_once()
+        assert engine.engine_core.add_request_async.await_args.args[0].request_id == "int1"
+
+    asyncio.run(check())

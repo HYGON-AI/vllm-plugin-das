@@ -23,6 +23,7 @@ _dp_add = None
 _dp_send = None
 _dp_pause = None
 _dp_resume = None
+_dp_wake = None
 _IDLE_PREFILL = "_hcu_dsv4_idle_prefill"
 
 
@@ -71,6 +72,7 @@ class _IdleBurst:
         self.engine = engine
         self.ready = asyncio.Event()
         self.count = self.tokens = 0
+        self._arrivals = {}
         self.shortest = self.longest = 0
         self.rank_depth = 0
         self.residents = frozenset(residents)
@@ -81,9 +83,9 @@ class _IdleBurst:
         self.idle_limit = start + 0.600
         self.drain_deadline = start + grace
         if self.residents:
-            loop.call_at(min(self.deadline, self.drain_deadline), self._release)
+            self._timer = loop.call_at(min(self.deadline, self.drain_deadline), self._release)
         else:
-            loop.call_later(0.012, self._check)
+            self._timer = loop.call_later(0.012, self._check)
 
     def _check(self):
         if self.ready.is_set():  # A pause already released this burst.
@@ -99,10 +101,10 @@ class _IdleBurst:
             windows = min(5, (self.longest + 8191) // 8192)
             deadline = min(self.idle_limit, self.last_arrival + windows * 0.060)
             if loop.time() < deadline:
-                loop.call_at(deadline, self._check)
+                self._timer = loop.call_at(deadline, self._check)
                 return
         elif self.count > 2:
-            loop.call_at(self.deadline, self._release)
+            self._timer = loop.call_at(self.deadline, self._release)
             return
         self._release()
 
@@ -114,19 +116,48 @@ class _IdleBurst:
             remaining = self.drain_deadline - loop.time()
             active = self.engine.engine_core.reqs_in_flight
             if remaining > 0 and not self.residents.isdisjoint(active):
-                loop.call_later(min(remaining, 0.020), self._release)
+                self._timer = loop.call_later(min(remaining, 0.020), self._release)
                 return
         # Snapshot once before any waiter can charge its rank.
         self.rank_depth = _idle_rank_depth(
             self.engine, self.count, self.shortest, self.longest)
-        self.engine._dsv4_idle_burst = None
+        self._finish()
+
+    def _finish(self):
+        if self._timer is not None:
+            self._timer.cancel()
+        if self.engine._dsv4_idle_burst is self:
+            self.engine._dsv4_idle_burst = None
         self.ready.set()
 
+    def _after_cancel(self):
+        if not self._arrivals:
+            self._finish()
+            return
+
+        # Rebuild only on early departure. A cancelled prompt must not
+        # contribute to either the quiet period or the rank-depth hint.
+        if self._timer is not None:
+            self._timer.cancel()
+        arrivals = self._arrivals.values()
+        self.shortest = min(n for n, _ in arrivals)
+        self.longest = max(n for n, _ in arrivals)
+        _, self.last_arrival = next(reversed(arrivals))
+        loop = asyncio.get_running_loop()
+        if self.residents:
+            # Keep the original drain deadline, even if the first ADD left.
+            when = min(self.deadline, self.drain_deadline)
+            self._timer = loop.call_at(when, self._release)
+        else:
+            _, first = next(iter(arrivals))
+            self.deadline = min(self.idle_limit, first + 0.060)
+            self._timer = loop.call_at(min(self.idle_limit, first + 0.012), self._check)
+
     async def wait(self, tokens, queue):
-        # Keeping the bounds of a cancelled request can only disable the fast path.
         self.shortest = min(self.shortest, tokens) if self.count else tokens
         self.longest = max(self.longest, tokens) if self.count else tokens
         self.last_arrival = asyncio.get_running_loop().time()
+        self._arrivals[id(queue)] = (tokens, self.last_arrival)
         self.count += 1
         self.tokens += tokens
         # Abort produces a terminal output. Wake the caller immediately,
@@ -140,6 +171,9 @@ class _IdleBurst:
             aborted.cancel()
             self.tokens -= tokens
             self.count -= 1
+            del self._arrivals[id(queue)]
+            if not self.ready.is_set():
+                self._after_cancel()
 
 
 def _decode_grace_ms(cfg):
@@ -260,8 +294,11 @@ def _pause_bursts(pause):
         if not _supports_local_dp(engine.engine_core) or mode not in ("abort", "wait", "keep"):
             return await pause(engine, mode=mode, clear_cache=clear_cache)
 
-        previous = getattr(engine.engine_core, "_dsv4_pause_mode", None)
-        engine.engine_core._dsv4_pause_mode = mode
+        client = engine.engine_core
+        previous = getattr(client, "_dsv4_pause_mode", None)
+        previous_epoch = getattr(client, "_dsv4_pause_epoch", None)
+        epoch = client._dsv4_pause_epoch = object()
+        client._dsv4_pause_mode = mode
         try:
             if mode != "keep":
                 pending = getattr(engine, "_dsv4_pending", {})
@@ -276,8 +313,7 @@ def _pause_bursts(pause):
                         engine.output_processor.abort_requests(ids, internal=True)
                 burst = getattr(engine, "_dsv4_idle_burst", None)
                 if burst is not None:
-                    engine._dsv4_idle_burst = None
-                    burst.ready.set()
+                    burst._finish()
                 # A timer may already have released the burst while the
                 # awakened coroutines have not yet submitted their ADDs.
                 if mode == "wait" and pending:
@@ -287,21 +323,29 @@ def _pause_bursts(pause):
                     await drained.wait()
             return await pause(engine, mode=mode, clear_cache=clear_cache)
         except BaseException:
-            engine.engine_core._dsv4_pause_mode = previous
+            if client._dsv4_pause_epoch is epoch:
+                client._dsv4_pause_epoch = previous_epoch
+                client._dsv4_pause_mode = previous
             raise
 
     return pause_generation
 
 
-def _resume_bursts(resume):
+def _resume_bursts(resume, *, wake_up=False):
     @wraps(resume)
-    async def resume_generation(engine):
-        result = await resume(engine)
-        if hasattr(engine.engine_core, "_dsv4_pause_mode"):
-            engine.engine_core._dsv4_pause_mode = None
+    async def recover(engine, *args, **kwargs):
+        client = engine.engine_core
+        epoch = getattr(client, "_dsv4_pause_epoch", None)
+        result = await resume(engine, *args, **kwargs)
+        # Core resumes on a full wake only. A later pause can use the
+        # same mode, so compare the pause identity across the RPC.
+        if (epoch is not None and client._dsv4_pause_epoch is epoch
+                and (not wake_up or result is True)):
+            client._dsv4_pause_mode = None
+            client._dsv4_pause_epoch = None
         return result
 
-    return resume_generation
+    return recover
 
 
 def _align_idle_burst(add):
@@ -520,6 +564,7 @@ def check_health():
                 or AsyncLLM._add_request is not _dp_add
                 or AsyncLLM.pause_generation is not _dp_pause
                 or AsyncLLM.resume_generation is not _dp_resume
+                or AsyncLLM.wake_up is not _dp_wake
                 or DPLBAsyncMPClient.add_request_async is not _dp_send):
             raise ExtensionCommitError("Lost V4 decode DP routing")
     registry = _registry()
@@ -530,7 +575,7 @@ def check_health():
 
 
 def activate(context):
-    global _dp_route, _dp_add, _dp_send, _dp_pause, _dp_resume
+    global _dp_route, _dp_add, _dp_send, _dp_pause, _dp_resume, _dp_wake
     if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("V4 decode must be explicitly selected")
     if (dsv4_prefill.ENTRY in context.requested_extensions
@@ -555,6 +600,8 @@ def activate(context):
             AsyncLLM.pause_generation = _dp_pause
             _dp_resume = _resume_bursts(AsyncLLM.resume_generation)
             AsyncLLM.resume_generation = _dp_resume
+            _dp_wake = _resume_bursts(AsyncLLM.wake_up, wake_up=True)
+            AsyncLLM.wake_up = _dp_wake
             _dp_add = _align_idle_burst(AsyncLLM._add_request)
             AsyncLLM._add_request = _dp_add
             _dp_route = _single_client_route(DPLBAsyncMPClient.get_core_engine_for_request)
