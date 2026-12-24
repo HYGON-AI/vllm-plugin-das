@@ -15,6 +15,7 @@ from concurrent.futures import CancelledError as FutureCancelledError
 from configparser import NoOptionError, NoSectionError
 from itertools import islice
 from json import JSONDecodeError
+from pathlib import PosixPath, PurePosixPath, PureWindowsPath, WindowsPath
 from types import ModuleType, TracebackType
 from zipimport import ZipImportError
 
@@ -76,6 +77,22 @@ def _compatible_error(exc: BaseException) -> BaseException:
 
 # augment_exc_message reads these even on a non-Dynamo inner exception.
 _DYNAMO_DETAILS = ("minifier_path", "buck_command", "record_filename")
+_STABLE_DETAILS = (str, PosixPath, WindowsPath, PurePosixPath, PureWindowsPath)
+
+
+def _display_detail(value: object) -> object:
+    """Keep usable paths and freeze third-party formatting before Dynamo logs it."""
+    if value is None:
+        return None
+    try:
+        text = format(value)
+    except Exception:
+        return "<unprintable diagnostic>"
+    if _BACKEND.search(text):
+        return display_path(text)
+    if type(value) in _STABLE_DETAILS:
+        return value
+    return text
 
 
 def _copy_error(exc: BaseException, ancestors: set[int]) -> BaseException:
@@ -88,9 +105,8 @@ def _copy_error(exc: BaseException, ancestors: set[int]) -> BaseException:
         # Third-party constructors need not accept the original exception args.
         error = _compatible_error(exc)
     for key in _DYNAMO_DETAILS:
-        value = vars(exc).get(key)
-        if value is not None and _BACKEND.search(str(value)):
-            vars(error)[key] = display_path(value)
+        if key in vars(exc):
+            vars(error)[key] = _display_detail(vars(exc)[key])
     if hasattr(BaseException, "add_note"):
         try:
             notes = tuple(getattr(exc, "__notes__", ()))
@@ -424,7 +440,13 @@ def _scan_error(exc: BaseException, _ancestors: set[int] | None) -> BaseExceptio
             continue
         seen.add(id(current))
         fields = vars(current)
-        if any(_BACKEND.search(str(fields[k])) for k in _DYNAMO_DETAILS if k in fields):
+        # Defer arbitrary formatters to the guarded copy path. A second
+        # call could fail or return different text.
+        if any(
+            value is not None
+            and (type(value) not in _STABLE_DETAILS or _display_detail(value) is not value)
+            for value in (fields.get(key) for key in _DYNAMO_DETAILS)
+        ):
             return _clean_error(exc, _ancestors)
         if _is_dynamo_error(current):
             inner = fields.get("inner_exception")
