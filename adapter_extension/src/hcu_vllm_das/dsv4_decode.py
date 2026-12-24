@@ -316,64 +316,148 @@ async def _settle_pending(engine, mode):
         await changed.wait()
 
 
+class _DPControl:
+    """Serialize only Core control RPCs, never renderer work or normal ADDs."""
+
+    def __init__(self, client):
+        self.client = client
+        self.lock = asyncio.Lock()
+        self.task = None
+        self.committed = None
+        self.preparing = {}
+
+    def _publish(self):
+        # A wait/abort closes admission immediately. A keep cannot open
+        # a previously closed gate until Core has actually accepted it.
+        self.client._dsv4_pause_mode = next(
+            reversed(self.preparing.values()), self.committed)
+
+    async def run(self, engine, rpc, *, mode=None, clear=False, pause=False):
+        ticket = object()
+        if pause and mode in ("abort", "wait"):
+            self.preparing[ticket] = mode
+            self._publish()
+
+        # Preparation and waiting for the dispatch slot are cancellable.
+        # Other callers may reach Core first while the renderer is busy.
+        try:
+            if clear:
+                await engine.renderer.clear_mm_cache_async()
+            if mode is not None:
+                await _settle_pending(engine, mode)
+            await self.lock.acquire()
+        except BaseException:
+            self.preparing.pop(ticket, None)
+            self._publish()
+            raise
+
+        async def complete():
+            try:
+                return await rpc()
+            finally:
+                self.preparing.pop(ticket, None)
+                self._publish()
+                self.lock.release()
+
+        # Once dispatched, the RPC and its state update have one owner.
+        # Keep a strong reference even if the HTTP request is cancelled.
+        task = self.task = asyncio.create_task(complete())
+        task.add_done_callback(self._finished)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(self._report_failure)
+            raise
+
+    def _finished(self, task):
+        if self.task is task:
+            self.task = None
+
+    @staticmethod
+    def _report_failure(task):
+        if not task.cancelled() and (error := task.exception()) is not None:
+            from vllm.v1.engine.async_llm import logger
+            logger.warning("DP control failed after caller cancellation", exc_info=error)
+
+
+def _control(client):
+    control = getattr(client, "_dsv4_control", None)
+    if control is None:
+        control = client._dsv4_control = _DPControl(client)
+    return control
+
+
 def _sleep_bursts(sleep):
     @wraps(sleep)
     async def sleep_engine(engine, level=1, mode="abort"):
-        if mode in ("abort", "wait") and _supports_local_dp(engine.engine_core):
-            await _settle_pending(engine, mode)
-        return await sleep(engine, level, mode)
+        client = engine.engine_core
+        if mode not in ("abort", "wait", "keep") or not _supports_local_dp(client):
+            return await sleep(engine, level, mode)
+
+        async def rpc():
+            await client.sleep_async(level, mode)
+            if engine.logger_manager is not None:
+                engine.logger_manager.record_sleep_state(1, level)
+
+        return await _control(client).run(engine, rpc, mode=mode, clear=level >= 1)
 
     return sleep_engine
 
 
-def _discard_pauses(client, epochs):
-    # A failed pause can fall back only to a pause that hasn't already
-    # been superseded or resumed by another coroutine.
-    pauses = client._dsv4_pauses
-    for epoch in epochs:
-        pauses.pop(epoch, None)
-    client._dsv4_pause_mode = next(reversed(pauses.values()), None)
-
-
 def _pause_bursts(pause):
-    """Order frontend admissions before the Core pause barrier."""
     @wraps(pause)
     async def pause_generation(engine, *, mode="abort", clear_cache=True):
         client = engine.engine_core
         if not _supports_local_dp(client) or mode not in ("abort", "wait", "keep"):
             return await pause(engine, mode=mode, clear_cache=clear_cache)
 
-        pauses = getattr(client, "_dsv4_pauses", None)
-        if pauses is None:
-            pauses = client._dsv4_pauses = {}
-        previous = tuple(pauses)
-        epoch = object()
-        pauses[epoch] = client._dsv4_pause_mode = mode
-        try:
-            await _settle_pending(engine, mode)
-            result = await pause(engine, mode=mode, clear_cache=clear_cache)
-        except BaseException:
-            _discard_pauses(client, (epoch,))
-            raise
-        _discard_pauses(client, previous)
-        return result
+        # Match AsyncLLM 0.33, committing at the RPC boundary, before its
+        # optional delay for final outputs. Cancellation there is not a rollback.
+        control = _control(client)
+
+        async def rpc():
+            await client.pause_generation_async(mode=mode, clear_cache=clear_cache)
+            control.committed = mode
+
+        await control.run(engine, rpc, mode=mode, clear=clear_cache, pause=True)
+        await asyncio.sleep(0.02)
 
     return pause_generation
 
 
 def _resume_bursts(resume, *, wake_up=False):
     @wraps(resume)
-    async def recover(engine, *args, **kwargs):
+    async def resume_generation(engine):
         client = engine.engine_core
-        # Retire only pauses that predate this RPC. A newer pause may
-        # still fail, in which case it must not restore a retired pause.
-        previous = tuple(getattr(client, "_dsv4_pauses", ()))
-        result = await resume(engine, *args, **kwargs)
-        if previous and (not wake_up or result is True):
-            _discard_pauses(client, previous)
-        return result
+        if not _supports_local_dp(client):
+            return await resume(engine)
+        control = _control(client)
 
-    return recover
+        async def rpc():
+            result = await resume(engine)
+            control.committed = None
+            return result
+
+        return await control.run(engine, rpc)
+
+    @wraps(resume)
+    async def wake(engine, tags=None):
+        client = engine.engine_core
+        if not _supports_local_dp(client):
+            return await resume(engine, tags)
+        control = _control(client)
+
+        async def rpc():
+            result = await client.wake_up_async(tags)
+            if result is True:
+                control.committed = None
+                if engine.logger_manager is not None:
+                    engine.logger_manager.record_sleep_state(0, 0)
+            return result
+
+        return await control.run(engine, rpc)
+
+    return wake if wake_up else resume_generation
 
 
 def _align_idle_burst(add):

@@ -525,11 +525,13 @@ def test_pause_with_frontend_pending(mode, released):
 
 def test_failed_pause_restores_admission():
     from hcu_vllm_das.dsv4_decode import _pause_bursts
+    from vllm.v1.engine.async_llm import AsyncLLM
 
     async def check():
         engine = make_frontend()
+        engine.engine_core.pause_generation_async = AsyncMock(side_effect=RuntimeError("pause failed"))
         with pytest.raises(RuntimeError, match="pause failed"):
-            await _pause_bursts(AsyncMock(side_effect=RuntimeError("pause failed")))(engine)
+            await _pause_bursts(AsyncLLM.pause_generation)(engine, clear_cache=False)
         await engine.add(*make_request(1, 1))
         engine.engine_core.add_request_async.assert_awaited_once()
 
@@ -748,11 +750,13 @@ def test_scheduler_without_frontend_ignores_depth(monkeypatch):
 
 def test_pause_wait_orders_blocked_add_before_core():
     from hcu_vllm_das.dsv4_decode import _pause_bursts
+    from vllm.v1.engine.async_llm import AsyncLLM
 
     async def check():
         engine = make_frontend()
         started, release = asyncio.Event(), asyncio.Event()
-        pause = AsyncMock()
+        pause = engine.engine_core.pause_generation_async = AsyncMock()
+        engine.renderer = SimpleNamespace(clear_mm_cache_async=AsyncMock())
 
         async def send(request):
             started.set()
@@ -762,12 +766,12 @@ def test_pause_wait_orders_blocked_add_before_core():
         bind_dispatch(engine.engine_core)
         request = asyncio.create_task(engine.add(*make_request(0)))
         await asyncio.sleep(0)
-        barrier = asyncio.create_task(_pause_bursts(pause)(engine, mode="wait"))
+        barrier = asyncio.create_task(_pause_bursts(AsyncLLM.pause_generation)(engine, mode="wait"))
         await asyncio.wait_for(started.wait(), 1)
         pause.assert_not_awaited()
         release.set()
         await asyncio.wait_for(asyncio.gather(request, barrier), 1)
-        pause.assert_awaited_once_with(engine, mode="wait", clear_cache=True)
+        pause.assert_awaited_once_with(mode="wait", clear_cache=True)
         assert not engine._dsv4_pending
 
     asyncio.run(check())
@@ -841,22 +845,35 @@ def test_wake_up_reopens_admission_only_when_fully_awake(mode):
 def test_stale_recovery_keeps_new_pause(wake_up):
     from hcu_vllm_das.dsv4_decode import _pause_bursts, _resume_bursts
     from vllm.exceptions import RetryableRequestError
+    from vllm.v1.engine.async_llm import AsyncLLM
 
     async def check():
         engine = make_frontend()
-        pause = _pause_bursts(AsyncMock())
+        client = engine.engine_core
+        client.pause_generation_async = AsyncMock()
+        pause = _pause_bursts(AsyncLLM.pause_generation)
+        started, reply = asyncio.Event(), asyncio.Event()
 
-        async def recover(engine):
-            # A second pause with the same mode wins while the RPC is in flight.
-            await pause(engine, mode="wait")
+        async def recover(*args):
+            started.set()
+            await reply.wait()
             return True if wake_up else None
 
-        await pause(engine, mode="wait")
-        await _resume_bursts(recover, wake_up=wake_up)(engine)
+        client.resume_scheduler_async = client.wake_up_async = recover
+        await pause(engine, mode="wait", clear_cache=False)
+        method = AsyncLLM.wake_up if wake_up else AsyncLLM.resume_generation
+        recovery = asyncio.create_task(_resume_bursts(method, wake_up=wake_up)(engine))
+        await started.wait()
+        second = asyncio.create_task(pause(engine, mode="wait", clear_cache=False))
+        await asyncio.sleep(0)
+        assert client.pause_generation_async.await_count == 1
+        reply.set()
+        await asyncio.gather(recovery, second)
+        assert client.pause_generation_async.await_count == 2
         with pytest.raises(RetryableRequestError):
             await engine.add(*make_request(3, 32))
 
-    asyncio.run(check())
+    asyncio.run(asyncio.wait_for(check(), 2))
 
 
 @pytest.mark.parametrize("survivor_first", [False, True])
@@ -1025,10 +1042,12 @@ def test_sleep_orders_pending_add_without_closing_admission(mode, released):
         if released:
             engine._dsv4_idle_burst._release()
         await _sleep_bursts(AsyncLLM.sleep)(engine, 0, mode=mode)
-        assert calls == (["int0", "sleep"] if mode == "wait" else ["sleep"])
         if mode == "keep" and not released:
             engine._dsv4_idle_burst._release()
         await task
+        # Check Core order, independently of when the caller resumes.
+        assert calls == {"wait": ["int0", "sleep"], "abort": ["sleep"],
+                         "keep": ["sleep", "int0"]}[mode]
         assert not engine._dsv4_pending
         if mode == "abort":
             assert (await args[-1].get()).finished
@@ -1048,12 +1067,14 @@ def test_sleep_orders_pending_add_without_closing_admission(mode, released):
 @pytest.mark.parametrize("mode", ["abort", "wait"])
 def test_sleep_waits_for_charged_send(mode):
     from hcu_vllm_das.dsv4_decode import _sleep_bursts
+    from vllm.v1.engine.async_llm import AsyncLLM
 
     async def check():
         engine = make_frontend()
         client = engine.engine_core
         started, release = asyncio.Event(), asyncio.Event()
-        sleep = AsyncMock()
+        sleep = client.sleep_async = AsyncMock()
+        engine.renderer = SimpleNamespace(clear_mm_cache_async=AsyncMock())
 
         async def send(req, **kwargs):
             client.reqs_in_flight[req.request_id] = 0
@@ -1066,24 +1087,25 @@ def test_sleep_waits_for_charged_send(mode):
         await asyncio.sleep(0)
         engine._dsv4_idle_burst._release()
         await started.wait()
-        barrier = asyncio.create_task(_sleep_bursts(sleep)(engine, mode=mode))
+        barrier = asyncio.create_task(_sleep_bursts(AsyncLLM.sleep)(engine, mode=mode))
         await asyncio.sleep(0)
         sleep.assert_not_awaited()
         assert not args[-1].ready.is_set()  # Core owns this ADD.
         release.set()
         await asyncio.gather(task, barrier)
-        sleep.assert_awaited_once_with(engine, 1, mode)
+        sleep.assert_awaited_once_with(1, mode)
 
     asyncio.run(asyncio.wait_for(check(), 2))
 
 
 def test_sleep_wait_does_not_drain_later_admissions():
     from hcu_vllm_das.dsv4_decode import _sleep_bursts
+    from vllm.v1.engine.async_llm import AsyncLLM
 
     async def check():
         engine = make_frontend()
         started, release = asyncio.Event(), asyncio.Event()
-        sleep = AsyncMock()
+        sleep = engine.engine_core.sleep_async = AsyncMock()
 
         async def send(req, **kwargs):
             if req.request_id == "int0":
@@ -1093,14 +1115,14 @@ def test_sleep_wait_does_not_drain_later_admissions():
         engine.engine_core.add_request_async.side_effect = send
         first = asyncio.create_task(engine.add(*make_request(0)))
         await asyncio.sleep(0)
-        barrier = asyncio.create_task(_sleep_bursts(sleep)(engine, level=0, mode="wait"))
+        barrier = asyncio.create_task(_sleep_bursts(AsyncLLM.sleep)(engine, level=0, mode="wait"))
         await started.wait()
         later = asyncio.create_task(engine.add(*make_request(1, 51200)))
         await asyncio.sleep(0)
         assert set(engine._dsv4_pending) == {"int0", "int1"}
         release.set()
         await asyncio.gather(first, barrier)
-        sleep.assert_awaited_once_with(engine, 0, "wait")
+        sleep.assert_awaited_once_with(0, "wait")
         assert set(engine._dsv4_pending) == {"int1"}
         engine._dsv4_idle_burst._release()
         await later
@@ -1121,3 +1143,220 @@ def test_non_target_sleep_does_not_touch_pending():
         assert "int0" in engine._dsv4_pending
 
     asyncio.run(asyncio.wait_for(check(), 2))
+
+
+@pytest.mark.parametrize("operation", ["resume", "wake", "partial", "error"])
+def test_cancel_recovery_after_dispatch(operation):
+    from hcu_vllm_das.dsv4_decode import _pause_bursts, _resume_bursts
+    from vllm.exceptions import RetryableRequestError
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    async def check():
+        engine = make_frontend()
+        client = engine.engine_core
+        applied, reply, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        rejected = [True] * 8
+        client.pause_generation_async = AsyncMock()
+        await _pause_bursts(AsyncLLM.pause_generation)(engine, mode="wait", clear_cache=False)
+
+        async def rpc(*args):
+            if operation in ("resume", "wake"):
+                rejected[:] = [False] * 8
+            applied.set()
+            try:
+                await reply.wait()
+                if operation == "error":
+                    raise RuntimeError("RPC failed")
+                return operation == "wake"
+            finally:
+                done.set()
+
+        client.wake_up_async = client.resume_scheduler_async = rpc
+        wake = operation != "resume"
+        method = AsyncLLM.wake_up if wake else AsyncLLM.resume_generation
+        recover = _resume_bursts(method, wake_up=wake)
+        task = asyncio.create_task(recover(engine, ["kv_cache"]) if wake else recover(engine))
+        await applied.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client._dsv4_pause_mode == "wait"
+        assert not done.is_set()  # Caller cancellation did not cancel the RPC.
+        reply.set()
+        await done.wait()
+        await asyncio.sleep(0)
+        if any(rejected):
+            assert client._dsv4_pause_mode == "wait"
+            with pytest.raises(RetryableRequestError):
+                await engine.add(*make_request(0, 32))
+            client.add_request_async.assert_not_awaited()
+        else:
+            assert client._dsv4_pause_mode is None
+            await engine.add(*make_request(0, 32))
+            client.add_request_async.assert_awaited_once()
+
+    asyncio.run(asyncio.wait_for(check(), 2))
+
+
+@pytest.mark.parametrize("first", ["keep", "wait", "abort"])
+@pytest.mark.parametrize("second", ["keep", "wait", "abort"])
+def test_pause_order_follows_core_submission(first, second):
+    from hcu_vllm_das.dsv4_decode import _pause_bursts
+    from vllm.exceptions import RetryableRequestError
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    async def check():
+        engine = make_frontend()
+        client = engine.engine_core
+        clearing, release = asyncio.Event(), asyncio.Event()
+        modes = []
+        rejected = [False] * 8
+
+        async def clear():
+            clearing.set()
+            await release.wait()
+
+        async def rpc(mode, clear_cache):
+            modes.append(mode)
+            rejected[:] = [mode != "keep"] * 8
+
+        client.pause_generation_async = rpc
+        engine.renderer = SimpleNamespace(clear_mm_cache_async=clear)
+        pause = _pause_bursts(AsyncLLM.pause_generation)
+        slow = asyncio.create_task(pause(engine, mode=first))
+        await clearing.wait()
+        await pause(engine, mode=second, clear_cache=False)
+        assert modes == [second]
+        release.set()
+        await slow
+        assert modes == [second, first]
+        assert client._dsv4_pause_mode == modes[-1]
+        if any(rejected):
+            with pytest.raises(RetryableRequestError):
+                await engine.add(*make_request(0, 32))
+            client.add_request_async.assert_not_awaited()
+        else:
+            await engine.add(*make_request(0, 32))
+            client.add_request_async.assert_awaited_once()
+
+    asyncio.run(asyncio.wait_for(check(), 2))
+
+
+@pytest.mark.parametrize("mode", ["abort", "wait", "keep"])
+@pytest.mark.parametrize("success", [True, False])
+def test_cancel_pause_after_dispatch(mode, success):
+    from hcu_vllm_das.dsv4_decode import _pause_bursts
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    async def check():
+        engine = make_frontend()
+        client = engine.engine_core
+        pause = _pause_bursts(AsyncLLM.pause_generation)
+        client.pause_generation_async = AsyncMock()
+        await pause(engine, mode="abort", clear_cache=False)
+        started, reply = asyncio.Event(), asyncio.Event()
+
+        async def blocked(**kwargs):
+            started.set()
+            await reply.wait()
+            if not success:
+                raise RuntimeError("pause failed")
+
+        client.pause_generation_async = blocked
+        caller = asyncio.create_task(pause(engine, mode=mode, clear_cache=False))
+        await started.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert client._dsv4_pause_mode in ("abort", "wait")
+        reply.set()
+        async with client._dsv4_control.lock:
+            assert client._dsv4_pause_mode == (mode if success else "abort")
+        await asyncio.sleep(0)
+        assert client._dsv4_control.task is None
+
+    asyncio.run(asyncio.wait_for(check(), 2))
+
+
+@pytest.mark.parametrize("cancel_queued", [True, False])
+def test_cancelled_resume_serializes_next_pause(cancel_queued):
+    from hcu_vllm_das.dsv4_decode import _pause_bursts, _resume_bursts
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    async def check():
+        engine = make_frontend()
+        client = engine.engine_core
+        started, reply = asyncio.Event(), asyncio.Event()
+        pause = _pause_bursts(AsyncLLM.pause_generation)
+        client.pause_generation_async = AsyncMock()
+        await pause(engine, mode="wait", clear_cache=False)
+
+        async def resume():
+            started.set()
+            await reply.wait()
+
+        client.resume_scheduler_async = resume
+        caller = asyncio.create_task(_resume_bursts(AsyncLLM.resume_generation)(engine))
+        await started.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        queued = asyncio.create_task(pause(engine, mode="abort", clear_cache=False))
+        await asyncio.sleep(0)
+        assert client._dsv4_pause_mode == "abort"
+        assert client.pause_generation_async.await_count == 1
+        if cancel_queued:
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await queued
+            assert client._dsv4_pause_mode == "wait"
+        reply.set()
+        if not cancel_queued:
+            await queued
+        async with client._dsv4_control.lock:
+            assert client._dsv4_pause_mode == (None if cancel_queued else "abort")
+            assert client.pause_generation_async.await_count == (1 if cancel_queued else 2)
+
+    asyncio.run(asyncio.wait_for(check(), 2))
+
+
+def test_wake_commits_before_reporting_metrics():
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.dsv4_decode import _pause_bursts, _resume_bursts
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    async def check():
+        engine = make_frontend()
+        client = engine.engine_core
+        client.pause_generation_async = AsyncMock()
+        client.wake_up_async = AsyncMock(return_value=True)
+        engine.logger_manager = SimpleNamespace(
+            record_sleep_state=Mock(side_effect=RuntimeError("metrics failed")))
+        await _pause_bursts(AsyncLLM.pause_generation)(engine, mode="wait", clear_cache=False)
+        with pytest.raises(RuntimeError, match="metrics failed"):
+            await _resume_bursts(AsyncLLM.wake_up, wake_up=True)(engine)
+        client.wake_up_async.assert_awaited_once_with(None)
+        assert client._dsv4_pause_mode is None
+        await engine.add(*make_request(0, 32))
+        client.add_request_async.assert_awaited_once()
+
+    asyncio.run(check())
+
+
+def test_non_target_control_uses_native_methods():
+    from hcu_vllm_das.dsv4_decode import _pause_bursts, _resume_bursts
+
+    async def check():
+        engine = make_frontend()
+        engine.engine_core.client_count = 2
+        pause, resume, wake = AsyncMock(), AsyncMock(), AsyncMock(return_value=False)
+        await _pause_bursts(pause)(engine, mode="wait", clear_cache=False)
+        await _resume_bursts(resume)(engine)
+        assert not await _resume_bursts(wake, wake_up=True)(engine, tags=["weights"])
+        pause.assert_awaited_once_with(engine, mode="wait", clear_cache=False)
+        resume.assert_awaited_once_with(engine)
+        wake.assert_awaited_once_with(engine, ["weights"])
+        assert not hasattr(engine.engine_core, "_dsv4_control")
+
+    asyncio.run(check())
