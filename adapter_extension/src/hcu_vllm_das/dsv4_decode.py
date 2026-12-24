@@ -24,6 +24,7 @@ _dp_send = None
 _dp_pause = None
 _dp_resume = None
 _dp_wake = None
+_dp_sleep = None
 _IDLE_PREFILL = "_hcu_dsv4_idle_prefill"
 
 
@@ -287,46 +288,75 @@ def _send_with_idle_depth(send):
     return dispatch
 
 
+async def _settle_pending(engine, mode):
+    """Order the ADDs already admitted by this frontend before a Core pause."""
+    pending = getattr(engine, "_dsv4_pending", None)
+    if mode == "keep" or not pending:
+        return
+
+    # Sleep still accepts new requests. Only wait for the original states,
+    # even if a request ID is reused while a send is blocked.
+    snapshot = pending.copy()
+    if mode == "abort":
+        states = engine.output_processor.request_states
+        ids = [rid for rid, state in snapshot.items()
+               if states.get(rid) is state and rid not in engine.engine_core.reqs_in_flight]
+        if ids:
+            engine.output_processor.abort_requests(ids, internal=True)
+    burst = getattr(engine, "_dsv4_idle_burst", None)
+    if burst is not None:
+        burst._finish()
+
+    # A timer can have fired before the ADD tasks run. An ADD already
+    # charged to a rank must finish its send before Core can abort it.
+    while any(pending.get(rid) is state for rid, state in snapshot.items()):
+        changed = getattr(engine, "_dsv4_pending_changed", None)
+        if changed is None:
+            changed = engine._dsv4_pending_changed = asyncio.Event()
+        await changed.wait()
+
+
+def _sleep_bursts(sleep):
+    @wraps(sleep)
+    async def sleep_engine(engine, level=1, mode="abort"):
+        if mode in ("abort", "wait") and _supports_local_dp(engine.engine_core):
+            await _settle_pending(engine, mode)
+        return await sleep(engine, level, mode)
+
+    return sleep_engine
+
+
+def _discard_pauses(client, epochs):
+    # A failed pause can fall back only to a pause that hasn't already
+    # been superseded or resumed by another coroutine.
+    pauses = client._dsv4_pauses
+    for epoch in epochs:
+        pauses.pop(epoch, None)
+    client._dsv4_pause_mode = next(reversed(pauses.values()), None)
+
+
 def _pause_bursts(pause):
     """Order frontend admissions before the Core pause barrier."""
     @wraps(pause)
     async def pause_generation(engine, *, mode="abort", clear_cache=True):
-        if not _supports_local_dp(engine.engine_core) or mode not in ("abort", "wait", "keep"):
+        client = engine.engine_core
+        if not _supports_local_dp(client) or mode not in ("abort", "wait", "keep"):
             return await pause(engine, mode=mode, clear_cache=clear_cache)
 
-        client = engine.engine_core
-        previous = getattr(client, "_dsv4_pause_mode", None)
-        previous_epoch = getattr(client, "_dsv4_pause_epoch", None)
-        epoch = client._dsv4_pause_epoch = object()
-        client._dsv4_pause_mode = mode
+        pauses = getattr(client, "_dsv4_pauses", None)
+        if pauses is None:
+            pauses = client._dsv4_pauses = {}
+        previous = tuple(pauses)
+        epoch = object()
+        pauses[epoch] = client._dsv4_pause_mode = mode
         try:
-            if mode != "keep":
-                pending = getattr(engine, "_dsv4_pending", {})
-                if mode == "abort":
-                    # Only remove requests still owned by the frontend. Core
-                    # aborts already dispatched requests via its own barrier.
-                    states = engine.output_processor.request_states
-                    ids = [rid for rid, state in pending.items()
-                           if states.get(rid) is state
-                           and rid not in engine.engine_core.reqs_in_flight]
-                    if ids:
-                        engine.output_processor.abort_requests(ids, internal=True)
-                burst = getattr(engine, "_dsv4_idle_burst", None)
-                if burst is not None:
-                    burst._finish()
-                # A timer may already have released the burst while the
-                # awakened coroutines have not yet submitted their ADDs.
-                if mode == "wait" and pending:
-                    drained = getattr(engine, "_dsv4_drained", None)
-                    if drained is None:
-                        drained = engine._dsv4_drained = asyncio.Event()
-                    await drained.wait()
-            return await pause(engine, mode=mode, clear_cache=clear_cache)
+            await _settle_pending(engine, mode)
+            result = await pause(engine, mode=mode, clear_cache=clear_cache)
         except BaseException:
-            if client._dsv4_pause_epoch is epoch:
-                client._dsv4_pause_epoch = previous_epoch
-                client._dsv4_pause_mode = previous
+            _discard_pauses(client, (epoch,))
             raise
+        _discard_pauses(client, previous)
+        return result
 
     return pause_generation
 
@@ -335,14 +365,12 @@ def _resume_bursts(resume, *, wake_up=False):
     @wraps(resume)
     async def recover(engine, *args, **kwargs):
         client = engine.engine_core
-        epoch = getattr(client, "_dsv4_pause_epoch", None)
+        # Retire only pauses that predate this RPC. A newer pause may
+        # still fail, in which case it must not restore a retired pause.
+        previous = tuple(getattr(client, "_dsv4_pauses", ()))
         result = await resume(engine, *args, **kwargs)
-        # Core resumes on a full wake only. A later pause can use the
-        # same mode, so compare the pause identity across the RPC.
-        if (epoch is not None and client._dsv4_pause_epoch is epoch
-                and (not wake_up or result is True)):
-            client._dsv4_pause_mode = None
-            client._dsv4_pause_epoch = None
+        if previous and (not wake_up or result is True):
+            _discard_pauses(client, previous)
         return result
 
     return recover
@@ -409,9 +437,9 @@ def _align_idle_burst(add):
         finally:
             if pending is not None and pending.get(rid) is state:
                 del pending[rid]
-                if not pending and (drained := getattr(engine, "_dsv4_drained", None)):
-                    engine._dsv4_drained = None
-                    drained.set()
+                if changed := getattr(engine, "_dsv4_pending_changed", None):
+                    engine._dsv4_pending_changed = None
+                    changed.set()
         if engine.log_requests:
             logger.info("Added request %s.", rid)
 
@@ -565,6 +593,7 @@ def check_health():
                 or AsyncLLM.pause_generation is not _dp_pause
                 or AsyncLLM.resume_generation is not _dp_resume
                 or AsyncLLM.wake_up is not _dp_wake
+                or AsyncLLM.sleep is not _dp_sleep
                 or DPLBAsyncMPClient.add_request_async is not _dp_send):
             raise ExtensionCommitError("Lost V4 decode DP routing")
     registry = _registry()
@@ -575,7 +604,7 @@ def check_health():
 
 
 def activate(context):
-    global _dp_route, _dp_add, _dp_send, _dp_pause, _dp_resume, _dp_wake
+    global _dp_route, _dp_add, _dp_send, _dp_pause, _dp_resume, _dp_wake, _dp_sleep
     if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("V4 decode must be explicitly selected")
     if (dsv4_prefill.ENTRY in context.requested_extensions
@@ -602,6 +631,8 @@ def activate(context):
             AsyncLLM.resume_generation = _dp_resume
             _dp_wake = _resume_bursts(AsyncLLM.wake_up, wake_up=True)
             AsyncLLM.wake_up = _dp_wake
+            _dp_sleep = _sleep_bursts(AsyncLLM.sleep)
+            AsyncLLM.sleep = _dp_sleep
             _dp_add = _align_idle_burst(AsyncLLM._add_request)
             AsyncLLM._add_request = _dp_add
             _dp_route = _single_client_route(DPLBAsyncMPClient.get_core_engine_for_request)
