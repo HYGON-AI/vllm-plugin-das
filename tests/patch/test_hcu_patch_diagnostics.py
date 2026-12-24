@@ -1278,3 +1278,72 @@ def test_missing_option_preserves_fields(section, option):
     assert error.option == display_path(config.optionxform(option))
     assert TARGET_MODULE not in "".join(traceback.format_exception(error))
     assert "<backend>" in str(error)
+
+
+@pytest.mark.parametrize("field", ["filename", "name", "line"])
+def test_dynamo_nonempty_user_stack_is_sanitized(monkeypatch, field):
+    pytest.importorskip("torch")
+    from torch._dynamo import output_graph
+    from torch._dynamo.backends.debugging import ExplainOutput
+    from torch._dynamo.exc import Unsupported
+    from torch._dynamo.utils import counters
+
+    monkeypatch.setitem(counters, "unimplemented", counters["unimplemented"].copy())
+    monkeypatch.setattr(output_graph, "graph_break_reasons", [], raising=False)
+    meta = {"filename": "model.py", "name": "forward", "line": "return x"}
+    meta[field] = TARGET_MODULE
+    frame = traceback.FrameSummary(lineno=42, **meta)
+    failure = Unsupported("unsupported shape")
+    failure.real_stack = traceback.StackSummary.from_list([frame])
+
+    def fail():
+        raise failure
+
+    with pytest.raises(Unsupported) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, fail, registry=PatchRegistry())
+    error = caught.value
+    reason = output_graph.GraphCompileReason(error.msg, error.real_stack)
+    report = ExplainOutput([], 0, 1, [reason], 0, [], [], "")
+    assert TARGET_MODULE not in str(report)
+    assert "unsupported shape" in str(report)
+    clean = error.real_stack[0]
+    assert clean.lineno == 42 and clean is not frame
+    for key, value in meta.items():
+        assert getattr(clean, key) == display_path(value)
+        assert getattr(frame, key) == value
+    assert failure.real_stack[0] is frame
+
+
+def test_dynamo_repeated_raise_preserves_independent_count(monkeypatch):
+    import gc
+    import weakref
+
+    pytest.importorskip("torch")
+    from torch._dynamo.exc import Unsupported
+    from torch._dynamo.utils import counters
+
+    monkeypatch.setitem(counters, "unimplemented", counters["unimplemented"].copy())
+    stats = counters["unimplemented"]
+    message = f"{TARGET_MODULE} repeated"
+    masked = display_path(message)
+    before = stats.copy()
+    first = Unsupported(message)
+    other = Unsupported(message)
+
+    def fail():
+        raise first
+
+    for _ in range(2):
+        with pytest.raises(Unsupported) as caught:
+            run_patch(PATCH_ID, TARGET_MODULE, fail, registry=PatchRegistry())
+        assert caught.value.msg == masked
+        assert stats[message] == before[message] + 1
+        assert stats[masked] == before[masked] + 1
+    other.remove_from_stats()
+    assert stats[message] == before[message]
+    caught.value.remove_from_stats()
+    assert stats == before
+    ref = weakref.ref(first)
+    del first, caught
+    gc.collect()
+    assert ref() is None
