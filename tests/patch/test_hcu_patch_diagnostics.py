@@ -1498,3 +1498,69 @@ def test_nested_dynamo_events_move_once_on_reraise(monkeypatch):
     caught.value.__cause__.remove_from_stats()
     independent.remove_from_stats()
     assert stats == before
+
+
+@pytest.mark.parametrize("route", ["nested", "worker", "worker_nested"])
+def test_dynamo_inner_and_worker_counts(monkeypatch, route):
+    pytest.importorskip("torch")
+    from torch._dynamo.exc import BackendCompilerFailed, Unsupported
+    from torch._dynamo.utils import counters
+
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    monkeypatch.setitem(counters, "unimplemented", counters["unimplemented"].copy())
+    stats = counters["unimplemented"]
+    before = stats.copy()
+    message = f"{TARGET_MODULE} {route}"
+    masked = display_path(message)
+    original = Unsupported(message)
+    independent = Unsupported(message)
+    failure = original if route == "worker" else BackendCompilerFailed(len, original, None)
+    safe_cause(failure)
+    assert stats[message] == before[message] + 2
+
+    def fail():
+        raise failure
+
+    for _ in range(2):
+        if route == "nested":
+            with pytest.raises(BackendCompilerFailed) as caught:
+                run_patch(PATCH_ID, TARGET_MODULE, fail, registry=PatchRegistry())
+            error = caught.value
+        else:
+            with patch("importlib.import_module", side_effect=failure):
+                with pytest.raises(PatchCompatibilityError) as caught:
+                    load_exact_module(TARGET_MODULE, None)
+            error = caught.value.__cause__
+        child = error if route == "worker" else error.inner_exception
+        assert isinstance(child, Unsupported) and child.msg == masked
+        assert stats[message] == before[message] + 1
+        assert stats[masked] == before[masked] + 1
+    independent.remove_from_stats()
+    child.remove_from_stats()
+    assert stats == before
+
+
+@pytest.mark.parametrize("field", ["real_stack", "minifier_path", "buck_command"])
+def test_dynamo_neutral_wrapper_masks_inner_paths(field):
+    pytest.importorskip("torch")
+    from torch._dynamo.exc import BackendCompilerFailed, TorchRuntimeError, augment_exc_message
+
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    inner = TorchRuntimeError("shape")
+    inner.real_stack = [traceback.FrameSummary("model.py", 1, "forward", line="return x")]
+    inner.minifier_path = "repro.py"
+    inner.buck_command = "run"
+    if field == "real_stack":
+        inner.real_stack[0].filename = TARGET_MODULE
+    else:
+        setattr(inner, field, TARGET_MODULE)
+    failure = BackendCompilerFailed(len, inner, None)
+    cleaned = safe_cause(failure)
+    assert cleaned is not failure
+    assert cleaned.inner_exception is not inner
+    augment_exc_message(cleaned)
+    rendered = str(cleaned) + "".join(traceback.format_list(cleaned.inner_exception.real_stack))
+    assert TARGET_MODULE not in rendered and "<backend>" in rendered
+    assert TARGET_MODULE in str(vars(inner))
