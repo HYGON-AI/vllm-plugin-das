@@ -66,7 +66,9 @@ def test_qsa_legacy_selector_preserves_abi():
 def test_flash_prepare_needs_both_entry_points(monkeypatch, wrapper, native):
     from hcu_vllm_das.attention import qwen4_qsa as provider
 
-    prepare = Mock()
+    def prepare(*, use_logical_rope_positions, rope_valid):
+        pytest.fail("loading a provider must not launch it")
+
     modules = {
         "flash_attn": SimpleNamespace(qsa_prepare_fp8_func=prepare if wrapper else None),
         "flash_attn.flash_attn_interface": SimpleNamespace(
@@ -76,14 +78,107 @@ def test_flash_prepare_needs_both_entry_points(monkeypatch, wrapper, native):
             )
         ),
     }
-    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
+    monkeypatch.delenv("VLLM_HCU_QSA_FUSED_PREPARE", raising=False)
     monkeypatch.delenv("VLLM_HCU_QSA_PREPARE_DIR", raising=False)
     monkeypatch.setattr(provider, "import_module", modules.__getitem__)
     load = provider._load_e5m2_fused_prepare.__wrapped__
     assert load() is (prepare if wrapper and native else None)
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
+    assert load() is (prepare if wrapper and native else None)
+    if wrapper and native:
+        modules["flash_attn"].qsa_prepare_fp8_func = lambda: None
+        with pytest.raises(RuntimeError, match="rope_valid"):
+            load()
     monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "0")
     assert load() is None
-    prepare.assert_not_called()
+
+
+def test_qsa_explicit_prepare_dir(monkeypatch, tmp_path):
+    import sys
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("VLLM_HCU_QSA_PREPARE_DIR", str(tmp_path))
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "1")
+    legacy = SimpleNamespace(qsa_prepare_fp8_e5m2=Mock())
+    monkeypatch.setitem(sys.modules, "qsa_prepare_fp8_e5m2", legacy)
+    assert provider._load_e5m2_fused_prepare.__wrapped__() is legacy.qsa_prepare_fp8_e5m2
+
+
+def test_qsa_logical_positions_require_text_history():
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    mm = SimpleNamespace(language_model_only=False)
+    model = SimpleNamespace(is_multimodal_model=True, multimodal_config=mm)
+    assert not provider._text_only(model)
+    assert not provider._text_only(SimpleNamespace())
+    draft = SimpleNamespace(is_multimodal_model=False)
+    assert provider._text_only(draft)
+    spec = SimpleNamespace(target_model_config=model, draft_model_config=draft)
+    assert not provider._text_only(draft, spec)
+    assert not provider._text_only(model, spec)
+    mm.language_model_only = True
+    assert provider._text_only(model)
+    logical = torch.tensor([34, 35, -1], dtype=torch.int32)
+    positions = torch.tensor([34, 35, 0])
+    slots = torch.tensor([4, 5, -1])
+    for pos in (positions, positions.expand(3, -1)):
+        assert torch.equal(provider._text_rope_positions(pos, logical, slots), positions)
+    with pytest.raises(RuntimeError, match="zero-based"):
+        provider._text_rope_positions(positions + 1, logical, slots)
+    axes = positions.repeat(3, 1)
+    axes[1, 0] += 1
+    with pytest.raises(RuntimeError, match="zero-based"):
+        provider._text_rope_positions(axes, logical, slots)
+
+
+@pytest.mark.parametrize("text_only", [True, False, None])
+def test_qsa_fused_rope_guard(text_only):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    provider.install()
+    norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
+    prepare = Mock()
+    indexer = SimpleNamespace(
+        _hcu_e5m2_fused_prepare=prepare, _hcu_qsa_text_only=text_only,
+        raw_key_cache=SimpleNamespace(kv_cache=None, cache_rope_positions=True),
+        compressed_key_cache=SimpleNamespace(kv_cache=None),
+        index_n_heads=4, index_head_dim=128, compress_ratio=4,
+        rotary_emb=SimpleNamespace(cos_sin_cache=None), q_layernorm=norm, k_layernorm=norm,
+    )
+    attn = SimpleNamespace(
+        kv_cache_dtype="fp8_e5m2", kv_cache=torch.empty(1, 1, 4, 512),
+        head_dim=256, q_norm=norm, k_norm=norm, _k_scale=1., _v_scale=1.,
+    )
+    positions = torch.tensor([34, 35])
+    raw = SimpleNamespace(
+        num_actual_tokens=2, logical_positions=positions, slot_mapping=torch.arange(2),
+        block_table=None, query_start_loc=None, k_work_metadata=None,
+    )
+
+    def run(pos):
+        provider.QSAIndexer._fused_prepare(
+            indexer, torch.empty(2, 512), None, pos, raw, raw, attn,
+            torch.empty(2, 9216), raw.slot_mapping, None,
+        )
+
+    axes = positions.repeat(3, 1)
+    if not text_only:
+        axes[1] += 5
+    run(axes)
+    args, kwargs = prepare.call_args
+    assert torch.equal(args[2], positions if text_only else axes)
+    if text_only is None:
+        assert "rope_valid" not in kwargs and "use_logical_rope_positions" not in kwargs
+        return
+    assert kwargs["use_logical_rope_positions"] is text_only
+    assert kwargs["rope_valid"].dtype == torch.int32
+    assert kwargs["rope_valid"].item() == 1
+    prepare.side_effect = lambda *args, **kw: kw["rope_valid"].zero_()
+    with pytest.raises(RuntimeError, match="invalid or estimated"):
+        run(positions)
+    assert prepare.call_args.kwargs["use_logical_rope_positions"] is text_only
+    assert kwargs["rope_valid"].item() == 1
 
 
 @pytest.mark.parametrize("missing", ["wrapper", "native"])

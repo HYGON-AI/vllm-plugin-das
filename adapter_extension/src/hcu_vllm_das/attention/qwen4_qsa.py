@@ -31,8 +31,7 @@ _E4M3 = "fp8_e4m3"
 _FP8_ARCHES = {_E5M2: "gfx936", _E4M3: "gfx938"}
 # Small decode batches are faster with the Core selector on gfx938.
 _BF16_FUSED_MIN_ROWS = 512
-_DEFAULT_E5M2_PREPARE_DIR = "/jsyadmin/guanyu/qwen4-35b-a3b/new_kernel/qsa_prepare_fp8_e5m2"
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("vllm.hcu_das_qwen4_qsa")
 _QSA_PREPARE_FACTOR = "VLLM_HCU_QSA_E5M2_PREPARE_ENABLED"
 
 
@@ -54,16 +53,17 @@ def _resolve_e5m2_prepare():
 
 @lru_cache(maxsize=1)
 def _load_e5m2_fused_prepare():
-    mode = os.getenv("VLLM_HCU_QSA_FUSED_PREPARE", "1")
+    mode = os.getenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
     if not qwen4_optional_ops_enabled() or mode == "0":
         return None
-    if mode == "flash_attn" and not os.getenv("VLLM_HCU_QSA_PREPARE_DIR"):
+    kernel_dir = os.getenv("VLLM_HCU_QSA_PREPARE_DIR")
+    if not kernel_dir:
         # Resolve the Python wrapper and native op before any cache writes.
         try:
             package = import_module("flash_attn")
             extension = import_module("flash_attn.flash_attn_interface").flash_attn_cuda
         except (ImportError, OSError, AttributeError) as exc:
-            logger.warning("FlashAttention QSA prepare unavailable: %s", exc)
+            logger.warning("Falling back to Core QSA without FlashAttention RoPE checks: %s", exc)
             return None
         from hcu_adapter._base import Missing
 
@@ -71,12 +71,20 @@ def _load_e5m2_fused_prepare():
         # A lazy stub may fabricate a callable for an absent native symbol.
         native = getattr(extension, "__dict__", {}).get("qsa_prepare_fp8")
         if any(isinstance(fn, Missing) or not callable(fn) for fn in (prepare, native)):
-            logger.warning("FlashAttention lacks the FP8 QSA prepare API")
+            logger.warning(
+                "FlashAttention lacks the FP8 QSA prepare API. "
+                "Falling back to Core QSA without FlashAttention RoPE checks."
+            )
             return None
-        logger.info("Qwen4Exp QSA enabled FlashAttention qsa_prepare_fp8_func")
+        required = {"use_logical_rope_positions", "rope_valid"}
+        if not required.issubset(signature(prepare).parameters):
+            raise RuntimeError(
+                "Qwen4 FP8 QSA requires a FlashAttention wheel with "
+                "use_logical_rope_positions and rope_valid"
+            )
+        logger.info("Qwen4Exp QSA enabled FlashAttention qsa_prepare_fp8_func with RoPE checks")
         return prepare
-    kernel_dir = os.getenv("VLLM_HCU_QSA_PREPARE_DIR", _DEFAULT_E5M2_PREPARE_DIR)
-    if kernel_dir and os.path.isdir(kernel_dir) and kernel_dir not in sys.path:
+    if os.path.isdir(kernel_dir) and kernel_dir not in sys.path:
         sys.path.insert(0, kernel_dir)
     try:
         from qsa_prepare_fp8_e5m2 import qsa_prepare_fp8_e5m2
@@ -85,6 +93,30 @@ def _load_e5m2_fused_prepare():
         return None
     logger.info("Qwen4Exp QSA enabled single-launch qsa_prepare_fp8_e5m2")
     return qsa_prepare_fp8_e5m2
+
+
+def _text_only(model_config, speculative_config=None):
+    # MTP constructs a text-only draft config even for a multimodal target.
+    # Its shifted positions need not match the target's logical token indices.
+    if model_config is getattr(speculative_config, "draft_model_config", None):
+        return False
+    # A 1-D decode can follow a multi-axis prefix, including after PD transfer.
+    mm = getattr(model_config, "multimodal_config", None)
+    return (
+        getattr(model_config, "is_multimodal_model", None) is False
+        or getattr(mm, "language_model_only", False)
+    )
+
+
+def _text_rope_positions(positions, logical_positions, slot_mapping):
+    # Runner V2 can supply three identical axes even in language-only mode.
+    # Validate every live axis before passing the 1-D view to FlashAttention.
+    padding = (logical_positions < 0) | (slot_mapping < 0)
+    torch._assert_async(
+        (padding | (positions == logical_positions)).all(),
+        "Qwen4 QSA requires zero-based text positions",
+    )
+    return positions[0] if positions.ndim == 2 else positions
 
 
 @lru_cache(maxsize=1)
@@ -241,6 +273,16 @@ def install():
             )
             if e5m2_fused_prepare is not None:
                 self.indexer._hcu_e5m2_fused_prepare = e5m2_fused_prepare
+                if not os.getenv("VLLM_HCU_QSA_PREPARE_DIR"):
+                    self.indexer._hcu_qsa_text_only = _text_only(
+                        vllm_config.model_config,
+                        getattr(vllm_config, "speculative_config", None),
+                    )
+                    if layer_id == 0 or "mtp" in prefix:
+                        logger.info(
+                            "Qwen4 QSA %s use_logical_rope_positions=%s",
+                            prefix, self.indexer._hcu_qsa_text_only,
+                        )
                 self.use_fused_qsa_prepare = True
             else:
                 # The fused Core preparation stores BF16 rows directly.
@@ -269,6 +311,18 @@ def install():
         raw_key_cache = self.raw_key_cache
         q = projected_q.new_empty(num_tokens, self.index_n_heads, self.index_head_dim)
         key_cache, value_cache = _cache_views(attn.kv_cache, attn.head_dim)
+        text_only = getattr(self, "_hcu_qsa_text_only", None)
+        rope_args = {}
+        if text_only is not None:
+            if text_only:
+                positions = _text_rope_positions(
+                    positions, raw_metadata.logical_positions, slot_mapping[:num_tokens]
+                )
+            # Reset on every graph replay without synchronizing with the host.
+            rope_args = dict(
+                use_logical_rope_positions=text_only,
+                rope_valid=torch.ones((), dtype=torch.int32, device=positions.device),
+            )
         main_outputs = e5m2_prepare(
             projected_q,
             raw_keys,
@@ -299,7 +353,13 @@ def install():
             main_k_scale=attn._k_scale,
             main_v_scale=attn._v_scale,
             main_gate_out=None if gate_out is None else gate_out[:num_tokens],
+            **rope_args,
         )
+        if rope_args:
+            torch._assert_async(
+                rope_args["rope_valid"],
+                "Qwen4 QSA rejected invalid or estimated RoPE coordinates",
+            )
         return q, main_outputs
 
     @wraps(select_tokens)

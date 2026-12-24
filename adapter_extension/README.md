@@ -37,6 +37,21 @@ The default tokenizer mode selects Qwen4's native chat encoder for this
 checkpoint. Enable the Qwen4 output protocol with `--reasoning-parser qwen4`
 and `--enable-auto-tool-choice --tool-call-parser qwen4`.
 
+On gfx936 with FP8 E5M2 KV, fused QSA preparation defaults to FlashAttention.
+Use a wheel that exports `qsa_prepare_fp8_func` with both
+`use_logical_rope_positions` and `rope_valid`. Leave
+`VLLM_HCU_QSA_PREPARE_DIR` unset. Setting that directory selects the external
+HIP extension, and `VLLM_HCU_QSA_FUSED_PREPARE=0` selects Core's unfused path.
+Neither override uses the FlashAttention RoPE checks.
+
+For text-only targets and `--language-model-only` deployments, the plugin
+verifies zero-based positions on every active axis before using logical
+positions for compressed keys. Multimodal targets and MTP draft layers retain
+cached coordinates even during 1-D decode. Invalid or estimated coordinates trigger a device
+assertion that can terminate the worker. Restart the worker before retrying.
+This check cannot detect every in-range error in multimodal history or
+recover damaged key vectors.
+
 Validation used the BF16 checkpoint and BF16 KV cache on gfx938 in TP2/EP2
 with prefix caching, FULL_AND_PIECEWISE, and MTP3.
 
