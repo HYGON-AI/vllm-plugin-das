@@ -309,6 +309,18 @@ def publication(monkeypatch, prefill_runtime_targets):
     return activation, ExtensionContext("0.5.22", "0.33.0"), selected, ModelRegistry
 
 
+def test_replicated_multimodal_runner_registered_without_profile_or_layout(publication, monkeypatch):
+    from hcu_vllm_das import dsa_prefill_runner, layer_split_config
+
+    activation, context, _, _ = publication
+    monkeypatch.setenv("VLLM_HCU_DSV41_PCP_PROFILE_WORKER", "0")
+    monkeypatch.setattr(layer_split_config, "register_cli", lambda: None)
+    installed = []
+    monkeypatch.setattr(dsa_prefill_runner, "install", lambda: installed.append(True))
+    activation.activate_extension(context)
+    assert installed == [True]
+
+
 def test_pcp_activation_installs_selector_once_before_model_publication(publication, monkeypatch):
     activation, context, selected, models = publication
     register = models.register_model

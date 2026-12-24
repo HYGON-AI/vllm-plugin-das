@@ -393,7 +393,8 @@ class _PrefillPolicy:
         cfg = self.vllm_config
         window_ms = _prefill_batch_wait_ms(cfg)
         transfer = getattr(cfg, "kv_transfer_config", None)
-        local_prefill = transfer is None and self._supports_pcp8_layer_split_prefill(cfg)
+        local_error = self._local_prefill_error(cfg) if transfer is None else None
+        local_prefill = transfer is None and local_error is None
         producer = is_layer_split_mooncake_producer(cfg)
         can_wait = local_prefill or (
             transfer is not None and transfer.kv_role == "kv_producer"
@@ -408,7 +409,10 @@ class _PrefillPolicy:
         def enabled(name):
             return os.getenv(name, "1" if preset else "0") == "1"
 
-        self._spf = enabled("AX_TRA155_SPF") and (local_prefill or producer)
+        spf_requested = enabled("AX_TRA155_SPF")
+        if spf_requested and local_error:
+            raise ValueError(f"Standalone SPF/SLO requires {local_error}")
+        self._spf = spf_requested and (local_prefill or producer)
         self._spf_max_wait = 0.0
         self._spf_arrivals = OrderedDict()
         self._spf_aged_misses = {}
@@ -465,22 +469,18 @@ class _PrefillPolicy:
             and getattr(parallel, "pipeline_parallel_size", None) == 1
         )
 
-    def _supports_pcp8_layer_split_prefill(self, cfg):
-        """Return whether local PCP8 prefill policy can run without PD KV transfer.
-
-        SPF admission and the async prefill wait operate on the local request
-        queue and prefix-cache probes. Neither operation consumes a Mooncake
-        producer event. Layer Split still remains mandatory because it defines
-        the PCP8 cache ownership and page layout used by this workload.
-        """
+    def _local_prefill_error(self, cfg):
+        """Share standalone eligibility between SPF and the async wait window."""
+        if not self._is_v2_pcp8_dp1_pp1(cfg) or not layer_split_enabled(cfg):
+            return "V2 PCP8 LayerSplit with DP1 and PP1"
         scheduler = getattr(cfg, "scheduler_config", None)
-        return (
-            scheduler is not None and self._is_v2_pcp8_dp1_pp1(cfg)
-            and bool(getattr(scheduler, "enable_chunked_prefill", False))
-            and not getattr(scheduler, "long_prefill_token_threshold", 0)
-            and getattr(scheduler, "policy", "fcfs") == "fcfs"
-            and layer_split_enabled(cfg)
-        )
+        if not getattr(scheduler, "enable_chunked_prefill", False):
+            return "enable_chunked_prefill=True"
+        if getattr(scheduler, "long_prefill_token_threshold", 0):
+            return "long_prefill_token_threshold=0"
+        if getattr(scheduler, "policy", "fcfs") != "fcfs":
+            return "policy=fcfs"
+        return None
 
     def _prune_spf_arrivals(self):
         arrivals = self._spf_arrivals

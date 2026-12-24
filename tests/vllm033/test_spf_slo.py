@@ -150,8 +150,9 @@ def test_slo_preset_checks_role_and_dependencies(monkeypatch):
     monkeypatch.setattr(plugin, "is_layer_split_mooncake_producer", lambda cfg: False)
     local = big_scheduler(True, False, caching=True)
     assert local._spf and isinstance(local._spf_slo, PrefillSLO)
-    with patch.object(plugin, "layer_split_enabled", return_value=False):
-        assert not big_scheduler(False, False)._spf
+    with (patch.object(plugin, "layer_split_enabled", return_value=False),
+          pytest.raises(ValueError, match="LayerSplit")):
+        big_scheduler(False, False)
     monkeypatch.setattr(plugin, "is_layer_split_mooncake_producer", lambda cfg: True)
     monkeypatch.setenv("AX_PREFIX_MODE", "off")
     with pytest.raises(ValueError, match="prefix probing"):

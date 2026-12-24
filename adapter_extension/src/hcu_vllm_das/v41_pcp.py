@@ -21,12 +21,23 @@ import sys
 from hcu_adapter.kernels import pcp_fork
 from .layer_split_config import adapter_hooks, layer_split_enabled as layer_split_selected
 
+
+def validate_multimodal_pcp_width(cfg):
+    width = cfg.parallel_config.prefill_context_parallel_size
+    if (width > 1 and width != 8 and getattr(cfg, 'kv_transfer_config', None) is None
+            and getattr(cfg.model_config, 'supports_multimodal_inputs', False)):
+        raise ValueError('Standalone DeepSeek V4.1 multimodal PCP requires PCP8 '
+                         f'(got PCP{width}). Use --language-model-only for text-only PCP.')
+
+
 def validate_config(cfg):
     validate_layer_split_policy(cfg)
     if layer_split_selected(cfg):
         from .dsa_cache_layer_split import split_config
         if split_config(cfg) is None:
             raise ValueError('Layer Split requires PCP>1 and KV source layers')
+    else:
+        validate_multimodal_pcp_width(cfg)
     return pcp_fork.validate_config(cfg)
 
 

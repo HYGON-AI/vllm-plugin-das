@@ -15,10 +15,9 @@ def test_standalone_spf_requires_layer_split(monkeypatch):
     engine = scheduler_for(False, False)
     assert engine._spf
     assert engine._spf_max_wait == 90
-    with patch.object(sched, "layer_split_enabled", return_value=False):
-        engine = scheduler_for(False, False)
-    assert not engine._spf
-    assert engine._spf_max_wait == 0
+    with (patch.object(sched, "layer_split_enabled", return_value=False),
+          pytest.raises(ValueError, match="LayerSplit")):
+        scheduler_for(False, False)
 
 
 def test_arrival_uses_cached_prefix_and_is_removed_on_admission(monkeypatch):

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare LayerSplit page IDs before the model enters attention."""
+"""Select the V4.1 PCP manager and prepare pages when Layer Split is enabled."""
 from functools import cache
 
 import torch
@@ -25,6 +25,20 @@ def _matches(config):
     from .dsa_cache_layer_split import split_config
 
     return split_config(config) is not None
+
+
+def _multimodal_pcp(config):
+    from .v41_pcp import is_v41, validate_multimodal_pcp_width
+    from .v41_pcp_activation import pcp_enabled_for
+
+    model = config.model_config
+    if (config.parallel_config.prefill_context_parallel_size <= 1
+            or not is_v41(model.hf_config)
+            or not getattr(model, 'supports_multimodal_inputs', False)
+            or not pcp_enabled_for(config)):
+        return False
+    validate_multimodal_pcp_width(config)
+    return True
 
 
 def _page_groups(cache_config, block_sizes):
@@ -144,7 +158,19 @@ def _add_swa_pages(pages, groups, batch, model_state, device, *,
                         pages.first_swa_replay = FirstSwaReplay(group, requests, keep_prompt_rows)
 
 
-class LayerSplitPrefillRunnerMixin:
+class _MultimodalPCPRunnerMixin:
+    @property
+    def pcp_manager_cls(self):
+        from .dsv41.pcp_replay import multimodal_pcp_manager_cls
+
+        base = super().pcp_manager_cls
+        if (getattr(self, 'supports_mm_inputs', False)
+                or getattr(self.model_config, 'supports_multimodal_inputs', False)):
+            return multimodal_pcp_manager_cls(base)
+        return base
+
+
+class LayerSplitPrefillRunnerMixin(_MultimodalPCPRunnerMixin):
     def _configure_prefill_comm_overlap(self, pages, scheduled_tokens):
         # All PCP ranks make the same decision from the global batch size.
         if scheduled_tokens < _MIN_COMM_OVERLAP_TOKENS or self.device.type != 'cuda':
@@ -165,17 +191,12 @@ class LayerSplitPrefillRunnerMixin:
     def pcp_manager_cls(self):
         from .dsv41.pcp_replay import (
             WindowBalancedPCPManager,
-            multimodal_pcp_manager_cls,
             supports_balanced_replay,
         )
 
         if supports_balanced_replay(self.vllm_config):
             return WindowBalancedPCPManager
-        base = super().pcp_manager_cls
-        if (getattr(self, 'supports_mm_inputs', False)
-                or getattr(self.model_config, 'supports_multimodal_inputs', False)):
-            return multimodal_pcp_manager_cls(base)
-        return base
+        return super().pcp_manager_cls
 
     def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras):
         batch = super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
@@ -280,14 +301,26 @@ def layer_split_prefill_runner_cls(base):
     return LayerSplitPrefillRunner
 
 
+@cache
+def _multimodal_runner_cls(base):
+    class MultimodalPCPRunner(_MultimodalPCPRunnerMixin, base):
+        pass
+
+    return MultimodalPCPRunner
+
+
 def wrap_profile_runner(base, config, device):
-    return (layer_split_prefill_runner_cls(base) if _matches(config) else base)(config, device)
+    if _matches(config):
+        base = layer_split_prefill_runner_cls(base)
+    elif _multimodal_pcp(config):
+        base = _multimodal_runner_cls(base)
+    return base(config, device)
 
 
 def _needs_prefill_runner(config):
     from .dsv41.profile_worker import w4a8_profile_selected
 
-    return _matches(config) or w4a8_profile_selected(config)
+    return _matches(config) or _multimodal_pcp(config) or w4a8_profile_selected(config)
 
 
 def _create(config, device):
@@ -299,7 +332,7 @@ def _create(config, device):
         return wrap_profile_runner(W4A8PcpProfileRunner, config, device)
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-    return layer_split_prefill_runner_cls(GPUModelRunner)(config, device)
+    return wrap_profile_runner(GPUModelRunner, config, device)
 
 
 def install():

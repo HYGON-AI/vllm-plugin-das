@@ -14,7 +14,8 @@ multimodal inputs because it has no validated vision outer model.
 - use a checkpoint whose `config.json` contains the V4.1 vision metadata and
   vision weights
 - omit `--language-model-only`
-- keep the validated V4.1 PCP topology, currently TP1 and PCP8
+- use TP1 and PCP8 for standalone multimodal PCP, with or without Layer Split.
+  Text-only PCP4 remains available with `--language-model-only`.
 - if Layer Split is enabled in a single-node test, omit the KV transfer config.
   In a PD deployment, keep it on the P worker with the existing
   `kv_role="kv_producer"` contract. V4.1 uses the same DSA layer ownership
@@ -25,7 +26,9 @@ multimodal inputs because it has no validated vision outer model.
 The existing HCU PCP owner is used for the model registry entry. It subclasses
 the Core multimodal class and replaces only the language-model decoder
 constructors, so the vision tower and multimodal processor remain on the Core
-path.
+path. Both the regular runner and the W4A8 profiling runner use multimodal
+PCP validation with replicated or sharded KV caches. W4A8 profiling keeps its
+rank-local padding and workspace calculations.
 
 ## Scope of this change
 

@@ -112,12 +112,11 @@ def test_async_scheduler_installs_wait_only_for_supported_producer(async_schedul
         install.assert_called_once_with()
 
 
-def test_local_layer_split_pcp8_does_not_require_mooncake(async_scheduler_config, monkeypatch):
+@pytest.fixture
+def local_slo_config(async_scheduler_config, monkeypatch):
     cfg = async_scheduler_config
     cfg.kv_transfer_config = None
-    cfg.additional_config = {
-        "hcu_layer_split": {"enabled": True}, "hcu_prefill_batch_wait_ms": 8,
-    }
+    cfg.additional_config = {"hcu_layer_split": {"enabled": True}}
     cfg.parallel_config = SimpleNamespace(
         prefill_context_parallel_size=8, data_parallel_size=1, pipeline_parallel_size=1,
     )
@@ -131,6 +130,13 @@ def test_local_layer_split_pcp8_does_not_require_mooncake(async_scheduler_config
     monkeypatch.setattr(cls, "scheduler_config", cfg.scheduler_config, raising=False)
     monkeypatch.setattr(cls, "need_mamba_block_aligned_split", False, raising=False)
     monkeypatch.setattr(cls, "max_num_scheduled_tokens", 32768, raising=False)
+    return cfg
+
+
+def test_local_layer_split_pcp8_does_not_require_mooncake(local_slo_config):
+    cfg = local_slo_config
+    cfg.additional_config["hcu_prefill_batch_wait_ms"] = 8
+    cls = sched.IndependentAsyncScheduler
     with (patch.object(sched, "install_independent_pools"),
           patch.object(sched, "_install_async_prefill_wait") as install):
         scheduler = cls()
@@ -140,6 +146,24 @@ def test_local_layer_split_pcp8_does_not_require_mooncake(async_scheduler_config
         with pytest.raises(ValueError, match="LayerSplit"):
             cls()
         install.assert_called_once_with()
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("long_prefill_token_threshold", 4096), ("enable_chunked_prefill", False),
+    ("policy", "priority"),
+])
+def test_local_slo_checks_dependencies_without_wait(local_slo_config, field, value):
+    setattr(local_slo_config.scheduler_config, field, value)
+    with patch.object(sched, "install_independent_pools"), pytest.raises(ValueError, match=field):
+        sched.IndependentAsyncScheduler()
+
+
+def test_local_slo_keeps_explicit_spf_opt_out(local_slo_config, monkeypatch):
+    local_slo_config.scheduler_config.long_prefill_token_threshold = 4096
+    monkeypatch.setenv("AX_TRA155_SPF", "0")
+    with patch.object(sched, "install_independent_pools"):
+        scheduler = sched.IndependentAsyncScheduler()
+    assert not scheduler._spf and scheduler._spf_slo is None
 
 
 @pytest.mark.parametrize("wait_ms", [-1, True, "100", float("inf"), float("nan"), 10**400])

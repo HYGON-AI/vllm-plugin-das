@@ -183,6 +183,8 @@ def split_config(vllm_config) -> tuple[int, tuple[int, ...]] | None:
     ids = tuple(getattr(vllm_config.model_config.hf_config, 'kv_source_layer_ids', ()) or ())
     if p.prefill_context_parallel_size <= 1 or not ids:
         return None
+    from .v41_pcp import validate_multimodal_pcp_width
+    validate_multimodal_pcp_width(vllm_config)
     if ids != tuple(sorted(set(ids))):
         raise ValueError('DSA layer split requires unique ordered KV source layers')
     if (p.tensor_parallel_size != 1 or p.pipeline_parallel_size != 1

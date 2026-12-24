@@ -40,8 +40,10 @@ does not require private HCU hooks in the Core.
 For AgentX on a PCP8 LayerSplit deployment, including a standalone single-node
 deployment without PD transfer, set
 `VLLM_HCU_DSV41_SLO_SCHEDULING=1` to select the existing PCP8 SLO policy.
-It requires the V2 runner, DP1, chunked FCFS prefill and a 32768-token
-budget. Mooncake is required only when the deployment also transfers KV to a
+It requires the V2 runner, DP1, PP1, chunked FCFS prefill,
+`long_prefill_token_threshold=0` and a 32768-token budget. Standalone startup
+rejects incompatible SPF/SLO settings even when no batch wait window is set.
+Mooncake is required only when the deployment also transfers KV to a
 decode worker. The preset is off by default. It enables SPF, prefix probing,
 90-second aging, medium slots, slack, fairness, cohorts, SLO, balance
 and headroom. Explicit legacy settings take precedence and must satisfy
