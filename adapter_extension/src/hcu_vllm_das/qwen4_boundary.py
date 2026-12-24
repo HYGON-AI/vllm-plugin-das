@@ -214,7 +214,7 @@ def _plain_prompt(req):
     return req.num_prompt_tokens >= _LOCAL_MIN_TOKENS and _plain_text(req)
 
 
-def _plain_text(req):
+def _plain_text(req, *, allow_preempted=False):
     return (
         not req.mm_features
         and req.prompt_embeds is None
@@ -222,8 +222,35 @@ def _plain_text(req):
         and req.prompt_token_ids is not None
         and not req.resumable
         and not req.skip_reading_prefix_cache
-        and not req.num_preemptions
+        and (allow_preempted or not req.num_preemptions)
     )
+
+
+def _refresh_waiting_hit(managers, request, normal):
+    """Refresh a blocked native hit without pinning any pages."""
+    blocks, hit, _ = normal
+    if not _plain_text(request, allow_preempted=True):
+        return
+    # A preempted request already used its prefix. Its last committed
+    # checkpoint may be evicted before a second lookup can observe it.
+    if (
+        not request.num_preemptions
+        and getattr(request, "_das_waiting_hit", None) != hit
+    ):
+        request._das_waiting_hit = hit
+        return
+    # Core normally touches a hit at allocation. If a preceding prefill
+    # keeps exhausting the batch, its next chunk can evict the unclaimed
+    # state first. Only the terminal state matters for align-mode hits.
+    # Leave attention and the existing order of shared prefixes alone.
+    for manager in managers:
+        group = blocks.blocks[manager.kv_cache_group_id]
+        if not group:
+            continue
+        page = group[-1]
+        if not page.is_null and page.ref_cnt == 0 and page.block_hash is not None:
+            manager.block_pool.touch([page])
+            manager.block_pool.free_blocks([page])
 
 
 def _skip_discarded_slots(manager, get_request):
@@ -402,6 +429,7 @@ def configure_local(
     *,
     num_lookahead_tokens=0,
     has_scheduled_reqs=None,
+    has_cold_prefill=None,
     async_budget=None,
     get_request=None,
 ):
@@ -554,6 +582,14 @@ def configure_local(
     @wraps(original)
     def get(request, max_cache_hit_length=None):
         normal = original(request, max_cache_hit_length)
+        if (
+            has_cold_prefill is not None
+            and checkpoint_managers
+            and normal[1] >= _LOCAL_MIN_TOKENS
+            and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and has_cold_prefill()
+        ):
+            _refresh_waiting_hit(checkpoint_managers, request, normal)
         if not _plain_prompt(request) or not cache.prefix_cache_lookup_enabled(request):
             if hasattr(request, "_das_local_hit"):
                 del request._das_local_hit
@@ -868,10 +904,22 @@ def _track_prefill_budget(scheduler):
 
 
 def _configure_local_scheduler(scheduler):
+    def has_cold_prefill():
+        # Short and cold prefills compete for the idle state pages. Do not
+        # reorder the source checkpoints of a burst of related forks.
+        return any(
+            req.num_prompt_tokens < _LOCAL_MIN_TOKENS
+            or getattr(req, "_das_local_hit", None) == 0
+            for req in scheduler._inflight_prefills
+        )
+
     configure_local(
         scheduler.kv_cache_manager,
         num_lookahead_tokens=scheduler.num_lookahead_tokens,
         has_scheduled_reqs=lambda: bool(scheduler.running),
+        has_cold_prefill=has_cold_prefill
+        if scheduler.scheduler_config.async_scheduling
+        else None,
         get_request=scheduler.requests.get,
         async_budget=(
             _track_prefill_budget(scheduler)

@@ -1434,6 +1434,38 @@ def test_chunked_prefix_pressure(
     )
 
 
+@pytest.mark.parametrize("reserve_full", [False, True])
+@pytest.mark.parametrize(
+    "capacity,threshold,front,hits,prefill,first,second",
+    [
+        (549, 4352, 26112, [121856, 126144], 4417, 3, 10),
+        (551, 4352, 26112, [121856, 126144], 4417, 3, 10),
+        (551, 0, 21760, [121856], 4352, 7, 8),
+    ],
+)
+def test_waiting_prefix_survives_front_chunks(
+    long_prefix, reserve_full, capacity, threshold, front, hits, prefill, first, second
+):
+    if capacity == 551 and threshold and not reserve_full:
+        hits = [121856, 126144, 126208]
+        second = 8
+    _check_chunked_prefill(
+        long_prefix,
+        reserve_full,
+        threshold,
+        front,
+        126208,
+        capacity,
+        hits,
+        prefill,
+        outputs=8,
+        shared=121857,
+        background=True,
+        first=first,
+        second=second,
+    )
+
+
 def _check_chunked_prefill(
     long_prefix,
     reserve_full,
@@ -1448,6 +1480,7 @@ def _check_chunked_prefill(
     shared=124032,
     background=False,
     first=None,
+    second=None,
 ):
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import RequestStatus
@@ -1479,6 +1512,7 @@ def _check_chunked_prefill(
     actual_hits = []
     computed = 0
     first_output = None
+    second_output = None
     for turn in range(24):
         step = scheduler.schedule()
         ids = list(step.num_scheduled_tokens)
@@ -1505,10 +1539,14 @@ def _check_chunked_prefill(
         )
         if fork.num_output_tokens and first_output is None:
             first_output = turn + 1
+        if fork.num_output_tokens >= 2 and second_output is None:
+            second_output = turn + 1
         if fork.num_output_tokens >= outputs:
             break
     if first is not None:
         assert first_output == first
+    if second is not None:
+        assert second_output == second
     assert actual_hits == hits
     assert computed == prefill
     assert fork.num_preemptions == len(hits) - 1
