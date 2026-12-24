@@ -252,7 +252,8 @@ def test_engine_failure_during_wait():
 
 
 @pytest.mark.parametrize("abort_first", [False, True])
-def test_dispatch_failure_releases_admission_and_rank(abort_first):
+@pytest.mark.parametrize("path", ["idle", "live", "rank", "priority", "stream"])
+def test_dispatch_failure_releases_admission_and_rank(abort_first, path):
     async def check():
         engine = make_frontend()
         client = engine.engine_core
@@ -264,9 +265,17 @@ def test_dispatch_failure_releases_admission_and_rank(abort_first):
                 await engine.abort(request.external_req_id)
             raise RuntimeError("send failed")
 
+        args = make_request(0, 4096, rank=2 if path == "rank" else None)
+        args[0].priority = int(path == "priority")
+        args[0].resumable = path == "stream"
+        if path == "live":
+            client.reqs_in_flight["resident"] = 3
         client.add_request_async.side_effect = fail
+        bind_dispatch(client)
         with pytest.raises(RuntimeError, match="send failed"):
-            await engine.add(*make_request(0))
+            await engine.add(*args)
+        if path == "live":
+            assert client.reqs_in_flight.pop("resident") == 3
         assert not engine.get_num_unfinished_requests()
         assert not engine.get_num_queued_tokens()
         assert not engine.output_processor.external_req_ids
@@ -444,22 +453,181 @@ def test_idle_prefill_scope(count, shortest, longest, fill):
     assert not _idle_rank_depth(engine, count, shortest, longest)
 
 
+def bind_dispatch(client):
+    from hcu_vllm_das.dsv4_decode import _send_with_idle_depth
+
+    sent = client.add_request_async
+
+    async def send(self, request):
+        await sent(request)
+
+    client.add_request_async = _send_with_idle_depth(send).__get__(client)
+    return sent
+
+
+@pytest.mark.parametrize("mode", ["abort", "wait", "keep"])
+@pytest.mark.parametrize("released", [False, True])
+def test_pause_with_frontend_pending(mode, released):
+    from hcu_vllm_das.dsv4_decode import _pause_bursts, _resume_bursts
+    from vllm.exceptions import RetryableRequestError
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    async def check():
+        engine = make_frontend()
+        client = engine.engine_core
+        client.pause_generation_async = AsyncMock()
+        client.resume_scheduler_async = AsyncMock()
+        pause = _pause_bursts(AsyncLLM.pause_generation)
+        resume = _resume_bursts(AsyncLLM.resume_generation)
+        args = make_request(1, 51200)
+        task = asyncio.create_task(engine.add(*args))
+        await asyncio.sleep(0)
+        burst = engine._dsv4_idle_burst
+        if released:
+            burst._release()  # Waiters have not resumed yet.
+
+        async def barrier(**kwargs):
+            assert kwargs == {"mode": mode, "clear_cache": False}
+            if mode == "wait":
+                assert client.add_request_async.await_count == 1
+                assert not engine._dsv4_pending
+            if mode == "abort":
+                assert not engine.get_num_unfinished_requests()
+                assert not engine.get_num_queued_tokens()
+                client.add_request_async.assert_not_awaited()
+
+        client.pause_generation_async.side_effect = barrier
+        await asyncio.wait_for(pause(engine, mode=mode, clear_cache=False), 1)
+        if mode != "keep":
+            with pytest.raises(RetryableRequestError):
+                await engine.add(*make_request(2, 1))
+        if mode == "abort":
+            assert (await asyncio.wait_for(args[-1].get(), 0.5)).finished
+        if mode == "keep":
+            assert engine.output_processor.has_request("int1")
+            await engine.add(*make_request(2, 1))
+        await resume(engine)
+        await asyncio.wait_for(task, 1)
+        assert not engine._dsv4_pending
+        sent = [call.args[0].request_id for call in client.add_request_async.await_args_list]
+        assert sorted(sent) == {"abort": [], "wait": ["int1"], "keep": ["int1", "int2"]}[mode]
+        # A scheduled callback for the paused wave must not detach its successor.
+        next_add = asyncio.create_task(engine.add(*make_request(3, 4096)))
+        await asyncio.sleep(0)
+        successor = engine._dsv4_idle_burst
+        assert successor is not None and successor is not burst
+        burst._release()
+        assert engine._dsv4_idle_burst is successor
+        await next_add
+
+    asyncio.run(check())
+
+
+def test_failed_pause_restores_admission():
+    from hcu_vllm_das.dsv4_decode import _pause_bursts
+
+    async def check():
+        engine = make_frontend()
+        with pytest.raises(RuntimeError, match="pause failed"):
+            await _pause_bursts(AsyncMock(side_effect=RuntimeError("pause failed")))(engine)
+        await engine.add(*make_request(1, 1))
+        engine.engine_core.add_request_async.assert_awaited_once()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("path", ["live", "rank", "priority", "fanout", "stream"])
+@pytest.mark.parametrize("depth", [1, 4])
+def test_external_depth_never_reaches_scheduler(monkeypatch, path, depth):
+    from hcu_vllm_das.dsv4_decode import _IDLE_PREFILL
+    from vllm.v1.engine import EngineCoreRequest
+    from vllm.v1.request import Request
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+
+    async def check():
+        engine = make_frontend()
+        client = engine.engine_core
+        sent = bind_dispatch(client)
+        args = make_request(0, 4096, rank=2 if path == "rank" else None)
+        request = args[0]
+        request.priority = int(path == "priority")
+        request.resumable = path == "stream"
+        request.sampling_params.extra_args = {_IDLE_PREFILL: depth, "keep": 42}
+        if path == "live":
+            client.reqs_in_flight["other"] = 1
+        if path == "fanout":
+            # AsyncLLM submits n>1 children directly to the DP client.
+            await client.add_request_async(request)
+        else:
+            await engine.add(*args)
+        assert request.sampling_params.extra_args == {_IDLE_PREFILL: depth, "keep": 42}
+        wire = MsgpackEncoder().encode(sent.await_args.args[0])
+        decoded = MsgpackDecoder(EngineCoreRequest).decode(wire)
+        assert decoded.sampling_params.extra_args == {"keep": 42}
+        return Request.from_engine_core_request(decoded, block_hasher=None)
+
+    scheduler = make_scheduler()
+    scheduler.waiting = [asyncio.run(check())]
+    scheduler.get_request_counts = lambda: (0, 1)
+    monkeypatch.setattr(AsyncScheduler, "schedule",
+                        lambda self, throttle: self.max_num_scheduled_tokens)
+    assert scheduler.schedule() == 1024
+
+
+@pytest.mark.parametrize("depth", [1, 4])
+def test_preempted_request_ignores_idle_wave(monkeypatch, depth):
+    from unittest.mock import Mock
+    from hcu_vllm_das.dsv4_decode import _IDLE_PREFILL
+    from vllm.v1.core.sched.request_queue import FCFSRequestQueue
+    from vllm.v1.request import Request, RequestStatus
+
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+
+    req = Request.from_engine_core_request(make_request(0)[0], block_hasher=None)
+    req.sampling_params.extra_args = {_IDLE_PREFILL: depth}
+    req.status = RequestStatus.RUNNING
+    scheduler = make_scheduler()
+    scheduler.aux_output_connector = None
+    scheduler._free_request_blocks = Mock()
+    scheduler.encoder_cache_manager = Mock()
+    scheduler._pending_encoder_input_ids = {}
+    scheduler.log_stats = False
+    scheduler.waiting = FCFSRequestQueue()
+    scheduler.reset_preempted_req_ids = set()
+    scheduler.running = []
+    scheduler.kv_holding_waiting = []
+    scheduler._preempt_request(req, 1.)
+    assert req.num_preemptions == 1
+    monkeypatch.setattr(AsyncScheduler, "schedule",
+                        lambda self, throttle: self.max_num_scheduled_tokens)
+    assert scheduler.schedule() == 1024
+    scheduler.waiting.pop_request()
+    scheduler.running = [req]
+    scheduler._inflight_prefills = {req}
+    assert scheduler.schedule() == 1024
+
+
 def test_idle_wave_hint_and_local_drain(monkeypatch):
     from vllm.v1.engine import EngineCoreRequest
     from vllm.v1.request import Request
     from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
     from hcu_vllm_das.dsv4_decode import _IDLE_PREFILL
 
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+
     async def check():
         engine = make_frontend()
         engine.vllm_config.additional_config["dsv4_all2all_backend"] = "deepep_auto"
         engine.vllm_config.cache_config.block_size = 4
         engine.vllm_config.cache_config.effective_attention_block_size = 256
+        transport = bind_dispatch(engine.engine_core)
         args = [make_request(i, 4096) for i in range(8)]
         for req, *_ in args:
             req.sampling_params.extra_args = {"keep": True}
         await asyncio.gather(*(engine.add(*a) for a in args))
-        sent = [call.args[0] for call in engine.engine_core.add_request_async.await_args_list]
+        sent = [call.args[0] for call in transport.await_args_list]
         assert len(sent) == 8
         assert all(req.sampling_params.extra_args == {"keep": True} for req, *_ in args)
         assert all(req.sampling_params.extra_args == {"keep": True, _IDLE_PREFILL: 1}
@@ -490,7 +658,7 @@ def test_idle_wave_hint_and_local_drain(monkeypatch):
     scheduler.get_request_counts = lambda: (1, 0)
     scheduler.waiting = []
     assert scheduler.schedule() == 1024
-    scheduler.waiting = [SimpleNamespace(sampling_params=req.sampling_params)]
+    scheduler.waiting = [SimpleNamespace(sampling_params=req.sampling_params, num_preemptions=0)]
     scheduler.get_request_counts = lambda: (1, 1)
     assert scheduler.schedule() == 8192
 
@@ -543,11 +711,13 @@ def test_idle_long_prompt_waits_for_peers_with_fixed_limit(monkeypatch):
 def test_wide_idle_batch_polls_only_once(monkeypatch):
     from hcu_vllm_das.dsv4_decode import _IDLE_PREFILL
 
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+
     scheduler = make_scheduler()
     monkeypatch.setattr(AsyncScheduler, "schedule",
                         lambda self, throttle: self.max_num_scheduled_tokens)
     params = SimpleNamespace(extra_args={_IDLE_PREFILL: 4})
-    req = SimpleNamespace(sampling_params=params)
+    req = SimpleNamespace(sampling_params=params, num_preemptions=0)
     scheduler.get_request_counts = lambda: (0, len(scheduler.waiting))
     scheduler.waiting = [req] * 3
     assert scheduler.schedule() == 0
@@ -560,3 +730,74 @@ def test_wide_idle_batch_polls_only_once(monkeypatch):
     scheduler.get_request_counts = lambda: (1, 1)
     scheduler.waiting = [req]
     assert scheduler.schedule() == 1024
+
+
+def test_scheduler_without_frontend_ignores_depth(monkeypatch):
+    from hcu_vllm_das.dsv4_decode import _IDLE_PREFILL
+
+    monkeypatch.delenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", raising=False)
+    scheduler = make_scheduler()
+    scheduler.get_request_counts = lambda: (0, 1)
+    monkeypatch.setattr(AsyncScheduler, "schedule",
+                        lambda self, throttle: self.max_num_scheduled_tokens)
+    for depth in (1, 4):
+        params = SimpleNamespace(extra_args={_IDLE_PREFILL: depth})
+        scheduler.waiting = [SimpleNamespace(sampling_params=params, num_preemptions=0)]
+        assert scheduler.schedule() == 1024
+
+
+def test_pause_wait_orders_blocked_add_before_core():
+    from hcu_vllm_das.dsv4_decode import _pause_bursts
+
+    async def check():
+        engine = make_frontend()
+        started, release = asyncio.Event(), asyncio.Event()
+        pause = AsyncMock()
+
+        async def send(request):
+            started.set()
+            await release.wait()
+
+        engine.engine_core.add_request_async.side_effect = send
+        bind_dispatch(engine.engine_core)
+        request = asyncio.create_task(engine.add(*make_request(0)))
+        await asyncio.sleep(0)
+        barrier = asyncio.create_task(_pause_bursts(pause)(engine, mode="wait"))
+        await asyncio.wait_for(started.wait(), 1)
+        pause.assert_not_awaited()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(request, barrier), 1)
+        pause.assert_awaited_once_with(engine, mode="wait", clear_cache=True)
+        assert not engine._dsv4_pending
+
+    asyncio.run(check())
+
+
+def test_parallel_sampling_send_failure_does_not_leak_rank():
+    from hcu_vllm_das.dsv4_decode import _send_with_idle_depth, _single_client_route
+    from vllm.v1.engine.core_client import DPLBAsyncMPClient
+    from vllm.exceptions import RetryableRequestError
+
+    async def check():
+        client = make_frontend().engine_core
+        client.streaming_reqs = set()
+        client.core_engines = [bytes([i]) for i in range(8)]
+        client.lb_engines = [[0, 0, 0.0] for _ in range(8)]
+        client.client_index = client.current_wave = client.eng_start_index = 0
+        client._ensure_stats_update_task = lambda: None
+        client.get_core_engine_for_request = _single_client_route(
+            DPLBAsyncMPClient.get_core_engine_for_request).__get__(client)
+        client._send_input = AsyncMock(side_effect=RuntimeError("transport failed"))
+        send = _send_with_idle_depth(DPLBAsyncMPClient.add_request_async)
+        req = make_request(1)[0]
+        client._dsv4_pause_mode = "wait"
+        with pytest.raises(RetryableRequestError):
+            await send(client, req)
+        client._send_input.assert_not_awaited()
+        client._dsv4_pause_mode = None
+        with pytest.raises(RuntimeError, match="transport failed"):
+            await send(client, req)
+        assert not client.reqs_in_flight and not sum(client.engine_inflight.values())
+        client.abort_requests_async.assert_awaited_once_with([req.request_id])
+
+    asyncio.run(check())

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """DP-local V4 scheduling for colocated real-KV inference."""
 
+import os
+from functools import cached_property
+
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -17,6 +20,24 @@ class DSV4DecodeScheduler(AsyncScheduler):
     colocated V4 profile has no async KV loads overlapping the waiting queue.
     """
 
+    @cached_property
+    def _idle_hints_enabled(self):
+        # The frontend hooks are installed once at plugin activation.
+        return os.getenv("HCU_VLLM_DSV4_EXACT_DP_LOAD") == "1"
+
+    def _idle_depth(self, req):
+        # Preemption requeues the same Request, but the original idle
+        # wave no longer describes its peers when it resumes.
+        params = req.sampling_params
+        if not params or not params.extra_args or req.num_preemptions:
+            return 0
+        depth = params.extra_args.get(_IDLE_PREFILL)
+        # An explicitly selected scheduler can run without the frontend
+        # hook. In that case no request can carry a trusted depth.
+        if type(depth) is not int or not self._idle_hints_enabled:
+            return 0
+        return depth
+
     def _idle_prefill_only(self, running, waiting):
         # A local queue alone cannot tell whether a peer is decoding.
         # Check the frontend hint for every prompt, including ongoing chunks.
@@ -24,13 +45,9 @@ class DSV4DecodeScheduler(AsyncScheduler):
             return False
         depth = running + waiting
         for req in (*self._inflight_prefills, *self.waiting):
-            params = req.sampling_params
-            if not params or not params.extra_args:
-                return False
             # Core may poll between the two ADD messages. Giving the first
             # prompt a full step here would put it a whole chunk ahead.
-            hint = params.extra_args.get(_IDLE_PREFILL)
-            if type(hint) is not int or hint != depth:
+            if self._idle_depth(req) != depth:
                 return False
         return True
 
@@ -39,12 +56,9 @@ class DSV4DecodeScheduler(AsyncScheduler):
     def _partial_idle_batch(self, waiting):
         if not waiting or waiting != len(self.waiting):
             return False
-        params = next(iter(self.waiting)).sampling_params
-        if not params or not params.extra_args:
-            return False
-        depth = params.extra_args.get(_IDLE_PREFILL)
+        depth = self._idle_depth(next(iter(self.waiting)))
         # At depth one or two the small-chunk budget already bounds skew.
-        return type(depth) is int and depth > 2 and waiting < depth
+        return depth > 2 and waiting < depth
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         running, waiting = self.get_request_counts()

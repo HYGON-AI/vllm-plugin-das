@@ -20,7 +20,17 @@ _MODELS = {
 _entries = {}
 _dp_route = None
 _dp_add = None
+_dp_send = None
+_dp_pause = None
+_dp_resume = None
 _IDLE_PREFILL = "_hcu_dsv4_idle_prefill"
+
+
+def _uses_decode_scheduler(cfg):
+    cls = cfg.scheduler_config.scheduler_cls
+    if isinstance(cls, type):
+        cls = f"{cls.__module__}.{cls.__qualname__}"
+    return cls == "hcu_vllm_das.dsv4_scheduler.DSV4DecodeScheduler"
 
 
 def _idle_rank_depth(engine, count, shortest, longest):
@@ -31,8 +41,7 @@ def _idle_rank_depth(engine, count, shortest, longest):
     if not use_auto(cfg) or cfg.kv_transfer_config is not None:
         return 0
     sched = cfg.scheduler_config
-    if (sched.scheduler_cls != "hcu_vllm_das.dsv4_scheduler.DSV4DecodeScheduler"
-            or not sched.long_prefill_token_threshold_adaptive):
+    if not _uses_decode_scheduler(cfg) or not sched.long_prefill_token_threshold_adaptive:
         return 0
     ranks = len(engine.engine_core.core_engines)
     # Uneven rank depths or dissimilar prompt lengths can leave one rank
@@ -77,6 +86,8 @@ class _IdleBurst:
             loop.call_later(0.012, self._check)
 
     def _check(self):
+        if self.ready.is_set():  # A pause already released this burst.
+            return
         # Rendering can deliver the first one or two long requests well
         # before their peers. Don't start a large HT step on that partial
         # wave and leave the other ranks to trickle through LL during decode.
@@ -96,6 +107,8 @@ class _IdleBurst:
         self._release()
 
     def _release(self):
+        if self.ready.is_set():  # A pause already released this burst.
+            return
         if self.residents and self.count >= 8 and self.tokens >= 8 * 8192 * 2:
             loop = asyncio.get_running_loop()
             remaining = self.drain_deadline - loop.time()
@@ -200,64 +213,161 @@ async def _rollback_dispatch(client, rid, *, already_aborted):
         rank = client.reqs_in_flight.pop(rid, None)
         if rank is not None:
             client.engine_inflight[rank] -= 1
+        if hasattr(client, "streaming_reqs"):
+            client.streaming_reqs.discard(rid)
+
+
+def _send_with_idle_depth(send):
+    """Sanitize the reserved field at the last common ADD, including n > 1."""
+    @wraps(send)
+    async def dispatch(client, request, *, _idle_depth=None):
+        # Parallel sampling submits children directly, outside _add_request.
+        # Only a fresh ADD owns a new rank charge, never a streaming update.
+        direct = _idle_depth is None and request.request_id not in client.reqs_in_flight
+        if (direct and getattr(client, "_dsv4_pause_mode", None) in ("abort", "wait")
+                and not request.abort_immediately):
+            from vllm.exceptions import RetryableRequestError
+            raise RetryableRequestError("Generation is paused. Please retry after it resumes.")
+
+        params = request.sampling_params
+        extra = params.extra_args if params is not None else None
+        if _idle_depth or (extra and _IDLE_PREFILL in extra
+                           and _uses_decode_scheduler(client.vllm_config)):
+            # Never mutate caller-owned parameters or the output processor's copy.
+            request = copy(request)
+            request.sampling_params = copy(params)
+            clean = dict(extra or {})
+            clean.pop(_IDLE_PREFILL, None)
+            if _idle_depth:
+                clean[_IDLE_PREFILL] = _idle_depth
+            request.sampling_params.extra_args = clean or None
+        try:
+            return await send(client, request)
+        except BaseException:
+            # AsyncLLM aborts the parent on fanout failure, but Core cannot
+            # publish a finished notification for an ADD it never received.
+            if direct and _supports_local_dp(client):
+                await _rollback_dispatch(client, request.request_id, already_aborted=False)
+            raise
+
+    return dispatch
+
+
+def _pause_bursts(pause):
+    """Order frontend admissions before the Core pause barrier."""
+    @wraps(pause)
+    async def pause_generation(engine, *, mode="abort", clear_cache=True):
+        if not _supports_local_dp(engine.engine_core) or mode not in ("abort", "wait", "keep"):
+            return await pause(engine, mode=mode, clear_cache=clear_cache)
+
+        previous = getattr(engine.engine_core, "_dsv4_pause_mode", None)
+        engine.engine_core._dsv4_pause_mode = mode
+        try:
+            if mode != "keep":
+                pending = getattr(engine, "_dsv4_pending", {})
+                if mode == "abort":
+                    # Only remove requests still owned by the frontend. Core
+                    # aborts already dispatched requests via its own barrier.
+                    states = engine.output_processor.request_states
+                    ids = [rid for rid, state in pending.items()
+                           if states.get(rid) is state
+                           and rid not in engine.engine_core.reqs_in_flight]
+                    if ids:
+                        engine.output_processor.abort_requests(ids, internal=True)
+                burst = getattr(engine, "_dsv4_idle_burst", None)
+                if burst is not None:
+                    engine._dsv4_idle_burst = None
+                    burst.ready.set()
+                # A timer may already have released the burst while the
+                # awakened coroutines have not yet submitted their ADDs.
+                if mode == "wait" and pending:
+                    drained = getattr(engine, "_dsv4_drained", None)
+                    if drained is None:
+                        drained = engine._dsv4_drained = asyncio.Event()
+                    await drained.wait()
+            return await pause(engine, mode=mode, clear_cache=clear_cache)
+        except BaseException:
+            engine.engine_core._dsv4_pause_mode = previous
+            raise
+
+    return pause_generation
+
+
+def _resume_bursts(resume):
+    @wraps(resume)
+    async def resume_generation(engine):
+        result = await resume(engine)
+        if hasattr(engine.engine_core, "_dsv4_pause_mode"):
+            engine.engine_core._dsv4_pause_mode = None
+        return result
+
+    return resume_generation
 
 
 def _align_idle_burst(add):
     """Delay only the EngineCore send, keeping AsyncLLM admission and abort visible."""
+    from vllm.exceptions import RetryableRequestError
     from vllm.v1.engine.async_llm import logger
 
     @wraps(add)
     async def enqueue(engine, request, prompt, parent_req, index, queue):
         client = engine.engine_core
-        if (not _supports_local_dp(client) or parent_req is not None
-                or request.resumable or request.data_parallel_rank is not None
-                or not request.prompt_token_ids or request.priority
-                or request.request_id in client.reqs_in_flight
-                or engine.output_processor.has_request(request.request_id)):
-            return await add(engine, request, prompt, parent_req, index, queue)
-
-        tokens = len(request.prompt_token_ids)
-        burst = getattr(engine, "_dsv4_idle_burst", None)
-        if burst is None:
-            burst = _new_burst(engine, tokens)
-            engine._dsv4_idle_burst = burst
-        if burst is None or (burst.residents and tokens <= 8192):
-            return await add(engine, request, prompt, parent_req, index, queue)
-
-        # Mirror AsyncLLM._add_request up to its first await. Calling add()
-        # again after the wait would register the same request twice.
         rid = request.request_id
         processor = engine.output_processor
+        if (not _supports_local_dp(client) or parent_req is not None
+                or rid in client.reqs_in_flight or processor.has_request(rid)):
+            return await add(engine, request, prompt, parent_req, index, queue)
+
+        mode = getattr(client, "_dsv4_pause_mode", None)
+        if mode in ("abort", "wait"):
+            raise RetryableRequestError("Generation is paused. Please retry after it resumes.")
+
+        burst = None
+        if (mode is None and not request.resumable and request.data_parallel_rank is None
+                and request.prompt_token_ids and not request.priority):
+            tokens = len(request.prompt_token_ids)
+            burst = getattr(engine, "_dsv4_idle_burst", None)
+            if burst is None:
+                burst = engine._dsv4_idle_burst = _new_burst(engine, tokens)
+            elif burst.residents and tokens <= 8192:
+                burst = None
+
+        # Mirror AsyncLLM._add_request up to its first await. Immediate
+        # submissions need the same admission and rollback as delayed ones.
         engine.check_admission(request_id=rid)
         processor.add_request(request, prompt, parent_req, index, queue)
         state = processor.request_states[rid]
+        pending = None
+        dispatching = False
         try:
-            await burst.wait(tokens, queue)
-        except BaseException:
-            if processor.request_states.get(rid) is state:
-                processor.abort_requests((rid,), internal=True)
-            raise
-        if processor.request_states.get(rid) is not state:
-            return  # Already aborted, possibly with a new request using this ID.
-        if queue.ready.is_set():  # Engine failure while waiting.
-            processor.abort_requests((rid,), internal=True)
-            return
+            if burst is not None:
+                pending = getattr(engine, "_dsv4_pending", None)
+                if pending is None:
+                    pending = engine._dsv4_pending = {}
+                pending[rid] = state
+                await burst.wait(tokens, queue)
+                if processor.request_states.get(rid) is not state:
+                    return
+                if queue.ready.is_set():  # Engine failure while waiting.
+                    processor.abort_requests((rid,), internal=True)
+                    return
 
-        try:
-            # SamplingParams.extra_args is carried by the existing Core wire.
-            # Never change the caller's request or the output processor's params.
-            if burst.rank_depth and request.sampling_params is not None:
-                request = copy(request)
-                params = request.sampling_params = copy(request.sampling_params)
-                params.extra_args = {**(params.extra_args or {}), _IDLE_PREFILL: burst.rank_depth}
-            await client.add_request_async(request)
+            dispatching = True
+            depth = burst.rank_depth if burst is not None and request.sampling_params else 0
+            await client.add_request_async(request, _idle_depth=depth)
         except BaseException:
             current = processor.request_states.get(rid)
             if current is state:
                 processor.abort_requests((rid,), internal=True)
-            if current is None or current is state:
+            if dispatching and (current is None or current is state):
                 await _rollback_dispatch(client, rid, already_aborted=current is None)
             raise
+        finally:
+            if pending is not None and pending.get(rid) is state:
+                del pending[rid]
+                if not pending and (drained := getattr(engine, "_dsv4_drained", None)):
+                    engine._dsv4_drained = None
+                    drained.set()
         if engine.log_requests:
             logger.info("Added request %s.", rid)
 
@@ -407,7 +517,10 @@ def check_health():
         from vllm.v1.engine.core_client import DPLBAsyncMPClient
         from vllm.v1.engine.async_llm import AsyncLLM
         if (DPLBAsyncMPClient.get_core_engine_for_request is not _dp_route
-                or AsyncLLM._add_request is not _dp_add):
+                or AsyncLLM._add_request is not _dp_add
+                or AsyncLLM.pause_generation is not _dp_pause
+                or AsyncLLM.resume_generation is not _dp_resume
+                or DPLBAsyncMPClient.add_request_async is not _dp_send):
             raise ExtensionCommitError("Lost V4 decode DP routing")
     registry = _registry()
     for name, (_, cls) in _MODELS.items():
@@ -417,7 +530,7 @@ def check_health():
 
 
 def activate(context):
-    global _dp_route, _dp_add
+    global _dp_route, _dp_add, _dp_send, _dp_pause, _dp_resume
     if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("V4 decode must be explicitly selected")
     if (dsv4_prefill.ENTRY in context.requested_extensions
@@ -436,6 +549,12 @@ def activate(context):
         if os.getenv("HCU_VLLM_DSV4_EXACT_DP_LOAD") == "1":
             from vllm.v1.engine.core_client import DPLBAsyncMPClient
             from vllm.v1.engine.async_llm import AsyncLLM
+            _dp_send = _send_with_idle_depth(DPLBAsyncMPClient.add_request_async)
+            DPLBAsyncMPClient.add_request_async = _dp_send
+            _dp_pause = _pause_bursts(AsyncLLM.pause_generation)
+            AsyncLLM.pause_generation = _dp_pause
+            _dp_resume = _resume_bursts(AsyncLLM.resume_generation)
+            AsyncLLM.resume_generation = _dp_resume
             _dp_add = _align_idle_burst(AsyncLLM._add_request)
             AsyncLLM._add_request = _dp_add
             _dp_route = _single_client_route(DPLBAsyncMPClient.get_core_engine_for_request)
