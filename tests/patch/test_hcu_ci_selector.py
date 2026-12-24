@@ -96,6 +96,14 @@ def test_selector_configuration_is_valid() -> None:
             "relative": "Qwen/Qwen3-4B",
         }
     ]
+    deepseek_requirements = jobs["deepseek-tp-ep"]["requirements"]
+    assert deepseek_requirements == [
+        {
+            "kind": "model",
+            "env": "VLLM_HCU_DEEPSEEK_R1_CHANNEL_INT8_MODEL",
+            "relative": "hygon/DeepSeek-R1-0528-Channel-INT8-w8a8",
+        }
+    ]
 
 
 def test_v0281_contract_job_deselects_v0251_only_bootstrap_tests() -> None:
