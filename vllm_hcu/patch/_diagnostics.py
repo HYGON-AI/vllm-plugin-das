@@ -144,6 +144,23 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
         return builtins.BaseExceptionGroup(display_path(exc.message), children)
     if isinstance(exc, OSError) and not _unsafe_type(exc):
         return _copy_os_error(exc, ancestors)
+    # Dynamo constructors record statistics and may require arguments that
+    # aren't in args. Avoid both __init__ and copy.copy's pickle constructor.
+    # Do not import torch during plugin discovery.
+    if not _unsafe_type(exc) and any(
+        cls.__module__ == "torch._dynamo.exc" for cls in type(exc).__mro__
+    ):
+        error = BaseException.__new__(type(exc), *(_display_arg(arg) for arg in exc.args))
+        for key, value in vars(exc).items():
+            if key == "__notes__":
+                continue
+            if key == "inner_exception" and isinstance(value, BaseException):
+                if id(value) not in ancestors:
+                    value = safe_cause(value, _ancestors=ancestors)
+            elif key in ("msg", "message", "backend_name") and isinstance(value, str):
+                value = display_path(value)
+            vars(error)[key] = value
+        return error
     # If only the traceback or a nested cause needs cleaning, preserve
     # application exception classes and fields that cannot be inferred from args.
     if not _unsafe_type(exc) and not isinstance(exc, (NameError, AttributeError, SyntaxError)):

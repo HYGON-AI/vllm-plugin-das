@@ -894,3 +894,147 @@ def test_url_error_keeps_nested_dns_failure():
     assert error.args[0] is error.reason
     assert TARGET_MODULE not in str(error) and "cannot resolve" in str(error)
     assert failure.reason is original and TARGET_MODULE in str(original)
+
+
+@pytest.mark.parametrize("signal", ["asyncio", "future", "interrupt", "exit", "mixed", "group", "nested"])
+def test_cancelled_spec_probe_can_be_retried(monkeypatch, signal):
+    import asyncio
+    from concurrent.futures import CancelledError
+
+    if signal in ("mixed", "group", "nested") and not hasattr(builtins, "BaseExceptionGroup"):
+        pytest.skip("requires Python 3.11")
+    cancelled = {
+        "group": None,
+        "nested": None,
+        "mixed": None,
+        "asyncio": asyncio.CancelledError(),
+        "future": CancelledError(),
+        "interrupt": KeyboardInterrupt(),
+        "exit": SystemExit(3),
+    }[signal]
+    if signal == "mixed":
+        cancelled = builtins.BaseExceptionGroup(
+            "probe", [asyncio.CancelledError(), ImportError(TARGET_MODULE)]
+        )
+    if signal in ("group", "nested"):
+        cancelled = builtins.ExceptionGroup("cancel", [CancelledError()])
+        if signal == "nested":
+            cancelled = builtins.ExceptionGroup("outer", [CancelledError(), cancelled])
+    target = "_hcu_cancelled_spec_probe"
+    registry = PatchRegistry()
+    coordinator = ExactImportCoordinator(registry=registry)
+    applied = []
+
+    class Finder:
+        first = True
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != "_hcu_cancelled_spec_probe":
+                return None
+            if self.first:
+                self.first = False
+                raise cancelled
+            return importlib.util.spec_from_loader(fullname, self)
+
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            module.ready = True
+
+    monkeypatch.setattr(sys, "meta_path", [Finder(), *sys.meta_path])
+    coordinator.register_callback(PATCH_ID, target, applied.append)
+    coordinator.install()
+    try:
+        before = registry.get(PATCH_ID)
+        with pytest.raises(type(cancelled)) as caught:
+            importlib.util.find_spec(target)
+        if signal == "mixed":
+            assert isinstance(caught.value.exceptions[0], asyncio.CancelledError)
+            assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+        else:
+            assert caught.value is cancelled
+        assert registry.get(PATCH_ID) == before
+        assert target not in sys.modules and not applied
+        module = importlib.import_module(target)
+        assert module.ready and applied == [module]
+        assert registry.get(PATCH_ID).status.value == "applied"
+    finally:
+        coordinator.uninstall()
+        sys.modules.pop(target, None)
+
+
+@pytest.mark.parametrize("mode", ["plain", "frame", "message"])
+def test_dynamo_failure_keeps_state_without_counting_twice(mode, monkeypatch):
+    import inspect
+
+    torch = pytest.importorskip("torch")
+    from torch._dynamo.exc import BackendCompilerFailed, Unsupported
+    from torch._dynamo.utils import counters
+
+    label = TARGET_MODULE if mode == "message" else "provider"
+    filename = "/amd/probe.py" if mode == "frame" else "/public/probe.py"
+    namespace = {}
+    exec(compile("def apply(): return callback()", filename, "exec"), namespace)
+    message = f"unsupported {label}"
+    options = {"gb_type": "example", "skip_frame": True}
+    params = inspect.signature(Unsupported).parameters
+    monkeypatch.setitem(counters, "unimplemented", counters["unimplemented"].copy())
+    stats = counters["unimplemented"]
+    before = sum(stats.values())
+    failure = Unsupported(message, **{k: v for k, v in options.items() if k in params})
+    # Exercise the control fields on runtimes predating these constructor options.
+    for key, value in options.items():
+        if key not in params:
+            setattr(failure, key, value)
+
+    def unsupported():
+        raise failure
+
+    namespace["callback"] = unsupported
+    with pytest.raises(Unsupported) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, namespace["apply"], registry=PatchRegistry())
+    error = caught.value
+    assert error.skip_frame is True and error.gb_type == "example"
+    assert sum(stats.values()) == before + 1
+    assert message in str(failure)
+    assert TARGET_MODULE not in "".join(traceback.format_exception(error))
+
+    def failing_backend(gm, example_inputs):
+        raise ValueError(f"bad shape: {label}")
+
+    compiled = torch.compile(lambda x: x + 1, backend=failing_backend, fullgraph=True)
+    namespace["callback"] = lambda: compiled(torch.ones(1))
+    with pytest.raises(BackendCompilerFailed) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, namespace["apply"], registry=PatchRegistry())
+    error = caught.value
+    assert error.backend_name == "failing_backend"
+    assert isinstance(error.inner_exception, ValueError)
+    assert TARGET_MODULE not in str(error.inner_exception)
+    rendered = "".join(traceback.format_exception(error))
+    assert "bad shape" in rendered and TARGET_MODULE not in rendered
+    assert "/amd/probe.py" not in rendered
+
+
+@pytest.mark.skipif(not hasattr(builtins, "ExceptionGroup"), reason="requires Python 3.11")
+def test_cancel_and_real_finder_error_still_latch(monkeypatch):
+    from concurrent.futures import CancelledError
+
+    registry = PatchRegistry()
+    coordinator = ExactImportCoordinator(registry=registry)
+    target = "_hcu_probe_error"
+    coordinator.register_callback(PATCH_ID, target, lambda module: None)
+
+    def fail(*args):
+        raise builtins.ExceptionGroup("probe", [CancelledError(), ImportError("missing")])
+
+    monkeypatch.setattr(coordinator, "_find_delegate_spec", fail)
+    coordinator.install()
+    try:
+        with pytest.raises(builtins.ExceptionGroup):
+            importlib.util.find_spec(target)
+        assert registry.get(PATCH_ID).status.value == "failed"
+        with pytest.raises(RuntimeError, match="probe"):
+            importlib.import_module(target)
+    finally:
+        coordinator.uninstall()

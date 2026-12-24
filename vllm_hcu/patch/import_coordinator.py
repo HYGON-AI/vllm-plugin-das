@@ -14,6 +14,7 @@ fatal.  A process restart is the supported way to obtain a fresh import graph.
 
 from __future__ import annotations
 
+import builtins
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -21,6 +22,7 @@ import importlib.util
 import sys
 import threading
 from collections.abc import Iterator, Sequence
+from concurrent.futures import CancelledError as FutureCancelledError
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -35,6 +37,18 @@ ModuleCallback = Callable[[ModuleType], None]
 ModuleFactory = Callable[[], ModuleType]
 ModuleReplacement = str | ModuleType | ModuleFactory
 LateReplacementPolicy = Literal["fail", "replace"]
+
+
+def _only_cancellations(error: Exception) -> bool:
+    """A real finder error anywhere in an ExceptionGroup must still latch."""
+    pending = [error]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, getattr(builtins, "ExceptionGroup", ())):
+            pending.extend(current.exceptions)
+        elif not isinstance(current, FutureCancelledError):
+            return False
+    return True
 
 
 class ImportAction(str, Enum):
@@ -419,8 +433,11 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         try:
             spec = self._find_delegate_spec(fullname, path, target)
         except BaseException as exc:
-            self._module_load_failed(fullname, exc)
-            check_failure(exc)
+            # A cancelled probe has not run the loader or the callback.
+            if isinstance(exc, Exception) and not _only_cancellations(exc):
+                self._module_load_failed(fullname, exc)
+            if isinstance(exc, (Exception, getattr(builtins, "BaseExceptionGroup", ()))):
+                check_failure(exc)
             raise
         if spec is None:
             return None
