@@ -25,7 +25,13 @@ def model_architectures(vllm_config: object | None) -> tuple[str, ...]:
 
 
 def is_deepseek_v4(vllm_config: object | None) -> bool:
-    return "DeepseekV4ForCausalLM" in model_architectures(vllm_config)
+    # DeepSeek V4.1 keeps the same sparse-MLA/PCP contract as V4.  Its
+    # multimodal checkpoint uses a different public architecture name, so the
+    # shared runtime predicates must admit both names.
+    return not {
+        "DeepseekV4ForCausalLM",
+        "DeepseekV41ForCausalLM",
+    }.isdisjoint(model_architectures(vllm_config))
 
 
 def is_dspark_enabled(vllm_config: object | None) -> bool:

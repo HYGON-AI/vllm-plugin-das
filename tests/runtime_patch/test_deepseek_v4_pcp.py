@@ -11,6 +11,7 @@ import torch
 from vllm_hcu.model_executor.layers.attention.pcp import (
     effective_pcp_world_size, replicated_mtp_batch_scope,
 )
+from vllm_hcu.deepseek_v4_runtime import is_deepseek_v4
 from vllm_hcu.patch.platform.core_fix.patch_vllm_config import _validate_hcu_pcp_scope
 from vllm_hcu.patch.worker.core_fix import patch_deepseek_v4_pcp as patch
 from vllm_hcu.v1.glm53_pcp import (
@@ -22,7 +23,17 @@ from tests.runtime_patch.test_glm52_pcp_runner import _config, pcp_runner_module
 
 
 @pytest.mark.parametrize("architecture", [
-    "DeepseekV4ForCausalLM", "DeepSeekV4MTPModel",
+    "DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM",
+])
+def test_v4_runtime_predicate_admits_v41_multimodal_architecture(architecture):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(architectures=[architecture])
+    )
+    assert is_deepseek_v4(config)
+
+
+@pytest.mark.parametrize("architecture", [
+    "DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM", "DeepSeekV4MTPModel",
 ])
 @pytest.mark.parametrize("pcp", [2, 4, 8])
 @pytest.mark.parametrize("draft_tokens", [0, 1, 2, 3])
@@ -37,7 +48,7 @@ def test_v4_pcp_config_accepts_full_kv_and_native_mtp(
 
 
 @pytest.mark.parametrize("architecture", [
-    "DeepseekV4ForCausalLM", "DeepSeekV4MTPModel",
+    "DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM", "DeepSeekV4MTPModel",
 ])
 @pytest.mark.parametrize("overrides", [
     {"dcp": 2}, {"dp": 2}, {"pp": 2}, {"enforce_eager": False},
@@ -57,12 +68,34 @@ def test_v4_rejects_unsupported_pcp_without_affecting_pcp_one(
 
 
 @pytest.mark.parametrize("architecture", [
-    "DeepseekV4ForCausalLM", "DeepSeekV4MTPModel",
+    "DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM", "DeepSeekV4MTPModel",
 ])
 def test_v4_interleaved_cache_is_rejected(architecture):
     config = _make_pcp_config(architecture=architecture)
     config.parallel_config.cp_kv_cache_interleave_size = 2
     with pytest.raises(ValueError, match="Full KV"):
+        _validate_hcu_pcp_scope(config)
+
+
+def test_v41_multimodal_pcp_is_admitted_by_the_hcu_scope():
+    """The native V4.1 VL outer model is valid on the existing PCP path."""
+    config = _make_pcp_config(
+        architecture="DeepseekV41ForCausalLM",
+        pcp=8,
+        tp=1,
+        multimodal=True,
+    )
+    assert _validate_hcu_pcp_scope(config) is True
+
+
+def test_v4_multimodal_pcp_remains_rejected():
+    """The V4 text model has no validated vision outer model."""
+    config = _make_pcp_config(
+        architecture="DeepseekV4ForCausalLM",
+        pcp=8,
+        multimodal=True,
+    )
+    with pytest.raises(ValueError, match="multimodal"):
         _validate_hcu_pcp_scope(config)
 
 

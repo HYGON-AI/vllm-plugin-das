@@ -767,8 +767,11 @@ class HCUPlatform(Platform):
         architectures = set(getattr(model_config, "architectures", ()) or ())
         hf_config = getattr(model_config, "hf_config", None)
         compress_ratios = getattr(hf_config, "compress_ratios", ()) or ()
-        if "DeepseekV4ForCausalLM" in architectures and cache_config is not None:
-            # DeepSeek-V4's sparse MLA and indexer backends require 256-token
+        if architectures.intersection(
+            {"DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM"}
+        ) and cache_config is not None:
+            # DeepSeek-V4/V4.1 sparse MLA and indexer backends require
+            # 256-token
             # kernel blocks. Its compressed cache additionally requires the
             # manager block to be divisible by every compression ratio.
             compressor_alignment = 256
@@ -784,7 +787,7 @@ class HCUPlatform(Platform):
                     * compressor_alignment
                 )
                 logger.warning(
-                    "DeepSeek-V4 sparse backends and compressor ratios require "
+                    "DeepSeek-V4/V4.1 sparse backends and compressor ratios require "
                     "a kv cache block size divisible by %d; overriding %d "
                     "with %d.",
                     compressor_alignment,

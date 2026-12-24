@@ -175,6 +175,11 @@ _DSA_LAYER_SPLIT_ARCHITECTURES = frozenset(
         # the config capability check below, as in SGLang's is_deepseek_dsa.
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
+        # DeepSeek V4.1's multimodal outer model still exposes the same
+        # sparse-MLA indexer contract as the text V4 family.  Layer Split is
+        # applied to the language-model KV cache after the vision embeddings
+        # have been merged, so the VL wrapper does not change ownership.
+        "DeepseekV41ForCausalLM",
         "GlmMoeDsaForCausalLM",
         "HYV4ForCausalLM",
     }
@@ -267,23 +272,25 @@ def _dsa_capability_error(model_config: Any | None) -> str:
     return "the HCU DSA runtime capability is unavailable"
 
 
-def _require_pd_prefill_worker(vllm_config: Any) -> None:
-    """Only a PD-disaggregated prefill worker may split DSA cache layers.
+def _require_layer_split_worker(vllm_config: Any) -> None:
+    """Allow standalone PCP or the P side of a PD deployment.
 
-    Mirrors SGLang ``model_hook`` (``disaggregation_mode == "prefill"``): a
-    worker that also decodes reads every layer's cache on every step, so the
-    owner broadcast would run per layer per decode step over the whole layer
-    pool. The decode worker receives full per-layer cache via KV transfer.
+    A single-node PCP worker has no KV transfer config and can use Layer Split
+    entirely through the PCP owner broadcast.  In a PD deployment, only the P
+    worker may use the split layout.  A consumer or a bidirectional worker
+    reads every layer's cache locally during decode and cannot use the owner
+    broadcast layout safely.
     """
     kv_transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer is None:
+        return
     kv_role = getattr(kv_transfer, "kv_role", None)
     if kv_role != "kv_producer":
         raise ValueError(
-            "enable_dsa_cache_layer_split is only supported on a "
-            "PD-disaggregated prefill worker (--kv-transfer-config with "
-            f"kv_role='kv_producer'); got kv_role={kv_role!r}. Workers that "
-            "also run decode require full local DSA cache; drop "
-            "--enable-dsa-cache-layer-split."
+            "enable_dsa_cache_layer_split is supported on a standalone PCP "
+            "worker or a PD prefill worker with kv_role='kv_producer'; got "
+            f"kv_role={kv_role!r}. Consumers and workers that also run "
+            "decode require full local DSA cache."
         )
 
 
@@ -291,8 +298,8 @@ def validate_dsa_cache_layer_split(vllm_config: Any) -> None:
     """Raise if the flag is on but SGLang prerequisites fail.
 
     Mirrors SGLang ``server_args`` / ``model_hook`` checks for
-    ``--enable-dsa-cache-layer-split``: PD prefill worker, Prefill-CP > 1,
-    no pipeline parallel, and an HCU-supported DSA MLA capability
+    ``--enable-dsa-cache-layer-split``: standalone PCP or PD prefill worker,
+    Prefill-CP > 1, no pipeline parallel, and an HCU-supported DSA MLA capability
     (architecture + ``index_topk`` + MLA runtime).
     """
     if not is_dsa_cache_layer_split_requested(vllm_config):
@@ -315,7 +322,7 @@ def validate_dsa_cache_layer_split(vllm_config: Any) -> None:
             "enable_dsa_cache_layer_split does not support "
             f"pipeline_parallel_size > 1 (got {pp})."
         )
-    _require_pd_prefill_worker(vllm_config)
+    _require_layer_split_worker(vllm_config)
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None:
         raise ValueError(
@@ -332,8 +339,8 @@ def validate_dsa_cache_layer_split(vllm_config: Any) -> None:
             "enable_dsa_cache_layer_split requires "
             "prefill_context_parallel_size <= num_hidden_layers "
             f"(got pcp={pcp}, num_hidden_layers={total_layers}); "
-            "PCP ranks with an empty owned range cannot register Mooncake "
-            "KV tensors."
+            "PCP ranks with an empty owned range cannot register split KV "
+            "tensors."
         )
     _require_unsplittable_manager_block(vllm_config)
 

@@ -226,6 +226,7 @@ def apply_to_module(module: ModuleType) -> bool:
         architectures = model_architectures(vllm_config)
         is_native_deepseek_v4 = not {
             "DeepseekV4ForCausalLM",
+            "DeepseekV41ForCausalLM",
             "DeepSeekV4MTPModel",
         }.isdisjoint(architectures)
         # init_vllm_registered_model installs the inner text config while
