@@ -6,9 +6,11 @@ import builtins
 import importlib
 import linecache
 import re
+from configparser import NoSectionError
 from itertools import islice
 from json import JSONDecodeError
 from types import ModuleType, TracebackType
+from zipimport import ZipImportError
 
 _BACKEND = re.compile(
     # Keep device indices and exception suffixes when masking a leading backend label.
@@ -37,7 +39,7 @@ def _unsafe_type(exc: BaseException) -> bool:
     return bool(_BACKEND.search(f"{cls.__module__}.{cls.__qualname__}"))
 
 
-def _compatible_error(exc: Exception) -> Exception:
+def _compatible_error(exc: BaseException) -> BaseException:
     # Custom constructors may require state not present in args. Keep a
     # catchable built-in category without running another custom constructor.
     message = display_path(exc)
@@ -49,10 +51,12 @@ def _compatible_error(exc: Exception) -> Exception:
                 return cls(message)
             except (TypeError, ValueError):
                 continue
+    if not isinstance(exc, Exception):
+        return BaseException(message)
     return RuntimeError(message)
 
 
-def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
+def _copy_error(exc: BaseException, ancestors: set[int]) -> BaseException:
     """Rebuild each visible exception with safe frames and sanitized notes."""
     try:
         error = _rebuild_error(exc, ancestors)
@@ -80,16 +84,18 @@ def _copy_error(exc: Exception, ancestors: set[int]) -> Exception:
     return error
 
 
-def _rebuild_error(exc: Exception, ancestors: set[int]) -> Exception:
-    if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
+def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
+    if isinstance(exc, getattr(builtins, "BaseExceptionGroup", ())):
         children = [safe_cause(child, _ancestors=ancestors) for child in exc.exceptions]
         if not _unsafe_type(exc) and not _BACKEND.search(exc.message):
             return exc.derive(children)
-        return builtins.ExceptionGroup(display_path(exc.message), children)
+        return builtins.BaseExceptionGroup(display_path(exc.message), children)
     # Keep the closest built-in category for backend-defined exceptions.
     kind = type(exc)
     if _unsafe_type(exc):
         kind = next(cls for cls in kind.__mro__ if cls.__module__ == "builtins")
+    if not isinstance(exc, Exception):
+        return kind(*(_display_arg(arg) for arg in exc.args))
     # Codec offsets index the original bytes or text. Replacing a label in
     # that payload changes the offending character (and can turn bytes into str).
     if isinstance(exc, (UnicodeDecodeError, UnicodeEncodeError)):
@@ -111,6 +117,11 @@ def _rebuild_error(exc: Exception, ancestors: set[int]) -> Exception:
         text = display_path(exc.text) if exc.text is not None else None
         location = (filename, exc.lineno, exc.offset, text, exc.end_lineno, exc.end_offset)
         return kind(message, location)
+    if isinstance(exc, NoSectionError):
+        # The constructor formats the section name, not the rendered message.
+        return NoSectionError(display_path(exc.section))
+    if isinstance(exc, ZipImportError):
+        return ZipImportError(display_path(exc), name=exc.name, path=exc.path)
     if isinstance(exc, ImportError):
         kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
         return kind(display_path(exc), name=exc.name, path=exc.path)
@@ -148,14 +159,14 @@ def _visible_cause(exc: BaseException) -> BaseException | None:
     return None if exc.__suppress_context__ else exc.__context__
 
 
-def _clean_error(exc: Exception, ancestors: set[int] | None) -> Exception:
+def _clean_error(exc: BaseException, ancestors: set[int] | None) -> BaseException:
     # Detach every visible link. An implicit context would be overwritten
     # when raising inside an except block, so make it an explicit cause.
     seen = set(ancestors or ())
     seen.add(id(exc))
     head = tail = _copy_error(exc, seen)
     cause = _visible_cause(exc)
-    while isinstance(cause, Exception) and id(cause) not in seen:
+    while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
         tail.__cause__ = _copy_error(cause, seen)
         tail = tail.__cause__
@@ -182,8 +193,6 @@ def _unsafe_frame(tb: TracebackType) -> bool:
 
 def safe_cause(exc: BaseException, *, _ancestors: set[int] | None = None) -> BaseException:
     """Check visible causes, nested groups, notes and frame names before logging."""
-    if not isinstance(exc, Exception):
-        return exc
     pending = [exc]
     seen: set[int] = set()
     while pending:
@@ -217,7 +226,7 @@ def safe_cause(exc: BaseException, *, _ancestors: set[int] | None = None) -> Bas
             _BACKEND.search(str(note)) for note in getattr(current, "__notes__", ())
         ):
             return _clean_error(exc, _ancestors)
-        if isinstance(current, getattr(builtins, "ExceptionGroup", ())):
+        if isinstance(current, getattr(builtins, "BaseExceptionGroup", ())):
             pending.extend(current.exceptions)
         cause = _visible_cause(current)
         if cause is not None:
