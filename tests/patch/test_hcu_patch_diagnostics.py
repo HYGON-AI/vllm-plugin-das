@@ -1701,3 +1701,53 @@ def test_patch_traceback_checks_current_source(tmp_path, monkeypatch, case):
             assert filename not in rendered
     finally:
         linecache.cache.pop(filename, None)
+
+
+@pytest.mark.parametrize("case", ["updated", "neutral", "refresh_failure"])
+def test_dynamo_lazy_stack_checks_current_source(tmp_path, monkeypatch, case):
+    import linecache
+
+    pytest.importorskip("torch")
+    from torch._dynamo.exc import Unsupported, augment_exc_message
+    from torch._dynamo.utils import counters
+
+    monkeypatch.setitem(counters, "unimplemented", counters["unimplemented"].copy())
+    path = tmp_path / "model.py"
+    filename = str(path)
+    source = "def forward():\n    return 1  # "
+    path.write_text(source + "old\n", encoding="utf-8")
+    assert "old" in linecache.getline(filename, 2)
+    detail = "current source" if case == "neutral" else TARGET_MODULE
+    path.write_text(source + detail + "\ndef compile_fn():\n    raise failure\n", encoding="utf-8")
+    failure = Unsupported("shape")
+    frame = traceback.FrameSummary(filename, 2, "forward", lookup_line=False)
+    failure.real_stack = [frame]
+    compile_fn = runpy.run_path(filename, init_globals={"failure": failure})["compile_fn"]
+    checkcache = linecache.checkcache
+
+    def fail_refresh(name=None):
+        if name == filename:
+            raise OSError(TARGET_MODULE)
+        return checkcache(name)
+
+    try:
+        with monkeypatch.context() as scoped:
+            if case == "refresh_failure":
+                scoped.setattr(linecache, "checkcache", fail_refresh)
+            with pytest.raises(Unsupported) as caught:
+                run_patch(PATCH_ID, TARGET_MODULE, compile_fn, registry=PatchRegistry())
+        # The renderer may validate the source again after the initial scan.
+        checkcache(filename)
+        augment_exc_message(caught.value)
+        rendered = str(caught.value)
+        assert "shape" in rendered and "forward" in rendered
+        assert TARGET_MODULE not in rendered
+        assert failure.real_stack[0] is frame
+        if case == "neutral":
+            assert "current source" in rendered
+        elif case == "updated":
+            assert display_path(detail) in rendered
+        else:
+            assert "return 1" not in rendered
+    finally:
+        linecache.cache.pop(filename, None)
