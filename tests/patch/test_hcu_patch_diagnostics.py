@@ -1564,3 +1564,78 @@ def test_dynamo_neutral_wrapper_masks_inner_paths(field):
     rendered = str(cleaned) + "".join(traceback.format_list(cleaned.inner_exception.real_stack))
     assert TARGET_MODULE not in rendered and "<backend>" in rendered
     assert TARGET_MODULE in str(vars(inner))
+
+
+@pytest.mark.parametrize("field", ["minifier_path", "buck_command", "record_filename"])
+@pytest.mark.parametrize("worker", [False, True])
+def test_broken_dynamo_detail_preserves_import_failure(field, worker):
+    class BrokenDetail:
+        calls = 0
+
+        def __str__(self):
+            self.calls += 1
+            raise RuntimeError(f"{TARGET_MODULE} formatting failed")
+
+    original = ImportError("missing provider", name="test.provider")
+    detail = BrokenDetail()
+    setattr(original, field, detail)
+
+    def fail():
+        raise original
+
+    if worker:
+        with patch("importlib.import_module", side_effect=original):
+            with pytest.raises(PatchCompatibilityError) as caught:
+                load_exact_module(TARGET_MODULE, None)
+        error = caught.value.__cause__
+    else:
+        registry = PatchRegistry()
+        with pytest.raises(ImportError) as caught:
+            run_patch(PATCH_ID, TARGET_MODULE, fail, registry=registry)
+        error = caught.value
+        assert "ImportError" in registry.get(PATCH_ID).failure_reason
+    assert isinstance(error, ImportError) and error.name == "test.provider"
+    assert str(error) == "missing provider"
+    assert getattr(error, field) == "<unprintable diagnostic>"
+    assert getattr(original, field) is detail and detail.calls == 1
+    rendered = "".join(traceback.format_exception(caught.value))
+    assert TARGET_MODULE not in rendered and "formatting failed" not in rendered
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_rebuilt_inner_preserves_dynamo_details(broken):
+    pytest.importorskip("torch")
+    from torch._dynamo.exc import BackendCompilerFailed, augment_exc_message
+
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    class BrokenCommand:
+        def __format__(self, spec):
+            raise ValueError(f"{TARGET_MODULE} formatting failed")
+
+    inner = ValueError(f"{TARGET_MODULE} invalid shape")
+    inner.minifier_path = Path("repro.py")
+    inner.buck_command = BrokenCommand() if broken else "run repro"
+    inner.record_filename = "trace.pkl"
+    cleaned = safe_cause(BackendCompilerFailed(len, inner, None))
+    copy = cleaned.inner_exception
+    assert copy.minifier_path == inner.minifier_path
+    assert copy.record_filename == "trace.pkl"
+    command = "<unprintable diagnostic>" if broken else "run repro"
+    assert copy.buck_command == command
+    augment_exc_message(cleaned)
+    rendered = str(cleaned)
+    assert "invalid shape" in rendered and "repro.py" in rendered and command in rendered
+    assert TARGET_MODULE not in rendered
+
+
+def test_safe_dynamo_path_does_not_rebuild_unrelated_failure():
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    error = ValueError("shape")
+    error.minifier_path = Path("repro.py")
+    assert safe_cause(error) is error
+    error.minifier_path = Path(TARGET_MODULE) / "repro.py"
+    cleaned = safe_cause(error)
+    assert cleaned.minifier_path == display_path(error.minifier_path)
+    assert TARGET_MODULE in str(error.minifier_path)
