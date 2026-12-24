@@ -16,7 +16,7 @@ from ._common import (
 )
 
 TARGET_MODULE = "vllm.models.deepseek_v4.amd.model"
-PATCH_ID = "worker.core_fix.deepseek_v4_hcu.load_weights_scale_remap"
+PATCH_ID = "worker.core_fix.deepseek_v4_amd.load_weights_scale_remap"
 TARGET_SYMBOL = f"{TARGET_MODULE}.DeepseekV4Model.load_weights"
 _CLASS_MARKER = "_vllm_hcu_deepseek_v4_load_weights_applied"
 _WRAPPER_MARKER = "_vllm_hcu_deepseek_v4_load_weights_wrapper"
@@ -29,9 +29,9 @@ def _scale_alias(name: str) -> str | None:
 
 
 def apply_to_module(module: ModuleType) -> bool:
-    target_model = load_exact_module(TARGET_MODULE, module)
+    hcu_model = load_exact_module(TARGET_MODULE, module)
     model_class = require_class(
-        target_model,
+        hcu_model,
         "DeepseekV4Model",
         f"{TARGET_MODULE}.DeepseekV4Model",
     )
@@ -52,7 +52,7 @@ def apply_to_module(module: ModuleType) -> bool:
     @functools.wraps(original)
     def hcu_load_weights(self, weights):
         # The official causal-model mapper deliberately emits `*_scale_inv`
-        # for DeepSeek-V4 FP8 checkpoints. Its nested AMD model loader then
+        # for DeepSeek-V4 FP8 checkpoints. Its nested HCU model loader then
         # performs all stacked/expert mappings and looks the resulting name up
         # in `dict(self.named_parameters())`. Channel-FP8 parameters instead
         # register `*_scale`. Publish aliases only for that lookup so every
