@@ -2,6 +2,7 @@
 """Rank-local V4 queries with globally ordered, replicated compressed KV."""
 from copy import copy
 from functools import cache
+from inspect import signature
 from types import MethodType
 
 import torch
@@ -21,7 +22,7 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 
-from ..environment import _flag
+from ..environment import _flag, optional_custom_ops_allowed
 from ..hy4_constructor import bind_constructor
 
 
@@ -178,6 +179,10 @@ def _restore_pair(main, index, restore):
 def _restore_bundle(kv, main, index, restore):
     # Reinterpret BF16 pairs and FP32 scores as 32-bit words. No cast,
     # reduction or arithmetic is allowed on the payload.
+    # BF16 views need aligned pairs for the reinterpretation. Never change
+    # the number of collectives based on a rank-local storage layout.
+    if kv.stride(-1) != 1 or kv.storage_offset() % 2 or kv.stride(0) % 2:
+        kv = kv.clone(memory_format=torch.contiguous_format)
     tensors = (kv, main) if index is None else (kv, main, index)
     words = tuple(t.view(torch.int32) for t in tensors)
     packed = restore(torch.cat(words, dim=-1))
@@ -272,13 +277,16 @@ def _forward_mqa(device):
 
 
 def _direct_prefill(forward):
-    from hcu_adapter.kernels.mla_sparse_prefill_dtk import (
-        can_swap_prefill_output, zero_copy_output_scope,
-    )
+    from hcu_adapter.kernels import mla_sparse_prefill_dtk as mla
 
-    # An older adapter can still serve V4 via the original tiled path.
-    from inspect import signature
-    if "dsv4_direct" not in signature(zero_copy_output_scope).parameters:
+    # Optional adapter ABI. Older releases keep the original tiled path.
+    scope = getattr(mla, "zero_copy_output_scope", None)
+    can_swap = getattr(mla, "can_swap_prefill_output", None)
+    if not callable(scope) or not callable(can_swap):
+        return forward
+    try:
+        signature(scope).bind(None, dsv4_direct=True)
+    except (TypeError, ValueError):
         return forward
 
     def run(self, q, kv, positions, output):
@@ -291,8 +299,8 @@ def _direct_prefill(forward):
                 swa = meta[self.swa_cache_layer.prefix]
                 if (not swa.num_decodes and not swa.num_decode_tokens
                         and swa.num_prefill_tokens == q.shape[0]
-                        and can_swap_prefill_output(output)):
-                    with zero_copy_output_scope(output, dsv4_direct=True):
+                        and can_swap(output)):
+                    with scope(output, dsv4_direct=True):
                         return forward(self, q, kv, positions, output)
         return forward(self, q, kv, positions, output)
 
@@ -312,13 +320,14 @@ class V4Attention(rocm.DeepseekV4ROCMAiterMLAAttention):
         # All ranks must launch collectives in identical order, even when
         # only some have reached the short-context indexer threshold.
         forward = _forward_mqa(self.q_norm.weight.device)
-        if _flag("HCU_DSV4_PCP_DIRECT_MLA", default=True):
+        optimize = optional_custom_ops_allowed()
+        if optimize and _flag("HCU_DSV4_PCP_DIRECT_MLA", default=True):
             forward = _direct_prefill(forward)
         self.forward_mqa = MethodType(forward, self)
         self.aux_stream_list = None
         self._use_aiter_sparse_mla = False
-        pair = _flag("HCU_DSV4_PCP_PAIR_SCORES", default=False)
-        self._bundle_kv = (self.compressor is not None
+        pair = optimize and _flag("HCU_DSV4_PCP_PAIR_SCORES", default=False)
+        self._bundle_kv = (optimize and self.compressor is not None
                            and _flag("HCU_DSV4_PCP_BUNDLE_KV", default=not pair))
         self._pair_scores = (pair and not self._bundle_kv and self.indexer is not None
                              and self.compressor is not None)

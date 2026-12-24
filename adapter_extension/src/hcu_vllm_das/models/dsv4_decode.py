@@ -355,7 +355,7 @@ class HcuV4DraftForCausalLM(dspark.DSparkDeepseekV4ForCausalLM):
         # Core draft layer construction also reads the active configuration.
         with set_current_vllm_config(local):
             _init_draft(self, vllm_config=local, prefix=prefix)
-        self._pcp_prefill = scope.dsv4_prefill.is_active()
+        self._pcp_prefill = scope.dsv4_prefill.is_active() and optional_custom_ops_allowed()
 
     def get_pcp_context_projector(self, config):
         """Use the runner's compact sampling hook for pure PCP8 prefill."""
@@ -384,18 +384,24 @@ class HcuV4DraftForCausalLM(dspark.DSparkDeepseekV4ForCausalLM):
         # Core creates a dummy [tokens, heads, 512] query for each draft
         # layer. The FP8 SWA cache can be populated by the KV-only op.
         insert = getattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert", None)
-        if (not self._pcp_prefill or context_slot_mappings is None or insert is None
-                or any(layer.attn.swa_cache_layer.kv_cache.dtype != torch.uint8
-                       for layer in self.model.layers)):
+        if not self._pcp_prefill or context_slot_mappings is None or insert is None:
+            return super().precompute_and_store_context_kv(
+                context_states, context_positions, context_slot_mappings)
+        layers = self.model.layers
+        if len(context_slot_mappings) != len(layers):
+            raise ValueError("Expected one DSpark context slot mapping per draft layer")
+        if any(slots is not None and layer.attn.swa_cache_layer.kv_cache.dtype != torch.uint8
+               for layer, slots in zip(layers, context_slot_mappings)):
             return super().precompute_and_store_context_kv(
                 context_states, context_positions, context_slot_mappings)
         core.logger.info_once("V4 Flash DSpark: inserting context KV without dummy queries")
-        for layer, slots in zip(self.model.layers, context_slot_mappings, strict=True):
-            if slots is None:
-                continue
+        for layer, slots in zip(layers, context_slot_mappings):
             attn = layer.attn
             qr_kv, _ = attn.fused_wqa_wkv(context_states)
             kv = attn.kv_norm(qr_kv[..., attn.q_lora_rank:])
+            # Core reserves projection workspace even for a profile-only layer.
+            if slots is None:
+                continue
             swa = attn.swa_cache_layer
             insert(kv.contiguous(), swa.kv_cache, slots, context_positions,
                    attn.rotary_emb.cos_sin_cache, swa.block_size, None, False)

@@ -66,10 +66,11 @@ def validate(cfg):
     if spec is not None:
         if _entry is not None and _draft_entry is None:
             raise ValueError("V4 prefill cannot use a foreign DSpark draft registration")
+        draft = getattr(spec, "draft_model_config", None)
         if (getattr(spec, "method", None) != "dspark"
                 or getattr(m.hf_config, "dspark_block_size", None) != 5
                 or spec.num_speculative_tokens != 5
-                or not spec.draft_model_config.enforce_eager
+                or not getattr(draft, "enforce_eager", False)
                 or getattr(spec, "enable_adaptive_verification", False)
                 or spec.moe_backend != "deep_gemm"
                 or cfg.kernel_config.moe_backend != "deep_gemm_mega_moe"):

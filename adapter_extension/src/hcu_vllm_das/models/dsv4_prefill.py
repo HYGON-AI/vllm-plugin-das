@@ -24,7 +24,7 @@ from vllm.models.deepseek_v41.amd.model import DeepseekV4MixtureOfExperts
 
 from .. import dsv4_prefill as scope
 from .. import static_eplb_runtime as placement
-from ..environment import _flag
+from ..environment import _flag, optional_custom_ops_allowed
 from ..hy4_constructor import bind_constructor as bind_launch
 from ..moe.dsv41_deepgemm import HcuDSV41DeepGemmMethod
 from ..moe.dsv41_megamoe import HcuDSV41MegaMoEMethod
@@ -212,6 +212,7 @@ _PROJECTIONS = frozenset({(1536, 4096), (32768, 1024), (4096, 8192),
 class _PrefillFP8(TritonFP8ScaledMMLinearKernel):
     """Dispatch aligned gfx938 row/column scaled GEMMs on the caller stream."""
 
+    use_lt = False
     stream_fp8 = False
 
     def apply_scaled_mm(self, *, A, B, out_dtype, As, Bs, bias, output_shape):
@@ -312,7 +313,7 @@ class HcuV4PrefillForCausalLM(core.DeepseekV4ForCausalLM, DeepseekV4MixtureOfExp
         cfg.quant_config = copy(cfg.quant_config)
         cfg.quant_config.get_quant_method = MethodType(_method, cfg.quant_config)
         super().__init__(vllm_config=cfg, prefix=prefix)
-        if _flag("HCU_DSV4_PCP_LARGE_FP8", default=True):
+        if optional_custom_ops_allowed() and _flag("HCU_DSV4_PCP_LARGE_FP8", default=True):
             _tune_prefill(self.model)
         self._placement_config = cfg
         self.moe_mlp_layers = [layer.ffn for layer in self.model.layers]

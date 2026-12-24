@@ -721,8 +721,8 @@ def test_expert_checkpoint_schemes(monkeypatch, role, rule):
     assert "RoutedExperts" not in quant.target_scheme_map
 
 
-def test_pcp_draft_publication(monkeypatch, request):
-    _, registry = request.getfixturevalue("prefill_platform")
+def test_pcp_draft_publication(prefill_platform):
+    _, registry = prefill_platform
     assert registry.models["DSparkDraftModel"].class_name == "HcuV4DraftForCausalLM"
     registry.models["DSparkDraftModel"] = object()
     with pytest.raises(RuntimeError, match="draft registration"):
@@ -732,6 +732,7 @@ def test_pcp_draft_publication(monkeypatch, request):
 @pytest.mark.parametrize("key,value", [
     ("method", "mtp"), ("num_speculative_tokens", 4), ("moe_backend", "auto"),
     ("enable_adaptive_verification", True), ("draft_model_config", NS(enforce_eager=False)),
+    ("draft_model_config", None),
 ])
 def test_pcp_dspark_scope(key, value):
     cfg = config()
@@ -885,6 +886,20 @@ def test_direct_prefill_scope(monkeypatch, rows, actual, decode, pcp, expected):
     from hcu_adapter.kernels import mla_sparse_prefill_dtk as mla
     from hcu_vllm_das.models import dsv4_attention as attn
 
+    # Exercise the public contract even before the companion adapter lands.
+    from contextlib import contextmanager
+
+    active = []
+
+    @contextmanager
+    def scope(root, *, dsv4_direct=False):
+        active.append((root, dsv4_direct))
+        try:
+            yield
+        finally:
+            active.pop()
+
+    monkeypatch.setattr(mla, "zero_copy_output_scope", scope)
     meta = {"swa": NS(num_decodes=decode, num_decode_tokens=decode,
                       num_prefill_tokens=actual)}
     if pcp:
@@ -895,12 +910,13 @@ def test_direct_prefill_scope(monkeypatch, rows, actual, decode, pcp, expected):
     output = torch.empty(rows, 64, 512, device="meta")
 
     def forward(self, q, kv, positions, out):
-        assert (mla._ZERO_COPY_ROOT.get() is out) == expected
-        assert mla._DSV4_DIRECT.get() == expected
+        assert bool(active) == expected
+        if expected:
+            assert active[-1][0] is out and active[-1][1] is True
         return out
 
     assert attn._direct_prefill(forward)(layer, output, None, None, output) is output
-    assert mla._ZERO_COPY_ROOT.get() is None and not mla._DSV4_DIRECT.get()
+    assert not active
 
 
 def test_foreign_draft_does_not_block_plain_prefill(prefill_platform, monkeypatch):
@@ -918,6 +934,8 @@ def test_prefill_accepts_older_mla_adapter(monkeypatch):
 
     monkeypatch.setattr(mla, "zero_copy_output_scope", lambda output: None)
     forward = object()
+    assert attn._direct_prefill(forward) is forward
+    monkeypatch.delattr(mla, "zero_copy_output_scope")
     assert attn._direct_prefill(forward) is forward
 
 
@@ -1000,3 +1018,56 @@ def test_flash_draft_kv_only_matches_core(rows):
     draft.precompute_and_store_context_kv(states, positions, [slots, None])
     assert torch.count_nonzero(actual) > 0
     assert torch.equal(original, actual)
+
+
+def test_flash_draft_profile_only_layer_keeps_workspace(monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    events = []
+    monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert",
+                        lambda kv, cache, slots, *args: events.append(("insert", slots)),
+                        raising=False)
+    attn = NS(swa_cache_layer=NS(kv_cache=torch.empty(1, dtype=torch.uint8), block_size=256),
+              fused_wqa_wkv=lambda x: (x, None), q_lora_rank=1,
+              kv_norm=lambda kv: events.append("norm") or kv, rotary_emb=NS(cos_sin_cache=None))
+    draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.model = NS(layers=[NS(attn=attn), NS(attn=attn)])
+    draft._pcp_prefill = True
+    x = torch.zeros(1, 3)
+    slots = torch.zeros(1, dtype=torch.long)
+    draft.precompute_and_store_context_kv(x, slots, [None, slots])
+    assert events == ["norm", "norm", ("insert", slots)]
+    events.clear()
+    with pytest.raises(ValueError):
+        draft.precompute_and_store_context_kv(x, slots, [slots])
+    assert not events
+
+
+@pytest.mark.parametrize("layout", ["offset", "strided"])
+def test_bundle_kv_with_unaligned_storage(layout):
+    import torch
+    from hcu_vllm_das.models.dsv4_attention import _restore_bundle
+
+    raw = torch.arange(3 * 1024, dtype=torch.float32).reshape(3, 1024).bfloat16()
+    kv = raw[:, 1:513] if layout == "offset" else raw[:, ::2]
+    scores = torch.arange(3 * 128, dtype=torch.float32).reshape(3, 128)
+    calls = []
+
+    def restore(x):
+        calls.append(x)
+        return x.flip(0)
+
+    out, main, index = _restore_bundle(kv, scores, None, restore)
+    assert len(calls) == 1 and index is None
+    assert torch.equal(out, kv.flip(0)) and torch.equal(main, scores.flip(0))
+
+
+def test_compact_zeroing_rejects_inconsistent_segment_count():
+    import torch
+    from hcu_vllm_das.dsv41.worker import _compact_zeroing
+
+    meta = (torch.tensor([1024, 2048], dtype=torch.uint64),
+            torch.tensor([1024]), torch.tensor([512, 512]), 2, 4096, 2)
+    assert _compact_zeroing(meta) is meta

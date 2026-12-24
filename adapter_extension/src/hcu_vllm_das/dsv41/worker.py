@@ -38,6 +38,9 @@ def uses_pcp_channel_fp8(config):
 def _compact_zeroing(meta):
     """Flatten only nonempty page tiles once, before any request arrives."""
     addresses, strides, sizes, chunks, width, segments = meta
+    # A new Core layout must not silently truncate segments through zip.
+    if any(getattr(t, "shape", None) != (segments,) for t in (addresses, strides, sizes)):
+        return meta
     tiles = []
     for addr, stride, size in zip(addresses.tolist(), strides.tolist(), sizes.tolist()):
         # Core stores byte addresses but uses int32 units for strides and lengths.
@@ -95,10 +98,11 @@ class HcuDSV41PcpWorker(Worker):
         if dsv4_prefill.is_v4(self.vllm_config):
             import torch
             if torch.cuda.get_device_properties(self.device).gcnArchName.startswith("gfx938"):
-                from ..environment import _flag
+                from ..environment import _flag, optional_custom_ops_allowed
                 _tune_v4_zeroing(
                     self.model_runner.kv_block_zeroer,
-                    compact=_flag("HCU_DSV4_PCP_COMPACT_ZERO", default=True),
+                    compact=(optional_custom_ops_allowed()
+                             and _flag("HCU_DSV4_PCP_COMPACT_ZERO", default=True)),
                 )
         return result
 
