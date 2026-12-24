@@ -51,6 +51,8 @@ def _import_cause(exc: BaseException) -> BaseException:
             # Standalone copies lack the shared subclass reconstruction logic.
             return cancelled(*args)
         return type(exc)(*args)
+    if type(exc) is re.error:
+        return re.error(_BACKEND.sub("<backend>", exc.msg), exc.pattern, exc.pos)
     message = _BACKEND.sub("<backend>", str(exc))
     if isinstance(exc, ImportError):
         kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
