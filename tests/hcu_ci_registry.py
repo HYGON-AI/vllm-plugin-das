@@ -563,6 +563,15 @@ register_hcu_ci(
     est_time=2700,
 )
 register_hcu_ci(
+    job="qwen3-protocol",
+    target="tests/integration/server/test_qwen3_fa_bi.py",
+    est_time=5400,
+    disabled=(
+        "Runs in validate-docker-image.yml against the installed gfx936 "
+        "release image. The source qwen3-protocol job uses gfx938 and Qwen3-8B."
+    ),
+)
+register_hcu_ci(
     job="qwen35-gsm8k",
     target=(
         "tests/integration/server/test_evalscope_qwen35_9b_gsm8k.py::"

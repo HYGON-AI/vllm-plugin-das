@@ -121,6 +121,10 @@ def test_worker_inventory_is_complete_explicit_and_dependency_ordered():
     )
     assert callbacks
     assert (
+        "worker.core_fix.batch_invariant.gfx936_bf16",
+        "vllm.model_executor.determinism.batch_invariant",
+    ) in callbacks
+    assert (
         "worker.core_fix.gpt_oss.channel_scales",
         "vllm.model_executor.models.gpt_oss",
     ) in callbacks
