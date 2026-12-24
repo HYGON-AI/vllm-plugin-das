@@ -228,6 +228,7 @@ def test_validate_allows_standalone_pcp_layer_split(
     """A single-node PCP worker needs no Mooncake connector for Layer Split."""
     _set_layer_split(monkeypatch, True)
     cfg = _pd_prefill_cfg(("DeepseekV41ForCausalLM",), kv_role=None)
+    cfg.cache_config = SimpleNamespace(block_size=256)
     with pytest.raises(ValueError, match="PCP8"):
         validate_dsa_cache_layer_split(cfg)
     cfg.parallel_config.prefill_context_parallel_size = 8
@@ -1317,16 +1318,41 @@ def test_family_key_unifies_allocator_view_and_mla_squeeze() -> None:
     assert _family_key(registered, indexer) != _family_key(registered, name)
 
 
+@pytest.mark.parametrize(("architecture", "kernel_page"), [
+    ("HYV4ForCausalLM", 64),
+    ("DeepseekV32ForCausalLM", 64),
+    ("DeepseekV41ForCausalLM", 256),
+])
 def test_validate_rejects_splittable_manager_block(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, architecture: str, kernel_page: int,
 ) -> None:
     _set_layer_split(monkeypatch, True)
-    cfg = _pd_prefill_cfg()
-    cfg.cache_config = SimpleNamespace(block_size=64)
+    cfg = _pd_prefill_cfg((architecture,))
+    cfg.cache_config = SimpleNamespace(block_size=kernel_page)
     validate_dsa_cache_layer_split(cfg)
-    cfg.cache_config = SimpleNamespace(block_size=128)
-    with pytest.raises(ValueError, match="kernel blocks"):
+    cfg.cache_config.block_size = 2 * kernel_page
+    with pytest.raises(ValueError, match=rf"kernel blocks.*--block-size {kernel_page} "):
         validate_dsa_cache_layer_split(cfg)
+
+
+def test_v41_standalone_layer_split_accepts_platform_aligned_block(monkeypatch):
+    from vllm.platforms.interface import Platform
+    from vllm_hcu.platforms.hcu import HCUPlatform
+
+    cfg = _pd_prefill_cfg(("DeepseekV41ForCausalLM",), kv_role=None)
+    cfg.parallel_config.prefill_context_parallel_size = 8
+    cfg.model_config.hf_config.compress_ratios = [0, 4, 128]
+    cfg.cache_config = SimpleNamespace(block_size=64, user_specified_block_size=True)
+    monkeypatch.setattr(
+        Platform, "update_block_size_for_backend", classmethod(lambda cls, cfg: None)
+    )
+    HCUPlatform.update_block_size_for_backend(cfg)
+    assert cfg.cache_config.block_size == 256
+    validate_dsa_cache_layer_split(cfg)
+    for size in (384, 512):
+        cfg.cache_config.block_size = size
+        with pytest.raises(ValueError, match="--block-size 256"):
+            validate_dsa_cache_layer_split(cfg)
 
 
 def test_packed_stride_is_a_whole_number_of_bf16_rows(

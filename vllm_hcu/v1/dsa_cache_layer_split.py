@@ -38,6 +38,8 @@ from typing import Any
 import torch
 from vllm.logger import init_logger
 
+from vllm_hcu.deepseek_v4_runtime import DEEPSEEK_V4_KERNEL_PAGE_SIZE, is_deepseek_v4
+
 logger = init_logger(__name__)
 
 # Flat contiguous broadcast scratch keyed by (pool, device, dtype). Sized to
@@ -345,16 +347,18 @@ def _require_unsplittable_manager_block(vllm_config: Any) -> None:
 
     Upstream ``create_kv_cache_views`` subdivides a manager block into kernel
     pages only when ``block_stride`` equals one dense page. The packed stride
-    is larger than a page, so a manager block of 128 tokens cannot become two
-    FLASHMLA sparse kernel blocks of 64. Fail here instead of at allocation.
+    is larger than a page, so the manager block must fit one kernel page.
+    V4.1 uses a larger page than the other sparse MLA families.
     """
     cache_config = getattr(vllm_config, "cache_config", None)
     block_size = getattr(cache_config, "block_size", None)
     if block_size is None:
         return
     block_size = int(block_size)
-    kernel_page = 64
-    if block_size > kernel_page and block_size % kernel_page == 0:
+    is_v4 = is_deepseek_v4(vllm_config)
+    kernel_page = DEEPSEEK_V4_KERNEL_PAGE_SIZE if is_v4 else 64
+    # The platform rounds V4 blocks up to whole pages, even for explicit sizes.
+    if block_size > kernel_page and (is_v4 or block_size % kernel_page == 0):
         raise ValueError(
             "enable_dsa_cache_layer_split packs every layer into one block "
             "stride, so a manager block cannot be split into kernel blocks. "

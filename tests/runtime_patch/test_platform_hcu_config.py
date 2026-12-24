@@ -2569,8 +2569,9 @@ def test_sparse_flashmla_preserves_upstream_hybrid_block_alignment(
     assert config.cache_config.block_size == 1152
 
 
+@pytest.mark.parametrize("architecture", ["DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM"])
 def test_deepseek_v4_aligns_explicit_block_with_sparse_backend_and_compressor(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, architecture: str,
 ) -> None:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm_hcu.platforms.hcu import HCUPlatform
@@ -2584,7 +2585,7 @@ def test_deepseek_v4_aligns_explicit_block_with_sparse_backend_and_compressor(
     config.attention_config = SimpleNamespace(
         backend=AttentionBackendEnum.FLASHMLA_SPARSE
     )
-    config.model_config.architectures = ["DeepseekV4ForCausalLM"]
+    config.model_config.architectures = [architecture]
     config.model_config.hf_config = SimpleNamespace(
         compress_ratios=[0, 4, 128, 4, 128]
     )
@@ -2595,11 +2596,19 @@ def test_deepseek_v4_aligns_explicit_block_with_sparse_backend_and_compressor(
         def get_name():
             return "FLASHMLA_SPARSE"
 
-    monkeypatch.setattr(
-        HCUPlatform,
-        "_find_non_ssm_backend",
-        classmethod(lambda cls, vllm_config: FlashMLABackend),
-    )
+    # Core 0.33 discovers all attention backends, older Core returns one.
+    if hasattr(HCUPlatform, "_find_non_ssm_backends"):
+        monkeypatch.setattr(
+            HCUPlatform,
+            "_find_non_ssm_backends",
+            classmethod(lambda cls, vllm_config: [FlashMLABackend]),
+        )
+    else:
+        monkeypatch.setattr(
+            HCUPlatform,
+            "_find_non_ssm_backend",
+            classmethod(lambda cls, vllm_config: FlashMLABackend),
+        )
 
     HCUPlatform.update_block_size_for_backend(config)
 

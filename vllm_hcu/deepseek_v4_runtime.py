@@ -7,6 +7,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 
+DEEPSEEK_V4_KERNEL_PAGE_SIZE = 256
+
+
 def config_field(owner: object | None, name: str, default: object = None) -> object:
     """Read a field from either an object config or its serialized mapping."""
 
@@ -64,6 +67,7 @@ def dspark_mooncake_pd_use_low_latency(
 
 
 __all__ = [
+    "DEEPSEEK_V4_KERNEL_PAGE_SIZE",
     "config_field",
     "dspark_mooncake_pd_use_low_latency",
     "is_deepseek_v4",
