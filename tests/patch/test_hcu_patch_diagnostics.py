@@ -884,6 +884,59 @@ def test_import_masks_direct_asyncio_cancellation(loader):
     assert original.args == (message,)
 
 
+@pytest.mark.parametrize("loader", [import_target, lambda name: load_exact_module(name, None)])
+def test_cancelled_subclass_keeps_task_cancelled(loader):
+    import asyncio
+
+    class ProbeCancelled(asyncio.CancelledError):
+        def __init__(self, message, *, reason):
+            super().__init__(message)
+            self.reason = reason
+
+    original = ProbeCancelled(TARGET_MODULE, reason="timeout")
+
+    async def probe():
+        with patch("importlib.import_module", side_effect=original):
+            with pytest.raises(ProbeCancelled) as caught:
+                loader("example")
+        assert caught.value.reason == "timeout"
+        assert caught.value.args == (display_path(TARGET_MODULE),)
+        raise caught.value
+
+    async def run():
+        task = asyncio.create_task(probe())
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+
+    asyncio.run(run())
+    assert original.args == (TARGET_MODULE,)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="requires frame columns")
+@pytest.mark.parametrize("private_source", [True, False])
+def test_dynamo_multiline_stack_remains_printable(private_source):
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    class CompileError(RuntimeError):
+        __module__ = "torch._dynamo.exc"
+
+    value = TARGET_MODULE if private_source else "other"
+    source = f"    return int(\n        '{value}'\n    )\n"
+    frame = traceback.FrameSummary(
+        "model.py", 2, "forward", line=source, end_lineno=4, colno=11, end_colno=5,
+    )
+    original = "".join(traceback.format_list([frame]))
+    exc = CompileError("shape" if private_source else TARGET_MODULE)
+    exc.real_stack = [frame]
+    cleaned = safe_cause(exc)
+    rendered = "".join(traceback.format_list(cleaned.real_stack))
+    assert "return int(" in rendered and TARGET_MODULE not in rendered
+    if sys.version_info >= (3, 13):
+        assert display_path(value) in rendered
+    assert "".join(traceback.format_list([frame])) == original
+
+
 @pytest.mark.parametrize("signal", [KeyboardInterrupt(), SystemExit(3)])
 def test_import_keeps_direct_control_signal(signal):
     with patch("importlib.import_module", side_effect=signal), pytest.raises(type(signal)) as caught:

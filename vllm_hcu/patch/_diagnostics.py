@@ -49,10 +49,18 @@ def _unsafe_type(exc: BaseException) -> bool:
     return bool(_BACKEND.search(f"{cls.__module__}.{cls.__qualname__}"))
 
 
+def _async_cancelled_type():
+    # Discovery must not import asyncio just to classify an exception.
+    return getattr(sys.modules.get("asyncio.exceptions"), "CancelledError", ())
+
+
 def _compatible_error(exc: BaseException) -> BaseException:
     # Custom constructors may require state not present in args. Keep a
     # catchable built-in category without running another custom constructor.
     message = display_path(exc)
+    cancelled = _async_cancelled_type()
+    if isinstance(exc, cancelled):
+        return cancelled(message)
     for cls in type(exc).__mro__:
         if cls is Exception:
             break
@@ -150,7 +158,12 @@ def _is_dynamo_error(exc: BaseException) -> bool:
 def _frame_line(frame: traceback.FrameSummary) -> str:
     # Reading a lazy line must not mutate the original or mask the failure.
     try:
-        return copy.copy(frame).line or ""
+        # On 3.13+ .line strips indentation and returns only the first
+        # line. Read the same cached span that traceback will actually print.
+        snapshot = copy.copy(frame)
+        if hasattr(type(frame), "_original_lines"):
+            return snapshot._original_lines or ""
+        return getattr(snapshot, "_original_line", snapshot.line) or ""
     except Exception:
         return ""
 
@@ -163,12 +176,24 @@ def _display_stack(stack):
             frames.append(frame)
             continue
         line = _frame_line(frame)
+        cleaned = display_path(line)
         span = {}
-        if sys.version_info >= (3, 11):
-            span = dict(end_lineno=frame.end_lineno, colno=frame.colno, end_colno=frame.end_colno)
+        if sys.version_info >= (3, 11) and frame.lineno is not None:
+            end = frame.end_lineno or frame.lineno
+            # Changed text invalidates byte offsets. Never reference lines
+            # missing from a partially cached or unavailable source span.
+            lines = line.splitlines()
+            last = end - frame.lineno
+            # Older traceback versions only store and render the first line.
+            if lines and not hasattr(type(frame), "_original_lines"):
+                last = 0
+            if 0 <= last < len(lines):
+                span["end_lineno"] = end
+                if not (_BACKEND.search(lines[0]) or _BACKEND.search(lines[last])):
+                    span.update(colno=frame.colno, end_colno=frame.end_colno)
         frames.append(traceback.FrameSummary(
             display_path(frame.filename), frame.lineno, display_path(frame.name),
-            lookup_line=False, line=display_path(line) if line else "", **span,
+            lookup_line=False, line=cleaned, **span,
         ))
     return traceback.StackSummary.from_list(frames)
 
@@ -179,6 +204,16 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
         if not _unsafe_type(exc) and not _BACKEND.search(exc.message):
             return exc.derive(children)
         return builtins.BaseExceptionGroup(display_path(exc.message), children)
+    if isinstance(exc, _async_cancelled_type()):
+        # A subclass may require keyword-only arguments absent from args.
+        # Avoid rerunning its constructor or demoting cancellation to BaseException.
+        if _unsafe_type(exc):
+            return _compatible_error(exc)
+        error = BaseException.__new__(type(exc), *(_display_arg(arg) for arg in exc.args))
+        for key, value in vars(exc).items():
+            if key != "__notes__":
+                vars(error)[key] = display_path(value) if isinstance(value, str) else value
+        return error
     if isinstance(exc, OSError) and not _unsafe_type(exc):
         return _copy_os_error(exc, ancestors)
     # Dynamo constructors record statistics and may require arguments that
@@ -452,7 +487,7 @@ def check_failure(exc: BaseException) -> None:
 def check_import_failure(exc: BaseException) -> None:
     # Avoid importing asyncio during discovery. Direct process-control
     # signals must pass through unchanged.
-    cancelled = getattr(sys.modules.get("asyncio.exceptions"), "CancelledError", ())
+    cancelled = _async_cancelled_type()
     if isinstance(exc, (Exception, cancelled, getattr(builtins, "BaseExceptionGroup", ()))):
         check_failure(exc)
 
