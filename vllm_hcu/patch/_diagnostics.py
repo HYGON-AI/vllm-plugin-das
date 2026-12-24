@@ -7,6 +7,7 @@ import copy
 import importlib
 import linecache
 import re
+import sys
 from concurrent.futures import CancelledError as FutureCancelledError
 from configparser import NoOptionError, NoSectionError
 from itertools import islice
@@ -160,11 +161,6 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
             if key == "inner_exception" and isinstance(value, BaseException):
                 if id(value) not in ancestors:
                     value = safe_cause(value, _ancestors=ancestors)
-            elif key == "msg" and callable(getattr(type(exc), "remove_from_stats", None)):
-                # Unsupported uses msg as its existing counter key. Rewriting
-                # it strands the original count when Dynamo reclassifies it.
-                # The displayed exception uses the sanitized args above.
-                pass
             elif key in ("msg", "message", "backend_name") and isinstance(value, str):
                 value = display_path(value)
             vars(error)[key] = value
@@ -375,9 +371,31 @@ def _scan_error(exc: BaseException, _ancestors: set[int] | None) -> BaseExceptio
     return exc
 
 
+def _move_dynamo_count(original: BaseException, cleaned: BaseException) -> None:
+    # Dynamo uses msg for both GraphCompileReason and counter removal.
+    # Transfer just this event on re-raise. Formatting a cause alone must
+    # not mutate statistics or trigger an import during module discovery.
+    module = sys.modules.get("torch._dynamo.exc")
+    if not isinstance(original, getattr(module, "Unsupported", ())):
+        return
+    old = vars(original).get("msg")
+    new = vars(cleaned).get("msg")
+    if not isinstance(old, str) or not isinstance(new, str) or old == new:
+        return
+    counters = getattr(sys.modules.get("torch._dynamo.utils"), "counters", {})
+    stats = counters.get(vars(original).get("category"))
+    if stats is None or stats.get(old, 0) <= 0:
+        return
+    stats[new] = stats.get(new, 0) + 1
+    stats[old] -= 1
+    if not stats[old]:
+        del stats[old]
+
+
 def check_failure(exc: BaseException) -> None:
     error = safe_cause(exc)
     if error is not exc:
+        _move_dynamo_count(exc, error)
         raise error from error.__cause__
 
 
