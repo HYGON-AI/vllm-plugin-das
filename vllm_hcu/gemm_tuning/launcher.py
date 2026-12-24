@@ -152,6 +152,10 @@ def prepare_qwen3_vl(config, device, *, owner=None):
             "qwen3_vl_phase_gemm requires the bundled profile. Unset "
             "ROCBLAS_TENSILE_LIBPATH and VLLM_HCU_GEMM_PROFILE."
         )
+    # A warm AOT worker can deserialize the graph before any projection runs.
+    # Register the op and its fake implementation before acquiring DTK tables.
+    from vllm_hcu.model_executor.layers import qwen3_vl_phase  # noqa: F401
+
     cleanup = activate_worker(device, owner=owner)
     if cleanup is None:
         raise RuntimeError(

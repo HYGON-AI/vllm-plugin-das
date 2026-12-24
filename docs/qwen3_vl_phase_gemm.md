@@ -38,8 +38,14 @@ vllm serve "$MODEL" --trust-remote-code \
 Check `curl -fsS http://127.0.0.1:8010/health`. With AOT enabled and a
 fresh cache, check for the live-weight operator in the compiled artifacts
 using `grep -ral qwen3_vl_phase_linear_v2 "$VLLM_CACHE_ROOT/torch_compile_cache"`.
-To restore the previous setup,
-restart with the [original NN service recipe](qwen3_vl_gfx946.md), including
+For a same-build cache reload check, keep all three cache directories and
+restart the worker with the same serve command and `--skip-mm-profiling`.
+Set `VLLM_FORCE_AOT_LOAD=1` only for this second launch to expose load
+failures. Check the load logs and verify both text and image requests.
+A fresh cache directory on each launch cannot exercise deserialization.
+
+To restore the previous setup, restart with the
+[original NN service recipe](qwen3_vl_gfx946.md), including
 `VLLM_USE_NN=1`, and omit the phase option.
 
 ## Dispatch and compatibility
@@ -61,7 +67,12 @@ restart with the [original NN service recipe](qwen3_vl_gfx946.md), including
   Complete updates before inference resumes. Preserve storage addresses for
   graph replay. Replacing storage or parameters requires graph recapture.
 - Start with fresh compilation caches when upgrading from the two-weight
-  prototype. Its serving throughput and memory results apply to that build.
+  prototype. The opt-in worker registers the phase op and fake implementation
+  before cached graph restore, even if no projection has run yet.
+- At M=257, the four text weights materialize 368 MiB of BF16 transposes per
+  layer, totaling 12.94 GiB across 36 layers per forward. This counts only
+  transpose outputs. Peak memory and actual HBM traffic require separate
+  measurements. At M=256, the text path skips this work. Vision remains NT.
 - Each eligible prefill step builds a CPU map of active 128-token pages once
   per attention metadata instance. Layers gather their own K/V tensors.
   Updating the block table invalidates the map. Decode skips this map.

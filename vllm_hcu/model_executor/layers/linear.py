@@ -287,7 +287,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         if envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda_alike():
             return linear_batch_invariant(x, layer.weight, bias)
         if self._phase_gemm and not henvs.VLLM_USE_NN:
-            from .qwen3_vl_phase import eligible, project
+            from vllm_hcu.model_executor.layers.qwen3_vl_phase import eligible, project
 
             if eligible(layer.weight):
                 result = project(x, layer.weight)
