@@ -46,6 +46,10 @@ def _import_cause(exc: BaseException) -> BaseException:
         return builtins.BaseExceptionGroup(_BACKEND.sub("<backend>", exc.message), children)
     if not isinstance(exc, Exception):
         args = tuple(_BACKEND.sub("<backend>", a) if isinstance(a, str) else a for a in exc.args)
+        cancelled = getattr(sys.modules.get("asyncio.exceptions"), "CancelledError", ())
+        if isinstance(exc, cancelled):
+            # Standalone copies lack the shared subclass reconstruction logic.
+            return cancelled(*args)
         return type(exc)(*args)
     message = _BACKEND.sub("<backend>", str(exc))
     if isinstance(exc, ImportError):
