@@ -9,7 +9,6 @@ sparse-GQA reader consumes an FP8 view of the vLLM-managed uint8 KV storage.
 from __future__ import annotations
 
 import functools
-import importlib
 import inspect
 from types import ModuleType
 
@@ -123,7 +122,7 @@ def _upstream_triton_fp8_reader():
 
 def _load_hcu_cache_writer():
     try:
-        importlib.import_module("vllm_hcu.hcu_ops")
+        import_target("vllm_hcu.hcu_ops")
     except (ImportError, OSError) as exc:
         raise RuntimeError(
             "QSA FP8 cache writer requires "

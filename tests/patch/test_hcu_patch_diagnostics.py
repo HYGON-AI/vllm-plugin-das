@@ -1876,3 +1876,115 @@ def test_dynamo_captured_locals_are_checked(monkeypatch, case):
         augment_exc_message(cleaned)
         assert TARGET_MODULE not in str(cleaned)
     assert failure.real_stack[0] is frame and frame.locals == original
+
+
+@pytest.mark.parametrize("source", [
+    "[amdsmi]\n[amdsmi]",
+    "[section]\namdsmi=1\namdsmi=2",
+    "amdsmi=1",
+    "[section]\namdsmi\nsecond malformed line",
+    "[section]\nvalue=%(amdsmi)s",
+    "[section]\nvalue=%amdsmi",
+])
+def test_config_parser_error_preserves_fields(source):
+    import configparser
+
+    def parse():
+        parser = configparser.ConfigParser()
+        parser.read_string(source)
+        parser.get("section", "value")
+
+    with pytest.raises(configparser.Error) as original:
+        parse()
+    with pytest.raises(configparser.Error) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, parse, registry=PatchRegistry())
+    error = caught.value
+    assert type(error) is type(original.value)
+    assert str(error) == display_path(original.value)
+    assert "amdsmi" not in repr((error.args, vars(error)))
+    assert "amdsmi" not in "".join(traceback.format_exception(error))
+    for key in ("source", "lineno", "section", "option", "line", "reference", "errors"):
+        if hasattr(original.value, key):
+            assert repr(getattr(error, key)) == display_path(repr(getattr(original.value, key)))
+
+
+@pytest.mark.parametrize("kind", ["CppCompileError", "CUDACompileError"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_inductor_compiler_error_preserves_fields(kind, nested):
+    pytest.importorskip("torch")
+    from torch._dynamo.exc import BackendCompilerFailed
+    from torch._inductor import exc
+
+    cls = getattr(exc, kind)
+    cmd = ["compiler", "/amd/model.cpp"]
+    output = "amdsmi undefined symbol: hipMemCreate"
+    original = cls(cmd, output)
+    failure = BackendCompilerFailed(len, original, None) if nested else original
+
+    def fail():
+        raise failure
+
+    with pytest.raises(BackendCompilerFailed if nested else cls) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, fail, registry=PatchRegistry())
+    error = caught.value.inner_exception if nested else caught.value
+    assert type(error) is cls
+    assert "hipMemCreate" in str(error)
+    assert "amd" not in "".join(traceback.format_exception(caught.value))
+    if hasattr(original, "cmd"):
+        assert error.cmd == [display_path(item) for item in cmd]
+        assert original.cmd == cmd
+    if hasattr(original, "output"):
+        assert error.output == display_path(output)
+        assert original.output == output
+
+
+def test_qsa_extension_initialization_runtime_error(monkeypatch):
+    pytest.importorskip("torch")
+    name = "vllm_hcu.v1.attention.backends.qsa"
+    stub = ModuleType(name)
+    stub.get_qsa_fp8_reader = lambda: None
+    monkeypatch.setitem(sys.modules, name, stub)
+    worker = importlib.import_module("vllm_hcu.patch.worker.core_fix.patch_qwen4_exp_qsa_fp8")
+    original = RuntimeError(f"{TARGET_MODULE}: missing hipMemCreate")
+    with patch("importlib.import_module", side_effect=original):
+        with pytest.raises(RuntimeError, match="hipMemCreate") as caught:
+            worker._load_hcu_cache_writer()
+    assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+    assert TARGET_MODULE in str(original)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="requires source spans")
+@pytest.mark.parametrize("private", [False, True])
+def test_dynamo_formatter_cannot_reload_private_middle_line(tmp_path, private):
+    import linecache
+
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    class CompileError(RuntimeError):
+        __module__ = "torch._dynamo.exc"
+
+    path = tmp_path / "model.py"
+    value = TARGET_MODULE if private else "public"
+    source = f"def forward():\n    return int(\n        '{value}'\n    )\n"
+    path.write_text(source, encoding="utf-8")
+    frame = traceback.FrameSummary(
+        str(path), 2, "forward", line="    return int(", end_lineno=4, colno=11, end_colno=5,
+    )
+    failure = CompileError("shape")
+    failure.real_stack = [frame]
+    try:
+        cleaned = safe_cause(failure)
+        current = cleaned.real_stack[0]
+        assert current.name == "forward" and current.lineno == 2
+        rendered = "".join(traceback.format_list(cleaned.real_stack))
+        # A formatter can independently fetch the middle line by filename.
+        reread = linecache.getline(current.filename, 3)
+        assert TARGET_MODULE not in rendered + reread
+        assert "return int(" in rendered
+        if private:
+            assert display_path(value) in rendered
+        else:
+            assert cleaned is failure and value in reread
+        assert frame.filename == str(path) and value in linecache.getline(frame.filename, 3)
+    finally:
+        linecache.cache.pop(str(path), None)
