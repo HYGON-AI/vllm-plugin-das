@@ -12,11 +12,8 @@ FROM ${BASE_IMAGE}
 
 ENV ROCM_PATH=/opt/dtk
 
-COPY requirements-hcu-management.txt /opt/hcu-management.txt
-RUN package="$(cut -d= -f1 /opt/hcu-management.txt)" && \
-    ln -s "/usr/local/lib/python3.10/dist-packages/$package" /opt/hcu-management && \
-    echo "source /opt/dtk/env.sh" >> ~/.bashrc && \
-    echo 'export LD_LIBRARY_PATH=/opt/hcu-management:$LD_LIBRARY_PATH' >> ~/.bashrc
+RUN echo "source /opt/dtk/env.sh" >> ~/.bashrc && \
+    echo 'export LD_LIBRARY_PATH=/usr/local/lib/python3.10/dist-packages/amdsmi:$LD_LIBRARY_PATH' >> ~/.bashrc
 
 SHELL ["/bin/bash", "-c"]
 
@@ -70,22 +67,7 @@ RUN wget -q "${RESOURCE_SERVER_URL}/Jenkins/CI_scripts/dtk_blas_cut_installer.sh
 ARG VLLM_VERSION
 RUN pip install --no-cache-dir ninja wheel setuptools \
     && pip install --no-cache-dir ray[data,train,tune,serve] -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \
-    && { log="$(pip install --no-cache-dir -r /opt/hcu-management.txt 2>&1)" || { \
-        status=$?; \
-        http_error='(^|[[:space:]])(401|403)[[:space:]]+(client[[:space:]]+error|error|unauthorized|forbidden)([[:space:]:,]|$)'; \
-        http_status='(^|[[:space:]])http(/[0-9.]+|[[:space:]]+status([[:space:]]+code)?)?[:[:space:]]+(401|403)([^0-9]|$)'; \
-        if [[ ${log,,} =~ $http_error || ${log,,} =~ $http_status ]]; then \
-            reason="index authentication or access denied"; \
-        else \
-            case "${log,,}" in \
-                *certificate*|*sslerror*) reason="TLS verification failed" ;; \
-                *connection*|*timed*out*|*name*resolution*) reason="index unreachable" ;; \
-                *no*matching*distribution*|*could*not*find*a*version*) reason="no matching distribution" ;; \
-                *) reason="installation failed" ;; \
-            esac; \
-        fi; \
-        echo "HCU management dependency: $reason (pip exit $status)" >&2; exit "$status"; \
-    }; unset log; } \
+    && pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty \
     && pip install --no-cache-dir cupy \
     && pip install --no-cache-dir apache-tvm-ffi==0.1.11 -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \
     && pip install --no-cache-dir vllm==${VLLM_VERSION} \
@@ -122,9 +104,9 @@ RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
 # 构建完成后移除内网 pip 源, 避免运行时意外拉取内网依赖
 RUN rm -rf ~/.pip/pip.conf
 
-# HCU 管理 库路径固化到镜像 ENV: ~/.bashrc 只对交互/登录 shell 生效,
-# docker run 直接给命令或 k8s 启动时读不到, HCU 管理 动态库会找不到
-ENV LD_LIBRARY_PATH=/opt/hcu-management:$LD_LIBRARY_PATH
+# amdsmi 库路径固化到镜像 ENV: ~/.bashrc 只对交互/登录 shell 生效,
+# docker run 直接给命令或 k8s 启动时读不到, amdsmi 动态库会找不到
+ENV LD_LIBRARY_PATH=/usr/local/lib/python3.10/dist-packages/amdsmi:$LD_LIBRARY_PATH
 
 # /etc/image.info (口径同基础镜像 dtk 段: ASCII 大字 + 名称/构建时间, 容器启动时由
 # ENTRYPOINT /usr/local/bin/hcu_image_info 打印); 大字换成 vllm, 覆盖基础镜像的 DTK 记录;
