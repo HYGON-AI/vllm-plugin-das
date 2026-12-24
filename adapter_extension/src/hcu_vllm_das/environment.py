@@ -129,3 +129,10 @@ __all__ = ["custom_ops_enabled", "dsv41_profile_worker_enabled",
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:
     return _flag("VLLM_HCU_DSV41_MEGAMOE_FORWARD_POOL", default=False)
+
+
+def gdn_ck_prefill_enabled() -> bool:
+    """Allow the hcu-ck GDN prefill kernel; set VLLM_HCU_GDN_CK_PREFILL=0 to veto it."""
+    return _flag(_MASTER_SWITCH, default=True) and _flag(
+        "VLLM_HCU_GDN_CK_PREFILL", default=True
+    )

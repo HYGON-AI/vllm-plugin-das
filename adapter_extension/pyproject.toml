@@ -11,10 +11,10 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11,<3.15"
 dependencies = [
-  # 不带版本下限：hcu-adapter 版本号第二位编码线路（0 = main 主线，奇数 =
-  # sglang 发版线，偶数 = vllm 发版线），任何数值下限都会把另一条合法线路判成
-  # 不满足（旧的 >=0.5.22 就会把 main 的 0.0.1 顶回 0.5.22）。具体装哪个由
-  # 镜像/Dockerfile 先钉线路版本，这里只声明宿主 dist 存在性与 extension API 需求。
+  # 涓嶅甫鐗堟湰涓嬮檺锛歨cu-adapter 鐗堟湰鍙风浜屼綅缂栫爜绾胯矾锛? = main 涓荤嚎锛屽鏁?=
+  # sglang 鍙戠増绾匡紝鍋舵暟 = vllm 鍙戠増绾匡級锛屼换浣曟暟鍊间笅闄愰兘浼氭妸鍙︿竴鏉″悎娉曠嚎璺垽鎴?
+  # 涓嶆弧瓒筹紙鏃х殑 >=0.5.22 灏变細鎶?main 鐨?0.0.1 椤跺洖 0.5.22锛夈€傚叿浣撹鍝釜鐢?
+  # 闀滃儚/Dockerfile 鍏堥拤绾胯矾鐗堟湰锛岃繖閲屽彧澹版槑瀹夸富 dist 瀛樺湪鎬т笌 extension API 闇€姹傘€?
   "hcu-adapter",
   "packaging>=23",
 ]
@@ -22,6 +22,7 @@ dependencies = [
 [project.entry-points."hcu_adapter.extensions"]
 das_hcu = "hcu_vllm_das.extension:extension_spec"
 das_hcu_qwen4 = "hcu_vllm_das.qwen4.activation:extension_spec"
+das_hcu_qwen4_w8a8qsa = "hcu_vllm_das.qwen4_w8a8qsa_activation:extension_spec"
 das_hcu_flash = "hcu_vllm_das.flash_activation:extension_spec"
 das_hcu_slimquant = "hcu_vllm_das.slimquant_activation:extension_spec"
 das_hcu_aiter_int8 = "hcu_vllm_das.int8_activation:extension_spec"
@@ -44,6 +45,8 @@ das_hcu_hy4_static = "hcu_vllm_das.hy4_static_activation:extension_spec"
 minimax31_slimquant = "hcu_vllm_das.quantization.minimax31_activation:extension_spec"
 minimax31_pcp_ep = "hcu_vllm_das.parallel.minimax31_pcp_activation:extension_spec"
 minimax31_decode = "hcu_vllm_das.parallel.minimax31_decode_activation:extension_spec"
+das_hcu_gdn_aiter = "hcu_vllm_das.gdn_aiter_activation:extension_spec"
+das_hcu_qwen4_optional_kernels = "hcu_vllm_das.qwen4_optional_kernels_activation:extension_spec"
 das_hcu_wo_a_token_major = "hcu_vllm_das.wo_a_token_major:extension_spec"
 
 das_hcu_glm53_fp8 = "hcu_vllm_das.glm53_fp8_activation:extension_spec"
