@@ -1662,3 +1662,42 @@ def test_worker_keeps_regex_error_as_import_cause(standalone):
     assert isinstance(cause, re.error)
     assert cause.pattern == pattern and cause.pos == original.value.pos
     assert name in original.value.msg and name not in str(cause)
+
+
+@pytest.mark.parametrize("case", ["updated", "cold", "neutral", "refresh_failure"])
+def test_patch_traceback_checks_current_source(tmp_path, monkeypatch, case):
+    import linecache
+
+    path = tmp_path / "model_loader.py"
+    filename = str(path)
+    source = "def load_model():\n    raise ValueError('shape')  # "
+    if case != "cold":
+        path.write_text(source + "old\n", encoding="utf-8")
+        assert "old" in linecache.getline(filename, 2)
+    detail = TARGET_MODULE if case in ("updated", "cold") else "current source"
+    path.write_text(source + detail + "\n", encoding="utf-8")
+    load_model = runpy.run_path(filename)["load_model"]
+    registry = PatchRegistry()
+    checkcache = linecache.checkcache
+
+    def fail_refresh(name=None):
+        if name == filename:
+            raise OSError(TARGET_MODULE)
+        return checkcache(name)
+
+    try:
+        with monkeypatch.context() as scoped:
+            if case == "refresh_failure":
+                scoped.setattr(linecache, "checkcache", fail_refresh)
+            with pytest.raises(ValueError, match="^shape$") as caught:
+                run_patch(PATCH_ID, TARGET_MODULE, load_model, registry=registry)
+        rendered = "".join(traceback.format_exception(caught.value))
+        assert TARGET_MODULE not in rendered
+        assert "ValueError: shape" in rendered
+        assert "ValueError" in registry.get(PATCH_ID).failure_reason
+        if case == "neutral":
+            assert filename in rendered and "current source" in rendered
+        else:
+            assert filename not in rendered
+    finally:
+        linecache.cache.pop(filename, None)
