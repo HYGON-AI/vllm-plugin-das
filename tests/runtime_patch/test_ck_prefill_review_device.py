@@ -13,13 +13,14 @@ pytestmark = pytest.mark.skipif(
     reason='explicit physical-card owner authorization required')
 
 
-@pytest.mark.parametrize('lengths,snapshot,grouped', [
-    ((8192,), False, False),
-    ((32769,), True, False),
-    ((8192, 32769), True, True),
-    ((8192, 0), True, False),
+@pytest.mark.parametrize('lengths,snapshot,grouped,audit', [
+    ((8192,), False, False, False),
+    ((32769,), True, False, False),
+    ((8192, 32769), True, True, False),
+    ((4096, 4096), True, True, True),
+    ((8192, 0), True, False, False),
 ])
-def test_real_ck_prefill_and_padded_fallback(monkeypatch, lengths, snapshot, grouped):
+def test_real_ck_prefill_and_padded_fallback(monkeypatch, lengths, snapshot, grouped, audit):
     import inspect
     import torch
     import torch.nn.functional as F
@@ -36,7 +37,7 @@ def test_real_ck_prefill_and_padded_fallback(monkeypatch, lengths, snapshot, gro
     monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_CPU_METADATA', str(int(snapshot)))
     monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_GROUPED', str(int(grouped)))
     monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_GROUP_TOKENS', '65536')
-    monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_AUDIT', '0')
+    monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_AUDIT', str(int(audit)))
     monkeypatch.setattr(backend, '_prefill_requested', backend.AITER)
     calls = []
 
@@ -68,11 +69,19 @@ def test_real_ck_prefill_and_padded_fallback(monkeypatch, lengths, snapshot, gro
     with torch.inference_mode():
         expected = native(None, q, k, v, g, beta, state, True,
                           cu_seqlens=cu, use_qk_l2norm_in_kernel=False)
+        if audit:
+            def reject_reset(*args, **kwargs):
+                pytest.fail('grouped audit must preserve worker peak statistics')
+
+            monkeypatch.setattr(torch.cuda, 'reset_peak_memory_stats', reject_reset)
+            peak_before = torch.cuda.max_memory_allocated(q.device)
         actual = Rule().forward_native(q, k, v, g, beta, state, True,
                                       cu_seqlens=cu, use_qk_l2norm_in_kernel=False)
         torch.cuda.synchronize()
+        if audit:
+            assert torch.cuda.max_memory_allocated(q.device) >= peak_before
     assert torch.equal(state, before), 'input cached state must stay unchanged'
-    assert calls == (['original'] if 0 in lengths else []), 'actual route mismatch'
+    assert calls == (['original'] if audit or 0 in lengths else []), 'actual route mismatch'
     for field, result, reference in zip(('output', 'state'), actual, expected):
         assert result.shape == reference.shape and result.dtype == reference.dtype
         assert torch.isfinite(result).all() and torch.isfinite(reference).all()

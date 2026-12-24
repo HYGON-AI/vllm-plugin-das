@@ -242,15 +242,18 @@ def install(qwen):
         block = 32768
         if grouped:
             from ._ck_gdn_grouped import grouped_prefill, plan_groups
-            if check:
-                allocated_before = torch.cuda.memory_allocated(q.device)
-                torch.cuda.reset_peak_memory_stats(q.device)
             out, final = grouped_prefill(q, k, v, g, beta, initial_state,
                                         boundaries, ck_gdn_prefill, flags, group_tokens)
             if check:
-                logger.info('HCU CK GDN grouped_call tokens=%s sequences=%s groups=%s limit=%s allocator_peak_extra=%s',
-                            q.shape[1], len(boundaries) - 1, len(plan_groups(boundaries, group_tokens)), group_tokens,
-                            torch.cuda.max_memory_allocated(q.device) - allocated_before)
+                # The worker owns peak accounting across the entire profile run.
+                logger.info(
+                    'HCU CK GDN grouped_call tokens=%s sequences=%s groups=%s limit=%s '
+                    'allocated_bytes=%s process_peak_bytes=%s',
+                    q.shape[1], len(boundaries) - 1,
+                    len(plan_groups(boundaries, group_tokens)), group_tokens,
+                    torch.cuda.memory_allocated(q.device),
+                    torch.cuda.max_memory_allocated(q.device),
+                )
             logger.info_once('HCU CK GDN grouped prefill selected: bounded%s packed groups; original native library', group_tokens)
         elif len(boundaries) == 2 and q.shape[1] <= block:
             out, final = ck_gdn_prefill(q[0], k[0], v[0], g[0], beta[0], None,
