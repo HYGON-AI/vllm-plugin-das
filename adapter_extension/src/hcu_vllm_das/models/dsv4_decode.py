@@ -98,8 +98,19 @@ def _method(self, layer, prefix, *, draft=False):
 
 
 def _config(cfg, *, draft=False):
-    scope.check_health()
-    scope.validate(cfg)
+    if draft and scope.dsv4_prefill.is_active():
+        from ..pcp_dspark_draft import draft_config
+
+        scope.dsv4_prefill.check_health()
+        # Keep attention replicated. Only the experts share the target EP group.
+        cfg = draft_config(cfg)
+        if (cfg.speculative_config.target_parallel_config.prefill_context_parallel_size != 8
+                or cfg.kernel_config.moe_backend != "deep_gemm"
+                or cfg.speculative_config.num_speculative_tokens != 5):
+            raise ValueError("Expected a PCP8 DeepGEMM DSpark 5 draft")
+    else:
+        scope.check_health()
+        scope.validate(cfg)
     if not isinstance(cfg.quant_config, CompressedTensorsConfig):
         raise ValueError("Expected a compressed-tensors DSpark checkpoint")
     local = copy(cfg)

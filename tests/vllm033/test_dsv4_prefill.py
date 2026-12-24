@@ -68,7 +68,11 @@ def prefill_platform(monkeypatch):
         _worker_selector = None
 
     class Registry:
-        models = {port.ARCH: NS(module_name="vllm.models.deepseek_v4", class_name=port.ARCH)}
+        models = {
+            port.ARCH: NS(module_name="vllm.models.deepseek_v4", class_name=port.ARCH),
+            "DSparkDraftModel": NS(module_name="vllm.models.deepseek_v4",
+                                   class_name="DSparkDeepseekV4ForCausalLM"),
+        }
 
         @classmethod
         def register_model(cls, name, path):
@@ -77,6 +81,7 @@ def prefill_platform(monkeypatch):
 
     monkeypatch.setattr(port, "_registry", lambda: Registry)
     monkeypatch.setattr(port, "_entry", None)
+    monkeypatch.setattr(port, "_draft_entry", None)
     context = NS(requested_extensions=set(), requested_capabilities=set())
     with pytest.raises(RuntimeError):
         port.activate(context)
@@ -159,13 +164,13 @@ def test_prefill_worker_requires_active_flash_pcp8(prefill_platform, monkeypatch
     assert host._worker_selector(default, cfg) == default
 
 
-def test_flash_methods_do_not_inherit_v41_replay_or_draft_support():
+def test_flash_methods_support_dspark_only_on_mega():
     from hcu_vllm_das.models.dsv4_prefill import V4DeepGemm, V4MegaMoE
 
     for method in (V4DeepGemm, V4MegaMoE):
         assert method.supports_static_eplb
         assert not method.supports_swa_bounded_replay
-        assert not method.supports_dspark
+        assert method.supports_dspark == (method is V4MegaMoE)
 
 
 def test_v4_placement_and_mega_geometry(monkeypatch):
@@ -619,8 +624,23 @@ def test_v4_zeroing_chunk_coverage(chunks):
     assert (count - 1) * width < chunks * 1024 <= count * width
 
 
+def test_compact_zeroing_preserves_byte_offsets_and_tail():
+    import torch
+    from hcu_vllm_das.dsv41.worker import _compact_zeroing
+
+    meta = (torch.tensor([1024, 2048, 3072], dtype=torch.uint64),
+            torch.tensor([1024, 4096, 6000]), torch.tensor([1023, 4096, 5121]), 2, 4096, 3)
+    flat = _compact_zeroing(meta)
+    assert flat[3:] == (1, 4096, 4)
+    assert [x.tolist() for x in flat[:3]] == [
+        [1024, 2048, 3072, 3072 + 4096 * 4],
+        [1024, 4096, 6000, 6000], [1023, 4096, 4096, 1025]]
+    assert _compact_zeroing(flat) is flat
+
+
 @pytest.mark.hcu
-def test_v4_zeroing_masks_mixed_pages():
+@pytest.mark.parametrize("compact", [False, True])
+def test_v4_zeroing_masks_mixed_pages(compact):
     import torch
     from vllm.v1.worker.utils import KVBlockZeroer
     from hcu_vllm_das.dsv41.worker import _tune_v4_zeroing
@@ -636,7 +656,7 @@ def test_v4_zeroing_masks_mixed_pages():
         torch.full((3,), 6400, device="cuda", dtype=torch.int64),
         torch.tensor(lengths, device="cuda", dtype=torch.int64), 6, 1024, 3,
     )
-    _tune_v4_zeroing(zeroer)
+    _tune_v4_zeroing(zeroer, compact=compact)
     zeroer.zero_block_ids([1, 4])
     for x, length in zip(tensors, lengths):
         ref = torch.full_like(x, 7)
@@ -699,3 +719,188 @@ def test_expert_checkpoint_schemes(monkeypatch, role, rule):
         with pytest.raises(ValueError, match="Channel-FP8"):
             module._method(quant, layer, prefix)
     assert "RoutedExperts" not in quant.target_scheme_map
+
+
+def test_pcp_draft_publication(monkeypatch, request):
+    monkeypatch.setenv("HCU_DSV4_PCP_DSPARK", "1")
+    _, registry = request.getfixturevalue("prefill_platform")
+    assert registry.models["DSparkDraftModel"].class_name == "HcuV4DraftForCausalLM"
+    registry.models["DSparkDraftModel"] = object()
+    with pytest.raises(RuntimeError, match="draft registration"):
+        port.check_health()
+
+
+@pytest.mark.parametrize("key,value", [
+    ("method", "mtp"), ("num_speculative_tokens", 4), ("moe_backend", "auto"),
+    ("enable_adaptive_verification", True), ("draft_model_config", NS(enforce_eager=False)),
+])
+def test_pcp_dspark_scope(key, value, monkeypatch):
+    monkeypatch.setenv("HCU_DSV4_PCP_DSPARK", "1")
+    cfg = config()
+    spec = cfg.speculative_config = NS(method="dspark", moe_backend="deep_gemm",
+        num_speculative_tokens=5, draft_model_config=NS(enforce_eager=True))
+    with pytest.raises(ValueError, match="DSpark 5"):
+        port.validate(cfg)
+    cfg.model_config.hf_config.dspark_block_size = 5
+    port.validate(cfg)
+    setattr(spec, key, value)
+    with pytest.raises(ValueError, match="DSpark 5"):
+        port.validate(cfg)
+
+
+def test_pcp_dspark_private_draft_config(monkeypatch, request):
+    from test_dsv4_decode import _draft_quant_config
+    from test_pcp_dspark_draft import native_draft_config
+    from hcu_vllm_das.models import dsv4_decode
+    from hcu_vllm_das.pcp_dspark_draft import moe_pcp_size
+
+    monkeypatch.setenv("HCU_DSV4_PCP_DSPARK", "1")
+    request.getfixturevalue("prefill_platform")
+    cfg = native_draft_config()
+    cfg.quant_config = _draft_quant_config(monkeypatch, []).quant_config
+    cfg.speculative_config.moe_backend = "deep_gemm"
+    cfg.kernel_config = NS(moe_backend="deep_gemm_mega_moe")
+    cfg.additional_config["hcu_static_eplb"] = {"num_redundant_experts": 16}
+    local = dsv4_decode._config(cfg, draft=True)
+    assert local.parallel_config.prefill_context_parallel_size == 1
+    assert moe_pcp_size(local) == 8
+    assert "hcu_static_eplb" not in local.additional_config
+    assert local.kernel_config.moe_backend == "deep_gemm"
+    assert cfg.kernel_config.moe_backend == "deep_gemm_mega_moe"
+    assert "hcu_static_eplb" in cfg.additional_config
+    assert local.quant_config is not cfg.quant_config
+
+
+@pytest.mark.parametrize("fused", [True, False])
+@pytest.mark.parametrize("rows", [0, 1, 8, 512])
+def test_one_restore_per_c4_layer(monkeypatch, rows, fused):
+    import torch
+    from hcu_vllm_das.models import dsv4_attention as attn
+
+    with torch.inference_mode():
+        packed = torch.arange(rows * 2560, dtype=torch.float32).reshape(rows, 2560)
+        main, index = packed.split((2048, 512), dim=-1)
+        if not fused:
+            main, index = main.clone(), index.clone()
+        order = torch.arange(rows).flip(0)[:max(rows - 1, 1)]
+        positions = torch.arange(len(order))
+        calls = []
+
+        def restore(x):
+            calls.append(x)
+            return x[order]
+
+        meta = {"_v4_restore": (restore, positions)}
+        monkeypatch.setattr(attn, "get_forward_context", lambda: NS(attn_metadata=meta))
+        out = attn._restore_pair(main, index, restore)
+        assert len(calls) == 1
+        if fused:
+            assert calls[0].data_ptr() == packed.data_ptr()
+        for src, score in zip((main, index), out):
+            result, pos, _ = attn._global_positions(None, (score, None, None))
+            assert torch.equal(result, src[order])
+            assert pos is positions
+        assert len(calls) == 1
+        meta.clear()
+        assert attn._global_positions(None, (main, None, None)) is None
+
+
+@pytest.mark.parametrize("indexer", [False, True])
+@pytest.mark.parametrize("rows", [0, 1, 8, 512])
+def test_bundle_kv_preserves_bits(indexer, rows):
+    import torch
+    from hcu_vllm_das.models.dsv4_attention import _restore_bundle
+
+    with torch.inference_mode():
+        kv = torch.randn(rows, 512, dtype=torch.bfloat16)
+        scores = torch.randn(rows, 2560 if indexer else 1024)
+        main, index = scores.split((2048, 512), -1) if indexer else (scores, None)
+        order = torch.arange(rows).flip(0)
+        calls = []
+
+        def restore(packed):
+            calls.append(packed)
+            return packed[order]
+
+        outputs = _restore_bundle(kv, main, index, restore)
+        assert len(calls) == 1 and calls[0].dtype == torch.int32
+        assert outputs[0].is_contiguous()
+        for src, actual in zip((kv, main, index), outputs):
+            if src is None:
+                assert actual is None
+            else:
+                assert actual.dtype == src.dtype
+                assert torch.equal(src[order].view(torch.int32), actual.view(torch.int32))
+
+
+@pytest.mark.hcu
+@pytest.mark.parametrize("use_lt,stream_fp8", [(False, False), (True, False), (True, True)])
+def test_prefill_fp8_stream_and_fallback(use_lt, stream_fp8, monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_prefill as pre
+
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("Requires HIP")
+    kernel = object.__new__(pre._PrefillFP8)
+    kernel.use_lt = use_lt
+    kernel.stream_fp8 = stream_fp8
+    calls = []
+    native = torch._scaled_mm
+
+    def tracked(*args, **kwargs):
+        calls.append((torch.cuda.current_stream(), kwargs["scale_a"].shape,
+                      kwargs["scale_b"].shape))
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "_scaled_mm", tracked)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        gen = torch.Generator(device="cuda").manual_seed(37)
+        for m, n, k in [(2304, 1536, 4096), (4096, 4096, 2048),
+                        (4096, 32768, 1024), (129, 1536, 4096)]:
+            a = torch.randn(m, k, generator=gen, device="cuda").to(torch.float8_e4m3fn)
+            w = torch.randn(n, k, generator=gen, device="cuda").to(torch.float8_e4m3fn)
+            sa = torch.rand(m, 1, generator=gen, device="cuda")
+            sb = torch.rand(n, 1, generator=gen, device="cuda")
+            ref = pre.triton_scaled_mm(a, w.T, sa, sb, torch.bfloat16)
+            got = kernel.apply_scaled_mm(
+                A=a, B=w.T, As=sa, Bs=sb, out_dtype=torch.bfloat16,
+                bias=None, output_shape=(1, m, n))
+            assert torch.cuda.current_stream() == stream
+            assert got.shape == (1, m, n)
+            if stream_fp8 and m >= 2048:
+                assert calls.pop() == (stream, (m, 1), (1, n))
+            assert not calls
+            if not use_lt or m < 2048 or (k == 2048 and not stream_fp8):
+                assert torch.equal(ref, got[0])
+            else:
+                rel = (got[0].float() - ref.float()).norm() / ref.float().norm()
+                assert rel < 1e-4
+
+
+@pytest.mark.parametrize("rows,actual,decode,pcp,expected", [
+    (4096, 4096, 0, True, True), (2304, 2304, 0, True, True),
+    (4096, 4000, 0, True, False), (4096, 4096, 1, True, False),
+    (2304, 2304, 0, False, False), (256, 256, 0, True, False),
+])
+def test_direct_prefill_scope(monkeypatch, rows, actual, decode, pcp, expected):
+    import torch
+    from hcu_adapter.kernels import mla_sparse_prefill_dtk as mla
+    from hcu_vllm_das.models import dsv4_attention as attn
+
+    meta = {"swa": NS(num_decodes=decode, num_decode_tokens=decode,
+                      num_prefill_tokens=actual)}
+    if pcp:
+        meta["_v4_restore"] = ()
+    monkeypatch.setattr(attn, "get_forward_context", lambda: NS(attn_metadata=meta))
+    monkeypatch.setattr(mla, "can_swap_prefill_output", lambda out: True)
+    layer = NS(swa_cache_layer=NS(prefix="swa"))
+    output = torch.empty(rows, 64, 512, device="meta")
+
+    def forward(self, q, kv, positions, out):
+        assert (mla._ZERO_COPY_ROOT.get() is out) == expected
+        assert mla._DSV4_DIRECT.get() == expected
+        return out
+
+    assert attn._direct_prefill(forward)(layer, output, None, None, output) is output
+    assert mla._ZERO_COPY_ROOT.get() is None and not mla._DSV4_DIRECT.get()

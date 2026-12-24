@@ -1,22 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 """V4 Flash PCP8. Keep native model, hash router, weight loop and MRV2 sampling."""
 from copy import copy
+from functools import partial
 from types import MethodType
 
 import torch
 from hcu_adapter.bridges.vllm_dsv41.constructors import bind_constructor
 from vllm.config import get_current_vllm_config
+from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonFP8ScaledMMLinearKernel
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
+    scaled_mm_kernel,
+    triton_scaled_mm,
+)
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
 from vllm.model_executor.layers.quantization.utils.config_utils import is_equal_or_regex_match
+from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym
 from vllm.models.deepseek_v4.amd import model as core
 from vllm.models.deepseek_v41.amd.model import DeepseekV4MixtureOfExperts
 
 from .. import dsv4_prefill as scope
 from .. import static_eplb_runtime as placement
+from ..environment import _flag
+from ..hy4_constructor import bind_constructor as bind_launch
 from ..moe.dsv41_deepgemm import HcuDSV41DeepGemmMethod
 from ..moe.dsv41_megamoe import HcuDSV41MegaMoEMethod
 from .dsv4_attention import V4Attention, V4State
@@ -29,7 +38,7 @@ class _FlashShape:
 
 
 class V4MegaMoE(_FlashShape, HcuDSV41MegaMoEMethod):
-    pass
+    supports_dspark = True
 
 
 class V4DeepGemm(_FlashShape, HcuDSV41DeepGemmMethod):
@@ -190,6 +199,83 @@ def _projection(op):
                             mega_moe=backend == "deep_gemm_mega_moe")
 
 
+class _PrefillLaunch:
+    def __getitem__(self, grid):
+        return partial(scaled_mm_kernel[grid], num_warps=4, num_stages=1)
+
+
+_prefill_mm = bind_launch(triton_scaled_mm, {"scaled_mm_kernel": _PrefillLaunch()})
+_PROJECTIONS = frozenset({(1536, 4096), (32768, 1024), (4096, 8192),
+                          (8192, 1024), (4096, 4096), (4096, 2048)})
+
+
+class _PrefillFP8(TritonFP8ScaledMMLinearKernel):
+    """Dispatch aligned gfx938 row/column scaled GEMMs on the caller stream."""
+
+    stream_fp8 = False
+
+    def apply_scaled_mm(self, *, A, B, out_dtype, As, Bs, bias, output_shape):
+        m, k = A.shape
+        n = B.shape[1]
+        if (2048 <= m <= 6400 and m % 128 == 0 and (n, k) in _PROJECTIONS
+                and A.dtype == B.dtype == torch.float8_e4m3fn
+                and out_dtype == torch.bfloat16 and bias is None):
+            # ROCm torch._scaled_mm consumes A scales [M,1] and weight
+            # scales [1,N]. Its output belongs to the calling stream, so
+            # both attention and shared experts can avoid a second buffer.
+            if (self.stream_fp8 and A.is_contiguous() and B.t().is_contiguous()
+                    and As.dtype == Bs.dtype == torch.float32
+                    and As.numel() == m and Bs.numel() == n
+                    and not torch.cuda.is_current_stream_capturing()):
+                return torch._scaled_mm(
+                    A, B, scale_a=As.reshape(m, 1).contiguous(),
+                    scale_b=Bs.reshape(1, n).contiguous(), out_dtype=out_dtype,
+                ).view(*output_shape)
+            # Keep shared experts on their own stream to overlap with routed
+            # experts. The adapter's LightOp handle belongs to the default
+            # stream. Fence both directions for the attention projections.
+            if ((n, k) not in {(4096, 4096), (4096, 2048)}
+                    and self.use_lt and not torch.cuda.is_current_stream_capturing()):
+                caller = torch.cuda.current_stream(A.device)
+                owner = torch.cuda.default_stream(A.device)
+                # Allocate the result on the consuming stream. The vendor's
+                # 256 MiB temporaries must be reusable on the owner stream
+                # immediately, even when the CPU queues many layers ahead.
+                out = A.new_empty(output_shape, dtype=out_dtype)
+                owner.wait_stream(caller)
+                with torch.cuda.stream(owner):
+                    out.copy_(super().apply_scaled_mm(
+                        A=A, B=B, As=As, Bs=Bs, out_dtype=out_dtype,
+                        bias=bias, output_shape=output_shape))
+                caller.wait_stream(owner)
+                return out
+            return _prefill_mm(A, B, As.contiguous(), Bs.contiguous(), out_dtype).view(*output_shape)
+        return super().apply_scaled_mm(A=A, B=B, As=As, Bs=Bs, out_dtype=out_dtype,
+                                       bias=bias, output_shape=output_shape)
+
+
+def _tune_prefill(model):
+    if not torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.startswith("gfx938"):
+        return
+    from vllm.model_executor.kernels.linear.scaled_mm import triton as backend
+    route = getattr(backend, "_hcu_lightop_scaled_mm", None)
+    use_lt = bool(route) and backend.triton_scaled_mm is route[0]
+    stream_fp8 = (use_lt and _flag("HCU_DSV4_PCP_STREAM_FP8", default=False)
+                  and callable(getattr(torch, "_scaled_mm", None)))
+    count = 0
+    for layer in model.modules():
+        scheme = getattr(layer, "scheme", None)
+        kernel = getattr(scheme, "fp8_linear", None)
+        if (type(kernel) is TritonFP8ScaledMMLinearKernel
+                and kernel.config.activation_quant_key == kFp8DynamicTokenSym):
+            scheme.fp8_linear = _PrefillFP8(kernel.config, kernel.layer_param_names)
+            scheme.fp8_linear.use_lt = use_lt
+            scheme.fp8_linear.stream_fp8 = stream_fp8
+            count += 1
+    core.logger.info_once("V4 Flash gfx938 large-batch FP8: %d projections, LT=%s, caller stream=%s",
+                          count, use_lt, stream_fp8)
+
+
 class V4Decoder(core.DeepseekV4DecoderLayer):
     __init__ = bind_constructor(
         core.DeepseekV4DecoderLayer.__init__,
@@ -226,6 +312,8 @@ class HcuV4PrefillForCausalLM(core.DeepseekV4ForCausalLM, DeepseekV4MixtureOfExp
         cfg.quant_config = copy(cfg.quant_config)
         cfg.quant_config.get_quant_method = MethodType(_method, cfg.quant_config)
         super().__init__(vllm_config=cfg, prefix=prefix)
+        if _flag("HCU_DSV4_PCP_LARGE_FP8", default=False):
+            _tune_prefill(self.model)
         self._placement_config = cfg
         self.moe_mlp_layers = [layer.ffn for layer in self.model.layers]
         self.moe_layers = [layer.experts for layer in self.moe_mlp_layers]

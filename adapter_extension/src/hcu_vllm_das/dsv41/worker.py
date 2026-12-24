@@ -35,7 +35,24 @@ def uses_pcp_channel_fp8(config):
     )
 
 
-def _tune_v4_zeroing(zeroer):
+def _compact_zeroing(meta):
+    """Flatten only nonempty page tiles once, before any request arrives."""
+    addresses, strides, sizes, chunks, width, segments = meta
+    tiles = []
+    for addr, stride, size in zip(addresses.tolist(), strides.tolist(), sizes.tolist()):
+        # Core stores byte addresses but uses int32 units for strides and lengths.
+        for offset in range(0, size, width):
+            tiles.append((addr + 4 * offset, stride, min(width, size - offset)))
+    if not tiles or len(tiles) >= segments * chunks:
+        return meta
+    columns = zip(*tiles)
+    arrays = [old.new_tensor(values) for old, values in zip(meta[:3], columns)]
+    logger.info_once("V4 Flash KV zeroing: %d -> %d active tiles per block",
+                     segments * chunks, len(tiles))
+    return (*arrays, 1, width, len(tiles))
+
+
+def _tune_v4_zeroing(zeroer, *, compact=False):
     """Use wider stores per Core program without changing pages or masks."""
     from vllm.v1.worker.utils import KVBlockZeroer
 
@@ -52,6 +69,8 @@ def _tune_v4_zeroing(zeroer):
     zeroer._meta = (addresses, strides, sizes, (chunks + 3) // 4, 4096, segments)
     logger.info_once("V4 Flash Core KV zeroing: %d segments, %d chunks of %d -> %d of 4096",
                      segments, chunks, width, (chunks + 3) // 4)
+    if compact:
+        zeroer._meta = _compact_zeroing(zeroer._meta)
 
 
 class HcuDSV41PcpWorker(Worker):
@@ -76,7 +95,11 @@ class HcuDSV41PcpWorker(Worker):
         if dsv4_prefill.is_v4(self.vllm_config):
             import torch
             if torch.cuda.get_device_properties(self.device).gcnArchName.startswith("gfx938"):
-                _tune_v4_zeroing(self.model_runner.kv_block_zeroer)
+                from ..environment import _flag
+                _tune_v4_zeroing(
+                    self.model_runner.kv_block_zeroer,
+                    compact=_flag("HCU_DSV4_PCP_COMPACT_ZERO", default=False),
+                )
         return result
 
     def determine_available_memory(self):

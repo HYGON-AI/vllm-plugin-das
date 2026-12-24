@@ -21,6 +21,7 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 
+from ..environment import _flag
 from ..hy4_constructor import bind_constructor
 
 
@@ -51,10 +52,10 @@ class _CompressorBackend(CompressorBackend):
         return True
 
 
-def _bind_global_compressor(compressor):
+def _bind_global_compressor(compressor, *, paired=False):
     # V4State supplies global state slots, positions and request indices.
     compressor.state_cache.get_attn_backend = lambda: _CompressorBackend
-    compressor.register_forward_pre_hook(_global_scores)
+    compressor.register_forward_pre_hook(_global_positions if paired else _global_scores)
 
 
 class _MLABackend(rocm.DeepseekV4ROCMAiterMLASparseBackend):
@@ -150,6 +151,43 @@ class V4State(DefaultModelState):
         return meta
 
 
+def _global_positions(module, inputs):
+    # C4 scores have already been restored together. Query positions elsewhere
+    # in the attention layer must stay local to this PCP rank.
+    meta = get_forward_context().attn_metadata
+    if not isinstance(meta, dict) or "_v4_restore" not in meta:
+        return None
+    return inputs[0], meta["_v4_restore"][1], inputs[2]
+
+
+def _restore_pair(main, index, restore):
+    # Core's fused GEMM returns adjacent views. Reuse that allocation even
+    # in inference_mode, where tensors do not record their view base.
+    rows, width = main.shape
+    stride = (width + index.shape[1], 1)
+    if (main.stride() == index.stride() == stride
+            and main.untyped_storage().data_ptr() == index.untyped_storage().data_ptr()
+            and index.storage_offset() == main.storage_offset() + width
+            and main.shape[0] == index.shape[0] and main.dtype == index.dtype):
+        packed = main.as_strided((rows, stride[0]), stride)
+    else:
+        packed = torch.cat((main, index), dim=-1)
+    return restore(packed).split((width, index.shape[1]), dim=-1)
+
+
+def _restore_bundle(kv, main, index, restore):
+    # Reinterpret BF16 pairs and FP32 scores as 32-bit words. No cast,
+    # reduction or arithmetic is allowed on the payload.
+    tensors = (kv, main) if index is None else (kv, main, index)
+    words = tuple(t.view(torch.int32) for t in tensors)
+    packed = restore(torch.cat(words, dim=-1))
+    pieces = packed.split([w.shape[-1] for w in words], dim=-1)
+    full_kv = pieces[0].view(kv.dtype).contiguous()
+    full_main = pieces[1].view(main.dtype)
+    full_index = None if index is None else pieces[2].view(index.dtype)
+    return full_kv, full_main, full_index
+
+
 def _global_scores(module, inputs):
     meta = get_forward_context().attn_metadata
     if not isinstance(meta, dict) or "_v4_restore" not in meta:
@@ -233,6 +271,29 @@ def _forward_mqa(device):
     })
 
 
+def _direct_prefill(forward):
+    from hcu_adapter.kernels.mla_sparse_prefill_dtk import (
+        can_swap_prefill_output, zero_copy_output_scope,
+    )
+
+    def run(self, q, kv, positions, output):
+        # ROCm allocates o_padded in forward. Keep that exact tensor alive
+        # through attention, in-place inverse RoPE and the output projection.
+        if (isinstance(output, torch.Tensor) and output.shape == q.shape
+                and q.shape[0] in (2304, 4096)):
+            meta = get_forward_context().attn_metadata
+            if isinstance(meta, dict) and "_v4_restore" in meta:
+                swa = meta[self.swa_cache_layer.prefix]
+                if (not swa.num_decodes and not swa.num_decode_tokens
+                        and swa.num_prefill_tokens == q.shape[0]
+                        and can_swap_prefill_output(output)):
+                    with zero_copy_output_scope(output, dsv4_direct=True):
+                        return forward(self, q, kv, positions, output)
+        return forward(self, q, kv, positions, output)
+
+    return run
+
+
 class V4Attention(rocm.DeepseekV4ROCMAiterMLAAttention):
     backend_cls = _MLABackend
     swa_backend_cls = _SWABackend
@@ -245,15 +306,49 @@ class V4Attention(rocm.DeepseekV4ROCMAiterMLAAttention):
         super().__init__(*args, **kwargs)
         # All ranks must launch collectives in identical order, even when
         # only some have reached the short-context indexer threshold.
-        self.forward_mqa = MethodType(_forward_mqa(self.q_norm.weight.device), self)
+        forward = _forward_mqa(self.q_norm.weight.device)
+        if _flag("HCU_DSV4_PCP_DIRECT_MLA", default=False):
+            forward = _direct_prefill(forward)
+        self.forward_mqa = MethodType(forward, self)
         self.aux_stream_list = None
         self._use_aiter_sparse_mla = False
+        self._bundle_kv = (self.compressor is not None
+                           and _flag("HCU_DSV4_PCP_BUNDLE_KV", default=False))
+        self._pair_scores = (not self._bundle_kv and self.indexer is not None
+                             and self.compressor is not None
+                             and _flag("HCU_DSV4_PCP_PAIR_SCORES", default=False))
+        paired = self._pair_scores or self._bundle_kv
         if self.compressor is not None:
-            _bind_global_compressor(self.compressor)
+            _bind_global_compressor(self.compressor, paired=paired)
         if self.indexer is not None:
             self.indexer.aux_stream = None
             self.indexer.k_cache.get_attn_backend = lambda: _IndexerBackend
-            _bind_global_compressor(self.indexer.compressor)
+            _bind_global_compressor(self.indexer.compressor, paired=paired)
+
+    def _run_parallel_input_projections(self, hidden_states):
+        result = super()._run_parallel_input_projections(hidden_states)
+        if not self._pair_scores:
+            return result
+        meta = get_forward_context().attn_metadata
+        if not isinstance(meta, dict) or "_v4_restore" not in meta:
+            return result
+        qr_kv, main, index, weights = result
+        main, index = _restore_pair(main, index, meta["_v4_restore"][0])
+        return qr_kv, main, index, weights
+
+    def _prepare_and_attn(self, hidden_states, qr, kv, qr_scale, kv_score,
+                          indexer_kv_score, indexer_weights, positions, o_padded):
+        if self._bundle_kv:
+            meta = get_forward_context().attn_metadata
+            if isinstance(meta, dict) and "_v4_restore" in meta:
+                global_kv, kv_score, indexer_kv_score = _restore_bundle(
+                    kv, kv_score, indexer_kv_score, meta["_v4_restore"][0])
+                # The eager sequential pipeline passes kv directly to
+                # _fused_qnorm_rope_kv_insert. Keep both views call-local.
+                kv = (kv, global_kv)
+        return super()._prepare_and_attn(
+            hidden_states, qr, kv, qr_scale, kv_score, indexer_kv_score,
+            indexer_weights, positions, o_padded)
 
     def _get_indexer_cls(self, vllm_config):
         return _Indexer
@@ -272,8 +367,12 @@ class V4Attention(rocm.DeepseekV4ROCMAiterMLAAttention):
         restore, cache_positions = attn_metadata["_v4_restore"]
         cache = self.swa_cache_layer.kv_cache
         cos_sin = self.rotary_emb.cos_sin_cache
+        if isinstance(kv, tuple):
+            kv, global_kv = kv
+        else:
+            global_kv = restore(kv.contiguous())
         torch.ops._C.fused_deepseek_v4_kv_rope_insert(
-            restore(kv.contiguous()), cache, swa.cache_slot_mapping, cache_positions,
+            global_kv, cache, swa.cache_slot_mapping, cache_positions,
             cos_sin, swa.block_size, None, False)
         return torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
             q, kv, cache.view(cache.shape[0], -1), swa.slot_mapping[:0], positions,
