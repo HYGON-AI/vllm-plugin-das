@@ -8,8 +8,8 @@ import argparse
 import os
 import sys
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
@@ -37,7 +37,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True, type=Path)
     parser.add_argument("--artifact-root", required=True, type=Path)
-    parser.add_argument("--mode", required=True, choices=("server", "multi-card"))
+    parser.add_argument(
+        "--mode", required=True, choices=("server", "multi-card", "qwen3-fa")
+    )
     parser.add_argument("--collect-only", action="store_true")
     args = parser.parse_args(argv)
 
@@ -73,6 +75,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "-k",
             "qwen25_15b_openai_server_smoke",
         ]
+    elif args.mode == "qwen3-fa":
+        selected = [str(repository / "tests/integration/server/test_qwen3_fa_bi.py")]
     else:
         selected = [
             str(repository / "tests/integration/parallel/test_tp_ep_models.py"),
@@ -101,7 +105,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"release smoke did not produce JUnit: {junit}", file=sys.stderr)
         return 2
     tests, skipped, failures = _junit_counts(junit)
-    if returncode or tests != 1 or skipped or failures:
+    expected = 2 if args.mode == "qwen3-fa" else 1
+    if returncode or tests != expected or skipped or failures:
         print(
             f"release smoke failed closed: rc={returncode} tests={tests} "
             f"skipped={skipped} failures={failures}",
