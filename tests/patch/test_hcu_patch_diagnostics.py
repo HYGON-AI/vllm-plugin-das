@@ -896,11 +896,18 @@ def test_url_error_keeps_nested_dns_failure():
     assert failure.reason is original and TARGET_MODULE in str(original)
 
 
-@pytest.mark.parametrize("signal", ["asyncio", "future", "interrupt", "exit", "mixed", "group", "nested"])
+@pytest.mark.parametrize(
+    "signal",
+    ["asyncio", "future", "interrupt", "exit", "mixed", "group", "nested",
+     "private_future", "private_group", "private_nested"],
+)
 def test_cancelled_spec_probe_can_be_retried(monkeypatch, signal):
     import asyncio
     from concurrent.futures import CancelledError
 
+    private = signal.startswith("private_")
+    signal = signal.removeprefix("private_")
+    args = (f"{TARGET_MODULE} probe cancelled",) if private else ()
     if signal in ("mixed", "group", "nested") and not hasattr(builtins, "BaseExceptionGroup"):
         pytest.skip("requires Python 3.11")
     cancelled = {
@@ -908,7 +915,7 @@ def test_cancelled_spec_probe_can_be_retried(monkeypatch, signal):
         "nested": None,
         "mixed": None,
         "asyncio": asyncio.CancelledError(),
-        "future": CancelledError(),
+        "future": CancelledError(*args),
         "interrupt": KeyboardInterrupt(),
         "exit": SystemExit(3),
     }[signal]
@@ -917,9 +924,9 @@ def test_cancelled_spec_probe_can_be_retried(monkeypatch, signal):
             "probe", [asyncio.CancelledError(), ImportError(TARGET_MODULE)]
         )
     if signal in ("group", "nested"):
-        cancelled = builtins.ExceptionGroup("cancel", [CancelledError()])
+        cancelled = builtins.ExceptionGroup("cancel", [CancelledError(*args)])
         if signal == "nested":
-            cancelled = builtins.ExceptionGroup("outer", [CancelledError(), cancelled])
+            cancelled = builtins.ExceptionGroup("outer", [CancelledError(*args), cancelled])
     target = "_hcu_cancelled_spec_probe"
     registry = PatchRegistry()
     coordinator = ExactImportCoordinator(registry=registry)
@@ -952,6 +959,17 @@ def test_cancelled_spec_probe_can_be_retried(monkeypatch, signal):
         if signal == "mixed":
             assert isinstance(caught.value.exceptions[0], asyncio.CancelledError)
             assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+        elif private:
+            pending = [caught.value]
+            while pending:
+                item = pending.pop()
+                if isinstance(item, getattr(builtins, "ExceptionGroup", ())):
+                    pending.extend(item.exceptions)
+                else:
+                    assert type(item) is CancelledError
+                    assert item.args == (display_path(args[0]),)
+            assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+            assert TARGET_MODULE in "".join(traceback.format_exception(cancelled))
         else:
             assert caught.value is cancelled
         assert registry.get(PATCH_ID) == before
@@ -1038,3 +1056,33 @@ def test_cancel_and_real_finder_error_still_latch(monkeypatch):
             importlib.import_module(target)
     finally:
         coordinator.uninstall()
+
+
+@pytest.mark.parametrize("case", ["zip", "section"])
+@pytest.mark.parametrize("hidden_frame", [False, True])
+def test_structured_import_and_config_errors(case, hidden_frame):
+    from configparser import NoSectionError
+    from zipimport import ZipImportError
+
+    label = "provider" if hidden_frame else TARGET_MODULE
+    if case == "zip":
+        failure = ZipImportError(f"cannot load {label}", name="provider", path="plugin.zip")
+    else:
+        failure = NoSectionError(label)
+    filename = "/amd/provider.py" if hidden_frame else "/public/provider.py"
+    namespace = {"failure": failure}
+    exec(compile("def apply(): raise failure", filename, "exec"), namespace)
+    registry = PatchRegistry()
+    with pytest.raises(type(failure)) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, namespace["apply"], registry=registry)
+    error = caught.value
+    assert type(error) is type(failure)
+    if case == "zip":
+        assert (error.name, error.path) == ("provider", "plugin.zip")
+    else:
+        assert error.section == display_path(label)
+        assert failure.section == label
+    rendered = "".join(traceback.format_exception(error))
+    assert TARGET_MODULE not in rendered and "/amd/" not in rendered
+    assert display_path(label) in rendered
+    assert type(error).__name__ in registry.get(PATCH_ID).failure_reason
