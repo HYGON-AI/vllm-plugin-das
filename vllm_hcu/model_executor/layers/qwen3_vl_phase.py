@@ -35,24 +35,33 @@ def refresh_projections(model: torch.nn.Module) -> None:
             _refresh_projection(layer, packed)
 
 
+def _after_load_state_dict(layer: torch.nn.Module, incompatible_keys) -> None:
+    # PyTorch loads only persistent state. A direct load on a parent module
+    # bypasses both Worker callbacks, including when assign=True replaces weight.
+    _refresh_projection(layer, layer._qwen3_vl_kn)
+
+
 def pack_projection(layer: torch.nn.Module) -> None:
     # Checkpoint loaders can call process_weights_after_loading again.
     packed = getattr(layer, "_qwen3_vl_kn", None)
     if packed is not None:
         _refresh_projection(layer, packed)
-        return
-    weight = layer.weight
-    if (
-        weight.dtype != torch.bfloat16
-        or not weight.is_cuda
-        or tuple(weight.shape) not in TEXT_SHAPES | VISION_SHAPES
-    ):
-        return
-    if not weight.is_contiguous():
-        raise ValueError("Expected contiguous Qwen3-VL [N, K] weights")
-    layer.register_buffer(
-        "_qwen3_vl_kn", weight.detach().t().contiguous(), persistent=False
-    )
+    else:
+        weight = layer.weight
+        if (
+            weight.dtype != torch.bfloat16
+            or not weight.is_cuda
+            or tuple(weight.shape) not in TEXT_SHAPES | VISION_SHAPES
+        ):
+            return
+        if not weight.is_contiguous():
+            raise ValueError("Expected contiguous Qwen3-VL [N, K] weights")
+        layer.register_buffer(
+            "_qwen3_vl_kn", weight.detach().t().contiguous(), persistent=False
+        )
+    if not getattr(layer, "_qwen3_vl_reload_hook_registered", False):
+        layer.register_load_state_dict_post_hook(_after_load_state_dict)
+        layer._qwen3_vl_reload_hook_registered = True
 
 
 def _packed_mm(x: Tensor, weight_kn: Tensor) -> Tensor:

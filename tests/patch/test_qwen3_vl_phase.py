@@ -114,3 +114,61 @@ def test_checkpoint_repack_reuses_existing_storage():
     layer.weight = torch.nn.Parameter(torch.ones(16, 7, dtype=torch.bfloat16))
     with pytest.raises(RuntimeError, match="Incompatible Qwen3-VL"):
         phase.refresh_projections(layer)
+
+
+@pytest.mark.parametrize("assign", [False, True])
+@pytest.mark.parametrize("inference", [False, True])
+def test_state_dict_reload_keeps_phase_boundary_consistent(
+    monkeypatch, assign, inference
+):
+    monkeypatch.setattr(phase, "TEXT_SHAPES", {(16, 8)})
+    with torch.inference_mode(inference), torch.no_grad():
+        model = torch.nn.ModuleList(
+            torch.nn.Linear(8, n, bias=False, dtype=torch.bfloat16) for n in (16, 12)
+        )
+        for layer in model:
+            layer.weight.fill_(1)
+            layer.register_buffer(
+                "_qwen3_vl_kn", layer.weight.T.contiguous(), persistent=False
+            )
+            before = len(layer._load_state_dict_post_hooks)
+            phase.pack_projection(layer)
+            phase.pack_projection(layer)
+            assert len(layer._load_state_dict_post_hooks) == before + 1
+        packed = [layer._qwen3_vl_kn for layer in model]
+        x = torch.zeros(257, 8, dtype=torch.bfloat16)
+        x[:, 0] = 1
+        for value in (2, 3):
+            state = {
+                k: torch.full_like(w, value) for k, w in model.state_dict().items()
+            }
+            assert set(state) == {"0.weight", "1.weight"}
+            model.load_state_dict(state, assign=assign)
+            for layer, buf in zip(model, packed):
+                assert layer._qwen3_vl_kn is buf
+                for m in (256, 257):
+                    result = phase.project(x[:m], layer.weight, buf)
+                    torch.testing.assert_close(
+                        result, torch.full_like(result, value), rtol=0, atol=0
+                    )
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_direct_copy_requires_refresh_before_resuming(monkeypatch, inference):
+    monkeypatch.setattr(phase, "TEXT_SHAPES", {(16, 8)})
+    with torch.inference_mode(inference), torch.no_grad():
+        layer = torch.nn.Linear(8, 16, bias=False, dtype=torch.bfloat16)
+        layer.weight.fill_(1)
+        packed = layer.weight.T.contiguous()
+        layer.register_buffer("_qwen3_vl_kn", packed, persistent=False)
+        phase.pack_projection(layer)
+        ptr = packed.data_ptr()
+        x = torch.zeros(257, 8, dtype=layer.weight.dtype)
+        x[:, 0] = 1
+        # Raw writes bypass load_state_dict and both Worker update callbacks.
+        layer.weight.copy_(torch.full_like(layer.weight, 2))
+        phase.refresh_projections(layer)
+        assert layer._qwen3_vl_kn.data_ptr() == ptr
+        for m in (256, 257):
+            y = phase.project(x[:m], layer.weight, packed)
+            torch.testing.assert_close(y, torch.full_like(y, 2), rtol=0, atol=0)

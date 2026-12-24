@@ -52,9 +52,17 @@ restart with the [original NN service recipe](qwen3_vl_gfx946.md), including
   engine in the same process can then initialize its own table. The plugin
   clears only its own `ROCBLAS_TENSILE_LIBPATH` value. The installed DTK files
   are read-only inputs. No tuning runs at startup.
-- Worker weight reloads and completed target weight transfers refresh the
-  packed text and vision buffers in place so captured addresses stay valid.
+- Worker weight reloads, completed target weight transfers and PyTorch
+  `load_state_dict()` refresh the packed text and vision buffers in place.
   An incompatible projection layout raises an error during the update.
+  Keep parameter addresses stable for graph replay. Replacing parameters
+  (including `assign=True`) requires recapture before serving.
+- Pause inference throughout updates. Raw writes such as `weight.copy_()` or
+  `weight.data` bypass the load hooks. After any such write, call
+  `refresh_projections(model)` from `vllm_hcu.model_executor.layers.qwen3_vl_phase`
+  on the worker before serving another request. Otherwise text M ≤ 256 can
+  see the new weights while larger M and vision still use the old ones.
+  Leave phase dispatch disabled if the updater cannot enforce this sequence.
 - Each eligible prefill step builds a CPU map of active 128-token pages once
   per attention metadata instance. Layers gather their own K/V tensors.
   Updating the block table invalidates the map. Decode skips this map.
