@@ -54,8 +54,10 @@ the existing dependency checks. Medium deadline remains a separate opt-in.
 On the v0.33 V2 runner with PCP8, DP1, PP1 and LayerSplit, the P worker can combine
 `--async-scheduling`, `VLLM_HCU_DSV41_SLO_SCHEDULING=1` and
 `"hcu_prefill_batch_wait_ms": 8` in the existing `--additional-config` object.
-Standalone LayerSplit keeps the wait local. A Mooncake producer is required
-only for PD KV handoff.
+Standalone V4.1 requires `--enable-layer-split` for either SPF/SLO or a
+positive batch wait window. Without it, startup reports the requested
+options before scheduler selection. A Mooncake producer is required only
+for PD KV handoff.
 Keep ROCm DeepEP HT DBO disabled. A zero or omitted window disables waiting
 independently of the SLO preset. Use `--no-async-scheduling` to return to
 the synchronous scheduler.

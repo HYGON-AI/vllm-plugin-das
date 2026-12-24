@@ -134,8 +134,17 @@ class DsaLayerSplitCacheBuilder(DefaultKVCacheConfigBuilder):
 
 
 def builder_for_config(config):
-    if split_config(config) is None:
-        transfer = config.kv_transfer_config
+    from .layer_split_config import validate_standalone_prefill
+    from .v41_pcp import is_v41
+
+    split = split_config(config)
+    transfer = config.kv_transfer_config
+    # The default builder never constructs the Layer Split scheduler, so its
+    # constructor cannot reject unsupported requests on the replicated path.
+    model = getattr(config, 'model_config', None)
+    if transfer is None and is_v41(getattr(model, 'hf_config', None)):
+        validate_standalone_prefill(config, has_split=split is not None)
+    if split is None:
         if (transfer is not None and transfer.kv_role == 'kv_consumer'
                 and transfer.kv_connector == 'HcuLayerSplitMooncakeConnector'):
             from .mooncake_layer_split import draft_context_enabled, validate_config

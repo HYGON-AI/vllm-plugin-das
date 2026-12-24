@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from hcu_vllm_das import dsa_cache_scheduler as sched
+from hcu_vllm_das.environment import DSV41_SLO_SWITCH
 
 
 @pytest.fixture
@@ -124,7 +125,7 @@ def local_slo_config(async_scheduler_config, monkeypatch):
         enable_chunked_prefill=True, long_prefill_token_threshold=0, policy="fcfs",
         max_num_batched_tokens=32768,
     )
-    monkeypatch.setenv(sched.DSV41_SLO_SWITCH, "1")
+    monkeypatch.setenv(DSV41_SLO_SWITCH, "1")
     cls = sched.IndependentAsyncScheduler
     monkeypatch.setattr(cls, "use_v2_model_runner", True, raising=False)
     monkeypatch.setattr(cls, "scheduler_config", cfg.scheduler_config, raising=False)

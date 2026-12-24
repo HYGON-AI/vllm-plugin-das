@@ -5,7 +5,6 @@ import time
 from collections import OrderedDict
 from copy import copy
 from functools import wraps
-from sys import float_info
 
 from vllm.logger import init_logger
 from vllm.v1.core.block_pool import BlockPool
@@ -23,8 +22,7 @@ from .dsa_cache_pools import IndependentKVCacheConfig
 from .dsa_prefill_pages import (
     PrefillRequest, is_layer_split_mooncake_producer, keeps_prompt_rows,
 )
-from .environment import DSV41_SLO_SWITCH, _flag
-from .layer_split_config import layer_split_enabled
+from .layer_split_config import layer_split_enabled, prefill_policy_options
 
 logger = init_logger("vllm." + __name__)
 
@@ -142,14 +140,6 @@ def install_independent_pools(manager, config):
         coordinator.verify_and_split_kv_cache_groups()
     manager.coordinator = coordinator
     manager.block_pool = coordinator.block_pool
-
-
-def _prefill_batch_wait_ms(config):
-    wait_ms = (config.additional_config or {}).get("hcu_prefill_batch_wait_ms", 0)
-    if (isinstance(wait_ms, bool) or not isinstance(wait_ms, (int, float))
-            or not 0 <= wait_ms <= float_info.max):
-        raise ValueError("hcu_prefill_batch_wait_ms requires a finite, nonnegative number")
-    return wait_ms
 
 
 def _protect_oldest(jobs, arrivals, available, budget, max_wait, now,
@@ -391,7 +381,7 @@ class _PrefillPolicy:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         cfg = self.vllm_config
-        window_ms = _prefill_batch_wait_ms(cfg)
+        window_ms, preset, spf_requested = prefill_policy_options(cfg)
         transfer = getattr(cfg, "kv_transfer_config", None)
         local_error = self._local_prefill_error(cfg) if transfer is None else None
         local_prefill = transfer is None and local_error is None
@@ -402,14 +392,12 @@ class _PrefillPolicy:
         )
         self._prefill_batch_wait = window_ms / 1000 if can_wait else 0
         self._prefill_deadline = None
+
         # Supply defaults locally. Legacy per-feature settings still win and
         # incompatible combinations go through the same checks as before.
-        preset = _flag(DSV41_SLO_SWITCH, default=False)
-
         def enabled(name):
             return os.getenv(name, "1" if preset else "0") == "1"
 
-        spf_requested = enabled("AX_TRA155_SPF")
         if spf_requested and local_error:
             raise ValueError(f"Standalone SPF/SLO requires {local_error}")
         self._spf = spf_requested and (local_prefill or producer)
