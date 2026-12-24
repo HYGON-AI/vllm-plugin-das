@@ -270,10 +270,6 @@ class UnquantizedLinearMethod(LinearMethodBase):
         set_weight_attrs(weight, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if self._phase_gemm and not henvs.VLLM_USE_NN:
-            from .qwen3_vl_phase import pack_projection
-
-            pack_projection(layer)
         if current_platform.is_cpu():
             if layer.weight.ndim != 2:
                 # this is not a linear layer
@@ -290,11 +286,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
     ) -> torch.Tensor:
         if envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda_alike():
             return linear_batch_invariant(x, layer.weight, bias)
-        if hasattr(layer, "_qwen3_vl_kn"):
-            from .qwen3_vl_phase import project
+        if self._phase_gemm and not henvs.VLLM_USE_NN:
+            from .qwen3_vl_phase import eligible, project
 
-            result = project(x, layer.weight, layer._qwen3_vl_kn)
-            return result if bias is None else result + bias
+            if eligible(layer.weight):
+                result = project(x, layer.weight)
+                return result if bias is None else result + bias
         if self._bolt_gemm is not None:
             weight = layer.weight.t() if henvs.VLLM_USE_NN else layer.weight
             return self._bolt_gemm(layer, x, weight, bias)

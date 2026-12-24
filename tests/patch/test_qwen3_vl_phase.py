@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU coverage for the opt-in phase split, config and worker admission."""
+"""Regression coverage for the opt-in phase split, config and worker admission."""
 
 import os
 import sys
@@ -17,21 +17,28 @@ from vllm_hcu.patch.platform.core_fix.patch_vllm_config import apply_qwen3_vl_ma
 @pytest.mark.parametrize("dims", [(1,), (16,), (236,), (2, 128), (257,), (2, 256)])
 @pytest.mark.parametrize("text", [True, False])
 def test_phase_routes_by_flattened_rows(monkeypatch, dims, text):
-    # Distinct values expose which representation was read, even at the boundary.
     monkeypatch.setattr(phase, "TEXT_SHAPES", {(16, 8)} if text else set())
     weight = torch.ones(16, 8, dtype=torch.bfloat16)
-    packed = torch.full((8, 16), 2, dtype=weight.dtype)
     x = torch.ones(*dims, 16, dtype=weight.dtype)[..., ::2]
-    result = phase.project(x, weight, packed)
+    calls = []
+    packed_mm = phase._packed_mm
+
+    def record(x, kn):
+        calls.append(kn.shape)
+        assert kn.is_contiguous()
+        return packed_mm(x, kn)
+
+    monkeypatch.setattr(phase, "_packed_mm", record)
+    result = phase.project(x, weight)
     native = text and x.numel() // 8 <= 256
+    assert calls == ([] if native else [(8, 16)])
     assert result.shape == (*dims, 16) and result.is_contiguous()
-    torch.testing.assert_close(result, torch.full_like(result, 8 if native else 16))
+    torch.testing.assert_close(result, torch.full_like(result, 8))
 
 
 def test_compiled_dynamic_projection(monkeypatch):
     monkeypatch.setattr(phase, "TEXT_SHAPES", {(16, 8)})
     weight = torch.randn(16, 8)
-    packed = weight.t().contiguous()
     graphs = []
 
     def capture(graph, inputs):
@@ -40,10 +47,11 @@ def test_compiled_dynamic_projection(monkeypatch):
 
     @torch.compile(backend=capture, dynamic=True, fullgraph=True)
     def run(x):
-        return phase.project(x, weight, packed)
+        return phase.project(x, weight)
 
     # Start with M distinct from K and N to avoid duck shaping in Dynamo.
-    for m in (32, 257, 256, 16):
+    for m in (32, 257, 256, 16, 257):
+        weight.data.add_(1)
         x = torch.randn(m, 8)
         torch.testing.assert_close(run(x), torch.nn.functional.linear(x, weight))
     assert len(graphs) == 1
@@ -102,20 +110,6 @@ def test_phase_admission(monkeypatch):
     assert os.environ[launcher.LIBPATH] == "explicit"
 
 
-def test_checkpoint_repack_reuses_existing_storage():
-    layer = torch.nn.Linear(8, 16, dtype=torch.bfloat16)
-    with torch.inference_mode():
-        packed = torch.zeros(8, 16, dtype=layer.weight.dtype)
-        layer.register_buffer("_qwen3_vl_kn", packed, persistent=False)
-    phase.pack_projection(layer)
-    assert layer._qwen3_vl_kn is packed
-    torch.testing.assert_close(packed, layer.weight.T)
-    assert "_qwen3_vl_kn" not in layer.state_dict()
-    layer.weight = torch.nn.Parameter(torch.ones(16, 7, dtype=torch.bfloat16))
-    with pytest.raises(RuntimeError, match="Incompatible Qwen3-VL"):
-        phase.refresh_projections(layer)
-
-
 @pytest.mark.parametrize("assign", [False, True])
 @pytest.mark.parametrize("inference", [False, True])
 def test_state_dict_reload_keeps_phase_boundary_consistent(
@@ -123,52 +117,75 @@ def test_state_dict_reload_keeps_phase_boundary_consistent(
 ):
     monkeypatch.setattr(phase, "TEXT_SHAPES", {(16, 8)})
     with torch.inference_mode(inference), torch.no_grad():
-        model = torch.nn.ModuleList(
-            torch.nn.Linear(8, n, bias=False, dtype=torch.bfloat16) for n in (16, 12)
-        )
-        for layer in model:
-            layer.weight.fill_(1)
-            layer.register_buffer(
-                "_qwen3_vl_kn", layer.weight.T.contiguous(), persistent=False
-            )
-            before = len(layer._load_state_dict_post_hooks)
-            phase.pack_projection(layer)
-            phase.pack_projection(layer)
-            assert len(layer._load_state_dict_post_hooks) == before + 1
-        packed = [layer._qwen3_vl_kn for layer in model]
-        x = torch.zeros(257, 8, dtype=torch.bfloat16)
-        x[:, 0] = 1
+        layer = torch.nn.Linear(8, 16, bias=False, dtype=torch.bfloat16)
+        x = torch.ones(257, 8, dtype=layer.weight.dtype)
         for value in (2, 3):
-            state = {
-                k: torch.full_like(w, value) for k, w in model.state_dict().items()
-            }
-            assert set(state) == {"0.weight", "1.weight"}
-            model.load_state_dict(state, assign=assign)
-            for layer, buf in zip(model, packed):
-                assert layer._qwen3_vl_kn is buf
-                for m in (256, 257):
-                    result = phase.project(x[:m], layer.weight, buf)
-                    torch.testing.assert_close(
-                        result, torch.full_like(result, value), rtol=0, atol=0
-                    )
+            layer.load_state_dict(
+                {"weight": torch.full_like(layer.weight, value)}, assign=assign
+            )
+            for m in (256, 257):
+                torch.testing.assert_close(
+                    phase.project(x[:m], layer.weight), layer(x[:m])
+                )
 
 
 @pytest.mark.parametrize("inference", [False, True])
-def test_direct_copy_requires_refresh_before_resuming(monkeypatch, inference):
-    monkeypatch.setattr(phase, "TEXT_SHAPES", {(16, 8)})
+@pytest.mark.parametrize("text", [True, False])
+def test_direct_weight_edits_cross_phase_boundary(monkeypatch, inference, text):
+    monkeypatch.setattr(phase, "TEXT_SHAPES", {(16, 8)} if text else set())
     with torch.inference_mode(inference), torch.no_grad():
-        layer = torch.nn.Linear(8, 16, bias=False, dtype=torch.bfloat16)
-        layer.weight.fill_(1)
-        packed = layer.weight.T.contiguous()
-        layer.register_buffer("_qwen3_vl_kn", packed, persistent=False)
-        phase.pack_projection(layer)
-        ptr = packed.data_ptr()
-        x = torch.zeros(257, 8, dtype=layer.weight.dtype)
+        w = torch.ones(16, 8, dtype=torch.bfloat16)
+        x = torch.zeros(257, 8, dtype=w.dtype)
         x[:, 0] = 1
-        # Raw writes bypass load_state_dict and both Worker update callbacks.
-        layer.weight.copy_(torch.full_like(layer.weight, 2))
-        phase.refresh_projections(layer)
-        assert layer._qwen3_vl_kn.data_ptr() == ptr
-        for m in (256, 257):
-            y = phase.project(x[:m], layer.weight, packed)
-            torch.testing.assert_close(y, torch.full_like(y, 2), rtol=0, atol=0)
+
+        def check():
+            for m in (256, 257):
+                y = phase.project(x[:m], w)
+                expected = w[:, 0].expand(m, -1)
+                torch.testing.assert_close(y, expected, rtol=0, atol=0)
+
+        check()
+        w.copy_(torch.full_like(w, 2))
+        check()
+        w.fill_(3)
+        check()
+        w.data.copy_(torch.full_like(w, 4))
+        check()
+        w.data[7, 0] = -5
+        check()
+
+
+@pytest.mark.hcu
+@pytest.mark.parametrize("shape", sorted(phase.PROJECTION_SHAPES))
+@torch.inference_mode()
+def test_direct_writes_visible_in_captured_projections(shape):
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires gfx946")
+    props = torch.cuda.get_device_properties(0)
+    if props.gcnArchName.split(":")[0] != "gfx946" or props.multi_processor_count != 96:
+        pytest.skip("requires one 96-CU gfx946")
+
+    stream = torch.cuda.Stream(device=0)
+    with torch.cuda.stream(stream):
+        n, k = shape
+        weight = torch.ones(n, k, dtype=torch.bfloat16, device="cuda:0")
+        assert phase.eligible(weight)
+        x = torch.zeros(257, k, dtype=weight.dtype, device=weight.device)
+        x[:, 0] = 1
+
+        def run():
+            return [phase.project(x[:m], weight) for m in (256, 257)]
+
+        for _ in range(3):
+            run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            outputs = run()
+        for value in (2, 3):
+            weight.data.copy_(torch.full_like(weight, value))
+            weight.data[7, 0] = -value
+            graph.replay()
+            for y in outputs + run():
+                expected = torch.full_like(y, value)
+                expected[:, 7] = -value
+                torch.testing.assert_close(y, expected, rtol=0, atol=0)

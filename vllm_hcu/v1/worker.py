@@ -163,17 +163,8 @@ class HcuGPUWorker(Worker):
             self._release_phase_tables()
             raise
 
-    def _refresh_phase_projections(self, model) -> None:
-        from vllm_hcu.patch.config import get_hcu_config
-
-        if get_hcu_config(getattr(self, "vllm_config", None)).qwen3_vl_phase_gemm:
-            from vllm_hcu.model_executor.layers.qwen3_vl_phase import refresh_projections
-
-            refresh_projections(model)
-
     def reload_weights(self, *args, **kwargs) -> None:
         super().reload_weights(*args, **kwargs)
-        self._refresh_phase_projections(self.model_runner.model)
         from vllm_hcu.patch.worker.core_fix.patch_deepseek_v4_attention import (
             refresh_compressor_nt_weights,
         )
@@ -216,10 +207,7 @@ class HcuGPUWorker(Worker):
         )
         if previous_grouped_owners is None:
             previous_grouped_owners = snapshot_grouped_w4a16_scale_owners(prior_model)
-        is_draft = self._weight_update_is_draft
         super().finish_weight_update()
-        if not is_draft:
-            self._refresh_phase_projections(self.model_runner.model)
         if self._weight_update_is_draft:
             get_draft_model = getattr(self.model_runner, "get_draft_model", None)
             model = get_draft_model() if callable(get_draft_model) else None

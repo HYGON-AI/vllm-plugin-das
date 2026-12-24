@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for phase projection caches and per-worker DTK tables."""
+"""Regression tests for live phase projections and per-worker DTK tables."""
 
 import os
 from pathlib import Path
@@ -47,20 +47,13 @@ def _worker():
 
 @pytest.mark.parametrize("entry", ["reload_weights", "finish_weight_update"])
 @pytest.mark.parametrize("replace", [True, False])
-def test_phase_update_keeps_captured_buffers(monkeypatch, entry, replace):
+def test_phase_update_uses_live_weight(monkeypatch, entry, replace):
     monkeypatch.setattr(phase, "TEXT_SHAPES", {(16, 8)})
     worker = _worker()
     model = torch.nn.ModuleList(
         torch.nn.Linear(8, n, bias=False, dtype=torch.bfloat16) for n in (16, 12)
     )
     worker.model_runner = NS(model=model)
-    with torch.inference_mode():
-        for layer in model:
-            layer.register_buffer(
-                "_qwen3_vl_kn", layer.weight.T.contiguous(), persistent=False
-            )
-    captured = [layer._qwen3_vl_kn for layer in model]
-    pointers = [buf.data_ptr() for buf in captured]
 
     @torch.no_grad()
     def update(self):
@@ -72,11 +65,10 @@ def test_phase_update_keeps_captured_buffers(monkeypatch, entry, replace):
 
     monkeypatch.setattr(Worker, entry, update)
     getattr(worker, entry)()
-    for layer, packed, ptr in zip(model, captured, pointers):
-        assert layer._qwen3_vl_kn is packed and packed.data_ptr() == ptr
+    for layer in model:
         for m in (1, 256, 257):
             x = torch.ones(m, 8, dtype=torch.bfloat16)
-            torch.testing.assert_close(phase.project(x, layer.weight, packed), layer(x))
+            torch.testing.assert_close(phase.project(x, layer.weight), layer(x))
 
 
 @pytest.fixture

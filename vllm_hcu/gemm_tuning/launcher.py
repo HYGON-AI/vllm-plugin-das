@@ -115,7 +115,7 @@ def activate_worker(device, *, owner=None):
 
 
 def prepare_qwen3_vl(config, device, *, owner=None):
-    """Reject unsupported opt-ins before allocating a second set of weights."""
+    """Reject unsupported opt-ins before model loading."""
     import torch
     from vllm import envs
 

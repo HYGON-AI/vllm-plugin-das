@@ -1,9 +1,9 @@
 # Qwen3-VL-8B BF16 phase GEMM on gfx946
 
 This opt-in path targets one 96-CU gfx946 with DTK 27.04 (1222 build),
-vLLM 0.28.1 and PyTorch 2.13.0. It keeps both weight layouts in device memory.
-Allow space for the measured 30.77 GiB model load, 64 GiB KV cache and runtime
-allocations. The all-native text variant used 17.83 GiB for the model.
+vLLM 0.28.1 and PyTorch 2.13.0. Each projection reads the live weight.
+Budget for model weights, the 64 GiB KV cache, temporary NT layouts and graph
+allocations. The largest GateUp transpose uses 192 MiB in BF16.
 
 ## Start the service
 
@@ -35,8 +35,10 @@ vllm serve "$MODEL" --trust-remote-code \
   --max-num-seqs 256 --skip-mm-profiling --host 127.0.0.1 --port 8010
 ```
 
-Check the worker log for `Qwen3-VL phase GEMM enabled` and check
-`curl -fsS http://127.0.0.1:8010/health`. To restore the previous setup,
+Check `curl -fsS http://127.0.0.1:8010/health`. With AOT enabled and a
+fresh cache, check for the live-weight operator in the compiled artifacts
+using `grep -ral qwen3_vl_phase_linear_v2 "$VLLM_CACHE_ROOT/torch_compile_cache"`.
+To restore the previous setup,
 restart with the [original NN service recipe](qwen3_vl_gfx946.md), including
 `VLLM_USE_NN=1`, and omit the phase option.
 
@@ -52,17 +54,14 @@ restart with the [original NN service recipe](qwen3_vl_gfx946.md), including
   engine in the same process can then initialize its own table. The plugin
   clears only its own `ROCBLAS_TENSILE_LIBPATH` value. The installed DTK files
   are read-only inputs. No tuning runs at startup.
-- Worker weight reloads, completed target weight transfers and PyTorch
-  `load_state_dict()` refresh the packed text and vision buffers in place.
-  An incompatible projection layout raises an error during the update.
-  Keep parameter addresses stable for graph replay. Replacing parameters
-  (including `assign=True`) requires recapture before serving.
-- Pause inference throughout updates. Raw writes such as `weight.copy_()` or
-  `weight.data` bypass the load hooks. After any such write, call
-  `refresh_projections(model)` from `vllm_hcu.model_executor.layers.qwen3_vl_phase`
-  on the worker before serving another request. Otherwise text M ≤ 256 can
-  see the new weights while larger M and vision still use the old ones.
-  Leave phase dispatch disabled if the updater cannot enforce this sequence.
+- The NT path materializes the transpose inside each call. A captured graph
+  replays the transpose too. This adds work to large text steps and vision,
+  but eliminates the persistent copy that could go stale after direct writes.
+  In-place updates, including `weight.data.copy_()`, need no refresh call.
+  Complete updates before inference resumes. Preserve storage addresses for
+  graph replay. Replacing storage or parameters requires graph recapture.
+- Start with fresh compilation caches when upgrading from the two-weight
+  prototype. Its serving throughput and memory results apply to that build.
 - Each eligible prefill step builds a CPU map of active 128-token pages once
   per attention metadata instance. Layers gather their own K/V tensors.
   Updating the block table invalidates the map. Decode skips this map.
