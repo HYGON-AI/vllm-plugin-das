@@ -5,6 +5,7 @@ Engram prepare/restore logic are real; this is not GPU acceptance.
 """
 from types import SimpleNamespace as NS
 import inspect
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -43,7 +44,20 @@ def test_native_constructors_preparation_and_engram_are_reused():
     assert model._DECODER_INIT.__globals__["Engram"] is engram.HcuV41PcpEngram
     assert model._DECODER_INIT.__globals__["DeepseekV4MoE"] is model.HcuV41PcpMoE
     assert engram.HcuV41PcpEngram._create_embedding.__code__ is engram.native.Engram._create_embedding.__code__
-    assert engram.HcuV41PcpEmbedding.lookup is engram.native.ParallelEngramEmbedding.lookup
+    calls = []
+    marker = object()
+
+    def native_lookup(self, indices, out, background=False):
+        calls.append((self, indices, out, background))
+        return marker
+
+    obj = object.__new__(engram.HcuV41PcpEmbedding)
+    obj._hcu_int4 = False
+    with patch.object(engram.native.ParallelEngramEmbedding,
+                      "lookup", native_lookup):
+        indices, out = object(), object()
+        assert obj.lookup(indices, out, background=True) is marker
+    assert calls == [(obj, indices, out, True)]
     assert model._DECODER_INIT.__globals__["MHCPreDelayedOp"] is mhc.MHCPreDelayedOp
     assert model._BACKBONE_INIT.__globals__["MHCPostOp"] is mhc.MHCPostOp
     assert bridge.HcuV41PcpAttention.forward is DeepseekV4Attention.forward
