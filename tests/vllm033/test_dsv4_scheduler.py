@@ -18,6 +18,7 @@ def make_scheduler():
     scheduler.max_num_scheduled_tokens = 8192
     scheduler.adaptive_long_prefill_threshold = True
     scheduler._inflight_prefills = set()
+    scheduler.waiting = []
     return scheduler
 
 
@@ -36,7 +37,8 @@ def test_burst_and_drain(monkeypatch):
     monkeypatch.setattr(AsyncScheduler, "schedule", schedule)
     for i, (running, waiting, chunks, small) in enumerate(steps):
         scheduler.get_request_counts = lambda r=running, w=waiting: (r, w)
-        scheduler._inflight_prefills = set(range(chunks))
+        scheduler._inflight_prefills = [SimpleNamespace(sampling_params=None)] * chunks
+        scheduler.waiting = [SimpleNamespace(sampling_params=None)] * waiting
         throttle = i % 2 == 0
         assert scheduler.schedule(throttle) == (
             1024 if small else 8192, not small, throttle)
@@ -78,6 +80,8 @@ def test_single_client_stale_load():
 
     client = object.__new__(DPLBAsyncMPClient)
     client.vllm_config = decode_config()
+    client.vllm_config.cache_config.block_size = 4
+    client.vllm_config.cache_config.effective_attention_block_size = 256
     client.client_count = 1
     client.core_engines = list(range(8))
     client.reqs_in_flight = {}
@@ -136,7 +140,11 @@ def make_frontend():
 
     cfg = decode_config()
     cfg.additional_config = {"dsv4_decode_grace_ms": 10000}
-    cfg.scheduler_config = SimpleNamespace(max_num_queued_reqs=None, max_num_queued_tokens=None)
+    cfg.scheduler_config = SimpleNamespace(
+        max_num_queued_reqs=None, max_num_queued_tokens=None, max_num_seqs=64,
+        max_num_batched_tokens=8192, long_prefill_token_threshold=512,
+        long_prefill_token_threshold_adaptive=True,
+        scheduler_cls="hcu_vllm_das.dsv4_scheduler.DSV4DecodeScheduler")
     client = SimpleNamespace(vllm_config=cfg, client_count=1, core_engines=list(range(8)),
                              reqs_in_flight={}, engine_inflight=Counter(),
                              add_request_async=AsyncMock(), abort_requests_async=AsyncMock())
@@ -306,7 +314,7 @@ def test_idle_burst_shared_deadline(monkeypatch):
                            call_at=lambda *args: timers.append(args))
     monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
     for count in (1, 2, 3, 16):
-        engine = SimpleNamespace()
+        engine = make_frontend()
         burst = engine._dsv4_idle_burst = _IdleBurst(engine)
         burst.count = count
         delay, check = timers.pop()
@@ -413,3 +421,142 @@ def test_balanced_config_limits():
     cfg.additional_config["dsv4_fp8_dispatch"] = "false"
     with pytest.raises(ValueError, match="dsv4_fp8_dispatch"):
         use_auto(cfg)
+
+
+@pytest.mark.parametrize("count,shortest,longest,fill", [
+    (1, 16384, 16384, True), (4, 3072, 4096, True), (8, 4096, 4096, True),
+    (9, 4096, 4096, False), (16, 51200, 51200, True), (24, 51200, 51200, True),
+    (8, 4096, 16384, False), (16, 4096, 4097, False), (8, 1024, 1024, False),
+])
+def test_idle_prefill_scope(count, shortest, longest, fill):
+    from hcu_vllm_das.dsv4_decode import _idle_rank_depth
+
+    engine = make_frontend()
+    assert not _idle_rank_depth(engine, count, shortest, longest)  # Pure LL
+    cfg = engine.vllm_config
+    cfg.additional_config["dsv4_all2all_backend"] = "deepep_auto"
+    expected = max(1, count // 8) if fill else 0
+    assert _idle_rank_depth(engine, count, shortest, longest) == expected
+    engine.engine_core.reqs_in_flight["resident"] = 0
+    assert not _idle_rank_depth(engine, count, shortest, longest)
+    engine.engine_core.reqs_in_flight.clear()
+    cfg.kv_transfer_config = SimpleNamespace(kv_connector="DecodeBenchConnector")
+    assert not _idle_rank_depth(engine, count, shortest, longest)
+
+
+def test_idle_wave_hint_and_local_drain(monkeypatch):
+    from vllm.v1.engine import EngineCoreRequest
+    from vllm.v1.request import Request
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+    from hcu_vllm_das.dsv4_decode import _IDLE_PREFILL
+
+    async def check():
+        engine = make_frontend()
+        engine.vllm_config.additional_config["dsv4_all2all_backend"] = "deepep_auto"
+        engine.vllm_config.cache_config.block_size = 4
+        engine.vllm_config.cache_config.effective_attention_block_size = 256
+        args = [make_request(i, 4096) for i in range(8)]
+        for req, *_ in args:
+            req.sampling_params.extra_args = {"keep": True}
+        await asyncio.gather(*(engine.add(*a) for a in args))
+        sent = [call.args[0] for call in engine.engine_core.add_request_async.await_args_list]
+        assert len(sent) == 8
+        assert all(req.sampling_params.extra_args == {"keep": True} for req, *_ in args)
+        assert all(req.sampling_params.extra_args == {"keep": True, _IDLE_PREFILL: 1}
+                   for req in sent)
+        wire = MsgpackEncoder().encode(sent[0])
+        decoded = MsgpackDecoder(EngineCoreRequest).decode(wire)
+        return Request.from_engine_core_request(decoded, block_hasher=None)
+
+    req = asyncio.run(check())
+    scheduler = make_scheduler()
+    monkeypatch.setattr(AsyncScheduler, "schedule",
+                        lambda self, throttle: self.max_num_scheduled_tokens)
+    scheduler.waiting = [req]
+    scheduler.get_request_counts = lambda: (0, 1)
+    assert scheduler.schedule() == 8192
+    scheduler.waiting = []
+    scheduler._inflight_prefills = {req}
+    scheduler.get_request_counts = lambda: (1, 0)
+    assert scheduler.schedule() == 8192
+    scheduler.get_request_counts = lambda: (2, 0)
+    assert scheduler.schedule() == 1024  # A decoder has joined on this rank.
+    scheduler.waiting = [SimpleNamespace(sampling_params=None)]
+    scheduler.get_request_counts = lambda: (1, 1)
+    assert scheduler.schedule() == 1024  # Later arrival, no global idle hint.
+
+    # The rank expects two requests, but Core polls after the first ADD.
+    req.sampling_params.extra_args[_IDLE_PREFILL] = 2
+    scheduler.get_request_counts = lambda: (1, 0)
+    scheduler.waiting = []
+    assert scheduler.schedule() == 1024
+    scheduler.waiting = [SimpleNamespace(sampling_params=req.sampling_params)]
+    scheduler.get_request_counts = lambda: (1, 1)
+    assert scheduler.schedule() == 8192
+
+
+@pytest.mark.parametrize("block,effective,enabled", [
+    (256, None, True), (4, 256, True), (4, None, False), (256, 128, False),
+])
+def test_frontend_cache_handshake(block, effective, enabled):
+    from hcu_vllm_das.dsv4_decode import _supports_local_dp, validate
+
+    engine = make_frontend()
+    cfg = engine.vllm_config
+    cfg.cache_config.block_size = block
+    cfg.cache_config.effective_attention_block_size = effective
+    assert _supports_local_dp(engine.engine_core) is enabled
+    if block != 256:
+        with pytest.raises(ValueError, match="block 256"):
+            validate(cfg)
+
+
+def test_idle_long_prompt_waits_for_peers_with_fixed_limit(monkeypatch):
+    from hcu_vllm_das.dsv4_decode import _IdleBurst
+
+    now, timers = [0.0], []
+    engine = make_frontend()
+    engine.vllm_config.additional_config["dsv4_all2all_backend"] = "deepep_auto"
+    loop = SimpleNamespace(time=lambda: now[0],
+                           call_later=lambda *args: timers.append(args),
+                           call_at=lambda *args: timers.append(args))
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
+    burst = engine._dsv4_idle_burst = _IdleBurst(engine)
+    burst.count = 2
+    burst.shortest = burst.longest = 16384
+    now[0], check = timers.pop()
+    assert now[0] == 0.012
+    check()
+    assert not burst.ready.is_set()
+    for arrival in (0.10, 0.20, 0.30, 0.40, 0.50):
+        burst.count += 1
+        burst.last_arrival = arrival
+        now[0], check = timers.pop()
+        assert not burst.ready.is_set()
+        check()
+    now[0], check = timers.pop()
+    assert now[0] == 0.600
+    check()
+    assert burst.ready.is_set() and burst.rank_depth and not timers
+
+
+def test_wide_idle_batch_polls_only_once(monkeypatch):
+    from hcu_vllm_das.dsv4_decode import _IDLE_PREFILL
+
+    scheduler = make_scheduler()
+    monkeypatch.setattr(AsyncScheduler, "schedule",
+                        lambda self, throttle: self.max_num_scheduled_tokens)
+    params = SimpleNamespace(extra_args={_IDLE_PREFILL: 4})
+    req = SimpleNamespace(sampling_params=params)
+    scheduler.get_request_counts = lambda: (0, len(scheduler.waiting))
+    scheduler.waiting = [req] * 3
+    assert scheduler.schedule() == 0
+    assert scheduler.max_num_scheduled_tokens == 8192
+    assert scheduler.schedule() == 8192  # Cancelled fourth ADD cannot block progress.
+    scheduler.waiting = [req]
+    assert scheduler.schedule() == 0
+    scheduler.waiting = [req] * 4
+    assert scheduler.schedule() == 8192
+    scheduler.get_request_counts = lambda: (1, 1)
+    scheduler.waiting = [req]
+    assert scheduler.schedule() == 1024

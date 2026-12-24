@@ -2,6 +2,7 @@
 """Opt-in V4 Flash DSpark model entries for standalone DP8 decode."""
 import asyncio
 import os
+from copy import copy
 from functools import wraps
 
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
@@ -19,6 +20,33 @@ _MODELS = {
 _entries = {}
 _dp_route = None
 _dp_add = None
+_IDLE_PREFILL = "_hcu_dsv4_idle_prefill"
+
+
+def _idle_rank_depth(engine, count, shortest, longest):
+    """Only accelerate an idle wave that can finish prefill in lockstep."""
+    if not count or engine.engine_core.reqs_in_flight:
+        return 0
+    cfg = engine.vllm_config
+    if not use_auto(cfg) or cfg.kv_transfer_config is not None:
+        return 0
+    sched = cfg.scheduler_config
+    if (sched.scheduler_cls != "hcu_vllm_das.dsv4_scheduler.DSV4DecodeScheduler"
+            or not sched.long_prefill_token_threshold_adaptive):
+        return 0
+    ranks = len(engine.engine_core.core_engines)
+    # Uneven rank depths or dissimilar prompt lengths can leave one rank
+    # running HT after a peer has started decoding. Keep small chunks there.
+    if count > ranks and count % ranks:
+        return 0
+    depth = max(1, count // ranks)
+    if depth > sched.max_num_seqs:
+        return 0
+    share = sched.max_num_batched_tokens // depth
+    if (shortest <= 2 * sched.long_prefill_token_threshold or share <= 0
+            or (shortest - 1) // share != (longest - 1) // share):
+        return 0
+    return depth
 
 
 class _IdleBurst:
@@ -34,10 +62,14 @@ class _IdleBurst:
         self.engine = engine
         self.ready = asyncio.Event()
         self.count = self.tokens = 0
+        self.shortest = self.longest = 0
+        self.rank_depth = 0
         self.residents = frozenset(residents)
         loop = asyncio.get_running_loop()
         start = loop.time()
+        self.last_arrival = start
         self.deadline = start + 0.060
+        self.idle_limit = start + 0.600
         self.drain_deadline = start + grace
         if self.residents:
             loop.call_at(min(self.deadline, self.drain_deadline), self._release)
@@ -45,10 +77,23 @@ class _IdleBurst:
             loop.call_later(0.012, self._check)
 
     def _check(self):
-        if self.count > 2:
-            asyncio.get_running_loop().call_at(self.deadline, self._release)
-        else:
-            self._release()
+        # Rendering can deliver the first one or two long requests well
+        # before their peers. Don't start a large HT step on that partial
+        # wave and leave the other ranks to trickle through LL during decode.
+        loop = asyncio.get_running_loop()
+        if self.count and self.longest > 1024:
+            # Tokenization of long prompts can span multiple renderer
+            # batches. Scale the quiet period with prompt size, with a
+            # hard deadline from the first arrival even under steady load.
+            windows = min(5, (self.longest + 8191) // 8192)
+            deadline = min(self.idle_limit, self.last_arrival + windows * 0.060)
+            if loop.time() < deadline:
+                loop.call_at(deadline, self._check)
+                return
+        elif self.count > 2:
+            loop.call_at(self.deadline, self._release)
+            return
+        self._release()
 
     def _release(self):
         if self.residents and self.count >= 8 and self.tokens >= 8 * 8192 * 2:
@@ -58,10 +103,17 @@ class _IdleBurst:
             if remaining > 0 and not self.residents.isdisjoint(active):
                 loop.call_later(min(remaining, 0.020), self._release)
                 return
+        # Snapshot once before any waiter can charge its rank.
+        self.rank_depth = _idle_rank_depth(
+            self.engine, self.count, self.shortest, self.longest)
         self.engine._dsv4_idle_burst = None
         self.ready.set()
 
     async def wait(self, tokens, queue):
+        # Keeping the bounds of a cancelled request can only disable the fast path.
+        self.shortest = min(self.shortest, tokens) if self.count else tokens
+        self.longest = max(self.longest, tokens) if self.count else tokens
+        self.last_arrival = asyncio.get_running_loop().time()
         self.count += 1
         self.tokens += tokens
         # Abort produces a terminal output. Wake the caller immediately,
@@ -125,7 +177,7 @@ def _supports_local_dp(client):
             or not is_flash(cfg) or not _local_kv(cfg)):
         return False
     try:
-        validate(cfg)
+        validate(cfg, frontend=True)
     except ValueError:
         return False
     return True
@@ -192,6 +244,12 @@ def _align_idle_burst(add):
             return
 
         try:
+            # SamplingParams.extra_args is carried by the existing Core wire.
+            # Never change the caller's request or the output processor's params.
+            if burst.rank_depth and request.sampling_params is not None:
+                request = copy(request)
+                params = request.sampling_params = copy(request.sampling_params)
+                params.extra_args = {**(params.extra_args or {}), _IDLE_PREFILL: burst.rank_depth}
             await client.add_request_async(request)
         except BaseException:
             current = processor.request_states.get(rid)
@@ -311,7 +369,7 @@ def _validate_offload(cfg):
             raise ValueError(f"V4 decode cannot {action} packed expert parameter {name} ({backend})")
 
 
-def validate(cfg):
+def validate(cfg, *, frontend=False):
     p = cfg.parallel_config
     spec = cfg.speculative_config
     if (not is_flash(cfg) or cfg.model_config.quantization != "compressed-tensors"
@@ -327,7 +385,15 @@ def validate(cfg):
     use_auto(cfg)
     _validate_offload(cfg)
     cache = cfg.cache_config
-    if (cache.enable_prefix_caching or cache.swa_bounded_replay or cache.block_size != 256
+    # EngineCore's ready handshake replaces block_size on the frontend
+    # with the smallest KV group block (4 for Flash). Attention still uses
+    # 256. Model construction must validate the original requested size.
+    block_size = cache.block_size
+    if frontend:
+        effective = getattr(cache, "effective_attention_block_size", None)
+        if effective is not None:
+            block_size = effective
+    if (cache.enable_prefix_caching or cache.swa_bounded_replay or block_size != 256
             or cache.cache_dtype not in ("fp8", "fp8_ds_mla")):
         raise ValueError("V4 DSpark requires FP8 KV, block 256, no prefix cache or SWA replay")
 
