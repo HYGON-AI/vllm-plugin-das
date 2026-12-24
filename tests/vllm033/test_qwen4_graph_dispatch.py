@@ -28,6 +28,8 @@ def worker_seams(monkeypatch):
     originals = []
     for owner, name in (
         (attention, "__init__"),
+        (attention, "get_kv_cache_spec"),
+        (provider.QSAIndexer, "_fused_prepare"),
         (provider.QSAIndexer, "_select"),
         (impl, "forward_qsa"),
         (impl, "do_kv_cache_update"),
@@ -434,25 +436,28 @@ def test_real_mrv2_gather_and_full_compatibility_for_placeholder_extend(call_rea
     assert dispatch_cpu(descriptor(), uniform, 4).cg_mode == CUDAGraphMode.FULL
 
 
-@pytest.mark.parametrize('heads,kv_heads,dim,width,lengths,eligible', [
-    (16, 2, 256, 4, [4], True),
-    (4, 1, 256, 4, [4], True),
-    (8, 1, 256, 8, [8], True),
-    (8, 1, 256, 4, [4] * 33, False),
-    (8, 1, 256, 3, [3] * 43, False),
-    (8, 1, 256, 4, [4] * 48, False),
-    (8, 1, 256, 4, [4] * 64, False),
-    (8, 1, 256, 4, [4] * 64 + [1], True),
-    (8, 1, 256, 4, [4] * 65, True),
-    (8, 1, 256, 4, [4] * 32, False),
-    (8, 1, None, 4, [4], True),
+@pytest.mark.parametrize('heads,kv_heads,dim,width,lengths,hisparse,eligible', [
+    (16, 2, 256, 4, [4], True, False),
+    (16, 2, 256, 4, [4], False, True),
+    (4, 1, 256, 4, [4], False, True),
+    (8, 1, 256, 8, [8], False, True),
+    (8, 1, 256, 4, [4] * 33, False, False),
+    (8, 1, 256, 3, [3] * 43, False, False),
+    (8, 1, 256, 4, [4] * 48, False, False),
+    (8, 1, 256, 4, [4] * 64, False, False),
+    (8, 1, 256, 4, [4] * 64 + [1], False, True),
+    (8, 1, 256, 4, [4] * 65, False, True),
+    (8, 1, 256, 4, [4] * 32, False, False),
+    (8, 1, None, 4, [4], False, True),
 ])
 def test_actual_core_preserves_full_outside_reader_admission(
-    call_reader, heads, kv_heads, dim, width, lengths, eligible,
+    call_reader, heads, kv_heads, dim, width, lengths, hisparse, eligible,
 ):
     model = model_with_reader(call_reader)
     impl = call_reader.layer.impl
     impl.num_heads, impl.num_kv_heads = heads, kv_heads
+    if hisparse:
+        impl._hcu_hisparse = object()
     if dim is None:
         del impl.head_size
     else:

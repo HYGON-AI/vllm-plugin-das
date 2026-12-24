@@ -10,6 +10,11 @@ Read the target branch's README and `adapter_extension/README.md` first.
 For v0.33, `adapter_extension` is the production project; repository-root
 `vllm_hcu` is a legacy reference and must not be built as this release.
 
+## Qwen4 W8A8 项目分支
+
+在 gfx936 上验证 Qwen4 QSA 分层卸载时，先读
+[HiSparse 配置、显存预算和回归检查](references/qwen4-hisparse-v033.md)。
+
 ## vLLM 0.33 MiniMax / GLM 迁移案例
 
 迁移 MiniMax-M3、MiniMax-M2.5 Channel INT8 或 GLM-5.3 Channel FP8 时，先读

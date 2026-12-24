@@ -12,6 +12,12 @@ _FP8_CACHE_DTYPES = frozenset({"fp8_e4m3", "fp8_e5m2"})
 TARGET_FULL_G12_MAX_TOKENS = 256
 
 
+def hisparse_options(config):
+    # Core also accepts a non-mapping SupportsHash for additional_config.
+    extra = getattr(config, "additional_config", None)
+    return extra.get("hcu_qwen4_hisparse") if isinstance(extra, dict) else None
+
+
 def in_target_full_capture():
     return _TARGET_FULL.get()
 
@@ -98,6 +104,19 @@ def install(target_models, qsa_layer):
     def gather_target(self, scheduler_output, dummy_run):
         result = gather(self, scheduler_output, dummy_run)
         state, _ = result
+        # Profiling and FULL capture also execute the resolver. Start the
+        # counters at the first scheduled batch, including draft QSA layers.
+        # MRV2 kernel warmup also submits non-dummy batches before capture.
+        if (not dummy_run and not getattr(self, "_hcu_qsa_checked", False)
+                and getattr(getattr(self, "cudagraph_manager", None), "graphs", None)):
+            config = getattr(self, "vllm_config", None)
+            if hisparse_options(config) is not None:
+                for layer in self.compilation_config.static_forward_context.values():
+                    if isinstance(layer, qsa_layer):
+                        host = getattr(layer.impl, "_hcu_hisparse", None)
+                        if host is not None:
+                            host.begin_serving(layer.layer_name)
+            self._hcu_qsa_checked = True
         if dummy_run or not isinstance(state, BatchReqState) or not state.has_prefill:
             return result
         compilation = getattr(self, "compilation_config", None)
@@ -117,13 +136,18 @@ def install(target_models, qsa_layer):
             if not isinstance(module, qsa_layer):
                 continue
             impl = getattr(module, "impl", None)
-            if getattr(impl, "kv_cache_dtype", None) in _FP8_CACHE_DTYPES and callable(
+            if getattr(impl, "kv_cache_dtype", None) not in _FP8_CACHE_DTYPES or not callable(
                 getattr(impl, "_hcu_qsa_reader", None)
-            ) and (
+            ):
+                continue
+            shape = (
                 getattr(impl, "num_heads", None),
                 getattr(impl, "num_kv_heads", None),
                 getattr(impl, "head_size", None),
-            ) == (8, 1, 256):
+            )
+            if shape == (8, 1, 256) or (
+                shape == (16, 2, 256) and getattr(impl, "_hcu_hisparse", None) is not None
+            ):
                 # Keep GDN's prefill_runs_as_decode_np and other per-row state.
                 return state._replace(decode_graph_eligible=False), None
         return result

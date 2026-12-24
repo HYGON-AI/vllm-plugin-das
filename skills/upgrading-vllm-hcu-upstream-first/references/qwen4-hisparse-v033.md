@@ -1,0 +1,42 @@
+# Qwen4 W8A8 项目分支上的 HiSparse
+
+适用于本机单卡 gfx936、V2 runner、E5M2 主 KV、2 个 KV 头、头维度 256、
+压缩比 4、QSA TopK 2048，支持最多 3 个草稿 token。需要安装含有
+`hisparse_resolve_residency` 和 `hisparse_gather_compact` 的 Adapter。
+不启用 KV 传输、上下文并行或 Core 的 DSA HiSparse。
+
+## 启用分层卸载
+
+在普通 Qwen4 服务命令中保留 `--enable-prefix-caching`，使用整页复用。
+去掉 `--prefix-match-unit`、`--enable-mamba-shared-prefix-checkpoint`
+和自定义的前缀保留间隔。下例按 32 个请求槽、2176-token 页配置。
+
+```bash
+--additional-config '{"hcu_qwen4_hisparse":{"device_buffer_size":8256,"offload_layers":[27,31,35,39],"resident_size":4352}}'
+```
+
+* 层号从零开始，只选主模型的 `indexed_attention` 层。其他层、草稿模型、
+  GDN 状态和压缩索引仍使用原路径。选中层通过独立写入操作更新主机 KV，
+  不允许融合预处理直接向单行设备描述符写入整页。
+* `device_buffer_size` 至少要容纳每轮所有选点的并集。DFlash3 需要
+  4 × 2051 行，向上对齐到 64 的倍数得到 8256。每行 1024 字节。
+* `resident_size` 必须同时对齐最终的管理页和 64 行热页。每层热缓存和
+  预填充区合计约 394 MiB，另有页表、版本号、LRU 等开销。主机锁页内存
+  按实际物理块数 × 页长 × 1024 字节 × 卸载层数预留。
+* 单独配置 `device_buffer_size` 会保留完整的 GPU KV 并增加主机镜像，
+  只适合功能验证。移除整个 `hcu_qwen4_hisparse` 键即可恢复原路径。
+
+## 验证
+
+1. 确认启动日志中的实际页长、`HiSparse bound`、GPU KV token 容量和图捕获。
+   解码后再发一个预填充请求，检查 `HiSparse decode gathered`。
+   仅凭锁页内存分配不能证明解码发生换入。
+2. 使用同一版 wheel、相同前缀策略、并发和输入输出长度做开关对照。
+   记录实际同时运行数、排队时间、抢占次数、TTFT、TPOT、接受率和输出一致性。
+   容量增长不保证吞吐提升，尤其要检查主机带宽。
+3. 32 × 4352 行可暂存 64 页。单条 128K 提示需要 61 页。
+   混合批在确认短请求在前、单条长提示在后时可先读短请求，再借用暂存页。
+   无法确认分界或暂存空间仍不足时，走原有整批暂存或映射内存读取路径。
+4. 运行 `test_qwen4_hisparse_mapping.py`、`test_qwen4_qsa.py`、
+   `test_qwen4_mixed_prefill.py`、`test_qwen4_graph_dispatch.py`
+   和 gfx936 上的 `test_qwen4_hisparse_hcu.py`。

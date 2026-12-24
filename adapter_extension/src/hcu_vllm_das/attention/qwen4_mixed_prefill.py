@@ -6,6 +6,8 @@ from itertools import pairwise
 import torch
 from vllm.models.qwen4_exp.common.qsa_cache import QSAMetadataBuilder, QSAStateBackend
 
+from .qwen4_graph_dispatch import hisparse_options
+
 MIN_QUERY_LENGTH = 512
 MIN_CONTEXT_LENGTH = 2048
 
@@ -68,6 +70,16 @@ class HcuMixedPrefillMetadataBuilder(QSAMetadataBuilder):
             metadata._hcu_mixed_prefill_start = _long_prefill_start(
                 common_attn_metadata, metadata.num_decode_tokens
             )
+            # Only split a verified short prefix and one long suffix. Core's
+            # uniform decode partition can misclassify shorter decode rows.
+            start = metadata._hcu_mixed_prefill_start
+            if start is not None and hisparse_options(config) is not None:
+                offsets = common_attn_metadata.query_start_loc_cpu.tolist()
+                if offsets[-2] == start and all(
+                    0 < b - a <= 1 + config.num_speculative_tokens
+                    for a, b in pairwise(offsets[:-1])
+                ):
+                    metadata._hcu_hisparse_split = (start, len(offsets) - 2)
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
