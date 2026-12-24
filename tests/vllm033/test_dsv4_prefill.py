@@ -843,14 +843,17 @@ def test_prefill_fp8_stream_and_fallback(use_lt, stream_fp8, monkeypatch):
     kernel.use_lt = use_lt
     kernel.stream_fp8 = stream_fp8
     calls = []
-    native = torch._scaled_mm
+    native = getattr(torch, "_scaled_mm", None)
+    if stream_fp8 and not callable(native):
+        pytest.skip("Caller-stream FP8 requires torch._scaled_mm")
 
     def tracked(*args, **kwargs):
         calls.append((torch.cuda.current_stream(), kwargs["scale_a"].shape,
                       kwargs["scale_b"].shape))
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(torch, "_scaled_mm", tracked)
+    if callable(native):
+        monkeypatch.setattr(torch, "_scaled_mm", tracked)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         gen = torch.Generator(device="cuda").manual_seed(37)
@@ -899,13 +902,13 @@ def test_direct_prefill_scope(monkeypatch, rows, actual, decode, pcp, expected):
         finally:
             active.pop()
 
-    monkeypatch.setattr(mla, "zero_copy_output_scope", scope)
+    monkeypatch.setattr(mla, "zero_copy_output_scope", scope, raising=False)
     meta = {"swa": NS(num_decodes=decode, num_decode_tokens=decode,
                       num_prefill_tokens=actual)}
     if pcp:
         meta["_v4_restore"] = ()
     monkeypatch.setattr(attn, "get_forward_context", lambda: NS(attn_metadata=meta))
-    monkeypatch.setattr(mla, "can_swap_prefill_output", lambda out: True)
+    monkeypatch.setattr(mla, "can_swap_prefill_output", lambda out: True, raising=False)
     layer = NS(swa_cache_layer=NS(prefix="swa"))
     output = torch.empty(rows, 64, 512, device="meta")
 
@@ -928,14 +931,25 @@ def test_foreign_draft_does_not_block_plain_prefill(prefill_platform, monkeypatc
         port.validate(cfg)
 
 
-def test_prefill_accepts_older_mla_adapter(monkeypatch):
+@pytest.mark.parametrize("case", ["missing_both", "missing_scope", "missing_check", "old_signature"])
+def test_prefill_accepts_older_mla_adapter(monkeypatch, case):
     from hcu_adapter.kernels import mla_sparse_prefill_dtk as mla
     from hcu_vllm_das.models import dsv4_attention as attn
 
-    monkeypatch.setattr(mla, "zero_copy_output_scope", lambda output: None)
+    # Specify both capabilities so the installed adapter cannot mask a missing one.
+    if case in ("missing_both", "missing_scope"):
+        monkeypatch.delattr(mla, "zero_copy_output_scope", raising=False)
+    elif case == "old_signature":
+        monkeypatch.setattr(mla, "zero_copy_output_scope", lambda output: None, raising=False)
+    else:
+        monkeypatch.setattr(mla, "zero_copy_output_scope",
+                            lambda output, *, dsv4_direct=False: None, raising=False)
+    if case in ("missing_both", "missing_check"):
+        monkeypatch.delattr(mla, "can_swap_prefill_output", raising=False)
+    else:
+        monkeypatch.setattr(mla, "can_swap_prefill_output", lambda out: True, raising=False)
+
     forward = object()
-    assert attn._direct_prefill(forward) is forward
-    monkeypatch.delattr(mla, "zero_copy_output_scope")
     assert attn._direct_prefill(forward) is forward
 
 
@@ -981,7 +995,9 @@ def test_flash_draft_context_falls_back(monkeypatch, case):
     draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
     torch.nn.Module.__init__(draft)
     draft._pcp_prefill = case != "decode"
-    draft.model = NS(layers=[NS(attn=NS(swa_cache_layer=NS(kv_cache=torch.zeros(1, dtype=torch.bfloat16))))])
+    # Keep the cache eligible unless the dtype itself is the fallback trigger.
+    dtype = torch.bfloat16 if case == "bf16" else torch.uint8
+    draft.model = NS(layers=[NS(attn=NS(swa_cache_layer=NS(kv_cache=torch.zeros(1, dtype=dtype))))])
     slots = None if case == "profile" else [object()]
     states, positions = object(), object()
     draft.precompute_and_store_context_kv(states, positions, slots)
