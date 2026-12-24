@@ -8,6 +8,11 @@ from vllm.triton_utils import tl, triton
 from .engram_host import allocate_registered, allocate_table, check_table_storage
 
 
+# Eight is the offset-binary INT4 code for a zero value. Repeating it in
+# every nibble gives a zero-valued packed row after ``value - 8``.
+_INT4_DUMMY_PACKED_ZERO = -0x77777778  # signed int32 representation of 0x88888888
+
+
 def map_embedding_weights(weights, layers):
     """Validate the three checkpoint entries in any order, without buffering shards.
 
@@ -97,6 +102,12 @@ class PrivateEngramEmbedding(native.ParallelEngramEmbedding):
     def __init__(self, *args, quant_config=None, **kwargs):
         self._hcu_int4 = getattr(quant_config, "engram_embed_int4", False) is True
         super().__init__(*args, **kwargs)
+        if self._hcu_int4 and self.cpu_offload and not self.weight.is_meta:
+            # The native constructor installs FP8/E8M0 dummy attributes.
+            # INT4 uses offset-binary nibbles and real BF16 scales, so the
+            # packed zero code with scale 1.0 decodes to a zero row.
+            self.weight.dummy_weight_value = _INT4_DUMMY_PACKED_ZERO
+            self.weight_scale_inv.dummy_weight_value = 1.0
 
     @property
     def table_bytes(self):

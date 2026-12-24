@@ -11,7 +11,11 @@ from vllm.models.deepseek_v41.common import engram as native
 
 from hcu_vllm_das import v41_engram as pcp
 from hcu_vllm_das.quantization import ct_w4a8
-from hcu_vllm_das.v41_engram_int4 import _lookup_int4, map_embedding_weights
+from hcu_vllm_das.v41_engram_int4 import (
+    _INT4_DUMMY_PACKED_ZERO,
+    _lookup_int4,
+    map_embedding_weights,
+)
 
 
 def table_for_rank(monkeypatch, rank, int4=True):
@@ -87,9 +91,22 @@ def test_native_fp8_unchanged(monkeypatch):
     assert table.weight.dtype == torch.float8_e4m3fn
     assert table.weight_scale_inv.dtype == torch.uint8
     assert table.table_bytes == 6 * 264
+    assert table.weight.dummy_weight_value == 1.0
+    assert table.weight_scale_inv.dummy_weight_value == 127
     with patch.object(native.ParallelEngramEmbedding, 'lookup') as lookup:
         table.lookup(None, None, background=True)
     lookup.assert_called_once_with(None, None, background=True)
+
+
+def test_int4_dummy_values_match_packed_encoding(monkeypatch):
+    table = table_for_rank(monkeypatch, 0)
+    assert table.weight.dummy_weight_value == _INT4_DUMMY_PACKED_ZERO
+    assert table.weight_scale_inv.dummy_weight_value == 1.0
+
+    packed = torch.full_like(table.weight, _INT4_DUMMY_PACKED_ZERO)
+    nibbles = (packed[:, :, None] >> (4 * torch.arange(8))) & 15
+    decoded = nibbles - 8
+    assert torch.count_nonzero(decoded) == 0
 
 
 @pytest.mark.parametrize('field', ['weight_packed', 'weight_scale', 'weight_shape'])
