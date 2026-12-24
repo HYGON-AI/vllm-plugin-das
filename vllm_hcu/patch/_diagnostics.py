@@ -8,7 +8,7 @@ import importlib
 import linecache
 import re
 from concurrent.futures import CancelledError as FutureCancelledError
-from configparser import NoSectionError
+from configparser import NoOptionError, NoSectionError
 from itertools import islice
 from json import JSONDecodeError
 from types import ModuleType, TracebackType
@@ -160,6 +160,11 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
             if key == "inner_exception" and isinstance(value, BaseException):
                 if id(value) not in ancestors:
                     value = safe_cause(value, _ancestors=ancestors)
+            elif key == "msg" and callable(getattr(type(exc), "remove_from_stats", None)):
+                # Unsupported uses msg as its existing counter key. Rewriting
+                # it strands the original count when Dynamo reclassifies it.
+                # The displayed exception uses the sanitized args above.
+                pass
             elif key in ("msg", "message", "backend_name") and isinstance(value, str):
                 value = display_path(value)
             vars(error)[key] = value
@@ -227,9 +232,17 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
                 end_offset = _syntax_column(exc.text, end_offset, end=True)
         location = (filename, exc.lineno, offset, text, exc.end_lineno, end_offset)
         return kind(message, location)
+    # On Python 3.10 neither asyncio nor futures timeouts inherit OSError.
+    # Use the original class without importing asyncio on the discovery path.
+    if kind.__name__ == "TimeoutError" and kind.__module__ in (
+        "asyncio.exceptions", "concurrent.futures._base",
+    ):
+        return kind(*(_display_arg(arg) for arg in exc.args))
     if isinstance(exc, FutureCancelledError):
         # Callers must still recognize cancellation after masking the message.
         return FutureCancelledError(*(_display_arg(arg) for arg in exc.args))
+    if isinstance(exc, NoOptionError):
+        return NoOptionError(display_path(exc.option), display_path(exc.section))
     if isinstance(exc, NoSectionError):
         # The constructor formats the section name, not the rendered message.
         return NoSectionError(display_path(exc.section))
