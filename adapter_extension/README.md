@@ -41,8 +41,15 @@ On gfx936 with FP8 E5M2 KV, fused QSA preparation defaults to FlashAttention.
 Use a wheel that exports `qsa_prepare_fp8_func` with both
 `use_logical_rope_positions` and `rope_valid`. Leave
 `VLLM_HCU_QSA_PREPARE_DIR` unset. Setting that directory selects the external
-HIP extension, and `VLLM_HCU_QSA_FUSED_PREPARE=0` selects Core's unfused path.
-Neither override uses the FlashAttention RoPE checks.
+HIP extension, which bypasses the plugin's fused RoPE checks.
+
+Setting `VLLM_HCU_QSA_FUSED_PREPARE=0` or falling back when the fused op is
+unavailable uses the plugin's guarded Core Triton path. It checks history
+blocks only for groups that span chunks and rejects out-of-range compressed
+RoPE coordinates before lookup. Text targets use logical group starts even
+when the ring stores positions. Multimodal and MTP layers keep their cached
+axes. This requires the updated plugin, with no Core rebuild or additional
+environment variable.
 
 For text-only targets and `--language-model-only` deployments, the plugin
 verifies zero-based positions on every active axis before using logical

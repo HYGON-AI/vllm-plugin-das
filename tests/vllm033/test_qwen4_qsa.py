@@ -132,6 +132,82 @@ def test_qsa_logical_positions_require_text_history():
         provider._text_rope_positions(axes, logical, slots)
 
 
+@pytest.mark.parametrize("block", [-1, 0, 2])
+def test_unfused_qsa_requires_history_only_for_split_groups(block):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    raw = SimpleNamespace(
+        block_table=torch.tensor([[block], [0]]),
+        token_to_req=torch.tensor([0, 0, 0, 0, -1]),
+        logical_positions=torch.tensor([32, 33, 34, 35, -1]),
+        query_start_loc=torch.tensor([0, 4, 5]),
+    )
+    slots = torch.tensor([-1, -1, -1, 8, -1])
+    table = provider._checked_history_table(raw, slots, 4, 2)
+    assert table[1, 0] == -1 and raw.block_table[1, 0] == 0
+    raw.logical_positions[:4] += 2
+    slots[1], slots[3] = 8, -1
+    with pytest.raises(RuntimeError, match="missing history"):
+        provider._checked_history_table(raw, slots, 4, 2)
+
+
+@pytest.mark.parametrize("text", [True, False])
+def test_unfused_qsa_position_source_and_bounds(monkeypatch, text):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+    from vllm.models.qwen4_exp.amd.ops import qsa as ops
+
+    provider.install()
+    logical = torch.tensor([34, 35])
+    raw = SimpleNamespace(
+        num_actual_tokens=2, logical_positions=logical, slot_mapping=torch.tensor([10, 11]),
+        block_table=torch.tensor([[1]]), token_to_req=torch.tensor([0, 0]),
+        query_start_loc=torch.tensor([0, 2]),
+    )
+    compressed = SimpleNamespace(slot_mapping=torch.tensor([-1, 8]))
+    keys = torch.ones(2, 1, 128)
+    ring = torch.empty(2, 8, 1, 3, dtype=torch.int64)
+    idx = SimpleNamespace(
+        _hcu_unfused_text_only=text, compress_ratio=4,
+        raw_key_cache=SimpleNamespace(
+            key_cache=torch.empty(2, 8, 1, 128), rope_position_cache=ring,
+        ),
+        compressed_key_cache=SimpleNamespace(kv_cache=torch.empty(3, 4, 1, 128)),
+        rotary_emb=SimpleNamespace(cos_sin_cache=torch.empty(64, 64)),
+        normalize_compressed_keys=Mock(return_value=keys),
+    )
+    first = torch.tensor([[0, 0, 0], [32, 32, 32] if text else [32, 37, 43]])
+    compress = Mock(return_value=(keys, first))
+    store = Mock()
+    monkeypatch.setattr(ops, "qsa_compress_groups_with_ratio", compress)
+    monkeypatch.setattr(ops, "qsa_store_cache_rows", store)
+
+    def run(positions):
+        provider.QSAIndexer._update_and_compress(idx, keys, positions, raw, compressed)
+
+    run(logical)
+    assert compress.call_args.args[-1] is (None if text else ring)
+    assert torch.equal(idx.normalize_compressed_keys.call_args.args[1], first)
+    assert store.call_count == 3 and store.call_args.args[0] is ring
+    assert torch.equal(store.call_args.args[-1], logical[:, None, None].expand(-1, 1, 3))
+    if text:
+        axes = logical.repeat(3, 1)
+        axes[1, 0] += 1
+        with pytest.raises(RuntimeError, match="zero-based"):
+            run(axes)
+    for bad in (-1, 64):
+        first[1, 2] = bad
+        with pytest.raises(RuntimeError, match="invalid compressed RoPE"):
+            run(logical)
+    idx.normalize_compressed_keys.assert_called_once()
+    assert store.call_count == 3
+    # A graph warmup batch has zero input positions and no cache writes.
+    raw.slot_mapping.fill_(-1)
+    raw.block_table.zero_()
+    compressed.slot_mapping.fill_(-1)
+    first.zero_()
+    run(torch.zeros_like(logical))
+
+
 @pytest.mark.parametrize("text_only", [True, False, None])
 def test_qsa_fused_rope_guard(text_only):
     from hcu_vllm_das.attention import qwen4_qsa as provider
@@ -235,6 +311,7 @@ def restore_qsa_installation(monkeypatch):
     originals = [
         (provider.qsa.Qwen4ExpQSAAttention, '__init__'),
         (provider.QSAIndexer, '_fused_prepare'),
+        (provider.QSAIndexer, '_update_and_compress'),
         (provider.QSAIndexer, '_select'),
         (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'forward_qsa'),
         (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'do_kv_cache_update'),
@@ -338,6 +415,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     )
     layer = SimpleNamespace()
     attention.__init__(layer, vllm_config=vllm_config, config=None, layer_id=3)
+    assert layer.indexer._hcu_unfused_text_only is False
     assert cache_config.cache_dtype == cache_dtype
     assert layer.kv_cache_torch_dtype == torch.uint8
     assert layer.impl.kv_cache_dtype == cache_dtype

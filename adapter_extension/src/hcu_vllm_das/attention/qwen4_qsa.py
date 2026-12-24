@@ -63,7 +63,7 @@ def _load_e5m2_fused_prepare():
             package = import_module("flash_attn")
             extension = import_module("flash_attn.flash_attn_interface").flash_attn_cuda
         except (ImportError, OSError, AttributeError) as exc:
-            logger.warning("Falling back to Core QSA without FlashAttention RoPE checks: %s", exc)
+            logger.warning("Falling back to guarded unfused QSA: %s", exc)
             return None
         from hcu_adapter._base import Missing
 
@@ -73,7 +73,7 @@ def _load_e5m2_fused_prepare():
         if any(isinstance(fn, Missing) or not callable(fn) for fn in (prepare, native)):
             logger.warning(
                 "FlashAttention lacks the FP8 QSA prepare API. "
-                "Falling back to Core QSA without FlashAttention RoPE checks."
+                "Falling back to guarded unfused QSA."
             )
             return None
         required = {"use_logical_rope_positions", "rope_valid"}
@@ -110,13 +110,79 @@ def _text_only(model_config, speculative_config=None):
 
 def _text_rope_positions(positions, logical_positions, slot_mapping):
     # Runner V2 can supply three identical axes even in language-only mode.
-    # Validate every live axis before passing the 1-D view to FlashAttention.
+    # Validate every live axis before using logical group positions.
     padding = (logical_positions < 0) | (slot_mapping < 0)
     torch._assert_async(
         (padding | (positions == logical_positions)).all(),
         "Qwen4 QSA requires zero-based text positions",
     )
     return positions[0] if positions.ndim == 2 else positions
+
+
+def _checked_history_table(raw, slots, ratio, num_blocks):
+    # A completed group needs the ring only when its first key precedes
+    # this request's chunk. Whole groups and graph padding can use block 0.
+    table = raw.block_table[:, :1]
+    if not slots.numel():
+        return table
+    starts = raw.query_start_loc
+    if starts.numel() < 2 or table.shape[0] < starts.numel() - 1 or not table.shape[1]:
+        raise ValueError("Qwen4 QSA requires a history block entry per request")
+    req = raw.token_to_req.long()
+    safe = req.clamp(0, starts.numel() - 2)
+    rows = torch.arange(slots.numel(), device=slots.device)
+    offset = rows - starts[safe]
+    block = table[safe, 0]
+    valid = (
+        (req == safe) & (offset >= 0) & (rows < starts[safe + 1])
+        & (raw.logical_positions >= ratio - 1)
+    )
+    needs_history = offset < ratio - 1
+    has_history = (block > 0) & (block < num_blocks)
+    torch._assert_async(
+        ((slots < 0) | (valid & (~needs_history | has_history))).all(),
+        "Qwen4 QSA invalid compression row or missing history block",
+    )
+    # Core masks negative IDs but treats the reserved null page as readable.
+    return table.masked_fill(table == 0, -1)
+
+
+def _update_and_compress(self, token_k, positions, raw_metadata, compressed_metadata):
+    """Use Core's logical-position compressor only for verified text history."""
+    from vllm.models.qwen4_exp.amd.ops.qsa import (
+        qsa_compress_groups_with_ratio,
+        qsa_store_cache_rows,
+    )
+    from vllm.models.qwen4_exp.common.qsa_cache import canonical_qsa_rope_positions
+
+    raw = raw_metadata
+    slots = compressed_metadata.slot_mapping
+    keys = self.raw_key_cache.key_cache
+    rope = self.raw_key_cache.rope_position_cache
+    token_k = token_k[:raw.num_actual_tokens]
+    positions = positions[..., :raw.num_actual_tokens]
+    text = getattr(self, "_hcu_unfused_text_only", False)
+    if text:
+        # Graph warmup can have nonnegative logical positions but no writes.
+        # A full group can also write a compressed key without a ring slot.
+        active_slots = torch.maximum(raw.slot_mapping, slots)
+        positions = _text_rope_positions(positions, raw.logical_positions, active_slots)
+    position_rows = canonical_qsa_rope_positions(positions).to(device=keys.device)
+    table = _checked_history_table(raw, slots, self.compress_ratio, keys.shape[0])
+    pooled, first = qsa_compress_groups_with_ratio(
+        token_k, position_rows, keys, table, raw.token_to_req, raw.query_start_loc,
+        raw.logical_positions, slots, self.compress_ratio, None if text else rope,
+    )
+    # Reject corrupt cached axes before Core indexes cos_sin_cache. Never
+    # substitute a logical position for a multi-axis prefix or an MTP draft.
+    limit = self.rotary_emb.cos_sin_cache.shape[0]
+    valid = (first >= 0) & (first < limit)
+    torch._assert_async(valid.all(), "Qwen4 QSA invalid compressed RoPE position")
+    normalized = self.normalize_compressed_keys(pooled, first.masked_fill(~valid, 0))
+    qsa_store_cache_rows(self.compressed_key_cache.kv_cache, slots, normalized)
+    qsa_store_cache_rows(keys, raw.slot_mapping, token_k)
+    if rope is not None:
+        qsa_store_cache_rows(rope, raw.slot_mapping, position_rows)
 
 
 @lru_cache(maxsize=1)
@@ -245,6 +311,10 @@ def install():
             self, vllm_config=vllm_config, config=config, layer_id=layer_id,
             quant_config=quant_config, reduce_results=reduce_results, prefix=prefix,
         )
+        self.indexer._hcu_unfused_text_only = _text_only(
+            getattr(vllm_config, "model_config", None),
+            getattr(vllm_config, "speculative_config", None),
+        )
         if fp8_arch is not None:
             # The indexer specifies BF16 independently. Read the final block
             # size from the shared config after Core aligns the hybrid caches.
@@ -274,10 +344,7 @@ def install():
             if e5m2_fused_prepare is not None:
                 self.indexer._hcu_e5m2_fused_prepare = e5m2_fused_prepare
                 if not os.getenv("VLLM_HCU_QSA_PREPARE_DIR"):
-                    self.indexer._hcu_qsa_text_only = _text_only(
-                        vllm_config.model_config,
-                        getattr(vllm_config, "speculative_config", None),
-                    )
+                    self.indexer._hcu_qsa_text_only = self.indexer._hcu_unfused_text_only
                     if layer_id == 0 or "mtp" in prefix:
                         logger.info(
                             "Qwen4 QSA %s use_logical_rope_positions=%s",
@@ -561,6 +628,7 @@ def install():
     )
     initialize._hcu_vendor_qsa = True
     attention.__init__ = initialize
+    QSAIndexer._update_and_compress = _update_and_compress
     QSAIndexer._fused_prepare = fused_prepare
     QSAIndexer._select = select
     impl.do_kv_cache_update = update

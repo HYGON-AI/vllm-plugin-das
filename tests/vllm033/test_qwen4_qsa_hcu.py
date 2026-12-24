@@ -315,3 +315,48 @@ def test_qwen4_fp8_native_g8_cudagraph_changed_input_replay(num_q_heads, num_kv_
             k_scale=k_scale, v_scale=v_scale, kv_cache_dtype=cache_dtype,
         )
         torch.testing.assert_close(out_buf, eager_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("text", [True, False])
+@torch.inference_mode()
+def test_unfused_qsa_split_group_history(text):
+    """A 1-D decode can follow either a text or a multi-axis prefix."""
+    from types import SimpleNamespace
+
+    from hcu_vllm_das.attention.qwen4_qsa import _update_and_compress
+
+    device = torch.device("cuda")
+    buf = torch.zeros((2, 8, 1, 140), dtype=torch.bfloat16, device=device)
+    keys = buf[..., :128]
+    ring = buf[..., 128:].view(torch.int64)
+    # Group [32..35] begins at ring offset 0 of nonzero block 1.
+    keys[1, :2] = 2
+    history = [-1, 9999, -2] if text else [32, 37, 43]
+    ring[1, 0, 0] = torch.tensor(history, device=device)
+    out = torch.zeros((2, 4, 1, 128), dtype=keys.dtype, device=device)
+    positions = torch.tensor([34, 35], device=device)
+    raw = SimpleNamespace(
+        num_actual_tokens=2, logical_positions=positions,
+        slot_mapping=torch.tensor([10, 11], device=device),
+        token_to_req=torch.zeros(2, dtype=torch.int32, device=device),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32, device=device),
+        block_table=torch.tensor([[1]], dtype=torch.int32, device=device),
+    )
+    compressed = SimpleNamespace(slot_mapping=torch.tensor([-1, 4], device=device))
+
+    def check_before_lookup(pooled, first):
+        assert first[1].tolist() == ([32] * 3 if text else history)
+        return pooled
+
+    indexer = SimpleNamespace(
+        _hcu_unfused_text_only=text, compress_ratio=4,
+        raw_key_cache=SimpleNamespace(key_cache=keys, rope_position_cache=ring),
+        compressed_key_cache=SimpleNamespace(kv_cache=out),
+        rotary_emb=SimpleNamespace(cos_sin_cache=torch.empty(64, 64, device=device)),
+        normalize_compressed_keys=check_before_lookup,
+    )
+    current = torch.full((2, 1, 128), 4, dtype=keys.dtype, device=device)
+    _update_and_compress(indexer, current, positions, raw, compressed)
+    assert (out[1, 0] == 3).all()
+    assert torch.equal(keys[1, 2:4], current)
+    assert torch.equal(ring[1, 2:4, 0], positions[:, None].expand(-1, 3))
