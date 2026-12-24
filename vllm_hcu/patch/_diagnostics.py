@@ -434,10 +434,18 @@ def _unsafe_frame(tb: TracebackType) -> bool:
     try:
         # Match traceback's cache validation before trusting the source line.
         linecache.checkcache(code.co_filename)
-        return bool(start) and any(
-            _BACKEND.search(linecache.getline(code.co_filename, number, tb.tb_frame.f_globals))
-            for number in range(start, (end or start) + 1)
-        )
+        if not start:
+            return False
+        # CPython can render REPL lines from the code object even when
+        # the filename lookup is empty. Older versions lack this fallback.
+        from_code = getattr(linecache, "_getline_from_code", None)
+        for number in range(start, (end or start) + 1):
+            line = linecache.getline(code.co_filename, number, tb.tb_frame.f_globals)
+            if from_code and code.co_filename.startswith("<") and not line.rstrip():
+                line = from_code(code, number)
+            if _BACKEND.search(line):
+                return True
+        return False
     except Exception:
         return True
 
@@ -483,7 +491,16 @@ def _scan_error(exc: BaseException, state: _Cleanup) -> BaseException:
                 return _clean_error(exc, state)
             frames = fields.get("real_stack") or ()
             for frame in (*frames, fields.get("innermost_user_frame_summary")):
-                if isinstance(frame, traceback.FrameSummary) and any(
+                if not isinstance(frame, traceback.FrameSummary):
+                    continue
+                # traceback also displays captured names and repr strings.
+                # Rebuild without locals if either could expose a backend.
+                if frame.locals and any(
+                    type(text) is not str or _BACKEND.search(text)
+                    for item in frame.locals.items() for text in item
+                ):
+                    return _clean_error(exc, state)
+                if any(
                     value is None or _BACKEND.search(value)
                     for value in (frame.filename, frame.name, _frame_line(frame))
                 ):

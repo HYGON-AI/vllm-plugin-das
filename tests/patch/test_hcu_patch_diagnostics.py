@@ -1690,3 +1690,63 @@ def test_dynamo_lazy_stack_checks_current_source(tmp_path, monkeypatch, case):
             assert "return 1" not in rendered
     finally:
         linecache.cache.pop(filename, None)
+
+
+@pytest.mark.parametrize("case", ["private", "neutral", "lookup_failure"])
+def test_interactive_traceback_checks_code_source(monkeypatch, case):
+    import linecache
+
+    filename = "<python-input-42>"
+
+    def fail():
+        raise ValueError("shape")
+
+    fail.__code__ = fail.__code__.replace(co_filename=filename, co_firstlineno=1)
+    detail = TARGET_MODULE if case == "private" else "public"
+    source = f"def fail():\n    raise ValueError('shape')  # {detail}\n"
+
+    def read_code(code, number):
+        assert code is fail.__code__
+        if case == "lookup_failure":
+            raise OSError(TARGET_MODULE)
+        return source.splitlines(keepends=True)[number - 1]
+
+    with monkeypatch.context() as scoped:
+        if hasattr(linecache, "_register_code") and case != "lookup_failure":
+            scoped.setattr(linecache, "_interactive_cache", {})
+            linecache._register_code(fail.__code__, source, filename)
+        else:
+            scoped.setattr(linecache, "_getline_from_code", read_code, raising=False)
+        assert not linecache.getline(filename, 2)
+        with pytest.raises(ValueError, match="^shape$") as caught:
+            run_patch(PATCH_ID, TARGET_MODULE, fail, registry=PatchRegistry())
+        rendered = "".join(traceback.format_exception(caught.value))
+    assert TARGET_MODULE not in rendered
+    assert (filename in rendered) == (case == "neutral")
+
+
+@pytest.mark.parametrize("case", ["name", "value", "neutral"])
+def test_dynamo_captured_locals_are_checked(monkeypatch, case):
+    pytest.importorskip("torch")
+    from torch._dynamo.exc import Unsupported, augment_exc_message
+    from torch._dynamo.utils import counters
+
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    monkeypatch.setitem(counters, "unimplemented", counters["unimplemented"].copy())
+    name = TARGET_MODULE if case == "name" else "provider"
+    value = TARGET_MODULE if case == "value" else "public"
+    frame = traceback.FrameSummary("model.py", 3, "forward", line="return x", locals={name: value})
+    original = frame.locals.copy()
+    failure = Unsupported("shape")
+    failure.real_stack = [frame]
+    cleaned = safe_cause(failure)
+    rendered = "".join(traceback.format_list(cleaned.real_stack))
+    assert "return x" in rendered and TARGET_MODULE not in rendered
+    if case == "neutral":
+        assert cleaned is failure and "provider" in rendered
+    else:
+        assert cleaned is not failure
+        augment_exc_message(cleaned)
+        assert TARGET_MODULE not in str(cleaned)
+    assert failure.real_stack[0] is frame and frame.locals == original
