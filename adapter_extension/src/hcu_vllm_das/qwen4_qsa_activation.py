@@ -59,6 +59,11 @@ def activate(context):
     )
 
     install()
+    if os.environ.get("VLLM_HCU_QWEN4_DSPINE2") == "1":
+        from . import dspine2, qwen4_aux
+
+        qwen4_aux.install()
+        dspine2.install()
     # Register the resolved GDN mode even when the master switch disables it.
     install_gdn_conv_ssm_mtp_decode()
     if not optional:

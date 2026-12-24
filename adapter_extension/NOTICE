@@ -7,3 +7,8 @@ The LightOp RMSNorm integration is adapted from
 HYGON-AI/vllm-plugin-das branch v0.28.1-dev at commit
 cd412a0d53b9b517fbc3dcdf96121dc3daa1096c.
 That project and vLLM are licensed under the Apache License, Version 2.0.
+
+The Qwen4 DSpine2 PyTorch implementation adapts the inference algorithms
+in Tencent/DSpine (sglang_dspine/models/qwen4_dspine2.py and
+sglang_dspine/qwen4). Copyright (C) 2026 Tencent. Apache License 2.0.
+https://github.com/Tencent/DSpine

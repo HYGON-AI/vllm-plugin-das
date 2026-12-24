@@ -40,6 +40,50 @@ and `--enable-auto-tool-choice --tool-call-parser qwen4`.
 Validation used the BF16 checkpoint and BF16 KV cache on gfx938 in TP2/EP2
 with prefix caching, FULL_AND_PIECEWISE, and MTP3.
 
+### Qwen4 DSpine2 b8 (experimental)
+
+The opt-in PyTorch drafter targets the local
+[Tencent b8 checkpoint](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8).
+It uses vLLM 0.33 V2's DFlash protocol for scheduling and rejection sampling.
+One target anchor plus seven draft proposals make an eight-token block.
+The draft reads the target's BF16 embedding, LM head, sparse KV pages and
+GDN states. It does not load the target's native MTP head or require SGLang.
+
+Run in an isolated HCU environment with the paired Adapter and this plugin.
+Set the environment before importing vLLM in all processes. The example assumes
+the checkpoints are mounted at `/models` and uses a W8A8 target with BF16
+activations, embedding, LM head and KV cache. Adjust for available device memory.
+
+```bash
+export VLLM_HCU_QWEN4_DSPINE2=1
+export VLLM_USE_V2_MODEL_RUNNER=1
+vllm serve /models/Qwen4-35B-A3B-w8a8-compressed-tensors-ple-mtp \
+  --language-model-only --enforce-eager --no-enable-prefix-caching \
+  --dtype bfloat16 --kv-cache-dtype auto --tensor-parallel-size 1 \
+  --max-model-len 4096 --max-num-seqs 2 --port 18640 \
+  --speculative-config '{"method":"dflash","model":"/models/Qwen4-35B-A3B-DSpine2-b8","num_speculative_tokens":7,"draft_sample_method":"greedy"}'
+```
+
+Use local text-only inference with TP, PP, PCP and DCP all set to 1.
+Prefix caching, disaggregated serving, graph capture, adaptive verification,
+ReplaySSM and probabilistic drafting are unsupported. The eager path uses
+two-request chunks to bound temporary memory. It has no measured speedup.
+Unset `VLLM_HCU_QWEN4_DSPINE2` and remove the draft configuration to disable it.
+
+For an offline check, set `DSPINE2_TEST_TARGET` to a BF16 Qwen4 directory
+with a safetensors index and `DSPINE2_TEST_DRAFT` to the local b8 directory.
+From the repository root run the following command in the CPU test environment.
+
+```bash
+PYTHONPATH=adapter_extension/src HCU_ADAPTER_HOST=none VLLM_PLUGINS=__disabled__ \
+  VLLM_TARGET_DEVICE=cpu python3 -m pytest -q tests/vllm033/test_qwen4_dspine2.py
+```
+
+The checkpoint test uses synthetic hidden states and cache pages. HCU
+validation still requires comparing greedy completions to the same target
+without speculation, inspecting accepted tokens per step and measuring
+decode latency under identical prompts and concurrency.
+
 ## V4.1 indexer cache default
 
 With the paired Adapter's V4.1 default policy, `indexer_kv_dtype=auto` resolves

@@ -1,0 +1,238 @@
+# SPDX-License-Identifier: Apache-2.0
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+import torch
+
+from hcu_vllm_das import dspine2, qwen4_aux
+from hcu_vllm_das.dspine2.memory import (
+    advance_boundary,
+    gather_qsa,
+    selected_positions,
+    ssm_slots,
+)
+from hcu_vllm_das.dspine2.model import (
+    GDN_LAYERS,
+    QSA_LAYERS,
+    TAPS,
+    causal_attention,
+    gdn_read,
+)
+
+
+def test_dense_and_long_selection():
+    raw = torch.arange(2051, dtype=torch.int32).repeat(2, 1)
+    raw[1, 4:8] = torch.tensor([1, 0, -1, 2999])
+    pos = selected_positions(raw, torch.tensor([3, 3000]))
+    assert pos[0, :3].tolist() == [0, 1, 2]
+    assert pos[0, 3:].eq(-1).all()
+    assert pos[1, :6].tolist() == [0, 1, 2, 3, 8, 9]
+    assert pos[1, 1536:].tolist() == list(range(2488, 3000))
+    assert pos[1].unique().numel() == 2048
+
+
+def test_paged_qsa():
+    cache = torch.arange(12).view(3, 1, 4, 1).expand(-1, 2, -1, 512).bfloat16()
+    cache[0].fill_(torch.nan)
+    rows, valid = gather_qsa(cache, torch.tensor([[2, 1]]), torch.tensor([[2, 4, -1]]))
+    assert rows[0, :, 0, 0].tolist() == [10, 4, 0]
+    assert valid.tolist() == [[True, True, False]]
+    assert cache[0].isnan().all()
+
+
+def test_commit_only_accepted_boundary_and_reset_slot():
+    pool = torch.tensor([[[1], [2], [3]], [[4], [5], [6]]])
+    x = torch.tensor([[7], [99], [99], [8], [9]])
+    result = advance_boundary(
+        pool,
+        torch.tensor([1, 0]),
+        torch.tensor([0, 3]),
+        torch.tensor([1, 5]),
+        torch.tensor([6, 7, 8, 0, 1]),
+        x,
+    )
+    assert result.squeeze(-1).tolist() == [[5, 6, 7], [0, 8, 9]]
+    assert pool.squeeze(-1).tolist() == [[0, 8, 9], [5, 6, 7]]
+
+
+def test_mixed_ssm_slots():
+    meta = NS(
+        spec_state_indices_tensor=torch.tensor([[11, 12, 13], [21, 22, 23]]),
+        non_spec_state_indices_tensor=torch.tensor([7, 9]),
+        spec_sequence_masks=torch.tensor([False, True, True, False]),
+    )
+    assert ssm_slots(meta, torch.tensor([100, 2, 1, 4])).tolist() == [7, 12, 21, 9]
+    meta.non_spec_state_indices_tensor = None
+    assert ssm_slots(meta, torch.tensor([3, 1])).tolist() == [13, 21]
+    meta.non_spec_state_indices_tensor = torch.tensor([5, 7])
+    meta.spec_state_indices_tensor = None
+    assert ssm_slots(meta, torch.tensor([300, 400])).tolist() == [5, 7]
+
+
+def test_gdn_delta_is_local_and_causal():
+    state = torch.eye(2).view(1, 1, 2, 2)
+    q = torch.tensor([[[[1.0, 0.0]], [[0.0, 1.0]]]])
+    v = q.flip(-1)
+    ones = torch.ones(1, 2, 1)
+    assert torch.allclose(gdn_read(state, q), q / 2**0.5)
+    assert torch.allclose(gdn_read(state, q, (q, v, ones, ones)), v / 2**0.5)
+    assert torch.equal(state[0, 0], torch.eye(2))
+
+
+def test_causal_walk_matches_parallel():
+    q, k, v = torch.randn(3, 2, 7, 16).bfloat16()
+    full = causal_attention(q, k, v, 2)
+    for i in range(7):
+        one = causal_attention(q[:, i : i + 1], k[:, : i + 1], v[:, : i + 1], 2)
+        torch.testing.assert_close(one, full[:, i : i + 1])
+
+
+@pytest.mark.parametrize("arch", [dspine2.ARCH, "DFlash" + dspine2.ARCH])
+def test_taps_and_width(arch):
+    draft = NS(architectures=[arch])
+    spec = NS(
+        draft_model_config=NS(hf_config=draft),
+        method="dflash",
+        target_model_config=NS(),
+        num_speculative_tokens=8,
+    )
+    assert qwen4_aux._source(spec) == "hc_mix"
+    with pytest.raises(ValueError, match="num_speculative_tokens=7"):
+        dspine2.validate(NS(speculative_config=spec))
+    draft.aux_hidden_state = "hc_mean"
+    with pytest.raises(ValueError, match="hc_mix"):
+        qwen4_aux._source(spec)
+    draft.architectures = ["DFlash2DraftModel"]
+    assert not dspine2.is_dspine2(spec)
+    assert qwen4_aux._source(spec) == "hc_mean"
+
+
+@pytest.mark.skipif(
+    not os.getenv("DSPINE2_TEST_DRAFT"), reason="needs local Qwen4 checkpoints"
+)
+@torch.inference_mode()
+def test_checkpoint_propose():
+    """Real BF16 weights and target vocabulary, synthetic mixed verification batch."""
+    from safetensors import safe_open
+    from hcu_vllm_das.dspine2.speculator import DSpine2Speculator
+
+    root = Path(os.environ["DSPINE2_TEST_TARGET"])
+    draft = Path(os.environ["DSPINE2_TEST_DRAFT"])
+    index = json.loads((root / "model.safetensors.index.json").read_text())[
+        "weight_map"
+    ]
+
+    def weight(key):
+        with safe_open(root / index[key], framework="pt") as f:
+            return f.get_tensor(key)
+
+    torch.manual_seed(123)
+
+    def rand(*shape):
+        return torch.randn(*shape, dtype=torch.bfloat16) * 0.1
+
+    layers = [NS() for _ in range(40)]
+    metadata = {}
+    for i in QSA_LAYERS:
+        layers[i].self_attn = NS(
+            layer_name=i,
+            kv_cache=rand(3, 2, 16, 512),
+            topk_indices_buffer=torch.arange(2051).expand(12, -1),
+        )
+        metadata[i] = NS(max_seq_len=12, block_table=torch.tensor([[1], [2]]))
+    for i in GDN_LAYERS:
+        layers[i].linear_attn = NS(prefix=i, kv_cache=(None, rand(10, 32, 128, 128)))
+        metadata[i] = NS(
+            spec_sequence_masks=torch.tensor([True, False]),
+            spec_state_indices_tensor=torch.arange(1, 9)[None],
+            non_spec_state_indices_tensor=torch.tensor([9]),
+        )
+    taps = []
+    target = NS(
+        model=NS(
+            layers=layers,
+            embed_tokens=NS(weight=weight("model.language_model.embed_tokens.weight")),
+        ),
+        lm_head=NS(weight=weight("lm_head.weight")),
+        set_aux_hidden_state_layers=taps.extend,
+    )
+    obj = object.__new__(DSpine2Speculator)
+    obj.max_num_reqs = 2
+    obj.device = torch.device("cpu")
+    obj.draft_tokens = torch.zeros(2, 7, dtype=torch.long)
+    obj.draft_model_config = NS(
+        model=str(draft),
+        hf_config=NS(**json.loads((draft / "config.json").read_text())),
+    )
+    obj.vllm_config = NS(
+        speculative_config=NS(draft_model_config=obj.draft_model_config)
+    )
+    obj.model = obj.load_draft_model(target, set())
+    assert tuple(taps) == TAPS + GDN_LAYERS
+    batch = NS(
+        num_reqs=2,
+        idx_mapping=torch.tensor([1, 0]),
+        query_start_loc=torch.tensor([0, 8, 12]),
+        positions=torch.tensor([*range(4, 12), *range(4)]),
+    )
+    last, aux = rand(12, 2048), [rand(12, 2048) for _ in range(7)]
+
+    def run():
+        return obj.propose(
+            batch,
+            metadata,
+            {},
+            last,
+            aux,
+            torch.tensor([3, 0]),
+            torch.tensor([5, 0]),
+            torch.tensor([[45], [123]]),
+            torch.tensor([[35, 24]]),
+            None,
+            None,
+        ).clone()
+
+    first = run()
+    assert first.shape == (2, 7) and first.min() >= 0 and first.max() < 248320
+    assert first.unique().numel() > 1
+    # Poison rejected target rows. Identical proposals must result.
+    for x in [last, *aux]:
+        x[3:8] = torch.nan
+    for layer in obj.qsa.values():
+        layer.kv_cache[1, :, 7:12] = torch.nan
+    for layer in obj.gdn.values():
+        layer.kv_cache[1][4:9] = torch.nan
+    assert torch.equal(first, run())
+
+
+def test_registration_and_dispatch(monkeypatch):
+    """Cover the factory binding both before and after model_runner import."""
+    import sys
+    from vllm.model_executor.models.registry import ModelRegistry
+    from vllm.v1.worker.gpu import spec_decode
+    from hcu_vllm_das.dspine2 import speculator
+
+    registered = {}
+    monkeypatch.setattr(ModelRegistry, "register_model", registered.__setitem__)
+
+    def original(vllm_config, device, req_states):
+        return "original"
+
+    runner = NS(init_speculator=original)
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.model_runner", runner)
+    monkeypatch.setattr(spec_decode, "init_speculator", original)
+    monkeypatch.setattr(speculator, "DSpine2Speculator", lambda config, device: "b8")
+    monkeypatch.setattr(dspine2, "validate", lambda config: None)
+    dspine2.install()
+    installed = spec_decode.init_speculator
+    dspine2.install()
+    assert runner.init_speculator is spec_decode.init_speculator is installed
+    assert set(registered) == {dspine2.ARCH, "DFlash" + dspine2.ARCH}
+    hf = NS(architectures=["DFlash" + dspine2.ARCH])
+    cfg = NS(speculative_config=NS(draft_model_config=NS(hf_config=hf)))
+    assert installed(cfg, "cpu", None) == "b8"
+    hf.architectures = ["DFlash2DraftModel"]
+    assert installed(cfg, "cpu", None) == "original"
