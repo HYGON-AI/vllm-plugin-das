@@ -39,16 +39,16 @@ ModuleReplacement = str | ModuleType | ModuleFactory
 LateReplacementPolicy = Literal["fail", "replace"]
 
 
-def _only_cancellations(error: Exception) -> bool:
+def _has_finder_failure(error: BaseException) -> bool:
     """A real finder error anywhere in an ExceptionGroup must still latch."""
     pending = [error]
     while pending:
         current = pending.pop()
-        if isinstance(current, getattr(builtins, "ExceptionGroup", ())):
+        if isinstance(current, getattr(builtins, "BaseExceptionGroup", ())):
             pending.extend(current.exceptions)
-        elif not isinstance(current, FutureCancelledError):
-            return False
-    return True
+        elif isinstance(current, Exception) and not isinstance(current, FutureCancelledError):
+            return True
+    return False
 
 
 class ImportAction(str, Enum):
@@ -434,7 +434,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             spec = self._find_delegate_spec(fullname, path, target)
         except BaseException as exc:
             # A cancelled probe has not run the loader or the callback.
-            if isinstance(exc, Exception) and not _only_cancellations(exc):
+            if _has_finder_failure(exc):
                 self._module_load_failed(fullname, exc)
             if isinstance(exc, (Exception, getattr(builtins, "BaseExceptionGroup", ()))):
                 check_failure(exc)
