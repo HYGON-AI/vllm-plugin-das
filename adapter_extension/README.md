@@ -37,6 +37,12 @@ The default tokenizer mode selects Qwen4's native chat encoder for this
 checkpoint. Enable the Qwen4 output protocol with `--reasoning-parser qwen4`
 and `--enable-auto-tool-choice --tool-call-parser qwen4`.
 
+For Qwen4 DMTP with `MooncakeConnector` and `kv_role=kv_producer`, the plugin
+extends the asynchronous output event at the end of `sample_tokens`. The
+scheduler can publish KV for transfer only after the main stream completes
+the draft writes. The output copy still overlaps draft execution. This is
+automatic on the producer and leaves the consumer's completion event unchanged.
+
 On gfx936 with FP8 E5M2 KV, fused QSA preparation defaults to FlashAttention.
 Use a wheel that exports `qsa_prepare_fp8_func` with both
 `use_logical_rope_positions` and `rope_valid`. Leave

@@ -87,6 +87,38 @@ def _has_native_mtp_prefix(spec):
     )
 
 
+def _install_mooncake_dmtp_handoff(model_runner, speculator_cls):
+    """Include draft KV writes in a Mooncake producer's output completion."""
+    from functools import wraps
+
+    runner = model_runner.GPUModelRunner
+    original = runner.sample_tokens
+    if getattr(original, "_hcu_dmtp_handoff", False):
+        return
+
+    @wraps(original)
+    def sample_tokens(self, grammar_output):
+        output = original(self, grammar_output)
+        if not isinstance(output, model_runner.AsyncOutput) or not isinstance(
+            self.speculator, speculator_cls
+        ):
+            return output
+        kv = self.vllm_config.kv_transfer_config
+        if (
+            kv is not None
+            and kv.kv_connector == "MooncakeConnector"
+            and kv.kv_role == "kv_producer"
+        ):
+            # Core starts D2H before propose(). Keep that overlap, but extend
+            # the still-private event before get_output() can release KV to P/D.
+            self.output_copy_stream.wait_stream(self.main_stream)
+            output.copy_event.record(self.output_copy_stream)
+        return output
+
+    sample_tokens._hcu_dmtp_handoff = True
+    runner.sample_tokens = sample_tokens
+
+
 def _patch_dmtp_prefix_dependency():
     from functools import wraps
 
@@ -1038,6 +1070,7 @@ def _patch_dflash2_model_and_speculator() -> None:
                 if restored and isinstance(dc, dict):
                     dc["sample_from_anchor"] = True
 
+            _install_mooncake_dmtp_handoff(model_runner, Qwen4DMTPSpeculator)
             if qwen4_optional_ops_enabled():
                 install_bounded_cow(model_runner, Qwen4DMTPSpeculator)
             self._dc = dc or {}
