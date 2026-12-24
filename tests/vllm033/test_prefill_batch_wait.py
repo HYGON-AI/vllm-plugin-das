@@ -112,6 +112,25 @@ def test_async_scheduler_installs_wait_only_for_supported_producer(async_schedul
         install.assert_called_once_with()
 
 
+def test_local_layer_split_pcp8_does_not_require_mooncake():
+    policy = object.__new__(sched._PrefillPolicy)
+    policy.use_v2_model_runner = True
+    cfg = SimpleNamespace(
+        additional_config={"hcu_layer_split": {"enabled": True}},
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=8,
+            data_parallel_size=1,
+            pipeline_parallel_size=1,
+        ),
+        scheduler_config=SimpleNamespace(
+            enable_chunked_prefill=True,
+            long_prefill_token_threshold=0,
+            policy="fcfs",
+        ),
+    )
+    assert policy._supports_pcp8_layer_split_prefill(cfg)
+
+
 @pytest.mark.parametrize("wait_ms", [-1, True, "100", float("inf"), float("nan"), 10**400])
 def test_async_scheduler_validates_window_value(async_scheduler_config, wait_ms):
     async_scheduler_config.additional_config["hcu_prefill_batch_wait_ms"] = wait_ms

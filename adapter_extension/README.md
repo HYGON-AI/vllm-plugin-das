@@ -37,19 +37,23 @@ does not require private HCU hooks in the Core.
 
 ## DeepSeek V4.1 prefill defaults
 
-For AgentX on a LayerSplit Mooncake producer, set
+For AgentX on a PCP8 LayerSplit deployment, including a standalone single-node
+deployment without PD transfer, set
 `VLLM_HCU_DSV41_SLO_SCHEDULING=1` to select the existing PCP8 SLO policy.
 It requires the V2 runner, DP1, chunked FCFS prefill and a 32768-token
-budget. The preset is off by default. It enables SPF, prefix probing,
+budget. Mooncake is required only when the deployment also transfers KV to a
+decode worker. The preset is off by default. It enables SPF, prefix probing,
 90-second aging, medium slots, slack, fairness, cohorts, SLO, balance
 and headroom. Explicit legacy settings take precedence and must satisfy
 the existing dependency checks. Medium deadline remains a separate opt-in.
 
 ### Experimental asynchronous prefill
 
-On the v0.33 V2 runner with PCP8, DP1 and PP1, the P worker can combine
+On the v0.33 V2 runner with PCP8, DP1, PP1 and LayerSplit, the P worker can combine
 `--async-scheduling`, `VLLM_HCU_DSV41_SLO_SCHEDULING=1` and
 `"hcu_prefill_batch_wait_ms": 8` in the existing `--additional-config` object.
+Standalone LayerSplit keeps the wait local. A Mooncake producer is required
+only for PD KV handoff.
 Keep ROCm DeepEP HT DBO disabled. A zero or omitted window disables waiting
 independently of the SLO preset. Use `--no-async-scheduling` to return to
 the synchronous scheduler.

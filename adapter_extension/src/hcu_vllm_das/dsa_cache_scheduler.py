@@ -23,6 +23,7 @@ from .dsa_prefill_pages import (
     PrefillRequest, is_layer_split_mooncake_producer, keeps_prompt_rows,
 )
 from .environment import DSV41_SLO_SWITCH, _flag
+from .layer_split_config import layer_split_enabled
 
 
 class PoolCollection:
@@ -388,10 +389,10 @@ class _PrefillPolicy:
         super().__init__(*args, **kwargs)
         cfg = self.vllm_config
         window_ms = _prefill_batch_wait_ms(cfg)
-        kv_config = getattr(cfg, "kv_transfer_config", None)
-        self._prefill_batch_wait = (window_ms / 1000 if kv_config is not None
-                                    and kv_config.kv_role == "kv_producer"
-                                    and cfg.parallel_config.data_parallel_size == 1 else 0)
+        self._pcp8_layer_split_prefill = self._supports_pcp8_layer_split_prefill(cfg)
+        self._prefill_batch_wait = (
+            window_ms / 1000 if self._pcp8_layer_split_prefill else 0
+        )
         self._prefill_deadline = None
         # Supply defaults locally. Legacy per-feature settings still win and
         # incompatible combinations go through the same checks as before.
@@ -400,8 +401,7 @@ class _PrefillPolicy:
         def enabled(name):
             return os.getenv(name, "1" if preset else "0") == "1"
 
-        self._spf = (enabled("AX_TRA155_SPF")
-                     and is_layer_split_mooncake_producer(cfg))
+        self._spf = enabled("AX_TRA155_SPF") and self._pcp8_layer_split_prefill
         self._spf_max_wait = 0.0
         self._spf_arrivals = OrderedDict()
         self._spf_aged_misses = {}
@@ -434,15 +434,10 @@ class _PrefillPolicy:
                 )
 
         if self._async_prefill and (window_ms or self._spf):
-            parallel = getattr(cfg, "parallel_config", None)
-            if (not is_layer_split_mooncake_producer(cfg)
-                    or not self.use_v2_model_runner
-                    or parallel.prefill_context_parallel_size != 8
-                    or parallel.data_parallel_size != 1
-                    or parallel.pipeline_parallel_size != 1):
+            if not self._pcp8_layer_split_prefill:
                 raise ValueError(
                     "Async SPF and hcu_prefill_batch_wait_ms require a V2 PCP8 "
-                    "LayerSplit Mooncake producer with DP1 and PP1. "
+                    "LayerSplit configuration with DP1 and PP1. "
                     "Use --no-async-scheduling for other configurations.")
         install_independent_pools(self.kv_cache_manager, self.kv_cache_config)
         if self._async_prefill and window_ms:
@@ -450,6 +445,29 @@ class _PrefillPolicy:
 
     def _prefill_token_budget(self):
         return min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens)
+
+    def _supports_pcp8_layer_split_prefill(self, cfg):
+        """Return whether local PCP8 prefill policy can run without PD KV transfer.
+
+        SPF admission and the async prefill wait operate on the local request
+        queue and prefix-cache probes. Neither operation consumes a Mooncake
+        producer event. Layer Split still remains mandatory because it defines
+        the PCP8 cache ownership and page layout used by this workload.
+        """
+        parallel = getattr(cfg, "parallel_config", None)
+        scheduler = getattr(cfg, "scheduler_config", None)
+        if parallel is None or scheduler is None:
+            return False
+        return (
+            self.use_v2_model_runner
+            and int(getattr(parallel, "prefill_context_parallel_size", 1)) == 8
+            and int(getattr(parallel, "data_parallel_size", 1)) == 1
+            and int(getattr(parallel, "pipeline_parallel_size", 1)) == 1
+            and bool(getattr(scheduler, "enable_chunked_prefill", False))
+            and not getattr(scheduler, "long_prefill_token_threshold", 0)
+            and getattr(scheduler, "policy", "fcfs") == "fcfs"
+            and layer_split_enabled(cfg)
+        )
 
     def _prune_spf_arrivals(self):
         arrivals = self._spf_arrivals
