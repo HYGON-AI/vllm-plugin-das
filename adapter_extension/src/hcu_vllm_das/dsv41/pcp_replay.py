@@ -3,6 +3,7 @@
 
 import os
 from dataclasses import replace
+from functools import cache
 
 from hcu_adapter.bridges.vllm_dsv41.replay import REPLAY_LIVE_ROWS
 from vllm.logger import init_logger
@@ -40,22 +41,25 @@ class FixedHTReplayModelState(DeepseekV41ModelState):
         )
 
 
-class WindowBalancedPCPManager(PCPManager):
+@cache
+def multimodal_pcp_manager_cls(base):
+    """Keep the runner's PCP implementation, including W4A8 profile padding."""
+    class MultimodalPCPManager(base):
+        @staticmethod
+        def validate_config(vllm_config, supports_mm_inputs):
+            # V4.1 merges vision embeddings before PCP partitioning. Skip only
+            # the blanket MM guard and keep the selected manager's other checks.
+            return base.validate_config(vllm_config, False)
+
+    return MultimodalPCPManager
+
+
+MultimodalPCPManager = multimodal_pcp_manager_cls(PCPManager)
+
+
+class WindowBalancedPCPManager(MultimodalPCPManager):
     # Selected only for the V4.1 Flash 128-token sliding window.
     window = 128
-
-    @staticmethod
-    def validate_config(vllm_config, supports_mm_inputs):
-        """Keep the upstream PCP checks while admitting V4.1 vision tokens.
-
-        vLLM 0.33 rejects every multimodal model before constructing the PCP
-        manager.  V4.1 vision inputs are converted to the same token-aligned
-        hidden-state stream before the model runner partitions the batch, so
-        that blanket guard is too broad for this manager.  Passing ``False``
-        only suppresses that guard and leaves the MLA, LoRA, dSpark, DCP, and
-        CUDA-graph checks in the upstream validator intact.
-        """
-        return PCPManager.validate_config(vllm_config, False)
 
     def _balanced(self, lengths, prefilling):
         peers = self.pcp_world_size
@@ -150,14 +154,6 @@ class WindowBalancedPCPManager(PCPManager):
         elif self._rotate_replay(input_batch.num_scheduled_tokens, input_batch.is_prefilling_np):
             local._hcu_rotated_replay = len(input_batch.num_scheduled_tokens) * self.window
         return local
-
-
-class MultimodalPCPManager(PCPManager):
-    """PCP manager for V4.1 multimodal models without replay specialization."""
-
-    @staticmethod
-    def validate_config(vllm_config, supports_mm_inputs):
-        return PCPManager.validate_config(vllm_config, False)
 
 
 class WindowBalancedModelState(DeepseekV41ModelState):
