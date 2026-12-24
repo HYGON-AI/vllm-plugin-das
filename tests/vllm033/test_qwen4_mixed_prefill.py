@@ -277,7 +277,8 @@ def test_offsets_are_disabled_when_layout_can_differ(qsa_layer, alternate):
     assert [call[0].shape[1] for call in used] == [8]
 
 
-def test_hisparse_mixed_reads_short_rows_before_borrowing_pages(qsa_layer):
+@pytest.mark.parametrize("lengths", [[4, 1, 512], [4, 1, 512, 1024], [512, 1024]])
+def test_hisparse_mixed_reads_short_rows_before_borrowing_pages(qsa_layer, lengths):
     from unittest.mock import Mock
     from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
 
@@ -285,10 +286,12 @@ def test_hisparse_mixed_reads_short_rows_before_borrowing_pages(qsa_layer):
     if config.cache_config.cache_dtype != "fp8_e5m2":
         pytest.skip("Qwen4 HiSparse uses E5M2")
     config.additional_config = {"hcu_qwen4_hisparse": {"device_buffer_size": 8256}}
-    common = make_common([4, 1, 512], [False, False, True], [4096, 4120, 4100])
+    nr = len(lengths)
+    first = 2 if lengths[0] == 4 else 0
+    common = make_common(lengths, [n >= 512 for n in lengths], [4120] * nr)
     group = make_group(layer, config)
     side = group.build_metadata(common)
-    assert side._hcu_hisparse_split == (5, 2)
+    assert side._hcu_hisparse_split == (first, tuple(common.query_start_loc_cpu.tolist()[first:]))
     state.side = side
     host = object.__new__(QsaHostCache)
     host.max_rows = 12
@@ -303,8 +306,9 @@ def test_hisparse_mixed_reads_short_rows_before_borrowing_pages(qsa_layer):
     staged = torch.empty(2, 2144, 2, 256, dtype=torch.uint8)
     remap = torch.tensor([[0, 1]], dtype=torch.int32)
 
-    def stage(metadata, first_request):
-        assert len(used) == 1 and first_request == 2
+    def stage(metadata, first_request, end_request=None):
+        assert len(used) == int(first > 0) + first_request - first
+        assert (end_request or nr) == first_request + 1
         return staged, staged, remap
 
     host.prefill = stage
@@ -312,8 +316,8 @@ def test_hisparse_mixed_reads_short_rows_before_borrowing_pages(qsa_layer):
     n = common.num_actual_tokens
     layer.topk_indices_buffer = torch.zeros((n, 2051), dtype=torch.int32)
     main = SimpleNamespace(
-        num_actual_tokens=n, max_seq_len=4120, max_query_len=512,
-        block_table=torch.arange(6, dtype=torch.int32).view(3, 2),
+        num_actual_tokens=n, max_seq_len=4120, max_query_len=max(lengths),
+        block_table=torch.arange(2 * nr, dtype=torch.int32).view(nr, 2),
     )
     query = torch.arange(n + 1)[:, None, None].expand(-1, 16, 256)
     out = torch.empty_like(query)
@@ -321,12 +325,16 @@ def test_hisparse_mixed_reads_short_rows_before_borrowing_pages(qsa_layer):
     result = forward(layer.impl, layer, query, None, None, descriptor, main,
                      out, side.token_to_req)
     assert result is out and torch.equal(out[:n], query[:n]) and not out[n].any()
-    assert len(used) == 2
-    assert used[0][3] is physical and used[0][4] is host.reader.table
-    assert used[1][1] is staged and used[1][4] is remap
-    assert used[1][5].shape == (512,) and not used[1][5].any()
-    assert host.resolve.call_args.args[2].tolist() == [0, 0, 0, 0, 1]
-    host.tags = torch.empty(6)
+    assert len(used) == nr - first + bool(first)
+    if first:
+        assert used[0][3] is physical and used[0][4] is host.reader.table
+        assert host.resolve.call_args.args[2].tolist() == [0, 0, 0, 0, 1]
+    else:
+        host.resolve.assert_not_called()
+    for call, length in zip(used[int(first > 0):], lengths[first:], strict=True):
+        assert call[1] is staged and call[4] is remap
+        assert call[5].shape == (length,) and not call[5].any()
+    host.tags = torch.empty(2 * nr)
     assert host.split_prefill(layer, main, n) is None
     host.tags = torch.empty(1)
     assert host.split_prefill(layer, main, n) is None

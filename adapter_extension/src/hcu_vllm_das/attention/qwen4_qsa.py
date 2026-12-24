@@ -428,18 +428,30 @@ def install():
                         split = host.split_prefill(layer, attn_metadata, n)
                     first_request = 0
                     if split is not None:
-                        # Read the short requests before reusing their resident
-                        # pages for the prompt. Both passes use this stream.
-                        rows, first_request = split
-                        physical = host.resolve(
-                            rows, logical_indices[:rows], token_to_req[:rows], read_table,
-                        )
-                        vendor(
-                            query[:rows], host.reader.k, host.reader.v, physical,
-                            host.reader.table, host.reader.requests[:rows], out=output[:rows],
-                            k_scale=layer._k_scale, v_scale=layer._v_scale,
-                            kv_cache_dtype=self.kv_cache_dtype,
-                        )
+                        # Each reader finishes on this stream before the next
+                        # prompt reuses the same bounded pool of stage pages.
+                        first_request, offsets = split
+                        rows = offsets[0]
+                        if rows:
+                            physical = host.resolve(
+                                rows, logical_indices[:rows], token_to_req[:rows], read_table,
+                            )
+                            vendor(
+                                query[:rows], host.reader.k, host.reader.v, physical,
+                                host.reader.table, host.reader.requests[:rows], out=output[:rows],
+                                k_scale=layer._k_scale, v_scale=layer._v_scale,
+                                kv_cache_dtype=self.kv_cache_dtype,
+                            )
+                        for end in offsets[1:-1]:
+                            k, v, table = host.prefill(attn_metadata, first_request, first_request + 1)
+                            vendor(
+                                query[rows:end], k, v, logical_indices[rows:end], table,
+                                token_to_req[rows:end] - first_request, out=output[rows:end],
+                                k_scale=layer._k_scale, v_scale=layer._v_scale,
+                                kv_cache_dtype=self.kv_cache_dtype,
+                            )
+                            rows = end
+                            first_request += 1
                         query = query[rows:]
                         output_suffix = output[rows:n]
                         logical_indices = logical_indices[rows:]

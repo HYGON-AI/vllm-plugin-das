@@ -368,3 +368,37 @@ def test_qwen4_prefill_falls_back_to_mapped_kv(requests, columns):
     assert k.data_ptr() == mapped_k.data_ptr()
     assert v.data_ptr() == mapped_v.data_ptr()
     assert original is meta.block_table
+
+
+@torch.inference_mode()
+def test_hisparse_long_prefills_share_stage_without_cross_request_reads():
+    from flash_attn import sparse_gqa_paged_attn_fp8_func as read
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    torch.manual_seed(133)
+    device = torch.device("cuda", torch.cuda.current_device())
+    page = 2176
+    host = QsaHostCache(2, 8256, 4, device, resident_size=page)
+    host.logical_page = page
+    descriptor = torch.empty((5, 2, 1, 512), device=device, dtype=torch.uint8)
+    host.bind(descriptor)
+    full = torch.randn(5, page, 2, 512, device=device).to(torch.float8_e5m2).view(torch.uint8)
+    host.host[:-1].copy_(full.reshape(-1, 1024))
+    meta = SimpleNamespace(
+        max_seq_len=2 * page,
+        seq_lens=torch.tensor([2 * page, page + 512], dtype=torch.int32, device=device),
+        block_table=torch.tensor([[2, 4], [3, 1]], dtype=torch.int32, device=device),
+    )
+    scale = torch.tensor(1.0, device=device)
+    q = torch.randn(1024, 16, 256, device=device, dtype=torch.bfloat16)
+    indices = torch.randint(page + 512, (1024, 2051), device=device, dtype=torch.int32)
+    ids = torch.arange(2, device=device, dtype=torch.int32).repeat_interleave(512)
+    args = dict(k_scale=scale, v_scale=scale, kv_cache_dtype="fp8_e5m2")
+    expected = torch.empty_like(q)
+    read(q, *full.chunk(2, -1), indices, meta.block_table, ids, out=expected, **args)
+    actual = torch.empty_like(q)
+    for i, rows in enumerate((slice(0, 512), slice(512, 1024))):
+        k, v, table = host.prefill(meta, i, i + 1)
+        assert k.data_ptr() == host.stage.data_ptr()
+        read(q[rows], k, v, indices[rows], table, ids[rows] - i, out=actual[rows], **args)
+    assert torch.equal(actual, expected)

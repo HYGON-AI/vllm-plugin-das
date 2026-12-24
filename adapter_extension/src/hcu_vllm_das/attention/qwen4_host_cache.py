@@ -182,15 +182,18 @@ class QsaHostCache:
         split = getattr(side[0], "_hcu_hisparse_split", None)
         if split is None:
             return None
-        rows, reqs = split
-        if reqs != nr - 1 or not 0 < rows < n or rows > self.max_rows:
+        first, offsets = split
+        if (first + len(offsets) != nr + 1 or offsets[-1] != n
+                or offsets[0] > self.max_rows):
             return None
         return split
 
-    def prefill(self, metadata, first_request=0):
+    def prefill(self, metadata, first_request=0, end_request=None):
         from .qwen4_stage import stage_rows
 
-        table = metadata.block_table[first_request:] if first_request else metadata.block_table
+        table = metadata.block_table
+        if first_request or end_request is not None:
+            table = table[first_request:end_request]
         nr = table.shape[0]
         width = (metadata.max_seq_len + self.page - 1) // self.page
         # Borrow idle request slots for long prefills. Tags describe physical

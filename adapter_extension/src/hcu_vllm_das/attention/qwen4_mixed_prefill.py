@@ -64,22 +64,22 @@ class HcuMixedPrefillMetadataBuilder(QSAMetadataBuilder):
             )
             and parallel.prefill_context_parallel_size == 1
             and parallel.decode_context_parallel_size == 1
-            and 0 < metadata.num_decode_tokens < metadata.num_actual_tokens
+            and (metadata.num_decode_tokens > 0 or (
+                common_attn_metadata.num_reqs > 1 and hisparse_options(config) is not None
+            ))
             and metadata.num_prefill_tokens >= MIN_QUERY_LENGTH
         ):
-            metadata._hcu_mixed_prefill_start = _long_prefill_start(
-                common_attn_metadata, metadata.num_decode_tokens
-            )
-            # Only split a verified short prefix and one long suffix. Core's
-            # uniform decode partition can misclassify shorter decode rows.
-            start = metadata._hcu_mixed_prefill_start
+            start = _long_prefill_start(common_attn_metadata, metadata.num_decode_tokens)
+            if metadata.num_decode_tokens:
+                metadata._hcu_mixed_prefill_start = start
+            # Keep verified CPU boundaries for each long prompt. Core's uniform
+            # decode partition can misclassify shorter generation rows.
             if start is not None and hisparse_options(config) is not None:
                 offsets = common_attn_metadata.query_start_loc_cpu.tolist()
-                if offsets[-2] == start and all(
-                    0 < b - a <= 1 + config.num_speculative_tokens
-                    for a, b in pairwise(offsets[:-1])
-                ):
-                    metadata._hcu_hisparse_split = (start, len(offsets) - 2)
+                first = offsets.index(start)
+                if all(b - a <= 1 + config.num_speculative_tokens
+                       for a, b in pairwise(offsets[:first + 1])):
+                    metadata._hcu_hisparse_split = (first, tuple(offsets[first:]))
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
