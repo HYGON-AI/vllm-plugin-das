@@ -145,6 +145,12 @@ def _isolated_draft_ht_buffer(manager, hidden):
 
 def make_prepare(moe,descriptor,routing_tables,config=None):
     backend=moe.moe_parallel_config.all2all_backend
+    # v0.33 selects CT packing and masked experts via the DeepEP LL profile.
+    # Intercept before the native factory allocates a DeepEP communication buffer.
+    from ..environment import _flag
+    if _flag("HCU_VLLM_HY4_MORI_LL", default=False):
+        from .hy4_mori_ll import make_mori_ll_prepare
+        return make_mori_ll_prepare(moe, descriptor, routing_tables, config)
     if backend=='allgather_reducescatter':
         from hcu_vllm_das.dspark_agrs import make_draft_prepare
         return make_draft_prepare(moe,config)
