@@ -1574,3 +1574,42 @@ def test_safe_dynamo_path_does_not_rebuild_unrelated_failure():
     cleaned = safe_cause(error)
     assert cleaned.minifier_path == display_path(error.minifier_path)
     assert TARGET_MODULE in str(error.minifier_path)
+
+
+@pytest.mark.parametrize("route", ["compiler", "group"])
+@pytest.mark.parametrize("field", ["minifier_path", "buck_command", "record_filename"])
+def test_shared_dynamo_detail_formatted_once_per_cleanup(route, field):
+    from vllm_hcu.patch._diagnostics import safe_cause
+
+    class Once:
+        calls = 0
+
+        def __format__(self, spec):
+            self.calls += 1
+            if self.calls > 1:
+                raise RuntimeError("already formatted")
+            return "trace.pkl"
+
+    inner = ValueError("shape")
+    detail = Once()
+    setattr(inner, field, detail)
+    if route == "compiler":
+        pytest.importorskip("torch")
+        from torch._dynamo.exc import BackendCompilerFailed
+
+        failure = BackendCompilerFailed(len, inner, None)
+        failure.__cause__ = inner
+    else:
+        if not hasattr(builtins, "ExceptionGroup"):
+            pytest.skip("requires Python 3.11")
+        failure = builtins.ExceptionGroup("group", [inner, inner])
+
+    cleaned = safe_cause(failure)
+    pair = (cleaned.inner_exception, cleaned.__cause__) if route == "compiler" else cleaned.exceptions
+    assert detail.calls == 1
+    assert [getattr(item, field) for item in pair] == ["trace.pkl", "trace.pkl"]
+    assert getattr(inner, field) is detail
+
+    # A later report must not use results from the previous cleanup.
+    safe_cause(failure)
+    assert detail.calls == 2
