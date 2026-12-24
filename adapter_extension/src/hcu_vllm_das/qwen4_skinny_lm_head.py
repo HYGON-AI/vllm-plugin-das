@@ -34,11 +34,55 @@ def _default_lib_path() -> Path:
 
 
 @functools.lru_cache(maxsize=1)
+def _load_aiter_skinny_lm_head():
+    """Prefer the aiter gfx936 skinny LM-head ops shipped by the image.
+
+    An explicit ``VLLM_HCU_SKINNY_LM_HEAD_LIB`` keeps the old ctypes loader
+    (and is the rollback switch for images without the aiter module).
+    """
+    if not qwen4_optional_ops_enabled():
+        return None
+    if os.environ.get("VLLM_HCU_SKINNY_LM_HEAD", "1") == "0":
+        return None
+    if os.environ.get("VLLM_HCU_SKINNY_LM_HEAD_AITER", "1") == "0":
+        return None
+    if os.environ.get("VLLM_HCU_SKINNY_LM_HEAD_LIB"):
+        return None
+    try:
+        import aiter
+
+        root = Path(aiter.__file__).resolve().parent
+        module_path = root / "jit" / "module_skinny_lm_head.so"
+        if not module_path.is_file():
+            return None
+        from aiter.ops import skinny_lm_head as aiter_skinny
+
+        gemm_fn = getattr(aiter_skinny, "skinny_bf16_gemm", None)
+        argmax_fn = getattr(aiter_skinny, "skinny_bf16_gemm_argmax", None)
+        if not (callable(gemm_fn) and callable(argmax_fn)):
+            return None
+        logger.info(
+            "Qwen4 enabled aiter skinny_lm_head + fused argmax (%s)",
+            module_path,
+        )
+        return gemm_fn, argmax_fn, aiter_skinny
+    except Exception as exc:
+        logger.warning(
+            "Failed to load aiter skinny_lm_head (%s); falling back to ctypes",
+            exc,
+        )
+        return None
+
+
+@functools.lru_cache(maxsize=1)
 def _load_skinny_lm_head_lib():
     if not qwen4_optional_ops_enabled():
         return None
     if os.environ.get("VLLM_HCU_SKINNY_LM_HEAD", "1") == "0":
         return None
+    aiter_skinny = _load_aiter_skinny_lm_head()
+    if aiter_skinny is not None:
+        return aiter_skinny
     lib_path = _default_lib_path()
     if not lib_path.is_file():
         build_sh = Path(__file__).resolve().parent / "csrc" / "skinny_lm_head" / "build.sh"
@@ -90,7 +134,7 @@ def _load_skinny_lm_head_lib():
         return None
 
     logger.info("Qwen4 enabled pure-HIP skinny_lm_head + fused argmax (%s)", lib_path)
-    return gemm_fn, argmax_fn
+    return gemm_fn, argmax_fn, None
 
 
 def _select_gemm_variant(M: int, N: int) -> int:
@@ -143,7 +187,7 @@ def _select_argmax_cfg(M: int, N: int) -> tuple[int, int]:
         return 0, 0
 
 
-def _register_custom_ops(gemm_fn, argmax_fn) -> None:
+def _register_custom_ops(gemm_fn, argmax_fn, aiter_skinny=None) -> None:
     if not hasattr(torch.ops, "hcu_das_qwen4") or not hasattr(
         torch.ops.hcu_das_qwen4, "skinny_lm_head_gemm"
     ):
@@ -163,6 +207,9 @@ def _register_custom_ops(gemm_fn, argmax_fn) -> None:
             x2 = x.reshape(-1, K).contiguous()
             M = x2.shape[0]
             out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+            if aiter_skinny is not None:
+                out = gemm_fn(x2, weight, None, variant)
+                return out.reshape(*orig_shape[:-1], N)
             stream = torch.cuda.current_stream(x.device).cuda_stream
             rc = gemm_fn(
                 x2.data_ptr(),
@@ -205,6 +252,16 @@ def _register_custom_ops(gemm_fn, argmax_fn) -> None:
             K = weight.shape[1]
             x2 = x.reshape(-1, K).contiguous()
             M = x2.shape[0]
+            if aiter_skinny is not None:
+                out_vals, out_idxs = argmax_fn(
+                    x2,
+                    weight,
+                    valid_n=valid_n,
+                    vocab_start=vocab_start,
+                    variant=variant,
+                    grid_g=grid_g,
+                )
+                return out_vals, out_idxs.to(torch.int64)
             part_vals = torch.empty((M, grid_g), dtype=torch.float32, device=x.device)
             part_idxs = torch.empty((M, grid_g), dtype=torch.int32, device=x.device)
             out_vals = torch.empty((M,), dtype=torch.float32, device=x.device)
@@ -519,8 +576,16 @@ def install_skinny_lm_head() -> None:
     loaded = _load_skinny_lm_head_lib()
     if loaded is None:
         return
-    gemm_fn, argmax_fn = loaded
-    _register_custom_ops(gemm_fn, argmax_fn)
+    gemm_fn, argmax_fn, aiter_skinny = loaded
+    global _select_gemm_variant, _select_argmax_cfg
+    if aiter_skinny is not None:
+        _select_gemm_variant = getattr(
+            aiter_skinny, "select_skinny_gemm_variant", _select_gemm_variant
+        )
+        _select_argmax_cfg = getattr(
+            aiter_skinny, "select_skinny_argmax_cfg", _select_argmax_cfg
+        )
+    _register_custom_ops(gemm_fn, argmax_fn, aiter_skinny)
 
     from vllm.distributed import tensor_model_parallel_all_gather
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
