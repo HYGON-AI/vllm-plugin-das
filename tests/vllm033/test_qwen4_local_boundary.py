@@ -301,11 +301,12 @@ def test_local_ineligible_and_evicted(setup):
 
 
 @pytest.fixture
-def long_prefix(request):
+def long_prefix(request, monkeypatch):
     from hcu_vllm_das import mamba_checkpoint_cache as ck
     from hcu_vllm_das import mamba_checkpoint_step as step
     from vllm.model_executor.layers.mamba import checkpoint
     from vllm.sampling_params import SamplingParams
+    from vllm.utils import torch_utils
     from vllm.utils.hashing import sha256 as core_hash
     from vllm.v1.core import kv_cache_utils as core
     from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -317,6 +318,8 @@ def long_prefix(request):
     )
     from vllm.v1.request import Request, RequestStatus
 
+    # Core stages checkpoint metadata on the host even in CPU-only replays.
+    monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
     ck.apply_all()
     step.apply_checkpoint_builder()
     core.init_none_hash(core_hash)
