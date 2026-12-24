@@ -29,7 +29,7 @@ from enum import Enum
 from types import ModuleType
 from typing import Callable, Literal
 
-from ._diagnostics import check_failure, display_path, import_target
+from ._diagnostics import check_failure, check_import_failure, display_path, import_target
 from .runtime_state import PATCH_REGISTRY, LatchedPatchError, PatchRegistry, PatchStatus
 
 
@@ -436,8 +436,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             # A cancelled probe has not run the loader or the callback.
             if _has_finder_failure(exc):
                 self._module_load_failed(fullname, exc)
-            if isinstance(exc, (Exception, getattr(builtins, "BaseExceptionGroup", ()))):
-                check_failure(exc)
+            check_import_failure(exc)
             raise
         if spec is None:
             return None

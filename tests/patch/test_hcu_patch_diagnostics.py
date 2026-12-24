@@ -870,6 +870,20 @@ def test_import_sanitizes_mixed_group_without_swallowing_cancellation(loader):
     assert TARGET_MODULE not in rendered and "hipMemCreate" in rendered
 
 
+@pytest.mark.parametrize("loader", [import_target, lambda name: load_exact_module(name, None)])
+def test_import_masks_direct_asyncio_cancellation(loader):
+    from asyncio import CancelledError
+
+    message = f"{TARGET_MODULE} probe cancelled"
+    original = CancelledError(message)
+    with patch("importlib.import_module", side_effect=original):
+        with pytest.raises(CancelledError) as caught:
+            loader("example")
+    assert caught.value.args == (display_path(message),)
+    assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+    assert original.args == (message,)
+
+
 @pytest.mark.parametrize("signal", [KeyboardInterrupt(), SystemExit(3)])
 def test_import_keeps_direct_control_signal(signal):
     with patch("importlib.import_module", side_effect=signal), pytest.raises(type(signal)) as caught:
@@ -961,7 +975,7 @@ def test_url_error_keeps_nested_dns_failure():
 @pytest.mark.parametrize(
     "signal",
     ["asyncio", "future", "interrupt", "exit", "mixed", "group", "nested",
-     "private_future", "private_group", "private_nested"],
+     "private_asyncio", "private_future", "private_group", "private_nested"],
 )
 def test_cancelled_spec_probe_can_be_retried(monkeypatch, signal):
     import asyncio
@@ -976,7 +990,7 @@ def test_cancelled_spec_probe_can_be_retried(monkeypatch, signal):
         "group": None,
         "nested": None,
         "mixed": None,
-        "asyncio": asyncio.CancelledError(),
+        "asyncio": asyncio.CancelledError(*args),
         "future": CancelledError(*args),
         "interrupt": KeyboardInterrupt(),
         "exit": SystemExit(3),
@@ -1028,7 +1042,8 @@ def test_cancelled_spec_probe_can_be_retried(monkeypatch, signal):
                 if isinstance(item, getattr(builtins, "ExceptionGroup", ())):
                     pending.extend(item.exceptions)
                 else:
-                    assert type(item) is CancelledError
+                    expected = asyncio.CancelledError if signal == "asyncio" else CancelledError
+                    assert type(item) is expected
                     assert item.args == (display_path(args[0]),)
             assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
             assert TARGET_MODULE in "".join(traceback.format_exception(cancelled))

@@ -8,6 +8,7 @@ import builtins
 import importlib
 import inspect
 import re
+import sys
 from collections.abc import Callable, Sequence
 from types import ModuleType
 from typing import Any
@@ -68,10 +69,13 @@ def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
             raise PatchCompatibilityError(
                 f"required HCU patch target {target!r} could not be imported"
             ) from cause
-        except getattr(builtins, "BaseExceptionGroup", ()) as group:
-            # A mixed group must reach the caller with cancellation intact.
-            cleaned = _import_cause(group)
-            if cleaned is not group:
+        except BaseException as signal:
+            # Preserve cancellation while allowing process-control signals through.
+            cancelled = getattr(sys.modules.get("asyncio.exceptions"), "CancelledError", ())
+            if not isinstance(signal, (cancelled, getattr(builtins, "BaseExceptionGroup", ()))):
+                raise
+            cleaned = _import_cause(signal)
+            if cleaned is not signal:
                 raise cleaned from cleaned.__cause__
             raise
     actual = getattr(module, "__name__", None)
