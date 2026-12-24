@@ -108,7 +108,9 @@ def activate_worker(device, *, owner=None):
         # Shutdown invokes this handle explicitly. GC and multiprocessing exit
         # are fallbacks. Finalize is one-shot and ignores forked children.
         try:
-            return Finalize(owner, _release, args=(private,), exitpriority=-10)
+            return Finalize(
+                obj=owner, callback=_release, args=(private,), exitpriority=-10
+            )
         except BaseException:
             _release(private)
             raise

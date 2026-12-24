@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests for decision order, MLS encoding and launch lifetime."""
 
+import gc
+import multiprocessing
 import os
 import sys
 from array import array
@@ -170,7 +172,8 @@ def test_builtin_small_m_uses_only_confirmed_kernels():
         assert p.select(s, False).priority == "P4"
 
 
-def test_worker_activation_and_cleanup(stock, monkeypatch):
+@pytest.mark.parametrize("lifetime", ["explicit", "owner_gc", "no_owner"])
+def test_worker_activation_and_cleanup(stock, monkeypatch, lifetime):
     from types import SimpleNamespace
 
     props = SimpleNamespace(
@@ -187,25 +190,64 @@ def test_worker_activation_and_cleanup(stock, monkeypatch):
         SimpleNamespace(cuda=SimpleNamespace(get_device_properties=properties)),
     )
     monkeypatch.setattr(launcher, "compatible_files", lambda root: root == stock)
-    callbacks = []
 
-    def register(obj, func, args, exitpriority):
-        callbacks.append((func, args))
+    class Owner:
+        pass
 
-    monkeypatch.setattr(launcher, "Finalize", register)
-    launcher.activate_worker("cuda:1")
+    owner = None if lifetime == "no_owner" else Owner()
+    release = launcher.activate_worker("cuda:1", owner=owner)
+    assert callable(release) and release.still_active()
     private = Path(os.environ[launcher.LIBPATH])
     try:
         assert private != stock and (private / tables.CUSTOM[0]).is_file()
         names = set((private / tables.CUSTOM[1]).read_text().splitlines())
         assert set(Profile.read(BUILTIN).exact.values()) <= names
-        launcher.activate_worker("ignored")
-        assert len(callbacks) == 1
+        assert launcher.activate_worker("ignored") is None
         assert os.environ[launcher.LIBPATH] == str(private)
+        if lifetime == "owner_gc":
+            del owner
+            gc.collect()
+        else:
+            release()
+        assert not release.still_active()
+        assert not private.exists() and launcher.LIBPATH not in os.environ
     finally:
-        func, args = callbacks[0]
-        func(*args)
+        # Explicit shutdown after a fallback cleanup must also be safe.
+        release()
     assert not private.exists() and launcher.LIBPATH not in os.environ
+
+
+def _activate_until_process_exit(stock, record):
+    from types import SimpleNamespace
+
+    props = SimpleNamespace(gcnArchName="gfx946", multi_processor_count=96)
+    sys.modules["torch"] = SimpleNamespace(
+        cuda=SimpleNamespace(get_device_properties=lambda device: props)
+    )
+    launcher.ROOT = stock
+    launcher.compatible_files = lambda root: root == stock
+    # Keep the ownerless finalizer registered until multiprocessing shutdown.
+    release = launcher.activate_worker(0)
+    assert release.still_active()
+    private = Path(os.environ[launcher.LIBPATH])
+    assert (private / tables.CUSTOM[0]).is_file()
+    record.write_text(str(private))
+
+
+def test_worker_exit_releases_private_tables(stock, tmp_path):
+    record = tmp_path / "private-path"
+    proc = multiprocessing.get_context("spawn").Process(
+        target=_activate_until_process_exit, args=(stock, record)
+    )
+    proc.start()
+    try:
+        proc.join(timeout=30)
+        assert proc.exitcode == 0
+        assert not Path(record.read_text()).exists()
+    finally:
+        if proc.is_alive():
+            proc.terminate()
+            proc.join()
 
 
 @pytest.mark.parametrize("override", ["", "/explicit/path"])

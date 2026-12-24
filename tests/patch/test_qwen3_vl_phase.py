@@ -189,3 +189,27 @@ def test_direct_writes_visible_in_captured_projections(shape):
                 expected = torch.full_like(y, value)
                 expected[:, 7] = -value
                 torch.testing.assert_close(y, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("updated", [(0,), (0, 1)])
+@torch.inference_mode()
+def test_phase_reads_current_layer_from_shared_prefetch_slot(monkeypatch, updated):
+    monkeypatch.setattr(phase, "TEXT_SHAPES", {(16, 8)})
+    weights = [torch.full((16, 8), v, dtype=torch.bfloat16) for v in (1, 3)]
+    slot = torch.empty_like(weights[0])
+    x = torch.zeros(257, 8, dtype=slot.dtype)
+    x[:, 0] = 1
+
+    def run_layers():
+        for weight in weights:
+            # Both layers reuse this one storage address on successive calls.
+            slot.copy_(weight)
+            for m in (1, 256, 257):
+                actual = phase.project(x[:m], slot)
+                expected = weight[:, 0].expand(m, -1)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    run_layers()
+    for i in updated:
+        weights[i].add_(1)
+    run_layers()
