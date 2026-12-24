@@ -10,16 +10,13 @@ vLLM 本体不做改动，所有修复在本副本中实现。
 
 相对上游的改动（见 qwen3_8-next-flash-PD/bug_record/BUG-002）：
 
-1. ``_report_prefill_failure()``：prefill 腿是 fire-and-forget task，
-   其异常原本无人 retrieve。任何失败（连接被重置、非 2xx、后端已死）
-   都没有任何日志，唯一可见症状是 ``VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT``
-   秒之后 P 侧报 "Timeout waiting for P side ready"。现在立即打印。
+1. 标准 P/D 请求并行发送，收到首个非空 Decode 块后才返回 HTTP 200。
+   首块前的上游错误返回对应状态码，流开始后出错则中断，不重放请求。
+   只有 Decode 确认未建连且 Prefill 保留了 KV 时，才发送一次释放通知。
 
-2. ``_stream_guarded_by_prefill()``：prefill 腿失败时立刻中止 decode 腿
-   并关闭其流。此前 D 会一直挂在 ``WAITING_FOR_REMOTE_KVS`` 等一个永不
-   到来的 KV，等满 abort 超时后在 ``kv_load_failure_policy=fail`` 下把
-   整个 D 引擎打死（4 rank 全灭、栈需全重启）。实测：挂起请求在守卫
-   触发后约 2s 内被释放，故障从"栈级毁坏"降级为"单请求失败"。
+2. 响应结束或取消时清理两端任务和 Decode 流。设置
+   ``DAS_MOONCAKE_DISCONNECT_RELAY=1`` 可在等待上游时主动监听断连。
+   首 token 直返继续使用独立的交接协议。
 
 3. ``get_prefiller_info()``：bootstrap ``/query`` 与 ``/health`` 一起重试，
    并拒绝空的 dp_rank map。此前 ``/query`` 的瞬时错误会让 proxy 永久
@@ -47,14 +44,25 @@ import itertools
 import os
 import urllib
 import uuid
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from typing import Any
 
+import anyio
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
-from hcu_vllm_das.mooncake_first_token_proxy import eligible, stream_first_token
+try:
+    from hcu_vllm_das.mooncake_first_token_proxy import (
+        _release,
+        eligible,
+        stream_first_token,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name not in ("hcu_vllm_das", "hcu_vllm_das.mooncake_first_token_proxy"):
+        raise
+    print("Mooncake first-token extension unavailable, using standard P/D streaming.", flush=True)
+    eligible = _release = None
 
 
 def maybe_wrap_ipv6_address(address: str) -> str:
@@ -115,6 +123,16 @@ async def get_prefiller_info(prefill_clients: list, ready: asyncio.Event):
     print("All prefiller instances are ready.", flush=True)
 
 
+def _upstream_client(url: str) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        base_url=url,
+        timeout=httpx.Timeout(None, connect=10.0, write=60.0, read=900.0),
+        limits=httpx.Limits(
+            max_connections=None, max_keepalive_connections=128, keepalive_expiry=5.0
+        ),
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
@@ -126,41 +144,20 @@ async def lifespan(app: FastAPI):
     app.state.ready = asyncio.Event()
 
     # Create prefill clients
-    for i, (url, bootstrap_port) in enumerate(global_args.prefill):
+    for url, bootstrap_port in global_args.prefill:
         parsed_url = urllib.parse.urlparse(url)
         hostname = maybe_wrap_ipv6_address(parsed_url.hostname)
         app.state.prefill_clients.append(
             {
-                "client": httpx.AsyncClient(
-                    timeout=None,
-                    base_url=url,
-                    limits=httpx.Limits(
-                        max_connections=None,
-                        max_keepalive_connections=None,
-                    ),
-                ),
+                "client": _upstream_client(url),
                 "url": url,
                 "bootstrap_addr": make_http_path(hostname, bootstrap_port or 8998),
                 "dp_engine_id": {},
             }
         )
 
-    # Create decode clients
-    for i, url in enumerate(global_args.decode):
-        parsed_url = urllib.parse.urlparse(url)
-        hostname = maybe_wrap_ipv6_address(parsed_url.hostname)
-        app.state.decode_clients.append(
-            {
-                "client": httpx.AsyncClient(
-                    timeout=None,
-                    base_url=url,
-                    limits=httpx.Limits(
-                        max_connections=None,
-                        max_keepalive_connections=None,
-                    ),
-                ),
-            }
-        )
+    for url in global_args.decode:
+        app.state.decode_clients.append({"client": _upstream_client(url)})
 
     asyncio.create_task(get_prefiller_info(app.state.prefill_clients, app.state.ready))
 
@@ -324,10 +321,8 @@ def get_next_client(app, service_type: str):
 
 async def send_request_to_service(
     client_info: dict, dp_rank: int, endpoint: str, req_data: dict, request_id: str
-):
-    """
-    Send a request to a service using a client from the pool.
-    """
+) -> bool:
+    """Return whether the one-token prefill retained KV for Decode."""
     req_data = req_data.copy()
     req_data["kv_transfer_params"] = {
         "do_remote_decode": True,
@@ -349,10 +344,15 @@ async def send_request_to_service(
     response = await client_info["client"].post(
         endpoint, json=req_data, headers=headers
     )
-    response.raise_for_status()
-
-    # CRITICAL: Release connection back to pool
-    await response.aclose()
+    try:
+        response.raise_for_status()
+        try:
+            choices = response.json()["choices"]
+            return any(choice["finish_reason"] == "length" for choice in choices)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise httpx.RemoteProtocolError("Invalid prefill response") from exc
+    finally:
+        await response.aclose()
 
 
 async def stream_service_response(
@@ -371,6 +371,7 @@ async def stream_service_response(
         "X-Request-Id": request_id,
     }
 
+    req_data = req_data.copy()
     req_data["kv_transfer_params"] = {
         "do_remote_decode": False,
         "do_remote_prefill": True,
@@ -387,91 +388,30 @@ async def stream_service_response(
             yield chunk
 
 
-def _report_prefill_failure(task: asyncio.Task, request_id: str) -> None:
-    """Make every prefill failure visible, whoever notices it first.
+class PairedResponse(StreamingResponse):
+    """Own the standard P/D requests and defer success until Decode yields data."""
 
-    A prefill POST that is dropped (connection reset while a producer restarts,
-    non-2xx, ...) leaves no trace of its own: the task is fire-and-forget, and
-    if the decode leg happens to finish first (full prefix-cache hit on D) even
-    the asyncio "Task exception was never retrieved" message is the only hint.
-    """
-
-    def _report(done: asyncio.Task) -> None:
-        if done.cancelled():
-            return
-        exc = done.exception()
-        if exc is not None:
-            print(f"Prefill leg failed for request {request_id}: {exc!r}", flush=True)
-
-    task.add_done_callback(_report)
-
-
-async def _stream_guarded_by_prefill(
-    prefill_task: asyncio.Task,
-    chunks,
-    request_id: str,
-):
-    """Relay decode chunks, but fail fast if the prefill leg died.
-
-    The prefill request is fired as a background task so it can overlap with
-    the decode leg parking itself on the producer's KV. Without this guard a
-    failed prefill POST is completely silent: the decoder waits out
-    VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT (480s by default) for KV that will
-    never be produced, the producer logs "Timeout waiting for P side ready",
-    and with kv_load_failure_policy=fail that timeout kills the whole decode
-    engine. Closing the decode stream here also lets the decoder abort the
-    request instead of holding its blocks. See bug_record/BUG-002.
-    """
-    agen = chunks.__aiter__()
-    chunk_task: asyncio.Future | None = None
-    try:
-        while True:
-            if chunk_task is None:
-                chunk_task = asyncio.ensure_future(agen.__anext__())
-            waiters = {chunk_task}
-            if not prefill_task.done():
-                waiters.add(prefill_task)
-            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-
-            if prefill_task.done() and not prefill_task.cancelled():
-                prefill_exc = prefill_task.exception()
-                if prefill_exc is not None:
-                    raise RuntimeError(
-                        f"prefill leg failed for request {request_id}: "
-                        f"{prefill_exc!r}"
-                    ) from prefill_exc
-
-            if chunk_task.done():
-                try:
-                    chunk = chunk_task.result()
-                except StopAsyncIteration:
-                    return
-                finally:
-                    chunk_task = None
-                yield chunk
-    finally:
-        if chunk_task is not None and not chunk_task.done():
-            chunk_task.cancel()
-            with suppress(BaseException):
-                await chunk_task
-        with suppress(BaseException):
-            await agen.aclose()
-
-
-class _DisconnectAwareRelay(StreamingResponse):
-    """Own and close the decode iterator even if the socket dies during send.
-
-    Only for the HTTP relay, not the first-token handoff protocol. Do not
-    cancel P independently: a queued D may still be waiting for its pages.
-    """
+    def __init__(self, prefill, decode, request_id, route, media_type, release):
+        super().__init__(
+            decode, media_type=media_type, headers={"X-Request-Id": request_id}
+        )
+        self.prefill = prefill
+        self.release = release
+        self.request_id = request_id
+        self.route = route
 
     async def __call__(self, scope, receive, send):
-        if scope['type'] != 'http':
+        if (
+            scope["type"] != "http"
+            or os.getenv("DAS_MOONCAKE_DISCONNECT_RELAY") != "1"
+        ):
             return await super().__call__(scope, receive, send)
         stream = asyncio.create_task(self.stream_response(send))
         disconnected = asyncio.create_task(self.listen_for_disconnect(receive))
         try:
-            done, _ = await asyncio.wait((stream, disconnected), return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(
+                (stream, disconnected), return_when=asyncio.FIRST_COMPLETED
+            )
             if stream in done:
                 await stream
             else:
@@ -481,9 +421,88 @@ class _DisconnectAwareRelay(StreamingResponse):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(stream, disconnected, return_exceptions=True)
-            await self.body_iterator.aclose()
         if self.background is not None:
             await self.background()
+
+    async def _release_if_pinned(self, prefill):
+        # Bound the wait for P and the best-effort notification to D together.
+        try:
+            with anyio.fail_after(12):
+                if await prefill:
+                    await self.release()
+        except Exception as exc:
+            print(f"KV cleanup failed xfer-{self.request_id}: {exc!r}", flush=True)
+
+    async def stream_response(self, send):
+        prefill = asyncio.create_task(self.prefill())
+        decode = None
+        started = False
+        leg = "decode"
+        try:
+            while True:
+                decode = asyncio.create_task(anext(self.body_iterator))
+                if not prefill.done():
+                    await asyncio.wait(
+                        (prefill, decode), return_when=asyncio.FIRST_COMPLETED
+                    )
+                if prefill.done():
+                    leg = "prefill"
+                    prefill.result()
+                    leg = "decode"
+                try:
+                    chunk = await decode
+                except StopAsyncIteration:
+                    if not started:
+                        raise httpx.RemoteProtocolError("Empty decode response")
+                    # Decode may finish first on a full prefix hit.
+                    leg = "prefill"
+                    await prefill
+                    break
+                if not chunk:
+                    continue
+                if not started:
+                    await send({
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": self.raw_headers,
+                    })
+                    started = True
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        except httpx.HTTPError as exc:
+            print(
+                f"transfer=xfer-{self.request_id} {self.route} failed={leg} "
+                f"started={started} error={exc!r}", flush=True,
+            )
+            if started:
+                # Do not turn a truncated stream into a successful response.
+                raise
+            # A read/write error can mean D already accepted the transfer.
+            # Never replay the POST or release KV on an ambiguous failure.
+            if leg == "decode" and isinstance(
+                exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+            ):
+                await self._release_if_pinned(prefill)
+            code = 504 if isinstance(exc, httpx.TimeoutException) else 502
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.is_error:
+                code = exc.response.status_code
+            error = JSONResponse(
+                {"error": {"message": f"{leg} upstream failed", "request_id": self.request_id}},
+                status_code=code,
+                headers={"X-Request-Id": self.request_id},
+            )
+            await send({
+                "type": "http.response.start", "status": code, "headers": error.raw_headers
+            })
+            await send({"type": "http.response.body", "body": error.body})
+        finally:
+            with anyio.CancelScope(shield=True):
+                tasks = [task for task in (prefill, decode) if task is not None]
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await self.body_iterator.aclose()
 
 
 async def _handle_completions(api: str, request: Request):
@@ -497,8 +516,8 @@ async def _handle_completions(api: str, request: Request):
         # Get the next prefill client in round-robin fashion
         prefill_client_info, prefill_dp_rank = get_next_client(request.app, "prefill")
 
-        if eligible(api, req_data):
-            decode_client_info = get_next_client(request.app, "decode")
+        decode_client_info = get_next_client(request.app, "decode")
+        if eligible is not None and eligible(api, req_data):
             return StreamingResponse(
                 stream_first_token(
                     prefill_client_info,
@@ -511,30 +530,37 @@ async def _handle_completions(api: str, request: Request):
                 media_type="text/event-stream",
             )
 
-        # Send request to prefill service. Fire-and-forget on purpose (it must
-        # overlap with the decode leg), but the task is handed to
-        # _stream_guarded_by_prefill() so a failure cannot go unnoticed.
-        prefill_task = asyncio.create_task(
-            send_request_to_service(
-                prefill_client_info, prefill_dp_rank, api, req_data, request_id
+        route = (
+            f"prefill={prefill_client_info['url']} rank={prefill_dp_rank} "
+            f"decode={decode_client_info['client'].base_url}"
+        )
+
+        async def release():
+            if _release is None:
+                print(f"KV release unavailable xfer-{request_id} {route}", flush=True)
+                return
+            await _release(
+                prefill_client_info,
+                prefill_dp_rank,
+                dict(decode_client_info, model=req_data.get("model")),
+                "/v1/completions",
+                request_id,
             )
-        )
-        _report_prefill_failure(prefill_task, request_id)
+            print(f"KV release requested xfer-{request_id} {route}", flush=True)
 
-        decode_client_info = get_next_client(request.app, "decode")
-
-        # Stream response from decode service
-        chunks = _stream_guarded_by_prefill(
-            prefill_task,
-            stream_service_response(
-                prefill_client_info, prefill_dp_rank, decode_client_info,
-                api, req_data, request_id=request_id,
+        return PairedResponse(
+            prefill=lambda: send_request_to_service(
+                prefill_client_info, prefill_dp_rank, api, req_data, request_id
             ),
-            request_id,
+            decode=stream_service_response(
+                prefill_client_info, prefill_dp_rank, decode_client_info,
+                api, req_data, request_id,
+            ),
+            request_id=request_id,
+            route=route,
+            media_type="text/event-stream" if req_data.get("stream") else "application/json",
+            release=release,
         )
-        if os.environ.get("DAS_MOONCAKE_DISCONNECT_RELAY") == "1":
-            return _DisconnectAwareRelay(chunks, media_type="application/json")
-        return StreamingResponse(chunks, media_type="application/json")
 
     except Exception as e:
         import sys

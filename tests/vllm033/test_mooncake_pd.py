@@ -276,10 +276,12 @@ def test_stale_vs_live_recv_errors_and_abandoned_map_cap(monkeypatch):
 def test_proxy_guards_decode_stream_on_prefill_failure_and_retries_bootstrap():
     proxy = _load_proxy_module()
 
-    # 1. _stream_guarded_by_prefill cancels decode stream when prefill fails.
+    # 1. A late prefill failure interrupts the active decode stream.
     async def run_guard():
+        sent = asyncio.Event()
+
         async def failing_prefill():
-            await asyncio.sleep(0.01)
+            await sent.wait()
             raise RuntimeError("prefill-500")
 
         async def slow_decode():
@@ -287,13 +289,18 @@ def test_proxy_guards_decode_stream_on_prefill_failure_and_retries_bootstrap():
             await asyncio.sleep(5.0)
             yield b"data: never\n\n"
 
-        prefill_task = asyncio.create_task(failing_prefill())
         out = []
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                out.append(message["body"])
+                sent.set()
+
+        response = proxy.PairedResponse(
+            failing_prefill, slow_decode(), "req-test", "test", "text/event-stream", AsyncMock()
+        )
         with pytest.raises(RuntimeError, match="prefill-500"):
-            async for chunk in proxy._stream_guarded_by_prefill(
-                prefill_task, slow_decode(), "req-test"
-            ):
-                out.append(chunk)
+            await asyncio.wait_for(response.stream_response(send), timeout=2)
         return out
 
     chunks = asyncio.run(run_guard())
@@ -398,7 +405,8 @@ def test_proxy_keep_alive_default_and_override():
 
 
 @pytest.mark.parametrize('phase', ['receiving', 'sending', 'finished', 'send_error'])
-def test_disconnect_relay_closes_decode_iterator(phase):
+def test_disconnect_relay_closes_decode_iterator(phase, monkeypatch):
+    monkeypatch.setenv("DAS_MOONCAKE_DISCONNECT_RELAY", "1")
     proxy = _load_proxy_module()
 
     async def run():
@@ -431,16 +439,16 @@ def test_disconnect_relay_closes_decode_iterator(phase):
             if phase == 'send_error':
                 raise OSError('client closed')
 
-        prefill = asyncio.create_task(asyncio.sleep(0))
-        stream = proxy._stream_guarded_by_prefill(prefill, decode(), 'fake-id')
-        response = proxy._DisconnectAwareRelay(stream, media_type='application/json')
+        response = proxy.PairedResponse(
+            AsyncMock(return_value=False), decode(), "fake-id", "test",
+            "application/json", AsyncMock(),
+        )
         operation = asyncio.wait_for(response({'type': 'http'}, receive, send), timeout=2)
         if phase == 'send_error':
             with pytest.raises(OSError, match='client closed'):
                 await operation
         else:
             await operation
-        await prefill
         assert closed.is_set()
         if phase == 'finished':
             assert output == [b'first', b'second', b'']
@@ -448,3 +456,124 @@ def test_disconnect_relay_closes_decode_iterator(phase):
             assert output == ([] if phase == 'receiving' else [b'first'])
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "failure, status, release",
+    [
+        ("ok", 200, False),
+        ("empty", 502, False),
+        ("prefill", 502, False),
+        ("status", 429, False),
+        ("prefill_status", 503, False),
+        ("invalid_prefill", 502, False),
+        ("read", 502, False),
+        ("timeout", 504, False),
+        ("connect", 502, True),
+        ("connect_timeout", 504, True),
+        ("not_pinned", 502, False),
+        ("cancel", None, False),
+    ],
+)
+def test_proxy_paired_requests(monkeypatch, failure, status, release):
+    import json
+
+    import httpx
+
+    proxy = _load_proxy_module()
+
+    async def run():
+        entered = {host: asyncio.Event() for host in ("p", "d")}
+        closed = set()
+        requests = {}
+        releases = []
+        messages = []
+
+        async def upstream(request):
+            body = json.loads(request.content)
+            if request.url.path == "/v1/completions":
+                releases.append(body)
+                return httpx.Response(400)
+            host = request.url.host
+            assert host not in requests  # No retries, even for ambiguous read errors.
+            requests[host] = body
+            entered[host].set()
+            try:
+                await entered["d" if host == "p" else "p"].wait()
+                if failure == "cancel":
+                    await asyncio.Event().wait()
+                if host == "p":
+                    if failure == "prefill":
+                        raise httpx.ReadError("prefill failed")
+                    if failure == "prefill_status":
+                        return httpx.Response(503)
+                    if failure == "invalid_prefill":
+                        return httpx.Response(200, content=b"not json")
+                    reason = "stop" if failure == "not_pinned" else "length"
+                    return httpx.Response(200, json={"choices": [{"finish_reason": reason}]})
+                if failure in ("prefill", "prefill_status", "invalid_prefill"):
+                    await asyncio.Event().wait()
+                if failure in ("connect", "not_pinned"):
+                    raise httpx.ConnectError("connect failed")
+                if failure == "connect_timeout":
+                    raise httpx.ConnectTimeout("connect timed out")
+                if failure == "read":
+                    raise httpx.ReadError("ambiguous failure")
+                if failure == "timeout":
+                    raise httpx.ReadTimeout("timed out")
+                if failure == "status":
+                    return httpx.Response(429)
+                return httpx.Response(200, content=b"" if failure == "empty" else b"first")
+            finally:
+                closed.add(host)
+
+        async def send(message):
+            messages.append(message)
+
+        def client(host):
+            return httpx.AsyncClient(
+                base_url=f"http://{host}", transport=httpx.MockTransport(upstream)
+            )
+
+        async with client("p") as p, client("d") as d:
+            prefill = dict(
+                url="http://p", client=p, bootstrap_addr="http://p:8998",
+                dp_engine_id={2: "engine"},
+            )
+            monkeypatch.setattr(
+                proxy, "get_next_client", Mock(side_effect=[(prefill, 2), {"client": d}])
+            )
+            proxy.app.state.ready = asyncio.Event()
+            proxy.app.state.ready.set()
+            data = {"model": "test", "stream": True, "max_tokens": 32}
+            request = SimpleNamespace(app=proxy.app, json=AsyncMock(return_value=data))
+            response = await proxy._handle_completions("/v1/chat/completions", request)
+            task = asyncio.create_task(response.stream_response(send))
+            if failure == "cancel":
+                await asyncio.gather(*(event.wait() for event in entered.values()))
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert not messages
+            else:
+                await task
+                assert [msg["status"] for msg in messages if "status" in msg] == [status]
+                if status == 200:
+                    assert messages[1]["body"] == b"first"
+                    assert not messages[-1]["more_body"]
+                else:
+                    error = json.loads(messages[1]["body"])["error"]
+                    assert error["request_id"] == response.headers["x-request-id"]
+            assert closed == {"p", "d"}
+            assert "kv_transfer_params" not in data
+            assert requests["p"]["max_tokens"] == 1 and requests["d"]["max_tokens"] == 32
+            transfer = requests["p"]["kv_transfer_params"]["transfer_id"]
+            assert requests["d"]["kv_transfer_params"]["transfer_id"] == transfer
+            assert len(releases) == int(release)
+            if release:
+                kv = releases[0]["kv_transfer_params"]
+                assert kv["transfer_id"] == transfer
+                assert kv["remote_engine_id"] == "engine"
+                assert kv["hcu_first_token"]["release_only"] is True
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
