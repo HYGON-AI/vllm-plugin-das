@@ -1968,7 +1968,10 @@ def test_dynamo_formatter_cannot_reload_private_middle_line(tmp_path, private):
     source = f"def forward():\n    return int(\n        '{value}'\n    )\n"
     path.write_text(source, encoding="utf-8")
     frame = traceback.FrameSummary(
-        str(path), 2, "forward", line="    return int(", end_lineno=4, colno=11, end_colno=5,
+        # Only the private case simulates a partial cache. The unchanged
+        # control needs the full span for multiline rendering on 3.13+.
+        str(path), 2, "forward", line="    return int(" if private else None,
+        end_lineno=4, colno=11, end_colno=5,
     )
     failure = CompileError("shape")
     failure.real_stack = [frame]
@@ -1988,3 +1991,30 @@ def test_dynamo_formatter_cannot_reload_private_middle_line(tmp_path, private):
         assert frame.filename == str(path) and value in linecache.getline(frame.filename, 3)
     finally:
         linecache.cache.pop(str(path), None)
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_xml_parse_error_keeps_code_and_position(worker):
+    from xml.etree import ElementTree
+
+    def parse(*args):
+        ElementTree.fromstring("<model>\n</bad>")
+
+    filename = f"/opt/{TARGET_MODULE}/model.py"
+    parse.__code__ = parse.__code__.replace(co_filename=filename)
+    with pytest.raises(ElementTree.ParseError) as original:
+        parse()
+    if worker:
+        with patch("importlib.import_module", side_effect=parse):
+            with pytest.raises(PatchCompatibilityError) as caught:
+                load_exact_module(TARGET_MODULE, None)
+        error = caught.value.__cause__
+    else:
+        with pytest.raises(ElementTree.ParseError) as caught:
+            run_patch(PATCH_ID, TARGET_MODULE, parse, registry=PatchRegistry())
+        error = caught.value
+    assert type(error) is ElementTree.ParseError
+    assert error.code == original.value.code
+    assert error.position == original.value.position
+    assert str(error) == str(original.value)
+    assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
