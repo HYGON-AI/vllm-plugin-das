@@ -4,6 +4,33 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
+def _stage_logical(hidden, ids, weights, quant, scales, dest_ids, dest_weights,
+                   mapping, counts, load, enabled, unpadded,
+                   hidden_sr, id_sr, id_sc, weight_sr, weight_sc, quant_sr,
+                   map_sr, map_sc, count_stride, load_stride, offset):
+    row = tl.program_id(0)
+    cols = tl.arange(0, 8192)
+    values = tl.load(hidden + row * hidden_sr + cols, cols < 6144, 0.).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(values)), 1e-10)
+    tl.store(quant + row * quant_sr + cols, round_int8(values * (127 / amax)), cols < 6144)
+    tl.store(scales + row, amax / 127)
+    lanes = tl.arange(0, 8)
+    logical = tl.load(ids + row * id_sr + lanes * id_sc)
+    valid = (logical >= 0) & (logical < 256)
+    replicas = tl.maximum(1, tl.load(counts + logical * count_stride, mask=valid, other=1))
+    token = (row + offset).to(tl.int64)
+    column = ((token * 2654435769) & 0xffffffff) % replicas
+    physical = tl.load(mapping + logical * map_sr + column * map_sc, mask=valid, other=-1)
+    tl.store(dest_ids + row * 8 + lanes, physical)
+    tl.store(dest_weights + row * 8 + lanes, tl.load(weights + row * weight_sr + lanes * weight_sc))
+    if tl.load(enabled) != 0:
+        active = (physical >= 0) & (physical < 272)
+        if unpadded is not None:
+            active = active & (token < tl.load(unpadded))
+        tl.atomic_add(load + tl.maximum(physical, 0) * load_stride, 1, mask=active)
+
+
+@triton.jit
 def _split_routes(hidden, ids, weights, quant, scales, dest_ids, dest_weights,
                    mapping, counts, load, enabled, unpadded,
                    hidden_sr, id_sr, id_sc, weight_sr, weight_sc, quant_sr,
@@ -41,33 +68,6 @@ def _split_routes(hidden, ids, weights, quant, scales, dest_ids, dest_weights,
         tl.store(dst + 2048, round_int8(b * (127 / amax)))
         tl.store(dst + 4096, round_int8(c * (127 / amax)))
         tl.store(scales + qrow, amax / 127)
-
-
-@triton.jit
-def _stage_logical(hidden, ids, weights, quant, scales, dest_ids, dest_weights,
-                   mapping, counts, load, enabled, unpadded,
-                   hidden_sr, id_sr, id_sc, weight_sr, weight_sc, quant_sr,
-                   map_sr, map_sc, count_stride, load_stride, offset):
-    row = tl.program_id(0)
-    cols = tl.arange(0, 8192)
-    values = tl.load(hidden + row * hidden_sr + cols, cols < 6144, 0.).to(tl.float32)
-    amax = tl.maximum(tl.max(tl.abs(values)), 1e-10)
-    tl.store(quant + row * quant_sr + cols, round_int8(values * (127 / amax)), cols < 6144)
-    tl.store(scales + row, amax / 127)
-    lanes = tl.arange(0, 8)
-    logical = tl.load(ids + row * id_sr + lanes * id_sc)
-    valid = (logical >= 0) & (logical < 256)
-    replicas = tl.maximum(1, tl.load(counts + logical * count_stride, mask=valid, other=1))
-    token = (row + offset).to(tl.int64)
-    column = ((token * 2654435769) & 0xffffffff) % replicas
-    physical = tl.load(mapping + logical * map_sr + column * map_sc, mask=valid, other=-1)
-    tl.store(dest_ids + row * 8 + lanes, physical)
-    tl.store(dest_weights + row * 8 + lanes, tl.load(weights + row * weight_sr + lanes * weight_sc))
-    if tl.load(enabled) != 0:
-        active = (physical >= 0) & (physical < 272)
-        if unpadded is not None:
-            active = active & (token < tl.load(unpadded))
-        tl.atomic_add(load + tl.maximum(physical, 0) * load_stride, 1, mask=active)
 
 
 def stage_logical(hidden, ids, weights, buffer, state, offset):
