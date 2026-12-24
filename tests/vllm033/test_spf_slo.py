@@ -148,7 +148,10 @@ def test_slo_preset_matches_legacy_and_keeps_overrides(monkeypatch):
 def test_slo_preset_checks_role_and_dependencies(monkeypatch):
     monkeypatch.setenv("VLLM_HCU_DSV41_SLO_SCHEDULING", "1")
     monkeypatch.setattr(plugin, "is_layer_split_mooncake_producer", lambda cfg: False)
-    assert not big_scheduler(False, False)._spf
+    local = big_scheduler(True, False, caching=True)
+    assert local._spf and isinstance(local._spf_slo, PrefillSLO)
+    with patch.object(plugin, "layer_split_enabled", return_value=False):
+        assert not big_scheduler(False, False)._spf
     monkeypatch.setattr(plugin, "is_layer_split_mooncake_producer", lambda cfg: True)
     monkeypatch.setenv("AX_PREFIX_MODE", "off")
     with pytest.raises(ValueError, match="prefix probing"):

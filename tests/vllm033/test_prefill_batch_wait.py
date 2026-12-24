@@ -112,23 +112,34 @@ def test_async_scheduler_installs_wait_only_for_supported_producer(async_schedul
         install.assert_called_once_with()
 
 
-def test_local_layer_split_pcp8_does_not_require_mooncake():
-    policy = object.__new__(sched._PrefillPolicy)
-    policy.use_v2_model_runner = True
-    cfg = SimpleNamespace(
-        additional_config={"hcu_layer_split": {"enabled": True}},
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=8,
-            data_parallel_size=1,
-            pipeline_parallel_size=1,
-        ),
-        scheduler_config=SimpleNamespace(
-            enable_chunked_prefill=True,
-            long_prefill_token_threshold=0,
-            policy="fcfs",
-        ),
+def test_local_layer_split_pcp8_does_not_require_mooncake(async_scheduler_config, monkeypatch):
+    cfg = async_scheduler_config
+    cfg.kv_transfer_config = None
+    cfg.additional_config = {
+        "hcu_layer_split": {"enabled": True}, "hcu_prefill_batch_wait_ms": 8,
+    }
+    cfg.parallel_config = SimpleNamespace(
+        prefill_context_parallel_size=8, data_parallel_size=1, pipeline_parallel_size=1,
     )
-    assert policy._supports_pcp8_layer_split_prefill(cfg)
+    cfg.scheduler_config = SimpleNamespace(
+        enable_chunked_prefill=True, long_prefill_token_threshold=0, policy="fcfs",
+        max_num_batched_tokens=32768,
+    )
+    monkeypatch.setenv(sched.DSV41_SLO_SWITCH, "1")
+    cls = sched.IndependentAsyncScheduler
+    monkeypatch.setattr(cls, "use_v2_model_runner", True, raising=False)
+    monkeypatch.setattr(cls, "scheduler_config", cfg.scheduler_config, raising=False)
+    monkeypatch.setattr(cls, "need_mamba_block_aligned_split", False, raising=False)
+    monkeypatch.setattr(cls, "max_num_scheduled_tokens", 32768, raising=False)
+    with (patch.object(sched, "install_independent_pools"),
+          patch.object(sched, "_install_async_prefill_wait") as install):
+        scheduler = cls()
+        assert scheduler._spf and scheduler._spf_slo is not None
+        assert scheduler._prefill_batch_wait == pytest.approx(0.008)
+        cfg.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+        with pytest.raises(ValueError, match="LayerSplit"):
+            cls()
+        install.assert_called_once_with()
 
 
 @pytest.mark.parametrize("wait_ms", [-1, True, "100", float("inf"), float("nan"), 10**400])

@@ -8,11 +8,15 @@ from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.request import RequestStatus
 
 
-def test_non_producer_ignores_prefill_environment(monkeypatch):
+def test_standalone_spf_requires_layer_split(monkeypatch):
     monkeypatch.setenv("AX_TRA155_SPF", "1")
     monkeypatch.setenv("AX_TRA158_WAIT_S", "90")
     monkeypatch.setenv("AX_PREFIX_MODE", "probe")
     engine = scheduler_for(False, False)
+    assert engine._spf
+    assert engine._spf_max_wait == 90
+    with patch.object(sched, "layer_split_enabled", return_value=False):
+        engine = scheduler_for(False, False)
     assert not engine._spf
     assert engine._spf_max_wait == 0
 

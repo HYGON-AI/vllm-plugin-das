@@ -7,6 +7,7 @@ from copy import copy
 from functools import wraps
 from sys import float_info
 
+from vllm.logger import init_logger
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator, KVCacheCoordinatorNoPrefixCache,
@@ -24,6 +25,8 @@ from .dsa_prefill_pages import (
 )
 from .environment import DSV41_SLO_SWITCH, _flag
 from .layer_split_config import layer_split_enabled
+
+logger = init_logger(__name__)
 
 
 class PoolCollection:
@@ -389,10 +392,14 @@ class _PrefillPolicy:
         super().__init__(*args, **kwargs)
         cfg = self.vllm_config
         window_ms = _prefill_batch_wait_ms(cfg)
-        self._pcp8_layer_split_prefill = self._supports_pcp8_layer_split_prefill(cfg)
-        self._prefill_batch_wait = (
-            window_ms / 1000 if self._pcp8_layer_split_prefill else 0
+        transfer = getattr(cfg, "kv_transfer_config", None)
+        local_prefill = transfer is None and self._supports_pcp8_layer_split_prefill(cfg)
+        producer = is_layer_split_mooncake_producer(cfg)
+        can_wait = local_prefill or (
+            transfer is not None and transfer.kv_role == "kv_producer"
+            and cfg.parallel_config.data_parallel_size == 1
         )
+        self._prefill_batch_wait = window_ms / 1000 if can_wait else 0
         self._prefill_deadline = None
         # Supply defaults locally. Legacy per-feature settings still win and
         # incompatible combinations go through the same checks as before.
@@ -401,7 +408,7 @@ class _PrefillPolicy:
         def enabled(name):
             return os.getenv(name, "1" if preset else "0") == "1"
 
-        self._spf = enabled("AX_TRA155_SPF") and self._pcp8_layer_split_prefill
+        self._spf = enabled("AX_TRA155_SPF") and (local_prefill or producer)
         self._spf_max_wait = 0.0
         self._spf_arrivals = OrderedDict()
         self._spf_aged_misses = {}
@@ -420,7 +427,7 @@ class _PrefillPolicy:
                     or not self.scheduler_config.enable_chunked_prefill
                     or self.scheduler_config.long_prefill_token_threshold
                     or self.scheduler_config.policy != "fcfs"):
-                raise ValueError("SPF requires a V2 PCP8 producer with FCFS and prefix probing")
+                raise ValueError("SPF requires V2 PCP8 LayerSplit with FCFS and prefix probing")
 
             if enabled("AX_SPF_SLO"):
                 if (not self._spf_cohort
@@ -434,7 +441,7 @@ class _PrefillPolicy:
                 )
 
         if self._async_prefill and (window_ms or self._spf):
-            if not self._pcp8_layer_split_prefill:
+            if not local_prefill and not (producer and self._is_v2_pcp8_dp1_pp1(cfg)):
                 raise ValueError(
                     "Async SPF and hcu_prefill_batch_wait_ms require a V2 PCP8 "
                     "LayerSplit configuration with DP1 and PP1. "
@@ -442,9 +449,21 @@ class _PrefillPolicy:
         install_independent_pools(self.kv_cache_manager, self.kv_cache_config)
         if self._async_prefill and window_ms:
             _install_async_prefill_wait()
+        if local_prefill and (window_ms or self._spf):
+            logger.info("Local LayerSplit prefill: async=%s SPF=%s SLO=%s wait_ms=%s",
+                        self._async_prefill, self._spf, self._spf_slo is not None, window_ms)
 
     def _prefill_token_budget(self):
         return min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens)
+
+    def _is_v2_pcp8_dp1_pp1(self, cfg):
+        parallel = getattr(cfg, "parallel_config", None)
+        return (
+            parallel is not None and self.use_v2_model_runner
+            and getattr(parallel, "prefill_context_parallel_size", None) == 8
+            and getattr(parallel, "data_parallel_size", None) == 1
+            and getattr(parallel, "pipeline_parallel_size", None) == 1
+        )
 
     def _supports_pcp8_layer_split_prefill(self, cfg):
         """Return whether local PCP8 prefill policy can run without PD KV transfer.
@@ -454,15 +473,9 @@ class _PrefillPolicy:
         producer event. Layer Split still remains mandatory because it defines
         the PCP8 cache ownership and page layout used by this workload.
         """
-        parallel = getattr(cfg, "parallel_config", None)
         scheduler = getattr(cfg, "scheduler_config", None)
-        if parallel is None or scheduler is None:
-            return False
         return (
-            self.use_v2_model_runner
-            and int(getattr(parallel, "prefill_context_parallel_size", 1)) == 8
-            and int(getattr(parallel, "data_parallel_size", 1)) == 1
-            and int(getattr(parallel, "pipeline_parallel_size", 1)) == 1
+            scheduler is not None and self._is_v2_pcp8_dp1_pp1(cfg)
             and bool(getattr(scheduler, "enable_chunked_prefill", False))
             and not getattr(scheduler, "long_prefill_token_threshold", 0)
             and getattr(scheduler, "policy", "fcfs") == "fcfs"
