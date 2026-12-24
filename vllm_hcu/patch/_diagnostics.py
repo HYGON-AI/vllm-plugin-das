@@ -197,17 +197,19 @@ def _is_dynamo_error(exc: BaseException) -> bool:
     return any(cls.__module__ == "torch._dynamo.exc" for cls in type(exc).__mro__)
 
 
-def _frame_line(frame: traceback.FrameSummary) -> str:
+def _frame_line(frame: traceback.FrameSummary) -> str | None:
     # Reading a lazy line must not mutate the original or mask the failure.
     try:
         # On 3.13+ .line strips indentation and returns only the first
         # line. Read the same cached span that traceback will actually print.
+        linecache.checkcache(frame.filename)
         snapshot = copy.copy(frame)
         if hasattr(type(frame), "_original_lines"):
             return snapshot._original_lines or ""
         return getattr(snapshot, "_original_line", snapshot.line) or ""
     except Exception:
-        return ""
+        # Force a detached frame so later rendering cannot retry an unsafe lookup.
+        return None
 
 
 def _display_stack(stack):
@@ -217,7 +219,7 @@ def _display_stack(stack):
         if not isinstance(frame, traceback.FrameSummary):
             frames.append(frame)
             continue
-        line = _frame_line(frame)
+        line = _frame_line(frame) or ""
         cleaned = display_path(line)
         span = {}
         if sys.version_info >= (3, 11) and frame.lineno is not None:
@@ -482,7 +484,7 @@ def _scan_error(exc: BaseException, state: _Cleanup) -> BaseException:
             frames = fields.get("real_stack") or ()
             for frame in (*frames, fields.get("innermost_user_frame_summary")):
                 if isinstance(frame, traceback.FrameSummary) and any(
-                    _BACKEND.search(value)
+                    value is None or _BACKEND.search(value)
                     for value in (frame.filename, frame.name, _frame_line(frame))
                 ):
                     return _clean_error(exc, state)
