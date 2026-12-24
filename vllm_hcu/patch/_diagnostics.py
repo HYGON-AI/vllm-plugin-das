@@ -7,9 +7,11 @@ import copy
 import importlib
 import linecache
 import re
+from configparser import NoSectionError
 from itertools import islice
 from json import JSONDecodeError
 from types import ModuleType, TracebackType
+from zipimport import ZipImportError
 
 _BACKEND = re.compile(
     # Keep device indices and exception suffixes when masking a leading backend label.
@@ -207,6 +209,11 @@ def _rebuild_error(exc: BaseException, ancestors: set[int]) -> BaseException:
                 end_offset = _syntax_column(exc.text, end_offset, end=True)
         location = (filename, exc.lineno, offset, text, exc.end_lineno, end_offset)
         return kind(message, location)
+    if isinstance(exc, NoSectionError):
+        # The constructor formats the section name, not the rendered message.
+        return NoSectionError(display_path(exc.section))
+    if isinstance(exc, ZipImportError):
+        return ZipImportError(display_path(exc), name=exc.name, path=exc.path)
     if isinstance(exc, ImportError):
         kind = ModuleNotFoundError if isinstance(exc, ModuleNotFoundError) else ImportError
         return kind(display_path(exc), name=exc.name, path=exc.path)

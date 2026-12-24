@@ -1021,3 +1021,95 @@ def test_url_error_keeps_nested_dns_failure():
     assert error.args[0] is error.reason
     assert TARGET_MODULE not in str(error) and "cannot resolve" in str(error)
     assert failure.reason is original and TARGET_MODULE in str(original)
+
+
+@pytest.mark.parametrize("signal", ["asyncio", "future", "interrupt", "exit", "mixed"])
+def test_cancelled_spec_probe_can_be_retried(monkeypatch, signal):
+    import asyncio
+    from concurrent.futures import CancelledError
+
+    if signal == "mixed" and not hasattr(builtins, "BaseExceptionGroup"):
+        pytest.skip("requires Python 3.11")
+    cancelled = {
+        "mixed": None,
+        "asyncio": asyncio.CancelledError(),
+        "future": CancelledError(),
+        "interrupt": KeyboardInterrupt(),
+        "exit": SystemExit(3),
+    }[signal]
+    if signal == "mixed":
+        cancelled = builtins.BaseExceptionGroup(
+            "probe", [asyncio.CancelledError(), ImportError(TARGET_MODULE)]
+        )
+    target = "_hcu_cancelled_spec_probe"
+    registry = PatchRegistry()
+    coordinator = ExactImportCoordinator(registry=registry)
+    applied = []
+
+    class Finder:
+        first = True
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != "_hcu_cancelled_spec_probe":
+                return None
+            if self.first:
+                self.first = False
+                raise cancelled
+            return importlib.util.spec_from_loader(fullname, self)
+
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            module.ready = True
+
+    monkeypatch.setattr(sys, "meta_path", [Finder(), *sys.meta_path])
+    coordinator.register_callback(PATCH_ID, target, applied.append)
+    coordinator.install()
+    try:
+        before = registry.get(PATCH_ID)
+        with pytest.raises(type(cancelled)) as caught:
+            importlib.util.find_spec(target)
+        if signal == "mixed":
+            assert isinstance(caught.value.exceptions[0], asyncio.CancelledError)
+            assert TARGET_MODULE not in "".join(traceback.format_exception(caught.value))
+        else:
+            assert caught.value is cancelled
+        assert registry.get(PATCH_ID) == before
+        assert target not in sys.modules and not applied
+        module = importlib.import_module(target)
+        assert module.ready and applied == [module]
+        assert registry.get(PATCH_ID).status.value == "applied"
+    finally:
+        coordinator.uninstall()
+        sys.modules.pop(target, None)
+
+
+@pytest.mark.parametrize("case", ["zip", "section"])
+@pytest.mark.parametrize("hidden_frame", [False, True])
+def test_structured_import_and_config_errors(case, hidden_frame):
+    from configparser import NoSectionError
+    from zipimport import ZipImportError
+
+    label = "provider" if hidden_frame else TARGET_MODULE
+    if case == "zip":
+        failure = ZipImportError(f"cannot load {label}", name="provider", path="plugin.zip")
+    else:
+        failure = NoSectionError(label)
+    filename = "/amd/provider.py" if hidden_frame else "/public/provider.py"
+    namespace = {"failure": failure}
+    exec(compile("def apply(): raise failure", filename, "exec"), namespace)
+    registry = PatchRegistry()
+    with pytest.raises(type(failure)) as caught:
+        run_patch(PATCH_ID, TARGET_MODULE, namespace["apply"], registry=registry)
+    error = caught.value
+    assert type(error) is type(failure)
+    if case == "zip":
+        assert (error.name, error.path) == ("provider", "plugin.zip")
+    else:
+        assert error.section == display_path(label)
+        assert failure.section == label
+    rendered = "".join(traceback.format_exception(error))
+    assert TARGET_MODULE not in rendered and "/amd/" not in rendered
+    assert display_path(label) in rendered
+    assert type(error).__name__ in registry.get(PATCH_ID).failure_reason
