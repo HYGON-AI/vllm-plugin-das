@@ -4,8 +4,6 @@
 import os
 
 
-FLAG = 'HCU_HY4_FLASH_EXPERIMENTAL_MEGAMOE'
-KEY = 'hy4_flash_megamoe'
 BACKEND = 'deep_gemm_mega_moe'
 VERSION = '2.1.0+dtk2610.torch2130.2612111218.g1b0abc'
 RETIREMENT_SYMBOLS = ('w4a8_mega_moe_hang_fix', 'w4a8_mega_moe_hang_fix_generic',
@@ -14,13 +12,7 @@ RETIREMENT_SYMBOLS = ('w4a8_mega_moe_hang_fix', 'w4a8_mega_moe_hang_fix_generic'
 
 
 def requested(config):
-    value = (getattr(config, 'additional_config', None) or {}).get(KEY, False)
-    if type(value) is not bool:
-        raise ValueError(f'{KEY} must be a boolean')
-    enabled = os.environ.get(FLAG) == '1'
-    if enabled != value:
-        raise ValueError('Flash MegaMoE requires both the environment and additional-config opt-in')
-    return enabled
+    return getattr(getattr(config, 'kernel_config', None), 'moe_backend', None) == BACKEND
 
 
 def selected_backend(config):

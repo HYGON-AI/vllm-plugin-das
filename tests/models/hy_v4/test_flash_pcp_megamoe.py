@@ -12,13 +12,12 @@ MEGA = load('megamoe_runtime')
 
 class FlashMegaMoEAdmission(unittest.TestCase):
     def setUp(self):
-        context = patch.dict(os.environ, {**FLAGS, MEGA.FLAG: '1'}, clear=True)
+        context = patch.dict(os.environ, FLAGS, clear=True)
         context.start()
         self.addCleanup(context.stop)
 
     def config(self):
         cfg = configuration()
-        cfg.additional_config[MEGA.KEY] = True
         cfg.kernel_config.moe_backend = MEGA.BACKEND
         return cfg
 
@@ -29,23 +28,9 @@ class FlashMegaMoEAdmission(unittest.TestCase):
         self.assertTrue(GRAPH.bind_config(cfg))
 
     def test_original_deepep_configuration_is_unchanged(self):
-        with patch.dict(os.environ, FLAGS, clear=True):
-            cfg = configuration()
-            self.assertEqual(MEGA.selected_backend(cfg), 'deep_gemm')
-            COMBINED.validate_config(cfg, require_splitting=True)
-            cfg.kernel_config.moe_backend = MEGA.BACKEND
-            with self.assertRaises(ValueError):
-                COMBINED.validate_config(cfg, require_splitting=True)
-
-    def test_partial_or_non_boolean_opt_in_cannot_silently_fall_back(self):
-        for value in (False, 'true', 1, None):
-            cfg = self.config()
-            cfg.additional_config[MEGA.KEY] = value
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                COMBINED.validate_config(cfg, require_splitting=True)
-        with patch.dict(os.environ, FLAGS, clear=True):
-            with self.assertRaises(ValueError):
-                MEGA.selected_backend(self.config())
+        cfg = configuration()
+        self.assertEqual(MEGA.selected_backend(cfg), 'deep_gemm')
+        COMBINED.validate_config(cfg, require_splitting=True)
 
     def test_fused_backend_does_not_admit_p03_or_whole_model_eager(self):
         cfg = self.config()
