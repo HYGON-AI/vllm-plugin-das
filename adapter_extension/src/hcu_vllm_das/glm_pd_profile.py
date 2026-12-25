@@ -24,6 +24,12 @@ def pd_role(cfg):
         return None
     dims = pc.prefill_context_parallel_size, pc.data_parallel_size
     if dims == (8, 1) and kv.kv_role == "kv_producer" and model.enforce_eager:
+        # The built-in connector cannot distinguish the eight PCP replicas.
+        if getattr(kv, "kv_connector_module_path", None) != "hcu_vllm_das.glm_pcp":
+            raise ValueError(
+                'GLM5Next PCP8 producer requires '
+                'kv_connector_module_path="hcu_vllm_das.glm_pcp" in --kv-transfer-config'
+            )
         return "kv_producer"
     if dims == (1, 8) and kv.kv_role == "kv_consumer":
         return "kv_consumer"

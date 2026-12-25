@@ -21,6 +21,14 @@ def test_glm_pd_admission(pcp, dp, role, monkeypatch):
     cfg = NS(attention_config=NS(hisparse_config=None), model_config=model,
              parallel_config=pc, kv_transfer_config=transfer,
              kernel_config=NS(moe_backend="deep_gemm"), cache_config=NS(cache_dtype="fp8_ds_mla"))
+    if role == "kv_producer":
+        with pytest.raises(ValueError, match="kv_connector_module_path"):
+            pd_role(cfg)
+        for path in (None, "", "hcu_vllm_das.hy4_pcp_mooncake"):
+            transfer.kv_connector_module_path = path
+            with pytest.raises(ValueError, match=r"hcu_vllm_das\.glm_pcp"):
+                pd_role(cfg)
+        transfer.kv_connector_module_path = "hcu_vllm_das.glm_pcp"
     assert pd_role(cfg) == role
     for obj, key, value in [(model, "dtype", torch.float16), (text, "n_routed_experts", 256),
                             (cfg.attention_config, "hisparse_config", {}),
@@ -178,3 +186,60 @@ def test_pcp_install_failure_is_retryable(monkeypatch, failure):
     state.install(runner)
     assert runner._glm_pcp_owner is model
     assert first == (hooks.prepare_attn, hooks.preprocess_state, kda.forward, idx.forward)
+
+    # A failed replacement must not break the previously installed target.
+    original_model = model
+    model = NS(modules=lambda: [kda])
+    with pytest.raises(RuntimeError, match="Incomplete GLM PCP"):
+        state.install(runner)
+    assert runner._glm_pcp_owner is original_model
+    assert first == (hooks.prepare_attn, hooks.preprocess_state, kda.forward, idx.forward)
+
+    # Reuse the state and layers across a model change, then replace just state.
+    model = NS(modules=lambda: layers)
+    state.install(runner)
+    assert runner._glm_pcp_owner is model
+    assert hooks.prepare_attn is not first[0]
+    runner.model_state = NS(**before)
+    state.install(runner)
+    assert vars(hooks) == before
+    assert runner.model_state.prepare_attn is not before["prepare_attn"]
+    assert runner.model_state.preprocess_state is not None
+
+
+def test_glm_pcp_only_rank_zero_bootstraps_and_registers(monkeypatch):
+    import asyncio
+    from hcu_vllm_das import glm_pcp, hy4_pcp_mooncake as mooncake
+    from hcu_vllm_das import glm_pd_profile
+
+    pc = NS(tensor_parallel_size=1, pipeline_parallel_size=1, decode_context_parallel_size=1,
+            prefill_context_parallel_size=8)
+    cfg = NS(parallel_config=pc, model_config=NS(hf_text_config=NS(model_type="glm5_next_text")),
+             kv_transfer_config=NS(kv_role="kv_producer"))
+    launched, registered = [], []
+
+    async def register(worker):
+        registered.append(worker.rank)
+
+    def init(worker, config, engine_id, cache):
+        worker.rank = group.rank_in_group
+        if mooncake._should_launch_bootstrap_server(config):
+            launched.append(worker.rank)
+
+    group = NS(rank_in_group=0)
+    monkeypatch.setattr(glm_pd_profile, "pd_role", lambda config: "kv_producer")
+    monkeypatch.setattr(mooncake.native, "should_launch_bootstrap_server", lambda config: True)
+    monkeypatch.setattr(mooncake.native.MooncakeConnectorWorker,
+                        "register_worker_with_bootstrap", register)
+    monkeypatch.setattr(glm_pcp, "_init_native", init)
+    for module in (glm_pcp, mooncake):
+        monkeypatch.setattr(module, "get_pcp_group", lambda: group)
+
+    async def run():
+        for rank in range(8):
+            group.rank_in_group = rank
+            worker = glm_pcp.GlmPCPWorker(cfg, "engine", None)
+            await worker.register_worker_with_bootstrap()
+
+    asyncio.run(run())
+    assert launched == registered == [0]

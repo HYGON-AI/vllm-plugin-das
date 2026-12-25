@@ -45,18 +45,44 @@ def gather_latent(kv, pe, slots, decode, use_pcp, pcp_shard_decode_requests=Fals
         (kv,), slots, decode, pcp_shard_decode_requests)
     return full, pe.new_empty((full.shape[0], *pe.shape[1:])), mapping
 
+_MISSING = object()
+
+
+def _restore(changes):
+    for attrs, name, previous, _ in reversed(changes):
+        if previous is _MISSING:
+            attrs.pop(name, None)
+        else:
+            attrs[name] = previous
+
+
 def install(runner):
-    model = runner.get_model()
-    if getattr(runner, "_glm_pcp_owner", None) is model:
-        return
-    manager=runner.pcp_manager
-    state=runner.model_state
+    owners = (runner.get_model(), runner.get_draft_model(), runner.model_state, runner.pcp_manager)
+    current = getattr(runner, "_glm_pcp_binding", None)
+    if current is not None:
+        previous, hooks = current
+        if any(attrs.get(name) is not value for attrs, name, _, value in hooks):
+            raise RuntimeError("GLM PCP hook owner changed")
+        if all(old is new for old, new in zip(previous, owners)):
+            return
+        # Reused layers or state must be wrapped from their original methods.
+        _restore(hooks)
+    try:
+        _install(runner, owners)
+    except BaseException:
+        if current is not None:
+            for attrs, name, _, value in hooks:
+                attrs[name] = value
+        raise
+
+
+def _install(runner, owners):
+    model, draft, state, manager = owners
     if not isinstance(state,MambaHybridModelState) or manager.pcp_world_size!=8:
         raise RuntimeError(f"GLM PCP requires MambaHybridModelState, got {type(state)}")
     # Validate the draft before replacing any model-state hooks.
     target = list(model.modules())
     seen = {id(m) for m in target}
-    draft = runner.get_draft_model()
     extra = []
     if draft is not None:
         extra = [m for m in draft.modules() if id(m) not in seen]
@@ -138,18 +164,14 @@ def install(runner):
     changes.append((runner, "_glm_pcp_owner", model))
     # Snapshot instance overrides, not bound class methods. Record before
     # setattr in case a custom setter writes the value and then raises.
-    missing = object()
     undo = []
     try:
         for obj, name, value in changes:
             attrs = vars(obj)
-            undo.append((attrs, name, attrs.get(name, missing)))
+            undo.append((attrs, name, attrs.get(name, _MISSING), value))
             setattr(obj, name, value)
+        logger.debug("GLM PCP ordered layers: KDA=%d indexer=%d", *counts)
+        vars(runner)["_glm_pcp_binding"] = (owners, undo)
     except BaseException:
-        for attrs, name, previous in reversed(undo):
-            if previous is missing:
-                attrs.pop(name, None)
-            else:
-                attrs[name] = previous
+        _restore(undo)
         raise
-    logger.debug("GLM PCP ordered layers: KDA=%d indexer=%d", *counts)
