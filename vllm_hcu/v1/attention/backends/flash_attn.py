@@ -1135,6 +1135,7 @@ class FlashAttentionImpl(AttentionImpl):
             # and slices the page table, so neither child owns the full batch.
             if (
                 _gfx936_prefill is not None and max_seqlen_q > 1
+                and not torch.compiler.is_compiling() and henvs.optional_custom_op_enabled()
                 and self.dcp_world_size == 1 and attn_type == AttentionType.DECODER
                 and _get_flash_attn_mode() == "varlen"
                 and _gfx936_prefill(

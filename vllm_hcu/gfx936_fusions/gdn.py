@@ -7,6 +7,8 @@ import torch
 import triton
 from triton.language import constexpr
 
+from vllm_hcu.platforms import envs as henvs
+
 from .aot import BinaryUnavailable, binary_kernel
 from .model import Policy, _compile, _name, _source, eager
 
@@ -33,7 +35,8 @@ class Gdn:
         self.policy = policy
 
     def join(self, decode, prefill, output, count, spec):
-        if (spec is None and decode is not None and decode.ndim == prefill.ndim == 4
+        if (not torch.compiler.is_compiling() and henvs.optional_custom_op_enabled()
+                and spec is None and decode is not None and decode.ndim == prefill.ndim == 4
                 and decode.shape[0] == prefill.shape[0] == 1
                 and decode.shape[2:] == prefill.shape[2:] == output.shape[1:]
                 and decode.device == prefill.device == output.device

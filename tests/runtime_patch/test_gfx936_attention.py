@@ -171,6 +171,17 @@ def test_full_batch_selected_before_split_pd(runtime, monkeypatch, split, suffix
     assert impl.forward(layer, q, q, q, cache, meta, out) is out
     assert runtime.routes == [route]
     assert not native
+    # A batch built before the switch changed must also go native.
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not hasattr(_batch(runtime, suffix)[6], "_gfx936_attention_geometry")
+    assert not runtime.backend._gfx936_prefill(impl, layer, q, k, v, out, meta, None)
+    with monkeypatch.context() as disabled:
+        disabled.setattr(fa, "_gfx936_prefill", lambda *args: pytest.fail("entered prefill"))
+        assert impl.forward(layer, q, q, q, cache, meta, out) is out
+    assert native == ([2, suffix] if split else [2 + suffix])
+    assert runtime.routes == [route]
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    native.clear()
     layer._k_scale_float = 2.0
     assert impl.forward(layer, q, q, q, cache, meta, out) is out
     assert native == ([2, suffix] if split else [2 + suffix])
@@ -321,3 +332,21 @@ def test_route_audit_never_replays_attention(runtime, tmp_path, monkeypatch, cap
     assert caplog.text.count("Disabling gfx936 audit") == 1
     if failure == "write":
         stream.close.assert_called_once()
+
+
+def test_master_off_after_install_skips_gdn_join(monkeypatch):
+    stub_fusion_binaries(monkeypatch)
+    gdn = load_provider(monkeypatch, "gdn")
+    monkeypatch.setattr(gdn, "eager", lambda x: True)
+    policy = SimpleNamespace(config=lambda *a: {"native_cat": True}, observe=lambda *a: None)
+    join = gdn.Gdn(policy).join
+    decode, prefill = torch.ones(1, 1, 2, 4), torch.zeros(1, 4, 2, 4)
+    expected = torch.cat((decode, prefill), dim=1)
+    for enabled in (True, False, True):
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", str(enabled))
+        out = torch.full((5, 2, 4), -1.)
+        value, joined = join(decode, prefill, out, 5, None)
+        assert joined is enabled
+        torch.testing.assert_close(value, expected)
+        if not enabled:
+            assert torch.all(out == -1)

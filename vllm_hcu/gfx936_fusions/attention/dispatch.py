@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 
 from vllm_hcu.patch.import_coordinator import OptionalPatchUnavailable
+from vllm_hcu.platforms import envs as henvs
 
 from .._hash import sha256_file
 from ..aot import BinaryUnavailable
@@ -25,6 +26,8 @@ def install_hcu_metadata(module):
     @functools.wraps(build)
     def with_geometry(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
         meta = build(self, common_prefix_len, common_attn_metadata, *args, **kwargs)
+        if not henvs.optional_custom_op_enabled():
+            return meta
         if meta.use_cascade or meta.max_query_len <= 1 or not isinstance(meta.causal, bool) or not meta.causal:
             return meta
         n = common_attn_metadata.num_reqs
@@ -93,10 +96,13 @@ def record(cell, name, count):
 
 def try_prefill(policy, impl, layer, query, key, value, output, meta, window):
     """Run a qualified full batch before Split-PD, or leave it to the backend."""
+    if torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled():
+        return False
+
     from vllm_hcu.v1.attention.backends import fa_utils
 
     geometry = getattr(meta, "_gfx936_attention_geometry", None)
-    if (geometry is None or torch.compiler.is_compiling() or not eager(query)
+    if (geometry is None or not eager(query)
             or fa_utils._flash_attn_layout() != "bhsd"
             or impl.supports_quant_query_input or impl.scale != 0.0625
             or impl.alibi_slopes is not None or impl.logits_soft_cap or impl.sinks is not None
