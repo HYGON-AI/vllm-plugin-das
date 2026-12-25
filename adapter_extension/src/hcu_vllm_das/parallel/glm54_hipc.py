@@ -6,7 +6,41 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 from . import glm54_ops as ops
-from .glm54_placement import physical, tables
+from .glm54_placement import digest, physical, tables
+
+
+# The canonical physical-to-logical layout digest in the 08 manifest.
+C4_08_MAP_HASH = "03d51718b8bd989f237efda4809db3b4ad1ae6b51cd5e5a05850b2fe71472495"
+
+
+def c4_ep_schedule(layout, device, group, *, c4):
+    """Resolve once per bound EP group. Per-step suffix checks still apply."""
+    from hcu_adapter.infra.hcu_env import resolve
+
+    mode, _ = resolve("GLM54_C4_EP_SCHEDULE", host="vllm")
+    mode = "auto" if mode is None else mode
+    if mode not in ("auto", "0", "1"):
+        raise ValueError("GLM54_C4_EP_SCHEDULE must be auto, 0 or 1")
+    if mode == "0":
+        return False, "explicit_off"
+    if not c4:
+        return False, "non_c4"
+    missing = None
+    if torch.distributed.get_world_size(group) != 8 or len(layout[0]) != 264:
+        missing = "ep8_264_slots_required"
+    elif torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx938":
+        missing = "gfx938_required"
+    elif mode == "auto" and digest(layout) != C4_08_MAP_HASH:
+        missing = "08_placement_required"
+    else:
+        from .glm54_c4 import library
+        if not hasattr(library(), "glm54_select_route"):
+            missing = "route_symbol_missing"
+    if missing:
+        if mode == "1":
+            raise ValueError(f"GLM54_C4_EP_SCHEDULE=1 is incompatible: {missing}")
+        return False, missing
+    return True, "auto_08" if mode == "auto" else "explicit_on"
 
 
 def prepack(packed):
@@ -84,10 +118,15 @@ def run_received(recv,idx,weights,counts,packed):
 
 class NormalEP:
     """One rank-private DeepEP buffer, one in-flight step on its caller stream."""
-    def __init__(self,group,layout,device,project):
+    def __init__(self,group,layout,device,project,*,c4=False):
         import deep_ep
         self.project=project
         self.ne=len(layout[0])
+        self.rank = torch.distributed.get_rank(group)
+        self.c4_schedule, reason = c4_ep_schedule(layout, device, group, c4=c4)
+        if c4:
+            print(f"GLM54_C4 EP policy rank={self.rank} active={int(self.c4_schedule)} "
+                  f"reason={reason}", flush=True)
         self.maps={i+3:tables(row,device) for i,row in enumerate(layout)}
         compact=bool(os.getenv("GLM54_MLS_LIB")) and os.getenv("GLM54_MLS_COMPACT")=="1"
         channels=16 if compact else 64
@@ -103,14 +142,12 @@ class NormalEP:
         # The dispatch handle encodes channel count. Keep both configs paired.
         self.large_send=deep_ep.Config(12,6,256,6,128)
         self.large_recv=deep_ep.Config(12,4,256,6,128)
-        self.c4_schedule=os.getenv("GLM54_C4_EP_SCHEDULE")=="1"
         self.mls=None
         if os.getenv("GLM54_MLS_LIB"):
             if not self.c4_schedule or self.ne!=264:
                 raise ValueError("MLS requires C4 EP schedule and 33 slots per rank")
             from .glm54_mls import Mls
             self.mls=Mls(group,os.environ["GLM54_MLS_LIB"],compact=compact)
-        self.rank=torch.distributed.get_rank(group)
         self.small_layout=None
         self.seen_rows=set()
         self.logged=False
@@ -202,6 +239,7 @@ class NormalEP:
                 if len(q) not in self.seen_rows:
                     self.seen_rows.add(len(q))
                     print(f"GLM54_C4 EP rank={self.rank} rows={len(q)} tile={tile} "
+                          f"waves={len(q)//tile} sms={16 if tile == 1024 else 12} "
                           f"layout_out={layout is not None} affinity={after is not None}",flush=True)
             total = waves(self.shared,self.buf,send,recv,q,s,routes,
                           weights,self.ne,layer["packed"],tile,suffix.scratch,suffix.replies,

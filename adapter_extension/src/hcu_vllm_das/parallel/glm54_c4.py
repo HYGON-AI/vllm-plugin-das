@@ -15,11 +15,43 @@ PART = 1024
 SUFFIX_ROWS = (2048, 4096, 6144)
 
 
+_configured_library = None
+
+
+def default_library_path():
+    return Path("lib/glm54_c4.so").resolve()
+
+
+def configure_library(path):
+    """Bind the vLLM-configured artifact before loading kernels in this worker."""
+    global _configured_library
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("glm54_prefill.c4_library must be a nonempty path")
+    path = Path(path).resolve(strict=True)
+    if path == _configured_library:
+        return
+    if _configured_library is not None or library.cache_info().currsize:
+        raise RuntimeError("a worker cannot change its bound GLM54 C4 library")
+    _configured_library = path
+
+
 @cache
 def library():
-    path = Path(os.environ["GLM54_C4_LIB"])
-    if not path.is_absolute() or not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx938"):
+    legacy = os.environ.get("GLM54_C4_LIB")
+    if _configured_library is not None:
+        path, source = _configured_library, "additional_config"
+    elif legacy:
+        path, source = Path(legacy), "env"
+    else:
+        path, source = default_library_path(), "default"
+    if (not path.is_absolute()
+            or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx938"):
         raise ValueError("expected absolute gfx938 kernel path")
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Missing GLM54 C4 library {path}. Run build_kernels.sh or supply "
+            "--additional-config with glm54_prefill.c4_library."
+        )
     lib = ct.CDLL(str(path))
     for name, ptr, sizes in (("pack", 3, 3), ("pg", 3, 1), ("rope", 5, 2),
                              ("glm54_join", 5, 1), ("gather8", 5, 1),
@@ -31,6 +63,7 @@ def library():
         fn = getattr(lib, name)
         fn.restype = ct.c_int
         fn.argtypes = [ct.c_void_p]*ptr + [ct.c_int]*sizes + [ct.c_void_p]
+    print(f"GLM54_C4 LIB source={source} path={path.resolve()}", flush=True)
     return lib
 
 
