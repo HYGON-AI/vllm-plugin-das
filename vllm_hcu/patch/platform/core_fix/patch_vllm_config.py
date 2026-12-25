@@ -40,6 +40,7 @@ _HCU_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "HYV4FlashForCausalLM",
         "HYV4FlashVLForConditionalGeneration",
         "DeepseekV4ForCausalLM",
+        "DeepseekV41ForCausalLM",
         "Glm5NextForCausalLM",
         "Glm5NextForConditionalGeneration",
         "Glm5NextMTPModel",
@@ -345,8 +346,11 @@ def _require_mrv2_pcp_contract(vllm_config: object) -> None:
     is_glm52 = architectures == ["GlmMoeDsaForCausalLM"]
     is_hy4 = architectures == ["HYV4ForCausalLM"]
     is_dsv4 = architectures in (
-        ["DeepseekV4ForCausalLM"], ["DeepSeekV4MTPModel"]
+        ["DeepseekV4ForCausalLM"],
+        ["DeepseekV41ForCausalLM"],
+        ["DeepSeekV4MTPModel"],
     )
+    is_dsv41 = architectures == ["DeepseekV41ForCausalLM"]
     is_glm53 = is_glm53_pcp(vllm_config)
     is_glm53_mtp = _is_glm53_mtp_pcp(vllm_config)
     if is_glm53:
@@ -359,6 +363,7 @@ def _require_mrv2_pcp_contract(vllm_config: object) -> None:
         raise ValueError(
             "HCU MLA PCP only supports a registered DSA MLA family, "
             "GlmMoeDsaForCausalLM, HYV4ForCausalLM, DeepseekV4ForCausalLM, "
+            "DeepseekV41ForCausalLM, "
             "DeepSeekV4MTPModel, or the GLM-5.3 PCP contract."
         )
     if is_dsv4:
@@ -447,9 +452,17 @@ def _require_mrv2_pcp_contract(vllm_config: object) -> None:
             raise ValueError("HY V4 PP2 PCP+MTP requires exactly two draft tokens.")
     if _require_hcu_pcp_attribute(vllm_config, "lora_config", "VllmConfig") is not None:
         raise ValueError("HCU PCP does not support LoRA.")
-    if _require_hcu_pcp_attribute(
+    is_multimodal = _require_hcu_pcp_attribute(
         model_config, "is_multimodal_model", "ModelConfig"
-    ) and not is_glm53:
+    )
+    if is_dsv41:
+        # Only the v0.33 Adapter uses Core's multimodal PCP manager lifecycle.
+        if getattr(model_config, "supports_multimodal_inputs", is_multimodal):
+            raise ValueError(
+                "DeepSeek V4.1 multimodal PCP requires the v0.33 adapter_extension "
+                "with adapter-das. The legacy vllm_hcu runner supports text only."
+            )
+    elif is_multimodal and not is_glm53:
         raise ValueError("HCU PCP does not support multimodal models.")
     if _require_hcu_pcp_attribute(
         cache_config, "kv_offloading_size", "CacheConfig"
@@ -666,7 +679,11 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
         # Other PCP models can disagree on HT/LL when a shard has no queries.
         supports_pcp_only_auto = (
             int(getattr(parallel_config, "prefill_context_parallel_size", 1)) > 1
-            and not {"DeepseekV4ForCausalLM", "DeepSeekV4MTPModel"}.isdisjoint(
+            and not {
+                "DeepseekV4ForCausalLM",
+                "DeepseekV41ForCausalLM",
+                "DeepSeekV4MTPModel",
+            }.isdisjoint(
                 model_architectures(vllm_config)
             )
         )

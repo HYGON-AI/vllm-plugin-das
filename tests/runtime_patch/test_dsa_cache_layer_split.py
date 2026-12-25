@@ -221,6 +221,17 @@ def test_validate_requires_pd_prefill_worker(
         validate_dsa_cache_layer_split(_pd_prefill_cfg(kv_role=kv_role))
 
 
+@pytest.mark.parametrize("kv_role", [None, "kv_producer"])
+def test_legacy_layer_split_rejects_v41(kv_role: str | None) -> None:
+    cfg = _pd_prefill_cfg(("DeepseekV41ForCausalLM",), kv_role=kv_role)
+    cfg.parallel_config.prefill_context_parallel_size = 8
+    cfg.model_config.hf_config.num_hidden_layers = 48
+    cfg.cache_config = SimpleNamespace(block_size=256)
+    with pytest.raises(ValueError, match="kv_producer" if kv_role is None else "DeepseekV41"):
+        validate_dsa_cache_layer_split(cfg)
+    assert not layer_split_mod.is_hcu_dsa_mla_model(cfg.model_config)
+
+
 def test_validate_rejects_non_dsa(monkeypatch: pytest.MonkeyPatch) -> None:
     _set_layer_split(monkeypatch, True)
     cfg = _pd_prefill_cfg(architectures=("LlamaForCausalLM",), use_mla=False)

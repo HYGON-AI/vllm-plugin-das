@@ -5,8 +5,8 @@ import time
 from collections import OrderedDict
 from copy import copy
 from functools import wraps
-from sys import float_info
 
+from vllm.logger import init_logger
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator, KVCacheCoordinatorNoPrefixCache,
@@ -22,7 +22,9 @@ from .dsa_cache_pools import IndependentKVCacheConfig
 from .dsa_prefill_pages import (
     PrefillRequest, is_layer_split_mooncake_producer, keeps_prompt_rows,
 )
-from .environment import DSV41_SLO_SWITCH, _flag
+from .layer_split_config import layer_split_enabled, prefill_policy_options
+
+logger = init_logger("vllm." + __name__)
 
 
 class PoolCollection:
@@ -138,14 +140,6 @@ def install_independent_pools(manager, config):
         coordinator.verify_and_split_kv_cache_groups()
     manager.coordinator = coordinator
     manager.block_pool = coordinator.block_pool
-
-
-def _prefill_batch_wait_ms(config):
-    wait_ms = (config.additional_config or {}).get("hcu_prefill_batch_wait_ms", 0)
-    if (isinstance(wait_ms, bool) or not isinstance(wait_ms, (int, float))
-            or not 0 <= wait_ms <= float_info.max):
-        raise ValueError("hcu_prefill_batch_wait_ms requires a finite, nonnegative number")
-    return wait_ms
 
 
 def _protect_oldest(jobs, arrivals, available, budget, max_wait, now,
@@ -387,21 +381,29 @@ class _PrefillPolicy:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         cfg = self.vllm_config
-        window_ms = _prefill_batch_wait_ms(cfg)
-        kv_config = getattr(cfg, "kv_transfer_config", None)
-        self._prefill_batch_wait = (window_ms / 1000 if kv_config is not None
-                                    and kv_config.kv_role == "kv_producer"
-                                    and cfg.parallel_config.data_parallel_size == 1 else 0)
+        window_ms, preset, spf_requested = prefill_policy_options(cfg)
+        transfer = getattr(cfg, "kv_transfer_config", None)
+        local_error = self._local_prefill_error(cfg) if transfer is None else None
+        if local_error:
+            if window_ms > 0:
+                raise ValueError(f"Standalone hcu_prefill_batch_wait_ms requires {local_error}")
+            if spf_requested:
+                raise ValueError(f"Standalone SPF/SLO requires {local_error}")
+        local_prefill = transfer is None and local_error is None
+        producer = is_layer_split_mooncake_producer(cfg)
+        can_wait = local_prefill or (
+            transfer is not None and transfer.kv_role == "kv_producer"
+            and cfg.parallel_config.data_parallel_size == 1
+        )
+        self._prefill_batch_wait = window_ms / 1000 if can_wait else 0
         self._prefill_deadline = None
+
         # Supply defaults locally. Legacy per-feature settings still win and
         # incompatible combinations go through the same checks as before.
-        preset = _flag(DSV41_SLO_SWITCH, default=False)
-
         def enabled(name):
             return os.getenv(name, "1" if preset else "0") == "1"
 
-        self._spf = (enabled("AX_TRA155_SPF")
-                     and is_layer_split_mooncake_producer(cfg))
+        self._spf = spf_requested and (local_prefill or producer)
         self._spf_max_wait = 0.0
         self._spf_arrivals = OrderedDict()
         self._spf_aged_misses = {}
@@ -420,7 +422,7 @@ class _PrefillPolicy:
                     or not self.scheduler_config.enable_chunked_prefill
                     or self.scheduler_config.long_prefill_token_threshold
                     or self.scheduler_config.policy != "fcfs"):
-                raise ValueError("SPF requires a V2 PCP8 producer with FCFS and prefix probing")
+                raise ValueError("SPF requires V2 PCP8 LayerSplit with FCFS and prefix probing")
 
             if enabled("AX_SPF_SLO"):
                 if (not self._spf_cohort
@@ -434,22 +436,42 @@ class _PrefillPolicy:
                 )
 
         if self._async_prefill and (window_ms or self._spf):
-            parallel = getattr(cfg, "parallel_config", None)
-            if (not is_layer_split_mooncake_producer(cfg)
-                    or not self.use_v2_model_runner
-                    or parallel.prefill_context_parallel_size != 8
-                    or parallel.data_parallel_size != 1
-                    or parallel.pipeline_parallel_size != 1):
+            if not local_prefill and not (producer and self._is_v2_pcp8_dp1_pp1(cfg)):
                 raise ValueError(
                     "Async SPF and hcu_prefill_batch_wait_ms require a V2 PCP8 "
-                    "LayerSplit Mooncake producer with DP1 and PP1. "
+                    "LayerSplit configuration with DP1 and PP1. "
                     "Use --no-async-scheduling for other configurations.")
         install_independent_pools(self.kv_cache_manager, self.kv_cache_config)
         if self._async_prefill and window_ms:
             _install_async_prefill_wait()
+        if local_prefill and (window_ms or self._spf):
+            logger.info("Local LayerSplit prefill: async=%s SPF=%s SLO=%s wait_ms=%s",
+                        self._async_prefill, self._spf, self._spf_slo is not None, window_ms)
 
     def _prefill_token_budget(self):
         return min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens)
+
+    def _is_v2_pcp8_dp1_pp1(self, cfg):
+        parallel = getattr(cfg, "parallel_config", None)
+        return (
+            parallel is not None and self.use_v2_model_runner
+            and getattr(parallel, "prefill_context_parallel_size", None) == 8
+            and getattr(parallel, "data_parallel_size", None) == 1
+            and getattr(parallel, "pipeline_parallel_size", None) == 1
+        )
+
+    def _local_prefill_error(self, cfg):
+        """Check standalone SPF and batch waiting for both scheduler modes."""
+        if not self._is_v2_pcp8_dp1_pp1(cfg) or not layer_split_enabled(cfg):
+            return "V2 PCP8 LayerSplit with DP1 and PP1"
+        scheduler = getattr(cfg, "scheduler_config", None)
+        if not getattr(scheduler, "enable_chunked_prefill", False):
+            return "enable_chunked_prefill=True"
+        if getattr(scheduler, "long_prefill_token_threshold", 0):
+            return "long_prefill_token_threshold=0"
+        if getattr(scheduler, "policy", "fcfs") != "fcfs":
+            return "policy=fcfs"
+        return None
 
     def _prune_spf_arrivals(self):
         arrivals = self._spf_arrivals

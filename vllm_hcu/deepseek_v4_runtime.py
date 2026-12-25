@@ -7,6 +7,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 
+DEEPSEEK_V4_KERNEL_PAGE_SIZE = 256
+
+
 def config_field(owner: object | None, name: str, default: object = None) -> object:
     """Read a field from either an object config or its serialized mapping."""
 
@@ -25,7 +28,13 @@ def model_architectures(vllm_config: object | None) -> tuple[str, ...]:
 
 
 def is_deepseek_v4(vllm_config: object | None) -> bool:
-    return "DeepseekV4ForCausalLM" in model_architectures(vllm_config)
+    # DeepSeek V4.1 keeps the same sparse-MLA/PCP contract as V4.  Its
+    # multimodal checkpoint uses a different public architecture name, so the
+    # shared runtime predicates must admit both names.
+    return not {
+        "DeepseekV4ForCausalLM",
+        "DeepseekV41ForCausalLM",
+    }.isdisjoint(model_architectures(vllm_config))
 
 
 def is_dspark_enabled(vllm_config: object | None) -> bool:
@@ -58,6 +67,7 @@ def dspark_mooncake_pd_use_low_latency(
 
 
 __all__ = [
+    "DEEPSEEK_V4_KERNEL_PAGE_SIZE",
     "config_field",
     "dspark_mooncake_pd_use_low_latency",
     "is_deepseek_v4",

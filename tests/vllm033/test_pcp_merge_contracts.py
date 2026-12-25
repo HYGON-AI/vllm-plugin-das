@@ -309,6 +309,18 @@ def publication(monkeypatch, prefill_runtime_targets):
     return activation, ExtensionContext("0.5.22", "0.33.0"), selected, ModelRegistry
 
 
+def test_replicated_multimodal_runner_registered_without_profile_or_layout(publication, monkeypatch):
+    from hcu_vllm_das import dsa_prefill_runner, layer_split_config
+
+    activation, context, _, _ = publication
+    monkeypatch.setenv("VLLM_HCU_DSV41_PCP_PROFILE_WORKER", "0")
+    monkeypatch.setattr(layer_split_config, "register_cli", lambda: None)
+    installed = []
+    monkeypatch.setattr(dsa_prefill_runner, "install", lambda: installed.append(True))
+    activation.activate_extension(context)
+    assert installed == [True]
+
+
 @pytest.mark.parametrize("request_by", ["extension", "capability", "v41"])
 def test_auto_pcp_defers_v4_sampler_only(publication, monkeypatch, request_by):
     from dataclasses import replace

@@ -268,8 +268,11 @@ def activate_extension(context):
                     or dsv4_prefill.CAPABILITY in context.requested_capabilities
                 )
                 install_prefill_runtime(defer_projection=defer_projection)
-                if profile_worker or layout is not None:
-                    # W4A8 profiling also uses the factory with a replicated KV cache.
+                # Replicated multimodal PCP needs the runner even without the
+                # optional Layer Split hooks or rank-local memory profiling.
+                from .adapter_api import optional_adapter_module
+                if (profile_worker or layout is not None
+                        or optional_adapter_module('hcu_adapter.bridges.vllm_model_runner') is not None):
                     from .dsa_prefill_runner import install as install_prefill_runner
                     install_prefill_runner()
             if selected and _key(entry) == _NATIVE:

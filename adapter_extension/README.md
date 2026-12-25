@@ -37,19 +37,30 @@ does not require private HCU hooks in the Core.
 
 ## DeepSeek V4.1 prefill defaults
 
-For AgentX on a LayerSplit Mooncake producer, set
+For AgentX on a PCP8 LayerSplit deployment, including a standalone single-node
+deployment without PD transfer, set
 `VLLM_HCU_DSV41_SLO_SCHEDULING=1` to select the existing PCP8 SLO policy.
-It requires the V2 runner, DP1, chunked FCFS prefill and a 32768-token
-budget. The preset is off by default. It enables SPF, prefix probing,
+It requires the V2 runner, DP1, PP1, chunked FCFS prefill,
+`long_prefill_token_threshold=0` and a 32768-token budget. Standalone startup
+rejects incompatible SPF/SLO settings even when no batch wait window is set.
+Mooncake is required only when the deployment also transfers KV to a
+decode worker. The preset is off by default. It enables SPF, prefix probing,
 90-second aging, medium slots, slack, fairness, cohorts, SLO, balance
 and headroom. Explicit legacy settings take precedence and must satisfy
 the existing dependency checks. Medium deadline remains a separate opt-in.
 
 ### Experimental asynchronous prefill
 
-On the v0.33 V2 runner with PCP8, DP1 and PP1, the P worker can combine
+On the v0.33 V2 runner with PCP8, DP1, PP1 and LayerSplit, the P worker can combine
 `--async-scheduling`, `VLLM_HCU_DSV41_SLO_SCHEDULING=1` and
 `"hcu_prefill_batch_wait_ms": 8` in the existing `--additional-config` object.
+Standalone V4.1 requires `--enable-layer-split` for either SPF/SLO or a
+positive batch wait window. Without it, startup reports the requested
+options before scheduler selection. A Mooncake producer is required only
+for PD KV handoff.
+In both synchronous and asynchronous standalone scheduling, a positive
+wait window requires V2 PCP8 LayerSplit, DP1, PP1, chunked FCFS prefill
+and `long_prefill_token_threshold=0`, even with SPF/SLO disabled.
 Keep ROCm DeepEP HT DBO disabled. A zero or omitted window disables waiting
 independently of the SLO preset. Use `--no-async-scheduling` to return to
 the synchronous scheduler.

@@ -218,6 +218,77 @@ def test_disabled_uses_native_placement_and_policy_guard():
             placement.builder_for_config(cfg)
 
 
+@pytest.fixture
+def standalone_v41(monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_DSV41_SLO_SCHEDULING", raising=False)
+    monkeypatch.delenv("AX_TRA155_SPF", raising=False)
+    cfg = config()
+    cfg.model_config.hf_config.model_type = "deepseek_v41"
+    cfg.model_config.supports_multimodal_inputs = True
+    cfg.additional_config = {}
+    cfg.scheduler_config.async_scheduling = True
+    cfg.scheduler_config.scheduler_cls = None
+    return cfg
+
+
+@pytest.mark.parametrize(("slo", "wait_ms"), [(True, 8), (True, 0), (False, 8)])
+def test_builder_rejects_standalone_prefill_without_layer_split(
+        standalone_v41, monkeypatch, slo, wait_ms):
+    cfg = standalone_v41
+    if slo:
+        monkeypatch.setenv("VLLM_HCU_DSV41_SLO_SCHEDULING", "1")
+    if wait_ms:
+        cfg.additional_config["hcu_prefill_batch_wait_ms"] = wait_ms
+    with pytest.raises(ValueError, match="--enable-layer-split") as error:
+        placement.builder_for_config(cfg)
+    if slo:
+        assert "VLLM_HCU_DSV41_SLO_SCHEDULING" in str(error.value)
+    if wait_ms:
+        assert "hcu_prefill_batch_wait_ms" in str(error.value)
+    assert cfg.scheduler_config.scheduler_cls is None
+
+
+def test_builder_respects_standalone_prefill_overrides(standalone_v41, monkeypatch):
+    cfg = standalone_v41
+    assert placement.builder_for_config(cfg) is None
+    cfg.additional_config["hcu_prefill_batch_wait_ms"] = 0
+    monkeypatch.setenv("VLLM_HCU_DSV41_SLO_SCHEDULING", "1")
+    monkeypatch.setenv("AX_TRA155_SPF", "0")
+    assert placement.builder_for_config(cfg) is None
+    cfg.additional_config["hcu_prefill_batch_wait_ms"] = -1
+    with pytest.raises(ValueError, match="finite, nonnegative"):
+        placement.builder_for_config(cfg)
+    cfg.additional_config.clear()
+    monkeypatch.setenv("AX_TRA155_SPF", "1")
+    monkeypatch.delenv("VLLM_HCU_DSV41_SLO_SCHEDULING")
+    with pytest.raises(ValueError, match="AX_TRA155_SPF"):
+        placement.builder_for_config(cfg)
+
+
+def test_builder_prefill_guard_is_local_to_v41(standalone_v41, monkeypatch):
+    cfg = standalone_v41
+    monkeypatch.setenv("VLLM_HCU_DSV41_SLO_SCHEDULING", "1")
+    cfg.additional_config["hcu_prefill_batch_wait_ms"] = 8
+    cfg.kv_transfer_config = NS(kv_role="kv_consumer", kv_connector="OtherConnector")
+    assert placement.builder_for_config(cfg) is None
+    cfg.kv_transfer_config = None
+    cfg.model_config.hf_config.model_type = "deepseek_v4"
+    assert placement.builder_for_config(cfg) is None
+
+
+def test_builder_validates_before_selecting_scheduler(standalone_v41, monkeypatch):
+    cfg = standalone_v41
+    cfg.additional_config["hcu_layer_split"] = {"enabled": True}
+    cfg.additional_config["hcu_prefill_batch_wait_ms"] = -1
+    with pytest.raises(ValueError, match="finite, nonnegative"):
+        placement.builder_for_config(cfg)
+    assert cfg.scheduler_config.scheduler_cls is None
+    cfg.additional_config["hcu_prefill_batch_wait_ms"] = 8
+    monkeypatch.setenv("VLLM_HCU_DSV41_SLO_SCHEDULING", "1")
+    assert placement.builder_for_config(cfg).endswith("IndependentDSACacheBuilder")
+    assert cfg.scheduler_config.scheduler_cls.endswith("IndependentAsyncScheduler")
+
+
 def test_smaller_budget_counts_scratch_and_converges_linearly():
     cfg, original = config(), groups()
     with patch.object(cfg, 'additional_config', {'hcu_layer_split': {'enabled': True}}, create=True):
@@ -435,6 +506,10 @@ def test_adapter_platform_and_worker_use_registered_layout(monkeypatch):
         assert captured[0].num_blocks == plan.num_blocks
     with patch.object(cfg, 'additional_config', {}, create=True):
         assert bridge.HcuPlatform.get_kv_cache_config_builder_cls(cfg).endswith('DefaultKVCacheConfigBuilder')
+        cfg.model_config.hf_config.model_type = "deepseek_v41"
+        cfg.additional_config["hcu_prefill_batch_wait_ms"] = 8
+        with pytest.raises(ValueError, match="--enable-layer-split"):
+            bridge.HcuPlatform.get_kv_cache_config_builder_cls(cfg)
     monkeypatch.setattr(registry, '_provider', None)
     assert registry.localize_kv_cache_config(cfg, plan) is plan
 

@@ -114,9 +114,25 @@ def test_worker_uses_prefill_wrapper_when_available(monkeypatch, layer_split_ava
     assert calls == ([profile.W4A8PcpProfileRunner] if layer_split_available else [])
 
 
-def test_reserves_workspace_before_core_measures_forward(monkeypatch):
-    manager = make_manager(0)
-    runner = object.__new__(profile.W4A8PcpProfileRunner)
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_reserves_workspace_before_core_measures_forward(monkeypatch, multimodal):
+    from hcu_vllm_das.dsa_prefill_runner import layer_split_prefill_runner_cls
+
+    runner_cls = layer_split_prefill_runner_cls(profile.W4A8PcpProfileRunner)
+    runner = object.__new__(runner_cls)
+    runner.supports_mm_inputs = multimodal
+    runner.model_config = NS(supports_multimodal_inputs=multimodal)
+    runner.vllm_config = NS(
+        model_config=runner.model_config,
+        parallel_config=NS(prefill_context_parallel_size=8),
+        kernel_config=NS(moe_backend="deep_gemm"),
+    )
+    manager_cls = runner.pcp_manager_cls
+    assert issubclass(manager_cls, profile.W4A8ProfilePCPManager)
+    assert (manager_cls is not profile.W4A8ProfilePCPManager) == multimodal
+    manager = object.__new__(manager_cls)
+    manager.pcp_world_size, manager.pcp_rank = 8, 0
+    manager.shard_decode_requests = False
     runner.pcp_manager = manager
     runner.max_num_tokens, runner.max_num_reqs, runner.decode_query_len = 32768, 128, 6
     class Experts:
@@ -136,6 +152,12 @@ def test_reserves_workspace_before_core_measures_forward(monkeypatch):
     runner.profile_run(randomize_inputs=True)
     expected_bytes = profile.contiguous_workspace_bytes(38144, 6, 52, 2304, 5120)
     assert events == [(((expected_bytes,), torch.uint8),), False]
+    calls = []
+    monkeypatch.setattr(profile.W4A8ProfilePCPManager, "validate_config",
+                        staticmethod(lambda cfg, mm: calls.append((cfg, mm))))
+    manager_cls.validate_config(runner.vllm_config, multimodal)
+    # The multimodal subclass consumes True and delegates False to the base.
+    assert calls == [(runner.vllm_config, False)]
 
 
 @pytest.mark.parametrize("fails", [False, True])
