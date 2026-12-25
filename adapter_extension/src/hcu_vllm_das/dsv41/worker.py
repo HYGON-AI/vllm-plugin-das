@@ -82,16 +82,18 @@ def _check_v4_collectives(runner, config):
     """Check the actual layer decisions once, before the first PCP forward."""
     import torch
     from vllm.distributed import get_pcp_group
+    from ..environment import optional_custom_ops_allowed
     from ..models.dsv4_attention import V4Attention
     from .prefill_sample_rpc import install_rank_local_projection
 
     layers = tuple((m._bundle_kv, m._pair_scores) for m in runner.model.modules()
                    if isinstance(m, V4Attention))
     project = False
-    if config.speculative_config is not None:
+    if config.speculative_config is not None and optional_custom_ops_allowed():
+        # Installing the sampler modifies Core classes for the entire process.
         draft = runner.speculator.model
-        project = (install_rank_local_projection()
-                   and draft.get_pcp_context_projector(config) is not None)
+        if draft.get_pcp_context_projector(config) is not None:
+            project = install_rank_local_projection()
     group = get_pcp_group()
     policy = (layers, project)
     policies = [None] * group.world_size

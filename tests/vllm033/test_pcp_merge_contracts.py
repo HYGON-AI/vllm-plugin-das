@@ -309,6 +309,31 @@ def publication(monkeypatch, prefill_runtime_targets):
     return activation, ExtensionContext("0.5.22", "0.33.0"), selected, ModelRegistry
 
 
+@pytest.mark.parametrize("request_by", ["extension", "capability", "v41"])
+def test_auto_pcp_defers_v4_sampler_only(publication, monkeypatch, request_by):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from hcu_vllm_das import dsv4_prefill
+    from hcu_vllm_das.dsv41 import prefill_sample_rpc as rpc
+
+    activation, context, _, _ = publication
+    monkeypatch.delenv("VLLM_HCU_DSV41_PCP_ATTENTION", raising=False)
+    monkeypatch.setattr(activation, "_auto_pcp", lambda: True)
+    if request_by == "extension":
+        context = replace(context, requested_extensions={dsv4_prefill.ENTRY})
+    elif request_by == "capability":
+        context = replace(context, requested_capabilities={dsv4_prefill.CAPABILITY})
+    install = Mock()
+    pack = Mock()
+    monkeypatch.setattr(rpc, "install_rank_local_projection", install)
+    monkeypatch.setattr(rpc, "_install_long_prompt_packing", pack)
+    monkeypatch.setenv(rpc.UVA_BATCH_WRITE_ENV, "1")
+    activation.activate_extension(context)
+    assert install.call_count == int(request_by == "v41")
+    pack.assert_called_once_with()
+
+
 def test_pcp_activation_installs_selector_once_before_model_publication(publication, monkeypatch):
     activation, context, selected, models = publication
     register = models.register_model

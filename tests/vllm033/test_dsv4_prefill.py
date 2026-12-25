@@ -1334,8 +1334,68 @@ def test_pcp_policy_consensus(monkeypatch, mismatch):
         _check_v4_collectives(runner, config())
 
 
+@pytest.fixture
+def isolated_projection(monkeypatch):
+    from vllm.v1.worker.gpu import model_runner as mr, pcp_manager as pcp
+    from hcu_vllm_das.dsv41 import prefill_sample_rpc as rpc
+
+    monkeypatch.setenv(rpc.RANK_LOCAL_PROJ_ENV, "1")
+    monkeypatch.setattr(rpc, "_installed", dict(rpc._installed))
+    monkeypatch.setattr(mr.GPUModelRunner, "sample_tokens", mr.GPUModelRunner.sample_tokens)
+    if not hasattr(pcp.PCPManager, "restore_sampled_hidden_states"):
+        monkeypatch.setattr(pcp.PCPManager, "restore_sampled_hidden_states", None, raising=False)
+        monkeypatch.delattr(pcp.PCPManager, "restore_sampled_hidden_states")
+
+
+@pytest.mark.parametrize("case", ["disabled", "unsupported", "opt_out", "enabled", "mismatch"])
+def test_pcp_projection_policy(prefill_platform, isolated_projection, monkeypatch, case):
+    from unittest.mock import Mock
+
+    import torch
+    import vllm.distributed as dist
+    from vllm.v1.worker.gpu import model_runner as mr, pcp_manager as pcp
+    from hcu_vllm_das.dsv41 import prefill_sample_rpc as rpc, worker
+
+    cfg = config()
+    cfg.speculative_config = NS(method="dspark")
+    draft = _flash_draft()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "disabled" else "1")
+    if case in ("unsupported", "mismatch"):
+        draft.model.main_proj.scheme.fp8_linear.config.activation_quant_key = None
+    if case == "opt_out":
+        monkeypatch.setenv(rpc.RANK_LOCAL_PROJ_ENV, "0")
+
+    sample = mr.GPUModelRunner.sample_tokens
+    restore = vars(pcp.PCPManager).get("restore_sampled_hidden_states", rpc._MISSING)
+    install = Mock(wraps=rpc.install_rank_local_projection)
+    monkeypatch.setattr(rpc, "install_rank_local_projection", install)
+    runner = NS(model=NS(modules=lambda: []), speculator=NS(model=draft))
+    group = NS(world_size=8, cpu_group=object())
+    monkeypatch.setattr(dist, "get_pcp_group", lambda: group)
+    policies = []
+
+    def gather(items, policy, group):
+        policies.append(policy)
+        items[:] = [policy] * len(items)
+        if case == "mismatch":
+            items[-1] = ((), True)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    if case == "mismatch":
+        with pytest.raises(RuntimeError, match="PCP ranks disagree"):
+            worker._check_v4_collectives(runner, cfg)
+    else:
+        worker._check_v4_collectives(runner, cfg)
+    assert policies == [((), case == "enabled")]
+    if case != "enabled":
+        assert mr.GPUModelRunner.sample_tokens is sample
+        assert vars(pcp.PCPManager).get("restore_sampled_hidden_states", rpc._MISSING) is restore
+    if case in ("disabled", "unsupported", "mismatch"):
+        install.assert_not_called()
+
+
 @pytest.mark.parametrize("prompt_scores", [False, True])
-def test_flash_draft_runner_projection(prefill_platform, monkeypatch, prompt_scores):
+def test_flash_draft_runner_projection(prefill_platform, isolated_projection, monkeypatch, prompt_scores):
     """Drive the audited Core sampler up to the DFlash context store."""
     import inspect
     from contextlib import nullcontext
@@ -1349,12 +1409,6 @@ def test_flash_draft_runner_projection(prefill_platform, monkeypatch, prompt_sco
     from hcu_vllm_das.dsv41 import prefill_sample_rpc as rpc
 
     # Exercise installation even when the V4.1 extension was not loaded.
-    monkeypatch.setenv(rpc.RANK_LOCAL_PROJ_ENV, "1")
-    monkeypatch.setattr(rpc, "_installed", dict(rpc._installed))
-    monkeypatch.setattr(mr.GPUModelRunner, "sample_tokens", mr.GPUModelRunner.sample_tokens)
-    if not hasattr(pcp.PCPManager, "restore_sampled_hidden_states"):
-        monkeypatch.setattr(pcp.PCPManager, "restore_sampled_hidden_states", None, raising=False)
-        monkeypatch.delattr(pcp.PCPManager, "restore_sampled_hidden_states")
     assert rpc.install_rank_local_projection()
     sample = inspect.unwrap(mr.GPUModelRunner.sample_tokens)
     monkeypatch.setitem(sample.__globals__, "AsyncOutput", Mock())

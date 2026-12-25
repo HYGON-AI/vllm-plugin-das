@@ -356,7 +356,8 @@ def install_rank_local_projection():
     return _try_install(RANK_LOCAL_PROJ_ENV, _install_rank_local_projection)
 
 
-def install():
+def install(*, defer_projection=False):
     """Install independently under the PCP extension's startup lock."""
-    install_rank_local_projection()
+    if not defer_projection:
+        install_rank_local_projection()
     _try_install(UVA_BATCH_WRITE_ENV, _install_long_prompt_packing)
