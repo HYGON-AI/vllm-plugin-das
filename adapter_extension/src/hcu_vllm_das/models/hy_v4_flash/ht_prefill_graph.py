@@ -20,8 +20,13 @@ _bindings = {}
 
 
 def requested(config):
-    return (os.environ.get(FLAG) == '1'
-            and getattr(config.model_config.hf_text_config, 'flash_deepep_ht', False) is True)
+    if os.environ.get(FLAG) != '1':
+        return False
+    if getattr(config.model_config.hf_text_config, 'flash_deepep_ht', False) is True:
+        return True
+    from .pcp_ep_ht_runtime import requested as pcp_requested
+
+    return pcp_requested(config)
 
 
 def validate_config(config, *, require_splitting=False, breakable=False):

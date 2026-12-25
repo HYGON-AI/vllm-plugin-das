@@ -9,7 +9,7 @@ from unittest.mock import patch
 from test_flash_ht_prefill_graph import GRAPH, PD, configuration as ht_configuration, load
 
 
-PCP, COMBINED = load('pcp_runtime'), load('pcp_ep_ht_runtime')
+PCP, COMBINED, HT = load('pcp_runtime'), load('pcp_ep_ht_runtime'), load('deepep_ht_runtime')
 FLAGS = {name: '1' for name in (*GRAPH._FLAGS,
     'HCU_HY4_FLASH_EXPERIMENTAL_PCP', COMBINED.FLAG)}
 
@@ -112,6 +112,16 @@ class PCPHTComposition(unittest.TestCase):
             cfg.compilation_config.splitting_ops.remove(name)
             with self.subTest(name=name), self.assertRaises(ValueError):
                 PD.parallel_pd_enabled(cfg)
+
+    def test_published_checkpoint_does_not_need_hf_ht_flag(self):
+        cfg = configuration()
+        if hasattr(cfg.model_config.hf_text_config, 'flash_deepep_ht'):
+            del cfg.model_config.hf_text_config.flash_deepep_ht
+        self.assertFalse(getattr(cfg.model_config.hf_text_config, 'flash_deepep_ht', False))
+        COMBINED.validate_config(cfg, require_splitting=True)
+        GRAPH.validate_config(cfg, require_splitting=True)
+        self.assertTrue(PD.parallel_pd_enabled(cfg))
+        self.assertTrue(HT.requested(cfg))
 
 
 if __name__ == '__main__':

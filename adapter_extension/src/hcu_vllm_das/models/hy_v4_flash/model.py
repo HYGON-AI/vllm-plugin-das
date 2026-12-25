@@ -43,7 +43,7 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     native_ll = requested(vllm_config.model_config)
     from .deepep_ht_runtime import requested as ht_requested, validate_config as validate_ht
 
-    native_ht = ht_requested(vllm_config.model_config)
+    native_ht = ht_requested(vllm_config)
     from .pcp_runtime import enabled as pcp_enabled, require_core_contract
 
     pcp = pcp_enabled(vllm_config)

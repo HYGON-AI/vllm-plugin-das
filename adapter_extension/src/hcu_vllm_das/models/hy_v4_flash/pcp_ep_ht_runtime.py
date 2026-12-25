@@ -32,7 +32,6 @@ def validate_topology(config):
             or type(p.data_parallel_rank) is not int or p.data_parallel_rank != 0
             or p.enable_expert_parallel is not True
             or p.all2all_backend != "deepep_high_throughput"
-            or getattr(hf, "flash_deepep_ht", False) is not True
             or getattr(hf, "flash_deepep_native1536", False)
             or str(model.dtype) != "torch.bfloat16" or model.enable_prompt_embeds
             or any(type(getattr(hf, name, None)) is not int

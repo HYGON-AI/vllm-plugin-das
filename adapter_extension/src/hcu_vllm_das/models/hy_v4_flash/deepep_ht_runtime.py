@@ -2,11 +2,36 @@
 """Explicit bounded HT trials with unchanged dense TP ownership."""
 
 
-def requested(model):
+def _hf_requested(model):
     value = getattr(getattr(model, 'hf_text_config', None), 'flash_deepep_ht', False)
     if type(value) is not bool:
         raise ValueError('flash_deepep_ht must be a boolean')
     return value
+
+
+def requested(model_or_config):
+    """Admit HT from the PCP producer opt-in, or from the legacy HF flag."""
+    config = None
+    model = model_or_config
+    if (getattr(model_or_config, 'model_config', None) is not None
+            and hasattr(model_or_config, 'parallel_config')):
+        config = model_or_config
+        model = config.model_config
+    if _hf_requested(model):
+        return True
+    if config is None:
+        try:
+            from vllm.config import get_current_vllm_config_or_none
+            current = get_current_vllm_config_or_none()
+        except Exception:
+            current = None
+        if current is not None and getattr(current, 'model_config', None) is model:
+            config = current
+    if config is None:
+        return False
+    from .pcp_ep_ht_runtime import requested as pcp_requested
+
+    return pcp_requested(config)
 
 
 def validate_config(config):
@@ -21,8 +46,8 @@ def validate_config(config):
     from .ht_prefill_graph import requested as graph_requested, validate_config as validate_graph
 
     model, p = config.model_config, config.parallel_config
-    if not requested(model) or ll_requested(model):
-        raise ValueError('Flash HT requires an exclusive explicit flash_deepep_ht=true')
+    if not requested(config) or ll_requested(model):
+        raise ValueError('Flash HT requires an exclusive explicit HT opt-in')
     if ((p.tensor_parallel_size, p.data_parallel_size) not in ((2, 2), (2, 4))
             or not 0 <= p.data_parallel_rank < p.data_parallel_size
             or not p.enable_expert_parallel or p.all2all_backend != 'deepep_high_throughput'

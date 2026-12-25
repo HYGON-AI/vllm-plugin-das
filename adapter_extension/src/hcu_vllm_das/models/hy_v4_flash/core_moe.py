@@ -98,7 +98,7 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
             native_ll = requested(current.model_config)
             from .deepep_ht_runtime import requested as ht_requested, validate_config as validate_ht
 
-            native_ht = ht_requested(current.model_config)
+            native_ht = ht_requested(current)
             from .pcp_runtime import enabled as pcp_enabled
 
             pcp = pcp_enabled(current)
