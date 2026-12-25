@@ -200,6 +200,7 @@ setup(
         "vllm_hcu": [
             "*.so",
             "so/*.so",
+            "ops/_vision_norm_quant_gfx936.so",
             "include/*.h",
             "csrc/*.h",
             "csrc/*.cuh",

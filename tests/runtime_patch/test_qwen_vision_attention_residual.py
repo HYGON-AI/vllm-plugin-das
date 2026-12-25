@@ -1,0 +1,110 @@
+from types import ModuleType, SimpleNamespace
+import weakref
+
+import pytest
+import torch
+
+from vllm_hcu.patch.worker.op_opt import patch_qwen_vision_strided_rope as patch
+
+
+@pytest.mark.parametrize("eligible", [False, True])
+def test_output_projection_preserves_bias_rounding_and_fallback(monkeypatch, eligible):
+    from vllm_hcu.ops import vision_bias_residual
+
+    calls = []
+    raw = torch.tensor([1.0, 128.0, -128.0], dtype=torch.bfloat16)
+    bias = torch.tensor([.003, .51, -.51], dtype=torch.bfloat16)
+    residual = torch.tensor([-1., -128., 128.], dtype=torch.bfloat16)
+
+    class Projection:
+        def __call__(self, x):
+            calls.append("original_projection")
+            return raw + bias, None
+
+    proj = Projection()
+    proj.bias = bias
+
+    def apply(layer, x, bias):
+        assert layer is proj and bias is None
+        calls.append("original_gemm_without_bias")
+        return raw
+
+    def fused(x, b, r):
+        assert x is raw and b is bias and r is residual
+        calls.append("fused_bias_residual")
+        return (x + b) + r
+
+    proj.quant_method = SimpleNamespace(apply=apply)
+    monkeypatch.setattr(patch, "_supports_output_residual", lambda *_: eligible)
+    monkeypatch.setattr(vision_bias_residual, "vision_bias_residual", fused)
+    value = patch._project_with_residual(SimpleNamespace(proj=proj), raw, residual)
+    assert torch.equal(value.view(torch.int16), ((raw + bias) + residual).view(torch.int16))
+    assert calls == (["original_gemm_without_bias", "fused_bias_residual"] if eligible else ["original_projection"])
+
+
+@pytest.mark.parametrize("unsupported", [None, "master", "tp", "return_bias", "skip_bias", "hook", "method", "bias_shape", "bias_dtype", "residual_shape"])
+def test_projection_guard_is_narrow(monkeypatch, unsupported):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from vllm.model_executor.layers.linear import RowParallelLinear
+    from vllm_hcu.platforms import envs as henvs
+
+    monkeypatch.setattr(henvs, "custom_quantization_gemm_enabled", lambda: unsupported != "master")
+    proj = object.__new__(RowParallelLinear)
+    torch.nn.Module.__init__(proj)
+    proj.tp_size = 2 if unsupported == "tp" else 1
+    proj.return_bias = unsupported != "return_bias"
+    proj.skip_bias_add = unsupported == "skip_bias"
+    if unsupported == "hook":
+        proj._forward_hooks[1] = object()
+    cls = type("SlimQuantW4A8Int8LinearMethod", (), {"__module__": "vllm_hcu.model_executor.layers.quantization.slimquant_w4a8"})
+    proj.quant_method = object() if unsupported == "method" else cls()
+    with FakeTensorMode():
+        proj.bias = torch.empty(1024 if unsupported == "bias_shape" else 1152, dtype=torch.float32 if unsupported == "bias_dtype" else torch.bfloat16, device="cuda")
+        x = torch.empty(8, 1, 1152, dtype=torch.bfloat16, device="cuda")
+        residual = torch.empty(4 if unsupported == "residual_shape" else 8, 1, 1152, dtype=torch.bfloat16, device="cuda")
+        assert patch._supports_output_residual(SimpleNamespace(proj=proj), x, residual) is (unsupported is None)
+
+
+def test_consumed_qkv_storage_released_before_output_projection(monkeypatch):
+    from vllm_hcu.ops import vision_bias_rotary
+
+    monkeypatch.setenv("VLLM_HCU_VISION_STRIDED_ROPE", "1")
+    monkeypatch.setenv("VLLM_HCU_VISION_BIAS_ROTARY", "1")
+    monkeypatch.setenv("VLLM_HCU_VISION_BIAS_ROTARY_AUDIT", "0")
+    monkeypatch.setattr(patch, "_supports", lambda *_: True)
+    monkeypatch.setattr(patch, "_supports_bias_projection", lambda *_: True)
+    refs = []
+
+    def rotate(*_):
+        qk = torch.zeros(2, 1, 2, 16, 72, dtype=torch.bfloat16)
+        v = torch.zeros(1, 2, 16, 72, dtype=torch.bfloat16)
+        refs.extend([weakref.ref(qk), weakref.ref(v)])
+        return qk, v
+
+    monkeypatch.setattr(vision_bias_rotary, "vision_bias_rotary", rotate)
+
+    class Attention:
+        def __init__(self):
+            self.qkv = SimpleNamespace(
+                bias=torch.zeros(3456, dtype=torch.bfloat16),
+                quant_method=SimpleNamespace(apply=lambda *_args, **_kwargs: torch.zeros(2, 1, 3456, dtype=torch.bfloat16)),
+            )
+
+        def attn(self, **kwargs):
+            assert all(ref() is not None for ref in refs)
+            return torch.zeros(1, 2, 16, 72, dtype=torch.bfloat16)
+
+        def forward(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin, max_seqlen, sequence_lengths):
+            raise AssertionError("qualified path should be selected")
+
+    def project(attn, context, residual):
+        assert len(refs) == 2 and all(ref() is None for ref in refs)
+        return residual + context
+
+    monkeypatch.setattr(patch, "_project_with_residual", project)
+    module = ModuleType(patch.TARGET_MODULE)
+    module.Qwen2_5_VisionAttention = Attention
+    patch.apply_to_module(module)
+    x = torch.zeros(2, 1, 1152, dtype=torch.bfloat16)
+    value = Attention()._vllm_hcu_vision_attention_with_residual(x, None, None, None, None, None, residual=x)
+    assert torch.equal(value, x)

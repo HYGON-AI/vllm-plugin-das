@@ -54,6 +54,46 @@ register_hcu_ci(
 )
 register_hcu_ci(
     job="accuracy-gfx936",
+    target="tests/kernels/test_vision_bias_gelu_quant.py",
+    est_time=10,
+)
+register_hcu_ci(
+    job="accuracy-gfx936",
+    target="tests/kernels/test_vision_bias_residual_kernel.py",
+    est_time=10,
+)
+register_hcu_ci(
+    job="accuracy-gfx936",
+    target="tests/kernels/test_vision_bias_rotary_kernel.py",
+    est_time=10,
+)
+register_hcu_ci(
+    job="accuracy-gfx936",
+    target="tests/kernels/test_vision_fc2_padding_kernel.py",
+    est_time=90,
+)
+register_hcu_ci(
+    job="accuracy-gfx936",
+    target="tests/kernels/test_vision_gelu_quant.py",
+    est_time=10,
+)
+register_hcu_ci(
+    job="accuracy-gfx936",
+    target="tests/kernels/test_vision_gelu_split_layout.py",
+    est_time=10,
+)
+register_hcu_ci(
+    job="accuracy-gfx936",
+    target="tests/kernels/test_vision_layer_norm_quant_kernel.py",
+    est_time=10,
+)
+register_hcu_ci(
+    job="accuracy-gfx936",
+    target="tests/kernels/test_vision_strided_rotary_kernel.py",
+    est_time=10,
+)
+register_hcu_ci(
+    job="accuracy-gfx936",
     target="tests/kernels/test_kimi_k3_kda_checkpoints_numeric.py",
     est_time=180,
 )

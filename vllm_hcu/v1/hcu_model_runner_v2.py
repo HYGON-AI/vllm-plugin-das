@@ -306,6 +306,11 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
 
         refresh_hcu_w4a8_scale_caches(self.get_model())
         refresh_grouped_w4a16_scale_caches(self.get_model(), previous_grouped_owners)
+        from vllm_hcu.ops.vision_padded_linear import (
+            refresh_vision_padded_weight_caches,
+        )
+
+        refresh_vision_padded_weight_caches(self.get_model())
 
     @property
     def pcp_manager_cls(self):
