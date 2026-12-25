@@ -33,7 +33,6 @@ def direct_attention(base):
                     joined[:, :, 512:].copy_(q[:, :, 192:])
                     result, _ = self.impl.forward_mqa(joined, kv_cache, attn_metadata, self)
                     self._v_up_proj(result, out=output)
-                    logger.info_once('HY4 direct D576 query active')
                     return output
             return super().forward_impl(q, kv_c_normed, k_pe, kv_cache,
                                         attn_metadata, output, *args, **kwargs)
