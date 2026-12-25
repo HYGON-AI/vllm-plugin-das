@@ -19,12 +19,13 @@ logger = logging.getLogger("vllm.hcu_das_ipc_agrs")
 
 
 def _default_lib_path() -> Path:
-    return Path(
-        os.environ.get(
-            "VLLM_HCU_IPC_AGRS_LIB",
-            "~/.local/lib/vllm-hcu/libipc_agrs_v1.so",
-        )
-    ).expanduser()
+    override = os.environ.get("VLLM_HCU_IPC_AGRS_LIB")
+    if override is not None:
+        return Path(override).expanduser()
+    packaged = Path(__file__).resolve().parent / "_gfx936" / "libipc_agrs_v1.so"
+    if packaged.is_file():
+        return packaged
+    return Path("~/.local/lib/vllm-hcu/libipc_agrs_v1.so").expanduser()
 
 
 @functools.lru_cache(maxsize=1)
