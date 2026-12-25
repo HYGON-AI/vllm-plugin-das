@@ -14,7 +14,6 @@ fatal.  A process restart is the supported way to obtain a fresh import graph.
 
 from __future__ import annotations
 
-import builtins
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -22,14 +21,12 @@ import importlib.util
 import sys
 import threading
 from collections.abc import Iterator, Sequence
-from concurrent.futures import CancelledError as FutureCancelledError
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from types import ModuleType
 from typing import Callable, Literal
 
-from ._diagnostics import check_failure, display_path, import_target
 from .runtime_state import PATCH_REGISTRY, LatchedPatchError, PatchRegistry, PatchStatus
 
 
@@ -37,12 +34,6 @@ ModuleCallback = Callable[[ModuleType], None]
 ModuleFactory = Callable[[], ModuleType]
 ModuleReplacement = str | ModuleType | ModuleFactory
 LateReplacementPolicy = Literal["fail", "replace"]
-
-
-def _cancelled_probe(exc: BaseException) -> bool:
-    if isinstance(exc, getattr(builtins, "ExceptionGroup", ())):
-        return all(_cancelled_probe(child) for child in exc.exceptions)
-    return isinstance(exc, FutureCancelledError)
 
 
 class ImportAction(str, Enum):
@@ -69,7 +60,7 @@ class OptionalPatchUnavailable(RuntimeError):
     def __init__(self, reason: str) -> None:
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("optional patch reason must be a non-empty string")
-        super().__init__(display_path(reason.strip()))
+        super().__init__(reason.strip())
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,14 +104,9 @@ class _PostLoadLoader(importlib.abc.Loader):
         self._delegate = delegate
 
     def create_module(self, spec: importlib.machinery.ModuleSpec) -> ModuleType | None:
-        try:
-            if self._delegate is not None and hasattr(self._delegate, "create_module"):
-                return self._delegate.create_module(spec)  # type: ignore[no-any-return]
-            return None
-        except BaseException as exc:
-            self._coordinator._module_load_failed(self._fullname, exc)
-            check_failure(exc)
-            raise
+        if self._delegate is not None and hasattr(self._delegate, "create_module"):
+            return self._delegate.create_module(spec)  # type: ignore[no-any-return]
+        return None
 
     def exec_module(self, module: ModuleType) -> None:
         try:
@@ -128,7 +114,6 @@ class _PostLoadLoader(importlib.abc.Loader):
                 self._delegate.exec_module(module)
         except BaseException as exc:
             self._coordinator._module_load_failed(self._fullname, exc)
-            check_failure(exc)
             raise
         self._coordinator._module_loaded(self._fullname, module)
 
@@ -179,10 +164,10 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         if not isinstance(module_name, str) or not module_name:
             raise ValueError("module_name must be a non-empty absolute module name")
         if module_name.startswith(".") or module_name.endswith("."):
-            raise ValueError(f"relative or incomplete module name is not allowed: {display_path(module_name)!r}")
+            raise ValueError(f"relative or incomplete module name is not allowed: {module_name!r}")
         parts = module_name.split(".")
         if any(not part.isidentifier() for part in parts):
-            raise ValueError(f"invalid exact module name: {display_path(module_name)!r}")
+            raise ValueError(f"invalid exact module name: {module_name!r}")
         return module_name
 
     def install(self) -> None:
@@ -216,7 +201,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             if replacement is not None:
                 if replacement.late_policy == "fail":
                     error = LateModuleReplacementError(
-                        f"cannot replace already imported module {display_path(module_name)!r}; "
+                        f"cannot replace already imported module {module_name!r}; "
                         "the module loaded between HCU registration and coordinator install"
                     )
                     self._registry.mark_failed(replacement.patch_id, error)
@@ -338,7 +323,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         if loaded is not _MISSING:
             if late_policy == "fail":
                 error = LateModuleReplacementError(
-                    f"cannot replace already imported module {display_path(entry.module_name)!r}; "
+                    f"cannot replace already imported module {entry.module_name!r}; "
                     "register this replacement during platform plugin initialization"
                 )
                 self._registry.mark_failed(entry.patch_id, error)
@@ -369,8 +354,8 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             if applied_entry is not None:
                 entry = applied_entry
                 message = (
-                    f"reload of {display_path(fullname)!r} is blocked because HCU patch "
-                    f"{display_path(entry.patch_id)!r} is already applied; reload could discard "
+                    f"reload of {fullname!r} is blocked because HCU patch "
+                    f"{entry.patch_id!r} is already applied; reload could discard "
                     "a wrapper or register a custom op twice"
                 )
                 return importlib.util.spec_from_loader(
@@ -389,8 +374,8 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                     fullname,
                     _BlockedLoader(
                         LatchedPatchError,
-                        f"re-entrant import of {display_path(fullname)!r} blocked while HCU patch "
-                        f"{display_path(entry.patch_id)!r} is applying",
+                        f"re-entrant import of {fullname!r} blocked while HCU patch "
+                        f"{entry.patch_id!r} is applying",
                     ),
                     origin=f"vllm-hcu applying patch:{entry.patch_id}",
                 )
@@ -404,7 +389,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                     fullname,
                     _BlockedLoader(
                         LatchedPatchError,
-                        f"import blocked by failed HCU patch {display_path(entry.patch_id)!r}: "
+                        f"import blocked by failed HCU patch {entry.patch_id!r}: "
                         f"{record.failure_reason or 'unknown failure'}",
                     ),
                     origin=f"vllm-hcu failed patch:{entry.patch_id}",
@@ -424,16 +409,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             if entry.action is ImportAction.CALLBACK
         ):
             return None
-        try:
-            spec = self._find_delegate_spec(fullname, path, target)
-        except BaseException as exc:
-            # A cancelled probe ran neither the loader nor the patch callback.
-            # Still sanitize mixed groups without latching a control signal.
-            if isinstance(exc, Exception) and not _cancelled_probe(exc):
-                self._module_load_failed(fullname, exc)
-            if isinstance(exc, (Exception, getattr(builtins, "BaseExceptionGroup", ()))):
-                check_failure(exc)
-            raise
+        spec = self._find_delegate_spec(fullname, path, target)
         if spec is None:
             return None
         spec.loader = _PostLoadLoader(self, fullname, spec.loader)
@@ -483,8 +459,8 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         with self._lock:
             try:
                 entry = self._entries[patch_id]
-            except KeyError:
-                raise KeyError(f"unknown import registration {display_path(patch_id)!r}") from None
+            except KeyError as exc:
+                raise KeyError(f"unknown import registration {patch_id!r}") from exc
             entry.feature_enabled = enabled
             self._registry.set_feature_enabled(patch_id, enabled)
             return self._view(entry)
@@ -528,7 +504,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             if existing is not None:
                 if not self._same_registration(existing, entry):
                     raise ValueError(
-                        f"conflicting import registration for patch {display_path(entry.patch_id)!r}"
+                        f"conflicting import registration for patch {entry.patch_id!r}"
                     )
                 self._raise_if_failed(existing)
                 if existing.feature_enabled != entry.feature_enabled:
@@ -542,8 +518,8 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                     other = self._entries[patch_id]
                     if other.action is ImportAction.REPLACEMENT:
                         raise ValueError(
-                            f"module {display_path(entry.module_name)!r} already has replacement "
-                            f"{display_path(other.patch_id)!r}"
+                            f"module {entry.module_name!r} already has replacement "
+                            f"{other.patch_id!r}"
                         )
             self._registry.declare(entry.patch_id, entry.targets)
             self._registry.set_feature_enabled(
@@ -557,7 +533,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         record = self._registry.get(entry.patch_id)
         if record is not None and record.status is PatchStatus.FAILED:
             raise LatchedPatchError(
-                f"patch {display_path(entry.patch_id)!r} previously failed: "
+                f"patch {entry.patch_id!r} previously failed: "
                 f"{record.failure_reason or 'unknown failure'}"
             )
 
@@ -644,7 +620,6 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             return
         except BaseException as exc:
             self._registry.mark_failed(entry.patch_id, exc)
-            check_failure(exc)
             raise
         self._registry.mark_applied(
             entry.patch_id,
@@ -657,7 +632,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         if record is not None and record.status is PatchStatus.APPLIED:
             if entry.replacement_module is None:
                 error = RuntimeError(
-                    f"replacement {display_path(entry.patch_id)!r} is applied but its module reference is missing"
+                    f"replacement {entry.patch_id!r} is applied but its module reference is missing"
                 )
                 raise LatchedPatchError(str(error))
             return entry.replacement_module
@@ -667,7 +642,6 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             module = self._resolve_replacement(entry.payload)
         except BaseException as exc:
             self._registry.mark_failed(entry.patch_id, exc)
-            check_failure(exc)
             raise
         entry.previous_module = _MISSING
         entry.replacement_module = module
@@ -695,7 +669,6 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                 sys.modules[entry.module_name] = replacement
         except BaseException as exc:
             self._registry.mark_failed(entry.patch_id, exc)
-            check_failure(exc)
             raise
         self._registry.mark_applied(
             entry.patch_id,
@@ -724,14 +697,14 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                 entry = self._entries[patch_id]
                 if entry.action is ImportAction.REPLACEMENT:
                     return entry
-        raise ImportError(f"no HCU replacement registered for {display_path(fullname)!r}")
+        raise ImportError(f"no HCU replacement registered for {fullname!r}")
 
     @staticmethod
     def _resolve_replacement(replacement: ModuleReplacement) -> ModuleType:
         if isinstance(replacement, ModuleType):
             module = replacement
         elif isinstance(replacement, str):
-            module = import_target(replacement)
+            module = importlib.import_module(replacement)
         else:
             module = replacement()
         if not isinstance(module, ModuleType):

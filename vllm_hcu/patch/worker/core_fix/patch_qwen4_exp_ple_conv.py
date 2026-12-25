@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import importlib
 import inspect
 from types import ModuleType
 
@@ -13,17 +14,15 @@ import torch
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_hcu.platforms.envs import custom_ops_enabled
 
-from ..._diagnostics import check_failure, import_target
 from ._common import PatchCompatibilityError, require_class
 
 TARGET_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
-REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.ple_layer"
+REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.amd.ple_layer"
 PATCH_ID = "worker.core_fix.qwen4_exp.ple_depthwise_conv1d"
 _MARKER = "_vllm_hcu_qwen4_exp_ple_conv_applied"
 _WRAPPER = "_vllm_hcu_qwen4_exp_ple_fallback_wrapper"
 _NGRAM_WRAPPER = "_vllm_hcu_qwen4_exp_ple_ngram_wrapper"
 _NGRAM_OP_REGISTERED = False
-_NGRAM_OP = "qwen4_exp_amd_ple_ngram_embedding"
 
 
 def _single_int(value) -> int | None:
@@ -115,11 +114,11 @@ def _run_ngram_embedding(
     output: torch.Tensor,
     layer_name: str,
 ) -> None:
-    try:
-        getattr(torch.ops.vllm, _NGRAM_OP)(ngram_ids, output, layer_name)
-    except Exception as exc:
-        check_failure(exc)
-        raise
+    torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding(
+        ngram_ids,
+        output,
+        layer_name,
+    )
 
 
 def _run_fused_ngram_forward(
@@ -249,7 +248,7 @@ def _run_ple_ngram_custom_op(
 
 def _load_ple_module(module: ModuleType | None) -> ModuleType:
     if module is None:
-        module = import_target(TARGET_MODULE)
+        module = importlib.import_module(TARGET_MODULE)
     if module.__name__ not in (TARGET_MODULE, REPLACEMENT_MODULE):
         raise PatchCompatibilityError(
             f"expected module {TARGET_MODULE} or {REPLACEMENT_MODULE}, "
