@@ -41,6 +41,51 @@ def test_glm_pd_admission(pcp, dp, role, monkeypatch):
             assert pd_role(cfg) is None
 
 
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("case", [
+    "valid", "no_mtp", "missing", "shared_only", "unbound", "native", "target",
+])
+def test_pd_kpool_binding_before_install(monkeypatch, role, case):
+    import sys
+    from hcu_vllm_das import glm_pd_profile, glm_state
+    from hcu_vllm_das.glm5next_kpool_activation import _pd_loaded
+
+    class CorePool:
+        pass
+
+    class Pool(CorePool):
+        def _pd_forward(self):
+            pass
+
+    impl = NS(HcuGlm5NextKpool=Pool, native=NS(SparseAttnIndexerKpool=CorePool))
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.glm5next_kpool", impl)
+    monkeypatch.setattr(glm_pd_profile, "pd_role", lambda cfg: role)
+    installed = []
+    monkeypatch.setattr(glm_state, "install", installed.append)
+    shared, own = Pool(), Pool()
+    target = NS(modules=lambda: [shared])
+    layers = [shared, own]
+    if case == "shared_only":
+        layers.pop()
+    elif case == "unbound":
+        own._pd_forward = None
+    elif case == "native":
+        layers.append(CorePool())
+    elif case == "target":
+        shared._pd_forward = None
+    draft = None if case in ("missing", "no_mtp") else NS(modules=lambda: layers)
+    runner = NS(get_model=lambda: target, get_draft_model=lambda: draft)
+    spec = None if case == "no_mtp" else NS(method="mtp")
+    ctx = NS(worker=NS(model_runner=runner), vllm_config=NS(speculative_config=spec))
+    if case in ("valid", "no_mtp"):
+        _pd_loaded(ctx)
+        assert installed == ([runner] if role == "kv_producer" else [])
+    else:
+        with pytest.raises(RuntimeError, match="target" if case == "target" else "draft"):
+            _pd_loaded(ctx)
+        assert not installed
+
+
 def test_other_workers_do_not_install_pd_hooks():
     from hcu_vllm_das.glm5next_kpool_activation import _pd_applies
     assert not _pd_applies(NS(load_dummy_weights=True))

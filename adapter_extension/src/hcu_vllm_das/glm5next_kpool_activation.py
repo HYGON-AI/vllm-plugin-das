@@ -83,12 +83,26 @@ def _pd_loaded(context):
     role = pd_role(context.vllm_config)
     if not role:
         return
-    from .glm5next_kpool import HcuGlm5NextKpool
+    from .glm5next_kpool import HcuGlm5NextKpool, native
 
     runner = context.worker.model_runner
-    layers = [m for m in runner.get_model().modules() if isinstance(m, HcuGlm5NextKpool)]
-    if not layers or not all(m._pd_forward is not None for m in layers):
-        raise RuntimeError("GLM P/D KPool binding incomplete")
+    target = runner.get_model()
+    draft = runner.get_draft_model()
+    spec = getattr(context.vllm_config, "speculative_config", None)
+    if draft is None and getattr(spec, "method", None) == "mtp":
+        raise RuntimeError("GLM P/D MTP draft model missing")
+
+    # Shared target layers cannot establish coverage for the MTP indexer.
+    seen = set()
+    for name, model in (("target", target), ("draft", draft)):
+        if name == "draft" and model is None:
+            continue
+        layers = [m for m in model.modules()
+                  if isinstance(m, native.SparseAttnIndexerKpool) and id(m) not in seen]
+        if not layers or any(not isinstance(m, HcuGlm5NextKpool)
+                             or not callable(getattr(m, "_pd_forward", None)) for m in layers):
+            raise RuntimeError(f"GLM P/D KPool binding incomplete for {name}")
+        seen.update(map(id, layers))
     if role == "kv_producer":
         from .glm_state import install
         install(runner)
