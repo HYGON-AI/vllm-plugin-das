@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Size AMD DeepSeek-V4 ragged SWA buffers for non-causal DSpark blocks."""
+"""Size HCU DeepSeek-V4 ragged SWA buffers for non-causal DSpark blocks."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from ._common import (
 )
 
 TARGET_MODULE = "vllm.models.deepseek_v4.amd.rocm"
-PATCH_ID = "worker.core_fix.deepseek_v4_hcu.dspark_ragged_swa_capacity"
+PATCH_ID = "worker.core_fix.deepseek_v4_amd.dspark_ragged_swa_capacity"
 _MARKER = "_vllm_hcu_dspark_ragged_swa_capacity_applied"
 _INIT_WRAPPER_MARKER = "_vllm_hcu_dspark_ragged_builder_init_wrapper"
 _COPY_WRAPPER_MARKER = "_vllm_hcu_dspark_ragged_copy_wrapper"
