@@ -484,6 +484,39 @@ def _page_view(cache: torch.Tensor) -> tuple[torch.Tensor, int | None]:
     return view, ratio
 
 
+def _native_pa_views_supported(
+    key: torch.Tensor, key_ratio: int | None, value: torch.Tensor, value_ratio: int | None,
+) -> bool:
+    """Dense virtual views include all gaps between physical K/V pages."""
+    if key_ratio != value_ratio:
+        raise ValueError("HCU PA requires K and V to have the same page stride")
+    return key_ratio is not None and max(
+        key.numel() * key.element_size(), value.numel() * value.element_size(),
+    ) <= torch.iinfo(torch.int32).max
+
+
+def _native_pa_table(block_table: torch.Tensor, ratio: int | None) -> torch.Tensor:
+    if ratio is not None and ratio != 1:
+        block_table = block_table * ratio
+    return block_table.contiguous()
+
+
+def prepare_native_pa_pages(
+    key_cache: torch.Tensor, value_cache: torch.Tensor, block_table: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+    """Check the full cache span, optionally preparing virtual IDs for PA.
+
+    Pack-only callers pass no table. Their kernel consumes the original cache
+    strides and logical page IDs, but must satisfy the same address limit.
+    """
+    key, key_ratio = _page_view(key_cache)
+    value, value_ratio = _page_view(value_cache)
+    if not _native_pa_views_supported(key, key_ratio, value, value_ratio):
+        return None
+    table = None if block_table is None else _native_pa_table(block_table, key_ratio)
+    return key, value, table
+
+
 def _run_stride_aware_paged_attention(arguments: dict[str, Any]) -> Any:
     """Use Core's stride-aware FP8 kernel without copying the allocated cache."""
     from vllm.v1.attention.ops.triton_unified_attention import unified_attention
@@ -714,11 +747,7 @@ def run_paged_attention(
     arguments = dict(kwargs)
     key, key_ratio = _page_view(arguments["k"])
     value, value_ratio = _page_view(arguments["v"])
-    if key_ratio != value_ratio:
-        raise ValueError("HCU PA requires K and V to have the same page stride")
-    if key_ratio is None or max(
-        key.numel() * key.element_size(), value.numel() * value.element_size(),
-    ) > torch.iinfo(torch.int32).max:
+    if not _native_pa_views_supported(key, key_ratio, value, value_ratio):
         # Virtual pages double the addressable span for fused K/V storage.
         # Avoid the vendor's signed-32-bit indexing limit and never copy the
         # full cache. LSE consumers need the bounded B16 varlen composition;
@@ -728,10 +757,7 @@ def run_paged_attention(
         return _run_stride_aware_paged_attention(kwargs)
     arguments.update(k=key, v=value)
 
-    block_table = arguments["block_table"]
-    if key_ratio is not None and key_ratio != 1:
-        block_table = block_table * key_ratio
-    arguments["block_table"] = block_table.contiguous()
+    arguments["block_table"] = _native_pa_table(arguments["block_table"], key_ratio)
 
     for name in (
         "q",
