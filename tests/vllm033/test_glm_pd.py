@@ -109,3 +109,72 @@ def test_pcp_indexer_restores_then_localizes(monkeypatch, mode):
     manager.draft_prefill_batch = None
     expected = [[4], [9]] if mode == "mtp" else [[4], [11]]
     assert idx.forward(x, x, torch.arange(2), None).tolist() == expected
+
+
+@pytest.mark.parametrize("failure", ["coverage", "mla", "forward", "owner"])
+def test_pcp_install_failure_is_retryable(monkeypatch, failure):
+    from hcu_vllm_das import glm_state as state
+
+    class Kda:
+        def forward(self, hidden, positions):
+            return hidden
+
+        def get_attn_backend(self):
+            return None
+
+    class Index:
+        def forward(self, *args):
+            return args
+
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "forward" and fault == "forward":
+                raise RuntimeError("forward assignment failed")
+
+    class MLA:
+        use_pcp = True
+
+        def update_kv_cache(self):
+            pass
+
+    class Runner(NS):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "_glm_pcp_owner" and fault == "owner":
+                raise RuntimeError("owner assignment failed")
+
+    monkeypatch.setattr(state, "MambaHybridModelState", NS)
+    monkeypatch.setattr(state, "Glm5NextLinearAttention", Kda)
+    monkeypatch.setattr(state, "Indexer", Index)
+    monkeypatch.setattr(state, "MLAAttention", MLA)
+    monkeypatch.setattr(state, "backend", lambda base: base)
+    fault = failure
+    kda, idx = Kda(), Index()
+    layers = [kda, idx]
+    if fault == "coverage":
+        layers.pop()
+    if fault == "mla":
+        mla = MLA()
+        mla.update_kv_cache = kda.forward
+        layers.append(mla)
+    model = NS(modules=lambda: layers)
+    hooks = NS(prepare_attn=object(), preprocess_state=None)
+    runner = Runner(pcp_manager=NS(pcp_world_size=8), model_state=hooks,
+                    get_model=lambda: model, get_draft_model=lambda: None)
+    before = vars(hooks).copy()
+    with pytest.raises(RuntimeError, match={
+        "coverage": "Incomplete GLM PCP", "mla": "Unexpected PCP MLA",
+        "forward": "forward assignment failed", "owner": "owner assignment failed",
+    }[fault]):
+        state.install(runner)
+    assert vars(hooks) == before
+    assert not vars(kda) and not vars(idx)
+    assert not hasattr(runner, "_glm_pcp_owner")
+
+    fault = None
+    layers[:] = [kda, idx]
+    state.install(runner)
+    first = (hooks.prepare_attn, hooks.preprocess_state, kda.forward, idx.forward)
+    state.install(runner)
+    assert runner._glm_pcp_owner is model
+    assert first == (hooks.prepare_attn, hooks.preprocess_state, kda.forward, idx.forward)

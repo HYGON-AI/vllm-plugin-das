@@ -46,14 +46,15 @@ def gather_latent(kv, pe, slots, decode, use_pcp, pcp_shard_decode_requests=Fals
     return full, pe.new_empty((full.shape[0], *pe.shape[1:])), mapping
 
 def install(runner):
-    if getattr(runner, "_glm_pcp_owner", None) is runner.get_model():
+    model = runner.get_model()
+    if getattr(runner, "_glm_pcp_owner", None) is model:
         return
     manager=runner.pcp_manager
     state=runner.model_state
     if not isinstance(state,MambaHybridModelState) or manager.pcp_world_size!=8:
         raise RuntimeError(f"GLM PCP requires MambaHybridModelState, got {type(state)}")
     # Validate the draft before replacing any model-state hooks.
-    target = list(runner.get_model().modules())
+    target = list(model.modules())
     seen = {id(m) for m in target}
     draft = runner.get_draft_model()
     extra = []
@@ -88,8 +89,7 @@ def install(runner):
         extra=original(batch,cudagraph_mode,tables,slots,glob,kv_cache_config,**kw)
         if result.keys() & extra.keys():raise RuntimeError("Overlapping GLM PCP metadata")
         return {**result,**extra}
-    state.prepare_attn=prepare
-    state.preprocess_state=preprocess
+
     def wrap_kda(fn):
         def forward(hidden_states,positions):
             if batch is None:return fn(hidden_states,positions)
@@ -108,24 +108,48 @@ def install(runner):
             layer.topk_indices_buffer[:len(rows)].copy_(rows)
             return layer.topk_indices_buffer
         return forward
-    counts=[0,0]
-    for layer in target+extra:
+    # Build every replacement before publishing any of them. A validation
+    # failure must leave the original methods available for a later retry.
+    changes = [(state, "prepare_attn", prepare), (state, "preprocess_state", preprocess)]
+    counts = [0, 0]
+    for layer in target + extra:
         if isinstance(layer, MLAAttention) and layer.use_pcp:
-            if layer.update_kv_cache.__func__ is not MLAAttention.update_kv_cache:
+            if getattr(layer.update_kv_cache, "__func__", None) is not MLAAttention.update_kv_cache:
                 raise RuntimeError("Unexpected PCP MLA update owner")
-            layer.update_kv_cache = bind_native(MLAAttention.update_kv_cache,
-                {"maybe_gather_mla_latent_cache_inputs": gather_latent}).__get__(layer)
-        if isinstance(layer,Glm5NextLinearAttention):
-            cls=backend(layer.get_attn_backend())
-            layer.get_attn_backend=lambda cls=cls:cls
-            layer.forward=wrap_kda(layer.forward)
-            counts[0]+=1
-        elif isinstance(layer,Glm5NextIndexerCache):
-            cls=index_backend(layer.get_attn_backend())
-            layer.get_attn_backend=lambda cls=cls:cls
-        elif isinstance(layer,Indexer):
-            layer.forward=wrap_idx(layer,layer.forward,id(layer) not in seen)
-            counts[1]+=1
-    if not all(counts):raise RuntimeError(f"Incomplete GLM PCP layer coverage {counts}")
-    runner._glm_pcp_owner = runner.get_model()
+            update = bind_native(
+                MLAAttention.update_kv_cache,
+                {"maybe_gather_mla_latent_cache_inputs": gather_latent},
+            ).__get__(layer)
+            changes.append((layer, "update_kv_cache", update))
+        if isinstance(layer, Glm5NextLinearAttention):
+            cls = backend(layer.get_attn_backend())
+            changes.append((layer, "get_attn_backend", lambda cls=cls: cls))
+            changes.append((layer, "forward", wrap_kda(layer.forward)))
+            counts[0] += 1
+        elif isinstance(layer, Glm5NextIndexerCache):
+            cls = index_backend(layer.get_attn_backend())
+            changes.append((layer, "get_attn_backend", lambda cls=cls: cls))
+        elif isinstance(layer, Indexer):
+            changes.append((layer, "forward", wrap_idx(layer, layer.forward, id(layer) not in seen)))
+            counts[1] += 1
+    if not all(counts):
+        raise RuntimeError(f"Incomplete GLM PCP layer coverage {counts}")
+
+    changes.append((runner, "_glm_pcp_owner", model))
+    # Snapshot instance overrides, not bound class methods. Record before
+    # setattr in case a custom setter writes the value and then raises.
+    missing = object()
+    undo = []
+    try:
+        for obj, name, value in changes:
+            attrs = vars(obj)
+            undo.append((attrs, name, attrs.get(name, missing)))
+            setattr(obj, name, value)
+    except BaseException:
+        for attrs, name, previous in reversed(undo):
+            if previous is missing:
+                attrs.pop(name, None)
+            else:
+                attrs[name] = previous
+        raise
     logger.debug("GLM PCP ordered layers: KDA=%d indexer=%d", *counts)
