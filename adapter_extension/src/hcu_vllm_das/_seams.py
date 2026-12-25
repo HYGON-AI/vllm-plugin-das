@@ -139,6 +139,12 @@ def _dsv4_slimquant_config_provider():
     return HcuDSV4SlimQuantConfig
 
 
+def _glm5next_pd_provider():
+    from .quantization.glm5next_pd import Glm5NextPDConfig
+
+    return Glm5NextPDConfig
+
+
 def _dsv4_channel_fp8_config_provider():
     from .quantization.dsv4_channel_fp8 import HcuDSV4ChannelFP8Config
 
@@ -229,6 +235,7 @@ def bind_ct_w4a8() -> None:
     if callable(additional):
         additional('hcu_hy4_ct_w4a8', _hy4_ct_w4a8_config_provider)
         additional('hcu_hy4_channel_fp8', _hy4_channel_fp8_config_provider)
+        additional('hcu_glm5next_pd_channel_fp8', _glm5next_pd_provider)
         from importlib.util import find_spec
 
         # Each model PR can be installed independently; providers stay lazy.
