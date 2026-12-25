@@ -409,3 +409,43 @@ def test_normal_pool_private_metadata(monkeypatch, mode, saved_lanes):
         assert scores[-1, :, 0].tolist() == [17, 18, 19, 20]
     else:
         assert insert is None
+
+
+@pytest.mark.parametrize("ring", [4, 8])
+@pytest.mark.parametrize("start", [0, 2, 6, 7, 10])
+def test_prefill_tail_ring(ring, start):
+    # One complete request, 12 resumed tokens on block 1, then padding.
+    # Uncommitted draft lanes in the tail must lose to recomputed rows.
+    tail = torch.full((2, 2, ring, 128), -999.)
+    base = start - start % 4
+    for pos in range(base, start):
+        tail[1, 0, pos % ring] = pos
+        tail[1, 1, pos % ring] = pos + 100
+    positions = torch.arange(start, start + 12)
+    slots = torch.cat((torch.arange(4), ring + positions % ring, torch.tensor([-1])))
+    mapping = torch.full_like(slots, -1)
+    mapping[3] = 0
+    mapping[7 - start % 4:16:4] = torch.arange(1, 4)
+    mapping[-1] = 4  # Invalid tail slot must suppress this write.
+    rows = torch.cat((torch.arange(40, 44), positions, torch.tensor([-1])))
+    keys = rows.float()[:, None].expand(-1, 128).contiguous()
+    writer = Mock()
+    owner._insert(keys, keys + 100, None, None, mapping, 4, 128, False,
+                  tail=tail, tail_slots=slots, writer=writer)
+    writer.assert_called_once()
+    mask = writer.call_args.kwargs["write_mask"]
+    assert mapping[mask].tolist() == [0, 1, 2, 3]
+    expected = torch.cat((torch.arange(40, 44), torch.arange(base, base + 12)))
+    expected = expected.float().view(4, 4, 1).expand(-1, -1, 128)
+    actual_keys, actual_gates = writer.call_args.args[1:3]
+    assert torch.equal(actual_keys[mask], expected)
+    assert torch.equal(actual_gates[mask], expected + 100)
+
+
+@pytest.mark.parametrize("ring", [0, 2, 6])
+def test_invalid_tail_ring(ring):
+    rows = torch.zeros(4, 128)
+    slots = torch.arange(4)
+    with pytest.raises(ValueError, match="tail"):
+        owner._insert(rows, rows, None, None, slots, 4, 128, False,
+                      tail=torch.empty(1, 2, ring, 128), tail_slots=slots, writer=Mock())

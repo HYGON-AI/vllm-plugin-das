@@ -64,15 +64,21 @@ def _insert(k, gate_score, ape, kv_cache, slot_mapping, kpool, head_dim, round_s
     # A completion can be the first token of ANY request in a mixed batch.
     # Match both owner and ring offset; missing lanes come from that request's
     # previous prefill, before Core seeds the tail for the next step.
-    if tail.shape[2] != kpool or tail_slots.shape != slot_mapping.shape:
-        raise ValueError("GLM5Next Kpool requires a one-pool tail per request")
+    ring = tail.shape[2]
+    if kpool <= 0 or ring < kpool or ring % kpool or tail_slots.shape != slot_mapping.shape:
+        raise ValueError("GLM5Next Kpool requires whole pools in each tail and matching slots")
     lane = torch.arange(kpool, device=k.device)
     row = torch.arange(k.shape[0], device=k.device)[:, None] + lane - (kpool - 1)
     index = row.clamp_min(0)
-    block = tail_slots.clamp_min(0).long() // kpool
-    local = (row >= 0) & (tail_slots[index] == block[:, None] * kpool + lane)
-    keys = torch.where(local[..., None], k[index], tail[block, 0])
-    gates = torch.where(local[..., None], gate_score[index], tail[block, 1])
+    # MTP reserves multiple pools per physical block. Gather only the pool
+    # containing this token, including after a wrap or draft rejection.
+    slots = tail_slots.clamp_min(0).long()
+    block = slots[:, None] // ring
+    pool_slots = (slots - slots % kpool)[:, None] + lane
+    offsets = pool_slots % ring
+    local = (row >= 0) & (tail_slots[index] == pool_slots)
+    keys = torch.where(local[..., None], k[index], tail[block, 0, offsets])
+    gates = torch.where(local[..., None], gate_score[index], tail[block, 1, offsets])
     if writer is None:
         writer = native.kpool_ops.kpool_compress_and_write_cache
     writer(
