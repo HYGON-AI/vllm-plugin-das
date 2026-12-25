@@ -52,7 +52,8 @@ def test_nope_preserves_empty_rope_width(monkeypatch, count):
     assert mapping is slots
 
 
-def test_mtp_indexer_restores_then_localizes(monkeypatch):
+@pytest.mark.parametrize("mode", ["target", "mtp", "missing", "empty"])
+def test_pcp_indexer_restores_then_localizes(monkeypatch, mode):
     import torch
     from hcu_vllm_das import glm_state as state
 
@@ -72,8 +73,10 @@ def test_mtp_indexer_restores_then_localizes(monkeypatch):
     kda.get_attn_backend = lambda: None
     idx = Index()
     idx.topk_indices_buffer = torch.zeros(2, 1, dtype=torch.long)
-    target = NS(modules=lambda: [kda])
-    draft = NS(modules=lambda: [idx])
+    target = NS(modules=lambda: [kda, idx] if mode == "target" else [kda])
+    draft = NS(modules=lambda: [idx] if mode == "mtp" else [])
+    if mode in ("target", "missing"):
+        draft = None
     local = object()
     batch = NS(positions=torch.arange(4), idx_mapping=None, num_reqs_after_padding=1, num_tokens=4)
     manager = NS(pcp_world_size=8, _local_batch=local, global_batch=batch,
@@ -84,10 +87,18 @@ def test_mtp_indexer_restores_then_localizes(monkeypatch):
     model_state = NS(prepare_attn=lambda *a, **kw: {}, preprocess_state=None)
     runner = NS(pcp_manager=manager, model_state=model_state, get_model=lambda: target,
                 get_draft_model=lambda: draft, req_states=NS(num_computed_tokens=NS(gpu=None)))
+    runner.vllm_config = NS(speculative_config=None if mode == "target" else NS(method="mtp"))
+    if mode in ("missing", "empty"):
+        original = model_state.prepare_attn
+        with pytest.raises(RuntimeError, match="Expected GLM MTP" if mode == "missing" else "No draft indexer"):
+            state.install(runner)
+        assert model_state.prepare_attn is original
+        return
     state.install(runner)
     state.install(runner)
     model_state.prepare_attn(local, None, None, None, [], None)
     x = torch.tensor([[2], [4]])
     assert idx.forward(x, x, torch.arange(2), None).tolist() == [[4], [11]]
     manager.draft_prefill_batch = None
-    assert idx.forward(x, x, torch.arange(2), None).tolist() == [[4], [9]]
+    expected = [[4], [9]] if mode == "mtp" else [[4], [11]]
+    assert idx.forward(x, x, torch.arange(2), None).tolist() == expected

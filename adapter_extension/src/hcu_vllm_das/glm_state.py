@@ -48,6 +48,17 @@ def install(runner):
     state=runner.model_state
     if not isinstance(state,MambaHybridModelState) or manager.pcp_world_size!=8:
         raise RuntimeError(f"GLM PCP requires MambaHybridModelState, got {type(state)}")
+    # Validate the draft before replacing any model-state hooks.
+    target = list(runner.get_model().modules())
+    seen = {id(m) for m in target}
+    draft = runner.get_draft_model()
+    extra = []
+    if draft is not None:
+        extra = [m for m in draft.modules() if id(m) not in seen]
+        if not any(isinstance(m, Indexer) for m in extra):
+            raise RuntimeError("No draft indexer")
+    elif getattr(getattr(runner, "vllm_config", None), "speculative_config", None) is not None:
+        raise RuntimeError("Expected GLM MTP")
     original=state.prepare_attn
     pre=state.preprocess_state
     batch=None
@@ -94,12 +105,6 @@ def install(runner):
             return layer.topk_indices_buffer
         return forward
     counts=[0,0]
-    target=list(runner.get_model().modules())
-    draft=runner.get_draft_model()
-    if draft is None:raise RuntimeError("Expected GLM MTP")
-    seen={id(m) for m in target}
-    extra=[m for m in draft.modules() if id(m) not in seen]
-    if not any(isinstance(m,Indexer) for m in extra):raise RuntimeError("No draft indexer")
     for layer in target+extra:
         if isinstance(layer, MLAAttention) and layer.use_pcp:
             if layer.update_kv_cache.__func__ is not MLAAttention.update_kv_cache:
