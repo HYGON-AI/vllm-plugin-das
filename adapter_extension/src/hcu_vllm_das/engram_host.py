@@ -194,12 +194,17 @@ def allocate_mapped(nbytes):
 
 
 def allocate_table(table, allocator=allocate_registered):
-    """Return native FP8/E8M0 views of one mapped private allocation."""
+    """Return weight and scale views of one mapped private allocation."""
     scale_dim = table.dim // table.block_size
-    weight_bytes = table.part_num_embeddings * table.dim
-    table._packed = allocator(weight_bytes + table.part_num_embeddings * scale_dim)
-    weight = table._packed[:weight_bytes].view(torch.float8_e4m3fn).view(-1, table.dim)
-    scales = table._packed[weight_bytes:].view(-1, scale_dim)
+    if getattr(table, "_hcu_int4", False):
+        width, data_type, scale_type = table.dim // 8, torch.int32, torch.bfloat16
+    else:
+        width, data_type, scale_type = table.dim, torch.float8_e4m3fn, torch.uint8
+    weight_bytes = table.part_num_embeddings * width * data_type.itemsize
+    scale_bytes = table.part_num_embeddings * scale_dim * scale_type.itemsize
+    table._packed = allocator(weight_bytes + scale_bytes)
+    weight = table._packed[:weight_bytes].view(data_type).view(-1, width)
+    scales = table._packed[weight_bytes:].view(scale_type).view(-1, scale_dim)
     table._hcu_storage = (weight.data_ptr(), scales.data_ptr(), tuple(weight.shape), tuple(scales.shape))
     return weight, scales
 

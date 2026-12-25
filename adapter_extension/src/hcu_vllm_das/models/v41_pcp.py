@@ -275,6 +275,10 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         self._hcu_static_eplb_config = None
         uses_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         pcp_enabled = uses_pcp and pcp_enabled_for(vllm_config)
+        quant = getattr(vllm_config, "quant_config", None)
+        self._hcu_int4_engram = getattr(quant, "engram_embed_int4", False) is True
+        if self._hcu_int4_engram and not (pcp_enabled or use_host_target(vllm_config)):
+            raise ValueError("INT4 Engram requires HCU PCP or the private host Engram route")
         if uses_pcp and not pcp_enabled and registration_is_auto_only():
             validate_layer_split_policy(vllm_config)
             super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -346,6 +350,10 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
                     native.logger.info("DSV4.1 HCU PCP compressor pointer compatibility enabled")
 
     def load_weights(self, weights):
+        if getattr(self, "_hcu_int4_engram", False):
+            from ..v41_engram_int4 import map_embedding_weights
+
+            weights = map_embedding_weights(weights, self.language_model.model.layers)
         cfg = getattr(self, '_hcu_static_eplb_config', None)
         if cfg is not None:
             # Bind before native checkpoint loaders read logical expert IDs.
