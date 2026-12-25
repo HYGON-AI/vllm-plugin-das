@@ -1026,6 +1026,14 @@ def _patch_dflash2_model_and_speculator() -> None:
 
             from .qwen4_dmtp_ops import install_bounded_cow
 
+            # Native W8A8 MTP projects [tokens, hc_count, hidden]. The v0.33
+            # Triton INT8 linear requires 2D input even on devices without the
+            # AITER ASM provider. Reuse the idempotent shape adapter only when
+            # constructing the Qwen4 DMTP speculator.
+            from .int8_activation import _patch_column_parallel_linear_3d
+
+            _patch_column_parallel_linear_3d()
+
             spec_cfg = vllm_config.speculative_config
             dc = getattr(spec_cfg.draft_model_config.hf_config, "dflash_config", None)
             restored = False
