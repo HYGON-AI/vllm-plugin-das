@@ -9,6 +9,8 @@ import torch
 import triton
 from triton.language import constexpr
 
+from vllm_hcu.platforms import envs as henvs
+
 from . import _warn_incompatible, verified_policy
 from ..aot import BinaryUnavailable, binary_kernel
 from ..model import Policy, _compile, _name, _source, eager
@@ -63,7 +65,8 @@ class Reduction:
             scope = _ROUTED.get()
             if scope is not None and scope["deferred"]:
                 source, output, scaling = scope["input"]
-                if (output.data_ptr() == routed.data_ptr() and shared.shape == routed.shape
+                if (henvs.optional_custom_op_enabled()
+                        and output.data_ptr() == routed.data_ptr() and shared.shape == routed.shape
                         and shared.dtype == torch.bfloat16 and shared.is_contiguous()):
                     try:
                         result = moe_sum_add(source, shared, scaling, scope["config"])
@@ -83,7 +86,8 @@ class Reduction:
         def maybe_reduce(input_tensor, output_tensor, routed_scaling_factor=1.0, **kwargs):
             scope = _ROUTED.get()
             source, output = input_tensor, output_tensor
-            if (scope is not None and not kwargs and output.shape == (scope["rows"], 2048)
+            if (scope is not None and henvs.optional_custom_op_enabled()
+                    and not kwargs and output.shape == (scope["rows"], 2048)
                     and output.dtype == torch.bfloat16 and output.is_contiguous()
                     and source.shape == (scope["rows"], 8, 2048) and source.device == output.device
                     and source.dtype == torch.bfloat16 and source.is_contiguous()
@@ -99,7 +103,7 @@ class Reduction:
         def forward(layer, hidden_states, *args, **kwargs):
             # The eager policy uses concrete row bins and a Python scope.
             # During fullgraph tracing retain the original MoE custom-op path.
-            if torch.compiler.is_compiling():
+            if torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled():
                 return native(layer, hidden_states, *args, **kwargs)
             rows = hidden_states.size(0)
             cfg = hooks.policy.config("moe_sum_add", rows)

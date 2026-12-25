@@ -4,7 +4,18 @@
 from importlib import import_module
 from importlib.util import find_spec
 import logging
+import os
 from types import ModuleType
+
+from vllm_hcu.platforms import envs as henvs
+
+
+def _require_custom_ops() -> None:
+    # A target module may first be imported long after registration.
+    if not henvs.optional_custom_op_enabled():
+        from vllm_hcu.patch.import_coordinator import OptionalPatchUnavailable
+
+        raise OptionalPatchUnavailable("HCU custom ops disabled before gfx936 installation")
 
 
 def _available(name: str) -> bool:
@@ -16,14 +27,17 @@ def _available(name: str) -> bool:
 
 
 def _install_flash_geometry(module: ModuleType) -> None:
+    _require_custom_ops()
     import_module(".attention.dispatch", __name__).install_hcu_metadata(module)
 
 
 def _install_marlin_bridge(module: ModuleType) -> None:
+    _require_custom_ops()
     import_module(".moe.dispatch", __name__).install(module)
 
 
 def _install_model_fusions(module: ModuleType) -> None:
+    _require_custom_ops()
     from .model import install
 
     installers = []
@@ -52,6 +66,8 @@ def _register_callbacks() -> None:
 
 
 def activate() -> None:
+    if not henvs.optional_custom_op_enabled():
+        return
     from vllm_hcu.patch.runtime_state import PATCH_REGISTRY
 
     from . import aot
@@ -60,10 +76,11 @@ def activate() -> None:
     PATCH_REGISTRY.declare(patch_id, ("vllm_hcu.gfx936_fusions",))
     if not PATCH_REGISTRY.begin(patch_id):
         return
+    published = None
     try:
         # Only skip before any import callback can modify a live module.
         try:
-            aot.install()
+            published = aot.install()
         except (aot.BinaryUnavailable, OSError) as error:
             reason = f"Skipping gfx936 fusions: {error}"
             PATCH_REGISTRY.mark_skipped(patch_id, reason)
@@ -71,6 +88,8 @@ def activate() -> None:
             return
         _register_callbacks()
     except BaseException as error:
+        if published is not None and os.environ.get("TRITON_CACHE_DIR") == published:
+            del os.environ["TRITON_CACHE_DIR"]
         PATCH_REGISTRY.mark_failed(patch_id, error)
         raise
     PATCH_REGISTRY.mark_applied(patch_id)

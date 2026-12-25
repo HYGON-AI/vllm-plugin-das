@@ -13,6 +13,7 @@ from textwrap import indent
 import torch
 
 from vllm_hcu.patch.import_coordinator import OptionalPatchUnavailable
+from vllm_hcu.platforms import envs as henvs
 
 from . import verified_policy
 from ..aot import BinaryUnavailable
@@ -88,6 +89,8 @@ class Dispatch:
 
     def __call__(self, gemm1, w1, w2, expert_map, block_shape, scale2,
                  up_mode, activation, is_gated, alpha, limit, quant_flags):
+        if torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled():
+            return None
         tokens = gemm1.shape[0]
         if (quant_flags != (True, False, False, False, False, False, False, False, False)
                 or activation != "silu" or not is_gated or alpha is not None

@@ -215,6 +215,13 @@ def test_chunk_lifetime_and_quantizer_boundary(monkeypatch, tmp_path, runtime, t
     calls.clear()
     run([chunk(6103), chunk(6104), chunk(511)], down)
     assert calls == [(6103, False), (6104, True), "native"]
+    calls.clear()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    run([chunk(6103), chunk(6104)], down)
+    assert calls == ["native", "native"]
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    run([chunk(6104)], down)
+    assert calls[-1] == (6104, True)
 
 
 @pytest.mark.parametrize("missing", ["aiter", "aiter.fused_moe_c", "inner_dependency"])
@@ -249,3 +256,50 @@ def test_optional_reduction_import(monkeypatch, runtime, caplog, missing):
             assert caplog.text.count("Skipping gfx936 MoE fusions") == 1
     finally:
         moe._warn_incompatible.cache_clear()
+
+
+def test_master_off_does_not_defer_or_fuse_reduction(monkeypatch, runtime):
+    _, _, reduction = runtime
+    monkeypatch.setitem(globals(), "_gfx936_moe_final_sum", None)
+    monkeypatch.setattr(reduction, "eager", lambda x: True)
+    calls = []
+
+    def reduce(source, output, scale=1.0):
+        calls.append("native")
+        return output.fill_(2.)
+
+    def fused(source, shared, scale, cfg):
+        calls.append("fused")
+        return shared + 2.
+
+    class Runner:
+        moe_config = SimpleNamespace(tp_size=1, dp_size=1, ep_size=1, pcp_size=1,
+                                     is_sequence_parallel=False)
+        routed_scaling_factor = 1.0
+        routed_input_transform = routed_output_transform = None
+        _ep_fused_combine = False
+        shared_experts = object()
+
+        def forward(self, hidden_states):
+            fused_output = self.aiter.triton_moe_sum(self.partial, self.out)
+            self.after_reduce()
+            shared_output = hidden_states
+            return shared_output + fused_output
+
+    runner = Runner()
+    runner.after_reduce = lambda: None
+    runner.aiter = SimpleNamespace(triton_moe_sum=reduce)
+    runner.partial = torch.empty(512, 8, 2048, dtype=torch.bfloat16)
+    runner.out = torch.empty(512, 2048, dtype=torch.bfloat16)
+    policy = SimpleNamespace(config=lambda *args: {"rows": 512}, observe=lambda *args: None)
+    monkeypatch.setattr(reduction, "moe_sum_add", fused)
+    reduction.Reduction(policy).install_moe(Runner, runner.aiter)
+    for master in ("1", "0", "1"):
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+        assert torch.all(runner.forward(torch.ones_like(runner.out)) == 3)
+    assert calls == ["fused", "native", "fused"]
+    # The input was already deferred when the master changed. Flush it once.
+    runner.out.fill_(float("nan"))
+    runner.after_reduce = lambda: monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert torch.all(runner.forward(torch.ones_like(runner.out)) == 3)
+    assert calls == ["fused", "native", "fused", "native"]
