@@ -8,6 +8,8 @@ import inspect
 
 import torch
 
+from vllm_hcu.platforms import envs as henvs
+
 from .aot import BinaryUnavailable
 from .model import Policy, _compile, _name, _source, eager
 
@@ -22,7 +24,7 @@ class UnusedPrequant(RuntimeError):
 def _use_prequant(input, packed):
     # A ROI scope is created only for an explicit packed operand. Normal
     # text projections must not read Python ContextVars during fullgraph tracing.
-    if packed is None or torch.compiler.is_compiling():
+    if packed is None or torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled():
         return False
     context = _PREQUANT.get()
     if context is None or packed is not context[1]:
@@ -95,13 +97,13 @@ class Vision:
         self.activation_name = activation_name
 
     def run_mlp(self, mlp, x, packed=None):
-        rows = x.numel() // x.shape[-1]
-        fc1, fc2 = mlp.linear_fc1, mlp.linear_fc2
-        if _mlp_has_hooks(mlp):
+        if not henvs.optional_custom_op_enabled() or _mlp_has_hooks(mlp):
             if packed is not None:
                 # The carrier is the residual, not the normalized MLP input.
                 raise UnusedPrequant("Vision MLP requires native module calls")
             return self.original_mlp(mlp, x)
+        rows = x.numel() // x.shape[-1]
+        fc1, fc2 = mlp.linear_fc1, mlp.linear_fc2
         supported = (_supports_packed(fc1) and _supports_packed(fc2)
                      and self.activation_name == "gelu_pytorch_tanh"
                      and not fc1.skip_bias_add and fc1.bias is not None
@@ -145,7 +147,7 @@ class Vision:
         def block_forward(layer, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
                           max_seqlen, sequence_lengths):
             # Dynamic token counts must never reach the eager policy lookup.
-            if torch.compiler.is_compiling():
+            if torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled():
                 return original_block(layer, x, cu_seqlens, rotary_pos_emb_cos,
                                       rotary_pos_emb_sin, max_seqlen, sequence_lengths)
             m = x.numel() // x.shape[-1]
@@ -163,7 +165,8 @@ class Vision:
                 max_seqlen=max_seqlen, sequence_lengths=sequence_lengths)
             norm = layer.norm2
             hip = "hip_quant" in cfg
-            if (_has_forward_hooks(norm) or _mlp_has_hooks(layer.mlp)
+            if (not henvs.optional_custom_op_enabled()
+                    or _has_forward_hooks(norm) or _mlp_has_hooks(layer.mlp)
                     or attention.shape != x.shape or attention.dtype != x.dtype or not attention.is_contiguous()
                     or (hip and any(t.dtype != torch.bfloat16 or not t.is_contiguous()
                                     or t.data_ptr() % 8 for t in (x, attention, norm.weight, norm.bias)))):
@@ -217,7 +220,7 @@ class Vision:
 
     def vision_rope(self, layer, packed, cosine, sine):
         # The original block still calls the patched attention class.
-        if torch.compiler.is_compiling() or packed.ndim != 3:
+        if torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled() or packed.ndim != 3:
             return None
         rows = packed.shape[0] * packed.shape[1]
         cfg = self.policy.config("rope", rows)

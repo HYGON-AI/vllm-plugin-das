@@ -50,6 +50,21 @@ def supports_safe_extraction() -> bool:
     )
 
 
+def _launcher_glibc() -> tuple[int, int] | None:
+    # The shipped Triton launchers reference versioned GLIBC_2.34 symbols.
+    # Query the running process, not the host distribution or kernel release.
+    try:
+        libc = os.confstr("CS_GNU_LIBC_VERSION")
+    except (AttributeError, OSError, ValueError):
+        return None
+    if not libc or not libc.startswith("glibc "):
+        return None
+    parts = libc.removeprefix("glibc ").split(".")
+    if len(parts) < 2 or not all(part.isdecimal() for part in parts):
+        return None
+    return int(parts[0]), int(parts[1])
+
+
 def unavailable_reason() -> str | None:
     if not supports_safe_extraction():
         return "upgrade Python to a build with tarfile's data filter"
@@ -59,6 +74,10 @@ def unavailable_reason() -> str | None:
         installed = "not installed"
     if installed != _TRITON_VERSION:
         return f"expected Triton {_TRITON_VERSION}, found {installed}"
+    glibc = _launcher_glibc()
+    if glibc is None or glibc < (2, 34):
+        found = "unknown" if glibc is None else f"{glibc[0]}.{glibc[1]}"
+        return f"packaged Triton launchers require glibc >= 2.34, found {found}"
     return None
 
 
@@ -123,13 +142,17 @@ def _unpack(archive: Path, cache: Path, *, index: dict[str, Path] | None = None)
     return kernels
 
 
-def install() -> None:
+def install() -> str | None:
+    """Return a cache setting owned by this installation, if any."""
     reason = unavailable_reason()
     if reason:
         raise BinaryUnavailable(reason)
-    default_cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    default_cache /= "vllm-hcu/gfx936-fusions"
-    cache = Path(os.environ.setdefault("TRITON_CACHE_DIR", str(default_cache))).resolve()
+    configured = os.environ.get("TRITON_CACHE_DIR")
+    if configured is None:
+        root = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+        cache = (Path(root) / "vllm-hcu/gfx936-fusions").resolve()
+    else:
+        cache = Path(configured).resolve()
     cache.mkdir(parents=True, exist_ok=True)
 
     binaries = {}
@@ -137,5 +160,12 @@ def install() -> None:
         _unpack(archive, cache, index=binaries)
     if not binaries:
         raise BinaryUnavailable("The gfx936 fusion packages are missing")
+    # Triton sees the default only after every archive is ready. Never
+    # redirect unrelated kernels to a failed or partially unpacked cache.
+    published = None
+    if configured is None and "TRITON_CACHE_DIR" not in os.environ:
+        published = str(cache)
+        os.environ["TRITON_CACHE_DIR"] = published
     _binaries.clear()
     _binaries.update(binaries)
+    return published

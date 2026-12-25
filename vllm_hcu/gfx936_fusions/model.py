@@ -14,6 +14,8 @@ from textwrap import dedent
 
 import torch
 
+from vllm_hcu.platforms import envs as henvs
+
 from ._hash import sha256_file
 
 
@@ -130,7 +132,7 @@ def install(module, installers):
     def init(model, *args, **kwargs):
         nonlocal attached
         native(model, *args, **kwargs)
-        if not attached:
+        if not attached and henvs.optional_custom_op_enabled():
             for install_fusion in installers:
                 install_fusion(module, model, audit)
             attached = True

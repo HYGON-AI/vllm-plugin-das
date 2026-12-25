@@ -201,6 +201,9 @@ def test_rotary_hooks_added_after_install(monkeypatch, wrapper_first, globally, 
         assert torch.all(output == 7)
     assert torch.all(Attention().forward(*args) == 0)
     assert calls == ["pack"]
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert torch.all(Attention().forward(*args) == 0)
+    assert calls == ["pack"]
 
 
 @pytest.fixture
@@ -306,3 +309,37 @@ def test_hip_norm_unavailable_uses_native_block(monkeypatch, vision_block, missi
         torch.testing.assert_close(actual, x + block.norm2(x), rtol=0, atol=0)
     assert attempted == [str(kernels._NORM_LIBRARY)]
     assert caplog.text.count("Skipping gfx936 HIP LayerNorm") == 1
+
+
+def test_master_off_after_install_uses_native_norm_mlp_and_int8(monkeypatch, vision_block):
+    from vllm_hcu.gfx936_fusions import vision
+
+    block, kernels = vision_block
+    monkeypatch.setattr(kernels, "norm_add_quant", lambda *a: pytest.fail("fused norm"))
+    x = torch.randn(1344, 1, 1152, dtype=torch.bfloat16)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    torch.testing.assert_close(block(x, None, None, None, None, None), x + block.norm2(x))
+    assert block.mlp(x) is x
+    packed = object()
+    context = [x, packed, False]
+    token = vision._PREQUANT.set(context)
+    try:
+        assert not vision._use_prequant(x, packed)
+        assert not context[2]
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+        assert vision._use_prequant(x, packed)
+    finally:
+        vision._PREQUANT.reset(token)
+
+
+def test_master_off_after_norm_discards_packed_residual(monkeypatch, vision_block):
+    block, kernels = vision_block
+
+    def pack(x, attention, *args):
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+        return x + attention, object()
+
+    monkeypatch.setattr(kernels, "norm_add_quant", pack)
+    x = torch.randn(1344, 1, 1152, dtype=torch.bfloat16)
+    actual = block(x, None, None, None, None, None)
+    torch.testing.assert_close(actual, x + block.norm2(x))

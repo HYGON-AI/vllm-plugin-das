@@ -3,6 +3,7 @@
 
 import hashlib
 import io
+import os
 import sys
 import tarfile
 from concurrent.futures import ThreadPoolExecutor
@@ -56,6 +57,7 @@ def test_register_installed_features_once(monkeypatch, tmp_path, caplog):
     # Exercise the real loader and shipped archives without a compiler/device.
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(aot, "_binaries", {})
+    monkeypatch.setattr(os, "confstr", lambda name: "glibc 2.34", raising=False)
     monkeypatch.setattr(aot, "version", lambda package: aot._TRITON_VERSION)
     expected = []
     root = Path(gfx.__file__).parent
@@ -200,6 +202,7 @@ def test_unavailable_runtime_skips_once_before_callbacks(monkeypatch, tmp_path, 
             raise aot.PackageNotFoundError(package)
         return "other" if failure == "mismatch" else aot._TRITON_VERSION
 
+    monkeypatch.setattr(os, "confstr", lambda name: "glibc 2.35", raising=False)
     monkeypatch.setattr(aot, "version", version)
     gfx.activate()
     gfx.activate()
@@ -213,6 +216,7 @@ def test_warm_cache_repairs_only_packaged_keys(monkeypatch, tmp_path):
 
     if not aot.supports_safe_extraction():
         pytest.skip("Requires tarfile's data filter")
+    monkeypatch.setattr(os, "confstr", lambda name: "glibc 2.34", raising=False)
     monkeypatch.setattr(aot, "version", lambda package: aot._TRITON_VERSION)
     monkeypatch.setattr(aot, "_binaries", {})
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
@@ -278,3 +282,109 @@ def test_optional_model_audit_does_not_repeat_install(monkeypatch, tmp_path, cap
         stream.close.assert_called_once()
     assert audit.folder is None and audit.log is None
     assert caplog.text.count("Disabling gfx936 audit") == 1
+
+
+@pytest.mark.parametrize("reported", [
+    "glibc 2.9", "glibc 2.33", "musl 1.2", "glibc x.y", None, ValueError("unsupported")
+])
+def test_incompatible_launcher_skips_before_cache_or_registration(
+    monkeypatch, tmp_path, caplog, reported
+):
+    from vllm_hcu import gfx936_fusions as gfx
+    from vllm_hcu.gfx936_fusions import aot
+
+    registry = runtime_state.PatchRegistry()
+    monkeypatch.setattr(runtime_state, "PATCH_REGISTRY", registry)
+    monkeypatch.setattr(aot, "supports_safe_extraction", lambda: True)
+    monkeypatch.setattr(aot, "version", lambda name: aot._TRITON_VERSION)
+
+    def confstr(name):
+        assert name == "CS_GNU_LIBC_VERSION"
+        if isinstance(reported, ValueError):
+            raise reported
+        return reported
+
+    monkeypatch.setattr(os, "confstr", confstr, raising=False)
+    monkeypatch.setattr(gfx, "_register_callbacks", lambda: pytest.fail("registered callbacks"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+    gfx.activate()
+    gfx.activate()
+    assert registry.get("gfx936_fusions.bootstrap").status is runtime_state.PatchStatus.SKIPPED
+    assert caplog.text.count("glibc >= 2.34") == 1
+    assert "TRITON_CACHE_DIR" not in os.environ
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("failure", ["mkdir", "unpack", "callbacks", None])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_cache_publication(monkeypatch, tmp_path, failure, explicit):
+    from vllm_hcu import gfx936_fusions as gfx
+    from vllm_hcu.gfx936_fusions import aot
+
+    registry = runtime_state.PatchRegistry()
+    monkeypatch.setattr(runtime_state, "PATCH_REGISTRY", registry)
+    monkeypatch.setattr(aot, "_binaries", {})
+    monkeypatch.setattr(aot, "unavailable_reason", lambda: None)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    # Record even an initially absent key for teardown after a successful install.
+    monkeypatch.setenv("TRITON_CACHE_DIR", "temporary")
+    monkeypatch.delenv("TRITON_CACHE_DIR")
+    cache = tmp_path / "vllm-hcu" / "gfx936-fusions"
+    if explicit:
+        cache = tmp_path / "custom"
+        monkeypatch.setenv("TRITON_CACHE_DIR", str(cache))
+    if failure == "mkdir":
+        cache.parent.mkdir(exist_ok=True)
+        cache.touch()
+
+    def unpack(archive, folder, *, index):
+        assert os.environ.get("TRITON_CACHE_DIR") == (str(cache) if explicit else None)
+        index["sample"] = folder
+        if failure == "unpack":
+            raise OSError("full disk")
+
+    def register():
+        assert os.environ["TRITON_CACHE_DIR"] == str(cache)
+        if failure == "callbacks":
+            raise RuntimeError("callback failed")
+
+    monkeypatch.setattr(aot, "_unpack", unpack)
+    monkeypatch.setattr(gfx, "_register_callbacks", register)
+    if failure == "callbacks":
+        with pytest.raises(RuntimeError, match="callback failed"):
+            gfx.activate()
+        expected = runtime_state.PatchStatus.FAILED
+    else:
+        gfx.activate()
+        expected = runtime_state.PatchStatus.SKIPPED if failure else runtime_state.PatchStatus.APPLIED
+    assert registry.get("gfx936_fusions.bootstrap").status is expected
+    assert os.environ.get("TRITON_CACHE_DIR") == (str(cache) if explicit or not failure else None)
+    if failure in ("mkdir", "unpack"):
+        assert not aot._binaries
+
+
+def test_master_off_after_registration(monkeypatch):
+    from vllm_hcu import gfx936_fusions as gfx
+    from vllm_hcu.gfx936_fusions import model
+
+    class Model:
+        pass
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    calls = []
+    target = ModuleType("sample")
+    target.Qwen3_5MoeForConditionalGeneration = Model
+    model.install(target, [lambda *args: calls.append("attach")])
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    Model()
+    assert not calls
+    for callback in (
+        gfx._install_flash_geometry, gfx._install_marlin_bridge, gfx._install_model_fusions
+    ):
+        with pytest.raises(import_coordinator.OptionalPatchUnavailable):
+            callback(target)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    Model()
+    Model()
+    assert calls == ["attach"]
