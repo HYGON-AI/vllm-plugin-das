@@ -10,7 +10,9 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 
 from ..dsv4_decode import ll_capacity
 from ..quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
-from .channel_fp8_prepare import HcuChannelFP8HTPrepareAndFinalize
+from .channel_fp8_prepare import (
+    HcuChannelFP8HTPrepareAndFinalize, V4FlashHTPrepareAndFinalize,
+)
 from .channel_fp8_runtime import (
     ChannelFP8ContiguousExperts, pack_channel_weights, reserve_ht_workspace,
 )
@@ -52,13 +54,19 @@ def _use_ll(ctx, buffer, moe):
     return ll
 
 
+class _FlashDecodeHT(V4FlashHTPrepareAndFinalize):
+    # Linear DP8 decode has no PCP redundant expert slots.
+    routed_experts = 256
+
+
 class V4AutoMethod(HcuDSV41ChannelFP8MoEMethod):
-    def __init__(self, weight_quant, input_quant, moe, layer_name=None, *, draft=False):
+    def __init__(self, weight_quant, input_quant, moe, layer_name=None, *, draft=False, extra=None):
         ll = copy(moe)
-        ll.max_num_tokens = ll_capacity(moe.max_num_tokens)
+        ll.max_num_tokens = ll_capacity(moe.max_num_tokens, extra)
         super().__init__(weight_quant, input_quant, ll, layer_name)
         # DSpark precomputes context KV separately. Only the anchor and
         # draft queries reach its MoE, in a separate MRV2 workspace.
+        self._fp8_dispatch = (extra or {}).get("dsv4_fp8_dispatch", False)
         self._ht_moe = None
         if draft:
             queries = 1 + self._config.speculative_config.num_speculative_tokens
@@ -86,7 +94,12 @@ class V4AutoMethod(HcuDSV41ChannelFP8MoEMethod):
         buf = self.moe_kernel.prepare_finalize.buffer
         if buf.num_nvl_bytes < 1_000_000_000 or not buf.low_latency_mode:
             raise ValueError("V4 DeepEP auto needs a shared HT/LL buffer (>= 1 GB NVL)")
-        prepare = HcuChannelFP8HTPrepareAndFinalize(
+        factory = HcuChannelFP8HTPrepareAndFinalize
+        if self._fp8_dispatch and (moe.ep_size, moe.dp_size, moe.num_experts,
+                                   moe.hidden_dim, moe.experts_per_token) == (8, 8, 256, 4096, 6):
+            factory = _FlashDecodeHT
+            logger.info_once("V4 DP8 HT sends FP8 tokens and per-token scales")
+        prepare = factory(
             buf, moe.ep_size, moe.dp_size, moe.ep_rank * moe.num_local_experts,
         )
         experts = ChannelFP8ContiguousExperts(moe, self.moe_quant_config)
