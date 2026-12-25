@@ -139,7 +139,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase):
         if query.dtype != torch.bfloat16:
             raise NotImplementedError('Qwen4Exp QSA requires BF16 queries')
         if key_cache.dtype != torch.bfloat16 and (layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0):
-            raise NotImplementedError("Qwen4Exp QSA with an FP8 KV cache requires unit scales on the AMD path (the NVIDIA port's host-side dequant fold is not yet ported here). Use bf16 KV caches or unit scales.")
+            raise NotImplementedError("Qwen4Exp QSA with an FP8 KV cache requires unit scales on this platform path (the NVIDIA port's host-side dequant fold is not yet ported here). Use bf16 KV caches or unit scales.")
         mirrors = predecoded.decoded_views(kv_cache)
         if mirrors is not None:
             key_cache, value_cache = mirrors

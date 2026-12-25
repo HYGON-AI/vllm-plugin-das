@@ -99,7 +99,7 @@ def enable():
         ) -> None:
             layer = qsa.get_forward_context().no_compile_layers[qsa._resolve_layer_name(layer_name)]
             if not isinstance(layer, qsa.Qwen4ExpQSAAttention):
-                raise TypeError("gated QSA op requires the AMD QSA owner")
+                raise TypeError("gated QSA op requires the platform QSA owner")
             profile = (tuple(query.shape), tuple(query.stride()), tuple(gate.stride()))
             entry = _audit["profiles"].setdefault(profile, {
                 "query_shape": list(query.shape), "query_stride": list(query.stride()),
@@ -122,7 +122,7 @@ def enable():
         ) -> None:
             layer = qsa.get_forward_context().no_compile_layers[qsa._resolve_layer_name(layer_name)]
             if not isinstance(layer, qsa.Qwen4ExpQSAAttention):
-                raise TypeError("gated QSA prepare op requires the AMD QSA owner")
+                raise TypeError("gated QSA prepare op requires the platform QSA owner")
             profile = ("fused_prepare", tuple(output.shape), tuple(output.stride()), tuple(gate.stride()))
             entry = _audit["profiles"].setdefault(profile, {
                 "owner_path": "fused_prepare", "query_shape": list(output.shape),
