@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Optional W8A8 projections on full 1214 PCP8 prefill batches."""
+from __future__ import annotations
+
+from functools import partial
+import logging
+import os
+
+import torch
+
+from . import humming_backend as backend
+from . import prefill_wqb
+
+_LOG = logging.getLogger("vllm." + __name__)
+# Output channels, input channels and the preferred gfx938 schedule.
+_SPEC = {"gate_up": (4608, 5120, 35), "down": (5120, 2304, 34),
+         "wo_b": (5120, 8192, 34), "indexer": (4096, 1280, 34)}
+_MIN_ROWS = {"gate_up": 1024, "down": 1024, "wo_b": 1024, "indexer": 2048}
+
+
+def _eligible(name, x, extra, device, pages):
+    if (pages is None or not pages.complete_prompts or pages.has_cached_prefix
+            or pages.transport_only or not isinstance(x, torch.Tensor)
+            or x.ndim != 2 or x.shape[0] < _MIN_ROWS[name] or x.shape[1] != _SPEC[name][1]
+            or not x.is_contiguous()
+            or x.device != device or x.requires_grad or x.is_neg()):
+        return False
+    # On gfx938 both auto and the tuned schedules lose to native in this band.
+    if name in ("wo_b", "gate_up") and 1536 < x.shape[0] <= 1792:
+        return False
+    if name == "down":
+        return (x.dtype == torch.int8 and isinstance(extra, torch.Tensor)
+                and extra.shape == (x.shape[0], 1) and extra.dtype == torch.float32
+                and extra.device == device and extra.is_contiguous() and not extra.is_neg())
+    return x.dtype == torch.bfloat16 and extra is None
+
+
+class _Projection:
+    def __init__(self, name, layer, original, provider, quant, pages):
+        self.name, self.layer, self.original = name, layer, original
+        pack, self.gemm = provider
+        self.quant, self.pages = quant, pages
+        self.n, self.k, self.schedule = _SPEC[name]
+        self.witness = layer._hcu_int8_empty_witness
+        self.device = layer.weight.device
+        self.version = prefill_wqb._version(layer.weight)
+        self.packed = pack(layer.weight.t())
+        if (self.packed.shape != (self.k // 64, self.n // 32, 2, 64, 4)
+                or self.packed.device != self.device or self.packed.dtype != torch.int32
+                or not self.packed.is_contiguous()):
+            raise RuntimeError(f"Unexpected Humming N32 layout for {name}")
+        self.reported = False
+
+    def apply(self, layer, x, bias=None):
+        return self._run(layer, x, bias)
+
+    def apply_prequantized(self, layer, x_q, x_scale):
+        return self._run(layer, x_q, x_scale)
+
+    def _run(self, layer, x, extra):
+        if (torch.compiler.is_compiling() or layer is not self.layer
+                or not _eligible(self.name, x, extra, self.device, self.pages())
+                or getattr(layer, "_hcu_int8_empty_witness", None) is not self.witness
+                or getattr(layer, "_hcu_int8_empty_state", None) != "ready"
+                or layer.weight is not self.witness.weight or layer.weight.data_ptr() != self.witness.data_ptr
+                or layer.weight.stride() != (1, self.k) or layer.weight.shape != (self.k, self.n)
+                or layer.weight.is_neg() or prefill_wqb._version(layer.weight) != self.version
+                or layer.scheme is not self.witness.scheme or layer.scheme.kernel is not self.witness.kernel
+                or layer.weight_scale.dtype != torch.float32 or layer.weight_scale.device != self.device
+                or layer.weight_scale.shape not in ((self.n,), (self.n, 1))
+                or not layer.weight_scale.is_contiguous() or layer.weight_scale.is_neg()
+                or torch.cuda.current_device() != self.device.index or torch.cuda.is_current_stream_capturing()):
+            return self.original(layer, x, extra)
+        rows = x.shape[0]
+        if self.name == "down":
+            q, sx = x, extra
+        else:
+            q, sx, azp = self.quant(x, None, None, symmetric=True)
+            if (azp is not None or q.shape != x.shape or q.dtype != torch.int8
+                    or sx.dtype != torch.float32 or sx.shape != (rows, 1)
+                    or sx.device != self.device or q.device != self.device
+                    or not q.is_contiguous() or not sx.is_contiguous()):
+                raise RuntimeError("Invalid dynamic INT8 operands")
+        # The fixed tiles lose to automatic dispatch on these smaller batches.
+        schedule = 0 if rows <= 1152 else self.schedule
+        y = self.gemm(q, self.packed, sx, layer.weight_scale, weight_format="mmac_n32",
+                      gemm_type="dense", output_dtype=torch.bfloat16, schedule_id=schedule)
+        if y.shape != (rows, self.n) or y.dtype != torch.bfloat16 or y.device != self.device:
+            raise RuntimeError(f"Invalid Humming output for {self.name}")
+        if not self.reported:
+            _LOG.info("Humming %s hit layer=%s rows=%d schedule_id=%d",
+                      self.name, getattr(layer, "prefix", "?"), rows, schedule)
+            self.reported = True
+        return y
+
+
+def _finalize(original, target, name, provider, quant, pages, selection, layer):
+    from ..quantization.v41_int8_consumer import native_channel_int8_consumer
+
+    result = original(layer)
+    n, k, _ = _SPEC[name]
+    method = layer.quant_method
+    attr = "apply_prequantized" if name == "down" else "apply"
+    if (layer is not target or layer.bias is not None or not layer.weight.is_cuda
+            or layer.weight.shape != (k, n) or layer.weight.dtype != torch.int8
+            or layer.weight.stride() != (1, k) or layer.weight_scale.shape not in ((n,), (n, 1))
+            or layer.weight_scale.dtype != torch.float32 or layer.weight.is_neg()
+            or getattr(layer, "_hcu_int8_empty_state", None) != "ready"
+            or getattr(layer, "_hcu_int8_empty_witness", None) is None
+            or attr in vars(method) or not callable(getattr(method, attr, None))
+            or not native_channel_int8_consumer(layer, allow_hcu_linear=True)):
+        backend.fallback(name, selection, "unsupported CT layout or consumer")
+        return result
+    try:
+        op = _Projection(name, layer, getattr(method, attr), provider, quant, pages)
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        backend.fallback(name, selection, exc)
+    else:
+        setattr(method, attr, getattr(op, attr))
+    return result
+
+
+def _targets(dec, index):
+    mlp = getattr(getattr(dec, "ffn", None), "shared_experts", None)
+    attn = getattr(dec, "attn", None)
+    yield "gate_up", getattr(mlp, "gate_up_proj", None)
+    yield "down", getattr(mlp, "down_proj", None)
+    yield "wo_b", getattr(attn, "wo_b", None)
+    if index in (2, 8, 14):
+        yield "indexer", getattr(getattr(attn, "indexer", None), "wq_b", None)
+
+
+def bind_projections(model, cfg):
+    selection = backend.mode("PROJECTIONS")
+    if selection == "native":
+        backend.fallback("projections", selection, "disabled")
+        return
+    wqb = os.getenv("HCU_DSV41_PREFILL_HUMMING_WQB", "run")
+    if wqb not in ("0", "check", "run"):
+        raise ValueError("HCU_DSV41_PREFILL_HUMMING_WQB must be 0, check or run")
+    layers = list(prefill_wqb.full_batch_layers(model))
+    full = len(model.layers) == 40 and len(layers) == 20
+    if not full and "HCU_DSV41_PREFILL_HUMMING_WQB" not in os.environ:
+        backend.fallback("projections", selection, "requires 40 layers and a 20-layer full-batch prefix")
+        return
+    provider, reason = backend.probe(cfg, None, backend.probe_projections)
+    if reason:
+        backend.fallback("projections", selection, reason)
+        return
+
+    from vllm import _custom_ops as ops
+    from ..dsa_prefill_pages import active_prefill_pages
+    from ..int8_wq_b import HcuDSV41Int8LinearMethod
+
+    strict = selection == "humming"
+    counts = {}
+    if wqb != "0":
+        counts["wq_b"] = prefill_wqb.bind(layers, cfg, wqb, provider=provider, strict=strict)
+        if strict and counts["wq_b"] != len(layers):
+            raise RuntimeError("Humming WQ-B could not bind all full-batch layers")
+    if full:
+        for index, dec in enumerate(layers):
+            for name, layer in _targets(dec, index):
+                method = getattr(layer, "quant_method", None)
+                if (type(method) is not HcuDSV41Int8LinearMethod
+                        or "process_weights_after_loading" in vars(method)):
+                    backend.fallback(name, selection, f"unsupported linear method at layer {index}")
+                    continue
+                method.process_weights_after_loading = partial(
+                    _finalize, method.process_weights_after_loading, layer, name,
+                    provider, ops.scaled_int8_quant, active_prefill_pages, selection)
+                counts[name] = counts.get(name, 0) + 1
+    _LOG.info("Humming projections registered for CT finalization: %s", counts)

@@ -1,0 +1,56 @@
+# DeepSeek V4.1 Flash 1214 的可选 Humming 后端
+
+默认模式为 `auto`。部署本版 vllm-plugin-das 后，未安装 Humming 的镜像可以沿用原有启动命令和原生依赖。需要加速时，向所有 worker 提供兼容的 Humming HIP 包、其编译依赖或可复用的缓存，重启服务。框架不会自动下载任何库。
+
+## 启动选项
+
+| 启动环境变量 | 行为 |
+| --- | --- |
+| `HCU_DSV41_HUMMING=auto` 或未设置 | 优先使用支持的 Humming 算子，缺包、接口不匹配或设备不支持时沿用原生实现 |
+| `HCU_DSV41_HUMMING=native` | 六处均走原生路径，跳过 Humming 导入和编译探测 |
+| `HCU_DSV41_HUMMING=humming` | 要求目标后端加载成功，缺库或探测失败时报错，便于排查配置 |
+
+现有总开关 `VLLM_HCU_USE_CUSTOM_OPS=0` 优先级最高。全局为 auto 时，以下两个变量也接受 auto、native、humming，便于单组对照。所有 EP 进程应使用相同配置。
+
+```bash
+# 仅启用 MegaMoE 的自动选择，五个投影均保持原生
+export HCU_DSV41_HUMMING=auto
+export HCU_DSV41_HUMMING_PROJECTIONS=native
+export HCU_DSV41_HUMMING_MEGAMOE=auto
+```
+
+保留原有 `HCU_DSV41_PREFILL_HUMMING_WQB` 作为主 WQ-B 的单项设置。0 关闭主 WQ-B，check 对照 BF16 位模式并返回原生结果，run 使用满足条件的 Humming 输出。要恢复全部默认行为，清除三个 HCU_DSV41_HUMMING 变量及旧 WQ-B 覆盖配置。修改后重启 worker。
+
+## 适用条件与回退边界
+
+- 本次覆盖 1214 Channel INT4 W4A8 的 Eager、TP1、PCP8、LayerSplit Mooncake 生产端，目标硬件为 gfx938、64 CU。加载前检查 Python 接口和 HIP 动态库符号。原生 DeepGEMM 仍为必需依赖。
+- 五个 W8A8 投影在 40 层中仅注册完整批次的前 20 层，Indexer 覆盖第 2、8、14 层。仅无缓存前缀的完整 Prefill 请求可用。即使指定 humming，未达行数下限、分块未完成、回放、捕图及输入不匹配时仍调用原实现。打包副本最多额外占用约 2290 MiB/卡，请留意 KV 容量。
+- MegaMoE 针对 EP8、448 个物理专家、Top-6、hidden 5120、intermediate 2304。8 卡先通过 CPU 组交换能力检查结果，随后在提交权重前再次统一检查打包结果。auto 下任一卡未通过则该层全组用原生 DeepGEMM。保留框架路由、共享专家、外层缩放及 DSpark。Humming 使用容量 4096 的 PrefillPlan，空行也参与集合通信。
+- 启动日志中 Humming projections registered 表示已注册候选，hit 表示投影已实际调用。Humming MegaMoE ready 表示已选中 Humming，native DeepGEMM 或 pack fallback 表示原生路径。分布式配置冲突、原始权重损坏、IPC 初始化开始后的错误和执行中故障会抛出。请用 native 重启排查，避免单卡在通信中途切换后端。
+
+## 投影行数下限
+
+每次调用按本卡二维输入张量的第一维 M 判断，包含下限。请求总长度、并发数和所有卡合计的 token 数都不能代替 M。下表中的 K 是第二维，仍需完全匹配。
+
+| 投影 | 最小 M | K | 输入 |
+| --- | ---: | ---: | --- |
+| 主 WQ-B | 512 | 1280 | BF16 |
+| WO-B | 1024 | 8192 | BF16 |
+| 共享专家 Gate+Up | 1024 | 5120 | BF16 |
+| 共享专家 Down | 1024 | 2304 | INT8 和形状为 (M, 1) 的 FP32 缩放系数 |
+| Indexer WQ-B | 2048 | 1280 | BF16 |
+
+WO-B 和 Gate+Up 在 1537 至 1792 行（含两端）保留原生路径，单卡抽测时两种 Humming 调度在这个区间内都较慢。无需将行数填充到 2 的幂。主 WQ-B 使用 Humming 自动调度。其余投影在满足条件且 M ≤ 1152 时使用自动调度，超过 1152 行后，Gate+Up 使用调度 35，其他三项使用调度 34。首次命中日志记录实际 M。行数判断仅影响这五个投影，MegaMoE 的选择逻辑独立。
+
+## 检查方式
+
+在具有 vLLM、HCU Adapter、torch 和 pytest 的测试镜像中，从插件仓库根目录执行以下 CPU 测试。
+
+```bash
+PYTHONPATH="$PWD/adapter_extension/src:$PYTHONPATH" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+python3 -B -m pytest -q --noconftest -p no:cacheprovider \
+  tests/vllm033/test_humming_backend.py tests/vllm033/test_humming_megamoe_cpu.py \
+  tests/vllm033/test_prefill_bindings.py tests/vllm033/test_prefill_humming_wqb.py
+```
+
+CPU 测试用模拟的设备属性和 EP 通信覆盖分支。实际八卡运行时要复核每卡日志、KV 容量和输出。
