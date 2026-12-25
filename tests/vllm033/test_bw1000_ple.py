@@ -134,3 +134,55 @@ def test_int8_ple_invalid_broadcast_drains_before_rejection(
         assert torch.all(layer.ngram_embedding.weight_scale < 0)
     finally:
         ple_amd.ple_weight_update(layer, "abort")
+
+
+@pytest.mark.parametrize("mode", ["disk", "producer", "consumer"])
+@pytest.mark.parametrize("declaration", ["declared", "omitted", "legacy"])
+def test_slimquant_ple_explicit_int8(monkeypatch, mode, declaration):
+    from hcu_vllm_das import slimquant
+    from hcu_vllm_das.strict_preload import host_weights
+    from vllm.models.qwen4_exp.common import ngram_embedding
+
+    ns = SimpleNamespace
+    cfg = ns(engram_config=ns(cpu_offload=True),
+             load_config=ns(load_format="ipc_cache" if mode == "consumer" else "auto"),
+             model_config=ns(hf_text_config=ns(split_ngram_parts=2)))
+    for module in (ple, slimquant):
+        monkeypatch.setattr(module, "get_current_vllm_config_or_none", lambda: cfg)
+    monkeypatch.setattr(host_weights, "is_exporting_host_weights", lambda: mode == "producer")
+    device = torch.device("meta" if mode == "consumer" else "cpu")
+    monkeypatch.setattr(torch, "get_default_device", lambda: device)
+    shards = ["table.shard_0", "table.shard_1"]
+    raw = {"quant_method": "slimquant_w4a8", "activation_scheme": "dynamic"}
+    if declaration != "legacy":
+        raw["mixed_precision"] = {
+            "experts": {"format": "pack-int4-nibble", "weight_bits": 4,
+                        "scope": "per_channel", "modules": ["model.layers.*.mlp.experts.*"]},
+        }
+    if declaration == "declared":
+        raw["mixed_precision"]["ngram_embedding"] = {
+            "format": "int8", "weight_bits": 8, "scope": "per_channel", "modules": shards,
+        }
+    q = slimquant.SlimQuantConfig.from_config(raw)
+    method = ple.from_quant_config(q, "table", "int8", split_ngram_parts=2)
+    owner = ple if mode == "disk" else ngram_embedding
+    assert type(method) is owner.Qwen4ExpPLEPerRowEmbeddingMethod
+    assert method.storage_dtype == torch.int8
+    if declaration != "declared":
+        if mode != "disk":
+            monkeypatch.delattr(ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod")
+            with pytest.raises(ValueError, match="requires Core per-row"):
+                ple.from_quant_config(q, "table", "int8", split_ngram_parts=2)
+        return
+    with pytest.raises(ValueError, match="shard count mismatch"):
+        ple.from_quant_config(q, "table", "int8", split_ngram_parts=1)
+    for modules, ignore, reason in [
+        (["other.shard_0"], [], "conflicts"),
+        (shards, ["table"], "conflicts"),
+        (shards, shards, "conflicts"),
+        (shards[:1], [], "partially declared"),
+        (shards, shards[:1], "partially ignored"),
+    ]:
+        q.ngram_modules, q.ignore = modules, ignore
+        with pytest.raises(ValueError, match=reason):
+            ple.from_quant_config(q, "table", "int8", split_ngram_parts=2)

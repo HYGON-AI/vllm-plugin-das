@@ -359,3 +359,93 @@ def test_incompatible_core_rejected_before_decode(config, monkeypatch, missing, 
         make()
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert not make()._hcu_kpool
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode", "mixed"])
+@pytest.mark.parametrize("saved_lanes", [1, 2, 3])
+def test_normal_pool_private_metadata(monkeypatch, mode, saved_lanes):
+    from dataclasses import make_dataclass
+
+    decode = mode != "prefill"
+    prefill = mode != "decode"
+    lens = torch.tensor([[5, 999], [9, 999]])[:, 0]
+    assert not lens.is_contiguous()
+    dec = make_dataclass("Decode", ["seq_lens"])(lens)
+    slots = torch.tensor([-1] * 3 + [-1] * (3 - saved_lanes) + [0])
+    tail_slots = torch.tensor([4, 5, 6] + list(range(8 + saved_lanes, 12)))
+    offset = 2 if decode else 0
+    padding = torch.full((offset,), -1)
+    meta = make_dataclass("Meta", [
+        "num_prefills", "num_decodes", "num_decode_tokens", "slot_mapping", "decode",
+    ])(2 if prefill else 0, offset, offset, torch.cat((padding, slots)), dec)
+    ctx = NS(attn_metadata={"k": meta, "t": NS(slot_mapping=torch.cat((padding, tail_slots)))})
+    monkeypatch.setattr(owner.native, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(owner.native, "_resolve_layer_name", lambda name: name)
+
+    def probe():
+        return get_forward_context().attn_metadata["k"], _kpool_compress_insert  # noqa: F821
+
+    # Use the same global lookups as the Core function, without launching GPU ops.
+    from types import FunctionType
+    run = FunctionType(probe.__code__, dict(get_forward_context=lambda: ctx,
+                                            _kpool_compress_insert=None))
+    saved = torch.full((3, 2, 4, 1), -99.)
+    saved[2, 0, :, 0] = torch.arange(4)
+    saved[2, 1] = saved[2, 0] + 17
+    writer = Mock()
+    bound, _ = owner._bind_metadata(run, "k", None, saved, "t", normal_writer=writer)
+    current, insert = bound()
+    if decode:
+        assert current.decode.seq_lens.is_contiguous()
+        assert current.decode.seq_lens.tolist() == [5, 9]
+    assert ctx.attn_metadata["k"] is meta and meta.decode.seq_lens is lens
+    assert not lens.is_contiguous()
+    if prefill:
+        rows = torch.tensor([-1] * 3 + list(range(saved_lanes, 4))).float()[:, None]
+        insert(rows, rows + 17, None, None, slots, 4, 1, False)
+        writer.assert_called_once()
+        keys, scores = writer.call_args.args[1:3]
+        assert keys[-1, :, 0].tolist() == [0, 1, 2, 3]
+        assert scores[-1, :, 0].tolist() == [17, 18, 19, 20]
+    else:
+        assert insert is None
+
+
+@pytest.mark.parametrize("ring", [4, 8])
+@pytest.mark.parametrize("start", [0, 2, 6, 7, 10])
+def test_prefill_tail_ring(ring, start):
+    # One complete request, 12 resumed tokens on block 1, then padding.
+    # Uncommitted draft lanes in the tail must lose to recomputed rows.
+    tail = torch.full((2, 2, ring, 128), -999.)
+    base = start - start % 4
+    for pos in range(base, start):
+        tail[1, 0, pos % ring] = pos
+        tail[1, 1, pos % ring] = pos + 100
+    positions = torch.arange(start, start + 12)
+    slots = torch.cat((torch.arange(4), ring + positions % ring, torch.tensor([-1])))
+    mapping = torch.full_like(slots, -1)
+    mapping[3] = 0
+    mapping[7 - start % 4:16:4] = torch.arange(1, 4)
+    mapping[-1] = 4  # Invalid tail slot must suppress this write.
+    rows = torch.cat((torch.arange(40, 44), positions, torch.tensor([-1])))
+    keys = rows.float()[:, None].expand(-1, 128).contiguous()
+    writer = Mock()
+    owner._insert(keys, keys + 100, None, None, mapping, 4, 128, False,
+                  tail=tail, tail_slots=slots, writer=writer)
+    writer.assert_called_once()
+    mask = writer.call_args.kwargs["write_mask"]
+    assert mapping[mask].tolist() == [0, 1, 2, 3]
+    expected = torch.cat((torch.arange(40, 44), torch.arange(base, base + 12)))
+    expected = expected.float().view(4, 4, 1).expand(-1, -1, 128)
+    actual_keys, actual_gates = writer.call_args.args[1:3]
+    assert torch.equal(actual_keys[mask], expected)
+    assert torch.equal(actual_gates[mask], expected + 100)
+
+
+@pytest.mark.parametrize("ring", [0, 2, 6])
+def test_invalid_tail_ring(ring):
+    rows = torch.zeros(4, 128)
+    slots = torch.arange(4)
+    with pytest.raises(ValueError, match="tail"):
+        owner._insert(rows, rows, None, None, slots, 4, 128, False,
+                      tail=torch.empty(1, 2, ring, 128), tail_slots=slots, writer=Mock())

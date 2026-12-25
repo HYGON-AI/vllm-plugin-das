@@ -413,7 +413,25 @@ def _check_region_pairs(group):
         active.append(view)
 
 
-def _check_tensor_layout(model, state, *, initial):
+def _glm_mla_layouts(model, model_config):
+    if getattr(model_config, "quantization", None) != "hcu_glm5next_pd_channel_fp8":
+        return
+    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+
+    owners = {}
+    for prefix, layer in model.named_modules(remove_duplicate=False):
+        if (type(layer) is not MLAAttention or layer.kv_lora_rank != 512
+                or layer.is_aiter_triton_fp4_bmm_enabled
+                or layer.is_aiter_triton_fp8_bmm_enabled or layer.dcp_q_replicate):
+            continue
+        # Core splits kv_b_proj into [L,N,P] and [L,N,V] after loading.
+        heads = layer.num_heads
+        owner = owners.setdefault(id(layer), prefix)
+        yield prefix + ".W_UV", owner + ".W_UV", ("param", (heads, 512, layer.v_head_dim), model_config.dtype)
+        yield prefix + ".W_UK_T", owner + ".W_UK_T", ("param", (heads, layer.qk_nope_head_dim, 512), model_config.dtype)
+
+
+def _check_tensor_layout(model, state, *, initial, model_config=None):
     """Preflight the entire local shard before Core registers or copies anything."""
     entries, aliases = state.entries, state.aliases
     expected = {}
@@ -427,6 +445,12 @@ def _check_tensor_layout(model, state, *, initial):
         source = aliases.get(name, name)
         if canonical.setdefault(id(tensor), source if initial else name) != source:
             raise CacheConfigMismatchError(f"IPC alias mismatch for {name}")
+
+    if initial:
+        for name, owner, layout in _glm_mla_layouts(model, model_config):
+            if aliases.get(name, name) != owner or name in state.quant_changes:
+                raise CacheConfigMismatchError(f"Invalid derived MLA tensor {name}")
+            expected.setdefault(name, layout)
 
     if initial and state.quant_changes:
         # Packed layouts are allowed only for the same capable quantizer
@@ -457,7 +481,7 @@ def _preflight(model, state, model_config, *, initial):
     _check_rotary_buffers(model, state, model_config)
     _check_linear_layout(model, state)
     _check_embedding_aliases(model, state, model_config, initial=initial)
-    _check_tensor_layout(model, state, initial=initial)
+    _check_tensor_layout(model, state, initial=initial, model_config=model_config)
 
 
 class IpcModelLoader(native.IpcModelLoader):

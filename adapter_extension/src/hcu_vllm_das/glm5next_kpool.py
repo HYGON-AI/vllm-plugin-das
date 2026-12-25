@@ -60,20 +60,28 @@ def _tiles(chunk, heads, budget):
 
 
 def _insert(k, gate_score, ape, kv_cache, slot_mapping, kpool, head_dim, round_scale,
-            *, tail, tail_slots):
+            *, tail, tail_slots, writer=None):
     # A completion can be the first token of ANY request in a mixed batch.
     # Match both owner and ring offset; missing lanes come from that request's
     # previous prefill, before Core seeds the tail for the next step.
-    if tail.shape[2] != kpool or tail_slots.shape != slot_mapping.shape:
-        raise ValueError("GLM5Next Kpool requires a one-pool tail per request")
+    ring = tail.shape[2]
+    if kpool <= 0 or ring < kpool or ring % kpool or tail_slots.shape != slot_mapping.shape:
+        raise ValueError("GLM5Next Kpool requires whole pools in each tail and matching slots")
     lane = torch.arange(kpool, device=k.device)
     row = torch.arange(k.shape[0], device=k.device)[:, None] + lane - (kpool - 1)
     index = row.clamp_min(0)
-    block = tail_slots.clamp_min(0).long() // kpool
-    local = (row >= 0) & (tail_slots[index] == block[:, None] * kpool + lane)
-    keys = torch.where(local[..., None], k[index], tail[block, 0])
-    gates = torch.where(local[..., None], gate_score[index], tail[block, 1])
-    native.kpool_ops.kpool_compress_and_write_cache(
+    # MTP reserves multiple pools per physical block. Gather only the pool
+    # containing this token, including after a wrap or draft rejection.
+    slots = tail_slots.clamp_min(0).long()
+    block = slots[:, None] // ring
+    pool_slots = (slots - slots % kpool)[:, None] + lane
+    offsets = pool_slots % ring
+    local = (row >= 0) & (tail_slots[index] == pool_slots)
+    keys = torch.where(local[..., None], k[index], tail[block, 0, offsets])
+    gates = torch.where(local[..., None], gate_score[index], tail[block, 1, offsets])
+    if writer is None:
+        writer = native.kpool_ops.kpool_compress_and_write_cache
+    writer(
         kv_cache, keys, gates, ape, slot_mapping.long(), pool_size=kpool,
         head_dim=head_dim, write_mask=(slot_mapping >= 0) & (tail_slots >= 0),
         round_scale=round_scale, write_cache=True, return_compressed=False,
@@ -151,14 +159,10 @@ def _bind_paged32(run):
     return bound
 
 
-@native.eager_break_during_capture
-def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
-            tail_kv_cache, tail_prefix, topk_backend):
-    # Keep Core's graph break around the entire operation, including metadata
-    # reads on replay. Do not mutate shared forward metadata or Core globals.
+def _bind_metadata(run, k_cache_prefix, q_quant, tail_kv_cache, tail_prefix, *, normal_writer=None):
+    """Isolate per-call tail and decode metadata for both cache layouts."""
     from hcu_adapter.infra.native_namespace import bind_native
 
-    run = unwrap(native.sparse_attn_indexer_kpool)
     context = native.get_forward_context()
     metadata = context.attn_metadata
     prefix = native._resolve_layer_name(k_cache_prefix)
@@ -166,13 +170,17 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
     changes, bindings = {}, {}
     if meta is not None and meta.num_prefills:
         tail_meta = metadata[native._resolve_layer_name(tail_prefix)]
-        prefill = meta.prefill
-        budget = native.envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024**2
-        chunks = [tile for chunk in prefill.chunks
-                  for tile in _tiles(chunk, q_quant.shape[1], budget)]
-        changes["prefill"] = replace(prefill, chunks=chunks)
+        if tail_kv_cache is None:
+            raise ValueError("GLM5Next KPool prefill requires a request tail cache")
+        if normal_writer is None:
+            prefill = meta.prefill
+            budget = native.envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024**2
+            chunks = [tile for chunk in prefill.chunks
+                      for tile in _tiles(chunk, q_quant.shape[1], budget)]
+            changes["prefill"] = replace(prefill, chunks=chunks)
         slots = tail_meta.slot_mapping[meta.num_decode_tokens:meta.slot_mapping.shape[0]]
-        bindings["_kpool_compress_insert"] = partial(_insert, tail=tail_kv_cache, tail_slots=slots)
+        bindings["_kpool_compress_insert"] = partial(
+            _insert, tail=tail_kv_cache, tail_slots=slots, writer=normal_writer)
     # Core passes the same lengths to paged logits and TopK. Neither kernel
     # takes a row stride, so normalize once, including mixed prefill/decode.
     if meta is not None and meta.num_decodes and not meta.decode.seq_lens.is_contiguous():
@@ -182,7 +190,18 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
         private.attn_metadata = metadata.copy()
         private.attn_metadata[prefix] = replace(meta, **changes)
         bindings["get_forward_context"] = lambda: private
+    if bindings:
         run = bind_native(run, bindings)
+    return run, meta
+
+
+@native.eager_break_during_capture
+def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
+            tail_kv_cache, tail_prefix, topk_backend):
+    # Keep Core's graph break around the entire operation, including metadata
+    # reads on replay. Do not mutate shared forward metadata or Core globals.
+    run, meta = _bind_metadata(
+        unwrap(native.sparse_attn_indexer_kpool), k_cache_prefix, q_quant, tail_kv_cache, tail_prefix)
     if meta is not None and meta.num_decodes:
         page = kv_cache.shape[1]
         if page == 32:
@@ -198,6 +217,16 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
 class HcuGlm5NextKpool(native.SparseAttnIndexerKpool):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        from .glm_pd_profile import pd_role
+        self._pd_forward = None
+        if (pd_role(native.get_current_vllm_config_or_none()) and _device_architecture() == "gfx938"
+                and optional_custom_ops_allowed()):
+            import os
+            if (os.getenv("VLLM_HCU_INDEXER_KCACHE_LAYOUT") != "normal"
+                    or self.use_fp4_cache or self.head_dim != 128):
+                raise ValueError("GLM P/D requires NORMAL FP8 KPool with D128")
+            from .glm_pd_kpool import forward
+            self._pd_forward = forward
         self._hcu_kpool = (
             self.tail_cache is not None and not self.use_fp4_cache
             and not self.skip_k_cache_insert and self.topk_backend == "auto"
@@ -211,6 +240,9 @@ class HcuGlm5NextKpool(native.SparseAttnIndexerKpool):
 
     def forward_hip(self, hidden_states, q_quant, k, weights, *, gate_score=None,
                     compress_ape=None, index_kpool=1, positions=None):
+        if getattr(self, "_pd_forward", None) is not None and index_kpool == 4:
+            return self._pd_forward(self, hidden_states, q_quant, k, weights,
+                                    gate_score, compress_ape, index_kpool, positions)
         if not self._hcu_kpool or index_kpool != 4 or not isinstance(q_quant, torch.Tensor):
             return super().forward_hip(
                 hidden_states, q_quant, k, weights, gate_score=gate_score,
