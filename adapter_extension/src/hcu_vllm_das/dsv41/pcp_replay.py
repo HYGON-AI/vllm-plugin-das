@@ -27,7 +27,17 @@ def supports_balanced_replay(cfg):
             and getattr(cfg.model_config.hf_text_config, 'sliding_window', None) == 128)
 
 
-class FixedHTReplayModelState(DeepseekV41ModelState):
+class MultimodalPCPModelState(DeepseekV41ModelState):
+    def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
+        if self.supports_mm_inputs and input_batch.pcp is not None and input_batch.num_tokens == 0:
+            # Core keeps one zero-length row on an empty rank. Its start can
+            # fall inside an image. Hide that row only from embedding lookup,
+            # keeping the encoder schedule, padded extent and original PCP batch.
+            input_batch = replace(input_batch, req_ids=[])
+        return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
+
+
+class FixedHTReplayModelState(MultimodalPCPModelState):
     def _prepare_replay_batch(self, input_batch, *args, **kwargs):
         super()._prepare_replay_batch(input_batch, *args, **kwargs)
         replay = self.decoder_replay_layers.replay_batch
@@ -47,8 +57,8 @@ def multimodal_pcp_manager_cls(base):
     class MultimodalPCPManager(base):
         @staticmethod
         def validate_config(vllm_config, supports_mm_inputs):
-            # V4.1 merges vision embeddings before PCP partitioning. Skip only
-            # the blanket MM guard and keep the selected manager's other checks.
+            # V4.1 gathers vision embeddings on each rank after partitioning.
+            # Keep the selected manager's checks except for the blanket MM guard.
             return base.validate_config(vllm_config, False)
 
     return MultimodalPCPManager
@@ -156,7 +166,7 @@ class WindowBalancedPCPManager(MultimodalPCPManager):
         return local
 
 
-class WindowBalancedModelState(DeepseekV41ModelState):
+class WindowBalancedModelState(MultimodalPCPModelState):
     def _kept_input_batch(self, input_batch, slot_mappings, replay_start, kept_lens, num_padded):
         if (getattr(input_batch, '_hcu_equal_replay_window', None)
                 == self.decoder_replay_layers.window):

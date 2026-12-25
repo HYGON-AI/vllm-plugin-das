@@ -36,9 +36,18 @@ path. Both the regular runner and the W4A8 profiling runner use multimodal
 PCP validation with replicated or sharded KV caches. W4A8 profiling keeps its
 rank-local padding and workspace calculations.
 
+Core partitions the batch before each rank gathers image embeddings.
+When a short continuation leaves a rank with no tokens, Core keeps a
+zero-length row for PCP. The V4.1 model state omits this row from image
+lookup while preserving the encoder schedule, cache updates, padding and
+the original batch for subsequent communication.
+
 ## Scope of this change
 
 CPU tests cover the Adapter runner selection, Core manager construction,
 and delayed binding of block tables for regular and W4A8 profiling runners,
-with and without Layer Split. Check the checkpoint metadata and vision
-weights before hardware validation.
+with and without Layer Split. They also run partitioning and embedding
+preparation for all eight simulated ranks with 1–8 tokens remaining.
+The cases cover images ending at or crossing token 32768, scheduled and
+cached vision outputs, and regular, W4A8 and balanced replay configurations.
+Check the checkpoint metadata and vision weights before hardware validation.

@@ -34,14 +34,10 @@ def config(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("profile", [False, True])
-@pytest.mark.parametrize("split", [False, True])
-def test_multimodal_runner_factory(config, monkeypatch, profile, split):
-    from vllm.v1.worker.gpu import pcp_manager
+def _create_runner(config, monkeypatch, profile, split):
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from hcu_vllm_das import dsa_prefill_runner as runners
-    from hcu_vllm_das.dsv41.w4a8_profile import W4A8ProfilePCPManager
 
     if split:
         config.additional_config["hcu_layer_split"] = {"enabled": True}
@@ -54,11 +50,22 @@ def test_multimodal_runner_factory(config, monkeypatch, profile, split):
         self.supports_mm_inputs = cfg.model_config.supports_multimodal_inputs
 
     monkeypatch.setattr(GPUModelRunner, "__init__", init)
-    monkeypatch.setattr(pcp_manager, "get_pcp_group", lambda: NS(rank_in_group=0))
     assert runners._needs_prefill_runner(config)
     device = torch.device("cpu")
     runner = runners._create(config, device)
     assert isinstance(runner, runners.LayerSplitPrefillRunnerMixin) == split
+    return runner
+
+
+@pytest.mark.parametrize("profile", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_multimodal_runner_factory(config, monkeypatch, profile, split):
+    from vllm.v1.worker.gpu import pcp_manager
+    from hcu_vllm_das.dsv41.w4a8_profile import W4A8ProfilePCPManager
+
+    monkeypatch.setattr(pcp_manager, "get_pcp_group", lambda: NS(rank_in_group=0))
+    runner = _create_runner(config, monkeypatch, profile, split)
+    device = torch.device("cpu")
 
     def build_manager():
         return pcp_manager.maybe_build_pcp_manager(
@@ -80,6 +87,90 @@ def test_multimodal_runner_factory(config, monkeypatch, profile, split):
     config.lora_config = object()
     with pytest.raises(NotImplementedError, match="LoRA"):
         build_manager()
+
+
+@pytest.mark.parametrize("mode", ["regular", "w4a8", "balanced"])
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("tail", range(1, 9))
+@pytest.mark.parametrize("crosses_boundary", [False, True])
+def test_pcp_image_chunk_tail(config, monkeypatch, mode, split, tail, crosses_boundary):
+    from vllm.config import CUDAGraphMode
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+    from vllm.utils import torch_utils
+    from vllm.v1.worker.gpu import pcp_manager
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.mm import encoder_runner
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+    from hcu_vllm_das.models.v41_pcp import HcuV41PcpForCausalLM
+    from hcu_vllm_das.dsv41.pcp_replay import WindowBalancedPCPManager
+    from hcu_vllm_das.dsv41.w4a8_profile import W4A8ProfilePCPManager
+
+    monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
+    monkeypatch.setattr(encoder_runner, "PIN_MEMORY", False)
+    monkeypatch.setenv("VLLM_HCU_DSV41_BALANCED_PCP_REPLAY", "1")
+    config.model_config.hf_text_config.sliding_window = 128
+    config.cache_config = NS(swa_bounded_replay=True)
+    config.additional_config["hcu_dsv41_w4a8_ht_fixed_capacity"] = mode == "w4a8"
+    if mode == "balanced":
+        config.kernel_config.moe_backend = "deep_gemm_mega_moe"
+    runner = _create_runner(config, monkeypatch, mode != "regular", split)
+    outer = object.__new__(HcuV41PcpForCausalLM)
+    outer._hcu_pcp_config = config
+    state = object.__new__(outer.get_model_state_cls())
+    state.supports_mm_inputs = True
+    state.mm_pruner = state.prompt_embeds_state = None
+
+    device = torch.device("cpu")
+    # Four remaining tokens reproduce [32497, 32771) plus one text token.
+    image_end = 32768 + (max(1, tail - 1) if crosses_boundary else 0)
+    batch = InputBatch.make_dummy(1, tail, InputBuffers(1, tail, device), is_padding=False)
+    batch.num_computed_tokens_np[:] = batch.num_computed_prefill_tokens_np[:] = 32768
+    batch.prefill_len_np[:] = 32768 + tail
+    batch.has_prefill = True
+    batch.is_prefilling_np[:] = True
+    batch.seq_lens_cpu_upper_bound += 32768
+    batch.seq_lens += 32768
+    batch.positions.copy_(torch.arange(32768, 32768 + tail))
+    feature = MultiModalFeatureSpec(
+        data={}, modality="image", identifier="img",
+        mm_position=PlaceholderRange(offset=image_end - 274, length=274),
+    )
+    vision = torch.arange(274, dtype=torch.float32).view(-1, 1)
+
+    def embed(ids, multimodal_embeddings, is_multimodal):
+        assert is_multimodal.numel() == len(ids)
+        out = torch.full((len(ids), 1), -1.0)
+        if multimodal_embeddings:
+            out[is_multimodal] = torch.cat(multimodal_embeddings)
+        return out
+
+    group = NS(rank_in_group=0)
+    monkeypatch.setattr(pcp_manager, "get_pcp_group", lambda: group)
+    for rank in range(8):
+        group.rank_in_group = rank
+        manager = pcp_manager.maybe_build_pcp_manager(
+            config, device, runner.supports_mm_inputs, cls=runner.pcp_manager_cls,
+        )
+        assert isinstance(manager, WindowBalancedPCPManager) == (mode == "balanced" and split)
+        assert isinstance(manager, W4A8ProfilePCPManager) == (mode == "w4a8")
+        local = manager.partition_batch(batch, NS(cg_mode=CUDAGraphMode.NONE))
+        assert local.num_tokens == int(rank < tail)
+        state.encoder_cache = EncoderCache()
+        state.encoder_cache.add_request(batch.req_ids[0], [feature])
+        state.encoder_runner = encoder_runner.EncoderRunner(
+            NS(embed_input_ids=embed), tail, 1, state.encoder_cache, torch.float32, device,
+        )
+        state.encoder_runner.execute_mm_encoder = lambda kwargs: [vision]
+        # Check both a scheduled encode and a continuation using the cached image.
+        for schedule in ({batch.req_ids[0]: [0]}, {}):
+            result = state.prepare_inputs_embeds(schedule, local, None)
+            assert state.encoder_cache.encoder_outputs["img"] is vision
+            assert result.shape == (local.num_tokens_after_padding, 1)
+            assert local.req_ids == batch.req_ids and local.pcp is not None
+            if rank < tail:
+                pos = 32768 + rank
+                expected = pos - feature.mm_position.offset if pos < image_end else -1
+                assert result[0].item() == expected
 
 
 def test_replicated_runner_only_matches_v41_multimodal_pcp(config):
