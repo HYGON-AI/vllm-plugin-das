@@ -18,8 +18,6 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Callable, Iterator, Sequence, TypeVar
 
-from ._diagnostics import check_failure, display_path
-
 
 class ProcessRole(str, Enum):
     """The vLLM process in which a patch was observed."""
@@ -146,8 +144,8 @@ class PatchRegistry:
             if existing is not None:
                 if existing.targets != target_tuple:
                     raise ValueError(
-                        f"patch id {display_path(patch_id)!r} is already bound to "
-                        f"{display_path(existing.targets)}, not {display_path(target_tuple)}"
+                        f"patch id {patch_id!r} is already bound to "
+                        f"{existing.targets!r}, not {target_tuple!r}"
                     )
                 return existing
             record = PatchRecord(
@@ -171,16 +169,16 @@ class PatchRegistry:
         current_thread = threading.get_ident()
         with self._condition:
             if patch_id not in self._records:
-                raise KeyError(f"patch {display_path(patch_id)!r} has not been declared")
+                raise KeyError(f"patch {patch_id!r} has not been declared")
             while self._records[patch_id].status is PatchStatus.APPLYING:
                 if self._owners.get(patch_id) == current_thread:
-                    raise RuntimeError(f"re-entrant application of patch {display_path(patch_id)!r}")
+                    raise RuntimeError(f"re-entrant application of patch {patch_id!r}")
                 self._condition.wait()
 
             record = self._records[patch_id]
             if record.status is PatchStatus.FAILED:
                 raise LatchedPatchError(
-                    f"patch {display_path(patch_id)!r} previously failed: {record.failure_reason}"
+                    f"patch {patch_id!r} previously failed: {record.failure_reason}"
                 )
             if record.status in {PatchStatus.APPLIED, PatchStatus.SKIPPED}:
                 return False
@@ -203,7 +201,7 @@ class PatchRegistry:
                 return record
             if record.status is not PatchStatus.APPLYING:
                 raise RuntimeError(
-                    f"cannot mark patch {display_path(patch_id)!r} applied from {record.status.value!r}"
+                    f"cannot mark patch {patch_id!r} applied from {record.status.value!r}"
                 )
             updated = replace(
                 record,
@@ -222,7 +220,7 @@ class PatchRegistry:
                 return record
             if record.status not in {PatchStatus.ARMED, PatchStatus.APPLYING}:
                 raise RuntimeError(
-                    f"cannot skip patch {display_path(patch_id)!r} from {record.status.value!r}"
+                    f"cannot skip patch {patch_id!r} from {record.status.value!r}"
                 )
             updated = replace(
                 record,
@@ -231,7 +229,7 @@ class PatchRegistry:
                 # This distinguishes "disabled and therefore skipped" from
                 # "requested but unavailable" in the process report.
                 feature_enabled=record.feature_enabled,
-                failure_reason=display_path(reason) if reason is not None else None,
+                failure_reason=reason,
                 updated_at=time.time(),
             )
             self._finish(patch_id, updated)
@@ -245,7 +243,7 @@ class PatchRegistry:
                 return record
             if record.status in {PatchStatus.APPLIED, PatchStatus.SKIPPED}:
                 raise RuntimeError(
-                    f"cannot fail patch {display_path(patch_id)!r} from {record.status.value!r}"
+                    f"cannot fail patch {patch_id!r} from {record.status.value!r}"
                 )
             updated = replace(
                 record,
@@ -255,7 +253,7 @@ class PatchRegistry:
                 # so diagnostics can distinguish a disabled path from an
                 # enabled feature whose required patch failed.
                 feature_enabled=record.feature_enabled,
-                failure_reason=display_path(reason) if reason is not None else None,
+                failure_reason=reason,
                 updated_at=time.time(),
             )
             self._finish(patch_id, updated)
@@ -301,23 +299,12 @@ class PatchRegistry:
         pid = os.getpid()
         role = self.process_role().value
         patches: dict[str, object] = {}
-        records = self.snapshot()
-        # Preserve original lookup keys in get()/snapshot(), and never
-        # overwrite another record when two display names coincide.
-        reserved = {record.patch_id for record in records}
-        for record in records:
-            key = display_path(record.patch_id)
-            if key != record.patch_id:
-                base = key
-                index = 1
-                while key in patches or key in reserved:
-                    index += 1
-                    key = f"{base}#{index}"
-            patches[key] = {
+        for record in self.snapshot():
+            patches[record.patch_id] = {
                 "pid": pid,
                 "process_role": role,
                 "status": record.status.value,
-                "targets": [display_path(target) for target in record.targets],
+                "targets": list(record.targets),
                 "failure_reason": record.failure_reason,
                 "feature_enabled": record.feature_enabled,
                 "updated_at": record.updated_at,
@@ -341,8 +328,8 @@ class PatchRegistry:
         patch_id = self._validate_patch_id(patch_id)
         try:
             return self._records[patch_id]
-        except KeyError:
-            raise KeyError(f"patch {display_path(patch_id)!r} has not been declared") from None
+        except KeyError as exc:
+            raise KeyError(f"patch {patch_id!r} has not been declared") from exc
 
     def _finish(self, patch_id: str, record: PatchRecord) -> None:
         self._records[patch_id] = record
@@ -352,11 +339,11 @@ class PatchRegistry:
     @staticmethod
     def _format_failure(error: BaseException | str) -> str:
         if isinstance(error, BaseException):
-            message = display_path(error)
+            message = str(error)
             return f"{type(error).__name__}: {message}" if message else type(error).__name__
         if not isinstance(error, str) or not error.strip():
             raise ValueError("failure reason must be a non-empty string or exception")
-        return display_path(error.strip())
+        return error.strip()
 
 
 _T = TypeVar("_T")
@@ -394,7 +381,6 @@ def run_patch(
         result = callback()
     except BaseException as exc:
         registry.mark_failed(patch_id, exc)
-        check_failure(exc)
         raise
     registry.mark_applied(patch_id, feature_enabled=feature_enabled)
     return result
@@ -419,7 +405,6 @@ def applying_patch(
         yield True
     except BaseException as exc:
         registry.mark_failed(patch_id, exc)
-        check_failure(exc)
         raise
     else:
         registry.mark_applied(patch_id, feature_enabled=feature_enabled)

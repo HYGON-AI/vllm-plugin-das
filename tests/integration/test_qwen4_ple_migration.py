@@ -27,37 +27,6 @@ def plugin_ple_overrides(monkeypatch):
     monkeypatch.setattr(amd_ple_layer, "Qwen4ExpNGramEmbedding", AmdNGramEmbedding)
 
 
-def test_ple_weight_error_display():
-    import traceback
-    from types import SimpleNamespace
-
-    from hcu_vllm_das.qwen4._diagnostics import display_path
-
-    loader = AmdNGramEmbedding.load_weights
-    layer = SimpleNamespace(
-        layer_multipliers=torch.zeros(4),
-        ngram_heads_offsets=torch.zeros(1),
-        ngram_heads_vocab_sizes=torch.zeros(1),
-        ngram_embedding=object(),
-        split_ngram_parts=2,
-    )
-    with pytest.raises(ValueError, match="Shape mismatch") as caught:
-        loader(layer, [("layer_multipliers", torch.zeros(3))])
-    rendered = "".join(traceback.format_exception(caught.value))
-    assert "expected (4,), got (3,)" in rendered
-    assert display_path(rendered) == rendered
-
-    with pytest.raises(ValueError, match="shard index 2") as caught:
-        loader(layer, [("ngram_embedding.shard_2.weight", torch.ones(1))])
-    rendered = "".join(traceback.format_exception(caught.value))
-    assert display_path(rendered) == rendered
-
-    # A subsequent valid load still updates the buffer and reports its name.
-    weights = iter([("layer_multipliers", torch.ones(4))])
-    assert loader(layer, weights) == {"layer_multipliers"}
-    assert torch.equal(layer.layer_multipliers, torch.ones(4))
-
-
 def _host_reload_config(path):
     hf_config = Qwen4ExpTextConfig(
         architectures=["Qwen4ExpForCausalLM"],
@@ -127,7 +96,7 @@ def _host_reload_shards(module, source):
         yield f"ngram_embedding.shard_{shard}.weight", source[begin : begin + size]
 
 
-@pytest.mark.parametrize("backend", ["amd", "nvidia"], ids=["hcu", "nvidia"])
+@pytest.mark.parametrize("backend", ["amd", "nvidia"])
 def test_pinned_ple_reload_avoids_a_full_accelerator_table(
     dist_init, tmp_path, backend
 ):
@@ -161,7 +130,7 @@ def test_pinned_ple_reload_avoids_a_full_accelerator_table(
         torch.testing.assert_close(original, source, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("backend", ["amd", "nvidia"], ids=["hcu", "nvidia"])
+@pytest.mark.parametrize("backend", ["amd", "nvidia"])
 def test_pinned_ple_reload_does_not_buffer_nonoverlapping_shards(
     dist_init, tmp_path, backend
 ):
@@ -193,7 +162,7 @@ def test_pinned_ple_reload_does_not_buffer_nonoverlapping_shards(
         torch.testing.assert_close(original, source, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("backend", ["amd", "nvidia"], ids=["hcu", "nvidia"])
+@pytest.mark.parametrize("backend", ["amd", "nvidia"])
 @pytest.mark.parametrize("hash_first", [True, False])
 def test_pinned_ple_reload_updates_serialized_hash_buffers(
     dist_init, tmp_path, backend, hash_first
