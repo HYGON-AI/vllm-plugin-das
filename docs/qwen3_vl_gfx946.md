@@ -1,6 +1,6 @@
 # Qwen3-VL-8B-Instruct on gfx946
 
-For the DTK 1222 build, see [phase GEMM with native small-M text projections](qwen3_vl_phase_gemm.md).
+For the DTK 1222 build, see [phase GEMM with native text projections](qwen3_vl_phase_gemm.md).
 
 ## NN launcher
 

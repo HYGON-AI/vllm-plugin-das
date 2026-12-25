@@ -130,7 +130,7 @@ class HcuFeatureConfig:
     vision_rope: bool | None = None
     vision_bias: bool | None = None
     qwen3_vl_mlp: bool | None = None
-    # Opt-in to native small-M and transient NT projections.
+    # Opt-in to native text and packed NT vision projections.
     qwen3_vl_phase_gemm: bool = False
     # None means unresolved at the EngineArgs boundary. Platform validation
     # freezes the effective CP-head mode to bool before compilation hashing;

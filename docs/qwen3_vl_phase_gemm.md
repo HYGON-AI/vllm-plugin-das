@@ -3,7 +3,7 @@
 This opt-in path targets one 96-CU gfx946 with DTK 27.04 (1222 build),
 vLLM 0.28.1 and PyTorch 2.13.0. Each projection reads the live weight.
 Budget for model weights, the 64 GiB KV cache, temporary NT layouts and graph
-allocations. The largest GateUp transpose uses 192 MiB in BF16.
+allocations. GateUp runs at full width on the original weight.
 
 ## Start the service
 
@@ -50,10 +50,11 @@ To restore the previous setup, restart with the
 
 ## Dispatch and compatibility
 
-- For text QKV, O, GateUp and Down, M counts flattened input rows. M ≤ 256 uses
-  full-width `F.linear` on the original BF16 weight. This includes short prefill.
-  Larger M and the three selected vision projections use packed NT. GateUp
-  remains a single projection. A custom op keeps the branch inside the runtime.
+- Text QKV, O, GateUp and Down use full-width `F.linear` on the current
+  BF16 weight for all prefill and decode sizes. The previous switch at 257
+  rows rebuilt 368 MiB of transposed text weights per layer, or 12.94 GiB
+  across 36 layers. These figures count transpose outputs, not peak memory.
+- The three selected vision projections keep the packed NT layout.
   For biased vision QKV and MLP projections, `torch.addmm` includes the bias
   before the BF16 output cast. Bias-free NT projections still use `torch.mm`.
 - The worker checks the device, model and DTK file fingerprints before enabling
@@ -63,9 +64,8 @@ To restore the previous setup, restart with the
   engine in the same process can then initialize its own table. The plugin
   clears only its own `ROCBLAS_TENSILE_LIBPATH` value. The installed DTK files
   are read-only inputs. No tuning runs at startup.
-- The NT path materializes the transpose inside each call. A captured graph
-  replays the transpose too. This adds work to large text steps and vision,
-  but eliminates the persistent copy that could go stale after direct writes.
+- Vision builds its NT operand from the live weight inside each call.
+  Captured graphs read the current weights for both text and vision.
   In-place updates, including `weight.data.copy_()`, need no refresh call.
   Complete updates before inference resumes. Preserve storage addresses for
   graph replay. Replacing storage or parameters requires graph recapture.
@@ -73,10 +73,6 @@ To restore the previous setup, restart with the
   can contain a separate BF16 bias addition after the projection.
   The opt-in worker registers the phase op and fake implementation
   before cached graph restore, even if no projection has run yet.
-- At M=257, the four text weights materialize 368 MiB of BF16 transposes per
-  layer, totaling 12.94 GiB across 36 layers per forward. This counts only
-  transpose outputs. Peak memory and actual HBM traffic require separate
-  measurements. At M=256, the text path skips this work. Vision remains NT.
 - Each eligible prefill step builds a CPU map of active 128-token pages once
   per attention metadata instance. Layers gather their own K/V tensors.
   Updating the block table invalidates the map. Decode skips this map.

@@ -65,7 +65,7 @@ def _roundtrip(path, mode):
                 torch.empty(257, 4096), torch.empty(4096, 4096), torch.empty(4096)
             )
             assert all(y.shape == (257, 4096) for y in outputs)
-        # The real O projection crosses the native/NT boundary.
+        # Exercise the O projection on both sides of the former row threshold.
         x = torch.zeros(257, 4096)
         x[:, 0] = 1
         w = torch.ones(4096, 4096)

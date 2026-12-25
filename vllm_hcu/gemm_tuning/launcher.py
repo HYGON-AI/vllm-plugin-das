@@ -161,5 +161,5 @@ def prepare_qwen3_vl(config, device, *, owner=None):
         raise RuntimeError(
             "qwen3_vl_phase_gemm requires gfx946, 96 CU and the matching DTK 1222 tables"
         )
-    LOG.info("Qwen3-VL phase GEMM enabled: native text M <= 256, packed NT otherwise")
+    LOG.info("Qwen3-VL phase GEMM enabled: native text at all M, packed NT vision")
     return cleanup

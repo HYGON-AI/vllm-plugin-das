@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Regression coverage for the opt-in phase split, config and worker admission."""
+"""Regression coverage for the opt-in projection routing, config and worker admission."""
 
 import os
 import sys
@@ -14,9 +14,11 @@ from vllm_hcu.patch.config import HcuFeatureConfig, get_hcu_config
 from vllm_hcu.patch.platform.core_fix.patch_vllm_config import apply_qwen3_vl_master
 
 
-@pytest.mark.parametrize("dims", [(1,), (16,), (236,), (2, 128), (257,), (2, 256)])
+@pytest.mark.parametrize(
+    "dims", [(1,), (16,), (236,), (2, 128), (257,), (2, 256), (16384,)]
+)
 @pytest.mark.parametrize("text", [True, False])
-def test_phase_routes_by_flattened_rows(monkeypatch, dims, text):
+def test_phase_routes_by_projection_at_every_row_count(monkeypatch, dims, text):
     monkeypatch.setattr(phase, "TEXT_SHAPES", {(16, 8)} if text else set())
     weight = torch.ones(16, 8, dtype=torch.bfloat16)
     x = torch.ones(*dims, 16, dtype=weight.dtype)[..., ::2]
@@ -30,8 +32,7 @@ def test_phase_routes_by_flattened_rows(monkeypatch, dims, text):
 
     monkeypatch.setattr(phase, "_packed_mm", record)
     result = phase.project(x, weight)
-    native = text and x.numel() // 8 <= 256
-    assert calls == ([] if native else [(8, 16)])
+    assert calls == ([] if text else [(8, 16)])
     assert result.shape == (*dims, 16) and result.is_contiguous()
     torch.testing.assert_close(result, torch.full_like(result, 8))
 
