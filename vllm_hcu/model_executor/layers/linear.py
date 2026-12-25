@@ -290,8 +290,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             from vllm_hcu.model_executor.layers.qwen3_vl_phase import eligible, project
 
             if eligible(layer.weight):
-                result = project(x, layer.weight)
-                return result if bias is None else result + bias
+                return project(x, layer.weight, bias)
         if self._bolt_gemm is not None:
             weight = layer.weight.t() if henvs.VLLM_USE_NN else layer.weight
             return self._bolt_gemm(layer, x, weight, bias)

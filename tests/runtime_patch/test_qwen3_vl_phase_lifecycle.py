@@ -154,7 +154,15 @@ def test_phase_init_failure_releases_tables(monkeypatch):
 
 
 @pytest.mark.usefixtures("tables")
-@pytest.mark.parametrize("stage", ["load_model", "compile_or_warm_up_model"])
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "load_model",
+        "determine_available_memory",
+        "initialize_from_config",
+        "compile_or_warm_up_model",
+    ],
+)
 def test_phase_late_startup_failure_releases_tables(monkeypatch, stage):
     worker = _worker()
     worker._phase_cleanup = launcher.prepare_qwen3_vl(
@@ -162,11 +170,60 @@ def test_phase_late_startup_failure_releases_tables(monkeypatch, stage):
     )
     path = Path(os.environ[launcher.LIBPATH])
 
+    args = (object(),) if stage == "initialize_from_config" else ()
+    error = torch.OutOfMemoryError(stage)
+
     def fail(*args, **kwargs):
-        raise RuntimeError("startup failed")
+        raise error
 
     monkeypatch.setattr(Worker, stage, fail)
-    with pytest.raises(RuntimeError, match="startup failed"):
-        getattr(worker, stage)()
+    with pytest.raises(torch.OutOfMemoryError) as caught:
+        getattr(worker, stage)(*args)
+    assert caught.value is error
+    assert worker._phase_cleanup is None
     assert os.getenv(launcher.LIBPATH) is None
     assert not path.exists()
+
+    # Keep the failed worker alive. A retry must not depend on its finalizer.
+    retry = _worker()
+    retry._phase_cleanup = launcher.prepare_qwen3_vl(retry.vllm_config, 0, owner=retry)
+    try:
+        worker.shutdown()
+        assert Path(os.environ[launcher.LIBPATH]).is_dir()
+        config = object()
+        monkeypatch.setattr(Worker, "determine_available_memory", lambda self: 1234)
+        seen = []
+        monkeypatch.setattr(
+            Worker, "initialize_from_config", lambda self, cfg: seen.append(cfg)
+        )
+        assert retry.determine_available_memory() == 1234
+        retry.initialize_from_config(config)
+        assert seen == [config]
+        assert Path(os.environ[launcher.LIBPATH]).is_dir()
+    finally:
+        retry.shutdown()
+    assert os.getenv(launcher.LIBPATH) is None
+
+
+@pytest.mark.parametrize("shape", sorted(phase.VISION_SHAPES))
+@torch.inference_mode()
+def test_phase_vision_bias_before_bf16_rounding(monkeypatch, shape):
+    from vllm_hcu.model_executor.layers import linear
+
+    monkeypatch.setattr(linear.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(linear.henvs, "VLLM_USE_NN", False)
+    monkeypatch.setattr(
+        phase, "eligible", lambda w: tuple(w.shape) in phase.VISION_SHAPES
+    )
+    method = object.__new__(linear.UnquantizedLinearMethod)
+    method._phase_gemm = True
+    n, k = shape
+    layer = NS(weight=torch.ones(n, k, dtype=torch.bfloat16))
+    x = torch.zeros(2, 3, 2 * k, dtype=torch.bfloat16)[..., ::2]
+    x[..., 0] = 1
+    x[..., 1] = 2**-9
+    bias = torch.full((n,), -1, dtype=x.dtype)
+    # The dot product rounds to 1 in BF16, losing the entire residual.
+    expected = torch.full((2, 3, n), 2**-9, dtype=x.dtype)
+    actual = method.apply(layer, x, bias)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

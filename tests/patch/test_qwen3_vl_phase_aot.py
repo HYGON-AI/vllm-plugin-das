@@ -18,7 +18,7 @@ def _roundtrip(path, mode):
 
     from vllm_hcu.gemm_tuning import launcher
 
-    name = "qwen3_vl_phase_linear_v2"
+    name = "qwen3_vl_phase_linear_v3"
     # Importing the generic launcher alone must leave phase dispatch disabled.
     assert not hasattr(torch.ops.vllm_hcu, name)
     if mode == "save":
@@ -27,7 +27,10 @@ def _roundtrip(path, mode):
         graph = torch.fx.Graph()
         x, w = graph.placeholder("x"), graph.placeholder("weight")
         op = getattr(torch.ops.vllm_hcu, name).default
-        graph.output(graph.call_function(op, (x, w)))
+        bias = graph.placeholder("bias")
+        graph.output(
+            (graph.call_function(op, (x, w)), graph.call_function(op, (x, w, bias)))
+        )
         module = torch.fx.GraphModule({}, graph)
         path.write_bytes(GraphPickler.dumps(module, Options(ops_filter=None)))
         return
@@ -58,15 +61,21 @@ def _roundtrip(path, mode):
         )
         module.recompile()
         with FakeTensorMode():
-            y = module(torch.empty(257, 4096), torch.empty(4096, 4096))
-            assert y.shape == (257, 4096)
+            outputs = module(
+                torch.empty(257, 4096), torch.empty(4096, 4096), torch.empty(4096)
+            )
+            assert all(y.shape == (257, 4096) for y in outputs)
         # The real O projection crosses the native/NT boundary.
         x = torch.zeros(257, 4096)
         x[:, 0] = 1
         w = torch.ones(4096, 4096)
         for m in (256, 257):
             w.add_(1)
-            torch.testing.assert_close(module(x[:m], w), w[:, 0].expand(m, -1))
+            bias = torch.arange(4096, dtype=x.dtype)
+            plain, biased = module(x[:m], w, bias)
+            expected = w[:, 0].expand(m, -1)
+            torch.testing.assert_close(plain, expected)
+            torch.testing.assert_close(biased, expected + bias)
     finally:
         cleanup()
 

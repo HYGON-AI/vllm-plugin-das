@@ -24,6 +24,7 @@ logger = init_logger(__name__)
 runner_logger = init_logger("vllm.hcu.runner")
 
 if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 
@@ -238,6 +239,20 @@ class HcuGPUWorker(Worker):
             )
 
             refresh_glm53_router_gates(self.model_runner.model)
+
+    def determine_available_memory(self) -> int:
+        try:
+            return super().determine_available_memory()
+        except BaseException:
+            self._release_phase_tables()
+            raise
+
+    def initialize_from_config(self, kv_cache_config: "KVCacheConfig") -> None:
+        try:
+            super().initialize_from_config(kv_cache_config)
+        except BaseException:
+            self._release_phase_tables()
+            raise
 
     def compile_or_warm_up_model(self):
         try:

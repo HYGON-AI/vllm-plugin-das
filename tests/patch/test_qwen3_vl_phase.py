@@ -23,10 +23,10 @@ def test_phase_routes_by_flattened_rows(monkeypatch, dims, text):
     calls = []
     packed_mm = phase._packed_mm
 
-    def record(x, kn):
+    def record(x, kn, bias):
         calls.append(kn.shape)
         assert kn.is_contiguous()
-        return packed_mm(x, kn)
+        return packed_mm(x, kn, bias)
 
     monkeypatch.setattr(phase, "_packed_mm", record)
     result = phase.project(x, weight)
@@ -173,8 +173,13 @@ def test_direct_writes_visible_in_captured_projections(shape):
         x = torch.zeros(257, k, dtype=weight.dtype, device=weight.device)
         x[:, 0] = 1
 
+        bias = None
+        if shape in phase.VISION_SHAPES:
+            x[:, 1] = 2**-9
+            bias = weight.new_zeros(n)
+
         def run():
-            return [phase.project(x[:m], weight) for m in (256, 257)]
+            return [phase.project(x[:m], weight, bias) for m in (256, 257)]
 
         for _ in range(3):
             run()
@@ -184,10 +189,16 @@ def test_direct_writes_visible_in_captured_projections(shape):
         for value in (2, 3):
             weight.data.copy_(torch.full_like(weight, value))
             weight.data[7, 0] = -value
+            if bias is not None:
+                # Cancel the leading term, leaving only the small residual.
+                bias.copy_(weight[:, 0].neg())
             graph.replay()
             for y in outputs + run():
-                expected = torch.full_like(y, value)
-                expected[:, 7] = -value
+                if bias is None:
+                    expected = torch.full_like(y, value)
+                    expected[:, 7] = -value
+                else:
+                    expected = torch.full_like(y, value * 2**-9)
                 torch.testing.assert_close(y, expected, rtol=0, atol=0)
 
 

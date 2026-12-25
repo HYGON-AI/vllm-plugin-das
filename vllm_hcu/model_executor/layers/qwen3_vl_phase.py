@@ -20,17 +20,21 @@ def eligible(weight: Tensor) -> bool:
     )
 
 
-def _packed_mm(x: Tensor, weight_kn: Tensor) -> Tensor:
+def _packed_mm(x: Tensor, weight_kn: Tensor, bias: Tensor | None = None) -> Tensor:
     k, n = weight_kn.shape
     # Column-major activations and output preserve the profiled NT rocBLAS keys.
     a = x.reshape(-1, k).t().contiguous().t()
     col = x.new_empty((n, a.shape[0])).t()
-    torch.mm(a, weight_kn, out=col)
+    if bias is None:
+        torch.mm(a, weight_kn, out=col)
+    else:
+        # Include bias in the accumulation before the BF16 output is written.
+        torch.addmm(bias, a, weight_kn, out=col)
     return col.contiguous().view(*x.shape[:-1], n)
 
 
-@torch.library.custom_op("vllm_hcu::qwen3_vl_phase_linear_v2", mutates_args=())
-def project(x: Tensor, weight: Tensor) -> Tensor:
+@torch.library.custom_op("vllm_hcu::qwen3_vl_phase_linear_v3", mutates_args=())
+def project(x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
     """Dispatch inside the op so dynamic M does not specialize the AOT graph."""
     if x.shape[-1] != weight.shape[1]:
         raise ValueError("Unexpected Qwen3-VL projection input width")
@@ -38,13 +42,13 @@ def project(x: Tensor, weight: Tensor) -> Tensor:
         tuple(weight.shape) in TEXT_SHAPES
         and x.numel() // x.shape[-1] <= MAX_NATIVE_ROWS
     ):
-        return F.linear(x, weight)
+        return F.linear(x, weight, bias)
     # A .data write can bypass version counters, and inference tensors may
     # have none. Keep the transpose inside the op so graph replay reads the
     # live storage on every invocation. Never retain a second weight snapshot.
-    return _packed_mm(x, weight.t().contiguous())
+    return _packed_mm(x, weight.t().contiguous(), bias)
 
 
 @project.register_fake
-def _fake_project(x: Tensor, weight: Tensor) -> Tensor:
+def _fake_project(x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
     return x.new_empty((*x.shape[:-1], weight.shape[0]))

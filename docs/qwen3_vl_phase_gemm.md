@@ -37,7 +37,7 @@ vllm serve "$MODEL" --trust-remote-code \
 
 Check `curl -fsS http://127.0.0.1:8010/health`. With AOT enabled and a
 fresh cache, check for the live-weight operator in the compiled artifacts
-using `grep -ral qwen3_vl_phase_linear_v2 "$VLLM_CACHE_ROOT/torch_compile_cache"`.
+using `grep -ral qwen3_vl_phase_linear_v3 "$VLLM_CACHE_ROOT/torch_compile_cache"`.
 For a same-build cache reload check, keep all three cache directories and
 restart the worker with the same serve command and `--skip-mm-profiling`.
 Set `VLLM_FORCE_AOT_LOAD=1` only for this second launch to expose load
@@ -54,9 +54,12 @@ To restore the previous setup, restart with the
   full-width `F.linear` on the original BF16 weight. This includes short prefill.
   Larger M and the three selected vision projections use packed NT. GateUp
   remains a single projection. A custom op keeps the branch inside the runtime.
+  For biased vision QKV and MLP projections, `torch.addmm` includes the bias
+  before the BF16 output cast. Bias-free NT projections still use `torch.mm`.
 - The worker checks the device, model and DTK file fingerprints before enabling
   the bundled table. It creates a private directory, reuses verified entries
-  and releases the directory on shutdown or failed startup. A subsequent
+  and releases the directory on shutdown or failed startup, including failures
+  during memory profiling and KV cache allocation. A subsequent
   engine in the same process can then initialize its own table. The plugin
   clears only its own `ROCBLAS_TENSILE_LIBPATH` value. The installed DTK files
   are read-only inputs. No tuning runs at startup.
@@ -66,8 +69,9 @@ To restore the previous setup, restart with the
   In-place updates, including `weight.data.copy_()`, need no refresh call.
   Complete updates before inference resumes. Preserve storage addresses for
   graph replay. Replacing storage or parameters requires graph recapture.
-- Start with fresh compilation caches when upgrading from the two-weight
-  prototype. The opt-in worker registers the phase op and fake implementation
+- Start with fresh compilation caches when upgrading to v3. Earlier graphs
+  can contain a separate BF16 bias addition after the projection.
+  The opt-in worker registers the phase op and fake implementation
   before cached graph restore, even if no projection has run yet.
 - At M=257, the four text weights materialize 368 MiB of BF16 transposes per
   layer, totaling 12.94 GiB across 36 layers per forward. This counts only
