@@ -1910,6 +1910,14 @@ def test_non_deepseek_dspark_does_not_gain_mooncake_pd_support() -> None:
         )
 
 
+@pytest.fixture
+def default_gemma_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Whole-sidecar equality tests must not inherit an image's opt-in profile.
+    monkeypatch.delenv("VLLM_HCU_GEMMA_NORM_QUANT", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", raising=False)
+
+
+@pytest.mark.usefixtures("default_gemma_policy")
 def test_hcu_config_validation_binds_sidecar_without_upstream_fields() -> None:
     feature_config = HcuFeatureConfig(
         enable_lightly_cp=True,
@@ -1939,6 +1947,7 @@ def test_hcu_config_validation_binds_sidecar_without_upstream_fields() -> None:
 
 
 @pytest.mark.parametrize("flash_attn_mode", ["cutlass", "varlen"])
+@pytest.mark.usefixtures("default_gemma_policy")
 def test_compilation_binding_is_recreated_after_pickle(
     flash_attn_mode: str,
 ) -> None:
@@ -2303,6 +2312,7 @@ def test_fused_qwen3_rms_rope_effective_policy_partitions_persistent_cache(
 
     # The master switch also gates Qwen4Exp HC SP; hold it off so only the
     # Qwen3 fusion policy varies here.
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "0")
     monkeypatch.setenv("VLLM_HCU_QWEN4_EXP_HC_SP", "0")
 
     def cache_key(master: str, feature: str) -> str:
@@ -2377,6 +2387,7 @@ def test_k3_sp_moe_effective_policy_partitions_persistent_cache(
     the Qwen3 test above). Pin the remaining master-gated sibling too so the
     assertion never depends on the CI environment.
     """
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", "0")
     monkeypatch.setenv("VLLM_HCU_USE_FUSED_RMS_ROPE", "0")
     monkeypatch.setenv("VLLM_HCU_QWEN4_EXP_HC_SP", "0")
     monkeypatch.setenv("VLLM_HCU_DP_INT8_ALLGATHER", "0")
@@ -3045,6 +3056,7 @@ def test_attention_selection_preserves_third_party_override(
     assert selected_path == third_party_path
 
 
+@pytest.mark.usefixtures("default_gemma_policy")
 def test_cutlass_block_first_mooncake_defers_to_worker_capability_gates() -> None:
     config = _validation_config(HcuFeatureConfig(hcu_flash_attn_mode="cutlass"))
     config.kv_transfer_config = SimpleNamespace(
@@ -3220,6 +3232,11 @@ def test_engine_args_skip_list_covers_every_master_resolved_field():
     )
     assert persisted == {
         "fused_qwen3_rms_rope",
+        "custom_gemma_rms_norm",
+        "gemma_norm_quant",
+        "gemma_norm_quant_compile",
+        "gemma_norm_quant_bound_only",
+        "gemma_norm_quant_audit",
         "qwen4_exp_hc_sp",
         "k3_sp_moe",
         "glm53_kda_cp_head_shard",
@@ -3608,3 +3625,43 @@ def test_rescoped_config_clone_preserves_frozen_glm53_target(
         assert _vllm_hash(original) == target_hash
         assert kda_cp_head_size(target) == target_heads
         assert clone.additional_config["unrelated"] is unrelated
+
+
+def test_gemma_graph_policy_partitions_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("USE_CUSTOM_OPS", "USE_CUSTOM_GEMMA_RMS_NORM",
+                 "USE_CUSTOM_QUANTIZATION_GEMM", "USE_FUSED_RMS_QUANT",
+                 "GEMMA_NORM_QUANT", "GEMMA_NORM_QUANT_COMPILE",
+                 "GEMMA_NORM_QUANT_BOUND_ONLY", "GEMMA_NORM_QUANT_AUDIT"):
+        monkeypatch.setenv("VLLM_HCU_" + name, "1")
+    monkeypatch.setenv("VLLM_HCU_USE_FUSED_SILU_MUL_QUANT", "0")
+
+    def resolve() -> dict[str, Any]:
+        config = _validation_config(HcuFeatureConfig())
+        patch_vllm_config.validate_and_update_hcu_config(config)
+        return config.additional_config
+
+    enabled = resolve()
+    for switch, expected in (
+        ("GEMMA_NORM_QUANT_BOUND_ONLY", (True, True, False, True)),
+        ("GEMMA_NORM_QUANT_AUDIT", (True, True, True, False)),
+        ("GEMMA_NORM_QUANT_COMPILE", (True, False, False, True)),
+        ("GEMMA_NORM_QUANT", (False,) * 4),
+        ("USE_CUSTOM_OPS", (False,) * 4),
+        ("USE_CUSTOM_GEMMA_RMS_NORM", (False,) * 4),
+        ("USE_CUSTOM_QUANTIZATION_GEMM", (False,) * 4),
+        ("USE_FUSED_RMS_QUANT", (False,) * 4),
+    ):
+        with monkeypatch.context() as change:
+            change.setenv("VLLM_HCU_" + switch, "0")
+            disabled = resolve()
+            assert _vllm_hash(disabled) != _vllm_hash(enabled), switch
+            assert tuple(disabled["hcu"]["gemma_norm_quant" + suffix] for suffix in
+                         ("", "_compile", "_bound_only", "_audit")) == expected
+    assert resolve() == enabled
+    monkeypatch.setenv("VLLM_HCU_USE_FUSED_RMS_QUANT", "0")
+    monkeypatch.setenv("VLLM_HCU_USE_FUSED_SILU_MUL_QUANT", "1")
+    assert resolve() == enabled
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    disabled = resolve()
+    monkeypatch.setenv("VLLM_HCU_GEMMA_NORM_QUANT", "0")
+    assert resolve() == disabled

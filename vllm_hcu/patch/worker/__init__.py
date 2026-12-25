@@ -276,6 +276,7 @@ _OP_CALLBACKS: tuple[_CallbackSpec, ...] = (
     _CallbackSpec(_adapter("op_opt", "patch_fla_chunk_o")),
     _CallbackSpec(_adapter("op_opt", "patch_mamba_mixer")),
     _CallbackSpec(_adapter("op_opt", "patch_mamba_mixer2")),
+    _CallbackSpec(_adapter("op_opt", "patch_qwen_gemma_binding")),
     _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_kda_gemm_warmup")),
     _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_kda_reference_paths")),
     _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_cpu_metadata")),

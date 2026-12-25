@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable
 
 from typing import Any
 import vllm_hcu.platforms.envs as henvs 
+from vllm_hcu.ops.gemma_norm_quant import take as take_gemma_quanted
 
 import torch
 from torch.nn.parameter import Parameter, UninitializedParameter
@@ -467,7 +468,7 @@ class ReplicatedLinear(LinearBase):
     def forward(
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
-        return self._forward_with_hcu_quanted(x, None)
+        return self._forward_with_hcu_quanted(x, take_gemma_quanted(self, x))
 
     def extra_repr(self) -> str:
         s = f"in_features={self.input_size}"
@@ -689,7 +690,7 @@ class ColumnParallelLinear(LinearBase):
         return output, output_bias
 
     def forward(self, input_) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
-        return self._forward_with_hcu_quanted(input_, None)
+        return self._forward_with_hcu_quanted(input_, take_gemma_quanted(self, input_))
 
     def extra_repr(self) -> str:
         s = f"in_features={self.input_size}"
@@ -1987,6 +1988,10 @@ class RowParallelLinear(LinearBase):
                 input_, num_partitions=self.tp_size
             )
             input_parallel = split_input[self.tp_rank].contiguous()
+            if self.tp_size > 1:
+                # The incoming carrier describes the unsharded activation;
+                # quantize the local shard instead of forwarding full-width q.
+                x_and_scale_quanted = None
 
         # Matrix multiply.
         # Only fuse bias add into GEMM for rank 0 (this ensures that
@@ -2011,7 +2016,7 @@ class RowParallelLinear(LinearBase):
         return output, output_bias
 
     def forward(self, input_) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
-        return self._forward_with_hcu_quanted(input_, None)
+        return self._forward_with_hcu_quanted(input_, take_gemma_quanted(self, input_))
 
     def extra_repr(self) -> str:
         s = f"in_features={self.input_size_per_partition}"
