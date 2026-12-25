@@ -51,14 +51,11 @@ def enabled(config):
     spec = config.speculative_config
     if spec is None:
         return False
-    additional = config.additional_config or {}
     scheduler = getattr(config, 'scheduler_config', None)
     budget = getattr(scheduler, 'max_num_batched_tokens', None)
     scheduled = getattr(scheduler, 'max_num_scheduled_tokens', budget)
     draft = getattr(spec, 'draft_model_config', None)
-    if (additional.get('hy4_flash_tp_dp') is not True
-            or additional.get('hy4_flash_tp_dp_graph') is not True
-            or getattr(spec, 'method', None) != 'dfly'
+    if (getattr(spec, 'method', None) != 'dfly'
             or type(getattr(spec, 'num_speculative_tokens', None)) is not int
             or spec.num_speculative_tokens != 5
             or getattr(spec, 'enforce_eager', None) is not False

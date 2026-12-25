@@ -28,7 +28,6 @@ def configuration():
     cfg.kv_transfer_config = None
     cfg.model_config.enforce_eager = False
     cfg.cache_config.enable_prefix_caching = True
-    cfg.additional_config['hy4_flash_tp_dp_graph'] = True
     cfg.compilation_config = NS(mode=CompilationMode.VLLM_COMPILE,
         cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE, cudagraph_mm_encoder=False)
     return cfg
@@ -56,7 +55,6 @@ def test_native_topology_and_graph_owners_admit_without_mutation(monkeypatch):
     ('parallel_config', 'enable_dbo', True),
     ('parallel_config', 'enable_eplb', True),
     ('parallel_config', 'all2all_backend', 'deepep_low_latency'),
-    ('model_config', 'enforce_eager', True),
     ('model_config', 'quantization', 'fp8'),
     ('model_config', 'multimodal_config', NS(language_model_only=False)),
     ('cache_config', 'enable_prefix_caching', False),
@@ -79,17 +77,14 @@ def test_unqualified_composition_is_rejected(section, field, value):
         runtime.validate_config(cfg)
 
 
-def test_default_eager_and_explicit_opt_in_remain_separate():
+def test_graph_is_selected_from_official_flags_and_eager_stays_separate():
     cfg = configuration()
-    cfg.additional_config.pop('hy4_flash_tp_dp_graph')
-    with pytest.raises(ValueError):
-        runtime.validate_config(cfg)
+    runtime.validate_config(cfg)
+    assert graph.requested(cfg)
     cfg.model_config.enforce_eager = True
+    assert not graph.requested(cfg)
     runtime.validate_config(cfg)
     assert quantization.validate_w4a8_execution(cfg) is False
-    cfg.additional_config['hy4_flash_tp_dp_graph'] = '1'
-    with pytest.raises(ValueError):
-        runtime.validate_config(cfg)
 
 
 def test_breakable_graph_is_not_admitted():

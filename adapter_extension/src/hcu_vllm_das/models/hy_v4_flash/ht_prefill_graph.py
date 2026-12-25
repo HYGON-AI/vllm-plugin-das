@@ -55,7 +55,7 @@ def validate_config(config, *, require_splitting=False, breakable=False):
                 'use_ubatching'))
             or p.eplb_config.num_redundant_experts != 0
             or getattr(model.hf_text_config, 'flash_deepep_native1536', False)
-            or any(additional.get(name, False) for name in ('hy4_flash_tp_dp', 'hy4_flash_pp'))
+            or additional.get('hy4_flash_pp', False)
             or model.enforce_eager is not False or not config.use_v2_model_runner
             or model.hf_text_config.model_type != 'hy_v4_flash' or model.quantization != 'compressed-tensors'
             or model.multimodal_config is None or model.multimodal_config.language_model_only is not True

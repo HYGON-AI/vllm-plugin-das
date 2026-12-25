@@ -21,8 +21,8 @@ def configuration(mode, tp, pp, dp):
     additional = {}
     if mode in ("ll", "ht"):
         setattr(hf, "flash_deepep_native1536" if mode == "ll" else "flash_deepep_ht", True)
-    else:
-        additional["hy4_flash_tp_dp" if mode == "tp_dp" else "hy4_flash_pp"] = True
+    elif mode == "pp":
+        additional["hy4_flash_pp"] = True
     return NS(
         model_config=NS(hf_text_config=hf, quantization="compressed-tensors",
             enforce_eager=True, multimodal_config=NS(language_model_only=True)),
@@ -89,7 +89,7 @@ class Admission(unittest.TestCase):
             ("attention_config", "hisparse_config", NS()),
             (None, "speculative_config", NS(method="dfly")),
             (None, "lora_config", NS()),
-            (None, "additional_config", {"hy4_flash_tp_dp": True}),
+            (None, "additional_config", {"hy4_flash_pp": True}),
         )
         with patch.dict(os.environ, {}, clear=True):
             for section, field, value in mutations:

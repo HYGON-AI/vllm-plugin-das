@@ -101,7 +101,7 @@ class HTPrefillGraph(unittest.TestCase):
             ('compilation_config', 'cudagraph_mode', NS(name='FULL_AND_PIECEWISE')),
             ('compilation_config', 'use_inductor_graph_partition', True),
             ('compilation_config', 'splitting_ops', []),
-            (None, 'additional_config', {'hy4_flash_tp_dp': True}),
+            (None, 'additional_config', {'hy4_flash_pp': True}),
             (None, 'speculative_config', NS(method='dfly')),
             (None, 'lora_config', NS()),
         )

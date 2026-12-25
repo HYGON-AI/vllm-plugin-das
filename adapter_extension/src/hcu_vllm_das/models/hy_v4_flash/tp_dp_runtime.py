@@ -1,12 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in four/six/eight-GPU TP/DP trials using Core's gather/reduce-scatter."""
+"""Four/six/eight-GPU TP/DP trials using Core's gather/reduce-scatter."""
+
+_TOPOLOGIES = ((2, 2), (2, 3), (2, 4), (4, 2))
 
 
 def requested(config):
-    value = (getattr(config, "additional_config", None) or {}).get("hy4_flash_tp_dp", False)
-    if type(value) is not bool:
-        raise ValueError("hy4_flash_tp_dp must be a boolean")
-    return value
+    parallel = getattr(config, "parallel_config", None)
+    model = getattr(config, "model_config", None)
+    hf = getattr(model, "hf_text_config", None)
+    topology = (
+        getattr(parallel, "tensor_parallel_size", None),
+        getattr(parallel, "data_parallel_size", None),
+    )
+    return (
+        getattr(hf, "model_type", None) == "hy_v4_flash"
+        and topology in _TOPOLOGIES
+        and getattr(parallel, "pipeline_parallel_size", 1) == 1
+        and getattr(parallel, "prefill_context_parallel_size", 1) == 1
+        and getattr(parallel, "decode_context_parallel_size", 1) == 1
+        and getattr(parallel, "enable_expert_parallel", False) is False
+        and getattr(parallel, "all2all_backend", None) == "allgather_reducescatter"
+        and not getattr(hf, "flash_deepep_native1536", False)
+        and not getattr(hf, "flash_deepep_ht", False)
+    )
 
 
 def validate_config(config, *, enable_eplb=False):
@@ -16,7 +32,7 @@ def validate_config(config, *, enable_eplb=False):
 
     model, parallel = config.model_config, config.parallel_config
     if not requested(config):
-        raise ValueError("Mixed TP/DP requires explicit hy4_flash_tp_dp=true")
+        raise ValueError("Mixed TP/DP requires TP2/DP2, TP2/DP3, TP2/DP4 or TP4/DP2 without EP")
     if graph_requested(config) or not model.enforce_eager:
         validate_graph(config)
     if (

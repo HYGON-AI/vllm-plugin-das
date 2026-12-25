@@ -64,10 +64,19 @@ def parallel_pd_enabled(config):
     model, p = config.model_config, config.parallel_config
     additional = getattr(config, "additional_config", None) or {}
     hf = model.hf_text_config
-    modes = (getattr(hf, "flash_deepep_native1536", False),
-             getattr(hf, "flash_deepep_ht", False),
-             additional.get("hy4_flash_tp_dp", False),
-             additional.get("hy4_flash_pp", False))
+    ll = getattr(hf, "flash_deepep_native1536", False)
+    ht = getattr(hf, "flash_deepep_ht", False)
+    pp = additional.get("hy4_flash_pp", False)
+    tp_dp = (
+        not ll and not ht
+        and (p.tensor_parallel_size, p.data_parallel_size) in ((2, 2), (2, 3), (2, 4), (4, 2))
+        and p.pipeline_parallel_size == 1
+        and getattr(p, "prefill_context_parallel_size", 1) == 1
+        and getattr(p, "decode_context_parallel_size", 1) == 1
+        and p.enable_expert_parallel is False
+        and p.all2all_backend == "allgather_reducescatter"
+    )
+    modes = (ll, ht, tp_dp, pp)
     if any(type(value) is not bool for value in modes) or sum(modes) != 1:
         raise ValueError("Parallel Flash PD requires one explicit topology mode")
     dimensions = (p.tensor_parallel_size, p.pipeline_parallel_size, p.data_parallel_size)

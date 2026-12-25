@@ -22,7 +22,7 @@ def configuration(monkeypatch, tp=2, dp=4):
         data_parallel_size=dp, data_parallel_size_local=dp, data_parallel_rank=dp - 1)
     cfg.speculative_config.target_parallel_config = cfg.parallel_config
     cfg.kernel_config.moe_backend = 'aiter'
-    cfg.additional_config = {'hy4_flash_tp_dp': True, 'hy4_flash_tp_dp_graph': True}
+    cfg.additional_config = {}
     cfg.scheduler_config = NS(max_num_seqs=64 // dp,
         max_num_batched_tokens=(64 // dp) * 6, max_num_scheduled_tokens=(64 // dp) * 6)
     return cfg

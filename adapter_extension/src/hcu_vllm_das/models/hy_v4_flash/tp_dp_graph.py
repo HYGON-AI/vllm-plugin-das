@@ -12,11 +12,10 @@ def native_pd_consumer_requested(config):
 
 
 def requested(config):
-    value = (getattr(config, "additional_config", None) or {}).get(
-        "hy4_flash_tp_dp_graph", False)
-    if type(value) is not bool:
-        raise ValueError("hy4_flash_tp_dp_graph must be a boolean")
-    return value
+    from .tp_dp_runtime import requested as tp_dp_requested
+
+    model = getattr(config, "model_config", None)
+    return tp_dp_requested(config) and getattr(model, "enforce_eager", True) is False
 
 
 def validate_config(config, *, breakable=False):
@@ -27,7 +26,6 @@ def validate_config(config, *, breakable=False):
     from .tp_dp_dfly_graph import enabled as dfly_enabled
     dfly = dfly_enabled(config)
     if (not requested(config) or breakable
-            or (getattr(config, "additional_config", None) or {}).get("hy4_flash_tp_dp") is not True
             or (not dfly and (parallel.tensor_parallel_size, parallel.data_parallel_size) != (4, 2))
             or parallel.data_parallel_size_local != parallel.data_parallel_size
             or model.enforce_eager is not False or not config.use_v2_model_runner
@@ -47,5 +45,5 @@ def validate_config(config, *, breakable=False):
             or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != "native")):
         raise ValueError(
             "TP/DP Graph trial requires explicit topology, APC, native norms "
-            "and FULL_AND_PIECEWISE AITER W4A8; native PD and DFly require "
-            "separate opt-ins, and HiSparse remains unsupported")
+            "and FULL_AND_PIECEWISE AITER W4A8; native PD requires a Mooncake "
+            "consumer, DFly requires matching DFly5, and HiSparse remains unsupported")
