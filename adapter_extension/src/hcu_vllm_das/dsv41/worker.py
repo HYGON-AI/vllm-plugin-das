@@ -112,17 +112,17 @@ def _profile_global_draft(speculator, tokens):
             # The normal dummy pass uses local PCP rows. Mixed batches and
             # prompt logprobs can still restore *all* target and auxiliary rows.
             # Keep them live together through Core's cat, projection and KV norm.
-            def restored(x):
-                return x.new_zeros((tokens, *x.shape[1:]))
-
-            hidden = restored(kwargs["last_hidden_states"])
-            aux = [restored(x) for x in kwargs["aux_hidden_states"]]
+            # last_hidden_states may be the preallocated, hc_mult-wide
+            # MTP buffer. Sampling restores the post-hc_head target instead,
+            # with the same width and dtype as each DSpark auxiliary state.
+            aux = [x.new_zeros((tokens, x.shape[-1])) for x in kwargs["aux_hidden_states"]]
+            hidden = aux[0].new_zeros(aux[0].shape)
             speculator._store_hidden_states(tokens, hidden, aux)
             # Slot mappings and cache pages do not exist yet. As in DFlash,
             # run the actual layer projections without writing dummy slots.
             speculator._precompute_context_kv(0, tokens, dummy_run=True)
-            logger.info_once("V4 Flash DSpark: profiled %d global context rows (%d aux)",
-                             tokens, len(aux))
+            logger.info_once("V4 Flash DSpark: profiled %d global context rows "
+                             "(%d aux, hidden width %d)", tokens, len(aux), hidden.shape[-1])
             del hidden, aux
         return propose(*args, **kwargs)
 

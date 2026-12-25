@@ -889,15 +889,16 @@ def test_prefill_fp8_stream_and_fallback(use_lt, stream_fp8, monkeypatch):
             sa = torch.rand(m, 1, generator=gen, device="cuda")
             sb = torch.rand(n, 1, generator=gen, device="cuda")
             ref = pre.triton_scaled_mm(a, w.T, sa, sb, torch.bfloat16)
+            expect_native = kernel.stream_fp8 and m >= 2048
             got = kernel.apply_scaled_mm(
                 A=a, B=w.T, As=sa, Bs=sb, out_dtype=torch.bfloat16,
                 bias=None, output_shape=(1, m, n))
             assert torch.cuda.current_stream() == stream
             assert got.shape == (1, m, n)
-            if stream_fp8 and m >= 2048:
-                assert calls.pop() == (stream, (m, 1), (1, n))
-            assert not calls
-            if not use_lt or m < 2048 or (k == 2048 and not stream_fp8):
+            expected = [(stream, (m, 1), (1, n))] if expect_native else []
+            assert calls == expected
+            calls.clear()
+            if not use_lt or m < 2048 or (k == 2048 and not kernel.stream_fp8):
                 assert torch.equal(ref, got[0])
             else:
                 rel = (got[0].float() - ref.float()).norm() / ref.float().norm()
@@ -1025,13 +1026,16 @@ def test_flash_draft_context_falls_back(monkeypatch, case):
     monkeypatch.setattr(dec.dspark.DSparkDeepseekV4ForCausalLM, "precompute_and_store_context_kv",
                         lambda self, *args: calls.append(args))
     monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert",
-                        None if case == "missing" else object(), raising=False)
+                        None if case == "missing" else lambda *args: pytest.fail("unexpected insert"),
+                        raising=False)
+    monkeypatch.setattr(dec.scope.dsv4_prefill, "is_active", lambda: case != "decode")
     draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
     torch.nn.Module.__init__(draft)
     draft._pcp_prefill = case != "decode"
     # Keep the cache eligible unless the dtype itself is the fallback trigger.
     dtype = torch.bfloat16 if case == "bf16" else torch.uint8
-    draft.model = NS(layers=[NS(attn=NS(swa_cache_layer=NS(kv_cache=torch.zeros(1, dtype=dtype))))])
+    cache = NS(dtype=dtype, kv_cache=torch.zeros(1, dtype=dtype))
+    draft.model = NS(layers=[NS(attn=NS(swa_cache_layer=cache))])
     slots = None if case == "profile" else [object()]
     states, positions = object(), object()
     draft.precompute_and_store_context_kv(states, positions, slots)
@@ -1123,13 +1127,19 @@ def test_compact_zeroing_rejects_inconsistent_segment_count():
     assert _compact_zeroing(meta) is meta
 
 
-@pytest.mark.parametrize("error", ["unsupported", "missing", "oom", "device"])
+@pytest.mark.parametrize("error", [
+    "unsupported", "missing", "arch", "dtype", "oom", "device", "unknown",
+])
 def test_stream_fp8_capability_errors(monkeypatch, error):
     import torch
     from hcu_vllm_das.models import dsv4_prefill as pre
 
     failure = {"unsupported": RuntimeError("HIPBLAS_STATUS_NOT_SUPPORTED"),
                "missing": NotImplementedError("missing backend"),
+               "arch": RuntimeError("torch._scaled_mm is only supported on CUDA devices "
+                                    "with compute capability >= 9.0 or 8.9, or ROCm MI300+"),
+               "dtype": RuntimeError("Float8_e4m3fn is only supported for ROCm MI300+"),
+               "unknown": RuntimeError("invalid _scaled_mm matrix shape"),
                "oom": torch.OutOfMemoryError("OOM"),
                "device": RuntimeError("device fault")}[error]
 
@@ -1138,11 +1148,90 @@ def test_stream_fp8_capability_errors(monkeypatch, error):
         raise failure
 
     monkeypatch.setattr(torch, "_scaled_mm", fail, raising=False)
-    if error in ("unsupported", "missing"):
+    if error in ("unsupported", "missing", "arch", "dtype"):
         assert not pre._probe_stream_fp8("meta")
     else:
         with pytest.raises(type(failure), match=str(failure)):
             pre._probe_stream_fp8("meta")
+
+
+def test_stream_fp8_stops_retrying_after_unsupported_shape(monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_prefill as pre
+
+    calls = []
+
+    def unsupported(*args, **kwargs):
+        calls.append("native")
+        raise RuntimeError("torch._scaled_mm is only supported on CUDA devices")
+
+    def fallback(a, b, *args):
+        calls.append("triton")
+        return a.new_empty((len(a), b.shape[1]), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(torch, "_scaled_mm", unsupported, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(pre, "_prefill_mm", fallback)
+    kernel = object.__new__(pre._PrefillFP8)
+    kernel.use_lt = kernel.stream_fp8 = True
+    w = torch.empty(4096, 2048, dtype=torch.float8_e4m3fn, device="meta")
+    for m in (2304, 4096):
+        out = kernel.apply_scaled_mm(
+            A=w.new_empty((m, 2048)), B=w.T, out_dtype=torch.bfloat16,
+            As=torch.ones(m, 1, device="meta"), Bs=torch.ones(4096, 1, device="meta"),
+            bias=None, output_shape=(1, m, 4096))
+        assert out.shape == (1, m, 4096)
+        assert not kernel.stream_fp8
+    assert calls == ["native", "triton", "triton"]
+
+
+@pytest.mark.parametrize("case", ["kv_only", "disabled", "missing", "bf16"])
+def test_draft_profile_core_query_workspace(monkeypatch, case):
+    import weakref
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    monkeypatch.setattr(dec.scope.dsv4_prefill, "is_active", lambda: True)
+    monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert",
+                        None if case == "missing" else lambda *args: pytest.fail("cache write"),
+                        raising=False)
+    draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft._pcp_prefill = case != "disabled"
+    states = torch.empty(32768, 4096, dtype=torch.bfloat16, device="meta")
+    events, refs = [], []
+    new_empty = torch.Tensor.new_empty
+
+    def allocate(tensor, shape, **kwargs):
+        assert all(ref() is None for ref in refs)
+        out = new_empty(tensor, shape, **kwargs)
+        events.append(("query", out.shape, out.dtype, out.device))
+        refs.append(weakref.ref(out))
+        return out
+
+    def project(x):
+        assert all(ref() is None for ref in refs)
+        events.append("project")
+        return x, None
+
+    def layer(dtype):
+        # The empty placeholder has not yet been bound to the SWA cache.
+        cache = NS(dtype=dtype, kv_cache=torch.empty(0))
+        return NS(attn=NS(swa_cache_layer=cache, n_local_heads=64, head_dim=512,
+                          fused_wqa_wkv=project, q_lora_rank=3584,
+                          kv_norm=lambda x: events.append("norm") or x))
+
+    layers = [layer(torch.uint8), layer(torch.bfloat16 if case == "bf16" else torch.uint8)]
+    draft.model = NS(layers=layers)
+    draft.model.precompute_and_store_context_kv = (
+        lambda *args: dec.dspark.DSparkDeepseekV4Model.precompute_and_store_context_kv(
+            draft.model, *args))
+    monkeypatch.setattr(torch.Tensor, "new_empty", allocate)
+    draft.precompute_and_store_context_kv(states, None)
+    query = ("query", (32768, 64, 512), states.dtype, states.device)
+    expected = ["project", "norm"] + ([] if case == "kv_only" else [query])
+    assert events == expected * 2
+    assert all(ref() is None for ref in refs)
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -1167,6 +1256,14 @@ def test_draft_profile_global_context_restores_worker(monkeypatch, fail):
         if fail:
             raise torch.OutOfMemoryError("draft profile")
 
+    store = spec._store_hidden_states
+
+    def checked_store(tokens, hidden, aux):
+        assert hidden.shape == (32768, 2)
+        assert all(x.shape == hidden.shape for x in aux)
+        return store(tokens, hidden, aux)
+
+    spec._store_hidden_states = checked_store
     spec.model = NS(combine_hidden_states=combine, precompute_and_store_context_kv=kv)
     spec.propose = original = lambda **kw: events.append(("local", len(kw["last_hidden_states"])))
     cfg = config()
@@ -1184,7 +1281,7 @@ def test_draft_profile_global_context_restores_worker(monkeypatch, fail):
         assert runner.max_num_tokens == 4224
         x = torch.zeros(4224, 2)
         spec.propose(is_profile=True, skip_attn_for_dummy_run=True,
-                     last_hidden_states=x, aux_hidden_states=[x, x, x])
+                     last_hidden_states=torch.zeros(4224, 8), aux_hidden_states=[x, x, x])
         return 41
 
     monkeypatch.setattr(Worker, "determine_available_memory", profile)

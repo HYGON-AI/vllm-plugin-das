@@ -385,7 +385,15 @@ class HcuV4DraftForCausalLM(dspark.DSparkDeepseekV4ForCausalLM):
         # Core creates a dummy [tokens, heads, 512] query for each draft
         # layer. The FP8 SWA cache can be populated by the KV-only op.
         insert = getattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert", None)
-        if not self._pcp_prefill or context_slot_mappings is None or insert is None:
+        kv_only = self._pcp_prefill and callable(insert)
+        if context_slot_mappings is None and scope.dsv4_prefill.is_active():
+            # Before binding, kv_cache is an empty placeholder. Use the
+            # dtype from the SWA spec. Core handles every layer if any
+            # cache cannot use KV-only insertion.
+            if not kv_only or any(layer.attn.swa_cache_layer.dtype != torch.uint8
+                                  for layer in self.model.layers):
+                return self._profile_core_context_kv(context_states)
+        if not kv_only or context_slot_mappings is None:
             return super().precompute_and_store_context_kv(
                 context_states, context_positions, context_slot_mappings)
         layers = self.model.layers
@@ -406,6 +414,18 @@ class HcuV4DraftForCausalLM(dspark.DSparkDeepseekV4ForCausalLM):
             swa = attn.swa_cache_layer
             insert(kv.contiguous(), swa.kv_cache, slots, context_positions,
                    attn.rotary_emb.cos_sin_cache, swa.block_size, None, False)
+
+    def _profile_core_context_kv(self, context_states):
+        # Core skips _insert_context_kv without slots. Keep one dummy query
+        # live alongside this layer's projection, without writing cache pages.
+        for layer in self.model.layers:
+            attn = layer.attn
+            qr_kv, _ = attn.fused_wqa_wkv(context_states)
+            kv = attn.kv_norm(qr_kv[..., attn.q_lora_rank:])
+            dummy_q = kv.new_empty((len(kv), attn.n_local_heads, attn.head_dim))
+            core.logger.info_once("V4 Flash DSpark: profiled Core dummy query %s",
+                                  tuple(dummy_q.shape))
+            del dummy_q
 
     def load_weights(self, weights):
         return super().load_weights(_weights(weights))

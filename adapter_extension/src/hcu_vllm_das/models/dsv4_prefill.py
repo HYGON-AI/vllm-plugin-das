@@ -209,17 +209,23 @@ _PROJECTIONS = frozenset({(1536, 4096), (32768, 1024), (4096, 8192),
                           (8192, 1024), (4096, 4096), (4096, 2048)})
 
 
+def _unsupported_fp8(exc):
+    message = str(exc).lower()
+    return (isinstance(exc, NotImplementedError)
+            or "hipblas_status_not_supported" in message
+            or ("_scaled_mm" in message and any(
+                reason in message for reason in ("not supported", "not implemented",
+                                                 "only supported")))
+            or "float8_e4m3fn is only supported" in message)
+
+
 def _native_fp8(a, b, sa, sb):
     try:
         return torch._scaled_mm(a, b, scale_a=sa, scale_b=sb, out_dtype=torch.bfloat16)
     except torch.OutOfMemoryError:
         raise
     except (NotImplementedError, RuntimeError) as exc:
-        message = str(exc).lower()
-        if not (isinstance(exc, NotImplementedError)
-                or "hipblas_status_not_supported" in message
-                or ("_scaled_mm" in message and ("not supported" in message
-                                                 or "not implemented" in message))):
+        if not _unsupported_fp8(exc):
             raise
         core.logger.warning_once("V4 Flash FP8 channelwise GEMM unavailable: %s", exc)
         return None
