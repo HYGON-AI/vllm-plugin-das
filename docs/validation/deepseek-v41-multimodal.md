@@ -54,3 +54,47 @@ preparation for all eight simulated ranks with 1–8 tokens remaining.
 The cases cover images ending at or crossing token 32768, scheduled and
 cached vision outputs, and regular, W4A8 and balanced replay configurations.
 Check the checkpoint metadata and vision weights before hardware validation.
+
+## Eight-card image comparison
+
+Run [compare_multimodal.py](../../tests/vllm033/layer_split_acceptance/compare_multimodal.py)
+inside the v0.33 HCU environment with the matching Adapter and this plugin
+installed. Mount the same 1214 Flash W4A8 checkpoint read-only for all runs.
+The host must expose all eight cards, `hy-smi` and KFD process information.
+
+```bash
+test_script=tests/vllm033/layer_split_acceptance/compare_multimodal.py
+# Validate the original PNGs and print the plan without accessing devices.
+python3 "$test_script" --model "$MODEL"
+# Use a new output directory. Check all eight cards before each mode.
+python3 "$test_script" --model "$MODEL" --run --output "$OUT"
+```
+
+The script runs four offline engines in order. The W4A8 backend requires
+TP1. All modes use EP8, eager execution, DeepGEMM, a 32768-token prefill
+budget and greedy decoding. Prefix caching, speculative decoding, static
+EPLB and SPF/SLO are off to isolate the comparison. The in-process engine
+records scheduler outputs without changing the scheduled work.
+
+| Mode | DP | PCP | KV layout | Scheduling |
+| --- | --- | --- | --- | --- |
+| dp8 | 8 | 1 | Non-PCP baseline | Sync |
+| replicated | 1 | 8 | Replicated | Sync |
+| split_sync | 1 | 8 | Layer Split | Sync |
+| split_async | 1 | 8 | Layer Split | Async |
+
+- Replay the original synthetic digit card and check for `5993`. A shared
+  `5933` result counts as an OCR miss even when all token IDs agree.
+- Replay the original text and blue-image requests together. Check the
+  expanded prompt ID hashes for all three chat requests and require one
+  prefill step containing both 759 and 737 tokens.
+- Place a 274-token image at `[32497, 32771)` with one trailing token.
+  Require the same request to receive 32768 then 4 tokens and compare its
+  first generated token. This raw prompt checks the empty-rank path.
+
+Keep `plan.json`, the per-rank results and `summary.json`. All eight DP
+ranks replay the cases. The comparison uses DP rank 0 as the reference
+and reports other DP ranks separately to expose baseline variation.
+Check that all four modes completed. An interrupted run can have a partial
+summary. Missing evidence, wrong answers or token differences return a
+nonzero exit status. A difference alone does not establish its cause.
