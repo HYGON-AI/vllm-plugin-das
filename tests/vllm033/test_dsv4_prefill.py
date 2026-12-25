@@ -1185,7 +1185,7 @@ def test_stream_fp8_stops_retrying_after_unsupported_shape(monkeypatch):
     assert calls == ["native", "triton", "triton"]
 
 
-@pytest.mark.parametrize("case", ["kv_only", "disabled", "missing", "bf16"])
+@pytest.mark.parametrize("case", ["kv_only", "disabled", "missing", "bf16", "fp8", "padded"])
 def test_draft_profile_core_query_workspace(monkeypatch, case):
     import weakref
     import torch
@@ -1197,13 +1197,15 @@ def test_draft_profile_core_query_workspace(monkeypatch, case):
                         raising=False)
     draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
     torch.nn.Module.__init__(draft)
-    draft._pcp_prefill = case != "disabled"
+    draft._pcp_prefill = case not in ("disabled", "padded")
     states = torch.empty(32768, 4096, dtype=torch.bfloat16, device="meta")
     events, refs = [], []
     new_empty = torch.Tensor.new_empty
 
     def allocate(tensor, shape, **kwargs):
-        assert all(ref() is None for ref in refs)
+        # The input must still be live when the separate Q output is allocated.
+        live = [ref() for ref in refs if ref() is not None]
+        assert len(live) == (0 if events[-1] == "norm" else 1)
         out = new_empty(tensor, shape, **kwargs)
         events.append(("query", out.shape, out.dtype, out.device))
         refs.append(weakref.ref(out))
@@ -1218,10 +1220,12 @@ def test_draft_profile_core_query_workspace(monkeypatch, case):
         # The empty placeholder has not yet been bound to the SWA cache.
         cache = NS(dtype=dtype, kv_cache=torch.empty(0))
         return NS(attn=NS(swa_cache_layer=cache, n_local_heads=64, head_dim=512,
+                          padded_heads=128 if case == "padded" else 64,
                           fused_wqa_wkv=project, q_lora_rank=3584,
                           kv_norm=lambda x: events.append("norm") or x))
 
-    layers = [layer(torch.uint8), layer(torch.bfloat16 if case == "bf16" else torch.uint8)]
+    second = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}.get(case, torch.uint8)
+    layers = [layer(torch.uint8), layer(second)]
     draft.model = NS(layers=layers)
     draft.model.precompute_and_store_context_kv = (
         lambda *args: dec.dspark.DSparkDeepseekV4Model.precompute_and_store_context_kv(
@@ -1229,8 +1233,15 @@ def test_draft_profile_core_query_workspace(monkeypatch, case):
     monkeypatch.setattr(torch.Tensor, "new_empty", allocate)
     draft.precompute_and_store_context_kv(states, None)
     query = ("query", (32768, 64, 512), states.dtype, states.device)
-    expected = ["project", "norm"] + ([] if case == "kv_only" else [query])
-    assert events == expected * 2
+    heads = 128 if case == "padded" else 64
+    padded = ("query", (32768, heads, 512), states.dtype, states.device)
+    projection = ["project", "norm"]
+    if case == "kv_only":
+        assert events == projection * 2
+    else:
+        outputs = {torch.uint8: [padded], torch.bfloat16: [],
+                   torch.float8_e4m3fn: [("query", query[1], torch.float8_e4m3fn, states.device)]}
+        assert events == projection + [query, padded] + projection + [query] + outputs[second]
     assert all(ref() is None for ref in refs)
 
 

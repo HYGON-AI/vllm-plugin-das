@@ -416,16 +416,25 @@ class HcuV4DraftForCausalLM(dspark.DSparkDeepseekV4ForCausalLM):
                    attn.rotary_emb.cos_sin_cache, swa.block_size, None, False)
 
     def _profile_core_context_kv(self, context_states):
-        # Core skips _insert_context_kv without slots. Keep one dummy query
-        # live alongside this layer's projection, without writing cache pages.
+        # Core skips _insert_context_kv without slots. Model the live Q
+        # buffers alongside each projection without touching cache pages.
         for layer in self.model.layers:
             attn = layer.attn
             qr_kv, _ = attn.fused_wqa_wkv(context_states)
             kv = attn.kv_norm(qr_kv[..., attn.q_lora_rank:])
             dummy_q = kv.new_empty((len(kv), attn.n_local_heads, attn.head_dim))
-            core.logger.info_once("V4 Flash DSpark: profiled Core dummy query %s",
-                                  tuple(dummy_q.shape))
-            del dummy_q
+            # The packed FP8 op returns a padded Q while dummy_q is live.
+            # Plain BF16 rewrites Q in place; per-tensor FP8 has its own Q.
+            dtype = attn.swa_cache_layer.dtype
+            if dtype == torch.uint8:
+                out_q = kv.new_empty((len(kv), attn.padded_heads, attn.head_dim))
+            elif dtype == torch.bfloat16:
+                out_q = dummy_q
+            else:
+                out_q = kv.new_empty(dummy_q.shape, dtype=torch.float8_e4m3fn)
+            core.logger.info_once("V4 Flash DSpark: profiled Core Q input %s, output %s (%s)",
+                                  tuple(dummy_q.shape), tuple(out_q.shape), out_q.dtype)
+            del out_q, dummy_q
 
     def load_weights(self, weights):
         return super().load_weights(_weights(weights))
