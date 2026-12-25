@@ -52,7 +52,7 @@ def activate(context):
         digest = sha256()
         for file in (__file__, impl.__file__, impl.native.__file__, rocm_aiter_mla_sparse.__file__):
             digest.update(Path(file).read_bytes())
-        for module in ("glm_pd_kpool.py", "glm_pd_profile.py", "glm_state.py"):
+        for module in ("glm_pd_kpool.py", "glm_pd_profile.py", "glm_state.py", "glm_pcp.py"):
             digest.update(Path(__file__).with_name(module).read_bytes())
         try:
             original.register_oot()(replacement)
