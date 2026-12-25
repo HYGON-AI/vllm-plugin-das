@@ -24,3 +24,70 @@ def test_glm_pd_admission(pcp, dp, role, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(obj, key, value)
             assert pd_role(cfg) is None
+
+
+def test_other_workers_do_not_install_pd_hooks():
+    from hcu_vllm_das.glm5next_kpool_activation import _pd_applies
+    assert not _pd_applies(NS(load_dummy_weights=True))
+    assert not _pd_applies(NS(load_dummy_weights=False, vllm_config=NS()))
+
+
+@pytest.mark.parametrize("count", [0, 3])
+def test_nope_preserves_empty_rope_width(monkeypatch, count):
+    import torch
+    from hcu_vllm_das import glm_state
+
+    kv = torch.zeros(count, 512)
+    pe = torch.empty(count, 1, 0)
+    slots = torch.arange(count * 8)
+
+    def gather(values, slot_mapping, decode, shard):
+        assert len(values) == 1 and values[0] is kv and shard
+        return (kv.repeat(8, 1),), slots
+
+    monkeypatch.setattr(glm_state, "_gather_prefill_cache_inputs", gather)
+    full, pos, mapping = glm_state.gather_latent(kv, pe, slots, 0, True, True)
+    assert full.shape == (count * 8, 512)
+    assert pos.shape == (count * 8, 1, 0)
+    assert mapping is slots
+
+
+def test_mtp_indexer_restores_then_localizes(monkeypatch):
+    import torch
+    from hcu_vllm_das import glm_state as state
+
+    class Index:
+        def forward(self, hidden, qr, positions, rotary):
+            return (hidden + qr + positions[:, None]).long()
+
+    class Kda:
+        def forward(self, hidden, positions):
+            return hidden
+
+    monkeypatch.setattr(state, "Indexer", Index)
+    monkeypatch.setattr(state, "Glm5NextLinearAttention", Kda)
+    monkeypatch.setattr(state, "MambaHybridModelState", NS)
+    monkeypatch.setattr(state, "backend", lambda base: base)
+    kda = Kda()
+    kda.get_attn_backend = lambda: None
+    idx = Index()
+    idx.topk_indices_buffer = torch.zeros(2, 1, dtype=torch.long)
+    target = NS(modules=lambda: [kda])
+    draft = NS(modules=lambda: [idx])
+    local = object()
+    batch = NS(positions=torch.arange(4), idx_mapping=None, num_reqs_after_padding=1, num_tokens=4)
+    manager = NS(pcp_world_size=8, _local_batch=local, global_batch=batch,
+                 _local_gather_idx=torch.tensor([0, 3]), draft_prefill_batch=local,
+                 restore_hidden_states=lambda x: x.repeat(2, 1),
+                 _global_batch_slot_mappings=torch.arange(4)[None],
+                 _block_tables=NS(gather_block_tables=lambda *a, **kw: None))
+    model_state = NS(prepare_attn=lambda *a, **kw: {}, preprocess_state=None)
+    runner = NS(pcp_manager=manager, model_state=model_state, get_model=lambda: target,
+                get_draft_model=lambda: draft, req_states=NS(num_computed_tokens=NS(gpu=None)))
+    state.install(runner)
+    state.install(runner)
+    model_state.prepare_attn(local, None, None, None, [], None)
+    x = torch.tensor([[2], [4]])
+    assert idx.forward(x, x, torch.arange(2), None).tolist() == [[4], [11]]
+    manager.draft_prefill_batch = None
+    assert idx.forward(x, x, torch.arange(2), None).tolist() == [[4], [9]]

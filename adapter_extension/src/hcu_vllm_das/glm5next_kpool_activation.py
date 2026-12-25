@@ -52,11 +52,13 @@ def activate(context):
         digest = sha256()
         for file in (__file__, impl.__file__, impl.native.__file__, rocm_aiter_mla_sparse.__file__):
             digest.update(Path(file).read_bytes())
-        for module in ("glm_pd_kpool.py", "glm_pd_profile.py"):
+        for module in ("glm_pd_kpool.py", "glm_pd_profile.py", "glm_state.py"):
             digest.update(Path(__file__).with_name(module).read_bytes())
         try:
             original.register_oot()(replacement)
             replacement.name = original.name
+            from hcu_adapter.bridges.vllm_model_load import register_post_model_load
+            register_post_model_load("glm5next-pd", _pd_loaded, applies_to=_pd_applies)
             factors[FACTOR] = compile_factor
             _state = op_registry_oot, factors, original, replacement, digest.hexdigest()
             check_health()
@@ -73,3 +75,26 @@ def extension_spec():
         capabilities=frozenset({"glm5next-kpool"}),
         activate=activate, check_health=check_health,
     )
+
+
+def _pd_loaded(context):
+    from .glm_pd_profile import pd_role
+
+    role = pd_role(context.vllm_config)
+    if not role:
+        return
+    from .glm5next_kpool import HcuGlm5NextKpool
+
+    runner = context.worker.model_runner
+    layers = [m for m in runner.get_model().modules() if isinstance(m, HcuGlm5NextKpool)]
+    if not layers or not all(m._pd_forward is not None for m in layers):
+        raise RuntimeError("GLM P/D KPool binding incomplete")
+    if role == "kv_producer":
+        from .glm_state import install
+        install(runner)
+
+
+def _pd_applies(context):
+    from .glm_pd_profile import pd_role
+
+    return not context.load_dummy_weights and pd_role(context.vllm_config) is not None
