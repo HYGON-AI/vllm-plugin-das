@@ -24,7 +24,7 @@ def get_engram_cpu_offload(storage, *, additional_config=None) -> bool:
     if storage is None:
         return selected is True
     if any(getattr(storage, name, False) for name in (
-        "disk_offload", "embedding_across_dp", "dp_shared_memory",
+        "disk_offload", "embedding_across_dp",
     )):
         raise ValueError("Flash Engram supports TP-local tables, not DP/disk offload")
     configured = bool(getattr(storage, "cpu_offload", False))

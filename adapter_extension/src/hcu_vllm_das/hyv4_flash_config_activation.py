@@ -136,6 +136,7 @@ def activate(context: ExtensionContext):
             convertor = import_module(
                 "hcu_vllm_das.models.hy_v4_flash.arch_config"
             ).FlashModelArchConfigConvertor
+            import_module("hcu_vllm_das.hyv4_flash_engram_config").apply()
             if _failure is not None:
                 _fatal(_failure)
             try:
