@@ -91,28 +91,36 @@ class DSV4DecodeScheduler(AsyncScheduler):
         defer = (not running and not self._deferred_idle_batch
                  and self._partial_idle_batch(waiting))
         self._deferred_idle_batch = defer
-        if not defer and (threshold <= 0 or not 0 < prompts <= 2
-                or self._idle_prefill_only(running, waiting)):
-            # Pure decode has no prefill budget to adjust. A burst needs
-            # Core's adaptive share of the full worker budget.
+        if not defer and (threshold <= 0 or not prompts
+                or (prompts <= 2 and self._idle_prefill_only(running, waiting))):
             return super().schedule(throttle_prefills)
 
         # Core derives the adaptive floor from max_num_batched_tokens, not
         # max_num_scheduled_tokens. Keep worker capacity unchanged.
         budget = self.max_num_scheduled_tokens
         adaptive = self.adaptive_long_prefill_threshold
-        limit = min(budget, 2 * threshold)
-        decoders = running - len(self._inflight_prefills)
+        limit = min(budget, 2 * threshold) if prompts <= 2 else budget
+        chunks = len(self._inflight_prefills)
+        decoders = running - chunks
+        if not defer and prompts > 2 and (not decoders or not chunks):
+            return super().schedule(throttle_prefills)
         if decoders and not defer:
-            # RUNNING is walked in queue order. Two prefills at the front
-            # must leave a full verification group for every later decoder.
+            # Core walks RUNNING before WAITING. Keep full verification
+            # groups for decoders behind long chunks, even in a wide burst.
             width = 1 + self.num_spec_tokens
             reserve = decoders * width
-            limit = min(budget, max(limit, reserve + prompts * width))
-            share = (limit - reserve) // prompts
+            if prompts <= 2:
+                limit = min(budget, max(limit, reserve + prompts * width))
+                share = (limit - reserve) // prompts
+            else:
+                share = (budget - reserve) // chunks
+                # Preserve native adaptive scheduling whenever it fits.
+                floor = config.max_num_batched_tokens // (running + waiting) if adaptive else 0
+                if max(threshold, floor) <= share:
+                    return super().schedule(throttle_prefills)
             if share < width:
                 return super().schedule(throttle_prefills)
-            if share < threshold:
+            if share < threshold or prompts > 2:
                 # Keep the worker's shared SchedulerConfig untouched.
                 self.scheduler_config = copy(config)
                 self.scheduler_config.long_prefill_token_threshold = share

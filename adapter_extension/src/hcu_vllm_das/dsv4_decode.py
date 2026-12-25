@@ -21,6 +21,7 @@ _entries = {}
 _dp_route = None
 _dp_add = None
 _dp_send = None
+_dp_abort = None
 _dp_pause = None
 _dp_resume = None
 _dp_wake = None
@@ -295,6 +296,8 @@ def _expire_idle(core, epoch):
 def _end_idle_wave(client, epoch):
     # Close the wave immediately. The notification task owns its epoch
     # until acknowledged or exhausted, independently of later ADDs.
+    if epoch != getattr(client, "_dsv4_idle_epoch", None):
+        return  # A late failure must not revoke a newer wave.
     client._dsv4_idle_epoch = None
     if not client.reqs_in_flight:
         return
@@ -320,6 +323,17 @@ def _end_idle_wave(client, epoch):
     task = asyncio.create_task(notify())
     tasks.add(task)
     task.add_done_callback(tasks.discard)
+
+
+def _abort_idle_wave(abort):
+    @wraps(abort)
+    async def abort_requests(client, request_ids):
+        epoch = getattr(client, "_dsv4_idle_epoch", None)
+        if epoch and any(rid in client.reqs_in_flight for rid in request_ids):
+            _end_idle_wave(client, epoch)
+        return await abort(client, request_ids)
+
+    return abort_requests
 
 
 def _send_with_idle_depth(send):
@@ -352,23 +366,36 @@ def _send_with_idle_depth(send):
                 if epoch:
                     clean[_IDLE_EPOCH] = epoch
             request.sampling_params.extra_args = clean or None
+        # Parallel sampling children and ongoing streaming updates bypass
+        # the ordinary pending map. Order their sends before pause/sleep.
+        done = None
+        if _idle_depth is None and _supports_local_dp(client):
+            if not hasattr(client, "_dsv4_direct_sends"):
+                client._dsv4_direct_sends = set()
+            done = asyncio.Event()
+            client._dsv4_direct_sends.add(done)
         try:
             return await send(client, request)
         except BaseException:
             # AsyncLLM aborts the parent on fanout failure, but Core cannot
             # publish a finished notification for an ADD it never received.
-            if direct and _supports_local_dp(client):
+            if direct and done is not None:
                 await _rollback_dispatch(client, request.request_id, already_aborted=False)
             raise
+        finally:
+            if done is not None:
+                client._dsv4_direct_sends.remove(done)
+                done.set()
 
     return dispatch
 
 
 async def _settle_pending(engine, mode):
     """Order the ADDs already admitted by this frontend before a Core pause."""
-    pending = getattr(engine, "_dsv4_pending", None)
-    if mode == "keep" or not pending:
+    if mode == "keep":
         return
+    direct = tuple(getattr(engine.engine_core, "_dsv4_direct_sends", ()))
+    pending = getattr(engine, "_dsv4_pending", {})
 
     # Sleep still accepts new requests. Only wait for the original states,
     # even if a request ID is reused while a send is blocked.
@@ -385,6 +412,8 @@ async def _settle_pending(engine, mode):
 
     # A timer can have fired before the ADD tasks run. An ADD already
     # charged to a rank must finish its send before Core can abort it.
+    for done in direct:
+        await done.wait()
     while any(pending.get(rid) is state for rid, state in snapshot.items()):
         changed = getattr(engine, "_dsv4_pending_changed", None)
         if changed is None:
@@ -407,6 +436,15 @@ class _DPControl:
         # a previously closed gate until Core has actually accepted it.
         self.client._dsv4_pause_mode = next(
             reversed(self.preparing.values()), self.committed)
+
+    async def admission_rpc(self, rpc, mode=None):
+        try:
+            return await rpc
+        except Exception:
+            # A lost reply can follow a committed policy change on some or
+            # all ranks. Check before releasing the control lock.
+            await _sync_admission(self, mode)
+            raise
 
     async def run(self, engine, rpc, *, mode=None, clear=False, pause=False):
         ticket = object()
@@ -472,17 +510,19 @@ async def _sync_admission(control, mode):
     try:
         policies = await client.call_utility_all_async("dsv4_admission_policy")
     except Exception:
-        logger.warning("Could not query DP admission after pause failure", exc_info=True)
+        logger.warning("Could not query DP admission after control failure", exc_info=True)
         return
-    if len(policies) != len(client.core_engines) or not policies or not all(
-            policy == policies[0] for policy in policies):
+    if (not isinstance(policies, (tuple, list)) or not policies
+            or len(policies) != len(client.core_engines)
+            or policies[0] not in ("running", "keep", "reject")
+            or not all(policy == policies[0] for policy in policies)):
         # No global decision is safe. Require an explicit successful
         # recovery before accepting new requests across a split DP group.
         control.committed = "abort"
-        logger.error("DP ranks disagree on admission after pause failure")
+        logger.error("DP ranks disagree on admission after control failure")
     elif policies[0] == "reject":
         if control.committed not in ("wait", "abort"):
-            control.committed = mode if mode != "keep" else "abort"
+            control.committed = mode if mode in ("wait", "abort") else "abort"
     elif policies[0] in ("keep", "running"):
         control.committed = "keep" if policies[0] == "keep" else None
 
@@ -523,13 +563,8 @@ def _pause_bursts(pause):
         control = _control(client)
 
         async def rpc():
-            try:
-                await client.pause_generation_async(mode=mode, clear_cache=clear_cache)
-            except Exception:
-                # DP applies its pause before the asynchronous device/cache
-                # cleanup. A failed RPC does not imply a rollback on Core.
-                await _sync_admission(control, mode)
-                raise
+            await control.admission_rpc(
+                client.pause_generation_async(mode=mode, clear_cache=clear_cache), mode)
             control.committed = mode
 
         await control.run(engine, rpc, mode=mode, clear=clear_cache, pause=True)
@@ -547,7 +582,7 @@ def _resume_bursts(resume, *, wake_up=False):
         control = _control(client)
 
         async def rpc():
-            result = await resume(engine)
+            result = await control.admission_rpc(resume(engine))
             control.committed = None
             return result
 
@@ -561,7 +596,7 @@ def _resume_bursts(resume, *, wake_up=False):
         control = _control(client)
 
         async def rpc():
-            result = await client.wake_up_async(tags)
+            result = await control.admission_rpc(client.wake_up_async(tags))
             if result is True:
                 control.committed = None
                 if engine.logger_manager is not None:
@@ -591,29 +626,27 @@ def _align_idle_burst(add):
         if mode in ("abort", "wait"):
             raise RetryableRequestError("Generation is paused. Please retry after it resumes.")
 
-        burst = None
-        if (mode is None and not request.resumable and request.data_parallel_rank is None
-                and request.prompt_token_ids and not request.priority):
-            tokens = len(request.prompt_token_ids)
-            burst = getattr(engine, "_dsv4_idle_burst", None)
-            if burst is None:
-                burst = engine._dsv4_idle_burst = _new_burst(engine, tokens)
-            elif burst.residents and tokens <= 8192:
-                burst = None
-
         # Mirror AsyncLLM._add_request up to its first await. Immediate
         # submissions need the same admission and rollback as delayed ones.
         engine.check_admission(request_id=rid)
         processor.add_request(request, prompt, parent_req, index, queue)
         state = processor.request_states[rid]
-        pending = None
-        dispatching = False
+        pending = getattr(engine, "_dsv4_pending", None)
+        if pending is None:
+            pending = engine._dsv4_pending = {}
+        pending[rid] = state
+        dispatching = sent = False
+        burst = None
         try:
+            if (mode is None and not request.resumable and request.data_parallel_rank is None
+                    and request.prompt_token_ids and not request.priority):
+                tokens = len(request.prompt_token_ids)
+                burst = getattr(engine, "_dsv4_idle_burst", None)
+                if burst is None:
+                    burst = engine._dsv4_idle_burst = _new_burst(engine, tokens)
+                elif burst.residents and tokens <= 8192:
+                    burst = None
             if burst is not None:
-                pending = getattr(engine, "_dsv4_pending", None)
-                if pending is None:
-                    pending = engine._dsv4_pending = {}
-                pending[rid] = state
                 await burst.wait(tokens, queue)
                 if processor.request_states.get(rid) is not state:
                     return
@@ -626,6 +659,7 @@ def _align_idle_burst(add):
             if depth and burst.epoch != getattr(client, "_dsv4_idle_epoch", None):
                 depth = 0  # An unrelated ADD arrived while waiters were resuming.
             await client.add_request_async(request, _idle_depth=depth)
+            sent = True
         except BaseException:
             current = processor.request_states.get(rid)
             if current is state:
@@ -634,11 +668,15 @@ def _align_idle_burst(add):
                 await _rollback_dispatch(client, rid, already_aborted=current is None)
             raise
         finally:
-            if pending is not None and pending.get(rid) is state:
+            # After release, losing even one member invalidates the depth
+            # promised to the other ranks, including ADDs already sent.
+            if not sent and burst is not None and burst.epoch:
+                _end_idle_wave(client, burst.epoch)
+            if pending.get(rid) is state:
                 del pending[rid]
-                if changed := getattr(engine, "_dsv4_pending_changed", None):
-                    engine._dsv4_pending_changed = None
-                    changed.set()
+            if changed := getattr(engine, "_dsv4_pending_changed", None):
+                engine._dsv4_pending_changed = None
+                changed.set()
         if engine.log_requests:
             logger.info("Added request %s.", rid)
 
@@ -797,6 +835,7 @@ def check_health():
                 or AsyncLLM.resume_generation is not _dp_resume
                 or AsyncLLM.wake_up is not _dp_wake
                 or AsyncLLM.sleep is not _dp_sleep
+                or DPLBAsyncMPClient.abort_requests_async is not _dp_abort
                 or DPLBAsyncMPClient.add_request_async is not _dp_send):
             raise ExtensionCommitError("Lost V4 decode DP routing")
     registry = _registry()
@@ -807,7 +846,7 @@ def check_health():
 
 
 def activate(context):
-    global _dp_route, _dp_add, _dp_send, _dp_pause, _dp_resume, _dp_wake, _dp_sleep
+    global _dp_route, _dp_add, _dp_send, _dp_abort, _dp_pause, _dp_resume, _dp_wake, _dp_sleep
     if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("V4 decode must be explicitly selected")
     if (dsv4_prefill.ENTRY in context.requested_extensions
@@ -833,6 +872,8 @@ def activate(context):
                 raise ExtensionCommitError("Refusing to replace a foreign DP utility")
             DPEngineCoreProc.dsv4_admission_policy = _core_admission
             DPEngineCoreProc.dsv4_expire_idle = _expire_idle
+            _dp_abort = _abort_idle_wave(DPLBAsyncMPClient.abort_requests_async)
+            DPLBAsyncMPClient.abort_requests_async = _dp_abort
             _dp_send = _send_with_idle_depth(DPLBAsyncMPClient.add_request_async)
             DPLBAsyncMPClient.add_request_async = _dp_send
             _dp_pause = _pause_bursts(AsyncLLM.pause_generation)
