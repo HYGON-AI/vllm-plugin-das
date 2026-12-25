@@ -28,6 +28,7 @@ def runtime(monkeypatch):
     path = Path(dispatch.__file__).parents[1] / "policy" / "attention.json"
     cells = json.loads(path.read_text())["cells"]
     routes = []
+    record = dispatch.record
     monkeypatch.setattr(dispatch, "load_policy", lambda: cells)
     monkeypatch.setattr(dispatch, "record", lambda cell, name, count: routes.append(name))
     monkeypatch.setattr(dispatch, "eager", lambda query: True)
@@ -41,7 +42,8 @@ def runtime(monkeypatch):
 
     backend = SimpleNamespace(FlashAttentionMetadataBuilder=Builder)
     dispatch.install_hcu_metadata(backend)
-    return SimpleNamespace(backend=backend, utils=fa_utils, routes=routes, builder=Builder())
+    return SimpleNamespace(backend=backend, utils=fa_utils, routes=routes, builder=Builder(),
+                           dispatch=dispatch, record=record)
 
 
 def _batch(runtime, suffix, blocks=64, interleaved=True, device="meta", *,
@@ -286,3 +288,36 @@ def test_backend_import_requires_verified_binary(monkeypatch, tmp_path, caplog, 
             assert caplog.text.count("Skipping gfx936 prefill") == 1
     finally:
         coordinator.uninstall()
+
+
+@pytest.mark.parametrize("failure", ["directory", "write"])
+def test_route_audit_never_replays_attention(runtime, tmp_path, monkeypatch, caplog, failure):
+    import os
+    from unittest.mock import Mock
+
+    folder = tmp_path / "audit"
+    monkeypatch.setenv("VLLM_HCU_GFX936_ATTN_AUDIT", str(folder))
+    monkeypatch.delenv("VLLM_HCU_GFX936_AUDIT_AFTER", raising=False)
+    monkeypatch.setattr(runtime.dispatch, "record", runtime.record)
+    if failure == "directory":
+        folder.touch()
+    else:
+        stream = Mock()
+        stream.write.side_effect = OSError("disk full")
+        runtime.dispatch._route_audit(os.getpid()).log = stream
+    args = _batch(runtime, 129, lead=0, device="cpu")
+    compact = load_provider(monkeypatch, "attention.compact_prefill")
+    calls = []
+
+    def consume(params, *rest):
+        calls.append(1)
+        params["out"].fill_(len(calls))
+
+    monkeypatch.setattr(compact, "compact", consume)
+    for expected in (1, 2):
+        assert runtime.backend._gfx936_prefill(*args)
+        assert len(calls) == expected
+        assert torch.all(args[5] == expected)
+    assert caplog.text.count("Disabling gfx936 audit") == 1
+    if failure == "write":
+        stream.close.assert_called_once()

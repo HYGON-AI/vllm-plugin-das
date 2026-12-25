@@ -1,6 +1,5 @@
 """Process-scoped dispatch for the qualified gfx936 vLLM inference profile."""
 import functools
-import hashlib
 import json
 import logging
 import os
@@ -10,11 +9,11 @@ import torch
 
 from vllm_hcu.patch.import_coordinator import OptionalPatchUnavailable
 
+from .._hash import sha256_file
 from ..aot import BinaryUnavailable
-from ..model import eager
+from ..model import _Audit, eager
 from .contracts import text_class
 
-_audit_after = os.environ.get("VLLM_HCU_GFX936_AUDIT_AFTER")
 _POLICY_PATH = Path(__file__).resolve().parents[1] / "policy" / "attention.json"
 
 
@@ -73,8 +72,7 @@ def load_policy():
     digest = None
     if binary:
         try:
-            with open(binary, "rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            digest = sha256_file(binary)
         except OSError:
             pass
     if digest is None or digest != policy["backend_sha256"]:
@@ -83,24 +81,14 @@ def load_policy():
     return policy["cells"]
 
 
-@functools.lru_cache(maxsize=2)
-def audit_stream(pid):
-    folder = os.environ.get("VLLM_HCU_GFX936_ATTN_AUDIT")
-    if not folder:
-        return None
-    Path(folder).mkdir(parents=True,exist_ok=True)
-    return (Path(folder)/f"routes-{pid}.tsv").open("a",buffering=1)
+@functools.lru_cache(maxsize=1)
+def _route_audit(pid):
+    # Forked workers must open their own streams.
+    return _Audit("VLLM_HCU_GFX936_ATTN_AUDIT", "routes")
 
 
-def record(cell,name,count):
-    global _audit_after
-    if _audit_after:
-        if not os.path.exists(_audit_after):
-            return
-        _audit_after = None
-    stream = audit_stream(os.getpid())
-    if stream is not None:
-        stream.write(f"{cell}\t{name}\t{count}\n")
+def record(cell, name, count):
+    _route_audit(os.getpid()).observe(cell, name, count)
 
 
 def try_prefill(policy, impl, layer, query, key, value, output, meta, window):
