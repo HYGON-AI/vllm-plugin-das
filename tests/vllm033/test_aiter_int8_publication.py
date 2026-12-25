@@ -55,7 +55,7 @@ def _scenario(case, error_kind="runtime", activation="required", architecture="g
     from hcu_vllm_das.moe.int8_identity import FrozenFiles
     from vllm.model_executor.layers.fused_moe.oracle import int8_backend_registry as registry
 
-    calls, rendered = [], []
+    calls, rendered, registered_names = [], [], []
     parent_pid = os.getpid()
 
     class Unprintable(BaseException):
@@ -83,6 +83,12 @@ def _scenario(case, error_kind="runtime", activation="required", architecture="g
         requested_capabilities={owner.CAPABILITY} if activation == "required" else (),
         requested_extensions={point.name} if activation == "extension" else ())
     assert registry.get_int8_moe_backend("aiter") is None
+    if case == "existing-deep-gemm-owner":
+        from hcu_vllm_das.moe.int8_experts import HcuAiterInt8Experts, convert_weights
+
+        registry.register_int8_moe_backend(
+            "deep_gemm", HcuAiterInt8Experts, convert_weights
+        )
 
     def discover():
         reports = activate_extensions(context, [later, point],
@@ -124,7 +130,10 @@ def _scenario(case, error_kind="runtime", activation="required", architecture="g
         def register(*args, **kwargs):
             calls.append("register")
             result = original_register(*args, **kwargs)
-            if phase == "register":
+            registered_names.append(args[0] if args else kwargs.get("name"))
+            if phase == "register" or (
+                phase == "register2" and len(registered_names) == 2
+            ):
                 raise failure  # The genuine public registry has already written.
             return result
 
@@ -159,14 +168,16 @@ def _scenario(case, error_kind="runtime", activation="required", architecture="g
                     with pytest.raises(RuntimeError):
                         action()
                 assert calls == ['prepare', 'later']  # No late repair/acquisition.
-            elif phase in {"prepare", "register", "health"}:
+            elif phase in {"prepare", "register", "register2", "health"}:
                 with pytest.raises(ExtensionCommitError) as rejected:
                     discover()
                 assert len(rejected.value.reports) == 1
                 assert rejected.value.reports[0].status is ExtensionStatus.FAILED
                 assert "later" not in calls and owner._failure and not owner._publishing
                 count = calls.count("register")
-                assert count == (phase != "prepare")
+                assert count == {
+                    "prepare": 0, "register": 1, "register2": 2, "health": 2,
+                }[phase]
                 assert (registry.get_int8_moe_backend("aiter") is not None) == (phase != "prepare")
                 prepared = calls.count("prepare")
                 phase = "cleared"  # Refusal must survive removal of its cause.
@@ -199,11 +210,21 @@ def _scenario(case, error_kind="runtime", activation="required", architecture="g
                 assert all(r.status is ExtensionStatus.ACTIVE for r in reports)
                 assert {r.entry_point_name for r in reports} == {point.name, later.name}
                 assert calls.count("later") == 1
-                assert calls.count("register") == 1 and calls.count("prepare") == 1
+                expected_registers = (
+                    ["aiter"] if case == "existing-deep-gemm-owner"
+                    else ["aiter", "deep_gemm"]
+                )
+                assert registered_names == expected_registers
+                assert calls.count("register") == len(expected_registers)
+                assert calls.count("prepare") == 1
                 descriptor = registry.get_int8_moe_backend("aiter")
                 factor = owner.compile_factor()
                 owner.activate(context)
-                assert owner.compile_factor() == factor and calls.count("register") == 1
+                assert owner.compile_factor() == factor and calls.count("register") == len(expected_registers)
+                if case == "existing-deep-gemm-owner":
+                    assert owner._published.alias_backend is None
+                else:
+                    assert owner._published.alias_backend is registry.get_int8_moe_backend("deep_gemm")
                 if case == "fork-after-active":
                     def activate_child():
                         assert not host.extension_reports()
@@ -224,6 +245,7 @@ def _scenario(case, error_kind="runtime", activation="required", architecture="g
                     assert "inflight-child-refused" in calls
             assert not torch.cuda.is_initialized()
     return dict(case=case, error=error_kind, register_calls=calls.count("register"),
+                registered_names=registered_names,
                 error_render_calls=len(rendered), gpu_initialized=False)
 
 
@@ -253,7 +275,9 @@ def _run(case, error_kind="runtime", activation="required", architecture="gfx938
 @pytest.mark.parametrize("phase", ["prepare", "register", "health"])
 @pytest.mark.parametrize("error_kind", ["runtime", "interrupt", "unprintable"])
 def test_publication_failure_stops_later_owner_and_all_retries(phase, error_kind):
-    assert _run(phase, error_kind)["register_calls"] == (phase != "prepare")
+    assert _run(phase, error_kind)["register_calls"] == {
+        "prepare": 0, "register": 1, "health": 2,
+    }[phase]
 
 
 @pytest.mark.parametrize("case", ["normal", "concurrent", "fork-during-prepare",
@@ -261,13 +285,15 @@ def test_publication_failure_stops_later_owner_and_all_retries(phase, error_kind
 def test_idempotence_and_actual_process_boundaries(case):
     if case.startswith("fork-") and not hasattr(os, "fork"):
         pytest.skip("requires real CPU fork")
-    assert _run(case)["register_calls"] == 1
+    # fork-after-failure deliberately fails on the first registration (aiter).
+    expected = 1 if case == "fork-after-failure" else 2
+    assert _run(case)["register_calls"] == expected
 
 
 @pytest.mark.parametrize("architecture", ["gfx936", "gfx938"])
 @pytest.mark.parametrize("case", ["normal", "concurrent", "fork-after-active"])
 def test_default_discovery_publishes_without_private_requirements(case, architecture):
-    assert _run(case, activation="automatic", architecture=architecture)["register_calls"] == 1
+    assert _run(case, activation="automatic", architecture=architecture)["register_calls"] == 2
 
 
 @pytest.mark.parametrize("architecture", ["gfx936", "gfx938"])
@@ -279,7 +305,21 @@ def test_optional_preparation_failure_keeps_other_backends_available(architectur
 
 @pytest.mark.parametrize("phase", ["register", "health"])
 def test_default_publication_failure_still_stops_later_owners(phase):
-    assert _run(phase, activation="automatic")["register_calls"] == 1
+    assert _run(phase, activation="automatic")["register_calls"] == {
+        "register": 1, "health": 2,
+    }[phase]
+
+
+def test_second_registration_failure_still_latches():
+    result = _run("register2")
+    assert result["register_calls"] == 2
+    assert result["registered_names"] == ["aiter", "deep_gemm"]
+
+
+def test_existing_deep_gemm_owner_is_not_replaced():
+    result = _run("existing-deep-gemm-owner")
+    assert result["register_calls"] == 1
+    assert result["registered_names"] == ["aiter"]
 
 
 def test_explicit_entry_point_requirement_remains_a_strict_startup_assertion():

@@ -125,6 +125,14 @@ def _install_with_dependencies(hook,chunk,candidate,*,arch,phase):
     if session is not None:
         if current is not session.wrapper:raise ActivationRefused('Consumer replaced after experiment installation')
         return dict(status='already_active',wrapper_depth=1,changed_alias=CHUNK_NAME+'.'+OP)
+    # Reviewed gdn_aiter owns the same GDN prefill consumer and its new
+    # hcu-ck/hcu-aiter provider supersedes this legacy delta_h adapter.  Its
+    # wrapper has no delta_h marker, so leave it intact instead of stacking or
+    # treating the shared consumer as an unowned collision.
+    if (not getattr(chunk, hook._MARKER, False)
+            and getattr(chunk, '_hcu_gdn_aiter_fla_applied', False)):
+        return dict(status='skipped_new_gdn_wrapper',wrapper_depth=0,
+                    changed_alias=CHUNK_NAME+'.'+OP)
     if getattr(current,OWNER,False):raise ActivationRefused('Orphan experiment marker; restart worker')
     snapshot=_snapshot(chunk,hook)
     original=current

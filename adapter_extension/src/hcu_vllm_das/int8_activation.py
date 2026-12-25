@@ -38,6 +38,7 @@ class _Publication:
     architecture: str
     chip_info: object
     asm_dir: bytes
+    alias_backend: object = None
 
 
 def _after_fork():
@@ -65,6 +66,10 @@ def require_published():
             raise RuntimeError('INT8 ASM publication is not active in this process')
         try:
             if import_module(REGISTRY).get_int8_moe_backend('aiter') is not _published.backend:
+                _fatal()
+            if (_published.alias_backend is not None
+                    and import_module(REGISTRY).get_int8_moe_backend('deep_gemm')
+                    is not _published.alias_backend):
                 _fatal()
             if import_module('vllm.envs').environment_variables.get(FACTOR) is not compile_factor:
                 _fatal()
@@ -206,7 +211,11 @@ def activate(context):
             prior = envs.environment_variables.get(FACTOR)
             if prior is not None and prior is not compile_factor:
                 raise RuntimeError('INT8 compile factor already has an owner')
-            from .moe.int8_experts import HcuAiterInt8Experts, convert_weights
+            from .moe.int8_experts import (
+                HcuAiterInt8Experts,
+                convert_weights,
+                install_dp2_ep_prepare,
+            )
             native = import_module('aiter')
             moe = import_module('aiter.moe')
             identity, bindings, chip_info, asm_dir = _prepare_identity(native, moe, detection.architecture)
@@ -214,8 +223,22 @@ def activate(context):
             # every failure is process-fatal, including optional discovery.
             committing = True
             backend = registry.register_int8_moe_backend('aiter', HcuAiterInt8Experts, convert_weights)
+            # PLE-MTP checkpoints contain INT8 MTP experts even when the
+            # target W4A8 layers require --moe-backend deep_gemm (dual D).
+            # Map that runner backend to the same AITER INT8 experts for the
+            # INT8 MTP layers without changing the target W4A8 backend.
+            alias_backend = None
+            if registry.get_int8_moe_backend('deep_gemm') is None:
+                alias_backend = registry.register_int8_moe_backend(
+                    'deep_gemm', HcuAiterInt8Experts, convert_weights
+                )
+            install_dp2_ep_prepare()
             envs.environment_variables[FACTOR] = compile_factor
-            _published = _Publication(os.getpid(), backend, identity, bindings, detection.architecture, chip_info, asm_dir)
+            _published = _Publication(
+                os.getpid(), backend, identity, bindings,
+                detection.architecture, chip_info, asm_dir,
+                alias_backend=alias_backend,
+            )
             check_health()
         except BaseException as error:
             if (committing or required or not isinstance(error, Exception)

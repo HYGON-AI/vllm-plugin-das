@@ -103,6 +103,16 @@ def install_model(model_class):
         original_init(self, *args, **kwargs)
         if _DEFAULT_INSTALLED or os.getenv('HCU_QWEN4_QSA_DETERMINISTIC') != '1' or os.getenv('DAS_QWEN4_HT_GDN_WIDE') != '1':
             return
+        # Reviewed W8A8-QSA already owns the QSA attention/indexer path and
+        # intentionally skips the legacy compat033 provider that this adapter
+        # patches.  Leave that provider intact instead of asserting its
+        # replaced qsa_select_paged_tokens globals.
+        from vllm.models.qwen4_exp.amd import model as _core_model
+        _attention = getattr(_core_model, 'Qwen4ExpQSAAttention', None)
+        if _attention is not None and getattr(
+            _attention.__init__, '_hcu_vendor_qsa', False
+        ):
+            return
         import types
         worker = types.SimpleNamespace(vllm_config=kwargs['vllm_config'])
         update(worker)

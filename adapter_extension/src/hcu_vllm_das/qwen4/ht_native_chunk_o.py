@@ -117,6 +117,12 @@ def activate_for_worker(worker):
     assert torch.cuda.device_count() in (1,2) and torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(':')[0]=='gfx936'
     base='vllm.third_party.flash_linear_attention.ops.'
     chunk=importlib.import_module(base+'chunk');op=importlib.import_module(base+'chunk_o')
+    # Reviewed gdn_aiter wraps chunk.chunk_fwd_o with its own marker.  Its
+    # hcu-ck/hcu-aiter GDN prefill provider supersedes this legacy CHUNKO
+    # adapter, so skip instead of asserting the old identity.
+    if (getattr(chunk, '_hcu_gdn_aiter_fla_applied', False)
+            and chunk.chunk_fwd_o is not op.chunk_fwd_o):
+        return None
     assert chunk.chunk_fwd_o is op.chunk_fwd_o
     hook_builder(GDNAttentionMetadataBuilder)
     h=NativeAxis(op.chunk_fwd_o,op);chunk.chunk_fwd_o=h.apply
@@ -140,6 +146,9 @@ def install_model(model_class):
         os.environ.setdefault('W4A8_CHUNKO_WIDE_PREFILL', '1')
         os.environ.setdefault('W4A8_CHUNKO_NATIVE_ABA', '1')
         h = activate_for_worker(SimpleNamespace(vllm_config=kwargs['vllm_config']))
+        if h is None:
+            _DEFAULT_INSTALLED = True
+            return
         h.mode = 'candidate'
         _DEFAULT_INSTALLED = True
     initialize._das_ht_chunk_o_default = True
