@@ -256,8 +256,6 @@ def test_flash_eight_rank_ownership_and_ack_lease(monkeypatch, native_constructo
     flash.kv_transfer_config.kv_connector = 'MooncakeConnector'
     flash.kv_transfer_config.kv_connector_module_path = 'hcu_vllm_das.hy4_pcp_mooncake'
     flash.cache_config.block_size = 64
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_PCP', '1')
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_PD', '1')
     monkeypatch.setattr(native, 'get_tensor_model_parallel_world_size', lambda: tp)
     workers = []
     senders = []
@@ -319,7 +317,7 @@ def test_flash_connector_does_not_bypass_pcp_opt_in(monkeypatch):
     cfg.model_config.hf_text_config = outer.text_config
     cfg.kv_transfer_config = NS(kv_connector='MooncakeConnector',
         kv_connector_module_path='hcu_vllm_das.hy4_pcp_mooncake', kv_role='kv_producer')
-    monkeypatch.delenv('HCU_HY4_FLASH_EXPERIMENTAL_PCP', raising=False)
+    cfg.additional_config = {}
     monkeypatch.setattr(owned, '_init_native', lambda *args: pytest.fail('native engine initialized'))
     with pytest.raises(ValueError, match='explicit PCP producer'):
         owned.HY4PCPMooncakeWorker(cfg, 'probe', NS())

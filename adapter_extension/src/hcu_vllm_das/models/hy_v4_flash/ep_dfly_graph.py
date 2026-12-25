@@ -79,14 +79,10 @@ def enabled(config):
                               spec.target_parallel_config)
     transfer = config.kv_transfer_config
     if transfer is not None and not (
-            all(os.environ.get(name) == '1' for name in (
-                'HCU_HY4_FLASH_EXPERIMENTAL_PD',
-                'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD',
-                'HCU_HY4_FLASH_EXPERIMENTAL_PD_DFLY'))
-            and transfer.kv_connector == 'MooncakeConnector'
+            transfer.kv_connector == 'MooncakeConnector'
             and transfer.kv_connector_module_path is None
             and transfer.kv_role == 'kv_consumer'):
-        raise ValueError('Flash EP Graph PD requires an explicitly enabled native Mooncake consumer')
+        raise ValueError('Flash EP Graph PD requires a native Mooncake consumer')
     return True
 
 

@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in native TP/DP Graph DFly; Core owns DP synchronization and capture."""
-
-import os
+"""Native TP/DP Graph DFly; Core owns DP synchronization and capture."""
 
 
 def topology_enabled(tp, dp):
@@ -10,14 +8,12 @@ def topology_enabled(tp, dp):
 
 
 def requested(model, parallel):
-    if os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_TP_DP_DFLY') != '1':
-        return False
     return (
         model.hf_text_config.model_type == 'hy_v4_flash'
         and not getattr(model.hf_text_config, 'flash_deepep_native1536', False)
         and not getattr(model.hf_text_config, 'flash_deepep_ht', False)
         and model.enforce_eager is False
-        and str(model.dtype) == 'torch.bfloat16'
+        and str(getattr(model, 'dtype', 'torch.bfloat16')) == 'torch.bfloat16'
         and model.quantization == 'compressed-tensors'
         and topology_enabled(parallel.tensor_parallel_size, parallel.data_parallel_size)
         and type(parallel.data_parallel_size_local) is int
@@ -56,27 +52,30 @@ def enabled(config):
     if spec is None:
         return False
     additional = config.additional_config or {}
-    budget = config.scheduler_config.max_num_batched_tokens
-    scheduled = getattr(config.scheduler_config, 'max_num_scheduled_tokens', budget)
+    scheduler = getattr(config, 'scheduler_config', None)
+    budget = getattr(scheduler, 'max_num_batched_tokens', None)
+    scheduled = getattr(scheduler, 'max_num_scheduled_tokens', budget)
+    draft = getattr(spec, 'draft_model_config', None)
     if (additional.get('hy4_flash_tp_dp') is not True
             or additional.get('hy4_flash_tp_dp_graph') is not True
-            or spec.method != 'dfly'
-            or type(spec.num_speculative_tokens) is not int or spec.num_speculative_tokens != 5
-            or spec.enforce_eager is not False
-            or spec.draft_model_config.enforce_eager is not False
-            or spec.kv_cache_dtype not in (None, 'fp8_ds_mla')
-            or spec.rejection_sample_method != 'standard'
-            or type(config.scheduler_config.max_num_seqs) is not int
-            or not 1 <= config.scheduler_config.max_num_seqs * 6 <= min(budget, scheduled)):
+            or getattr(spec, 'method', None) != 'dfly'
+            or type(getattr(spec, 'num_speculative_tokens', None)) is not int
+            or spec.num_speculative_tokens != 5
+            or getattr(spec, 'enforce_eager', None) is not False
+            or getattr(draft, 'enforce_eager', None) is not False
+            or getattr(spec, 'kv_cache_dtype', None) not in (None, 'fp8_ds_mla')
+            or getattr(spec, 'rejection_sample_method', None) != 'standard'
+            or type(getattr(scheduler, 'max_num_seqs', None)) is not int
+            or type(budget) is not int
+            or not 1 <= scheduler.max_num_seqs * 6 <= min(budget, scheduled)):
         raise ValueError('Flash TP/DP Graph requires explicit non-eager DFly5 within per-DP token capacity')
     validate_runtime_parallel(config.parallel_config, spec.target_model_config,
                               spec.target_parallel_config)
     transfer = config.kv_transfer_config
     if transfer is not None:
         from .tp_dp_graph import native_pd_consumer_requested
-        if (not native_pd_consumer_requested(config)
-                or os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_PD_DFLY') != '1'):
-            raise ValueError('Flash TP/DP DFly PD requires an explicitly enabled native consumer')
+        if not native_pd_consumer_requested(config):
+            raise ValueError('Flash TP/DP DFly PD requires a native Mooncake consumer')
     return True
 
 

@@ -6,12 +6,6 @@ This admits an experiment; it does not establish model correctness or speed.
 """
 
 import os
-from contextvars import ContextVar
-
-
-# Only set during private producer metadata construction. The normal builder
-# has no PCP-specific keyword on a stock installation.
-global_request_capacity = ContextVar("hy4_flash_global_request_capacity", default=None)
 
 
 _PLANNER_ABI = {
@@ -21,22 +15,18 @@ _PLANNER_ABI = {
 
 def reviewed_planner_abi(name, digest):
     """Recognize the reviewed Core PCP backport during publication."""
-    return (os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PCP") == "1"
-            and os.environ.get("HCU_VLLM_HY4_HISPARSE") != "1"
+    return (os.environ.get("HCU_VLLM_HY4_HISPARSE") != "1"
             and name in _PLANNER_ABI and digest == _PLANNER_ABI[name])
 
 
 def requested(config):
-    return (
-        os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PCP") == "1"
-        and (getattr(config, "additional_config", None) or {}).get("hy4_flash_pcp") is True
-    )
+    return (getattr(config, "additional_config", None) or {}).get("hy4_flash_pcp") is True
 
 
 def enabled(config):
     if not requested(config):
         return False
-    if os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PCP_EP_HT") == "1":
+    if (getattr(config, "additional_config", None) or {}).get("hy4_flash_pcp_ep_ht") is True:
         from .pcp_ep_ht_runtime import requested as ht_requested, validate_config as validate_ht
 
         if ht_requested(config):
@@ -88,80 +78,22 @@ def enabled(config):
         raise ValueError("Flash PCP trial requires the real HY4 Flash latent expert geometry")
     transfer = config.kv_transfer_config
     if transfer is not None and not (
-            os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PD") == "1"
-            and transfer.kv_connector == "MooncakeConnector"
+            transfer.kv_connector == "MooncakeConnector"
             and transfer.kv_connector_module_path == "hcu_vllm_das.hy4_pcp_mooncake"
             and transfer.kv_role == "kv_producer"):
-        raise ValueError("Flash PCP PD trial requires the PCP-aware Mooncake producer opt-in")
+        raise ValueError("Flash PCP PD requires the PCP-aware Mooncake producer")
     return True
 
 
-def native_global_write():
-    """Recognize older deployments without mixing two sets of PCP hooks."""
-    from vllm.v1.attention.ops import pcp
+def require_core_contract():
+    from vllm.v1.attention.ops.pcp import PCPTokenMapping, pcp_causal_gather
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.utils import AttentionGroup
 
-    parts = (
-        callable(getattr(pcp, "pcp_causal_gather", None)),
-        callable(getattr(getattr(pcp, "PCPTokenMapping", None), "restore", None)),
-        callable(getattr(PCPManager, "init_cache_write", None)),
-        "pcp_write_group" in AttentionGroup.__dataclass_fields__,
-    )
-    if any(parts) and not all(parts):
-        raise RuntimeError("Incomplete native PCP global-write support")
-    return all(parts)
-
-
-def require_core_contract():
-    if native_global_write():
-        return
-    from vllm.v1.worker.gpu.pcp_manager import PCPManager
-
-    for method in ("partition_batch", "get_num_tokens_for_dispatch",
-                   "_iter_rank_chunks", "prepare_inputs_for_capture_or_profile",
-                   "_convert_to_gathered_slot_mappings"):
-        if not callable(getattr(PCPManager, method, None)):
-            raise RuntimeError(f"Unsupported Core PCP manager, missing {method}")
-
-
-def use_plugin_runner(config):
-    """The Flash factory leaves other models and PCP1 decoders untouched."""
-    if not requested(config):
-        return False
-    model = getattr(getattr(config, "model_config", None), "hf_text_config", None)
-    if getattr(model, "model_type", None) != "hy_v4_flash":
-        return False
-    if getattr(config.parallel_config, "prefill_context_parallel_size", 1) <= 1:
-        return False
-    return enabled(config) and not native_global_write()
-
-
-def check_stock_worker():
-    """Optional deployment check, once per model state, outside the token loop."""
-    if os.environ.get("HCU_HY4_FLASH_REQUIRE_STOCK_CORE") != "1":
-        return
-    import json
-    import sys
-    from pathlib import Path
-
-    if native_global_write():
-        raise RuntimeError("Expected stock vLLM, detected the legacy PCP backport")
-    # Report actual imports, including the V2 runner. The launch-side manifest
-    # check covers every source file at those locations.
-    origins = {
-        name: str(Path(sys.modules[name].__file__).resolve())
-        for name in ("vllm", "hcu_adapter", "hcu_vllm_das",
-                     "vllm.v1.worker.gpu.model_runner", "vllm.v1.worker.gpu.pcp_manager",
-                     "vllm.v1.attention.ops.pcp", "vllm.v1.worker.utils",
-                     "vllm.v1.worker.gpu.cudagraph_utils", __name__)
-    }
-    core = Path(origins["vllm"]).parent
-    if any(not Path(path).is_relative_to(core)
-           for key, path in origins.items() if key.startswith("vllm.")):
-        raise RuntimeError("HY4 Flash worker loaded multiple vLLM installations")
-    print("HY4_FLASH_SOURCES " + json.dumps({"pid": os.getpid(), "origins": origins}),
-          flush=True)
+    if (not callable(pcp_causal_gather) or not callable(PCPTokenMapping.restore)
+            or not callable(getattr(PCPManager, "init_cache_write", None))
+            or "pcp_write_group" not in AttentionGroup.__dataclass_fields__):
+        raise RuntimeError("Flash PCP requires the Core033 PR71040 global-write backport")
 
 
 def require_worker(device):

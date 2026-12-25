@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in HT producer graphs with dynamic MoE dispatch outside capture."""
+"""HT producer graphs with dynamic MoE dispatch outside capture."""
 
 import ast
 import hashlib
@@ -10,9 +10,6 @@ from threading import RLock
 import weakref
 
 
-FLAG = 'HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH'
-_FLAGS = ('HCU_HY4_FLASH_EXPERIMENTAL_PD',
-          'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD', FLAG)
 _MOE_OPS = ('vllm::moe_forward', 'vllm::moe_forward_shared')
 _SPLIT_ABI = 'ce47b90b5809a867b91223d14277c770f4c96779e8de9e15e695173386e6100a'
 _lock = RLock()
@@ -20,7 +17,7 @@ _bindings = {}
 
 
 def requested(config):
-    if os.environ.get(FLAG) != '1':
+    if getattr(config.model_config, 'enforce_eager', True) is not False:
         return False
     if getattr(config.model_config.hf_text_config, 'flash_deepep_ht', False) is True:
         return True
@@ -42,7 +39,7 @@ def validate_config(config, *, require_splitting=False, breakable=False):
     connector_module = 'hcu_vllm_das.hy4_pcp_mooncake' if pcp else None
     topologies = ((1, 1, 1),) if pcp else ((2, 2, 2), (2, 4, 4))
     dimensions = (p.tensor_parallel_size, p.data_parallel_size, p.data_parallel_size_local)
-    if (not requested(config) or any(os.environ.get(name) != '1' for name in _FLAGS)
+    if (not requested(config)
             or transfer is None or transfer.kv_connector != 'MooncakeConnector'
             or transfer.kv_connector_module_path != connector_module or transfer.kv_role != 'kv_producer'
             or any(type(value) is not int for value in dimensions)
@@ -87,7 +84,7 @@ def validate_config(config, *, require_splitting=False, breakable=False):
 
 
 def bind_config(config, *, deepep_auto=False):
-    if os.environ.get(FLAG) != '1':
+    if not requested(config):
         return False
     if deepep_auto:
         raise ValueError('Flash HT Graph does not admit DeepEP auto dispatch')
@@ -117,11 +114,13 @@ def _check_split_abi(function):
 
 
 def prepare_splitting(compilation, backend, dp_size, original):
-    if os.environ.get(FLAG) != '1' or backend != 'deepep_high_throughput':
+    if backend != 'deepep_high_throughput':
         return False
     with _lock:
         entry = _bindings.get(id(compilation))
-        if (entry is None or entry[0]() is not compilation or entry[1] != os.getpid()
+        if entry is None:
+            return False
+        if (entry[0]() is not compilation or entry[1] != os.getpid()
                 or type(dp_size) is not int or entry[2] != dp_size):
             raise RuntimeError('Flash HT Graph requires a current process-local config binding')
     if (compilation.mode.name != 'VLLM_COMPILE' or compilation.cudagraph_mode.name != 'PIECEWISE'

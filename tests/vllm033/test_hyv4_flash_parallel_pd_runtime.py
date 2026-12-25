@@ -28,11 +28,6 @@ def test_native_dp_rank_and_kv_config_keep_both_policy_owners(monkeypatch, mode,
     cfg.cache_config = NS(cache_dtype='fp8_ds_mla')
     cfg.kernel_config.ir_op_priority = NS(rms_norm=['native'], fused_add_rms_norm=['native'])
     before = deepcopy(cfg)
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_PD', '1')
-    monkeypatch.delenv('HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD', raising=False)
-    with pytest.raises(ValueError):
-        runtime.validate_config(cfg)
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD', '1')
     runtime.validate_config(cfg)
     assert experimental_pd_enabled(cfg) and cfg == before
     cfg.scheduler_config.max_num_scheduled_tokens = 385 if mode == 'll' else 8193

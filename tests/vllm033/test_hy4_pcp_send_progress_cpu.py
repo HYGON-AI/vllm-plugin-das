@@ -128,9 +128,6 @@ def make_flash_worker(monkeypatch):
         kv_connector_module_path="hcu_vllm_das.hy4_pcp_mooncake",
         kv_role="kv_producer",
     )
-    monkeypatch.setenv("HCU_HY4_FLASH_EXPERIMENTAL_PCP", "1")
-    monkeypatch.setenv("HCU_HY4_FLASH_EXPERIMENTAL_PD", "1")
-    monkeypatch.delenv("HCU_HY4_FLASH_EXPERIMENTAL_PCP_EP_HT", raising=False)
     monkeypatch.setattr(owned, "get_pcp_group", lambda: NS(world_size=8, rank_in_group=0))
 
     def initialize(self, *args):

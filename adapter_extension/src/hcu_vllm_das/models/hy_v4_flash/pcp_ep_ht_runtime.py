@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in single-node PCP8/EP8 producer using dynamic DeepEP HT."""
-
-import os
+"""Single-node PCP8/EP8 producer using dynamic DeepEP HT."""
 
 
-FLAG = "HCU_HY4_FLASH_EXPERIMENTAL_PCP_EP_HT"
 KEY = "hy4_flash_pcp_ep_ht"
 
 
@@ -12,7 +9,7 @@ def requested(config):
     value = (getattr(config, "additional_config", None) or {}).get(KEY, False)
     if type(value) is not bool:
         raise ValueError(f"{KEY} must be a boolean")
-    return os.environ.get(FLAG) == "1" and value
+    return value
 
 
 def validate_topology(config):

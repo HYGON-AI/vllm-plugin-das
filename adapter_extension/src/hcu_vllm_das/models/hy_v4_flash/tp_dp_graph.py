@@ -1,19 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit TP/DP trials using Core's target and dense-draft Graph managers."""
-
-import os
+"""TP/DP trials using Core's target and dense-draft Graph managers."""
 
 
 def native_pd_consumer_requested(config):
     transfer = config.kv_transfer_config
     return (transfer is not None
-            and all(os.environ.get(name) == "1" for name in (
-                "HCU_HY4_FLASH_EXPERIMENTAL_PD",
-                "HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD",
-                "HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD_GRAPH"))
-            and transfer.kv_connector == "MooncakeConnector"
-            and transfer.kv_connector_module_path is None
-            and transfer.kv_role == "kv_consumer")
+            and requested(config)
+            and getattr(transfer, "kv_connector", None) == "MooncakeConnector"
+            and getattr(transfer, "kv_connector_module_path", None) is None
+            and getattr(transfer, "kv_role", None) == "kv_consumer")
 
 
 def requested(config):

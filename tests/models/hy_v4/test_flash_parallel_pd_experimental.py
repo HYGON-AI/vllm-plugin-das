@@ -14,8 +14,6 @@ SOURCE = (Path(__file__).resolve().parents[3] / "adapter_extension/src/"
 SPEC = importlib.util.spec_from_file_location("hcu_vllm_das.models.hy_v4_flash.flash_parallel_pd", SOURCE)
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
-FLAGS = {"HCU_HY4_FLASH_EXPERIMENTAL_PD": "1",
-         "HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD": "1"}
 
 
 def configuration(mode, tp, pp, dp):
@@ -49,7 +47,7 @@ class Admission(unittest.TestCase):
         cases += [("ht", 2, 1, dp) for dp in (2, 4)]
         cases += [("tp_dp", tp, 1, dp) for tp, dp in ((2, 2), (2, 3), (2, 4), (4, 2))]
         cases += [("pp", tp, pp, 1) for tp, pp in ((1, 7), (2, 4), (4, 2))]
-        with patch.dict(os.environ, FLAGS, clear=True):
+        with patch.dict(os.environ, {}, clear=True):
             for mode, tp, pp, dp in cases:
                 for role in ("kv_producer", "kv_consumer"):
                     with self.subTest(mode=mode, tp=tp, pp=pp, dp=dp, role=role):
@@ -60,14 +58,11 @@ class Admission(unittest.TestCase):
                         self.assertTrue(MODULE.experimental_pd_enabled(cfg))
                         self.assertEqual(cfg, before)
 
-    def test_both_opt_ins_and_transfer_are_required(self):
-        for flags in ({}, {list(FLAGS)[0]: "1"}, {list(FLAGS)[1]: "1"}):
-            with self.subTest(flags=flags), patch.dict(os.environ, flags, clear=True):
-                self.assertFalse(MODULE.parallel_pd_enabled(configuration("ll", 1, 1, 8)))
+    def test_transfer_is_required(self):
         cfg = configuration("ll", 1, 1, 8)
+        self.assertTrue(MODULE.parallel_pd_enabled(cfg))
         cfg.kv_transfer_config = None
-        with patch.dict(os.environ, FLAGS, clear=True):
-            self.assertFalse(MODULE.parallel_pd_enabled(cfg))
+        self.assertFalse(MODULE.parallel_pd_enabled(cfg))
 
     def test_modes_transport_layout_and_execution_cannot_be_mixed(self):
         mutations = (
@@ -96,7 +91,7 @@ class Admission(unittest.TestCase):
             (None, "lora_config", NS()),
             (None, "additional_config", {"hy4_flash_tp_dp": True}),
         )
-        with patch.dict(os.environ, FLAGS, clear=True):
+        with patch.dict(os.environ, {}, clear=True):
             for section, field, value in mutations:
                 with self.subTest(section=section, field=field):
                     cfg = configuration("ll", 1, 1, 8)

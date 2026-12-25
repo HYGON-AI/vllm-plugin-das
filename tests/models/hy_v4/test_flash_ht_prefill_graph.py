@@ -32,7 +32,6 @@ spec = importlib.util.spec_from_file_location('ht_prefill_fixture',
     DIRECTORY / 'test_flash_parallel_pd_experimental.py')
 FIXTURE = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(FIXTURE)
-FLAGS = {name: '1' for name in GRAPH._FLAGS}
 
 
 class Compilation(NS):
@@ -53,11 +52,6 @@ def configuration(dp=4):
 
 
 class HTPrefillGraph(unittest.TestCase):
-    def setUp(self):
-        context = patch.dict(os.environ, FLAGS, clear=True)
-        context.start()
-        self.addCleanup(context.stop)
-
     def test_all_dp_ranks_retain_native_pd_and_require_dynamic_moe_splits(self):
         for dp in (2, 4):
             for rank in range(dp):
@@ -71,12 +65,7 @@ class HTPrefillGraph(unittest.TestCase):
                 cfg.compilation_config.splitting_ops = ['vllm::unified_attention', *GRAPH._MOE_OPS]
                 self.assertTrue(PD.parallel_pd_enabled(cfg))
 
-    def test_each_opt_in_and_capture_boundary_is_required(self):
-        for missing in FLAGS:
-            with self.subTest(missing=missing), patch.dict(os.environ,
-                    {key: value for key, value in FLAGS.items() if key != missing}, clear=True):
-                with self.assertRaises(ValueError):
-                    GRAPH.validate_config(configuration())
+    def test_each_capture_boundary_is_required(self):
         for missing in GRAPH._MOE_OPS:
             cfg = configuration()
             cfg.compilation_config.splitting_ops = [op for op in GRAPH._MOE_OPS if op != missing]
@@ -130,8 +119,7 @@ class HTPrefillGraph(unittest.TestCase):
     def test_process_binding_and_reviewed_core_abi_are_required(self):
         cfg = configuration()
         comp = cfg.compilation_config
-        with self.assertRaises(RuntimeError):
-            GRAPH.prepare_splitting(comp, 'deepep_high_throughput', 4, lambda: None)
+        self.assertFalse(GRAPH.prepare_splitting(comp, 'deepep_high_throughput', 4, lambda: None))
         GRAPH.bind_config(cfg)
         with patch.object(GRAPH, '_check_split_abi') as abi:
             self.assertTrue(GRAPH.prepare_splitting(comp, 'deepep_high_throughput', 4, abi))
@@ -163,17 +151,16 @@ class HTPrefillGraph(unittest.TestCase):
         GRAPH.validate_config(cfg, require_splitting=True)
         self.assertTrue(PD.experimental_pd_enabled(cfg))
 
-    def test_disabled_option_preserves_original_eager_ht_pd(self):
+    def test_eager_ht_pd_skips_graph_admission(self):
         cfg = configuration()
         cfg.model_config.enforce_eager = True
-        with patch.dict(os.environ, {key: value for key, value in FLAGS.items() if key != GRAPH.FLAG}, clear=True):
-            before = deepcopy(cfg)
-            self.assertFalse(GRAPH.requested(cfg))
-            self.assertFalse(GRAPH.bind_config(cfg))
-            self.assertFalse(GRAPH.prepare_splitting(cfg.compilation_config,
-                'deepep_high_throughput', 4, lambda: None))
-            self.assertTrue(PD.experimental_pd_enabled(cfg))
-            self.assertEqual(cfg, before)
+        before = deepcopy(cfg)
+        self.assertFalse(GRAPH.requested(cfg))
+        self.assertFalse(GRAPH.bind_config(cfg))
+        self.assertFalse(GRAPH.prepare_splitting(cfg.compilation_config,
+            'deepep_high_throughput', 4, lambda: None))
+        self.assertTrue(PD.experimental_pd_enabled(cfg))
+        self.assertEqual(cfg, before)
 
 
 if __name__ == '__main__':

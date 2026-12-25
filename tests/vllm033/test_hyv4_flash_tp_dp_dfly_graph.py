@@ -17,7 +17,6 @@ def configuration(monkeypatch, tp=2, dp=4):
 
     cfg = ep_configuration(monkeypatch)
     monkeypatch.delenv('HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY')
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_TP_DP_DFLY', '1')
     cfg.model_config.hf_text_config.flash_deepep_native1536 = False
     cfg.parallel_config = ParallelConfig(tensor_parallel_size=tp,
         data_parallel_size=dp, data_parallel_size_local=dp, data_parallel_rank=dp - 1)
@@ -42,11 +41,6 @@ def test_native_execution_and_av_keep_target_draft_and_geometry(monkeypatch, tp,
     cfg = configuration(monkeypatch, tp, dp)
     cfg.speculative_config.enable_adaptive_verification = adaptive
     cfg.speculative_config.parallel_drafting = False
-    for name in ('HCU_HY4_FLASH_EXPERIMENTAL_PD',
-                 'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD',
-                 'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD_GRAPH',
-                 'HCU_HY4_FLASH_EXPERIMENTAL_PD_DFLY'):
-        monkeypatch.setenv(name, '1')
     cfg.kv_transfer_config = NS(kv_connector='MooncakeConnector',
         kv_connector_module_path=None, kv_role='kv_consumer')
     before = deepcopy(cfg)
@@ -120,8 +114,8 @@ def test_unsupported_compositions_keep_runtime_guards(monkeypatch, section, fiel
         runtime.validate_config(cfg)
 
 
-def test_dfly_requires_explicit_opt_in(monkeypatch):
+def test_dfly_requires_matching_tp_dp_topology(monkeypatch):
     cfg = configuration(monkeypatch)
-    monkeypatch.delenv('HCU_HY4_FLASH_EXPERIMENTAL_TP_DP_DFLY')
+    cfg.parallel_config.tensor_parallel_size = 1
     with pytest.raises(ValueError):
         runtime.validate_config(cfg)

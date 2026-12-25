@@ -76,10 +76,6 @@ def test_other_worlds_not_admitted(monkeypatch, tp, dp):
 def test_mixed_pd_remains_native_consumer_only(monkeypatch, tp, dp):
     cfg = mixed_configuration(monkeypatch, tp, dp)
     monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_MIXED_EP_DFLY', '1')
-    for name in ('HCU_HY4_FLASH_EXPERIMENTAL_PD',
-                 'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD',
-                 'HCU_HY4_FLASH_EXPERIMENTAL_PD_DFLY'):
-        monkeypatch.setenv(name, '1')
     cfg.kv_transfer_config = NS(kv_connector='MooncakeConnector',
         kv_connector_module_path=None, kv_role='kv_consumer')
     runtime.validate_config(cfg)

@@ -101,10 +101,6 @@ def native_pd_configuration(monkeypatch):
     cfg = configuration()
     cfg.kv_transfer_config = FIXTURE.configuration('tp_dp', 4, 1, 2).kv_transfer_config
     cfg.kv_transfer_config.kv_role = 'kv_consumer'
-    for name in ('HCU_HY4_FLASH_EXPERIMENTAL_PD',
-                 'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD',
-                 'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD_GRAPH'):
-        monkeypatch.setenv(name, '1')
     return cfg
 
 
@@ -119,18 +115,6 @@ def test_native_pd_graph_keeps_core_owners_and_configuration(monkeypatch):
     runtime.validate_config(cfg)
     assert quantization.validate_w4a8_execution(cfg)
     assert cfg == before
-
-
-@pytest.mark.parametrize('name', [
-    'HCU_HY4_FLASH_EXPERIMENTAL_PD',
-    'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD',
-    'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD_GRAPH',
-])
-def test_native_pd_graph_requires_each_explicit_gate(monkeypatch, name):
-    cfg = native_pd_configuration(monkeypatch)
-    monkeypatch.delenv(name)
-    with pytest.raises(ValueError):
-        runtime.validate_config(cfg)
 
 
 @pytest.mark.parametrize('field,value', [

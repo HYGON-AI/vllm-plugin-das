@@ -13,7 +13,7 @@ spec = importlib.util.spec_from_file_location('ht_config_fixture',
 FIXTURE = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(FIXTURE)
 COMPAT = FIXTURE.load('ht_config_compat')
-FLAGS = {**FIXTURE.FLAGS, 'VLLM_USE_BREAKABLE_CUDAGRAPH': '0'}
+FLAGS = {'VLLM_USE_BREAKABLE_CUDAGRAPH': '0'}
 
 
 @unittest.skipUnless(importlib.util.find_spec('vllm'), 'installed Core033 required')
@@ -67,19 +67,12 @@ class ActiveConfig(unittest.TestCase):
     def test_unbound_and_other_topology_cannot_restore_capture(self):
         COMPAT.install_compat()
         config = self.configuration()
-        with self.assertRaisesRegex(RuntimeError, 'process-local config binding'):
-            config.compilation_config.set_splitting_ops_for_v1('deepep_high_throughput', 4)
+        config.compilation_config.set_splitting_ops_for_v1('deepep_high_throughput', 4)
+        self.assertFalse(set(FIXTURE.GRAPH._MOE_OPS).issubset(
+            config.compilation_config.splitting_ops or []))
         config.parallel_config.tensor_parallel_size = 1
         with self.assertRaises(ValueError):
             self.config_cls._maybe_enable_breakable_cudagraph(config)
-
-    def test_default_off_does_not_replace_callbacks(self):
-        decision = self.config_cls._maybe_enable_breakable_cudagraph
-        splitting = self.compilation_cls.set_splitting_ops_for_v1
-        with patch.dict(os.environ, {FIXTURE.GRAPH.FLAG: '0'}):
-            self.assertFalse(COMPAT.install_compat())
-        self.assertIs(self.config_cls._maybe_enable_breakable_cudagraph, decision)
-        self.assertIs(self.compilation_cls.set_splitting_ops_for_v1, splitting)
 
     def test_foreign_owner_and_post_install_drift_are_rejected(self):
         splitting = self.compilation_cls.set_splitting_ops_for_v1
@@ -89,9 +82,6 @@ class ActiveConfig(unittest.TestCase):
         self.assertIs(self.compilation_cls.set_splitting_ops_for_v1, splitting)
         COMPAT.install_compat()
         with patch.object(self.compilation_cls, 'set_splitting_ops_for_v1', splitting):
-            with self.assertRaisesRegex(RuntimeError, 'ownership changed'):
-                COMPAT.check_health()
-        with patch.dict(os.environ, {FIXTURE.GRAPH.FLAG: '0'}):
             with self.assertRaisesRegex(RuntimeError, 'ownership changed'):
                 COMPAT.check_health()
 

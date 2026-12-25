@@ -10,8 +10,6 @@ from test_flash_ht_prefill_graph import GRAPH, PD, configuration as ht_configura
 
 
 PCP, COMBINED, HT = load('pcp_runtime'), load('pcp_ep_ht_runtime'), load('deepep_ht_runtime')
-FLAGS = {name: '1' for name in (*GRAPH._FLAGS,
-    'HCU_HY4_FLASH_EXPERIMENTAL_PCP', COMBINED.FLAG)}
 
 
 def configuration():
@@ -32,11 +30,6 @@ def configuration():
 
 
 class PCPHTComposition(unittest.TestCase):
-    def setUp(self):
-        context = patch.dict(os.environ, FLAGS, clear=True)
-        context.start()
-        self.addCleanup(context.stop)
-
     def test_pcp_and_pd_policies_share_one_eight_card_ht_configuration(self):
         cfg = configuration()
         before = deepcopy(cfg)
@@ -51,11 +44,6 @@ class PCPHTComposition(unittest.TestCase):
         self.assertEqual(cfg, before)
 
     def test_each_opt_in_is_required(self):
-        for name in FLAGS:
-            with self.subTest(flag=name), patch.dict(os.environ,
-                    {key: value for key, value in FLAGS.items() if key != name}, clear=True):
-                with self.assertRaises(ValueError):
-                    COMBINED.validate_config(configuration(), require_splitting=True)
         for name in ('hy4_flash_pcp', COMBINED.KEY):
             cfg = configuration()
             cfg.additional_config[name] = False
