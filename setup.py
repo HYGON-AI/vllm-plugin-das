@@ -158,11 +158,45 @@ ext_modules = [
 # --- 3. 自定义并行编译并拷贝的类 ---
 # =========================================================
 # 这里使用 .with_options(use_ninja=True) 来开启多进程编译支持
+_BUILD_QWEN35 = os.getenv("VLLM_HCU_BUILD_SHAOBO_QWEN35_FP8", "0") == "1"
+_QWEN_PACKAGE = Path("vllm_hcu/model_executor/layers/shaobo_qwen35/tuned")
+
+
+def _build_shaobo_qwen35(target: Path, temporary: Path):
+    """Build private C ABI libraries, separate from the generic Torch extension."""
+    src = ROOT / "vllm_hcu/csrc/shaobo_qwen35"
+    dtk = Path(os.environ.get("ROCM_PATH") or "/opt/dtk")
+    compiler = dtk / "bin/hipcc"
+    common = [
+        str(compiler) if compiler.is_file() else "hipcc",
+        "-O3", "--offload-arch=gfx946", "-fPIC", "-shared",
+        "-Wl,-z,defs",
+    ]
+    temporary.mkdir(parents=True, exist_ok=True)
+    for name, args in (
+        ("engine.so", [str(src / "engine.cpp"), str(src / "state.cpp"),
+                       f"-L{dtk / 'lib'}", "-lhipblaslt"]),
+        ("grid.so", [str(src / "grid.cpp")]),
+    ):
+        subprocess.run([*common, *args, "-o", str(temporary / name)], check=True)
+    target.mkdir(parents=True, exist_ok=True)
+    for name in ("engine.so", "grid.so"):
+        shutil.copy2(temporary / name, target / name)
+
+
 class CustomBuildExt(BuildExtension.with_options(use_ninja=True)):
     def run(self):
         # 1. 调用父类的 run()，这会根据 MAX_JOBS 环境并行编译
         with _sanitized_ninja_build():
             super().run()
+
+        target = (ROOT if self.inplace else Path(self.build_lib)) / _QWEN_PACKAGE
+        if _BUILD_QWEN35:
+            _build_shaobo_qwen35(target, Path(self.build_temp) / "shaobo_qwen35")
+        elif not self.inplace:
+            # A reused wheel build directory may contain a previous opt-in build.
+            for name in ("engine.so", "grid.so"):
+                (target / name).unlink(missing_ok=True)
 
         # 2. 编译完成后，执行你的拷贝逻辑
         for ext in self.extensions:
@@ -205,6 +239,8 @@ setup(
             "csrc/*.cuh",
             "csrc/*.cu",
             "csrc/*.cpp",
+            "csrc/shaobo_qwen35/*.cpp",
+            "csrc/shaobo_qwen35/*.h",
         ]
     },
     ext_modules=ext_modules,

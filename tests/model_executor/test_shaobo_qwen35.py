@@ -548,3 +548,39 @@ def test_prefill_keeps_token_order_and_writes_once(monkeypatch, mixed):
     torch.testing.assert_close(out, expected)
     gather.assert_called_once_with(pool, slots, active)
     scatter.assert_called_once_with(pool, slots, final)
+
+
+@pytest.mark.parametrize("index, expected", [(0, 1), (1, 0)])
+def test_tuned_binding_checks_current_device(runner, monkeypatch, index, expected):
+    monkeypatch.setenv("VLLM_HCU_SHAOBO_QWEN35_FP8", "1")
+    monkeypatch.setenv("VLLM_HCU_SHAOBO_QWEN35_TUNED", "1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    runner.device = torch.device("cuda", index)
+    loader = Mock(return_value=None)
+    monkeypatch.setattr(binding, "load_for_runner", loader)
+    binding.bind_runner(runner)
+    assert loader.call_count == expected
+    assert runner._shaobo_bound
+
+
+@pytest.mark.parametrize("arch", ["gfx946", "gfx9460", "gfx938"])
+def test_tuned_layer_scope_is_bound_to_exact_arch(runner, monkeypatch, arch):
+    monkeypatch.setenv("VLLM_HCU_SHAOBO_QWEN35_FP8", "1")
+    monkeypatch.setenv("VLLM_HCU_SHAOBO_QWEN35_TUNED", "1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: NS(gcnArchName=arch + ":xnack-")
+    )
+    loader = Mock(return_value=Mock())
+    monkeypatch.setattr(binding, "load_for_runner", loader)
+    attn = runner.model.model.layers[3].self_attn
+    stock = attn.forward
+    binding.bind_runner(runner)
+    if arch == "gfx946":
+        loader.assert_called_once()
+        assert runner._shaobo_bound
+        assert hasattr(attn.forward, "__wrapped__")
+    else:
+        loader.assert_not_called()
+        assert attn.forward == stock
+        assert not getattr(runner, "_shaobo_bound", False)

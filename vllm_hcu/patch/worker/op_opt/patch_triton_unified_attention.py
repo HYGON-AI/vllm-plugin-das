@@ -9,6 +9,10 @@ import inspect
 from types import ModuleType
 from typing import Any
 
+import torch
+
+from vllm_hcu.model_executor.layers.shaobo_qwen35.scope import active as shaobo_active
+
 from ._common import PatchCompatibilityError, load_exact_module, require_callable
 
 TARGET_MODULE = "vllm.v1.attention.ops.triton_unified_attention"
@@ -81,6 +85,12 @@ class _SingleStageKernelProxy:
             # Override target tuning (including the B200-only stage=2 branch)
             # while preserving every other target-owned launch argument.
             kwargs["num_stages"] = 1
+            if (not args and not torch.compiler.is_compiling()
+                    and shaobo_active(kwargs.get("query_ptr"))):
+                from vllm_hcu.model_executor.layers.shaobo_qwen35.tuned.segment import try_launch
+
+                if try_launch(grid, kwargs):
+                    return None
             return launcher(*args, **kwargs)
 
         return launch

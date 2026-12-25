@@ -16,7 +16,9 @@ from vllm import envs as vllm_envs
 
 from vllm_hcu.platforms import envs
 
+from .scope import scoped
 from .tiles import DRAFT_ROWS, HEAD, Q4_ROWS
+from .tuned import load_for_runner
 
 logger = logging.getLogger("vllm.hcu.shaobo_qwen35")
 
@@ -57,7 +59,7 @@ def _eligible(config):
     )
 
 
-def _head(processor, stock):
+def _head(processor, stock, tuned=None):
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
@@ -69,7 +71,7 @@ def _head(processor, stock):
         x = hidden_states
         if (
             x.ndim == 2
-            and x.shape[0] in HEAD
+            and (x.shape[0] in HEAD or (tuned is not None and x.shape[0] == 256))
             and x.shape[1] == 5120
             and x.is_cuda
             and processor.head_dtype in (None, x.dtype)
@@ -88,6 +90,12 @@ def _head(processor, stock):
                 and w.device == x.device
                 and w.dtype == x.dtype == torch.bfloat16
             ):
+                result = tuned.matmul(x, w.T) if tuned is not None else None
+                if result is not None:
+                    _hit(f"lt-head {x.size(0)}")
+                    return result
+                if x.shape[0] not in HEAD:
+                    return stock(lm_head, hidden_states, embedding_bias)
                 _hit(f"small-head {x.shape[0]}")
                 return run(x, w, HEAD[x.shape[0]])
         return stock(lm_head, hidden_states, embedding_bias)
@@ -117,7 +125,7 @@ def _draft(spec, stock):
     return sample
 
 
-def _quant(stock):
+def _quant(stock, tuned=None):
     from .quant import quant_pair
 
     def forward(x, scale=None, scale_ub=None, *args, **kwargs):
@@ -127,8 +135,17 @@ def _quant(stock):
             and not args
             and not kwargs
             and x.ndim == 2
-            and x.size(0) in Q4_ROWS
+            and (
+                x.size(0) in Q4_ROWS
+                or (tuned is not None and tuple(x.shape) in tuned.QUANT)
+            )
         ):
+            result = tuned.quantize(x) if tuned is not None else None
+            if result is not None:
+                _hit(f"fast-quant {x.size(0)}x{x.size(1)}")
+                return result
+            if x.size(0) not in Q4_ROWS:
+                return stock(x, scale, scale_ub, *args, **kwargs)
             result = quant_pair(x)
             if result is not None:
                 _hit(f"quant {x.size(0)}x{x.size(1)}")
@@ -191,18 +208,71 @@ def _channel_target(model, num_layers):
     return True
 
 
-def _attention(layer, stock):
+def _attention(layer, stock, tuned=None):
     from .quant import gate
+
+    rot_rows = ()
+    if tuned is not None:
+        from vllm.model_executor.layers.fused_qk_norm_rope import (
+            fused_qk_rmsnorm_rope_gate,
+        )
+
+        from .tuned.config import ROT
+
+        rot_rows = ROT
+
+    def project(qkv, positions):
+        if qkv.size(0) not in rot_rows:
+            return layer._project_qkv_gate(qkv, positions)
+        rot = layer.rotary_emb
+        if (
+            qkv.ndim == 2
+            and qkv.shape[1] == 14336
+            and qkv.dtype == torch.bfloat16
+            and qkv.is_contiguous()
+            and tuple(positions.shape) == (3, qkv.size(0))
+            and getattr(rot, "is_neox_style", False)
+            and getattr(rot, "mrope_interleaved", False)
+            and rot.rotary_dim == 64
+            and list(rot.mrope_section) == [11, 11, 10]
+            and rot.cos_sin_cache.dtype == qkv.dtype
+            and rot.cos_sin_cache.is_contiguous()
+            and layer.num_kv_heads == 4
+            and layer.q_norm.weight.dtype == layer.k_norm.weight.dtype == qkv.dtype
+            and layer.q_norm.variance_epsilon == layer.k_norm.variance_epsilon == 1.0e-6
+        ):
+            qg, k, v = qkv.split([12288, 1024, 1024], dim=-1)
+            q, k, g = fused_qk_rmsnorm_rope_gate(
+                qg,
+                k,
+                layer.q_norm.weight,
+                layer.k_norm.weight,
+                rot.cos_sin_cache,
+                positions,
+                1.0e-6,
+                24,
+                4,
+                256,
+                64,
+                norm_beta=1.0,
+                mrope_section=[11, 11, 10],
+            )
+            _hit(f"rot {qkv.size(0)}")
+            return q, k, v, g
+        return layer._project_qkv_gate(qkv, positions)
 
     # Capture the validated object before its per-instance GEMM is installed.
     kernel = _channel(layer.o_proj)
 
     def forward(positions, hidden_states):
         # Use the stock attention and projection for all unmeasured buckets.
-        if hidden_states.shape[0] not in Q4_ROWS:
+        if (
+            hidden_states.shape[0] not in Q4_ROWS
+            and hidden_states.shape[0] not in rot_rows
+        ):
             return stock(positions, hidden_states)
         qkv, _ = layer.qkv_proj(hidden_states)
-        q, k, v, g = layer._project_qkv_gate(qkv, positions)
+        q, k, v, g = project(qkv, positions)
         x = layer.attn(q, k, v)
         out = layer.o_proj
         if (
@@ -249,9 +319,8 @@ def bind_runner(runner):
         or getattr(runner, "_shaobo_bound", False)
         or type(runner).__name__ != "HcuGPUModelRunnerV2"
         or not _eligible(runner.vllm_config)
-        or not torch.cuda.get_device_properties(runner.device).gcnArchName.startswith(
-            "gfx946"
-        )
+        or torch.cuda.get_device_properties(runner.device).gcnArchName.split(":")[0]
+        != "gfx946"
     ):
         return
     text = runner.vllm_config.model_config.hf_text_config
@@ -285,6 +354,17 @@ def bind_runner(runner):
     # Build the plan first. Shared main/draft layers must be bound only once.
     # An explicit backend owns both packed input handling and state updates.
     bind_gdn = "VLLM_HCU_GDN_DECODE_BACKEND" not in os.environ
+    tuned = None
+    if bind_quant and bind_gdn and os.getenv("VLLM_HCU_SHAOBO_QWEN35_TUNED") == "1":
+        selected = torch.device(runner.device)
+        device = torch.device("cuda", torch.cuda.current_device())
+        if selected.type == "cuda" and selected.index in (None, device.index):
+            props = torch.cuda.get_device_properties(device)
+            tuned = load_for_runner(runner.vllm_config, props, torch.version.hip)
+    if tuned is not None:
+        logger.info("Enabling tuned gfx946 27B kernels on %s", runner.device)
+        from .tuned.norm import specialize
+
     plan = []
     seen = set()
     for layer in modules:
@@ -295,26 +375,48 @@ def bind_runner(runner):
                 (
                     kernel,
                     "apply_scaled_mm",
-                    scaled_mm_impl(kernel.apply_scaled_mm, _hit),
+                    scaled_mm_impl(kernel.apply_scaled_mm, _hit, tuned),
                 )
             )
             if bind_quant and id(kernel.quant_fp8) not in seen:
                 seen.add(id(kernel.quant_fp8))
                 plan.append(
-                    (kernel.quant_fp8, "forward", _quant(kernel.quant_fp8.forward))
+                    (
+                        kernel.quant_fp8,
+                        "forward",
+                        _quant(kernel.quant_fp8.forward, tuned),
+                    )
                 )
+        if (
+            tuned is not None
+            and type(layer).__name__ == "HcuGemmaRMSNorm"
+            and layer.weight.shape == (5120,)
+            and envs.optional_custom_op_enabled(envs.VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM)
+        ):
+            plan.append(
+                (
+                    layer,
+                    "_forward_method",
+                    specialize(layer, layer._forward_method, _hit),
+                )
+            )
         if isinstance(layer, LogitsProcessor):
-            plan.append((layer, "_apply_head", _head(layer, layer._apply_head)))
+            plan.append((layer, "_apply_head", _head(layer, layer._apply_head, tuned)))
         elif (
             bind_gdn
             and isinstance(layer, QwenGatedDeltaNetAttention)
             and not layer.gqa_interleaved_layout
         ):
+            core = q4_impl(layer, layer._forward_core, _hit, tuned)
+            if tuned is not None:
+                core = scoped(core, device)
+            plan.append((layer, "_forward_core", core))
             plan.append(
-                (layer, "_forward_core", q4_impl(layer, layer._forward_core, _hit))
-            )
-            plan.append(
-                (layer, "_forward_method", packed_forward(layer, layer._forward_method))
+                (
+                    layer,
+                    "_forward_method",
+                    packed_forward(layer, layer._forward_method, tuned),
+                )
             )
         elif (
             bind_quant
@@ -324,7 +426,10 @@ def bind_runner(runner):
             and layer.head_dim == 256
             and _channel(layer.o_proj) is not None
         ):
-            plan.append((layer, "forward", _attention(layer, layer.forward)))
+            attention = _attention(layer, layer.forward, tuned)
+            if tuned is not None:
+                attention = scoped(attention, device)
+            plan.append((layer, "forward", attention))
     draft = runner.speculator
     if hasattr(draft, "_greedy_sample_draft") and not draft.use_local_argmax_reduction:
         plan.append(
