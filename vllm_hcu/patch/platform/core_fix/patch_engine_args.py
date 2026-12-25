@@ -681,6 +681,11 @@ def apply_to_module(module: ModuleType) -> bool:
         for name, expected in requested.items():
             if name in (
                 "fused_qwen3_rms_rope",
+                "custom_gemma_rms_norm",
+                "gemma_norm_quant",
+                "gemma_norm_quant_compile",
+                "gemma_norm_quant_bound_only",
+                "gemma_norm_quant_audit",
                 "qwen4_exp_hc_sp",
                 "k3_sp_moe",
                 "dp_int8_allgather",

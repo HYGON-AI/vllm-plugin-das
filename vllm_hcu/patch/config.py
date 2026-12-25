@@ -23,6 +23,11 @@ _FEATURE_FIELDS = (
     "enable_dsa_cache_layer_split",
     "deepep_auto",
     "fused_qwen3_rms_rope",
+    "custom_gemma_rms_norm",
+    "gemma_norm_quant",
+    "gemma_norm_quant_compile",
+    "gemma_norm_quant_bound_only",
+    "gemma_norm_quant_audit",
     "qwen4_exp_hc_sp",
     "k3_sp_moe",
     "glm53_kda_cp_head_shard",
@@ -46,6 +51,11 @@ _BOOLEAN_FIELDS = (
     "enable_dsa_cache_layer_split",
     "deepep_auto",
     "fused_qwen3_rms_rope",
+    "custom_gemma_rms_norm",
+    "gemma_norm_quant",
+    "gemma_norm_quant_compile",
+    "gemma_norm_quant_bound_only",
+    "gemma_norm_quant_audit",
     "qwen4_exp_hc_sp",
     "k3_sp_moe",
     "dp_int8_allgather",
@@ -108,6 +118,11 @@ class HcuFeatureConfig:
     # cache partitioning. Platform validation refreshes it from the process
     # environment before vLLM computes its config hash.
     fused_qwen3_rms_rope: bool = True
+    custom_gemma_rms_norm: bool = True
+    gemma_norm_quant: bool = False
+    gemma_norm_quant_compile: bool = False
+    gemma_norm_quant_bound_only: bool = False
+    gemma_norm_quant_audit: bool = False
     # Qwen4Exp HC sequence parallelism (VLLM_HCU_QWEN4_EXP_HC_SP), resolved
     # the same way: it changes the traced graph, so it must partition caches.
     qwen4_exp_hc_sp: bool = True

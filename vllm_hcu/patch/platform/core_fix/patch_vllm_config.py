@@ -657,11 +657,20 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     )
     feature_config = normalize_glm53_feature_scope(vllm_config, feature_config)
     from vllm_hcu.platforms import envs as hcu_envs
+    from vllm_hcu.platforms.gemma_policy import graph_policy
     from vllm_hcu.v1.glm53_kda_cp_config import (
         glm53_kda_cp_head_shard_enabled,
     )
 
+
+    gemma = graph_policy()
     updates: dict[str, str | bool] = {
+        # Resolve before hashing without importing worker kernels or Triton.
+        "custom_gemma_rms_norm": gemma["custom_gemma_rms_norm"],
+        "gemma_norm_quant": gemma["gemma_norm_quant"],
+        "gemma_norm_quant_compile": gemma["gemma_norm_quant_compile"],
+        "gemma_norm_quant_bound_only": gemma["gemma_norm_quant_bound_only"],
+        "gemma_norm_quant_audit": gemma["gemma_norm_quant_audit"],
         # The Qwen3 forward wrapper closes over this effective policy. Persist
         # the exact same master-and-child result before VllmConfig.compute_hash
         # so feature-off and feature-on AOT graphs cannot share a cache entry.

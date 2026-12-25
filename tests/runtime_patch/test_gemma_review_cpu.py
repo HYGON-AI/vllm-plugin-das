@@ -56,6 +56,9 @@ def _run_cpu_suite():
     package('vllm_hcu.patch.worker.op_opt', repo / 'vllm_hcu/patch/worker/op_opt')
     for name in ('vllm', 'vllm.model_executor', 'vllm.model_executor.layers'):
         package(name)
+    package('vllm.model_executor.models')
+    missing = package('vllm.model_executor.models.utils')
+    missing.PPMissingLayer = type('PPMissingLayer', (torch.nn.Identity,), {})
     log = package('vllm.logger')
     logger = types.SimpleNamespace(info=lambda *a, **k: None, info_once=lambda *a, **k: None)
     log.init_logger = lambda name: logger
@@ -158,6 +161,19 @@ def _run_cpu_suite():
             os.environ['VLLM_HCU_USE_CUSTOM_OPS'] = '1'
             quant.COMPILED_ENABLED = True
             events.update(norm=0, quant=0, gemm=[])
+
+        def test_only_local_pipeline_layers_bind(self):
+            attention = torch.nn.Module()
+            attention.qkv_proj = Projection()
+            norm_layer = norm.HcuGemmaRMSNorm()
+            local = types.SimpleNamespace(input_layernorm=norm_layer, self_attn=attention)
+            layers = [missing.PPMissingLayer(), local, missing.PPMissingLayer()]
+            model = types.SimpleNamespace(language_model=types.SimpleNamespace(
+                model=types.SimpleNamespace(layers=layers)))
+            quant.bind_model(model)
+            self.assertIs(attention.qkv_proj._hcu_gemma_norm_producer, norm_layer)
+            layers.pop(1)
+            quant.bind_model(model)
 
         def test_validate_all_layers_before_binding(self):
             for tp, dtype in ((2, torch.int8), (1, torch.bfloat16)):

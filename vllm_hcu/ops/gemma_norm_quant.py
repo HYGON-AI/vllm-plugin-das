@@ -5,7 +5,6 @@ exactly match LightOp applied to the returned BF16 carrier. Model accuracy
 qualification is required before enabling this experiment in a profile.
 """
 from functools import cache
-import os
 import weakref
 
 import torch
@@ -14,11 +13,10 @@ import triton.language as tl
 from triton.language.extra import libdevice
 from vllm.logger import init_logger
 
+from vllm_hcu.platforms.gemma_policy import fusion_available, requested_flags
+
 logger = init_logger("vllm." + __name__)
-ENABLED = os.environ.get("VLLM_HCU_GEMMA_NORM_QUANT", "0") == "1"
-COMPILED_ENABLED = ENABLED and os.environ.get("VLLM_HCU_GEMMA_NORM_QUANT_COMPILE", "0") == "1"
-BOUND_ONLY = COMPILED_ENABLED and os.environ.get("VLLM_HCU_GEMMA_NORM_QUANT_BOUND_ONLY", "1") == "1"
-AUDIT = os.environ.get("VLLM_HCU_GEMMA_NORM_QUANT_AUDIT", "0") == "1"
+ENABLED, COMPILED_ENABLED, BOUND_ONLY, AUDIT = requested_flags()
 _CARRIER_ATTRIBUTE = "_hcu_gemma_norm_quanted"
 _PRODUCER_ATTRIBUTE = "_hcu_gemma_norm_producer_ref"
 _VERSION_ATTRIBUTE = "_hcu_gemma_norm_carrier_version"
@@ -26,13 +24,7 @@ _VERSION_ATTRIBUTE = "_hcu_gemma_norm_carrier_version"
 
 def fusion_enabled(*, compiled=False):
     """Construction, production and consumption share one effective policy."""
-    from vllm_hcu.platforms import envs as henvs
-
-    return bool((COMPILED_ENABLED if compiled else ENABLED)
-                and henvs.optional_custom_op_enabled(henvs.VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM)
-                and henvs.custom_quantization_gemm_enabled()
-                and (henvs.VLLM_HCU_USE_FUSED_SILU_MUL_QUANT
-                     or henvs.VLLM_HCU_USE_FUSED_RMS_QUANT))
+    return (COMPILED_ENABLED if compiled else ENABLED) and fusion_available()
 
 
 def hooks_allow(producer, consumer=None):
@@ -220,8 +212,14 @@ def bind_model(model):
     """
     if not fusion_enabled(compiled=True):
         return
+    from vllm.model_executor.models.utils import PPMissingLayer
+
     bindings = []
+    has_remote_layers = False
     for index, layer in enumerate(model.language_model.model.layers):
+        if isinstance(layer, PPMissingLayer):
+            has_remote_layers = True
+            continue
         norm = getattr(layer, "input_layernorm", None)
         attention = getattr(layer, "linear_attn", None)
         projection = getattr(attention, "in_proj_qkvz", None)
@@ -242,6 +240,8 @@ def bind_model(model):
             )
         bindings.append((norm, projection, weakref.ref(attention)))
     if not bindings:
+        if has_remote_layers:
+            return
         raise RuntimeError("No Gemma normalization producers bound")
 
     # Validate the entire model before publishing any producer/consumer pair.
