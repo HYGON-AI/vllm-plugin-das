@@ -220,3 +220,22 @@ def test_factory_attachment_after_native_and_dense(monkeypatch,kind):
         factory=owner.make_ct_backbone if kind=='ct' else owner.make_static_backbone
     assert factory(vllm_config=cfg,prefix='model') is result
     assert seen==['native','dense','routing']
+
+
+@pytest.mark.parametrize("experts,enabled", [(256,True),(272,False),(272,True)])
+def test_hy4_pcp_r16(monkeypatch, experts, enabled):
+    m=owned()
+    monkeypatch.setattr(m, '_device_arch', lambda: 'gfx938')
+    monkeypatch.setattr(m, '_requested', lambda: True)
+    monkeypatch.setattr(m.rocm_aiter_ops, 'is_fused_moe_enabled', lambda: False)
+    monkeypatch.setenv('HCU_VLLM_HY4_PCP_ROUTING', str(int(enabled)))
+    _,_,router=tree()
+    router.global_num_experts=experts
+    original=router._compute_routing.__func__
+    m.attach_pcp_r16(router)
+    m.attach_pcp_r16(router)
+    if enabled and experts==272:
+        assert router._compute_routing.__func__ is m._route
+        assert router._hcu_native_grouped_compute is original
+    else:
+        assert router._compute_routing.__func__ is original

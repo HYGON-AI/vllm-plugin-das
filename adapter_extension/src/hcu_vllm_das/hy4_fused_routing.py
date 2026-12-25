@@ -49,9 +49,9 @@ def enabled(cfg):
     return _requested() and _supported_config(cfg)
 
 
-def _routing_contract(router):
+def _routing_contract(router, *, experts=256):
     scale=router.routed_scaling_factor
-    return (router.global_num_experts==256 and router.top_k==8
+    return (router.global_num_experts==experts and router.top_k==8
         and router.num_expert_group==1 and router.topk_group==1
         and router.renormalize is True and router.scoring_func=='sigmoid'
         and router.num_fused_shared_experts==0
@@ -65,7 +65,7 @@ def _device_supported(device):
 
 def _can_route(router,hidden,logits,indices_type):
     bias=router.e_score_correction_bias
-    return (_routing_contract(router) and indices_type in (None,torch.int32,torch.int64)
+    return (_routing_contract(router, experts=getattr(router, "_hcu_experts", 256)) and indices_type in (None,torch.int32,torch.int64)
         and isinstance(hidden,torch.Tensor) and isinstance(logits,torch.Tensor)
         and isinstance(bias,torch.Tensor) and hidden.ndim==logits.ndim==2
         and hidden.shape==(logits.shape[0],6144) and logits.shape[0]>0
@@ -85,6 +85,20 @@ def _route(self,hidden_states,router_logits,indices_type,*,input_ids=None):
         scoring_func=self.scoring_func,e_score_correction_bias=self.e_score_correction_bias,
         topk=self.top_k,renormalize=self.renormalize,indices_type=indices_type,
         input_tokens=input_ids,routed_scaling_factor=self.routed_scaling_factor)
+
+
+def attach_pcp_r16(router):
+    """Only for the validated PCP16 W4A8 MegaMoE static EPLB path."""
+    if (not _requested() or not _flag('HCU_VLLM_HY4_PCP_ROUTING',default=False)
+            or type(router) is not GroupedTopKRouter or not _routing_contract(router, experts=272)
+            or envs.VLLM_BATCH_INVARIANT or rocm_aiter_ops.is_fused_moe_enabled()
+            or _device_arch() != 'gfx938'
+            or router._compute_routing.__func__ is not GroupedTopKRouter._compute_routing):
+        return
+    router._hcu_experts=272
+    router._hcu_native_grouped_compute=router._compute_routing.__func__
+    router._compute_routing=MethodType(_route,router)
+    logger.info_once('HY4 PCP16 R16 fused sigmoid routing attached')
 
 
 def attach(model,cfg):

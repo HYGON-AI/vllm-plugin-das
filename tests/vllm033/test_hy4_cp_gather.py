@@ -141,3 +141,26 @@ def test_gather_can_select_factory_with_mls_disabled(monkeypatch):
     monkeypatch.setattr(backend, 'wrap_backend', lambda owner: wrapped if owner is base else None)
     monkeypatch.setattr(attention, 'MLAAttention', lambda **kwargs: kwargs['attn_backend'])
     assert backend.make_attention(use_sparse=True, attn_backend=base) is wrapped
+
+
+def test_packed_kv_factory_requires_pure_prefill_producer(monkeypatch):
+    import torch
+    from hcu_vllm_das import environment
+    from vllm.models.hy_v4.nvidia import attention
+    from vllm import platforms
+    from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as adapter
+
+    monkeypatch.setenv('HCU_VLLM_HY4_PACK_KV', '1')
+    monkeypatch.setenv('HCU_VLLM_HY4_DIRECT_QUERY', '0')
+    monkeypatch.setattr(environment, 'custom_ops_enabled', lambda: True)
+    monkeypatch.setattr(backend.policy, 'enabled', lambda: True)
+    monkeypatch.setattr(backend.gather, 'enabled', lambda: True)
+    monkeypatch.setattr(platforms, 'current_platform', NS(is_rocm=lambda: True, device_name='hcu'))
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: NS(gcnArchName='gfx938'))
+    base, wrapped = type('Base', (), {}), type('Wrapped', (), {})
+    monkeypatch.setattr(adapter, 'HcuSparseFlashMLABackend', base, raising=False)
+    monkeypatch.setattr(backend, 'wrap_backend', lambda owner: wrapped)
+    monkeypatch.setattr(backend, '_is_pure_prefill_producer', lambda: False)
+    monkeypatch.setattr(attention, 'MLAAttention', lambda **kwargs: kwargs['attn_backend'])
+    assert backend.make_attention(use_sparse=True, attn_backend=base) is wrapped

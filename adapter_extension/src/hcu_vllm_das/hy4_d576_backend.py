@@ -89,4 +89,22 @@ def make_attention(*args, **kwargs):
     from hcu_adapter.kernels.vllm_sparse_flashmla_dtk import HcuSparseFlashMLABackend
     if issubclass(base, HcuSparseFlashMLABackend):
         kwargs['attn_backend'] = wrap_backend(base)
+        import os
+        if (os.getenv("HCU_VLLM_HY4_PACK_KV") == "1"
+                and _is_pure_prefill_producer()):
+            from .hy4_pack_kv import packed_attention
+            MLAAttention = packed_attention(MLAAttention)
+        if os.getenv("HCU_VLLM_HY4_DIRECT_QUERY") == "1":
+            from .hy4_direct_query import direct_attention
+            MLAAttention = direct_attention(MLAAttention)
     return MLAAttention(*args, **kwargs)
+
+
+def _is_pure_prefill_producer():
+    from vllm.config import get_current_vllm_config
+    from .models.hy4_standard.pd_policy import classify_standard_hy4_role
+
+    try:
+        return classify_standard_hy4_role(get_current_vllm_config()) == 'producer'
+    except (AttributeError, RuntimeError, ValueError):
+        return False

@@ -372,3 +372,44 @@ def test_fused_r16_defers_mapping_to_staging_and_captures_logical_ids(monkeypatc
     router._routing_replay_out = None
     weights, result = router._select_experts(None, None, torch.int64)
     assert result is ids and method.moe_kernel.eplb is router.eplb_state
+
+
+@pytest.mark.parametrize('master', ['0', '1', None])
+@pytest.mark.parametrize('rows', [3071, 3072, 3073])
+def test_fused_r16_split_routes_respects_master_switch(monkeypatch, master, rows):
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.moe import hy4_megamoe_eplb as eplb
+    from hcu_vllm_das.moe.hy4_megamoe_method import HcuHY4W4A8MegaMoEMethod, install_fused_routing
+
+    monkeypatch.setenv('HY4_MEGA_FUSE_EPLB', '1')
+    if master is None:
+        monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS', raising=False)
+    else:
+        monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', master)
+    original, split = Mock(), Mock()
+    monkeypatch.setattr(eplb, '_stage_logical', {(rows,): original})
+    monkeypatch.setattr(eplb, '_split_routes', {(3072 + 3072 // 64,): split})
+    with torch.device('meta'):
+        hidden = torch.empty(rows, 6144, dtype=torch.bfloat16)
+        ids = torch.empty(rows, 8, dtype=torch.int64)
+        weights = torch.empty(rows, 8)
+        buffer = NS(x=torch.empty_like(hidden, dtype=torch.int8), x_sf=torch.empty(rows),
+                    topk_idx=ids, topk_weights=weights)
+        state = NS(logical_to_physical_map=torch.empty(256, 2),
+                   logical_replica_count=torch.empty(256), expert_load_view=torch.empty(272),
+                   should_record_tensor=torch.empty(()), num_unpadded_tokens_tensors=[None])
+
+    method = HcuHY4W4A8MegaMoEMethod.__new__(HcuHY4W4A8MegaMoEMethod)
+    method.moe_kernel = NS(eplb=None)
+    router = NS(eplb_state=state, _validate_eplb_state=lambda: None, _select_experts=None)
+    runner = NS(routed_experts=NS(quant_method=method), router=router)
+    install_fused_routing(NS(moe_layers=[runner]))
+    assert method.moe_kernel.eplb is state
+    eplb.stage_logical(hidden, ids, weights, buffer, method.moe_kernel.eplb, offset=0)
+
+    use_split = rows == 3072 and master != '0'
+    launch, unused = (split, original) if use_split else (original, split)
+    unused.assert_not_called()
+    launch.assert_called_once()
+    assert launch.call_args.kwargs['num_warps'] == (4 if use_split else 8)

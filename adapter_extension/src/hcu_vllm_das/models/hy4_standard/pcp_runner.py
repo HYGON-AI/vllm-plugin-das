@@ -70,6 +70,11 @@ class _ProducerRunner:
         if not isinstance(self.model_state, HYV4PCPProducerModelState):
             raise TypeError("HY4 PCP producer requires its owned VL ModelState hook")
         self.model_state.configure_pcp(self.pcp_manager)
+        if (custom_ops_enabled()
+                and os.getenv("HCU_VLLM_HY4_PACK_PROMPTS") == "1"):
+            from ...dsv41.prefill_tokens import configure_prompt_staging
+
+            configure_prompt_staging(self)
         return result
 
     def initialize_kv_cache(self, *args, **kwargs):
