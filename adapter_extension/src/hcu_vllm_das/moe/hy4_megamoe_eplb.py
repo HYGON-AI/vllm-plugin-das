@@ -2,6 +2,8 @@
 from vllm.model_executor.layers.quantization.utils.int8_utils import round_int8
 from vllm.triton_utils import tl, triton
 
+from ..environment import optional_custom_ops_allowed
+
 
 @triton.jit
 def _stage_logical(hidden, ids, weights, quant, scales, dest_ids, dest_weights,
@@ -78,7 +80,7 @@ def stage_logical(hidden, ids, weights, buffer, state, offset):
     if mapping.ndim != 2 or mapping.shape[0] != 256 or counts.shape != (256,) or load.shape != (272,):
         raise ValueError("Unexpected HY4 static R16 routing state")
     # Dedicated programs map 64 rows of top-8 routes per block.
-    split = hidden.shape[0] == 3072
+    split = hidden.shape[0] == 3072 and optional_custom_ops_allowed()
     kernel = _split_routes if split else _stage_logical
     kernel[(3072 + 3072 // 64 if split else hidden.shape[0],)](
         hidden, ids, weights, buffer.x, buffer.x_sf, buffer.topk_idx, buffer.topk_weights,
