@@ -51,6 +51,23 @@ def install_bounded_cow(model_runner, speculator_cls):
     def update_requests(self, scheduler_output):
         if not isinstance(self.speculator, speculator_cls):
             return original(self, scheduler_output)
+        result = apply_copies(self, scheduler_output)
+        # Only the inner Core update sees the stripped plan. Register repairs
+        # once, after every copy succeeded, from the original scheduler output.
+        boundary = getattr(self.speculator, "_boundary", None)
+        if boundary is not None and (
+            not boundary.selective or scheduler_output.scheduled_new_reqs
+            or scheduler_output.finished_req_ids or scheduler_output.preempted_req_ids
+        ):
+            boundary.update(scheduler_output)
+        elif boundary is None and any(
+            hasattr(req, "_das_repair_end")
+            for req in getattr(scheduler_output, "scheduled_new_reqs", ())
+        ):
+            raise RuntimeError("DMTP repair scheduled without a worker boundary")
+        return result
+
+    def apply_copies(self, scheduler_output):
         pairs = scheduler_output.kv_cache_block_copies
         if not pairs or len(pairs) <= _COPY_BATCH:
             return original(self, scheduler_output)

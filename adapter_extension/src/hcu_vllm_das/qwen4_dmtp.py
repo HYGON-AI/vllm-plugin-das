@@ -1253,11 +1253,12 @@ def _patch_dflash2_model_and_speculator() -> None:
                 target_attn_groups,
             )
 
-            from .qwen4_boundary import Boundary, producer
+            from .qwen4_boundary import Boundary, local_for_cache, producer
 
+            use_local = local_for_cache(self.vllm_config, kv_cache_config)
             self._boundary = (
-                Boundary(kv_cache_config, self.mtp_helper)
-                if producer(self.vllm_config)
+                Boundary(kv_cache_config, self.mtp_helper, selective=use_local)
+                if use_local or producer(self.vllm_config)
                 else None
             )
 
@@ -1765,9 +1766,9 @@ def install_qwen4_dmtp() -> None:
         from . import qwen4_seed
 
         qwen4_seed.install()
-    if os.getenv("DAS_DMTP_BOUNDARY") == "1":
-        from . import qwen4_boundary
+    from . import qwen4_boundary
 
+    if qwen4_boundary.local_enabled() or os.getenv("DAS_DMTP_BOUNDARY") == "1":
         qwen4_boundary.install()
     from . import mooncake_divergent
 
