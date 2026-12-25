@@ -259,8 +259,15 @@ def activate_extension(context):
             profile_worker = _profile_policy() if prefill_selected else None
             if prefill_selected:
                 _install_profile_worker()
+                from . import dsv4_prefill
                 from .dsv41.prefill_runtime import install as install_prefill_runtime
-                install_prefill_runtime()
+                # Auto PCP runs before the explicit V4 role. Its worker checks
+                # the actual draft kernel before modifying Core's sampler.
+                defer_projection = (
+                    dsv4_prefill.ENTRY in context.requested_extensions
+                    or dsv4_prefill.CAPABILITY in context.requested_capabilities
+                )
+                install_prefill_runtime(defer_projection=defer_projection)
                 # Replicated multimodal PCP needs the runner even without the
                 # optional Layer Split hooks or rank-local memory profiling.
                 from .adapter_api import optional_adapter_module

@@ -244,7 +244,7 @@ def _install_rank_local_projection():
     GPUModelRunner.sample_tokens = sample
     _installed[restore_target] = restore
     _installed[sample_target] = sample
-    _LOG.info("Installed DSV4.1 PCP8 rank-local DSpark projection")
+    _LOG.info("Installed PCP8 rank-local DSpark projection")
 
 
 class _Int32PromptList:
@@ -340,17 +340,24 @@ def _install_long_prompt_packing():
     _LOG.info("Installed DSV4.1 gated int32 prompt RPC packing")
 
 
-def install():
+def _try_install(env, installer):
+    if os.getenv(env, "1") != "1":
+        return False
+    try:
+        installer()
+    except (AttributeError, ImportError, OSError, SyntaxError, TypeError, ValueError) as exc:
+        _LOG.warning("Skipping %s for incompatible vLLM Core: %s", env, exc)
+        return False
+    return True
+
+
+def install_rank_local_projection():
+    """V4 can select the audited sampler without enabling V4.1 RPC packing."""
+    return _try_install(RANK_LOCAL_PROJ_ENV, _install_rank_local_projection)
+
+
+def install(*, defer_projection=False):
     """Install independently under the PCP extension's startup lock."""
-    for env, installer in (
-        (RANK_LOCAL_PROJ_ENV, _install_rank_local_projection),
-        (UVA_BATCH_WRITE_ENV, _install_long_prompt_packing),
-    ):
-        if os.getenv(env, "1") != "1":
-            continue
-        try:
-            installer()
-        except (
-            AttributeError, ImportError, OSError, SyntaxError, TypeError, ValueError
-        ) as exc:
-            _LOG.warning("Skipping %s for incompatible vLLM Core: %s", env, exc)
+    if not defer_projection:
+        install_rank_local_projection()
+    _try_install(UVA_BATCH_WRITE_ENV, _install_long_prompt_packing)

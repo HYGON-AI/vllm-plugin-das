@@ -68,7 +68,11 @@ def prefill_platform(monkeypatch):
         _worker_selector = None
 
     class Registry:
-        models = {port.ARCH: NS(module_name="vllm.models.deepseek_v4", class_name=port.ARCH)}
+        models = {
+            port.ARCH: NS(module_name="vllm.models.deepseek_v4", class_name=port.ARCH),
+            "DSparkDraftModel": NS(module_name="vllm.models.deepseek_v4",
+                                   class_name="DSparkDeepseekV4ForCausalLM"),
+        }
 
         @classmethod
         def register_model(cls, name, path):
@@ -77,6 +81,7 @@ def prefill_platform(monkeypatch):
 
     monkeypatch.setattr(port, "_registry", lambda: Registry)
     monkeypatch.setattr(port, "_entry", None)
+    monkeypatch.setattr(port, "_draft_entry", None)
     context = NS(requested_extensions=set(), requested_capabilities=set())
     with pytest.raises(RuntimeError):
         port.activate(context)
@@ -159,13 +164,13 @@ def test_prefill_worker_requires_active_flash_pcp8(prefill_platform, monkeypatch
     assert host._worker_selector(default, cfg) == default
 
 
-def test_flash_methods_do_not_inherit_v41_replay_or_draft_support():
+def test_flash_methods_support_dspark_only_on_mega():
     from hcu_vllm_das.models.dsv4_prefill import V4DeepGemm, V4MegaMoE
 
     for method in (V4DeepGemm, V4MegaMoE):
         assert method.supports_static_eplb
         assert not method.supports_swa_bounded_replay
-        assert not method.supports_dspark
+        assert method.supports_dspark == (method is V4MegaMoE)
 
 
 def test_v4_placement_and_mega_geometry(monkeypatch):
@@ -619,8 +624,23 @@ def test_v4_zeroing_chunk_coverage(chunks):
     assert (count - 1) * width < chunks * 1024 <= count * width
 
 
+def test_compact_zeroing_preserves_byte_offsets_and_tail():
+    import torch
+    from hcu_vllm_das.dsv41.worker import _compact_zeroing
+
+    meta = (torch.tensor([1024, 2048, 3072], dtype=torch.uint64),
+            torch.tensor([1024, 4096, 6000]), torch.tensor([1023, 4096, 5121]), 2, 4096, 3)
+    flat = _compact_zeroing(meta)
+    assert flat[3:] == (1, 4096, 4)
+    assert [x.tolist() for x in flat[:3]] == [
+        [1024, 2048, 3072, 3072 + 4096 * 4],
+        [1024, 4096, 6000, 6000], [1023, 4096, 4096, 1025]]
+    assert _compact_zeroing(flat) is flat
+
+
 @pytest.mark.hcu
-def test_v4_zeroing_masks_mixed_pages():
+@pytest.mark.parametrize("compact", [False, True])
+def test_v4_zeroing_masks_mixed_pages(compact):
     import torch
     from vllm.v1.worker.utils import KVBlockZeroer
     from hcu_vllm_das.dsv41.worker import _tune_v4_zeroing
@@ -636,7 +656,7 @@ def test_v4_zeroing_masks_mixed_pages():
         torch.full((3,), 6400, device="cuda", dtype=torch.int64),
         torch.tensor(lengths, device="cuda", dtype=torch.int64), 6, 1024, 3,
     )
-    _tune_v4_zeroing(zeroer)
+    _tune_v4_zeroing(zeroer, compact=compact)
     zeroer.zero_block_ids([1, 4])
     for x, length in zip(tensors, lengths):
         ref = torch.full_like(x, 7)
@@ -699,3 +719,792 @@ def test_expert_checkpoint_schemes(monkeypatch, role, rule):
         with pytest.raises(ValueError, match="Channel-FP8"):
             module._method(quant, layer, prefix)
     assert "RoutedExperts" not in quant.target_scheme_map
+
+
+def test_pcp_draft_publication(prefill_platform):
+    _, registry = prefill_platform
+    assert registry.models["DSparkDraftModel"].class_name == "HcuV4DraftForCausalLM"
+    registry.models["DSparkDraftModel"] = object()
+    with pytest.raises(RuntimeError, match="draft registration"):
+        port.check_health()
+
+
+@pytest.mark.parametrize("key,value", [
+    ("method", "mtp"), ("num_speculative_tokens", 4), ("moe_backend", "auto"),
+    ("enable_adaptive_verification", True), ("draft_model_config", NS(enforce_eager=False)),
+    ("draft_model_config", None), ("draft_model_config", NS(enforce_eager=True)),
+])
+def test_pcp_dspark_scope(key, value):
+    cfg = config()
+    spec = cfg.speculative_config = NS(method="dspark", moe_backend="deep_gemm",
+        num_speculative_tokens=5, draft_model_config=NS(enforce_eager=True,
+            hf_config=NS(model_type="deepseek_v4", dspark_block_size=5)))
+    port.validate(cfg)
+    setattr(spec, key, value)
+    with pytest.raises(ValueError, match="DSpark 5"):
+        port.validate(cfg)
+
+
+@pytest.mark.parametrize("model,block", [("deepseek_v4", 3), ("deepseek_v41", 5)])
+def test_validate_actual_draft(model, block):
+    cfg = config()
+    cfg.model_config.hf_config.dspark_block_size = 5
+    draft = NS(enforce_eager=True, hf_config=NS(model_type=model, dspark_block_size=block))
+    cfg.speculative_config = NS(method="dspark", moe_backend="deep_gemm",
+                                num_speculative_tokens=5, draft_model_config=draft)
+    with pytest.raises(ValueError, match="DSpark 5"):
+        port.validate(cfg)
+
+
+@pytest.mark.parametrize("dspark", [False, True])
+def test_prefill_rejects_decode_auto_backend(dspark):
+    cfg = config()
+    if dspark:
+        cfg.speculative_config = NS(method="dspark")
+    cfg.additional_config = {"dsv4_all2all_backend": "deepep_auto"}
+    with pytest.raises(ValueError, match="dsv4_all2all_backend"):
+        port.validate(cfg)
+
+
+def test_pcp_dspark_private_draft_config(monkeypatch, request):
+    from test_dsv4_decode import _draft_quant_config
+    from test_pcp_dspark_draft import native_draft_config
+    from hcu_vllm_das.models import dsv4_decode
+    from hcu_vllm_das.pcp_dspark_draft import moe_pcp_size
+
+    request.getfixturevalue("prefill_platform")
+    cfg = native_draft_config()
+    cfg.quant_config = _draft_quant_config(monkeypatch, []).quant_config
+    cfg.speculative_config.moe_backend = "deep_gemm"
+    cfg.kernel_config = NS(moe_backend="deep_gemm_mega_moe")
+    cfg.additional_config["hcu_static_eplb"] = {"num_redundant_experts": 16}
+    cfg.additional_config["dsv4_all2all_backend"] = "deepep_auto"
+    local = dsv4_decode._config(cfg, draft=True)
+    assert not dsv4_decode.scope.use_auto(local)
+    assert cfg.additional_config["dsv4_all2all_backend"] == "deepep_auto"
+    assert local.parallel_config.prefill_context_parallel_size == 1
+    assert moe_pcp_size(local) == 8
+    assert "hcu_static_eplb" not in local.additional_config
+    assert local.kernel_config.moe_backend == "deep_gemm"
+    assert cfg.kernel_config.moe_backend == "deep_gemm_mega_moe"
+    assert "hcu_static_eplb" in cfg.additional_config
+    assert local.quant_config is not cfg.quant_config
+
+
+@pytest.mark.parametrize("fused", [True, False])
+@pytest.mark.parametrize("rows", [0, 1, 8, 512])
+def test_one_restore_per_c4_layer(monkeypatch, rows, fused):
+    import torch
+    from hcu_vllm_das.models import dsv4_attention as attn
+
+    with torch.inference_mode():
+        packed = torch.arange(rows * 2560, dtype=torch.float32).reshape(rows, 2560)
+        main, index = packed.split((2048, 512), dim=-1)
+        if not fused:
+            main, index = main.clone(), index.clone()
+        order = torch.arange(rows).flip(0)[:max(rows - 1, 1)]
+        positions = torch.arange(len(order))
+        calls = []
+
+        def restore(x):
+            calls.append(x)
+            return x[order]
+
+        meta = {"_v4_restore": (restore, positions)}
+        monkeypatch.setattr(attn, "get_forward_context", lambda: NS(attn_metadata=meta))
+        out = attn._restore_pair(main, index, restore)
+        assert len(calls) == 1
+        if fused:
+            assert calls[0].data_ptr() == packed.data_ptr()
+        for src, score in zip((main, index), out):
+            result, pos, _ = attn._global_positions(None, (score, None, None))
+            assert torch.equal(result, src[order])
+            assert pos is positions
+        assert len(calls) == 1
+        meta.clear()
+        assert attn._global_positions(None, (main, None, None)) is None
+
+
+@pytest.mark.parametrize("indexer", [False, True])
+@pytest.mark.parametrize("rows", [0, 1, 8, 512])
+def test_bundle_kv_preserves_bits(indexer, rows):
+    import torch
+    from hcu_vllm_das.models.dsv4_attention import _restore_bundle
+
+    with torch.inference_mode():
+        kv = torch.randn(rows, 512, dtype=torch.bfloat16)
+        scores = torch.randn(rows, 2560 if indexer else 1024)
+        main, index = scores.split((2048, 512), -1) if indexer else (scores, None)
+        order = torch.arange(rows).flip(0)
+        calls = []
+
+        def restore(packed):
+            calls.append(packed)
+            return packed[order]
+
+        outputs = _restore_bundle(kv, main, index, restore)
+        assert len(calls) == 1 and calls[0].dtype == torch.int32
+        assert outputs[0].is_contiguous()
+        for src, actual in zip((kv, main, index), outputs):
+            if src is None:
+                assert actual is None
+            else:
+                assert actual.dtype == src.dtype
+                assert torch.equal(src[order].view(torch.int32), actual.view(torch.int32))
+
+
+@pytest.mark.hcu
+@pytest.mark.gfx938
+@pytest.mark.parametrize("use_lt,stream_fp8", [(False, False), (True, False), (True, True)])
+def test_prefill_fp8_stream_and_fallback(use_lt, stream_fp8, monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_prefill as pre
+
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("Requires HIP")
+    if not torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.startswith("gfx938"):
+        pytest.skip("Requires gfx938")
+    kernel = object.__new__(pre._PrefillFP8)
+    kernel.use_lt = use_lt
+    kernel.stream_fp8 = stream_fp8
+    calls = []
+    native = getattr(torch, "_scaled_mm", None)
+    if stream_fp8 and not callable(native):
+        pytest.skip("Caller-stream FP8 requires torch._scaled_mm")
+
+    def tracked(*args, **kwargs):
+        calls.append((torch.cuda.current_stream(), kwargs["scale_a"].shape,
+                      kwargs["scale_b"].shape))
+        return native(*args, **kwargs)
+
+    if callable(native):
+        monkeypatch.setattr(torch, "_scaled_mm", tracked)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        gen = torch.Generator(device="cuda").manual_seed(37)
+        for m, n, k in [(512, 32768, 1024), (1024, 4096, 2048), (1536, 1536, 4096),
+                        (640, 4096, 2048), (2304, 1536, 4096), (4096, 4096, 2048),
+                        (4096, 32768, 1024), (129, 1536, 4096)]:
+            a = torch.randn(m, k, generator=gen, device="cuda").to(torch.float8_e4m3fn)
+            w = torch.randn(n, k, generator=gen, device="cuda").to(torch.float8_e4m3fn)
+            sa = torch.rand(m, 1, generator=gen, device="cuda")
+            sb = torch.rand(n, 1, generator=gen, device="cuda")
+            ref = pre.triton_scaled_mm(a, w.T, sa, sb, torch.bfloat16)
+            expect_native = kernel.stream_fp8 and (m in (512, 1024, 1536) or m >= 2048)
+            got = kernel.apply_scaled_mm(
+                A=a, B=w.T, As=sa, Bs=sb, out_dtype=torch.bfloat16,
+                bias=None, output_shape=(1, m, n))
+            assert torch.cuda.current_stream() == stream
+            assert got.shape == (1, m, n)
+            expected = [(stream, (m, 1), (1, n))] if expect_native else []
+            assert calls == expected
+            calls.clear()
+            if not expect_native and (not use_lt or m < 2048 or k == 2048):
+                assert torch.equal(ref, got[0])
+            else:
+                rel = (got[0].float() - ref.float()).norm() / ref.float().norm()
+                assert rel < 1e-4
+
+
+@pytest.mark.parametrize("rows,actual,decode,pcp,expected", [
+    (4096, 4096, 0, True, True), (2304, 2304, 0, True, True),
+    (4096, 4000, 0, True, False), (4096, 4096, 1, True, False),
+    (2304, 2304, 0, False, False), (256, 256, 0, True, False),
+])
+def test_direct_prefill_scope(monkeypatch, rows, actual, decode, pcp, expected):
+    import torch
+    from hcu_adapter.kernels import mla_sparse_prefill_dtk as mla
+    from hcu_vllm_das.models import dsv4_attention as attn
+
+    # Exercise the public contract even before the companion adapter lands.
+    from contextlib import contextmanager
+
+    active = []
+
+    @contextmanager
+    def scope(root, *, dsv4_direct=False):
+        active.append((root, dsv4_direct))
+        try:
+            yield
+        finally:
+            active.pop()
+
+    monkeypatch.setattr(mla, "zero_copy_output_scope", scope, raising=False)
+    meta = {"swa": NS(num_decodes=decode, num_decode_tokens=decode,
+                      num_prefill_tokens=actual)}
+    if pcp:
+        meta["_v4_restore"] = ()
+    monkeypatch.setattr(attn, "get_forward_context", lambda: NS(attn_metadata=meta))
+    monkeypatch.setattr(mla, "can_swap_prefill_output", lambda out: True, raising=False)
+    layer = NS(swa_cache_layer=NS(prefix="swa"))
+    output = torch.empty(rows, 64, 512, device="meta")
+
+    def forward(self, q, kv, positions, out):
+        assert bool(active) == expected
+        if expected:
+            assert active[-1][0] is out and active[-1][1] is True
+        return out
+
+    assert attn._direct_prefill(forward)(layer, output, None, None, output) is output
+    assert not active
+
+
+def test_foreign_draft_does_not_block_plain_prefill(prefill_platform, monkeypatch):
+    monkeypatch.setattr(port, "_draft_entry", None)
+    port.validate(config())
+    cfg = config()
+    cfg.speculative_config = NS(method="dspark")
+    with pytest.raises(ValueError, match="foreign DSpark"):
+        port.validate(cfg)
+
+
+@pytest.mark.parametrize("case", ["missing_both", "missing_scope", "missing_check", "old_signature"])
+def test_prefill_accepts_older_mla_adapter(monkeypatch, case):
+    from hcu_adapter.kernels import mla_sparse_prefill_dtk as mla
+    from hcu_vllm_das.models import dsv4_attention as attn
+
+    # Specify both capabilities so the installed adapter cannot mask a missing one.
+    if case in ("missing_both", "missing_scope"):
+        monkeypatch.delattr(mla, "zero_copy_output_scope", raising=False)
+    elif case == "old_signature":
+        monkeypatch.setattr(mla, "zero_copy_output_scope", lambda output: None, raising=False)
+    else:
+        monkeypatch.setattr(mla, "zero_copy_output_scope",
+                            lambda output, *, dsv4_direct=False: None, raising=False)
+    if case in ("missing_both", "missing_check"):
+        monkeypatch.delattr(mla, "can_swap_prefill_output", raising=False)
+    else:
+        monkeypatch.setattr(mla, "can_swap_prefill_output", lambda out: True, raising=False)
+
+    forward = object()
+    assert attn._direct_prefill(forward) is forward
+
+
+def _flash_draft():
+    import torch
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    proj = ReplicatedLinear.__new__(ReplicatedLinear)
+    torch.nn.Module.__init__(proj)
+    kernel = object.__new__(dec.TritonFP8ScaledMMLinearKernel)
+    kernel.config = NS(activation_quant_key=dec.kFp8DynamicTokenSym)
+    proj.scheme = NS(fp8_linear=kernel)
+    draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.model = NS(main_proj=proj, combine_hidden_states=lambda x: x.sum(-1, keepdim=True))
+    draft._pcp_prefill = True
+    return draft
+
+
+def test_flash_draft_projector_keeps_pcp_order(prefill_platform):
+    import torch
+
+    draft = _flash_draft()
+    kernel = draft.model.main_proj.scheme.fp8_linear
+    draft._pcp_prefill = False
+    cfg = config()
+    assert draft.get_pcp_context_projector(cfg) is None
+    draft._pcp_prefill = True
+    projector = draft.get_pcp_context_projector(cfg)
+    aux = [torch.arange(24).reshape(8, 3) + i for i in range(3)]
+    idx = torch.tensor([2, 7, 5, 3, 0, 4])
+    expected = draft.combine_hidden_states(torch.cat([a[idx] for a in aux], dim=-1))
+    assert torch.equal(projector(aux)[idx], expected)
+    cfg.parallel_config.prefill_context_parallel_size = 1
+    assert draft.get_pcp_context_projector(cfg) is None
+    cfg.parallel_config.prefill_context_parallel_size = 8
+    kernel.config.activation_quant_key = None
+    assert draft.get_pcp_context_projector(cfg) is None
+
+
+@pytest.mark.parametrize("case", ["profile", "decode", "missing", "bf16"])
+def test_flash_draft_context_falls_back(monkeypatch, case):
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    calls = []
+    monkeypatch.setattr(dec.dspark.DSparkDeepseekV4ForCausalLM, "precompute_and_store_context_kv",
+                        lambda self, *args: calls.append(args))
+    monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert",
+                        None if case == "missing" else lambda *args: pytest.fail("unexpected insert"),
+                        raising=False)
+    monkeypatch.setattr(dec.scope.dsv4_prefill, "is_active", lambda: case != "decode")
+    draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft._pcp_prefill = case != "decode"
+    # Keep the cache eligible unless the dtype itself is the fallback trigger.
+    dtype = torch.bfloat16 if case == "bf16" else torch.uint8
+    cache = NS(dtype=dtype, kv_cache=torch.zeros(1, dtype=dtype))
+    draft.model = NS(layers=[NS(attn=NS(swa_cache_layer=cache))])
+    slots = None if case == "profile" else [object()]
+    states, positions = object(), object()
+    draft.precompute_and_store_context_kv(states, positions, slots)
+    assert calls == [(states, positions, slots)]
+
+
+@pytest.mark.hcu
+@pytest.mark.parametrize("rows", [17, 4096])
+def test_flash_draft_kv_only_matches_core(rows):
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("Requires HIP")
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    states = torch.randn(rows, 512, generator=gen, device="cuda", dtype=torch.bfloat16)
+    angles = torch.randn(rows, 32, generator=gen, device="cuda")
+    positions = torch.arange(rows, device="cuda")
+    slots = positions.clone()
+    slots[::7] = -1
+    original = torch.zeros((rows + 255) // 256, 256, 584, dtype=torch.uint8, device="cuda")
+    actual = original.clone()
+    attn = NS(swa_cache_layer=NS(kv_cache=original, block_size=256), n_local_heads=64,
+              padded_heads=64, head_dim=512, eps=1e-6, q_lora_rank=2,
+              rotary_emb=NS(cos_sin_cache=torch.cat((angles.cos(), angles.sin()), dim=1)),
+              fused_wqa_wkv=lambda x: (torch.cat((x[:, :2], x), dim=1), None),
+              kv_norm=lambda kv: kv.contiguous())
+    dec.dspark._insert_context_kv(attn, states, positions, slots)
+    attn.swa_cache_layer.kv_cache = actual
+    draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.model = NS(layers=[NS(attn=attn), NS(attn=attn)])
+    draft._pcp_prefill = True
+    draft.precompute_and_store_context_kv(states, positions, [slots, None])
+    assert torch.count_nonzero(actual) > 0
+    assert torch.equal(original, actual)
+
+
+def test_flash_draft_profile_only_layer_keeps_workspace(monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    events = []
+    monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert",
+                        lambda kv, cache, slots, *args: events.append(("insert", slots)),
+                        raising=False)
+    attn = NS(swa_cache_layer=NS(kv_cache=torch.empty(1, dtype=torch.uint8), block_size=256),
+              fused_wqa_wkv=lambda x: (x, None), q_lora_rank=1,
+              kv_norm=lambda kv: events.append("norm") or kv, rotary_emb=NS(cos_sin_cache=None))
+    draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.model = NS(layers=[NS(attn=attn), NS(attn=attn)])
+    draft._pcp_prefill = True
+    x = torch.zeros(1, 3)
+    slots = torch.zeros(1, dtype=torch.long)
+    draft.precompute_and_store_context_kv(x, slots, [None, slots])
+    assert events == ["norm", "norm", ("insert", slots)]
+    events.clear()
+    with pytest.raises(ValueError):
+        draft.precompute_and_store_context_kv(x, slots, [slots])
+    assert not events
+
+
+@pytest.mark.parametrize("layout", ["offset", "strided"])
+def test_bundle_kv_with_unaligned_storage(layout):
+    import torch
+    from hcu_vllm_das.models.dsv4_attention import _restore_bundle
+
+    raw = torch.arange(3 * 1024, dtype=torch.float32).reshape(3, 1024).bfloat16()
+    kv = raw[:, 1:513] if layout == "offset" else raw[:, ::2]
+    scores = torch.arange(3 * 128, dtype=torch.float32).reshape(3, 128)
+    calls = []
+
+    def restore(x):
+        calls.append(x)
+        return x.flip(0)
+
+    out, main, index = _restore_bundle(kv, scores, None, restore)
+    assert len(calls) == 1 and index is None
+    assert torch.equal(out, kv.flip(0)) and torch.equal(main, scores.flip(0))
+
+
+def test_compact_zeroing_rejects_inconsistent_segment_count():
+    import torch
+    from hcu_vllm_das.dsv41.worker import _compact_zeroing
+
+    meta = (torch.tensor([1024, 2048], dtype=torch.uint64),
+            torch.tensor([1024]), torch.tensor([512, 512]), 2, 4096, 2)
+    assert _compact_zeroing(meta) is meta
+
+
+@pytest.mark.parametrize("error", [
+    "unsupported", "missing", "arch", "dtype", "oom", "device", "unknown",
+])
+def test_stream_fp8_capability_errors(monkeypatch, error):
+    import torch
+    from hcu_vllm_das.models import dsv4_prefill as pre
+
+    failure = {"unsupported": RuntimeError("HIPBLAS_STATUS_NOT_SUPPORTED"),
+               "missing": NotImplementedError("missing backend"),
+               "arch": RuntimeError("torch._scaled_mm is only supported on CUDA devices "
+                                    "with compute capability >= 9.0 or 8.9, or ROCm MI300+"),
+               "dtype": RuntimeError("Float8_e4m3fn is only supported for ROCm MI300+"),
+               "unknown": RuntimeError("invalid _scaled_mm matrix shape"),
+               "oom": torch.OutOfMemoryError("OOM"),
+               "device": RuntimeError("device fault")}[error]
+
+    def fail(a, b, *, scale_a, scale_b, out_dtype):
+        assert scale_a.shape == (len(a), 1) and scale_b.shape == (1, b.shape[1])
+        raise failure
+
+    monkeypatch.setattr(torch, "_scaled_mm", fail, raising=False)
+    if error in ("unsupported", "missing", "arch", "dtype"):
+        assert not pre._probe_stream_fp8("meta")
+    else:
+        with pytest.raises(type(failure), match=str(failure)):
+            pre._probe_stream_fp8("meta")
+
+
+def test_stream_fp8_stops_retrying_after_unsupported_shape(monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_prefill as pre
+
+    calls = []
+
+    def unsupported(*args, **kwargs):
+        calls.append("native")
+        raise RuntimeError("torch._scaled_mm is only supported on CUDA devices")
+
+    def fallback(a, b, *args):
+        calls.append("triton")
+        return a.new_empty((len(a), b.shape[1]), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(torch, "_scaled_mm", unsupported, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(pre, "_prefill_mm", fallback)
+    kernel = object.__new__(pre._PrefillFP8)
+    kernel.use_lt = kernel.stream_fp8 = True
+    w = torch.empty(4096, 2048, dtype=torch.float8_e4m3fn, device="meta")
+    for m in (2304, 4096):
+        out = kernel.apply_scaled_mm(
+            A=w.new_empty((m, 2048)), B=w.T, out_dtype=torch.bfloat16,
+            As=torch.ones(m, 1, device="meta"), Bs=torch.ones(4096, 1, device="meta"),
+            bias=None, output_shape=(1, m, 4096))
+        assert out.shape == (1, m, 4096)
+        assert not kernel.stream_fp8
+    assert calls == ["native", "triton", "triton"]
+
+
+def test_small_fp8_fallback_is_local_to_rows_and_layer(monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_prefill as pre
+
+    calls = []
+
+    def native(a, b, sa, sb):
+        calls.append(("native", len(a)))
+        if len(a) != 512:
+            return a.new_empty((len(a), b.shape[1]), dtype=torch.bfloat16)
+        return None
+
+    def stock(self, **kwargs):
+        calls.append(("stock", len(kwargs["A"])))
+        return kwargs["A"].new_empty(kwargs["output_shape"], dtype=kwargs["out_dtype"])
+
+    monkeypatch.setattr(pre, "_native_fp8", native)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(pre.TritonFP8ScaledMMLinearKernel, "apply_scaled_mm", stock)
+    w = torch.empty(4096, 2048, dtype=torch.float8_e4m3fn, device="meta")
+
+    def apply(layer, m):
+        out = layer.apply_scaled_mm(
+            A=w.new_empty((m, 2048)), B=w.T, out_dtype=torch.bfloat16,
+            As=torch.ones(m, 1, device="meta"), Bs=torch.ones(4096, 1, device="meta"),
+            bias=None, output_shape=(1, m, 4096))
+        assert out.shape == (1, m, 4096)
+
+    first, other = (object.__new__(pre._PrefillFP8) for _ in range(2))
+    first.stream_fp8 = other.stream_fp8 = True
+    for m in (512, 512, 640, 1024, 4096):
+        apply(first, m)
+    apply(other, 512)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    apply(first, 1536)
+    assert calls == [("native", 512), ("stock", 512), ("stock", 512), ("stock", 640),
+                     ("native", 1024), ("native", 4096), ("native", 512), ("stock", 512),
+                     ("stock", 1536)]
+
+
+@pytest.mark.parametrize("case", ["kv_only", "disabled", "missing", "bf16", "fp8", "padded"])
+def test_draft_profile_core_query_workspace(monkeypatch, case):
+    import weakref
+    import torch
+    from hcu_vllm_das.models import dsv4_decode as dec
+
+    monkeypatch.setattr(dec.scope.dsv4_prefill, "is_active", lambda: True)
+    monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert",
+                        None if case == "missing" else lambda *args: pytest.fail("cache write"),
+                        raising=False)
+    draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft._pcp_prefill = case not in ("disabled", "padded")
+    states = torch.empty(32768, 4096, dtype=torch.bfloat16, device="meta")
+    events, refs = [], []
+    new_empty = torch.Tensor.new_empty
+
+    def allocate(tensor, shape, **kwargs):
+        # The input must still be live when the separate Q output is allocated.
+        live = [ref() for ref in refs if ref() is not None]
+        assert len(live) == (0 if events[-1] == "norm" else 1)
+        out = new_empty(tensor, shape, **kwargs)
+        events.append(("query", out.shape, out.dtype, out.device))
+        refs.append(weakref.ref(out))
+        return out
+
+    def project(x):
+        assert all(ref() is None for ref in refs)
+        events.append("project")
+        return x, None
+
+    def layer(dtype):
+        # The empty placeholder has not yet been bound to the SWA cache.
+        cache = NS(dtype=dtype, kv_cache=torch.empty(0))
+        return NS(attn=NS(swa_cache_layer=cache, n_local_heads=64, head_dim=512,
+                          padded_heads=128 if case == "padded" else 64,
+                          fused_wqa_wkv=project, q_lora_rank=3584,
+                          kv_norm=lambda x: events.append("norm") or x))
+
+    second = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}.get(case, torch.uint8)
+    layers = [layer(torch.uint8), layer(second)]
+    draft.model = NS(layers=layers)
+    draft.model.precompute_and_store_context_kv = (
+        lambda *args: dec.dspark.DSparkDeepseekV4Model.precompute_and_store_context_kv(
+            draft.model, *args))
+    monkeypatch.setattr(torch.Tensor, "new_empty", allocate)
+    draft.precompute_and_store_context_kv(states, None)
+    query = ("query", (32768, 64, 512), states.dtype, states.device)
+    heads = 128 if case == "padded" else 64
+    padded = ("query", (32768, heads, 512), states.dtype, states.device)
+    projection = ["project", "norm"]
+    if case == "kv_only":
+        assert events == projection * 2
+    else:
+        outputs = {torch.uint8: [padded], torch.bfloat16: [],
+                   torch.float8_e4m3fn: [("query", query[1], torch.float8_e4m3fn, states.device)]}
+        assert events == projection + [query, padded] + projection + [query] + outputs[second]
+    assert all(ref() is None for ref in refs)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_draft_profile_global_context_restores_worker(monkeypatch, fail):
+    import torch
+    from hcu_adapter.bridges.vllm_worker import Worker
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+    from hcu_vllm_das.dsv41 import worker
+
+    events = []
+    spec = object.__new__(DFlashSpeculator)
+    spec.hidden_states = torch.empty(32768, 2)
+    spec.context_positions = torch.zeros(32768, dtype=torch.long)
+
+    def combine(states):
+        events.append(("project", states.shape))
+        return states[:, :2]
+
+    def kv(states, positions, slots):
+        assert slots is None and len(positions) == len(states)
+        events.append(("kv", states.shape))
+        if fail:
+            raise torch.OutOfMemoryError("draft profile")
+
+    store = spec._store_hidden_states
+
+    def checked_store(tokens, hidden, aux):
+        assert hidden.shape == (32768, 2)
+        assert all(x.shape == hidden.shape for x in aux)
+        return store(tokens, hidden, aux)
+
+    spec._store_hidden_states = checked_store
+    spec.model = NS(combine_hidden_states=combine, precompute_and_store_context_kv=kv)
+    spec.propose = original = lambda **kw: events.append(("local", len(kw["last_hidden_states"])))
+    cfg = config()
+    cfg.speculative_config = NS(method="dspark")
+    runner = NS(max_num_tokens=32768, max_num_reqs=64, speculator=spec, pcp_manager=object())
+    instance = object.__new__(worker.HcuDSV41PcpWorker)
+    instance.vllm_config = cfg
+    instance.parallel_config = cfg.parallel_config
+    instance.model_runner = runner
+    instance.rank = 0
+    monkeypatch.setattr(worker, "_check_v4_collectives", lambda *_: None)
+    monkeypatch.setattr(instance, "_uses_pcp_channel_fp8", lambda: True)
+
+    def profile(self):
+        assert runner.max_num_tokens == 4224
+        x = torch.zeros(4224, 2)
+        spec.propose(is_profile=True, skip_attn_for_dummy_run=True,
+                     last_hidden_states=torch.zeros(4224, 8), aux_hidden_states=[x, x, x])
+        return 41
+
+    monkeypatch.setattr(Worker, "determine_available_memory", profile)
+    if fail:
+        with pytest.raises(torch.OutOfMemoryError, match="draft profile"):
+            instance.determine_available_memory()
+    else:
+        assert instance.determine_available_memory() == 41
+    assert events[:2] == [("project", (32768, 6)), ("kv", (32768, 2))]
+    assert events[2:] == ([] if fail else [("local", 4224)])
+    assert runner.max_num_tokens == 32768 and spec.propose is original
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_pcp_policy_consensus(monkeypatch, mismatch):
+    import torch
+    import vllm.distributed as dist
+    from hcu_vllm_das.dsv41.worker import _check_v4_collectives
+    from hcu_vllm_das.models.dsv4_attention import V4Attention
+
+    layer = object.__new__(V4Attention)
+    layer._bundle_kv, layer._pair_scores = True, False
+    pcp = NS(world_size=8, cpu_group=object())
+    monkeypatch.setattr(dist, "get_pcp_group", lambda: pcp)
+
+    def gather(items, policy, group):
+        assert group is pcp.cpu_group and len(items) == 8
+        assert policy == (((True, False),), False)
+        items[:] = [policy] * 8
+        if mismatch:
+            items[-1] = (((False, True),), False)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    runner = NS(model=NS(modules=lambda: [layer]))
+    if mismatch:
+        with pytest.raises(RuntimeError, match="PCP ranks disagree"):
+            _check_v4_collectives(runner, config())
+    else:
+        _check_v4_collectives(runner, config())
+
+
+@pytest.fixture
+def isolated_projection(monkeypatch):
+    from vllm.v1.worker.gpu import model_runner as mr, pcp_manager as pcp
+    from hcu_vllm_das.dsv41 import prefill_sample_rpc as rpc
+
+    monkeypatch.setenv(rpc.RANK_LOCAL_PROJ_ENV, "1")
+    monkeypatch.setattr(rpc, "_installed", dict(rpc._installed))
+    monkeypatch.setattr(mr.GPUModelRunner, "sample_tokens", mr.GPUModelRunner.sample_tokens)
+    if not hasattr(pcp.PCPManager, "restore_sampled_hidden_states"):
+        monkeypatch.setattr(pcp.PCPManager, "restore_sampled_hidden_states", None, raising=False)
+        monkeypatch.delattr(pcp.PCPManager, "restore_sampled_hidden_states")
+
+
+@pytest.mark.parametrize("case", ["disabled", "unsupported", "opt_out", "enabled", "mismatch"])
+def test_pcp_projection_policy(prefill_platform, isolated_projection, monkeypatch, case):
+    from unittest.mock import Mock
+
+    import torch
+    import vllm.distributed as dist
+    from vllm.v1.worker.gpu import model_runner as mr, pcp_manager as pcp
+    from hcu_vllm_das.dsv41 import prefill_sample_rpc as rpc, worker
+
+    cfg = config()
+    cfg.speculative_config = NS(method="dspark")
+    draft = _flash_draft()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "disabled" else "1")
+    if case in ("unsupported", "mismatch"):
+        draft.model.main_proj.scheme.fp8_linear.config.activation_quant_key = None
+    if case == "opt_out":
+        monkeypatch.setenv(rpc.RANK_LOCAL_PROJ_ENV, "0")
+
+    sample = mr.GPUModelRunner.sample_tokens
+    restore = vars(pcp.PCPManager).get("restore_sampled_hidden_states", rpc._MISSING)
+    install = Mock(wraps=rpc.install_rank_local_projection)
+    monkeypatch.setattr(rpc, "install_rank_local_projection", install)
+    runner = NS(model=NS(modules=lambda: []), speculator=NS(model=draft))
+    group = NS(world_size=8, cpu_group=object())
+    monkeypatch.setattr(dist, "get_pcp_group", lambda: group)
+    policies = []
+
+    def gather(items, policy, group):
+        policies.append(policy)
+        items[:] = [policy] * len(items)
+        if case == "mismatch":
+            items[-1] = ((), True)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    if case == "mismatch":
+        with pytest.raises(RuntimeError, match="PCP ranks disagree"):
+            worker._check_v4_collectives(runner, cfg)
+    else:
+        worker._check_v4_collectives(runner, cfg)
+    assert policies == [((), case == "enabled")]
+    if case != "enabled":
+        assert mr.GPUModelRunner.sample_tokens is sample
+        assert vars(pcp.PCPManager).get("restore_sampled_hidden_states", rpc._MISSING) is restore
+    if case in ("disabled", "unsupported", "mismatch"):
+        install.assert_not_called()
+
+
+@pytest.mark.parametrize("prompt_scores", [False, True])
+def test_flash_draft_runner_projection(prefill_platform, isolated_projection, monkeypatch, prompt_scores):
+    """Drive the audited Core sampler up to the DFlash context store."""
+    import inspect
+    from contextlib import nullcontext
+    from dataclasses import dataclass
+    from unittest.mock import Mock
+
+    import numpy as np
+    import torch
+    from vllm.v1.worker.gpu import model_runner as mr, pcp_manager as pcp
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+    from hcu_vllm_das.dsv41 import prefill_sample_rpc as rpc
+
+    # Exercise installation even when the V4.1 extension was not loaded.
+    assert rpc.install_rank_local_projection()
+    sample = inspect.unwrap(mr.GPUModelRunner.sample_tokens)
+    monkeypatch.setitem(sample.__globals__, "AsyncOutput", Mock())
+    monkeypatch.setitem(sample.__globals__, "use_workspace_lane", lambda _: nullcontext())
+
+    @dataclass
+    class Batch:
+        logits_indices: torch.Tensor
+        positions: torch.Tensor
+        input_ids: torch.Tensor
+        num_reqs = 1
+        num_tokens = 4
+        num_draft_tokens = 0
+        is_prefilling_np = np.array([True])
+        idx_mapping_np = np.array([0])
+        idx_mapping = torch.tensor([0])
+        req_ids = ["r"]
+        query_start_loc = torch.tensor([0, 4])
+
+    batch = Batch(torch.tensor([3]), torch.arange(4), torch.arange(4))
+    manager = object.__new__(pcp.PCPManager)
+    manager._global_batch = batch
+    manager._hidden_restore_idx = torch.tensor([3, 1, 2, 0])
+    gathered = []
+
+    def gather(rows, dim):
+        gathered.append(tuple(rows.shape))
+        return rows
+
+    monkeypatch.setattr(pcp, "get_pcp_group", lambda: NS(all_gather=gather))
+    hidden = torch.arange(8).reshape(4, 2)
+    aux = [hidden + i for i in range(3)]
+    draft = _flash_draft()
+    spec = object.__new__(DFlashSpeculator)
+    spec.model = draft
+    spec.hidden_states = torch.empty(4, 1, dtype=hidden.dtype)
+
+    class Stored(Exception):
+        pass
+
+    def propose(batch, attn, slots, last, states, *args, **kwargs):
+        spec._store_hidden_states(batch.num_tokens, last, states)
+        raise Stored
+
+    state = Mock(input_batch=batch, hidden_states=hidden, aux_hidden_states=aux,
+                 num_spec_tokens_to_schedule=0)
+    runner = Mock(execute_model_state=state, pcp_manager=manager, is_last_pp_rank=True,
+                  batch_sharder=None, pp_handler=None, vllm_config=config(),
+                  speculator=NS(model=draft, propose=propose, supports_mm_inputs=False),
+                  aux_output_connector=None, model=NS(compute_logits=Mock()))
+    runner.prompt_logprobs_worker.uses_prompt_logprobs = np.array([prompt_scores])
+    runner.prompt_logprobs_worker.token_id_scores = {}
+    runner.sample.return_value = Mock(), 1, 0
+    with pytest.raises(Stored):
+        sample(runner, None)
+    expected = draft.combine_hidden_states(torch.cat(aux, dim=-1))[manager._hidden_restore_idx]
+    assert torch.equal(spec.hidden_states, expected)
+    assert gathered == ([(4, 2)] * 4 if prompt_scores else [(1, 2), (4, 1)])

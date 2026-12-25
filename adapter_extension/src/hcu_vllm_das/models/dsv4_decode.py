@@ -99,8 +99,20 @@ def _method(self, layer, prefix, *, draft=False):
 
 
 def _config(cfg, *, draft=False):
-    scope.check_health()
-    scope.validate(cfg)
+    if draft and scope.dsv4_prefill.is_active():
+        from ..pcp_dspark_draft import draft_config
+
+        scope.dsv4_prefill.check_health()
+        # Keep attention replicated. Only the experts share the target EP group.
+        cfg = draft_config(cfg)
+        cfg.additional_config.pop("dsv4_all2all_backend", None)
+        if (cfg.speculative_config.target_parallel_config.prefill_context_parallel_size != 8
+                or cfg.kernel_config.moe_backend != "deep_gemm"
+                or cfg.speculative_config.num_speculative_tokens != 5):
+            raise ValueError("Expected a PCP8 DeepGEMM DSpark 5 draft")
+    else:
+        scope.check_health()
+        scope.validate(cfg)
     if not isinstance(cfg.quant_config, CompressedTensorsConfig):
         raise ValueError("Expected a compressed-tensors DSpark checkpoint")
     local = copy(cfg)
@@ -352,6 +364,85 @@ class HcuV4DraftForCausalLM(dspark.DSparkDeepseekV4ForCausalLM):
         # Core draft layer construction also reads the active configuration.
         with set_current_vllm_config(local):
             _init_draft(self, vllm_config=local, prefix=prefix)
+        self._pcp_prefill = scope.dsv4_prefill.is_active() and optional_custom_ops_allowed()
+
+    def get_pcp_context_projector(self, config):
+        """Use the runner's compact sampling hook for pure PCP8 prefill."""
+        from vllm.model_executor.layers.linear import ReplicatedLinear
+
+        if (not self._pcp_prefill or not scope.dsv4_prefill.requires_pcp_worker(config)
+                or not isinstance(self.model.main_proj, ReplicatedLinear)):
+            return None
+        # A dynamic per-token scale and RMSNorm depend only on the current
+        # row. Project before restoring token order, never across tokens.
+        scheme = getattr(self.model.main_proj, "scheme", None)
+        kernel = getattr(scheme, "fp8_linear", None)
+        if (type(kernel) is not TritonFP8ScaledMMLinearKernel
+                or kernel.config.activation_quant_key != kFp8DynamicTokenSym):
+            return None
+        return self._project_pcp_context
+
+    def _project_pcp_context(self, aux_hidden_states):
+        core.logger.info_once("V4 Flash DSpark: projecting local PCP context before gather")
+        return self.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
+
+    @torch.inference_mode()
+    def precompute_and_store_context_kv(
+        self, context_states, context_positions, context_slot_mappings=None,
+    ):
+        # Core creates a dummy [tokens, heads, 512] query for each draft
+        # layer. The FP8 SWA cache can be populated by the KV-only op.
+        insert = getattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert", None)
+        kv_only = self._pcp_prefill and callable(insert)
+        if context_slot_mappings is None and scope.dsv4_prefill.is_active():
+            # Before binding, kv_cache is an empty placeholder. Use the
+            # dtype from the SWA spec. Core handles every layer if any
+            # cache cannot use KV-only insertion.
+            if not kv_only or any(layer.attn.swa_cache_layer.dtype != torch.uint8
+                                  for layer in self.model.layers):
+                return self._profile_core_context_kv(context_states)
+        if not kv_only or context_slot_mappings is None:
+            return super().precompute_and_store_context_kv(
+                context_states, context_positions, context_slot_mappings)
+        layers = self.model.layers
+        if len(context_slot_mappings) != len(layers):
+            raise ValueError("Expected one DSpark context slot mapping per draft layer")
+        if any(slots is not None and layer.attn.swa_cache_layer.kv_cache.dtype != torch.uint8
+               for layer, slots in zip(layers, context_slot_mappings)):
+            return super().precompute_and_store_context_kv(
+                context_states, context_positions, context_slot_mappings)
+        core.logger.info_once("V4 Flash DSpark: inserting context KV without dummy queries")
+        for layer, slots in zip(layers, context_slot_mappings):
+            attn = layer.attn
+            qr_kv, _ = attn.fused_wqa_wkv(context_states)
+            kv = attn.kv_norm(qr_kv[..., attn.q_lora_rank:])
+            # Core reserves projection workspace even for a profile-only layer.
+            if slots is None:
+                continue
+            swa = attn.swa_cache_layer
+            insert(kv.contiguous(), swa.kv_cache, slots, context_positions,
+                   attn.rotary_emb.cos_sin_cache, swa.block_size, None, False)
+
+    def _profile_core_context_kv(self, context_states):
+        # Core skips _insert_context_kv without slots. Model the live Q
+        # buffers alongside each projection without touching cache pages.
+        for layer in self.model.layers:
+            attn = layer.attn
+            qr_kv, _ = attn.fused_wqa_wkv(context_states)
+            kv = attn.kv_norm(qr_kv[..., attn.q_lora_rank:])
+            dummy_q = kv.new_empty((len(kv), attn.n_local_heads, attn.head_dim))
+            # The packed FP8 op returns a padded Q while dummy_q is live.
+            # Plain BF16 rewrites Q in place; per-tensor FP8 has its own Q.
+            dtype = attn.swa_cache_layer.dtype
+            if dtype == torch.uint8:
+                out_q = kv.new_empty((len(kv), attn.padded_heads, attn.head_dim))
+            elif dtype == torch.bfloat16:
+                out_q = dummy_q
+            else:
+                out_q = kv.new_empty(dummy_q.shape, dtype=torch.float8_e4m3fn)
+            core.logger.info_once("V4 Flash DSpark: profiled Core Q input %s, output %s (%s)",
+                                  tuple(dummy_q.shape), tuple(out_q.shape), out_q.dtype)
+            del out_q, dummy_q
 
     def load_weights(self, weights):
         return super().load_weights(_weights(weights))
