@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Make the official DeepSeek-V4 AMD model participate in EPLB.
+"""Make the official DeepSeek-V4 HCU model participate in EPLB.
 
 Upstream ``DeepseekV4ForCausalLM`` does not implement ``MixtureOfExperts`` and
 ``DeepseekV4MoE`` never forwards ``enable_eplb``/``num_redundant_experts`` to
@@ -71,7 +71,7 @@ def _collect_moe(model) -> None:
     """Populate the ``MixtureOfExperts`` attributes (see deepseek_v2)."""
 
     # The registered HCU MTP compatibility class inherits the patched native
-    # AMD MTP class, so its MoE marker may be inherited rather than present in
+    # HCU MTP class, so its MoE marker may be inherited rather than present in
     # the concrete class dictionary.
     moe_cls = getattr(type(model), "_vllm_hcu_moe_cls", None)
     model.num_expert_groups = getattr(model.config, "n_group", None) or 1

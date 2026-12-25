@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Expose the EAGLE3 auxiliary-state interface for AMD DeepSeek-V4 DSpark."""
+"""Expose the EAGLE3 auxiliary-state interface for HCU DeepSeek-V4 DSpark."""
 
 from __future__ import annotations
 
@@ -308,7 +308,7 @@ def apply_to_module(module: ModuleType) -> bool:
     setattr(model_cls, "_vllm_hcu_original_dspark_target_forward", original_forward)
     setattr(model_cls, "forward", hcu_dspark_target_forward)
     # SupportsEagle3 inherits these two structural protocol attributes from
-    # SupportsEagleBase.  The AMD class does not inherit that protocol, so
+    # SupportsEagleBase.  The HCU class does not inherit that protocol, so
     # publish the default values explicitly along with the DSpark methods.
     setattr(causal_cls, "has_own_lm_head", False)
     setattr(causal_cls, "has_own_embed_tokens", False)
