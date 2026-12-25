@@ -12,7 +12,6 @@ from vllm.models.qwen4_exp.amd import ple_layer
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from ..environment import ple_prefetch_enabled
-from ._diagnostics import check_failure
 from .ple_amd import HcuQwen4NGramEmbedding
 
 logger = init_logger("vllm.hcu_ple_prefetch")
@@ -25,16 +24,12 @@ def _allow_overlap(ctx):
 
 def _start(input_ids: torch.Tensor, starts: torch.Tensor, context: torch.Tensor,
            ids: torch.Tensor, name: str) -> None:
-    try:
-        ple_layer.qwen4_exp_amd_ple_ngram_ids(input_ids, starts, context, ids, name)
-        ctx = get_forward_context()
-        if _allow_overlap(ctx):
-            table = ctx.no_compile_layers[name].ple_embedding.ngram_embedding
-            table.start_prefetch(ids)
-            logger.info_once("HCU Qwen4Exp Core pinned PLE prefetch started: %s", name)
-    except Exception as exc:
-        check_failure(exc)
-        raise
+    ple_layer.qwen4_exp_amd_ple_ngram_ids(input_ids, starts, context, ids, name)
+    ctx = get_forward_context()
+    if _allow_overlap(ctx):
+        table = ctx.no_compile_layers[name].ple_embedding.ngram_embedding
+        table.start_prefetch(ids)
+        logger.info_once("HCU Qwen4Exp Core pinned PLE prefetch started: %s", name)
 
 
 def _finish(
@@ -43,16 +38,12 @@ def _finish(
     # Keep the join after the preceding decoder even if Inductor would
     # otherwise sink its independent computation past the lookup.
     del previous_mlp
-    try:
-        ctx = get_forward_context()
-        table = ctx.no_compile_layers[name].ple_embedding.ngram_embedding
-        if _allow_overlap(ctx):
-            # Core returns fresh storage, not a view of the reusable prefetch buffer.
-            return table.finalize_prefetch(total_tokens=ids.shape[0])
-        return table.sync_lookup(ids).flatten(-2)
-    except Exception as exc:
-        check_failure(exc)
-        raise
+    ctx = get_forward_context()
+    table = ctx.no_compile_layers[name].ple_embedding.ngram_embedding
+    if _allow_overlap(ctx):
+        # Core returns fresh storage, not a view of the reusable prefetch buffer.
+        return table.finalize_prefetch(total_tokens=ids.shape[0])
+    return table.sync_lookup(ids).flatten(-2)
 
 
 def _finish_fake(ids, previous_mlp, name, width, dtype):
