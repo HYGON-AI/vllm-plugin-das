@@ -249,17 +249,23 @@ class _PrefillFP8(TritonFP8ScaledMMLinearKernel):
 
     use_lt = False
     stream_fp8 = False
+    _unsupported_small_rows = frozenset()
 
     def apply_scaled_mm(self, *, A, B, out_dtype, As, Bs, bias, output_shape):
         m, k = A.shape
         n = B.shape[1]
-        if (2048 <= m <= 6400 and m % 128 == 0 and (n, k) in _PROJECTIONS
+        # Full 4K PCP8 requests contribute 512 rows each. Keep the original
+        # small-batch backend on a miss, even if the large-batch LT path works.
+        small = m in (512, 1024, 1536)
+        if ((small or (2048 <= m <= 6400 and m % 128 == 0))
+                and (n, k) in _PROJECTIONS
                 and A.dtype == B.dtype == torch.float8_e4m3fn
                 and out_dtype == torch.bfloat16 and bias is None):
             # ROCm torch._scaled_mm consumes A scales [M,1] and weight
             # scales [1,N]. Its output belongs to the calling stream, so
             # both attention and shared experts can avoid a second buffer.
-            if (self.stream_fp8 and A.is_contiguous() and B.t().is_contiguous()
+            if (self.stream_fp8 and m not in self._unsupported_small_rows
+                    and A.is_contiguous() and B.t().is_contiguous()
                     and As.dtype == Bs.dtype == torch.float32
                     and As.numel() == m and Bs.numel() == n
                     and not torch.cuda.is_current_stream_capturing()):
@@ -267,7 +273,13 @@ class _PrefillFP8(TritonFP8ScaledMMLinearKernel):
                                      Bs.reshape(1, n).contiguous())
                 if result is not None:
                     return result.view(*output_shape)
-                self.stream_fp8 = False
+                if small:
+                    self._unsupported_small_rows |= {m}
+                else:
+                    self.stream_fp8 = False
+            if small:
+                return super().apply_scaled_mm(A=A, B=B, As=As, Bs=Bs, out_dtype=out_dtype,
+                                               bias=bias, output_shape=output_shape)
             # Keep shared experts on their own stream to overlap with routed
             # experts. The adapter's LightOp handle belongs to the default
             # stream. Fence both directions for the attention projections.
@@ -310,7 +322,7 @@ def _tune_prefill(model):
             scheme.fp8_linear.use_lt = use_lt
             scheme.fp8_linear.stream_fp8 = stream_fp8
             count += 1
-    core.logger.info_once("V4 Flash gfx938 large-batch FP8: %d projections, LT=%s, caller stream=%s",
+    core.logger.info_once("V4 Flash gfx938 prefill FP8: %d projections, LT=%s, caller stream=%s",
                           count, use_lt, stream_fp8)
 
 

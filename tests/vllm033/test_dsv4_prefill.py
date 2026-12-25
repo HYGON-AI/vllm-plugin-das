@@ -882,14 +882,15 @@ def test_prefill_fp8_stream_and_fallback(use_lt, stream_fp8, monkeypatch):
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         gen = torch.Generator(device="cuda").manual_seed(37)
-        for m, n, k in [(2304, 1536, 4096), (4096, 4096, 2048),
+        for m, n, k in [(512, 32768, 1024), (1024, 4096, 2048), (1536, 1536, 4096),
+                        (640, 4096, 2048), (2304, 1536, 4096), (4096, 4096, 2048),
                         (4096, 32768, 1024), (129, 1536, 4096)]:
             a = torch.randn(m, k, generator=gen, device="cuda").to(torch.float8_e4m3fn)
             w = torch.randn(n, k, generator=gen, device="cuda").to(torch.float8_e4m3fn)
             sa = torch.rand(m, 1, generator=gen, device="cuda")
             sb = torch.rand(n, 1, generator=gen, device="cuda")
             ref = pre.triton_scaled_mm(a, w.T, sa, sb, torch.bfloat16)
-            expect_native = kernel.stream_fp8 and m >= 2048
+            expect_native = kernel.stream_fp8 and (m in (512, 1024, 1536) or m >= 2048)
             got = kernel.apply_scaled_mm(
                 A=a, B=w.T, As=sa, Bs=sb, out_dtype=torch.bfloat16,
                 bias=None, output_shape=(1, m, n))
@@ -898,7 +899,7 @@ def test_prefill_fp8_stream_and_fallback(use_lt, stream_fp8, monkeypatch):
             expected = [(stream, (m, 1), (1, n))] if expect_native else []
             assert calls == expected
             calls.clear()
-            if not use_lt or m < 2048 or (k == 2048 and not kernel.stream_fp8):
+            if not expect_native and (not use_lt or m < 2048 or k == 2048):
                 assert torch.equal(ref, got[0])
             else:
                 rel = (got[0].float() - ref.float()).norm() / ref.float().norm()
@@ -1183,6 +1184,46 @@ def test_stream_fp8_stops_retrying_after_unsupported_shape(monkeypatch):
         assert out.shape == (1, m, 4096)
         assert not kernel.stream_fp8
     assert calls == ["native", "triton", "triton"]
+
+
+def test_small_fp8_fallback_is_local_to_rows_and_layer(monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_prefill as pre
+
+    calls = []
+
+    def native(a, b, sa, sb):
+        calls.append(("native", len(a)))
+        if len(a) != 512:
+            return a.new_empty((len(a), b.shape[1]), dtype=torch.bfloat16)
+        return None
+
+    def stock(self, **kwargs):
+        calls.append(("stock", len(kwargs["A"])))
+        return kwargs["A"].new_empty(kwargs["output_shape"], dtype=kwargs["out_dtype"])
+
+    monkeypatch.setattr(pre, "_native_fp8", native)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(pre.TritonFP8ScaledMMLinearKernel, "apply_scaled_mm", stock)
+    w = torch.empty(4096, 2048, dtype=torch.float8_e4m3fn, device="meta")
+
+    def apply(layer, m):
+        out = layer.apply_scaled_mm(
+            A=w.new_empty((m, 2048)), B=w.T, out_dtype=torch.bfloat16,
+            As=torch.ones(m, 1, device="meta"), Bs=torch.ones(4096, 1, device="meta"),
+            bias=None, output_shape=(1, m, 4096))
+        assert out.shape == (1, m, 4096)
+
+    first, other = (object.__new__(pre._PrefillFP8) for _ in range(2))
+    first.stream_fp8 = other.stream_fp8 = True
+    for m in (512, 512, 640, 1024, 4096):
+        apply(first, m)
+    apply(other, 512)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    apply(first, 1536)
+    assert calls == [("native", 512), ("stock", 512), ("stock", 512), ("stock", 640),
+                     ("native", 1024), ("native", 4096), ("native", 512), ("stock", 512),
+                     ("stock", 1536)]
 
 
 @pytest.mark.parametrize("case", ["kv_only", "disabled", "missing", "bf16", "fp8", "padded"])
