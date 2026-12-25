@@ -52,6 +52,19 @@ def _patch_int8_runtime(module):
     native._gfx936_prequant_installed = True
 
 
+def _has_forward_hooks(*layers):
+    # Hooks can be registered (or removed) after the class has been patched.
+    module = torch.nn.modules.module
+    return bool(module._global_forward_hooks or module._global_forward_pre_hooks or any(
+        getattr(layer, "_forward_hooks", None) or getattr(layer, "_forward_pre_hooks", None)
+        for layer in layers
+    ))
+
+
+def _mlp_has_hooks(mlp):
+    return _has_forward_hooks(mlp, mlp.linear_fc1, getattr(mlp, "act_fn", None), mlp.linear_fc2)
+
+
 def _supports_packed(layer):
     scheme = getattr(layer, "scheme", None)
     return (getattr(layer, "tp_size", None) == 1
@@ -84,6 +97,11 @@ class Vision:
     def run_mlp(self, mlp, x, packed=None):
         rows = x.numel() // x.shape[-1]
         fc1, fc2 = mlp.linear_fc1, mlp.linear_fc2
+        if _mlp_has_hooks(mlp):
+            if packed is not None:
+                # The carrier is the residual, not the normalized MLP input.
+                raise UnusedPrequant("Vision MLP requires native module calls")
+            return self.original_mlp(mlp, x)
         supported = (_supports_packed(fc1) and _supports_packed(fc2)
                      and self.activation_name == "gelu_pytorch_tanh"
                      and not fc1.skip_bias_add and fc1.bias is not None
@@ -145,7 +163,8 @@ class Vision:
                 max_seqlen=max_seqlen, sequence_lengths=sequence_lengths)
             norm = layer.norm2
             hip = "hip_quant" in cfg
-            if (attention.shape != x.shape or attention.dtype != x.dtype or not attention.is_contiguous()
+            if (_has_forward_hooks(norm) or _mlp_has_hooks(layer.mlp)
+                    or attention.shape != x.shape or attention.dtype != x.dtype or not attention.is_contiguous()
                     or (hip and any(t.dtype != torch.bfloat16 or not t.is_contiguous()
                                     or t.data_ptr() % 8 for t in (x, attention, norm.weight, norm.bias)))):
                 residual = x + attention
@@ -203,7 +222,7 @@ class Vision:
         rows = packed.shape[0] * packed.shape[1]
         cfg = self.policy.config("rope", rows)
         rotary = layer.apply_rotary_emb
-        if (not cfg or not eager(packed) or not packed.is_contiguous()
+        if (not cfg or _has_forward_hooks(rotary) or not eager(packed) or not packed.is_contiguous()
                 or packed.size(-1) != 3 * 16 * 72 or not rotary.is_neox_style
                 or rotary.enable_fp32_compute or cosine.shape != (packed.shape[0], 36)
                 or sine.shape != cosine.shape or not cosine.is_contiguous()

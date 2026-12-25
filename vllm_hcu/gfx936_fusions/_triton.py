@@ -27,7 +27,16 @@ class _BinaryKernel(JITFunction):
             raise BinaryUnavailable(source.name)
         metadata = f"{source.name}.json"
         binary = f"{source.name}.hsaco"
-        kernel = CompiledKernel(source, {metadata: str(folder / metadata),
-                                         binary: str(folder / binary)}, digest.hexdigest())
+        try:
+            kernel = CompiledKernel(
+                source,
+                {metadata: str(folder / metadata), binary: str(folder / binary)},
+                digest.hexdigest(),
+            )
+        except FileNotFoundError as error:
+            # A cache cleaner may evict a file after bootstrap.
+            if str(error.filename) not in (str(folder / metadata), str(folder / binary)):
+                raise
+            raise BinaryUnavailable(source.name) from error
         kernel_cache[key] = kernel
         return kernel

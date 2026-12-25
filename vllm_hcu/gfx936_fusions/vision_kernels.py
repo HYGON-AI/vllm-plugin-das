@@ -1,6 +1,7 @@
 """Host launchers for the packaged gfx936 Vision fusions."""
 
 import ctypes
+import logging
 from functools import lru_cache
 from pathlib import Path
 
@@ -8,7 +9,7 @@ import torch
 import triton
 from triton.language import constexpr
 
-from .aot import binary_kernel
+from .aot import BinaryUnavailable, binary_kernel
 
 
 _NORM_LIBRARY = Path(__file__).resolve().with_name("assets") / "gfx936_layernorm.so"
@@ -36,8 +37,13 @@ def _quant_output(x):
 
 @lru_cache(maxsize=1)
 def _hip_norm_function():
-    library = ctypes.CDLL(str(_NORM_LIBRARY))
-    invoke = library.gfx936_ln_add
+    try:
+        library = ctypes.CDLL(str(_NORM_LIBRARY))
+        invoke = library.gfx936_ln_add
+    except (OSError, AttributeError) as error:
+        # Cache a negative lookup too. Exceptions are not cached by lru_cache.
+        logging.getLogger(__name__).warning("Skipping gfx936 HIP LayerNorm: %s", error)
+        return None
     invoke.argtypes = ([ctypes.c_void_p] * 7 + [ctypes.c_int, ctypes.c_float, ctypes.c_int,
                        ctypes.c_int, ctypes.c_bool, ctypes.c_void_p])
     invoke.restype = ctypes.c_int
@@ -45,13 +51,16 @@ def _hip_norm_function():
 
 
 def _hip_norm_quant(x, other, weight, bias, residual, rows, eps, cfg):
+    invoke = _hip_norm_function()
+    if invoke is None:
+        raise BinaryUnavailable("gfx936 LayerNorm library or entry point unavailable")
     from lightop.quant import per_token_quant_int8
 
     output = torch.empty_like(residual)
     pointers = [t.data_ptr() for t in (x, other, weight, bias, residual, output)]
     stream = torch.cuda.current_stream(x.device).cuda_stream
-    status = _hip_norm_function()(*pointers, None, rows, eps, cfg["rows"], cfg["hip_quant"],
-                                  cfg["precise_var"], stream)
+    status = invoke(*pointers, None, rows, eps, cfg["rows"], cfg["hip_quant"],
+                    cfg["precise_var"], stream)
     if status:
         raise RuntimeError(f"gfx936 fused LayerNorm launch failed with HIP error {status}")
     return residual, per_token_quant_int8(output)

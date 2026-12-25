@@ -2,7 +2,10 @@
 """Process-level contracts shared by standalone and combined fusion packages."""
 
 import hashlib
+import io
 import sys
+import tarfile
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from importlib.machinery import ModuleSpec
 from pathlib import Path
@@ -24,14 +27,14 @@ def test_disabled_fusions_do_not_import_package(monkeypatch, master, feature):
     vllm_hcu._apply_platform_preserving_role()
 
 
-def test_register_installed_features_once(monkeypatch, tmp_path):
+def test_register_installed_features_once(monkeypatch, tmp_path, caplog):
     from vllm_hcu import gfx936_fusions as gfx
     from vllm_hcu.gfx936_fusions import aot
 
     registry = runtime_state.PatchRegistry()
+    monkeypatch.setattr(runtime_state, "PATCH_REGISTRY", registry)
     coordinator = import_coordinator.ExactImportCoordinator(registry=registry)
     monkeypatch.setattr(import_coordinator, "IMPORT_COORDINATOR", coordinator)
-    monkeypatch.setattr(runtime_state, "run_patch", partial(runtime_state.run_patch, registry=registry))
     monkeypatch.setattr(vllm_hcu.patch, "apply_platform_patches", lambda: None)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("VLLM_HCU_GFX936_FUSIONS", "1")
@@ -71,6 +74,12 @@ def test_register_installed_features_once(monkeypatch, tmp_path):
     try:
         vllm_hcu._apply_platform_preserving_role()
         vllm_hcu._apply_platform_preserving_role()
+        if not hasattr(tarfile, "data_filter"):
+            assert registry.get("gfx936_fusions.bootstrap").status is runtime_state.PatchStatus.SKIPPED
+            assert caplog.text.count("Skipping gfx936 fusions") == 1
+            assert not coordinator.registrations() and not calls
+            assert not aot._binaries and not list(tmp_path.iterdir())
+            return
         Model()
         Model()
         assert sorted(calls) == sorted(expected)
@@ -108,3 +117,164 @@ def test_file_fingerprint_and_model_guard(tmp_path):
     path.write_bytes(payload[:-1])
     with pytest.raises(RuntimeError, match="differ"):
         policy.verify([module])
+
+
+@pytest.mark.parametrize("missing", ["data_filter", "keyword"])
+def test_unsupported_tarfile_skips_before_registration(monkeypatch, tmp_path, caplog, missing):
+    from vllm_hcu import gfx936_fusions as gfx
+    from vllm_hcu.gfx936_fusions import aot
+
+    registry = runtime_state.PatchRegistry()
+    monkeypatch.setattr(runtime_state, "PATCH_REGISTRY", registry)
+    monkeypatch.setattr(gfx, "_register_callbacks", lambda: pytest.fail("registered callbacks"))
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    if missing == "data_filter":
+        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    else:
+        monkeypatch.setattr(tarfile, "data_filter", lambda *args: None, raising=False)
+        monkeypatch.setattr(tarfile.TarFile, "extractall", lambda self, path: pytest.fail("unsafe"))
+    gfx.activate()
+    gfx.activate()
+    assert registry.get("gfx936_fusions.bootstrap").status is runtime_state.PatchStatus.SKIPPED
+    assert caplog.text.count("Skipping gfx936 fusions") == 1
+    assert not (tmp_path / "cache").exists()
+    with pytest.raises(aot.BinaryUnavailable, match="data filter"):
+        aot._unpack(next(aot._ASSETS.glob("gfx936-*.tar.gz")), tmp_path)
+
+
+def test_concurrent_cold_unpack_and_warm_reuse(monkeypatch, tmp_path):
+    from vllm_hcu.gfx936_fusions import aot
+
+    if not aot.supports_safe_extraction():
+        pytest.skip("Requires tarfile's data filter")
+    extractions = []
+    extract = tarfile.TarFile.extractall
+
+    def counted(source, path, *, filter):
+        extractions.append(filter)
+        return extract(source, path, filter=filter)
+
+    monkeypatch.setattr(tarfile.TarFile, "extractall", counted)
+    for archive in aot._ASSETS.glob("gfx936-*.tar.gz"):
+        extractions.clear()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            paths = list(pool.map(partial(aot._unpack, archive), [tmp_path] * 4))
+        assert paths == [aot._unpack(archive, tmp_path)] * 4
+        assert extractions == ["data"]
+        assert list(paths[0].glob("*/*.hsaco"))
+        assert list(tmp_path.glob("*/*.so"))
+
+
+def test_unpack_rejects_escaping_member(tmp_path):
+    from vllm_hcu.gfx936_fusions import aot
+
+    if not aot.supports_safe_extraction():
+        pytest.skip("Requires tarfile's data filter")
+    archive = tmp_path / "bad.tar"
+    with tarfile.open(archive, "w") as f:
+        member = tarfile.TarInfo("../../outside")
+        member.size = 1
+        f.addfile(member, io.BytesIO(b"x"))
+    with pytest.raises(tarfile.FilterError):
+        aot._unpack(archive, tmp_path)
+    assert not (tmp_path / "outside").exists()
+    assert not list(tmp_path.glob(".gfx936-*/kernels"))
+
+
+@pytest.mark.parametrize("failure", ["missing", "mismatch", "cache"])
+def test_unavailable_runtime_skips_once_before_callbacks(monkeypatch, tmp_path, caplog, failure):
+    from vllm_hcu import gfx936_fusions as gfx
+    from vllm_hcu.gfx936_fusions import aot
+
+    registry = runtime_state.PatchRegistry()
+    monkeypatch.setattr(runtime_state, "PATCH_REGISTRY", registry)
+    monkeypatch.setattr(gfx, "_register_callbacks", lambda: pytest.fail("registered callbacks"))
+    monkeypatch.setattr(aot, "supports_safe_extraction", lambda: True)
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(cache))
+    if failure == "cache":
+        cache.touch()
+
+    def version(package):
+        if failure == "missing":
+            raise aot.PackageNotFoundError(package)
+        return "other" if failure == "mismatch" else aot._TRITON_VERSION
+
+    monkeypatch.setattr(aot, "version", version)
+    gfx.activate()
+    gfx.activate()
+    assert registry.get("gfx936_fusions.bootstrap").status is runtime_state.PatchStatus.SKIPPED
+    assert caplog.text.count("Skipping gfx936 fusions") == 1
+    assert not cache.is_dir()
+
+
+def test_warm_cache_repairs_only_packaged_keys(monkeypatch, tmp_path):
+    from vllm_hcu.gfx936_fusions import aot
+
+    if not aot.supports_safe_extraction():
+        pytest.skip("Requires tarfile's data filter")
+    monkeypatch.setattr(aot, "version", lambda package: aot._TRITON_VERSION)
+    monkeypatch.setattr(aot, "_binaries", {})
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    aot.install()
+    expected = aot._binaries.copy()
+    folder = next(iter(expected.values()))
+    (folder.parent / "unrelated").mkdir()
+    binary = next(folder.glob("*.hsaco"))
+    metadata = binary.with_suffix(".json")
+    archive = next(a for a in aot._ASSETS.glob("gfx936-*.tar.gz")
+                   if aot.sha256_file(a) in folder.parent.parent.name)
+    with tarfile.open(archive) as source:
+        name = next(n for n in source.getnames() if n.endswith(".so"))
+        launcher = tmp_path / Path(name).relative_to("launchers")
+    files = {p: p.read_bytes() for p in (binary, metadata, launcher)}
+    for path in files:
+        path.unlink()
+        aot.install()
+        assert aot._binaries == expected
+        assert path.read_bytes() == files[path]
+    binary.write_bytes(b"truncated")
+    launcher.write_bytes(bytes(len(files[launcher])))
+    metadata.unlink()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(partial(aot._unpack, archive), [tmp_path] * 4))
+    assert all(path.read_bytes() == data for path, data in files.items())
+
+
+@pytest.mark.parametrize("failure", ["directory", "marker", "stream"])
+def test_optional_model_audit_does_not_repeat_install(monkeypatch, tmp_path, caplog, failure):
+    from vllm_hcu.gfx936_fusions import model
+
+    folder = tmp_path / "audit"
+    monkeypatch.setenv("VLLM_HCU_GFX936_FUSION_AUDIT", str(folder))
+    monkeypatch.delenv("VLLM_HCU_GFX936_AUDIT_AFTER", raising=False)
+    if failure == "directory":
+        folder.touch()
+    elif failure == "marker":
+        def denied(*args):
+            raise PermissionError("read-only marker")
+
+        monkeypatch.setattr(Path, "write_text", denied)
+
+    class Model:
+        pass
+
+    module = ModuleType("example")
+    module.Qwen3_5MoeForConditionalGeneration = Model
+    installed = []
+    model.install(module, [lambda mod, instance, audit: installed.append(audit)])
+    Model()
+    Model()
+    audit, = installed
+    if failure == "stream":
+        from unittest.mock import Mock
+
+        stream = Mock()
+        stream.write.side_effect = OSError("disk full")
+        audit.log = stream
+    for _ in range(2):
+        audit.observe("sample", 1344, "")
+    if failure == "stream":
+        stream.close.assert_called_once()
+    assert audit.folder is None and audit.log is None
+    assert caplog.text.count("Disabling gfx936 audit") == 1
