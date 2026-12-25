@@ -2198,7 +2198,8 @@ def test_whole_rank_misses_first_dp_step(monkeypatch, count, delay):
              for _ in batches]
     throttle = port._track_dp_step(DPEngineCoreProc._should_throttle_prefills)
     share = 8192 // max(map(len, batches))
-    peer_decode = (51200 + share - 1) // share
+    shared_poll = max(map(len, batches)) > 2
+    peer_decode = (51200 + share - 1) // share + int(shared_poll)
     for tick in range(peer_decode + delay + 1):
         for rank, core in enumerate(cores):
             # Dummy passes skip schedule() but still advance the DP clock.
@@ -2215,8 +2216,35 @@ def test_whole_rank_misses_first_dp_step(monkeypatch, count, delay):
                     assert 0 < tokens <= 1024
                 else:
                     assert tokens == 6 * len(batches[rank])
-            elif tick == arrival:
+            elif shared_poll and tick == 0:
+                assert tokens == 0
+            elif tick == arrival or tick == 1:
                 assert tokens > 1024
+
+
+@pytest.mark.parametrize("length", [512, 1024, 4096])
+def test_wide_wave_collects_partial_adds_on_shared_tick(monkeypatch, length):
+    from vllm.v1.engine.core import DPEngineCoreProc
+    from hcu_vllm_das.dsv4_decode import _track_dp_step
+
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+    batches = asyncio.run(_route_idle_batch([length] * 64))
+    throttle = _track_dp_step(DPEngineCoreProc._should_throttle_prefills)
+    for i, batch in enumerate(batches):
+        scheduler = real_scheduler()
+        core = SimpleNamespace(scheduler=scheduler, prefill_schedule_interval=1, step_counter=0)
+        for req in batch[:i + 1]:
+            scheduler.add_request(req)
+        assert scheduler.schedule(throttle(core)).total_num_scheduled_tokens == 0
+        for req in batch[i + 1:]:
+            scheduler.add_request(req)
+        for step in range(1, (length + 1023) // 1024 + 1):
+            core.step_counter = step
+            assert scheduler.schedule(throttle(core)).total_num_scheduled_tokens == min(
+                8192, 8 * length)
+        assert not scheduler._inflight_prefills
+        core.step_counter += 1
+        assert scheduler.schedule(throttle(core)).total_num_scheduled_tokens == 48
 
 
 @pytest.mark.parametrize("pressure", ["initial", "mid_wave"])

@@ -79,7 +79,7 @@ class DSV4DecodeScheduler(AsyncScheduler):
 
     _dsv4_expired_epoch = 0
 
-    _dp_step = 0
+    _dp_step = None
     _lease_epoch = 0
     _lease_until = 0.0
 
@@ -138,7 +138,10 @@ class DSV4DecodeScheduler(AsyncScheduler):
             share = budget // expected
             # Compare against both local grants and the global DP clock.
             # A late rank must not start counting from its first real ADD.
-            self._lease_steps = max(self._lease_steps, self._dp_step) + 1
+            # Wide batches reserve tick zero on every rank for collecting
+            # ADDs. Only subsequent DP ticks can advance peer prefills.
+            elapsed = (self._dp_step or 0) - int(expected > 2)
+            self._lease_steps = max(self._lease_steps, elapsed) + 1
             aligned = (share >= 1 + self.num_spec_tokens
                        and (self._lease_steps - 1) * share < shortest)
         if not aligned or now >= self._lease_until:
@@ -150,7 +153,7 @@ class DSV4DecodeScheduler(AsyncScheduler):
 
     _deferred_idle_batch = False
 
-    def _partial_idle_batch(self, waiting):
+    def _poll_idle_batch(self, waiting):
         if not waiting or waiting != len(self.waiting):
             return False
         head = next(_waiting_prefix(self.waiting))
@@ -158,6 +161,8 @@ class DSV4DecodeScheduler(AsyncScheduler):
         if depth <= 2:
             return False
         window = head.sampling_params.extra_args.get(_IDLE_WINDOW)
+        if window and self._dp_step == 0:
+            return True
         return waiting < (window[0] if window else depth)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
@@ -167,16 +172,18 @@ class DSV4DecodeScheduler(AsyncScheduler):
         running, waiting = self.get_request_counts()
         prompts = waiting + len(self._inflight_prefills)
         threshold = self.scheduler_config.long_prefill_token_threshold
-        # Core can poll between ADDs of a wide idle burst. Give it one
-        # input poll before starting a partial HT step. Never defer a live
-        # decoder or wait again if a peer request was cancelled.
+        # A fresh wide DP wave uses the first poll on *all* ranks, even
+        # those already full. Other ranks can collect the remaining ADDs
+        # without losing a prefill step. Never wait on a live decoder.
         defer = (not running and not self._deferred_idle_batch
-                 and self._partial_idle_batch(waiting))
+                 and self._poll_idle_batch(waiting))
         self._deferred_idle_batch = defer
+        if defer and self._dp_step == 0:
+            return self._schedule_capped(throttle_prefills, 0, None)
         if not defer and (threshold <= 0 or not prompts):
             return super().schedule(throttle_prefills)
-        # A dummy step advances peers too. Revoke an incomplete epoch even
-        # when this rank defers and the last ADD arrives on the next poll.
+        # Outside the common first poll a dummy step advances peers too.
+        # Revoke the epoch even if the next ADD completes the batch.
         status, cap = self._idle_status(running, waiting)
         if status is True:
             if cap is None:
