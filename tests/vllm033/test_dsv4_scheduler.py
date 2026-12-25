@@ -561,8 +561,8 @@ def test_external_depth_never_reaches_scheduler(monkeypatch, path, depth):
         request = args[0]
         request.priority = int(path == "priority")
         request.resumable = path == "stream"
-        from hcu_vllm_das.dsv4_decode import _IDLE_EPOCH, _IDLE_STEPS
-        original = {_IDLE_PREFILL: depth, _IDLE_EPOCH: 99, _IDLE_STEPS: 12, "keep": 42}
+        from hcu_vllm_das.dsv4_decode import _IDLE_EPOCH, _IDLE_WINDOW
+        original = {_IDLE_PREFILL: depth, _IDLE_EPOCH: 99, _IDLE_WINDOW: [1, 51200], "keep": 42}
         request.sampling_params.extra_args = original.copy()
         if path == "live":
             client.reqs_in_flight["other"] = 1
@@ -2130,6 +2130,132 @@ def test_short_prompt_interrupts_busy_wave(monkeypatch, depth):
         assert output.num_scheduled_tokens["int99"] == 6
         assert len(output.num_scheduled_tokens) == depth + 1
         assert output.total_num_scheduled_tokens <= 1024
+
+
+async def _route_idle_batch(lengths, budget=8192, *, pressure=None):
+    from vllm.v1.engine.core_client import DPLBAsyncMPClient
+    from vllm.v1.engine import EngineCoreRequest
+    from vllm.v1.request import Request
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+    from hcu_vllm_das.dsv4_decode import _single_client_route
+
+    engine = make_frontend()
+    engine.vllm_config.additional_config.update(
+        dsv4_all2all_backend="deepep_auto", dsv4_idle_burst_ms=1)
+    engine.scheduler_config.max_num_scheduled_tokens = budget
+    client = engine.engine_core
+    client.streaming_reqs = set()
+    client.eng_start_index = 0
+    client.call_utility_all_async = AsyncMock()
+    if pressure == "initial":
+        client.lb_engines[-1] = [8, 0, 0.9]
+    route = _single_client_route(DPLBAsyncMPClient.get_core_engine_for_request)
+    batches = [[] for _ in range(8)]
+    encoder, decoder = MsgpackEncoder(), MsgpackDecoder(EngineCoreRequest)
+
+    async def send(req):
+        rank = route(client, req)
+        decoded = decoder.decode(encoder.encode(req))
+        batches[rank].append(Request.from_engine_core_request(decoded, block_hasher=None))
+        if pressure == "mid_wave":
+            client.lb_engines[-1] = [8, 0, 0.9]
+
+    bind_dispatch(client).side_effect = send
+    await asyncio.gather(*(engine.add(*make_request(i, n)) for i, n in enumerate(lengths)))
+    return batches
+
+
+@pytest.mark.parametrize("shortest,longest", [
+    (512, 512), (1023, 1023), (1024, 1024), (1025, 1025),
+    (4095, 4095), (4096, 4096), (4097, 4097), (4095, 4097), (1024, 1025)])
+def test_idle_boundary_lengths(monkeypatch, shortest, longest):
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+    batches = asyncio.run(_route_idle_batch([shortest] * 32 + [longest] * 32))
+    ranks = [real_scheduler() for _ in batches]
+    for scheduler, batch in zip(ranks, batches):
+        assert len(batch) == 8
+        for req in batch:
+            scheduler.add_request(req)
+    for step in range(1, 42):
+        decoding = any(len(s.running) > len(s._inflight_prefills) for s in ranks)
+        tokens = [s.schedule().total_num_scheduled_tokens for s in ranks]
+        if decoding:
+            assert max(tokens) <= 1024
+        if all(len(s.running) == 8 and not s._inflight_prefills for s in ranks):
+            break
+    assert step == (longest + 1023) // 1024
+
+
+@pytest.mark.parametrize("count", [8, 16, 25, 32])
+@pytest.mark.parametrize("delay", [1, 3])
+def test_whole_rank_misses_first_dp_step(monkeypatch, count, delay):
+    from vllm.v1.engine.core import DPEngineCoreProc
+    from hcu_vllm_das import dsv4_decode as port
+
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+    batches = asyncio.run(_route_idle_batch([51200] * count))
+    cores = [SimpleNamespace(scheduler=real_scheduler(), prefill_schedule_interval=1)
+             for _ in batches]
+    throttle = port._track_dp_step(DPEngineCoreProc._should_throttle_prefills)
+    share = 8192 // max(map(len, batches))
+    peer_decode = (51200 + share - 1) // share
+    for tick in range(peer_decode + delay + 1):
+        for rank, core in enumerate(cores):
+            # Dummy passes skip schedule() but still advance the DP clock.
+            arrival = delay if rank == 7 else 0
+            if tick < arrival:
+                continue
+            if tick == arrival:
+                for req in batches[rank]:
+                    core.scheduler.add_request(req)
+            core.step_counter = tick
+            tokens = core.scheduler.schedule(throttle(core)).total_num_scheduled_tokens
+            if tick >= peer_decode:
+                if rank == 7:
+                    assert 0 < tokens <= 1024
+                else:
+                    assert tokens == 6 * len(batches[rank])
+            elif tick == arrival:
+                assert tokens > 1024
+
+
+@pytest.mark.parametrize("pressure", ["initial", "mid_wave"])
+def test_high_kv_mixed_idle_wave(monkeypatch, pressure):
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+    batches = asyncio.run(_route_idle_batch([32] + [51200] * 15, pressure=pressure))
+    assert max(map(len, batches)) == 3 and not batches[7]
+    ranks = [real_scheduler() for _ in batches]
+    for scheduler, batch in zip(ranks, batches):
+        for req in batch:
+            scheduler.add_request(req)
+    for step in range(20):
+        outputs = [s.schedule() for s in ranks]
+        assert outputs[0].num_scheduled_tokens["int0"] == (6 if step else 32)
+        if step:
+            assert max(o.total_num_scheduled_tokens for o in outputs) <= 1024
+
+
+@pytest.mark.parametrize("budget", [8192, 7168, 6144])
+@pytest.mark.parametrize("count", [25, 32])
+def test_idle_actual_step_budget(monkeypatch, count, budget):
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+    batches = asyncio.run(_route_idle_batch([51200] * count, budget))
+    share = budget // 4
+    for batch in (batches[0], batches[-1]):
+        scheduler = real_scheduler()
+        scheduler.max_num_scheduled_tokens = budget
+        scheduler.scheduler_config.max_num_scheduled_tokens = budget
+        for req in batch:
+            scheduler.add_request(req)
+        first = scheduler.schedule()
+        assert list(first.num_scheduled_tokens.values()) == [share] * len(batch)
+        for step in range(2, 205):
+            output = scheduler.schedule()
+            assert output.total_num_scheduled_tokens <= budget
+            if not scheduler._inflight_prefills:
+                break
+        assert step == (51200 + share - 1) // share
+        assert scheduler.max_num_scheduled_tokens == budget
 
 
 @pytest.mark.parametrize("count,short", [

@@ -29,9 +29,10 @@ _dp_resume = None
 _dp_wake = None
 _dp_sleep = None
 _dp_output = None
+_dp_throttle = None
 _IDLE_PREFILL = "_hcu_dsv4_idle_prefill"
 _IDLE_EPOCH = "_hcu_dsv4_idle_epoch"
-_IDLE_STEPS = "_hcu_dsv4_idle_steps"
+_IDLE_WINDOW = "_hcu_dsv4_idle_window"
 
 
 def _uses_decode_scheduler(cfg):
@@ -58,23 +59,32 @@ def _idle_scheduler(engine):
     return sched
 
 
-def _idle_rank_depth(engine, count, shortest, longest, *, allow_partial=False):
-    """Maximum local depth of an idle wave with compatible prompt lengths."""
+def _step_budget(sched):
+    scheduled = getattr(sched, "max_num_scheduled_tokens", None)
+    return min(sched.max_num_batched_tokens, scheduled or sched.max_num_batched_tokens)
+
+
+def _idle_rank_depth(engine, count, shortest, longest, *, allow_partial=False, dispatch=False):
+    """Coalescing needs matching step counts. Dispatch can use a common prefix."""
     sched = _idle_scheduler(engine)
     if not count or sched is None:
         return 0
     ranks = len(engine.engine_core.core_engines)
-    # Uneven rank depths or dissimilar prompt lengths can leave one rank
-    # running HT after a peer has started decoding. Keep small chunks there.
-    # A partial wave (e.g. 9 of 16 ADDs) may still fill all ranks.
-    # Only a full wave can use the fast path without a step limit.
-    if count > ranks and count % ranks and not allow_partial:
+    if count > ranks and count % ranks and not (allow_partial or dispatch):
         return 0
     depth = (count + ranks - 1) // ranks
     if depth > sched.max_num_seqs:
         return 0
-    share = sched.max_num_batched_tokens // depth
-    if (shortest <= 2 * sched.long_prefill_token_threshold or share <= 0
+    share = _step_budget(sched) // depth
+    if share <= 0 or shortest <= 0:
+        return 0
+    if dispatch:
+        # Do not make short prompts wait for peers. Once gathered, a short
+        # or near-boundary batch can still use full steps until first decode.
+        if longest - shortest <= share:
+            return depth
+        return 0
+    if (shortest <= 2 * sched.long_prefill_token_threshold
             or (shortest - 1) // share != (longest - 1) // share):
         return 0
     return depth
@@ -157,26 +167,24 @@ class _IdleBurst:
             return
         client = self.engine.engine_core
         ranks = len(client.core_engines)
-        uneven = self.count > ranks and self.count % ranks != 0
-        self.rank_depth = _idle_rank_depth(
-            self.engine, self.count, self.shortest, self.longest, allow_partial=True)
-        if not self.rank_depth:
-            # Incompatible lengths give no safe common prefill interval.
-            self.unbalanced = self.count > 2 * ranks
-        elif not _exact_routing_available(client) or (
-                uneven and not hasattr(client, "call_utility_all_async")):
+        if not _exact_routing_available(client):
+            # Native KV-aware routing may overload a rank even for <=16
+            # arrivals. The request count alone cannot establish balance.
             self.unbalanced = True
-            self.rank_depth = 0
+        else:
+            tracked = hasattr(client, "call_utility_all_async")
+            self.rank_depth = _idle_rank_depth(
+                self.engine, self.count, self.shortest, self.longest, dispatch=tracked)
+            # Without a shared window, even a small mixed batch can land
+            # on fewer ranks if the KV snapshot changes between ADDs.
+            self.unbalanced = not self.rank_depth
         if self.rank_depth and hasattr(client, "call_utility_all_async"):
             self.epoch = getattr(client, "_dsv4_next_epoch", 0) + 1
             client._dsv4_next_epoch = client._dsv4_idle_epoch = self.epoch
-            budget = sched.max_num_batched_tokens
-            client._dsv4_idle_steps = None
-            if uneven:
-                # Both depths use the heavier rank's per-prompt share.
-                # Never extend HT past the earliest possible decode step.
-                share = budget // self.rank_depth
-                client._dsv4_idle_steps = 1 + (self.shortest - 1) // share
+            # Send facts, not a predicted step count. The actual scheduler
+            # budget may be smaller than the configured batch capacity.
+            client._dsv4_idle_window = (max(1, self.count // ranks), self.shortest)
+            budget = _step_budget(sched)
             if self.longest * self.rank_depth > budget:
                 client._dsv4_renewal = asyncio.create_task(_maintain_idle(self.engine, self.epoch))
         self._finish()
@@ -392,6 +400,20 @@ async def _utility(client, method, *args):
         pending.clear()
 
 
+def _track_dp_step(throttle):
+    from .dsv4_scheduler import DSV4DecodeScheduler
+
+    @wraps(throttle)
+    def before_schedule(core):
+        # v0.33 advances this counter even on ranks executing dummy
+        # batches, which bypass Scheduler.schedule() entirely.
+        if isinstance(core.scheduler, DSV4DecodeScheduler):
+            core.scheduler._dp_step = core.step_counter
+        return throttle(core)
+
+    return before_schedule
+
+
 def _renew_idle(core, epoch):
     core.scheduler.renew_idle(epoch)
 
@@ -517,7 +539,7 @@ def _send_with_idle_depth(send):
         if epoch and not _idle_depth:
             _end_idle_wave(client, epoch)
         if _idle_fallback or _idle_depth or (
-                extra and (_IDLE_PREFILL in extra or _IDLE_EPOCH in extra or _IDLE_STEPS in extra)
+                extra and (_IDLE_PREFILL in extra or _IDLE_EPOCH in extra or _IDLE_WINDOW in extra)
                 and _uses_decode_scheduler(client.vllm_config)):
             # Never mutate caller-owned parameters or the output processor's copy.
             request = copy(request)
@@ -525,7 +547,7 @@ def _send_with_idle_depth(send):
             clean = dict(extra or {})
             clean.pop(_IDLE_PREFILL, None)
             clean.pop(_IDLE_EPOCH, None)
-            clean.pop(_IDLE_STEPS, None)
+            clean.pop(_IDLE_WINDOW, None)
             if _idle_fallback:
                 # Native routing may put 3+ prompts on one rank. Omitting
                 # the hint alone would enable the ordinary wide-batch budget.
@@ -534,8 +556,8 @@ def _send_with_idle_depth(send):
                 clean[_IDLE_PREFILL] = _idle_depth
                 if epoch:
                     clean[_IDLE_EPOCH] = epoch
-                    if steps := getattr(client, "_dsv4_idle_steps", None):
-                        clean[_IDLE_STEPS] = steps
+                    if window := getattr(client, "_dsv4_idle_window", None):
+                        clean[_IDLE_WINDOW] = window
             request.sampling_params.extra_args = clean or None
         # Parallel sampling children and ongoing streaming updates bypass
         # the ordinary pending map. Order their sends before pause/sleep.
@@ -1012,6 +1034,7 @@ def check_health():
         from vllm.v1.engine.core import DPEngineCoreProc
         if (getattr(DPEngineCoreProc, "dsv4_admission_policy", None) is not _core_admission
                 or getattr(DPEngineCoreProc, "dsv4_expire_idle", None) is not _expire_idle
+                or DPEngineCoreProc._should_throttle_prefills is not _dp_throttle
                 or DPLBAsyncMPClient._ensure_output_queue_task is not _dp_output
                 or DPLBAsyncMPClient.get_core_engine_for_request is not _dp_route
                 or getattr(DPEngineCoreProc, "dsv4_renew_idle", None) is not _renew_idle
@@ -1033,7 +1056,7 @@ def check_health():
 
 def activate(context):
     global _dp_route, _dp_add, _dp_submit, _dp_send, _dp_abort
-    global _dp_pause, _dp_resume, _dp_wake, _dp_sleep, _dp_output
+    global _dp_pause, _dp_resume, _dp_wake, _dp_sleep, _dp_output, _dp_throttle
     if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("V4 decode must be explicitly selected")
     if (dsv4_prefill.ENTRY in context.requested_extensions
@@ -1061,6 +1084,8 @@ def activate(context):
             DPEngineCoreProc.dsv4_admission_policy = _core_admission
             DPEngineCoreProc.dsv4_expire_idle = _expire_idle
             DPEngineCoreProc.dsv4_renew_idle = _renew_idle
+            _dp_throttle = _track_dp_step(DPEngineCoreProc._should_throttle_prefills)
+            DPEngineCoreProc._should_throttle_prefills = _dp_throttle
             _dp_output = _track_utility_results(DPLBAsyncMPClient._ensure_output_queue_task)
             DPLBAsyncMPClient._ensure_output_queue_task = _dp_output
             _dp_submit = _track_fanout(AsyncLLM.add_request)

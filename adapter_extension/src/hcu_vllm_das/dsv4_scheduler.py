@@ -12,7 +12,7 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import PriorityRequestQueue
 
-from .dsv4_decode import _IDLE_EPOCH, _IDLE_LEASE_SECONDS, _IDLE_PREFILL, _IDLE_STEPS
+from .dsv4_decode import _IDLE_EPOCH, _IDLE_LEASE_SECONDS, _IDLE_PREFILL, _IDLE_WINDOW
 
 
 def _waiting_prefix(queue):
@@ -64,7 +64,13 @@ class DSV4DecodeScheduler(AsyncScheduler):
         depth = params.extra_args.get(_IDLE_PREFILL)
         # An explicitly selected scheduler can run without the frontend
         # hook. In that case no request can carry a trusted depth.
-        if type(depth) is not int or not self._idle_hints_enabled:
+        if type(depth) is not int or depth < 1 or not self._idle_hints_enabled:
+            return 0
+        window = params.extra_args.get(_IDLE_WINDOW)
+        if window is not None and (
+                not isinstance(window, (tuple, list)) or len(window) != 2
+                or type(window[0]) is not int or not 1 <= window[0] <= depth
+                or depth - window[0] > 1 or type(window[1]) is not int or window[1] <= 0):
             return 0
         epoch = params.extra_args.get(_IDLE_EPOCH)
         if epoch is not None and (type(epoch) is not int or epoch <= self._dsv4_expired_epoch):
@@ -73,6 +79,7 @@ class DSV4DecodeScheduler(AsyncScheduler):
 
     _dsv4_expired_epoch = 0
 
+    _dp_step = 0
     _lease_epoch = 0
     _lease_until = 0.0
 
@@ -95,7 +102,7 @@ class DSV4DecodeScheduler(AsyncScheduler):
         # an unbounded backlog looking for metadata on ordinary traffic.
         limit = self.scheduler_config.max_num_seqs
         aligned = aligned and depth <= limit
-        step_limit = share = None
+        window = None
         wave = chain(self._inflight_prefills, _waiting_prefix(self.waiting))
         for req in islice(wave, limit):
             params = req.sampling_params
@@ -106,12 +113,12 @@ class DSV4DecodeScheduler(AsyncScheduler):
                     aligned = False
                 epoch = max(epoch or 0, tag)
             expected = self._idle_depth(req)
-            steps = extra.get(_IDLE_STEPS) if extra else None
-            if type(steps) is int and steps > 0 and expected:
-                # Uneven waves have exactly two possible local depths.
-                step_limit = min(step_limit or steps, steps)
-                share = self.scheduler_config.max_num_batched_tokens // expected
-                if depth not in (expected, expected - 1):
+            layout = extra.get(_IDLE_WINDOW) if extra else None
+            if expected and layout:
+                metadata = (expected, *layout)
+                if window is None:
+                    window = metadata
+                if window != metadata or not layout[0] <= depth <= expected:
                     aligned = False
             elif expected != depth or (chunks and tag is None):
                 aligned = False
@@ -123,9 +130,17 @@ class DSV4DecodeScheduler(AsyncScheduler):
             self._lease_epoch = epoch
             self._lease_until = now + _IDLE_LEASE_SECONDS
             self._lease_steps = 0
-        if aligned and step_limit is not None:
-            self._lease_steps += 1
-            aligned = self._lease_steps <= step_limit
+        share = None
+        if aligned and window is not None:
+            expected, _, shortest = window
+            budget = min(self.scheduler_config.max_num_batched_tokens,
+                         self.max_num_scheduled_tokens)
+            share = budget // expected
+            # Compare against both local grants and the global DP clock.
+            # A late rank must not start counting from its first real ADD.
+            self._lease_steps = max(self._lease_steps, self._dp_step) + 1
+            aligned = (share >= 1 + self.num_spec_tokens
+                       and (self._lease_steps - 1) * share < shortest)
         if not aligned or now >= self._lease_until:
             # A missing ADD may still arrive after this rank has started a
             # small chunk. Matching the depth later cannot undo that skew.
@@ -142,8 +157,8 @@ class DSV4DecodeScheduler(AsyncScheduler):
         depth = self._idle_depth(head)
         if depth <= 2:
             return False
-        minimum = depth - int(_IDLE_STEPS in head.sampling_params.extra_args)
-        return waiting < minimum
+        window = head.sampling_params.extra_args.get(_IDLE_WINDOW)
+        return waiting < (window[0] if window else depth)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         config = self.scheduler_config
