@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Add HCU INT8 and SlimQuant unquantized PLE CPU storage support.
 
-The vLLM snapshot used by HCU still constructs the AMD Qwen4Exp PLE table as
+The vLLM snapshot used by HCU still constructs the HCU Qwen4Exp PLE table as
 an unquantized ``PLEVocabParallelEmbedding``.  This patch keeps that model
 implementation intact and replaces only the module-local PLE storage class
 and its shard loader at worker startup.
@@ -22,6 +22,7 @@ INT8 storage so their per-shard ``weight_scale`` entries load correctly.
 from __future__ import annotations
 
 import functools
+import importlib
 import os
 import re
 from types import ModuleType
@@ -49,7 +50,6 @@ from vllm_hcu.models.qwen4_exp.engram import cpu_offload_enabled
 
 logger = init_logger(__name__)
 
-from ..._diagnostics import import_target
 from ._common import (
     PatchCompatibilityError,
     require_callable,
@@ -66,7 +66,7 @@ def tensor_model_parallel_all_reduce(tensor):
 
 
 TARGET_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
-REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.ple_layer"
+REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.amd.ple_layer"
 PATCH_ID = "worker.core_fix.qwen4_exp.ple_int8"
 TARGETS = (
     f"{TARGET_MODULE}.PLEVocabParallelEmbedding",
@@ -742,7 +742,7 @@ def apply_to_module(module: ModuleType) -> bool:
 
 def apply(module: ModuleType | None = None) -> bool:
     if module is None:
-        module = import_target(TARGET_MODULE)
+        module = importlib.import_module(TARGET_MODULE)
     if module.__name__ not in (TARGET_MODULE, REPLACEMENT_MODULE):
         raise PatchCompatibilityError(
             f"expected module {TARGET_MODULE} or {REPLACEMENT_MODULE}, "
