@@ -136,24 +136,40 @@ def test_int8_ple_invalid_broadcast_drains_before_rejection(
         ple_amd.ple_weight_update(layer, "abort")
 
 
-@pytest.mark.parametrize("producer", [True, False])
-def test_slimquant_ple_ipc_preserves_core_method(monkeypatch, producer):
-    from unittest.mock import Mock
-
-    from hcu_vllm_das.slimquant import SlimQuantConfig
+@pytest.mark.parametrize("mode", ["disk", "producer", "consumer"])
+def test_slimquant_ple_explicit_int8(monkeypatch, mode):
+    from hcu_vllm_das import slimquant
     from hcu_vllm_das.strict_preload import host_weights
+    from vllm.models.qwen4_exp.common import ngram_embedding
 
     ns = SimpleNamespace
     cfg = ns(engram_config=ns(cpu_offload=True),
-             load_config=ns(load_format="auto" if producer else "ipc_cache"),
-             model_config=ns(hf_text_config=ns(split_ngram_parts=128)))
-    monkeypatch.setattr(ple, "get_current_vllm_config_or_none", lambda: cfg)
-    monkeypatch.setattr(host_weights, "is_exporting_host_weights", lambda: producer)
-    monkeypatch.setattr(torch, "get_default_device", lambda: torch.device("cpu" if producer else "meta"))
-    q = object.__new__(SlimQuantConfig)
-    q.ngram_modules = ["table"]
-    q.get_embedding_method = Mock()
-    assert ple.from_quant_config(q, "table", "int8", split_ngram_parts=128) is q.get_embedding_method.return_value
-    q.get_embedding_method.assert_called_once_with("table", ple.Qwen4ExpPLEEmbeddingMethod)
+             load_config=ns(load_format="ipc_cache" if mode == "consumer" else "auto"),
+             model_config=ns(hf_text_config=ns(split_ngram_parts=2)))
+    for module in (ple, slimquant):
+        monkeypatch.setattr(module, "get_current_vllm_config_or_none", lambda: cfg)
+    monkeypatch.setattr(host_weights, "is_exporting_host_weights", lambda: mode == "producer")
+    device = torch.device("meta" if mode == "consumer" else "cpu")
+    monkeypatch.setattr(torch, "get_default_device", lambda: device)
+    q = object.__new__(slimquant.SlimQuantConfig)
+    q.packed_modules_mapping = {}
+    q.legacy_format = False
+    q.ignore = []
+    shards = ["table.shard_0", "table.shard_1"]
+    q.ngram_modules = shards
+    method = ple.from_quant_config(q, "table", "int8", split_ngram_parts=2)
+    owner = ple if mode == "disk" else ngram_embedding
+    assert type(method) is owner.Qwen4ExpPLEPerRowEmbeddingMethod
+    assert method.storage_dtype == torch.int8
     with pytest.raises(ValueError, match="shard count mismatch"):
-        ple.from_quant_config(q, "table", "int8", split_ngram_parts=127)
+        ple.from_quant_config(q, "table", "int8", split_ngram_parts=1)
+    for modules, ignore, reason in [
+        (["other.shard_0"], [], "conflicts"),
+        (shards, ["table"], "conflicts"),
+        (shards, shards, "conflicts"),
+        (shards[:1], [], "partially declared"),
+        (shards, shards[:1], "partially ignored"),
+    ]:
+        q.ngram_modules, q.ignore = modules, ignore
+        with pytest.raises(ValueError, match=reason):
+            ple.from_quant_config(q, "table", "int8", split_ngram_parts=2)

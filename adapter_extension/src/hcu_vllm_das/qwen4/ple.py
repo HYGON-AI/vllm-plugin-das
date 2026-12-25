@@ -257,22 +257,28 @@ def from_quant_config(
             from ..strict_preload.host_weights import is_exporting_host_weights
 
             # Strict IPC rebuilds UVA views only for the exact Core method.
-            # Resolve every packed PLE shard through its owning quantizer.
-            if is_exporting_host_weights() or (
+            ipc = is_exporting_host_weights() or (
                 runtime.load_config.load_format == "ipc_cache"
                 and torch.get_default_device().type == "meta"
-            ):
-                if isinstance(quant_config, Qwen4ChannelInt8Config):
-                    return quant_config.get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
-                from ..slimquant import SlimQuantConfig
+            )
+            if ipc and isinstance(quant_config, Qwen4ChannelInt8Config):
+                return quant_config.get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
+            from ..slimquant import SlimQuantConfig
 
-                if type(quant_config) is SlimQuantConfig and quant_config.ngram_modules:
-                    text = runtime.model_config.hf_text_config
-                    if getattr(text, "split_ngram_parts", None) != split_ngram_parts:
-                        raise ValueError("SlimQuant PLE shard count mismatch")
-                    return quant_config.get_embedding_method(
-                        prefix, Qwen4ExpPLEEmbeddingMethod
-                    )
+            if type(quant_config) is SlimQuantConfig and quant_config.ngram_modules:
+                text = runtime.model_config.hf_text_config
+                if getattr(text, "split_ngram_parts", None) != split_ngram_parts:
+                    raise ValueError("SlimQuant PLE shard count mismatch")
+                # Validate the same declarations for disk, export and import.
+                method = quant_config.get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
+                if getattr(method, "storage_dtype", None) != torch.int8:
+                    raise ValueError(f"Explicit INT8 PLE conflicts with SlimQuant shards for {prefix!r}")
+                if ipc:
+                    from vllm.models.qwen4_exp.common import ngram_embedding
+
+                    if type(method) is not getattr(ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod", None):
+                        raise ValueError("SlimQuant IPC requires Core per-row INT8 PLE")
+                    return method
         return Qwen4ExpPLEPerRowEmbeddingMethod(torch.int8)
     if embedding_dtype is not None:
         raise ValueError(
