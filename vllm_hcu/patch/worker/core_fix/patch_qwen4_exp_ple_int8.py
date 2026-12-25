@@ -22,7 +22,6 @@ INT8 storage so their per-shard ``weight_scale`` entries load correctly.
 from __future__ import annotations
 
 import functools
-import importlib
 import os
 import re
 from types import ModuleType
@@ -50,6 +49,7 @@ from vllm_hcu.models.qwen4_exp.engram import cpu_offload_enabled
 
 logger = init_logger(__name__)
 
+from ..._diagnostics import import_target
 from ._common import (
     PatchCompatibilityError,
     require_callable,
@@ -66,7 +66,7 @@ def tensor_model_parallel_all_reduce(tensor):
 
 
 TARGET_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
-REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.amd.ple_layer"
+REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.ple_layer"
 PATCH_ID = "worker.core_fix.qwen4_exp.ple_int8"
 TARGETS = (
     f"{TARGET_MODULE}.PLEVocabParallelEmbedding",
@@ -742,7 +742,7 @@ def apply_to_module(module: ModuleType) -> bool:
 
 def apply(module: ModuleType | None = None) -> bool:
     if module is None:
-        module = importlib.import_module(TARGET_MODULE)
+        module = import_target(TARGET_MODULE)
     if module.__name__ not in (TARGET_MODULE, REPLACEMENT_MODULE):
         raise PatchCompatibilityError(
             f"expected module {TARGET_MODULE} or {REPLACEMENT_MODULE}, "
