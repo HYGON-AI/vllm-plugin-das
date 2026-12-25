@@ -14,6 +14,7 @@ from vllm.platforms.interface import DeviceCapability, Platform, PlatformEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
 from vllm_hcu import _ensure_platform_plugin_ready
+from vllm_hcu.deepseek_v4_runtime import DEEPSEEK_V4_KERNEL_PAGE_SIZE, is_deepseek_v4
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -764,14 +765,11 @@ class HCUPlatform(Platform):
 
         cache_config = getattr(vllm_config, "cache_config", None)
         model_config = getattr(vllm_config, "model_config", None)
-        architectures = set(getattr(model_config, "architectures", ()) or ())
         hf_config = getattr(model_config, "hf_config", None)
         compress_ratios = getattr(hf_config, "compress_ratios", ()) or ()
-        if "DeepseekV4ForCausalLM" in architectures and cache_config is not None:
-            # DeepSeek-V4's sparse MLA and indexer backends require 256-token
-            # kernel blocks. Its compressed cache additionally requires the
-            # manager block to be divisible by every compression ratio.
-            compressor_alignment = 256
+        if cache_config is not None and is_deepseek_v4(vllm_config):
+            # The manager block must also be divisible by every compression ratio.
+            compressor_alignment = DEEPSEEK_V4_KERNEL_PAGE_SIZE
             for ratio in compress_ratios:
                 ratio = int(ratio)
                 if ratio > 1:
@@ -784,7 +782,7 @@ class HCUPlatform(Platform):
                     * compressor_alignment
                 )
                 logger.warning(
-                    "DeepSeek-V4 sparse backends and compressor ratios require "
+                    "DeepSeek-V4/V4.1 sparse backends and compressor ratios require "
                     "a kv cache block size divisible by %d; overriding %d "
                     "with %d.",
                     compressor_alignment,

@@ -4,8 +4,8 @@
 Core has no decoder factory: its constructors resolve three hard-coded global
 names. Reuse the exact reviewed code with private globals containing only those
 name substitutions, preserving defaults/signatures/closures. This avoids copying
-parameter lists or temporarily changing process-global Core symbols. Forward,
-checkpoint loading and runner model-state methods stay native.
+parameter lists or temporarily changing process-global Core symbols. Forward
+and checkpoint loading stay native.
 """
 from __future__ import annotations
 
@@ -253,7 +253,12 @@ _EPLB_OUTER_INIT = _constructor(_OUTER_NATIVE, _REVIEWED[2],
 
 class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
     def get_model_state_cls(self):
-        from ..dsv41.pcp_replay import WindowBalancedModelState, supports_balanced_replay
+        from ..dsv41.pcp_replay import (
+            FixedHTReplayModelState,
+            V41PCPModelState,
+            WindowBalancedModelState,
+            supports_balanced_replay,
+        )
 
         if supports_balanced_replay(self._hcu_pcp_config):
             return WindowBalancedModelState
@@ -262,10 +267,11 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         config = self._hcu_pcp_config
         if (config.additional_config or {}).get(HT_FIXED_CAPACITY_KEY) is True:
             from ..dsv41.w4a8_profile import uses_w4a8_pcp_profile
-            from ..dsv41.pcp_replay import FixedHTReplayModelState
 
             if config.cache_config.swa_bounded_replay and uses_w4a8_pcp_profile(config):
                 return FixedHTReplayModelState
+        if config.parallel_config.prefill_context_parallel_size > 1:
+            return V41PCPModelState
         return super().get_model_state_cls()
 
     def __init__(self, *, vllm_config, prefix=''):
