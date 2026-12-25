@@ -144,7 +144,7 @@ def make_frontend():
     cfg.scheduler_config = SimpleNamespace(
         max_num_queued_reqs=None, max_num_queued_tokens=None, max_num_seqs=64,
         max_num_batched_tokens=8192, long_prefill_token_threshold=512,
-        long_prefill_token_threshold_adaptive=True,
+        enable_chunked_prefill=True, long_prefill_token_threshold_adaptive=True,
         scheduler_cls="hcu_vllm_das.dsv4_scheduler.DSV4DecodeScheduler")
     client = SimpleNamespace(vllm_config=cfg, client_count=1, core_engines=list(range(8)),
                              reqs_in_flight={}, engine_inflight=Counter(),
@@ -891,7 +891,8 @@ def test_cancel_long_recomputes_deadline(monkeypatch, survivor_first, cancel_tas
 
     async def check():
         engine = make_frontend()
-        engine.vllm_config.additional_config["dsv4_decode_grace_ms"] = 0
+        engine.vllm_config.additional_config.update(
+            dsv4_all2all_backend="deepep_auto", dsv4_decode_grace_ms=0)
         loop = asyncio.get_running_loop()
         now = [0.]
         timers = []
@@ -1707,3 +1708,128 @@ def test_abort_settlement_and_rpc_survive_caller_cancel(monkeypatch, sleep):
         client.add_request_async.assert_not_awaited()
 
     asyncio.run(asyncio.wait_for(check(), 2))
+
+
+@pytest.mark.parametrize("lengths, arrivals, expected", [
+    ([32, 51200], [0, 10], 12),
+    ([51200, 32], [0, 10], 12),
+    ([4096, 51200], [0, 10], 12),
+    ([51200, 51200, 32], [0, 5, 10], 60),
+    ([51200, 32], [0, 290], 290),
+    ([51200, 51200, 32, 32], [0, 5, 30, 55], 60),
+    ([51200, 51200, 32], [0, 5, 290], 290),
+    ([51200, 51200], [0, 10], 310),
+    ([51200] * 9, [0] * 9, 300),
+    ([51200] * 16, [0] * 9 + [290] * 7, 590),
+])
+def test_idle_quiet_window_requires_compatible_prompts(monkeypatch, lengths, arrivals, expected):
+    async def check():
+        engine = make_frontend()
+        engine.vllm_config.additional_config.update(
+            dsv4_all2all_backend="deepep_auto", dsv4_decode_grace_ms=0)
+        now, timers, tasks = [0.0], [], []
+        loop = asyncio.get_running_loop()
+
+        def arm(when, callback, *args, **kwargs):
+            handle = asyncio.TimerHandle(when, callback, args, loop)
+            timers.append((when, callback, handle))
+            return handle
+
+        def next_timer():
+            return min((t for t in timers if not t[2].cancelled()), key=lambda t: t[0])
+
+        def fire():
+            entry = next_timer()
+            timers.remove(entry)
+            when, callback, _ = entry
+            now[0] = max(now[0], when)
+            callback()
+
+        with monkeypatch.context() as clock:
+            clock.setattr(loop, "time", lambda: now[0])
+            clock.setattr(loop, "call_at", arm)
+            for i, (length, arrival) in enumerate(zip(lengths, arrivals)):
+                while any(not t[2].cancelled() and t[0] <= arrival / 1000 for t in timers):
+                    fire()
+                now[0] = arrival / 1000
+                tasks.append(asyncio.create_task(engine.add(*make_request(i, length))))
+                await asyncio.sleep(0)
+            batch = engine._dsv4_idle_burst
+            while not batch.ready.is_set():
+                fire()
+            assert now[0] == pytest.approx(expected / 1000)
+            assert not any(not t[2].cancelled() for t in timers)
+        await asyncio.gather(*tasks)
+        sent = engine.engine_core.add_request_async.await_args_list
+        assert len(sent) == len(lengths)
+        depth = {2: 1, 16: 2}.get(len(lengths), 0) if min(lengths) == 51200 else 0
+        assert all(call.kwargs["_idle_depth"] == depth for call in sent)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("failures", [1, 2, 3])
+def test_idle_expiry_retries_original_epoch(monkeypatch, failures):
+    from hcu_vllm_das.dsv4_decode import _IDLE_EPOCH, _end_idle_wave, _expire_idle
+
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+
+    async def check():
+        client = make_frontend().engine_core
+        client.reqs_in_flight["int0"] = 0
+        client._dsv4_idle_epoch = 1
+        ranks = [real_scheduler() for _ in range(8)]
+        for scheduler in ranks:
+            enqueue_prompts(scheduler, 51200, depth=1)
+            scheduler.requests["int0"].sampling_params.extra_args[_IDLE_EPOCH] = 1
+            assert scheduler.schedule().total_num_scheduled_tokens == 8192
+        attempts = []
+
+        async def notify(name, epoch):
+            assert name == "dsv4_expire_idle"
+            attempts.append(epoch)
+            for rank, scheduler in enumerate(ranks):
+                if rank or len(attempts) > failures:
+                    _expire_idle(SimpleNamespace(scheduler=scheduler), epoch)
+            if len(attempts) <= failures:
+                raise RuntimeError("rank 0 failed")
+
+        client.call_utility_all_async = notify
+        _end_idle_wave(client, 1)
+        assert client._dsv4_idle_epoch is None
+        client._dsv4_idle_epoch = 2
+        await asyncio.gather(*client._dsv4_notifications)
+        assert attempts == [1] * min(3, failures + 1)
+        assert client._dsv4_idle_epoch == 2
+        assert not client._dsv4_notifications
+        budgets = [s.schedule().total_num_scheduled_tokens for s in ranks]
+        assert budgets == [8192 if failures == 3 else 1024] + [1024] * 7
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("disabled", ["auto", "adaptive", "chunked", "threshold", "connector"])
+def test_no_long_quiet_period_without_acceleration(monkeypatch, disabled):
+    from hcu_vllm_das.dsv4_decode import _IdleBurst
+
+    engine = make_frontend()
+    cfg = engine.vllm_config
+    if disabled != "auto":
+        cfg.additional_config["dsv4_all2all_backend"] = "deepep_auto"
+    cfg.scheduler_config.enable_chunked_prefill = disabled != "chunked"
+    cfg.scheduler_config.long_prefill_token_threshold_adaptive = disabled != "adaptive"
+    if disabled == "threshold":
+        cfg.scheduler_config.long_prefill_token_threshold = 0
+    if disabled == "connector":
+        cfg.kv_transfer_config = SimpleNamespace(kv_connector="DecodeBenchConnector")
+    timers = []
+    loop = SimpleNamespace(time=lambda: 0., call_later=lambda *args: timers.append(args),
+                           call_at=lambda *args: timers.append(args))
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
+    burst = engine._dsv4_idle_burst = _IdleBurst(engine)
+    burst.count = 1
+    burst.shortest = burst.longest = 51200
+    delay, check = timers.pop()
+    assert delay == 0.012
+    check()
+    assert burst.ready.is_set() and not timers and not burst.rank_depth

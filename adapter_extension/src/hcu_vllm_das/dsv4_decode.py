@@ -36,7 +36,7 @@ def _uses_decode_scheduler(cfg):
     return cls == "hcu_vllm_das.dsv4_scheduler.DSV4DecodeScheduler"
 
 
-def _idle_rank_depth(engine, count, shortest, longest):
+def _idle_rank_depth(engine, count, shortest, longest, *, allow_partial=False):
     """Only accelerate an idle wave that can finish prefill in lockstep."""
     if not count or engine.engine_core.reqs_in_flight:
         return 0
@@ -44,14 +44,17 @@ def _idle_rank_depth(engine, count, shortest, longest):
     if not use_auto(cfg) or cfg.kv_transfer_config is not None:
         return 0
     sched = cfg.scheduler_config
-    if not _uses_decode_scheduler(cfg) or not sched.long_prefill_token_threshold_adaptive:
+    if (not _uses_decode_scheduler(cfg) or not sched.long_prefill_token_threshold_adaptive
+            or not sched.enable_chunked_prefill or sched.long_prefill_token_threshold <= 0):
         return 0
     ranks = len(engine.engine_core.core_engines)
     # Uneven rank depths or dissimilar prompt lengths can leave one rank
     # running HT after a peer has started decoding. Keep small chunks there.
-    if count > ranks and count % ranks:
+    # A partial wave (e.g. 9 of 16 ADDs) may still fill all ranks.
+    # Only the final dispatch requires an exactly balanced wave.
+    if count > ranks and count % ranks and not allow_partial:
         return 0
-    depth = max(1, count // ranks)
+    depth = (count + ranks - 1) // ranks
     if depth > sched.max_num_seqs:
         return 0
     share = sched.max_num_batched_tokens // depth
@@ -77,6 +80,7 @@ class _IdleBurst:
         self._arrivals = {}
         self.shortest = self.longest = 0
         self.rank_depth = 0
+        self._waiting_for_peers = False
         self.epoch = None
         self.residents = frozenset(residents)
         loop = asyncio.get_running_loop()
@@ -91,6 +95,10 @@ class _IdleBurst:
         else:
             self._timer = loop.call_later(min(0.012, window), self._check)
 
+    def _can_wait_for_peers(self) -> bool:
+        return self.longest > 1024 and _idle_rank_depth(
+            self.engine, self.count, self.shortest, self.longest, allow_partial=True) > 0
+
     def _check(self):
         if self.ready.is_set():  # A pause already released this burst.
             return
@@ -98,13 +106,14 @@ class _IdleBurst:
         # before their peers. Don't start a large HT step on that partial
         # wave and leave the other ranks to trickle through LL during decode.
         loop = asyncio.get_running_loop()
-        if self.count and self.longest > 1024:
+        if self._can_wait_for_peers():
             # Tokenization of long prompts can span multiple renderer
             # batches. Scale the quiet period with prompt size, with a
             # hard deadline from the first arrival even under steady load.
             windows = min(5, (self.longest + 8191) // 8192)
             deadline = min(self.idle_limit, self.last_arrival + windows * 0.060)
             if loop.time() < deadline:
+                self._waiting_for_peers = True
                 self._timer = loop.call_at(deadline, self._check)
                 return
         elif self.count > 2:
@@ -147,6 +156,7 @@ class _IdleBurst:
         # contribute to either the quiet period or the rank-depth hint.
         if self._timer is not None:
             self._timer.cancel()
+        self._waiting_for_peers = False
         arrivals = self._arrivals.values()
         self.shortest = min(n for n, _ in arrivals)
         self.longest = max(n for n, _ in arrivals)
@@ -168,6 +178,16 @@ class _IdleBurst:
         self._arrivals[id(queue)] = (tokens, self.last_arrival)
         self.count += 1
         self.tokens += tokens
+        if self._waiting_for_peers and not self._can_wait_for_peers():
+            # A short or incompatible arrival can invalidate a timer that
+            # is already armed for hundreds of ms. Return to the original
+            # short window, never start a fresh quiet period on this ADD.
+            self._waiting_for_peers = False
+            if self._timer is not None:
+                self._timer.cancel()
+            when = self.deadline if self.count > 2 else self.last_arrival
+            self._timer = asyncio.get_running_loop().call_at(
+                max(self.last_arrival, when), self._release)
         # Abort produces a terminal output. Wake the caller immediately,
         # leaving that output in the collector for generate() to consume.
         released = asyncio.create_task(self.ready.wait())
@@ -273,18 +293,26 @@ def _expire_idle(core, epoch):
 
 
 def _end_idle_wave(client, epoch):
-    # A new ADD can land on any rank. Notify once per overlapping wave,
-    # without delaying ADD or introducing a collective on each decode step.
+    # Close the wave immediately. The notification task owns its epoch
+    # until acknowledged or exhausted, independently of later ADDs.
     client._dsv4_idle_epoch = None
     if not client.reqs_in_flight:
         return
 
     async def notify():
-        try:
-            await client.call_utility_all_async("dsv4_expire_idle", epoch)
-        except Exception:
-            from vllm.v1.engine.async_llm import logger
-            logger.warning("Failed to expire DP idle prefill hint", exc_info=True)
+        # The all-rank RPC reports an aggregate failure. Replaying the
+        # same epoch is safe because each Core only raises its watermark.
+        for attempt in range(3):
+            try:
+                await client.call_utility_all_async("dsv4_expire_idle", epoch)
+                return
+            except Exception:
+                if attempt == 2:
+                    from vllm.v1.engine.async_llm import logger
+                    logger.warning("Failed to expire DP idle epoch %d after 3 attempts",
+                                   epoch, exc_info=True)
+                    return
+                await asyncio.sleep(0 if attempt == 0 else 0.010)
 
     tasks = getattr(client, "_dsv4_notifications", None)
     if tasks is None:
