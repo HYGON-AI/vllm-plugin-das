@@ -561,8 +561,8 @@ def test_external_depth_never_reaches_scheduler(monkeypatch, path, depth):
         request = args[0]
         request.priority = int(path == "priority")
         request.resumable = path == "stream"
-        from hcu_vllm_das.dsv4_decode import _IDLE_EPOCH
-        original = {_IDLE_PREFILL: depth, _IDLE_EPOCH: 99, "keep": 42}
+        from hcu_vllm_das.dsv4_decode import _IDLE_EPOCH, _IDLE_STEPS
+        original = {_IDLE_PREFILL: depth, _IDLE_EPOCH: 99, _IDLE_STEPS: 12, "keep": 42}
         request.sampling_params.extra_args = original.copy()
         if path == "live":
             client.reqs_in_flight["other"] = 1
@@ -1403,7 +1403,7 @@ def real_scheduler(threshold=512, *, chunked=True, bench=False):
         runner_type="generate", is_diffusion=False, return_sampling_mask=False)
     cfg.is_mm_encoder_only = False
     cfg.observability_config.kv_cache_metrics = False
-    cfg.cache_config.num_gpu_blocks = 16384
+    cfg.cache_config.num_gpu_blocks = 32768
     cfg.cache_config.enable_prefix_caching = False
     cfg.cache_config.enable_mamba_shared_prefix_checkpoint = False
     cfg.ec_manager_config.get_encoder_cache_manager_obj.return_value = None
@@ -1414,7 +1414,7 @@ def real_scheduler(threshold=512, *, chunked=True, bench=False):
     cfg.speculative_config.use_eagle_block_drop.return_value = False
     cfg.speculative_config.needs_eagle_block_drop.return_value = False
     spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
-    kv = KVCacheConfig(16384, [], [KVCacheGroupSpec(["layer"], spec)])
+    kv = KVCacheConfig(cfg.cache_config.num_gpu_blocks, [], [KVCacheGroupSpec(["layer"], spec)])
     scheduler = DSV4DecodeScheduler(cfg, kv, None, block_size=16, hash_block_size=16)
     if bench:
         from vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector import (
@@ -2102,7 +2102,162 @@ def test_parent_submission_precedes_control(sleep, mode, outcome):
     asyncio.run(asyncio.wait_for(check(), 3))
 
 
-@pytest.mark.parametrize("depth", [2, 4])
+@pytest.mark.parametrize("depth", [2, 4, 8])
+def test_short_prompt_interrupts_busy_wave(monkeypatch, depth):
+    from vllm.v1.request import Request
+    from hcu_vllm_das.dsv4_decode import _IDLE_EPOCH
+
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+    scheduler = real_scheduler()
+    enqueue_prompts(scheduler, *([51200] * depth), depth=depth)
+    for req in scheduler.waiting:
+        req.sampling_params.extra_args[_IDLE_EPOCH] = 1
+    assert scheduler.schedule().total_num_scheduled_tokens == 8192
+    short = make_request(99, 32)[0]
+    scheduler.add_request(Request.from_engine_core_request(short, block_hasher=None))
+    for step in range(2, 102):
+        output = scheduler.schedule()
+        if "int99" in output.num_scheduled_tokens:
+            break
+    assert step == 2
+    assert output.num_scheduled_tokens["int99"] == 32
+    if depth == 2:
+        assert output.num_scheduled_tokens == {"int0": 496, "int1": 496, "int99": 32}
+    assert len(output.num_scheduled_tokens) == depth + 1
+    assert output.total_num_scheduled_tokens <= 1024
+    for _ in range(10):
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens["int99"] == 6
+        assert len(output.num_scheduled_tokens) == depth + 1
+        assert output.total_num_scheduled_tokens <= 1024
+
+
+@pytest.mark.parametrize("count,short", [
+    (9, False), (17, False), (23, False), (25, False), (31, False),
+    (33, False), (63, False), (25, True)])
+def test_uneven_idle_wave_stops_ht_before_decode(monkeypatch, count, short):
+    from vllm.v1.engine.core_client import DPLBAsyncMPClient
+    from vllm.v1.request import Request
+    from hcu_vllm_das.dsv4_decode import _single_client_route
+
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+
+    async def check():
+        engine = make_frontend()
+        engine.vllm_config.additional_config.update(
+            dsv4_all2all_backend="deepep_auto", dsv4_idle_burst_ms=1)
+        client = engine.engine_core
+        client.streaming_reqs = set()
+        client.eng_start_index = 0
+        client.call_utility_all_async = AsyncMock()
+        route = _single_client_route(DPLBAsyncMPClient.get_core_engine_for_request)
+        ranks = [real_scheduler() for _ in range(8)]
+
+        async def send(req):
+            rank = route(client, req)
+            ranks[rank].add_request(Request.from_engine_core_request(req, block_hasher=None))
+
+        bind_dispatch(client).side_effect = send
+        requests = [make_request(i, 32 if short and i == 0 else 51200) for i in range(count)]
+        await asyncio.gather(*(engine.add(*args) for args in requests))
+        low = count // 8
+        assert list(client.engine_inflight.values()) == [
+            low + int(i < count % 8) for i in range(8)]
+        for iteration in range(410):
+            decoding = [len(s.running) - len(s._inflight_prefills) for s in ranks]
+            tokens = [s.schedule().total_num_scheduled_tokens for s in ranks]
+            if iteration == 0 and not short:
+                assert min(tokens) > 1024
+            if any(decoding):
+                assert max(tokens) <= 1024, (decoding, tokens)
+            if sum(decoding) == count:
+                break
+        assert sum(decoding) == count
+        if not short:
+            # Keep the time to last prefill at the native heavier rank's
+            # step count. A long tail of small chunks also fails this test.
+            share = 8192 // (low + 1)
+            assert iteration == (51200 + share - 1) // share
+
+    asyncio.run(check())
+
+
+def test_priority_scan_avoids_copying_backlog(monkeypatch):
+    from vllm.v1.core.sched.request_queue import PriorityRequestQueue
+
+    class Heap(list):
+        def __getitem__(self, key):
+            assert not isinstance(key, slice), "priority backlog copied"
+            return super().__getitem__(key)
+
+    scheduler = real_scheduler()
+    enqueue_prompts(scheduler, *([32] * 256))
+    queue = PriorityRequestQueue()
+    queue._heap = Heap()
+    for req in scheduler.waiting:
+        queue.add_request(req)
+    scheduler.waiting = queue
+    monkeypatch.setattr(AsyncScheduler, "schedule", lambda self, throttle: None)
+    scheduler.schedule()
+    assert len(queue) == 256
+
+
+@pytest.mark.parametrize("block", ["send", "reply", "sibling_error"])
+def test_utility_timeout_reclaims_only_owned_calls(monkeypatch, block):
+    from vllm.v1.engine.core_client import DPLBAsyncMPClient, _process_utility_output
+    from hcu_vllm_das import dsv4_decode as port
+
+    monkeypatch.setattr(port, "_UTILITY_TIMEOUT", 0.02)
+
+    async def check():
+        client = make_frontend().engine_core
+        client.client_index = 0
+        client.utility_results = {}
+        client.resources = SimpleNamespace(output_queue_task=None)
+        client._ensure_output_queue_task = port._track_utility_results(
+            lambda self: setattr(self.resources, "output_queue_task", True)).__get__(client)
+        if block != "send":
+            client._ensure_output_queue_task()
+        client._call_utility_async = DPLBAsyncMPClient._call_utility_async.__get__(client)
+        client.call_utility_all_async = DPLBAsyncMPClient.call_utility_all_async.__get__(client)
+        client.encoder = SimpleNamespace(encode=lambda message: message)
+        unrelated = asyncio.get_running_loop().create_future()
+        client.utility_results[123] = unrelated
+        late = []
+
+        def reply(call_id):
+            data = SimpleNamespace(call_id=call_id, failure_message=None,
+                                   result=SimpleNamespace(result="running"))
+            _process_utility_output(data, client.utility_results)
+
+        async def send(message, engine):
+            call_id = message[2]
+            if engine == 7:
+                late.append(call_id)
+                if block != "reply":
+                    await asyncio.Event().wait()
+            elif block == "sibling_error" and engine == 0:
+                raise RuntimeError("rank failed")
+            else:
+                reply(call_id)
+
+        client._send_input_message = send
+        expected = RuntimeError if block == "sibling_error" else TimeoutError
+        for _ in range(3):
+            with pytest.raises(expected):
+                await port._utility(client, "dsv4_admission_policy")
+        assert len(late) == 3
+        assert len(client.utility_results) == 1
+        for call_id in late:
+            reply(call_id)
+        assert client.utility_results == {123: unrelated} and not unrelated.done()
+        reply(123)
+        assert await unrelated == "running"
+
+    asyncio.run(asyncio.wait_for(check(), 2))
+
+
+@pytest.mark.parametrize("depth", [2, 4, 8])
 def test_late_idle_add_cannot_restore_ht(monkeypatch, depth):
     from vllm.v1.request import Request
     from hcu_vllm_das.dsv4_decode import _IDLE_EPOCH, _IDLE_PREFILL
@@ -2118,9 +2273,11 @@ def test_late_idle_add_cannot_restore_ht(monkeypatch, depth):
     for rank in ranks:
         for i in range(depth - int(rank is ranks[-1])):
             submit(rank, i)
-    if depth > 2:
-        assert ranks[-1].schedule().total_num_scheduled_tokens == 0
+    # A dummy step on the lagging rank still advances every other rank.
     first = [rank.schedule().total_num_scheduled_tokens for rank in ranks]
+    assert first[:-1] == [8192] * 7
+    if depth > 2:
+        assert first[-1] == 0
     submit(ranks[-1], depth - 1)
     assert first[-1] <= 1024
     for _ in range((51200 * depth + 8191) // 8192):
