@@ -198,6 +198,16 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
 class HcuGlm5NextKpool(native.SparseAttnIndexerKpool):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        from .glm_pd_profile import pd_role
+        self._pd_forward = None
+        if (pd_role(native.get_current_vllm_config_or_none()) and _device_architecture() == "gfx938"
+                and optional_custom_ops_allowed()):
+            import os
+            if (os.getenv("VLLM_HCU_INDEXER_KCACHE_LAYOUT") != "normal"
+                    or self.use_fp4_cache or self.head_dim != 128):
+                raise ValueError("GLM P/D requires NORMAL FP8 KPool with D128")
+            from .glm_pd_kpool import forward
+            self._pd_forward = forward
         self._hcu_kpool = (
             self.tail_cache is not None and not self.use_fp4_cache
             and not self.skip_k_cache_insert and self.topk_backend == "auto"
@@ -211,6 +221,9 @@ class HcuGlm5NextKpool(native.SparseAttnIndexerKpool):
 
     def forward_hip(self, hidden_states, q_quant, k, weights, *, gate_score=None,
                     compress_ape=None, index_kpool=1, positions=None):
+        if getattr(self, "_pd_forward", None) is not None and index_kpool == 4:
+            return self._pd_forward(self, hidden_states, q_quant, k, weights,
+                                    gate_score, compress_ape, index_kpool, positions)
         if not self._hcu_kpool or index_kpool != 4 or not isinstance(q_quant, torch.Tensor):
             return super().forward_hip(
                 hidden_states, q_quant, k, weights, gate_score=gate_score,
