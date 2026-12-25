@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Startup checks for the optional Humming HIP backends. Never probe in forward."""
+from __future__ import annotations
+
+from inspect import signature
+import logging
+import os
+
+import torch
+
+_LOG = logging.getLogger("vllm." + __name__)
+_SWITCH = "HCU_DSV41_HUMMING"
+
+
+def mode(group):
+    from ..environment import optional_custom_ops_allowed
+
+    if not optional_custom_ops_allowed():
+        return "native"
+    value = os.getenv(_SWITCH, "auto").strip().lower()
+    if value == "auto":
+        value = os.getenv(f"{_SWITCH}_{group}", "auto").strip().lower()
+    if value not in ("auto", "native", "humming"):
+        raise ValueError(f"{_SWITCH} ({group}) must be auto, native or humming, got {value!r}")
+    return value
+
+
+def unsupported(cfg, device):
+    from ..dsa_prefill_pages import is_layer_split_mooncake_producer
+
+    offload = getattr(cfg, "offload_config", None)
+    if (getattr(getattr(offload, "uva", None), "cpu_offload_gb", 0)
+            or getattr(getattr(offload, "prefetch", None), "offload_group_size", 0)):
+        return "packed weights require resident layers"
+    if (not torch.version.hip or not cfg.model_config.enforce_eager
+            or cfg.parallel_config.prefill_context_parallel_size != 8
+            or cfg.parallel_config.tensor_parallel_size != 1
+            or not is_layer_split_mooncake_producer(cfg)):
+        return "requires an eager HIP PCP8 TP1 LayerSplit producer"
+    props = torch.cuda.get_device_properties(device)
+    if props.gcnArchName.split(":")[0] != "gfx938" or props.multi_processor_count != 64:
+        return "requires gfx938 with 64 CUs"
+    return None
+
+
+def _require_symbols(unit, names):
+    from humming.jit.hip import has_symbol
+
+    for name in names:
+        if not has_symbol(unit, name, "gfx938"):
+            raise ImportError(f"{unit} lacks {name}")
+
+
+def probe_projections():
+    from humming.ops.hip_w8a8 import hip_w8a8_gemm, pack_w8a8_n32
+
+    signature(pack_w8a8_n32).bind(None)
+    signature(hip_w8a8_gemm).bind(None, None, None, None, gemm_type="dense",
+                                   weight_format="mmac_n32", output_dtype=torch.bfloat16,
+                                   schedule_id=35)
+    _require_symbols("w8a8_n32", ("humming_pack_w8a8_n32", "humming_gemm_w8a8_n32"))
+    return pack_w8a8_n32, hip_w8a8_gemm
+
+
+def probe_mega(device):
+    from humming.ops.hip_megamoe import (
+        HummingMegaMoEPool, HummingMegaMoEPrefillPlan, MoESpec,
+        check_n32_weight, query_layout_v2,
+    )
+    from humming.ops.hip_w4a8 import pack_w4a8_n32
+
+    spec = MoESpec(8, 448, 6, 5120, 2304, 4096)
+    spec.validate()
+    signature(HummingMegaMoEPool).bind(None, device, control_group=None)
+    signature(HummingMegaMoEPool.get_prefill_plan).bind(None, spec)
+    signature(HummingMegaMoEPool.close).bind(None, collective=False)
+    signature(HummingMegaMoEPrefillPlan.forward).bind(
+        None, None, None, None, None, None, None, x_bf16=None, out=None,
+        routed_scale=1.0, activation_limit=10.0, global_max_tokens=None)
+    signature(pack_w4a8_n32).bind(None)
+    signature(check_n32_weight).bind(spec, None, None, 4608, 5120, device)
+    # Force local JIT/link failures before entering any Humming IPC collective.
+    query_layout_v2(device, "prefill", spec)
+    _require_symbols("w4a8_n32", ("humming_pack_n32",))
+    _require_symbols("megamoe_prefill_n32", (
+        "hm_p_stage_v2", "hm_p_prepare_and_gather_v2", "hm_p_w13_paired_quant_v2",
+        "hm_p_w2_phase_v2", "hm_p_send_phase_v2", "hm_p_return_barrier_v2",
+        "hm_p_combine_receive_v2"))
+    return spec, HummingMegaMoEPool, pack_w4a8_n32, check_n32_weight
+
+
+def probe(cfg, device, loader, *, ep=None):
+    """Catch optional imports and JIT errors only, never errors in a live collective."""
+    try:
+        reason = unsupported(cfg, device)
+        if reason:
+            return None, reason
+        # All 40 layers use one EP group. Cache the library check, including
+        # a missing toolchain, without caching per-layer shape/placement votes.
+        if ep is not None:
+            cached = getattr(ep, "_hcu_humming_probe", None)
+            if cached is not None and cached[0] == device:
+                return cached[1]
+        result = (loader(), None)
+    except Exception as exc:
+        result = (None, f"{type(exc).__name__}: {exc}")
+    if ep is not None:
+        ep._hcu_humming_probe = (device, result)
+    return result
+
+
+def fallback(group, selection, reason):
+    if selection == "humming":
+        raise RuntimeError(f"Humming {group} required but unavailable: {reason}")
+    _LOG.info("Humming %s: native (%s)", group, reason)
+
+
+def agree(votes):
+    """All EP peers see the same ordered votes before mutating any CT parameter."""
+    selections = {selection for selection, _ in votes}
+    if len(selections) != 1:
+        raise RuntimeError(f"Humming MegaMoE mode differs across EP ranks: {votes}")
+    selection = votes[0][0]
+    if selection == "native":
+        return False, "disabled"
+    for rank, (_, reason) in enumerate(votes):
+        if reason:
+            if selection == "humming":
+                raise RuntimeError(f"Humming MegaMoE required but unavailable on EP rank {rank}: {reason}")
+            return False, f"rank {rank}: {reason}"
+    return True, None

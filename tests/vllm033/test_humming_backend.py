@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only tests for selection, import failure and the pre-IPC agreement."""
+import sys
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from hcu_vllm_das.dsv41 import humming_backend as h, humming_projections as proj
+
+
+@pytest.fixture(autouse=True)
+def config(monkeypatch):
+    for name in ("HCU_DSV41_HUMMING", "HCU_DSV41_HUMMING_PROJECTIONS",
+                 "HCU_DSV41_HUMMING_MEGAMOE", "HCU_DSV41_PREFILL_HUMMING_WQB"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.environment",
+                        NS(optional_custom_ops_allowed=lambda: True))
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.dsa_prefill_pages", NS(
+        active_prefill_pages=Mock(), is_layer_split_mooncake_producer=lambda c: c.producer))
+    monkeypatch.setattr(torch.version, "hip", "mock")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: NS(
+        gcnArchName="gfx938:xnack-", multi_processor_count=64))
+    return NS(model_config=NS(enforce_eager=True), producer=True,
+              parallel_config=NS(prefill_context_parallel_size=8, tensor_parallel_size=1))
+
+
+def model():
+    return NS(layers=[NS() for _ in range(40)], start_layer=0, end_layer=40,
+              decoder_replay_start=20, decoder_replay_layers=object())
+
+
+def test_modes(monkeypatch):
+    assert h.mode("MEGAMOE") == h.mode("PROJECTIONS") == "auto"
+    monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", "native")
+    assert h.mode("PROJECTIONS") == "native" and h.mode("MEGAMOE") == "auto"
+    monkeypatch.setenv("HCU_DSV41_HUMMING", "humming")
+    assert h.mode("PROJECTIONS") == h.mode("MEGAMOE") == "humming"
+    monkeypatch.setenv("HCU_DSV41_HUMMING", "typo")
+    with pytest.raises(ValueError):
+        h.mode("MEGAMOE")
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.environment",
+                        NS(optional_custom_ops_allowed=lambda: False))
+    assert h.mode("MEGAMOE") == "native"
+
+
+def test_native_skips_probe(monkeypatch):
+    monkeypatch.setenv("HCU_DSV41_HUMMING", "native")
+    monkeypatch.setattr(h, "probe", lambda *_: pytest.fail("must not probe"))
+    proj.bind_projections(None, None)
+
+
+@pytest.mark.parametrize("exc", [ImportError, OSError, AttributeError, TypeError, RuntimeError])
+def test_no_partial_registration_on_probe_failure(config, monkeypatch, exc):
+    monkeypatch.setattr(h, "probe_projections", Mock(side_effect=exc("missing ABI")))
+    monkeypatch.setattr(proj.prefill_wqb, "bind", Mock())
+    proj.bind_projections(model(), config)
+    monkeypatch.setenv("HCU_DSV41_HUMMING", "humming")
+    with pytest.raises(RuntimeError, match="missing ABI"):
+        proj.bind_projections(model(), config)
+    proj.prefill_wqb.bind.assert_not_called()
+
+
+@pytest.mark.parametrize("op", ["hip_w8a8", "hip_megamoe"])
+def test_optional_import_missing(monkeypatch, config, op):
+    monkeypatch.setitem(sys.modules, "humming.ops." + op, None)
+    loader = h.probe_projections if op == "hip_w8a8" else lambda: h.probe_mega("cuda:0")
+    provider, reason = h.probe(config, None, loader)
+    assert provider is None and "ModuleNotFoundError" in reason
+
+
+def test_incompatible_signature(monkeypatch, config):
+    monkeypatch.setitem(sys.modules, "humming.ops.hip_w8a8",
+                        NS(pack_w8a8_n32=lambda x: x, hip_w8a8_gemm=lambda x: x))
+    provider, reason = h.probe(config, None, h.probe_projections)
+    assert provider is None and "TypeError" in reason
+
+
+@pytest.mark.parametrize("case", ["arch", "cu", "consumer", "graph", "tp", "pcp", "offload"])
+def test_unsupported_target_never_imports(monkeypatch, config, case):
+    if case in ("arch", "cu"):
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: NS(
+            gcnArchName="gfx936" if case == "arch" else "gfx938",
+            multi_processor_count=60 if case == "cu" else 64))
+    elif case == "consumer":
+        config.producer = False
+    elif case == "graph":
+        config.model_config.enforce_eager = False
+    elif case == "tp":
+        config.parallel_config.tensor_parallel_size = 2
+    elif case == "pcp":
+        config.parallel_config.prefill_context_parallel_size = 4
+    else:
+        config.offload_config = NS(uva=NS(cpu_offload_gb=1))
+    provider, reason = h.probe(config, None, lambda: pytest.fail("unexpected import"))
+    assert provider is None and reason
+
+
+@pytest.mark.parametrize("rank", range(8))
+def test_fallback_even_one_peer_missing(rank):
+    votes = [("auto", None)] * 8
+    assert h.agree(votes) == (True, None)
+    votes[rank] = ("auto", "missing library")
+    assert h.agree(votes) == (False, f"rank {rank}: missing library")
+    with pytest.raises(RuntimeError, match=f"rank {rank}"):
+        h.agree([("humming", reason) for _, reason in votes])
+
+
+def test_mismatched_settings():
+    with pytest.raises(RuntimeError, match="differs across EP ranks"):
+        h.agree([("auto", None)] * 7 + [("native", None)])
+
+
+def test_83_hooks_only_full_batch(config, monkeypatch):
+    class Method:
+        def process_weights_after_loading(self, layer):
+            return layer
+
+    class Attention:
+        pass
+
+    def linear():
+        return NS(quant_method=Method())
+
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.int8_wq_b", NS(HcuDSV41Int8LinearMethod=Method))
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.fp4_indexer", NS(Fp4LayerSplitPcpAttention=Attention))
+    monkeypatch.setitem(sys.modules, "vllm", NS(_custom_ops=NS(scaled_int8_quant=Mock())))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(h, "probe_projections", lambda: (Mock(), Mock()))
+    core = model()
+    for dec in core.layers:
+        dec.attn = Attention()
+        dec.attn.wq_b = linear()
+        dec.attn.wo_b = linear()
+        dec.attn.indexer = NS(wq_b=linear())
+        dec.ffn = NS(shared_experts=NS(gate_up_proj=linear(), down_proj=linear()))
+    proj.bind_projections(core, config)
+    counts = []
+    for i, dec in enumerate(core.layers):
+        layers = [dec.attn.wq_b, dec.attn.wo_b, dec.attn.indexer.wq_b,
+                  dec.ffn.shared_experts.gate_up_proj, dec.ffn.shared_experts.down_proj]
+        counts.append(sum("process_weights_after_loading" in vars(l.quant_method) for l in layers))
+    assert counts == [4 + (i in (2, 8, 14)) for i in range(20)] + [0] * 20
+    assert sum(counts) == 83
+
+
+@pytest.mark.parametrize("name", ["gate_up", "down", "wo_b", "indexer"])
+def test_extra_projections_preserve_native_call(name):
+    candidate = object.__new__(proj._Projection)
+    candidate.original = Mock(return_value="native")
+    candidate.name = name
+    candidate.layer = NS()
+    candidate.pages = lambda: None
+    candidate.device = torch.device("cpu")
+    x = torch.zeros(1)
+    if name == "down":
+        assert candidate.apply_prequantized(candidate.layer, x_q=x, x_scale=x) == "native"
+        candidate.original.assert_called_once_with(candidate.layer, x, x)
+    else:
+        assert candidate.apply(candidate.layer, x, bias=None) == "native"
+        candidate.original.assert_called_once_with(candidate.layer, x, None)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_mega_probe_cached_per_ep_session(config, missing):
+    ep = NS()
+    loader = Mock(side_effect=ImportError("not installed") if missing else None)
+    for _ in range(40):
+        provider, reason = h.probe(config, "cuda:0", loader, ep=ep)
+        assert (provider is None) == missing and bool(reason) == missing
+    assert loader.call_count == 1
+    h.probe(config, "cuda:0", loader, ep=NS())
+    assert loader.call_count == 2
+
+
+@pytest.mark.parametrize("name,minimum", [
+    ("gate_up", 1024), ("down", 1024), ("wo_b", 1024), ("indexer", 2048)])
+@pytest.mark.parametrize("case", ["minimum", "above", 1152, 1153, 1536, 1537, 1664, 1792, 1793,
+                                  4095, 4096, 4097, 16384])
+def test_projection_threshold_and_schedule(monkeypatch, name, minimum, case):
+    rows = {"minimum": minimum, "above": minimum + 1}.get(case, case)
+    schedule = 35 if name == "gate_up" else 34
+    assert proj._SPEC[name][2] == schedule
+    monkeypatch.setitem(proj._SPEC, name, (32, 64, schedule))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    weight = torch.zeros(32, 64, dtype=torch.int8).t()
+    scheme = NS(kernel=object())
+    witness = NS(weight=weight, data_ptr=weight.data_ptr(), kernel=scheme.kernel, scheme=scheme)
+    layer = NS(weight=weight, weight_scale=torch.ones(32, 1), scheme=scheme,
+               _hcu_int8_empty_state="ready", _hcu_int8_empty_witness=witness)
+    pages = NS(complete_prompts=True, has_cached_prefix=False, transport_only=False)
+    original = Mock(return_value="native")
+    q = torch.empty(rows, 64, dtype=torch.int8)
+    sx = torch.ones(rows, 1)
+    quant = Mock(return_value=(q, sx, None))
+    pack = Mock(return_value=torch.zeros(1, 1, 2, 64, 4, dtype=torch.int32))
+    gemm = Mock(return_value=torch.empty(rows, 32, dtype=torch.bfloat16))
+    op = proj._Projection(name, layer, original, (pack, gemm), quant, lambda: pages)
+    if rows < minimum or (name in ("gate_up", "wo_b") and rows in (1537, 1664, 1792)):
+        assert op.apply(layer, torch.empty(rows, 64, dtype=torch.bfloat16)) == "native"
+        original.assert_called_once()
+        quant.assert_not_called()
+        gemm.assert_not_called()
+        return
+    if name == "down":
+        assert op.apply_prequantized(layer, q, sx) is gemm.return_value
+        quant.assert_not_called()
+        assert op.apply_prequantized(layer, q[:minimum-1], sx[:minimum-1]) == "native"
+        assert op.apply_prequantized(layer, q, sx[:-1]) == "native"
+        assert original.call_count == 2
+    else:
+        x = torch.empty(rows, 64, dtype=torch.bfloat16)
+        assert op.apply(layer, x) is gemm.return_value
+        assert op.apply(layer, x[:minimum-1]) == "native"
+        original.assert_called_once()
+        quant.assert_called_once()
+    gemm.assert_called_once()
+    assert gemm.call_args.args[2] is sx
+    assert gemm.call_args.kwargs["schedule_id"] == (0 if rows <= 1152 else schedule)
+    if name != "down":
+        quant.return_value = (q, sx[:-1], None)
+        with pytest.raises(RuntimeError, match="dynamic INT8"):
+            op.apply(layer, x)
+        gemm.assert_called_once()

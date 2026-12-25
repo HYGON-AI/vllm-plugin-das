@@ -20,6 +20,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.triton_utils import tl, triton
 from triton.language.extra import libdevice
 
+from ..dsv41 import humming_backend as humming
 from ..dsv41.profile_worker import local_token_bound
 from ..quantization.ct_w4a8_weights import PackedCTParameters, convert_ct_int4_to_hipc_bytes_
 from .dsv41_megamoe import (
@@ -208,6 +209,79 @@ class W4A8MegaExperts(_W4A8MegaTile):
             super().run(output[tile], x[tile], ids[tile], weights[tile])
 
 
+class _HummingExperts(W4A8MegaExperts):
+    def run(self, output, x, ids, weights):
+        ctx = get_forward_context() if is_forward_context_available() else None
+        desc = ctx.batch_descriptor if ctx is not None else None
+        extent = None
+        if desc is not None:
+            extent = desc.num_tokens
+            if extent < x.shape[0]:
+                raise ValueError("PCP batch descriptor is smaller than the W4A8 input")
+            output, x, ids, weights = trim_replay_moe_padding(ctx, output, x, ids, weights)
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Humming MegaMoE requires eager execution")
+        # Every rank enters, including empty ones. Without a descriptor the
+        # plan obtains the common maximum itself. The runner owns scaling.
+        self.buffer.forward(None, None, ids, weights, self.l1, self.l2,
+                            x_bf16=x, out=output, routed_scale=1.0,
+                            activation_limit=10.0, global_max_tokens=extent)
+
+
+def _humming_plan(ep, device, spec, pool_cls):
+    with torch.inference_mode(False), torch.cuda.device(device):
+        if not hasattr(ep, "_hcu_humming_plan"):
+            pool = pool_cls(ep.device_group, device, control_group=ep.cpu_group)
+            try:
+                plan = pool.get_prefill_plan(spec)
+            except BaseException:
+                pool.close(collective=False)
+                raise
+            old_destroy = ep.destroy
+
+            def destroy():
+                try:
+                    pool.close()
+                finally:
+                    old_destroy()
+
+            ep.destroy = destroy
+            ep._hcu_humming_plan = plan
+        return ep._hcu_humming_plan
+
+
+def _prepare_humming(ep, provider, layer, selection):
+    spec, pool_cls, pack, check = provider
+
+    def packed(weight, scale, n, k):
+        # Do not alias or modify the CT words before group agreement.
+        data = pack(weight.detach().contiguous())
+        sf = scale.detach().float().contiguous()
+        check(spec, data, sf, n, k, weight.device)
+        return data, sf
+
+    reason = None
+    try:
+        l1 = packed(layer.w13_weight_packed, layer.w13_weight_scale, 4608, 5120)
+        l2 = packed(layer.w2_weight_packed, layer.w2_weight_scale, 5120, 2304)
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+
+    # Packed copies are still temporary. If one local pack fails, all peers
+    # can safely discard them and pack the original CT weights for DeepGEMM.
+    votes = [None] * ep.world_size
+    with torch.inference_mode(False):
+        torch.distributed.all_gather_object(votes, (selection, reason), group=ep.cpu_group)
+    use, reason = humming.agree(votes)
+    if not use:
+        if ep.rank_in_group == 0:
+            init_logger(f"vllm.{__name__}").warning("Humming MegaMoE pack fallback: %s", reason)
+        return None
+    # No rank-local fallback after the first IPC collective.
+    plan = _humming_plan(ep, layer.w13_weight_packed.device, spec, pool_cls)
+    return plan, l1, l2
+
+
 class _MegaMoEPackedParameters(PackedCTParameters):
     """Track successful native loads into the local physical expert slots."""
 
@@ -265,6 +339,7 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
     short_capacity = 256
 
     def _buffer_capacity(self, config, moe):
+        self._humming_config = config
         self.hang_fix = _use_hang_fix(moe)
         sched = config.scheduler_config
         capacity = min(moe.max_num_tokens, local_token_bound(
@@ -309,21 +384,56 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
             w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
             gemm1_clamp_limit=layer.swiglu_limit)
 
+    def _humming_vote(self, layer, ep):
+        mode = humming.mode("MEGAMOE")
+        if mode == "native":
+            return (mode, None), None
+        moe = self.moe
+        device = layer.w13_weight_packed.device
+        if ((moe.pcp_size, moe.num_experts, moe.experts_per_token, moe.hidden_dim,
+             moe.intermediate_size_per_partition) != (8, 448, 6, 5120, 2304)
+                or layer.w13_weight_packed.shape != (56, 4608, 640)
+                or layer.w2_weight_packed.shape != (56, 5120, 288)
+                or layer.w13_weight_scale.shape != (56, 4608, 1)
+                or layer.w2_weight_scale.shape != (56, 5120, 1)
+                or device.type != "cuda" or layer.w2_weight_packed.device != device
+                or layer.w13_weight_scale.device != device or layer.w2_weight_scale.device != device
+                or layer.w13_weight_packed.dtype != torch.int32 or layer.w2_weight_packed.dtype != torch.int32
+                or layer.w13_weight_scale.dtype != torch.float32 or layer.w2_weight_scale.dtype != torch.float32):
+            return (mode, "requires 1214 W4A8 EP8, 56 resident experts per rank"), None
+        provider, reason = humming.probe(
+            self._humming_config, device, lambda: humming.probe_mega(device), ep=ep)
+        return (mode, reason), provider
 
-    def _validate_ep_workspace_policy(self, ep):
+    def _validate_ep_workspace_policy(self, ep, layer):
         # Capacity and the short tile determine both buffer allocation order
         # and forward collective counts. Check on the CPU group before packing
         # this layer, even when it will reuse buffers from an earlier layer.
         policy = (self.buffer_capacity, self.short_capacity,
                   self.descriptorless_extent, self.hang_fix)
+        proposal = policy
+        target = type(self) is HcuDSV41W4A8MegaMoEMethod and ep.world_size == 8
+        if target:
+            vote, provider = self._humming_vote(layer, ep)
+            proposal = (policy, vote)
         policies = [None] * ep.world_size
         with torch.inference_mode(False):
-            torch.distributed.all_gather_object(policies, policy, group=ep.cpu_group)
+            torch.distributed.all_gather_object(policies, proposal, group=ep.cpu_group)
+        if target:
+            policies, votes = zip(*policies)
         if any(peer != policy for peer in policies):
             raise RuntimeError(
                 "DSV4.1 W4A8 MegaMoE workspace policy differs across EP ranks "
                 f"(main capacity, short capacity, descriptorless extent, hang fix): {policies}"
             )
+        if target:
+            use, reason = humming.agree(votes)
+            if use:
+                return provider, vote[0]
+            if ep.rank_in_group == 0:
+                init_logger(f"vllm.{__name__}").info_once(
+                    "Humming MegaMoE: native DeepGEMM (%s)", reason)
+        return None
 
     @torch.inference_mode()
     def _process_weights(self, layer):
@@ -340,13 +450,31 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
         ep = get_ep_group()
         if ep.world_size != self.moe.ep_size:
             raise ValueError("MegaMoE EP group differs from expert placement")
-        self._validate_ep_workspace_policy(ep)
+        candidate = self._validate_ep_workspace_policy(ep, layer)
         h, i = self.moe.hidden_dim, self.moe.intermediate_size_per_partition
         for meta, shape in ((layer.w13_weight_shape, (i, h)), (layer.w2_weight_shape, (h, i))):
             if not torch.equal(meta, meta.new_tensor(shape).expand_as(meta)):
                 raise ValueError("Unexpected DSV4.1 checkpoint expert weight_shape")
         self._packed.state = "packing"
         w1, w2 = layer.w13_weight_packed, layer.w2_weight_packed
+        if candidate is not None:
+            provider, selection = candidate
+            prepared = _prepare_humming(ep, provider, layer, selection)
+            if prepared is not None:
+                plan, l1, l2 = prepared
+                # Keep registered parameter shapes without storing two model copies.
+                w1.data = l1[0].view(torch.int8).view(w1.data.view(torch.int8).shape)
+                w2.data = l2[0].view(torch.int8).view(w2.data.view(torch.int8).shape)
+                quant = self.get_fused_moe_quant_config(layer)
+                self.moe_quant_config = quant
+                experts = _HummingExperts(self.moe, quant, plan, l1, l2, None, hang_fix=False)
+                self.moe_kernel = MegaKernel(MegaPrepare(), experts)
+                self._packed.state = "ready"
+                self._processed = True
+                if ep.rank_in_group == 0:
+                    init_logger(f"vllm.{__name__}").info_once(
+                        "Humming MegaMoE ready: EP8 W4A8 PrefillPlan capacity=4096")
+                return
         # Repack each local expert in checkpoint storage.
         p1, p2 = w1.data.view(torch.int8), w2.data.view(torch.int8)
         s1 = layer.w13_weight_scale.data.squeeze(-1)

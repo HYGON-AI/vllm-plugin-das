@@ -346,6 +346,10 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
 
             bind_shared_overlap(self.language_model)
             bind_wo_a(self.language_model.model.layers, quant_config)
+            if uses_pcp:
+                from ..dsv41.humming_projections import bind_projections
+
+                bind_projections(self.language_model.model, vllm_config)
             self._hcu_int8_lm_head = bind_vocab_head(
                 self.language_model.lm_head, quant_config, "language_model.lm_head",
             )
