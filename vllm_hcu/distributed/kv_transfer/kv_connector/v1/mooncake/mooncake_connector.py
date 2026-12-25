@@ -4000,7 +4000,39 @@ class MooncakeConnectorWorker:
                 while True:
                     ret_msg = await sock.recv()
                     response = self._xfer_resp_decoder.decode(ret_msg)
-                    if response.status == MooncakeXferResponseStatus.ERROR:
+                    terminal_error = response.status == MooncakeXferResponseStatus.ERROR
+                    if cleanup_only and (terminal_error or response.err_reqs):
+                        # A refusal is local to this route, just like a lost
+                        # notification. No destination was advertised. Validate
+                        # the wire IDs before separating refusals from KV errors.
+                        failed = response.err_reqs or ()
+                        reported = [*(response.ok_reqs or ()), *failed]
+                        finished = response.status == MooncakeXferResponseStatus.FINISH
+                        self.xfer_stats.record_failed_recv()
+                        if (response.retired_reqs or (terminal_error and response.ok_reqs)
+                                or len(reported) != len(set(reported))
+                                or not pending.issuperset(reported)
+                                or (kda and finished and len(reported) != len(pending))):
+                            # This is a protocol violation, not a known release
+                            # failure. Empty targets must not hide unknown IDs.
+                            self._kv_load_error = f"Invalid Mooncake release response from {worker_addr}"
+                            logger.error("%s", self._kv_load_error)
+                            return
+                        logger.warning(
+                            "Mooncake release refused for engine %s at %s, requests %s: %s",
+                            first.remote_engine_id, worker_addr, failed or pending, response.err_msg,
+                        )
+                        if terminal_error:
+                            return
+                        # A rejected ID is accounted for on this socket but
+                        # must not consume a successful shard acknowledgement.
+                        pending.difference_update(failed)
+                        response.err_reqs = None
+                        if not response.ok_reqs:
+                            if finished:
+                                return
+                            continue
+                    if terminal_error:
                         # A terminal error cannot validate any outstanding KV.
                         # Earlier CONTINUE acknowledgements remain valid.
                         response.err_reqs = list(pending.union(response.err_reqs or ()))

@@ -769,8 +769,8 @@ def _kda_sender(mooncake, monkeypatch, failure=None):
 
 @pytest.mark.parametrize("width", [1, 2, 4])
 @pytest.mark.parametrize("live", [False, True])
-@pytest.mark.parametrize("fault", ["timeout", "again", "disconnect"])
-def test_independent_release_transport_failure_does_not_poison_live_route(
+@pytest.mark.parametrize("fault", ["timeout", "again", "disconnect", "peer_error", "rejected"])
+def test_independent_release_failure_does_not_poison_live_route(
     mooncake, monkeypatch, width, live, fault, caplog,
 ):
     from contextlib import nullcontext
@@ -805,7 +805,14 @@ def test_independent_release_transport_failure_does_not_poison_live_route(
         sock.send = send
         sock.recv = AsyncMock()
         if address == "a-0":
-            sock.recv.side_effect = mooncake.zmq.Again() if fault == "again" else TimeoutError("no reply")
+            status = mooncake.MooncakeXferResponseStatus
+            if fault in ("peer_error", "rejected"):
+                refusal = (mooncake.MooncakeXferResponse(status.ERROR, err_msg="sender unavailable")
+                           if fault == "peer_error" else
+                           mooncake.MooncakeXferResponse(status.FINISH, err_reqs=["a"]))
+                sock.recv.side_effect = [msgspec.msgpack.encode(refusal)]
+            else:
+                sock.recv.side_effect = mooncake.zmq.Again() if fault == "again" else TimeoutError("no reply")
         return nullcontext(sock)
 
     async def run():
@@ -826,6 +833,50 @@ def test_independent_release_transport_failure_does_not_poison_live_route(
             assert "a-0" in caplog.text
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("width,errors,accepted,replay", [
+    (1, ["foreign"], ["b"], False),
+    (4, ["foreign"], ["b"], False),
+    (4, ["a", "a"], ["b"], False),
+    (4, ["a"], ["a", "b"], False),
+    (4, ["a"], [], False),
+    (4, ["a"], ["b"], True),
+])
+def test_invalid_release_error_still_fails_protocol(mooncake, monkeypatch, width, errors, accepted, replay):
+    worker, socket = _pull_receiver(mooncake, monkeypatch, width)
+    pulls = {rid: mooncake.PullReqMeta(rid, rid, [], "engine", "addr",
+                                       pull_tasks_count=width, producer_tp_size=width)
+             for rid in ("a", "b")}
+    status, reply = mooncake.MooncakeXferResponseStatus, mooncake.MooncakeXferResponse
+    responses = []
+    if replay:
+        responses.append(reply(status.CONTINUE, err_reqs=["a"]))
+    responses.append(reply(status.FINISH, err_reqs=errors, ok_reqs=accepted))
+    socket.recv.side_effect = [msgspec.msgpack.encode(r) for r in responses]
+    asyncio.run(worker.receive_kv_from_single_worker("p0", pulls))
+    with pytest.raises(RuntimeError, match="Invalid Mooncake release response"):
+        asyncio.run(worker.fetch_finished_recving_reqs())
+    assert all(p.pull_tasks_count == width for p in pulls.values())
+    assert not worker.finished_recving_reqs
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_refusal_consumes_only_its_own_release_id(mooncake, monkeypatch, split):
+    worker, socket = _pull_receiver(mooncake, monkeypatch, 2)
+    pulls = {rid: mooncake.PullReqMeta(rid, rid, [], "engine", "addr",
+                                       pull_tasks_count=2, producer_tp_size=2)
+             for rid in ("a", "b")}
+    status, reply = mooncake.MooncakeXferResponseStatus, mooncake.MooncakeXferResponse
+    if split:
+        responses = [reply(status.CONTINUE, err_reqs=["a"]), reply(status.FINISH, ok_reqs=["b"])]
+    else:
+        responses = [reply(status.FINISH, ok_reqs=["b"], err_reqs=["a"])]
+    socket.recv.side_effect = [msgspec.msgpack.encode(r) for r in responses]
+    asyncio.run(worker.receive_kv_from_single_worker("p0", pulls))
+    assert [pulls[rid].pull_tasks_count for rid in ("a", "b")] == [2, 1]
+    assert not asyncio.run(worker.fetch_finished_recving_reqs())
+    worker.xfer_stats.record_failed_recv.assert_called_once()
 
 
 def test_mixed_kda_timeout_after_live_ack_is_not_a_release_only_batch(mooncake, monkeypatch):
