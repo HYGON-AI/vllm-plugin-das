@@ -1025,6 +1025,9 @@ def _patch_dflash2_model_and_speculator() -> None:
             from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 
             from .qwen4_dmtp_ops import install_bounded_cow
+            from .qwen4_silu_xblock import install_qwen4_silu_xblock
+
+            install_qwen4_silu_xblock(vllm_config, device)
 
             spec_cfg = vllm_config.speculative_config
             dc = getattr(spec_cfg.draft_model_config.hf_config, "dflash_config", None)
