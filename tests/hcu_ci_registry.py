@@ -59,6 +59,11 @@ register_hcu_ci(
 )
 register_hcu_ci(
     job="accuracy-gfx936",
+    target="tests/kernels/test_fp8_large_cache_decode.py",
+    est_time=60,
+)
+register_hcu_ci(
+    job="accuracy-gfx936",
     target="tests/kernels/test_kimi_k3_kda_aiter_sglang.py",
     est_time=300,
     disabled=(
