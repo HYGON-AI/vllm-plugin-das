@@ -193,7 +193,10 @@ def install(qwen):
         # callback installation, and keep the process master dynamically live.
         if (not ck_enabled()
                 or not _supported(q, k, v, g, beta, initial_state, cu_seqlens,
-                                  use_qk_l2norm_in_kernel, core_attn_out, max_tokens)):
+                                  use_qk_l2norm_in_kernel, core_attn_out, max_tokens)
+                # D2H is unsafe during capture. Even a CPU snapshot would
+                # freeze this batch's CK grouping into subsequent replays.
+                or torch.cuda.is_current_stream_capturing()):
             return original(self, q, k, v, g, beta, initial_state, output_final_state,
                             cu_seqlens, chunk_indices, chunk_offsets,
                             use_qk_l2norm_in_kernel, core_attn_out)
@@ -214,8 +217,7 @@ def install(qwen):
         # APC dense-state gather/masking and pool scatter remain owned by Qwen.
         # A fresh allocator-managed workspace avoids retaining ~3 GB across
         # vision/KV peaks. The native output tensors retain their own storage.
-        check = audit and not torch.cuda.is_current_stream_capturing()
-        if check:
+        if audit:
             state_before = initial_state.clone() if initial_state is not None else None
             reference = original(self, q, k, v, g, beta, initial_state,
                                  output_final_state, cu_seqlens, chunk_indices,
@@ -229,7 +231,7 @@ def install(qwen):
         # boundaries once here, then call its fixed-sequence entry without
         # repeated native D2H copies. Never pass CK zero-length rows.
         if host_bounds is not None:
-            if check:
+            if audit:
                 if tuple(host_bounds) != tuple(cu_seqlens.cpu().tolist()):
                     raise RuntimeError('CPU/GPU prefill metadata disagree')
                 logger.info('HCU CK GDN cpu_metadata_match tokens=%s sequences=%s', q.shape[1], len(host_bounds) - 1)
@@ -244,7 +246,7 @@ def install(qwen):
             from ._ck_gdn_grouped import grouped_prefill, plan_groups
             out, final = grouped_prefill(q, k, v, g, beta, initial_state,
                                         boundaries, ck_gdn_prefill, flags, group_tokens)
-            if check:
+            if audit:
                 # The worker owns peak accounting across the entire profile run.
                 logger.info(
                     'HCU CK GDN grouped_call tokens=%s sequences=%s groups=%s limit=%s '
@@ -276,7 +278,7 @@ def install(qwen):
         if not output_final_state:
             final = None
         result = (out.unsqueeze(0), final)
-        if check:
+        if audit:
             if state_before is not None:
                 assert torch.equal(initial_state.view(torch.int32), state_before.view(torch.int32)), 'CK prefill mutated input state'
             errors = []

@@ -56,6 +56,7 @@ def fixture(monkeypatch, boundaries=(0, 8192), snapshot=False, builder=None):
             return 'native', initial_state.clone() if initial_state is not None else None
 
     monkeypatch.setattr(ck, '_supported', lambda *a: True)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
     if snapshot:
         monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_CPU_METADATA', '1')
         if builder is None:
@@ -272,3 +273,25 @@ def test_reused_bounds_follow_runtime_policy_and_ck_availability(monkeypatch):
     assert rule.forward_native(*args)[0] == 'native'
     load.assert_called_once_with()
     build('1', backend.AITER, None)
+
+
+@pytest.mark.parametrize('snapshot', [False, True])
+def test_capture_skips_bounds_and_first_ck_lookup(monkeypatch, snapshot):
+    rule, args, native = fixture(monkeypatch, (0, 4096, 8192), snapshot)
+    monkeypatch.setattr(backend, '_prefill_requested', backend.AITER)
+    load = Mock(return_value=None)
+    monkeypatch.setattr(ck, '_load_ck_kernels', load)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
+    cu = args[-1]
+    for split in (4096, 2048):
+        cu.values[1] = split
+        assert rule.forward_native(*args)[0] == 'native'
+        assert native.call_args.args[1] == (0, split, 8192)
+    assert cu.copies == 0
+    load.assert_not_called()
+
+    # Capture must not mark the optional backend unavailable for eager calls.
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    cu.values[1] = 4096
+    assert rule.forward_native(*args)[0] == 'native'
+    load.assert_called_once_with()

@@ -96,3 +96,42 @@ def test_real_ck_prefill_and_padded_fallback(monkeypatch, lengths, snapshot, gro
             assert delta.max() <= .002 + .03 * reference.abs().max()
     if lengths[-1] == 0:
         assert torch.equal(actual[1][-1], before[-1]), 'padded cached state changed'
+
+
+@pytest.mark.parametrize('snapshot', [False, True])
+def test_capture_replays_live_boundaries(monkeypatch, snapshot):
+    """Exercise real eligibility and graph replay with a device-only native probe."""
+    import torch
+    from vllm_hcu.patch.worker.op_opt import _ck_gdn_prefill as ck
+    from vllm_hcu.patch.worker.op_opt import _gdn_backend as backend
+
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
+    monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_PREFILL', '1')
+    monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_CPU_METADATA', str(int(snapshot)))
+    monkeypatch.setattr(backend, '_prefill_requested', backend.AITER)
+    monkeypatch.setattr(ck, '_install_cpu_metadata', lambda *args: None)
+    monkeypatch.setattr(ck, '_load_ck_kernels', lambda: pytest.fail('CK during capture'))
+
+    class Rule:
+        def forward_native(self, q, k, v, g, beta, initial_state, output_final_state,
+                           cu_seqlens=None, chunk_indices=None, chunk_offsets=None,
+                           use_qk_l2norm_in_kernel=True, core_attn_out=None):
+            return cu_seqlens[1:] - cu_seqlens[:-1]
+
+    assert ck.install(SimpleNamespace(ChunkGatedDeltaRule=Rule))
+    q = torch.empty(1, 8192, 16, 128, dtype=torch.bfloat16, device='cuda')
+    v = torch.empty(1, 8192, 32, 128, dtype=q.dtype, device='cuda')
+    g = torch.empty(1, 8192, 32, dtype=torch.float32, device='cuda')
+    cu = torch.tensor([0, 4096, 8192], dtype=torch.int32, device='cuda')
+    if snapshot:
+        setattr(cu, ck._HOST_BOUNDS, (0, 4096, 8192))
+    assert ck._supported(q, q, v, g, g, None, cu, False, None)
+    graph = torch.cuda.CUDAGraph()
+    rule = Rule()
+    with torch.cuda.graph(graph):
+        sizes = rule.forward_native(q, q, v, g, g, None, False, cu,
+                                    use_qk_l2norm_in_kernel=False)
+    for split in (4096, 2048, 6144):
+        cu[1].fill_(split)
+        graph.replay()
+        assert sizes.tolist() == [split, 8192 - split]
