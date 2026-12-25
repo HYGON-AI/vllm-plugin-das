@@ -364,8 +364,12 @@ def test_request_and_sampling_max_tokens_cannot_diverge():
         validate_prefill_only_request(req)
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_pcp_prompt_rpc_preserves_distinct_cached_tokens(monkeypatch, enabled):
+@pytest.mark.parametrize(
+    ("master_enabled", "enabled"), [(True, False), (True, True), (False, True)]
+)
+def test_pcp_prompt_rpc_preserves_distinct_cached_tokens(
+    monkeypatch, master_enabled, enabled
+):
     import pickle
     from types import SimpleNamespace
 
@@ -386,12 +390,13 @@ def test_pcp_prompt_rpc_preserves_distinct_cached_tokens(monkeypatch, enabled):
     ]
     output = SimpleNamespace(scheduled_new_reqs=requests)
     monkeypatch.setattr(Scheduler, "schedule", lambda self, throttle: output)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", str(int(master_enabled)))
     monkeypatch.setenv("HCU_VLLM_HY4_PACK_PROMPTS", str(int(enabled)))
     scheduler = object.__new__(HYV4PCPProducerScheduler)
     scheduler.use_v2_model_runner = True
     original = pickle.dumps(output)
     wire = pickle.dumps(scheduler.schedule())
-    if enabled:
+    if master_enabled and enabled:
         assert len(wire) < len(original)
     else:
         assert wire == original

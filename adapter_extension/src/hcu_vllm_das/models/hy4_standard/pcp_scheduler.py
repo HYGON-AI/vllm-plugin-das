@@ -7,6 +7,7 @@ from copy import deepcopy
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.scheduler import Scheduler
 
+from ...environment import custom_ops_enabled
 from .pd_policy import classify_standard_hy4_role
 
 
@@ -68,7 +69,8 @@ class HYV4PCPProducerScheduler(Scheduler):
 
     def schedule(self, throttle_prefills=False):
         output = super().schedule(throttle_prefills)
-        if self.use_v2_model_runner and os.getenv("HCU_VLLM_HY4_PACK_PROMPTS") == "1":
+        if (custom_ops_enabled() and self.use_v2_model_runner
+                and os.getenv("HCU_VLLM_HY4_PACK_PROMPTS") == "1"):
             if os.getenv("HCU_VLLM_HY4_TYPED_TOKENS") == "1":
                 from .typed_tokens import compact_prefill_tokens
             else:
