@@ -52,7 +52,7 @@ def packed_attention(base):
                 full = get_pcp_group().all_gather(local, dim=0)
                 if full.shape[0] == 49152:
                     _write_kv_four_rows[(full.shape[0] // 4,)](
-                        full, slot_mapping, kv_cache, num_warps=4)
+                        full, slot_mapping, kv_cache, num_warps=8)
                     logger.info_once('HY4 four-row KV write active')
                 else:
                     _write_kv[(full.shape[0],)](full, slot_mapping, kv_cache, num_warps=2)
