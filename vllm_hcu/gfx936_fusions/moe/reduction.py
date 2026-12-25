@@ -9,7 +9,7 @@ import torch
 import triton
 from triton.language import constexpr
 
-from . import verified_policy
+from . import _warn_incompatible, verified_policy
 from ..aot import BinaryUnavailable, binary_kernel
 from ..model import Policy, _compile, _name, _source, eager
 
@@ -127,7 +127,14 @@ class Reduction:
 
 
 def install(module, model, audit):
-    aiter = importlib.import_module("aiter.fused_moe_c")
+    try:
+        aiter = importlib.import_module("aiter.fused_moe_c")
+    except ModuleNotFoundError as error:
+        # Do not hide a broken dependency inside an installed AITER module.
+        if error.name not in ("aiter", "aiter.fused_moe_c"):
+            raise
+        _warn_incompatible()
+        return
     bridge = verified_policy(aiter)
     if bridge is None:
         return

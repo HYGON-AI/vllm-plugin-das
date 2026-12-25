@@ -14,7 +14,7 @@ _POLICY_PATH = Path(__file__).resolve().parents[1] / "policy" / "moe.json"
 @cache
 def _warn_incompatible():
     logging.getLogger(__name__).warning(
-        "Skipping gfx936 MoE fusions: aiter.fused_moe_c does not match the "
+        "Skipping gfx936 MoE fusions: aiter.fused_moe_c is missing or differs from the "
         "validated source. Keeping the native activation and reduction."
     )
 

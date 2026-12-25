@@ -3,9 +3,11 @@
 
 import ast
 import __future__
+from contextlib import suppress
 import functools
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 from textwrap import dedent
@@ -31,29 +33,51 @@ def eager(tensor):
 
 
 class _Audit:
-    def __init__(self):
-        folder = os.environ.get("VLLM_HCU_GFX936_FUSION_AUDIT")
+    """Optional diagnostics must never change installation or inference."""
+
+    def __init__(self, variable="VLLM_HCU_GFX936_FUSION_AUDIT", prefix="roi-routes"):
+        folder = os.environ.get(variable)
         self.folder = Path(folder) if folder else None
+        self.prefix = prefix
         self.after = os.environ.get("VLLM_HCU_GFX936_AUDIT_AFTER")
         self.source_sha256 = {}
         self.log = None
 
+    def _disable(self, error):
+        self.folder = None
+        if self.log is not None:
+            with suppress(OSError):
+                self.log.close()
+            self.log = None
+        logging.getLogger(__name__).warning(
+            "Disabling gfx936 audit (%s): %s", self.prefix, error
+        )
+
     def installed(self):
-        if self.folder is not None:
+        if self.folder is None:
+            return
+        try:
             self.folder.mkdir(parents=True, exist_ok=True)
             marker = self.folder / f"roi-installed-{os.getpid()}.json"
             marker.write_text(json.dumps({"source_sha256": self.source_sha256}) + "\n")
+        except OSError as error:
+            self._disable(error)
 
     def observe(self, kind, rows, variant):
         if self.folder is None:
             return
-        if self.after:
-            if not os.path.exists(self.after):
-                return
-            self.after = None
-        if self.log is None:
-            self.log = (self.folder / f"roi-routes-{os.getpid()}.tsv").open("a", buffering=1)
-        self.log.write(f"{kind}\t{rows}\t{variant}\n")
+        try:
+            if self.after:
+                if not os.path.exists(self.after):
+                    return
+                self.after = None
+            if self.log is None:
+                self.folder.mkdir(parents=True, exist_ok=True)
+                path = self.folder / f"{self.prefix}-{os.getpid()}.tsv"
+                self.log = path.open("a", buffering=1)
+            self.log.write(f"{kind}\t{rows}\t{variant}\n")
+        except OSError as error:
+            self._disable(error)
 
 
 class Policy:
@@ -109,7 +133,7 @@ def install(module, installers):
         if not attached:
             for install_fusion in installers:
                 install_fusion(module, model, audit)
-            audit.installed()
             attached = True
+            audit.installed()
 
     cls.__init__ = init

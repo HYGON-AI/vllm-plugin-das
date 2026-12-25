@@ -1,9 +1,11 @@
 """Install a process-local replacement for the channel-wise Marlin MoE bridge."""
 
 import ast
+from contextlib import suppress
 from functools import lru_cache
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 from textwrap import indent
@@ -46,21 +48,43 @@ class Dispatch:
         self.pid = None
         self.marker = json.dumps({"aiter_sha256": policy["aiter_sha256"], "cells": len(self.cells)}) + "\n"
 
-    def mark_installed(self, pid):
-        if self.audit is not None:
+    def _disable_audit(self, error):
+        logging.getLogger(__name__).warning("Disabling gfx936 MoE audit: %s", error)
+        self.audit = None
+        if self.stream is not None:
+            with suppress(OSError):
+                self.stream.close()
+        self.stream = None
+
+    def prepare_audit(self):
+        if self.audit is None:
+            return
+        try:
+            self.audit.mkdir(parents=True, exist_ok=True)
+            pid = os.getpid()
             (self.audit / f"moe-installed-{pid}.json").write_text(self.marker)
+            self.pid = pid
+        except OSError as error:
+            self._disable_audit(error)
 
     def record(self, tokens, backend, schedule, mode):
-        if self.audit is None or (self.after is not None and not self.after.exists()):
+        if self.audit is None:
             return
-        self.after = None
-        pid = os.getpid()
-        if self.pid != pid:
-            self.mark_installed(pid)
-            self.stream = (self.audit / f"moe-routes-{pid}.tsv").open("a", buffering=1)
-            self.pid = pid
-        self.stream.write(f"{tokens}\t{backend}\t{schedule.rows}\t{schedule.warps}"
-                          f"\t{schedule.lanes}\t{schedule.vector}\t{mode}\n")
+        try:
+            if self.after is not None and not self.after.exists():
+                return
+            self.after = None
+            if self.pid != os.getpid():
+                self.stream = None
+                self.prepare_audit()
+                if self.audit is None:
+                    return
+            if self.stream is None:
+                self.stream = (self.audit / f"moe-routes-{self.pid}.tsv").open("a", buffering=1)
+            self.stream.write(f"{tokens}\t{backend}\t{schedule.rows}\t{schedule.warps}"
+                              f"\t{schedule.lanes}\t{schedule.vector}\t{mode}\n")
+        except OSError as error:
+            self._disable_audit(error)
 
     def __call__(self, gemm1, w1, w2, expert_map, block_shape, scale2,
                  up_mode, activation, is_gated, alpha, limit, quant_flags):
@@ -138,14 +162,19 @@ def rewrite(original, namespace):
 
 
 def install(module):
+    if hasattr(module, _DISPATCH_NAME):
+        current = getattr(module, _DISPATCH_NAME)
+        if (isinstance(current, Dispatch)
+                and getattr(module.fused_experts_impl_marlin, _DISPATCH_NAME, None) is current):
+            return
+        raise RuntimeError("MoE bridge has already been installed in this process")
     policy = verified_policy(module)
     if policy is None:
         raise OptionalPatchUnavailable("Unrecognized AITER Marlin source")
-    if hasattr(module, _DISPATCH_NAME):
-        raise RuntimeError("MoE bridge has already been installed in this process")
     dispatch = Dispatch(policy, os.environ.get("VLLM_HCU_GFX936_MOE_AUDIT"),
                         os.environ.get("VLLM_HCU_GFX936_AUDIT_AFTER"))
     replacement = rewrite(module.fused_experts_impl_marlin, vars(module))
+    dispatch.prepare_audit()
+    setattr(replacement, _DISPATCH_NAME, dispatch)
     setattr(module, _DISPATCH_NAME, dispatch)
     module.fused_experts_impl_marlin = replacement
-    dispatch.mark_installed(os.getpid())

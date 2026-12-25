@@ -4,6 +4,8 @@
 import hashlib
 import importlib
 import json
+import os
+from pathlib import Path
 import sys
 import weakref
 from types import ModuleType, SimpleNamespace
@@ -105,6 +107,66 @@ def test_aiter_import_and_model_construction(monkeypatch, tmp_path, caplog, runt
         moe._warn_incompatible.cache_clear()
 
 
+@pytest.mark.parametrize("failure", [None, "mkdir", "marker", "routes"])
+def test_optional_audit_and_same_process_retry(monkeypatch, tmp_path, runtime, caplog, failure):
+    dispatch, _, _ = runtime
+    module = ModuleType("aiter.fused_moe_c")
+    source = tmp_path / "marlin.py"
+    source.write_text(_MARLIN)
+    exec(compile(_MARLIN, str(source), "exec"), vars(module))
+    original = module.fused_experts_impl_marlin
+    policy = json.loads(moe._POLICY_PATH.read_text())
+    monkeypatch.setattr(dispatch, "verified_policy", lambda mod: policy)
+    folder = tmp_path / "nested" / "audit"
+    monkeypatch.setenv("VLLM_HCU_GFX936_MOE_AUDIT", str(folder))
+    monkeypatch.delenv("VLLM_HCU_GFX936_AUDIT_AFTER", raising=False)
+    marker = folder / f"moe-installed-{os.getpid()}.json"
+    routes = folder / f"moe-routes-{os.getpid()}.tsv"
+    if failure == "mkdir":
+        folder.parent.touch()
+    if failure == "routes":
+        routes.mkdir(parents=True)
+    write_text = Path.write_text
+
+    def write(path, *args, **kwargs):
+        if path == marker:
+            assert module.fused_experts_impl_marlin is original
+            assert not hasattr(module, dispatch._DISPATCH_NAME)
+            if failure == "marker":
+                raise PermissionError("read-only audit directory")
+        return write_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    registry = PatchRegistry()
+    coordinator = ExactImportCoordinator(registry=registry)
+    calls = []
+
+    def install(target):
+        calls.append(target)
+        dispatch.install(target)
+
+    coordinator.register_callback("test.audit", module.__name__, install)
+    entry = module.fused_experts_impl_marlin
+    bridge = getattr(module, dispatch._DISPATCH_NAME)
+    assert entry is not original
+    for _ in range(2):
+        coordinator.register_callback("test.audit", module.__name__, install)
+        dispatch.install(module)
+        assert module.fused_experts_impl_marlin is entry
+        assert getattr(module, dispatch._DISPATCH_NAME) is bridge
+        bridge.record(512, "hip", bridge.cells[0][-1], "prefill")
+    assert calls == [module]
+    assert registry.get("test.audit").status is PatchStatus.APPLIED
+    if failure is None:
+        assert json.loads(marker.read_text())["cells"] == len(policy["cells"])
+        assert len(routes.read_text().splitlines()) == 2
+        bridge.stream.close()
+    else:
+        assert bridge.audit is None
+        assert caplog.text.count("Disabling gfx936 MoE audit") == 1
+
+
 @pytest.mark.parametrize("tokens", [32768, 65536])
 def test_chunk_lifetime_and_quantizer_boundary(monkeypatch, tmp_path, runtime, tokens):
     dispatch, epilogue, _ = runtime
@@ -153,3 +215,37 @@ def test_chunk_lifetime_and_quantizer_boundary(monkeypatch, tmp_path, runtime, t
     calls.clear()
     run([chunk(6103), chunk(6104), chunk(511)], down)
     assert calls == [(6103, False), (6104, True), "native"]
+
+
+@pytest.mark.parametrize("missing", ["aiter", "aiter.fused_moe_c", "inner_dependency"])
+def test_optional_reduction_import(monkeypatch, runtime, caplog, missing):
+    _, _, reduction = runtime
+    real_import = importlib.import_module
+
+    def load(name, *args, **kwargs):
+        if name == "aiter.fused_moe_c":
+            raise ModuleNotFoundError(name=missing)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(reduction.importlib, "import_module", load)
+    monkeypatch.setattr(reduction.Reduction, "install_moe",
+                        lambda *args: pytest.fail("modified MoE runner"))
+
+    class Model:
+        pass
+
+    target = SimpleNamespace(Qwen3_5MoeForConditionalGeneration=Model)
+    model.install(target, [reduction.install])
+    moe._warn_incompatible.cache_clear()
+    try:
+        if missing == "inner_dependency":
+            with pytest.raises(ModuleNotFoundError) as exc:
+                Model()
+            assert exc.value.name == missing
+            assert "Skipping gfx936 MoE fusions" not in caplog.text
+        else:
+            Model()
+            Model()
+            assert caplog.text.count("Skipping gfx936 MoE fusions") == 1
+    finally:
+        moe._warn_incompatible.cache_clear()

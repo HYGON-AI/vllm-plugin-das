@@ -3,6 +3,7 @@
 
 from importlib import import_module
 from importlib.util import find_spec
+import logging
 from types import ModuleType
 
 
@@ -35,9 +36,6 @@ def _install_model_fusions(module: ModuleType) -> None:
 def _register_callbacks() -> None:
     from vllm_hcu.patch.import_coordinator import IMPORT_COORDINATOR
 
-    from .aot import install
-
-    install()
     callbacks = []
     if _available("attention"):
         callbacks.append(("vllm_hcu.v1.attention.backends.flash_attn", _install_flash_geometry))
@@ -54,6 +52,25 @@ def _register_callbacks() -> None:
 
 
 def activate() -> None:
-    from vllm_hcu.patch.runtime_state import run_patch
+    from vllm_hcu.patch.runtime_state import PATCH_REGISTRY
 
-    run_patch("gfx936_fusions.bootstrap", ("vllm_hcu.gfx936_fusions",), _register_callbacks)
+    from . import aot
+
+    patch_id = "gfx936_fusions.bootstrap"
+    PATCH_REGISTRY.declare(patch_id, ("vllm_hcu.gfx936_fusions",))
+    if not PATCH_REGISTRY.begin(patch_id):
+        return
+    try:
+        # Only skip before any import callback can modify a live module.
+        try:
+            aot.install()
+        except (aot.BinaryUnavailable, OSError) as error:
+            reason = f"Skipping gfx936 fusions: {error}"
+            PATCH_REGISTRY.mark_skipped(patch_id, reason)
+            logging.getLogger(__name__).warning(reason)
+            return
+        _register_callbacks()
+    except BaseException as error:
+        PATCH_REGISTRY.mark_failed(patch_id, error)
+        raise
+    PATCH_REGISTRY.mark_applied(patch_id)
