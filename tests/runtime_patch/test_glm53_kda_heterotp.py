@@ -861,6 +861,26 @@ def test_invalid_release_error_still_fails_protocol(mooncake, monkeypatch, width
     assert not worker.finished_recving_reqs
 
 
+@pytest.mark.parametrize("width", [1, 2, 4])
+@pytest.mark.parametrize("fault", ["unknown", "contradiction", "retired"])
+def test_release_only_success_cannot_hide_invalid_ids(mooncake, monkeypatch, width, fault):
+    worker, socket = _pull_receiver(mooncake, monkeypatch, width)
+    pull = mooncake.PullReqMeta("a", "x", [], "engine", "addr",
+                                pull_tasks_count=width, producer_tp_size=width)
+    status, reply = mooncake.MooncakeXferResponseStatus, mooncake.MooncakeXferResponse
+    frames = []
+    if fault == "contradiction":
+        frames.append(reply(status.CONTINUE, err_reqs=["a"]))
+    frames.append(reply(status.FINISH, ok_reqs=["foreign" if fault == "unknown" else "a"],
+                        retired_reqs=["a"] if fault == "retired" else None))
+    socket.recv.side_effect = [msgspec.msgpack.encode(r) for r in frames]
+    asyncio.run(worker.receive_kv_from_single_worker("p0", {"a": pull}))
+    with pytest.raises(RuntimeError, match="Invalid Mooncake release response"):
+        asyncio.run(worker.fetch_finished_recving_reqs())
+    assert pull.pull_tasks_count == width
+    assert not worker.finished_recving_reqs
+
+
 @pytest.mark.parametrize("split", [False, True])
 def test_refusal_consumes_only_its_own_release_id(mooncake, monkeypatch, split):
     worker, socket = _pull_receiver(mooncake, monkeypatch, 2)

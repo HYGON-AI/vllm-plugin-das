@@ -2443,6 +2443,11 @@ class MooncakeConnectorWorker:
         self.reqs_need_send: dict[TransferId, SendBlockMeta] = {}
         # All sources on this sender share the destination worker's page pool.
         self._active_destinations: dict[_Destination, set[int]] = {}
+        # Per RPC: a producer event can still be pending when a later RPC
+        # for the same D worker arrives with a different, ready source.
+        self._waiting_destinations: dict[
+            _Destination, dict[asyncio.Task, tuple[MooncakeXferMetadata, set[int]]]
+        ] = {}
         self._retired_transfers = _RetiredTransfers()
         self._early_releases = _EarlyReleases()
 
@@ -2875,6 +2880,20 @@ class MooncakeConnectorWorker:
         pages, conflicts = _destination_pages(
             meta, self.kv_cache_config.kv_cache_groups if has_transfer_blocks else (), retired
         )
+        # Check before waiting, not only when the source is ready: a faster
+        # transfer could otherwise finish and drop its hold in the meantime.
+        for tid, targets in pages.items():
+            for key, blocks in targets.items():
+                if not blocks.isdisjoint(self._active_destinations.get(key, ())):
+                    conflicts.add(tid)
+                    break
+                # Identical pulls can share a readiness event. Cancelling
+                # one must leave the other waiting, with its pages reserved.
+                waiting = self._waiting_destinations.get(key, {})
+                if any(not blocks.isdisjoint(other_blocks) and meta != other_meta
+                       for other_meta, other_blocks in waiting.values()):
+                    conflicts.add(tid)
+                    break
         invalid = []
         for d_req_id, (transfer_id, destinations) in meta.req_blocks.items():
             if d_req_id in retired:
@@ -2971,8 +2990,22 @@ class MooncakeConnectorWorker:
         # All children of one source share a readiness event and one DMA hold.
         waits = {asyncio.create_task(entry.ready.wait()): tid
                  for tid, (entry, _) in pending_reqs.items()}
+
+        def drop_wait(task):
+            tid = waits.pop(task)
+            targets = pages.pop(tid, {})
+            for key in targets:
+                waiting = self._waiting_destinations[key]
+                del waiting[task]
+                if not waiting:
+                    del self._waiting_destinations[key]
+            return tid, targets
+
         timeout_response = None
         try:
+            for task, tid in waits.items():
+                for key, blocks in pages.get(tid, {}).items():
+                    self._waiting_destinations.setdefault(key, {})[task] = (meta, blocks)
             while waits:
                 done, _ = await asyncio.wait(
                     waits, timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
@@ -3010,7 +3043,7 @@ class MooncakeConnectorWorker:
                 claimed = []
                 for task in done:
                     task.result()
-                    tid = waits.pop(task)
+                    tid, targets = drop_wait(task)
                     entry, ids = pending_reqs.pop(tid)
                     entry.drop_waiter(rank)
                     live = any(meta.req_blocks[ids[0]][1])
@@ -3020,7 +3053,8 @@ class MooncakeConnectorWorker:
                         elif live or hetero_kda:
                             rejected.extend(ids)
                         continue
-                    targets = pages.pop(tid, {})
+                    # No await between removing the wait and acquiring the
+                    # executor hold. A matching retry may already be writing.
                     occupied = any(
                         not blocks.isdisjoint(self._active_destinations.get(key, ()))
                         for key, blocks in targets.items()
@@ -3046,15 +3080,17 @@ class MooncakeConnectorWorker:
                     response.err_msg = response.err_msg or "Expired, duplicate or incompatible Mooncake pull"
                 await reply(response)
         finally:
-            for task in waits:
+            cancelled = list(waits)
+            for task in cancelled:
                 task.cancel()
+                drop_wait(task)
             for entry, _ in pending_reqs.values():
                 entry.drop_waiter(rank)
                 if (not entry.p_req_id and not entry.waiters
                         and self.reqs_need_send.get(entry.transfer_id) is entry):
                     del self.reqs_need_send[entry.transfer_id]
-            if waits:
-                await asyncio.gather(*waits, return_exceptions=True)
+            if cancelled:
+                await asyncio.gather(*cancelled, return_exceptions=True)
 
         # A blocked socket must not keep orphan events or wait tasks alive.
         if timeout_response is not None:
@@ -4001,37 +4037,41 @@ class MooncakeConnectorWorker:
                     ret_msg = await sock.recv()
                     response = self._xfer_resp_decoder.decode(ret_msg)
                     terminal_error = response.status == MooncakeXferResponseStatus.ERROR
-                    if cleanup_only and (terminal_error or response.err_reqs):
-                        # A refusal is local to this route, just like a lost
-                        # notification. No destination was advertised. Validate
-                        # the wire IDs before separating refusals from KV errors.
+                    if cleanup_only:
+                        # Release-only replies never publish KV. Validate every
+                        # frame against the same socket's outstanding IDs before
+                        # treating a known refusal as a route-local failure.
                         failed = response.err_reqs or ()
                         reported = [*(response.ok_reqs or ()), *failed]
                         finished = response.status == MooncakeXferResponseStatus.FINISH
-                        self.xfer_stats.record_failed_recv()
                         if (response.retired_reqs or (terminal_error and response.ok_reqs)
                                 or len(reported) != len(set(reported))
                                 or not pending.issuperset(reported)
-                                or (kda and finished and len(reported) != len(pending))):
-                            # This is a protocol violation, not a known release
-                            # failure. Empty targets must not hide unknown IDs.
-                            self._kv_load_error = f"Invalid Mooncake release response from {worker_addr}"
+                                or (kda and finished and len(reported) != len(pending))
+                                or (not finished and not terminal_error and not reported)):
+                            self.xfer_stats.record_failed_recv()
+                            self._kv_load_error = (
+                                f"Invalid Mooncake release response from {worker_addr}: "
+                                "Duplicate, unknown, conflicting or missing request IDs"
+                            )
                             logger.error("%s", self._kv_load_error)
                             return
-                        logger.warning(
-                            "Mooncake release refused for engine %s at %s, requests %s: %s",
-                            first.remote_engine_id, worker_addr, failed or pending, response.err_msg,
-                        )
+                        if terminal_error or failed:
+                            self.xfer_stats.record_failed_recv()
+                            logger.warning(
+                                "Mooncake release refused for engine %s at %s, requests %s: %s",
+                                first.remote_engine_id, worker_addr, failed or pending, response.err_msg,
+                            )
                         if terminal_error:
                             return
-                        # A rejected ID is accounted for on this socket but
-                        # must not consume a successful shard acknowledgement.
-                        pending.difference_update(failed)
-                        response.err_reqs = None
-                        if not response.ok_reqs:
-                            if finished:
-                                return
-                            continue
+                        pending.difference_update(reported)
+                        # Only successful acknowledgements count toward the
+                        # number of producer shards which observed a release.
+                        for rid in response.ok_reqs or ():
+                            pull_metas[rid].pull_tasks_count -= 1
+                        if finished:
+                            return
+                        continue
                     if terminal_error:
                         # A terminal error cannot validate any outstanding KV.
                         # Earlier CONTINUE acknowledgements remain valid.

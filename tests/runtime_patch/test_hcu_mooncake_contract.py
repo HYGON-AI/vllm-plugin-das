@@ -70,6 +70,7 @@ def _worker(
     worker._retired_transfers = mooncake._RetiredTransfers()
     worker._early_releases = mooncake._EarlyReleases()
     worker._active_destinations = {}
+    worker._waiting_destinations = {}
     worker._kv_send_error = None
     return worker
 
@@ -1563,6 +1564,80 @@ def test_replayed_cleanup_does_not_break_delayed_step5_pull(
         assert not replies and entry.sent_ranks == {0}
         assert not await worker.fetch_finished_sending_reqs()
         worker._send_blocks.assert_called_once()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+@pytest.mark.parametrize("step5", [False, True])
+@pytest.mark.parametrize("finish", ["publish", "cancel", "timeout"])
+def test_waiting_source_reserves_destination_until_handoff(
+    mooncake, sender, monkeypatch, step5, finish,
+):
+    worker, ready, transfer = sender
+    worker._step5_pd = step5
+    worker._step5_aux = None
+    unrelated = mooncake.SendBlockMeta("p-z", "z", [[3]], asyncio.Event())
+    unrelated.ready.set()
+    worker.reqs_need_send["z"] = unrelated
+    monkeypatch.setattr(mooncake.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.2 if finish == "timeout" else 5)
+
+    async def run():
+        waiting = asyncio.create_task(transfer(0, {"slow": ("y", [[2]])}, tp_size=1))
+        await asyncio.sleep(0)
+        assert worker.reqs_need_send["y"].waiters == {0: 1}
+        batch = {"conflict": ("x", [[2]]), "safe": ("z", [[1]])}
+        result = await transfer(0, batch, tp_size=1)
+        assert result.err_reqs == ["conflict"] and result.ok_reqs == ["safe"]
+        assert not ready.sent and not ready.sending
+        worker._send_blocks.assert_called_once_with("127.0.0.1:1234", [1048], [2016], [16])
+        assert await worker.fetch_finished_sending_reqs() == {"p-z"}
+
+        if finish == "publish":
+            publish = mooncake.MooncakeConnectorMetadata()
+            publish.reqs_to_send["p-y"] = ("y", [[2]])
+            await worker.record_send_reqs(publish)
+            assert (await waiting).ok_reqs == ["slow"]
+            assert await worker.fetch_finished_sending_reqs() == {"p-y"}
+        elif finish == "cancel":
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+        else:
+            assert (await waiting).err_reqs == ["slow"]
+        assert "y" not in worker.reqs_need_send
+        assert not worker._waiting_destinations
+        assert (await transfer(0, {"fresh": ("x", [[2]])}, tp_size=1)).ok_reqs == ["fresh"]
+        assert await worker.fetch_finished_sending_reqs() == {"p"}
+        assert not worker._active_destinations
+
+    asyncio.run(asyncio.wait_for(run(), timeout=6))
+
+
+def test_waiter_retry_keeps_exact_mapping_until_last_waiter_leaves(mooncake, sender):
+    worker, _, transfer = sender
+    worker._step5_aux = None
+
+    async def run():
+        original = {"a": ("y", [[1, 2]])}
+        tasks = [asyncio.create_task(transfer(0, original, tp_size=1)) for _ in range(2)]
+        await asyncio.sleep(0)
+        assert worker.reqs_need_send["y"].waiters == {0: 2}
+        tasks[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[0]
+        assert worker.reqs_need_send["y"].waiters == {0: 1}
+        # The page set is unchanged, but changing the order remaps the KV.
+        changed = await transfer(0, {"a": ("y", [[2, 1]])}, tp_size=1)
+        assert changed.err_reqs == ["a"]
+        assert (await transfer(0, {"b": ("x", [[1]])}, tp_size=1)).err_reqs == ["b"]
+        worker._send_blocks.assert_not_called()
+
+        publish = mooncake.MooncakeConnectorMetadata()
+        publish.reqs_to_send["p-y"] = ("y", [[1, 3]])
+        await worker.record_send_reqs(publish)
+        assert (await tasks[1]).ok_reqs == ["a"]
+        worker._send_blocks.assert_called_once()
+        assert not worker._waiting_destinations and not worker._active_destinations
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 
