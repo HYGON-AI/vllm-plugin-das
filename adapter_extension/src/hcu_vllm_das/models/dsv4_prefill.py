@@ -209,6 +209,35 @@ _PROJECTIONS = frozenset({(1536, 4096), (32768, 1024), (4096, 8192),
                           (8192, 1024), (4096, 4096), (4096, 2048)})
 
 
+def _native_fp8(a, b, sa, sb):
+    try:
+        return torch._scaled_mm(a, b, scale_a=sa, scale_b=sb, out_dtype=torch.bfloat16)
+    except torch.OutOfMemoryError:
+        raise
+    except (NotImplementedError, RuntimeError) as exc:
+        message = str(exc).lower()
+        if not (isinstance(exc, NotImplementedError)
+                or "hipblas_status_not_supported" in message
+                or ("_scaled_mm" in message and ("not supported" in message
+                                                 or "not implemented" in message))):
+            raise
+        core.logger.warning_once("V4 Flash FP8 channelwise GEMM unavailable: %s", exc)
+        return None
+
+
+def _probe_stream_fp8(device):
+    # Validate row/column scaling and the actual weight layouts before serving.
+    # M-specific algorithm gaps are also handled at dispatch.
+    for n, k in sorted(_PROJECTIONS):
+        a = torch.zeros((2048, k), device=device, dtype=torch.float8_e4m3fn)
+        b = torch.zeros((n, k), device=device, dtype=a.dtype)
+        sa = torch.ones((2048, 1), device=device, dtype=torch.float32)
+        sb = torch.ones((1, n), device=device, dtype=torch.float32)
+        if _native_fp8(a, b.T, sa, sb) is None:
+            return False
+    return True
+
+
 class _PrefillFP8(TritonFP8ScaledMMLinearKernel):
     """Dispatch aligned gfx938 row/column scaled GEMMs on the caller stream."""
 
@@ -228,10 +257,11 @@ class _PrefillFP8(TritonFP8ScaledMMLinearKernel):
                     and As.dtype == Bs.dtype == torch.float32
                     and As.numel() == m and Bs.numel() == n
                     and not torch.cuda.is_current_stream_capturing()):
-                return torch._scaled_mm(
-                    A, B, scale_a=As.reshape(m, 1).contiguous(),
-                    scale_b=Bs.reshape(1, n).contiguous(), out_dtype=out_dtype,
-                ).view(*output_shape)
+                result = _native_fp8(A, B, As.reshape(m, 1).contiguous(),
+                                     Bs.reshape(1, n).contiguous())
+                if result is not None:
+                    return result.view(*output_shape)
+                self.stream_fp8 = False
             # Keep shared experts on their own stream to overlap with routed
             # experts. The adapter's LightOp handle belongs to the default
             # stream. Fence both directions for the attention projections.
@@ -262,7 +292,8 @@ def _tune_prefill(model):
     route = getattr(backend, "_hcu_lightop_scaled_mm", None)
     use_lt = bool(route) and backend.triton_scaled_mm is route[0]
     stream_fp8 = (use_lt and _flag("HCU_DSV4_PCP_STREAM_FP8", default=True)
-                  and callable(getattr(torch, "_scaled_mm", None)))
+                  and callable(getattr(torch, "_scaled_mm", None))
+                  and _probe_stream_fp8(torch.cuda.current_device()))
     count = 0
     for layer in model.modules():
         scheme = getattr(layer, "scheme", None)

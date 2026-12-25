@@ -732,18 +732,37 @@ def test_pcp_draft_publication(prefill_platform):
 @pytest.mark.parametrize("key,value", [
     ("method", "mtp"), ("num_speculative_tokens", 4), ("moe_backend", "auto"),
     ("enable_adaptive_verification", True), ("draft_model_config", NS(enforce_eager=False)),
-    ("draft_model_config", None),
+    ("draft_model_config", None), ("draft_model_config", NS(enforce_eager=True)),
 ])
 def test_pcp_dspark_scope(key, value):
     cfg = config()
     spec = cfg.speculative_config = NS(method="dspark", moe_backend="deep_gemm",
-        num_speculative_tokens=5, draft_model_config=NS(enforce_eager=True))
-    with pytest.raises(ValueError, match="DSpark 5"):
-        port.validate(cfg)
-    cfg.model_config.hf_config.dspark_block_size = 5
+        num_speculative_tokens=5, draft_model_config=NS(enforce_eager=True,
+            hf_config=NS(model_type="deepseek_v4", dspark_block_size=5)))
     port.validate(cfg)
     setattr(spec, key, value)
     with pytest.raises(ValueError, match="DSpark 5"):
+        port.validate(cfg)
+
+
+@pytest.mark.parametrize("model,block", [("deepseek_v4", 3), ("deepseek_v41", 5)])
+def test_validate_actual_draft(model, block):
+    cfg = config()
+    cfg.model_config.hf_config.dspark_block_size = 5
+    draft = NS(enforce_eager=True, hf_config=NS(model_type=model, dspark_block_size=block))
+    cfg.speculative_config = NS(method="dspark", moe_backend="deep_gemm",
+                                num_speculative_tokens=5, draft_model_config=draft)
+    with pytest.raises(ValueError, match="DSpark 5"):
+        port.validate(cfg)
+
+
+@pytest.mark.parametrize("dspark", [False, True])
+def test_prefill_rejects_decode_auto_backend(dspark):
+    cfg = config()
+    if dspark:
+        cfg.speculative_config = NS(method="dspark")
+    cfg.additional_config = {"dsv4_all2all_backend": "deepep_auto"}
+    with pytest.raises(ValueError, match="dsv4_all2all_backend"):
         port.validate(cfg)
 
 
@@ -759,7 +778,10 @@ def test_pcp_dspark_private_draft_config(monkeypatch, request):
     cfg.speculative_config.moe_backend = "deep_gemm"
     cfg.kernel_config = NS(moe_backend="deep_gemm_mega_moe")
     cfg.additional_config["hcu_static_eplb"] = {"num_redundant_experts": 16}
+    cfg.additional_config["dsv4_all2all_backend"] = "deepep_auto"
     local = dsv4_decode._config(cfg, draft=True)
+    assert not dsv4_decode.scope.use_auto(local)
+    assert cfg.additional_config["dsv4_all2all_backend"] == "deepep_auto"
     assert local.parallel_config.prefill_context_parallel_size == 1
     assert moe_pcp_size(local) == 8
     assert "hcu_static_eplb" not in local.additional_config
@@ -832,6 +854,7 @@ def test_bundle_kv_preserves_bits(indexer, rows):
 
 
 @pytest.mark.hcu
+@pytest.mark.gfx938
 @pytest.mark.parametrize("use_lt,stream_fp8", [(False, False), (True, False), (True, True)])
 def test_prefill_fp8_stream_and_fallback(use_lt, stream_fp8, monkeypatch):
     import torch
@@ -839,6 +862,8 @@ def test_prefill_fp8_stream_and_fallback(use_lt, stream_fp8, monkeypatch):
 
     if not torch.cuda.is_available() or not torch.version.hip:
         pytest.skip("Requires HIP")
+    if not torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.startswith("gfx938"):
+        pytest.skip("Requires gfx938")
     kernel = object.__new__(pre._PrefillFP8)
     kernel.use_lt = use_lt
     kernel.stream_fp8 = stream_fp8
@@ -953,7 +978,7 @@ def test_prefill_accepts_older_mla_adapter(monkeypatch, case):
     assert attn._direct_prefill(forward) is forward
 
 
-def test_flash_draft_projector_keeps_pcp_order(prefill_platform):
+def _flash_draft():
     import torch
     from vllm.model_executor.layers.linear import ReplicatedLinear
     from hcu_vllm_das.models import dsv4_decode as dec
@@ -966,6 +991,15 @@ def test_flash_draft_projector_keeps_pcp_order(prefill_platform):
     draft = dec.HcuV4DraftForCausalLM.__new__(dec.HcuV4DraftForCausalLM)
     torch.nn.Module.__init__(draft)
     draft.model = NS(main_proj=proj, combine_hidden_states=lambda x: x.sum(-1, keepdim=True))
+    draft._pcp_prefill = True
+    return draft
+
+
+def test_flash_draft_projector_keeps_pcp_order(prefill_platform):
+    import torch
+
+    draft = _flash_draft()
+    kernel = draft.model.main_proj.scheme.fp8_linear
     draft._pcp_prefill = False
     cfg = config()
     assert draft.get_pcp_context_projector(cfg) is None
@@ -1087,3 +1121,187 @@ def test_compact_zeroing_rejects_inconsistent_segment_count():
     meta = (torch.tensor([1024, 2048], dtype=torch.uint64),
             torch.tensor([1024]), torch.tensor([512, 512]), 2, 4096, 2)
     assert _compact_zeroing(meta) is meta
+
+
+@pytest.mark.parametrize("error", ["unsupported", "missing", "oom", "device"])
+def test_stream_fp8_capability_errors(monkeypatch, error):
+    import torch
+    from hcu_vllm_das.models import dsv4_prefill as pre
+
+    failure = {"unsupported": RuntimeError("HIPBLAS_STATUS_NOT_SUPPORTED"),
+               "missing": NotImplementedError("missing backend"),
+               "oom": torch.OutOfMemoryError("OOM"),
+               "device": RuntimeError("device fault")}[error]
+
+    def fail(a, b, *, scale_a, scale_b, out_dtype):
+        assert scale_a.shape == (len(a), 1) and scale_b.shape == (1, b.shape[1])
+        raise failure
+
+    monkeypatch.setattr(torch, "_scaled_mm", fail, raising=False)
+    if error in ("unsupported", "missing"):
+        assert not pre._probe_stream_fp8("meta")
+    else:
+        with pytest.raises(type(failure), match=str(failure)):
+            pre._probe_stream_fp8("meta")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_draft_profile_global_context_restores_worker(monkeypatch, fail):
+    import torch
+    from hcu_adapter.bridges.vllm_worker import Worker
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+    from hcu_vllm_das.dsv41 import worker
+
+    events = []
+    spec = object.__new__(DFlashSpeculator)
+    spec.hidden_states = torch.empty(32768, 2)
+    spec.context_positions = torch.zeros(32768, dtype=torch.long)
+
+    def combine(states):
+        events.append(("project", states.shape))
+        return states[:, :2]
+
+    def kv(states, positions, slots):
+        assert slots is None and len(positions) == len(states)
+        events.append(("kv", states.shape))
+        if fail:
+            raise torch.OutOfMemoryError("draft profile")
+
+    spec.model = NS(combine_hidden_states=combine, precompute_and_store_context_kv=kv)
+    spec.propose = original = lambda **kw: events.append(("local", len(kw["last_hidden_states"])))
+    cfg = config()
+    cfg.speculative_config = NS(method="dspark")
+    runner = NS(max_num_tokens=32768, max_num_reqs=64, speculator=spec, pcp_manager=object())
+    instance = object.__new__(worker.HcuDSV41PcpWorker)
+    instance.vllm_config = cfg
+    instance.parallel_config = cfg.parallel_config
+    instance.model_runner = runner
+    instance.rank = 0
+    monkeypatch.setattr(worker, "_check_v4_collectives", lambda *_: None)
+    monkeypatch.setattr(instance, "_uses_pcp_channel_fp8", lambda: True)
+
+    def profile(self):
+        assert runner.max_num_tokens == 4224
+        x = torch.zeros(4224, 2)
+        spec.propose(is_profile=True, skip_attn_for_dummy_run=True,
+                     last_hidden_states=x, aux_hidden_states=[x, x, x])
+        return 41
+
+    monkeypatch.setattr(Worker, "determine_available_memory", profile)
+    if fail:
+        with pytest.raises(torch.OutOfMemoryError, match="draft profile"):
+            instance.determine_available_memory()
+    else:
+        assert instance.determine_available_memory() == 41
+    assert events[:2] == [("project", (32768, 6)), ("kv", (32768, 2))]
+    assert events[2:] == ([] if fail else [("local", 4224)])
+    assert runner.max_num_tokens == 32768 and spec.propose is original
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_pcp_policy_consensus(monkeypatch, mismatch):
+    import torch
+    import vllm.distributed as dist
+    from hcu_vllm_das.dsv41.worker import _check_v4_collectives
+    from hcu_vllm_das.models.dsv4_attention import V4Attention
+
+    layer = object.__new__(V4Attention)
+    layer._bundle_kv, layer._pair_scores = True, False
+    pcp = NS(world_size=8, cpu_group=object())
+    monkeypatch.setattr(dist, "get_pcp_group", lambda: pcp)
+
+    def gather(items, policy, group):
+        assert group is pcp.cpu_group and len(items) == 8
+        assert policy == (((True, False),), False)
+        items[:] = [policy] * 8
+        if mismatch:
+            items[-1] = (((False, True),), False)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    runner = NS(model=NS(modules=lambda: [layer]))
+    if mismatch:
+        with pytest.raises(RuntimeError, match="PCP ranks disagree"):
+            _check_v4_collectives(runner, config())
+    else:
+        _check_v4_collectives(runner, config())
+
+
+@pytest.mark.parametrize("prompt_scores", [False, True])
+def test_flash_draft_runner_projection(prefill_platform, monkeypatch, prompt_scores):
+    """Drive the audited Core sampler up to the DFlash context store."""
+    import inspect
+    from contextlib import nullcontext
+    from dataclasses import dataclass
+    from unittest.mock import Mock
+
+    import numpy as np
+    import torch
+    from vllm.v1.worker.gpu import model_runner as mr, pcp_manager as pcp
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+    from hcu_vllm_das.dsv41 import prefill_sample_rpc as rpc
+
+    # Exercise installation even when the V4.1 extension was not loaded.
+    monkeypatch.setenv(rpc.RANK_LOCAL_PROJ_ENV, "1")
+    monkeypatch.setattr(rpc, "_installed", dict(rpc._installed))
+    monkeypatch.setattr(mr.GPUModelRunner, "sample_tokens", mr.GPUModelRunner.sample_tokens)
+    if not hasattr(pcp.PCPManager, "restore_sampled_hidden_states"):
+        monkeypatch.setattr(pcp.PCPManager, "restore_sampled_hidden_states", None, raising=False)
+        monkeypatch.delattr(pcp.PCPManager, "restore_sampled_hidden_states")
+    assert rpc.install_rank_local_projection()
+    sample = inspect.unwrap(mr.GPUModelRunner.sample_tokens)
+    monkeypatch.setitem(sample.__globals__, "AsyncOutput", Mock())
+    monkeypatch.setitem(sample.__globals__, "use_workspace_lane", lambda _: nullcontext())
+
+    @dataclass
+    class Batch:
+        logits_indices: torch.Tensor
+        positions: torch.Tensor
+        input_ids: torch.Tensor
+        num_reqs = 1
+        num_tokens = 4
+        num_draft_tokens = 0
+        is_prefilling_np = np.array([True])
+        idx_mapping_np = np.array([0])
+        idx_mapping = torch.tensor([0])
+        req_ids = ["r"]
+        query_start_loc = torch.tensor([0, 4])
+
+    batch = Batch(torch.tensor([3]), torch.arange(4), torch.arange(4))
+    manager = object.__new__(pcp.PCPManager)
+    manager._global_batch = batch
+    manager._hidden_restore_idx = torch.tensor([3, 1, 2, 0])
+    gathered = []
+
+    def gather(rows, dim):
+        gathered.append(tuple(rows.shape))
+        return rows
+
+    monkeypatch.setattr(pcp, "get_pcp_group", lambda: NS(all_gather=gather))
+    hidden = torch.arange(8).reshape(4, 2)
+    aux = [hidden + i for i in range(3)]
+    draft = _flash_draft()
+    spec = object.__new__(DFlashSpeculator)
+    spec.model = draft
+    spec.hidden_states = torch.empty(4, 1, dtype=hidden.dtype)
+
+    class Stored(Exception):
+        pass
+
+    def propose(batch, attn, slots, last, states, *args, **kwargs):
+        spec._store_hidden_states(batch.num_tokens, last, states)
+        raise Stored
+
+    state = Mock(input_batch=batch, hidden_states=hidden, aux_hidden_states=aux,
+                 num_spec_tokens_to_schedule=0)
+    runner = Mock(execute_model_state=state, pcp_manager=manager, is_last_pp_rank=True,
+                  batch_sharder=None, pp_handler=None, vllm_config=config(),
+                  speculator=NS(model=draft, propose=propose, supports_mm_inputs=False),
+                  aux_output_connector=None, model=NS(compute_logits=Mock()))
+    runner.prompt_logprobs_worker.uses_prompt_logprobs = np.array([prompt_scores])
+    runner.prompt_logprobs_worker.token_id_scores = {}
+    runner.sample.return_value = Mock(), 1, 0
+    with pytest.raises(Stored):
+        sample(runner, None)
+    expected = draft.combine_hidden_states(torch.cat(aux, dim=-1))[manager._hidden_restore_idx]
+    assert torch.equal(spec.hidden_states, expected)
+    assert gathered == ([(4, 2)] * 4 if prompt_scores else [(1, 2), (4, 1)])

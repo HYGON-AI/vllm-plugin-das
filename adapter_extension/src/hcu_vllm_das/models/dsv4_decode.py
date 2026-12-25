@@ -104,6 +104,7 @@ def _config(cfg, *, draft=False):
         scope.dsv4_prefill.check_health()
         # Keep attention replicated. Only the experts share the target EP group.
         cfg = draft_config(cfg)
+        cfg.additional_config.pop("dsv4_all2all_backend", None)
         if (cfg.speculative_config.target_parallel_config.prefill_context_parallel_size != 8
                 or cfg.kernel_config.moe_backend != "deep_gemm"
                 or cfg.speculative_config.num_speculative_tokens != 5):
@@ -371,10 +372,10 @@ class HcuV4DraftForCausalLM(dspark.DSparkDeepseekV4ForCausalLM):
         if (type(kernel) is not TritonFP8ScaledMMLinearKernel
                 or kernel.config.activation_quant_key != kFp8DynamicTokenSym):
             return None
-        core.logger.info_once("V4 Flash DSpark: projecting local PCP context before gather")
         return self._project_pcp_context
 
     def _project_pcp_context(self, aux_hidden_states):
+        core.logger.info_once("V4 Flash DSpark: projecting local PCP context before gather")
         return self.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
 
     @torch.inference_mode()

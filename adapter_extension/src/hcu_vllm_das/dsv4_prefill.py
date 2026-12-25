@@ -62,13 +62,17 @@ def validate(cfg):
             or cache.cache_dtype not in ("fp8", "fp8_ds_mla")
             or m.quantization != "compressed-tensors"):
         raise ValueError("V4 prefill requires standalone eager MRV2 with Channel FP8 and FP8 KV")
+    if "dsv4_all2all_backend" in (getattr(cfg, "additional_config", None) or {}):
+        raise ValueError("V4 PCP8 prefill requires DeepEP HT without dsv4_all2all_backend")
     spec = cfg.speculative_config
     if spec is not None:
         if _entry is not None and _draft_entry is None:
             raise ValueError("V4 prefill cannot use a foreign DSpark draft registration")
         draft = getattr(spec, "draft_model_config", None)
+        draft_hf = getattr(draft, "hf_config", None)
         if (getattr(spec, "method", None) != "dspark"
-                or getattr(m.hf_config, "dspark_block_size", None) != 5
+                or getattr(draft_hf, "model_type", None) != "deepseek_v4"
+                or getattr(draft_hf, "dspark_block_size", None) != 5
                 or spec.num_speculative_tokens != 5
                 or not getattr(draft, "enforce_eager", False)
                 or getattr(spec, "enable_adaptive_verification", False)

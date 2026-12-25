@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reuse Core profiling with rank-local HCU V4.1 PCP dummy inputs."""
+from contextlib import contextmanager, nullcontext
+
 from vllm.logger import init_logger
 from hcu_adapter.bridges.vllm_worker import Worker
 
@@ -76,6 +78,64 @@ def _tune_v4_zeroing(zeroer, *, compact=False):
         zeroer._meta = _compact_zeroing(zeroer._meta)
 
 
+def _check_v4_collectives(runner, config):
+    """Check the actual layer decisions once, before the first PCP forward."""
+    import torch
+    from vllm.distributed import get_pcp_group
+    from ..models.dsv4_attention import V4Attention
+    from .prefill_sample_rpc import install_rank_local_projection
+
+    layers = tuple((m._bundle_kv, m._pair_scores) for m in runner.model.modules()
+                   if isinstance(m, V4Attention))
+    project = False
+    if config.speculative_config is not None:
+        draft = runner.speculator.model
+        project = (install_rank_local_projection()
+                   and draft.get_pcp_context_projector(config) is not None)
+    group = get_pcp_group()
+    policy = (layers, project)
+    policies = [None] * group.world_size
+    with torch.inference_mode(False):
+        torch.distributed.all_gather_object(policies, policy, group=group.cpu_group)
+    if any(other != policy for other in policies):
+        raise RuntimeError("V4 PCP ranks disagree on KV/score packing or DSpark projection")
+
+
+@contextmanager
+def _profile_global_draft(speculator, tokens):
+    """Measure global DFlash context inside Core's peak tracker and draft lane."""
+    propose = speculator.propose
+    previous = vars(speculator).get("propose")
+
+    def profile(*args, **kwargs):
+        if kwargs.get("is_profile") and kwargs.get("skip_attn_for_dummy_run"):
+            # The normal dummy pass uses local PCP rows. Mixed batches and
+            # prompt logprobs can still restore *all* target and auxiliary rows.
+            # Keep them live together through Core's cat, projection and KV norm.
+            def restored(x):
+                return x.new_zeros((tokens, *x.shape[1:]))
+
+            hidden = restored(kwargs["last_hidden_states"])
+            aux = [restored(x) for x in kwargs["aux_hidden_states"]]
+            speculator._store_hidden_states(tokens, hidden, aux)
+            # Slot mappings and cache pages do not exist yet. As in DFlash,
+            # run the actual layer projections without writing dummy slots.
+            speculator._precompute_context_kv(0, tokens, dummy_run=True)
+            logger.info_once("V4 Flash DSpark: profiled %d global context rows (%d aux)",
+                             tokens, len(aux))
+            del hidden, aux
+        return propose(*args, **kwargs)
+
+    speculator.propose = profile
+    try:
+        yield
+    finally:
+        if previous is None:
+            del speculator.propose
+        else:
+            speculator.propose = previous
+
+
 class HcuDSV41PcpWorker(Worker):
     def _uses_pcp_channel_fp8(self):
         return uses_pcp_channel_fp8(self.vllm_config)
@@ -113,7 +173,14 @@ class HcuDSV41PcpWorker(Worker):
         if (not self._uses_pcp_channel_fp8() or runner.pcp_manager is None
                 or self.vllm_config.cache_config.swa_bounded_replay):
             return super().determine_available_memory()
+        from .. import dsv4_prefill
+
         global_tokens = runner.max_num_tokens
+        draft_profile = nullcontext()
+        if dsv4_prefill.is_v4(self.vllm_config):
+            _check_v4_collectives(runner, self.vllm_config)
+            if self.vllm_config.speculative_config is not None:
+                draft_profile = _profile_global_draft(runner.speculator, global_tokens)
         local_tokens = local_token_bound(
             global_tokens, runner.max_num_reqs,
             self.parallel_config.prefill_context_parallel_size)
@@ -127,6 +194,7 @@ class HcuDSV41PcpWorker(Worker):
         # their global budget. Real inference restores the original runner bound.
         runner.max_num_tokens = local_tokens
         try:
-            return super().determine_available_memory()
+            with draft_profile:
+                return super().determine_available_memory()
         finally:
             runner.max_num_tokens = global_tokens
