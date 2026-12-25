@@ -11,15 +11,18 @@ image inputs. Core constructs the manager before KV cache allocation and
 attaches block tables later through `set_block_tables()`.
 
 The repository-root `vllm_hcu` tree is a legacy reference with a different
-manager interface. Its `HcuGPUModelRunnerV2` path rejects V4.1 multimodal
-PCP during configuration. The older `DeepseekV4ForCausalLM` model also
-remains text-only.
+manager interface. It rejects V4.1 multimodal PCP and V4.1 Layer Split,
+including text-only Layer Split on PD prefill workers. The legacy V4.1
+attention path cannot restore the owner's history for shared cache slots.
+The older `DeepseekV4ForCausalLM` model remains text-only.
 
 ## Required service shape
 
 - use a checkpoint whose `config.json` contains the V4.1 vision metadata and
   vision weights
 - omit `--language-model-only`
+- omit `--enable-prompt-embeds` for V4.1 PCP. Direct prompt embeddings
+  require per-shard offsets. Text and image inputs work without this flag.
 - use TP1 and PCP8 for standalone multimodal PCP, with or without Layer Split.
   Text-only PCP4 remains available with `--language-model-only`.
 - if Layer Split is enabled in a single-node test, omit the KV transfer config.

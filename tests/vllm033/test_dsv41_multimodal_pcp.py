@@ -89,6 +89,22 @@ def test_multimodal_runner_factory(config, monkeypatch, profile, split):
         build_manager()
 
 
+def _pcp_model(config, monkeypatch, mode):
+    from hcu_vllm_das.models.v41_pcp import HcuV41PcpForCausalLM
+
+    monkeypatch.setenv("VLLM_HCU_DSV41_BALANCED_PCP_REPLAY", "1")
+    config.model_config.hf_text_config.sliding_window = 128
+    config.cache_config = NS(swa_bounded_replay=True)
+    config.additional_config["hcu_dsv41_w4a8_ht_fixed_capacity"] = mode == "w4a8"
+    if mode != "regular":
+        config.model_config.quantization = "hcu_dsv41_ct_w4a8"
+    if mode == "balanced":
+        config.kernel_config.moe_backend = "deep_gemm_mega_moe"
+    outer = object.__new__(HcuV41PcpForCausalLM)
+    outer._hcu_pcp_config = config
+    return outer
+
+
 @pytest.mark.parametrize("mode", ["regular", "w4a8", "balanced"])
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("tail", range(1, 9))
@@ -101,21 +117,13 @@ def test_pcp_image_chunk_tail(config, monkeypatch, mode, split, tail, crosses_bo
     from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
     from vllm.v1.worker.gpu.mm import encoder_runner
     from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
-    from hcu_vllm_das.models.v41_pcp import HcuV41PcpForCausalLM
     from hcu_vllm_das.dsv41.pcp_replay import WindowBalancedPCPManager
     from hcu_vllm_das.dsv41.w4a8_profile import W4A8ProfilePCPManager
 
     monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
     monkeypatch.setattr(encoder_runner, "PIN_MEMORY", False)
-    monkeypatch.setenv("VLLM_HCU_DSV41_BALANCED_PCP_REPLAY", "1")
-    config.model_config.hf_text_config.sliding_window = 128
-    config.cache_config = NS(swa_bounded_replay=True)
-    config.additional_config["hcu_dsv41_w4a8_ht_fixed_capacity"] = mode == "w4a8"
-    if mode == "balanced":
-        config.kernel_config.moe_backend = "deep_gemm_mega_moe"
+    outer = _pcp_model(config, monkeypatch, mode)
     runner = _create_runner(config, monkeypatch, mode != "regular", split)
-    outer = object.__new__(HcuV41PcpForCausalLM)
-    outer._hcu_pcp_config = config
     state = object.__new__(outer.get_model_state_cls())
     state.supports_mm_inputs = True
     state.mm_pruner = state.prompt_embeds_state = None
@@ -171,6 +179,22 @@ def test_pcp_image_chunk_tail(config, monkeypatch, mode, split, tail, crosses_bo
                 pos = 32768 + rank
                 expected = pos - feature.mm_position.offset if pos < image_end else -1
                 assert result[0].item() == expected
+
+
+@pytest.mark.parametrize("mode", ["regular", "w4a8", "balanced"])
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_pcp_rejects_direct_prompt_embeds(config, monkeypatch, mode, multimodal):
+    from vllm.v1.worker.gpu.model_states import init_model_state
+
+    config.model_config.enable_prompt_embeds = True
+    config.model_config.supports_multimodal_inputs = multimodal
+    outer = _pcp_model(config, monkeypatch, mode)
+    assert not outer.get_model_state_cls().supports_prompt_embeds
+    with pytest.raises(ValueError, match="--enable-prompt-embeds"):
+        init_model_state(config, outer, None, torch.device("cpu"))
+
+    config.parallel_config.prefill_context_parallel_size = 1
+    assert outer.get_model_state_cls().supports_prompt_embeds
 
 
 def test_replicated_runner_only_matches_v41_multimodal_pcp(config):

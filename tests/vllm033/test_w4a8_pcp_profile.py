@@ -128,6 +128,8 @@ def test_reserves_workspace_before_core_measures_forward(monkeypatch, multimodal
         kernel_config=NS(moe_backend="deep_gemm"),
     )
     manager_cls = runner.pcp_manager_cls
+    assert issubclass(manager_cls, profile.W4A8ProfilePCPManager)
+    assert (manager_cls is not profile.W4A8ProfilePCPManager) == multimodal
     manager = object.__new__(manager_cls)
     manager.pcp_world_size, manager.pcp_rank = 8, 0
     manager.shard_decode_requests = False
@@ -154,6 +156,7 @@ def test_reserves_workspace_before_core_measures_forward(monkeypatch, multimodal
     monkeypatch.setattr(profile.W4A8ProfilePCPManager, "validate_config",
                         staticmethod(lambda cfg, mm: calls.append((cfg, mm))))
     manager_cls.validate_config(runner.vllm_config, multimodal)
+    # The multimodal subclass consumes True and delegates False to the base.
     assert calls == [(runner.vllm_config, False)]
 
 

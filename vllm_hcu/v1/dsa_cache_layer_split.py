@@ -38,8 +38,6 @@ from typing import Any
 import torch
 from vllm.logger import init_logger
 
-from vllm_hcu.deepseek_v4_runtime import DEEPSEEK_V4_KERNEL_PAGE_SIZE, is_deepseek_v4
-
 logger = init_logger(__name__)
 
 # Flat contiguous broadcast scratch keyed by (pool, device, dtype). Sized to
@@ -177,11 +175,6 @@ _DSA_LAYER_SPLIT_ARCHITECTURES = frozenset(
         # the config capability check below, as in SGLang's is_deepseek_dsa.
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
-        # DeepSeek V4.1's multimodal outer model still exposes the same
-        # sparse-MLA indexer contract as the text V4 family.  Layer Split is
-        # applied to the language-model KV cache after the vision embeddings
-        # have been merged, so the VL wrapper does not change ownership.
-        "DeepseekV41ForCausalLM",
         "GlmMoeDsaForCausalLM",
         "HYV4ForCausalLM",
     }
@@ -274,20 +267,23 @@ def _dsa_capability_error(model_config: Any | None) -> str:
     return "the HCU DSA runtime capability is unavailable"
 
 
-def _require_layer_split_worker(vllm_config: Any, pcp: int) -> None:
-    """Allow local V4.1 PCP8 while preserving the PD producer requirement elsewhere."""
+def _require_pd_prefill_worker(vllm_config: Any) -> None:
+    """Only a PD-disaggregated prefill worker may split DSA cache layers.
+
+    Mirrors SGLang ``model_hook`` (``disaggregation_mode == "prefill"``): a
+    worker that also decodes reads every layer's cache on every step, so the
+    owner broadcast would run per layer per decode step over the whole layer
+    pool. The decode worker receives full per-layer cache via KV transfer.
+    """
     kv_transfer = getattr(vllm_config, "kv_transfer_config", None)
-    if kv_transfer is None and pcp == 8:
-        model = getattr(vllm_config, "model_config", None)
-        architectures = getattr(model, "architectures", None) or ()
-        if architectures and architectures[0] == "DeepseekV41ForCausalLM":
-            return
     kv_role = getattr(kv_transfer, "kv_role", None)
     if kv_role != "kv_producer":
         raise ValueError(
-            "enable_dsa_cache_layer_split requires standalone DeepSeek V4.1 "
-            "PCP8 or a PD prefill worker with kv_role='kv_producer'; got "
-            f"kv_role={kv_role!r}."
+            "enable_dsa_cache_layer_split is only supported on a "
+            "PD-disaggregated prefill worker (--kv-transfer-config with "
+            f"kv_role='kv_producer'); got kv_role={kv_role!r}. Workers that "
+            "also run decode require full local DSA cache; drop "
+            "--enable-dsa-cache-layer-split."
         )
 
 
@@ -295,8 +291,8 @@ def validate_dsa_cache_layer_split(vllm_config: Any) -> None:
     """Raise if the flag is on but SGLang prerequisites fail.
 
     Mirrors SGLang ``server_args`` / ``model_hook`` checks for
-    ``--enable-dsa-cache-layer-split``: standalone PCP or PD prefill worker,
-    Prefill-CP > 1, no pipeline parallel, and an HCU-supported DSA MLA capability
+    ``--enable-dsa-cache-layer-split``: PD prefill worker, Prefill-CP > 1,
+    no pipeline parallel, and an HCU-supported DSA MLA capability
     (architecture + ``index_topk`` + MLA runtime).
     """
     if not is_dsa_cache_layer_split_requested(vllm_config):
@@ -319,7 +315,7 @@ def validate_dsa_cache_layer_split(vllm_config: Any) -> None:
             "enable_dsa_cache_layer_split does not support "
             f"pipeline_parallel_size > 1 (got {pp})."
         )
-    _require_layer_split_worker(vllm_config, pcp)
+    _require_pd_prefill_worker(vllm_config)
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None:
         raise ValueError(
@@ -336,8 +332,8 @@ def validate_dsa_cache_layer_split(vllm_config: Any) -> None:
             "enable_dsa_cache_layer_split requires "
             "prefill_context_parallel_size <= num_hidden_layers "
             f"(got pcp={pcp}, num_hidden_layers={total_layers}); "
-            "PCP ranks with an empty owned range cannot register split KV "
-            "tensors."
+            "PCP ranks with an empty owned range cannot register Mooncake "
+            "KV tensors."
         )
     _require_unsplittable_manager_block(vllm_config)
 
@@ -347,18 +343,16 @@ def _require_unsplittable_manager_block(vllm_config: Any) -> None:
 
     Upstream ``create_kv_cache_views`` subdivides a manager block into kernel
     pages only when ``block_stride`` equals one dense page. The packed stride
-    is larger than a page, so the manager block must fit one kernel page.
-    V4.1 uses a larger page than the other sparse MLA families.
+    is larger than a page, so a manager block of 128 tokens cannot become two
+    FLASHMLA sparse kernel blocks of 64. Fail here instead of at allocation.
     """
     cache_config = getattr(vllm_config, "cache_config", None)
     block_size = getattr(cache_config, "block_size", None)
     if block_size is None:
         return
     block_size = int(block_size)
-    is_v4 = is_deepseek_v4(vllm_config)
-    kernel_page = DEEPSEEK_V4_KERNEL_PAGE_SIZE if is_v4 else 64
-    # The platform rounds V4 blocks up to whole pages, even for explicit sizes.
-    if block_size > kernel_page and (is_v4 or block_size % kernel_page == 0):
+    kernel_page = 64
+    if block_size > kernel_page and block_size % kernel_page == 0:
         raise ValueError(
             "enable_dsa_cache_layer_split packs every layer into one block "
             "stride, so a manager block cannot be split into kernel blocks. "

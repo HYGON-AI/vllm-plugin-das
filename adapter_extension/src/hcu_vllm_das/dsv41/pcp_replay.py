@@ -27,7 +27,11 @@ def supports_balanced_replay(cfg):
             and getattr(cfg.model_config.hf_text_config, 'sliding_window', None) == 128)
 
 
-class MultimodalPCPModelState(DeepseekV41ModelState):
+class V41PCPModelState(DeepseekV41ModelState):
+    # Core overlays prompt embeddings from the request's global offset.
+    # A PCP rank can own multiple disjoint spans of the same request.
+    supports_prompt_embeds = False
+
     def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
         if self.supports_mm_inputs and input_batch.pcp is not None and input_batch.num_tokens == 0:
             # Core keeps one zero-length row on an empty rank. Its start can
@@ -37,7 +41,7 @@ class MultimodalPCPModelState(DeepseekV41ModelState):
         return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
 
 
-class FixedHTReplayModelState(MultimodalPCPModelState):
+class FixedHTReplayModelState(V41PCPModelState):
     def _prepare_replay_batch(self, input_batch, *args, **kwargs):
         super()._prepare_replay_batch(input_batch, *args, **kwargs)
         replay = self.decoder_replay_layers.replay_batch
@@ -166,7 +170,7 @@ class WindowBalancedPCPManager(MultimodalPCPManager):
         return local
 
 
-class WindowBalancedModelState(MultimodalPCPModelState):
+class WindowBalancedModelState(V41PCPModelState):
     def _kept_input_batch(self, input_batch, slot_mappings, replay_start, kept_lens, num_padded):
         if (getattr(input_batch, '_hcu_equal_replay_window', None)
                 == self.decoder_replay_layers.window):

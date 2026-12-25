@@ -255,7 +255,7 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
     def get_model_state_cls(self):
         from ..dsv41.pcp_replay import (
             FixedHTReplayModelState,
-            MultimodalPCPModelState,
+            V41PCPModelState,
             WindowBalancedModelState,
             supports_balanced_replay,
         )
@@ -270,9 +270,8 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
 
             if config.cache_config.swa_bounded_replay and uses_w4a8_pcp_profile(config):
                 return FixedHTReplayModelState
-        if (config.parallel_config.prefill_context_parallel_size > 1
-                and getattr(config.model_config, 'supports_multimodal_inputs', False)):
-            return MultimodalPCPModelState
+        if config.parallel_config.prefill_context_parallel_size > 1:
+            return V41PCPModelState
         return super().get_model_state_cls()
 
     def __init__(self, *, vllm_config, prefix=''):

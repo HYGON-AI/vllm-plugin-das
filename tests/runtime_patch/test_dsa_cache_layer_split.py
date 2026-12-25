@@ -162,7 +162,6 @@ def test_validate_ok_with_pcp(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
-        "DeepseekV41ForCausalLM",
         "GlmMoeDsaForCausalLM",
         "HYV4ForCausalLM",
     ],
@@ -213,34 +212,24 @@ def test_hyv4_ignores_dsa_env_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("kv_role", [None, "kv_consumer", "kv_both"])
-def test_validate_rejects_non_prefill_layer_split_worker(
+def test_validate_requires_pd_prefill_worker(
     monkeypatch: pytest.MonkeyPatch, kv_role: str | None
 ) -> None:
-    """Decode-capable workers cannot use the owner-broadcast layout."""
+    """SGLang model_hook: layer split only on PD prefill workers."""
     _set_layer_split(monkeypatch, True)
     with pytest.raises(ValueError, match="kv_producer"):
         validate_dsa_cache_layer_split(_pd_prefill_cfg(kv_role=kv_role))
 
 
-def test_validate_allows_standalone_pcp_layer_split(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A single-node PCP worker needs no Mooncake connector for Layer Split."""
-    _set_layer_split(monkeypatch, True)
-    cfg = _pd_prefill_cfg(("DeepseekV41ForCausalLM",), kv_role=None)
+@pytest.mark.parametrize("kv_role", [None, "kv_producer"])
+def test_legacy_layer_split_rejects_v41(kv_role: str | None) -> None:
+    cfg = _pd_prefill_cfg(("DeepseekV41ForCausalLM",), kv_role=kv_role)
+    cfg.parallel_config.prefill_context_parallel_size = 8
+    cfg.model_config.hf_config.num_hidden_layers = 48
     cfg.cache_config = SimpleNamespace(block_size=256)
-    with pytest.raises(ValueError, match="PCP8"):
+    with pytest.raises(ValueError, match="kv_producer" if kv_role is None else "DeepseekV41"):
         validate_dsa_cache_layer_split(cfg)
-    cfg.parallel_config.prefill_context_parallel_size = 8
-    validate_dsa_cache_layer_split(cfg)
-    for role in ("kv_consumer", "kv_both"):
-        cfg.kv_transfer_config = SimpleNamespace(kv_role=role)
-        with pytest.raises(ValueError, match="kv_producer"):
-            validate_dsa_cache_layer_split(cfg)
-    cfg = _pd_prefill_cfg(("HYV4ForCausalLM",), kv_role=None)
-    cfg.parallel_config.prefill_context_parallel_size = 8
-    with pytest.raises(ValueError, match="kv_producer"):
-        validate_dsa_cache_layer_split(cfg)
+    assert not layer_split_mod.is_hcu_dsa_mla_model(cfg.model_config)
 
 
 def test_validate_rejects_non_dsa(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1318,41 +1307,16 @@ def test_family_key_unifies_allocator_view_and_mla_squeeze() -> None:
     assert _family_key(registered, indexer) != _family_key(registered, name)
 
 
-@pytest.mark.parametrize(("architecture", "kernel_page"), [
-    ("HYV4ForCausalLM", 64),
-    ("DeepseekV32ForCausalLM", 64),
-    ("DeepseekV41ForCausalLM", 256),
-])
 def test_validate_rejects_splittable_manager_block(
-    monkeypatch: pytest.MonkeyPatch, architecture: str, kernel_page: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _set_layer_split(monkeypatch, True)
-    cfg = _pd_prefill_cfg((architecture,))
-    cfg.cache_config = SimpleNamespace(block_size=kernel_page)
+    cfg = _pd_prefill_cfg()
+    cfg.cache_config = SimpleNamespace(block_size=64)
     validate_dsa_cache_layer_split(cfg)
-    cfg.cache_config.block_size = 2 * kernel_page
-    with pytest.raises(ValueError, match=rf"kernel blocks.*--block-size {kernel_page} "):
+    cfg.cache_config = SimpleNamespace(block_size=128)
+    with pytest.raises(ValueError, match="kernel blocks"):
         validate_dsa_cache_layer_split(cfg)
-
-
-def test_v41_standalone_layer_split_accepts_platform_aligned_block(monkeypatch):
-    from vllm.platforms.interface import Platform
-    from vllm_hcu.platforms.hcu import HCUPlatform
-
-    cfg = _pd_prefill_cfg(("DeepseekV41ForCausalLM",), kv_role=None)
-    cfg.parallel_config.prefill_context_parallel_size = 8
-    cfg.model_config.hf_config.compress_ratios = [0, 4, 128]
-    cfg.cache_config = SimpleNamespace(block_size=64, user_specified_block_size=True)
-    monkeypatch.setattr(
-        Platform, "update_block_size_for_backend", classmethod(lambda cls, cfg: None)
-    )
-    HCUPlatform.update_block_size_for_backend(cfg)
-    assert cfg.cache_config.block_size == 256
-    validate_dsa_cache_layer_split(cfg)
-    for size in (384, 512):
-        cfg.cache_config.block_size = size
-        with pytest.raises(ValueError, match="--block-size 256"):
-            validate_dsa_cache_layer_split(cfg)
 
 
 def test_packed_stride_is_a_whole_number_of_bf16_rows(
