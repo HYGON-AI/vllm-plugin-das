@@ -31,6 +31,10 @@ from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.v1.attention.ops.pcp import (_gather_prefill_cache_inputs,
     maybe_gather_mla_latent_cache_inputs)
 from hcu_adapter.infra.native_namespace import bind_native
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
 
 def gather_latent(kv, pe, slots, decode, use_pcp, pcp_shard_decode_requests=False):
     if not use_pcp or decode is None or pe.shape[-1] != 0:
@@ -124,4 +128,4 @@ def install(runner):
             counts[1]+=1
     if not all(counts):raise RuntimeError(f"Incomplete GLM PCP layer coverage {counts}")
     runner._glm_pcp_owner = runner.get_model()
-    print("GLM_PCP_ORDERED",counts,flush=True)
+    logger.debug("GLM PCP ordered layers: KDA=%d indexer=%d", *counts)

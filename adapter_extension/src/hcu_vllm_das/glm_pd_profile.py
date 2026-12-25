@@ -10,6 +10,11 @@ def pd_role(cfg):
             or getattr(model, "quantization", None) != "hcu_glm5next_pd_channel_fp8"
             or getattr(kv, "kv_connector", None) != "MooncakeConnector"):
         return None
+    import torch
+
+    if (model.dtype != torch.bfloat16 or cfg.attention_config.hisparse_config is not None
+            or getattr(text, "n_routed_experts", None) != 288):
+        return None
     pc = cfg.parallel_config
     if not (pc.tensor_parallel_size == pc.pipeline_parallel_size == pc.decode_context_parallel_size == 1
             and pc.enable_expert_parallel and pc.all2all_backend == "deepep_low_latency"

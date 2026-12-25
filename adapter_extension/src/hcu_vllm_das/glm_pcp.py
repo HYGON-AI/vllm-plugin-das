@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 from hcu_adapter.infra.native_namespace import bind_native
+from vllm.logger import init_logger
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector as native
 from vllm.distributed.parallel_state import get_pcp_group
 from .hy4_pcp_mooncake import _init_native
+
+logger = init_logger(__name__)
+
 
 class GlmPCPWorker(native.MooncakeConnectorWorker):
     def __init__(self, vllm_config, engine_id, kv_cache_config):
@@ -17,7 +21,7 @@ class GlmPCPWorker(native.MooncakeConnectorWorker):
             raise ValueError("Expected GLM replicated PCP8 producer")
         self.owner=get_pcp_group().rank_in_group==0
         _init_native(self,vllm_config,engine_id,kv_cache_config)
-        print("GLM_PCP_SENDER",self.owner,flush=True)
+        logger.debug("GLM PCP sender owner=%s", self.owner)
 
     async def register_worker_with_bootstrap(self):
         if self.owner:

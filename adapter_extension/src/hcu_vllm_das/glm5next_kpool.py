@@ -60,7 +60,7 @@ def _tiles(chunk, heads, budget):
 
 
 def _insert(k, gate_score, ape, kv_cache, slot_mapping, kpool, head_dim, round_scale,
-            *, tail, tail_slots):
+            *, tail, tail_slots, writer=None):
     # A completion can be the first token of ANY request in a mixed batch.
     # Match both owner and ring offset; missing lanes come from that request's
     # previous prefill, before Core seeds the tail for the next step.
@@ -73,7 +73,9 @@ def _insert(k, gate_score, ape, kv_cache, slot_mapping, kpool, head_dim, round_s
     local = (row >= 0) & (tail_slots[index] == block[:, None] * kpool + lane)
     keys = torch.where(local[..., None], k[index], tail[block, 0])
     gates = torch.where(local[..., None], gate_score[index], tail[block, 1])
-    native.kpool_ops.kpool_compress_and_write_cache(
+    if writer is None:
+        writer = native.kpool_ops.kpool_compress_and_write_cache
+    writer(
         kv_cache, keys, gates, ape, slot_mapping.long(), pool_size=kpool,
         head_dim=head_dim, write_mask=(slot_mapping >= 0) & (tail_slots >= 0),
         round_scale=round_scale, write_cache=True, return_compressed=False,
@@ -151,14 +153,10 @@ def _bind_paged32(run):
     return bound
 
 
-@native.eager_break_during_capture
-def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
-            tail_kv_cache, tail_prefix, topk_backend):
-    # Keep Core's graph break around the entire operation, including metadata
-    # reads on replay. Do not mutate shared forward metadata or Core globals.
+def _bind_metadata(run, k_cache_prefix, q_quant, tail_kv_cache, tail_prefix, *, normal_writer=None):
+    """Isolate per-call tail and decode metadata for both cache layouts."""
     from hcu_adapter.infra.native_namespace import bind_native
 
-    run = unwrap(native.sparse_attn_indexer_kpool)
     context = native.get_forward_context()
     metadata = context.attn_metadata
     prefix = native._resolve_layer_name(k_cache_prefix)
@@ -166,13 +164,17 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
     changes, bindings = {}, {}
     if meta is not None and meta.num_prefills:
         tail_meta = metadata[native._resolve_layer_name(tail_prefix)]
-        prefill = meta.prefill
-        budget = native.envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024**2
-        chunks = [tile for chunk in prefill.chunks
-                  for tile in _tiles(chunk, q_quant.shape[1], budget)]
-        changes["prefill"] = replace(prefill, chunks=chunks)
+        if tail_kv_cache is None:
+            raise ValueError("GLM5Next KPool prefill requires a request tail cache")
+        if normal_writer is None:
+            prefill = meta.prefill
+            budget = native.envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024**2
+            chunks = [tile for chunk in prefill.chunks
+                      for tile in _tiles(chunk, q_quant.shape[1], budget)]
+            changes["prefill"] = replace(prefill, chunks=chunks)
         slots = tail_meta.slot_mapping[meta.num_decode_tokens:meta.slot_mapping.shape[0]]
-        bindings["_kpool_compress_insert"] = partial(_insert, tail=tail_kv_cache, tail_slots=slots)
+        bindings["_kpool_compress_insert"] = partial(
+            _insert, tail=tail_kv_cache, tail_slots=slots, writer=normal_writer)
     # Core passes the same lengths to paged logits and TopK. Neither kernel
     # takes a row stride, so normalize once, including mixed prefill/decode.
     if meta is not None and meta.num_decodes and not meta.decode.seq_lens.is_contiguous():
@@ -182,7 +184,18 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
         private.attn_metadata = metadata.copy()
         private.attn_metadata[prefix] = replace(meta, **changes)
         bindings["get_forward_context"] = lambda: private
+    if bindings:
         run = bind_native(run, bindings)
+    return run, meta
+
+
+@native.eager_break_during_capture
+def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
+            tail_kv_cache, tail_prefix, topk_backend):
+    # Keep Core's graph break around the entire operation, including metadata
+    # reads on replay. Do not mutate shared forward metadata or Core globals.
+    run, meta = _bind_metadata(
+        unwrap(native.sparse_attn_indexer_kpool), k_cache_prefix, q_quant, tail_kv_cache, tail_prefix)
     if meta is not None and meta.num_decodes:
         page = kv_cache.shape[1]
         if page == 32:
