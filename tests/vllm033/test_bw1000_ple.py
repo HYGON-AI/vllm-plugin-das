@@ -134,3 +134,26 @@ def test_int8_ple_invalid_broadcast_drains_before_rejection(
         assert torch.all(layer.ngram_embedding.weight_scale < 0)
     finally:
         ple_amd.ple_weight_update(layer, "abort")
+
+
+@pytest.mark.parametrize("producer", [True, False])
+def test_slimquant_ple_ipc_preserves_core_method(monkeypatch, producer):
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+    from hcu_vllm_das.strict_preload import host_weights
+
+    ns = SimpleNamespace
+    cfg = ns(engram_config=ns(cpu_offload=True),
+             load_config=ns(load_format="auto" if producer else "ipc_cache"),
+             model_config=ns(hf_text_config=ns(split_ngram_parts=128)))
+    monkeypatch.setattr(ple, "get_current_vllm_config_or_none", lambda: cfg)
+    monkeypatch.setattr(host_weights, "is_exporting_host_weights", lambda: producer)
+    monkeypatch.setattr(torch, "get_default_device", lambda: torch.device("cpu" if producer else "meta"))
+    q = object.__new__(SlimQuantConfig)
+    q.ngram_modules = ["table"]
+    q.get_embedding_method = Mock()
+    assert ple.from_quant_config(q, "table", "int8", split_ngram_parts=128) is q.get_embedding_method.return_value
+    q.get_embedding_method.assert_called_once_with("table", ple.Qwen4ExpPLEEmbeddingMethod)
+    with pytest.raises(ValueError, match="shard count mismatch"):
+        ple.from_quant_config(q, "table", "int8", split_ngram_parts=127)

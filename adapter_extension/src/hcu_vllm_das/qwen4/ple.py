@@ -256,14 +256,23 @@ def from_quant_config(
             from ..quantization.qwen4_channel_int8 import Qwen4ChannelInt8Config
             from ..strict_preload.host_weights import is_exporting_host_weights
 
-            # Use the same shard checks and exact Core method as inferred
-            # INT8 for both shared allocation and the consumer's UVA views.
-            if isinstance(quant_config, Qwen4ChannelInt8Config) and (
-                is_exporting_host_weights()
-                or (runtime.load_config.load_format == "ipc_cache"
-                    and torch.get_default_device().type == "meta")
+            # Strict IPC rebuilds UVA views only for the exact Core method.
+            # Resolve every packed PLE shard through its owning quantizer.
+            if is_exporting_host_weights() or (
+                runtime.load_config.load_format == "ipc_cache"
+                and torch.get_default_device().type == "meta"
             ):
-                return quant_config.get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
+                if isinstance(quant_config, Qwen4ChannelInt8Config):
+                    return quant_config.get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
+                from ..slimquant import SlimQuantConfig
+
+                if type(quant_config) is SlimQuantConfig and quant_config.ngram_modules:
+                    text = runtime.model_config.hf_text_config
+                    if getattr(text, "split_ngram_parts", None) != split_ngram_parts:
+                        raise ValueError("SlimQuant PLE shard count mismatch")
+                    return quant_config.get_embedding_method(
+                        prefix, Qwen4ExpPLEEmbeddingMethod
+                    )
         return Qwen4ExpPLEPerRowEmbeddingMethod(torch.int8)
     if embedding_dtype is not None:
         raise ValueError(
