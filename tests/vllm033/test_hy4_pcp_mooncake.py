@@ -317,7 +317,7 @@ def test_flash_connector_does_not_bypass_pcp_opt_in(monkeypatch):
     cfg.model_config.hf_text_config = outer.text_config
     cfg.kv_transfer_config = NS(kv_connector='MooncakeConnector',
         kv_connector_module_path='hcu_vllm_das.hy4_pcp_mooncake', kv_role='kv_producer')
-    cfg.additional_config = {}
+    cfg.parallel_config.prefill_context_parallel_size = 1
     monkeypatch.setattr(owned, '_init_native', lambda *args: pytest.fail('native engine initialized'))
     with pytest.raises(ValueError, match='explicit PCP producer'):
         owned.HY4PCPMooncakeWorker(cfg, 'probe', NS())

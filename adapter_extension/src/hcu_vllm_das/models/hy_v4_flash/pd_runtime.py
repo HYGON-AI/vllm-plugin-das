@@ -9,6 +9,21 @@ No framework import or device initialization is needed for this policy.
 import os
 
 
+def _sibling(name):
+    if __package__:
+        from importlib import import_module
+
+        return import_module("." + name, __package__)
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).with_name(name + ".py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _ordinary_tp4_pd(config):
     parallel = config.parallel_config
     return (
@@ -31,12 +46,14 @@ def parallel_pd_enabled(config):
     transfer = config.kv_transfer_config
     if transfer is None:
         return False
-    additional = getattr(config, "additional_config", None) or {}
-    if additional.get("hy4_flash_pcp_ep_ht") is True:
-        from .pcp_ep_ht_runtime import requested as pcp_ht_requested, validate_config as validate_pcp_ht
+    parallel = config.parallel_config
+    if (getattr(parallel, "prefill_context_parallel_size", 1) > 1
+            and getattr(parallel, "enable_expert_parallel", False) is True
+            and getattr(parallel, "all2all_backend", None) == "deepep_high_throughput"):
+        pcp_ht = _sibling("pcp_ep_ht_runtime")
 
-        if pcp_ht_requested(config):
-            validate_pcp_ht(config, require_splitting=True)
+        if pcp_ht.requested(config):
+            pcp_ht.validate_config(config, require_splitting=True)
             return True
     if _ordinary_tp4_pd(config):
         return False
@@ -105,8 +122,8 @@ def parallel_pd_enabled(config):
             or (config.speculative_config is not None and not graph) or config.lora_config is not None
             or config.attention_config.hisparse_config is not None
             or config.cache_config.cache_dtype != "fp8_ds_mla"
-            or not priority.rms_norm or priority.rms_norm[0] != "native"
-            or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != "native"):
+            or (priority.rms_norm and priority.rms_norm[0] != "native")
+            or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != "native")):
         raise ValueError("Parallel Flash PD requires bounded eager/consumer-Graph W4A8, native norms and FP8 MLA; DFly needs explicit admission and HiSparse is unsupported")
     return True
 
@@ -140,11 +157,8 @@ def experimental_pd_enabled(config):
     transfer = config.kv_transfer_config
     if transfer is None:
         return False
-    additional = getattr(config, "additional_config", None) or {}
-    if additional.get("hy4_flash_pcp") is True:
-        from .pcp_runtime import enabled as pcp_enabled
-
-        if pcp_enabled(config):
+    if getattr(config.parallel_config, "prefill_context_parallel_size", 1) > 1:
+        if _sibling("pcp_runtime").enabled(config):
             return True
     if parallel_pd_enabled(config):
         return True
@@ -189,8 +203,8 @@ def experimental_pd_enabled(config):
         not config.use_v2_model_runner
         or not (model.enforce_eager is True or graph)
         or (spec is not None and not graph)
-        or not priority.rms_norm or priority.rms_norm[0] != "native"
-        or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != "native"
+        or (priority.rms_norm and priority.rms_norm[0] != "native")
+        or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != "native")
         or config.lora_config is not None
         or config.attention_config.hisparse_config is not None
         or config.cache_config.cache_dtype != "fp8_ds_mla"

@@ -2,19 +2,31 @@
 """Single-node PCP8/EP8 producer using dynamic DeepEP HT."""
 
 
-KEY = "hy4_flash_pcp_ep_ht"
+def _pcp_runtime():
+    if __package__:
+        from importlib import import_module
+
+        return import_module(".pcp_runtime", __package__)
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).with_name("pcp_runtime.py")
+    spec = importlib.util.spec_from_file_location("pcp_runtime", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def requested(config):
-    value = (getattr(config, "additional_config", None) or {}).get(KEY, False)
-    if type(value) is not bool:
-        raise ValueError(f"{KEY} must be a boolean")
-    return value
+    parallel = getattr(config, "parallel_config", None)
+    return (_pcp_runtime().requested(config)
+            and getattr(parallel, "tensor_parallel_size", None) == 1
+            and getattr(parallel, "prefill_context_parallel_size", None) == 8
+            and getattr(parallel, "enable_expert_parallel", False) is True
+            and getattr(parallel, "all2all_backend", None) == "deepep_high_throughput")
 
 
 def validate_topology(config):
-    from .pcp_runtime import requested as pcp_requested
-
     p, model = config.parallel_config, config.model_config
     hf = model.hf_text_config
     dimensions = (p.tensor_parallel_size, p.prefill_context_parallel_size,
@@ -23,7 +35,7 @@ def validate_topology(config):
     geometry = dict(hidden_size=3072, routed_expert_hidden_size=1536,
                     moe_intermediate_size=1536, n_routed_experts=512,
                     num_experts_per_tok=16)
-    if (not requested(config) or not pcp_requested(config)
+    if (not requested(config)
             or any(type(value) is not int for value in dimensions)
             or dimensions != (1, 8, 1, 1, 1, 1)
             or type(p.data_parallel_rank) is not int or p.data_parallel_rank != 0

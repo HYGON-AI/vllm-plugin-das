@@ -63,8 +63,8 @@ def enabled(config):
             or compilation.mode.name != 'VLLM_COMPILE'
             or compilation.cudagraph_mode.name != 'FULL_AND_PIECEWISE'
             or compilation.cudagraph_mm_encoder
-            or not priority.rms_norm or priority.rms_norm[0] != 'native'
-            or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != 'native'
+            or (priority.rms_norm and priority.rms_norm[0] != 'native')
+            or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != 'native')
             or spec is None or spec.method != 'dfly'
             or type(spec.num_speculative_tokens) is not int or spec.num_speculative_tokens != 5
             or spec.enforce_eager is not False

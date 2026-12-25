@@ -17,7 +17,8 @@ def configuration():
     p = cfg.parallel_config
     p.tensor_parallel_size = p.data_parallel_size = p.data_parallel_size_local = 1
     p.prefill_context_parallel_size = 8
-    cfg.additional_config.update(hy4_flash_pcp=True, hy4_flash_pcp_ep_ht=True)
+    p.enable_expert_parallel = True
+    p.all2all_backend = 'deepep_high_throughput'
     hf = cfg.model_config.hf_text_config
     hf.hidden_size, hf.routed_expert_hidden_size = 3072, 1536
     hf.moe_intermediate_size, hf.n_routed_experts, hf.num_experts_per_tok = 1536, 512, 16
@@ -43,12 +44,13 @@ class PCPHTComposition(unittest.TestCase):
                 'deepep_high_throughput', 1, lambda: None))
         self.assertEqual(cfg, before)
 
-    def test_each_opt_in_is_required(self):
-        for name in ('hy4_flash_pcp', COMBINED.KEY):
-            cfg = configuration()
-            cfg.additional_config[name] = False
-            with self.subTest(key=name), self.assertRaises(ValueError):
-                COMBINED.validate_config(cfg, require_splitting=True)
+    def test_official_parallel_flags_select_the_combined_path(self):
+        cfg = configuration()
+        self.assertTrue(PCP.requested(cfg) and COMBINED.requested(cfg))
+        cfg.parallel_config.enable_expert_parallel = False
+        self.assertFalse(COMBINED.requested(cfg))
+        with self.assertRaises(ValueError):
+            COMBINED.validate_config(cfg, require_splitting=True)
 
     def test_dp1_keeps_core_piecewise_and_still_splits_dynamic_moe(self):
         cfg = configuration()

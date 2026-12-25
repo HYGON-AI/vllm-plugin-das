@@ -70,8 +70,8 @@ def validate_config(config, *, require_splitting=False, breakable=False):
             or compilation.cudagraph_mode.name != 'PIECEWISE' or compilation.cudagraph_mm_encoder
             or compilation.use_inductor_graph_partition or compilation.pass_config.fuse_attn_quant
             or getattr(compilation.pass_config, 'enable_sp', False)
-            or not priority.rms_norm or priority.rms_norm[0] != 'native'
-            or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != 'native'):
+            or (priority.rms_norm and priority.rms_norm[0] != 'native')
+            or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != 'native')):
         raise ValueError('Flash HT Graph requires an explicit target-only native Mooncake '
                          'TP2DP2EP4/TP2DP4EP8 or separately opted-in PCP8EP8 producer '
                          'with PIECEWISE, APC, native norms and bounded W4A8, '

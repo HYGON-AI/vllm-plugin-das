@@ -4,7 +4,10 @@ import os
 import unittest
 from unittest.mock import patch
 
-from test_flash_pcp_ep_ht import COMBINED, FLAGS, GRAPH, configuration, load
+from test_flash_pcp_ep_ht import COMBINED, GRAPH, configuration, load
+
+
+FLAGS = {}
 
 
 MEGA = load('megamoe_runtime')
@@ -34,7 +37,7 @@ class FlashMegaMoEAdmission(unittest.TestCase):
 
     def test_fused_backend_does_not_admit_p03_or_whole_model_eager(self):
         cfg = self.config()
-        cfg.additional_config[COMBINED.KEY] = False
+        cfg.parallel_config.enable_expert_parallel = False
         with self.assertRaisesRegex(ValueError, 'PCP8/EP8'):
             MEGA.selected_backend(cfg)
         cfg = self.config()

@@ -43,8 +43,8 @@ def validate_config(config, *, breakable=False):
             or compilation.mode.name != "VLLM_COMPILE"
             or compilation.cudagraph_mode.name != "FULL_AND_PIECEWISE"
             or compilation.cudagraph_mm_encoder
-            or not priority.rms_norm or priority.rms_norm[0] != "native"
-            or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != "native"):
+            or (priority.rms_norm and priority.rms_norm[0] != "native")
+            or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != "native")):
         raise ValueError(
             "TP/DP Graph trial requires explicit topology, APC, native norms "
             "and FULL_AND_PIECEWISE AITER W4A8; native PD and DFly require "

@@ -20,17 +20,40 @@ def reviewed_planner_abi(name, digest):
 
 
 def requested(config):
-    return (getattr(config, "additional_config", None) or {}).get("hy4_flash_pcp") is True
+    parallel = getattr(config, "parallel_config", None)
+    model = getattr(config, "model_config", None)
+    hf = getattr(model, "hf_text_config", None)
+    size = getattr(parallel, "prefill_context_parallel_size", 1)
+    return getattr(hf, "model_type", None) == "hy_v4_flash" and size != 1
+
+
+def _ht_topology(config):
+    parallel = config.parallel_config
+    return (parallel.tensor_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 8
+            and parallel.enable_expert_parallel is True
+            and parallel.all2all_backend == "deepep_high_throughput")
 
 
 def enabled(config):
     if not requested(config):
         return False
-    if (getattr(config, "additional_config", None) or {}).get("hy4_flash_pcp_ep_ht") is True:
-        from .pcp_ep_ht_runtime import requested as ht_requested, validate_config as validate_ht
+    if _ht_topology(config):
+        if __package__:
+            from importlib import import_module
 
-        if ht_requested(config):
-            validate_ht(config)
+            ht = import_module(".pcp_ep_ht_runtime", __package__)
+        else:
+            import importlib.util
+            from pathlib import Path
+
+            path = Path(__file__).with_name("pcp_ep_ht_runtime.py")
+            spec = importlib.util.spec_from_file_location("pcp_ep_ht_runtime", path)
+            ht = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(ht)
+
+        if ht.requested(config):
+            ht.validate_config(config)
             return True
     p, model = config.parallel_config, config.model_config
     hf = model.hf_text_config
@@ -68,8 +91,8 @@ def enabled(config):
             or compilation.mode.name != "VLLM_COMPILE"
             or compilation.cudagraph_mode.name not in ("FULL_AND_PIECEWISE", "PIECEWISE")
             or compilation.cudagraph_mm_encoder
-            or not priority.rms_norm or priority.rms_norm[0] != "native"
-            or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != "native"):
+            or (priority.rms_norm and priority.rms_norm[0] != "native")
+            or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != "native")):
         raise ValueError("Flash PCP prefill trial requires text W4A8, APC, native norms, AITER and Graph; DFly runs on the separate D server")
     geometry = dict(hidden_size=3072, routed_expert_hidden_size=1536,
                     moe_intermediate_size=1536, n_routed_experts=512, num_experts_per_tok=16)
