@@ -20,7 +20,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.kv_cache_interface import AttentionSpec, CircularBufferSpec
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.ops.pcp import PCPTokenMapping
+    from .pcp_global_write import PCPTokenMapping
 
 POOL_PAGE_SIZE = 64
 
@@ -65,6 +65,10 @@ class IndexPoolMetadataBuilder(AttentionMetadataBuilder[IndexPoolMetadata]):
         self.pcp_write_metadata_builder = None
         if (create_write_builder
                 and vllm_config.parallel_config.prefill_context_parallel_size > 1):
+            if global_max_num_seqs is None:
+                from .pcp_runtime import global_request_capacity
+
+                global_max_num_seqs = global_request_capacity.get()
             write_config = copy(vllm_config)
             write_config.scheduler_config = copy(vllm_config.scheduler_config)
             if global_max_num_seqs is not None:

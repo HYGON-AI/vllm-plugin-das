@@ -146,6 +146,9 @@ class RunnerTests(unittest.TestCase):
         ):
             modules[name] = ModuleType(name)
             modules[name].__path__ = []
+        # Load the real scoped PCP and quantization policies alongside the
+        # graph runner. Only the hardware and Core framework are test doubles.
+        modules["_middle_runner"].__path__ = [str(SOURCE)]
         modules["vllm.config.compilation"].CUDAGraphMode = Mode
         modules[
             "vllm.v1.worker.gpu.cudagraph_utils"
