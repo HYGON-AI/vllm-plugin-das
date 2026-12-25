@@ -265,20 +265,23 @@ def from_quant_config(
                 return quant_config.get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
             from ..slimquant import SlimQuantConfig
 
-            if type(quant_config) is SlimQuantConfig and quant_config.ngram_modules:
-                text = runtime.model_config.hf_text_config
-                if getattr(text, "split_ngram_parts", None) != split_ngram_parts:
-                    raise ValueError("SlimQuant PLE shard count mismatch")
-                # Validate the same declarations for disk, export and import.
-                method = quant_config.get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
-                if getattr(method, "storage_dtype", None) != torch.int8:
-                    raise ValueError(f"Explicit INT8 PLE conflicts with SlimQuant shards for {prefix!r}")
+            if type(quant_config) is SlimQuantConfig:
+                method = None
+                if quant_config.ngram_modules:
+                    text = runtime.model_config.hf_text_config
+                    if getattr(text, "split_ngram_parts", None) != split_ngram_parts:
+                        raise ValueError("SlimQuant PLE shard count mismatch")
+                    method = quant_config.get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
+                    if getattr(method, "storage_dtype", None) != torch.int8:
+                        raise ValueError(f"Explicit INT8 PLE conflicts with SlimQuant shards for {prefix!r}")
                 if ipc:
                     from vllm.models.qwen4_exp.common import ngram_embedding
 
-                    if type(method) is not getattr(ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod", None):
+                    core_cls = getattr(ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod", None)
+                    if not isinstance(core_cls, type) or (method is not None and type(method) is not core_cls):
                         raise ValueError("SlimQuant IPC requires Core per-row INT8 PLE")
-                    return method
+                    # An omitted optional group leaves the explicit table dtype in charge.
+                    return core_cls(torch.int8) if method is None else method
         return Qwen4ExpPLEPerRowEmbeddingMethod(torch.int8)
     if embedding_dtype is not None:
         raise ValueError(
