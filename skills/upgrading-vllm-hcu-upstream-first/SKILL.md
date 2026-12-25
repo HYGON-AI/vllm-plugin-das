@@ -30,6 +30,11 @@ for GLM-5.2 W4A8, GLM-4.7 W8A8, DeepSeek-R1 W4A8 and HY4 Flash. They record the
 validated server commands, provider ownership and the evidence to repeat after
 a Core, Adapter, Plugin or DTK upgrade.
 
+## Qwen4 W4A8 + DMTP3 on gfx936
+
+For the GPTQ compressed-tensors PLE checkpoint, use explicit AITER, TP1, E5M2 and the separate DFlash draft. Check all three packed shards for each expert. Resolve MTP quantization names relative to the checkpoint. See [the opt-in Store recipe](../../examples/kvserve_033/README.md) for the wheel build and test commands.
+For KVServe, verify the 2176-token BLHNC slab has 11 indexers and 16 attention layers. Keep state groups raw. Measure device hits, external hits after device reset, and cold prompts separately. Test recall and HumanEval before recommending a lossy format. The Store format does not shrink the device KV pool.
+
 ## v0.33 hybrid Mamba prefix caching
 
 For the official v0.33.0 release line, do not use the historical
