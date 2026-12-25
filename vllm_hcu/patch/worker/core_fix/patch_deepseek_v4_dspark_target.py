@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Expose the EAGLE3 auxiliary-state interface for AMD DeepSeek-V4 DSpark."""
+"""Expose the EAGLE3 auxiliary-state interface for HCU DeepSeek-V4 DSpark."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from ._common import (
 )
 
 TARGET_MODULE = "vllm.models.deepseek_v4.amd.model"
-PATCH_ID = "worker.core_fix.deepseek_v4_hcu.dspark_target_interface"
+PATCH_ID = "worker.core_fix.deepseek_v4_amd.dspark_target_interface"
 TARGET_SYMBOL = f"{TARGET_MODULE}.DeepseekV4ForCausalLM"
 _MARKER = "_vllm_hcu_dspark_target_interface_applied"
 _WRAPPER_MARKER = "_vllm_hcu_dspark_target_forward_wrapper"
@@ -129,13 +129,11 @@ def _bind_deepseek_v4_boltops_mhc(layer, mhc, backend) -> None:
 
 
 def apply_to_module(module: ModuleType) -> bool:
-    target_model = load_exact_module(TARGET_MODULE, module)
-    model_cls = require_class(
-        target_model, "DeepseekV4Model", f"{TARGET_MODULE}.DeepseekV4Model"
-    )
-    causal_cls = require_class(target_model, "DeepseekV4ForCausalLM", TARGET_SYMBOL)
+    hcu_model = load_exact_module(TARGET_MODULE, module)
+    model_cls = require_class(hcu_model, "DeepseekV4Model", TARGET_SYMBOL)
+    causal_cls = require_class(hcu_model, "DeepseekV4ForCausalLM", TARGET_SYMBOL)
     decoder_cls = require_class(
-        target_model,
+        hcu_model,
         "DeepseekV4DecoderLayer",
         f"{TARGET_MODULE}.DeepseekV4DecoderLayer",
     )
@@ -229,7 +227,7 @@ def apply_to_module(module: ModuleType) -> bool:
                 intermediate_tensors,
                 inputs_embeds,
             )
-        if target_model.get_pp_group().is_first_rank:
+        if hcu_model.get_pp_group().is_first_rank:
             hidden_states = (
                 inputs_embeds
                 if inputs_embeds is not None
@@ -245,7 +243,7 @@ def apply_to_module(module: ModuleType) -> bool:
         final_aux_recon = None
         layer = None
         for idx, layer in enumerate(
-            target_model.islice(self.layers, self.start_layer, self.end_layer),
+            hcu_model.islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
         ):
             hidden_states, residual, post_mix, res_mix = layer(
@@ -272,8 +270,8 @@ def apply_to_module(module: ModuleType) -> bool:
                 else layer.hc_post(hidden_states, residual, post_mix, res_mix)
             )
 
-        if not target_model.get_pp_group().is_last_rank:
-            return target_model.IntermediateTensors({"hidden_states": hidden_states})
+        if not hcu_model.get_pp_group().is_last_rank:
+            return hcu_model.IntermediateTensors({"hidden_states": hidden_states})
 
         num_tokens = hidden_states.shape[0]
         self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
@@ -308,7 +306,7 @@ def apply_to_module(module: ModuleType) -> bool:
     setattr(model_cls, "_vllm_hcu_original_dspark_target_forward", original_forward)
     setattr(model_cls, "forward", hcu_dspark_target_forward)
     # SupportsEagle3 inherits these two structural protocol attributes from
-    # SupportsEagleBase.  The AMD class does not inherit that protocol, so
+    # SupportsEagleBase.  The HCU class does not inherit that protocol, so
     # publish the default values explicitly along with the DSpark methods.
     setattr(causal_cls, "has_own_lm_head", False)
     setattr(causal_cls, "has_own_embed_tokens", False)
