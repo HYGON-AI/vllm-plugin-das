@@ -39,6 +39,11 @@ def test_direct_query(monkeypatch):
     proj = torch.bmm(q[:, :, :192].transpose(0, 1), w).transpose(0, 1)
     assert torch.equal(scratch[:3], torch.cat((proj, q[:, :, 192:]), dim=-1))
     assert scratch[-1].eq(1).all()
+    layer.W_UK_T = w.float()
+    assert layer.forward_impl(*args) == 'fallback'
+    layer.W_UK_T = w.to('meta')
+    assert layer.forward_impl(*args) == 'fallback'
+    layer.W_UK_T = w
     assert layer.forward_impl(*args, output_scale=q) == 'fallback'
     meta.num_actual_tokens = 2
     assert layer.forward_impl(*args) == 'fallback'

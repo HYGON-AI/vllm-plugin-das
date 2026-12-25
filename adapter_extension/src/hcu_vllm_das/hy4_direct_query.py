@@ -19,7 +19,8 @@ def direct_attention(base):
                     and self.kv_cache_dtype in ('auto', 'bfloat16')
                     and q.dtype == output.dtype == kv_cache.dtype == torch.bfloat16
                     and q.shape == (n, 64, 256) and output.shape == (n, 16384)
-                    and output.is_contiguous() and w_uk_t is not None
+                    and output.is_contiguous() and isinstance(w_uk_t, torch.Tensor)
+                    and w_uk_t.dtype == q.dtype and w_uk_t.device == q.device
                     and w_uk_t.shape == (64, 192, 512)
                     and not torch.cuda.is_current_stream_capturing()):
                 from vllm.v1.worker.workspace import current_workspace_manager

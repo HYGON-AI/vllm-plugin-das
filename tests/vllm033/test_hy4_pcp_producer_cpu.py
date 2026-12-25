@@ -365,14 +365,18 @@ def test_request_and_sampling_max_tokens_cannot_diverge():
 
 
 @pytest.mark.parametrize(
-    ("master_enabled", "enabled"), [(True, False), (True, True), (False, True)]
+    ("master", "enabled", "typed"),
+    [("1", False, False), ("1", True, False), ("0", True, True),
+     ("1", True, True), (None, True, True)],
 )
 def test_pcp_prompt_rpc_preserves_distinct_cached_tokens(
-    monkeypatch, master_enabled, enabled
+    monkeypatch, master, enabled, typed
 ):
     import pickle
+    from array import array
     from types import SimpleNamespace
 
+    from hcu_vllm_das.models.hy4_standard import pcp_runner
     from hcu_vllm_das.models.hy4_standard.pcp_scheduler import HYV4PCPProducerScheduler
     from vllm.v1.core.sched.output import NewRequestData
     from vllm.v1.core.sched.scheduler import Scheduler
@@ -390,20 +394,39 @@ def test_pcp_prompt_rpc_preserves_distinct_cached_tokens(
     ]
     output = SimpleNamespace(scheduled_new_reqs=requests)
     monkeypatch.setattr(Scheduler, "schedule", lambda self, throttle: output)
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", str(int(master_enabled)))
+    if master is None:
+        monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
     monkeypatch.setenv("HCU_VLLM_HY4_PACK_PROMPTS", str(int(enabled)))
+    monkeypatch.setenv("HCU_VLLM_HY4_TYPED_TOKENS", str(int(typed)))
+    packed = master == "1" and enabled
     scheduler = object.__new__(HYV4PCPProducerScheduler)
     scheduler.use_v2_model_runner = True
     original = pickle.dumps(output)
     wire = pickle.dumps(scheduler.schedule())
-    if master_enabled and enabled:
+    if packed:
         assert len(wire) < len(original)
     else:
         assert wire == original
+    tokens = SimpleNamespace(write_contents=True, _staged_write_contents=[])
+    monkeypatch.setattr(pcp_runner.GPUModelRunner, "load_model", lambda self: None)
+    runner = object.__new__(pcp_runner.HYV4PCPProducerRunner)
+    runner.pcp_manager = object.__new__(HYV4PCPProducerManager)
+    runner.model_state = object.__new__(pcp_runner.HYV4PCPProducerModelState)
+    runner.model_state._hy4_pcp_manager = None
+    runner.req_states = SimpleNamespace(all_token_ids=tokens)
+    runner.load_model()
+    staged = tokens._staged_write_contents
+    assert isinstance(staged, array if packed else list)
     for req, ids in zip(pickle.loads(wire).scheduled_new_reqs, prompts, strict=True):
         assert type(req) is NewRequestData
-        assert req.prompt_token_ids == req.prefill_token_ids == ids
+        assert type(req.prompt_token_ids) is (array if packed and typed else list)
+        assert list(req.prompt_token_ids) == list(req.prefill_token_ids) == ids
         assert req.prompt_token_ids is not req.prefill_token_ids
+        staged.extend(req.prompt_token_ids)
+        assert list(staged) == ids
+        staged.clear()
 
 
 @pytest.mark.parametrize("shared", [False, True])
