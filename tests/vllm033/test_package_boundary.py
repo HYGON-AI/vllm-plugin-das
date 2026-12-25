@@ -19,6 +19,7 @@ EXPECTED_ENTRY_POINTS = {
     "hcu_adapter.extensions": {
         "das_hcu_dsv4_slimquant": "hcu_vllm_das.dsv4_slimquant_activation:extension_spec",
         "minimax31_slimquant": "hcu_vllm_das.quantization.minimax31_activation:extension_spec",
+        "minimax_m2_channel_fp8": "hcu_vllm_das.quantization.minimax_m2_activation:extension_spec",
         "minimax31_pcp_ep": "hcu_vllm_das.parallel.minimax31_pcp_activation:extension_spec",
         "minimax31_decode": "hcu_vllm_das.parallel.minimax31_decode_activation:extension_spec",
         "das_hcu_aiter_ep4": "hcu_vllm_das.ep4_activation:extension_spec",
@@ -160,6 +161,8 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
     with ZipFile(wheels[0]) as archive:
         names = set(archive.namelist())
         prefill_kernel = "hcu_vllm_das/parallel/minimax31_prefill_triton.py"
+        assert "hcu_vllm_das/quantization/minimax_m2_activation.py" in names
+        assert "hcu_vllm_das/quantization/minimax_m2_channel_fp8.py" in names
         assert prefill_kernel in names
         assert "hcu_vllm_das/hy4_tp8_activation.py" in names
         assert "hcu_vllm_das/models/hy4_standard/tp8.py" in names

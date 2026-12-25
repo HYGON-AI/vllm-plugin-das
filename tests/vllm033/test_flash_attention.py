@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from abc import ABC, abstractmethod
+from enum import Enum
 from typing import ClassVar, Generic, TypeVar
 from unittest.mock import patch
 
@@ -15,6 +16,13 @@ import torch
 
 PLUGIN_SOURCE_ROOT = Path(__file__).resolve().parents[2] / "adapter_extension" / "src"
 sys.path.insert(0, os.fspath(PLUGIN_SOURCE_ROOT))
+
+
+class AttentionType(str, Enum):
+    DECODER = "decoder"
+    ENCODER = "encoder"
+    ENCODER_ONLY = "encoder_only"
+    ENCODER_DECODER = "encoder_decoder"
 
 
 def load_flash_attention(
@@ -68,6 +76,7 @@ def load_flash_attention(
     official.FlashAttentionMetadata = SimpleNamespace
     public_api = ModuleType("vllm.v1.attention.backend")
     public_api.AttentionImpl = AttentionImpl
+    public_api.AttentionType = AttentionType
     official.FlashAttentionBackend = FlashAttentionBackend
     layouts = ModuleType("vllm.v1.kv_cache_layout")
     layouts.KVCacheLayout = SimpleNamespace(LBHNC="LBHNC", LBNHC="LBNHC")
@@ -122,7 +131,7 @@ def test_constructs_against_target_public_abstract_base(monkeypatch):
         Generic=Generic,
         ClassVar=ClassVar,
         T=TypeVar("T"),
-        AttentionType=SimpleNamespace(DECODER="decoder"),
+        AttentionType=AttentionType,
     )
     # Compile annotations without evaluating framework-only type names.
     import __future__
@@ -264,7 +273,7 @@ def test_forward_rejects_fused_output_quantization(monkeypatch, argument):
 @pytest.mark.parametrize(
     "kwargs",
     (
-        {"attn_type": "encoder"},
+        {"attn_type": "encoder_decoder"},
         {"sliding_window": 128},
         {"sinks": torch.empty(4)},
         {"kv_cache_dtype": "fp8_e4m3fnuz"},
@@ -298,7 +307,7 @@ def test_encoder_only_runs_bidirectional_varlen_without_kv_cache(monkeypatch):
 
     def varlen(**args):
         calls.append(args)
-        args["out"].copy_(args["v"])
+        args["out"].copy_(args["v"][:args["out"].shape[0]])
         return args["out"]
 
     monkeypatch.setattr(flash, "_vendor_varlen_func", lambda: varlen)
@@ -311,7 +320,9 @@ def test_encoder_only_runs_bidirectional_varlen_without_kv_cache(monkeypatch):
     assert call["max_seqlen_q"] == call["max_seqlen_k"] == 3
     assert call["softmax_scale"] == impl.scale
     for name, tensor in zip(("q", "k", "v"), (q, k, v)):
-        assert torch.equal(call[name], tensor[:5])
+        assert torch.equal(call[name][:5], tensor[:5])
+        if name in ("k", "v"):
+            assert torch.count_nonzero(call[name][5:]) == 0
     assert torch.equal(out[:5], v[:5]) and (out[5] == -99).all()
 
 
@@ -520,7 +531,9 @@ def test_backend_selects_fa2_dual_layout_and_64_token_pages(monkeypatch):
     assert flash.HcuFlashAttentionBackend.supports_sink() is False
     assert flash.HcuFlashAttentionBackend.supports_rswa() is False
     assert flash.HcuFlashAttentionBackend.supports_attn_type("decoder") is True
-    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder") is False
+    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder") is True
+    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder_only") is True
+    assert flash.HcuFlashAttentionBackend.supports_attn_type("encoder_decoder") is False
     assert flash.HcuFlashAttentionBackend.supports_sliding_window() is False
     assert flash.HcuFlashAttentionBackend.supports_non_causal() is False
     assert flash.HcuFlashAttentionBackend.supports_batch_invariance() is False
@@ -1456,7 +1469,7 @@ def test_split_pd_bounds_prefill_gather(
 
 
 @pytest.mark.parametrize("dtype", ["auto", "bfloat16", "fp8_e5m2", "fp8_e4m3"])
-@pytest.mark.parametrize("kind", ["encoder_only", "decoder"])
+@pytest.mark.parametrize("kind", ["encoder_only", "encoder", "decoder"])
 @pytest.mark.parametrize("positional", [True, False])
 def test_validate_encoder_kv_matches_constructor(monkeypatch, dtype, kind, positional):
     flash = load_flash_attention(monkeypatch)
@@ -1478,7 +1491,7 @@ def test_validate_encoder_kv_matches_constructor(monkeypatch, dtype, kind, posit
             use_mla=False, has_sink=False, use_sparse=False, use_mm_prefix=False,
             use_per_head_quant_scales=False, device_capability=None, attn_type=kind)
     assert reasons[0] == "native reason"
-    if kind == "encoder_only" and dtype.startswith("fp8"):
-        assert any("encoder-only" in reason for reason in reasons)
+    if kind in ("encoder_only", "encoder") and dtype.startswith("fp8"):
+        assert flash._ENCODER_KV_ERROR in reasons
     else:
         assert reasons == ["native reason"]

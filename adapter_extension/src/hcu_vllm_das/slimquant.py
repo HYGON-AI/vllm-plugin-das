@@ -124,6 +124,25 @@ class SlimQuantInt8Experts(CompressedTensorsW8A8Int8MoEMethod):
             parameter.weight_loader = load_scale
 
 
+def _minimax_m2_override(hf_quant_cfg, user_quant, hf_config):
+    # vLLM probes registered formats in order. All aliases must use the
+    # same hardware and scheme checks, including explicit slimquant_marlin.
+    model_type = (hf_config.get("model_type") if isinstance(hf_config, dict)
+                  else getattr(hf_config, "model_type", None))
+    if (
+        model_type != "minimax_m2"
+        or user_quant != "slimquant_marlin"
+        or not isinstance(hf_quant_cfg, dict)
+        or hf_quant_cfg.get("quant_method") != "compressed-tensors"
+    ):
+        return None
+    from .quantization.minimax_m2_channel_fp8 import MiniMaxM2ChannelConfig
+
+    return MiniMaxM2ChannelConfig.override_quantization_method(
+        hf_quant_cfg, user_quant, hf_config
+    )
+
+
 class SlimQuantMarlinConfig(CompressedTensorsConfig):
     """Recognize the legacy explicit CT name without replacing official math."""
 
@@ -134,10 +153,12 @@ class SlimQuantMarlinConfig(CompressedTensorsConfig):
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
         if (
-            hf_quant_cfg.get("quant_method") == "compressed-tensors"
+            isinstance(hf_quant_cfg, dict)
+            and hf_quant_cfg.get("quant_method") == "compressed-tensors"
             and user_quant == cls.get_name()
         ):
-            return cls.get_name()
+            override = _minimax_m2_override(hf_quant_cfg, user_quant, hf_config)
+            return override or cls.get_name()
         return None
 
     def get_quant_method(self, layer, prefix):
@@ -234,6 +255,10 @@ class SlimQuantConfig(CompressedTensorsConfig):
             )
         ):
             raise ValueError("SlimQuant mixed-precision module lists must be non-empty")
+
+    @classmethod
+    def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
+        return _minimax_m2_override(hf_quant_cfg, user_quant, hf_config)
 
     @classmethod
     def from_config(cls, config):
