@@ -14,6 +14,7 @@ second plugin callback cannot retry a partially registered custom op.
 from __future__ import annotations
 
 import importlib
+import os
 import threading
 
 from vllm_hcu.lightop_env import configure_lightop_environment
@@ -48,10 +49,15 @@ def _apply_platform_preserving_role() -> None:
 
     from vllm_hcu.patch import PATCH_REGISTRY, apply_platform_patches
     from vllm_hcu.patch.runtime_state import set_process_role
+    from vllm_hcu.platforms.envs import optional_custom_op_enabled
 
     role = PATCH_REGISTRY.process_role()
     apply_platform_patches()
     set_process_role(role)
+    if optional_custom_op_enabled(os.environ.get("VLLM_HCU_GFX936_FUSIONS") == "1"):
+        from .gfx936_fusions import activate
+
+        activate()
 
 
 def _prepare_general_plugin() -> None:
