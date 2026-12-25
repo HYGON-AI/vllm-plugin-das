@@ -30,7 +30,7 @@ from ._common import (
 )
 
 TARGET_MODULE = "vllm.models.deepseek_v4.amd.model"
-PATCH_ID = "worker.core_fix.deepseek_v4_hcu.eplb"
+PATCH_ID = "worker.core_fix.deepseek_v4_amd.eplb"
 TARGETS = (
     f"{TARGET_MODULE}.FusedMoEFactory",
     f"{TARGET_MODULE}.DeepseekV4MoE.__init__",
@@ -114,17 +114,17 @@ def _update_physical_experts_metadata(
 
 
 def apply_to_module(module: ModuleType) -> bool:
-    target_model = load_exact_module(TARGET_MODULE, module)
-    moe_cls = require_class(target_model, "DeepseekV4MoE", f"{TARGET_MODULE}.DeepseekV4MoE")
+    amd_model = load_exact_module(TARGET_MODULE, module)
+    moe_cls = require_class(amd_model, "DeepseekV4MoE", f"{TARGET_MODULE}.DeepseekV4MoE")
     model_cls = require_class(
-        target_model, "DeepseekV4Model", f"{TARGET_MODULE}.DeepseekV4Model"
+        amd_model, "DeepseekV4Model", f"{TARGET_MODULE}.DeepseekV4Model"
     )
     lm_cls = require_class(
-        target_model, "DeepseekV4ForCausalLM", f"{TARGET_MODULE}.DeepseekV4ForCausalLM"
+        amd_model, "DeepseekV4ForCausalLM", f"{TARGET_MODULE}.DeepseekV4ForCausalLM"
     )
-    if getattr(target_model, _MARKER, False):
+    if getattr(amd_model, _MARKER, False):
         for owner, name, target in (
-            (target_model, "FusedMoEFactory", TARGETS[0]),
+            (amd_model, "FusedMoEFactory", TARGETS[0]),
             (moe_cls, "__init__", TARGETS[1]),
             (model_cls, "get_expert_mapping", TARGETS[2]),
             (lm_cls, "__init__", TARGETS[3]),
@@ -135,13 +135,13 @@ def apply_to_module(module: ModuleType) -> bool:
                 )
         return False
 
-    factory = require_callable(target_model, "FusedMoEFactory", TARGETS[0])
+    factory = require_callable(amd_model, "FusedMoEFactory", TARGETS[0])
     moe_init = require_callable(moe_cls, "__init__", TARGETS[1])
     get_expert_mapping = require_callable(model_cls, "get_expert_mapping", TARGETS[2])
     require_exact_signature(get_expert_mapping, TARGETS[2], positional=("self",))
     lm_init = require_callable(lm_cls, "__init__", TARGETS[3])
     make_mapping = require_callable(
-        target_model,
+        amd_model,
         "fused_moe_make_expert_params_mapping",
         f"{TARGET_MODULE}.fused_moe_make_expert_params_mapping",
     )
@@ -212,7 +212,7 @@ def apply_to_module(module: ModuleType) -> bool:
         hcu_lm_init,
     ):
         setattr(function, _WRAPPER, True)
-    target_model.FusedMoEFactory = hcu_factory
+    amd_model.FusedMoEFactory = hcu_factory
     moe_cls.__init__ = hcu_moe_init
     model_cls.get_expert_mapping = hcu_get_expert_mapping
     lm_cls.__init__ = hcu_lm_init
@@ -221,7 +221,7 @@ def apply_to_module(module: ModuleType) -> bool:
     lm_cls._vllm_hcu_moe_cls = moe_cls
     lm_cls.set_eplb_state = MixtureOfExperts.set_eplb_state
     lm_cls.update_physical_experts_metadata = _update_physical_experts_metadata
-    setattr(target_model, _MARKER, True)
+    setattr(amd_model, _MARKER, True)
     return True
 
 

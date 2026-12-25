@@ -388,7 +388,7 @@ def test_ple_conv_matches_reference(mode: str, state_layout: str) -> None:
 def test_fused_conv_mixed_batch_state_and_residual(state_layout: str) -> None:
     from types import SimpleNamespace
 
-    from vllm_hcu.models.qwen4_exp.ple_layer import Qwen4ExpPLELayer
+    from vllm_hcu.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
 
     device = torch.device("cuda")
     generator = torch.Generator(device=device).manual_seed(23)
