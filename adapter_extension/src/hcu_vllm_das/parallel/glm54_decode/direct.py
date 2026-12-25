@@ -9,7 +9,10 @@ I=ct.c_int
 class Pages(ct.Structure):
     _fields_=[('main',P),('tail',P),('win',P),('t',I),('n',I)]
 
-lib=ct.CDLL(os.environ['GLM54_DECODE_LIB'])
+path = os.environ.get("GLM54_DECODE_LIB") or "./lib/glm54_decode_fp8.so"
+if not os.path.isfile(path):
+    raise FileNotFoundError(f"Missing GLM54 decode library {path}. Run build_kernels.sh.")
+lib = ct.CDLL(os.path.abspath(path))
 lib.first.argtypes=[Pages,P,P,P,P]
 lib.second.argtypes=[Pages,P,P,P,P,P]
 
