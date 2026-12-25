@@ -162,9 +162,13 @@ def matches(cfg):
     check_health()
     from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
     from .runtime import is_hcu_platform
-    if not is_hcu_platform() or not is_qualified_config(
-        cfg, breakable=is_breakable_cudagraph_enabled()
-    ):
+    from .pcp_runtime import use_plugin_runner
+
+    if not is_hcu_platform():
+        return False
+    if use_plugin_runner(cfg):
+        return True
+    if not is_qualified_config(cfg, breakable=is_breakable_cudagraph_enabled()):
         return False
     import torch
     if torch.version.hip is None:
@@ -299,6 +303,13 @@ def runner_class():
 def create(cfg, device):
     if not matches(cfg):
         raise ValueError("Flash short FULL bank configuration was not admitted")
+    from .pcp_runtime import require_worker, use_plugin_runner
+
+    if use_plugin_runner(cfg):
+        from .pcp_runner import FlashPCPModelRunner
+
+        require_worker(device)
+        return FlashPCPModelRunner(cfg, device)
     return runner_class()(cfg, device)
 
 

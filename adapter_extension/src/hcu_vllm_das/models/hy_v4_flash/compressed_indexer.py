@@ -143,7 +143,7 @@ class FlashCompressedIndexer(nn.Module):
         write_km, write_tm = km.write_metadata or km, tm.write_metadata or tm
         cache_keys, cache_positions = keys, positions
         if km.pcp is not None:
-            from vllm.v1.attention.ops.pcp import pcp_causal_gather
+            from .pcp_global_write import pcp_causal_gather
 
             cache_keys = pcp_causal_gather(keys, km.pcp)
             cache_positions = pcp_causal_gather(

@@ -22,7 +22,7 @@ def test_split_groups_and_strided_tail_replay(three_axis, use_graph):
         prepare_pool_groups,
         write_tails,
     )
-    from vllm.v1.attention.ops.pcp import PCPTokenMapping
+    from hcu_vllm_das.models.hy_v4_flash.pcp_global_write import PCPTokenMapping
 
     torch.manual_seed(71040)
     ratio, ring, batch, capacity = 4, 4, 3, 22

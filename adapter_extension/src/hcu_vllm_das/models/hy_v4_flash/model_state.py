@@ -8,6 +8,34 @@ from .pcp_positions import prepare_pcp_positions
 
 
 class HYV4FlashModelState(DeepseekV41ModelState):
+    _flash_pcp = None
+
+    def __init__(self, *args, **kwargs):
+        from .pcp_runtime import check_stock_worker
+
+        check_stock_worker()
+        super().__init__(*args, **kwargs)
+
+    def configure_pcp(self, manager):
+        if self._flash_pcp is not None and self._flash_pcp is not manager:
+            raise RuntimeError("HY4 PCP manager changed during cache initialization")
+        self._flash_pcp = manager
+
+    def prepare_attn(
+        self, input_batch, cudagraph_mode, block_tables, slot_mappings,
+        attn_groups, kv_cache_config, for_capture=False, *args, **kwargs,
+    ):
+        # Both the V2 execute path and the graph capture path call this hook.
+        metadata = super().prepare_attn(
+            input_batch, cudagraph_mode, block_tables, slot_mappings,
+            attn_groups, kv_cache_config, for_capture, *args, **kwargs,
+        )
+        if self._flash_pcp is None:
+            return metadata
+        return self._flash_pcp.attach_writes(
+            metadata, cudagraph_mode, attn_groups, kv_cache_config, for_capture
+        )
+
     def prepare_inputs(self, input_batch, req_states):
         model_inputs = super().prepare_inputs(input_batch, req_states)
         if input_batch.pcp is not None and self.rope_state is not None:
