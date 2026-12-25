@@ -185,7 +185,8 @@ def test_deepep_ht_receiver_honors_per_act_token_quant(monkeypatch):
             defer_input_quant,
         ):
             orig_defer_flags.append(defer_input_quant)
-            return token_data, None, "meta", expert_topk_ids, expert_topk_weights
+            x, scale = token_data if has_scales else (token_data, None)
+            return x, scale, "meta", expert_topk_ids, expert_topk_weights
 
     mod = ModuleType(deepep_ht_sm.HT_PREPARE_MODULE)
     mod.DeepEPHTPrepareAndFinalize = FakePrepare
@@ -222,7 +223,33 @@ def test_deepep_ht_receiver_honors_per_act_token_quant(monkeypatch):
     assert meta == "meta" and ids == "ids" and weights == "w"
     assert len(quant_calls) == 1
 
+    assert orig_defer_flags == [True, True]
+
+    # The wrapper asks Core to defer even when the caller didn't: otherwise
+    # Core would requantize the transported int8 tokens and discard the scales.
+    q = torch.arange(64, dtype=torch.int8).reshape(4, 16)
+    scales = torch.tensor([[0.25], [0.5], [1.0], [2.0]])
+    for enabled, caller_defer, core_defer in (
+        ("1", False, True),
+        ("1", True, True),
+        ("0", False, False),
+    ):
+        with monkeypatch.context() as env:
+            env.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
+            for rows in (4, 0):
+                orig_defer_flags.clear()
+                tokens = q[:rows], scales[:rows]
+                rx, rx_scale, meta, ids, weights = FakePrepare()._receiver(
+                    None, True, tokens, "ids", 8, [rows], "w", None,
+                    qc_per_token, defer_input_quant=caller_defer,
+                )
+                assert orig_defer_flags == [core_defer]
+                assert rx is tokens[0] and rx_scale is tokens[1]
+                assert meta == "meta" and ids == "ids" and weights == "w"
+                assert len(quant_calls) == 1
+
     # Non-per-token quant falls straight through unchanged.
+    orig_defer_flags.clear()
     qc_per_tensor = SimpleNamespace(
         is_block_quantized=False,
         per_act_token_quant=False,
@@ -231,7 +258,7 @@ def test_deepep_ht_receiver_honors_per_act_token_quant(monkeypatch):
         is_scale_swizzled=False,
     )
     FakePrepare()._receiver(None, False, x, "ids", 8, [4], "w", None, qc_per_tensor, False)
-    assert orig_defer_flags == [True, True, False]
+    assert orig_defer_flags == [False]
     assert len(quant_calls) == 1
 
 
