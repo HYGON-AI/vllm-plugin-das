@@ -93,7 +93,8 @@ def _method(self, layer, prefix, *, draft=False):
     w, a = _expert_quant_args(self, layer, prefix, checkpoint=checkpoint)
     if scope.use_auto(cfg):
         from ..moe.dsv4_auto import V4AutoMethod
-        return V4AutoMethod(w, a, layer.moe_config, prefix, draft=draft)
+        return V4AutoMethod(w, a, layer.moe_config, prefix, draft=draft,
+                            extra=cfg.additional_config)
     return create_channel_fp8_moe_method(w, a, layer.moe_config, prefix)
 
 
@@ -267,6 +268,8 @@ _decode_mm = bind_constructor(triton_scaled_mm, {"scaled_mm_kernel": _DecodeLaun
 class _DecodeFP8(TritonFP8ScaledMMLinearKernel):
     """Reuse Core's scaled MM with smaller tiles on gfx938 decode shapes."""
 
+    narrow_block_k = 256
+
     def apply_scaled_mm(self, *, A, B, out_dtype, As, Bs, bias, output_shape):
         m, k = A.shape
         n = B.shape[1]
@@ -275,10 +278,11 @@ class _DecodeFP8(TritonFP8ScaledMMLinearKernel):
                 and (n, k) in {(1536, 4096), (32768, 1024), (4096, 8192),
                                (8192, 1024), (4096, 4096), (4096, 2048)}):
             # Narrow M has little reuse; keep enough N tiles for all CUs.
-            bn = 32 if k == 1024 else 16
+            # Wider K tiles pay off only on the four longer reductions.
+            bn, bk = (32, 256) if k == 1024 else (16, self.narrow_block_k)
             return _decode_mm(
                 A, B, As.contiguous(), Bs.contiguous(), out_dtype,
-                block_size_m=16, block_size_n=bn, block_size_k=256,
+                block_size_m=16, block_size_n=bn, block_size_k=bk,
                 use_heuristic=False,
             ).view(*output_shape)
         return super().apply_scaled_mm(A=A, B=B, As=As, Bs=Bs, out_dtype=out_dtype,
@@ -288,6 +292,8 @@ class _DecodeFP8(TritonFP8ScaledMMLinearKernel):
 def _tune_linears(decoder):
     if not torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.startswith("gfx938"):
         return
+    cfg = get_current_vllm_config()
+    block_k = cfg.additional_config.get("dsv4_decode_block_k", 256) if scope.use_auto(cfg) else 256
     count = 0
     for layer in decoder.modules():
         scheme = getattr(layer, "scheme", None)
@@ -295,9 +301,11 @@ def _tune_linears(decoder):
         if (type(kernel) is TritonFP8ScaledMMLinearKernel
                 and kernel.config.activation_quant_key == kFp8DynamicTokenSym):
             scheme.fp8_linear = _DecodeFP8(kernel.config, kernel.layer_param_names)
+            scheme.fp8_linear.narrow_block_k = block_k
             count += 1
     if count:
-        core.logger.info_once("V4 Flash gfx938 small-batch FP8 tiles: %d projections", count)
+        core.logger.info_once("V4 Flash gfx938 small-batch FP8 tiles: %d projections, narrow K tile %d",
+                              count, block_k)
 
 
 class Decoder(core.DeepseekV4DecoderLayer):
