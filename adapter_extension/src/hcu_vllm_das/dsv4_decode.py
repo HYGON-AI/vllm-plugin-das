@@ -20,6 +20,7 @@ _MODELS = {
 _entries = {}
 _dp_route = None
 _dp_add = None
+_dp_submit = None
 _dp_send = None
 _dp_abort = None
 _dp_pause = None
@@ -35,6 +36,12 @@ def _uses_decode_scheduler(cfg):
     if isinstance(cls, type):
         cls = f"{cls.__module__}.{cls.__qualname__}"
     return cls == "hcu_vllm_das.dsv4_scheduler.DSV4DecodeScheduler"
+
+
+def _exact_routing_available(client):
+    snapshot = getattr(client, "lb_engines", None)
+    return snapshot is not None and len(snapshot) == 8 and all(
+        usage <= 0.5 for _, _, usage in snapshot)
 
 
 def _idle_rank_depth(engine, count, shortest, longest, *, allow_partial=False):
@@ -81,6 +88,7 @@ class _IdleBurst:
         self._arrivals = {}
         self.shortest = self.longest = 0
         self.rank_depth = 0
+        self.unbalanced = False
         self._waiting_for_peers = False
         self.epoch = None
         self.residents = frozenset(residents)
@@ -97,6 +105,8 @@ class _IdleBurst:
             self._timer = loop.call_later(min(0.012, window), self._check)
 
     def _can_wait_for_peers(self) -> bool:
+        if not _exact_routing_available(self.engine.engine_core):
+            return False
         return self.longest > 1024 and _idle_rank_depth(
             self.engine, self.count, self.shortest, self.longest, allow_partial=True) > 0
 
@@ -136,9 +146,15 @@ class _IdleBurst:
         self.rank_depth = _idle_rank_depth(
             self.engine, self.count, self.shortest, self.longest)
         client = self.engine.engine_core
+        if self.rank_depth and not _exact_routing_available(client):
+            self.unbalanced = True
+            self.rank_depth = 0
         if self.rank_depth and hasattr(client, "call_utility_all_async"):
             self.epoch = getattr(client, "_dsv4_next_epoch", 0) + 1
             client._dsv4_next_epoch = client._dsv4_idle_epoch = self.epoch
+            budget = self.engine.vllm_config.scheduler_config.max_num_batched_tokens
+            if self.longest * self.rank_depth > budget:
+                client._dsv4_renewal = asyncio.create_task(_maintain_idle(self.engine, self.epoch))
         self._finish()
 
     def _finish(self):
@@ -288,6 +304,41 @@ async def _rollback_dispatch(client, rid, *, already_aborted):
             client.streaming_reqs.discard(rid)
 
 
+_UTILITY_TIMEOUT = 0.5
+_IDLE_LEASE_SECONDS = 3.0
+
+
+async def _utility(client, method, *args):
+    # Bound only best-effort recovery and metadata RPCs. A real pause(wait)
+    # can legitimately outlast this timeout while draining generations.
+    async with asyncio.timeout(_UTILITY_TIMEOUT):
+        return await client.call_utility_all_async(method, *args)
+
+
+def _renew_idle(core, epoch):
+    core.scheduler.renew_idle(epoch)
+
+
+async def _maintain_idle(engine, epoch):
+    """Renew long waves only while the original prompts are still prefilling."""
+    client = engine.engine_core
+    try:
+        while epoch == client._dsv4_idle_epoch:
+            await asyncio.sleep(_IDLE_LEASE_SECONDS / 3)
+            if epoch != client._dsv4_idle_epoch or not client.reqs_in_flight:
+                return
+            states = engine.output_processor.request_states
+            if any((state := states.get(rid)) is None or not state.is_prefilling
+                   for rid in client.reqs_in_flight):
+                _end_idle_wave(client, epoch)
+                return
+            await _utility(client, "dsv4_renew_idle", epoch)
+    except Exception:
+        # On a partial renewal expire every rank. An unreachable rank
+        # independently falls back when its local deadline passes.
+        _end_idle_wave(client, epoch)
+
+
 def _expire_idle(core, epoch):
     scheduler = core.scheduler
     scheduler._dsv4_expired_epoch = max(getattr(scheduler, "_dsv4_expired_epoch", 0), epoch)
@@ -299,6 +350,9 @@ def _end_idle_wave(client, epoch):
     if epoch != getattr(client, "_dsv4_idle_epoch", None):
         return  # A late failure must not revoke a newer wave.
     client._dsv4_idle_epoch = None
+    renewal = getattr(client, "_dsv4_renewal", None)
+    if renewal is not None and renewal is not asyncio.current_task():
+        renewal.cancel()
     if not client.reqs_in_flight:
         return
 
@@ -307,7 +361,7 @@ def _end_idle_wave(client, epoch):
         # same epoch is safe because each Core only raises its watermark.
         for attempt in range(3):
             try:
-                await client.call_utility_all_async("dsv4_expire_idle", epoch)
+                await _utility(client, "dsv4_expire_idle", epoch)
                 return
             except Exception:
                 if attempt == 2:
@@ -336,14 +390,46 @@ def _abort_idle_wave(abort):
     return abort_requests
 
 
+_REJECT_MODES = ("abort", "wait", "unknown")
+
+
+def _track_fanout(add):
+    """Keep all children and the native parent rollback in one control barrier."""
+    @wraps(add)
+    async def submit(engine, request_id, prompt, params, *args, **kwargs):
+        sampling = getattr(prompt, "sampling_params", None) or params
+        if getattr(sampling, "n", 1) == 1 or not _supports_local_dp(engine.engine_core):
+            return await add(engine, request_id, prompt, params, *args, **kwargs)
+
+        # Native AsyncLLM registers all children and sends them sequentially
+        # in this task. Charge only at the first ADD, after preprocessing.
+        client = engine.engine_core
+        if not hasattr(client, "_dsv4_fanouts"):
+            client._dsv4_fanouts = {}
+        task = asyncio.current_task()
+        done = client._dsv4_fanouts[task] = asyncio.Event()
+        try:
+            return await add(engine, request_id, prompt, params, *args, **kwargs)
+        finally:
+            del client._dsv4_fanouts[task]
+            if hasattr(client, "_dsv4_direct_sends"):
+                client._dsv4_direct_sends.discard(done)
+            done.set()
+
+    return submit
+
+
 def _send_with_idle_depth(send):
     """Sanitize the reserved field at the last common ADD, including n > 1."""
     @wraps(send)
-    async def dispatch(client, request, *, _idle_depth=None):
+    async def dispatch(client, request, *, _idle_depth=None, _idle_fallback=False):
         # Parallel sampling submits children directly, outside _add_request.
         # Only a fresh ADD owns a new rank charge, never a streaming update.
         direct = _idle_depth is None and request.request_id not in client.reqs_in_flight
-        if (direct and getattr(client, "_dsv4_pause_mode", None) in ("abort", "wait")
+        parent = (getattr(client, "_dsv4_fanouts", {}).get(asyncio.current_task())
+                  if direct else None)
+        admitted = parent is not None and parent in getattr(client, "_dsv4_direct_sends", ())
+        if (direct and not admitted and getattr(client, "_dsv4_pause_mode", None) in _REJECT_MODES
                 and not request.abort_immediately):
             from vllm.exceptions import RetryableRequestError
             raise RetryableRequestError("Generation is paused. Please retry after it resumes.")
@@ -353,15 +439,20 @@ def _send_with_idle_depth(send):
         epoch = getattr(client, "_dsv4_idle_epoch", None)
         if epoch and not _idle_depth:
             _end_idle_wave(client, epoch)
-        if _idle_depth or (extra and (_IDLE_PREFILL in extra or _IDLE_EPOCH in extra)
-                           and _uses_decode_scheduler(client.vllm_config)):
+        if _idle_fallback or _idle_depth or (
+                extra and (_IDLE_PREFILL in extra or _IDLE_EPOCH in extra)
+                and _uses_decode_scheduler(client.vllm_config)):
             # Never mutate caller-owned parameters or the output processor's copy.
             request = copy(request)
             request.sampling_params = copy(params)
             clean = dict(extra or {})
             clean.pop(_IDLE_PREFILL, None)
             clean.pop(_IDLE_EPOCH, None)
-            if _idle_depth:
+            if _idle_fallback:
+                # Native routing may put 3+ prompts on one rank. Omitting
+                # the hint alone would enable the ordinary wide-batch budget.
+                clean[_IDLE_EPOCH] = 0  # Already expired on every rank.
+            elif _idle_depth:
                 clean[_IDLE_PREFILL] = _idle_depth
                 if epoch:
                     clean[_IDLE_EPOCH] = epoch
@@ -372,7 +463,7 @@ def _send_with_idle_depth(send):
         if _idle_depth is None and _supports_local_dp(client):
             if not hasattr(client, "_dsv4_direct_sends"):
                 client._dsv4_direct_sends = set()
-            done = asyncio.Event()
+            done = parent if parent is not None else asyncio.Event()
             client._dsv4_direct_sends.add(done)
         try:
             return await send(client, request)
@@ -383,7 +474,7 @@ def _send_with_idle_depth(send):
                 await _rollback_dispatch(client, request.request_id, already_aborted=False)
             raise
         finally:
-            if done is not None:
+            if done is not None and parent is None:
                 client._dsv4_direct_sends.remove(done)
                 done.set()
 
@@ -507,11 +598,17 @@ async def _sync_admission(control, mode):
     from vllm.v1.engine.async_llm import logger
 
     client = control.client
-    try:
-        policies = await client.call_utility_all_async("dsv4_admission_policy")
-    except Exception:
-        logger.warning("Could not query DP admission after control failure", exc_info=True)
-        return
+    for attempt in range(3):
+        try:
+            policies = await _utility(client, "dsv4_admission_policy")
+            break
+        except Exception:
+            if attempt == 2:
+                control.committed = "unknown"
+                logger.error("DP admission unknown after 3 failed queries; "
+                             "rejecting new requests until recovery", exc_info=True)
+                return
+            await asyncio.sleep(0 if attempt == 0 else 0.010)
     if (not isinstance(policies, (tuple, list)) or not policies
             or len(policies) != len(client.core_engines)
             or policies[0] not in ("running", "keep", "reject")
@@ -623,7 +720,7 @@ def _align_idle_burst(add):
             return await add(engine, request, prompt, parent_req, index, queue)
 
         mode = getattr(client, "_dsv4_pause_mode", None)
-        if mode in ("abort", "wait"):
+        if mode in _REJECT_MODES:
             raise RetryableRequestError("Generation is paused. Please retry after it resumes.")
 
         # Mirror AsyncLLM._add_request up to its first await. Immediate
@@ -656,9 +753,15 @@ def _align_idle_burst(add):
 
             dispatching = True
             depth = burst.rank_depth if burst is not None and request.sampling_params else 0
-            if depth and burst.epoch != getattr(client, "_dsv4_idle_epoch", None):
-                depth = 0  # An unrelated ADD arrived while waiters were resuming.
-            await client.add_request_async(request, _idle_depth=depth)
+            if depth and (burst.epoch != getattr(client, "_dsv4_idle_epoch", None)
+                          or not _exact_routing_available(client)):
+                # Routing can change between release and any individual ADD.
+                # Once skewed, the rest of this wave must stay conservative.
+                burst.unbalanced = True
+            if burst is not None and burst.unbalanced and request.sampling_params:
+                await client.add_request_async(request, _idle_depth=0, _idle_fallback=True)
+            else:
+                await client.add_request_async(request, _idle_depth=depth)
             sent = True
         except BaseException:
             current = processor.request_states.get(rid)
@@ -694,9 +797,9 @@ def _single_client_route(route):
         if not _supports_local_dp(client):
             return route(client, request)
         snapshot = client.lb_engines
-        if (len(snapshot) != 8 or request.data_parallel_rank is not None
-                or request.resumable or request.request_id in client.reqs_in_flight
-                or any(usage > 0.5 for _, _, usage in snapshot)):
+        if (request.data_parallel_rank is not None or request.resumable
+                or request.request_id in client.reqs_in_flight
+                or not _exact_routing_available(client)):
             return route(client, request)
 
         logger.info_once("V4 DP8 routing uses single-client in-flight counts")
@@ -830,6 +933,8 @@ def check_health():
         if (getattr(DPEngineCoreProc, "dsv4_admission_policy", None) is not _core_admission
                 or getattr(DPEngineCoreProc, "dsv4_expire_idle", None) is not _expire_idle
                 or DPLBAsyncMPClient.get_core_engine_for_request is not _dp_route
+                or getattr(DPEngineCoreProc, "dsv4_renew_idle", None) is not _renew_idle
+                or AsyncLLM.add_request is not _dp_submit
                 or AsyncLLM._add_request is not _dp_add
                 or AsyncLLM.pause_generation is not _dp_pause
                 or AsyncLLM.resume_generation is not _dp_resume
@@ -846,7 +951,8 @@ def check_health():
 
 
 def activate(context):
-    global _dp_route, _dp_add, _dp_send, _dp_abort, _dp_pause, _dp_resume, _dp_wake, _dp_sleep
+    global _dp_route, _dp_add, _dp_submit, _dp_send, _dp_abort
+    global _dp_pause, _dp_resume, _dp_wake, _dp_sleep
     if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("V4 decode must be explicitly selected")
     if (dsv4_prefill.ENTRY in context.requested_extensions
@@ -868,10 +974,14 @@ def activate(context):
             from vllm.v1.engine.core import DPEngineCoreProc
 
             if (getattr(DPEngineCoreProc, "dsv4_admission_policy", _core_admission) is not _core_admission
+                    or getattr(DPEngineCoreProc, "dsv4_renew_idle", _renew_idle) is not _renew_idle
                     or getattr(DPEngineCoreProc, "dsv4_expire_idle", _expire_idle) is not _expire_idle):
                 raise ExtensionCommitError("Refusing to replace a foreign DP utility")
             DPEngineCoreProc.dsv4_admission_policy = _core_admission
             DPEngineCoreProc.dsv4_expire_idle = _expire_idle
+            DPEngineCoreProc.dsv4_renew_idle = _renew_idle
+            _dp_submit = _track_fanout(AsyncLLM.add_request)
+            AsyncLLM.add_request = _dp_submit
             _dp_abort = _abort_idle_wave(DPLBAsyncMPClient.abort_requests_async)
             DPLBAsyncMPClient.abort_requests_async = _dp_abort
             _dp_send = _send_with_idle_depth(DPLBAsyncMPClient.add_request_async)

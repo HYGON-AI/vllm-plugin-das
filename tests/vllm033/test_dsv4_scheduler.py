@@ -16,7 +16,8 @@ def make_scheduler():
     scheduler = object.__new__(DSV4DecodeScheduler)
     scheduler.num_spec_tokens = 5
     scheduler.scheduler_config = SimpleNamespace(
-        long_prefill_token_threshold=512, enable_chunked_prefill=True, max_num_batched_tokens=8192)
+        long_prefill_token_threshold=512, enable_chunked_prefill=True,
+        max_num_batched_tokens=8192, max_num_seqs=64)
     scheduler.max_num_scheduled_tokens = 8192
     scheduler.adaptive_long_prefill_threshold = True
     scheduler._inflight_prefills = set()
@@ -149,6 +150,7 @@ def make_frontend():
         scheduler_cls="hcu_vllm_das.dsv4_scheduler.DSV4DecodeScheduler")
     client = SimpleNamespace(vllm_config=cfg, client_count=1, core_engines=list(range(8)),
                              reqs_in_flight={}, engine_inflight=Counter(),
+                             lb_engines=[[0, 0, 0.0] for _ in range(8)],
                              add_request_async=AsyncMock(), abort_requests_async=AsyncMock())
     engine = SimpleNamespace(engine_core=client, vllm_config=cfg, log_requests=False,
                              scheduler_config=cfg.scheduler_config, admission_stats=None,
@@ -532,6 +534,7 @@ def test_failed_pause_restores_admission():
     async def check():
         engine = make_frontend()
         engine.engine_core.pause_generation_async = AsyncMock(side_effect=RuntimeError("pause failed"))
+        engine.engine_core.call_utility_all_async = AsyncMock(return_value=["running"] * 8)
         with pytest.raises(RuntimeError, match="pause failed"):
             await _pause_bursts(AsyncLLM.pause_generation)(engine, clear_cache=False)
         await engine.add(*make_request(1, 1))
@@ -828,6 +831,8 @@ def test_wake_up_reopens_admission_only_when_fully_awake(mode):
         client.pause_generation_async = AsyncMock()
         client.release_kv_cache_memory_async = AsyncMock()
         client.wake_up_async = AsyncMock(side_effect=[False, RuntimeError("wake failed"), True])
+        policy = "keep" if mode == "keep" else "reject"
+        client.call_utility_all_async = AsyncMock(return_value=[policy] * 8)
         pause = _pause_bursts(AsyncLLM.pause_generation)
         wake = _resume_bursts(AsyncLLM.wake_up, wake_up=True)
         await pause(engine, mode=mode, clear_cache=False)
@@ -1181,6 +1186,7 @@ def test_cancel_recovery_after_dispatch(operation):
                 done.set()
 
         client.wake_up_async = client.resume_scheduler_async = rpc
+        client.call_utility_all_async = AsyncMock(return_value=["reject"] * 8)
         wake = operation != "resume"
         method = AsyncLLM.wake_up if wake else AsyncLLM.resume_generation
         recover = _resume_bursts(method, wake_up=wake)
@@ -1272,6 +1278,7 @@ def test_cancel_pause_after_dispatch(mode, success):
                 raise RuntimeError("pause failed")
 
         client.pause_generation_async = blocked
+        client.call_utility_all_async = AsyncMock(return_value=["reject"] * 8)
         caller = asyncio.create_task(pause(engine, mode=mode, clear_cache=False))
         await started.wait()
         caller.cancel()
@@ -1617,6 +1624,7 @@ def test_v033_dp_control_contracts():
     from vllm.v1.engine.async_llm import AsyncLLM
     from vllm.v1.engine.core_client import DPLBAsyncMPClient as Client
 
+    signature(AsyncLLM.add_request).bind(None, "req", None, None)
     signature(AsyncLLM._add_request).bind(None, None, None, None, 0, None)
     signature(AsyncLLM.pause_generation).bind(None, mode="abort", clear_cache=False)
     signature(AsyncLLM.sleep).bind(None, 0, "keep")
@@ -1805,7 +1813,13 @@ def test_idle_expiry_retries_original_epoch(monkeypatch, failures):
         assert client._dsv4_idle_epoch == 2
         assert not client._dsv4_notifications
         budgets = [s.schedule().total_num_scheduled_tokens for s in ranks]
-        assert budgets == [8192 if failures == 3 else 1024] + [1024] * 7
+        if failures < 3:
+            assert budgets == [1024] * 8
+        # Even the unreachable rank must stop using the original large budget.
+        from hcu_vllm_das import dsv4_scheduler as sched
+        later = sched.monotonic() + 10
+        monkeypatch.setattr(sched, "monotonic", lambda: later)
+        assert [s.schedule().total_num_scheduled_tokens for s in ranks] == [1024] * 8
 
     asyncio.run(check())
 
@@ -2009,3 +2023,301 @@ def test_wide_adaptive_floor_respects_smaller_step_budget():
     assert output.total_num_scheduled_tokens == 3072
     assert scheduler.adaptive_long_prefill_threshold
     assert scheduler.scheduler_config.long_prefill_token_threshold == 512
+
+
+@pytest.mark.parametrize("sleep", [True, False])
+@pytest.mark.parametrize("mode", ["wait", "abort"])
+@pytest.mark.parametrize("outcome", ["ok", "error", "cancel"])
+def test_parent_submission_precedes_control(sleep, mode, outcome):
+    from unittest.mock import Mock
+    from vllm.v1.engine.async_llm import AsyncLLM
+    from hcu_vllm_das import dsv4_decode as port
+
+    async def check():
+        engine = make_frontend()
+        engine.errored = False
+        engine.vllm_config.cache_config.kv_sharing_fast_prefill = False
+        engine.input_processor = Mock()
+        engine._run_output_handler = Mock()
+        client = engine.engine_core
+        events = []
+        entered, release = asyncio.Event(), asyncio.Event()
+        rolling_back, finish = asyncio.Event(), asyncio.Event()
+        request = make_request(3, 64)[0]
+        request.sampling_params.n = 3
+
+        async def send(req):
+            i = len(events)
+            client.reqs_in_flight[req.request_id] = i
+            client.engine_inflight[i] += 1
+            events.append("add")
+            if i == 0:
+                entered.set()
+                await release.wait()
+            elif i == 1 and outcome == "error":
+                raise RuntimeError("failed child")
+            await asyncio.sleep(0)
+
+        async def rollback(ids):
+            if len(ids) > 1:
+                rolling_back.set()
+                await finish.wait()
+                events.append("rollback")
+
+        async def control(*args, **kwargs):
+            events.append("control")
+
+        bind_dispatch(client).side_effect = send
+        client.abort_requests_async = rollback
+        client.sleep_async = client.pause_generation_async = control
+        add = port._track_fanout(AsyncLLM.add_request)
+        parent = asyncio.create_task(add(engine, request.request_id, request, request.params))
+        await entered.wait()
+        rpc = (port._sleep_bursts(AsyncLLM.sleep)(engine, level=0, mode=mode)
+               if sleep else port._pause_bursts(AsyncLLM.pause_generation)(
+                   engine, mode=mode, clear_cache=False))
+        barrier = asyncio.create_task(rpc)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        if outcome == "cancel":
+            parent.cancel()
+        release.set()
+        if outcome != "ok":
+            await rolling_back.wait()
+            await asyncio.sleep(0)
+            finish.set()
+        result, _ = await asyncio.gather(parent, barrier, return_exceptions=True)
+        await barrier
+        if outcome == "ok":
+            assert events == ["add"] * 3 + ["control"]
+            assert not isinstance(result, BaseException)
+        else:
+            assert events[-2:] == ["rollback", "control"]
+            expected = RuntimeError if outcome == "error" else asyncio.CancelledError
+            assert isinstance(result, expected)
+            assert not engine.output_processor.request_states
+        assert not client._dsv4_direct_sends
+        assert not getattr(client, "_dsv4_fanouts", {})
+
+    asyncio.run(asyncio.wait_for(check(), 3))
+
+
+@pytest.mark.parametrize("depth", [2, 4])
+def test_late_idle_add_cannot_restore_ht(monkeypatch, depth):
+    from vllm.v1.request import Request
+    from hcu_vllm_das.dsv4_decode import _IDLE_EPOCH, _IDLE_PREFILL
+
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+    ranks = [real_scheduler() for _ in range(8)]
+
+    def submit(rank, i):
+        req = make_request(i, 51200)[0]
+        req.sampling_params.extra_args = {_IDLE_PREFILL: depth, _IDLE_EPOCH: 1}
+        rank.add_request(Request.from_engine_core_request(req, block_hasher=None))
+
+    for rank in ranks:
+        for i in range(depth - int(rank is ranks[-1])):
+            submit(rank, i)
+    if depth > 2:
+        assert ranks[-1].schedule().total_num_scheduled_tokens == 0
+    first = [rank.schedule().total_num_scheduled_tokens for rank in ranks]
+    submit(ranks[-1], depth - 1)
+    assert first[-1] <= 1024
+    for _ in range((51200 * depth + 8191) // 8192):
+        step = [rank.schedule().total_num_scheduled_tokens for rank in ranks]
+        assert 0 < step[-1] <= 1024
+    assert step[:-1] == [depth * 6] * 7
+
+
+@pytest.mark.parametrize("pressure", ["initial", "mid_wave"])
+def test_high_kv_fallback_drops_idle_depth(monkeypatch, pressure):
+    from vllm.v1.request import Request
+
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+    from hcu_vllm_das.dsv4_decode import _IDLE_PREFILL, _single_client_route
+    from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
+    async def check():
+        engine = make_frontend()
+        engine.vllm_config.additional_config.update(
+            dsv4_all2all_backend="deepep_auto", dsv4_idle_burst_ms=1)
+        client = engine.engine_core
+        if pressure == "initial":
+            client.lb_engines[-1] = [8, 0, 0.9]
+        client.call_utility_all_async = AsyncMock()
+        client.streaming_reqs = set()
+        client.eng_start_index = 0
+        route = _single_client_route(DPLBAsyncMPClient.get_core_engine_for_request)
+        depths = []
+        ranks = [real_scheduler() for _ in range(8)]
+
+        async def send(req):
+            rank = route(client, req)
+            ranks[rank].add_request(Request.from_engine_core_request(req, block_hasher=None))
+            depths.append((req.sampling_params.extra_args or {}).get(_IDLE_PREFILL))
+            if pressure == "mid_wave":
+                client.lb_engines[-1] = [8, 0, 0.9] if len(depths) == 1 else [0, 0, 0.0]
+
+        bind_dispatch(client).side_effect = send
+        await asyncio.gather(*(engine.add(*make_request(i, 51200)) for i in range(16)))
+        assert len(client.reqs_in_flight) == 16
+        if pressure == "initial":
+            assert not any(depths)
+            assert client.engine_inflight[7] == 0
+            assert max(client.engine_inflight.values()) >= 3
+        else:
+            assert depths == [2] + [None] * 15
+            client.call_utility_all_async.assert_awaited_once_with("dsv4_expire_idle", 1)
+        for _ in range(15):
+            assert max(s.schedule().total_num_scheduled_tokens for s in ranks) <= 1024
+
+        # Independent, ongoing traffic keeps its normal scheduling policy.
+        client.lb_engines[-1] = [8, 0, 0.9]
+        client.add_request_async = AsyncMock()
+        sent = bind_dispatch(client)
+        await engine.add(*make_request(99, 51200))
+        assert not sent.await_args.args[0].sampling_params.extra_args
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("failure", ["transient", "permanent", "timeout"])
+def test_failed_admission_query_recovery(monkeypatch, failure):
+    from hcu_vllm_das import dsv4_decode as port
+    from vllm.exceptions import RetryableRequestError
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    monkeypatch.setattr(port, "_UTILITY_TIMEOUT", 0.02, raising=False)
+
+    async def check():
+        engine = make_frontend()
+        client = engine.engine_core
+        client.pause_generation_async = AsyncMock()
+        pause = port._pause_bursts(AsyncLLM.pause_generation)
+        await pause(engine, mode="wait", clear_cache=False)
+        client.pause_generation_async.side_effect = RuntimeError("cache cleanup")
+        started = asyncio.Event()
+        calls = []
+
+        async def query(name):
+            calls.append(name)
+            started.set()
+            if failure == "timeout":
+                await asyncio.Event().wait()
+            if failure == "permanent" or len(calls) == 1:
+                raise RuntimeError("lost reply")
+            return ["keep"] * 8
+
+        client.call_utility_all_async = query
+        rpc = asyncio.create_task(pause(engine, mode="keep", clear_cache=False))
+        await started.wait()
+        if failure == "timeout":
+            rpc.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await rpc
+            async with client._dsv4_control.lock:
+                pass
+        else:
+            with pytest.raises(RuntimeError, match="cache cleanup"):
+                await rpc
+        if failure == "transient":
+            assert client._dsv4_pause_mode == "keep"
+            assert len(calls) == 2
+            await engine.add(*make_request(0, 32))
+            client.add_request_async.assert_awaited_once()
+            client.add_request_async.reset_mock()
+        else:
+            assert client._dsv4_pause_mode == "unknown"
+            assert len(calls) == 3
+            with pytest.raises(RetryableRequestError):
+                await engine.add(*make_request(0, 32))
+        client.resume_scheduler_async = AsyncMock()
+        await port._resume_bursts(AsyncLLM.resume_generation)(engine)
+        await engine.add(*make_request(1, 32))
+        client.add_request_async.assert_awaited_once()
+
+    asyncio.run(asyncio.wait_for(check(), 1))
+
+
+def test_stalled_expiry_has_local_fallback(monkeypatch):
+    from hcu_vllm_das import dsv4_decode as port, dsv4_scheduler as sched
+
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+    monkeypatch.setattr(port, "_UTILITY_TIMEOUT", 0.02, raising=False)
+    now = [0.]
+    monkeypatch.setattr(sched, "monotonic", lambda: now[0], raising=False)
+
+    async def check():
+        client = make_frontend().engine_core
+        client._dsv4_idle_epoch = 1
+        client.reqs_in_flight["int0"] = 0
+
+        async def stall(*args):
+            await asyncio.Event().wait()
+
+        client.call_utility_all_async = AsyncMock(side_effect=stall)
+        scheduler = real_scheduler()
+        enqueue_prompts(scheduler, 51200, depth=1)
+        scheduler.requests["int0"].sampling_params.extra_args[port._IDLE_EPOCH] = 1
+        assert scheduler.schedule().total_num_scheduled_tokens == 8192
+        port._end_idle_wave(client, 1)
+        await asyncio.gather(*client._dsv4_notifications)
+        assert client.call_utility_all_async.await_count == 3
+        now[0] += 10
+        assert scheduler.schedule().total_num_scheduled_tokens == 1024
+
+    asyncio.run(asyncio.wait_for(check(), 1))
+
+
+def test_lease_renewal_cannot_revive_expired_wave(monkeypatch):
+    from hcu_vllm_das import dsv4_decode as port, dsv4_scheduler as sched
+
+    monkeypatch.setenv("HCU_VLLM_DSV4_EXACT_DP_LOAD", "1")
+    now = [0.0]
+    monkeypatch.setattr(sched, "monotonic", lambda: now[0])
+    scheduler = real_scheduler()
+    enqueue_prompts(scheduler, 51200, depth=1)
+    scheduler.requests["int0"].sampling_params.extra_args[port._IDLE_EPOCH] = 1
+    assert scheduler.schedule().total_num_scheduled_tokens == 8192
+    now[0] = 2.0
+    scheduler.renew_idle(1)
+    now[0] = 4.0
+    scheduler.renew_idle(2)
+    assert scheduler.schedule().total_num_scheduled_tokens == 8192
+    now[0] = 5.0
+    scheduler.renew_idle(1)
+    assert scheduler.schedule().total_num_scheduled_tokens == 1024
+
+
+def test_renew_only_while_prefilling(monkeypatch):
+    from hcu_vllm_das import dsv4_decode as port
+
+    monkeypatch.setattr(port, "_IDLE_LEASE_SECONDS", 0.03)
+
+    async def check():
+        engine = make_frontend()
+        engine.vllm_config.additional_config.update(
+            dsv4_all2all_backend="deepep_auto", dsv4_idle_burst_ms=1)
+        client = engine.engine_core
+        renewed = asyncio.Event()
+        calls = []
+
+        async def notify(name, epoch):
+            calls.append((name, epoch))
+            if name == "dsv4_renew_idle":
+                renewed.set()
+
+        async def send(req):
+            client.reqs_in_flight[req.request_id] = 0
+
+        client.call_utility_all_async = notify
+        bind_dispatch(client).side_effect = send
+        await engine.add(*make_request(0, 51200))
+        await renewed.wait()
+        engine.output_processor.request_states["int0"].is_prefilling = False
+        await client._dsv4_renewal
+        await asyncio.gather(*client._dsv4_notifications)
+        assert calls == [("dsv4_renew_idle", 1), ("dsv4_expire_idle", 1)]
+        assert client._dsv4_idle_epoch is None
+
+    asyncio.run(asyncio.wait_for(check(), 1))

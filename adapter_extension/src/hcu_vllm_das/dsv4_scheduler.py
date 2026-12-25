@@ -4,11 +4,13 @@
 import os
 from copy import copy
 from functools import cached_property
+from itertools import chain, islice
+from time import monotonic
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from .dsv4_decode import _IDLE_EPOCH, _IDLE_PREFILL
+from .dsv4_decode import _IDLE_EPOCH, _IDLE_LEASE_SECONDS, _IDLE_PREFILL
 
 
 class DSV4DecodeScheduler(AsyncScheduler):
@@ -53,20 +55,51 @@ class DSV4DecodeScheduler(AsyncScheduler):
 
     _dsv4_expired_epoch = 0
 
-    def _idle_prefill_only(self, running, waiting):
-        # Only a wave with cross-rank invalidation can retain a hint
-        # beyond the first chunk. Bare hints expire after one step.
-        if running != len(self._inflight_prefills) or waiting != len(self.waiting):
+    _lease_epoch = 0
+    _lease_until = 0.0
+
+    def renew_idle(self, epoch):
+        # A delayed renewal must never revive an expired or partial wave.
+        if epoch != self._lease_epoch or epoch <= self._dsv4_expired_epoch:
+            return
+        now = monotonic()
+        if now < self._lease_until:
+            self._lease_until = now + _IDLE_LEASE_SECONDS
+
+    def _idle_status(self, running, waiting):
+        """True for an aligned wave, False for a broken one, None for ordinary traffic."""
+        chunks = len(self._inflight_prefills)
+        depth = chunks + waiting
+        aligned = (running == chunks and waiting == len(self.waiting)
+                   and not (chunks and waiting))
+        epoch = None
+        # Only the runnable prefix can join this scheduling step. Never walk
+        # an unbounded backlog looking for metadata on ordinary traffic.
+        limit = self.scheduler_config.max_num_seqs
+        aligned = aligned and depth <= limit
+        wave = chain(self._inflight_prefills, self.waiting)
+        for req in islice(wave, limit):
+            params = req.sampling_params
+            extra = params.extra_args if params else None
+            tag = extra.get(_IDLE_EPOCH) if extra else None
+            if type(tag) is int and self._idle_hints_enabled:
+                if epoch is not None and epoch != tag:
+                    aligned = False
+                epoch = max(epoch or 0, tag)
+            if self._idle_depth(req) != depth or (chunks and tag is None):
+                aligned = False
+
+        if epoch is None:
+            return True if aligned else None
+        now = monotonic()
+        if aligned and self._lease_epoch != epoch:
+            self._lease_epoch = epoch
+            self._lease_until = now + _IDLE_LEASE_SECONDS
+        if not aligned or now >= self._lease_until:
+            # A missing ADD may still arrive after this rank has started a
+            # small chunk. Matching the depth later cannot undo that skew.
+            self._dsv4_expired_epoch = max(self._dsv4_expired_epoch, epoch)
             return False
-        depth = running + waiting
-        for req in self._inflight_prefills:
-            if self._idle_depth(req) != depth or _IDLE_EPOCH not in req.sampling_params.extra_args:
-                return False
-        for req in self.waiting:
-            # Core may poll between the two ADD messages. Giving the first
-            # prompt a full step here would put it a whole chunk ahead.
-            if self._idle_depth(req) != depth:
-                return False
         return True
 
     _deferred_idle_batch = False
@@ -91,25 +124,28 @@ class DSV4DecodeScheduler(AsyncScheduler):
         defer = (not running and not self._deferred_idle_batch
                  and self._partial_idle_batch(waiting))
         self._deferred_idle_batch = defer
-        if not defer and (threshold <= 0 or not prompts
-                or (prompts <= 2 and self._idle_prefill_only(running, waiting))):
+        if not defer and (threshold <= 0 or not prompts):
             return super().schedule(throttle_prefills)
+        status = None if defer else self._idle_status(running, waiting)
+        if status is True:
+            return super().schedule(throttle_prefills)
+        small = prompts <= 2 or status is False
 
         # Core derives the adaptive floor from max_num_batched_tokens, not
         # max_num_scheduled_tokens. Keep worker capacity unchanged.
         budget = self.max_num_scheduled_tokens
         adaptive = self.adaptive_long_prefill_threshold
-        limit = min(budget, 2 * threshold) if prompts <= 2 else budget
+        limit = min(budget, 2 * threshold) if small else budget
         chunks = len(self._inflight_prefills)
         decoders = running - chunks
-        if not defer and prompts > 2 and (not decoders or not chunks):
+        if not defer and not small and (not decoders or not chunks):
             return super().schedule(throttle_prefills)
         if decoders and not defer:
             # Core walks RUNNING before WAITING. Keep full verification
             # groups for decoders behind long chunks, even in a wide burst.
             width = 1 + self.num_spec_tokens
             reserve = decoders * width
-            if prompts <= 2:
+            if small:
                 limit = min(budget, max(limit, reserve + prompts * width))
                 share = (limit - reserve) // prompts
             else:
@@ -120,7 +156,7 @@ class DSV4DecodeScheduler(AsyncScheduler):
                     return super().schedule(throttle_prefills)
             if share < width:
                 return super().schedule(throttle_prefills)
-            if share < threshold or prompts > 2:
+            if share < threshold or not small:
                 # Keep the worker's shared SchedulerConfig untouched.
                 self.scheduler_config = copy(config)
                 self.scheduler_config.long_prefill_token_threshold = share
