@@ -974,6 +974,39 @@ def _build_qwen4_dmtp_draft_classes():
     return Qwen4DMTPDFlash2ForCausalLM
 
 
+def _adapt_mtp_fc_hidden(mtp_model: nn.Module) -> None:
+    """Keep the native MTP's HC streams separate on v0.33 Triton INT8."""
+    fc_hidden = getattr(mtp_model, "fc_hidden", None)
+    kernel = getattr(getattr(fc_hidden, "scheme", None), "kernel", None)
+    if kernel is None:
+        return
+
+    from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+        TritonInt8ScaledMMLinearKernel,
+    )
+
+    if type(kernel) is not TritonInt8ScaledMMLinearKernel or fc_hidden.return_bias:
+        return
+
+    original = fc_hidden.forward
+    # AITER ASM can already have installed the v0.33 3D linear adapter.
+    if getattr(original, "_hcu_3d_flattened", False):
+        return
+
+    def forward(input_: torch.Tensor) -> torch.Tensor:
+        if input_.ndim != 3:
+            return original(input_)
+        # triton_scaled_mm requires M > 0. Native fc_hidden gathers its output.
+        if input_.shape[0] == 0:
+            return input_.new_empty((*input_.shape[:2], fc_hidden.output_size))
+        # Let the native linear handle quantization and TP gather.
+        output = original(input_.flatten(0, 1))
+        return output.unflatten(0, input_.shape[:2])
+
+    forward._hcu_3d_flattened = True
+    fc_hidden.forward = forward
+
+
 def _patch_dflash2_model_and_speculator() -> None:
     from vllm.model_executor.models import qwen3_dflash2
     from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_spec
@@ -1025,14 +1058,6 @@ def _patch_dflash2_model_and_speculator() -> None:
             from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 
             from .qwen4_dmtp_ops import install_bounded_cow
-
-            # Native W8A8 MTP projects [tokens, hc_count, hidden]. The v0.33
-            # Triton INT8 linear requires 2D input even on devices without the
-            # AITER ASM provider. Reuse the idempotent shape adapter only when
-            # constructing the Qwen4 DMTP speculator.
-            from .int8_activation import _patch_column_parallel_linear_3d
-
-            _patch_column_parallel_linear_3d()
 
             spec_cfg = vllm_config.speculative_config
             dc = getattr(spec_cfg.draft_model_config.hf_config, "dflash_config", None)
@@ -1155,6 +1180,7 @@ def _patch_dflash2_model_and_speculator() -> None:
 
             # 2) Load Native MTP 1-layer draft model & record ONLY its 1 QSA layer
             self.mtp_helper.load_model(target_model)
+            _adapt_mtp_fc_hidden(self.mtp_helper.model.model)
             self.mtp_helper.draft_attn_layer_names = (
                 set(self.mtp_helper.draft_attn_layer_names) - dflash_layers
             )
