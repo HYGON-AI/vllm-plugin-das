@@ -1108,3 +1108,9 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 - Exercise SlimQuant after general plugin discovery and test the INT8 PLE path with new graph inputs. On gfx936 run BoltOps from the installed physical package directory and require all five token sizes. Keep FP8 KV format tests separate from FP8 checkpoint eligibility.
 
 - For 0.36 HY4, retain upstream text and VL registry entries, DFly factory and HiSparse handlers. Check both extension and capability selection in fresh processes. Round-trip config serialization and test deliberate owner replacement without changing production bindings. Run isolated -I -S tests in a real installed Python environment with packaging present in purelib.
+
+### Static EPLB on Core 0.36
+
+- Preserve native initial placement and dynamic rebalancing. For an explicit static plan on a linear loader, use Core's per-layer IDs, placement reader, weight views, communicator and router. Check rank agreement before transfer and fail before any request is served on mismatch. Avoid forward hooks and per-model switches.
+- Run the two-rank replay with replica and scale checks. Then compare a BF16 checkpoint with the identical EP and TP topology, switching only the initial placement. Record the source of the loads. Synthetic counts qualify the transfer path, not throughput.
+- Verify the 0.36 KV reclaim decision, the asynchronous should_schedule predicate, deferred sampling and distinct prefill-token and decode-request graph limits. Check the constructor's defining module for IPC reload tests with plugin registration active.

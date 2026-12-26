@@ -137,6 +137,7 @@ def successful_importer(calls: list[str]):
         "hcu_vllm_das.gdn_decode": SimpleNamespace(
             install=lambda transaction: True, check_health=lambda: None,
         ),
+        "hcu_vllm_das.offline_placement": SimpleNamespace(install=lambda: True),
         "hcu_vllm_das.qwen3_vl_tie_embeddings": SimpleNamespace(
             install=lambda: True, check_health=lambda: None,
         ),
@@ -275,6 +276,7 @@ def test_activation_accepts_the_vllm_033_release_line(
         "hcu_vllm_das.gemma_rms_norm",
         "hcu_vllm_das.rms_norm_gated",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
+        "hcu_vllm_das.offline_placement",
     ]
 
 
@@ -490,7 +492,7 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
 
     assert calls.count("hcu_vllm_das.rms_norm") == 1
     assert importer.int8_oracle.installs == 0
-    assert calls[:11] == [
+    assert calls[:12] == [
         "lightop.norm",
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
@@ -502,8 +504,9 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
         "hcu_vllm_das.gemma_rms_norm",
         "hcu_vllm_das.rms_norm_gated",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
+        "hcu_vllm_das.offline_placement",
     ]
-    assert set(calls[11:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
+    assert set(calls[12:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
 
 
 @pytest.mark.parametrize("documentation", (
@@ -743,6 +746,7 @@ def test_disabled_rms_publishes_official_fallback_without_importing_vendor(
                      "hcu_vllm_das.gemma_rms_norm",
                      "hcu_vllm_das.rms_norm_gated",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings",
+                     "hcu_vllm_das.offline_placement",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings"]
     assert extension._activated
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Real v0.33 configuration owners; no capture, weights or device execution."""
+"""Real v0.36 configuration owners; no capture, weights or device execution."""
 
 from hcu_vllm_das.adapter_api import adapter_module as _adapter_module
 
@@ -12,32 +12,37 @@ from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode, VllmC
 from vllm.config.device import DeviceConfig
 
 
-@pytest.mark.parametrize(
-    "query_len,sizes,maximum,expected,expected_maximum",
-    [
-        (1, [1, 2, 4, 8, 16], 16, [1, 2, 4, 8, 16], 16),
-        (3, [1, 2, 4, 8, 16], 16, [3, 6, 9], 9),
-        (4, [1, 2, 4, 8, 16], 16, [4, 8, 16], 16),
-        (3, [], 16, [], 16),
-    ],
-)
-def test_official_speculative_size_rounding(query_len, sizes, maximum, expected, expected_maximum):
-    config = CompilationConfig(
-        cudagraph_capture_sizes=sizes,
-        max_cudagraph_capture_size=maximum,
+@pytest.mark.parametrize("query_len,requests,expected", [
+    (1, [1, 2, 4, 8, 16], [1, 2, 4, 8, 16]),
+    (3, [1, 2, 3], [3, 6, 9]),
+    (4, [1, 2, 4], [4, 8, 16]),
+    (3, [], []),
+])
+def test_official_decode_graph_sizes(query_len, requests, expected):
+    config = VllmConfig(device_config=DeviceConfig("cpu"))
+    config.compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_cudagraph_capture_request_sizes=requests,
+        prefill_cudagraph_capture_token_sizes=[7],
     )
-    config.adjust_cudagraph_sizes_for_spec_decode(query_len)
-    assert config.cudagraph_capture_sizes == expected
-    assert config.max_cudagraph_capture_size == expected_maximum
+    config._split_cudagraph_capture_sizes(False, {query_len: 16})
+    c = config.compilation_config
+    assert c.decode_cudagraph_capture_request_sizes == requests
+    assert c.prefill_cudagraph_capture_token_sizes == [7]
+    assert c.cudagraph_capture_sizes == expected
+    assert c.max_cudagraph_capture_size == max(expected, default=0)
     assert not torch.cuda.is_initialized()
 
 
 def test_official_size_rounding_rejects_an_impossible_capture_limit():
-    config = CompilationConfig(cudagraph_capture_sizes=[1, 2], max_cudagraph_capture_size=2)
-    with pytest.raises(ValueError, match="No valid cudagraph sizes"):
-        config.adjust_cudagraph_sizes_for_spec_decode(3)
-    assert config.cudagraph_capture_sizes == [1, 2]
-    assert config.max_cudagraph_capture_size == 2
+    config = VllmConfig(device_config=DeviceConfig("cpu"))
+    config.compilation_config = CompilationConfig(
+        prefill_cudagraph_capture_token_sizes=[1],
+        decode_cudagraph_capture_request_sizes=[1, 3],
+        max_decode_cudagraph_capture_requests=2,
+    )
+    with pytest.raises(ValueError, match="above max_decode_cudagraph_capture_requests"):
+        config._split_cudagraph_capture_sizes(False, {3: 16})
 
 
 @pytest.mark.parametrize(
@@ -71,11 +76,10 @@ def _config(mode, graph_mode, inductor_partition):
 
 
 def test_adapter_split_registration_keeps_the_official_configuration_methods():
-    names = ("adjust_cudagraph_sizes_for_spec_decode", "set_splitting_ops_for_v1")
-    methods = {name: vars(CompilationConfig)[name] for name in names}
-    assert tuple(inspect.signature(methods[names[0]]).parameters) == (
-        "self", "uniform_decode_query_len"
-    )
+    methods = {
+        (VllmConfig, "_split_cudagraph_capture_sizes"): VllmConfig._split_cudagraph_capture_sizes,
+        (CompilationConfig, "set_splitting_ops_for_v1"): CompilationConfig.set_splitting_ops_for_v1,
+    }
     owner = _adapter_module('v41_fp8_indexer')
 
     stock = tuple(CompilationConfig._attention_ops)
@@ -88,9 +92,9 @@ def test_adapter_split_registration_keeps_the_official_configuration_methods():
     assert owner.register_splitting_op(config)
     assert compilation.splitting_ops.count(owner.OP_NAME) == 1
     assert tuple(CompilationConfig._attention_ops) == stock
-    for name, method in methods.items():
-        assert vars(CompilationConfig)[name] is method
-        assert method.__code__.co_filename == inspect.getsourcefile(CompilationConfig)
+    for (cls, name), method in methods.items():
+        assert vars(cls)[name] is method
+        assert method.__code__.co_filename == inspect.getsourcefile(cls)
     other = _config(CompilationMode.VLLM_COMPILE, CUDAGraphMode.PIECEWISE, False)
     assert owner.OP_NAME not in other.compilation_config.splitting_ops
     assert not torch.cuda.is_initialized()

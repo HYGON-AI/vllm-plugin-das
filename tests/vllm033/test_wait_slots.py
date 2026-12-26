@@ -89,7 +89,10 @@ def test_ready_message_behind_blocked_pulls(cpu_sender, concurrency, slots):
             await record_sender_pages(worker, **{tid: [[1]] for tid in pending})
             await asyncio.wait_for(worker.sender_worker_queue.join(), timeout=5)
             assert acked == set(all_ids)
-            assert await worker.fetch_finished_sending_reqs() == {"p-" + tid for tid in all_ids}
+            sent, received = worker.get_finished()
+            assert sent == {"p-" + tid for tid in all_ids}
+            assert not received
+            assert worker.get_finished() == (None, None)
             assert not worker.reqs_need_send
             assert not worker._waiting_for_publication and not worker._reserved_pull_count
         finally:

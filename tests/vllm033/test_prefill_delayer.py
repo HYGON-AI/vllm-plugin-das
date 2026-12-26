@@ -92,6 +92,7 @@ def _manager():
     manager = object.__new__(KVCacheManager)
     manager.max_model_len = 65536
     manager.watermark_blocks = 0
+    manager.reclaim_blocks = None
     manager.enable_caching = False
     manager.empty_kv_cache_blocks = KVCacheBlocks(([],))
     manager.block_pool = Mock()
@@ -166,12 +167,16 @@ def test_native_async_step_agrees_before_old_future_and_keeps_pending_work(
         dp_rank=0,
         dp_size=2,
         batch_queue_size=2,
+        deferred_step=None,
+        _wait_for_new_request=lambda queue: False,
+        _wait_for_output=lambda future: future.result(),
         batch_queue=deque(),
     )
     engine.scheduler = SimpleNamespace(
         kv_cache_manager=_manager(),
         requests={"finished": object(), "running": object()},
         has_requests=lambda: False,
+        should_schedule=lambda: False,
         schedule=Mock(),
         update_from_output=Mock(return_value={}),
     )
@@ -180,7 +185,7 @@ def test_native_async_step_agrees_before_old_future_and_keeps_pending_work(
     engine.execute_dummy_batch = Mock()
     dummy = engine.execute_dummy_batch
     engine._has_global_unfinished_reqs = lambda pending: pending
-    engine.capture_iteration_details = lambda output: nullcontext()
+    engine._untimed_iteration_details = lambda output: None
     engine.log_error_detail = lambda output: nullcontext()
     engine._process_aborts_queue = Mock()
     engine._attach_iteration_details = Mock()
@@ -231,7 +236,8 @@ def test_native_async_step_submits_without_draining_previous_work(monkeypatch):
     from vllm.v1.engine.core import EngineCore
 
     output = SimpleNamespace(
-        total_num_scheduled_tokens=9000, pending_structured_output_tokens=False
+        total_num_scheduled_tokens=9000, pending_structured_output_tokens=False,
+        has_structured_output_spec_decode=False,
     )
     future = Mock()
     engine = SimpleNamespace(
@@ -240,12 +246,15 @@ def test_native_async_step_submits_without_draining_previous_work(monkeypatch):
         dp_size=2,
         batch_queue_size=2,
         batch_queue=deque(),
+        deferred_step=None,
+        num_executed_steps=0,
         is_mm_encoder_only=False,
         is_pooling_model=False,
     )
     engine.scheduler = SimpleNamespace(
         kv_cache_manager=_manager(),
         has_requests=lambda: True,
+        should_schedule=lambda: True,
         schedule=Mock(return_value=output),
         get_grammar_bitmask=lambda output: None,
     )
@@ -351,12 +360,13 @@ def test_real_scheduler_defers_running_chunk_without_preemption(tmp_path):
     from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
+        KVCacheGroup,
+        ManagerConfig,
     )
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.request import Request, RequestStatus
 
     model = tmp_path / "model"
@@ -399,16 +409,17 @@ def test_real_scheduler_defers_running_chunk_without_preemption(tmp_path):
         num_blocks=64,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer"],
-                FullAttentionSpec(
-                    block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float16
-                ),
+            KVCacheGroup(
+                {"layer": AttentionSpec(
+                    block_size=16, tokens_per_state=1, num_kv_heads=1,
+                    head_size=16, dtype=torch.float16,
+                )},
+                ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+                block_size=16,
             )
         ],
     )
-    register_all_kvcache_specs(config)
-    scheduler = Scheduler(config, kv, Mock(), block_size=16, log_stats=False)
+    scheduler = Scheduler(config, kv, Mock(), block_size=16, collect_stats=False)
     request = Request("chunk", list(range(128)), SamplingParams(max_tokens=2), None)
     request.status = RequestStatus.RUNNING
     manager = scheduler.kv_cache_manager

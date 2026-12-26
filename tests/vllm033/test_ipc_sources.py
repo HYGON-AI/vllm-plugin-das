@@ -3100,8 +3100,12 @@ def ple_lookup(pair, linear_ipc, monkeypatch, tmp_path):
     vars(text).update(ple_layer_ids=[0], ngram_size=3, heads_per_ngram=1, vocab_size=128,
                       eos_token_id=2, seed=1234, ngram_vocab_size_base=31,
                       make_ngram_vocab_size_divisible_by=8)
-    monkeypatch.setattr(ple_layer, "get_current_vllm_config", lambda: pair.runtime)
-    monkeypatch.setattr(ple_layer, "Qwen4ExpPLEDeviceEmbedding",
+    # The installed plugin may bind the AMD subclass into Core. Patch the
+    # constructor's actual module so both ownership paths see the same config.
+    import inspect
+    owner = inspect.getmodule(ple_layer.Qwen4ExpNGramEmbedding)
+    monkeypatch.setattr(owner, "get_current_vllm_config", lambda: pair.runtime)
+    monkeypatch.setattr(owner, "Qwen4ExpPLEDeviceEmbedding",
                         lambda rows, dim, **kw: torch.nn.Embedding(rows, dim))
     monkeypatch.setattr(ipc_loader, "get_current_vllm_config_or_none", lambda: pair.runtime)
 
@@ -3990,7 +3994,11 @@ def dp_ple(pair, linear_ipc, tmp_path, monkeypatch):
     monkeypatch.setattr(ipc_loader, "get_current_vllm_config_or_none", lambda: pair.runtime)
     monkeypatch.setattr(embedding, "get_tp_group", lambda: NS(world_size=1, rank_in_group=0))
     monkeypatch.setattr(embedding, "get_etp_group", lambda: copy.copy(group))
-    monkeypatch.setattr(ple_layer, "get_current_vllm_config", lambda: pair.runtime)
+    # The installed plugin may bind the AMD subclass into Core. Patch the
+    # constructor's actual module so both ownership paths see the same config.
+    import inspect
+    owner = inspect.getmodule(ple_layer.Qwen4ExpNGramEmbedding)
+    monkeypatch.setattr(owner, "get_current_vllm_config", lambda: pair.runtime)
 
     def create(config):
         quant = NS(get_embedding_method=lambda *a: Qwen4Bf16PleMethod())
