@@ -7,6 +7,10 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+Check the PR source workflow on the submitted commit. It runs the selector,
+upgrade helper and source suites on a hosted CPU runner. Record the authorized
+device workflow independently, including when it has no run on a new branch.
+
 Use a Linux checkout or extract a git archive on Linux before testing. Verify
 that tracked symlinks such as adapter_extension/src/triton_tmp_dir/minimax31_prefill_triton.py
 resolve to Python source. A copied file containing only a link target invalidates

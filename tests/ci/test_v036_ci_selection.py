@@ -21,6 +21,14 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual({j['id'] for j in result['jobs']}, EXPECTED)
         return result
 
+    def test_packaged_triton_forwarder_resolves_to_source(self):
+        src = ROOT / 'adapter_extension/src'
+        alias = src / 'triton_tmp_dir/minimax31_prefill_triton.py'
+        owner = src / 'hcu_vllm_das/parallel/minimax31_prefill_triton.py'
+        self.assertTrue(alias.is_file(), f'Missing or dangling link: {alias}')
+        self.assertEqual(alias.read_bytes(), owner.read_bytes(),
+                         'Restore Git symlinks or extract git archive on Linux')
+
     def test_original_zero_selection_counterexamples(self):
         for path in ['adapter_extension/src/hcu_vllm_das/attention/e5m2_scales.py',
                      'adapter_extension/src/hcu_vllm_das/environment.py']:
