@@ -141,7 +141,7 @@ assert Path(vllm.__file__).resolve().is_relative_to({os.fspath(target)!r}), vllm
 import vllm.envs as envs
 from vllm.compilation.caching import aot_compile_hash_factors
 register_compile_factors(envs)
-config = SimpleNamespace(compute_hash=lambda: 'unchanged-model-config')
+config = SimpleNamespace(compile_factors=lambda: dict(model="unchanged-model-config"))
 hashes = {{}}
 for master, child in [('0','0'), ('0','1'), ('1','0'), ('1','1'), ('true','yes'), ('no','off'), (' 0 ','0'), (' yes ','off')]:
     os.environ['VLLM_HCU_USE_CUSTOM_OPS'] = master

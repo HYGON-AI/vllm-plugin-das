@@ -23,7 +23,8 @@ def run_child(code):
                ROCR_VISIBLE_DEVICES="", CUDA_VISIBLE_DEVICES="")
     preamble = ("import sys;sys.path[:0]=" + repr([
         str(ROOT / "adapter_extension/src"), str(ADAPTER),
-        sysconfig.get_paths()["purelib"]]) + ";")
+        sysconfig.get_paths()["purelib"],
+        str(Path(importlib.util.find_spec("packaging").origin).parent.parent)]) + ";")
     result = subprocess.run([sys.executable, "-I", "-S", "-c", preamble + code],
                             env=env, text=True, capture_output=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr

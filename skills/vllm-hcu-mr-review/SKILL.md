@@ -50,6 +50,8 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 
 ## 按影响验收
 
+核对原版 Hy4 的 DFly 和预览版的 MTP 配置。区分 P8+D8 和各端 16 卡，检查 KV 块边界回放、真实草稿计数、FULL 图、直连与代理工具调用。HumanEval 使用 EvalScope 逐题检查思考 token 和截断，保留失败样本编号和实际采样命令。
+
 - 权重优先 BF16。FP8 权重只在 gfx938 验收，W4A8 和 INT8 同测 gfx936、gfx938。
   KV 格式另记。gfx928、gfx936 验证 E5M2，gfx92a、gfx938、gfx946 验证 E4M3。
   MLA 单列 fp8_ds_mla。编译目标与真实卡型测试分列。

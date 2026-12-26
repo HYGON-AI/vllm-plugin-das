@@ -10,12 +10,14 @@ import pytest
 
 
 @pytest.mark.parametrize("drift", [False, True, "parent-health", "parent-match", "parent-create", "unselected-health"])
-def test_selected_activation_owns_runner_publication(drift):
+def test_legacy_activation_owns_runner_publication(drift):
+    """The opt-in 0.33 bridge is never the owner on Core 0.36."""
     root = Path(__file__).resolve().parents[2]
     adapter = Path(importlib.util.find_spec("hcu_adapter").origin).parent.parent
     bootstrap = "import sys;sys.path[:0]=" + repr([
         str(root / "adapter_extension/src"), str(adapter),
         sysconfig.get_paths()["purelib"],
+        str(Path(importlib.util.find_spec("packaging").origin).parent.parent),
     ]) + ";"
     code = r'''
 import importlib, os, sys, types
@@ -47,7 +49,7 @@ compat=module(base+'dfly_compat')
 compat.install_compat=lambda: None
 compat.check_health=lambda: None
 owner=importlib.import_module('hcu_vllm_das.hyv4_flash_model_activation')
-context=NS(vllm_version='0.36.0',requested_extensions=set(),
+context=NS(vllm_version='0.33.0',requested_extensions=set(),
            requested_capabilities={'hyv4-flash-model'})
 owner.activate(context)
 runner=importlib.import_module(base+'fullgraph_runner')
@@ -93,7 +95,7 @@ for _ in range(2):
         code = "CASE=" + repr(drift) + "\n" + code
         if drift == "unselected-health":
             original = "try:owner.activate(context)\nexcept ExtensionCommitError:pass\nelse:raise AssertionError('expected fatal parent publication failure')"
-            replacement = "os.environ['HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES']=''\nowner.activate(NS(vllm_version='0.36.0',requested_extensions=set(),requested_capabilities=set()))\nimportlib.import_module(base+'fullgraph_runner').install()"
+            replacement = "os.environ['HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES']=''\nowner.activate(NS(vllm_version='0.33.0',requested_extensions=set(),requested_capabilities=set()))\nimportlib.import_module(base+'fullgraph_runner').install()"
             assert code.count(original) == 1
             code = code.replace(original, replacement)
             code = code.replace("'parent-health':lambda:runner.check_health(),", "'parent-health':lambda:runner.check_health(),\n    'unselected-health':lambda:runner.check_health(),")

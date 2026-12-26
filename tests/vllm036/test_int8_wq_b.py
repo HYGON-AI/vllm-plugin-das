@@ -117,7 +117,8 @@ def route(monkeypatch):
                ops=NS(vllm=NS(int8_scaled_mm_func=NS(default=mm))))
     tree = ast.parse((_SRC / 'int8_wq_b.py').read_text())
     tree.body = [node for node in tree.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
-    vars(mod).update(torch=torch, ops=NS(scaled_int8_quant=quant), ColumnParallelLinear=Column,
+    from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+    vars(mod).update(uses_gpu_model_runner=uses_gpu_model_runner, torch=torch, ops=NS(scaled_int8_quant=quant), ColumnParallelLinear=Column,
                      ReplicatedLinear=Replicated, CompressedTensorsW8A8Int8=Scheme,
                      adapter_module={'dsv41_int8_linear': NS(HcuDSV41Int8LinearMethod=Method)}.__getitem__,
                       triton=NS(TritonInt8LinearKernel=Kernel),

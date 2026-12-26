@@ -84,25 +84,27 @@ def _check_tp4_collectives(torch, production):
     from vllm.compilation.caching import aot_compile_hash_factors
     from vllm.config import VllmConfig
 
+    from vllm.config.utils import hash_config
+
     class Config(NS):
         # Keep unrelated Core factors constant while exercising both real hashes.
-        compute_hash = VllmConfig.compute_hash
+        compile_factors = VllmConfig.compile_factors
 
         def __getattr__(self, key):
             return None
 
     class MappedOptions(UserDict):
-        def compute_hash(self):
-            return repr(sorted(self.items()))
+        def compile_factors(self):
+            return dict(self.items())
 
-    fixed = NS(compute_hash=lambda: "fixed")
+    fixed = NS(compile_factors=lambda: dict(test="fixed"))
     options = {"hyv4_flash_engram_cpu_offload": True}
 
     def make_config():
         return Config(
-            model_config=NS(hf_text_config=NS(hidden_size=3072, hc_mult=4),
-                            compute_hash=fixed.compute_hash),
-            load_config=NS(load_format="auto", compute_hash=fixed.compute_hash),
+            model_config=NS(multimodal_config=None, hf_text_config=NS(hidden_size=3072, hc_mult=4),
+                            compile_factors=fixed.compile_factors),
+            load_config=NS(load_format="auto", compile_factors=fixed.compile_factors),
             aux_output_config=fixed, observability_config=fixed,
             additional_config=options,
         )
@@ -170,8 +172,8 @@ def _check_tp4_collectives(torch, production):
             for rank, width in enumerate(widths):
                 config = make_config()
                 if mode == "custom":
-                    config.additional_config = custom = NS(compute_hash=lambda: "custom")
-                    config.engram_config = NS(cpu_offload=True, compute_hash=fixed.compute_hash)
+                    config.additional_config = custom = NS(compile_factors=lambda: dict(test="custom"))
+                    config.engram_config = NS(cpu_offload=True, compile_factors=fixed.compile_factors)
                 if mode == "mapping":
                     config.additional_config = custom = MappedOptions(options)
                 if mode == "one_off" and rank == 3:
@@ -194,7 +196,7 @@ def _check_tp4_collectives(torch, production):
                 assert calls == expected, (widths, rank, calls)
                 # Retain per-rank decisions across new instances, just like
                 # guard-free AOT reuse. Ranks 0-2 have identical local settings.
-                normal = config.compute_hash()
+                normal = hash_config(config)
                 # Match Core's serialization before hashing. Mega AOT can
                 # include nested dictionaries among the Inductor factors.
                 aot = str(aot_compile_hash_factors(config))

@@ -69,8 +69,11 @@ class HY4PCPMooncakeScheduler(native.MooncakeConnectorScheduler):
         _validate(vllm_config)
         self._standard_dfly_replay = requires_last_prompt_replay(vllm_config)
         self._standard_dfly_sender = (
-            is_standard_dfly_pd(vllm_config)
-            and vllm_config.kv_transfer_config.kv_role == 'kv_producer'
+            vllm_config.kv_transfer_config.kv_role == "kv_producer"
+            and (is_standard_dfly_pd(vllm_config) or (
+                is_standard_vl_target(vllm_config.model_config.hf_config)
+                and vllm_config.parallel_config.prefill_context_parallel_size == 8
+            ))
         )
         super().__init__(vllm_config, engine_id, kv_cache_config)
         if ((self._standard_dfly_replay or self._standard_dfly_sender)

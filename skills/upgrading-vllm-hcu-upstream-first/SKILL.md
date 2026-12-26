@@ -7,6 +7,13 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+For standard Hy4 CT, test PCP8 EP8 HT prefill and DP8 EP8 LL DFly5 decode
+as two separate eight-card nodes. Keep the legacy 16-rank checks. Exercise
+N-1 prompt replay on a block boundary, compare against local decode and
+record RDMA bytes, external KV, graph mode and real draft acceptance.
+Distinguish Hy4-preview MTP3 from Hy4 DFly. Record standalone and proxy
+tool calls separately, including truncation and retries.
+
 Use EvalScope HumanEval tasks 0–31 for accuracy. Follow the model's upstream
 recipe for reasoning, chat templates and tools. Verify parsed tool names,
 arguments and finish reasons. For reasoning models require nonzero reasoning

@@ -91,7 +91,7 @@ from types import SimpleNamespace
 from vllm.compilation.caching import aot_compile_hash_factors
 from hcu_vllm_das.environment import register_prefill_compile_factor
 register_prefill_compile_factor(envs)
-config=SimpleNamespace(compute_hash=lambda:'same-model')
+config=SimpleNamespace(compile_factors=lambda: dict(model="same-model"))
 observed={{}}
 for raw in ('0','false','1','yes'):
     os.environ[{switch!r}]=raw

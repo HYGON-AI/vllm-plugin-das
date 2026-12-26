@@ -13,7 +13,9 @@ def validate(config, *, admit_hisparse=False):
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
               and n.name == "validate_runtime")
     calls = []
-    namespace = {"VllmConfig": object, "torch": NS(bfloat16="bf16"),
+    from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+    namespace = {"uses_gpu_model_runner": uses_gpu_model_runner,
+                 "VllmConfig": object, "torch": NS(bfloat16="bf16"),
                  "is_hcu_platform": lambda: True,
                  "_admits_hisparse_graph": lambda cfg: admit_hisparse,
                  "_check_quantization": lambda *a: calls.append(a)}

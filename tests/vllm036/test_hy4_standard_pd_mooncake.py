@@ -176,3 +176,100 @@ def test_native_mla_alias_storage_and_transfer_region_are_deduplicated(alias_has
     assert obj.kv_caches_base_addr == [cache.data_ptr()]
     assert obj.registered_layer_names == [names[0]]
     assert obj.region_shared_groups == [(0,)]
+
+
+def native_eight(producer):
+    cfg = config(producer=producer)
+    cfg.model_config.quantization = "hcu_hy4_ct_w4a8"
+    if producer:
+        cfg.speculative_config = None
+        cfg.parallel_config.prefill_context_parallel_size = 8
+    else:
+        cfg.parallel_config.data_parallel_size = 8
+        cfg.parallel_config.all2all_backend = "deepep_low_latency"
+        cfg.model_config.enforce_eager = False
+    return cfg
+
+
+def test_native_ct_pcp8_dp8_dfly_replays_token_at_block_boundary():
+    consumer = scheduler(native_eight(False))
+    assert consumer.get_num_new_matched_tokens(request(65), 0) == (64, True)
+    producer = scheduler(native_eight(True))
+    req = request(65, producer=True)
+    producer.on_new_request(req)
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    assert producer.request_finished(req, ([7, 8],)) == (True, None)
+    assert producer._reqs_need_send[req.request_id][1] == [[7]]
+
+
+@pytest.mark.parametrize("producer", [True, False])
+def test_native_eight_keeps_legacy_and_role_guards(producer):
+    cfg = native_eight(producer)
+    cfg.model_config.quantization = None
+    with pytest.raises(ValueError):
+        scheduler(cfg)
+    cfg = native_eight(producer)
+    cfg.speculative_config = NS(method="mtp")
+    with pytest.raises(ValueError):
+        scheduler(cfg)
+    cfg = native_eight(producer)
+    cfg.parallel_config.data_parallel_rank = 8
+    with pytest.raises(ValueError):
+        scheduler(cfg)
+    cfg = native_eight(producer)
+    cfg.parallel_config.enable_expert_parallel = False
+    with pytest.raises(ValueError):
+        scheduler(cfg)
+
+
+def test_dfly_ct_validates_shadow_configs_and_retains_runtime_providers(monkeypatch):
+    from hcu_vllm_das import hy4_dfly_ct as ct
+
+    monkeypatch.setattr(ct.hcu_env, "arch_name", lambda: "gfx938")
+    spec = NS(
+        target_model_config=NS(quantization=ct.NAME, model_weights="check.pt"),
+        draft_model_config=NS(quantization="hcu_channel_w4a8"),
+        quantization=None,
+    )
+    cls = NS(target_model_type="hy_v4")
+
+    def validate(kind, shadow):
+        assert kind is cls and shadow is not spec
+        assert shadow.target_model_config.quantization == "compressed-tensors"
+        assert shadow.draft_model_config.quantization == "compressed-tensors"
+        shadow.draft_model_config.model_weights = shadow.target_model_config.model_weights
+
+    ct._adapt(validate, cls, spec)
+    assert spec.target_model_config.quantization == ct.NAME
+    assert spec.draft_model_config.quantization == "hcu_channel_w4a8"
+    assert spec.draft_model_config.model_weights == "check.pt"
+    spec.draft_model_config.quantization = "fp8"
+    with pytest.raises(ValueError, match="CT checkpoint"):
+        ct._adapt(validate, cls, spec)
+    monkeypatch.setattr(ct.hcu_env, "arch_name", lambda: "gfx936")
+    assert ct._adapt(lambda _, s: s, cls, spec) is spec
+
+
+def test_dfly_reuses_scale_and_dtype_requirements_for_fused_weights():
+    from hcu_vllm_das import hy4_dfly_ct as ct
+
+    dtypes = {"a.norm.weight": torch.bfloat16}
+    for layer in ("gate_proj", "up_proj", "down_proj"):
+        dtypes[f"a.{layer}.weight"] = torch.bfloat16
+        dtypes[f"a.{layer}.weight_scale"] = torch.float32
+    result = ct._int8_dtypes(dtypes.copy(), {
+        "a.norm.weight": NS(dtype=torch.int8),
+        "a.down_proj.weight": NS(dtype=torch.bfloat16),
+        "a.gate_up_proj.weight": NS(dtype=torch.int8),
+    })
+    assert result == dict(dtypes, **{
+        "a.gate_proj.weight": torch.int8, "a.up_proj.weight": torch.int8,
+    })
+
+
+def test_disabled_custom_ops_registers_no_dfly_hooks(monkeypatch):
+    from hcu_vllm_das import hy4_dfly_ct as ct
+
+    monkeypatch.setattr(ct.hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    monkeypatch.setattr(ct.post_import, "on_module_loaded", lambda *_: pytest.fail())
+    ct.install()

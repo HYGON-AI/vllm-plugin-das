@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Actual Torch/Core constructor contracts with explicit construction spies.
 
-No attention/MoE kernel or complete Flash model is executed here. Only module
-aliases in the plugin are patched; Core classes and globals stay untouched.
+No attention/MoE kernel or complete Flash model is executed here. Temporary spies in Core are scoped by pytest. The plugin does not change Core.
 """
 
 import importlib
@@ -45,7 +44,7 @@ class DecoderSpy(core.HYV4DecoderLayer):
         self.block_type = "feedforward"
 
 
-class MoESpy(port.HYV4MoEFused):
+class MoESpy(core.HYV4MoEFused):
     def __init__(self):
         nn.Module.__init__(self)
         self.experts = nn.Identity()
@@ -85,23 +84,29 @@ def config(*, ihc=False, sparse=True, tied=False):
     if sparse:
         hf.index_topk = 5
     return NS(
-        model_config=NS(hf_config=hf),
+        model_config=NS(hf_config=hf, hf_text_config=hf),
         cache_config=object(),
         quant_config=None,
-        parallel_config=NS(eplb_config=NS(num_redundant_experts=2)),
+        speculative_config=None,
+        parallel_config=NS(tensor_parallel_size=1, eplb_config=NS(num_redundant_experts=2)),
         scheduler_config=NS(max_num_batched_tokens=7),
     )
 
 
 @pytest.fixture
 def construction(monkeypatch):
-    pp = NS(is_first_rank=True, is_last_rank=True)
-    monkeypatch.setattr(port, "get_pp_group", lambda: pp)
-    monkeypatch.setattr(port, "current_platform", NS(device_type="cpu"))
-    monkeypatch.setattr(port, "VocabParallelEmbedding", EmbeddingSpy)
-    monkeypatch.setattr(port, "ParallelLMHead", EmbeddingSpy)
-    monkeypatch.setattr(port, "RMSNorm", NormSpy)
-    monkeypatch.setattr(port, "HYV4HCHeadLayer", HeadSpy)
+    from vllm.distributed import parallel_state
+    pp = NS(is_first_rank=True, is_last_rank=True, world_size=1)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: pp)
+    monkeypatch.setattr(core, "get_pp_group", lambda: pp)
+    monkeypatch.setattr(core, "current_platform", NS(device_type="cpu"))
+    monkeypatch.setattr(core, "VocabParallelEmbedding", EmbeddingSpy)
+    monkeypatch.setattr(core, "ParallelLMHead", EmbeddingSpy)
+    monkeypatch.setattr(core, "RMSNorm", NormSpy)
+    monkeypatch.setattr(core, "HYV4HCHeadLayer", HeadSpy)
+    bound = port.HYV4ForCausalLMWithFactories.__init__.__globals__
+    monkeypatch.setitem(bound, "get_pp_group", lambda: pp)
+    monkeypatch.setitem(bound, "ParallelLMHead", EmbeddingSpy)
 
     def layers(count, factory, prefix):
         return (
@@ -110,7 +115,7 @@ def construction(monkeypatch):
             nn.ModuleList([factory(prefix=f"{prefix}.{i}") for i in range(count)]),
         )
 
-    monkeypatch.setattr(port, "make_layers", layers)
+    monkeypatch.setattr(core, "make_layers", layers)
     # Real Core context: LogitsProcessor is not replaced by a spy.
     with set_current_vllm_config(VllmConfig()):
         yield pp
@@ -207,14 +212,14 @@ def test_pp_missing_layers_not_in_moe_metadata(construction, monkeypatch):
             2,
             nn.ModuleList(
                 [
-                    port.PPMissingLayer(),
+                    core.PPMissingLayer(),
                     factory(prefix=f"{prefix}.1"),
-                    port.PPMissingLayer(),
+                    core.PPMissingLayer(),
                 ]
             ),
         )
 
-    monkeypatch.setattr(port, "make_layers", layers)
+    monkeypatch.setattr(core, "make_layers", layers)
     model = make_model(config(), MoEDecoderSpy)
     assert (model.start_layer, model.end_layer) == (1, 2)
     assert model.num_moe_layers == 1
@@ -244,8 +249,8 @@ def test_quant_config_mapping_and_empty_prefix(construction):
 def test_inherited_execution_and_loading_and_unmodified_core():
     assert port.HYV4ModelWithFactories.decoder_layer_cls is core.HYV4DecoderLayer
     assert port.HYV4ForCausalLMWithFactories.model_cls is port.HYV4ModelWithFactories
-    assert "decoder_layer_cls" not in core.HYV4Model.__dict__
-    assert "model_cls" not in core.HYV4ForCausalLM.__dict__
+    assert core.HYV4Model.decoder_layer_cls is core.HYV4DecoderLayer
+    assert core.HYV4ForCausalLM.model_cls is core.HYV4Model
     for name in (
         "forward",
         "load_weights",
@@ -262,42 +267,14 @@ def test_inherited_execution_and_loading_and_unmodified_core():
         )
 
 
-@pytest.mark.parametrize(
-    "plugin_cls,core_cls,dispatch",
-    [
-        (
-            port.HYV4ModelWithFactories,
-            core.HYV4Model,
-            (
-                "lambda prefix: HYV4DecoderLayer(",
-                "lambda prefix: self.decoder_layer_cls(",
-            ),
-        ),
-        (
-            port.HYV4ForCausalLMWithFactories,
-            core.HYV4ForCausalLM,
-            ("self.model = HYV4Model(", "self.model = self.model_cls("),
-        ),
-    ],
-)
-def test_constructor_matches_installed_core_except_explicit_dispatch(
-    plugin_cls, core_cls, dispatch
-):
-    # Drift check only: no AST execution, rebinding, or production source loading.
-    import ast
-    import inspect
-    import textwrap
-
-    expected = textwrap.dedent(inspect.getsource(core_cls.__init__))
-    expected = expected.replace("super().__init__()", "nn.Module.__init__(self)")
-    assert dispatch[0] in expected
-    expected = expected.replace(*dispatch)
-    if plugin_cls is port.HYV4ForCausalLMWithFactories:
-        original = "self.logits_processor = LogitsProcessor(config.vocab_size)"
-        assert expected.count(original) == 1
-        expected = expected.replace(original, "self.logits_processor = make_processor(config.vocab_size)")
-    actual = textwrap.dedent(inspect.getsource(plugin_cls.__init__))
-    assert ast.dump(ast.parse(actual)) == ast.dump(ast.parse(expected))
+def test_native_factory_constructors_keep_core_dispatch():
+    assert port.HYV4ModelWithFactories is core.HYV4Model
+    # Only the optional HCU logits processor changes in the LM constructor.
+    owner = core.HYV4ForCausalLM.__init__
+    bound = port.HYV4ForCausalLMWithFactories.__init__
+    assert bound.__code__ is owner.__code__
+    assert bound.__globals__["LogitsProcessor"] is port.make_processor
+    assert owner.__globals__["LogitsProcessor"] is not port.make_processor
 
 
 def test_decoder_factory_failure_propagates_without_core_changes(construction):
@@ -310,4 +287,4 @@ def test_decoder_factory_failure_propagates_without_core_changes(construction):
     with pytest.raises(RuntimeError) as caught:
         make_model(config(), BrokenDecoder)
     assert caught.value is error
-    assert "decoder_layer_cls" not in core.HYV4Model.__dict__
+    assert core.HYV4Model.decoder_layer_cls is core.HYV4DecoderLayer

@@ -337,4 +337,5 @@ def test_shuffle_policy_is_frozen_and_official_model_hash_separates_layout(tmp_p
     ]
     assert configs[0].hf_config.flash_aiter_moe_use_shuffle is False
     assert configs[1].hf_config.flash_aiter_moe_use_shuffle is True
-    assert configs[0].compute_hash() != configs[1].compute_hash()
+    from vllm.config.utils import hash_config
+    assert hash_config(configs[0]) != hash_config(configs[1])
