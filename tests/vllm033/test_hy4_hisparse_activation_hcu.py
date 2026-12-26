@@ -34,7 +34,13 @@ if __name__ == '__main__':
     from importlib.metadata import distribution
 
     from hcu_adapter.extensions import ExtensionContext, activate_extensions
-    from hcu_vllm_das.models.hy_v4_flash import dfly_compat, hisparse_planner_compat
+    from vllm.v1.worker.gpu import spec_decode
+    from vllm.v1.hisparse.runtime import HiSparseCacheHandle
+    from vllm.model_executor.models.registry import ModelRegistry
+
+    factory = spec_decode.init_speculator
+    resolve = HiSparseCacheHandle.resolve_residency
+    model = ModelRegistry.models["HYV4FlashForCausalLM"]
 
     def required(key):
         value = os.environ[key]
@@ -60,14 +66,14 @@ if __name__ == '__main__':
 
             assert flash._publication is None
             if trigger == 'drift':
-                from importlib import import_module
+                from unittest.mock import patch
 
                 check = checks['das_hcu_hy4_hisparse']
                 check()
-                spec_decode = import_module('vllm.v1.worker.gpu.spec_decode')
-                spec_decode.init_speculator = spec_decode.init_speculator.__wrapped__
-                with pytest.raises(RuntimeError, match='owner changed: init_speculator'):
-                    check()
+                with patch.object(spec_decode, 'init_speculator', object()):
+                    with pytest.raises(RuntimeError, match='owner changed: init_speculator'):
+                        check()
+                check()
                 assert flash._publication is None
                 break
             from hcu_vllm_das.models.hy_v4_flash.configs import HYV4FlashConfig
@@ -77,8 +83,10 @@ if __name__ == '__main__':
             else:
                 import pickle
                 pickle.loads(pickle.dumps(HYV4FlashConfig()))
-            assert flash._publication is not None
+            assert flash._publication is None
         for check in checks.values():
             check()
-        assert dfly_compat.install_compat() is False
-        assert hisparse_planner_compat.install_compat() is False
+        assert factory is spec_decode.init_speculator
+        assert resolve is HiSparseCacheHandle.resolve_residency
+        assert model is ModelRegistry.models["HYV4FlashForCausalLM"]
+        assert model.module_name == "vllm.models.hy_v4_flash"

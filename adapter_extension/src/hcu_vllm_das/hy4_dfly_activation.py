@@ -4,9 +4,14 @@
 from hcu_adapter.extensions import ExtensionSpec
 
 _active = False
+_native = False
 
 
 def check_health():
+    if _native:
+        from . import hy4_native
+        hy4_native.check_health()
+        return
     if _active:
         from .models.hy_v4_flash.dfly_compat import check_health as owned_health
 
@@ -14,7 +19,7 @@ def check_health():
 
 
 def activate(context):
-    global _active
+    global _active, _native
     selected = (
         "hy4-dfly" in context.requested_capabilities
         or "das_hcu_hy4_dfly" in context.requested_extensions
@@ -35,6 +40,12 @@ def activate(context):
             raise ValueError("HY4 static DFly requires the explicit standard VL/PCP owners")
         # Actual model/config admission remains in the static scope, which
         # accepts only the standard producer and leaves its DFly draft native.
+    from . import hy4_native
+    if hy4_native.supported(context):
+        hy4_native.activate()
+        _native = True
+        _active = True
+        return
     from .models.hy_v4_flash.dfly_compat import install_compat
 
     install_compat()

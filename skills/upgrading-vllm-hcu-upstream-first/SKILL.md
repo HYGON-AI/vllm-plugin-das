@@ -1106,3 +1106,5 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 - Bind the host pool with bind_host_cache and use the Core handle for request offsets, valid rows and device sources. Test pitched GPU pages plus pinned host updates across changed-input capture and replay.
 - Validate both a small QSA cache and an MTP3 union of 4 × 2051 rows. Select the resolver before capture using the shared Adapter capacity check. Retain Core gathering for both cases.
 - Exercise SlimQuant after general plugin discovery and test the INT8 PLE path with new graph inputs. On gfx936 run BoltOps from the installed physical package directory and require all five token sizes. Keep FP8 KV format tests separate from FP8 checkpoint eligibility.
+
+- For 0.36 HY4, retain upstream text and VL registry entries, DFly factory and HiSparse handlers. Check both extension and capability selection in fresh processes. Round-trip config serialization and test deliberate owner replacement without changing production bindings. Run isolated -I -S tests in a real installed Python environment with packaging present in purelib.
