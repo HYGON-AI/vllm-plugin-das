@@ -29,7 +29,9 @@ def test_disabled_gather_preserves_native_five_argument_abi(monkeypatch):
     calls = []
     monkeypatch.setattr(gather.ops, 'cp_gather_and_upconvert_fp8_kv_cache',
                         lambda *args: calls.append(args))
-    args = [object() for _ in range(4)] + [3]
+    import torch
+    args = [object(), object(), torch.zeros((3, 1), dtype=torch.int32),
+            torch.arange(3, dtype=torch.int32), 3]
     gather.cp_gather_and_upconvert_fp8_kv_cache(*args)
     assert calls == [tuple(args)]
 
@@ -51,7 +53,7 @@ def test_hy4_backend_rebinds_only_non_deduplicated_fp8_prefill(
     exec('def bf16(self): return flash_mla_sparse_fwd()', namespace)
     implementation = type('Impl', (), {
         '_forward_fp8_kv_separate_prefill_decode': namespace['prefill'],
-        '_bf16_flash_mla_kernel': namespace['bf16'],
+        '_bf16_prefill_kernel': namespace['bf16'],
     })
     class Base:
         get_impl_cls = staticmethod(lambda: implementation)
@@ -74,7 +76,7 @@ def test_decode_never_binds_prefill(monkeypatch, prefill_tokens):
     class Impl:
         kv_cache_dtype = 'fp8_ds_mla'
         _forward_fp8_kv_separate_prefill_decode = namespace['prefill']
-        _bf16_flash_mla_kernel = namespace['bf16']
+        _bf16_prefill_kernel = namespace['bf16']
     class Base:
         get_impl_cls = staticmethod(lambda: Impl)
         get_builder_cls = staticmethod(lambda: object)
@@ -98,7 +100,7 @@ def test_binding_is_reused_across_layers_and_keyed_by_native_function(monkeypatc
     class Impl:
         kv_cache_dtype = 'fp8_ds_mla'
         _forward_fp8_kv_separate_prefill_decode = namespace['prefill']
-        _bf16_flash_mla_kernel = namespace['bf16']
+        _bf16_prefill_kernel = namespace['bf16']
     class Base:
         get_impl_cls = staticmethod(lambda: Impl)
         get_builder_cls = staticmethod(lambda: object)

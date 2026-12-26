@@ -50,7 +50,7 @@ def test_native_prefill_coalescing_and_changed_input_graph(lengths, queries, req
     cu = torch.tensor([0, *np.cumsum(queries).tolist()], dtype=torch.int32)
     seq_cpu = torch.tensor(lengths, dtype=torch.int32)
     seq_gpu = seq_cpu.cuda()
-    common = NS(req_idx=np.array(request_ids), seq_lens_cpu_upper_bound=seq_cpu,
+    common = NS(num_reqs=len(lengths), req_idx=np.array(request_ids), seq_lens_cpu_upper_bound=seq_cpu,
                 seq_lens=seq_gpu, query_start_loc_cpu=cu, block_table_tensor=table,
                 num_actual_tokens=rows)
     cfg = NS(model_config=NS(max_model_len=capacity), attention_config=NS(sparse_mla_prefill_workspace_factor=1))
@@ -86,6 +86,13 @@ def test_native_prefill_coalescing_and_changed_input_graph(lengths, queries, req
     impl = object.__new__(adapter.HcuSparseFlashMLABackend.get_impl_cls())
     impl.num_heads = heads; impl.prefill_padding = 64; impl.softmax_scale = .25
     impl.fp8_decode_padded_heads = heads
+    impl.kv_lora_rank = 512
+    impl.qk_nope_head_dim = 128
+    impl.qk_rope_head_dim = 64
+    impl.dcp_world_size = 1
+    impl.dcp_rank = 0
+    impl._decode_rows = 0
+    impl._glm_current_stream = False
     impl.sinks = torch.linspace(-1, 1, heads, device='cuda')
     impl.index_group = None; impl.pcp_dcp_kv_gather = False; impl.kv_cache_dtype = 'fp8_ds_mla'
     impl.workspace_specs = [((rows, heads, 576), torch.bfloat16),

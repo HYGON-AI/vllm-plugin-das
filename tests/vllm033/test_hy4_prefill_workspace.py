@@ -21,7 +21,7 @@ def case(ids=(7, 7), lengths=(79354, 84835), queries=(189, 189), capacity=440000
     cu = torch.tensor([0, *np.cumsum(queries).tolist()], dtype=torch.int32)
     # Every logical request has its own pages; its PCP segments share them.
     table = torch.tensor([[i * 1000 + j for j in range(1400)] for i in ids], dtype=torch.int32)
-    common = NS(req_idx=np.array(ids), seq_lens_cpu_upper_bound=torch.tensor(lengths),
+    common = NS(num_reqs=n, req_idx=np.array(ids), seq_lens_cpu_upper_bound=torch.tensor(lengths),
                 seq_lens=torch.tensor(lengths, dtype=torch.int32), query_start_loc_cpu=cu,
                 block_table_tensor=table, num_actual_tokens=int(cu[-1]))
     builder = NS(use_pcp=True, pcp_dcp_kv_gather=False, use_hisparse=False,

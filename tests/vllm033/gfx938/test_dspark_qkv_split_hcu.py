@@ -20,6 +20,8 @@ def test_native_draft_binding_q_and_complete_cache_bytes(m, block, partial):
     owner = object.__new__(DeepseekV41ROCMAiterMLAAttention)
     torch.nn.Module.__init__(owner)
     owner.use_pcp = owner.kv_mxfp8 = False
+    owner.akr = None
+    owner._pads_q_by_copy = False
     assert not owner.accepts_unnormed_unroped_query
     owner.n_local_heads = owner.padded_heads = 64
     owner.eps = 1e-6
@@ -96,3 +98,14 @@ def test_draft_binding_keeps_foreign_overrides(monkeypatch):
     monkeypatch.setattr(candidate, "qualify_qkv_split", lambda _: True)
     assert candidate.bind_dspark_qkv(SimpleNamespace(layers=[SimpleNamespace(attn=owner)])) == 0
     assert owner._fused_qnorm_rope_kv_insert is replacement
+
+
+def test_native_amd_dispatch_keeps_draft_ownership(monkeypatch):
+    owner = object.__new__(DeepseekV41ROCMAiterMLAAttention)
+    torch.nn.Module.__init__(owner)
+    owner.akr = object()
+    model = SimpleNamespace(layers=[SimpleNamespace(attn=owner)])
+    monkeypatch.setattr(candidate, "qualify_qkv_split", lambda _: True)
+    original = owner._fused_qnorm_rope_kv_insert
+    assert candidate.bind_dspark_qkv(model) == 0
+    assert owner._fused_qnorm_rope_kv_insert == original

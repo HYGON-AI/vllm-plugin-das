@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-launch Q-RoPE + fp8_ds_mla KV-RoPE-quant-insert on gfx938.
 
-The verified gfx938 binary leaves the first even rotation in each 16-element
-lane group unfused. Its other even rotations and odd rotations use different
-FMA operands. Preserve those boundaries; unknown native builds keep Core.
+The gfx938 v0.36 binary leaves lanes 0, 13 and 15 in each 16-element
+group unfused. Qualify Q and all KV bytes against the installed operator
+before binding. An unknown rounding schedule stays on Core.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import torch
 from triton.errors import TritonError
 from vllm.triton_utils import tl, triton
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 
 from hcu_adapter.operator_contracts import supports_operator_contract
 from .adapter_api import adapter_module
@@ -26,6 +27,7 @@ _LOG = logging.getLogger('vllm.' + __name__)
 _qualified_devices = set()
 _declined_devices = set()
 _NATIVE_QKV = DeepseekV4Attention._fused_qnorm_rope_kv_insert
+_DRAFT_QKV = DeepseekV41ROCMAiterMLAAttention._fused_qnorm_rope_kv_insert
 _op_disabled = adapter_module('kill_switch').op_disabled
 
 
@@ -115,7 +117,9 @@ def _q_kv_rope_fused_512(
         ordinary = tl.where(even, tl.fma(raw, cosine, -peer * sine),
                             tl.fma(raw, cosine, peer * sine))
         unfused = raw * cosine + tl.where(even, -peer * sine, peer * sine)
-        value = tl.where(col % 16 == 0, unfused, ordinary)
+        lane16 = col % 16
+        plain = (lane16 == 0) | (lane16 == 13) | (lane16 == 15)
+        value = tl.where(plain, unfused, ordinary)
         value = tl.where(col >= 448, value, raw)
         tl.store(Out + token * 32768 + head * 512 + col, value)
     else:
@@ -164,7 +168,9 @@ def _q_kv_rope_fused_512(
                 r_ord = tl.where(r_even, tl.fma(kv_r, rcos, -kv_peer * rsin),
                                  tl.fma(kv_r, rcos, kv_peer * rsin))
                 r_unf = kv_r * rcos + tl.where(r_even, -kv_peer * rsin, kv_peer * rsin)
-                r_val = tl.where(r_col % 16 == 0, r_unf, r_ord)
+                lane16 = r_col % 16
+                plain = (lane16 == 0) | (lane16 == 13) | (lane16 == 15)
+                r_val = tl.where(plain, r_unf, r_ord)
                 tl.store(Cache.to(tl.pointer_type(tl.bfloat16)) + (tok_base + 448) // 2 + r_col,
                          r_val.to(tl.bfloat16))
 
@@ -266,6 +272,9 @@ def try_attention_split(attention, q, kv, positions, attn_metadata):
 
 
 def _draft_qkv(self, q, kv, positions, attn_metadata):
+    # Core 0.36 gives AMD kernels first refusal, including after rebinding.
+    if self.akr is not None:
+        return self._hcu_native_qkv(q, kv, positions, attn_metadata)
     value = try_attention_split(self, q, kv, positions, attn_metadata)
     if value is not None:
         return value
@@ -274,8 +283,6 @@ def _draft_qkv(self, q, kv, positions, attn_metadata):
 
 def bind_dspark_qkv(model):
     """Bind only unmodified native draft instances; context-KV stays native."""
-    from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
-
     if (not torch.cuda.is_available()
             or DeepseekV4Attention._fused_qnorm_rope_kv_insert is not _NATIVE_QKV
             or not qualify_qkv_split(torch.device('cuda', torch.cuda.current_device()))):
@@ -283,12 +290,13 @@ def bind_dspark_qkv(model):
     count = 0
     for layer in model.layers:
         attention = layer.attn
-        if type(attention) is not DeepseekV41ROCMAiterMLAAttention:
+        if (type(attention) is not DeepseekV41ROCMAiterMLAAttention
+                or getattr(attention, "akr", None) is not None):
             continue
         method = attention._fused_qnorm_rope_kv_insert
         if getattr(method, '__func__', None) is _draft_qkv:
             count += 1
-        elif getattr(method, '__func__', None) is _NATIVE_QKV:
+        elif getattr(method, '__func__', None) is _DRAFT_QKV:
             attention._hcu_native_qkv = method
             attention._fused_qnorm_rope_kv_insert = MethodType(_draft_qkv, attention)
             count += 1

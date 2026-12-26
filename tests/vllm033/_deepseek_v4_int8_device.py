@@ -113,6 +113,9 @@ def _component(variant):
         FusedMoEConfig, FusedMoEParallelConfig, RoutingMethodType,
     )
     from vllm.model_executor.layers.fused_moe.oracle import int8 as oracle
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
+        compressed_tensors_moe_w8a8_int8 as ct,
+    )
     from vllm.v1.worker.workspace import init_workspace_manager
 
     torch.cuda.set_device(0)
@@ -165,7 +168,7 @@ def _component(variant):
                 device='cuda', routing_method=RoutingMethodType.DeepseekV4,
                 moe_backend='aiter', moe_parallel_config=parallel, swiglu_limit=10,
             )
-            backend, experts_cls = oracle.select_int8_moe_backend(config)
+            backend, experts_cls = ct.select_int8_moe_backend(config)
             assert backend.value == 'aiter' and experts_cls.__name__ == 'HcuAiterInt8Experts'
             quant = oracle.make_int8_moe_quant_config(
                 backend, scale1, scale2, per_act_token_quant=True,

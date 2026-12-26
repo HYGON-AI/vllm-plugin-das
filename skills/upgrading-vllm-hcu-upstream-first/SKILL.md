@@ -14,6 +14,14 @@ workflow checkout with version.py and keep all existing JUnit and authorization
 checks. The 0.36 image has its own digest variable `HCU_CI_IMAGE_V036`.
 For INT8 test the compressed-tensors consumer with explicit aiter, verify that auto still reaches Core, then replay changed inputs and reloaded weights. Record eager, graph and official Triton errors independently.
 On 0.36 prefer the native SHUFFLE-aware paged MQA dispatcher when both page sizes agree with the writer. Test 32 and 64 pools per page, partially supported legacy ABIs, and real prefill and decode separately. Confirm NUMA policy, KV growth and AWQ execution in engine logs.
+### Kernel and loader checks on 0.36
+
+- Read the installed implementation before changing a constructor digest. Compare shared expert policy, EPLB placement, MTP allocation and names captured by the constructor against the pinned upstream version. Retain the source guard for future changes.
+- Let the AMD DSpark dispatcher handle active AKR layers. For gfx938, qualify Q and every byte of KV, including padding, partially filled pages and graph replay. Check blocks of 32 and 64 with the installed `_C`. A different FMA schedule must keep native dispatch.
+- For C4 block-flat logits the 0.36 Triton call takes six arguments. Reserve both the radix scratch and the logits through the official workspace API. Use the vendor's grouped GEMM defaults if the optional W8A8 mode selector is absent. Do not swallow missing dependencies within the selector.
+- Validate INT8 selection and conversion through the compressed-tensors consumer. The Core oracle must remain unmodified. Compare sharded export with the native stride-aware saver and check that live pointers and strides survive reload.
+- Count all device and portable failures before and after a change. Re-run focused failures and the whole tier separately. Keep hardware, installed pair, upstream commit, command and raw results with each report.
+
 ### Carrying a release forward
 
 Start with the pinned upstream tree. Check imports, renamed symbols, dispatch signatures and constructors before changing patches. Follow each move through the public consumer and its tests. In 0.36 preload moved to `vllm.preload`, IPC loading to `ipc_weight_cache_loader`, and KV planning uses groups with per-layer specs. Review cache allocation, transport and layout together. Avoid aliases for removed spec classes and blind updates of source hashes.

@@ -70,8 +70,19 @@ def test_real_sharded_export_reload_preserves_logical_values_and_live_nn_layout(
     weight = model.projection.weight
     pointer, stride = weight.data_ptr(), weight.stride()
     assert stride == (1, 3)
-    with pytest.raises(RuntimeError, match="view size is not compatible"):
-        original(model, str(tmp_path))
+    # Core 0.36 computes storage ranges from strides and materializes the
+    # individual tensors on save. Check the original path before installing.
+    native = tmp_path / "native"
+    native.mkdir()
+    original(model, str(native))
+    native_loader = core.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+    native_state = dict(native_loader.iterate_over_files(
+        sorted(str(path) for path in native.glob("*.safetensors"))
+    ))
+    assert "projection.weight" in native_state
+    for name, tensor in native_state.items():
+        torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+    assert (weight.data_ptr(), weight.stride()) == (pointer, stride)
     owner.install()
     owner.install()
     core.ShardedStateLoader.save_model(model, str(tmp_path), max_size=32)
@@ -88,7 +99,7 @@ def test_real_sharded_export_reload_preserves_logical_values_and_live_nn_layout(
     with torch.no_grad():
         for parameter in restored.parameters():
             parameter.zero_()
-    loader.load_weights(restored, SimpleNamespace(model=str(tmp_path), model_weights=None))
+    loader.load_weights(restored, SimpleNamespace(model=str(tmp_path), revision=None, model_weights=None))
     for name, tensor in restored.state_dict().items():
         torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
     method.process_weights_after_loading(restored.projection)
@@ -251,7 +262,7 @@ def assert_mixed_export_stages_cpu_copies(exporter, tmp_path, monkeypatch, devic
         for parameter in model.parameters():
             parameter.fill_(-7)
     loader = core.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
-    loader.load_weights(model, SimpleNamespace(model=str(actual), model_weights=None))
+    loader.load_weights(model, SimpleNamespace(model=str(actual), revision=None, model_weights=None))
     for name, parameter in model.named_parameters(remove_duplicate=False):
         original_parameter, storage, stride = snapshots[name]
         assert parameter is original_parameter
@@ -376,7 +387,7 @@ def test_sharded_reload_updates_live_nn_storage(
     loader = core.ShardedStateLoader(LoadConfig(
         load_format="sharded_state", model_loader_extra_config={"pattern": pattern},
     ))
-    config = SimpleNamespace(model="unused-model-path", model_weights=str(tmp_path))
+    config = SimpleNamespace(model="unused-model-path", revision=None, model_weights=str(tmp_path))
     for replacement in (-7, -11):
         with torch.no_grad():
             for parameter in model.parameters():
@@ -415,7 +426,7 @@ def test_nn_reload_retains_core_padding_dtype_and_errors(exporter, tmp_path):
     save_file(checkpoint, str(path))
     owner.install()
     loader = core.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
-    config = SimpleNamespace(model=str(tmp_path), model_weights=None)
+    config = SimpleNamespace(model=str(tmp_path), revision=None, model_weights=None)
     with torch.no_grad():
         weight.fill_(-7)
     loader.load_weights(model, config)
@@ -459,7 +470,7 @@ def test_concurrent_nn_and_ordinary_reload_do_not_patch_loader_state(exporter, t
         yield from original_iterator(paths)
 
     monkeypatch.setattr(loader, "iterate_over_files", iterate)
-    config = SimpleNamespace(model=str(tmp_path), model_weights=None)
+    config = SimpleNamespace(model=str(tmp_path), revision=None, model_weights=None)
     with torch.no_grad():
         packed.projection.weight.zero_()
         ordinary.projection.weight.zero_()
@@ -494,7 +505,7 @@ def test_nn_reload_iterator_failure_keeps_ordinary_loader_and_core_filter(export
         raise RuntimeError("iterator failure")
 
     monkeypatch.setattr(loader, "iterate_over_files", failure)
-    config = SimpleNamespace(model=str(tmp_path), model_weights=None)
+    config = SimpleNamespace(model=str(tmp_path), revision=None, model_weights=None)
     with pytest.raises(RuntimeError, match="iterator failure"):
         loader.load_weights(model, config)
     assert core.ShardedStateLoader._filter_subtensors is original_filter
@@ -554,7 +565,7 @@ def test_reload_buffer_aliases_are_preserved_or_rejected_before_writes(exporter,
     with torch.no_grad():
         weight.fill_(-7)
     loader = core.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
-    config = SimpleNamespace(model=str(tmp_path), model_weights=None)
+    config = SimpleNamespace(model=str(tmp_path), revision=None, model_weights=None)
     if partial:
         with pytest.raises(RuntimeError, match="identical aliases or disjoint"):
             loader.load_weights(model, config)
@@ -586,7 +597,7 @@ def test_mixed_nn_and_uva_reload_preserves_both_storages(exporter, tmp_path, mod
         for parameter in model.parameters():
             parameter.zero_()
     loader = core.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
-    loader.load_weights(model, SimpleNamespace(model=str(tmp_path), model_weights=None))
+    loader.load_weights(model, SimpleNamespace(model=str(tmp_path), revision=None, model_weights=None))
     for name, parameter in model.named_parameters():
         original_parameter, storage, stride = snapshots[name]
         assert parameter is original_parameter

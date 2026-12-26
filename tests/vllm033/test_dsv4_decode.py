@@ -519,7 +519,8 @@ def test_decode_c4_nonzero_pages(monkeypatch, width):
             torch.cuda.get_device_properties(0), "gcnArchName", "").startswith("gfx938"):
         pytest.skip("Requires gfx938")
     monkeypatch.setattr(ops, "current_workspace_manager", lambda: NS(
-        get_simultaneous=lambda spec: (torch.empty(spec[0], dtype=spec[1], device="cuda"),)))
+        get_simultaneous=lambda *specs: tuple(
+            torch.empty(shape, dtype=dtype, device="cuda") for shape, dtype in specs)))
     rng = torch.Generator(device="cuda").manual_seed(38)
     def fp8(*shape):
         return torch.randint(-2, 3, shape, dtype=torch.int8, device="cuda",
@@ -723,11 +724,11 @@ def test_decode_scaled_mm_tiles(m, block_k):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             out = run()
-            native = dec.TritonFP8ScaledMMLinearKernel.apply_scaled_mm(kernel, **kw)
+            native = dec.TritonFp8LinearKernel.apply_scaled_mm(kernel, **kw)
         for _ in range(2):
             sa.uniform_(generator=gen)
             graph.replay()
-            ref = dec.TritonFP8ScaledMMLinearKernel.apply_scaled_mm(kernel, **kw)
+            ref = dec.TritonFp8LinearKernel.apply_scaled_mm(kernel, **kw)
             torch.testing.assert_close(out, native, rtol=0, atol=0)
             # Different Triton tiles can round the last BF16 bit differently.
             # Keep Graph parity exact and audit every discrepant eager value

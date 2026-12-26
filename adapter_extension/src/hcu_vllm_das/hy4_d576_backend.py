@@ -12,10 +12,12 @@ def wrap_backend(base):
 
     implementation = base.get_impl_cls()
     builder = base.get_builder_cls()
-    native = implementation._bf16_flash_mla_kernel
+    # Only the prefill method calls sparse_fwd in Core 0.36. Keep the
+    # native decode dispatcher and the paired Adapter's fallback intact.
+    native = implementation._bf16_prefill_kernel
 
     class HY4D576Impl(implementation):
-        _bf16_flash_mla_kernel = bind_native(native, {
+        _bf16_prefill_kernel = bind_native(native, {
             'flash_mla_sparse_fwd': policy.sparse_entry(native.__globals__['flash_mla_sparse_fwd'])})
 
         def _forward_fp8_kv_separate_prefill_decode(self, q, cache, indices, metadata):
