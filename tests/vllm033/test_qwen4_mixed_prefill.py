@@ -11,7 +11,7 @@ import torch
 def qsa_layer(monkeypatch, request):
     cache_dtype, arch = request.param
     from hcu_vllm_das.attention import qwen4_qsa as provider
-    from vllm.models.qwen4_exp.common import qsa_cache
+    from vllm.models.qwen4_exp.common import qsa_indexer as qsa_cache
     from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
@@ -20,10 +20,11 @@ def qsa_layer(monkeypatch, request):
         qsa_cache, "build_qsa_metadata", qsa_cache._build_qsa_metadata_torch
     )
     attention = provider.qsa.Qwen4ExpQSAAttention
-    implementation = provider.qsa.Qwen4ExpQSAFlashAttentionImpl
+    implementation = provider.qsa.Qwen4ExpQSAImpl
     for owner, name in (
+        (attention, "get_kv_cache_config"),
         (provider.QSAIndexer, "_select"),
-        (implementation, "forward_qsa"),
+        (implementation, "forward"),
         (implementation, "do_kv_cache_update"),
         (CudaGraphManager, "capture"),
         (GPUModelRunner, "gather_batch_req_state"),
@@ -36,6 +37,7 @@ def qsa_layer(monkeypatch, request):
         model_config=SimpleNamespace(),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3,
+            max_num_new_slots_for_drafting=0,
             parallel_drafting=False,
             enable_adaptive_verification=False,
         ),
@@ -64,7 +66,7 @@ def qsa_layer(monkeypatch, request):
             "vllm_config": vllm_config,
         }
         layer.indexer = SimpleNamespace(
-            raw_key_cache=qsa_cache.QSAKeyStateCache(prefix="target.raw", **cache_args),
+            raw_key_cache=qsa_cache.QSARawKeyCache(prefix="target.raw", **cache_args),
             compressed_key_cache=qsa_cache.QSACompressedKeyCache(
                 prefix="target.compressed", **cache_args
             ),
@@ -90,14 +92,14 @@ def qsa_layer(monkeypatch, request):
     provider.install()
     layer = attention(vllm_config=config, config=None, layer_id=3)
     assert layer.is_draft_layer is False
-    return layer, config, state, used, implementation.forward_qsa
+    return layer, config, state, used, implementation.forward
 
 
 def make_group(layer, config):
     from vllm.v1.worker.utils import AttentionGroup
 
     raw = layer.indexer.raw_key_cache
-    spec = raw.get_kv_cache_spec(config)
+    spec = raw.get_kv_cache_config(config).spec
     group = AttentionGroup(raw.get_attn_backend(), [raw.prefix], spec, 0)
     group.create_metadata_builders(config, torch.device("cpu"))
     return group
@@ -155,7 +157,7 @@ def call_reader(qsa_layer, common, side):
         block_table=main_table,
     )
     result = forward(
-        layer.impl, layer, query, None, None, owner, main, output, side.token_to_req
+        layer.impl, layer, query, owner, main, output, token_to_req=side.token_to_req
     )
     assert result is output
     assert torch.equal(output[:n], query[:n])
@@ -164,7 +166,7 @@ def call_reader(qsa_layer, common, side):
 
 
 def test_real_builder_drives_q8_prefix_and_q12_long_prefill_suffix(qsa_layer):
-    from vllm.models.qwen4_exp.common.qsa_cache import QSAStateBackend
+    from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerBackend
 
     layer, config, _, used, _ = qsa_layer
     # Core's uniform partition starts at row 4. Row 4 is still generation,
@@ -173,11 +175,11 @@ def test_real_builder_drives_q8_prefix_and_q12_long_prefill_suffix(qsa_layer):
         [4, 1, 512, 1024], [False, False, True, True], [4093, 4102, 2144, 4096]
     )
     group = make_group(layer, config)
-    assert layer.indexer.compressed_key_cache.get_attn_backend() is QSAStateBackend
+    assert layer.indexer.compressed_key_cache.get_attn_backend() is QSAIndexerBackend
     assert layer.indexer.raw_key_cache.cache_config is config.cache_config
     assert (
         group.backend.supported_kv_cache_layouts()
-        == QSAStateBackend.supported_kv_cache_layouts()
+        == QSAIndexerBackend.supported_kv_cache_layouts()
     )
     side = group.build_metadata(common)
     assert (side.num_decode_tokens, side.num_prefill_tokens) == (4, 1537)
@@ -215,7 +217,7 @@ def test_capture_and_drafting_do_not_reuse_an_ordinary_offset(qsa_layer):
     common = make_common([4, 512], [False, True], [4096, 2144])
     ordinary = group.build_metadata(common)
     capture = group.build_metadata_for_cudagraph_capture(common)
-    drafting = group.build_metadata_for_drafting(common, 0)
+    drafting = group.build_metadata(common, fast_build=True)
     assert getattr(ordinary, "_hcu_mixed_prefill_start", None) == 4
     assert getattr(capture, "_hcu_mixed_prefill_start", None) is None
     assert getattr(drafting, "_hcu_mixed_prefill_start", None) is None

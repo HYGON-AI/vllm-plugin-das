@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""HCU FlashAttention providers for v0.33 AMD Qwen4Exp QSA."""
+"""HCU FlashAttention providers for v0.36 AMD Qwen4Exp QSA."""
 
 import logging
 from copy import copy
+from dataclasses import replace
 from functools import lru_cache, wraps
 from importlib import import_module
 from types import ModuleType
 
 import torch
+from hcu_adapter.bridges.vllm_capabilities import FP8_KV_DTYPE
 from vllm.models.qwen4_exp.amd import model as core_model
 from vllm.models.qwen4_exp.amd.qsa_indexer import QSAIndexer
 
@@ -24,14 +26,17 @@ from hcu_vllm_das.attention.qwen4_mixed_prefill import (
 qsa = import_module(core_model.Qwen4ExpQSAAttention.__module__)
 _E5M2 = "fp8_e5m2"
 _E4M3 = "fp8_e4m3"
-_FP8_ARCHES = {_E5M2: "gfx936", _E4M3: "gfx938"}
+_FP8_ARCHES = {
+    dtype: tuple(arch for arch, fmt in FP8_KV_DTYPE.items() if fmt == dtype)
+    for dtype in (_E5M2, _E4M3)
+}
 # Small decode batches are faster with the Core selector on gfx938.
 _BF16_FUSED_MIN_ROWS = 512
 logger = logging.getLogger(__name__)
 
 
 def _supports_fp8_arch(cache_dtype, architecture, quant_config):
-    if _FP8_ARCHES.get(cache_dtype) == architecture:
+    if architecture in _FP8_ARCHES.get(cache_dtype, ()):
         return True
     if (cache_dtype, architecture) != (_E5M2, "gfx938"):
         return False
@@ -82,7 +87,7 @@ def _load_native_selector():
     return selector
 
 
-class HcuFP8QSAFlashAttentionBackend(qsa.Qwen4ExpQSAFlashAttentionBackend):
+class HcuFP8QSAFlashAttentionBackend(qsa.Qwen4ExpQSABackend):
     supported_kv_cache_dtypes = list(_FP8_ARCHES)
 
     @staticmethod
@@ -105,15 +110,15 @@ class HcuFP8QSAFlashAttentionBackend(qsa.Qwen4ExpQSAFlashAttentionBackend):
 
 def install():
     attention = qsa.Qwen4ExpQSAAttention
-    impl = qsa.Qwen4ExpQSAFlashAttentionImpl
+    impl = qsa.Qwen4ExpQSAImpl
     if getattr(attention.__init__, "_hcu_vendor_qsa", False):
         return
 
     init_attention = attention.__init__
-    cache_spec = getattr(attention, "get_kv_cache_spec", None)
+    cache_spec = attention.get_kv_cache_config
     select_tokens = QSAIndexer._select
     update_cache = impl.do_kv_cache_update
-    run_attention = impl.forward_qsa
+    run_attention = impl.forward
 
     @wraps(init_attention)
     def initialize(self, *, vllm_config, config, layer_id, quant_config=None,
@@ -134,7 +139,7 @@ def install():
                 kv_cache_dtype, device.gcnArchName.split(":")[0], quant_config
             ):
                 raise NotImplementedError(
-                    f"HCU QSA {kv_cache_dtype} is validated on {fp8_arch}"
+                    f"HCU QSA {kv_cache_dtype} requires one of {fp8_arch}"
                 )
             select, read = _load_vendor_qsa()
             # Give the released constructor its accepted BF16 view. Its side
@@ -183,7 +188,7 @@ def install():
         host = getattr(self.impl, "_hcu_hisparse", None)
         if host is None or not host.resident_size:
             return spec
-        return host.offload_spec(spec)
+        return replace(spec, spec=host.offload_spec(spec.spec))
 
     @wraps(select_tokens)
     def select(self, query, metadata, out):
@@ -209,9 +214,9 @@ def install():
         )
 
     @wraps(update_cache)
-    def update(self, layer, key, value, kv_cache, slot_mapping):
+    def update(self, layer, key, value, kv_cache, slot_mapping, *, positions=None):
         if getattr(self, "_hcu_qsa_reader", None) is None or self.kv_cache_dtype != _E5M2:
-            return update_cache(self, layer, key, value, kv_cache, slot_mapping)
+            return update_cache(self, layer, key, value, kv_cache, slot_mapping, positions=positions)
         if slot_mapping.numel():
             host = getattr(self, "_hcu_hisparse", None)
             if host is not None and host.resident_size:
@@ -231,20 +236,12 @@ def install():
                     host.publish(kv_cache, slot_mapping)
 
     @wraps(run_attention)
-    def attend(self, layer, query, key, value, kv_cache, attn_metadata, output,
-               token_to_req, output_scale=None, output_block_scale=None):
+    def attend(self, layer, query, kv_cache, attn_metadata, output, *, token_to_req):
         vendor = getattr(self, "_hcu_qsa_reader", None)
         if vendor is None:
             return run_attention(
-                self, layer, query, key, value, kv_cache, attn_metadata, output,
-                token_to_req, output_scale, output_block_scale,
+                self, layer, query, kv_cache, attn_metadata, output, token_to_req=token_to_req
             )
-        if output_scale is not None or output_block_scale is not None:
-            raise NotImplementedError("HCU QSA does not support fused output quantization")
-        if self.alibi_slopes is not None or self.sinks is not None:
-            raise NotImplementedError("HCU QSA does not support ALiBi or sinks")
-        if self.sliding_window != (-1, -1):
-            raise NotImplementedError("HCU QSA does not support sliding-window attention")
         n = attn_metadata.num_actual_tokens
         output.zero_()
         if n:
@@ -367,8 +364,7 @@ def install():
     )
     initialize._hcu_vendor_qsa = True
     attention.__init__ = initialize
-    if cache_spec is not None:
-        attention.get_kv_cache_spec = get_spec
+    attention.get_kv_cache_config = get_spec
     QSAIndexer._select = select
     impl.do_kv_cache_update = update
-    impl.forward_qsa = attend
+    impl.forward = attend

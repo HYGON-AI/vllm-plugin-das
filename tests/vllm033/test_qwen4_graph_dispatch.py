@@ -14,7 +14,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     ModelCudaGraphManager,
 )
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
-from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.cudagraph_utils import (
+from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
 
@@ -22,14 +22,15 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.cudagraph_utils import (
 @pytest.fixture
 def worker_seams(monkeypatch):
     attention = provider.qsa.Qwen4ExpQSAAttention
-    impl = provider.qsa.Qwen4ExpQSAFlashAttentionImpl
+    impl = provider.qsa.Qwen4ExpQSAImpl
     original_capture = CudaGraphManager.capture
     original_gather = GPUModelRunner.gather_batch_req_state
     originals = []
     for owner, name in (
         (attention, "__init__"),
+        (attention, "get_kv_cache_config"),
         (provider.QSAIndexer, "_select"),
-        (impl, "forward_qsa"),
+        (impl, "forward"),
         (impl, "do_kv_cache_update"),
     ):
         original = getattr(owner, name)
@@ -94,8 +95,8 @@ def call_reader(worker_seams):
         )
         query = (torch.arange(rows * 8 * 256, dtype=torch.float32) / 256).reshape(rows, 8, 256).bfloat16()
         output = torch.full_like(query, float("nan"))
-        result = provider.qsa.Qwen4ExpQSAFlashAttentionImpl.forward_qsa(
-            layer.impl, layer, query, None, None, cache, metadata, output, requests,
+        result = provider.qsa.Qwen4ExpQSAImpl.forward(
+            layer.impl, layer, query, cache, metadata, output, token_to_req=requests,
         )
         assert result is output
         torch.testing.assert_close(output, query + 3, rtol=0, atol=0)
@@ -164,12 +165,24 @@ def descriptor(mode=CUDAGraphMode.FULL, *, uniform=4, maximum=None, ubatches=1):
     )
 
 
-def dispatch_cpu(desc, uniform, maximum):
-    # Only the capture-state container is synthetic; execute Core's dispatch.
+def _captured_manager(desc, tokens):
+    # v0.36 indexes uniform decode graphs by query width, LoRA count and
+    # microbatch count. Non-uniform graphs stay in the token-count table.
     manager = object.__new__(CudaGraphManager)
     manager._lora_dispatch_map = {}
     manager._graphs_captured = True
-    manager._candidates = {(4, 0): [desc]}
+    manager._candidates = {}
+    manager._decode_descs = {}
+    if desc.uniform_token_count is None:
+        manager._candidates[(tokens, desc.num_active_loras)] = [desc]
+    else:
+        key = (desc.uniform_token_count, desc.num_active_loras, desc.num_ubatches)
+        manager._decode_descs[key] = [desc] * (desc.num_reqs + 1)
+    return manager
+
+
+def dispatch_cpu(desc, uniform, maximum):
+    manager = _captured_manager(desc, 4)
     return manager.dispatch(1, 4, uniform, 0, max_query_len=maximum)
 
 
@@ -485,10 +498,7 @@ def test_actual_core_preserves_full_outside_reader_admission(
     )
     assert desc.num_reqs <= (64 if count <= 256 else 128)
     assert desc.num_tokens >= count
-    manager = object.__new__(CudaGraphManager)
-    manager._lora_dispatch_map = {}
-    manager._graphs_captured = True
-    manager._candidates = {(count, 0): [desc]}
+    manager = _captured_manager(desc, count)
     selected = manager.dispatch(len(ids), count, uniform, 0,
                                 max_query_len=width if bounded else None)
     assert (selected.cg_mode == CUDAGraphMode.FULL) is eligible

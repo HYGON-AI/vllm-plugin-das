@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -133,6 +134,12 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
     wheel_dir = tmp_path / "wheelhouse"
     wheel_dir.mkdir()
 
+    # Another tier may be installing this project concurrently. Setuptools
+    # uses build/ and src/*.egg-info under the project even for pip wheel.
+    project = shutil.copytree(
+        PROJECT_ROOT, tmp_path / "adapter_extension",
+        ignore=shutil.ignore_patterns("build", "dist", "*.egg-info", "__pycache__"),
+    )
     result = subprocess.run(
         [
             sys.executable,
@@ -143,7 +150,7 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
             "--no-build-isolation",
             "--wheel-dir",
             os.fspath(wheel_dir),
-            os.fspath(PROJECT_ROOT),
+            os.fspath(project),
         ],
         cwd=REPO_ROOT,
         check=False,

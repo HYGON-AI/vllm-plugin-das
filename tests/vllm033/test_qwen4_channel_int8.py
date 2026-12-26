@@ -166,7 +166,7 @@ def test_disk_ple_requires_named_int8_shards(target, weight_only):
 
 
 def test_linear_restores_mapped_layout_without_repacking(monkeypatch):
-    kernel_cls = provider.TritonInt8ScaledMMLinearKernel
+    kernel_cls = provider.TritonInt8LinearKernel
     kernel = kernel_cls.__new__(kernel_cls)
     weight = torch.empty((6, 4), dtype=torch.int8).t()
     layer = SimpleNamespace(

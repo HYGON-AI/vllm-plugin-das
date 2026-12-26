@@ -16,10 +16,10 @@ def restore_qsa_installation(monkeypatch):
 
     originals = [
         (provider.qsa.Qwen4ExpQSAAttention, '__init__'),
-        (provider.qsa.Qwen4ExpQSAAttention, 'get_kv_cache_spec'),
+        (provider.qsa.Qwen4ExpQSAAttention, 'get_kv_cache_config'),
         (provider.QSAIndexer, '_select'),
-        (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'forward_qsa'),
-        (provider.qsa.Qwen4ExpQSAFlashAttentionImpl, 'do_kv_cache_update'),
+        (provider.qsa.Qwen4ExpQSAImpl, 'forward'),
+        (provider.qsa.Qwen4ExpQSAImpl, 'do_kv_cache_update'),
         (CudaGraphManager, 'capture'),
         (GPUModelRunner, 'gather_batch_req_state'),
     ]
@@ -33,11 +33,14 @@ def restore_qsa_installation(monkeypatch):
 
 @pytest.mark.parametrize(
     ("num_speculative_tokens", "aligned_block_size", "ring_capacity"),
-    [(3, 3200, 8), (7, 2208, 12)],
+    [(3, 3200, 8), (7, 2208, 16)],
 )
 @pytest.mark.parametrize(("cache_dtype", "arch"), [
+    ("fp8_e5m2", "gfx928"),
     ("fp8_e5m2", "gfx936"),
+    ("fp8_e4m3", "gfx92a"),
     ("fp8_e4m3", "gfx938"),
+    ("fp8_e4m3", "gfx946"),
 ])
 def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     monkeypatch, num_speculative_tokens, aligned_block_size, ring_capacity,
@@ -45,14 +48,14 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
 ):
     from hcu_vllm_das.attention import qwen4_qsa as provider
     from hcu_vllm_das.attention.qwen4_mixed_prefill import HcuMixedPrefillStateBackend
-    from vllm.models.qwen4_exp.common.qsa_cache import (
+    from vllm.models.qwen4_exp.common.qsa_indexer import (
         QSACompressedKeyCache,
-        QSAKeyStateCache,
+        QSARawKeyCache,
     )
 
     attention = provider.qsa.Qwen4ExpQSAAttention
     indexer = provider.QSAIndexer
-    implementation = provider.qsa.Qwen4ExpQSAFlashAttentionImpl
+    implementation = provider.qsa.Qwen4ExpQSAImpl
     select = Mock(side_effect=lambda *args, **kwargs: kwargs["out"])
     reader = Mock()
     writer = Mock()
@@ -76,7 +79,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
             vllm_config=vllm_config,
         )
         layer.indexer = SimpleNamespace(
-            raw_key_cache=QSAKeyStateCache(prefix="raw", **side_cache_args),
+            raw_key_cache=QSARawKeyCache(prefix="raw", **side_cache_args),
             compressed_key_cache=QSACompressedKeyCache(
                 prefix="compressed", **side_cache_args,
             ),
@@ -90,7 +93,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     original_select = Mock()
     monkeypatch.setattr(attention, "__init__", init)
     monkeypatch.setattr(indexer, "_select", original_select)
-    monkeypatch.setattr(implementation, "forward_qsa", implementation.forward_qsa)
+    monkeypatch.setattr(implementation, "forward", implementation.forward)
     core_writer = Mock()
     monkeypatch.setattr(implementation, "do_kv_cache_update", core_writer)
     provider.install()
@@ -111,10 +114,10 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
 
     # Core resolves the hybrid attention block size after model construction.
     cache_config.block_size = aligned_block_size
-    raw_spec = layer.indexer.raw_key_cache.get_kv_cache_spec(vllm_config)
-    compressed_spec = layer.indexer.compressed_key_cache.get_kv_cache_spec(
+    raw_spec = layer.indexer.raw_key_cache.get_kv_cache_config(vllm_config).spec
+    compressed_spec = layer.indexer.compressed_key_cache.get_kv_cache_config(
         vllm_config,
-    )
+    ).spec
     assert raw_spec.block_size == ring_capacity
     assert compressed_spec.block_size == aligned_block_size
     assert compressed_spec.tokens_per_state == 4
@@ -154,10 +157,10 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
         assert writer.call_args.args[5:] == (layer._k_scale, layer._v_scale)
         core_writer.assert_not_called()
     else:
-        core_writer.assert_called_once_with(layer.impl, layer, key, key, kv, slots)
+        core_writer.assert_called_once_with(layer.impl, layer, key, key, kv, slots, positions=None)
         writer.assert_not_called()
-    assert implementation.forward_qsa(
-        layer.impl, layer, q, None, None, kv, main, out, token_to_req,
+    assert implementation.forward(
+        layer.impl, layer, q, kv, main, out, token_to_req=token_to_req,
     ) is out
     assert reader.call_args.args[4] is main_pages
     assert reader.call_args.kwargs["kv_cache_dtype"] == cache_dtype
@@ -172,8 +175,8 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
 
     # FULL replay reserves the full model-length capacity.
     main.max_seq_len = 32768
-    implementation.forward_qsa(
-        layer.impl, layer, q, None, None, kv, main, out, token_to_req,
+    implementation.forward(
+        layer.impl, layer, q, kv, main, out, token_to_req=token_to_req,
     )
     assert reader.call_args.args[3].shape == idx.shape
 
@@ -189,8 +192,8 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     main.num_actual_tokens = 512
     kv = torch.zeros((2, 1, 16, 512), dtype=torch.uint8)
     reader.side_effect = lambda q, *args, out, **kwargs: out.copy_(q)
-    implementation.forward_qsa(
-        layer.impl, layer, query, None, None, kv, main, output, requests,
+    implementation.forward(
+        layer.impl, layer, query, kv, main, output, token_to_req=requests,
     )
     sent = reader.call_args.args[0]
     assert sent.shape[1] == 12
@@ -201,8 +204,8 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     for context, prefill in ((4096, 511), (1024, 512)):
         main.max_seq_len = context
         side.num_prefill_tokens = prefill
-        implementation.forward_qsa(
-            layer.impl, layer, query, None, None, kv, main, output, requests,
+        implementation.forward(
+            layer.impl, layer, query, kv, main, output, token_to_req=requests,
         )
         assert reader.call_args.args[0].shape[1] == 8
 
@@ -223,12 +226,12 @@ def test_qwen4_bf16_fused_selector_only_for_supported_large_batches(
 
     attention = provider.qsa.Qwen4ExpQSAAttention
     indexer = provider.QSAIndexer
-    implementation = provider.qsa.Qwen4ExpQSAFlashAttentionImpl
+    implementation = provider.qsa.Qwen4ExpQSAImpl
     cache = SimpleNamespace(cache_dtype="bfloat16")
     compressed_keys = torch.empty((1, 800, 1, 128), dtype=torch.bfloat16)
     select = Mock(side_effect=lambda *args, **kwargs: kwargs["out"])
     core_select = Mock(side_effect=lambda _self, _q, _md, out: out)
-    core_reader = implementation.forward_qsa
+    core_reader = implementation.forward
 
     def initialize(layer, *, vllm_config, **kwargs):
         assert vllm_config.cache_config is cache
@@ -241,7 +244,7 @@ def test_qwen4_bf16_fused_selector_only_for_supported_large_batches(
 
     monkeypatch.setattr(attention, "__init__", initialize)
     monkeypatch.setattr(indexer, "_select", core_select)
-    monkeypatch.setattr(implementation, "forward_qsa", core_reader)
+    monkeypatch.setattr(implementation, "forward", core_reader)
     monkeypatch.setattr(
         implementation, "do_kv_cache_update", implementation.do_kv_cache_update,
     )
@@ -339,8 +342,8 @@ def test_host_decode_preserves_target_reader_policy(monkeypatch, resident_size, 
         _hcu_qsa_reader=vendor, _hcu_hisparse=host, head_size=256,
         alibi_slopes=None, sinks=None, sliding_window=(-1, -1), kv_cache_dtype="fp8_e5m2",
     )
-    provider.qsa.Qwen4ExpQSAFlashAttentionImpl.forward_qsa(
-        impl, layer, query, None, None, kv, metadata, out, slots,
+    provider.qsa.Qwen4ExpQSAImpl.forward(
+        impl, layer, query, kv, metadata, out, token_to_req=slots,
     )
     host.decode.assert_not_called()
     vendor.assert_called_once()
