@@ -19,6 +19,52 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.cudagraph_utils import (
 )
 
 
+@pytest.mark.parametrize("mode", ["eager", "full", "piecewise", "jit_only"])
+def test_hisparse_starts_once_including_eager(worker_seams, mode):
+    layer = object.__new__(provider.qsa.Qwen4ExpQSAAttention)
+    host = Mock()
+    object.__setattr__(layer, "impl", SimpleNamespace(_hcu_hisparse=host))
+    object.__setattr__(layer, "layer_name", "qsa.3")
+    manager = SimpleNamespace(
+        graphs={}, needs_capture=lambda: mode in ("full", "piecewise"), _graphs_captured=False,
+    )
+    runner = SimpleNamespace(
+        original_state=(None, None), cudagraph_manager=manager,
+        vllm_config=SimpleNamespace(additional_config={"hcu_qwen4_hisparse": {}}),
+        compilation_config=SimpleNamespace(static_forward_context={"qsa.3": layer}),
+    )
+    GPUModelRunner.gather_batch_req_state(runner, None, True)
+    host.begin_serving.assert_not_called()
+    if mode == "jit_only":
+        from vllm.v1.worker.gpu.eplb_utils import EPLBController
+        from vllm.v1.worker.gpu_worker import Worker
+
+        # Use Core's V2 warmup scope. JIT submits scheduler batches with
+        # dummy_run=False, including a prefill after speculative decode.
+        runner.eplb = EPLBController(SimpleNamespace(), torch.device("cpu"))
+
+        def warmup():
+            for _ in range(3):
+                GPUModelRunner.gather_batch_req_state(runner, None, False)
+                host.begin_serving.assert_not_called()
+
+        worker = SimpleNamespace(
+            use_v2_model_runner=True, model_runner=runner, _compile_or_warm_up_model=warmup,
+        )
+        Worker.compile_or_warm_up_model(worker)
+    elif mode in ("full", "piecewise"):
+        GPUModelRunner.gather_batch_req_state(runner, None, False)
+        host.begin_serving.assert_not_called()
+        if mode == "full":
+            manager.graphs[4] = object()
+        else:
+            # MRV2 keeps its capture descriptors but only FULL populates graphs.
+            manager._graphs_captured = True
+    GPUModelRunner.gather_batch_req_state(runner, None, False)
+    GPUModelRunner.gather_batch_req_state(runner, None, False)
+    host.begin_serving.assert_called_once_with("qsa.3")
+
+
 @pytest.fixture
 def worker_seams(monkeypatch):
     attention = provider.qsa.Qwen4ExpQSAAttention
@@ -28,6 +74,8 @@ def worker_seams(monkeypatch):
     originals = []
     for owner, name in (
         (attention, "__init__"),
+        (attention, "get_kv_cache_spec"),
+        (provider.QSAIndexer, "_fused_prepare"),
         (provider.QSAIndexer, "_select"),
         (impl, "forward_qsa"),
         (impl, "do_kv_cache_update"),
@@ -434,25 +482,28 @@ def test_real_mrv2_gather_and_full_compatibility_for_placeholder_extend(call_rea
     assert dispatch_cpu(descriptor(), uniform, 4).cg_mode == CUDAGraphMode.FULL
 
 
-@pytest.mark.parametrize('heads,kv_heads,dim,width,lengths,eligible', [
-    (16, 2, 256, 4, [4], True),
-    (4, 1, 256, 4, [4], True),
-    (8, 1, 256, 8, [8], True),
-    (8, 1, 256, 4, [4] * 33, False),
-    (8, 1, 256, 3, [3] * 43, False),
-    (8, 1, 256, 4, [4] * 48, False),
-    (8, 1, 256, 4, [4] * 64, False),
-    (8, 1, 256, 4, [4] * 64 + [1], True),
-    (8, 1, 256, 4, [4] * 65, True),
-    (8, 1, 256, 4, [4] * 32, False),
-    (8, 1, None, 4, [4], True),
+@pytest.mark.parametrize('heads,kv_heads,dim,width,lengths,hisparse,eligible', [
+    (16, 2, 256, 4, [4], True, False),
+    (16, 2, 256, 4, [4], False, True),
+    (4, 1, 256, 4, [4], False, True),
+    (8, 1, 256, 8, [8], False, True),
+    (8, 1, 256, 4, [4] * 33, False, False),
+    (8, 1, 256, 3, [3] * 43, False, False),
+    (8, 1, 256, 4, [4] * 48, False, False),
+    (8, 1, 256, 4, [4] * 64, False, False),
+    (8, 1, 256, 4, [4] * 64 + [1], False, True),
+    (8, 1, 256, 4, [4] * 65, False, True),
+    (8, 1, 256, 4, [4] * 32, False, False),
+    (8, 1, None, 4, [4], False, True),
 ])
 def test_actual_core_preserves_full_outside_reader_admission(
-    call_reader, heads, kv_heads, dim, width, lengths, eligible,
+    call_reader, heads, kv_heads, dim, width, lengths, hisparse, eligible,
 ):
     model = model_with_reader(call_reader)
     impl = call_reader.layer.impl
     impl.num_heads, impl.num_kv_heads = heads, kv_heads
+    if hisparse:
+        impl._hcu_hisparse = object()
     if dim is None:
         del impl.head_size
     else:
