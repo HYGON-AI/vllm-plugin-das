@@ -1149,14 +1149,29 @@ def test_stream_fp8_capability_errors(monkeypatch, error):
         raise failure
 
     monkeypatch.setattr(torch, "_scaled_mm", fail, raising=False)
-    if error in ("unsupported", "missing", "arch", "dtype"):
-        assert not pre._probe_stream_fp8("meta")
+    if error in ("arch", "dtype"):
+        assert pre._probe_stream_fp8("meta") is None
+    elif error in ("unsupported", "missing"):
+        assert pre._probe_stream_fp8("meta") == {(2048, n, k) for n, k in pre._PROJECTIONS}
     else:
         with pytest.raises(type(failure), match=str(failure)):
             pre._probe_stream_fp8("meta")
 
 
-def test_stream_fp8_stops_retrying_after_unsupported_shape(monkeypatch):
+def test_stream_fp8_probe_is_local_to_projection(monkeypatch):
+    import torch
+    from hcu_vllm_das.models import dsv4_prefill as pre
+
+    def native(a, b, **kwargs):
+        if b.shape == (2048, 4096):
+            raise RuntimeError("HIPBLAS_STATUS_NOT_SUPPORTED")
+        return a.new_empty((len(a), b.shape[1]), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(torch, "_scaled_mm", native, raising=False)
+    assert pre._probe_stream_fp8("meta") == {(2048, 4096, 2048)}
+
+
+def test_stream_fp8_stops_retrying_after_unsupported_arch(monkeypatch):
     import torch
     from hcu_vllm_das.models import dsv4_prefill as pre
 
@@ -1186,23 +1201,29 @@ def test_stream_fp8_stops_retrying_after_unsupported_shape(monkeypatch):
     assert calls == ["native", "triton", "triton"]
 
 
-def test_small_fp8_fallback_is_local_to_rows_and_layer(monkeypatch):
+@pytest.mark.parametrize("failed_m", [512, 2304])
+def test_fp8_fallback_is_local_to_rows_and_layer(monkeypatch, failed_m):
     import torch
     from hcu_vllm_das.models import dsv4_prefill as pre
 
     calls = []
 
-    def native(a, b, sa, sb):
+    def native(a, b, **kwargs):
         calls.append(("native", len(a)))
-        if len(a) != 512:
+        if len(a) != failed_m:
             return a.new_empty((len(a), b.shape[1]), dtype=torch.bfloat16)
-        return None
+        raise RuntimeError("HIPBLAS_STATUS_NOT_SUPPORTED")
+
+    def triton(a, b, *args):
+        calls.append(("triton", len(a)))
+        return a.new_empty((len(a), b.shape[1]), dtype=torch.bfloat16)
 
     def stock(self, **kwargs):
         calls.append(("stock", len(kwargs["A"])))
         return kwargs["A"].new_empty(kwargs["output_shape"], dtype=kwargs["out_dtype"])
 
-    monkeypatch.setattr(pre, "_native_fp8", native)
+    monkeypatch.setattr(torch, "_scaled_mm", native, raising=False)
+    monkeypatch.setattr(pre, "_prefill_mm", triton)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(pre.TritonFP8ScaledMMLinearKernel, "apply_scaled_mm", stock)
     w = torch.empty(4096, 2048, dtype=torch.float8_e4m3fn, device="meta")
@@ -1216,14 +1237,16 @@ def test_small_fp8_fallback_is_local_to_rows_and_layer(monkeypatch):
 
     first, other = (object.__new__(pre._PrefillFP8) for _ in range(2))
     first.stream_fp8 = other.stream_fp8 = True
-    for m in (512, 512, 640, 1024, 4096):
+    good = [m for m in (512, 1024, 1536, 4096) if m != failed_m]
+    for m in [*good, failed_m, failed_m, *good, 640]:
         apply(first, m)
-    apply(other, 512)
+    apply(other, failed_m)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     apply(first, 1536)
-    assert calls == [("native", 512), ("stock", 512), ("stock", 512), ("stock", 640),
-                     ("native", 1024), ("native", 4096), ("native", 512), ("stock", 512),
-                     ("stock", 1536)]
+    hits = [("native", m) for m in good]
+    miss = ("stock" if failed_m == 512 else "triton", failed_m)
+    assert calls == [*hits, ("native", failed_m), miss, miss, *hits, ("stock", 640),
+                     ("native", failed_m), miss, ("stock", 1536)]
 
 
 @pytest.mark.parametrize("case", ["kv_only", "disabled", "missing", "bf16", "fp8", "padded"])

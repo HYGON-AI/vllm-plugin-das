@@ -219,6 +219,9 @@ def _unsupported_fp8(exc):
             or "float8_e4m3fn is only supported" in message)
 
 
+_FP8_UNAVAILABLE = object()
+
+
 def _native_fp8(a, b, sa, sb):
     try:
         return torch._scaled_mm(a, b, scale_a=sa, scale_b=sb, out_dtype=torch.bfloat16)
@@ -228,20 +231,29 @@ def _native_fp8(a, b, sa, sb):
         if not _unsupported_fp8(exc):
             raise
         core.logger.warning_once("V4 Flash FP8 channelwise GEMM unavailable: %s", exc)
+        # A missing algorithm (including HIPBLAS_STATUS_NOT_SUPPORTED) only
+        # rules out this GEMM. Disable all sizes only on a platform mismatch.
+        message = str(exc).lower()
+        if ("_scaled_mm is only supported on cuda devices" in message
+                or "float8_e4m3fn is only supported for rocm" in message):
+            return _FP8_UNAVAILABLE
         return None
 
 
 def _probe_stream_fp8(device):
-    # Validate row/column scaling and the actual weight layouts before serving.
-    # M-specific algorithm gaps are also handled at dispatch.
+    """Return unsupported (M, N, K) probes, or None for an unavailable backend."""
+    misses = set()
     for n, k in sorted(_PROJECTIONS):
         a = torch.zeros((2048, k), device=device, dtype=torch.float8_e4m3fn)
         b = torch.zeros((n, k), device=device, dtype=a.dtype)
         sa = torch.ones((2048, 1), device=device, dtype=torch.float32)
         sb = torch.ones((1, n), device=device, dtype=torch.float32)
-        if _native_fp8(a, b.T, sa, sb) is None:
-            return False
-    return True
+        result = _native_fp8(a, b.T, sa, sb)
+        if result is _FP8_UNAVAILABLE:
+            return None
+        if result is None:
+            misses.add((2048, n, k))
+    return frozenset(misses)
 
 
 class _PrefillFP8(TritonFP8ScaledMMLinearKernel):
@@ -249,7 +261,7 @@ class _PrefillFP8(TritonFP8ScaledMMLinearKernel):
 
     use_lt = False
     stream_fp8 = False
-    _unsupported_small_rows = frozenset()
+    _unsupported_shapes = frozenset()
 
     def apply_scaled_mm(self, *, A, B, out_dtype, As, Bs, bias, output_shape):
         m, k = A.shape
@@ -264,19 +276,20 @@ class _PrefillFP8(TritonFP8ScaledMMLinearKernel):
             # ROCm torch._scaled_mm consumes A scales [M,1] and weight
             # scales [1,N]. Its output belongs to the calling stream, so
             # both attention and shared experts can avoid a second buffer.
-            if (self.stream_fp8 and m not in self._unsupported_small_rows
+            if (self.stream_fp8 and (m, n, k) not in self._unsupported_shapes
                     and A.is_contiguous() and B.t().is_contiguous()
                     and As.dtype == Bs.dtype == torch.float32
                     and As.numel() == m and Bs.numel() == n
                     and not torch.cuda.is_current_stream_capturing()):
                 result = _native_fp8(A, B, As.reshape(m, 1).contiguous(),
                                      Bs.reshape(1, n).contiguous())
-                if result is not None:
-                    return result.view(*output_shape)
-                if small:
-                    self._unsupported_small_rows |= {m}
-                else:
+                if result is _FP8_UNAVAILABLE:
                     self.stream_fp8 = False
+                elif result is None:
+                    # Copy on write: startup probes are shared, runtime misses are local.
+                    self._unsupported_shapes |= {(m, n, k)}
+                else:
+                    return result.view(*output_shape)
             if small:
                 return super().apply_scaled_mm(A=A, B=B, As=As, Bs=Bs, out_dtype=out_dtype,
                                                bias=bias, output_shape=output_shape)
@@ -309,9 +322,11 @@ def _tune_prefill(model):
     from vllm.model_executor.kernels.linear.scaled_mm import triton as backend
     route = getattr(backend, "_hcu_lightop_scaled_mm", None)
     use_lt = bool(route) and backend.triton_scaled_mm is route[0]
-    stream_fp8 = (use_lt and _flag("HCU_DSV4_PCP_STREAM_FP8", default=True)
-                  and callable(getattr(torch, "_scaled_mm", None))
-                  and _probe_stream_fp8(torch.cuda.current_device()))
+    misses = None
+    if (use_lt and _flag("HCU_DSV4_PCP_STREAM_FP8", default=True)
+            and callable(getattr(torch, "_scaled_mm", None))):
+        misses = _probe_stream_fp8(torch.cuda.current_device())
+    stream_fp8 = misses is not None
     count = 0
     for layer in model.modules():
         scheme = getattr(layer, "scheme", None)
@@ -321,6 +336,8 @@ def _tune_prefill(model):
             scheme.fp8_linear = _PrefillFP8(kernel.config, kernel.layer_param_names)
             scheme.fp8_linear.use_lt = use_lt
             scheme.fp8_linear.stream_fp8 = stream_fp8
+            if misses:
+                scheme.fp8_linear._unsupported_shapes = misses
             count += 1
     core.logger.info_once("V4 Flash gfx938 prefill FP8: %d projections, LT=%s, caller stream=%s",
                           count, use_lt, stream_fp8)
