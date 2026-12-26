@@ -41,6 +41,38 @@ def test_two_request_mapping_must_cover_every_row(ids):
         reader.read.assert_not_called()
 
 
+def test_prompt_stage_is_bounded_and_reserved_once_before_lock(monkeypatch):
+    from hcu_vllm_das.attention import qwen4_host_cache as cache
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.worker import workspace
+
+    page = 2176
+    spec = FullAttentionSpec(block_size=page, num_kv_heads=2, head_size=256,
+                             dtype=torch.uint8)
+    manager = workspace.WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(workspace, "_manager", manager)
+    factory = Mock()
+    monkeypatch.setattr(cache, "_PromptStage", factory)
+
+    def reserve(length):
+        host = object.__new__(cache.QsaHostCache)
+        host.state = torch.arange(7)
+        host.hot = torch.empty(0, dtype=torch.uint8)
+        host.resident_size = 19584
+        host.offload_spec(spec, length)
+        return host.overflow
+
+    assert reserve(63 * page) is None
+    factory.assert_not_called()
+    assert reserve(262144) is reserve(1048576) is factory.return_value
+    factory.assert_called_once_with(torch.device("cpu"), 121, page)
+    manager.lock()
+    assert reserve(65 * page) is None
+    monkeypatch.setattr(workspace, "_manager", None)
+    assert reserve(64 * page) is None
+    factory.assert_called_once()
+
+
 def _config():
     return SimpleNamespace(
         parallel_config=SimpleNamespace(

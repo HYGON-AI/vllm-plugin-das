@@ -282,7 +282,7 @@ def install():
         host = getattr(self.impl, "_hcu_hisparse", None)
         if host is None or not host.resident_size:
             return spec
-        return host.offload_spec(spec)
+        return host.offload_spec(spec, vllm_config.model_config.max_model_len)
 
     @wraps(fused_prepare_core)
     def fused_prepare(

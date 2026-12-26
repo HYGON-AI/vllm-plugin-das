@@ -394,6 +394,59 @@ def test_short_prefill_stages_eight_pages_despite_long_decode():
 
 
 @torch.inference_mode()
+def test_hisparse_overflow_refreshes_layers_without_polluting_decode(monkeypatch):
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.worker import workspace
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    page = 2176
+    spec = FullAttentionSpec(block_size=page, num_kv_heads=2, head_size=256,
+                             dtype=torch.uint8)
+    manager = workspace.WorkspaceManager(device)
+    monkeypatch.setattr(workspace, "_manager", manager)
+    descriptor = torch.empty((5, 2, 1, 512), device=device, dtype=torch.uint8)
+    hosts = [QsaHostCache(2, 8256, 4, device, resident_size=page) for _ in range(2)]
+    for i, host in enumerate(hosts):
+        host.offload_spec(spec, 3 * page)
+        host.bind(descriptor)
+        for j, block in enumerate(host.host[:-1].view(5, page, 1024)):
+            block.fill_(10 * i + j)
+        host.stage.fill_(79)
+        host.tags.fill_(-1)
+    manager.lock()
+    a, b = hosts
+    assert a.overflow is b.overflow is not None
+    meta = SimpleNamespace(
+        max_seq_len=4 * page,
+        seq_lens=torch.tensor([4 * page, 2 * page + 1], device=device),
+        block_table=torch.tensor([[0, 1, 2, 3], [4, 1, 3, 0]], device=device,
+                                 dtype=torch.int32),
+    )
+    for host, offset in [(a, 0), (b, 10), (a, 0)]:
+        k, v, table = host.prefill(meta, 1, seq_bound=2 * page + 1)
+        assert k.data_ptr() == host.overflow.rows.data_ptr()
+        assert table.tolist() == [[0, 1, 2]]
+        for col, block in enumerate((4, 1, 3)):
+            assert k[col].eq(offset + block).all() and v[col].eq(offset + block).all()
+        assert host.stage.eq(79).all() and host.tags.eq(-1).all()
+
+    # Neither a too-wide prompt nor a different stream may borrow this storage.
+    mapped = a.mapped_views()[0].data_ptr()
+    assert a.prefill(meta, 0, 1)[0].data_ptr() == mapped
+    assert a.prefill(meta)[0].data_ptr() == mapped
+    with torch.cuda.stream(torch.cuda.Stream()):
+        assert a.prefill(meta, 1, seq_bound=3 * page)[0].data_ptr() == mapped
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        k, _, _ = a.prefill(meta, 1, seq_bound=3 * page)
+        copied = k[4, 0].clone()
+    assert k.data_ptr() == mapped
+    graph.replay()
+    assert copied.eq(4).all()
+
+
+@torch.inference_mode()
 def test_hisparse_long_prefills_share_stage_without_cross_request_reads():
     from flash_attn import sparse_gqa_paged_attn_fp8_func as read
     from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache

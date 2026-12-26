@@ -26,6 +26,19 @@
 * 单独配置 `device_buffer_size` 会保留完整的 GPU KV 并增加主机镜像，
   只适合功能验证。移除整个 `hcu_qwen4_hisparse` 键即可恢复原路径。
 
+## 256K 单请求预填充
+
+当常驻页不足以暂存单条提示时，Plugin 在 Core 核算 KV 预算前通过
+WorkspaceManager 预留一个共享缓冲区。页数按 `min(max_model_len, 262144)`
+向上取整到完整管理页。同一执行通道的卸载层在同一流上顺序复用这块显存，
+每次读取前重新复制有效页，保留原有解码驻留表。无需新增启动参数。
+
+以 `--max-num-seqs 7`、`resident_size=19584`、页长 2176 为例，
+原池有 63 页，128K 只需 61 页。256K 需要 121 页，启动日志应出现
+`Qwen4 HiSparse reserved 121 shared prefill pages`。这块缓冲区约
+257.1 MiB，同一执行通道的 4 层和 8 层方案只需各预留一份。
+使用相同显存比例比较启动日志的 KV 容量，检查是否减少了可用请求槽。
+
 ## 验证
 
 1. 确认启动日志中的实际页长、`HiSparse bound`、GPU KV token 容量和图捕获。
@@ -39,8 +52,9 @@
    整批暂存空间不足时，按 CPU 元数据确认每条长提示的边界。有短请求时
    先读短请求，再在同一流上逐条暂存和读取长提示。按每条预填充请求的
    CPU 长度上界计算暂存页数。即使同批解码上下文为 196608 token，
-   16384 token 的预填充也只需 8 页。无法确认边界、单条
-   超出暂存区或捕获整图时，保留整批暂存或映射内存读取路径。
+   16384 token 的预填充也只需 8 页。单条超过常驻池时使用共享缓冲区。
+   页表过窄、无法拆分的超容量混合批、超出共享区、未预留、切换流
+   或正在捕获图时，保留原有映射内存读取回退。
 4. 运行 `test_qwen4_hisparse_mapping.py`、`test_qwen4_qsa.py`、
    `test_qwen4_mixed_prefill.py`、`test_qwen4_graph_dispatch.py`
    和 gfx936 上的 `test_qwen4_hisparse_hcu.py`。

@@ -16,6 +16,7 @@ logger = logging.getLogger("vllm.hcu_qwen4_hisparse")
 _PAGE = 64
 _TOPK = 2051
 _WIDTH = 1024
+_MAX_STAGED_TOKENS = 256 * 1024
 
 # One lazy worker serializes receipts across layers without stalling inference.
 _REPORTS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qsa-gather")
@@ -103,6 +104,25 @@ def select_layer(options, config, layer_id):
     return layer_id in selected
 
 
+class _PromptStage:
+    """One prompt, shared by sequential QSA layers. Never used by decode."""
+
+    def __init__(self, device, pages, page):
+        self.rows = torch.empty((pages * page, _WIDTH), dtype=torch.uint8, device=device)
+        self.table = torch.arange(pages, dtype=torch.int32, device=device)[None, :]
+        self.stream = None
+        logger.info("Qwen4 HiSparse reserved %d shared prefill pages (%d rows)",
+                    pages, pages * page)
+
+    def available(self):
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        stream = torch.cuda.current_stream(self.rows.device)
+        if self.stream is None:
+            self.stream = stream
+        return self.stream == stream
+
+
 class QsaHostCache:
     """Resident prefill pages and a physical-slot keyed decode LRU.
 
@@ -110,6 +130,8 @@ class QsaHostCache:
     the pinned store owns the packed rows. The GPU tensor has disjoint LRU
     and prefill regions, both addressable by the same physical FP8 reader.
     """
+
+    overflow = None
 
     def __init__(self, requests, capacity, rows_per_request, device, resident_size=0):
         from hcu_adapter.kernels.hisparse import ensure_hisparse_ops
@@ -164,12 +186,29 @@ class QsaHostCache:
                 "snapshot or submission failed on %s: %s", receipt.layer_name, exc,
             )
 
-    def offload_spec(self, spec):
+    def offload_spec(self, spec, max_model_len=0):
         # Core still schedules one manager block per logical page. Keep a
         # single state for the allocator and never scatter KV into that view.
         if spec.tokens_per_state != 1 or spec.page_size_padded is not None:
             raise ValueError("Expected an unpadded token-wise QSA cache")
         self.logical_page = spec.block_size
+        # Core asks for specs before determining the GPU KV budget. Reserve
+        # once here, never grow a workspace during serving or graph capture.
+        page = self.logical_page
+        limit = min(max_model_len, _MAX_STAGED_TOKENS)
+        pages = (limit + page - 1) // page
+        if self.resident_size and pages * page > self.state.numel() * self.resident_size:
+            from vllm.v1.worker import workspace
+
+            if workspace.is_workspace_manager_initialized():
+                manager = workspace.current_workspace_manager()
+                reserve = getattr(manager, "get_persistent_resource", None)
+                if reserve is not None and not manager.is_locked():
+                    device = self.hot.device
+                    self.overflow = reserve(
+                        (_PromptStage, device, pages, page),
+                        lambda: _PromptStage(device, pages, page),
+                    )
         return replace(spec, tokens_per_state=spec.block_size)
 
     def mapped_views(self):
@@ -192,7 +231,10 @@ class QsaHostCache:
                 or offsets[0] > self.max_rows):
             return None
         bounds = getattr(side[0], "_hcu_prefill_bounds", ())
-        limit = min(self.tags.numel(), metadata.block_table.shape[1]) * self.page
+        capacity = self.tags.numel()
+        if self.overflow is not None:
+            capacity = max(capacity, self.overflow.table.numel())
+        limit = min(capacity, metadata.block_table.shape[1]) * self.page
         if len(bounds) != nr - first or not all(0 < length <= limit for length in bounds):
             return None
         return first, offsets, bounds
@@ -210,8 +252,22 @@ class QsaHostCache:
         # stage pages, so decode can still check its original fixed layout.
         columns = max(width, self.columns)
         pages = nr * columns
-        if not 0 < width <= table.shape[1] or pages > self.tags.numel():
+        if not 0 < width <= table.shape[1]:
             return *self.mapped_views(), table
+        if pages > self.tags.numel():
+            stage = self.overflow
+            if (nr != 1 or stage is None or width > stage.table.numel()
+                    or not stage.available()):
+                return *self.mapped_views(), table
+            # The preceding reader has finished on this stream. The scratch
+            # may contain a different layer's KV: refresh every valid page,
+            # and leave the persistent resident tags and rows untouched.
+            remap = stage.table[:, :width]
+            ids = table[:, :width].long()
+            valid = remap * self.page < metadata.seq_lens[first_request, None]
+            valid &= (ids >= 0) & (ids < self.version.numel() - 1)
+            stage_rows(self.alias, stage.rows, ids, valid, self.page, width)
+            return *stage.rows.view(-1, self.page, 2, 512).chunk(2, -1), remap
         tags = self.tags.view(-1)[:pages].view(nr, columns)[:, :width]
         remap = self.remap.view(-1)[:pages].view(nr, columns)
         ids = table[:, :width].long()

@@ -555,6 +555,7 @@ def test_hisparse_only_replaces_selected_target_cache_and_writer(monkeypatch):
     provider.install()
     opts = dict(device_buffer_size=8256, offload_layers=[1], resident_size=4352)
     cfg = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=262144),
         additional_config={"hcu_qwen4_hisparse": opts},
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1,
@@ -580,7 +581,7 @@ def test_hisparse_only_replaces_selected_target_cache_and_writer(monkeypatch):
 
     assert not offload.use_fused_qsa_prepare
     assert offload.get_kv_cache_spec(cfg) is host.offload_spec.return_value
-    host.offload_spec.assert_called_once_with(original_spec)
+    host.offload_spec.assert_called_once_with(original_spec, 262144)
     descriptor = torch.empty((3, 2, 1, 512), dtype=torch.uint8)
     slots = torch.tensor([2177, -1])
     offload._k_scale = offload._v_scale = torch.ones(1)

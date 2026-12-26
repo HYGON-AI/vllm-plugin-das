@@ -364,3 +364,7 @@ def test_hisparse_short_prefill_ignores_long_decode_bound(qsa_layer):
     main.block_table = torch.empty(2, 91)
     host.tags = torch.empty(7)
     assert host.split_prefill(layer, main, 8196) is None
+    host.overflow = SimpleNamespace(table=torch.empty(1, 8))
+    assert host.split_prefill(layer, main, 8196) == (1, (4, 8196), (16384,))
+    main.block_table = torch.empty(2, 7)
+    assert host.split_prefill(layer, main, 8196) is None
