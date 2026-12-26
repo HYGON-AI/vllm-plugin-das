@@ -3,7 +3,7 @@
 
 Discovery imports no framework. Adapter calls activation before model-config
 construction; its platform/general entry points remain the sole host owners.
-This capability describes configuration parsing, not model execution.
+Also install deferred HCU guards for the native Step5 modules.
 """
 
 from __future__ import annotations
@@ -122,7 +122,10 @@ def activate(context: ExtensionContext):
             if _failure is not None:
                 _fatal(_failure)
             try:
+                from .step5_csa import install
+
                 transformers.AutoConfig.register("step5_mtp", cls)
+                install()
                 _publication = (os.getpid(), mapping, cls)
                 check_health()
             except BaseException:
