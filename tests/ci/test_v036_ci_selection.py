@@ -21,6 +21,15 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual({j['id'] for j in result['jobs']}, EXPECTED)
         return result
 
+    def test_cpu_selection_jobs_install_version_parser_first(self):
+        # The mixed-tier subprocess tests exercise the real PEP 440 parser.
+        for workflow in ('hcu-pr-source-v036.yml', 'hcu-pr-ci-v036.yml'):
+            with self.subTest(workflow=workflow):
+                source = (ROOT / '.github/workflows' / workflow).read_text()
+                setup = source[:source.index('python -B -m unittest discover -s tests/ci')]
+                job = setup.rsplit('runs-on:', 1)[-1]
+                self.assertRegex(job, r'python -m pip install [^\n]*\bpackaging\b')
+
     def test_packaged_triton_forwarder_resolves_to_source(self):
         src = ROOT / 'adapter_extension/src'
         alias = src / 'triton_tmp_dir/minimax31_prefill_triton.py'

@@ -78,6 +78,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: python -m pip install packaging
       - name: Release and selector contracts
         env:
           RELEASE_REF: ${{ needs.resolve-target.outputs.release }}

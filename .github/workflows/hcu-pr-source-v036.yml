@@ -25,6 +25,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: python -m pip install pytest packaging 'setuptools>=77' wheel fastapi httpx
       - name: Release selection and checkout integrity
         run: |
           python -B -m unittest discover -s tests/ci -v
@@ -47,7 +48,6 @@ jobs:
           ref: ${{ steps.version.outputs.commit }}
           path: target-vllm
           persist-credentials: false
-      - run: python -m pip install pytest packaging 'setuptools>=77' wheel fastapi httpx
       - name: Source, wheel and proxy contracts
         env:
           VLLM_TARGET_ROOT: ${{ github.workspace }}/target-vllm
