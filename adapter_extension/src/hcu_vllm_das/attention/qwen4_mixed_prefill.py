@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Metadata for splitting an HCU Qwen4 long-prefill suffix from decode."""
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from itertools import pairwise
 
 import torch
@@ -56,7 +58,7 @@ class HcuMixedPrefillMetadataBuilder(QSAIndexerMetadataBuilder):
         if (
             not fast_build
             and self.is_circular_buffer
-            and config.use_v2_model_runner
+            and uses_gpu_model_runner(config)
             and not getattr(
                 config.speculative_config, "enable_adaptive_verification", False
             )

@@ -180,6 +180,11 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
     )
     assert reader.call_args.args[3].shape == idx.shape
 
+    # Core 0.36 metadata no longer carries a host-side max_seq_len.
+    del main.max_seq_len
+    implementation.forward(layer.impl, layer, q, kv, main, out, token_to_req=token_to_req)
+    assert reader.call_args.args[3].shape == idx.shape
+
     # The native FP8 G12 path preserves the real eight Q heads and scales.
     main.max_seq_len = 2144
     main.max_query_len = 512

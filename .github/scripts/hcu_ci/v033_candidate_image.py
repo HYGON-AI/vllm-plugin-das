@@ -27,7 +27,7 @@ ADAPTER_SEAMS = ('kernels/pcp_fork.py', 'fp4_indexer.py', 'v41_fp8_indexer.py',
                  'kernels/pcp_dspark.py', 'hcu_config.py',
                  'kernels/pcp_rope_policy.py', 'bridges/vllm_cli.py',
                  'operator_contracts.py', 'bridges/vllm_dsv41/replay.py',
-                 'bridges/vllm_all2all.py')
+                 'bridges/vllm_all2all.py', 'bridges/vllm_capabilities.py')
 INFRA_SEAMS = ('infra/kill_switch.py', 'infra/runtime_lifecycle.py',
                'infra/native_namespace.py', 'infra/mapped_host_dtk.py')
 RELOCATED_ADAPTER_SEAMS = {

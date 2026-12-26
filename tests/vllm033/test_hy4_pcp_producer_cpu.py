@@ -21,6 +21,17 @@ from vllm.v1.core.sched.utils import check_stop
 from vllm.v1.request import Request, RequestStatus
 
 
+
+def _mla_group(layer_names, kv_cache_spec):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup, ManagerConfig
+
+    return KVCacheGroup(
+        kv_cache_specs=dict.fromkeys(layer_names, kv_cache_spec),
+        manager_config=ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+        block_size=kv_cache_spec.block_size,
+    )
+
 def request(*, max_tokens=1, **sampling):
     params = SamplingParams(
         max_tokens=max_tokens,
@@ -200,7 +211,6 @@ def producer_scheduler(tmp_path):
     from vllm.transformers_utils.configs.hy_v4 import HYV4Config
     from vllm.v1.kv_cache_interface import (
         KVCacheConfig,
-        KVCacheGroupSpec,
         MLAAttentionSpec,
     )
     from vllm.v1.structured_output import StructuredOutputManager
@@ -256,7 +266,7 @@ def producer_scheduler(tmp_path):
         num_blocks=16,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            _mla_group(
                 layer_names=["model.layers.0.self_attn.attn"],
                 kv_cache_spec=MLAAttentionSpec(
                     block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
@@ -309,7 +319,6 @@ def test_actual_cache_plan_target_filter_keeps_alias_schema_unchanged():
     from hcu_vllm_das.models.hy4_standard.pcp_runner import target_attention_names
     from vllm.v1.kv_cache_interface import (
         KVCacheConfig,
-        KVCacheGroupSpec,
         MLAAttentionSpec,
     )
 
@@ -319,7 +328,7 @@ def test_actual_cache_plan_target_filter_keeps_alias_schema_unchanged():
         num_blocks=16,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            _mla_group(
                 layer_names=target + draft,
                 kv_cache_spec=MLAAttentionSpec(
                     block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
@@ -402,7 +411,8 @@ def test_pcp_prompt_rpc_preserves_distinct_cached_tokens(
     monkeypatch.setenv("HCU_VLLM_HY4_TYPED_TOKENS", str(int(typed)))
     packed = master == "1" and enabled
     scheduler = object.__new__(HYV4PCPProducerScheduler)
-    scheduler.use_v2_model_runner = True
+    from types import SimpleNamespace
+    scheduler.vllm_config = SimpleNamespace(use_v2_model_runner=True)
     original = pickle.dumps(output)
     wire = pickle.dumps(scheduler.schedule())
     if packed:

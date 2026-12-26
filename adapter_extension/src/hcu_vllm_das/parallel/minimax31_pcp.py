@@ -4,6 +4,8 @@
 The generic upstream DualChunkSwap planner and sampling restoration are reused.
 Only MiniMax cache writes gather current K/V/index-K; queries remain rank-local.
 """
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import hashlib
 import inspect
 import json
@@ -52,7 +54,7 @@ def validate_scope(config, *, allow_text_model=False):
         raise ValueError("MiniMax PCP extension requires TP1 PP1 DP1 PCP8 EP8 DCP1")
     text_target = (allow_text_model and "MiniMaxM3SparseForCausalLM" in
                    (getattr(config.model_config.hf_config, "architectures", ()) or ()))
-    if not (is_target(config) or text_target) or not config.use_v2_model_runner:
+    if not (is_target(config) or text_target) or not uses_gpu_model_runner(config):
         raise ValueError("MiniMax PCP requires the actual MiniMax model and V2 runner")
     if not config.model_config.enforce_eager:
         raise ValueError("MiniMax PCP is validated for eager only")

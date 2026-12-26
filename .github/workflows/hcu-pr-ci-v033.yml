@@ -290,14 +290,12 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Check installed Adapter interfaces before collection
         run: python -I -S -B .github/scripts/hcu_ci/v033_candidate_image.py check-adapter
-      - name: Full v0.36 portable contracts (devices hidden)
+      - name: Run portable contracts and installed operator and Graph tests concurrently
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
-        run: python -I tools/run_v033_ci.py --tier portable --junit v033-portable.xml
-      - name: Installed Plugin operator and Graph contracts
-        env:
-          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
-        run: python -I tools/run_v033_ci.py --tier device --junit v033-device.xml
+        run: |
+          python -I tools/run_v033_ci.py --tier device --junit v033-device.xml \
+            --parallel-portable-junit v033-portable.xml
       - uses: actions/upload-artifact@v4
         if: always()
         with:

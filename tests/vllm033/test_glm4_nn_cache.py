@@ -44,7 +44,7 @@ def test_activation_publishes_effective_policy_even_when_disabled(policy, monkey
 
 def test_source_identity_changes_official_aot_key(policy, monkeypatch):
     glm4_nn.activate(policy)
-    config = SimpleNamespace(compute_hash=lambda: "fixed-model-config")
+    config = SimpleNamespace(compile_factors=lambda: {"model": "fixed-model-config"})
     before = aot_compile_hash_factors(config)
     source = Path(glm4_nn.__file__)
     original = Path.read_bytes
@@ -167,7 +167,7 @@ from hcu_adapter import model_load
 from hcu_vllm_das import glm4_nn
 from vllm.compilation.caching import aot_compile_hash_factors
 glm4_nn.activate(ExtensionContext("0.0.1", "0.33.0"))
-key = aot_compile_hash_factors(SimpleNamespace(compute_hash=lambda: "fixed-model"))
+key = aot_compile_hash_factors(SimpleNamespace(compile_factors=lambda: {"model": "fixed-model"}))
 print("GLM4_AOT=" + json.dumps([key, len(model_load._callbacks.callbacks)]))
 '''
     records = []

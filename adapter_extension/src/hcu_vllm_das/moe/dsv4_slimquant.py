@@ -1,5 +1,7 @@
 """V4 SlimQuant HIPC and tensor-parallel experts using Core routing and modular kernels."""
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from dataclasses import replace
 from math import prod
 
@@ -128,7 +130,7 @@ class HcuDSV4SlimQuantMoEMethod(SlimQuantMethodBase):
         offload = config.offload_config
         if offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size:
             raise ValueError("V4 packed expert offload/reload is not qualified")
-        if not config.use_v2_model_runner or config.compilation_config.cudagraph_mode not in (
+        if not uses_gpu_model_runner(config) or config.compilation_config.cudagraph_mode not in (
             CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE,
         ):
             raise ValueError("V4 DeepEP auto requires the Core V2 decode Graph policy")

@@ -138,6 +138,8 @@ def test_actual_native_backbone_constructor_keeps_decoder_type_check(monkeypatch
            'static': static.HcuHY4StaticBackbone,
            'static-launch': static.HcuHY4StaticLaunchBackbone}[kind]
     raw = _raw_constructor(cls.__init__)
+    from vllm.distributed import parallel_state
+    monkeypatch.setattr(parallel_state, 'get_pp_group', lambda: NS(world_size=1))
     body = bind_constructor(raw, {
         'current_platform': NS(device_type='cpu'),
         'get_pp_group': lambda: NS(is_first_rank=True, is_last_rank=True),
@@ -150,7 +152,7 @@ def test_actual_native_backbone_constructor_keeps_decoder_type_check(monkeypatch
             tie_word_embeddings=False, rms_norm_eps=1e-6, routed_scaling_factor=1.,
             n_routed_experts=4, moe_intermediate_size=8, n_shared_experts=1,
             norm_topk_prob=True)
-    cfg = NS(model_config=NS(hf_config=hf), cache_config=None, quant_config=None,
+    cfg = NS(model_config=NS(hf_config=hf, hf_text_config=hf), cache_config=None, quant_config=None,
              speculative_config=None,
              parallel_config=NS(eplb_config=NS(num_redundant_experts=0)))
     instance = cls.__new__(cls)

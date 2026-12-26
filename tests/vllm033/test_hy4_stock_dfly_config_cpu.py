@@ -72,7 +72,8 @@ def channel_fp8_dfly(monkeypatch):
                               'symmetric': True, 'dynamic': False},
                   'input_activations': {'num_bits': 8, 'type': 'float', 'strategy': 'token',
                                         'symmetric': True, 'dynamic': True}}}}
-    target = NS(hf_config=hf, hf_text_config=hf, dtype=torch.bfloat16, enforce_eager=True,
+    target = NS(hf_config=hf, hf_text_config=hf, get_vocab_size=lambda: hf.vocab_size,
+                dtype=torch.bfloat16, enforce_eager=True,
                 quantization=quant.NAME, model_arch_config=NS(quantization_config=recipe),
                 model='hy4', model_weights=None, tokenizer='hy4', tokenizer_mode='auto',
                 trust_remote_code=False, skip_tokenizer_init=True, allowed_local_media_path='',
@@ -94,7 +95,8 @@ def channel_fp8_dfly(monkeypatch):
     spec.create_draft_parallel_config = lambda *args: None
     monkeypatch.setattr(quant, '_is_hcu', lambda: True)
     monkeypatch.setattr(owned, 'ModelConfig',
-                        lambda **kwargs: NS(**kwargs, hf_config=kwargs['hf_overrides'](None)))
+                        lambda **kwargs: NS(**kwargs, hf_config=kwargs['hf_overrides'](None),
+                                            get_vocab_size=lambda: hf.vocab_size))
     return spec
 
 

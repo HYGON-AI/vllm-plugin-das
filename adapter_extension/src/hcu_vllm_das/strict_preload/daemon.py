@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HCU weight producer. Core retains placement, startup, locking and teardown."""
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import itertools
 import socket
 from collections.abc import Iterator
@@ -139,7 +141,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         self.cache_key = WeightCacheKey.extend(
             self.cache_key, self.model_config, vllm_config.engram_config,
             load_format=vllm_config.load_config.load_format, primary=None,
-            use_v2_model_runner=vllm_config.use_v2_model_runner,
+            use_v2_model_runner=uses_gpu_model_runner(vllm_config),
         )
 
     def capture_state(self):
@@ -216,7 +218,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         mm = multimodal_layout(self.model_config)
         if mm != key.multimodal_layout:
             return "multimodal_layout"
-        skip = bool(mm and key.pp_rank > 0 and self.vllm_config.use_v2_model_runner)
+        skip = bool(mm and key.pp_rank > 0 and uses_gpu_model_runner(self.vllm_config))
         if skip != key.skip_pp_tower:
             return "skip_pp_tower"
         return None

@@ -261,7 +261,9 @@ def install():
                 host.report_once()
                 if host.resident_size:
                     key_cache, value_cache, read_table = host.prefill(attn_metadata)
-            max_seq_len = attn_metadata.max_seq_len
+            # Core 0.36 dropped this host-side bound. Keep every selected
+            # index and avoid a device sync or length-specific kernel.
+            max_seq_len = getattr(attn_metadata, "max_seq_len", 0)
             if self.kv_cache_dtype in _FP8_ARCHES and 0 < max_seq_len < logical_indices.shape[1]:
                 # The native selector packs valid tokens, including the causal
                 # tail, before padding. FULL capture uses the model length bound.

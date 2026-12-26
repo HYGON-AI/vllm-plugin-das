@@ -10,6 +10,8 @@ does not grow with the context length.
 """
 from __future__ import annotations
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from dataclasses import dataclass, field, replace
 from math import lcm
 from typing import NamedTuple
@@ -287,7 +289,7 @@ def _shared_swa_pages(config, groups, demands):
     scheduler = config.scheduler_config
     parallel = config.parallel_config
     if (not getattr(scheduler, 'async_scheduling', False)
-            or not getattr(config, 'use_v2_model_runner', False)
+            or not uses_gpu_model_runner(config)
             or not is_layer_split_mooncake_producer(config)
             or parallel.prefill_context_parallel_size != 8
             or parallel.data_parallel_size != 1 or parallel.pipeline_parallel_size != 1

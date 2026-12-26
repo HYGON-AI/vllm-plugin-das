@@ -6,6 +6,8 @@ Only launch constants differ. Core owns the kernels, rounding boundaries,
 decoder loop, checkpoint parameters and graph lifecycle. Restart to change
 this policy; the master rollback or an unset child retains native layers.
 """
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import torch
 from types import MethodType
 
@@ -31,7 +33,7 @@ def _supported_config(cfg):
     return (getattr(hf, 'enable_ihc', False)
             and hf.hidden_size == 6144 and hf.hc_mult == 4
             and model.dtype == torch.bfloat16
-            and cfg.use_v2_model_runner
+            and uses_gpu_model_runner(cfg)
             and cfg.compilation_config.mode == 0
             and _device_arch() == 'gfx938')
 

@@ -9,6 +9,8 @@ never appear in a transfer descriptor.
 """
 from __future__ import annotations
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import asyncio
 import copy
 import secrets
@@ -146,7 +148,7 @@ def validate_config(config):
                 or spec.rejection_sample_method == 'synthetic'
                 or draft is None
                 or draft.hf_config.model_type not in ('deepseek_v41', 'deepseek_v41_text')
-                or not config.use_v2_model_runner
+                or not uses_gpu_model_runner(config)
                 or config.scheduler_config.disable_hybrid_kv_cache_manager
                 or (not l3 and transfer.kv_load_failure_policy != 'fail')):
             raise ValueError('PCP Mooncake draft context requires V41 DSpark, V2, '
@@ -1842,7 +1844,7 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
         self._handoff_ready_steps = {}
         parallel = vllm_config.parallel_config
         if (self.is_kv_producer and layer_split_enabled(vllm_config)
-                and vllm_config.use_v2_model_runner
+                and uses_gpu_model_runner(vllm_config)
                 and vllm_config.scheduler_config.async_scheduling
                 and parallel.distributed_executor_backend == 'mp' and parallel.nnodes == 1):
             try:

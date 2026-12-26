@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Keep the native role, fallback, metadata and loading rules for ipc_cache."""
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import math
 import socket
 import threading
@@ -216,7 +218,7 @@ class _ReloadLayout(NamedTuple):
             skip_tower = standalone_key.skip_pp_tower
             engram = standalone_key.engram_config_hash
         else:
-            skip_tower = bool(mm and pp_rank > 0 and runtime.use_v2_model_runner)
+            skip_tower = bool(mm and pp_rank > 0 and uses_gpu_model_runner(runtime))
             engram = hash_engram_config(getattr(runtime, "engram_config", None))
         return cls(
             attention_layout(config), bias_layout(config), embedding_layout(config),
@@ -842,7 +844,7 @@ class IpcModelLoader(IpcWeightCacheLoader):
             sources=sources,
             primary=primary,
             engram_config=runtime.engram_config,
-            use_v2_model_runner=runtime.use_v2_model_runner,
+            use_v2_model_runner=uses_gpu_model_runner(runtime),
         )
         # Recorded before model construction so that a later standalone
         # load_weights reload keys on the same pre-construction values the

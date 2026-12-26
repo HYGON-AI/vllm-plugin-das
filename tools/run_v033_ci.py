@@ -7,6 +7,7 @@ remain available, and torch.compile and Graph coverage are unchanged.
 """
 from __future__ import annotations
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ast
 import json
 import os
@@ -216,7 +217,14 @@ def main():
     parser.add_argument('--tier', choices=('source', 'portable', 'device', 'device-gfx938'), required=True)
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--junit', type=Path, default=Path('v033-results.xml'))
+    parser.add_argument('--parallel-portable-junit', type=Path,
+                        help='Run portable and gfx936 suites against one installation')
     args = parser.parse_args()
+    if args.parallel_portable_junit is not None:
+        if args.tier != 'device' or args.list:
+            parser.error('parallel portable requires --tier device without --list')
+        if args.junit.resolve() == args.parallel_portable_junit.resolve():
+            parser.error('device and portable reports must be distinct')
     files = selected_files(args.tier, os.environ)
     if args.list:
         print(json.dumps(files)); return 0
@@ -244,6 +252,11 @@ def main():
         environment.setdefault('TORCHINDUCTOR_COMPILE_THREADS', '1')
         # Image must already contain ABI-matched Core, Adapter and vendor wheels.
         # Install only this independent Plugin project, not repository-root setup.py.
+        if args.parallel_portable_junit is not None:
+            portable_env = environment.copy()
+            portable_env.update(HCU_ADAPTER_HOST='none', HIP_VISIBLE_DEVICES='',
+                                ROCR_VISIBLE_DEVICES='', CUDA_VISIBLE_DEVICES='')
+            portable_env.pop('HCU_DSV4_PEER_SOURCE', None)
         if args.tier in DEVICE_TIERS:
             environment.update(HCU_ADAPTER_HOST='vllm', VLLM_PLUGINS='hcu_adapter',
                            VLLM033_HCU_TEST='1', HCU_VLLM033_RMSNORM_LIVE='1',
@@ -261,7 +274,27 @@ def main():
     # Select actual pytest markers rather than inferring hardware from its name.
     markers = {'device': 'hcu and not gfx938', 'device-gfx938': 'hcu', 'portable': 'not hcu'}
     marker_args = [] if args.tier == 'source' else ['-m', markers[args.tier]]
-    return run_pytest(files, marker_args, environment, args.junit.resolve(), args.tier)
+    if args.parallel_portable_junit is None:
+        return run_pytest(files, marker_args, environment, args.junit.resolve(), args.tier)
+
+    # Install and verify exactly once. The two pytest processes use independent
+    # environments and caches. Both must finish even when the first one fails.
+    portable_env['VLLM_TARGET_ROOT'] = installed_root
+    portable_files = selected_files('portable', portable_env)
+    if not portable_files:
+        raise ValueError('v0.36 portable suite is empty')
+
+    def run_portable():
+        _run_public_selector_cases(portable_env)
+        return run_pytest(portable_files, ['-m', markers['portable']], portable_env,
+                          args.parallel_portable_junit.resolve(), 'portable')
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        portable = pool.submit(run_portable)
+        device = pool.submit(run_pytest, files, marker_args, environment,
+                             args.junit.resolve(), args.tier)
+        codes = [job.result() for job in (device, portable)]
+    return next((code for code in codes if code), 0)
 
 
 # MiniMax must verify the BoltOps installation before its first import.
@@ -279,7 +312,7 @@ def run_pytest(files, marker_args, environment, junit, tier):
         output = junit if len(groups) == 1 else junit.with_suffix(f'.{index}.xml')
         result = subprocess.run([sys.executable, '-m', 'pytest', '-q', *group, *marker_args,
             '--strict-markers', '--junitxml', str(output),
-            '-o', 'xfail_strict=true', '-o', 'cache_dir=.pytest_cache/v033'],
+            '-o', 'xfail_strict=true', '-o', f'cache_dir=.pytest_cache/v033/{tier}'],
             cwd=ROOT, env=environment)
         status = status or result.returncode
         reports.append(output)

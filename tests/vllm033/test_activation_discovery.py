@@ -80,7 +80,8 @@ assert callable(module.extension_spec().activate)
     {'requested_capabilities': {'hy4-hisparse'}},
     {'requested_extensions': {'das_hcu_hy4_hisparse'}},
 ])
-def test_installed_hy4_hisparse_activation(monkeypatch, requested):
+@pytest.mark.parametrize("version", ["0.33.0", "0.36.0"])
+def test_installed_hy4_hisparse_activation(monkeypatch, requested, version):
     from importlib.metadata import distribution
 
     from hcu_adapter.extensions import ExtensionContext, activate_extensions
@@ -93,14 +94,24 @@ def test_installed_hy4_hisparse_activation(monkeypatch, requested):
     points = distribution('hcu-vllm-das-plugin').entry_points.select(
         group='hcu_adapter.extensions', name='das_hcu_hy4_hisparse')
     monkeypatch.setattr(hy4_hisparse, '_active', False)
+    monkeypatch.setattr(hy4_hisparse, '_native', False)
     calls = []
     monkeypatch.setattr(hisparse, 'ensure_hisparse_ops', lambda: calls.append('ops'))
     monkeypatch.setattr(dfly_compat, 'install_compat', lambda: calls.append('dfly'))
     monkeypatch.setattr(hisparse_planner_compat, 'install_compat', lambda: calls.append('planner'))
     monkeypatch.setattr(hisparse_config_compat, 'install_compat', lambda: calls.append('config'))
-    context = ExtensionContext('0.5.22', '0.36.0', **requested)
+    from hcu_vllm_das import hy4_native
+    monkeypatch.setattr(hy4_native, 'activate', lambda: calls.append('native'))
+    monkeypatch.setattr(hy4_native, 'check_health', lambda: calls.append('health'))
+    context = ExtensionContext('0.5.22', version, **requested)
     activate_extensions(context, entry_points=points)
-    assert calls == ['ops', 'dfly', 'planner', 'config']
+    if version == '0.36.0':
+        assert calls[:2] == ['ops', 'native']
+        assert set(calls[2:]) <= {'health'}
+        hy4_hisparse.check_health()
+        assert calls[-1] == 'health'
+    else:
+        assert calls == ['ops', 'dfly', 'planner', 'config']
 
 
 def test_shared_planner_does_not_imply_explicit_hisparse_activation(monkeypatch):
@@ -115,6 +126,7 @@ def test_shared_planner_does_not_imply_explicit_hisparse_activation(monkeypatch)
         raise RuntimeError('config failed')
 
     monkeypatch.setattr(hy4_hisparse, '_active', False)
+    monkeypatch.setattr(hy4_hisparse, '_native', False)
     monkeypatch.setattr(hisparse_planner_compat, '_state', object())
     monkeypatch.setattr(hisparse, 'ensure_hisparse_ops', lambda: None)
     monkeypatch.setattr(dfly_compat, 'install_compat', lambda: None)
@@ -124,12 +136,12 @@ def test_shared_planner_does_not_imply_explicit_hisparse_activation(monkeypatch)
     monkeypatch.setattr(dfly_compat, 'check_health', lambda: checks.append('dfly'))
     monkeypatch.setattr(hisparse_planner_compat, 'check_health', lambda: checks.append('planner'))
     monkeypatch.setattr(hisparse_config_compat, 'check_health', lambda: checks.append('config'))
-    hy4_hisparse.activate(ExtensionContext('0.5.22', '0.36.0'))
+    hy4_hisparse.activate(ExtensionContext('0.5.22', '0.33.0'))
     hy4_hisparse.check_health()
     assert checks == ['planner', 'config']
     checks.clear()
     with pytest.raises(RuntimeError, match='config failed'):
-        hy4_hisparse.activate(ExtensionContext('0.5.22', '0.36.0',
+        hy4_hisparse.activate(ExtensionContext('0.5.22', '0.33.0',
                                               requested_capabilities={'hy4-hisparse'}))
     hy4_hisparse.check_health()
     assert checks == ['planner', 'config']

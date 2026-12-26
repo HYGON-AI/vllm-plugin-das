@@ -6,6 +6,8 @@ instead of spilling four matrices. Resolve the accepted state and any crossed
 prefix checkpoint on the same stream before Core can migrate either page.
 """
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import ctypes
 import logging
 import os
@@ -34,7 +36,7 @@ def configure(cfg):
         and gdn_decode_backend() == "hcu-aiter"
         and os.getenv("VLLM_GDN_DECODE_KERNEL", "").strip().lower() != "triton"
         and spec.num_speculative_tokens == 3
-        and cfg.use_v2_model_runner
+        and uses_gpu_model_runner(cfg)
         and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
         and parallel.data_parallel_size == 1
         and not getattr(parallel, "enable_dbo", False)

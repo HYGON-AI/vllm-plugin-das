@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """PCP target layout for the sealed HY4 one-token producer role."""
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from dataclasses import dataclass
 
 import torch
@@ -67,7 +69,7 @@ class HYV4PCPProducerManager(PCPManager):
         if classify_standard_hy4_role(vllm_config) != "producer":
             raise ValueError("HY4 PCP manager requires the owned producer role")
         if (
-            not vllm_config.use_v2_model_runner
+            not uses_gpu_model_runner(vllm_config)
             or not vllm_config.model_config.use_mla
             or vllm_config.model_config.is_encoder_decoder
             or vllm_config.lora_config is not None

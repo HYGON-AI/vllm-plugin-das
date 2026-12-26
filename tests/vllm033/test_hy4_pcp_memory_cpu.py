@@ -161,6 +161,7 @@ def test_real_speculator_constructor_sizes_private_token_capacity(
         "DraftModelSpeculator": Base,
         "copy": copy,
         "_admits_hisparse_graph": lambda _: False,
+        "_is_decode_bench": lambda _: False,
     }
     cls = installed_class(
         "dfly_speculator.py", "HYV4DFlySpeculator", scope, method="__init__"

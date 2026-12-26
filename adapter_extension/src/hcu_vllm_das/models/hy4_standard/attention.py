@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Owned v0.36 MLA construction; native forward bodies remain intact."""
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import ast
 import hashlib
 import inspect
@@ -116,7 +118,7 @@ def _snapshot_indexer_constructor():
     if (
         not is_standard_vl_target(model.hf_config)
         or getattr(cfg.speculative_config, "method", None) != "dfly"
-        or not cfg.use_v2_model_runner or model.enforce_eager is not True
+        or not uses_gpu_model_runner(cfg) or model.enforce_eager is not True
         or str(model.dtype) != 'torch.bfloat16' or cfg.compilation_config.mode != 0
         or mm is None or any(mm.get_limit_per_prompt(kind) != 0
                             for kind in ('image', 'video'))

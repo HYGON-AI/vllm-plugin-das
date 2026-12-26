@@ -7,6 +7,8 @@ are owned; no PCP coordinate is introduced into this DP path.
 """
 from __future__ import annotations
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import hashlib
 import inspect
 from types import FunctionType
@@ -27,7 +29,7 @@ def validate_host_config(cfg):
     if (p.prefill_context_parallel_size != 1 or p.decode_context_parallel_size != 1
             or p.pipeline_parallel_size != 1):
         raise ValueError('HCU target Engram host route requires PCP1/DCP1/PP1')
-    if not cfg.use_v2_model_runner or not cfg.model_config.enforce_eager:
+    if not uses_gpu_model_runner(cfg) or not cfg.model_config.enforce_eager:
         raise ValueError('HCU target Engram host route requires eager MRV2; Graph not validated')
     if cfg.lora_config is not None or p.enable_eplb or p.enable_elastic_ep or p.enable_dbo:
         raise ValueError('HCU target Engram host route does not support LoRA/EPLB/ElasticEP/DBO')

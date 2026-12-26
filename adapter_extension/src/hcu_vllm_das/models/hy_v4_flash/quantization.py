@@ -8,6 +8,8 @@ Kernel availability is a separate, real Core/Adapter construction-time check.
 """
 
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 def _matches(actual, expected):
     return isinstance(actual, dict) and all(
         type(actual.get(key)) is type(value) and actual.get(key) == value
@@ -247,7 +249,7 @@ def _admits_image_prefix_graph(cfg, *, breakable):
     spec = cfg.speculative_config
     return (
         model.architectures == [arch]
-        and cfg.use_v2_model_runner
+        and uses_gpu_model_runner(cfg)
         and model.enforce_eager is False
         and not model.enable_prompt_embeds
         and model.hf_text_config.model_type == "hy_v4_flash"

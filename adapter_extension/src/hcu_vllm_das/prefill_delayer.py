@@ -12,6 +12,8 @@ while prefill chunks wait for a peer, without treating a delay as KV exhaustion.
 
 from __future__ import annotations
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import ast
 import functools
 from importlib import import_module
@@ -73,7 +75,7 @@ def supported_config(config: object) -> bool:
             )
         )
         and config.scheduler_config.prefill_schedule_interval == 1
-        and config.use_v2_model_runner
+        and uses_gpu_model_runner(config)
     )
 
 

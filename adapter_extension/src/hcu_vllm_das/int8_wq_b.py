@@ -3,6 +3,8 @@
 """Share the owned FP4 attention's post-RMSNorm INT8 WQ-B operand."""
 from __future__ import annotations
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import inspect
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
@@ -103,7 +105,7 @@ def configured_device(cfg):
 
 def _configured_int8_device(cfg):
     p = cfg.parallel_config
-    if (not cfg.use_v2_model_runner
+    if (not uses_gpu_model_runner(cfg)
             or p.tensor_parallel_size != 1 or p.prefill_context_parallel_size != 1
             or p.decode_context_parallel_size != 1 or p.use_ubatching
             or not torch.version.hip or not current_platform.is_rocm()

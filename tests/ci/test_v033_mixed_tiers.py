@@ -115,5 +115,43 @@ class MixedTierContracts(unittest.TestCase):
                 'HCU_V033_VERIFY_INSTALLED'), '0')
 
 
+class ConcurrentTiers(unittest.TestCase):
+    def test_single_install_isolated_masks_both_results_required(self):
+        from threading import Barrier
+
+        for failed in ('device', 'portable', None):
+            with self.subTest(failed=failed):
+                together = Barrier(2, timeout=10)
+                calls = {}
+
+                def run(files, markers, env, report, tier):
+                    calls[tier] = (list(files), markers, env, report.name)
+                    together.wait()
+                    return int(tier == failed)
+
+                with patch.object(sys, 'argv', [
+                        'run_v033_ci.py', '--tier', 'device', '--junit', 'gpu.xml',
+                        '--parallel-portable-junit', 'cpu.xml']), patch.dict(
+                            os.environ, {'HIP_VISIBLE_DEVICES': '3'}, clear=True), patch.object(
+                            RUNNER, 'selected_files', side_effect=lambda tier, _: [tier]), patch.object(
+                            RUNNER, '_installed_vllm', return_value=('0.36.0', '/installed')), patch.object(
+                            RUNNER, '_install_plugin') as install, patch.object(
+                            RUNNER, '_run_public_selector_cases') as selectors, patch.object(
+                            RUNNER, 'run_pytest', side_effect=run):
+                    self.assertEqual(RUNNER.main(), int(bool(failed)))
+                install.assert_called_once()
+                selectors.assert_called_once()
+                self.assertEqual(calls['portable'][3], 'cpu.xml')
+                self.assertEqual(calls['device'][3], 'gpu.xml')
+                cpu, gpu = calls['portable'][2], calls['device'][2]
+                self.assertEqual(cpu['VLLM_TARGET_ROOT'], '/installed')
+                self.assertEqual(cpu['HIP_VISIBLE_DEVICES'], '')
+                self.assertEqual(gpu['HIP_VISIBLE_DEVICES'], '3')
+                self.assertNotIn('HCU_VLLM033_AITER_INT8_LIVE', cpu)
+                self.assertEqual(gpu['HCU_VLLM033_AITER_INT8_LIVE'], '1')
+                self.assertEqual(calls['portable'][1], ['-m', 'not hcu'])
+                self.assertEqual(calls['device'][1], ['-m', 'hcu and not gfx938'])
+
+
 if __name__ == '__main__':
     unittest.main()
