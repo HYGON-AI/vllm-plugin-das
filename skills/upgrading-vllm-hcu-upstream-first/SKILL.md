@@ -36,6 +36,10 @@ Use EvalScope HumanEval tasks 0–31 for accuracy. Follow the model's upstream
 recipe for reasoning, chat templates and tools. Verify parsed tool names,
 arguments and finish reasons. For reasoning models require nonzero reasoning
 tokens on the actual assessment, and inspect the stop reason of every answer.
+When the prompt supplies the opening reasoning marker (e.g. Step-5), also
+run the Adapter audit with --require-reasoning-content. Report structured
+content separately when upstream usage counts zero tokens. Keep the failed
+token check and do not convert characters to tokens.
 Record the EvalScope version, checkpoint, sampling options and output budget.
 Run generated code in isolation. Keep no-thinking probes separate. Check the
 paired Adapter's tools.vllm_evalscope report and retry truncations with enough
