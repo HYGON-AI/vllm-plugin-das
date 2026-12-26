@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import ctypes as ct
-import os
 import torch
+from . import load_library
 
 P=ct.c_void_p
 I=ct.c_int
@@ -9,10 +9,7 @@ I=ct.c_int
 class Pages(ct.Structure):
     _fields_=[('main',P),('tail',P),('win',P),('t',I),('n',I)]
 
-path = os.environ.get("GLM54_DECODE_LIB") or "./lib/glm54_decode_fp8.so"
-if not os.path.isfile(path):
-    raise FileNotFoundError(f"Missing GLM54 decode library {path}. Run build_kernels.sh.")
-lib = ct.CDLL(os.path.abspath(path))
+lib = load_library()
 lib.first.argtypes=[Pages,P,P,P,P]
 lib.second.argtypes=[Pages,P,P,P,P,P]
 

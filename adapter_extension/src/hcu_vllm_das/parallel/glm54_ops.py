@@ -20,7 +20,7 @@ def _quant(X, Q, S, COUNTS, M, K: tl.constexpr, BLOCK: tl.constexpr,
         if row % M >= tl.load(COUNTS + row // M):
             return
     cols = tl.arange(0, BLOCK)
-    start = row * K
+    start = row.to(tl.int64) * K
     if SWIGLU:
         gate = tl.load(X + start * 2 + cols, cols < K, 0.).to(tl.float32)
         up = tl.load(X + start * 2 + K + cols, cols < K, 0.).to(tl.float32)

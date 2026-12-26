@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Collective and layout contracts. No HCU or vLLM instance required."""
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -157,3 +157,121 @@ def test_c4_library_path_sources(tmp_path, monkeypatch):
             c4.configure_library("legacy.so")
     finally:
         c4.library.cache_clear()
+
+
+@pytest.mark.parametrize("full_suffix", [False, True])
+def test_256_slot_c4_uses_normal_dispatch(monkeypatch, full_suffix):
+    from contextlib import nullcontext
+    from hcu_vllm_das.parallel import glm54_hipc as ep
+
+    runner = ep.NormalEP.__new__(ep.NormalEP)
+    runner.ne, runner.c4_schedule, runner.logged = 256, False, True
+    runner.maps = {3: torch.arange(256).repeat(2, 1)}
+    runner.send, runner.recv, runner.shared = object(), object(), Mock()
+    runner.project = lambda h, pair, **kwargs: h
+    runner.buf = Mock()
+    runner.buf.get_dispatch_layout.return_value = (None,) * 5
+    runner.buf.dispatch.return_value = (None, None, None, [0] * 32, None, None)
+    h = torch.zeros((2, 6144))
+    runner.buf.combine.return_value = (h, None, None)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    monkeypatch.setattr(ep, "ct_quant", lambda h: (h, torch.ones(len(h), 1)))
+    received = Mock(return_value=h)
+    monkeypatch.setattr(ep, "run_received", received)
+    layer = dict(layer_id=3, router=torch.zeros(256, 6144), bias=0,
+                 gate_up=None, down=None, packed=())
+    runner(h, layer, torch.arange(len(h)), len(h), aligned=True, suffix=Mock() if full_suffix else None)
+    assert runner.buf.dispatch.call_args.kwargs["expert_alignment"] == 1
+    received.assert_called_once_with(None, None, None, [0] * 32, ())
+
+
+@pytest.mark.parametrize("rows", [2048, 4096, 6144, 513])
+@pytest.mark.parametrize("route", ["hot", "uniform", "empty"])
+def test_256_slot_masked_capacity(monkeypatch, rows, route):
+    """Run routing, buffer allocation and both GEMMs' shape logic without a GPU."""
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from hcu_vllm_das.parallel import glm54_hipc as ep
+
+    def meta(*shape, dtype=torch.float32):
+        return torch.empty(shape, device="meta", dtype=dtype)
+
+    runner = ep.NormalEP.__new__(ep.NormalEP)
+    runner.ne, runner.c4_schedule, runner.logged = 256, False, True
+    runner.maps = {3: torch.arange(256).repeat(2, 1)}
+    runner.send, runner.recv, runner.shared = object(), object(), Mock()
+    runner.project = lambda h, pair, **kw: h
+    runner.buf = Mock()
+    runner.buf.get_dispatch_layout.return_value = (None,) * 5
+    h = torch.zeros((rows, 6144), dtype=torch.bfloat16)
+    positions = torch.arange(rows)
+    # Rotate among the local slots, or concentrate everything at slot 31.
+    slot = positions % 32 if route == "uniform" else torch.full_like(positions, 31)
+    selected = slot[:, None] + torch.arange(0, 256, 32)
+    bias = torch.zeros(rows, 256).scatter_(1, selected, 1.0)
+    layer = dict(layer_id=3, router=None, bias=bias, gate_up=None, down=None,
+                 packed=(meta(32, 4096, 3072), meta(32, 6144, 1024), None, None))
+    rounds, buffers = [], []
+
+    def dispatch(packet, *, topk_idx, expert_alignment, **kwargs):
+        n = len(topk_idx)
+        start = sum(rounds)
+        assert expert_alignment == 1 and n <= 256
+        assert packet[0].shape == (n, 6144) and packet[1].shape == (n, 1)
+        rounds.append(n)
+        if route == "empty":
+            assert (topk_idx == -1).all()
+            counts = [0] * 32
+        else:
+            assert torch.equal(topk_idx.sort(dim=1).values, selected[start:start+n])
+            counts = (8 * torch.bincount(slot[start:start+n], minlength=32)).tolist()
+        m = sum(counts)
+        x = meta(m, 6144, dtype=torch.int8), meta(m, 1)
+        return x, meta(m, 8, dtype=torch.long), meta(m, 8), counts, (start, n, m), None
+
+    def combine(local, handle, **kwargs):
+        start, n, m = handle
+        assert local.shape == (m, 6144)
+        # A nonconstant pattern catches reordered or overwritten output slices.
+        return expected[start:start+n, None].expand(n, 6144), None, None
+
+    expected = (positions % 127).bfloat16() if route != "empty" else torch.zeros(rows)
+    runner.buf.dispatch.side_effect = dispatch
+    runner.buf.combine.side_effect = combine
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    monkeypatch.setattr(ep.F, "linear", lambda *args: torch.zeros_like(bias))
+    monkeypatch.setattr(ep, "_pack8", MagicMock())
+    monkeypatch.setattr(ep, "_merge8", MagicMock())
+    monkeypatch.setattr(ep.ops, "_quant", MagicMock())
+    monkeypatch.setattr(ep, "ct_quant", lambda h: (h[None], torch.ones(1, len(h))))
+
+    def gemm(inputs, packed, out, live, expected):
+        buffers.append((inputs[0].nbytes + out.nbytes, out.size(1)))
+
+    monkeypatch.setitem(sys.modules, "deepgemm", SimpleNamespace(m_grouped_w4a8_gemm_nt_masked_hipc=gemm))
+    result = runner(h, layer, positions, 0 if route == "empty" else rows,
+                    aligned=True, suffix=None if rows == 513 else Mock())
+    assert runner.last_path == "masked:1"
+    assert torch.equal(result, expected[:, None].expand_as(h))
+    assert rounds == [min(256, rows - j) for j in range(0, rows, 256)]
+    assert len(buffers) == (0 if route == "empty" else 2 * len(rounds))
+    for i in range(0, len(buffers), 2):
+        (first, cap), (second, down_cap) = buffers[i:i+2]
+        assert first + second <= 1792 * 2**20
+        assert cap == down_cap <= (2048 if route == "hot" else 128)
+
+
+def test_256_slot_oversized_receipt_rejected(monkeypatch):
+    import sys
+    from hcu_vllm_das.parallel import glm54_hipc as ep
+
+    monkeypatch.setitem(sys.modules, "deepgemm", Mock())
+    x = torch.empty((2049, 6144), device="meta")
+    idx = torch.empty((2049, 8), device="meta", dtype=torch.long)
+    with pytest.raises(ValueError, match="dispatch limit"):
+        ep.run_received((x, None), idx, idx.float(), [0] * 31 + [2049], ())

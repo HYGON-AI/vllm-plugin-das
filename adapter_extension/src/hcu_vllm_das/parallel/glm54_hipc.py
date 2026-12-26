@@ -9,6 +9,13 @@ from . import glm54_ops as ops
 from .glm54_placement import digest, physical, tables
 
 
+# EP8, distinct Top8: at most one hit per source token per expert.
+# The four masked buffers use 28 KiB per padded row, hence at most
+# 32 * 2048 * 28 KiB = 1.75 GiB for a replica-free placement.
+_MASKED_SEND_ROWS = 256
+_MASKED_MAX_COUNT = 8 * _MASKED_SEND_ROWS
+
+
 # The canonical physical-to-logical layout digest in the 08 manifest.
 C4_08_MAP_HASH = "03d51718b8bd989f237efda4809db3b4ad1ae6b51cd5e5a05850b2fe71472495"
 
@@ -94,6 +101,8 @@ def run_received(recv,idx,weights,counts,packed):
     m,e=len(x),len(counts)
     if e not in (32,33) or idx.shape!=(m,8) or not idx.is_contiguous() or not weights.is_contiguous():
         raise ValueError("invalid local Top8 receipt")
+    if e == 32 and (m > _MASKED_MAX_COUNT or max(counts) > _MASKED_MAX_COUNT):
+        raise ValueError("256-slot receipt exceeds the EP8 dispatch limit")
     if not m:
         return x.new_empty((0,6144),dtype=torch.bfloat16)
     cap=max(128,triton.cdiv(max(counts),128)*128)
@@ -153,6 +162,11 @@ class NormalEP:
         self.logged=False
 
     def __call__(self,h,layer,positions,real,*,aligned=False,suffix=None):
+        # Both the aligned scatter and the suffix waves require 33 slots
+        # per rank. A 256-slot map uses ordinary DeepEP even with C4 attention.
+        if self.ne == 256:
+            aligned = False
+            suffix = None
         mark = suffix.mark if suffix is not None else None
         i=layer["layer_id"]
         def shared_mlp():
@@ -209,11 +223,12 @@ class NormalEP:
                 end.record()
                 self.mls.samples.append((start,ready,end))
             mark("ep_waves")
+            self.last_path = "mls"
             return total+shared
         if not optimized:
             launch_shared()
         if aligned:
-            from .glm54_c4 import quant,experts
+            from .glm54_c4 import quant
             q,s=quant(h.contiguous(),ct_mode=True)
         else:
             q,s=ct_quant(h)
@@ -245,20 +260,41 @@ class NormalEP:
                           weights,self.ne,layer["packed"],tile,suffix.scratch,suffix.replies,
                           layout=layout,after_experts=after)
         else:
-            nr,rd,ne,mask,_=self.buf.get_dispatch_layout(routes,self.ne,async_finish=False)
-            x,idx,rw,counts,handle,_=self.buf.dispatch(
-                (q.view(-1,6144),s.view(-1,1)),topk_idx=routes,topk_weights=weights,
-                num_tokens_per_rank=nr,num_tokens_per_rdma_rank=rd,is_token_in_rank=mask,
-                num_tokens_per_expert=ne,expert_alignment=128 if aligned else 1,config=self.send,async_finish=False)
-            local=(experts if aligned else run_received)(x,idx,rw,counts,layer["packed"])
-            total,_,_=self.buf.combine(local,handle,config=self.recv,async_finish=False)
+            q, s = q.view(-1, 6144), s.view(-1, 1)
+            if self.ne == 256 and len(h) > _MASKED_SEND_ROWS:
+                # Padded source length is identical across ranks. Even ranks
+                # with zero live tokens must participate in every round.
+                total = torch.empty_like(h)
+                for start in range(0, len(h), _MASKED_SEND_ROWS):
+                    part = slice(start, start + _MASKED_SEND_ROWS)
+                    total[part] = self._dispatch(q[part], s[part], routes[part],
+                                                 weights[part], layer["packed"], False)
+            else:
+                total = self._dispatch(q, s, routes, weights, layer["packed"], aligned)
         caller.wait_stream(self.shared)
         shared.record_stream(caller)
         if mark:
             mark("ep_waves")
+        self.last_path = "contiguous:128" if aligned else "masked:1"
         if not self.logged:
             self.logged=True
             print(f"GLM54 DeepEP normal CT INT8 → HIPC slots={self.ne} Top8 shared-stream",flush=True)
         if suffix is not None:
             return total + shared
         return (total.float()+shared.float()).bfloat16()
+
+    def _dispatch(self, q, s, routes, weights, packed, aligned):
+        # Release this round's receipt and handle before the next dispatch.
+        nr, rd, ne, mask, _ = self.buf.get_dispatch_layout(routes, self.ne, async_finish=False)
+        x, idx, rw, counts, handle, _ = self.buf.dispatch(
+            (q, s), topk_idx=routes, topk_weights=weights,
+            num_tokens_per_rank=nr, num_tokens_per_rdma_rank=rd, is_token_in_rank=mask,
+            num_tokens_per_expert=ne, expert_alignment=128 if aligned else 1,
+            config=self.send, async_finish=False)
+        if aligned:
+            from .glm54_c4 import experts
+            local = experts(x, idx, rw, counts, packed)
+        else:
+            local = run_received(x, idx, rw, counts, packed)
+        total, _, _ = self.buf.combine(local, handle, config=self.recv, async_finish=False)
+        return total
