@@ -138,6 +138,36 @@ def test_gather_report_failure_does_not_interrupt_prefill(monkeypatch, failure):
     stream.record_event.return_value.synchronize.assert_not_called()
 
 
+@pytest.mark.parametrize("failure", ["pin", "copy", "event", None])
+def test_receipts_are_bounded_and_optional(monkeypatch, failure):
+    from hcu_vllm_das.attention import qwen4_host_cache as cache
+
+    host = object.__new__(cache.QsaHostCache)
+    host.stats = torch.zeros(2)
+    host.mapped = torch.zeros(1)
+    host.begin_serving("qsa.7")
+    reports, stream, allocate = Mock(), Mock(), Mock()
+    monkeypatch.setattr(cache, "_REPORTS", reports)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: stream)
+    monkeypatch.setattr(torch, "empty_like", allocate)
+    if failure:
+        {"pin": allocate, "copy": allocate.return_value.copy_,
+         "event": stream.record_event}[failure].side_effect = RuntimeError(failure)
+    for _ in range(32):
+        host.report_once()
+    if failure:
+        assert allocate.call_count == 1
+        reports.submit.assert_not_called()
+    else:
+        assert allocate.call_count == reports.submit.call_count == 2
+        finish, event, snapshot = reports.submit.call_args.args
+        snapshot.tolist.return_value = [0, 0]
+        finish(event, snapshot)
+        host.report_once()
+        assert reports.submit.call_count == 3
+
+
 def test_mirror_layers_preserve_full_pages_without_mirroring_the_draft():
     from hcu_vllm_das.attention.qwen4_host_cache import geometry, select_layer
 

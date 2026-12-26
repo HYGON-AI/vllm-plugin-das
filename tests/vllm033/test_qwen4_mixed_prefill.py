@@ -288,7 +288,8 @@ def test_hisparse_mixed_reads_short_rows_before_borrowing_pages(qsa_layer, lengt
     config.additional_config = {"hcu_qwen4_hisparse": {"device_buffer_size": 8256}}
     nr = len(lengths)
     first = 2 if lengths[0] == 4 else 0
-    common = make_common(lengths, [n >= 512 for n in lengths], [4120] * nr)
+    bounds = [4120 - 128 * i for i in range(nr)]
+    common = make_common(lengths, [n >= 512 for n in lengths], bounds)
     group = make_group(layer, config)
     side = group.build_metadata(common)
     assert side._hcu_hisparse_split == (first, tuple(common.query_start_loc_cpu.tolist()[first:]))
@@ -306,7 +307,8 @@ def test_hisparse_mixed_reads_short_rows_before_borrowing_pages(qsa_layer, lengt
     staged = torch.empty(2, 2144, 2, 256, dtype=torch.uint8)
     remap = torch.tensor([[0, 1]], dtype=torch.int32)
 
-    def stage(metadata, first_request, end_request=None):
+    def stage(metadata, first_request, end_request=None, *, seq_bound):
+        assert seq_bound == bounds[first_request]
         assert len(used) == int(first > 0) + first_request - first
         assert (end_request or nr) == first_request + 1
         return staged, staged, remap
@@ -339,3 +341,26 @@ def test_hisparse_mixed_reads_short_rows_before_borrowing_pages(qsa_layer, lengt
     host.tags = torch.empty(1)
     assert host.split_prefill(layer, main, n) is None
     assert not hasattr(group.build_metadata_for_cudagraph_capture(common), "_hcu_hisparse_split")
+
+
+def test_hisparse_short_prefill_ignores_long_decode_bound(qsa_layer):
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    layer, config, state, _, _ = qsa_layer
+    config.additional_config = {"hcu_qwen4_hisparse": {"device_buffer_size": 8256}}
+    config.scheduler_config.max_num_batched_tokens = 16384
+    common = make_common([4, 8192], [False, True], [196608, 16384])
+    side = make_group(layer, config).build_metadata(common)
+    state.side = side
+    common.seq_lens_cpu_upper_bound.fill_(196608)  # MRV2 buffer reuse
+    host = object.__new__(QsaHostCache)
+    host.max_rows = 128
+    host.page = 2176
+    host.tags = torch.empty(32, 2)
+    main = SimpleNamespace(max_seq_len=196608, block_table=torch.empty(2, 91))
+    assert host.split_prefill(layer, main, 8196) == (1, (4, 8196), (16384,))
+    main.block_table = torch.empty(2, 7)
+    assert host.split_prefill(layer, main, 8196) is None
+    main.block_table = torch.empty(2, 91)
+    host.tags = torch.empty(7)
+    assert host.split_prefill(layer, main, 8196) is None

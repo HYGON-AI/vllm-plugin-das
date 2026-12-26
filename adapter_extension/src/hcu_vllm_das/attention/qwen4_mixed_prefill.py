@@ -80,6 +80,11 @@ class HcuMixedPrefillMetadataBuilder(QSAMetadataBuilder):
                 if all(b - a <= 1 + config.num_speculative_tokens
                        for a, b in pairwise(offsets[:first + 1])):
                     metadata._hcu_hisparse_split = (first, tuple(offsets[first:]))
+                    # Snapshot the validated CPU bounds. MRV2 recycles the
+                    # backing tensor, and the device lengths may be shorter.
+                    metadata._hcu_prefill_bounds = tuple(
+                        common_attn_metadata.seq_lens_cpu_upper_bound[first:].tolist()
+                    )
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata):

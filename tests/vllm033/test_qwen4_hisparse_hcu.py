@@ -371,6 +371,29 @@ def test_qwen4_prefill_falls_back_to_mapped_kv(requests, columns):
 
 
 @torch.inference_mode()
+def test_short_prefill_stages_eight_pages_despite_long_decode():
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    page = 2176
+    host = QsaHostCache(4, 8256, 4, device, resident_size=2 * page)
+    host.logical_page = page
+    host.bind(torch.empty((9, 2, 1, 512), device=device, dtype=torch.uint8))
+    host.host.zero_()
+    host.host[8 * page].fill_(37)
+    table = torch.zeros((2, 91), dtype=torch.int32, device=device)
+    table[1, :8] = torch.arange(1, 9, device=device)
+    meta = SimpleNamespace(
+        max_seq_len=196608, block_table=table,
+        seq_lens=torch.tensor([196608, 16384], dtype=torch.int32, device=device),
+    )
+    k, v, remap = host.prefill(meta, 1, seq_bound=16384)
+    assert k.data_ptr() == host.stage.data_ptr()
+    assert remap.shape == (1, 8)
+    assert (k[7, 0] == 37).all() and (v[7, 0] == 37).all()
+
+
+@torch.inference_mode()
 def test_hisparse_long_prefills_share_stage_without_cross_request_reads():
     from flash_attn import sparse_gqa_paged_attn_fp8_func as read
     from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache

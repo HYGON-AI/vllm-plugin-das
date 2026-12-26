@@ -19,6 +19,29 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.cudagraph_utils import (
 )
 
 
+@pytest.mark.parametrize("capture_pending", [True, False])
+def test_hisparse_starts_once_including_eager(worker_seams, capture_pending):
+    layer = object.__new__(provider.qsa.Qwen4ExpQSAAttention)
+    host = Mock()
+    object.__setattr__(layer, "impl", SimpleNamespace(_hcu_hisparse=host))
+    object.__setattr__(layer, "layer_name", "qsa.3")
+    manager = SimpleNamespace(graphs={}, needs_capture=lambda: capture_pending)
+    runner = SimpleNamespace(
+        original_state=(None, None), cudagraph_manager=manager,
+        vllm_config=SimpleNamespace(additional_config={"hcu_qwen4_hisparse": {}}),
+        compilation_config=SimpleNamespace(static_forward_context={"qsa.3": layer}),
+    )
+    GPUModelRunner.gather_batch_req_state(runner, None, True)
+    host.begin_serving.assert_not_called()
+    GPUModelRunner.gather_batch_req_state(runner, None, False)
+    if capture_pending:
+        host.begin_serving.assert_not_called()
+        manager.graphs[4] = object()
+    GPUModelRunner.gather_batch_req_state(runner, None, False)
+    GPUModelRunner.gather_batch_req_state(runner, None, False)
+    host.begin_serving.assert_called_once_with("qsa.3")
+
+
 @pytest.fixture
 def worker_seams(monkeypatch):
     attention = provider.qsa.Qwen4ExpQSAAttention

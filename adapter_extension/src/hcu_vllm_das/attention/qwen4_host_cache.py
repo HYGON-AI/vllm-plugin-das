@@ -5,6 +5,7 @@ import logging
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import BoundedSemaphore
 from types import SimpleNamespace
 
 import torch
@@ -26,6 +27,8 @@ class _GatherReceipt:
     def __init__(self, layer_name):
         self.layer_name = layer_name
         self.reported = False
+        # Allow a final snapshot while a zero-miss prefill is in flight.
+        self.pending = BoundedSemaphore(2)
 
     def finish(self, ready, snapshot):
         try:
@@ -41,6 +44,8 @@ class _GatherReceipt:
                 )
         except Exception:
             logger.exception("Failed to read Qwen4 HiSparse statistics for %s", self.layer_name)
+        finally:
+            self.pending.release()
 
 
 def geometry(config, dtype, options):
@@ -139,23 +144,24 @@ class QsaHostCache:
         receipt = self.receipt
         if reports is None or receipt is None or receipt.reported:
             return
-        if torch.cuda.is_current_stream_capturing():
+        if not receipt.pending.acquire(blocking=False):
             return
-        # Each prefill owns its snapshot. An earlier zero snapshot can still
-        # be in flight when the last prefill observes graph-replayed misses.
-        snapshot = torch.empty_like(self.stats, device="cpu", pin_memory=True)
-        snapshot.copy_(self.stats, non_blocking=True)
-        ready = torch.cuda.current_stream(self.stats.device).record_event()
         try:
+            if torch.cuda.is_current_stream_capturing():
+                receipt.pending.release()
+                return
+            snapshot = torch.empty_like(self.stats, device="cpu", pin_memory=True)
+            snapshot.copy_(self.stats, non_blocking=True)
+            ready = torch.cuda.current_stream(self.stats.device).record_event()
             reports.submit(receipt.finish, ready, snapshot)
-        except (RuntimeError, OSError) as exc:
+        except Exception as exc:
             # submit() can enqueue the pinned snapshot before Thread.start()
             # fails. Drop pending diagnostics and stop retrying across layers.
             _REPORTS = None
             reports.shutdown(wait=False, cancel_futures=True)
             logger.warning(
                 "Disabling Qwen4 HiSparse gather logs in this worker after "
-                "submission failed on %s: %s", receipt.layer_name, exc,
+                "snapshot or submission failed on %s: %s", receipt.layer_name, exc,
             )
 
     def offload_spec(self, spec):
@@ -173,8 +179,7 @@ class QsaHostCache:
         """Reserve staging for a long prompt instead of replicating its width."""
         nr = metadata.block_table.shape[0]
         width = (metadata.max_seq_len + self.page - 1) // self.page
-        if (nr <= 1 or nr * width <= self.tags.numel()
-                or width > min(self.tags.numel(), metadata.block_table.shape[1])):
+        if nr <= 1 or nr * width <= self.tags.numel():
             return None
         side = layer.indexer._metadata()
         if side is None or side[0].num_actual_tokens != n:
@@ -186,16 +191,21 @@ class QsaHostCache:
         if (first + len(offsets) != nr + 1 or offsets[-1] != n
                 or offsets[0] > self.max_rows):
             return None
-        return split
+        bounds = getattr(side[0], "_hcu_prefill_bounds", ())
+        limit = min(self.tags.numel(), metadata.block_table.shape[1]) * self.page
+        if len(bounds) != nr - first or not all(0 < length <= limit for length in bounds):
+            return None
+        return first, offsets, bounds
 
-    def prefill(self, metadata, first_request=0, end_request=None):
+    def prefill(self, metadata, first_request=0, end_request=None, *, seq_bound=None):
         from .qwen4_stage import stage_rows
 
         table = metadata.block_table
         if first_request or end_request is not None:
             table = table[first_request:end_request]
         nr = table.shape[0]
-        width = (metadata.max_seq_len + self.page - 1) // self.page
+        length = metadata.max_seq_len if seq_bound is None else seq_bound
+        width = (length + self.page - 1) // self.page
         # Borrow idle request slots for long prefills. Tags describe physical
         # stage pages, so decode can still check its original fixed layout.
         columns = max(width, self.columns)
