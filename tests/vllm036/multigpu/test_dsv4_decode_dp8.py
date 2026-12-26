@@ -19,18 +19,26 @@ def test_flash_decode_dp8_transport():
     if (os.getenv("LOCAL_WORLD_SIZE") != "8" or os.getenv("WORLD_SIZE") != "8"
             or not torch.version.hip or torch.cuda.device_count() != 8):
         pytest.skip("Requires a dedicated single-node torchrun with eight HCUs")
+    rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(rank)
+    # Use the service entry points before constructing the first DTK buffer.
+    # Importing a prepare/finalize implementation alone bypasses the bridge.
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()
     import deep_ep
     from hcu_vllm_das.moe.channel_fp8_prepare import HcuChannelFP8HTPrepareAndFinalize
     from hcu_vllm_das.moe.dsv4_auto import _FlashDecodeHT, _use_ll
 
-    rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(rank)
     dist.init_process_group("gloo", timeout=timedelta(minutes=3))
     buf = None
     try:
         rdma = deep_ep.Buffer.get_low_latency_rdma_size_hint(1024, 4096, 8, 256)
+        previous = os.environ.get("ROCSHMEM_GDR_DISABLE_XDP")
         buf = deep_ep.Buffer(dist.group.WORLD, num_nvl_bytes=1 << 30, num_rdma_bytes=rdma,
                              low_latency_mode=True, num_qps_per_rank=32, explicitly_destroy=True)
+        assert buf.num_rdma_bytes == rdma
+        assert os.environ.get("ROCSHMEM_GDR_DISABLE_XDP") == previous
         moe = NS(max_num_tokens=1024, hidden_dim=4096, num_experts=256, experts_per_token=6)
         cfg = NS(quant_dtype=torch.float8_e4m3fn, per_act_token_quant=True,
                  per_out_ch_quant=True, block_shape=None, a1_scale=None,

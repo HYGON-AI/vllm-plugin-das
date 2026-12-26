@@ -125,6 +125,12 @@ and tests. Leave archived measurement paths and checksums unchanged.
 Run the dedicated `gfx938-cp2` and `gfx938-dp8` tiers only on allocated
 two- and eight-card hosts. Report all ranks and require nonempty passing JUnit.
 A selector pass does not imply hardware coverage.
+For DeepEP DP8, select each rank's device and load the same vLLM general
+plugins as serving before allocating the buffer. Keep both 1024 and 1025
+tokens and test graph replay after the HT path. Record the native RDMA hint,
+RocSHMEM heap bytes and device XDP capacity on allocation failures. The
+Adapter owns capacity handling. Keep manual XDP overrides out of the default
+test, check the original buffer size and verify the environment after init.
 
 Prefer native Core ownership. For GLM-5.4 compare upstream PRs 77252 and 77220,
 use the platform-selected DSA entry point and name local code HCU. Check for
