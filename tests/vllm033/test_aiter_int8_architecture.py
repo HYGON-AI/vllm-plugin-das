@@ -30,7 +30,10 @@ def _scenario_supported(architecture, drift="value"):
         FusedMoEConfig, FusedMoEParallelConfig, RoutingMethodType,
     )
     from vllm.model_executor.layers.fused_moe.oracle import int8 as oracle
-    from vllm.model_executor.layers.fused_moe.oracle.int8_backend_registry import get_int8_moe_backend
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
+        compressed_tensors_moe_w8a8_int8 as ct,
+    )
+    from hcu_vllm_das.moe.int8_backend_registry import get_int8_moe_backend
 
     assert get_int8_moe_backend('aiter') is None
     config = FusedMoEConfig(num_experts=8, experts_per_token=2, hidden_dim=256,
@@ -75,11 +78,11 @@ def _scenario_supported(architecture, drift="value"):
                 assert type(runner) is minimax_precision.HcuMiniMaxMoERunner
             registered = get_int8_moe_backend('aiter')
             assert registered is not None
-            selected, cls = oracle.select_int8_moe_backend(config)
+            selected, cls = ct.select_int8_moe_backend(config)
             assert selected is registered and cls is HcuAiterInt8Experts
             w13 = torch.zeros((8, 256, 256), dtype=torch.int8)
             w2 = torch.zeros((8, 256, 128), dtype=torch.int8)
-            converted = oracle.convert_to_int8_moe_kernel_format(selected, w13, w2)
+            converted = ct.convert_to_int8_moe_kernel_format(selected, w13, w2)
             assert converted[0] is w13 and converted[1] is w2
             factor = owner.compile_factor()
             assert factor.startswith('int8-asm-v1:' + architecture + ':'), factor
@@ -98,7 +101,7 @@ def _scenario_supported(architecture, drift="value"):
                 properties.return_value = SimpleNamespace(
                     gcnArchName='gfx938' if architecture == 'gfx936' else 'gfx936')
                 with pytest.raises(ValueError):
-                    oracle.select_int8_moe_backend(config)
+                    ct.select_int8_moe_backend(config)
                 from vllm.model_executor.layers.fused_moe.config import int8_w8a8_moe_quant_config
                 quant = int8_w8a8_moe_quant_config(
                     torch.ones((8,256,1)), torch.ones((8,256,1)), None, None,
@@ -122,7 +125,7 @@ def _scenario_supported(architecture, drift="value"):
                     torch.empty((128,1024,1),device='meta'),
                     torch.empty((128,2048,1),device='meta'),None,None,
                     per_act_token_quant=True)
-                assert oracle.select_int8_moe_backend(ep)[1] is HcuAiterInt8Experts
+                assert ct.select_int8_moe_backend(ep)[1] is HcuAiterInt8Experts
                 assert isinstance(HcuAiterInt8Experts(ep,quant),HcuAiterInt8Experts)
                 return dict(architecture=architecture,tp1=selected.value,
                     ep2='admitted')
@@ -138,7 +141,7 @@ def _scenario_supported(architecture, drift="value"):
             with pytest.raises(ExtensionCommitError, match='unhealthy'):
                 owner.check_health()
             with pytest.raises(ExtensionCommitError, match='unhealthy'):
-                oracle.select_int8_moe_backend(config)
+                ct.select_int8_moe_backend(config)
     return dict(architecture=architecture, selected=selected.value, expert=cls.__name__, factor=factor,
         provider_drift_refused=drift)
 
@@ -147,7 +150,7 @@ def _scenario_unsupported():
     from hcu_adapter.extensions import ExtensionContext
     from hcu_adapter.bridges import vllm as host
     from hcu_vllm_das import int8_activation as owner
-    from vllm.model_executor.layers.fused_moe.oracle.int8_backend_registry import get_int8_moe_backend
+    from hcu_vllm_das.moe.int8_backend_registry import get_int8_moe_backend
     context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.36.0',
         requested_capabilities={'hcu-aiter-int8-moe'})
     architectures = ['gfx928', 'gfx92a', 'gfx942', 'gfx938:unknown', None]
@@ -194,7 +197,7 @@ def _scenario_mismatched_provider_architecture():
     from hcu_adapter.extensions import ExtensionContext, ExtensionCommitError
     from hcu_adapter.bridges import vllm as host
     from hcu_vllm_das import int8_activation as owner
-    from vllm.model_executor.layers.fused_moe.oracle.int8_backend_registry import get_int8_moe_backend
+    from hcu_vllm_das.moe.int8_backend_registry import get_int8_moe_backend
     import importlib
     chip = ModuleType('aiter.jit.utils.chip_info')
     chip.get_gfx = lambda: 'gfx936'

@@ -53,7 +53,7 @@ def _scenario(case, error_kind="runtime", activation="required", architecture="g
     )
     from hcu_vllm_das import int8_activation as owner
     from hcu_vllm_das.moe.int8_identity import FrozenFiles
-    from vllm.model_executor.layers.fused_moe.oracle import int8_backend_registry as registry
+    from hcu_vllm_das.moe import int8_backend_registry as registry
 
     calls, rendered = [], []
     parent_pid = os.getpid()

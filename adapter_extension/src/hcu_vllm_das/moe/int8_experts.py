@@ -75,7 +75,7 @@ def config_rejection(config):
         return 'INT8 ASM requires BF16/FP16 inputs'
     if m.activation is not MoEActivation.SILU or not m.is_act_and_mul:
         return 'INT8 ASM currently supports gated SiLU only'
-    if m.has_bias or m.is_lora_enabled or m.apply_router_weight_on_input:
+    if m.has_bias or m.is_lora_enabled or getattr(m, 'apply_router_weight_on_input', False):
         return 'INT8 ASM does not support bias, LoRA or router-weight-on-input'
     p = m.moe_parallel_config
     deepseek_v4 = is_deepseek_v4_clamped_profile(m)
@@ -103,7 +103,7 @@ def config_rejection(config):
         arches = ('gfx936',) if bw1000_qwen or m.num_experts == 192 else ('gfx936', 'gfx938')
         if _device_architecture() not in arches:
             return 'INT8 EP worker architecture is not qualified for this profile'
-    if m.aiter_fmoe_shared_expert_enabled:
+    if getattr(m, 'is_fused_shared_expert_requested', getattr(m, 'aiter_fmoe_shared_expert_enabled', False)):
         return 'INT8 ASM shared expert fusion is not validated'
     if (m.hidden_dim != m.hidden_dim_unpadded
             or m.intermediate_size_per_partition != m.intermediate_size_per_partition_unpadded

@@ -12,6 +12,7 @@ The inherited `tests/vllm033` and `tools/run_v033_ci.py` names identify the orig
 suite. Validate the actual release in installed subprocesses, compare the
 workflow checkout with version.py and keep all existing JUnit and authorization
 checks. The 0.36 image has its own digest variable `HCU_CI_IMAGE_V036`.
+For INT8 test the compressed-tensors consumer with explicit aiter, verify that auto still reaches Core, then replay changed inputs and reloaded weights. Record eager, graph and official Triton errors independently.
 Run CI selection self-tests before source, portable and native tiers. A marked
 case in a mixed file needs both its architecture lane and its pytest marker.
 Record skips, selection errors and unavailable devices separately.

@@ -167,7 +167,7 @@ def test_frozen_identity_reopens_the_path_used_by_the_loader(tmp_path, directory
 
 def test_late_activation_refuses_vendor_config_cache_before_device_work(monkeypatch):
     from types import ModuleType
-    from vllm.model_executor.layers.fused_moe.oracle.int8_backend_registry import get_int8_moe_backend
+    from hcu_vllm_das.moe.int8_backend_registry import get_int8_moe_backend
     module = 'aiter.fused_moe_asm_wna16'
     monkeypatch.setitem(sys.modules, module, ModuleType(module))
     before = get_int8_moe_backend('aiter')
