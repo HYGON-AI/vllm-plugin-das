@@ -14,21 +14,21 @@ PROJECT = Path(__file__).resolve().parents[2] / "adapter_extension"
 LIBRARY = "hcu_vllm_das/parallel/glm54_decode/glm54_decode_fp8.so"
 
 
-@pytest.mark.parametrize("mode", ["no-compiler", "gfx938", "compile-error"])
+@pytest.mark.parametrize("mode", ["no-compiler", "required", "probe-error", "gfx938", "compile-error"])
 def test_glm54_wheel(tmp_path, mode):
     project = tmp_path / "plugin"
     shutil.copytree(PROJECT, project, ignore=shutil.ignore_patterns(
         "build", "dist", "*.egg-info", "*.so", "__pycache__",
     ))
     compiler = tmp_path / "hipcc"
-    if mode != "no-compiler":
+    if mode not in ("no-compiler", "required"):
         compiler.write_text(
             f"#!{sys.executable}\n"
             "from pathlib import Path\n"
             "import sys\n"
             "args = sys.argv[1:]\n"
             "assert '--offload-arch=gfx938' in args\n"
-            "if '-fsyntax-only' in args: sys.exit(0)\n"
+            f"if '-fsyntax-only' in args: sys.exit({int(mode == 'probe-error')})\n"
             "assert '-ffp-contract=off' in args and '-fno-fast-math' in args\n"
             "assert Path('src/hcu_vllm_das/csrc/glm54_decode_fp8.hip').is_file()\n"
             "assert 'src/hcu_vllm_das/csrc/glm54_decode_fp8.hip' in args\n"
@@ -40,8 +40,13 @@ def test_glm54_wheel(tmp_path, mode):
         [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-index",
          "--no-cache-dir", "--no-build-isolation", str(project)],
         cwd=tmp_path, capture_output=True, text=True, timeout=120,
-        env={**os.environ, "HIPCC": str(compiler), "HCU_BUILD_QWEN4_GFX936": "0"},
+        env={**os.environ, "HIPCC": str(compiler), "HCU_BUILD_QWEN4_GFX936": "0",
+             "HCU_REQUIRE_GLM54_GFX938": "0" if mode == "no-compiler" else "1"},
     )
+    if mode in ("required", "probe-error"):
+        assert result.returncode and "gfx938-capable HIP compiler" in result.stderr + result.stdout
+        assert not list(tmp_path.glob("*.whl"))
+        return
     if mode == "compile-error":
         assert result.returncode and "failed HIP build" in result.stderr + result.stdout
         assert not list(tmp_path.glob("*.whl"))
@@ -73,4 +78,25 @@ def test_decode_library_is_package_local(tmp_path, monkeypatch):
         glm54_decode.library_path()
     installed = package / "glm54_decode_fp8.so"
     installed.touch()
-    assert glm54_decode.library_path() == installed.resolve()
+    with pytest.raises(RuntimeError, match="Empty library"):
+        glm54_decode.library_path()
+    installed.write_bytes(b"not a shared library")
+    with pytest.raises(RuntimeError, match="Cannot load"):
+        glm54_decode.library_path()
+
+
+@pytest.mark.parametrize("missing", [None, "first", "second", "first8", "second8", "convert8"])
+def test_decode_symbols(tmp_path, monkeypatch, missing):
+    from hcu_vllm_das.parallel import glm54_decode
+
+    monkeypatch.setattr(glm54_decode, "__file__", str(tmp_path / "__init__.py"))
+    installed = tmp_path / "glm54_decode_fp8.so"
+    source = "".join(f"void {name}(void) {{}}\n" for name in
+                     ("first", "second", "first8", "second8", "convert8") if name != missing)
+    subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", str(installed)],
+                   input=source, text=True, check=True)
+    if missing:
+        with pytest.raises(RuntimeError, match=f"missing symbols {missing}"):
+            glm54_decode.library_path()
+    else:
+        assert glm54_decode.library_path() == installed.resolve()

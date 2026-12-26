@@ -4,7 +4,7 @@
 
 # 组件编译入口（v0.33 adapter extension），本地与 CI 共用。
 # 产物：dist/hcu_vllm_das_plugin-<version>[+hcu.<YYMMDDHHMM>.g<commit6>[.dirty]]-*.whl
-# 纯 Python wheel（py3-none-any），不依赖 DTK/torch/aicc，无需 manylinux 重打。
+# Set HCU_REQUIRE_GLM54_GFX938=1 for the DTK platform wheel.
 set -euo pipefail
 
 usage() {
@@ -26,7 +26,7 @@ done
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PROJECT="$ROOT/adapter_extension"
 
-# ---- 前置检查：python/pip（本组件不依赖 DTK/torch/aicc）----
+# ---- 前置检查：python/pip ----
 PY="${PYTHON:-}"
 if [ -z "$PY" ]; then
     for cand in python3 python; do

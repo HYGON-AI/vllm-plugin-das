@@ -59,6 +59,11 @@ if supports_gfx938():
         depends=[f"{CSRC}/glm54_decode.hip"],
     ))
     commands.update(build_ext=BuildHIP, bdist_wheel=PlatformWheel)
+elif os.environ.get("HCU_REQUIRE_GLM54_GFX938") == "1":
+    raise RuntimeError(
+        "GLM54 Decode requires a gfx938-capable HIP compiler. "
+        f"Check HIPCC={HIPCC!r} and DTK 26.10."
+    )
 
 if os.environ.get("HCU_BUILD_QWEN4_GFX936") == "1":
     from setuptools.command.install_lib import install_lib

@@ -3,7 +3,7 @@
 
 name: hcu-release-pypi
 
-# v0.33 line: the plugin is a pure python wheel built from adapter_extension.
+# v0.33 gfx938 releases include the compiled GLM54 Decode library.
 # .github/scripts/build_hcu_wheel.sh stamps the version at build time
 # (+hcu.<time>.g<commit6>), so the artifact is final and no CIUpload REPAIR
 # post-processing is needed.
@@ -27,8 +27,7 @@ concurrency:
 
 env:
   PYPI_URL: ${{ vars.PYPI_URL }}
-  # wheel 是纯 python，不按 DTK/torch 分版本；这个 token 只决定上传到
-  # nightly 归档的哪个目录（das_nightly/dtk<DTK_VER>）
+  # Match the build container and the nightly archive.
   DTK_VER: "2610"
 
 jobs:
@@ -37,7 +36,7 @@ jobs:
     # 内网 devpi 与镜像仓库只在自托管 runner 可达
     runs-on: hygon-build
     timeout-minutes: 30
-    # 纯 python 构建，不依赖 DTK/GPU；这里只用内网 registry 里现成的镜像固定工具链
+    # Compile with DTK and check the C ABI without running GPU kernels.
     container:
       image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-ubuntu22.04-py3.12
     steps:
@@ -45,9 +44,14 @@ jobs:
         uses: actions/checkout@v4
 
       - name: build wheel
+        env:
+          HCU_REQUIRE_GLM54_GFX938: "1"
         run: |
           bash .github/scripts/build_hcu_wheel.sh
           ls -lh dist/*.whl
+
+      - name: Verify installed gfx938 wheel
+        run: bash .github/scripts/check_glm54_wheel.sh dist/*.whl
 
       - name: publish nightly
         env:

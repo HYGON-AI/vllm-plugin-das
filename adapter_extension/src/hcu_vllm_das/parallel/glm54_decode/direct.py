@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import ctypes as ct
 import torch
-from . import library_path
+from . import load_library
 
 P=ct.c_void_p
 I=ct.c_int
@@ -9,7 +9,7 @@ I=ct.c_int
 class Pages(ct.Structure):
     _fields_=[('main',P),('tail',P),('win',P),('t',I),('n',I)]
 
-lib = ct.CDLL(str(library_path()))
+lib = load_library()
 lib.first.argtypes=[Pages,P,P,P,P]
 lib.second.argtypes=[Pages,P,P,P,P,P]
 
