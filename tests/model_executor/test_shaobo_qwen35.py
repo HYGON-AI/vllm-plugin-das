@@ -548,3 +548,78 @@ def test_prefill_keeps_token_order_and_writes_once(monkeypatch, mixed):
     torch.testing.assert_close(out, expected)
     gather.assert_called_once_with(pool, slots, active)
     scatter.assert_called_once_with(pool, slots, final)
+
+
+@pytest.mark.parametrize("index, expected", [(0, 1), (1, 0)])
+def test_tuned_binding_checks_current_device(runner, monkeypatch, index, expected):
+    monkeypatch.setenv("VLLM_HCU_SHAOBO_QWEN35_FP8", "1")
+    monkeypatch.setenv("VLLM_HCU_SHAOBO_QWEN35_TUNED", "1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    runner.device = torch.device("cuda", index)
+    loader = Mock(return_value=None)
+    monkeypatch.setattr(binding, "load_for_runner", loader)
+    binding.bind_runner(runner)
+    assert loader.call_count == expected
+    assert runner._shaobo_bound
+
+
+@pytest.mark.parametrize("arch", ["gfx946", "gfx9460", "gfx938"])
+def test_tuned_layer_scope_is_bound_to_exact_arch(runner, monkeypatch, arch):
+    monkeypatch.setenv("VLLM_HCU_SHAOBO_QWEN35_FP8", "1")
+    monkeypatch.setenv("VLLM_HCU_SHAOBO_QWEN35_TUNED", "1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: NS(gcnArchName=arch + ":xnack-")
+    )
+    loader = Mock(return_value=Mock())
+    monkeypatch.setattr(binding, "load_for_runner", loader)
+    attn = runner.model.model.layers[3].self_attn
+    stock = attn.forward
+    binding.bind_runner(runner)
+    if arch == "gfx946":
+        loader.assert_called_once()
+        assert runner._shaobo_bound
+        assert hasattr(attn.forward, "__wrapped__")
+    else:
+        loader.assert_not_called()
+        assert attn.forward == stock
+        assert not getattr(runner, "_shaobo_bound", False)
+
+
+@pytest.mark.parametrize(
+    "custom_ops,hcu_enabled,selected_hip,expect_tuned",
+    [
+        (["none", "+quant_fp8"], True, False, False),
+        (["all", "-gemma_rms_norm"], True, True, False),
+        (["all"], False, True, False),
+        (["all"], True, False, False),
+        (["none", "+quant_fp8", "+gemma_rms_norm"], True, True, True),
+    ],
+)
+def test_tuned_norm_respects_vllm_dispatch(
+    runner, monkeypatch, custom_ops, hcu_enabled, selected_hip, expect_tuned
+):
+    from vllm_hcu.model_executor.layers.shaobo_qwen35.tuned import norm
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", str(int(hcu_enabled)))
+    monkeypatch.setenv("VLLM_HCU_SHAOBO_QWEN35_TUNED", "1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(binding, "load_for_runner", Mock(return_value=Mock()))
+    compilation = runner.vllm_config.compilation_config
+    compilation.is_custom_op_enabled = lambda op: (
+        f"-{op}" not in custom_ops if "all" in custom_ops else f"+{op}" in custom_ops
+    )
+    layer = type("HcuGemmaRMSNorm", (torch.nn.Module,), {})()
+    layer.weight = torch.empty(5120, dtype=torch.bfloat16)
+    layer.forward_hip = Mock()
+    original = layer.forward_hip if selected_hip else Mock()
+    layer._forward_method = original
+    runner.model.norm = layer
+    specialize = Mock()
+    monkeypatch.setattr(norm, "specialize", specialize)
+    binding.bind_runner(runner)
+    assert runner._shaobo_bound
+    assert specialize.call_count == int(expect_tuned)
+    assert layer._forward_method is (
+        specialize.return_value if expect_tuned else original
+    )

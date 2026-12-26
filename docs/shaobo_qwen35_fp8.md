@@ -44,3 +44,65 @@ For BS64 set `--max-num-seqs 64 --max-cudagraph-capture-size 256` with MTP3. A f
 Warm up mixed and decode sizes before timing. Compare fixed-length requests at 1, 2, 4, 8, 16, 32 and 64 concurrent sequences. Keep throughput, TTFT, TPOT, draft acceptance and output checks separate from profiler timings.
 
 Report mean and P95 TTFT alongside throughput. The single same-boot BS64 comparison of `71f4da1` and `0f829b2` increased throughput by 11.37% and mean TTFT by 5.55%. Recheck both metrics after changing the dispatch configuration. Order-number extraction and request isolation cover specific behaviors only. For broader accuracy, compare the same held-out generation tasks with the option off and on, using fixed prompts and sampling settings across short and long inputs and multiple batch sizes.
+
+## Optional gfx946 kernels for the 27B model
+
+The additional kernels are disabled at build time and at runtime by default.
+Use the DTK 27.04 build environment with hipcc, hipBLASLt headers and the
+hipBLASLt shared library. Set `ROCM_PATH` to the toolkit root if it differs
+from `/opt/dtk`. Build from the plugin repository root.
+
+```bash
+VLLM_HCU_BUILD_SHAOBO_QWEN35_FP8=1 python3 -m pip wheel . --no-build-isolation --no-deps -w dist
+```
+
+Install the resulting wheel in the worker environment. The build places
+`engine.so` (hipBLASLt projections and four-token recurrence) and `grid.so`
+(interleaved recurrence for 32 and 64 sequences) next to `tuned/runtime.py`.
+Both target gfx946. The generic `hcu_ops` extension keeps its own architecture
+and link options. An explicitly requested native build fails on compiler or
+linker errors.
+
+Enable both switches before starting a new worker.
+
+```bash
+export VLLM_HCU_SHAOBO_QWEN35_FP8=1
+export VLLM_HCU_SHAOBO_QWEN35_TUNED=1
+```
+
+The base eligibility checks above still apply. The additional path requires a
+96-CU gfx946, HIP 7.2.26492, vLLM build `b95ba2`, the dense 27B projection
+dimensions, custom quantized GEMM and `quant_fp8`. Leave the explicit GDN
+decode selector unset and LightOp per-token quantization disabled. Incompatible
+versions, missing libraries or incompatible model dimensions retain the previous
+dispatch. Look for `Enabling tuned gfx946 27B kernels` in the worker log.
+
+- Prefill uses measured FP8 projection plans, including split output columns,
+  per-token quantization, GDN state transfers, causal convolution and AITER
+  chunk launch settings. Causal attention uses segmented KV reads for supported
+  per-tensor FP8 cache layouts with 128-token pages.
+- Decode adds BF16 vocabulary projection plans, packed BA projection,
+  vectorized four-token recurrence, residual RMSNorm and fused QK normalization
+  with rotary embedding. Shared attention and chunk hooks only select these
+  paths inside an eligible layer on its bound device.
+- Warm up measured shapes before graph capture. An unavailable plan or cold
+  capture uses the previous dispatch. Execution errors after launch propagate
+  to the worker to prevent duplicate state updates.
+
+For a source-tree hardware check, build in place and exercise both libraries
+before serving. The tests check column scales across a split, output strides
+and four successive recurrent state updates for small and large batches.
+
+```bash
+VLLM_HCU_BUILD_SHAOBO_QWEN35_FP8=1 python3 setup.py build_ext --inplace
+VLLM_HCU_TEST_SHAOBO_QWEN35_NATIVE=1 python3 -m pytest -q tests/model_executor/test_shaobo_qwen35_native.py
+```
+
+For end-to-end comparison use the same checkpoint, FP8 KV cache, MTP3,
+16,384 scheduled tokens per iteration, 4,096 input and 1,024 output tokens
+across BS 1, 2, 4, 8, 16, 32 and 64. Check outputs, TTFT, TPOT and throughput
+with the additional switch off and on. Run profiling separately.
+
+To roll back only the additional kernels, unset
+`VLLM_HCU_SHAOBO_QWEN35_TUNED` and restart the worker. Unset both runtime
+switches to disable the entire Shaobo path.
