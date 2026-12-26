@@ -6,6 +6,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -344,6 +345,9 @@ def test_opt_in_patch_preserves_default_and_is_idempotent(monkeypatch):
     fake = ModuleType("vllm_hcu.model_executor.layers.fused_moe.megamoe_runtime")
     fake.select_method = lambda *args: "mega"
     monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    standard = ModuleType("vllm_hcu.model_executor.layers.fused_moe.deepgemm_megamoe")
+    standard.select_method = lambda *args: None
+    monkeypatch.setitem(sys.modules, standard.__name__, standard)
     monkeypatch.setenv("VLLM_HCU_USE_MEGAMOE", "1")
     # A stale legacy variable must not override explicit backend selection.
     for backend in ("auto", "triton", "aiter", "deep_gemm"):
@@ -355,13 +359,204 @@ def test_opt_in_patch_preserves_default_and_is_idempotent(monkeypatch):
     mega = NS(moe_backend="deep_gemm_mega_moe")
     assert instance._get_quant_method("model.layers.0.experts", None, mega) == "mega"
     fake.select_method = lambda *args: None
-    with pytest.raises(ValueError, match="DeepSeek-V4"):
+    with pytest.raises(ValueError, match="Channel-FP8"):
         instance._get_quant_method("model.layers.0.experts", None, mega)
+    standard.select_method = lambda *args: "standard-api"
+    assert instance._get_quant_method("model.layers.0.experts", None, mega) == "standard-api"
     assert instance._get_quant_method(
         "model.layers.0.experts", None, NS(moe_backend="auto")) == "existing"
     RoutedExperts._get_quant_method = lambda *args: None
     with pytest.raises(RuntimeError, match="stale"):
         patch.apply_to_module(module)
+
+
+@pytest.fixture
+def megamoe_hook(monkeypatch, request):
+    """Exercise the patched RoutedExperts entry and both real selectors."""
+    from vllm_hcu.patch.worker.core_fix import patch_deepseek_v4_megamoe as patch
+
+    # Import the real hook before the isolated runtime fixture stubs vLLM.
+    runtime = request.getfixturevalue("runtime")
+    config, moe, layer = valid_config()
+    monkeypatch.setattr(runtime, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(sys.modules["vllm.config"], "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(sys.modules["vllm.distributed"], "get_tp_group", lambda: None, raising=False)
+    package = "vllm_hcu.model_executor.layers.fused_moe"
+    monkeypatch.setitem(sys.modules, f"{package}.megamoe_runtime", runtime)
+    standard = load_file(monkeypatch, f"{package}.deepgemm_megamoe",
+                         "vllm_hcu/model_executor/layers/fused_moe/deepgemm_megamoe.py")
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=Mock()))
+
+    class RoutedExperts:
+        def _get_quant_method(self, prefix, quant_config, moe_config):
+            pytest.fail("Explicit MegaMoE must be handled by the HCU selectors")
+
+    target = ModuleType(patch.TARGET_MODULE)
+    target.RoutedExperts = RoutedExperts
+    patch.apply_to_module(target)
+    owner = RoutedExperts()
+    owner.__dict__.update(vars(layer), layer_name="model.layers.0.ffn.experts")
+    utils = ModuleType("vllm.model_executor.layers.quantization.compressed_tensors.utils")
+    utils.should_ignore_layer = lambda *args, **kwargs: False
+    monkeypatch.setitem(sys.modules, utils.__name__, utils)
+    ct = ModuleType("compressed_tensors.quantization")
+    ct.QuantizationStrategy = NS(CHANNEL="channel", TOKEN="token")
+    monkeypatch.setitem(sys.modules, ct.__name__, ct)
+    scheme = dict(weights=NS(num_bits=8, strategy="channel", symmetric=True, dynamic=False),
+                  input_activations=NS(num_bits=8, strategy="token", symmetric=True, dynamic=True))
+    quant = NS(get_name=lambda: "compressed-tensors", ignore=[], packed_modules_mapping={},
+               _add_fused_moe_to_target_scheme_map=lambda: None,
+               get_scheme_dict=lambda *args: scheme, _is_fp8_w8a8=lambda *args: True)
+    return NS(config=config, moe=moe, owner=owner, quant=quant,
+              runtime=runtime, standard=standard)
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v4_dspark", "step5"])
+@pytest.mark.parametrize("role", [None, "kv_consumer"])
+def test_channel_fp8_hook_reports_legacy_deepgemm_at_selection(
+    monkeypatch, megamoe_hook, model_type, role,
+):
+    hook = megamoe_hook
+    hook.config.model_config.hf_config.model_type = model_type
+    if role:
+        hook.config.kv_transfer_config = NS(kv_role=role)
+    monkeypatch.setitem(sys.modules, "deepgemm", ModuleType("deepgemm"))
+    monkeypatch.delitem(sys.modules, "deepgemm.mega", raising=False)
+    with pytest.raises(RuntimeError, match=r"deep_gemm_mega_moe.*deepgemm\.mega.*Install") as exc:
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+    assert isinstance(exc.value.__cause__, ImportError)
+
+
+def test_channel_fp8_hook_reports_incomplete_mega_api(monkeypatch, megamoe_hook):
+    hook = megamoe_hook
+    monkeypatch.setitem(sys.modules, "deepgemm", NS(mega=Mock(fp8_mega_moe=None)))
+    with pytest.raises(RuntimeError, match=r"fp8_mega_moe"):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+
+
+@pytest.mark.parametrize("pcp,role", [(8, None), (1, "kv_producer")])
+def test_standalone_hook_does_not_require_deepgemm_mega(
+    monkeypatch, megamoe_hook, pcp, role,
+):
+    hook = megamoe_hook
+    hook.moe.pcp_size = pcp
+    hook.config.kv_transfer_config = NS(kv_role=role) if role else None
+    monkeypatch.setitem(sys.modules, "deepgemm", None)
+    method = hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+    assert isinstance(method, hook.runtime.HcuMegaMoEMethod)
+    assert method._backend(1) == "normal"
+
+
+@pytest.mark.parametrize("source", ["owner", "moe"])
+@pytest.mark.parametrize("parameter,value", [
+    ("swiglu_alpha", 2.0), ("swiglu_beta", 3.0), ("swiglu_beta", 0.0),
+])
+def test_channel_fp8_hook_rejects_parameterized_swiglu(
+    megamoe_hook, source, parameter, value,
+):
+    hook = megamoe_hook
+    hook.owner.swiglu_alpha = hook.owner.swiglu_beta = None
+    setattr(getattr(hook, source), parameter, value)
+    with pytest.raises(ValueError, match=parameter):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+
+
+@pytest.mark.parametrize("cpu_gb,group_size", [(1, 0), (0, 2)])
+def test_channel_fp8_hook_rejects_weight_offload(megamoe_hook, cpu_gb, group_size):
+    hook = megamoe_hook
+    hook.config.offload_config = NS(
+        uva=NS(cpu_offload_gb=cpu_gb), prefetch=NS(offload_group_size=group_size),
+    )
+    with pytest.raises(ValueError, match="weight offloading"):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+
+
+def test_channel_fp8_hook_rejects_sleep_mode(megamoe_hook):
+    hook = megamoe_hook
+    hook.config.model_config.enable_sleep_mode = True
+    with pytest.raises(ValueError, match="sleep mode"):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+
+
+@pytest.mark.parametrize("activation", ["swiglustep", "swiglu_step"])
+def test_swiglustep_rejects_input_only_clamp_before_packing(megamoe_hook, activation):
+    hook = megamoe_hook
+    hook.moe.activation = NS(value=activation)
+    hook.owner.swiglu_alpha = hook.owner.swiglu_beta = None
+    hook.moe.swiglu_alpha = hook.moe.swiglu_beta = None
+    mega = sys.modules["deepgemm"].mega
+    mega.fp8_mega_moe = lambda *, activation_clamp: None
+    with pytest.raises(RuntimeError, match="clamp_after_silu"):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+    mega.transform_weights_for_mega_moe.assert_not_called()
+
+
+def test_channel_fp8_hook_keeps_intrinsic_swiglustep_clamp(megamoe_hook):
+    hook = megamoe_hook
+    hook.config.model_config.hf_config.model_type = "step5"
+    sys.modules["deepgemm"].mega.fp8_mega_moe = lambda *, clamp_after_silu: None
+    hook.moe.activation = NS(value="swiglustep")
+    hook.moe.experts_per_token = 8
+    hook.moe.hidden_dim = 4096
+    hook.moe.intermediate_size_per_partition = 1536
+    hook.owner.swiglu_limit = hook.moe.swiglu_limit = None
+    hook.owner.swiglu_alpha = hook.owner.swiglu_beta = None
+    hook.moe.swiglu_alpha = hook.moe.swiglu_beta = None
+    method = hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+    assert isinstance(method, hook.standard.DeepGemmMegaMoEMethod)
+    assert hook.standard.activation_clamp(method.moe, hook.owner) == 7.0
+    # A valid pair32 shape for ordinary SiLU need not support SWIGLUSTEP.
+    hook.moe.experts_per_token = 6
+    hook.moe.hidden_dim = 5120
+    hook.moe.intermediate_size_per_partition = 2304
+    with pytest.raises(ValueError, match="topk, hidden, intermediate"):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+    hook.moe.activation = NS(value="silu")
+    hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v4_dspark"])
+@pytest.mark.parametrize("quant_name", [
+    "compressed-tensors", "slimquant_compressed_tensors_marlin", "slimquant_w4a8",
+])
+def test_pcp_hook_preserves_standalone_normal_backend(
+    monkeypatch, megamoe_hook, model_type, quant_name,
+):
+    hook = megamoe_hook
+    owner, moe, quant = hook.owner, hook.moe, hook.quant
+    hook.config.model_config.hf_config.model_type = model_type
+    moe.pcp_size = 8
+    quant.get_name = lambda: quant_name
+    monkeypatch.setenv("MEGAMOE_HCU_BACKEND", "ll")
+
+    method = owner._get_quant_method(owner.layer_name, quant, moe)
+    assert isinstance(method, hook.runtime.HcuMegaMoEMethod)
+    assert method.quant_mode == ("int8" if quant_name == "slimquant_w4a8" else "fp8")
+    assert method._backend(1) == "normal"
+    moe.dp_size = 2
+    with pytest.raises(ValueError, match="PCP requires DP1"):
+        owner._get_quant_method(owner.layer_name, quant, moe)
+    if quant_name != "slimquant_w4a8":
+        moe.dp_size, moe.pcp_size = 1, 1
+        assert isinstance(owner._get_quant_method(owner.layer_name, quant, moe),
+                          hook.standard.DeepGemmMegaMoEMethod)
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v4_dspark"])
+def test_prefill_only_hook_preserves_standalone_normal_backend(
+    monkeypatch, megamoe_hook, model_type,
+):
+    hook = megamoe_hook
+    hook.config.model_config.hf_config.model_type = model_type
+    hook.config.kv_transfer_config = NS(kv_role="kv_producer")
+    monkeypatch.setenv("MEGAMOE_HCU_BACKEND", "ll")
+    select = hook.owner._get_quant_method
+    method = select(hook.owner.layer_name, hook.quant, hook.moe)
+    assert isinstance(method, hook.runtime.HcuMegaMoEMethod)
+    assert method._backend(1) == "normal"
+    hook.config.kv_transfer_config.kv_role = "kv_consumer"
+    assert isinstance(select(hook.owner.layer_name, hook.quant, hook.moe),
+                      hook.standard.DeepGemmMegaMoEMethod)
 
 
 def test_runner_avoids_duplicate_collectives_for_megamoe():
@@ -468,8 +663,8 @@ def test_selects_channel_fp8_and_rejects_mismatched_projections(runtime, monkeyp
     config, moe, layer = valid_config()
     layer.layer_name = "model.layers.0.ffn.experts"
     monkeypatch.setattr(runtime, "get_current_vllm_config", lambda: config)
-    weight = NS(strategy=Strategy.CHANNEL, symmetric=True, dynamic=False)
-    activation = NS(strategy=Strategy.TOKEN, dynamic=True, symmetric=True)
+    weight = NS(num_bits=8, strategy=Strategy.CHANNEL, symmetric=True, dynamic=False)
+    activation = NS(num_bits=8, strategy=Strategy.TOKEN, dynamic=True, symmetric=True)
     scheme = {"weights": weight, "input_activations": activation}
     names = []
     def get_scheme(layer, name):
@@ -480,16 +675,30 @@ def test_selects_channel_fp8_and_rejects_mismatched_projections(runtime, monkeyp
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
     quant = NS(get_name=lambda: "compressed-tensors", ignore=[], packed_modules_mapping={},
                _add_fused_moe_to_target_scheme_map=lambda: None,
-               get_scheme_dict=get_scheme, _is_fp8_w8a8=lambda *args: True)
+               target_scheme_map={"Linear": scheme}, get_scheme_dict=get_scheme, _is_fp8_w8a8=lambda *args: True)
     method = runtime.select_method(layer, quant, moe)
     assert method.quant_mode == "fp8" and method.weight_quant is weight
     assert set(names) == {layer.layer_name+f".0.{p}_proj" for p in ("gate", "up", "down")}
     activation.dynamic = False
     with pytest.raises(ValueError, match="Channel-FP8"):
         runtime.select_method(layer, quant, moe)
+    activation.dynamic = True
     quant.get_scheme_dict = lambda layer, name: scheme if "gate" in name else None
     with pytest.raises(ValueError, match="matching"):
         runtime.select_method(layer, quant, moe)
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_channel_fp8_hook_checks_remote_expert_override(megamoe_hook, role):
+    hook = megamoe_hook
+    hook.config.kv_transfer_config = NS(kv_role=role)
+    name = hook.owner.layer_name + ".255.up_proj"
+    default = hook.quant.get_scheme_dict(hook.owner, name)
+    override = dict(default, weights=NS(num_bits=4, strategy="channel", symmetric=True, dynamic=False))
+    hook.quant.target_scheme_map = {"Linear": default, name: override}
+    hook.quant.get_scheme_dict = lambda layer, key: override if key == name else default
+    with pytest.raises(ValueError, match=r"experts\.255\.up_proj"):
+        hook.owner._get_quant_method(hook.owner.layer_name, hook.quant, hook.moe)
 
 
 def test_fp8_graph_has_fixed_workspace_and_updates_token_count(runtime, monkeypatch):

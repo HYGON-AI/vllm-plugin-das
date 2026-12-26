@@ -49,6 +49,7 @@ def _scheduler(mooncake_module, *, role: str):
     scheduler._dispatched_pulls = OrderedDict()
     scheduler._queued_pulls = {}
     scheduler._is_hma_required = False
+    scheduler._needs_step5_aux = False
     scheduler._has_mamba = False
     scheduler.blocks_per_sw = []
     return scheduler

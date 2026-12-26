@@ -49,13 +49,18 @@ import inspect
 import os
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
+from weakref import WeakValueDictionary
 
 import torch
 import torch.nn.functional as F
 import numpy as np
 from torch import nn
 
-from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode, VllmConfig, get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
+from vllm_hcu.runtime_compat.step5 import is_step5_pd_config
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm_hcu.model_executor.layers.step4_dsa_kernels import (
@@ -109,8 +114,9 @@ STEP4_DSA_INDEX_OP = "vllm::step4_dsa_index"
 
 # Every Step4Indexer on this rank, keyed by the name of the attention layer it
 # feeds. The custom op below can only be handed tensors and strings, so the
-# object itself has to be looked up rather than passed.
-_INDEXERS: dict[str, "Step4Indexer"] = {}
+# object itself has to be looked up rather than passed. The attention layer
+# owns the indexer. The registry must not pin its model or KV state on unload.
+_INDEXERS: WeakValueDictionary[str, "Step4Indexer"] = WeakValueDictionary()
 
 # Bootstrap/debug switch, see the module docstring. Selecting every region makes
 # DSA mathematically equal to full causal attention, at the cost of a
@@ -1882,6 +1888,7 @@ class Step4DSAImpl(AttentionImpl[Step4DSAMetadata]):
         self.num_kv_heads = num_kv_heads if num_kv_heads is not None else num_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.attn_type = attn_type
+        self._step5_pd = is_step5_pd_config(get_current_vllm_config_or_none())
 
         if BOLTOPS_STAGES:
             stages = _boltops_attention()
@@ -1922,6 +1929,8 @@ class Step4DSAImpl(AttentionImpl[Step4DSAMetadata]):
         slot_mapping: torch.Tensor,
         k_scale: float = 1.0,
         v_scale: float = 1.0,
+        attn_metadata: Step4DSAMetadata | None = None,
+        allow_paged_bridge: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Scatter K/V into the paged cache and return the flattened views.
 
@@ -1971,6 +1980,14 @@ class Step4DSAImpl(AttentionImpl[Step4DSAMetadata]):
                 if kv_cache.dtype == torch.uint8
                 else kv_cache
             )
+            if allow_paged_bridge and base.stride(0) != block_size * base.stride(2):
+                from vllm_hcu.model_executor.layers.step5_paged_kv import (
+                    write_paged_kv_and_get_flat,
+                )
+                return write_paged_kv_and_get_flat(
+                    kv_cache, key, value, slot_mapping, k_scale, v_scale,
+                    metadata=attn_metadata,
+                )
             sizes = (num_blocks * block_size, num_kv_heads, head_size)
             strides = (base.stride(2), base.stride(1), 1)
             k_flat = base.as_strided(sizes, strides)
@@ -2024,6 +2041,8 @@ class Step4DSAImpl(AttentionImpl[Step4DSAMetadata]):
             attn_metadata.slot_mapping,
             k_scale,
             v_scale,
+            attn_metadata=attn_metadata,
+            allow_paged_bridge=getattr(self, "_step5_pd", False),
         )
 
         plan = getattr(layer, "step4_sparse_plan", None)
@@ -2487,6 +2506,10 @@ class Step4PendingTable:
         self._row_of_slot: dict[int, int] = {}
         self._slot_of_row: list[int] = [-1] * capacity
         self._touched: list[int] = [-1] * capacity
+        # An asynchronous PD import may wait across many decode iterations.
+        # Its destination cannot be recycled until the request consumes it,
+        # or a cancelled import's DMA has completed.
+        self._reservations: dict[int, object] = {}
         self.step = 0
 
     def begin_step(self) -> None:
@@ -2503,6 +2526,7 @@ class Step4PendingTable:
                 f"so this fails loudly rather than silently attending to noise."
             )
         self._touched[row] = self.step
+        self._reservations.pop(slot, None)
         return row
 
     def acquire(self, slot: int) -> int:
@@ -2513,9 +2537,28 @@ class Step4PendingTable:
             self._row_of_slot[slot] = row
             self._slot_of_row[row] = slot
         self._touched[row] = self.step
+        self._reservations.pop(slot, None)
         return row
 
+    def reserve(self, slot: int, owner: object) -> int:
+        previous = self._reservations.get(slot)
+        if previous is not None and previous is not owner:
+            raise RuntimeError("Step5 PD pending slot is reserved by another import")
+        row = self.acquire(slot)
+        self._reservations[slot] = owner
+        return row
+
+    def is_reserved(self, slot: int, owner: object) -> bool:
+        return self._reservations.get(slot) is owner
+
+    def release_reservation(self, slot: int, owner: object) -> None:
+        if self.is_reserved(slot, owner):
+            self._reservations.pop(slot)
+            self.release(slot)
+
     def release(self, slot: int) -> None:
+        if slot in self._reservations:
+            return
         row = self._row_of_slot.pop(slot, None)
         if row is not None:
             self._slot_of_row[row] = -1
@@ -2532,6 +2575,8 @@ class Step4PendingTable:
         Rows retired in the previous step retain their normal age until the
         next schedule has had a chance to protect a speculative rollback.
         """
+        if slot in self._reservations:
+            return
         row = self._row_of_slot.get(slot)
         if row is not None:
             self._touched[row] = self.step - (1 << 40)
@@ -2544,6 +2589,8 @@ class Step4PendingTable:
         fresh_retired = self.step - 1 - (1 << 40)
         oldest_row, oldest_step = -1, self.step
         for row in range(self.capacity):
+            if self._slot_of_row[row] in self._reservations:
+                continue
             if self._slot_of_row[row] < 0:
                 return row
             touched = self._touched[row]
@@ -2825,6 +2872,7 @@ class Step4DSAState:
     # -- allocation -------------------------------------------------------
 
     def ensure_allocated(self, kv_cache: torch.Tensor, device: torch.device) -> None:
+        """Allocate locally. Dummy DP forwards may skip this method entirely."""
         if self.summary is not None:
             return
         if torch.cuda.is_current_stream_capturing():
@@ -4141,6 +4189,9 @@ class Step4Indexer:
         index_q, index_k, index_z, weights = self._project(
             hidden_states[:num_tokens], positions[:num_tokens], num_tokens
         )
+        pd_capture = getattr(state, "_pd_aux_capture", None)
+        if pd_capture is not None:
+            pd_capture(self, md, sched, index_k, index_z)
         self._update_summaries(sched, index_k, index_z)
         prefill_logits, decode_logits, width = self._score(md, sched, index_q, weights)
 
@@ -4270,6 +4321,49 @@ class Step4Indexer:
         logger.info_once("DSA indexer: q/k/z/w projections merged into one GEMM")
         return merged
 
+    def _cast_sources(self) -> tuple[torch.Tensor, ...]:
+        owner = self.owner
+        return (
+            owner.sparse_indexer_q_norm.weight,
+            owner.sparse_indexer_k_norm.weight,
+            owner.sparse_indexer_k_norm.bias,
+            owner.sparse_indexer_w.weight,
+        )
+
+    @torch.inference_mode()
+    def refresh_weight_caches(self) -> None:
+        """Update graph-visible tensors after the loader restores Parameters."""
+        cached = getattr(self, "_param_cache", None)
+        merged = getattr(self, "_merged_w", None)
+        if cached is None and merged is None:
+            return
+
+        def refresh(dst, src):
+            if dst.shape != src.shape or dst.device != src.device:
+                raise RuntimeError("Step5 DSA weight reload changed the cache layout")
+            if not dst.is_set_to(src):
+                dst.copy_(src)
+
+        if cached is not None:
+            (dtype, *_), casts = cached
+            sources = self._cast_sources()
+            for dst, src in zip(casts, sources):
+                refresh(dst, src)
+            # In-place writes preserve data_ptr and can bypass version counters.
+            # Rebinding a source must also leave existing graph views valid.
+            self._param_cache = ((dtype, *(t.data_ptr() for t in sources)), casts)
+        if merged is not None:
+            owner = self.owner
+            projections = (
+                owner.sparse_indexer_q.weight,
+                owner.sparse_indexer_k.weight,
+                owner.sparse_indexer_z.weight,
+                owner.sparse_indexer_w.weight,
+            )
+            # Q/K/Z normally alias these rows. W is a rounded FP32 copy.
+            for dst, src in zip(merged.split([p.shape[0] for p in projections]), projections):
+                refresh(dst, src)
+
     def _cast_params(
         self, dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -4280,13 +4374,7 @@ class Step4Indexer:
         the source storage so a re-bound parameter is picked up; a cast made
         during graph capture is not kept, since it lives in the graph's pool.
         """
-        owner = self.owner
-        sources = (
-            owner.sparse_indexer_q_norm.weight,
-            owner.sparse_indexer_k_norm.weight,
-            owner.sparse_indexer_k_norm.bias,
-            owner.sparse_indexer_w.weight,
-        )
+        sources = self._cast_sources()
         key = (dtype,) + tuple(t.data_ptr() for t in sources)
         cached = getattr(self, "_param_cache", None)
         if cached is not None and cached[0] == key:
@@ -4601,11 +4689,14 @@ class Step4Indexer:
                 if PREFILL_FP8_INDEXER and not DENSE_EQUIV and INDEXER_Q_CHUNK == 0
                 else torch.zeros
             )
-            prefill_logits = alloc(
-                (groups * num_prefill_tokens, max(width_prefill, 1)),
-                dtype=torch.float32,
-                device=device,
-            )
+            shape = (groups * num_prefill_tokens, max(width_prefill, 1))
+            workspace = getattr(state, "_pd_prefill_workspace", None)
+            if workspace is None:
+                prefill_logits = alloc(shape, dtype=torch.float32, device=device)
+            else:
+                prefill_logits = workspace.get(
+                    *shape, device=device, zero=alloc is torch.zeros,
+                )
         if DENSE_EQUIV:
             # All-zero scores plus topk >= every row's region count selects
             # every visible region, which makes DSA exactly full causal

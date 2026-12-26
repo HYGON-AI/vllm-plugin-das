@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU policy regressions for Step5 placement and DSA performance options."""
 
+import __future__
 import ast
 import os
 from pathlib import Path
@@ -12,6 +13,74 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / "vllm_hcu/models/step5_text.py"
 DSA = ROOT / "vllm_hcu/model_executor/layers/step4_dsa.py"
+
+
+@pytest.mark.parametrize("cpu_gb,group_size,wrapped", [
+    (0, 1, True), (1, 0, True), (0, 0, True),
+    (0, 1, False), (1, 0, False), (0, 0, False),
+])
+def test_decode_producers_preserve_offload_forward_wrappers(
+    monkeypatch, cpu_gb, group_size, wrapped,
+):
+    import torch
+    from vllm_hcu.platforms import envs as henvs
+    from vllm_hcu.runtime_compat.weight_offload import weight_offloading_enabled
+
+    monkeypatch.setenv("VLLM_HCU_STEP5_DECODE_PRODUCERS", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    tree = ast.parse(MODEL.read_text(encoding="utf-8"))
+    model = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Step5Model")
+    methods = {n.name: n for n in model.body if isinstance(n, ast.FunctionDef)}
+    gate = next(n for n in methods["__init__"].body if isinstance(n, ast.Assign)
+                and ast.unparse(n.targets[0]) == "self.decode_fused_producers")
+    calls = []
+    contributions = {45: 1, 91: 2}
+    slot = [1]
+
+    class Layer:
+        def __init__(self, index):
+            self.index = index
+            if wrapped and index in (45, 91):
+                self.forward = self.prefetch
+
+        def __call__(self, positions, hidden):
+            return self.forward(positions, hidden)
+
+        def forward(self, positions, hidden):
+            return hidden + contributions.get(self.index, 0)
+
+        def prefetch(self, positions, hidden):
+            calls.append(("wait", self.index))
+            result = hidden + slot[0]
+            calls.append(("start", self.index))
+            slot[0] = 2
+            return result
+
+        def forward_with_pending(self, positions, pending, residual):
+            delta = contributions.get(self.index, 0)
+            if wrapped and self.index in contributions:
+                delta = slot[0]
+            return torch.tensor(delta), residual if pending is None else residual + pending
+
+    owner = SimpleNamespace(fp32_residual_connection=True, compute_dtype=torch.bfloat16,
+                            start_layer=0, end_layer=92, layers=[Layer(i) for i in range(92)])
+    cfg = SimpleNamespace(compilation_config=SimpleNamespace(backend="eager"),
+                          offload_config=SimpleNamespace(
+                              uva=SimpleNamespace(cpu_offload_gb=cpu_gb),
+                              prefetch=SimpleNamespace(offload_group_size=group_size)))
+    namespace = dict(self=owner, vllm_config=cfg, torch=torch, os=os, henvs=henvs,
+                     weight_offloading_enabled=weight_offloading_enabled,
+                     config=SimpleNamespace(hidden_size=4096, num_hidden_layers=92),
+                     FP8_DENSE=True, get_pp_group=lambda: SimpleNamespace(
+                         is_first_rank=True, is_last_rank=True))
+    methods["forward"].decorator_list = []
+    module = ast.Module(body=[gate, methods["forward"]], type_ignores=[])
+    exec(compile(module, str(MODEL), "exec", flags=__future__.annotations.compiler_flag), namespace)
+    result = namespace["forward"](owner, None, None, inputs_embeds=torch.tensor(0.))
+    assert result.item() == 3
+    assert owner.decode_fused_producers is (not (wrapped or cpu_gb or group_size))
+    assert calls == ([("wait", 45), ("start", 45), ("wait", 91), ("start", 91)]
+                     if wrapped else [])
 
 
 def _policy(path, names, *, environ=None):
