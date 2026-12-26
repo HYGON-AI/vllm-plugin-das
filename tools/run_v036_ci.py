@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_TESTS = ['tests/vllm036/test_qwq_source_contract.py',
+                'tests/vllm036/test_ci_release_version.py',
                 'tests/vllm036/test_vllm_036_contract.py',
                 'tests/vllm036/test_e4m3_scale_fixture.py',
                 'tests/vllm036/test_package_boundary.py',

@@ -7,6 +7,8 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+Read [the release ownership and acceptance guide](../../docs/validation/hcu-release-upgrade.md) before porting model code.
+
 Keep one release map for each active minor version. Derive CI paths and job
 names from its release, including selector, candidate image, Dockerfile, runner
 and tests. Leave archived measurement paths and checksums unchanged.

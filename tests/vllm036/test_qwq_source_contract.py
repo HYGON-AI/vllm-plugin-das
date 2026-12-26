@@ -48,7 +48,7 @@ def test_published_validation_evidence_excludes_private_paths_and_addresses():
     from pathlib import Path
     import re
 
-    folder = Path(__file__).resolve().parents[2] / "docs/validation/qwq32b-v036"
+    folder = Path(__file__).resolve().parents[2] / "docs/validation/qwq32b-v033"
     paths = list(folder.rglob("*"))
     assert any(path.name == "startup.log" for path in paths)
     private_path = re.compile(r"/(?:public\d*|home|root|tmp)/")
