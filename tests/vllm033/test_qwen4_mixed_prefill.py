@@ -383,10 +383,7 @@ def test_hisparse_staging_is_independent_of_g12(qsa_layer, query, context):
     assert not used[1][5].any() and torch.equal(q, out)
 
 
-@pytest.mark.parametrize("tail_first,pages", [(True, 64), (False, 64), (True, 192)])
-def test_hisparse_prefix_tail_skips_staging_only_for_that_request(
-    qsa_layer, monkeypatch, tail_first, pages,
-):
+def run_hisparse_mixed_batch(qsa_layer, monkeypatch, queries, contexts, pages):
     from unittest.mock import Mock
 
     from hcu_vllm_das.attention import qwen4_stage
@@ -396,11 +393,9 @@ def test_hisparse_prefix_tail_skips_staging_only_for_that_request(
     if config.cache_config.cache_dtype != "fp8_e5m2":
         pytest.skip("Qwen4 HiSparse uses E5M2")
     config.additional_config = {"hcu_qwen4_hisparse": {"device_buffer_size": 8256}}
-    # One decode, one prefix hit plus eight new tokens and a regular prompt.
-    queries, contexts = ([8, 511], [130568, 8192]) if tail_first else ([511, 8], [8192, 130568])
-    common = make_common([4, *queries], [False, True, True], [131072, *contexts])
+    common = make_common(queries, [False] + [True] * (len(queries) - 1), contexts)
     state.side = make_group(layer, config).build_metadata(common)
-    common.seq_lens_cpu_upper_bound.fill_(131072)
+    common.seq_lens_cpu_upper_bound.fill_(max(contexts))
     host = layer.impl._hcu_hisparse = object.__new__(QsaHostCache)
     host.max_rows, host.rows_per_request = 128, 4
     host.page, host.resident_size, host.columns = 2176, 4352, 2
@@ -418,20 +413,57 @@ def test_hisparse_prefix_tail_skips_staging_only_for_that_request(
     copy = Mock()
     monkeypatch.setattr(qwen4_stage, "stage_rows", copy)
     n = common.num_actual_tokens
-    table = torch.arange(3 * 61, dtype=torch.int32).view(3, 61)
-    main = SimpleNamespace(num_actual_tokens=n, max_seq_len=131072, max_query_len=511,
+    width = (max(contexts) + host.page - 1) // host.page
+    table = torch.arange(len(queries) * width, dtype=torch.int32).view(len(queries), width)
+    main = SimpleNamespace(num_actual_tokens=n, max_seq_len=max(contexts), max_query_len=max(queries),
                            block_table=table, seq_lens=common.seq_lens)
     layer.topk_indices_buffer = torch.zeros((n, 2051), dtype=torch.int32)
     q = torch.arange(n)[:, None, None].expand(-1, 16, 256)
     out = torch.empty_like(q)
     descriptor = torch.empty(6, 2, 1, 512, dtype=torch.uint8)
     forward(layer.impl, layer, q, None, None, descriptor, main, out, state.side.token_to_req)
+    assert torch.equal(out, q)
+    return host, used, copy, table
+
+
+@pytest.mark.parametrize(
+    "decode_length,staged_pages",
+    [(32640, 30), (32641, 31), (32768, 31), (34816, 31), (34817, 15)],
+)
+def test_hisparse_does_not_pair_maxima_from_different_requests(
+    qsa_layer, monkeypatch, decode_length, staged_pages,
+):
+    # The decode owns max_seq_len. Only the three five-page prompts have
+    # 16 query rows. At 17 columns the batch no longer fits the 64-page pool.
+    host, used, copy, _ = run_hisparse_mixed_batch(
+        qsa_layer, monkeypatch, [4, 16, 16, 16], [decode_length, 10240, 10240, 10240], 64,
+    )
+    host.mapped_views.assert_not_called()
+    if decode_length <= 34816:
+        copy.assert_called_once()
+        assert copy.call_args.args[2].shape[0] == 4
+    else:
+        assert [call[0].shape[0] for call in used] == [4, 16, 16, 16]
+        assert used[0][1] is host.reader.k
+        assert copy.call_count == 3
+    assert sum(call.args[3].sum().item() for call in copy.call_args_list) == staged_pages
+
+
+@pytest.mark.parametrize("tail_first,pages", [(True, 64), (False, 64), (True, 192)])
+def test_hisparse_prefix_tail_skips_staging_only_for_that_request(
+    qsa_layer, monkeypatch, tail_first, pages,
+):
+    # One decode, one prefix hit plus eight new tokens and a regular prompt.
+    queries, contexts = ([8, 511], [130568, 8192]) if tail_first else ([511, 8], [8192, 130568])
+    host, used, copy, table = run_hisparse_mixed_batch(
+        qsa_layer, monkeypatch, [4, *queries], [131072, *contexts], pages,
+    )
     tail = 1 if tail_first else 2
     assert [x[0].shape[0] for x in used] == [4, *queries]
     assert used[0][1] is host.reader.k
     assert used[tail][1] is host.mapped_views.return_value[0]
     assert torch.equal(used[tail][4], table[tail:tail + 1])
-    assert not used[tail][5].any() and torch.equal(out, q)
+    assert not used[tail][5].any()
     copy.assert_called_once()
     assert torch.equal(copy.call_args.args[2], table[3 - tail, :4][None])
 

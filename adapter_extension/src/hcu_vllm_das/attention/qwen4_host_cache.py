@@ -268,10 +268,12 @@ class QsaHostCache:
             table = table[first_request:end_request]
         nr = table.shape[0]
         length = metadata.max_seq_len if seq_bound is None else seq_bound
-        if query_rows is None:
-            query_rows = getattr(metadata, "max_query_len", 0)
-        if self._prefer_mapped(length, query_rows):
-            return *self.mapped_views(), table
+        # In an unsplit batch the two maxima may belong to different requests.
+        if nr == 1:
+            if query_rows is None:
+                query_rows = getattr(metadata, "max_query_len", 0)
+            if self._prefer_mapped(length, query_rows):
+                return *self.mapped_views(), table
         width = (length + self.page - 1) // self.page
         # Borrow idle request slots for long prefills. Tags describe physical
         # stage pages, so decode can still check its original fixed layout.
