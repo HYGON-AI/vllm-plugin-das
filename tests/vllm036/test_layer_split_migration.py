@@ -4,10 +4,12 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
+from hcu_adapter.bridges import vllm_cli
 from hcu_adapter.kernels import pcp_fork
 from hcu_vllm_das import v41_pcp as binding
 from hcu_vllm_das.models import v41_pcp as model
 from test_pcp_merge_contracts import config
+from test_pcp_merge_contracts import prefill_runtime_targets, publication  # noqa: F401
 
 
 @pytest.fixture
@@ -30,6 +32,47 @@ def test_actual_model_selector_uses_plugin_subclass_only_when_enabled(split, mon
     assert HcuV41PcpAttention.forward is pcp_fork.build_classes()['attention'].forward
     split.additional_config = {}
     assert model.select_attention(split) is pcp_fork.build_classes()['attention']
+
+
+@pytest.fixture
+def cold_w4a8_pcp8(split, publication, monkeypatch):
+    from hcu_adapter.bridges import vllm_kv_cache
+    from hcu_adapter.infra import hcu_config
+    from hcu_adapter.kernels import pcp_rope_policy
+
+    # Start with empty registries. Let 0.36 activation decide PCP ownership.
+    monkeypatch.setattr(vllm_cli, '_switches', {})
+    monkeypatch.setattr(vllm_kv_cache, '_provider', None)
+    monkeypatch.setattr(hcu_config, 'load', lambda: {'ops': {}, 'overrides': {}})
+    monkeypatch.setattr(pcp_rope_policy, '_process_arch', lambda _pid: 'gfx936')
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
+    monkeypatch.delenv('HCU_VLLM_FP4_INDEXER_IMPL')
+    split.model_config.quantization = 'hcu_dsv41_ct_w4a8'
+    split.model_config.hf_text_config = NS(
+        model_type='deepseek_v41_text', num_hidden_layers=40, hidden_size=5120,
+    )
+    return split, publication
+
+
+def test_v036_cold_layer_split_rejects_implicit_pcp(cold_w4a8_pcp8, monkeypatch):
+    cfg, (activation, context, selected, _) = cold_w4a8_pcp8
+    monkeypatch.delenv('VLLM_HCU_DSV41_PCP_ATTENTION')
+    monkeypatch.delenv('HCU_VLLM_PCP_IMPL')
+    activation.activate_extension(context)
+    assert not selected
+    with pytest.raises(ValueError, match='Layer Split requires native PCP'):
+        vllm_cli.validate_config_switches(cfg)
+
+
+def test_v036_cold_layer_split_selects_explicit_native_pcp(cold_w4a8_pcp8):
+    from hcu_vllm_das.v41_pcp_layer_split import HcuV41PcpAttention
+
+    cfg, (activation, context, selected, models) = cold_w4a8_pcp8
+    activation.activate_extension(context)
+    assert len(selected) == 1
+    assert activation._key(models.models[activation._ARCH]) == activation._PLUGIN
+    vllm_cli.validate_config_switches(cfg)
+    assert model.select_attention(cfg) is HcuV41PcpAttention
 
 
 @pytest.mark.parametrize('width', [4, 8])

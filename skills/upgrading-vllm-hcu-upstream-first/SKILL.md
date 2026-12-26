@@ -91,15 +91,30 @@ concurrency and effort for that comparison. Report isolated decode graph
 dispatches separately from mixed probes, even if only FULL was dispatched.
 An exact P/D receipt and zero transfer errors do not establish accuracy.
 
+For the v0.36 DeepSeek V4.1 Layer Split producer, start with
+`VLLM_HCU_DSV41_PCP_ATTENTION=1 HCU_VLLM_PCP_IMPL=native vllm serve "$MODEL" -pcp 8 --enable-expert-parallel --enable-layer-split --enforce-eager`
+and add the paired transport and draft settings. Keep these PCP switches
+off the consumer. Test both cold starts in `test_layer_split_migration.py`
+with `-k v036_cold`. With both switches unset, the stock PCP default must
+reject Layer Split. Use W4A8 weights on gfx936. An FP8 indexer cache is
+independent of weight precision. Run FP8 weight cases only on gfx938.
+
 For gfx936 W4A8, retain the local SHCA builds of Mooncake and DeepEP.
 Scan both checkpoints inside their serving containers with the paired Adapter's
-`python -m tools.vllm_pd_checkpoint scan "$MODEL"`, then run
-`python -m tools.vllm_pd_checkpoint compare p.json d.json` on the saved reports.
-Use `--full` on each scan or compare trusted per-shard hashes for content parity.
+`python -S -m tools.vllm_pd_checkpoint scan "$MODEL" --full --workers 8`.
+Use fewer workers on a busy filesystem. Keep the two-pass content check for
+release validation.
+Save each scan as a separate JSON file, then run
+`python -S -m tools.vllm_pd_checkpoint compare p.json d.json` on the saved reports.
 Check the actual tensor types of wo_a, lm_head and the Markov head even for the
 same model release. Record the indexer and graph mode selected by each device.
 Treat graph capture and replay as separate observations. Keep the HCU-specific
 RDMA libraries when moving newly built wheels across nodes.
+
+For Hy4 W4A8 on gfx938, keep the stock PCP selection, use the Hy4
+connector and set DFly5 on the consumer. Check a deterministic direct
+chat against the proxy before the independent EvalScope window. Record
+per-engine idle metrics on both sides before and after the window.
 
 On gfx936, test the default delayed mHC dispatch before trying an AITER
 override. Check the resolved breakable flag on the decoder, including when
