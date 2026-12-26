@@ -74,3 +74,22 @@ def test_draft_is_physical_and_does_not_mutate_target():
     text.num_nextn_predict_layers = 0
     with pytest.raises(ValueError, match="num_nextn"):
         rewrite(cfg)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_channel_indexer_recovers_bf16_rows(reverse):
+    from hcu_vllm_das.quantization.indexer_weights import bf16_indexer_weights
+
+    key = "model.layers.0.self_attn.indexer.wk.weight"
+    matrix = torch.tensor([[3, -5], [7, -8]], dtype=torch.int8)
+    scale = torch.tensor([[0.125], [0.25]])
+    pair = [(key, matrix), (key + "_scale", scale)]
+    other = ("model.layers.0.self_attn.indexer.wq_b.weight", matrix)
+    result = dict(bf16_indexer_weights([other, *(pair[::-1] if reverse else pair)]))
+    assert result[other[0]] is matrix
+    torch.testing.assert_close(result[key], torch.tensor(
+        [[0.375, -0.625], [1.75, -2.0]], dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="unpaired"):
+        list(bf16_indexer_weights(pair[:1]))
+    with pytest.raises(ValueError, match="per-output-channel"):
+        list(bf16_indexer_weights([pair[0], (key + "_scale", scale.flatten())]))

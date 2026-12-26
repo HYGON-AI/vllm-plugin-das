@@ -70,4 +70,4 @@ def test_cp_gather_uses_cache_device_stream(monkeypatch, current_device,
 def test_cp_gather_rejects_mixed_devices(monkeypatch, argument):
     arguments = _valid_gather_arguments()
     arguments[argument] = arguments[argument].to("cuda:1")
-    _assert_native_rejection(monkeypatch, arguments)
+    _assert_native_rejection(monkeypatch, arguments, "same device")

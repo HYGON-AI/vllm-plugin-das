@@ -133,7 +133,7 @@ def _valid_gather_arguments():
 
 
 
-def _assert_native_rejection(monkeypatch, arguments):
+def _assert_native_rejection(monkeypatch, arguments, message="int32 block_table and workspace_starts"):
     import hcu_vllm_das.hy4_cp_gather as gather
 
     monkeypatch.setenv("VLLM_HCU_ENABLE_TRITON_CP_GATHER", "1")
@@ -146,7 +146,7 @@ def _assert_native_rejection(monkeypatch, arguments):
 
     monkeypatch.setattr(ops, "cp_gather_and_upconvert_fp8_kv_cache", fallback)
     monkeypatch.setattr(gather, "_cp_gather_fp8_flat", UnexpectedKernel())
-    with pytest.raises(RuntimeError, match="int32 block_table and workspace_starts"):
+    with pytest.raises(RuntimeError, match=message):
         cp_gather_and_upconvert_fp8_kv_cache(*arguments)
 
 

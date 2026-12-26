@@ -79,14 +79,13 @@ def cp_gather_and_upconvert_fp8_kv_cache(
     """Opt-in plugin kernel; unsupported layouts retain the upstream operator."""
     # The 0.36 HCU native implementation aborts the process on non-int32
     # metadata. Reject before either launch, including on the fallback path.
+    if any(t.device != src_cache.device for t in (dst, block_table, workspace_starts)):
+        raise RuntimeError("CP gather tensors must share the same device")
     if block_table.dtype != torch.int32 or workspace_starts.dtype != torch.int32:
         raise RuntimeError("CP gather requires int32 block_table and workspace_starts")
     if (
         not enabled()
         or not src_cache.is_cuda
-        or dst.device != src_cache.device
-        or block_table.device != src_cache.device
-        or workspace_starts.device != src_cache.device
         or src_cache.dtype != torch.uint8
         or dst.dtype != torch.bfloat16
         or block_table.ndim != 2

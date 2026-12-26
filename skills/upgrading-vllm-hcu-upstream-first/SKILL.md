@@ -9,6 +9,14 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 Read [the release ownership and acceptance guide](../../docs/validation/hcu-release-upgrade.md) before porting model code.
 
+Validate current official vLLM recipes and the HCU cookbook against the actual
+checkpoint. Keep upstream CLI defaults. For GLM Loop, distinguish MXFP8 from
+channel W4A8, test both TP and DP+EP, and check the actual frontend and MTP
+limits. Any new tuning variable must respect the master switch. Do not change
+vendor API names in Core. Run Adapter's `vllm-mooncake` PD and Store checks
+before qualifying non-default connectors. Separate CPU Store, SSD, local PD
+and two-node RDMA evidence.
+
 Keep one release map for each active minor version. Derive CI paths and job
 names from its release, including selector, candidate image, Dockerfile, runner
 and tests. Leave archived measurement paths and checksums unchanged.

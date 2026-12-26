@@ -24,6 +24,7 @@ from .backbone import (
 from vllm.models.deepseek_v32.common.kernels import fused_eh_norm
 from hcu_vllm_das.models.glm_loop.common.mrope import GlmLoopTextMRoPE
 from hcu_vllm_das.models.glm_loop.common.mxfp8 import remap_mxfp8_scales
+from hcu_vllm_das.quantization.indexer_weights import bf16_indexer_weights
 from vllm.platforms import current_platform
 
 from .attention import GlmLoopHCUStepCache
@@ -157,5 +158,5 @@ class GlmLoopMTP(DeepseekV32MTP, GlmLoopTextMRoPE):
                 ),
                 tensor,
             )
-            for name, tensor in remap_mxfp8_scales(weights, self.quant_config)
+            for name, tensor in bf16_indexer_weights(remap_mxfp8_scales(weights, self.quant_config))
         )

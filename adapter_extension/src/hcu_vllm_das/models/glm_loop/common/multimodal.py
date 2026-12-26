@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from copy import copy
+
 import torch.nn as nn
 from transformers import Glm5NextProcessor
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models.glm4_1v import (
     Glm4vForConditionalGeneration,
@@ -67,15 +70,21 @@ class GlmLoopForConditionalGeneration(
             self.multimodal_config.is_multimodal_pruning_enabled()
         )
         with self._mark_tower_model(vllm_config, {"image", "video"}):
+            # Core 0.36 requires a numeric limit at construction. GLM Loop
+            # has no clipping. Replace only this tower's parameterless gates.
+            vision = copy(self.config.vision_config)
+            vision.swiglu_limit = float("inf")
             self.visual = Glm5NextVisionTransformer(
                 self.config.text_config,
-                self.config.vision_config,
+                vision,
                 norm_eps=self.config.vision_config.rms_norm_eps,
                 quant_config=None,
                 input_norm=build_mm_input_norm(self.model_config),
                 prefix=maybe_prefix(prefix, "visual"),
-                use_swiglu_clamp=False,
             )
+            for block in self.visual.blocks:
+                block.mlp.act_fn = SiluAndMul()
+            self.visual.merger.act_fn = SiluAndMul()
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(
                 vllm_config=vllm_config,
