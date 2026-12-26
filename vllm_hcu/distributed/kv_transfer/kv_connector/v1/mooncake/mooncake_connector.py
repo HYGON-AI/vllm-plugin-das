@@ -3958,6 +3958,13 @@ class MooncakeConnectorWorker:
             return None
         return self.xfer_stats.clone_and_reset()
 
+    def _fail_response(self, worker_addr: str, reason: str) -> None:
+        # A malformed frame invalidates the protocol even when CONTINUE has
+        # accounted for every ID. Do not filter it as a per-request failure.
+        self._kv_load_error = f"Mooncake KV receive failed from {worker_addr}: {reason}"
+        self.xfer_stats.record_failed_recv()
+        logger.error("%s", self._kv_load_error)
+
     async def receive_kv_from_single_worker(
         self,
         worker_addr: str,
@@ -4035,26 +4042,30 @@ class MooncakeConnectorWorker:
                 # once per producer socket before updating shared TP progress.
                 while True:
                     ret_msg = await sock.recv()
-                    response = self._xfer_resp_decoder.decode(ret_msg)
+                    try:
+                        response = self._xfer_resp_decoder.decode(ret_msg)
+                    except (msgspec.DecodeError, UnicodeDecodeError) as exc:
+                        self._fail_response(worker_addr, f"Invalid Mooncake response frame: {exc}")
+                        return
                     terminal_error = response.status == MooncakeXferResponseStatus.ERROR
+                    failed = response.err_reqs or ()
+                    acknowledgements = response.ok_reqs or ()
+                    retired = response.retired_reqs or ()
                     if cleanup_only:
                         # Release-only replies never publish KV. Validate every
                         # frame against the same socket's outstanding IDs before
                         # treating a known refusal as a route-local failure.
-                        failed = response.err_reqs or ()
-                        reported = [*(response.ok_reqs or ()), *failed]
+                        reported = [*acknowledgements, *failed]
                         finished = response.status == MooncakeXferResponseStatus.FINISH
-                        if (response.retired_reqs or (terminal_error and response.ok_reqs)
+                        if (retired or (terminal_error and acknowledgements)
                                 or len(reported) != len(set(reported))
                                 or not pending.issuperset(reported)
                                 or (kda and finished and len(reported) != len(pending))
                                 or (not finished and not terminal_error and not reported)):
-                            self.xfer_stats.record_failed_recv()
-                            self._kv_load_error = (
-                                f"Invalid Mooncake release response from {worker_addr}: "
-                                "Duplicate, unknown, conflicting or missing request IDs"
+                            self._fail_response(
+                                worker_addr, "Invalid Mooncake release response: "
+                                "Duplicate, unknown, conflicting or missing request IDs",
                             )
-                            logger.error("%s", self._kv_load_error)
                             return
                         if terminal_error or failed:
                             self.xfer_stats.record_failed_recv()
@@ -4067,39 +4078,41 @@ class MooncakeConnectorWorker:
                         pending.difference_update(reported)
                         # Only successful acknowledgements count toward the
                         # number of producer shards which observed a release.
-                        for rid in response.ok_reqs or ():
+                        for rid in acknowledgements:
                             pull_metas[rid].pull_tasks_count -= 1
                         if finished:
                             return
                         continue
+                    # Validate the original frame before merging failed IDs
+                    # into a set or consuming a retirement as a shard ACK.
+                    if terminal_error and (acknowledgements or retired):
+                        self._fail_response(worker_addr, "Terminal error carries an acknowledgement")
+                        return
+                    if failed and (len(failed) != len(set(failed))
+                                   or not pending.issuperset(failed)
+                                   or not set(failed).isdisjoint(acknowledgements)):
+                        self._fail_response(worker_addr, "Duplicate, unknown or conflicting error IDs")
+                        return
                     if terminal_error:
                         # A terminal error cannot validate any outstanding KV.
                         # Earlier CONTINUE acknowledgements remain valid.
-                        response.err_reqs = list(pending.union(response.err_reqs or ()))
-                        response.ok_reqs = None
-                        response.retired_reqs = None
+                        response.err_reqs = list(pending)
                         if not self.process_pulling_result(response, pull_metas):
                             self.xfer_stats.record_failed_recv()
                         return
-                    acknowledgements = response.ok_reqs or ()
-                    retired = response.retired_reqs or ()
                     if retired and (
                         not getattr(self, "_step5_pd", False)
                         or len(set(retired)) != len(retired)
-                        or not set(retired).issubset(response.err_reqs or ())
-                        or set(retired).intersection(acknowledgements)
-                        or any(rid not in pending or not any(pull_metas[rid].local_block_ids)
-                               for rid in retired)
+                        or not set(retired).issubset(failed)
+                        or any(not any(pull_metas[rid].local_block_ids) for rid in retired)
                     ):
-                        self._fail_pull_metas(
-                            pull_metas, f"Invalid retirement acknowledgement from {worker_addr}"
-                        )
-                        self.xfer_stats.record_failed_recv()
+                        self._fail_response(worker_addr, "Invalid retirement acknowledgement")
                         return
                     if response.status == MooncakeXferResponseStatus.CONTINUE and not (
-                        acknowledgements or response.err_reqs
+                        acknowledgements or failed
                     ):
-                        raise ValueError("Empty Mooncake CONTINUE response")
+                        self._fail_response(worker_addr, "Empty Mooncake CONTINUE response")
+                        return
                     unique = set()
                     for rid in acknowledgements:
                         if rid in pending and rid not in unique:
@@ -4108,11 +4121,7 @@ class MooncakeConnectorWorker:
                         if (not kda and rid in pull_metas
                                 and not any(pull_metas[rid].local_block_ids)):
                             continue
-                        self._fail_pull_metas(
-                            pull_metas,
-                            f"Duplicate or unknown acknowledgement for {rid} from {worker_addr}",
-                        )
-                        self.xfer_stats.record_failed_recv()
+                        self._fail_response(worker_addr, f"Duplicate or unknown acknowledgement for {rid}")
                         return
                     if len(unique) != len(acknowledgements):
                         response.ok_reqs = list(unique)
@@ -4120,17 +4129,18 @@ class MooncakeConnectorWorker:
                     if finished and pending:
                         # A release-only notification has no destination KV.
                         missing = [
-                            rid for rid in pending.difference(unique, response.err_reqs or ())
+                            rid for rid in pending.difference(unique, failed)
                             if kda or any(pull_metas[rid].local_block_ids)
                         ]
                         if missing:
-                            raise ValueError(
-                                f"Missing acknowledgement from {worker_addr}, missing request IDs: {missing}"
+                            self._fail_response(
+                                worker_addr, f"Missing acknowledgement, missing request IDs: {missing}"
                             )
+                            return
                     if not self.process_pulling_result(response, pull_metas):
                         self.xfer_stats.record_failed_recv()
                         return
-                    pending.difference_update(unique, retired)
+                    pending.difference_update(unique, failed)
                     if finished:
                         break
         except zmq.ContextTerminated:

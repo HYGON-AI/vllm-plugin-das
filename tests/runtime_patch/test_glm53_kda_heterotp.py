@@ -835,6 +835,73 @@ def test_independent_release_failure_does_not_poison_live_route(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("width", [1, 2, 4])
+@pytest.mark.parametrize("after_continue", [False, True])
+@pytest.mark.parametrize("frame", [
+    pytest.param(b"", id="empty"),
+    pytest.param(msgspec.msgpack.encode({"status": 99}), id="unknown-status"),
+    pytest.param(msgspec.msgpack.encode({"status": 0, "ok_reqs": "a"}), id="wrong-type"),
+    pytest.param(msgspec.msgpack.encode({"status": 0, "ok_reqs": ["a"]})[:-1] + b"\xff",
+                 id="invalid-utf8"),
+    pytest.param(None, id="valid"),
+])
+def test_release_frame_validation_is_independent_of_pending_ids(
+    mooncake, monkeypatch, width, after_continue, frame,
+):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, MagicMock
+    from tests.runtime_patch.test_hcu_mooncake_contract import _drain_bootstrap
+
+    worker, _ = _pull_receiver(mooncake, monkeypatch, width)
+    worker.is_kv_producer = False
+    worker._pending_bootstrap_queries = {}
+    pcp = 8 // width if width > 1 else 1
+    worker._remote_agents = {
+        ("engine", route): mooncake.HCUEngineEntry(
+            "engine", {i * pcp: {0: f"{route}-{i}"} for i in range(width)}, pcp_size=pcp,
+        ) for route in ("a", "b")
+    }
+    a = mooncake.PullReqMeta("a", "x", [[]], "engine", "a")
+    b = mooncake.PullReqMeta("b", "y", [[2]], "engine", "b")
+    status = mooncake.MooncakeXferResponseStatus
+
+    def ack(kind, ids):
+        return msgspec.msgpack.encode(mooncake.MooncakeXferResponse(kind, ok_reqs=ids))
+
+    def socket(ctx, address, *args, **kwargs):
+        sock = MagicMock()
+        sock.send = AsyncMock()
+        replies = [ack(status.FINISH, [address[0]])]
+        if address == "a-0":
+            if after_continue:
+                replies = [ack(status.CONTINUE, ["a"]), ack(status.FINISH, [])]
+            if frame is not None:
+                replies[-1] = frame
+        sock.recv = AsyncMock(side_effect=replies)
+        return nullcontext(sock)
+
+    async def run():
+        worker.receiver_loop = asyncio.get_running_loop()
+        monkeypatch.setattr(mooncake, "make_zmq_socket", socket)
+        await worker._start_load_kv({"engine": {"b": b, "a": a}})
+        await _drain_bootstrap(worker)
+        assert b.pull_tasks_count == 0
+        assert a.pull_tasks_count == int(frame is not None and not after_continue)
+        assert worker.finished_recving_reqs == {"b"}
+        if frame is None:
+            assert await asyncio.to_thread(worker.get_finished) == (None, {"b"})
+            assert await asyncio.to_thread(worker.get_finished) == (None, None)
+            worker.xfer_stats.record_failed_recv.assert_not_called()
+        else:
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="a-0: Invalid Mooncake response frame"):
+                    await asyncio.to_thread(worker.get_finished)
+            assert worker.finished_recving_reqs == {"b"}
+            worker.xfer_stats.record_failed_recv.assert_called_once()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("width,errors,accepted,replay", [
     (1, ["foreign"], ["b"], False),
     (4, ["foreign"], ["b"], False),

@@ -3785,7 +3785,41 @@ def test_cancelled_pull_waits_for_every_sender(mooncake, receiver, monkeypatch, 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("bad", ["duplicate", "unknown", "overlap", "missing", "replay", "transport"])
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("bad", [
+    "empty-frame", "empty-continue", "error-with-success", "error-with-retirement",
+])
+def test_invalid_trailing_reply_after_data_ack(mooncake, receiver, monkeypatch, mixed, bad):
+    status, reply = mooncake.MooncakeXferResponseStatus, mooncake.MooncakeXferResponse
+    pulls = {"live": mooncake.PullReqMeta(
+        "live", "x", [[1]], "engine", "addr", producer_tp_size=1, pull_tasks_count=1,
+    )}
+    if mixed:
+        pulls["cleanup"] = mooncake.PullReqMeta(
+            "cleanup", "y", [], "engine", "addr", producer_tp_size=1, pull_tasks_count=1,
+        )
+    frames = {
+        "empty-frame": b"",
+        "empty-continue": msgspec.msgpack.encode(reply(status.CONTINUE)),
+        "error-with-success": msgspec.msgpack.encode(reply(status.ERROR, ok_reqs=["foreign"])),
+        "error-with-retirement": msgspec.msgpack.encode(reply(status.ERROR, retired_reqs=["live"])),
+    }
+    sock = AsyncMock()
+    sock.setsockopt = Mock()
+    sock.recv.side_effect = [
+        msgspec.msgpack.encode(reply(status.CONTINUE, ok_reqs=list(pulls))),
+        frames[bad],
+    ]
+    monkeypatch.setattr(mooncake, "make_zmq_socket", lambda *a, **kw: nullcontext(sock))
+    asyncio.run(receiver.receive_kv_from_single_worker("p0", pulls))
+    assert all(p.pull_tasks_count == 0 for p in pulls.values())
+    assert receiver.finished_recving_reqs == {"live"}
+    with pytest.raises(RuntimeError, match="Mooncake KV receive failed"):
+        asyncio.run(receiver.fetch_finished_recving_reqs())
+    receiver.xfer_stats.record_failed_recv.assert_called_once()
+
+
+@pytest.mark.parametrize("bad", ["duplicate", "duplicate_error", "unknown", "overlap", "missing", "replay", "transport"])
 def test_retirement_requires_a_distinct_confirmed_reply(mooncake, receiver, monkeypatch, bad):
     receiver._step5_pd = True
     pull = mooncake.PullReqMeta("d", "x", [[1]], "engine", "addr", producer_tp_size=2, pull_tasks_count=2)
@@ -3799,7 +3833,7 @@ def test_retirement_requires_a_distinct_confirmed_reply(mooncake, receiver, monk
     replies.append(reply(
         status.ERROR if bad == "transport" else status.FINISH,
         ok_reqs=["d"] if bad == "overlap" else None,
-        err_reqs=None if bad == "missing" else retired,
+        err_reqs=None if bad == "missing" else (["d", "d"] if bad == "duplicate_error" else retired),
         retired_reqs=retired,
     ))
     sock = AsyncMock()
