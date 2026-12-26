@@ -30,10 +30,18 @@ def test_disabled_gather_preserves_native_five_argument_abi(monkeypatch):
     monkeypatch.setattr(gather.ops, 'cp_gather_and_upconvert_fp8_kv_cache',
                         lambda *args: calls.append(args))
     import torch
-    args = [object(), object(), torch.zeros((3, 1), dtype=torch.int32),
+    args = [torch.empty(3, 1, 656, dtype=torch.uint8),
+            torch.empty(3, 576, dtype=torch.bfloat16),
+            torch.zeros((3, 1), dtype=torch.int32),
             torch.arange(3, dtype=torch.int32), 3]
     gather.cp_gather_and_upconvert_fp8_kv_cache(*args)
-    assert calls == [tuple(args)]
+    assert len(calls) == 1 and len(calls[0]) == 5
+    assert all(actual is original for actual, original in zip(calls[0], args))
+    with pytest.raises(RuntimeError, match='same device'):
+        gather.cp_gather_and_upconvert_fp8_kv_cache(args[0].to('meta'), *args[1:])
+    with pytest.raises(RuntimeError, match='int32'):
+        gather.cp_gather_and_upconvert_fp8_kv_cache(*args[:2], args[2].long(), *args[3:])
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize('enabled,dtype,dedup,rows,decode_tokens,expected', [

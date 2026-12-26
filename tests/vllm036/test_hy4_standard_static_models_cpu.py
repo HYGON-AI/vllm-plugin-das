@@ -173,7 +173,6 @@ def test_calibration_session_is_attached_to_the_actual_forward_backbone(monkeypa
     model.model = torch.nn.Module()
     model._hcu_static_cfg = static_config(inner=True)
     model._hcu_static_expected_plan = None
-    monkeypatch.setattr(owned.native.HYV4ForCausalLM, 'process_weights_after_loading', lambda self: None)
     monkeypatch.setattr(owned.runtime, 'install_routing', lambda *a: None)
     marker = object()
     monkeypatch.setattr(owned.runtime, 'record_session', lambda model: marker)
@@ -231,15 +230,14 @@ def test_core_root_postload_reaches_static_routing_and_record_session(monkeypatc
     outer.language_model = language
     events = []
     monkeypatch.setattr(language, '_bind_static', lambda **kw: events.append('bind'))
-    monkeypatch.setattr(owned.native.HYV4ForCausalLM, 'process_weights_after_loading',
-                        lambda self: events.append('native-post'))
+    language.model.process_weights_after_loading = lambda: events.append('packed')
     monkeypatch.setattr(owned.runtime, 'install_routing', lambda *a: events.append('route'))
     marker = object()
     monkeypatch.setattr(owned.runtime, 'record_session', lambda model: marker)
     process_weights_after_loading(outer, NS(dtype=torch.bfloat16,
         quantization='hcu_hy4_ct_w4a8', word_embeddings_untied_by_checkpoint=False),
         torch.device('cpu'))
-    assert events == ['native-post', 'bind', 'route']
+    assert events == ['packed', 'bind', 'route']
     assert language.model._hcu_static_eplb_session is marker
 
 
@@ -250,7 +248,9 @@ def test_root_postload_preserves_default_nonstatic_target_lifecycle():
     outer = HYV4VLForConditionalGeneration.__new__(HYV4VLForConditionalGeneration)
     torch.nn.Module.__init__(outer)
     outer.language_model = torch.nn.Module()
-    outer.language_model.process_weights_after_loading = lambda: pytest.fail('nonstatic lifecycle changed')
+    calls = []
+    outer.language_model.process_weights_after_loading = lambda: calls.append('child')
     process_weights_after_loading(outer, NS(dtype=torch.bfloat16,
         quantization='hcu_hy4_ct_w4a8', word_embeddings_untied_by_checkpoint=False),
         torch.device('cpu'))
+    assert calls == ['child']

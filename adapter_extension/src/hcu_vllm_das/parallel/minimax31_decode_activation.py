@@ -13,13 +13,20 @@ _failed=False
 _draft_record=None
 
 
+def _native_draft(registry):
+    entry = registry.models.get("DSparkMiniMaxDraftModel")
+    if (getattr(entry, "module_name", None), getattr(entry, "class_name", None)) != (
+        "vllm.models.minimax_m3.common.dspark", "MiniMaxM3DSparkForCausalLM",
+    ):
+        raise RuntimeError("missing or foreign MiniMax DSpark registration")
+    return entry
+
+
 def check_health():
     if os.getpid()!=_pid or _failed or not _published:
         raise ExtensionCommitError("MiniMax decode owner is not healthy in this process")
     from .minimax31_decode import check_health as model_health
     model_health()
-    from .minimax31_dspark_admission import check_health as config_health
-    config_health()
     from .minimax31_decode_ipc import LOAD_FORMAT,DecodeIpcLoader
     from vllm.model_executor.model_loader import _LOAD_FORMAT_TO_MODEL_LOADER
     if _LOAD_FORMAT_TO_MODEL_LOADER.get(LOAD_FORMAT) is not DecodeIpcLoader:
@@ -43,25 +50,23 @@ def activate(context):
             check_health();return
         if ENTRY not in context.requested_extensions and "minimax31-decode" not in context.requested_capabilities:
             raise RuntimeError("MiniMax decode requires explicit selection")
-        if Version(context.vllm_version or "0").release[:2]!=(0,33):
-            raise RuntimeError("MiniMax decode requires vLLM 0.33")
+        version = Version(context.vllm_version or "0")
+        if version.epoch or version.release[:2] != (0, 36):
+            raise RuntimeError("MiniMax decode requires vLLM 0.36")
         from ..quantization.minimax31_activation import check_health as quant_health
         quant_health()
         from .minimax31_decode_ipc import register_loader
         from .minimax31_decode import install
-        from .minimax31_dspark_admission import install as install_draft_config
         from vllm.model_executor.models.registry import ModelRegistry
         from vllm.model_executor.layers import quantization
         from ..quantization.minimax31_draft import MiniMax31DraftInt8Config
-        if ('DSparkMiniMaxDraftModel' in ModelRegistry.models or
-                'minimax31_dspark_int8' in quantization.QUANTIZATION_METHODS):
-            raise RuntimeError('foreign MiniMax DSpark model/quantization registration')
+        # Core owns the model, config conversion and speculative method.
+        # Register only the HCU checkpoint format.
+        _draft_record = _native_draft(ModelRegistry)
+        if 'minimax31_dspark_int8' in quantization.QUANTIZATION_METHODS:
+            raise RuntimeError('foreign MiniMax DSpark quantization registration')
         try:
             quantization.register_quantization_config('minimax31_dspark_int8')(MiniMax31DraftInt8Config)
-            ModelRegistry.register_model('DSparkMiniMaxDraftModel',
-                'hcu_vllm_das.models.minimax31_dspark:DSparkMiniMaxDraftModel')
-            _draft_record=ModelRegistry.models['DSparkMiniMaxDraftModel']
-            install_draft_config()
             register_loader()
             install()
             _published=True

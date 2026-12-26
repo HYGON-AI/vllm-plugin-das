@@ -57,15 +57,22 @@ def test_foreign_wrapper_is_not_unwrapped_by_guessing():
         bind_constructor(foreign, {'Child': object})
 
 
-def test_actual_core_hy4_compile_wrapper_stays_present():
+def test_actual_core_hy4_preserves_constructor_and_child_binding():
     pytest.importorskip('vllm', reason='requires actual installed Core')
     from vllm.models.hy_v4.amd.model import HYV4Model
     native = HYV4Model.__init__
     replacement = object()
     bound = bind_constructor(native, {'HYV4DecoderLayer': replacement})
-    assert native.__module__ == 'vllm.compilation.decorators'
+    assert bound.__module__ == native.__module__
     assert bound.__code__ is native.__code__
     assert inspect.signature(bound) == inspect.signature(native)
+    if 'old_init' not in native.__code__.co_freevars:
+        # Core 0.36 has a direct constructor. Exercise the same local
+        # substitution as the closure variant without requiring a wrapper.
+        assert bound.__globals__['HYV4DecoderLayer'] is replacement
+        assert native.__globals__['HYV4DecoderLayer'] is not replacement
+        assert bound.__closure__ is native.__closure__
+        return
     before = dict(zip(native.__code__.co_freevars, native.__closure__))
     after = dict(zip(bound.__code__.co_freevars, bound.__closure__))
     for name in before:

@@ -29,8 +29,11 @@ def _run(case):
     if case in {"discovery", "versions"}:
         # Adapter's installed sitecustomize can import Torch before this file.
         # Skip startup hooks to measure imports made by discovery itself.
+        # -S also disables .pth-only vendor installs. Include the active
+        # pytest location explicitly without running any .pth hooks.
+        roots = [*site.getsitepackages(), str(Path(pytest.__file__).resolve().parents[1])]
         bootstrap = (
-            f"import runpy,sys; sys.path.extend({site.getsitepackages()!r}); "
+            f"import runpy,sys; sys.path.extend({roots!r}); "
             f"sys.argv = [{script!r}, {case!r}]; "
             f"runpy.run_path({script!r}, run_name='__main__')"
         )

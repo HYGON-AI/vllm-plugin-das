@@ -166,7 +166,7 @@ def test_cpu_interpreter_lookup(monkeypatch):
     expected[2:, 0] = ref[2:13]
     expected[:, 1] = ref[-1]
     monkeypatch.setattr(impl, "_lookup_int4", InterpretedFunction(_lookup_int4.fn))
-    monkeypatch.setattr(native, "get_accelerator_view_from_cpu_tensor", lambda t: t)
+    monkeypatch.setattr(native.current_platform, "get_accelerator_view_from_cpu_tensor", lambda t: t)
     table.lookup(ids, out, background=True)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 

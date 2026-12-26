@@ -8,8 +8,8 @@ untouched. Dynamic Core EPLB stays off while each owned MoE gets fixed slots.
 """
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.models.interfaces import MixtureOfExperts
-from vllm.models.hy_v4.amd import model as native
-from vllm.models.hy_v4.nvidia import model as nvidia, moe, mtp, attention
+from vllm.models.hy_v4.amd import attention, model as native
+from vllm.models.hy_v4.nvidia import model as nvidia, moe, mtp
 
 from .. import static_eplb_runtime as runtime
 from ..hy4_constructor import bind_constructor
@@ -100,9 +100,11 @@ def make_static_backbone(*, vllm_config, prefix=''):
 
 
 class HcuHY4StaticMTPDecoder(nvidia.HYV4DecoderLayer):
-    __init__ = bind_constructor(nvidia.HYV4DecoderLayer.__init__,
-        {'HYV4MoEFused': HcuHY4StaticMoE})
-    attention_cls = HcuHY4StaticAttention
+    # The Core draft still uses a direct constructor, unlike the target.
+    __init__ = bind_constructor(nvidia.HYV4DecoderLayer.__init__, {
+        'HYV4MoEFused': HcuHY4StaticMoE,
+        'HYV4MLAAttention': HcuHY4StaticAttention,
+    })
 
 
 class HcuHY4StaticPredictorLayer(mtp.HYV4MultiTokenPredictorLayer):
@@ -202,7 +204,11 @@ class HcuHY4StaticForCausalLM(_StaticProtocol, native.HYV4ForCausalLM):
         return super().load_weights(weights)
 
     def process_weights_after_loading(self):
-        super().process_weights_after_loading()
+        # 0.36 folds native completion into per-module hooks. Preserve
+        # the parent hook if a compatible Core supplies one.
+        finalize = getattr(super(), "process_weights_after_loading", None)
+        if finalize is not None:
+            finalize()
         self._bind_static(bind_weight_loaders=False)
         runtime.install_routing(self, self._hcu_static_cfg)
         from ..moe.hy4_megamoe_method import install_fused_routing

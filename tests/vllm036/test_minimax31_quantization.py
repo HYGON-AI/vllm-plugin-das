@@ -54,6 +54,7 @@ def test_official_qkv_and_index_weight_loader(monkeypatch):
     # Real vLLM loader on a TP8 rank, without initializing a process group.
     layer = MinimaxM3QKVParallelLinearWithIndexer.__new__(MinimaxM3QKVParallelLinearWithIndexer)
     torch.nn.Module.__init__(layer)
+    layer.loaded_shard_ids = {}
     layer.head_size = layer.index_head_size = 2
     layer.num_heads = 8
     layer.num_kv_heads = layer.num_index_heads = 1

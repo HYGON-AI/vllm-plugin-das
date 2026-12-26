@@ -65,8 +65,8 @@ def activate(context):
         if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
             raise RuntimeError("experimental K3.1 preload requires explicit extension request")
         v=Version(context.vllm_version or "0")
-        if v.epoch != 0 or v.release[:2] != (0,33):
-            raise RuntimeError("K3.1 SlimQuant candidate requires vLLM 0.33")
+        if v.epoch != 0 or v.release[:2] != (0, 36):
+            raise RuntimeError("K3.1 SlimQuant candidate requires vLLM 0.36")
         try:
             from hcu_adapter.bridges.vllm_kimi31_preload import selected_mode, require_healthy
         except ModuleNotFoundError as error:

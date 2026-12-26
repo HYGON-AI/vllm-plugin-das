@@ -38,6 +38,17 @@ one slotted pull request, including one failed peer. Only release pages once
 all writers are closed. Run the native cache planner over TP1/2/4/8 and check
 compressed blocks and draft reservations on sync and async paths.
 
+For 0.36, exercise the Core child-first weight finalizer. Verify every static
+routing publication runs exactly once, after expert packing. Target and draft
+may use different child-construction APIs. Test both with the native attention
+policy. Resolve MiniMax DSpark and Qwen2 against the installed registry. Do
+not transplant the old config source patch or mutate upstream functions.
+
+Compare each PD evaluation's request count with transfers and retry logs.
+Set the EvalScope request timeout above the expected decode time and record
+the retry policy. Check failures in both worker logs and metric deltas. Count
+retries separately from unique HumanEval tasks.
+
 For Hy4, read the actual architecture, draft metadata and tensor index before
 selecting a speculative method. Keep Preview MTP3 and standard VL DFly5 results
 separate. The latter checkpoint has no next-token layers. Its slot-0 fusion

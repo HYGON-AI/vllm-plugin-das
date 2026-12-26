@@ -11,10 +11,8 @@ def test_unquantized_kv_uses_ordinary_attention_scales():
     assert config.get_quant_method(layer,'language_model.model.dspark.layers.0.self_attn.attn') is None
 
 
-def test_core_shares_target_embedding_when_draft_has_no_placeholder(monkeypatch):
-    from types import SimpleNamespace
+def test_core_shares_target_embedding_when_draft_has_no_placeholder():
     from vllm.v1.worker.gpu.spec_decode.eagle import utils
-    monkeypatch.setattr(utils,'get_pp_group',lambda:SimpleNamespace(world_size=1))
     draft=nn.Module();draft.has_own_embed_tokens=False
     inner=nn.Module();inner.embed_tokens=None
     target=nn.Module();target.embed_tokens=nn.Embedding(16,8)

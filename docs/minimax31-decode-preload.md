@@ -2,7 +2,14 @@
 
 本能力以 adapter `9cc746522af756a36fb46764cf57cb9f0bc37602`、plugin `b3637997ed2405f93a5d16da41ba33a81da6958d` 为基线，面向 vLLM 0.33 / Torch 2.13 / gfx938。它通过 adapter extension `minimax31_decode` 显式启用。现有 PCP8 prefill 能力仍使用自己的分区、入口和缓存。
 
-## 当前实现
+## 0.36 升级说明
+
+0.36 已原生注册 `DSparkMiniMaxDraftModel`。使用上游的配置转换和
+`MiniMaxM3DSparkForCausalLM`，保留 HCU 的 INT8 格式。升级时分别验证
+普通 MTP、DSpark、量化配置传递和缺失注册项，避免重复替换模型或方法。
+下文保留 0.33 的实验记录供对照。0.36 尚未完成此模型的 DP8 全链路验收。
+
+## 0.33 实验记录
 
 - Target：TP1 / PP1 / DP8 / PCP1 / DCP1 / EP8，线性 128 专家，每 rank 16 个专家。复用既有 mixed SlimQuant W4A8/W8A8 checkpoint、HIPC pack 与 dense hipBLASLt 路径。
 - MoE：Core MoERunner/router/shared-expert 接口 → DeepEP low-latency INT8 dispatch → GPU live counts → 两次 masked HIPC GEMM / SwiGLU-OAI INT8 → weighted combine。一个进程内的串行层共用有明确 stream 所有权的 transport/workspace。空 DP rank 仍参加 EP 通信。
@@ -10,8 +17,6 @@
 - Preload：复用 Core daemon、native cache key、IPC handles/meta restoration/watch。增加 DP8 role/rank/GPU/weight identity 与 generation 检查；strict zero-copy，无磁盘 fallback，无原地 reload。
 - 支持一次加载 target 后单独加载/重试 draft；消费者只重启自己。合并 ready 清单保存两组各自 generation。复用 target 时检查同容器 PID 出生身份，并在 draft 父进程运行期间监控 target owners。
 - target 的 router alias、TopK/MSA scratch 与 completion counters 在 consumer 本地恢复；draft INT8 processed weights 不再次转置。外部权重预算显式计入两组 owners。
-
-Core 的 DSpark 配置处理目前有两处封闭架构判断，会把未列出的 MiniMax draft 改写为 MTP/DeepSeek。实验能力通过 `minimax31_dspark_admission.py` 在内存中仅增加这个显式 draft 的配置准入；两处原函数的源码 SHA256 必须完全匹配，保留函数对象和已有别名，其他架构继续执行原逻辑。官方源码和 site-packages 不写回。升级 Core 时需要重新审查，不能直接更新摘要放行。
 
 正式性能默认值、回退和回放边界见 [MiniMax 配置](minimax31_configuration.md#minimax-performance-defaults)。
 

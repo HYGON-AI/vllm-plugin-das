@@ -24,6 +24,7 @@ def test_actual_expert_weight_loader_tp16_no_padding():
         e.quant_config=SimpleNamespace(get_name=lambda:"slimquant_w4a8")
         e.quant_method=SlimQuantW4A8LoadOnlyExperts(e.moe_config)
         e._fused_shared_expert_quantizer=None
+        e.shared_expert_online_loader = None
         e.layer_name="model.layers.1.block_sparse_moe.experts"
         e.quant_method.create_weights(e,1,hidden,inter//tp,torch.bfloat16,weight_loader=e.weight_loader)
         for shard,w,s in (("w1",w1,s1),("w3",w3,s3),("w2",w2,s2)):

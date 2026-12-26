@@ -36,6 +36,8 @@ def test_mixed_kda_real_upstream_tp_loaders_all_ranks():
                 self.tp_rank,self.tp_size=rank,tp_size
                 self.padding_size=kwargs["padding_size"]
                 self.replicated_shard_id=replicated_shard_id
+                self.shard_ids = tuple(range(len(sizes)))
+                self.loaded_shard_ids = {}
                 self.output_sizes=list(sizes); self.output_sizes[replicated_shard_id]*=tp_size
                 self.weight=parameter((sum(self.output_sizes)//tp_size,n),torch.bfloat16,self.weight_loader)
         obj=MixedKDAProjection(hidden,[width]*4+[head_dim,heads,pad*tp],4,tp,column_linear=Column,merged_linear=Merged,quant_config=object(),prefix="layers.0.self_attn.in_proj_qkvgfab",padding_size=pad,bias=False)
@@ -67,6 +69,8 @@ def test_weight_stream_composes_with_actual_kimi_model_loader():
         def __init__(self,n,sizes,replicated_shard_id,tp_size,**kwargs):
             nn.Module.__init__(self); self.tp_rank,self.tp_size=rank,tp_size
             self.padding_size=kwargs["padding_size"]; self.replicated_shard_id=replicated_shard_id
+            self.shard_ids = tuple(range(len(sizes)))
+            self.loaded_shard_ids = {}
             self.output_sizes=list(sizes); self.output_sizes[replicated_shard_id]*=tp_size
             self.weight=parameter((sum(self.output_sizes)//tp_size,n),torch.bfloat16,self.weight_loader)
     model=KimiLinearModel.__new__(KimiLinearModel); nn.Module.__init__(model)

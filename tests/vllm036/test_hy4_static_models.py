@@ -20,8 +20,12 @@ def test_core_forwards_and_compile_wrapper_are_retained():
     assert owned.HcuHY4StaticAttention.forward is owned.attention.HYV4MLAAttention.forward
     assert owned.HcuHY4StaticAttention.__init__.__code__ is owned.attention.HYV4MLAAttention.__init__.__code__
     assert owned.HcuHY4StaticAttention.__init__.__globals__['MLAAttention'] is owned.make_attention
-    assert owned.HcuHY4StaticDecoder.__init__.__globals__['HYV4MLAAttention'] is owned.HcuHY4StaticAttention
-    assert owned.native.HYV4DecoderLayer.__init__.__globals__['HYV4MLAAttention'] is owned.attention.HYV4MLAAttention
+    assert owned.HcuHY4StaticDecoder.attention_cls is owned.HcuHY4StaticAttention
+    assert owned.native.HYV4DecoderLayer.attention_cls is owned.attention.HYV4MLAAttention
+    assert owned.HcuHY4StaticAttention._resolve_sink_backend is owned.attention.HYV4MLAAttention._resolve_sink_backend
+    draft = owned.HcuHY4StaticMTPDecoder.__init__.__globals__
+    assert draft['HYV4MLAAttention'] is owned.HcuHY4StaticAttention
+    assert owned.nvidia.HYV4DecoderLayer.__init__.__globals__['HYV4MLAAttention'] is not owned.HcuHY4StaticAttention
 
 
 def test_native_checkpoint_mapping_emits_only_logical_ids_for_static_fanout():
@@ -57,6 +61,8 @@ def test_physical_capacity_is_requested_before_expert_allocation(cfg, monkeypatc
         runner = torch.nn.Module()
         runner.routed_experts = NS(local_num_experts=count // 16,
             moe_config=NS(num_experts=count, moe_parallel_config=NS(ep_size=16)))
+        runner.routed_experts.expert_map_manager = NS(
+            ep_size=16, ep_rank=3, global_num_experts=count, local_num_experts=count // 16)
         runner.eplb_state = NS()
         runner.register_parameter('probe', torch.nn.Parameter(torch.empty(count // 16, 1)))
         return runner
@@ -85,7 +91,7 @@ def test_named_native_loader_and_postprocessing_order_are_preserved(cfg, monkeyp
     monkeypatch.setattr(owned.native.HYV4ForCausalLM, 'load_weights',
         lambda self, weights: calls.append(('native-load', weights)) or {'loaded'})
     monkeypatch.setattr(owned.native.HYV4ForCausalLM, 'process_weights_after_loading',
-        lambda self: calls.append('native-post'))
+        lambda self: calls.append('native-post'), raising=False)
     weights = iter(())
     assert model.load_weights(weights) == {'loaded'}
     assert calls == [('bind', {'bind_weight_loaders': True}), ('native-load', weights)]

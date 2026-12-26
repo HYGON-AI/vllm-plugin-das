@@ -105,7 +105,8 @@ def config_rejection(config):
         arches = ('gfx936',) if bw1000_qwen or m.num_experts == 192 else ('gfx936', 'gfx938')
         if _device_architecture() not in arches:
             return 'INT8 EP worker architecture is not qualified for this profile'
-    if getattr(m, 'is_fused_shared_expert_requested', getattr(m, 'aiter_fmoe_shared_expert_enabled', False)):
+    if (getattr(m, 'is_fused_shared_expert_requested', False)
+            or getattr(m, 'aiter_fmoe_shared_expert_enabled', False)):
         return 'INT8 ASM shared expert fusion is not validated'
     if (m.hidden_dim != m.hidden_dim_unpadded
             or m.intermediate_size_per_partition != m.intermediate_size_per_partition_unpadded

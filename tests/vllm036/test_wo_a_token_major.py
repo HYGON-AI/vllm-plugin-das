@@ -55,7 +55,7 @@ def test_startup_policy(monkeypatch, supported, override, expected):
     monkeypatch.setattr(wo, '_publish', publish)
     spec = wo.extension_spec()
     assert (wo._CAPABILITY in spec.capabilities) is expected
-    spec.activate(NS(vllm_version='0.33.0'))
+    spec.activate(NS(vllm_version='0.36.0'))
     assert publish.call_count == int(expected)
 
 
