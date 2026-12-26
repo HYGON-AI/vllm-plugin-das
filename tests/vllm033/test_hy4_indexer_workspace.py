@@ -16,7 +16,8 @@ def native_metadata_on_cpu(monkeypatch):
     monkeypatch.setattr(torch_utils, 'PIN_MEMORY', False)
 
     def cpu_kernel(query_cu, seqs, kv_cu, row_cu, mapping, ks, ke,
-                   start, stop, rank, world, interleave, *, num_reqs, COMPRESS_RATIO):
+                   start, stop, rank, world, interleave, *, num_reqs, COMPRESS_RATIO, positions=None):
+        assert positions is None
         assert rank == 0 and world == 1 and COMPRESS_RATIO == 1
         for r in range(num_reqs):
             mapping[int(kv_cu[r]):int(kv_cu[r+1])] = r
@@ -92,6 +93,12 @@ def assert_equivalent(original, result):
         assert new.token_to_seq.tolist() == [r for r, (lo, hi) in enumerate(zip(
             new.cu_seq_lens[:-1].tolist(), new.cu_seq_lens[1:].tolist())) for _ in range(hi-lo)]
         assert len(new.token_to_seq) == new.total_seq_lens == new.local_total_seq_lens
+
+
+def test_shardq_gather_order_is_owned_by_core():
+    builder, common, original = case()
+    original.prefill.shardq_gather_indices = torch.tensor([0, 2, 4])
+    assert apply(builder, common, original) is original
 
 
 def test_native_metadata_two_segments_share_one_prefix():

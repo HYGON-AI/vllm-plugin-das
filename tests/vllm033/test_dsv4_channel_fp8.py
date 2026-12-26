@@ -16,7 +16,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 
 @pytest.mark.parametrize("operation", ["kernel_reload", "checkpoint_reload", "weight_transfer"])
 def test_auto_rejects_weight_updates_before_mutation(operation):
-    from vllm.model_executor.model_loader.reload.utils import validate_model_weight_update
+    from hcu_adapter.bridges.vllm_model_load import validate_model_weight_update
     from hcu_vllm_das.quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
 
     layer = torch.nn.Linear(2, 2)
@@ -32,24 +32,29 @@ def test_auto_rejects_weight_updates_before_mutation(operation):
     validate_model_weight_update(layer, operation=operation)
 
 
-@pytest.mark.parametrize("missing", ["validator", "inplace", "quant_method"])
-def test_auto_requires_core_preflight_before_packing(monkeypatch, missing):
-    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
-    from vllm.model_executor.model_loader.reload import inplace, utils
+@pytest.mark.parametrize("missing", ["validator", "config", "worker"])
+def test_auto_requires_worker_preflight_before_packing(monkeypatch, missing):
+    from hcu_adapter.bridges import vllm_model_load
+    from hcu_adapter.model_load import ModelMutationError
+    from vllm import config
     from hcu_vllm_das.moe import deepep_auto
     from hcu_vllm_das.quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
 
-    owner, name = {
-        "validator": (utils, "validate_model_weight_update"),
-        "inplace": (inplace, "validate_model_weight_update"),
-        "quant_method": (QuantizeMethodBase, "validate_weight_update"),
-    }[missing]
-    monkeypatch.delattr(owner, name)
+    cfg = SimpleNamespace(parallel_config=SimpleNamespace(
+        worker_cls="unsupported" if missing == "worker" else vllm_model_load.POST_MODEL_LOAD_WORKER,
+        distributed_executor_backend="mp", enable_elastic_ep=False,
+    ))
+    monkeypatch.setattr(config, "get_current_vllm_config_or_none",
+                        lambda: None if missing == "config" else cfg)
+    if missing == "validator":
+        monkeypatch.delattr(vllm_model_load, "validate_model_weight_update")
     method = object.__new__(HcuDSV41ChannelFP8MoEMethod)
     method._backend_mode = "auto"
     method._packed = None
     with patch.object(deepep_auto, "build_auto_kernel") as build:
-        with pytest.raises(RuntimeError, match="weight update preflight"):
+        error = ModelMutationError if missing == "worker" else RuntimeError
+        reason = "Adapter load seam" if missing == "worker" else "weight update preflight"
+        with pytest.raises(error, match=reason):
             method.process_weights_after_loading(None)
         build.assert_not_called()
 
@@ -61,7 +66,7 @@ def test_activation_rejects_foreign_release_before_publication(monkeypatch, vers
     calls = []
     monkeypatch.setattr(dsv4_activation, "_publication", None)
     monkeypatch.setattr(dsv4_activation._lifecycle, "run_once", lambda *args: calls.append(args))
-    with pytest.raises(RuntimeError, match="epoch-zero vLLM 0.33"):
+    with pytest.raises(RuntimeError, match="epoch-zero vLLM 0.36"):
         dsv4_activation.activate(SimpleNamespace(vllm_version=version))
     assert calls == []
 
@@ -178,6 +183,7 @@ def test_core_dspark_intermediate_mtp_config_retains_selected_quantization(monke
         quantization=candidate.NAME, allow_deprecated_quantization=False,
         hf_config=SimpleNamespace(model_type="deepseek_mtp", architectures=["DeepSeekV4MTPModel"]),
         model_arch_config=SimpleNamespace(quantization_config=schema()),
+        quantization_config=None,
     )
     from vllm.config import model as model_owner
 

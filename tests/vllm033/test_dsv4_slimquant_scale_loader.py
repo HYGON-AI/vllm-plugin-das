@@ -19,14 +19,14 @@ def experts(tp_rank, ep_rank, tp_size, ep_size):
     torch.nn.Module.__init__(layer)
     layer.quant_config = SimpleNamespace(get_name=lambda: "compressed-tensors")
     layer.quant_method = SimpleNamespace()
-    layer.moe_config = SimpleNamespace(
+    layer.moe_config = SimpleNamespace(num_experts=8,
         tp_rank=tp_rank, is_act_and_mul=True,
         moe_parallel_config=SimpleNamespace(tp_size=tp_size),
     )
-    layer._fused_shared_expert_quantizer = None
+    layer.shared_expert_online_loader = None
     local_experts = 8 // ep_size
     start = ep_rank * local_experts
-    layer.expert_map_manager = SimpleNamespace(
+    layer.expert_map_manager = SimpleNamespace(num_fused_shared_experts=0,
         map_global_to_local=lambda expert: expert - start
         if start <= expert < start + local_experts else -1,
     )
@@ -55,7 +55,7 @@ def tiny(role, tp_rank=0, ep_rank=0, tp_size=1, ep_size=1):
     block.ffn.experts.routed_experts = experts(tp_rank, ep_rank, tp_size, ep_size)
     if role == "main":
         model.layers = torch.nn.ModuleList([block])
-        model.is_fused_shared_expert_enabled = False
+        model.fused_shared_expert_layers = set()
         model.use_mega_moe = False
     else:
         model.model = torch.nn.Module()

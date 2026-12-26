@@ -426,7 +426,7 @@ class _PrefillPolicy:
                 raise ValueError("AX_TRA158_WAIT_S must be between 0 and 240 seconds")
             if (os.getenv("AX_PREFIX_MODE", "probe" if preset else None) != "probe"
                     or cfg.parallel_config.prefill_context_parallel_size != 8
-                    or cfg.parallel_config.data_parallel_size != 1 or not self.vllm_config.use_v2_model_runner
+                    or cfg.parallel_config.data_parallel_size != 1
                     or not self.scheduler_config.enable_chunked_prefill
                     or self.scheduler_config.long_prefill_token_threshold
                     or self.scheduler_config.policy != "fcfs"):
@@ -462,7 +462,7 @@ class _PrefillPolicy:
     def _is_v2_pcp8_dp1_pp1(self, cfg):
         parallel = getattr(cfg, "parallel_config", None)
         return (
-            parallel is not None and self.vllm_config.use_v2_model_runner
+            parallel is not None
             and getattr(parallel, "prefill_context_parallel_size", None) == 8
             and getattr(parallel, "data_parallel_size", None) == 1
             and getattr(parallel, "pipeline_parallel_size", None) == 1
@@ -751,7 +751,7 @@ class _PrefillPolicy:
         # chunk is in flight. Both execute in FIFO order on each worker.
         cached = output.scheduled_cached_reqs
         config = self.vllm_config
-        if (cached.req_ids and self.vllm_config.use_v2_model_runner
+        if (cached.req_ids
                 and config.parallel_config.prefill_context_parallel_size > 1
                 and (config.kv_transfer_config is None or is_layer_split_mooncake_producer(config))
                 and not any(cached.num_output_tokens)
@@ -774,7 +774,7 @@ class _PrefillPolicy:
                     keeps_prompt_rows(req.sampling_params)))
             else:
                 output.hcu_prefill_continuations = tuple(continuations)
-        if (self.vllm_config.use_v2_model_runner and config.parallel_config.prefill_context_parallel_size > 1
+        if (config.parallel_config.prefill_context_parallel_size > 1
                 and getattr(config.model_config, "quantization", None) == "hcu_dsv41_ct_w4a8"):
             from .dsv41.prefill_tokens import compact_prefill_tokens
             compact_prefill_tokens(output.scheduled_new_reqs)

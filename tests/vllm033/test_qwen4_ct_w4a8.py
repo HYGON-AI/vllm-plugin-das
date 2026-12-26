@@ -114,7 +114,7 @@ def expert_layer():
     layer.ckpt_down_proj_name = "down_proj"
     layer.moe_config = NS(
         moe_backend="aiter", in_dtype=torch.bfloat16, activation=MoEActivation.SILU,
-        num_logical_experts=256, hidden_dim=2048, intermediate_size_per_partition=512,
+        num_experts=256, num_logical_experts=256, hidden_dim=2048, intermediate_size_per_partition=512,
         experts_per_token=8, has_bias=False, is_lora_enabled=False,
         moe_parallel_config=NS(tp_size=1, dp_size=1, pcp_size=1, sp_size=1,
                                use_ep=False, enable_eplb=False),
@@ -198,7 +198,7 @@ def test_draft_ct_matches_checkpoint_names(monkeypatch, target, ignore):
 
 @pytest.mark.parametrize("operation", ["checkpoint_reload", "kernel_reload", "weight_transfer"])
 def test_weight_update_preflight_rejects_before_mutation(operation):
-    from vllm.model_executor.model_loader.reload.utils import validate_model_weight_update
+    from hcu_adapter.bridges.vllm_model_load import validate_model_weight_update
 
     from hcu_vllm_das.qwen4.w4a8_moe import Qwen4PackedMethod
 
@@ -230,8 +230,8 @@ def test_require_every_packed_expert_shard(monkeypatch, missing):
     moe.is_act_and_mul = True
     moe.is_sequence_parallel = False
     layer.apply_router_weight_on_input = False
-    layer.quant_config = layer._fused_shared_expert_quantizer = None
-    layer.expert_map_manager = NS(map_global_to_local=lambda i: i)
+    layer.quant_config = layer.shared_expert_online_loader = None
+    layer.expert_map_manager = NS(num_fused_shared_experts=0, map_global_to_local=lambda i: i)
     layer.quant_method = method = Qwen4PackedMethod(moe)
     method.create_weights(layer, 256, 16, 8, torch.bfloat16, weight_loader=layer.weight_loader)
     prepared = []

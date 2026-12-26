@@ -66,7 +66,6 @@ class HcuDSV41ChannelFP8MoEMethod(CompressedTensorsW8A8Fp8MoEMethod):
             raise RuntimeError(
                 f"DeepEP auto cannot update both HT and LL layouts via {operation}; restart the worker"
             )
-        return super().validate_weight_update(layer, operation=operation)
 
     def process_weights_after_loading(self, layer):
         if self._backend_mode == "auto":

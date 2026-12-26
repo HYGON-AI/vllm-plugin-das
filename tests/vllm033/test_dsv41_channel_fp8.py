@@ -90,6 +90,7 @@ def select(c, schema, model_config=None, user_quant=None):
     config = SimpleNamespace(
         quantization=user_quant,
         model_arch_config=SimpleNamespace(quantization_config=copy.deepcopy(schema)),
+        quantization_config=None,
         hf_config=model_config or hf(),
         allow_deprecated_quantization=False,
     )

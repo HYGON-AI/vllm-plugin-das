@@ -197,12 +197,12 @@ def test_w4a8_rejects_late_checkpoint_writes(monkeypatch, rank):
     moe = layer.moe_config
     moe.tp_rank, moe.tp_shard_with_padding, moe.is_act_and_mul = rank, False, True
     moe.hidden_dim, moe.intermediate_size_per_partition = 256, 128
-    moe.num_logical_experts = moe.num_local_experts = moe.experts_per_token = 1
+    moe.num_experts = moe.num_logical_experts = moe.num_local_experts = moe.experts_per_token = 1
     moe.ep_size = moe.dp_size = moe.pcp_size = moe.max_num_tokens = 1
     moe.is_sequence_parallel = layer.apply_router_weight_on_input = False
     moe.swiglu_alpha = moe.swiglu_beta = layer.swiglu_limit = None
-    layer._fused_shared_expert_quantizer = None
-    layer.expert_map_manager = NS(map_global_to_local=lambda i: i)
+    layer.shared_expert_online_loader = None
+    layer.expert_map_manager = NS(num_fused_shared_experts=0, map_global_to_local=lambda i: i)
     layer.quant_config = owner.Glm53PackedConfig.from_config(checkpoint())
     method = layer.quant_method = owner.Glm53PackedMethod(moe)
     method.create_weights(layer, 1, moe.hidden_dim, moe.intermediate_size_per_partition,
@@ -284,10 +284,10 @@ def _triton_layer(monkeypatch, rank, hidden=256, intermediate=128):
     moe = layer.moe_config
     moe.tp_rank, moe.tp_shard_with_padding, moe.is_act_and_mul = rank, False, True
     moe.hidden_dim, moe.intermediate_size_per_partition = hidden, intermediate
-    moe.num_logical_experts = moe.num_local_experts = 1
+    moe.num_experts = moe.num_logical_experts = moe.num_local_experts = 1
     moe.moe_backend = "triton"
-    layer._fused_shared_expert_quantizer = None
-    layer.expert_map_manager = NS(map_global_to_local=lambda i: i)
+    layer.shared_expert_online_loader = None
+    layer.expert_map_manager = NS(num_fused_shared_experts=0, map_global_to_local=lambda i: i)
     layer.quant_config = owner.Glm53PackedConfig.from_config(checkpoint())
     weight = owner.QuantizationArgs(num_bits=4, type="int", strategy="group",
                                     group_size=128, symmetric=True)

@@ -86,7 +86,7 @@ def test_same_directory_export_keeps_core_shard_boundaries_and_cold_reload(
         for tensor in restored.state_dict().values():
             tensor.zero_()
     loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
-    loader.load_weights(restored, SimpleNamespace(model=str(tmp_path), model_weights=None))
+    loader.load_weights(restored, SimpleNamespace(model=str(tmp_path), model_weights=None, revision=None))
     assert final_shards == initial_shards
     for name, tensor in restored.state_dict().items():
         torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
@@ -131,7 +131,7 @@ def test_sharded_reload_preserves_values_storage_and_dispatch(
         with torch.no_grad():
             for tensor in restored.state_dict().values():
                 tensor.zero_()
-        loader.load_weights(restored, SimpleNamespace(model=str(tmp_path), model_weights=None))
+        loader.load_weights(restored, SimpleNamespace(model=str(tmp_path), model_weights=None, revision=None))
         assert restored.projection.weight is weight
         assert weight.untyped_storage() is storage
         assert (weight.data_ptr(), weight.stride()) == (pointer, stride)
@@ -168,7 +168,7 @@ def test_glm_reload_keeps_core_padding_dtype_and_missing_key_semantics(exporter,
     with torch.no_grad():
         weight.fill_(-1)
     loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
-    config = SimpleNamespace(model=str(tmp_path), model_weights=None)
+    config = SimpleNamespace(model=str(tmp_path), model_weights=None, revision=None)
     loader.load_weights(model, config)
     expected = torch.full((6, 4), -1, dtype=torch.bfloat16)
     expected[:2, :3] = checkpoint["projection.weight"]
@@ -199,6 +199,6 @@ def test_glm_and_qwen_nn_parameters_share_one_loader_hook(exporter, tmp_path, mo
         model.projection.weight.zero_()
         model.qwen.weight.zero_()
     loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
-    loader.load_weights(model, SimpleNamespace(model=str(tmp_path), model_weights=None))
+    loader.load_weights(model, SimpleNamespace(model=str(tmp_path), model_weights=None, revision=None))
     for name, tensor in model.state_dict().items():
         torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)

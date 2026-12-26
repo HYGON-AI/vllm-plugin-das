@@ -120,7 +120,7 @@ def route(monkeypatch):
     vars(mod).update(torch=torch, ops=NS(scaled_int8_quant=quant), ColumnParallelLinear=Column,
                      ReplicatedLinear=Replicated, CompressedTensorsW8A8Int8=Scheme,
                      adapter_module={'dsv41_int8_linear': NS(HcuDSV41Int8LinearMethod=Method)}.__getitem__,
-                      triton=NS(TritonInt8ScaledMMLinearKernel=Kernel),
+                      triton=NS(TritonInt8LinearKernel=Kernel),
                      CompilationMode=NS(NONE='NONE'), CUDAGraphMode=NS(
                          NONE='NONE', FULL_AND_PIECEWISE='FULL_AND_PIECEWISE',
                          FULL_DECODE_ONLY='FULL_DECODE_ONLY'),

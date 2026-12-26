@@ -88,7 +88,7 @@ def test_ray_exclusions_take_precedence(actor_env, monkeypatch):
 def test_scheduler_overrides_preserve_compile_keys(actor_env, monkeypatch, initial, override):
     from vllm.compilation.caching import aot_compile_hash_factors
 
-    cfg = SimpleNamespace(compute_hash=lambda: "fixed-model")
+    cfg = SimpleNamespace(compile_factors=lambda: {"model": "fixed-model"})
     for name in (*_OVERRIDES, _PRESET):
         monkeypatch.delenv(name, raising=False)
     for name, value in initial.items():
@@ -106,7 +106,7 @@ def test_scheduler_overrides_preserve_compile_keys(actor_env, monkeypatch, initi
 def test_kernel_overrides_still_affect_compile_keys(actor_env, monkeypatch, name, master):
     from vllm.compilation.caching import aot_compile_hash_factors
 
-    cfg = SimpleNamespace(compute_hash=lambda: "fixed-model")
+    cfg = SimpleNamespace(compile_factors=lambda: {"model": "fixed-model"})
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
     monkeypatch.delenv(name, raising=False)
     default = aot_compile_hash_factors(cfg)
@@ -128,7 +128,7 @@ def test_worker_top512_default_keeps_driver_cache_key(actor_env, monkeypatch):
     from vllm.compilation.caching import aot_compile_hash_factors
 
     key = "HCU_DSV41_PREFILL_TOP512"
-    cfg = SimpleNamespace(compute_hash=lambda: "fixed-model")
+    cfg = SimpleNamespace(compile_factors=lambda: {"model": "fixed-model"})
     device = SimpleNamespace(type="cuda")
     monkeypatch.setattr(environment, "_top512_auto", None)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")

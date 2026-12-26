@@ -59,10 +59,10 @@ def layer_and_weights(rank=0):
     layer.global_num_experts = 8
     layer.quant_config = SimpleNamespace(get_name=lambda: candidate.NAME)
     layer.quant_method = SimpleNamespace()
-    layer.moe_config = SimpleNamespace(tp_rank=0, is_act_and_mul=True, tp_shard_with_padding=False,
+    layer.moe_config = SimpleNamespace(num_experts=8,tp_rank=0, is_act_and_mul=True, tp_shard_with_padding=False,
                                       moe_parallel_config=SimpleNamespace(tp_size=1))
-    layer._fused_shared_expert_quantizer = None
-    layer.expert_map_manager = SimpleNamespace(map_global_to_local=lambda expert: 0 if expert == rank else -1)
+    layer.shared_expert_online_loader = None
+    layer.expert_map_manager = SimpleNamespace(num_fused_shared_experts=0,map_global_to_local=lambda expert: 0 if expert == rank else -1)
     weights = SlimQuantWeights(layer, 1, 512, 256, layer.weight_loader, {})
     return layer, weights
 
@@ -181,23 +181,18 @@ def test_core_reload_metadata_does_not_retain_packed_layers():
 
 
 def test_legacy_core_rejected_before_provider_or_packing(monkeypatch):
-    from vllm.model_executor.model_loader.reload import inplace
+    from hcu_adapter.bridges import vllm_model_load
     from hcu_vllm_das.moe.dsv4_slimquant import HcuDSV4SlimQuantMoEMethod
 
-    monkeypatch.delattr(inplace, 'validate_model_weight_update', raising=False)
+    monkeypatch.delattr(vllm_model_load, 'validate_model_weight_update')
     with pytest.raises(RuntimeError, match='weight update preflight'):
         HcuDSV4SlimQuantMoEMethod(None, None)
 
 
 @pytest.mark.parametrize('operation', ['checkpoint_reload', 'kernel_reload', 'weight_transfer'])
 def test_preflight_rejects_updates_before_parameter_replacement(operation):
-    from vllm.model_executor.model_loader.reload import inplace, utils
+    from hcu_adapter.bridges.vllm_model_load import validate_model_weight_update
     from hcu_vllm_das.moe.dsv4_slimquant import HcuDSV4SlimQuantMoEMethod
-    from hcu_vllm_das.moe.packed_reload import require_update_preflight
-
-    if not hasattr(utils, 'validate_model_weight_update'):
-        pytest.skip('Core lacks weight update preflight')
-    require_update_preflight()
 
     layer, weights = layer_and_weights()
     layer.quant_method = object.__new__(HcuDSV4SlimQuantMoEMethod)
@@ -217,14 +212,8 @@ def test_preflight_rejects_updates_before_parameter_replacement(operation):
     expected = method.apply(target, torch.ones(1, 512), None, None, None, None)
     before = {name: (param, param.clone(), param.data_ptr(), param._version)
               for name, param in layer.named_parameters()}
-    updates = iter((name, torch.zeros_like(param)) for name, param in layer.named_parameters())
     with pytest.raises(RuntimeError, match=operation):
-        if operation == 'weight_transfer':
-            utils.validate_model_weight_update(layer, operation=operation)
-        else:
-            inplace.reload_weights(SimpleNamespace(), layer, updates, None,
-                                   is_checkpoint_format=operation == 'checkpoint_reload')
-    assert next(updates)[0] == next(iter(before))
+        validate_model_weight_update(layer, operation=operation)
     for name, (param, data, pointer, version) in before.items():
         assert getattr(layer, name) is param and param.device == data.device
         assert param.data_ptr() == pointer and param._version == version

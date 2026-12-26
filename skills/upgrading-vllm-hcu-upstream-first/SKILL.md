@@ -1087,3 +1087,9 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 - Prefer Core initial_placement with rebalance=false when the loader supports it. Verify EP world, model layer IDs, replica multiplicity, a map round trip and changed-input HCU graph replay. Keep existing hcu_static_eplb for dedicated loaders, separate from --enable-eplb. Do not use map-only checks as model qualification.
 - Use Core DecodeBenchConnector for synthetic KV. Compare external KV, local compute and local hit deltas, with fresh prompts each run. Separately run uneven prefills on DP + EP with idle ranks. Confirm actual DeepEP backend and health.
 - Use Core synthetic rejection sampling. For MTP3 [1,1,0], check per-position accepted counters, total accepted tokens, drafts and draft tokens. A target average length includes the bonus token. Never mix these runs into HumanEval scores.
+
+### 0.36 loader and scheduler migration
+
+- Source expert count and rank from routed_experts.expert_map_manager. Check replicated experts under TP and keep native ShardQ gather order. Do not infer EP partitions from the TP process group.
+- Validate packed methods through the paired Adapter Worker before mutations. Keep native module validators in Core. Check checkpoint, kernel, target transfer and draft transfer separately. If the Worker cannot enforce the preflight, reject routes requiring it before packing.
+- Keep checkpoint quantization metadata in model_arch_config. Use quantization_config only for online quantization arguments. Re-run the installed portable lane and both hardware tiers after changing loader fixtures.

@@ -166,7 +166,6 @@ class DeepseekV3ChannelMethod(CompressedTensorsW8A8Fp8MoEMethod):
     def validate_weight_update(self, layer, *, operation):
         if operation == "kernel_reload":
             raise RuntimeError("DeepSeek AITER requires checkpoint reload to rebind prepared weights")
-        return super().validate_weight_update(layer, operation=operation)
 
     def process_weights_after_loading(self, layer):
         policy.check_health()

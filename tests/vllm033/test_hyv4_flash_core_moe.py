@@ -82,7 +82,13 @@ def _signature(path, function):
     args = fn.args
     assert not args.vararg and not args.kwarg, "Core signature must be explicit"
     defaults = [inspect.Parameter.empty] * (len(args.args) - len(args.defaults))
-    defaults += [ast.literal_eval(d) for d in args.defaults]
+    def default(d):
+        if ast.unparse(d) == "RoutedScaleMode.ROUTER":
+            from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
+            return RoutedScaleMode.ROUTER
+        return ast.literal_eval(d)
+
+    defaults += [default(d) for d in args.defaults]
     return inspect.Signature(
         [
             inspect.Parameter(a.arg, inspect.Parameter.POSITIONAL_OR_KEYWORD, default=d)
@@ -93,7 +99,7 @@ def _signature(path, function):
                 a.arg,
                 inspect.Parameter.KEYWORD_ONLY,
                 default=(
-                    ast.literal_eval(d) if d is not None else inspect.Parameter.empty
+                    default(d) if d is not None else inspect.Parameter.empty
                 ),
             )
             for a, d in zip(args.kwonlyargs, args.kw_defaults)
@@ -232,6 +238,12 @@ class _Harness:
             def __init__(self, args):
                 super().__init__()
                 self.args = args
+                self.routed_experts = SimpleNamespace(
+                    expert_map_manager=SimpleNamespace(
+                        ep_size=1, ep_rank=0, global_num_experts=args["num_experts"],
+                        local_num_experts=args["num_experts"],
+                    )
+                )
                 width, size = args["intermediate_size"], args["hidden_size"]
                 self.w13 = _weight(
                     args["prefix"] + ".w13", (args["num_experts"], 2, width, size)
@@ -728,10 +740,10 @@ def test_core_identity_loader_metadata_factory_and_gate_contract(monkeypatch):
         "n_redundant_experts",
         "n_physical_experts",
         "n_local_physical_experts",
-        "physical_expert_start",
-        "physical_expert_end",
     ):
         assert getattr(model, name) == getattr(baseline, name), name
+    assert model.ep_size == 1 and model.ep_rank == 0
+    assert model.n_local_physical_experts == model.n_routed_experts
     names = dict(model.named_parameters())
     assert "gate.weight" in names and "expert_bias" in names
     assert model.gate.weight.dtype == model.expert_bias.dtype == torch.float32

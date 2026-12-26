@@ -141,12 +141,10 @@ def test_expert_offload_is_rejected_before_method_or_binding(
         assert len(calls) == 1
 
 
-@pytest.mark.parametrize('missing', ['utils', 'inplace'])
-def test_legacy_core_rejected_before_method_construction(deployment, monkeypatch, missing):
-    from vllm.model_executor.model_loader.reload import inplace, utils
+def test_missing_worker_guard_rejected_before_method_construction(deployment, monkeypatch):
+    from hcu_adapter.bridges import vllm_model_load
 
-    monkeypatch.delattr({'utils': utils, 'inplace': inplace}[missing],
-                        'validate_model_weight_update', raising=False)
+    monkeypatch.delattr(vllm_model_load, 'validate_model_weight_update')
     with pytest.raises(RuntimeError, match='weight update preflight'):
         METHOD(None, None, deployment[2].moe_config)
 

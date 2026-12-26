@@ -113,7 +113,7 @@ def test_sharded_export_bounds_live_cpu_copies_to_current_shard(
     assert len(live_counts) == (8 + max_tensors_per_shard - 1) // max_tensors_per_shard
     assert all(reference() is None for reference in copies)
     loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
-    loader.load_weights(restored, NS(model=str(tmp_path), model_weights=None))
+    loader.load_weights(restored, NS(model=str(tmp_path), model_weights=None, revision=None))
     for name, projection in model.named_children():
         assert projection.weight.data_ptr() == pointers[name]
         torch.testing.assert_close(restored.get_submodule(name).weight,
@@ -271,7 +271,7 @@ def test_worker_sharded_export_and_core_reload_preserve_live_nn_weights(
     if tied:
         restored.alias = restored.projection
     checkpoint_loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
-    checkpoint_loader.load_weights(restored, NS(model=str(tmp_path), model_weights=None))
+    checkpoint_loader.load_weights(restored, NS(model=str(tmp_path), model_weights=None, revision=None))
     torch.testing.assert_close(restored.projection.weight, expected, rtol=0, atol=0)
     torch.testing.assert_close(restored.projection.bias, bias, rtol=0, atol=0)
     if tied:

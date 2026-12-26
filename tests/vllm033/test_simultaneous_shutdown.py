@@ -73,7 +73,7 @@ def test_simultaneous_shutdown(monkeypatch, mode):
         stop_d = None
         try:
             async with owner(ctx, d, dispatch_cancel) as (p, commands):
-                meta = m.core.PullReqMeta("D", "t", [[2]], "p", "")
+                meta = m.OwnerPullReqMeta("D", "t", [[2]], "p", "")
                 d.receive_kv("p", {"D": meta})
                 while not p._waiting_for_publication:
                     await asyncio.sleep(0.001)
@@ -132,7 +132,7 @@ def test_cancel_after_partial_result(monkeypatch, last):
         worker._encoder = msgspec.msgpack.Encoder()
         worker._xfer_resp_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferResponse)
         worker._build_pull_metadata = lambda *args, **kwargs: ['layout']
-        pulls = {r: m.core.PullReqMeta(r, r, [[1]], 'p', '', pull_tasks_count=1)
+        pulls = {r: m.OwnerPullReqMeta(r, r, [[1]], 'p', '', pull_tasks_count=1)
                  for r in ('a', 'b', 'c')}
         reading, retry, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
         frames = asyncio.Queue()
