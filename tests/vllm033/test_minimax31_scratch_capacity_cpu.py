@@ -3,7 +3,7 @@ import json
 import torch
 from hcu_vllm_das.quantization.minimax31 import restore_minimax31_scratch
 from hcu_vllm_das.parallel.minimax31_pcp import MiniMax31PCPSparseAttention
-from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
+from vllm.model_executor.model_loader.utils import _register_processed_tensors
 
 class Impl(torch.nn.Module):
     def __init__(self, shared):
@@ -28,20 +28,13 @@ class MiniMaxM3Model(torch.nn.Module):
         self.layers = torch.nn.ModuleList([Layer(self.topk_indices_buffer), Layer(self.topk_indices_buffer)])
 MiniMaxM3Model.__module__ = 'vllm.models.minimax_m3.amd.model'
 
-class Entry:
-    kind = 'buffer'
-    def __init__(self, tensor): self.tensor = tensor
-    def rebuild(self, _): return self.tensor
-class State:
-    aliases = {}
-    def __init__(self, tensors):
-        self.entries = {f'layers.{i}.self_attn.indexer.impl.topk_completion_counter':Entry(t) for i,t in enumerate(tensors)}
-
 def make(tokens, shape=(4,2048), dtype=torch.int32):
     with torch.device('meta'): model = MiniMaxM3Model(tokens)
     producer = [torch.full(shape, 7, dtype=dtype), torch.full(shape, 9, dtype=dtype)]
-    loader = object.__new__(IpcModelLoader); loader.mode = 'zero_copy'
-    loader._apply_entries(model, State(producer), 0)
+    tensors = {f'layers.{i}.self_attn.indexer.impl.topk_completion_counter': t
+               for i, t in enumerate(producer)}
+    manifest = {'tensors': {name: {'is_param': False} for name in tensors}}
+    _register_processed_tensors(model, tensors, manifest, {})
     return model, producer
 
 def test_ipc_counter_capacity_and_ownership():

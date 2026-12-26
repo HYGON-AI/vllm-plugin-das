@@ -7,7 +7,7 @@ import torch
 
 from vllm.config import CacheConfig, LoadConfig
 from vllm.config.multimodal import MultiModalConfig
-from vllm.model_executor.model_loader.weight_cache.protocol import (
+from vllm.preload.protocol import (
     CacheConfigMismatchError, UnsupportedQuantForIPCError, check_ipc_quant_support,
 )
 from hcu_vllm_das.strict_preload import daemon, ipc_loader
@@ -201,3 +201,22 @@ def test_pp_key_uses_effective_range_and_total(tmp_path, monkeypatch):
     larger = key(cfg, pp_size=2, pp_rank=0)
     assert larger.pp_layers == (33, 0, 16)
     assert first.mismatched_fields(larger) == ["pp_layers"]
+
+
+@pytest.mark.parametrize("operation,role", [
+    ("reload_weights", "target"), ("start_weight_update", "target"),
+    ("start_weight_update", "draft"),
+])
+def test_packed_preflight_rejects_only_active_role(operation, role):
+    from hcu_vllm_das import slimquant_packed_aiter as packed
+
+    target, draft = torch.nn.Sequential(torch.nn.Identity()), torch.nn.Sequential(torch.nn.Identity())
+    worker = NS(get_model=lambda: target, get_draft_model=lambda: draft)
+    context = NS(worker=worker, operation=operation, role=role)
+    selected, other = (draft, target) if role == "draft" else (target, draft)
+    method = packed.SlimQuantPackedAiterExperts.__new__(packed.SlimQuantPackedAiterExperts)
+    other[0].quant_method = method
+    packed._guard_packed_weights(context)
+    selected[0].quant_method = method
+    with pytest.raises(NotImplementedError, match="restart"):
+        packed._guard_packed_weights(context)

@@ -199,7 +199,8 @@ def test_ct_binding_keeps_optional_v4_configs_and_shared_pool(monkeypatch, mixed
     _seams.bind_ct_w4a8()
     assert base == [_seams._ct_w4a8_config_provider]
     assert pool == ['shared']
-    expected = {'hcu_hy4_ct_w4a8', 'hcu_hy4_channel_fp8'}
+    expected = {'hcu_hy4_ct_w4a8', 'hcu_hy4_channel_fp8', 'hcu_glm5next_pd_channel_fp8'}
+    assert providers['hcu_glm5next_pd_channel_fp8'] is _seams._glm5next_pd_provider
     if mixed:
         expected.add('hcu_dsv4_slimquant_w4a8')
     if fp8:

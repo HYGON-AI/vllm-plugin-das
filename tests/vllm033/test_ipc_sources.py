@@ -10,30 +10,40 @@ import pytest
 import torch
 from safetensors.torch import save_file
 from vllm.config import CacheConfig, KernelConfig, LoadConfig
+from vllm.config.engram import EngramConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
+from vllm.preload.protocol import CacheConfigMismatchError
 
 from hcu_vllm_das.strict_preload import daemon, ipc_loader
 
 
 @pytest.fixture
 def pair(tmp_path, monkeypatch):
-    model = NS(model=str(tmp_path), hf_config=NS(), hf_text_config=NS(), is_moe=False,
+    model = NS(model=str(tmp_path), multimodal_config=None, hf_config=NS(), hf_text_config=NS(), is_moe=False,
                quantization=None, quantization_config=None, revision=None, dtype=torch.float32)
     from hcu_adapter.bridges.vllm_model_load import POST_MODEL_LOAD_WORKER
-    parallel = NS(worker_cls=POST_MODEL_LOAD_WORKER, distributed_executor_backend="uni",
+    from dataclasses import make_dataclass
+    def parallel_config(**values):
+        # Core constructs the rank-local view with dataclasses.replace.
+        values.update(rank=0, data_parallel_rank=0, data_parallel_rank_local=0)
+        return make_dataclass("Parallel", list(values))(**values)
+
+    parallel = parallel_config(worker_cls=POST_MODEL_LOAD_WORKER, distributed_executor_backend="uni",
                   enable_elastic_ep=False, tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1,
                   enable_eplb=False, enable_expert_parallel=False, expert_placement_strategy="linear")
     runtime = NS(model_config=model, parallel_config=parallel, cache_config=CacheConfig(),
-                 kernel_config=KernelConfig(), use_v2_model_runner=False, engram_config=None,
-                 device_config=NS(device="cpu"), speculative_config=None)
+                 kernel_config=KernelConfig(), attention_config=NS(indexer_kv_dtype="auto"), use_v2_model_runner=False, engram_config=None,
+                 device_config=NS(device="cpu"), speculative_config=None,
+                 compilation_config=NS(static_forward_context={}))
     layer = torch.nn.Module()
     disk_loader = NS(create_model=lambda *a: layer, load_weights=lambda *a: None)
     monkeypatch.setattr(daemon.native, "get_model_loader", lambda cfg: disk_loader)
     monkeypatch.setattr(daemon.native, "init_workspace_manager", lambda *a: None)
     monkeypatch.setattr(daemon.native, "process_weights_after_loading", lambda *a: None)
-    monkeypatch.setattr(daemon, "get_current_device_uuid", lambda: None)
-    monkeypatch.setattr(ipc_loader.native, "check_ipc_platform_support", lambda: None)
+    from vllm.model_executor.model_loader import ipc_weight_cache_loader
+    monkeypatch.setattr(ipc_weight_cache_loader, "get_current_device_uuid", lambda: "cpu-test")
+    monkeypatch.setattr(daemon, "get_current_device_uuid", lambda: "cpu-test")
+    monkeypatch.setattr(ipc_loader.core_protocol, "check_ipc_platform_support", lambda: None)
     for fn in ("get_pp_group", "get_dp_group"):
         monkeypatch.setattr(ipc_loader, fn, lambda: NS(world_size=1, rank_in_group=0))
     monkeypatch.setattr(ipc_loader, "get_tensor_model_parallel_rank", lambda: 0)
@@ -43,11 +53,11 @@ def pair(tmp_path, monkeypatch):
     def start(fmt="auto", fallback=False, mode="copy", rank=0, draft=False, dp_rank=0):
         producer = NS(**vars(runtime))
         producer.load_config = LoadConfig(load_format=fmt)
-        owner = daemon.WeightCacheDaemon(producer, rank, 0, "unused", is_draft=draft, dp_rank=dp_rank)
+        owner = daemon.WeightCacheDaemon(producer, rank, 0, "unused", is_draft=draft)
         owner.model = owner.get_model()
         client = ipc_loader.IpcModelLoader(LoadConfig(
             load_format="ipc_cache",
-            model_loader_extra_config={"mode": mode, "fallback": fallback, "is_draft": draft},
+            model_loader_extra_config={"mode": mode, "fallback": fallback, "is_draft": draft, "state_timeout_s": 3.0},
         ))
 
         runtime.load_config = client.load_config
@@ -165,8 +175,7 @@ def test_reload_checks_local_declaration(pair, tmp_path, monkeypatch):
     secondary(pair, tmp_path, "kimi")
     _, client = pair.start()
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
-    for module in (ipc_loader, ipc_loader.native):
-        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config", lambda: pair.runtime)
     source = pair.layer.secondary_weights[0]
     source.prefix = "other."
     with pytest.raises(CacheConfigMismatchError, match="Secondary"):
@@ -328,8 +337,7 @@ def test_primary_declaration_on_fresh_and_cached_reload(pair, tmp_path, monkeypa
     save_file({"w": torch.ones(1)}, tmp_path / "model.safetensors")
     _, client = pair.start()
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
-    for module in (ipc_loader, ipc_loader.native):
-        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config", lambda: pair.runtime)
     for cached in (False, True):
         pair.layer.allow_patterns_overrides = ["model.safetensors"]
         with pytest.raises(CacheConfigMismatchError, match="Primary"):
@@ -415,8 +423,7 @@ def test_pp_partition_before_export(pair, tmp_path, monkeypatch, rank, fallback,
         monkeypatch.setitem(vars(envs), "VLLM_PP_LAYER_PARTITION", "16,16")
         with pytest.raises(CacheConfigMismatchError, match="PP layer range"):
             client.load_weights(model, pair.config)
-        for module in (ipc_loader, ipc_loader.native):
-            monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+        monkeypatch.setattr(ipc_loader, "get_current_vllm_config", lambda: pair.runtime)
         _, fresh = pair.start(rank=rank, mode=mode)
         with pytest.raises(CacheConfigMismatchError, match="PP layer range"):
             fresh.load_weights(model, pair.config)
@@ -459,8 +466,7 @@ def test_reload_checks_response_before_any_copy(
     target.register_buffer("last", torch.full((1,), 8.0))
     target.secondary_weights = getattr(pair.layer, "secondary_weights", ())
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
-    for module in (ipc_loader, ipc_loader.native):
-        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config", lambda: pair.runtime)
     if cached:
         client.load_weights(target, pair.config)
         assert client._cache_key == owner.cache_key
@@ -501,8 +507,7 @@ def test_reload_closes_received_descriptors_on_source_change(pair, tmp_path, mon
     torch.save({"w": torch.ones(1)}, path)
     owner, client = pair.start("pt", mode="zero_copy")
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
-    for module in (ipc_loader, ipc_loader.native):
-        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config", lambda: pair.runtime)
     if cached:
         client.load_weights(pair.layer, pair.config)
     received = []
@@ -517,7 +522,7 @@ def test_reload_closes_received_descriptors_on_source_change(pair, tmp_path, mon
         (tmp_path / "next").replace(path)
         entries = {k: TensorEntry("param", host_weight=HostWeightHandle((1,), torch.int8))
                    for k in ("a", "b")}
-        daemon.send_msg(conn, {"status": "ok", "entries": entries,
+        daemon.send_msg(conn, {"status": "ok", "entries": entries, "gpu_uuid": "cpu-test",
                                "daemon_generation": owner.generation})
         for _ in entries:
             socket.send_fds(conn, [b"H"], [conn.fileno()])
@@ -725,7 +730,7 @@ def test_alias_mismatch_before_reload_or_mapping(pair, tmp_path, monkeypatch, pr
     owner, client = pair.start()
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: _tiny_lm(not producer))
-    monkeypatch.setattr(ipc_loader.native, "get_current_vllm_config", lambda: pair.runtime)
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config", lambda: pair.runtime)
     monkeypatch.setattr(ipc_loader, "get_current_vllm_config", lambda: pair.runtime)
     monkeypatch.setattr(client, "_send_release", lambda: None)
     target = _tiny_lm(not producer)
@@ -755,8 +760,7 @@ def test_reload_checks_original_embedding_layout(pair, tmp_path, monkeypatch, ca
     monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: torch.nn.Module())
     monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", lambda *a: None)
     monkeypatch.setattr(client, "_send_release", lambda: None)
-    for module in (ipc_loader, ipc_loader.native):
-        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config", lambda: pair.runtime)
     target = client.load_model(pair.runtime, pair.config)
     pair.config.hf_config.tie_word_embeddings = True
     if not cached:
@@ -797,8 +801,7 @@ def linear_ipc(pair, monkeypatch):
         pair.loader.create_model = lambda runtime, config: create(config)
         pair.loader.load_weights = load
         monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
-        for module in (ipc_loader, ipc_loader.native):
-            monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+        monkeypatch.setattr(ipc_loader, "get_current_vllm_config", lambda: pair.runtime)
         monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: create(kw["model_config"]))
         monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", lambda *a: None)
         monkeypatch.setattr(DefaultModelLoader, "load_model", lambda *a, **kw: disk(pair.config))
@@ -1127,9 +1130,9 @@ def rotary(monkeypatch):
 @pytest.fixture
 def rope_model(pair, linear_ipc, tmp_path, rotary, monkeypatch, request):
     from vllm.model_executor.layers import linear
-    from vllm.model_executor.models import qwen2, qwen3
+    from vllm.model_executor.models import qwen3
 
-    family = qwen3 if getattr(request, "param", None) == "qwen3" else qwen2
+    family = qwen3
     monkeypatch.setattr(family, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: 0)
@@ -1148,9 +1151,8 @@ def rope_model(pair, linear_ipc, tmp_path, rotary, monkeypatch, request):
         cfg = config.hf_text_config
         args = (cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads,
                 getattr(cfg, "rope_parameters", None), cfg.max_position_embeddings)
-        if family is qwen3:
-            return qwen3.Qwen3Attention(*args, qkv_bias=True)
-        return qwen2.Qwen2Attention(*args)
+        # Core now uses the same attention implementation for both layouts.
+        return family.Qwen3Attention(*args, qkv_bias=True, qk_norm=getattr(request, "param", None) == "qwen3")
 
     def load(model, config):
         for name, tensor in torch.load(path, weights_only=True).items():
@@ -1626,7 +1628,8 @@ def cohere_draft(pair, tmp_path, linear_ipc, rotary, monkeypatch):
     monkeypatch.setattr(commandr, "RowParallelLinear", lambda *a, **kw: Output())
     monkeypatch.setattr(commandr, "CohereMLP", unused)
     monkeypatch.setattr(commandr, "select_norm_impl", lambda cfg: (unused, 1e-6))
-    for name in ("VocabParallelEmbedding", "ReplicatedLinear", "LayerNorm"):
+    monkeypatch.setattr(cohere_eagle, "select_norm_impl", lambda cfg: (unused, 1e-6))
+    for name in ("VocabParallelEmbedding", "ReplicatedLinear"):
         monkeypatch.setattr(cohere_eagle, name, unused)
     monkeypatch.setattr(cohere_eagle, "get_draft_quant_config", lambda runtime: None)
 
@@ -2149,8 +2152,7 @@ def test_reload_stages_all_sources(pair, tmp_path, monkeypatch, mode, cached, fa
         last = torch.full((5,), 8.)[:4].view(2, 2)
     target.register_buffer("last", last, persistent=False)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
-    for module in (ipc_loader, ipc_loader.native):
-        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+    monkeypatch.setattr(ipc_loader, "get_current_vllm_config", lambda: pair.runtime)
     rebuild = daemon.TensorEntry.rebuild
 
     def open_tensor(entry, device):
@@ -3104,7 +3106,7 @@ def ple_lookup(pair, linear_ipc, monkeypatch, tmp_path):
     monkeypatch.setattr(ipc_loader, "get_current_vllm_config_or_none", lambda: pair.runtime)
 
     def create(cfg):
-        return ple_layer.Qwen4ExpNGramEmbedding(cfg.hf_text_config, 4, 0, 8, "ple", "ple")
+        return ple_layer.Qwen4ExpNGramEmbedding(cfg.hf_text_config, 4, 0, 8, "ple")
 
     def load(model, cfg):
         model.ngram_embedding.weight.data.fill_(1)
@@ -3218,7 +3220,7 @@ def test_ple_lookup_engram(pair, ple_lookup, stage):
     model = client.load_model(pair.runtime, pair.config)
     model.ngram_embedding.weight.data.fill_(7)
     runtime = owner.vllm_config if stage == "export" else pair.runtime
-    runtime.engram_config = NS(cpu_offload=False, compute_hash=lambda: "new-engram")
+    runtime.engram_config = EngramConfig(cpu_offload=False)
     if stage == "fresh":
         _, client = pair.start()
     with pytest.raises(CacheConfigMismatchError, match="engram_config_hash"):
@@ -3253,7 +3255,7 @@ def _ple_multipliers(layer, seed):
 
 
 def _ple_table(kind, rank, padding=0):
-    from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEPerRowEmbeddingMethod
+    from hcu_vllm_das.qwen4.ple import Qwen4ExpPLEPerRowEmbeddingMethod
     from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
     from hcu_vllm_das.quantization.qwen4_channel_fp8 import Qwen4Bf16PleMethod
     from hcu_vllm_das.qwen4.ple_amd import HcuQwen4NGramEmbedding
@@ -3383,11 +3385,16 @@ def _ple_worker(model, monkeypatch):
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     worker = object.__new__(vllm_worker.Worker)
     worker.vllm_config = NS(
-        parallel_config=NS(), model_config=NS(dtype=torch.bfloat16),
+        parallel_config=NS(), model_config=NS(dtype=torch.bfloat16), speculative_config=None,
         weight_transfer_config=NS(backend="nccl"), load_config=NS(load_format="auto"),
     )
-    worker.model_runner = NS(reset_lora_state=lambda: None)
+    worker.model_runner = NS(on_target_weights_replaced=lambda: None, get_model=lambda: model)
     worker._weight_update_active = False
+    from contextlib import ExitStack
+    worker._incomplete_weight_updates = set()
+    worker._weight_update_is_draft = False
+    worker._kv_cache_reclaimable = False
+    worker._weight_update_kv_cache_loan = ExitStack()
     engine = worker.weight_transfer_engine = NCCLWeightTransferEngine(
         worker.vllm_config.weight_transfer_config, worker.vllm_config, torch.device("cpu"), model
     )
@@ -3721,7 +3728,7 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch, kind, defec
     monkeypatch.setattr(ple_amd, "get_current_vllm_config", lambda: pair.runtime)
     for module in (config, fp8, int8, ple):
         monkeypatch.setattr(module, "get_current_vllm_config_or_none", lambda: pair.runtime)
-    for module in (torch_utils, fp8, embedding):
+    for module in (torch_utils, fp8):
         monkeypatch.setattr(module, "get_accelerator_view_from_cpu_tensor", lambda t: t.detach())
     registered = set()
 
@@ -3740,7 +3747,7 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch, kind, defec
     monkeypatch.setattr(original, "allocate_embedding_weight", private)
     shards = _ple_shards(tmp_path, kind, defect)
     pair.runtime.load_config = LoadConfig(load_format="auto")
-    pair.runtime.engram_config = NS(cpu_offload=True, compute_hash=lambda: "offload")
+    pair.runtime.engram_config = EngramConfig(cpu_offload=True, dp_shared_memory=False)
     pair.config.dtype = torch.bfloat16
     vars(pair.config.hf_text_config).update(
         ple_layer_ids=[0], ngram_size=3, heads_per_ngram=1, vocab_size=128, eos_token_id=2,
@@ -3784,7 +3791,7 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch, kind, defec
 
     def process(layer, cfg, device):
         table = layer.ngram_embedding
-        expected = fp8.Qwen4Bf16PleMethod if kind == "bf16" else embedding.Qwen4ExpPLEPerRowEmbeddingMethod
+        expected = fp8.Qwen4Bf16PleMethod if kind == "bf16" else ple.Qwen4ExpPLEPerRowEmbeddingMethod
         assert type(table.quant_method) is expected
         table.quant_method.process_weights_after_loading(table)
 
@@ -3854,6 +3861,8 @@ def test_draft_kernel_override(pair, tables, monkeypatch, origin, before, after)
 
     class Draft(NS):
         apply_draft_overrides = SpeculativeConfig.apply_draft_overrides
+        def apply_draft_eplb_overrides(self, runtime):
+            return runtime  # This fixture tests kernel overrides without EPLB.
 
     monkeypatch.setattr(model_load._mutation_guards, "callbacks", {})
     bridge.register_model_mutation_guard(activation.ENTRY, activation._guard_shared_weights)
@@ -3961,7 +3970,6 @@ def test_tower_runner_drift_on_producer(pair, tables, monkeypatch, stage):
 @pytest.fixture
 def dp_ple(pair, linear_ipc, tmp_path, monkeypatch):
     from hcu_vllm_das.quantization.qwen4_channel_fp8 import Qwen4Bf16PleMethod
-    from vllm.config.engram import EngramConfig
     from vllm.models.qwen4_exp.amd import ple_layer
     from vllm.models.qwen4_exp.common import ngram_embedding as embedding
 
@@ -3986,7 +3994,7 @@ def dp_ple(pair, linear_ipc, tmp_path, monkeypatch):
     def create(config):
         quant = NS(get_embedding_method=lambda *a: Qwen4Bf16PleMethod())
         return ple_layer.Qwen4ExpNGramEmbedding(
-            config.hf_text_config, 8, 0, 8, "ple", "ple", quant_config=quant, params_dtype=cfg.dtype)
+            config.hf_text_config, 8, 0, 8, "ple", quant_config=quant, params_dtype=cfg.dtype)
 
     def load(model, config):
         table = model.ngram_embedding

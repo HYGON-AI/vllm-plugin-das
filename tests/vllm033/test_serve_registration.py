@@ -21,7 +21,7 @@ import tomllib
 from hcu_adapter.extensions import ExtensionContext, ExtensionStatus, activate_extensions
 from vllm.model_executor import model_loader
 from vllm.model_executor.layers import quantization
-from vllm.model_executor.model_loader.weight_cache import daemon
+from vllm.preload import daemon
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )

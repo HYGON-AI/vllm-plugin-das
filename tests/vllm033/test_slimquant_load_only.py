@@ -68,7 +68,7 @@ def test_candidate_public_registry_only_when_explicitly_invoked():
 
 
 def test_official_ipc_checks_and_postprocess_preserve_storage(monkeypatch):
-    from vllm.model_executor.model_loader.weight_cache.protocol import check_ipc_quant_support
+    from vllm.preload.protocol import check_ipc_quant_support
     from vllm.model_executor.model_loader import utils
     from vllm.model_executor.utils import weights_already_processed
     import vllm.model_executor.parameter as parameter

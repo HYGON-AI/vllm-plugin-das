@@ -44,18 +44,19 @@ def _worker(rank,role,config,address,socket_dir,generation,ready):
     from .minimax31_decode_activation import check_health
     check_health()
     daemon = DecodeDaemon(config,rank,rank,address,socket_dir,
-                         is_draft=role=="draft",dp_rank=rank)
+                         is_draft=role=="draft")
     daemon.decode_generation = generation
     daemon.load_model()
     daemon.warmup()
+    daemon.capture_state()
     daemon.release_distributed()
     def publish():
-        from vllm.model_executor.model_loader.weight_cache.daemon import exported_weight_bytes
+        from vllm.preload.utils import exported_weight_bytes
         ready.put({"role":role,"dp_rank":rank,"pid":os.getpid(),
             "process_birth":Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()[19],
             "pid_namespace":"container","gpu_uuid":daemon.decode_partition.gpu_uuid,
             "partition":daemon.decode_partition.to_dict(),"socket":daemon._socket_path,
-            "weight_bytes":exported_weight_bytes(daemon.model)})
+            "weight_bytes":exported_weight_bytes(daemon.state.storages)})
     daemon.serve_forever(ready_callback=publish)
 
 

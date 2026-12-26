@@ -271,7 +271,7 @@ def test_ct_channel_linear_ipc_round_trip(monkeypatch, family):
     from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
         CompressedTensorsW8A8Fp8,
     )
-    from vllm.model_executor.model_loader.weight_cache.protocol import check_ipc_quant_support
+    from vllm.preload.protocol import check_ipc_quant_support
     from vllm.model_executor.utils import weights_already_processed
     from vllm.model_executor.kernels.linear.fp8.triton import (
         TritonFp8LinearKernel,

@@ -45,7 +45,7 @@ def test_weight_cache_key_distinguishes_effective_ple_layout():
 
     text_config = SimpleNamespace(ple_layer_ids=[1], ngram_vocab_size_base=1024)
     config = SimpleNamespace(
-        model="checkpoint",
+        model="checkpoint", multimodal_config=None,
         hf_config=SimpleNamespace(architectures=["Qwen4ExpForConditionalGeneration"]),
         hf_text_config=text_config,
         quantization="slimquant_w4a8",
@@ -67,7 +67,7 @@ def test_weight_cache_keeps_runtime_scratch_at_engine_capacity():
     from vllm.config import LoadConfig
     from hcu_vllm_das.strict_preload.daemon import export_entries
     from hcu_vllm_das.strict_preload.ipc_loader import IpcModelLoader
-    from vllm.model_executor.model_loader.weight_cache.ipc_loader import _materialize_remaining_meta_tensors
+    from vllm.model_executor.model_loader.utils import _materialize_remaining_meta_tensors
     from hcu_vllm_das.strict_preload.protocol import WeightCacheState
 
     class Layer(torch.nn.Module):
@@ -121,10 +121,7 @@ def test_ipc_loader_reports_unsupported_mode_before_import(monkeypatch):
     from vllm.config import LoadConfig
     from hcu_vllm_das.strict_preload.ipc_loader import IpcModelLoader
     from hcu_vllm_das.strict_preload.protocol import UnsupportedWeightCacheModeError
-    from vllm.model_executor.model_loader.weight_cache.protocol import (
-        recv_msg,
-        send_msg,
-    )
+    from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
 
     def reject(connection):
         request = recv_msg(connection)
@@ -149,11 +146,8 @@ def test_ipc_loader_reports_unsupported_mode_before_import(monkeypatch):
 def test_ipc_loader_rejects_state_without_a_generation(monkeypatch, generation):
     from vllm.config import LoadConfig
     from hcu_vllm_das.strict_preload.ipc_loader import IpcModelLoader
-    from vllm.model_executor.model_loader.weight_cache.protocol import (
-        CacheConfigMismatchError,
-        recv_msg,
-        send_msg,
-    )
+    from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
+    from vllm.preload.protocol import CacheConfigMismatchError
 
     def serve(connection):
         assert recv_msg(connection)["cmd"] == GET_STATE
@@ -179,7 +173,7 @@ def test_daemon_rejects_release_without_the_current_generation(generation):
     from concurrent.futures import ThreadPoolExecutor
 
     from hcu_vllm_das.strict_preload.daemon import WeightCacheDaemon
-    from vllm.model_executor.model_loader.weight_cache.protocol import recv_msg, send_msg
+    from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
 
     server = object.__new__(WeightCacheDaemon)
     server.generation = "current"
@@ -201,13 +195,13 @@ def test_watch_survives_build_and_never_reconnects_to_replacement(monkeypatch):
 
     import torch
     from vllm.config import CacheConfig, LoadConfig
-    from vllm.model_executor.model_loader.weight_cache.protocol import recv_msg, send_msg
+    from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
     from hcu_vllm_das.strict_preload import daemon
     from hcu_vllm_das.strict_preload.ipc_loader import IpcModelLoader
     from hcu_vllm_das.strict_preload.protocol import WeightCacheKey
 
     config = SimpleNamespace(
-        model="test", hf_config=SimpleNamespace(), hf_text_config=SimpleNamespace(),
+        model="test", multimodal_config=None, hf_config=SimpleNamespace(), hf_text_config=SimpleNamespace(),
         quantization=None, quantization_config=None, dtype=torch.bfloat16, revision=None,
     )
     key = WeightCacheKey.from_model_config(config, 1, 0, cache_config=CacheConfig())
@@ -220,7 +214,9 @@ def test_watch_survives_build_and_never_reconnects_to_replacement(monkeypatch):
     owner._watchers = []
     owner.role = "target"
     owner.global_rank = 0
-    monkeypatch.setattr(daemon, "get_current_device_uuid", lambda: None)
+    from vllm.model_executor.model_loader import ipc_weight_cache_loader
+    monkeypatch.setattr(ipc_weight_cache_loader, "get_current_device_uuid", lambda: "cpu-test")
+    monkeypatch.setattr(daemon, "get_current_device_uuid", lambda: "cpu-test")
     loader = IpcModelLoader(LoadConfig(load_format="ipc_cache"))
     connect, threads = _serve_one(owner._handle_connection)
     monkeypatch.setattr(loader, "_connect", connect)
@@ -277,7 +273,7 @@ from hcu_vllm_das.strict_preload import activation as a
 from hcu_vllm_das import ep4_activation
 from hcu_adapter.bridges import vllm_preload as bridge
 from vllm.model_executor import model_loader
-from vllm.model_executor.model_loader.weight_cache import daemon
+from vllm.preload import daemon
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod as cached,
 )
@@ -317,10 +313,10 @@ from vllm.platforms import current_platform
 if current_platform.is_rocm():
     qwen4_moe_activation.activate(context)
     cls = ModelRegistry.models["Qwen4ExpForConditionalGeneration"].load_model_cls()
-    assert cls.__module__ == "hcu_vllm_das.qwen4.model"
+    assert cls.__module__.startswith("vllm.models.qwen4_exp")
     storage.prepare_ple(SimpleNamespace(engram_config=SimpleNamespace(cpu_offload=True)),
                         SimpleNamespace(hf_text_config=SimpleNamespace(ple_layer_ids=[0])))
-    assert ple_layer.Qwen4ExpNGramEmbedding._pinned_embedding_cls() is storage._PLE
+    assert ple_layer.Qwen4ExpPLEPinnedHostEmbedding is storage._PLE
     qwen4_moe_activation.check_health()
     a.check_health()
 daemon._run_daemon = original
@@ -335,7 +331,7 @@ else:
 
 def test_replacement_native_daemon_cannot_release_or_export(monkeypatch):
     from vllm.config import LoadConfig
-    from vllm.model_executor.model_loader.weight_cache.daemon import WeightCacheDaemon
+    from vllm.preload.daemon import WeightCacheDaemon
     from hcu_vllm_das.strict_preload.ipc_loader import IpcModelLoader
 
     native = object.__new__(WeightCacheDaemon)
@@ -349,7 +345,7 @@ def test_replacement_native_daemon_cannot_release_or_export(monkeypatch):
     monkeypatch.setattr(loader, "_resolve_socket_path", lambda: "/unused")
     loader._send_release()
     assert native.model is original
-    from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
+    from vllm.preload.protocol import CacheConfigMismatchError
 
     with pytest.raises(CacheConfigMismatchError, match="strict IPC"):
         loader._request_state_with_startup_wait(None)
@@ -362,9 +358,8 @@ def test_replacement_native_daemon_cannot_release_or_export(monkeypatch):
 def test_reload_refuses_new_owner_even_with_fresh_loader(monkeypatch):
     import torch
     from vllm.config import LoadConfig
-    from vllm.model_executor.model_loader.weight_cache.protocol import (
-        CacheConfigMismatchError, recv_msg, send_msg,
-    )
+    from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
+    from vllm.preload.protocol import CacheConfigMismatchError
     from hcu_vllm_das.strict_preload.ipc_loader import IpcModelLoader
 
     def reply(conn):
@@ -381,7 +376,7 @@ def test_reload_refuses_new_owner_even_with_fresh_loader(monkeypatch):
     monkeypatch.setattr(loader, "_connect", _serve_one(reply)[0])
     with pytest.raises(CacheConfigMismatchError, match="generation"):
         loader.load_weights(model, SimpleNamespace(
-            model="checkpoint", hf_config=SimpleNamespace(),
+            model="checkpoint", multimodal_config=None, hf_config=SimpleNamespace(),
             quantization=None, quantization_config=None,
         ))
     assert loader._generation is None
@@ -417,7 +412,7 @@ def test_failed_model_construction_closes_received_descriptors(monkeypatch):
 
 def test_release_cannot_evict_a_watched_model():
     import socket
-    from vllm.model_executor.model_loader.weight_cache.protocol import send_msg, recv_msg
+    from vllm.preload.ipc_backends.serial_utils import send_msg, recv_msg
     from hcu_vllm_das.strict_preload.daemon import WeightCacheDaemon
 
     server = object.__new__(WeightCacheDaemon)
@@ -472,7 +467,7 @@ def test_reload_rechecks_checkpoint_before_request(tmp_path):
     import torch
     from safetensors.torch import save_file
     from vllm.config import LoadConfig
-    from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
+    from vllm.preload.protocol import CacheConfigMismatchError
     from hcu_vllm_das.strict_preload.ipc_loader import IpcModelLoader
 
     path = tmp_path / "model.safetensors"
@@ -485,12 +480,14 @@ def test_reload_rechecks_checkpoint_before_request(tmp_path):
 
 
 def test_reload_error_closes_unconsumed_host_entries(monkeypatch):
+    from vllm.model_executor.model_loader import ipc_weight_cache_loader
+    monkeypatch.setattr(ipc_weight_cache_loader, "get_current_device_uuid", lambda: "cpu-test")
     import socket
     from types import SimpleNamespace
 
     import torch
     from vllm.config import LoadConfig
-    from vllm.model_executor.model_loader.weight_cache.protocol import recv_msg, send_msg
+    from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
     from hcu_vllm_das.strict_preload.host_weights import HostWeightHandle
     from hcu_vllm_das.strict_preload.ipc_loader import IpcModelLoader
     from hcu_vllm_das.strict_preload.protocol import TensorEntry
@@ -499,7 +496,7 @@ def test_reload_error_closes_unconsumed_host_entries(monkeypatch):
         assert recv_msg(conn)["is_reload"]
         entries = {k: TensorEntry("param", host_weight=HostWeightHandle((1,), torch.int8))
                    for k in ("a", "b")}
-        send_msg(conn, {"status": "ok", "entries": entries, "daemon_generation": "a",
+        send_msg(conn, {"status": "ok", "entries": entries, "gpu_uuid": "cpu-test", "daemon_generation": "a",
                         "loaded_rope_hash": loader._cache_key.rope_parameters_hash})
         for _ in entries:
             socket.send_fds(conn, [b"H"], [conn.fileno()])
@@ -521,7 +518,7 @@ def test_reload_error_closes_unconsumed_host_entries(monkeypatch):
                                                            requires_grad=False))
     with pytest.raises(ValueError, match="rebuild failed"):
         loader.load_weights(target, SimpleNamespace(
-            model="checkpoint", hf_text_config=SimpleNamespace(), hf_config=SimpleNamespace(),
+            model="checkpoint", multimodal_config=None, hf_text_config=SimpleNamespace(), hf_config=SimpleNamespace(),
             quantization=None, quantization_config=None,
         ))
     assert len(seen) == 2 and all(handle._fd is None for handle in seen)
@@ -556,7 +553,7 @@ def test_effective_quantization_cache_key(source):
     text = NS(quantization_config=schemes["text"] if source != "compression" else None)
     hf = NS(quantization_config=schemes["top"] if source == "top" else None,
             text_config=text, compression_config=schemes["compression"])
-    config = NS(model="checkpoint", hf_config=hf, hf_text_config=text,
+    config = NS(model="checkpoint", multimodal_config=None, hf_config=hf, hf_text_config=text,
                 quantization="compressed-tensors", quantization_config=None,
                 dtype=torch.bfloat16, revision=None)
 
@@ -637,7 +634,7 @@ def test_mm_layout_rechecked_for_cached_reload():
     import torch
     from vllm.config import LoadConfig
     from vllm.config.multimodal import MultiModalConfig
-    from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
+    from vllm.preload.protocol import CacheConfigMismatchError
     from hcu_vllm_das.strict_preload.ipc_loader import IpcModelLoader
 
     loader = IpcModelLoader(LoadConfig(load_format="ipc_cache"))
@@ -669,7 +666,7 @@ def test_local_torch_checkpoint_replacement(tmp_path, monkeypatch, suffix):
 
     import torch
     from vllm.config import LoadConfig
-    from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
+    from vllm.preload.protocol import CacheConfigMismatchError
     from hcu_vllm_das.strict_preload import daemon
     from hcu_vllm_das.strict_preload.ipc_loader import IpcModelLoader
 
@@ -680,7 +677,7 @@ def test_local_torch_checkpoint_replacement(tmp_path, monkeypatch, suffix):
     server = object.__new__(daemon.WeightCacheDaemon)
     server._checkpoint_model = str(tmp_path)
     server.vllm_config = NS(kernel_config=KernelConfig())
-    server.model_config = NS(model=str(tmp_path), hf_config=NS(), quantization=None,
+    server.model_config = NS(model=str(tmp_path), multimodal_config=None, hf_config=NS(), quantization=None,
                              quantization_config=None)
     server.cache_key = original
     monkeypatch.setattr(daemon, "prepare_ple", lambda *args: None)
@@ -705,7 +702,7 @@ def test_legacy_moec_rejected_after_postprocess(monkeypatch):
     from types import SimpleNamespace as NS
 
     import torch
-    from vllm.model_executor.model_loader.weight_cache.protocol import (
+    from vllm.preload.protocol import (
         UnsupportedQuantForIPCError, check_ipc_quant_support,
     )
     from hcu_vllm_das import slimquant_packed_aiter as packed
@@ -747,11 +744,11 @@ def test_ipc_negotiates_pt_and_rechecks_on_reload(tmp_path, monkeypatch, binary)
 
     import torch
     from vllm.config import CacheConfig, KernelConfig, LoadConfig
-    from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
+    from vllm.preload.protocol import CacheConfigMismatchError
     from hcu_vllm_das.strict_preload import daemon, ipc_loader
     from hcu_vllm_das.strict_preload.protocol import WeightCacheKey
 
-    cfg = NS(model=str(tmp_path), hf_config=NS(), hf_text_config=NS(), dtype=torch.bfloat16,
+    cfg = NS(model=str(tmp_path), multimodal_config=None, hf_config=NS(), hf_text_config=NS(), dtype=torch.bfloat16,
              revision=None, quantization=None, quantization_config=None)
     for filename in ("model.pt", binary):
         torch.save({"w": torch.ones(3)}, tmp_path / filename)
@@ -764,7 +761,9 @@ def test_ipc_negotiates_pt_and_rechecks_on_reload(tmp_path, monkeypatch, binary)
     )
     owner.generation, owner.role, owner.global_rank = "generation", "target", 0
     owner.model = torch.nn.Module()
-    monkeypatch.setattr(daemon, "get_current_device_uuid", lambda: None)
+    from vllm.model_executor.model_loader import ipc_weight_cache_loader
+    monkeypatch.setattr(ipc_weight_cache_loader, "get_current_device_uuid", lambda: "cpu-test")
+    monkeypatch.setattr(daemon, "get_current_device_uuid", lambda: "cpu-test")
     exports = []
     monkeypatch.setattr(daemon, "export_entries", lambda m: (exports.append(m) or {}, {}))
     group = NS(world_size=1, rank_in_group=0)
@@ -776,7 +775,7 @@ def test_ipc_negotiates_pt_and_rechecks_on_reload(tmp_path, monkeypatch, binary)
     loader = ipc_loader.IpcModelLoader(LoadConfig(
         load_format="ipc_cache", model_loader_extra_config={"mode": "copy", "fallback": False}
     ))
-    loader._config = NS(engram_config=None, use_v2_model_runner=False)
+    loader._config = NS(engram_config=None, use_v2_model_runner=False, attention_config=NS(indexer_kv_dtype="auto"))
     connect, threads = _serve_one(owner._handle_connection)
     monkeypatch.setattr(loader, "_connect", connect)
     state = loader._fetch_entries(cfg, cache, parallel, kernel)

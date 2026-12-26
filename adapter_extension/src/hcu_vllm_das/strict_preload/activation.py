@@ -103,23 +103,24 @@ def activate(context):
     from hcu_adapter.bridges import vllm_preload as bridge
     from hcu_adapter.bridges.vllm_model_load import register_model_mutation_guard
     from vllm.model_executor import model_loader as registry
-    from vllm.model_executor.model_loader.weight_cache import ipc_loader, protocol
+    from vllm.model_executor.model_loader import ipc_weight_cache_loader as ipc_loader
+    from vllm.preload import protocol
 
     from .daemon import WeightCacheDaemon
     from .ipc_loader import IpcModelLoader
 
     if _publication is None:
-        if registry._LOAD_FORMAT_TO_MODEL_LOADER.get("ipc_cache") is not ipc_loader.IpcModelLoader:
+        if registry._LOAD_FORMAT_TO_MODEL_LOADER.get("ipc_cache") is not ipc_loader.IpcWeightCacheLoader:
             raise RuntimeError("Foreign ipc_cache loader")
         if "daemon_generation" in protocol.WeightCacheState._fields:
-            raise RuntimeError("HCU strict preload requires the stock 0.33 IPC protocol")
+            raise RuntimeError("HCU strict preload requires the stock 0.36 IPC protocol")
 
     def publish():
         global _publication
         if _publication is not None:
             check_health()
             return
-        if registry._LOAD_FORMAT_TO_MODEL_LOADER.get("ipc_cache") is not ipc_loader.IpcModelLoader:
+        if registry._LOAD_FORMAT_TO_MODEL_LOADER.get("ipc_cache") is not ipc_loader.IpcWeightCacheLoader:
             raise RuntimeError("ipc_cache changed during activation")
         try:
             register_model_mutation_guard(ENTRY, _guard_shared_weights)

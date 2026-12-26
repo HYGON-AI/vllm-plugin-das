@@ -19,9 +19,13 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size, model_parallel_is_initialized,
 )
 from vllm.logger import init_logger
-from vllm.model_executor.model_loader.weight_cache import ipc_loader as native
-from vllm.model_executor.model_loader.weight_cache.protocol import (
-    CacheConfigMismatchError, WeightCacheUnavailableError, hash_rope_parameters, recv_msg, send_msg,
+from hcu_adapter.infra.native_namespace import bind_native
+from vllm.model_executor.model_loader import utils as native
+from vllm.model_executor.model_loader.ipc_weight_cache_loader import IpcWeightCacheLoader
+from vllm.preload import protocol as core_protocol
+from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
+from vllm.preload.protocol import (
+    CacheConfigMismatchError, WeightCacheUnavailableError, hash_rope_parameters,
 )
 
 from .model import (
@@ -484,7 +488,27 @@ def _preflight(model, state, model_config, *, initial):
     _check_tensor_layout(model, state, initial=initial, model_config=model_config)
 
 
-class IpcModelLoader(native.IpcModelLoader):
+class IpcModelLoader(IpcWeightCacheLoader):
+    """Strict opt-in only. Native ipc_cache keeps Core's storage manifest."""
+
+    def __init__(self, load_config):
+        options = dict(load_config.model_loader_extra_config or {})
+        self.mode = options.pop("mode", "zero_copy")
+        if self.mode not in ("zero_copy", "copy"):
+            raise ValueError(f"Invalid weight cache mode {self.mode!r}")
+        super().__init__(replace(load_config, model_loader_extra_config=options))
+        self.daemon_lost = threading.Event()
+        self._cache_key = None
+
+    def get_external_weight_memory(self, vllm_config):
+        if self.mode == "copy":
+            return 0
+        return super().get_external_weight_memory(vllm_config)
+
+    def _request_state_with_startup_wait(self, cache_key, *, is_reload=False):
+        return self._with_startup_wait(lambda: self._request_state(cache_key, is_reload=is_reload))
+
+
     _generation = None
     _config = None
     _watch_socket = None
@@ -524,7 +548,19 @@ class IpcModelLoader(native.IpcModelLoader):
         self._config = vllm_config
         self._generation = None
         try:
-            return super().load_model(vllm_config, model_config, prefix)
+            core_protocol.check_weight_cache_loader_support(
+                vllm_config, model_config, is_draft=self.is_draft)
+            try:
+                state = self._fetch_entries(model_config, vllm_config.cache_config,
+                                            vllm_config.parallel_config, vllm_config.kernel_config)
+                return self._build_model(vllm_config, model_config, prefix, state)
+            except core_protocol.UnsupportedQuantForIPCError:
+                raise
+            except (CacheConfigMismatchError, WeightCacheUnavailableError, OSError, RuntimeError):
+                if not self.fallback:
+                    raise
+                logger.warning("Strict weight cache unavailable, loading from disk", exc_info=True)
+            return self._fallback_load(vllm_config, model_config, prefix)
         except BaseException:
             self._cache_key = None
             raise
@@ -543,7 +579,16 @@ class IpcModelLoader(native.IpcModelLoader):
                 self._check_lookup(model_config, self._cache_key)
                 prepare_ple(vllm_config, model_config)
                 self._check_mapping_quantization()
-                model = super()._build_model(vllm_config, model_config, prefix, state)
+                # Run the native meta constructor, post-processing and materialization.
+                # Validate the live module layout before opening any IPC handle.
+                def install(model, tensors, manifest, aliases):
+                    _, device_index = native._load_device(self.load_config, vllm_config)
+                    self._apply_entries(model, state, device_index)
+
+                build = bind_native(native.build_model_from_processed_weights,
+                                    {"_register_processed_tensors": install})
+                model = build(vllm_config, model_config, prefix, {}, {}, state.aliases,
+                              state.attrs, self.load_config)
                 # Core has now run quantizer postprocessing and materialized
                 # remaining buffers. Only a validated model may own the watch
                 # socket or acknowledge a successful copy to the daemon.
@@ -661,7 +706,8 @@ class IpcModelLoader(native.IpcModelLoader):
                 raise CacheConfigMismatchError("Missing original PLE layout before IPC reload")
             elif hasattr(model, "_hcu_ipc_quant_layout"):
                 raise CacheConfigMismatchError("Missing original model layout before IPC reload")
-        state = super()._state_for_key(cache_key, is_reload=is_reload)
+        request = self._request_state if self.fallback else self._request_state_with_startup_wait
+        state = request(cache_key, is_reload=is_reload)
         # Validate outside the startup retry loop and before any copy_.
         if target is not None:
             self._check_sources(model, model_config, cache_key)
@@ -713,7 +759,13 @@ class IpcModelLoader(native.IpcModelLoader):
                 )
             self._check_sources(model, self._mapping_config, self._cache_key)
             _preflight(model, state, self._mapping_config, initial=True)
-        super()._apply_entries(model, state, device_index)
+        tensors = {}
+        descriptions = {}
+        for name, entry in state.entries.items():
+            value = entry.rebuild(device_index)
+            tensors[name] = value.clone() if self.mode == "copy" else value
+            descriptions[name] = {"is_param": entry.kind == "param"}
+        native._register_processed_tensors(model, tensors, {"tensors": descriptions}, state.aliases)
         if getattr(self._mapping_config, "quantization", None) == "mimo-v2-flash-channel-int8-ipc":
             restore_mimo_references(model)
         if self._mapping_config is not None and self._cache_key is not None:
@@ -782,6 +834,10 @@ class IpcModelLoader(native.IpcModelLoader):
             enable_expert_parallel=parallel_config.enable_expert_parallel,
             expert_placement_strategy=parallel_config.expert_placement_strategy,
             kernel_config=kernel_config,
+            indexer_kv_dtype=runtime.attention_config.indexer_kv_dtype,
+            engram_cpu_offload=bool(runtime.engram_config and runtime.engram_config.cpu_offload),
+            engram_dp_shared_memory=bool(runtime.engram_config and runtime.engram_config.dp_shared_memory),
+            engram_embedding_across_dp=bool(runtime.engram_config and runtime.engram_config.embedding_across_dp),
             load_format=disk_format,
             sources=sources,
             primary=primary,
@@ -881,6 +937,12 @@ class IpcModelLoader(native.IpcModelLoader):
                     logger.warning("Weight cache daemon did not release the cache")
         except (WeightCacheUnavailableError, ConnectionError, OSError):
             logger.warning("Failed to ask the weight cache daemon to release")
+
+    def _wait_for_daemon_exit(self, conn, socket_path):
+        try:
+            super()._wait_for_daemon_exit(conn, socket_path)
+        finally:
+            self.daemon_lost.set()
 
     def _watch_daemon(self) -> threading.Thread | None:
         """Observe exactly the producer that exported this engine's weights."""

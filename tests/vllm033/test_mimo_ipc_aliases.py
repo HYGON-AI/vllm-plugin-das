@@ -39,7 +39,7 @@ def _moe():
     bias = nn.Parameter(torch.empty(256, device="meta"))
     model.gate.e_score_correction_bias = bias
     model.experts.routed_experts.e_score_correction_bias = bias
-    model.experts.router = GroupedTopKRouter.__new__(GroupedTopKRouter)
+    model.experts.router = _module(GroupedTopKRouter)
     model.experts.router.e_score_correction_bias = bias
     return model
 
@@ -79,7 +79,7 @@ def test_missing_registered_expert_alias_is_rejected():
 
 def test_do_not_replace_transformed_non_meta_reference():
     model = _moe()
-    model.experts.router.e_score_correction_bias = torch.zeros(256)
+    model.experts.router.e_score_correction_bias = nn.Parameter(torch.zeros(256), requires_grad=False)
     with pytest.raises(RuntimeError, match="MiMo router bias"):
         _map_bias(model, torch.ones(256))
 

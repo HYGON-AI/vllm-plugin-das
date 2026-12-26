@@ -84,3 +84,63 @@ def test_weight_identity_checks_actual_import_resolution(monkeypatch,tmp_path):
     actual.write_text('installed = False\n')
     with pytest.raises(ValueError,match='actual imported'):
         ipc.verify_imported_weight_source(declared,expected)
+
+
+def test_native_partition_storage_round_trip(monkeypatch):
+    """Exercise shared storage views and aliases over a real CPU socket."""
+    import socket
+    import torch
+    from concurrent.futures import ThreadPoolExecutor
+    from vllm.model_executor.model_loader import ipc_weight_cache_loader as native
+    from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
+    from vllm.preload.ipc_backends.torch_ipc import TorchIPCBackend
+
+    from hcu_vllm_das.parallel import minimax31_ipc as pcp
+    from hcu_vllm_das.parallel import minimax31_static_ipc as static
+    from hcu_vllm_das.parallel.minimax31_ipc_common import request_partition
+
+    pcp.require_core_contract()
+    model = torch.nn.Module()
+    table = torch.arange(20, dtype=torch.float32).reshape(4, 5)
+    model.register_buffer("left", table[:, :3])
+    model.register_buffer("right", table[:, 3:])
+    model.register_buffer("alias", model.left)
+    owner = object.__new__(pcp.MiniMax31PcpEpDaemon)
+    owner.model = model
+    owner._partition = SimpleNamespace(map_sha256="a"*64)
+    owner.backend_name = "torch_ipc"
+    owner.backend = TorchIPCBackend()
+    owner.capture_state()
+    stores, manifest, aliases, attrs = owner._export_state()
+    assert len(stores) == 1 and aliases == {"alias": "left"}
+    reply = dict(status="ok", gpu_uuid="cpu-test", backend="torch_ipc",
+                 storages=stores, manifest=manifest, aliases=aliases, attrs=attrs)
+    assert static.tensor_inventory(reply) == static.model_inventory(model)[0]
+    digest = static.response_digest(reply)
+
+    def serve(conn):
+        request = recv_msg(conn)
+        assert request == dict(cmd="custom", cache_key="key", is_reload=False,
+                               partition={"rank": 1}, generation="fresh")
+        send_msg(conn, reply)
+
+    loader = object.__new__(native.IpcWeightCacheLoader)
+    loader.state_timeout_s = 3
+    monkeypatch.setattr(native, "get_current_device_uuid", lambda: "cpu-test")
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    with ThreadPoolExecutor(1) as pool:
+        client, server = socket.socketpair()
+        with client, server:
+            server.settimeout(3)
+            client.settimeout(3)
+            monkeypatch.setattr(loader, "_connect", lambda timeout: client)
+            future = pool.submit(serve, server)
+            state = request_partition(loader, "key", "custom", {"rank": 1}, generation="fresh")
+            future.result(timeout=3)
+    views = loader._rebuild_storages(state)
+    assert state.aliases == aliases
+    assert views["left"].untyped_storage().data_ptr() == views["right"].untyped_storage().data_ptr()
+    for name, tensor in views.items():
+        torch.testing.assert_close(tensor, getattr(model, name))
+    manifest["tensors"]["right"]["offset"] += 1
+    assert digest != static.response_digest(reply)

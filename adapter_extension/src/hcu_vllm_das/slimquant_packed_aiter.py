@@ -76,6 +76,28 @@ def prepare_packed_provider_inputs(x, topk_weights, topk_ids):
     )
 
 
+def _guard_packed_weights(context):
+    """Reject changes before a packed layout or its derived scales are touched."""
+    worker = context.worker
+    runner = getattr(worker, "model_runner", worker)
+    if context.role == "draft":
+        getter = getattr(runner, "get_draft_model", None)
+        model = getter() if getter else None
+    else:
+        getter = getattr(runner, "get_model", None)
+        model = getter() if getter else getattr(runner, "model", None)
+        if context.operation == "start_weight_update":
+            engine = getattr(worker, "weight_transfer_engine", None)
+            target = getattr(engine, "model", None)
+            if target is not None:
+                model = target
+    if isinstance(model, torch.nn.Module):
+        for layer in model.modules():
+            method = getattr(layer, "quant_method", None)
+            if isinstance(method, SlimQuantPackedAiterExperts):
+                method.validate_weight_update(layer, operation=context.operation)
+
+
 class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
     """Native AITER moe_c over channel-wise packed SlimQuant weights."""
 
@@ -89,15 +111,14 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             or config.offload_config.prefetch.offload_group_size
         ):
             raise ValueError("AITER packed SlimQuant requires resident expert weights")
-        if not callable(
-            getattr(FusedMoEMethodBase, "validate_weight_update", None)
-        ) or not all(
-            callable(getattr(runtime_utils, name, None))
-            for name in ("register_derived_buffer", "set_derived_buffer")
-        ):
-            raise ValueError(
-                "packed SlimQuant requires Core derived-buffer reload APIs and weight-update preflight"
+        if config is not None:
+            # 0.36 uses ordinary buffers for the prepared scales. The worker
+            # must still reject reload and transfer before either mutates data.
+            from hcu_adapter.bridges.vllm_model_load import (
+                register_model_mutation_guard, require_model_mutation_guard,
             )
+            require_model_mutation_guard(config)
+            register_model_mutation_guard("das_slimquant_packed", _guard_packed_weights)
         parallel = moe.moe_parallel_config
         unsupported = any(
             getattr(parallel, name, 1) != 1

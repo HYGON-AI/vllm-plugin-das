@@ -120,7 +120,7 @@ def test_checkpoint_expert_mapping(monkeypatch):
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
         compressed_tensors_moe_w8a8_int8,
     )
-    from vllm.model_executor.model_loader.weight_cache.protocol import check_ipc_quant_support
+    from vllm.preload.protocol import check_ipc_quant_support
 
     quant = dict(type="int", num_bits=8, symmetric=True)
     group = {

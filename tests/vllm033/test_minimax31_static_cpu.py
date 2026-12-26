@@ -7,7 +7,8 @@ import torch
 from hcu_vllm_das.parallel import minimax31_static_contract as c
 from hcu_vllm_das.parallel.minimax31_static_experts import StaticRoutedExperts
 from hcu_vllm_das.parallel import minimax31_static_ipc as ipc
-from vllm.model_executor.model_loader.weight_cache.protocol import WeightCacheKey,recv_msg
+from vllm.preload.ipc_backends.serial_utils import recv_msg
+from vllm.preload.protocol import WeightCacheKey
 
 class Contracts(unittest.TestCase):
     def contract(self):
@@ -68,10 +69,10 @@ class Contracts(unittest.TestCase):
     def test_native_key_and_generation_reject_before_handles(self):
         daemon=self.daemon();good={'cache_key':daemon.cache_key,'is_reload':False,'publication':ipc.publication_identity(daemon)}
         wrong=copy.deepcopy(good);wrong['publication']['generation']='c'*32;wire=ipc.CaptureWire()
-        with patch('vllm.model_executor.model_loader.weight_cache.daemon.export_entries',side_effect=AssertionError('export before generation validation')):ipc.serve_static(daemon,wire,wrong)
+        with patch('vllm.preload.daemon.WeightCacheDaemon._export_state',side_effect=AssertionError('export before generation validation')):ipc.serve_static(daemon,wire,wrong)
         self.assertEqual(recv_msg(wire)['status'],'mismatch')
         wrong=copy.deepcopy(good);wrong['cache_key']=replace(wrong['cache_key'],checkpoint='wrong');wire=ipc.CaptureWire()
-        with patch('vllm.model_executor.model_loader.weight_cache.daemon.export_entries',side_effect=AssertionError('export before native full key validation')):ipc.serve_static(daemon,wire,wrong)
+        with patch('vllm.preload.daemon.WeightCacheDaemon._export_state',side_effect=AssertionError('export before native full key validation')):ipc.serve_static(daemon,wire,wrong)
         self.assertEqual(recv_msg(wire)['status'],'mismatch')
     def test_storage_changed_rejects(self):
         daemon=self.daemon();daemon.model.weight.data.add_(1)
