@@ -16,6 +16,11 @@ from hcu_vllm_das import v41_engram as e
 from test_mooncake_layer_split import allocated, bare_worker
 
 
+def _transfer_values(result):
+    # Core 0.36 returns NumPy arrays for the three pointer/length vectors.
+    return tuple(list(values) for values in result[:3]) + result[3:]
+
+
 async def _reference_core_build(worker, ready_reqs, agent_meta, local_regions, remote_regions):
     """Exact pre-fix OwnerWorker._build_transfer_params reference."""
     if len(local_regions) != len(remote_regions) or not isinstance(remote_regions, m.PeerRegions):
@@ -23,6 +28,7 @@ async def _reference_core_build(worker, ready_reqs, agent_meta, local_regions, r
     virtual_groups = [worker.kv_cache_config.transfer_groups[r.group_index] for r in local_regions]
     facade = NS(
         kv_cache_config=NS(transfer_groups=virtual_groups),
+        _physical_blocks_per_logical_kv_block=worker._physical_blocks_per_logical_kv_block,
         _logical_to_kernel_block_ids=lambda ids: ids,
         _get_sender_transfer_plan=worker._get_sender_transfer_plan,
     )
@@ -152,7 +158,7 @@ def test_build_transfer_params_exact_parity_across_coalesced_strided_and_errors(
                 worker.reqs_need_send = {s.transfer_id: s for _, s in ready_reqs}
                 got = await worker._build_transfer_params(ready_reqs, agent_meta, strided_local, aligned_remote)
                 ref = await _reference_core_build(worker, ready_reqs, agent_meta, strided_local, aligned_remote)
-                assert got == ref, f"Mismatch on rank {rank} executor={use_executor}: {got[3:]} != {ref[3:]}"
+                assert _transfer_values(got) == _transfer_values(ref), f"Mismatch on rank {rank} executor={use_executor}: {got[3:]} != {ref[3:]}"
                 assert all(type(x) is int for x in got[0] + got[1] + got[2])
         finally:
             if pool is not None:
@@ -184,7 +190,8 @@ def test_build_transfer_params_draft_and_region_mismatch_and_mamba_null():
 
         # MambaSpec filters NULL_BLOCK_ID identically to core
         mamba_cfg = NS(
-            transfer_groups=[NS(kv_cache_spec=m.MambaSpec(block_size=16, shapes=((1, 4),), dtypes=(torch.bfloat16,)))],
+            transfer_groups=[NS(kv_cache_specs={'mamba.0': m.MambaSpec(
+                block_size=16, shapes=((1, 4),), dtypes=(torch.bfloat16,))})],
             kv_cache_tensors=[NS(layers=('mamba.0',))],
             num_blocks_of=lambda t: 100,
         )
@@ -251,7 +258,7 @@ def _run_300k(samples=0):
 
             expected = await reference()
             assert len(expected[0]) == 2 * n_blocks
-            assert await candidate() == expected
+            assert _transfer_values(await candidate()) == _transfer_values(expected)
             timings = {candidate: [], reference: []}
             for i in range(samples):
                 order = (candidate, reference) if i % 2 else (reference, candidate)
@@ -259,7 +266,7 @@ def _run_300k(samples=0):
                     start = time.perf_counter()
                     result = await build()
                     timings[build].append((time.perf_counter() - start) * 1000)
-                    assert result == expected
+                    assert _transfer_values(result) == _transfer_values(expected)
             if samples:
                 for build, values in timings.items():
                     print(build.__name__, 'threads=2', 'samples=', samples,
@@ -331,9 +338,8 @@ def test_fast_handoff_waits_for_queued_allocation_before_pull():
     async def run():
         worker = bare_worker()
         worker.is_kv_producer = True
-        worker.pcp_rank = 0
         worker.sender_loop = asyncio.get_running_loop()
-        worker.reqs_need_send = {'a': m.core.SendBlockMeta('pa', 'a', [], asyncio.Event())}
+        worker.reqs_need_send = {'a': m.OwnerSendBlockMeta('pa', 'a', [], asyncio.Event())}
         queried, release = asyncio.Event(), asyncio.Event()
 
         def query():
@@ -370,7 +376,6 @@ def test_fast_handoff_waits_for_queued_allocation_before_pull():
 def test_fast_handoff_cannot_publish_across_restore(arrival):
     async def run():
         worker = bare_worker()
-        worker.pcp_rank = 0
         worker.reqs_need_send = {}
         worker.finished_sending_reqs = set()
         allocation = m.core.MooncakeConnectorMetadata()
@@ -393,8 +398,8 @@ def test_fast_handoff_cannot_publish_across_restore(arrival):
             worker._registration = m.fence.Registration()
         await asyncio.wait_for(asyncio.gather(*receiver._tasks), 5)
         assert not worker.reqs_need_send
-        assert await worker.fetch_finished_sending_reqs() == {'p'}
-        assert not await worker.fetch_finished_sending_reqs()
+        assert worker.get_finished()[0] == {'p'}
+        assert not worker.get_finished()[0]
 
         fresh = NS(step=2, tables={'q': ('new', [[2]])})
         receiver.retire(2, [fresh], event, worker._registration)
@@ -409,7 +414,6 @@ def test_fast_handoff_cannot_publish_across_restore(arrival):
 @pytest.mark.parametrize('source', ['original', 'fallback', 'delayed_fallback'])
 def test_handoff_registration_survives_delayed_sender(source, second_sleep):
     worker = bare_worker()
-    worker.pcp_rank = 0
     worker.reqs_need_send = {}
     worker.finished_sending_reqs = set()
     worker.seen_base_addresses = []
@@ -442,12 +446,12 @@ def test_handoff_registration_survives_delayed_sender(source, second_sleep):
         # Do not yield to the queued publication until the last wake.
         assert resume.wait(5)
         assert worker._classify_pull({'d': ('t', [])}, set()) == (['d'], [], [])
-        assert not await worker.fetch_finished_sending_reqs()
+        assert not worker.get_finished()[0]
         await asyncio.wait_for(asyncio.gather(*receiver._tasks), 5)
         assert not send.ready.is_set() and not send.local_block_ids
         assert 't' not in worker.reqs_need_send
-        assert await worker.fetch_finished_sending_reqs() == {'p'}
-        assert not await worker.fetch_finished_sending_reqs()
+        assert worker.get_finished()[0] == {'p'}
+        assert not worker.get_finished()[0]
 
     with ThreadPoolExecutor(1) as pool:
         result = pool.submit(asyncio.run, sender())
@@ -471,7 +475,6 @@ def test_handoff_registration_survives_delayed_sender(source, second_sleep):
 def test_sleep_reclaims_unpublished_handoff_after_gpu_fence(path, peer):
     async def run():
         worker = bare_worker()
-        worker.pcp_rank = 0
         worker.reqs_need_send = {}
         worker.finished_sending_reqs = set()
         worker.seen_base_addresses = []
@@ -513,23 +516,23 @@ def test_sleep_reclaims_unpublished_handoff_after_gpu_fence(path, peer):
             replacement = worker.reqs_need_send['t']
         queried.clear()
         await asyncio.wait_for(queried.wait(), 5)
-        assert not await worker.fetch_finished_sending_reqs()
+        assert not worker.get_finished()[0]
         written.set()
         await asyncio.wait_for(asyncio.gather(*tasks), 5)
         assert not send.ready.is_set() and not send.local_block_ids
         if peer == 'replacement':
             assert worker.reqs_need_send['t'] is replacement and not replacement.ready.is_set()
-            assert not await worker.fetch_finished_sending_reqs()
+            assert not worker.get_finished()[0]
             return
         if peer == 'waiting':
             await asyncio.wait_for(send.ready.wait(), 1)
-            assert not await worker.fetch_finished_sending_reqs()
+            assert not worker.get_finished()[0]
             worker._settle_payload(batch, 'd')
         assert 't' not in worker.reqs_need_send
-        assert await worker.fetch_finished_sending_reqs() == {'p'}
+        assert worker.get_finished()[0] == {'p'}
         # The queued copy after an IPC delivery must not complete the request twice.
         receiver.retire(1, [message], event, worker._registration)
-        assert not receiver._tasks and not await worker.fetch_finished_sending_reqs()
+        assert not receiver._tasks and not worker.get_finished()[0]
 
     asyncio.run(run())
 
@@ -541,7 +544,6 @@ def test_reuse_unpublished_transfer_id_after_wake(path, order, pull):
     async def run():
         worker = bare_worker()
         worker.sender_loop = asyncio.get_running_loop()
-        worker.pcp_rank = 0
         worker.reqs_need_send = {}
         worker.finished_sending_reqs = set()
         worker.seen_base_addresses = []
@@ -575,11 +577,11 @@ def test_reuse_unpublished_transfer_id_after_wake(path, order, pull):
             receiver.retire(1, [message], event, worker._registration)
         if pull == 'settle_before_fence':
             worker._settle_payload(pending, 'd')
-        assert not await worker.fetch_finished_sending_reqs()
+        assert not worker.get_finished()[0]
 
         async def release_new():
             assert worker._classify_pull({'fresh': ('t', [])}, set()) == (['fresh'], [], [])
-            assert await worker.fetch_finished_sending_reqs() == {'new'}
+            assert worker.get_finished()[0] == {'new'}
 
         if order != 'old_first':
             await submit('new', [[2]])
@@ -592,17 +594,17 @@ def test_reuse_unpublished_transfer_id_after_wake(path, order, pull):
             await asyncio.gather(*receiver._tasks)
         if pull == 'settle_after_fence':
             await old.ready.wait()
-            assert not await worker.fetch_finished_sending_reqs()
+            assert not worker.get_finished()[0]
             worker._settle_payload(pending, 'd')
         assert not old.ready.is_set() and not old.local_block_ids
-        assert await worker.fetch_finished_sending_reqs() == {'old'}
+        assert worker.get_finished()[0] == {'old'}
         if order == 'old_first':
             await submit('new', [[2]])
         assert new.ready.is_set() and new.local_block_ids == [[2]]
         if order != 'new_released':
             assert worker.reqs_need_send['t'] is new
             await release_new()
-        assert not worker.reqs_need_send and not await worker.fetch_finished_sending_reqs()
+        assert not worker.reqs_need_send and not worker.get_finished()[0]
         worker._check_sender()
 
     asyncio.run(asyncio.wait_for(run(), 5))
@@ -642,7 +644,7 @@ def test_reuse_published_transfer_id_after_wake(order):
         assert not new.local_block_ids and new.ready is not old.ready
         if order == 'expire_first':
             old.expire_time = 0
-            assert await worker.fetch_finished_sending_reqs() == {'old'}
+            assert worker.get_finished()[0] == {'old'}
         await submit('new', [[2]])
         assert worker.reqs_need_send['t'] is new and new.ready.is_set()
         assert new.hcu_registration is worker._registration
@@ -650,14 +652,14 @@ def test_reuse_published_transfer_id_after_wake(order):
         batch = NS(grant=m.fence.Grant(b'digest', worker._registration), stopping=False)
         assert not worker._can_write(batch, old) and worker._can_write(batch, new)
         if order == 'pending_pull':
-            assert not await worker.fetch_finished_sending_reqs()
+            assert not worker.get_finished()[0]
             worker._settle_payload(pending, 'd')
             assert worker.reqs_need_send['t'] is new
         if order != 'expire_first':
-            assert await worker.fetch_finished_sending_reqs() == {'old'}
+            assert worker.get_finished()[0] == {'old'}
         assert worker._classify_pull({'d': ('t', [])}, set()) == (['d'], [], [])
-        assert await worker.fetch_finished_sending_reqs() == {'new'}
-        assert not worker.reqs_need_send and not await worker.fetch_finished_sending_reqs()
+        assert worker.get_finished()[0] == {'new'}
+        assert not worker.reqs_need_send and not worker.get_finished()[0]
         worker._check_sender()
 
     asyncio.run(asyncio.wait_for(run(), 5))
@@ -668,7 +670,6 @@ def test_reuse_published_transfer_id_after_wake(order):
 def test_late_publication_cannot_rebind_pre_sleep_allocation(path, peer):
     async def run():
         worker = bare_worker()
-        worker.pcp_rank = 0
         worker.reqs_need_send = {}
         worker.finished_sending_reqs = set()
         worker.seen_base_addresses = []
@@ -720,12 +721,12 @@ def test_late_publication_cannot_rebind_pre_sleep_allocation(path, peer):
         assert 't' not in worker.reqs_need_send
         if path == 'fallback_second_sleep':
             assert set(worker.reqs_need_send) == {'reused'}
-            assert await worker.fetch_finished_sending_reqs() == {'old', 'new'}
+            assert worker.get_finished()[0] == {'old', 'new'}
         else:
             current = worker.reqs_need_send['u']
             assert worker._can_write(batch, current) and current.local_block_ids == [[3]]
-            assert await worker.fetch_finished_sending_reqs() == {'old'}
-        assert not await worker.fetch_finished_sending_reqs()
+            assert worker.get_finished()[0] == {'old'}
+        assert not worker.get_finished()[0]
 
     asyncio.run(run())
 
@@ -735,7 +736,6 @@ def test_fast_handoff_skips_unrelated_registrations_and_shields_matching_ones():
 
     async def run():
         worker = bare_worker()
-        worker.pcp_rank = 0
         worker.reqs_need_send = {}
         registration = Future()
         worker._tra170_publications = {registration: frozenset({'b'})}

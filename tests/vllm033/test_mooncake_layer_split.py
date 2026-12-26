@@ -90,6 +90,7 @@ def bare_worker():
     worker.tp_size = worker.pp_size = 1
     worker.tp_rank = 0
     worker.use_mla = True
+    worker._owner_pcp_rank = 0
     worker._physical_blocks_per_logical_kv_block = 1
     return worker
 

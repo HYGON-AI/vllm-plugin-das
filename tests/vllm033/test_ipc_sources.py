@@ -3728,7 +3728,7 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch, kind, defec
     monkeypatch.setattr(ple_amd, "get_current_vllm_config", lambda: pair.runtime)
     for module in (config, fp8, int8, ple):
         monkeypatch.setattr(module, "get_current_vllm_config_or_none", lambda: pair.runtime)
-    for module in (torch_utils, fp8):
+    for module in (torch_utils, fp8, ple):
         monkeypatch.setattr(module, "get_accelerator_view_from_cpu_tensor", lambda t: t.detach())
     registered = set()
 

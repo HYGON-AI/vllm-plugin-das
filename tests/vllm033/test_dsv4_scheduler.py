@@ -5,6 +5,7 @@ from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import numpy as np
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
@@ -142,6 +143,7 @@ def make_frontend():
     from hcu_vllm_das.dsv4_decode import _align_idle_burst
 
     cfg = decode_config()
+    cfg.parallel_config.enable_fault_tolerance = False
     cfg.additional_config = {"dsv4_decode_grace_ms": 10000}
     cfg.scheduler_config = SimpleNamespace(
         max_num_queued_reqs=None, max_num_queued_tokens=None, max_num_seqs=64,
@@ -153,8 +155,9 @@ def make_frontend():
                              lb_engines=[[0, 0, 0.0] for _ in range(8)],
                              add_request_async=AsyncMock(), abort_requests_async=AsyncMock())
     engine = SimpleNamespace(engine_core=client, vllm_config=cfg, log_requests=False,
+                             _dp_lora_manager=SimpleNamespace(ensure_loaded=AsyncMock()),
                              scheduler_config=cfg.scheduler_config, admission_stats=None,
-                             logger_manager=None, output_processor=OutputProcessor(None, log_stats=False))
+                             logger_manager=None, output_processor=OutputProcessor(None, collect_stats=False))
     for name in ("check_admission", "_record_admission_rejection", "get_num_unfinished_requests",
                  "get_num_queued_tokens", "abort"):
         setattr(engine, name, getattr(AsyncLLM, name).__get__(engine))
@@ -169,7 +172,7 @@ def make_request(i, tokens=16384, rank=None):
 
     params = SamplingParams(max_tokens=1024, detokenize=False)
     req = EngineCoreRequest(request_id=f"int{i}", external_req_id=f"ext{i}",
-                            prompt_token_ids=[1] * tokens, mm_features=None,
+                            prompt_token_ids=np.ones(tokens, dtype=np.int32), mm_features=None,
                             sampling_params=params, pooling_params=None,
                             arrival_time=0., lora_request=None, cache_salt=None,
                             data_parallel_rank=rank)
@@ -602,8 +605,9 @@ def test_preempted_request_ignores_idle_wave(monkeypatch, depth):
     scheduler._free_request_blocks = Mock()
     scheduler.encoder_cache_manager = Mock()
     scheduler._pending_encoder_input_ids = {}
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.waiting = FCFSRequestQueue()
+    scheduler.async_kv_waiting = FCFSRequestQueue()
     scheduler.reset_preempted_req_ids = set()
     scheduler.running = []
     scheduler.kv_holding_waiting = []
@@ -1384,11 +1388,15 @@ def real_scheduler(threshold=512, *, chunked=True, bench=False):
 
     import torch
     from vllm.config import SchedulerConfig
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, ManagerConfig,
+    )
 
     length = 65536 if chunked else 8192
-    cfg = MagicMock(kv_transfer_config=None, ec_transfer_config=None, kv_events_config=None,
-                    lora_config=None, num_speculative_tokens=5, num_lookahead_tokens=5,
+    cfg = MagicMock(kv_transfer_config=None, ec_transfer_config=None,
+                    kv_events_config=None, ec_events_config=None,
+                    lora_config=None, num_speculative_tokens=5, num_scheduled_spec_tokens=5, num_lookahead_tokens=5,
                     num_hash_lookahead_tokens=0, num_prefill_lookahead_tokens=0,
                     max_in_flight_tokens=8192, use_v2_model_runner=True)
     cfg.scheduler_config = SchedulerConfig(
@@ -1413,8 +1421,10 @@ def real_scheduler(threshold=512, *, chunked=True, bench=False):
     cfg.speculative_config.use_eagle.return_value = False
     cfg.speculative_config.use_eagle_block_drop.return_value = False
     cfg.speculative_config.needs_eagle_block_drop.return_value = False
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
-    kv = KVCacheConfig(cfg.cache_config.num_gpu_blocks, [], [KVCacheGroupSpec(["layer"], spec)])
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    manager = ManagerConfig(FullAttentionManager, FullAttentionManager.Params())
+    group = KVCacheGroup.from_layers({"layer": KVCacheLayerConfig(manager, spec)})
+    kv = KVCacheConfig(cfg.cache_config.num_gpu_blocks, [], [group])
     scheduler = DSV4DecodeScheduler(cfg, kv, None, block_size=16, hash_block_size=16)
     if bench:
         from vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector import (
@@ -1422,6 +1432,7 @@ def real_scheduler(threshold=512, *, chunked=True, bench=False):
         cfg.kv_transfer_config = MagicMock()
         cfg.kv_transfer_config.get_from_extra_config.return_value = False
         scheduler.connector = object.__new__(DecodeBenchConnector)
+        scheduler.connector._kv_cache_config = kv
         scheduler.connector.connector_scheduler = DecodeBenchConnectorScheduler(cfg, kv)
     return scheduler
 
@@ -1647,7 +1658,10 @@ def test_dp_pause_failure_after_policy_change(mode):
 
     async def check():
         # Run the actual deferred DP pause callback without a device group.
+        from vllm.v1.engine.core import CheckpointState
         core = object.__new__(DPEngineCoreProc)
+        core._checkpoint_state = CheckpointState.RUNNING
+        core.vllm_config = SimpleNamespace(aux_output_config=SimpleNamespace(enabled=False))
         core.scheduler = Mock()
         core.scheduler.set_pause_state.side_effect = lambda s: setattr(core.scheduler, "pause_state", s)
         core.model_executor = Mock()
@@ -2072,7 +2086,12 @@ def test_parent_submission_precedes_control(sleep, mode, outcome):
         client.sleep_async = client.pause_generation_async = control
         add = port._track_fanout(AsyncLLM.add_request)
         parent = asyncio.create_task(add(engine, request.request_id, request, request.params))
-        await entered.wait()
+        ready = asyncio.create_task(entered.wait())
+        await asyncio.wait((parent, ready), return_when=asyncio.FIRST_COMPLETED)
+        if parent.done():
+            ready.cancel()
+            await parent
+            pytest.fail("parent returned before first child dispatch")
         rpc = (port._sleep_bursts(AsyncLLM.sleep)(engine, level=0, mode=mode)
                if sleep else port._pause_bursts(AsyncLLM.pause_generation)(
                    engine, mode=mode, clear_cache=False))

@@ -247,16 +247,22 @@ def test_target_033_real_constructor_and_stop_updates(prefix, stop, minimum, inc
     import tokenizers
     core = os.environ.get('VLLM_TARGET_ROOT')
     if not core:
-        pytest.skip('set VLLM_TARGET_ROOT to replay the real 0.33 source')
+        pytest.skip('set VLLM_TARGET_ROOT to replay the real 0.36 source')
     source = Path(core) / 'vllm/v1/engine/detokenizer.py'
     parsed = ast.parse(source.read_text(encoding='utf-8'))
-    names = {'IncrementalDetokenizer', 'BaseIncrementalDetokenizer',
+    names = {'get_decode_stream_seed', 'IncrementalDetokenizer', 'BaseIncrementalDetokenizer',
              'FastIncrementalDetokenizer', 'check_stop_strings'}
     nodes = [n for n in parsed.body if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in names]
     assert {n.name for n in nodes} == names
+    nodes.extend(n for n in parsed.body if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id in ('_MAX_SEED_WINDOW', '_MAX_UTF8_SEED_EXTENSION') for t in n.targets))
     nodes.insert(0, ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0))
     replay = ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[]))
+    from vllm.tokenizers.detokenizer_utils import INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
+    from vllm.utils.gc_utils import untracked_list
     namespace = dict(sys=sys, ABC=ABC, abstractmethod=abstractmethod, bisect_left=bisect_left,
+                     INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET=INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET,
+                     untracked_list=untracked_list,
                      tokenizers=tokenizers, INVALID_PREFIX_ERR_MSG='Invalid prefix encountered')
     exec(compile(replay, str(source), 'exec'), namespace)
     cls = namespace['FastIncrementalDetokenizer']

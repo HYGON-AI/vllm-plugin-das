@@ -631,33 +631,8 @@ def install_routing(model, cfg):
             raise StaticEplbError('static EPLB consumer row changed after binding')
 
     device = _real_device(moe_model)
-    num_layers = len(plan.physical_to_logical_map)
-    num_logical = plan.num_logical_experts
     num_physical = plan.num_physical_experts
-    physical_to_logical = plan.physical_to_logical_map.to(device=device)
-
-    # Invert the placement without per-slot host syncs: ordering physical slots
-    # by (logical id, slot id) makes each logical expert's replicas contiguous,
-    # so a slot's replica column is its offset from its group's start.
-    counts = torch.zeros((num_layers, num_logical), dtype=torch.long, device=device)
-    counts.scatter_add_(1, physical_to_logical,
-                        torch.ones_like(physical_to_logical))
-    max_replicas = max(1, int(counts.max().item()))
-    order = torch.argsort(physical_to_logical, dim=1, stable=True)
-    sorted_logical = torch.gather(physical_to_logical, 1, order)
-    group_start = torch.cumsum(counts, dim=1) - counts
-    column = (torch.arange(num_physical, device=device).expand(num_layers, -1)
-              - torch.gather(group_start, 1, sorted_logical))
-    logical_to_physical = torch.full((num_layers, num_logical, max_replicas), -1,
-                                     dtype=torch.long, device=device)
-    logical_to_physical[
-        torch.arange(num_layers, device=device).unsqueeze(1).expand(-1, num_physical),
-        sorted_logical,
-        column,
-    ] = order
-    # Every logical expert must have exactly the replicas the plan gives it.
-    if not torch.equal((logical_to_physical >= 0).sum(dim=-1), counts):
-        raise StaticEplbError('static EPLB replica accounting disagrees with the plan')
+    logical_to_physical, counts = plan.logical_maps(device)
 
     group = get_ep_group().device_group
     ordered = REPLICA_ORDER_BUILDERS[options.static_dispatch_policy](

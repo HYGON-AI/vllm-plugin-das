@@ -1219,3 +1219,20 @@ index materialization happen on device without modifying the caller's table.
 CUDA Graph capture uses total token capacity as a safe sequence-length upper
 bound, avoiding a device-to-host metadata copy; direct `torch.compile` tracing
 of this native path remains rejected.
+
+### vLLM 0.36 离线 EPLB
+
+先检查模型的权重加载器是否支持上游 initial_placement。支持时优先用官方 .npz 和 rebalance=false。下面的命令验证映射转换，在 Plugin 仓库根目录执行。用已有 JSON 方案的 model_maps 键和 model_name 替换相应变量。EP 大小必须等于部署时的专家并行规模。连续 MoE 层使用 --first-moe-layer，非连续层改用 --layer-ids 逐项列举真实层号。
+
+```bash
+python -m pytest -q tests/vllm033/test_offline_eplb_roundtrip.py
+python -m hcu_vllm_das.export_eplb "$PROPOSAL_JSON" "$OUTPUT_NPZ" --model-key "$MODEL_KEY" --model-name "$MODEL_NAME" --ep-size "$EP_SIZE" --first-moe-layer "$FIRST_MOE_LAYER"
+```
+
+只转换 proposal，拒绝覆盖已有文件。转换后用 Core 重新打开并比较每一行、EP 大小、物理槽位和冗余专家数。下方为上游加载方式，实际模型还需与计划匹配，替换本地模型路径、专家并行规模和 .npz 路径。该命令是部署模板，不能作为实测通过的依据。
+
+```bash
+vllm serve "$MODEL_PATH" -tp "$EP_SIZE" --enable-expert-parallel --enable-eplb --eplb-config '{"initial_placement":"/absolute/path/placement.npz","rebalance":false}'
+```
+
+需要既有专用加载器的模型继续使用 hcu_static_eplb 的 expert_map_record_path 采集或 expert_map_path 部署。两个路径互斥，该路径不能同时打开 --enable-eplb。沿用已有的模型、后端和并行限制。进程启动、映射生效、真实模型精度和吞吐应分别验证。

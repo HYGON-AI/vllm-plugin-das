@@ -838,7 +838,8 @@ def _align_idle_burst(add):
         burst = None
         try:
             if (mode is None and not request.resumable and request.data_parallel_rank is None
-                    and request.prompt_token_ids and not request.priority):
+                    and request.prompt_token_ids is not None and len(request.prompt_token_ids)
+                    and not request.priority):
                 tokens = len(request.prompt_token_ids)
                 burst = getattr(engine, "_dsv4_idle_burst", None)
                 if burst is None:

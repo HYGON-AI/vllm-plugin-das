@@ -11,7 +11,6 @@ def config(monkeypatch):
     from vllm import envs
     from vllm.config import CUDAGraphMode
 
-    monkeypatch.setattr(envs, "VLLM_USE_V2_MODEL_RUNNER", True)
     monkeypatch.setattr(envs, "VLLM_MOE_SKIP_PADDING", True)
     monkeypatch.setenv("VLLM_HCU_DSV41_PCP_ATTENTION", "1")
     monkeypatch.setenv("VLLM_HCU_DSV41_PCP_PROFILE_WORKER", "1")
