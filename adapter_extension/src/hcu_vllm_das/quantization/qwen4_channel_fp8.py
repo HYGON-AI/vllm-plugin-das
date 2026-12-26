@@ -181,7 +181,7 @@ class Qwen4ChannelFp8Config(CompressedTensorsConfig):
                 for part in range(parts)
             ):
                 return Qwen4Bf16PleMethod()
-        return super().get_embedding_method(prefix, embedding_method_base)
+        return None  # No custom method. Core selects the serialized embedding format.
 
     def get_quant_method(self, layer, prefix):
         if not isinstance(layer, RoutedExperts):

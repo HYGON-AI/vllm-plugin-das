@@ -33,7 +33,7 @@ _OFFLINE_EPLB_FORMAT = 'vllm_offline_eplb_physical_to_logical_by_model'
 def propose_rows(load: torch.Tensor, *, num_physical: int, num_groups: int,
                  num_nodes: int, num_ranks: int) -> tuple[tuple[int, ...], ...]:
     """Run Core's rebalancing policy over cumulative logical-expert load."""
-    from vllm.distributed.eplb.policy import EPLB_POLICIES
+    from vllm.distributed.eplb.policy import EPLB_POLICIES, EplbStats
 
     if load.ndim != 2:
         raise ValueError('calibration load must be [layers, num_logical_experts]')
@@ -41,13 +41,14 @@ def propose_rows(load: torch.Tensor, *, num_physical: int, num_groups: int,
         raise ValueError(
             f'num_physical_experts {num_physical} must be divisible by '
             f'num_ranks {num_ranks}')
-    proposal = EPLB_POLICIES['default'].rebalance_experts(
-        load.detach().to(device='cpu'),
+    stats = EplbStats(
+        global_expert_load_window=load.detach().to(device='cpu'),
         num_replicas=num_physical,
         num_groups=max(1, int(num_groups)),
         num_nodes=num_nodes,
-        num_ranks=num_ranks,
+        num_gpus=num_ranks,
     )
+    proposal = EPLB_POLICIES['default']().rebalance_experts(stats)
     rows = proposal.detach().to(device='cpu').tolist()
     return tuple(tuple(int(value) for value in row) for row in rows)
 

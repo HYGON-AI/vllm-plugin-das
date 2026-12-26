@@ -2,7 +2,7 @@
 
 from importlib import import_module
 
-from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
+from vllm.model_executor.models.transformers import TransformersForCausalLM as Qwen2ForCausalLM
 
 from .qwen2_registry import routes
 

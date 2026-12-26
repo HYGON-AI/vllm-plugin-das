@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HCU weight producer. Core retains placement, startup, locking and teardown."""
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import itertools
 import socket
 from collections.abc import Iterator
@@ -11,11 +13,12 @@ from uuid import uuid4
 import torch
 from vllm.distributed import get_dp_group, model_parallel_is_initialized
 from vllm.logger import init_logger
-from vllm.model_executor.model_loader.weight_cache import daemon as native
-from vllm.model_executor.model_loader.weight_cache.protocol import (
-    check_ipc_quant_support, get_current_device_uuid, hash_rope_parameters, recv_msg, send_msg,
+from vllm.preload import daemon as native
+from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
+from vllm.preload.protocol import (
+    check_ipc_quant_support, get_current_device_uuid, hash_rope_parameters,
 )
-from vllm.model_executor.model_loader.weight_cache.utils import export_model_attrs
+from vllm.preload.utils import export_model_attrs
 
 from .host_weights import export_host_weights, get_host_weight_handle
 from .model import packing_matches, prepare_ple, private_buffers, quant_layout, rollback_model_on_error
@@ -138,8 +141,23 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         self.cache_key = WeightCacheKey.extend(
             self.cache_key, self.model_config, vllm_config.engram_config,
             load_format=vllm_config.load_config.load_format, primary=None,
-            use_v2_model_runner=vllm_config.use_v2_model_runner,
+            use_v2_model_runner=uses_gpu_model_runner(vllm_config),
         )
+
+    def capture_state(self):
+        # The strict protocol verifies the live module's aliases, packed layout
+        # and backing files again on each export. Retain it until RELEASE.
+        if self.model is None:
+            raise RuntimeError("No loaded model to publish")
+        if self.backend_name != "torch_ipc":
+            raise ValueError("Strict HCU preload requires torch_ipc")
+
+    def _handle_release(self, conn):
+        # Generation and active watches were checked by _handle_connection.
+        self.model = None
+        self.vllm_config.compilation_config.static_forward_context.clear()
+        torch.accelerator.empty_cache()
+        send_msg(conn, {"status": "ok"})
 
     def _checkpoint(self, primary):
         return hash_checkpoint(
@@ -200,7 +218,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         mm = multimodal_layout(self.model_config)
         if mm != key.multimodal_layout:
             return "multimodal_layout"
-        skip = bool(mm and key.pp_rank > 0 and self.vllm_config.use_v2_model_runner)
+        skip = bool(mm and key.pp_rank > 0 and uses_gpu_model_runner(self.vllm_config))
         if skip != key.skip_pp_tower:
             return "skip_pp_tower"
         return None

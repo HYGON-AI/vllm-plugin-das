@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Scoped Flash runner factory using the public Adapter runner seam."""
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import os
 
 _OWNER = "das-hcu-hyv4-flash-short-full-bank"
@@ -79,7 +81,7 @@ def is_qualified_config(cfg, *, breakable):
             cfg.compilation_config, cfg.speculative_config, cfg.cache_config
         )
         hisparse = _uses_hisparse_graph(cfg)
-        if (not cfg.use_v2_model_runner or model.enforce_eager is not False
+        if (not uses_gpu_model_runner(cfg) or model.enforce_eager is not False
                 or model.enable_prompt_embeds
                 or model.hf_text_config.model_type != "hy_v4_flash"
                 or compilation.mode.name != "VLLM_COMPILE"

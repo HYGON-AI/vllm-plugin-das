@@ -140,7 +140,7 @@ class V4Gate(core.GateLinear):
 
 _init_moe = bind_constructor(
     core.DeepseekV4MoE.__init__,
-    "3396ecd9e48af5d6c094d392ffb62ad4271ec94cea4c42e6a037c5f398d26610",
+    "f27497dc4d7c8e4fcb248ff9143424de6a7f0aadd3b8693c2fcab28f60aa605a",
     {"FusedMoEFactory": _factory, "GateLinear": V4Gate},
 )
 
@@ -203,7 +203,7 @@ class V4Decoder(core.DeepseekV4DecoderLayer):
 class V4Backbone(core.DeepseekV4Model):
     __init__ = bind_constructor(
         core.DeepseekV4Model.__init__,
-        "23e7e3f85c4088d9cb7f24355b15714ddc3a0fe5978b88e18728e333cb19ade8",
+        "2efa8b4f5625bd576df0d7c84ed31ec05efbd6b973638a3f6734497b4e42520e",
         {"DeepseekV4DecoderLayer": V4Decoder},
     )
 

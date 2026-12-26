@@ -25,9 +25,9 @@ def check_health():
 def activate(context):
     from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
-    from .extension import _require_vllm_033_release_line
+    from .extension import _require_vllm_release_line
 
-    _require_vllm_033_release_line(context.vllm_version)
+    _require_vllm_release_line(context.vllm_version)
     _lifecycle.require_runtime_healthy()
     backend = AttentionBackendEnum.TRITON_ATTN_DIFFKV
     if backend.is_overridden() and backend.get_path() != BACKEND:

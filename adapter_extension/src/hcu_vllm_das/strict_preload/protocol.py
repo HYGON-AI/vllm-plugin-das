@@ -11,13 +11,13 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
-from torch.multiprocessing.reductions import rebuild_cuda_tensor
+from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 from vllm.config import LoadConfig, ModelConfig
-from vllm.config.utils import normalize_value
+from vllm.config.utils import hash_config, normalize_value
 from vllm.distributed.utils import get_pp_indices
-from vllm.model_executor.model_loader.weight_cache import protocol as native
-from vllm.model_executor.model_loader.weight_cache.protocol import CacheConfigMismatchError
+from vllm.preload import protocol as native
+from vllm.preload.protocol import CacheConfigMismatchError
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.utils.hashing import safe_hash
 
@@ -38,7 +38,7 @@ class UnsupportedWeightCacheModeError(native.UnsupportedQuantForIPCError):
 
 
 def hash_engram_config(engram_config) -> str | None:
-    return engram_config.compute_hash() if engram_config else None
+    return hash_config(engram_config) if engram_config else None
 
 
 def hash_ple_config(model_config: ModelConfig) -> str | None:
@@ -475,7 +475,7 @@ class WeightCacheKey(native.WeightCacheKey):
         cls, key, model_config, engram_config, *, load_format="auto",
         use_v2_model_runner=False, sources=(), primary=PrimarySource(),
     ):
-        fields = vars(key).copy()
+        fields = {name: getattr(key, name) for name in key.__dataclass_fields__}
         # Core already fingerprints a top-level scheme.
         if (getattr(model_config.hf_config, "quantization_config", None) is None
                 and _quant_config(model_config) is not None):
@@ -529,7 +529,12 @@ def rotary_signature(module) -> tuple:
 
 
 @dataclass
-class TensorEntry(native.TensorEntry):
+class TensorEntry:
+    """Per-tensor metadata for the explicitly selected strict IPC protocol."""
+
+    kind: str
+    ipc_args: tuple | None = None
+    cpu_tensor: torch.Tensor | None = None
     host_weight: HostWeightHandle | None = None
     # Validate layouts before rebuilding a single device handle.
     tensor_shape: tuple[int, ...] | None = None
@@ -541,9 +546,13 @@ class TensorEntry(native.TensorEntry):
             handle = get_host_weight_handle(tensor)
             if handle is not None:
                 return cls(kind=kind, host_weight=handle)
-        entry = super().from_tensor(tensor, kind)
-        entry.tensor_shape = tuple(tensor.shape)
-        return entry
+            return cls(kind=kind, cpu_tensor=tensor.detach(), tensor_shape=tuple(tensor.shape))
+        if tensor.device.type != "cuda":
+            raise ValueError(f"Unsupported IPC tensor device: {tensor.device}")
+        rebuild, args = reduce_tensor(tensor.detach())
+        if rebuild is not rebuild_cuda_tensor:
+            raise ValueError("Unexpected IPC tensor reduction")
+        return cls(kind=kind, ipc_args=args, tensor_shape=tuple(tensor.shape))
 
     def matches_shape(self, target):
         return self.tensor_shape == tuple(target.shape) and (
@@ -570,7 +579,9 @@ class TensorEntry(native.TensorEntry):
         if self.host_weight is not None:
             return self.host_weight.rebuild()
         if self.ipc_args is None:
-            return super().rebuild(device_index)
+            if self.cpu_tensor is None:
+                raise CacheConfigMismatchError("Missing IPC tensor storage")
+            return self.cpu_tensor
         args = list(self.ipc_args)
         args[6] = device_index
         if args[7] is not None and args[8]:

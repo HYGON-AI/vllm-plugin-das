@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in DeepSeek V4 Flash PCP8 model, discovered without importing Core."""
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
 
 from .dsv41 import profile_worker
@@ -54,7 +56,7 @@ def validate(cfg):
         or cfg.kernel_config.moe_backend not in ("deep_gemm", "deep_gemm_mega_moe")
     ):
         raise ValueError("V4 prefill requires PCP8 EP8, DeepEP HT and static DeepGEMM placement")
-    if (not m.enforce_eager or not cfg.use_v2_model_runner or cfg.speculative_config
+    if (not m.enforce_eager or not uses_gpu_model_runner(cfg) or cfg.speculative_config
             or cfg.kv_transfer_config or cfg.lora_config or cache.enable_prefix_caching
             or cache.swa_bounded_replay or cache.block_size != 256
             or cache.cache_dtype not in ("fp8", "fp8_ds_mla")

@@ -1,5 +1,7 @@
 """Per-forward HCU DeepEP HT/LL selection and owned buffer geometry."""
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import sys
 
 import torch
@@ -168,7 +170,7 @@ def build_auto_kernel(method, layer):
             or layer.expert_placement_strategy != "linear"):
         raise ValueError("V4 DeepEP auto requires expert_placement_strategy=linear for HT dispatch")
     graph_mode = config.compilation_config.cudagraph_mode
-    if not config.use_v2_model_runner or graph_mode not in (
+    if not uses_gpu_model_runner(config) or graph_mode not in (
         CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY,
         CUDAGraphMode.FULL_AND_PIECEWISE,
     ):

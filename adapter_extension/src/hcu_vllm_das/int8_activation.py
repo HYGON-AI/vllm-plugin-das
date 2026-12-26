@@ -13,11 +13,11 @@ from hcu_adapter.extensions import (
     ExtensionCommitError, ExtensionSpec, is_fatal_extension_error,
 )
 
-from .extension import _require_vllm_033_release_line
+from .extension import _require_vllm_release_line
 
 CAPABILITY = 'hcu-aiter-int8-moe'
 FACTOR = 'VLLM_HCU_DAS_INT8_ASM_IDENTITY'
-REGISTRY = 'vllm.model_executor.layers.fused_moe.oracle.int8_backend_registry'
+REGISTRY = 'hcu_vllm_das.moe.int8_backend_registry'
 _CHIP_INFO = 'aiter.jit.utils.chip_info'
 _SUPPORTED_ARCHITECTURES = frozenset({'gfx936', 'gfx938'})
 _MINIMAX_ARCHITECTURE = 'gfx936'
@@ -210,7 +210,7 @@ def _prepare_identity(native, moe, architecture):
 
 def activate(context):
     global _published, _publishing, _unavailable
-    _require_vllm_033_release_line(context.vllm_version)
+    _require_vllm_release_line(context.vllm_version)
     with _lock:
         if _failure or _publishing:
             _fatal()

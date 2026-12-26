@@ -1,16 +1,257 @@
 ---
 name: upgrading-vllm-hcu-upstream-first
-description: Upgrade or rebase the HCU vLLM plugin against an explicit official vLLM target, identify carried patches and API drift, and prepare source-bound validation and review evidence. Also use for HCU model adaptation on vLLM 0.33 and for model-weight preload or IPC migration. Ordinary model serving is out of scope.
+description: Upgrade or rebase the HCU vLLM plugin against an explicit official vLLM target, identify carried patches and API drift, and prepare source-bound validation and review evidence. Also use for HCU model adaptation on vLLM 0.36 and for model-weight preload or IPC migration. Ordinary model serving is out of scope.
 ---
 
 # Upgrade the HCU plugin upstream first
+
+## vLLM 0.36 release
+
+In a clean source run set HCU_ADAPTER_SOURCE_ROOT to the Adapter release checkout
+alongside VLLM_TARGET_ROOT. Keep both source workflows on the same host commit.
+GLM4 registration uses the actual host API. Installed suites must load their wheels.
+
+Check the PR source workflow on the submitted commit. It runs the selector,
+upgrade helper and source suites on a hosted CPU runner. Record the authorized
+device workflow independently, including when it has no run on a new branch.
+
+Use a Linux checkout or extract a git archive on Linux before testing. Verify
+that tracked symlinks such as adapter_extension/src/triton_tmp_dir/minimax31_prefill_triton.py
+resolve to Python source. A copied file containing only a link target invalidates
+the checkout. Preserve the failed run and repeat the whole tier from the exact commit.
+
+Run `python tools/run_v036_ci.py --tier portable --portable-workers 4 --junit portable.xml`
+on a CPU host with capacity for four independent torch imports. The default
+is one process. Compare the collected IDs against serial execution, require
+every shard report, and record omitted external fixtures. To include the three
+RSIbox checks, set RSIBOX_ROOT, RSIBOX_LIVELAB and VLLM_HCU_BASE_ROOT to the
+checkout, its core/livelab directory and the matching historical Plugin tree.
+Do not report those checks as passed if their fixtures were absent. Run the
+mixed Hy4 gate flags on CPU and gfx938. Check packed expert mutation via the
+Adapter Worker and retained checkpoint tensors via Core's layerwise loader.
+Test both the empty and partial inverse RoPE ranges. Explicit Layer Split
+must respect global rollback and per-op disable on supported PCP widths.
+
+Run the pinned upstream Mooncake proxy through its ASGI route on CPU using
+HY4_PD_PROXY_PATH. Verify both response modes, one shared request ID, tools,
+reasoning, multimodal inputs and the producer's single-token budget. Preserve
+the external owned stream test when that separate proxy is supplied. A mocked
+HTTP transport does not attest the HCU or RDMA data path.
+
+For standard Hy4 CT, test PCP8 EP8 HT prefill and DP8 EP8 LL DFly5 decode
+as two separate eight-card nodes. Keep the legacy 16-rank checks. Exercise
+N-1 prompt replay on a block boundary, compare against local decode and
+record RDMA bytes, external KV, graph mode and real draft acceptance.
+Distinguish Hy4-preview MTP3 from Hy4 DFly. Record standalone and proxy
+tool calls separately, including truncation and retries.
+
+Use EvalScope HumanEval tasks 0–31 for accuracy. Follow the model's upstream
+recipe for reasoning, chat templates and tools. Verify parsed tool names,
+arguments and finish reasons. For reasoning models require nonzero reasoning
+tokens on the actual assessment, and inspect the stop reason of every answer.
+When the prompt supplies the opening reasoning marker (e.g. Step-5), also
+run the Adapter audit with --require-reasoning-content. Report structured
+content separately when upstream usage counts zero tokens. Keep the failed
+token check and do not convert characters to tokens.
+Record the EvalScope version, checkpoint, sampling options and output budget.
+Run generated code in isolation. Keep no-thinking probes separate. Check the
+paired Adapter's tools.vllm_evalscope report and retry truncations with enough
+context, retaining the original results.
+
+Keep the default reasoning-effort run and each supported override as separate
+32-task reports. Record any non-truncated wrong answers individually. Use the
+same sampling settings for Python and Rust comparisons and a separate parsed
+tool-call probe. Never silently combine the best answers from several runs.
+For IPC, disable fallback in the test, verify tensor references on every rank
+and exercise the preloaded service with a real workload. Verify sibling exit
+on both healthy and unresponsive workers within the upstream timeout.
+
+When Core owns Qwen4, retain its registry, parser and execution path. Check
+explicit INT8 PLE tables across nonadjacent shards with missing weights and
+missing row scales as negative cases. For Mooncake, test multiple writers to
+one slotted pull request, including one failed peer. Only release pages once
+all writers are closed. Run the native cache planner over TP1/2/4/8 and check
+compressed blocks and draft reservations on sync and async paths.
+
+For 0.36, exercise the Core child-first weight finalizer. Verify every static
+routing publication runs exactly once, after expert packing. Target and draft
+may use different child-construction APIs. Test both with the native attention
+policy. Resolve MiniMax DSpark and Qwen2 against the installed registry. Do
+not transplant the old config source patch or mutate upstream functions.
+
+Compare each PD evaluation's request count with transfers and retry logs.
+Set the EvalScope request timeout above the expected decode time and record
+the retry policy. Check failures in both worker logs and metric deltas. Count
+retries separately from unique HumanEval tasks.
+
+For Hy4, read the actual architecture, draft metadata and tensor index before
+selecting a speculative method. Keep Preview MTP3 and standard VL DFly5 results
+separate. The latter checkpoint has no next-token layers. Its slot-0 fusion
+does not select the MTP or DFlash CLI method. Check the Core parallel validator
+before enabling drafts on a PCP producer. Validate two eight-card nodes with
+PCP8+EP8 DeepEP HT for prefill and DP8+EP8 DeepEP LL for decode. Include the
+matching direct decode control, draft counters, real graph replay, transfer
+bytes, external KV tokens, RDMA and a block-boundary prompt. A connector smoke
+test or an HT-only run cannot qualify this pair.
+
+When extending a local INT8 MoE profile, qualify the exact geometry, dtype and
+device. Prefer a local vendor match. Require numerical comparisons on every
+rank and a negative fallback case before reusing a global profile.
+
+For Step-5, keep Core's text, VL and MTP registration. Check the exact
+checkpoint tensor index, packed expert ranges, ignored BF16 layers and INT8
+output-head scales after the wrapper's weight mapper. Do not infer whole-model
+precision from the repository name. Run the paired Adapter step5-csa gate
+before claiming the sparse path. Record BF16, E4M3FN and E4M3FNUZ separately.
+Do not report a hardware generation the HCU does not implement. Verify
+the official paged and decode kernels on the actual device, then validate
+weight loading, graph replay, generation and MTP counts separately.
+
+Before updating a PR, use the [v0.36 HCU review skill](../vllm-hcu-mr-review/SKILL.md). Keep its hardware checks aligned with this release.
+
+Read [the release ownership and acceptance guide](../../docs/validation/hcu-release-upgrade.md) before porting model code.
+
+Validate current official vLLM recipes and the HCU cookbook against the actual
+checkpoint. Keep upstream CLI defaults. For GLM Loop, distinguish MXFP8 from
+channel W4A8, test both TP and DP+EP, and check the actual frontend and MTP
+limits. Any new tuning variable must respect the master switch. Do not change
+vendor API names in Core. Run Adapter's `vllm-mooncake` PD and Store checks
+before qualifying non-default connectors. Separate CPU Store, SSD, local PD
+and two-node RDMA evidence.
+
+Keep one release map for each active minor version. Derive CI paths and job
+names from its release, including selector, candidate image, Dockerfile, runner
+and tests. Leave archived measurement paths and checksums unchanged.
+Run the dedicated `gfx938-cp2` and `gfx938-dp8` tiers only on allocated
+two- and eight-card hosts. Report all ranks and require nonempty passing JUnit.
+A selector pass does not imply hardware coverage.
+For DeepEP DP8, select each rank's device and load the same vLLM general
+plugins as serving before allocating the buffer. Keep both 1024 and 1025
+tokens and test graph replay after the HT path. Record the native RDMA hint,
+RocSHMEM heap bytes and device XDP capacity on allocation failures. The
+Adapter owns capacity handling. Keep manual XDP overrides out of the default
+test, check the original buffer size and verify the environment after init.
+
+Prefer native Core ownership. For GLM-5.4 compare upstream PRs 77252 and 77220,
+use the platform-selected DSA entry point and name local code HCU. Check for
+native registration first, reject partial collisions and remove the bridge
+when Core owns the checkpoint. Verify physical and effective layer counts,
+shared weights, quantization exclusions, gates and separate MTP loading before
+testing real W4A8 generation. Keep model registration separate from operator
+selection. Use the common switches and backend configuration. Document the
+exact Core, Adapter, Plugin, hardware and test commands together in both MRs.
+
+For GLM Loop, check for the installed AITER persistent metadata API before
+selecting the metadata builder. The local D576 path keeps the upstream common
+metadata and page mapping. Validate empty rows, discontiguous pages, FP8 scales,
+both attention banks and changed-input graph replay. Require separate engine
+metrics for the graph mode actually used, including automatic downgrades.
+
+Before declaring that a checkpoint cannot fit a node, sum tensor bytes from
+safetensors headers. Separate expert and replicated weights, metadata, staging,
+KV, communication buffers and graph pools. Record the method actually selected.
+For channel W4A8, the INT8 fallback doubles expert storage. Check packed
+DeepGEMM via the common MoE selector and a supported EP topology. Measure per-rank
+peak, startup, an actual request and draft acceptance. Report automatic graph
+downgrades separately. Never infer runtime capacity from the on-disk size alone.
+
+Schedule independent suites and model checks concurrently across all allocated
+idle HCUs. Use all eight devices on each fully available and authorized node.
+Confirm host processes, physical IDs, memory, utilization and container visibility
+before each assignment. Respect the approved subset on shared nodes and expand
+only when authorized and the remaining devices are free. Keep node names and
+addresses in local job records. Track devices, ports, process IDs and results by
+revision. Refill freed slots with the next applicable case. Stagger compilation
+or model loading when CPU, host memory or shared storage limits concurrency.
+Keep scheduling masks out of ordinary serve examples.
+
+Compare native dense projections against Adapter's `--linear-backend boltops`
+(`--gemm-backend boltops` is an alias). Keep MoE and quantization dispatch
+independent. Check actual execution, dynamic full-graph tracing and changed
+inputs on replay. Verify default extensible KV growth through first decode.
+Run the MiniMax BoltOps registration test before other imports in its own
+interpreter. Preserve each case in the combined JUnit report and fail the
+tier on any missing, skipped, errored or failed group.
+
+Build the Plugin in a fresh staging directory. Verify the installed Python file set
+and bytes before running device or portable tests. Never reuse a stale build/lib.
+Keep native prefill metadata, typed token writes and compressor projections on
+0.36. Use compile_factors for graph identity. Test explicit PCP opt-in, master
+rollback and native model ownership separately. Classify gfx938-only tests in
+both the marker and runner selection, and reject skipped device results.
+
+For local FlashMLA check both the fused MSA entry and the split page expansion
+plus sparse prefill path. Verify changed page tables and prefix bounds in captured
+DeepGEMM H16 calls. A module named paged_mqa_logits may expose only
+fp8_fp4_paged_mqa_logits. Keep that ABI mapping in deepgemm_api and respect the
+configured backend and operator switch. BoltOps GEMM validation belongs to the
+Adapter L1 matrix. Do not infer model dispatch or latency from a kernel check.
+
+
+Build `adapter_extension/`. Pin Core to `770a0d5eab903ce8c34f7fd24334cb190dabae94`.
+Run the current `tests/vllm036` suite through `tools/run_v036_ci.py`. Validate the actual release in installed subprocesses, compare the
+workflow checkout with version.py and keep all existing JUnit and authorization
+checks. The 0.36 image has its own digest variable `HCU_CI_IMAGE_V036`.
+For INT8 test the compressed-tensors consumer with explicit aiter, verify that auto still reaches Core, then replay changed inputs and reloaded weights. Record eager, graph and official Triton errors independently.
+On 0.36 prefer the native SHUFFLE-aware paged MQA dispatcher when both page sizes agree with the writer. Test 32 and 64 pools per page, partially supported legacy ABIs, and real prefill and decode separately. Confirm NUMA policy, KV growth and AWQ execution in engine logs.
+### vLLM serve 参数与 CUDA Graph 验收
+
+日常服务从 `vllm serve /models/Qwen3-8B` 开始。四卡用 `vllm serve /models/Qwen3-8B -tp 4`。自动适配上下文只加 `--max-model-len -1`。服务端通过已安装包的入口自动发现，不设置 `HCU_ADAPTER_HOST` 或 `VLLM_PLUGINS`，也不要求用户先运行 unset。检查实际选中的平台、注册的扩展和执行后端。若自动发现失败，修复打包或注册。隔离单测使用的变量不得泄漏到服务命令。文档先给最短启动命令，CI 复现参数和历史故障命令另列。
+
+优先 BF16 计算。模型和引擎默认已选 BF16 时省略 --dtype。运行时检查引擎配置的 dtype 和 kv_cache_dtype 两个独立字段。gfx92a、gfx938、gfx946 用 fp8_e4m3，gfx928、gfx936 用 fp8_e5m2，支持打包缓存的 MLA 模型另测 fp8_ds_mla。AWQ 权重和 INT8 MoE 均需单独确认实际计算精度，保留已有 FP16 回归。动态 W8A8 参考官方 TritonExperts 的 INT8 分支，核对两次 GEMM 的 BF16 舍入和模型输出精度。
+
+PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、SpeculativeConfig、/metrics 中的草稿数、接受数与三个位置的计数。分别记录 PCP2 + EP + MTP3 和 DCP2 + EP + MTP3。禁止用纯 PP 的结果替代复合策略。启动后的短回答不能替代 32 题并发回归。
+
+验证时记录当前 Python 与 vllm 入口所在环境、安装的两仓版本和实际命中路径，禁止从 PATH 借用另一版本的 CLI。默认启动先做真实请求，再单独测有显存上限的边界条件。从新终端复验，既查 CLI 位置也查包导入来源，防止镜像的 PYTHONPATH 遮蔽本地 wheel。并发测试隔离各自的打包目录。
+
+v0.36 的 Qwen4 QSA 从官方 qsa_indexer 取得元数据和缓存，沿用 get_kv_cache_config 的 manager_config，仅替换必要的 spec。图调度分别验按解码宽度和按 token 数索引的路径。HCU FP8 KV 匹配复用 Adapter 的 FP8_KV_DTYPE。架构匹配后还要检查本地算子可用性。配置测试、设备测试、模型精度分开记录。
+
+AITER 普通 AllReduce 由总控和算子开关共同控制。选用时默认分发上限为 8 MiB，显式配置优先。不要改写全局环境、融合算子或 IPC 缓冲区大小。双卡分别跑 Adapter 仓的以下两条专项命令，核对阈值两侧、通信结果和改变输入后的图重放。记录延时和拓扑，不能由一组测量推断所有卡型的最优值。
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=2 -m tools.vllm_ar_probe
+HCU_AITER_AR=1 python -m torch.distributed.run --standalone --nproc_per_node=2 -m tools.vllm_ar_probe --adapter
+```
+
+1. 先看目标版本 `vllm serve --help` 和已安装代码。使用官方 CLI、官方键名及默认值。只为模型契约、设备分配、复现或验证目标加参数，并在 MR 标明原因。TP=1 省略 TP。TP=4 在已分配的前四张卡上用 `-tp 4`，不再附加可见卡变量。仅共享节点指定非默认卡、隔离测试或调度器要求时显式限制设备。CI 的回环地址、端口、模型名、上下文和并发上限只用于测试。
+2. 不默认添加 `--trust-remote-code`、`--dtype`、`--enable-prefix-caching`、`--compilation-config`、`--enforce-eager` 或固定 KV 预算。扩容测试禁止固定 KV 容量。专项验证才显式选择后端、KV 类型和并行策略。已有参数能表达的意图不再加私有变量。自定义优化必须尊重 `VLLM_HCU_USE_CUSTOM_OPS` 与单算子禁用设置。
+3. 每个主要模型族先走默认图模式，再用相同权重、输入、预算、并行度做 eager 对照。Adapter 仓库运行 `python -m tools.vllm_model_suite --compare-graphs --manifest tests/manifests/vllm_frontends_v036.json --model-root /llm-models-2 --out results/graphs`。默认进程仅加官方 `--cudagraph-metrics` 采集证据。短预填充、解码、变更输入和长请求都要测。核对捕获完成、实际运行模式、FULL/PIECEWISE 调度计数和输出。降级、仅完成捕获、超时或缺少指标均须单列，不得计为双模式通过。统计反映调度次数，不能当作底层 HIP 图 launch 次数。
+4. MR 分开列出实际运行命令、硬件、两仓提交、对应结果与限制。HumanEval 32 题保留题号级记录，分数变化必须回查。算子图重放、模型图调度、端到端精度是三种独立证据。
+5. `--max-model-len -1` 和 `auto` 由官方做容量适配。普通启动可省略长度。专项验证分别覆盖完整上下文可容纳、受限 KV 池缩短、可扩展 KV 预热后二次计算。核对引擎决策、`/v1/models` 的最终正整数和长请求。用 Adapter 的 `python -m tools.vllm_model_suite --manifest tests/manifests/vllm_autofit_v036.json --model-root /models --out results/autofit`，只在缩短用例中单独施加 2 GiB KV 上限。
+
+### Kernel and loader checks on 0.36
+
+- Read the installed implementation before changing a constructor digest. Compare shared expert policy, EPLB placement, MTP allocation and names captured by the constructor against the pinned upstream version. Retain the source guard for future changes.
+- Let the AMD DSpark dispatcher handle active AKR layers. For gfx938, qualify Q and every byte of KV, including padding, partially filled pages and graph replay. Check blocks of 32 and 64 with the installed `_C`. A different FMA schedule must keep native dispatch.
+- For C4 block-flat logits the 0.36 Triton call takes six arguments. Reserve both the radix scratch and the logits through the official workspace API. Use the vendor's grouped GEMM defaults if the optional W8A8 mode selector is absent. Do not swallow missing dependencies within the selector.
+- Validate INT8 selection and conversion through the compressed-tensors consumer. The Core oracle must remain unmodified. Compare sharded export with the native stride-aware saver and check that live pointers and strides survive reload.
+- Count all device and portable failures before and after a change. Re-run focused failures and the whole tier separately. Keep hardware, installed pair, upstream commit, command and raw results with each report.
+
+### Carrying a release forward
+
+Start with the pinned upstream tree. Check imports, renamed symbols, dispatch signatures and constructors before changing patches. Follow each move through the public consumer and its tests. In 0.36 preload moved to `vllm.preload`, IPC loading to `ipc_weight_cache_loader`, and KV planning uses groups with per-layer specs. Review cache allocation, transport and layout together. Avoid aliases for removed spec classes and blind updates of source hashes.
+
+Record the baseline and the new run separately for source, portable, device and device-gfx938. Use independent environments and checkouts when overlapping tiers because the installed tiers rebuild the package. Preserve failure details even if a later phase cannot collect. Run each failed node after repair and repeat the full tier before reporting success.
+
+Cross-check Python and Rust using matching weights, backend, prompt IDs and decoding parameters. Verify the actual frontend, HTTP response, model identity and output quality. Record skipped devices, per-case failures and command lines in the existing two PRs. A successful arithmetic response alone does not qualify a model.
+
+Run CI selection self-tests before source, portable and native tiers. A marked
+case in a mixed file needs both its architecture lane and its pytest marker.
+Record skips, selection errors and unavailable devices separately.
+For FlashAttention verify both head/sequence layouts on a changed-input graph.
+Keep Core's GDN checkpoint and non-unit beta paths. When evaluating AITER, check
+the routed expert class reported by every layer and repeat with custom ops off.
+For PCP use an MLA model on MRV2. For GQA DCP check TP divisibility, KV head
+replication and the DCP size before reserving devices. Record actual MTP
+acceptance separately from an ordinary EP startup. Follow the command examples
+in the paired adapter's docs/frameworks/vllm-ci-gates.md.
 
 MiMo-V2-Flash Channel INT8 on BW1000: trace `TRITON_ATTN_DIFFKV` via the
 Core registry even when the outer command names `FLASH_ATTN`. Do not change
 the global platform FP8 default. For E5M2 both the packed writer and reader
 must view the same bytes as E5M2, keep Q unquantized and propagate the Core
 V width. Verify separate K/V scales, prefix reuse, MTP3 and Graph replay;
-check `tests/vllm033/test_bw1000_diffkv.py` before the full service run.
+check `tests/vllm036/test_bw1000_diffkv.py` before the full service run.
 Earlier isolated Core edits do not qualify the Plugin implementation.
 With the Plugin on the 1216 image, TP8/EP8 and MTP3 returned 42 and scored
 96/100 on HumanEval 0–99 (no request errors or truncation), matching the
@@ -20,12 +261,12 @@ run scored 98/100. Record AITER unsupported-layout fallbacks separately.
 Qwen3.8-Flash-Next Channel INT8 on BW1000: check *every* split PLE shard for
 the same static symmetric channel INT8 scheme and `int-quantized` format before
 selecting per-row scales. Preserve FP8 and explicit dtype paths. Run
-`tests/vllm033/test_bw1000_ple.py` and inspect actual checkpoint scales.
+`tests/vllm036/test_bw1000_ple.py` and inspect actual checkpoint scales.
 
 For its TP4 MTP3 path, verify gathered `fc_hidden` on the default compressed
 tensors Triton kernel. Project a matrix of token × HC rows and restore the
 branch axis; never truncate or broadcast a dropped branch. Run
-`tests/vllm033/test_bw1000_mtp.py`, then verify compiled service and generation.
+`tests/vllm036/test_bw1000_mtp.py`, then verify compiled service and generation.
 Do not enable the separate TP2 IPC quantizer. The legacy fine-grained prefix
 flag maps to `--enable-mamba-shared-prefix-checkpoint` on 0.33; record both
 argv forms, keeping the 64-token match unit and prefix caching enabled.
@@ -109,7 +350,7 @@ of native execution. Retain failed component evidence alongside model results.
 The BW1000 candidate adds genuine gfx936 admission to the same exact
 EP8/top6/clamp10 profile. Retain the explicit clamped Triton plan and fail
 before native launch if that plan is unavailable; do not use an unclamped
-fallback. `tests/vllm033/gfx936/test_deepseek_v4_int8_bw1000_hcu.py` exercises the
+fallback. `tests/vllm036/gfx936/test_deepseek_v4_int8_bw1000_hcu.py` exercises the
 same six local EP cases and eighteen changing-route Graph replays as gfx938.
 The 2026-12-12 gfx936 original-command startup, main/MTP Graph and both actual
 64-client waves passed. Complete HumanEval scored161/164, with zero request
@@ -641,12 +882,12 @@ normal venv interpreter whose prefix has been verified, then verify actual
 installed files and RECORD. Check build-backend child interpreters separately.
 
 When a Plugin facade delegates its module identity to Adapter, update the
-exact alias-to-owner entry in `tests/vllm033/conftest.py`. Require both facade
+exact alias-to-owner entry in `tests/vllm036/conftest.py`. Require both facade
 and destination RECORD entries, the canonical Adapter module object and its
 expected installed path. Retain negatives for either missing record, a
 same-path substitute, missing canonical binding and a foreign checkout; do
 not exempt the Adapter namespace as a whole. See the ownership tests in
-`tests/ci/test_v033_installed_module_ownership.py`.
+`tests/ci/test_v036_installed_module_ownership.py`.
 
 Chained jobs must wait for completed cleanup, checkpoint post-seal and RECORD
 receipts, not just a terminal-looking state string. Write final status only
@@ -969,3 +1210,95 @@ Retain Core storage for individually UVA-marked weights, regardless of the
 offload configuration. For sharded export, preflight aliases before copying
 and bound logical CPU conversions to the current shard; test real Core reload
 and weak-reference copy lifetimes rather than only inspecting tensor shapes.
+
+### CI import inventory
+
+Run from the Plugin checkout after fetching the pinned upstream release in a separate Git checkout.
+
+```bash
+python -I -B skills/upgrading-vllm-hcu-upstream-first/scripts/upgrade_preflight.py --ci-inventory --plugin-root . --upstream-root ../vllm-upstream-v036 > /tmp/vllm-imports.json
+```
+
+Read the two Git commits and group findings by module and symbol. Conditional imports and dynamic exports need review. The inventory reads committed files only. Empty scans and syntax errors fail this step. The source, portable and device test jobs remain responsible for behavior.
+
+### Mooncake and PP with speculative decoding
+
+- Use the upstream MooncakeConnector for ordinary P/D. Check which class now owns scheduler and worker creation, request metadata, transfer planning, registration and teardown on each rebase. Reuse the upstream planner when it already coalesces contiguous runs. Qualify custom PCP/PD independently.
+- On isolated endpoints, compare a new long prompt through the upstream proxy and a standalone reference. Require matching content, positive transfer bytes and count, external KV at decode, and no receive, transfer or expiry errors. Record the backend, protocol, host count, KV format and graph mode. A same-host test does not establish cross-host RDMA performance or Mooncake Store coverage.
+- Use the adapter's `python -m tools.vllm_mooncake_probe --help` for the live gate. Preserve nonzero exits and skipped device tests as incomplete. For PP2+MTP3 record both PP ranks, drafts, three draft tokens per draft, accepted tokens by position and actual graph dispatches. Keep precision results separate from smoke gates.
+
+### v0.36 cache and mHC checks
+
+- Check `FLASHMLA` (dense) and `FLASHMLA_SPARSE` by their upstream registry names. Capture the real layer summary, BF16 computation, cache storage, graph dispatch and generation separately. A raw package probe does not qualify an engine.
+- On gfx936 qualify the Torch mHC route independently of gfx938. A TileLang import does not establish support for packed BF16 instructions. Check the global switch, operation opt-out and startup without overrides.
+- Retain the v0.36 compressor planner and its complete speculative ring tail. Test empty leading chunks with the last request still active, zero local tokens, multiple requests, rollback of every draft position, and a two-process collective. Check the new `get_kv_cache_config().spec` and manager separately. Review constructor changes and class hooks before updating source guards.
+
+### v0.36 sparse prefill, EPLB and HY4
+
+- Preserve the upstream sparse BF16 query dispatcher. Check its prefill and FP8 decode calls separately. Exercise both QK dimensions and reject unsupported combinations. For GLM5Next verify local FP8 Kpool selection on gfx938 TP4 and gfx936 TP8, including unsupported architectures, transfer modes and the global off switch. Require real graph warmup and decode after loading weights.
+- Resolve model, decoder and attention types through the upstream class hooks. Test fused indexer weights on both load and reload. Use upstream post-load finalization and EplbStats to verify expert placement, with statistical collection on and off.
+- Track source, portable, device and end-to-end jobs independently. Record collection errors before counting tests. For KV migration review both layer specs and group manager policies, including draft ownership. Check preload imports against the actual release before testing IPC.
+
+### Graph replay gate for pooled sparse attention
+
+- Instantiate the HCU metadata builder with and without HiSparse, PCP and DCP. Read HiSparse state from the upstream attention configuration. Test ordinary and draft decode separately.
+- On a device, replay the same captured graph with new lengths including an empty row, a full page and a partial page. Validate both 32- and 64-pool pages against the upstream unpacked FP8 result with the same page permutation, scales and padding. A host scalar read during capture is a failure. Preserve the native graph policy in the serving command.
+- Report device logits, engine graph capture and end-to-end generation separately. Keep cross-architecture evidence separate.
+
+### v0.36 KV and end-to-end upgrade checks
+
+- Keep native KV planning, scheduler projection, detached checkpoints and draft placement. Verify mixed groups and independent pools, checkpoint alignment, preemption and chunk continuation. A resumed request is in scheduled_new_reqs. Apply a per-request chunk cap before Core clips the boundary for MTP.
+- Exercise Mooncake with the native transfer backend and 1D contiguous uint64 columns. Test sender expiration, cancellation, multiple peers, memory re-registration and completion queues. A loopback CPU test complements the separate physical transfer and model check.
+- Reproduce production graph mode first. For a template forcing thinking, score only the final answer after the closing tag. Count truncations and invalid answers in the denominator. Label a forced end-of-thinking prefix as a separate completions diagnostic. Compare eager with the same weights, prompts, frontend, KV dtype and sampling settings.
+
+### HCU validation placement and native preload
+
+- Run FP8 **weight** checkpoints only on gfx938. Never start one on gfx936. Inspect quantization_config (including text_config) and safetensors weight dtypes before allocating devices. A BF16 compute dtype or model name alone does not imply BF16 weights. Run BF16, W4A8 (integer weights) and INT8 checkpoints on both gfx936 and gfx938. Do not confuse 8-bit activations or KV with FP8 weights.
+- KV cache precision is independent. Test BF16 weights with fp8_e5m2 KV on gfx928/gfx936 and fp8_e4m3 KV on gfx92a/gfx938/gfx946 when available. Use fp8_ds_mla only with a compatible backend and checkpoint. Keep gfx946 pending until toolchain and hardware validation.
+- Prefer upstream vllm preload and --load-format ipc_cache. Verify both metadata and shared backing storage, daemon lifetime, and worker cleanup. Keep host-only test isolation out of serve commands. Record device, weight type, KV type, graph mode, CLI and measured results in the existing PR.
+
+- Use inference-cookbook-das 0.28.1 for model ideas only. Resolve CLI options and actual defaults against the installed 0.36 release. Keep normal serve examples free of HCU_ADAPTER_HOST, VLLM_PLUGINS and redundant card masks. Prefer BF16 compute and default graph mode. Record actual graph dispatch and the upstream reason for any fallback. Label isolated CI controls and eager diagnostics separately.
+
+- On 0.36, test actual cache bytes before accepting Triton E5M2. Use distinct K/V scales, padded slots and changed-input graph replay. E4M3 and E5M2 both encode ±2 identically. Check values like 1 and −4 and compare generation with BF16 and local FlashAttention.
+- Separate checkpoint format from expert execution. For packed, symmetric, per-channel CT INT4 weights with dynamic token INT8 activations, the generic HCU path expands codes once and uses Core INT8 MoE. Budget one byte per expert weight instead of half a byte. Confirm the resolved backend in the layer summary. Do not report native packed execution or throughput from this fallback.
+
+### Offline EPLB, fake fill and synthetic speculation
+
+- Prefer Core initial_placement with rebalance=false when the loader supports it. Verify EP world, model layer IDs, replica multiplicity, a map round trip and changed-input HCU graph replay. Keep existing hcu_static_eplb for dedicated loaders, separate from --enable-eplb. Do not use map-only checks as model qualification.
+- Use Core DecodeBenchConnector for synthetic KV. Compare external KV, local compute and local hit deltas, with fresh prompts each run. Separately run uneven prefills on DP + EP with idle ranks. Confirm actual DeepEP backend and health.
+- Use Core synthetic rejection sampling. For MTP3 [1,1,0], check per-position accepted counters, total accepted tokens, drafts and draft tokens. A target average length includes the bonus token. Never mix these runs into HumanEval scores.
+
+### 0.36 loader and scheduler migration
+
+- Source expert count and rank from routed_experts.expert_map_manager. Check replicated experts under TP and keep native ShardQ gather order. Do not infer EP partitions from the TP process group.
+- Validate packed methods through the paired Adapter Worker before mutations. Keep native module validators in Core. Check checkpoint, kernel, target transfer and draft transfer separately. If the Worker cannot enforce the preflight, reject routes requiring it before packing.
+- Keep checkpoint quantization metadata in model_arch_config. Use quantization_config only for online quantization arguments. Re-run the installed portable lane and both hardware tiers after changing loader fixtures.
+
+### 0.36 native ownership and verification
+
+- Re-export HYV4 Flash text and VL config classes from Core. Test both AutoConfig and vLLM get_config, including the flat VL format. Do not register duplicate models during config parsing. Prefer the official DSpark sample_markov_chain when present. Preserve fallback for recurrent heads and incompatible providers.
+- Normal Qwen4 PLE lookup uses Core forward. Lookahead calls ple_ngram_ids with the current tensors. Derive the layer name from the .ple_embedding prefix. Exercise preload, reload and transfer in isolation and after plugin registration.
+- Validate HiSparse owner binding with the native owner argument and rollback tests. Observe both torch.Stream and torch.cuda.Stream using stream_id. Component lifecycle evidence does not certify model-level sparse attention.
+- Run portable on a Linux checkout with actual Git symlinks. Check the installed tier in addition to focused source tests. Keep previous failures linked to the revision that produced them.
+
+### Native HiSparse and HYV4 on vLLM 0.36
+
+- Bind the host pool with bind_host_cache and use the Core handle for request offsets, valid rows and device sources. Test pitched GPU pages plus pinned host updates across changed-input capture and replay.
+- Validate both a small QSA cache and an MTP3 union of 4 × 2051 rows. Select the resolver before capture using the shared Adapter capacity check. Retain Core gathering for both cases.
+- Exercise SlimQuant after general plugin discovery and test the INT8 PLE path with new graph inputs. On gfx936 run BoltOps from the installed physical package directory and require all five token sizes. Keep FP8 KV format tests separate from FP8 checkpoint eligibility.
+
+- For 0.36 HY4, retain upstream text and VL registry entries, DFly factory and HiSparse handlers. Check both extension and capability selection in fresh processes. Round-trip config serialization and test deliberate owner replacement without changing production bindings. Run isolated -I -S tests in a real installed Python environment with packaging present in purelib.
+
+### Static EPLB on Core 0.36
+
+- Preserve native initial placement and dynamic rebalancing. For an explicit static plan on a linear loader, use Core's per-layer IDs, placement reader, weight views, communicator and router. Check rank agreement before transfer and fail before any request is served on mismatch. Avoid forward hooks and per-model switches.
+- Run the two-rank replay with replica and scale checks. Then compare a BF16 checkpoint with the identical EP and TP topology, switching only the initial placement. Record the source of the loads. Synthetic counts qualify the transfer path, not throughput.
+- Verify the 0.36 KV reclaim decision, the asynchronous should_schedule predicate, deferred sampling and distinct prefill-token and decode-request graph limits. Check the constructor's defining module for IPC reload tests with plugin registration active.
+
+## vLLM 0.36 权重加载和升级验证
+
+- 日常使用官方 `vllm serve /models/Qwen3-8B`。不要默认加加载参数、平台选择变量或可见卡掩码。CI 仅在隔离并发作业时指定分配的卡。按实际挂载点确认文件系统，不能根据目录名或卡型猜测。
+- 对同一个 checkpoint、精度、TP、图模式和 KV 预算轮换四组。默认不传参数，多线程只传 `--model-loader-extra-config '{"enable_multithread_load":true}'`，预取只传 `--safetensors-load-strategy prefetch`，顺序读只传 `--safetensors-load-strategy eager`。多线程默认 8 个线程，受分片数限制。禁止与 prefetch 或 eager 组合。加载 eager 不关闭图，不能换成 `--enforce-eager`。
+- 本地 NVMe 保留默认。两台机器 Qwen3-8B 的 8 线程比预取快 0.01–0.72 秒，35B MoE 换卡后排序会反转。ParaStor 上 8B 预取约 137–140 秒，多线程约 140–185 秒，主机内存足够时优先试顺序读（11–17 秒）。按并发 rank、同时启动实例和最大分片预留主机内存。更换文件系统、存储负载、分片或版本后重测。
+- 区分权重读取、模型初始化、编译、就绪和第一条有效回复。记录实际命中日志、缓存冷热和 HumanEval 32 逐题差异，不能相加重叠阶段或把预取线程耗时当权重耗时。单次最快不改变全局默认。新策略必须通过同一批功能和精度检查。
+- 同配置复用一个服务完成健康检查、短长请求、图回放和精度。不同配置同时占用独立空闲卡，避免共享盘被并发读取压满。多轮同权重且显存充足可复用官方 `vllm preload` 和 `--load-format ipc_cache`。校验命中、禁用静默回退、单列守护进程初始化时间，结束时只回收本作业的服务、守护进程和私有缓存。

@@ -1,7 +1,7 @@
 """Eight-rank VERIFY-M128 MoE component timing; not a full decode benchmark.
 
 Run via torchrun with HOSTnone. Export all-rank traces and graph timings;
-correctness coverage lives in tests/vllm033/minimax31_ll_distributed.py.
+correctness coverage lives in tests/vllm036/minimax31_ll_distributed.py.
 """
 import argparse
 import gzip

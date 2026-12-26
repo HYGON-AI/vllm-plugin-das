@@ -136,7 +136,15 @@ class HcuDSV41CTW4A8Config(CompressedTensorsConfig):
             if _field(s["weights"], "actorder") or s.get("output_activations"):
                 raise ValueError("DSV4.1 MegaMoE requires plain channel INT4/token INT8")
             return self._make_megamoe_method(s, layer, prefix)
-        cfg=get_current_vllm_config()
-        validate_topology(cfg,layer.moe_config)
-        from .ct_w4a8_method import HcuCTW4A8MoEMethod
-        return HcuCTW4A8MoEMethod(s['weights'],s['input_activations'],layer.moe_config,cfg)
+        return make_packed_method(s, layer.moe_config)
+
+
+def make_packed_method(scheme, moe):
+    """Share the packed DeepGEMM contract across channel INT4 checkpoints."""
+    from .ct_w4a8_method import HcuCTW4A8MoEMethod
+
+    config = get_current_vllm_config()
+    validate_topology(config, moe)
+    return HcuCTW4A8MoEMethod(
+        scheme["weights"], scheme["input_activations"], moe, config,
+    )

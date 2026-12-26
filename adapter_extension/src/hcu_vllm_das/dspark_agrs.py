@@ -7,6 +7,8 @@ manager only within their private instance namespaces.
 """
 from __future__ import annotations
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import copy
 import hashlib
 import inspect
@@ -95,7 +97,7 @@ def draft_config(cfg):
     if (cfg.lora_config is not None or p.enable_eplb or p.enable_elastic_ep or p.enable_dbo
             or cfg.kernel_config.monokernel):
         raise ValueError('DSpark AG-RS does not support LoRA/EPLB/ElasticEP/DBO/monokernel')
-    if not cfg.use_v2_model_runner:
+    if not uses_gpu_model_runner(cfg):
         raise ValueError('DSpark AG-RS requires the V2 model runner')
     if not cfg.model_config.enforce_eager or not spec.draft_model_config.enforce_eager:
         from .dspark_graph import native_decode_dspark, validate_graph_capacity

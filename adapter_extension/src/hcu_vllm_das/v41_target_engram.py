@@ -7,12 +7,15 @@ are owned; no PCP coordinate is introduced into this DP path.
 """
 from __future__ import annotations
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import hashlib
 import inspect
 from types import FunctionType
 import torch
 from vllm.config import get_current_vllm_config
 from vllm.models.deepseek_v41.common import engram as native
+from vllm.models.deepseek_v41.amd.engram import RocmEngram
 from vllm.logger import init_logger
 from .v41_engram_int4 import PrivateEngramEmbedding
 
@@ -26,7 +29,7 @@ def validate_host_config(cfg):
     if (p.prefill_context_parallel_size != 1 or p.decode_context_parallel_size != 1
             or p.pipeline_parallel_size != 1):
         raise ValueError('HCU target Engram host route requires PCP1/DCP1/PP1')
-    if not cfg.use_v2_model_runner or not cfg.model_config.enforce_eager:
+    if not uses_gpu_model_runner(cfg) or not cfg.model_config.enforce_eager:
         raise ValueError('HCU target Engram host route requires eager MRV2; Graph not validated')
     if cfg.lora_config is not None or p.enable_eplb or p.enable_elastic_ep or p.enable_dbo:
         raise ValueError('HCU target Engram host route does not support LoRA/EPLB/ElasticEP/DBO')
@@ -60,7 +63,7 @@ class HcuV41HostEmbedding(PrivateEngramEmbedding):
 def _factory():
     function = native.Engram._create_embedding
     actual = hashlib.sha256(inspect.getsource(function).encode()).hexdigest()
-    if (actual != 'ef2909d6afcc990d4a36677768da25e46f8f88bf779830469a143c436f42ae5c'
+    if (actual != '25d242154f90d9a812bdf88cece972e3f3b75d9e632dd23c24c7e87db14e837f'
             or function.__globals__.get('ParallelEngramEmbedding') is not native.ParallelEngramEmbedding):
         raise RuntimeError(f'HCU target Engram constructor source changed: {actual}')
     namespace = dict(function.__globals__, ParallelEngramEmbedding=HcuV41HostEmbedding)
@@ -69,7 +72,7 @@ def _factory():
     return clone
 
 
-class HcuV41HostEngram(native.Engram):
+class HcuV41HostEngram(RocmEngram):
     # Reuse native argument forwarding by a private class-name substitution;
     # do not copy the embedding parameter list or change Core globals.
     _create_embedding = _factory()

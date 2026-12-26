@@ -8,11 +8,12 @@ import importlib.util
 import json
 from pathlib import Path
 
-from vllm.model_executor.model_loader.weight_cache.daemon import WeightCacheDaemon
-from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
-from vllm.model_executor.model_loader.weight_cache.protocol import (
-    CacheConfigMismatchError, WeightCacheUnavailableError, WeightCacheState,
-    get_current_device_uuid, recv_msg, send_msg)
+from vllm.preload.daemon import WeightCacheDaemon
+from vllm.model_executor.model_loader.ipc_weight_cache_loader import IpcWeightCacheLoader as IpcModelLoader
+from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
+from vllm.preload.protocol import (
+    CacheConfigMismatchError, get_current_device_uuid,
+)
 from .minimax31_decode_contract import digest, partition, require_partition, validate_parallel
 from .minimax31_decode_placement import placement_for_model
 
@@ -56,7 +57,7 @@ def weight_identity(model_config):
                "daemon_load": WeightCacheDaemon.load_model,
                "daemon_export": WeightCacheDaemon._handle_get_state,
                "ipc_build": IpcModelLoader._build_model,
-               "ipc_fetch": IpcModelLoader._fetch_entries}
+               "ipc_fetch": IpcModelLoader._fetch_state}
     actual = {name: hashlib.sha256(inspect.getsource(fn).encode()).hexdigest()
               for name, fn in methods.items()}
     if declaration.get("native_ipc") != actual:
@@ -115,8 +116,8 @@ class DecodeDaemon(WeightCacheDaemon):
             # BEFORE creating or sending IPC handles.
             self._handle_get_state(conn, request)
         elif cmd == "get_memory":
-            from vllm.model_executor.model_loader.weight_cache.daemon import exported_weight_bytes
-            send_msg(conn, {"status": "ok", "memory_bytes": exported_weight_bytes(self.model)})
+            from vllm.preload.utils import exported_weight_bytes
+            send_msg(conn, {"status": "ok", "memory_bytes": exported_weight_bytes(self.state.storages)})
         elif cmd == "watch":
             self._handle_watch(conn)
         else:
@@ -139,6 +140,7 @@ class DecodeIpcLoader(IpcModelLoader):
                 "dynamic decode EPLB has no synchronized VERIFY step lifecycle; "
                 "use a frozen expert placement"
             )
+        self.mode = extra.pop("mode", "zero_copy")
         super().__init__(replace(load_config, model_loader_extra_config=extra))
         if self.fallback or self.mode != "zero_copy" or self.socket_path or not self.manifest_path:
             raise ValueError("decode IPC requires zero_copy, fallback=false, role sockets and ready manifest")
@@ -165,23 +167,15 @@ class DecodeIpcLoader(IpcModelLoader):
     def _request_state(self, cache_key, *, is_reload=False):
         if is_reload:
             raise ValueError("decode in-place weight reload is unsupported; restart consumer")
-        with self._connect(self.state_timeout_s) as conn:
-            send_msg(conn, {"cmd": COMMAND, "cache_key": cache_key,
-                           "partition": asdict(self.decode_partition),
-                           "generation": self.decode_generation, "is_reload": False})
-            response = recv_msg(conn)
-        if response.get("status") == "mismatch":
-            raise CacheConfigMismatchError(str(response.get("fields")))
-        if response.get("status") != "ok" or not response.get("gpu_uuid"):
-            raise WeightCacheUnavailableError("decode daemon refused strict publication")
-        self._check_gpu_uuid(response["gpu_uuid"])
+        from .minimax31_ipc_common import request_partition
+        state = request_partition(self, cache_key, COMMAND, asdict(self.decode_partition),
+                                  generation=self.decode_generation)
         print('MINIMAX_DECODE_IPC_HIT '+json.dumps({
             'role':self.decode_partition.role,'dp_rank':self.decode_partition.dp_rank,
             'generation':self.decode_generation,'weight_identity':self.decode_partition.weight_identity,
-            'entries':len(response['entries']),'attrs':response.get('attrs',{}),
+            'entries':len(state.manifest['tensors']),'attrs':state.attrs,
             'mode':'zero_copy','fallback':False}),flush=True)
-        return WeightCacheState(entries=response["entries"], aliases=response.get("aliases", {}),
-                                attrs=response.get("attrs", {}))
+        return state
 
     def load_weights(self, model, model_config):
         raise ValueError("decode in-place reload is unsupported")

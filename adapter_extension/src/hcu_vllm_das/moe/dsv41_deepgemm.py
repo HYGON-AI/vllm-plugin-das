@@ -106,8 +106,13 @@ def _scatter_flash(*, recv_x, recv_x_scale, recv_topk, num_recv_tokens_per_exper
 def _flash_mode(m, n, k, experts, device):
     # Tables and device are fixed for the worker lifetime. Keep the vendor
     # decision without resolving its JSON paths twice per layer on every step.
-    from deepgemm.configs.w8a8_contiguous import select_w8a8_contiguous_mode
-
+    try:
+        from deepgemm.configs.w8a8_contiguous import select_w8a8_contiguous_mode
+    except ModuleNotFoundError as exc:
+        if exc.name != "deepgemm.configs.w8a8_contiguous":
+            raise
+        # DTK 26.10 chooses its own architecture-specific pair32 defaults.
+        return None
     return select_w8a8_contiguous_mode(m, n, k, experts, device=device)
 
 
@@ -115,6 +120,8 @@ def _flash_gemm(a, b, out, ids):
     from deepgemm import m_grouped_fp8_gemm_nt_contiguous
 
     mode = _flash_mode(out.shape[0], out.shape[1], a[0].shape[1], b[0].shape[0], out.device)
+    if mode is None:
+        return m_grouped_fp8_gemm_nt_contiguous(a, b, out, ids)
     return m_grouped_fp8_gemm_nt_contiguous(a, b, out, ids, config={"MODE": mode})
 
 

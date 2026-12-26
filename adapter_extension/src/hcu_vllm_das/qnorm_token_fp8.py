@@ -10,7 +10,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,get_input_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym
-from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonFP8ScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.fp8.triton import TritonFp8LinearKernel
 
 from .adapter_api import optional_adapter_module
 from .environment import fp8_fusions_enabled
@@ -45,7 +45,7 @@ def configure(attention,config):
     contracts=[]
     for layer in layers:
         kernel=_kernel(layer)
-        if (type(kernel) not in (TritonFP8ScaledMMLinearKernel,TokenFP8TritonLinearKernel)
+        if (type(kernel) not in (TritonFp8LinearKernel,TokenFP8TritonLinearKernel)
                 or kernel.config.activation_quant_key!=kFp8DynamicTokenSym
                 or kernel.fp8_dtype!=torch.float8_e4m3fn
                 or getattr(layer,'requires_unquantized_input',False)):

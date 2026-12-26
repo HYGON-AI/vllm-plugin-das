@@ -3,7 +3,7 @@
 import copy
 import torch
 from .environment import optional_custom_ops_allowed
-from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
+from vllm.model_executor.models.transformers import TransformersForCausalLM as Qwen2ForCausalLM
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.utils.torch_utils import direct_register_custom_op

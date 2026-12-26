@@ -6,6 +6,8 @@ instead of spilling four matrices. Resolve the accepted state and any crossed
 prefix checkpoint on the same stream before Core can migrate either page.
 """
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import ctypes
 import logging
 import os
@@ -34,7 +36,7 @@ def configure(cfg):
         and gdn_decode_backend() == "hcu-aiter"
         and os.getenv("VLLM_GDN_DECODE_KERNEL", "").strip().lower() != "triton"
         and spec.num_speculative_tokens == 3
-        and cfg.use_v2_model_runner
+        and uses_gpu_model_runner(cfg)
         and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
         and parallel.data_parallel_size == 1
         and not getattr(parallel, "enable_dbo", False)
@@ -328,7 +330,7 @@ def _install_config():
     original = Config.verify_and_update_config
     if getattr(original, "_hcu_replay_installed", False):
         return
-    compute = SpeculativeConfig.compute_hash
+    compute = SpeculativeConfig.compile_factors
 
     @wraps(original)
     def verify(vllm_config):
@@ -338,16 +340,17 @@ def _install_config():
             configure(vllm_config)
 
     @wraps(compute)
-    def compute_hash(self):
+    def compile_factors(self):
         base = compute(self)
         key = getattr(self, "_hcu_qwen4_replay", None)
         if not key:
             return base
-        return sha256(repr((base, "qwen4-gdn-replay-v2", key)).encode()).hexdigest()
+        # Leave normalization and cache key generation to the Core.
+        return {**base, "hcu_qwen4_gdn_replay_v2": key}
 
     verify._hcu_replay_installed = True
     Config.verify_and_update_config = staticmethod(verify)
-    SpeculativeConfig.compute_hash = compute_hash
+    SpeculativeConfig.compile_factors = compile_factors
 
 
 def install():

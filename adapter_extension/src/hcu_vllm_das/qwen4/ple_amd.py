@@ -205,7 +205,6 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
         ple_dense_layer_id: int,
         max_total_tokens: int,
         prefix: str,
-        layer_name: str,
         *,
         data_parallel_rank: int = 0,
         quant_config: QuantizationConfig | None = None,
@@ -215,7 +214,7 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
         nn.Module.__init__(self)
         self.use_sequence_parallel = use_sequence_parallel
         self.embedding_dim = embedding_dim
-        self.layer_name = layer_name
+        self.layer_name = prefix.removesuffix(".ple_embedding")
         self.ngram_size = int(config.ngram_size)
         self.heads_per_ngram = int(config.heads_per_ngram)
         self.ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
@@ -332,40 +331,7 @@ class HcuQwen4NGramEmbedding(ple_layer.Qwen4ExpNGramEmbedding):
                 table.embedding_method.lookup_dtype(table),
             )
             return self._sp_shard_embeddings(output) if self.use_sequence_parallel else output
-        ngram_ids = input_ids.new_empty(
-            (input_ids.shape[0], self.ngram_heads), dtype=torch.int64
-        )
-        torch.ops.vllm.qwen4_exp_amd_ple_ngram_ids(
-            input_ids,
-            query_start_loc,
-            ngram_context,
-            ngram_ids,
-            self.layer_name,
-        )
-        embedding = self.ngram_embedding
-        if embedding.supports_prefetch:
-            output = ngram_ids.new_empty(
-                (ngram_ids.shape[0], self.embedding_dim),
-                dtype=embedding.embedding_method.lookup_dtype(embedding),
-            )
-            torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding_pinned(
-                ngram_ids,
-                output,
-                self.layer_name,
-            )
-        else:
-            output = ngram_ids.new_empty(
-                (ngram_ids.shape[0], self.embedding_dim),
-                dtype=embedding.params_dtype,
-            )
-            torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding(
-                ngram_ids,
-                output,
-                self.layer_name,
-            )
-        if not self.use_sequence_parallel:
-            return output
-        return self._sp_shard_embeddings(output)
+        return super().forward(input_ids, query_start_loc, ngram_context)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         with ple_checkpoint_loading(self):

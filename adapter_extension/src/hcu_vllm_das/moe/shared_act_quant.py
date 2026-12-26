@@ -12,11 +12,11 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     get_input_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym
-from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonFP8ScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.fp8.triton import TritonFp8LinearKernel
 
 logger = init_logger(__name__)
 
-class TokenFP8TritonLinearKernel(TritonFP8ScaledMMLinearKernel):
+class TokenFP8TritonLinearKernel(TritonFp8LinearKernel):
     """Advertise the base apply_weights' existing token-FP8 input contract."""
 
     def input_quant_key(self):
@@ -27,7 +27,7 @@ def enable_shared_prequant(down):
     kernel = getattr(getattr(down, "scheme", None), "fp8_linear", None)
     if type(kernel) is TokenFP8TritonLinearKernel:
         return True
-    if (type(kernel) is TritonFP8ScaledMMLinearKernel
+    if (type(kernel) is TritonFp8LinearKernel
             and kernel.config.activation_quant_key == kFp8DynamicTokenSym
             and kernel.fp8_dtype == torch.float8_e4m3fn
             and _quant_contract(kernel) is not None

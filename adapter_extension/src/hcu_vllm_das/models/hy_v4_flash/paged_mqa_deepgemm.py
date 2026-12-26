@@ -28,16 +28,9 @@ def resolve_deepgemm_scorer(config, heads, ratio, budget):
     # Respect explicit Adapter backend selection, including an explicit AITER.
     if "vllm_paged_mqa_logits" in adapter_module("hcu_config").load()["ops"]:
         return None
-    try:
-        from deepgemm import paged_mqa_logits
-        from deepgemm.version import version
-        from hcu_adapter._base import Missing
-    except ImportError:
-        return None
-    if (version != "2.1.0" or isinstance(paged_mqa_logits, Missing)
-            or not callable(paged_mqa_logits)):
-        return None
-    return paged_mqa_logits
+    from hcu_vllm_das.deepgemm_api import resolve_paged_mqa
+
+    return resolve_paged_mqa()
 
 
 def use_deepgemm_scorer(scorer, mode, cache, table, rows, width, chunk):

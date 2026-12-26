@@ -37,7 +37,7 @@ def register_route(model_name, module_name, class_name, enabled):
 
         entry = ModelRegistry.models.get("Qwen2ForCausalLM")
         if (getattr(entry, "module_name", None), getattr(entry, "class_name", None)) != (
-            "vllm.model_executor.models.qwen2", "Qwen2ForCausalLM",
+            "vllm.model_executor.models.transformers", "TransformersForCausalLM",
         ):
             raise RuntimeError("foreign Qwen2 registry owner")
         ModelRegistry.register_model(

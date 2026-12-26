@@ -66,10 +66,10 @@ def routing(monkeypatch):
     mask = [None]
     native_fused = core.fused_topk_bias
     adapter_lookup = binding.optional_adapter_module
-    monkeypatch.setattr(core, '_get_padding_mask', lambda n: mask[0][:n] if mask[0] is not None else None)
+    monkeypatch.setattr(core, 'get_moe_padding_mask', lambda n: mask[0][:n] if mask[0] is not None else None)
     def native(**kwargs):
         calls.append(('native', kwargs))
-        pad = core._get_padding_mask(kwargs['gating_output'].shape[0])
+        pad = core.get_moe_padding_mask(kwargs['gating_output'].shape[0])
         if pad is not None and len(pad) != kwargs['gating_output'].shape[0]:
             raise ValueError('native padding length mismatch')
         m = kwargs['hidden_states'].shape[0]
@@ -82,7 +82,7 @@ def routing(monkeypatch):
                 and (pad is None or len(pad) >= logits.shape[0]))
     def fused(logits, bias, **kwargs):
         calls.append(('fused', kwargs))
-        return torch.ones(logits.shape[0], 6), torch.arange(6, dtype=torch.int32).expand(logits.shape[0], -1)
+        return torch.ones(logits.shape[0], 6), torch.arange(6, dtype=torch.int32).repeat(logits.shape[0], 1)
     provider = NS(supported_topk_384_k6=supported, fused_topk_bias_384_k6=fused,
                   TOPK_384_K6_CONTRACT_VERSION=3)
     monkeypatch.setattr(binding, 'optional_adapter_module', lambda name: provider if 'fused_topk' in name else None)

@@ -6,7 +6,19 @@ This coalesces adjacent segments of the SAME request. It does not infer shared
 physical pages between different requests. Native gather, index conversion,
 attention/sink kernels and the forward loop remain unchanged.
 """
-from dataclasses import replace
+from dataclasses import fields
+from functools import cache
+
+
+@cache
+def _coalesced_metadata(base):
+    # Core 0.36 slots its dataclasses. Keep the marker on an owned subtype
+    # so unmodified batches and other workers retain native dispatch.
+    class CoalescedMetadata(base):
+        __slots__ = ()
+        hcu_workspace_dedup = True
+
+    return CoalescedMetadata
 
 
 def make_attention(*args, **kwargs):
@@ -106,6 +118,6 @@ def coalesce_prefill(builder, common, extra, *, num_decode_rows=None):
     prefill = FP8Meta.Prefill(
         request_ids=async_tensor_h2d(request_ids, device=builder.device, dtype=torch.int32),
         workspace_starts=starts, chunks=chunks)
-    result = replace(extra, prefill=prefill)
-    result.hcu_workspace_dedup = True
-    return result
+    kwargs = {field.name: getattr(extra, field.name)
+              for field in fields(extra) if field.init and field.name != "prefill"}
+    return _coalesced_metadata(type(extra))(prefill=prefill, **kwargs)

@@ -43,6 +43,7 @@ _publishing = False
 _checking = False
 _failure = None
 _selected = None
+_native_selection = None
 
 
 @dataclass(frozen=True)
@@ -82,7 +83,8 @@ def _raise_if_failed():
 def _after_fork_child():
     global _lock, _failure
     _lock = RLock()
-    if (_publication is not None or _publishing or _checking) and _failure is None:
+    if (_publication is not None or _native_selection is not None
+            or _publishing or _checking) and _failure is None:
         _failure = "Flash runtime publication inherited across fork; use spawn"
 
 
@@ -186,6 +188,12 @@ def check_health():
     global _checking
     with _lock:
         _raise_if_failed()
+        if _native_selection is not None:
+            from . import hy4_native
+            if _environment_selection() != _native_selection:
+                _fatal("Flash runtime selection changed after publication")
+            hy4_native.check_health()
+            return
         if _checking or (_publishing and _publication is None):
             _fatal("recursive Flash model health check")
         if _publication is None:
@@ -217,7 +225,7 @@ def check_health():
 
 
 def _activate(context, expected_selection=None, *, model_selected=False):
-    global _publication, _publishing, _selected
+    global _publication, _publishing, _selected, _native_selection
     with _lock:
         _raise_if_failed()
         if _publishing or _checking:
@@ -237,9 +245,17 @@ def _activate(context, expected_selection=None, *, model_selected=False):
                 "HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES=" + CAPABILITY
             )
         if not any(selection) and not model_selected:
-            if _publication is not None:
+            if _publication is not None or _native_selection is not None:
                 _fatal("Flash runtime cannot be disabled after publication")
             _selected = False
+            return
+        from . import hy4_native
+        if hy4_native.supported(context):
+            if _publication is not None or _native_selection not in (None, selection):
+                _fatal("Flash runtime selection changed after publication")
+            hy4_native.activate()
+            _selected = True
+            _native_selection = selection
             return
         try:
             version = Version(context.vllm_version or "0")

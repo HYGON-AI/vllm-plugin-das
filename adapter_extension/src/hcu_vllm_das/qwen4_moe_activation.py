@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Register the released Qwen4 MoE checkpoint on the Core 0.33 execution path."""
+"""Register the released Qwen4 MoE checkpoint only when Core does not already own it."""
 
 from functools import wraps
 
@@ -37,8 +37,8 @@ def check_health():
 def activate(context):
     global _publication
     version = Version(context.vllm_version)
-    if version.epoch != 0 or version.release != (0, 33, 0):
-        raise RuntimeError("Qwen4 MoE compatibility requires vLLM 0.33.0")
+    if version.epoch != 0 or version.release[:2] not in {(0, 33), (0, 36)}:
+        raise RuntimeError("Qwen4 MoE compatibility requires vLLM 0.33 or 0.36")
     if _publication is not None:
         check_health()
         return
@@ -61,6 +61,10 @@ def activate(context):
         _MODE in ToolParserManager.list_registered(),
     )
     if RELEASED_ARCH in architectures and all(frontend_owners):
+        if version.release[:2] == (0, 36):
+            from .qwen4 import native_ple
+
+            native_ple.install()
         _publication = ()  # Core already owns the released checkpoint.
         return
     if RELEASED_ARCH in architectures or any(frontend_owners):

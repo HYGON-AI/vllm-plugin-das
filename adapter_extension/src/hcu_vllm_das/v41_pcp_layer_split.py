@@ -235,11 +235,11 @@ class LayerSplitAttentionMixin:
             self._broadcast_swa_cache()
         return super().forward_mqa(q, kv, positions, output)
 
-    def get_kv_cache_spec(self, vllm_config):
+    def get_kv_cache_config(self, vllm_config):
         # Every Rank reports the complete native group structure. Only the
         # builder/worker placement differs by owner, including idle owners.
         record_layer_split_state(vllm_config)
-        return super().get_kv_cache_spec(vllm_config)
+        return super().get_kv_cache_config(vllm_config)
 
 
 class HcuV41PcpIndexer(LayerSplitIndexerMixin, _base["indexer"]):

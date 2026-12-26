@@ -9,13 +9,15 @@ never appear in a transfer descriptor.
 """
 from __future__ import annotations
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import asyncio
 import copy
 import secrets
 import threading
 import time
 from collections import Counter as Counter  # Re-exported for standalone Mooncake tooling.
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from enum import Enum, auto
 from types import SimpleNamespace
 
@@ -27,6 +29,7 @@ import zmq
 from fastapi import HTTPException
 from pydantic import BaseModel
 
+from hcu_adapter.infra.native_namespace import bind_native
 from vllm import envs
 from vllm.distributed import get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -39,7 +42,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.network_utils import get_ip, make_zmq_path
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
-from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec, SlidingWindowMLASpec
+from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
 from . import mooncake_write_grant as fence
 from .layer_split_config import layer_split_enabled
@@ -53,7 +56,7 @@ from .mooncake_first_token import (
     handoff_params,
     seed_token,
 )
-from .dsa_cache_layout import _owner, _specs
+from .dsa_cache_layout import DraftCacheGroup, _is_compressor_pool, _owner, _specs, _swa
 from .mooncake_prefill_handoff import (
     PrefillHandoff, PrefillHandoffPublisher, PrefillHandoffReceiver,
 )
@@ -145,7 +148,7 @@ def validate_config(config):
                 or spec.rejection_sample_method == 'synthetic'
                 or draft is None
                 or draft.hf_config.model_type not in ('deepseek_v41', 'deepseek_v41_text')
-                or not config.use_v2_model_runner
+                or not uses_gpu_model_runner(config)
                 or config.scheduler_config.disable_hybrid_kv_cache_manager
                 or (not l3 and transfer.kv_load_failure_policy != 'fail')):
             raise ValueError('PCP Mooncake draft context requires V41 DSpark, V2, '
@@ -191,11 +194,11 @@ def describe_caches(kv_config, caches):
             manifest[name] = dict(group=group_id, kind=type(spec).__name__,
                 block_size=spec.block_size, tokens_per_state=getattr(spec, 'tokens_per_state', 1),
                 shape=list(cache.shape[1:]), dtype=str(cache.dtype), bytes=size,
-                sliding_window=getattr(spec, 'sliding_window', None),
-                bounded_replay=getattr(spec, 'bounded_replay', False))
-            if spec.is_draft:
+                sliding_window=getattr(_swa(group), 'sliding_window', None),
+                bounded_replay=getattr(_swa(group), 'bounded_replay', False))
+            if isinstance(group, DraftCacheGroup):
                 manifest[name].update(is_draft=True,
-                                      extra_retained_tokens=spec.extra_retained_tokens)
+                                      extra_retained_tokens=_swa(group).extra_retained_tokens)
     if not regions:
         raise ValueError('PCP Mooncake has no transferable cache pages')
     return regions, manifest
@@ -340,14 +343,29 @@ def _sender_wait_slots(transfer):
     return slots
 
 
+class OwnerSendBlockMeta(core.SendBlockMeta):
+    """Per-send HCU lifetime state stays local to the owner worker."""
+
+
+class OwnerPullReqMeta(core.PullReqMeta):
+    """Retain the registration that was current when the pull was enqueued."""
+
+
 class OwnerWorker(core.MooncakeConnectorWorker):
+    _record_owner_sends = bind_native(
+        core.MooncakeConnectorWorker.record_send_reqs, {"SendBlockMeta": OwnerSendBlockMeta})
+
+    @property
+    def pcp_rank(self):
+        # The base connector sees a private PCP1 config during initialization.
+        return self._owner_pcp_rank
 
     def __init__(self, vllm_config, engine_id, kv_cache_config):
         self.source_ids = validate_config(vllm_config)
         self._draft_context = draft_context_enabled(vllm_config)
         self._draft_groups = draft_transfer_groups(kv_cache_config, self._draft_context)
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
+        self._owner_pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
         self.split = layer_split_enabled(vllm_config)
         self._owner_bootstrap = None
         self._owner_peers = {}
@@ -521,8 +539,9 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         storages = {kv_caches[r.layer_name].untyped_storage().data_ptr():
                     kv_caches[r.layer_name].untyped_storage().nbytes() for r in self._regions}
         self.seen_base_addresses, self._kv_data_lens = list(storages), list(storages.values())
-        if storages and self.engine.batch_register_memory(self.seen_base_addresses, self._kv_data_lens) != 0:
-            raise RuntimeError('PCP Mooncake memory registration failed')
+        if storages:
+            self.transfer_backend.register_regions(
+                self._memory_regions(self.seen_base_addresses, self._kv_data_lens))
         self._kv_unregistered = False
         self._kv_layout_id = secrets.randbits(63) | 1
         self._prepared_transfer_regions.clear()
@@ -631,7 +650,10 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._check_sender()
         if self.is_kv_consumer:
             for pulls in metadata.reqs_to_recv.values():
-                for pull in pulls.values():
+                for req_id, pull in pulls.items():
+                    if type(pull) is core.PullReqMeta:
+                        pull = OwnerPullReqMeta(**{f.name: getattr(pull, f.name) for f in fields(pull)})
+                        pulls[req_id] = pull
                     pull.hcu_registration = registration
         l3 = getattr(self, '_l3_store', None)
         if l3 is not None and (metadata.hcu_l3_loads or metadata.hcu_l3_saves):
@@ -699,24 +721,15 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
     def get_finished(self):
         self._check_sender()
-        if not self.is_kv_producer:
+        # v0.36 drains completed requests without waiting on the sender loop.
+        # Lease expiry runs separately in the upstream worker.
+        try:
             return super().get_finished()
-        # Core's producer poll waits without a deadline. Bound it too in case
-        # the sender loop stops making progress inside a device query.
-        poll = self.fetch_finished_sending_reqs()
-        try:
-            future = asyncio.run_coroutine_threadsafe(poll, self.sender_loop)
-        except BaseException:
-            poll.close()
-            raise
-        try:
-            finished = future.result(timeout=90)
         except Exception as exc:
-            self._tra170_send_error = exc
-            future.cancel()
-            raise RuntimeError('Mooncake sender poll failed, worker restart required') from exc
-        self._check_sender()
-        return finished or None, None
+            # A partial drain cannot be retried without losing completion IDs.
+            if getattr(self, '_tra170_send_error', None) is None:
+                self._tra170_send_error = exc
+            raise RuntimeError('Mooncake completion drain failed, worker restart required') from exc
 
     def _send_done(self, future):
         try:
@@ -931,8 +944,8 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                     self._discard_unpublished(send, req_id, registration)
             elif handoff and send is None:
                 # Never recreate a detached request from its late fallback.
-                self.reqs_need_send[tid] = core.SendBlockMeta(req_id, tid, [], asyncio.Event())
-        await super().record_send_reqs(metadata)
+                self.reqs_need_send[tid] = OwnerSendBlockMeta(req_id, tid, [], asyncio.Event())
+        await self._record_owner_sends(metadata)
         # A request can be aborted before its first allocation reaches this
         # worker. Settle the rest of the batch even if that ID never existed.
         for transfer_id in cancelled:
@@ -973,7 +986,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
             send = self.reqs_need_send.get(tid)
             if send is None:
                 # A legacy pull can precede P's allocation.
-                send = core.SendBlockMeta('', tid, [], asyncio.Event())
+                send = OwnerSendBlockMeta('', tid, [], asyncio.Event())
                 send.hcu_registration = self._registration
                 self.reqs_need_send[tid] = send
             if not send.ready.is_set():
@@ -1077,7 +1090,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                             if batch.grant is None:
                                 rejected.extend(req for req in ok if req in owners)
                             ok = [req for req in ok if req not in owners]
-                            error = error or f'Mooncake transfer engine returned {rc}'
+                            error = error or str(rc)
                         elif batch.grant:
                             batch.grant.writers.clear()
                     successful = set(ok)
@@ -1486,13 +1499,15 @@ class OwnerWorker(core.MooncakeConnectorWorker):
 
     def _send_blocks(self, remote_session, src_ptrs, dst_ptrs, lengths):
         try:
-            return super()._send_blocks(remote_session, src_ptrs, dst_ptrs, lengths)
+            return super()._send_blocks(
+                remote_session, *(np.ascontiguousarray(column, dtype=np.uint64)
+                                  for column in (src_ptrs, dst_ptrs, lengths)))
         except Exception:
             # Let Core settle its in-flight counters and reply to D when
             # the synchronous transfer raises instead of returning a status.
             core.logger.exception('PCP Mooncake transfer to %s failed', remote_session)
             self.xfer_stats.record_failed_transfer()
-            return -1
+            return 'Mooncake transfer engine raised an exception'
 
     def _validate_destination_ids(self, block_ids):
         # Core uses [] for a release notification with no destination pages.
@@ -1587,7 +1602,7 @@ class OwnerWorker(core.MooncakeConnectorWorker):
                 dst_region_offset=dst_off,
                 transfer_len=xfer_len,
             )
-            is_mamba = isinstance(transfer_groups[local_r.group_index].kv_cache_spec, MambaSpec)
+            is_mamba = isinstance(transfer_groups[local_r.group_index].kv_cache_specs[local_r.layer_name], MambaSpec)
             region_specs.append((
                 local_r.group_index, remote_r.group_index, is_mamba,
                 local_r.base_addr + src_off, local_r.block_len,
@@ -1795,17 +1810,15 @@ def _build_owner_transfer_params_sync(
 def draft_transfer_groups(cache_config, enabled):
     draft_groups = {}
     for group_index, group in enumerate(cache_config.transfer_groups):
-        specs = [spec for _, spec in _specs(group)]
-        if not any(spec.is_draft for spec in specs):
+        if not isinstance(group, DraftCacheGroup):
             continue
-        first = specs[0]
-        if not enabled or not all(
-            spec.is_draft and isinstance(spec, SlidingWindowMLASpec) and spec == first
-            and spec.tokens_per_state == 1 and not spec.bounded_replay
-            for spec in specs
-        ):
+        params = _swa(group)
+        first = next(iter(group.kv_cache_specs.values()))
+        if (not enabled or params is None or params.bounded_replay
+                or not isinstance(first, MLAAttentionSpec) or first.tokens_per_state != 1
+                or any(spec != first for _, spec in _specs(group))):
             raise ValueError('Mooncake DSpark needs a separate native draft SWA group')
-        draft_groups[group_index] = first
+        draft_groups[group_index] = group
     if enabled and not draft_groups:
         raise ValueError('Mooncake DSpark draft SWA group missing from transfer layout')
     return draft_groups
@@ -1822,8 +1835,8 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         self.engine_id = engine_id
         self._l3_store = None
-        self._has_compressor_state = any(isinstance(spec, CircularBufferSpec)
-            for group in kv_cache_config.transfer_groups for _, spec in _specs(group))
+        self._has_compressor_state = any(
+            _is_compressor_pool(group) for group in kv_cache_config.transfer_groups)
         self._draft_context = draft_context_enabled(vllm_config)
         self._draft_groups = draft_transfer_groups(kv_cache_config, self._draft_context)
         self._handoff_publisher = None
@@ -1831,7 +1844,7 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
         self._handoff_ready_steps = {}
         parallel = vllm_config.parallel_config
         if (self.is_kv_producer and layer_split_enabled(vllm_config)
-                and vllm_config.use_v2_model_runner
+                and uses_gpu_model_runner(vllm_config)
                 and vllm_config.scheduler_config.async_scheduling
                 and parallel.distributed_executor_backend == 'mp' and parallel.nnodes == 1):
             try:
@@ -1868,8 +1881,7 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
         for i, spec in self._draft_groups.items():
             # Match SlidingWindowManager's live tail using positions before
             # discarding null blocks. P and D block IDs are never interchangeable.
-            start = max(0, boundary - spec.sliding_window + 1
-                        - spec.extra_retained_tokens) // spec.block_size
+            start = max(0, boundary - spec.sliding_window_reach) // spec.block_size
             end = (boundary + spec.block_size - 1) // spec.block_size
             if cached_pages is not None:
                 start = max(start, cached_pages[i])
@@ -1945,8 +1957,6 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
             # output history and should admit the original prompt at length N.
             return
         super().on_new_request(request)
-        if self._has_compressor_state and params is not None and params.get('do_remote_decode'):
-            self._truncate_mamba_request_for_prefill(request)
 
     def request_finished(self, request, block_ids):
         params = request.kv_transfer_params
@@ -2014,6 +2024,10 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
 
     def build_connector_meta(self, scheduler_output):
         metadata = super().build_connector_meta(scheduler_output)
+        # Core slots its wire objects. Owner-only state must stay local to our connector.
+        for pulls in metadata.reqs_to_recv.values():
+            for req_id, pull in pulls.items():
+                pulls[req_id] = OwnerPullReqMeta(**{f.name: getattr(pull, f.name) for f in fields(pull)})
         if getattr(self, '_handoff_publisher', None) is not None:
             if scheduler_output.total_num_scheduled_tokens:
                 self._handoff_step += 1
@@ -2027,12 +2041,11 @@ class OwnerScheduler(core.MooncakeConnectorScheduler):
             l3.add_metadata(metadata)
         return metadata
 
-    def _get_remote_prefill_token_count(self, num_prompt_tokens):
-        if self._draft_context:
-            return max(0, num_prompt_tokens - 1)
-        if self._has_compressor_state and num_prompt_tokens > 1:
-            return num_prompt_tokens - 1
-        return super()._get_remote_prefill_token_count(num_prompt_tokens)
+    def _prefill_backoff(self):
+        # Both sides use Core's request-aware cut, including prompt scoring,
+        # hash truncation, checkpoint alignment and reported remote length.
+        # A recurrent compressor or DSpark needs at least one local token.
+        return max(super()._prefill_backoff(), int(self._draft_context or self._has_compressor_state))
 
 
 class HcuLayerSplitMooncakeConnector(core.MooncakeConnector):

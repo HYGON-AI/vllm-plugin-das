@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Metadata for splitting an HCU Qwen4 long-prefill suffix from decode."""
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from itertools import pairwise
 
 import torch
-from vllm.models.qwen4_exp.common.qsa_cache import QSAMetadataBuilder, QSAStateBackend
+from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadataBuilder, QSAIndexerBackend
 
 MIN_QUERY_LENGTH = 512
 MIN_CONTEXT_LENGTH = 2048
@@ -47,7 +49,7 @@ def _long_prefill_start(common, num_decode_tokens):
     return start if num_decode_tokens <= start < tokens else None
 
 
-class HcuMixedPrefillMetadataBuilder(QSAMetadataBuilder):
+class HcuMixedPrefillMetadataBuilder(QSAIndexerMetadataBuilder):
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
         config = self.vllm_config
@@ -56,7 +58,7 @@ class HcuMixedPrefillMetadataBuilder(QSAMetadataBuilder):
         if (
             not fast_build
             and self.is_circular_buffer
-            and config.use_v2_model_runner
+            and uses_gpu_model_runner(config)
             and not getattr(
                 config.speculative_config, "enable_adaptive_verification", False
             )
@@ -76,11 +78,11 @@ class HcuMixedPrefillMetadataBuilder(QSAMetadataBuilder):
         return super().build(0, common_attn_metadata)
 
 
-class HcuMixedPrefillStateBackend(QSAStateBackend):
+class HcuMixedPrefillStateBackend(QSAIndexerBackend):
     @staticmethod
-    def get_builder_cls() -> type[QSAMetadataBuilder]:
+    def get_builder_cls() -> type[QSAIndexerMetadataBuilder]:
         return HcuMixedPrefillMetadataBuilder
 
 
-def raw_state_backend() -> type[QSAStateBackend]:
+def raw_state_backend() -> type[QSAIndexerBackend]:
     return HcuMixedPrefillStateBackend

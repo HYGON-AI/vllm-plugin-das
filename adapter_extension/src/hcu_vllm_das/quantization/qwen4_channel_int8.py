@@ -5,9 +5,7 @@ import torch
 from compressed_tensors.quantization import QuantizationStrategy
 
 from vllm.config import get_current_vllm_config_or_none
-from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-    TritonInt8ScaledMMLinearKernel,
-)
+from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
@@ -19,10 +17,10 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
 from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEEmbeddingMethod,
-    Qwen4ExpPLEPerRowEmbeddingMethod,
 )
 
 from ..moe import int8_experts
+from ..qwen4.ple import Qwen4ExpPLEPerRowEmbeddingMethod
 from ..qwen4_channel_int8_activation import QUANTIZATION
 from .channel_int8_ipc_moe import ChannelInt8IpcMoEMethod, is_channel_int8
 from .channel_kv_cache import channel_kv_method
@@ -58,7 +56,7 @@ class Qwen4ChannelInt8Config(CompressedTensorsConfig):
             or embedding_method_base is not Qwen4ExpPLEEmbeddingMethod
             or not prefix.endswith(".ple.ple_embedding.ngram_embedding")
         ):
-            return super().get_embedding_method(prefix, embedding_method_base)
+            return None  # No custom method. Core selects the serialized embedding format.
 
         parts = int(getattr(config.model_config.hf_text_config, "split_ngram_parts", 512))
         linear = torch.nn.Linear(1, 1, bias=False, device="meta")
@@ -72,7 +70,7 @@ class Qwen4ChannelInt8Config(CompressedTensorsConfig):
             or any(scheme != schemes[0] for scheme in schemes)
         ):
             raise ValueError("Qwen4 INT8 PLE requires uniform channelwise INT8 shards")
-        # This exact Core class enables its pinned host IPC and UVA rebuild.
+        # Core 0.36 has no INT8 per-row PLE method. Share the HCU implementation.
         return Qwen4ExpPLEPerRowEmbeddingMethod(torch.int8)
 
     def get_quant_method(self, layer, prefix):
@@ -109,7 +107,7 @@ class Qwen4Int8LinearMethod(CompressedTensorsLinearMethod):
     supports_pre_processed_weights = True
 
     def process_weights_after_loading(self, layer):
-        if type(layer.scheme.kernel) is not TritonInt8ScaledMMLinearKernel:
+        if type(layer.scheme.kernel) is not TritonInt8LinearKernel:
             raise ValueError("Qwen4 INT8 IPC requires the Triton scaled-MM layout")
         if not is_weights_pre_processed():
             super().process_weights_after_loading(layer)

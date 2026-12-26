@@ -22,7 +22,7 @@ _WO_B_CONSUMER = reviewed_function(
     'adbefe2f49bd0900d4c87bc015f605399260bd769bcd76a5bd592d1a19ae5f61',
 )
 _WO_B_FORWARD = reviewed_function(
-    RowParallelLinear.forward, 'd90bdc0c707aa085d650177c867bcd21363d932c737bd89164a59301f35c24e0',
+    RowParallelLinear.forward, 'fdd0bdadb8cf0e2e51f37b396fd67a0a645464f0df33badb2bdedc40d354200b',
 )
 
 

@@ -24,10 +24,17 @@ def _allow_overlap(ctx):
 
 def _start(input_ids: torch.Tensor, starts: torch.Tensor, context: torch.Tensor,
            ids: torch.Tensor, name: str) -> None:
-    ple_layer.qwen4_exp_amd_ple_ngram_ids(input_ids, starts, context, ids, name)
     ctx = get_forward_context()
+    layer = ctx.no_compile_layers[name].ple_embedding
+    ids.copy_(ple_layer.ple_ngram_ids(
+        input_ids=input_ids.reshape(-1), query_start_loc=starts,
+        ngram_context=context, layer_multipliers=layer.layer_multipliers,
+        ngram_heads_vocab_sizes=layer.ngram_heads_vocab_sizes,
+        ngram_heads_offsets=layer.ngram_heads_offsets,
+        eos_token_id=layer.eos_token_id, heads_per_ngram=layer.heads_per_ngram,
+    ))
     if _allow_overlap(ctx):
-        table = ctx.no_compile_layers[name].ple_embedding.ngram_embedding
+        table = layer.ngram_embedding
         table.start_prefetch(ids)
         logger.info_once("HCU Qwen4Exp Core pinned PLE prefetch started: %s", name)
 

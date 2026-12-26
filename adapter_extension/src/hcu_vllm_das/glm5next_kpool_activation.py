@@ -37,8 +37,8 @@ def activate(context):
         if (current_platform.device_name != "hcu" or not current_platform.is_rocm()
                 or not optional_custom_ops_allowed()):
             return
-        from .extension import _require_vllm_033_release_line
-        _require_vllm_033_release_line(context.vllm_version)
+        from .extension import _require_vllm_release_line
+        _require_vllm_release_line(context.vllm_version)
         from vllm import envs
         from vllm.model_executor.custom_op import op_registry_oot
         from . import glm5next_kpool as impl

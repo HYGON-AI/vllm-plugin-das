@@ -36,8 +36,7 @@ def uses_w4a8_pcp_profile(config):
     p = config.parallel_config
     model = config.model_config
     return (
-        envs.VLLM_USE_V2_MODEL_RUNNER
-        and envs.VLLM_MOE_SKIP_PADDING
+        envs.VLLM_MOE_SKIP_PADDING
         and (p.tensor_parallel_size, p.data_parallel_size,
              p.pipeline_parallel_size, p.decode_context_parallel_size) == (1, 1, 1, 1)
         and p.prefill_context_parallel_size in (4, 8)

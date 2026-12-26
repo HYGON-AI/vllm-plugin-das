@@ -93,7 +93,7 @@ class HiSparseFP8PrefillGather:
                 self.staged = cache.runtime.gather_prefill_cache(
                     source_cache,
                     plan,
-                    resident_cache=cache.view.cache,
+                    device_cache=cache.view.cache,
                 )
 
             rows = dst.shape[0]

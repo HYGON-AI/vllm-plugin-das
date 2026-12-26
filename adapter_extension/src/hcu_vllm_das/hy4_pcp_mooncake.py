@@ -8,7 +8,6 @@ so Core's world-size aggregator retains KV until the real sender acknowledges.
 """
 import asyncio
 
-from hcu_adapter.infra.kill_switch import op_disabled
 from hcu_adapter.infra.native_namespace import bind_native
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     mooncake_connector as native,
@@ -70,18 +69,21 @@ class HY4PCPMooncakeScheduler(native.MooncakeConnectorScheduler):
         _validate(vllm_config)
         self._standard_dfly_replay = requires_last_prompt_replay(vllm_config)
         self._standard_dfly_sender = (
-            is_standard_dfly_pd(vllm_config)
-            and vllm_config.kv_transfer_config.kv_role == 'kv_producer'
+            vllm_config.kv_transfer_config.kv_role == "kv_producer"
+            and (is_standard_dfly_pd(vllm_config) or (
+                is_standard_vl_target(vllm_config.model_config.hf_config)
+                and vllm_config.parallel_config.prefill_context_parallel_size == 8
+            ))
         )
         super().__init__(vllm_config, engine_id, kv_cache_config)
         if ((self._standard_dfly_replay or self._standard_dfly_sender)
                 and (self._has_mamba or self._bounded_replay)):
             raise ValueError('Standard VL DFly PD requires full attention KV without bounded replay')
 
-    def _get_remote_prefill_token_count(self, num_prompt_tokens):
+    def _get_remote_prefill_token_count(self, request):
         if self._standard_dfly_replay:
-            return committed_remote_prompt_tokens(num_prompt_tokens)
-        return super()._get_remote_prefill_token_count(num_prompt_tokens)
+            return committed_remote_prompt_tokens(request.num_prompt_tokens)
+        return super()._get_remote_prefill_token_count(request)
 
     def request_finished(self, request, block_ids):
         result = super().request_finished(request, block_ids)
@@ -117,30 +119,8 @@ def _init_native(worker, config, engine_id, cache_config):
 
 
 class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
-    async def _build_transfer_params(self, ready_reqs, agent_meta,
-                                     local_regions, remote_regions):
-        build = native.MooncakeConnectorWorker._build_transfer_params
-        if op_disabled('hy4_mooncake_grouping_reuse'):
-            return await build(self, ready_reqs, agent_meta, local_regions, remote_regions)
-
-        # Core copies per-region block lists. Cache by their complete values,
-        # not object identity, so packed/shared groups retain their semantics.
-        # This cache is invocation-local: later prefix hits or KV allocations
-        # must never reuse an earlier request's transfer plan.
-        grouped = {}
-        group = native.group_concurrent_contiguous
-
-        def reuse(source, destination):
-            key = (tuple(source), tuple(destination))
-            result = grouped.get(key)
-            if result is None:
-                result = group(source, destination)
-                grouped[key] = result
-            return result
-
-        build = bind_native(build, {'group_concurrent_contiguous': reuse})
-        return await build(self, ready_reqs, agent_meta, local_regions, remote_regions)
-
+    # Core 0.36 already coalesces per-group runs within each request in
+    # plan_transfer_descriptors. Keep its full planner and error semantics.
     def __init__(self, vllm_config, engine_id, kv_cache_config):
         self._native_entered = False
         _validate(vllm_config)
@@ -300,11 +280,22 @@ class MooncakeConnector(native.MooncakeConnector):
     # Retain Core's connector identifier so its configuration compatibility
     # guards (including auxiliary output exclusion) still recognize Mooncake.
     # The explicit external module path selects this class, not a registry edit.
-    # Reuse the complete native constructor and transport, substituting this
-    # worker class in a private namespace.
-    __init__ = bind_native(native.MooncakeConnector.__init__,
-                          {'MooncakeConnectorWorker': HY4PCPMooncakeWorker,
-                           'MooncakeConnectorScheduler': HY4PCPMooncakeScheduler})
+    # v0.36 moved scheduler construction to the base connector. Keep the
+    # native role-specific ownership and isolate both substitutions.
+    _init_scheduler = bind_native(
+        native.MooncakeBaseConnector.__init__,
+        {"MooncakeConnectorScheduler": HY4PCPMooncakeScheduler},
+    )
+    _init_worker = bind_native(
+        native.MooncakeConnector.__init__,
+        {"MooncakeConnectorWorker": HY4PCPMooncakeWorker},
+    )
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        if role == native.KVConnectorRole.SCHEDULER:
+            self._init_scheduler(vllm_config, role, kv_cache_config)
+        else:
+            self._init_worker(vllm_config, role, kv_cache_config)
 
     def bind_connector_metadata(self, connector_metadata):
         self._early_send_metadata = None

@@ -223,7 +223,6 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
                 or self.rejection_sample_method not in ("standard", "synthetic")
                 or self.use_local_argmax_reduction
                 or self.draft_lm_head_quantization is not None
-                or self.use_heterogeneous_vocab
                 or self.num_speculative_tokens_per_batch_size is not None):
             raise ValueError("Unsupported DFly verification, logits or scheduling option")
         if self.attention_backend is not None:
@@ -317,6 +316,8 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
             enforce_eager=draft_eager, max_logprobs=target.max_logprobs,
             hf_overrides=partial(_copy_derived_dfly_config, derived), config_format=target.config_format,
         )
+        if self.draft_model_config.get_vocab_size() != target.get_vocab_size():
+            raise ValueError("DFly requires equal target and draft vocabulary sizes")
         self.draft_parallel_config = self.create_draft_parallel_config(
             parallel, parallel.tensor_parallel_size, self.draft_model_config)
         if family == "hy_v4" and parallel.data_parallel_size > 1:

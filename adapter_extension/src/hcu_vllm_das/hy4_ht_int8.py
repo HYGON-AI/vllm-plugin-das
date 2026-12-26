@@ -6,6 +6,8 @@ Core owns dispatch, receive metadata, handles and finalize. Quantize each
 source row once, before replication, instead of quantizing every BF16 copy.
 Small inputs retain the existing BF16 transport. Restart after changing policy.
 """
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import torch
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
@@ -56,7 +58,7 @@ def _supported(cfg, moe, prepare):
     actual = moe.moe_parallel_config
     return (_text_target_supported(cfg)
         and model.dtype == torch.bfloat16 and model.enforce_eager
-        and cfg.use_v2_model_runner and cfg.compilation_config.mode == 0
+        and uses_gpu_model_runner(cfg) and cfg.compilation_config.mode == 0
         and not cfg.scheduler_config.async_scheduling
         and cfg.lora_config is None
         and (p.tensor_parallel_size, p.pipeline_parallel_size,

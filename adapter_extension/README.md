@@ -5,7 +5,7 @@ Independent Flash public-registry publication and health contract:
 activation dependencies are independent of the optional RMS provider.
 
 `hcu-vllm-das-plugin` is the optimization-only extension for official vLLM
-0.33 and `adapter-das`. The adapter owns the HCU platform and runtime
+0.36 and `adapter-das`. The adapter owns the HCU platform and runtime
 lifecycle; this wheel contributes optional, independently removable operator
 optimizations through the adapter extension API.
 
@@ -15,7 +15,7 @@ Use the checkpoint's matching `--quantization` and `--moe-backend` options.
 Only the [paired strict IPC protocol](../docs/strict-preload-v033.md)
 requires a separate opt-in for these models.
 
-Version `0.33.0` targets the `v0.33.0` branch. Migration status and current
+Version `0.36.0` targets `v0.36.0`. Historical migration notes and earlier
 evidence are recorded in [v0.33 validation](../docs/validation/vllm033-upgrade.md);
 the v0.32 documents below are historical evidence and do not certify v0.33.
 Separate extensions provide default-OFF RMSNorm, HCU FlashAttention, SlimQuant
@@ -374,10 +374,9 @@ Topology is captured on owned backbone instances during construction. Native
 decoder bodies, live checkpoint parameters and BF16 rounding boundaries remain.
 This option defaults off and requires whole-model accuracy/performance validation.
 
-The owned HY4 Mooncake worker reuses equal block-ID groupings only within one
-native builder call. `HCU_DISABLE_OPS=hy4_mooncake_grouping_reuse` restores the
-unmodified builder. Transfer regions, byte offsets and descriptor validation
-remain native.
+The HY4 Mooncake worker uses vLLM 0.36's transfer planner directly.
+Core coalesces repeated regions within each request. It also validates the
+source and destination descriptors and owns the transfer offsets.
 
 HY4 W4A8 PCP16 prefills can opt into per-token INT8 DeepEP HT transport with
 `VLLM_HCU_USE_CUSTOM_OPS=1 HCU_VLLM_HY4_HT_INT8_DISPATCH=1` (default off).
@@ -1220,3 +1219,20 @@ index materialization happen on device without modifying the caller's table.
 CUDA Graph capture uses total token capacity as a safe sequence-length upper
 bound, avoiding a device-to-host metadata copy; direct `torch.compile` tracing
 of this native path remains rejected.
+
+### vLLM 0.36 离线 EPLB
+
+先检查模型的权重加载器是否支持上游 initial_placement。支持时优先用官方 .npz 和 rebalance=false。下面的命令验证映射转换，在 Plugin 仓库根目录执行。用已有 JSON 方案的 model_maps 键和 model_name 替换相应变量。EP 大小必须等于部署时的专家并行规模。连续 MoE 层使用 --first-moe-layer，非连续层改用 --layer-ids 逐项列举真实层号。
+
+```bash
+python -m pytest -q tests/vllm033/test_offline_eplb_roundtrip.py
+python -m hcu_vllm_das.export_eplb "$PROPOSAL_JSON" "$OUTPUT_NPZ" --model-key "$MODEL_KEY" --model-name "$MODEL_NAME" --ep-size "$EP_SIZE" --first-moe-layer "$FIRST_MOE_LAYER"
+```
+
+只转换 proposal，拒绝覆盖已有文件。转换后用 Core 重新打开并比较每一行、EP 大小、物理槽位和冗余专家数。下方为上游加载方式，实际模型还需与计划匹配，替换本地模型路径、专家并行规模和 .npz 路径。该命令是部署模板，不能作为实测通过的依据。
+
+```bash
+vllm serve "$MODEL_PATH" -tp "$EP_SIZE" --enable-expert-parallel --enable-eplb --eplb-config '{"initial_placement":"/absolute/path/placement.npz","rebalance":false}'
+```
+
+需要既有专用加载器的模型继续使用 hcu_static_eplb 的 expert_map_record_path 采集或 expert_map_path 部署。两个路径互斥，该路径不能同时打开 --enable-eplb。沿用已有的模型、后端和并行限制。进程启动、映射生效、真实模型精度和吞吐应分别验证。

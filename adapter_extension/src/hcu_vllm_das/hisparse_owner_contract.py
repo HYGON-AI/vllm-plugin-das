@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Unwired Core033 hot-cache owner contract; NOT HiSparse+DFly admission.
+"""Unwired Core036 hot-cache owner contract; NOT HiSparse+DFly admission.
 
 Explicit, process-local provider, never an import-time patch/registration. Only
 hot views and replacement state are covered: host/resident/source slots, model
@@ -68,11 +68,11 @@ def get_owner_provider():
     provider for the entire lifetime of its owner/reader runtimes.
     """
     core = import_module("vllm.v1.hisparse.runtime")
-    return Core033OwnerProvider(core, import_module("torch"))
+    return Core036OwnerProvider(core, import_module("torch"))
 
 
-class Core033OwnerProvider:
-    """Instance-owned owner leases over original Core033 bind/reset methods.
+class Core036OwnerProvider:
+    """Instance-owned owner leases over original Core036 bind/reset methods.
 
     Reader index groups remain distinct (top-k scratch/streams are NOT shared).
     Just the four replacement tensors and the logical region stride alias the
@@ -83,15 +83,15 @@ class Core033OwnerProvider:
     def __init__(self, core, torch):
         runtime_type = core.HiSparseRuntime
         expected = ("self", "raw_tensor", "byte_offset", "block_stride",
-                    "num_blocks", "block_size", "block_table")
+                    "num_blocks", "block_size", "block_table", "owner")
         parameters = signature(runtime_type.bind_hot_cache).parameters
-        if tuple(parameters) != expected or any(
+        if tuple(parameters) != expected or parameters["owner"].default is not None or any(
             parameters[name].kind != parameters[name].KEYWORD_ONLY
             for name in expected[2:]
         ):
-            raise OwnerContractError("requires exact Core033 bind_hot_cache ABI")
+            raise OwnerContractError("requires exact Core036 bind_hot_cache ABI")
         if not callable(getattr(runtime_type, "reset_hot_state", None)):
-            raise OwnerContractError("Core033 reset_hot_state is missing")
+            raise OwnerContractError("Core036 reset_hot_state is missing")
         self._runtime_type = runtime_type
         self._bind = runtime_type.bind_hot_cache
         self._reset = runtime_type.reset_hot_state
@@ -114,13 +114,13 @@ class Core033OwnerProvider:
 
     def _idle(self, runtime):
         if type(runtime) is not self._runtime_type:
-            raise OwnerContractError("runtime must be an exact Core033 HiSparseRuntime")
+            raise OwnerContractError("runtime must be an exact Core036 HiSparseRuntime")
         group = runtime.index_group
         if (not runtime.is_group_leader or group.leader is not runtime
                 or group.followers):
             raise OwnerContractError("requires a singleton leader group without followers")
         if runtime.device.type not in ("cpu", "cuda"):
-            raise OwnerContractError("only Core033 CPU fixtures or CUDA/HIP runtimes are supported")
+            raise OwnerContractError("only Core036 CPU fixtures or CUDA/HIP runtimes are supported")
         if runtime._swap_staged:
             raise OwnerContractError("staged swaps must complete before lifecycle changes")
 
@@ -130,7 +130,7 @@ class Core033OwnerProvider:
         capacity, count = runtime.region_stride, runtime.max_num_reqs
         if (type(capacity) is not int or not 0 < capacity <= 32768
                 or type(count) is not int or count <= 0):
-            raise OwnerContractError("Core033 int16 LRU capacity must be in [1, 32768]")
+            raise OwnerContractError("Core036 int16 LRU capacity must be in [1, 32768]")
         if not 0 < runtime.max_union_rows <= capacity:
             raise ValueError("max_union_rows exceeds device_buffer_size")
         layouts = (
@@ -143,14 +143,14 @@ class Core033OwnerProvider:
             if (not isinstance(tensor, torch.Tensor) or tuple(tensor.shape) != shape
                     or tensor.dtype != dtype or tensor.device != runtime.device
                     or not tensor.is_contiguous()):
-                raise OwnerContractError("Core033 replacement tensor shape/dtype/device drift")
+                raise OwnerContractError("Core036 replacement tensor shape/dtype/device drift")
         pointers = {tensor.untyped_storage().data_ptr() for tensor, _, _ in layouts}
         if len(pointers) != len(layouts):
             raise OwnerContractError("replacement tensors must have distinct storage")
         if not torch.equal(group.lru_init, torch.arange(
             capacity, dtype=torch.int16, device=runtime.device
         )):
-            raise OwnerContractError("Core033 lru_init is not the canonical int16 template")
+            raise OwnerContractError("Core036 lru_init is not the canonical int16 template")
 
     def _fresh(self, runtime):
         self._state(runtime)
@@ -187,7 +187,7 @@ class Core033OwnerProvider:
         if (row_bytes <= 0 or row_bytes % 16 or layout.byte_offset % runtime.kv_dtype.itemsize
                 or layout.block_stride % (layout.block_size * row_bytes)
                 or table.shape[1] * layout.block_size < runtime.region_stride):
-            raise OwnerContractError("unsupported Core033 hot layout or insufficient table capacity")
+            raise OwnerContractError("unsupported Core036 hot layout or insufficient table capacity")
         required = (layout.byte_offset + (layout.num_blocks - 1) * layout.block_stride
                     + layout.block_size * row_bytes)
         if required > raw.numel():
@@ -227,9 +227,9 @@ class Core033OwnerProvider:
                 raise OwnerContractError("external hot-cache binding/state mutation detected")
         return entry
 
-    def _bind_fresh(self, runtime, layout):
+    def _bind_fresh(self, runtime, layout, *, owner=None):
         try:
-            self._bind(runtime, layout.raw, **layout.kwargs())
+            self._bind(runtime, layout.raw, owner=owner, **layout.kwargs())
         except Exception:
             for name in _HOT:
                 if hasattr(runtime, name):
@@ -285,14 +285,19 @@ class Core033OwnerProvider:
             if (any(getattr(runtime, name) != getattr(owner, name) for name in _METADATA)
                     or runtime.index_group is owner.index_group):
                 raise OwnerContractError("reader/owner layout or request capacity mismatch")
-            # Validate first; original bind must succeed BEFORE publishing aliases.
-            self._bind_fresh(runtime, entry.layout)
             reader = _Reader(runtime, runtime.region_stride, tuple(
                 getattr(runtime.index_group, name) for name in _STATE
             ))
+            # Core aliases the three mutable tensors before creating the view.
+            # Restore the private tensors if the view or provider fails.
+            try:
+                self._bind_fresh(runtime, entry.layout, owner=owner)
+            except Exception:
+                for name, value in zip(_STATE, reader.state):
+                    setattr(runtime.index_group, name, value)
+                raise
             runtime.region_stride = owner.region_stride
-            for name in _STATE:
-                setattr(runtime.index_group, name, getattr(owner.index_group, name))
+            runtime.index_group.lru_init = owner.index_group.lru_init
             entry.views[runtime] = runtime.hot
             entry.groups[runtime] = runtime.index_group
             entry.readers[runtime] = reader
@@ -302,14 +307,14 @@ class Core033OwnerProvider:
         try:
             owner = entry.runtime
             if owner.device.type == "cpu":
-                # Core033 reset uses CUDA streams even for a CPU fixture. Keep
+                # Core036 reset uses CUDA streams even for a CPU fixture. Keep
                 # its three in-place tensor operations; never fake a GPU stream.
                 group = owner.index_group
                 group.device_global_indices.fill_(-1)
                 group.lru_slots.copy_(group.lru_init.expand_as(group.lru_slots))
                 group.swap_stats.zero_()
             else:
-                # Preserve Core033 stream ordering, not a Python CPU fallback.
+                # Preserve Core036 stream ordering, not a Python CPU fallback.
                 self._reset(owner)
         except Exception as exc:
             self._failure = exc  # Device reset is not safely rollbackable.
@@ -377,7 +382,8 @@ class Core033OwnerProvider:
             saved = [tuple(getattr(member, name) for name in _HOT) for member in members]
             try:
                 for member in members:
-                    self._bind(member, raw_tensor, **new.kwargs())
+                    self._bind(member, raw_tensor, owner=None if member is runtime else runtime,
+                               **new.kwargs())
             except Exception:
                 for member, values in zip(members, saved):
                     for name, value in zip(_HOT, values):

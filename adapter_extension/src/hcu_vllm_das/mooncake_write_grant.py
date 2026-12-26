@@ -209,6 +209,9 @@ class Registration:
         # Receiver-loop only. Never cancel recovery tasks: they own the
         # reference until the peer confirms that the pages are safe to reuse.
         self.receivers: set[asyncio.Task] = set()
+        # Core 0.36 PullReqMeta has slots. All owners share the same request
+        # object within one destination registration on the receiver loop.
+        self.pull_errors: dict[int, str] = {}
 
     def cancel_receivers(self):
         for task in self.receivers:
@@ -355,11 +358,12 @@ async def _receive_once(worker, addr, engine, registration, remaining, defer_cle
         if pull.local_block_ids:
             remaining_writes -= 1
         if reason is not None:
-            pull.hcu_owner_error = reason or 'Mooncake transfer failed'
+            registration.pull_errors.setdefault(id(pull), reason or 'Mooncake transfer failed')
         # Neither failed_recving nor invalid_block_ids may escape before the
         # last possible writer is closed. Both can trigger scheduler reuse.
-        failure = getattr(pull, 'hcu_owner_error', None)
-        if failure and pull.pull_tasks_count == 1:
+        failure = (registration.pull_errors.pop(id(pull), None)
+                   if pull.pull_tasks_count == 1 else None)
+        if failure:
             worker._handle_failed_recv({req: pull}, [req], failure)
         else:
             worker._complete_pull_task(pull)

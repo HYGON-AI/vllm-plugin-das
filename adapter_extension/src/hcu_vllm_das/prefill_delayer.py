@@ -12,6 +12,8 @@ while prefill chunks wait for a peer, without treating a delay as KV exhaustion.
 
 from __future__ import annotations
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import ast
 import functools
 from importlib import import_module
@@ -73,7 +75,7 @@ def supported_config(config: object) -> bool:
             )
         )
         and config.scheduler_config.prefill_schedule_interval == 1
-        and config.use_v2_model_runner
+        and uses_gpu_model_runner(config)
     )
 
 
@@ -235,8 +237,8 @@ def _allow_prefill(manager, request, num_new_tokens):
     return True
 
 
-def _has_requests(engine):
-    result = engine.scheduler.has_requests()
+def _has_requests(engine, predicate):
+    result = predicate()
     controller = getattr(engine, _ATTR)
     if not result and not controller.finalized:
         # Must happen BEFORE waiting for an old future. The peer may need our
@@ -267,12 +269,16 @@ def _compile_bound(original, transform, helpers):
 
 
 def _guard_allocation(tree):
+    # 0.36 folds watermark and full-sequence shortfall into a deficit.
+    # Negotiate only after Core can admit the request, including reclaim.
+    condition = ast.parse(
+        "deficit > 0 and (self.reclaim_blocks is None or any(new_computed_block_list) "
+        "or not self.reclaim_blocks(request.request_id, deficit, "
+        "available_blocks - watermark_blocks))", mode="eval"
+    ).body
     anchors = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.If)
-        and ast.dump(node.test)
-        == ast.dump(ast.parse("required_blocks > available_blocks", mode="eval").body)
+        node for node in tree.body[0].body
+        if isinstance(node, ast.If) and ast.dump(node.test) == ast.dump(condition)
     ]
     if len(anchors) != 1 or not (
         len(anchors[0].body) == 1
@@ -298,13 +304,16 @@ def _guard_allocation(tree):
 
 
 def _guard_step(tree):
+    queued = tree.body[0].name == "step_with_batch_queue"
+    predicate = "self.scheduler.should_schedule" if queued else "self.scheduler.has_requests"
+
     class Rewrite(ast.NodeTransformer):
         count = 0
 
         def visit_Call(self, node):
             if (
                 ast.dump(node.func)
-                == ast.dump(ast.parse("self.scheduler.has_requests", mode="eval").body)
+                == ast.dump(ast.parse(predicate, mode="eval").body)
                 and not node.args
                 and not node.keywords
             ):
@@ -312,7 +321,7 @@ def _guard_step(tree):
                 return ast.copy_location(
                     ast.Call(
                         func=ast.Name(id="_hcu_has_requests", ctx=ast.Load()),
-                        args=[ast.Name(id="self", ctx=ast.Load())],
+                        args=[ast.Name(id="self", ctx=ast.Load()), node.func],
                         keywords=[],
                     ),
                     node,
@@ -410,6 +419,10 @@ def install(engine, max_wait_ms: float, trace_dir: str | None = None):
     def step_with_delayer():
         controller.begin()
         try:
+            # Deferred sampling short-circuits both scheduler predicates.
+            # Cast the idle vote before the queued future can block.
+            if getattr(engine, "deferred_step", None) is not None:
+                controller.finalize(0)
             result = step()
             if not controller.finalized:
                 raise RuntimeError("EngineCore step bypassed prefill agreement")

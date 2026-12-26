@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in V4 Flash DSpark model entries for standalone DP8 decode."""
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import asyncio
 import os
 from contextvars import ContextVar
@@ -838,7 +840,8 @@ def _align_idle_burst(add):
         burst = None
         try:
             if (mode is None and not request.resumable and request.data_parallel_rank is None
-                    and request.prompt_token_ids and not request.priority):
+                    and request.prompt_token_ids is not None and len(request.prompt_token_ids)
+                    and not request.priority):
                 tokens = len(request.prompt_token_ids)
                 burst = getattr(engine, "_dsv4_idle_burst", None)
                 if burst is None:
@@ -1000,7 +1003,7 @@ def validate(cfg, *, frontend=False):
     if (not is_flash(cfg) or cfg.model_config.quantization != "compressed-tensors"
             or getattr(cfg.model_config.hf_config, "dspark_block_size", None) != 5):
         raise ValueError("Expected DeepSeek V4 Flash DSpark 5")
-    if (not cfg.use_v2_model_runner or spec is None or spec.method != "dspark"
+    if (not uses_gpu_model_runner(cfg) or spec is None or spec.method != "dspark"
             or spec.num_speculative_tokens != 5 or cfg.lora_config
             or cfg.kernel_config.moe_backend != "deep_gemm" or not p.enable_expert_parallel
             or p.enable_eplb or p.enable_dbo or p.all2all_backend != "deepep_low_latency"

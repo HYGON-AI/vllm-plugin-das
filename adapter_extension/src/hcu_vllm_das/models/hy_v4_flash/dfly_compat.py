@@ -6,6 +6,8 @@ Calling install_compat is the opt-in; importing this module is inert. No Core
 files, shared function globals, or retired implementation modules are changed.
 Publication establishes ABI/ownership, NOT checkpoint/kernel/joint acceptance.
 """
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import ast
 from functools import wraps
 import hashlib
@@ -221,7 +223,7 @@ def validate_dfly_runtime(vllm_config) -> None:
         "data_parallel_size", "pipeline_parallel_size",
         "prefill_context_parallel_size", "decode_context_parallel_size")):
         raise ValueError("DFly requires DP/PP/PCP/DCP=1")
-    if not vllm_config.use_v2_model_runner:
+    if not uses_gpu_model_runner(vllm_config):
         raise ValueError("DFly requires V2 model runner")
     if getattr(vllm_config, "lora_config", None) is not None:
         raise ValueError("DFly does not admit LoRA")

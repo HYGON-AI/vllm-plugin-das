@@ -1,5 +1,7 @@
 """Carry the Core descriptor only around plugin-owned capture callbacks."""
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -48,6 +50,6 @@ def matches(config):
 def create_runner(config, device):
     from .dsv4_runner import HcuV4ModelRunner
 
-    if not config.use_v2_model_runner:
+    if not uses_gpu_model_runner(config):
         raise ValueError("V4 DeepEP auto requires the official V2 runner")
     return HcuV4ModelRunner(config, device)

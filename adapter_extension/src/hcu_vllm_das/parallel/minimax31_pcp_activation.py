@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit PCP/EP capability, composed with MiniMax SlimQuant."""
+from hcu_vllm_das.version import TARGET_VLLM_RELEASE
 import os
 from threading import RLock
 
@@ -60,8 +61,8 @@ def activate(context):
             return
         if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
             raise RuntimeError("MiniMax PCP/EP requires an explicit extension request")
-        if Version(context.vllm_version or "0").release[:2] != (0, 33):
-            raise RuntimeError("MiniMax PCP/EP requires the supported vLLM 0.33 build")
+        if Version(context.vllm_version or "0").release[:2] != TARGET_VLLM_RELEASE[:2]:
+            raise RuntimeError("MiniMax PCP/EP requires the supported vLLM 0.36 build")
         from ..quantization.minimax31_activation import check_health as quant_health
         quant_health()
         from hcu_adapter.bridges.vllm_model_load import register_post_model_load

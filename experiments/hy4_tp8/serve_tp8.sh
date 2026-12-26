@@ -22,9 +22,13 @@ def method_from_value(value):
         if "method" in value:
             return value["method"]
         for key in ("speculative-config", "speculative_config"):
-            method = method_from_value(value.get(key))
+            if key not in value:
+                continue
+            method = method_from_value(value[key])
             if method is not None:
                 return method
+        return None
+    if not isinstance(value, str):
         return None
     try:
         value = json.loads(value)
@@ -35,7 +39,7 @@ def method_from_value(value):
         except (ImportError, OSError, TypeError, ValueError):
             match = re.search(r'(?m)^[\x20\t]*method[\x20\t]*:[\x20\t]*["\']?([^\s"\']+)', str(value))
             return match.group(1) if match else None
-    return None
+    return method_from_value(value) if isinstance(value, dict) else None
 
 
 def config_method(path):
