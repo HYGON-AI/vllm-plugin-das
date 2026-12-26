@@ -19,8 +19,9 @@
   `qwen_sparse_attention` 层。其他层、草稿模型、
   GDN 状态和压缩索引仍使用原路径。选中层通过独立写入操作更新主机 KV，
   不允许融合预处理直接向单行设备描述符写入整页。
-  原生 MTP 从 `num_hidden_layers` 开始编号，可独立选择 `auto` 或
-  `bfloat16` 草稿 KV，目标层仍要求 E5M2。
+  原生 MTP 从主模型的 `num_hidden_layers` 开始编号。即使草稿模型层数不同，
+  也按主模型配置划分层号。草稿 KV 可独立选择 `auto` 或 `bfloat16`，
+  目标层仍要求 E5M2。
 * `device_buffer_size` 至少要容纳每轮所有选点的并集。DFlash3 需要
   4 × 2051 行，向上对齐到 64 的倍数得到 8256。每行 1024 字节。
 * `resident_size` 必须同时对齐最终的管理页和 64 行热页。每层热缓存和
@@ -58,7 +59,8 @@ WorkspaceManager 预留一个共享缓冲区。页数按 `min(max_model_len, 262
 1. 确认启动日志中的实际页长、`HiSparse bound`、GPU KV token 容量和图捕获。
    Eager、纯 PIECEWISE 和 FULL 模式均可在解码后再发一个预填充请求，检查
    `HiSparse decode gathered`。纯 PIECEWISE 的 FULL 图字典始终为空，
-   统计从捕获完成后的首个正式批次开始。
+   统计从捕获完成后的首个正式批次开始。关闭图但保留 JIT 预热时，
+   MRV2 也会提交非 dummy 请求。预热期间的换入不计入正式统计。
    启用休眠时，权重唤醒后原地恢复 HiSparse 索引并清空设备命中记录。
    二级休眠后仍需按 Core 流程重新加载模型权重。
    每层至多同时等待两份统计快照。诊断资源分配或提交失败会停用日志。

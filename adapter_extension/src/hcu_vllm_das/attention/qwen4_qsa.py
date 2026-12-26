@@ -194,11 +194,14 @@ def install():
         kv_cache_dtype = cache.cache_dtype if cache is not None else None
         options = qwen4_graph_dispatch.hisparse_options(vllm_config)
         if options is not None:
-            # Core marks is_draft_layer only after construction. Native MTP
-            # starts at num_hidden_layers and may have its own BF16 KV dtype.
-            target_layers = getattr(config, "num_hidden_layers", None)
-            if target_layers is None and hasattr(config, "layer_types"):
-                target_layers = len(config.layer_types)
+            # MTP computes its offset from the target, then replaces model_config
+            # with the draft config before constructing these attention layers.
+            spec = getattr(vllm_config, "speculative_config", None)
+            target = getattr(spec, "target_model_config", None)
+            text = getattr(target, "hf_text_config", None) or config
+            target_layers = getattr(text, "num_hidden_layers", None)
+            if target_layers is None and hasattr(text, "layer_types"):
+                target_layers = len(text.layer_types)
             if target_layers is not None and layer_id >= target_layers:
                 options = None
         if options is not None:

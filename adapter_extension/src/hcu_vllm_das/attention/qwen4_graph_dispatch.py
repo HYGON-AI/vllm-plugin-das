@@ -106,15 +106,18 @@ def install(target_models, qsa_layer):
         state, _ = result
         # Profiling and FULL capture also execute the resolver. Start the
         # counters at the first scheduled batch, including draft QSA layers.
-        # MRV2 kernel warmup also submits non-dummy batches before capture.
+        # Core wraps the entire V2 compile_or_warm_up_model in eplb.suppress(),
+        # including non-dummy JIT batches when graph capture is disabled.
         if not dummy_run and not getattr(self, "_hcu_qsa_checked", False):
             config = getattr(self, "vllm_config", None)
             manager = getattr(self, "cudagraph_manager", None)
             if hisparse_options(config) is None:
                 self._hcu_qsa_checked = True
-            elif (manager is None or manager.graphs
-                  or getattr(manager, "_graphs_captured", False)
-                  or not manager.needs_capture()):
+            elif not getattr(getattr(self, "eplb", None), "suppressed", False) and (
+                manager is None or manager.graphs
+                or getattr(manager, "_graphs_captured", False)
+                or not manager.needs_capture()
+            ):
                 # PIECEWISE keeps its descriptors after capture but never
                 # populates the FULL graph dictionary. Skip early warmup.
                 for layer in self.compilation_config.static_forward_context.values():

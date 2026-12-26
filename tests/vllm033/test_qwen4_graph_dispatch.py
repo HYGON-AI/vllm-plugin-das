@@ -19,14 +19,14 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.cudagraph_utils import (
 )
 
 
-@pytest.mark.parametrize("mode", ["eager", "full", "piecewise"])
+@pytest.mark.parametrize("mode", ["eager", "full", "piecewise", "jit_only"])
 def test_hisparse_starts_once_including_eager(worker_seams, mode):
     layer = object.__new__(provider.qsa.Qwen4ExpQSAAttention)
     host = Mock()
     object.__setattr__(layer, "impl", SimpleNamespace(_hcu_hisparse=host))
     object.__setattr__(layer, "layer_name", "qsa.3")
     manager = SimpleNamespace(
-        graphs={}, needs_capture=lambda: mode != "eager", _graphs_captured=False,
+        graphs={}, needs_capture=lambda: mode in ("full", "piecewise"), _graphs_captured=False,
     )
     runner = SimpleNamespace(
         original_state=(None, None), cudagraph_manager=manager,
@@ -35,8 +35,25 @@ def test_hisparse_starts_once_including_eager(worker_seams, mode):
     )
     GPUModelRunner.gather_batch_req_state(runner, None, True)
     host.begin_serving.assert_not_called()
-    GPUModelRunner.gather_batch_req_state(runner, None, False)
-    if mode != "eager":
+    if mode == "jit_only":
+        from vllm.v1.worker.gpu.eplb_utils import EPLBController
+        from vllm.v1.worker.gpu_worker import Worker
+
+        # Use Core's V2 warmup scope. JIT submits scheduler batches with
+        # dummy_run=False, including a prefill after speculative decode.
+        runner.eplb = EPLBController(SimpleNamespace(), torch.device("cpu"))
+
+        def warmup():
+            for _ in range(3):
+                GPUModelRunner.gather_batch_req_state(runner, None, False)
+                host.begin_serving.assert_not_called()
+
+        worker = SimpleNamespace(
+            use_v2_model_runner=True, model_runner=runner, _compile_or_warm_up_model=warmup,
+        )
+        Worker.compile_or_warm_up_model(worker)
+    elif mode in ("full", "piecewise"):
+        GPUModelRunner.gather_batch_req_state(runner, None, False)
         host.begin_serving.assert_not_called()
         if mode == "full":
             manager.graphs[4] = object()

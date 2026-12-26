@@ -518,7 +518,10 @@ def test_final_mixer_stable_scope(monkeypatch):
         assert proj._qwen4_original_gemm is method._gemm_impl
 
 
-def test_hisparse_only_replaces_selected_target_cache_and_writer(monkeypatch):
+@pytest.mark.parametrize("draft_depth", [1, 2, 4])
+def test_hisparse_only_replaces_selected_target_cache_and_writer(monkeypatch, draft_depth):
+    from copy import copy
+
     from hcu_vllm_das.attention import qwen4_host_cache, qwen4_qsa as provider
 
     attention = provider.qsa.Qwen4ExpQSAAttention
@@ -567,6 +570,12 @@ def test_hisparse_only_replaces_selected_target_cache_and_writer(monkeypatch):
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
     )
     config = SimpleNamespace(num_hidden_layers=2, layer_types=["indexed_attention"] * 2)
+    cfg.model_config.hf_text_config = config
+    cfg.speculative_config.target_model_config = cfg.model_config
+    draft_text = SimpleNamespace(
+        num_hidden_layers=draft_depth, layer_types=["indexed_attention"] * draft_depth,
+    )
+    cfg.speculative_config.draft_model_config = SimpleNamespace(hf_text_config=draft_text)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     with pytest.raises(ValueError, match="VLLM_HCU_USE_CUSTOM_OPS"):
         attention(vllm_config=cfg, config=config, layer_id=1)
@@ -582,21 +591,26 @@ def test_hisparse_only_replaces_selected_target_cache_and_writer(monkeypatch):
         assert layer.use_fused_qsa_prepare
         assert layer.indexer._hcu_e5m2_fused_prepare is prepare
 
-    # Native MTP numbers its draft layers after the target layers and can
-    # override the KV dtype independently of the target cache.
+    # Core computes the offset before replacing model_config for MTP.
+    draft_cfg = copy(cfg)
+    draft_cfg.model_config = cfg.speculative_config.draft_model_config
+    draft_cfg.cache_config = copy(cfg.cache_config)
     for dtype in ("auto", "bfloat16"):
-        cfg.cache_config.cache_dtype = dtype
+        draft_cfg.cache_config.cache_dtype = dtype
         for options in (opts, {"device_buffer_size": 8256, "mirror_layers": [1]},
                         {"device_buffer_size": 8256}):
             cfg.additional_config["hcu_qwen4_hisparse"] = options
-            draft = attention(vllm_config=cfg, config=config, layer_id=2)
+            draft = attention(
+                vllm_config=draft_cfg, config=draft_text, layer_id=config.num_hidden_layers,
+            )
             assert not hasattr(draft.impl, "_hcu_hisparse")
             assert draft.use_fused_qsa_prepare
-            assert draft.get_kv_cache_spec(cfg) is original_spec
+            assert draft.get_kv_cache_spec(draft_cfg) is original_spec
+            cfg.cache_config.cache_dtype = dtype
             with pytest.raises(ValueError, match="FP8 E5M2"):
                 attention(vllm_config=cfg, config=config, layer_id=1)
+            cfg.cache_config.cache_dtype = "fp8_e5m2"
     factory.assert_called_once()
-    cfg.cache_config.cache_dtype = "fp8_e5m2"
     cfg.additional_config["hcu_qwen4_hisparse"] = opts
     cfg.model_config.enable_sleep_mode = True
     attention(vllm_config=cfg, config=config, layer_id=1)
