@@ -2306,6 +2306,51 @@ def test_split_pd_only_restricts_graphs_when_it_actually_splits(
         assert support is builder._cudagraph_support
 
 
+@pytest.mark.parametrize(
+    ("enabled", "page", "native", "pcp", "requested", "split", "expected"),
+    [
+        (True, 128, "ALWAYS", 1, "FULL", True, "FULL_AND_PIECEWISE"),
+        (True, 128, "ALWAYS", 1, "FULL", False, "FULL_DECODE_ONLY"),
+        (True, 128, "ALWAYS", 1, "FULL_AND_PIECEWISE", True, "FULL_AND_PIECEWISE"),
+        (False, 128, "ALWAYS", 1, "FULL", True, "FULL"),
+        (True, 64, "ALWAYS", 1, "FULL", True, "FULL"),
+        (True, 128, "UNIFORM_SINGLE_TOKEN_DECODE", 1, "FULL", True, None),
+        (True, 128, "NEVER", 1, "FULL", True, None),
+        (True, 128, "ALWAYS", 2, "FULL", True, None),
+    ],
+)
+def test_prefill_page_map_graph_support(
+    monkeypatch, enabled, page, native, pcp, requested, split, expected
+):
+    from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+    from vllm.v1.attention.backend import AttentionCGSupport
+
+    flash_attn = _load_hcu_flash_attention_module(monkeypatch)
+    builder = flash_attn.FlashAttentionMetadataBuilder
+    monkeypatch.setattr(flash_attn, "_SPLIT_PD", False)
+    monkeypatch.setattr(builder, "_cudagraph_support", AttentionCGSupport[native])
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp),
+        additional_config={"hcu": {"qwen3_vl_phase_gemm": enabled}},
+    )
+    support = builder.get_cudagraph_support(config, SimpleNamespace(block_size=page))
+    if expected is None:
+        assert support is AttentionCGSupport["NEVER" if pcp > 1 else native]
+        return
+
+    if enabled and page == 128:
+        assert support is AttentionCGSupport.UNIFORM_BATCH
+    compilation = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode[requested],
+        splitting_ops_contain_attention=lambda: split,
+    )
+    resolved = CompilationConfig.resolve_cudagraph_mode_and_sizes(
+        compilation, support, "FLASH_ATTN"
+    )
+    assert resolved is CUDAGraphMode[expected]
+    assert resolved.decode_mode() is CUDAGraphMode.FULL
+
+
 def _padded_draft_metadata(*, num_actual_tokens: int, query_start_loc: list[int]):
     """Draft-decode metadata whose token count was DP-padded past the batch."""
 
@@ -3084,3 +3129,41 @@ def test_prefill_page_map_reuses_indices_only(monkeypatch):
     for key in ("k", "v"):
         torch.testing.assert_close(second[key], first[key] + 1)
         torch.testing.assert_close(second[key], reference[key])
+
+
+def test_prefill_page_map_refreshes_same_size_bucket(monkeypatch):
+    flash_attn = _load_hcu_flash_attention_module(monkeypatch)
+    from vllm_hcu.v1.attention.backends import fa_utils as fa
+
+    builder = object.__new__(flash_attn.FlashAttentionMetadataBuilder)
+    metadata = SimpleNamespace(prefill_page_map=fa.PrefillPageMap())
+    cache = torch.randn(5, 2, 128, 1, 8)
+    q = torch.randn(32, 1, 8)
+
+    def attention(q, k, v, block_table, seqused_k, **kwargs):
+        length = int(seqused_k[0])
+        ids = block_table[0, : (length + 127) // 128].long()
+        keys, values = (t[ids].flatten(0, 1)[:length] for t in (k, v))
+        mask = torch.ones(len(q), length, dtype=torch.bool).tril(length - len(q))
+        return torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(0, 1), keys.transpose(0, 1), values.transpose(0, 1),
+            attn_mask=mask,
+        )
+
+    # Same query bucket, different physical pages and a stale unused suffix.
+    for pages, length in [([3, 1], 160), ([2, 99], 96)]:
+        table = torch.tensor([pages], dtype=torch.int32)
+        metadata = builder.update_block_table(metadata, table, torch.arange(32))
+        args = {
+            "q": q,
+            "k": cache[:, 0],
+            "v": cache[:, 1],
+            "block_table": metadata.block_table,
+            "seqused_k": torch.tensor([length]),
+            "max_seqlen_q": 32,
+        }
+        output = fa.run_paged_attention(
+            attention, args, page_map=metadata.prefill_page_map
+        )
+        assert metadata.prefill_page_map.mapping is not None
+        torch.testing.assert_close(output, attention(**args))

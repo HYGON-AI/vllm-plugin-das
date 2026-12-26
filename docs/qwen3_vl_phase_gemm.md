@@ -76,6 +76,11 @@ To restore the previous setup, restart with the
 - Each eligible prefill step builds a CPU map of active 128-token pages once
   per attention metadata instance. Layers gather their own K/V tensors.
   Updating the block table invalidates the map. Decode skips this map.
+  Mixed batches must read the current page IDs and lengths on the host,
+  so this path caps graph support at `UNIFORM_BATCH`. The default
+  `FULL_AND_PIECEWISE` stays unchanged. For an explicit `FULL` request,
+  vLLM selects `FULL_AND_PIECEWISE` with attention splitting points or
+  `FULL_DECODE_ONLY` without them. Both retain full decode graphs.
 - The feature defaults to off. Use TP1/PP1, BF16, 128-token pages and at most
   256 sequences. Quantization, LoRA, batch invariance and speculative decoding
   are unsupported. An incompatible opt-in or a conflicting table override

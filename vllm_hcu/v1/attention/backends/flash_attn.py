@@ -152,6 +152,18 @@ def _get_flash_attn_mode() -> str:
     return get_hcu_flash_attn_mode()
 
 
+def _uses_prefill_page_map(
+    vllm_config: "VllmConfig", kv_cache_spec: "AttentionSpec"
+) -> bool:
+    from vllm_hcu.patch.config import get_hcu_config
+
+    # Both NHD and the HND compatibility path expose 128-token pages as bshd.
+    return (
+        getattr(kv_cache_spec, "block_size", None) == 128
+        and get_hcu_config(vllm_config).qwen3_vl_phase_gemm
+    )
+
+
 def _page_map_kwargs(metadata):
     page_map = getattr(metadata, "prefill_page_map", None)
     return {} if page_map is None else {"_prefill_page_map": page_map}
@@ -542,6 +554,13 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
     ) -> AttentionCGSupport:
         if vllm_config.parallel_config.prefill_context_parallel_size > 1:
             return AttentionCGSupport.NEVER
+        if cls._cudagraph_support != AttentionCGSupport.ALWAYS:
+            return cls._cudagraph_support
+        if _uses_prefill_page_map(vllm_config, kv_cache_spec):
+            # PrefillPageMap reads page IDs and lengths on the host. A mixed
+            # FULL graph cannot capture those copies or refresh them on replay.
+            # Uniform decode never builds the map.
+            return AttentionCGSupport.UNIFORM_BATCH
         if _SPLIT_PD:
             from vllm_hcu.platforms.hcu import get_hcu_flash_attn_mode
 
@@ -576,9 +595,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             vllm_config.parallel_config.decode_context_parallel_size,
         )
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        from vllm_hcu.patch.config import get_hcu_config
-
-        self._reuse_prefill_pages = get_hcu_config(vllm_config).qwen3_vl_phase_gemm
+        self._reuse_prefill_pages = _uses_prefill_page_map(vllm_config, kv_cache_spec)
         if _SPLIT_PD:
             # Decode-first batch reordering gives the split a contiguous
             # decode prefix; the threshold is bumped for spec decode
