@@ -5,6 +5,7 @@ import logging
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from itertools import pairwise
 from threading import BoundedSemaphore
 from types import SimpleNamespace
 
@@ -215,11 +216,18 @@ class QsaHostCache:
     def mapped_views(self):
         return self.alias[:-1].view(-1, self.page, 2, 512).chunk(2, -1)
 
+    def _prefer_mapped(self, length, query_rows):
+        # A cold stage copies whole pages. After a prefix hit the reader
+        # needs at most one TopK per *new* row, regardless of prefix length.
+        # Use CPU bounds only; checking device tags here would synchronize.
+        pages = (length + self.page - 1) // self.page
+        return type(query_rows) is int and 0 < query_rows * _TOPK < pages * self.page
+
     def split_prefill(self, layer, metadata, n):
         """Reserve staging for a long prompt instead of replicating its width."""
         nr = metadata.block_table.shape[0]
         width = (metadata.max_seq_len + self.page - 1) // self.page
-        if nr <= 1 or nr * width <= self.tags.numel():
+        if nr <= 1:
             return None
         side = layer.indexer._metadata()
         if side is None or side[0].num_actual_tokens != n:
@@ -235,12 +243,24 @@ class QsaHostCache:
         capacity = self.tags.numel()
         if self.overflow is not None:
             capacity = max(capacity, self.overflow.table.numel())
-        limit = min(capacity, metadata.block_table.shape[1]) * self.page
-        if len(bounds) != nr - first or not all(0 < length <= limit for length in bounds):
+        if len(bounds) != nr - first:
+            return None
+        # Even when the batch fits, isolate sparse tails so they cannot
+        # evict a full stage or force unrelated prompts onto host reads.
+        has_tail = False
+        for length, (start, end) in zip(bounds, pairwise(offsets), strict=True):
+            if not 0 < end - start <= length <= metadata.block_table.shape[1] * self.page:
+                return None
+            if self._prefer_mapped(length, end - start):
+                has_tail = True
+            elif length > capacity * self.page:
+                return None
+        if not has_tail and nr * width <= self.tags.numel():
             return None
         return first, offsets, bounds
 
-    def prefill(self, metadata, first_request=0, end_request=None, *, seq_bound=None):
+    def prefill(self, metadata, first_request=0, end_request=None, *,
+                seq_bound=None, query_rows=None):
         from .qwen4_stage import stage_rows
 
         table = metadata.block_table
@@ -248,6 +268,10 @@ class QsaHostCache:
             table = table[first_request:end_request]
         nr = table.shape[0]
         length = metadata.max_seq_len if seq_bound is None else seq_bound
+        if query_rows is None:
+            query_rows = getattr(metadata, "max_query_len", 0)
+        if self._prefer_mapped(length, query_rows):
+            return *self.mapped_views(), table
         width = (length + self.page - 1) // self.page
         # Borrow idle request slots for long prefills. Tags describe physical
         # stage pages, so decode can still check its original fixed layout.

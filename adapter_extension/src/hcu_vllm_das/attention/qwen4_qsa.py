@@ -443,7 +443,8 @@ def install():
                             )
                         for end, bound in zip(offsets[1:-1], bounds[:-1], strict=True):
                             k, v, table = host.prefill(
-                                attn_metadata, first_request, first_request + 1, seq_bound=bound,
+                                attn_metadata, first_request, first_request + 1,
+                                seq_bound=bound, query_rows=end - rows,
                             )
                             vendor(
                                 query[rows:end], k, v, logical_indices[rows:end], table,
@@ -459,7 +460,9 @@ def install():
                         token_to_req = token_to_req[rows:n] - first_request
                         n -= rows
                     key_cache, value_cache, read_table = host.prefill(
-                        attn_metadata, first_request, seq_bound=bounds[-1] if split is not None else None,
+                        attn_metadata, first_request,
+                        seq_bound=bounds[-1] if split is not None else None,
+                        query_rows=n if split is not None else None,
                     )
             max_seq_len = attn_metadata.max_seq_len
             if self.kv_cache_dtype in _FP8_ARCHES and 0 < max_seq_len < logical_indices.shape[1]:

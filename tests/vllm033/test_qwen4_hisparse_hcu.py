@@ -371,6 +371,45 @@ def test_qwen4_prefill_falls_back_to_mapped_kv(requests, columns):
 
 
 @torch.inference_mode()
+def test_prefix_hit_reads_only_selected_rows_without_touching_stage(monkeypatch):
+    from flash_attn import sparse_gqa_paged_attn_fp8_func as read
+    from hcu_vllm_das.attention import qwen4_stage
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    page, rows = 2176, 8
+    host = QsaHostCache(4, 8256, 4, device, resident_size=2 * page)
+    host.logical_page = page
+    descriptor = torch.empty((10, 2, 1, 512), device=device, dtype=torch.uint8)
+    host.bind(descriptor)
+    full = torch.randn(10, page, 2, 512, device=device).to(torch.float8_e5m2).view(torch.uint8)
+    host.host[:-1].copy_(full.reshape(-1, 1024))
+    table = torch.arange(8, 0, -1, device=device, dtype=torch.int32)[None]
+    length = 7 * page + rows
+    meta = SimpleNamespace(max_seq_len=length, max_query_len=rows, block_table=table,
+                           seq_lens=torch.tensor([length], device=device, dtype=torch.int32))
+    tags = host.tags.clone()
+    with monkeypatch.context() as patch:
+        patch.setattr(qwen4_stage, "stage_rows", lambda *args: pytest.fail("unexpected KV copy"))
+        k, v, source = host.prefill(meta)
+    assert k.data_ptr() == host.mapped_views()[0].data_ptr()
+    assert source is table and torch.equal(tags, host.tags)
+    q = torch.randn(rows, 16, 256, device=device, dtype=torch.bfloat16)
+    ids = torch.zeros(rows, dtype=torch.int32, device=device)
+    indices = torch.randint(length, (rows, 2051), device=device, dtype=torch.int32)
+    indices[:, 0], indices[:, 1] = 0, length - 1
+    scale = torch.tensor(1.0, device=device)
+    args = {"k_scale": scale, "v_scale": scale, "kv_cache_dtype": "fp8_e5m2"}
+    expected, actual = torch.empty_like(q), torch.empty_like(q)
+    read(q, *full.chunk(2, -1), indices, table, ids, out=expected, **args)
+    read(q, k, v, indices, source, ids, out=actual, **args)
+    assert torch.equal(actual, expected)
+    # Nine rows can touch more than the eight pages: retain normal staging.
+    meta.max_query_len = 9
+    assert host.prefill(meta)[0].data_ptr() == host.stage.data_ptr()
+
+
+@torch.inference_mode()
 def test_short_prefill_stages_eight_pages_despite_long_decode():
     from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
 
