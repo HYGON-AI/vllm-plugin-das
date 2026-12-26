@@ -1073,6 +1073,8 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 
 ### HCU validation placement and native preload
 
-- Run FP8 **weight** checkpoints only on gfx938. Never start one on gfx936. Inspect quantization_config (including text_config) and safetensors weight dtypes before allocating devices. A BF16 compute dtype or model name alone does not imply BF16 weights. Keep BF16 checkpoints on gfx936 for graph, Rust, parallel and IPC tests.
+- Run FP8 **weight** checkpoints only on gfx938. Never start one on gfx936. Inspect quantization_config (including text_config) and safetensors weight dtypes before allocating devices. A BF16 compute dtype or model name alone does not imply BF16 weights. Run BF16, W4A8 (integer weights) and INT8 checkpoints on both gfx936 and gfx938. Do not confuse 8-bit activations or KV with FP8 weights.
 - KV cache precision is independent. Test BF16 weights with fp8_e5m2 KV on gfx928/gfx936 and fp8_e4m3 KV on gfx92a/gfx938/gfx946 when available. Use fp8_ds_mla only with a compatible backend and checkpoint. Keep gfx946 pending until toolchain and hardware validation.
 - Prefer upstream vllm preload and --load-format ipc_cache. Verify both metadata and shared backing storage, daemon lifetime, and worker cleanup. Keep host-only test isolation out of serve commands. Record device, weight type, KV type, graph mode, CLI and measured results in the existing PR.
+
+- Use inference-cookbook-das 0.28.1 for model ideas only. Resolve CLI options and actual defaults against the installed 0.36 release. Keep normal serve examples free of HCU_ADAPTER_HOST, VLLM_PLUGINS and redundant card masks. Prefer BF16 compute and default graph mode. Record actual graph dispatch and the upstream reason for any fallback. Label isolated CI controls and eager diagnostics separately.
