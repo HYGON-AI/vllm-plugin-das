@@ -27,7 +27,7 @@ def policy(monkeypatch):
     monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
     envs.environment_variables.pop("VLLM_HCU_GLM4_NN_POLICY", None)
     monkeypatch.setenv("HCU_DISABLE_OPS", "")
-    return ExtensionContext("0.0.1", "0.33.0")
+    return ExtensionContext("0.0.1", "0.36.0")
 
 
 @pytest.mark.parametrize("disabled", [False, True])
@@ -130,7 +130,7 @@ from vllm.config import DeviceConfig, VllmConfig
 from hcu_adapter.extensions import ExtensionContext
 from hcu_vllm_das import glm4_nn
 from vllm.compilation.caching import aot_compile_hash_factors
-glm4_nn.activate(ExtensionContext("0.0.1", "0.33.0"))
+glm4_nn.activate(ExtensionContext("0.0.1", "0.36.0"))
 config = VllmConfig(device_config=DeviceConfig(device="cpu"))
 config.parallel_config.worker_cls = "hcu_adapter.bridges.vllm_worker." + (
     "Worker" if sys.argv[1] == "adapter" else "OfficialWorker")
@@ -166,7 +166,7 @@ from hcu_adapter.extensions import ExtensionContext
 from hcu_adapter import model_load
 from hcu_vllm_das import glm4_nn
 from vllm.compilation.caching import aot_compile_hash_factors
-glm4_nn.activate(ExtensionContext("0.0.1", "0.33.0"))
+glm4_nn.activate(ExtensionContext("0.0.1", "0.36.0"))
 key = aot_compile_hash_factors(SimpleNamespace(compile_factors=lambda: {"model": "fixed-model"}))
 print("GLM4_AOT=" + json.dumps([key, len(model_load._callbacks.callbacks)]))
 '''

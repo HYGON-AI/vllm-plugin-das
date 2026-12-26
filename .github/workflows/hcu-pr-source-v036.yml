@@ -48,9 +48,17 @@ jobs:
           ref: ${{ steps.version.outputs.commit }}
           path: target-vllm
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: HYGON-AI/adapter-das
+          ref: 3c90a2023503da8ad1a460757ebfbf7535e1471e
+          path: target-adapter
+          sparse-checkout: hcu_adapter
+          persist-credentials: false
       - name: Source, wheel and proxy contracts
         env:
           VLLM_TARGET_ROOT: ${{ github.workspace }}/target-vllm
+          HCU_ADAPTER_SOURCE_ROOT: ${{ github.workspace }}/target-adapter
           HY4_PD_PROXY_PATH: ${{ github.workspace }}/target-vllm/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
         run: python -I tools/run_v036_ci.py --tier source --junit v036-source.xml

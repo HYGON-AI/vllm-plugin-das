@@ -1,6 +1,7 @@
 """CPU-only GLM4 admission contracts without Core, Torch or device imports."""
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -18,6 +19,12 @@ class _Config(SimpleNamespace):
     ("1", "glm4_linear_nn", True), (None, "", True),
 ])
 def test_glm4_required_capability_matches_registration(monkeypatch, master, disabled, required):
+    # Source CI has neither wheel. Keep installed-tier import checks untouched.
+    if os.environ.get("HCU_V036_VERIFY_INSTALLED") == "0":
+        monkeypatch.syspath_prepend(Path(__file__).resolve().parents[2] / "adapter_extension/src")
+        if root := os.environ.get("HCU_ADAPTER_SOURCE_ROOT"):
+            assert (Path(root) / "hcu_adapter/extensions.py").is_file()
+            monkeypatch.syspath_prepend(root)
     from hcu_adapter import model_load
     from hcu_adapter.bridges import vllm as host
     from hcu_adapter.extensions import (
@@ -38,7 +45,7 @@ def test_glm4_required_capability_matches_registration(monkeypatch, master, disa
     monkeypatch.setenv("HCU_DISABLE_OPS", disabled)
     key = "HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES"
     monkeypatch.setenv(key, owner.OWNER if required else "")
-    context = ExtensionContext("0.0.1", "0.33.0", requested_capabilities=host._required_names(key))
+    context = ExtensionContext("0.0.1", "0.36.0", requested_capabilities=host._required_names(key))
     point = SimpleNamespace(name="das_hcu_glm4_nn", load=lambda: owner.extension_spec)
     expected = master != "0" and not disabled
     if required and not expected:
@@ -65,6 +72,7 @@ def admission(monkeypatch):
     for name, module in modules.items():
         module.__path__ = []
         monkeypatch.setitem(sys.modules, name, module)
+    modules["hcu_adapter.extensions"].ExtensionContext = SimpleNamespace
     modules["hcu_adapter.extensions"].ExtensionSpec = object
     modules["torch"].bfloat16 = object()
     modules["vllm.envs"].VLLM_BATCH_INVARIANT = False
@@ -120,7 +128,7 @@ def test_activation_resolves_adapter_kill_switch(admission, monkeypatch, layout,
     monkeypatch.setitem(sys.modules, bridge.__name__, bridge)
     monkeypatch.setitem(sys.modules, f"{policy.__package__}.nn_export", SimpleNamespace(check_health=Mock()))
 
-    policy.activate(SimpleNamespace(vllm_version="0.33.0"))
+    policy.activate(SimpleNamespace(vllm_version="0.36.0"))
     policy.check_health()
 
     if master == '0':

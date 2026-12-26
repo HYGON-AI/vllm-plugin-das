@@ -43,7 +43,7 @@ def test_unrelated_models_keep_the_same_dispatch_before_and_after_activation(
     config.parallel_config.distributed_executor_backend = backend
     config.parallel_config.enable_elastic_ep = elastic
     vllm_model_load.dispatch_post_model_load(worker, load_dummy_weights=False)
-    glm4_nn.activate(ExtensionContext("0.0.1", "0.33.0"))
+    glm4_nn.activate(ExtensionContext("0.0.1", "0.36.0"))
     monkeypatch.setattr(vllm_model_load, "require_post_model_load",
                         lambda config: pytest.fail("unrelated model reached host admission"))
     vllm_model_load.dispatch_post_model_load(worker, load_dummy_weights=False)
@@ -59,7 +59,7 @@ def test_selected_owner_still_requires_supported_host_loading(
     worker.vllm_config.parallel_config.distributed_executor_backend = backend
     worker.vllm_config.parallel_config.enable_elastic_ep = elastic
     monkeypatch.setattr(glm4_nn, "applies_to", lambda context: True)
-    glm4_nn.activate(ExtensionContext("0.0.1", "0.33.0"))
+    glm4_nn.activate(ExtensionContext("0.0.1", "0.36.0"))
     with pytest.raises(model_load.PostModelLoadError, match=error):
         vllm_model_load.dispatch_post_model_load(worker, load_dummy_weights=False)
 
@@ -77,7 +77,7 @@ def test_gfx936_unsupported_modes_skip_adapter_admission(worker, monkeypatch, pp
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
     monkeypatch.setattr("hcu_adapter.bridges.vllm.detect_hcu",
                         lambda: SimpleNamespace(detected=True, architecture="gfx936"))
-    glm4_nn.activate(ExtensionContext("0.0.1", "0.33.0"))
+    glm4_nn.activate(ExtensionContext("0.0.1", "0.36.0"))
     monkeypatch.setattr(vllm_model_load, "require_post_model_load",
                         lambda config: pytest.fail("Core execution reached NN admission"))
     vllm_model_load.dispatch_post_model_load(worker, load_dummy_weights=False)
@@ -88,7 +88,7 @@ def test_gfx936_unsupported_modes_skip_adapter_admission(worker, monkeypatch, pp
 def test_sleep_mode_skips_the_callback_before_host_or_model_access(worker, monkeypatch):
     worker.vllm_config.model_config.hf_config.model_type = "glm4"
     worker.vllm_config.model_config.enable_sleep_mode = True
-    glm4_nn.activate(ExtensionContext("0.0.1", "0.33.0"))
+    glm4_nn.activate(ExtensionContext("0.0.1", "0.36.0"))
     monkeypatch.setattr(vllm_model_load, "require_post_model_load",
                         lambda config: pytest.fail("sleep mode reached NN admission"))
     vllm_model_load.dispatch_post_model_load(worker, load_dummy_weights=False)
@@ -108,7 +108,7 @@ def test_offload_skips_the_callback_before_host_or_model_access(
     )
     monkeypatch.setattr("hcu_adapter.bridges.vllm.detect_hcu",
                         lambda: pytest.fail("offload reached hardware detection"))
-    glm4_nn.activate(ExtensionContext("0.0.1", "0.33.0"))
+    glm4_nn.activate(ExtensionContext("0.0.1", "0.36.0"))
     monkeypatch.setattr(vllm_model_load, "require_post_model_load",
                         lambda config: pytest.fail("offload reached NN admission"))
     vllm_model_load.dispatch_post_model_load(worker, load_dummy_weights=False)
@@ -145,7 +145,7 @@ def test_pooling_with_core_score_head_skips_nn_before_host_admission(
     weight = score.weight
     strides = weight.stride()
     method = score.quant_method
-    glm4_nn.activate(ExtensionContext("0.0.1", "0.33.0"))
+    glm4_nn.activate(ExtensionContext("0.0.1", "0.36.0"))
     monkeypatch.setattr("hcu_adapter.bridges.vllm.detect_hcu",
                         lambda: pytest.fail("pooling reached hardware detection"))
     monkeypatch.setattr(vllm_model_load, "require_post_model_load",

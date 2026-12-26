@@ -7,6 +7,10 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+In a clean source run set HCU_ADAPTER_SOURCE_ROOT to the Adapter release checkout
+alongside VLLM_TARGET_ROOT. Keep both source workflows on the same host commit.
+GLM4 registration uses the actual host API. Installed suites must load their wheels.
+
 Check the PR source workflow on the submitted commit. It runs the selector,
 upgrade helper and source suites on a hosted CPU runner. Record the authorized
 device workflow independently, including when it has no run on a new branch.
