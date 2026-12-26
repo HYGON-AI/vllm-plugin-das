@@ -109,9 +109,9 @@ class QsaHostCache:
     """
 
     def __init__(self, requests, capacity, rows_per_request, device, resident_size=0):
-        from hcu_adapter.kernels.hisparse import ensure_hisparse_ops
+        from hcu_adapter.kernels.hisparse import select_hisparse_resolver
 
-        ensure_hisparse_ops()
+        self.resolve_op = select_hisparse_resolver(device, capacity, _TOPK, rows_per_request)
         self.capacity = capacity
         self.rows_per_request = rows_per_request
         self.max_rows = requests * rows_per_request
@@ -305,11 +305,13 @@ class QsaHostCache:
         counts, copies = torch.empty_like(ids), torch.empty_like(ids)
         ops = torch.ops._C_cache_ops
         resident = self.resident_table(table) if self.resident_size else None
-        ops.hisparse_resolve_residency(
+        self.resolve_op(
             self.host, self.hot, self.table, logical, slots, self.mapped, self.lru,
-            self.state, self.capacity, self.rows_per_request * _TOPK, None, None,
-            physical, _PAGE, ids, table, self.page, None, counts, src, dst, copies,
-            resident, _PAGE if resident is not None else 0, 0,
+            self.state, self.capacity, self.rows_per_request * _TOPK,
+            attention_indices=physical, attention_block_stride=_PAGE, request_ids=ids,
+            host_block_table=table, host_block_size=self.page, valid_counts=counts,
+            swap_host_physical_rows=src, swap_device_physical_rows=dst, swap_counts=copies,
+            device_block_table=resident, device_block_size=_PAGE if resident is not None else 0,
         )
         ops.hisparse_gather_compact(self.host, self.hot, src, dst, copies)
         self.stats[0].add_(copies.sum())

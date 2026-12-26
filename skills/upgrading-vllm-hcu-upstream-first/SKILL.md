@@ -1100,3 +1100,9 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 - Normal Qwen4 PLE lookup uses Core forward. Lookahead calls ple_ngram_ids with the current tensors. Derive the layer name from the .ple_embedding prefix. Exercise preload, reload and transfer in isolation and after plugin registration.
 - Validate HiSparse owner binding with the native owner argument and rollback tests. Observe both torch.Stream and torch.cuda.Stream using stream_id. Component lifecycle evidence does not certify model-level sparse attention.
 - Run portable on a Linux checkout with actual Git symlinks. Check the installed tier in addition to focused source tests. Keep previous failures linked to the revision that produced them.
+
+### Native HiSparse and HYV4 on vLLM 0.36
+
+- Bind the host pool with bind_host_cache and use the Core handle for request offsets, valid rows and device sources. Test pitched GPU pages plus pinned host updates across changed-input capture and replay.
+- Validate both a small QSA cache and an MTP3 union of 4 × 2051 rows. Select the resolver before capture using the shared Adapter capacity check. Retain Core gathering for both cases.
+- Exercise SlimQuant after general plugin discovery and test the INT8 PLE path with new graph inputs. On gfx936 run BoltOps from the installed physical package directory and require all five token sizes. Keep FP8 KV format tests separate from FP8 checkpoint eligibility.

@@ -292,6 +292,8 @@ def test_parser_preserves_supported_activation_and_scope_defaults(explicit):
 
 @pytest.fixture
 def native_parallel(tmp_path, monkeypatch):
+    from vllm.plugins import load_general_plugins
+    load_general_plugins()
     from types import SimpleNamespace
 
     import torch
@@ -432,7 +434,11 @@ def test_public_int8_ple_method_preserves_scales_and_changed_input_graph(
 
     prefix = "model.layers.0.ple.ple_embedding.ngram_embedding"
     config = SlimQuantConfig.from_config(checkpoint_config())
-    method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(config, prefix)
+    from hcu_vllm_das.qwen4.ple import from_quant_config
+
+    # The model plugin binds this selector in qwen4.model.
+    method = from_quant_config(config, prefix)
+    assert isinstance(method, Qwen4ExpPLEEmbeddingMethod)
     cls = Qwen4ExpPLEPinnedHostEmbedding if pinned else Qwen4ExpPLEDeviceEmbedding
     dtype = getattr(torch, activation)
     with torch.device("cuda:0"):

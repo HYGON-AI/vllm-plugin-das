@@ -34,6 +34,7 @@ def producer(monkeypatch):
     clock = NS(now=100.0)
     monkeypatch.setattr(sched, "time", NS(monotonic=lambda: clock.now))
     engine = big_scheduler(True, False)
+    engine.vllm_config.watermark_config = None
     engine.structured_output_manager.accept_tokens = lambda *args, **kwargs: True
     engine._prefill_batch_wait = 0.008
     return engine, clock
@@ -49,7 +50,7 @@ def add(engine, key, size):
 def retire(engine, batch, samples):
     keys = list(batch.num_scheduled_tokens)
     return engine.update_from_output(batch, ModelRunnerOutput(
-        req_ids=keys, req_id_to_index={key: i for i, key in enumerate(keys)},
+        req_ids=keys,
         sampled_token_ids=[samples.get(key, []) for key in keys]))
 
 
@@ -172,6 +173,8 @@ def test_real_batch_queue_waits_then_submits_one_sorted_batch(producer, monkeypa
     monkeypatch.setattr(EngineCore, "step_with_batch_queue", EngineCore.step_with_batch_queue)
     sched._install_async_prefill_wait()
     core = EngineCore.__new__(EngineCore)
+    core.deferred_step = None
+    core.num_executed_steps = 0
     core.scheduler = scheduler
     core.batch_queue = deque(maxlen=2)
     core.batch_queue_size = 2
@@ -240,6 +243,7 @@ def test_async_slo_without_wait_never_installs_engine_hook(monkeypatch):
     monkeypatch.setattr(sched, "is_layer_split_mooncake_producer", lambda cfg: True)
     with patch.object(sched, "_install_async_prefill_wait") as install:
         engine = big_scheduler(True, False)
+    engine.vllm_config.watermark_config = None
     install.assert_not_called()
     assert engine._spf_slo is not None and not engine._prefill_batch_wait
 

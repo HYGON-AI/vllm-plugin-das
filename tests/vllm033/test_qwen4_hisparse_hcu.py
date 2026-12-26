@@ -13,14 +13,14 @@ pytestmark = pytest.mark.hcu
 
 @torch.inference_mode()
 def test_qwen4_hisparse_e5m2_host_misses_and_replay():
-    from hcu_adapter.kernels.hisparse import ensure_hisparse_ops
+    from hcu_adapter.kernels.hisparse import select_hisparse_resolver
     from hcu_vllm_das.attention.qwen4_hisparse import QsaPhysicalReader
 
-    ensure_hisparse_ops()
     ops = torch.ops._C_cache_ops
     torch.manual_seed(143)
     device = "cuda"
     page, width, rows, topk = 64, 1024, 4, 2051
+    resolve = select_hisparse_resolver(device, 10752, topk, rows)
     host = torch.empty(40 * page, width, dtype=torch.uint8, pin_memory=True)
     host.copy_(torch.randn(host.shape).to(torch.float8_e5m2).view(torch.uint8))
     # Leave a gap between pages to exercise the real block stride.
@@ -47,10 +47,12 @@ def test_qwen4_hisparse_e5m2_host_misses_and_replay():
     scale = torch.tensor(1.0, device=device)
 
     def run():
-        ops.hisparse_resolve_residency(
+        resolve(
             host, hot, table, logical, slots, mapped, lru, state, 10752, rows * topk,
-            None, None, physical, page, ids, source, page, None, counts, src, dst,
-            copies, resident, page, 0,
+            attention_indices=physical, attention_block_stride=page, request_ids=ids,
+            host_block_table=source, host_block_size=page, valid_counts=counts,
+            swap_host_physical_rows=src, swap_device_physical_rows=dst, swap_counts=copies,
+            device_block_table=resident, device_block_size=page,
         )
         ops.hisparse_gather_compact(host, hot, src, dst, copies)
         reader.read(q, physical, out, scale, scale)
@@ -99,11 +101,11 @@ def test_qwen4_hisparse_core_handle():
     host[2 * page].view(torch.float8_e5m2).fill_(1.0)
     hot = torch.zeros(66 * page * width, device="cuda", dtype=torch.uint8)
     binding = dict(byte_offset=0, block_stride=page * width, num_blocks=66, block_size=page)
-    runtime.bind_source_cache(host)
+    runtime.bind_host_cache(host)
     runtime.bind_hot_cache(hot, block_table=gpu([list(range(2, 66))]), **binding)
     runtime.request_state_indices = gpu([0])
     handle.bind_cache(hot, block_table=gpu([[1, 0, 0]]), slot_mapping=gpu([page]), **binding)
-    handle.source_block_table = gpu([[1, 2, 3]])
+    handle.host_block_table = gpu([[1, 2, 3]])
     metadata = SimpleNamespace(
         num_actual_tokens=1, num_decode_tokens=1, num_reqs=1, max_query_len=1,
         req_id_per_token=gpu([0]), block_size=page, query_start_loc=gpu([0, 1]),
@@ -177,7 +179,7 @@ def test_qwen4_host_cache_replay_rewrite_and_padding():
 
 @torch.inference_mode()
 def test_qwen4_host_descriptor_prefill_overwrite_and_graph():
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
     from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
@@ -185,7 +187,7 @@ def test_qwen4_host_descriptor_prefill_overwrite_and_graph():
     device = torch.device("cuda", torch.cuda.current_device())
     page = 1120
     host = QsaHostCache(2, 8256, 4, device, resident_size=2 * page)
-    spec = FullAttentionSpec(block_size=page, num_kv_heads=2, head_size=256,
+    spec = AttentionSpec(block_size=page, tokens_per_state=1, num_kv_heads=2, head_size=256,
                              dtype=torch.uint8)
     reduced = host.offload_spec(spec)
     assert reduced.block_size == spec.block_size

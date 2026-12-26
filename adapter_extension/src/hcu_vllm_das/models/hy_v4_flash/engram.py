@@ -274,8 +274,6 @@ class FlashNgramHashState(NgramHashState):
             dead,
             safe_lookback,
             lookback_dead,
-            None,
-            None,
         )
         offsets = self.offsets.unsqueeze(0)
         primes = self.primes.flatten(1).unsqueeze(0)

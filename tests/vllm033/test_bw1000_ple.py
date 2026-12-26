@@ -141,7 +141,6 @@ def test_int8_ple_invalid_broadcast_drains_before_rejection(
 def test_slimquant_ple_explicit_int8(monkeypatch, mode, declaration):
     from hcu_vllm_das import slimquant
     from hcu_vllm_das.strict_preload import host_weights
-    from vllm.models.qwen4_exp.common import ngram_embedding
 
     ns = SimpleNamespace
     cfg = ns(engram_config=ns(cpu_offload=True),
@@ -165,14 +164,9 @@ def test_slimquant_ple_explicit_int8(monkeypatch, mode, declaration):
         }
     q = slimquant.SlimQuantConfig.from_config(raw)
     method = ple.from_quant_config(q, "table", "int8", split_ngram_parts=2)
-    owner = ple if mode == "disk" else ngram_embedding
-    assert type(method) is owner.Qwen4ExpPLEPerRowEmbeddingMethod
+    assert type(method) is ple.Qwen4ExpPLEPerRowEmbeddingMethod
     assert method.storage_dtype == torch.int8
     if declaration != "declared":
-        if mode != "disk":
-            monkeypatch.delattr(ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod")
-            with pytest.raises(ValueError, match="requires Core per-row"):
-                ple.from_quant_config(q, "table", "int8", split_ngram_parts=2)
         return
     with pytest.raises(ValueError, match="shard count mismatch"):
         ple.from_quant_config(q, "table", "int8", split_ngram_parts=1)

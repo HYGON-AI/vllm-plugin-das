@@ -256,7 +256,7 @@ def from_quant_config(
             from ..quantization.qwen4_channel_int8 import Qwen4ChannelInt8Config
             from ..strict_preload.host_weights import is_exporting_host_weights
 
-            # Strict IPC rebuilds UVA views only for the exact Core method.
+            # Strict IPC rebuilds UVA views only for the exact storage method.
             ipc = is_exporting_host_weights() or (
                 runtime.load_config.load_format == "ipc_cache"
                 and torch.get_default_device().type == "meta"
@@ -274,14 +274,12 @@ def from_quant_config(
                     method = quant_config.get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
                     if getattr(method, "storage_dtype", None) != torch.int8:
                         raise ValueError(f"Explicit INT8 PLE conflicts with SlimQuant shards for {prefix!r}")
-                if ipc:
-                    from vllm.models.qwen4_exp.common import ngram_embedding
-
-                    core_cls = getattr(ngram_embedding, "Qwen4ExpPLEPerRowEmbeddingMethod", None)
-                    if not isinstance(core_cls, type) or (method is not None and type(method) is not core_cls):
-                        raise ValueError("SlimQuant IPC requires Core per-row INT8 PLE")
-                    # An omitted optional group leaves the explicit table dtype in charge.
-                    return core_cls(torch.int8) if method is None else method
+                if ipc and method is not None:
+                    # Core 0.36 has no per-row INT8 checkpoint class. Reuse
+                    # the exact storage owner accepted by strict_preload.model.
+                    if type(method) is not Qwen4ExpPLEPerRowEmbeddingMethod:
+                        raise ValueError("SlimQuant IPC requires the pinned per-row INT8 PLE method")
+                    return method
         return Qwen4ExpPLEPerRowEmbeddingMethod(torch.int8)
     if embedding_dtype is not None:
         raise ValueError(

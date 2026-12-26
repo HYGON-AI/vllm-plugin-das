@@ -15,15 +15,15 @@ spec.loader.exec_module(runner)
 
 @pytest.mark.parametrize('version', [
     '0.36.0', '0.36.0+das.da8b48faa.dtk2610', '0.36.0rc1',
-    '0.36.0.dev7', '0.36.0.post1', '0!0.33.0',
+    '0.36.0.dev7', '0.36.0.post1', '0!0.36.0',
 ])
 def test_compatible_release_builds(version):
-    assert runner._vllm_release(version)[:2] == (0, 33)
+    assert runner._vllm_release(version)[:2] == (0, 36)
 
 
-@pytest.mark.parametrize('version', ['0.32.9', '0.34.0', '0.330.0'])
+@pytest.mark.parametrize('version', ['0.33.0', '0.35.9', '0.37.0', '0.360.0'])
 def test_other_release_lines_do_not_match(version):
-    assert runner._vllm_release(version)[:2] != (0, 33)
+    assert runner._vllm_release(version)[:2] != (0, 36)
 
 
 @pytest.mark.parametrize('version', ['1!0.36.0', 'not-a-version'])

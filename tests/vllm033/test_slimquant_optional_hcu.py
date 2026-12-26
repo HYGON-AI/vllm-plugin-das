@@ -37,7 +37,11 @@ def test_optional_groups_load_storage_and_changed_input_graph(
         raw["mixed_precision"].pop("ngram_embedding")
     config = SlimQuantConfig.from_config(raw)
     prefix = "model.layers.0.ple.ple_embedding.ngram_embedding"
-    method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(config, prefix)
+    from hcu_vllm_das.qwen4.ple import from_quant_config
+
+    # The model plugin binds this selector in qwen4.model.
+    method = from_quant_config(config, prefix)
+    assert isinstance(method, Qwen4ExpPLEEmbeddingMethod)
     with torch.device("cuda:0"):
         linear = ReplicatedLinear(
             256,

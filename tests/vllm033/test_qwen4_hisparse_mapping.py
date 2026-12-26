@@ -20,8 +20,8 @@ def test_two_request_mapping_must_cover_every_row(ids):
     logical = torch.zeros(2, 1, dtype=torch.int32)
     handle = SimpleNamespace(
         decode_batch=True, runtime=SimpleNamespace(is_group_leader=True, hot=view),
-        source_block_table=torch.tensor([[0], [1]], dtype=torch.int32),
-        swap_in=Mock(return_value=(logical,)),
+        host_block_table=torch.tensor([[0], [1]], dtype=torch.int32),
+        resolve_residency=Mock(return_value=(logical,)),
     )
     metadata = SimpleNamespace(
         block_size=64, query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
@@ -32,12 +32,12 @@ def test_two_request_mapping_must_cover_every_row(ids):
     args = (handle, query, logical, metadata, torch.empty_like(query), None, None)
     if ids == [0, 1]:
         reader.decode(*args)
-        assert handle.swap_in.call_args.args[0] is metadata.req_id_per_token
+        assert handle.resolve_residency.call_args.args[0] is metadata.req_id_per_token
         reader.read.assert_called_once()
     else:
         with pytest.raises(ValueError, match="req_id_per_token"):
             reader.decode(*args)
-        handle.swap_in.assert_not_called()
+        handle.resolve_residency.assert_not_called()
         reader.read.assert_not_called()
 
 

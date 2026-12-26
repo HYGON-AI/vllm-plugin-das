@@ -21,7 +21,7 @@ def test_real_core_embedding_conversion_preserves_subclass_and_pooler(
     from vllm.config import PoolerConfig
     from vllm.config import vllm as config_module
     from vllm.model_executor.models.adapters import as_embedding_model
-    from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
+    from vllm.model_executor.models.transformers import TransformersForCausalLM as Qwen2ForCausalLM
 
     initialized = []
 
@@ -62,8 +62,13 @@ def composition(monkeypatch):
 
     source = Path(__file__).resolve().parents[2] / "adapter_extension"
     package = source / "src/hcu_vllm_das"
-    entries = tomllib.loads((source / "pyproject.toml").read_text())["project"]["entry-points"]["hcu_adapter.extensions"]
-    names = {"das_hcu_distill_qwen", "das_hcu_qwq_dense"}
+    # These legacy ports are intentionally absent from production discovery.
+    # Exercise their composition only through explicit test-local enrollment.
+    entries = {
+        "das_hcu_distill_qwen": "hcu_vllm_das.distill_qwen_activation:extension_spec",
+        "das_hcu_qwq_dense": "hcu_vllm_das.qwq_activation:extension_spec",
+    }
+    names = set(entries)
     registrations = []
     registry = SimpleNamespace(models={"Qwen2ForCausalLM": SimpleNamespace(
         module_name="vllm.model_executor.models.qwen2", class_name="Qwen2ForCausalLM",
@@ -76,7 +81,7 @@ def composition(monkeypatch):
 
     registry.register_model = register_model
     for name in ("vllm", "vllm.envs", "vllm.model_executor", "vllm.model_executor.models",
-                 "vllm.model_executor.models.registry", "vllm.model_executor.models.qwen2"):
+                 "vllm.model_executor.models.registry", "vllm.model_executor.models.transformers"):
         module = ModuleType(name)
         module.__path__ = []
         monkeypatch.setitem(sys.modules, name, module)
@@ -90,7 +95,7 @@ def composition(monkeypatch):
             self.config = vllm_config
             self.prefix = prefix
 
-    sys.modules["vllm.model_executor.models.qwen2"].Qwen2ForCausalLM = CoreModel
+    sys.modules["vllm.model_executor.models.transformers"].TransformersForCausalLM = CoreModel
     lifecycle = adapter_module("runtime_lifecycle").ProcessLocalLifecycle
     monkeypatch.setattr(qwen2_registry, "_publication", None)
     monkeypatch.setattr(qwen2_registry, "_routes", {})
@@ -116,14 +121,14 @@ def composition(monkeypatch):
         monkeypatch.delenv(flag, raising=False)
     return SimpleNamespace(
         owners=owners, registry=registry, registrations=registrations, dispatcher=dispatcher,
-        core=CoreModel, context=ExtensionContext("0.0.1", "0.36.0"), activate=activate_extensions,
+        core=CoreModel, context=ExtensionContext("0.0.1", "0.33.0"), activate=activate_extensions,
         error=ExtensionCommitError, environment=environment,
     )
 
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("disabled", [False, True])
-def test_discovered_extensions_share_one_lazy_owner(composition, monkeypatch, reverse, disabled):
+def test_explicit_extensions_share_one_lazy_owner(composition, monkeypatch, reverse, disabled):
     from hcu_adapter.extensions import ExtensionStatus
     from hcu_vllm_das.qwen2_registry import routes
 
@@ -177,3 +182,14 @@ def test_each_compile_policy_is_checked_after_publication(composition, monkeypat
     for name, owner in composition.owners:
         with pytest.raises(composition.error):
             owner.check_health()
+
+
+def test_v036_discovery_preserves_upstream_qwen2():
+    from vllm.model_executor.models.registry import ModelRegistry
+
+    source = Path(__file__).resolve().parents[2] / "adapter_extension"
+    entries = tomllib.loads((source / "pyproject.toml").read_text())["project"]["entry-points"]["hcu_adapter.extensions"]
+    assert not {"das_hcu_distill_qwen", "das_hcu_qwq_dense"}.intersection(entries)
+    entry = ModelRegistry.models["Qwen2ForCausalLM"]
+    assert entry.module_name == "vllm.model_executor.models.transformers"
+    assert entry.class_name == "TransformersForCausalLM"

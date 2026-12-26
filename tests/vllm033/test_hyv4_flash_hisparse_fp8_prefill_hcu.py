@@ -27,7 +27,9 @@ def test_fp8_prefill_gathers_ragged_chunks_from_host_and_pitched_gpu(replay):
     )
     from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
     from vllm.v1.hisparse.runtime import (
+        HiSparseCacheHandle,
         HiSparseRuntime,
+        ResolvedHiSparseConfig,
         build_hisparse_prefill_staging_plan,
     )
 
@@ -86,7 +88,8 @@ def test_fp8_prefill_gathers_ragged_chunks_from_host_and_pitched_gpu(replay):
             self.copies += 1
             return super().gather_prefill_cache(*args, **kwargs)
 
-    runtime = Runtime.__new__(Runtime)
+    runtime = Runtime(ResolvedHiSparseConfig(64, 128, 64), 8, source.shape[-1], source.dtype, "cuda")
+    runtime.bind_host_cache(source)
     source_table = torch.tensor(tables, dtype=torch.int32, device="cuda")
     true_lengths = torch.tensor(lengths, dtype=torch.int32, device="cuda")
     resident_table = torch.zeros((8, 8), dtype=torch.int32, device="cuda")
@@ -98,16 +101,15 @@ def test_fp8_prefill_gathers_ragged_chunks_from_host_and_pitched_gpu(replay):
             device="cuda",
         )
     runtime.request_state_indices = torch.tensor([3, *states], device="cuda")
-    cache = SimpleNamespace(
-        runtime=runtime,
-        block_table=resident_table,
-        view=SimpleNamespace(cache=resident, block_size=resident_block),
-    )
+    cache = HiSparseCacheHandle(runtime)
+    cache.block_table = resident_table
+    cache.view = SimpleNamespace(cache=resident, block_size=resident_block)
     plan = build_hisparse_prefill_staging_plan(
         source_table,
         true_lengths,
         host_block,
         staging_block_capacity=16,
+        first_request=1,
     )
     metadata = SimpleNamespace(
         num_decodes=1,
