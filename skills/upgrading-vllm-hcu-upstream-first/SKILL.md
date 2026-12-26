@@ -35,6 +35,12 @@ testing real W4A8 generation. Keep model registration separate from operator
 selection. Use the common switches and backend configuration. Document the
 exact Core, Adapter, Plugin, hardware and test commands together in both MRs.
 
+For GLM Loop, check for the installed AITER persistent metadata API before
+selecting the metadata builder. The local D576 path keeps the upstream common
+metadata and page mapping. Validate empty rows, discontiguous pages, FP8 scales,
+both attention banks and changed-input graph replay. Require separate engine
+metrics for the graph mode actually used, including automatic downgrades.
+
 Before declaring that a checkpoint cannot fit a node, sum tensor bytes from
 safetensors headers. Separate expert and replicated weights, metadata, staging,
 KV, communication buffers and graph pools. Record the method actually selected.

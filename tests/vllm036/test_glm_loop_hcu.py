@@ -110,3 +110,22 @@ def test_defer_only_tensor_parallel_output(monkeypatch, tp_size, expected):
              rms_norm_eps=1e-5)
     model.GlmLoopHCUDecoderLayer(vllm, "model.layers.3", config=cfg)
     assert moe.skip_final_all_reduce is expected
+
+
+def test_local_mla_respects_master_and_native_metadata(monkeypatch):
+    import sys
+    from hcu_vllm_das.models.glm_loop.hcu.local_sparse import local_sparse_provider
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert local_sparse_provider(None) is None
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
+    monkeypatch.setitem(sys.modules, "aiter", NS(get_mla_metadata_info_v1=lambda: None))
+    assert local_sparse_provider(None) is None
+    monkeypatch.setitem(sys.modules, "aiter", NS())
+    parallel = NS(prefill_context_parallel_size=2, decode_context_parallel_size=1)
+    cfg = NS(parallel_config=parallel, cache_config=NS(cache_dtype="fp8_ds_mla"))
+    with pytest.raises(ValueError, match="PCP1"):
+        local_sparse_provider(cfg)
+    parallel.prefill_context_parallel_size = 1
+    with pytest.raises(ValueError, match="BF16"):
+        local_sparse_provider(cfg)

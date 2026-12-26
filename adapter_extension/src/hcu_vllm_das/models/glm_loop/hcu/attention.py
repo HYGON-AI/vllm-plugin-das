@@ -21,6 +21,7 @@ from .banks import (
     build_glm_mrope_axis_map,
 )
 from .backbone import DeepseekV32MLAAttention
+from .local_sparse import LocalSparseBackend, local_attention, local_sparse_provider
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from hcu_vllm_das.models.glm_loop.common.kv_config import GlmLoopKVCacheOptions
 from vllm.platforms import current_platform
@@ -81,6 +82,9 @@ class GlmLoopHCUAttention(DeepseekV32MLAAttention):
         # on short prefill batches.
         self._dense_mha_metadata_layer_name = ""
         self._vllm_config = vllm_config
+        self._local_sparse = local_sparse_provider(vllm_config)
+        if self._local_sparse is not None:
+            self.attn_backend = LocalSparseBackend
         self.loop_step_cache: GlmLoopHCUStepCache | None = None
 
         sections = config.rope_parameters.get("mrope_section")
@@ -147,6 +151,13 @@ class GlmLoopHCUAttention(DeepseekV32MLAAttention):
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
         q_for_attn = self._build_q_for_attn(ql_nope, mqa_q, num_actual)
+        if self._local_sparse is not None:
+            attn_out, _ = local_attention(
+                self._local_sparse, q_for_attn, kv_cache, self.topk_indices_buffer[:num_actual],
+                attn_metadata, self, self,
+            )
+            self._compute_uv_out(attn_out, output, num_actual)
+            return
         attn_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
             q_for_attn, kv_cache, attn_metadata, self
         )
@@ -398,6 +409,23 @@ class GlmLoopHCULaterCycleAttention(GlmLoopHCUAttention):
 
         prefix_topk = self.topk_indices_buffer[:num_actual]
         window_topk = self._step_window_indices(attn_metadata)
+
+        if self._local_sparse is not None:
+            prefix_out, prefix_lse = local_attention(
+                self._local_sparse, q, source_kv_cache, prefix_topk, source_metadata,
+                self, source_layer,
+            )
+            window_out, window_lse = local_attention(
+                self._local_sparse, q, self.kv_cache, window_topk, attn_metadata,
+                self, self,
+            )
+            merged = torch.empty_like(prefix_out)
+            merge_attn_states(
+                merged, prefix_out, prefix_lse.T.contiguous(),
+                window_out, window_lse.T.contiguous(),
+            )
+            self._compute_uv_out(merged, output, num_actual)
+            return
 
         if (
             self._use_fused_dual_fp8

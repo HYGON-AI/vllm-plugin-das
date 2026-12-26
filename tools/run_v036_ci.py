@@ -51,6 +51,7 @@ HY4_GFX938_TESTS = ('tests/models/hy_v4/test_flash_dfly_expanded_query.py',
 INT8_DEVICE_TESTS = ('tests/vllm036/test_aiter_int8_public_hcu.py',
                     'tests/vllm036/test_aiter_int8_ct_graph_hcu.py')
 ATTENTION_DEVICE_TESTS = ('tests/vllm036/test_paged_attention_hcu.py',
+                          'tests/vllm036/test_glm_loop_sparse_hcu.py',
                           'tests/vllm036/test_e4m3_attention_hcu.py',
                           'tests/vllm036/test_qwen4_qsa_hcu.py')
 QWEN_DEVICE_TESTS = ('tests/vllm036/test_gdn_prefill_hcu.py',
