@@ -24,12 +24,12 @@ def test_native_constructor_code_and_globals_are_retained():
     assert attention._BOUND_INIT.__globals__["Indexer"] is attention.HYV4SnapshotIndexer
     assert model.HYV4StandardModel.forward is native_model.HYV4Model.forward
     assert (
-        model._BOUND_DECODER_INIT.__code__
+        model.HYV4StandardDecoderLayer.__init__.__code__
         is native_model.HYV4DecoderLayer.__init__.__code__
     )
     assert (
-        native_model.HYV4DecoderLayer.__init__.__globals__["HYV4MLAAttention"]
-        is native_attention.HYV4MLAAttention
+        native_model.HYV4DecoderLayer.attention_cls
+        is native_model.HYV4MLAAttention
     )
 
 

@@ -582,7 +582,7 @@ def test_tensorizer_load_model_refuses_static_eplb(chain, monkeypatch, tmp_path,
     cfg.model_config.dtype = torch.float32
     cfg.model_config.quantization = 'hcu_dsv41_channel_fp8'
     cfg.kernel_config.moe_backend = 'deep_gemm_mega_moe'
-    cfg.load_config = NS(load_format='tensorizer', model_loader_extra_config={
+    cfg.load_config = NS(device=None, load_format='tensorizer', model_loader_extra_config={
         'tensorizer_config': {'tensorizer_uri': str(weights), 'vllm_tensorized': snapshot == 'legacy'}})
     monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'native')
     monkeypatch.setenv('VLLM_HCU_DSV41_PCP_ATTENTION', '1')
@@ -703,7 +703,7 @@ def test_fp4_static_namespaces_preserve_native_and_swa(chain, monkeypatch):
     assert runtime.validate_config(cfg)
     namespace = models._FP4_EPLB_DECODER_INIT.__globals__
     assert namespace['DeepseekV4MoE'] is models.HcuV41EplbMoE
-    assert namespace['Engram'] is models.HcuV41PcpEngram
+    assert namespace['RocmEngram'] is models.HcuV41PcpEngram
     assert namespace['_select_dsv4_attn_cls'](cfg) is fp4_indexer.Fp4PcpAttention
     assert models._FP4_EPLB_BACKBONE_INIT.__globals__['DeepseekV4DecoderLayer'] is (
         models.HcuV41Fp4EplbDecoderLayer)

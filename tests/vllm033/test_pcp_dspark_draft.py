@@ -20,7 +20,10 @@ from test_pcp_dspark import config
 
 
 def native_draft_config(*, target_fixed_ht=False):
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
     cfg = config()
+    cfg.speculative_config.speculator_config = object.__new__(DSparkSpeculatorConfig)
+    cfg.speculative_config.draft_decode_context_parallel_size = 1
     cfg.load_config = NS(load_format="safetensors")
     cfg.additional_config[HT_FIXED_CAPACITY_KEY] = target_fixed_ht
     cfg.parallel_config = ParallelConfig(

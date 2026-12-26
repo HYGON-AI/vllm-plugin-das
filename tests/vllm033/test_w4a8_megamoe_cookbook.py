@@ -112,6 +112,7 @@ def test_megamoe_packed_checkpoint_fanout_uses_native_loader(chain, monkeypatch,
 
     experts = RoutedExperts.__new__(RoutedExperts)
     torch.nn.Module.__init__(experts)
+    experts.shared_expert_online_loader = None
     experts.quant_config = NS(get_name=lambda: "hcu_dsv41_ct_w4a8")
     method = w4.HcuDSV41W4A8MegaMoEMethod.__new__(w4.HcuDSV41W4A8MegaMoEMethod)
     method.moe_kernel = None
@@ -240,6 +241,7 @@ def test_forward_pool_reserves_workspace_and_releases_segments(
     def batch(tokens, prompt_len=None, *, embeds=False):
         length = tokens if prompt_len is None else prompt_len
         request = NewRequestData(
+            prefill_token_ids=None,
             req_id="req", prompt_token_ids=None if embeds else [0] * length,
             prompt_embeds=torch.empty(length, 1, device="meta") if embeds else None,
             mm_features=[], sampling_params=None, pooling_params=None,

@@ -40,6 +40,7 @@ def test_ct_static_eplb_rejects_ep_weight_filter(chain, monkeypatch):
 def make_experts(rank):
     experts = RoutedExperts.__new__(RoutedExperts)
     torch.nn.Module.__init__(experts)
+    experts.shared_expert_online_loader = None
     experts.quant_config = NS(get_name=lambda: 'hcu_dsv41_ct_w4a8')
     method = HcuCTW4A8MoEMethod.__new__(HcuCTW4A8MoEMethod)
     method.moe_kernel = None

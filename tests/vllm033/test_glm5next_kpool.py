@@ -480,3 +480,17 @@ def test_core_shuffled_paged_logits_match_unpacked_keys(page):
     expected = (scores * weights).sum(1) * scales.flip(0).reshape(-1)
     torch.testing.assert_close(logits[0, :length], expected[:length])
     assert torch.isneginf(logits[0, length:]).all()
+
+
+def test_gfx938_fp8_pooled_tp4_keeps_pd_separate(config, monkeypatch):
+    monkeypatch.setattr(owner, '_device_architecture', lambda: 'gfx938')
+    assert not owner._eligible(config)
+    config.parallel_config.tensor_parallel_size = 4
+    assert not owner._eligible(config)
+    config.model_config.quantization = 'fp8'
+    assert owner._eligible(config)
+    config.kv_transfer_config = NS(kv_role="kv_producer")
+    assert not owner._eligible(config)
+    config.kv_transfer_config = None
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not owner._eligible(config)

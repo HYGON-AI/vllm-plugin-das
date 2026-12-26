@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Owned stock-c440 MLA construction; native forward bodies remain intact."""
+"""Owned v0.36 MLA construction; native forward bodies remain intact."""
 
 import ast
 import hashlib
@@ -62,8 +62,8 @@ _STOCK_INIT = _STOCK_ATTENTION.__init__
 _STOCK_INDEX_FORWARD = _STOCK_INDEXER.forward
 _STOCK_FORWARD = _STOCK_ATTENTION.forward
 _STOCK_INDEX_ATTN = _STOCK_ATTENTION._indexer_and_attn
-_INIT_DIGEST = "afb6c0e49644fc65ee24bee24aad226fcaec98e852aff79ea0ab64f6b2635e59"
-_FORWARD_DIGEST = "a1316a8c8b8be906d2a75ec2d932af468ee8691f5e1e6d8a40a3c8cb6ebdd924"
+_INIT_DIGEST = "fce55430fa3aae8f784befea7602e522a14bd19b26c645e5386a9e140577926c"
+_FORWARD_DIGEST = "d0f04c47c59d053c2c597159adb9ff81fc37f3b7d88a3329d138eb2ca4ee7765"
 _INDEX_DIGEST = "6a7fc73e00814b378de2a404aef423fcba9bfdd1ee8e0c58286cca38eea0345e"
 
 
@@ -175,7 +175,7 @@ class HYV4SnapshotIndexer(_STOCK_INDEXER):
 
 verify_stock_anchor(
     _STOCK_INDEX_ATTN,
-    "08a3306474644f2271c986268896b5d8a89cd78963c32bce44e8df9295ca8479",
+    "1fb1ab33dacd285b77f765eca4d1c0cbee38ddc339778a304d576c12e4a3a09b",
 )
 verify_stock_anchor(_STOCK_FORWARD, _FORWARD_DIGEST)
 verify_stock_anchor(_STOCK_INDEX_FORWARD, _INDEX_DIGEST)

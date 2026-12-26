@@ -373,7 +373,11 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         return super().load_weights(weights)
 
     def process_weights_after_loading(self):
-        super().process_weights_after_loading()
+        # v0.36 finalizes children first. The VL wrapper no longer owns
+        # the text model's hook, even when the static placement is enabled.
+        parent_hook = getattr(super(), 'process_weights_after_loading', None)
+        if parent_hook is not None:
+            parent_hook()
         cfg = getattr(self, '_hcu_static_eplb_config', None)
         if cfg is None:
             return

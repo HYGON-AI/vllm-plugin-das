@@ -5,7 +5,6 @@ from vllm.models.hy_v4.amd import model as native
 from vllm.models.hy_v4.nvidia import mtp
 
 from ..hy4_constructor import bind_constructor
-from ..hy4_indexer_loader import load_indexer_wk
 from .. import hy4_ihc_launch as ihc_launch
 from .. import hy4_dense_fusion as dense_fusion
 from .. import hy4_dp_metadata
@@ -13,13 +12,12 @@ from .. import hy4_fused_routing as fused_routing
 
 
 class HcuHY4CTBackbone(native.HYV4Model):
-    load_weights = bind_constructor(native.HYV4Model.load_weights,
-        {'_try_load_fp8_indexer_wk': load_indexer_wk})
+    # Core 0.36 stages WK and weights_proj independently before fusion.
+    pass
 
 
 class HcuHY4CTLaunchBackbone(HcuHY4CTBackbone):
-    __init__ = bind_constructor(native.HYV4Model.__init__,
-                               {'HYV4DecoderLayer': ihc_launch.TunedDecoder})
+    decoder_layer_cls = ihc_launch.TunedDecoder
 
 
 def make_ct_backbone(*, vllm_config, prefix=''):
@@ -48,8 +46,7 @@ def make_ct_predictor(*, vllm_config, prefix=''):
 
 
 class HcuHY4CTForCausalLM(native.HYV4ForCausalLM):
-    __init__ = bind_constructor(native.HYV4ForCausalLM.__init__,
-                               {'HYV4Model': make_ct_backbone})
+    model_cls = staticmethod(make_ct_backbone)
 
     def load_weights(self, weights):
         from .hy4_standard.weight_utils import filter_target_weights
@@ -59,5 +56,3 @@ class HcuHY4CTForCausalLM(native.HYV4ForCausalLM):
 class HcuHY4CTMTP(mtp.HYV4MTP):
     __init__ = bind_constructor(mtp.HYV4MTP.__init__,
                                {'HYV4MultiTokenPredictor': make_ct_predictor})
-    load_weights = bind_constructor(mtp.HYV4MTP.load_weights,
-        {'_try_load_fp8_indexer_wk': load_indexer_wk})

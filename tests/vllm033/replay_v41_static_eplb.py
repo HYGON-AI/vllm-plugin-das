@@ -581,17 +581,16 @@ def dummy_deployment_binds_before_routing():
         torch.nn.Module.__init__(outer)
         outer._hcu_static_eplb_config = config
         group = NS(device_group=NS(rank=lambda: 1, size=lambda: EP_SIZE))
-        with (patch.object(models.native_vl.DeepseekV41ForCausalLM,
-                           'process_weights_after_loading', lambda self: None),
-              patch('vllm.model_executor.models.interfaces.get_mixture_of_experts_model',
+        from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+        with (patch('vllm.model_executor.models.interfaces.get_mixture_of_experts_model',
                     return_value=model),
               patch('vllm.model_executor.layers.fused_moe.routed_experts.RoutedExperts', NS),
               patch.object(runtime, 'resolve_model_key', return_value=MODEL_KEY),
               patch('vllm.distributed.get_ep_group', return_value=group),
               patch('vllm.distributed.get_node_count', return_value=1)):
-            outer.process_weights_after_loading()
+            finalize_model_weights(outer)
             plan = getattr(model, runtime._PLAN_ATTR)
-            outer.process_weights_after_loading()
+            finalize_model_weights(outer)
             assert getattr(model, runtime._PLAN_ATTR) is plan
         assert outer._hcu_static_eplb_session is None
         for index, layer in enumerate(model.layers):

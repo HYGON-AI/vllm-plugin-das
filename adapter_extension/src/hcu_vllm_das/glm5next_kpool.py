@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Use Core's pooled GLM indexer on gfx936 without advertising CDNA support."""
+"""Use Core's pooled GLM indexer on HCU without advertising CDNA support."""
 from copy import copy
 from dataclasses import replace
 from functools import partial
@@ -24,6 +24,15 @@ def _eligible(cfg):
     model = cfg.model_config
     text = model.hf_text_config
     p = cfg.parallel_config
+    arch = _device_architecture()
+    # Dedicated P/D kernels own their cache layout. Only use the regular
+    # upstream pooled path on the matching unpartitioned TP configuration.
+    if arch == 'gfx938':
+        if (p.tensor_parallel_size != 4 or getattr(cfg, 'kv_transfer_config', None) is not None
+                or getattr(model, 'quantization', None) != 'fp8'):
+            return False
+    elif arch != 'gfx936' or p.tensor_parallel_size != 8:
+        return False
     return (
         getattr(text, "model_type", None) == "glm5_next_text"
         and text.index_kpool == 4 and text.index_kpool_compress
@@ -31,10 +40,8 @@ def _eligible(cfg):
         and text.index_topk == 2048 and model.dtype == torch.bfloat16
         # Core sizes the pooled index from max_pool_len, including long
         # contexts. The unpooled HIP entry requires global AITER even here.
-        and p.tensor_parallel_size == 8
         and p.data_parallel_size == p.pipeline_parallel_size == 1
         and p.prefill_context_parallel_size == p.decode_context_parallel_size == 1
-        and _device_architecture() == "gfx936"
         and not native.rocm_aiter_ops.is_enabled()
     )
 
@@ -259,7 +266,7 @@ class HcuGlm5NextKpool(native.SparseAttnIndexerKpool):
         )
         if self._hcu_kpool:
             _require_shuffle_decode()
-            logger.info_once("HCU gfx936 GLM5Next using Core FP8 Kpool indexer")
+            logger.info_once("HCU %s GLM5Next using Core FP8 Kpool indexer", _device_architecture())
 
     def forward_hip(self, hidden_states, q_quant, k, weights, *, gate_score=None,
                     compress_ape=None, index_kpool=1, positions=None):

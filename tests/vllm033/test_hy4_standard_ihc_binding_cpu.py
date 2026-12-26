@@ -30,10 +30,13 @@ def test_standard_target_composes_ihc_policy(monkeypatch, eager, selected, expec
     monkeypatch.setattr(model, "require_execution_mode", lambda cfg: None)
     monkeypatch.setattr(pd_runtime, "runtime_role", lambda cfg: None)
     monkeypatch.setattr(ihc, "selected", lambda cfg: selected)
-    monkeypatch.setattr(model, "_BOUND_MODEL_INIT",
-                        lambda self, **kw: calls.append(("native", kw)))
-    monkeypatch.setattr(model, "_BOUND_TUNED_MODEL_INIT",
-                        lambda self, **kw: calls.append(("tuned", kw)), raising=False)
+    def native_init(self, **kw):
+        choices = {model.HYV4StandardDecoderLayer: 'native',
+                   model.HYV4StandardTunedDecoderLayer: 'tuned'}
+        calls.append((choices[self.decoder_layer_cls], kw))
+        self.dfly_enabled = kw['vllm_config'].speculative_config.method == 'dfly'
+
+    monkeypatch.setattr(native_model.HYV4Model, "__init__", native_init)
     instance = model.HYV4StandardModel.__new__(model.HYV4StandardModel)
     model.HYV4StandardModel.__init__(instance, vllm_config=cfg, prefix="language_model")
     assert calls == [(expected, {"vllm_config": cfg, "prefix": "language_model"})]
@@ -45,12 +48,11 @@ def test_standard_tuned_decoder_keeps_attention_and_native_owners():
 
     decoder = model.HYV4StandardTunedDecoderLayer
     assert decoder.__init__.__code__ is model._STOCK_DECODER_INIT.__code__
-    assert decoder.__init__.__globals__["HYV4MLAAttention"] is attention.HYV4StandardAttention
+    assert decoder.attention_cls is attention.HYV4StandardAttention
     assert decoder.__init__.__globals__["HYV4HCLayer"] is ihc.TunedHCLayer
     assert decoder._forward_ihc is ihc.TunedDecoder._forward_ihc
     assert decoder.forward is native_model.HYV4DecoderLayer.forward
-    assert (model.raw_constructor(model._BOUND_TUNED_MODEL_INIT).__globals__["HYV4DecoderLayer"]
-            is decoder)
+    assert model.HYV4StandardModel.tuned_decoder_layer_cls is decoder
     assert model._STOCK_DECODER_INIT.__globals__["HYV4HCLayer"] is ihc.hc.HYV4HCLayer
     model.check_stock_model_anchors()
 
@@ -59,8 +61,7 @@ def test_static_tuned_constructor_keeps_the_static_moe_owner():
     from hcu_vllm_das.models import hy4_static
     from hcu_vllm_das.models.hy4_standard import static
 
-    constructor = static.HYV4StandardStaticModel.__init__.__globals__["_BOUND_TUNED_MODEL_INIT"]
-    decoder = model.raw_constructor(constructor).__globals__["HYV4DecoderLayer"]
+    decoder = static.HYV4StandardStaticModel.tuned_decoder_layer_cls
     assert decoder.__init__.__globals__["HYV4MoEFused"] is hy4_static.HcuHY4StaticMoE
 
 
@@ -70,8 +71,7 @@ def test_static_tuned_decoder_constructs_a_real_static_moe_leaf(monkeypatch):
     from hcu_vllm_das.models import hy4_static
     from hcu_vllm_das.models.hy4_standard import static
 
-    constructor = static.HYV4StandardStaticModel.__init__.__globals__["_BOUND_TUNED_MODEL_INIT"]
-    decoder = model.raw_constructor(constructor).__globals__["HYV4DecoderLayer"]
+    decoder = static.HYV4StandardStaticModel.tuned_decoder_layer_cls
     ordinary_moe = decoder.__init__.__globals__["HYV4MoEFused"]
     calls = []
 
