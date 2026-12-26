@@ -114,6 +114,7 @@ def test_ct_quantization_follows_published_role(publication, monkeypatch, role_n
     model = cfg.model_config
     model.quantization = requested
     model.model_arch_config = S(quantization_config=schema())
+    model.quantization_config = None
     core.ModelConfig._verify_quantization(model)
     assert model.quantization == ('compressed-tensors' if role else fp8.NAME)
     if role:

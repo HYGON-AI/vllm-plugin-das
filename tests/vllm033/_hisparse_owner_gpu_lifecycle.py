@@ -6,7 +6,7 @@ The marked CI entry runs this complete suite in a fresh interpreter on its
 single assigned device. Standalone HCU_OWNER_GPU_LIFECYCLE=1 retains the
 original physical-GPU2/PCI binding. Neither route enables itself by default.
 
-Actual Core033 runtime/group TYPES are allocated with __new__, not __init__.
+Actual Core036 runtime/group TYPES are allocated with __new__, not __init__.
 Real Torch HIP tensors, streams, events and ORIGINAL Core reset are used. No
 Core method or stream/event is replaced. Reader-private copy streams require an
 explicit caller join: the provider promises quiescent lifecycle, not auto drain.
@@ -152,8 +152,8 @@ def original_reset_trace(core, owner, caller, label):
     """Observe original Python call frames, never wrap/replace a Core method."""
     reset_code = core.HiSparseRuntime.reset_hot_state.__code__
     wait_code = torch.cuda.Stream.wait_stream.__code__
-    record = dict(label=label, caller=int(caller.cuda_stream),
-                  owner_copy=int(owner.index_group.copy_stream.cuda_stream),
+    record = dict(label=label, caller=int(caller.stream_id),
+                  owner_copy=int(owner.index_group.copy_stream.stream_id),
                   calls=[], waits=[])
     depth = 0
     previous = sys.getprofile()
@@ -163,12 +163,21 @@ def original_reset_trace(core, owner, caller, label):
             if event == "call":
                 depth += 1
                 record["calls"].append(dict(self_is_owner=frame.f_locals["self"] is owner,
-                                            current=int(torch.cuda.current_stream().cuda_stream)))
+                                            current=int(torch.cuda.current_stream().stream_id)))
             elif event == "return":
                 depth -= 1
+        # torch.accelerator.current_stream() returns the native torch.Stream.
+        # Its first wait is implemented in C. Check the actual receiver and
+        # inspect the two objects in Core's reset frame at the C call.
+        if (frame.f_code is reset_code and event == "c_call"
+                and getattr(arg, "__name__", "") == "wait_stream"):
+            stream = arg.__self__
+            assert stream is frame.f_locals["compute_stream"]
+            record["waits"].append([int(stream.stream_id),
+                                    int(frame.f_locals["group"].copy_stream.stream_id)])
         if depth and event == "call" and frame.f_code is wait_code:
-            record["waits"].append([int(frame.f_locals["self"].cuda_stream),
-                                    int(frame.f_locals["stream"].cuda_stream)])
+            record["waits"].append([int(frame.f_locals["self"].stream_id),
+                                    int(frame.f_locals["stream"].stream_id)])
         if previous is not None:
             previous(frame, event, arg)
     sys.setprofile(observe)
@@ -177,7 +186,7 @@ def original_reset_trace(core, owner, caller, label):
     finally:
         sys.setprofile(previous)
         TRACE_RECORDS.append(record)
-    assert record["calls"] == [dict(self_is_owner=True, current=int(caller.cuda_stream))]
+    assert record["calls"] == [dict(self_is_owner=True, current=int(caller.stream_id))]
     assert record["waits"] == [[record["caller"], record["owner_copy"]],
                                [record["owner_copy"], record["caller"]]]
     assert caller != torch.cuda.default_stream(owner.device)

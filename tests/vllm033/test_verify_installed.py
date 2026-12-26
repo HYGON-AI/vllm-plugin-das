@@ -91,7 +91,7 @@ def installed_fixture(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             "vllm",
             "0.36.0+rocm723",
             site,
-            ["vllm/__init__.py", "vllm/model_executor/layers/fused_moe/oracle/int8.py", "vllm-0.33.0.dist-info/RECORD"],
+            ["vllm/__init__.py", "vllm/model_executor/layers/fused_moe/oracle/int8.py", "vllm-0.36.0.dist-info/RECORD"],
         ),
         "sgl-kernel": FakeDistribution(
             "sgl-kernel",
@@ -113,7 +113,7 @@ def installed_fixture(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
                 "hcu_vllm_das/moe/__init__.py",
                 "hcu_vllm_das/moe/fused_moe_aiter.py",
                 "hcu_vllm_das/moe/int8_oracle.py",
-                "hcu_vllm_das_plugin-0.33.0.dist-info/RECORD",
+                "hcu_vllm_das_plugin-0.36.0.dist-info/RECORD",
             ],
         ),
     }

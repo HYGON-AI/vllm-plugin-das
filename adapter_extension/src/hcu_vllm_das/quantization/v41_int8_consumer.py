@@ -55,7 +55,7 @@ _INT8_IMPL = reviewed_function(
     sources.INT8_IMPL_SOURCE,
 )
 _HCU_BRIDGE = 'hcu_adapter.bridges.vllm_scaled_mm'
-_TRITON_SOURCE = '265db419551558ac5e50b310dea0dee6f04c70aca7681242296f7e857b4c0e9d'
+_TRITON_SOURCE = '133288d01423772bbe713c54a582674bfe7a04d1aed1b25e9862ac30f466adc8'
 
 
 @lru_cache(maxsize=2)
@@ -65,7 +65,7 @@ def _reviewed_scaled_mm(fn):
     # The adapter can install its bridge after this module was imported.
     # Validate its fallback too, so a wrapped provider cannot inherit trust.
     if (fn.__module__ != _HCU_BRIDGE
-            or not source_matches(fn, '9b8e12debb88eb0d1c8b2f65c27d086d4054f2cd3fa5e4e0bfcefd66248e8423')):
+            or not source_matches(fn, '5b24a5e56181d5c2b12d25523994629ae2dbff7e90c381e77f6f3cb0076b750d')):
         return False
     return source_matches(getclosurevars(fn).nonlocals.get('original'), _TRITON_SOURCE)
 
@@ -151,6 +151,7 @@ def native_channel_int8_consumer(layer, *, allow_hcu_linear=False) -> bool:
         and not getattr(scheme, 'is_static_input_scheme', True)
         and getattr(scheme, 'input_symmetric', False)
         and type(kernel) is TritonInt8LinearKernel
+        and getattr(getattr(kernel, 'config', None), 'input_symmetric', False)
         and original_method(kernel, 'apply_weights', _KERNEL_APPLY)
         and original_method(kernel, '_get_layer_params', _KERNEL_PARAMS)
         and type(names) in (list, tuple) and tuple(names) == _CHANNEL_PARAMS

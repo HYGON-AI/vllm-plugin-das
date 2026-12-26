@@ -85,18 +85,24 @@ def test_core_filters_full_decode_candidates(mode, requests, query_len, largest)
     capacity = requests * query_len
     manager = CudaGraphManager.__new__(CudaGraphManager)
     manager.compilation_config = SimpleNamespace(
-        cudagraph_capture_sizes=[query_len, capacity, largest], max_cudagraph_capture_size=largest,
+        prefill_cudagraph_capture_token_sizes=[query_len, capacity, largest],
+        max_cudagraph_capture_size=largest, max_decode_cudagraph_capture_tokens=None,
+        decode_cudagraph_capture_request_sizes=[1, requests, requests + 1],
     )
     manager.cudagraph_mode = mode
     manager.max_num_reqs = requests
     manager.decode_query_len = query_len
+    manager.decode_max_reqs = {query_len: requests}
+    manager.decode_request_sizes = None
     manager.varlen_decode = False
     manager.lora_capture_cases = [0]
     manager.ubatch_runner = None
     manager.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=4096),
         speculative_config=None, cache_config=SimpleNamespace(use_kda_recoverssm=False),
     )
     manager._capture_descs = {}
+    manager._decode_descs = {}
     manager._candidates = {}
     manager._init_candidates()
     full = manager._capture_descs[CUDAGraphMode.FULL]
@@ -349,12 +355,24 @@ def test_auto_rejects_cleanup_abi_without_dispatch_topk():
                                          clean_before_dispatch=True)
 
 
+@pytest.fixture
+def packed_worker(monkeypatch):
+    from hcu_adapter.bridges.vllm_model_load import POST_MODEL_LOAD_WORKER
+    from vllm import config
+
+    cfg = SimpleNamespace(parallel_config=SimpleNamespace(
+        worker_cls=POST_MODEL_LOAD_WORKER, distributed_executor_backend="mp",
+        enable_elastic_ep=False,
+    ))
+    monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: cfg)
+
+
 @pytest.mark.parametrize("requested,effective", [
     ("round_robin", "round_robin"),
     ("round_robin", "linear"),
     ("linear", "round_robin"),
 ])
-def test_channel_fp8_auto_rejects_non_linear_placement_before_prepare(requested, effective):
+def test_channel_fp8_auto_rejects_non_linear_placement_before_prepare(requested, effective, packed_worker):
     from hcu_vllm_das.quantization.channel_fp8_moe import HcuDSV41ChannelFP8MoEMethod
 
     config = SimpleNamespace(parallel_config=SimpleNamespace(expert_placement_strategy=requested))
@@ -368,7 +386,7 @@ def test_channel_fp8_auto_rejects_non_linear_placement_before_prepare(requested,
 @pytest.mark.parametrize("inplace", [False, True])
 @pytest.mark.parametrize("tokens", [None, 5, 7])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY])
-def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monkeypatch, tokens, mode, inplace):
+def test_auto_build_preserves_unswizzled_channel_scales_for_both_delegates(monkeypatch, tokens, mode, inplace, packed_worker):
     import torch
     from vllm.model_executor.layers.fused_moe.config import (
         FusedMoEConfig, FusedMoEParallelConfig,

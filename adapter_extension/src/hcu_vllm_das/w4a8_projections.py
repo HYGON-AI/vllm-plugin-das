@@ -245,10 +245,13 @@ def install_sglang_triton_scaled_mm():
     expected = ("a", "b", "scale_a", "scale_b", "out_dtype", "bias", "best_config")
     if tuple(inspect.signature(vendor).parameters) != expected:
         raise ValueError("LightOp triton_scaled_mm ABI changed: %s" % (inspect.signature(vendor),))
+    from hcu_adapter.bridges.vllm_scaled_mm import requires_native_scaled_mm
+
     original = module.triton_scaled_mm
+    corrections = tuple(inspect.signature(original).parameters)[6:]
 
     def routed(input, weight, scale_a, scale_b, out_dtype, bias=None, *args, **kwargs):
-        if args or kwargs or not _is_sglang_int8_scaled_mm_contract(
+        if requires_native_scaled_mm(corrections, args, kwargs) or not _is_sglang_int8_scaled_mm_contract(
                 input, weight, scale_a, scale_b):
             return original(input, weight, scale_a, scale_b, out_dtype, bias, *args, **kwargs)
         return vendor(input, weight, scale_a, scale_b, out_dtype, bias, None)

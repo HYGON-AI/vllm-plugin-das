@@ -50,13 +50,19 @@ def tick(loop):
     loop.call_later(0.002, tick, loop)
 
 
+def SendBlockMeta(req_id, transfer_id, blocks, event):
+    meta = send_meta(req_id)
+    meta.transfer_id, meta.local_block_ids, meta.ready = transfer_id, blocks, event
+    return meta
+
+
 class CoreWorker:
     """Only the surrounding caller protocol. The offline replay can bind pinned Core."""
 
     async def record_send_reqs(self, meta):
         for name, (_, ids) in meta.reqs_to_send.items():
             if not ids:
-                self.reqs_need_send.setdefault(name, send_meta(name))
+                self.reqs_need_send.setdefault(name, SendBlockMeta(name, name, [], asyncio.Event()))
             else:
                 send = self.reqs_need_send[name]
                 send.local_block_ids = ids
@@ -64,6 +70,10 @@ class CoreWorker:
                 send.ready.set()
         for name in meta.reqs_not_processed:
             assert not self.reqs_need_send.pop(name).ready.is_set()
+
+    def get_finished(self):
+        sending, self.finished_sending_reqs = self.finished_sending_reqs, set()
+        return sending or None, None
 
     async def fetch_finished_sending_reqs(self):
         for name, send in list(self.reqs_need_send.items()):
@@ -75,6 +85,7 @@ class CoreWorker:
 
 
 def worker_fixture():
+    from hcu_adapter.infra.native_namespace import bind_native
     clock = NS(monotonic=Mock(return_value=0))
     envs = NS(VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=480)
     core = NS(MooncakeConnectorWorker=CoreWorker, NULL_BLOCK_ID=0)
@@ -82,7 +93,8 @@ def worker_fixture():
     fence = load_definitions('mooncake_write_grant', {'Registration'}, threading=threading, count=count)
     module = load_definitions('mooncake_layer_split', {
         'OwnerWorker', 'PeerRegions', '_GrantState', '_as_int64_block_array', '_build_owner_transfer_params_sync',
-    }, core=core, torch=NS(cuda=cuda), time=clock, envs=envs, asyncio=asyncio,
+    }, core=core, bind_native=bind_native, OwnerSendBlockMeta=SendBlockMeta,
+       torch=NS(cuda=cuda), time=clock, envs=envs, asyncio=asyncio,
        copy=copy, threading=threading, SEEDED_TRANSFER_PREFIX='seed:', fence=fence, Enum=Enum, auto=auto)
     worker = object.__new__(module.OwnerWorker)
     worker._registration = fence.Registration()
@@ -166,7 +178,9 @@ class FenceTests(unittest.TestCase):
         self.assertIsInstance(self.worker._tra170_send_error, LookupError)
 
     def test_poll_error_is_sticky(self):
-        self.worker.fetch_finished_sending_reqs = AsyncMock(side_effect=ValueError('poll'))
+        failure = patch.object(CoreWorker, "get_finished", side_effect=ValueError("poll"))
+        failure.start()
+        self.addCleanup(failure.stop)
         with self.assertRaisesRegex(RuntimeError, 'restart required'):
             self.worker.get_finished()
         with self.assertRaisesRegex(RuntimeError, 'restart required'):
@@ -445,7 +459,7 @@ class PrefetchTests(unittest.TestCase):
         self.module = load_definitions('v41_engram', {
             'HcuV41PcpEngram', '_engram_prefetch_streams', '_engram_prefetch_events',
             '_engram_prefetch_stream', '_wait_prefetch', '_drain_prefetch',
-        }, native=NS(Engram=NativeEngram, _engram_lookup_thresholds=lambda dev: (None, None)), weakref=weakref, torch=NS(cuda=cuda, int32='int32'),
+        }, RocmEngram=NativeEngram, native=NS(Engram=NativeEngram, _engram_lookup_thresholds=lambda dev: (None, None)), weakref=weakref, torch=NS(cuda=cuda, int32='int32'),
             _embedding_factory=lambda: None, get_pcp_group=Mock(return_value=self.group),
             active_prefill_pages=object, logger=Mock(),
             get_forward_context=lambda: NS(batch_descriptor=NS(num_tokens=1)))

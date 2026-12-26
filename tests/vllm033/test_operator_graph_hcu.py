@@ -160,7 +160,7 @@ def test_installed_operator_on_off_graph_replay_uses_expected_paths() -> None:
 
     for report in (optimized, official):
         version = Version(report["vllm_version"])
-        assert version.epoch == 0 and version.release[:2] == (0, 33)
+        assert version.epoch == 0 and version.release[:2] == (0, 36)
         assert "site-packages/vllm/__init__.py" in report["vllm_file"]
         assert "site-packages/hcu_vllm_das/rms_norm.py" in report["plugin_file"]
         assert report["platform"] == "hcu_adapter.bridges.vllm.HcuPlatform"

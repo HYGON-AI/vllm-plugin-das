@@ -51,7 +51,7 @@ def test_live_glm_nn_reload_preserves_changed_input_graph(exporter, tmp_path):
             "projection.bias": torch.randn(24, dtype=torch.bfloat16) / 8,
         }
         save_file(checkpoint, filename)
-        loader.load_weights(model, SimpleNamespace(model=str(tmp_path), model_weights=None))
+        loader.load_weights(model, SimpleNamespace(model=str(tmp_path), model_weights=None, revision=None))
         assert model.projection.weight is weight
         assert weight.untyped_storage() is storage
         assert (weight.data_ptr(), weight.stride()) == (pointer, stride)

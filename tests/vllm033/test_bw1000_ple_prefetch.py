@@ -73,8 +73,10 @@ def setup(monkeypatch):
     owner = NS(ple_embedding=emb)
     ctx = NS(no_compile_layers={"ple": owner}, cudagraph_runtime_mode=p.CUDAGraphMode.NONE)
     monkeypatch.setattr(p, "get_forward_context", lambda: ctx)
-    monkeypatch.setattr(p.ple_layer, "qwen4_exp_amd_ple_ngram_ids",
-                        lambda x, starts, context, ids, name: ids.copy_(x[:, None]))
+    emb.layer_multipliers = emb.ngram_heads_vocab_sizes = emb.ngram_heads_offsets = None
+    emb.eos_token_id, emb.heads_per_ngram = 2, 1
+    monkeypatch.setattr(p.ple_layer, "ple_ngram_ids",
+                        lambda **kw: kw["input_ids"][:, None].expand(-1, emb.ngram_heads))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: NS(gcnArchName="gfx936"))
     backbone = NS(start_layer=0, end_layer=2, layers=[Previous(events), NS(ple=owner)])

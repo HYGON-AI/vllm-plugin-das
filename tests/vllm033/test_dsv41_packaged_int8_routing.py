@@ -201,6 +201,7 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     scheme.input_symmetric = True
     kernel_cls = consumer.TritonInt8LinearKernel
     kernel = kernel_cls.__new__(kernel_cls)
+    kernel.config = NS(input_symmetric=True)
     kernel.layer_param_names = ['weight', 'weight_scale', 'input_scale', 'input_zero_point', 'azp_adj']
     scheme.kernel = kernel
     w1 = make_cuda(torch.empty((129280, 256), dtype=torch.bfloat16))
@@ -242,6 +243,14 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     hidden = make_cuda(torch.empty((6, 5120), dtype=torch.bfloat16))
 
     monkeypatch.delenv(routes._SGLANG_WOA_ENV, raising=False)
+    # Native 0.36 AMD models own a fused chain. Exercise the fallback
+    # separately on a head without that hook or recurrent state.
+    assert callable(model.sample_markov_chain)
+    assert admission.supported(model, spec, 2, hidden) is False
+    monkeypatch.setattr(model, "sample_markov_chain", None)
+    with monkeypatch.context() as mp:
+        mp.setattr(model, "has_recurrent_markov_head", True, raising=False)
+        assert admission.supported(model, spec, 2, hidden) is False
     assert admission.supported(model, spec, 2, hidden) is True
     assert admission.qualify_markov(model, spec) is True
 
@@ -418,7 +427,7 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     for target, name in (
         (model, 'markov_embed'), (model, 'markov_bias'),
         (model, 'map_draft_to_target'), (spec, '_sample_logits'),
-        (spec, '_maybe_predict_acceptance'), (spec, '_sample_sequential'),
+        (spec, '_sample_markov_chain'), (spec, '_markov_step'), (spec, '_sample_sequential'),
     ):
         # Even a previously qualified model can inherit a replacement from
         # the native class. Neither qualification nor sampling may bypass it.
@@ -440,7 +449,7 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
         assert not admission.supported(model, spec, 2, hidden)
     from types import MethodType
     probe = NS(**vars(spec))
-    for name in ('_sample_logits', '_maybe_predict_acceptance', '_sample_sequential'):
+    for name in ('_sample_logits', '_sample_markov_chain', '_markov_step', '_sample_sequential'):
         setattr(probe, name, MethodType(getattr(NativeSpec, name), probe))
     assert admission.supported(model, probe, 2, hidden, require_qualification=False)
     probe._sample_logits = spec._sample_logits
@@ -492,6 +501,7 @@ def wo_b_case(monkeypatch):
     kernel_obj = scaled_mm_triton.TritonInt8LinearKernel.__new__(
         scaled_mm_triton.TritonInt8LinearKernel
     )
+    kernel_obj.config = NS(input_symmetric=True)
     kernel_obj.layer_param_names = (
         'weight', 'weight_scale', 'input_scale', 'input_zero_point', 'azp_adj'
     )
@@ -789,7 +799,7 @@ def test_wo_b_bypass_respects_global_hooks_and_consumer_identity(wo_b_case, monk
     # 7. Patched quant_method.apply -> must fall back.
     events.clear()
     with monkeypatch.context() as mp:
-        mp.setitem(wo_b.quant_method.__dict__, 'apply', lambda *a: events.append('custom_apply') or 'apply_custom')
+        mp.setitem(wo_b.quant_method.__dict__, 'apply', lambda *a, **kw: events.append('custom_apply') or 'apply_custom')
         assert grouped._int8_o_proj(owner, x, None) == 'apply_custom'
         assert events == ['grouped', 'custom_apply']
 
@@ -978,6 +988,9 @@ def test_markov_native_loop_projects_once_on_cold_and_warm_streams(monkeypatch, 
               sample_indices=indices, sample_idx_mapping=indices // 3, sample_pos=indices % 3,
               input_buffers=NS(input_ids=torch.arange(2)), _anchor_idx=torch.arange(2),
               use_confidence_head=False, _sample_logits=lambda logits, *_: logits.argmax(-1))
+    spec._fuse_markov_bias = False
+    spec._sample_markov_chain = DSparkSpeculator._sample_markov_chain.__get__(spec)
+    spec._markov_step = DSparkSpeculator._markov_step.__get__(spec)
     DSparkSpeculator._sample_sequential(spec, 2, torch.zeros((6, 5120), dtype=torch.bfloat16))
     assert calls == [(6, 5120)]
     assert len(fused_calls) == int(route is not None)

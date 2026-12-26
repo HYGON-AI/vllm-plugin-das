@@ -721,7 +721,13 @@ class OwnerWorker(core.MooncakeConnectorWorker):
         self._check_sender()
         # v0.36 drains completed requests without waiting on the sender loop.
         # Lease expiry runs separately in the upstream worker.
-        return super().get_finished()
+        try:
+            return super().get_finished()
+        except Exception as exc:
+            # A partial drain cannot be retried without losing completion IDs.
+            if getattr(self, '_tra170_send_error', None) is None:
+                self._tra170_send_error = exc
+            raise RuntimeError('Mooncake completion drain failed, worker restart required') from exc
 
     def _send_done(self, future):
         try:

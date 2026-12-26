@@ -3382,6 +3382,7 @@ def _ple_worker(model, monkeypatch):
     record_metadata_for_reloading(model)
     monkeypatch.setattr(vllm_worker, "_check_optimized_owners", lambda: None)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: None)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     worker = object.__new__(vllm_worker.Worker)
     worker.vllm_config = NS(
@@ -3784,7 +3785,7 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch, kind, defec
     def create(cfg):
         storage.check_ple_owner()
         layer = ple_layer.Qwen4ExpNGramEmbedding(
-            cfg.hf_text_config, 8, 0, 8, "model.layers.0.ple.ple_embedding", "ple",
+            cfg.hf_text_config, 8, 0, 8, "model.layers.0.ple.ple_embedding",
             quant_config=quant, params_dtype=cfg.dtype)
         phases.append(layer.ngram_embedding.weight.device.type)
         return layer

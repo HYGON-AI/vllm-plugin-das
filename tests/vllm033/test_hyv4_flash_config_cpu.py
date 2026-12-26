@@ -20,10 +20,18 @@ import pytest
 ])
 def test_installed_hyv4_flash_config(case):
     script = str(Path(__file__).resolve())
+    from importlib.metadata import distribution
+
+    # A vendor wheel directory may be on a .pth line without being a site
+    # directory itself. Include only installed roots, never the checkout.
+    roots = list(dict.fromkeys([
+        *site.getsitepackages(),
+        *(str(distribution(name).locate_file("")) for name in ("pytest", "torch", "vllm")),
+    ]))
     bootstrap = (
         # A system-site-packages venv installs the Plugin locally but inherits
         # Core and pytest. Preserve that order without running startup hooks.
-        f"import runpy,sys;sys.path.extend({site.getsitepackages()!r});"
+        f"import runpy,sys;sys.path.extend({roots!r});"
         f"sys.argv=[{script!r},{case!r}];"
         f"runpy.run_path({script!r},run_name='__main__')"
     )
@@ -135,6 +143,8 @@ def _scenario(case):
     _activate()
     from hcu_vllm_das.models.hy_v4_flash.configs import HYV4FlashConfig, HYV4FlashVLConfig, SPARSE_ATTENTION
     classes = (HYV4FlashConfig, HYV4FlashVLConfig)
+    from vllm.models.hy_v4_flash import configs as upstream
+    assert classes == (upstream.HYV4FlashConfig, upstream.HYV4FlashVLConfig)
     assert all(CONFIG_MAPPING[key] is cls for key, cls in zip(keys, classes))
     assert HYV4Config.model_type == "hy_v4"
     assert ModelRegistry.models == registry_before  # Metadata capability only.
@@ -221,7 +231,7 @@ def _scenario(case):
         actual = again.text_config if isinstance(again, HYV4FlashVLConfig) else again
         assert actual.hidden_size == 64 and actual.index_topk == 128
         assert actual.layer_types == [SPARSE_ATTENTION, "sliding_attention"]
-        assert actual.flash_w4a8_backend == "disabled"
+        assert getattr(actual, "flash_w4a8_backend", "disabled") == "disabled"
         if isinstance(again, HYV4FlashVLConfig):
             assert again.architectures == ["HYV4FlashVLForConditionalGeneration"]
             assert again.vision_config.out_hidden_size == 64

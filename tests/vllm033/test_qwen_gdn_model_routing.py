@@ -68,7 +68,7 @@ def model_runtime(monkeypatch):
     platform = SimpleNamespace(is_rocm=lambda: True, is_cuda_alike=lambda: True,
         is_cpu=lambda: False, is_xpu=lambda: False, is_tpu=lambda: False,
         is_out_of_tree=lambda: False, current_device=lambda: "cpu",
-        has_device_capability=lambda _: True)
+        has_device_capability=lambda _: True, is_arch_support_pdl=lambda: False)
     log = SimpleNamespace(debug=lambda *a: None, warning_once=lambda *a: None,
                           info_once=lambda *a: None)
     # Execute Core's native IR math without its process-global platform selector.
@@ -140,6 +140,7 @@ def model_runtime(monkeypatch):
             self.quant_config, self.prefix = None, prefix
             self.layer_norm_epsilon, self.activation = 1e-6, "silu"
             self.speculative_config = vllm_config.speculative_config
+            self.cache_config = vllm_config.cache_config
 
         def get_state_dtype(self):
             return torch.bfloat16, torch.float32
@@ -167,12 +168,12 @@ def model_runtime(monkeypatch):
             return CudaTensor(result) if result.ndim == 3 else result
 
     class Metadata(SimpleNamespace):
-        pass
+        convolve_decodes_separately = False
 
     cfg = SimpleNamespace(linear_num_key_heads=8, linear_num_value_heads=16,
         linear_key_head_dim=128, linear_value_head_dim=128, linear_conv_kernel_dim=4)
-    vcfg = SimpleNamespace(speculative_config=None, model_config=SimpleNamespace(dtype=torch.bfloat16),
-        cache_config=SimpleNamespace(mamba_cache_mode="none"), compilation_config=config)
+    vcfg = SimpleNamespace(use_replayssm_trackers=False, speculative_config=None, model_config=SimpleNamespace(dtype=torch.bfloat16),
+        cache_config=SimpleNamespace(mamba_cache_mode="none", enable_prefix_caching=False, use_replayssm=False), compilation_config=config)
     metadata = Metadata(spec_sequence_masks=torch.ones(1, dtype=torch.bool),
         num_decodes=0, num_prefills=0, num_spec_decodes=1, num_actual_tokens=4, num_decode_tokens=0,
         spec_state_indices_tensor=CudaTensor(torch.ones(1, 4, dtype=torch.int32)),
@@ -184,20 +185,22 @@ def model_runtime(monkeypatch):
     core.__dict__.update(namespace)
     core.__dict__.update(torch=TorchProxy(), os=os, envs=envs, GatedDeltaNetAttention=Base,
         ColumnParallelLinear=Linear, RowParallelLinear=Linear, GDNAttentionMetadata=Metadata,
-        RMSNormGated=norm, divide=lambda a,b: a//b, GDN_AITER_TRITON_AVAILABLE=False,
+        RMSNormGated=norm, divide=lambda a,b: a//b, GDN_AITER_TRITON_AVAILABLE=False, GDN_AITER_FUSED_DECODE_AVAILABLE=False,
         ChunkGatedDeltaRule=lambda: SimpleNamespace(gdn_prefill_backend="triton"),
         sharded_weight_loader=lambda *a: None, mamba_v2_sharded_weight_loader=lambda *a: None,
         get_current_vllm_config=lambda: vcfg, _encode_layer_name=lambda p: p,
         supports_fused_mtp_decode=lambda: True, MAX_FUSED_GDN_MTP_TOKENS=8,
         FUSED_GDN_STATE_DTYPES=(torch.float32, torch.bfloat16), is_conv_state_dim_first=lambda: True,
         get_forward_context=lambda: SimpleNamespace(attn_metadata={"model": metadata}))
-    selected = {"__init__", "forward", "forward_hip", "forward_cuda", "_output_projection",
+    selected = {"__init__", "create_conv_proj", "forward", "forward_hip", "forward_cuda", "_output_projection",
         "_fused_gdn_decode_unsupported_reason", "_can_use_fused_gdn_mtp_decode", "_forward_core",
         "_forward_core_fused_norm", "_forward_core_fused_norm_packed",
         "_forward_core_decode_spec_fused_norm", "_forward_core_decode_spec_post_conv_fused_norm"}
     qwen = _load_class(_source("model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py"),
                        "QwenGatedDeltaNetAttention", core.__dict__, selected)
     qwen.maybe_disable_tp = staticmethod(lambda _: False)
+    # This CPU harness does not compile the two FlyDSL warm-up kernels.
+    qwen._warm_flydsl_prefill = lambda self, state, weights: None
 
     def projection(size):
         return lambda x: (CudaTensor(torch.randn(x.shape[0], size, dtype=x.dtype)), None)

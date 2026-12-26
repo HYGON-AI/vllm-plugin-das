@@ -1093,3 +1093,10 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 - Source expert count and rank from routed_experts.expert_map_manager. Check replicated experts under TP and keep native ShardQ gather order. Do not infer EP partitions from the TP process group.
 - Validate packed methods through the paired Adapter Worker before mutations. Keep native module validators in Core. Check checkpoint, kernel, target transfer and draft transfer separately. If the Worker cannot enforce the preflight, reject routes requiring it before packing.
 - Keep checkpoint quantization metadata in model_arch_config. Use quantization_config only for online quantization arguments. Re-run the installed portable lane and both hardware tiers after changing loader fixtures.
+
+### 0.36 native ownership and verification
+
+- Re-export HYV4 Flash text and VL config classes from Core. Test both AutoConfig and vLLM get_config, including the flat VL format. Do not register duplicate models during config parsing. Prefer the official DSpark sample_markov_chain when present. Preserve fallback for recurrent heads and incompatible providers.
+- Normal Qwen4 PLE lookup uses Core forward. Lookahead calls ple_ngram_ids with the current tensors. Derive the layer name from the .ple_embedding prefix. Exercise preload, reload and transfer in isolation and after plugin registration.
+- Validate HiSparse owner binding with the native owner argument and rollback tests. Observe both torch.Stream and torch.cuda.Stream using stream_id. Component lifecycle evidence does not certify model-level sparse attention.
+- Run portable on a Linux checkout with actual Git symlinks. Check the installed tier in addition to focused source tests. Keep previous failures linked to the revision that produced them.

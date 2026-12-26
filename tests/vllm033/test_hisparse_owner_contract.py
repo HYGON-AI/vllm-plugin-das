@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Real Core033 view/bind methods + real Torch CPU replacement tensors.
+"""Real Core036 view/bind methods + real Torch CPU replacement tensors.
 
 No GPU constructors, allocators, streams, native operators or model instances.
 The runtime/group are actual Core types constructed via __new__: only the CPU
@@ -125,12 +125,16 @@ def test_real_torch_capacity_and_view(core, provider, capacity, union, accepted)
     assert raw.dtype == torch.uint8
 
 
-def test_original_core_rejects_owner_keyword(core):
-    obj = runtime(core)
-    raw, layout = slab(obj)
-    with pytest.raises(TypeError, match="owner"):
-        obj.bind_hot_cache(raw, **layout, owner=obj)
-    assert not hasattr(obj, "hot")
+def test_original_core_owns_hot_replacement_state(core):
+    owner, reader = runtime(core), runtime(core)
+    raw, layout = slab(owner)
+    owner.bind_hot_cache(raw, **layout)
+    private = reader.index_group.lru_init
+    reader.bind_hot_cache(raw, **layout, owner=owner)
+    assert reader.index_group.lru_init is private
+    for name in ("device_global_indices", "lru_slots", "swap_stats"):
+        assert getattr(reader.index_group, name) is getattr(owner.index_group, name)
+    assert reader.hot.cache.data_ptr() == owner.hot.cache.data_ptr()
 
 
 def test_multireader_request_isolation_reset_and_idempotence(core, provider):
@@ -306,13 +310,13 @@ def test_fork_and_binding_drift_fail_closed(core, provider, monkeypatch):
     assert owner.hot_backing is raw
 
 
-def test_native_owner_abi_not_silently_accepted(core):
+def test_changed_owner_abi_not_silently_accepted(core):
     class NewRuntime:
         def bind_hot_cache(self, raw_tensor, *, byte_offset, block_stride,
-                           num_blocks, block_size, block_table, owner=None):
+                           num_blocks, block_size, block_table, owner=None, extra=None):
             pass
-    with pytest.raises(Error, match="exact Core033"):
-        provider_module.Core033OwnerProvider(NS(HiSparseRuntime=NewRuntime), torch)
+    with pytest.raises(Error, match="exact Core036"):
+        provider_module.Core036OwnerProvider(NS(HiSparseRuntime=NewRuntime), torch)
 
 
 def test_import_is_inert():

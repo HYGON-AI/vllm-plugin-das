@@ -287,7 +287,7 @@ def test_actual_aot_hash_distinguishes_effective_overlap_modes(monkeypatch):
     registry = dict(envs.environment_variables)
     monkeypatch.setattr(envs, 'environment_variables', registry)
     environment.register_compile_factors(envs)
-    cfg = NS(compute_hash=lambda: 'shared-overlap-model-config')
+    cfg = NS(compile_factors=lambda: {'model': 'shared-overlap-model-config'})
     monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
     hashes = {}
     for mode in ('off', 'aux', 'dispatch'):
@@ -493,7 +493,7 @@ def test_aux_runner_can_retry_after_failure(monkeypatch, fail_at):
     runner._fse_fuse_gate = False
     runner.router = NS(select_experts=lambda **kw: step('router', (None, None)))
     runner._sequence_parallel_context = nullcontext
-    runner._maybe_dispatch = lambda x, scores: (x, scores)
+    runner._maybe_dispatch = lambda x, scores: (x, scores, None)
     runner._maybe_combine = lambda a, b: step('combine', (a, b))
     overlap.bind_shared_overlap(runner)
     x = torch.ones(2, 4)
