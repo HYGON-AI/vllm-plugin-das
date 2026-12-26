@@ -194,6 +194,14 @@ def install():
         kv_cache_dtype = cache.cache_dtype if cache is not None else None
         options = qwen4_graph_dispatch.hisparse_options(vllm_config)
         if options is not None:
+            # Core marks is_draft_layer only after construction. Native MTP
+            # starts at num_hidden_layers and may have its own BF16 KV dtype.
+            target_layers = getattr(config, "num_hidden_layers", None)
+            if target_layers is None and hasattr(config, "layer_types"):
+                target_layers = len(config.layer_types)
+            if target_layers is not None and layer_id >= target_layers:
+                options = None
+        if options is not None:
             from .qwen4_host_cache import QsaHostCache, geometry, select_layer
 
             if not qwen4_optional_ops_enabled():
@@ -252,6 +260,10 @@ def install():
                 self.impl._hcu_hisparse = QsaHostCache(
                     *shape, current, resident_size=options.get("resident_size", 0),
                 )
+                if getattr(vllm_config.model_config, "enable_sleep_mode", False):
+                    from .qwen4_host_cache import install_sleep_restore
+
+                    install_sleep_restore()
                 # Fused prepare writes directly into the full device cache.
                 # Host-backed layers must publish through do_kv_cache_update.
                 self.use_fused_qsa_prepare = False

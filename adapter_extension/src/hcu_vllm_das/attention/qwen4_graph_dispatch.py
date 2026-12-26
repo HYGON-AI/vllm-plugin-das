@@ -112,9 +112,11 @@ def install(target_models, qsa_layer):
             manager = getattr(self, "cudagraph_manager", None)
             if hisparse_options(config) is None:
                 self._hcu_qsa_checked = True
-            elif manager is None or manager.graphs or not manager.needs_capture():
-                # Eager runners do not populate graphs. Ignore kernel warmup
-                # only while MRV2 actually has pending graphs to capture.
+            elif (manager is None or manager.graphs
+                  or getattr(manager, "_graphs_captured", False)
+                  or not manager.needs_capture()):
+                # PIECEWISE keeps its descriptors after capture but never
+                # populates the FULL graph dictionary. Skip early warmup.
                 for layer in self.compilation_config.static_forward_context.values():
                     if isinstance(layer, qsa_layer):
                         host = getattr(layer.impl, "_hcu_hisparse", None)

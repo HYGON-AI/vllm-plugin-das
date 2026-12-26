@@ -5,6 +5,7 @@ import logging
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import wraps
 from itertools import pairwise
 from threading import BoundedSemaphore
 from types import SimpleNamespace
@@ -125,6 +126,33 @@ class _PromptStage:
         return self.stream == stream
 
 
+def install_sleep_restore():
+    """Restore weight-pool indices only after Core has remapped their storage."""
+    from vllm.v1.worker.gpu_worker import Worker
+
+    wake = Worker.wake_up
+    if getattr(wake, "_hcu_qsa_restore", False):
+        return
+
+    @wraps(wake)
+    def wake_up(self, tags=None):
+        result = wake(self, tags)
+        if tags is not None and "weights" not in tags:
+            return result
+        restored = False
+        for layer in self.model_runner.compilation_config.static_forward_context.values():
+            host = getattr(getattr(layer, "impl", None), "_hcu_hisparse", None)
+            if isinstance(host, QsaHostCache):
+                host.restore_after_wake()
+                restored = True
+        if restored:
+            self.synchronize_device()
+        return result
+
+    wake_up._hcu_qsa_restore = True
+    Worker.wake_up = wake_up
+
+
 class QsaHostCache:
     """Resident prefill pages and a physical-slot keyed decode LRU.
 
@@ -156,6 +184,23 @@ class QsaHostCache:
         self.mapped = torch.full((requests, capacity), -1, device=device, dtype=torch.int32)
         self.stats = torch.zeros(2, device=device, dtype=torch.int64)
         self.receipt = None
+
+    @torch.inference_mode()
+    def restore_after_wake(self):
+        # Level 2 discards the weights pool, including hot KV and routing
+        # tensors allocated during model construction. Keep graph addresses.
+        torch.arange(1, self.start, out=self.table.view(-1))
+        torch.arange(self.state.numel(), out=self.state)
+        self.lru.copy_(torch.arange(self.capacity, dtype=self.lru.dtype, device=self.lru.device))
+        torch.arange(self.reader.table.numel(), out=self.reader.table.view(-1))
+        self.reader.requests.zero_()
+        self.mapped.fill_(-1)
+        self.stats.zero_()
+        if hasattr(self, "tags"):
+            self.tags.fill_(-1)
+        if self.overflow is not None:
+            table = self.overflow.table
+            torch.arange(table.numel(), out=table.view(-1))
 
     def begin_serving(self, layer_name):
         self.receipt = _GatherReceipt(layer_name)

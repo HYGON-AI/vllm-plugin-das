@@ -11,6 +11,45 @@ import torch
 from hcu_vllm_das.attention.qwen4_hisparse import QsaPhysicalReader
 
 
+def test_hisparse_weight_wake_restores_indices_in_place(monkeypatch):
+    from hcu_adapter.kernels import hisparse
+    from hcu_vllm_das.attention import qwen4_host_cache as cache
+    from vllm.v1.worker.gpu_worker import Worker
+
+    monkeypatch.setattr(hisparse, "ensure_hisparse_ops", lambda: None)
+    host = cache.QsaHostCache(2, 2112, 1, torch.device("cpu"), resident_size=128)
+    host.tags = torch.full((2, 2), 17)
+    host.mapped.fill_(42)
+    host.overflow = cache._PromptStage(torch.device("cpu"), 5, 64)
+    tables = (host.table, host.state, host.lru, host.reader.table, host.reader.requests,
+              host.overflow.table)
+    expected = [t.clone() for t in tables]
+    layer = SimpleNamespace(impl=SimpleNamespace(_hcu_hisparse=host))
+    config = SimpleNamespace(static_forward_context={"qsa": layer, "other": object()})
+    runner = SimpleNamespace(compilation_config=config)
+    worker = SimpleNamespace(model_runner=runner, synchronize_device=Mock())
+    calls = []
+
+    def wake(self, tags=None):
+        calls.append(tags)
+        if tags is None or "weights" in tags:
+            for t in tables:
+                t.fill_(0)
+            host.reader.requests.fill_(7)
+
+    monkeypatch.setattr(Worker, "wake_up", wake)
+    cache.install_sleep_restore()
+    cache.install_sleep_restore()
+    Worker.wake_up(worker, ["kv_cache"])
+    assert host.mapped.eq(42).all()
+    for tags in (["weights"], None):
+        Worker.wake_up(worker, tags)
+        assert all(torch.equal(t, e) for t, e in zip(tables, expected, strict=True))
+        assert host.mapped.eq(-1).all() and host.tags.eq(-1).all()
+    assert calls == [["kv_cache"], ["weights"], None]
+    assert worker.synchronize_device.call_count == 2
+
+
 @pytest.mark.parametrize("ids", [None, [0], [[0, 1]], [0, 1, 2], [0, 1]])
 def test_two_request_mapping_must_cover_every_row(ids):
     view = SimpleNamespace(

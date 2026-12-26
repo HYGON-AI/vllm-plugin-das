@@ -163,6 +163,15 @@ def test_qwen4_host_cache_replay_rewrite_and_padding():
     assert hot.stats[0].item() == before
     assert out[0].eq(4).all() and out[1].eq(5).all()
 
+    # Simulate discarded weight-pool allocations without re-capturing.
+    for tensor in (hot.hot, hot.table, hot.state, hot.lru, hot.mapped,
+                   hot.reader.table, hot.reader.requests):
+        tensor.zero_()
+    hot.restore_after_wake()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert out[0].eq(4).all() and out[1].eq(5).all()
+
     # V2 drops the profiling graph and its small cache before binding the
     # production cache. An unrelated live cache cannot supersede this one.
     real_cache = torch.zeros((7, 2, 1120, 512), device=dev, dtype=torch.uint8)

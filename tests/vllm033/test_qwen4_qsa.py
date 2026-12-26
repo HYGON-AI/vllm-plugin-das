@@ -527,6 +527,8 @@ def test_hisparse_only_replaces_selected_target_cache_and_writer(monkeypatch):
     host.resident_size = 4352
     host.mapped_views.return_value = (object(), object())
     factory = Mock(return_value=host)
+    restore = Mock()
+    monkeypatch.setattr(qwen4_host_cache, "install_sleep_restore", restore)
     writer = Mock()
     prepare = Mock()
     original_spec = object()
@@ -564,7 +566,7 @@ def test_hisparse_only_replaces_selected_target_cache_and_writer(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_seqs=32),
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
     )
-    config = SimpleNamespace(layer_types=["indexed_attention"] * 2)
+    config = SimpleNamespace(num_hidden_layers=2, layer_types=["indexed_attention"] * 2)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     with pytest.raises(ValueError, match="VLLM_HCU_USE_CUSTOM_OPS"):
         attention(vllm_config=cfg, config=config, layer_id=1)
@@ -574,10 +576,31 @@ def test_hisparse_only_replaces_selected_target_cache_and_writer(monkeypatch):
         attention(vllm_config=cfg, config=config, layer_id=i) for i in range(3)
     ]
     factory.assert_called_once_with(32, 8256, 4, torch.device("cuda:0"), resident_size=4352)
+    restore.assert_not_called()
     for layer in (local, draft):
         assert layer.get_kv_cache_spec(cfg) is original_spec
         assert layer.use_fused_qsa_prepare
         assert layer.indexer._hcu_e5m2_fused_prepare is prepare
+
+    # Native MTP numbers its draft layers after the target layers and can
+    # override the KV dtype independently of the target cache.
+    for dtype in ("auto", "bfloat16"):
+        cfg.cache_config.cache_dtype = dtype
+        for options in (opts, {"device_buffer_size": 8256, "mirror_layers": [1]},
+                        {"device_buffer_size": 8256}):
+            cfg.additional_config["hcu_qwen4_hisparse"] = options
+            draft = attention(vllm_config=cfg, config=config, layer_id=2)
+            assert not hasattr(draft.impl, "_hcu_hisparse")
+            assert draft.use_fused_qsa_prepare
+            assert draft.get_kv_cache_spec(cfg) is original_spec
+            with pytest.raises(ValueError, match="FP8 E5M2"):
+                attention(vllm_config=cfg, config=config, layer_id=1)
+    factory.assert_called_once()
+    cfg.cache_config.cache_dtype = "fp8_e5m2"
+    cfg.additional_config["hcu_qwen4_hisparse"] = opts
+    cfg.model_config.enable_sleep_mode = True
+    attention(vllm_config=cfg, config=config, layer_id=1)
+    restore.assert_called_once_with()
 
     assert not offload.use_fused_qsa_prepare
     assert offload.get_kv_cache_spec(cfg) is host.offload_spec.return_value
