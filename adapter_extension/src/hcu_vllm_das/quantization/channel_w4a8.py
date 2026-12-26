@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Channel INT4 experts on the native dynamic-token INT8 MoE backend.
+
+Core 0.36's packed W4A8 INT8 oracle is CPU-only. Expand integer codes once
+at load time, retaining checkpoint scales and the public INT8 backend choice.
+"""
+import torch
+from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+    CompressedTensorsConfig,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_int8 import (  # noqa: E501
+    CompressedTensorsW8A8Int8MoEMethod,
+)
+
+from .ct_w4a8_schema import schema_matches
+from .ct_w4a8_weights import PackedCTParameters
+from .dsv41_channel_fp8 import _is_hcu, _is_v41
+from .hy4_ct_policy import is_hy4
+
+
+def _channel_int4(group, default_format=None):
+    return (isinstance(group, dict)
+            and group.get("format", default_format) == "pack-quantized"
+            and not group.get("output_activations")
+            and schema_matches(group.get("weights"), group.get("input_activations")))
+
+
+def expand_codes(packed):
+    """Use the CT reference unpacker on bounded batches of expert rows."""
+    if packed.dtype != torch.int32 or packed.ndim != 3 or not packed.is_contiguous():
+        raise ValueError("Expected contiguous INT32 expert codes [experts, rows, K/8]")
+    size = packed.shape[-1] * 8
+    codes = torch.empty((*packed.shape[:2], size), dtype=torch.int8, device=packed.device)
+    rows = max(1, (4 * 1024 * 1024) // size)
+    src, dst = packed.flatten(0, 1), codes.flatten(0, 1)
+    for start in range(0, src.shape[0], rows):
+        out = dst[start:start + rows]
+        out.copy_(unpack_from_int32(src[start:start + rows], 4, out.shape))
+    return codes
+
+
+class ChannelW4A8Method(CompressedTensorsW8A8Int8MoEMethod):
+    def create_weights(self, layer, num_experts, hidden_size,
+                       intermediate_size_per_partition, params_dtype, **attrs):
+        if self.moe.has_bias or not self.moe.is_act_and_mul:
+            raise ValueError("Channel W4A8 requires bias-free gated experts")
+        self.packed = PackedCTParameters(
+            layer, num_experts, hidden_size, intermediate_size_per_partition,
+            attrs["weight_loader"],
+        )
+        layer.w13_input_scale = layer.w2_input_scale = None
+
+    def process_weights_after_loading(self, layer):
+        if self.packed.state != "loaded":
+            raise RuntimeError("Channel W4A8 experts already converted")
+        self.packed.state = "converting"
+        for name in ("w13_weight", "w2_weight"):
+            codes = expand_codes(getattr(layer, name + "_packed"))
+            layer.register_parameter(name, torch.nn.Parameter(codes, requires_grad=False))
+            delattr(layer, name + "_packed")
+        super().process_weights_after_loading(layer)
+        self.packed.state = "ready"
+
+
+class ChannelW4A8Config(CompressedTensorsConfig):
+    @classmethod
+    def get_name(cls):
+        return "hcu_channel_w4a8"
+
+    @classmethod
+    def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
+        if (user_quant not in (None, "compressed-tensors", cls.get_name())
+                or not isinstance(hf_quant_cfg, dict)
+                or hf_quant_cfg.get("quant_method") != "compressed-tensors"
+                or not _is_hcu() or _is_v41(hf_config) or is_hy4(hf_config)):
+            return None
+        groups = hf_quant_cfg.get("config_groups")
+        if isinstance(groups, dict) and any(
+            _channel_int4(group, hf_quant_cfg.get("format")) for group in groups.values()
+        ):
+            from ..ct_w4a8_activation import check_health
+            check_health()
+            return cls.get_name()
+        return None
+
+    def get_quant_method(self, layer, prefix):
+        if isinstance(layer, RoutedExperts):
+            self._add_fused_moe_to_target_scheme_map()
+            schemes = [
+                self.get_scheme_dict(layer, f"{prefix}.0.{projection}")
+                for projection in (
+                    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name,
+                )
+            ]
+            scheme = schemes[0]
+            if _channel_int4(scheme) and all(item == scheme for item in schemes):
+                return ChannelW4A8Method(
+                    scheme["weights"], scheme["input_activations"], layer.moe_config, prefix,
+                )
+        return super().get_quant_method(layer, prefix)

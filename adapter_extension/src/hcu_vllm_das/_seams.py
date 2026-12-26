@@ -127,6 +127,12 @@ def _ct_w4a8_config_provider():
     return HcuDSV41CTW4A8Config
 
 
+def _channel_w4a8_config_provider():
+    from .quantization.channel_w4a8 import ChannelW4A8Config
+
+    return ChannelW4A8Config
+
+
 def _hy4_ct_w4a8_config_provider():
     from .quantization.hy4_ct_w4a8 import HcuHY4CTW4A8Config
 
@@ -234,6 +240,7 @@ def bind_ct_w4a8() -> None:
     additional = getattr(modules["ct_w4a8_registration"], 'set_additional_config_provider', None)
     if callable(additional):
         additional('hcu_hy4_ct_w4a8', _hy4_ct_w4a8_config_provider)
+        additional('hcu_channel_w4a8', _channel_w4a8_config_provider)
         additional('hcu_hy4_channel_fp8', _hy4_channel_fp8_config_provider)
         additional('hcu_glm5next_pd_channel_fp8', _glm5next_pd_provider)
         from importlib.util import find_spec
