@@ -80,12 +80,14 @@ def test_parallel_portable_selection_is_exhaustive_and_disjoint(workers):
 
 
 def test_external_swap_selection_is_explicit():
-    flags = runner.portable_args({})
+    files = runner.test_files("portable")
+    assert runner.portable_args({}, ["unrelated.py"]) == ["-m", "not hcu"]
+    flags = runner.portable_args({}, files)
     assert any('test_tra176a_undo_lifecycle.py' in a for a in flags)
     assert runner.portable_args({
         'RSIBOX_ROOT': '/missing', 'VLLM_HCU_BASE_ROOT': '/missing',
         'RSIBOX_LIVELAB': '/missing',
-    }) == ['-m', 'not hcu']
+    }, files) == ['-m', 'not hcu']
 
 
 @pytest.mark.parametrize('failure', ['none', 'skip', 'missing', 'malformed', 'empty', 'nonzero'])

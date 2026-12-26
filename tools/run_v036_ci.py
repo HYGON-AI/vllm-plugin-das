@@ -246,17 +246,18 @@ def portable_groups(files, workers):
     return [g for g in groups if g]
 
 
-def portable_args(environment):
+def portable_args(environment, files):
     """Keep external live-swap checks visible without skipping CPU coverage."""
     args = ['-m', 'not hcu']
     lifecycle = 'tests/vllm036/test_tra176a_undo_lifecycle.py'
     scatter = ('tests/vllm036/test_tra176b_scatter_pages_cpu.py'
                '::test_rsibox_swap_lifecycle_and_zero_uneven_witness')
-    if not (environment.get('VLLM_HCU_BASE_ROOT') or environment.get('RSIBOX_ROOT')):
+    if lifecycle in files and not (environment.get('VLLM_HCU_BASE_ROOT')
+                                   or environment.get('RSIBOX_ROOT')):
         print(f'External RSIbox check requires VLLM_HCU_BASE_ROOT: {lifecycle}',
               file=sys.stderr)
         args.append('--deselect=' + lifecycle)
-    if not environment.get('RSIBOX_LIVELAB') and not any(
+    if scatter.split('::', 1)[0] in files and not environment.get('RSIBOX_LIVELAB') and not any(
             (parent / 'rsibox/core/livelab/kernel/swap.py').is_file()
             for parent in ROOT.parents):
         print(f'External RSIbox check requires RSIBOX_LIVELAB: {scatter}',
@@ -267,9 +268,8 @@ def portable_args(environment):
 
 def run_portable_tests(files, environment, junit, workers):
     groups = portable_groups(files, workers)
-    flags = portable_args(environment)
     if len(groups) == 1:
-        return run_pytest(files, flags, environment, junit, 'portable')
+        return run_pytest(files, portable_args(environment, files), environment, junit, 'portable')
 
     # Fresh paths prevent a crashed shard from appearing to pass on a rerun.
     junit.unlink(missing_ok=True)
@@ -277,7 +277,7 @@ def run_portable_tests(files, environment, junit, workers):
         paths = [Path(tmp) / f'{i}.xml' for i in range(len(groups))]
         with ThreadPoolExecutor(max_workers=len(groups)) as pool:
             futures = [
-                pool.submit(run_pytest, group, flags, environment, paths[i],
+                pool.submit(run_pytest, group, portable_args(environment, group), environment, paths[i],
                             f'portable-{i}')
                 for i, group in enumerate(groups)
             ]
