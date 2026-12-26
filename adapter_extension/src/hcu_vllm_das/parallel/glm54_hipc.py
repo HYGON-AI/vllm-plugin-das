@@ -153,6 +153,11 @@ class NormalEP:
         self.logged=False
 
     def __call__(self,h,layer,positions,real,*,aligned=False,suffix=None):
+        # Both the aligned scatter and the suffix waves require 33 slots
+        # per rank. A 256-slot map uses ordinary DeepEP even with C4 attention.
+        if self.ne == 256:
+            aligned = False
+            suffix = None
         mark = suffix.mark if suffix is not None else None
         i=layer["layer_id"]
         def shared_mlp():

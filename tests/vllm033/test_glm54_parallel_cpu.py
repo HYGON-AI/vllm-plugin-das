@@ -157,3 +157,31 @@ def test_c4_library_path_sources(tmp_path, monkeypatch):
             c4.configure_library("legacy.so")
     finally:
         c4.library.cache_clear()
+
+
+@pytest.mark.parametrize("full_suffix", [False, True])
+def test_256_slot_c4_uses_normal_dispatch(monkeypatch, full_suffix):
+    from contextlib import nullcontext
+    from hcu_vllm_das.parallel import glm54_hipc as ep
+
+    runner = ep.NormalEP.__new__(ep.NormalEP)
+    runner.ne, runner.c4_schedule, runner.logged = 256, False, True
+    runner.maps = {3: torch.arange(256).repeat(2, 1)}
+    runner.send, runner.recv, runner.shared = object(), object(), Mock()
+    runner.project = lambda h, pair, **kwargs: h
+    runner.buf = Mock()
+    runner.buf.get_dispatch_layout.return_value = (None,) * 5
+    runner.buf.dispatch.return_value = (None, None, None, [0] * 32, None, None)
+    h = torch.zeros((2, 6144))
+    runner.buf.combine.return_value = (h, None, None)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    monkeypatch.setattr(ep, "ct_quant", lambda h: (h, torch.ones(len(h), 1)))
+    received = Mock(return_value=h)
+    monkeypatch.setattr(ep, "run_received", received)
+    layer = dict(layer_id=3, router=torch.zeros(256, 6144), bias=0,
+                 gate_up=None, down=None, packed=())
+    runner(h, layer, torch.arange(len(h)), len(h), aligned=True, suffix=Mock() if full_suffix else None)
+    assert runner.buf.dispatch.call_args.kwargs["expert_alignment"] == 1
+    received.assert_called_once_with(None, None, None, [0] * 32, ())
