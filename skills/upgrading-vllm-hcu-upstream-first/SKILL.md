@@ -7,6 +7,15 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+For Step-5, keep Core's text, VL and MTP registration. Check the exact
+checkpoint tensor index, packed expert ranges, ignored BF16 layers and INT8
+output-head scales after the wrapper's weight mapper. Do not infer whole-model
+precision from the repository name. Run the paired Adapter step5-csa gate
+before claiming the sparse path. Record BF16, E4M3FN and E4M3FNUZ separately.
+Do not report a hardware generation the HCU does not implement. Verify
+the official paged and decode kernels on the actual device, then validate
+weight loading, graph replay, generation and MTP counts separately.
+
 Before updating a PR, use the [v0.36 HCU review skill](../vllm-hcu-mr-review/SKILL.md). Keep its hardware checks aligned with this release.
 
 Read [the release ownership and acceptance guide](../../docs/validation/hcu-release-upgrade.md) before porting model code.

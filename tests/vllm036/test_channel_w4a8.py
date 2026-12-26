@@ -62,3 +62,35 @@ def test_packed_topology_error_is_not_silently_widened(monkeypatch):
     monkeypatch.setattr(ct_w4a8, "validate_topology", unsupported)
     with pytest.raises(ValueError, match="unsupported topology"):
         provider.channel_moe_method({}, SimpleNamespace(moe_backend="deep_gemm"), "")
+
+
+@pytest.mark.parametrize("alias", [None, "language_model.lm_head"])
+@pytest.mark.parametrize("ignore", [False, True])
+def test_ct_output_head_mapping(alias, ignore):
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    config = object.__new__(provider.ChannelW4A8Config)
+    config.target_scheme_map = {"Linear": "shared", "lm_head": "int8"}
+    config.ignore = ["lm_head"] if ignore else []
+    config.kv_cache_scheme = None
+    mapper = WeightsMapper(orig_to_new_prefix={"lm_head": alias} if alias else {})
+    config.apply_vllm_mapper(mapper)
+    expected = {"Linear": "shared", "lm_head": "int8"}
+    if alias:
+        expected[alias] = "int8"
+    assert config.target_scheme_map == expected
+    assert config.ignore == (["lm_head", alias] if ignore and alias else
+                             ["lm_head"] if ignore else [])
+
+
+def test_ct_head_explicit_wrapped_scheme_has_priority():
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    config = object.__new__(provider.ChannelW4A8Config)
+    config.target_scheme_map = {"lm_head": "int8", "language_model.lm_head": "bf16"}
+    config.ignore = []
+    config.kv_cache_scheme = None
+    config.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix={
+        "lm_head": "language_model.lm_head",
+    }))
+    assert config.target_scheme_map["language_model.lm_head"] == "bf16"

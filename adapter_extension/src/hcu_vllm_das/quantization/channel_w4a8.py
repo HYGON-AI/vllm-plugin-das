@@ -85,6 +85,19 @@ class ChannelW4A8Config(CompressedTensorsConfig):
             return cls.get_name()
         return None
 
+    def apply_vllm_mapper(self, hf_to_vllm_mapper):
+        super().apply_vllm_mapper(hf_to_vllm_mapper)
+        # Core preserves unqualified CT targets as class names. lm_head is
+        # a checkpoint path when a multimodal wrapper prefixes the text tower.
+        name = "lm_head"
+        if name in self.target_scheme_map or name in self.ignore:
+            mapped = hf_to_vllm_mapper.apply_list([name])
+            if mapped and mapped[0] != name and mapped[0].endswith(".lm_head"):
+                if name in self.target_scheme_map:
+                    self.target_scheme_map.setdefault(mapped[0], self.target_scheme_map[name])
+                if name in self.ignore and mapped[0] not in self.ignore:
+                    self.ignore.append(mapped[0])
+
     def get_quant_method(self, layer, prefix):
         if isinstance(layer, RoutedExperts):
             self._add_fused_moe_to_target_scheme_map()
