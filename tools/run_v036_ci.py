@@ -94,6 +94,8 @@ EXTERNAL_INPUTS = {
 def selected_files(tier, environment):
     """External assets are opt-in. Invalid configured paths must still fail."""
     files = test_files(tier)
+    if tier == 'source' and environment.get('HY4_PD_PROXY_PATH'):
+        files = [*files, 'tests/vllm036/test_hy4_standard_pd_proxy.py']
     for name, key in EXTERNAL_INPUTS.items():
         if name in files and not environment.get(key):
             print(f'{tier}: {name} requires {key}', file=sys.stderr)

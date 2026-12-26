@@ -37,10 +37,16 @@ python -I tools/run_v036_ci.py --tier gfx938-dp8 --junit dp8.xml
 分开执行时应使用独立环境。
 
 ```bash
-python -m pytest -q tests/ci/test_v036_ci_*.py
+python -m pip install fastapi httpx
+python -m pytest -q tests/ci/test_v036*.py
+export HY4_PD_PROXY_PATH="$VLLM_TARGET_ROOT/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py"
 python -I tools/run_v036_ci.py --tier source --junit source.xml
 python -I tools/run_v036_ci.py --tier portable --portable-workers 4 --junit portable.xml
 ```
+
+源码 CI 使用同一个官方提交的 Mooncake 代理。通过 ASGI 与 HTTPX 模拟上下游，
+分别核对流式与非流式的请求 ID、思考配置、工具参数、多模态字段和生成上限。
+真实双机另外核对 RDMA、外部 KV 和每条响应。
 
 portable 默认单进程，最多四进程。按文件分组，保留类及模块级 fixture 的作用域。
 对照串行报告时逐个比较用例名和数量，另外统计 pytest 子测试。某个分组退出异常、

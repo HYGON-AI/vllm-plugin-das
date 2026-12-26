@@ -120,3 +120,13 @@ def test_parallel_junit_keeps_every_result_and_refuses_stale_success(
     assert len(set(seen)) == 2
     cases = {case.get('name') for case in runner.ET.parse(report).iter('testcase')}
     assert cases == {'second', 'shard-report' if failure in ('missing', 'malformed', 'empty') else 'first'}
+
+
+def test_source_proxy_runs_with_pinned_checkout_without_mutating_selection():
+    proxy = "tests/vllm036/test_hy4_standard_pd_proxy.py"
+    for env in ({"HY4_PD_PROXY_PATH": "/actual/checkout"}, {}, {}):
+        assert runner.selected_files("source", env).count(proxy) == int(bool(env))
+    assert proxy not in runner.SOURCE_TESTS
+    workflow = (runner.ROOT / ".github/workflows/hcu-pr-ci-v036.yml").read_text()
+    assert "HY4_PD_PROXY_PATH:" in workflow
+    assert "target-vllm/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py" in workflow

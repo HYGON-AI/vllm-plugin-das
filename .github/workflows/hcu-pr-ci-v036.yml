@@ -124,7 +124,7 @@ jobs:
           ref: 770a0d5eab903ce8c34f7fd24334cb190dabae94
           path: target-vllm
           persist-credentials: false
-      - run: python -m pip install pytest packaging 'setuptools>=77' wheel
+      - run: python -m pip install pytest packaging 'setuptools>=77' wheel fastapi httpx
       - name: Inventory extension imports against the pinned Core
         run: |
           python -I -B skills/upgrading-vllm-hcu-upstream-first/scripts/upgrade_preflight.py \
@@ -138,6 +138,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           VLLM_TARGET_ROOT: ${{ github.workspace }}/target-vllm
+          HY4_PD_PROXY_PATH: ${{ github.workspace }}/target-vllm/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
         run: python -I tools/run_v036_ci.py --tier source --junit v036-source.xml
       - uses: actions/upload-artifact@v4

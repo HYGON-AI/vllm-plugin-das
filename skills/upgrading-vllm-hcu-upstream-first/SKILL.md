@@ -19,6 +19,12 @@ Adapter Worker and retained checkpoint tensors via Core's layerwise loader.
 Test both the empty and partial inverse RoPE ranges. Explicit Layer Split
 must respect global rollback and per-op disable on supported PCP widths.
 
+Run the pinned upstream Mooncake proxy through its ASGI route on CPU using
+HY4_PD_PROXY_PATH. Verify both response modes, one shared request ID, tools,
+reasoning, multimodal inputs and the producer's single-token budget. Preserve
+the external owned stream test when that separate proxy is supplied. A mocked
+HTTP transport does not attest the HCU or RDMA data path.
+
 For standard Hy4 CT, test PCP8 EP8 HT prefill and DP8 EP8 LL DFly5 decode
 as two separate eight-card nodes. Keep the legacy 16-rank checks. Exercise
 N-1 prompt replay on a block boundary, compare against local decode and
