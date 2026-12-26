@@ -179,14 +179,14 @@ def test_backend_context_is_restored_on_failure():
     class Impl:
         dcp_world_size = 1
 
-        def _bf16_flash_mla_kernel(self):
+        def _bf16_prefill_kernel(self):
             return flash_mla_sparse_fwd()  # noqa: F821 - private namespace anchor
 
         def forward_mqa(self, q, kv, metadata, layer):
             assert owned.selected.get()
             raise RuntimeError('kernel failed')
 
-    Impl._bf16_flash_mla_kernel.__globals__.setdefault('flash_mla_sparse_fwd', lambda: None)
+    Impl._bf16_prefill_kernel.__globals__.setdefault('flash_mla_sparse_fwd', lambda: None)
 
     class Backend:
         get_impl_cls = staticmethod(lambda: Impl)
@@ -216,12 +216,13 @@ def test_real_core_bf16_wrapper_reaches_native_mls_and_preserves_out(monkeypatch
         dcp_world_size, prefill_padding, softmax_scale = 1, 64, 1.
         sinks = torch.zeros(64)
         _sinks_for_query = HYV4FlashMLASparseImpl._sinks_for_query
-        _bf16_flash_mla_kernel = bind_native(
-            HYV4FlashMLASparseImpl._bf16_flash_mla_kernel,
+        _should_use_bf16_small_head_kernel = staticmethod(lambda *args: False)
+        _bf16_prefill_kernel = bind_native(
+            HYV4FlashMLASparseImpl._bf16_prefill_kernel,
             {'flash_mla_sparse_fwd': lambda *a, **kw: pytest.fail('fell back')})
 
         def forward_mqa(self, q, kv, metadata, layer):
-            return self._bf16_flash_mla_kernel(q, kv, metadata.indices, metadata.lengths, out=layer)
+            return self._bf16_prefill_kernel(q, kv, metadata.indices, metadata.lengths, out=layer)
 
     class Backend:
         get_impl_cls = staticmethod(lambda: Impl)

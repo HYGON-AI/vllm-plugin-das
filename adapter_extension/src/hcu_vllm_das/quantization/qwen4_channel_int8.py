@@ -56,7 +56,7 @@ class Qwen4ChannelInt8Config(CompressedTensorsConfig):
             or embedding_method_base is not Qwen4ExpPLEEmbeddingMethod
             or not prefix.endswith(".ple.ple_embedding.ngram_embedding")
         ):
-            return super().get_embedding_method(prefix, embedding_method_base)
+            return None  # No custom method. Core selects the serialized embedding format.
 
         parts = int(getattr(config.model_config.hf_text_config, "split_ngram_parts", 512))
         linear = torch.nn.Linear(1, 1, bias=False, device="meta")

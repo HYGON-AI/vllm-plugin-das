@@ -100,12 +100,13 @@ def test_real_backfill_does_not_add_continuation_step(size, allow):
 
 def test_core_first_token_only_once():
     e = engine()
+    e.vllm_config.watermark_config = None
     e.structured_output_manager.accept_tokens = lambda *args, **kwargs: True
     add(e, "long", 40000, 25)
     for sampled, count in [([], 0), ([33], 1), ([34], 1)]:
         out = e.schedule()
         e.update_from_output(out, ModelRunnerOutput(
-            req_ids=["long"], req_id_to_index={"long": 0}, sampled_token_ids=[sampled]))
+            req_ids=["long"], sampled_token_ids=[sampled]))
         assert len(e._spf_slo.recent) == count
     assert e._spf_slo.late == 1 and not e._spf_slo.starts
 

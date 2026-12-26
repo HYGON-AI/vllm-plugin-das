@@ -180,3 +180,59 @@ def test_slimquant_ple_explicit_int8(monkeypatch, mode, declaration):
         q.ngram_modules, q.ignore = modules, ignore
         with pytest.raises(ValueError, match=reason):
             ple.from_quant_config(q, "table", "int8", split_ngram_parts=2)
+
+
+@pytest.mark.parametrize("dtype,enabled,expected", [
+    ("int8", True, True),
+    ("int8", False, False),
+    ("float8_e4m3fn", True, False),
+    (None, True, False),
+])
+def test_core_ple_owner(monkeypatch, dtype, enabled, expected):
+    from hcu_vllm_das.qwen4 import native_ple, ple_amd
+
+    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: enabled)
+    config = SimpleNamespace(ple_embedding_dtype=dtype)
+    assert native_ple._int8(config) is expected
+    assert native_ple._int8(SimpleNamespace(text_config=config)) is expected
+    if not expected:
+        def native(self, weights):
+            assert ple_amd._PLE_CHECKPOINT_LOAD.get() is None
+            return weights
+        sentinel = object()
+        owner = SimpleNamespace(config=config)
+        assert native_ple._wrap_loader(native)(owner, sentinel) is sentinel
+
+
+@pytest.mark.parametrize("missing", [None, "row scales", "embedding rows"])
+def test_core_ple_loader_reentry(monkeypatch, int8_table, missing):
+    from hcu_vllm_das.qwen4 import native_ple, ple_amd
+
+    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    config = SimpleNamespace(ple_embedding_dtype="int8")
+
+    class Owner(torch.nn.Module):
+        @native_ple._wrap_loader
+        def load_weights(self, groups):
+            for group in groups:
+                self.table.load_weights(group)
+            return "loaded"
+
+    model = Owner()
+    model.config = SimpleNamespace(text_config=config)
+    model.table = int8_table
+    rows = torch.tensor([[-128, 127], [-1, 0]], dtype=torch.int8)
+    scales = torch.tensor([[0.5], [0.25]])
+    groups = []
+    if missing != "embedding rows":
+        groups.append([("ngram_embedding.shard_0.weight", rows)])
+    if missing != "row scales":
+        groups.append([("ngram_embedding.shard_0.weight_scale", scales)])
+    if missing is None:
+        assert model.load_weights(iter(groups)) == "loaded"
+        assert torch.equal(model.table.ngram_embedding.weight, rows)
+        assert torch.equal(model.table.ngram_embedding.weight_scale, scales)
+    else:
+        with pytest.raises(ValueError, match=f"missing {missing}"):
+            model.load_weights(iter(groups))
+    assert ple_amd._PLE_CHECKPOINT_LOAD.get() is None

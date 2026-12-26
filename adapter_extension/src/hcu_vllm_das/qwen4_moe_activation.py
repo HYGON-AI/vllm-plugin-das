@@ -61,6 +61,10 @@ def activate(context):
         _MODE in ToolParserManager.list_registered(),
     )
     if RELEASED_ARCH in architectures and all(frontend_owners):
+        if version.release[:2] == (0, 36):
+            from .qwen4 import native_ple
+
+            native_ple.install()
         _publication = ()  # Core already owns the released checkpoint.
         return
     if RELEASED_ARCH in architectures or any(frontend_owners):

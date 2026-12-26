@@ -87,7 +87,7 @@ def test_uva_storage_survives_real_core_device_loading_context(method, monkeypat
         remaps.append(tensor)
         return tensor
 
-    monkeypatch.setattr(core, "get_accelerator_view_from_cpu_tensor", remap)
+    monkeypatch.setattr(core.current_platform, "get_accelerator_view_from_cpu_tensor", remap)
     layer = torch.nn.Module()
     weight = torch.nn.Parameter(torch.empty(24, 16, dtype=torch.bfloat16, device="meta"))
     weight._vllm_is_uva_offloaded = True

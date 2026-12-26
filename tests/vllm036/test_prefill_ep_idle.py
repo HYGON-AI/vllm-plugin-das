@@ -236,11 +236,13 @@ def test_post_model_load_binds_worker_instance_preserving_adapter_guard(enabled)
 
     class_method = AdapterWorker.execute_dummy_batch
     runner = _runner(_Model())
-    runner.uniform_decode_query_len = 4
+    runner.decode_query_len = 4
     observed = []
     guard_calls = []
 
-    def dummy_run(num_tokens, *, uniform_decode, randomize_inputs=False):
+    def dummy_run(num_tokens, *, uniform_decode, randomize_inputs=False,
+                  num_active_loras=0, allow_skip_drafts=True):
+        assert num_active_loras == 0 and allow_skip_drafts
         assert num_tokens == 4 and uniform_decode
         observed.append(idle._ACTIVE.get())
         runner.model(torch.ones(4, 2))
@@ -248,6 +250,8 @@ def test_post_model_load_binds_worker_instance_preserving_adapter_guard(enabled)
 
     runner._dummy_run = dummy_run
     worker = AdapterWorker.__new__(AdapterWorker)
+    worker.iteration_timer = None
+    worker.parallel_config = SimpleNamespace(data_parallel_size=1)
     worker.model_runner = runner
     worker.vllm_config = runner.vllm_config
     worker._check_graph_dispatch = lambda: guard_calls.append(True)

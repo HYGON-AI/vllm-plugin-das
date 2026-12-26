@@ -23,6 +23,21 @@ Run generated code in isolation. Keep no-thinking probes separate. Check the
 paired Adapter's tools.vllm_evalscope report and retry truncations with enough
 context, retaining the original results.
 
+Keep the default reasoning-effort run and each supported override as separate
+32-task reports. Record any non-truncated wrong answers individually. Use the
+same sampling settings for Python and Rust comparisons and a separate parsed
+tool-call probe. Never silently combine the best answers from several runs.
+For IPC, disable fallback in the test, verify tensor references on every rank
+and exercise the preloaded service with a real workload. Verify sibling exit
+on both healthy and unresponsive workers within the upstream timeout.
+
+When Core owns Qwen4, retain its registry, parser and execution path. Check
+explicit INT8 PLE tables across nonadjacent shards with missing weights and
+missing row scales as negative cases. For Mooncake, test multiple writers to
+one slotted pull request, including one failed peer. Only release pages once
+all writers are closed. Run the native cache planner over TP1/2/4/8 and check
+compressed blocks and draft reservations on sync and async paths.
+
 For Hy4, read the actual architecture, draft metadata and tensor index before
 selecting a speculative method. Keep Preview MTP3 and standard VL DFly5 results
 separate. The latter checkpoint has no next-token layers. Its slot-0 fusion

@@ -134,6 +134,7 @@ def test_decoder_shutdown_cancels_unpublished_pull(monkeypatch, scenario):
                     assert 'cancel' in commands
                 await asyncio.to_thread(d.shutdown)
                 assert not registration.open and not registration.active
+                assert not registration.pull_errors
                 assert not registration.receivers
                 assert p._registration.open == (scenario != 'both')
                 assert not p._registration.active
