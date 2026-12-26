@@ -35,6 +35,24 @@ The kernel page is 64
 tokens. It neither copies nor replaces the official Flash forward method and
 does not require private HCU hooks in the Core.
 
+## GLM-5.4 FP8 Decode on gfx938
+
+When `hipcc` supports gfx938, building a wheel or running
+`python3 -m pip install --no-build-isolation --no-deps -e ./adapter_extension`
+from the repository root compiles the bundled FP8 Decode HIP sources. Use DTK
+26.10 for the validated build. The native wheel is platform-specific. A build
+without a compatible compiler still supports the Python-only parts of the plugin.
+
+Check the installed library without initializing a GPU.
+
+```bash
+python3 -c 'from hcu_vllm_das.parallel.glm54_decode import library_path; print(library_path())'
+```
+
+Decode loads only this package-local library. Rebuild after HIP source or
+toolchain changes. Serving never compiles the library or searches the launch
+directory. C4 Prefill retains its separate build procedure.
+
 ## DeepSeek V4.1 prefill defaults
 
 For AgentX on a LayerSplit Mooncake producer, set
