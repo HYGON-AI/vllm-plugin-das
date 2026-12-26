@@ -14,6 +14,14 @@ workflow checkout with version.py and keep all existing JUnit and authorization
 checks. The 0.36 image has its own digest variable `HCU_CI_IMAGE_V036`.
 For INT8 test the compressed-tensors consumer with explicit aiter, verify that auto still reaches Core, then replay changed inputs and reloaded weights. Record eager, graph and official Triton errors independently.
 On 0.36 prefer the native SHUFFLE-aware paged MQA dispatcher when both page sizes agree with the writer. Test 32 and 64 pools per page, partially supported legacy ABIs, and real prefill and decode separately. Confirm NUMA policy, KV growth and AWQ execution in engine logs.
+### Carrying a release forward
+
+Start with the pinned upstream tree. Check imports, renamed symbols, dispatch signatures and constructors before changing patches. Follow each move through the public consumer and its tests. In 0.36 preload moved to `vllm.preload`, IPC loading to `ipc_weight_cache_loader`, and KV planning uses groups with per-layer specs. Review cache allocation, transport and layout together. Avoid aliases for removed spec classes and blind updates of source hashes.
+
+Record the baseline and the new run separately for source, portable, device and device-gfx938. Use independent environments and checkouts when overlapping tiers because the installed tiers rebuild the package. Preserve failure details even if a later phase cannot collect. Run each failed node after repair and repeat the full tier before reporting success.
+
+Cross-check Python and Rust using matching weights, backend, prompt IDs and decoding parameters. Verify the actual frontend, HTTP response, model identity and output quality. Record skipped devices, per-case failures and command lines in the existing two PRs. A successful arithmetic response alone does not qualify a model.
+
 Run CI selection self-tests before source, portable and native tiers. A marked
 case in a mixed file needs both its architecture lane and its pytest marker.
 Record skips, selection errors and unavailable devices separately.
@@ -989,3 +997,13 @@ Retain Core storage for individually UVA-marked weights, regardless of the
 offload configuration. For sharded export, preflight aliases before copying
 and bound logical CPU conversions to the current shard; test real Core reload
 and weak-reference copy lifetimes rather than only inspecting tensor shapes.
+
+### CI import inventory
+
+Run from the Plugin checkout after fetching the pinned upstream release in a separate Git checkout.
+
+```bash
+python -I -B skills/upgrading-vllm-hcu-upstream-first/scripts/upgrade_preflight.py --ci-inventory --plugin-root . --upstream-root ../vllm-upstream-v036 > /tmp/vllm-imports.json
+```
+
+Read the two Git commits and group findings by module and symbol. Conditional imports and dynamic exports need review. The inventory reads committed files only. Empty scans and syntax errors fail this step. The source, portable and device test jobs remain responsible for behavior.

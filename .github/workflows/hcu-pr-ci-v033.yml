@@ -125,7 +125,17 @@ jobs:
           path: target-vllm
           persist-credentials: false
       - run: python -m pip install pytest packaging 'setuptools>=77' wheel
+      - name: Inventory extension imports against the pinned Core
+        run: |
+          python -I -B skills/upgrading-vllm-hcu-upstream-first/scripts/upgrade_preflight.py \
+            --ci-inventory --plugin-root . --upstream-root target-vllm > "$RUNNER_TEMP/vllm-imports.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vllm-import-inventory
+          path: ${{ runner.temp }}/vllm-imports.json
       - name: Source and packaging contracts (CPU only)
+        if: ${{ !cancelled() }}
         env:
           VLLM_TARGET_ROOT: ${{ github.workspace }}/target-vllm
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'

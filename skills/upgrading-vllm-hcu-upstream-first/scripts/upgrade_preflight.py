@@ -449,6 +449,78 @@ def signature_checks(tree, values, target_tree, module):
     return checks
 
 
+def scan_extension_imports(plugin, target):
+    """Group static import changes by API, including conditional consumers."""
+    prefixes = ("adapter_extension/src/hcu_vllm_das/", "tests/vllm033/")
+    paths = sorted(p for p in plugin.source_files if p.startswith(prefixes) and p.endswith(".py"))
+    plugin.prefetch(paths)
+    references = {}
+    warnings = []
+    for path in paths:
+        try:
+            tree = ast.parse(plugin.source(path))
+        except SyntaxError as exc:
+            warnings.append(f"{path}:{exc.lineno}")
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                items = [(a.name, "") for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                items = [(node.module, a.name) for a in node.names]
+            else:
+                continue
+            for module, symbol in items:
+                if module == "vllm" or module.startswith("vllm."):
+                    references.setdefault((module, symbol), []).append(f"{path}:{node.lineno}")
+    target.prefetch(sorted({p for m, _ in references if (p := target.module_path(m))}))
+    exports = {}
+    findings = []
+    for (module, symbol), users in sorted(references.items()):
+        path = target.module_path(module)
+        if symbol and target.module_path(module + "." + symbol):
+            continue
+        if not path:
+            reason = "module-not-found"
+        elif not symbol:
+            continue
+        else:
+            if path not in exports:
+                names = set()
+                try:
+                    tree = ast.parse(target.source(path))
+                    for item in tree.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            names.add(item.name)
+                        elif isinstance(item, (ast.ImportFrom, ast.Import)):
+                            names.update(a.asname or a.name.split(".")[0] for a in item.names)
+                        elif isinstance(item, (ast.Assign, ast.AnnAssign)):
+                            names.update(n.id for n in ast.walk(item)
+                                         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+                except SyntaxError as exc:
+                    warnings.append(f"{path}:{exc.lineno}")
+                exports[path] = names
+            if symbol in exports[path]:
+                continue
+            reason = "review-export"
+        findings.append(dict(module=module, symbol=symbol, reason=reason, users=sorted(set(users))))
+    return dict(files=len(paths), references=len(references), findings=findings,
+                parse_errors=warnings, status="review" if findings or warnings else "no_static_findings")
+
+
+def ci_inventory(argv):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--plugin-root", type=Path, required=True)
+    parser.add_argument("--upstream-root", type=Path, required=True)
+    args = parser.parse_args(argv)
+    plugin = Repo(args.plugin_root, "HEAD")
+    target = Repo(args.upstream_root, "HEAD")
+    if plugin.root == target.root or "vllm/__init__.py" not in target.source_files:
+        raise ValueError("Expected a separate upstream vLLM checkout")
+    result = scan_extension_imports(plugin, target)
+    print(json.dumps(dict(plugin=plugin.sha, upstream=target.sha, **result), indent=2))
+    return int(not result["references"] or bool(result["parse_errors"]))
+
+
 def scan_adapters(plugin, fork, target, warnings):
     paths = [p for p in sorted(plugin.source_files)
              if p.startswith("vllm_hcu/patch/") and p.endswith(".py")]
@@ -592,6 +664,7 @@ def main():
                   "fork_base_ancestry": "verified; target ancestry not inferred from tree comparison",
                   "fork_deltas": fork_deltas(base, fork, target),
                   "adapters": scan_adapters(plugin, fork, target, warnings),
+                  "extension_imports": scan_extension_imports(plugin, target),
                   "warnings": warnings,
                   "limitations": [
                       "Fork 差异按路径列项，rename 的旧/新路径分别计算，数量可能不同于 git diff --stat。",
@@ -622,4 +695,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--ci-inventory"]:
+        raise SystemExit(ci_inventory(sys.argv[2:]))
     raise SystemExit(main())
