@@ -47,9 +47,7 @@ def activate(context):
             raise RuntimeError("MiniMax decode requires vLLM 0.33")
         from ..quantization.minimax31_activation import check_health as quant_health
         quant_health()
-        from hcu_adapter.bridges.vllm_model_load import register_post_model_load
         from .minimax31_decode_ipc import register_loader
-        from .minimax31_markov import after_minimax31_markov_load
         from .minimax31_decode import install
         from .minimax31_dspark_admission import install as install_draft_config
         from vllm.model_executor.models.registry import ModelRegistry
@@ -66,7 +64,6 @@ def activate(context):
             install_draft_config()
             register_loader()
             install()
-            register_post_model_load("minimax31-decode.markov-greedy", after_minimax31_markov_load)
             _published=True
             check_health()
         except BaseException as exc:

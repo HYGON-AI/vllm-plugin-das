@@ -54,7 +54,7 @@ def _component():
     )
     from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts_impl
     from vllm.model_executor.layers.fused_moe.oracle.int8 import (
-        convert_to_int8_moe_kernel_format, make_int8_moe_kernel,
+        make_int8_moe_kernel,
         make_int8_moe_quant_config,
     )
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_int8 import (
@@ -64,6 +64,10 @@ def _component():
 
     torch.cuda.set_device(0)
     hcu_runtime_plugin()
+    # The extension binds the compressed-tensors consumer, leaving Core unchanged.
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_int8 import (
+        convert_to_int8_moe_kernel_format,
+    )
     config = FusedMoEConfig(num_experts=8, experts_per_token=2, hidden_dim=256,
         intermediate_size=128, num_local_experts=8, num_logical_experts=8,
         activation=MoEActivation.SILU, device='cuda', in_dtype=torch.bfloat16,

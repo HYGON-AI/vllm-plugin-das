@@ -261,9 +261,11 @@ def test_mtp3_two_prompt_build_and_update_match_cpu(monkeypatch):
     calls = _track_native(monkeypatch, provider)
     assert provider.install()
     builder = GDNAttentionMetadataBuilder.__new__(GDNAttentionMetadataBuilder)
-    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(mamba_cache_mode="none"))
+    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(mamba_cache_mode="none", enable_prefix_caching=False))
     builder.kv_cache_spec = None
     builder.num_spec = 3
+    builder.num_speculative_blocks = 3
+    builder.use_replayssm = False
     builder.use_spec_decode = True
     builder.use_full_cuda_graph = False
     builder.gdn_prefill_backend = "triton"

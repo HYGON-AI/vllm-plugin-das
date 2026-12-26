@@ -46,6 +46,7 @@ def _draft_model(embedding, projection):
 def _speculator(model, batch, device):
     spec = DSparkSpeculator.__new__(DSparkSpeculator)
     spec.model = model
+    spec._fuse_markov_bias = False
     spec.num_speculative_steps = 7
     spec.draft_logits = spec.draft_watermarker = spec._draft_topk = None
     spec.acceptance_estimator = None
@@ -72,13 +73,6 @@ def device():
     return torch.device("cuda:0")
 
 
-def _load_greedy_policy(spec):
-    context = SimpleNamespace(worker=SimpleNamespace(
-        model_runner=SimpleNamespace(speculator=spec)
-    ))
-    markov.after_minimax31_markov_load(context)
-
-
 def test_topk_fallback_delegates_to_native_sampler(monkeypatch):
     spec = DSparkSpeculator.__new__(DSparkSpeculator)
     spec.model = DSparkMiniMaxDraftModel.__new__(DSparkMiniMaxDraftModel)
@@ -89,7 +83,8 @@ def test_topk_fallback_delegates_to_native_sampler(monkeypatch):
     sample_pos = torch.tensor([42])
     selected = torch.tensor([2])
 
-    def native(self, actual_logits, actual_indices, actual_positions, step):
+    def native(self, actual_logits, actual_indices, actual_positions, step, bias):
+        assert bias is None
         assert self is spec
         assert actual_logits is logits
         assert actual_indices is idx_map
@@ -98,8 +93,7 @@ def test_topk_fallback_delegates_to_native_sampler(monkeypatch):
         return selected
 
     monkeypatch.setattr(DSparkSpeculator, "_sample_logits", native)
-    _load_greedy_policy(spec)
-    assert spec._sample_logits(logits, idx_map, sample_pos, 1) is selected
+    assert spec._sample_logits(logits, idx_map, sample_pos, 1, None) is selected
 
 
 def _capture(call):
@@ -123,11 +117,10 @@ def _check_sampling(embedding, projection, monkeypatch, *, batch=16):
     ref = _speculator(ref_model, batch, device)
 
     # Independently model upstream's logits policy before the native reference
-    # loop, and install the production policy only on the candidate instance.
+    # loop. Core 0.36 owns NaN handling in both samplers.
     ref_model.apply_output_logit_transform = lambda logits: logits.masked_fill(
         logits.isnan(), float("-inf")
     )
-    _load_greedy_policy(spec)
     hidden = torch.randn((batch * 7, vocab), device=device, dtype=torch.bfloat16,
                          generator=rng)
     assert spec.input_buffers.input_ids.dtype == torch.int32
@@ -191,10 +184,7 @@ def test_online_markov_falls_back_to_native_loop(device, monkeypatch):
     weight = torch.zeros((128, 256), device=device, dtype=torch.bfloat16)
     model = _draft_model(weight, weight)
     spec = _speculator(model, 3, device)
-    _load_greedy_policy(spec)
-    installed = spec._sample_logits
-    _load_greedy_policy(spec)
-    assert spec._sample_logits is installed
+    assert spec._sample_logits.__func__ is DSparkSpeculator._sample_logits
     # An output transform changes the online argmax. The native loop must run it.
     model.apply_output_logit_transform = torch.neg
     hidden = torch.arange(128, device=device, dtype=torch.bfloat16).repeat(21, 1)

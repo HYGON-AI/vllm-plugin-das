@@ -34,7 +34,7 @@ def _populate_interleaved_kv(
     v_scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
-    from hcu_vllm_das.attention.qwen4_qsa import _cache_views
+    from hcu_vllm_das.attention.qwen4_cache_views import cache_views as _cache_views
     from vllm import _custom_ops as ops
 
     device = torch.device("cuda")

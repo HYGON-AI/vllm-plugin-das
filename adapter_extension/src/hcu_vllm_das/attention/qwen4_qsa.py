@@ -12,6 +12,7 @@ from vllm.models.qwen4_exp.amd import model as core_model
 from vllm.models.qwen4_exp.amd.qsa_indexer import QSAIndexer
 
 from hcu_vllm_das.attention import qwen4_graph_dispatch
+from hcu_vllm_das.attention.qwen4_cache_views import cache_views as _cache_views
 from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
 from hcu_vllm_das.attention.qwen4_mixed_prefill import (
     MIN_QUERY_LENGTH,
@@ -100,10 +101,6 @@ class HcuFP8QSAFlashAttentionBackend(qsa.Qwen4ExpQSAFlashAttentionBackend):
         if has_sink or use_mla or use_mm_prefix:
             return "HCU QSA FP8 uses sparse GQA without sinks or MM prefix attention"
         return None
-
-
-def _cache_views(kv_cache, head_size):
-    return kv_cache.transpose(1, 2).split(head_size, dim=-1)
 
 
 def install():

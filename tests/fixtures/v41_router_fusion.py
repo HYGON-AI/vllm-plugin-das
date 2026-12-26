@@ -66,10 +66,10 @@ def routing(monkeypatch):
     mask = [None]
     native_fused = core.fused_topk_bias
     adapter_lookup = binding.optional_adapter_module
-    monkeypatch.setattr(core, '_get_padding_mask', lambda n: mask[0][:n] if mask[0] is not None else None)
+    monkeypatch.setattr(core, 'get_moe_padding_mask', lambda n: mask[0][:n] if mask[0] is not None else None)
     def native(**kwargs):
         calls.append(('native', kwargs))
-        pad = core._get_padding_mask(kwargs['gating_output'].shape[0])
+        pad = core.get_moe_padding_mask(kwargs['gating_output'].shape[0])
         if pad is not None and len(pad) != kwargs['gating_output'].shape[0]:
             raise ValueError('native padding length mismatch')
         m = kwargs['hidden_states'].shape[0]

@@ -31,7 +31,7 @@ def _eligible_topk(router, method):
 
 
 def _compute_routing(router, hidden_states, router_logits, indices_type, *, input_ids=None):
-    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import _get_padding_mask
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import get_moe_padding_mask
 
     original, module = router._hcu_topk_384_k6_binding
     if (_topk_enabled() and _topk_contract(module)
@@ -52,7 +52,7 @@ def _compute_routing(router, hidden_states, router_logits, indices_type, *, inpu
             indices_dtype=indices_type,
             # Core trims a long mask. Preserve a short/malformed mask so the
             # provider refuses it and the original path reports its error.
-            is_padding=_get_padding_mask(router_logits.shape[0]),
+            is_padding=get_moe_padding_mask(router_logits.shape[0]),
             input_ids=input_ids,
             bias_vl=router.bias_vl.data if router.bias_vl is not None else None,
             image_sentinel_lo=router.image_sentinel_lo,
