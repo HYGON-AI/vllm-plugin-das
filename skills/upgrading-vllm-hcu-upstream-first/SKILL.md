@@ -7,6 +7,15 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+Use EvalScope HumanEval tasks 0–31 for accuracy. Follow the model's upstream
+recipe for reasoning, chat templates and tools. Verify parsed tool names,
+arguments and finish reasons. For reasoning models require nonzero reasoning
+tokens on the actual assessment, and inspect the stop reason of every answer.
+Record the EvalScope version, checkpoint, sampling options and output budget.
+Run generated code in isolation. Keep no-thinking probes separate. Check the
+paired Adapter's tools.vllm_evalscope report and retry truncations with enough
+context, retaining the original results.
+
 For Hy4, read the actual architecture, draft metadata and tensor index before
 selecting a speculative method. Keep Preview MTP3 and standard VL DFly5 results
 separate. The latter checkpoint has no next-token layers. Its slot-0 fusion
