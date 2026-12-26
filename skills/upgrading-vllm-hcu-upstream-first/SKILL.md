@@ -1,11 +1,13 @@
 ---
 name: upgrading-vllm-hcu-upstream-first
-description: Upgrade or rebase the HCU vLLM plugin against an explicit official vLLM target, identify carried patches and API drift, and prepare source-bound validation and review evidence. Also use for HCU model adaptation on vLLM 0.33 and for model-weight preload or IPC migration. Ordinary model serving is out of scope.
+description: Upgrade or rebase the HCU vLLM plugin against an explicit official vLLM target, identify carried patches and API drift, and prepare source-bound validation and review evidence. Also use for HCU model adaptation on vLLM 0.36 and for model-weight preload or IPC migration. Ordinary model serving is out of scope.
 ---
 
 # Upgrade the HCU plugin upstream first
 
 ## vLLM 0.36 release
+
+Before updating a PR, use the [v0.36 HCU review skill](../vllm-hcu-mr-review/SKILL.md). Keep its hardware checks aligned with this release.
 
 Read [the release ownership and acceptance guide](../../docs/validation/hcu-release-upgrade.md) before porting model code.
 
