@@ -18,6 +18,10 @@ On 0.36 prefer the native SHUFFLE-aware paged MQA dispatcher when both page size
 
 日常服务从 `vllm serve /models/Qwen3-8B` 开始。四卡用 `vllm serve /models/Qwen3-8B -tp 4`。自动适配上下文只加 `--max-model-len -1`。服务端通过已安装包的入口自动发现，不设置 `HCU_ADAPTER_HOST` 或 `VLLM_PLUGINS`，也不要求用户先运行 unset。检查实际选中的平台、注册的扩展和执行后端。若自动发现失败，修复打包或注册。隔离单测使用的变量不得泄漏到服务命令。文档先给最短启动命令，CI 复现参数和历史故障命令另列。
 
+优先 BF16 计算。模型和引擎默认已选 BF16 时省略 --dtype。运行时检查引擎配置的 dtype 和 kv_cache_dtype 两个独立字段。gfx92a、gfx938、gfx946 用 fp8_e4m3，gfx928、gfx936 用 fp8_e5m2，支持打包缓存的 MLA 模型另测 fp8_ds_mla。AWQ 权重和 INT8 MoE 均需单独确认实际计算精度，保留已有 FP16 回归。动态 W8A8 参考官方 TritonExperts 的 INT8 分支，核对两次 GEMM 的 BF16 舍入和模型输出精度。
+
+PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、SpeculativeConfig、/metrics 中的草稿数、接受数与三个位置的计数。分别记录 PCP2 + EP + MTP3 和 DCP2 + EP + MTP3。禁止用纯 PP 的结果替代复合策略。启动后的短回答不能替代 32 题并发回归。
+
 验证时记录当前 Python 与 vllm 入口所在环境、安装的两仓版本和实际命中路径，禁止从 PATH 借用另一版本的 CLI。默认启动先做真实请求，再单独测有显存上限的边界条件。从新终端复验，既查 CLI 位置也查包导入来源，防止镜像的 PYTHONPATH 遮蔽本地 wheel。并发测试隔离各自的打包目录。
 
 v0.36 的 Qwen4 QSA 从官方 qsa_indexer 取得元数据和缓存，沿用 get_kv_cache_config 的 manager_config，仅替换必要的 spec。图调度分别验按解码宽度和按 token 数索引的路径。HCU FP8 KV 匹配复用 Adapter 的 FP8_KV_DTYPE。架构匹配后还要检查本地算子可用性。配置测试、设备测试、模型精度分开记录。

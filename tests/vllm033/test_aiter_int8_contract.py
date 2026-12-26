@@ -8,7 +8,7 @@ from pathlib import Path
 def target_root() -> Path:
     value = os.environ.get("VLLM_TARGET_ROOT")
     if not value:
-        raise AssertionError("VLLM_TARGET_ROOT must name official vLLM 0.33 source")
+        raise AssertionError("VLLM_TARGET_ROOT must name official vLLM 0.36 source")
     root = Path(value).resolve()
     if not (root / "vllm" / "__init__.py").is_file():
         raise AssertionError(f"VLLM_TARGET_ROOT does not contain vLLM: {root}")
@@ -27,7 +27,7 @@ def top_level_functions(tree: ast.Module) -> dict[str, ast.FunctionDef]:
     }
 
 
-def test_official_int8_oracle_exposes_the_guarded_v033_contract() -> None:
+def test_official_int8_oracle_exposes_the_guarded_v036_contract() -> None:
     source = (
         target_root()
         / "vllm/model_executor/layers/fused_moe/oracle/int8.py"
@@ -60,6 +60,7 @@ def test_official_int8_oracle_exposes_the_guarded_v033_contract() -> None:
         "w1_bias",
         "w2_bias",
         "per_act_token_quant",
+        "per_out_ch_quant",
         "layer",
     )
     assert function_parameters(functions["make_int8_moe_kernel"]) == (
@@ -68,10 +69,12 @@ def test_official_int8_oracle_exposes_the_guarded_v033_contract() -> None:
         "moe_config",
         "experts_cls",
         "routing_tables",
+        "input_dtype",
+        "activation_key",
     )
 
 
-def test_official_aiter_expert_exposes_the_v033_apply_contract() -> None:
+def test_official_aiter_expert_exposes_the_v036_apply_contract() -> None:
     source = (
         target_root()
         / "vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py"
@@ -122,7 +125,7 @@ def test_official_aiter_expert_exposes_the_v033_apply_contract() -> None:
     )
 
 
-def test_v033_int8_consumers_freeze_oracle_aliases_at_import_time() -> None:
+def test_v036_int8_consumers_freeze_oracle_aliases_at_import_time() -> None:
     relative_paths = (
         "vllm/model_executor/layers/quantization/compressed_tensors/"
         "compressed_tensors_moe/compressed_tensors_moe_w8a8_int8.py",
