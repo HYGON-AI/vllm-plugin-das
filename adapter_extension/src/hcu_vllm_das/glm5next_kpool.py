@@ -168,7 +168,7 @@ def _paged32(q, cache, weights, lengths, tables, schedule, max_model_len):
     return out
 
 
-def _bind_paged32(run):
+def _bind_paged_logits(run, scorer):
     # Core imports the scorer *inside* the decode branch. Scope the binding
     # to this callable; never replace a process-wide module or import hook.
     module = "vllm.v1.attention.ops.rocm_aiter_mla_sparse"
@@ -179,7 +179,7 @@ def _bind_paged32(run):
 
     def resolve(name, globals=None, locals=None, fromlist=(), level=0):
         if level == 0 and name == module and fromlist == names:
-            return SimpleNamespace(rocm_fp8_paged_mqa_logits=_paged32)
+            return SimpleNamespace(rocm_fp8_paged_mqa_logits=scorer)
         return original(name, globals, locals, fromlist, level)
 
     namespace = dict(run.__globals__, __builtins__=dict(run.__builtins__, __import__=resolve))
@@ -237,9 +237,13 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
             raise ValueError(f"Unsupported GLM5Next Kpool decode page: {page} pools")
         tile32 = page == 32 and not _core_owns_shuffle()
         if tile32:
-            run = _bind_paged32(run)
+            run = _bind_paged_logits(run, _paged32)
+        elif q_quant.is_cuda and _core_owns_shuffle():
+            # Upstream 0.36 SHUFFLE fallback reads lengths on the host.
+            from .glm5next_paged_logits import shuffled_logits
+            run = _bind_paged_logits(run, shuffled_logits)
         logger.info_once("HCU GLM5Next Kpool decode: %d pools/page, SHUFFLE, %s",
-                                page, "Core Triton tile32" if tile32 else "Core dispatch")
+                                page, "DTK tile32" if tile32 else "device logits")
     return run(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
                tail_kv_cache, tail_prefix, topk_backend)
 

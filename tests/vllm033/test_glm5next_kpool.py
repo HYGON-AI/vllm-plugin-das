@@ -494,3 +494,38 @@ def test_gfx938_fp8_pooled_tp4_keeps_pd_separate(config, monkeypatch):
     config.kv_transfer_config = None
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert not owner._eligible(config)
+
+
+@pytest.mark.hcu
+@pytest.mark.parametrize("page", [32, 64])
+def test_shuffled_graph_replay_reads_new_lengths(page):
+    """Compare real HCU eager and replay outputs to the upstream reference."""
+    from hcu_vllm_das.glm5next_paged_logits import shuffled_logits
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    rng = torch.Generator().manual_seed(36)
+    values = torch.randn((4, page, 128), generator=rng).to(ops.FP8_DTYPE)
+    scales = torch.rand((4, page), generator=rng)
+    packed = values.view(torch.uint8).reshape(4, page // 16, 16, 8, 16)
+    cache = torch.cat([packed.transpose(2, 3).reshape(4, -1), scales.view(torch.uint8)], 1)
+    cache = cache.view(4, page, 1, 132).cuda()
+    q = torch.randn(3, 1, 32, 128, generator=rng).to(ops.FP8_DTYPE).cuda()
+    weights = torch.rand(3, 32, generator=rng).cuda()
+    tables = torch.tensor([[1, 0], [2, 3], [0, 2]], dtype=torch.int32, device="cuda")
+    lens = torch.tensor([page + 3, page, 2], dtype=torch.int32, device="cuda")
+
+    def run():
+        return shuffled_logits(q, cache, weights, lens, tables, None, 2 * page)
+
+    def check(actual):
+        ref = ops.fp8_paged_mqa_logits_torch(q, cache, weights, lens, tables,
+                                            2 * page, shuffled=True)
+        torch.testing.assert_close(actual, ref, atol=1e-4, rtol=1e-4)
+
+    check(run())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    lens.copy_(torch.tensor([0, 2 * page, 7], device="cuda", dtype=torch.int32))
+    graph.replay()
+    check(out)
