@@ -374,10 +374,9 @@ Topology is captured on owned backbone instances during construction. Native
 decoder bodies, live checkpoint parameters and BF16 rounding boundaries remain.
 This option defaults off and requires whole-model accuracy/performance validation.
 
-The owned HY4 Mooncake worker reuses equal block-ID groupings only within one
-native builder call. `HCU_DISABLE_OPS=hy4_mooncake_grouping_reuse` restores the
-unmodified builder. Transfer regions, byte offsets and descriptor validation
-remain native.
+The HY4 Mooncake worker uses vLLM 0.36's transfer planner directly.
+Core coalesces repeated regions within each request. It also validates the
+source and destination descriptors and owns the transfer offsets.
 
 HY4 W4A8 PCP16 prefills can opt into per-token INT8 DeepEP HT transport with
 `VLLM_HCU_USE_CUSTOM_OPS=1 HCU_VLLM_HY4_HT_INT8_DISPATCH=1` (default off).

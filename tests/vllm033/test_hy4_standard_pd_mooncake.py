@@ -37,9 +37,11 @@ def config(*, standard=True, method="dfly", producer=False):
             all2all_backend="deepep_high_throughput",
         ),
         speculative_config=NS(method=method),
+        num_reprefillable_tokens=0,
         cache_config=NS(block_size=64),
         scheduler_config=NS(disable_hybrid_kv_cache_manager=True),
         kv_transfer_config=NS(
+            get_from_extra_config=lambda key, default=None: default,
             engine_id="cpu",
             kv_role="kv_producer" if producer else "kv_consumer",
             kv_connector="MooncakeConnector",
@@ -119,9 +121,9 @@ def test_native_allocation_full_cache_ack_and_producer_lease_unchanged():
 @pytest.mark.parametrize("method", [None, "mtp", "dfly"])
 def test_plain_hy4_and_mtp_keep_stock_remote_count(method):
     obj = scheduler(config(standard=False, method=method))
-    assert obj._get_remote_prefill_token_count(65) == 65
+    assert obj._get_remote_prefill_token_count(request(65)) == 65
     obj._has_mamba = True
-    assert obj._get_remote_prefill_token_count(65) == 64
+    assert obj._get_remote_prefill_token_count(request(65)) == 64
 
 
 def test_external_connector_binds_owned_scheduler_without_global_patch(monkeypatch):
@@ -156,7 +158,7 @@ def test_native_mla_alias_storage_and_transfer_region_are_deduplicated(alias_has
     )
     obj._layer_specs = dict.fromkeys(names if alias_has_spec else names[:1], spec)
     obj.kv_cache_config = NS(
-        num_blocks=4, transfer_group_index_by_layer=dict.fromkeys(names, 0)
+        num_blocks=4, transfer_groups=[NS(host_resident=False, manager_cls=native.FullAttentionManager)], hisparse_shared_host_pool=False, transfer_group_index_by_layer=dict.fromkeys(names, 0)
     )
     registrations = []
     obj.engine = NS(
@@ -164,6 +166,8 @@ def test_native_mla_alias_storage_and_transfer_region_are_deduplicated(alias_has
             registrations.append((ptrs, sizes)) or 0
         )
     )
+    obj.transfer_backend = object.__new__(native.TransferEngineBackend)
+    obj.transfer_backend._engine = obj.engine
     cache = torch.zeros(4, 64, 16)
     native.MooncakeConnectorWorker.register_kv_caches(
         obj, {names[0]: cache, names[1]: cache.view_as(cache)}

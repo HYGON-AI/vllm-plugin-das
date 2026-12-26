@@ -48,6 +48,7 @@ def lifecycle(monkeypatch):
         worker.finished_recving_reqs = set()
         worker._failed_recv_reqs = queue.Queue()
         worker._invalid_block_ids = queue.Queue()
+        worker._received_kv_checksums = queue.Queue()
         worker.xfer_stats = MooncakeKVConnectorStats()
         connector = object.__new__(owned.MooncakeConnector)
         connector.connector_worker = worker
@@ -55,6 +56,14 @@ def lifecycle(monkeypatch):
         connector._connector_metadata = None
         runner = object.__new__(runner_kv.ActiveKVConnector)
         runner.kv_connector = connector
+        runner.kv_checksum_worker = None
+        runner._kv_checksums = None
+        runner._mrope_position_deltas = {}
+        runner._poll_error = None
+        runner._polls = False
+        runner._polls_paused = False
+        worker._kv_lease_duration = None
+        worker._layerwise = False
         runner._disabled = disabled
         runner._pending_load_kwargs = None
         calls = []
@@ -89,7 +98,8 @@ def lifecycle(monkeypatch):
 
 
 def schedule(data, *, sync=False):
-    return NS(kv_connector_metadata=data, has_sync_kv_loads=sync, finished_req_ids=set())
+    return NS(kv_connector_metadata=data, has_sync_kv_loads=sync,
+              has_pending_kv_transfers=True, finished_req_ids=set())
 
 
 @pytest.mark.parametrize('canonical', [True, False])

@@ -59,10 +59,11 @@ def test_one_token_keeps_completion_marker_and_zero_copy_ack():
     _, req, source, _ = staged(1)
     assert source == [[], []] and bool(source)
     obj = worker(2)
+    obj._kv_lease_duration = None
     obj.reqs_need_send = {'xfer-same': native.SendBlockMeta(
         p_req_id=req.request_id, transfer_id='xfer-same',
         local_block_ids=[], ready=asyncio.Event())}
-    metadata = NS(reqs_to_send={req.request_id: ('xfer-same', source)}, reqs_not_processed=set())
+    metadata = NS(kv_checksums={}, reqs_to_send={req.request_id: ('xfer-same', source)}, reqs_not_processed=set())
     asyncio.run(native.MooncakeConnectorWorker.record_send_reqs(obj, metadata))
     send = obj.reqs_need_send['xfer-same']
     assert send.ready.is_set() and send.local_block_ids == [[], []]

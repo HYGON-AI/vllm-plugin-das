@@ -18,7 +18,9 @@ def config(pcp=2):
     return NS(model_config=NS(hf_config=NS(model_type='hy_v4')),
         parallel_config=NS(prefill_context_parallel_size=pcp, data_parallel_size=1,
             tensor_parallel_size=1, pipeline_parallel_size=1, decode_context_parallel_size=1),
-        kv_transfer_config=NS(engine_id='probe', kv_role='kv_producer'))
+        num_reprefillable_tokens=0, speculative_config=None,
+        kv_transfer_config=NS(
+            get_from_extra_config=lambda key, default=None: default, engine_id='probe', kv_role='kv_producer'))
 
 
 def worker(canonical=False):
@@ -27,6 +29,10 @@ def worker(canonical=False):
     obj._replica_pending = {}
     obj.reqs_need_send = {}
     obj.finished_sending_reqs = set()
+    obj._kv_lease_duration = None
+    obj.finished_recving_reqs = set()
+    obj._layerwise = False
+    obj.tp_rank = 0
     return obj
 
 
@@ -62,16 +68,16 @@ def test_replica_does_not_bind_or_register_but_primary_delegates(monkeypatch):
 def test_replica_placeholders_finish_and_cancel_follow_native_completion_path():
     obj = worker()
     async def replay():
-        await obj.record_send_reqs(NS(reqs_to_send={'r': ('t', [])}, reqs_not_processed=()))
-        assert not await obj.fetch_finished_sending_reqs()
-        await obj.record_send_reqs(NS(reqs_to_send={'r': ('t', [[3], [5]])}, reqs_not_processed=()))
-        assert await obj.fetch_finished_sending_reqs() == {'r'}
+        await obj.record_send_reqs(NS(kv_checksums={}, reqs_to_send={'r': ('t', [])}, reqs_not_processed=()))
+        assert not obj.get_finished()[0]
+        await obj.record_send_reqs(NS(kv_checksums={}, reqs_to_send={'r': ('t', [[3], [5]])}, reqs_not_processed=()))
+        assert obj.get_finished()[0] == {'r'}
         assert not obj._replica_pending
-        await obj.record_send_reqs(NS(reqs_to_send={'cancelled': ('u', [])}, reqs_not_processed=()))
-        await obj.record_send_reqs(NS(reqs_to_send={}, reqs_not_processed=('u',)))
+        await obj.record_send_reqs(NS(kv_checksums={}, reqs_to_send={'cancelled': ('u', [])}, reqs_not_processed=()))
+        await obj.record_send_reqs(NS(kv_checksums={}, reqs_to_send={}, reqs_not_processed=('u',)))
         # Core frees an aborted request immediately; it never waits for ACKs.
         # Emitting a replica-only completion would strand an aggregator entry.
-        assert not await obj.fetch_finished_sending_reqs()
+        assert not obj.get_finished()[0]
         assert not obj._replica_pending and not obj.reqs_need_send
     asyncio.run(replay())
 
@@ -141,14 +147,14 @@ def test_non_pcp_consumer_uses_native_worker_without_pcp_group(monkeypatch):
 def test_primary_records_ready_and_cancel_with_native_metadata():
     obj = worker(canonical=True)
     async def replay():
-        await obj.record_send_reqs(NS(reqs_to_send={'r': ('t', [])}, reqs_not_processed=()))
+        await obj.record_send_reqs(NS(kv_checksums={}, reqs_to_send={'r': ('t', [])}, reqs_not_processed=()))
         meta = obj.reqs_need_send['t']
         assert not meta.ready.is_set()
-        await obj.record_send_reqs(NS(reqs_to_send={'r': ('t', [[3], [5]])}, reqs_not_processed=()))
+        await obj.record_send_reqs(NS(kv_checksums={}, reqs_to_send={'r': ('t', [[3], [5]])}, reqs_not_processed=()))
         assert meta.ready.is_set() and meta.local_block_ids == [[3], [5]]
-        assert not await obj.fetch_finished_sending_reqs()
-        await obj.record_send_reqs(NS(reqs_to_send={'cancelled': ('u', [])}, reqs_not_processed=()))
-        await obj.record_send_reqs(NS(reqs_to_send={}, reqs_not_processed=('u',)))
+        assert not obj.get_finished()[0]
+        await obj.record_send_reqs(NS(kv_checksums={}, reqs_to_send={'cancelled': ('u', [])}, reqs_not_processed=()))
+        await obj.record_send_reqs(NS(kv_checksums={}, reqs_to_send={}, reqs_not_processed=('u',)))
         assert 'u' not in obj.reqs_need_send
         assert 't' in obj.reqs_need_send
     asyncio.run(replay())
@@ -164,6 +170,10 @@ def native_constructor(monkeypatch):
         def get_rpc_port(self):
             return 19000
     class Loop:
+        def is_closed(self):
+            return False
+        def close(self):
+            pass
         def is_running(self):
             return False
         def stop(self):
@@ -171,11 +181,15 @@ def native_constructor(monkeypatch):
         def call_soon_threadsafe(self, function):
             calls.append('loop stop')
     class Thread:
+        alive = True
+        def is_alive(self):
+            return self.alive
         def __init__(self, **kwargs):
             pass
         def start(self):
             pass
         def join(self, **kwargs):
+            self.alive = False
             calls.append('thread join')
     class Executor:
         def __init__(self, **kwargs):
@@ -189,7 +203,7 @@ def native_constructor(monkeypatch):
             calls.append('bootstrap start')
         def shutdown(self):
             calls.append('bootstrap shutdown')
-    monkeypatch.setattr(native, 'TransferEngine', Engine)
+    monkeypatch.setattr(native, '_load_transfer_engine', lambda: Engine)
     monkeypatch.setattr(native.torch.accelerator, 'current_device_index', lambda: 0)
     monkeypatch.setattr(native, 'current_platform', NS(set_device=lambda x: None))
     monkeypatch.setattr(native, 'get_ip', lambda: '127.0.0.1')
@@ -204,14 +218,14 @@ def native_constructor(monkeypatch):
     monkeypatch.setattr(native.MooncakeConnectorWorker, '_sync_block_size_with_kernel', lambda self: None)
     monkeypatch.setattr(native, 'get_current_attn_backends', lambda cfg: [])
     monkeypatch.setattr(native, 'TransferTopology', lambda **kwargs: NS(**kwargs))
-    monkeypatch.setattr(native.zmq.asyncio, 'Context', lambda: NS(term=lambda: None))
+    monkeypatch.setattr(native.zmq.asyncio, 'Context', lambda: NS(get=lambda _: 1024, term=lambda: None))
     cfg = config(pcp=16)
     cfg.parallel_config.data_parallel_index = 0
     cfg.parallel_config.data_parallel_rank_local = 0
     cfg.parallel_config.local_engines_only = False
     cfg.kv_transfer_config.kv_connector_extra_config = {}
     cfg.kv_transfer_config.get_from_extra_config = lambda name, default: cfg.kv_transfer_config.kv_connector_extra_config.get(name, default)
-    cfg.cache_config = NS(block_size=64)
+    cfg.cache_config = NS(block_size=64, enable_extensible_kv_cache=False)
     cfg.model_config.use_mla = True
     cfg.model_config.get_total_num_kv_heads = lambda: 1
     cache = NS(kv_cache_groups=[], transfer_groups=[], has_mamba_layers=False)

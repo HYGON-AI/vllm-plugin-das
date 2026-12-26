@@ -42,6 +42,7 @@ def test_progress_policy_is_published_before_native_threads_start(
             all2all_backend="deepep_high_throughput",
         ),
         kv_transfer_config=NS(
+            get_from_extra_config=lambda key, default=None: default,
             kv_connector="MooncakeConnector",
             kv_connector_module_path="hcu_vllm_das.hy4_pcp_mooncake",
             kv_role="kv_producer" if producer else "kv_consumer",
@@ -71,6 +72,7 @@ def make_worker():
     obj.num_sender_tasks = 2
     obj._ready_send_slots = asyncio.Semaphore(obj.num_sender_tasks)
     obj.sender_worker_queue = asyncio.Queue()
+    obj._layerwise = False
     obj._xfer_meta_decoder = NS(decode=lambda value: value)
     obj._encoder = NS(encode=lambda value: value)
     obj.transfer_topo = NS(handshake_target_ranks=lambda _: [0])
@@ -106,6 +108,7 @@ def envelope(obj, key, *, ready):
         ready=event,
     )
     return NS(
+        protocol_version=0,
         remote_tp_rank=0,
         remote_tp_size=1,
         remote_pp_size=1,
@@ -252,7 +255,7 @@ def test_native_listener_drains_sends_before_socket_close_unblocks_loop_stop():
             await closing.wait()
             raise native.zmq.ContextTerminated()
 
-        def close():
+        def close(linger=None):
             state["closed"] = True
             loop.call_soon(loop.stop)
 

@@ -1040,3 +1040,9 @@ python -I -B skills/upgrading-vllm-hcu-upstream-first/scripts/upgrade_preflight.
 ```
 
 Read the two Git commits and group findings by module and symbol. Conditional imports and dynamic exports need review. The inventory reads committed files only. Empty scans and syntax errors fail this step. The source, portable and device test jobs remain responsible for behavior.
+
+### Mooncake and PP with speculative decoding
+
+- Use the upstream MooncakeConnector for ordinary P/D. Check which class now owns scheduler and worker creation, request metadata, transfer planning, registration and teardown on each rebase. Reuse the upstream planner when it already coalesces contiguous runs. Qualify custom PCP/PD independently.
+- On isolated endpoints, compare a new long prompt through the upstream proxy and a standalone reference. Require matching content, positive transfer bytes and count, external KV at decode, and no receive, transfer or expiry errors. Record the backend, protocol, host count, KV format and graph mode. A same-host test does not establish cross-host RDMA performance or Mooncake Store coverage.
+- Use the adapter's `python -m tools.vllm_mooncake_probe --help` for the live gate. Preserve nonzero exits and skipped device tests as incomplete. For PP2+MTP3 record both PP ranks, drafts, three draft tokens per draft, accepted tokens by position and actual graph dispatches. Keep precision results separate from smoke gates.
