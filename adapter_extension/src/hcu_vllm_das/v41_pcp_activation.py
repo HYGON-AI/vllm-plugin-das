@@ -9,7 +9,7 @@ from threading import RLock
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
 from .adapter_api import adapter_module as _adapter_module
 from .dsv41_activation import _require_release
-from .environment import _flag
+from .environment import _flag, optional_custom_ops_allowed
 fp4_selected = _adapter_module('fp4_indexer').selected
 from .inverse_rope_policy import selected_mode as inverse_rope_mode
 
@@ -50,8 +50,12 @@ def _function(fn):
     return getattr(fn, '__func__', fn)
 
 
+def _pcp_requested():
+    return optional_custom_ops_allowed() and _flag(_FLAG, default=False)
+
+
 def pcp_enabled():
-    return _state['enabled'] if _state is not None else _flag(_FLAG, default=False)
+    return _state['enabled'] if _state is not None else _pcp_requested()
 
 
 def _auto_pcp():
@@ -202,7 +206,7 @@ def check_health():
             if (ModelRegistry is not _state['registry']
                     or ModelRegistry.models.get(_ARCH) is not _state['entry']
                     or _function(ModelRegistry.register_model) is not _state['register']
-                    or _flag(_FLAG, default=False) != _state['enabled']
+                    or _pcp_requested() != _state['enabled']
                     or _auto_pcp() != auto
                     or _flag(_HOST_FLAG, default=False) != _state['host']
                     or (prefill and _profile_policy() != _state['profile_worker'])
@@ -245,7 +249,7 @@ def activate_extension(context):
         if _auto_pcp() and callable(enable_automatic):
             enable_automatic()
         auto = _auto_pcp()
-        pcp_selected = _flag(_FLAG, default=False)
+        pcp_selected = _pcp_requested()
         prefill_selected = pcp_selected or auto
         host_selected = _flag(_HOST_FLAG, default=False)
         from .layer_split_config import register_cli
@@ -278,8 +282,10 @@ def activate_extension(context):
             profile_worker = _profile_policy() if prefill_selected else None
             if prefill_selected:
                 _install_profile_worker()
-                from .dsv41.prefill_runtime import install as install_prefill_runtime
-                install_prefill_runtime()
+                # 0.36 owns the sharded prefill plan, typed write buffers and
+                # compressor projection. Never rewrite those Core methods.
+                from .dsv41.prefill_sample_rpc import install as install_sample_rpc
+                install_sample_rpc()
                 # Replicated multimodal PCP needs the runner even without the
                 # optional Layer Split hooks or rank-local memory profiling.
                 from .adapter_api import optional_adapter_module
@@ -318,7 +324,7 @@ def extension_spec():
     capabilities = {'hcu-v41-pcp-eager-attention', 'hcu-v41-private-engram-host'}
     # Keep #399's required-capability contract on the actual PCP owner. The
     # independent Channel-FP8 quantization owner does not imply PCP activation.
-    if _flag(_FLAG, default=False) or _auto_pcp():
+    if _pcp_requested() or _auto_pcp():
         capabilities.add('dsv41-pcp-megamoe')
     return ExtensionSpec(name='das-hcu-v41-pcp', api_version=1, priority=116,
         capabilities=frozenset(capabilities),

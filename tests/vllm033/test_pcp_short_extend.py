@@ -296,6 +296,7 @@ def test_pcp_q_rope_initialize_skips_capture_without_poisoning_and_propagates_oo
 
 
 @pytest.mark.hcu
+@pytest.mark.gfx938
 @pytest.mark.parametrize("rows", [257, 511, 512, 513, 4095, 4096, 4097, 4102, 4128, 32767, 32768])
 @torch.inference_mode()
 def test_short_extend_gfx938_bitwise_against_native_tiles(rows):

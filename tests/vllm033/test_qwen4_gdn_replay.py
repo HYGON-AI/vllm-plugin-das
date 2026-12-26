@@ -54,10 +54,10 @@ def patched(monkeypatch):
             raise ValueError("Core verifier rejected draft")
 
     monkeypatch.setattr(Config, "verify_and_update_config", staticmethod(original))
-    monkeypatch.setattr(SpeculativeConfig, "compute_hash", lambda self: "base")
+    monkeypatch.setattr(SpeculativeConfig, "compile_factors", lambda self: {"base": True})
     ops._install_config()
     ops._install_config()
-    return Config.verify_and_update_config, SpeculativeConfig.compute_hash
+    return Config.verify_and_update_config, SpeculativeConfig.compile_factors
 
 
 def test_off_preserves_core_and_needs_no_library(patched):
@@ -66,7 +66,7 @@ def test_off_preserves_core_and_needs_no_library(patched):
     cfg = _replay_config()
     cfg.cache_config.use_replayssm = False
     verify(cfg)
-    assert compute(cfg.speculative_config) == "base"
+    assert compute(cfg.speculative_config) == {"base": True}
     cfg.cache_config.use_replayssm = True
     with pytest.raises(ValueError, match="HCU_BUILD"):
         verify(cfg)
@@ -101,7 +101,10 @@ def test_replay_owns_state_and_separates_compile_key(patched, opaque):
     verify(cfg)
     assert not cfg.cache_config.use_replayssm
     assert cfg.additional_config is original
-    assert compute(cfg.speculative_config) != before
+    assert compute(cfg.speculative_config) == {
+        **before, "hcu_qwen4_gdn_replay_v2": cfg.speculative_config._hcu_qwen4_replay,
+    }
+    assert before == {"base": True}
     assert not opaque or original.compute_hash() == "opaque"
 
 

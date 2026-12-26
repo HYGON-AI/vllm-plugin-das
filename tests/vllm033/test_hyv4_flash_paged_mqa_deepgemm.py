@@ -94,6 +94,21 @@ def test_optional_provider_and_overrides(api, monkeypatch, legacy):
     assert resolve() is None
     dg.paged_mqa_logits = sentinel()
     assert resolve() is None
+    dg.paged_mqa_logits = ModuleType("deepgemm.paged_mqa_logits")
+    calls = []
+    dg.fp8_fp4_paged_mqa_logits = lambda *args: calls.append(args) or "prefix"
+    scorer = resolve()
+    lens = torch.tensor([7, 5], dtype=torch.int32)
+    assert scorer("q", "kv", "w", lens, "table", 64, clean_logits=False) == "prefix"
+    args, = calls
+    assert args[:3] == (("q", None), "kv", "w")
+    assert args[3].shape == (2, 1) and args[3].data_ptr() == lens.data_ptr()
+    assert args[4:] == ("table", None, 64)
+    with pytest.raises(ValueError, match="causal prefix"):
+        scorer("q", "kv", "w", lens, "table", 64, clean_logits=True)
+    assert len(calls) == 1
+    dg.fp8_fp4_paged_mqa_logits = sentinel()
+    assert resolve() is None
     dg.paged_mqa_logits = lambda: None
     assert resolve() is dg.paged_mqa_logits
     for value in ("0", "false", "NO", " off "):

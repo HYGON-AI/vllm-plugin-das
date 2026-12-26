@@ -11,6 +11,8 @@ import ast
 import json
 import os
 from pathlib import Path
+import shutil
+import tempfile
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -28,7 +30,8 @@ PUBLIC_SELECTOR_CASES = ('normal', 'optional', 'required', 'commit',
 
 
 DEVICE_TIERS = ('device', 'device-gfx938')
-MIXED_GFX938_TESTS = ('tests/vllm033/test_minimax31_prefill_gpu.py',
+MIXED_GFX938_TESTS = ('tests/vllm033/test_pcp_short_extend.py',
+                      'tests/vllm033/test_minimax31_prefill_gpu.py',
                       'tests/vllm033/test_minimax31_shared_w8a8_gpu.py',
                       'tests/vllm033/test_minimax31_online_markov.py',
                       'tests/vllm033/test_dsv4_decode.py',
@@ -160,6 +163,47 @@ print('HCU_V033_INSTALLED_PROBE=' + json.dumps({
     return identity['version'], str(Path(identity['origin']).resolve().parent.parent)
 
 
+def _stage_plugin(project, destination):
+    """Do not reuse setuptools output from an older checkout, even with newer mtimes."""
+    shutil.copytree(project, destination, ignore=shutil.ignore_patterns(
+        'build', 'dist', '*.egg-info', '__pycache__', '*.pyc', '.pytest_cache',
+    ))
+
+
+def _verify_plugin_sources(source, installed):
+    if source.resolve() == installed.resolve():
+        raise ValueError('CI imported the checkout instead of the installed plugin')
+    def modules(root):
+        return {path.relative_to(root) for path in root.rglob('*.py')}
+
+    expected, actual = modules(source), modules(installed)
+    changed = {path for path in expected & actual
+               if (source / path).read_bytes() != (installed / path).read_bytes()}
+    differences = sorted((expected ^ actual) | changed)
+    if not expected or differences:
+        raise ValueError(f'installed plugin differs from checkout: {differences[:10]}')
+    print(f'Verified {len(expected)} installed Plugin Python modules', flush=True)
+
+
+def _install_plugin(environment):
+    project = ROOT / 'adapter_extension'
+    with tempfile.TemporaryDirectory(prefix='hcu-plugin-') as temporary:
+        staged = Path(temporary) / project.name
+        _stage_plugin(project, staged)
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps',
+                        '--no-build-isolation', '--force-reinstall', str(staged)],
+                       env=environment, cwd=ROOT, check=True)
+    probe = (
+        "from importlib.util import find_spec; "
+        "print('PLUGIN_ORIGIN=' + find_spec('hcu_vllm_das').origin)"
+    )
+    result = subprocess.run([sys.executable, '-B', '-c', probe], env=environment,
+                            cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True)
+    origin, = [line.removeprefix('PLUGIN_ORIGIN=') for line in result.stdout.splitlines()
+               if line.startswith('PLUGIN_ORIGIN=')]
+    _verify_plugin_sources(project / 'src/hcu_vllm_das', Path(origin).parent)
+
+
 def validate_result(path):
     cases = list(ET.parse(path).getroot().iter('testcase'))
     if not cases or any(c.find(tag) is not None for c in cases
@@ -208,9 +252,7 @@ def main():
         installed_version, installed_root = _installed_vllm(environment)
         if _vllm_release(installed_version)[:2] != (0, 36):
             raise ValueError('installed image must provide epoch-zero vLLM 0.36')
-        subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps',
-                        '--no-build-isolation', '--force-reinstall',
-                        str(ROOT / 'adapter_extension')], env=environment, cwd=ROOT, check=True)
+        _install_plugin(environment)
         if args.tier == 'portable':
             environment.pop('HCU_DSV4_PEER_SOURCE', None)
             environment['VLLM_TARGET_ROOT'] = installed_root

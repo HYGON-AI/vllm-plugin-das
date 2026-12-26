@@ -33,6 +33,34 @@ def fake_distribution(site, version, package=True):
 
 
 class EnvironmentTests(unittest.TestCase):
+    def test_installed_plugin_ignores_build_and_checks_all_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / 'project'
+            staged = Path(tmp) / 'staged'
+            source = project / 'src/hcu_vllm_das'
+            source.mkdir(parents=True)
+            (source / '__init__.py').write_text('# current')
+            stale = project / 'build/lib/hcu_vllm_das'
+            stale.mkdir(parents=True)
+            (stale / '__init__.py').write_text('# old')
+            runner._stage_plugin(project, staged)
+            self.assertFalse((staged / 'build').exists())
+            self.assertTrue(stale.exists())
+            installed = staged / 'src/hcu_vllm_das'
+            runner._verify_plugin_sources(source, installed)
+            with self.assertRaisesRegex(ValueError, 'checkout'):
+                runner._verify_plugin_sources(source, source)
+            (installed / '__init__.py').write_text('# old')
+            with self.assertRaisesRegex(ValueError, '__init__'):
+                runner._verify_plugin_sources(source, installed)
+            (installed / '__init__.py').write_text('# current')
+            (installed / 'removed.py').touch()
+            with self.assertRaisesRegex(ValueError, 'removed'):
+                runner._verify_plugin_sources(source, installed)
+            (source / 'added.py').touch()
+            with self.assertRaisesRegex(ValueError, 'added'):
+                runner._verify_plugin_sources(source, installed)
+
     def test_probe_uses_child_installation_in_both_version_directions(self):
         for parent_version, child_version in [('0.32.9', '0.36.0'), ('0.36.0', '0.32.9')]:
             with self.subTest(parent=parent_version, child=child_version), \

@@ -82,7 +82,7 @@ def routing(monkeypatch):
                 and (pad is None or len(pad) >= logits.shape[0]))
     def fused(logits, bias, **kwargs):
         calls.append(('fused', kwargs))
-        return torch.ones(logits.shape[0], 6), torch.arange(6, dtype=torch.int32).expand(logits.shape[0], -1)
+        return torch.ones(logits.shape[0], 6), torch.arange(6, dtype=torch.int32).repeat(logits.shape[0], 1)
     provider = NS(supported_topk_384_k6=supported, fused_topk_bias_384_k6=fused,
                   TOPK_384_K6_CONTRACT_VERSION=3)
     monkeypatch.setattr(binding, 'optional_adapter_module', lambda name: provider if 'fused_topk' in name else None)

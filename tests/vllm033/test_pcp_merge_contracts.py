@@ -1,5 +1,4 @@
 """Merge contracts for PCP providers; CPU wiring checks, no GPU acceptance."""
-import functools
 import inspect
 from types import SimpleNamespace as NS
 
@@ -133,7 +132,7 @@ def test_profile_worker_is_scoped_to_integrated_channel_fp8_route(pcp, quant, ex
 
 @pytest.fixture
 def prefill_runtime_targets(monkeypatch):
-    from hcu_vllm_das.dsv41 import prefill_runtime, prefill_sample_rpc
+    from hcu_vllm_das.dsv41 import prefill_sample_rpc
     from vllm.models.deepseek_v41.attention import DeepseekV4Attention
     from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
     from vllm.v1.core.sched.output import NewRequestData
@@ -165,122 +164,42 @@ def prefill_runtime_targets(monkeypatch):
             "restore_sampled_hidden_states",
             inspect.getattr_static(PCPManager, "restore_sampled_hidden_states"),
         )
-    monkeypatch.setattr(prefill_runtime, "_installed_methods",
-                        dict(prefill_runtime._installed_methods))
-    monkeypatch.setattr(prefill_sample_rpc, "_installed",
-                        dict(prefill_sample_rpc._installed))
+    monkeypatch.setattr(prefill_sample_rpc, "_installed", {})
     try:
-        yield prefill_runtime, indexer, uva, compressor
+        yield indexer + uva + compressor
     finally:
         if not had_restore and hasattr(PCPManager, "restore_sampled_hidden_states"):
             delattr(PCPManager, "restore_sampled_hidden_states")
 
 
-@pytest.mark.parametrize("indexer_enabled,uva_enabled", [
-    (True, False), (False, True), (True, True),
+@pytest.mark.parametrize("requested", ["0", "1"])
+@pytest.mark.parametrize("legacy_flag", [
+    "VLLM_HCU_PREFILL_INDEXER_METADATA_REUSE",
+    "VLLM_HCU_PREFILL_UVA_TOKEN_IDS",
+    "VLLM_HCU_PREFILL_COMPRESSOR_GEMM",
 ])
-def test_prefill_runtime_repeated_install_keeps_the_same_descriptors(
-        prefill_runtime_targets, monkeypatch, indexer_enabled, uva_enabled):
-    runtime, indexer, uva, _ = prefill_runtime_targets
-    monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, str(int(indexer_enabled)))
-    monkeypatch.setenv(runtime.UVA_WRITE_ENV, str(int(uva_enabled)))
-    monkeypatch.setenv(runtime.COMPRESSOR_GEMM_ENV, "0")
-    enabled = (indexer if indexer_enabled else []) + (uva if uva_enabled else [])
-    disabled = (indexer if not indexer_enabled else []) + (uva if not uva_enabled else [])
-    originals = {target: inspect.getattr_static(*target) for target in indexer + uva}
-    runtime.install()
-    installed = {target: inspect.getattr_static(*target) for target in enabled}
-    assert all(method is not originals[target] for target, method in installed.items())
-    runtime.install()
-    assert all(inspect.getattr_static(*target) is method for target, method in installed.items())
-    assert all(inspect.getattr_static(*target) is originals[target] for target in disabled)
-    if not disabled:
-        return
-    # Check that enabling the other feature preserves the installed methods.
-    monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, "1")
-    monkeypatch.setenv(runtime.UVA_WRITE_ENV, "1")
-    runtime.install()
-    assert all(inspect.getattr_static(*target) is method for target, method in installed.items())
-    assert all(inspect.getattr_static(*target) is not originals[target] for target in disabled)
+def test_v036_keeps_native_prefill_methods(
+        prefill_runtime_targets, publication, monkeypatch, requested, legacy_flag):
+    activation, context, _, _ = publication
+    monkeypatch.setenv(legacy_flag, "1")
+    monkeypatch.setenv(activation._FLAG, requested)
+    originals = {target: inspect.getattr_static(*target) for target in prefill_runtime_targets}
+    activation.activate_extension(context)
+    activation.activate_extension(context)
+    activation.check_health()
+    for target, method in originals.items():
+        assert inspect.getattr_static(*target) is method
 
 
-def test_prefill_runtime_compressor_gemm_toggle_and_idempotence(
-        prefill_runtime_targets, monkeypatch):
-    runtime, indexer, uva, compressor = prefill_runtime_targets
-    monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, "0")
-    monkeypatch.setenv(runtime.UVA_WRITE_ENV, "0")
-    monkeypatch.setenv(runtime.COMPRESSOR_GEMM_ENV, "0")
-    originals = {
-        target: inspect.getattr_static(*target)
-        for target in indexer + uva + compressor
-    }
-    runtime.install()
-    assert all(
-        inspect.getattr_static(*target) is method
-        for target, method in originals.items()
-    )
-
-    monkeypatch.setenv(runtime.COMPRESSOR_GEMM_ENV, "1")
-    runtime.install()
-    installed = inspect.getattr_static(*compressor[0])
-    assert installed is not originals[compressor[0]]
-    assert all(
-        inspect.getattr_static(*target) is originals[target]
-        for target in indexer + uva
-    )
-    runtime.install()
-    assert inspect.getattr_static(*compressor[0]) is installed
-
-
-def test_prefill_runtime_rejects_foreign_wrapper_before_publication(
-        prefill_runtime_targets, monkeypatch):
-    runtime, indexer, uva, compressor = prefill_runtime_targets
-    monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, "1")
-    monkeypatch.setenv(runtime.UVA_WRITE_ENV, "1")
-    monkeypatch.setenv(runtime.COMPRESSOR_GEMM_ENV, "1")
-    owner, name = uva[0]
-    native = inspect.getattr_static(owner, name).__func__
-
-    @functools.wraps(native)
-    def foreign(cls, *args, **kwargs):
-        return native(cls, *args, **kwargs)
-
-    monkeypatch.setattr(owner, name, classmethod(foreign))
-    before = {
-        target: inspect.getattr_static(*target)
-        for target in indexer + uva + compressor
-    }
-    with pytest.raises(RuntimeError, match="already wrapped.*NewRequestData.from_request"):
-        runtime.install()
-    assert all(inspect.getattr_static(*target) is method for target, method in before.items())
-
-
-def test_prefill_runtime_rejects_foreign_compressor_wrapper_before_publication(
-        prefill_runtime_targets, monkeypatch):
-    runtime, indexer, uva, compressor = prefill_runtime_targets
-    monkeypatch.setenv(runtime.INDEXER_REUSE_ENV, "1")
-    monkeypatch.setenv(runtime.UVA_WRITE_ENV, "1")
-    monkeypatch.setenv(runtime.COMPRESSOR_GEMM_ENV, "1")
-    owner, name = compressor[0]
-    native = inspect.getattr_static(owner, name)
-
-    @functools.wraps(native)
-    def foreign(self, *args, **kwargs):
-        return native(self, *args, **kwargs)
-
-    monkeypatch.setattr(owner, name, foreign)
-    before = {
-        target: inspect.getattr_static(*target)
-        for target in indexer + uva + compressor
-    }
-    with pytest.raises(
-        RuntimeError, match="already wrapped.*_run_parallel_input_projections"
-    ):
-        runtime.install()
-    assert all(
-        inspect.getattr_static(*target) is method
-        for target, method in before.items()
-    )
+def test_pcp_master_rollback_preserves_native_registry(publication, monkeypatch):
+    activation, context, selected, models = publication
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    original = models.models[activation._ARCH]
+    activation.activate_extension(context)
+    assert models.models[activation._ARCH] is original
+    assert not selected
+    assert not activation.pcp_enabled_for(config())
+    assert "dsv41-pcp-megamoe" not in activation.extension_spec().capabilities
 
 
 @pytest.fixture
@@ -336,26 +255,21 @@ def test_pcp_activation_installs_selector_once_before_model_publication(publicat
 
 @pytest.mark.parametrize('width', [1, 4, 8])
 @pytest.mark.parametrize('backend', ['deep_gemm', 'deep_gemm_mega_moe'])
-def test_auto_pcp_registers_before_config_but_selects_only_for_the_serving_profile(
-        publication, monkeypatch, width, backend):
-    from hcu_adapter.kernels import pcp_fork
-    from hcu_vllm_das.dsv41.profile_worker import WORKER
-
+def test_native_pcp_keeps_core_model_and_worker(publication, monkeypatch, width, backend):
     activation, context, selected, models = publication
-    monkeypatch.setattr(pcp_fork, '_automatic_defaults', False)
-    monkeypatch.delenv('VLLM_HCU_DSV41_PCP_ATTENTION', raising=False)
-    monkeypatch.delenv('HCU_VLLM_PCP_IMPL', raising=False)
-    monkeypatch.delenv('HCU_DISABLE_OPS', raising=False)
+    monkeypatch.delenv(activation._FLAG, raising=False)
+    original = models.models[activation._ARCH]
     activation.activate_extension(context)
-    assert models.models[activation._ARCH].module_name == activation._PLUGIN[0]
+    activation.check_health()
     cfg = config(width)
     cfg.kernel_config.moe_backend = backend
     cfg.model_config.hf_text_config = NS(
         model_type='deepseek_v41_text', num_hidden_layers=40, hidden_size=5120)
-    assert activation.pcp_enabled_for(cfg) is (width > 1)
-    assert pcp_fork.mode_for_config(cfg) == ('native' if width > 1 else 'stock')
-    uses_profile_worker = width == 8 or (width == 4 and backend == 'deep_gemm_mega_moe')
-    assert selected[0]('auto', cfg) == (WORKER if uses_profile_worker else 'auto')
+    assert models.models[activation._ARCH] is original
+    assert activation._key(original) == activation._NATIVE
+    assert not activation.pcp_enabled_for(cfg)
+    assert selected == []
+    assert cfg.parallel_config.prefill_context_parallel_size == width
 
 
 def test_profile_policy_change_after_publication_is_latched(publication, monkeypatch):
@@ -402,10 +316,10 @@ def test_real_mhc_oot_allocation_is_used_by_the_pcp_constructor(monkeypatch):
 @pytest.mark.parametrize("attention,companion,expected", [
     ("1", True, True),
     ("0", True, False),
-    (None, True, True),
+    (None, True, False),
     (None, False, False),
 ])
-def test_required_pcp_capability_follows_explicit_and_automatic_pcp(
+def test_required_pcp_capability_needs_explicit_selection(
         publication, monkeypatch, attention, companion, expected):
     from hcu_adapter.extensions import ExtensionContext, RequiredExtensionError, activate_extensions
     from hcu_adapter.kernels import pcp_fork

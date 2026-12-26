@@ -131,7 +131,7 @@ def test_owned_instance_reuses_real_core_select_and_state(monkeypatch):
     monkeypatch.setattr(m,'enabled',lambda cfg:True)
     monkeypatch.setattr(m,'_requested',lambda:True)
     monkeypatch.setattr(m,'_can_route',lambda *args:True)
-    calls=[];weights=torch.ones((2,8),dtype=torch.float32);ids=torch.arange(8,dtype=torch.int64).expand(2,-1)
+    calls=[];weights=torch.ones((2,8),dtype=torch.float32);ids=torch.arange(8,dtype=torch.int64).repeat(2,1)
     monkeypatch.setattr(m,'fused_topk_bias',lambda **kw:calls.append(kw) or (weights,ids))
     assert m.attach(root,config()) is root
     bound=router._compute_routing.__func__;assert bound is not original_class_method
@@ -173,14 +173,14 @@ def test_metadata_contract_has_no_device_value_scan(monkeypatch,change):
     monkeypatch.setattr(m,'_device_supported',lambda device:True)
     if change=='logit_dtype':x=x.half()
     elif change=='hidden_dtype':h=h.float()
-    elif change=='bias_dtype':router.e_score_correction_bias=router.e_score_correction_bias.half()
+    elif change=='bias_dtype':router.e_score_correction_bias=torch.nn.Parameter(router.e_score_correction_bias.half())
     elif change=='logit_stride':x=torch.ones(2,512)[:,::2]
-    elif change=='bias_stride':router.e_score_correction_bias=torch.ones(512)[::2]
+    elif change=='bias_stride':router.e_score_correction_bias=torch.nn.Parameter(torch.ones(512)[::2])
     elif change=='empty':x=x[:0];h=h[:0]
     elif change=='rows':x=x[:1]
     elif change=='hidden_width':h=h[:,:1024]
     elif change=='logit_width':x=x[:,:128].contiguous()
-    elif change=='bias_width':router.e_score_correction_bias=torch.ones(128)
+    elif change=='bias_width':router.e_score_correction_bias=torch.nn.Parameter(torch.ones(128))
     elif change=='no_bias':router.e_score_correction_bias=None
     elif change=='topk':router.top_k=4
     elif change=='groups':router.num_expert_group=2

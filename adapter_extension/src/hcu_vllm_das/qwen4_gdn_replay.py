@@ -328,7 +328,7 @@ def _install_config():
     original = Config.verify_and_update_config
     if getattr(original, "_hcu_replay_installed", False):
         return
-    compute = SpeculativeConfig.compute_hash
+    compute = SpeculativeConfig.compile_factors
 
     @wraps(original)
     def verify(vllm_config):
@@ -338,16 +338,17 @@ def _install_config():
             configure(vllm_config)
 
     @wraps(compute)
-    def compute_hash(self):
+    def compile_factors(self):
         base = compute(self)
         key = getattr(self, "_hcu_qwen4_replay", None)
         if not key:
             return base
-        return sha256(repr((base, "qwen4-gdn-replay-v2", key)).encode()).hexdigest()
+        # Leave normalization and cache key generation to the Core.
+        return {**base, "hcu_qwen4_gdn_replay_v2": key}
 
     verify._hcu_replay_installed = True
     Config.verify_and_update_config = staticmethod(verify)
-    SpeculativeConfig.compute_hash = compute_hash
+    SpeculativeConfig.compile_factors = compile_factors
 
 
 def install():

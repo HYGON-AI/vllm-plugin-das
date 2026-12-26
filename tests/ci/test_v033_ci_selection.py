@@ -195,6 +195,8 @@ class SelectionTests(unittest.TestCase):
         } | {'tests/vllm033/test_slimquant.py',
              'tests/vllm033/test_minimax31_shared_w8a8_gpu.py',
              'tests/vllm033/test_pcp_short_extend.py',
+             'tests/vllm033/test_glm5next_kpool.py',
+             'tests/vllm033/test_offline_eplb_roundtrip.py',
              'tests/vllm033/test_bw1000_diffkv.py',
              'tests/vllm033/test_minimax31_prefill_gpu.py',
              'tests/vllm033/test_minimax31_online_markov.py',

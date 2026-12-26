@@ -149,6 +149,9 @@ def platform(monkeypatch):
             parallel.worker_cls = "vllm.v1.worker.gpu_worker.Worker"
 
     monkeypatch.setattr(HcuPlatform.__base__, "check_and_update_config", classmethod(core_check))
+    from hcu_vllm_das import v41_pcp_activation
+    monkeypatch.setattr(v41_pcp_activation, "_state", None)
+    monkeypatch.setenv("VLLM_HCU_DSV41_PCP_ATTENTION", "1")
     monkeypatch.delenv("VLLM_HCU_DSV41_PCP_PROFILE_WORKER", raising=False)
     return Host, profile_worker
 
@@ -222,6 +225,10 @@ def test_auto_worker_keeps_adapter_lifecycle(monkeypatch):
         pass
 
     config = _profile_config(None)
+    from hcu_vllm_das import v41_pcp_activation
+    monkeypatch.setattr(v41_pcp_activation, "_state", None)
+    monkeypatch.setenv("VLLM_HCU_DSV41_PCP_ATTENTION", "1")
+    config.parallel_config.all2all_backend = "allgather_reducescatter"
     config.parallel_config.distributed_executor_backend = "mp"
     config.compilation_config = NS(cudagraph_mode=CUDAGraphMode.NONE)
     config.model_config.is_mm_prefix_lm = False

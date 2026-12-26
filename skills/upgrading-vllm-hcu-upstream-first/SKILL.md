@@ -7,6 +7,21 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+Build the Plugin in a fresh staging directory. Verify the installed Python file set
+and bytes before running device or portable tests. Never reuse a stale build/lib.
+Keep native prefill metadata, typed token writes and compressor projections on
+0.36. Use compile_factors for graph identity. Test explicit PCP opt-in, master
+rollback and native model ownership separately. Classify gfx938-only tests in
+both the marker and runner selection, and reject skipped device results.
+
+For local FlashMLA check both the fused MSA entry and the split page expansion
+plus sparse prefill path. Verify changed page tables and prefix bounds in captured
+DeepGEMM H16 calls. A module named paged_mqa_logits may expose only
+fp8_fp4_paged_mqa_logits. Keep that ABI mapping in deepgemm_api and respect the
+configured backend and operator switch. BoltOps GEMM validation belongs to the
+Adapter L1 matrix. Do not infer model dispatch or latency from a kernel check.
+
+
 Build `adapter_extension/`. Pin Core to `770a0d5eab903ce8c34f7fd24334cb190dabae94`.
 The inherited `tests/vllm033` and `tools/run_v033_ci.py` names identify the original
 suite. Validate the actual release in installed subprocesses, compare the
