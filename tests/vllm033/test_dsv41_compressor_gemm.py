@@ -2,16 +2,13 @@
 """Portable CPU unit tests for DSV4.1 Split-N compressor GEMM and runtime patch."""
 from __future__ import annotations
 
-import functools
-import linecache
-import textwrap
 import weakref
 from types import SimpleNamespace as NS
 
 import pytest
 import torch
 
-from hcu_vllm_das.dsv41 import compressor_gemm, prefill_runtime
+from hcu_vllm_das.dsv41 import compressor_gemm
 
 
 @pytest.fixture(autouse=True)
@@ -261,63 +258,22 @@ def test_hipblaslt_handle_is_pinned_to_one_stream(monkeypatch):
     assert submissions == [(7, 101), (7, 101)]
 
 
-def test_use_fast_compressor_gemm_rewrite_and_foreign_wrapper_rejection(monkeypatch):
-    orig_mm = torch.mm
-    _patch_cpu_cuda_tensor(monkeypatch, orig_mm)
-    _stub_cuda_device_and_capture(monkeypatch)
-    monkeypatch.setattr(
-        compressor_gemm, "caching_allocator_headroom_bytes", lambda _dev: 256 * 1024 * 1024
-    )
+def test_native_projection_remains_unchanged(monkeypatch):
+    # v0.36 owns _run_parallel_input_projections. The optional provider
+    # must neither rewrite that method nor replace the framework matmul.
+    import inspect
+    from vllm.models.deepseek_v41 import attention as common
 
-    method_src = textwrap.dedent(
-        """\
-        def _run_parallel_input_projections(self, hidden_states, compressor):
-            if True:
-                def compressor_kv_score() -> torch.Tensor:
-                    return torch.mm(
-                        hidden_states,
-                        compressor.fused_wkv_wgate.weight.T,
-                        out_dtype=torch.float32,
-                    )
-
-                return compressor_kv_score()
-        """
-    )
-    filename = "<test_compressor_gemm_rewrite>"
-    linecache.cache[filename] = (
-        len(method_src),
-        None,
-        method_src.splitlines(keepends=True),
-        filename,
-    )
-    ns = {"torch": torch}
-    exec(compile(method_src, filename, "exec"), ns)
-    raw_method = ns["_run_parallel_input_projections"]
-
-    rewritten = prefill_runtime._use_fast_compressor_gemm(raw_method)
-    assert rewritten.__name__ == "_run_parallel_input_projections"
+    cls = common.DeepseekV4Attention
+    original = inspect.getattr_static(cls, "_run_parallel_input_projections")
+    mm = torch.mm
+    monkeypatch.setenv(compressor_gemm.MODE_ENV, "torch")
+    _patch_cpu_cuda_tensor(monkeypatch, mm)
+    patched = torch.mm
     x = torch.randn((832, 16), dtype=torch.bfloat16)
-    comp = NS(fused_wkv_wgate=NS(weight=torch.randn((1024, 16), dtype=torch.bfloat16)))
-    res = rewritten(object(), x, comp)
-    assert compressor_gemm.get_last_backend() == "split_n"
-    split_ref = torch.cat(
-        (
-            orig_mm(x.float(), comp.fused_wkv_wgate.weight[:512].T.float()),
-            orig_mm(x.float(), comp.fused_wkv_wgate.weight[512:].T.float()),
-        ),
-        dim=1,
-    )
-    assert torch.equal(res, split_ref)
-    torch.testing.assert_close(
-        res,
-        orig_mm(x.float(), comp.fused_wkv_wgate.weight.T.float()),
-        rtol=1e-5,
-        atol=1e-5,
-    )
-
-    @functools.wraps(raw_method)
-    def foreign(self, *args, **kwargs):
-        return raw_method(self, *args, **kwargs)
-
-    with pytest.raises(RuntimeError, match="already wrapped"):
-        prefill_runtime._use_fast_compressor_gemm(foreign)
+    weight = torch.randn((1024, 16), dtype=torch.bfloat16)
+    result = compressor_gemm.compressor_kv_score_mm(x, weight)
+    assert compressor_gemm.get_last_backend() == "torch"
+    torch.testing.assert_close(result, mm(x.float(), weight.float().T))
+    assert inspect.getattr_static(cls, "_run_parallel_input_projections") is original
+    assert torch.mm is patched

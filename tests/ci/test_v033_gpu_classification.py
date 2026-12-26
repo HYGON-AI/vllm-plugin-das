@@ -56,6 +56,31 @@ class HardwareClassificationTests(unittest.TestCase):
                 self.assertTrue(runner._has_hcu_contracts(path))
                 self.assertIn(path.relative_to(ROOT).as_posix(), runner.test_files('device'))
 
+    def test_boltops_isolated_before_collection_and_junit_is_complete(self):
+        import tempfile
+        from unittest.mock import patch
+        from types import SimpleNamespace
+
+        calls = []
+
+        def execute(args, **kwargs):
+            calls.append(args)
+            report = Path(args[args.index('--junitxml') + 1])
+            report.write_text('<testsuites><testsuite><testcase/></testsuite></testsuites>')
+            return SimpleNamespace(returncode=0)
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                runner.subprocess, 'run', side_effect=execute):
+            output = Path(directory) / 'device.xml'
+            files = ['other.py', runner.FRESH_IMPORT_TEST]
+            self.assertEqual(runner.run_pytest(files, ['-m', 'hcu'], {}, output, 'device'), 0)
+            self.assertEqual(len(calls), 2)
+            self.assertIn(files[1], calls[0])
+            self.assertNotIn(files[0], calls[0])
+            self.assertIn(files[0], calls[1])
+            self.assertNotIn(files[1], calls[1])
+            self.assertEqual(len(list(runner.ET.parse(output).iter('testcase'))), 2)
+
     def test_strict_result_gate_still_rejects_skips(self):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:

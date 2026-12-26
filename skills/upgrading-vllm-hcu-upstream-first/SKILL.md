@@ -7,6 +7,24 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+Schedule independent suites and model checks concurrently across all allocated
+idle HCUs. Use all eight devices on each fully available and authorized node.
+Confirm host processes, physical IDs, memory, utilization and container visibility
+before each assignment. Respect the approved subset on shared nodes and expand
+only when authorized and the remaining devices are free. Keep node names and
+addresses in local job records. Track devices, ports, process IDs and results by
+revision. Refill freed slots with the next applicable case. Stagger compilation
+or model loading when CPU, host memory or shared storage limits concurrency.
+Keep scheduling masks out of ordinary serve examples.
+
+Compare native dense projections against Adapter's `--linear-backend boltops`
+(`--gemm-backend boltops` is an alias). Keep MoE and quantization dispatch
+independent. Check actual execution, dynamic full-graph tracing and changed
+inputs on replay. Verify default extensible KV growth through first decode.
+Run the MiniMax BoltOps registration test before other imports in its own
+interpreter. Preserve each case in the combined JUnit report and fail the
+tier on any missing, skipped, errored or failed group.
+
 Build the Plugin in a fresh staging directory. Verify the installed Python file set
 and bytes before running device or portable tests. Never reuse a stale build/lib.
 Keep native prefill metadata, typed token writes and compressor projections on

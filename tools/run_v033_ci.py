@@ -261,12 +261,38 @@ def main():
     # Select actual pytest markers rather than inferring hardware from its name.
     markers = {'device': 'hcu and not gfx938', 'device-gfx938': 'hcu', 'portable': 'not hcu'}
     marker_args = [] if args.tier == 'source' else ['-m', markers[args.tier]]
-    result = subprocess.run([sys.executable, '-m', 'pytest', '-q', *files, *marker_args,
-        '--strict-markers', '--junitxml', str(args.junit.resolve()),
-        '-o', 'xfail_strict=true', '-o', 'cache_dir=.pytest_cache/v033'], cwd=ROOT, env=environment)
-    if result.returncode:
-        return result.returncode
-    validate_result(args.junit)
+    return run_pytest(files, marker_args, environment, args.junit.resolve(), args.tier)
+
+
+# MiniMax must verify the BoltOps installation before its first import.
+# Other tests legitimately import BoltOps during collection.
+FRESH_IMPORT_TEST = 'tests/vllm033/test_minimax_boltops_fallback_hcu.py'
+
+
+def run_pytest(files, marker_args, environment, junit, tier):
+    groups = [files]
+    if tier == 'device' and FRESH_IMPORT_TEST in files and len(files) > 1:
+        groups = [[FRESH_IMPORT_TEST], [f for f in files if f != FRESH_IMPORT_TEST]]
+    reports = []
+    status = 0
+    for index, group in enumerate(groups):
+        output = junit if len(groups) == 1 else junit.with_suffix(f'.{index}.xml')
+        result = subprocess.run([sys.executable, '-m', 'pytest', '-q', *group, *marker_args,
+            '--strict-markers', '--junitxml', str(output),
+            '-o', 'xfail_strict=true', '-o', 'cache_dir=.pytest_cache/v033'],
+            cwd=ROOT, env=environment)
+        status = status or result.returncode
+        reports.append(output)
+    if len(reports) > 1:
+        suites = ET.Element('testsuites')
+        for path in reports:
+            root = ET.parse(path).getroot()
+            suites.extend([root] if root.tag == 'testsuite' else list(root))
+        ET.ElementTree(suites).write(junit, encoding='utf-8', xml_declaration=True)
+    if status:
+        return status
+    for path in reports:
+        validate_result(path)
     return 0
 
 
