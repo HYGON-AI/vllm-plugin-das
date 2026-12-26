@@ -6,7 +6,7 @@
 
 import copy
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
@@ -25,6 +25,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm_hcu.v1.attention.backends.fa_utils import (
+    PrefillPageMap,
     flash_attn_supports_fp8,
     flash_attn_supports_quant_query_input,
     get_flash_attn_version,
@@ -149,6 +150,23 @@ def _get_flash_attn_mode() -> str:
     from vllm_hcu.platforms.hcu import get_hcu_flash_attn_mode
 
     return get_hcu_flash_attn_mode()
+
+
+def _uses_prefill_page_map(
+    vllm_config: "VllmConfig", kv_cache_spec: "AttentionSpec"
+) -> bool:
+    from vllm_hcu.patch.config import get_hcu_config
+
+    # Both NHD and the HND compatibility path expose 128-token pages as bshd.
+    return (
+        getattr(kv_cache_spec, "block_size", None) == 128
+        and get_hcu_config(vllm_config).qwen3_vl_phase_gemm
+    )
+
+
+def _page_map_kwargs(metadata):
+    page_map = getattr(metadata, "prefill_page_map", None)
+    return {} if page_map is None else {"_prefill_page_map": page_map}
 
 
 def _select_flash_attn_varlen_func():
@@ -443,6 +461,11 @@ class FlashAttentionMetadata:
     decode_query_len: int = 0
     prefill_max_query_len: int = 0
 
+    # All layers of this attention group share the same step and block table.
+    prefill_page_map: PrefillPageMap | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
 
 def _get_sliding_window_configs(
     vllm_config: VllmConfig,
@@ -531,6 +554,13 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
     ) -> AttentionCGSupport:
         if vllm_config.parallel_config.prefill_context_parallel_size > 1:
             return AttentionCGSupport.NEVER
+        if cls._cudagraph_support != AttentionCGSupport.ALWAYS:
+            return cls._cudagraph_support
+        if _uses_prefill_page_map(vllm_config, kv_cache_spec):
+            # PrefillPageMap reads page IDs and lengths on the host. A mixed
+            # FULL graph cannot capture those copies or refresh them on replay.
+            # Uniform decode never builds the map.
+            return AttentionCGSupport.UNIFORM_BATCH
         if _SPLIT_PD:
             from vllm_hcu.platforms.hcu import get_hcu_flash_attn_mode
 
@@ -565,6 +595,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             vllm_config.parallel_config.decode_context_parallel_size,
         )
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._reuse_prefill_pages = _uses_prefill_page_map(vllm_config, kv_cache_spec)
         if _SPLIT_PD:
             # Decode-first batch reordering gives the split a contiguous
             # decode prefix; the threshold is bumped for spec decode
@@ -897,6 +928,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             causal=causal,
             sliding_window=effective_sliding_window,
         )
+        if getattr(self, "_reuse_prefill_pages", False) and max_query_len > 16:
+            attn_metadata.prefill_page_map = PrefillPageMap()
         return attn_metadata
 
     def update_block_table(
@@ -907,6 +940,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
     ) -> FlashAttentionMetadata:
         new_metadata = copy.copy(metadata)
         new_metadata.block_table = blk_table
+        if getattr(metadata, "prefill_page_map", None) is not None:
+            new_metadata.prefill_page_map = PrefillPageMap()
         new_metadata.slot_mapping = slot_mapping
         return new_metadata
 
@@ -1257,22 +1292,23 @@ class FlashAttentionImpl(AttentionImpl):
                         scope="local",
                     )
                     varlen_fwd_unified(
-                    q=query[:num_actual_tokens],
-                    k=key_cache,
-                    v=value_cache,
-                    cu_seqlens_q=cu_seqlens_q,
-                    seqused_k=seqused_k,
-                    block_table=block_table,
-                    max_seqlen_q=max_seqlen_q,
-                    max_seqlen_k=max_seqlen_k,
-                    softmax_scale=self.scale,
-                    causal=attn_metadata.causal,
-                    softcap=self.logits_soft_cap,
-                    window_size=sliding_window_size,
-                    alibi_slopes=self.alibi_slopes,
-                    s_aux=self.sinks,
-                    out=output[:num_actual_tokens],
-                    )   
+                        **_page_map_kwargs(attn_metadata),
+                        q=query[:num_actual_tokens],
+                        k=key_cache,
+                        v=value_cache,
+                        cu_seqlens_q=cu_seqlens_q,
+                        seqused_k=seqused_k,
+                        block_table=block_table,
+                        max_seqlen_q=max_seqlen_q,
+                        max_seqlen_k=max_seqlen_k,
+                        softmax_scale=self.scale,
+                        causal=attn_metadata.causal,
+                        softcap=self.logits_soft_cap,
+                        window_size=sliding_window_size,
+                        alibi_slopes=self.alibi_slopes,
+                        s_aux=self.sinks,
+                        out=output[:num_actual_tokens],
+                    )
 
                 else:
                     path_name = (
@@ -1285,6 +1321,7 @@ class FlashAttentionImpl(AttentionImpl):
                         scope="local",
                     )
                     _select_flash_attn_varlen_func()(
+                        **_page_map_kwargs(attn_metadata),
                         q=query[:num_actual_tokens],
                         k=key_cache,
                         v=value_cache,
@@ -1397,6 +1434,7 @@ class FlashAttentionImpl(AttentionImpl):
             # Prefill/extends follow with their own varlen layout.
             fa_func(
                 q=query[num_decode_tokens:num_actual_tokens],
+                **_page_map_kwargs(attn_metadata),
                 out=output[num_decode_tokens:num_actual_tokens],
                 cu_seqlens_q=cu_seqlens_q[num_decodes:] - num_decode_tokens,
                 max_seqlen_q=attn_metadata.prefill_max_query_len,
@@ -1421,6 +1459,7 @@ class FlashAttentionImpl(AttentionImpl):
         )
         fa_func(
             q=query[:num_actual_tokens],
+            **_page_map_kwargs(attn_metadata),
             out=output[:num_actual_tokens],
             cu_seqlens_q=cu_seqlens_q,
             max_seqlen_q=attn_metadata.max_query_len,

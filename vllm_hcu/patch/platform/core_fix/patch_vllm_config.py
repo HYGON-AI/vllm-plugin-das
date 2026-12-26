@@ -33,7 +33,8 @@ TARGETS = (
     f"{TARGET_MODULE}.VllmConfig._maybe_enable_breakable_cudagraph",
 )
 _MARKER = "_vllm_hcu_feature_config_patch_applied"
-_QWEN3_VL_SWITCHES = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
+_QWEN3_VL_MODEL_DEFAULTS = ("vision_rope", "vision_bias", "qwen3_vl_mlp")
+_QWEN3_VL_SWITCHES = (*_QWEN3_VL_MODEL_DEFAULTS, "qwen3_vl_phase_gemm")
 _HCU_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "HYV4ForCausalLM",
@@ -728,7 +729,7 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
             getattr(hf_config, "model_type", None) == "qwen3_vl"
             and hcu_envs.custom_ops_enabled()
         )
-        for name in _QWEN3_VL_SWITCHES:
+        for name in _QWEN3_VL_MODEL_DEFAULTS:
             if getattr(feature_config, name) is None:
                 updates[name] = default
     if feature_config.hcu_flash_attn_mode is None:
@@ -743,10 +744,13 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
     )
     # Direct VllmConfig construction can share the caller's request too.
     # Preserve GLM PCP and DSpark's shared mappings for unrelated configs.
+    # Phase dispatch has a concrete False default. Only an opt-in counts
+    # as a request, unlike the tri-state switches with model defaults.
     isolate_request = not frozen and (
-        any(
+        incoming_feature_config.qwen3_vl_phase_gemm
+        or any(
             getattr(incoming_feature_config, name) is not None
-            for name in _QWEN3_VL_SWITCHES
+            for name in _QWEN3_VL_MODEL_DEFAULTS
         )
         or not (is_glm53_pcp(vllm_config) or is_dspark_enabled(vllm_config))
     )

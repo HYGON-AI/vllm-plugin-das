@@ -3973,3 +3973,21 @@ def test_rescoped_config_clone_preserves_frozen_glm53_target(
         assert _vllm_hash(original) == target_hash
         assert kda_cp_head_size(target) == target_heads
         assert clone.additional_config["unrelated"] is unrelated
+
+
+@pytest.mark.parametrize("family", ["glm53_pcp", "dspark"])
+@pytest.mark.parametrize("phase", [None, False, True])
+def test_phase_opt_in_preserves_shared_config(family, phase):
+    if family == "glm53_pcp":
+        config = _glm53_head_hash_config()
+    else:
+        config = _validation_config(HcuFeatureConfig())
+        config.model_config.architectures = ["DeepseekV4ForCausalLM"]
+        config.speculative_config = SimpleNamespace(method="dspark")
+    shared = config.additional_config
+    if phase is None:
+        shared["hcu"].pop("qwen3_vl_phase_gemm")
+    else:
+        shared["hcu"]["qwen3_vl_phase_gemm"] = phase
+    patch_vllm_config.validate_and_update_hcu_config(config)
+    assert (config.additional_config is shared) is (phase is not True)
