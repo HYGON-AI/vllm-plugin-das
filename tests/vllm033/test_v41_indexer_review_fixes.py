@@ -470,7 +470,7 @@ def _pcp_config(width=8):
         kv_transfer_config=None, kernel_config=NS(monokernel=False),
         cache_config=NS(swa_bounded_replay=False),
         attention_config=NS(backend=None, indexer_sparse_logits=False,
-                            resolve_indexer_kv_dtype=lambda _: 'fp8'))
+                            resolve_indexer_logits_dtype=lambda default: default, resolve_indexer_kv_dtype=lambda _: 'fp8'))
 
 
 def test_plugin_pcp_selector_applies_the_mode_gate(monkeypatch):

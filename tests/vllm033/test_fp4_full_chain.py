@@ -29,6 +29,7 @@ class Linear(torch.nn.Module):
         super().__init__()
         self.output_size = sum(output_size) if isinstance(output_size, list) else output_size
         self.weight = torch.empty(0, device='cpu')
+        self.quant_method = None
         self.calls = []
     def forward(self, x):
         self.calls.append(x)
@@ -56,6 +57,7 @@ class CaptureKernel:
 @pytest.fixture
 def chain(monkeypatch):
     cfg = config()
+    monkeypatch.setattr(impl.rocm, "get_current_vllm_config", lambda: cfg)
     hf = cfg.model_config.hf_config
     hf.__dict__.update(hidden_size=128, q_lora_rank=128, o_lora_rank=16,
                        num_attention_heads=1, head_dim=128, o_groups=1,
@@ -64,7 +66,7 @@ def chain(monkeypatch):
                        candidate_block_size=0, num_hidden_layers=2, rms_norm_eps=1e-6,
                        max_position_embeddings=4096, index_topk=4)
     hf.compress_ratios = [1, 0]
-    cfg.compilation_config = NS(static_forward_context={})
+    cfg.compilation_config = NS(static_forward_context={}, cudagraph_mode=None)
     cfg.quant_config = None
     cfg.model_config.quantization = None
     cfg.cache_config.cache_dtype = 'fp8_ds_mla'
@@ -80,6 +82,8 @@ def chain(monkeypatch):
     # MXFP4 indexer cache: `fp4_indexer.applicable()` now asks core whether the
     # model actually uses one, and core resolves `auto` to `fp8`.
     cfg.attention_config = attention_config('mxfp4')
+    cfg.attention_config.resolve_indexer_logits_dtype = lambda default: default
+    cfg.attention_config.sparse_mla_shard_q = False
     monkeypatch.setattr(activation, 'check_health', lambda: None)
     # This reader/constructor suite doubles owner publication; real deferred
     # admission and its ordering are covered by test_fp4_fp8_admission.
@@ -114,7 +118,7 @@ def chain(monkeypatch):
             if name in namespace:
                 monkeypatch.setitem(namespace, name, lambda: cfg)
         for name in ('ReplicatedLinear', 'MergedColumnParallelLinear',
-                     'ColumnParallelLinear', 'RowParallelLinear'):
+                     'ColumnParallelLinear', 'DeepseekV4GroupedWoA', 'RowParallelLinear'):
             if name in namespace:
                 monkeypatch.setitem(namespace, name, Linear)
         if 'RMSNorm' in namespace:
@@ -132,7 +136,7 @@ def chain(monkeypatch):
         def __init__(self, *args, **kwargs):
             super().__init__()
     monkeypatch.setitem(ns, 'DeepseekV4SWACache', Empty)
-    monkeypatch.setitem(ns, 'DeepseekCompressor', Empty)
+    monkeypatch.setattr(impl._Fp4CommonAttention, 'compressor_cls', Empty)
     monkeypatch.setattr(impl.rocm, '_aiter_sparse_mla_enabled', lambda *args: False)
     calls = []
     def gather(cache, slots, page_size):
@@ -237,7 +241,7 @@ def test_real_attention_constructor_selects_68byte_cache_before_binding(chain):
     cache = attention.indexer.k_cache
     assert isinstance(cache, impl.Fp4IndexerCache)
     assert cache.head_dim == 68 and not cache.rocm_mxfp4
-    spec = cache.get_kv_cache_spec(chain.cfg)
+    spec = cache.get_kv_cache_config(chain.cfg).spec
     assert spec.head_size == 68 and spec.num_states == 64
     assert spec.page_size_bytes >= 4352
     assert cache.get_attn_backend().get_builder_cls() is impl.Fp4MetadataBuilder
@@ -262,7 +266,7 @@ def test_platform_default_reaches_the_real_fp4_cache_constructor(chain, monkeypa
     assert chain.cfg.attention_config.indexer_kv_dtype == 'mxfp4'
     attention = make_attention(chain)
     cache = attention.indexer.k_cache
-    spec = cache.get_kv_cache_spec(chain.cfg)
+    spec = cache.get_kv_cache_config(chain.cfg).spec
     assert spec.head_size == 68
     assert spec.page_size_bytes >= 4352
     assert cache.get_attn_backend().get_builder_cls() is impl.Fp4MetadataBuilder

@@ -28,13 +28,13 @@ from .qkv_split import qualify_qkv_split, try_attention_split
 from .v41_pcp_layer_split import LayerSplitAttentionMixin, LayerSplitIndexerMixin
 
 
-# anchor-baseline(③): Core 5afd482929, 0.33.1.dev3, constructor globals are
-# private per-class views. A changed official source must be reviewed first.
+# Reviewed vLLM v0.36.0 (770a0d5e). Core owns cache and compressor
+# construction via hooks. Only the FP4 policy needs a private namespace.
 _HASHES = {
-    'attention': '3763cdcf7175cc9938fca5b7346d58a316fd7e9252f0adfea68ace3ddc2f6e4d',
-    'cache': 'e1749993e4c2664e8254f18e46c973cf4cc4d59f86ce8d6031fde21fd4dbcc2d',
-    'indexer': 'de4456631b3819ff05cccec895095c5bde438d79db5f1b1aca08eb43357b9a38',
-    'metadata': '0f730868e855863d4e2c1a2432e460bdf5858c7ee3dfbd3ce4bcce5f3e222565',
+    'attention': 'c3eefd2b724a635f1ba4d3f8c498c6f6a8065bfe2859686adb327e82f7cd786c',
+    'cache': '9c851d7343afbaab3201a8a019a9834b4299be12e7499ca9fcdb09ccd846ed20',
+    'indexer': '35d7fdf8a86d321559e2081ca205d15e52ac55496cad0f5a3f24504889600901',
+    'metadata': 'a4953e668be085335137989b6443331a732c433647794ad96b30730de77d3771',
 }
 _originals = {}
 
@@ -99,11 +99,12 @@ class Fp4MetadataBuilder(metadata.DeepseekV32IndexerMetadataBuilder):
 
     def _split_indexer_prefill_chunks(
         self, compressed_seq_lens_cpu, prefill_query_lens_cpu, workspace_size,
-        max_logits_bytes, request_offset=0,
+        max_logits_bytes, request_offset=0, fused_mqa_topk_eligible=False,
     ):
         return super()._split_indexer_prefill_chunks(
             compressed_seq_lens_cpu, prefill_query_lens_cpu, workspace_size,
-            self._prefill_logits_bytes or max_logits_bytes, request_offset)
+            self._prefill_logits_bytes or max_logits_bytes, request_offset,
+            fused_mqa_topk_eligible=fused_mqa_topk_eligible)
 
 
 class Fp4IndexerBackend(metadata.DeepseekV41IndexerBackend):
@@ -126,12 +127,12 @@ class Fp4IndexerCache(common.DeepseekV4IndexerCache):
     def get_attn_backend(self):
         return Fp4IndexerBackend
 
-    def get_kv_cache_spec(self, vllm_config):
+    def get_kv_cache_config(self, vllm_config):
         plan = validate_config(vllm_config)
         if (plan is None or self.head_dim != 68
                 or self.compress_ratio not in plan.ratios):
             raise ValueError('FP4 cache/spec admission changed before allocation')
-        return super().get_kv_cache_spec(vllm_config)
+        return super().get_kv_cache_config(vllm_config)
 
     def bind_kv_cache(self, kv_cache):
         cache_view(kv_cache.squeeze(1))
@@ -139,7 +140,7 @@ class Fp4IndexerCache(common.DeepseekV4IndexerCache):
 
 
 _INDEXER_INIT = _constructor('indexer', common.DeepseekV4Indexer.__init__,
-                             {'dsa_indexer_uses_fp4': _select})
+                             {'_indexer_uses_fp4': _select})
 
 
 class Fp4Indexer(common.DeepseekV4Indexer):
@@ -201,12 +202,15 @@ def _compressor_factory(*args, **kwargs):
 
 
 _COMMON_INIT = _constructor('attention', common.DeepseekV4Attention.__init__,
-                            {'DeepseekV4IndexerCache': Fp4IndexerCache,
-                             'dsa_indexer_uses_fp4': _select,
-                             'DeepseekCompressor': _compressor_factory})
+                            {'_indexer_uses_fp4': _select})
 
 
 class _Fp4CommonAttention(common.DeepseekV4Attention):
+    compressor_cls = staticmethod(_compressor_factory)
+
+    def _indexer_cache_cls(self):
+        return Fp4IndexerCache
+
     def __init__(self, *args, **kwargs):
         cfg = args[0] if args else kwargs['vllm_config']
         preflight(cfg)

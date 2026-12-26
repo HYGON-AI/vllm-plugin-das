@@ -65,7 +65,7 @@ def test_pcp8_without_speculation_and_fp8_route_unchanged(chain, monkeypatch):
     assert validate_config(cfg) and v41_pcp.validate_config(cfg)
     from hcu_vllm_das.models import v41_pcp as models
     assert models._fp4_attention(cfg) is impl.Fp4PcpAttention
-    assert models._FP4_PCP_DECODER_INIT.__globals__['Engram'] is models.HcuV41PcpEngram
+    assert models._FP4_PCP_DECODER_INIT.__globals__['RocmEngram'] is models.HcuV41PcpEngram
     monkeypatch.setenv('HCU_VLLM_FP4_INDEXER_IMPL', 'stock')
     cfg.attention_config.resolve_indexer_kv_dtype = lambda _: 'fp8'
     assert validate_config(cfg) is None
@@ -116,7 +116,7 @@ def test_real_pcp_attention_keeps_native_schedule_and_source_cache(chain, ratio)
     assert isinstance(attention.indexer, impl.Fp4Indexer)
     assert attention.indexer.indexer_op.use_pcp
     assert attention.indexer.k_cache.head_dim == 68
-    assert attention.indexer.k_cache.get_kv_cache_spec(cfg).num_states == 64 // ratio
+    assert attention.indexer.k_cache.get_kv_cache_config(cfg).spec.num_states == 64 // ratio
 
 
 @pytest.mark.parametrize('memory_gib,enabled', [(96, False), (144, True)])
@@ -127,7 +127,7 @@ def test_w4a8_pcp8_short_prefill_row_policy(chain, monkeypatch, memory_gib, enab
     if producer:
         # Exercise the real reader constructor without setting up transport.
         monkeypatch.setattr(v41_pcp.pcp_fork, 'validate_kv_transfer_config', lambda cfg: None)
-        cfg.kv_transfer_config = NS(kv_role='kv_producer')
+        cfg.kv_transfer_config = NS(kv_role='kv_producer', kv_connector='MooncakeConnector', kv_connector_module_path=None, is_kv_consumer=False, kv_connector_extra_config={})
     monkeypatch.setattr(torch.cuda, 'get_device_properties',
                         lambda _device: NS(total_memory=memory_gib * 1024**3))
     attention = impl.Fp4PcpAttention(

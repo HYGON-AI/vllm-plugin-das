@@ -14,7 +14,7 @@ from hcu_vllm_das import static_eplb_runtime as static
 from hcu_vllm_das import v41_pcp
 from hcu_vllm_das.models import v41_pcp as models
 from vllm.models.deepseek_v41 import compressor as native
-from vllm.v1.kv_cache_interface import CircularBufferSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 
 def config(width=8, speculative=5):
@@ -31,7 +31,7 @@ def config(width=8, speculative=5):
 
 
 def builder(width=8, capacity=8, speculative=5):
-    spec = CircularBufferSpec(
+    spec = AttentionSpec(
         block_size=capacity, num_kv_heads=1, head_size=1024,
         head_size_v=0, dtype=torch.float32)
     return owned.HcuPcpDSparkCompressorMetadataBuilder(
@@ -49,13 +49,8 @@ def test_static_target_and_native_draft_are_separate(monkeypatch):
     assert models.select_attention(cfg) is owned.HcuV41PcpDSparkAttention
     cfg.speculative_config = None
     assert models.select_attention(cfg) is v41_pcp.HcuV41PcpAttention
-    # The namespace substitutions are private and keep native executable code.
-    assert native.DeepseekCompressor.__init__.__globals__['CompressorStateCache'] is (
-        native.CompressorStateCache)
-    assert owned.HcuPcpDSparkCompressor.__init__.__code__ is (
-        native.DeepseekCompressor.__init__.__code__)
-    assert owned.HcuV41PcpDSparkAttention.__mro__.index(owned._PcpDSparkAttentionBase) < (
-        owned.HcuV41PcpDSparkAttention.__mro__.index(owned.attention.DeepseekV4Attention))
+    assert owned.HcuPcpDSparkCompressor.__init__.__code__ is native.DeepseekCompressor.__init__.__code__
+    assert issubclass(owned.HcuPcpDSparkCompressorMetadataBuilder, native.CompressorMetadataBuilder)
 
 
 def test_static_target_keeps_layer_split_for_dspark_with_swa_replay(monkeypatch):
@@ -72,8 +67,7 @@ def test_static_target_keeps_layer_split_for_dspark_with_swa_replay(monkeypatch)
     assert issubclass(selected, owned.HcuV41PcpDSparkAttention)
     assert selected.forward_mqa is split.LayerSplitAttentionMixin.forward_mqa
     assert selected._indexer_cls(None, None) is split.HcuV41PcpIndexer
-    assert selected.__mro__.index(owned._PcpDSparkAttentionBase) < (
-        selected.__mro__.index(owned.attention.DeepseekV4Attention))
+    assert selected.compressor_cls is owned.HcuPcpDSparkCompressor
     assert models._EPLB_DECODER_INIT.__globals__['_select_dsv4_attn_cls'] is models.select_attention
     assert models._FP4_EPLB_DECODER_INIT.__globals__['_select_dsv4_attn_cls'] is models._fp4_attention
 
@@ -114,13 +108,20 @@ def test_public_metadata_backend_uses_real_ring_capacity(speculative, capacity):
     assert cache.block_size == capacity
     backend = cache.get_attn_backend()
     instance = backend.get_builder_cls()(
-        cache.get_kv_cache_spec(cfg), [cache.prefix], cfg, torch.device('cpu'))
+        cache.get_kv_cache_config(cfg).spec, [cache.prefix], cfg, torch.device('cpu'))
     assert instance.capacity == capacity
     assert instance.vllm_config is cfg and cfg.speculative_config is not None
-    # Core's original restriction continues to apply to its own backend.
-    with pytest.raises(AssertionError):
-        native.CompressorMetadataBuilder(
-            instance.kv_cache_spec, [cache.prefix], cfg, torch.device('cpu'))
+    assert instance.tail_size == capacity
+    assert cache.get_kv_cache_config(cfg).manager_cls is native.CircularBufferManager
+
+
+@pytest.mark.parametrize("width", [1, 5, 7, 13, 31])
+def test_native_ring_holds_verification_and_previous_row(width):
+    cfg = config(speculative=width)
+    with patch.object(native, 'get_current_vllm_config', return_value=cfg):
+        cache = native.CompressorStateCache(1024, torch.float32, 'test.state_cache')
+    assert cache.block_size >= width + 2
+    assert cache.block_size & (cache.block_size - 1) == 0
 
 
 def test_undersized_ring_is_rejected():
@@ -150,15 +151,14 @@ def inputs(chunks, padded, step, capacity=8):
 
 
 def expected_keys(chunks, padded, capacity=8):
-    rows = min(padded, 64)
+    # Core emits one row per chunk and orders each tail newest first.
+    rows = min(max(padded, len(chunks)), 64)
     keys = torch.full((rows, capacity), -1, dtype=torch.long)
-    index = 0
-    for block, token_positions in chunks:
-        tail = token_positions[-capacity:]
+    for index, (block, token_positions) in enumerate(chunks):
+        tail = token_positions[-capacity:][::-1]
         if tail:
-            keys[index, capacity-len(tail):] = torch.tensor(
+            keys[index, :len(tail)] = torch.tensor(
                 [(block << 32) | position for position in tail])
-            index += 1
     return keys.flatten()
 
 
@@ -177,7 +177,8 @@ def run_native_forward(instance, metadata, positions, raw, ring, gathered_raw, r
     obj.rms_norm_eps = 1e-5
 
     def compress_double(raw, positions, state, slots, starts, req_ids, *args,
-                        prev_rows, prev_row_indices):
+                        prev_rows, prev_row_indices, kv_cache, kv_slot_mapping, cos_sin_cache):
+        assert kv_cache is kv_slot_mapping is cos_sin_cache is None
         for index in range(starts.numel()-1):
             start, end = int(starts[index]), int(starts[index+1])
             if start == end or slots[start] < 0 or positions[start] % 2 != 1:
@@ -282,7 +283,9 @@ def test_active_request_after_empty_chunks_is_not_truncated():
 def test_zero_token_metadata_has_empty_gathers():
     instance = builder(width=2)
     metadata, positions, _, _ = inputs([(3, []), (4, [])], 0, 1)
-    instance._link_pcp_chunks(metadata, 2, positions)
+    group = NS(all_gather=lambda t, dim: torch.cat([t, t], dim))
+    with patch.object(native, "get_pcp_group", return_value=group):
+        instance._link_pcp_chunks(metadata, 2, positions)
     assert metadata.gather_tokens.numel() == metadata.ring_write_slots.numel() == 0
     assert metadata.prev_row_indices.tolist() == [-1, -1]
 
@@ -297,8 +300,8 @@ def test_adaptive_verification_is_rejected():
 def test_fp4_constructor_uses_scoped_compressor_factory():
     from hcu_vllm_das import fp4_indexer
     from vllm.models.deepseek_v41 import attention
-    assert fp4_indexer._COMMON_INIT.__globals__['DeepseekCompressor'] is fp4_indexer._compressor_factory
-    assert attention.DeepseekV4Attention.__init__.__globals__['DeepseekCompressor'] is native.DeepseekCompressor
+    assert fp4_indexer.Fp4PcpAttention.compressor_cls is fp4_indexer._compressor_factory
+    assert attention.DeepseekV4Attention.compressor_cls is native.DeepseekCompressor
 
 
 def test_fp4_compressor_factory_preserves_native_fallback(monkeypatch):
