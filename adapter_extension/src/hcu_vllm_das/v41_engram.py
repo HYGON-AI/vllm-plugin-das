@@ -16,6 +16,7 @@ from vllm.forward_context import get_forward_context
 from vllm.distributed import (get_pcp_group, get_tensor_model_parallel_rank,
                               tensor_model_parallel_all_gather)
 from vllm.models.deepseek_v41.common import engram as native
+from vllm.models.deepseek_v41.amd.engram import RocmEngram
 from vllm.logger import init_logger
 from .engram_host import allocate_mapped
 from .v41_engram_int4 import PrivateEngramEmbedding
@@ -124,7 +125,7 @@ def _engram_prefetch_stream(device):
     return stream
 
 
-class HcuV41PcpEngram(native.Engram):
+class HcuV41PcpEngram(RocmEngram):
     # Exact native argument forwarding through a private class-name substitution,
     # rather than mirroring the embedding constructor's argument list.
     _create_embedding = _embedding_factory()

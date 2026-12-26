@@ -13,6 +13,7 @@ from types import FunctionType
 import torch
 from vllm.config import get_current_vllm_config
 from vllm.models.deepseek_v41.common import engram as native
+from vllm.models.deepseek_v41.amd.engram import RocmEngram
 from vllm.logger import init_logger
 from .v41_engram_int4 import PrivateEngramEmbedding
 
@@ -60,7 +61,7 @@ class HcuV41HostEmbedding(PrivateEngramEmbedding):
 def _factory():
     function = native.Engram._create_embedding
     actual = hashlib.sha256(inspect.getsource(function).encode()).hexdigest()
-    if (actual != 'ef2909d6afcc990d4a36677768da25e46f8f88bf779830469a143c436f42ae5c'
+    if (actual != '25d242154f90d9a812bdf88cece972e3f3b75d9e632dd23c24c7e87db14e837f'
             or function.__globals__.get('ParallelEngramEmbedding') is not native.ParallelEngramEmbedding):
         raise RuntimeError(f'HCU target Engram constructor source changed: {actual}')
     namespace = dict(function.__globals__, ParallelEngramEmbedding=HcuV41HostEmbedding)
@@ -69,7 +70,7 @@ def _factory():
     return clone
 
 
-class HcuV41HostEngram(native.Engram):
+class HcuV41HostEngram(RocmEngram):
     # Reuse native argument forwarding by a private class-name substitution;
     # do not copy the embedding parameter list or change Core globals.
     _create_embedding = _factory()

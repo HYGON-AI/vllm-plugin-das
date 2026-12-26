@@ -28,11 +28,11 @@ _DECODER_NATIVE = native.DeepseekV4DecoderLayer.__init__
 _BACKBONE_NATIVE = native.DeepseekV4Model.__init__
 _OUTER_NATIVE = native_vl.DeepseekV41ForCausalLM.__init__
 _BASE_MOE_NATIVE = native_v4.DeepseekV4MoE.__init__
-_REVIEWED_BASE_MOE = '3396ecd9e48af5d6c094d392ffb62ad4271ec94cea4c42e6a037c5f398d26610'
+_REVIEWED_BASE_MOE = 'f27497dc4d7c8e4fcb248ff9143424de6a7f0aadd3b8693c2fcab28f60aa605a'
 _REVIEWED = (
-    '919c98099d1ba3e443ea5a5c5569e6bd407caf52c40945fb792e9b4e85a13a86',
-    'b804d0bd4d325397b0df3a094f47456a715b2d431cb06d2c7a06c6bc8332681b',
-    '41b21ccf6dc5d66c98082650c8e046b977f0e61dce927aab890e23e508bab434',
+    '2a995174850a667542efeb13276ccdb501dfb1c59daa9fbad0e5be26ec119442',
+    '61fb1f0d14a4e96f44734c7e1b0e2402ba5bc8778893016ed7dbf02a4c236fbc',
+    '7f89e1902abecace373d84477e0359a41d56908ef2011f7c26b66d8a99022527',
 )
 
 
@@ -98,7 +98,7 @@ class HcuV41PcpMoE(native.DeepseekV4MoE):
 _DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
                              {'_select_dsv4_attn_cls': select_attention,
                               'DeepseekV4MoE': HcuV41PcpMoE,
-                              'Engram': HcuV41PcpEngram})
+                              'RocmEngram': HcuV41PcpEngram})
 
 
 class HcuV41PcpDecoderLayer(native.DeepseekV4DecoderLayer):
@@ -110,7 +110,7 @@ _BACKBONE_INIT = _constructor(_BACKBONE_NATIVE, _REVIEWED[1],
 
 
 _REPLAY_NATIVE = native.DeepseekV4Model._decoder_replay_supported
-_REPLAY_REVIEWED = '1e54ff54d365b98ece53fc86c8893e7787ae75143a8269c55b4813d6f9952a96'
+_REPLAY_REVIEWED = 'b3574b19894e75fcaeebda86ff2509e281e09a7bd717c5c620af8049076243dc'
 if hashlib.sha256(inspect.getsource(_REPLAY_NATIVE).encode()).hexdigest() != _REPLAY_REVIEWED:
     raise RuntimeError('HCU V41 PCP decoder replay gate source changed: '
                        f'{_REPLAY_NATIVE.__qualname__}')
@@ -162,7 +162,7 @@ _OUTER_INIT = _constructor(_OUTER_NATIVE, _REVIEWED[2],
 
 
 _HOST_DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
-                                   {'Engram': HcuV41HostEngram})
+                                   {'RocmEngram': HcuV41HostEngram})
 
 
 class HcuV41HostDecoderLayer(native.DeepseekV4DecoderLayer):
@@ -227,7 +227,7 @@ class HcuV41EplbMoE(native.DeepseekV4MoE, _HcuEplbBaseMoE):
 
 _EPLB_DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
                                    {'_select_dsv4_attn_cls': select_attention,
-                                    'Engram': HcuV41PcpEngram,
+                                    'RocmEngram': HcuV41PcpEngram,
                                     'DeepseekV4MoE': HcuV41EplbMoE})
 
 
@@ -420,11 +420,11 @@ _FP4_DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
                                 {'_select_dsv4_attn_cls': _fp4_attention})
 _FP4_HOST_DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
                                      {'_select_dsv4_attn_cls': _fp4_attention,
-                                      'Engram': HcuV41HostEngram})
+                                      'RocmEngram': HcuV41HostEngram})
 _FP4_PCP_DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
                                     {'_select_dsv4_attn_cls': _fp4_attention,
                                      'DeepseekV4MoE': HcuV41PcpMoE,
-                                     'Engram': HcuV41PcpEngram})
+                                     'RocmEngram': HcuV41PcpEngram})
 
 
 class HcuV41Fp4DecoderLayer(native.DeepseekV4DecoderLayer):
@@ -489,7 +489,7 @@ _FP4_OUTER_INIT = _constructor(_OUTER_NATIVE, _REVIEWED[2],
 _FP4_EPLB_DECODER_INIT = _constructor(_DECODER_NATIVE, _REVIEWED[0],
                                        {'_select_dsv4_attn_cls': _fp4_attention,
                                         'DeepseekV4MoE': HcuV41EplbMoE,
-                                        'Engram': HcuV41PcpEngram})
+                                        'RocmEngram': HcuV41PcpEngram})
 
 
 class HcuV41Fp4EplbDecoderLayer(native.DeepseekV4DecoderLayer):

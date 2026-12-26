@@ -8,12 +8,12 @@ def standard_spec(tmp_path_factory):
     from vllm.config import ModelConfig, ParallelConfig
     from vllm.plugins import load_general_plugins
     from vllm.transformers_utils.configs.hy_v4 import HYV4Config
-    from hcu_vllm_das.models.hy_v4_flash.dfly_compat import install_compat
     from hcu_vllm_das.models.hy_v4_flash.dfly_config import HCUDFlySpeculativeConfig
 
     # ParallelConfig queries platform health even when the sampler runs alone.
     load_general_plugins()
-    install_compat()
+    # The configuration and sampler are public APIs. This unit test must
+    # not install the legacy engine-wide 0.33 patch.
     root = tmp_path_factory.mktemp('hy4-synthetic-metadata')
     HYV4Config(
         architectures=['HYV4ForCausalLM'], hy4_standard_vl=True,
