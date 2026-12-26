@@ -29,6 +29,53 @@ python -I tools/run_v036_ci.py --tier gfx938-cp2 --junit cp2.xml
 python -I tools/run_v036_ci.py --tier gfx938-dp8 --junit dp8.xml
 ```
 
+## 0.36 的分层复验命令
+
+先激活包含配套 Core 和 Adapter wheel 的 Python 3.12 环境。在 Plugin 仓库根目录执行。
+设置 `VLLM_TARGET_ROOT` 为官方提交 `770a0d5eab903ce8c34f7fd24334cb190dabae94` 的检出目录。
+卸载、安装和数据加载都只操作本次作业的环境。各个安装测试会重新安装 Plugin，
+分开执行时应使用独立环境。
+
+```bash
+python -m pytest -q tests/ci/test_v036_ci_*.py
+python -I tools/run_v036_ci.py --tier source --junit source.xml
+python -I tools/run_v036_ci.py --tier portable --portable-workers 4 --junit portable.xml
+```
+
+portable 默认单进程，最多四进程。按文件分组，保留类及模块级 fixture 的作用域。
+对照串行报告时逐个比较用例名和数量，另外统计 pytest 子测试。某个分组退出异常、
+跳过、报告缺失、损坏或为空时整层失败。涉及设备的参数用例单独交给设备层。
+RSIbox 热切换另需 RSIBOX_ROOT、RSIBOX_LIVELAB 和对应旧版源码 VLLM_HCU_BASE_ROOT。
+外部资产缺失时，记录未执行的项目。在 CI 日志中保留外部依赖列表。
+
+在各自卡型的独立作业里选择对应命令。gfx936 也可像仓库工作流那样使用
+`--parallel-portable-junit portable.xml` 与设备测试共享同一次安装。
+
+```bash
+# gfx936
+python -I tools/run_v036_ci.py --tier device --junit gfx936.xml
+# gfx938
+python -I tools/run_v036_ci.py --tier device-gfx938 --junit gfx938.xml
+```
+
+### 真机结果如何判定
+
+| 验收对象 | 必须区分的证据 |
+| --- | --- |
+| 正常加载 | 记录包路径、权重格式、总显存与每卡权重占用。冷启动、热启动和预加载分开计时。 |
+| 注意力、GEMM、MoE | 核对配置值、实际实现、命中和回退。变更输入重放图，比较输出和原生实现。 |
+| 思考与工具 | API 的工具参数类型、函数名和停止原因单独计分。推理模型另核对思考 token。 |
+| 精度 | 使用配套 Adapter 的 [EvalScope 操作说明](https://github.com/HYGON-AI/adapter-das/blob/release/vllm_v0.36.0/docs/frameworks/vllm-ci-gates.md)。固定 HumanEval 0–31、权重、种子和采样配置。每次保存全量逐题结果。 |
+| Mooncake | P 和 D 各八卡。先比较独立参考，再取 32 题的指标增量。分列重试、接收失败、过期、外部 KV、字节数、草稿宽度与接受数。 |
+
+使用 [Step-5 官方示例](https://huggingface.co/stepfun-ai/Step-5-Preview) 中的
+`--reasoning-parser step5 --enable-auto-tool-choice --tool-call-parser step5`。
+[GLM-5.4 的 vLLM 路径](https://recipes.vllm.ai/zai-org/GLM-5.4) 使用
+`--reasoning-parser glm47 --enable-auto-tool-choice --tool-call-parser glm47`。
+先检查本地 chat_template.jinja。若已默认选择 max 并保留历史思考，无需再次设置。
+混合量化和显存预算由本地权重决定。Hy4-preview 的 MTP3 与正式版的 DFly5 分列，
+各自验证，不将预览版的投机配置带入正式版。
+
 ## GLM-5.4 兼容层
 
 采用 [上游 #77252](https://github.com/vllm-project/vllm/pull/77252)
