@@ -402,16 +402,16 @@ def test_ck_keeps_binary_ownership_mask_abi(monkeypatch):
     assert torch.equal(canonical, torch.tensor([1, -1, 0, -1], dtype=torch.int32))
 
 
-def ep_inputs(tokens=1):
+def ep_inputs(tokens=1, local_experts=128):
     result = inputs()
     result.update(hidden_states=FakeTensor((tokens, 2048), dtype=torch.bfloat16),
-                  w1=FakeTensor((128, 1024, 2048), dtype=torch.int8),
-                  w2=FakeTensor((128, 2048, 512), dtype=torch.int8),
+                  w1=FakeTensor((local_experts, 1024, 2048), dtype=torch.int8),
+                  w2=FakeTensor((local_experts, 2048, 512), dtype=torch.int8),
                   topk_weights=FakeTensor((tokens, 8), dtype=torch.float32),
                   topk_ids=FakeTensor((tokens, 8), dtype=torch.int32),
                   moe_config=SimpleNamespace(num_experts=256),
-                  expert_map=torch.cat((torch.arange(128, dtype=torch.int32),
-                                        torch.full((128,), -1, dtype=torch.int32))),
+                  expert_map=torch.cat((torch.arange(local_experts, dtype=torch.int32),
+                                        torch.full((256 - local_experts,), -1, dtype=torch.int32))),
                   output_dtype=torch.bfloat16, asm_only=True)
     for name in ('w1_zp', 'w2_zp', 'a1_scale', 'a2_scale'):
         setattr(result['quant_config'], name, None)
@@ -427,20 +427,21 @@ EP2_QUALIFIED_PROFILES = json.loads(
 @pytest.mark.parametrize(('tokens', 'config'), [
     (int(m), config) for m, config in sorted(EP2_QUALIFIED_PROFILES.items(), key=lambda item: int(item[0]))
 ])
-def test_ep_uses_explicit_qualified_global_profile_after_real_local_miss(monkeypatch, tokens, config):
-    args = ep_inputs(tokens)
+@pytest.mark.parametrize("local_experts", [64, 128])
+def test_ep_uses_explicit_qualified_global_profile_after_real_local_miss(monkeypatch, tokens, config, local_experts):
+    args = ep_inputs(tokens, local_experts)
     profile = native_config(config=dict(config))
     lookups, native_calls, events = [], [], []
     def lookup(*values, **kwargs):
         lookups.append((values, kwargs))
-        return (False, SimpleNamespace(solution_type=None, config=None)) if values[1] == 128 else (True, profile)
+        return (False, SimpleNamespace(solution_type=None, config=None)) if values[1] == local_experts else (True, profile)
     api = SimpleNamespace(quant_type_w8a8='int8_w8a8', get_config=lookup,
                           aiter_moe=lambda **kw: native_calls.append(kw) or 'native')
     monkeypatch.setattr(provider, '_load_aiter_api', lambda: api)
     monkeypatch.setattr(provider, '_record_once', lambda level, event, *a: events.append(event))
     monkeypatch.setattr(provider, '_load_triton_fallback', lambda: pytest.fail('qualified profile should execute'))
     assert provider.apply_aiter_int8_moe(**args, allow_ep_global_profile=True) == 'native'
-    assert [values[0][1] for values in lookups] == [128, 256]
+    assert [values[0][1] for values in lookups] == [local_experts, 256]
     assert all(kwargs['spec_sol_type'] == 'asm' for _, kwargs in lookups)
     assert native_calls[0]['moe_config'] is profile
     assert native_calls[0]['expert_map'] is args['expert_map']
@@ -448,8 +449,9 @@ def test_ep_uses_explicit_qualified_global_profile_after_real_local_miss(monkeyp
 
 
 @pytest.mark.parametrize('kind', ['not-opted-in', 'tokens5', 'fp16', 'unknown-sol', 'shuffle', 'padded'])
-def test_unqualified_ep_profile_uses_complete_official_fallback(monkeypatch, kind):
-    args = ep_inputs(5 if kind == 'tokens5' else 1)
+@pytest.mark.parametrize("local_experts", [64, 128])
+def test_unqualified_ep_profile_uses_complete_official_fallback(monkeypatch, kind, local_experts):
+    args = ep_inputs(5 if kind == 'tokens5' else 1, local_experts)
     if kind == 'fp16':
         args['hidden_states'].dtype = torch.float16
         args['output_dtype'] = torch.float16
@@ -460,13 +462,13 @@ def test_unqualified_ep_profile_uses_complete_official_fallback(monkeypatch, kin
     lookups, fallbacks = [], []
     def lookup(*values, **kwargs):
         lookups.append(values[1])
-        return (False, SimpleNamespace(solution_type=None, config=None)) if values[1] == 128 else (True, profile)
+        return (False, SimpleNamespace(solution_type=None, config=None)) if values[1] == local_experts else (True, profile)
     api = SimpleNamespace(quant_type_w8a8='int8_w8a8', get_config=lookup,
                           aiter_moe=lambda **kw: pytest.fail('unqualified native execution'))
     monkeypatch.setattr(provider, '_load_aiter_api', lambda: api)
     monkeypatch.setattr(provider, '_load_triton_fallback', lambda: lambda **kw: fallbacks.append(kw) or 'fallback')
     assert provider.apply_aiter_int8_moe(**args, allow_ep_global_profile=kind != 'not-opted-in') == 'fallback'
-    assert lookups == ([128] if kind in ('not-opted-in', 'tokens5', 'fp16') else [128, 256])
+    assert lookups == ([local_experts] if kind in ('not-opted-in', 'tokens5', 'fp16') else [local_experts, 256])
     assert fallbacks[0]['expert_map'] is args['expert_map']
     assert fallbacks[0]['w1'] is args['w1'] and fallbacks[0]['hidden_states'] is args['hidden_states']
 

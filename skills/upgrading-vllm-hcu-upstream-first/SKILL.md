@@ -7,6 +7,20 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+For Hy4, read the actual architecture, draft metadata and tensor index before
+selecting a speculative method. Keep Preview MTP3 and standard VL DFly5 results
+separate. The latter checkpoint has no next-token layers. Its slot-0 fusion
+does not select the MTP or DFlash CLI method. Check the Core parallel validator
+before enabling drafts on a PCP producer. Validate two eight-card nodes with
+PCP8+EP8 DeepEP HT for prefill and DP8+EP8 DeepEP LL for decode. Include the
+matching direct decode control, draft counters, real graph replay, transfer
+bytes, external KV tokens, RDMA and a block-boundary prompt. A connector smoke
+test or an HT-only run cannot qualify this pair.
+
+When extending a local INT8 MoE profile, qualify the exact geometry, dtype and
+device. Prefer a local vendor match. Require numerical comparisons on every
+rank and a negative fallback case before reusing a global profile.
+
 For Step-5, keep Core's text, VL and MTP registration. Check the exact
 checkpoint tensor index, packed expert ranges, ignored BF16 layers and INT8
 output-head scales after the wrapper's weight mapper. Do not infer whole-model

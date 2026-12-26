@@ -350,7 +350,7 @@ def apply_aiter_int8_moe(
     }
     if (not found and allow_ep_global_profile and asm_only
             and expert_map is not None and global_num_experts == 256
-            and problem[1:] == (128, 1024, 2048, 2048, 8)
+            and problem[1:] in ((128, 1024, 2048, 2048, 8), (64, 1024, 2048, 2048, 8))
             and getattr(hidden_states, "dtype", None) == torch.bfloat16
             and output_dtype == torch.bfloat16 and activation_name == "silu"
             and m in qualified_profiles):

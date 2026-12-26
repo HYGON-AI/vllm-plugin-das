@@ -210,6 +210,7 @@ def test_static_ep2_config_is_admitted_for_qualified_bf16_geometry(qualified_ep2
 
 
 @pytest.mark.parametrize('size,experts,hidden,width,topk', [
+    (4, 256, 2048, 512, 8),
     (4, 256, 3072, 1024, 8),
     (4, 128, 4096, 1536, 8),
     (8, 512, 4096, 1024, 10),

@@ -60,6 +60,7 @@ def is_glm53_flash_clamped_profile(config):
     )
 
 
+_CHANNEL_INT8_2048_EP4 = (4, 256, 256, 64, 2048, 512, 8)
 _QWEN3_235B_EP4 = (4, 128, 128, 32, 4096, 1536, 8)
 
 
@@ -90,6 +91,7 @@ def config_rejection(config):
             (8, 256, 256, 32, 3072, 1536, 8),
         }
         bw1000_qwen = geometry in {
+            _CHANNEL_INT8_2048_EP4,
             (4, 256, 256, 64, 3072, 1024, 8),
             _QWEN3_235B_EP4,
             (8, 512, 512, 64, 4096, 1024, 10),
@@ -258,7 +260,10 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
                 or (not ep and self.moe_config.swiglu_limit == 10)
             ),
             required_vendor_solution=self.required_vendor_solution,
-            allow_ep_global_profile=ep and self.moe_config.moe_parallel_config.ep_size == 2,
+            allow_ep_global_profile=ep and (
+                self.moe_config.moe_parallel_config.ep_size == 2
+                or _ep_geometry(self.moe_config) == _CHANNEL_INT8_2048_EP4
+            ),
             output=output,
             fallback_impl=self._triton_fallback,
         )
