@@ -391,6 +391,9 @@ def bind_runner(runner):
             tuned is not None
             and type(layer).__name__ == "HcuGemmaRMSNorm"
             and layer.weight.shape == (5120,)
+            and compilation.is_custom_op_enabled("gemma_rms_norm")
+            # Preserve native, compiled or otherwise redirected vLLM dispatch.
+            and layer._forward_method == layer.forward_hip
             and envs.optional_custom_op_enabled(envs.VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM)
         ):
             plan.append(

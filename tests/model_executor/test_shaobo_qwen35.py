@@ -584,3 +584,42 @@ def test_tuned_layer_scope_is_bound_to_exact_arch(runner, monkeypatch, arch):
         loader.assert_not_called()
         assert attn.forward == stock
         assert not getattr(runner, "_shaobo_bound", False)
+
+
+@pytest.mark.parametrize(
+    "custom_ops,hcu_enabled,selected_hip,expect_tuned",
+    [
+        (["none", "+quant_fp8"], True, False, False),
+        (["all", "-gemma_rms_norm"], True, True, False),
+        (["all"], False, True, False),
+        (["all"], True, False, False),
+        (["none", "+quant_fp8", "+gemma_rms_norm"], True, True, True),
+    ],
+)
+def test_tuned_norm_respects_vllm_dispatch(
+    runner, monkeypatch, custom_ops, hcu_enabled, selected_hip, expect_tuned
+):
+    from vllm_hcu.model_executor.layers.shaobo_qwen35.tuned import norm
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM", str(int(hcu_enabled)))
+    monkeypatch.setenv("VLLM_HCU_SHAOBO_QWEN35_TUNED", "1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(binding, "load_for_runner", Mock(return_value=Mock()))
+    compilation = runner.vllm_config.compilation_config
+    compilation.is_custom_op_enabled = lambda op: (
+        f"-{op}" not in custom_ops if "all" in custom_ops else f"+{op}" in custom_ops
+    )
+    layer = type("HcuGemmaRMSNorm", (torch.nn.Module,), {})()
+    layer.weight = torch.empty(5120, dtype=torch.bfloat16)
+    layer.forward_hip = Mock()
+    original = layer.forward_hip if selected_hip else Mock()
+    layer._forward_method = original
+    runner.model.norm = layer
+    specialize = Mock()
+    monkeypatch.setattr(norm, "specialize", specialize)
+    binding.bind_runner(runner)
+    assert runner._shaobo_bound
+    assert specialize.call_count == int(expect_tuned)
+    assert layer._forward_method is (
+        specialize.return_value if expect_tuned else original
+    )

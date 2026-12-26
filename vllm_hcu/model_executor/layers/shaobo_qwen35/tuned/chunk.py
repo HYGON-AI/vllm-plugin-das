@@ -2,7 +2,35 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Narrow overrides for the AITER provider inside the tuned GDN core."""
 
+import importlib
+import inspect
+import logging
+from functools import lru_cache
+
 import torch
+
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=2)
+def _optional_kernel(module, name, keywords):
+    """Check the optional Triton ABI once, before replacing the selected HIP path."""
+    try:
+        provider = importlib.import_module(f"aiter.ops.triton.fla.vllm.{module}")
+        kernel = getattr(provider, name)
+        inspect.signature(kernel).bind(**dict.fromkeys(keywords.split()))
+    except (
+        ImportError,
+        OSError,
+        AttributeError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        logger.warning("Skipping optional AITER %s, keeping HIP: %s", name, exc)
+        return None
+    # Launch errors must propagate: retrying after a device failure is unsafe.
+    return kernel
 
 
 def try_chunk_h(
@@ -47,16 +75,18 @@ def try_chunk_h(
             for t in (k, w, u, g, initial_state, cu_seqlens, chunk_offsets)
         )
     ):
-        try:
-            from aiter.ops.triton.fla.vllm.chunk_delta_h import (
-                launch_chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
-            )
-        except ImportError:
+        launch = _optional_kernel(
+            "chunk_delta_h",
+            "launch_chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+            "k u w v_new g gk h initial_state initial_state_indices final_state "
+            "cu_seqlens chunk_offsets N T H Hg K V BT use_exp2 transpose_state_layout kernel_cfg",
+        )
+        if launch is None:
             return None
         h = k.new_empty((1, chunk_indices.size(0), 48, 128, 128))
         vo = torch.empty_like(u)
         fo = torch.empty_like(initial_state)
-        launch_chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
+        launch(
             k=k,
             u=u,
             w=w,
@@ -104,9 +134,14 @@ def select_chunk_o(kernel, q, k, v, h, g, cu_seqlens, chunk_indices, chunk_size)
             for t in (q, k, v, g, h, cu_seqlens, chunk_indices)
         )
     ):
-        try:
-            from aiter.ops.triton.fla.vllm.chunk_o import chunk_fwd_o as kernel
-        except ImportError:
+        candidate = _optional_kernel(
+            "chunk_o",
+            "chunk_fwd_o",
+            "q k v h g g_gamma scale cu_seqlens chunk_size chunk_indices "
+            "use_exp2 transpose_state_layout kernel_cfg",
+        )
+        if candidate is None:
             return kernel, None
+        kernel = candidate
         cfg = {"BK": 64, "BV": 64, "num_warps": 4, "num_stages": 1}
     return kernel, cfg

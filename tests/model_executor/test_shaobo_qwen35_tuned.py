@@ -212,3 +212,141 @@ def test_segmented_attention_requires_exact_layout_and_scales(monkeypatch):
     launch.assert_not_called()
     assert segment.try_launch((1, 4), args)
     assert launch.call_args.args[-1] == config.SEG["q4b1"]
+
+
+@pytest.mark.parametrize("part", ["h", "o"])
+@pytest.mark.parametrize(
+    "mode", ["missing", "oserror", "bad_signature", "valid", "launch_error"]
+)
+def test_optional_chunk_dispatch(monkeypatch, request, part, mode):
+    import inspect
+    import sys
+    from types import ModuleType
+
+    from vllm_hcu.model_executor.layers.shaobo_qwen35.tuned import chunk
+    from vllm_hcu.patch.worker.op_opt import patch_fla_chunk_delta_h as chunk_h
+    from vllm_hcu.patch.worker.op_opt import patch_fla_chunk_o as chunk_o
+
+    # Keep simulated module changes local to this test.
+    chunk._optional_kernel.cache_clear()
+    request.addfinalizer(chunk._optional_kernel.cache_clear)
+
+    def original_h(
+        k,
+        w,
+        u,
+        g=None,
+        gk=None,
+        initial_state=None,
+        output_final_state=False,
+        chunk_size=64,
+        save_new_value=True,
+        cu_seqlens=None,
+        chunk_indices=None,
+        chunk_offsets=None,
+        use_exp2=False,
+    ):
+        pytest.fail("the HIP provider is available")
+
+    def original_o(
+        q,
+        k,
+        v,
+        h,
+        g=None,
+        scale=None,
+        cu_seqlens=None,
+        chunk_indices=None,
+        chunk_size=64,
+        core_attn_out=None,
+    ):
+        pytest.fail("the HIP provider is available")
+
+    adapter = chunk_h if part == "h" else chunk_o
+    module = ModuleType(adapter.TARGET_MODULE)
+    module.FLA_CHUNK_SIZE = 64
+    module.chunk_gated_delta_rule_fwd_h = original_h
+    module.chunk_fwd_o = original_o
+    hip = Mock()
+    monkeypatch.setattr(
+        adapter, "make_provider_selector", lambda *args: lambda: (adapter.AITER, hip)
+    )
+    adapter.apply_to_module(module)
+
+    path = "aiter.ops.triton.fla.vllm." + (
+        "chunk_delta_h" if part == "h" else "chunk_o"
+    )
+    symbol = (
+        "launch_chunk_gated_delta_rule_fwd_kernel_h_blockdim64"
+        if part == "h"
+        else "chunk_fwd_o"
+    )
+    optional = ModuleType(path)
+    launch = Mock()
+    if mode == "oserror":
+
+        def broken(name):
+            raise OSError("optional shared object unavailable")
+
+        optional.__getattr__ = broken
+    elif mode != "missing":
+        # Match the gfx946 entry points, including the keyword-only H launcher.
+        args = (
+            "k u w v_new g gk h initial_state initial_state_indices final_state "
+            "cu_seqlens chunk_offsets N T H Hg K V BT use_exp2 transpose_state_layout"
+            if part == "h"
+            else "q k v h g g_gamma scale cu_seqlens chunk_size chunk_indices "
+            "use_exp2 transpose_state_layout"
+        )
+        if mode != "bad_signature":
+            args += " kernel_cfg"
+        launch.__signature__ = inspect.Signature(
+            inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY)
+            for name in args.split()
+        )
+        setattr(optional, symbol, launch)
+        if mode == "launch_error":
+            launch.side_effect = RuntimeError("device error")
+    monkeypatch.setitem(sys.modules, path, optional)
+
+    def meta(*shape, dtype=torch.bfloat16):
+        return torch.empty(*shape, device="meta", dtype=dtype)
+
+    k = meta(1, 4096, 16, 128)
+    v = meta(1, 4096, 48, 128)
+    g = meta(1, 4096, 48, dtype=torch.float32)
+    state = meta(1, 48, 128, 128, dtype=torch.float32)
+    cu = meta(2, dtype=torch.int32)
+    indices = meta(64, 2, dtype=torch.int32)
+    offsets = meta(2, dtype=torch.int64)
+    h = meta(1, 64, 48, 128, 128)
+    if part == "h":
+
+        def invoke():
+            return module.chunk_gated_delta_rule_fwd_h(
+                k, v, v, g, None, state, True, 64, True, cu, indices, offsets, False
+            )
+    else:
+
+        def invoke():
+            return module.chunk_fwd_o(k, k, v, h, g, 0.25, cu, indices)
+
+    assert invoke() is hip.return_value
+    hip.reset_mock()
+    call = scope.scoped(invoke, k.device)
+    if mode == "launch_error":
+        with pytest.raises(RuntimeError, match="device error"):
+            call()
+        hip.assert_not_called()
+    elif mode == "valid":
+        call()
+        launch.assert_called_once()
+        launch.__signature__.bind(**launch.call_args.kwargs)
+        assert launch.call_args.kwargs["kernel_cfg"]
+        hip.assert_not_called()
+    else:
+        assert call() is hip.return_value
+        hip.assert_called_once()
+        if part == "o":
+            assert hip.call_args.kwargs["kernel_cfg"] is None
+        launch.assert_not_called()
