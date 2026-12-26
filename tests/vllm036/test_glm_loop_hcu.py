@@ -93,3 +93,20 @@ def test_channel_indexer_recovers_bf16_rows(reverse):
         list(bf16_indexer_weights(pair[:1]))
     with pytest.raises(ValueError, match="per-output-channel"):
         list(bf16_indexer_weights([pair[0], (key + "_scale", scale.flatten())]))
+
+
+@pytest.mark.parametrize("tp_size,expected", [(1, False), (8, True)])
+def test_defer_only_tensor_parallel_output(monkeypatch, tp_size, expected):
+    from hcu_vllm_das.models.glm_loop.hcu import model
+
+    moe = NS(skip_final_all_reduce=False, moe_parallel_config=NS(
+        use_mori_epv1_kernels=False, use_mori_epv2_kernels=False,
+    ))
+    monkeypatch.setattr(model, "GlmLoopHCUAttention", lambda **kw: torch.nn.Identity())
+    monkeypatch.setattr(model, "DeepseekV2MoE", lambda **kw: NS(experts=NS(moe_config=moe)))
+    monkeypatch.setattr(model, "RMSNorm", lambda *args, **kw: torch.nn.Identity())
+    vllm = NS(quant_config=None, parallel_config=NS(tensor_parallel_size=tp_size))
+    cfg = NS(hidden_size=6144, n_routed_experts=256, first_k_dense_replace=3,
+             rms_norm_eps=1e-5)
+    model.GlmLoopHCUDecoderLayer(vllm, "model.layers.3", config=cfg)
+    assert moe.skip_final_all_reduce is expected

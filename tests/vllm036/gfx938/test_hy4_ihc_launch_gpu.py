@@ -55,6 +55,8 @@ def decoder(cls, owned, cfg, gates, norm, tuned):
     result = cls.__new__(cls)
     torch.nn.Module.__init__(result)
     result.enable_ihc = True
+    # v0.36 defers reduction only for sequence-parallel IHC. This is single rank.
+    result.defer_reduction = False
     for kind in ['attn', 'mlp']:
         boundary = owned.hc.HYV4HCLayer.__new__(owned.hc.HYV4HCLayer)
         torch.nn.Module.__init__(boundary)

@@ -35,6 +35,14 @@ testing real W4A8 generation. Keep model registration separate from operator
 selection. Use the common switches and backend configuration. Document the
 exact Core, Adapter, Plugin, hardware and test commands together in both MRs.
 
+Before declaring that a checkpoint cannot fit a node, sum tensor bytes from
+safetensors headers. Separate expert and replicated weights, metadata, staging,
+KV, communication buffers and graph pools. Record the method actually selected.
+For channel W4A8, the INT8 fallback doubles expert storage. Check packed
+DeepGEMM via the common MoE selector and a supported EP topology. Measure per-rank
+peak, startup, an actual request and draft acceptance. Report automatic graph
+downgrades separately. Never infer runtime capacity from the on-disk size alone.
+
 Schedule independent suites and model checks concurrently across all allocated
 idle HCUs. Use all eight devices on each fully available and authorized node.
 Confirm host processes, physical IDs, memory, utilization and container visibility

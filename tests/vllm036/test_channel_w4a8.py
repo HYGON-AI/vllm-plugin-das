@@ -34,3 +34,31 @@ def test_other_formats_remain_upstream(monkeypatch, kind, bits):
     assert override(cfg, "awq", SimpleNamespace()) is None
     for model in ("hy_v4", "deepseek_v41"):
         assert override(cfg, None, SimpleNamespace(model_type=model)) is None
+
+
+@pytest.mark.parametrize("backend", ["auto", "aiter", "deep_gemm"])
+def test_public_moe_backend_owns_packing(monkeypatch, backend):
+    from hcu_vllm_das.quantization import ct_w4a8
+
+    scheme = {"weights": object(), "input_activations": object()}
+    moe = SimpleNamespace(moe_backend=backend)
+    monkeypatch.setattr(ct_w4a8, "make_packed_method", lambda *args: ("packed", *args))
+    monkeypatch.setattr(provider, "ChannelW4A8Method", lambda *args: ("int8", *args))
+    method = provider.channel_moe_method(scheme, moe, "model.mlp.experts")
+    if backend == "deep_gemm":
+        assert method == ("packed", scheme, moe)
+    else:
+        assert method == ("int8", scheme["weights"], scheme["input_activations"],
+                          moe, "model.mlp.experts")
+
+
+def test_packed_topology_error_is_not_silently_widened(monkeypatch):
+    from hcu_vllm_das.quantization import ct_w4a8
+
+    def unsupported(config, moe):
+        raise ValueError("unsupported topology")
+
+    monkeypatch.setattr(ct_w4a8, "get_current_vllm_config", object)
+    monkeypatch.setattr(ct_w4a8, "validate_topology", unsupported)
+    with pytest.raises(ValueError, match="unsupported topology"):
+        provider.channel_moe_method({}, SimpleNamespace(moe_backend="deep_gemm"), "")

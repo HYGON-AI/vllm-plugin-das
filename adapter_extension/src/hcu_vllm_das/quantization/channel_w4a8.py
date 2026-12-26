@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Channel INT4 experts on the native dynamic-token INT8 MoE backend.
+"""Channel INT4 experts with a backend selected by the public MoE config.
 
-Core 0.36's packed W4A8 INT8 oracle is CPU-only. Expand integer codes once
-at load time, retaining checkpoint scales and the public INT8 backend choice.
+Core 0.36's packed W4A8 INT8 oracle is CPU-only. Keep packed weights
+for explicit DeepGEMM. Otherwise expand once for the upstream INT8 backend.
 """
 import torch
 from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
@@ -96,7 +96,14 @@ class ChannelW4A8Config(CompressedTensorsConfig):
             ]
             scheme = schemes[0]
             if _channel_int4(scheme) and all(item == scheme for item in schemes):
-                return ChannelW4A8Method(
-                    scheme["weights"], scheme["input_activations"], layer.moe_config, prefix,
-                )
+                return channel_moe_method(scheme, layer.moe_config, prefix)
         return super().get_quant_method(layer, prefix)
+
+
+def channel_moe_method(scheme, moe, prefix):
+    """Honor an explicit packed backend without silently widening INT4."""
+    if moe.moe_backend == "deep_gemm":
+        from .ct_w4a8 import make_packed_method
+
+        return make_packed_method(scheme, moe)
+    return ChannelW4A8Method(scheme["weights"], scheme["input_activations"], moe, prefix)

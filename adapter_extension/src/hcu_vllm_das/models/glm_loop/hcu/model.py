@@ -97,7 +97,9 @@ class GlmLoopHCUDecoderLayer(DeepseekV32DecoderLayer):
             pc = moe_cfg.moe_parallel_config
             if pc.use_mori_epv1_kernels or pc.use_mori_epv2_kernels:
                 self.zero_mlp_output = get_tensor_model_parallel_rank() > 0
-            else:
+            elif parallel_config.tensor_parallel_size > 1:
+                # Only TP shards participate in the deferred residual reduction.
+                # At TP1 the native runner owns DeepEP's already-reduced output.
                 moe_cfg.skip_final_all_reduce = True
         else:
             self.mlp = DeepseekV2MLP(
