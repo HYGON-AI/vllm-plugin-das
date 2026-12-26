@@ -451,7 +451,7 @@ def signature_checks(tree, values, target_tree, module):
 
 def scan_extension_imports(plugin, target):
     """Group static import changes by API, including conditional consumers."""
-    prefixes = ("adapter_extension/src/hcu_vllm_das/", "tests/vllm033/")
+    prefixes = ("adapter_extension/src/hcu_vllm_das/", "tests/vllm036/")
     paths = sorted(p for p in plugin.source_files if p.startswith(prefixes) and p.endswith(".py"))
     plugin.prefetch(paths)
     references = {}

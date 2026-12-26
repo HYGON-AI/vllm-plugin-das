@@ -80,8 +80,8 @@ def activate(context):
                 _fatal("HY4 PCP runner publication cannot be disabled")
             return
         version = Version(context.vllm_version or "0")
-        if version.epoch or version.release[:3] != (0, 33, 0):
-            raise ValueError("HY4 PCP DFly requires Core 0.33.0 interfaces")
+        if version.epoch or version.release[:3] not in ((0, 33, 0), (0, 36, 0)):
+            raise ValueError("HY4 PCP DFly requires Core 0.33.0 or 0.36.0 interfaces")
         if _registration is not None:
             return
         from hcu_adapter.features.hy4 import pcp_profile

@@ -7,6 +7,22 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+Keep one release map for each active minor version. Derive CI paths and job
+names from its release, including selector, candidate image, Dockerfile, runner
+and tests. Leave archived measurement paths and checksums unchanged.
+Run the dedicated `gfx938-cp2` and `gfx938-dp8` tiers only on allocated
+two- and eight-card hosts. Report all ranks and require nonempty passing JUnit.
+A selector pass does not imply hardware coverage.
+
+Prefer native Core ownership. For GLM-5.4 compare upstream PRs 77252 and 77220,
+use the platform-selected DSA entry point and name local code HCU. Check for
+native registration first, reject partial collisions and remove the bridge
+when Core owns the checkpoint. Verify physical and effective layer counts,
+shared weights, quantization exclusions, gates and separate MTP loading before
+testing real W4A8 generation. Keep model registration separate from operator
+selection. Use the common switches and backend configuration. Document the
+exact Core, Adapter, Plugin, hardware and test commands together in both MRs.
+
 Schedule independent suites and model checks concurrently across all allocated
 idle HCUs. Use all eight devices on each fully available and authorized node.
 Confirm host processes, physical IDs, memory, utilization and container visibility
@@ -41,8 +57,7 @@ Adapter L1 matrix. Do not infer model dispatch or latency from a kernel check.
 
 
 Build `adapter_extension/`. Pin Core to `770a0d5eab903ce8c34f7fd24334cb190dabae94`.
-The inherited `tests/vllm033` and `tools/run_v033_ci.py` names identify the original
-suite. Validate the actual release in installed subprocesses, compare the
+Run the current `tests/vllm036` suite through `tools/run_v036_ci.py`. Validate the actual release in installed subprocesses, compare the
 workflow checkout with version.py and keep all existing JUnit and authorization
 checks. The 0.36 image has its own digest variable `HCU_CI_IMAGE_V036`.
 For INT8 test the compressed-tensors consumer with explicit aiter, verify that auto still reaches Core, then replay changed inputs and reloaded weights. Record eager, graph and official Triton errors independently.
@@ -104,7 +119,7 @@ Core registry even when the outer command names `FLASH_ATTN`. Do not change
 the global platform FP8 default. For E5M2 both the packed writer and reader
 must view the same bytes as E5M2, keep Q unquantized and propagate the Core
 V width. Verify separate K/V scales, prefix reuse, MTP3 and Graph replay;
-check `tests/vllm033/test_bw1000_diffkv.py` before the full service run.
+check `tests/vllm036/test_bw1000_diffkv.py` before the full service run.
 Earlier isolated Core edits do not qualify the Plugin implementation.
 With the Plugin on the 1216 image, TP8/EP8 and MTP3 returned 42 and scored
 96/100 on HumanEval 0–99 (no request errors or truncation), matching the
@@ -114,12 +129,12 @@ run scored 98/100. Record AITER unsupported-layout fallbacks separately.
 Qwen3.8-Flash-Next Channel INT8 on BW1000: check *every* split PLE shard for
 the same static symmetric channel INT8 scheme and `int-quantized` format before
 selecting per-row scales. Preserve FP8 and explicit dtype paths. Run
-`tests/vllm033/test_bw1000_ple.py` and inspect actual checkpoint scales.
+`tests/vllm036/test_bw1000_ple.py` and inspect actual checkpoint scales.
 
 For its TP4 MTP3 path, verify gathered `fc_hidden` on the default compressed
 tensors Triton kernel. Project a matrix of token × HC rows and restore the
 branch axis; never truncate or broadcast a dropped branch. Run
-`tests/vllm033/test_bw1000_mtp.py`, then verify compiled service and generation.
+`tests/vllm036/test_bw1000_mtp.py`, then verify compiled service and generation.
 Do not enable the separate TP2 IPC quantizer. The legacy fine-grained prefix
 flag maps to `--enable-mamba-shared-prefix-checkpoint` on 0.33; record both
 argv forms, keeping the 64-token match unit and prefix caching enabled.
@@ -203,7 +218,7 @@ of native execution. Retain failed component evidence alongside model results.
 The BW1000 candidate adds genuine gfx936 admission to the same exact
 EP8/top6/clamp10 profile. Retain the explicit clamped Triton plan and fail
 before native launch if that plan is unavailable; do not use an unclamped
-fallback. `tests/vllm033/gfx936/test_deepseek_v4_int8_bw1000_hcu.py` exercises the
+fallback. `tests/vllm036/gfx936/test_deepseek_v4_int8_bw1000_hcu.py` exercises the
 same six local EP cases and eighteen changing-route Graph replays as gfx938.
 The 2026-12-12 gfx936 original-command startup, main/MTP Graph and both actual
 64-client waves passed. Complete HumanEval scored161/164, with zero request
@@ -735,12 +750,12 @@ normal venv interpreter whose prefix has been verified, then verify actual
 installed files and RECORD. Check build-backend child interpreters separately.
 
 When a Plugin facade delegates its module identity to Adapter, update the
-exact alias-to-owner entry in `tests/vllm033/conftest.py`. Require both facade
+exact alias-to-owner entry in `tests/vllm036/conftest.py`. Require both facade
 and destination RECORD entries, the canonical Adapter module object and its
 expected installed path. Retain negatives for either missing record, a
 same-path substitute, missing canonical binding and a foreign checkout; do
 not exempt the Adapter namespace as a whole. See the ownership tests in
-`tests/ci/test_v033_installed_module_ownership.py`.
+`tests/ci/test_v036_installed_module_ownership.py`.
 
 Chained jobs must wait for completed cleanup, checkpoint post-seal and RECORD
 receipts, not just a terminal-looking state string. Write final status only

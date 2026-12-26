@@ -23,7 +23,7 @@ class ExtensionImportTests(unittest.TestCase):
         plugin = Tree({
             "adapter_extension/src/hcu_vllm_das/a.py":
                 "from vllm.old import Gone as alias\nfrom vllm.a import Here, VALUE, child\n",
-            "tests/vllm033/b.py":
+            "tests/vllm036/b.py":
                 "if False:\n    from vllm.old import Gone\nfrom vllm.a import Removed",
             "unrelated/test.py": "import vllm.unrelated",
         })
@@ -37,7 +37,7 @@ class ExtensionImportTests(unittest.TestCase):
         self.assertEqual(report["status"], "review")
 
     def test_syntax_errors_never_claim_clean_scan(self):
-        plugin = Tree({"tests/vllm033/bad.py": "def :"})
+        plugin = Tree({"tests/vllm036/bad.py": "def :"})
         result = scan_extension_imports(plugin, Tree({}))
         self.assertTrue(result["parse_errors"])
         self.assertEqual(result["status"], "review")

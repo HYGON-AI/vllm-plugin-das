@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""GLM-5.4 slot, gate, quantization and MTP contracts on the 0.36 plugin."""
+from types import SimpleNamespace as NS
+
+import pytest
+import torch
+
+from hcu_vllm_das.models.glm_loop.common.layout import (
+    check_glm_loop_gate_weights,
+    compute_glm_loop_damp_beta,
+    expand_glm_loop_config,
+    remap_glm_loop_weight_name,
+)
+from hcu_vllm_das.models.glm_loop.registration import draft_override
+
+
+def text_config(cycles=2):
+    return NS(model_type="glm_loop_text", num_hidden_layers=78,
+              loop_prelude_layers=26, loop_layers=28, loop_cycles=cycles,
+              loop_coda_layers=24, loop_swa_window=128, index_topk=2048,
+              indexer_types=["full"] * 78, num_nextn_predict_layers=1,
+              quantization_config={"ignored_layers": ["model.layers.26.mlp",
+                                                      "model.layers.54.mlp"]})
+
+
+@pytest.mark.parametrize("cycles", [2, 3])
+def test_loop_slot_aliases_and_quantization(cycles):
+    cfg = text_config(cycles)
+    layout = expand_glm_loop_config(cfg)
+    assert layout == expand_glm_loop_config(cfg)
+    coda = 26 + cycles * 28
+    assert cfg.num_hidden_layers == coda + 24
+    assert layout.effective_to_physical == (
+        tuple(range(26)) + tuple(range(26, 54)) * cycles + tuple(range(54, 78))
+    )
+    assert cfg.quantization_config["ignored_layers"] == [
+        f"model.layers.{26 + i * 28}.mlp" for i in range(cycles + 1)
+    ]
+    for layer in range(78):
+        name = f"model.layers.{layer}.mlp.gate.weight"
+        target = layer if layer < 54 else layer + coda - 54
+        assert remap_glm_loop_weight_name(name, layout) == f"model.layers.{target}.mlp.gate.weight"
+    assert remap_glm_loop_weight_name("model.layers.78.eh_proj.weight", layout) is None
+
+
+def test_gate_mapping_and_numerics():
+    layout = expand_glm_loop_config(text_config())
+    names = [remap_glm_loop_weight_name(f"loop_region_gate_1_{i}.{suffix}", layout)
+             for i in range(2) for suffix in ("weight", "bias")]
+    check_glm_loop_gate_weights(layout, names)
+    with pytest.raises(RuntimeError, match="missing damp gates"):
+        check_glm_loop_gate_weights(layout, names[:-1])
+    gate = torch.nn.Linear(8, 1)
+    x = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    norm = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + torch.finfo(x.dtype).eps)
+    torch.testing.assert_close(compute_glm_loop_damp_beta(gate, x), gate(norm).sigmoid())
+
+
+def test_draft_is_physical_and_does_not_mutate_target():
+    cfg = NS(model_type="glm_loop", get_text_config=lambda: text,
+             quantization_config={"quant_method": "compressed-tensors"})
+    from hcu_vllm_das.models.glm_loop.config import GlmLoopTextConfig
+    text = GlmLoopTextConfig(**vars(text_config()))
+    expand_glm_loop_config(text)
+    rewrite = draft_override(lambda config, overrides: overrides)
+    draft = rewrite(cfg)
+    assert draft.num_hidden_layers == 78 and text.num_hidden_layers == 106
+    assert draft.architectures == ["GlmLoopMTPModel"] and draft.n_predict == 1
+    assert draft.quantization_config == cfg.quantization_config
+    assert draft.quantization_config is not cfg.quantization_config
+    assert rewrite(NS(model_type="other"), {"x": 1}) == {"x": 1}
+    assert rewrite(cfg, {"manual": True}) == {"manual": True}
+    text.num_nextn_predict_layers = 0
+    with pytest.raises(ValueError, match="num_nextn"):
+        rewrite(cfg)

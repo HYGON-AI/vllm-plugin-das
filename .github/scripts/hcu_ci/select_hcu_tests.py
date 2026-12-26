@@ -370,9 +370,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "provide --base and --head, or provide --paths-from"
             )
         if args.release == "v0.36.0":
-            from select_v033_tests import select_jobs as select_v033
+            from select_v036_tests import select_jobs as select_v036
             overrides = {"config_path": args.config} if args.config is not None else {}
-            payload = select_v033(changed_paths, full=args.full, accuracy=args.accuracy,
+            payload = select_v036(changed_paths, full=args.full, accuracy=args.accuracy,
                                   **overrides)
         else:
             jobs, groups, fallback = select_jobs(
