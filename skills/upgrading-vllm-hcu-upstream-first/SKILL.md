@@ -7,6 +7,11 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+Use a Linux checkout or extract a git archive on Linux before testing. Verify
+that tracked symlinks such as adapter_extension/src/triton_tmp_dir/minimax31_prefill_triton.py
+resolve to Python source. A copied file containing only a link target invalidates
+the checkout. Preserve the failed run and repeat the whole tier from the exact commit.
+
 Run `python tools/run_v036_ci.py --tier portable --portable-workers 4 --junit portable.xml`
 on a CPU host with capacity for four independent torch imports. The default
 is one process. Compare the collected IDs against serial execution, require
