@@ -16,6 +16,7 @@ import tempfile
 from threading import Barrier
 import time
 from types import ModuleType, SimpleNamespace
+from importlib.machinery import ModuleSpec
 from unittest.mock import patch
 
 import pytest
@@ -105,6 +106,8 @@ def _scenario(case, error_kind="runtime", activation="required", architecture="g
         native_file = Path(folder) / "controlled-native-identity"
         native_file.write_bytes(b"CPU fixture, never loaded as a native library")
         frozen = FrozenFiles.capture({"native": native_file})
+        package = ModuleType("aiter")
+        package.__spec__ = ModuleSpec("aiter", loader=None, is_package=True)
         chip = ModuleType("aiter.jit.utils.chip_info")
         chip.get_gfx = lambda: architecture
         asm_dir = folder + "/"
@@ -135,7 +138,7 @@ def _scenario(case, error_kind="runtime", activation="required", architecture="g
 
         original_validate_paths = frozen.validate_paths
         with patch.dict(os.environ, {"AITER_ASM_DIR": asm_dir}), \
-             patch.dict(sys.modules, {"aiter": ModuleType("aiter"),
+             patch.dict(sys.modules, {"aiter": package,
                  "aiter.moe": ModuleType("aiter.moe"), chip.__name__: chip}), \
              patch.object(host, "detect_hcu", return_value=host.HcuDetection(True, architecture, "")), \
              patch.object(owner, "_prepare_identity", side_effect=prepare), \

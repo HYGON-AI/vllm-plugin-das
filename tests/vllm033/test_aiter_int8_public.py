@@ -28,11 +28,15 @@ def config(**changes):
         routing_method=RoutingMethodType.Default, moe_backend="aiter",
         moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
     )
+    # v0.36 receives the routing toggle on the call rather than the config.
+    apply_router = changes.pop("apply_router_weight_on_input", None)
     result = FusedMoEConfig(**(values | changes))
+    if apply_router is not None:
+        result.apply_router_weight_on_input = apply_router
     # Core resolves this derived field in __post_init__; emulate the actual
     # resolved config contract, rather than a discarded constructor argument.
-    if "aiter_fmoe_shared_expert_enabled" in changes:
-        result.aiter_fmoe_shared_expert_enabled = changes["aiter_fmoe_shared_expert_enabled"]
+    if "is_fused_shared_expert_requested" in changes:
+        result.is_fused_shared_expert_requested = changes["is_fused_shared_expert_requested"]
     return result
 
 
@@ -79,7 +83,7 @@ assert not any(n.split('.')[0] in blocked for n in sys.modules)
     dict(activation=MoEActivation.GELU), dict(swiglu_alpha=1.2),
     dict(swiglu_limit=1.0), dict(hidden_dim_unpadded=255),
     dict(intermediate_size_per_partition_unpadded=127),
-    dict(tp_shard_with_padding=True), dict(aiter_fmoe_shared_expert_enabled=True),
+    dict(tp_shard_with_padding=True), dict(is_fused_shared_expert_requested=True),
 ])
 def test_unsupported_config_rejects_before_provider(changes):
     assert config_rejection(config()) is None

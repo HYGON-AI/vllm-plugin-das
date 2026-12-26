@@ -13,6 +13,7 @@ suite. Validate the actual release in installed subprocesses, compare the
 workflow checkout with version.py and keep all existing JUnit and authorization
 checks. The 0.36 image has its own digest variable `HCU_CI_IMAGE_V036`.
 For INT8 test the compressed-tensors consumer with explicit aiter, verify that auto still reaches Core, then replay changed inputs and reloaded weights. Record eager, graph and official Triton errors independently.
+On 0.36 prefer the native SHUFFLE-aware paged MQA dispatcher when both page sizes agree with the writer. Test 32 and 64 pools per page, partially supported legacy ABIs, and real prefill and decode separately. Confirm NUMA policy, KV growth and AWQ execution in engine logs.
 Run CI selection self-tests before source, portable and native tiers. A marked
 case in a mixed file needs both its architecture lane and its pytest marker.
 Record skips, selection errors and unavailable devices separately.

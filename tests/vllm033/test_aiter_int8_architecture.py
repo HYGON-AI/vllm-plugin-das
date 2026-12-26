@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
+from importlib.machinery import ModuleSpec
 from unittest.mock import patch
 
 import pytest
@@ -46,13 +47,15 @@ def _scenario_supported(architecture, drift="value"):
         provider_file.write_bytes(b'controlled identical provider content for both architectures')
         identity = FrozenFiles.capture({'native-fixture': provider_file})
         provider_architecture = [architecture]
+        package = ModuleType("aiter")
+        package.__spec__ = ModuleSpec("aiter", loader=None, is_package=True)
         chip = ModuleType('aiter.jit.utils.chip_info')
         chip.get_gfx = lambda: provider_architecture[0]
         # Native acquisition would load JIT modules/configs. Only that external
         # acquisition is replaced; publication and its official consumers run.
         asm_dir = folder + '/'
         with patch.dict(os.environ, {'AITER_ASM_DIR': asm_dir}), \
-             patch.dict(sys.modules, {'aiter': ModuleType('aiter'), 'aiter.moe': ModuleType('aiter.moe'), chip.__name__: chip}), \
+             patch.dict(sys.modules, {'aiter': package, 'aiter.moe': ModuleType('aiter.moe'), chip.__name__: chip}), \
              patch.object(host, 'detect_hcu', return_value=host.HcuDetection(True, architecture, '')) as detect, \
              patch.object(host, 'require_extension_healthy', return_value=None), \
              patch.object(torch.cuda, 'current_device', return_value=1), \

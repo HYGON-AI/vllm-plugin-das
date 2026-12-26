@@ -9,9 +9,12 @@ from types import FunctionType, SimpleNamespace
 import torch
 from vllm.models.glm5next.amd import sparse_indexer as native
 from vllm.platforms import current_platform
+from vllm.logger import init_logger
 
 from .environment import optional_custom_ops_allowed
 from .moe.int8_experts import _device_architecture
+
+logger = init_logger(__name__)
 
 
 def _eligible(cfg):
@@ -88,7 +91,26 @@ def _insert(k, gate_score, ape, kv_cache, slot_mapping, kpool, head_dim, round_s
     )
 
 
+def _core_owns_shuffle():
+    """0.36 routes both page sizes via the public paged MQA dispatcher."""
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    kernel = getattr(ops, "_fp8_paged_mqa_logits_decode_kernel", None)
+    try:
+        # A partially patched DTK Core must still fail the legacy ABI checks.
+        if ("SHUFFLE_CACHE" in signature(getattr(kernel, "fn", kernel)).parameters
+                or "cache_layout" in signature(ops.rocm_fp8_paged_mqa_logits_triton).parameters):
+            return False
+        return ("shuffled" in signature(ops.fp8_paged_mqa_logits_torch).parameters
+                and "cache_layout" in signature(ops.rocm_fp8_paged_mqa_logits).parameters
+                and all(ops.indexer_k_cache_is_shuffled(page) for page in (32, 64)))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def _require_shuffle_decode():
+    if _core_owns_shuffle():
+        return
     # Upstream 0.33 and DTK expose the same kernel name. The 32-pool
     # launcher and native 64-pool dispatch must both understand tiled KV.
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
@@ -204,12 +226,13 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
         unwrap(native.sparse_attn_indexer_kpool), k_cache_prefix, q_quant, tail_kv_cache, tail_prefix)
     if meta is not None and meta.num_decodes:
         page = kv_cache.shape[1]
-        if page == 32:
-            run = _bind_paged32(run)
-        elif page != 64:
+        if page not in (32, 64):
             raise ValueError(f"Unsupported GLM5Next Kpool decode page: {page} pools")
-        native.logger.info_once("HCU GLM5Next Kpool decode: %d pools/page, SHUFFLE, %s",
-                                page, "Core Triton tile32" if page == 32 else "Core dispatch")
+        tile32 = page == 32 and not _core_owns_shuffle()
+        if tile32:
+            run = _bind_paged32(run)
+        logger.info_once("HCU GLM5Next Kpool decode: %d pools/page, SHUFFLE, %s",
+                                page, "Core Triton tile32" if tile32 else "Core dispatch")
     return run(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
                tail_kv_cache, tail_prefix, topk_backend)
 
@@ -236,7 +259,7 @@ class HcuGlm5NextKpool(native.SparseAttnIndexerKpool):
         )
         if self._hcu_kpool:
             _require_shuffle_decode()
-            native.logger.info_once("HCU gfx936 GLM5Next using Core FP8 Kpool indexer")
+            logger.info_once("HCU gfx936 GLM5Next using Core FP8 Kpool indexer")
 
     def forward_hip(self, hidden_states, q_quant, k, weights, *, gate_score=None,
                     compress_ape=None, index_kpool=1, positions=None):

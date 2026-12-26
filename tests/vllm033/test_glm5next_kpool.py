@@ -329,9 +329,14 @@ def test_decode_reads_shuffled_pools(config, monkeypatch, page, permuted, stride
     for row, length in enumerate(lens.tolist()):
         actual = observed[0][row]
         assert torch.equal(actual[:length], expected[row, :length])
-        assert (actual[length:] == sentinel).all()
+        # The 0.36 public fallback masks unused cells with -inf. The
+        # legacy tile32 ABI preserves untouched workspace cells instead.
+        if page == 64:
+            assert torch.isneginf(actual[length:]).all()
+        else:
+            assert (actual[length:] == sentinel).all()
         assert set(out[row, :512].tolist()) == set(expected[row, :length].topk(512).indices.tolist())
-    assert len(launches) == 1
+    assert len(launches) == (1 if page == 32 else 0)
     with pytest.raises(ValueError, match="decode page"):
         owner._pooled(q, "k", cache.reshape(-1, 16, dim + 4), q,
                       tail_kv_cache=None, tail_prefix="tail", topk_backend="auto")
@@ -449,3 +454,29 @@ def test_invalid_tail_ring(ring):
     with pytest.raises(ValueError, match="tail"):
         owner._insert(rows, rows, None, None, slots, 4, 128, False,
                       tail=torch.empty(1, 2, ring, 128), tail_slots=slots, writer=Mock())
+
+
+@pytest.mark.parametrize("page", [32, 64])
+def test_core_shuffled_paged_logits_match_unpacked_keys(page):
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    owner._require_shuffle_decode()
+    assert owner._core_owns_shuffle()
+    generator = torch.Generator().manual_seed(36)
+    dim = 128
+    values = torch.randn((2, page, dim), generator=generator).to(ops.FP8_DTYPE)
+    scales = torch.rand((2, page), generator=generator)
+    packed = values.view(torch.uint8).reshape(2, page // 16, 16, dim // 16, 16)
+    cache = torch.cat((packed.transpose(2, 3).reshape(2, -1), scales.view(torch.uint8)), 1)
+    query = torch.randn((1, 1, 32, dim), generator=generator).to(ops.FP8_DTYPE)
+    weights = torch.rand((1, 32), generator=generator)
+    length = page + 3
+    logits = ops.fp8_paged_mqa_logits_torch(
+        query, cache.view(2, page, 1, dim + 4), weights, torch.tensor([length]),
+        torch.tensor([[1, 0]]), 2 * page, shuffled=True,
+    )
+    keys = values.float().flip(0).reshape(-1, dim)
+    scores = (keys @ query[0, 0].float().T).relu()
+    expected = (scores * weights).sum(1) * scales.flip(0).reshape(-1)
+    torch.testing.assert_close(logits[0, :length], expected[:length])
+    assert torch.isneginf(logits[0, length:]).all()
