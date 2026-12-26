@@ -219,3 +219,41 @@ def test_ct_binding_keeps_optional_v4_configs_and_shared_pool(monkeypatch, mixed
         expected.add('hcu_dsv4_channel_fp8')
     assert set(providers) == expected
     assert all(callable(factory) for factory in providers.values())
+
+
+@pytest.mark.parametrize('quant', ['ct_w4a8', 'channel_fp8'])
+@pytest.mark.parametrize('master,child,enabled', [
+    (None, None, False), ('1', None, False), (None, '1', True), ('1', '1', True),
+    ('1', '0', False), ('0', '1', False), ('off', 'invalid', False),
+])
+def test_megamoe_pool_rollback_preserves_explicit_providers(monkeypatch, quant, master, child, enabled):
+    from unittest.mock import Mock
+    from hcu_adapter.bridges import vllm_model_load
+    from hcu_vllm_das import _seams
+
+    for key, value in (('VLLM_HCU_USE_CUSTOM_OPS', master),
+                       ('VLLM_HCU_DSV41_MEGAMOE_FORWARD_POOL', child)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    modules = {name: Mock() for name in _seams._SEAM_MODULES}
+    modules['ct_w4a8_registration'].set_additional_config_provider = None
+    monkeypatch.setattr(_seams, '_bound', set())
+    monkeypatch.setattr(_seams, '_seam_modules', lambda: modules)
+    register = Mock()
+    monkeypatch.setattr(vllm_model_load, 'register_post_model_load', register)
+
+    if quant == 'ct_w4a8':
+        _seams.bind_ct_w4a8()
+        modules['ct_w4a8_registration'].set_config_provider.assert_called_once_with(
+            _seams._ct_w4a8_config_provider)
+    else:
+        _seams.bind_dsv41()
+        modules['dsv41_channel_fp8'].set_moe_provider.assert_called_once_with(_seams._moe_provider)
+    if enabled:
+        from hcu_vllm_das.moe.dsv41_forward_pool import configure_forward_pool
+
+        register.assert_called_once_with('dsv41-megamoe.forward-pool', configure_forward_pool)
+    else:
+        register.assert_not_called()

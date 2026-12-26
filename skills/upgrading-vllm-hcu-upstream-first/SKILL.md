@@ -13,6 +13,13 @@ Confirm the installed plugin modules before reading the rank results. An
 eight-rank transport test represents one distributed case. Verify every rank
 and retain the original 1024/1025 DeepEP transition and graph replay.
 
+Keep DSV4.1 MegaMoE forward memory reuse opt-in for both CT W4A8 and
+Channel FP8. Check `VLLM_HCU_USE_CUSTOM_OPS` before reading
+`VLLM_HCU_DSV41_MEGAMOE_FORWARD_POOL` or registering the worker callback.
+With the master off, preserve the quantization providers and explicit
+`--moe-backend deep_gemm_mega_moe` selection. Run the portable registration
+checks in `tests/vllm036/test_activation_discovery.py` after changing either binder.
+
 Use the paired BF16 and Channel FP8 cases from the Adapter manifest
 `tests/manifests/vllm_pp_mtp_v036.json` on gfx938. Check both pipeline stages
 even when the worker name includes TP and EP suffixes. Compare the three

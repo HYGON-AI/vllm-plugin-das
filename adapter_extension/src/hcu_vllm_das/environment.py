@@ -494,7 +494,10 @@ def mamba_prefill_checkpoint_backend() -> str:
 
 
 def dsv41_megamoe_forward_pool_enabled() -> bool:
-    return _flag("VLLM_HCU_DSV41_MEGAMOE_FORWARD_POOL", default=False)
+    """Gate optional worker memory reuse independently of the explicit MoE backend."""
+    return optional_custom_ops_allowed() and _flag(
+        "VLLM_HCU_DSV41_MEGAMOE_FORWARD_POOL", default=False
+    )
 
 
 def compressor_prefill_enabled() -> bool:
