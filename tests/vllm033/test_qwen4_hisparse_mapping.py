@@ -168,6 +168,32 @@ def test_hisparse_accepts_both_core_qsa_layer_names(key):
     assert [select_layer(opts, cfg, i) for i in range(3)] == [False, True, True]
     with pytest.raises(ValueError, match=key):
         select_layer({**opts, key: [0, 1]}, cfg, 1)
+    for invalid in (0, -1, True, "3"):
+        cfg.num_hidden_layers = invalid
+        with pytest.raises(ValueError, match="num_hidden_layers"):
+            select_layer(opts, cfg, 1)
+
+
+@pytest.mark.parametrize("key", ["mirror_layers", "offload_layers"])
+@pytest.mark.parametrize("selected", [[39], [35, 39], [27, 31, 35, 39], [36]])
+def test_hisparse_rejects_entire_selection_after_target_depth_reduction(key, selected):
+    from hcu_vllm_das.attention.qwen4_host_cache import select_layer
+
+    cfg = SimpleNamespace(num_hidden_layers=40, layer_types=["indexed_attention"] * 40)
+    opts = {key: selected, "device_buffer_size": 8256}
+    if key == "offload_layers":
+        opts["resident_size"] = 4352
+    assert [i for i in range(40) if select_layer(opts, cfg, i)] == selected
+
+    # The original type list survives a model depth override. Validate the
+    # entire selection even when constructing an earlier, valid QSA layer.
+    cfg.num_hidden_layers = 36
+    with pytest.raises(ValueError, match=key):
+        select_layer(opts, cfg, 35)
+    assert select_layer({**opts, key: [35]}, cfg, 35)
+    cfg.layer_types = cfg.layer_types[:35]
+    with pytest.raises(ValueError, match=key):
+        select_layer({**opts, key: [35]}, cfg, 34)
 
 
 def test_host_offload_keeps_unselected_and_draft_layers_on_device():

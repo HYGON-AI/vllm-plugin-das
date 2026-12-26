@@ -98,12 +98,21 @@ def select_layer(options, config, layer_id):
             raise ValueError("resident_size must be a positive multiple of 64")
     selected = options[key]
     types = config.layer_types
+    # A depth override can leave the checkpoint's longer layer_types intact.
+    depth = getattr(config, "num_hidden_layers", None)
+    if depth is None:
+        depth = len(types)
+    if type(depth) is not int or depth <= 0:
+        raise ValueError(f"{key} requires a positive num_hidden_layers")
+    limit = min(depth, len(types))
     if (not isinstance(selected, list) or not selected
-            or any(type(i) is not int or not 0 <= i < len(types)
+            or any(type(i) is not int or not 0 <= i < limit
                    or types[i] not in ("qwen_sparse_attention", "indexed_attention")
                    for i in selected)
             or len(set(selected)) != len(selected)):
-        raise ValueError(f"{key} must name distinct QSA target layers")
+        raise ValueError(
+            f"{key} must name distinct QSA target layers in [0, {limit}), got {selected!r}"
+        )
     return layer_id in selected
 
 
