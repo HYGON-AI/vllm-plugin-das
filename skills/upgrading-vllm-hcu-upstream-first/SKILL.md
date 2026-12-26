@@ -7,6 +7,17 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+Prioritize the vLLM manifests and production call paths when triaging
+repository-wide skips. Keep other frameworks out of vLLM environments and
+pass counts. Record the test revision, installed wheels and loaded module
+paths separately for each device family.
+
+For single-token FlashAttention capture failures, run
+`tests/vllm036/test_dense_varlen_hcu.py` in the prepared device tier.
+Check both layouts with fresh inputs, including one query against 1,024
+keys. Report the vendor wrapper, plugin replay and server dispatch counts
+separately. Count a targeted rerun only once if the device tier includes it.
+
 Run `tools/run_v036_ci.py` once per allocated tier. On gfx938, keep separate
 JUnit files for `gfx938-cp2`, `w4a8-megamoe-ep8` and `gfx938-dp8`.
 Confirm the installed plugin modules before reading the rank results. An
