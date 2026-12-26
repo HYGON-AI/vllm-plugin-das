@@ -181,7 +181,7 @@ def test_consecutive_non_admission_promotes_to_head_and_blocks_overtaking(monkey
     clock = SimpleNamespace(monotonic=lambda: 0, time_ns=lambda: 0)
     orders = []
     step = {"count": 0}
-    real_schedule = type(engine).__mro__[1].schedule
+    real_schedule = scheduler.Scheduler.schedule
 
     def controlled_schedule(self, throttle_prefills=False):
         orders.append([req.request_id for req in self.waiting])
@@ -197,7 +197,7 @@ def test_consecutive_non_admission_promotes_to_head_and_blocks_overtaking(monkey
             return SimpleNamespace(num_scheduled_tokens={}, scheduled_new_reqs=[])
         return real_schedule(self, throttle_prefills)
 
-    monkeypatch.setattr(type(engine).__mro__[1], "schedule", controlled_schedule)
+    monkeypatch.setattr(scheduler.Scheduler, "schedule", controlled_schedule)
     with patch.object(scheduler, "time", clock):
         out0 = engine.schedule()
         assert "old" not in out0.num_scheduled_tokens

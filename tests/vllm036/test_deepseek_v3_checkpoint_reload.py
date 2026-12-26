@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.model_executor.model_loader.reload import inplace, utils
+from hcu_adapter.bridges import vllm_model_load, vllm_worker
 
 from hcu_vllm_das.moe import aiter_fp8 as native
 from hcu_vllm_das.quantization import deepseek_v3_fp8 as owner
@@ -37,8 +37,18 @@ def test_shared_config_is_bounded_and_device_specific(monkeypatch):
 
 
 def test_repacking_preserves_core_retained_parameters(monkeypatch):
-    if not hasattr(utils, 'validate_model_weight_update'):
-        pytest.skip('Core lacks weight update preflight')
+    from contextlib import nullcontext
+    import vllm.config
+
+    # Core 0.36 has module validators. Packed quant methods are checked by
+    # Worker before passing any iterator to Core, with format information.
+    cfg = SimpleNamespace(parallel_config=SimpleNamespace(
+        worker_cls=vllm_model_load.POST_MODEL_LOAD_WORKER,
+        distributed_executor_backend='mp', enable_elastic_ep=False))
+    monkeypatch.setattr(vllm.config, 'get_current_vllm_config_or_none', lambda: cfg)
+    monkeypatch.setattr(vllm_worker, 'set_current_vllm_config', lambda config: nullcontext())
+    monkeypatch.setattr(vllm_worker, '_check_optimized_owners', lambda: None)
+    monkeypatch.setattr(vllm_worker, 'dispatch_model_mutation', lambda *a, **kw: None)
     owner.require_update_preflight()
     names = ('w13_weight', 'w2_weight', 'w13_weight_scale', 'w2_weight_scale')
     layer = torch.nn.Module()
@@ -86,7 +96,10 @@ def test_repacking_preserves_core_retained_parameters(monkeypatch):
         snapshots = {name: tensor.clone() for name, tensor in original.items()}
         updates = iter((name, tensor + 1) for name, tensor in original.items())
         with pytest.raises(RuntimeError, match='checkpoint reload'):
-            inplace.reload_weights(SimpleNamespace(), layer, updates, None, is_checkpoint_format=False)
+            worker = object.__new__(vllm_worker.Worker)
+            worker.vllm_config = cfg
+            worker.model_runner = SimpleNamespace(get_model=lambda: layer)
+            worker.reload_weights(updates, None, is_checkpoint_format=False)
         assert next(updates)[0] == names[0]
         for name, tensor in original.items():
             assert getattr(layer, name) is tensor
@@ -94,7 +107,7 @@ def test_repacking_preserves_core_retained_parameters(monkeypatch):
         assert pointers == [tensor.data_ptr() for tensor in original.values()]
         assert versions == [tensor._version for tensor in original.values()]
         method.prepared.validate_bindings(tuple(original.values()))
-        utils.validate_model_weight_update(layer, operation='checkpoint_reload')
+        vllm_model_load.validate_model_weight_update(layer, operation='checkpoint_reload')
         info = get_layerwise_info(layer)
         info.kernel_tensors = (original, {})
         info.kernel_non_persistent_buffers = set()

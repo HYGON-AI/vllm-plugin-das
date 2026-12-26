@@ -48,6 +48,16 @@ def test_serving_profile_allows_layer_split_with_both_pcp_variables_unset(split,
         model_type='deepseek_v41_text', num_hidden_layers=40, hidden_size=5120,
     )
     assert model.select_attention(split) is HcuV41PcpAttention
+    for key, value in [('VLLM_HCU_USE_CUSTOM_OPS', '0'),
+                       ('VLLM_HCU_DSV41_PCP_ATTENTION', '0'),
+                       ('HCU_DISABLE_OPS', 'vllm_pcp')]:
+        with monkeypatch.context() as context:
+            context.setenv(key, value)
+            with pytest.raises(ValueError, match='Layer Split'):
+                model.select_attention(split)
+    with monkeypatch.context() as context:
+        context.setattr(split, 'additional_config', {})
+        assert not activation.pcp_enabled_for(split)
     monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'stock')
     with pytest.raises(ValueError, match='requires native PCP'):
         model.select_attention(split)

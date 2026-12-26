@@ -37,7 +37,8 @@ MULTI_HCU_TESTS = {
     'gfx938-dp8': (8, 'tests/vllm036/multigpu/test_dsv4_decode_dp8.py'),
 }
 DEVICE_TIERS = ('device', 'device-gfx938', *MULTI_HCU_TESTS)
-MIXED_GFX938_TESTS = ('tests/vllm036/test_pcp_short_extend.py',
+MIXED_GFX938_TESTS = ('tests/vllm036/test_hy4_standalone_gate_flags.py',
+                      'tests/vllm036/test_pcp_short_extend.py',
                       'tests/vllm036/test_minimax31_prefill_gpu.py',
                       'tests/vllm036/test_minimax31_shared_w8a8_gpu.py',
                       'tests/vllm036/test_minimax31_online_markov.py',
@@ -222,6 +223,83 @@ def validate_result(path):
         raise ValueError('empty, skipped/xfail, failed or errored v0.36 tier; not a pass')
 
 
+# Keep import-heavy subprocess suites in separate interpreters. Other files
+# retain their original order and shared fixture scope in a single group.
+_SLOW_SUITES = (
+    ('aiter_int8_publication',),
+    ('aiter_int8_architecture', 'v41_static_eplb', 'glm4_nn_cache'),
+    ('hyv4_flash_config_cpu', 'step5_config_cpu', 'prefill_delayer',
+     'pr_boundary_regressions', 'hyv4_flash_core_moe'),
+)
+
+
+def portable_groups(files, workers):
+    if workers == 1:
+        return [files]
+    groups = [[] for _ in range(workers)]
+    buckets = {f'tests/vllm036/test_{name}.py': index % workers
+               for index, suite in enumerate(_SLOW_SUITES) for name in suite}
+    for path in files:
+        groups[buckets.get(path, len(_SLOW_SUITES) % workers)].append(path)
+    return [g for g in groups if g]
+
+
+def portable_args(environment):
+    """Keep external live-swap checks visible without skipping CPU coverage."""
+    args = ['-m', 'not hcu']
+    lifecycle = 'tests/vllm036/test_tra176a_undo_lifecycle.py'
+    scatter = ('tests/vllm036/test_tra176b_scatter_pages_cpu.py'
+               '::test_rsibox_swap_lifecycle_and_zero_uneven_witness')
+    if not (environment.get('VLLM_HCU_BASE_ROOT') or environment.get('RSIBOX_ROOT')):
+        print(f'External RSIbox check requires VLLM_HCU_BASE_ROOT: {lifecycle}',
+              file=sys.stderr)
+        args.append('--deselect=' + lifecycle)
+    if not environment.get('RSIBOX_LIVELAB') and not any(
+            (parent / 'rsibox/core/livelab/kernel/swap.py').is_file()
+            for parent in ROOT.parents):
+        print(f'External RSIbox check requires RSIBOX_LIVELAB: {scatter}',
+              file=sys.stderr)
+        args.append('--deselect=' + scatter)
+    return args
+
+
+def run_portable_tests(files, environment, junit, workers):
+    groups = portable_groups(files, workers)
+    flags = portable_args(environment)
+    if len(groups) == 1:
+        return run_pytest(files, flags, environment, junit, 'portable')
+
+    # Fresh paths prevent a crashed shard from appearing to pass on a rerun.
+    junit.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(dir=junit.parent, prefix='portable-') as tmp:
+        paths = [Path(tmp) / f'{i}.xml' for i in range(len(groups))]
+        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+            futures = [
+                pool.submit(run_pytest, group, flags, environment, paths[i],
+                            f'portable-{i}')
+                for i, group in enumerate(groups)
+            ]
+        # Preserve diagnostics for every finished shard, even on a failure.
+        suites = ET.Element('testsuites')
+        for i, path in enumerate(paths):
+            try:
+                report = ET.parse(path).getroot()
+                if report.tag not in ('testsuite', 'testsuites'):
+                    raise ValueError(f'Unexpected JUnit root: {report.tag}')
+                if report.find('.//testcase') is None:
+                    raise ValueError('Empty portable shard')
+                suites.extend([report] if report.tag == 'testsuite' else report)
+            except (OSError, ET.ParseError, ValueError) as error:
+                suite = ET.SubElement(suites, 'testsuite', name=f'portable-{i}',
+                                      tests='1', errors='1')
+                case = ET.SubElement(suite, 'testcase', name='shard-report')
+                ET.SubElement(case, 'error', message=str(error))
+        ET.ElementTree(suites).write(junit, encoding='utf-8', xml_declaration=True)
+        validate_result(junit)
+        codes = [f.result() for f in futures]
+        return next((code for code in codes if code), 0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tier', choices=('source', 'portable', *DEVICE_TIERS), required=True)
@@ -229,7 +307,12 @@ def main():
     parser.add_argument('--junit', type=Path, default=Path('v036-results.xml'))
     parser.add_argument('--parallel-portable-junit', type=Path,
                         help='Run portable and gfx936 suites against one installation')
+    parser.add_argument('--portable-workers', type=int, choices=range(1, 5), default=1,
+                        help='Isolated portable pytest processes per installation')
     args = parser.parse_args()
+    if args.portable_workers > 1 and (
+            args.list or (args.tier != 'portable' and args.parallel_portable_junit is None)):
+        parser.error('--portable-workers requires a portable run')
     if args.parallel_portable_junit is not None:
         if args.tier != 'device' or args.list:
             parser.error('parallel portable requires --tier device without --list')
@@ -286,6 +369,8 @@ def main():
     # Select actual pytest markers rather than inferring hardware from its name.
     markers = {'device': 'hcu and not gfx938', 'device-gfx938': 'hcu', 'portable': 'not hcu'}
     marker_args = [] if args.tier == 'source' else ['-m', markers[args.tier]]
+    if args.tier == 'portable':
+        return run_portable_tests(files, environment, args.junit.resolve(), args.portable_workers)
     if args.parallel_portable_junit is None:
         return run_pytest(files, marker_args, environment, args.junit.resolve(), args.tier)
 
@@ -298,8 +383,8 @@ def main():
 
     def run_portable():
         _run_public_selector_cases(portable_env)
-        return run_pytest(portable_files, ['-m', markers['portable']], portable_env,
-                          args.parallel_portable_junit.resolve(), 'portable')
+        return run_portable_tests(portable_files, portable_env,
+                                  args.parallel_portable_junit.resolve(), args.portable_workers)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         portable = pool.submit(run_portable)
@@ -344,6 +429,7 @@ def run_multi_hcu(tier, environment, junit):
 
 
 def run_pytest(files, marker_args, environment, junit, tier):
+    junit.unlink(missing_ok=True)
     groups = [files]
     if tier == 'device' and FRESH_IMPORT_TEST in files and len(files) > 1:
         groups = [[FRESH_IMPORT_TEST], [f for f in files if f != FRESH_IMPORT_TEST]]

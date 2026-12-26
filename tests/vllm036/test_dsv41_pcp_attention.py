@@ -41,7 +41,7 @@ def test_native_constructors_preparation_and_engram_are_reused():
         (model._OUTER_INIT, vl_model.DeepseekV41ForCausalLM.__init__)]:
         assert owned.__code__ is core.__code__
         assert inspect.signature(owned) == inspect.signature(core)
-    assert model._DECODER_INIT.__globals__["Engram"] is engram.HcuV41PcpEngram
+    assert model._DECODER_INIT.__globals__["RocmEngram"] is engram.HcuV41PcpEngram
     assert model._DECODER_INIT.__globals__["DeepseekV4MoE"] is model.HcuV41PcpMoE
     assert engram.HcuV41PcpEngram._create_embedding.__code__ is engram.native.Engram._create_embedding.__code__
     calls = []
@@ -109,7 +109,7 @@ def test_native_serial_forward_and_bf16_allocation():
     def prepare(*args):
         calls.append("prepare")
         args[-1].fill_(3)
-    obj._prepare_and_attn_fn = prepare
+    obj._prepare_and_attn = prepare
     obj._o_proj = lambda value, positions: value
     out = obj.forward(torch.arange(5), hidden)
     assert calls == ["prepare"]

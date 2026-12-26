@@ -63,6 +63,15 @@ def delivery_source(candidate):
     prefix = candidate[:candidate.index("def _broadcast_pages(")]
     source = prefix.replace("from vllm.triton_utils import HAS_TRITON, tl, triton\n", "", 1)
     source = source.replace("from .environment import custom_ops_enabled\n", "", 1)
+    # The historical fixture predates the 0.36 indexer. Reconstruct only
+    # its reviewed digest, leaving the candidate and fixture hash intact.
+    source = source.replace(
+        "940d3ab116b0178584ddd958bc6ea50cc8b88773ed9c0f469c1ae1816c8bd4e7",
+        "92c8e8864a8e1ee3fcf6f555f1333f96cd1580e6f592a4b781f90eb47b022144", 1)
+    # The fixture also predates the later multimodal width guard (#768).
+    source = source.replace(
+        "    from .v41_pcp import validate_multimodal_pcp_width\n"
+        "    validate_multimodal_pcp_width(vllm_config)\n", "", 1)
     source += DELIVERY_BROADCAST
     assert hashlib.sha256(source.encode()).hexdigest() == BASE_SHA256
     return source

@@ -68,7 +68,13 @@ def _auto_pcp():
 def pcp_enabled_for(config):
     if pcp_enabled():
         return True
-    if not _auto_pcp():
+    # A selected Layer Split plan already has its own placement contract.
+    # It may ask the Adapter for its topology-specific native PCP route.
+    # Never use this exception to claim ordinary Core PCP during startup.
+    from .layer_split_config import layer_split_enabled
+    if not (_auto_pcp() or (layer_split_enabled(config)
+                            and optional_custom_ops_allowed()
+                            and _flag(_FLAG, default=True))):
         return False
     from hcu_adapter.features.dsv41.pcp_defaults import supports_native_pcp_defaults
     return supports_native_pcp_defaults(config)

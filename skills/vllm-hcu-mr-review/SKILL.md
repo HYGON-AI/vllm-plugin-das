@@ -5,6 +5,12 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 
 # 海光 HCU vLLM Plugin 代码审查
 
+## 0.36 评测与分组检查
+
+- 核对 portable 单进程与多进程用例是否一致。缺少、损坏、空白或跳过的报告都不能算通过。单列 RSIbox 外部依赖的三个用例和真实 gfx938 测试。
+- 检查 EvalScope 前 32 题的推理 token、截断、失败题号和重试。工具调用结构正确但没有推理内容时，分别记录两项结论。对照同一模型的后端时固定采样和预算。
+- 双节点检查 P、D 各 8 卡，核对两端日志和 Mooncake 传输增量。逐项确认默认图模式、思考和工具调用，分开记录 Hy4-preview MTP3 和正式版 DFly5。
+
 ## 确认范围
 
 先读 [升级分工和验收流程](../../docs/validation/hcu-release-upgrade.md) 与

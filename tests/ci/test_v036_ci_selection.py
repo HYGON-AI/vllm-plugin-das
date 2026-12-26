@@ -203,6 +203,7 @@ class SelectionTests(unittest.TestCase):
              'tests/vllm036/test_dsv4_decode.py',
              'tests/vllm036/test_dsv4_prefill.py',
              'tests/vllm036/test_hy4_dfly_synthetic_config.py',
+             'tests/vllm036/test_hy4_standalone_gate_flags.py',
              'tests/vllm036/test_hy4_replica_distribution_gpu.py',
              'tests/vllm036/test_hy4_prefill_workspace_gpu.py',
              'tests/vllm036/test_minimax31_ll_gpu.py',

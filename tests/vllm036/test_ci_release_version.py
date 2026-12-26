@@ -64,3 +64,59 @@ def test_release_files_follow_runner_minor():
     assert config["release"] in workflow
     assert f"tools/run_{tag}_ci.py --tier source" in workflow
     assert all(f"--tier {tier}" in workflow for tier in ("device", "device-gfx938"))
+
+
+@pytest.mark.parametrize('workers', [1, 2, 3, 4])
+def test_parallel_portable_selection_is_exhaustive_and_disjoint(workers):
+    files = runner.test_files('portable')
+    groups = runner.portable_groups(files, workers)
+    assert len(groups) == workers
+    assert sorted(f for g in groups for f in g) == sorted(set(files))
+    for group in groups:
+        assert group == [f for f in files if f in group]
+    assert 'tests/vllm036/test_glm_loop_cpu.py' in files
+    mixed = 'tests/vllm036/test_hy4_standalone_gate_flags.py'
+    assert mixed in files and mixed in runner.test_files('device-gfx938')
+
+
+def test_external_swap_selection_is_explicit():
+    flags = runner.portable_args({})
+    assert any('test_tra176a_undo_lifecycle.py' in a for a in flags)
+    assert runner.portable_args({
+        'RSIBOX_ROOT': '/missing', 'VLLM_HCU_BASE_ROOT': '/missing',
+        'RSIBOX_LIVELAB': '/missing',
+    }) == ['-m', 'not hcu']
+
+
+@pytest.mark.parametrize('failure', ['none', 'skip', 'missing', 'malformed', 'empty', 'nonzero'])
+def test_parallel_junit_keeps_every_result_and_refuses_stale_success(
+        monkeypatch, tmp_path, failure):
+    files = ['tests/vllm036/test_aiter_int8_publication.py', 'ordinary.py']
+    report = tmp_path / 'combined.xml'
+    report.write_text('<testsuite><testcase name="stale"/></testsuite>')
+    seen = []
+
+    def execute(cmd, *, cwd, env):
+        path = Path(cmd[cmd.index('--junitxml') + 1])
+        seen.append(next(x for x in cmd if x.startswith('cache_dir=')))
+        first = files[0] in cmd
+        case = 'first' if first else 'second'
+        if first and failure == 'malformed':
+            path.write_text('<')
+        elif first and failure == 'empty':
+            path.write_text('<testsuite/>')
+        elif not (first and failure == 'missing'):
+            marker = '<skipped/>' if first and failure == 'skip' else ''
+            path.write_text(f'<testsuites><testsuite><testcase name="{case}">'
+                            f'{marker}</testcase></testsuite></testsuites>')
+        return runner.subprocess.CompletedProcess(cmd, 3 if first and failure == 'nonzero' else 0)
+
+    monkeypatch.setattr(runner.subprocess, 'run', execute)
+    if failure in ('missing', 'skip', 'malformed', 'empty'):
+        with pytest.raises(ValueError):
+            runner.run_portable_tests(files, {}, report, 2)
+    else:
+        assert runner.run_portable_tests(files, {}, report, 2) == (3 if failure == 'nonzero' else 0)
+    assert len(set(seen)) == 2
+    cases = {case.get('name') for case in runner.ET.parse(report).iter('testcase')}
+    assert cases == {'second', 'shard-report' if failure in ('missing', 'malformed', 'empty') else 'first'}

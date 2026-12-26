@@ -191,7 +191,7 @@ def test_real_core_forward_applies_inverse_only_to_unrotated_rows(
         tail.add_(1)
         calls.append("inverse")
 
-    metadata = NS(num_decodes=1, num_prefills=1, num_decode_tokens=1)
+    metadata = NS(num_decodes=1, num_prefills=1, num_decode_tokens=1, num_prefill_tokens=2)
     namespace = dict(torch=torch, __name__=__name__,
         QuantizedActivation=type("QuantizedActivation", (), {}),
         get_forward_context=lambda: NS(attn_metadata={"swa": metadata, "compressed": NS()}),
@@ -237,6 +237,7 @@ def test_real_core_forward_applies_inverse_only_to_unrotated_rows(
         return 1
 
     obj = NS(compress_ratio=2, compressed_cache_prefix="compressed",
+        use_pcp=True, _use_aiter_sparse_mla=False,
         swa_cache_layer=NS(prefix="swa", kv_cache=object()),
         _compressed_kv_cache=lambda: object(), n_local_heads=1, rope_head_dim=64,
         rotary_emb=NS(cos_sin_cache=torch.empty(4, 64)),
@@ -248,6 +249,16 @@ def test_real_core_forward_applies_inverse_only_to_unrotated_rows(
     assert torch.equal(output[0, :, -64:], torch.full((2, 64), 6, dtype=output.dtype))
     assert torch.equal(output[1:, 0, -64:], torch.full((2, 64), 3, dtype=output.dtype))
     assert torch.equal(output[1:, 1, -64:], torch.full((2, 64), 2, dtype=output.dtype))
+
+
+    # With native AITER MLA the prefill rows were rotated in the store.
+    # The single decoded row was already rotated too, so dispatch is empty.
+    calls.clear()
+    obj._use_aiter_sparse_mla = True
+    forward_mqa(obj, torch.zeros_like(output), None, torch.arange(3), output)
+    assert calls == []
+    assert (output[0, :, -64:] == 6).all()
+    assert (output[1:] == 2).all()
 
 
 def _cpu_rounding(output, positions, cache, *, fuse_cosine):

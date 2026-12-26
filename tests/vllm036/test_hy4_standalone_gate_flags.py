@@ -10,7 +10,7 @@ import torch
 @pytest.mark.parametrize(('device', 'overlap', 'reuse'), [
     ('cpu', False, False), ('cpu', False, True),
     ('cpu', True, False), ('cpu', True, True),
-    ('cuda', True, True),
+    pytest.param('cuda', True, True, marks=[pytest.mark.hcu, pytest.mark.gfx938]),
 ])
 def test_gate_overlap_and_mla_output_reuse_are_independent(monkeypatch, device, overlap, reuse):
     if device == 'cuda':

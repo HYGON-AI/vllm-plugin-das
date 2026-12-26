@@ -7,6 +7,18 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+Run `python tools/run_v036_ci.py --tier portable --portable-workers 4 --junit portable.xml`
+on a CPU host with capacity for four independent torch imports. The default
+is one process. Compare the collected IDs against serial execution, require
+every shard report, and record omitted external fixtures. To include the three
+RSIbox checks, set RSIBOX_ROOT, RSIBOX_LIVELAB and VLLM_HCU_BASE_ROOT to the
+checkout, its core/livelab directory and the matching historical Plugin tree.
+Do not report those checks as passed if their fixtures were absent. Run the
+mixed Hy4 gate flags on CPU and gfx938. Check packed expert mutation via the
+Adapter Worker and retained checkpoint tensors via Core's layerwise loader.
+Test both the empty and partial inverse RoPE ranges. Explicit Layer Split
+must respect global rollback and per-op disable on supported PCP widths.
+
 For standard Hy4 CT, test PCP8 EP8 HT prefill and DP8 EP8 LL DFly5 decode
 as two separate eight-card nodes. Keep the legacy 16-rank checks. Exercise
 N-1 prompt replay on a block boundary, compare against local decode and
