@@ -26,7 +26,7 @@ from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.compressed_tensors import compressed_tensors as ct
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes import compressed_tensors_w8a8_fp8 as scheme
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import FP8ScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.fp8.base import Fp8LinearKernel
 from vllm.models.deepseek_v41.amd import model as target
 
 K, N = 16, 5
@@ -36,8 +36,8 @@ RESULTS = []
 
 class CpuKernel:
     """Hardware selector/quantizer/GEMM double; apply_weights itself is native."""
-    _get_layer_params = FP8ScaledMMLinearKernel._get_layer_params
-    apply_weights = FP8ScaledMMLinearKernel.apply_weights
+    _get_layer_params = Fp8LinearKernel._get_layer_params
+    apply_weights = Fp8LinearKernel.apply_weights
 
     def __init__(self, **kwargs):
         self.config = SimpleNamespace(out_dtype=kwargs["out_dtype"])
@@ -115,7 +115,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    original_methods = (ct.CompressedTensorsLinearMethod.apply, FP8ScaledMMLinearKernel.apply_weights)
+    original_methods = (ct.CompressedTensorsLinearMethod.apply, Fp8LinearKernel.apply_weights)
     with ExitStack() as stack:
         stack.enter_context(patch.object(candidate, "_is_hcu", return_value=True))
         stack.enter_context(patch.object(ct.CompressedTensorsConfig, "_check_scheme_supported", return_value=True))
@@ -251,7 +251,7 @@ def main():
 
 
 def assert_identity(original):
-    assert original == (ct.CompressedTensorsLinearMethod.apply, FP8ScaledMMLinearKernel.apply_weights)
+    assert original == (ct.CompressedTensorsLinearMethod.apply, Fp8LinearKernel.apply_weights)
 
 
 if __name__ == "__main__":

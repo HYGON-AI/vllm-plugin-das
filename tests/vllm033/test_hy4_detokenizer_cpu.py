@@ -99,7 +99,7 @@ def test_short_tail_requires_explicit_dsv4_decode(monkeypatch, decode):
         names = {"das_hcu_hy4_frontend"}
         if enabled:
             names.add("das_hcu_dsv4_decode")
-        return ExtensionContext("0.5.22", "0.33.0", requested_extensions=names)
+        return ExtensionContext("0.5.22", "0.36.0", requested_extensions=names)
 
     frontend.activate(context(decode))
     tok = tokenizer()
@@ -152,7 +152,7 @@ def test_extension_default_off_does_not_import_core(monkeypatch):
     extension = importlib.reload(importlib.import_module('hcu_vllm_das.hy4_frontend'))
     monkeypatch.delenv('VLLM_HCU_ENABLE_BYTELEVEL_DETOKENIZER_TAIL', raising=False)
     monkeypatch.setattr(extension, 'import_module', lambda name: pytest.fail(name))
-    extension.activate(ExtensionContext('0.5.22', '0.33.0'))
+    extension.activate(ExtensionContext('0.5.22', '0.36.0'))
     extension.check_health()
 
 
@@ -162,7 +162,7 @@ def test_extension_rejects_invalid_flag_before_publication(monkeypatch):
     extension = importlib.reload(importlib.import_module('hcu_vllm_das.hy4_frontend'))
     monkeypatch.setenv('VLLM_HCU_ENABLE_BYTELEVEL_DETOKENIZER_TAIL', 'typo')
     with pytest.raises(ValueError, match='0 or 1'):
-        extension.activate(ExtensionContext('0.5.22', '0.33.0'))
+        extension.activate(ExtensionContext('0.5.22', '0.36.0'))
 
 
 def test_required_capability_cannot_pass_with_disabled_provider(monkeypatch):
@@ -171,7 +171,7 @@ def test_required_capability_cannot_pass_with_disabled_provider(monkeypatch):
     extension = importlib.reload(importlib.import_module('hcu_vllm_das.hy4_frontend'))
     monkeypatch.setenv('VLLM_HCU_ENABLE_BYTELEVEL_DETOKENIZER_TAIL', '0')
     with pytest.raises(ValueError, match='requires'):
-        extension.activate(ExtensionContext('0.5.22', '0.33.0',
+        extension.activate(ExtensionContext('0.5.22', '0.36.0',
             requested_capabilities={'bytelevel-prompt-tail'}))
 
 
@@ -198,7 +198,7 @@ def test_extension_owns_publication_and_latches_drift(monkeypatch):
     module = SimpleNamespace(FastIncrementalDetokenizer=Detokenizer)
     monkeypatch.setenv('VLLM_HCU_ENABLE_BYTELEVEL_DETOKENIZER_TAIL', '1')
     monkeypatch.setattr(extension, 'import_module', lambda name: module)
-    context = ExtensionContext('0.5.22', '0.33.1+vendor')
+    context = ExtensionContext('0.5.22', '0.36.1+vendor')
     host = bind_host(extension, context)
     constructor = Detokenizer.__init__
     extension.activate(context)
@@ -222,7 +222,7 @@ def test_extension_cannot_recover_from_published_policy_drift(monkeypatch, value
     module = SimpleNamespace(FastIncrementalDetokenizer=Detokenizer)
     monkeypatch.setenv('VLLM_HCU_ENABLE_BYTELEVEL_DETOKENIZER_TAIL', '1')
     monkeypatch.setattr(extension, 'import_module', lambda name: module)
-    context = ExtensionContext('0.5.22', '0.33.0')
+    context = ExtensionContext('0.5.22', '0.36.0')
     host = bind_host(extension, context)
     monkeypatch.setenv('VLLM_HCU_ENABLE_BYTELEVEL_DETOKENIZER_TAIL', value)
     with pytest.raises(ExtensionCommitError):

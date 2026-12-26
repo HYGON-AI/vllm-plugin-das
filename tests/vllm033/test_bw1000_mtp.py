@@ -8,7 +8,7 @@ from hcu_vllm_das.qwen4.model import _project_hc_rows
 
 @pytest.mark.parametrize("tokens", [0, 1, 7, 64])
 def test_mtp_project_preserves_branch_order(tokens):
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import _int8_scaled_mm_fake
+    from vllm.model_executor.kernels.linear.int8.triton import _int8_scaled_mm_fake
 
     def gathered(rows):
         weight = torch.empty(2560, 640, device="meta")
@@ -26,7 +26,7 @@ def test_mtp_project_preserves_branch_order(tokens):
 
 @pytest.mark.parametrize("rocm,int8", [(True, True), (True, False), (False, True)])
 def test_mtp_wraps_only_rocm_triton_int8_projection(monkeypatch, rocm, int8):
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+    from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
     from hcu_vllm_das.qwen4 import model
 
     shapes = []
@@ -35,7 +35,7 @@ def test_mtp_wraps_only_rocm_triton_int8_projection(monkeypatch, rocm, int8):
         shapes.append(tuple(x.shape))
         return x + 1
 
-    kernel = object.__new__(TritonInt8ScaledMMLinearKernel) if int8 else None
+    kernel = object.__new__(TritonInt8LinearKernel) if int8 else None
     projection = SimpleNamespace(scheme=SimpleNamespace(kernel=kernel), gather_output=True,
                                  return_bias=False, forward=project)
 

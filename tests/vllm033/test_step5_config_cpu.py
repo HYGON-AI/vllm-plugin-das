@@ -89,7 +89,7 @@ def _activate():
     reports = activate_extensions(
         ExtensionContext(
             "0.5.22",
-            "0.33.0+config.test",
+            "0.36.0+config.test",
             requested_capabilities={"step5-standalone-mtp-config"},
         ),
         entry_points=[_entry_point()],
@@ -110,7 +110,7 @@ def _scenario(case):
     from hcu_adapter.extensions import ExtensionCommitError, ExtensionContext
     from hcu_vllm_das import step5_activation as owner
 
-    context = ExtensionContext("0.5.22", "0.33.0")
+    context = ExtensionContext("0.5.22", "0.36.0")
     if case == "discovery":
         spec = _entry_point().load()()
         assert spec.check_health is owner.check_health
@@ -122,7 +122,7 @@ def _scenario(case):
         )
         return
     if case == "versions":
-        for value in (None, "bad", "0.32.9", "0.34.0", "1!0.33.0"):
+        for value in (None, "bad", "0.32.9", "0.34.0", "1!0.36.0"):
             with pytest.raises(owner.Step5ConfigError, match="release line"):
                 owner.activate(ExtensionContext("0.5.22", value))
         assert "vllm" not in sys.modules and "torch" not in sys.modules

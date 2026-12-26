@@ -237,6 +237,7 @@ def test_pack_profile_budget_and_same_stream_consumption(monkeypatch):
         with pytest.raises(RuntimeError,match='profiled'):opt.pack_rows((a,b))
 
 
+@pytest.mark.hcu
 @pytest.mark.gfx938
 @pytest.mark.parametrize("rows", [2048, 2049])
 def test_paged_prefill_matches_disabled_path(monkeypatch, rows):

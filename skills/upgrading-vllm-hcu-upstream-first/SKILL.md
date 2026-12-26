@@ -5,6 +5,24 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+## vLLM 0.36 release
+
+Build `adapter_extension/`. Pin Core to `770a0d5eab903ce8c34f7fd24334cb190dabae94`.
+The inherited `tests/vllm033` and `tools/run_v033_ci.py` names identify the original
+suite. Validate the actual release in installed subprocesses, compare the
+workflow checkout with version.py and keep all existing JUnit and authorization
+checks. The 0.36 image has its own digest variable `HCU_CI_IMAGE_V036`.
+Run CI selection self-tests before source, portable and native tiers. A marked
+case in a mixed file needs both its architecture lane and its pytest marker.
+Record skips, selection errors and unavailable devices separately.
+For FlashAttention verify both head/sequence layouts on a changed-input graph.
+Keep Core's GDN checkpoint and non-unit beta paths. When evaluating AITER, check
+the routed expert class reported by every layer and repeat with custom ops off.
+For PCP use an MLA model on MRV2. For GQA DCP check TP divisibility, KV head
+replication and the DCP size before reserving devices. Record actual MTP
+acceptance separately from an ordinary EP startup. Follow the command examples
+in the paired adapter's docs/frameworks/vllm-ci-gates.md.
+
 MiMo-V2-Flash Channel INT8 on BW1000: trace `TRITON_ATTN_DIFFKV` via the
 Core registry even when the outer command names `FLASH_ATTN`. Do not change
 the global platform FP8 default. For E5M2 both the packed writer and reader

@@ -22,7 +22,7 @@ from hcu_adapter.extensions import ExtensionCommitError, ExtensionContext, Exten
 from hcu_vllm_das import extension
 
 
-def context(version: str | None = "0.33.0") -> ExtensionContext:
+def context(version: str | None = "0.36.0") -> ExtensionContext:
     return ExtensionContext(adapter_version="0.1.0.dev0", vllm_version=version)
 
 
@@ -246,13 +246,13 @@ assert not introduced, introduced
 @pytest.mark.parametrize(
     "version",
     (
-        "0.33.0",
-        "0.33.0rc1",
-        "0.33.0.dev7",
-        "0.33.0.post1",
-        "0.33.0+rocm723",
-        "0.33.1",
-        "0.33.7+das.1",
+        "0.36.0",
+        "0.36.0rc1",
+        "0.36.0.dev7",
+        "0.36.0.post1",
+        "0.36.0+rocm723",
+        "0.36.1",
+        "0.36.7+das.1",
     ),
 )
 def test_activation_accepts_the_vllm_033_release_line(
@@ -283,7 +283,7 @@ def test_activation_accepts_the_vllm_033_release_line(
     (
         None,
         "not-a-version",
-        "1!0.33.0",
+        "1!0.36.0",
         "0.31.0",
         "0.31.9",
         "0.32.0",
@@ -299,7 +299,7 @@ def test_activation_rejects_unsupported_metadata_before_importing_runtime(
 
     with pytest.raises(
         extension.DasExtensionError,
-        match=r">=0\.33\.0,<0\.34\.0",
+        match=r">=0\.36\.0,<0\.37\.0",
     ):
         extension.activate_extension(context(version))
 
@@ -767,7 +767,7 @@ def test_required_rms_is_preflighted_even_when_switches_are_off(
     if after_disabled_activation:
         extension.activate_extension(context())
         assert "lightop.norm" not in calls
-    required = ExtensionContext(adapter_version="0.5.22", vllm_version="0.33.0",
+    required = ExtensionContext(adapter_version="0.5.22", vllm_version="0.36.0",
         requested_extensions={"das_hcu"} if requirement == "extension" else (),
         requested_capabilities={"lightop-rms-norm"} if requirement == "capability" else ())
     with pytest.raises(extension.DasExtensionError, match="native provider unavailable"):
@@ -857,7 +857,7 @@ def test_required_disabled_rms_validates_before_oot_registration(monkeypatch, re
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_RMS_NORM", "0")
     calls = []
     monkeypatch.setattr(extension, "_import_module", successful_importer(calls))
-    required = ExtensionContext(adapter_version="0.5.22", vllm_version="0.33.0",
+    required = ExtensionContext(adapter_version="0.5.22", vllm_version="0.36.0",
         requested_extensions={"das_hcu"} if requirement == "extension" else (),
         requested_capabilities={"lightop-rms-norm"} if requirement == "capability" else ())
     extension.activate_extension(required)
@@ -922,7 +922,7 @@ def test_published_required_entry_point_preflights_provider_when_switches_are_of
     if after_disabled_activation:
         extension.activate_extension(context())
         assert "lightop.norm" not in calls
-    required = ExtensionContext(adapter_version="0.5.22", vllm_version="0.33.0",
+    required = ExtensionContext(adapter_version="0.5.22", vllm_version="0.36.0",
         requested_extensions={points[0].name})
     with pytest.raises(RequiredExtensionError, match=points[0].name):
         activate_extensions(required, entry_points=points)

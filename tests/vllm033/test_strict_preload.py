@@ -283,7 +283,7 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
 )
 from vllm.config import LoadConfig
 context = SimpleNamespace(requested_extensions=(), requested_capabilities=(),
-                          vllm_version="0.33.0")
+                          vllm_version="0.36.0")
 original = daemon._run_daemon
 native_loader = model_loader._LOAD_FORMAT_TO_MODEL_LOADER["ipc_cache"]
 ep4_activation.activate(context)
@@ -440,7 +440,7 @@ def test_partial_publication_stays_fatal_on_retry(monkeypatch):
     from vllm.model_executor import model_loader
 
     ctx = SimpleNamespace(requested_extensions=(owner.ENTRY,), requested_capabilities=(),
-                          vllm_version="0.33.0")
+                          vllm_version="0.36.0")
     calls = []
     monkeypatch.setattr(owner, "_lifecycle", owner.ProcessLocalLifecycle(
         runtime_action=owner.ENTRY, error_type=owner.ExtensionCommitError))
@@ -540,7 +540,7 @@ def test_ep4_rejects_foreign_owner_before_publication(monkeypatch):
     monkeypatch.setattr(vllm_moe_aiter, "check_ipc_slot", reject)
     monkeypatch.setattr(vllm_moe_aiter, "install_ipc_method", lambda: calls.append(True))
     with pytest.raises(RuntimeError, match="foreign OOT"):
-        owner.activate(SimpleNamespace(vllm_version="0.33.0"))
+        owner.activate(SimpleNamespace(vllm_version="0.36.0"))
     assert not calls
 
 

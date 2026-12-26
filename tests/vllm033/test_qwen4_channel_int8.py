@@ -47,7 +47,7 @@ def test_channel_policy_tracks_mtp_implementation(monkeypatch, source):
                 require_runtime_healthy=lambda: None,
             ))
             patch.setattr(activation, "version", lambda name: "test")
-            activation.activate(SimpleNamespace(vllm_version="0.33.0"))
+            activation.activate(SimpleNamespace(vllm_version="0.36.0"))
             return activation.compile_factor()
 
     before = factor()

@@ -67,7 +67,10 @@ def _make_fake_core(calls: list[tuple[str, dict]]):
         k, w, u, g=None, gk=None, initial_state=None, output_final_state=False,
         chunk_size=64, save_new_value=True, cu_seqlens=None, chunk_indices=None,
         chunk_offsets=None, use_exp2=False,
+        checkpoint_state=None, checkpoint_offsets=None,
     ):
+        if checkpoint_state is not None or checkpoint_offsets is not None:
+            return checkpoint_state, checkpoint_offsets
         calls.append(("triton_fwd_h", {"k": k, "chunk_size": chunk_size}))
         return ("triton_h", "triton_v", "triton_final")
 
@@ -236,6 +239,12 @@ def test_default_routes_aiter_and_recompute_falls_back_to_boltops() -> None:
         "aiter_h", "aiter_v", "aiter_final"
     )
     assert calls[-1] == ("aiter_fwd_h", {"chunk_offsets_dtype": torch.int64})
+    for state, offsets in ((s, off), (s, None), (None, off)):
+        assert chunk.chunk_gated_delta_rule_fwd_h(
+            t, t, t, g=g, initial_state=s,
+            checkpoint_state=state, checkpoint_offsets=offsets,
+        ) == (state, offsets)
+    assert calls[-1][0] == "aiter_fwd_h"
 
     chunk.chunk_fwd_o(t, t, t, t, g=g, scale=0.1)
     assert calls[-1] == ("aiter_chunk_o", {"scale": 0.1})

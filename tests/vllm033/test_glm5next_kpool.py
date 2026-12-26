@@ -131,7 +131,7 @@ def test_registration_is_process_local(case, monkeypatch):
         device_name="cpu" if case == "other-device" else "hcu", is_rocm=lambda: True,
     ))
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "master-off" else "1")
-    context = ExtensionContext("0.0.1", "0.33.0")
+    context = ExtensionContext("0.0.1", "0.36.0")
     if case in ("foreign", "factor"):
         mapping, slot = (registry, key) if case == "foreign" else (factors, hook.FACTOR)
         existing = mapping[slot] = object()

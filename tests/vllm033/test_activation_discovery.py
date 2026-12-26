@@ -98,7 +98,7 @@ def test_installed_hy4_hisparse_activation(monkeypatch, requested):
     monkeypatch.setattr(dfly_compat, 'install_compat', lambda: calls.append('dfly'))
     monkeypatch.setattr(hisparse_planner_compat, 'install_compat', lambda: calls.append('planner'))
     monkeypatch.setattr(hisparse_config_compat, 'install_compat', lambda: calls.append('config'))
-    context = ExtensionContext('0.5.22', '0.33.0', **requested)
+    context = ExtensionContext('0.5.22', '0.36.0', **requested)
     activate_extensions(context, entry_points=points)
     assert calls == ['ops', 'dfly', 'planner', 'config']
 
@@ -124,12 +124,12 @@ def test_shared_planner_does_not_imply_explicit_hisparse_activation(monkeypatch)
     monkeypatch.setattr(dfly_compat, 'check_health', lambda: checks.append('dfly'))
     monkeypatch.setattr(hisparse_planner_compat, 'check_health', lambda: checks.append('planner'))
     monkeypatch.setattr(hisparse_config_compat, 'check_health', lambda: checks.append('config'))
-    hy4_hisparse.activate(ExtensionContext('0.5.22', '0.33.0'))
+    hy4_hisparse.activate(ExtensionContext('0.5.22', '0.36.0'))
     hy4_hisparse.check_health()
     assert checks == ['planner', 'config']
     checks.clear()
     with pytest.raises(RuntimeError, match='config failed'):
-        hy4_hisparse.activate(ExtensionContext('0.5.22', '0.33.0',
+        hy4_hisparse.activate(ExtensionContext('0.5.22', '0.36.0',
                                               requested_capabilities={'hy4-hisparse'}))
     hy4_hisparse.check_health()
     assert checks == ['planner', 'config']
@@ -167,7 +167,7 @@ def test_hy4_capability_waits_for_ct_registration(monkeypatch, registration_enab
     # the dependency. Existing CT publication/kill tests cover its transaction.
     points = [SimpleNamespace(name=n, load=lambda n=n: lambda: specs[n])
               for n in ('hy4', 'ct')]
-    context = ExtensionContext('0.5.22', '0.33.0',
+    context = ExtensionContext('0.5.22', '0.36.0',
         requested_capabilities=frozenset({'hy4-ct-w4a8'}))
     if registration_enabled:
         reports = activate_extensions(context, entry_points=points)

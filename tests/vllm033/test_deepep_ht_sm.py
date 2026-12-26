@@ -138,13 +138,13 @@ def test_extension_activation_gates_deepep_ht_sm(monkeypatch):
     spec = activation.extension_spec()
     assert "deepep-ht-sm" in spec.capabilities
 
-    spec.activate(SimpleNamespace(vllm_version="0.33.0", requested_capabilities=frozenset()))
+    spec.activate(SimpleNamespace(vllm_version="0.36.0", requested_capabilities=frozenset()))
     assert applied == []
 
     with pytest.raises(ValueError, match="VLLM_HCU_DEEPEP_NUM_SMS"):
         spec.activate(
             SimpleNamespace(
-                vllm_version="0.33.0",
+                vllm_version="0.36.0",
                 requested_capabilities=frozenset({"deepep-ht-sm"}),
             )
         )
@@ -152,7 +152,7 @@ def test_extension_activation_gates_deepep_ht_sm(monkeypatch):
     monkeypatch.setenv("VLLM_HCU_DEEPEP_NUM_SMS", "48")
     spec.activate(
         SimpleNamespace(
-            vllm_version="0.33.0",
+            vllm_version="0.36.0",
             requested_capabilities=frozenset({"deepep-ht-sm"}),
         )
     )
@@ -340,13 +340,13 @@ def test_agrs_ep_idle_activation_succeeds_without_deep_ep(monkeypatch):
     )
 
     spec = activation.extension_spec()
-    spec.activate(SimpleNamespace(vllm_version="0.33.0", requested_capabilities=frozenset()))
+    spec.activate(SimpleNamespace(vllm_version="0.36.0", requested_capabilities=frozenset()))
     assert len(registered) == 1 and registered[0][0] == "das-hcu-prefill-ep-idle"
 
     registered.clear()
     spec.activate(
         SimpleNamespace(
-            vllm_version="0.33.0",
+            vllm_version="0.36.0",
             requested_capabilities=frozenset({"prefill-ep-idle"}),
         )
     )

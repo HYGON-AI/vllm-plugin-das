@@ -129,7 +129,7 @@ def test_inverse_rope_without_pcp_owner_fails_activation(monkeypatch):
     monkeypatch.setenv(activation._FLAG, "0")
     monkeypatch.setenv(activation._HOST_FLAG, "0")
     with pytest.raises(ExtensionCommitError, match="requires the PCP model owner"):
-        activation.activate_extension(NS(vllm_version="0.33.0"))
+        activation.activate_extension(NS(vllm_version="0.36.0"))
     assert activation._state is None
 
 

@@ -29,14 +29,14 @@ def registry(monkeypatch):
 
 
 def context():
-    return ExtensionContext('0.5.22', '0.33.0',
+    return ExtensionContext('0.5.22', '0.36.0',
                             requested_capabilities=frozenset({'hy4-static-eplb'}))
 
 
 def test_unrequested_provider_does_not_import_framework_or_register(monkeypatch):
     monkeypatch.setattr(owner, '_registry', lambda: pytest.fail('Core import'))
     with pytest.raises(RuntimeError, match='explicit'):
-        owner.activate(ExtensionContext('0.5.22', '0.33.0'))
+        owner.activate(ExtensionContext('0.5.22', '0.36.0'))
 
 
 def test_both_models_are_published_lazily_and_reactivation_is_idempotent(registry):

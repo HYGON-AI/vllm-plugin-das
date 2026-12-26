@@ -211,7 +211,7 @@ def _is_sglang_int8_scaled_mm_contract(input, weight, scale_a, scale_b):
     """只允许 channel-INT8 契约进入 SGLang LightOp 内核。
 
     `triton_scaled_mm` 是模块级函数，FP8 provider 也调同一个符号：
-    `TritonFP8ScaledMMLinearKernel.apply_scaled_mm`（scaled_mm/triton.py）在
+    `TritonFp8LinearKernel.apply_scaled_mm`（scaled_mm/triton.py）在
     `VLLM_BATCH_INVARIANT=1` + ROCm 时会被 force 到这个 Triton 实现，传进来的是 fp8
     张量与 fp8 scale。全局重绑若不判 dtype，fp8 的位模式会被 INT8 内核算成整数，
     错误是静默的（不崩、不报错），所以入口先做类型闸门，其余一律回落原生。
@@ -237,7 +237,7 @@ def install_sglang_triton_scaled_mm():
     import inspect
     from importlib import import_module
 
-    module = import_module("vllm.model_executor.kernels.linear.scaled_mm.triton")
+    module = import_module("vllm.model_executor.kernels.linear.int8.triton")
     marker = "_hcu_sglang_triton_scaled_mm"
     if getattr(module, marker, None) is not None:
         return False

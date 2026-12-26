@@ -17,7 +17,7 @@ from vllm import _custom_ops as ops
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.scaled_mm import triton
+from vllm.model_executor.kernels.linear.int8 import triton
 from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
@@ -38,7 +38,7 @@ _LOG = init_logger(__name__)
 def _reviewed_source():
     amd, base, indexer = (rocm.DeepseekV41ROCMAiterMLAAttention,
                           common.DeepseekV4Attention, common.DeepseekV4Indexer)
-    kernel = triton.TritonInt8ScaledMMLinearKernel
+    kernel = triton.TritonInt8LinearKernel
     method = HcuDSV41Int8LinearMethod
     if (method.apply is not getattr(method, '_hcu_wq_b_int8_apply_v1', None)
             or method.process_weights_after_loading is not getattr(
@@ -143,7 +143,7 @@ def _layer_matches(layer, device, *, indexer):
             or getattr(scheme.apply_weights, '__func__', None) is not CompressedTensorsW8A8Int8.apply_weights):
         return False
     kernel = scheme.kernel
-    cls = triton.TritonInt8ScaledMMLinearKernel
+    cls = triton.TritonInt8LinearKernel
     if (type(kernel) is not cls or getattr(kernel.apply_weights, '__func__', None) is not cls.apply_weights
             or tuple(kernel.layer_param_names) != ('weight', 'weight_scale', 'input_scale',
                                                     'input_zero_point', 'azp_adj')
@@ -309,7 +309,7 @@ def bind_decoder_direct_gemm(binding, attention, moe):
         if type(scheme) is not CompressedTensorsW8A8Int8:
             continue
         kernel = scheme.kernel
-        cls = triton.TritonInt8ScaledMMLinearKernel
+        cls = triton.TritonInt8LinearKernel
         if (type(kernel) is cls and kernel.config.is_channelwise
                 and not kernel.config.is_static_input_scheme and kernel.config.input_symmetric
                 and getattr(kernel.apply_weights, '__func__', None) is cls.apply_weights):

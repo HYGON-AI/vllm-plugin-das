@@ -1,4 +1,4 @@
-"""Run the v0.33 source or installed-device tier; never invoke legacy suites.
+"""Run the v0.36 source or installed-device tier; never invoke legacy suites.
 
 The source tier is intentionally limited to AST/packaging, not the entire
 portable/lifecycle matrix. Device results must contain no skips or xfails.
@@ -28,7 +28,9 @@ PUBLIC_SELECTOR_CASES = ('normal', 'optional', 'required', 'commit',
 
 
 DEVICE_TIERS = ('device', 'device-gfx938')
-MIXED_GFX938_TESTS = ('tests/vllm033/test_minimax31_online_markov.py',
+MIXED_GFX938_TESTS = ('tests/vllm033/test_minimax31_prefill_gpu.py',
+                      'tests/vllm033/test_minimax31_shared_w8a8_gpu.py',
+                      'tests/vllm033/test_minimax31_online_markov.py',
                       'tests/vllm033/test_dsv4_decode.py',
                       'tests/vllm033/test_dsv4_prefill.py',
                       'tests/vllm033/test_hy4_dfly_synthetic_config.py')
@@ -162,7 +164,7 @@ def validate_result(path):
     cases = list(ET.parse(path).getroot().iter('testcase'))
     if not cases or any(c.find(tag) is not None for c in cases
                         for tag in ('skipped', 'failure', 'error')):
-        raise ValueError('empty, skipped/xfail, failed or errored v0.33 tier; not a pass')
+        raise ValueError('empty, skipped/xfail, failed or errored v0.36 tier; not a pass')
 
 
 def main():
@@ -175,7 +177,7 @@ def main():
     if args.list:
         print(json.dumps(files)); return 0
     if not files:
-        raise ValueError('v0.33 suite is empty')
+        raise ValueError('v0.36 suite is empty')
     environment = dict(os.environ)
     environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
     environment['VLLM_PLUGINS'] = 'hcu_adapter'
@@ -204,8 +206,8 @@ def main():
                            HCU_VLLM033_GRAPH_LIVE='1', HCU_VLLM033_AITER_INT8_LIVE='1',
                            HCU_SLIMQUANT_LIVE='1')
         installed_version, installed_root = _installed_vllm(environment)
-        if _vllm_release(installed_version)[:2] != (0, 33):
-            raise ValueError('installed image must provide epoch-zero vLLM 0.33')
+        if _vllm_release(installed_version)[:2] != (0, 36):
+            raise ValueError('installed image must provide epoch-zero vLLM 0.36')
         subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps',
                         '--no-build-isolation', '--force-reinstall',
                         str(ROOT / 'adapter_extension')], env=environment, cwd=ROOT, check=True)

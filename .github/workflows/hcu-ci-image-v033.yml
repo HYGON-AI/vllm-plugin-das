@@ -1,10 +1,10 @@
-name: Publish private Core v0.33 CI candidate
+name: Publish private Core v0.36 CI candidate
 
 on:
   # Register the workflow from the release branch before its first dispatch.
   # Current default branch lacks this release-only workflow.
   push:
-    branches: [v0.33.0]
+    branches: [v0.36.0]
     paths:
       - '.github/workflows/hcu-ci-image-v033.yml'
       - '.github/scripts/hcu_ci/v033_candidate_image.py'
@@ -58,7 +58,7 @@ jobs:
       - run: echo 'Release publisher registered; actual publication requires manual dispatch.'
 
   publish:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/v0.33.0'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/v0.36.0'
     runs-on: [self-hosted, hygon-image-build]
     timeout-minutes: 60
     env:
@@ -107,7 +107,7 @@ jobs:
       - name: Build and inspect complete candidate
         run: |
           set -euo pipefail
-          tag="$HARBOR_SITE/jenkins/model_test_env/vllm:ci-0.33.0-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          tag="$HARBOR_SITE/jenkins/model_test_env/vllm:ci-0.36.0-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "CANDIDATE_TAG=$tag" >> "$GITHUB_ENV"
           docker pull "$BASE_IMAGE"
           docker build --network=none --build-arg "BASE_IMAGE=$BASE_IMAGE" \

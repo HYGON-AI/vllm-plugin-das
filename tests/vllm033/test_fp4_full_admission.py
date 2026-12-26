@@ -338,7 +338,7 @@ def isolated_owner(monkeypatch):
 def test_only_existing_oot_owner_registers_when_fp8_flag_off(isolated_owner, monkeypatch):
     custom_op, scorer = isolated_owner
     monkeypatch.setenv(activation._FLAG, '0')
-    activation.activate_extension(ExtensionContext('0.1.0', '0.33.0'))
+    activation.activate_extension(ExtensionContext('0.1.0', '0.36.0'))
     assert custom_op.op_registry_oot['SparseAttnIndexer'] is scorer.HcuV41SparseAttnIndexer
     activation.check_health()
 
@@ -348,7 +348,7 @@ def test_third_party_oot_owner_is_not_overwritten(isolated_owner):
     foreign = type('Foreign', (), {})
     custom_op.op_registry_oot['SparseAttnIndexer'] = foreign
     with pytest.raises(RuntimeError, match='foreign OOT owner'):
-        activation.activate_extension(ExtensionContext('0.1.0', '0.33.0'))
+        activation.activate_extension(ExtensionContext('0.1.0', '0.36.0'))
     assert custom_op.op_registry_oot['SparseAttnIndexer'] is foreign
 
 
@@ -356,7 +356,7 @@ def test_postpublication_policy_change_latches_failure(isolated_owner, monkeypat
     from vllm import config as core_config
     cfg = config_with(indexer_kv_dtype='mxfp4')
     monkeypatch.setattr(core_config, 'get_current_vllm_config_or_none', lambda: cfg)
-    activation.activate_extension(ExtensionContext('0.1.0', '0.33.0'))
+    activation.activate_extension(ExtensionContext('0.1.0', '0.36.0'))
     monkeypatch.setenv('HCU_VLLM_FP4_INDEXER_IMPL', 'lightop')
     with pytest.raises(ExtensionCommitError):
         activation.check_health()

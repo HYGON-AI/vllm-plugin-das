@@ -59,7 +59,7 @@ def run_case(case):
         def missing_vendor():
             raise ImportError('CPU fault injection: vendor unavailable before publication')
         vendor_resolver = missing_vendor if case in ('optional', 'required') else lambda: forbidden
-        context = ExtensionContext('0.1.0', '0.33.0',
+        context = ExtensionContext('0.1.0', '0.36.0',
             requested_capabilities={owner.CAPABILITY} if case == 'required' else ())
         points = [point]
         actions = bridge._RUNTIME_ACTIONS

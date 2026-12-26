@@ -457,13 +457,13 @@ def test_extension_activation_gates_prefill_delayer(monkeypatch):
     assert spec.name == "das-hcu-prefill-dp"
     assert "prefill-delayer" in spec.capabilities
 
-    spec.activate(SimpleNamespace(vllm_version="0.33.0", requested_capabilities=frozenset()))
+    spec.activate(SimpleNamespace(vllm_version="0.36.0", requested_capabilities=frozenset()))
     assert applied == []
 
     with pytest.raises(ValueError, match="VLLM_HCU_PREFILL_DELAYER=1"):
         spec.activate(
             SimpleNamespace(
-                vllm_version="0.33.0",
+                vllm_version="0.36.0",
                 requested_capabilities=frozenset({"prefill-delayer"}),
             )
         )
@@ -471,7 +471,7 @@ def test_extension_activation_gates_prefill_delayer(monkeypatch):
     monkeypatch.setenv("VLLM_HCU_PREFILL_DELAYER", "1")
     spec.activate(
         SimpleNamespace(
-            vllm_version="0.33.0",
+            vllm_version="0.36.0",
             requested_capabilities=frozenset({"prefill-delayer"}),
         )
     )

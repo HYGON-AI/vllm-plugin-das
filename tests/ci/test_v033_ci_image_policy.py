@@ -39,16 +39,16 @@ class ImagePolicyTests(unittest.TestCase):
               event='workflow_dispatch', manual_authorized='true', pr_number='42'):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'outputs'
-            environment = dict(os.environ, HCU_CI_IMAGE_V033=image,
+            environment = dict(os.environ, HCU_CI_IMAGE_V036=image,
                                HARBOR_SITE=self.harbor if harbor is None else harbor,
                                GITHUB_OUTPUT=str(output), CANDIDATE_IMAGE=candidate,
                                GITHUB_EVENT_NAME=event,
                                MANUAL_AUTHORIZED=manual_authorized,
                                RESOLVED_PR_NUMBER=pr_number)
             if runner_mode is None:
-                environment.pop('HCU_CI_RUNNER_MODE_V033', None)
+                environment.pop('HCU_CI_RUNNER_MODE_V036', None)
             else:
-                environment['HCU_CI_RUNNER_MODE_V033'] = runner_mode
+                environment['HCU_CI_RUNNER_MODE_V036'] = runner_mode
             result = subprocess.run(
                 ['bash', '--noprofile', '--norc', '-e', '-c', self.script],
                 env=environment, capture_output=True, text=True, timeout=10)
@@ -121,7 +121,7 @@ class ImagePolicyTests(unittest.TestCase):
     def test_absent_whitespace_mutable_foreign_and_malformed_images_refuse(self):
         good = self.repository + '@' + self.digest
         images = ['', ' \t\n', self.repository + ':latest',
-                  self.repository + ':v0.33@' + self.digest,
+                  self.repository + ':v0.36@' + self.digest,
                   'foreign.invalid/jenkins/model_test_env/vllm@' + self.digest,
                   self.harbor + '/different/vllm@' + self.digest,
                   self.repository + '-other@' + self.digest,
@@ -151,7 +151,7 @@ class ImagePolicyTests(unittest.TestCase):
 
     def test_registry_variable_is_wired_and_pull_credentials_are_device_only(self):
         self.assertIn('HARBOR_SITE: ${{ vars.HARBOR_SITE }}', self.resolver)
-        self.assertIn('HCU_CI_IMAGE_V033: ${{ vars.HCU_CI_IMAGE_V033 }}', self.resolver)
+        self.assertIn('HCU_CI_IMAGE_V036: ${{ vars.HCU_CI_IMAGE_V036 }}', self.resolver)
         device = job_block(self.source, 'v033-device-gfx936')
         container = device.split('    container:\n', 1)[1].split('    steps:\n', 1)[0]
         self.assertIn('image: ${{ needs.resolve-device-image.outputs.image }}', container)
@@ -238,7 +238,7 @@ class ImagePolicyTests(unittest.TestCase):
                 self.assertEqual(output, '')
 
     def test_both_device_jobs_consume_the_same_resolved_container_contract(self):
-        self.assertIn('HCU_CI_RUNNER_MODE_V033: ${{ vars.HCU_CI_RUNNER_MODE_V033 }}', self.resolver)
+        self.assertIn('HCU_CI_RUNNER_MODE_V036: ${{ vars.HCU_CI_RUNNER_MODE_V036 }}', self.resolver)
         for arch in ['gfx936', 'gfx938']:
             block = job_block(self.source, 'v033-device-' + arch)
             self.assertIn('runs-on: ${{ fromJSON(needs.resolve-device-image.outputs.' + arch + '_runner) }}', block)

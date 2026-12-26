@@ -363,7 +363,7 @@ def test_attention_rejects_qkv_solution(monkeypatch):
 
 
 def test_verify_default_uses_blas_and_allows_explicit_triton():
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+    from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
     from hcu_vllm_das.parallel.minimax31_int8_runtime import select_qualified_int8
     from hcu_vllm_das.parallel.minimax31_verify_int8 import VerifyTransposeInt8Kernel
     from hcu_vllm_das.quantization.minimax31_w8a8 import MiniMax31HipBlasLtInt8Kernel
@@ -379,7 +379,7 @@ def test_verify_default_uses_blas_and_allows_explicit_triton():
     assert not layer.scheme.kernel._row_major
     layer.scheme.kernel = src
     assert select_qualified_int8(model, verify_transpose=False) == 1
-    assert type(layer.scheme.kernel) is TritonInt8ScaledMMLinearKernel
+    assert type(layer.scheme.kernel) is TritonInt8LinearKernel
 
 
 def test_attention_legacy_plan_is_unbound_m128_only(monkeypatch):

@@ -544,13 +544,13 @@ def test_extension_activation_gates_mamba_checkpoint(monkeypatch):
     assert spec.name == "das-hcu-mamba-checkpoint"
     assert spec.capabilities == {"mamba-prefill-checkpoint"}
 
-    spec.activate(SimpleNamespace(vllm_version="0.33.0", requested_capabilities=frozenset()))
+    spec.activate(SimpleNamespace(vllm_version="0.36.0", requested_capabilities=frozenset()))
     assert calls == []
 
     with pytest.raises(ValueError, match="VLLM_HCU_MAMBA_PREFILL_CHECKPOINT=1"):
         spec.activate(
             SimpleNamespace(
-                vllm_version="0.33.0",
+                vllm_version="0.36.0",
                 requested_capabilities=frozenset({"mamba-prefill-checkpoint"}),
             )
         )
@@ -558,7 +558,7 @@ def test_extension_activation_gates_mamba_checkpoint(monkeypatch):
     monkeypatch.setenv("VLLM_HCU_MAMBA_PREFILL_CHECKPOINT", "1")
     spec.activate(
         SimpleNamespace(
-            vllm_version="0.33.0",
+            vllm_version="0.36.0",
             requested_capabilities=frozenset({"mamba-prefill-checkpoint"}),
         )
     )

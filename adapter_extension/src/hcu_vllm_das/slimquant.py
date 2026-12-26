@@ -41,18 +41,14 @@ class SlimQuantInt8Linear(CompressedTensorsLinearMethod):
     """Reuse the official INT8 scheme and restore its transposed cache weights."""
 
     def create_weights(self, layer, *args, **kwargs):
-        from vllm.model_executor.kernels.linear.scaled_mm.aiter import (
-            AiterInt8ScaledMMLinearKernel,
-        )
-        from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-            TritonInt8ScaledMMLinearKernel,
-        )
+        from vllm.model_executor.kernels.linear.int8.aiter import AiterInt8LinearKernel
+        from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 
         super().create_weights(layer, *args, **kwargs)
         self._raw_weight_shape = tuple(layer.weight.shape)
         self.supports_pre_processed_weights = type(layer.scheme.kernel) in (
-            AiterInt8ScaledMMLinearKernel,
-            TritonInt8ScaledMMLinearKernel,
+            AiterInt8LinearKernel,
+            TritonInt8LinearKernel,
         )
 
     def process_weights_after_loading(self, layer):

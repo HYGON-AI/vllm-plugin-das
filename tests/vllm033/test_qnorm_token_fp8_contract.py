@@ -11,18 +11,18 @@ def consumers():
     from vllm.config import CompilationConfig,VllmConfig,set_current_vllm_config
     from vllm.plugins import load_general_plugins
     from hcu_vllm_das.fp4_indexer import Fp4Attention,Fp4Indexer
-    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import FP8ScaledMMLinearLayerConfig
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonFP8ScaledMMLinearKernel
+    from vllm.model_executor.kernels.linear.fp8.base import Fp8LinearLayerConfig
+    from vllm.model_executor.kernels.linear.fp8.triton import TritonFp8LinearKernel
     from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym,kFp8StaticChannelSym
     load_general_plugins()
     cfg=VllmConfig(compilation_config=CompilationConfig(mode=0,custom_ops=['all']))
     with set_current_vllm_config(cfg):
         def layer():
-            c=FP8ScaledMMLinearLayerConfig(
+            c=Fp8LinearLayerConfig(
                 weight_quant_key=kFp8StaticChannelSym,activation_quant_key=kFp8DynamicTokenSym,
                 weight_shape=(64,1280),input_dtype=torch.bfloat16,out_dtype=torch.bfloat16)
             obj=torch.nn.Module()
-            obj.scheme=SimpleNamespace(fp8_linear=TritonFP8ScaledMMLinearKernel(
+            obj.scheme=SimpleNamespace(fp8_linear=TritonFp8LinearKernel(
                 c,('weight','weight_scale','input_scale','input_scale_ub')))
             return obj
         attention=Fp4Attention.__new__(Fp4Attention);torch.nn.Module.__init__(attention)

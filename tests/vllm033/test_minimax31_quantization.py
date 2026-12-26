@@ -83,7 +83,7 @@ def test_registration_is_owned_and_drift_is_fatal(monkeypatch):
     monkeypatch.setattr(registry, "_CUSTOMIZED_METHOD_TO_QUANT_CONFIG", dict(registry._CUSTOMIZED_METHOD_TO_QUANT_CONFIG))
     monkeypatch.setattr(activation, "_publication", None)
     monkeypatch.setattr(activation, "_failure", None)
-    context = SimpleNamespace(vllm_version="0.33.0", requested_extensions={activation.ENTRY}, requested_capabilities=set())
+    context = SimpleNamespace(vllm_version="0.36.0", requested_extensions={activation.ENTRY}, requested_capabilities=set())
     activation.activate(context)
     activation.check_health()
     activation.activate(context)
@@ -99,13 +99,13 @@ def test_registration_is_owned_and_drift_is_fatal(monkeypatch):
 def test_w8_runtime_cache_restore_skips_second_transpose(monkeypatch):
     from compressed_tensors.quantization import QuantizationStrategy
     from vllm.model_executor.layers.quantization.compressed_tensors.schemes import CompressedTensorsW8A8Int8
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+    from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
     from vllm.model_executor.utils import weights_already_processed
     from hcu_vllm_das.quantization.minimax31 import MiniMax31W8A8LinearMethod
     from hcu_vllm_das.quantization.minimax31_w8a8 import MiniMax31HipBlasLtInt8Kernel
     # Only layout/reload is under test. Admit these inert constructor objects
     # explicitly; this does not exercise or qualify native device support.
-    for cls in (TritonInt8ScaledMMLinearKernel, MiniMax31HipBlasLtInt8Kernel):
+    for cls in (TritonInt8LinearKernel, MiniMax31HipBlasLtInt8Kernel):
         monkeypatch.setattr(cls, 'is_supported', classmethod(
             lambda cls, compute_capability=None: (True, None)))
     layer = torch.nn.Module()
@@ -116,7 +116,7 @@ def test_w8_runtime_cache_restore_skips_second_transpose(monkeypatch):
     for name in ("input_scale", "input_zero_point", "azp_adj"):
         layer.register_parameter(name, None)
     scheme = CompressedTensorsW8A8Int8(QuantizationStrategy.CHANNEL, False, True)
-    kernel = TritonInt8ScaledMMLinearKernel.__new__(TritonInt8ScaledMMLinearKernel)
+    kernel = TritonInt8LinearKernel.__new__(TritonInt8LinearKernel)
     kernel.config = SimpleNamespace(is_channelwise=True, is_static_input_scheme=False, input_symmetric=True)
     kernel.layer_param_names = ("weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj")
     scheme.kernel = kernel

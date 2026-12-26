@@ -120,8 +120,8 @@ def test_real_loader_failure_leaves_no_alias_or_instance_mutation():
 
 @pytest.mark.parametrize("enabled", [True, False])
 def test_mtp_only_flattens_channel_int8_h_proj(monkeypatch, enabled):
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-        TritonInt8ScaledMMLinearKernel,
+    from vllm.model_executor.kernels.linear.int8.triton import (
+        TritonInt8LinearKernel,
     )
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
         CompressedTensorsLinearMethod,
@@ -135,7 +135,7 @@ def test_mtp_only_flattens_channel_int8_h_proj(monkeypatch, enabled):
 
     def projection():
         scheme = CompressedTensorsW8A8Int8("channel", False, True)
-        kernel = TritonInt8ScaledMMLinearKernel
+        kernel = TritonInt8LinearKernel
         scheme.kernel = kernel.__new__(kernel)
         return SimpleNamespace(quant_method=original, scheme=scheme, logical_widths=[6])
 
@@ -290,7 +290,7 @@ def test_channel_int8_admission():
 def test_channel_int8_grouped_wo_a(role, rows, width, monkeypatch):
     from vllm.distributed import parallel_state
     from vllm.model_executor.kernels import linear as kernels
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+    from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
         CompressedTensorsConfig,
@@ -300,8 +300,8 @@ def test_channel_int8_grouped_wo_a(role, rows, width, monkeypatch):
     group = SimpleNamespace(rank_in_group=0, world_size=1)
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
     monkeypatch.setattr(CompressedTensorsConfig, "_check_scheme_supported", lambda *a, **kw: True)
-    monkeypatch.setattr(TritonInt8ScaledMMLinearKernel, "is_supported", lambda *a, **kw: (True, None))
-    monkeypatch.setattr(kernels, "choose_scaled_mm_linear_kernel", lambda *a, **kw: TritonInt8ScaledMMLinearKernel)
+    monkeypatch.setattr(TritonInt8LinearKernel, "is_supported", lambda *a, **kw: (True, None))
+    monkeypatch.setattr(kernels, "choose_scaled_mm_linear_kernel", lambda *a, **kw: TritonInt8LinearKernel)
     quant = CompressedTensorsConfig.from_config({
         "quant_method": "compressed-tensors", "format": "int-quantized", "ignore": [],
         "config_groups": {"linear": {

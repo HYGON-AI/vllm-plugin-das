@@ -8,7 +8,7 @@ from pathlib import Path
 def target_root() -> Path:
     value = os.environ.get("VLLM_TARGET_ROOT")
     if not value:
-        raise AssertionError("VLLM_TARGET_ROOT must name the official vLLM 0.33 source")
+        raise AssertionError("VLLM_TARGET_ROOT must name the official vLLM 0.36 source")
     root = Path(value).resolve()
     if not (root / "vllm" / "__init__.py").is_file():
         raise AssertionError(f"VLLM_TARGET_ROOT does not contain vLLM: {root}")

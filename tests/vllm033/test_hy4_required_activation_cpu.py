@@ -19,7 +19,7 @@ FLAG = 'VLLM_HCU_ENABLE_BYTELEVEL_DETOKENIZER_TAIL'
 
 
 def context(entry, capability, requirement):
-    return ExtensionContext('0.5.22', '0.33.0',
+    return ExtensionContext('0.5.22', '0.36.0',
         requested_extensions={entry} if requirement == 'entry' else (),
         requested_capabilities={capability} if requirement == 'capability' else ())
 
@@ -80,7 +80,7 @@ def test_ct_request_still_defers_to_either_static_owner(
 
 
 def test_optional_ct_does_not_publish_models(registry):
-    load(quant, CT_ENTRY, ExtensionContext('0.5.22', '0.33.0'))
+    load(quant, CT_ENTRY, ExtensionContext('0.5.22', '0.36.0'))
     assert registry.calls == []
 
 
@@ -97,7 +97,7 @@ def off_frontend(monkeypatch):
 def test_public_frontend_loader_rejects_required_off(
         off_frontend, requirement, optional_first):
     if optional_first:
-        reports = load(frontend, FRONTEND_ENTRY, ExtensionContext('0.5.22', '0.33.0'))
+        reports = load(frontend, FRONTEND_ENTRY, ExtensionContext('0.5.22', '0.36.0'))
         assert reports[0].status is ExtensionStatus.ACTIVE
         frontend.check_health()
     previous = frontend._state
@@ -123,7 +123,7 @@ def test_required_frontend_retains_commit_fatal_drift_priority(
 
     module = NS(FastIncrementalDetokenizer=Detokenizer)
     monkeypatch.setattr(frontend, 'import_module', lambda name: module)
-    load(frontend, FRONTEND_ENTRY, ExtensionContext('0.5.22', '0.33.0'))
+    load(frontend, FRONTEND_ENTRY, ExtensionContext('0.5.22', '0.36.0'))
     if drift == 'owner':
         Detokenizer.__init__ = lambda *args: None
     else:

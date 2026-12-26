@@ -55,8 +55,10 @@ def pcp_enabled():
 
 
 def _auto_pcp():
-    from hcu_adapter.kernels import pcp_fork
-    return _FLAG not in os.environ and callable(getattr(pcp_fork, 'enable_automatic_pcp', None))
+    # Core 0.36 owns prefill and the packed_fp4 Engram constructor. Installing
+    # the 0.33 class replacement at startup also breaks unrelated models.
+    # Keep explicit requests subject to the original ownership and ABI checks.
+    return False
 
 
 def pcp_enabled_for(config):
@@ -115,11 +117,28 @@ def policy_factor():
 
 
 def _cache_builder(config):
+    # Only Layer Split and its consumer have a private KV builder. Avoid
+    # importing DSA allocation code during ordinary Core cache planning.
+    from .layer_split_config import layer_split_enabled, validate_standalone_prefill
+    transfer = getattr(config, "kv_transfer_config", None)
+    if not layer_split_enabled(config) and not (
+        getattr(transfer, "kv_role", None) == "kv_consumer"
+        and getattr(transfer, "kv_connector", None) == "HcuLayerSplitMooncakeConnector"
+    ):
+        if transfer is None:
+            from .v41_pcp import is_v41
+            model = getattr(config, "model_config", None)
+            if is_v41(getattr(model, "hf_config", None)):
+                validate_standalone_prefill(config, has_split=False)
+        return None
     from .dsa_cache_layout import builder_for_config
     return builder_for_config(config)
 
 
 def _localize_cache(config, cache_config):
+    from .layer_split_config import layer_split_enabled
+    if not layer_split_enabled(config):
+        return cache_config
     from .dsa_cache_layout import localize_kv_cache
     return localize_kv_cache(config, cache_config)
 
@@ -223,7 +242,7 @@ def activate_extension(context):
             return
         from hcu_adapter.kernels import pcp_fork
         enable_automatic = getattr(pcp_fork, 'enable_automatic_pcp', None)
-        if callable(enable_automatic):
+        if _auto_pcp() and callable(enable_automatic):
             enable_automatic()
         auto = _auto_pcp()
         pcp_selected = _flag(_FLAG, default=False)

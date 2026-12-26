@@ -2,6 +2,7 @@
 """Explicit MiniMax SlimQuant registration through the adapter extension ABI."""
 from __future__ import annotations
 
+from hcu_vllm_das.version import TARGET_VLLM_RELEASE
 import os
 from threading import RLock
 from packaging.version import Version
@@ -67,8 +68,8 @@ def activate(context):
         if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
             raise RuntimeError("MiniMax SlimQuant requires an explicit extension request")
         version = Version(context.vllm_version or "0")
-        if version.epoch != 0 or version.release[:2] != (0, 33):
-            raise RuntimeError("MiniMax SlimQuant requires vLLM 0.33")
+        if version.epoch != 0 or version.release[:2] != TARGET_VLLM_RELEASE[:2]:
+            raise RuntimeError("MiniMax SlimQuant requires vLLM 0.36")
         from vllm.model_executor.layers import quantization as registry
         from .minimax31 import MiniMax31SlimQuantConfig
         if ("slimquant_w4a8" in registry.QUANTIZATION_METHODS

@@ -137,14 +137,8 @@ def _assert_native_rejection(monkeypatch, arguments):
     import hcu_vllm_das.hy4_cp_gather as gather
 
     monkeypatch.setenv("VLLM_HCU_ENABLE_TRITON_CP_GATHER", "1")
-    native = ops.cp_gather_and_upconvert_fp8_kv_cache
-    with pytest.raises(RuntimeError) as reference:
-        native(*arguments)
-    calls = []
-
     def fallback(*values):
-        calls.append(values)
-        return native(*values)
+        pytest.fail("invalid metadata reached the native kernel")
 
     class UnexpectedKernel:
         def __getitem__(self, grid):
@@ -152,12 +146,8 @@ def _assert_native_rejection(monkeypatch, arguments):
 
     monkeypatch.setattr(ops, "cp_gather_and_upconvert_fp8_kv_cache", fallback)
     monkeypatch.setattr(gather, "_cp_gather_fp8_flat", UnexpectedKernel())
-    with pytest.raises(type(reference.value)):
+    with pytest.raises(RuntimeError, match="int32 block_table and workspace_starts"):
         cp_gather_and_upconvert_fp8_kv_cache(*arguments)
-    assert len(calls) == 1
-    assert all(actual is expected
-               for actual, expected in zip(calls[0], arguments))
-
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")

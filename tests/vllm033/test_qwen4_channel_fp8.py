@@ -273,8 +273,8 @@ def test_ct_channel_linear_ipc_round_trip(monkeypatch, family):
     )
     from vllm.model_executor.model_loader.weight_cache.protocol import check_ipc_quant_support
     from vllm.model_executor.utils import weights_already_processed
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-        TritonFP8ScaledMMLinearKernel,
+    from vllm.model_executor.kernels.linear.fp8.triton import (
+        TritonFp8LinearKernel,
     )
     from hcu_vllm_das.quantization.qwen3_channel_fp8 import Qwen3ChannelFp8Config
 
@@ -300,7 +300,7 @@ def test_ct_channel_linear_ipc_round_trip(monkeypatch, family):
         scheme = object.__new__(CompressedTensorsW8A8Fp8)
         scheme.strategy = scheme_dict["weights"].strategy
         scheme.is_static_input_scheme = False
-        kernel = object.__new__(TritonFP8ScaledMMLinearKernel)
+        kernel = object.__new__(TritonFp8LinearKernel)
         kernel.config = SimpleNamespace(weight_shape=(12, 8))
         kernel.fp8_dtype = torch.float8_e4m3fn
         kernel.process_weights_after_loading = lambda layer: calls.append(layer)

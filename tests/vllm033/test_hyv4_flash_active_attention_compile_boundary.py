@@ -279,7 +279,7 @@ def _native_cpu_child():
     from vllm.utils.torch_utils import direct_register_custom_op
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
-    assert vllm.__version__.split("+")[0] == "0.33.0", vllm.__version__
+    assert vllm.__version__.split("+")[0] == "0.36.0", vllm.__version__
     assert not torch.cuda.is_initialized()
     attention = importlib.import_module("hcu_vllm_das.models.hy_v4_flash.attention")
     assert attention.direct_register_custom_op is direct_register_custom_op

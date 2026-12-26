@@ -116,7 +116,7 @@ def composition(monkeypatch):
         monkeypatch.delenv(flag, raising=False)
     return SimpleNamespace(
         owners=owners, registry=registry, registrations=registrations, dispatcher=dispatcher,
-        core=CoreModel, context=ExtensionContext("0.0.1", "0.33.0"), activate=activate_extensions,
+        core=CoreModel, context=ExtensionContext("0.0.1", "0.36.0"), activate=activate_extensions,
         error=ExtensionCommitError, environment=environment,
     )
 

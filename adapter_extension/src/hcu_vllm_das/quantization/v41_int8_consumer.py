@@ -5,10 +5,8 @@ from inspect import getclosurevars
 from types import FunctionType, MethodType
 
 import torch
-from vllm.model_executor.kernels.linear.scaled_mm import triton as scaled_mm_triton
-from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-    TritonInt8ScaledMMLinearKernel,
-)
+from vllm.model_executor.kernels.linear.int8 import triton as scaled_mm_triton
+from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
 )
@@ -37,11 +35,11 @@ _SCHEME_APPLY = reviewed_function(
     sources.SCHEME_APPLY_SOURCE,
 )
 _KERNEL_APPLY = reviewed_function(
-    TritonInt8ScaledMMLinearKernel.apply_weights,
+    TritonInt8LinearKernel.apply_weights,
     sources.KERNEL_APPLY_SOURCE,
 )
 _KERNEL_PARAMS = reviewed_function(
-    TritonInt8ScaledMMLinearKernel._get_layer_params,
+    TritonInt8LinearKernel._get_layer_params,
     sources.KERNEL_PARAMS_SOURCE,
 )
 _CHANNEL_PARAMS = ('weight', 'weight_scale', 'input_scale', 'input_zero_point', 'azp_adj')
@@ -152,7 +150,7 @@ def native_channel_int8_consumer(layer, *, allow_hcu_linear=False) -> bool:
         and getattr(scheme, 'strategy', None) == 'channel'
         and not getattr(scheme, 'is_static_input_scheme', True)
         and getattr(scheme, 'input_symmetric', False)
-        and type(kernel) is TritonInt8ScaledMMLinearKernel
+        and type(kernel) is TritonInt8LinearKernel
         and original_method(kernel, 'apply_weights', _KERNEL_APPLY)
         and original_method(kernel, '_get_layer_params', _KERNEL_PARAMS)
         and type(names) in (list, tuple) and tuple(names) == _CHANNEL_PARAMS

@@ -35,7 +35,7 @@ class DasExtensionError(RuntimeError):
     """Raised before an incompatible optimization can be activated."""
 
 
-def _require_vllm_033_release_line(raw_version: str | None) -> None:
+def _require_vllm_release_line(raw_version: str | None) -> None:
     try:
         parsed = Version(raw_version) if raw_version is not None else None
     except (InvalidVersion, TypeError):
@@ -46,7 +46,7 @@ def _require_vllm_033_release_line(raw_version: str | None) -> None:
         or parsed.release[:2] != TARGET_VLLM_RELEASE[:2]
     ):
         raise DasExtensionError(
-            "DAS adapter extension requires vLLM >=0.33.0,<0.34.0; "
+            "DAS adapter extension requires vLLM >=0.36.0,<0.37.0; "
             f"received {raw_version!r}"
         )
 
@@ -196,7 +196,7 @@ def activate_extension(context: ExtensionContext) -> None:
     from .gdn_installation import GdnInstallation
 
     global _activated, _gdn_conv1d_module, _gdn_prefill_module, _gdn_decode_module
-    _require_vllm_033_release_line(context.vllm_version)
+    _require_vllm_release_line(context.vllm_version)
     with _activation_lock:
         provider_required = (
             rms_norm_enabled()
@@ -218,7 +218,7 @@ def activate_extension(context: ExtensionContext) -> None:
             torch_utils = _import_module("vllm.utils.torch_utils")
         except Exception as error:
             raise DasExtensionError(
-                f"cannot import required vLLM 0.33 operator API: {error}"
+                f"cannot import required vLLM 0.36 operator API: {error}"
             ) from error
         rms_norm = getattr(vllm_layernorm, "RMSNorm", None)
         _require_callable(

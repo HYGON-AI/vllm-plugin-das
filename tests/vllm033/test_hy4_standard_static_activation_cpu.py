@@ -22,7 +22,7 @@ def installation(monkeypatch):
 def test_public_loader_admits_explicit_standard_static_pcp_dfly(entry_points, installation):
     caps = {'hy4-dfly', 'hy4-static-eplb', 'hy4-vl', 'hy4-pcp-dfly'}
     names = {'das_hcu_hy4_dfly', 'das_hcu_hy4_static', 'das_hcu_hy4_vl', 'das_hcu_hy4_pcp_dfly'}
-    context = ExtensionContext('0.5.22', '0.33.0',
+    context = ExtensionContext('0.5.22', '0.36.0',
         requested_capabilities=frozenset() if entry_points else frozenset(caps),
         requested_extensions=frozenset(names) if entry_points else frozenset())
     points = [NS(name='das_hcu_hy4_dfly', load=lambda: owner.extension_spec)]
@@ -43,6 +43,6 @@ def test_public_loader_admits_explicit_standard_static_pcp_dfly(entry_points, in
 def test_joint_static_dfly_does_not_admit_unpaired_legacy_owner(missing, installation):
     caps = {'hy4-dfly', 'hy4-static-eplb', 'hy4-vl', 'hy4-pcp-dfly'} - {missing}
     with pytest.raises(ValueError, match='static|VL|PCP'):
-        owner.activate(ExtensionContext('0.5.22', '0.33.0',
+        owner.activate(ExtensionContext('0.5.22', '0.36.0',
             requested_capabilities=frozenset(caps)))
     assert not installation

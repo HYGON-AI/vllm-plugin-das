@@ -25,9 +25,9 @@ from hcu_vllm_das.quantization import ct_w4a8 as candidate
 from vllm import _custom_ops as ops
 from vllm.model_executor import parameter
 from vllm.model_executor.kernels import linear as kernel_factory
-from vllm.model_executor.kernels.linear.scaled_mm.aiter import AiterInt8ScaledMMLinearKernel
-from vllm.model_executor.kernels.linear.scaled_mm.cutlass import CutlassInt8ScaledMMLinearKernel
-from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.int8.aiter import AiterInt8LinearKernel
+from vllm.model_executor.kernels.linear.int8.cutlass import CutlassInt8LinearKernel
+from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import base_config
@@ -39,7 +39,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import fin
 K, N = 16, 6
 RESULTS = []
 CALLS = []
-KERNEL = TritonInt8ScaledMMLinearKernel
+KERNEL = TritonInt8LinearKernel
 
 
 def assert_that(value, message="assertion failed"):
@@ -84,7 +84,7 @@ def config(**kwargs):
 
 
 def select_kernel(**kwargs):
-    c = kernel_factory.Int8ScaledMMLinearLayerConfig(
+    c = kernel_factory.Int8LinearLayerConfig(
         is_channelwise=kwargs["is_channelwise"], is_static_input_scheme=kwargs["is_static_input_scheme"],
         input_symmetric=kwargs["input_symmetric"], is_fused_module=kwargs.get("is_fused_module", False),
     )
@@ -166,7 +166,7 @@ def main():
     with ExitStack() as stack:
         stack.enter_context(patch.object(candidate, "_is_hcu", return_value=True))
         stack.enter_context(patch.object(ct.CompressedTensorsConfig, "_check_scheme_supported", return_value=True))
-        for cls in (TritonInt8ScaledMMLinearKernel, AiterInt8ScaledMMLinearKernel):
+        for cls in (TritonInt8LinearKernel, AiterInt8LinearKernel):
             stack.enter_context(patch.object(cls, "is_supported", return_value=(True, None)))
         stack.enter_context(patch.object(int8, "init_int8_linear_kernel", side_effect=select_kernel))
         stack.enter_context(patch.object(parameter, "get_tensor_model_parallel_rank", return_value=0))
@@ -236,14 +236,14 @@ def main():
 
         def aiter():
             global KERNEL
-            KERNEL = AiterInt8ScaledMMLinearKernel
+            KERNEL = AiterInt8LinearKernel
             try:
                 obj, _, _ = build(k=16, n=16)
                 before = len(CALLS)
                 out, _ = obj(torch.empty((0, 16), dtype=torch.bfloat16))
                 assert_that(out.shape == (0, 16) and len(CALLS) == before)
             finally:
-                KERNEL = TritonInt8ScaledMMLinearKernel
+                KERNEL = TritonInt8LinearKernel
         case("native_aiter_postprocess_empty", aiter)
 
         def collectives():
@@ -315,7 +315,7 @@ def main():
         def failed_process():
             obj, _, _ = build(finalize=False)
             error = RuntimeError("native postprocess failed")
-            with patch.object(TritonInt8ScaledMMLinearKernel, "process_weights_after_loading", side_effect=error):
+            with patch.object(TritonInt8LinearKernel, "process_weights_after_loading", side_effect=error):
                 try:
                     obj.quant_method.process_weights_after_loading(obj)
                 except RuntimeError as caught:

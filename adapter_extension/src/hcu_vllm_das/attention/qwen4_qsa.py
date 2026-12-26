@@ -9,7 +9,7 @@ from types import ModuleType
 
 import torch
 from vllm.models.qwen4_exp.amd import model as core_model
-from vllm.models.qwen4_exp.amd.indexer_qsa import QSAIndexer
+from vllm.models.qwen4_exp.amd.qsa_indexer import QSAIndexer
 
 from hcu_vllm_das.attention import qwen4_graph_dispatch
 from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2

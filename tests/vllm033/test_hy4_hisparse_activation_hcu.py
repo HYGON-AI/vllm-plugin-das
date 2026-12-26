@@ -47,7 +47,7 @@ if __name__ == '__main__':
     points = [point for point in distribution('hcu-vllm-das-plugin').entry_points
               if point.group == 'hcu_adapter.extensions' and point.name in names]
     context = ExtensionContext(
-        '0.5.22', '0.33.0',
+        '0.5.22', '0.36.0',
         requested_extensions=required('HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS'),
         requested_capabilities=required('HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES'))
     trigger = sys.argv[2]

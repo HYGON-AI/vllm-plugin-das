@@ -86,7 +86,7 @@ def provider(monkeypatch):
     return calls, failure
 
 
-def context(version="0.33.0", required=False):
+def context(version="0.36.0", required=False):
     return ExtensionContext("0.1.0", version, requested_capabilities={activation.CAPABILITY} if required else ())
 
 
@@ -170,7 +170,7 @@ def test_public_host_reports_prepare_failure_and_required_refuses(provider, fail
     assert report.capabilities == frozenset({activation.CAPABILITY})
 
 
-@pytest.mark.parametrize("version", [None, "invalid", "1!0.33.0", "0.31.99", "0.34.0"])
+@pytest.mark.parametrize("version", [None, "invalid", "1!0.36.0", "0.31.99", "0.34.0"])
 def test_invalid_release_fails_before_vendor_or_framework_import(provider, version):
     calls, _ = provider
     with pytest.raises(activation.FlashActivationError, match="release line"):
@@ -178,7 +178,7 @@ def test_invalid_release_fails_before_vendor_or_framework_import(provider, versi
     assert calls == []
 
 
-@pytest.mark.parametrize("version", ["0.33.0rc1", "0.33.0+vendor", "0.33.1", "0.33.99.post1"])
+@pytest.mark.parametrize("version", ["0.36.0rc1", "0.36.0+vendor", "0.36.1", "0.36.99.post1"])
 def test_release_line_accepts_compatible_builds(provider, version):
     activation.activate(context(version))
 
@@ -210,7 +210,7 @@ def test_published_drift_is_fatal_sticky_and_never_repairs(provider,drift):
     if drift=='vendor':
         original=activation.import_module
         activation.import_module=lambda name:SimpleNamespace(_vendor_varlen_func=lambda:object()) if name.endswith('.flash_attn') else original(name)
-    with pytest.raises(ExtensionCommitError):activation.activate(context('0.34.0' if drift=='version' else '0.33.0'))
+    with pytest.raises(ExtensionCommitError):activation.activate(context('0.34.0' if drift=='version' else '0.36.0'))
     with pytest.raises(ExtensionCommitError):activation.activate(context())
     assert calls.count('publish')==1
 

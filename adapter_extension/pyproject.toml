@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hcu-vllm-das-plugin"
-version = "0.33.0"
-description = "Optional DAS optimizations for adapter-das and vLLM 0.33"
+version = "0.36.0"
+description = "Optional DAS optimizations for adapter-das and vLLM 0.36"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
@@ -57,10 +57,8 @@ das_hcu_mamba_checkpoint = "hcu_vllm_das.mamba_checkpoint_activation:extension_s
 das_hcu_wo_a_token_major = "hcu_vllm_das.wo_a_token_major:extension_spec"
 
 das_hcu_glm53_fp8 = "hcu_vllm_das.glm53_fp8_activation:extension_spec"
-das_hcu_distill_qwen = "hcu_vllm_das.distill_qwen_activation:extension_spec"
 das_hcu_dsv4_channel_fp8 = "hcu_vllm_das.dsv4_activation:extension_spec"
 
-das_hcu_qwq_dense = "hcu_vllm_das.qwq_activation:extension_spec"
 das_hcu_qwen4_channel_fp8 = "hcu_vllm_das.qwen4_channel_fp8_activation:extension_spec"
 das_hcu_qwen4_channel_int8 = "hcu_vllm_das.qwen4_channel_int8_activation:extension_spec"
 das_hcu_qwen3_channel_fp8 = "hcu_vllm_das.qwen3_channel_fp8_activation:extension_spec"

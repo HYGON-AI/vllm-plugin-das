@@ -42,7 +42,7 @@ def test_one_qsa_entry_point_satisfies_both_capability_names(monkeypatch, requir
     # Isolate the native publication callback; keep the actual entry-point
     # loader, factory, ExtensionSpec and Adapter capability resolution.
     monkeypatch.setattr(activation, "activate", calls.append)
-    context = ExtensionContext("0.0.1", "0.33.0", requested_capabilities=required)
+    context = ExtensionContext("0.0.1", "0.36.0", requested_capabilities=required)
     reports = activate_extensions(context, entry_points=points)
     assert calls == [context]
     assert len(reports) == 1

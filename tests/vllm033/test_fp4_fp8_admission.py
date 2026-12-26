@@ -43,7 +43,7 @@ def owners(monkeypatch):
 def load(owners):
     points = [NS(name=name, load=lambda owner=owner: owner.extension_spec)
               for name, owner in [('indexer', owners.indexer), ('packer', owners.packer)]]
-    return activate_extensions(ExtensionContext('0.1.0', '0.33.0'), entry_points=points)
+    return activate_extensions(ExtensionContext('0.1.0', '0.36.0'), entry_points=points)
 
 
 @pytest.mark.parametrize('packer_mode', ['stock', 'default-gfx936'])
@@ -231,7 +231,7 @@ def test_default_after_public_owner_activation(owners, monkeypatch,
                            lambda _: None, lambda: None)
     points = [NS(name='indexer', load=lambda: owners.indexer.extension_spec),
               NS(name='packer', load=lambda: lambda: packer)]
-    reports = activate_extensions(ExtensionContext('0.1.0', '0.33.0'),
+    reports = activate_extensions(ExtensionContext('0.1.0', '0.36.0'),
                                   entry_points=points,
                                   health_check_sink=bridge._RUNTIME_ACTIONS.record_extension_health)
     assert all(report.status is ExtensionStatus.ACTIVE for report in reports)

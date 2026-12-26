@@ -50,7 +50,7 @@ def test_default_binds_both_providers_without_rope_config(monkeypatch, native_ro
     monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
     envs.environment_variables.pop(activation._FACTOR, None)
 
-    activation.activate_extension(ExtensionContext("0.5.22", "0.33.0"))
+    activation.activate_extension(ExtensionContext("0.5.22", "0.36.0"))
     assert _modes() == ("hcu", "hcu")
     assert pcp_fork.bound_forward_mqa_provider() is inverse_rope_pcp.prepare_forward_mqa
     assert pcp_fork._q_rope_provider is pcp_q_rope.initialize

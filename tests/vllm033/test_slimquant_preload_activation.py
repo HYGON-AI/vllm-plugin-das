@@ -6,7 +6,7 @@ from hcu_vllm_das.quantization import preload_activation as owner
 
 
 def context(request=()):
-    return SimpleNamespace(vllm_version="0.33.0rc0",requested_extensions=frozenset(request),requested_capabilities=frozenset())
+    return SimpleNamespace(vllm_version="0.36.0rc0",requested_extensions=frozenset(request),requested_capabilities=frozenset())
 
 
 def test_requires_explicit_request():

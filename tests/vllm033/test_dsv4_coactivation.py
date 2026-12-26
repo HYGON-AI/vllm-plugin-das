@@ -60,7 +60,7 @@ def publication(monkeypatch):
         envs.environment_variables.pop(module._FACTOR, None)
     return S(modules=modules, shared=shared, graph=graph, runners=runners,
              registry=ModelRegistry, activate=activate_extensions,
-             context=ExtensionContext(adapter_version="0.5.22", vllm_version="0.33.0"))
+             context=ExtensionContext(adapter_version="0.5.22", vllm_version="0.36.0"))
 
 
 @pytest.mark.parametrize('role_name,by_capability', [
@@ -98,7 +98,7 @@ def test_ct_quantization_follows_published_role(publication, monkeypatch, role_n
     role = {'prefill': dsv4_prefill, 'decode': dsv4_decode}.get(role_name)
     if role:
         points.append(S(name=role.ENTRY, load=lambda: role.extension_spec))
-    context = ExtensionContext('test', '0.33.0',
+    context = ExtensionContext('test', '0.36.0',
         requested_extensions={role.ENTRY} if role and not by_capability else (),
         requested_capabilities={role.CAPABILITY} if by_capability else ())
     reports = publication.activate(context, points)

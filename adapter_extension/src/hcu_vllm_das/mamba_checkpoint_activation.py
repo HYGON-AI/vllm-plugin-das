@@ -8,13 +8,12 @@ from hcu_adapter.extensions import ExtensionSpec
 
 
 def activate(context) -> None:
-    from packaging.version import Version
+    from .extension import _require_vllm_release_line
     from vllm.platforms import current_platform
 
     from .environment import mamba_prefill_checkpoint_enabled
 
-    if Version(context.vllm_version).release[:2] != (0, 33):
-        raise RuntimeError("HCU Mamba checkpoint extension requires vLLM 0.33")
+    _require_vllm_release_line(context.vllm_version)
     if not current_platform.is_rocm() or current_platform.device_name != "hcu":
         raise RuntimeError("HCU Mamba checkpoint extension requires the HCU platform")
 

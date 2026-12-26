@@ -30,9 +30,9 @@ def activate(context):
     # Register the name before CLI parsing. The config owns checkpoint admission.
     def publish():
         global _publication
-        from .extension import _require_vllm_033_release_line
+        from .extension import _require_vllm_release_line
 
-        _require_vllm_033_release_line(context.vllm_version)
+        _require_vllm_release_line(context.vllm_version)
         from vllm.model_executor.layers import quantization as registry
 
         if QUANTIZATION in registry.QUANTIZATION_METHODS:

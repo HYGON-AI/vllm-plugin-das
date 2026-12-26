@@ -182,7 +182,7 @@ def _validate_core_targets(
         positional=(
             "k", "w", "u", "g", "gk", "initial_state", "output_final_state",
             "chunk_size", "save_new_value", "cu_seqlens", "chunk_indices",
-            "chunk_offsets", "use_exp2",
+            "chunk_offsets", "use_exp2", "checkpoint_state", "checkpoint_offsets",
         ),
         defaults={
             "g": None,
@@ -195,6 +195,8 @@ def _validate_core_targets(
             "chunk_indices": None,
             "chunk_offsets": None,
             "use_exp2": False,
+            "checkpoint_state": None,
+            "checkpoint_offsets": None,
         },
     )
     require_exact_signature(
@@ -254,7 +256,18 @@ def _build_wrappers(
         chunk_indices=None,
         chunk_offsets=None,
         use_exp2=False,
+        checkpoint_state=None,
+        checkpoint_offsets=None,
     ):
+        # Core owns checkpoint writes and validation, including incomplete pairs.
+        # Never drop either tensor when calling a vendor with an older ABI.
+        if checkpoint_state is not None or checkpoint_offsets is not None:
+            return orig_fwd_h(
+                k, w, u, g, gk, initial_state, output_final_state,
+                chunk_size, save_new_value, cu_seqlens, chunk_indices,
+                chunk_offsets, use_exp2, checkpoint_state=checkpoint_state,
+                checkpoint_offsets=checkpoint_offsets,
+            )
         provider, kernel = select_fwd_h()
         if provider == AITER:
             reason = _aiter_fwd_h_unsupported(

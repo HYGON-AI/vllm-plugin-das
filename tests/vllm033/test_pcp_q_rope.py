@@ -330,7 +330,7 @@ def test_plugin_owner_latches_q_rope_binding_drift(monkeypatch, isolated_q_rope,
     monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
     envs.environment_variables.pop(activation._FACTOR, None)
 
-    context = ExtensionContext("0.5.22", "0.33.0")
+    context = ExtensionContext("0.5.22", "0.36.0")
     activation.activate_extension(context)
     q_rope_factor = activation.policy_factor()
     assert q_rope_factor[-1] == "q_rope_hcu"

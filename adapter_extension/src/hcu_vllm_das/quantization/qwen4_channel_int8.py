@@ -5,9 +5,7 @@ import torch
 from compressed_tensors.quantization import QuantizationStrategy
 
 from vllm.config import get_current_vllm_config_or_none
-from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-    TritonInt8ScaledMMLinearKernel,
-)
+from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
@@ -109,7 +107,7 @@ class Qwen4Int8LinearMethod(CompressedTensorsLinearMethod):
     supports_pre_processed_weights = True
 
     def process_weights_after_loading(self, layer):
-        if type(layer.scheme.kernel) is not TritonInt8ScaledMMLinearKernel:
+        if type(layer.scheme.kernel) is not TritonInt8LinearKernel:
             raise ValueError("Qwen4 INT8 IPC requires the Triton scaled-MM layout")
         if not is_weights_pre_processed():
             super().process_weights_after_loading(layer)

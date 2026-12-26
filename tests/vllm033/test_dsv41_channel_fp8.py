@@ -70,7 +70,7 @@ def contracts(monkeypatch):
     monkeypatch.setattr(model, "current_platform", HcuPlatform())
     return SimpleNamespace(
         activation=activation, candidate=candidate, quant=quant, model=model,
-        context=ExtensionContext(adapter_version="0.1.0", vllm_version="0.33.0"),
+        context=ExtensionContext(adapter_version="0.1.0", vllm_version="0.36.0"),
         cls=candidate.HcuDSV41ChannelFP8Config,
     )
 
@@ -131,8 +131,8 @@ assert not set(sys.modules).intersection({{'torch', 'vllm', 'lightop', 'aiter', 
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("version", ["0.33.0", "0.33.1", "0.33.0rc1",
-                                     "0.33.0.dev1", "0.33.0+das.test"])
+@pytest.mark.parametrize("version", ["0.36.0", "0.36.1", "0.36.0rc1",
+                                     "0.36.0.dev1", "0.36.0+das.test"])
 def test_supported_release_registers_distinct_method(contracts, version):
     from hcu_adapter.extensions import ExtensionContext
     c = contracts
@@ -142,7 +142,7 @@ def test_supported_release_registers_distinct_method(contracts, version):
     c.activation.check_health()
 
 
-@pytest.mark.parametrize("version", [None, "bad", "0.32.0", "0.34.0", "1!0.33.0"])
+@pytest.mark.parametrize("version", [None, "bad", "0.32.0", "0.34.0", "1!0.36.0"])
 def test_wrong_release_rejects_before_runtime_import_or_registration(contracts, monkeypatch, version):
     from hcu_adapter.extensions import ExtensionContext
     c = contracts

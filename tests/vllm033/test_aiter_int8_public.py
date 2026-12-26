@@ -47,7 +47,7 @@ def test_int8_uses_hcu_admission_without_private_requirements(monkeypatch):
     assert spec.capabilities == frozenset({"hcu-aiter-int8-moe"})
     assert spec.check_health is int8_activation.check_health
     with pytest.raises(RuntimeError, match="real gfx936 or gfx938"):
-        spec.activate(ExtensionContext(adapter_version="0.5.22", vllm_version="0.33.0"))
+        spec.activate(ExtensionContext(adapter_version="0.5.22", vllm_version="0.36.0"))
     assert calls == ['detect']
     with pytest.raises(RuntimeError, match="not active"):
         spec.check_health()
@@ -171,7 +171,7 @@ def test_late_activation_refuses_vendor_config_cache_before_device_work(monkeypa
     module = 'aiter.fused_moe_asm_wna16'
     monkeypatch.setitem(sys.modules, module, ModuleType(module))
     before = get_int8_moe_backend('aiter')
-    context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.33.0',
+    context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.36.0',
                                requested_capabilities={'hcu-aiter-int8-moe'})
     with pytest.raises(RuntimeError, match='before vendor MoE'):
         int8_activation.activate(context)

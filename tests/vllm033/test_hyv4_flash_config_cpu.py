@@ -49,7 +49,7 @@ def _entry_point():
 def _activate():
     from hcu_adapter.extensions import ExtensionContext, ExtensionStatus, activate_extensions
     reports = activate_extensions(
-        ExtensionContext("0.5.22", "0.33.0+flash.config.test",
+        ExtensionContext("0.5.22", "0.36.0+flash.config.test",
             requested_capabilities={"hyv4-flash-config"}),
         entry_points=[_entry_point()],
     )
@@ -82,7 +82,7 @@ def _scenario(case):
     before = set(sys.modules)
     from hcu_adapter.extensions import ExtensionCommitError, ExtensionContext
     from hcu_vllm_das import hyv4_flash_config_activation as owner
-    context = ExtensionContext("0.5.22", "0.33.0")
+    context = ExtensionContext("0.5.22", "0.36.0")
     if case == "discovery":
         spec = _entry_point().load()()
         assert spec.capabilities == {"hyv4-flash-config"}
@@ -91,7 +91,7 @@ def _scenario(case):
                        for name in set(sys.modules) - before)
         return
     if case == "versions":
-        for version in (None, "bad", "1!0.33.0", "0.32.9", "0.34.0"):
+        for version in (None, "bad", "1!0.36.0", "0.32.9", "0.34.0"):
             with pytest.raises(owner.FlashConfigError, match="release line"):
                 owner.activate(ExtensionContext("0.5.22", version))
         assert "torch" not in sys.modules and "vllm" not in sys.modules

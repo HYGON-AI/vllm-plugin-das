@@ -61,16 +61,16 @@ def test_native_projection_bytes_and_graph(rows, heads, native_config):
 
 @pytest.mark.parametrize('rows', [7, 48])
 def test_actual_fp8_wo_b_consumes_identical_values(rows, native_config):
-    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import FP8ScaledMMLinearLayerConfig
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonFP8ScaledMMLinearKernel
+    from vllm.model_executor.kernels.linear.fp8.base import Fp8LinearLayerConfig
+    from vllm.model_executor.kernels.linear.fp8.triton import TritonFp8LinearKernel
     from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym, kFp8StaticChannelSym
 
     torch.manual_seed(231023 + rows)
     assert layout.qualify_wo_a_layout(torch.device('cuda', 0))
-    config = FP8ScaledMMLinearLayerConfig(
+    config = Fp8LinearLayerConfig(
         weight_quant_key=kFp8StaticChannelSym, activation_quant_key=kFp8DynamicTokenSym,
         weight_shape=(5120, 8192), input_dtype=torch.bfloat16, out_dtype=torch.bfloat16)
-    kernel = TritonFP8ScaledMMLinearKernel(config, ('weight', 'weight_scale', 'input_scale', 'input_scale_ub'))
+    kernel = TritonFp8LinearKernel(config, ('weight', 'weight_scale', 'input_scale', 'input_scale_ub'))
     down = torch.nn.Module()
     down.weight = torch.nn.Parameter(torch.randn(5120, 8192, device='cuda').to(torch.float8_e4m3fn).T,
                                      requires_grad=False)
@@ -106,14 +106,14 @@ def test_actual_fp8_wo_b_consumes_identical_values(rows, native_config):
 
 @pytest.mark.parametrize('rows', [128, 256])
 def test_prefill_int8_wo_b_consumes_identical_values(rows, native_config):
-    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import Int8ScaledMMLinearLayerConfig
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+    from vllm.model_executor.kernels.linear.int8.base import Int8LinearLayerConfig
+    from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 
     torch.manual_seed(20261207 + rows)
     assert layout.qualify_wo_a_layout(torch.device('cuda', 0))
-    config = Int8ScaledMMLinearLayerConfig(
+    config = Int8LinearLayerConfig(
         is_static_input_scheme=False, is_channelwise=True, input_symmetric=True)
-    kernel = TritonInt8ScaledMMLinearKernel(
+    kernel = TritonInt8LinearKernel(
         config, ('weight', 'weight_scale', 'input_scale', 'input_zero_point', 'azp_adj'))
     down = torch.nn.Module()
     down.weight = torch.nn.Parameter(

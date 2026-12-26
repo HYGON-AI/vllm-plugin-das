@@ -54,7 +54,7 @@ def test_auto_requires_core_preflight_before_packing(monkeypatch, missing):
         build.assert_not_called()
 
 
-@pytest.mark.parametrize("version", [None, "bad", "0.32.0", "0.34.0", "1!0.33.0"])
+@pytest.mark.parametrize("version", [None, "bad", "0.32.0", "0.34.0", "1!0.36.0"])
 def test_activation_rejects_foreign_release_before_publication(monkeypatch, version):
     from hcu_vllm_das import dsv4_activation
 
@@ -66,7 +66,7 @@ def test_activation_rejects_foreign_release_before_publication(monkeypatch, vers
     assert calls == []
 
 
-@pytest.mark.parametrize("version", ["0.33.0", "0.33.1", "0.33.0rc1", "0.33.0.dev1", "0.33.0+dtk2610"])
+@pytest.mark.parametrize("version", ["0.36.0", "0.36.1", "0.36.0rc1", "0.36.0.dev1", "0.36.0+dtk2610"])
 def test_activation_accepts_epoch_zero_release_line(monkeypatch, version):
     from hcu_vllm_das import dsv4_activation
     from hcu_vllm_das.adapter_api import adapter_module

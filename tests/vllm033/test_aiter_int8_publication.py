@@ -79,7 +79,7 @@ def _scenario(case, error_kind="runtime", activation="required", architecture="g
                  if p.name == "das_hcu_aiter_int8")
     later = SimpleNamespace(name="later-owner", load=lambda: lambda: ExtensionSpec(
         "later-owner", 1, 1, {"test-later-owner"}, lambda _: calls.append("later")))
-    context = ExtensionContext("0.5.22", "0.33.0",
+    context = ExtensionContext("0.5.22", "0.36.0",
         requested_capabilities={owner.CAPABILITY} if activation == "required" else (),
         requested_extensions={point.name} if activation == "extension" else ())
     assert registry.get_int8_moe_backend("aiter") is None

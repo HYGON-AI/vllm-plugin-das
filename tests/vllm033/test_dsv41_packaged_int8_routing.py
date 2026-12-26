@@ -132,7 +132,7 @@ def test_wo_a_native_layout_can_fall_back_without_copy(monkeypatch):
 
 
 def test_ct_scaled_mm_dtype_gate_still_excludes_fp8(monkeypatch):
-    from vllm.model_executor.kernels.linear.scaled_mm import triton
+    from vllm.model_executor.kernels.linear.int8 import triton
 
     def vendor(a, b, scale_a, scale_b, out_dtype, bias, best_config):
         return 'vendor'
@@ -199,7 +199,7 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     scheme.strategy = 'channel'
     scheme.is_static_input_scheme = False
     scheme.input_symmetric = True
-    kernel_cls = consumer.TritonInt8ScaledMMLinearKernel
+    kernel_cls = consumer.TritonInt8LinearKernel
     kernel = kernel_cls.__new__(kernel_cls)
     kernel.layer_param_names = ['weight', 'weight_scale', 'input_scale', 'input_zero_point', 'azp_adj']
     scheme.kernel = kernel
@@ -316,7 +316,7 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
             output[:, 7] = 1
         return output
 
-    from vllm.model_executor.kernels.linear.scaled_mm import triton as scaled_mm_triton
+    from vllm.model_executor.kernels.linear.int8 import triton as scaled_mm_triton
     with monkeypatch.context() as mp:
         mp.setattr(scaled_mm_triton.ops, 'scaled_int8_quant', lambda *a, **kw: None)
         assert_fallback()
@@ -476,7 +476,7 @@ def test_markov_logs_each_projection_path_once(monkeypatch):
 
 @pytest.fixture
 def wo_b_case(monkeypatch):
-    from vllm.model_executor.kernels.linear.scaled_mm import triton as scaled_mm_triton
+    from vllm.model_executor.kernels.linear.int8 import triton as scaled_mm_triton
     from vllm.model_executor.layers.linear import RowParallelLinear
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
         CompressedTensorsLinearMethod,
@@ -489,8 +489,8 @@ def wo_b_case(monkeypatch):
     events = []
     monkeypatch.setattr(grouped, 'active_prefill_pages', lambda: None)
 
-    kernel_obj = scaled_mm_triton.TritonInt8ScaledMMLinearKernel.__new__(
-        scaled_mm_triton.TritonInt8ScaledMMLinearKernel
+    kernel_obj = scaled_mm_triton.TritonInt8LinearKernel.__new__(
+        scaled_mm_triton.TritonInt8LinearKernel
     )
     kernel_obj.layer_param_names = (
         'weight', 'weight_scale', 'input_scale', 'input_zero_point', 'azp_adj'
@@ -596,7 +596,7 @@ def test_wo_b_preserves_consumer_override_before_import(wo_b_case, monkeypatch, 
 
 
 def test_wo_b_tracks_active_input_quantizer(wo_b_case, monkeypatch):
-    from vllm.model_executor.kernels.linear.scaled_mm import triton as scaled_mm_triton
+    from vllm.model_executor.kernels.linear.int8 import triton as scaled_mm_triton
 
     owner, x, events = wo_b_case
     wo_b = owner.wo_b
@@ -871,7 +871,7 @@ def test_wo_b_bypass_respects_global_hooks_and_consumer_identity(wo_b_case, monk
 
 
 @pytest.mark.parametrize('cls', [
-    consumer.CompressedTensorsW8A8Int8, consumer.TritonInt8ScaledMMLinearKernel,
+    consumer.CompressedTensorsW8A8Int8, consumer.TritonInt8LinearKernel,
 ])
 def test_compiled_wo_b_guard_tracks_instance_overrides(cls, monkeypatch):
     original = cls.apply_weights

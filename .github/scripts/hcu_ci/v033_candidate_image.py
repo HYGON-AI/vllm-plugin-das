@@ -52,9 +52,9 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def request_inputs(environment):
-    if (environment.get('GITHUB_REF') != 'refs/heads/v0.33.0'
+    if (environment.get('GITHUB_REF') != 'refs/heads/v0.36.0'
             or environment.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'):
-        raise CandidateError('publisher requires trusted v0.33.0 dispatch')
+        raise CandidateError('publisher requires trusted v0.36.0 dispatch')
     values = {key: environment.get(key, '') for key in
               ('PACKAGE_VERSION', 'CORE_SOURCE', 'WHEEL_SHA256', 'BASE_IMAGE', 'HARBOR_SITE')}
     for key, pattern in [('PACKAGE_VERSION', r'[A-Za-z0-9][A-Za-z0-9._+-]{0,127}'),
@@ -84,8 +84,8 @@ def validate_manifest(manifest, inputs):
             or set(manifest.get('requested_architectures', [])) != {'gfx936', 'gfx938'}):
         raise CandidateError('candidate source, wheel hash or native build contract differs')
     filename = manifest.get('wheel_filename', '')
-    if not re.fullmatch(r'vllm-0\.33\.0[A-Za-z0-9._+\-]*-cp312-cp312-linux_x86_64\.whl', filename):
-        raise CandidateError('candidate must supply a vLLM 0.33 CPython 3.12 Linux wheel')
+    if not re.fullmatch(r'vllm-0\.36\.0[A-Za-z0-9._+\-]*-cp312-cp312-linux_x86_64\.whl', filename):
+        raise CandidateError('candidate must supply a vLLM 0.36 CPython 3.12 Linux wheel')
     return filename
 
 
@@ -352,8 +352,8 @@ def inspect_image(expected=None):
         if len(owners) != 1:
             raise CandidateError('installed ' + name + ' requires one distribution owner')
     core = metadata.distribution('vllm')
-    if not core.version.startswith('0.33.0+'):
-        raise CandidateError('image does not contain a vLLM 0.33 candidate')
+    if not core.version.startswith('0.36.0+'):
+        raise CandidateError('image does not contain a vLLM 0.36 candidate')
     adapter = metadata.distribution('hcu-adapter')
     kernel = metadata.distribution('sgl-kernel')
     records = {}

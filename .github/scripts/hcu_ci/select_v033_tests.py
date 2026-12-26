@@ -1,4 +1,4 @@
-"""Select only v0.33 jobs; unknown executable paths conservatively run both tiers.
+"""Select only v0.36 jobs; unknown executable paths conservatively run both tiers.
 
 No legacy registry/job/image is evidence for this release. Selection does not
 certify hardware, model quality, or an installed artifact.
@@ -15,10 +15,10 @@ DEFAULT_CONFIG = REPOSITORY / '.github/configs/hcu-test-map-v033.json'
 def select_jobs(changed_paths, *, full=False, accuracy=False, config_path=DEFAULT_CONFIG):
     config = json.loads(config_path.read_text())
     expected = {'v033-source-contract', 'v033-device-gfx936', 'v033-device-gfx938'}
-    if (config.get('version') != 1 or config.get('release') != 'v0.33.0'
+    if (config.get('version') != 1 or config.get('release') != 'v0.36.0'
             or set(config.get('jobs', {})) != expected
             or set(config.get('fallback_jobs', [])) != expected):
-        raise ValueError('invalid v0.33 release job/fallback contract')
+        raise ValueError('invalid v0.36 release job/fallback contract')
     paths = sorted({p.strip().replace('\\', '/').removeprefix('./')
                     for p in changed_paths if p.strip()})
     groups = []
@@ -47,4 +47,4 @@ def select_jobs(changed_paths, *, full=False, accuracy=False, config_path=DEFAUL
     return {'jobs': jobs, 'groups': sorted(set(groups)),
             'docs_only': bool(paths) and not executable and not (full or accuracy),
             'fallback': bool(unmapped), 'unmapped_paths': unmapped,
-            'changed_paths': paths, 'release': 'v0.33.0'}
+            'changed_paths': paths, 'release': 'v0.36.0'}

@@ -306,7 +306,7 @@ def publication(monkeypatch, prefill_runtime_targets):
     monkeypatch.setenv("VLLM_HCU_DSV41_ENGRAM_HOST", "0")
     monkeypatch.setenv("HCU_VLLM_FP4_INDEXER_IMPL", "stock")
     monkeypatch.setenv("VLLM_HCU_DSV41_PCP_PROFILE_WORKER", "1")
-    return activation, ExtensionContext("0.5.22", "0.33.0"), selected, ModelRegistry
+    return activation, ExtensionContext("0.5.22", "0.36.0"), selected, ModelRegistry
 
 
 def test_replicated_multimodal_runner_registered_without_profile_or_layout(publication, monkeypatch):
@@ -420,7 +420,7 @@ def test_required_pcp_capability_follows_explicit_and_automatic_pcp(
     if not companion:
         monkeypatch.delattr(pcp_fork, "enable_automatic_pcp")
     point = NS(name="das_hcu_v41_pcp", load=lambda: activation.extension_spec)
-    requested = ExtensionContext("0.5.22", "0.33.0",
+    requested = ExtensionContext("0.5.22", "0.36.0",
         requested_capabilities={"dsv41-pcp-megamoe"})
     if expected:
         reports = activate_extensions(requested, [point])

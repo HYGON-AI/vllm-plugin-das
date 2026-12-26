@@ -81,7 +81,7 @@ def test_explicit_activation_registers_owned_factory_with_master_disabled(monkey
     activation.activate(
         ExtensionContext(
             adapter_version="test",
-            vllm_version="0.33.0",
+            vllm_version="0.36.0",
             requested_capabilities=frozenset({"hy4-pcp-dfly"}),
         )
     )

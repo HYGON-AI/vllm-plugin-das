@@ -34,7 +34,7 @@ def fake_distribution(site, version, package=True):
 
 class EnvironmentTests(unittest.TestCase):
     def test_probe_uses_child_installation_in_both_version_directions(self):
-        for parent_version, child_version in [('0.32.9', '0.33.0'), ('0.33.0', '0.32.9')]:
+        for parent_version, child_version in [('0.32.9', '0.36.0'), ('0.36.0', '0.32.9')]:
             with self.subTest(parent=parent_version, child=child_version), \
                  tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -59,7 +59,7 @@ class EnvironmentTests(unittest.TestCase):
             child = Path(tmp) / 'child'
             venv.EnvBuilder(with_pip=False).create(child)
             site = child / 'lib' / ('python%d.%d' % sys.version_info[:2]) / 'site-packages'
-            fake_distribution(site, '0.33.0', package=False)
+            fake_distribution(site, '0.36.0', package=False)
             environment = dict(os.environ, PYTHONNOUSERSITE='1', HCU_ADAPTER_HOST='none')
             environment.pop('PYTHONPATH', None)
             with patch.object(runner.sys, 'executable', str(child / 'bin/python')):

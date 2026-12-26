@@ -39,7 +39,7 @@ names = {
 points = [EntryPoint(name, entries[name], "hcu_adapter.extensions") for name in names]
 loader = model_loader._LOAD_FORMAT_TO_MODEL_LOADER["ipc_cache"]
 target = daemon._run_daemon
-ctx = ExtensionContext("0.0.1", "0.33.0")
+ctx = ExtensionContext("0.0.1", "0.36.0")
 for _ in range(2):
     reports = activate_extensions(ctx, entry_points=points)
     assert len(reports) == len(points)

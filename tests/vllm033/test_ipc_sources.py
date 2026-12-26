@@ -603,7 +603,7 @@ def test_worker_reload_protects_shared_storage(pair, tmp_path, monkeypatch, mode
     monkeypatch.setattr(model_loader, "_LOAD_FORMAT_TO_MODEL_LOADER",
                         model_loader._LOAD_FORMAT_TO_MODEL_LOADER.copy())
     ctx = NS(requested_extensions=(activation.ENTRY,), requested_capabilities=(),
-             vllm_version="0.33.0")
+             vllm_version="0.36.0")
     activation.activate(ctx)
     activation.activate(ctx)
     torch.save({"w": torch.tensor([2.])}, tmp_path / "model.bin")

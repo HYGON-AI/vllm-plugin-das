@@ -338,7 +338,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path,
                         help="selector configuration (defaults to the selected release)")
-    parser.add_argument("--release", choices=("v0.28.1-dev", "v0.33.0"), default="v0.28.1-dev")
+    parser.add_argument("--release", choices=("v0.28.1-dev", "v0.36.0"), default="v0.28.1-dev")
     parser.add_argument("--base")
     parser.add_argument("--head")
     parser.add_argument(
@@ -363,13 +363,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 changed_paths = args.paths_from.read_text(encoding="utf-8").splitlines()
         elif args.base and args.head:
             changed_paths = _git_changed_paths(
-                args.base, args.head, include_deleted=args.release == "v0.33.0",
+                args.base, args.head, include_deleted=args.release == "v0.36.0",
             )
         else:
             raise SelectionError(
                 "provide --base and --head, or provide --paths-from"
             )
-        if args.release == "v0.33.0":
+        if args.release == "v0.36.0":
             from select_v033_tests import select_jobs as select_v033
             overrides = {"config_path": args.config} if args.config is not None else {}
             payload = select_v033(changed_paths, full=args.full, accuracy=args.accuracy,

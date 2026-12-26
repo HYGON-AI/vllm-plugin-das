@@ -24,8 +24,8 @@ SPEC.loader.exec_module(C)
 def wheel_bytes(changed=None, omitted=None):
     payload = {'vllm/' + name: b'native-placeholder' for name in C.GPU_LIBRARIES}
     payload['vllm/__init__.py'] = b''
-    payload['vllm-0.33.0.dist-info/METADATA'] = b'Name: vllm\nVersion: 0.33.0+candidate\n'
-    record = 'vllm-0.33.0.dist-info/RECORD'
+    payload['vllm-0.36.0.dist-info/METADATA'] = b'Name: vllm\nVersion: 0.36.0+candidate\n'
+    record = 'vllm-0.36.0.dist-info/RECORD'
     rows = []
     for name, data in payload.items():
         digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode()
@@ -43,12 +43,12 @@ def wheel_bytes(changed=None, omitted=None):
 
 class CandidateTests(unittest.TestCase):
     def setUp(self):
-        self.env = dict(GITHUB_REF='refs/heads/v0.33.0', GITHUB_EVENT_NAME='workflow_dispatch',
-            PACKAGE_VERSION='0.33.0-ci-reviewed', CORE_SOURCE='a' * 40, WHEEL_SHA256='b' * 64,
+        self.env = dict(GITHUB_REF='refs/heads/v0.36.0', GITHUB_EVENT_NAME='workflow_dispatch',
+            PACKAGE_VERSION='0.36.0-ci-reviewed', CORE_SOURCE='a' * 40, WHEEL_SHA256='b' * 64,
             HARBOR_SITE='registry.invalid:5000',
             BASE_IMAGE='registry.invalid:5000/hcu/base_env/vllm@sha256:' + 'c' * 64,
             SOURCEFIND_PACKAGE_TOKEN='fixture-read-package-token')
-        self.filename = 'vllm-0.33.0+candidate-cp312-cp312-linux_x86_64.whl'
+        self.filename = 'vllm-0.36.0+candidate-cp312-cp312-linux_x86_64.whl'
         self.manifest = dict(source_head='a' * 40, wheel_sha256='b' * 64,
             full_native_rebuild=True, use_precompiled=False,
             requested_architectures=['gfx936', 'gfx938'], wheel_filename=self.filename)
@@ -69,7 +69,7 @@ class CandidateTests(unittest.TestCase):
         for key, bad in [('source_head', 'd' * 40), ('wheel_sha256', 'd' * 64),
                          ('full_native_rebuild', False), ('use_precompiled', True),
                          ('requested_architectures', ['gfx938']), ('wheel_filename', '../other.whl'),
-                         ('wheel_filename', self.filename.replace('0.33.0', '0.28.1'))]:
+                         ('wheel_filename', self.filename.replace('0.36.0', '0.28.1'))]:
             with self.subTest(key=key), self.assertRaises(C.CandidateError):
                 C.validate_manifest(dict(self.manifest, **{key: bad}), inputs)
 
@@ -155,13 +155,13 @@ class CandidateTests(unittest.TestCase):
 
     def test_publisher_has_no_pr_entry_public_wheel_or_runtime_variable_write(self):
         source = (ROOT / '.github/workflows/hcu-ci-image-v033.yml').read_text()
-        self.assertIn("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/v0.33.0'", source)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/v0.36.0'", source)
         self.assertIn('ref: ${{ github.sha }}', source)
         self.assertIn('persist-credentials: false', source)
         self.assertIn('docker build --network=none', source)
         self.assertIn('v033-image-publication', source)
         self.assertIn('path: ${{ env.PUBLISH_ROOT }}/publication.json', source)
-        for absent in ['pull_request:', 'pull_request_target:', 'HCU_CI_IMAGE_V033',
+        for absent in ['pull_request:', 'pull_request_target:', 'HCU_CI_IMAGE_V036',
                        '--privileged', '/dev/kfd', '/dev/dri', 'contents: write', ':latest']:
             self.assertNotIn(absent, source)
         dockerfile = (ROOT / 'docker/Dockerfile.v033-ci-candidate').read_text()
@@ -172,7 +172,7 @@ class CandidateTests(unittest.TestCase):
         from test_v033_ci_image_policy import job_block
         source = (ROOT / '.github/workflows/hcu-ci-image-v033.yml').read_text()
         events = source.split('permissions:\n', 1)[0]
-        self.assertIn('branches: [v0.33.0]', events)
+        self.assertIn('branches: [v0.36.0]', events)
         self.assertIn("- '.github/workflows/hcu-ci-image-v033.yml'", events)
         registration = job_block(source, 'register-manual-entry')
         self.assertIn("if: github.event_name == 'push'", registration)

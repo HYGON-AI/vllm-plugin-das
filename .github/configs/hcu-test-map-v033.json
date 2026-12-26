@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "release": "v0.33.0",
+  "release": "v0.36.0",
   "jobs": {
     "v033-source-contract": {
       "scope": "CPU source and packaging contracts"

@@ -66,7 +66,9 @@ class HcuV41PcpEmbedding(PrivateEngramEmbedding):
 
 def _embedding_factory():
     function = native.Engram._create_embedding
-    expected = 'ef2909d6afcc990d4a36677768da25e46f8f88bf779830469a143c436f42ae5c'
+    # 0.36 also forwards packed_fp4 from the layout. Both private constructors
+    # preserve native keyword arguments and validate the offload policy.
+    expected = '25d242154f90d9a812bdf88cece972e3f3b75d9e632dd23c24c7e87db14e837f'
     actual = hashlib.sha256(inspect.getsource(function).encode()).hexdigest()
     if actual != expected or function.__globals__.get('ParallelEngramEmbedding') is not native.ParallelEngramEmbedding:
         raise RuntimeError(f'HCU PCP Engram embedding construction source changed: {actual}')

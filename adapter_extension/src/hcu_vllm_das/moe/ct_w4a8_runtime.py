@@ -13,7 +13,9 @@ hcu_env = adapter_module('hcu_env')
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.all2all_utils import maybe_make_prepare_finalize as native_make_prepare_finalize
-from vllm.model_executor.layers.fused_moe.deep_gemm_utils import compute_aligned_M, deepgemm_unpermute_and_reduce, ep_scatter
+from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
+    compute_aligned_M_and_alignment, deepgemm_unpermute_and_reduce, ep_scatter,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import TopKWeightAndReduceDelegate, TopKWeightAndReduceNoOP
 from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt4W4A8StaticChannelSym, kInt8DynamicTokenSym
@@ -337,10 +339,14 @@ class HcuCTContiguousExperts(_Experts):
         if isinstance(metadata, FixedHTExpertTokens):
             return contiguous_aligned_rows(tokens, topk, local_experts, self._fixed_segment_alignment
                                            if isinstance(metadata, FixedHTInt8ExpertTokens) else self.ALIGNMENT)
-        return compute_aligned_M(
+        rows, actual = compute_aligned_M_and_alignment(
             M=tokens, num_topk=topk, local_num_experts=local_experts,
             alignment=self.ALIGNMENT, expert_tokens_meta=metadata,
         )
+        if actual != self.ALIGNMENT:
+            # Our DTK scatter uses a fixed tile, unlike Core's dynamic BLOCK_M.
+            return contiguous_aligned_rows(tokens, topk, local_experts, self.ALIGNMENT)
+        return rows
 
     def workspace_shapes(self,M,N,K,topk,global_num_experts,local_num_experts,expert_tokens_meta,activation):
         aligned = self._aligned_rows(M, topk, local_num_experts, expert_tokens_meta)

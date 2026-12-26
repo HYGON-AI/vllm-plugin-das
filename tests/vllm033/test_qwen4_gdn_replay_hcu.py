@@ -8,7 +8,8 @@ import pytest
 import torch
 
 
-@pytest.mark.hcu
+pytestmark = pytest.mark.hcu
+
 @pytest.mark.skipif(os.getenv("VLLM033_HCU_TEST") != "1", reason="requires HCU")
 def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
     import subprocess

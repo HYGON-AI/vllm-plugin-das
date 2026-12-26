@@ -13,7 +13,7 @@ from hcu_adapter.extensions import (
     ExtensionCommitError, ExtensionSpec, is_fatal_extension_error,
 )
 
-from .extension import _require_vllm_033_release_line
+from .extension import _require_vllm_release_line
 
 CAPABILITY = 'hcu-aiter-int8-moe'
 FACTOR = 'VLLM_HCU_DAS_INT8_ASM_IDENTITY'
@@ -210,7 +210,7 @@ def _prepare_identity(native, moe, architecture):
 
 def activate(context):
     global _published, _publishing, _unavailable
-    _require_vllm_033_release_line(context.vllm_version)
+    _require_vllm_release_line(context.vllm_version)
     with _lock:
         if _failure or _publishing:
             _fatal()

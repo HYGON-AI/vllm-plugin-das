@@ -31,7 +31,7 @@ def activate(monkeypatch):
         qwen4_softmax, "install_qwen4_packed_dp_router", lambda: calls.append("router")
     )
     spec = qwen4_qsa_activation.extension_spec()
-    spec.activate(SimpleNamespace(vllm_version="0.33.0"))
+    spec.activate(SimpleNamespace(vllm_version="0.36.0"))
     assert calls == ["qsa", "bf16", "router"]
 
 

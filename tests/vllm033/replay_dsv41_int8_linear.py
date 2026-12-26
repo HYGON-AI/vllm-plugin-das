@@ -39,8 +39,8 @@ owned = _adapter_module('dsv41_int8_linear')
 from vllm import _custom_ops as ops
 from vllm.model_executor import parameter
 from vllm.model_executor.kernels import linear as kernel_factory
-from vllm.model_executor.kernels.linear.scaled_mm.aiter import AiterInt8ScaledMMLinearKernel
-from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.int8.aiter import AiterInt8LinearKernel
+from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import base_config
@@ -58,7 +58,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
 K, N = 16, 6
 ALIGNED = 16
 CALLS = []
-KERNEL = [TritonInt8ScaledMMLinearKernel]
+KERNEL = [TritonInt8LinearKernel]
 RESULTS = []
 OWNED = "hcu_adapter.dsv41_int8_linear"
 FACADE = "hcu_vllm_das.quantization.dsv41_int8_linear"
@@ -128,7 +128,7 @@ def config(**kwargs):
 
 
 def select_kernel(**kwargs):
-    layer_config = kernel_factory.Int8ScaledMMLinearLayerConfig(
+    layer_config = kernel_factory.Int8LinearLayerConfig(
         is_channelwise=kwargs["is_channelwise"],
         is_static_input_scheme=kwargs["is_static_input_scheme"],
         input_symmetric=kwargs["input_symmetric"],
@@ -224,7 +224,7 @@ def main():
     )
     with ExitStack() as stack:
         stack.enter_context(patch.object(ct.CompressedTensorsConfig, "_check_scheme_supported", return_value=True))
-        for cls in (TritonInt8ScaledMMLinearKernel, AiterInt8ScaledMMLinearKernel):
+        for cls in (TritonInt8LinearKernel, AiterInt8LinearKernel):
             stack.enter_context(patch.object(cls, "is_supported", return_value=(True, None)))
         stack.enter_context(patch.object(int8, "init_int8_linear_kernel", side_effect=select_kernel))
         stack.enter_context(patch.object(parameter, "get_tensor_model_parallel_rank", return_value=0))
@@ -425,7 +425,7 @@ def main():
         def failed():
             obj, _, _ = build(finalize=False)
             error = RuntimeError("native postprocess failed")
-            with patch.object(TritonInt8ScaledMMLinearKernel, "process_weights_after_loading", side_effect=error):
+            with patch.object(TritonInt8LinearKernel, "process_weights_after_loading", side_effect=error):
                 try:
                     obj.quant_method.process_weights_after_loading(obj)
                 except RuntimeError as caught:
@@ -465,10 +465,10 @@ def main():
 
         def aiter():
             previous = KERNEL[0]
-            KERNEL[0] = AiterInt8ScaledMMLinearKernel
-            reference_finalize = TritonInt8ScaledMMLinearKernel.process_weights_after_loading
+            KERNEL[0] = AiterInt8LinearKernel
+            reference_finalize = TritonInt8LinearKernel.process_weights_after_loading
             try:
-                with patch.object(AiterInt8ScaledMMLinearKernel, "process_weights_after_loading", reference_finalize):
+                with patch.object(AiterInt8LinearKernel, "process_weights_after_loading", reference_finalize):
                     obj, _, _ = build(k=ALIGNED, n=ALIGNED, cfg=config(strategy="channel"))
                     assert_that(obj._hcu_int8_empty_state == "ready")
                     before = len(CALLS)
@@ -487,11 +487,11 @@ def main():
             # matching guard is defence in depth and cannot be reached through
             # the public constructor. Pin that ordering instead of faking a layer.
             for channelwise, static, symmetric in ((True, True, True), (True, False, False), (False, False, True)):
-                layer_config = kernel_factory.Int8ScaledMMLinearLayerConfig(
+                layer_config = kernel_factory.Int8LinearLayerConfig(
                     is_channelwise=channelwise, is_static_input_scheme=static,
                     input_symmetric=symmetric, is_fused_module=False,
                 )
-                assert_that(AiterInt8ScaledMMLinearKernel.can_implement(layer_config)[0] is False)
+                assert_that(AiterInt8LinearKernel.can_implement(layer_config)[0] is False)
         case("native_aiter_alignment_and_contract", aiter)
 
         def identity():

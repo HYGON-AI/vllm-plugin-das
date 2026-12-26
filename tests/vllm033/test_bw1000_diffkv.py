@@ -214,7 +214,7 @@ def test_diffkv_activation_resolves_provider_before_registration(monkeypatch, na
         runtime_action=activation.ENTRY, error_type=activation.ExtensionCommitError,
     )
     monkeypatch.setattr(activation, "_lifecycle", lifecycle)
-    context = SimpleNamespace(vllm_version="0.33.0")
+    context = SimpleNamespace(vllm_version="0.36.0")
     with monkeypatch.context() as unavailable:
         unavailable.setitem(sys.modules, provider.__name__, None)
         if native_supported:

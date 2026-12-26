@@ -65,7 +65,7 @@ def registry(monkeypatch):
 
 
 def context(required=True):
-    return ExtensionContext('0.1.0', '0.33.0', requested_capabilities=
+    return ExtensionContext('0.1.0', '0.36.0', requested_capabilities=
                             {activation.CAPABILITY} if required else ())
 
 
@@ -162,7 +162,7 @@ def test_automatic_registration_leaves_explicit_specialists_in_charge(
 ):
     state, _ = registry
     selection = ExtensionContext(
-        '0.5.22', '0.33.0',
+        '0.5.22', '0.36.0',
         requested_extensions=extensions, requested_capabilities=capabilities,
     )
     with pytest.raises(RuntimeError, match='specialized SlimQuant'):

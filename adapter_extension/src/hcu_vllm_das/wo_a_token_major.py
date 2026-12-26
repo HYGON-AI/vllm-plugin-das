@@ -246,9 +246,9 @@ def _activate(context):
     with _LOCK:
         _check_health()
         if _publication is None and _enabled():
-            from .extension import _require_vllm_033_release_line
+            from .extension import _require_vllm_release_line
 
-            _require_vllm_033_release_line(context.vllm_version)
+            _require_vllm_release_line(context.vllm_version)
             _publication = _publish()
             _log.info("%s enabled for HCU vLLM V2 eager decode/target verification", _CAPABILITY)
 

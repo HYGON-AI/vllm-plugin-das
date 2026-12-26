@@ -47,8 +47,8 @@ class MixedTierContracts(unittest.TestCase):
     def run_tier(self, tier):
         with patch.object(sys, 'argv', ['run_v033_ci.py', '--tier', tier]), \
              patch.object(RUNNER, 'test_files', return_value=['tests/vllm033/test_mixed.py']), \
-             patch.object(RUNNER, '_installed_vllm', return_value=('0.33.0', '/installed')), \
-             patch.object(RUNNER, '_vllm_release', return_value=(0, 33, 0)), \
+             patch.object(RUNNER, '_installed_vllm', return_value=('0.36.0', '/installed')), \
+             patch.object(RUNNER, '_vllm_release', return_value=(0, 36, 0)), \
              patch.object(RUNNER, '_run_public_selector_cases'), \
              patch.object(RUNNER, 'validate_result'), \
              patch.object(RUNNER.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:

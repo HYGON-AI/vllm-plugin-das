@@ -3,9 +3,7 @@
 
 import torch
 from compressed_tensors.quantization import QuantizationStrategy, QuantizationType
-from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-    TritonFP8ScaledMMLinearKernel,
-)
+from vllm.model_executor.kernels.linear.fp8.triton import TritonFp8LinearKernel
 from vllm.model_executor.layers.linear import register_weight_loader_v2_supported_method
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
@@ -60,7 +58,7 @@ class ChannelFp8LinearMethod(CompressedTensorsLinearMethod):
 
     def process_weights_after_loading(self, layer):
         kernel = layer.scheme.fp8_linear
-        if type(kernel) is not TritonFP8ScaledMMLinearKernel:
+        if type(kernel) is not TritonFp8LinearKernel:
             raise ValueError("Qwen channel FP8 IPC requires the Core Triton scaled-MM layout")
 
         if not is_weights_pre_processed():

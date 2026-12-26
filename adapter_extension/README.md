@@ -5,7 +5,7 @@ Independent Flash public-registry publication and health contract:
 activation dependencies are independent of the optional RMS provider.
 
 `hcu-vllm-das-plugin` is the optimization-only extension for official vLLM
-0.33 and `adapter-das`. The adapter owns the HCU platform and runtime
+0.36 and `adapter-das`. The adapter owns the HCU platform and runtime
 lifecycle; this wheel contributes optional, independently removable operator
 optimizations through the adapter extension API.
 
@@ -15,7 +15,7 @@ Use the checkpoint's matching `--quantization` and `--moe-backend` options.
 Only the [paired strict IPC protocol](../docs/strict-preload-v033.md)
 requires a separate opt-in for these models.
 
-Version `0.33.0` targets the `v0.33.0` branch. Migration status and current
+Version `0.36.0` targets `v0.36.0`. Historical migration notes and earlier
 evidence are recorded in [v0.33 validation](../docs/validation/vllm033-upgrade.md);
 the v0.32 documents below are historical evidence and do not certify v0.33.
 Separate extensions provide default-OFF RMSNorm, HCU FlashAttention, SlimQuant

@@ -89,7 +89,7 @@ def installed_fixture(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     distributions = {
         "vllm": FakeDistribution(
             "vllm",
-            "0.33.0+rocm723",
+            "0.36.0+rocm723",
             site,
             ["vllm/__init__.py", "vllm/model_executor/layers/fused_moe/oracle/int8.py", "vllm-0.33.0.dist-info/RECORD"],
         ),
@@ -105,7 +105,7 @@ def installed_fixture(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         ),
         "hcu-vllm-das-plugin": FakeDistribution(
             "hcu-vllm-das-plugin",
-            "0.33.0",
+            "0.36.0",
             site,
             [
                 "hcu_vllm_das/extension.py",
@@ -224,9 +224,9 @@ def test_attestation_accepts_owned_wheels_and_active_extension(
     report = verify_installed.collect_attestation()
 
     assert report["schema_version"] == 4
-    assert report["vllm"]["version"] == "0.33.0+rocm723"
+    assert report["vllm"]["version"] == "0.36.0+rocm723"
     assert report["adapter"]["version"] == "0.1.0"
-    assert report["plugin"]["version"] == "0.33.0"
+    assert report["plugin"]["version"] == "0.36.0"
     assert report["extension"] == {
         "capabilities": ["lightop-rms-norm"],
         "entry_point": "das_hcu",
@@ -255,7 +255,7 @@ def test_attestation_rejects_a_non_033_vllm(
     distributions, *_ = installed_fixture(monkeypatch, tmp_path)
     distributions["vllm"].version = "0.31.0"
 
-    with pytest.raises(verify_installed.InstalledVerificationError, match="0.33.0"):
+    with pytest.raises(verify_installed.InstalledVerificationError, match="0.36.0"):
         verify_installed.collect_attestation()
 
 
@@ -263,11 +263,11 @@ def test_attestation_accepts_a_vllm_033_patch_release(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     distributions, *_ = installed_fixture(monkeypatch, tmp_path)
-    distributions["vllm"].version = "0.33.1+rocm723"
+    distributions["vllm"].version = "0.36.1+rocm723"
 
     report = verify_installed.collect_attestation()
 
-    assert report["vllm"]["version"] == "0.33.1+rocm723"
+    assert report["vllm"]["version"] == "0.36.1+rocm723"
 
 
 def test_attestation_rejects_editable_or_unrecorded_installations(

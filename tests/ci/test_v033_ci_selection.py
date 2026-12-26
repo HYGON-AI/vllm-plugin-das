@@ -65,7 +65,7 @@ class SelectionTests(unittest.TestCase):
             paths = Path(directory) / 'paths'; output = Path(directory) / 'outputs'
             paths.write_text('adapter_extension/src/hcu_vllm_das/environment.py\n')
             result = subprocess.run([sys.executable, '-B', str(ROOT / '.github/scripts/hcu_ci/select_hcu_tests.py'),
-                '--release', 'v0.33.0', '--paths-from', str(paths), '--github-output', str(output)],
+                '--release', 'v0.36.0', '--paths-from', str(paths), '--github-output', str(output)],
                 capture_output=True, text=True, check=True)
             self.assertEqual({j['id'] for j in json.loads(result.stdout)['jobs']}, EXPECTED)
             self.assertIn('has_jobs=true', output.read_text())
@@ -79,14 +79,14 @@ class SelectionTests(unittest.TestCase):
             original['docs_only_patterns'] = ['custom-note.txt']
             config.write_text(json.dumps(original))
             command = [sys.executable, '-B', str(ROOT / '.github/scripts/hcu_ci/select_hcu_tests.py'),
-                       '--release', 'v0.33.0', '--config', str(config), '--paths-from', str(paths)]
+                       '--release', 'v0.36.0', '--config', str(config), '--paths-from', str(paths)]
             result = subprocess.run(command, capture_output=True, text=True, check=True)
             self.assertTrue(json.loads(result.stdout)['docs_only'])
             self.assertEqual(json.loads(result.stdout)['jobs'], [])
             config.write_text('{}')
             result = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)
-            self.assertIn('invalid v0.33 release job/fallback contract', result.stderr)
+            self.assertIn('invalid v0.36 release job/fallback contract', result.stderr)
             self.assertEqual(result.stdout, '')
 
     def test_release_diff_includes_deleted_paths_without_changing_legacy(self):
@@ -193,6 +193,9 @@ class SelectionTests(unittest.TestCase):
         } | {
             p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests/vllm033/gfx936').glob('*_hcu.py')
         } | {'tests/vllm033/test_slimquant.py',
+             'tests/vllm033/test_minimax31_shared_w8a8_gpu.py',
+             'tests/vllm033/test_pcp_short_extend.py',
+             'tests/vllm033/test_bw1000_diffkv.py',
              'tests/vllm033/test_minimax31_prefill_gpu.py',
              'tests/vllm033/test_minimax31_online_markov.py',
              'tests/vllm033/test_dsv4_decode.py',
@@ -234,9 +237,9 @@ class SelectionTests(unittest.TestCase):
 
     def test_workflow_is_release_scoped_and_keeps_cpu_device_separate(self):
         source = (ROOT / '.github/workflows/hcu-pr-ci-v033.yml').read_text()
-        self.assertIn('--release v0.33.0', source)
-        self.assertIn('v0.33.0', source)
-        self.assertIn('HCU_CI_IMAGE_V033', source)
+        self.assertIn('--release v0.36.0', source)
+        self.assertIn('v0.36.0', source)
+        self.assertIn('HCU_CI_IMAGE_V036', source)
         self.assertNotIn('HCU_CI_IMAGE_V0281', source)
         self.assertIn('\n  pull_request_target:\n', source)
         self.assertNotIn('\n  pull_request:\n', source)

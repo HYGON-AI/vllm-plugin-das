@@ -102,8 +102,8 @@ def test_fused_activation_is_consumed_by_real_linear(m, native_linear_config):
     if not torch.cuda.is_available():
         pytest.skip("HCU required")
     from types import SimpleNamespace
-    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import FP8ScaledMMLinearLayerConfig
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonFP8ScaledMMLinearKernel
+    from vllm.model_executor.kernels.linear.fp8.base import Fp8LinearLayerConfig
+    from vllm.model_executor.kernels.linear.fp8.triton import TritonFp8LinearKernel
     from vllm.model_executor.layers.activation import SiluAndMulWithClamp
     from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, get_input_quant_key
     from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym, kFp8StaticChannelSym
@@ -111,10 +111,10 @@ def test_fused_activation_is_consumed_by_real_linear(m, native_linear_config):
 
     torch.manual_seed(23)
     k, n = 2304, 5120
-    config = FP8ScaledMMLinearLayerConfig(
+    config = Fp8LinearLayerConfig(
         weight_quant_key=kFp8StaticChannelSym, activation_quant_key=kFp8DynamicTokenSym,
         weight_shape=(n, k), input_dtype=torch.bfloat16, out_dtype=torch.bfloat16)
-    kernel = TritonFP8ScaledMMLinearKernel(
+    kernel = TritonFp8LinearKernel(
         config, ("weight", "weight_scale", "input_scale", "input_scale_ub"))
     down = torch.nn.Module()
     down.weight = torch.nn.Parameter(torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn).T,

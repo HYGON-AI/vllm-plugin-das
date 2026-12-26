@@ -49,7 +49,8 @@ def _make_fake_core(calls: list[tuple[str, dict]], *, registry=None):
 
     class QwenGatedDeltaNetAttention:
         def __init__(self, config, vllm_config, prefix="", gqa_interleaved_layout=False,
-                     reduce_results=True):
+                     reduce_results=True, overlap_ba_proj=False, fused_gdn_gated_rms_norm=None,
+                     norm_eps=None, a_log_dtype=torch.float32):
             self.enable_fused_gdn_spec_decode = True
 
         def _can_use_fused_gdn_mtp_decode(self, attn_metadata):
@@ -65,7 +66,7 @@ def _make_fake_core(calls: list[tuple[str, dict]], *, registry=None):
         A_log, a, b, dt_bias, q, k, v, beta=1.0, threshold=20.0, scale=None,
         initial_state=None, inplace_final_state=True, cu_seqlens=None,
         ssm_state_indices=None, num_accepted_tokens=None,
-        use_qk_l2norm_in_kernel=False, is_kda=False,
+        use_qk_l2norm_in_kernel=False, is_kda=False, beta_scale=1.0,
     ):
         calls.append(("triton_sigmoid", {"indices": ssm_state_indices}))
         return ("triton_out", initial_state)
@@ -190,6 +191,10 @@ def test_default_routes_aiter_and_remaps_null_slot0_to_minus1() -> None:
     assert calls[-1] == ("aiter_sigmoid", {"indices": [2, -1]})
     # Caller tensor must not be mutated in place.
     assert sig_kwargs["ssm_state_indices"].tolist() == orig_indices.tolist()
+
+    qwen.fused_sigmoid_gating_delta_rule_update(**sig_kwargs, beta_scale=2.0)
+    assert calls[-1][0] == "triton_sigmoid"
+    assert calls[-1][1]["indices"] is sig_kwargs["ssm_state_indices"]
 
     rec_kwargs = _recurrent_tensors()
     qwen.fused_recurrent_gated_delta_rule_packed_decode(**rec_kwargs)

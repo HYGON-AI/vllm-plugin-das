@@ -966,7 +966,7 @@ def test_explicit_role_precedes_shared_v4_registration(monkeypatch, role, provid
     points = [NS(name=generic, load=lambda: lambda: shared),
               NS(name=role.ENTRY, load=lambda: role.extension_spec)]
     context = ExtensionContext(
-        "test", "0.33.0",
+        "test", "0.36.0",
         requested_extensions=() if by_capability else {role.ENTRY},
         requested_capabilities={role.CAPABILITY} if by_capability else (),
     )

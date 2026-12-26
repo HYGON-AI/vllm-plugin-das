@@ -47,7 +47,7 @@ compat=module(base+'dfly_compat')
 compat.install_compat=lambda: None
 compat.check_health=lambda: None
 owner=importlib.import_module('hcu_vllm_das.hyv4_flash_model_activation')
-context=NS(vllm_version='0.33.0',requested_extensions=set(),
+context=NS(vllm_version='0.36.0',requested_extensions=set(),
            requested_capabilities={'hyv4-flash-model'})
 owner.activate(context)
 runner=importlib.import_module(base+'fullgraph_runner')
@@ -93,7 +93,7 @@ for _ in range(2):
         code = "CASE=" + repr(drift) + "\n" + code
         if drift == "unselected-health":
             original = "try:owner.activate(context)\nexcept ExtensionCommitError:pass\nelse:raise AssertionError('expected fatal parent publication failure')"
-            replacement = "os.environ['HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES']=''\nowner.activate(NS(vllm_version='0.33.0',requested_extensions=set(),requested_capabilities=set()))\nimportlib.import_module(base+'fullgraph_runner').install()"
+            replacement = "os.environ['HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES']=''\nowner.activate(NS(vllm_version='0.36.0',requested_extensions=set(),requested_capabilities=set()))\nimportlib.import_module(base+'fullgraph_runner').install()"
             assert code.count(original) == 1
             code = code.replace(original, replacement)
             code = code.replace("'parent-health':lambda:runner.check_health(),", "'parent-health':lambda:runner.check_health(),\n    'unselected-health':lambda:runner.check_health(),")

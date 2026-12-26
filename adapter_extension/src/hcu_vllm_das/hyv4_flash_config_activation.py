@@ -5,6 +5,7 @@ This capability parses metadata only. It does not register model implementations
 or claim that Flash inference is available in the active package.
 """
 
+from hcu_vllm_das.version import TARGET_VLLM_RELEASE
 from importlib import import_module
 import os
 from threading import RLock
@@ -85,10 +86,10 @@ def activate(context: ExtensionContext):
         version = Version(context.vllm_version or "")
     except InvalidVersion:
         version = None
-    if version is None or version.epoch != 0 or version.release[:2] != (0, 33):
+    if version is None or version.epoch != 0 or version.release[:2] != TARGET_VLLM_RELEASE[:2]:
         if _publication is not None:
             _fatal("published Flash config release-line drift")
-        raise FlashConfigError("Flash config requires the epoch-zero vLLM 0.33 release line")
+        raise FlashConfigError("Flash config requires the epoch-zero vLLM 0.36 release line")
     with _lock:
         if _failure is not None:
             _fatal(_failure)

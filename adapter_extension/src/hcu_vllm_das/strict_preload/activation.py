@@ -96,10 +96,10 @@ def activate(context):
             and CAPABILITY not in context.requested_capabilities):
         raise RuntimeError("Strict preload requires an explicit request")
 
-    from ..extension import _require_vllm_033_release_line
+    from ..extension import _require_vllm_release_line
 
     _lifecycle.require_runtime_healthy()
-    _require_vllm_033_release_line(context.vllm_version)
+    _require_vllm_release_line(context.vllm_version)
     from hcu_adapter.bridges import vllm_preload as bridge
     from hcu_adapter.bridges.vllm_model_load import register_model_mutation_guard
     from vllm.model_executor import model_loader as registry

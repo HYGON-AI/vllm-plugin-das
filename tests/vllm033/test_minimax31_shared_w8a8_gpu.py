@@ -42,6 +42,7 @@ def test_shared_verify_matches_reference_on_graph_replay(device, rows):
     kernel = fused.VerifyTransposeInt8Kernel.__new__(fused.VerifyTransposeInt8Kernel)
     kernel._verify_solution = None
     kernel._row_major = True
+    kernel.config = SimpleNamespace(input_symmetric=True)
     kernel.layer_param_names = ("weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj")
 
     def projection(width):
@@ -106,6 +107,7 @@ def test_verify_native_output_on_graph_replay(device, width, rows, monkeypatch):
     kernel = object.__new__(fused.VerifyTransposeInt8Kernel)
     kernel._verify_solution = None
     kernel._row_major = True
+    kernel.config = SimpleNamespace(input_symmetric=True)
     kernel.layer_param_names = ("weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj")
     w = torch.randint(-127, 128, (6144, width), dtype=torch.int8, device=device, generator=rng)
     ws = torch.rand((6144, 1), device=device, generator=rng) * 0.005
@@ -153,7 +155,7 @@ def test_verify_native_output_on_graph_replay(device, width, rows, monkeypatch):
 @torch.inference_mode()
 def test_default_w8a8_ipc_projection(device, width, rows, monkeypatch):
     """Exercise the target checkpoint loader without offline kernel replacement."""
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+    from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
     from vllm.model_executor.utils import weights_already_processed
 
     from hcu_vllm_das.parallel import minimax31_blas as blas
@@ -161,7 +163,7 @@ def test_default_w8a8_ipc_projection(device, width, rows, monkeypatch):
     from hcu_vllm_das.quantization.minimax31_w8a8 import MiniMax31HipBlasLtInt8Kernel
 
     rng = torch.Generator(device=device).manual_seed(682 + rows)
-    src = object.__new__(TritonInt8ScaledMMLinearKernel)
+    src = object.__new__(TritonInt8LinearKernel)
     src.config = SimpleNamespace(is_channelwise=True, is_static_input_scheme=False, input_symmetric=True)
     src.layer_param_names = ("weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj")
     w = torch.randint(-127, 128, (6144, width), dtype=torch.int8, device=device, generator=rng)
@@ -203,11 +205,11 @@ def test_default_w8a8_ipc_projection(device, width, rows, monkeypatch):
     torch.testing.assert_close(layer.scheme.kernel.apply_weights(layer, x), expected, rtol=0, atol=0)
     layer.scheme.kernel = kernel
     assert select_qualified_int8(model, verify_transpose=False) == 1
-    assert type(layer.scheme.kernel) is TritonInt8ScaledMMLinearKernel
+    assert type(layer.scheme.kernel) is TritonInt8LinearKernel
     config.w8a8_backend = "triton"
     with weights_already_processed():
         MiniMax31W8A8LinearMethod.process_weights_after_loading(method, layer)
-    assert type(layer.scheme.kernel) is TritonInt8ScaledMMLinearKernel
+    assert type(layer.scheme.kernel) is TritonInt8LinearKernel
 
 
 @pytest.mark.parametrize("rows,n", [(112, 9216), (112, 24576), (128, 24576)])

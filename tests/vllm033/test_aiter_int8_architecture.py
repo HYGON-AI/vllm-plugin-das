@@ -57,7 +57,7 @@ def _scenario_supported(architecture, drift="value"):
              patch.object(owner, '_prepare_identity', return_value=(identity, ((chip, 'get_gfx', chip.get_gfx),), chip, os.fsencode(asm_dir))):
             # The official explicit backend is sufficient on both HCU targets;
             # no private capability/entry-point requirement enables this owner.
-            context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.33.0')
+            context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.36.0')
             owner.activate(context)
             from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
             from vllm.model_executor.layers.linear import RowParallelLinear
@@ -148,7 +148,7 @@ def _scenario_unsupported():
     from hcu_adapter.bridges import vllm as host
     from hcu_vllm_das import int8_activation as owner
     from vllm.model_executor.layers.fused_moe.oracle.int8_backend_registry import get_int8_moe_backend
-    context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.33.0',
+    context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.36.0',
         requested_capabilities={'hcu-aiter-int8-moe'})
     architectures = ['gfx928', 'gfx92a', 'gfx942', 'gfx938:unknown', None]
     for architecture in architectures:
@@ -206,7 +206,7 @@ def _scenario_mismatched_provider_architecture():
         if name == 'aiter.fused_moe_asm_wna16':
             raise AssertionError('native acquisition reached before architecture check')
         return importlib.import_module(name)
-    context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.33.0',
+    context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.36.0',
         requested_capabilities={'hcu-aiter-int8-moe'})
     with patch.object(host, 'detect_hcu', return_value=host.HcuDetection(True, 'gfx938', '')), \
          patch.object(owner, 'import_module', side_effect=acquire):
@@ -319,7 +319,7 @@ def _scenario_native_identity(layout=None):
                     with patch.object(bolt, 'find_spec', return_value=spec), \
                          patch.dict(sys.modules, {chip.__name__: chip}), \
                          patch.object(host, 'detect_hcu', return_value=host.HcuDetection(True, 'gfx936', '')):
-                        context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.33.0')
+                        context = ExtensionContext(adapter_version='0.5.22', vllm_version='0.36.0')
                         if layout == 'late_unreadable':
                             owner.activate(context)
                             factor = owner.compile_factor()

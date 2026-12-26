@@ -301,13 +301,13 @@ def test_extension_activation_registers_post_model_load_only_when_enabled(monkey
     spec = activation.extension_spec()
     assert "prefill-ep-idle" in spec.capabilities
 
-    spec.activate(SimpleNamespace(vllm_version="0.33.0", requested_capabilities=frozenset()))
+    spec.activate(SimpleNamespace(vllm_version="0.36.0", requested_capabilities=frozenset()))
     assert registered == []
 
     with pytest.raises(ValueError, match="VLLM_HCU_PREFILL_EP_IDLE=1"):
         spec.activate(
             SimpleNamespace(
-                vllm_version="0.33.0",
+                vllm_version="0.36.0",
                 requested_capabilities=frozenset({"prefill-ep-idle"}),
             )
         )
@@ -315,7 +315,7 @@ def test_extension_activation_registers_post_model_load_only_when_enabled(monkey
     monkeypatch.setenv("VLLM_HCU_PREFILL_EP_IDLE", "1")
     spec.activate(
         SimpleNamespace(
-            vllm_version="0.33.0",
+            vllm_version="0.36.0",
             requested_capabilities=frozenset({"prefill-ep-idle"}),
         )
     )

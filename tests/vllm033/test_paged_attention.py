@@ -248,10 +248,10 @@ class _CPUBackedCudaCache(torch.Tensor):
 
 
 @pytest.mark.parametrize('layout', ['bhsd', 'bshd'])
-@pytest.mark.parametrize('arch', ['gfx928', 'gfx936:sramecc+:xnack-', 'gfx92a', 'gfx938', 'gfx950'])
+@pytest.mark.parametrize('arch', ['gfx928', 'gfx936:sramecc+:xnack-', 'gfx92a', 'gfx938', 'gfx946', 'gfx950'])
 @pytest.mark.parametrize('dtype,targets', [
     (torch.float8_e5m2, ('gfx928', 'gfx936')),
-    (torch.float8_e4m3fn, ('gfx92a', 'gfx938')),
+    (torch.float8_e4m3fn, ('gfx92a', 'gfx938', 'gfx946')),
 ])
 def test_fp8_direct_decode_uses_cache_device_arch(monkeypatch, layout, arch, dtype, targets):
     from hcu_vllm_das.attention import paged_attention

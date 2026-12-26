@@ -51,8 +51,6 @@ EXPECTED_ENTRY_POINTS = {
         "das_hcu_hyv4_flash_model": "hcu_vllm_das.hyv4_flash_model_activation:extension_spec",
         "das_hcu_hyv4_flash_hisparse": "hcu_vllm_das.models.hy_v4_flash.hisparse_config_compat:extension_spec",
         "das_hcu_glm53_fp8": "hcu_vllm_das.glm53_fp8_activation:extension_spec",
-        "das_hcu_distill_qwen": "hcu_vllm_das.distill_qwen_activation:extension_spec",
-        "das_hcu_qwq_dense": "hcu_vllm_das.qwq_activation:extension_spec",
         "das_hcu_qwen4_channel_fp8": "hcu_vllm_das.qwen4_channel_fp8_activation:extension_spec",
         "das_hcu_qwen4_channel_int8": "hcu_vllm_das.qwen4_channel_int8_activation:extension_spec",
         "das_hcu_mooncake_first_token": "hcu_vllm_das.mooncake_first_token_frontend:extension_spec",
@@ -96,7 +94,7 @@ def test_project_metadata_has_only_the_adapter_extension_entry_point() -> None:
     )["project"]
 
     assert metadata["name"] == "hcu-vllm-das-plugin"
-    assert metadata["version"] == "0.33.0"
+    assert metadata["version"] == "0.36.0"
     assert metadata["requires-python"] == ">=3.11,<3.15"
     assert metadata["dependencies"] == [
         "hcu-adapter",
@@ -114,9 +112,9 @@ sys.path.insert(0, {os.fspath(SOURCE_ROOT)!r})
 blocked = {{"torch", "vllm", "lightop", "vllm_hcu"}}
 before = set(sys.modules)
 import hcu_vllm_das
-assert hcu_vllm_das.__version__ == "0.33.0"
-assert hcu_vllm_das.TARGET_VLLM_RELEASE == (0, 33, 0)
-assert hcu_vllm_das.VLLM_UPSTREAM_COMMIT == "4ba787ec9959e566d3b587a796dff07673324da5"
+assert hcu_vllm_das.__version__ == "0.36.0"
+assert hcu_vllm_das.TARGET_VLLM_RELEASE == (0, 36, 0)
+assert hcu_vllm_das.VLLM_UPSTREAM_COMMIT == "770a0d5eab903ce8c34f7fd24334cb190dabae94"
 introduced = (set(sys.modules) - before).intersection(blocked)
 assert not introduced, introduced
 """
@@ -183,7 +181,7 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
     metadata_lines = wheel_metadata.splitlines()
     entry_point_lines = entry_points.splitlines()
     assert "Name: hcu-vllm-das-plugin" in metadata_lines
-    assert "Version: 0.33.0" in metadata_lines
+    assert "Version: 0.36.0" in metadata_lines
     assert "Requires-Dist: hcu-adapter" in metadata_lines
     assert "[hcu_adapter.extensions]" in entry_point_lines
     # Parse the wheel's own entry points and require the full expected table,

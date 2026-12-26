@@ -3,17 +3,17 @@ import json
 import os
 import torch
 from vllm import _custom_ops as ops
-from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 
 
-class MiniMax31HipBlasLtInt8Kernel(TritonInt8ScaledMMLinearKernel):
+class MiniMax31HipBlasLtInt8Kernel(TritonInt8LinearKernel):
     def __init__(self,c,layer_param_names,*,fallback="error",use_plan=False):
         super().__init__(c,layer_param_names)
         if fallback not in ("error","triton"):
             raise ValueError("unknown MiniMax W8A8 fallback")
         self.use_plan = use_plan
         self.fallback=fallback
-        self._fallback_kernel=TritonInt8ScaledMMLinearKernel(c,layer_param_names)
+        self._fallback_kernel=TritonInt8LinearKernel(c,layer_param_names)
         self._logged=set()
 
     @classmethod

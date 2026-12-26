@@ -360,7 +360,7 @@ def test_stock_activation_is_a_no_op(monkeypatch) -> None:
     # activate the default `triton` candidate instead of the no-op branch.
     monkeypatch.setenv(packer.VARIABLE, "stock")
     monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
-    packer.activate_extension(ExtensionContext("0.1.0", "0.33.0"))
+    packer.activate_extension(ExtensionContext("0.1.0", "0.36.0"))
     assert packer._state == {"mode": "stock", "pid": __import__("os").getpid()}
     packer.check_health()
 
@@ -409,7 +409,7 @@ def test_non_hcu_or_non_gfx938_platform_refuses(monkeypatch) -> None:
         else real_import(name),
     )
     with pytest.raises(packer.Fp4PackerCompatibilityError):
-        packer.activate_extension(ExtensionContext("0.1.0", "0.33.0"))
+        packer.activate_extension(ExtensionContext("0.1.0", "0.36.0"))
 
 
 def _packer_stub(module, *, hashed=None):
