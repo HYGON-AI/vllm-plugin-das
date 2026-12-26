@@ -26,8 +26,8 @@ def activation(monkeypatch):
     registrations = []
     registry = SimpleNamespace(models={
         "Qwen2ForCausalLM": SimpleNamespace(
-            module_name="vllm.model_executor.models.qwen2",
-            class_name="Qwen2ForCausalLM",
+            module_name="vllm.model_executor.models.transformers",
+            class_name="TransformersForCausalLM",
         ),
     })
 
@@ -200,7 +200,7 @@ def test_fork_rejects_publication_ownership_drift(activation, foreign):
         owner = activation.owner
         if foreign == "core-entry":
             activation.registry.models["Qwen2ForCausalLM"] = SimpleNamespace(
-                module_name="vllm.model_executor.models.qwen2", class_name="Qwen2ForCausalLM",
+                module_name="vllm.model_executor.models.transformers", class_name="TransformersForCausalLM",
             )
         elif foreign == "same-name-entry":
             activation.registry.models["Qwen2ForCausalLM"] = SimpleNamespace(

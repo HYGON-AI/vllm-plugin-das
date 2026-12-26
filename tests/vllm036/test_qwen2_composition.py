@@ -71,7 +71,7 @@ def composition(monkeypatch):
     names = set(entries)
     registrations = []
     registry = SimpleNamespace(models={"Qwen2ForCausalLM": SimpleNamespace(
-        module_name="vllm.model_executor.models.qwen2", class_name="Qwen2ForCausalLM",
+        module_name="vllm.model_executor.models.transformers", class_name="TransformersForCausalLM",
     )})
 
     def register_model(name, target):
@@ -193,3 +193,13 @@ def test_v036_discovery_preserves_upstream_qwen2():
     entry = ModelRegistry.models["Qwen2ForCausalLM"]
     assert entry.module_name == "vllm.model_executor.models.transformers"
     assert entry.class_name == "TransformersForCausalLM"
+
+
+def test_default_qwen2_owner_matches_installed_core():
+    """Reject a stale test fixture if a new Core relocates Qwen2 again."""
+    from vllm.model_executor.models.registry import ModelRegistry
+
+    entry = ModelRegistry.models['Qwen2ForCausalLM']
+    assert (entry.module_name, entry.class_name) == (
+        'vllm.model_executor.models.transformers', 'TransformersForCausalLM',
+    )
