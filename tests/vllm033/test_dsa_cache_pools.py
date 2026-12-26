@@ -14,7 +14,8 @@ from hcu_vllm_das import dsa_cache_layer_split as runtime
 from hcu_vllm_das.dsa_cache_scheduler import install_independent_pools
 from test_swa_cache_layer_split import config, real_groups
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity, generate_scheduler_kv_cache_config
+from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
+from dsa_cache_fixtures import layer_configs
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
 )
@@ -39,9 +40,8 @@ def setup(replay=False, budget=256 * 1024**2):
     cfg.cache_config.swa_bounded_replay = replay
     gs = real_groups()
     if replay:
-        gs = [replace(g, kv_cache_spec=replace(g.kv_cache_spec,
-            kv_cache_specs={n: replace(s, bounded_replay=True) if n.endswith('.swa_cache') else s
-                            for n, s in placement._specs(g)})) for g in gs]
+        gs = [replace(g, manager_config=g.manager_config.replace_params(bounded_replay=True))
+              if placement._swa(g) is not None else g for g in gs]
     merged = pools.merge_swa_groups(gs)
     plan = pools.materialize(cfg, merged, budget // pools.unit_cost(cfg, merged), 0)
     return cfg, gs, plan
@@ -57,9 +57,10 @@ def test_real_schema_budget_capacity_and_serialization(replay):
     assert plan.kv_cache_tensors[0].size <= budget
     native = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
         cfg, original, budget // 116928)
-    assert native.needs_kv_cache_zeroing
+    # v0.36 resolves the zeroing flag later, across all stages in plan_kv_cache.
+    assert native.has_mixed_precision_kv_cache
     assert not plan.needs_kv_cache_zeroing
-    assert not generate_scheduler_kv_cache_config([plan]).needs_kv_cache_zeroing
+    assert not plan.for_scheduler().needs_kv_cache_zeroing
     assert get_kv_cache_capacity(cfg, plan)[0] > get_kv_cache_capacity(cfg, native)[0]
     for clone in (copy.deepcopy(plan), pickle.loads(pickle.dumps(plan)), replace(plan)):
         assert clone.pool_blocks == plan.pool_blocks
@@ -118,9 +119,9 @@ def test_indexer_receive_cannot_clobber_main_with_a_shared_logical_pool(width):
 
 
 def manager_for(plan, caching=False, pcp=1):
-    scheduler_plan = generate_scheduler_kv_cache_config([plan])
+    scheduler_plan = plan.for_scheduler()
     manager = KVCacheManager(scheduler_plan, 16384, 64, 8,
-        max_in_flight_tokens=16384, enable_caching=caching, pcp_world_size=pcp)
+        max_in_flight_tokens=16384, enable_caching=caching)
     install_independent_pools(manager, scheduler_plan)
     return manager
 
@@ -144,7 +145,7 @@ def test_real_manager_atomic_exhaustion_and_deferred_free():
     assert manager.allocate_slots(request('b', 128), 128) is None
     assert before == [p.get_num_free_blocks() for p in manager.block_pool.pools]
     state_pool.free_blocks(held)
-    blocks = manager.coordinator.pop_blocks_for_free('a')
+    blocks = manager.coordinator.pop_blocks_for_free(req)
     manager.block_pool.free_blocks(reversed(blocks))
     assert manager.block_pool.get_num_free_blocks() == initial
     assert manager.usage == 0
@@ -173,7 +174,6 @@ def test_w4a8_short_requests_fill_batch_when_only_two_full_contexts_fit(active_l
 
 
 def test_pcp8_swa_pool_admits_all_lookahead_slots_for_full_cold_batch():
-    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
 
     cfg, _, old = setup(replay=True)
     cfg.max_in_flight_tokens = 32768
@@ -185,10 +185,12 @@ def test_pcp8_swa_pool_admits_all_lookahead_slots_for_full_cold_batch():
     for group in old.kv_cache_groups:
         specs = {
             name: replace(spec, block_size=32, dcp_sharded=False)
-            if isinstance(spec, SlidingWindowMLASpec) else spec
+            if placement._swa(group) is not None else spec
             for name, spec in placement._specs(group)
         }
-        groups.append(replace(group, kv_cache_spec=type(group.kv_cache_spec).from_specs(specs)))
+        first = next(iter(specs.values()))
+        groups.append(replace(group, kv_cache_specs=specs, block_size=first.block_size,
+                              dcp_sharded=first.dcp_sharded))
     demand = sum(pools.pool_geometry(cfg, groups)[3])
     legacy = pools.materialize(cfg, groups, demand, 0)
     cfg.model_config.quantization = 'hcu_dsv41_ct_w4a8'
@@ -202,10 +204,10 @@ def test_pcp8_swa_pool_admits_all_lookahead_slots_for_full_cold_batch():
     assert plan.kv_cache_tensors[0].size <= demand * cost
     assert get_kv_cache_capacity(cfg, plan)[1] == 1
     def build_manager(case):
-        scheduler_plan = generate_scheduler_kv_cache_config([case])
+        scheduler_plan = case.for_scheduler()
         manager = KVCacheManager(
             scheduler_plan, 1048576, 64, 8,
-            max_in_flight_tokens=32768, enable_caching=False, pcp_world_size=8,
+            max_in_flight_tokens=32768, enable_caching=False,
         )
         install_independent_pools(manager, scheduler_plan)
         return manager
@@ -323,6 +325,7 @@ def scheduler_for(asynchronous, replay, caching=False):
                                   swa_bounded_replay=replay)
     cfg.cache_config.num_gpu_blocks = plan.num_blocks
     cfg.observability_config = ObservabilityConfig()
+    cfg.profiler_config = NS(profiler=None)
     cfg.parallel_config.data_parallel_index = 0
     cfg.model_config.uses_mrope = False
     cfg.model_config.is_encoder_decoder = False
@@ -330,15 +333,16 @@ def scheduler_for(asynchronous, replay, caching=False):
     cfg.model_config.is_diffusion = False
     cfg.model_config.supports_multimodal_inputs = False
     cfg.model_config.return_sampling_mask = False
-    cfg.lora_config = cfg.kv_events_config = cfg.ec_transfer_config = None
+    cfg.lora_config = cfg.ec_events_config = cfg.kv_events_config = cfg.ec_transfer_config = None
     cfg.is_mm_encoder_only = False
     cfg.ec_manager_config = NS(get_encoder_cache_manager_obj=lambda: None)
     cfg.aux_output_config = NS(enabled=False)
     cfg.num_speculative_tokens = cfg.num_lookahead_tokens = cfg.num_hash_lookahead_tokens = 0
+    cfg.num_scheduled_spec_tokens = cfg.num_speculative_tokens
     cfg.use_v2_model_runner = True
     cfg.max_concurrent_batches = 2 if asynchronous else 1
     cls = IndependentAsyncScheduler if asynchronous else IndependentScheduler
-    scheduler = cls(cfg, generate_scheduler_kv_cache_config([plan]), NS(), 64, 8)
+    scheduler = cls(cfg, plan.for_scheduler(), NS(), 64, 8)
     return scheduler
 
 
@@ -390,7 +394,7 @@ def test_async_l3_pages_publish_only_after_successful_load(load_failed):
     scheduler.recompute_kv_load_failures = True
     scheduler.connector = NS(
         update_connector_output=lambda _: None,
-        get_loaded_kv_cache_group_ids=lambda _: scheduler.prefix_replay_group_ids,
+        get_loaded_kv_cache_group_ids_for_prefix=lambda _, end_token: scheduler.prefix_replay_group_ids,
     )
     initial_free = manager.block_pool.get_num_free_blocks()
 
@@ -478,6 +482,7 @@ def test_l3_restores_bounded_replay_window_before_native_scheduler_resumes(local
 
     connector = HcuLayerSplitMooncakeConnector.__new__(HcuLayerSplitMooncakeConnector)
     connector._l3_layout = layout
+    connector._pulls_mamba_state = False
     connector.get_num_new_matched_tokens = l3.lookup
     connector.update_state_after_alloc = l3.load_after_alloc
     connector.build_connector_meta = l3.record_scheduled_forward
@@ -542,11 +547,15 @@ def exact_core_planner(monkeypatch):
     from vllm.v1.engine import core
 
     native = pool_planning._native_plan
-    monkeypatch.setattr(planning, 'get_kv_cache_configs', native)
-    monkeypatch.setattr(core, 'get_kv_cache_configs', native)
+    monkeypatch.setattr(planning, 'plan_kv_cache', native)
+    monkeypatch.setattr(core, 'plan_kv_cache', native)
     pool_planning.install_budget_planner()
-    assert core.get_kv_cache_configs is planning.get_kv_cache_configs is pool_planning._plan
-    return core.get_kv_cache_configs
+    assert core.plan_kv_cache is planning.plan_kv_cache is pool_planning._plan
+    def worker_plans(*args):
+        scheduler, workers = core.plan_kv_cache(*args)
+        assert scheduler.num_blocks == workers[0].num_blocks and not scheduler.kv_cache_tensors
+        return workers
+    return worker_plans
 
 
 @pytest.mark.parametrize('override', [None, 1540])
@@ -555,9 +564,9 @@ def test_core_planning_cross_rank_minimum_and_override(override, exact_core_plan
     cfg, _, plan = setup()
     cfg.cache_config.num_gpu_blocks_override = override
     groups = plan.kv_cache_groups
-    specs = {n: s for g in groups for n, s in placement._specs(g)}
+    specs = layer_configs(groups)
     budgets = [256 * 1024**2 + i * 1024**2 for i in range(8)]
-    with patch('vllm.v1.core.kv_cache_config_builder.get_kv_cache_config_builder',
+    with patch('vllm.v1.core.kv_cache_planning.get_kv_cache_config_builder',
                return_value=pools.IndependentDSACacheBuilder()):
         groups = get_global_kv_cache_groups(cfg, [specs] * 8)
         assert len(groups) == 3
@@ -575,12 +584,12 @@ def test_core_planning_cross_rank_minimum_and_override(override, exact_core_plan
 def test_compressor_reserve_is_charged_once_against_the_pcp8_budget(exact_core_planner):
     cfg, _, plan = setup()
     groups = plan.kv_cache_groups
-    specs = {n: s for g in groups for n, s in placement._specs(g)}
+    specs = layer_configs(groups)
     budget = 4 * 1024**3
     units = sum(plan.pool_demands)
     assert pools.materialize(cfg, groups, 55 * units, 0).kv_cache_tensors[0].size == 4215717888
     budgets = [budget + rank * 1024**2 for rank in range(8)]
-    with patch('vllm.v1.core.kv_cache_config_builder.get_kv_cache_config_builder',
+    with patch('vllm.v1.core.kv_cache_planning.get_kv_cache_config_builder',
                return_value=pools.IndependentDSACacheBuilder()):
         plans = exact_core_planner(cfg, [specs] * 8, budgets, groups)
     assert {result.num_blocks for result in plans} == {56 * units}
@@ -606,7 +615,7 @@ def test_compressor_slots_use_budget_left_after_full_context_bundles(
     budget = sizing.with_compressor_slot_floor(groups, affordable_slots).layout(bundles).total_bytes
     assert sizing.blocks_for_budget(budget) == bundles * sizing.units
 
-    with patch('vllm.v1.core.kv_cache_config_builder.get_kv_cache_config_builder',
+    with patch('vllm.v1.core.kv_cache_planning.get_kv_cache_config_builder',
                return_value=pools.IndependentDSACacheBuilder()):
         plans = exact_core_planner(cfg, [specs] * 8,
                                    [budget + rank * 1024**2 for rank in range(8)], groups)
@@ -630,9 +639,9 @@ def test_core_auto_fit_fits_actual_backing(exact_core_planner):
     cfg.model_config.original_max_model_len = -1
     cfg.device_config = NS(device_type='cpu')
     groups = plan.kv_cache_groups
-    specs = {n: s for g in groups for n, s in placement._specs(g)}
+    specs = layer_configs(groups)
     budget = 40 * 1024**2
-    with patch('vllm.v1.core.kv_cache_config_builder.get_kv_cache_config_builder',
+    with patch('vllm.v1.core.kv_cache_planning.get_kv_cache_config_builder',
                return_value=pools.IndependentDSACacheBuilder()):
         result, = exact_core_planner(cfg, [specs], [budget], groups)
     assert 0 < cfg.model_config.max_model_len < 16384
@@ -659,7 +668,7 @@ def test_reject_global_id_jit_warmup_and_mixed_precision_pool():
         pools.materialize(cfg, plan.kv_cache_groups, plan.num_blocks, 0)
     cfg.kernel_config.enable_jit_warmup = False
     groups = copy.deepcopy(plan.kv_cache_groups)
-    specs = groups[1].kv_cache_spec.kv_cache_specs
+    specs = groups[1].kv_cache_specs
     name = next(iter(specs))
     specs[name] = replace(specs[name], dtype=torch.int8)
     with pytest.raises(ValueError, match='mixed precisions'):
@@ -740,7 +749,7 @@ def test_pd_different_groups_native_byte_transfer():
 
 def _bounded_pool_case(length, draft):
     from test_dspark_pcp import dspark_config
-    from vllm.v1.kv_cache_interface import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+    from dsa_cache_fixtures import draft_group
 
     cfg = dspark_config()
     cfg.additional_config = {'hcu_layer_split': {'enabled': True}}
@@ -754,25 +763,22 @@ def _bounded_pool_case(length, draft):
         cfg.num_prefill_lookahead_tokens = 0
     groups = pools.merge_swa_groups(real_groups())
     if draft:
-        swa = next(s for g in groups for name, s in placement._specs(g)
-                   if name.endswith('.swa_cache'))
-        specs = {f'model.layers.{i}.attn.swa_cache': replace(
-            swa, is_draft=True, extra_retained_tokens=5) for i in range(40, 43)}
-        groups.append(KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs.from_specs(specs),
-                                      is_eagle_group=True))
+        groups.append(draft_group(groups, [f'model.layers.{i}.attn.swa_cache' for i in range(40, 43)]))
     return cfg, groups
 
 
 def _budget_plans(cfg, groups, budgets):
     from vllm.v1.core import kv_cache_planning as planning
-    specs = {n: s for group in groups for n, s in placement._specs(group)}
+    specs = layer_configs(groups)
     placement.builder_for_config(cfg)
-    with patch('vllm.v1.core.kv_cache_config_builder.get_kv_cache_config_builder',
+    with patch('vllm.v1.core.kv_cache_planning.get_kv_cache_config_builder',
                return_value=pools.IndependentDSACacheBuilder()):
-        return planning.get_kv_cache_configs(
-            vllm_config=cfg, kv_cache_specs=[specs] * len(budgets),
+        scheduler, workers = planning.plan_kv_cache(
+            vllm_config=cfg, layer_configs=[specs] * len(budgets),
             available_memory=budgets, global_kv_cache_groups=groups,
         )
+        assert scheduler.pool_blocks == workers[0].pool_blocks and not scheduler.kv_cache_tensors
+        return workers
 
 
 @pytest.mark.parametrize('draft', [False, True])
@@ -802,11 +808,11 @@ def test_engine_uses_exact_plan_through_platform_builder(monkeypatch):
 
     cfg, fixture = _bounded_pool_case(16384, True)
     cfg.speculative_config.use_eagle_block_drop = lambda: False  # DSpark retains the block.
-    specs = {name: spec for group in fixture for name, spec in placement._specs(group)}
+    specs = layer_configs(fixture)
     monkeypatch.setattr(current_platform, 'get_kv_cache_config_builder_cls', placement.builder_for_config)
     groups = engine.get_global_kv_cache_groups(cfg, [specs] * 2)
     budget = 8 * 1024**3
-    a, b = engine.get_kv_cache_configs(cfg, [specs] * 2, [budget * 2, budget], groups)
+    scheduler, (a, b) = engine.plan_kv_cache(cfg, [specs] * 2, [budget * 2, budget], groups)
     assert a.pool_blocks == b.pool_blocks
     assert a.kv_cache_tensors[0].size <= budget
     bigger = pools.materialize(cfg, groups, b.num_blocks + sum(b.pool_demands), 0)
@@ -853,7 +859,7 @@ def test_small_budget_swa_broadcast_prefill_then_decode(monkeypatch):
     cfg, groups = _bounded_pool_case(256, True)
     units = sum(pools.pool_geometry(cfg, groups)[3])
     plan = pools.materialize(cfg, groups, units, rank=0)
-    name = next(n for g in groups if not g.is_eagle_group for n in g.layer_names
+    name = next(n for g in groups if not isinstance(g, placement.DraftCacheGroup) for n in g.layer_names
                 if n.endswith('.swa_cache'))
     rank = (runtime.swa_cache_owner_rank(name, 8) + 1) % 8
     local = pools.localize(cfg, plan, rank)

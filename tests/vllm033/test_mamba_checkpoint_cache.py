@@ -14,11 +14,12 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     MambaSpec,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.request import Request
 
 from hcu_vllm_das import mamba_checkpoint_cache as cache_fix
@@ -26,7 +27,7 @@ from hcu_vllm_das import mamba_checkpoint_cache as cache_fix
 
 @pytest.fixture(autouse=True)
 def _activate_contract():
-    cache_fix.apply_all()
+    cache_fix.apply_scheduler()
     init_none_hash(sha256)
 
 
@@ -42,16 +43,16 @@ def _request(name: str, tokens: list[int]) -> Request:
 
 def _manager(speculative: int = 0, checkpoints: int = 1, mamba_groups: int = 1):
     specs = [
-        FullAttentionSpec(
+        FullAttentionManager.layer_config(AttentionSpec(
             block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
-        )
+        ))
     ]
     specs.extend(
-        MambaSpec(
+        MambaManager.layer_config(MambaSpec(
             block_size=64,
             shapes=((1, 1),),
             dtypes=(torch.float32,),
-            mamba_cache_mode="align",
+        ), enable_prefix_caching=True,
             num_speculative_blocks=speculative,
             num_prefill_checkpoint_blocks=checkpoints,
             prefill_checkpoint_alignment=16 if checkpoints else None,
@@ -62,13 +63,14 @@ def _manager(speculative: int = 0, checkpoints: int = 1, mamba_groups: int = 1):
         num_blocks=128,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec([f"layer{i}"], spec) for i, spec in enumerate(specs)
+            KVCacheGroup.from_layers({f"layer{i}": spec}) for i, spec in enumerate(specs)
         ],
     )
     return KVCacheManager(
         config,
         max_model_len=8192,
         enable_caching=True,
+        enable_mamba_shared_prefix_checkpoint=True,
         scheduler_block_size=64,
         hash_block_size=16,
     )
@@ -92,6 +94,9 @@ def test_mid_block_resume_never_publishes_a_false_boundary(
     if source == "local":
         owner = _request("owner", list(range(100)))
         assert manager.allocate_slots(owner, 100) is not None
+        # Drain the detached state before freeing the request, as the scheduler does.
+        _, retained = manager.take_mamba_prefill_checkpoints()
+        manager.block_pool.free_blocks(retained)
         manager.free(owner)
         manager.new_step_starts()
     manager.take_boundary_state_offloads()
@@ -116,33 +121,41 @@ def test_mid_block_resume_never_publishes_a_false_boundary(
     mamba = manager.coordinator.single_type_managers[1]
     resumed = manager.get_blocks(request.request_id).blocks[1][1]
     assert resumed.block_hash_num_tokens != 128
-    assert manager.block_pool.get_cached_block(request.block_hashes[7], [1]) is None
+    at_boundary = manager.block_pool.get_cached_block(request.block_hashes[7], [1])
     offloads = manager.take_boundary_state_offloads().get(request.request_id, [])
     assert (1, resumed.block_id, 128) not in offloads
 
+    pending, retained = manager.take_mamba_prefill_checkpoints()
+    # Dense retention may legitimately publish an intermediate 128-token
+    # checkpoint. It must be the detached output, never the 96-token input.
+    expected_boundary = not is_final_chunk and retention_interval is None and chunk_end < 193
+    if expected_boundary:
+        assert at_boundary is not None and len(at_boundary) == 1
+        assert pending[1][request.request_id] == (32, at_boundary[0].block_id)
+        assert at_boundary[0].block_id != resumed.block_id
+    else:
+        assert at_boundary is None
     if is_final_chunk:
-        position, index = mamba._checkpoints[request.request_id]
-        checkpoint = manager.get_blocks(request.request_id).blocks[1][index]
-        assert checkpoint.block_hash_num_tokens == position
-    elif request.request_id in mamba._checkpoints:
-        # Under dense retention (retention_interval=None), Core checks
-        # prefill_end=0 and may reserve a transient checkpoint; verify its
-        # slot is never falsely cached at a full-block boundary either.
-        position, index = mamba._checkpoints[request.request_id]
-        checkpoint = manager.get_blocks(request.request_id).blocks[1][index]
-        assert checkpoint.block_hash_num_tokens in (None, position)
+        offset, block_id = pending[1][request.request_id]
+        assert offset == (chunk_end - 1) // 16 * 16 - 96
+        assert block_id != resumed.block_id
+        assert len(retained) == 1 and retained[0].block_id == block_id
+        assert retained[0].block_hash_num_tokens == offset + 96
+    for block in retained:
+        assert block.block_id != resumed.block_id
+    manager.block_pool.free_blocks(retained)
 
     manager.free(request)
     manager.new_step_starts()
 
     probe = _request("probe", list(range(128)) + [999] * 16)
-    assert manager.get_computed_blocks(probe)[1] == (96 if source == "local" else 0)
+    expected_hit = 128 if expected_boundary else (96 if source == "local" else 0)
+    assert manager.get_computed_blocks(probe)[1] == expected_hit
     assert all(
         request.request_id not in state
         for state in (
             mamba._mid_block_states,
-            mamba._req_chunk_ranges,
-            mamba._checkpoints,
+            mamba._pending_prefill_checkpoints,
         )
     )
 
@@ -151,23 +164,32 @@ def test_mid_block_resume_never_publishes_a_false_boundary(
 def test_mtp_publishes_the_slot_reserved_at_allocation(published_tokens):
     manager = _manager(speculative=3, mamba_groups=2)
     request = _request("mtp", list(range(192)))
-    assert manager.allocate_slots(request, 192, delay_cache_blocks=True) is not None
+    assert manager.allocate_slots(request, 192, delay_cache_blocks=False) is not None
     for mamba in manager.coordinator.single_type_managers[1:]:
-        assert mamba._checkpoints[request.request_id] == (176, 1)
+        offset, block = mamba._pending_prefill_checkpoints[request.request_id]
+        assert offset == 176 and block not in mamba.req_to_blocks[request.request_id]
     # Publication count may include speculative tokens across a block edge.
     manager.cache_blocks(request, published_tokens)
     for mamba in manager.coordinator.single_type_managers[1:]:
         blocks = mamba.req_to_blocks[request.request_id]
-        assert blocks[1].block_hash_num_tokens == 176
-        assert blocks[2].block_hash_num_tokens != 176
+        assert all(b.block_hash_num_tokens != 176 for b in blocks)
+        assert mamba._pending_prefill_checkpoints[request.request_id][1].block_hash_num_tokens == 176
+
+
+def test_pending_external_read_does_not_publish_a_checkpoint():
+    manager = _manager(speculative=3)
+    req = _request("waiting", list(range(192)))
+    assert manager.allocate_slots(req, 192, delay_cache_blocks=True) is not None
+    assert manager.take_mamba_prefill_checkpoints() == ({}, [])
 
 
 def test_admission_probe_does_not_replace_a_pending_checkpoint():
     manager = _manager(speculative=3)
     request = _request("probe", list(range(150)))
-    assert manager.allocate_slots(request, 150, delay_cache_blocks=True) is not None
+    assert manager.allocate_slots(request, 150, delay_cache_blocks=False) is not None
     mamba = manager.coordinator.single_type_managers[1]
-    before = [dict(mamba._checkpoints), dict(mamba._req_chunk_ranges)]
+    before = dict(mamba._pending_prefill_checkpoints)
+    assert before[request.request_id][0] == 144
     mamba.get_num_blocks_to_allocate(
         request.request_id,
         233,
@@ -178,7 +200,7 @@ def test_admission_probe_does_not_replace_a_pending_checkpoint():
         apply_admission_cap=True,
         prefill_end=230,
     )
-    assert before == [mamba._checkpoints, mamba._req_chunk_ranges]
+    assert before == mamba._pending_prefill_checkpoints
 
 
 @pytest.mark.parametrize(
@@ -187,8 +209,8 @@ def test_admission_probe_does_not_replace_a_pending_checkpoint():
         (96, 150, 144, 16, True),
         (96, 192, 176, 16, True),
         (96, 230, 224, 16, True),
-        (128, 150, 144, 16, False),
-        (0, 63, 48, 16, False),
+        (128, 150, 144, 16, True),
+        (0, 63, 48, 16, True),
         (97, 150, 144, 16, False),
         (96, 150, 144, None, False),
         (96, 150, 150, 16, False),
@@ -198,16 +220,16 @@ def test_admission_probe_does_not_replace_a_pending_checkpoint():
 def test_checkpoint_validation_and_core_consumer_sync(
     start, end, position, alignment, expected
 ):
-    from vllm.model_executor.layers.mamba import checkpoint as core_ckpt
+    from vllm.v1.core import single_type_kv_cache_manager as core_ckpt
     from vllm.v1.kv_cache_interface import is_mamba_prefill_checkpoint_valid
 
     assert (
-        is_mamba_prefill_checkpoint_valid(start, end, position, 16, 64, alignment)
+        is_mamba_prefill_checkpoint_valid(start, end, position, 16, alignment)
         is expected
     )
     assert (
         core_ckpt.is_mamba_prefill_checkpoint_valid(
-            start, end, position, 16, 64, alignment
+            start, end, position, 16, alignment
         )
         is expected
     )
@@ -246,39 +268,37 @@ def test_long_resume_preserves_budget_and_required_boundaries(
     assert result <= budget
 
 
-def test_adapters_are_idempotent():
-    assert cache_fix.apply_all() == (False, False, False)
+def test_checkpoint_manager_preserves_upstream_implementation():
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+    assert MambaManager.prepare_prefill_checkpoint.__module__ == MambaManager.__module__
+    assert not cache_fix.apply_scheduler()
 
 
 def test_scheduler_adapter_rejects_an_unknown_stop_condition():
     class ChangedScheduler:
         def _mamba_block_aligned_split(
-            self,
-            request,
-            num_new_tokens,
-            num_new_local_computed_tokens=0,
-            num_external_computed_tokens=0,
+            self, request, num_new_tokens,
+            num_new_local_computed_tokens=0, num_external_computed_tokens=0,
         ):
             return num_new_tokens
 
     module = ModuleType(cache_fix.SCHEDULER_MODULE)
     module.Scheduler = ChangedScheduler
-    with pytest.raises(
-        cache_fix.MambaCheckpointCompatibilityError, match="one resumed-block stop"
-    ):
+    with pytest.raises(cache_fix.MambaCheckpointCompatibilityError, match="one resumed-block stop"):
         cache_fix.apply_scheduler(module)
 
 
 def _uniform_128_manager(num_blocks: int, speculative: int = 0):
     specs = [
-        FullAttentionSpec(
+        FullAttentionManager.layer_config(AttentionSpec(
             block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float32
-        ),
-        MambaSpec(
+        )),
+        MambaManager.layer_config(MambaSpec(
             block_size=128,
             shapes=((1, 1),),
             dtypes=(torch.float32,),
-            mamba_cache_mode="align",
+        ), enable_prefix_caching=True,
             num_speculative_blocks=speculative,
             num_prefill_checkpoint_blocks=1,
             prefill_checkpoint_alignment=64,
@@ -288,13 +308,14 @@ def _uniform_128_manager(num_blocks: int, speculative: int = 0):
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec([f"layer{i}"], spec) for i, spec in enumerate(specs)
+            KVCacheGroup.from_layers({f"layer{i}": spec}) for i, spec in enumerate(specs)
         ],
     )
     return KVCacheManager(
         config,
         max_model_len=8192,
         enable_caching=True,
+        enable_mamba_shared_prefix_checkpoint=True,
         scheduler_block_size=128,
         hash_block_size=64,
     )
@@ -365,7 +386,7 @@ def test_sync_external_prefix_cross_block_reserves_initial_and_running_blocks():
             num_new_computed_tokens=0,
             new_computed_blocks=None,
             num_external_computed_tokens=64,
-            delay_cache_blocks=True,
+            delay_cache_blocks=False,
         )
         is not None
     )
@@ -402,15 +423,18 @@ def test_sync_external_prefix_cross_block_reserves_initial_and_running_blocks():
 
 
 @pytest.mark.parametrize("local_tokens", [0, 128])
-@pytest.mark.parametrize("free_blocks", [4, 5])
+@pytest.mark.parametrize("free_blocks", [4, 5, 6])
 @pytest.mark.parametrize("full_sequence_must_fit", [False, True])
-def test_sync_external_prefix_reused_checkpoint_column_no_overcount(
+def test_sync_external_prefix_detached_checkpoint_admission(
     local_tokens, free_blocks, full_sequence_must_fit
 ):
     manager = _uniform_128_manager(num_blocks=free_blocks + 1)
     if local_tokens:
         owner = _request_64("owner", list(range(129)))
         assert manager.allocate_slots(owner, 129) is not None
+        # Drain the detached state before freeing the request, as the scheduler does.
+        _, retained = manager.take_mamba_prefill_checkpoints()
+        manager.block_pool.free_blocks(retained)
         manager.free(owner)
         manager.new_step_starts()
 
@@ -426,18 +450,22 @@ def test_sync_external_prefix_reused_checkpoint_column_no_overcount(
         num_external_computed_tokens=192 - hit,
         full_sequence_must_fit=full_sequence_must_fit,
     )
-    if free_blocks == 4:
+    # Three FA blocks, two Mamba states and an independently held checkpoint.
+    if free_blocks < 6:
         assert result is None
         assert manager.block_pool.get_num_free_blocks() == free_blocks
     else:
         assert result is not None
         assert manager.block_pool.get_num_free_blocks() == 0
         mamba = manager.coordinator.single_type_managers[1]
-        assert mamba._checkpoints[request.request_id] == (256, 1)
+        offset, block = mamba._pending_prefill_checkpoints[request.request_id]
+        assert offset == 64 and block.block_hash_num_tokens == 256
 
 
-@pytest.mark.parametrize("total_tokens, expected", [(128, 4), (192, 2)])
+@pytest.mark.parametrize("total_tokens, expected", [(128, 4), (192, 3)])
 def test_mixed_prefix_only_reserves_cow_for_a_touched_partial_hit(total_tokens, expected):
+    # Both spans include a separately allocated checkpoint. Only the first
+    # also needs copy-on-write for the partially cached input block.
     manager = _uniform_128_manager(num_blocks=8)
     mamba = manager.coordinator.single_type_managers[1]
     partial = SimpleNamespace(block_hash=None, ref_cnt=0, is_null=False)

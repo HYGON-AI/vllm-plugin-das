@@ -80,7 +80,7 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
             consumer._build_pull_metadata = lambda pulls, include_layout: m.core.MooncakeXferMetadata(
                 'localhost', 1, 1, 0, {'old': ('t', tables)}, [123], [64], [64],
                 registered_layer_names=['layer'], registered_layer_indices=[], registered_group_indices=[0])
-        meta = m.core.PullReqMeta('old', 't', tables, 'p', '', pull_tasks_count=1)
+        meta = m.OwnerPullReqMeta('old', 't', tables, 'p', '', pull_tasks_count=1)
         await record_sender_pages(producer, t=[])
         await record_sender_pages(producer, t=[[1]])
         producer.sender_loop = loop = asyncio.get_running_loop()
@@ -188,7 +188,7 @@ def test_timeout_fences_actual_scheduler_page_reuse(cpu_sender, monkeypatch, pha
                 else:
                     await recv
                 assert consumer._failed_recv_reqs.get_nowait() == 'old'
-                output = KVConnectorOutput(finished_recving=await consumer.fetch_finished_recving_reqs())
+                output = KVConnectorOutput(finished_recving=consumer.get_finished()[1])
                 assert output.finished_recving == {'old'}
                 scheduler._update_from_kv_xfer_finished(output)
                 assert manager.allocate_slots(new, 128) is not None
@@ -231,7 +231,7 @@ def test_seven_peer_outcomes_cannot_unblock_scheduler(monkeypatch, recompute):
         scheduler.add_request(req)
         req.status = RequestStatus.WAITING_FOR_REMOTE_KVS
         req.num_computed_tokens = 64
-        pull = m.core.PullReqMeta('d', 'x', [[1]], 'p', '', pull_tasks_count=8)
+        pull = m.OwnerPullReqMeta('d', 'x', [[1]], 'p', '', pull_tasks_count=8)
         consumer._encoder = msgspec.msgpack.Encoder()
         consumer._xfer_resp_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferResponse)
         consumer._build_pull_metadata = lambda *a, **kw: ['layout']
@@ -373,9 +373,10 @@ def test_listener_binds_open_before_sender_dequeue(cpu_sender, order):
                 if order != 'keep_old':
                     if order == 'expire_then_reuse':
                         p.reqs_need_send['t'].expire_time = 0
+                        p._expire_sends()
                     else:
                         await publish('new', 2)
-                    assert await p.fetch_finished_sending_reqs() == {'old'}
+                    assert (p.get_finished()[0] or set()) == {'old'}
                 await m.fence.send(peer, 'commit', p.engine_id, offer.ticket, raw)
                 frame = await m.fence.reply(peer, offer.ticket)
                 assert frame.state == 'result'
@@ -385,11 +386,11 @@ def test_listener_binds_open_before_sender_dequeue(cpu_sender, order):
                 await p.sender_worker_queue.join()
                 assert not p._early_seeded_releases and not p._grants.release_origins
                 if order == 'keep_old':
-                    assert await p.fetch_finished_sending_reqs() == {'old'}
+                    assert (p.get_finished()[0] or set()) == {'old'}
                 else:
                     if order == 'expire_then_reuse':
                         await publish('new', 2)
-                    assert not await p.fetch_finished_sending_reqs()
+                    assert not (p.get_finished()[0] or set())
                     assert p.reqs_need_send['t'].local_block_ids == [[2]]
             finally:
                 listener.cancel()
@@ -460,10 +461,10 @@ def test_release_origin_survives_reopen(cpu_sender, monkeypatch, case):
         if case.startswith('lost'):
             monkeypatch.setattr(m.fence.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', 1)
 
-        release = m.core.PullReqMeta('release', 't', [], 'p', '', pull_tasks_count=1)
+        release = m.OwnerPullReqMeta('release', 't', [], 'p', '', pull_tasks_count=1)
         pulls = {'release': release}
         if case.startswith('mixed'):
-            pulls['write'] = m.core.PullReqMeta('write', 'xfer-seeded-missing', [[7]], 'p', '', pull_tasks_count=1)
+            pulls['write'] = m.OwnerPullReqMeta('write', 'xfer-seeded-missing', [[7]], 'p', '', pull_tasks_count=1)
         ctx = d.async_zmq_ctx = zmq.asyncio.Context()
         with ctx, ctx.socket(zmq.ROUTER) as router:
             port = router.bind_to_random_port('tcp://127.0.0.1')
@@ -490,7 +491,7 @@ def test_release_origin_survives_reopen(cpu_sender, monkeypatch, case):
                 if case == 'first_after_wake':
                     await process('commit')
                     await receive
-                    assert await p.fetch_finished_sending_reqs() == {'old'}
+                    assert (p.get_finished()[0] or set()) == {'old'}
                     assert not p.reqs_need_send and not release.failed
                     return
                 if split:
@@ -500,9 +501,10 @@ def test_release_origin_survives_reopen(cpu_sender, monkeypatch, case):
                 wake()
                 if case == 'refused_before_alloc':
                     p.reqs_need_send['t'].expire_time = 0
+                    p._expire_sends()
                 else:
                     await publish('new', 2)
-                assert await p.fetch_finished_sending_reqs() == (set() if split else {'old'})
+                assert (p.get_finished()[0] or set()) == (set() if split else {'old'})
                 retry = await process('open')
                 assert first.release_id and retry.release_id == first.release_id
                 assert not first.release_retry and retry.release_retry
@@ -512,7 +514,7 @@ def test_release_origin_survives_reopen(cpu_sender, monkeypatch, case):
                 assert release.pull_tasks_count == 0 and release.failed == (case == 'lost_open')
                 if case == 'refused_before_alloc':
                     await publish('new', 2)
-                assert not await p.fetch_finished_sending_reqs()
+                assert not (p.get_finished()[0] or set())
                 assert p.reqs_need_send['t'].local_block_ids == [[2]]
                 assert not p._grants.release_origins and not p._early_seeded_releases
             finally:
@@ -585,18 +587,18 @@ def test_release_ticket_does_not_follow_reused_transfer_id(cpu_sender, timing, m
             if timing.startswith('anonymous'):
                 w._settle_payload(pending, 'waiting')
             if timing == 'after_publish':
-                assert await w.fetch_finished_sending_reqs() == {'p-t'}
+                assert (w.get_finished()[0] or set()) == {'p-t'}
             if timing == 'after_allocation':
                 await commit()
             meta.reqs_to_send['new'] = ('t', [[2]])
             await w.record_send_reqs(meta)
             if timing == 'after_publish':
                 await commit()
-            assert not await w.fetch_finished_sending_reqs()
+            assert not (w.get_finished()[0] or set())
             assert w.reqs_need_send['t'].local_block_ids == [[2]]
             assert not w._grants.live and not w._registration.active
             assert w._classify_pull({'fresh': ('t', [])}, set()) == (['fresh'], [], [])
-            assert await w.fetch_finished_sending_reqs() == {'new'}
+            assert (w.get_finished()[0] or set()) == {'new'}
 
     asyncio.run(asyncio.wait_for(run(), 5))
 
@@ -613,6 +615,9 @@ def test_owner_grants_after_sleep_wake(cpu_sender, monkeypatch, owns_memory, unr
         w._kv_data_lens = [4096] if owns_memory else []
         w._kv_unregistered = False
         w.engine = Mock()
+        w.engine.initialize.return_value = 0
+        w.transfer_backend = m.core.TransferEngineBackend(
+            engine_cls=lambda: w.engine, hostname='127.0.0.1', protocol='tcp', device_name='')
         w.engine.batch_unregister_memory.return_value = 0
         w.engine.batch_register_memory.return_value = 0
         w._xfer_meta_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferMetadata)
@@ -741,6 +746,9 @@ def test_failed_sleep_and_wake_preserve_grant_fence(cpu_sender):
     w.seen_base_addresses, w._kv_data_lens = [123], [4096]
     w._kv_unregistered = False
     w.engine = Mock()
+    w.engine.initialize.return_value = 0
+    w.transfer_backend = m.core.TransferEngineBackend(
+        engine_cls=lambda: w.engine, hostname='127.0.0.1', protocol='tcp', device_name='')
     w.engine.batch_unregister_memory.return_value = 0
     w.engine.batch_register_memory.side_effect = [1, 0]
 
@@ -769,6 +777,9 @@ def test_unregister_exception_cannot_reopen_grants_after_shutdown(cpu_sender, pu
     w.seen_base_addresses, w._kv_data_lens = [123], [4096]
     w._kv_unregistered = False
     w.engine = Mock()
+    w.engine.initialize.return_value = 0
+    w.transfer_backend = m.core.TransferEngineBackend(
+        engine_cls=lambda: w.engine, hostname='127.0.0.1', protocol='tcp', device_name='')
     w.engine.batch_unregister_memory.side_effect = [OSError('transport lost'), 0]
 
     async def fail_then_shutdown():
@@ -822,10 +833,10 @@ def test_cleanup_retries_only_before_commit(monkeypatch, mixed, fault):
         if fault == 'open_silent':
             timeout = 0.4
             monkeypatch.setattr(m.fence.envs, 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT', timeout)
-        pull = m.core.PullReqMeta('release', 't', [], 'p', '', pull_tasks_count=1)
+        pull = m.OwnerPullReqMeta('release', 't', [], 'p', '', pull_tasks_count=1)
         pulls = {'release': pull}
         if mixed:
-            pulls['data'] = m.core.PullReqMeta('data', 'x', [[2]], 'p', '', pull_tasks_count=1)
+            pulls['data'] = m.OwnerPullReqMeta('data', 'x', [[2]], 'p', '', pull_tasks_count=1)
         worker._encoder = msgspec.msgpack.Encoder()
         worker._xfer_resp_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferResponse)
         operations, commits, layouts = [], [], []
@@ -944,7 +955,7 @@ def test_only_submitted_request_keeps_pages_after_uncertain_write(cpu_sender, mo
             [region(115)], m.PeerRegions([region(440)], 1), None)
         w._cache_page_count = lambda name: 4
         w._get_sender_transfer_plan = lambda **kwargs: (True, 0, 0, 8)
-        w.kv_cache_config.transfer_groups = [SimpleNamespace(kv_cache_spec=None)]
+        w.kv_cache_config.transfer_groups = [SimpleNamespace(kv_cache_specs={'layer': None})]
 
         def fail_write(remote, src, dst, sizes):
             assert (src, dst, sizes) == ([123], [456], [8])
@@ -967,7 +978,8 @@ def test_only_submitted_request_keeps_pages_after_uncertain_write(cpu_sender, mo
             w._request_release(w.reqs_need_send['bad'])
             w._request_release(w.reqs_need_send['writer'])
             w.reqs_need_send['writer'].expire_time = 0
-            assert await w.fetch_finished_sending_reqs() == {'p-bad', 'p-noop'}
+            w._expire_sends()
+            assert (w.get_finished()[0] or set()) == {'p-bad', 'p-noop'}
             assert w.reqs_need_send['writer'].sending == w._reserved_pull_count == 1
             assert not w._waiting_for_publication
             # Shutdown cannot certify a failed write or discard its read pin.
@@ -987,7 +999,7 @@ def test_only_submitted_request_keeps_pages_after_uncertain_write(cpu_sender, mo
             d._encoder = w._encoder
             d._xfer_resp_decoder = msgspec.msgpack.Decoder(m.core.MooncakeXferResponse)
             d._build_pull_metadata = lambda *_a, **_kw: meta
-            pulls = {r: m.core.PullReqMeta(r, r, [[2]], 'p', '', pull_tasks_count=1) for r in reqs}
+            pulls = {r: m.OwnerPullReqMeta(r, r, [[2]], 'p', '', pull_tasks_count=1) for r in reqs}
             initial = [m.fence.Reply('issued', ticket)]
             if not drop_results:
                 initial.extend(frames)
@@ -1066,9 +1078,9 @@ def test_full_grant_table_retries_release_only_until_admitted(cpu_sender, monkey
         monkeypatch.setattr(m.fence, 'dealer', lambda *_: nullcontext(None))
         monkeypatch.setattr(m.fence, 'send', send)
         monkeypatch.setattr(m.fence, 'reply', reply)
-        pulls = {'release': m.core.PullReqMeta('release', 'cleanup', [], 'p', '', pull_tasks_count=1)}
+        pulls = {'release': m.OwnerPullReqMeta('release', 'cleanup', [], 'p', '', pull_tasks_count=1)}
         if mixed:
-            pulls['data'] = m.core.PullReqMeta('data', 'other', [[2]], 'p', '', pull_tasks_count=1)
+            pulls['data'] = m.OwnerPullReqMeta('data', 'other', [[2]], 'p', '', pull_tasks_count=1)
         job = asyncio.create_task(m.fence.receive(d, 'owner', pulls.copy()))
         try:
             if not cleanup_slots:
@@ -1085,7 +1097,7 @@ def test_full_grant_table_retries_release_only_until_admitted(cpu_sender, monkey
                 assert full in p._grants.live
                 p._grants.cancel(full)
             assert commits == [{'release': ('cleanup', [])}]
-            assert await p.fetch_finished_sending_reqs() == {'p-cleanup'}
+            assert (p.get_finished()[0] or set()) == {'p-cleanup'}
             assert not pulls['release'].failed and pulls['release'].pull_tasks_count == 0
             assert not p._grants.live and not d._registration.active
         finally:
@@ -1142,7 +1154,11 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
             unregistered.extend(ptrs)
             return 0
 
-        consumer.engine = SimpleNamespace(batch_unregister_memory=unregister)
+        consumer._kv_data_lens = [4096]
+        consumer.transfer_backend = m.core.TransferEngineBackend(
+            engine_cls=lambda: SimpleNamespace(initialize=lambda *_: 0, get_rpc_port=lambda: 1234,
+                                               batch_unregister_memory=unregister),
+            hostname='127.0.0.1', protocol='tcp', device_name='')
         mixed = scenario == 'mixed_intent_capacity'
         retry_deadline = scenario.startswith('retry_')
         full = scenario.endswith('intent_capacity') or retry_deadline
@@ -1195,11 +1211,11 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
             await record_sender_pages(producer, **{tid: [], 'data': []})
             await record_sender_pages(producer, **{tid: [[1]], 'data': [[1]]})
             producer._write_ready = lambda *args: writes.append(args)
-        pull = m.core.PullReqMeta('release', tid, [], 'p', '', pull_tasks_count=1)
+        pull = m.OwnerPullReqMeta('release', tid, [], 'p', '', pull_tasks_count=1)
         server = asyncio.create_task(serve())
         pulls = {} if payload_only else {'release': pull}
         if mixed or payload_only or producer_reregisters or scenario == 'lost_first_open_mixed':
-            pulls['data'] = m.core.PullReqMeta('data', 'data', [[2]], 'p', '', pull_tasks_count=1)
+            pulls['data'] = m.OwnerPullReqMeta('data', 'data', [[2]], 'p', '', pull_tasks_count=1)
         receive = asyncio.create_task(m.fence.receive(consumer, endpoint, pulls.copy()))
         try:
             if lost_open:
@@ -1213,7 +1229,7 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
                 assert not pull.failed and pull.pull_tasks_count == 0
                 await record_sender_pages(producer, **{tid: []})
                 await record_sender_pages(producer, **{tid: [[1]]})
-                assert await producer.fetch_finished_sending_reqs() == {'p-' + tid}
+                assert (producer.get_finished()[0] or set()) == {'p-' + tid}
                 assert tid not in producer.reqs_need_send
                 return
             if producer_reregisters:
@@ -1225,8 +1241,8 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
                 assert consumer._failed_recv_reqs.get_nowait() == 'data'
                 assert pull.pull_tasks_count == 0 and not pull.failed
                 assert 'data' in producer.reqs_need_send and not writes
-                assert await producer.fetch_finished_sending_reqs() == {'p-' + tid}
-                assert not await producer.fetch_finished_sending_reqs()
+                assert (producer.get_finished()[0] or set()) == {'p-' + tid}
+                assert not (producer.get_finished()[0] or set())
                 assert not producer._grants.live
                 return
             if retry_deadline:
@@ -1285,7 +1301,7 @@ def test_cleanup_when_intent_table_is_full_or_registration_closes(cpu_sender, mo
             await record_sender_pages(producer, **{tid: []})
             assert tid not in producer._early_seeded_releases
             await record_sender_pages(producer, **{tid: [[1]]})
-            assert await producer.fetch_finished_sending_reqs() == {'p-' + tid}
+            assert (producer.get_finished()[0] or set()) == {'p-' + tid}
             assert tid not in producer.reqs_need_send
         finally:
             server.cancel()
@@ -1317,7 +1333,7 @@ def test_completed_pull_tables_are_reclaimed_while_sibling_write_is_unknown(monk
         block_refs = {}
         for req in [*completed_ids, 'writer']:
             blocks = BlockTable([[2]])
-            pulls[req] = m.core.PullReqMeta(req, req, blocks, 'p', '')
+            pulls[req] = m.OwnerPullReqMeta(req, req, blocks, 'p', '')
             block_refs[req] = weakref.ref(blocks)
         del blocks
         pending_cancel = asyncio.Event()
@@ -1374,7 +1390,7 @@ def test_completed_pull_tables_are_reclaimed_while_sibling_write_is_unknown(monk
 
             close_writer.set()
             await asyncio.gather(*tasks)
-            assert await worker.fetch_finished_recving_reqs() == {*completed_ids, 'writer'}
+            assert worker.get_finished()[1] == {*completed_ids, 'writer'}
             assert worker._failed_recv_reqs.get_nowait() == 'writer'
             assert block_refs['writer']() is None
             worker._registration.close()
@@ -1391,6 +1407,9 @@ def test_stopped_sender_cannot_unregister_unconfirmed_writes(cpu_sender, monkeyp
     w.sender_loop = Mock()
     w.sender_loop.is_running.return_value = False
     w.engine = Mock()
+    w.engine.initialize.return_value = 0
+    w.transfer_backend = m.core.TransferEngineBackend(
+        engine_cls=lambda: w.engine, hostname='127.0.0.1', protocol='tcp', device_name='')
     with pytest.raises(RuntimeError, match='sender loop stopped'):
         w.unregister_kv_caches()
     assert w._registration.acquire()

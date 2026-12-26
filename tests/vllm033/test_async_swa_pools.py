@@ -9,8 +9,8 @@ import pytest
 from test_dsa_cache_pools import _budget_plans, request, setup
 from test_spf_port import scheduler_for_plan
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config, get_kv_cache_capacity
-from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
+from hcu_vllm_das.dsa_cache_layout import DraftCacheGroup, _swa
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -39,10 +39,12 @@ def async_groups(*, dcp_sharded=True):
     for group in original.kv_cache_groups:
         specs = {
             name: replace(spec, block_size=32, dcp_sharded=dcp_sharded)
-            if isinstance(spec, SlidingWindowMLASpec) else spec
+            if _swa(group) is not None else spec
             for name, spec in pools._specs(group)
         }
-        groups.append(replace(group, kv_cache_spec=type(group.kv_cache_spec).from_specs(specs)))
+        first = next(iter(specs.values()))
+        groups.append(replace(group, kv_cache_specs=specs, block_size=first.block_size,
+                              dcp_sharded=first.dcp_sharded))
     return cfg, groups
 
 
@@ -103,9 +105,9 @@ def test_async_two_chunks_still_use_native_cap_and_distinct_pages():
     cfg, groups = async_groups()
     sizing = pools._sizing(cfg, groups)
     plan = pools.materialize(cfg, groups, 2 * sizing.units, 0)
-    scheduler_plan = generate_scheduler_kv_cache_config([plan])
+    scheduler_plan = plan.for_scheduler()
     manager = KVCacheManager(scheduler_plan, 204800, 64, 8,
-                             max_in_flight_tokens=65536, enable_caching=False, pcp_world_size=8)
+                             max_in_flight_tokens=65536, enable_caching=False)
     install_independent_pools(manager, scheduler_plan)
     index = next(i for i, (_, peak) in enumerate(sizing.async_swa) if peak)
     swa = manager.coordinator.single_type_managers[index]
@@ -149,7 +151,7 @@ def test_async_fcfs_swa_layout_switch(monkeypatch, shared, budget, capacity, pag
     assert get_kv_cache_capacity(cfg, plan)[1] == capacity
     assert plan.kv_cache_tensors[0].size <= budget
     index = next(i for i, g in enumerate(groups)
-                 if isinstance(next(iter(pools._specs(g)))[1], SlidingWindowMLASpec))
+                 if _swa(g) is not None)
     assert plan.pool_blocks[index] - 1 == pages
     if not shared:
         assert not pools._sizing(cfg, groups).async_swa
@@ -186,7 +188,7 @@ def test_async_fcfs_swa_layout_switch(monkeypatch, shared, budget, capacity, pag
         assert batch.num_scheduled_tokens == {'first': 32768}
         if previous is not None:
             engine.update_from_output(previous, ModelRunnerOutput(
-                req_ids=['first'], req_id_to_index={'first': 0}, sampled_token_ids=[[]]))
+                req_ids=['first'], sampled_token_ids=[[]]))
         previous = batch
     enqueue('short', 12288)
     enqueue('long', 98304)
@@ -218,9 +220,9 @@ def test_async_swa_tail_tracks_physical_slots_and_budget():
 
 
 def _prefill_manager(plan):
-    scheduler_plan = generate_scheduler_kv_cache_config([plan])
+    scheduler_plan = plan.for_scheduler()
     manager = KVCacheManager(scheduler_plan, 204800, 64, 8,
-                             max_in_flight_tokens=65536, enable_caching=False, pcp_world_size=8)
+                             max_in_flight_tokens=65536, enable_caching=False)
     install_independent_pools(manager, scheduler_plan)
 
     def prompt(key, length):
@@ -289,10 +291,9 @@ def test_swa_headroom_is_shared_across_pools_and_workers():
     cfg, groups = async_groups()
     cfg.scheduler_config.max_num_active_seqs = 16
     group, spec = next((g, s) for g in groups for _, s in pools._specs(g)
-                       if isinstance(s, SlidingWindowMLASpec))
-    draft = {'model.layers.40.attn.swa_cache': replace(spec, block_size=64, is_draft=True)}
-    groups.append(replace(group, layer_names=list(draft), is_eagle_group=True,
-                          kv_cache_spec=type(group.kv_cache_spec).from_specs(draft)))
+                       if _swa(g) is not None)
+    draft = {'model.layers.40.attn.swa_cache': replace(spec, block_size=64)}
+    groups.append(DraftCacheGroup.from_group(replace(group, kv_cache_specs=draft, block_size=64)))
     sizing = pools._sizing(cfg, groups)
     expected = replace(sizing, swa_headroom_tokens=6432).layout(4)
     budget = expected.total_bytes
@@ -366,9 +367,9 @@ def test_small_pool_admits_next_long_prompt_before_final_output():
     cfg, groups = async_groups()
     sizing = pools._sizing(cfg, groups)
     plan = pools.materialize(cfg, groups, 2 * sizing.units, 0)
-    scheduler_plan = generate_scheduler_kv_cache_config([plan])
+    scheduler_plan = plan.for_scheduler()
     manager = KVCacheManager(scheduler_plan, 204800, 64, 8,
-                             max_in_flight_tokens=65536, enable_caching=False, pcp_world_size=8)
+                             max_in_flight_tokens=65536, enable_caching=False)
     install_independent_pools(manager, scheduler_plan)
     index = next(i for i, (_, peak) in enumerate(sizing.async_swa) if peak)
     first, second = request('first', 65536), request('second', 65536)
@@ -406,9 +407,9 @@ def test_thirty_max_length_producer_handoffs_fit_the_sync_budget():
     assert plan.kv_cache_tensors[0].size <= budget
     assert plan.pool_blocks == sync.layout(30).counts
     assert get_kv_cache_capacity(cfg, plan) == (6144000, 30)
-    scheduler_plan = generate_scheduler_kv_cache_config([plan])
+    scheduler_plan = plan.for_scheduler()
     manager = KVCacheManager(scheduler_plan, 204800, 64, 8,
-                             max_in_flight_tokens=65536, enable_caching=False, pcp_world_size=8)
+                             max_in_flight_tokens=65536, enable_caching=False)
     install_independent_pools(manager, scheduler_plan)
     before = manager.block_pool.get_num_free_blocks()
     held = []

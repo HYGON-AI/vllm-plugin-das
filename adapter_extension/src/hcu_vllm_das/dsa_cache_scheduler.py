@@ -37,7 +37,13 @@ class PoolCollection:
     def __init__(self, pools, pitches):
         self.pools = tuple(pools)
         self.pitches = tuple(pitches)
+        self.hash_block_size = self.pools[0].hash_block_size
+        self.num_hash_lookahead_tokens = self.pools[0].num_hash_lookahead_tokens
         self.num_gpu_blocks = sum(p.num_gpu_blocks for p in pools)
+
+    def new_step_starts(self):
+        for pool in self.pools:
+            pool.new_step_starts()
 
     def get_num_free_blocks(self):
         return sum(p.get_num_free_blocks() for p in self.pools)
@@ -52,9 +58,10 @@ class PoolCollection:
     def free_blocks(self, blocks):
         by_pool = {}
         for block in blocks:
-            if block.pool not in self.pools:
+            owner = block.pool() if block.pool is not None else None
+            if owner not in self.pools:
                 raise ValueError('Cannot free a block from a foreign KV pool')
-            by_pool.setdefault(block.pool, []).append(block)
+            by_pool.setdefault(owner, []).append(block)
         for pool, selected in by_pool.items():
             pool.free_blocks(selected)
 
@@ -70,7 +77,7 @@ class IndependentAdmission:
     def get_num_blocks_to_allocate(
         self, request_id, num_tokens, new_computed_blocks, num_encoder_tokens,
         total_computed_tokens, num_local_computed_tokens, num_tokens_main_model,
-        apply_admission_cap=False, prefill_end=0,
+        apply_admission_cap=False, prefill_end=0, num_prompt_tokens=None,
     ):
         # All supported DSA groups use the native attention/state signatures.
         # Preflight every pool before Core can mutate any request allocation.
@@ -79,15 +86,16 @@ class IndependentAdmission:
         complete_cold_prefill = (
             total_computed_tokens == 0 and 0 < prefill_end == num_tokens_main_model
         )
-        if self.retention_interval != 0:
-            prefill_end = 0
         total = 0
         for i, manager in enumerate(self.single_type_managers):
-            need = manager.get_num_blocks_to_allocate(
-                request_id, num_tokens, new_computed_blocks[i],
-                total_computed_tokens, num_local_computed_tokens,
-                num_tokens_main_model, apply_admission_cap=apply_admission_cap,
-                prefill_end=prefill_end)
+            need = (manager.get_num_blocks_to_reserve(request_id, num_tokens)
+                    if apply_admission_cap else None)
+            if need is None:
+                need = manager.get_num_blocks_to_allocate(
+                    request_id, num_tokens, new_computed_blocks[i],
+                    total_computed_tokens, num_local_computed_tokens,
+                    num_tokens_main_model, apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end)
             free = manager.block_pool.get_num_free_blocks()
             if not complete_cold_prefill:
                 free = max(0, free - self.cold_prefill_swa_pages[i])
@@ -418,7 +426,7 @@ class _PrefillPolicy:
                 raise ValueError("AX_TRA158_WAIT_S must be between 0 and 240 seconds")
             if (os.getenv("AX_PREFIX_MODE", "probe" if preset else None) != "probe"
                     or cfg.parallel_config.prefill_context_parallel_size != 8
-                    or cfg.parallel_config.data_parallel_size != 1 or not self.use_v2_model_runner
+                    or cfg.parallel_config.data_parallel_size != 1 or not self.vllm_config.use_v2_model_runner
                     or not self.scheduler_config.enable_chunked_prefill
                     or self.scheduler_config.long_prefill_token_threshold
                     or self.scheduler_config.policy != "fcfs"):
@@ -454,7 +462,7 @@ class _PrefillPolicy:
     def _is_v2_pcp8_dp1_pp1(self, cfg):
         parallel = getattr(cfg, "parallel_config", None)
         return (
-            parallel is not None and self.use_v2_model_runner
+            parallel is not None and self.vllm_config.use_v2_model_runner
             and getattr(parallel, "prefill_context_parallel_size", None) == 8
             and getattr(parallel, "data_parallel_size", None) == 1
             and getattr(parallel, "pipeline_parallel_size", None) == 1
@@ -596,12 +604,12 @@ class _PrefillPolicy:
                             misses.pop(rid, None)
         return finished
 
-    def _reserve_prefill_lookahead(self, request, num_computed_tokens, num_new_tokens):
+    def _clip_prefill_chunk_end(self, request, num_computed_tokens, num_new_tokens):
         # A global threshold would also split the newly admitted prompt.
         limit = getattr(self, "_spf_running_limit", None)
         if limit is not None and request is limit[0]:
             num_new_tokens = min(num_new_tokens, limit[1])
-        return super()._reserve_prefill_lookahead(
+        return super()._clip_prefill_chunk_end(
             request, num_computed_tokens, num_new_tokens)
 
     def schedule(self, throttle_prefills=False):
@@ -743,10 +751,10 @@ class _PrefillPolicy:
         # chunk is in flight. Both execute in FIFO order on each worker.
         cached = output.scheduled_cached_reqs
         config = self.vllm_config
-        if (cached.req_ids and self.use_v2_model_runner
+        if (cached.req_ids and self.vllm_config.use_v2_model_runner
                 and config.parallel_config.prefill_context_parallel_size > 1
                 and (config.kv_transfer_config is None or is_layer_split_mooncake_producer(config))
-                and not cached.resumed_req_ids and not any(cached.num_output_tokens)
+                and not any(cached.num_output_tokens)
                 and not output.scheduled_spec_decode_tokens
                 and not output.scheduled_encoder_inputs):
             continuations = []
@@ -766,7 +774,7 @@ class _PrefillPolicy:
                     keeps_prompt_rows(req.sampling_params)))
             else:
                 output.hcu_prefill_continuations = tuple(continuations)
-        if (self.use_v2_model_runner and config.parallel_config.prefill_context_parallel_size > 1
+        if (self.vllm_config.use_v2_model_runner and config.parallel_config.prefill_context_parallel_size > 1
                 and getattr(config.model_config, "quantization", None) == "hcu_dsv41_ct_w4a8"):
             from .dsv41.prefill_tokens import compact_prefill_tokens
             compact_prefill_tokens(output.scheduled_new_reqs)

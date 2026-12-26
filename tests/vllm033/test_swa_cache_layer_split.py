@@ -20,26 +20,10 @@ from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder, _pool_bytes_per_block_from_builder,
 )
 from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec, SlidingWindowMLASpec, UniformTypeKVCacheSpecs
+from dsa_cache_fixtures import cache_group, real_groups, swa_layer
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import utils
 from test_dsa_cache_layout import config, groups
-
-
-def real_groups():
-    fixture = Path(__file__).with_name('fixtures') / 'dsv41_fp8_native_cache_groups.json'
-    result = []
-    for group in json.loads(fixture.read_text()):
-        specs = {}
-        for name, record in group['layers'].items():
-            kwargs = dict(record['spec'])
-            kwargs['dtype'] = getattr(torch, kwargs['dtype'].split('.')[-1])
-            kwargs['kv_quant_mode'] = interface.KVQuantMode(kwargs['kv_quant_mode'])
-            if isinstance(kwargs['block_stride_alignment'], dict):
-                kwargs['block_stride_alignment'] = MultipleOf(**kwargs['block_stride_alignment'])
-            specs[name] = getattr(interface, record['kind'])(**kwargs)
-        result.append(KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs.from_specs(specs)))
-    return result
 
 
 @pytest.mark.parametrize('replay', [False, True])
@@ -170,9 +154,9 @@ def _swa_peer(rank, rendezvous, independent=False):
     try:
         cfg = config(width=2)
         names = [f'model.layers.{i}.attn.swa_cache' for i in range(4)]
-        spec = SlidingWindowMLASpec(block_size=32, num_kv_heads=1, head_size=16,
+        spec = swa_layer(block_size=32, num_kv_heads=1, head_size=16,
                                     dtype=torch.uint8, sliding_window=128)
-        gs = groups() + [KVCacheGroupSpec(names, spec)]
+        gs = groups() + [cache_group(names, spec)]
         with patch.object(cfg, 'additional_config', {'hcu_layer_split': {'enabled': True}}, create=True):
             if independent:
                 from hcu_vllm_das import dsa_cache_pools as pools
@@ -257,6 +241,7 @@ def test_native_replay_full_batch_write_then_trimmed_write(rank, fp4, planned_fr
     obj.use_pcp = True
     obj.rotary_emb = NS(cos_sin_cache=torch.zeros(1))
     obj.kv_mxfp8 = False
+    obj._pads_q_by_copy = False
     obj.compressor = None
     obj._run_parallel_input_projections = lambda hidden: (hidden, None, None)
     obj._split_qkv_and_norm = lambda values: (None, None, values)
@@ -342,6 +327,7 @@ def test_native_fused_preparation_keeps_gather_and_query_work(split, rank, fp4, 
     obj.use_pcp = True
     obj.rotary_emb = NS(cos_sin_cache=torch.zeros(1), is_neox_style=False)
     obj.kv_mxfp8 = False
+    obj._pads_q_by_copy = False
     obj.kv_cache_torch_dtype = torch.uint8
     obj.rope_head_dim = 64
     obj.n_local_heads = obj.padded_heads = 2

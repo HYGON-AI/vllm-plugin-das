@@ -2,7 +2,7 @@
 """Native KV groups with rank-local, owner-plus-scratch physical placement."""
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 import json
 from math import lcm
 import re
@@ -11,8 +11,11 @@ from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
     _get_layer_block_stride,
 )
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager, SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    KVCacheConfig, KVCacheTensor, MLAAttentionSpec, SlidingWindowMLASpec, UniformTypeKVCacheSpecs,
+    KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec,
     compute_layout_strides,
 )
 
@@ -24,10 +27,45 @@ from .dsa_cache_layer_split import (
 )
 
 
+class DraftCacheGroup(KVCacheGroup):
+    """Replicated draft block table. Core excludes layer ownership from equality."""
+
+    __slots__ = ()
+
+    @classmethod
+    def from_group(cls, group):
+        return cls(**{f.name: getattr(group, f.name) for f in fields(KVCacheGroup) if f.init})
+
+
 def _specs(group):
-    spec = group.kv_cache_spec
-    for name in group.layer_names:
-        yield name, spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
+    return group.kv_cache_specs.items()
+
+
+def _is_compressor_pool(group):
+    return issubclass(group.manager_cls, CircularBufferManager)
+
+
+def _swa(group):
+    if issubclass(group.manager_cls, SlidingWindowManager):
+        return group.manager_config.params
+    return None
+
+
+def separate_draft_groups(groups, draft_names):
+    """Retain policy and placement after Core combines layout-equivalent layers."""
+    if not draft_names:
+        return groups
+    result = []
+    for group in groups:
+        draft = group.kv_cache_specs.keys() & draft_names
+        if not draft:
+            result.append(group)
+            continue
+        target = group.kv_cache_specs.keys() - draft
+        if target:
+            result.append(group.for_layers(target))
+        result.append(DraftCacheGroup.from_group(group.for_layers(draft)))
+    return result
 
 
 def _owner(name, ids, width, *, is_draft=False):
@@ -58,13 +96,15 @@ def _placements(config, groups):
     if any(group.host_resident for group in groups):
         raise ValueError('DSA layer split does not support host KV groups')
     specs = [(name, spec) for group in groups for name, spec in _specs(group)]
+    draft_names = {n for g in groups if isinstance(g, DraftCacheGroup) for n in g.layer_names}
     # Every per-block offset must be legal for every represented dtype.
     alignment = lcm(*(spec.dtype.itemsize for _, spec in specs)) if specs else 1
     pitches = {name: _get_layer_block_stride(spec) for name, spec in specs}
     for name, spec in specs:
         if not spec.has_layer_views:
             raise ValueError(f'DSA layer split needs per-layer views for {name}')
-        if _owner(name, ids, width, is_draft=spec.is_draft) is not None and not isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
+        if (_owner(name, ids, width, is_draft=name in draft_names) is not None
+                and not isinstance(spec, MLAAttentionSpec)):
             raise ValueError(f'DSA source must have an MLA cache spec: {name}')
         pitches[name] = (pitches[name] + alignment - 1) // alignment * alignment
     ranks = []
@@ -75,7 +115,7 @@ def _placements(config, groups):
             cursor = 0
             remote = []
             for name, spec in _specs(group):
-                owner = _owner(name, ids, width, is_draft=spec.is_draft)
+                owner = _owner(name, ids, width, is_draft=isinstance(group, DraftCacheGroup))
                 if owner is not None and owner != rank:
                     remote.append(name)
                 else:
@@ -123,6 +163,12 @@ def _materialize(config, groups, num_blocks, rank):
 
 
 class DsaLayerSplitCacheBuilder(DefaultKVCacheConfigBuilder):
+    def get_kv_cache_groups(self, vllm_config, layer_configs):
+        groups = super().get_kv_cache_groups(vllm_config, layer_configs)
+        if split_config(vllm_config) is None:
+            return groups
+        return separate_draft_groups(groups, {n for n, lc in layer_configs.items() if lc.is_draft})
+
     # Keep native groups: every additional group consumes block IDs per request.
     # Source ownership changes only the physical placement within those groups.
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks):
@@ -173,11 +219,11 @@ def localize_kv_cache(config, cache_config):
     register_source_block_sizes({
         name: spec.block_size
         for group in cache_config.kv_cache_groups for name, spec in _specs(group)
-        if _owner(name, ids, width, is_draft=spec.is_draft) is not None
+        if _owner(name, ids, width, is_draft=isinstance(group, DraftCacheGroup)) is not None
     })
     owned_swa = [name for group in cache_config.kv_cache_groups
                  for name, spec in _specs(group)
-                 if name.endswith('.swa_cache') and _owner(name, ids, width, is_draft=spec.is_draft) == state[2]]
+                 if name.endswith('.swa_cache') and _owner(name, ids, width, is_draft=isinstance(group, DraftCacheGroup)) == state[2]]
     logger.info('DSA layer split PCP rank %d/%d owns SWA layers %s',
                 state[2], width, owned_swa)
     from .dsa_cache_pools import IndependentKVCacheConfig, localize

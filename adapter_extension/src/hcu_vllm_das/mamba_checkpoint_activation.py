@@ -29,7 +29,7 @@ def activate(context) -> None:
 
     from . import mamba_checkpoint_cache, mamba_prefill_checkpoint
 
-    mamba_checkpoint_cache.apply_all()
+    mamba_checkpoint_cache.apply_scheduler()
     mamba_prefill_checkpoint.patch_gdn()
     mamba_prefill_checkpoint.patch_ple()
 

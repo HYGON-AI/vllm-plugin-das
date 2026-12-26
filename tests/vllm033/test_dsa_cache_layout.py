@@ -13,10 +13,9 @@ from hcu_vllm_das import dsa_cache_layout as placement
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder, _pool_bytes_per_block_from_builder,
 )
-from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec, KVCacheGroupSpec, MLAAttentionSpec,
-    SlidingWindowMLASpec, UniformTypeKVCacheSpecs,
-)
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
+from dsa_cache_fixtures import cache_group, layer_configs, ring_layer, swa_layer
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.worker import utils
@@ -29,9 +28,9 @@ def config(width=8, layout='BLHNC'):
                            decode_context_parallel_size=1),
         model_config=NS(enforce_eager=True, supports_kv_cache_grouping=False,
                         hf_config=NS(kv_source_layer_ids=[2, 8, 14, 20])),
-        speculative_config=None, kv_transfer_config=None,
+        speculative_config=None, kv_transfer_config=None, num_reprefillable_tokens=0,
         scheduler_config=NS(disable_hybrid_kv_cache_manager=False, max_num_seqs=128),
-        cache_config=NS(prefix_cache_retention_interval=None, num_gpu_blocks_override=None,
+        cache_config=NS(enable_extensible_kv_cache=False, enable_prefix_caching=True, kv_cache_layout=layout, prefix_cache_retention_interval=None, num_gpu_blocks_override=None,
                         disable_hybrid_kv_cache_manager=False,
                         get_resolved_kv_cache_layout=lambda: KVCacheLayout[layout]),
         attention_config=NS(hisparse_config=None),
@@ -47,9 +46,8 @@ def groups():
                 block_size=64, num_kv_heads=1, head_size=head, dtype=torch.uint8,
                 tokens_per_state=ratio, alignment=576,
             )
-    uniform = UniformTypeKVCacheSpecs.from_specs(specs)
-    assert uniform is not None
-    return [KVCacheGroupSpec(list(specs), uniform)]
+    return [KVCacheGroup.from_layers({n: FullAttentionManager.layer_config(s)
+                                      for n, s in specs.items()})]
 
 
 @pytest.fixture(autouse=True)
@@ -84,26 +82,10 @@ def test_native_zero_query_pcp_placeholder_has_no_local_blocks(main):
 
 
 def test_real_fp8_groups_gain_capacity_including_transport_budget():
-    import json
-    from pathlib import Path
-    from vllm.v1 import kv_cache_interface as interface
+    from dsa_cache_fixtures import real_groups as read_groups
     from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
 
-    fixture = Path(__file__).with_name('fixtures') / 'dsv41_fp8_native_cache_groups.json'
-    real_groups = []
-    for group in json.loads(fixture.read_text()):
-        specs = {}
-        for name, record in group['layers'].items():
-            kwargs = dict(record['spec'])
-            kwargs['dtype'] = getattr(torch, kwargs['dtype'].split('.')[-1])
-            kwargs['kv_quant_mode'] = interface.KVQuantMode(kwargs['kv_quant_mode'])
-            if isinstance(kwargs['block_stride_alignment'], dict):
-                kwargs['block_stride_alignment'] = MultipleOf(**kwargs['block_stride_alignment'])
-            specs[name] = getattr(interface, record['kind'])(**kwargs)
-        uniform = UniformTypeKVCacheSpecs.from_specs(specs)
-        assert uniform is not None
-        real_groups.append(KVCacheGroupSpec(list(specs), uniform))
-
+    real_groups = read_groups()
     cfg = config()
     cfg.model_config.max_model_len = 16384
     cfg.model_config.original_max_model_len = 65536
@@ -177,9 +159,7 @@ def test_block_stride_resolves_native_alignment_constraints(alignment, layout):
         name: replace(spec, block_stride_alignment=alignment)
         for name, spec in placement._specs(original[0])
     }
-    uniform = UniformTypeKVCacheSpecs.from_specs(specs)
-    assert uniform is not None
-    original = [KVCacheGroupSpec(list(specs), uniform)]
+    original = [replace(original[0], kv_cache_specs=specs)]
     with patch.object(cfg, 'additional_config', {'hcu_layer_split': {'enabled': True}}, create=True):
         budget = _pool_bytes_per_block_from_builder(
             placement.DsaLayerSplitCacheBuilder(), cfg, original)
@@ -451,11 +431,11 @@ def test_tiny_pool_transport_covers_full_physical_page_including_records():
 def test_live_broadcast_holes_and_stale_tail_preserve_other_groups(rank):
     cfg = config()
     swa_names = ['model.layers.0.attn.swa_cache', 'model.layers.1.attn.swa_cache']
-    swa = SlidingWindowMLASpec(
+    swa = swa_layer(
         block_size=64, num_kv_heads=1, head_size=512, dtype=torch.uint8,
         sliding_window=128, alignment=576, model_version='deepseek_v4',
         state_content_bytes=584, cache_dtype_str='fp8_ds_mla')
-    group_list = groups() + [KVCacheGroupSpec(swa_names, swa)]
+    group_list = groups() + [cache_group(swa_names, swa)]
     with patch.object(cfg, 'additional_config', {'hcu_layer_split': {'enabled': True}}, create=True):
         plan = placement._materialize(cfg, group_list, 7, rank)
     with patch.object(utils.current_platform, 'is_rocm', return_value=False):
@@ -520,11 +500,11 @@ def _distributed_peer(rank, rendezvous):
     try:
         cfg = config(width=2)
         swa_name = 'model.layers.0.attn.swa_cache'
-        swa = SlidingWindowMLASpec(
+        swa = swa_layer(
             block_size=64, num_kv_heads=1, head_size=512, dtype=torch.uint8,
             sliding_window=128, alignment=576, model_version='deepseek_v4',
             state_content_bytes=584, cache_dtype_str='fp8_ds_mla')
-        group_list = groups() + [KVCacheGroupSpec([swa_name], swa)]
+        group_list = groups() + [cache_group([swa_name], swa)]
         with patch.object(cfg, 'additional_config', {'hcu_layer_split': {'enabled': True}}, create=True):
             plan = placement._materialize(cfg, group_list, 7, rank)
         runtime.register_source_block_sizes({
@@ -586,8 +566,7 @@ def test_multiple_groups_keep_distinct_block_ids_disjoint():
     # must not alias even when the groups' layouts overlay the same backing.
     group_list = []
     for selected in (names[:4], names[4:]):
-        spec = UniformTypeKVCacheSpecs.from_specs({n: source.kv_cache_spec.kv_cache_specs[n] for n in selected})
-        group_list.append(KVCacheGroupSpec(selected, spec))
+        group_list.append(source.for_layers(selected))
     with patch.object(cfg, 'additional_config', {'hcu_layer_split': {'enabled': True}}, create=True):
         for rank in range(8):
             plan = placement._materialize(cfg, group_list, 7, rank)
@@ -612,15 +591,15 @@ def test_native_hybrid_groups_account_for_receive_budget_and_capacity(swa_block_
     cfg.model_config.original_max_model_len = 16384
     cfg.num_prefill_lookahead_tokens = 0
     cfg.max_in_flight_tokens = 8192
-    specs = dict(groups()[0].kv_cache_spec.kv_cache_specs)
+    specs = layer_configs(groups())
     for i in range(40):
-        specs[f'model.layers.{i}.attn.swa_cache'] = SlidingWindowMLASpec(
+        specs[f'model.layers.{i}.attn.swa_cache'] = swa_layer(
             block_size=swa_block_size, num_kv_heads=1, head_size=512, dtype=torch.uint8,
             sliding_window=128, alignment=576, model_version='deepseek_v4',
             state_content_bytes=584, cache_dtype_str='fp8_ds_mla',
         )
     for i in (2, 8, 14):
-        specs[f'model.layers.{i}.attn.compressor'] = CircularBufferSpec(
+        specs[f'model.layers.{i}.attn.compressor'] = ring_layer(
             block_size=1, num_kv_heads=1, head_size=512, dtype=torch.float32,
         )
     native = DefaultKVCacheConfigBuilder()
@@ -664,21 +643,23 @@ def test_native_hybrid_groups_account_for_receive_budget_and_capacity(swa_block_
 
 
 def test_core_planner_converges_all_eight_workers_with_full_specs():
-    from vllm.v1.core import kv_cache_config_builder as resolution, kv_cache_planning as planning
+    from vllm.v1.core import kv_cache_planning as planning
 
     cfg = config()
     cfg.model_config.original_max_model_len = 256
     cfg.model_config.max_model_len = 256
+    cfg.max_in_flight_tokens = 256
     cfg.num_prefill_lookahead_tokens = 0
-    specs = dict(groups()[0].kv_cache_spec.kv_cache_specs)
+    specs = layer_configs(groups())
     builder = placement.DsaLayerSplitCacheBuilder()
     with patch.object(cfg, 'additional_config', {'hcu_layer_split': {'enabled': True}}, create=True), \
-         patch.object(resolution, 'get_kv_cache_config_builder', return_value=builder):
+         patch.object(planning, 'get_kv_cache_config_builder', return_value=builder):
         global_groups = planning.get_global_kv_cache_groups(cfg, [specs] * 8)
         cost = _pool_bytes_per_block_from_builder(builder, cfg, global_groups)
-        configurations = planning.get_kv_cache_configs(
+        scheduler, configurations = planning.plan_kv_cache(
             cfg, [specs] * 8, [cost * (300 + rank) for rank in range(8)], global_groups,
         )
+        assert scheduler.num_blocks == 300 and not scheduler.kv_cache_tensors
         assert len(configurations) == 8
         for rank, plan in enumerate(configurations):
             assert plan.num_blocks == 300

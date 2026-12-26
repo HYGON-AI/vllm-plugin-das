@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 from test_dsa_cache_pools import (
-    NS, config, generate_scheduler_kv_cache_config, placement, pools,
+    NS, config, placement, pools,
     real_groups, replace,
 )
 from test_spf import submit
@@ -24,9 +24,8 @@ def big_setup(replay=False, budget=2048 * 1024**2):
     cfg.cache_config.swa_bounded_replay = replay
     gs = real_groups()
     if replay:
-        gs = [replace(g, kv_cache_spec=replace(g.kv_cache_spec,
-            kv_cache_specs={n: replace(s, bounded_replay=True) if n.endswith('.swa_cache') else s
-                            for n, s in placement._specs(g)})) for g in gs]
+        gs = [replace(g, manager_config=g.manager_config.replace_params(bounded_replay=True))
+              if placement._swa(g) is not None else g for g in gs]
     merged = pools.merge_swa_groups(gs)
     plan = pools.materialize(cfg, merged, budget // pools.unit_cost(cfg, merged), 0)
     return cfg, gs, plan
@@ -50,6 +49,7 @@ def scheduler_for_plan(cfg, plan, asynchronous, replay, caching=False):
                                   swa_bounded_replay=replay)
     cfg.cache_config.num_gpu_blocks = plan.num_blocks
     cfg.observability_config = ObservabilityConfig()
+    cfg.profiler_config = NS(profiler=None)
     cfg.parallel_config.data_parallel_index = 0
     cfg.model_config.uses_mrope = False
     cfg.model_config.is_encoder_decoder = False
@@ -57,17 +57,18 @@ def scheduler_for_plan(cfg, plan, asynchronous, replay, caching=False):
     cfg.model_config.is_diffusion = False
     cfg.model_config.supports_multimodal_inputs = False
     cfg.model_config.return_sampling_mask = False
-    cfg.lora_config = cfg.kv_events_config = cfg.ec_transfer_config = None
+    cfg.lora_config = cfg.ec_events_config = cfg.kv_events_config = cfg.ec_transfer_config = None
     cfg.is_mm_encoder_only = False
     cfg.ec_manager_config = NS(get_encoder_cache_manager_obj=lambda: None)
     cfg.aux_output_config = NS(enabled=False)
     cfg.num_speculative_tokens = getattr(cfg.speculative_config, 'num_speculative_tokens', 0)
+    cfg.num_scheduled_spec_tokens = cfg.num_speculative_tokens
     cfg.num_lookahead_tokens = getattr(cfg, 'num_lookahead_tokens', 0)
     cfg.num_hash_lookahead_tokens = 0
     cfg.use_v2_model_runner = True
     cfg.max_concurrent_batches = 2 if asynchronous else 1
     cls = IndependentAsyncScheduler if asynchronous else IndependentScheduler
-    return cls(cfg, generate_scheduler_kv_cache_config([plan]), NS(), 64, 8)
+    return cls(cfg, plan.for_scheduler(), NS(), 64, 8)
 
 
 def add_waiter(engine, key, size, age):

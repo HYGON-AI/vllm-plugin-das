@@ -14,13 +14,16 @@ from test_fp4_full_chain import chain
 from test_fp4_pcp_workspace import pcp_config
 from test_swa_cache_layer_split import real_groups
 import test_dsa_cache_pools as pool_tests
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from dataclasses import replace
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import utils
 
 
 @pytest.fixture
 def split_chain(chain, monkeypatch):
+    # The CPU recorder imports the stock rotary provider before selecting
+    # a PCP topology. Keep that provider fixed for the lifetime of the test.
+    monkeypatch.setenv("HCU_VLLM_PCP_ROPE_IMPL", "stock")
     monkeypatch.setenv('VLLM_HCU_DSV41_PCP_ATTENTION', '1')
     monkeypatch.setenv('HCU_VLLM_PCP_IMPL', 'native')
     pcp_config(chain.cfg)
@@ -113,12 +116,12 @@ def fp4_groups(split_chain):
     for ratio in (1, 2):
         split_chain.cfg.compilation_config.static_forward_context.clear()
         obj = attention(split_chain, ratio)
-        index_specs[ratio] = obj.indexer.k_cache.get_kv_cache_spec(split_chain.cfg)
+        index_specs[ratio] = obj.indexer.k_cache.get_kv_cache_config(split_chain.cfg).spec
     groups = []
     for group in real_groups():
         specs = {name: (index_specs[spec.tokens_per_state] if name.endswith('.indexer.k_cache')
                         else spec) for name, spec in placement._specs(group)}
-        groups.append(KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs.from_specs(specs)))
+        groups.append(replace(group, kv_cache_specs=specs))
     return groups
 
 

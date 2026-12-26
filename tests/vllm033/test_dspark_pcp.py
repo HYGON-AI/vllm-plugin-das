@@ -9,7 +9,8 @@ import torch
 
 from hcu_vllm_das import dsa_cache_layout as placement
 from hcu_vllm_das import dsa_cache_pools as pools
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import KVCacheGroup
+from dsa_cache_fixtures import draft_group, layer_configs
 from test_swa_cache_layer_split import config, real_groups
 
 
@@ -67,16 +68,16 @@ def test_native_loader_does_not_inherit_target_layer_split(monkeypatch):
 def test_draft_swa_is_replicated_and_cannot_merge_with_target_scratch(monkeypatch):
     cfg = dspark_config()
     cfg.additional_config = {'hcu_layer_split': {'enabled': True}}
-    source = next(spec for group in real_groups() for name, spec in placement._specs(group)
+    source = next(spec for name, spec in layer_configs(real_groups()).items()
         if name.endswith('.swa_cache'))
     target_name, draft_name = 'model.layers.0.attn.swa_cache', 'model.layers.40.attn.swa_cache'
     specs = {target_name: source, draft_name: replace(source, is_draft=True)}
-    mixed = KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs.from_specs(specs))
+    mixed = KVCacheGroup.from_layers(specs)
     with patch.object(pools.DefaultKVCacheConfigBuilder, 'get_kv_cache_groups', return_value=[mixed]):
         groups = pools.IndependentDSACacheBuilder().get_kv_cache_groups(cfg, specs)
     assert len(groups) == 2
-    assert groups[0].layer_names == [target_name] and not groups[0].is_eagle_group
-    assert groups[1].layer_names == [draft_name] and groups[1].is_eagle_group
+    assert groups[0].layer_names == [target_name] and not isinstance(groups[0], placement.DraftCacheGroup)
+    assert groups[1].layer_names == [draft_name] and isinstance(groups[1], placement.DraftCacheGroup)
     offsets, pitches, costs, demands = pools.pool_geometry(cfg, groups)
     for rank in range(8):
         assert draft_name in offsets[rank]
@@ -90,11 +91,7 @@ def test_native_pool_admission_retains_speculative_slots_and_recycles_after_reje
     cfg = dspark_config()
     cfg.additional_config = {'hcu_layer_split': {'enabled': True}}
     groups = pools.merge_swa_groups(real_groups())
-    swa = next(spec for group in groups for name, spec in placement._specs(group)
-        if name.endswith('.swa_cache'))
-    drafts = {f'model.layers.{i}.attn.swa_cache': replace(swa, is_draft=True, extra_retained_tokens=5)
-              for i in range(40, 43)}
-    groups.append(KVCacheGroupSpec(list(drafts), UniformTypeKVCacheSpecs.from_specs(drafts), is_eagle_group=True))
+    groups.append(draft_group(groups, [f'model.layers.{i}.attn.swa_cache' for i in range(40, 43)]))
     plan = pools.materialize(cfg, groups, (128*2**20)//pools.unit_cost(cfg, groups), rank=0)
     manager = manager_for(plan, pcp=8)
     initial = [p.get_num_free_blocks() for p in manager.block_pool.pools]

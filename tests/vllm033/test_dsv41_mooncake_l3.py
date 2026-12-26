@@ -113,7 +113,7 @@ class MooncakeL3Tests(unittest.TestCase):
                 length = boundary + 1
                 request = SimpleNamespace(request_id='writer', block_hashes=hashes,
                                           num_prompt_tokens=length, num_computed_tokens=length,
-                                          skip_reading_prefix_cache=False)
+                                          skip_reading_external_kv=False)
                 blocks = (list(range(1, boundary // 64 + 1)), list(range(1, boundary // 32 + 1)))
                 record_prefill(scheduler, request.request_id, length)
                 self.assertTrue(scheduler.save_finished(request, blocks, False))
@@ -264,7 +264,7 @@ class MooncakeL3Tests(unittest.TestCase):
         scheduler = SchedulerStore(self.layout, 32, store)
         request = SimpleNamespace(request_id='req', block_hashes=self.hashes,
                                   num_prompt_tokens=257, num_computed_tokens=256,
-                                  skip_reading_prefix_cache=False)
+                                  skip_reading_external_kv=False)
         self.assertEqual(scheduler.lookup(request, 128), (128, True))
         block_ids = ([1, 2, 7, 9], [], [3, 8])
         scheduler.load_after_alloc(request, SimpleNamespace(get_block_ids=lambda: block_ids), 128)
@@ -284,7 +284,7 @@ class MooncakeL3Tests(unittest.TestCase):
         store.objects = {page.key: [] for page in pages}
         scheduler = SchedulerStore(self.layout, 32, store)
         request = SimpleNamespace(request_id='same-prompt', block_hashes=self.hashes,
-                                  num_prompt_tokens=256, skip_reading_prefix_cache=False)
+                                  num_prompt_tokens=256, skip_reading_external_kv=False)
         self.assertEqual(scheduler.lookup(request, 0), (255, True))
         scheduler.load_after_alloc(request, SimpleNamespace(get_block_ids=lambda: ()), 255)
         self.assertEqual(scheduler.loads[request.request_id].pages, pages)

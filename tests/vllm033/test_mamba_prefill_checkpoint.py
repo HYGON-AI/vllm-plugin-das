@@ -285,13 +285,21 @@ def test_gdn_and_ple_specs_require_all_mamba_layers_and_respect_grid(monkeypatch
 
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
-            mamba_cache_mode="align",
+            mamba_cache_mode="align", enable_prefix_caching=True, use_replayssm=False,
             prefix_match_unit=64,
             mamba_block_size=3200,
-        )
+        ), num_spec_tokens_for_verification=0,
     )
 
-    class FakeGDN:
+    class Layer:
+        requires_grid_checkpoint_alignment = True
+        get_kv_cache_config = abstract.MambaBase.get_kv_cache_config
+        get_prefill_chunk_alignment = abstract.MambaBase.get_prefill_chunk_alignment
+
+        def get_cache_checkpoint_alignment(self):
+            return self.get_prefill_checkpoint_alignment()
+
+    class FakeGDN(Layer):
         gdn_prefill_backend = "triton"
         conv_kernel_size = 4
         head_k_dim = 128
@@ -312,13 +320,12 @@ def test_gdn_and_ple_specs_require_all_mamba_layers_and_respect_grid(monkeypatch
                 shapes=((4, 16), (2, 128, 128)),
                 dtypes=(torch.bfloat16, torch.float32),
                 mamba_type="gdn_attention",
-                mamba_cache_mode="align",
             )
 
         def _forward_core(self):
             return None
 
-    class FakePLE:
+    class FakePLE(Layer):
         conv_state_len = 8
 
         def __init__(self):
@@ -333,7 +340,6 @@ def test_gdn_and_ple_specs_require_all_mamba_layers_and_respect_grid(monkeypatch
                 shapes=((8, 16),),
                 dtypes=(torch.bfloat16,),
                 mamba_type="short_conv",
-                mamba_cache_mode="align",
             )
 
         def _short_conv_dilated_dispatch(
@@ -362,8 +368,8 @@ def test_gdn_and_ple_specs_require_all_mamba_layers_and_respect_grid(monkeypatch
 
     assert gdn_layer.get_prefill_checkpoint_alignment() is None
     assert ple_layer.get_prefill_checkpoint_alignment() is None
-    assert gdn_layer.get_kv_cache_spec(config).num_prefill_checkpoint_blocks == 0
-    assert ple_layer.get_kv_cache_spec(config).num_prefill_checkpoint_blocks == 0
+    assert gdn_layer.get_kv_cache_config(config).manager_config.params.num_prefill_checkpoint_blocks == 0
+    assert ple_layer.get_kv_cache_config(config).manager_config.params.num_prefill_checkpoint_blocks == 0
 
     monkeypatch.setenv("VLLM_HCU_MAMBA_PREFILL_CHECKPOINT", "1")
     monkeypatch.setenv("VLLM_HCU_GDN_PREFILL_BACKEND", "hcu-boltops")
@@ -373,17 +379,17 @@ def test_gdn_and_ple_specs_require_all_mamba_layers_and_respect_grid(monkeypatch
     assert ple_layer.get_prefill_checkpoint_alignment() == 1
     # Core's FlashInfer _checkpoint_alignment stays untouched.
     assert gdn_layer._checkpoint_alignment is None
-    gdn_spec = gdn_layer.get_kv_cache_spec(config)
-    ple_spec = ple_layer.get_kv_cache_spec(config)
+    gdn_spec = gdn_layer.get_kv_cache_config(config).manager_config.params
+    ple_spec = ple_layer.get_kv_cache_config(config).manager_config.params
     assert gdn_spec.num_prefill_checkpoint_blocks == 1
     assert gdn_spec.prefill_checkpoint_alignment == 64
     assert ple_spec.num_prefill_checkpoint_blocks == 1
     assert ple_spec.prefill_checkpoint_alignment == 64
 
     # Adding an unsupported Mamba layer disables checkpointing for all groups.
-    layers["other"] = SimpleNamespace(get_prefill_checkpoint_alignment=lambda: None)
-    assert gdn_layer.get_kv_cache_spec(config).num_prefill_checkpoint_blocks == 0
-    assert ple_layer.get_kv_cache_spec(config).num_prefill_checkpoint_blocks == 0
+    layers["other"] = SimpleNamespace(get_cache_checkpoint_alignment=lambda: None)
+    assert gdn_layer.get_kv_cache_config(config).manager_config.params.num_prefill_checkpoint_blocks == 0
+    assert ple_layer.get_kv_cache_config(config).manager_config.params.num_prefill_checkpoint_blocks == 0
 
 
 def test_gdn_exports_conv_after_conv1d_slices_mixed_prefill_and_resets_on_error(
@@ -536,7 +542,7 @@ def test_extension_activation_gates_mamba_checkpoint(monkeypatch):
     monkeypatch.delenv("VLLM_HCU_MAMBA_PREFILL_CHECKPOINT", raising=False)
 
     calls = []
-    monkeypatch.setattr(cache_fix, "apply_all", lambda: calls.append("cache"))
+    monkeypatch.setattr(cache_fix, "apply_scheduler", lambda: calls.append("cache"))
     monkeypatch.setattr(ckpt, "patch_gdn", lambda: calls.append("gdn"))
     monkeypatch.setattr(ckpt, "patch_ple", lambda: calls.append("ple"))
 

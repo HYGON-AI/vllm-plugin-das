@@ -17,11 +17,12 @@ from typing import NamedTuple
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _get_layer_block_stride
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec, KVCacheConfig, KVCacheTensor, MLAAttentionSpec,
-    SlidingWindowMLASpec, UniformTypeKVCacheSpecs, compute_layout_strides,
+    AttentionSpec, KVCacheConfig, KVCacheTensor, MLAAttentionSpec, compute_layout_strides,
 )
 
-from .dsa_cache_layout import _owner, _specs
+from .dsa_cache_layout import (
+    DraftCacheGroup, _is_compressor_pool, _owner, _specs, _swa, separate_draft_groups,
+)
 from .dsa_cache_layer_split import split_config, transport_payload_offset
 from .dsa_prefill_pages import is_layer_split_mooncake_producer
 
@@ -42,8 +43,7 @@ class IndependentKVCacheConfig(KVCacheConfig):
     compressor_slot_floor: int | None = None
     swa_headroom_tokens: int = 0
 
-    @property
-    def needs_kv_cache_zeroing(self):
+    def __post_init__(self):
         # Core zeroes mixed precision because a shared block can change dtype
         # when it moves between groups. Here IDs never move between pools.
         # Every persistent layer keeps its own fixed offset and storage dtype;
@@ -57,7 +57,10 @@ class IndependentKVCacheConfig(KVCacheConfig):
                 raise ValueError('Independent KV pool contains mixed precisions')
         if self.has_mamba_layers:
             raise ValueError('Independent DSA pools do not support Mamba zeroing')
-        return False
+        self.needs_kv_cache_zeroing = False
+
+    def for_scheduler(self):
+        return replace(self, kv_cache_tensors=[])
 
     def num_blocks_of(self, tensor):
         if tensor.host_resident:
@@ -71,17 +74,16 @@ def merge_swa_groups(groups):
     for group in groups:
         specs = dict(_specs(group))
         first = next(iter(specs.values()))
-        if not isinstance(first, SlidingWindowMLASpec) or any(s != first for s in specs.values()):
+        if (_swa(group) is None or not isinstance(first, MLAAttentionSpec)
+                or any(s != first for s in specs.values())):
             result.append(group)
             continue
         for i, previous in enumerate(result):
             previous_specs = dict(_specs(previous))
-            if (all(s == first for s in previous_specs.values())
-                    and (group.is_eagle_group, group.host_resident, group.enable_kv_transfer, group.role)
-                    == (previous.is_eagle_group, previous.host_resident, previous.enable_kv_transfer, previous.role)):
-                combined = previous_specs | specs
-                result[i] = replace(previous, layer_names=list(combined),
-                    kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(combined))
+            # Compare the entire manager policy and all transfer flags.
+            if (replace(previous, kv_cache_specs=specs) == group
+                    and all(s == first for s in previous_specs.values())):
+                result[i] = replace(previous, kv_cache_specs=previous_specs | specs)
                 break
         else:
             result.append(group)
@@ -102,8 +104,8 @@ def pool_geometry(config, groups):
     all_specs = [(name, spec) for g in groups for name, spec in _specs(g)]
     if any(g.host_resident for g in groups) or not all_specs:
         raise ValueError('Independent DSA pools require nonempty device-only groups')
-    if any(not isinstance(s, (MLAAttentionSpec, SlidingWindowMLASpec, CircularBufferSpec))
-           or not s.has_layer_views for _, s in all_specs):
+    if any(not isinstance(s, AttentionSpec if _is_compressor_pool(g) else MLAAttentionSpec)
+           or not s.has_layer_views for g in groups for _, s in _specs(g)):
         raise ValueError('Unsupported cache spec for independent DSA pools')
     alignment = lcm(8, *(s.dtype.itemsize for _, s in all_specs),
                     *(s.get_block_stride_alignment() for _, s in all_specs))
@@ -118,7 +120,7 @@ def pool_geometry(config, groups):
             cursor = 0
             remote_main, remote_indexer = [], []
             for name, spec in _specs(group):
-                owner = _owner(name, ids, width, is_draft=spec.is_draft)
+                owner = _owner(name, ids, width, is_draft=isinstance(group, DraftCacheGroup))
                 if owner is not None and owner != rank:
                     (remote_indexer if indexer_receive_slot(name) else remote_main).append(name)
                 else:
@@ -134,17 +136,10 @@ def pool_geometry(config, groups):
 
 
 def _pool_demands(config, groups):
-    demands = tuple(
-        (spec.max_memory_usage_bytes(config) + spec.page_size_bytes - 1) // spec.page_size_bytes
-        for spec in (group.kv_cache_spec for group in groups)
-    )
+    demands = tuple(group.max_allocated_blocks_per_request(config) for group in groups)
     if min(demands) <= 0:
         raise ValueError('Invalid cache admission demand')
     return demands
-
-
-def _is_compressor_pool(group):
-    return all(isinstance(spec, CircularBufferSpec) for _, spec in _specs(group))
 
 
 def _active_sequence_limit(config):
@@ -169,12 +164,12 @@ def _pool_minimums(config, groups):
             # W4A8 PCP8 can fill the scheduler with short requests even when
             # the byte budget fits only a few maximum-context bundles.
             minimum = compressor_slots
-        elif lookahead and isinstance(spec, SlidingWindowMLASpec):
+        elif lookahead and _swa(group) is not None:
             # The native SWA demand covers a single full-budget query. A batch
             # of complete PCP prefills reserves lookahead and rounds each
             # request to pages independently, in both target and draft pools.
             tokens = scheduler.max_num_batched_tokens
-            shortest = 2 * peers * spec.sliding_window
+            shortest = 2 * peers * _swa(group).sliding_window
             requests = min(scheduler.max_num_seqs, tokens // shortest)
             minimum = cdiv(tokens + requests * (lookahead + spec.block_size - 1),
                            spec.block_size)
@@ -312,12 +307,12 @@ def _shared_swa_pages(config, groups, demands):
         spec = next(iter(_specs(group)))[1]
         # DCP width is one above. The spec may still advertise sharding,
         # which does not partition the window on a single DCP rank.
-        if (isinstance(spec, SlidingWindowMLASpec)
+        if (_swa(group) is not None
                 and budget % spec.block_size == 0
                 and all(s == spec for _, s in _specs(group))):
-            single = spec.max_admission_blocks_per_request(
-                budget, config.model_config.max_model_len)
-            tail = cdiv(spec.num_retained_tokens + config.num_lookahead_tokens,
+            single = group.manager_cls.max_admission_blocks(
+                group.manager_config, group.block_size, budget, config.model_config.max_model_len)
+            tail = cdiv(group.sliding_window_reach + config.num_lookahead_tokens,
                         spec.block_size) + 1
             peak = _SwaPeak(config.max_in_flight_tokens // spec.block_size, spec.block_size, tail,
                             compressor, scheduler.max_num_seqs)
@@ -375,38 +370,21 @@ def materialize(config, groups, num_blocks, rank, *, compressor_slot_floor=None,
         swa_headroom_tokens=swa_headroom_tokens)
 
 
-def separate_draft_groups(groups, draft_names, *, mark_eagle=False):
-    """Keep draft block tables independent even when native specs compare equal."""
-    separated = []
-    for group in groups:
-        for is_draft in (False, True):
-            specs = {name: replace(spec, is_draft=is_draft)
-                     for name, spec in _specs(group) if (name in draft_names) == is_draft}
-            if not specs:
-                continue
-            spec = (UniformTypeKVCacheSpecs.from_specs(specs)
-                    if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-                    else next(iter(specs.values())))
-            separated.append(replace(group, layer_names=list(specs), kv_cache_spec=spec,
-                                     is_eagle_group=is_draft and mark_eagle))
-    return separated
-
-
 class DSparkConsumerCacheBuilder(DefaultKVCacheConfigBuilder):
-    def get_kv_cache_groups(self, vllm_config, kv_cache_spec):
-        draft_names = {name for name, spec in kv_cache_spec.items() if spec.is_draft}
-        groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+    def get_kv_cache_groups(self, vllm_config, layer_configs):
+        draft_names = {name for name, spec in layer_configs.items() if spec.is_draft}
+        groups = super().get_kv_cache_groups(vllm_config, layer_configs)
         return separate_draft_groups(groups, draft_names)
 
 
 class IndependentDSACacheBuilder(DefaultKVCacheConfigBuilder):
-    def get_kv_cache_groups(self, vllm_config, kv_cache_spec):
-        draft_names = {name for name, spec in kv_cache_spec.items() if spec.is_draft}
-        groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+    def get_kv_cache_groups(self, vllm_config, layer_configs):
+        draft_names = {name for name, spec in layer_configs.items() if spec.is_draft}
+        groups = super().get_kv_cache_groups(vllm_config, layer_configs)
         if split_config(vllm_config) is None:
             return groups
         if draft_names:
-            groups = separate_draft_groups(groups, draft_names, mark_eagle=True)
+            groups = separate_draft_groups(groups, draft_names)
         return merge_swa_groups(groups)
 
     def _get_pool_bytes_per_block(self, vllm_config, kv_cache_groups):
