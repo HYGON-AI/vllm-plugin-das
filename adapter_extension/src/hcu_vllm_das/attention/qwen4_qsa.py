@@ -422,7 +422,6 @@ def install():
                 if host.resident_size:
                     split = None
                     if (not getattr(self, "_stable_prefix", False)
-                            and attn_metadata.max_query_len >= MIN_QUERY_LENGTH
                             and not qwen4_graph_dispatch.in_target_full_capture()
                             and (not query.is_cuda or not torch.cuda.is_current_stream_capturing())):
                         split = host.split_prefill(layer, attn_metadata, n)

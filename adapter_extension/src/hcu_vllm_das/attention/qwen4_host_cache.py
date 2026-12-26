@@ -98,7 +98,8 @@ def select_layer(options, config, layer_id):
     types = config.layer_types
     if (not isinstance(selected, list) or not selected
             or any(type(i) is not int or not 0 <= i < len(types)
-                   or types[i] != "indexed_attention" for i in selected)
+                   or types[i] not in ("qwen_sparse_attention", "indexed_attention")
+                   for i in selected)
             or len(set(selected)) != len(selected)):
         raise ValueError(f"{key} must name distinct QSA target layers")
     return layer_id in selected

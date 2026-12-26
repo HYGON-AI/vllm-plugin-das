@@ -343,6 +343,61 @@ def test_hisparse_mixed_reads_short_rows_before_borrowing_pages(qsa_layer, lengt
     assert not hasattr(group.build_metadata_for_cudagraph_capture(common), "_hcu_hisparse_split")
 
 
+@pytest.mark.parametrize("query,context", [(511, 8192), (512, 8192), (1024, 1024), (1024, 2048)])
+def test_hisparse_staging_is_independent_of_g12(qsa_layer, query, context):
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    layer, config, state, used, forward = qsa_layer
+    if config.cache_config.cache_dtype != "fp8_e5m2":
+        pytest.skip("Qwen4 HiSparse uses E5M2")
+    config.additional_config = {"hcu_qwen4_hisparse": {"device_buffer_size": 8256}}
+    common = make_common([4, query], [False, True], [196608, context])
+    side = state.side = make_group(layer, config).build_metadata(common)
+    expected = 4 if query >= 512 and context >= 2048 else None
+    assert getattr(side, "_hcu_mixed_prefill_start", None) == expected
+    n = 4 + query
+    host = layer.impl._hcu_hisparse = object.__new__(QsaHostCache)
+    host.max_rows, host.rows_per_request = 128, 4
+    host.page, host.resident_size = 2176, 4352
+    host.tags = torch.empty(32, 2)
+    host.report_once = Mock()
+    host.reader = SimpleNamespace(
+        k=object(), v=object(), table=object(), requests=torch.zeros(4, dtype=torch.int32)
+    )
+    host.resolve = Mock(return_value=torch.zeros((4, 2051), dtype=torch.int32))
+    main = SimpleNamespace(num_actual_tokens=n, max_seq_len=196608, max_query_len=query,
+                           block_table=torch.empty(2, 91, dtype=torch.int32))
+    assert host.split_prefill(layer, main, n) == (1, (4, n), (context,))
+    staged = torch.empty(4, 2176, 2, 256, dtype=torch.uint8)
+    host.prefill = Mock(return_value=(staged, staged, torch.arange(4)[None]))
+    layer.topk_indices_buffer = torch.zeros((n, 2051), dtype=torch.int32)
+    q = torch.arange(n)[:, None, None].expand(-1, 16, 256)
+    out = torch.empty_like(q)
+    descriptor = torch.empty(6, 2, 1, 512, dtype=torch.uint8)
+    forward(layer.impl, layer, q, None, None, descriptor, main, out, side.token_to_req)
+    host.prefill.assert_called_once_with(main, 1, seq_bound=context)
+    assert len(used) == 2 and used[0][1] is host.reader.k and used[1][1] is staged
+    assert not used[1][5].any() and torch.equal(q, out)
+
+
+def test_hisparse_short_then_long_prefill_keeps_distinct_boundaries(qsa_layer):
+    layer, config, _, _, _ = qsa_layer
+    config.additional_config = {"hcu_qwen4_hisparse": {"device_buffer_size": 8256}}
+    common = make_common([4, 511, 512], [False, True, True], [196608, 8192, 2048])
+    group = make_group(layer, config)
+    side = group.build_metadata(common)
+    assert side._hcu_mixed_prefill_start == 515
+    assert side._hcu_hisparse_split == (1, (4, 515, 1027))
+    assert side._hcu_prefill_bounds == (8192, 2048)
+    for invalid in (
+        common.replace(is_prefilling=None),
+        common.replace(seq_lens_cpu_upper_bound=torch.tensor([196608, 8192, 511], dtype=torch.int32)),
+    ):
+        assert not hasattr(group.build_metadata(invalid), "_hcu_hisparse_split")
+
+
 def test_hisparse_short_prefill_ignores_long_decode_bound(qsa_layer):
     from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
 

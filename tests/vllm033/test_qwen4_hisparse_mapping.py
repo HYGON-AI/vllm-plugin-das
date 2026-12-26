@@ -116,6 +116,21 @@ def test_hisparse_config_is_local_and_requires_whole_page_reuse():
         geometry(cfg, "fp8_e5m2", options)
 
 
+@pytest.mark.parametrize("key", ["mirror_layers", "offload_layers"])
+def test_hisparse_accepts_both_core_qsa_layer_names(key):
+    from hcu_vllm_das.attention.qwen4_host_cache import select_layer
+
+    cfg = SimpleNamespace(layer_types=[
+        "linear_attention", "qwen_sparse_attention", "indexed_attention",
+    ])
+    opts = {key: [1, 2], "device_buffer_size": 8256}
+    if key == "offload_layers":
+        opts["resident_size"] = 2176
+    assert [select_layer(opts, cfg, i) for i in range(3)] == [False, True, True]
+    with pytest.raises(ValueError, match=key):
+        select_layer({**opts, key: [0, 1]}, cfg, 1)
+
+
 def test_host_offload_keeps_unselected_and_draft_layers_on_device():
     from hcu_vllm_das.attention.qwen4_host_cache import geometry, select_layer
 

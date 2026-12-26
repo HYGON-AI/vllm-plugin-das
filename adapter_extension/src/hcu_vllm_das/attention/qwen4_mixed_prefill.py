@@ -12,7 +12,7 @@ MIN_QUERY_LENGTH = 512
 MIN_CONTEXT_LENGTH = 2048
 
 
-def _long_prefill_start(common, num_decode_tokens):
+def _prefill_layout(common):
     num_reqs = common.num_reqs
     tokens = common.num_actual_tokens
     fields = (
@@ -36,17 +36,20 @@ def _long_prefill_start(common, num_decode_tokens):
         return None
     phases = common.is_prefilling.tolist()
     contexts = common.seq_lens_cpu_upper_bound.tolist()
-    start = tokens
-    for req in range(num_reqs - 1, -1, -1):
-        length = lengths[req]
-        if (
-            not phases[req]
-            or length < MIN_QUERY_LENGTH
-            or contexts[req] < max(MIN_CONTEXT_LENGTH, length)
-        ):
+    return offsets, lengths, phases, contexts
+
+
+def _suffix_start(layout, num_decode_tokens, *, min_query=1, min_context=1):
+    offsets, lengths, phases, contexts = layout
+    first = len(lengths)
+    for req in reversed(range(first)):
+        if (offsets[req] < num_decode_tokens or not phases[req] or lengths[req] < min_query
+                or contexts[req] < max(min_context, lengths[req])):
             break
-        start = offsets[req]
-    return start if num_decode_tokens <= start < tokens else None
+        first = req
+    if first < len(lengths):
+        return first
+    return None
 
 
 class HcuMixedPrefillMetadataBuilder(QSAMetadataBuilder):
@@ -64,27 +67,32 @@ class HcuMixedPrefillMetadataBuilder(QSAMetadataBuilder):
             )
             and parallel.prefill_context_parallel_size == 1
             and parallel.decode_context_parallel_size == 1
-            and (metadata.num_decode_tokens > 0 or (
-                common_attn_metadata.num_reqs > 1 and hisparse_options(config) is not None
-            ))
-            and metadata.num_prefill_tokens >= MIN_QUERY_LENGTH
+            and common_attn_metadata.num_reqs > 1
+            and metadata.num_prefill_tokens > 0
         ):
-            start = _long_prefill_start(common_attn_metadata, metadata.num_decode_tokens)
-            if metadata.num_decode_tokens:
-                metadata._hcu_mixed_prefill_start = start
-            # Keep verified CPU boundaries for each long prompt. Core's uniform
-            # decode partition can misclassify shorter generation rows.
-            if start is not None and hisparse_options(config) is not None:
-                offsets = common_attn_metadata.query_start_loc_cpu.tolist()
-                first = offsets.index(start)
-                if all(b - a <= 1 + config.num_speculative_tokens
-                       for a, b in pairwise(offsets[:first + 1])):
+            g12 = metadata.num_decode_tokens > 0 and metadata.num_prefill_tokens >= MIN_QUERY_LENGTH
+            stage = hisparse_options(config) is not None
+            if not (g12 or stage):
+                return metadata
+            layout = _prefill_layout(common_attn_metadata)
+            if layout is None:
+                return metadata
+            offsets, lengths, _, contexts = layout
+            if g12:
+                start = _suffix_start(layout, metadata.num_decode_tokens,
+                                      min_query=MIN_QUERY_LENGTH, min_context=MIN_CONTEXT_LENGTH)
+                metadata._hcu_mixed_prefill_start = offsets[start] if start is not None else None
+            # Staging depends on page capacity, not the G12 tile thresholds.
+            # Only the bounded decode prefix may use the physical reader.
+            if stage:
+                first = _suffix_start(layout, metadata.num_decode_tokens)
+                if first is not None and all(
+                    n <= 1 + config.num_speculative_tokens for n in lengths[:first]
+                ):
                     metadata._hcu_hisparse_split = (first, tuple(offsets[first:]))
                     # Snapshot the validated CPU bounds. MRV2 recycles the
                     # backing tensor, and the device lengths may be shorter.
-                    metadata._hcu_prefill_bounds = tuple(
-                        common_attn_metadata.seq_lens_cpu_upper_bound[first:].tolist()
-                    )
+                    metadata._hcu_prefill_bounds = tuple(contexts[first:])
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata):

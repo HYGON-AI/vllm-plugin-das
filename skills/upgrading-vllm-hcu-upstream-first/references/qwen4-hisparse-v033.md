@@ -15,7 +15,8 @@
 --additional-config '{"hcu_qwen4_hisparse":{"device_buffer_size":8256,"offload_layers":[27,31,35,39],"resident_size":4352}}'
 ```
 
-* 层号从零开始，只选主模型的 `indexed_attention` 层。其他层、草稿模型、
+* 层号从零开始，只选主模型的 `indexed_attention` 或旧名
+  `qwen_sparse_attention` 层。其他层、草稿模型、
   GDN 状态和压缩索引仍使用原路径。选中层通过独立写入操作更新主机 KV，
   不允许融合预处理直接向单行设备描述符写入整页。
 * `device_buffer_size` 至少要容纳每轮所有选点的并集。DFlash3 需要
@@ -25,6 +26,11 @@
   按实际物理块数 × 页长 × 1024 字节 × 卸载层数预留。
 * 单独配置 `device_buffer_size` 会保留完整的 GPU KV 并增加主机镜像，
   只适合功能验证。移除整个 `hcu_qwen4_hisparse` 键即可恢复原路径。
+* 热缓存和驻留区按服务端 `max_num_seqs` 预分配。8 层、128 个槽位、
+  每槽 8256 热行加 19584 驻留行，仅这两区就需要 27.19 GiB。
+  调高显存比例不能消除初始化时的预分配。先核对模型加载和图捕获后的可用容量。
+* 混合批按 CPU 元数据中的请求边界和上下文上界分段暂存。短预填充也可借用
+  空闲槽位。512 行和 2048 上下文的门槛只控制 G12 选路。
 
 ## 256K 单请求预填充
 
