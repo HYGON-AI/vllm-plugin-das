@@ -7,6 +7,19 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+### SlimQuant W4A8 storage
+
+For the packed AITER backend, test Core's real `replace_parameter` with both
+raw views and a separately allocated shuffle. Core can retain the checkpoint
+storage. Check that each runtime weight uses the installed parameter storage,
+that the provider recognizes the pair, and that scales are transformed once.
+Measure allocated memory after releasing the preparation temporaries. For
+R1 EP8 the two INT4 weights per layer and rank total 672 MiB at local geometry
+(32, 7168, 2048). Compare eager output and graph replay with the original
+provider output. Test IPC restore separately and keep the legacy provider's
+existing eligibility and IPC restrictions. Use `--moe-backend aiter` for the
+packed test and record the auto result separately.
+
 ### DSpark checkpoint loading
 
 Inspect the target and draft shard counts separately on each host. For V4.1
