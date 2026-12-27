@@ -7,6 +7,18 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+### Hy4.1 Flash
+
+Inspect both the outer and text configs and the indexed draft tensors.
+Run the W4A8 and W8A8 targets separately with the upstream HY4 reasoning and
+tool parsers. Verify that Core owns both registry entries. Restrict HCU
+sparse attention to the Flash decoder under the custom-op switch. Check
+duplicate and undeclared draft tensors and missing target weights.
+Test DFly separately. A fuse012 draft with logit correction requires its
+own validation. Never rewrite it to slot0 or enable hidden correction to
+pass configuration checks. Record target generation and draft acceptance
+as independent results.
+
 Bind CPU replay ExtensionContext to the installed vLLM version. Compare optional DSpark weights with the same native loader. Check both INT8 and channel FP8 empty batches through the public linear forward. Run replay scripts in separate processes with the matching Adapter. CPU doubles do not certify device kernels or RDMA.
 
 ### Respect explicit Core GDN choices

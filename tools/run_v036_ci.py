@@ -55,6 +55,7 @@ QUALIFICATION = {f'qualify-{arch}': arch
 DEVICE_ARCH = {'device': 'gfx936', 'device-gfx938': 'gfx938', **QUALIFICATION}
 DEVICE_TIERS = (*DEVICE_ARCH, *MULTI_HCU_TESTS)
 MIXED_GFX938_TESTS = ('tests/vllm036/test_hy4_standalone_gate_flags.py',
+                      'tests/vllm036/test_hy41_flash.py',
                       'tests/vllm036/test_pcp_short_extend.py',
                       'tests/vllm036/test_minimax31_prefill_gpu.py',
                       'tests/vllm036/test_minimax31_shared_w8a8_gpu.py',

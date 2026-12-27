@@ -392,6 +392,10 @@ def extension_spec():
         model_selected = hisparse_requested or _model_activation.requested
         try:
             _activate(context, selection, model_selected=model_selected)
+            from . import hy4_native
+            if hy4_native.supported(context):
+                from . import hy41_flash
+                hy41_flash.install()
             _model_activation.bind(context)
         except Exception as error:
             if ((hisparse_requested or _model_activation.requested) and not any(selection)

@@ -70,7 +70,6 @@ def test_hisparse_window_admission_precedes_mixed_batch_override(monkeypatch):
 
     class Core:
         def __init__(self, spec, layers, config, device):
-            self.use_hisparse = True
             self.fp8_use_mixed_batch = False
             self.vllm_config = config
 
@@ -101,8 +100,11 @@ def test_hisparse_window_admission_precedes_mixed_batch_override(monkeypatch):
     parallel = SimpleNamespace(tensor_parallel_size=4, prefill_context_parallel_size=1,
                                decode_context_parallel_size=1)
     config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype='fp8_ds_mla'),
+                             attention_config=SimpleNamespace(hisparse_config=None),
                              scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
                              parallel_config=parallel)
+    assert not window(None, [], config, 0)._compact_window
+    config.attention_config.hisparse_config = object()
     assert not builder(None, [], config, 0)._use_compact_prefill
     obj = window(None, [], config, 0)
     assert obj._use_compact_prefill
