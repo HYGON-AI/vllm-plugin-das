@@ -547,6 +547,10 @@ def main():
         print(json.dumps(files)); return 0
     if not files:
         raise ValueError('v0.36 suite is empty')
+    # Pytest normally creates these directories, but isolated workers need them first.
+    for report in (args.junit, args.parallel_portable_junit):
+        if report is not None:
+            report.parent.mkdir(parents=True, exist_ok=True)
     ids = None
     if args.tier in DEVICE_ARCH:
         expected = DEVICE_ARCH[args.tier]

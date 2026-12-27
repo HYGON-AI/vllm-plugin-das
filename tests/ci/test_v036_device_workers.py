@@ -134,6 +134,36 @@ class DeviceWorkers(unittest.TestCase):
                     self.assertRaises(ValueError):
                 runner.pytest_sessionstart(session)
 
+    def test_nested_junit_paths_are_created_only_for_runs(self):
+        files = ['a.py', 'b.py']
+
+        def execute(cmd, **kwargs):
+            write_report(Path(cmd[cmd.index('--junitxml') + 1]), [f for f in files if f in cmd])
+            return SimpleNamespace(returncode=0)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.dict(os.environ, {}, clear=True),
+              patch.object(runner, 'selected_files', return_value=files),
+              patch.object(runner, '_visible_arches', return_value=['gfx936'] * 2),
+              patch.object(runner, '_installed_vllm', return_value=('0.36.0', 'site')),
+              patch.object(runner, '_vllm_release', return_value=(0, 36, 0)),
+              patch.object(runner, '_install_plugin'),
+              patch.object(runner, '_run_public_selector_cases'),
+              patch.object(runner.subprocess, 'run', side_effect=execute)):
+            for workers in (1, 2):
+                root = Path(tmp) / str(workers)
+                device = root / 'device' / 'report.xml'
+                cpu = root / 'portable' / 'report.xml'
+                argv = ['ci', '--tier', 'device', '--junit', str(device)]
+                with patch.object(sys, 'argv', [*argv, '--list']), patch('builtins.print'):
+                    self.assertEqual(runner.main(), 0)
+                self.assertFalse(root.exists())
+                with patch.object(sys, 'argv', [*argv, '--device-workers', str(workers),
+                                                '--parallel-portable-junit', str(cpu)]):
+                    self.assertEqual(runner.main(), 0)
+                for path in (device, cpu):
+                    self.assertEqual(len(list(runner.validate_result(path).iter('testcase'))), 4)
+
     def test_serial_device_reconciles_fresh_collection_before_accepting_junit(self):
         def execute(cmd, **kwargs):
             self.assertIn('tools.run_v036_ci', cmd)
