@@ -166,6 +166,12 @@ Use fewer workers on a busy filesystem. Keep the two-pass content check for
 release validation.
 Save each scan as a separate JSON file, then run
 `python -S -m tools.vllm_pd_checkpoint compare p.json d.json` on the saved reports.
+For legacy FP8 checkpoints, inspect any disagreement between index and shard
+headers before launching. If the only change is a same-shard `.scale` entry
+stored as `.weight_scale_inv`, use the paired Adapter's explicit `scale-index`
+command in a separate directory. Reject duplicate tensors, wrong owners and
+partial matches. Repeat the strict full scans and serve the verified paths.
+Keep proxy-only decode and direct prefill graph windows independent.
 Check the actual tensor types of wo_a, lm_head and the Markov head even for the
 same model release. Record the indexer and graph mode selected by each device.
 Treat graph capture and replay as separate observations. Keep the HCU-specific
