@@ -75,7 +75,10 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
   PCP+EP+MTP3 与 DCP+EP+MTP3。变更触及前端、内存或加载时检查 Rust、
   `--max-model-len -1`、extensible KV、NUMA、AWQ、preload 与 ipc_cache。
 - PD 分离和卸载优先验证 Adapter 的 `vllm-mooncake`。PD 对照代理与直连答案、
-  传输字节、外部 KV、失败计数和真实 MTP 宽度。双节点另查 RDMA 设备计数。
+  传输字节、外部 KV、失败计数和真实 MTP 宽度。双节点留存同一评测窗口 P 端
+  `port_xmit_data` 和 D 端 `port_rcv_data` 的前后原始计数，分别核对传输量。
+  区分端口总流量与本次服务流量。检查 `graphs.batches` 中实际和补齐 token 数，
+  直连探针不得补入正式评测，精度和图覆盖分别记录。
   Store 使用独立实例写入和回读，排除本地前缀命中。内存与磁盘结果分开。
 - 每条模型记录写上版本、模型、卡型、启动命令、精度基线、HumanEval 前 32 题逐题
   差异和实际后端。不能以单一模型通过推断全部架构。无资源时明确列出缺口。

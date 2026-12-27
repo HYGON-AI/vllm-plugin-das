@@ -135,6 +135,22 @@ concurrency and effort for that comparison. Report isolated decode graph
 dispatches separately from mixed probes, even if only FULL was dispatched.
 An exact P/D receipt and zero transfer errors do not establish accuracy.
 
+For two-host acceptance, capture raw port_xmit_data on the producer and
+port_rcv_data on the consumer immediately around the same idle-to-idle
+EvalScope window. Keep four separate files. In the paired Adapter, use
+`python -m tools.vllm_evalscope` with PyYAML installed. Add
+`--rdma-tx-counters tx.before tx.after --rdma-rx-counters rx.before rx.after`
+to the strict Mooncake arguments. Each port delta must cover the payload.
+The two port-wide counters can include other traffic. Record per-engine
+external KV and draft increments. With PCP8 and DP4, keep eight transfers
+per task and change the expected decode engine count to four.
+
+Check the isolated graph result even if accuracy and transport pass.
+For example, DSpark5 can produce only 6-token FULL batches at D. Read the
+`graphs.batches` histogram, preserve the failing status and keep direct
+prefill probes out of the evaluation window. Verify owned process exit,
+device release and binding warnings separately.
+
 For the v0.36 DeepSeek V4.1 Layer Split producer, start with
 `VLLM_HCU_DSV41_PCP_ATTENTION=1 HCU_VLLM_PCP_IMPL=native vllm serve "$MODEL" -pcp 8 --enable-expert-parallel --enable-layer-split --enforce-eager`
 and add the paired transport and draft settings. Keep these PCP switches
