@@ -295,6 +295,28 @@ def test_fp8_direct_decode_uses_cache_device_arch(monkeypatch, layout, arch, dty
     paged_attention._cache_arch.cache_clear()
 
 
+@pytest.mark.parametrize("layout", ["bhsd", "bshd"])
+@pytest.mark.parametrize("arch,groups,dim,dtype,expected", [
+    ("gfx938", 4, 128, torch.bfloat16, "core"),
+    ("gfx938", 8, 128, torch.bfloat16, "native"),
+    ("gfx938", 4, 64, torch.bfloat16, "native"),
+    ("gfx938", 4, 128, torch.float16, "native"),
+    ("gfx92a", 4, 128, torch.bfloat16, "native"),
+    ("gfx946", 4, 128, torch.bfloat16, "native"),
+])
+def test_e4m3_short_decode_admission(monkeypatch, layout, arch, groups, dim, dtype, expected):
+    from hcu_vllm_das.attention import paged_attention as pa
+
+    monkeypatch.setattr(pa, "_cache_arch", lambda device: arch)
+    monkeypatch.setattr(pa, "run_stride_aware_paged_attention", lambda kw: "core")
+    shape = (4, 64) if layout == "bhsd" else (64, 4)
+    pages = torch.empty(6, *shape, dim, dtype=torch.float8_e4m3fn).as_subclass(_CPUBackedCudaCache)
+    arguments = dict(q=torch.empty(1, 4 * groups, dim, dtype=dtype), k=pages[::2], v=pages[1::2],
+                     block_table=torch.tensor([[1]], dtype=torch.int32),
+                     layout=layout, max_seqlen_q=1)
+    assert pa.run_paged_attention(lambda **kw: "native", arguments) == expected
+
+
 @pytest.mark.parametrize('kind', ['cpu', 'bf16', 'page32', 'unequal', 'prefill'])
 def test_fp8_dispatch_leaves_other_paths_without_gpu_probe(monkeypatch, kind):
     from hcu_vllm_das.attention.paged_attention import run_paged_attention

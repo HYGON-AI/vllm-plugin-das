@@ -66,7 +66,19 @@ def _unsupported_fp8_direct_decode(arguments: dict[str, Any]) -> bool:
     from hcu_adapter.bridges.vllm_capabilities import FP8_KV_DTYPE
 
     requested = "fp8_e5m2" if key.dtype == torch.float8_e5m2 else "fp8_e4m3"
-    return FP8_KV_DTYPE.get(_cache_arch(key.device)) != requested
+    arch = _cache_arch(key.device)
+    if FP8_KV_DTYPE.get(arch) != requested:
+        return True
+    # On gfx938, native E4M3 PA with four BF16 queries per KV head
+    # exceeds the FP32 reference tolerance even with byte-exact KV pages.
+    # Core can read those pages directly without gathering the full context.
+    query = arguments["q"]
+    kv_heads = key.shape[1 if page_axis == 2 else 2]
+    return (
+        arch == "gfx938" and key.dtype == torch.float8_e4m3fn
+        and key.shape[-1] == 128 and query.dtype == torch.bfloat16
+        and query.shape[-2] == 4 * kv_heads
+    )
 
 
 def run_paged_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:

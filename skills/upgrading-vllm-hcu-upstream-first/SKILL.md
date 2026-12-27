@@ -24,6 +24,21 @@ and progress after launch. Distinguish staging from inference. Reassign freed
 groups promptly and record any idle capacity due to storage, memory, topology
 or lack of independent work. Release only processes owned by this run.
 
+### FP8 paged decode on vLLM 0.36
+
+Run the native short-prefix tests on both gfx936 (E5M2) and gfx938 (E4M3).
+For BF16 queries with four query heads per KV head, head size 128 and
+64-token pages, verify that gfx938 single-token decode reads the original
+pages through Core's stride-aware attention. Confirm the vendor entry on
+gfx936. Check both BHSD and BSHD, non-unit scales, KV bytes, page crossings
+and graph replay against the same FP32 reference. Keep prefill and other
+geometries on their existing paths. Recheck this exception before removing
+it on a vendor library upgrade. A correct write alone does not qualify decode.
+
+```bash
+VLLM036_HCU_TEST=1 python -B -m pytest -q tests/vllm036/test_paged_attention_hcu.py tests/vllm036/test_paged_attention.py
+```
+
 ### Hy4.1 Flash
 
 Inspect both the outer and text configs and the indexed draft tensors.
