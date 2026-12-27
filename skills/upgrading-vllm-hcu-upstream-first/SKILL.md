@@ -27,8 +27,12 @@ model limit matches the capture bound. Count a full last page for every
 padded row. Keep the paged fallback if the sum exceeds 16,384 tokens or
 the bound is unknown. Never use the lengths from an example batch to size
 a replay buffer. Recheck both layouts with changed page IDs at 9, 67 and
-16,384 tokens. Revisit the guard when the vendor wrapper removes the fixed
-capture workspace.
+16,384 tokens. A single cropped row can remain a view. Also replay two
+rows of 129 pages at a limit of 8,191 and four rows of 68 pages at 4,096.
+Swap short and cross-page requests. Change each row's last page and verify
+that the contiguous copy follows the new IDs while the original table stays
+intact. Compare each row with an independent FP32 reference. Revisit the
+guard when the vendor wrapper removes the fixed capture workspace.
 
 ### SlimQuant W4A8 storage
 
