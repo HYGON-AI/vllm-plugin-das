@@ -29,6 +29,7 @@ def reset_gdn_decode_state(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(gdn_decode, "_plan_state", None)
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.delenv("VLLM_HCU_GDN_DECODE_BACKEND", raising=False)
+    monkeypatch.delenv("VLLM_GDN_DECODE_KERNEL", raising=False)
 
 
 class _FakeTensor(torch.Tensor):
@@ -299,6 +300,31 @@ def test_packed_decode_rejects_invalid_inputs_before_any_kernel(
     with pytest.raises(ValueError):
         qwen.fused_recurrent_gated_delta_rule_packed_decode(**inputs)
     assert not calls
+
+
+@pytest.mark.parametrize("vendor", [None, "hcu-aiter", "hcu-boltops"])
+def test_upstream_triton_preserves_core_decode(monkeypatch, vendor):
+    if vendor:
+        monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", vendor)
+    monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", "cuda")
+    assert environment.gdn_decode_backend() == (vendor or "hcu-aiter")
+    vendor_key = environment.gdn_model_routing_compile_identity()
+    prefill = environment.gdn_prefill_backend()
+
+    monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", "TrItOn")
+    assert gdn_backend.requested_backend("decode") == "triton"
+    assert environment.gdn_prefill_backend() == prefill
+    assert environment.gdn_model_routing_compile_identity() != vendor_key
+    qwen, modules = _make_fake_core([])
+    qwen.GDN_AITER_TRITON_AVAILABLE = True
+    original = qwen.fused_recurrent_gated_delta_rule_packed_decode
+    assert gdn_decode.install(importer=modules.__getitem__)
+    assert not qwen.GDN_AITER_TRITON_AVAILABLE
+    assert qwen.fused_recurrent_gated_delta_rule_packed_decode is original
+    upstream_key = gdn_decode.compile_identity()
+    monkeypatch.delenv("VLLM_GDN_DECODE_KERNEL")
+    monkeypatch.setenv("VLLM_HCU_GDN_DECODE_BACKEND", "triton")
+    assert gdn_decode.compile_identity() == upstream_key
 
 
 def test_master_off_or_triton_skips_install(monkeypatch: pytest.MonkeyPatch) -> None:

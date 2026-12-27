@@ -7,6 +7,15 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+### Respect explicit Core GDN choices
+
+Keep the default serve command free of GDN overrides. For a decode control
+run, set only `VLLM_GDN_DECODE_KERNEL=triton`. Verify that decode uses Core,
+that vendor decode and Qwen4 replay stay inactive, and that prefill is
+unchanged. Check the effective compile identity as well as the Core log.
+Use the same checkpoint, graph mode, MTP depth and seeds for both runs.
+Report duplicate tool calls separately for streamed and non-streamed replies.
+
 ### Qualify a new HCU wheel
 
 In a disposable Linux environment with the candidate Adapter and Core wheels,

@@ -10,7 +10,6 @@ from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
 
 import ctypes
 import logging
-import os
 from functools import wraps
 from hashlib import sha256
 from pathlib import Path
@@ -34,7 +33,6 @@ def configure(cfg):
         and spec.method in ("mtp", "dflash")
         and cfg.model_config.dtype == torch.bfloat16
         and gdn_decode_backend() == "hcu-aiter"
-        and os.getenv("VLLM_GDN_DECODE_KERNEL", "").strip().lower() != "triton"
         and spec.num_speculative_tokens == 3
         and uses_gpu_model_runner(cfg)
         and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1

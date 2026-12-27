@@ -171,20 +171,21 @@ def gdn_decode_backend() -> str:
     """Return the HCU GDN decode backend under the master gate.
 
     Defaults to ``hcu-aiter`` (with runtime fallback to ``hcu-boltops`` then
-    official ``triton``). Explicit master OFF rolls back to ``triton``.
+    official ``triton``). Master OFF or an explicit Core Triton request
+    leaves decode to Core, including when a vendor preference is present.
     """
     if not optional_custom_ops_allowed():
         return "triton"
-    raw = os.environ.get(_GDN_DECODE_BACKEND_SWITCH)
-    if raw is None:
-        return "hcu-aiter"
+    raw = os.environ.get(_GDN_DECODE_BACKEND_SWITCH, "hcu-aiter")
     normalized = raw.strip().lower()
-    if normalized in _GDN_BACKENDS:
-        return normalized
-    raise ValueError(
-        f"{_GDN_DECODE_BACKEND_SWITCH} must be one of "
-        f"{sorted(_GDN_BACKENDS)}, got {raw!r}"
-    )
+    if normalized not in _GDN_BACKENDS:
+        raise ValueError(
+            f"{_GDN_DECODE_BACKEND_SWITCH} must be one of "
+            f"{sorted(_GDN_BACKENDS)}, got {raw!r}"
+        )
+    if os.getenv("VLLM_GDN_DECODE_KERNEL", "").strip().lower() == "triton":
+        return "triton"
+    return normalized
 
 
 def gdn_decode_compile_identity() -> str:
