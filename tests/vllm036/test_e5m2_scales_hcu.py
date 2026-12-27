@@ -32,6 +32,14 @@ def _reference(q, k, v):
 @pytest.mark.parametrize("scale_multiplier", (1.0, 0.001))
 @torch.inference_mode()
 def test_nonunit_attention_changed_graph_inputs(layout, dtype, nq, scale_multiplier):
+    _check_attention(layout, dtype, nq, scale_multiplier)
+    if nq == (3, 11):
+        # Capture again with an exact rectangular maximum. A ragged max of
+        # 11 would bypass the short-prefill guard even with two 7-token rows.
+        _check_attention(layout, dtype, (7, 7), scale_multiplier)
+
+
+def _check_attention(layout, dtype, nq, scale_multiplier):
     import vllm._C_stable_libtorch  # noqa: F401
     from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
 
@@ -60,7 +68,6 @@ def test_nonunit_attention_changed_graph_inputs(layout, dtype, nq, scale_multipl
     vs = (torch.tensor([[1.25], [1.5]], device=device) * scale_multiplier).expand(2, hk)
     out = torch.empty_like(query)
     slots = [torch.empty(n, device=device, dtype=torch.int64) for n in nk]
-    lse = []
 
     def run():
         for b, n in enumerate(nk):
@@ -78,11 +85,11 @@ def test_nonunit_attention_changed_graph_inputs(layout, dtype, nq, scale_multipl
         )
         if max(nq) > 1:
             assert isinstance(result, tuple) and result[0] is out
-            lse[:] = [result[1]]
-        else:
-            assert result is out
+            return result[1]
+        assert result is out
+        return None
 
-    def check():
+    def check(lse):
         start = 0
         for b, n in enumerate(nq):
             k = (keys[b].float() / ks[b, :, None]).to(torch.float8_e5m2).float()
@@ -92,18 +99,18 @@ def test_nonunit_attention_changed_graph_inputs(layout, dtype, nq, scale_multipl
             )
             torch.testing.assert_close(out[start:start+n].float(), expected, atol=0.025, rtol=0.025)
             start += n
-        if lse:
-            assert lse[0].shape == (h, sum(nq))
-            assert torch.isfinite(lse[0]).all()
+        if max(nq) > 1:
+            assert lse.shape == (h, sum(nq))
+            assert torch.isfinite(lse).all()
 
     saved_query = query.clone()
     for _ in range(3):
-        run()
+        lse = run()
     torch.testing.assert_close(query, saved_query, atol=0, rtol=0)
-    check()
+    check(lse)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        run()
+        graph_lse = run()
     for wave in range(3):
         query.copy_(torch.randn_like(query))
         for key, value in zip(keys, values):
@@ -113,7 +120,24 @@ def test_nonunit_attention_changed_graph_inputs(layout, dtype, nq, scale_multipl
         vs[:, 0].copy_(torch.tensor([1.375 + wave * 0.125, 0.875 + wave * 0.125], device=device) * scale_multiplier)
         table.copy_(table.flip(1))
         saved_query = query.clone()
+        packed.zero_()
+        out.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(query, saved_query, atol=0, rtol=0)
-        check()
+        check(graph_lse)
+
+        # Eager rewrites the same buffers. Preserve replay results, including
+        # the LSE allocated during capture, before changing either buffer.
+        observed = out.clone()
+        cache_bytes = packed.clone()
+        observed_lse = graph_lse.clone() if graph_lse is not None else None
+        packed.zero_()
+        out.fill_(float("nan"))
+        eager_lse = run()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(query, saved_query, atol=0, rtol=0)
+        torch.testing.assert_close(packed, cache_bytes, atol=0, rtol=0)
+        torch.testing.assert_close(out, observed, atol=0, rtol=0)
+        if observed_lse is not None:
+            torch.testing.assert_close(eager_lse, observed_lse, atol=0, rtol=0)

@@ -7,6 +7,19 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+### E5M2 graph parity
+
+On gfx928 or gfx936 run the installed Plugin's
+`tests/vllm036/test_e5m2_scales_hcu.py` with `VLLM036_HCU_TEST=1`.
+Check both BHSD and BSHD. Capture ragged (3, 11) and rectangular (7, 7)
+prefill separately with their actual query bounds. After each change of input,
+page IDs and scales, compare the replayed KV bytes, output and prefill LSE
+exactly with eager execution on the same buffers. Keep the independent FP32
+reference. These small tables do not exercise the large-table capture path.
+For a model mismatch, record actual and padded queries, page-table dimensions,
+KV dtype, dispatch and the first divergent token. Hold loading strategy,
+parallelism, frontend and performance mode fixed while changing one factor.
+
 ### SlimQuant W4A8 storage
 
 For the packed AITER backend, test Core's real `replace_parameter` with both
