@@ -7,6 +7,23 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+### Parallel hardware validation
+
+Use all authorized idle devices on each node while independent work is pending.
+Map physical IDs to the container first. Exclude reserved devices and running
+jobs. Assign disjoint groups to device CI, frontend comparisons, KV and MoE
+tests. Keep contiguous groups available for multi-rank jobs. With the matching
+Adapter checkout, validate the whole batch before dispatch, for example
+
+```bash
+python -m tools.hcu_ci_preflight --devices 0,1,2,3,4,5,6 --group ep-int8=0,1 --group frontend=2 --group device=3 --group ep-bf16=4,5 --group kv=6
+```
+
+The scheduler owns the reservation. Check actual worker PIDs, memory, logs
+and progress after launch. Distinguish staging from inference. Reassign freed
+groups promptly and record any idle capacity due to storage, memory, topology
+or lack of independent work. Release only processes owned by this run.
+
 ### Hy4.1 Flash
 
 Inspect both the outer and text configs and the indexed draft tensors.
