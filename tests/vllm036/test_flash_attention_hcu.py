@@ -400,6 +400,7 @@ def test_hcu_writer_and_vendor_varlen_replay_with_changed_graph_inputs(
         )
     ),
 )
+@pytest.mark.kv_e5m2
 @torch.inference_mode()
 def test_hcu_e5m2_writer_to_vendor_varlen_matches_quantized_reference(
     layout_name,
@@ -495,6 +496,7 @@ def test_hcu_e5m2_writer_to_vendor_varlen_matches_quantized_reference(
 
 
 @pytest.mark.parametrize("layout_name", ("LBHNC", "LBNHC"))
+@pytest.mark.kv_e5m2
 @torch.inference_mode()
 def test_hcu_e5m2_writer_supports_per_head_scales(layout_name):
     torch.manual_seed(83)
@@ -551,6 +553,7 @@ def test_hcu_e5m2_writer_supports_per_head_scales(layout_name):
 
 
 @pytest.mark.parametrize("layout_name", ("LBHNC", "LBNHC"))
+@pytest.mark.kv_e5m2
 @torch.inference_mode()
 def test_hcu_e5m2_writer_and_vendor_replay_changed_graph_inputs(layout_name):
     import vllm._C_stable_libtorch  # noqa: F401

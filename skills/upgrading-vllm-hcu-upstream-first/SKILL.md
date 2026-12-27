@@ -48,6 +48,9 @@ keep the upstream opt-out. A FULL_AND_PIECEWISE request followed by
 FULL_DECODE_ONLY is a downgrade. Count actual prefill and decode replays
 in the same interval. Size capture buckets for the tokenized prompt, not
 only the maximum concurrent sequence count.
+For DFly7, check both dispatch types within the isolated 32-chat window
+itself. Keep tool probes separate. Verify seven draft positions and compare
+accepted, verified and proposed token deltas with the served model's metrics.
 
 Bind CPU replay ExtensionContext to the installed vLLM version. Compare optional DSpark weights with the same native loader. Check both INT8 and channel FP8 empty batches through the public linear forward. Run replay scripts in separate processes with the matching Adapter. CPU doubles do not certify device kernels or RDMA.
 
@@ -82,6 +85,10 @@ exact DP8 transport or EP8 kernel case on each rank. When a pytest ID changes,
 update the runner and negative tests together and rerun on hardware.
 Verify Core `_C.rms_norm` with BF16 and changed-input replay, both KV layouts
 (LBHNC and LBNHC), E5M2 on gfx928/gfx936 and E4M3 on gfx92a/gfx938/gfx946.
+Run the shared FP16/BF16 FlashAttention writer, ragged prefill and mixed
+PD tests in both full device tiers. Mark E5M2-only writer cases in mixed
+modules with `kv_e5m2`. Keep the dedicated E4M3 suite on gfx938 in these
+two tiers. Cross-format numerical controls do not qualify a model's KV path.
 Except on gfx928, require AITER INT8 MoE at M=1, 16 and 128 against Triton.
 These are operator checks. Track public backend routing, full device tiers,
 model accuracy and distributed runs separately. Keep gfx946 pending until

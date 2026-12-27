@@ -128,7 +128,8 @@ class SelectionTests(unittest.TestCase):
     def test_attention_runs_on_both_devices_and_units_stay_portable(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v036_ci import test_files
-        devices = ('tests/vllm036/test_paged_attention_hcu.py',
+        devices = ('tests/vllm036/test_flash_attention_hcu.py',
+                   'tests/vllm036/test_paged_attention_hcu.py',
                    'tests/vllm036/test_dense_varlen_hcu.py')
         unit = 'tests/vllm036/test_paged_attention.py'
         for tier in ('device', 'device-gfx938'):
@@ -164,6 +165,8 @@ class SelectionTests(unittest.TestCase):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v036_ci import test_files
         self.assertIn('tests/vllm036/test_e4m3_attention_hcu.py', test_files('device-gfx938'))
+        self.assertNotIn('tests/vllm036/test_e4m3_attention_hcu.py', test_files('device'))
+        self.assertNotIn('tests/vllm036/test_e5m2_scales_hcu.py', test_files('device-gfx938'))
         self.assertNotIn('tests/vllm036/test_e4m3_attention_hcu.py', test_files('portable'))
 
     def test_qwen4_qsa_numerics_and_replay_run_on_both_devices(self):
@@ -220,6 +223,7 @@ class SelectionTests(unittest.TestCase):
         self.assertNotIn(deepgemm, test_files('portable'))
         self.assertEqual(set(test_files('device')), {
             p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests/vllm036').glob('*_hcu.py')
+            if p.name != 'test_e4m3_attention_hcu.py'
         } | {
             p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests/vllm036/gfx936').glob('*_hcu.py')
         } | {'tests/vllm036/test_slimquant.py',

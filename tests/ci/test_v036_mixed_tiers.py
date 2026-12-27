@@ -85,12 +85,21 @@ class MixedTierContracts(unittest.TestCase):
 
     def test_gfx938_mixed_contracts_stay_collected(self):
         command = self.run_tier('device-gfx938').args[0]
-        self.assertEqual(command[command.index('-m', 4) + 1], 'hcu')
+        self.assertEqual(command[command.index('-m', 4) + 1], 'hcu and not kv_e5m2')
         for tier in ('portable', 'device-gfx938'):
             files = RUNNER.test_files(tier)
             for name in ('minimax31_online_markov', 'dsv4_decode', 'dsv4_prefill',
                          'hy4_dfly_synthetic_config'):
                 self.assertEqual(files.count(f'tests/vllm036/test_{name}.py'), 1)
+
+    def test_flash_writer_only_excludes_e5m2_cases_on_gfx938(self):
+        path = ROOT / 'tests/vllm036/test_flash_attention_hcu.py'
+        methods = [node for node in ast.parse(path.read_text(encoding='utf-8')).body
+                   if isinstance(node, ast.FunctionDef) and node.name.startswith('test_')]
+        marked = {node.name for node in methods
+                  if any(ast.unparse(d) == 'pytest.mark.kv_e5m2' for d in node.decorator_list)}
+        self.assertTrue(marked)
+        self.assertEqual(marked, {node.name for node in methods if 'e5m2' in node.name})
 
     def test_architecture_markers_do_not_orphan_mixed_cases(self):
         gfx938 = set(RUNNER.test_files('device-gfx938'))

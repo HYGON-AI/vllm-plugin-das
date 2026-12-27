@@ -71,10 +71,12 @@ INT8_DEVICE_TESTS = ('tests/vllm036/test_aiter_int8_public_hcu.py',
                     'tests/vllm036/test_aiter_int8_ct_graph_hcu.py',
                     'tests/vllm036/test_dsv41_megamoe_staging_hcu.py',
                     'tests/vllm036/test_v41_int8_projections_hcu.py')
-ATTENTION_DEVICE_TESTS = ('tests/vllm036/test_paged_attention_hcu.py',
+E4M3_ATTENTION_TEST = 'tests/vllm036/test_e4m3_attention_hcu.py'
+ATTENTION_DEVICE_TESTS = ('tests/vllm036/test_flash_attention_hcu.py',
+                          'tests/vllm036/test_paged_attention_hcu.py',
                           'tests/vllm036/test_dense_varlen_hcu.py',
                           'tests/vllm036/test_glm_loop_sparse_hcu.py',
-                          'tests/vllm036/test_e4m3_attention_hcu.py',
+                          E4M3_ATTENTION_TEST,
                           'tests/vllm036/test_qwen4_qsa_hcu.py')
 QWEN_DEVICE_TESTS = ('tests/vllm036/test_gdn_prefill_hcu.py',
                      'tests/vllm036/test_gdn_decode_hcu.py',
@@ -88,7 +90,7 @@ DENSE_DEVICE_TESTS = ('tests/vllm036/test_distill_qwen_dense_hcu.py',
 
 def _has_hcu_contracts(path):
     """Read marker declarations without importing portable test modules."""
-    tree = ast.parse(path.read_text(), filename=str(path))
+    tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
     def marked(value):
         return any(isinstance(node, ast.Attribute)
                    and ast.unparse(node) == 'pytest.mark.hcu'
@@ -149,6 +151,9 @@ def test_files(tier):
     if tier != 'device-gfx938':
         candidates = [p for p in candidates if p.relative_to(ROOT).as_posix() not in HY4_GFX938_TESTS]
     if tier == 'device':
+        # The dedicated E4M3 writer is for gfx938. Keep cross-format
+        # numerical controls in the shared paged-attention suite.
+        candidates = [p for p in candidates if p != ROOT / E4M3_ATTENTION_TEST]
         candidates.extend(sorted((directory / 'gfx936').glob('test_*.py')))
     if tier == 'device-gfx938':
         # These installed INT8, attention, GDN and dense contracts admit both HCU
@@ -434,7 +439,8 @@ def main():
         return run_multi_hcu(args.tier, environment, args.junit.resolve())
     # A file may contain portable contracts and marked HCU numerics together.
     # Select actual pytest markers rather than inferring hardware from its name.
-    markers = {'device': 'hcu and not gfx938', 'portable': 'not hcu'}
+    markers = {'device': 'hcu and not gfx938', 'device-gfx938': 'hcu and not kv_e5m2',
+               'portable': 'not hcu'}
     marker_args = [] if args.tier == 'source' else ['-m', markers.get(args.tier, 'hcu')]
     if args.tier == 'portable':
         return run_portable_tests(files, environment, args.junit.resolve(), args.portable_workers)
