@@ -11,6 +11,15 @@ from hcu_vllm_das.moe import shared_act_quant as fusion
 pytestmark = pytest.mark.hcu
 
 
+@pytest.fixture(scope="module", autouse=True)
+def activate_runtime():
+    # VllmConfig checks platform health. A fresh shard cannot rely on another
+    # test to activate the runtime before shared_fp8_selected_ops patches it.
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
 @pytest.mark.parametrize("custom_ops", [
     ["all", "-quant_fp8"], ["all", "-silu_and_mul_with_clamp"],
