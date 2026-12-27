@@ -55,7 +55,10 @@ def test_master_switch(monkeypatch):
     assert not calls
     monkeypatch.setattr(flash.hcu_env, "vllm_custom_ops_allowed", lambda: True)
     flash.install()
-    assert calls == [("vllm.models.hy_v4_flash.amd.model", flash._bind)]
+    assert calls == [
+        ("vllm.config.vllm", flash._bind_graph_policy),
+        ("vllm.models.hy_v4_flash.amd.model", flash._bind),
+    ]
 
 
 @pytest.mark.hcu
@@ -77,10 +80,21 @@ if __name__ == "__main__":
 
     load_general_plugins()
     from hcu_vllm_das.models.hy_v4_flash.runtime import is_hcu_platform
+    from vllm.config import VllmConfig
+    from vllm.config.vllm import default_breakable_cudagraph_architectures
     from vllm.model_executor.models.registry import ModelRegistry
     from vllm.models.hy_v4_flash.amd import model
 
     assert is_hcu_platform(), "The decoder binding test requires a visible HCU"
+    defaults = default_breakable_cudagraph_architectures()
+    for arch in (*flash._FLASH_ARCHES, "HYV4ForCausalLM", "Qwen3ForCausalLM"):
+        expected = arch in defaults or (sys.argv[1] == "1" and arch in flash._FLASH_ARCHES)
+        for outer, text in (([arch], []), ([], [arch])):
+            model_config = SimpleNamespace(
+                architectures=outer, hf_text_config=SimpleNamespace(architectures=text)
+            )
+            context = SimpleNamespace(model_config=model_config)
+            assert VllmConfig._uses_breakable_cudagraph_by_default(context) is expected
     for arch in ("HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"):
         assert ModelRegistry.models[arch].module_name == "vllm.models.hy_v4_flash"
     init = model.HYV4FlashDecoderLayer.__init__

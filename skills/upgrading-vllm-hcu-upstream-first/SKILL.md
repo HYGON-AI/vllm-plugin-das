@@ -19,6 +19,14 @@ own validation. Never rewrite it to slot0 or enable hidden correction to
 pass configuration checks. Record target generation and draft acceptance
 as independent results.
 
+On 0.36 inspect the resolved graph mode after worker initialization. The
+ROCm default list includes standard HY4 but omits the Flash architectures.
+Exercise the HCU Flash policy for both text and multimodal configs and
+keep the upstream opt-out. A FULL_AND_PIECEWISE request followed by
+FULL_DECODE_ONLY is a downgrade. Count actual prefill and decode replays
+in the same interval. Size capture buckets for the tokenized prompt, not
+only the maximum concurrent sequence count.
+
 Bind CPU replay ExtensionContext to the installed vLLM version. Compare optional DSpark weights with the same native loader. Check both INT8 and channel FP8 empty batches through the public linear forward. Run replay scripts in separate processes with the matching Adapter. CPU doubles do not certify device kernels or RDMA.
 
 ### Respect explicit Core GDN choices

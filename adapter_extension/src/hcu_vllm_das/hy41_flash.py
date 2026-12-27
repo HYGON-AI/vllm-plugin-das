@@ -6,6 +6,12 @@ from functools import wraps
 from hcu_adapter.infra import hcu_env, post_import
 from hcu_adapter.infra.native_namespace import bind_native
 
+_FLASH_ARCHES = frozenset({
+    "HYV4FlashForCausalLM",
+    "HYV4FlashVLForConditionalGeneration",
+    "HYV4FlashForConditionalGeneration",
+})
+
 _CORRECTION = frozenset(
     "model.dfly_layers.logit_correction." + leaf
     for leaf in (
@@ -57,6 +63,31 @@ def _bind(module):
     layer.__init__ = init
 
 
+def _bind_graph_policy(module):
+    """Extend the 0.36 default list without overriding explicit graph choices."""
+    config = module.VllmConfig
+    original = config._uses_breakable_cudagraph_by_default
+    if getattr(original, "_hcu_flash_graphs", False):
+        return
+    defaults = module.default_breakable_cudagraph_architectures
+
+    def architectures():
+        native = defaults()
+        if (type(module.current_platform).__module__ == "hcu_adapter.bridges.vllm"
+                and hcu_env.vllm_custom_ops_allowed()):
+            return native | _FLASH_ARCHES
+        return native
+
+    # Keep Core's lookup of outer/text architectures, opt-out, compilation
+    # policy and graph mode. Only this decision sees the extra defaults.
+    policy = bind_native(
+        original, {"default_breakable_cudagraph_architectures": architectures}
+    )
+    policy._hcu_flash_graphs = True
+    config._uses_breakable_cudagraph_by_default = policy
+
+
 def install():
     if hcu_env.vllm_custom_ops_allowed():
+        post_import.on_module_loaded("vllm.config.vllm", _bind_graph_policy)
         post_import.on_module_loaded("vllm.models.hy_v4_flash.amd.model", _bind)
