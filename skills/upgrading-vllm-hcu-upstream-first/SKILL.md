@@ -215,6 +215,26 @@ that tracked symlinks such as adapter_extension/src/triton_tmp_dir/minimax31_pre
 resolve to Python source. A copied file containing only a link target invalidates
 the checkout. Preserve the failed run and repeat the whole tier from the exact commit.
 
+Keep tracked `*.log` files when transferring sources. The portable runner and
+`--parallel-portable-junit` check the QwQ evidence under
+`docs/validation/qwq32b-v033/{811,nmz10}`, the shared source contracts,
+the standalone selector and the MiniMax prefill forwarder before installation.
+The QwQ `SHA256SUMS` file covers six original files per host with CRLF
+normalized to LF. It identifies historical test inputs only.
+The preflight requires no Git metadata and leaves `--list` and the source
+tier unchanged. If it fails, recreate the tree from the intended commit in a
+fresh directory on Linux. Do not replace a missing log with an empty file,
+copy another run's output or change the digest to match a damaged checkout.
+
+```bash
+git archive --format=tar HEAD -o ../plugin-v036.tar
+mkdir ../plugin-v036-clean
+tar -xf ../plugin-v036.tar -C ../plugin-v036-clean
+cd ../plugin-v036-clean
+(cd docs/validation/qwq32b-v033 && sha256sum -c SHA256SUMS)
+python -B -m unittest discover -s tests/ci -p test_v036_portable_inputs.py
+```
+
 Run `python tools/run_v036_ci.py --tier portable --portable-workers 4 --junit portable.xml`
 on a CPU host with capacity for four independent torch imports. The default
 is one process. Compare the collected IDs against serial execution, require

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ast
+from hashlib import sha256
 from itertools import product
 import json
 import os
@@ -191,6 +192,41 @@ def _run_public_selector_cases(environment):
     for case in PUBLIC_SELECTOR_CASES:
         subprocess.run([sys.executable, '-B', str(ROOT / PUBLIC_SELECTOR_TEST), case],
                        env=environment, cwd=ROOT, check=True)
+
+
+def _check_portable_inputs():
+    """Catch partial copies before installing the wheel, also in a git archive."""
+    hint = ('Extract git archive HEAD on Linux from the intended revision. '
+            'Keep tracked *.log files and symlinks.')
+
+    def read(relative):
+        path = ROOT / relative
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f'Missing or empty portable input {relative}. {hint}')
+        return path.read_bytes().replace(b'\r\n', b'\n')
+
+    for module in (*SOURCE_TESTS, PUBLIC_SELECTOR_TEST):
+        read(module)
+    # Published QwQ runs are frozen. Bind each filename to its contents so
+    # even a nonempty log copied from the other run fails without Git metadata.
+    evidence = Path('docs/validation/qwq32b-v033')
+    required = {f'{host}/{name}' for host in ('811', 'nmz10')
+                for name in ('command.sh', 'humaneval.json', 'shutdown-tail.log',
+                             'source-runtime.json', 'startup.log', 'task_config.yaml')}
+    for line in read(evidence / 'SHA256SUMS').decode('ascii').splitlines():
+        expected, _, name = line.partition('  ')
+        if name not in required:
+            raise ValueError(f'Invalid or duplicate QwQ entry in {evidence}/SHA256SUMS. {hint}')
+        required.remove(name)
+        if sha256(read(evidence / name)).hexdigest() != expected:
+            raise ValueError(f'Wrong QwQ evidence in {evidence / name}. {hint}')
+    if required:
+        raise ValueError(f'Incomplete {evidence}/SHA256SUMS: {sorted(required)}. {hint}')
+    source = Path('adapter_extension/src')
+    alias = source / 'triton_tmp_dir/minimax31_prefill_triton.py'
+    owner = source / 'hcu_vllm_das/parallel' / alias.name
+    if read(alias) != read(owner):
+        raise ValueError(f'Wrong portable input {alias}, expected the contents of {owner}. {hint}')
 
 
 def _installed_vllm(environment):
@@ -537,7 +573,7 @@ def main():
             parser.error('parallel portable requires --tier device without --list')
         if args.junit.resolve() == args.parallel_portable_junit.resolve():
             parser.error('device and portable reports must be distinct')
-    if not args.list and args.tier in DEVICE_TIERS:
+    if not args.list and (args.tier in DEVICE_TIERS or args.tier == 'portable'):
         # Architecture and installation checks can fail before pytest starts.
         args.junit.unlink(missing_ok=True)
         if args.parallel_portable_junit:
@@ -560,6 +596,8 @@ def main():
         print(f'{args.tier}: visible architectures: {visible}', flush=True)
         if (args.device_workers or 1) > 1:
             ids = device_ids(os.environ, visible, args.device_workers)
+    if args.tier == 'portable' or args.parallel_portable_junit is not None:
+        _check_portable_inputs()
     environment = dict(os.environ)
     # Inherited selectors and explicitly requested pytest plugins run before
     # collection ends, even with entry-point autoloading disabled.
