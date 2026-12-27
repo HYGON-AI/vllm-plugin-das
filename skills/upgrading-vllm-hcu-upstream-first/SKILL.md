@@ -35,6 +35,11 @@ Test DFly separately. A fuse012 draft with logit correction requires its
 own validation. Never rewrite it to slot0 or enable hidden correction to
 pass configuration checks. Record target generation and draft acceptance
 as independent results.
+For [the 0.36 backport](../../docs/hy41_dfly_hcu.md), verify both
+compressed-tensors and HCU W4A8 targets on gfx938. Scope the target
+attention class to the draft instance. Keep Core checks for sink, logical
+top-k snapshots, RoPE, group identity and physical KV aliases. Reject
+unverified patch versions. Record the exact pairing of wheel and patch.
 
 On 0.36 inspect the resolved graph mode after worker initialization. The
 ROCm default list includes standard HY4 but omits the Flash architectures.

@@ -12,13 +12,28 @@ from .quantization.hy4_ct_policy import NAME
 _backend = ContextVar("hy4_hcu_draft_backend", default=None)
 
 
+def _flash_ct(spec):
+    """Require the Flash contract derived by the upstream fuse012 implementation."""
+    target = getattr(spec, "target_model_config", None)
+    text = getattr(target, "hf_text_config", None)
+    draft = getattr(getattr(spec, "draft_model_config", None), "hf_config", None)
+    return (
+        getattr(text, "model_type", None) == "hy_v4_flash"
+        and target.quantization in ("hcu_channel_w4a8", "compressed-tensors")
+        and getattr(draft, "model_type", None) == "hy_v4_dfly"
+        and getattr(draft, "mtp_fusion", None) == "fuse012"
+        and getattr(draft, "enable_logit_correction", False) is True
+        and hcu_env.arch_name() == "gfx938"
+        and hcu_env.vllm_custom_ops_allowed()
+    )
+
+
 def _adapt(upstream, cls, spec):
     target, draft = spec.target_model_config, spec.draft_model_config
-    if (
-        target.quantization != NAME
-        or cls.target_model_type != "hy_v4"
-        or hcu_env.arch_name() != "gfx938"
-    ):
+    standard = cls.target_model_type == "hy_v4" and target.quantization == NAME
+    flash = (cls.target_model_type == "hy_v4_flash"
+             and target.quantization == "hcu_channel_w4a8" and _flash_ct(spec))
+    if not (flash or (standard and hcu_env.arch_name() == "gfx938")):
         return upstream(cls, spec)
     # Expose the serialized CT format to Core's checkpoint validator without
     # changing the selected runtime method or the shared target ModelConfig.
@@ -31,7 +46,7 @@ def _adapt(upstream, cls, spec):
     shadow.draft_model_config = copy(draft)
     shadow.target_model_config.quantization = "compressed-tensors"
     shadow.draft_model_config.quantization = "compressed-tensors"
-    if spec.quantization == NAME:
+    if spec.quantization == target.quantization:
         shadow.quantization = "compressed-tensors"
     upstream(cls, shadow)
     draft.model_weights = shadow.draft_model_config.model_weights
@@ -51,6 +66,11 @@ def _bind_config(module):
 
     @wraps(verify)
     def verify_platform(cls, spec):
+        if cls.target_model_type == "hy_v4_flash" and _flash_ct(spec):
+            from hcu_adapter.kernels.vllm_sparse_flashmla_dtk import HcuSparseFlashMLABackend
+
+            if HcuSparseFlashMLABackend.supports_sink():
+                return
         if (cls.target_model_type == "hy_v4"
                 and spec.target_model_config.quantization == NAME
                 and hcu_env.arch_name() == "gfx938"):
@@ -112,7 +132,7 @@ def _bind_draft(module):
     @wraps(initialize)
     def init(self, vllm_config, prefix):
         spec = vllm_config.speculative_config
-        if (
+        if not _flash_ct(spec) and (
             getattr(getattr(spec, "target_model_config", None), "quantization", None)
             != NAME
             or spec.draft_model_config.hf_config.model_type != "hy_v4_dfly"
@@ -166,7 +186,28 @@ def _int8_dtypes(dtypes, parameters):
     return dtypes
 
 
+def _bind_reuse(module):
+    cls = module.HYV4DFlySpeculator
+    native = cls.load_draft_model
+    if getattr(native, "_hcu_flash_reuse", False):
+        return
+
+    @wraps(native)
+    def load(self, *args, **kwargs):
+        if _flash_ct(self.vllm_config.speculative_config):
+            from .models.hy_v4_flash.attention import HYV4FlashAttention
+
+            # Only this draft uses the HCU Flash target. Core still checks
+            # top-k, RoPE, sink, KV groups and physical storage aliasing.
+            self.attention_cls = HYV4FlashAttention
+        return native(self, *args, **kwargs)
+
+    load._hcu_flash_reuse = True
+    cls.load_draft_model = load
+
+
 def install():
     if hcu_env.vllm_custom_ops_allowed():
         post_import.on_module_loaded("vllm.models.hy_v4.dfly_config", _bind_config)
         post_import.on_module_loaded("vllm.models.hy_v4.amd.dfly", _bind_draft)
+        post_import.on_module_loaded("vllm.models.hy_v4.amd.dfly_speculator", _bind_reuse)

@@ -250,6 +250,44 @@ def test_dfly_ct_validates_shadow_configs_and_retains_runtime_providers(monkeypa
     assert ct._adapt(lambda _, s: s, cls, spec) is spec
 
 
+@pytest.mark.parametrize("method", ["hcu_channel_w4a8", "compressed-tensors"])
+def test_flash_dfly_requires_the_upstream_draft_and_retains_providers(monkeypatch, method):
+    from hcu_vllm_das import hy4_dfly_ct as ct
+
+    monkeypatch.setattr(ct.hcu_env, "arch_name", lambda: "gfx938")
+    monkeypatch.setattr(ct.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    target = NS(quantization=method, hf_text_config=NS(model_type="hy_v4_flash"))
+    config = NS(model_type="hy_v4_dfly", mtp_fusion="fuse012", enable_logit_correction=True)
+    draft = NS(quantization=method, hf_config=config)
+    spec = NS(target_model_config=target, draft_model_config=draft, quantization=method)
+    cls = NS(target_model_type="hy_v4_flash")
+
+    def validate(kind, shadow):
+        assert kind is cls
+        assert shadow.target_model_config.quantization == "compressed-tensors"
+        assert shadow.draft_model_config.quantization == "compressed-tensors"
+        assert shadow.quantization == "compressed-tensors"
+        shadow.draft_model_config.model_weights = "verified"
+
+    assert ct._flash_ct(spec)
+    ct._adapt(validate, cls, spec)
+    assert draft.model_weights == "verified"
+    assert spec.quantization == target.quantization == draft.quantization == method
+    for obj, field, value in (
+        (target.hf_text_config, "model_type", "hy_v4"),
+        (target, "quantization", "fp8"),
+        (config, "model_type", "other"),
+        (config, "mtp_fusion", "slot0"),
+        (config, "enable_logit_correction", False),
+    ):
+        with monkeypatch.context() as m:
+            m.setattr(obj, field, value)
+            assert not ct._flash_ct(spec)
+            assert ct._adapt(lambda _, s: s, cls, spec) is spec
+    monkeypatch.setattr(ct.hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    assert not ct._flash_ct(spec)
+
+
 def test_dfly_reuses_scale_and_dtype_requirements_for_fused_weights():
     from hcu_vllm_das import hy4_dfly_ct as ct
 
