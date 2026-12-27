@@ -1,4 +1,5 @@
 """Real official class/seam wiring; CPU only, not device acceptance."""
+import sys
 from types import SimpleNamespace as NS
 
 import pytest
@@ -42,6 +43,7 @@ def cold_w4a8_pcp8(split, publication, monkeypatch):
 
     # Start with empty registries. Let 0.36 activation decide PCP ownership.
     monkeypatch.setattr(vllm_cli, '_switches', {})
+    monkeypatch.setattr(pcp_fork, '_automatic_defaults', False)
     monkeypatch.setattr(vllm_kv_cache, '_provider', None)
     monkeypatch.setattr(hcu_config, 'load', lambda: {'ops': {}, 'overrides': {}})
     monkeypatch.setattr(pcp_rope_policy, '_process_arch', lambda _pid: 'gfx936')
@@ -52,6 +54,39 @@ def cold_w4a8_pcp8(split, publication, monkeypatch):
         model_type='deepseek_v41_text', num_hidden_layers=40, hidden_size=5120,
     )
     return split, publication
+
+
+@pytest.mark.parametrize('width', [4, 8])
+def test_v036_cold_cli_layer_split_defaults(cold_w4a8_pcp8, monkeypatch, width):
+    from hcu_vllm_das.v41_pcp_layer_split import HcuV41PcpAttention
+
+    cfg, (activation, context, selected, models) = cold_w4a8_pcp8
+    monkeypatch.delenv('VLLM_HCU_DSV41_PCP_ATTENTION')
+    monkeypatch.delenv('HCU_VLLM_PCP_IMPL')
+    monkeypatch.setattr(sys, 'argv', ['vllm', 'serve', 'model', '--enable-layer-split'])
+    cfg.parallel_config.prefill_context_parallel_size = width
+    activation.activate_extension(context)
+    assert len(selected) == 1
+    assert activation._key(models.models[activation._ARCH]) == activation._PLUGIN
+    vllm_cli.validate_config_switches(cfg)
+    assert model.select_attention(cfg) is HcuV41PcpAttention
+    cfg.additional_config = {}
+    assert not activation.pcp_enabled_for(cfg)
+
+
+@pytest.mark.parametrize('key,value', [
+    ('VLLM_HCU_DSV41_PCP_ATTENTION', '0'), ('HCU_VLLM_PCP_IMPL', 'stock'),
+    ('HCU_DISABLE_OPS', 'vllm_pcp'), ('VLLM_HCU_USE_CUSTOM_OPS', '0'),
+])
+def test_v036_cold_layer_split_honors_disable(cold_w4a8_pcp8, monkeypatch, key, value):
+    cfg, (activation, context, _, _) = cold_w4a8_pcp8
+    monkeypatch.delenv('VLLM_HCU_DSV41_PCP_ATTENTION')
+    monkeypatch.delenv('HCU_VLLM_PCP_IMPL')
+    monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, 'argv', ['vllm', 'serve', 'model', '--enable-layer-split'])
+    activation.activate_extension(context)
+    with pytest.raises(ValueError, match='Layer Split'):
+        vllm_cli.validate_config_switches(cfg)
 
 
 def test_v036_cold_layer_split_rejects_implicit_pcp(cold_w4a8_pcp8, monkeypatch):

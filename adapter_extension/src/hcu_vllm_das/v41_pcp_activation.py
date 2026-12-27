@@ -59,10 +59,16 @@ def pcp_enabled():
 
 
 def _auto_pcp():
-    # Core 0.36 owns prefill and the packed_fp4 Engram constructor. Installing
-    # the 0.33 class replacement at startup also breaks unrelated models.
-    # Keep explicit requests subject to the original ownership and ABI checks.
-    return False
+    # Model publication precedes EngineArgs parsing. Only the dedicated
+    # Layer Split CLI switch can opt into early bindings. The parsed config
+    # still owns topology admission, including in spawned workers.
+    from .layer_split_config import FLAG
+
+    args = sys.argv[1:]
+    if '--' in args:
+        args = args[:args.index('--')]
+    return (FLAG in args and optional_custom_ops_allowed()
+            and _flag(_FLAG, default=True))
 
 
 def pcp_enabled_for(config):
@@ -72,9 +78,8 @@ def pcp_enabled_for(config):
     # It may ask the Adapter for its topology-specific native PCP route.
     # Never use this exception to claim ordinary Core PCP during startup.
     from .layer_split_config import layer_split_enabled
-    if not (_auto_pcp() or (layer_split_enabled(config)
-                            and optional_custom_ops_allowed()
-                            and _flag(_FLAG, default=True))):
+    if not (layer_split_enabled(config) and optional_custom_ops_allowed()
+            and _flag(_FLAG, default=True)):
         return False
     from hcu_adapter.features.dsv41.pcp_defaults import supports_native_pcp_defaults
     return supports_native_pcp_defaults(config)

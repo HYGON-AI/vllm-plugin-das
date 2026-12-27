@@ -159,15 +159,21 @@ prefill probes out of the evaluation window. Verify owned process exit,
 device release and binding warnings separately.
 
 For the v0.36 DeepSeek V4.1 Layer Split producer, start with
-`VLLM_HCU_DSV41_PCP_ATTENTION=1 HCU_VLLM_PCP_IMPL=native vllm serve "$MODEL" -pcp 8 --enable-expert-parallel --enable-layer-split --enforce-eager`
-and add the paired transport and draft settings. Keep these PCP switches
-off the consumer. The v0.36 DSA Layer Split producer requires eager cache
+`vllm serve "$MODEL" -pcp 8 --enable-expert-parallel --enable-layer-split --enforce-eager`
+and add the paired transport and draft settings. Leave both
+`VLLM_HCU_DSV41_PCP_ATTENTION` and `HCU_VLLM_PCP_IMPL` unset on both nodes.
+Only the explicit CLI switch requests early Plugin bindings. The parsed
+configuration must still pass Flash PCP4/8, EP and cache layout admission.
+Plain PCP and decode keep their existing defaults. Do not assume an
+additional-config-only Python caller requests CLI startup bindings.
+The v0.36 DSA Layer Split producer requires eager cache
 writes. Omitting `--enforce-eager` on this producer fails validation before
 weight loading. Preserve that negative test and measure the consumer's
 default graph independently. Leave other producers at their model defaults.
 Run the cold starts in `test_layer_split_migration.py`
-with `-k v036_cold`. With both switches unset, the stock PCP default must
-reject Layer Split. Use W4A8 weights on gfx936. An FP8 indexer cache is
+with `-k v036_cold`. Verify explicit stock, a disabled attention provider
+and the master kill switch reject the unsupported sharded cache plan.
+Use W4A8 weights on gfx936. An FP8 indexer cache is
 independent of weight precision. Run FP8 weight cases only on gfx938.
 
 For gfx936 W4A8, retain the local SHCA builds of Mooncake and DeepEP.
