@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """C4 rank-local wave partitions and absorbed value projection contracts."""
+import sys
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -12,17 +14,19 @@ from hcu_vllm_das.parallel import glm54_c4_bmm as bmm
 from hcu_vllm_das.parallel.glm54_hipc import NormalEP
 
 
+@pytest.mark.parametrize("scheduled", [False, True])
 @pytest.mark.parametrize("tuned", [False, True])
 @pytest.mark.parametrize("rows", [2048, 4096, 6144])
-def test_paired_config_and_coverage(tuned, rows):
+def test_paired_config_and_coverage(scheduled, tuned, rows):
     ep = NormalEP.__new__(NormalEP)
+    ep.c4_schedule = scheduled
     ep.tuned_08 = tuned
     ep.wave_send, ep.wave_recv, ep.small_recv = (16, 6), (16, 4), (16, 2)
     ep.large_send, ep.large_recv = (12, 6), (12, 4)
     send, recv, sizes, sms = ep._wave_plan(rows)
     assert send[0] == recv[0] == sms
-    assert recv[1] == (2 if tuned and rows == 2048 else 4)
-    if rows == 6144 and tuned:
+    assert recv[1] == (2 if scheduled and tuned and rows == 2048 else 4)
+    if rows == 6144 and scheduled and tuned:
         assert sizes == (1536, 2560, 2048) and sms == 16
     elif rows == 2048:
         assert sizes == (1024, 1024) and sms == 16
@@ -63,6 +67,24 @@ def test_unequal_receipts_live_until_combine(monkeypatch):
                    (1536, 2560, 2048), replies=torch.empty(8 * len(q), dtype=q.dtype))
     assert torch.equal(out, q)
     assert buf.combine.call_count == buf.dispatch.call_count == 3
+
+
+def test_legacy_banks_use_torch_projection(monkeypatch):
+    # Older Adapter checks only pass layers, without a BMM preparation flag.
+    suffix = c4.Suffix.__new__(c4.Suffix)
+    suffix.events = suffix.scratch = None
+    suffix.parts = [(slice(0, 1), None, None)]
+    suffix.main = [0]
+    banks = SimpleNamespace(layers=[SimpleNamespace(prepare=lambda _: torch.zeros(1))])
+    result = torch.tensor([[[2.0, 3.0]]])
+    native = SimpleNamespace(sparse_prefill_fwd=lambda *args: (result, None, None))
+    monkeypatch.setitem(sys.modules, "flash_mla", SimpleNamespace(cuda=native))
+    monkeypatch.setattr(c4, "query", lambda *args: result)
+    project = Mock(wraps=bmm.project_value)
+    monkeypatch.setattr(bmm, "project_value", project)
+    y = suffix.attention(result, banks, 0, {0: torch.zeros(1, 1)}, (None, torch.eye(2)[None]), None)
+    assert project.call_args.kwargs == {"enabled": False}
+    assert torch.equal(y, result.view(1, 2))
 
 
 def test_strided_value_fallback():

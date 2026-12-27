@@ -165,10 +165,12 @@ class NormalEP:
         self.logged=False
 
     def _wave_plan(self, rows):
+        # A reference pass may disable the schedule on an existing 08 buffer.
+        tuned = self.c4_schedule and self.tuned_08
         if rows == 2048:
-            recv = self.small_recv if self.tuned_08 else self.wave_recv
+            recv = self.small_recv if tuned else self.wave_recv
             return self.wave_send, recv, (1024, 1024), 16
-        if rows == 6144 and self.tuned_08:
+        if rows == 6144 and tuned:
             # Start experts sooner without adding a fourth dispatch. Keep
             # the original token order and pair both 16-SM configurations.
             return self.wave_send, self.wave_recv, (1536, 2560, 2048), 16

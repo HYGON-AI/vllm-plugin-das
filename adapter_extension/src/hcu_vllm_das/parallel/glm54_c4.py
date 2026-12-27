@@ -476,6 +476,7 @@ class Suffix:
             self.mark("window_join")
         y = torch.empty_like(q)
         from .glm54_c4_bmm import project_value
-        project_value(result, wv, y, enabled=banks.value_bmm)
+        # Older adapters supply a layers-only bank without kernel preparation.
+        project_value(result, wv, y, enabled=getattr(banks, "value_bmm", False))
         self.mark("value")
         return y.view(len(q),-1)
