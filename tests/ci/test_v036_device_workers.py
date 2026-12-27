@@ -125,6 +125,37 @@ class DeviceWorkers(unittest.TestCase):
             with patch.object(runner, '_visible_arches', return_value=arches), self.assertRaises(ValueError):
                 runner.pytest_sessionstart(session)
 
+    def test_serial_preflight_preserves_multi_card_allocation_of_one_arch(self):
+        for tier in ('device', 'device-gfx938', 'qualify-gfx936', 'qualify-gfx92a'):
+            session = SimpleNamespace(config=SimpleNamespace(getini=lambda key: tier))
+            with patch.object(runner, '_visible_arches', return_value=[runner.DEVICE_ARCH[tier]] * 2):
+                runner.pytest_sessionstart(session)
+            with patch.object(runner, '_visible_arches', return_value=['gfx936', 'gfx938']), \
+                    self.assertRaises(ValueError):
+                runner.pytest_sessionstart(session)
+
+    def test_serial_device_reconciles_fresh_collection_before_accepting_junit(self):
+        def execute(cmd, **kwargs):
+            self.assertIn('tools.run_v036_ci', cmd)
+            self.assertIn('junit_suite_name=' + tier, cmd)
+            path = Path(cmd[cmd.index('--junitxml') + 1])
+            write_report(path, ['a.py'], fault)
+            return SimpleNamespace(returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner.subprocess, 'run', side_effect=execute):
+            output = Path(tmp) / 'result.xml'
+            inventory = output.with_suffix('.json')
+            inventory.write_text(json.dumps([['a', 'test_f[0]'], ['a', 'test_f[1]']]))
+            for tier in ('device', 'device-gfx938'):
+                for fault in ('partial', 'duplicate', 'wrong-module', 'no-inventory', 'missing'):
+                    with self.subTest(tier=tier, fault=fault), self.assertRaises((ValueError, OSError)):
+                        output.write_text('<testsuite><testcase name="stale"/></testsuite>')
+                        runner.run_pytest(['a.py'], ['-m', 'hcu'], {}, output, tier)
+                    self.assertFalse(output.exists() and 'stale' in output.read_text())
+                fault = None
+                self.assertEqual(runner.run_pytest(['a.py'], ['-m', 'hcu'], {}, output, tier), 0)
+                self.assertEqual(len(list(runner.validate_result(output).iter('testcase'))), 2)
+
     def test_both_tiers_install_once_with_disjoint_caches_and_fresh_boltops(self):
         for tier in ('device', 'device-gfx938'):
             calls = []
@@ -180,8 +211,9 @@ class DeviceWorkers(unittest.TestCase):
             runner._check_device_cases(report, root, ['a.py', 'shared.py'])
 
     def test_only_foreign_hardware_items_may_be_deselected(self):
-        for tier, marker in [('device', 'gfx938'), ('device-gfx938', 'kv_e5m2')]:
-            config = SimpleNamespace(getini=lambda key: tier + '-0')
+        for tier, marker in [('device', 'gfx938'), ('device-gfx938', 'kv_e5m2'),
+                             ('device-0', 'gfx938'), ('device-gfx938-0', 'kv_e5m2')]:
+            config = SimpleNamespace(getini=lambda key: tier)
             markers = {'hcu': True}
             item = SimpleNamespace(nodeid='shared.py::test_a', config=config,
                                    get_closest_marker=markers.get)

@@ -95,12 +95,17 @@ positive FULL and PIECEWISE counts during scoring and record NONE separately.
 Keep tool probes and any TP4 capture-size experiments separate. Check one
 decode engine for TP8+EP, require acceptance at each of the seven draft
 positions and reconcile the accepted, verified and proposed token deltas.
-On gfx938 run the expanded-query tests against the installed
-`hcu_vllm_das.models.hy_v4_flash.dfly_inputs` on v0.36. Cover both DFly5
-and DFly7 with 512 target rows and 768 or 1024 draft rows. Compare the
+On gfx936 and gfx938 run the expanded-query tests against the installed
+`hcu_vllm_das.models.hy_v4_flash.dfly_inputs` on v0.36. The device and
+qualification tiers require 12 cases each for DFly5 and DFly7, with 512
+target rows and 768 or 1024 draft rows. Compare the
 input, slot and reuse kernels with the CPU reference, including the guard
 regions. A checkout of the legacy `vllm_hcu` package can hide a wrong import.
 Run the installed tier with the shared `tests` package and fixtures present.
+To isolate these components run
+`python -m pytest -q -m hcu tests/models/hy_v4/test_flash_dfly_expanded_query.py --junitxml=dfly-inputs.xml`.
+These checks do not qualify a Hy4.1 model on gfx936 or change gfx938 model
+admission. Keep end-to-end verification separate.
 
 Bind CPU replay ExtensionContext to the installed vLLM version. Compare optional DSpark weights with the same native loader. Check both INT8 and channel FP8 empty batches through the public linear forward. Run replay scripts in separate processes with the matching Adapter. CPU doubles do not certify device kernels or RDMA.
 
@@ -140,6 +145,13 @@ PD tests in both full device tiers. Mark E5M2-only writer cases in mixed
 modules with `kv_e5m2`. Keep the dedicated E4M3 suite on gfx938 in these
 two tiers. Cross-format numerical controls do not qualify a model's KV path.
 Except on gfx928, require AITER INT8 MoE at M=1, 16 and 128 against Triton.
+The complete wheel check has 25 cases on gfx928, 52 on gfx936, 136 on
+gfx938 and 112 each on gfx92a and gfx946. Check the collected parameter values, including both
+activation dtypes, layouts, scale variants and query shapes. When changing
+the grid, update `_qualification_params` and the CPU collection tests together.
+Both serial and sharded device runs compare fresh pytest collection with
+JUnit by module and parameterized test name. Reject missing, duplicate or
+foreign cases even when pytest exits successfully.
 These are operator checks. Track public backend routing, full device tiers,
 model accuracy and distributed runs separately. Keep gfx946 pending until
 a supporting toolchain, wheel and physical runner are available.

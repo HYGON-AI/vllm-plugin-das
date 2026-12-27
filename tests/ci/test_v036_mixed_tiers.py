@@ -45,15 +45,23 @@ class MixedTierContracts(unittest.TestCase):
                 self.assertNotIn('tests/vllm036/test_cpu_only.py', RUNNER.test_files('device'))
 
     def run_tier(self, tier):
-        with patch.object(sys, 'argv', ['run_v036_ci.py', '--tier', tier]), \
+        def execute(command, **kwargs):
+            path = Path(command[command.index('--junitxml') + 1])
+            path.with_suffix('.json').write_text('[["tests.vllm036.test_mixed", "test_case"]]')
+            path.write_text('<testsuite><testcase classname="tests.vllm036.test_mixed" '
+                            'name="test_case"/></testsuite>')
+            return subprocess.CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(sys, 'argv', ['run_v036_ci.py', '--tier', tier,
+                                        '--junit', str(Path(directory) / 'report.xml')]), \
              patch.object(RUNNER, '_visible_arches', return_value=[RUNNER.DEVICE_ARCH.get(tier)]) as visible, \
              patch.object(RUNNER, 'test_files', return_value=['tests/vllm036/test_mixed.py']), \
              patch.object(RUNNER, '_installed_vllm', return_value=('0.36.0', '/installed')), \
              patch.object(RUNNER, '_vllm_release', return_value=(0, 36, 0)), \
              patch.object(RUNNER, '_install_plugin'), \
              patch.object(RUNNER, '_run_public_selector_cases'), \
-             patch.object(RUNNER, 'validate_result'), \
-             patch.object(RUNNER.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
+             patch.object(RUNNER.subprocess, 'run', side_effect=execute) as run:
             self.assertEqual(RUNNER.main(), 0)
             self.assertEqual(visible.call_count, int(tier in RUNNER.DEVICE_ARCH))
             return next(call for call in run.call_args_list if 'pytest' in call.args[0])

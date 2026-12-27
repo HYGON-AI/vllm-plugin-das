@@ -1,5 +1,7 @@
 """Hardware-only contracts must use pytest hardware selection, not filenames."""
+import ast
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -13,28 +15,75 @@ spec.loader.exec_module(runner)
 
 
 class HardwareClassificationTests(unittest.TestCase):
-    def test_filtered_green_subset_cannot_qualify(self):
-        nodes = runner.test_files('qualify-gfx938')
-        root = runner.ET.Element('testsuite')
-        for selector in nodes:
-            module, name = selector.split('::')
-            if 'rms_norm' in module:
-                params = ['']
-            elif 'aiter' in module:
-                params = ['[1]', '[16]', '[128]']
-            else:
-                params = ['[dtype0-LBHNC]', '[dtype0-LBNHC]']
-            for suffix in params:
-                runner.ET.SubElement(root, 'testcase', name=name + suffix)
-        runner.validate_qualification(root, nodes)
-        for case in list(root):
-            root.remove(case)
+    def _qualification_items(self, selector):
+        """Expand the real pytest decorators without importing torch on source CI."""
+        module, name = selector.split('::')
+        tree = ast.parse((ROOT / module).read_text(encoding='utf-8'))
+        test = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+        rows = [{}]
+        for mark in test.decorator_list:
+            if not isinstance(mark, ast.Call) or ast.unparse(mark.func) != 'pytest.mark.parametrize':
+                continue
+            keys = [k.strip() for k in ast.literal_eval(mark.args[0]).split(',')]
+            params = mark.args[1]
+            if isinstance(params, ast.IfExp):
+                self.assertEqual(keys, ['speculative_tokens'])
+                self.assertEqual(ast.unparse(params.test), 'V036')
+                self.assertEqual(ast.literal_eval(params.orelse), [5])
+                params = params.body
+            values = [ast.unparse(n) if isinstance(n, ast.Attribute) else ast.literal_eval(n)
+                      for n in params.elts]
+            rows = [{**row, **dict(zip(keys, (v,) if len(keys) == 1 else v, strict=True))}
+                    for row in rows for v in values]
+        return [SimpleNamespace(nodeid=f'{selector}[opaque-{i}]',
+                                callspec=SimpleNamespace(params=row))
+                if row else SimpleNamespace(nodeid=selector) for i, row in enumerate(rows)]
+
+    def test_qualification_requires_exact_grid_including_opaque_parameter_ids(self):
+        for arch, count in [('gfx928', 25), ('gfx92a', 112), ('gfx936', 52),
+                            ('gfx938', 136), ('gfx946', 112)]:
+            nodes = runner.test_files('qualify-' + arch)
+            items = [item for selector in nodes for item in self._qualification_items(selector)]
+            with self.subTest(arch=arch):
+                self.assertEqual(len(items), count)
+                runner.validate_qualification(items, nodes)
+                # Retain both layout names, but drop one dtype or change a real argument.
+                short = [x for x in items if not hasattr(x, 'callspec')
+                         or x.callspec.params.get('dtype') != 'torch.float16']
+                changed = SimpleNamespace(nodeid=items[1].nodeid, callspec=SimpleNamespace(
+                    params=dict(items[1].callspec.params, dtype='torch.float32')))
+                for bad in (short, items[:-1], items + [items[0]], [items[0], changed, *items[2:]],
+                            [SimpleNamespace(nodeid='other.py::' + items[0].nodeid.split('::')[1]),
+                             *items[1:]]):
+                    with self.assertRaisesRegex(ValueError, 'qualification'):
+                        runner.validate_qualification(bad, nodes)
+
+    def test_qualification_collection_and_junit_must_cover_the_same_cases(self):
+        tier = 'qualify-gfx936'
+        nodes = runner.test_files(tier)
+        items = [item for selector in nodes for item in self._qualification_items(selector)]
+
+        def mangle(nodeid):
+            module, name = nodeid.split('::')
+            return [module.removesuffix('.py').replace('/', '.'), name]
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+                runner.sys.modules, {'_pytest.junitxml': SimpleNamespace(mangle_test_address=mangle)}):
+            path = Path(tmp) / 'result.xml'
+            config = SimpleNamespace(getini=lambda _: tier, option=SimpleNamespace(xmlpath=path))
+            with self.assertRaisesRegex(ValueError, 'qualification'):
+                runner.pytest_collection_finish(SimpleNamespace(config=config, items=items[:-1]))
+            runner.pytest_collection_finish(SimpleNamespace(config=config, items=items))
+            root = runner.ET.Element('testsuite')
+            for item in items:
+                module, name = mangle(item.nodeid)
+                runner.ET.SubElement(root, 'testcase', classname=module, name=name)
+            runner._check_device_cases(path, root, nodes)
+            root.remove(root[-1])
             with self.assertRaisesRegex(ValueError, 'missing'):
-                runner.validate_qualification(root, nodes)
-            root.append(case)
+                runner._check_device_cases(path, root, nodes)
 
     def test_qualification_uses_real_device_contracts(self):
-        import ast
         for arch in ('gfx928', 'gfx92a', 'gfx936', 'gfx938', 'gfx946'):
             tier = 'qualify-' + arch
             self.assertIn(tier, runner.DEVICE_TIERS)
@@ -54,10 +103,26 @@ class HardwareClassificationTests(unittest.TestCase):
                             else 'test_native_e4m3_writer_reader_graph')
             if arch != 'gfx928':
                 expected.append('test_aiter_int8_matches_triton_and_replays_graph')
+            if arch in ('gfx936', 'gfx938'):
+                expected.append('test_expanded_512_target_queries')
             self.assertCountEqual(names, expected)
             with patch.object(runner.sys, 'argv', ['ci', '--tier', tier, '--list']), \
                     patch.dict(runner.sys.modules, {'torch': None}), patch('builtins.print'):
                 self.assertEqual(runner.main(), 0)
+
+    def test_dfly_query_components_in_both_device_tiers(self):
+        path = 'tests/models/hy_v4/test_flash_dfly_expanded_query.py'
+        for tier in ('device', 'device-gfx938', 'source', 'portable'):
+            with self.subTest(tier=tier):
+                self.assertEqual(runner.test_files(tier).count(path),
+                                 1 if tier in ('device', 'device-gfx938') else 0)
+        selector = path + '::test_expanded_512_target_queries'
+        items = self._qualification_items(selector)
+        for width in (5, 7):
+            partial = [x for x in items if x.callspec.params['speculative_tokens'] == width]
+            self.assertEqual(len(partial), 12)
+            with self.assertRaisesRegex(ValueError, 'qualification'):
+                runner.validate_qualification(partial, [selector])
 
     def test_wrong_device_rejected_before_install_and_stale_reports_removed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -289,7 +354,9 @@ class HardwareClassificationTests(unittest.TestCase):
         def execute(args, **kwargs):
             calls.append(args)
             report = Path(args[args.index('--junitxml') + 1])
-            report.write_text('<testsuites><testsuite><testcase/></testsuite></testsuites>')
+            module, = [f.removesuffix('.py').replace('/', '.') for f in files if f in args]
+            report.with_suffix('.json').write_text(json.dumps([[module, 'test_a']]))
+            report.write_text(f'<testsuite><testcase classname="{module}" name="test_a"/></testsuite>')
             return SimpleNamespace(returncode=0)
 
         with tempfile.TemporaryDirectory() as directory, patch.object(

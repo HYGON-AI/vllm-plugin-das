@@ -227,6 +227,7 @@ class SelectionTests(unittest.TestCase):
         } | {
             p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests/vllm036/gfx936').glob('*_hcu.py')
         } | {'tests/vllm036/test_slimquant.py',
+             'tests/models/hy_v4/test_flash_dfly_expanded_query.py',
              'tests/vllm036/test_minimax31_shared_w8a8_gpu.py',
              'tests/vllm036/test_pcp_short_extend.py',
              'tests/vllm036/test_glm5next_kpool.py',

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ast
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -63,8 +64,8 @@ MIXED_GFX938_TESTS = ('tests/vllm036/test_hy4_standalone_gate_flags.py',
                       'tests/vllm036/test_dsv4_decode.py',
                       'tests/vllm036/test_dsv4_prefill.py',
                       'tests/vllm036/test_hy4_dfly_synthetic_config.py')
-HY4_GFX938_TESTS = ('tests/models/hy_v4/test_flash_dfly_expanded_query.py',
-                    'tests/vllm036/test_hy4_fused_routing_padding_gpu.py',
+DFLY_QUERY_TEST = 'tests/models/hy_v4/test_flash_dfly_expanded_query.py'
+HY4_GFX938_TESTS = ('tests/vllm036/test_hy4_fused_routing_padding_gpu.py',
                     'tests/vllm036/test_hy4_native_activation_hint_gpu.py',
                     'tests/vllm036/test_hy4_persistent_native_activation_gpu.py')
 INT8_DEVICE_TESTS = ('tests/vllm036/test_aiter_int8_public_hcu.py',
@@ -139,7 +140,10 @@ def test_files(tier):
         ]
         if arch != 'gfx928':
             nodes.append('test_aiter_int8_hcu.py::test_aiter_int8_matches_triton_and_replays_graph')
-        return ['tests/vllm036/' + node for node in nodes]
+        selectors = ['tests/vllm036/' + node for node in nodes]
+        if arch in ('gfx936', 'gfx938'):
+            selectors.append(DFLY_QUERY_TEST + '::test_expanded_512_target_queries')
+        return selectors
     if tier in MULTI_HCU_TESTS:
         return [MULTI_HCU_TESTS[tier][1]]
     if tier == 'source':
@@ -163,6 +167,8 @@ def test_files(tier):
                           *QWEN_DEVICE_TESTS, *DENSE_DEVICE_TESTS,
                           *MIXED_GFX938_TESTS, *HY4_GFX938_TESTS)
                           if (ROOT / name).is_file())
+    if tier in ('device', 'device-gfx938') and (ROOT / DFLY_QUERY_TEST).is_file():
+        candidates.append(ROOT / DFLY_QUERY_TEST)
     return [p.relative_to(ROOT).as_posix()
             for p in candidates
             if p.relative_to(ROOT).as_posix() != PUBLIC_SELECTOR_TEST
@@ -266,22 +272,51 @@ def validate_result(path):
     return root
 
 
-def validate_qualification(root, selectors):
-    """A filtered green subset cannot qualify an installed device."""
-    cases = [case.get('name', '') for case in root.iter('testcase')]
-    for selector in selectors:
-        module, name = selector.split('::')
-        matches = [case for case in cases if case.split('[', 1)[0] == name]
-        if not matches:
-            raise ValueError(f'missing qualification case: {selector}')
-        if module.endswith('test_aiter_int8_hcu.py'):
-            for size in (1, 16, 128):
-                if f'{name}[{size}]' not in matches:
-                    raise ValueError(f'missing AITER MoE M={size}')
-        elif not module.endswith('test_rms_norm_hcu.py'):
-            for layout in ('LBHNC', 'LBNHC'):
-                if not any(layout in case for case in matches):
-                    raise ValueError(f'missing {layout} for {selector}')
+def _qualification_params(module):
+    """Independent wheel contract using real values, including opaque pytest IDs."""
+    if module == 'test_rms_norm_hcu.py':
+        return [{}]
+    if module == 'test_aiter_int8_hcu.py':
+        return [dict(m=m) for m in (1, 16, 128)]
+    if module == Path(DFLY_QUERY_TEST).name:
+        return [dict(speculative_tokens=k, case=case, window=window, mrope=mrope)
+                for k, case, window, mrope in product(
+                    (5, 7), ('short_prefill', 'padding_profile', 'mixed_boundary'),
+                    (0, 128), (False, True))]
+    layout_key = 'layout'
+    if module == 'test_flash_attention_hcu.py':
+        layout_key = 'layout_name'
+        variants = [dict(explicit_kv_dtype=flag) for flag in (False, True)]
+    elif module == 'test_e5m2_scales_hcu.py':
+        variants = [dict(nq=nq, scale_multiplier=scale)
+                    for nq, scale in product(((3, 11), (1, 1)), (1.0, 0.001))]
+    elif module == 'test_e4m3_attention_hcu.py':
+        shapes = ((8, 2, 64), (8, 2, 128), (8, 2, 192), (8, 2, 256), (32, 4, 128))
+        queries = (((3, 11), False, True), ((1, 1), False, False), ((1, 1), False, True),
+                   ((3, 11), True, True), ((0, 14), True, True))
+        variants = [dict(heads=h, kv_heads=k, dim=d, nq=nq, chunked=chunk, wants_lse=lse)
+                    for (h, k, d), (nq, chunk, lse) in product(shapes, queries)]
+    else:
+        raise ValueError(f'unknown qualification module: {module}')
+    return [{**params, layout_key: layout, 'dtype': dtype}
+            for params, layout, dtype in product(variants, ('LBHNC', 'LBNHC'),
+                                                 ('torch.bfloat16', 'torch.float16'))]
+
+
+def validate_qualification(items, selectors):
+    """Check the parameter grid before matching collected IDs against JUnit."""
+    def identity(selector, params):
+        return selector, json.dumps(params, default=str, sort_keys=True)
+
+    expected = {identity(selector, params) for selector in selectors
+                for params in _qualification_params(Path(selector.split('::')[0]).name)}
+    actual = [identity(item.nodeid.split('[', 1)[0],
+                       item.callspec.params if hasattr(item, 'callspec') else {})
+              for item in items]
+    if len(actual) != len(expected) or set(actual) != expected:
+        missing = sorted(expected - set(actual))[:2]
+        raise ValueError(f'missing, duplicate or unexpected qualification case: '
+                         f'expected {len(expected)}, collected {len(actual)}, missing {missing}')
 
 
 # Keep import-heavy subprocess suites in separate interpreters. Other files
@@ -386,10 +421,18 @@ def run_device_tests(files, markers, environment, junit, tier, ids):
     return _run_shards(tier, groups, junit, launch)
 
 
+def _device_tier(config):
+    label = config.getini('junit_suite_name')
+    return label if label in DEVICE_ARCH else label.rsplit('-', 1)[0]
+
+
 def pytest_sessionstart(session):
-    """Only loaded by -p tools.run_v036_ci in a device shard."""
-    tier = session.config.getini('junit_suite_name').rsplit('-', 1)[0]
-    if _visible_arches() != [DEVICE_ARCH[tier]]:
+    """Keep the serial allocation intact and recheck isolated device workers."""
+    tier = _device_tier(session.config)
+    visible = _visible_arches()
+    if set(visible) != {DEVICE_ARCH[tier]}:
+        raise ValueError(f'{tier}: unexpected visible architectures: {visible}')
+    if session.config.getini('junit_suite_name') != tier and len(visible) != 1:
         raise ValueError('device shard must see exactly one HCU of the selected architecture')
 
 
@@ -399,9 +442,9 @@ def pytest_deselected(items):
     for item in items:
         if item.get_closest_marker('hcu') is None:
             continue
-        tier = item.config.getini('junit_suite_name').rsplit('-', 1)[0]
-        excluded = 'gfx938' if tier == 'device' else 'kv_e5m2'
-        if item.get_closest_marker(excluded) is None:
+        tier = _device_tier(item.config)
+        excluded = {'device': 'gfx938', 'device-gfx938': 'kv_e5m2'}.get(tier)
+        if not excluded or item.get_closest_marker(excluded) is None:
             raise ValueError(f'unexpected deselection of device test {item.nodeid}')
         item.config.__dict__.setdefault('_v036_other_arch', set()).add(item.nodeid.split('::')[0])
 
@@ -410,6 +453,9 @@ def pytest_collection_finish(session):
     # Use the very same pytest's JUnit naming, including opaque parameter IDs.
     from _pytest.junitxml import mangle_test_address
 
+    tier = _device_tier(session.config)
+    if tier in QUALIFICATION:
+        validate_qualification(session.items, test_files(tier))
     names = [mangle_test_address(item.nodeid) for item in session.items]
     path = Path(session.config.option.xmlpath)
     excluded = getattr(session.config, '_v036_other_arch', set())
@@ -422,13 +468,14 @@ def pytest_collection_finish(session):
 def _check_device_cases(path, root, files):
     expected = json.loads(path.with_suffix('.json').read_text())
     actual = [[case.get('classname', ''), case.get('name', '')] for case in root.iter('testcase')]
-    modules = {f: f.removesuffix('.py').replace('/', '.') + '.' for f in files}
+    modules = {f: f.removesuffix('.py').replace('/', '.') + '.'
+               for f in (node.split('::', 1)[0] for node in files)}
     covered = {f for f, prefix in modules.items()
                if any((module + '.').startswith(prefix) for module, _ in actual)}
     excluded = path.with_suffix('.excluded.json')
     other_arch = set(json.loads(excluded.read_text())) if excluded.exists() else set()
     if (not isinstance(expected, list) or not expected
-            or set(files) - covered - other_arch
+            or set(modules) - covered - other_arch
             or any(not name or not (module + '.').startswith(tuple(modules.values()))
                    for module, name in actual)
             or len(set(map(tuple, actual))) != len(actual)
@@ -656,6 +703,20 @@ def run_multi_hcu(tier, environment, junit):
 
 def run_pytest(files, marker_args, environment, junit, tier):
     junit.unlink(missing_ok=True)
+    if tier in DEVICE_ARCH:
+        # Keep fresh collection sidecars private, even when reusing --junit.
+        args = [*marker_args, '-p', 'tools.run_v036_ci', '-o', f'junit_suite_name={tier}']
+        with tempfile.TemporaryDirectory(dir=junit.parent, prefix=tier + '-') as tmp:
+            report = Path(tmp) / 'result.xml'
+            try:
+                return _run_pytest(files, args, environment, report, tier)
+            finally:
+                if report.is_file():
+                    report.replace(junit)
+    return _run_pytest(files, marker_args, environment, junit, tier)
+
+
+def _run_pytest(files, marker_args, environment, junit, tier):
     groups = [files]
     shard = 'tools.run_v036_ci' in marker_args
     if (tier == 'device' or shard) and FRESH_IMPORT_TEST in files and len(files) > 1:
@@ -683,8 +744,6 @@ def run_pytest(files, marker_args, environment, junit, tier):
         root = validate_result(path)
         if shard:
             _check_device_cases(path, root, group)
-        if tier in QUALIFICATION:
-            validate_qualification(root, files)
     return 0
 
 
