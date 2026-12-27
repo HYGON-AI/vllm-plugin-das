@@ -78,6 +78,12 @@ only the maximum concurrent sequence count.
 For DFly7, check both dispatch types within the isolated 32-chat window
 itself. Keep tool probes separate. Verify seven draft positions and compare
 accepted, verified and proposed token deltas with the served model's metrics.
+On gfx938 run the expanded-query tests against the installed
+`hcu_vllm_das.models.hy_v4_flash.dfly_inputs` on v0.36. Cover both DFly5
+and DFly7 with 512 target rows and 768 or 1024 draft rows. Compare the
+input, slot and reuse kernels with the CPU reference, including the guard
+regions. A checkout of the legacy `vllm_hcu` package can hide a wrong import.
+Run the installed tier with the shared `tests` package and fixtures present.
 
 Bind CPU replay ExtensionContext to the installed vLLM version. Compare optional DSpark weights with the same native loader. Check both INT8 and channel FP8 empty batches through the public linear forward. Run replay scripts in separate processes with the matching Adapter. CPU doubles do not certify device kernels or RDMA.
 
