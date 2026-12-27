@@ -20,7 +20,7 @@ if hasattr(os, 'register_at_fork'):
 
 def supported(context):
     try:
-        version = Version(context.vllm_version or '0')
+        version = Version(getattr(context, "vllm_version", None) or "0")
     except InvalidVersion:
         return False
     return (version.epoch == 0 and version.release == (0, 36, 0)

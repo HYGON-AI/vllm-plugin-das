@@ -30,14 +30,19 @@ def run_child(code):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_unselected_discovery_and_activation_take_no_model_ownership():
+@pytest.mark.parametrize("version", [None, "0.36.0"])
+def test_unselected_discovery_and_activation_take_no_model_ownership(version):
     run_child("""
 import importlib
 from types import SimpleNamespace as NS
 m = importlib.import_module('hcu_vllm_das.hyv4_flash_model_activation')
 s = m.extension_spec()
 assert not s.capabilities
-s.activate(NS(requested_extensions=set(), requested_capabilities=set()))
+context = NS(requested_extensions=set(), requested_capabilities=set())
+version = """ + repr(version) + """
+if version is not None:
+    context.vllm_version = version
+s.activate(context)
 s.check_health()
 assert m._publication is None
 assert not any(name == 'torch' or name.startswith('vllm') or
