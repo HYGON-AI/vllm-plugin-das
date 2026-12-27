@@ -88,9 +88,13 @@ keep the upstream opt-out. A FULL_AND_PIECEWISE request followed by
 FULL_DECODE_ONLY is a downgrade. Count actual prefill and decode replays
 in the same interval. Size capture buckets for the tokenized prompt, not
 only the maximum concurrent sequence count.
-For DFly7, check both dispatch types within the isolated 32-chat window
-itself. Keep tool probes separate. Verify seven draft positions and compare
-accepted, verified and proposed token deltas with the served model's metrics.
+For DFly7 on gfx938 qualify TP8+EP with default capture sizes. Keep
+separate W4A8 and W8A8 reports for each of the Python and Rust frontends.
+Bind each isolated 32-chat window to its frontend and log source. Require
+positive FULL and PIECEWISE counts during scoring and record NONE separately.
+Keep tool probes and any TP4 capture-size experiments separate. Check one
+decode engine for TP8+EP, require acceptance at each of the seven draft
+positions and reconcile the accepted, verified and proposed token deltas.
 On gfx938 run the expanded-query tests against the installed
 `hcu_vllm_das.models.hy_v4_flash.dfly_inputs` on v0.36. Cover both DFly5
 and DFly7 with 512 target rows and 768 or 1024 draft rows. Compare the
