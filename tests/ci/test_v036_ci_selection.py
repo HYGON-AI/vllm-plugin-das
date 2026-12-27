@@ -201,6 +201,15 @@ class SelectionTests(unittest.TestCase):
         self.assertNotIn(suite, test_files('portable'))
         self.assertNotIn(suite, test_files('source'))
 
+    def test_hy41_target_audit_and_installed_decoder_share_both_device_tiers(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from run_v036_ci import test_files
+        suite = 'tests/vllm036/test_hy41_flash.py'
+        for tier in ('portable', 'device', 'device-gfx938'):
+            with self.subTest(tier=tier):
+                self.assertEqual(test_files(tier).count(suite), 1)
+        self.assertNotIn(suite, test_files('source'))
+
     def test_result_gate_rejects_skip_xfail_empty_failure_and_error(self):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v036_ci import validate_result, test_files
@@ -224,6 +233,7 @@ class SelectionTests(unittest.TestCase):
              'tests/vllm036/test_dsv4_decode.py',
              'tests/vllm036/test_dsv4_prefill.py',
              'tests/vllm036/test_hy4_dfly_synthetic_config.py',
+             'tests/vllm036/test_hy41_flash.py',
              'tests/vllm036/test_hy4_standalone_gate_flags.py',
              'tests/vllm036/test_hy4_replica_distribution_gpu.py',
              'tests/vllm036/test_hy4_prefill_workspace_gpu.py',
