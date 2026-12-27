@@ -14,8 +14,10 @@ import sys
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 import torch
+from vllm import __version__ as core_version
 from hcu_adapter.extensions import ExtensionContext
 from vllm.models.deepseek_v41.common import engram as native
+from vllm.models.deepseek_v41.amd import engram as platform_engram
 from vllm.models.deepseek_v41.amd import model as amd
 from vllm.model_executor.models import ModelRegistry
 from hcu_vllm_das.models import v41_pcp as bridge
@@ -40,7 +42,7 @@ def cfg(dp=8):
     hf=NS(model_type='deepseek_v41',engram_layer_ids=[1],hidden_size=4,rms_norm_eps=1e-6,hc_eps=1e-6,hc_mult=2,hc_sinkhorn_iters=3)
     return NS(model_config=NS(enforce_eager=True,hf_config=hf),use_v2_model_runner=True,
         parallel_config=NS(data_parallel_size=dp,tensor_parallel_size=1,prefill_context_parallel_size=1,decode_context_parallel_size=1,pipeline_parallel_size=1,enable_eplb=False,enable_elastic_ep=False,enable_dbo=False),
-        engram_config=NS(cpu_offload=True,dp_shared_memory=False,use_thp=False,embedding_across_dp=True),lora_config=None,
+        engram_config=NS(packed_fp4=False,cpu_offload=True,dp_shared_memory=False,use_thp=False,embedding_across_dp=True),lora_config=None,
         scheduler_config=NS(max_num_batched_tokens=8),quant_config=None)
 class Projection(torch.nn.Module):
     def __init__(self,*args,**kwargs):super().__init__();self.width=args[1];self.inputs=[]
@@ -62,6 +64,8 @@ def configure(stack,c,group,tp=1,tp_rank=0,global_rank=None):
     stack.enter_context(patch.object(native,'get_engram_dp_group',return_value=group if group.world_size>1 else None))
     stack.enter_context(patch.object(native,'get_dp_group',return_value=NS(rank_in_group=group.rank_in_group if global_rank is None else global_rank)))
     stack.enter_context(patch.object(native,'get_tensor_model_parallel_world_size',return_value=tp))
+    stack.enter_context(patch.object(platform_engram,'get_tensor_model_parallel_world_size',return_value=tp))
+    stack.enter_context(patch.object(platform_engram,'_shards_engram_gate',return_value=False))
     stack.enter_context(patch.object(native,'get_tensor_model_parallel_rank',return_value=tp_rank))
     stack.enter_context(patch.object(native,'is_uva_available',return_value=True))
     stack.enter_context(patch.object(host,'runtime',return_value=Hip()))
@@ -69,11 +73,11 @@ def configure(stack,c,group,tp=1,tp_rank=0,global_rank=None):
     stack.enter_context(patch.object(torch.cuda,'get_device_properties',return_value=NS(multi_processor_count=8)))
     stack.enter_context(patch.object(torch.accelerator,'current_device_index',return_value=0))
     stack.enter_context(patch.object(native,'ColumnParallelLinear',Projection))
-def layout(sizes):return NS(layer_ids=(1,),max_ngram_size=2,n_heads=len(sizes),head_dim=32,num_embeddings=(sum(sizes),),primes=((tuple(sizes),),))
+def layout(sizes):return NS(packed_fp4=False,layer_ids=(1,),max_ngram_size=2,n_heads=len(sizes),head_dim=32,num_embeddings=(sum(sizes),),primes=((tuple(sizes),),))
 def make_layer(sizes):return prod.HcuV41HostEngram(NS(hidden_size=4,hc_mult=2,rms_norm_eps=1e-6),None,layout(sizes),0,False,'model.layers.1.engram')
 
 def registration_and_decoder():
-    require();context=ExtensionContext('0.1.0','0.33.0')
+    require();context=ExtensionContext("0.1.0", core_version)
     with ExitStack() as s:
         s.enter_context(patch.dict(os.environ,{'VLLM_HCU_DSV41_ENGRAM_HOST':'1','VLLM_HCU_DSV41_PCP_ATTENTION':'0'}))
         s.enter_context(patch.object(activation,'_state',None));s.enter_context(patch.object(activation,'_failure',None))
@@ -87,9 +91,9 @@ def registration_and_decoder():
         assert prod.use_host_target(c)
         ctor=bridge._HOST_DECODER_INIT
         assert ctor.__code__ is amd.DeepseekV4DecoderLayer.__init__.__code__
-        assert ctor.__globals__['Engram'] is prod.HcuV41HostEngram
+        assert ctor.__globals__['RocmEngram'] is prod.HcuV41HostEngram
         assert ctor.__globals__['_select_dsv4_attn_cls'] is amd._select_dsv4_attn_cls
-        assert amd.DeepseekV4DecoderLayer.__init__.__globals__['Engram'] is native.Engram
+        assert amd.DeepseekV4DecoderLayer.__init__.__globals__['RocmEngram'] is amd.RocmEngram
         # Execute real native decoder constructor, retaining real owned Engram.
         class Noop(torch.nn.Module):
             def __init__(self,*a,**k):super().__init__();self.mono=None
@@ -100,7 +104,7 @@ def registration_and_decoder():
             decoder=bridge.HcuV41HostDecoderLayer(c,'model.layers.1',engram_layout=layout([2]*48))
         assert type(decoder.engram) is prod.HcuV41HostEngram and type(decoder.engram.embed_tokens) is prod.HcuV41HostEmbedding
         assert isinstance(decoder.attn,Noop)
-        assert decoder.engram.forward.__func__ is native.Engram.forward
+        assert decoder.engram.forward.__func__ is amd.RocmEngram.forward
         assert amd.DeepseekV4Model.forward is bridge.HcuV41PcpBackbone.forward
         c.engram_config.dp_shared_memory=True;reject(lambda:prod.validate_host_config(c));c.engram_config.dp_shared_memory=False
         c.model_config.enforce_eager=False;reject(lambda:prod.validate_host_config(c));c.model_config.enforce_eager=True

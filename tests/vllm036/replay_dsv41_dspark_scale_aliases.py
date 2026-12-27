@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from vllm import __version__ as core_version
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionContext
 from hcu_vllm_das import dsv41_activation as activation
 from hcu_vllm_das.quantization import dsv41_channel_fp8 as candidate
@@ -38,7 +39,7 @@ import vllm.model_executor.layers.quantization as quant
 ARCH = "DSparkV41DraftModel"
 MODULE = "hcu_vllm_das.models.dsv41_dspark"
 SCHEMA = {"quant_method": "fp8", "is_per_channel": True, "activation_scheme": "dynamic"}
-CONTEXT = ExtensionContext("0.1.0", "0.33.0")
+CONTEXT = ExtensionContext("0.1.0", core_version)
 ROOT = Path(__file__).resolve().parents[2]
 RESULTS = []
 K, WIDTH = 16, 3
@@ -80,6 +81,7 @@ def configuration():
 def fixture(base, config=None, expert_dtype="fp8", confidence=True):
     obj = base.__new__(base)
     torch.nn.Module.__init__(obj)
+    obj.use_mega_moe = False
     obj.quant_config = config if config is not None else configuration()
     obj.config = SimpleNamespace(expert_dtype=expert_dtype, dspark_n_routed_experts=2, n_routed_experts=7)
     obj.linear_scale_name = "weight_scale_inv"
@@ -121,6 +123,9 @@ def fixture(base, config=None, expert_dtype="fp8", confidence=True):
     block.unrelated = torch.nn.Module()
     block.unrelated.register_parameter("weight_scale", torch.nn.Parameter(torch.zeros(1), requires_grad=False))
     obj.model.layers = torch.nn.ModuleList([block])
+    obj.model.context_wkv_proj = linear.MergedColumnParallelLinear(
+        K, [3], bias=False, disable_tp=True, quant_config=configuration(),
+        params_dtype=torch.bfloat16, prefix="model.context_wkv_proj")
     obj.model.main_proj = column("model.main_proj")
     obj.model.markov_head = torch.nn.Module()
     obj.model.markov_head.markov_w1 = column("model.markov_head.markov_w1")
@@ -297,11 +302,15 @@ def main():
             rejects(lambda: obj.load_weights(iter(())), RuntimeError, "named_parameters")
             assert "named_parameters" in vars(obj)
         case("foreign_instance_enumeration_rejected_without_replacement", foreign_enumeration)
-        def confidence_removal():
+        def confidence_native_behavior():
+            reference = fixture(Native, confidence=True)
+            expected = reference.load_weights(iter(weights(6, "weight_scale", False)))
             obj = fixture(cls, confidence=True)
-            obj.load_weights(iter(weights(6, "scale", False)))
-            assert obj.model.confidence_head is None
-        case("native_absent_confidence_head_behavior", confidence_removal)
+            assert obj.load_weights(iter(weights(6, "scale", False))) == expected
+            assert (obj.model.confidence_head is None) == (reference.model.confidence_head is None)
+            if reference.model.confidence_head is not None:
+                torch.testing.assert_close(obj.model.confidence_head.weight, reference.model.confidence_head.weight)
+        case("native_absent_confidence_head_behavior", confidence_native_behavior)
         def idempotent():
             entry = ModelRegistry.models[ARCH]
             activation.activate_extension(CONTEXT)

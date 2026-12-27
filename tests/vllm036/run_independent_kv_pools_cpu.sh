@@ -3,7 +3,7 @@
 set -euo pipefail
 plugin_root=$(realpath "$(dirname "${BASH_SOURCE[0]}")/../..")
 project_root=$(realpath "${plugin_root}/..")
-: "${VLLM_TEST_PYTHON:?Set the installed vLLM 0.33 Python interpreter}"
+: "${VLLM_TEST_PYTHON:?Set the installed vLLM 0.36 Python interpreter}"
 output=${1:?Provide a result directory}
 mkdir -p "${output}"
 output=$(realpath "${output}")

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""PR350 gather accuracy and native fallback on the vLLM 0.33 ABI."""
+"""PR350 gather accuracy and native fallback on the vLLM 0.36 ABI."""
 import pytest
 import torch
 from vllm import _custom_ops as ops

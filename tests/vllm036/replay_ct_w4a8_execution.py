@@ -98,6 +98,7 @@ from vllm.model_executor.layers.fused_moe.oracle import w4a8_int8 as oracle
 from vllm.config import ModelConfig
 import vllm.config.model as model_module
 import vllm.model_executor.layers.quantization as quant_registry
+from vllm import __version__ as core_version
 from hcu_adapter.extensions import ExtensionContext, ExtensionCommitError
 from replay_ct_w4a8_weights import fixture as weight_fixture, ct_pack, H, I, E
 from hcu_vllm_das.quantization import dsv41_channel_fp8 as fp8_config
@@ -166,12 +167,12 @@ class Ops:
     def clamp_quant_ep(self,x,limit,mask_m,expect_m): return self.silu_quant(x)
 
 
-def permutation(*,aq,aq_scale,topk_ids,local_num_experts,expert_map,expert_tokens_meta,aq_out,block_size):
+def permutation(*,aq,aq_scale,topk_ids,local_num_experts,expert_map,expert_tokens_meta,aq_out,block_size,alignment=256):
     assert block_size==H and aq.dtype==torch.int8 and aq_scale.shape==(aq.shape[0],1)
     m=aq_out.shape[0]; output=aq_out;output.zero_(); scales=torch.ones((m,1));indices=torch.full((m,),-1,dtype=torch.int32)
     inverse=torch.full(topk_ids.shape,-1,dtype=torch.int64)
     for e in range(local_num_experts):
-        offset=e*256
+        offset=e*alignment
         for row in range(aq.shape[0]):
             for j in range(topk_ids.shape[1]):
                 if int(topk_ids[row,j])==e:
@@ -193,7 +194,7 @@ def context(mode='deepep_low_latency',dp=2):
         prefill_context_parallel_size=1,data_parallel_size=dp,enable_eplb=False,enable_elastic_ep=False)
     config=SimpleNamespace(parallel_config=parallel,lora_config=None,model_config=SimpleNamespace(enforce_eager=True,dtype=torch.bfloat16),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=4),compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1,2,4]))
-    p=SimpleNamespace(use_ep=True,all2all_backend=mode,tp_size=1,dp_size=dp,pcp_size=1,ep_size=dp,ep_rank=0,
+    p=SimpleNamespace(use_passthrough_all2all=False,use_ep=True,all2all_backend=mode,tp_size=1,dp_size=dp,pcp_size=1,ep_size=dp,ep_rank=0,
         is_sequence_parallel=False,use_all2all_kernels=True)
     moe=SimpleNamespace(moe_parallel_config=p,moe_backend='deep_gemm',activation=MoEActivation.SILU,is_act_and_mul=True,
         has_bias=False,in_dtype=torch.bfloat16,hidden_dim=H,intermediate_size_per_partition=I,
@@ -282,7 +283,7 @@ def main():
     if config_module is not None:
         config_module._is_hcu=lambda:True
         fp8_config._is_hcu=lambda:True
-        activate_module.activate_extension(ExtensionContext('0.1.0','0.33.0'))
+        activate_module.activate_extension(ExtensionContext("0.1.0", core_version))
     def selector():
         required()
         hfcfg=SimpleNamespace(model_type='deepseek_v41',architectures=['DeepseekV41ForCausalLM'])
@@ -290,7 +291,7 @@ def main():
         assert config_module.HcuDSV41CTW4A8Config.override_quantization_method(SCHEMA,None,SimpleNamespace(model_type='llama')) is None
         assert config_module.HcuDSV41CTW4A8Config.override_quantization_method(SCHEMA,'quark',hfcfg) is None
         fakeplatform=SimpleNamespace(verify_quantization=lambda n:None,supported_quantization=None)
-        cfg=SimpleNamespace(quantization=None,model_arch_config=SimpleNamespace(quantization_config=SCHEMA),hf_config=hfcfg,allow_deprecated_quantization=False)
+        cfg=SimpleNamespace(quantization=None,quantization_config=None,model_arch_config=SimpleNamespace(quantization_config=SCHEMA),hf_config=hfcfg,allow_deprecated_quantization=False)
         with patch.object(model_module,'current_platform',fakeplatform),patch.object(model_module,'me_quant',quant_registry):
             ModelConfig._verify_quantization(cfg)
         assert cfg.quantization==NAME
@@ -317,7 +318,7 @@ def main():
     case('unsupported_expert_contract_rejected',negative_schema)
     def activation():
         required();before=quant_registry.get_quantization_config(NAME)
-        activate_module.activate_extension(ExtensionContext('0.1.0','0.33.0'));activate_module.check_health()
+        activate_module.activate_extension(ExtensionContext("0.1.0", core_version));activate_module.check_health()
         assert quant_registry.get_quantization_config(NAME) is before
     case('public_registration_health_and_idempotence',activation)
     case('official_CT_and_oracle_symbols_unchanged',lambda:assert_original(original))

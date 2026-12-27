@@ -22,6 +22,7 @@ from vllm.models.deepseek_v41.amd import vl_model
 from vllm.models.deepseek_v41 import attention as common, compressor
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata, DeepSeekV32IndexerDecodeMetadata
+from vllm import __version__ as core_version
 from hcu_adapter.extensions import ExtensionContext, ExtensionCommitError
 from replay_v41_fp8_indexer import pack, reference_decode
 
@@ -152,10 +153,10 @@ def publication():
         s.enter_context(patch.object(activation,'_is_hcu',return_value=True))
         s.enter_context(patch.object(ModelRegistry,'models',dict(ModelRegistry.models)))
         old=ModelRegistry.models['DeepseekV41ForCausalLM']
-        activation.activate_extension(ExtensionContext('0.1.0','0.33.0'))
+        activation.activate_extension(ExtensionContext("0.1.0", core_version))
         entry=ModelRegistry.models['DeepseekV41ForCausalLM']
         assert entry is not old and entry.module_name=='hcu_vllm_das.models.v41_pcp'
-        activation.activate_extension(ExtensionContext('0.1.0','0.33.0'))
+        activation.activate_extension(ExtensionContext("0.1.0", core_version))
         assert ModelRegistry.models['DeepseekV41ForCausalLM'] is entry
         activation.check_health()
         ModelRegistry.models['DeepseekV41ForCausalLM']=old
@@ -167,7 +168,7 @@ def publication():
         s.enter_context(patch.object(activation,'_state',None));s.enter_context(patch.object(activation,'_failure',None))
         s.enter_context(patch.object(activation,'_is_hcu',return_value=True))
         original=ModelRegistry.models['DeepseekV41ForCausalLM']
-        activation.activate_extension(ExtensionContext('0.1.0','0.33.0'))
+        activation.activate_extension(ExtensionContext("0.1.0", core_version))
         assert ModelRegistry.models['DeepseekV41ForCausalLM'] is original
 
 
@@ -183,7 +184,7 @@ def native_ring_200():
         gathered=torch.tensor(keys,dtype=torch.int64)
         for rank,pos in enumerate(rows):
             builder=object.__new__(compressor.CompressorMetadataBuilder)
-            builder.capacity=capacity;builder.device=torch.device('cpu');builder.vllm_config=NS(scheduler_config=NS(max_num_seqs=1))
+            builder.capacity=capacity;builder.tail_size=1;builder.device=torch.device('cpu');builder.vllm_config=NS(scheduler_config=NS(max_num_seqs=1))
             meta=compressor.CompressorMetadata(torch.full((2*n,),3*capacity)+pos%capacity,torch.tensor([0,n,2*n]),torch.cat([torch.zeros(n),torch.ones(n)]).int())
             with patch.object(compressor,'get_pcp_group',return_value=NS(all_gather=lambda x,dim:gathered)):
                 builder._link_pcp_chunks(meta,2,pos)
@@ -204,7 +205,7 @@ def native_preparation_200():
         positions=[torch.tensor([*range(r*size,(r+1)*size),*range((15-r)*size,(16-r)*size)]) for r in range(8)]
         allpos=torch.cat(positions);global_kv=allpos[:,None].float();global_latent=global_kv+100
         for rank,pos in enumerate(positions):
-            events=[];attn=object.__new__(prod.HcuV41PcpAttention);torch.nn.Module.__init__(attn)
+            events=[];attn=object.__new__(prod.HcuV41PcpAttention);torch.nn.Module.__init__(attn);attn._pads_q_by_copy=False
             attn.use_pcp=True;attn.aux_stream_list=None;attn.n_local_heads=1;attn.head_dim=1;attn.ln_events=[None,None]
             attn.rotary_emb=attn.indexer_rotary_emb=NS(cos_sin_cache=torch.empty(1));attn.swa_cache_layer=NS(prefix='swa',block_size=32,kv_cache=torch.empty(1,32,584,dtype=torch.uint8))
             attn.padded_heads=1;attn.kv_mxfp8=False;attn.eps=1e-6
@@ -315,11 +316,11 @@ def layer_split_ownership():
     obj=object.__new__(split_attention.HcuV41PcpAttention);torch.nn.Module.__init__(obj)
     obj.kv_source_layer_id=20
     sentinel=object()
-    with patch.object(common.DeepseekV4Attention,'get_kv_cache_spec',return_value=sentinel), \
+    with patch.object(common.DeepseekV4Attention,'get_kv_cache_config',return_value=sentinel), \
          patch.object(layer_split,'_state',None):
         for rank in range(8):
             with patch.object(layer_split,'get_pcp_group',return_value=NS(rank_in_group=rank)):
-                assert obj.get_kv_cache_spec(cfg(8,split=True)) is sentinel
+                assert obj.get_kv_cache_config(cfg(8,split=True)) is sentinel
                 assert layer_split.layer_split_state()==(8,(2,8,14,20),rank)
 
 
@@ -332,7 +333,7 @@ def layer_split_indexer_cache():
     config=cfg(8);config.cache_config.cache_dtype='auto'
     for rank in range(8):
         with patch.object(layer_split,'get_pcp_group',return_value=NS(rank_in_group=rank)):
-            assert obj.get_kv_cache_spec(config) is not None
+            assert obj.get_kv_cache_config(config) is not None
 
 
 def layer_split_write_suppression():

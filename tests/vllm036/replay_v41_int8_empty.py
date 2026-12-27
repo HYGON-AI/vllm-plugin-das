@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from vllm import __version__ as core_version
 from hcu_adapter.extensions import ExtensionContext
 from hcu_vllm_das import ct_w4a8_activation as activation
 from hcu_vllm_das.quantization import ct_w4a8 as candidate
@@ -102,7 +103,8 @@ def quantize(x, scale=None, zp=None, symmetric=True):
     return q, s, z
 
 
-def gemm(x, w, xs, ws, out_dtype, bias=None):
+def gemm(x, w, xs, ws, out_dtype, bias=None, azp_adj=None, azp=None):
+    assert azp_adj is None and azp is None
     if x.shape[0] == 0:
         raise RuntimeError("empty input reached native GEMM")
     CALLS.append("gemm")
@@ -175,7 +177,9 @@ def main():
         stack.enter_context(patch.object(linear, "get_tensor_model_parallel_world_size", return_value=1))
         stack.enter_context(patch.object(ops, "scaled_int8_quant", side_effect=quantize))
         stack.enter_context(patch.object(torch.ops.vllm, "int8_scaled_mm_func", side_effect=gemm))
-        activation.activate_extension(ExtensionContext("0.1.0", "0.33.0"))
+        from hcu_adapter.bridges import vllm_empty_linear
+        vllm_empty_linear.install()
+        activation.activate_extension(ExtensionContext("0.1.0", core_version))
 
         def routing():
             cfg = config()
@@ -183,7 +187,7 @@ def main():
             assert_that(type(obj.scheme) is int8.CompressedTensorsW8A8Int8)
             assert_that(type(obj.quant_method).__name__ == "HcuDSV41Int8LinearMethod")
             assert_that(type(obj.quant_method).__name__ in linear.WEIGHT_LOADER_V2_SUPPORTED)
-            assert_that(not obj.quant_method.supports_pre_processed_weights)
+            assert_that(obj.quant_method.supports_pre_processed_weights == obj.scheme.supports_pre_processed_weights)
             assert_that(obj.scheme.kernel.input_quant_key() is None)
             ignored = linear.ColumnParallelLinear(K, N, quant_config=cfg, prefix="model.ignored", disable_tp=True)
             assert_that(type(ignored.quant_method) is linear.UnquantizedLinearMethod)

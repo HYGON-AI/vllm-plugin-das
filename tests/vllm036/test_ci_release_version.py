@@ -132,3 +132,26 @@ def test_source_proxy_runs_with_pinned_checkout_without_mutating_selection():
     workflow = (runner.ROOT / ".github/workflows/hcu-pr-ci-v036.yml").read_text()
     assert "HY4_PD_PROXY_PATH:" in workflow
     assert "target-vllm/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py" in workflow
+
+
+def test_extension_replays_bind_installed_core_version():
+    """Replay fixtures must exercise the wheel being validated."""
+    import ast
+
+    used = set()
+    for path in Path(__file__).parent.glob("replay_*.py"):
+        tree = ast.parse(path.read_text(), filename=str(path))
+        versions = {
+            name.asname or name.name for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module == "vllm"
+            for name in node.names if name.name == "__version__"
+        }
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+                continue
+            if call.func.id != "ExtensionContext":
+                continue
+            used.add(path)
+            assert len(call.args) >= 2 and isinstance(call.args[1], ast.Name), path
+            assert call.args[1].id in versions, path
+    assert used, "no extension replays discovered"

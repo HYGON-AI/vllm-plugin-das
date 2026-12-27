@@ -6,6 +6,7 @@ projection loading, V41 target mapper/loader and CT weight finalization. Outputs
 JSON with every case; no model construction, GPU, install or network downloads.
 """
 from __future__ import annotations
+from dataclasses import replace
 
 import argparse
 from contextlib import ExitStack
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from vllm import __version__ as core_version
 from hcu_adapter.extensions import ExtensionContext
 from hcu_vllm_das import dsv41_activation as activation
 from hcu_vllm_das.quantization import dsv41_channel_fp8 as candidate
@@ -123,7 +125,9 @@ def main():
         stack.enter_context(patch.object(scheme, "init_fp8_linear_kernel", side_effect=lambda **kwargs: CpuKernel(**kwargs)))
         stack.enter_context(patch.object(parameter, "get_tensor_model_parallel_rank", return_value=0))
         stack.enter_context(patch.object(parameter, "get_tensor_model_parallel_world_size", return_value=1))
-        activation.activate_extension(ExtensionContext("0.1.0", "0.33.0"))
+        from hcu_adapter.bridges import vllm_empty_linear
+        vllm_empty_linear.install()
+        activation.activate_extension(ExtensionContext("0.1.0", core_version))
         config = candidate.HcuDSV41ChannelFP8Config.from_config(SCHEMA)
         config.packed_modules_mapping = {"fused_wqa_wkv": ["wq_a", "wkv"]}
         tiny = TinyTarget(config)
@@ -203,9 +207,8 @@ def main():
                 expect_error(lambda: merged.quant_method.apply(merged, torch.empty((0, K))), "processed")
         case("empty_unprocessed_layout_rejected", bad_layout)
         def bad_quantized(field, value, message):
-            values = vars(qa).copy()
-            values[field] = value
-            expect_error(lambda: merged.quant_method.apply(merged, QuantizedActivation(**values)), message)
+            invalid = replace(qa, **{field: value})
+            expect_error(lambda: merged.quant_method.apply(merged, invalid), message)
         case("empty_quantized_shape_rejected", lambda: bad_quantized("data", torch.empty((0, K + 1), dtype=qa.data.dtype), "K"))
         case("empty_quantized_dtype_rejected", lambda: bad_quantized("data", torch.empty((0, K), dtype=torch.int8), "dtype"))
         case("empty_quantized_scale_rejected", lambda: bad_quantized("scale", torch.empty((0, 2)), "scale"))

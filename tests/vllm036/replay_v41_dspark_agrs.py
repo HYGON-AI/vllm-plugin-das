@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from hcu_vllm_das.models.dsv41_dspark import HcuDSparkDeepseekV41ForCausalLM
 from vllm.models.deepseek_v41.amd.dspark import DSparkDeepseekV4ForCausalLM as NativeDSpark
 from hcu_vllm_das.quantization.ct_w4a8_method import HcuCTW4A8MoEMethod
+from vllm import __version__ as core_version
 from hcu_adapter.extensions import ExtensionContext
 try:
     prod=importlib.import_module('hcu_vllm_das.dspark_agrs')
@@ -243,7 +244,7 @@ def modular_pipeline():
 def main():
     torch.set_num_threads(1)
     base.config_module._is_hcu=lambda:True;base.fp8_config._is_hcu=lambda:True
-    base.activate_module.activate_extension(ExtensionContext('0.1.0','0.36.0'))
+    base.activate_module.activate_extension(ExtensionContext("0.1.0", core_version))
     case('owned_draft_constructor_scope_capacity_200',capacities_and_scope)
     case('native_variable_AG_RS_prepare_finalize_200',transport_200)
     case('packed_CT_modular_AG_RS_pipeline',modular_pipeline)

@@ -17,6 +17,7 @@ import subprocess
 from types import SimpleNamespace
 from unittest.mock import patch
 import torch
+from vllm import __version__ as core_version
 from hcu_adapter.extensions import ExtensionContext, ExtensionCommitError
 from vllm.model_executor import custom_op
 from vllm.model_executor.layers import sparse_attn_indexer as native
@@ -30,7 +31,7 @@ except ModuleNotFoundError as error:
     if error.name not in ('hcu_vllm_das.v41_indexer_activation','hcu_vllm_das.v41_indexer'):raise
     activation=candidate=None
 RESULTS=[]
-CONTEXT=ExtensionContext('0.1.0','0.33.0')
+CONTEXT=ExtensionContext("0.1.0", core_version)
 B,D,HEADS=16,128,2
 
 
@@ -110,8 +111,10 @@ def select(logits,starts,ends,count,block_size,out):
 
 def setup(stack,enabled=True,model_type='deepseek_v41'):
     require()
+    from vllm.config.attention import AttentionConfig
     cfg=SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type),enforce_eager=True),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1,decode_context_parallel_size=1,pcp_shard_decode_requests=False,cp_kv_cache_interleave_size=1),
+        attention_config=AttentionConfig(),
         kernel_config=SimpleNamespace(sparse_indexer_topk_backend='auto',enable_jit_warmup=False,monokernel=False))
     stack.enter_context(patch.dict(os.environ,{'VLLM_HCU_DSV41_FP8_INDEXER_REFERENCE':'1' if enabled else '0'}))
     stack.enter_context(patch.object(activation,'_state',None));stack.enter_context(patch.object(activation,'_failure',None))
