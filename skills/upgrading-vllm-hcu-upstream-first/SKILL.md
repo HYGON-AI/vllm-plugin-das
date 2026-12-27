@@ -76,7 +76,11 @@ own validation. Never rewrite it to slot0 or enable hidden correction to
 pass configuration checks. Record target generation and draft acceptance
 as independent results.
 For [the 0.36 backport](../../docs/hy41_dfly_hcu.md), verify both
-compressed-tensors and HCU W4A8 targets on gfx938. Scope the target
+compressed-tensors and HCU W4A8 targets on gfx938 and gfx936. On gfx936
+check the serialized CT groups in Core's model architecture config.
+Admit only channel INT4 plus INT8 or channel INT8, each with dynamic
+token INT8 activations. Keep FP8 and mixed floating-point groups out of
+the gfx936 bridge. Keep standard HY4 admission independent. Scope the target
 attention class to the draft instance. Keep Core checks for sink, logical
 top-k snapshots, RoPE, group identity and physical KV aliases. Reject
 unverified patch versions. Record the exact pairing of wheel and patch.
@@ -88,7 +92,7 @@ keep the upstream opt-out. A FULL_AND_PIECEWISE request followed by
 FULL_DECODE_ONLY is a downgrade. Count actual prefill and decode replays
 in the same interval. Size capture buckets for the tokenized prompt, not
 only the maximum concurrent sequence count.
-For DFly7 on gfx938 qualify TP8+EP with default capture sizes. Keep
+For DFly7 qualify TP8+EP with default capture sizes on each platform. Keep
 separate W4A8 and W8A8 reports for each of the Python and Rust frontends.
 Bind each isolated 32-chat window to its frontend and log source. Require
 positive FULL and PIECEWISE counts during scoring and record NONE separately.
@@ -104,8 +108,11 @@ regions. A checkout of the legacy `vllm_hcu` package can hide a wrong import.
 Run the installed tier with the shared `tests` package and fixtures present.
 To isolate these components run
 `python -m pytest -q -m hcu tests/models/hy_v4/test_flash_dfly_expanded_query.py --junitxml=dfly-inputs.xml`.
-These checks do not qualify a Hy4.1 model on gfx936 or change gfx938 model
-admission. Keep end-to-end verification separate.
+Run the Adapter `tools.vllm_evalscope_matrix` check with the
+`vllm_hy41_dfly7_v036.json` manifest on the four original windows from
+one architecture. Record the model config check, device kernels, actual
+graph dispatches and independent scores separately. Report the full
+model as unverified until the real weights have been loaded and scored.
 
 Bind CPU replay ExtensionContext to the installed vLLM version. Compare optional DSpark weights with the same native loader. Check both INT8 and channel FP8 empty batches through the public linear forward. Run replay scripts in separate processes with the matching Adapter. CPU doubles do not certify device kernels or RDMA.
 

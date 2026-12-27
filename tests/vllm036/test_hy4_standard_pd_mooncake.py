@@ -250,20 +250,39 @@ def test_dfly_ct_validates_shadow_configs_and_retains_runtime_providers(monkeypa
     assert ct._adapt(lambda _, s: s, cls, spec) is spec
 
 
-@pytest.mark.parametrize("method", ["hcu_channel_w4a8", "compressed-tensors"])
-def test_flash_dfly_requires_the_upstream_draft_and_retains_providers(monkeypatch, method):
-    from hcu_vllm_das import hy4_dfly_ct as ct
-
-    monkeypatch.setattr(ct.hcu_env, "arch_name", lambda: "gfx938")
-    monkeypatch.setattr(ct.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+def _flash_spec(method, arch):
     target = NS(quantization=method, hf_text_config=NS(model_type="hy_v4_flash"))
+    if arch == "gfx936":
+        bits = (4, 8) if method == "hcu_channel_w4a8" else (8,)
+        groups = {
+            f"group_int{n}": {
+                "weights": dict(type="int", strategy="channel", num_bits=n),
+                "input_activations": dict(type="int", strategy="token", num_bits=8, dynamic=True),
+            } for n in bits
+        }
+        target.model_arch_config = NS(quantization_config={
+            "quant_method": "compressed-tensors", "config_groups": groups,
+        })
     config = NS(model_type="hy_v4_dfly", mtp_fusion="fuse012", enable_logit_correction=True)
     draft = NS(quantization=method, hf_config=config)
-    spec = NS(target_model_config=target, draft_model_config=draft, quantization=method)
+    return NS(target_model_config=target, draft_model_config=draft, quantization=method)
+
+
+@pytest.mark.parametrize("arch", ["gfx938", "gfx936"])
+@pytest.mark.parametrize("method", ["hcu_channel_w4a8", "compressed-tensors"])
+def test_flash_dfly_requires_the_upstream_draft_and_retains_providers(monkeypatch, method, arch):
+    from hcu_vllm_das import hy4_dfly_ct as ct
+
+    monkeypatch.setattr(ct.hcu_env, "arch_name", lambda: arch)
+    monkeypatch.setattr(ct.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    spec = _flash_spec(method, arch)
+    target, draft = spec.target_model_config, spec.draft_model_config
+    config = draft.hf_config
     cls = NS(target_model_type="hy_v4_flash")
 
     def validate(kind, shadow):
         assert kind is cls
+        assert (shadow is spec) == (method == "compressed-tensors")
         assert shadow.target_model_config.quantization == "compressed-tensors"
         assert shadow.draft_model_config.quantization == "compressed-tensors"
         assert shadow.quantization == "compressed-tensors"
@@ -273,6 +292,11 @@ def test_flash_dfly_requires_the_upstream_draft_and_retains_providers(monkeypatc
     ct._adapt(validate, cls, spec)
     assert draft.model_weights == "verified"
     assert spec.quantization == target.quantization == draft.quantization == method
+    if method == "hcu_channel_w4a8":
+        with monkeypatch.context() as m:
+            m.setattr(draft, "quantization", "fp8")
+            with pytest.raises(ValueError, match="CT checkpoint"):
+                ct._adapt(validate, cls, spec)
     for obj, field, value in (
         (target.hf_text_config, "model_type", "hy_v4"),
         (target, "quantization", "fp8"),
@@ -286,6 +310,48 @@ def test_flash_dfly_requires_the_upstream_draft_and_retains_providers(monkeypatc
             assert ct._adapt(lambda _, s: s, cls, spec) is spec
     monkeypatch.setattr(ct.hcu_env, "vllm_custom_ops_allowed", lambda: False)
     assert not ct._flash_ct(spec)
+    assert ct._adapt(lambda _, s: s, cls, spec) is spec
+
+
+@pytest.mark.parametrize("method", ["hcu_channel_w4a8", "compressed-tensors"])
+def test_gfx936_flash_dfly_requires_integer_ct_on_every_group(monkeypatch, method):
+    from hcu_vllm_das import hy4_dfly_ct as ct
+
+    monkeypatch.setattr(ct.hcu_env, "arch_name", lambda: "gfx936")
+    monkeypatch.setattr(ct.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    spec = _flash_spec(method, "gfx936")
+    cls = NS(target_model_type="hy_v4_flash")
+    target = spec.target_model_config
+    quant = target.model_arch_config.quantization_config
+    group = quant["config_groups"]["group_int8"]
+
+    def unchanged():
+        assert not ct._flash_ct(spec)
+        assert ct._adapt(lambda _, s: s, cls, spec) is spec
+
+    for obj, key, value in (
+        (quant, "quant_method", "fp8"),
+        (quant, "config_groups", {}),
+        (group["weights"], "type", "float"),
+        (group["weights"], "strategy", "tensor"),
+        (group["weights"], "num_bits", 16),
+        (group["input_activations"], "type", "float"),
+        (group["input_activations"], "strategy", "tensor"),
+        (group["input_activations"], "num_bits", 4),
+        (group["input_activations"], "dynamic", False),
+    ):
+        with monkeypatch.context() as m:
+            m.setitem(obj, key, value)
+            unchanged()
+    with monkeypatch.context() as m:
+        m.delattr(target, "model_arch_config")
+        unchanged()
+    if method == "hcu_channel_w4a8":
+        with monkeypatch.context() as m:
+            m.delitem(quant["config_groups"], "group_int8")
+            unchanged()
+    monkeypatch.setattr(ct.hcu_env, "arch_name", lambda: "gfx928")
+    unchanged()
 
 
 def test_dfly_reuses_scale_and_dtype_requirements_for_fused_weights():

@@ -52,7 +52,7 @@ echo "7ce28fdfd018141e71c5b4ec423e8602cc5becdcc13a3d2ad3dc7866eefd82a9  $patch_f
 git apply --check "$patch_file" && git apply "$patch_file"
 ```
 
-## Verify the default graph policy on eight gfx938 cards
+## Select a local checkpoint
 
 Run one service at a time in the isolated environment. Use a fresh log
 for each combination of W4A8 or W8A8 and Python or Rust. Start from the
@@ -70,6 +70,46 @@ For W8A8 use these values.
 model=/llm-models-qua/Hy4.1-flash/Hy4.1-flash-Channel-INT8-w8a8
 alias=hy41-w8
 ```
+
+## Check each checkpoint before starting eight workers
+
+On gfx936 the Flash DFly bridge accepts channel INT4 with an INT8 group
+or channel INT8 alone. All groups require dynamic token INT8 activations.
+The serialized quantization groups distinguish these checkpoints from
+FP8 weights that also use the compressed-tensors provider. Keep the KV
+cache at the default BF16 for this sparse MLA test. The standard HY4
+draft has a separate admission policy.
+
+Run this check on each host in the environment with the upstream change.
+This step constructs the engine configuration without loading weights or starting
+the service.
+
+```bash
+python -B - "$model" <<'PY'
+import sys
+from vllm.plugins import load_general_plugins
+
+load_general_plugins()
+from vllm.engine.arg_utils import EngineArgs
+from hcu_vllm_das import hy4_dfly_ct
+
+config = EngineArgs(
+    model=sys.argv[1], tensor_parallel_size=8, enable_expert_parallel=True,
+    language_model_only=True, max_model_len=32768, max_num_seqs=32,
+    max_num_batched_tokens=2048, attention_backend="FLASHMLA_SPARSE",
+    speculative_config={"method": "dfly", "num_speculative_tokens": 7},
+).create_engine_config()
+spec = config.speculative_config
+assert hy4_dfly_ct._flash_ct(spec)
+assert spec.num_speculative_tokens == 7
+assert spec.draft_model_config.hf_config.mtp_fusion == "fuse012"
+assert config.compilation_config.cudagraph_mode.name == "FULL_AND_PIECEWISE"
+print(config.model_config.quantization, spec.draft_model_config.quantization,
+      config.compilation_config.cudagraph_mode)
+PY
+```
+
+## Verify the default graph policy on eight HCU cards
 
 Python frontend
 
@@ -110,6 +150,19 @@ both modes in that window and record NONE separately. TP8+EP uses one
 decode engine. Check the metrics with `--expected-decode-engines 1`,
 `--require-active-decode-engines`, `--draft-width 7` and
 `--require-all-draft-positions`. Keep four independent reports.
+
+For the four-window check, save the graph logs as `evalgraph.before`
+and `evalgraph.after` and metrics as `eval.before` and `eval.after`.
+Use the same run name under both parent directories. From the Adapter
+checkout set `EVAL_ROOT` and `LOG_ROOT` and substitute your four run names.
+
+```bash
+python -B -m tools.vllm_evalscope_matrix \
+  --manifest tests/manifests/vllm_hy41_dfly7_v036.json \
+  --eval-root "$EVAL_ROOT" --log-root "$LOG_ROOT" \
+  --run w4-python=hy1325 --run w4-rust=hy1320 \
+  --run w8-python=hy1326 --run w8-rust=hy1323 >hy41-matrix.json
+```
 
 ## Optional four-card capture-size experiment
 

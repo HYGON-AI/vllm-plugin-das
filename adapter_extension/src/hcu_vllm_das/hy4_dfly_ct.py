@@ -7,9 +7,38 @@ from functools import wraps
 
 from hcu_adapter.infra import hcu_env, post_import
 
+from .quantization.ct_w4a8_schema import schema_matches
 from .quantization.hy4_ct_policy import NAME
 
 _backend = ContextVar("hy4_hcu_draft_backend", default=None)
+
+
+def _flash_platform(target):
+    arch = hcu_env.arch_name()
+    if arch == "gfx938":
+        return True
+    if arch != "gfx936":
+        return False
+    # A CT provider can also describe FP8. Check the same serialized config
+    # as Core, including the INT8 draft group in mixed INT4 checkpoints.
+    config = getattr(getattr(target, "model_arch_config", None), "quantization_config", None)
+    if not isinstance(config, dict) or config.get("quant_method") != "compressed-tensors":
+        return False
+    groups = config.get("config_groups")
+    if not isinstance(groups, dict):
+        return False
+    bits = set()
+    for group in groups.values():
+        if not isinstance(group, dict):
+            return False
+        w, a = group.get("weights"), group.get("input_activations")
+        if not isinstance(w, dict) or not isinstance(a, dict):
+            return False
+        width = w.get("num_bits")
+        if width not in (4, 8) or not schema_matches(w, a, weight_bits=width):
+            return False
+        bits.add(width)
+    return bits == ({4, 8} if target.quantization == "hcu_channel_w4a8" else {8})
 
 
 def _flash_ct(spec):
@@ -23,8 +52,8 @@ def _flash_ct(spec):
         and getattr(draft, "model_type", None) == "hy_v4_dfly"
         and getattr(draft, "mtp_fusion", None) == "fuse012"
         and getattr(draft, "enable_logit_correction", False) is True
-        and hcu_env.arch_name() == "gfx938"
         and hcu_env.vllm_custom_ops_allowed()
+        and _flash_platform(target)
     )
 
 
