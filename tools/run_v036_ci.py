@@ -330,16 +330,119 @@ def run_portable_tests(files, environment, junit, workers):
     if len(groups) == 1:
         return run_pytest(files, portable_args(environment, files), environment, junit, 'portable')
 
+    def launch(index, group, path):
+        return run_pytest(group, portable_args(environment, group), environment, path,
+                          f'portable-{index}')
+
+    return _run_shards('portable', groups, junit, launch)
+
+
+def device_ids(environment, visible, workers):
+    """Use container ordinals, never re-index or widen a scheduler's outer mask."""
+    if workers > len(visible):
+        raise ValueError(f'--device-workers={workers} exceeds {len(visible)} visible HCUs')
+    for key in ('ROCR_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL'):
+        if key in environment:
+            raise ValueError(f'--device-workers cannot safely remap {key}; use one worker')
+    masks = {environment[k] for k in ('HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES')
+             if k in environment}
+    if len(masks) > 1:
+        raise ValueError('--device-workers requires matching HIP and CUDA visibility masks')
+    mask = next(iter(masks), None)
+    first = mask.split(',')[0] if mask is not None else '0'
+    start = int(first) if first.isascii() and first.isdecimal() else 0
+    ids = [str(start + i) for i in range(len(visible))]
+    if mask is not None and mask != ','.join(ids):
+        raise ValueError('--device-workers requires a contiguous numeric mask matching visible HCUs')
+    return ids[:workers]
+
+
+def device_groups(files, workers):
+    """Keep parametrized CT Graph subprocesses off the other device workers."""
+    if len(files) < workers or len(files) != len(set(files)):
+        raise ValueError('expected distinct device files and at least one per worker')
+    heavy = 'tests/vllm036/test_aiter_int8_ct_graph_hcu.py'
+    if workers > 1 and heavy in files:
+        rest = [path for path in files if path != heavy]
+        return [[heavy]] + [rest[i::workers - 1] for i in range(workers - 1)]
+    return [files[i::workers] for i in range(workers)]
+
+
+def run_device_tests(files, markers, environment, junit, tier, ids):
+    groups = device_groups(files, len(ids))
+
+    def launch(index, group, path):
+        label = f'{tier}-{index}'
+        env = dict(environment, HIP_VISIBLE_DEVICES=ids[index], CUDA_VISIBLE_DEVICES=ids[index],
+                   PYTHONDONTWRITEBYTECODE='1')
+        cache = path.with_suffix('')
+        for key in ('TRITON_CACHE_DIR', 'TORCHINDUCTOR_CACHE_DIR', 'TORCH_EXTENSIONS_DIR',
+                    'VLLM_CACHE_ROOT', 'XDG_CACHE_HOME'):
+            env[key] = str(cache / key)
+        args = [*markers, '-p', 'tools.run_v036_ci', '-o', f'junit_suite_name={label}']
+        print(f'{label}: HCU {ids[index]}, {len(group)} files', flush=True)
+        return run_pytest(group, args, env, path, label)
+
+    return _run_shards(tier, groups, junit, launch)
+
+
+def pytest_sessionstart(session):
+    """Only loaded by -p tools.run_v036_ci in a device shard."""
+    tier = session.config.getini('junit_suite_name').rsplit('-', 1)[0]
+    if _visible_arches() != [DEVICE_ARCH[tier]]:
+        raise ValueError('device shard must see exactly one HCU of the selected architecture')
+
+
+def pytest_deselected(items):
+    # A shared file can legitimately contain only other-architecture HCU
+    # tests. CPU-only items cannot excuse a missing hardware module.
+    for item in items:
+        if item.get_closest_marker('hcu') is None:
+            continue
+        tier = item.config.getini('junit_suite_name').rsplit('-', 1)[0]
+        excluded = 'gfx938' if tier == 'device' else 'kv_e5m2'
+        if item.get_closest_marker(excluded) is None:
+            raise ValueError(f'unexpected deselection of device test {item.nodeid}')
+        item.config.__dict__.setdefault('_v036_other_arch', set()).add(item.nodeid.split('::')[0])
+
+
+def pytest_collection_finish(session):
+    # Use the very same pytest's JUnit naming, including opaque parameter IDs.
+    from _pytest.junitxml import mangle_test_address
+
+    names = [mangle_test_address(item.nodeid) for item in session.items]
+    path = Path(session.config.option.xmlpath)
+    excluded = getattr(session.config, '_v036_other_arch', set())
+    if excluded:
+        path.with_suffix('.excluded.json').write_text(json.dumps(sorted(excluded)))
+    path.with_suffix('.json').write_text(json.dumps(
+        [['.'.join(parts[:-1]), parts[-1]] for parts in names]))
+
+
+def _check_device_cases(path, root, files):
+    expected = json.loads(path.with_suffix('.json').read_text())
+    actual = [[case.get('classname', ''), case.get('name', '')] for case in root.iter('testcase')]
+    modules = {f: f.removesuffix('.py').replace('/', '.') + '.' for f in files}
+    covered = {f for f, prefix in modules.items()
+               if any((module + '.').startswith(prefix) for module, _ in actual)}
+    excluded = path.with_suffix('.excluded.json')
+    other_arch = set(json.loads(excluded.read_text())) if excluded.exists() else set()
+    if (not isinstance(expected, list) or not expected
+            or set(files) - covered - other_arch
+            or any(not name or not (module + '.').startswith(tuple(modules.values()))
+                   for module, name in actual)
+            or len(set(map(tuple, actual))) != len(actual)
+            or sorted(actual, key=str) != sorted(expected, key=str)):
+        raise ValueError(f'{path.name}: missing, duplicate or unexpected device case')
+
+
+def _run_shards(tier, groups, junit, launch):
     # Fresh paths prevent a crashed shard from appearing to pass on a rerun.
     junit.unlink(missing_ok=True)
-    with tempfile.TemporaryDirectory(dir=junit.parent, prefix='portable-') as tmp:
+    with tempfile.TemporaryDirectory(dir=junit.parent, prefix=tier + '-') as tmp:
         paths = [Path(tmp) / f'{i}.xml' for i in range(len(groups))]
         with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-            futures = [
-                pool.submit(run_pytest, group, portable_args(environment, group), environment, paths[i],
-                            f'portable-{i}')
-                for i, group in enumerate(groups)
-            ]
+            futures = [pool.submit(launch, i, group, paths[i]) for i, group in enumerate(groups)]
         # Preserve diagnostics for every finished shard, even on a failure.
         suites = ET.Element('testsuites')
         for i, path in enumerate(paths):
@@ -348,10 +451,14 @@ def run_portable_tests(files, environment, junit, workers):
                 if report.tag not in ('testsuite', 'testsuites'):
                     raise ValueError(f'Unexpected JUnit root: {report.tag}')
                 if report.find('.//testcase') is None:
-                    raise ValueError('Empty portable shard')
+                    raise ValueError(f'Empty {tier} shard')
                 suites.extend([report] if report.tag == 'testsuite' else report)
+                if tier != 'portable':
+                    status = futures[i].result()
+                    if status:
+                        raise ValueError(f'pytest exited with status {status}')
             except (OSError, ET.ParseError, ValueError) as error:
-                suite = ET.SubElement(suites, 'testsuite', name=f'portable-{i}',
+                suite = ET.SubElement(suites, 'testsuite', name=f'{tier}-{i}',
                                       tests='1', errors='1')
                 case = ET.SubElement(suite, 'testcase', name='shard-report')
                 ET.SubElement(case, 'error', message=str(error))
@@ -370,7 +477,11 @@ def main():
                         help='Run portable and gfx936 suites against one installation')
     parser.add_argument('--portable-workers', type=int, choices=range(1, 5), default=1,
                         help='Isolated portable pytest processes per installation')
+    parser.add_argument('--device-workers', type=int, choices=range(1, 9),
+                        help='Isolated single-HCU pytest processes, one per visible device (default 1)')
     args = parser.parse_args()
+    if args.device_workers is not None and (args.list or args.tier not in ('device', 'device-gfx938')):
+        parser.error('--device-workers requires --tier device or device-gfx938 without --list')
     if args.portable_workers > 1 and (
             args.list or (args.tier != 'portable' and args.parallel_portable_junit is None)):
         parser.error('--portable-workers requires a portable run')
@@ -389,13 +500,20 @@ def main():
         print(json.dumps(files)); return 0
     if not files:
         raise ValueError('v0.36 suite is empty')
+    ids = None
     if args.tier in DEVICE_ARCH:
         expected = DEVICE_ARCH[args.tier]
         visible = _visible_arches()
         if set(visible) != {expected}:
             raise ValueError(f'{args.tier} requires {expected}, visible architectures: {visible}')
         print(f'{args.tier}: visible architectures: {visible}', flush=True)
+        if (args.device_workers or 1) > 1:
+            ids = device_ids(os.environ, visible, args.device_workers)
     environment = dict(os.environ)
+    # Inherited selectors and explicitly requested pytest plugins run before
+    # collection ends, even with entry-point autoloading disabled.
+    environment.pop('PYTEST_ADDOPTS', None)
+    environment.pop('PYTEST_PLUGINS', None)
     environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
     environment['VLLM_PLUGINS'] = 'hcu_adapter'
     environment.pop('PYTHONPATH', None)
@@ -444,8 +562,14 @@ def main():
     marker_args = [] if args.tier == 'source' else ['-m', markers.get(args.tier, 'hcu')]
     if args.tier == 'portable':
         return run_portable_tests(files, environment, args.junit.resolve(), args.portable_workers)
-    if args.parallel_portable_junit is None:
+
+    def run_selected():
+        if ids:
+            return run_device_tests(files, marker_args, environment, args.junit.resolve(), args.tier, ids)
         return run_pytest(files, marker_args, environment, args.junit.resolve(), args.tier)
+
+    if args.parallel_portable_junit is None:
+        return run_selected()
 
     # Install and verify exactly once. The two pytest processes use independent
     # environments and caches. Both must finish even when the first one fails.
@@ -461,8 +585,7 @@ def main():
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         portable = pool.submit(run_portable)
-        device = pool.submit(run_pytest, files, marker_args, environment,
-                             args.junit.resolve(), args.tier)
+        device = pool.submit(run_selected)
         codes = [job.result() for job in (device, portable)]
     return next((code for code in codes if code), 0)
 
@@ -534,15 +657,17 @@ def run_multi_hcu(tier, environment, junit):
 def run_pytest(files, marker_args, environment, junit, tier):
     junit.unlink(missing_ok=True)
     groups = [files]
-    if tier == 'device' and FRESH_IMPORT_TEST in files and len(files) > 1:
+    shard = 'tools.run_v036_ci' in marker_args
+    if (tier == 'device' or shard) and FRESH_IMPORT_TEST in files and len(files) > 1:
         groups = [[FRESH_IMPORT_TEST], [f for f in files if f != FRESH_IMPORT_TEST]]
     reports = []
     status = 0
     for index, group in enumerate(groups):
         output = junit if len(groups) == 1 else junit.with_suffix(f'.{index}.xml')
+        cache = junit.with_suffix('') / 'pytest' if shard else f'.pytest_cache/v036/{tier}'
         result = subprocess.run([sys.executable, '-m', 'pytest', '-q', *group, *marker_args,
             '--strict-markers', '--junitxml', str(output),
-            '-o', 'xfail_strict=true', '-o', f'cache_dir=.pytest_cache/v036/{tier}'],
+            '-o', 'xfail_strict=true', '-o', f'cache_dir={cache}'],
             cwd=ROOT, env=environment)
         status = status or result.returncode
         reports.append(output)
@@ -554,8 +679,10 @@ def run_pytest(files, marker_args, environment, junit, tier):
         ET.ElementTree(suites).write(junit, encoding='utf-8', xml_declaration=True)
     if status:
         return status
-    for path in reports:
+    for path, group in zip(reports, groups):
         root = validate_result(path)
+        if shard:
+            _check_device_cases(path, root, group)
         if tier in QUALIFICATION:
             validate_qualification(root, files)
     return 0

@@ -83,6 +83,31 @@ python -I tools/run_v036_ci.py --tier device --junit gfx936.xml
 python -I tools/run_v036_ci.py --tier device-gfx938 --junit gfx938.xml
 ```
 
+### 多卡并行执行设备测试
+
+先核对分配范围和显存占用。下面的命令分别假设 gfx936 作业独占四张卡、
+gfx938 作业独占八张卡。把 `--device-workers` 改成分配给当前作业的空闲卡数，
+上限为 8。默认仍是单进程。每个进程只看到一张卡，CP2、DP8、EP8 等跨卡
+通信需另外调度。不要同时在同一组卡上跑推理服务。
+
+```bash
+# gfx936 四卡与 CPU 合同测试共享一次安装
+python -I tools/run_v036_ci.py --tier device --device-workers 4 \
+  --junit gfx936.xml --parallel-portable-junit portable.xml --portable-workers 4
+
+# gfx938 八卡，包含可选的本地模型测试
+DSV41_W4A8_CHECKPOINT=/models/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8 \
+RUN_HCU_HY4_IHC_GPU=1 HY4_TEST_MODEL_DIR=/llm-models-qua/Hy4-Channel-INT4-w4a8 \
+python -I tools/run_v036_ci.py --tier device-gfx938 --device-workers 8 --junit gfx938.xml
+```
+
+由容器分配可见卡时不需要再指定卡号。已有的 HIP、CUDA 掩码须为连续的数字
+序列，两者同时存在时必须一致。保留外层调度器的限制。遇到无法映射的掩码时，
+让调度器只分配一张可见卡再用单进程，或申请连续卡组并行。默认单进程会保留全部
+可见卡，部分设备测试要求仅一张可见卡。每个分片使用独立缓存。合并 JUnit 前核对
+实际收集的参数化用例与报告中的名称和数量。对失败模块先在独立进程中复现，
+修复后重跑整层。记录外部模型路径和实际执行的可选测试。
+
 ### 真机结果如何判定
 
 | 验收对象 | 必须区分的证据 |

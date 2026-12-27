@@ -593,6 +593,14 @@ case alone with `python -m pytest -q tests/vllm036/gfx938/test_shared_act_quant_
 in the installed device test environment. Both disabled operators and a
 post-install dispatch change must retain the unfused path.
 
+For independent device tests use the [multi-card CI commands](../../docs/validation/hcu-release-upgrade.md#多卡并行执行设备测试).
+Set `--device-workers` to the confirmed allocation, up to eight. Honor the
+scheduler's visibility mask and any reserved cards. Inspect each worker's
+device and collected cases, then compare the merged JUnit with the serial
+inventory for the same optional inputs. Keep qualification and distributed
+tests separate. Report per-rank coverage without counting repeated validation
+or the dedicated qualification subset as additional device cases.
+
 For V4.1 CT W4A8, resolve MegaMoE through `native_w4a8_provider()` and expert projections through `ct_w4a8_runtime.get_ops()`. Check the installed `deepgemm.mega` ABI and the tiled gate/up scales separately from standalone HIPC projections. The contiguous GEMM requires 128-row expert tiles and `hipc_channel_scale`. Keep the original channel scales for MegaMoE, which applies its own conversion.
 
 Check collection as well as execution. Every test module under `tests/vllm036/gfx936` or `gfx938` needs a hardware marker and must appear once in its own device tier. Run `python -m unittest discover -s tests/ci -p test_v036_gpu_classification.py` and inspect `python -I tools/run_v036_ci.py --tier device-gfx938 --list`. Repeat with `DSV41_W4A8_CHECKPOINT` set to the verified checkpoint directory for real projection coverage. Track W4A8 staging, LightOP expert projections, HY4 gated output and full-model MegaMoE separately. A DeepGEMM service run alone cannot establish MegaMoE coverage.
