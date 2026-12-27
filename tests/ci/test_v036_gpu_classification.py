@@ -116,21 +116,49 @@ class HardwareClassificationTests(unittest.TestCase):
                     runner.main()
             self.assertFalse(junit.exists())
 
-    def test_megamoe_junit_requires_each_rank_and_exact_kernel_case(self):
-        import tempfile
-        from types import SimpleNamespace
-        from unittest.mock import patch
+    def test_cp2_requires_both_stream_directions_and_all_mixed_inputs(self):
+        tier = 'gfx938-cp2'
+        module = 'tests.vllm036.multigpu.test_hy4_cp_gather_multigpu'
+        names = ['test_cp_gather_uses_cache_device_stream[0-1]',
+                 'test_cp_gather_uses_cache_device_stream[1-0]',
+                 'test_cp_gather_rejects_mixed_devices[dst]',
+                 'test_cp_gather_rejects_mixed_devices[block_table]',
+                 'test_cp_gather_rejects_mixed_devices[workspace_starts]']
 
-        tier = 'w4a8-megamoe-ep8'
-        case = 'test_w4a8_megamoe_ep8'
-        module = 'tests.vllm036.multigpu.' + case
+        def execute(files, markers, environment, junit, tier):
+            suite = runner.ET.Element('testsuite', name='pytest', tests=str(len(selected)),
+                                      failures='0', errors='0', skipped='0')
+            for name in reversed(selected):
+                runner.ET.SubElement(suite, 'testcase', classname=module, name=name)
+            runner.ET.ElementTree(suite).write(junit)
+            return 0
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                runner, '_visible_arches', return_value=['gfx938'] * 2), patch.object(
+                runner, 'run_pytest', side_effect=execute):
+            junit = Path(directory) / 'cp2.xml'
+            selected = names
+            self.assertEqual(runner.run_multi_hcu(tier, {}, junit), 0)
+            for selected in (names[1:], names[:-1], names[1:] + names[1:2], names + ['other']):
+                with self.subTest(selected=selected), self.assertRaises(ValueError):
+                    runner.run_multi_hcu(tier, {}, junit)
+
+    def test_junit_requires_each_rank_and_exact_kernel_case(self):
+        for tier, filename, case in (
+                ('w4a8-megamoe-ep8', 'test_w4a8_megamoe_ep8', 'test_w4a8_megamoe_ep8'),
+                ('gfx938-dp8', 'test_dsv4_decode_dp8', 'test_flash_decode_dp8_transport')):
+            with self.subTest(tier=tier):
+                self._check_rank_reports(tier, filename, case)
+
+    def _check_rank_reports(self, tier, filename, case):
+        module = 'tests.vllm036.multigpu.' + filename
         cuda = SimpleNamespace(device_count=lambda: 8, get_device_properties=lambda i:
                                SimpleNamespace(gcnArchName='gfx938:sramecc+'))
 
         def execute(argv, **kwargs):
             self.assertIn('--nproc-per-node=8', argv)
             self.assertIn('junit_suite_name', argv[argv.index('-ec') + 1])
-            self.assertIn('tests/vllm036/multigpu/' + case + '.py', argv)
+            self.assertIn('tests/vllm036/multigpu/' + filename + '.py', argv)
             if fault == 'launcher':
                 return SimpleNamespace(returncode=9)
             for rank in range(8):
@@ -157,7 +185,7 @@ class HardwareClassificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
                 runner.sys.modules, {'torch': SimpleNamespace(cuda=cuda)}), patch.object(
                 runner.subprocess, 'run', side_effect=execute):
-            junit = Path(directory) / 'ep8.xml'
+            junit = Path(directory) / f'{tier}.xml'
             for fault in (None, 'launcher', 'missing', 'wrong-rank', 'skipped', 'failure',
                           'error', 'name', 'classname', 'duplicate', 'bad-count'):
                 with self.subTest(fault=fault):

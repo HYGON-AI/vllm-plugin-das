@@ -33,6 +33,11 @@ python -I tools/run_v036_ci.py --tier qualify-gfx946 --junit gfx946.xml
 ```
 
 Save the exit status, detected architecture, installed module check and JUnit.
+For multi-HCU changes, run gfx938-cp2 with two devices and gfx938-dp8 with eight.
+Run w4a8-megamoe-ep8 separately on eight identical gfx936 or gfx938 devices.
+Require both CP2 stream directions and all three mixed-device checks. Check the
+exact DP8 transport or EP8 kernel case on each rank. When a pytest ID changes,
+update the runner and negative tests together and rerun on hardware.
 Verify Core `_C.rms_norm` with BF16 and changed-input replay, both KV layouts
 (LBHNC and LBNHC), E5M2 on gfx928/gfx936 and E4M3 on gfx92a/gfx938/gfx946.
 Except on gfx928, require AITER INT8 MoE at M=1, 16 and 128 against Triton.

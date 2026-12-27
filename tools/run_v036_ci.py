@@ -37,6 +37,19 @@ MULTI_HCU_TESTS = {
     'gfx938-dp8': (8, 'tests/vllm036/multigpu/test_dsv4_decode_dp8.py'),
     'w4a8-megamoe-ep8': (8, 'tests/vllm036/multigpu/test_w4a8_megamoe_ep8.py'),
 }
+# Expected pytest node names per process. A successful, filtered run cannot
+# stand in for either direction of CP2 or for the required kernel on a rank.
+MULTI_HCU_CASES = {
+    'gfx938-cp2': (
+        'test_cp_gather_uses_cache_device_stream[0-1]',
+        'test_cp_gather_uses_cache_device_stream[1-0]',
+        'test_cp_gather_rejects_mixed_devices[dst]',
+        'test_cp_gather_rejects_mixed_devices[block_table]',
+        'test_cp_gather_rejects_mixed_devices[workspace_starts]',
+    ),
+    'gfx938-dp8': ('test_flash_decode_dp8_transport',),
+    'w4a8-megamoe-ep8': ('test_w4a8_megamoe_ep8',),
+}
 QUALIFICATION = {f'qualify-{arch}': arch
                  for arch in ('gfx928', 'gfx92a', 'gfx936', 'gfx938', 'gfx946')}
 DEVICE_ARCH = {'device': 'gfx936', 'device-gfx938': 'gfx938', **QUALIFICATION}
@@ -465,13 +478,34 @@ def check_multi_hcu(tier, devices):
         raise ValueError(f'{tier} requires {count} identical visible HCUs from {allowed}')
 
 
+def validate_multi_suite(tier, report, rank=None):
+    root = validate_result(report)
+    parts = list(root.iter('testsuite'))
+    label = tier if rank is None else f'{tier}-rank-{rank}'
+    if len(parts) != 1 or (rank is not None and parts[0].get('name') != label):
+        raise ValueError(f'{label}: missing or mislabelled suite')
+    suite = parts[0]
+    module = Path(MULTI_HCU_TESTS[tier][1]).with_suffix('').as_posix().replace('/', '.')
+    names = MULTI_HCU_CASES[tier]
+    cases = suite.findall('testcase')
+    if (suite.get('tests') != str(len(names))
+            or any(suite.get(key) != '0' for key in ('errors', 'failures', 'skipped'))
+            or any(c.get('classname') != module for c in cases)
+            or sorted(c.get('name', '') for c in cases) != sorted(names)):
+        raise ValueError(f'{label}: expected exactly {names} from {module}')
+    return suite
+
+
 def run_multi_hcu(tier, environment, junit):
     """Use only a dedicated allocation. Each torchrun rank owns one report."""
     junit.unlink(missing_ok=True)
     count, path = MULTI_HCU_TESTS[tier]
     check_multi_hcu(tier, _visible_arches())
     if count == 2:
-        return run_pytest([path], ['-m', 'hcu'], environment, junit, tier)
+        status = run_pytest([path], ['-m', 'hcu'], environment, junit, tier)
+        if not status:
+            validate_multi_suite(tier, junit)
+        return status
     with tempfile.TemporaryDirectory() as reports:
         command = [sys.executable, '-m', 'torch.distributed.run', '--standalone',
                    f'--nproc-per-node={count}', '--no-python', 'bash', '-ec',
@@ -485,20 +519,7 @@ def run_multi_hcu(tier, environment, junit):
         suites = ET.Element('testsuites')
         for rank in range(count):
             report = Path(reports) / f'rank-{rank}.xml'
-            root = validate_result(report)
-            parts = list(root.iter('testsuite'))
-            expected = f'{tier}-rank-{rank}'
-            if len(parts) != 1 or parts[0].get('name') != expected:
-                raise ValueError(f'{expected}: missing or mislabelled rank suite')
-            suite = parts[0]
-            if tier == 'w4a8-megamoe-ep8':
-                cases = suite.findall('testcase')
-                if (len(cases) != 1 or suite.get('tests') != '1'
-                        or any(suite.get(key) != '0' for key in ('errors', 'failures', 'skipped'))
-                        or cases[0].get('classname') != 'tests.vllm036.multigpu.test_w4a8_megamoe_ep8'
-                        or cases[0].get('name') != 'test_w4a8_megamoe_ep8'):
-                    raise ValueError(f'{expected}: expected exactly one passing MegaMoE EP8 case')
-            suites.append(suite)
+            suites.append(validate_multi_suite(tier, report, rank))
         ET.ElementTree(suites).write(junit, encoding='utf-8', xml_declaration=True)
     return 0
 

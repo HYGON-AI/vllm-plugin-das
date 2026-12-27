@@ -37,6 +37,17 @@ python -I tools/run_v036_ci.py --tier gfx938-cp2 --junit cp2.xml
 python -I tools/run_v036_ci.py --tier gfx938-dp8 --junit dp8.xml
 ```
 
+CP2 的五项检查覆盖两个设备方向和三种混卡输入。DP8 每个 rank 必须实际运行
+`test_flash_decode_dp8_transport`。另在独占的八张同型号 gfx936 或 gfx938 上执行
+
+```bash
+python -I tools/run_v036_ci.py --tier w4a8-megamoe-ep8 --junit ep8.xml
+```
+
+EP8 每个 rank 必须运行 `test_w4a8_megamoe_ep8`。两个八卡任务分别检查 0–7 号
+rank 的报告名、模块、用例名和计数。漏项、重复、跳过、失败和误选其他测试都会导致
+任务失败。保留退出码和报告。每个八卡任务算一次分布式测试，整模型 PD 另行验收。
+
 ## 0.36 的分层复验命令
 
 先激活包含配套 Core 和 Adapter wheel 的 Python 3.12 环境。在 Plugin 仓库根目录执行。
