@@ -7,6 +7,18 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+### DSpark checkpoint loading
+
+Inspect the target and draft shard counts separately on each host. For V4.1
+PCP and DP drafts, cover both the default DeepEP low-latency constructor and
+the private AG/RS constructor. Use Core's checkpoint predicate and native
+name mapping. Keep mixed shards, channel scales, context projections, enabled
+confidence heads and Markov heads. Preserve an upstream predicate, the master
+switch and Core's fallback when all keys are unknown. Run
+`python -m pytest -q tests/vllm036/test_pcp_dspark_draft.py` and repeat a
+paired Mooncake run with the same weights and graph policy. Compare shard
+counts and observed transfers separately from wall time and cache state.
+
 ### Parallel hardware validation
 
 Use all authorized idle devices on each node while independent work is pending.

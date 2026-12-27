@@ -123,7 +123,8 @@ def test_draft_remembers_target_ht_mode_without_enabling_fixed_receive(target_fi
     assert moe_pcp_size(local) == 8
 
 
-def test_owned_model_binds_private_config_and_restores_parent():
+def test_owned_model_binds_private_config_and_restores_parent(monkeypatch):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     cfg = native_draft_config()
     seen = []
 
@@ -147,6 +148,63 @@ def test_owned_model_binds_private_config_and_restores_parent():
     assert is_unused('mtp.0.confidence_head.weight')
     assert not is_unused('mtp.0.attn.wkv.weight')
     assert not is_unused('mtp.2.markov_head.head.weight')
+
+
+@pytest.mark.parametrize("path", ["ll", "agrs", "disabled", "single", "upstream"])
+def test_dp_draft_filters_only_target_shards(path, tmp_path):
+    from safetensors.torch import save_file
+    from vllm.model_executor.model_loader.weight_utils import filter_safetensors_files_by_weight_name
+    from hcu_vllm_das.adapter_api import adapter_module
+
+    cfg = native_draft_config()
+    cfg.speculative_config.target_parallel_config = None
+    cfg.parallel_config.data_parallel_size = 1 if path == "single" else 8
+    def upstream(name):
+        return False
+
+    def init(self, *, vllm_config, prefix=""):
+        torch.nn.Module.__init__(self)
+        self.model = NS(layers=[], markov_head=NS(markov_w2=None), confidence_head=None)
+        if path == "upstream":
+            self.is_unused_checkpoint_weight = upstream
+
+    with (
+        patch.object(DSparkDeepseekV4ForCausalLM, "__init__", init),
+        patch.object(HcuDSV41CTW4A8Config, "get_scheme_dict", return_value=None),
+        patch("hcu_vllm_das.dspark_backend.native_draft_ll_requested",
+              return_value=path in ("ll", "disabled", "upstream")),
+        patch("hcu_vllm_das.dspark_ll.install_model_entry_reset"),
+        patch("hcu_vllm_das.dspark_agrs.draft_config", return_value=cfg),
+        patch.object(adapter_module("hcu_env"), "vllm_custom_ops_allowed", return_value=path != "disabled"),
+        set_current_vllm_config(cfg),
+    ):
+        model = HcuDSparkDeepseekV41ForCausalLM(vllm_config=cfg)
+    predicate = getattr(model, "is_unused_checkpoint_weight", None)
+    if path in ("single", "disabled"):
+        assert predicate is None
+        return
+    if path == "upstream":
+        assert predicate is upstream
+        return
+    assert predicate("layers.0.attn.wkv.weight")
+    assert not predicate("mtp.0.attn.wkv.weight_scale_inv")
+    assert not predicate("mtp.0.attn.wkv.scale")
+    assert not predicate("mtp.2.markov_head.embed.weight")
+    assert not predicate("mtp.2.markov_head.head.weight")
+    assert not predicate("context_wkv_proj.weight")
+    assert predicate("mtp.0.confidence_head.weight")
+    model.model.confidence_head = object()
+    assert not predicate("mtp.0.confidence_head.weight")
+    files = []
+    for index, keys in enumerate((
+        ["layers.0.attn.wkv.weight"],
+        ["layers.1.attn.wkv.weight", "mtp.0.attn.wkv.weight"],
+        ["mtp.2.markov_head.head.weight_scale"],
+    )):
+        files.append(str(tmp_path / f"{index}.safetensors"))
+        save_file({key: torch.ones(1) for key in keys}, files[-1])
+    assert filter_safetensors_files_by_weight_name(files, predicate) == files[1:]
+    assert filter_safetensors_files_by_weight_name(files[:1], predicate) == files[:1]
 
 
 @pytest.mark.parametrize('mutation', ['capacity', 'width', 'backend'])
