@@ -20,6 +20,16 @@ For a model mismatch, record actual and padded queries, page-table dimensions,
 KV dtype, dispatch and the first divergent token. Hold loading strategy,
 parallelism, frontend and performance mode fixed while changing one factor.
 
+When a hybrid state block pads a 16K context to 272 columns of 64 tokens,
+run `test_flash_attention_hcu.py::test_e5m2_padded_table_short_prefill_graph`.
+For BF16 queries, remove unreachable columns only when Core's resolved
+model limit matches the capture bound. Count a full last page for every
+padded row. Keep the paged fallback if the sum exceeds 16,384 tokens or
+the bound is unknown. Never use the lengths from an example batch to size
+a replay buffer. Recheck both layouts with changed page IDs at 9, 67 and
+16,384 tokens. Revisit the guard when the vendor wrapper removes the fixed
+capture workspace.
+
 ### SlimQuant W4A8 storage
 
 For the packed AITER backend, test Core's real `replace_parameter` with both

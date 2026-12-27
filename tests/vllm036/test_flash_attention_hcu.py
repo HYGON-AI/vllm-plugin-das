@@ -670,6 +670,88 @@ def test_hcu_e5m2_writer_and_vendor_replay_changed_graph_inputs(layout_name):
 
 
 @pytest.mark.parametrize("layout_name", ["LBHNC", "LBNHC"])
+@pytest.mark.kv_e5m2
+@torch.inference_mode()
+def test_e5m2_padded_table_short_prefill_graph(monkeypatch, layout_name):
+    """Padding the block table must not change the bounded vendor prefill path."""
+    import vllm._C_stable_libtorch  # noqa: F401
+    from hcu_vllm_das.attention import flash_attn
+
+    torch.manual_seed(172)
+    device = torch.device("cuda")
+    width, page, limit, dim = 272, 64, 16384, 256
+    impl = _make_impl(layout_name, dim)
+    impl.kv_cache_dtype = "fp8_e5m2"
+    impl.model_config = SimpleNamespace(max_model_len=limit)
+    packed = _make_packed_cache(
+        layout_name=layout_name, num_blocks=width, num_heads=1, block_size=page,
+        head_size=dim, device=device, dtype=torch.uint8,
+    )
+    key = torch.randn(width * page, 1, dim, device=device, dtype=torch.bfloat16)
+    value = torch.randn_like(key)
+    scale = torch.ones((), device=device, dtype=torch.float32)
+    positions = torch.arange(width * page, device=device)
+    impl.do_kv_cache_update(SimpleNamespace(_k_scale=scale, _v_scale=scale),
+                            key, value, packed, positions)
+    k, v = impl._get_kv_cache_views(packed)
+    q = torch.randn(4, 8, dim, device=device, dtype=key.dtype)
+    out = torch.empty_like(q)
+    cu = torch.tensor([0, 4], dtype=torch.int32, device=device)
+    lengths = torch.tensor([limit], dtype=torch.int32, device=device)
+    table = torch.randperm(width, dtype=torch.int32, device=device).unsqueeze(0)
+    vendor = flash_attn._vendor_varlen_func()
+    calls = []
+
+    def native(**kw):
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing:
+            assert kw["block_table"].shape == (1, limit // page)
+        calls.append((capturing, kw["max_seqlen_k"]))
+        return vendor(**kw)
+
+    monkeypatch.setattr(flash_attn, "_vendor_varlen_func", lambda: native)
+    monkeypatch.setattr(flash_attn, "_run_e5m2_paged_graph",
+                        lambda _: pytest.fail("bounded E5M2 capture fell back to Triton"))
+
+    def run(max_k):
+        impl._run_flash_attention(
+            q=q, k=k, v=v, out=out, cu_seqlens_q=cu, seqused_k=lengths,
+            max_seqlen_q=4, max_seqlen_k=max_k, softmax_scale=dim ** -0.5,
+            causal=True, block_table=table, k_descale=scale.expand(1, 1),
+            v_descale=scale.expand(1, 1),
+        )
+
+    for _ in range(3):
+        run(limit)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(limit)
+    assert calls[-1] == (True, limit)
+    for length in (9, 67, limit):
+        q.normal_()
+        table.copy_(table.roll(1, dims=1))
+        lengths.fill_(length)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        observed = out.clone()
+        out.fill_(float("nan"))
+        run(length)
+        assert calls[-1] == (False, length)
+        torch.testing.assert_close(observed, out, atol=0, rtol=0)
+
+        # Share one KV head in the FP32 reference instead of expanding 16K rows.
+        pos = positions[:length]
+        slots = table[0, pos // page].long() * page + pos % page
+        keys = _e5m2_round_trip(key[slots, 0]).float()
+        values = _e5m2_round_trip(value[slots, 0]).float()
+        scores = (q.float() @ keys.T) * dim ** -0.5
+        scores.masked_fill_(pos > pos[-4:, None, None], -torch.inf)
+        expected = scores.softmax(-1) @ values
+        torch.testing.assert_close(observed.float(), expected, atol=0.025, rtol=0.025)
+
+
+@pytest.mark.parametrize("layout_name", ["LBHNC", "LBNHC"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("gather", [False, True])
 @pytest.mark.parametrize("ragged", [False, True])

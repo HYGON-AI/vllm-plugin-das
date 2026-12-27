@@ -938,20 +938,14 @@ def test_e5m2_paged_descale_adapter_handles_decode_and_prefill(monkeypatch, quer
     assert calls[0][1]["k"].dtype == torch.float8_e5m2
 
 
-@pytest.mark.parametrize(
-    "query_len,pages_per_seq,capturing,layout,should_route",
-    (
-        (4, 129, True, "LBHNC", True),  # Two contexts exceed the total 16K workspace.
-        (4, 129, True, "LBNHC", True),
-        (4, 128, True, "LBHNC", False),
-        (4, 129, False, "LBHNC", False),
-        (1, 2048, True, "LBHNC", False),
-    ),
-)
-def test_e5m2_long_graph_uses_paged_kernel(
-    monkeypatch, query_len, pages_per_seq, capturing, layout, should_route,
+def _e5m2_graph_case(
+    monkeypatch, rows, pages_per_seq, *, query_len=4, capturing=True, layout="LBHNC", cap=None,
 ):
     flash = load_flash_attention(monkeypatch, kv_cache_layout=layout)
+    if cap is not None:
+        config = flash.get_current_vllm_config_or_none()
+        config.model_config = SimpleNamespace(max_model_len=cap)
+        monkeypatch.setattr(flash, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
     calls = []
     scales = ModuleType("hcu_vllm_das.attention.e5m2_scales")
@@ -966,33 +960,88 @@ def test_e5m2_long_graph_uses_paged_kernel(
     monkeypatch.setitem(sys.modules, kv.__name__, kv)
 
     impl = make_impl(flash, kv_cache_dtype="fp8_e5m2")
-    query = torch.empty((2 * query_len, 12, 64), dtype=torch.bfloat16)
+    query = torch.empty((rows * query_len, 12, 64), dtype=torch.bfloat16)
     output = torch.empty_like(query)
-    table = torch.zeros((2, pages_per_seq), dtype=torch.int32)
+    table = torch.arange(rows * pages_per_seq, dtype=torch.int32).view(rows, pages_per_seq)
     shape = (1, 1, 64, 64) if layout == "LBHNC" else (1, 64, 1, 64)
     key, value = (torch.zeros(shape, dtype=torch.uint8) for _ in range(2))
     k_descale, v_descale = torch.tensor(0.5), torch.tensor(0.25)
     kwargs = dict(
         q=query, k=key, v=value, out=output, block_table=table,
-        cu_seqlens_q=torch.tensor([0, query_len, 2 * query_len], dtype=torch.int32),
-        seqused_k=torch.tensor([64, 64], dtype=torch.int32),
+        cu_seqlens_q=torch.arange(rows + 1, dtype=torch.int32) * query_len,
+        seqused_k=torch.full((rows,), 64, dtype=torch.int32),
         max_seqlen_q=query_len, max_seqlen_k=64, softmax_scale=0.125,
         causal=True, alibi_slopes=None, window_size=(-1, -1), softcap=0.0,
         q_descale=None, k_descale=k_descale, v_descale=v_descale,
     )
+    return impl, kwargs, calls, quant_mode
 
+
+@pytest.mark.parametrize(
+    "query_len,pages_per_seq,capturing,layout,should_route",
+    (
+        (4, 129, True, "LBHNC", True),  # Two contexts exceed the total 16K workspace.
+        (4, 129, True, "LBNHC", True),
+        (4, 128, True, "LBHNC", False),
+        (4, 129, False, "LBHNC", False),
+        (1, 2048, True, "LBHNC", False),
+    ),
+)
+def test_e5m2_long_graph_uses_paged_kernel(
+    monkeypatch, query_len, pages_per_seq, capturing, layout, should_route,
+):
+    impl, kwargs, calls, quant_mode = _e5m2_graph_case(
+        monkeypatch, 2, pages_per_seq, query_len=query_len, capturing=capturing, layout=layout,
+    )
     result = impl._run_flash_attention(**kwargs)
-    path, used = calls[0]
+    (path, used), = calls
     assert path == ("paged" if should_route else "vendor")
     if should_route:
-        assert result is output
+        assert result is kwargs["out"]
         assert used["k"].shape == used["v"].shape == (1, 64, 1, 64)
         assert used["k"].dtype == used["v"].dtype == torch.float8_e5m2
-        assert used["k"].data_ptr() == key.data_ptr()
-        assert used["block_table"] is table
+        assert used["k"].data_ptr() == kwargs["k"].data_ptr()
+        assert used["block_table"] is kwargs["block_table"]
         assert used["max_seqlen_q"] == query_len
-        assert used["k_descale"] is k_descale and used["v_descale"] is v_descale
+        assert used["k_descale"] is kwargs["k_descale"] and used["v_descale"] is kwargs["v_descale"]
         assert used["kv_quant_mode"] is quant_mode
+
+
+@pytest.mark.parametrize("rows,pages,cap,columns,layout", (
+    (1, 272, 16384, 256, "LBHNC"),
+    (2, 129, 8191, 128, "LBNHC"),  # Round up before checking the total workspace.
+))
+def test_e5m2_graph_trims_only_padding_for_vendor(monkeypatch, rows, pages, cap, columns, layout):
+    impl, kwargs, calls, _ = _e5m2_graph_case(monkeypatch, rows, pages, cap=cap, layout=layout)
+    kwargs["max_seqlen_k"] = cap
+    table = kwargs["block_table"].clone()
+    impl._run_flash_attention(**kwargs)
+    (path, used), = calls
+    assert path == "vendor" and used["max_seqlen_k"] == cap
+    assert used["block_table"].is_contiguous()
+    torch.testing.assert_close(used["block_table"], table[:, :columns])
+    torch.testing.assert_close(kwargs["block_table"], table)
+
+
+@pytest.mark.parametrize("cap,bound,change", (
+    (8193, 8193, None), (8192, 8191, None), (-1, -1, None), (0, 0, None),
+    (True, 1, None), (8192.0, 8192, None), (8192, 8192.0, None),
+    (8192, 8192, "cu_seqlens_q"), (8192, 8192, "seqused_k"),
+    (8192, 8192, "block_table"), (8192, 8192, "fp16"),
+))
+def test_e5m2_graph_keeps_paged_fallback_without_safe_bound(monkeypatch, cap, bound, change):
+    impl, kwargs, calls, _ = _e5m2_graph_case(monkeypatch, 2, 129, cap=cap)
+    kwargs["max_seqlen_k"] = bound
+    if change == "block_table":
+        kwargs[change] = kwargs[change].unsqueeze(-1)
+    elif change == "fp16":
+        kwargs["q"] = kwargs["q"].half()
+        kwargs["out"] = torch.empty_like(kwargs["q"])
+    elif change:
+        kwargs[change] = kwargs[change][:-1]
+    impl._run_flash_attention(**kwargs)
+    (path, used), = calls
+    assert path == "paged" and used["block_table"] is kwargs["block_table"]
 
 
 @pytest.mark.parametrize(

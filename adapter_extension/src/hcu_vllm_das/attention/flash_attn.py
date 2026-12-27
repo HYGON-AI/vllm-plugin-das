@@ -66,6 +66,32 @@ def _e5m2_byte_view(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.view(torch.float8_e5m2)
 
 
+def _bounded_capture_table(
+    kwargs: dict[str, Any], model_config: Any
+) -> torch.Tensor | None:
+    """Drop only pages unreachable for the entire lifetime of the graph."""
+    table = kwargs["block_table"]
+    limit = getattr(model_config, "max_model_len", None)
+    # A short warmup batch is not a replay bound. Require both Core's
+    # resolved model limit and the capture metadata to agree.
+    if (
+        kwargs["q"].dtype != torch.bfloat16
+        or type(limit) is not int or limit <= 0
+        or type(kwargs.get("max_seqlen_k")) is not int
+        or kwargs["max_seqlen_k"] != limit
+        or table.ndim != 2
+        or table.shape[0] != kwargs["seqused_k"].numel()
+        or table.shape[0] + 1 != kwargs["cu_seqlens_q"].numel()
+    ):
+        return None
+    # Hybrid managers round up to whole state blocks. Count kernel pages
+    # for every padded row, including any partial last page and shared pages.
+    pages = (limit + _KERNEL_BLOCK_SIZE - 1) // _KERNEL_BLOCK_SIZE
+    if table.shape[0] * pages * _KERNEL_BLOCK_SIZE > _CAPTURE_GATHER_KV_TOKENS:
+        return None
+    return table[:, :pages].contiguous()
+
+
 def _run_e5m2_paged_graph(kwargs: dict[str, Any]) -> torch.Tensor:
     from vllm.v1.attention.ops.triton_unified_attention import unified_attention
     from vllm.v1.kv_cache_interface import KVQuantMode
@@ -230,6 +256,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
 
         self._prefill_gather_enabled = prefill_gather_enabled()
         vllm_config = get_current_vllm_config_or_none()
+        self.model_config = getattr(vllm_config, "model_config", None)
         self.cache_config = (
             vllm_config.cache_config if vllm_config is not None else None
         )
@@ -438,12 +465,13 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
                 block_table is not None
                 and isinstance(max_query_len, int)
                 and max_query_len > 1
-                # Page IDs may be shared by multiple contexts. Use the entire
-                # padded table as the bound for all lengths during replay.
                 and block_table.numel() * _KERNEL_BLOCK_SIZE > _CAPTURE_GATHER_KV_TOKENS
                 and torch.cuda.is_current_stream_capturing()
             ):
-                return _run_e5m2_paged_graph(kwargs)
+                table = _bounded_capture_table(kwargs, getattr(self, "model_config", None))
+                if table is None:
+                    return _run_e5m2_paged_graph(kwargs)
+                kwargs["block_table"] = table
         if (
             kwargs.get("block_table") is not None
             and isinstance(max_query_len, int)
