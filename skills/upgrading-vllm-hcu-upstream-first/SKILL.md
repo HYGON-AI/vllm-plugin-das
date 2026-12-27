@@ -7,6 +7,30 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+### Qualify a new HCU wheel
+
+In a disposable Linux environment with the candidate Adapter and Core wheels,
+run the command matching the allocated hardware. The runner rebuilds the Plugin.
+Use `--list` only to inspect collection. It never verifies hardware.
+
+```bash
+python -I tools/run_v036_ci.py --tier qualify-gfx928 --junit gfx928.xml
+python -I tools/run_v036_ci.py --tier qualify-gfx92a --junit gfx92a.xml
+python -I tools/run_v036_ci.py --tier qualify-gfx936 --junit gfx936.xml
+python -I tools/run_v036_ci.py --tier qualify-gfx938 --junit gfx938.xml
+python -I tools/run_v036_ci.py --tier qualify-gfx946 --junit gfx946.xml
+```
+
+Save the exit status, detected architecture, installed module check and JUnit.
+Verify Core `_C.rms_norm` with BF16 and changed-input replay, both KV layouts
+(LBHNC and LBNHC), E5M2 on gfx928/gfx936 and E4M3 on gfx92a/gfx938/gfx946.
+Except on gfx928, require AITER INT8 MoE at M=1, 16 and 128 against Triton.
+These are operator checks. Track public backend routing, full device tiers,
+model accuracy and distributed runs separately. Keep gfx946 pending until
+a supporting toolchain, wheel and physical runner are available.
+
+### Release evidence
+
 Prioritize the vLLM manifests and production call paths when triaging
 repository-wide skips. Keep other frameworks out of vLLM environments and
 pass counts. Record the test revision, installed wheels and loaded module

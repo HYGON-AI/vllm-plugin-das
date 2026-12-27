@@ -46,6 +46,7 @@ class MixedTierContracts(unittest.TestCase):
 
     def run_tier(self, tier):
         with patch.object(sys, 'argv', ['run_v036_ci.py', '--tier', tier]), \
+             patch.object(RUNNER, '_visible_arches', return_value=[RUNNER.DEVICE_ARCH.get(tier)]) as visible, \
              patch.object(RUNNER, 'test_files', return_value=['tests/vllm036/test_mixed.py']), \
              patch.object(RUNNER, '_installed_vllm', return_value=('0.36.0', '/installed')), \
              patch.object(RUNNER, '_vllm_release', return_value=(0, 36, 0)), \
@@ -54,6 +55,7 @@ class MixedTierContracts(unittest.TestCase):
              patch.object(RUNNER, 'validate_result'), \
              patch.object(RUNNER.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
             self.assertEqual(RUNNER.main(), 0)
+            self.assertEqual(visible.call_count, int(tier in RUNNER.DEVICE_ARCH))
             return next(call for call in run.call_args_list if 'pytest' in call.args[0])
 
     def test_portable_filters_device_markers_in_mixed_files(self):
@@ -134,6 +136,7 @@ class ConcurrentTiers(unittest.TestCase):
                         '--parallel-portable-junit', 'cpu.xml']), patch.dict(
                             os.environ, {'HIP_VISIBLE_DEVICES': '3'}, clear=True), patch.object(
                             RUNNER, 'selected_files', side_effect=lambda tier, _: [tier]), patch.object(
+                            RUNNER, '_visible_arches', return_value=['gfx936']), patch.object(
                             RUNNER, '_installed_vllm', return_value=('0.36.0', '/installed')), patch.object(
                             RUNNER, '_install_plugin') as install, patch.object(
                             RUNNER, '_run_public_selector_cases') as selectors, patch.object(

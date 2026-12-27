@@ -8,7 +8,6 @@ import pytest
 
 pytestmark = pytest.mark.hcu
 
-SUPPORTED_ARCHITECTURES = frozenset({"gfx936", "gfx938"})
 EXPERTS = 256
 HIDDEN_SIZE = 2048
 INTERMEDIATE_SIZE = 512
@@ -89,7 +88,8 @@ def qwen_int8_tensors():
         pytest.skip("ROCm/HCU device is unavailable")
     device = torch.device("cuda", 0)
     architecture = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
-    assert architecture in SUPPORTED_ARCHITECTURES
+    from hcu_adapter.bridges.vllm_capabilities import AITER_MOE_ARCHES
+    assert architecture in AITER_MOE_ARCHES
 
     generator = torch.Generator(device=device).manual_seed(20261029)
     w1 = torch.randint(
@@ -189,6 +189,11 @@ def test_aiter_int8_matches_triton_and_replays_graph(
     assert not selected.need_shuffle_scale
 
     hits = 0
+
+    def reject_fallback(**kwargs):
+        pytest.fail("Triton fallback cannot certify a native AITER MoE launch")
+
+    monkeypatch.setattr(provider, "_triton_fallback", reject_fallback)
     original_api = provider._load_aiter_api()
 
     def counted_aiter_moe(**kwargs):

@@ -37,7 +37,10 @@ MULTI_HCU_TESTS = {
     'gfx938-dp8': (8, 'tests/vllm036/multigpu/test_dsv4_decode_dp8.py'),
     'w4a8-megamoe-ep8': (8, 'tests/vllm036/multigpu/test_w4a8_megamoe_ep8.py'),
 }
-DEVICE_TIERS = ('device', 'device-gfx938', *MULTI_HCU_TESTS)
+QUALIFICATION = {f'qualify-{arch}': arch
+                 for arch in ('gfx928', 'gfx92a', 'gfx936', 'gfx938', 'gfx946')}
+DEVICE_ARCH = {'device': 'gfx936', 'device-gfx938': 'gfx938', **QUALIFICATION}
+DEVICE_TIERS = (*DEVICE_ARCH, *MULTI_HCU_TESTS)
 MIXED_GFX938_TESTS = ('tests/vllm036/test_hy4_standalone_gate_flags.py',
                       'tests/vllm036/test_pcp_short_extend.py',
                       'tests/vllm036/test_minimax31_prefill_gpu.py',
@@ -108,6 +111,19 @@ def selected_files(tier, environment):
 
 
 def test_files(tier):
+    if tier in QUALIFICATION:
+        # Fixed acceptance criteria independent of the candidate's dispatch table.
+        arch = QUALIFICATION[tier]
+        nodes = [
+            'test_rms_norm_hcu.py::test_core_rms_norm_changed_input_graph',
+            'test_flash_attention_hcu.py::test_hcu_writer_and_vendor_varlen_replay_with_changed_graph_inputs',
+            ('test_e5m2_scales_hcu.py::test_nonunit_attention_changed_graph_inputs'
+             if arch in ('gfx928', 'gfx936') else
+             'test_e4m3_attention_hcu.py::test_native_e4m3_writer_reader_graph'),
+        ]
+        if arch != 'gfx928':
+            nodes.append('test_aiter_int8_hcu.py::test_aiter_int8_matches_triton_and_replays_graph')
+        return ['tests/vllm036/' + node for node in nodes]
     if tier in MULTI_HCU_TESTS:
         return [MULTI_HCU_TESTS[tier][1]]
     if tier == 'source':
@@ -231,6 +247,24 @@ def validate_result(path):
     return root
 
 
+def validate_qualification(root, selectors):
+    """A filtered green subset cannot qualify an installed device."""
+    cases = [case.get('name', '') for case in root.iter('testcase')]
+    for selector in selectors:
+        module, name = selector.split('::')
+        matches = [case for case in cases if case.split('[', 1)[0] == name]
+        if not matches:
+            raise ValueError(f'missing qualification case: {selector}')
+        if module.endswith('test_aiter_int8_hcu.py'):
+            for size in (1, 16, 128):
+                if f'{name}[{size}]' not in matches:
+                    raise ValueError(f'missing AITER MoE M={size}')
+        elif not module.endswith('test_rms_norm_hcu.py'):
+            for layout in ('LBHNC', 'LBNHC'):
+                if not any(layout in case for case in matches):
+                    raise ValueError(f'missing {layout} for {selector}')
+
+
 # Keep import-heavy subprocess suites in separate interpreters. Other files
 # retain their original order and shared fixture scope in a single group.
 _SLOW_SUITES = (
@@ -326,14 +360,22 @@ def main():
             parser.error('parallel portable requires --tier device without --list')
         if args.junit.resolve() == args.parallel_portable_junit.resolve():
             parser.error('device and portable reports must be distinct')
-    if not args.list and args.tier in MULTI_HCU_TESTS:
-        # Installation can fail before the distributed launcher is reached.
+    if not args.list and args.tier in DEVICE_TIERS:
+        # Architecture and installation checks can fail before pytest starts.
         args.junit.unlink(missing_ok=True)
+        if args.parallel_portable_junit:
+            args.parallel_portable_junit.unlink(missing_ok=True)
     files = selected_files(args.tier, os.environ)
     if args.list:
         print(json.dumps(files)); return 0
     if not files:
         raise ValueError('v0.36 suite is empty')
+    if args.tier in DEVICE_ARCH:
+        expected = DEVICE_ARCH[args.tier]
+        visible = _visible_arches()
+        if set(visible) != {expected}:
+            raise ValueError(f'{args.tier} requires {expected}, visible architectures: {visible}')
+        print(f'{args.tier}: visible architectures: {visible}', flush=True)
     environment = dict(os.environ)
     environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
     environment['VLLM_PLUGINS'] = 'hcu_adapter'
@@ -378,8 +420,8 @@ def main():
         return run_multi_hcu(args.tier, environment, args.junit.resolve())
     # A file may contain portable contracts and marked HCU numerics together.
     # Select actual pytest markers rather than inferring hardware from its name.
-    markers = {'device': 'hcu and not gfx938', 'device-gfx938': 'hcu', 'portable': 'not hcu'}
-    marker_args = [] if args.tier == 'source' else ['-m', markers[args.tier]]
+    markers = {'device': 'hcu and not gfx938', 'portable': 'not hcu'}
+    marker_args = [] if args.tier == 'source' else ['-m', markers.get(args.tier, 'hcu')]
     if args.tier == 'portable':
         return run_portable_tests(files, environment, args.junit.resolve(), args.portable_workers)
     if args.parallel_portable_junit is None:
@@ -410,6 +452,12 @@ def main():
 FRESH_IMPORT_TEST = 'tests/vllm036/test_minimax_boltops_fallback_hcu.py'
 
 
+def _visible_arches():
+    import torch
+    return [torch.cuda.get_device_properties(i).gcnArchName.split(':', 1)[0]
+            for i in range(torch.cuda.device_count())]
+
+
 def check_multi_hcu(tier, devices):
     count, _ = MULTI_HCU_TESTS[tier]
     allowed = ('gfx936', 'gfx938') if tier == 'w4a8-megamoe-ep8' else ('gfx938',)
@@ -421,9 +469,7 @@ def run_multi_hcu(tier, environment, junit):
     """Use only a dedicated allocation. Each torchrun rank owns one report."""
     junit.unlink(missing_ok=True)
     count, path = MULTI_HCU_TESTS[tier]
-    import torch
-    check_multi_hcu(tier, [torch.cuda.get_device_properties(i).gcnArchName.split(':')[0]
-                           for i in range(torch.cuda.device_count())])
+    check_multi_hcu(tier, _visible_arches())
     if count == 2:
         return run_pytest([path], ['-m', 'hcu'], environment, junit, tier)
     with tempfile.TemporaryDirectory() as reports:
@@ -481,7 +527,9 @@ def run_pytest(files, marker_args, environment, junit, tier):
     if status:
         return status
     for path in reports:
-        validate_result(path)
+        root = validate_result(path)
+        if tier in QUALIFICATION:
+            validate_qualification(root, files)
     return 0
 
 

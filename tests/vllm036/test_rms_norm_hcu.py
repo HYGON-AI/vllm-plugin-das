@@ -29,6 +29,35 @@ def _reference(value, weight, epsilon: float):
     )
 
 
+@pytest.mark.skipif(not _live_requested(), reason="requires the installed vLLM HCU wheel")
+def test_core_rms_norm_changed_input_graph():
+    """Test the registered Core kernel directly, independently of LightOP."""
+    import torch
+    import vllm._C  # noqa: F401
+    from vllm import _custom_ops
+
+    generator = torch.Generator(device="cuda").manual_seed(936)
+    value = torch.randn((17, 4096), generator=generator, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(4096, generator=generator, device="cuda", dtype=value.dtype)
+    out = torch.empty_like(value)
+    epsilon = 1e-6
+    for _ in range(3):
+        torch.ops._C.rms_norm(out, value, weight, epsilon)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        torch.ops._C.rms_norm(out, value, weight, epsilon)
+    for _ in range(3):
+        value.normal_(generator=generator)
+        expected = _reference(value, weight, epsilon)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(out.float(), expected, rtol=0.02, atol=0.005)
+        eager = torch.empty_like(out)
+        _custom_ops.rms_norm(eager, value, weight, epsilon)
+        torch.testing.assert_close(eager, out, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(
     not _live_requested(),
     reason=(
