@@ -428,3 +428,31 @@ extern "C" int glm54_select_route(const int64_t* ids,const int64_t* pos,const in
     hipLaunchKernelGGL(glm54_choose,dim3((rows+127)/128),dim3(128),0,stream,ids,pos,tab,out,rows,layer,rank,prefer);
     return int(hipGetLastError());
 }
+
+// The radix selector appends positions using block atomics. Traverse each
+// selected set in logical position order so sparse attention sees a stable
+// reduction order. All 2048 positions are valid and below 147456 here.
+#if __has_include(<rocprim/block/block_radix_sort.hpp>)
+#include <rocprim/block/block_radix_sort.hpp>
+__global__ __launch_bounds__(512) void order_positions(int* ids, int offset) {
+    using Sort = rocprim::block_radix_sort<unsigned, 512, 4>;
+    __shared__ typename Sort::storage_type storage;
+    int* row = ids + blockIdx.x * 2048;
+    unsigned keys[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) keys[i] = row[threadIdx.x + i * 512];
+    Sort().sort_to_striped(keys, storage, 0, 18);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        unsigned k = keys[i];
+        row[threadIdx.x + i * 512] = k < 131072 ? k : k + offset;
+    }
+    return;
+}
+
+extern "C" int glm54_order2048(int* ids, int rows, int offset, hipStream_t stream) {
+    if (rows <= 0 || rows > 1024 || offset < 0 || offset > 32768 || offset % 1024) return -1;
+    hipLaunchKernelGGL(order_positions, dim3(rows), dim3(512), 0, stream, ids, offset);
+    return int(hipGetLastError());
+}
+#endif

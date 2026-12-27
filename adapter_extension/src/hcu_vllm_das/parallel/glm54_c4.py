@@ -57,8 +57,9 @@ def library():
                              ("glm54_join", 5, 1), ("gather8", 5, 1),
                              ("fill_rope", 4, 1), ("index_rope", 4, 2), ("split_kv", 4, 0),
                              ("wire", 2, 1), ("store_wire", 4, 1),
-                             ("glm54_select2048", 4, 3), ("glm54_select_route", 4, 4)):
-        if name in ("glm54_select2048", "glm54_select_route") and not hasattr(lib, name):
+                             ("glm54_select2048", 4, 3), ("glm54_order2048", 1, 2),
+                             ("glm54_select_route", 4, 4)):
+        if name in ("glm54_select2048", "glm54_order2048", "glm54_select_route") and not hasattr(lib, name):
             continue  # Keep earlier C4 libraries usable with their original paths.
         fn = getattr(lib, name)
         fn.restype = ct.c_int
@@ -193,15 +194,23 @@ def select_route(ids, positions, table, layer, rank):
 
 def waves(stream, buf, send, recv, q, s, routes, weights, ne, packed, tile, scratch=None, replies=None,
           *, layout=None, after_experts=None):
+    if isinstance(tile, int) and tile > 0:
+        sizes = tuple(min(tile, len(q) - i) for i in range(0, len(q), tile))
+    else:
+        sizes = tile
+    if (not isinstance(sizes, tuple) or not sizes or min(sizes) <= 0 or sum(sizes) != len(q)
+            or (layout is not None and len(layout) != len(sizes))):
+        raise ValueError("invalid C4 dispatch partition")
     caller = torch.cuda.current_stream()
-    def dispatch(first):
-        sl = slice(first,first+tile)
+
+    def dispatch(wave, first, size):
+        sl = slice(first, first + size)
         key = routes[sl]
         if layout is None:
             nr,rd,nex,mask,_ = buf.get_dispatch_layout(key,ne)
         else:
             # A separate mask per wave stays live through its combine handle.
-            nr,nex,mask = layout[first//tile]
+            nr,nex,mask = layout[wave]
             rd = None
             buf.get_dispatch_layout_out(key,ne,nr,rd,nex,mask)
         with region("dispatch",len(key)):
@@ -214,16 +223,18 @@ def waves(stream, buf, send, recv, q, s, routes, weights, ne, packed, tile, scra
     # All receipts stay alive while their compute is in flight. Record each
     # ready event separately to avoid waiting on unrelated, subsequent work.
     pending = []
-    for first in range(0,len(q),tile):
-        x,idx,rw,counts,handle,_ = dispatch(first)
+    first = 0
+    for wave, size in enumerate(sizes):
+        x,idx,rw,counts,handle,_ = dispatch(wave, first, size)
         stream.wait_stream(caller)
         with torch.cuda.stream(stream):
             # A source sends at most one copy per token to this rank.
-            if len(idx) > 8*tile:
+            if len(idx) > 8*size:
                 raise RuntimeError("unexpected DeepEP receipt size")
             target = None if replies is None else replies[first*8:first*8+len(idx)]
             local = experts(x,idx,rw,counts,packed,scratch,target)
             pending.append((local,handle,stream.record_event(),x,idx,rw))
+        first += size
     if after_experts is not None:
         # All receipt events precede shared work on the expert stream.
         # The caller can start combining without waiting for the shared MLP.
@@ -276,7 +287,10 @@ class Resident:
 class Banks:
     def __init__(self, pages):
         library()
+        from .glm54_c4_bmm import prepare_value_bmm
+
         self.layers = [Resident(page) for page in pages]
+        self.value_bmm = prepare_value_bmm(self.layers[0].page.device)
 
     def tiles(self, slot, parts):
         return (self.layers[slot].read(rows) for rows in parts)
@@ -334,6 +348,16 @@ def restore(states, order, group, workspace):
     gather(tmp,states.contiguous(),group=group)
     torch.index_select(tmp,0,order,out=out)
     return out
+
+
+def _ordered_indices(ids, offset):
+    # Keep the selected set, including the original LightOp tie resolution.
+    # Stabilize the reduction order before sharing indices across layers.
+    if hasattr(library(), "glm54_order2048"):
+        launch("glm54_order2048", (ids,), len(ids), offset)
+        return ids
+    ordered = ids.sort(dim=1).values
+    return torch.where(ordered >= PREFIX, ordered + offset, ordered) if offset else ordered
 
 
 class Suffix:
@@ -424,7 +448,7 @@ class Suffix:
                     topk_transform_ragged_v2(score,end[sl],out_offsets=start[sl],out_indices=ids)
             del score
             offset = self.offsets[i][0]
-            result[sl.start] = torch.where(ids>=PREFIX,ids+offset,ids) if offset else ids
+            result[sl.start] = _ordered_indices(ids, offset)
         self.mark("mqa_topk")
         return result
 
@@ -451,6 +475,7 @@ class Suffix:
             del b
             self.mark("window_join")
         y = torch.empty_like(q)
-        torch.bmm(result.transpose(0,1),wv,out=y.transpose(0,1))
+        from .glm54_c4_bmm import project_value
+        project_value(result, wv, y, enabled=banks.value_bmm)
         self.mark("value")
         return y.view(len(q),-1)

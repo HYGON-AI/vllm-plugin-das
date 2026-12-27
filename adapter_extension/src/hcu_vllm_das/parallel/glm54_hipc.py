@@ -157,9 +157,22 @@ class NormalEP:
                 raise ValueError("MLS requires C4 EP schedule and 33 slots per rank")
             from .glm54_mls import Mls
             self.mls=Mls(group,os.environ["GLM54_MLS_LIB"],compact=compact)
+        self.tuned_08 = reason == "auto_08" or (self.c4_schedule and digest(layout) == C4_08_MAP_HASH)
+        if self.tuned_08:
+            self.small_recv = deep_ep.Config(16,2,256,6,128)
         self.small_layout=None
         self.seen_rows=set()
         self.logged=False
+
+    def _wave_plan(self, rows):
+        if rows == 2048:
+            recv = self.small_recv if self.tuned_08 else self.wave_recv
+            return self.wave_send, recv, (1024, 1024), 16
+        if rows == 6144 and self.tuned_08:
+            # Start experts sooner without adding a fourth dispatch. Keep
+            # the original token order and pair both 16-SM configurations.
+            return self.wave_send, self.wave_recv, (1536, 2560, 2048), 16
+        return self.large_send, self.large_recv, (2048,) * (rows // 2048), 12
 
     def __call__(self,h,layer,positions,real,*,aligned=False,suffix=None):
         # Both the aligned scatter and the suffix waves require 33 slots
@@ -236,8 +249,7 @@ class NormalEP:
             from .glm54_c4 import SUFFIX_ROWS, waves
             if not aligned or len(q) not in SUFFIX_ROWS or real != len(q):
                 raise ValueError("unexpected C4 EP wave shape")
-            send,recv,tile = ((self.large_send,self.large_recv,2048) if len(q)>=4096
-                              else (self.wave_send,self.wave_recv,1024))
+            send, recv, sizes, sms = self._wave_plan(len(q))
             layout=after=None
             if optimized:
                 if len(q)==2048:
@@ -245,19 +257,20 @@ class NormalEP:
                         self.small_layout=[
                             (torch.empty(8,device=q.device,dtype=torch.int32),
                              torch.empty(self.ne,device=q.device,dtype=torch.int32),
-                             torch.empty((tile,8),device=q.device,dtype=torch.bool))
-                            for _ in range(2)]
+                             torch.empty((size,8),device=q.device,dtype=torch.bool))
+                            for size in sizes]
                     layout=self.small_layout
                     launch_shared()
                 else:
                     after=launch_shared
                 if len(q) not in self.seen_rows:
                     self.seen_rows.add(len(q))
-                    print(f"GLM54_C4 EP rank={self.rank} rows={len(q)} tile={tile} "
-                          f"waves={len(q)//tile} sms={16 if tile == 1024 else 12} "
+                    label = str(sizes[0]) if len(set(sizes)) == 1 else "+".join(map(str, sizes))
+                    print(f"GLM54_C4 EP rank={self.rank} rows={len(q)} tile={label} "
+                          f"waves={len(sizes)} sms={sms} "
                           f"layout_out={layout is not None} affinity={after is not None}",flush=True)
             total = waves(self.shared,self.buf,send,recv,q,s,routes,
-                          weights,self.ne,layer["packed"],tile,suffix.scratch,suffix.replies,
+                          weights,self.ne,layer["packed"],sizes,suffix.scratch,suffix.replies,
                           layout=layout,after_experts=after)
         else:
             q, s = q.view(-1, 6144), s.view(-1, 1)
