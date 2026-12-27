@@ -64,6 +64,15 @@ def test_v036_cold_layer_split_rejects_implicit_pcp(cold_w4a8_pcp8, monkeypatch)
         vllm_cli.validate_config_switches(cfg)
 
 
+def test_v036_cold_layer_split_rejects_graph_producer(cold_w4a8_pcp8):
+    """The producer's PCP cache writes require eager execution on v0.36."""
+    cfg, (activation, context, _, _) = cold_w4a8_pcp8
+    cfg.model_config.enforce_eager = False
+    activation.activate_extension(context)
+    with pytest.raises(ValueError, match='DSA layer split requires eager execution'):
+        vllm_cli.validate_config_switches(cfg)
+
+
 def test_v036_cold_layer_split_selects_explicit_native_pcp(cold_w4a8_pcp8):
     from hcu_vllm_das.v41_pcp_layer_split import HcuV41PcpAttention
 

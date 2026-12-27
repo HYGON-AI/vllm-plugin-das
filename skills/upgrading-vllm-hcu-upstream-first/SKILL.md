@@ -161,7 +161,11 @@ device release and binding warnings separately.
 For the v0.36 DeepSeek V4.1 Layer Split producer, start with
 `VLLM_HCU_DSV41_PCP_ATTENTION=1 HCU_VLLM_PCP_IMPL=native vllm serve "$MODEL" -pcp 8 --enable-expert-parallel --enable-layer-split --enforce-eager`
 and add the paired transport and draft settings. Keep these PCP switches
-off the consumer. Test both cold starts in `test_layer_split_migration.py`
+off the consumer. The v0.36 DSA Layer Split producer requires eager cache
+writes. Omitting `--enforce-eager` on this producer fails validation before
+weight loading. Preserve that negative test and measure the consumer's
+default graph independently. Leave other producers at their model defaults.
+Run the cold starts in `test_layer_split_migration.py`
 with `-k v036_cold`. With both switches unset, the stock PCP default must
 reject Layer Split. Use W4A8 weights on gfx936. An FP8 indexer cache is
 independent of weight precision. Run FP8 weight cases only on gfx938.
