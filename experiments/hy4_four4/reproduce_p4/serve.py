@@ -63,6 +63,23 @@ def check_resident(r):
     require(not required, 'Missing resident test cases: '+str(sorted(required)))
 
 
+def configure_async(argv, env):
+    for option, old, new in [
+        ('--max-num-seqs', '16', '20'),
+        ('--max-num-batched-tokens', '40832', '40800'),
+        ('--max-num-scheduled-tokens', '40832', '40800'),
+        ('--scheduler-cls', 'hcu_vllm_das.models.hy_v4_flash.ipc_scheduler.HY4PackedScheduler',
+         'hcu_vllm_das.models.hy_v4_flash.ipc_scheduler.HY4PackedSchedulerAsync'),
+    ]:
+        idx = argv.index(option) + 1
+        require(argv.count(option) == 1 and argv[idx] == old, 'Unexpected base '+option)
+        argv[idx] = new
+    require(argv.count('--no-async-scheduling') == 1 and '--async-scheduling' not in argv,
+            'Check base scheduling mode')
+    argv[argv.index('--no-async-scheduling')] = '--async-scheduling'
+    env['HY4_ASYNC37'] = '1'
+
+
 def materialize(args):
     env=read(HERE/'service.json')['env']
     argv=read(HERE/'service.json')['argv']
@@ -131,9 +148,13 @@ def materialize(args):
         env[prefix+'FWHT_EXTRA29']='1'
     if 'ihc29' in features:env[prefix+'IHC_STAGE29']='1'
     if 'skip_meta' in features:env[prefix+'SKIP_DENSE_META']='1'
-    if 'shared' in features:env[prefix+'DSA_SHARED_PREFIX']='1'
+    if 'shared' in features or 'async_shared' in features:env[prefix+'DSA_SHARED_PREFIX']='1'
     table=HERE/'data'/('qv.csv' if args.variant=='rpc' else 'value.csv')
-    expected = {'qv.csv':'d93289acdd7282f28fd54a18811d7642b4edc177b0e093d9b62a9109989f0570',
+    if 'async50' in features:
+        configure_async(argv, env)
+        table=HERE/'data/value_async.csv'
+    expected = {'value_async.csv':'c17ac99a8ee7dae069f8dab55d0d70a545777da89e3d468c75bbd73f3cfdfa9b',
+                'qv.csv':'d93289acdd7282f28fd54a18811d7642b4edc177b0e093d9b62a9109989f0570',
                 'value.csv':'c54acc868a90af1ff3eae046d7782b01bc854c8896d5b8ea115220439beec966'}
     require(sha(table)==expected[table.name], 'BMM table mismatch')
     env.update(HIP_VISIBLE_DEVICES=args.devices,HY4_FLASH_MODEL_PATH=str(model),
@@ -192,7 +213,7 @@ def main():
         # CPU-only compiler subprocess. Do not import torch into this launcher.
         proc_env = dict(os.environ, HIP_VISIBLE_DEVICES='', ROCR_VISIBLE_DEVICES='',
                         CUDA_VISIBLE_DEVICES='')
-        subprocess.run([sys.executable, '-S', '-B', str(HERE/'triton/warm29.py'),
+        subprocess.run([sys.executable, '-S', '-B', str(HERE/'triton'/('warm52.py' if 'async50' in OVERLAYS[args.variant] else 'warm29.py')),
                         str(args.src.resolve()), env['TRITON_CACHE_DIR'],
                         str(w/'precompile29.json')], check=True, env=proc_env)
     if not args.start:return
@@ -200,7 +221,7 @@ def main():
         if key.startswith(('HCU_HY4_FLASH_', 'HCU_FLASH_P_')):
             os.environ.pop(key, None)
     for key in ('HCU_HY4_FLASH_EXPERIMENTAL_SUPERNODE16','HY4_FLASH_MAP_MODE','HY4_FLASH_MAP_SOURCE',
-                'HY4_FLASH_MAP_SHA256','DG_W4A8_MLS_DECODE'):
+                'HY4_FLASH_MAP_SHA256','DG_W4A8_MLS_DECODE','HY4_ASYNC37','HY4_LINEAR_CHUNKS'):
         os.environ.pop(key,None)
     os.environ.update(env)
     os.chdir(w)

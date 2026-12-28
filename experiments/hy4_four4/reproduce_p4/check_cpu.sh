@@ -34,6 +34,22 @@ def files(variant):
     return {str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
             for p in root.rglob("*.py")}
 host=files('ep4host')
+sys.path.insert(0, str(tools))
+import serve
+delta=json.loads((tools/'overlays/async50.json').read_text())
+assert files('ep4async')=={**host,**delta}
+assert len(delta)==6
+extra=json.loads((tools/'overlays/async_shared.json').read_text())
+assert files('ep4asyncshare')=={**host,**delta,**extra}
+assert len(extra)==5
+s=json.loads((tools/'service.json').read_text())
+argv=s['argv']
+serve.configure_async(argv,s['env'])
+assert s['env']['HY4_ASYNC37']=='1' and '--async-scheduling' in argv
+assert argv[argv.index('--scheduler-cls')+1].endswith('.HY4PackedSchedulerAsync')
+assert argv[argv.index('--max-num-seqs')+1]=='20' and argv.count('40800')==2
+assert serve.sha(tools/'data/value_async.csv')=='c17ac99a8ee7dae069f8dab55d0d70a545777da89e3d468c75bbd73f3cfdfa9b'
+
 sharing=json.loads((tools/'overlays/shared.json').read_text())
 assert files('ep4share')=={**host,**sharing}
 assert {Path(k).name for k in sharing if host.get(k)!=sharing[k]}=={'sparse_backend.py','dsa_shared.py'}

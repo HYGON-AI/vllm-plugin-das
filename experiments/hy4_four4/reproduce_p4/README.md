@@ -30,6 +30,16 @@
 
 `swa30` 只在完整窗口预填充、单段工作区、H64、窗口 512、设备与执行流一致时复用本次前向计算的偏移和长度。各层仍独立计算 KV 和注意力。首次复用时按设备、分段数和行数区间抽查两项整数张量，差异会中止执行。没有命中日志时不得归因于复用。开关只在该候选启用，回退使用 `peak29`。该版本供实验复现，精度验收和客户协议测试另行执行。
 
+### 96 GB 四卡异步调度实验 ep4async
+
+构建和启动都设 `VARIANT=ep4async`。该版本使用独立的 20 个调度槽、40,800 个全局调度 token、PCP4 EP4、主存分片和异步调度器。使用原有静态专家表，关闭 DSA 共享页。四卡在同一 NUMA 节点上，运行时将主存优先分配在对应节点。98,288 MiB 每卡实测使用 `--engine-fraction 0.896 --precompile`。检查 launch.json 中 HY4_ASYNC37=1、HY4PackedSchedulerAsync、两个 40800 参数、value_async.csv 路径及哈希。预编译使用 warm52.py，预期 112 个键，结果仍写在 precompile29.json。
+
+和 ep4host 对照时重新构建、使用独立缓存。预热覆盖两组 240 条不同请求和目标并发下 80 条请求。若计时窗口出现新编译、抢占或两轮波动超限，保留原始数据并用新请求重新确认。各实例的图捕获应在计时前完成。256K C34 为内部扩展并发，模型精度和 1M 需另行验证。
+
+### 96 GB 异步调度加 DSA 共享前缀实验 ep4asyncshare
+
+使用 `VARIANT=ep4asyncshare` 和上面异步方案的相同预算。四个 rank 均应有 `HY4_DSA_SHARED exact`，检查共享页计划中的实际行数。这个版本保留了可选的路由及 RPC 代码，测量时未开启 HCU_HY4_FLASH_ROUTE28、HY4_LINEAR_CHUNKS 或 HCU_HY4_FLASH_RPC_PAIR，无须导入可选的 _hy4_rpc_pair 二进制扩展。仅在独立采集 trace 时创建 `$BUILD/run/cc/trace_slots.enabled`，记录 DSA_BARRIER71 和调度槽位。采集后移除该标记。
+
 ### 96 GB 四卡共享前缀实验 ep4share
 
 构建、启动时均选 `VARIANT=ep4share`，使用全新 BUILD 和运行目录。这个变体在 `ep4host` 上增加 DSA 物理前缀页去重。保留 EP4 主存分片、RPC 数组、Value BMM 表、H32 dsa_wait4 和 SWA swa_hot。早期的 `shkv` 使用不同的基线。对照时将 VARIANT 改回 `ep4host` 并重新构建。
@@ -123,7 +133,10 @@ args=(--variant "$VARIANT" --src "$BUILD/topk/src" --model "$MODEL" --tokenizer 
       --mls "$BUILD/mls/libhy4_mls_template.so" --mqa "$BUILD/mqa"
       --devices "$DEVICES" --interface "$IFACE" --address "$NODE_IP" --port "$PORT")
 start_opts=()
-if [[ "$VARIANT" == ep4host || "$VARIANT" == ep4share || "$VARIANT" == gate30host ]]; then
+if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare ]]; then
+    args+=(--engine-fraction "${ENGINE_FRACTION:-0.896}")
+    start_opts+=(--precompile)
+elif [[ "$VARIANT" == ep4host || "$VARIANT" == ep4share || "$VARIANT" == gate30host ]]; then
     # 98,288 MiB/card. Adjust for other device capacities.
     args+=(--engine-fraction "${ENGINE_FRACTION:-0.89}")
     start_opts+=(--precompile)
