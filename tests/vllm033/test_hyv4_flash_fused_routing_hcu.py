@@ -227,6 +227,8 @@ def test_instance_binding_preserves_core_router_type_and_is_idempotent(backend, 
     from hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe import HYV4FlashAiterW4A8Config
     import vllm.config as config
 
+    monkeypatch.delenv("HCU_HY4_FLASH_D4_FUSED_ROUTER", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     make, _ = routers
     router = make(3.998)
     del router._hcu_flash_original_routing
@@ -251,4 +253,13 @@ def test_instance_binding_preserves_core_router_type_and_is_idempotent(backend, 
     del other._hcu_flash_original_routing
     del other._hcu_flash_fused_gate
     target.bind_native_fused_router(other, quant)
-    assert other._compute_routing.__func__ is core.GroupedTopKRouter._compute_routing
+    assert type(other) is core.GroupedTopKRouter
+    assert other._compute_routing.__func__ is target._compute_routing
+    assert other._hcu_d4_router_capture_rows is not router._hcu_d4_router_capture_rows
+
+    monkeypatch.setenv("HCU_HY4_FLASH_D4_FUSED_ROUTER", "0")
+    fallback = make(1.0)
+    del fallback._hcu_flash_original_routing
+    del fallback._hcu_flash_fused_gate
+    target.bind_native_fused_router(fallback, quant)
+    assert fallback._compute_routing.__func__ is core.GroupedTopKRouter._compute_routing
