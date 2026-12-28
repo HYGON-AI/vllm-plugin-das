@@ -89,6 +89,49 @@ def test_unavailable_helper(monkeypatch, error):
     assert not memory.configure_worker()
 
 
+def test_mapped_helper_survives_busy_tempdir(monkeypatch, tmp_path):
+    import errno
+    import os
+    import tempfile
+
+    # Emulate a filesystem that cannot remove the directory while the .so
+    # remains mapped. No C compiler or non-local filesystem is required.
+    helper = Mock()
+    spec = NS(loader=Mock())
+    monkeypatch.setattr(memory, "_supported", lambda: True)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(subprocess, "run", Mock())
+    monkeypatch.setattr(importlib.util, "spec_from_file_location", Mock(return_value=spec))
+    monkeypatch.setattr(importlib.util, "module_from_spec", Mock(return_value=helper))
+    rmdir = os.rmdir
+    attempts = []
+
+    def busy(path, *args, **kwargs):
+        if Path(path).parent == tmp_path and Path(path).name.startswith("hy4-pcp-"):
+            attempts.append(path)
+            raise OSError(errno.ENOTEMPTY, "mapped file")
+        return rmdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rmdir", busy)
+    memory._arena.cache_clear()
+    try:
+        assert memory.configure_worker()
+        assert attempts
+        assert memory._arena() is helper
+        spec.loader.exec_module.assert_called_once_with(helper)
+        helper.enable.assert_called_once_with(True)
+    finally:
+        memory._arena.cache_clear()
+
+
+def test_native_build_failure_still_skips(monkeypatch):
+    monkeypatch.setattr(memory, "_supported", lambda: True)
+    monkeypatch.setattr(subprocess, "run", Mock(side_effect=OSError("build failed")))
+    memory._arena.cache_clear()
+    assert not memory.configure_worker()
+    assert not memory._arena.cache_info().currsize
+
+
 def test_reuse_and_release_in_subprocess():
     if (not memory._supported() or not shutil.which("cc")
             or not (Path(sysconfig.get_path("include")) / "Python.h").is_file()):
