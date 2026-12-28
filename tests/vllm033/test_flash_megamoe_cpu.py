@@ -75,12 +75,51 @@ def test_missing_graph_storage_cannot_return_dynamic_address(monkeypatch):
         method.apply(None, torch.zeros((1, 8)), None, None, None, None)
 
 
-def test_old_shape_specialized_provider_is_rejected_before_import(monkeypatch):
-    from importlib import metadata
+def _moe():
+    return NS(ep_size=8, num_experts=512, experts_per_token=16, hidden_dim=1536,
+              intermediate_size_per_partition=1536)
 
-    monkeypatch.setattr(metadata, 'version', lambda name: '2.1.0+dtk2610.torch2130.2612041616.g6640a7')
-    with pytest.raises(RuntimeError, match='generic W4A8'):
-        runtime.validate_provider()
+
+def _provider(query):
+    return NS(_C=NS(get_symm_buffer_size_for_w4a8_mega_moe=query))
+
+
+def test_use_provider_layout_without_distribution_metadata(monkeypatch):
+    from importlib import metadata
+    from hcu_vllm_das.moe import dsv41_w4a8_megamoe as common
+
+    def query(*shape):
+        calls.append(shape)
+        return 64, 128, lambda buffer: buffer
+
+    calls = []
+    provider = _provider(query)
+    monkeypatch.setattr(metadata, 'version', lambda _: pytest.fail('unexpected version check'))
+    monkeypatch.setattr(common, 'native_w4a8_provider', lambda: provider)
+    monkeypatch.delenv('W4A8_HANG_FIX', raising=False)
+    for capacity in (1056, 1056, 256):
+        assert runtime.validate_provider(_moe(), capacity) is provider
+    assert calls == [(8, 512, n, 16, 1536, 1536) for n in (1056, 256)]
+
+
+def test_provider_rejects_unsupported_expert_geometry(monkeypatch):
+    from hcu_vllm_das.moe import dsv41_w4a8_megamoe as common
+
+    def query(*shape):
+        raise RuntimeError('unsupported dimensions')
+
+    monkeypatch.setattr(common, 'native_w4a8_provider', lambda: _provider(query))
+    with pytest.raises(RuntimeError, match='H=1536, IH=1536.*unsupported dimensions'):
+        runtime.validate_provider(_moe(), 1056)
+
+
+def test_provider_rejects_invalid_layout(monkeypatch):
+    from hcu_vllm_das.moe import dsv41_w4a8_megamoe as common
+
+    provider = _provider(lambda *shape: (64, 128, None))
+    monkeypatch.setattr(common, 'native_w4a8_provider', lambda: provider)
+    with pytest.raises(RuntimeError, match='invalid buffer layout'):
+        runtime.validate_provider(_moe(), 1056)
 
 
 @pytest.mark.parametrize('name,value', [
@@ -89,33 +128,30 @@ def test_old_shape_specialized_provider_is_rejected_before_import(monkeypatch):
     ('DG_MEGA_PEER_MEMORY', 'fabric'), ('DG_SF_DIV16_OFF', '1'),
 ])
 def test_incompatible_native_layout_overrides_are_rejected(monkeypatch, name, value):
-    from importlib import metadata
     from hcu_vllm_das.moe import dsv41_w4a8_megamoe as common
 
-    monkeypatch.setattr(metadata, 'version', lambda package: runtime.VERSION)
     calls = []
     monkeypatch.setattr(common, 'native_w4a8_provider', lambda: calls.append(True))
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError):
-        runtime.validate_provider()
+        runtime.validate_provider(_moe(), 1056)
     assert not calls
 
 
 def test_retirement_provider_requires_every_native_entry(monkeypatch):
-    from importlib import metadata
     from hcu_vllm_das.moe import dsv41_w4a8_megamoe as common
 
-    monkeypatch.setattr(metadata, 'version', lambda package: runtime.VERSION)
     monkeypatch.setenv('W4A8_HANG_FIX', '1')
     native = NS(**{name: lambda: None for name in runtime.RETIREMENT_SYMBOLS})
+    native.get_symm_buffer_size_for_w4a8_mega_moe = lambda *shape: (64, 128, lambda x: x)
     provider = NS(_C=native)
     monkeypatch.setattr(common, 'native_w4a8_provider', lambda: provider)
-    assert runtime.validate_provider() is provider
+    assert runtime.validate_provider(_moe(), 1056) is provider
     for name in runtime.RETIREMENT_SYMBOLS:
         with monkeypatch.context() as patch:
             patch.delattr(native, name)
             with pytest.raises(RuntimeError, match=name):
-                runtime.validate_provider()
+                runtime.validate_provider(_moe(), 1056)
 
 
 @pytest.fixture

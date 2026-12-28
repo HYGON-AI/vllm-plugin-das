@@ -110,7 +110,7 @@ class FlashMegaMoEMethod(HcuDSV41W4A8MegaMoEMethod):
         self._prefix = prefix
         self._processed = False
         self._failure = None
-        self.mega = validate_provider()
+        self.mega = validate_provider(moe, self.buffer_capacity)
         self.experts_cls = FlashW4A8MegaExperts
         self._graph_output = None
         sizes = config.compilation_config.cudagraph_capture_sizes
