@@ -10,7 +10,8 @@ from vllm_hcu.patch.worker.op_opt import patch_qwen_vision_strided_rope as rope
 
 
 @pytest.mark.parametrize("order", ["before", "between"])
-def test_existing_mlp_wrapper_keeps_control(monkeypatch, order):
+@pytest.mark.parametrize("decorated", [False, True])
+def test_existing_mlp_wrapper_keeps_control(monkeypatch, order, decorated):
     monkeypatch.setenv("VLLM_HCU_VISION_GELU_QUANT", "1")
     monkeypatch.setenv("VLLM_HCU_VISION_BIAS_RESIDUAL", "1")
     monkeypatch.setattr(residual, "_supports", lambda *_: True)
@@ -31,12 +32,11 @@ def test_existing_mlp_wrapper_keeps_control(monkeypatch, order):
         assert residual.apply_to_module(qwen)
     original = MLP.forward
 
-    @functools.wraps(original)
     def wrapped(self, x):
         calls.append("wrapper")
         return original(self, x) + 7
 
-    MLP.forward = wrapped
+    MLP.forward = functools.wraps(original)(wrapped) if decorated else wrapped
     assert gelu.apply_to_module(qwen)
     if order == "before":
         assert residual.apply_to_module(qwen)

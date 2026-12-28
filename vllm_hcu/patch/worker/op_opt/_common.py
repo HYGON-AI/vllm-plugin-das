@@ -16,6 +16,15 @@ class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""
 
 
+def declared_forward(cls):
+    """Find the class's own forward, excluding unmarked plugin replacements."""
+    fn = inspect.unwrap(getattr(cls, "forward", None))
+    if (inspect.isfunction(fn) and fn.__module__ == cls.__module__
+            and fn.__qualname__ == f"{cls.__qualname__}.forward"):
+        return fn
+    return None
+
+
 def passthrough_forward(original):
     """Keep an adapter's own marker without changing a decorator's arguments."""
     @functools.wraps(original)
@@ -136,6 +145,7 @@ def already_applied(
 __all__ = [
     "PatchCompatibilityError",
     "already_applied",
+    "declared_forward",
     "load_exact_module",
     "passthrough_forward",
     "require_callable",

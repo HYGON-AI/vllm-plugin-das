@@ -14,7 +14,9 @@ from vllm.logger import init_logger
 
 from ._common import (
     already_applied,
+    declared_forward,
     load_exact_module,
+    passthrough_forward,
     require_callable,
     require_class,
     require_exact_signature,
@@ -38,7 +40,7 @@ def _record_forwards(mlp_cls):
 
     # Compare against the unwrapped functions, but never call them directly.
     # A pre-existing decorator must keep control of its module.
-    setattr(mlp_cls, _INSTALLED_FORWARD, inspect.unwrap(getattr(mlp_cls, "forward", None)))
+    setattr(mlp_cls, _INSTALLED_FORWARD, declared_forward(mlp_cls))
     mlp_cls._vllm_hcu_vision_fc1_forward = inspect.unwrap(ColumnParallelLinear.forward)
     mlp_cls._vllm_hcu_vision_act_forward = inspect.unwrap(torch.nn.GELU.forward)
     mlp_cls._vllm_hcu_vision_fc2_forward = inspect.unwrap(RowParallelLinear.forward)
@@ -204,7 +206,9 @@ def apply_to_module(module: ModuleType) -> bool:
     if already_applied(cls, _MARKER, ((cls, "forward", TARGETS[0], _WRAPPER),)):
         return False
     original = require_callable(cls, "forward", TARGETS[0])
-    require_exact_signature(original, TARGETS[0], positional=("self", "x"))
+    native = declared_forward(cls)
+    if native is not None:
+        require_exact_signature(native, TARGETS[0], positional=("self", "x"))
     enabled = os.environ.get("VLLM_HCU_VISION_GELU_QUANT", "0").lower() in ("1", "true")
     bias_enabled = os.environ.get("VLLM_HCU_VISION_BIAS_GELU_QUANT", "0").lower() in (
         "1",
@@ -212,7 +216,7 @@ def apply_to_module(module: ModuleType) -> bool:
     )
     if enabled:
         _record_forwards(cls)
-        enabled = original is getattr(cls, _INSTALLED_FORWARD)
+        enabled = original is native and original is getattr(cls, _INSTALLED_FORWARD)
     if enabled:
         from vllm_hcu.ops.gelu_quant import gelu_quant_int8
     padded_enabled = os.environ.get("VLLM_HCU_VISION_FC2_PADDING", "0").lower() in (
@@ -225,8 +229,6 @@ def apply_to_module(module: ModuleType) -> bool:
 
     @functools.wraps(original)
     def forward(self, x):
-        if not enabled:
-            return original(self, x)
         bias = None
         if bias_enabled and _supports_bias_projection(self, x):
             # Same TP1 SlimQuant method/weight/scale; defer only its bias add.
@@ -284,6 +286,9 @@ def apply_to_module(module: ModuleType) -> bool:
             logger.info_once("HCU Qwen vision GELU+INT8 fusion selected from %s", __file__)
         return self.linear_fc2._forward_with_hcu_quanted(projected, quanted)
 
+    # A pre-hook can supply arguments accepted only by a prior decorator.
+    if not enabled:
+        forward = passthrough_forward(original)
     setattr(forward, _WRAPPER, True)
     setattr(cls, "_vllm_hcu_original_vision_mlp_forward", original)
     # The packaged vision provider must recognize this exact entry even

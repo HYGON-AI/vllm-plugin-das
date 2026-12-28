@@ -8,7 +8,7 @@ import inspect
 
 import torch
 
-from vllm_hcu.patch.worker.op_opt._common import passthrough_forward
+from vllm_hcu.patch.worker.op_opt._common import declared_forward, passthrough_forward
 from vllm_hcu.patch.worker.op_opt._vision_rotary import (
     record_rotary_dispatch,
     supports_rotary_dispatch,
@@ -224,11 +224,15 @@ class Vision:
         self._record_forwards(getattr(block, "norm2", None), *_mlp_layers(block.mlp))
         # A later proxy can copy either function's metadata. Only the exact
         # GELU entry over the original MLP may be bypassed.
-        native = self._forwards[mlp_cls]
+        native = declared_forward(mlp_cls)
         entry = getattr(mlp_cls, "_vllm_hcu_vision_gelu_entry", native)
         before_gelu = getattr(mlp_cls, "_vllm_hcu_original_vision_mlp_forward", native)
-        if self.original_mlp is entry and before_gelu is native:
+        if native is not None and self.original_mlp is entry and before_gelu is native:
             self._forwards[mlp_cls] = mlp_forward
+        else:
+            # Preserve hook-supplied arguments without authorizing norm_add
+            # to bypass the custom MLP.
+            mlp_forward = passthrough_forward(self.original_mlp)
         if not fuse_block:
             block_forward = passthrough_forward(original_block)
         block_forward._gfx936_vision_installed = True

@@ -395,9 +395,8 @@ def test_block_wrapper_before_gfx936(monkeypatch, unpatched_vision_block, wrappe
     assert calls == ["wrapper" if wrapper else "pack"]
 
 
-@pytest.mark.parametrize("custom", [None, "decorated", "wraps_native", "plain"])
-@pytest.mark.parametrize("enabled", [False, True])
-def test_existing_gelu_patch_and_later_decorator(monkeypatch, unpatched_vision_block, custom, enabled):
+@pytest.fixture
+def gelu_callback(monkeypatch):
     # Keep the real GELU callback isolated from vLLM and native operators.
     monkeypatch.setitem(sys.modules, "vllm.logger", SimpleNamespace(init_logger=Mock()))
     monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.linear", SimpleNamespace(
@@ -406,6 +405,62 @@ def test_existing_gelu_patch_and_later_decorator(monkeypatch, unpatched_vision_b
     spec = importlib.util.find_spec("vllm_hcu.patch.worker.op_opt.patch_qwen3_vision_gelu_quant")
     gelu = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gelu)
+    monkeypatch.setenv("VLLM_HCU_VISION_BIAS_GELU_QUANT", "0")
+    monkeypatch.setenv("VLLM_HCU_VISION_FC2_PADDING", "0")
+    return gelu
+
+
+@pytest.mark.parametrize("order,enabled", [
+    ("gelu", False), ("gelu", True), ("gfx", False),
+    ("gelu-gfx", False), ("gelu-gfx", True), ("gfx-gelu", False), ("gfx-gelu", True),
+])
+@pytest.mark.parametrize("decorated", [False, True])
+def test_mlp_preserves_hook_arguments(
+    monkeypatch, unpatched_vision_block, gelu_callback, order, enabled, decorated,
+):
+    block, kernels, hooks = unpatched_vision_block
+    monkeypatch.setenv("VLLM_HCU_VISION_GELU_QUANT", str(int(enabled)))
+    monkeypatch.setattr(kernels, "norm_add_quant", lambda *a: pytest.fail("bypassed MLP hook"))
+    module = ModuleType(gelu_callback.TARGET_MODULE)
+    module.Qwen3_VisionMLP = cls = type(block.mlp)
+    native = cls.forward
+    calls = []
+
+    def wrapped(self, x, offset=0, *, gain=0):
+        calls.append((offset, gain))
+        return native(self, x) + offset + gain
+
+    def inject_gain(layer, args, kwargs):
+        return args, dict(kwargs, gain=7)
+
+    cls.forward = functools.wraps(native)(wrapped) if decorated else wrapped
+    x = torch.zeros(1344, 1, 1152, dtype=torch.bfloat16)
+    with block.mlp.register_forward_pre_hook(inject_gain, with_kwargs=True):
+        assert torch.all(block.mlp(x) == 7)
+        for provider in order.split("-"):
+            if provider == "gelu":
+                assert gelu_callback.apply_to_module(module)
+                assert not gelu_callback.apply_to_module(module)
+            else:
+                hooks.install_vision(block)
+
+        assert torch.all(block(x, None, None, None, None, None) == 7)
+        assert torch.all(block.mlp(x, 3) == 10)
+        assert torch.all(block.mlp(x=x) == 7)
+        if order == "gelu-gfx" and enabled and decorated:
+            compiled = torch.compile(block.mlp, backend="eager", fullgraph=True)
+            assert torch.all(compiled(x, 3) == 10)
+            assert calls.pop() == (3, 7)
+    assert torch.all(block.mlp(x, 2, gain=5) == 7)
+    assert calls == [(0, 7), (0, 7), (3, 7), (0, 7), (2, 5)]
+
+
+@pytest.mark.parametrize("custom", [None, "decorated", "wraps_native", "plain"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_existing_gelu_patch_and_later_decorator(
+    monkeypatch, unpatched_vision_block, gelu_callback, custom, enabled,
+):
+    gelu = gelu_callback
 
     block, kernels, hooks = unpatched_vision_block
     calls = []
@@ -420,8 +475,6 @@ def test_existing_gelu_patch_and_later_decorator(monkeypatch, unpatched_vision_b
 
     monkeypatch.setattr(kernels, "norm_add_quant", pack)
     monkeypatch.setenv("VLLM_HCU_VISION_GELU_QUANT", str(int(enabled)))
-    monkeypatch.setenv("VLLM_HCU_VISION_BIAS_GELU_QUANT", "0")
-    monkeypatch.setenv("VLLM_HCU_VISION_FC2_PADDING", "0")
     monkeypatch.setitem(sys.modules, "vllm_hcu.ops.gelu_quant", SimpleNamespace(gelu_quant_int8=quantize))
     monkeypatch.setattr(gelu, "_supports_fusion", lambda *_: True)
     block.mlp.linear_fc1.skip_bias_add = True
@@ -433,9 +486,9 @@ def test_existing_gelu_patch_and_later_decorator(monkeypatch, unpatched_vision_b
     if custom:
         installed = cls.forward
 
-        def wrapped(self, x):
+        def wrapped(self, x, *, gain=7):
             calls.append("custom")
-            return installed(self, x) + 7
+            return installed(self, x) + gain
 
         if custom != "plain":
             functools.update_wrapper(wrapped, native if custom == "wraps_native" else installed)
@@ -445,6 +498,8 @@ def test_existing_gelu_patch_and_later_decorator(monkeypatch, unpatched_vision_b
     result = block(x, None, None, None, None, None)
     assert torch.all(result == (7 if custom else 0))
     assert calls == ["custom" if custom else "norm"] + (["gelu"] if enabled else [])
+    if custom:
+        assert torch.all(block.mlp(x, gain=9) == 9)
 
 
 @pytest.mark.parametrize("globally", [True, False])

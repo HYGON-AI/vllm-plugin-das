@@ -47,6 +47,17 @@ def test_patch_is_idempotent_and_preserves_fallback(monkeypatch, enabled):
     assert calls == (["fc1", "activation", "fc2"] if enabled else ["original"])
 
 
+def test_native_mlp_signature_drift_is_rejected():
+    class MLP:
+        def forward(self, x, other):
+            return x + other
+
+    module = ModuleType(patch.TARGET_MODULE)
+    module.Qwen3_VisionMLP = MLP
+    with pytest.raises(RuntimeError, match="incompatible signature"):
+        patch.apply_to_module(module)
+
+
 def test_supported_path_passes_prequantized_operand_once(monkeypatch):
     from vllm_hcu.ops import gelu_quant
 
