@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU checks that the paired192 P fast paths admit only explicit EP8."""
+"""CPU checks that the paired192 P fast paths gate EP4 and EP8 explicitly."""
 import ast
 import os
 from pathlib import Path
@@ -15,7 +15,9 @@ sys.path.insert(0, str(ROOT / "adapter_extension/src"))
 from hcu_vllm_das.models.hy_v4_flash import (
     indexpool_deepgemm, packed_ids, pcp_index_step,
 )
-from hcu_vllm_das.models.hy_v4_flash.indexpool_dynamic_gate import ep8_producer
+from hcu_vllm_das.models.hy_v4_flash.indexpool_dynamic_gate import (
+    ep8_producer, small_producer,
+)
 
 
 def config(pcp):
@@ -24,6 +26,7 @@ def config(pcp):
             hy4_flash_pcp=True, hy4_flash_pcp_ep_ht=True,
             hy4_flash_megamoe=True, hyv4_flash_engram_ep8=(pcp == 8),
             hy4_flash_supernode16=(pcp == 16),
+            hyv4_flash_engram_ep4=(pcp == 4),
             hyv4_flash_fused_swa=True, hyv4_flash_swa_k512=True),
         parallel_config=NS(enable_expert_parallel=True, tensor_parallel_size=1,
             data_parallel_size=1, pipeline_parallel_size=1,
@@ -47,7 +50,7 @@ def _extract(module_name, function_name, *, class_name=None):
     node = next(node for node in body
                 if isinstance(node, ast.FunctionDef) and node.name == function_name)
     namespace = dict(os=os, torch=torch, is_hcu_platform=lambda: True,
-                     ep8_producer=ep8_producer)
+                     small_producer=small_producer)
     exec(compile(ast.Module(body=[node], type_ignores=[]), module_name, "exec"),
          namespace)
     return namespace[function_name]
@@ -64,14 +67,18 @@ def test_swa_and_sparse_fast_paths():
     dense = NS(num_heads=32, kv_cache_dtype="fp8_ds_mla",
                _hcu_ops=NS(source="flash_mla.flash_mla_interface"),
                _hcu_p_h32=False)
-    with patch.dict(os.environ, {"HCU_HY4_FLASH_DYNAMIC_INDEXPOOL_EP8": "1",
+    with patch.dict(os.environ, {"HCU_HY4_FLASH_EXPERIMENTAL_EP4": "1",
+                                "HCU_HY4_FLASH_DYNAMIC_INDEXPOOL_EP8": "1",
                                "HCU_HY4_FLASH_P_H32": "1"}):
-        for pcp in (8, 16):
+        for pcp in (4, 8, 16):
             cfg = config(pcp)
             assert fused(cfg)
             assert k512(window, cfg)
             h32(dense, cfg, True)
             assert dense._hcu_p_h32
+        cfg = config(4)
+        cfg.additional_config["hyv4_flash_engram_ep4"] = False
+        assert not fused(cfg) and not k512(window, cfg)
         cfg = config(8)
         cfg.additional_config["hyv4_flash_engram_ep8"] = False
         assert not fused(cfg) and not k512(window, cfg)
@@ -90,7 +97,8 @@ def test_index_step_and_deepgemm_gate():
     fake_deepgemm = ModuleType("deepgemm")
     fake_deepgemm.fp8_fp4_paged_mqa_logits = lambda *args: None
     fake_deepgemm.get_paged_mqa_logits_metadata = lambda *args: None
-    with patch.dict(os.environ, {"HCU_HY4_FLASH_DYNAMIC_INDEXPOOL_EP8": "1",
+    with patch.dict(os.environ, {"HCU_HY4_FLASH_EXPERIMENTAL_EP4": "1",
+                                "HCU_HY4_FLASH_DYNAMIC_INDEXPOOL_EP8": "1",
                                "HY4_P_INDEX_STEP": "1", "HY4_P_DG_MQA": "prefix"}), \
          patch.dict(sys.modules, {runtime_name: fake_runtime,
                                   "deepgemm": fake_deepgemm}), \
@@ -98,7 +106,7 @@ def test_index_step_and_deepgemm_gate():
          patch.object(torch.cuda, "current_device", return_value=0), \
          patch.object(torch.cuda, "get_device_properties",
                       return_value=NS(gcnArchName="gfx938")):
-        for pcp in (8, 16):
+        for pcp in (4, 8, 16):
             cfg = config(pcp)
             assert pcp_index_step.resolve_order(
                 cfg, layers, "layers.0.self_attn.indexer") == (0, 12)
