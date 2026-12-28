@@ -32,7 +32,7 @@ class PALifecycleTests(unittest.TestCase):
             enabled=lambda: True,
             configure_worker=lambda device, **kw: self.events.append(("configure", device, kw)),
             prepare_for_device=lambda device: True,
-            graph_preparation_allowed=lambda device: True,
+            graph_preparation_allowed=lambda device: self.pa.enabled(),
             workspace_size_bytes=lambda: 103_886_080,
             snapshot_prepared_streams=lambda device: frozenset(self.workspaces),
         )
@@ -129,6 +129,16 @@ class PALifecycleTests(unittest.TestCase):
         self.assertFalse(self.subject.install_qwen_pa_decode_graph_preparation())
         self.assertIs(self.graph_module.graph_capture, original)
         self.assertEqual(self.events, [])
+
+    def test_ineligible_pa_keeps_budget_without_querying_head_metadata(self):
+        for enabled, options in [(False, {}), (True, {"kv_dtype": "auto"}), (True, {"kv_bytes": 1024})]:
+            with self.subTest(enabled=enabled, **options):
+                self.pa.enabled = lambda value=enabled: value
+                worker = self.worker(**options)
+                with patch.object(worker.vllm_config.model_config, "get_head_size") as head_size:
+                    self.subject.configure_qwen_pa_decode_worker(worker)
+                    self.assertEqual(self.subject.reserve_qwen_pa_decode_graph_memory(worker, 123), 123)
+                    head_size.assert_not_called()
 
     def test_manual_kv_budget_and_metadata_ineligible_models_never_prepare(self):
         cases = [

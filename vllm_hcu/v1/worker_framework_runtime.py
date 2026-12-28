@@ -21,12 +21,13 @@ def _qwen_pa_decode_model_supported(config: object) -> bool:
             config.model_config, config.parallel_config, config.cache_config
         )
         return (
-            hasattr(cache, "kv_cache_memory_bytes")
+            # An explicit KV budget has no space reserved for PA capture.
+            cache.kv_cache_memory_bytes is None
+            and cache.cache_dtype == "fp8_e5m2"
             and str(model.dtype) == "torch.bfloat16"
             and model.get_head_size() == 256
             and model.get_num_attention_heads(parallel) == 16
             and model.get_num_kv_heads(parallel) == 2
-            and cache.cache_dtype == "fp8_e5m2"
         )
     except (AttributeError, TypeError, ValueError):
         return False
@@ -70,10 +71,6 @@ def configure_qwen_pa_decode_worker(worker: object) -> None:
     allow_graphs = (
         worker.use_v2_model_runner
         and _qwen_pa_decode_model_supported(config)
-        # Core treats this value as an explicit KV budget, not free device
-        # memory. Keep that budget intact and retain native attention instead
-        # of allocating an additional unbudgeted capture workspace.
-        and config.cache_config.kv_cache_memory_bytes is None
         and not parallel.enable_dbo
         and config.speculative_config is None
         and parallel.tensor_parallel_size == 1
@@ -128,12 +125,11 @@ def profile_qwen_pa_decode_graph_memory(model_runner: object, profile) -> int:
 
 def reserve_qwen_pa_decode_graph_memory(worker: object, available: int) -> int:
     """Reserve one real serial capture buffer if Core did not already budget it."""
-    config = worker.vllm_config
-    if (not _qwen_pa_decode_model_supported(config)
-            or config.cache_config.kv_cache_memory_bytes is not None):
-        return available
     pa = importlib.import_module("vllm_hcu.ops.qwen_pa_decode")
     if not pa.graph_preparation_allowed(worker.device):
+        return available
+    config = worker.vllm_config
+    if not _qwen_pa_decode_model_supported(config):
         return available
     if (
         config.model_config.enforce_eager
