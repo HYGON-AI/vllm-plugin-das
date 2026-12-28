@@ -273,7 +273,7 @@ def vision_block(unpatched_vision_block):
     return block, kernels
 
 
-@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("custom", [None, "decorated", "plain"])
 def test_existing_gelu_patch_and_later_decorator(monkeypatch, unpatched_vision_block, custom):
     # Keep the real GELU callback isolated from vLLM and native operators.
     monkeypatch.setitem(sys.modules, "vllm.logger", SimpleNamespace(init_logger=Mock()))
@@ -309,12 +309,11 @@ def test_existing_gelu_patch_and_later_decorator(monkeypatch, unpatched_vision_b
     if custom:
         installed = cls.forward
 
-        @functools.wraps(installed)
         def wrapped(self, x):
             calls.append("custom")
             return installed(self, x) + 7
 
-        cls.forward = wrapped
+        cls.forward = functools.wraps(installed)(wrapped) if custom == "decorated" else wrapped
     hooks.install_vision(block)
     x = torch.zeros((1344, 1, 1152), dtype=torch.bfloat16)
     result = block(x, None, None, None, None, None)

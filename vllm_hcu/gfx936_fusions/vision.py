@@ -199,12 +199,12 @@ class Vision:
 
         self._install_attention(block.attn)
         self._record_forwards(getattr(block, "norm2", None), *_mlp_layers(block.mlp))
-        # The plugin's GELU entry can already wrap the native MLP. Keep
-        # third-party decorators in control even when they copy its markers.
+        # A plain replacement between GELU installation and model construction
+        # has no __wrapped__. Trust the earlier snapshot when one exists.
         native = self._forwards[mlp_cls]
-        if (self.original_mlp is native or (
-                getattr(mlp_cls, "_vllm_hcu_original_vision_mlp_forward", None) is native
-                and getattr(self.original_mlp, "__wrapped__", None) is native)):
+        before_gelu = getattr(mlp_cls, "_vllm_hcu_original_vision_mlp_forward", None)
+        if ((before_gelu is None and self.original_mlp is native)
+                or (before_gelu is native and getattr(self.original_mlp, "__wrapped__", None) is native)):
             self._forwards[mlp_cls] = mlp_forward
         block_forward._gfx936_vision_installed = True
         mlp_cls.forward = mlp_forward
