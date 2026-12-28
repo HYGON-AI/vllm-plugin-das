@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Use Core Qwen4 PLE placement and extend unsupported checkpoint formats."""
 from functools import lru_cache, partial, wraps
+from inspect import signature
 from types import SimpleNamespace
 
 from hcu_adapter.infra import hcu_env, post_import
 from hcu_adapter.infra.native_namespace import bind_native
 
 
-def _needs_ple_loader(config):
+def _needs_ple_loader(config, quant=None, prefix=""):
     if not hcu_env.vllm_custom_ops_allowed():
         return False
     text = getattr(config, "text_config", config)
@@ -15,21 +16,24 @@ def _needs_ple_loader(config):
     if dtype is not None or not getattr(text, "split_ngram_parts", None):
         return dtype in ("int8", "fp8_e4m3")
 
-    # W8A8 can declare the table solely in the parent CT config. Use the
-    # resolved scheme map for both the text constructor and outer loader.
-    # ple.from_quant_config still validates every named shard and row scale.
-    from vllm.config import get_current_vllm_config_or_none
+    # Ask Core about actual checkpoint names. A regex need not contain
+    # "ngram_embedding", and a generic Linear rule must not claim the table.
+    from torch import nn
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
         CompressedTensorsConfig,
     )
 
-    quant = getattr(get_current_vllm_config_or_none(), "quant_config", None)
-    return isinstance(quant, CompressedTensorsConfig) and any(
-        "ngram_embedding" in target
-        and getattr(scheme.get("weights"), "type", None) == "int"
-        and scheme["weights"].num_bits == 8
-        for target, scheme in quant.target_scheme_map.items()
-    )
+    if not isinstance(quant, CompressedTensorsConfig):
+        return False
+    probe = nn.Module()
+    table = f"{prefix}.ple_embedding.ngram_embedding"
+    for index in range(text.split_ngram_parts):
+        scheme = quant.get_scheme_dict(probe, layer_name=f"{table}.shard_{index}")
+        weights = scheme.get("weights") if scheme else None
+        if getattr(weights, "type", None) == "int" and weights.num_bits == 8:
+            # ple.from_quant_config validates uniform coverage across all shards.
+            return True
+    return False
 
 
 def _shared_host(module):
@@ -61,6 +65,8 @@ def _bind(module):
     if getattr(native, "_hcu_int8_ple", False):
         return
 
+    constructor = signature(native)
+
     @lru_cache(maxsize=8)
     def table_init(parts, shared):
         base = module.Qwen4ExpNGramEmbedding
@@ -87,7 +93,11 @@ def _bind(module):
     def init(self, config, *args, **kwargs):
         shared = _shared_host(module)
         text = getattr(config, "text_config", config)
-        parts = int(getattr(text, "split_ngram_parts", 512)) if _needs_ple_loader(config) else None
+        bound = constructor.bind(self, config, *args, **kwargs).arguments
+        quant = bound["vllm_config"].quant_config
+        parts = None
+        if _needs_ple_loader(config, quant, bound.get("prefix", "")):
+            parts = int(getattr(text, "split_ngram_parts", 512))
         if parts is None and shared is None:
             return native(self, config, *args, **kwargs)
         impl = table_init(parts, shared)
@@ -100,9 +110,14 @@ def _bind(module):
 def _wrap_loader(native):
     @wraps(native)
     def load_weights(self, weights):
-        if not _needs_ple_loader(self.config):
+        if not hcu_env.vllm_custom_ops_allowed():
             return native(self, weights)
-        from .ple_amd import ple_checkpoint_loading
+        from .ple_amd import HcuQwen4NGramEmbedding, ple_checkpoint_loading
+
+        # Reload may run outside the constructor's vLLM config context.
+        # Follow the installed table owner, including inferred INT8 tables.
+        if not any(isinstance(layer, HcuQwen4NGramEmbedding) for layer in self.modules()):
+            return native(self, weights)
 
         # AutoWeightsLoader may re-enter a child for nonadjacent keys in
         # separate shards. Validate coverage once, at the outermost return.

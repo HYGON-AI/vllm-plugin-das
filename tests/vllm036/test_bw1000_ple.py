@@ -250,38 +250,78 @@ def test_core_ple_owner(monkeypatch, dtype, enabled, expected):
             assert ple_amd._PLE_CHECKPOINT_LOAD.get() is None
             return weights
         sentinel = object()
-        owner = SimpleNamespace(config=config)
+        owner = torch.nn.Module()
+        owner.config = config
         assert native_ple._wrap_loader(native)(owner, sentinel) is sentinel
 
 
 def test_ct_sharded_embedding_without_dtype(monkeypatch):
-    from vllm import config as runtime
     from hcu_vllm_das.qwen4 import native_ple
 
     quant = object.__new__(ple.CompressedTensorsConfig)
     weights = QuantizationArgs(num_bits=8, type="int", strategy="channel", symmetric=True)
-    quant.target_scheme_map = {"Linear": {"weights": weights}}
-    monkeypatch.setattr(runtime, "get_current_vllm_config_or_none",
-                        lambda: SimpleNamespace(quant_config=quant))
+    scheme = {"weights": weights, "format": "int-quantized"}
+    quant.ignore = []
+    quant.packed_modules_mapping = {}
+    quant.target_scheme_map = {"Linear": scheme}
     monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: True)
     text = SimpleNamespace(split_ngram_parts=128)
-    assert not native_ple._needs_ple_loader(text)
-    quant.target_scheme_map["re:.*ngram_embedding.*"] = {"weights": weights}
-    assert native_ple._needs_ple_loader(text)
-    assert native_ple._needs_ple_loader(SimpleNamespace(text_config=text))
+    prefix = "model.layers.12.ple"
+    table = f"{prefix}.ple_embedding.ngram_embedding"
+    assert not native_ple._needs_ple_loader(text, quant, prefix)
+    quant.target_scheme_map["re:.*other.ngram_embedding.*"] = scheme
+    assert not native_ple._needs_ple_loader(text, quant, prefix)
+    quant.target_scheme_map[r"re:.*\.ple_embedding\..*\.shard_\d+$"] = scheme
+    assert native_ple._needs_ple_loader(text, quant, prefix)
+    assert native_ple._needs_ple_loader(SimpleNamespace(text_config=text), quant, prefix)
+
+    # Both positional and keyword Core calls must use the constructor's
+    # configuration and exact layer path, even outside a global context.
+    from vllm.models.qwen4_exp.amd import ple_layer
+
+    class Layer(ple_layer.Qwen4ExpPLELayer):
+        pass
+
+    module = SimpleNamespace(
+        Qwen4ExpPLELayer=Layer, Qwen4ExpNGramEmbedding=ple_layer.Qwen4ExpNGramEmbedding,
+    )
+    monkeypatch.setattr(native_ple, "_shared_host", lambda _: None)
+    bound_tables = []
+
+    def bind(function, bindings):
+        if "Qwen4ExpNGramEmbedding" in bindings:
+            return lambda *args, **kw: bound_tables.append(bindings["Qwen4ExpNGramEmbedding"])
+        return function
+
+    monkeypatch.setattr(native_ple, "bind_native", bind)
+    native_ple._bind(module)
+    runtime = SimpleNamespace(quant_config=quant)
+    Layer(text, runtime, 12, 0, prefix)
+    Layer(text, vllm_config=runtime, prefix=prefix)
+    assert len(bound_tables) == 2 and bound_tables[0] is bound_tables[1]
+    method = ple.from_quant_config(quant, table, split_ngram_parts=128)
+    assert method.storage_dtype == torch.int8
+    quant.ignore = [f"{table}.shard_127"]
+    with pytest.raises(ValueError, match="same weight scheme"):
+        ple.from_quant_config(quant, table, split_ngram_parts=128)
+    quant.ignore = [r"re:.*\.shard_\d+$"]
+    assert not native_ple._needs_ple_loader(text, quant, prefix)
+    quant.ignore = []
     text.ple_embedding_dtype = "float8_e4m3fn"
-    assert not native_ple._needs_ple_loader(text)
+    assert not native_ple._needs_ple_loader(text, quant, prefix)
     text.ple_embedding_dtype = None
     monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: False)
-    assert not native_ple._needs_ple_loader(text)
+    assert not native_ple._needs_ple_loader(text, quant, prefix)
 
 
 @pytest.mark.parametrize("missing", [None, "row scales", "embedding rows"])
-def test_core_ple_loader_reentry(monkeypatch, int8_table, missing):
+@pytest.mark.parametrize("dtype", ["int8", None])
+def test_core_ple_loader_reentry(monkeypatch, int8_table, missing, dtype):
     from hcu_vllm_das.qwen4 import native_ple, ple_amd
 
     monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: True)
-    config = SimpleNamespace(ple_embedding_dtype="int8")
+    config = SimpleNamespace(ple_embedding_dtype=dtype, split_ngram_parts=2)
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: None)
 
     class Owner(torch.nn.Module):
         @native_ple._wrap_loader
@@ -302,6 +342,7 @@ def test_core_ple_loader_reentry(monkeypatch, int8_table, missing):
         groups.append([("ngram_embedding.shard_0.weight_scale", scales)])
     if missing is None:
         assert model.load_weights(iter(groups)) == "loaded"
+        assert model.load_weights(iter(reversed(groups))) == "loaded"
         assert torch.equal(model.table.ngram_embedding.weight, rows)
         assert torch.equal(model.table.ngram_embedding.weight_scale, scales)
     else:

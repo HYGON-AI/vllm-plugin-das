@@ -58,6 +58,14 @@ def test_bf16_qsa_reader_uses_native_only_on_supported_batches(
         core.assert_called_once_with(*args)
         vendor.assert_not_called()
 
+    # A previously selected reader must still respect rollback.
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    vendor.reset_mock()
+    core.reset_mock()
+    assert installed(*args) is out
+    core.assert_called_once_with(*args)
+    vendor.assert_not_called()
+
 
 @pytest.mark.parametrize("arch,expected", [
     ("gfx936", True), ("gfx938:sramecc+:xnack-", True), ("gfx946", False),

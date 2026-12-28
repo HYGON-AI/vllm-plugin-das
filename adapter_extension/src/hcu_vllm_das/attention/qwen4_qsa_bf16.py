@@ -11,6 +11,8 @@ import torch
 from vllm.models.qwen4_exp.amd import model as _core_model  # noqa: F401
 from vllm.models.qwen4_exp.amd.ops import qsa as ops
 
+from hcu_vllm_das.environment import optional_custom_ops_allowed
+
 _MIN_ROWS = 512
 
 
@@ -64,6 +66,7 @@ def install():
             and logical_indices.stride(-1) == block_table.stride(-1) == 1
             and token_to_req.stride(0) == 1
             and (out is None or (out.shape == q.shape and out.stride(-1) == 1))
+            and optional_custom_ops_allowed()
             and _supports_reader(q.device)
         ):
             reader = _load_native_reader() or core_reader
