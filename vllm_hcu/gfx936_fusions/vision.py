@@ -16,7 +16,7 @@ from vllm_hcu.patch.worker.op_opt._vision_rotary import (
 from vllm_hcu.platforms import envs as henvs
 
 from .aot import BinaryUnavailable
-from .model import Policy, _compile, _name, _source, eager
+from .model import Policy, _can_rewrite, _compile, _name, _source, eager
 
 
 _PREQUANT = contextvars.ContextVar("gfx936_vision_prequant", default=None)
@@ -44,8 +44,10 @@ def _use_prequant(input, packed):
 
 def _patch_int8_runtime(module):
     native = module.apply_int8_linear
+    if not _can_rewrite(native, "apply_int8_linear", module.__name__):
+        return False
     if getattr(native, "_gfx936_prequant_installed", False):
-        return
+        return True
     tree, lineno = _source(native)
     matches = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                and any(_name(t, "use_fused_input") for t in n.targets)]
@@ -57,6 +59,7 @@ def _patch_int8_runtime(module):
     # Schemes can hold an imported alias to the public function.
     native.__code__ = replacement.__code__
     native._gfx936_prequant_installed = True
+    return True
 
 
 def _mlp_layers(mlp):
@@ -242,8 +245,7 @@ class Vision:
         native = inspect.unwrap(attention_cls.forward)
         if getattr(native, "_gfx936_rope_installed", False):
             return
-        if not inspect.isfunction(native) or native.__closure__:
-            # Recompiling a standalone function cannot preserve closure cells.
+        if not _can_rewrite(native, "forward", attention_cls.__module__):
             return
         tree, lineno = _source(native)
         branches = [n for n in ast.walk(tree) if isinstance(n, ast.If)
@@ -292,5 +294,7 @@ def install(module, model, audit):
     activation = importlib.import_module("vllm.model_executor.layers.activation")
     policy = Policy("vision", audit)
     policy.verify((module, int8, vision, rope, activation))
-    _patch_int8_runtime(int8)
+    if not _patch_int8_runtime(int8):
+        # Do not pass packed inputs to a customized linear implementation.
+        return
     Vision(policy, model.config.vision_config.hidden_act).install_vision(model.visual.blocks[0])

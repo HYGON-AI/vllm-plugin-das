@@ -101,21 +101,31 @@ class Policy:
         self.audit.observe(kind, rows, variant)
 
 
+def _can_rewrite(fn, name, module_name):
+    # File hashes cannot identify runtime decorators. Recompiling a wrapper
+    # would either drop its behavior or use the wrong globals/closure.
+    return (inspect.isfunction(fn) and not hasattr(fn, "__wrapped__")
+            and not fn.__closure__ and fn.__code__.co_name == name
+            and fn.__globals__.get("__name__") == module_name)
+
+
 def _source(fn):
-    lines, lineno = inspect.getsourcelines(fn)
+    # Read the exact code object, never inspect's implicitly unwrapped target.
+    lines, lineno = inspect.getsourcelines(fn.__code__)
     tree = ast.parse(dedent("".join(lines)))
     tree.body[0].decorator_list.clear()
     return tree, lineno
 
 
 def _compile(fn, tree, lineno, bindings):
-    fn.__globals__.update(bindings)
     ast.increment_lineno(ast.fix_missing_locations(tree), lineno - 1)
     scope = {}
     future = fn.__code__.co_flags & __future__.annotations.compiler_flag
     exec(compile(tree, fn.__code__.co_filename, "exec", flags=future, dont_inherit=True),
          fn.__globals__, scope)
-    return functools.update_wrapper(scope[tree.body[0].name], fn)
+    replacement = functools.update_wrapper(scope[tree.body[0].name], fn)
+    fn.__globals__.update(bindings)
+    return replacement
 
 
 def _name(value, name):

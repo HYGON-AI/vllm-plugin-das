@@ -13,7 +13,7 @@ from vllm_hcu.platforms import envs as henvs
 
 from . import _warn_incompatible, verified_policy
 from ..aot import BinaryUnavailable, binary_kernel
-from ..model import Policy, _compile, _name, _source, eager
+from ..model import Policy, _can_rewrite, _compile, _name, _source, eager
 
 
 _ROUTED = contextvars.ContextVar("gfx936_moe_routed", default=None)
@@ -42,6 +42,14 @@ class Reduction:
     def install_moe(self, runner, aiter_module):
         native = runner.forward
         reducer = aiter_module.triton_moe_sum
+        marlin = getattr(aiter_module, "fused_experts_impl_marlin", None)
+        # Deferring the sum is safe only when the runner and AITER agree on
+        # when its output becomes valid. Check both before publishing any hook.
+        if (not _can_rewrite(native, "forward", runner.__module__)
+                or not _can_rewrite(reducer, "triton_moe_sum", "aiter.ops.triton.fused_moe")
+                or (marlin is not None and not _can_rewrite(
+                    marlin, "fused_experts_impl_marlin", aiter_module.__name__))):
+            return
         tree, lineno = _source(native)
         hooks = self
 
@@ -103,7 +111,9 @@ class Reduction:
         def forward(layer, hidden_states, *args, **kwargs):
             # The eager policy uses concrete row bins and a Python scope.
             # During fullgraph tracing retain the original MoE custom-op path.
-            if torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled():
+            if (torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled()
+                    or aiter_module.triton_moe_sum is not maybe_reduce
+                    or getattr(aiter_module, "fused_experts_impl_marlin", None) is not marlin):
                 return native(layer, hidden_states, *args, **kwargs)
             rows = hidden_states.size(0)
             cfg = hooks.policy.config("moe_sum_add", rows)

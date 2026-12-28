@@ -14,6 +14,41 @@ import torch
 from tests.fixtures.gfx936 import load_provider, stub_fusion_binaries
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_int8_runtime_preserves_entry_and_imported_alias(monkeypatch, wrapped):
+    stub_fusion_binaries(monkeypatch)
+    vision = load_provider(monkeypatch, "vision")
+    monkeypatch.setitem(globals(), "_gfx936_vision_use_prequant", None)
+
+    def apply_int8_linear(input, x_and_scale_quanted=None):
+        use_fused_input = False
+        return input + int(use_fused_input)
+
+    alias = apply_int8_linear
+    module = SimpleNamespace(__name__=__name__, apply_int8_linear=alias)
+    if wrapped:
+        # A module-level decorator can have no closure at all.
+        @functools.wraps(alias)
+        def proxy(x, original=alias):
+            return original(x) + 7
+
+        module.apply_int8_linear = proxy
+    entry = module.apply_int8_linear
+    original_code = entry.__code__
+    for _ in range(2):
+        assert vision._patch_int8_runtime(module) is not wrapped
+        assert module.apply_int8_linear is entry
+        assert entry(2) == (9 if wrapped else 2)
+        assert alias(2) == 2
+    if wrapped:
+        assert entry.__code__ is original_code
+        assert globals()["_gfx936_vision_use_prequant"] is None
+        assert not hasattr(entry, "_gfx936_prequant_installed")
+    else:
+        assert alias.__code__ is not original_code
+        assert globals()["_gfx936_vision_use_prequant"] is vision._use_prequant
+
+
 def test_dynamic_fullgraph_matches_native_block(monkeypatch):
     stub_fusion_binaries(monkeypatch)
     vision = load_provider(monkeypatch, "vision")

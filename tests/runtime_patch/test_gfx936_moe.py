@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the AITER import guard and chunk ownership without HCU binaries."""
 
+import functools
 import hashlib
 import importlib
 import json
@@ -8,7 +9,7 @@ import os
 from pathlib import Path
 import sys
 import weakref
-from types import ModuleType, SimpleNamespace
+from types import FunctionType, ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -41,7 +42,62 @@ def fused_experts_impl_marlin(chunks, down):
         invoke_fused_moe_kernel_marlin(intermediate_cache2,
                                 curr_a2_scale,
                                 is_bottom = True)
+    return 3
 """
+
+
+def _wrap(original, scope):
+    if scope == "same_name":
+        def triton_moe_sum(*args, fn=original, **kwargs):
+            return fn(*args, **kwargs) + 7
+
+        return triton_moe_sum
+    if scope == "closure":
+        def triton_moe_sum(*args, **kwargs):
+            return original(*args, **kwargs) + 7
+
+        return triton_moe_sum
+    if scope == "proxy":
+        def proxy(*args, fn=original, **kwargs):
+            return fn(*args, **kwargs) + 7
+
+        return proxy
+
+    def increment(*args, **kwargs):
+        return original(*args, **kwargs) + 7
+
+    # wraps copies the original's module name even for an external decorator.
+    namespace = original.__globals__ if scope == "same" else {}
+    proxy = FunctionType(increment.__code__, namespace, closure=increment.__closure__)
+    return functools.wraps(original)(proxy)
+
+
+def chunk(n):
+    return SimpleNamespace(shape=(n, 8, 1024), dtype=torch.bfloat16,
+                           device="meta", is_cuda=True, is_contiguous=lambda: True,
+                           numel=lambda: n * 8 * 1024)
+
+
+@pytest.fixture
+def marlin_policy(monkeypatch, tmp_path):
+    policy = json.loads(moe._POLICY_PATH.read_text())
+    policy["aiter_sha256"] = hashlib.sha256(_MARLIN.encode()).hexdigest()
+    monkeypatch.setattr(moe, "_POLICY_PATH", tmp_path / "moe.json")
+    moe._POLICY_PATH.write_text(json.dumps(policy))
+    return policy
+
+
+@pytest.fixture
+def marlin(tmp_path, marlin_policy):
+    module = ModuleType("aiter.fused_moe_c")
+    source = tmp_path / "marlin.py"
+    source.write_bytes(_MARLIN.encode())
+    module.__file__ = str(source)
+    exec(compile(_MARLIN, str(source), "exec"), vars(module))
+    module.weights = (SimpleNamespace(shape=(256, 1024, 1024)),
+                      SimpleNamespace(shape=(256, 2048, 256)))
+    module.moe_c_silu_and_mul = lambda _: "native"
+    return module
 
 
 @pytest.fixture
@@ -59,14 +115,11 @@ def runtime(monkeypatch):
 
 
 @pytest.mark.parametrize("matched", [False, True])
+@pytest.mark.usefixtures("marlin_policy")
 def test_aiter_import_and_model_construction(monkeypatch, tmp_path, caplog, runtime, matched):
     dispatch, _, reduction = runtime
     source = tmp_path / "fused_moe_c.py"
-    source.write_text(_MARLIN if matched else "# incompatible implementation\n")
-    policy = json.loads(moe._POLICY_PATH.read_text())
-    policy["aiter_sha256"] = hashlib.sha256(_MARLIN.encode()).hexdigest()
-    monkeypatch.setattr(moe, "_POLICY_PATH", tmp_path / "moe.json")
-    moe._POLICY_PATH.write_text(json.dumps(policy))
+    source.write_bytes(_MARLIN.encode() if matched else b"# incompatible implementation\n")
     package = ModuleType("aiter")
     package.__path__ = [str(tmp_path)]
     monkeypatch.setitem(sys.modules, "aiter", package)
@@ -108,15 +161,12 @@ def test_aiter_import_and_model_construction(monkeypatch, tmp_path, caplog, runt
 
 
 @pytest.mark.parametrize("failure", [None, "mkdir", "marker", "routes"])
-def test_optional_audit_and_same_process_retry(monkeypatch, tmp_path, runtime, caplog, failure):
+def test_optional_audit_and_same_process_retry(
+    monkeypatch, tmp_path, runtime, caplog, failure, marlin, marlin_policy
+):
     dispatch, _, _ = runtime
-    module = ModuleType("aiter.fused_moe_c")
-    source = tmp_path / "marlin.py"
-    source.write_text(_MARLIN)
-    exec(compile(_MARLIN, str(source), "exec"), vars(module))
+    module = marlin
     original = module.fused_experts_impl_marlin
-    policy = json.loads(moe._POLICY_PATH.read_text())
-    monkeypatch.setattr(dispatch, "verified_policy", lambda mod: policy)
     folder = tmp_path / "nested" / "audit"
     monkeypatch.setenv("VLLM_HCU_GFX936_MOE_AUDIT", str(folder))
     monkeypatch.delenv("VLLM_HCU_GFX936_AUDIT_AFTER", raising=False)
@@ -159,7 +209,7 @@ def test_optional_audit_and_same_process_retry(monkeypatch, tmp_path, runtime, c
     assert calls == [module]
     assert registry.get("test.audit").status is PatchStatus.APPLIED
     if failure is None:
-        assert json.loads(marker.read_text())["cells"] == len(policy["cells"])
+        assert json.loads(marker.read_text())["cells"] == len(marlin_policy["cells"])
         assert len(routes.read_text().splitlines()) == 2
         bridge.stream.close()
     else:
@@ -167,19 +217,39 @@ def test_optional_audit_and_same_process_retry(monkeypatch, tmp_path, runtime, c
         assert caplog.text.count("Disabling gfx936 MoE audit") == 1
 
 
+@pytest.mark.parametrize("scope", [None, "same", "external"])
+def test_marlin_preserves_preinstalled_wrapper(monkeypatch, runtime, marlin, scope):
+    dispatch, _, _ = runtime
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setitem(sys.modules, marlin.__name__, marlin)
+    monkeypatch.setattr(dispatch, "fuse", lambda *args: ("fused", 1))
+    if scope:
+        marlin.fused_experts_impl_marlin = _wrap(marlin.fused_experts_impl_marlin, scope)
+    entry = marlin.fused_experts_impl_marlin
+    registry = PatchRegistry()
+    coordinator = ExactImportCoordinator(registry=registry)
+    coordinator.register_callback("test.bridge", marlin.__name__, dispatch.install)
+    routes = []
+    result = marlin.fused_experts_impl_marlin(
+        [chunk(512), chunk(1024)], lambda q, scale, is_bottom: routes.append(q)
+    )
+    assert result == (10 if scope else 3)
+    assert routes == ["native" if scope else "fused"] * 2
+    if scope:
+        assert registry.get("test.bridge").status is PatchStatus.SKIPPED
+        assert marlin.fused_experts_impl_marlin is entry
+        assert not hasattr(entry, dispatch._DISPATCH_NAME)
+        assert not hasattr(marlin, dispatch._DISPATCH_NAME)
+        assert dispatch._DISPATCH_NAME not in entry.__globals__
+    else:
+        assert registry.get("test.bridge").status is PatchStatus.APPLIED
+
+
 @pytest.mark.parametrize("tokens", [32768, 65536])
-def test_chunk_lifetime_and_quantizer_boundary(monkeypatch, tmp_path, runtime, tokens):
+def test_chunk_lifetime_and_quantizer_boundary(monkeypatch, marlin, marlin_policy, runtime, tokens):
     dispatch, epilogue, _ = runtime
-    source = tmp_path / "marlin.py"
-    source.write_text(_MARLIN)
-    scope = {
-        "weights": (SimpleNamespace(shape=(256, 1024, 1024)),
-                    SimpleNamespace(shape=(256, 2048, 256))),
-        "moe_c_silu_and_mul": lambda _: "native",
-        dispatch._DISPATCH_NAME: dispatch.Dispatch(json.loads(moe._POLICY_PATH.read_text())),
-    }
-    exec(compile(_MARLIN, str(source), "exec"), scope)
-    run = dispatch.rewrite(scope["fused_experts_impl_marlin"], scope)
+    setattr(marlin, dispatch._DISPATCH_NAME, dispatch.Dispatch(marlin_policy))
+    run = dispatch.rewrite(marlin.fused_experts_impl_marlin, vars(marlin))
     refs, calls = [], []
 
     class Kernel:
@@ -192,11 +262,6 @@ def test_chunk_lifetime_and_quantizer_boundary(monkeypatch, tmp_path, runtime, t
             return launch
 
     monkeypatch.setattr(epilogue, "_swiglu_int8", Kernel())
-
-    def chunk(n):
-        return SimpleNamespace(shape=(n, 8, 1024), dtype=torch.bfloat16,
-                               device="meta", is_cuda=True, is_contiguous=lambda: True,
-                               numel=lambda: n * 8 * 1024)
 
     def down(quant, scale, is_bottom):
         assert is_bottom
@@ -258,13 +323,15 @@ def test_optional_reduction_import(monkeypatch, runtime, caplog, missing):
         moe._warn_incompatible.cache_clear()
 
 
-def test_master_off_does_not_defer_or_fuse_reduction(monkeypatch, runtime):
+@pytest.fixture
+def reduction_case(monkeypatch, runtime, marlin):
     _, _, reduction = runtime
+    monkeypatch.delenv("VLLM_HCU_GFX936_FUSION_AUDIT", raising=False)
     monkeypatch.setitem(globals(), "_gfx936_moe_final_sum", None)
     monkeypatch.setattr(reduction, "eager", lambda x: True)
     calls = []
 
-    def reduce(source, output, scale=1.0):
+    def triton_moe_sum(source, output, scale=1.0, calls=calls):
         calls.append("native")
         return output.fill_(2.)
 
@@ -288,12 +355,73 @@ def test_master_off_does_not_defer_or_fuse_reduction(monkeypatch, runtime):
 
     runner = Runner()
     runner.after_reduce = lambda: None
-    runner.aiter = SimpleNamespace(triton_moe_sum=reduce)
-    runner.partial = torch.empty(512, 8, 2048, dtype=torch.bfloat16)
-    runner.out = torch.empty(512, 2048, dtype=torch.bfloat16)
-    policy = SimpleNamespace(config=lambda *args: {"rows": 512}, observe=lambda *args: None)
+    runner.aiter = marlin
+    # AITER re-exports this function from its Triton module.
+    marlin.triton_moe_sum = FunctionType(
+        triton_moe_sum.__code__,
+        {"__name__": "aiter.ops.triton.fused_moe", "__builtins__": __builtins__},
+        argdefs=triton_moe_sum.__defaults__,
+    )
+    runner.partial = torch.empty(1024, 8, 2048, dtype=torch.bfloat16)
+    runner.out = torch.empty(1024, 2048, dtype=torch.bfloat16)
+    policy = model.Policy("moe_reduction", model._Audit())
     monkeypatch.setattr(reduction, "moe_sum_add", fused)
-    reduction.Reduction(policy).install_moe(Runner, runner.aiter)
+    return runner, calls, reduction.Reduction(policy)
+
+
+@pytest.mark.parametrize("target,scope", [
+    (name, scope)
+    for name in ("forward", "triton_moe_sum", "fused_experts_impl_marlin")
+    for scope in ("same", "external")
+] + [("triton_moe_sum", "closure"), ("triton_moe_sum", "same_name"),
+     ("forward", "proxy"), (None, None)])
+def test_reduction_preserves_preinstalled_wrapper(monkeypatch, reduction_case, target, scope):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    runner, calls, hooks = reduction_case
+    if target:
+        owner = type(runner) if target == "forward" else runner.aiter
+        setattr(owner, target, _wrap(getattr(owner, target), scope))
+    forward = type(runner).forward
+    reducer = runner.aiter.triton_moe_sum
+    hooks.install_moe(type(runner), runner.aiter)
+    for rows in (1024, 512):
+        runner.partial, runner.out = runner.partial[:rows], runner.out[:rows]
+        result = runner.forward(torch.ones_like(runner.out))
+        assert torch.all(result == (10 if target in ("forward", "triton_moe_sum") else 3))
+    if not target:
+        assert calls == ["fused", "native"]
+        return
+    assert calls == ["native", "native"]
+    assert type(runner).forward is forward
+    assert runner.aiter.triton_moe_sum is reducer
+    assert globals()["_gfx936_moe_final_sum"] is None
+    assert forward.__globals__.get("_gfx936_moe_final_sum") is None
+
+
+@pytest.mark.parametrize("target", ["triton_moe_sum", "fused_experts_impl_marlin"])
+def test_late_aiter_wrapper_disables_deferral_until_removed(
+    monkeypatch, runtime, reduction_case, target
+):
+    dispatch, _, _ = runtime
+    runner, calls, hooks = reduction_case
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    dispatch.install(runner.aiter)
+    hooks.install_moe(type(runner), runner.aiter)
+    x = torch.ones_like(runner.out)
+    assert torch.all(runner.forward(x) == 3)
+    with monkeypatch.context() as changes:
+        changes.setattr(runner.aiter, target, _wrap(getattr(runner.aiter, target), "external"))
+        # A wrapper can read the reduction output before the shared add.
+        runner.out.fill_(float("nan"))
+        changes.setattr(runner, "after_reduce", lambda: calls.append(runner.out[0, 0].item()))
+        assert torch.all(runner.forward(x) == (10 if target == "triton_moe_sum" else 3))
+    assert torch.all(runner.forward(x) == 3)
+    assert calls == ["fused", "native", 2., "fused"]
+
+
+def test_master_off_does_not_defer_or_fuse_reduction(monkeypatch, reduction_case):
+    runner, calls, hooks = reduction_case
+    hooks.install_moe(type(runner), runner.aiter)
     for master in ("1", "0", "1"):
         monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
         assert torch.all(runner.forward(torch.ones_like(runner.out)) == 3)

@@ -17,6 +17,7 @@ from vllm_hcu.platforms import envs as henvs
 
 from . import verified_policy
 from ..aot import BinaryUnavailable
+from ..model import _can_rewrite
 from .epilogue import Schedule, TOP_K, fuse, native_quant_backend
 
 
@@ -116,7 +117,9 @@ class Dispatch:
 
 def rewrite(original, namespace):
     """Replace the observed activation call and the two down-projection inputs."""
-    lines, first_line = inspect.getsourcelines(original)
+    if not _can_rewrite(original, "fused_experts_impl_marlin", namespace["__name__"]):
+        raise OptionalPatchUnavailable("Keeping the customized AITER Marlin entry")
+    lines, first_line = inspect.getsourcelines(original.__code__)
     source = "".join(lines)
     if (source.count(_ACTIVATION) != 1 or source.count(_DOWN) != 1
             or not source.startswith("def fused_experts_impl_marlin(")):

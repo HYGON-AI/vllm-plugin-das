@@ -10,7 +10,7 @@ from triton.language import constexpr
 from vllm_hcu.platforms import envs as henvs
 
 from .aot import BinaryUnavailable, binary_kernel
-from .model import Policy, _compile, _name, _source, eager
+from .model import Policy, _can_rewrite, _compile, _name, _source, eager
 
 
 @binary_kernel("5c2b55381ff5f50f2d032983414c45f16e1dd62ebaac0391a2bacff23b4e6bca")
@@ -58,6 +58,8 @@ class Gdn:
 
     def install_gdn(self, owner):
         native = owner._forward_core
+        if not _can_rewrite(native, "_forward_core", owner.__module__):
+            return
         tree, lineno = _source(native)
         cats = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                 and len(n.targets) == 1 and _name(n.targets[0], "core_attn_out_non_spec")
