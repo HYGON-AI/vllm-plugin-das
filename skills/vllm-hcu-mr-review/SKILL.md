@@ -7,6 +7,15 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 
 ## 0.36 评测与分组检查
 
+- 单机 IFB 分开检查默认通信和显式 `deepep_auto`。在专用 DP8 服务上从
+  Adapter 仓库执行 `python -m tools.vllm_ifb_probe --model "$MODEL" --dp 8 --rank 0`，
+  完成后改为 `--rank 7` 再测。短答正确且返回后长流仍有有效输出，两次快照
+  都要覆盖八个空闲引擎，只有指定 rank 分别新增一次 stop 和一次 length。
+  逐项核对实际通信后端和图回放。捕获时两种布局都被接纳，不能证明运行时发生切换。
+- GLM 图文分层核对渲染、视觉塔、首层输入和最终答案。按占位位置对照图像嵌入、
+  检查点文本嵌入和三轴 MRoPE。诊断钩子仅用于关闭前缀缓存的 eager 对照。
+  即使输入逐元素一致，仍需移除钩子，按原提示在默认图上分尺寸验收。
+
 - 图文验收先查实际权重索引、视觉处理器和引擎架构。GLM Loop 的 Rust
   处理器可复用 GLM5 Next，引擎仍应为 `GlmLoopForConditionalGeneration`。
   核对纯文本开关和用户显式覆盖均未被改写。检查 Rust 忽略的选项，
