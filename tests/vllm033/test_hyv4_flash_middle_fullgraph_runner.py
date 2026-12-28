@@ -55,7 +55,7 @@ def config():
         model_config=NS(
             enforce_eager=False,
             enable_prompt_embeds=False,
-            hf_text_config=NS(model_type="hy_v4_flash"),
+            hf_text_config=NS(model_type="hy_v4_flash", num_attention_heads=32),
             multimodal_config=None,
         ),
         parallel_config=parallel,
@@ -226,7 +226,7 @@ class RunnerTests(unittest.TestCase):
             ("enable_expert_parallel", True),
             ("enable_elastic_ep", True),
             ("use_sequence_parallel_moe", True),
-            ("tensor_parallel_size", 2),
+            ("tensor_parallel_size", 3),
             ("data_parallel_size", 2),
         ]:
             cfg = copy.deepcopy(self.cfg)
@@ -341,9 +341,13 @@ class RunnerTests(unittest.TestCase):
                 weight_block_size=[128, 128],
             )
             self.assertTrue(self.runner_api.is_qualified_config(fp8, breakable=False))
-        rejected = copy.deepcopy(self.cfg)
-        rejected.parallel_config.tensor_parallel_size = 2
-        self.assertFalse(self.runner_api.is_qualified_config(rejected, breakable=False))
+        candidate = copy.deepcopy(self.cfg)
+        candidate.parallel_config.tensor_parallel_size = 2
+        self.assertTrue(self.runner_api.is_qualified_config(candidate, breakable=False))
+        for heads in (0, -2, 31, True, "32"):
+            with self.subTest(heads=heads):
+                candidate.model_config.hf_text_config.num_attention_heads = heads
+                self.assertFalse(self.runner_api.is_qualified_config(candidate, breakable=False))
         self.assertFalse(self.runner_api.is_qualified_config(self.cfg, breakable=True))
 
 

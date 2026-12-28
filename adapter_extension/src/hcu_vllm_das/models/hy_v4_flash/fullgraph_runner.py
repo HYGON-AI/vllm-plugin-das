@@ -60,6 +60,7 @@ def is_qualified_config(cfg, *, breakable):
             cfg.compilation_config, cfg.speculative_config, cfg.cache_config
         )
         hisparse = _uses_hisparse_graph(cfg)
+        heads = getattr(model.hf_text_config, "num_attention_heads", None)
         if (not cfg.use_v2_model_runner or model.enforce_eager is not False
                 or model.enable_prompt_embeds
                 or model.hf_text_config.model_type != "hy_v4_flash"
@@ -67,7 +68,8 @@ def is_qualified_config(cfg, *, breakable):
                 or compilation.cudagraph_mode.name != "FULL_AND_PIECEWISE"
                 or type(parallel.tensor_parallel_size) is not int
                 or parallel.tensor_parallel_size <= 0
-                or getattr(model.hf_text_config, "num_attention_heads", 0) % parallel.tensor_parallel_size
+                or (heads is not None and (
+                    type(heads) is not int or heads <= 0 or heads % parallel.tensor_parallel_size))
                 or any(getattr(parallel, field) != 1 for field in (
                     "data_parallel_size", "pipeline_parallel_size",
                     "prefill_context_parallel_size", "decode_context_parallel_size"))

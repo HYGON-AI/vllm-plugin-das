@@ -57,7 +57,9 @@ def enabled(config):
         return False
     scheduler = getattr(config, 'scheduler_config', None)
     budget = getattr(scheduler, 'max_num_batched_tokens', None)
-    scheduled = getattr(scheduler, 'max_num_scheduled_tokens', budget)
+    scheduled = getattr(scheduler, 'max_num_scheduled_tokens', None)
+    if scheduled is None:
+        scheduled = budget
     draft = getattr(spec, 'draft_model_config', None)
     if (getattr(spec, 'method', None) != 'dfly'
             or getattr(spec, 'enforce_eager', None) is not False

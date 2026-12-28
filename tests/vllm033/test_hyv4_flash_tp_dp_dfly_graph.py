@@ -128,6 +128,12 @@ def test_target_budget_counts_bonus_and_keeps_the_draft_owner(monkeypatch, steps
     cfg.scheduler_config.max_num_batched_tokens = budget
     cfg.scheduler_config.max_num_scheduled_tokens = budget
     assert graph.enabled(cfg)
-    cfg.scheduler_config.max_num_scheduled_tokens -= 1
+    cfg.scheduler_config.max_num_scheduled_tokens = None
+    assert graph.enabled(cfg)
+    assert cfg.scheduler_config.max_num_scheduled_tokens is None
+    del cfg.scheduler_config.max_num_scheduled_tokens
+    assert graph.enabled(cfg)
+    assert not hasattr(cfg.scheduler_config, "max_num_scheduled_tokens")
+    cfg.scheduler_config.max_num_scheduled_tokens = budget - 1
     with pytest.raises(ValueError, match="capacity"):
         graph.enabled(cfg)

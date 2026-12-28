@@ -175,13 +175,16 @@ class FlashSparseImpl(CoreSinkImpl):
                 # the complete index width. Grouped HiSparse uses a separate ABI.
                 if arch == "gfx936":
                     self._hcu_small_head_counts = (4, 8)
-                self._hcu_window_device = torch.device("cuda", device)
-                if (arch == "gfx936" and self.kv_cache_dtype == "fp8_ds_mla"
-                        and self.num_heads in self._hcu_small_head_counts):
+                # Qualifying the worker alone does not select a window kernel.
+                # Larger local heads use the dedicated paths below, including
+                # their existing opt-outs. The concat copy stays independent.
+                small = self.num_heads in self._hcu_small_head_counts
+                if small or self._hcu_fp8_grouped_batch:
+                    self._hcu_window_device = torch.device("cuda", device)
+                    if fp8_fusions_enabled():
+                        self._hcu_small_head_device = self._hcu_window_device
+                if arch == "gfx936" and self.kv_cache_dtype == "fp8_ds_mla" and small:
                     self._hcu_query_concat_device = self._hcu_window_device
-                if fp8_fusions_enabled() and (
-                        self.num_heads in self._hcu_small_head_counts or self._hcu_fp8_grouped_batch):
-                    self._hcu_small_head_device = self._hcu_window_device
             self._hcu_query_concat_heads = self._hcu_small_head_counts
             if (arch == "gfx936" and properties.multi_processor_count == 80
                     and self.kv_cache_dtype == "fp8_ds_mla"
