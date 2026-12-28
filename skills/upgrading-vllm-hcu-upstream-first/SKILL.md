@@ -5,6 +5,17 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+## HCU naming and runtime decisions
+
+Use HCU in project identifiers, comments, tests, documentation, logs and review
+messages. Check consumers before removing a legacy symbol. Preserve external
+ABI names when required and record the compatibility constraint for review.
+
+Use capability checks and actual per-rank resources for runtime decisions.
+Record the driver and toolkit versions as evidence. Avoid exact version gates
+for allocator and cache sizing. Preserve explicit Core options and verify
+the master switch, default graph and long prompts on the installed packages.
+
 ## vLLM 0.36 release
 
 Start each new Plugin and Adapter change from the latest upstream `main`.
