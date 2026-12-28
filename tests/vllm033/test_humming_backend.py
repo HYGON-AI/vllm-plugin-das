@@ -160,26 +160,39 @@ def test_strict_requires_nonempty_registration(config, monkeypatch, wqb, cut):
         proj.bind_projections(core, config)
 
 
-@pytest.mark.parametrize("wqb", ["run", "0"])
-def test_hooks_only_full_batch(config, monkeypatch, wqb):
+@pytest.fixture
+def finalized_model(config, monkeypatch):
     class Method:
-        def process_weights_after_loading(self, layer):
-            return layer
+        def apply(self, *args):
+            return "native"
+
+        apply_prequantized = apply
 
     class Attention:
-        pass
+        def _wq_b_proj(self, *args):
+            return "native"
 
     def linear():
-        return NS(quant_method=Method())
+        weight = torch.ones(32, 64, dtype=torch.int8).t()
+        return NS(quant_method=Method(), bias=None, weight=weight, weight_scale=torch.ones(32, 1),
+                  _hcu_int8_empty_state="ready", _hcu_int8_empty_witness=object())
 
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: True))
+    monkeypatch.setattr(proj.prefill_wqb, "_matches", lambda *_: True)
+    monkeypatch.setattr(proj.prefill_wqb, "_K", 64)
+    monkeypatch.setattr(proj.prefill_wqb, "_N", 32)
+    for name in proj._SPEC:
+        monkeypatch.setitem(proj._SPEC, name, (32, 64, 34))
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.quantization.v41_int8_consumer",
+                        NS(native_channel_int8_consumer=lambda *a, **kw: True))
     monkeypatch.setitem(sys.modules, "hcu_vllm_das.int8_wq_b", NS(HcuDSV41Int8LinearMethod=Method))
     monkeypatch.setitem(sys.modules, "hcu_vllm_das.fp4_indexer", NS(Fp4LayerSplitPcpAttention=Attention))
     monkeypatch.setitem(sys.modules, "vllm", NS(_custom_ops=NS(scaled_int8_quant=Mock())))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(h, "probe_projections", lambda: (Mock(), Mock()))
-    if wqb == "0":
-        monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", "humming")
-        monkeypatch.setenv("HCU_DSV41_PREFILL_HUMMING_WQB", wqb)
+    def pack(weight):
+        return weight.view(torch.int32).view(1, 1, 2, 64, 4)
+
+    monkeypatch.setattr(h, "probe_projections", lambda: (pack, Mock()))
     core = model()
     for dec in core.layers:
         dec.attn = Attention()
@@ -187,15 +200,85 @@ def test_hooks_only_full_batch(config, monkeypatch, wqb):
         dec.attn.wo_b = linear()
         dec.attn.indexer = NS(wq_b=linear())
         dec.ffn = NS(shared_experts=NS(gate_up_proj=linear(), down_proj=linear()))
+    return core
+
+
+@pytest.mark.parametrize("wqb", ["run", "0"])
+def test_hooks_only_full_batch(config, monkeypatch, wqb, finalized_model):
+    core = finalized_model
+    if wqb == "0":
+        monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", "humming")
+        monkeypatch.setenv("HCU_DSV41_PREFILL_HUMMING_WQB", wqb)
     proj.bind_projections(core, config)
     counts = []
     for i, dec in enumerate(core.layers):
-        layers = [dec.attn.wq_b, dec.attn.wo_b, dec.attn.indexer.wq_b,
+        layers = [dec.attn.wo_b, dec.attn.indexer.wq_b,
                   dec.ffn.shared_experts.gate_up_proj, dec.ffn.shared_experts.down_proj]
-        counts.append(sum("process_weights_after_loading" in vars(l.quant_method) for l in layers))
+        counts.append(("_wq_b_proj" in vars(dec.attn)) + sum(
+            bool({"apply", "apply_prequantized"} & vars(layer.quant_method).keys()) for layer in layers))
     per_layer = 4 if wqb == "run" else 3
     assert counts == [per_layer + (i in (2, 8, 14)) for i in range(20)] + [0] * 20
     assert sum(counts) == (83 if wqb == "run" else 63)
+
+
+@pytest.mark.parametrize("name", ["wq_b", "wo_b"])
+@pytest.mark.parametrize("failure,mode,fatal", [
+    ("tuple", "auto", False), ("layout", "auto", False), ("oom", "auto", False),
+    ("assert", "auto", True), ("tuple", "humming", True), ("oom", "humming", True),
+])
+def test_projection_pack_failure(config, monkeypatch, finalized_model, name, failure, mode, fatal):
+    # Mark just the last eligible layer. The packer must never see CT storage.
+    attn = finalized_model.layers[19].attn
+    layer = getattr(attn, name)
+    layer.weight.fill_(7)
+    good, gemm = h.probe_projections()
+
+    def pack(w):
+        if w[0, 0] != 7:
+            return good(w)
+        w.zero_()
+        if failure == "assert":
+            raise AssertionError("pack failed")
+        if failure == "oom":
+            raise torch.OutOfMemoryError("pack OOM")
+        return (w,) if failure == "tuple" else w
+
+    monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", mode)
+    monkeypatch.setattr(h, "probe_projections", lambda: (pack, gemm))
+    group = NS(world_size=8, cpu_group=object())
+    monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_ep_group=lambda: group))
+    votes = []
+
+    def gather(peers, local, *, group):
+        votes.append(local)
+        peers[5] = local
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    if fatal:
+        with pytest.raises(RuntimeError, match=f"EP rank 5: .*layer 19 {name}:"):
+            proj.finalize_projections(finalized_model, config)
+    else:
+        proj.finalize_projections(finalized_model, config)
+        assert votes == [None]
+    assert len(votes) == 1 and torch.all(layer.weight == 7)
+    if name == "wq_b":
+        assert "_wq_b_proj" not in vars(attn)
+    else:
+        assert "apply" not in vars(layer.quant_method)
+
+
+def test_disabled_rank_still_receives_peer_error(config, monkeypatch):
+    monkeypatch.setenv("HCU_DSV41_HUMMING", "native")
+    group = NS(world_size=8, cpu_group=object())
+    monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_ep_group=lambda: group))
+
+    def gather(peers, local, *, group):
+        assert local is None
+        peers[5] = "layer 19 wo_b: AssertionError"
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with pytest.raises(RuntimeError, match="EP rank 5: layer 19 wo_b"):
+        proj.finalize_projections(None, config)
 
 
 @pytest.mark.parametrize("name", ["gate_up", "down", "wo_b", "indexer"])

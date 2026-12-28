@@ -128,21 +128,29 @@ def test_pack_keeps_ct_storage_until_commit(worker, monkeypatch, reason):
                w2_weight_scale=x.float())
     plan = Mock()
     monkeypatch.setattr(w4, "_humming_plan", plan)
-    pack = Mock(side_effect=lambda w: w.clone())
-    if reason == "local":
-        pack.side_effect = [x.clone(), RuntimeError("failed W2 pack")]
+    def pack(data):
+        data.fill_(42)
+        return data
+
+    def check(spec, data, scale, n, k, device):
+        scale.zero_()
+        if reason == "local" and k == 2304:
+            raise RuntimeError("failed W2 pack")
+
     if reason == "peer":
         def gather(received, local, *, group):
             received[:] = [local] * 8
             received[4] = ("auto", "failed W13 pack", True)
         monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
-    result = w4._prepare_humming(ep, (Mock(), Mock(), pack, Mock()), layer, "auto")
+    result = w4._prepare_humming(ep, (Mock(), Mock(), pack, check), layer, "auto")
     if reason == "success":
         assert result[0] is plan.return_value
     else:
         assert result is None
         plan.assert_not_called()
     assert torch.equal(layer.w13_weight_packed, saved) and torch.equal(layer.w2_weight_packed, saved)
+    assert torch.equal(layer.w13_weight_scale, saved.float())
+    assert torch.equal(layer.w2_weight_scale, saved.float())
 
 
 @pytest.mark.parametrize("mode,error,fallback", [
@@ -201,6 +209,52 @@ def test_replay_enters_every_rank(monkeypatch, live):
     assert kwargs["x_bf16"].shape[0] == live and kwargs["global_max_tokens"] == 4
     assert kwargs["routed_scale"] == 1 and kwargs["activation_limit"] == 10
     assert y[live:].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("descriptor,rows,live", [
+    (True, 4098, 4098), (True, 4082, 4082), (True, 4098, 0),
+    (False, 4098, 4098), (False, 4082, 4082), (False, 0, 0),
+])
+def test_humming_plan_splits_uneven_pcp8(monkeypatch, descriptor, rows, live):
+    # Exercise the provider's real Python forward, replacing only IPC and
+    # device launches. Two complete requests of 16383 and 16385 give
+    # [4082, 4098, ...] with the same two launches on all PCP8 ranks.
+    hip = pytest.importorskip("humming.ops.hip_megamoe")
+    spec = hip.MoESpec(8, 448, 6, 5120, 2304, 4096)
+    plan = object.__new__(hip.HummingMegaMoEPrefillPlan)
+    plan.spec, plan.device = spec, torch.device("meta")
+    maximum = Mock(return_value=4098)
+    plan.arena = NS(_closed=False, _prefill_graph_captured=False, cu_count=64,
+                    all_reduce_int64=maximum)
+    calls = []
+
+    def launch(q, scale, ids, weights, w13, w2, *, x_bf16, out, launch_cap, **kwargs):
+        n = x_bf16.shape[0]
+        assert x_bf16.shape == out.shape == (n, 5120)
+        assert ids.shape == weights.shape == (n, 6)
+        start = min(len(calls) * 4096, live)
+        assert x_bf16.storage_offset() == out.storage_offset() == start * 5120
+        assert ids.storage_offset() == weights.storage_offset() == start * 6
+        calls.append((launch_cap, n))
+
+    plan._run_single_chunk = launch
+    ctx = NS(batch_descriptor=NS(num_tokens=4098) if descriptor else None,
+             additional_kwargs={"hcu_dsv41_pcp_replay_live_rows": live})
+    monkeypatch.setattr(w4, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(w4, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    ex = object.__new__(w4._HummingExperts)
+    ex.buffer = plan
+    with torch.device("meta"):
+        ex.l1 = torch.empty(spec.w13_n32_shape, dtype=torch.int32), torch.empty(56, 4608)
+        ex.l2 = torch.empty(spec.w2_n32_shape, dtype=torch.int32), torch.empty(56, 5120)
+        x = torch.empty(rows, 5120, dtype=torch.bfloat16)
+        ex.run(torch.empty_like(x), x, torch.empty(rows, 6, dtype=torch.long), torch.empty(rows, 6))
+    assert calls == [(4096, min(live, 4096)), (2, max(0, live - 4096))]
+    if descriptor:
+        maximum.assert_not_called()
+    else:
+        maximum.assert_called_once_with(rows, op_is_max=True)
 
 
 def test_native_loader_after_failed_admission(worker, monkeypatch):

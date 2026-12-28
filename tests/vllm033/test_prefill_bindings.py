@@ -46,16 +46,18 @@ def model(monkeypatch):
 
 
 @pytest.mark.parametrize('cut', [0, 4, 20, 39])
-def test_pack_only_full_batch_layers(model, cut):
+def test_pack_only_full_batch_layers(model, cut, monkeypatch):
     cfg, _ = model
+    monkeypatch.setattr(wqb, '_matches', lambda *_: True)
+    monkeypatch.setattr(wqb, '_Projection', Mock())
     layers = [NS(attn=Attention()) for _ in range(40)]
     for layer in layers:
-        layer.attn.wq_b = NS(quant_method=Method())
+        layer.attn.wq_b = NS(quant_method=Method(), weight=NS(is_cuda=True, device='cuda:0'))
     core = NS(layers=layers, start_layer=0, end_layer=40,
               decoder_replay_layers=object(), decoder_replay_start=cut)
     wqb.bind(wqb.full_batch_layers(core), cfg, 'run')
     bound = [i for i, layer in enumerate(layers)
-             if 'process_weights_after_loading' in vars(layer.attn.wq_b.quant_method)]
+             if '_wq_b_proj' in vars(layer.attn)]
     assert bound == list(range(cut))
     assert len(core.layers) == 40
 
@@ -79,11 +81,11 @@ def test_wqb_finalizes_before_install_and_preserves_result(monkeypatch, model, e
     factory = Mock()
     monkeypatch.setattr(wqb, '_Projection', factory)
     monkeypatch.setattr(wqb, '_matches', lambda obj, device: obj.finalized and eligible)
-    for _ in range(2):
-        wqb.bind([NS(attn=attn), NS()], cfg, 'check')
-    assert '_wq_b_proj' not in vars(attn)
     assert method.process_weights_after_loading(layer=layer) is layer
     assert layer.finalized
+    assert '_wq_b_proj' not in vars(attn)
+    for _ in range(2):
+        wqb.bind([NS(attn=attn), NS()], cfg, 'check')
     if eligible:
         assert attn._wq_b_proj is factory.return_value
         factory.assert_called_once()
@@ -106,7 +108,7 @@ def test_no_registration_outside_eager_producer(model, reason):
         cfg.model_config.enforce_eager = False
     layers = [NS(attn=attn)]
     wqb.bind(layers, cfg, 'run')
-    assert 'process_weights_after_loading' not in vars(attn.wq_b.quant_method)
+    assert '_wq_b_proj' not in vars(attn)
 
 
 @pytest.mark.parametrize('offload', [NS(uva=NS(cpu_offload_gb=1)),
@@ -115,4 +117,4 @@ def test_skip_packing_offloaded_weights(model, offload):
     cfg, attn = model
     cfg.offload_config = offload
     wqb.bind([NS(attn=attn)], cfg, 'run')
-    assert 'process_weights_after_loading' not in vars(attn.wq_b.quant_method)
+    assert '_wq_b_proj' not in vars(attn)

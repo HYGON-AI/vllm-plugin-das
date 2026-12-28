@@ -221,8 +221,9 @@ class _HummingExperts(W4A8MegaExperts):
             output, x, ids, weights = trim_replay_moe_padding(ctx, output, x, ids, weights)
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Humming MegaMoE requires eager execution")
-        # Every rank enters, including empty ones. Without a descriptor the
-        # plan obtains the common maximum itself. The runner owns scaling.
+        # PrefillPlan.forward splits the common extent at spec.capacity, even
+        # for ranks with no rows in the last chunk. Without a descriptor the
+        # plan reduces the maximum itself. Never chunk by the local row count.
         self.buffer.forward(None, None, ids, weights, self.l1, self.l2,
                             x_bf16=x, out=output, routed_scale=1.0,
                             activation_limit=10.0, global_max_tokens=extent)
@@ -254,9 +255,9 @@ def _prepare_humming(ep, provider, layer, selection):
     spec, pool_cls, pack, check = provider
 
     def packed(weight, scale, n, k):
-        # Do not alias or modify the CT words before group agreement.
-        data = pack(weight.detach().contiguous())
-        sf = scale.detach().float().contiguous()
+        # Providers may write their inputs before a peer vetoes the pack.
+        data = pack(weight.detach().clone(memory_format=torch.contiguous_format))
+        sf = scale.detach().to(dtype=torch.float32, memory_format=torch.contiguous_format, copy=True)
         check(spec, data, sf, n, k, weight.device)
         return data, sf
 

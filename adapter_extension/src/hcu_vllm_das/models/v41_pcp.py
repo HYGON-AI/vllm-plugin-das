@@ -346,10 +346,7 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
 
             bind_shared_overlap(self.language_model)
             bind_wo_a(self.language_model.model.layers, quant_config)
-            if uses_pcp:
-                from ..dsv41.humming_projections import bind_projections
-
-                bind_projections(self.language_model.model, vllm_config)
+            self._hcu_finalize_projections = uses_pcp
             self._hcu_int8_lm_head = bind_vocab_head(
                 self.language_model.lm_head, quant_config, "language_model.lm_head",
             )
@@ -378,6 +375,11 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
 
     def process_weights_after_loading(self):
         super().process_weights_after_loading()
+        # All per-module CT transforms and MegaMoE collectives have finished.
+        if getattr(self, '_hcu_finalize_projections', False):
+            from ..dsv41.humming_projections import finalize_projections
+
+            finalize_projections(self.language_model.model, self._hcu_pcp_config)
         cfg = getattr(self, '_hcu_static_eplb_config', None)
         if cfg is None:
             return

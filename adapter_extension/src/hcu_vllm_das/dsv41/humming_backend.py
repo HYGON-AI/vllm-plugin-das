@@ -51,6 +51,30 @@ def _require_symbols(unit, names):
             raise ImportError(f"{unit} lacks {name}")
 
 
+def pack_projection(pack, weight, n, k):
+    # CT owns the transposed backing storage even after a successful install.
+    packed = pack(weight.detach().t().clone(memory_format=torch.contiguous_format))
+    if (not isinstance(packed, torch.Tensor) or packed.layout != torch.strided
+            or packed.shape != (k // 64, n // 32, 2, 64, 4)
+            or packed.device != weight.device or packed.dtype != torch.int32
+            or not packed.is_contiguous() or packed.is_neg()):
+        raise ValueError(f"Unexpected Humming N32 weight layout for N={n}, K={k}")
+    return packed
+
+
+def prepare_projection(name, index, strict, build):
+    """Only known, local packing failures can fall back without a group error."""
+    try:
+        return build()
+    except Exception as exc:
+        reason = f"layer {index} {name}: {type(exc).__name__}: {exc}"
+        if strict or not isinstance(exc, (ImportError, OSError, torch.OutOfMemoryError, TypeError, ValueError)):
+            raise RuntimeError(reason) from exc
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        _LOG.warning("Humming projection skipped on rank %d, keeping native: %s", rank, reason)
+        return None
+
+
 def probe_projections():
     from humming.ops.hip_w8a8 import hip_w8a8_gemm, pack_w8a8_n32
 

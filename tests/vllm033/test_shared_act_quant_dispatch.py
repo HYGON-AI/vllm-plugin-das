@@ -183,7 +183,7 @@ def test_humming_down_from_shared_forward(monkeypatch, rows):
         assert mlp.forward(x) is x
     pack = Mock(return_value=torch.empty(36, 160, 2, 64, 4, dtype=torch.int32, device="meta"))
     gemm = Mock(return_value=torch.empty_like(x))
-    proj._finalize(lambda _: None, down, "down", (pack, gemm), None, lambda: pages, "auto", down)
+    assert proj._install(down, "down", (pack, gemm), None, lambda: pages, "auto", 0)
     assert mlp.forward(x) is gemm.return_value
     quantize.assert_called_once_with(gate, 10.)
     gemm.assert_called_once()

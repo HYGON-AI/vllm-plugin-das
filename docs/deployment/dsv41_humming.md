@@ -56,7 +56,21 @@ export HCU_DSV41_HUMMING_MEGAMOE=auto
 - 本次覆盖 1214 Channel INT4 W4A8 的 Eager、TP1、PCP8、LayerSplit Mooncake 生产端，目标硬件为 gfx938、64 CU。加载前检查 Python 接口和 HIP 动态库符号。原生 DeepGEMM 仍为必需依赖。
 - 五个 W8A8 投影在 40 层中仅注册完整批次的前 20 层，Indexer 覆盖第 2、8、14 层。仅无缓存前缀的完整 Prefill 请求可用。即使指定 humming，未达行数下限、分块未完成、回放、捕图及输入不匹配时仍调用原实现。打包副本最多额外占用约 2290 MiB/卡，请留意 KV 容量。
 - MegaMoE 针对 EP8、448 个物理专家、Top-6、hidden 5120、intermediate 2304。8 卡先通过 CPU 组交换能力检查结果，随后在提交权重前再次统一检查打包结果。自动模式下，可恢复的打包失败使该层全组回退到 DeepGEMM。遇到未预期的校验异常（如 AssertionError、AttributeError），全组在投票后统一报错。保留框架路由、共享专家、外层缩放及 DSpark。Humming 使用容量 4096 的 PrefillPlan，空行也参与集合通信。
-- 启动日志中 Humming projections registered 表示已注册候选，hit 表示投影已实际调用。Humming MegaMoE ready 表示已选中 Humming，native DeepGEMM 或 pack fallback 表示原生路径。分布式配置冲突、原始权重损坏、IPC 初始化开始后的错误和执行中故障会抛出。请用 native 重启排查，避免单卡在通信中途切换后端。
+- 五个投影在模型级加载回调中打包，此时各层 CT 后处理和 MegaMoE 初始化均已完成。PCP8 的所有 EP 进程共同汇总一次投影错误，包括未安装 Humming、关闭投影或没有命中任何层的进程。自动模式遇到投影打包 OOM 或不兼容的返回布局时，仅该投影保留原生实现。严格模式下的打包失败和未预期异常会使全组报错。日志会标明 rank、层号和投影名。
+- 投影和 MegaMoE 给打包函数传入独立的连续权重副本。MegaMoE 的缩放系数也单独复制，避免打包或校验函数原地修改后污染原生回退。加载期间需要额外的临时显存。
+- 启动日志中 Humming projections installed 表示已安装的投影数，hit 表示投影已实际调用。Humming MegaMoE ready 表示已选中 Humming，native DeepGEMM 或 pack fallback 表示原生路径。分布式配置冲突、原始权重损坏、IPC 初始化开始后的错误和执行中故障会抛出。请用 native 重启排查，避免单卡在通信中途切换后端。
+
+## MegaMoE 不均匀分片
+
+上述 Humming 版本的 `HummingMegaMoEPrefillPlan.forward` 按全组行数上限分块，每块最多 4096 行。有批次描述时使用 `global_max_tokens`，没有描述时由 plan 归约各卡行数取最大值。两个长度为 16383 和 16385 的完整请求可以产生一张卡 4082 行、其余七张卡各 4098 行的分布。
+
+| 本卡有效行数 | 第一轮处理行数（上限 4096） | 第二轮处理行数（上限 2） |
+| --- | ---: | ---: |
+| 4098 | 4096 | 2 |
+| 4082 | 4082 | 0 |
+| 0（空回放） | 0 | 0 |
+
+在全组上限为 4098 时，上表三种情况均进入两轮。不要按本卡行数提前退出。回归用例 `test_humming_plan_splits_uneven_pcp8` 调用该版本的实际 Python 分块代码，用 meta 张量检查输入、路由和输出的切片长度与偏移，替换了 IPC 和单块设备计算。缺少对应 Humming 模块时该用例会跳过。
 
 ## 投影行数下限
 

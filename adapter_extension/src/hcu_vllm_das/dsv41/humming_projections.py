@@ -51,11 +51,7 @@ class _Projection:
         self.witness = layer._hcu_int8_empty_witness
         self.device = layer.weight.device
         self.version = prefill_wqb._version(layer.weight)
-        self.packed = pack(layer.weight.t())
-        if (self.packed.shape != (self.k // 64, self.n // 32, 2, 64, 4)
-                or self.packed.device != self.device or self.packed.dtype != torch.int32
-                or not self.packed.is_contiguous()):
-            raise RuntimeError(f"Unexpected Humming N32 layout for {name}")
+        self.packed = backend.pack_projection(pack, layer.weight, self.n, self.k)
         self.reported = False
 
     def apply(self, layer, x, bias=None):
@@ -107,14 +103,13 @@ class _Projection:
         return y
 
 
-def _finalize(original, target, name, provider, quant, pages, selection, layer):
+def _install(layer, name, provider, quant, pages, selection, index):
     from ..quantization.v41_int8_consumer import native_channel_int8_consumer
 
-    result = original(layer)
     n, k, _ = _SPEC[name]
     method = layer.quant_method
     attr = "apply_prequantized" if name == "down" else "apply"
-    if (layer is not target or layer.bias is not None or not layer.weight.is_cuda
+    if (layer.bias is not None or not layer.weight.is_cuda
             or layer.weight.shape != (k, n) or layer.weight.dtype != torch.int8
             or layer.weight.stride() != (1, k) or layer.weight_scale.shape not in ((n,), (n, 1))
             or layer.weight_scale.dtype != torch.float32 or layer.weight.is_neg()
@@ -122,17 +117,16 @@ def _finalize(original, target, name, provider, quant, pages, selection, layer):
             or getattr(layer, "_hcu_int8_empty_witness", None) is None
             or attr in vars(method) or not callable(getattr(method, attr, None))
             or not native_channel_int8_consumer(layer, allow_hcu_linear=True)):
-        backend.fallback(name, selection, "unsupported CT layout or consumer")
-        return result
-    try:
-        op = _Projection(name, layer, getattr(method, attr), provider, quant, pages)
-    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
-        backend.fallback(name, selection, exc)
-    else:
-        setattr(method, attr, getattr(op, attr))
-        if name == "down":
-            method._hcu_humming_large_down = op.allow_large_shared_input
-    return result
+        backend.fallback(name, selection, f"unsupported CT layout or consumer at layer {index}")
+        return False
+    op = backend.prepare_projection(name, index, selection == "humming", partial(
+        _Projection, name, layer, getattr(method, attr), provider, quant, pages))
+    if op is None:
+        return False
+    setattr(method, attr, getattr(op, attr))
+    if name == "down":
+        method._hcu_humming_large_down = op.allow_large_shared_input
+    return True
 
 
 def _targets(dec, index):
@@ -181,10 +175,28 @@ def bind_projections(model, cfg):
                         or "process_weights_after_loading" in vars(method)):
                     backend.fallback(name, selection, f"unsupported linear method at layer {index}")
                     continue
-                method.process_weights_after_loading = partial(
-                    _finalize, method.process_weights_after_loading, layer, name,
-                    provider, ops.scaled_int8_quant, active_prefill_pages, selection)
-                counts[name] = counts.get(name, 0) + 1
+                if _install(layer, name, provider, ops.scaled_int8_quant, active_prefill_pages, selection, index):
+                    counts[name] = counts.get(name, 0) + 1
     if strict and not any(counts.values()):
         raise RuntimeError("Humming projections required but no projections were registered")
-    _LOG.info("Humming projections registered for CT finalization: %s", counts)
+    _LOG.info("Humming projections installed after CT finalization: %s", counts)
+
+
+def finalize_projections(model, cfg):
+    """One common post-load vote, independent of local provider or hook count."""
+    if cfg.parallel_config.prefill_context_parallel_size != 8:
+        return bind_projections(model, cfg)
+    from vllm.distributed import get_ep_group
+
+    group = get_ep_group()
+    error = None
+    try:
+        bind_projections(model, cfg)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    errors = [None] * group.world_size
+    with torch.inference_mode(False):
+        torch.distributed.all_gather_object(errors, error, group=group.cpu_group)
+    for rank, reason in enumerate(errors):
+        if reason is not None:
+            raise RuntimeError(f"Humming projection load failed on EP rank {rank}: {reason}")

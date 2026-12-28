@@ -7,6 +7,8 @@ import logging
 
 import torch
 
+from . import humming_backend as backend
+
 _LOG = logging.getLogger("vllm." + __name__)
 _K, _N = 1280, 32768
 _MIN_ROWS = 512
@@ -53,12 +55,7 @@ class _Projection:
         self.witness = self.layer._hcu_int8_empty_witness
         self.version = _version(weight)
         self.device = weight.device
-        # CT has finalized [K,N] with stride (1,K). Transpose is a view.
-        self.packed = pack(weight.t())
-        if (self.packed.device != weight.device or self.packed.dtype != torch.int32
-                or not self.packed.is_contiguous()
-                or self.packed.shape != (_K // 64, _N // 32, 2, 64, 4)):
-            raise RuntimeError('Unexpected Humming N32 weight layout')
+        self.packed = backend.pack_projection(pack, weight, _N, _K)
         self.gemm, self.quantize = gemm, quantize
         self.matches, self.pages = matches, pages
         self.check = check
@@ -96,25 +93,6 @@ def _matches(layer, device):
             and not layer.weight.is_neg() and not layer.weight_scale.is_neg())
 
 
-def _finalize(original, attn, pack, gemm, quantize, pages, check, layer, *, strict=False):
-    result = original(layer)
-    if (layer is attn.wq_b and layer.weight.is_cuda
-            and '_wq_b_proj' not in vars(attn) and _matches(layer, layer.weight.device)):
-        try:
-            attn._wq_b_proj = _Projection(attn, pack, gemm, quantize, _matches, pages, check)
-        except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            if strict:
-                raise
-            _LOG.warning("Humming WQ-B pack failed, keeping native: %s", exc)
-    elif strict:
-        raise RuntimeError("Humming WQ-B requires finalized native CT weights")
-    else:
-        _LOG.info('DSV41_PREFILL_WQB skipped after CT finalize layer=%s kernel=%s',
-                  getattr(layer, 'prefix', '?'),
-                  type(getattr(getattr(layer, 'scheme', None), 'kernel', None)).__name__)
-    return result
-
-
 def full_batch_layers(model):
     """Keep the replay suffix native, including the KV-only boundary layer."""
     layers = model.layers
@@ -128,7 +106,7 @@ def full_batch_layers(model):
 
 
 def bind(layers, cfg, mode, *, provider=None, strict=False):
-    """Register only on the producer, before CT finalization and KV sizing."""
+    """Install only on the producer, after CT finalization and before KV sizing."""
     from ..dsa_prefill_pages import active_prefill_pages, is_layer_split_mooncake_producer
     from ..environment import optional_custom_ops_allowed
 
@@ -163,7 +141,7 @@ def bind(layers, cfg, mode, *, provider=None, strict=False):
         pack_w8a8_n32, hip_w8a8_gemm = provider
 
     count = 0
-    for decoder in layers:
+    for index, decoder in enumerate(layers):
         attn = getattr(decoder, 'attn', None)
         if type(attn) is not Fp4LayerSplitPcpAttention:
             continue
@@ -172,9 +150,17 @@ def bind(layers, cfg, mode, *, provider=None, strict=False):
                 or 'process_weights_after_loading' in vars(method)
                 or '_wq_b_proj' in vars(attn)):
             continue
-        method.process_weights_after_loading = partial(
-            _finalize, method.process_weights_after_loading, attn, pack_w8a8_n32,
-            hip_w8a8_gemm, ops.scaled_int8_quant, active_prefill_pages, mode == 'check', strict=strict)
+        layer = attn.wq_b
+        if not layer.weight.is_cuda or not _matches(layer, layer.weight.device):
+            if strict:
+                raise RuntimeError(f"layer {index} wq_b requires finalized native CT weights")
+            continue
+        op = backend.prepare_projection('wq_b', index, strict, partial(
+            _Projection, attn, pack_w8a8_n32, hip_w8a8_gemm, ops.scaled_int8_quant,
+            _matches, active_prefill_pages, mode == 'check'))
+        if op is None:
+            continue
+        attn._wq_b_proj = op
         count += 1
     _LOG.info('DSV41_PREFILL_WQB mode=%s eligible=%d extra_weight_limit=%d MiB arch=%s cu=%d',
               mode, count, count * _K * _N // (1024 * 1024),
