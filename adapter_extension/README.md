@@ -35,20 +35,19 @@ The kernel page is 64
 tokens. It neither copies nor replaces the official Flash forward method and
 does not require private HCU hooks in the Core.
 
-## GLM-5.4 FP8 Decode on gfx938
+## GLM-5.4 on gfx938
 
-When `hipcc` supports gfx938, building a wheel or running
-`python3 -m pip install --no-build-isolation --no-deps -e ./adapter_extension`
-from the repository root compiles the bundled FP8 Decode HIP sources. Use DTK
-26.10 for the validated build. The native wheel is platform-specific. A build
-without a compatible compiler still supports the Python-only parts of the plugin.
+On the GLM-5.4 branch, installation builds C4, FP8 Decode and all four IPC
+libraries by default. Use DTK 26.10. If hipcc is missing or cannot target
+gfx938, installation fails. CPU-only packaging tests may explicitly set
+`HCU_REQUIRE_GLM54_GFX938=0` to allow a Python-only build without a compiler.
 
 For a gfx938 release, require a working compiler and test the resulting
 platform wheel in a new virtual environment before publishing. From the
 repository root with an empty dist directory, run
 
 ```bash
-HCU_REQUIRE_GLM54_GFX938=1 bash .github/scripts/build_hcu_wheel.sh
+bash .github/scripts/build_hcu_wheel.sh
 bash .github/scripts/check_glm54_wheel.sh dist/*.whl
 ```
 

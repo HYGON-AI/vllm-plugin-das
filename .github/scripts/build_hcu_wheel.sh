@@ -4,7 +4,7 @@
 
 # 组件编译入口（v0.33 adapter extension），本地与 CI 共用。
 # 产物：dist/hcu_vllm_das_plugin-<version>[+hcu.<YYMMDDHHMM>.g<commit6>[.dirty]]-*.whl
-# Set HCU_REQUIRE_GLM54_GFX938=1 for the DTK platform wheel.
+# GLM-5.4 builds require gfx938 by default.
 set -euo pipefail
 
 usage() {

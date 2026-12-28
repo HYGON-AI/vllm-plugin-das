@@ -16,7 +16,7 @@ def packaged_path() -> Path:
 def load_packaged() -> ctypes.CDLL:
     path = packaged_path()
     hint = ("Install the gfx938 hcu-vllm-das-plugin wheel containing GLM54 C4 "
-            "or build adapter_extension with HCU_REQUIRE_GLM54_GFX938=1.")
+            "or build adapter_extension with a gfx938-capable HIP compiler.")
     if not path.is_file():
         raise FileNotFoundError(f"Missing {path}. {hint}")
     try:

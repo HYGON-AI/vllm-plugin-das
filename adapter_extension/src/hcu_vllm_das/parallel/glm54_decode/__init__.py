@@ -15,7 +15,7 @@ def load_library() -> ctypes.CDLL:
     """Resolve all required exports before the first kernel launch."""
     path = _path()
     hint = ("Install a gfx938 wheel of hcu-vllm-das-plugin or rebuild "
-            "adapter_extension with HCU_REQUIRE_GLM54_GFX938=1 and DTK 26.10.")
+            "adapter_extension with DTK 26.10.")
     if not path.is_file():
         raise FileNotFoundError(f"Missing {path}. {hint}")
     if not path.stat().st_size:
