@@ -11,6 +11,8 @@ for profile in $variants; do
     python3 -B "$t/prepare.py" "$scratch/$profile" --source-only --variant "$profile"
 done
 python3 -B "$t/resident/build.py" "$scratch/kernels"
+python3 -B "$t/resident/build_headmajor.py" "$scratch/head"
+python3 -B "$t/resident/test_headmajor.py"
 ( cd "$t/topk"; python3 -B -m unittest -q test_single.py test_reproduce.py )
 ( cd "$t/mqa"; python3 -B -m unittest -q test_mqa.py )
 ( cd "$t/routing"; python3 -B -m unittest -q test_router28.py )

@@ -33,3 +33,16 @@ HIP_VISIBLE_DEVICES="$DEVICE" OMP_NUM_THREADS=1 python3 -B "$TOOLS/bench.py" "$W
 | `swa_base` → `swa_hot` | H64、D576、K512，合并相邻 K 分片的 wave 地址选择，调整重缩放分支概率提示 | 每个 wave 的读取顺序保持，vmcnt(2)、后续全等待与屏障均保留。复核 m0 和立即数的 LDS 偏移，确认没有加载到相邻片段。 |
 
 原实验中 `dsa_wait4`只改变了 H32 的 14 个等待立即数，`swa_hot` 在 H64 保持了 54 个静态屏障和 952 个静态 MMAC 指令。内核使用针对 gfx938 的内联汇编，编译器可能提示 m0 是保留寄存器，应核查构建日志与生成指令。位级对照只能确认测试覆盖范围内的行为。
+
+## H64 和 H32 按头连续写入与 Value 投影
+
+该微测对比同一组 `swa_hot` 和 `dsa_hot` 的两种输出布局。原布局按 token 连续，候选布局在同一个头内按 token 连续。两者输出的逻辑形状都是 [N,H,512]。分段计算时，跨头步长始终取完整张量的 N×512。候选不增加中间转置或拷贝。矩阵乘使用宽 256 的 Value 权重视图，跨头步长为 229376。
+
+沿用上方的环境和已编译的基线。在插件仓库根目录执行，提前设置同一张空闲卡和 FlashMLA 源码路径。专用表只服务于原始 gfx938 64CU 环境。脚本核验两套库和表的哈希，其他环境需要重新验证。
+
+```bash
+python3 -B "$TOOLS/build_headmajor.py" "$WORK/head" --flashmla "$FLASHMLA_SRC" --aicc "$(command -v aicc)"
+HIP_VISIBLE_DEVICES="$DEVICE" OMP_NUM_THREADS=1 ROCBLAS_TENSILE_GEMM_OVERRIDE_PATH="$(realpath "$TOOLS/../data/head.csv")" python3 -B "$TOOLS/bench_headmajor.py" "$WORK/head.json" "$WORK/kernels" "$WORK/head"
+```
+
+检查 `complete` 以及各组 `exact` 和 `guard`。两个 67 行的边界用例不计时。其余 14 组各用两种输入验证注意力结果、最大值、LSE、投影和哨兵，再做四轮预热，九轮随机顺序的配对测量，每次连续三次求均值。查看 `combined` 评估布局对整段计算的影响，`attention` 只包含注意力。这里使用合成输入和设备事件，不能替代真实客户端吞吐或精度验收。
