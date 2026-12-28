@@ -10,8 +10,9 @@ including the VL outer config. Non-Flash delegates the original input exactly on
 remote-code configs remain native-only; the selector never executes them twice.
 
 The existing eager V2 BF16 scope supports configuration and planner metadata.
-The FP8 graph uses the explicit connector and channel W4A8. The graph runner qualifies the actual worker device. Direct VllmConfig
-construction keeps Core's CUDA guard.
+The FP8 graph uses the explicit connector, channel W4A8 and DFly resident
+readers. The graph runner qualifies the actual worker device. Direct
+VllmConfig construction keeps Core's CUDA guard.
 
 The reviewed Core has three HiSparse-dependent sites: runner selection, the
 inline constraints, and late HMA validation. We require Core to select V2 while

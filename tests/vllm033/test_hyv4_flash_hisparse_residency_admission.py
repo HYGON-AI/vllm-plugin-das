@@ -55,6 +55,24 @@ class TestHiSparseResidencyAdmission(unittest.TestCase):
         stack.enter_context(patch.object(PLANNER, "check_health", return_value={}))
         self.check = PLANNER._make_residency_check(self.stock, ResolvedConfig)
 
+    def test_only_graph_resident_readers_require_dfly(self):
+        cfg = SimpleNamespace(
+            admitted=True, kv_transfer_config=object(), speculative_config=None,
+            max_model_len=131072, model_config=SimpleNamespace(original_max_model_len=131072),
+        )
+        with patch.object(PLANNER, "_host_bytes", return_value=1 << 30):
+            for final in (False, True):
+                with self.subTest(final=final):
+                    cfg.admitted = True
+                    with self.assertRaisesRegex(ValueError, "DFly"):
+                        PLANNER.validate_config_scope(cfg, final=final)
+                    cfg.admitted = False
+                    PLANNER.validate_config_scope(cfg, final=final)
+            cfg.admitted = True
+            cfg.speculative_config = dict(method="dfly", num_speculative_tokens=7,
+                                          enforce_eager=False, kv_cache_dtype="fp8_ds_mla")
+            PLANNER.validate_config_scope(cfg)
+
     def test_ordinary_and_unrelated_constructors_retain_stock_check(self):
         self.check(self.device, TARGET)
         with PLANNER.hisparse_residency_scope(SimpleNamespace(admitted=False)):

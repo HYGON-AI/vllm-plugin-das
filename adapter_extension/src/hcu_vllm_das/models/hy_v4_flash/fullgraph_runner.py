@@ -77,6 +77,8 @@ def is_qualified_config(cfg, *, breakable):
                 or type(parallel.disable_custom_all_reduce) is not bool
                 or cfg.lora_config is not None
                 or (cfg.kv_transfer_config is not None and not hisparse)
+                # Only the HiSparse graph binds resident readers through DFly reuse.
+                or (hisparse and spec is None)
                 or (spec is not None and (
                     spec.method != "dfly"
                     or type(spec.num_speculative_tokens) is not int

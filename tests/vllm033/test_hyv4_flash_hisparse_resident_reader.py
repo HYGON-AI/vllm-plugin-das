@@ -126,6 +126,13 @@ class TestResidentReader(unittest.TestCase):
         cfg.attention_config.hisparse_config = object()
         cfg.parallel_config.tensor_parallel_size = 8
         self.assertTrue(runner['_admits_hisparse_graph'](cfg))
+        cfg.speculative_config.num_speculative_tokens = 7
+        self.assertTrue(runner['_admits_hisparse_graph'](cfg))
+        spec = cfg.speculative_config
+        cfg.speculative_config = None
+        self.assertFalse(runner['is_qualified_config'](cfg, breakable=False))
+        self.assertFalse(runner['_admits_hisparse_graph'](cfg))
+        cfg.speculative_config = spec
         cfg.parallel_config.tensor_parallel_size = 0
         self.assertFalse(runner['is_qualified_config'](cfg, breakable=False))
         cfg.parallel_config.tensor_parallel_size = 4

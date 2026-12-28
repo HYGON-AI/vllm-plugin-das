@@ -257,6 +257,8 @@ def validate_config_scope(value, *, final=False) -> None:
     _host_bytes(value.kv_transfer_config)
     graph = _graph_requested(value, final=final)
     spec = value.speculative_config
+    if graph and spec is None:
+        raise ValueError("HiSparse FP8 graph requires DFly for resident KV readers")
     if final:
         if value.model_config.original_max_model_len == -1:
             raise ValueError("HiSparse planner does not admit auto-fit model length")
