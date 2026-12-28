@@ -26,11 +26,6 @@ def test_native_topology_and_transfer_keep_both_owners(monkeypatch, tp, pp, dp, 
         pipeline_parallel_size=pp, data_parallel_size=dp, data_parallel_size_local=dp)
     cfg.kv_transfer_config = KVTransferConfig(kv_connector='MooncakeConnector', kv_role=role)
     before = deepcopy(cfg)
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_PD', '1')
-    monkeypatch.delenv('HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD', raising=False)
-    with pytest.raises(ValueError):
-        runtime.validate_config(cfg)
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD', '1')
     runtime.validate_config(cfg)
     assert experimental_pd_enabled(cfg) and cfg == before
     cfg.parallel_config.prefill_context_parallel_size = 2

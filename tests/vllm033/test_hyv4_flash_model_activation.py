@@ -19,7 +19,6 @@ def run_child(code):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("HCU_ADAPTER_VLLM_REQUIRED_")}
     env.pop("HCU_VLLM_HY4_HISPARSE", None)
-    env.pop("HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH", None)
     env.update(HCU_ADAPTER_HOST="none", HIP_VISIBLE_DEVICES="",
                ROCR_VISIBLE_DEVICES="", CUDA_VISIBLE_DEVICES="")
     preamble = ("import sys;sys.path[:0]=" + repr([
@@ -47,16 +46,14 @@ assert not any(name == 'torch' or name.startswith('vllm') or
 
 
 @pytest.mark.parametrize("hisparse", ["0", "1"])
-@pytest.mark.parametrize("flag", ["HCU_VLLM_HY4_HISPARSE",
-                                  "HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH"])
-def test_graph_opt_in_qualifies_core_before_model_config(hisparse, flag):
+def test_hisparse_opt_in_qualifies_core_before_model_config(hisparse):
     run_child("""
 import importlib
 import os
 from importlib.metadata import EntryPoint
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionContext, activate_extensions
 
-flag = """ + repr(flag) + """
+flag = "HCU_VLLM_HY4_HISPARSE"
 os.environ[flag] = """ + repr(hisparse) + """
 m = importlib.import_module('hcu_vllm_das.hyv4_flash_model_activation')
 assert not m.extension_spec().capabilities
@@ -69,7 +66,7 @@ except ExtensionCommitError as e:
     assert os.environ[flag] == '1', e
     assert 'pinned vLLM 0.33.0' in str(e), e
 else:
-    assert os.environ[flag] == '0', 'Graph opt-in bypassed early Core qualification'
+    assert os.environ[flag] == '0', 'HiSparse opt-in bypassed early Core qualification'
     assert not report.capabilities
 
 assert m._publication is None

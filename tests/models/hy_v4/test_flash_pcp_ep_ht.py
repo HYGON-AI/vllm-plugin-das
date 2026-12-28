@@ -9,9 +9,7 @@ from unittest.mock import patch
 from test_flash_ht_prefill_graph import GRAPH, PD, configuration as ht_configuration, load
 
 
-PCP, COMBINED = load('pcp_runtime'), load('pcp_ep_ht_runtime')
-FLAGS = {name: '1' for name in (*GRAPH._FLAGS,
-    'HCU_HY4_FLASH_EXPERIMENTAL_PCP', COMBINED.FLAG)}
+PCP, COMBINED, HT = load('pcp_runtime'), load('pcp_ep_ht_runtime'), load('deepep_ht_runtime')
 
 
 def configuration():
@@ -19,7 +17,8 @@ def configuration():
     p = cfg.parallel_config
     p.tensor_parallel_size = p.data_parallel_size = p.data_parallel_size_local = 1
     p.prefill_context_parallel_size = 8
-    cfg.additional_config.update(hy4_flash_pcp=True, hy4_flash_pcp_ep_ht=True)
+    p.enable_expert_parallel = True
+    p.all2all_backend = 'deepep_high_throughput'
     hf = cfg.model_config.hf_text_config
     hf.hidden_size, hf.routed_expert_hidden_size = 3072, 1536
     hf.moe_intermediate_size, hf.n_routed_experts, hf.num_experts_per_tok = 1536, 512, 16
@@ -32,11 +31,6 @@ def configuration():
 
 
 class PCPHTComposition(unittest.TestCase):
-    def setUp(self):
-        context = patch.dict(os.environ, FLAGS, clear=True)
-        context.start()
-        self.addCleanup(context.stop)
-
     def test_pcp_and_pd_policies_share_one_eight_card_ht_configuration(self):
         cfg = configuration()
         before = deepcopy(cfg)
@@ -50,17 +44,13 @@ class PCPHTComposition(unittest.TestCase):
                 'deepep_high_throughput', 1, lambda: None))
         self.assertEqual(cfg, before)
 
-    def test_each_opt_in_is_required(self):
-        for name in FLAGS:
-            with self.subTest(flag=name), patch.dict(os.environ,
-                    {key: value for key, value in FLAGS.items() if key != name}, clear=True):
-                with self.assertRaises(ValueError):
-                    COMBINED.validate_config(configuration(), require_splitting=True)
-        for name in ('hy4_flash_pcp', COMBINED.KEY):
-            cfg = configuration()
-            cfg.additional_config[name] = False
-            with self.subTest(key=name), self.assertRaises(ValueError):
-                COMBINED.validate_config(cfg, require_splitting=True)
+    def test_official_parallel_flags_select_the_combined_path(self):
+        cfg = configuration()
+        self.assertTrue(PCP.requested(cfg) and COMBINED.requested(cfg))
+        cfg.parallel_config.enable_expert_parallel = False
+        self.assertFalse(COMBINED.requested(cfg))
+        with self.assertRaises(ValueError):
+            COMBINED.validate_config(cfg, require_splitting=True)
 
     def test_dp1_keeps_core_piecewise_and_still_splits_dynamic_moe(self):
         cfg = configuration()
@@ -112,6 +102,16 @@ class PCPHTComposition(unittest.TestCase):
             cfg.compilation_config.splitting_ops.remove(name)
             with self.subTest(name=name), self.assertRaises(ValueError):
                 PD.parallel_pd_enabled(cfg)
+
+    def test_published_checkpoint_does_not_need_hf_ht_flag(self):
+        cfg = configuration()
+        if hasattr(cfg.model_config.hf_text_config, 'flash_deepep_ht'):
+            del cfg.model_config.hf_text_config.flash_deepep_ht
+        self.assertFalse(getattr(cfg.model_config.hf_text_config, 'flash_deepep_ht', False))
+        COMBINED.validate_config(cfg, require_splitting=True)
+        GRAPH.validate_config(cfg, require_splitting=True)
+        self.assertTrue(PD.parallel_pd_enabled(cfg))
+        self.assertTrue(HT.requested(cfg))
 
 
 if __name__ == '__main__':

@@ -12,9 +12,16 @@ class HYV4FlashModelState(DeepseekV41ModelState):
 
     def __init__(self, *args, **kwargs):
         from .pcp_runtime import check_stock_worker
+        from .runtime import is_hcu_platform
 
         check_stock_worker()
         super().__init__(*args, **kwargs)
+        # This hook belongs to the HY4 model worker, including workers that
+        # never construct the plugin's PCP-specific runner.
+        if is_hcu_platform():
+            from .pcp_host_memory import configure_worker
+
+            configure_worker()
 
     def configure_pcp(self, manager):
         if self._flash_pcp is not None and self._flash_pcp is not manager:

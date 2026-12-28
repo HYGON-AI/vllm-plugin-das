@@ -15,9 +15,6 @@ SPEC = importlib.util.spec_from_file_location("flash_pd_runtime", SOURCE)
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
-FLAGS = {"HCU_HY4_FLASH_EXPERIMENTAL_PD": "1",
-         "HCU_HY4_FLASH_EXPERIMENTAL_PD_DFLY": "1"}
-
 
 def config(*, dfly=False):
     parallel = NS(tensor_parallel_size=4, enable_expert_parallel=False,
@@ -47,17 +44,16 @@ def config(*, dfly=False):
 
 
 class Admission(unittest.TestCase):
-    def test_default_is_inert_even_for_foreign_connector(self):
+    def test_missing_transfer_is_inert_and_foreign_connector_is_rejected(self):
         cfg = config(dfly=True)
         cfg.kv_transfer_config.kv_connector = "ForeignConnector"
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertFalse(MODULE.experimental_pd_enabled(cfg))
+        with self.assertRaises(ValueError):
+            MODULE.experimental_pd_enabled(cfg)
         cfg.kv_transfer_config = None
-        with patch.dict(os.environ, FLAGS):
-            self.assertFalse(MODULE.experimental_pd_enabled(cfg))
+        self.assertFalse(MODULE.experimental_pd_enabled(cfg))
 
     def test_p_and_d_native_connector_and_original_config_unchanged(self):
-        with patch.dict(os.environ, FLAGS):
+        with patch.dict(os.environ, {}, clear=True):
             for dfly in (False, True):
                 for role in ("kv_producer", "kv_consumer"):
                     with self.subTest(dfly=dfly, role=role):
@@ -89,7 +85,7 @@ class Admission(unittest.TestCase):
             (None, "use_v2_model_runner", False),
             (None, "lora_config", NS()),
         )
-        with patch.dict(os.environ, FLAGS):
+        with patch.dict(os.environ, {}, clear=True):
             for parent, field, value in changes:
                 with self.subTest(parent=parent, field=field):
                     cfg = config(dfly=True)
@@ -97,14 +93,12 @@ class Admission(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         MODULE.experimental_pd_enabled(cfg)
 
-    def test_dfly_requires_joint_opt_in_and_exact_policy(self):
-        with patch.dict(os.environ, {**FLAGS, "HCU_HY4_FLASH_EXPERIMENTAL_PD_DFLY": "0"}):
-            with self.assertRaisesRegex(ValueError, "separate opt-in"):
-                MODULE.experimental_pd_enabled(config(dfly=True))
+    def test_dfly_requires_exact_policy(self):
+        self.assertTrue(MODULE.experimental_pd_enabled(config(dfly=True)))
         changes = (("num_speculative_tokens", 4), ("num_speculative_tokens", True),
                    ("method", "eagle"), ("enforce_eager", True),
                    ("kv_cache_dtype", "bfloat16"))
-        with patch.dict(os.environ, FLAGS):
+        with patch.dict(os.environ, {}, clear=True):
             for field, value in changes:
                 with self.subTest(field=field):
                     cfg = config(dfly=True)
@@ -116,7 +110,7 @@ class Admission(unittest.TestCase):
         cfg = config(dfly=True)
         cfg.model_config = NS(enforce_eager=False,
                               hf_text_config=NS(model_type="hy_v4_dfly"))
-        with patch.dict(os.environ, FLAGS):
+        with patch.dict(os.environ, {}, clear=True):
             self.assertTrue(MODULE.experimental_pd_enabled(cfg))
             for field, value in (("tensor_parallel_size", 8),
                                  ("enable_expert_parallel", True),
@@ -138,7 +132,7 @@ class Admission(unittest.TestCase):
                    ("compilation_config", "cudagraph_mm_encoder", True),
                    ("cache_config", "enable_prefix_caching", False),
                    ("model_config", "enforce_eager", True))
-        with patch.dict(os.environ, FLAGS):
+        with patch.dict(os.environ, {}, clear=True):
             for parent, field, value in changes:
                 with self.subTest(parent=parent, field=field):
                     cfg = config(dfly=True)

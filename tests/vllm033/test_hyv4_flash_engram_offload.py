@@ -37,3 +37,4 @@ def test_offload_rejects_invalid_and_conflicting_configuration(offload):
         offload(SimpleNamespace(cpu_offload=False), additional_config={key: True})
     with pytest.raises(ValueError, match='TP-local'):
         offload(SimpleNamespace(cpu_offload=True, embedding_across_dp=True))
+    assert offload(SimpleNamespace(cpu_offload=True, dp_shared_memory=True))

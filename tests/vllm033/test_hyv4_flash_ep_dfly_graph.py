@@ -105,9 +105,6 @@ def test_pd_connector_is_target_consumer_only(monkeypatch):
     cfg = configuration(monkeypatch)
     cfg.kv_transfer_config = NS(kv_connector='MooncakeConnector',
                                kv_connector_module_path=None, kv_role='kv_consumer')
-    for name in ('HCU_HY4_FLASH_EXPERIMENTAL_PD', 'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD',
-                 'HCU_HY4_FLASH_EXPERIMENTAL_PD_DFLY'):
-        monkeypatch.setenv(name, '1')
     assert parallel_pd_enabled(cfg)
     runtime.validate_config(cfg)
     cfg.kv_transfer_config.kv_role = 'kv_producer'

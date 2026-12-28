@@ -205,10 +205,9 @@ def check_health():
             _raise_if_failed()
             _invoke_sync(_publication.runner_health)
             _raise_if_failed()
-            if os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH") == "1":
-                import_module(
-                    "hcu_vllm_das.models.hy_v4_flash.ht_config_compat"
-                ).check_health()
+            import_module(
+                "hcu_vllm_das.models.hy_v4_flash.ht_config_compat"
+            ).check_health()
             # Providers may run callbacks: verify again and notice swallowed
             # recursive failures instead of reporting a healthy publication.
             if not _owned(_publication):
@@ -302,10 +301,9 @@ def _activate(context, expected_selection=None, *, model_selected=False):
                 # The DFly owner supplies the real missing Core033 startup seams.
                 _invoke_sync(install)
                 _raise_if_failed()
-                if os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH") == "1":
-                    import_module(
-                        "hcu_vllm_das.models.hy_v4_flash.ht_config_compat"
-                    ).install_compat()
+                import_module(
+                    "hcu_vllm_das.models.hy_v4_flash.ht_config_compat"
+                ).install_compat()
                 hisparse_config = import_module(
                     "hcu_vllm_das.models.hy_v4_flash.hisparse_config_compat"
                 )
@@ -381,13 +379,12 @@ def extension_spec():
         # HiSparse wraps EngineArgs.create_engine_config. Config parsing inside
         # that method is too late to wrap the first call.
         hisparse_requested = os.environ.get("HCU_VLLM_HY4_HISPARSE") == "1"
-        ht_requested = os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH") == "1"
-        model_selected = hisparse_requested or ht_requested or _model_activation.requested
+        model_selected = hisparse_requested or _model_activation.requested
         try:
             _activate(context, selection, model_selected=model_selected)
             _model_activation.bind(context)
         except Exception as error:
-            if ((hisparse_requested or ht_requested or _model_activation.requested)
+            if ((hisparse_requested or _model_activation.requested)
                     and not any(selection)
                     and not is_fatal_extension_error(error)):
                 # An opted-in HiSparse or Flash config needs this runtime.

@@ -62,7 +62,7 @@ class D4RouterTests(unittest.TestCase):
                     all2all_backend="allgather_reducescatter")
         self.cfg = NS(
             model_config=model, parallel_config=self.p,
-            additional_config=dict(hy4_flash_tp_dp=True, hy4_flash_tp_dp_graph=True),
+            additional_config={},
             attention_config=NS(hisparse_config=None),
             cache_config=NS(cache_dtype="fp8_ds_mla"),
             compilation_config=NS(cudagraph_mode=NS(name="FULL_AND_PIECEWISE")),

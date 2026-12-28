@@ -1,12 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in Core033 Flash PD admission, following upstream vLLM PR #70300.
+"""Core033 Flash PD admission, following upstream vLLM PR #70300.
 
-Keep the native connector and target/draft KV aliases. This is an experimental
-HCU TP4 subset, not qualification of upstream CUDA PP or HCU Nixl transport.
+Keep the native connector and target/draft KV aliases. This is an HCU TP4
+subset, not qualification of upstream CUDA PP or HCU Nixl transport.
 No framework import or device initialization is needed for this policy.
 """
 
 import os
+
+
+def _sibling(name):
+    if __package__:
+        from importlib import import_module
+
+        return import_module("." + name, __package__)
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).with_name(name + ".py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _ordinary_tp4_pd(config):
+    parallel = config.parallel_config
+    return (
+        getattr(parallel, "tensor_parallel_size", None) == 4
+        and getattr(parallel, "data_parallel_size", None) == 1
+        and getattr(parallel, "pipeline_parallel_size", None) == 1
+        and getattr(parallel, "prefill_context_parallel_size", None) == 1
+        and getattr(parallel, "decode_context_parallel_size", None) == 1
+        and getattr(parallel, "enable_expert_parallel", False) is False
+    )
 
 
 def parallel_pd_enabled(config):
@@ -14,18 +41,22 @@ def parallel_pd_enabled(config):
 
     This adds no connector, routing or KV-layout override. Each topology's own
     validator still owns expert geometry, token capacity and local execution.
+    Ordinary TP4 PD stays on the separate TP4 path.
     """
     transfer = config.kv_transfer_config
-    if (transfer is None
-            or os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PD") != "1"
-            or os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD") != "1"):
+    if transfer is None:
         return False
-    if os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PCP_EP_HT") == "1":
-        from .pcp_ep_ht_runtime import requested as pcp_ht_requested, validate_config as validate_pcp_ht
+    parallel = config.parallel_config
+    if (getattr(parallel, "prefill_context_parallel_size", 1) > 1
+            and getattr(parallel, "enable_expert_parallel", False) is True
+            and getattr(parallel, "all2all_backend", None) == "deepep_high_throughput"):
+        pcp_ht = _sibling("pcp_ep_ht_runtime")
 
-        if pcp_ht_requested(config):
-            validate_pcp_ht(config, require_splitting=True)
+        if pcp_ht.requested(config):
+            pcp_ht.validate_config(config, require_splitting=True)
             return True
+    if _ordinary_tp4_pd(config):
+        return False
     if (transfer.kv_connector != "MooncakeConnector"
             or transfer.kv_connector_module_path is not None
             or transfer.kv_role not in ("kv_producer", "kv_consumer")):
@@ -33,10 +64,19 @@ def parallel_pd_enabled(config):
     model, p = config.model_config, config.parallel_config
     additional = getattr(config, "additional_config", None) or {}
     hf = model.hf_text_config
-    modes = (getattr(hf, "flash_deepep_native1536", False),
-             getattr(hf, "flash_deepep_ht", False),
-             additional.get("hy4_flash_tp_dp", False),
-             additional.get("hy4_flash_pp", False))
+    ll = getattr(hf, "flash_deepep_native1536", False)
+    ht = getattr(hf, "flash_deepep_ht", False)
+    pp = additional.get("hy4_flash_pp", False)
+    tp_dp = (
+        not ll and not ht
+        and (p.tensor_parallel_size, p.data_parallel_size) in ((2, 2), (2, 3), (2, 4), (4, 2))
+        and p.pipeline_parallel_size == 1
+        and getattr(p, "prefill_context_parallel_size", 1) == 1
+        and getattr(p, "decode_context_parallel_size", 1) == 1
+        and p.enable_expert_parallel is False
+        and p.all2all_backend == "allgather_reducescatter"
+    )
+    modes = (ll, ht, tp_dp, pp)
     if any(type(value) is not bool for value in modes) or sum(modes) != 1:
         raise ValueError("Parallel Flash PD requires one explicit topology mode")
     dimensions = (p.tensor_parallel_size, p.pipeline_parallel_size, p.data_parallel_size)
@@ -91,8 +131,8 @@ def parallel_pd_enabled(config):
             or (config.speculative_config is not None and not graph) or config.lora_config is not None
             or config.attention_config.hisparse_config is not None
             or config.cache_config.cache_dtype != "fp8_ds_mla"
-            or not priority.rms_norm or priority.rms_norm[0] != "native"
-            or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != "native"):
+            or (priority.rms_norm and priority.rms_norm[0] != "native")
+            or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != "native")):
         raise ValueError("Parallel Flash PD requires bounded eager/consumer-Graph W4A8, native norms and FP8 MLA; DFly needs explicit admission and HiSparse is unsupported")
     return True
 
@@ -118,19 +158,17 @@ def _validate_parallel(parallel):
 
 
 def experimental_pd_enabled(config):
-    """Admit only the explicitly requested native Mooncake TP4 experiment.
+    """Admit native Mooncake Flash PD from the served KV-transfer config.
 
     Upstream #70300 also admits Nixl; its HCU transport is not qualified here.
     DFly's immutable target owns admission, even during private draft setup.
-    An inactive opt-in leaves every existing runtime guard in force.
     """
     transfer = config.kv_transfer_config
-    if transfer is None or os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PD") != "1":
+    if transfer is None:
         return False
-    from .pcp_runtime import enabled as pcp_enabled
-
-    if pcp_enabled(config):
-        return True
+    if getattr(config.parallel_config, "prefill_context_parallel_size", 1) > 1:
+        if _sibling("pcp_runtime").enabled(config):
+            return True
     if parallel_pd_enabled(config):
         return True
     if (
@@ -138,24 +176,23 @@ def experimental_pd_enabled(config):
         or transfer.kv_connector_module_path is not None
         or transfer.kv_role not in ("kv_producer", "kv_consumer")
     ):
-        raise ValueError("Experimental Flash PD requires a native Mooncake producer or consumer")
+        raise ValueError("Flash PD requires a native Mooncake producer or consumer")
     _validate_parallel(config.parallel_config)
     spec = config.speculative_config
     model = config.model_config
     if spec is not None:
         if (
-            os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PD_DFLY") != "1"
-            or spec.method != "dfly"
+            spec.method != "dfly"
             or type(spec.num_speculative_tokens) is not int
             or spec.num_speculative_tokens != 5
             or spec.enforce_eager is not False
             or spec.kv_cache_dtype not in (None, "fp8_ds_mla")
         ):
-            raise ValueError("Experimental Flash PD DFly requires separate opt-in and non-eager DFly5")
+            raise ValueError("Flash PD DFly requires non-eager DFly5")
         model = spec.target_model_config
         _validate_parallel(spec.target_parallel_config)
     if getattr(model.hf_text_config, "model_type", None) != "hy_v4_flash":
-        raise ValueError("Experimental Flash PD requires the Flash target identity")
+        raise ValueError("Flash PD requires the Flash target identity")
     graph = False
     if model.enforce_eager is False:
         compilation = config.compilation_config
@@ -175,15 +212,15 @@ def experimental_pd_enabled(config):
         not config.use_v2_model_runner
         or not (model.enforce_eager is True or graph)
         or (spec is not None and not graph)
-        or not priority.rms_norm or priority.rms_norm[0] != "native"
-        or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != "native"
+        or (priority.rms_norm and priority.rms_norm[0] != "native")
+        or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != "native")
         or config.lora_config is not None
         or config.attention_config.hisparse_config is not None
         or config.cache_config.cache_dtype != "fp8_ds_mla"
         or config.kernel_config.moe_backend != "aiter"
     ):
         raise ValueError(
-            "Experimental Flash PD requires AITER, native RMSNorm and fp8_ds_mla, "
+            "Flash PD requires AITER, native RMSNorm and fp8_ds_mla, "
             "without LoRA/HiSparse; Graph requires the V2 single-image prefix-cache lane"
         )
     return True

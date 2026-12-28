@@ -50,11 +50,8 @@ def compile_graph(manager, graph):
 
 class HTGraphCache(unittest.TestCase):
     def setUp(self):
-        self.env = patch.dict(os.environ, {CACHE._FLAG: '1'}, clear=True)
-        self.env.start()
         self.hash = patch.object(CACHE, '_fingerprint', side_effect=lambda graph, inputs: graph)
         self.hash.start()
-        self.addCleanup(self.env.stop)
         self.addCleanup(self.hash.stop)
 
     def guarded(self):
@@ -104,11 +101,8 @@ class HTGraphCache(unittest.TestCase):
             manager.compilation_config.cudagraph_mode.name = mode
             self.assertFalse(CACHE._active(manager))
         manager.compilation_config.cudagraph_mode.name = 'PIECEWISE'
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertFalse(CACHE._active(manager))
-            self.hash.stop()
-            self.assertEqual(compile_graph(manager, 'graph-a'), 'graph-a')
-            self.assertNotIn(CACHE._FIELD, manager.cache[KEY])
+        manager.compilation_config.splitting_ops = []
+        self.assertFalse(CACHE._active(manager))
 
     def test_restart_preserves_fingerprint_and_rejects_other_graph(self):
         first = self.guarded()
@@ -161,8 +155,7 @@ class InstalledCore(unittest.TestCase):
         from vllm.compilation.backends import CompilerManager
 
         self.assertFalse(torch.cuda.is_initialized())
-        with patch.dict(os.environ, {CACHE._FLAG: '1'}), \
-                patch.object(CACHE, '_state', None), \
+        with patch.object(CACHE, '_state', None), \
                 patch.object(CompilerManager, 'load', CompilerManager.load), \
                 patch.object(CompilerManager, 'compile', CompilerManager.compile):
             self.assertTrue(CACHE.install_compat())

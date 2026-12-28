@@ -15,7 +15,6 @@ import textwrap
 
 
 _FIELD = 'hy4_ht_fx_graph_fingerprint_v1'
-_FLAG = 'HCU_HY4_FLASH_EXPERIMENTAL_HT_PREFILL_GRAPH'
 _OPS = frozenset(('vllm::moe_forward', 'vllm::moe_forward_shared'))
 _CORE_ABI = {
     'load': '84e568fda74eaf0831077c5dbdd5167215074b602f76eb77409600794686ade3',
@@ -27,8 +26,7 @@ _state = None
 
 def _active(manager):
     config = manager.compilation_config
-    return (os.environ.get(_FLAG) == '1'
-        and getattr(config.mode, 'name', None) == 'VLLM_COMPILE'
+    return (getattr(config.mode, 'name', None) == 'VLLM_COMPILE'
         and getattr(config.cudagraph_mode, 'name', None) == 'PIECEWISE'
         and _OPS.issubset(config.splitting_ops or ()))
 
@@ -105,8 +103,6 @@ def check_health():
 
 def install_compat():
     global _state
-    if os.environ.get(_FLAG) != '1':
-        return False
     with _lock:
         if _state is not None:
             check_health()

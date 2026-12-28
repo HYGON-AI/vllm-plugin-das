@@ -1,27 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit TP/DP trials using Core's target and dense-draft Graph managers."""
-
-import os
+"""TP/DP trials using Core's target and dense-draft Graph managers."""
 
 
 def native_pd_consumer_requested(config):
     transfer = config.kv_transfer_config
     return (transfer is not None
-            and all(os.environ.get(name) == "1" for name in (
-                "HCU_HY4_FLASH_EXPERIMENTAL_PD",
-                "HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD",
-                "HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD_GRAPH"))
-            and transfer.kv_connector == "MooncakeConnector"
-            and transfer.kv_connector_module_path is None
-            and transfer.kv_role == "kv_consumer")
+            and requested(config)
+            and getattr(transfer, "kv_connector", None) == "MooncakeConnector"
+            and getattr(transfer, "kv_connector_module_path", None) is None
+            and getattr(transfer, "kv_role", None) == "kv_consumer")
 
 
 def requested(config):
-    value = (getattr(config, "additional_config", None) or {}).get(
-        "hy4_flash_tp_dp_graph", False)
-    if type(value) is not bool:
-        raise ValueError("hy4_flash_tp_dp_graph must be a boolean")
-    return value
+    from .tp_dp_runtime import requested as tp_dp_requested
+
+    model = getattr(config, "model_config", None)
+    return tp_dp_requested(config) and getattr(model, "enforce_eager", True) is False
 
 
 def validate_config(config, *, breakable=False):
@@ -32,7 +26,6 @@ def validate_config(config, *, breakable=False):
     from .tp_dp_dfly_graph import enabled as dfly_enabled
     dfly = dfly_enabled(config)
     if (not requested(config) or breakable
-            or (getattr(config, "additional_config", None) or {}).get("hy4_flash_tp_dp") is not True
             or (not dfly and (parallel.tensor_parallel_size, parallel.data_parallel_size) != (4, 2))
             or parallel.data_parallel_size_local != parallel.data_parallel_size
             or model.enforce_eager is not False or not config.use_v2_model_runner
@@ -48,9 +41,9 @@ def validate_config(config, *, breakable=False):
             or compilation.mode.name != "VLLM_COMPILE"
             or compilation.cudagraph_mode.name != "FULL_AND_PIECEWISE"
             or compilation.cudagraph_mm_encoder
-            or not priority.rms_norm or priority.rms_norm[0] != "native"
-            or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != "native"):
+            or (priority.rms_norm and priority.rms_norm[0] != "native")
+            or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != "native")):
         raise ValueError(
             "TP/DP Graph trial requires explicit topology, APC, native norms "
-            "and FULL_AND_PIECEWISE AITER W4A8; native PD and DFly require "
-            "separate opt-ins, and HiSparse remains unsupported")
+            "and FULL_AND_PIECEWISE AITER W4A8; native PD requires a Mooncake "
+            "consumer, DFly requires matching DFly5, and HiSparse remains unsupported")

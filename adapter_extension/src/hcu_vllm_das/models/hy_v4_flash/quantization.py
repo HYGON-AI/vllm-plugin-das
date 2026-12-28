@@ -194,7 +194,7 @@ def validate_flash_quant_parallelism(vllm_config, *, enable_eplb=False):
             raise ValueError("Flash PCP does not support EPLB")
         return
 
-    if ht_requested(vllm_config.model_config):
+    if ht_requested(vllm_config):
         if enable_eplb:
             raise ValueError('Flash HT does not support EPLB')
         validate_ht(vllm_config)
@@ -283,7 +283,7 @@ def validate_w4a8_execution(vllm_config):
     from .pcp_runtime import enabled as pcp_enabled
     from .deepep_ht_runtime import requested as ht_requested
 
-    if pcp_enabled(vllm_config) and not ht_requested(vllm_config.model_config):
+    if pcp_enabled(vllm_config) and not ht_requested(vllm_config):
         return True
     if vllm_config.model_config.enforce_eager:
         return False
@@ -405,12 +405,12 @@ def prepare_flash_quant_config(config, quant_config, *, for_moe: bool = False):
         )
     from .deepep_ht_runtime import requested as ht_requested, make_quant_config as make_ht_config
 
-    if ht_requested(current.model_config) and family != 'channel_w4a8':
+    if ht_requested(current) and family != 'channel_w4a8':
         raise ValueError('Flash HT requires serialized channel INT4/token INT8 weights')
     if family == "channel_w4a8":
         from .runtime import is_hcu_platform
         from .deepep1536_runtime import requested, make_quant_config
-        if ht_requested(current.model_config):
+        if ht_requested(current):
             if backend != 'disabled' or not is_hcu_platform():
                 raise ValueError('Flash HT requires the ordinary HCU checkpoint recipe')
             validate_w4a8_execution(current)

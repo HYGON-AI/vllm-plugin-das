@@ -46,6 +46,9 @@ sys.modules[base+'vl_model'].HYV4FlashVLForConditionalGeneration=ModelDouble
 compat=module(base+'dfly_compat')
 compat.install_compat=lambda: None
 compat.check_health=lambda: None
+ht=module(base+'ht_config_compat')
+ht.install_compat=lambda: None
+ht.check_health=lambda: None
 owner=importlib.import_module('hcu_vllm_das.hyv4_flash_model_activation')
 context=NS(vllm_version='0.33.0',requested_extensions=set(),
            requested_capabilities={'hyv4-flash-model'})

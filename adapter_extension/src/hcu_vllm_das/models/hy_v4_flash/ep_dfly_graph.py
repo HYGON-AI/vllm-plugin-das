@@ -63,8 +63,8 @@ def enabled(config):
             or compilation.mode.name != 'VLLM_COMPILE'
             or compilation.cudagraph_mode.name != 'FULL_AND_PIECEWISE'
             or compilation.cudagraph_mm_encoder
-            or not priority.rms_norm or priority.rms_norm[0] != 'native'
-            or not priority.fused_add_rms_norm or priority.fused_add_rms_norm[0] != 'native'
+            or (priority.rms_norm and priority.rms_norm[0] != 'native')
+            or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != 'native')
             or spec is None or spec.method != 'dfly'
             or type(spec.num_speculative_tokens) is not int or spec.num_speculative_tokens != 5
             or spec.enforce_eager is not False
@@ -79,14 +79,10 @@ def enabled(config):
                               spec.target_parallel_config)
     transfer = config.kv_transfer_config
     if transfer is not None and not (
-            all(os.environ.get(name) == '1' for name in (
-                'HCU_HY4_FLASH_EXPERIMENTAL_PD',
-                'HCU_HY4_FLASH_EXPERIMENTAL_PARALLEL_PD',
-                'HCU_HY4_FLASH_EXPERIMENTAL_PD_DFLY'))
-            and transfer.kv_connector == 'MooncakeConnector'
+            transfer.kv_connector == 'MooncakeConnector'
             and transfer.kv_connector_module_path is None
             and transfer.kv_role == 'kv_consumer'):
-        raise ValueError('Flash EP Graph PD requires an explicitly enabled native Mooncake consumer')
+        raise ValueError('Flash EP Graph PD requires a native Mooncake consumer')
     return True
 
 

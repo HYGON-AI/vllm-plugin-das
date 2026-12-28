@@ -38,6 +38,8 @@ def _methods(original_decision, original_split, piecewise):
     def decision(self):
         check_health()
         enabled = original_decision(self)
+        if not admission.requested(self):
+            return enabled
         if enabled or os.environ.get('VLLM_USE_BREAKABLE_CUDAGRAPH') != '0':
             raise ValueError('HT PIECEWISE trial requires explicit breakable graphs off')
         admission.bind_config(self)
@@ -60,7 +62,7 @@ def check_health():
     if _state is None:
         raise RuntimeError('HT active config compatibility is not installed')
     pid, config_cls, compilation_cls, decision, splitting = _state
-    if (pid != os.getpid() or os.environ.get(admission.FLAG) != '1'
+    if (pid != os.getpid()
             or config_cls._maybe_enable_breakable_cudagraph is not decision
             or compilation_cls.set_splitting_ops_for_v1 is not splitting):
         raise RuntimeError('HT active config ownership changed; restart the process')
@@ -70,8 +72,6 @@ def check_health():
 
 def install_compat():
     global _state
-    if os.environ.get(admission.FLAG) != '1':
-        return False
     with _lock:
         if _state is not None:
             check_health()

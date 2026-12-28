@@ -292,16 +292,18 @@ class FlashEmbedding(nn.Module):
         self.dim = dim
         self.cpu_offload = cpu_offload
         self._shared = shared
-        if shared is not None and (not cpu_offload or self.tp_size != 1 or dtype is not None):
-            raise ValueError("Shared Flash Engram requires real checkpoint loading, CPU offload and TP1")
+        if shared is not None and (not cpu_offload or dtype not in (None, torch.bfloat16)):
+            raise ValueError("Shared Flash Engram requires CPU-offloaded BF16 tables")
         if cpu_offload and not is_uva_available():
             raise RuntimeError("Flash Engram CPU offload requires UVA")
         rows = self.vocab_end - self.vocab_start
         storage = {"device": "cpu", "pin_memory": True} if cpu_offload else {}
         self.embedding = nn.Module()
+        # Shared tables are mapped on first load so every replica sees one file.
+        pending = dtype is None or shared is not None
         self.embedding.weight = nn.Parameter(
             torch.empty(
-                (0,) if dtype is None else (rows, dim),
+                (0,) if pending else (rows, dim),
                 dtype=dtype or torch.bfloat16,
                 **storage,
             ),
@@ -311,7 +313,12 @@ class FlashEmbedding(nn.Module):
         self.embedding.register_parameter("weight_scale_inv", None)
         if self.fp8:
             self.embedding.weight_scale_inv = nn.Parameter(
-                torch.empty(rows, dtype=torch.bfloat16, **storage), requires_grad=False
+                torch.empty(
+                    (0,) if pending else (rows,),
+                    dtype=torch.bfloat16,
+                    **storage,
+                ),
+                requires_grad=False,
             )
         loader = self._load_shard
         if shared is not None:
@@ -339,6 +346,8 @@ class FlashEmbedding(nn.Module):
 
     def load_weight(self, leaf, value):
         if self._shared is not None and leaf != "weight":
+            raise ValueError("Shared Flash Engram accepts BF16 weights without row scales")
+        if self._shared is not None and value.dtype != torch.bfloat16:
             raise ValueError("Shared Flash Engram accepts BF16 weights without row scales")
         if leaf == "weight_scale_inv" and self.embedding.weight_scale_inv is None:
             self.embedding.weight_scale_inv = nn.Parameter(
@@ -373,20 +382,27 @@ class FlashEmbedding(nn.Module):
         elif self.embedding.weight.numel() and not self.fp8:
             raise ValueError("BF16 Engram table must not have FP8 row scales")
         if self._shared is not None:
-            from .shared_engram import attach_registered
+            from .shared_engram import allocate_shared_table, publish_shared_table
 
-            if not is_weight or value.dtype != torch.bfloat16 or parameter.numel():
+            if not is_weight or value.dtype != torch.bfloat16:
                 raise ValueError("Shared Flash Engram supports one immutable BF16 weight load")
-            spec, layer_id = self._shared
-            parameter.data = attach_registered(spec, layer_id, value)
-        elif parameter.numel() == 0:
-            parameter.data = torch.empty(
-                (self.vocab_end - self.vocab_start, *expected[1:]),
-                dtype=value.dtype,
-                device=parameter.device,
-                pin_memory=self.cpu_offload,
+            if parameter.numel() == 0:
+                parameter.data = allocate_shared_table(
+                    (self.vocab_end - self.vocab_start, self.dim),
+                    torch.bfloat16,
+                    self._shared,
+                )
+            publish_shared_table(
+                parameter.data, value[self.vocab_start : self.vocab_end], self._shared
             )
-        if self._shared is None:
+        else:
+            if parameter.numel() == 0:
+                parameter.data = torch.empty(
+                    (self.vocab_end - self.vocab_start, *expected[1:]),
+                    dtype=value.dtype,
+                    device=parameter.device,
+                    pin_memory=self.cpu_offload,
+                )
             default_weight_loader(parameter, value[self.vocab_start : self.vocab_end])
         if is_weight:
             self.fp8 = value.dtype == torch.float8_e4m3fn
@@ -455,12 +471,11 @@ class FlashEngram(nn.Module):
             dtype = (
                 torch.float8_e4m3fn if config.engram_fp8_embedding else torch.bfloat16
             )
-        from .shared_engram import configured_spec
+        from .shared_engram import resolve_share_group
 
-        shared = configured_spec(vllm_config, cpu_offload)
+        shared = resolve_share_group(vllm_config, cpu_offload)
         self.multi_head_embedding = FlashEmbedding(
-            sizes, layout.head_dim, dtype, cpu_offload,
-            shared=(shared, layer_id) if shared is not None else None,
+            sizes, layout.head_dim, dtype, cpu_offload, shared=shared,
         )
         self.hidden_size, self.hc_mult = config.hidden_size, config.hc_mult
         local = (
