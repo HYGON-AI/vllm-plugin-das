@@ -95,6 +95,10 @@ def harness(tp=8, arch='gfx936', cu=80, master=True, provider='native', availabl
                 if isinstance(n, ast.FunctionDef) and n.name == '_qualified_worker_tuple')
     exec(compile(ast.Module(body=[node], type_ignores=[]), 'actual-runner', 'exec'), runner_ns)
     modules = {}
+    modules['_concat_contract.pcp_runtime'] = SimpleNamespace(
+        enabled=lambda cfg: cfg.parallel_config.prefill_context_parallel_size > 1,
+        require_core_contract=None, require_worker=None,
+    )
     for name in ('lightop.kvcache', 'hcu_adapter._base',
                  'vllm.v1.attention.backends.mla.index_group', '_concat_contract.fullgraph_runner'):
         modules[name] = ModuleType(name)
