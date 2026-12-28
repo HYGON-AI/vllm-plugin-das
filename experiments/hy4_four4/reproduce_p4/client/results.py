@@ -103,6 +103,16 @@ def make_row(kit, out, name, c, rep, n):
     return row
 
 
+def repeat_check(kit, rows):
+    # Match pdbench P C9. Keep token throughput as an extra screening guard.
+    fields = ('mean_ttft_ms', 'qpm', 'input_tpm')
+    spreads = {k: kit.spread([r[k] for r in rows]) for k in fields}
+    worst = max(spreads['mean_ttft_ms'], spreads['qpm'])
+    c9 = ('FAIL' if worst > kit.PROTO['disp_fail'] else
+          'WARN' if worst > kit.PROTO['disp_warn'] else 'PASS')
+    return spreads, c9
+
+
 def combine(kit, bucket, rows):
     require([r['rep'] for r in rows] == [1, 2] and
             len({r['concurrency'] for r in rows}) == 1, 'Expected two repeats at one concurrency')
@@ -114,8 +124,7 @@ def combine(kit, bucket, rows):
         a[key] = sum(r[key] for r in rows)
     a['repeat'] = [{k: v for k, v in r.items() if not k.startswith('_')} for r in rows]
     a['steady_eligible'] = all(r['steady_eligible'] for r in rows)
-    a['dispersion'] = {key: kit.spread([r[key] for r in rows])
-                       for key in ('mean_ttft_ms', 'input_tpm')}
+    a['dispersion'], a['c9'] = repeat_check(kit, rows)
     a['eligible'] = (a['steady_eligible'] and a['verdict'] == 'PASS'
                      and max(a['dispersion'].values()) <= kit.PROTO['disp_fail'])
     a['input_ratio'] = a['single_card_input_tpm'] / TARGETS[bucket][0]
@@ -156,7 +165,7 @@ def recompute(folder, kit_file):
     for a in calculated:
         print(bucket, 'C', a['concurrency'], 'RPS', round(a['requests_per_second'], 4),
               'TTFT_ms', round(a['mean_ttft_ms'], 2), 'joint_pct', round(100*a['joint'], 3),
-              'eligible', a['eligible'], 'meets_targets', a['meets_targets'])
+              'C9', a['c9'], 'eligible', a['eligible'], 'meets_targets', a['meets_targets'])
 
 
 if __name__ == '__main__':

@@ -20,6 +20,7 @@ for profile in skip29 combo29; do
 done
 python3 -B "$t/serve.py" --help >/dev/null
 python3 -B "$t/client/client.py" --help >/dev/null
+python3 -B "$t/client/test_repeat.py"
 python3 -B "$t/client/results.py" --help >/dev/null
 bash -n "$t/client/make_data.sh"
 bash -n "$t/build.sh"

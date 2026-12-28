@@ -98,7 +98,7 @@ def run(args, kit, info):
             summary['tiers'].append(tier)
             save(out/'summary.json', summary)
             print('C', c, 'RPS', round(tier['requests_per_second'], 4),
-                  'joint_pct', round(tier['joint']*100, 2), 'eligible', tier['eligible'], flush=True)
+                  'joint_pct', round(tier['joint']*100, 2), 'C9', tier['c9'], 'eligible', tier['eligible'], flush=True)
 
 
 def main():
