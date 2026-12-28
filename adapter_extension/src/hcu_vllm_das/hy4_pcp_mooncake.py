@@ -385,11 +385,13 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
                 task.cancel()
             await asyncio.gather(*waiters, return_exceptions=True)
 
-    def _fail_pull_metas(self, pull_metas, message):
-        # Core marks failures, queues HMA request errors or invalid blocks,
-        # and waits for every peer before completing a receive. Preserve the
-        # caller's batch: Core removes settled IDs from its per-peer mapping.
-        self._handle_failed_recv(dict(pull_metas), list(pull_metas), message)
+    def _fail_pull_metas(self, pull_metas, message, req_ids=None):
+        # Core pops failed IDs. Preserve the caller's batch and return the survivors.
+        remaining = dict(pull_metas)
+        if req_ids is None:
+            req_ids = pull_metas.keys()
+        self._handle_failed_recv(remaining, req_ids, message)
+        return remaining
 
     async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr):
         """Discover producer workers, waiting briefly for all PCP registrations."""
@@ -486,12 +488,18 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
         self._receive_kv_from_pcp_senders(remote_engine_id, pull_metas)
 
     async def handle_new_engine_id(self, remote_engine_id, pull_metas):
+        invalid = [
+            req_id for req_id, meta in pull_metas.items()
+            if not isinstance(meta.remote_bootstrap_addr, str)
+            or not meta.remote_bootstrap_addr.strip()
+        ]
+        if invalid:
+            pull_metas = self._fail_pull_metas(
+                pull_metas, 'Invalid Mooncake bootstrap address', invalid
+            )
         if not pull_metas:
             return
         remote_bootstrap_addr = next(iter(pull_metas.values())).remote_bootstrap_addr
-        if not isinstance(remote_bootstrap_addr, str) or not remote_bootstrap_addr.strip():
-            self._fail_pull_metas(pull_metas, 'Invalid Mooncake bootstrap address')
-            return
         try:
             pending = self._pending_bootstrap_queries
             if remote_bootstrap_addr in pending:

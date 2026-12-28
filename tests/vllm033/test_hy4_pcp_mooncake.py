@@ -404,25 +404,35 @@ def test_request_sender_filters_record_send_reqs_by_owner(monkeypatch):
                                                       [[2]])
 
 
+@pytest.mark.parametrize('hma', [False, True])
+@pytest.mark.parametrize('order', [('bad',), ('bad', 'good'), ('good', 'bad')])
 @pytest.mark.parametrize('address', [None, '', '  ', 42, []])
-def test_invalid_bootstrap_address_leaves_no_waiters(monkeypatch, address):
-    obj = receiving_worker(hma=True)
+def test_bootstrap_isolates_invalid_address(monkeypatch, hma, order, address):
+    obj = receiving_worker(hma=hma)
     obj._pending_bootstrap_queries = {}
     obj._remote_agents = {}
-    monkeypatch.setattr(obj, '_connect_to_prefiller_bootstrap',
-                        lambda addr: pytest.fail('invalid address reached discovery'))
+    queries, pulls = [], []
 
-    async def replay():
-        for req_id in ('first', 'second'):
-            meta = pull_meta([[1]])
-            meta.d_req_id = req_id
-            meta.remote_bootstrap_addr = address
-            await obj.handle_new_engine_id('engine', {req_id: meta})
-            assert not obj._pending_bootstrap_queries
-            assert meta.failed and obj._failed_recv_reqs.get_nowait() == req_id
-        assert obj.finished_recving_reqs == {'first', 'second'}
+    async def discover(addr):
+        queries.append(addr)
+        obj._remote_agents['engine'] = {}
 
-    asyncio.run(replay())
+    monkeypatch.setattr(obj, '_connect_to_prefiller_bootstrap', discover)
+    monkeypatch.setattr(obj, 'receive_kv', lambda engine, batch: pulls.append(list(batch)))
+    batch = {key: pull_meta([[1 if key == 'bad' else 2]], transfer_id=key) for key in order}
+    for key, meta in batch.items():
+        meta.d_req_id = key
+    batch['bad'].remote_bootstrap_addr = address
+    asyncio.run(obj.handle_new_engine_id('engine', batch))
+
+    assert tuple(batch) == order and not obj._pending_bootstrap_queries
+    assert queries == (['bootstrap'] if 'good' in batch else [])
+    assert pulls == ([['good']] if 'good' in batch else [])
+    assert obj.finished_recving_reqs == {'bad'}
+    assert obj.get_block_ids_with_load_errors() == (set() if hma else {1})
+    if hma:
+        assert obj._failed_recv_reqs.get_nowait() == 'bad'
+    assert obj._failed_recv_reqs.empty()
 
 
 @pytest.mark.parametrize('hma', [False, True])
