@@ -71,6 +71,54 @@ def int8_table(monkeypatch):
     return layer
 
 
+@pytest.mark.parametrize("shared", [(), (0,), (1,), (0, 1)])
+def test_ple_registration_retains_each_shared_backing(int8_table, shared):
+    table = int8_table.ngram_embedding
+    handles = []
+
+    def allocate(rows, cols, dtype):
+        data = torch.empty(rows, cols, dtype=dtype)
+        if len(handles) in shared:
+            data.shared_host_file = object()
+        handles.append(getattr(data, "shared_host_file", None))
+        return data
+
+    table.allocate_embedding_weight = allocate
+    table.quant_method.create_weights(
+        table, 2, [2], 2, 4, torch.bfloat16, weight_loader=table.weight_loader,
+    )
+    assert len(handles) == 2
+    for param, handle in zip((table.weight, table.weight_scale), handles):
+        assert getattr(param, "shared_host_file", None) is handle
+
+
+def test_ple_shared_storage_follows_core_and_preserves_overrides(monkeypatch):
+    import vllm.distributed as dist
+    from vllm.models.qwen4_exp.common import ngram_embedding as core
+    from hcu_vllm_das.qwen4 import native_ple
+
+    engram = SimpleNamespace(cpu_offload=True, dp_shared_memory=True, embedding_across_dp=False)
+    runtime = SimpleNamespace(engram_config=engram, load_config=SimpleNamespace(load_format="auto"))
+    module = SimpleNamespace(get_current_vllm_config=lambda: runtime,
+                             Qwen4ExpPLEPinnedHostEmbedding=core.Qwen4ExpPLEPinnedHostEmbedding)
+    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    monkeypatch.setattr(dist, "get_engram_dp_group", lambda: object())
+    assert native_ple._shared_host(module) is core.Qwen4ExpPLESharedHostEmbedding
+    for owner, key, value in (
+        (engram, "cpu_offload", False), (engram, "dp_shared_memory", False),
+        (engram, "embedding_across_dp", True), (runtime, "engram_config", None),
+        (runtime.load_config, "load_format", "ipc_cache"),
+        (module, "Qwen4ExpPLEPinnedHostEmbedding", object()),
+        (dist, "get_engram_dp_group", lambda: None),
+        (native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: False),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, key, value)
+            assert native_ple._shared_host(module) is None
+    module.Qwen4ExpPLESharedHostEmbedding = core.Qwen4ExpPLESharedHostEmbedding
+    assert native_ple._shared_host(module) is None
+
+
 @pytest.mark.parametrize("whole", [False, True])
 def test_int8_ple_rejects_wrong_storage_before_cast(int8_table, whole):
     layer = int8_table

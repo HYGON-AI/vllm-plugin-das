@@ -397,25 +397,26 @@ class Qwen4ExpPLEPerRowEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         del input_size, output_size, params_dtype
         rows = sum(output_partition_sizes)
         loader = extra_weight_attrs["weight_loader"]
-        layer.register_parameter(
-            "weight",
-            ModelWeightParameter(
-                data=layer.allocate_embedding_weight(
-                    rows, input_size_per_partition, self.storage_dtype
-                ),
-                input_dim=1,
-                output_dim=0,
-                weight_loader=loader,
-            ),
+        data = layer.allocate_embedding_weight(rows, input_size_per_partition, self.storage_dtype)
+        weight = ModelWeightParameter(
+            data=data, input_dim=1, output_dim=0, weight_loader=loader,
         )
+        self._register_table(layer, "weight", weight, data)
         scales = layer.allocate_embedding_weight(rows, 1, torch.float32)
         scales.fill_(torch.finfo(torch.float32).min)
-        layer.register_parameter(
-            "weight_scale",
-            ChannelQuantScaleParameter(data=scales, output_dim=0, weight_loader=loader),
-        )
+        scale = ChannelQuantScaleParameter(data=scales, output_dim=0, weight_loader=loader)
+        self._register_table(layer, "weight_scale", scale, scales)
         if scales.is_pinned():
             self._uva_weight_scale = get_accelerator_view_from_cpu_tensor(scales)
+
+    @staticmethod
+    def _register_table(layer, name, parameter, source):
+        # Wrapping a Tensor in a Parameter drops its backing file attribute.
+        # Core uses that attribute to restrict loads to the group leader.
+        if hasattr(source, "shared_host_file"):
+            layer.register_embedding_weight(name, parameter, source)
+        else:
+            layer.register_parameter(name, parameter)
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         try:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Extend the Core Qwen4 PLE loader for explicit INT8 tables only."""
+"""Use Core Qwen4 PLE placement and extend explicit INT8 checkpoint loading."""
 from functools import lru_cache, partial, wraps
 from types import SimpleNamespace
 
@@ -15,6 +15,29 @@ def _int8(config):
     )
 
 
+def _shared_host(module):
+    # The 0.36 HCU constructor only selects pinned or device storage. Stop
+    # substituting once Core selects shared storage here itself.
+    if (not hcu_env.vllm_custom_ops_allowed()
+            or hasattr(module, "Qwen4ExpPLESharedHostEmbedding")):
+        return None
+    config = module.get_current_vllm_config()
+    engram = config.engram_config
+    if (not engram or not engram.cpu_offload or not engram.dp_shared_memory
+            or engram.embedding_across_dp or config.load_config.load_format == "ipc_cache"):
+        return None
+
+    from vllm.distributed import get_engram_dp_group
+    from vllm.models.qwen4_exp.common import ngram_embedding
+
+    # Preserve custom storage owners (e.g. the strict IPC exporter).
+    if (module.Qwen4ExpPLEPinnedHostEmbedding is not
+            ngram_embedding.Qwen4ExpPLEPinnedHostEmbedding
+            or get_engram_dp_group() is None):
+        return None
+    return ngram_embedding.Qwen4ExpPLESharedHostEmbedding
+
+
 def _bind(module):
     layer = module.Qwen4ExpPLELayer
     native = layer.__init__
@@ -22,29 +45,34 @@ def _bind(module):
         return
 
     @lru_cache(maxsize=8)
-    def int8_init(parts):
-        from . import ple
-        from .ple_amd import HcuQwen4NGramEmbedding
+    def table_init(parts, shared):
+        base = module.Qwen4ExpNGramEmbedding
+        bindings = {}
+        if shared is not None:
+            bindings["Qwen4ExpPLEPinnedHostEmbedding"] = shared
+        if parts is not None:
+            from . import ple
+            from .ple_amd import HcuQwen4NGramEmbedding
 
-        method = SimpleNamespace(
-            from_quant_config=partial(ple.from_quant_config, split_ngram_parts=parts)
-        )
-
-        class Int8Table(HcuQwen4NGramEmbedding):
-            # Keep Core's n-gram layout, hash buffers, placement and execution.
-            __init__ = bind_native(
-                module.Qwen4ExpNGramEmbedding.__init__,
-                {"Qwen4ExpPLEEmbeddingMethod": method},
+            base = HcuQwen4NGramEmbedding
+            bindings["Qwen4ExpPLEEmbeddingMethod"] = SimpleNamespace(
+                from_quant_config=partial(ple.from_quant_config, split_ngram_parts=parts)
             )
+
+        class Table(base):
+            # Private bindings leave global class identities and other models intact.
+            __init__ = bind_native(module.Qwen4ExpNGramEmbedding.__init__, bindings)
             forward = module.Qwen4ExpNGramEmbedding.forward
 
-        return bind_native(native, {"Qwen4ExpNGramEmbedding": Int8Table})
+        return bind_native(native, {"Qwen4ExpNGramEmbedding": Table})
 
     @wraps(native)
     def init(self, config, *args, **kwargs):
-        if not _int8(config):
+        shared = _shared_host(module)
+        parts = int(getattr(config, "split_ngram_parts", 512)) if _int8(config) else None
+        if parts is None and shared is None:
             return native(self, config, *args, **kwargs)
-        impl = int8_init(int(getattr(config, "split_ngram_parts", 512)))
+        impl = table_init(parts, shared)
         return impl(self, config, *args, **kwargs)
 
     init._hcu_int8_ple = True

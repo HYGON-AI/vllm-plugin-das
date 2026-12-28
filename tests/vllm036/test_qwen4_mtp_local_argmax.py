@@ -17,7 +17,7 @@ def draft_cls(monkeypatch):
 
 
 def activate(monkeypatch):
-    from hcu_vllm_das import qwen4_qsa_activation
+    from hcu_vllm_das import qwen4_gdn_replay, qwen4_qsa_activation
     from hcu_vllm_das.attention import qwen4_qsa, qwen4_qsa_bf16
     from hcu_vllm_das.moe import qwen4_softmax
     from vllm.platforms import current_platform
@@ -25,6 +25,7 @@ def activate(monkeypatch):
     calls = []
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
     monkeypatch.setattr(current_platform, "device_name", "hcu")
+    monkeypatch.setattr(qwen4_gdn_replay, "install", lambda: calls.append("legacy_replay"))
     monkeypatch.setattr(qwen4_qsa, "install", lambda: calls.append("qsa"))
     monkeypatch.setattr(qwen4_qsa_bf16, "install", lambda: calls.append("bf16"))
     monkeypatch.setattr(
