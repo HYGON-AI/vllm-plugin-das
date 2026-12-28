@@ -40,7 +40,7 @@ class LocalSparseBackend(ROCMAiterMLASparseBackend):
         return LocalMetadata
 
 
-def local_sparse_provider(config):
+def local_sparse_provider(config, *, core_pcp=False):
     e5m2 = config.cache_config.cache_dtype == "fp8_e5m2"
     if not optional_custom_ops_allowed():
         if e5m2:
@@ -50,8 +50,10 @@ def local_sparse_provider(config):
     if not e5m2 and callable(getattr(aiter, "get_mla_metadata_info_v1", None)):
         return None
     parallel = config.parallel_config
-    if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
-        raise ValueError("Local GLM Loop sparse attention requires PCP1 and DCP1")
+    if parallel.decode_context_parallel_size != 1:
+        raise ValueError("Local GLM sparse attention requires DCP1")
+    if parallel.prefill_context_parallel_size != 1 and not core_pcp:
+        raise ValueError("Local GLM Loop sparse attention requires PCP1")
     if config.cache_config.cache_dtype not in LocalSparseBackend.supported_kv_cache_dtypes:
         raise ValueError("Local GLM Loop sparse attention requires BF16 or per-tensor FP8 KV")
     from flash_mla.flash_mla_interface import flash_mla_sparse_fwd
@@ -128,7 +130,9 @@ def bind_sparse_reader(model, config):
 
     if getattr(config.attention_config, "hisparse_config", None) is not None:
         return
-    provider = local_sparse_provider(config)
+    # Core gathers and writes both caches before calling _forward_sparse_mqa.
+    # DCP1 leaves no partial outputs to merge. GLM Loop has its own writer.
+    provider = local_sparse_provider(config, core_pcp=True)
     if provider is None:
         return
     for layer in model.modules():

@@ -23,7 +23,7 @@ def _resolve_deferred_reduction(config, moe, kernel):
 class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
     def __init__(self, weight, activation, moe, config):
         super().__init__(moe)
-        from .ct_w4a8 import _schema
+        from .ct_w4a8 import _schema, use_pcp_ht_break
         if not _schema(weight,activation):
             raise ValueError('HCU CT W4A8 requires symmetric static channel INT4 and dynamic token INT8')
         if moe.moe_backend!='deep_gemm' or moe.has_bias or moe.in_dtype!=torch.bfloat16 or not moe.is_act_and_mul or getattr(moe.activation,'value',moe.activation)!='silu':
@@ -32,6 +32,7 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
             raise ValueError('HCU CT W4A8 requires standard SwiGLU alpha/beta')
         self._config=config
         self._backend=moe.moe_parallel_config.all2all_backend
+        self._pcp_ht_break = use_pcp_ht_break(config, self._backend)
         self._capacity=moe.max_num_tokens
         self._packed=None
         self._failed=False
@@ -139,6 +140,11 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
             global_num_experts=layer.global_num_experts,expert_map=layer.expert_map,
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             shared_experts=shared_experts,shared_experts_input=shared_experts_input)
+        if self._pcp_ht_break:
+            from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+            if BreakableCUDAGraphCapture.is_active():
+                from ..dsv4_breakable import apply_ht_capture
+                return apply_ht_capture(self.moe_kernel, **kwargs)
         from hcu_vllm_das.moe.ct_w4a8_overlap import apply_ll_overlap
 
         return apply_ll_overlap(self.moe_kernel, kwargs)

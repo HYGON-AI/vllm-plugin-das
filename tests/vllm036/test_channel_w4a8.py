@@ -160,3 +160,28 @@ def test_deferred_reduction_respects_selected_combine(backend, tp, ep, reduced, 
         _resolve_deferred_reduction(cfg, moe, kernel)
         assert moe.skip_final_all_reduce == (
             skip and not (tp == 1 and ep and reduced and backend.startswith("deepep_")))
+
+
+def test_pcp_high_throughput_needs_a_breakable_piecewise_graph():
+    from vllm.config import CUDAGraphMode as Mode
+    from hcu_vllm_das.quantization.ct_w4a8 import use_pcp_ht_break
+
+    ht = "deepep_high_throughput"
+    parallel = SimpleNamespace(prefill_context_parallel_size=8, data_parallel_size=1,
+                               use_ubatching=False)
+    model = SimpleNamespace(enforce_eager=False, quantization="hcu_channel_w4a8")
+    compilation = SimpleNamespace(cudagraph_mode=Mode.PIECEWISE, use_breakable_cudagraph=True)
+    config = SimpleNamespace(parallel_config=parallel, model_config=model,
+                             compilation_config=compilation)
+    assert use_pcp_ht_break(config, ht)
+    assert not use_pcp_ht_break(config, "deepep_low_latency")
+    for target, name, value in (
+        (model, "enforce_eager", True), (model, "quantization", "hcu_dsv41_ct_w4a8"),
+        (parallel, "data_parallel_size", 2), (parallel, "prefill_context_parallel_size", 1),
+        (parallel, "use_ubatching", True), (compilation, "use_breakable_cudagraph", False),
+        (compilation, "cudagraph_mode", Mode.FULL_AND_PIECEWISE),
+    ):
+        saved = getattr(target, name)
+        setattr(target, name, value)
+        assert not use_pcp_ht_break(config, ht)
+        setattr(target, name, saved)

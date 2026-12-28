@@ -38,7 +38,7 @@ def test_local_sparse_owns_short_prefill_and_keeps_other_backends(monkeypatch):
 
     monkeypatch.setattr(rocm, "DeepseekV32MLAAttention", Layer)
     provider = object()
-    monkeypatch.setattr(local, "local_sparse_provider", lambda config: provider)
+    monkeypatch.setattr(local, "local_sparse_provider", lambda config, *, core_pcp: provider if core_pcp else None)
     layer, other = Layer(), Layer()
     other.attn_backend = object
     model = NS(modules=lambda: [layer, other])
@@ -61,3 +61,21 @@ def test_local_sparse_owns_short_prefill_and_keeps_other_backends(monkeypatch):
     assert seen[0][:3] == (provider, "q", "cache")
     assert seen[0][3].tolist() == [[1], [3]]
     assert seen[0][4:] == (meta, layer, layer)
+
+
+def test_pcp_reader_requires_core_writer_and_no_decode_shards(monkeypatch):
+    import sys
+    from hcu_vllm_das.models.glm_loop.hcu import local_sparse as local
+
+    cfg = NS(cache_config=NS(cache_dtype="auto"),
+             parallel_config=NS(prefill_context_parallel_size=8, decode_context_parallel_size=1))
+    monkeypatch.setattr(local, "optional_custom_ops_allowed", lambda: True)
+    monkeypatch.setitem(sys.modules, "aiter", NS())
+    provider = object()
+    monkeypatch.setitem(sys.modules, "flash_mla.flash_mla_interface", NS(flash_mla_sparse_fwd=provider))
+    with pytest.raises(ValueError, match="PCP1"):
+        local.local_sparse_provider(cfg)
+    assert local.local_sparse_provider(cfg, core_pcp=True) is provider
+    cfg.parallel_config.decode_context_parallel_size = 2
+    with pytest.raises(ValueError, match="DCP1"):
+        local.local_sparse_provider(cfg, core_pcp=True)

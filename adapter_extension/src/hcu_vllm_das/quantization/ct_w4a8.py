@@ -15,6 +15,22 @@ from .ct_w4a8_schema import schema_matches as _schema
 NAME = 'hcu_dsv41_ct_w4a8'
 
 
+def use_pcp_ht_break(config, backend):
+    """Only Core breakable PIECEWISE captures can replay dynamic HT eagerly."""
+    if (backend != "deepep_high_throughput"
+            or config.parallel_config.prefill_context_parallel_size <= 1
+            or config.parallel_config.data_parallel_size != 1
+            or getattr(config.parallel_config, "use_ubatching", False)
+            or config.model_config.enforce_eager
+            or getattr(config.model_config, "quantization", None) != "hcu_channel_w4a8"):
+        return False
+    from vllm.config import CUDAGraphMode
+
+    compilation = config.compilation_config
+    return (compilation.cudagraph_mode == CUDAGraphMode.PIECEWISE
+            and compilation.use_breakable_cudagraph)
+
+
 def validate_topology(config, moe):
     p, actual = config.parallel_config, moe.moe_parallel_config
     errors=[]
@@ -22,8 +38,9 @@ def validate_topology(config, moe):
         if getattr(p,name) != 1: errors.append(name+' must be 1')
     if config.lora_config is not None or p.enable_eplb or p.enable_elastic_ep:
         errors.append('LoRA/EPLB/Elastic EP are outside the packed ownership contract')
-    if p.prefill_context_parallel_size > 1 and not config.model_config.enforce_eager:
-        errors.append('PCP>1 requires eager execution')
+    if (p.prefill_context_parallel_size > 1 and not config.model_config.enforce_eager
+            and not use_pcp_ht_break(config, actual.all2all_backend)):
+        errors.append("PCP>1 requires eager execution or breakable PIECEWISE channel HT")
     if any(type(v) is not int or v <= 0 for v in (p.data_parallel_size,p.prefill_context_parallel_size,moe.max_num_tokens)):
         errors.append('parallel widths/capacity must be positive integers')
     if actual.all2all_backend == 'allgather_reducescatter':
