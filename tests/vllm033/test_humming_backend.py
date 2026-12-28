@@ -309,6 +309,57 @@ def test_projection_layout(config, monkeypatch, target_ep, finalized_model, wqb,
         assert ("apply" in vars(dec.attn.indexer.wq_b.quant_method)) == (active and i in (2, 8, 14))
 
 
+@pytest.mark.parametrize("selection", ["auto", "humming"])
+@pytest.mark.parametrize("layout", ["strided", "negative", "device", "dtype", "shape", "missing"])
+def test_weight_scale_rejected_before_pack(finalized_model, selection, layout):
+    layer = finalized_model.layers[0].attn.wo_b
+    n = layer.weight.shape[1]
+    layer.weight_scale = {
+        "strided": torch.ones(n, 2)[:, :1],
+        "negative": torch._neg_view(torch.ones(n, 1)),
+        "device": torch.ones(n, 1, device="meta"),
+        "dtype": torch.ones(n, 1, dtype=torch.float16),
+        "shape": torch.ones(1, n),
+        "missing": None,
+    }[layout]
+    pack = Mock(wraps=h.probe_projections()[0])
+    args = (layer, "wo_b", (pack, Mock()), None, None, selection, 0)
+    if selection == "humming":
+        with pytest.raises(RuntimeError, match="wo_b required.*unsupported CT layout"):
+            proj._install(*args)
+    else:
+        assert not proj._install(*args)
+    pack.assert_not_called()
+    assert "apply" not in vars(layer.quant_method)
+
+
+@pytest.mark.parametrize("vector", [True, False])
+def test_weight_scale_rechecked_at_dispatch(finalized_model, monkeypatch, vector):
+    layer = finalized_model.layers[0].attn.wo_b
+    weight = layer.weight
+    k, n = weight.shape
+    if vector:
+        layer.weight_scale = layer.weight_scale.flatten()
+    layer.scheme = NS(kernel=object())
+    layer._hcu_int8_empty_witness = NS(weight=weight, data_ptr=weight.data_ptr(),
+                                       scheme=layer.scheme, kernel=layer.scheme.kernel)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: weight.device.index)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    pages = NS(complete_prompts=True, has_cached_prefix=False, transport_only=False)
+    rows = 1024
+    x = torch.empty(rows, k, dtype=torch.bfloat16)
+    quant = Mock(return_value=(torch.empty_like(x, dtype=torch.int8), torch.ones(rows, 1), None))
+    pack = Mock(wraps=h.probe_projections()[0])
+    gemm = Mock(return_value=torch.empty(rows, n, dtype=torch.bfloat16))
+    assert proj._install(layer, "wo_b", (pack, gemm), quant, lambda: pages, "humming", 0)
+    assert layer.quant_method.apply(layer, x) is gemm.return_value
+    layer.weight_scale = torch.ones(n, 2)[:, :1]
+    assert layer.quant_method.apply(layer, x) == "native"
+    pack.assert_called_once()
+    quant.assert_called_once()
+    gemm.assert_called_once()
+
+
 def test_strict_requires_nonempty_registration(config, monkeypatch, finalized_model):
     monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", "humming")
     monkeypatch.setenv("HCU_DSV41_PREFILL_HUMMING_WQB", "0")

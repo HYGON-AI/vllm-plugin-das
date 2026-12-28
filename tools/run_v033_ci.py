@@ -70,6 +70,7 @@ def _has_hcu_contracts(path):
 
 
 EXTERNAL_INPUTS = {
+    'tests/vllm033/test_humming_prefill_plan.py': 'RUN_HUMMING_PREFILL_PLAN',
     'tests/vllm033/gfx938/test_v41_int8_projections.py': 'DSV41_W4A8_CHECKPOINT',
     'tests/vllm033/gfx938/test_hy4_ihc_launch_gpu.py': 'RUN_HCU_HY4_IHC_GPU',
     'tests/vllm033/test_hy4_standard_pd_proxy.py': 'HY4_PD_PROXY_PATH',

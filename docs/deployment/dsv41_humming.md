@@ -73,7 +73,7 @@ export HCU_DSV41_HUMMING_MEGAMOE=auto
 | 4082 | 4082 | 0 |
 | 0（空回放） | 0 | 0 |
 
-在全组上限为 4098 时，上表三种情况均进入两轮。不要按本卡行数提前退出。回归用例 `test_humming_plan_splits_uneven_pcp8` 调用该版本的实际 Python 分块代码，用 meta 张量检查输入、路由和输出的切片长度与偏移，替换了 IPC 和单块设备计算。缺少对应 Humming 模块时该用例会跳过。
+在全组上限为 4098 时，上表三种情况均进入两轮。不要按本卡行数提前退出。回归用例 `test_humming_plan_splits_uneven_pcp8` 调用该版本的实际 Python 分块代码，用 meta 张量检查输入、路由和输出的切片长度与偏移，替换了 IPC 和单块设备计算。
 
 ## 投影行数下限
 
@@ -107,5 +107,14 @@ python3 -B -m pytest -q --noconftest -p no:cacheprovider \
   tests/vllm033/test_shared_act_quant_dispatch.py::test_shared_int8_row_gate \
   tests/vllm033/test_shared_act_quant_dispatch.py::test_shared_int8_binding_preserves_existing_scope
 ```
+
+默认 portable CI 在收集前排除依赖真实 Humming 的 6 个分块用例，保留 MegaMoE 加载和回退测试。安装兼容的 Humming 后，可单独执行以下命令。
+
+```bash
+PYTHONPATH="$PWD/adapter_extension/src:$PYTHONPATH" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+python3 -B -m pytest -q --noconftest -p no:cacheprovider tests/vllm033/test_humming_prefill_plan.py
+```
+
+在已安装 Humming 的 CI 镜像中，设置 `RUN_HUMMING_PREFILL_PLAN=1` 可将这 6 项加入 `python -I tools/run_v033_ci.py --tier portable`。该命令会清除 `PYTHONPATH`，需确保镜像里的 Python 可直接导入 Humming。启用后缺少模块或接口不兼容会使测试失败。所有 portable 测试仍要求零跳过。
 
 CPU 测试用模拟的设备属性和 EP 通信覆盖分支。实际八卡运行时要复核每卡日志、KV 容量和输出。

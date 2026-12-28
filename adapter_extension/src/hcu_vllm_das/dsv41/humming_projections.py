@@ -42,6 +42,13 @@ def _eligible(name, x, extra, device, pages):
     return x.dtype == torch.bfloat16 and extra is None
 
 
+def _valid_weight_scale(layer, n, device):
+    scale = getattr(layer, "weight_scale", None)
+    return (isinstance(scale, torch.Tensor) and scale.layout == torch.strided
+            and scale.dtype == torch.float32 and scale.device == device
+            and scale.shape in ((n,), (n, 1)) and scale.is_contiguous() and not scale.is_neg())
+
+
 class _Projection:
     def __init__(self, name, layer, original, provider, quant, pages):
         self.name, self.layer, self.original = name, layer, original
@@ -75,9 +82,7 @@ class _Projection:
                 or layer.weight.stride() != (1, self.k) or layer.weight.shape != (self.k, self.n)
                 or layer.weight.is_neg() or prefill_wqb._version(layer.weight) != self.version
                 or layer.scheme is not self.witness.scheme or layer.scheme.kernel is not self.witness.kernel
-                or layer.weight_scale.dtype != torch.float32 or layer.weight_scale.device != self.device
-                or layer.weight_scale.shape not in ((self.n,), (self.n, 1))
-                or not layer.weight_scale.is_contiguous() or layer.weight_scale.is_neg()
+                or not _valid_weight_scale(layer, self.n, self.device)
                 or torch.cuda.current_device() != self.device.index or torch.cuda.is_current_stream_capturing()):
             return self.original(layer, x, extra)
         rows = x.shape[0]
@@ -111,8 +116,8 @@ def _install(layer, name, provider, quant, pages, selection, index):
     attr = "apply_prequantized" if name == "down" else "apply"
     if (layer.bias is not None or not layer.weight.is_cuda
             or layer.weight.shape != (k, n) or layer.weight.dtype != torch.int8
-            or layer.weight.stride() != (1, k) or layer.weight_scale.shape not in ((n,), (n, 1))
-            or layer.weight_scale.dtype != torch.float32 or layer.weight.is_neg()
+            or layer.weight.stride() != (1, k) or layer.weight.is_neg()
+            or not _valid_weight_scale(layer, n, layer.weight.device)
             or getattr(layer, "_hcu_int8_empty_state", None) != "ready"
             or getattr(layer, "_hcu_int8_empty_witness", None) is None
             or attr in vars(method) or not callable(getattr(method, attr, None))
