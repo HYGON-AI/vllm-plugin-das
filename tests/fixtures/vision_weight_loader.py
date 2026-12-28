@@ -4,7 +4,8 @@
 import ast
 import weakref
 from pathlib import Path
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
+
 import torch
 
 
@@ -21,7 +22,8 @@ def real_row_loader():
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(source), 'exec'), ns)
     cls = type("RowParallelLinear", (torch.nn.Module,), {name: ns[name] for name in ("weight_loader", "weight_loader_v2")})
     ns["RowParallelLinear"] = cls
-    owner = cls();owner.tp_size, owner.tp_rank, owner.is_quantization = 1, 0, True
+    owner = cls()
+    owner.tp_size, owner.tp_rank, owner.is_quantization = 1, 0, True
     return owner
 
 

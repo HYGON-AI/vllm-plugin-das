@@ -1,7 +1,8 @@
 """Opt-in model-free real HCU norm -> INT8 projection review regressions.
 
-Uses real production forward/take/INT8 kernels, a small explicitly bound model
-fixture, and real Dynamo fullgraph. No CPU mathematical kernel substitutes.
+Run in a fresh worker with the compiled Gemma binding enabled before import.
+See docs/validation/qwen36-gfx936.md for the device test environment.
+The fixture uses the production normalization and INT8 kernels with Dynamo.
 """
 import os
 
