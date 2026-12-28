@@ -2,10 +2,11 @@
 """Specialize Flash's single-group, biased sigmoid routing on HCU."""
 
 import math
-import os
 from types import MethodType
 
 import torch
+
+from ...environment import _MASTER_SWITCH, _flag
 
 
 def _routing_contract(router):
@@ -54,31 +55,13 @@ def _compute_routing(self, hidden_states, router_logits, indices_type, *, input_
             padding = padding[:rows].unsqueeze(1)
             weights = weights.masked_fill(padding, 0)
             ids = ids.masked_fill(padding, -1)
-    # Only record a successful D4 launch during stream capture. Dynamo must
+    # Only record a successful launch during stream capture. Dynamo must
     # neither trace a capture query nor guard on a mutable diagnostics set.
     if (not torch.compiler.is_compiling()
             and hasattr(self, "_hcu_d4_router_capture_rows")
             and torch.cuda.is_current_stream_capturing()):
         self._hcu_d4_router_capture_rows.add(rows)
     return weights, ids
-
-
-def _d4_router_enabled(cfg):
-    if os.environ.get("HCU_HY4_FLASH_D4_FUSED_ROUTER") != "1":
-        return False
-    from .tp_dp_dfly_graph import enabled as dfly_graph_enabled
-    from .tp_dp_graph import native_pd_consumer_requested
-
-    spec = cfg.speculative_config
-    return (
-        spec is not None and spec.method == "dfly" and spec.num_speculative_tokens == 5
-        and not getattr(spec, "enable_adaptive_verification", False)
-        and getattr(spec, "num_speculative_tokens_per_batch_size", None) is None
-        and cfg.attention_config.hisparse_config is None
-        and cfg.cache_config.cache_dtype == "fp8_ds_mla"
-        and cfg.compilation_config.cudagraph_mode.name == "FULL_AND_PIECEWISE"
-        and native_pd_consumer_requested(cfg) and dfly_graph_enabled(cfg)
-    )
 
 
 def bind_native_fused_router(router, quant_config):
@@ -94,18 +77,18 @@ def bind_native_fused_router(router, quant_config):
         return
     cfg = get_current_vllm_config()
     p = cfg.parallel_config
-    topology = (p.tensor_parallel_size, p.pipeline_parallel_size, p.data_parallel_size,
-                p.prefill_context_parallel_size, p.decode_context_parallel_size)
-    d4 = topology == (2, 1, 2, 1, 1)
+    # This gate runs locally on one tensor of global expert logits. Neither
+    # the parallel width nor the KV connector or draft model changes it.
     if p.enable_expert_parallel or p.enable_eplb or p.enable_elastic_ep:
         return
-    if topology != (4, 1, 1, 1, 1) and not (d4 and _d4_router_enabled(cfg)):
+    if (not _flag(_MASTER_SWITCH, default=True)
+            or not _flag("HCU_HY4_FLASH_D4_FUSED_ROUTER", default=True)):
         return
     offload = cfg.offload_config
     if offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0:
         return
     props = torch.cuda.get_device_properties()
-    if (props.gcnArchName.split(":")[0], props.multi_processor_count) != ("gfx936", 80):
+    if props.gcnArchName.split(":")[0] != "gfx936":
         return
     from .sigmoid_gate import flash_sigmoid_gate
     if hasattr(router, "_hcu_flash_original_routing"):
@@ -116,8 +99,7 @@ def bind_native_fused_router(router, quant_config):
         return
     router._hcu_flash_original_routing = router._compute_routing.__func__
     router._hcu_flash_fused_gate = flash_sigmoid_gate
-    if d4:
-        router._hcu_d4_router_capture_rows = set()
+    router._hcu_d4_router_capture_rows = set()
     router._compute_routing = MethodType(_compute_routing, router)
     from vllm.logger import init_logger
 

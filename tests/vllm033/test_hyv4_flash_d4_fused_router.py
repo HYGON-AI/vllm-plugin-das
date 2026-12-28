@@ -2,6 +2,7 @@
 """CPU-only binding checks. See test_hyv4_flash_fused_routing_hcu for device tests."""
 
 import importlib
+import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -44,9 +45,8 @@ class Tensor:
 
 class D4RouterTests(unittest.TestCase):
     def setUp(self):
-        # Exercise the real TP/DP DFly and Mooncake predicates in an isolated
-        # package without importing the device plugin or initializing torch.
-        package = ModuleType("_flash_d4_test")
+        # Import the actual switch policy in an isolated CPU package.
+        package = ModuleType("_flash_d4_test.models.hy_v4_flash")
         package.__path__ = [str(ROOT / "adapter_extension/src/hcu_vllm_das/models/hy_v4_flash")]
         self.props = NS(gcnArchName="gfx936:xnack-", multi_processor_count=80)
         self.capture = Mock(return_value=False)
@@ -75,10 +75,17 @@ class D4RouterTests(unittest.TestCase):
                                   kv_role="kv_consumer"),
             offload_config=NS(uva=NS(cpu_offload_gb=0), prefetch=NS(offload_group_size=0)),
         )
+        spec = importlib.util.spec_from_file_location(
+            "_flash_d4_test.environment",
+            ROOT / "adapter_extension/src/hcu_vllm_das/environment.py",
+        )
+        policy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(policy)
         modules = {
+            spec.name: policy,
             package.__name__: package,
-            "_flash_d4_test.aiter_w4a8_moe": NS(HYV4FlashAiterW4A8Config=Quant),
-            "_flash_d4_test.sigmoid_gate": NS(flash_sigmoid_gate=self.gate),
+            "_flash_d4_test.models.hy_v4_flash.aiter_w4a8_moe": NS(HYV4FlashAiterW4A8Config=Quant),
+            "_flash_d4_test.models.hy_v4_flash.sigmoid_gate": NS(flash_sigmoid_gate=self.gate),
             "torch": NS(Tensor=Tensor, empty=Tensor, float32="fp32", bfloat16="bf16", int32="i32",
                         compiler=NS(is_compiling=self.compiling),
                         cuda=NS(is_available=lambda: True, get_device_properties=lambda: self.props,
@@ -90,13 +97,10 @@ class D4RouterTests(unittest.TestCase):
             "vllm.model_executor.layers.fused_moe.router.grouped_topk_router":
                 NS(GroupedTopKRouter=Router),
         }
-        flags = {f"HCU_HY4_FLASH_EXPERIMENTAL_{name}": "1" for name in
-                 ("PD", "PARALLEL_PD", "PARALLEL_PD_GRAPH", "TP_DP_DFLY", "PD_DFLY")}
-        flags[SWITCH] = "1"
-        for context in (patch.dict(sys.modules, modules), patch.dict(os.environ, flags)):
+        for context in (patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True)):
             context.start()
             self.addCleanup(context.stop)
-        self.target = importlib.import_module("_flash_d4_test.fused_routing")
+        self.target = importlib.import_module("_flash_d4_test.models.hy_v4_flash.fused_routing")
 
     def bind(self):
         router = Router()
@@ -109,35 +113,35 @@ class D4RouterTests(unittest.TestCase):
         self.assertIs(router._compute_routing.__func__, Router._compute_routing)
         self.assertFalse(hasattr(router, "_hcu_d4_router_capture_rows"))
 
-    def test_default_off_and_tp4_unchanged(self):
-        del os.environ[SWITCH]
-        self.check_original()
-        for value in ("0", "true", "1"):
-            os.environ[SWITCH] = value
-            if value != "1":
-                self.check_original()
-            with (patch.object(self.p, "tensor_parallel_size", 4),
-                  patch.object(self.p, "data_parallel_size", 1)):
+    def test_enabled_by_default_without_launch_requirements(self):
+        self.cfg.speculative_config = self.cfg.kv_transfer_config = None
+        self.cfg.compilation_config.cudagraph_mode.name = "PIECEWISE"
+        for tp, dp in ((1, 1), (2, 2), (4, 1), (2, 4), (8, 1)):
+            with (self.subTest(tp=tp, dp=dp),
+                  patch.object(self.p, "tensor_parallel_size", tp),
+                  patch.object(self.p, "data_parallel_size", dp)):
                 router = self.bind()
                 self.assertIs(router._compute_routing.__func__, self.target._compute_routing)
-                self.assertFalse(hasattr(router, "_hcu_d4_router_capture_rows"))
 
-    def test_d4_rejects_unqualified_workers(self):
+    def test_explicit_rollback(self):
+        for name in (SWITCH, "VLLM_HCU_USE_CUSTOM_OPS"):
+            for value in ("0", "off", "False"):
+                with self.subTest(name=name, value=value), patch.dict(os.environ, {name: value}):
+                    self.check_original()
+            with patch.dict(os.environ, {name: "true"}):
+                self.assertIs(self.bind()._compute_routing.__func__, self.target._compute_routing)
+
+    def test_rejects_incompatible_workers(self):
         cfg = self.cfg
         for owner, key, value in (
-            (self.p, "data_parallel_size", 4), (self.p, "data_parallel_size_local", 1),
             (self.p, "enable_expert_parallel", True), (self.p, "enable_eplb", True),
-            (self.p, "prefill_context_parallel_size", 2), (self.p, "decode_context_parallel_size", 2),
-            (cfg, "speculative_config", None), (cfg.speculative_config, "num_speculative_tokens", 4),
-            (cfg.speculative_config, "enable_adaptive_verification", True),
-            (cfg.speculative_config, "num_speculative_tokens_per_batch_size", [1, 5]),
-            (cfg, "kv_transfer_config", None), (cfg.kv_transfer_config, "kv_role", "kv_producer"),
-            (cfg.kv_transfer_config, "kv_connector", "other"), (cfg.cache_config, "cache_dtype", "auto"),
-            (cfg.compilation_config.cudagraph_mode, "name", "PIECEWISE"),
-            (cfg.attention_config, "hisparse_config", {}), (self.envs, "VLLM_BATCH_INVARIANT", True),
-            (self.props, "multi_processor_count", 64), (self.props, "gcnArchName", "gfx938"),
+            (self.p, "enable_elastic_ep", True), (self.envs, "VLLM_BATCH_INVARIANT", True),
+            (cfg.offload_config.uva, "cpu_offload_gb", 1),
+            (cfg.offload_config.prefetch, "offload_group_size", 1),
+            (Router, "top_k", 8), (Router, "global_num_experts", 128),
+            (Router, "scoring_func", "softmax"), (self.props, "gcnArchName", "gfx938"),
         ):
-            with self.subTest(key=key, value=value), patch.object(owner, key, value, create=True):
+            with self.subTest(key=key, value=value), patch.object(owner, key, value):
                 self.check_original()
 
     def test_capture_reports_only_successful_fused_calls(self):
