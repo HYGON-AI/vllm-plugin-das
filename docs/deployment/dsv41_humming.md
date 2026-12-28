@@ -108,11 +108,12 @@ python3 -B -m pytest -q --noconftest -p no:cacheprovider \
   tests/vllm033/test_shared_act_quant_dispatch.py::test_shared_int8_binding_preserves_existing_scope
 ```
 
-默认 portable CI 在收集前排除依赖真实 Humming 的 6 个分块用例，保留 MegaMoE 加载和回退测试。安装兼容的 Humming 后，可单独执行以下命令。
+只有将 `RUN_HUMMING_PREFILL_PLAN` 设为 `1` 才会启用依赖真实 Humming 的 6 个分块用例。未设置或取值为 `0`、`false` 等其他值时，portable CI 在收集前排除该文件，直接运行 pytest 也不会收集这 6 项。MegaMoE 加载和回退测试仍会运行。安装兼容的 Humming 后，可单独执行以下命令。
 
 ```bash
-PYTHONPATH="$PWD/adapter_extension/src:$PYTHONPATH" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-python3 -B -m pytest -q --noconftest -p no:cacheprovider tests/vllm033/test_humming_prefill_plan.py
+RUN_HUMMING_PREFILL_PLAN=1 PYTHONPATH="$PWD/adapter_extension/src:$PYTHONPATH" \
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -B -m pytest -q --noconftest -p no:cacheprovider \
+  tests/vllm033/test_humming_prefill_plan.py
 ```
 
 在已安装 Humming 的 CI 镜像中，设置 `RUN_HUMMING_PREFILL_PLAN=1` 可将这 6 项加入 `python -I tools/run_v033_ci.py --tier portable`。该命令会清除 `PYTHONPATH`，需确保镜像里的 Python 可直接导入 Humming。启用后缺少模块或接口不兼容会使测试失败。所有 portable 测试仍要求零跳过。

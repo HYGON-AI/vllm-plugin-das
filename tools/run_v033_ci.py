@@ -81,7 +81,9 @@ def selected_files(tier, environment):
     """External assets are opt-in. Invalid configured paths must still fail."""
     files = test_files(tier)
     for name, key in EXTERNAL_INPUTS.items():
-        if name in files and not environment.get(key):
+        value = environment.get(key)
+        enabled = value == '1' if key == 'RUN_HUMMING_PREFILL_PLAN' else bool(value)
+        if name in files and not enabled:
             print(f'{tier}: {name} requires {key}', file=sys.stderr)
             files.remove(name)
     return files

@@ -31,6 +31,29 @@ def model():
               decoder_replay_start=20, decoder_replay_layers=object())
 
 
+@pytest.mark.parametrize("value", [None, "0", "false", "1"])
+def test_direct_plan_collection(monkeypatch, value):
+    import subprocess
+    from pathlib import Path
+
+    if value is None:
+        monkeypatch.delenv("RUN_HUMMING_PREFILL_PLAN", raising=False)
+    else:
+        monkeypatch.setenv("RUN_HUMMING_PREFILL_PLAN", value)
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    plan = Path(__file__).with_name("test_humming_prefill_plan.py")
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "--noconftest",
+         "-p", "no:cacheprovider", str(plan)],
+        capture_output=True, text=True, timeout=60,
+    )
+    expected = 6 if value == "1" else 0
+    assert result.returncode == (0 if expected else pytest.ExitCode.NO_TESTS_COLLECTED), (
+        result.stdout, result.stderr)
+    assert result.stdout.count("::test_humming_plan_splits_uneven_pcp8[") == expected
+
+
 def test_modes(monkeypatch):
     assert h.mode("MEGAMOE") == h.mode("PROJECTIONS") == "auto"
     monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", "native")

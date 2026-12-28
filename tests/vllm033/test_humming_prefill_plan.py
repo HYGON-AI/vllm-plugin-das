@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in CPU checks for the installed Humming HIP PrefillPlan."""
+import os
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
-import torch
 
-from hcu_vllm_das.moe import dsv41_w4a8_megamoe as w4
+# Direct pytest discovery bypasses the portable runner. Collect no cases
+# unless explicitly enabled, including when invoked with --noconftest.
+__test__ = os.getenv("RUN_HUMMING_PREFILL_PLAN") == "1"
 
 
 @pytest.mark.parametrize("descriptor,rows,live", [
@@ -14,10 +16,13 @@ from hcu_vllm_das.moe import dsv41_w4a8_megamoe as w4
     (False, 4098, 4098), (False, 4082, 4082), (False, 0, 0),
 ])
 def test_humming_plan_splits_uneven_pcp8(monkeypatch, descriptor, rows, live):
+    import torch
+    import humming.ops.hip_megamoe as hip
+    from hcu_vllm_das.moe import dsv41_w4a8_megamoe as w4
+
     # Exercise the provider's real Python forward, replacing only IPC and
     # device launches. Two complete requests of 16383 and 16385 give
     # [4082, 4098, ...] with the same two launches on all PCP8 ranks.
-    import humming.ops.hip_megamoe as hip
     spec = hip.MoESpec(8, 448, 6, 5120, 2304, 4096)
     plan = object.__new__(hip.HummingMegaMoEPrefillPlan)
     plan.spec, plan.device = spec, torch.device("meta")

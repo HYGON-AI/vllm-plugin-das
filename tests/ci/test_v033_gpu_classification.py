@@ -53,8 +53,14 @@ class HardwareClassificationTests(unittest.TestCase):
         default = runner.selected_files('portable', {})
         self.assertIn('tests/vllm033/test_humming_megamoe_cpu.py', default)
         self.assertNotIn('tests/vllm033/test_humming_prefill_plan.py', default)
+        for value in ('', '0', 'false', 'true', '01'):
+            with self.subTest(value=value):
+                self.assertEqual(runner.selected_files('portable', {'RUN_HUMMING_PREFILL_PLAN': value}),
+                                 default)
         enabled = runner.selected_files('portable', {'RUN_HUMMING_PREFILL_PLAN': '1'})
         self.assertEqual(set(enabled) - set(default), {'tests/vllm033/test_humming_prefill_plan.py'})
+        self.assertIn('tests/vllm033/test_hy4_standard_pd_proxy.py',
+                      runner.selected_files('portable', {'HY4_PD_PROXY_PATH': '0'}))
 
     def test_workspace_and_masked_experts_are_native_contracts(self):
         for name in ('test_hy4_prefill_workspace_gpu.py', 'test_minimax31_ll_gpu.py'):
