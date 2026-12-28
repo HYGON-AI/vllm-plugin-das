@@ -42,6 +42,13 @@ PINS = {
     ),
 }
 SYMBOL = {32: "hy4_h32_strided", 64: "hy4_swa512"}
+# HIP defaults to an ID derived from absolute build paths. Preserve the
+# original driver IDs for these exact source pairs only, one per variant.
+CUID = {
+    "dsa_base": "8087f86516319037", "dsa_wait4": "67d0dcfa027adcf5",
+    "dsa_hot": "8adf82604702f1ad", "swa_base": "b4a920883816aab3",
+    "swa_hot": "fb15c38c394fd4b8",
+}
 FLAGS = """
 -O3 -std=c++20 -shared -fPIC -ffast-math -DFLASH_MLA_BF16_TYPE=1
 -DHIP_ENABLE_WARP_SYNC_BUILTINS -DDCU_ASM -fno-finite-math-only -mcode-object-version=6
@@ -207,13 +214,14 @@ def main():
         (d / "native.hip").write_text(hip)
         h = 32 if name.startswith("dsa") else 64
         library = d / ("lib" + SYMBOL[h] + ".so")
+        flags = [f"-cuid={CUID[name]}", *FLAGS]
         info = dict(variant=name, heads=h, keys=2048 if h == 32 else 512,
-                    source_sha256=PINS[name], compiled=False, flags=FLAGS)
+                    source_sha256=PINS[name], compiled=False, flags=flags)
         if args.compile:
             env = dict(os.environ, HIP_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES="",
                        CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1")
             with (d / "compile.log").open("x") as log:
-                subprocess.run([args.aicc, *FLAGS, "-I" + str(include),
+                subprocess.run([args.aicc, *flags, "-I" + str(include),
                                 str(d / "native.hip"), "-o", str(library)],
                                env=env, cwd=d, timeout=300, check=True,
                                stdout=log, stderr=subprocess.STDOUT)

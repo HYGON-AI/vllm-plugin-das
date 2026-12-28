@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Make only the specified reproduction inputs. Never start the server or client.
+set -euo pipefail
+: "${KIT:?set KIT to the original pdbench.py}"
+: "${TOKENIZER:?set TOKENIZER to a local tokenizer directory}"
+: "${1:?usage: bash make_data.sh NEW_DATA_ROOT [1m|256k|both]}"
+bucket=${2:-both}
+case "$bucket" in 1m|256k|both) ;; *) echo "Expected 1m, 256k or both" >&2; exit 2;; esac
+here=$(cd "$(dirname "$0")" && pwd)
+KIT=$(realpath -e "$KIT")
+TOKENIZER=$(realpath -e "$TOKENIZER")
+dataset=$(dirname "$KIT")/dataset
+py=$(command -v "${PYTHON:-python3}")
+export KIT TOKENIZER HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+umask 077
+printf '%s  %s\n' \
+    e0d4c7108a9abc2e845373bc30f6d61757b09f08f6d44059ffa292990a14a672 "$KIT" \
+    8c09f462f6b19cabdf1bbd606d61df6925ea0f21dd4b824584ddad43a89b52d4 "$dataset/gen_prefix_dataset.py" \
+    e0bd6450960637e4f850d9555533db00f5c5214b2858e9b4c91b45dd9c6c6723 "$dataset/gen_dataset.py" | sha256sum -c -
+mkdir -- "$1"
+root=$(realpath -e "$1")
+generate() {
+    local b=$1 file=$2 count=$3 offset=$4 ratio=$5
+    ( cd "$dataset"
+      "$py" -B -s gen_prefix_dataset.py --tokenizer "$TOKENIZER" --scenario "hy4-flash-$b" \
+        --prefix-hit-ratio "$ratio" --num-prompts "$count" --offset-base "$offset" \
+        --out "$root/$b/$file.jsonl" > "$root/$b/$file.gen.log" 2>&1 )
+}
+verify_inputs() {
+    "$py" -B "$here/client.py" --check-inputs --data "$root" --bucket "$1" > "$root/$1.inputs.json"
+    echo "$1 verified"
+}
+if [[ $bucket != 256k ]]; then
+    mkdir "$root/1m"
+    # Use the complete C6 input files. The C1 source files supply the original disjoint warmup.
+    for spec in 'c1_r2 c1_r2 4101000' 'c1_r3 c1_r3 4201000' 'c6 c6_r1 4006000' 'c6_r2 c6_r2 4106000'; do
+        read -r source_name name offset <<< "$spec"
+        if [[ -n ${ORIGINAL_1M:-} ]]; then
+            cp -- "$ORIGINAL_1M/dataset_hy4flash_1m_prefix94_ponly100_$source_name.jsonl" "$root/1m/$name.jsonl"
+        else
+            generate 1m "$name" 100 "$offset" 0.9420388146911519
+        fi
+    done
+    ( cd "$root/1m"
+      printf '%s  %s\n' \
+        4f84adba1e9db3bb3b31f06bd36fcc26a9e3e4fa33c518f6be813896557cee53 c1_r2.jsonl \
+        04ab0508f215ba4dc1d57d046a1847982bbad2914d2a1d4f1f76734da053c498 c1_r3.jsonl | sha256sum -c -
+      { tail -n 8 c1_r2.jsonl; head -n 92 c1_r3.jsonl; } > warm.jsonl )
+    verify_inputs 1m
+fi
+if [[ $bucket != 1m ]]; then
+    mkdir "$root/256k"
+    for spec in 'warm 80 18050000' 'c24_r1 240 18051000' 'c24_r2 240 18052000' \
+                'c30_r1 300 18053000' 'c30_r2 300 18054000'; do
+        read -r name count offset <<< "$spec"
+        generate 256k "$name" "$count" "$offset" 0.9544753086419753
+    done
+    verify_inputs 256k
+fi

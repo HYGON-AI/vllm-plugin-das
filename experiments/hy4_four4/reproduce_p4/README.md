@@ -1,0 +1,87 @@
+# HY4-Flash W4A8 超节点单 P 复现
+
+这组实验在 gfx938、64 CU 的四张 HCU 上运行一个 vLLM 0.33 实例。TP1、PP1、DP1、PCP4、EP4 共用四张卡。只测 prefill 和首 token，保留 Mooncake producer 配置。两个桶分开测，输出固定为 1，无法据此计算稳态 TPOT 或完整 PD 的吞吐。
+
+先用 `rpc` 复现对照。其他变体用于比较，不能直接把多处同时变更的收益归给单项优化。
+
+| VARIANT | Token 传递与前缀 | BMM 覆盖表 | SWA |
+|---|---|---|---|
+| rpc | 紧凑 int32 传递和公共前缀复用 | Query + Value | 基准 |
+| rpcvalue | 同 rpc | 仅 Value | 基准 |
+| fastids | 增加连续数组路径 | 仅 Value | 热分支版本 |
+| shkv | 增加 DSA 共享前缀路径 | 仅 Value | 基准 |
+
+共同设置见 [service.json](service.json)。每步全实例 token 预算 40,832，最多 16 条活跃序列。每个 rank 实际行数还取决于缓存、切分和填充。FP8 KV、BF16 prefill、MegaMoE、固定专家映射、MQA 编码、TopK、iHC、Query 工作区和输出拷贝优化均随本目录复现。DSA 默认用 H32 wait4。保持启动环境干净，特别是不要强制设置解码内核。
+
+## 1. 检出和离线核验
+
+```bash
+git clone --branch proj_033_hy4_flash_w4a8_supernode --single-branch \
+    https://github.com/cumtchw/vllm-plugin-das.git
+cd vllm-plugin-das
+git rev-parse HEAD
+export T="$PWD/experiments/hy4_four4/reproduce_p4"
+bash "$T/check_cpu.sh"
+```
+
+保留输出的提交号，复测同一版用 `git checkout --detach <提交号>`。离线检查会生成四套独立源码、五个 Attention 候选源码，并运行 MQA、TopK 和路由测试。只检出代码不会改变当前服务。已有 Python 测试依赖时，可在仓库根目录补跑 13 个适配回归文件。
+
+```bash
+mapfile -t tests < "$T/cpu-tests.txt"
+PYTHONPATH="$PWD/adapter_extension/src" python3 -B -m pytest -q -o addopts= -p no:cacheprovider "${tests[@]}"
+```
+
+## 2. 准备可复测的服务环境
+
+使用独立的 DTK 26.10 容器、CPython 3.12、Torch 2.13、对应 DTK 版 vLLM、HCU Adapter、LightOp、FlashMLA、DeepGEMM、Triton、Mooncake RDMA 与可用的网络接口。并行分词使用 tokenizers 0.23.3 和 transformers 5.20.2。具体包版本和框架文件指纹见 [check_env.py](base/check_env.py)。原始 wheel、模型权重、客户套件、数据和运行日志需另行准备。脚本不会下载这些文件。
+
+1. 按 [基线环境说明](base/README.md) 核对 vLLM 的 [PCP 全局写入补丁](../../hy4_flash_pcp_20261209/core033_pcp_global_write.patch)、HCU Adapter 的 [运行时元数据补丁](../../hy4_flash_share_20261212/adapter_runtime_metadata.patch) 与 [FlashMLA 接口适配](base/adapter_flashmla_optional_abi.patch)。在干净的测试容器中按需应用，已匹配的文件无需重复打补丁。
+2. 在容器内运行 `python3 -B "$T/base/check_env.py"`。出现不一致时先查清版本及路径。构建还需 C 编译器、Python 开发头和 PATH 中的 aicc。
+3. 准备本地授权源码。DeepGEMM 仓库需包含 `00880bd30d2a78ea94ca0ce9c8b799e917475eb0`，LightOp 仓库需包含 `911fcd600023a7f440af68d8173c266448548df4`，FlashMLA 工作树使用 `52f346b143c6551104103692197f968a1948b764`。外部源码不随本目录发布。
+4. 准备所用 W4A8 模型和客户 tokenizer。启动脚本检查 config、tokenizer 和模板文件的 SHA256。权重分片须另核对模型版本。启动参数允许加载模型代码，仅使用可信本地模型。
+
+## 3. 编译和单卡校验
+
+在服务容器中设置实际路径。BUILD 必须是仓库外尚不存在的目录，DEVICE 指一张已分配的空闲卡。脚本在子进程中限定可见设备，不会启动模型服务或替换已安装的包。
+
+```bash
+export DG=/path/to/deepgemm-das
+export LIGHTOP_ROOT=/path/to/lightop
+export FLASHMLA_SRC=/path/to/flashmla
+export MODEL=/path/to/hy4-flash-w4a8
+export TOKENIZER=/path/to/customer-tokenizer
+export VARIANT=rpc DEVICE=0
+export BUILD="$(mktemp -d)/build"
+bash "$T/build.sh"
+```
+
+[构建脚本](build.sh) 依次准备插件和原生 Token ID 扩展、[MLS](mls/README.md)、[DSA 与 SWA](resident/README.md)、[MQA](mqa/README.md)、[TopK](topk/README.md)。MLS 与 resident 固定 HIP 编译单元 ID，避免绝对路径改变生成文件。MQA 和 TopK 编译后要通过单卡对照，随后把实际库指纹写入新的插件副本。最终入口是 `$BUILD/topk/src`。保留构建目录及校验 JSON。若中途失败，保留日志并使用新 BUILD 重试。
+
+## 4. 启动四卡实例
+
+使用 Bash，将 DEVICES、IFACE 和 NODE_IP 改成本机实际分配的四卡及 RDMA 网口。选择四个连续空闲端口。默认 HTTP 仅监听本机。每个并行实例须使用互不相交的设备、端口和独立目录。
+
+```bash
+export DEVICES=0,1,2,3
+export IFACE=rdma_interface_name
+export NODE_IP=local_interface_ip
+export PORT=29420
+args=(--variant "$VARIANT" --src "$BUILD/topk/src" --model "$MODEL" --tokenizer "$TOKENIZER"
+      --resident "$BUILD/resident" --resident-results "$BUILD/resident.json"
+      --mls "$BUILD/mls/libhy4_mls_template.so" --mqa "$BUILD/mqa"
+      --devices "$DEVICES" --interface "$IFACE" --address "$NODE_IP" --port "$PORT")
+python3 -B "$T/serve.py" "${args[@]}" --run "$BUILD/check"
+python3 -B -u "$T/serve.py" "${args[@]}" --run "$BUILD/run" --start >"$BUILD/server.log" 2>&1
+```
+
+第一条命令生成 `check/launch.json`，逐项检查路径、源码、库、资格记录、BMM 表和静态专家映射。第二条命令前台运行。使用另一个终端检查 `curl -fsS "http://127.0.0.1:$PORT/health"`，确认四个 rank 的拓扑、内核启用日志、无回退和无异常。停止时在服务终端按 Ctrl+C。回退时用先前的 BUILD、对应 VARIANT 和新运行目录。
+
+要独立验证不同的 H32 分支，在两条启动命令都加 `--dsa-hot`。要评估 Top16 路由，按 [路由候选说明](routing/README.md) 在完整单卡校验后另建目录，显式使用生成的启动器和 `--route28`。两项均为候选。单卡验证不代表模型精度或整机收益。
+
+## 5. 客户端、复算和可比较范围
+
+使用单独的 vLLM 0.24.0 客户端环境，按 [完整客户端步骤](client/CLIENT.md) 生成或核验输入，分别运行 1M C6、256K C24/C30。服务端编译缓存目录为 `$BUILD/run/cc`，需在客户端可读。C 表示客户端并发。256K 的 24 和 30 为扩展档，不能用于替代客户原始协议验收。桶名沿用套件场景，实测请求长度以生成文件和客户端记录为准，不能把桶名当成单次调度 token 数。
+
+- 独立预热并确认编译、调优、图捕获已稳定。每桶另跑 80 条预热，各并发两轮。单独保留预热、失败、抢占、命中和编译变化，跳过不稳定数据的性能比较。
+- 结果按四卡折算。联合达成率取输入和未命中输入两项达成率的较小值。带 profiler 的数据只用于归因。多实例并行筛选后还须独占复核并完成模型精度验收。
+- 保存提交号、容器版本、运行目录、客户端原始记录和服务日志。原始日志留在受控环境。分析入口包括 [逐流算子拆解](breakdown.py)、[主机与设备间隔](host_gaps.py) 和 [BMM 覆盖核验](verify_bmm.py)。

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+t=$(cd "$(dirname "$0")" && pwd -P)
+cd "$t/../../.."
+export PYTHONDONTWRITEBYTECODE=1
+scratch=$(mktemp -d)
+echo "Offline output: $scratch"
+for profile in rpc rpcvalue fastids shkv; do
+    python3 -B "$t/prepare.py" "$scratch/$profile" --source-only --variant "$profile"
+done
+python3 -B "$t/resident/build.py" "$scratch/kernels"
+( cd "$t/topk"; python3 -B -m unittest -q test_single.py test_reproduce.py )
+( cd "$t/mqa"; python3 -B -m unittest -q test_mqa.py )
+( cd "$t/routing"; python3 -B -m unittest -q test_router28.py )
+python3 -B "$t/serve.py" --help >/dev/null
+python3 -B "$t/client/client.py" --help >/dev/null
+python3 -B "$t/client/results.py" --help >/dev/null
+bash -n "$t/client/make_data.sh"
+bash -n "$t/build.sh"
+printf 'Offline source and unit checks passed. Outputs retained at %s\n' "$scratch"

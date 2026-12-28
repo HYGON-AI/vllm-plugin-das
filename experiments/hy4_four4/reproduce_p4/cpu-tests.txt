@@ -1,0 +1,13 @@
+tests/vllm033/test_hy4_flash_gate_out_cpu.py
+tests/vllm033/test_hy4_flash_ihc_pre_norm_cpu.py
+tests/vllm033/test_hyv4_flash_dsa_resident32_cpu.py
+tests/vllm033/test_hyv4_flash_engram_ep8_layout_cpu.py
+tests/vllm033/test_hyv4_flash_ep8_megamoe_mls_cpu.py
+tests/vllm033/test_hyv4_flash_ep8_numa_gate_cpu.py
+tests/vllm033/test_hyv4_flash_indexpool_dynamic_gate_cpu.py
+tests/vllm033/test_hyv4_flash_logits_budget_cpu.py
+tests/vllm033/test_hyv4_flash_pcp8_fast_gates_cpu.py
+tests/vllm033/test_hyv4_flash_pcp_budget_cpu.py
+tests/vllm033/test_hyv4_flash_query_workspace_cpu.py
+tests/vllm033/test_hyv4_flash_static_calibration_cpu.py
+tests/vllm033/test_hyv4_flash_top511_into_cpu.py

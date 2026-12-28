@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import statistics
 
-from build import FLAGS, HEADERS, PINS, SYMBOL, digest
+from build import CUID, FLAGS, HEADERS, PINS, SYMBOL, digest
 
 
 def load_family(root, heads):
@@ -26,7 +26,7 @@ def load_family(root, heads):
                 or tuple(meta["source_sha256"]) != expected
                 or (digest(d / "candidate.h"), digest(d / "native.hip")) != expected
                 or digest(library) != meta["library_sha256"]
-                or meta["headers"] != HEADERS or meta["flags"] != FLAGS):
+                or meta["headers"] != HEADERS or meta["flags"] != [f"-cuid={CUID[name]}", *FLAGS]):
             raise ValueError(f"Build manifest mismatch for {name}")
         handles.append(ctypes.CDLL(str(library.resolve()), mode=ctypes.RTLD_LOCAL))
         entry = getattr(handles[-1], symbol)

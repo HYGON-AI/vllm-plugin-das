@@ -11,8 +11,8 @@ from tempfile import TemporaryDirectory
 
 HERE=Path(__file__).resolve().parent
 REPO=HERE.parents[2]
-VARIANTS=('rpc','fastids','shkv')
-OVERLAYS={'rpc':('rpc',),'fastids':('rpc','array'),'shkv':('rpc','shared')}
+VARIANTS=('rpc','rpcvalue','fastids','shkv')
+OVERLAYS={'rpc':('rpc',),'rpcvalue':('rpc',),'fastids':('rpc','array'),'shkv':('rpc','shared')}
 
 def sha(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()

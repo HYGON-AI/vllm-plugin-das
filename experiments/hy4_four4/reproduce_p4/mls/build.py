@@ -29,7 +29,10 @@ GENERATED = {
     KERNEL: '338f6cc227facdf88d4e159836d08bd582c129cfb9819a91d4da8a32d2b6286e',
     'experiment.hip': '0026422d79c8be46b8fe8d26e4f3e710d8de8b7e4c92189acc8536904744eb62',
 }
+# The default HIP compilation-unit ID varies with the absolute build paths.
+# Pin the original driver ID for this exact source and retain the full .so check.
 FLAGS = [
+    '-cuid=4fe01f236bed35b0',
     '-O3', '-std=c++17', '-shared', '-fPIC', '-ffast-math',
     '-mllvm=-support-768-vgprs=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS',
     '-mcode-object-version=6', '--offload-arch=gfx938',

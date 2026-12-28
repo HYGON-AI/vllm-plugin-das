@@ -9,6 +9,7 @@ import re
 import runpy
 import sys
 import sysconfig
+import tempfile
 
 from base.check_env import check_mqa
 from prepare import HERE, REPO, VARIANTS, OVERLAYS, read, sha
@@ -47,6 +48,17 @@ def qualify_binary(src,pyfile,library,marker):
     require(reference.count(marker)==1 and reference.replace(marker,sha(library))==actual,
             'Binary and source do not match for '+pyfile)
 
+def check_resident(r):
+    require(r['complete'] and r['hardware'].split(':')[0]=='gfx938', 'Resident checks incomplete')
+    required = {(32, 67, 'guard'), (64, 67, 'guard')}
+    for heads, layouts in [(32, ('grouped','random')), (64, ('window','random'))]:
+        required.update((heads, rows, layout) for rows in (5455,10208) for layout in layouts)
+    for case in r['cases']:
+        require(case['output_lse_max_bit_exact'] and case['guard_pass'], 'Resident comparison failed')
+        required.discard((case['heads'], case['rows'], case['locality']))
+    require(not required, 'Missing resident test cases: '+str(sorted(required)))
+
+
 def materialize(args):
     env=read(HERE/'service.json')['env']
     argv=read(HERE/'service.json')['argv']
@@ -75,12 +87,13 @@ def materialize(args):
             'c6135fff90740b61345f95f2965aabf73d849ca40e129721c3a4631748eaad0a')
     require(sha(mls)=='958105abd325fd4b9999e21f3a53696de781b1ff3fe70bb29c9875708e9f477a','MLS kernel mismatch')
     prefix='HCU_HY4_FLASH_'
-    dsa=resident/'dsa_wait4/libhy4_h32_strided.so'
+    dsa_variant='dsa_hot' if args.dsa_hot else 'dsa_wait4'
+    dsa=resident/dsa_variant/'libhy4_h32_strided.so'
     swa_variant='swa_hot' if args.variant=='fastids' else 'swa_base'
     swa=resident/swa_variant/'libhy4_swa512.so'
     r=read(args.resident_results)
-    require(r['complete'] and len(r['cases'])>=10,'Resident checks incomplete')
-    for label,path,h,key in [('DSA_RESIDENT32',dsa,32,'dsa_wait4'),('SWA_RESIDENT512',swa,64,swa_variant)]:
+    check_resident(r)
+    for label,path,h,key in [('DSA_RESIDENT32',dsa,32,dsa_variant),('SWA_RESIDENT512',swa,64,swa_variant)]:
         digest=sha(path)
         libs=r['libraries'][str(h)]
         pin=libs.get(key,libs.get('live') if key=='swa_base' else None)
@@ -90,6 +103,9 @@ def materialize(args):
     if args.variant=='fastids':env[prefix+'RPC_ARRAY']='1'
     if args.variant=='shkv':env[prefix+'DSA_SHARED_PREFIX']='1'
     table=HERE/'data'/('qv.csv' if args.variant=='rpc' else 'value.csv')
+    expected = {'qv.csv':'d93289acdd7282f28fd54a18811d7642b4edc177b0e093d9b62a9109989f0570',
+                'value.csv':'c54acc868a90af1ff3eae046d7782b01bc854c8896d5b8ea115220439beec966'}
+    require(sha(table)==expected[table.name], 'BMM table mismatch')
     env.update(HIP_VISIBLE_DEVICES=args.devices,HY4_FLASH_MODEL_PATH=str(model),
         VLLM_HOST_IP=args.address,VLLM_PORT=str(args.port+2),VLLM_MOONCAKE_BOOTSTRAP_PORT=str(args.port+1),
         GLOO_SOCKET_IFNAME=args.interface,NCCL_SOCKET_IFNAME=args.interface,
@@ -107,7 +123,7 @@ def materialize(args):
     overlay=w/'indexpool'
     from importlib import metadata
     adapter=Path(metadata.distribution('hcu_adapter').locate_file('hcu_adapter')).resolve()
-    w.mkdir(parents=True)
+    w.mkdir(parents=True,mode=0o700)
     generator=REPO/'experiments/hy4_flash_share_20261212/prepare_dynamic_indexpool.py'
     runpy.run_path(str(generator))['build_overlay'](adapter,overlay)
     for name,digest in INDEX.items():
@@ -115,8 +131,11 @@ def materialize(args):
     roots=[overlay,src,encoder,adapter.parent]
     env['PYTHONPATH']=os.pathsep.join(map(str,roots))
     for name in ('cc','tmp','config'):(w/name).mkdir()
+    # Multiprocessing appends socket names. Keep them under the system limit.
+    if len(os.fsencode(env['TMPDIR']))>48 and args.start:
+        env['TMPDIR']=tempfile.mkdtemp(prefix='hy4p4-',dir='/tmp')
     (w/'config/config.json').write_text(json.dumps(cfg,ensure_ascii=False,indent=2))
-    (w/'launch.json').write_text(json.dumps(dict(argv=argv,env=env,variant=args.variant,
+    (w/'launch.json').write_text(json.dumps(dict(argv=argv,env=env,variant=args.variant,dsa=dsa_variant,
         table_sha256=sha(table)),indent=2))
     return argv,env,w
 
@@ -130,11 +149,15 @@ def main():
     p.add_argument('--port',type=int,default=29420)
     p.add_argument('--address',required=True)
     p.add_argument('--interface',required=True)
+    p.add_argument('--dsa-hot',action='store_true',help="Opt in to the separately tested H32 candidate")
     p.add_argument('--start',action='store_true')
     args=p.parse_args()
     argv,env,w=materialize(args)
     print('Prepared',w/'launch.json',flush=True)
     if not args.start:return
+    for key in tuple(os.environ):
+        if key.startswith(('HCU_HY4_FLASH_', 'HCU_FLASH_P_')):
+            os.environ.pop(key, None)
     for key in ('HCU_HY4_FLASH_EXPERIMENTAL_SUPERNODE16','HY4_FLASH_MAP_MODE','HY4_FLASH_MAP_SOURCE',
                 'HY4_FLASH_MAP_SHA256','DG_W4A8_MLS_DECODE'):
         os.environ.pop(key,None)
