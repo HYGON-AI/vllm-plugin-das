@@ -310,17 +310,15 @@ def _run_cpu_suite():
         def test_eager_version_mutation_declines_cached_carrier(self):
             quant.COMPILED_ENABLED = False
             producer, consumer = norm.HcuGemmaRMSNorm(), Projection()
-            with torch.no_grad():
-                x = torch.ones(4, 2048, dtype=torch.bfloat16)
-                def execute(a, residual, weight):
-                    output = a.clone()
-                    native_norm(a, weight, 1e-6, output)
-                    return output, *quantize(output)
-                with patch.object(quant, '_execute', execute):
-                    out = quant.apply(x, None, producer.weight, producer=producer)
-                out.neg_()
-                self.assertIsNone(quant.take(consumer, out))
-                self.assertFalse(hasattr(out, quant._CARRIER_ATTRIBUTE))
+            for binding in (None, producer):
+                with self.subTest(bound=binding is not None), torch.no_grad():
+                    object.__setattr__(consumer, '_hcu_gemma_norm_producer', binding)
+                    out = torch.ones(4, 2048, dtype=torch.bfloat16)
+                    with patch.object(quant, '_execute', return_value=(out, *quantize(out))):
+                        quant.apply(out, None, producer.weight, producer=producer)
+                    out.neg_()
+                    self.assertIsNone(quant.take(consumer, out))
+                    self.assertFalse(hasattr(out, quant._CARRIER_ATTRIBUTE))
 
         def test_eager_checks_policy_only_for_a_pending_operand(self):
             quant.COMPILED_ENABLED = False

@@ -294,13 +294,9 @@ def take(layer, x):
     reference = getattr(x, _PRODUCER_ATTRIBUTE, None)
     producer = reference() if reference is not None else None
     version = getattr(x, _VERSION_ATTRIBUTE, None)
-    # An inference tensor without an explicit bound producer/consumer has no
-    # mutation proof. Requantize its current value instead of trusting identity.
-    safe_version = version is not None and version == _version(x)
-    safe_binding = (producer is not None
-                    and getattr(layer, '_hcu_gemma_norm_producer', None) is producer)
-    safe = (producer is not None and hooks_allow(producer, layer)
-            and (safe_version or safe_binding)
+    # A module binding cannot rule out an in-place write in eager mode.
+    safe = (version is not None and version == _version(x)
+            and producer is not None and hooks_allow(producer, layer)
             and not (getattr(layer, 'input_is_parallel', True) is False
                      and getattr(layer, 'tp_size', 1) > 1))
     discard(x)
