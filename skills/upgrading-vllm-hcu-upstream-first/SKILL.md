@@ -21,6 +21,18 @@ the master switch, default graph and long prompts on the installed packages.
 - Check the target and draft separately. Compare the safetensors names, dtypes
   and physical order against the CT groups and the actual Core layer prefixes.
   A packed target can carry either INT8 or packed INT4 draft experts.
+- For a packed DeepGEMM target with genuine INT8 experts in the draft, use
+  `--speculative-config '{"method":"mtp","num_speculative_tokens":3,"moe_backend":"auto"}'`.
+  Keep the official INT8 oracle first. Test TP, PCP with DeepEP HT, and DP
+  with DeepEP LL independently. Check the selected kernel on the draft.
+  Reconcile deferred reduction only after the combine implementation reports
+  a reduced result with no remaining TP shards. Preserve explicit backends.
+- Test the masked INT8 fallback with
+  `python -m pytest -q tests/vllm036/test_ct_int8_ll_hcu.py` on an idle HCU.
+  Include a zero-count expert, change the counts and inputs on graph replay,
+  and compare live rows after both projections. Use Core's FP32 scale
+  parameters when checking BF16 checkpoint scales. Record transport,
+  MTP acceptance and end-to-end accuracy separately from these component tests.
 - Resolve single-decoder aliases through Core CT matching for every expert and
   projection. Preserve ignored and explicitly mapped layers. Keep the mapping
   local to the draft and check the custom-op switch. Use Core's matched target

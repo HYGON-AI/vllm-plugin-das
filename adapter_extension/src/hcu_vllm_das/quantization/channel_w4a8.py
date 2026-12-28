@@ -68,6 +68,51 @@ class ChannelW4A8Method(CompressedTensorsW8A8Int8MoEMethod):
         self.packed.state = "ready"
 
 
+class DeepEPChannelInt8Method(CompressedTensorsW8A8Int8MoEMethod):
+    """Keep Core's INT8 weights and kernel selection in a mixed CT checkpoint."""
+
+    def __init__(self, weight, activation, moe, prefix):
+        from vllm.config import get_current_vllm_config
+
+        super().__init__(weight, activation, moe, prefix)
+        self._config = get_current_vllm_config()
+
+    def process_weights_after_loading(self, layer):
+        from .ct_w4a8_method import _resolve_deferred_reduction
+
+        super().process_weights_after_loading(layer)
+        _resolve_deferred_reduction(self._config, self.moe, self.moe_kernel)
+
+
+def _deep_ep_int8(scheme, moe):
+    from ..environment import optional_custom_ops_allowed
+
+    return (isinstance(scheme, dict) and scheme.get("format") == "int-quantized"
+            and not scheme.get("output_activations")
+            and schema_matches(scheme.get("weights"), scheme.get("input_activations"),
+                               weight_bits=8)
+            and moe.moe_parallel_config.use_ep
+            and moe.moe_parallel_config.all2all_backend in (
+                "deepep_high_throughput", "deepep_low_latency")
+            and _is_hcu() and optional_custom_ops_allowed())
+
+
+def _int8_method(scheme, moe, prefix):
+    weight, activation = scheme["weights"], scheme["input_activations"]
+    try:
+        return DeepEPChannelInt8Method(weight, activation, moe, prefix)
+    except NotImplementedError as exc:
+        # Core 0.36 TritonExperts only accepts Standard activations. Never
+        # override an explicit backend or retry a failure during execution.
+        if (moe.moe_backend != "auto"
+                or moe.moe_parallel_config.all2all_backend != "deepep_low_latency"
+                or not str(exc).startswith("No Int8 MoE backend supports the deployment configuration")):
+            raise
+        from .ct_int8_ll import MaskedChannelInt8Method
+
+        return MaskedChannelInt8Method(weight, activation, moe)
+
+
 class ChannelW4A8Config(CompressedTensorsConfig):
     @classmethod
     def get_name(cls):
@@ -153,6 +198,8 @@ class ChannelW4A8Config(CompressedTensorsConfig):
             draft = self._draft_expert_scheme(layer, prefix)
             if draft is not None:
                 return channel_moe_method(draft, layer.moe_config, prefix)
+            if all(item == scheme for item in schemes) and _deep_ep_int8(scheme, layer.moe_config):
+                return _int8_method(scheme, layer.moe_config, prefix)
         return super().get_quant_method(layer, prefix)
 
 

@@ -8,6 +8,60 @@ import torch
 from hcu_vllm_das.quantization import channel_w4a8 as provider
 
 
+def test_deepep_mixed_int8_admission(monkeypatch):
+    from hcu_vllm_das import environment
+
+    monkeypatch.setattr(provider, "_is_hcu", lambda: True)
+    monkeypatch.setattr(environment, "optional_custom_ops_allowed", lambda: True)
+    parallel = SimpleNamespace(use_ep=True, all2all_backend="deepep_high_throughput")
+    moe = SimpleNamespace(moe_parallel_config=parallel)
+    scheme = {
+        "format": "int-quantized",
+        "weights": dict(type="int", strategy="channel", num_bits=8),
+        "input_activations": dict(type="int", strategy="token", num_bits=8, dynamic=True),
+    }
+    eligible = provider._deep_ep_int8
+    assert eligible(scheme, moe)
+    for other in (None, {}, dict(scheme, format="pack-quantized"),
+                  dict(scheme, weights=dict(scheme["weights"], num_bits=4)),
+                  dict(scheme, weights=dict(scheme["weights"], type="float")),
+                  dict(scheme, input_activations=dict(scheme["input_activations"], symmetric=False))):
+        assert not eligible(other, moe)
+    parallel.all2all_backend = "allgather_reducescatter"
+    assert not eligible(scheme, moe)
+    parallel.all2all_backend = "deepep_high_throughput"
+    parallel.use_ep = False
+    assert not eligible(scheme, moe)
+    parallel.use_ep = True
+    monkeypatch.setattr(environment, "optional_custom_ops_allowed", lambda: False)
+    assert not eligible(scheme, moe)
+
+
+def test_int8_reduction_runs_after_upstream_load(monkeypatch):
+    from vllm import config
+
+    cfg = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1))
+    monkeypatch.setattr(config, "get_current_vllm_config", lambda: cfg)
+    parallel = SimpleNamespace(use_ep=True, all2all_backend="deepep_high_throughput")
+    moe = SimpleNamespace(moe_parallel_config=parallel, skip_final_all_reduce=True)
+
+    def init(self, weight, activation, config, prefix):
+        self.moe = config
+
+    def load(self, layer):
+        assert self.moe.skip_final_all_reduce
+        self.moe_kernel = SimpleNamespace(output_is_reduced=lambda: layer.reduced)
+
+    core = provider.CompressedTensorsW8A8Int8MoEMethod
+    monkeypatch.setattr(core, "__init__", init)
+    monkeypatch.setattr(core, "process_weights_after_loading", load)
+    method = provider.DeepEPChannelInt8Method(None, None, moe, "draft")
+    method.process_weights_after_loading(SimpleNamespace(reduced=False))
+    assert moe.skip_final_all_reduce
+    method.process_weights_after_loading(SimpleNamespace(reduced=True))
+    assert not moe.skip_final_all_reduce
+
+
 def test_signed_codes_and_expert_order():
     # Low nibble first, CT unsigned storage offset 8, including both extremes.
     packed = torch.tensor([[[0x76543210, -0x01234568]], [[-1, 0]]], dtype=torch.int32)
@@ -17,6 +71,67 @@ def test_signed_codes_and_expert_order():
     assert torch.equal(provider.expand_codes(packed), expected)
     with pytest.raises(ValueError):
         provider.expand_codes(packed.float())
+
+
+def test_int8_batched_only_after_core_declines(monkeypatch):
+    from hcu_vllm_das.quantization import ct_int8_ll as ll
+
+    scheme = dict(weights="w", input_activations="x")
+    parallel = SimpleNamespace(all2all_backend="deepep_low_latency")
+    moe = SimpleNamespace(moe_backend="auto", moe_parallel_config=parallel)
+    monkeypatch.setattr(ll, "MaskedChannelInt8Method", lambda *args: ("local", *args))
+    monkeypatch.setattr(provider, "DeepEPChannelInt8Method", lambda *args: ("core", *args))
+    assert provider._int8_method(scheme, moe, "layer") == ("core", "w", "x", moe, "layer")
+
+    def decline(*args):
+        raise NotImplementedError("No Int8 MoE backend supports the deployment configuration")
+
+    monkeypatch.setattr(provider, "DeepEPChannelInt8Method", decline)
+    assert provider._int8_method(scheme, moe, "layer") == ("local", "w", "x", moe)
+    for backend, mode in (("auto", "deepep_high_throughput"), ("triton", "deepep_low_latency")):
+        moe.moe_backend, parallel.all2all_backend = backend, mode
+        with pytest.raises(NotImplementedError, match="No Int8"):
+            provider._int8_method(scheme, moe, "layer")
+
+    def unrelated(*args):
+        raise NotImplementedError("unrelated")
+
+    moe.moe_backend = "auto"
+    monkeypatch.setattr(provider, "DeepEPChannelInt8Method", unrelated)
+    with pytest.raises(NotImplementedError, match="unrelated"):
+        provider._int8_method(scheme, moe, "layer")
+
+
+def test_int8_masked_provider_contract(monkeypatch):
+    import sys
+    from hcu_vllm_das.quantization import ct_int8_ll as ll
+
+    weight = torch.ones(3, 128, 64, dtype=torch.int8)
+    scale = torch.ones(3, 128, 1)
+    pack = lambda w: w.view(3, 4, 32, 64)
+    packed = ll._pack(weight, scale, pack)
+    with pytest.raises(ValueError, match="storage"):
+        ll._pack(weight, scale, lambda w: w.float())
+    with pytest.raises(ValueError, match="aligned"):
+        ll._pack(weight, scale.half(), pack)
+    with pytest.raises(ValueError, match="aligned"):
+        ll._pack(weight.int(), scale, pack)
+    calls = []
+    dg = SimpleNamespace(pack_i8_masked_weight=pack)
+    monkeypatch.setitem(sys.modules, "deepgemm", dg)
+    activation = SimpleNamespace(fuse_silu_mul_quant_ep=lambda x: x)
+    monkeypatch.setitem(sys.modules, "lightop", SimpleNamespace(activation=activation))
+    with pytest.raises(RuntimeError, match="masked INT8"):
+        ll._masked_ops()
+    dg.m_grouped_i8_gemm_nt_masked = lambda *args: calls.append(args)
+    counts = torch.tensor([0, 1, 12], dtype=torch.int32)
+    x, sx = torch.ones(3, 16, 64, dtype=torch.int8), torch.ones(3, 16, 1)
+    out = torch.empty(3, 16, 128, dtype=torch.bfloat16)
+    ll._masked_ops().gemm_masked((x, sx), (packed, scale), out, counts, 16)
+    (a, b, y, rows, hint), = calls
+    assert y is out and rows is counts and hint == 16
+    assert a[0] is x and a[1].shape == (3, 16) and a[1].data_ptr() == sx.data_ptr()
+    assert b[0] is packed and b[1].shape == (3, 128) and b[1].data_ptr() == scale.data_ptr()
 
 
 @pytest.mark.parametrize("kind,bits", [("int", 8), ("float", 8), ("float", 4)])
