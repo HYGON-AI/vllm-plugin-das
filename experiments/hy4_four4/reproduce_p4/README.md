@@ -34,11 +34,13 @@
 
 `gate30host` 在 `gate30equal` 上仅替换两份 Engram 源文件，激活 EP4 主存分片。此版本保留 H32 的 dsa_hot 和 SWA 同优先级调度。与 `ep4host` 比较时要区分这两项差异。请在四个 rank 核查映射页、CPU 内存策略及门控实际命中，再做长输入验证。
 
-96 GB 的卡若报告 98,288 MiB，传入 `--engine-fraction 0.91` 对应 89,442.08 MiB 引擎预算。此参数不限制加载和编译时的峰值。先测一个四卡实例，检查加载、编译、图捕获、KV 池及两桶预热。禁止沿用 144 GB 卡模拟相同预算时的 0.60663375。该组合还需真机验证。
+在报告 98,288 MiB 的 gfx938 卡上，四卡单 P 已用 `ep4host` 和 `--engine-fraction 0.89` 跑通两档长输入。保持 TP1、PCP4、EP4、每步 40,832 token、最多 16 条序列、FP8 KV 和前缀缓存。该比例控制引擎预算，加载和编译时仍可能分配额外显存。较高的 0.91 预算在稳态出现过 HIP 分配失败重试。复测时按客户端计时窗口检查各 rank 分配告警，并单独保留预热日志。
+
+构建前设 `VARIANT=ep4host`。第 4 节的两条命令会传入引擎预算，启动时额外传入 `--precompile`。主存绑定应按实际卡和 NUMA 拓扑选择。单实例测试使用映射到同一 NUMA 节点的四卡。多实例部署前核对驱动允许注册的主存总量，机器空闲内存不能直接当作可注册容量。
 
 在 joint29 基础上，EP4 各 rank 继续拥有四个相邻哈希头，只把本地 BF16 表放入页锁定主存。GPU 通过 UVA 读取，保留原有 EP 通信。需使用具有足够可锁页主存的独立实例。单实例四个 rank 的表合计约 118 GiB，测试环境另观察到 16 个 8 GiB 的主存驻留分配。核对 NUMA 亲和、GPU 及主存峰值、前缀命中、抢占和精度。
 
-将下文构建与启动的 VARIANT 设为 ep4host，启动和配置检查均需显式传入引擎预算。在单卡显存 147440 MiB 的原环境，附加参数 `--engine-fraction 0.60663375 --precompile` 可将引擎预算限制为约 87.35 GiB。该比例不能直接照搬到显存为 98288 MiB 的卡上。相同预算在后者上对应 0.91，实机承载能力有待验证。不要同时开启通用 Engram CPU offload 或 shared 模式。
+将下文构建与启动的 VARIANT 设为 ep4host，启动和配置检查均需显式传入引擎预算。在单卡显存 147440 MiB 的原环境，附加参数 `--engine-fraction 0.60663375 --precompile` 可将引擎预算限制为约 87.35 GiB。该比例不能直接照搬到显存为 98288 MiB 的卡上。相同预算在后者上对应 0.91。不要同时开启通用 Engram CPU offload 或 shared 模式。
 
 复测联合方案时，在构建和启动时选择同一个 VARIANT。启动命令附加 `--precompile` 可在独立 CPU 子进程向本次运行的 Triton 缓存预编译 IndexPool 和 iHC 尾部形状。需要 gfx938 的 HCU Triton 3.7.0 环境。核对 `precompile29.json` 的 complete、cuda_initialized 和键数，联合方案预期 91 个键。仍需分别预热真实请求并检查计时区间内有无新增编译。
 
@@ -94,7 +96,7 @@ export LIGHTOP_ROOT=/path/to/lightop
 export FLASHMLA_SRC=/path/to/flashmla
 export MODEL=/path/to/hy4-flash-w4a8
 export TOKENIZER=/path/to/customer-tokenizer
-export VARIANT=rpc DEVICE=0
+export VARIANT="${VARIANT:-rpc}" DEVICE=0
 export BUILD="$(mktemp -d)/build"
 bash "$T/build.sh"
 ```
@@ -114,8 +116,14 @@ args=(--variant "$VARIANT" --src "$BUILD/topk/src" --model "$MODEL" --tokenizer 
       --resident "$BUILD/resident" --resident-results "$BUILD/resident.json"
       --mls "$BUILD/mls/libhy4_mls_template.so" --mqa "$BUILD/mqa"
       --devices "$DEVICES" --interface "$IFACE" --address "$NODE_IP" --port "$PORT")
+start_opts=()
+if [[ "$VARIANT" == ep4host || "$VARIANT" == gate30host ]]; then
+    # 98,288 MiB/card. Adjust for other device capacities.
+    args+=(--engine-fraction "${ENGINE_FRACTION:-0.89}")
+    start_opts+=(--precompile)
+fi
 python3 -B "$T/serve.py" "${args[@]}" --run "$BUILD/check"
-python3 -B -u "$T/serve.py" "${args[@]}" --run "$BUILD/run" --start >"$BUILD/server.log" 2>&1
+python3 -B -u "$T/serve.py" "${args[@]}" --run "$BUILD/run" "${start_opts[@]}" --start >"$BUILD/server.log" 2>&1
 ```
 
 第一条命令生成 `check/launch.json`，逐项检查路径、源码、库、资格记录、BMM 表和静态专家映射。第二条命令前台运行。使用另一个终端检查 `curl -fsS "http://127.0.0.1:$PORT/health"`，确认四个 rank 的拓扑、内核启用日志、无回退和无异常。停止时在服务终端按 Ctrl+C。回退时用先前的 BUILD、对应 VARIANT 和新运行目录。
