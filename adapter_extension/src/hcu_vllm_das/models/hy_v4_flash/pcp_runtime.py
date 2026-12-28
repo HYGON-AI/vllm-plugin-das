@@ -6,6 +6,12 @@ This admits an experiment; it does not establish model correctness or speed.
 """
 
 import os
+from contextvars import ContextVar
+
+
+# Only set during private producer metadata construction. The normal builder
+# has no PCP-specific keyword on a stock installation.
+global_request_capacity = ContextVar("hy4_flash_global_request_capacity", default=None)
 
 
 _PLANNER_ABI = {
@@ -108,15 +114,52 @@ def enabled(config):
     return True
 
 
-def require_core_contract():
-    from vllm.v1.attention.ops.pcp import PCPTokenMapping, pcp_causal_gather
+def native_global_write():
+    """Recognize older deployments without mixing two sets of PCP hooks."""
+    from vllm.v1.attention.ops import pcp
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.utils import AttentionGroup
 
-    if (not callable(pcp_causal_gather) or not callable(PCPTokenMapping.restore)
-            or not callable(getattr(PCPManager, "init_cache_write", None))
-            or "pcp_write_group" not in AttentionGroup.__dataclass_fields__):
-        raise RuntimeError("Flash PCP requires the Core033 PR71040 global-write backport")
+    parts = (
+        callable(getattr(pcp, "pcp_causal_gather", None)),
+        callable(getattr(getattr(pcp, "PCPTokenMapping", None), "restore", None)),
+        callable(getattr(PCPManager, "init_cache_write", None)),
+        "pcp_write_group" in AttentionGroup.__dataclass_fields__,
+    )
+    if any(parts) and not all(parts):
+        raise RuntimeError("Incomplete native PCP global-write support")
+    return all(parts)
+
+
+def require_core_contract():
+    if native_global_write():
+        return
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
+
+    for method in ("partition_batch", "get_num_tokens_for_dispatch",
+                   "_iter_rank_chunks", "prepare_inputs_for_capture_or_profile",
+                   "_convert_to_gathered_slot_mappings"):
+        if not callable(getattr(PCPManager, method, None)):
+            raise RuntimeError(f"Unsupported Core PCP manager, missing {method}")
+
+
+def use_plugin_runner(config):
+    """Only use plugin PCP hooks on Flash producers without Core support."""
+    return enabled(config) and not native_global_write()
+
+
+def check_stock_worker():
+    """Check that workers use one Core installation, including legacy builds."""
+    import sys
+    from pathlib import Path
+
+    core = Path(sys.modules["vllm"].__file__).resolve().parent
+    for name in ("vllm.v1.worker.gpu.model_runner", "vllm.v1.worker.gpu.pcp_manager",
+                 "vllm.v1.attention.ops.pcp", "vllm.v1.worker.utils",
+                 "vllm.v1.worker.gpu.cudagraph_utils"):
+        module = sys.modules.get(name)
+        if module is not None and not Path(module.__file__).resolve().is_relative_to(core):
+            raise RuntimeError(f"HY4 Flash worker loaded {name} outside {core}")
 
 
 def require_worker(device):
