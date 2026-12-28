@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
-from results import CARDS, DATA, KIT_SHA, TIERS, combine, kit_for, make_row, plan, require, save, sha
+from results import CARDS, DATA, DEFAULT_TIERS, KIT_SHA, TIERS, combine, kit_for, make_row, plan, require, save, sha
 
 def inspect(kit, bucket, tiers, tokenizer, data):
     fp, missing = kit.tokenizer_fingerprint(str(tokenizer))
@@ -107,7 +107,7 @@ def main():
     p.add_argument('--tokenizer', type=Path, default=os.environ.get('TOKENIZER'))
     p.add_argument('--data', type=Path, required=True)
     p.add_argument('--bucket', required=True, choices=TIERS)
-    p.add_argument('--tiers', help='1m: 6. 256k: 24, 30 or 24,30.')
+    p.add_argument('--tiers', help='1m: 6. 256k: 24,30 or 34,36 (or one tier).')
     p.add_argument('--base-url')
     p.add_argument('--served-model-name', default='hy4-flash-int4-w4a8')
     p.add_argument('--cache-dir', type=Path)
@@ -116,7 +116,7 @@ def main():
     a = p.parse_args()
     if not a.tokenizer:
         p.error('Provide --tokenizer or TOKENIZER')
-    tiers = list(map(int, a.tiers.split(','))) if a.tiers else list(TIERS[a.bucket])
+    tiers = list(map(int, a.tiers.split(','))) if a.tiers else list(DEFAULT_TIERS[a.bucket])
     require(tiers and len(set(tiers)) == len(tiers) and set(tiers) <= set(TIERS[a.bucket]),
             'Unsupported or duplicate concurrency')
     kit = kit_for(a.kit, a.bucket)

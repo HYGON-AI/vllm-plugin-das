@@ -2,10 +2,20 @@
 from types import SimpleNamespace
 import unittest
 
-from results import repeat_check
+from results import DEFAULT_TIERS, DATA, plan, repeat_check
 
 
 class RepeatTest(unittest.TestCase):
+    def test_extended_inputs(self):
+        self.assertEqual(DEFAULT_TIERS['256k'], (24, 30))
+        self.assertEqual(next(plan([24])), ('warm', 24, 0, 80))
+        rows = list(plan([34, 36]))
+        self.assertEqual(rows[0], ('warm_edge', 34, 0, 80))
+        self.assertEqual([n for _, _, _, n in rows], [80, 340, 340, 360, 360])
+        self.assertEqual(len({DATA['256k'][k][1] for k, *_ in rows}), 5)
+        with self.assertRaises(ValueError):
+            list(plan([24, 36]))
+
     def test_qpm_ttft_and_extra_guard(self):
         kit = SimpleNamespace(PROTO=dict(disp_warn=.01, disp_fail=.03),
                               spread=lambda x: (max(x) - min(x)) / (sum(x) / len(x)))

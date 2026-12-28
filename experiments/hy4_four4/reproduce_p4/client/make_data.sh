@@ -4,9 +4,9 @@
 set -euo pipefail
 : "${KIT:?set KIT to the original pdbench.py}"
 : "${TOKENIZER:?set TOKENIZER to a local tokenizer directory}"
-: "${1:?usage: bash make_data.sh NEW_DATA_ROOT [1m|256k|both]}"
+: "${1:?usage: bash make_data.sh NEW_DATA_ROOT [1m|256k|edge|both]}"
 bucket=${2:-both}
-case "$bucket" in 1m|256k|both) ;; *) echo "Expected 1m, 256k or both" >&2; exit 2;; esac
+case "$bucket" in 1m|256k|edge|both) ;; *) echo "Expected 1m, 256k, edge or both" >&2; exit 2;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 KIT=$(realpath -e "$KIT")
 TOKENIZER=$(realpath -e "$TOKENIZER")
@@ -31,6 +31,24 @@ verify_inputs() {
     "$py" -B "$here/client.py" --check-inputs --data "$root" --bucket "$1" > "$root/$1.inputs.json"
     echo "$1 verified"
 }
+if [[ $bucket == edge ]]; then
+    mkdir "$root/256k"
+    generate 256k warm_edge 80 24190700 0.9544753086419753
+    # Keep the original sample index and full generator count in each half.
+    for spec in 'c34_r1 340 1001 2001' 'c34_r2 340 3301 3601' \
+                'c36_r1 360 4301 4601' 'c36_r2 360 5301 5601'; do
+        read -r name n first second <<< "$spec"
+        half=$((n / 2))
+        generate 256k "${name}_a" "$n" "$((24190000 + first - 1))" 0.9544753086419753
+        generate 256k "${name}_b" "$n" "$((24190000 + second - 1 - half))" 0.9544753086419753
+        ( cd "$root/256k"
+          { head -n "$half" "${name}_a.jsonl"; tail -n "$half" "${name}_b.jsonl"; } > "$name.jsonl"
+          rm -- "${name}_a.jsonl" "${name}_b.jsonl" )
+    done
+    "$py" -B "$here/client.py" --check-inputs --data "$root" --bucket 256k --tiers 34,36 > "$root/edge.inputs.json"
+    echo 'C34/C36 verified'
+    exit 0
+fi
 if [[ $bucket != 256k ]]; then
     mkdir "$root/1m"
     # Use the complete C6 input files. The C1 source files supply the original disjoint warmup.

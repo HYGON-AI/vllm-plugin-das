@@ -1,6 +1,6 @@
 # HY4 Flash 四卡单 P 对照测试
 
-本目录复现 PCP4 EP4 单实例的内部筛选。客户端使用客户项目的 `pdbench.py`、原始 tokenizer 和完整 JSONL。固定生成 1 个 token，TTFT 包含首 token，无稳态 TPOT。两个负载分开运行。256K 的 C24/C30 超出客户套件原生 C1–8 范围，属于扩展测试。1M 的 C6 虽在原生范围，本脚本也只生成内部对照记录。所有结果均标记 `submission_grade=false`，精度需要另外验证。
+本目录复现 PCP4 EP4 单实例的内部筛选。客户端使用客户项目的 `pdbench.py`、原始 tokenizer 和完整 JSONL。固定生成 1 个 token，TTFT 包含首 token，无稳态 TPOT。两个负载分开运行。256K 的 C24/C30/C34/C36 超出客户套件原生 C1–8 范围，属于扩展测试。1M 的 C6 虽在原生范围，本脚本也只生成内部对照记录。所有结果均标记 `submission_grade=false`，精度需要另外验证。
 
 ## 1. 准备输入
 
@@ -58,3 +58,18 @@ python3 -B results.py run_1m run_256k
 - `eligible` 要求两轮 APC 在原协议区间、抢占为 0、两轮平均 TTFT 不超过 7 秒，TTFT、QPM 与输入 TPM 的轮间相对极差均不超过 3%，且正式轮没有发现编译缓存变化。缓存检查比较 .json、.so、.hsaco、.py 文件的修改时间与大小，仍需结合服务日志确认 JIT 和图捕获完成。只有 `eligible` 且双指标达标才标记 `meets_targets`。这不等于完整验收通过。
 - 单列客户 C9 重复性检查。平均 TTFT 和 QPM 的相对极差取较大值，超过 1% 标为 WARN，超过 3% 标为 FAIL。内部另看输入 TPM 的离散度。WARN 样本应披露波动并复测。旧汇总使用生成它的 Git 版本复核，以免字段变化造成比对失败。
 - 客户端的正式耗时不含每轮 10 次预热。服务端命中率按原脚本的整个 bench 窗口取计数器增量，包含这 10 次请求。独立的 80 条预热在窗口外。不要手工修正命中率。扩展档切换到原客户端测试时，应使用独立的 APC 状态和互不重叠的预热后缀。
+
+## 3. 复现 256K 高并发档
+
+仅用于四卡内部筛选。沿用上方客户端环境和服务变量。保持 PCP4 EP4、单步 40,832 tokens、96 GiB 配置的引擎预算 0.89。下列命令从客户生成器重建输入，核验完整文件的行数和 SHA256。每个正式文件分两段生成，保留原始行号与输出长度序列。独立预热文件 warm_edge.jsonl 对应原扩展测试目录的 warm.jsonl。
+
+```bash
+bash make_data.sh data_edge edge
+for c in 34 36; do
+    python3 -B client.py --data data_edge --bucket 256k --tiers "$c" \
+        --base-url "$URL" --cache-dir "$CACHE" --out "edge_c$c" || exit 1
+    python3 -B results.py "edge_c$c" || exit 1
+done
+```
+
+每档单独预热 80 条，C34 两轮各 340 条，C36 两轮各 360 条。与 C24、C30 分开运行。先核对服务预热和缓存状态，再比较平均 TTFT、P99 TTFT（均为 ms）、PC 命中率和单卡双指标。任何一轮有编译变化都需保留记录并换新结果目录复测。

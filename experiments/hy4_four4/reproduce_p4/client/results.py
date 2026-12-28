@@ -12,7 +12,8 @@ import re
 
 TARGETS = {'256k': (9_100_000, 410_000), '1m': (5_300_000, 300_000)}
 KIT_SHA = 'e0d4c7108a9abc2e845373bc30f6d61757b09f08f6d44059ffa292990a14a672'
-TIERS = {'1m': (6,), '256k': (24, 30)}
+DEFAULT_TIERS = {'1m': (6,), '256k': (24, 30)}
+TIERS = {**DEFAULT_TIERS, '256k': (24, 30, 34, 36)}
 CARDS = 4
 
 
@@ -24,6 +25,11 @@ DATA = {
         'c6_r2': (100, '65a0c73057aa28ad18b08238914c8bbfb0dabe6b5560523653801451489a03a8'),
     },
     '256k': {
+        'warm_edge': (80, '72f4c267ce6210b4f5969ba1089a669a853dc1fcc36253ee36737a5cecdfb987'),
+        'c34_r1': (340, '0f0d2de6b032c6b4f82eaa19c9681cd9c9c0566b033097d84744193e2fd1e6c1'),
+        'c34_r2': (340, '0259de5de9097cbfcb75b7fe9d5c7be3f37f4aa22a8b0da4e33a89b519f38683'),
+        'c36_r1': (360, '4beacad4bb4734cc1d9a1b657d1b72494a450618d5fe7d7933255ff225ded02e'),
+        'c36_r2': (360, 'e027f068e579188509e4abafca6dbbdd419f3f7e2704044dc17f77ac16f07dc0'),
         'warm': (80, 'f296114c0b5388e4e2536873d24386313b9e00c3c9ca5d880aa0b398f825b2cb'),
         'c24_r1': (240, '7bf619b12edc383619210d68f5ebad4a616141d9201af66134a1165d61f48d5a'),
         'c24_r2': (240, '00c190f75ab412c064949b9d2bd033d315979bc7cac6f23bb55356e5b3a7584f'),
@@ -34,7 +40,9 @@ DATA = {
 
 
 def plan(tiers):
-    yield 'warm', tiers[0], 0, 80
+    edge = [c in (34, 36) for c in tiers]
+    require(not any(edge) or all(edge), 'Run C34/C36 separately from C24/C30')
+    yield ('warm_edge' if all(edge) else 'warm'), tiers[0], 0, 80
     for c in tiers:
         for i in (1, 2):
             yield f'c{c}_r{i}', c, i, max(80, 10*c)
@@ -153,7 +161,7 @@ def recompute(folder, kit_file):
         hashes = read(folder / f'{name}.sha256.json')
         for suffix in ('config.json', 'json', 'log', 'before.json', 'after.json', 'compile.json'):
             require(sha(folder / f'{name}.{suffix}') == hashes[suffix], f'{name}: changed {suffix}')
-    make_row(kit, folder, 'warm', tiers[0], 0, 80)
+    make_row(kit, folder, *next(plan(tiers)))
     calculated = []
     for c in tiers:
         rows = [make_row(kit, folder, f'c{c}_r{rep}', c, rep, max(80, 10*c))
