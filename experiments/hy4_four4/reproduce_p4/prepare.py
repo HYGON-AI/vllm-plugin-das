@@ -17,6 +17,7 @@ OVERLAYS={
     'rpcvalue': ('rpc',),
     'fastids': BASE_ARRAY,
     'shkv': ('rpc', 'shared'),
+    'dense29': (*BASE_ARRAY, 'dense29'),
     'skip29': (*BASE_ARRAY, 'skip_meta'),
     'fwht29': (*BASE_ARRAY, 'fwht29'),
     'ihc29': (*BASE_ARRAY, 'ihc29'),

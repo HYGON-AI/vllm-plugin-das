@@ -15,6 +15,7 @@
 
 | VARIANT | 改动 | 核验要点 |
 |---|---|---|
+| dense29 | 为 Q-B 和共享专家两处投影选择分行 INT8 量化内核 | 预热时四个 rank 都应记录 1024、1536、3072 三个宽度的 `DENSE_V2_COMPILED_HIT` 并完成逐码和 scale 检查 |
 | skip29 | 跳过纯稀疏预填充用不到的稠密 MHA 元数据 | 检查四个 rank 的 `HY4 P4 skip dense MHA metadata`。保留 FP8 元数据，短序列、混合批和需要掩码的路径回退 |
 | fwht29 | 扩展 IndexPool 的 FWHT 单 warp 分派 | 对连续 BF16、128 列、新增 163376 至 163840 行且为 16 的倍数进行逐形状校验 |
 | ihc29 | 改变 iHC 残差更新与下一层投影的 Triton 分块 | 仅 gfx938 64 CU，每卡 10218、10220、10222 行 |

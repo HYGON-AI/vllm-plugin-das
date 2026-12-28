@@ -1,0 +1,5 @@
+{
+  "hcu_vllm_das/models/hy_v4_flash/attention.py": "099cc78641c765e9759baacdf72b821fcb92e141587aa0422d572e076d9fd604",
+  "hcu_vllm_das/models/hy_v4_flash/core_moe.py": "53c58ec78c14ae33afcc01b5b9653aa9dc4680f443dae0334811d82cee9d0b64",
+  "hcu_vllm_das/models/hy_v4_flash/dense_v2.py": "2356dcac83428ee304caa1402a42988bd31c06f20765994d604e74b5cf734624"
+}

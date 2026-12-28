@@ -102,6 +102,9 @@ def materialize(args):
         env[prefix+label+'_LIBRARY']=str(path)
         env[prefix+label+'_SHA256']=digest
     if 'array' in features:env[prefix+'RPC_ARRAY']='1'
+    if 'dense29' in features:
+        env[prefix+'DENSE_V2']='1'
+        env[prefix+'DENSE_V2_CHECK']='1'
     if 'fwht29' in features:
         env[prefix+'FWHT_TUNED']='1'
         env[prefix+'FWHT_EXTRA29']='1'
