@@ -23,6 +23,12 @@
 | joint29 | 在 combo29 基础上启用 dense29 | 各 rank 分别核验三种宽度的量化结果 |
 | peak29 | 在 joint29 基础上融合 attention 输出门控和量化，选用 H32 dsa_hot | 每个 rank 核验门控融合与 H32 内核。名称仅标记实验，不能据此判定最优 |
 
+### 四卡主存查表实验 ep4host
+
+在 joint29 基础上，EP4 各 rank 继续拥有四个相邻哈希头，只把本地 BF16 表放入页锁定主存。GPU 通过 UVA 读取，保留原有 EP 通信。需使用具有足够可锁页主存的独立实例。单实例四个 rank 的表合计约 118 GiB，测试环境另观察到 16 个 8 GiB 的主存驻留分配。核对 NUMA 亲和、GPU 及主存峰值、前缀命中、抢占和精度。
+
+将下文构建与启动的 VARIANT 设为 ep4host，启动和配置检查均需显式传入引擎预算。在单卡显存 147440 MiB 的原环境，附加参数 `--engine-fraction 0.60663375 --precompile` 可将引擎预算限制为约 87.35 GiB。该比例不能直接照搬到显存为 98288 MiB 的卡上。相同预算在后者上对应 0.91，实机承载能力有待验证。不要同时开启通用 Engram CPU offload 或 shared 模式。
+
 复测联合方案时，在构建和启动时选择同一个 VARIANT。启动命令附加 `--precompile` 可在独立 CPU 子进程向本次运行的 Triton 缓存预编译 IndexPool 和 iHC 尾部形状。需要 gfx938 的 HCU Triton 3.7.0 环境。核对 `precompile29.json` 的 complete、cuda_initialized 和键数，联合方案预期 91 个键。仍需分别预热真实请求并检查计时区间内有无新增编译。
 
 这些变体只在明确选择时启用。逐位校验、冒烟与正式精度验收分别记录。比较同一数据集两轮的实际输入、未命中输入、TTFT 和抢占，不能用单算子收益推算整机成绩。

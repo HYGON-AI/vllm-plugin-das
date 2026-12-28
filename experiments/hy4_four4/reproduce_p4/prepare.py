@@ -24,6 +24,7 @@ OVERLAYS={
     'ihc29': (*BASE_ARRAY, 'ihc29'),
     'combo29': COMBO,
     'joint29': (*COMBO, 'dense29'),
+    'ep4host': (*COMBO, 'dense29', 'ep4_host'),
     'peak29': (*COMBO, 'dense29', 'gate29'),
 }
 VARIANTS=tuple(OVERLAYS)

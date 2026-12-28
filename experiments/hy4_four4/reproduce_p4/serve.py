@@ -106,6 +106,16 @@ def materialize(args):
     if 'dense29' in features:
         env[prefix+'DENSE_V2']='1'
         env[prefix+'DENSE_V2_CHECK']='1'
+    if 'ep4_host' in features:
+        require(args.engine_fraction is not None and 0.0 < args.engine_fraction < 1.0,
+                'For ep4host, set --engine-fraction explicitly for the local hardware')
+        require(not args.dsa_hot, 'ep4host was tested with the joint29 DSA path')
+        env[prefix+'EP4_PINNED_ENGRAM']='1'
+        idx=argv.index('--gpu-memory-utilization')+1
+        require(argv[idx]=='0.86','Unexpected base GPU utilization')
+        argv[idx]=str(args.engine_fraction)
+    else:
+        require(args.engine_fraction is None, '--engine-fraction is only for ep4host')
     if 'gate29' in features:
         env[prefix+'GATE29']='1'
         env[prefix+'GATE29_CHECK']='1'
@@ -163,6 +173,8 @@ def main():
     p.add_argument('--address',required=True)
     p.add_argument('--interface',required=True)
     p.add_argument('--dsa-hot',action='store_true',help="Opt in to the separately tested H32 candidate")
+    p.add_argument('--engine-fraction',type=float,
+                   help='Explicit vLLM memory fraction for the ep4host experiment only')
     p.add_argument('--precompile',action='store_true',
                    help='Compile Triton tail shapes on CPU into this new run directory')
     p.add_argument('--start',action='store_true')

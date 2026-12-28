@@ -16,6 +16,7 @@ python3 -B "$t/resident/build.py" "$scratch/kernels"
 ( cd "$t/routing"; python3 -B -m unittest -q test_router28.py )
 python3 -B "$t/test_triton29_cpu.py"
 python3 -B "$t/test_gate29_cpu.py"
+python3 -B "$t/test_host_cpu.py"
 ( cd "$t/triton"; python3 -S -B -m unittest -q test_warm29_cpu.py )
 for profile in skip29 combo29 joint29 peak29; do
     python3 -B "$t/skip_meta/test_gate.py" "$scratch/$profile"
