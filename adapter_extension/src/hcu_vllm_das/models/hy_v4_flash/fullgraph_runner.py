@@ -12,10 +12,10 @@ _MIDDLE_SCORING_BOUND = 16384
 
 
 def _qualified_worker_tuple(tp, arch, compute_units):
-    """Keep worker-bank admission scoped to qualified platform/TP pairs."""
-    return ((tp, arch, compute_units) in (
-        (4, "gfx938", 64), (4, "gfx936", 80), (8, "gfx936", 80),
-    ))
+    """The scoring bank depends on the worker architecture and CU count."""
+    return type(tp) is int and tp > 0 and (arch, compute_units) in (
+        ("gfx938", 64), ("gfx936", 80),
+    )
 
 
 def _require_qualified_graph_worker(tp, device):
@@ -27,7 +27,7 @@ def _require_qualified_graph_worker(tp, device):
             tp, str(getattr(properties, "gcnArchName", "")).split(":")[0],
             getattr(properties, "multi_processor_count", None)):
         raise NotImplementedError(
-            "Flash W4A8 Graph worker requires gfx938/64CU TP4 or gfx936/80CU TP4/TP8")
+            "Flash W4A8 Graph worker requires gfx938/64CU or gfx936/80CU")
 
 
 def _is_hisparse_connector(cfg):
@@ -65,7 +65,9 @@ def is_qualified_config(cfg, *, breakable):
                 or model.hf_text_config.model_type != "hy_v4_flash"
                 or compilation.mode.name != "VLLM_COMPILE"
                 or compilation.cudagraph_mode.name != "FULL_AND_PIECEWISE"
-                or parallel.tensor_parallel_size not in (4, 8)
+                or type(parallel.tensor_parallel_size) is not int
+                or parallel.tensor_parallel_size <= 0
+                or getattr(model.hf_text_config, "num_attention_heads", 0) % parallel.tensor_parallel_size
                 or any(getattr(parallel, field) != 1 for field in (
                     "data_parallel_size", "pipeline_parallel_size",
                     "prefill_context_parallel_size", "decode_context_parallel_size"))
@@ -73,9 +75,10 @@ def is_qualified_config(cfg, *, breakable):
                 or type(parallel.disable_custom_all_reduce) is not bool
                 or cfg.lora_config is not None
                 or (cfg.kv_transfer_config is not None and not hisparse)
-                or (hisparse and parallel.tensor_parallel_size != 4)
-                or spec is None or spec.method != "dfly"
-                or spec.num_speculative_tokens != 5
+                or (spec is not None and (
+                    spec.method != "dfly"
+                    or type(spec.num_speculative_tokens) is not int
+                    or not 1 <= spec.num_speculative_tokens <= 16))
                 or cache.cache_dtype != "fp8_ds_mla"
                 or cache.enable_prefix_caching is not False):
             return False

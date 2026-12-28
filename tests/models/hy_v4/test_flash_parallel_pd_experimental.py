@@ -17,7 +17,8 @@ SPEC.loader.exec_module(MODULE)
 
 
 def configuration(mode, tp, pp, dp):
-    hf = NS(model_type="hy_v4_flash")
+    hf = NS(model_type="hy_v4_flash", num_attention_heads=32,
+            n_routed_experts=512, moe_intermediate_size=1536)
     additional = {}
     if mode in ("ll", "ht"):
         setattr(hf, "flash_deepep_native1536" if mode == "ll" else "flash_deepep_ht", True)
@@ -70,7 +71,7 @@ class Admission(unittest.TestCase):
             ("kv_transfer_config", "kv_connector_module_path", "custom.connector"),
             ("kv_transfer_config", "kv_role", "kv_both"),
             ("parallel_config", "tensor_parallel_size", True),
-            ("parallel_config", "tensor_parallel_size", 2),
+            ("parallel_config", "tensor_parallel_size", 3),
             ("parallel_config", "data_parallel_size_local", 4),
             ("parallel_config", "data_parallel_rank", 8),
             ("parallel_config", "pipeline_parallel_size", 2),

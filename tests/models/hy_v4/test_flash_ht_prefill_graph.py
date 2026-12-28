@@ -77,7 +77,7 @@ class HTPrefillGraph(unittest.TestCase):
             ('kv_transfer_config', 'kv_role', 'kv_consumer'),
             ('kv_transfer_config', 'kv_connector', 'NixlConnector'),
             ('kv_transfer_config', 'kv_connector_module_path', 'custom.connector'),
-            ('parallel_config', 'tensor_parallel_size', 1),
+            ('parallel_config', 'tensor_parallel_size', 3),
             ('parallel_config', 'data_parallel_size', 8),
             ('parallel_config', 'data_parallel_size_local', 1),
             ('parallel_config', 'data_parallel_rank', 4),

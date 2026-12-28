@@ -1,4 +1,4 @@
-"""Bound Graph admission to one topology; retain the native TP/DP owner."""
+"""Keep graph admission aligned with native TP/DP and PD ownership."""
 
 from copy import deepcopy
 import importlib.util
@@ -45,7 +45,7 @@ def test_native_topology_and_graph_owners_admit_without_mutation(monkeypatch):
 
 
 @pytest.mark.parametrize('section,field,value', [
-    ('parallel_config', 'tensor_parallel_size', 2),
+    ('parallel_config', 'tensor_parallel_size', 0),
     ('parallel_config', 'data_parallel_size', 4),
     ('parallel_config', 'data_parallel_size_local', 1),
     ('parallel_config', 'enable_expert_parallel', True),
@@ -99,12 +99,18 @@ def native_pd_configuration(monkeypatch):
     return cfg
 
 
-def test_native_pd_graph_keeps_core_owners_and_configuration(monkeypatch):
+@pytest.mark.parametrize('tp,dp', [(1, 2), (2, 2), (2, 3), (2, 4), (4, 2)])
+def test_native_pd_graph_keeps_core_owners_and_configuration(monkeypatch, tp, dp):
     from hcu_vllm_das.models.hy_v4_flash import pd_runtime
     from vllm.compilation import breakable_cudagraph
 
     monkeypatch.setattr(breakable_cudagraph, 'is_breakable_cudagraph_enabled', lambda: False)
+    from vllm.config.parallel import ParallelConfig
+
     cfg = native_pd_configuration(monkeypatch)
+    cfg.parallel_config = ParallelConfig(tensor_parallel_size=tp,
+        data_parallel_size=dp, data_parallel_size_local=dp)
+    assert cfg.speculative_config is None
     before = deepcopy(cfg)
     assert pd_runtime.parallel_pd_enabled(cfg)
     runtime.validate_config(cfg)

@@ -125,6 +125,8 @@ class TestResidentReader(unittest.TestCase):
         self.assertFalse(runner['_admits_hisparse_graph'](cfg))
         cfg.attention_config.hisparse_config = object()
         cfg.parallel_config.tensor_parallel_size = 8
+        self.assertTrue(runner['_admits_hisparse_graph'](cfg))
+        cfg.parallel_config.tensor_parallel_size = 0
         self.assertFalse(runner['is_qualified_config'](cfg, breakable=False))
         cfg.parallel_config.tensor_parallel_size = 4
         cfg.kv_transfer_config.kv_connector_module_path = 'other'

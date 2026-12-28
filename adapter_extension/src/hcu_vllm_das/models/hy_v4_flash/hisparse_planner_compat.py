@@ -248,7 +248,7 @@ def _make_residency_check(original, resolved_type):
 def validate_config_scope(value, *, final=False) -> None:
     """Internal config-owner handshake. Does not install or admit execution.
 
-    Only explicit plugin connector enables the additional planner/DFly5 scope;
+    Only explicit plugin connector enables the additional planner/DFly scope;
     arbitrary/native/MultiConnector KV-transfer configurations remain rejected.
     """
     from .hisparse_config_compat import _graph_requested
@@ -257,8 +257,6 @@ def validate_config_scope(value, *, final=False) -> None:
     _host_bytes(value.kv_transfer_config)
     graph = _graph_requested(value, final=final)
     spec = value.speculative_config
-    if graph and spec is None:
-        raise ValueError("HiSparse FP8 graph requires explicit DFly5")
     if final:
         if value.model_config.original_max_model_len == -1:
             raise ValueError("HiSparse planner does not admit auto-fit model length")
@@ -269,18 +267,18 @@ def validate_config_scope(value, *, final=False) -> None:
             admitted_dtypes = ("fp8_ds_mla",) if graph else (None, "auto", "bfloat16")
             if (type(spec) is not HCUDFlySpeculativeConfig or spec.method != "dfly"
                     or type(spec.num_speculative_tokens) is not int
-                    or spec.num_speculative_tokens != 5
+                    or not 1 <= spec.num_speculative_tokens <= 16
                     or spec.target_model_config is not value.model_config
                     or spec.target_parallel_config is not value.parallel_config
-                    or value.num_lookahead_tokens != 6
+                    or value.num_lookahead_tokens != spec.num_speculative_tokens + 1
                     or spec.parallel_drafting
                     or spec.draft_model_config.dtype != value.model_config.dtype
                     or spec.draft_model_config.enforce_eager is not (not graph)
                     or spec.kv_cache_dtype not in admitted_dtypes
                     or (graph and (spec.enforce_eager is not False
-                        or spec.draft_parallel_config.tensor_parallel_size != 4
+                        or spec.draft_parallel_config.tensor_parallel_size != value.parallel_config.tensor_parallel_size
                         or spec.draft_model_config.max_model_len != value.model_config.max_model_len))):
-                raise ValueError("HiSparse planner requires intact owned DFly5 matching the cache and graph mode")
+                raise ValueError("HiSparse planner requires intact owned DFly matching the cache and graph mode")
     else:
         if value.max_model_len == -1:
             raise ValueError("HiSparse planner does not admit auto-fit model length")
@@ -294,10 +292,10 @@ def validate_config_scope(value, *, final=False) -> None:
                 or set(spec) != args
                 or spec.get("method") != "dfly"
                 or type(spec.get("num_speculative_tokens")) is not int
-                or spec["num_speculative_tokens"] != 5
+                or not 1 <= spec["num_speculative_tokens"] <= 16
                 or (graph and (spec["enforce_eager"] is not False
                                or spec["kv_cache_dtype"] != "fp8_ds_mla"))):
-            raise ValueError("HiSparse planner supports explicit DFly5 only")
+            raise ValueError("HiSparse planner supports explicit DFly only")
 
 
 def _validate_owned(config):

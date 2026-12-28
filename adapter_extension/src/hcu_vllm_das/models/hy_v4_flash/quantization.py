@@ -169,8 +169,31 @@ def validate_channel_w4a8_config(config: object) -> None:
         raise ValueError(error)
 
 
+def validate_channel_int8_config(config: object) -> None:
+    """Validate HY4.1 static per-channel weights and dynamic token INT8."""
+    error = (
+        "HYV4 Flash W8A8 requires symmetric channel INT8 weights and "
+        "dynamic token INT8 activations in compressed CT format"
+    )
+    if not _matches(config, dict(quant_method="compressed-tensors",
+                                 format="int-quantized",
+                                 quantization_status="compressed")):
+        raise ValueError(error)
+    weight = dict(num_bits=8, type="int", strategy="channel", symmetric=True, dynamic=False)
+    activation = dict(num_bits=8, type="int", strategy="token", symmetric=True, dynamic=True)
+    for group in _groups(config, error):
+        w, a = group.get("weights"), group.get("input_activations")
+        if (group.get("format") != "int-quantized"
+                or not _matches(w, weight) or not _matches(a, activation)
+                or not _plain_args(w, channel=True) or not _plain_args(a, channel=True)):
+            raise ValueError(error)
+
+
 def validate_flash_quant_config(config: object) -> str:
-    """Return ``fp8`` or ``channel_w4a8`` without mutating serialized input."""
+    """Classify the serialized Flash recipe without changing it."""
+    if isinstance(config, dict) and config.get("format") == "int-quantized":
+        validate_channel_int8_config(config)
+        return "channel_int8"
     if isinstance(config, dict) and config.get("format") == "pack-quantized":
         validate_channel_w4a8_config(config)
         return "channel_w4a8"
@@ -181,6 +204,22 @@ def validate_flash_quant_config(config: object) -> str:
 # Preserve the validator spellings used by the selective legacy references.
 _validate_fp8_config = validate_fp8_config
 _validate_channel_w4a8_config = validate_channel_w4a8_config
+
+
+def supports_gather_moe(config) -> bool:
+    """Keep AITER for packed experts and use Core's INT8 path for W8A8.
+
+    The model's text config is available before Core builds its CT object.
+    Kernel selection and hardware checks remain with the CT MoE backend.
+    """
+    backend = config.kernel_config.moe_backend
+    recipe = getattr(getattr(config, "quant_config", None), "config", None)
+    if recipe is None:
+        recipe = getattr(config.model_config.hf_text_config, "quantization_config", None)
+    if isinstance(recipe, dict) and recipe.get("format") == "int-quantized":
+        kind = validate_flash_quant_config(recipe)
+        return kind == "channel_int8" and backend in ("auto", "triton")
+    return backend == "aiter"
 
 
 def validate_flash_quant_parallelism(vllm_config, *, enable_eplb=False):
@@ -247,23 +286,30 @@ def _admits_image_prefix_graph(cfg, *, breakable):
     )
     spec = cfg.speculative_config
     from .pd_runtime import experimental_pd_enabled
+    from .parallel_layout import positive, tp_layout
 
+    if cfg.kv_transfer_config is not None:
+        try:
+            if not experimental_pd_enabled(cfg):
+                return False
+        except (ValueError, AttributeError):
+            return False
     return (
         model.architectures == [arch]
         and cfg.use_v2_model_runner
         and model.enforce_eager is False
         and not model.enable_prompt_embeds
         and model.hf_text_config.model_type == "hy_v4_flash"
-        and parallel.tensor_parallel_size == 4
+        and tp_layout(model.hf_text_config, parallel.tensor_parallel_size)
         and type(parallel.disable_custom_all_reduce) is bool
         and cfg.kernel_config.moe_backend == "aiter"
         and (spec is None or (
-            spec.method == "dfly"
-            and spec.num_speculative_tokens == 5
-            and not spec.enforce_eager
-            and spec.kv_cache_dtype in (None, "fp8_ds_mla")
+            getattr(spec, "method", None) == "dfly"
+            and positive(getattr(spec, "num_speculative_tokens", None))
+            and spec.num_speculative_tokens <= 16
+            and getattr(spec, "enforce_eager", None) is False
+            and getattr(spec, "kv_cache_dtype", None) in (None, "fp8_ds_mla")
         ))
-        and (cfg.kv_transfer_config is None or experimental_pd_enabled(cfg))
         and cfg.attention_config.hisparse_config is None
         and cfg.cache_config.cache_dtype == "fp8_ds_mla"
         and cfg.cache_config.enable_prefix_caching is True
@@ -316,8 +362,8 @@ def validate_w4a8_execution(vllm_config):
             or _admits_image_prefix_graph(vllm_config, breakable=breakable)):
         raise NotImplementedError(
             "Channel W4A8 Graph execution requires a qualified Flash V2 "
-            "FULL_AND_PIECEWISE configuration: text DFly5 or TP4 single-image "
-            "prefix caching with AITER MoE and without DFly or HiSparse"
+            "FULL_AND_PIECEWISE configuration with a compatible cache, "
+            "attention layout and execution backend"
         )
     return True
 

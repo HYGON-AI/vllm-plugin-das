@@ -25,7 +25,7 @@ def configuration(tp=4, pcp=2):
         model_config=NS(dtype="torch.bfloat16", quantization="compressed-tensors",
             enforce_eager=False, enable_prompt_embeds=False,
             multimodal_config=NS(language_model_only=True),
-            hf_text_config=NS(model_type="hy_v4_flash", hidden_size=3072,
+            hf_text_config=NS(model_type="hy_v4_flash", hidden_size=3072, num_attention_heads=32,
                 routed_expert_hidden_size=1536, moe_intermediate_size=1536,
                 n_routed_experts=512, num_experts_per_tok=16)),
         kernel_config=NS(moe_backend="aiter", ir_op_priority=NS(
@@ -56,12 +56,12 @@ class PCPPolicy(unittest.TestCase):
         config.parallel_config.prefill_context_parallel_size = 1
         self.assertFalse(policy.enabled(config))
 
-    def test_eight_card_topologies(self):
+    def test_divisible_attention_and_ffn_layouts(self):
         with patch.dict("os.environ", {}, clear=True):
-            for tp, pcp in ((4, 2), (2, 4), (1, 8)):
+            for tp, pcp in ((4, 2), (2, 4), (1, 8), (8, 2), (4, 4), (2, 2)):
                 with self.subTest(tp=tp, pcp=pcp):
                     self.assertTrue(policy.enabled(configuration(tp, pcp)))
-            for tp, pcp in ((8, 2), (4, 4), (2, 2), (True, 8)):
+            for tp, pcp in ((3, 2), (4, 5), (2, 0), (True, 8)):
                 with self.subTest(tp=tp, pcp=pcp), self.assertRaises(ValueError):
                     policy.enabled(configuration(tp, pcp))
             self.assertFalse(policy.enabled(configuration(8, 1)))

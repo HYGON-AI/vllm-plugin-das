@@ -38,13 +38,15 @@ def _quantize(X, Q, Scales, Counts, ROWS: tl.constexpr, WORKERS: tl.constexpr):
 
 def activate_quantize(gateup, activated, counts):
     experts, rows, width = gateup.shape
-    if (experts not in (64, 128) or rows not in (256, 512, 1536, 3072) or width != 3072
+    # The kernel grid uses the actual number of local experts. Counts are
+    # clamped per expert and row offsets are int64. Transport owns the budget.
+    if (experts <= 0 or 512 % experts or rows <= 0 or width != 3072
             or activated.shape != (experts, rows, 1536) or counts.shape != (experts,)
             or gateup.dtype != torch.bfloat16 or activated.dtype != torch.bfloat16
             or counts.dtype != torch.int32 or gateup.device.type != 'cuda'
             or activated.device != gateup.device or counts.device != gateup.device
             or not all(value.is_contiguous() for value in (gateup, activated, counts))):
-        raise ValueError('Flash LL activation requires contiguous native1536 EP4/EP8 storage')
+        raise ValueError('Flash LL activation requires contiguous native1536 expert storage')
     quantized = torch.empty_like(activated, dtype=torch.int8)
     scales = torch.empty((experts, rows, 1), dtype=torch.float32, device=activated.device)
     _activate[(experts, 16)](gateup, activated, counts, rows, 16, num_warps=2)

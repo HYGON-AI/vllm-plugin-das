@@ -16,7 +16,6 @@ def configuration(monkeypatch, tp=2, dp=4):
     from vllm.config.parallel import ParallelConfig
 
     cfg = ep_configuration(monkeypatch)
-    monkeypatch.delenv('HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY')
     cfg.model_config.hf_text_config.flash_deepep_native1536 = False
     cfg.parallel_config = ParallelConfig(tensor_parallel_size=tp,
         data_parallel_size=dp, data_parallel_size_local=dp, data_parallel_rank=dp - 1)
@@ -37,7 +36,6 @@ def test_native_execution_and_av_keep_target_draft_and_geometry(monkeypatch, tp,
     from hcu_vllm_das.models.hy_v4_flash.swa import FlashSparseMetadataBuilder
 
     monkeypatch.setattr(breakable_cudagraph, 'is_breakable_cudagraph_enabled', lambda: False)
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_DFLY_AV', '1')
     cfg = configuration(monkeypatch, tp, dp)
     cfg.speculative_config.enable_adaptive_verification = adaptive
     cfg.speculative_config.parallel_drafting = False
@@ -100,7 +98,7 @@ def test_dense_draft_cannot_change_target_owner(monkeypatch, field, value):
     ('parallel_config', 'enable_dbo', True),
     ('model_config', 'enforce_eager', True),
     ('model_config', 'multimodal_config', NS(language_model_only=False)),
-    ('speculative_config', 'num_speculative_tokens', 4),
+    ('speculative_config', 'num_speculative_tokens', 0),
     ('speculative_config', 'enforce_eager', True),
     ('speculative_config', 'rejection_sample_method', 'synthetic'),
     ('scheduler_config', 'max_num_scheduled_tokens', 8),
@@ -116,6 +114,20 @@ def test_unsupported_compositions_keep_runtime_guards(monkeypatch, section, fiel
 
 def test_dfly_requires_matching_tp_dp_topology(monkeypatch):
     cfg = configuration(monkeypatch)
+    cfg.parallel_config = deepcopy(cfg.parallel_config)
     cfg.parallel_config.tensor_parallel_size = 1
     with pytest.raises(ValueError):
         runtime.validate_config(cfg)
+
+
+@pytest.mark.parametrize("steps", [1, 4, 5, 7])
+def test_target_budget_counts_bonus_and_keeps_the_draft_owner(monkeypatch, steps):
+    cfg = configuration(monkeypatch, tp=1, dp=2)
+    cfg.speculative_config.num_speculative_tokens = steps
+    budget = cfg.scheduler_config.max_num_seqs * (steps + 1)
+    cfg.scheduler_config.max_num_batched_tokens = budget
+    cfg.scheduler_config.max_num_scheduled_tokens = budget
+    assert graph.enabled(cfg)
+    cfg.scheduler_config.max_num_scheduled_tokens -= 1
+    with pytest.raises(ValueError, match="capacity"):
+        graph.enabled(cfg)

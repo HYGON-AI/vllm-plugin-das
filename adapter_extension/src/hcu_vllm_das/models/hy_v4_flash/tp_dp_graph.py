@@ -23,16 +23,17 @@ def validate_config(config, *, breakable=False):
     compilation = config.compilation_config
     priority = config.kernel_config.ir_op_priority
     mm = model.multimodal_config
+    from .quantization import supports_gather_moe
     from .tp_dp_dfly_graph import enabled as dfly_enabled
     dfly = dfly_enabled(config)
+    # requested() already checks the supported TP/DP layouts in tp_dp_runtime.
     if (not requested(config) or breakable
-            or (not dfly and (parallel.tensor_parallel_size, parallel.data_parallel_size) != (4, 2))
             or parallel.data_parallel_size_local != parallel.data_parallel_size
             or model.enforce_eager is not False or not config.use_v2_model_runner
             or model.hf_text_config.model_type != "hy_v4_flash"
             or model.quantization != "compressed-tensors"
             or mm is None or mm.language_model_only is not True
-            or config.kernel_config.moe_backend != "aiter"
+            or not supports_gather_moe(config)
             or config.cache_config.cache_dtype != "fp8_ds_mla"
             or config.cache_config.enable_prefix_caching is not True
             or (config.speculative_config is not None and not dfly)
@@ -45,5 +46,5 @@ def validate_config(config, *, breakable=False):
             or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != "native")):
         raise ValueError(
             "TP/DP Graph trial requires explicit topology, APC, native norms "
-            "and FULL_AND_PIECEWISE AITER W4A8; native PD requires a Mooncake "
-            "consumer, DFly requires matching DFly5, and HiSparse remains unsupported")
+            "and FULL_AND_PIECEWISE channel W4A8 or W8A8; native PD requires a Mooncake "
+            "consumer, DFly requires a compatible draft, and HiSparse remains unsupported")

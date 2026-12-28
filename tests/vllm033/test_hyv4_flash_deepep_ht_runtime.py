@@ -11,9 +11,10 @@ from hcu_vllm_das.models.hy_v4_flash import deepep_ht_runtime as runtime
 
 def configuration(dp=4):
     return NS(model_config=NS(enforce_eager=True, quantization='compressed-tensors',
-            hf_text_config=NS(model_type='hy_v4_flash', flash_deepep_ht=True),
+            hf_text_config=NS(model_type='hy_v4_flash', flash_deepep_ht=True,
+                num_attention_heads=32, n_routed_experts=512),
             multimodal_config=NS(language_model_only=True)),
-        parallel_config=NS(tensor_parallel_size=2, data_parallel_size=dp,
+        parallel_config=NS(tensor_parallel_size=2, data_parallel_size=dp, data_parallel_size_local=dp,
             data_parallel_rank=0, enable_expert_parallel=True, all2all_backend='deepep_high_throughput',
             pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1,
             enable_dbo=False, enable_eplb=False, enable_elastic_ep=False, use_sequence_parallel_moe=False,
@@ -121,7 +122,7 @@ def test_actual_latent_constructor_admits_ht_before_owned_factory(monkeypatch, d
 
 
 @pytest.mark.parametrize('section,field,value', [
-    ('parallel_config', 'tensor_parallel_size', 4),
+    ('parallel_config', 'tensor_parallel_size', 3),
     ('parallel_config', 'data_parallel_size', 8),
     ('parallel_config', 'data_parallel_rank', 4),
     ('parallel_config', 'all2all_backend', 'deepep_low_latency'),
@@ -174,6 +175,13 @@ def test_real_ct_selector_preserves_dense_recipe_and_local_ht_override(monkeypat
     cfg = configuration()
     monkeypatch.setattr(vllm.config, 'get_current_vllm_config', lambda: cfg)
     monkeypatch.setattr(platform, 'is_hcu_platform', lambda: True)
+    # A CPU-only selector test must not initialize the vendor GPU runtime.
+    import sys
+    from hcu_vllm_das.moe import ct_w4a8_runtime
+    monkeypatch.setitem(sys.modules, "lightop.fuse_silu_mul_quant",
+                        NS(is_silu_clamp_product_rounding_available=lambda: True))
+    ops = NS(pack=object, gemm_contiguous=object, clamp_quant=object)
+    monkeypatch.setattr(ct_w4a8_runtime, 'get_ops', lambda: ops)
     original = source()
     serialized, targets = deepcopy(original.config), deepcopy(original.target_scheme_map)
     selected = prepare_flash_quant_config(NS(), original, for_moe=for_moe)
@@ -247,6 +255,7 @@ def fixture(monkeypatch, *, failure=None):
     method._config, method._backend, method._capacity = cfg, 'deepep_high_throughput', 512
     method._packed = NS(state='loaded', pack=pack, weights=('w13', 'w2'))
     method._ops, method._failed, method.moe_kernel = NS(pack=object()), False, None
+    method._graph_output_capacity = 0
     method.moe_quant_config = NS()
     layer = NS(_expert_routing_tables=lambda: 'routing')
     return method, layer, prepare, calls

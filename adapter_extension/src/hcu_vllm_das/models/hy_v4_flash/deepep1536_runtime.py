@@ -29,8 +29,9 @@ def validate_config(config, *, enable_eplb=False):
     if not requested(model):
         raise ValueError('Native1536 LL requires explicit flash_deepep_native1536=true')
     dp = parallel.data_parallel_size
-    topology = parallel.tensor_parallel_size, dp
-    if (topology not in ((1, 4), (1, 8), (2, 2), (2, 4), (4, 2))
+    from .parallel_layout import ep_layout
+    if (not ep_layout(model.hf_text_config, parallel.tensor_parallel_size, dp)
+            or parallel.data_parallel_size_local != dp
             or not parallel.enable_expert_parallel
             or parallel.all2all_backend != 'deepep_low_latency'
             or not 0 <= parallel.data_parallel_rank < dp
@@ -39,7 +40,7 @@ def validate_config(config, *, enable_eplb=False):
             or any(getattr(parallel, name, False) for name in (
                 'enable_dbo', 'enable_eplb', 'enable_elastic_ep', 'enable_fault_tolerance'))
             or enable_eplb or parallel.eplb_config.num_redundant_experts != 0):
-        raise ValueError('Native1536 LL trial requires intranode TP1DP4/8, TP2DP2/4 or TP4DP2 with EP=TP*DP')
+        raise ValueError('Native1536 LL trial requires intranode EP=TP*DP and evenly divided experts')
     graph = ep_dfly_graph(config)
     if ((not model.enforce_eager and not graph) or not config.use_v2_model_runner
             or model.hf_text_config.model_type != 'hy_v4_flash'

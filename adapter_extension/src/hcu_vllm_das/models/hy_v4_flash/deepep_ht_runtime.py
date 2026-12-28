@@ -48,7 +48,9 @@ def validate_config(config):
     model, p = config.model_config, config.parallel_config
     if not requested(config) or ll_requested(model):
         raise ValueError('Flash HT requires an exclusive explicit HT opt-in')
-    if ((p.tensor_parallel_size, p.data_parallel_size) not in ((2, 2), (2, 4))
+    from .parallel_layout import ep_layout
+    if (not ep_layout(model.hf_text_config, p.tensor_parallel_size, p.data_parallel_size)
+            or p.data_parallel_size_local != p.data_parallel_size
             or not 0 <= p.data_parallel_rank < p.data_parallel_size
             or not p.enable_expert_parallel or p.all2all_backend != 'deepep_high_throughput'
             or any(getattr(p, field) != 1 for field in (
@@ -57,7 +59,7 @@ def validate_config(config):
                 'enable_dbo', 'enable_eplb', 'enable_elastic_ep',
                 'enable_fault_tolerance', 'use_ubatching'))
             or p.eplb_config.num_redundant_experts != 0):
-        raise ValueError('Flash HT requires TP2DP2EP4 or TP2DP4EP8 without PP/CP/SP/EPLB/DBO')
+        raise ValueError('Flash HT requires local EP with even expert sharding without PP/CP/SP/EPLB/DBO')
     graph = graph_requested(config)
     if graph:
         validate_graph(config, require_splitting=True)
@@ -83,7 +85,8 @@ def validate_moe(config, moe):
     validate_config(config)
     p, actual = config.parallel_config, moe.moe_parallel_config
     ranks = p.tensor_parallel_size * p.data_parallel_size * p.prefill_context_parallel_size
-    if ((actual.tp_size, actual.dp_size, actual.ep_size, actual.pcp_size)
+    if (moe.num_experts % ranks
+            or (actual.tp_size, actual.dp_size, actual.ep_size, actual.pcp_size)
             != (1, p.data_parallel_size, ranks, p.prefill_context_parallel_size)
             or not actual.use_ep or actual.enable_eplb or actual.is_sequence_parallel
             or actual.all2all_backend != 'deepep_high_throughput'
@@ -98,8 +101,9 @@ def validate_moe(config, moe):
             or moe.max_num_tokens != config.scheduler_config.max_num_batched_tokens):
         raise ValueError('Flash HT experts must preserve the full latent1536 CT geometry and EP membership')
     if p.prefill_context_parallel_size > 1 and (
-            actual.tp_rank != 0 or actual.dp_rank != 0 or actual.pcp_rank != actual.ep_rank):
-        raise ValueError('Flash PCP HT expert ranks must match the eight PCP token owners')
+            actual.tp_rank != 0 or actual.dp_rank != 0
+            or actual.pcp_rank != actual.ep_rank // p.tensor_parallel_size):
+        raise ValueError('Flash PCP HT expert ranks must match the PCP token owners')
 
 
 def make_quant_config(source, config):

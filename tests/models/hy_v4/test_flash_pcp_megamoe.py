@@ -38,7 +38,7 @@ class FlashMegaMoEAdmission(unittest.TestCase):
     def test_fused_backend_does_not_admit_p03_or_whole_model_eager(self):
         cfg = self.config()
         cfg.parallel_config.enable_expert_parallel = False
-        with self.assertRaisesRegex(ValueError, 'PCP8/EP8'):
+        with self.assertRaisesRegex(ValueError, 'PCP/EP'):
             MEGA.selected_backend(cfg)
         cfg = self.config()
         cfg.model_config.enforce_eager = True

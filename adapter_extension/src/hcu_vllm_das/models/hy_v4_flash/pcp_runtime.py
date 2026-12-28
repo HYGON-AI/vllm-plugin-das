@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit single-node Flash PCP prefill trials using the native V2 runner.
+"""Flash PCP prefill with the native V2 runner.
 
 Core owns token partitioning, KV replication and MoE gather/reduce-scatter.
 This admits an experiment; it does not establish model correctness or speed.
@@ -35,38 +35,41 @@ def requested(config):
 
 def _ht_topology(config):
     parallel = config.parallel_config
-    return (parallel.tensor_parallel_size == 1
-            and parallel.prefill_context_parallel_size == 8
-            and parallel.enable_expert_parallel is True
-            and parallel.all2all_backend == "deepep_high_throughput")
+    size = parallel.prefill_context_parallel_size
+    return (type(size) is int and size > 1
+            and getattr(parallel, "enable_expert_parallel", False) is True
+            and getattr(parallel, "all2all_backend", None) == "deepep_high_throughput")
+
+
+def _sibling(name):
+    if __package__:
+        from importlib import import_module
+
+        return import_module("." + name, __package__)
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).with_name(name + ".py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def enabled(config):
     if not requested(config):
         return False
     if _ht_topology(config):
-        if __package__:
-            from importlib import import_module
-
-            ht = import_module(".pcp_ep_ht_runtime", __package__)
-        else:
-            import importlib.util
-            from pathlib import Path
-
-            path = Path(__file__).with_name("pcp_ep_ht_runtime.py")
-            spec = importlib.util.spec_from_file_location("pcp_ep_ht_runtime", path)
-            ht = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(ht)
-
+        ht = _sibling("pcp_ep_ht_runtime")
         if ht.requested(config):
             ht.validate_config(config)
             return True
     p, model = config.parallel_config, config.model_config
     hf = model.hf_text_config
-    dimensions = (p.tensor_parallel_size, p.prefill_context_parallel_size)
-    if (any(type(value) is not int for value in dimensions)
-            or dimensions not in ((4, 2), (2, 4), (1, 8))
-            or any(type(getattr(p, field)) is not int or getattr(p, field) != 1
+    layout = _sibling("parallel_layout")
+    if (not layout.gather_layout(hf, p.tensor_parallel_size, p.prefill_context_parallel_size)
+            or p.prefill_context_parallel_size <= 1
+            or any(type(getattr(p, field, None)) is not int or getattr(p, field) != 1
                    for field in ("data_parallel_size", "data_parallel_size_local",
                                  "pipeline_parallel_size", "decode_context_parallel_size"))
             or p.data_parallel_rank != 0
@@ -76,7 +79,7 @@ def enabled(config):
                 "enable_fault_tolerance"))
             or p.eplb_config.num_redundant_experts != 0
             or p.all2all_backend != "allgather_reducescatter"):
-        raise ValueError("Flash PCP trial requires TP4*PCP2, TP2*PCP4 or TP1*PCP8; DP/PP/DCP=1 without EP")
+        raise ValueError("Flash PCP requires shardable attention and FFN dimensions, DP/PP/DCP=1 without EP")
     priority = config.kernel_config.ir_op_priority
     mm = model.multimodal_config
     compilation = config.compilation_config
@@ -91,7 +94,7 @@ def enabled(config):
             or config.speculative_config is not None
             or config.lora_config is not None
             or config.attention_config.hisparse_config is not None
-            or config.kernel_config.moe_backend != "aiter"
+            or not _sibling("quantization").supports_gather_moe(config)
             or config.cache_config.cache_dtype != "fp8_ds_mla"
             or config.cache_config.enable_prefix_caching is not True
             or compilation.mode.name != "VLLM_COMPILE"
@@ -99,7 +102,7 @@ def enabled(config):
             or compilation.cudagraph_mm_encoder
             or (priority.rms_norm and priority.rms_norm[0] != "native")
             or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != "native")):
-        raise ValueError("Flash PCP prefill trial requires text W4A8, APC, native norms, AITER and Graph; DFly runs on the separate D server")
+        raise ValueError("Flash PCP prefill trial requires text channel MoE, APC, native norms and Graph; DFly runs on the separate D server")
     geometry = dict(hidden_size=3072, routed_expert_hidden_size=1536,
                     moe_intermediate_size=1536, n_routed_experts=512, num_experts_per_tok=16)
     if any(type(getattr(hf, name, None)) is not int or getattr(hf, name) != value
@@ -107,9 +110,9 @@ def enabled(config):
         raise ValueError("Flash PCP trial requires the real HY4 Flash latent expert geometry")
     transfer = config.kv_transfer_config
     if transfer is not None and not (
-            transfer.kv_connector == "MooncakeConnector"
-            and transfer.kv_connector_module_path == "hcu_vllm_das.hy4_pcp_mooncake"
-            and transfer.kv_role == "kv_producer"):
+            getattr(transfer, "kv_connector", None) == "MooncakeConnector"
+            and getattr(transfer, "kv_connector_module_path", None) == "hcu_vllm_das.hy4_pcp_mooncake"
+            and getattr(transfer, "kv_role", None) == "kv_producer"):
         raise ValueError("Flash PCP PD requires the PCP-aware Mooncake producer")
     return True
 

@@ -2,9 +2,11 @@
 """Native TP/DP Graph DFly; Core owns DP synchronization and capture."""
 
 
+from .parallel_layout import draft_fits, gather_layout, positive
+
+
 def topology_enabled(tp, dp):
-    return (type(tp) is int and type(dp) is int
-            and (tp, dp) in ((2, 2), (2, 3), (2, 4), (4, 2)))
+    return positive(tp) and positive(dp) and dp > 1
 
 
 def requested(model, parallel):
@@ -16,9 +18,11 @@ def requested(model, parallel):
         and str(getattr(model, 'dtype', 'torch.bfloat16')) == 'torch.bfloat16'
         and model.quantization == 'compressed-tensors'
         and topology_enabled(parallel.tensor_parallel_size, parallel.data_parallel_size)
-        and type(parallel.data_parallel_size_local) is int
+        and gather_layout(model.hf_text_config, parallel.tensor_parallel_size,
+                          parallel.data_parallel_size)
+        and type(getattr(parallel, 'data_parallel_size_local', None)) is int
         and parallel.data_parallel_size_local == parallel.data_parallel_size
-        and type(parallel.data_parallel_rank) is int
+        and type(getattr(parallel, 'data_parallel_rank', None)) is int
         and 0 <= parallel.data_parallel_rank < parallel.data_parallel_size
         and all(type(getattr(parallel, name, None)) is int
                 and getattr(parallel, name) == 1 for name in (
@@ -56,16 +60,15 @@ def enabled(config):
     scheduled = getattr(scheduler, 'max_num_scheduled_tokens', budget)
     draft = getattr(spec, 'draft_model_config', None)
     if (getattr(spec, 'method', None) != 'dfly'
-            or type(getattr(spec, 'num_speculative_tokens', None)) is not int
-            or spec.num_speculative_tokens != 5
             or getattr(spec, 'enforce_eager', None) is not False
             or getattr(draft, 'enforce_eager', None) is not False
             or getattr(spec, 'kv_cache_dtype', None) not in (None, 'fp8_ds_mla')
             or getattr(spec, 'rejection_sample_method', None) != 'standard'
             or type(getattr(scheduler, 'max_num_seqs', None)) is not int
-            or type(budget) is not int
-            or not 1 <= scheduler.max_num_seqs * 6 <= min(budget, scheduled)):
-        raise ValueError('Flash TP/DP Graph requires explicit non-eager DFly5 within per-DP token capacity')
+            or not positive(budget) or not positive(scheduled)
+            or not draft_fits(getattr(spec, 'num_speculative_tokens', None),
+                              scheduler.max_num_seqs, min(budget, scheduled))):
+        raise ValueError('Flash TP/DP Graph requires non-eager DFly within per-DP token capacity')
     validate_runtime_parallel(config.parallel_config, spec.target_model_config,
                               spec.target_parallel_config)
     transfer = config.kv_transfer_config
