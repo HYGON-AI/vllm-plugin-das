@@ -13,10 +13,15 @@ trap 'rm -rf "$venv"' EXIT
 "$venv/bin/python" -I - <<'PY'
 from pathlib import Path
 import sys
-from hcu_vllm_das.parallel.glm54_decode import DECODE_ABI, library_path
+from hcu_vllm_das.parallel.glm54_decode import DECODE_ABI, library_path, load_ipc_library
 
 path = library_path()
 if DECODE_ABI != 1 or not path.resolve().is_relative_to(Path(sys.prefix).resolve()):
     raise SystemExit(f"Unexpected GLM54 Decode ABI or library location: {path}")
+for width in (4, 8, 12, 16):
+    lib = load_ipc_library(width)
+    if Path(lib._name).resolve().parent != path.parent:
+        raise SystemExit(f"Unexpected GLM54 IPC library location: {lib._name}")
+    print(f"Verified GLM54 IPC width {width} at {lib._name}")
 print(f"Verified GLM54 Decode ABI {DECODE_ABI} at {path}")
 PY

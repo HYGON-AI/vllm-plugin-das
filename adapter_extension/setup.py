@@ -36,7 +36,7 @@ class BuildHIP(build_ext):
         output.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
             [HIPCC, "-O3", "-std=c++17", "-ffp-contract=off", "-fno-fast-math",
-             GFX938, "-shared", "-fPIC", *ext.sources, "-o", str(output)],
+             GFX938, "-shared", "-fPIC", *ext.extra_compile_args, *ext.sources, "-o", str(output)],
             check=True,
         )
 
@@ -58,6 +58,12 @@ if supports_gfx938():
         sources=[f"{CSRC}/glm54_decode_fp8.hip"],
         depends=[f"{CSRC}/glm54_decode.hip"],
     ))
+    for width in (4, 8, 12, 16):
+        extensions.append(Extension(
+            f"hcu_vllm_das.parallel.glm54_decode.ep{width}",
+            sources=[f"{CSRC}/glm54_ep_ipc.hip"],
+            extra_compile_args=[f"-DGLM54_EP_ROWS={width}", "-mcode-object-version=5"],
+        ))
     commands.update(build_ext=BuildHIP, bdist_wheel=PlatformWheel)
 elif os.environ.get("HCU_REQUIRE_GLM54_GFX938") == "1":
     raise RuntimeError(

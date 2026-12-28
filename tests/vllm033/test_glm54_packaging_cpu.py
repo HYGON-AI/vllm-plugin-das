@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify HIP packaging on CPU hosts without requiring a DTK installation."""
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
-
 
 PROJECT = Path(__file__).resolve().parents[2] / "adapter_extension"
 LIBRARY = "hcu_vllm_das/parallel/glm54_decode/glm54_decode_fp8.so"
@@ -31,7 +30,12 @@ def test_glm54_wheel(tmp_path, mode):
             f"if '-fsyntax-only' in args: sys.exit({int(mode == 'probe-error')})\n"
             "assert '-ffp-contract=off' in args and '-fno-fast-math' in args\n"
             "assert Path('src/hcu_vllm_das/csrc/glm54_decode_fp8.hip').is_file()\n"
-            "assert 'src/hcu_vllm_das/csrc/glm54_decode_fp8.hip' in args\n"
+            "name = Path(args[args.index('-o') + 1]).stem\n"
+            "if name.startswith('ep'):\n"
+            "    assert 'src/hcu_vllm_das/csrc/glm54_ep_ipc.hip' in args\n"
+            "    assert '-DGLM54_EP_ROWS=' + name[2:] in args\n"
+            "    assert '-mcode-object-version=5' in args\n"
+            "else: assert 'src/hcu_vllm_das/csrc/glm54_decode_fp8.hip' in args\n"
             f"if {mode == 'compile-error'}: sys.exit('failed HIP build')\n"
             "Path(args[args.index('-o') + 1]).write_bytes(b'gfx938')\n"
         )
@@ -54,8 +58,14 @@ def test_glm54_wheel(tmp_path, mode):
     assert result.returncode == 0, result.stdout + result.stderr
     wheel, = tmp_path.glob("*.whl")
     with ZipFile(wheel) as archive:
-        for name in ("glm54_decode.hip", "glm54_decode_fp8.hip"):
+        for name in ("glm54_decode.hip", "glm54_decode_fp8.hip", "glm54_ep_ipc.hip"):
             assert f"hcu_vllm_das/csrc/{name}" in archive.namelist()
+        for width in (4, 8, 12, 16):
+            name = str(Path(LIBRARY).with_name(f"ep{width}.so"))
+            if mode == "no-compiler":
+                assert name not in archive.namelist()
+            else:
+                assert archive.read(name) == b"gfx938"
         if mode == "no-compiler":
             assert LIBRARY not in archive.namelist()
             assert wheel.name.endswith("-none-any.whl")
@@ -100,3 +110,36 @@ def test_decode_symbols(tmp_path, monkeypatch, missing):
             glm54_decode.library_path()
     else:
         assert glm54_decode.library_path() == installed.resolve()
+
+
+@pytest.mark.parametrize("fault", ["ok", "missing", "empty", "broken", "export", "abi", "rows", "bytes"])
+def test_ipc_library(tmp_path, monkeypatch, fault):
+    from hcu_vllm_das.parallel import glm54_decode
+
+    monkeypatch.setattr(glm54_decode, "__file__", str(tmp_path / "__init__.py"))
+    lib = tmp_path / "ep12.so"
+    with pytest.raises(ValueError):
+        glm54_decode.load_ipc_library(3)
+    if fault == "missing":
+        with pytest.raises(FileNotFoundError, match="ep12.so"):
+            glm54_decode.load_ipc_library(12)
+        return
+    if fault in ("broken", "empty"):
+        lib.write_bytes(b"broken" if fault == "broken" else b"")
+    else:
+        source = f"""
+        int glm54_ipc_abi(void) {{ return {2 if fault == 'abi' else 1}; }}
+        int bs64_ipc_rows(void) {{ return {8 if fault == 'rows' else 12}; }}
+        int bs64_ipc_bytes(void) {{ return {0 if fault == 'bytes' else 256+8*12*(6144*4+6212)}; }}
+        void send_packets(void) {{}}
+        void collect_packets(void) {{}}
+        """
+        if fault != "export":
+            source += "void bs64_ipc_sparse_combine(void) {}"
+        subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", str(lib)],
+                       input=source, text=True, check=True)
+    if fault == "ok":
+        assert glm54_decode.load_ipc_library(12).bs64_ipc_rows() == 12
+    else:
+        with pytest.raises(RuntimeError, match="ep12.so"):
+            glm54_decode.load_ipc_library(12)
