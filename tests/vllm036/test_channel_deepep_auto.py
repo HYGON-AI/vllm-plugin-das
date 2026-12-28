@@ -80,6 +80,33 @@ def test_v41_auto_draft_has_separate_agrs_graph_scope():
     assert not dspark_graph.native_decode_dspark(cfg)
 
 
+def test_auto_target_survives_private_draft_construction(monkeypatch):
+    from hcu_vllm_das import dspark_agrs
+
+    p = NS(tensor_parallel_size=1, pipeline_parallel_size=1, prefill_context_parallel_size=1,
+           decode_context_parallel_size=1, data_parallel_size=8, enable_expert_parallel=True,
+           all2all_backend="deepep_auto", enable_eplb=False, enable_elastic_ep=False,
+           enable_dbo=False)
+    model = NS(hf_config=NS(model_type="deepseek_v41"), enforce_eager=False)
+    cfg = NS(quant_config=object.__new__(HcuDSV41CTW4A8Config),
+             model_config=model, parallel_config=p, lora_config=None,
+             scheduler_config=NS(max_num_seqs=4, max_num_batched_tokens=64),
+             kernel_config=NS(monokernel=False, moe_backend="deep_gemm"),
+             speculative_config=NS(method="dspark", draft_model_config=model,
+                                   target_parallel_config=p, num_speculative_tokens=5))
+    monkeypatch.setattr(dspark_agrs, "uses_gpu_model_runner", lambda _: True)
+    monkeypatch.setattr(dspark_graph, "validate_graph_capacity", lambda _: None)
+    draft = dspark_agrs.draft_config(cfg)
+    assert dspark_graph.native_decode_dspark(draft)
+    assert draft.parallel_config.all2all_backend == "allgather_reducescatter"
+    assert p.all2all_backend == "deepep_auto"
+    assert not dsv4_graph.matches(draft)
+    dspark_agrs._metadata(draft)["quant"] = "channel_fp8"
+    assert not dspark_graph.native_decode_dspark(draft)
+    draft.additional_config.clear()
+    assert not dspark_graph.native_decode_dspark(draft)
+
+
 def test_master_and_capture_guards_precede_communication(monkeypatch):
     from hcu_adapter.infra import hcu_env
 

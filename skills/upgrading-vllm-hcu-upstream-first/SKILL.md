@@ -24,6 +24,28 @@ Keep eager fallbacks on HT. Never choose from unsynchronized per-rank rows.
 Do not force FULL on a host-reading indexer. Check both capture paths and
 verify changed inputs and overlapping requests on the same DP rank at replay.
 
+On a dedicated, idle DP8 service, run these commands from the matching
+Adapter checkout, once with the default backend and again with explicit
+`deepep_auto`. Use the served model name and the actual API port.
+
+```bash
+python -m tools.vllm_ifb_probe --model "$MODEL" --dp 8 --rank 0
+python -m tools.vllm_ifb_probe --model "$MODEL" --dp 8 --rank 7
+```
+
+Require a correct short answer between nonempty long-stream events, with
+one stop and one length increment on the requested engine alone. Keep the
+two rank probes sequential so their counter windows stay independent.
+Check graph replay and backend selection separately. Both layout admission
+logs during capture cannot establish the communication path of a live batch.
+
+For DSpark, test both the target configuration and the object returned by
+`dspark_agrs.draft_config` before loading shards. The copied draft has its
+own AG/RS construction backend while the target retains DeepEP auto. Check
+ownership, quantization metadata and token capacity after copying. A copied
+draft must remain eligible for DSpark without activating target graph capture.
+Reject an unowned AG/RS object or a mismatched quantization record.
+
 Verify `--moe-backend` independently. Keep `deep_gemm` for packed channel
 W4A8 validation. With the generic INT8 fallback, measure expansion and
 check the selected kernel before claiming AITER. Exercise the shared
@@ -612,6 +634,45 @@ only on the Rust frontend. Keep explicit user overrides. For constrained image
 tests limit video slots separately. Test multiple distinct images with identical
 text via Adapter's `tools.vllm_image_probe`. Report text-only evaluation,
 image preprocessing, visual question answering and video coverage separately.
+Run the following from the paired Adapter checkout against the same service.
+Keep generation settings and text identical across all six requests.
+
+```bash
+python -m tools.vllm_image_probe --model "$MODEL" --sizes 224 448
+```
+
+Inspect the actual visual input tensor before changing normalization or
+channel order. Compare it with the checkpoint's processor metadata and the
+reference processor on the same pixels. To isolate preprocessing, launch
+the v0.36 Rust renderer in a separate terminal. The model type override
+belongs only to this standalone renderer. Never pass it to the engine.
+
+```bash
+MODEL=/llm-models-qua/GLM-5.4-Channel-INT4-w4a8
+RS="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/vllm/vllm-rs"
+"$RS" render "$MODEL" --hf-overrides '{"model_type":"glm5_next"}' --host 127.0.0.1 --port 27689
+```
+
+From the Plugin repository, check RGB and patterned inputs at both sizes.
+Require BF16 equality, matching grid geometry and valid image placeholders.
+
+```bash
+python tools/diagnostics/check_glm_image_render.py --model /llm-models-qua/GLM-5.4-Channel-INT4-w4a8 --port 27689
+```
+
+Keep this diagnostic outside graph
+capture. Record the observed answer labels, prompt token counts and finish
+reasons by size. If the video warmup exceeds memory, use
+`--limit-mm-per-prompt '{"image":1,"video":0}'` for the image test only.
+Do not change the general multimodal defaults. Recheck tool calls independently
+when the Rust frontend warns that a Python option has no effect.
+
+If rendering matches but the answers fail, compare the input to the first
+decoder layer with the vision tower output and the checkpoint's text
+embeddings at the actual placeholder indices. Check all three MRoPE axes
+against the image grid. Use eager mode without prefix caching for hooks,
+then remove the hooks and repeat the original graph test. Preserve each
+resolution's failures even when every intermediate tensor agrees.
 
 For GLM Loop, check for the installed AITER persistent metadata API before
 selecting the metadata builder. The local D576 path keeps the upstream common

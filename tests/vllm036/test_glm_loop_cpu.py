@@ -42,6 +42,31 @@ def test_glm_rust_image_processor_is_frontend_only():
     assert build(NS(), cfg) is payload
 
 
+def test_glm_render_detects_patch_reordering_and_wrong_placeholder():
+    import base64
+    import msgspec
+    from tools.diagnostics.check_glm_image_render import compare
+
+    def field(x):
+        raw = msgspec.msgpack.Ext(3, bytes(x.view(torch.uint8).flatten().tolist()))
+        return {"data": [str(x.dtype).removeprefix("torch."), list(x.shape), raw]}
+
+    grid = torch.tensor([1, 2, 2])
+    pixels = torch.arange(12).view(4, 3).bfloat16()
+    payload = {"image_grid_thw": field(grid), "pixel_values": field(pixels)}
+    encoded = base64.b64encode(msgspec.msgpack.encode(payload)).decode()
+    slot = {"length": 1, "is_embed": [True]}
+    reply = {"features": {"kwargs_data": {"image": [encoded]},
+                          "mm_placeholders": {"image": [slot]}}}
+    ref = {"image_grid_thw": grid[None, :], "pixel_values": pixels}
+    assert compare(reply, ref) == 1
+    with pytest.raises(AssertionError):
+        compare(reply, {**ref, "pixel_values": pixels.flip(0)})
+    slot["is_embed"] = [False]
+    with pytest.raises(ValueError, match="placeholder"):
+        compare(reply, ref)
+
+
 def text_config(cycles=2):
     return NS(model_type="glm_loop_text", num_hidden_layers=78,
               loop_prelude_layers=26, loop_layers=28, loop_cycles=cycles,

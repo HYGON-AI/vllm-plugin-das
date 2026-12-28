@@ -58,12 +58,24 @@ def native_decode_dspark(config) -> bool:
     hf = getattr(getattr(config, "model_config", None), "hf_config", None)
     backend = getattr(parallel, "all2all_backend", None)
     if backend == "deepep_auto":
+        from .dspark_agrs import _metadata, _owned_quant_kind, is_owned_draft
         from .dsv4_graph import matches
 
+        # draft_config copies the target policy, then changes only the
+        # private construction backend to AG/RS. Never let an unrelated
+        # AG/RS config inherit the target's DeepEP capture privileges.
+        if is_owned_draft(config):
+            kind = _owned_quant_kind(config)
+            eligible = (
+                config.parallel_config.all2all_backend == _BACKEND
+                and kind is not None and _metadata(config).get("quant") == kind
+            )
+        else:
+            eligible = matches(config)
         backend_owned = (
             getattr(hf, "model_type", None) in ("deepseek_v4", "deepseek_v41")
             and getattr(parallel, "data_parallel_size", None) == 8
-            and matches(config)
+            and eligible
         )
     else:
         backend_owned = backend == "deepep_low_latency" or (
