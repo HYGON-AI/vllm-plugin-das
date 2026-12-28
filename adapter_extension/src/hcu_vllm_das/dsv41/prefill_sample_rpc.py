@@ -3,6 +3,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Startup backports for the qualified vLLM 0.33 DSV4.1 PCP8 paths."""
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import functools
 import hashlib
 import inspect
@@ -262,7 +264,7 @@ def _pack_long_prompt_for_rpc(config, output):
         return output
     parallel = config.parallel_config
     if (
-        not config.use_v2_model_runner
+        not uses_gpu_model_runner(config)
         or config.scheduler_config.async_scheduling
         or config.kv_transfer_config is not None
         or config.ec_transfer_config is not None

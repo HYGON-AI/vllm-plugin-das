@@ -1,5 +1,6 @@
 """Publish the narrow V4 SlimQuant W4A8 compatibility route lazily."""
 
+from hcu_vllm_das.version import TARGET_VLLM_RELEASE
 from hashlib import sha256
 from pathlib import Path
 
@@ -79,9 +80,9 @@ def activate(context):
     try:
         version = Version(context.vllm_version or "")
     except InvalidVersion as error:
-        raise RuntimeError("V4 SlimQuant W4A8 compatibility requires epoch-zero vLLM 0.33") from error
-    if version.epoch != 0 or version.release[:2] != (0, 33):
-        raise RuntimeError("V4 SlimQuant W4A8 compatibility requires epoch-zero vLLM 0.33")
+        raise RuntimeError("V4 SlimQuant W4A8 compatibility requires epoch-zero vLLM 0.36") from error
+    if version.epoch != 0 or version.release[:2] != TARGET_VLLM_RELEASE[:2]:
+        raise RuntimeError("V4 SlimQuant W4A8 compatibility requires epoch-zero vLLM 0.36")
     def publish():
         global _publication, _runner_registration
         if _publication is not None:

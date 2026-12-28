@@ -85,7 +85,7 @@ class _GroupedWoAInt8Method(CompressedTensorsLinearMethod):
 
 def _bind_grouped_wo_a(model):
     import torch
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+    from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 
     for name, layer in model.named_modules():
         if not name.endswith(".attn.wo_a"):
@@ -93,7 +93,7 @@ def _bind_grouped_wo_a(model):
         method = getattr(layer, "quant_method", None)
         kernel = getattr(getattr(layer, "scheme", None), "kernel", None)
         if (type(method) is CompressedTensorsLinearMethod
-                and type(kernel) is TritonInt8ScaledMMLinearKernel
+                and type(kernel) is TritonInt8LinearKernel
                 and kernel.config.is_channelwise and layer.weight.dtype == torch.int8):
             layer.quant_method = _GroupedWoAInt8Method(method.quantization_config)
 

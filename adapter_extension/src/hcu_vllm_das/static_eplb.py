@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Immutable expert placement plans for offline static EPLB (vLLM 0.33 plugin).
+"""Immutable expert placement plans for offline static EPLB (vLLM 0.36 plugin).
 
 Loads version-2 offline EPLB map files. Does not monkeypatch Core; plugin models
 control their own MoE construction and directly bind static placements at load time.
@@ -102,6 +102,17 @@ class StaticEplbPlan:
         """Return an isolated CPU tensor copy of the immutable placement."""
 
         return torch.tensor(self._map_values, dtype=torch.int64, device="cpu")
+
+    def logical_maps(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Use Core's CPU inversion, then publish both tensors to the worker."""
+        from vllm.distributed.eplb.eplb_state import compute_logical_maps
+
+        slots, counts = compute_logical_maps(
+            self.physical_to_logical_map, self.num_logical_experts,
+        )
+        if not torch.equal((slots >= 0).sum(dim=-1), counts):
+            raise ValueError("Static EPLB replica accounting disagrees with the plan")
+        return slots.to(device=device), counts.to(device=device)
 
     def layer_map(self, layer_idx: int) -> tuple[int, ...]:
         return self._map_values[layer_idx]

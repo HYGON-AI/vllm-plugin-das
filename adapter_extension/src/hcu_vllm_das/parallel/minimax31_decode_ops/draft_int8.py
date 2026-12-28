@@ -5,7 +5,7 @@ import torch
 import triton
 import triton.language as tl
 from vllm import _custom_ops as ops
-from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import triton_scaled_mm
 
 
@@ -18,7 +18,7 @@ def _rescale(raw, scale_a, scale_b, out, rows:tl.constexpr, cols:tl.constexpr, w
     b=tl.load(scale_b+index%cols)
     tl.store(out+index, (v.to(tl.float32)*a)*b,mask=mask)
 
-class DraftInt8Tiles(TritonInt8ScaledMMLinearKernel):
+class DraftInt8Tiles(TritonInt8LinearKernel):
     def __init__(self, original, tile):
         super().__init__(original.config, original.layer_param_names)
         self.original = original
@@ -53,7 +53,7 @@ def install(draft, config):
     for name,module in draft.named_modules():
         scheme=getattr(module,"scheme",None)
         kernel=getattr(scheme,"kernel",None)
-        if type(kernel) is not TritonInt8ScaledMMLinearKernel:
+        if type(kernel) is not TritonInt8LinearKernel:
             continue
         weight=module.weight
         tile=config.get(str(weight.size(0)))

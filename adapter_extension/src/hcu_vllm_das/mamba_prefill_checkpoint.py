@@ -397,11 +397,14 @@ def patch_gdn(module=None) -> bool:
     if module is None:
         module = importlib.import_module(GDN_TARGET_MODULE)
     layer_cls = module.QwenGatedDeltaNetAttention
+    # v0.36 provides the grid and detached export on the native GDN/PLE
+    # classes. Keep the opt-in vendor implementation for older layer ABIs.
+    if "get_cache_checkpoint_alignment" in vars(layer_cls):
+        return False
     if vars(layer_cls).get(_MARKER, False):
         return False
 
     original_alignment = layer_cls.get_prefill_checkpoint_alignment
-    original_spec = layer_cls.get_kv_cache_spec
     original_core = layer_cls._forward_core
     original_conv = module.causal_conv1d_fn
     original_chunk = module.fla_chunk_gated_delta_rule
@@ -415,31 +418,6 @@ def patch_gdn(module=None) -> bool:
         if config is not None and _gdn_layer_capable(self, config):
             return GDN_CHECKPOINT_ALIGNMENT
         return None
-
-    @functools.wraps(original_spec)
-    def get_spec(self, vllm_config):
-        from vllm.model_executor.layers.mamba.abstract import (
-            get_mamba_prefill_checkpoint_alignment,
-            get_mamba_prefill_checkpoint_grid,
-        )
-        from vllm.v1.kv_cache_interface import MambaSpec
-
-        spec = original_spec(self, vllm_config)
-        if (
-            not isinstance(spec, MambaSpec)
-            or spec.num_prefill_checkpoint_blocks > 0
-            or not _gdn_layer_capable(self, vllm_config)
-            or get_mamba_prefill_checkpoint_alignment(vllm_config) is None
-        ):
-            return spec
-        grid = get_mamba_prefill_checkpoint_grid(vllm_config)
-        if grid < self.conv_kernel_size - 1:
-            return spec
-        return replace(
-            spec,
-            num_prefill_checkpoint_blocks=1,
-            prefill_checkpoint_alignment=grid,
-        )
 
     @functools.wraps(original_core)
     def core(self, *args, **kwargs):
@@ -506,7 +484,6 @@ def patch_gdn(module=None) -> bool:
 
     install_checkpoint_wrapper(module, original_conv, conv)
     layer_cls.get_prefill_checkpoint_alignment = get_alignment
-    layer_cls.get_kv_cache_spec = get_spec
     layer_cls._forward_core = core
     module.fla_chunk_gated_delta_rule = chunk
     setattr(layer_cls, _MARKER, True)
@@ -518,11 +495,14 @@ def patch_ple(module=None) -> bool:
     if module is None:
         module = importlib.import_module(PLE_TARGET_MODULE)
     layer_cls = module.Qwen4ExpPLELayer
+    # v0.36 provides the grid and detached export on the native GDN/PLE
+    # classes. Keep the opt-in vendor implementation for older layer ABIs.
+    if "get_cache_checkpoint_alignment" in vars(layer_cls):
+        return False
     if vars(layer_cls).get(_MARKER, False):
         return False
 
     original_alignment = layer_cls.get_prefill_checkpoint_alignment
-    original_spec = layer_cls.get_kv_cache_spec
     original_dispatch = layer_cls._short_conv_dilated_dispatch
     dispatch_sig = inspect.signature(original_dispatch)
 
@@ -539,31 +519,6 @@ def patch_ple(module=None) -> bool:
         ):
             return 1
         return None
-
-    @functools.wraps(original_spec)
-    def get_spec(self, vllm_config):
-        from vllm.model_executor.layers.mamba.abstract import (
-            get_mamba_prefill_checkpoint_alignment,
-            get_mamba_prefill_checkpoint_grid,
-        )
-        from vllm.v1.kv_cache_interface import MambaSpec
-
-        spec = original_spec(self, vllm_config)
-        if (
-            not isinstance(spec, MambaSpec)
-            or spec.num_prefill_checkpoint_blocks > 0
-            or not _ple_layer_capable(self, vllm_config)
-            or get_mamba_prefill_checkpoint_alignment(vllm_config) is None
-        ):
-            return spec
-        grid = get_mamba_prefill_checkpoint_grid(vllm_config)
-        if grid < self.conv_state_len:
-            return spec
-        return replace(
-            spec,
-            num_prefill_checkpoint_blocks=1,
-            prefill_checkpoint_alignment=grid,
-        )
 
     @functools.wraps(original_dispatch)
     def dispatch(self, *args, **kwargs):
@@ -589,7 +544,6 @@ def patch_ple(module=None) -> bool:
         return result
 
     layer_cls.get_prefill_checkpoint_alignment = get_alignment
-    layer_cls.get_kv_cache_spec = get_spec
     layer_cls._short_conv_dilated_dispatch = dispatch
     setattr(layer_cls, _MARKER, True)
     return True

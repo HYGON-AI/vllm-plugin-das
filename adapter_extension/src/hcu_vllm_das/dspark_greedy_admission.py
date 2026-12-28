@@ -41,7 +41,8 @@ _SAMPLE_SEQUENTIAL = declared_method(_SPEC, '_sample_sequential')
 _SAMPLER_METHODS = (
     ('_sample_sequential', _SAMPLE_SEQUENTIAL),
     ('_sample_logits', declared_method(_SPEC, '_sample_logits')),
-    ('_maybe_predict_acceptance', declared_method(_SPEC, '_maybe_predict_acceptance')),
+    ('_sample_markov_chain', declared_method(_SPEC, '_sample_markov_chain')),
+    ('_markov_step', declared_method(_SPEC, '_markov_step')),
 )
 
 
@@ -149,6 +150,9 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
             or getattr(spec, '_draft_topk', False) is not None
             or getattr(spec, 'use_confidence_head', True) is not False
             or getattr(spec, 'acceptance_estimator', False) is not None
+            or getattr(model, 'has_recurrent_markov_head', False)
+            or getattr(model, 'sample_markov_chain', None) is not None
+            or getattr(spec, '_fuse_markov_bias', False)
             or hasattr(model, 'apply_output_logit_transform')
             or torch.is_grad_enabled() or torch.is_autocast_enabled('cuda')):
         return False
@@ -249,7 +253,7 @@ def qualify_markov(model, spec):
                     model=model, num_speculative_steps=spec.num_speculative_steps,
                     draft_logits=spec.draft_logits, draft_watermarker=spec.draft_watermarker,
                     _d2t_scatter_index=spec._d2t_scatter_index, _draft_topk=spec._draft_topk,
-                    use_confidence_head=spec.use_confidence_head,
+                    use_confidence_head=spec.use_confidence_head, _fuse_markov_bias=False,
                     acceptance_estimator=spec.acceptance_estimator,
                     sample_indices=indices, sample_idx_mapping=indices // steps,
                     sample_pos=torch.ones_like(indices), _step_cols=spec._step_cols,

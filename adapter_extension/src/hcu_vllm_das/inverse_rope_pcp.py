@@ -17,7 +17,10 @@ from types import FunctionType
 registry = _adapter_module('registry')
 from .inverse_rope_policy import selected_mode
 
-_FORWARD_MQA_HASH = "6394555a5e86a54c484fc1dc08ac4dd525fa42f0881df164f078010b7f9868e6"
+# 0.36: decode returns its rotated prefix. With native AITER sparse MLA,
+# prefill already applied the rotation, so the remaining interval stops
+# at num_decode_tokens. Keep the reviewed Core slice and MXFP8 early return.
+_FORWARD_MQA_HASH = "9dec4dc29e07760c99167296e4676aec7c8dbd2af3854490955044bcdceaca13"
 _state = None
 _failure = None
 _worker_routes = {}

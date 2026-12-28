@@ -4,6 +4,8 @@
 The post-load seam binds only the selected speculator instance. Native model,
 proposal loops, verification and request-state updates remain unchanged.
 """
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from dataclasses import dataclass
 import os
 from types import MethodType
@@ -63,7 +65,7 @@ def applies(cfg):
 
 def _policy(cfg):
     p = cfg.parallel_config
-    if (not cfg.use_v2_model_runner or not cfg.model_config.enforce_eager
+    if (not uses_gpu_model_runner(cfg) or not cfg.model_config.enforce_eager
             or any(getattr(p, field) != 1 for field in (
                 'tensor_parallel_size', 'pipeline_parallel_size',
                 'data_parallel_size', 'decode_context_parallel_size'))

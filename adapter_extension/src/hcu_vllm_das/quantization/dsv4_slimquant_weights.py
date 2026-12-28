@@ -1,24 +1,12 @@
 """Load signed packed V4 experts and prepare scales for the selected kernel."""
 
-from dataclasses import dataclass
 from weakref import ref
 
 import torch
 from torch.nn import Parameter
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 
-
-@dataclass(frozen=True)
-class WeightBundle:
-    w1: torch.Tensor
-    w2: torch.Tensor
-    s1: torch.Tensor
-    s2: torch.Tensor
-
-    def validate(self, w1, w2, s1, s2):
-        for expected, actual in zip((self.w1, self.w2, self.s1, self.s2), (w1, w2, s1, s2)):
-            if actual is not expected:
-                raise RuntimeError("V4 packed parameters changed after kernel construction")
+from ..moe.w4a8_auto import WeightBundle
 
 
 class SlimQuantWeights:

@@ -303,14 +303,8 @@ class HYV4VLForConditionalGeneration(
             tower_model=["visual.embeddings", "visual.layers"],
         )
 
-    def process_weights_after_loading(self) -> None:
-        # Core invokes a model-level post-load hook only on this root wrapper.
-        # Static routing must be published after all inner expert packing.
-        from ..hy4_static import HcuHY4StaticForCausalLM
-
-        if isinstance(self.language_model, HcuHY4StaticForCausalLM):
-            self.language_model.process_weights_after_loading()
-
+    # Core 0.36 finalizes every child before the root. Re-running the
+    # language model hook here would install static routing twice.
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(
             self,

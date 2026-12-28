@@ -229,6 +229,8 @@ def _pinned_embedding(embedding):
     from vllm.config import get_current_vllm_config_or_none
     from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor as uva
 
+    from ..qwen4.ple import Qwen4ExpPLEPerRowEmbeddingMethod
+
     class PinnedEmbedding(embedding.Qwen4ExpPLEPinnedHostEmbedding):
         def __init__(self, *args, **kwargs):
             method = kwargs["embedding_method"]
@@ -241,7 +243,7 @@ def _pinned_embedding(embedding):
             if not (self._host_weight_producer or self._host_weight_consumer):
                 super().__init__(*args, **kwargs)
                 return
-            if type(method) is not embedding.Qwen4ExpPLEPerRowEmbeddingMethod:
+            if type(method) is not Qwen4ExpPLEPerRowEmbeddingMethod:
                 from ..quantization.qwen4_channel_fp8 import Qwen4Bf16PleMethod
 
                 if type(method) is not Qwen4Bf16PleMethod:
@@ -273,7 +275,7 @@ def _pinned_embedding(embedding):
                 return
             if not self.weight.is_pinned():
                 raise RuntimeError("IPC PLE requires pinned host storage")
-            if type(self.quant_method) is embedding.Qwen4ExpPLEPerRowEmbeddingMethod:
+            if type(self.quant_method) is Qwen4ExpPLEPerRowEmbeddingMethod:
                 if not self.weight_scale.is_pinned():
                     raise RuntimeError("IPC PLE requires a pinned scale")
                 self._uva_weight = uva(self.weight)

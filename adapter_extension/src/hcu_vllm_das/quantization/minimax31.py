@@ -96,7 +96,7 @@ class MiniMax31W8A8LinearMethod(SlimQuantW4A8Int8LinearMethod):
     def process_weights_after_loading(self, layer):
         kernel = layer.scheme.kernel
         supported = {
-            "TritonInt8ScaledMMLinearKernel", "AiterInt8ScaledMMLinearKernel",
+            "TritonInt8LinearKernel", "AiterInt8LinearKernel",
             "CutlassInt8ScaledMMLinearKernel", "MiniMax31HipBlasLtInt8Kernel",
         }
         if type(kernel).__name__ not in supported:
@@ -130,8 +130,8 @@ class MiniMax31W8A8LinearMethod(SlimQuantW4A8Int8LinearMethod):
         elif backend == "triton":
             # Explicit retained comparison backend, using the same processed
             # weight storage and input quantization ABI.
-            from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
-            layer.scheme.kernel = TritonInt8ScaledMMLinearKernel(
+            from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
+            layer.scheme.kernel = TritonInt8LinearKernel(
                 layer.scheme.kernel.config, layer.scheme.kernel.layer_param_names)
         else:
             raise RuntimeError("unknown MiniMax W8A8 backend")

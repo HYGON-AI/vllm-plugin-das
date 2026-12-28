@@ -9,6 +9,8 @@ from typing import Any, Callable
 
 import torch
 
+from hcu_vllm_das.attention.dense_varlen import run_dense_varlen
+
 _MAX_CAPACITY = 262144
 
 
@@ -99,7 +101,7 @@ def run(
     arguments = dict(kwargs, k=gathered_k, v=gathered_v, cu_seqlens_k=cuk, fa_version=2)
     for name in ("block_table", "seqused_k", "layout"):
         arguments.pop(name, None)
-    result = vendor(**arguments)
+    result = run_dense_varlen(vendor, arguments)
     # The installed public non-paged wrapper may allocate its own output.
     out = kwargs["out"]
     if result.data_ptr() != out.data_ptr():

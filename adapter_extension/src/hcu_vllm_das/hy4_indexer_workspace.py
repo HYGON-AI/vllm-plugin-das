@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Share a native Indexer K prefix between one request's PCP query segments."""
 from dataclasses import replace
-from itertools import accumulate, pairwise
 
 
 def make_indexer(*args, **kwargs):
@@ -46,7 +45,7 @@ def _request_slice(chunk, base):
     return (lo, hi) if hi <= base.shape[0] else None
 
 
-def _prefill_logits_fit(plans, prefill, num_rows, core_budget, tile_budget):
+def _prefill_logits_fit(plans, num_rows, core_budget, tile_budget):
     shapes = []
     for chunks, plan, merge in plans:
         if merge:
@@ -59,27 +58,25 @@ def _prefill_logits_fit(plans, prefill, num_rows, core_budget, tile_budget):
     if len(shapes) <= 1:
         return True
 
-    # Core's rank windows are contiguous. A skipped chunk on a rank leaves
-    # that rank's previous logits alive until its next score allocation.
-    row_ranges = pairwise(accumulate(prefill.row_shard_sizes or [num_rows], initial=0))
-    for start, end in row_ranges:
-        live = 0
-        for lo, hi, columns, compact_width in shapes:
-            rows = min(hi, end) - max(lo, start)
-            if rows <= 0:
-                continue
-            full = rows * columns * 4
-            compact = rows * compact_width * 4
-            if full <= tile_budget:
-                # The Adapter can return the whole matrix to native Top-K.
-                # Also cover Core's compact result when the Adapter is absent.
-                retained = peak = max(full, compact)
-            else:
-                retained = compact
-                peak = compact + tile_budget
-            if live + peak > core_budget + tile_budget:
-                return False
-            live = retained
+    # Core 0.36 uses the entire local row range outside ShardQ.
+    start, end = 0, num_rows
+    live = 0
+    for lo, hi, columns, compact_width in shapes:
+        rows = min(hi, end) - max(lo, start)
+        if rows <= 0:
+            continue
+        full = rows * columns * 4
+        compact = rows * compact_width * 4
+        if full <= tile_budget:
+            # The Adapter can return the whole matrix to native Top-K.
+            # Also cover Core's compact result when the Adapter is absent.
+            retained = peak = max(full, compact)
+        else:
+            retained = compact
+            peak = compact + tile_budget
+        if live + peak > core_budget + tile_budget:
+            return False
+        live = retained
     return True
 
 
@@ -96,6 +93,8 @@ def coalesce_indexer_prefill(builder, common, metadata):
             or builder.vllm_config.attention_config.hisparse_config is not None
             or metadata.num_decodes or metadata.num_decode_tokens
             or metadata.prefill is None or not metadata.num_prefill_tokens
+            # ShardQ owns a compact gather order that this rewrite cannot preserve.
+            or metadata.prefill.shardq_gather_indices is not None
             or common.req_idx is None or common.mm_req_doc_ranges):
         return metadata
     import numpy as np
@@ -201,7 +200,7 @@ def coalesce_indexer_prefill(builder, common, metadata):
         q_offsets = np.repeat(virtual_offsets, np.diff(q[lo:hi+1]))
         plans.append((chunks, (lo, representatives, sizes, total, q_offsets), merge))
 
-    if not _prefill_logits_fit(plans, metadata.prefill, common.num_actual_tokens,
+    if not _prefill_logits_fit(plans, common.num_actual_tokens,
                                core_budget, budget):
         return metadata
 

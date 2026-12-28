@@ -100,13 +100,11 @@ class Qwen4ExpMTP(_PLECheckpointLoader, CoreQwen4ExpMTP):
         if not current_platform.is_rocm():
             return
         from functools import partial
-        from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-            TritonInt8ScaledMMLinearKernel,
-        )
+        from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 
         projection = getattr(self.model, "fc_hidden", None)
         scheme = getattr(projection, "scheme", None)
-        if isinstance(getattr(scheme, "kernel", None), TritonInt8ScaledMMLinearKernel):
+        if isinstance(getattr(scheme, "kernel", None), TritonInt8LinearKernel):
             if not projection.gather_output or projection.return_bias:
                 raise ValueError("Expected gathered, bias-free MTP projection")
             projection.forward = partial(_project_hc_rows, projection.forward)

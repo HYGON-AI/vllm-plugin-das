@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Exact production HIP kernels for a 512-target / 768-draft query block.
+"""Exact production HIP kernels for 512 target rows and 768 or 1024 draft rows.
 
 These are small-tensor kernel regressions, not model/attention/profile-memory
 qualification. References use CPU Torch independently of the kernel outputs.
@@ -10,7 +10,10 @@ capacity. Canaries detect writes, not every possible out-of-bounds read: use
 an accelerator memory checker as well when qualifying memory safety.
 """
 
+from importlib.metadata import version
+
 import pytest
+from packaging.version import Version
 
 torch = pytest.importorskip("torch")
 pytestmark = [
@@ -23,9 +26,8 @@ pytestmark = [
 
 TARGET_TOKENS = 512
 REQUESTS = 128
-SPECULATIVE_TOKENS = 5
-QUERY_WIDTH = SPECULATIVE_TOKENS + 1
-DRAFT_TOKENS = REQUESTS * QUERY_WIDTH
+# The shared tests also collect on CPU-only jobs without a vLLM wheel.
+V036 = bool(torch.version.hip and Version(version("vllm")).release[:2] == (0, 36))
 HIDDEN_SIZE = 3072
 MAX_MODEL_LEN = 8192
 BLOCK_SIZE = 64
@@ -35,8 +37,8 @@ GUARD = 8
 SENTINEL = -777
 
 
-def _inputs(case, mrope):
-    """CPU inputs: four target tokens per request, never 768 target rows."""
+def _inputs(case, mrope, query_width):
+    """CPU inputs: four target tokens per request, independent of draft width."""
     requests = torch.arange(REQUESTS)
     positions = torch.arange(4).repeat(REQUESTS)
     if case == "mixed_boundary":
@@ -44,8 +46,8 @@ def _inputs(case, mrope):
         # by one; == 2 is mid-prefill; == 3 remains a short active request.
         anchors = torch.where(
             requests % 4 == 0,
-            MAX_MODEL_LEN - QUERY_WIDTH,
-            torch.where(requests % 4 == 1, MAX_MODEL_LEN - QUERY_WIDTH + 1, 4),
+            MAX_MODEL_LEN - query_width,
+            torch.where(requests % 4 == 1, MAX_MODEL_LEN - query_width + 1, 4),
         )
         positions = (anchors[:, None] - 4 + torch.arange(4)).flatten()
     profile = case == "padding_profile"
@@ -79,7 +81,7 @@ def _inputs(case, mrope):
         seeds=requests.to(torch.int64) * 101 + 17,
         max_model_len=torch.tensor(MAX_MODEL_LEN, dtype=torch.int32),
         mask_token_id=MASK_TOKEN_ID,
-        query_width=QUERY_WIDTH,
+        query_width=query_width,
         num_reqs=count,
         padded_batch=REQUESTS,
     )
@@ -87,6 +89,7 @@ def _inputs(case, mrope):
 
 def _reference_prepare(inputs):
     """Independent CPU gather/scatter reference, including inactive real rows."""
+    query_width = inputs["query_width"]
     count = inputs["num_reqs"]
     rows = torch.zeros(REQUESTS, dtype=torch.int64)
     anchors = torch.zeros(REQUESTS, dtype=torch.int64)
@@ -105,7 +108,7 @@ def _reference_prepare(inputs):
         )
         anchors[:count] = inputs["target_positions"][rows[:count]] + 1
         active[:count] = (inputs["num_sampled"] > 0) & (
-            anchors[:count] + QUERY_WIDTH <= MAX_MODEL_LEN
+            anchors[:count] + query_width <= MAX_MODEL_LEN
         )
         states = inputs["idx_mapping"].long()
         hidden[:count] = inputs["target_hidden"][rows[:count]]
@@ -117,17 +120,17 @@ def _reference_prepare(inputs):
         ).to(torch.int32)
         if inputs["mrope_delta"] is not None:
             delta[:count] = inputs["mrope_delta"][states].long()
-    offsets = torch.arange(QUERY_WIDTH)
+    offsets = torch.arange(query_width)
     positions = torch.where(active[:, None], anchors[:, None] + offsets, offsets)
-    ids = torch.full((REQUESTS, QUERY_WIDTH), MASK_TOKEN_ID, dtype=torch.int32)
+    ids = torch.full((REQUESTS, query_width), MASK_TOKEN_ID, dtype=torch.int32)
     ids[:, 0] = bonus
     rope = torch.where(active[:, None], positions + delta[:, None], 0)
     return dict(
         input_ids=ids.flatten(),
         positions=positions.flatten(),
-        is_padding=(~active[:, None]).expand(-1, QUERY_WIDTH).flatten(),
-        query_start_loc=torch.arange(REQUESTS + 1, dtype=torch.int32) * QUERY_WIDTH,
-        seq_lens=(torch.where(active, anchors, 0) + QUERY_WIDTH).to(torch.int32),
+        is_padding=(~active[:, None]).expand(-1, query_width).flatten(),
+        query_start_loc=torch.arange(REQUESTS + 1, dtype=torch.int32) * query_width,
+        seq_lens=(torch.where(active, anchors, 0) + query_width).to(torch.int32),
         active=active,
         source_rows=rows,
         anchors=anchors,
@@ -161,8 +164,8 @@ def _check_guards(guards):
             )
 
 
-def _reference_slots(reference, tables):
-    positions = reference["positions"].reshape(REQUESTS, QUERY_WIDTH)
+def _reference_slots(reference, tables, query_width):
+    positions = reference["positions"].reshape(REQUESTS, query_width)
     blocks = tables.gather(1, positions // BLOCK_SIZE).long()
     valid = reference["active"][:, None] & (blocks != 0)
     return torch.where(
@@ -170,14 +173,14 @@ def _reference_slots(reference, tables):
     ).flatten()
 
 
-def _reference_reuse(reference, snapshots, layer_slots, window, width):
+def _reference_reuse(reference, snapshots, layer_slots, window, width, query_width):
     """CPU reference: history, local window, causal query block, then -1 pad."""
     anchors = reference["anchors"]
     active = reference["active"]
     start = anchors - window
-    offsets = torch.arange(QUERY_WIDTH)
+    offsets = torch.arange(query_width)
     result = torch.full(
-        (len(layer_slots), REQUESTS, QUERY_WIDTH, width), -1, dtype=torch.int32
+        (len(layer_slots), REQUESTS, query_width, width), -1, dtype=torch.int32
     )
     for layer, slot in enumerate(layer_slots.tolist()):
         history = snapshots[slot, reference["source_rows"]]
@@ -188,28 +191,30 @@ def _reference_reuse(reference, snapshots, layer_slots, window, width):
         ).clamp(min=-1)[:, None, :]
         causal = offsets[None, :] <= offsets[:, None]
         result[
-            layer, :, :, TARGET_TOPK + window : TARGET_TOPK + window + QUERY_WIDTH
+            layer, :, :, TARGET_TOPK + window : TARGET_TOPK + window + query_width
         ] = torch.where(causal[None], anchors[:, None, None] + offsets, -1)
     result.masked_fill_(~active[None, :, None, None], -1)
-    return result.reshape(len(layer_slots), DRAFT_TOKENS, width)
+    return result.reshape(len(layer_slots), REQUESTS * query_width, width)
 
 
 @pytest.mark.parametrize("mrope", [False, True], ids=["rope", "mrope"])
 @pytest.mark.parametrize("window", [0, 128], ids=["no_window", "window128"])
 @pytest.mark.parametrize("case", ["short_prefill", "padding_profile", "mixed_boundary"])
-def test_expanded_512_target_768_queries(case, window, mrope):
+@pytest.mark.parametrize("speculative_tokens", [5, 7] if V036 else [5])
+def test_expanded_512_target_queries(case, window, mrope, speculative_tokens):
     # Import the actual production module; no copied kernels, AST, or mocks.
     from vllm.v1.attention.backends.utils import PAD_SLOT_ID
-    from vllm_hcu.models.hy_v4_flash.nvidia.dfly_inputs import (
-        build_dfly_reuse_indices,
-        prepare_dfly_inputs,
-        write_dfly_query_slots,
-    )
+    if V036:
+        from hcu_vllm_das.models.hy_v4_flash import dfly_inputs
+    else:
+        from vllm_hcu.models.hy_v4_flash.nvidia import dfly_inputs
 
     assert PAD_SLOT_ID == -1
-    assert DRAFT_TOKENS == 768 > TARGET_TOKENS
+    query_width = speculative_tokens + 1
+    draft_tokens = REQUESTS * query_width
+    assert draft_tokens > TARGET_TOKENS
     device = torch.device("cuda", torch.cuda.current_device())
-    inputs_cpu = _inputs(case, mrope)
+    inputs_cpu = _inputs(case, mrope, query_width)
     reference = _reference_prepare(inputs_cpu)
     inputs = {
         name: value.to(device) if isinstance(value, torch.Tensor) else value
@@ -243,7 +248,7 @@ def test_expanded_512_target_768_queries(case, window, mrope):
         )
         for name, expected in reference.items()
     }
-    prepare_dfly_inputs(**outputs, **inputs)
+    dfly_inputs.prepare_dfly_inputs(**outputs, **inputs)
     torch.cuda.synchronize(device)
     for name, expected in reference.items():
         if expected is not None:
@@ -256,8 +261,8 @@ def test_expanded_512_target_768_queries(case, window, mrope):
         assert outputs["source_rows"][-1].item() == 510
     elif case == "mixed_boundary":
         assert outputs["active"][:4].tolist() == [True, False, False, True]
-        assert outputs["positions"][:QUERY_WIDTH].tolist() == list(
-            range(MAX_MODEL_LEN - QUERY_WIDTH, MAX_MODEL_LEN)
+        assert outputs["positions"][:query_width].tolist() == list(
+            range(MAX_MODEL_LEN - query_width, MAX_MODEL_LEN)
         )
     else:
         assert outputs["is_padding"].all().item()
@@ -269,20 +274,20 @@ def test_expanded_512_target_768_queries(case, window, mrope):
     # A live null block in short-prefill and at the near-length boundary.
     tables[::8, 0] = 0
     tables[::8, -1] = 0
-    slots = _guarded((DRAFT_TOKENS,), torch.int64, device, guards)
-    write_dfly_query_slots(
+    slots = _guarded((draft_tokens,), torch.int64, device, guards)
+    dfly_inputs.write_dfly_query_slots(
         slots,
         outputs["positions"],
         outputs["active"],
         tables.to(device),
         BLOCK_SIZE,
         inputs["max_model_len"],
-        QUERY_WIDTH,
+        query_width,
         REQUESTS,
     )
     torch.cuda.synchronize(device)
     torch.testing.assert_close(
-        slots.cpu(), _reference_slots(reference, tables), rtol=0, atol=0
+        slots.cpu(), _reference_slots(reference, tables, query_width), rtol=0, atol=0
     )
     _check_guards(guards)
 
@@ -298,12 +303,12 @@ def test_expanded_512_target_768_queries(case, window, mrope):
     assert snapshots.shape == (2, TARGET_TOKENS, TARGET_TOPK)
     assert snapshots.is_contiguous()
     layer_slots = torch.tensor([1, 0, 1], dtype=torch.int32)
-    width = ((TARGET_TOPK + window + QUERY_WIDTH + 127) // 128) * 128
-    reuse = _guarded((3, DRAFT_TOKENS, width), torch.int32, device, guards, axis=1)
+    width = ((TARGET_TOPK + window + query_width + 127) // 128) * 128
+    reuse = _guarded((3, draft_tokens, width), torch.int32, device, guards, axis=1)
     # Inactive rows must not dereference snapshots even with invalid row IDs.
     # Expected reuse indices are derived from CPU inputs, not these mutations.
     outputs["source_rows"].masked_fill_(~outputs["active"], TARGET_TOKENS + 4096)
-    build_dfly_reuse_indices(
+    dfly_inputs.build_dfly_reuse_indices(
         reuse,
         snapshots,
         layer_slots.to(device),
@@ -312,13 +317,13 @@ def test_expanded_512_target_768_queries(case, window, mrope):
         outputs["anchors"],
         TARGET_TOPK,
         window,
-        QUERY_WIDTH,
+        query_width,
         REQUESTS,
     )
     torch.cuda.synchronize(device)
     torch.testing.assert_close(
         reuse.cpu(),
-        _reference_reuse(reference, snapshots_cpu, layer_slots, window, width),
+        _reference_reuse(reference, snapshots_cpu, layer_slots, window, width, query_width),
         rtol=0,
         atol=0,
     )

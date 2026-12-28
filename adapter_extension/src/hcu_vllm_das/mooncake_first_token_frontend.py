@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Frontend hooks for first-token handoff with the vLLM 0.33 adapter."""
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from functools import wraps
 from importlib import import_module
 import json
@@ -36,7 +38,7 @@ def validate_request(request, config):
         raise ValueError("Invalid Mooncake first-token handoff direction")
     if transfer.kv_role != ("kv_producer" if is_producer else "kv_consumer"):
         raise ValueError("Mooncake first-token handoff direction does not match the connector role")
-    if not config.use_v2_model_runner:
+    if not uses_gpu_model_runner(config):
         raise ValueError("Mooncake first-token handoff requires the V2 model runner")
     if (request.n not in (None, 1) or request.stop or request.echo
             or request.logprobs is not None or request.prompt_logprobs is not None

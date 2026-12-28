@@ -168,9 +168,13 @@ def execute(
 
     # Zero remote routes before activation and reduction. Each stage writes
     # only locally owned routes, and capture retains these device-side writes.
-    first = torch.zeros((routes, w1.shape[1]), dtype=output_dtype, device=device)
+    # v0.36 TritonExperts uses BF16 dot outputs for dynamic INT8 input,
+    # then stores each stage in the model dtype. Preserve that rounding
+    # before the nonlinearity, requantization and expert reduction.
+    gemm_dtype = torch.bfloat16
+    first = torch.zeros((routes, w1.shape[1]), dtype=gemm_dtype, device=device)
     hidden_q, hidden_scale = per_token_quant_int8(hidden_states)
-    out_type = int(output_dtype == torch.bfloat16)
+    out_type = int(gemm_dtype == torch.bfloat16)
     native.asm_fmoe_a8(
         first,
         hidden_q,
@@ -191,9 +195,9 @@ def execute(
         0,
     )
     activated = torch.empty((routes, w2.shape[2]), dtype=output_dtype, device=device)
-    torch.ops._C.silu_and_mul(activated, first)
+    torch.ops._C.silu_and_mul(activated, first.to(output_dtype))
     bridge_q, bridge_scale = per_token_quant_int8(activated)
-    second = torch.zeros((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
+    second = torch.zeros((m, top_k, w2.shape[1]), dtype=gemm_dtype, device=device)
     native.asm_fmoe_a8(
         second,
         bridge_q,
@@ -216,5 +220,5 @@ def execute(
     result = output if reuse_output else torch.empty(
         (m, w2.shape[1]), dtype=output_dtype, device=device
     )
-    ops.moe_sum(second, result)
+    ops.moe_sum(second.to(output_dtype), result)
     return result

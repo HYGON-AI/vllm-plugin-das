@@ -1,0 +1,70 @@
+name: HCU v0.36 PR source checks
+
+# A release may receive its first PR before the default branch has the
+# release dispatcher. This job runs only on GitHub-hosted CPU runners.
+on:
+  pull_request:
+    branches: [v0.36.0]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hcu-source-036-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest packaging 'setuptools>=77' wheel fastapi httpx
+      - name: Release selection and checkout integrity
+        run: |
+          python -B -m unittest discover -s tests/ci -v
+          python -I -B -m unittest discover -s skills/upgrading-vllm-hcu-upstream-first/scripts -v
+      - name: Read the upstream revision from the package
+        id: version
+        run: |
+          python -I - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          import runpy
+
+          commit = runpy.run_path("adapter_extension/src/hcu_vllm_das/version.py")["VLLM_UPSTREAM_COMMIT"]
+          if not re.fullmatch("[0-9a-f]{40}", commit):
+              raise ValueError("Expected a full vLLM commit")
+          print(f"commit={commit}")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: vllm-project/vllm
+          ref: ${{ steps.version.outputs.commit }}
+          path: target-vllm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: HYGON-AI/adapter-das
+          ref: 3c90a2023503da8ad1a460757ebfbf7535e1471e
+          path: target-adapter
+          sparse-checkout: hcu_adapter
+          persist-credentials: false
+      - name: Source, wheel and proxy contracts
+        env:
+          VLLM_TARGET_ROOT: ${{ github.workspace }}/target-vllm
+          HCU_ADAPTER_SOURCE_ROOT: ${{ github.workspace }}/target-adapter
+          HY4_PD_PROXY_PATH: ${{ github.workspace }}/target-vllm/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+        run: python -I tools/run_v036_ci.py --tier source --junit v036-source.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v036-pr-source
+          path: v036-source.xml
+          if-no-files-found: error

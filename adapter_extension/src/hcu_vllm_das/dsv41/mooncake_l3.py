@@ -98,9 +98,7 @@ class PrefixLayout:
     @classmethod
     def from_cache_config(cls, namespace, kv_cache_config, source_ids, pcp_size):
         from vllm.model_executor.models.utils import extract_layer_index
-        from vllm.v1.kv_cache_interface import CircularBufferSpec, SlidingWindowMLASpec
-
-        from ..dsa_cache_layout import _owner, _specs
+        from ..dsa_cache_layout import DraftCacheGroup, _is_compressor_pool, _owner, _specs, _swa
 
         layers_by_owner = defaultdict(list)
         replay_write_windows = {}
@@ -108,26 +106,27 @@ class PrefixLayout:
         replay_cut = source_ids[-1]
         for group_id in kv_cache_config.transfer_group_ids:
             group = kv_cache_config.kv_cache_groups[group_id]
-            if not (group.kv_cache_spec.prefix_cacheable or group.kv_cache_spec.prefix_replay_tokens):
+            if not (group.prefix_cacheable or group.prefix_replay_tokens):
                 continue
             for name, spec in _specs(group):
-                window = getattr(spec, 'sliding_window', 0) or 0
-                bounded_replay = isinstance(spec, SlidingWindowMLASpec) and spec.prefix_replay_tokens > 0
-                replicated = spec.is_draft and window > 0
+                window = getattr(_swa(group), 'sliding_window', 0) or 0
+                bounded_replay = _swa(group) is not None and group.prefix_replay_tokens > 0
+                replicated = isinstance(group, DraftCacheGroup) and window > 0
                 rank = 0 if replicated else _owner(name, source_ids, pcp_size)
-                if (rank is None or not (spec.prefix_cacheable or bounded_replay)
+                if (rank is None or not (group.prefix_cacheable or bounded_replay)
                         or (window and not name.endswith('.swa_cache'))
-                        or (spec.is_draft and not replicated)
-                        or spec.block_size != group.kv_cache_spec.block_size):
+                        or (isinstance(group, DraftCacheGroup) and not replicated)
+                        or spec.block_size != group.block_size):
                     raise ValueError(f'Unsupported Mooncake L3 prefix component: {name}')
-                retained = window - 1 + spec.extra_retained_tokens if window else 0
+                retained = group.sliding_window_reach if window else 0
                 key = (group_id, spec.block_size, rank, retained, replicated, bounded_replay)
                 layers_by_owner[key].append(name)
                 # The cut layer writes every row. Later target layers may only
                 # write the last window, even when ROCm keeps prefix_cacheable.
-                if window and not spec.is_draft and extract_layer_index(name) > replay_cut:
+                if window and not isinstance(group, DraftCacheGroup) and extract_layer_index(name) > replay_cut:
                     replay_write_windows[key] = window
-                layout_identity[name] = [type(spec).__name__, asdict(spec)]
+                layout_identity[name] = [type(spec).__name__, asdict(spec), group.manager_cls.__name__,
+                                         asdict(group.manager_config.params), replicated]
         # dSpark context uses the target auxiliary outputs from the same
         # replay batch. The draft's attention window can be different.
         target_replay_window = min(replay_write_windows.values(), default=0)
@@ -140,9 +139,7 @@ class PrefixLayout:
                                      else replay_write_windows.get(key, 0)),
             ))
         has_compressor_state = any(
-            isinstance(spec, CircularBufferSpec)
-            for group in kv_cache_config.kv_cache_groups
-            for _, spec in _specs(group)
+            _is_compressor_pool(group) for group in kv_cache_config.kv_cache_groups
         )
         return cls(namespace, pcp_size, components, layout_identity,
                    has_compressor_state=has_compressor_state)
@@ -420,7 +417,7 @@ class SchedulerStore:
     def lookup(self, request, local_tokens):
         req_id = request.request_id
         self.hits.pop(req_id, None)
-        if request.skip_reading_prefix_cache or req_id in self.failed:
+        if request.skip_reading_external_kv or req_id in self.failed:
             return 0, False
         prompt_end = request.num_prompt_tokens
         limit = prompt_end - 1

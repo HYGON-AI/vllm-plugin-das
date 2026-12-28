@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""HCU kernel leaves on the actual Core033 sink-aware sparse MLA backend."""
+"""HCU kernel leaves on the Core sink-aware sparse MLA backend."""
 
 from dataclasses import dataclass
 
@@ -61,6 +61,8 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # Since 0.36 Core keeps this setting on AttentionConfig, not the builder.
+        self.use_hisparse = vllm_config.attention_config.hisparse_config is not None
         self._use_compact_prefill = False
         self._window_size = getattr(kv_cache_spec, "sliding_window", None)
         # Core disables mixed metadata globally under HiSparse. The SWA

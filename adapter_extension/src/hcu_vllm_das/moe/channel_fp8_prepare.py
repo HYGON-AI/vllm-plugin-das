@@ -327,11 +327,14 @@ def make_channel_prepare(moe, quant_config, routing_tables, config=None,
     if clean_before_dispatch and not parallel.use_deepep_ll_kernels:
         raise ChannelFP8PrepareError("Shared-buffer cleanup requires a DeepEP LL owner")
     if parallel.all2all_backend == "allgather_reducescatter":
-        from hcu_vllm_das.dspark_agrs import make_channel_draft_prepare
+        from ..dspark_agrs import is_owned_draft, make_channel_draft_prepare
+        from .channel_agrs import make_target_prepare
         from vllm.config import get_current_vllm_config
 
         cfg = config if config is not None else get_current_vllm_config()
-        return make_channel_draft_prepare(moe, cfg)
+        if is_owned_draft(cfg):
+            return make_channel_draft_prepare(moe, cfg)
+        return make_target_prepare(cfg, moe, quant_config, routing_tables)
     if bool(parallel.use_deepep_ht_kernels) == bool(parallel.use_deepep_ll_kernels):
         raise ChannelFP8PrepareError("Channel-FP8 requires exactly one DeepEP HT/LL route")
     manager = get_ep_all2all_manager()

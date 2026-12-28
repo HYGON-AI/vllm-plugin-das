@@ -4,9 +4,7 @@ from functools import cache
 
 import torch
 from vllm import _custom_ops as ops
-from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-    TritonInt8ScaledMMLinearKernel,
-)
+from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 
 
 @cache
@@ -22,7 +20,7 @@ def supports_native_verify_mm(m, n, k, device):
     )
 
 
-class VerifyTransposeInt8Kernel(TritonInt8ScaledMMLinearKernel):
+class VerifyTransposeInt8Kernel(TritonInt8LinearKernel):
     """Compute (W_NK @ Q_MK.T).T for any positive VERIFY row count."""
 
     def __init__(self, config, layer_param_names, *, row_major=False):

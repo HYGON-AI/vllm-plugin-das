@@ -1,5 +1,7 @@
 """Carry the Core descriptor only around plugin-owned capture callbacks."""
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -22,8 +24,10 @@ def capture_scope(mode):
 
 def scoped_factory(factory):
     @wraps(factory)
-    def create(desc, warmup):
-        forward = factory(desc, warmup=warmup)
+    def create(desc, *args, **kwargs):
+        # Core 0.36 prepares fresh inputs by calling factory(desc) again
+        # after warmup. Only pass a warmup flag if the caller supplied it.
+        forward = factory(desc, *args, **kwargs)
 
         @wraps(forward)
         def scoped(mode):
@@ -38,16 +42,23 @@ def scoped_factory(factory):
 def matches(config):
     from .dsv4_registration import is_channel_quantization
 
-    return (
-        config.model_config.hf_config.model_type == "deepseek_v4"
-        and config.parallel_config.all2all_backend == "deepep_auto"
-        and is_channel_quantization(config.quant_config)
-    )
+    if config.parallel_config.all2all_backend != "deepep_auto":
+        return False
+    if config.model_config.hf_config.model_type == "deepseek_v4":
+        return is_channel_quantization(config.quant_config)
+    # The capture intent is required during warmup (Core runs it in NONE).
+    # Match concrete channel configs, never a model path or an INT4 dtype.
+    from .quantization.channel_w4a8 import ChannelW4A8Config
+    from .quantization.ct_w4a8 import HcuDSV41CTW4A8Config
+    from .quantization.dsv41_channel_fp8 import HcuDSV41ChannelFP8Config
+
+    return isinstance(config.quant_config, (
+        ChannelW4A8Config, HcuDSV41CTW4A8Config, HcuDSV41ChannelFP8Config))
 
 
 def create_runner(config, device):
     from .dsv4_runner import HcuV4ModelRunner
 
-    if not config.use_v2_model_runner:
+    if not uses_gpu_model_runner(config):
         raise ValueError("V4 DeepEP auto requires the official V2 runner")
     return HcuV4ModelRunner(config, device)

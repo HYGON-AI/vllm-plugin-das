@@ -13,7 +13,7 @@ import torch
 def select_qualified_int8(model, *, verify_transpose=True, verify_row_major=False):
     """Use native BLAS for target VERIFY unless a replay opts into Triton."""
     from hcu_vllm_das.quantization.minimax31_w8a8 import MiniMax31HipBlasLtInt8Kernel
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+    from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 
     from .minimax31_verify_int8 import VerifyTransposeInt8Kernel
 
@@ -34,7 +34,7 @@ def select_qualified_int8(model, *, verify_transpose=True, verify_row_major=Fals
         if verify_transpose:
             replacement = VerifyTransposeInt8Kernel(*args, row_major=verify_row_major)
         else:
-            replacement = TritonInt8ScaledMMLinearKernel(*args)
+            replacement = TritonInt8LinearKernel(*args)
         pending.append((scheme, replacement))
         key = f"{k}x{n}"
         counts[key] = counts.get(key, 0) + 1

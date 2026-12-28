@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Publish the explicitly selected Qwen4 channel-FP8 quantization config."""
 
+from hcu_vllm_das.version import TARGET_VLLM_RELEASE
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
@@ -49,8 +50,8 @@ def activate(context):
         from .quantization import channel_fp8_linear, channel_kv_cache, qwen4_channel_fp8
 
         api_version = Version(context.vllm_version or "0")
-        if api_version.epoch or api_version.release[:2] != (0, 33):
-            raise RuntimeError("Qwen4 channel FP8 requires vLLM 0.33")
+        if api_version.epoch or api_version.release[:2] != TARGET_VLLM_RELEASE[:2]:
+            raise RuntimeError("Qwen4 channel FP8 requires vLLM 0.36")
         factors = envs.environment_variables
         if QUANTIZATION in registry.QUANTIZATION_METHODS or FACTOR in factors:
             raise RuntimeError("Qwen4 channel FP8 found an existing registry owner")

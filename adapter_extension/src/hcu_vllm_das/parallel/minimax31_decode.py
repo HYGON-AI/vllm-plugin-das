@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit MiniMax DP8 model integration; PCP execution remains independent."""
 from __future__ import annotations
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from dataclasses import asdict
 import json
 
@@ -20,7 +22,7 @@ _executor_identity = None
 
 def validate_scope(config):
     validate_parallel(config.parallel_config)
-    if not config.parallel_config.enable_expert_parallel or not config.use_v2_model_runner:
+    if not config.parallel_config.enable_expert_parallel or not uses_gpu_model_runner(config):
         raise ValueError("MiniMax decode requires EP8 and V2 model runner")
     if config.lora_config is not None or config.parallel_config.enable_dbo:
         raise ValueError("MiniMax decode does not support LoRA/DBO")

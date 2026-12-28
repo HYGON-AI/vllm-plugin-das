@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reject non-prefill producer requests before native queue mutation."""
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import os
 from copy import deepcopy
 
@@ -69,7 +71,7 @@ class HYV4PCPProducerScheduler(Scheduler):
 
     def schedule(self, throttle_prefills=False):
         output = super().schedule(throttle_prefills)
-        if (custom_ops_enabled() and self.use_v2_model_runner
+        if (custom_ops_enabled() and uses_gpu_model_runner(self.vllm_config)
                 and os.getenv("HCU_VLLM_HY4_PACK_PROMPTS") == "1"):
             if os.getenv("HCU_VLLM_HY4_TYPED_TOKENS") == "1":
                 from .typed_tokens import compact_prefill_tokens

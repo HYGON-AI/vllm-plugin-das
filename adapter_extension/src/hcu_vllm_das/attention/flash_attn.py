@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from importlib import import_module
 from inspect import signature
+import sys
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -48,9 +49,29 @@ def _vendor_varlen_func() -> Callable[..., Any]:
     return function
 
 
+def _vendor_batch_invariance() -> bool:
+    # DTK reads the flag once at import. A later environment change must not
+    # advertise a capability that the published function will not execute.
+    interface = sys.modules.get("flash_attn.flash_attn_interface")
+    if getattr(interface, "FA_BATCH_INVARIANCE_ENABLE", None) is not True:
+        return False
+    public = getattr(sys.modules.get("flash_attn"), "flash_attn_varlen_func", None)
+    return callable(public) and public is getattr(interface, "flash_attn_varlen_func", None)
+
+
 def _run_vendor_varlen(**kwargs: Any) -> Any:
     from hcu_vllm_das.attention.paged_attention import run_paged_attention
 
+    table = kwargs.get("block_table")
+    if table is not None and _vendor_batch_invariance():
+        # DTK disables direct PA even for decode. Its graph gather has a
+        # fixed capacity and its E4M3 gather casts Q to the cache dtype.
+        # Keep the same bounded dense-FA composition for eager and replay.
+        if (kwargs["k"].dtype == torch.float8_e4m3fn
+                or table.numel() * _KERNEL_BLOCK_SIZE > _CAPTURE_GATHER_KV_TOKENS):
+            from hcu_vllm_das.attention.e4m3_attention import _prefill
+
+            return _prefill(_vendor_varlen_func(), kwargs)
     return run_paged_attention(_vendor_varlen_func(), kwargs)
 
 
@@ -64,6 +85,32 @@ def _e5m2_byte_view(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.dtype == torch.float8_e5m2:
         return tensor
     return tensor.view(torch.float8_e5m2)
+
+
+def _bounded_capture_table(
+    kwargs: dict[str, Any], model_config: Any
+) -> torch.Tensor | None:
+    """Drop only pages unreachable for the entire lifetime of the graph."""
+    table = kwargs["block_table"]
+    limit = getattr(model_config, "max_model_len", None)
+    # A short warmup batch is not a replay bound. Require both Core's
+    # resolved model limit and the capture metadata to agree.
+    if (
+        kwargs["q"].dtype != torch.bfloat16
+        or type(limit) is not int or limit <= 0
+        or type(kwargs.get("max_seqlen_k")) is not int
+        or kwargs["max_seqlen_k"] != limit
+        or table.ndim != 2
+        or table.shape[0] != kwargs["seqused_k"].numel()
+        or table.shape[0] + 1 != kwargs["cu_seqlens_q"].numel()
+    ):
+        return None
+    # Hybrid managers round up to whole state blocks. Count kernel pages
+    # for every padded row, including any partial last page and shared pages.
+    pages = (limit + _KERNEL_BLOCK_SIZE - 1) // _KERNEL_BLOCK_SIZE
+    if table.shape[0] * pages * _KERNEL_BLOCK_SIZE > _CAPTURE_GATHER_KV_TOKENS:
+        return None
+    return table[:, :pages].contiguous()
 
 
 def _run_e5m2_paged_graph(kwargs: dict[str, Any]) -> torch.Tensor:
@@ -230,6 +277,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
 
         self._prefill_gather_enabled = prefill_gather_enabled()
         vllm_config = get_current_vllm_config_or_none()
+        self.model_config = getattr(vllm_config, "model_config", None)
         self.cache_config = (
             vllm_config.cache_config if vllm_config is not None else None
         )
@@ -267,7 +315,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             # sequence boundaries for both sides, without paging or KV writes.
             starts = attn_metadata.query_start_loc
             length = attn_metadata.max_query_len
-            _vendor_varlen_func()(
+            _run_vendor_varlen(
                 q=query[:tokens], k=key[:tokens], v=value[:tokens], out=output[:tokens],
                 cu_seqlens_q=starts, cu_seqlens_k=starts,
                 max_seqlen_q=length, max_seqlen_k=length,
@@ -438,12 +486,14 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
                 block_table is not None
                 and isinstance(max_query_len, int)
                 and max_query_len > 1
-                # Page IDs may be shared by multiple contexts. Use the entire
-                # padded table as the bound for all lengths during replay.
                 and block_table.numel() * _KERNEL_BLOCK_SIZE > _CAPTURE_GATHER_KV_TOKENS
+                and not _vendor_batch_invariance()
                 and torch.cuda.is_current_stream_capturing()
             ):
-                return _run_e5m2_paged_graph(kwargs)
+                table = _bounded_capture_table(kwargs, getattr(self, "model_config", None))
+                if table is None:
+                    return _run_e5m2_paged_graph(kwargs)
+                kwargs["block_table"] = table
         if (
             kwargs.get("block_table") is not None
             and isinstance(max_query_len, int)
@@ -574,7 +624,9 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
-        return False
+        from hcu_vllm_das.environment import optional_custom_ops_allowed
+
+        return _vendor_batch_invariance() and optional_custom_ops_allowed()
 
     @classmethod
     def supports_per_head_quant_scales(cls) -> bool:

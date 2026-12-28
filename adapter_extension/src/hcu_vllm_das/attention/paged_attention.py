@@ -18,6 +18,7 @@ from typing import Any
 
 import torch
 
+from hcu_vllm_das.attention.dense_varlen import run_dense_varlen
 from hcu_vllm_das.attention.oversized_pa import (
     exceeds_vendor_int32_span,
     run_stride_aware_paged_attention,
@@ -62,14 +63,27 @@ def _unsupported_fp8_direct_decode(arguments: dict[str, Any]) -> bool:
         or key.shape[-1] != value.shape[-1]
     ):
         return False
-    targets = (("gfx928", "gfx936") if key.dtype == torch.float8_e5m2
-               else ("gfx92a", "gfx938"))
-    return _cache_arch(key.device) not in targets
+    from hcu_adapter.bridges.vllm_capabilities import FP8_KV_DTYPE
+
+    requested = "fp8_e5m2" if key.dtype == torch.float8_e5m2 else "fp8_e4m3"
+    arch = _cache_arch(key.device)
+    if FP8_KV_DTYPE.get(arch) != requested:
+        return True
+    # On gfx938, native E4M3 PA with four BF16 queries per KV head
+    # exceeds the FP32 reference tolerance even with byte-exact KV pages.
+    # Core can read those pages directly without gathering the full context.
+    query = arguments["q"]
+    kv_heads = key.shape[1 if page_axis == 2 else 2]
+    return (
+        arch == "gfx938" and key.dtype == torch.float8_e4m3fn
+        and key.shape[-1] == 128 and query.dtype == torch.bfloat16
+        and query.shape[-2] == 4 * kv_heads
+    )
 
 
 def run_paged_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     if kwargs.get("block_table") is None:
-        return vendor(**kwargs)
+        return run_dense_varlen(vendor, kwargs)
     max_q = kwargs.get("max_seqlen_q")
     if max_q != 1:
         # The vendor's 64-token E5M2 gather promotes Q/K/V to BF16 but

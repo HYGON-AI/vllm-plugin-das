@@ -42,9 +42,17 @@ def validate_config(config, moe, *, supports_swa_bounded_replay=False,
         raise ValueError(error)
     spec = config.speculative_config
     if spec is not None:
+        draft_backend = getattr(spec, "moe_backend", None)
+        # DFlash retains the target kernel config unless pcp_dspark_draft
+        # applies an explicit override. Only the Channel-FP8 DeepGEMM target
+        # can safely supply the draft backend through inheritance.
+        if (draft_backend is None
+                and getattr(config.model_config, "quantization", None) == "hcu_dsv41_channel_fp8"
+                and getattr(moe, "moe_backend", None) == "deep_gemm"):
+            draft_backend = config.kernel_config.moe_backend
         if (not supports_dspark or getattr(spec, "method", None) != "dspark"
                 or not getattr(getattr(spec, "draft_model_config", None), "enforce_eager", False)
-                or getattr(spec, "moe_backend", None) != "deep_gemm"):
+                or draft_backend != "deep_gemm"):
             raise ValueError("V41 PCP MegaMoE speculative decoding requires eager DSpark with deep_gemm draft")
         from vllm.model_executor.model_loader.utils import get_draft_load_config
         from ..pcp_dspark_draft import validate_draft_loading

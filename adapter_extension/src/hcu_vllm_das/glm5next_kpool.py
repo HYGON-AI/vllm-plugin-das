@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Use Core's pooled GLM indexer on gfx936 without advertising CDNA support."""
+"""Use Core's pooled GLM indexer on HCU without advertising CDNA support."""
 from copy import copy
 from dataclasses import replace
 from functools import partial
@@ -9,9 +9,12 @@ from types import FunctionType, SimpleNamespace
 import torch
 from vllm.models.glm5next.amd import sparse_indexer as native
 from vllm.platforms import current_platform
+from vllm.logger import init_logger
 
 from .environment import optional_custom_ops_allowed
 from .moe.int8_experts import _device_architecture
+
+logger = init_logger(__name__)
 
 
 def _eligible(cfg):
@@ -21,6 +24,15 @@ def _eligible(cfg):
     model = cfg.model_config
     text = model.hf_text_config
     p = cfg.parallel_config
+    arch = _device_architecture()
+    # Dedicated P/D kernels own their cache layout. Only use the regular
+    # upstream pooled path on the matching unpartitioned TP configuration.
+    if arch == 'gfx938':
+        if (p.tensor_parallel_size != 4 or getattr(cfg, 'kv_transfer_config', None) is not None
+                or getattr(model, 'quantization', None) != 'fp8'):
+            return False
+    elif arch != 'gfx936' or p.tensor_parallel_size != 8:
+        return False
     return (
         getattr(text, "model_type", None) == "glm5_next_text"
         and text.index_kpool == 4 and text.index_kpool_compress
@@ -28,10 +40,8 @@ def _eligible(cfg):
         and text.index_topk == 2048 and model.dtype == torch.bfloat16
         # Core sizes the pooled index from max_pool_len, including long
         # contexts. The unpooled HIP entry requires global AITER even here.
-        and p.tensor_parallel_size == 8
         and p.data_parallel_size == p.pipeline_parallel_size == 1
         and p.prefill_context_parallel_size == p.decode_context_parallel_size == 1
-        and _device_architecture() == "gfx936"
         and not native.rocm_aiter_ops.is_enabled()
     )
 
@@ -88,7 +98,26 @@ def _insert(k, gate_score, ape, kv_cache, slot_mapping, kpool, head_dim, round_s
     )
 
 
+def _core_owns_shuffle():
+    """0.36 routes both page sizes via the public paged MQA dispatcher."""
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    kernel = getattr(ops, "_fp8_paged_mqa_logits_decode_kernel", None)
+    try:
+        # A partially patched DTK Core must still fail the legacy ABI checks.
+        if ("SHUFFLE_CACHE" in signature(getattr(kernel, "fn", kernel)).parameters
+                or "cache_layout" in signature(ops.rocm_fp8_paged_mqa_logits_triton).parameters):
+            return False
+        return ("shuffled" in signature(ops.fp8_paged_mqa_logits_torch).parameters
+                and "cache_layout" in signature(ops.rocm_fp8_paged_mqa_logits).parameters
+                and all(ops.indexer_k_cache_is_shuffled(page) for page in (32, 64)))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def _require_shuffle_decode():
+    if _core_owns_shuffle():
+        return
     # Upstream 0.33 and DTK expose the same kernel name. The 32-pool
     # launcher and native 64-pool dispatch must both understand tiled KV.
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
@@ -139,7 +168,7 @@ def _paged32(q, cache, weights, lengths, tables, schedule, max_model_len):
     return out
 
 
-def _bind_paged32(run):
+def _bind_paged_logits(run, scorer):
     # Core imports the scorer *inside* the decode branch. Scope the binding
     # to this callable; never replace a process-wide module or import hook.
     module = "vllm.v1.attention.ops.rocm_aiter_mla_sparse"
@@ -150,7 +179,7 @@ def _bind_paged32(run):
 
     def resolve(name, globals=None, locals=None, fromlist=(), level=0):
         if level == 0 and name == module and fromlist == names:
-            return SimpleNamespace(rocm_fp8_paged_mqa_logits=_paged32)
+            return SimpleNamespace(rocm_fp8_paged_mqa_logits=scorer)
         return original(name, globals, locals, fromlist, level)
 
     namespace = dict(run.__globals__, __builtins__=dict(run.__builtins__, __import__=resolve))
@@ -204,12 +233,17 @@ def _pooled(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
         unwrap(native.sparse_attn_indexer_kpool), k_cache_prefix, q_quant, tail_kv_cache, tail_prefix)
     if meta is not None and meta.num_decodes:
         page = kv_cache.shape[1]
-        if page == 32:
-            run = _bind_paged32(run)
-        elif page != 64:
+        if page not in (32, 64):
             raise ValueError(f"Unsupported GLM5Next Kpool decode page: {page} pools")
-        native.logger.info_once("HCU GLM5Next Kpool decode: %d pools/page, SHUFFLE, %s",
-                                page, "Core Triton tile32" if page == 32 else "Core dispatch")
+        tile32 = page == 32 and not _core_owns_shuffle()
+        if tile32:
+            run = _bind_paged_logits(run, _paged32)
+        elif q_quant.is_cuda and _core_owns_shuffle():
+            # Upstream 0.36 SHUFFLE fallback reads lengths on the host.
+            from .glm5next_paged_logits import shuffled_logits
+            run = _bind_paged_logits(run, shuffled_logits)
+        logger.info_once("HCU GLM5Next Kpool decode: %d pools/page, SHUFFLE, %s",
+                                page, "DTK tile32" if tile32 else "device logits")
     return run(hidden_states, k_cache_prefix, kv_cache, q_quant, *args,
                tail_kv_cache, tail_prefix, topk_backend)
 
@@ -236,7 +270,7 @@ class HcuGlm5NextKpool(native.SparseAttnIndexerKpool):
         )
         if self._hcu_kpool:
             _require_shuffle_decode()
-            native.logger.info_once("HCU gfx936 GLM5Next using Core FP8 Kpool indexer")
+            logger.info_once("HCU %s GLM5Next using Core FP8 Kpool indexer", _device_architecture())
 
     def forward_hip(self, hidden_states, q_quant, k, weights, *, gate_score=None,
                     compress_ape=None, index_kpool=1, positions=None):

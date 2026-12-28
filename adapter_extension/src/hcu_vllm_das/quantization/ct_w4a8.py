@@ -28,19 +28,24 @@ def validate_topology(config, moe):
         errors.append('parallel widths/capacity must be positive integers')
     if actual.all2all_backend == 'allgather_reducescatter':
         from hcu_vllm_das.dspark_agrs import _capacity_from_metadata, is_owned_draft, token_capacity
-        if not is_owned_draft(config):
-            errors.append('AG-RS is restricted to the owned DSpark draft configuration')
-        elif token_capacity(config) != _capacity_from_metadata(config):
-            errors.append('DSpark query/verify capacity changed after construction')
-        if not config.model_config.enforce_eager or p.prefill_context_parallel_size != 1:
-            from hcu_vllm_das.dspark_graph import native_decode_dspark, validate_graph_capacity
+        if is_owned_draft(config):
+            if token_capacity(config) != _capacity_from_metadata(config):
+                errors.append('DSpark query/verify capacity changed after construction')
+            if not config.model_config.enforce_eager or p.prefill_context_parallel_size != 1:
+                from hcu_vllm_das.dspark_graph import native_decode_dspark, validate_graph_capacity
 
-            if not native_decode_dspark(config):
-                errors.append('DSpark AG-RS Graph requires native V41 TP1 DP/EP')
-            else:
-                validate_graph_capacity(config, moe)
+                if not native_decode_dspark(config):
+                    errors.append('DSpark AG-RS Graph requires native V41 TP1 DP/EP')
+                else:
+                    validate_graph_capacity(config, moe)
+        else:
+            from ..moe.channel_agrs import validate_target
+            validate_target(config, moe)
+    elif actual.all2all_backend == "deepep_auto":
+        from ..moe.deepep_auto import validate_channel_auto
+        validate_channel_auto(config, moe)
     elif actual.all2all_backend not in ('deepep_high_throughput','deepep_low_latency'):
-        errors.append('fixed DeepEP HT/LL or owned DSpark AG-RS is required')
+        errors.append('DeepEP HT/LL/auto or Core AG-RS is required')
     if not actual.use_ep:
         errors.append('actual expert parallel ownership is required')
     from hcu_vllm_das.pcp_dspark_draft import moe_pcp_size
@@ -104,10 +109,36 @@ class HcuDSV41CTW4A8Config(CompressedTensorsConfig):
         result.engram_embed_int4 = embed == "int4"
         return result
 
+    def _context_wkv_prefix(self, layer, prefix):
+        """Use the draft WKV scheme for Core's synthetic stacked projection."""
+        from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+            should_ignore_layer,
+        )
+
+        if should_ignore_layer(
+            prefix, ignore=self.ignore, fused_mapping=self.packed_modules_mapping
+        ) or self.get_scheme_dict(layer, prefix) is not None:
+            return prefix
+        config = get_current_vllm_config().model_config.hf_text_config
+        base = prefix.removesuffix("context_wkv_proj")
+        sources = [
+            f"{base}layers.{config.num_hidden_layers + i}.attn.wkv"
+            for i in range(len(layer.output_sizes))
+        ]
+        scheme = self.get_scheme_dict(layer, sources[0])
+        if any(self.get_scheme_dict(layer, name) != scheme for name in sources[1:]):
+            raise ValueError("DSpark context WKV shards require the same CT scheme")
+        return sources[0] if scheme is not None else prefix
+
     def get_quant_method(self, layer, prefix):
         from hcu_vllm_das.ct_w4a8_activation import check_health
         check_health()
         if not isinstance(layer,RoutedExperts):
+            if isinstance(layer, LinearBase) and prefix.rsplit(".", 1)[-1] == "context_wkv_proj":
+                from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+
+                if isinstance(layer, MergedColumnParallelLinear):
+                    prefix = self._context_wkv_prefix(layer, prefix)
             method=super().get_quant_method(layer,prefix)
             if isinstance(layer,LinearBase) and isinstance(method,CompressedTensorsLinearMethod) and isinstance(layer.scheme,CompressedTensorsW8A8Fp8):
                 HcuDSV41ChannelFP8LinearMethod = _adapter_module('channel_fp8_empty_linear').HcuDSV41ChannelFP8LinearMethod
@@ -136,7 +167,15 @@ class HcuDSV41CTW4A8Config(CompressedTensorsConfig):
             if _field(s["weights"], "actorder") or s.get("output_activations"):
                 raise ValueError("DSV4.1 MegaMoE requires plain channel INT4/token INT8")
             return self._make_megamoe_method(s, layer, prefix)
-        cfg=get_current_vllm_config()
-        validate_topology(cfg,layer.moe_config)
-        from .ct_w4a8_method import HcuCTW4A8MoEMethod
-        return HcuCTW4A8MoEMethod(s['weights'],s['input_activations'],layer.moe_config,cfg)
+        return make_packed_method(s, layer.moe_config)
+
+
+def make_packed_method(scheme, moe):
+    """Share the packed DeepGEMM contract across channel INT4 checkpoints."""
+    from .ct_w4a8_method import HcuCTW4A8MoEMethod
+
+    config = get_current_vllm_config()
+    validate_topology(config, moe)
+    return HcuCTW4A8MoEMethod(
+        scheme["weights"], scheme["input_activations"], moe, config,
+    )

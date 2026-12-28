@@ -1,0 +1,384 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen4 AITER admission and IPC tensor ownership."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from hcu_vllm_das.quantization import qwen4_channel_fp8 as provider
+
+
+@pytest.mark.parametrize(
+    ("family", "intermediate", "requested", "quant_format", "admitted"),
+    [
+        ("qwen4_exp", 640, provider.QUANTIZATION, "float-quantized", True),
+        ("qwen4_exp_mtp", 640, provider.QUANTIZATION, "float-quantized", True),
+        ("qwen4_exp", 640, None, "float-quantized", False),
+        ("qwen4_exp", 640, provider.QUANTIZATION, "int-quantized", False),
+        ("qwen4_exp", 960, provider.QUANTIZATION, "float-quantized", False),
+        ("qwen3_next", 640, provider.QUANTIZATION, "float-quantized", False),
+    ],
+)
+def test_checkpoint_admission(family, intermediate, requested, quant_format, admitted):
+    text = SimpleNamespace(
+        hidden_size=2560, moe_intermediate_size=intermediate,
+        num_experts=512, num_experts_per_tok=10,
+    )
+    config = SimpleNamespace(model_type=family, get_text_config=lambda: text)
+    selected = provider.Qwen4ChannelFp8Config.override_quantization_method(
+        {"quant_method": "compressed-tensors", "format": quant_format},
+        requested,
+        hf_config=config,
+    )
+    assert selected == (provider.QUANTIZATION if admitted else None)
+
+
+@pytest.mark.parametrize(("tp", "backend"), [(1, "aiter"), (2, "triton"), (2, "aiter")])
+def test_topology_admission(tp, backend):
+    moe = SimpleNamespace(
+        moe_backend=backend, in_dtype=torch.bfloat16,
+        activation=provider.MoEActivation.SILU, is_act_and_mul=True,
+        has_bias=False, is_lora_enabled=False, num_logical_experts=512,
+        experts_per_token=10, hidden_dim=2560, intermediate_size_per_partition=320,
+        moe_parallel_config=SimpleNamespace(
+            tp_size=tp, dp_size=1, pcp_size=1, sp_size=1,
+            use_ep=False, enable_eplb=False,
+        ),
+    )
+    if (tp, backend) == (2, "aiter"):
+        provider._validate_moe(moe)
+    else:
+        with pytest.raises(ValueError, match="requires AITER TP2"):
+            provider._validate_moe(moe)
+
+
+@pytest.mark.parametrize(("weight_shuffle", "scale_shuffle"), [(True, False), (False, True)])
+def test_vendor_packed_layout_is_rejected(monkeypatch, weight_shuffle, scale_shuffle):
+    def resolve(problem, *, use_shuffle, solution_type):
+        assert (problem.n1, problem.n2, problem.k, problem.topk) == (640, 2560, 2560, 10)
+        assert use_shuffle is False
+        assert solution_type is None
+        return SimpleNamespace(vendor_config=SimpleNamespace(
+            need_shuffle=weight_shuffle, need_shuffle_scale=scale_shuffle,
+        ))
+
+    monkeypatch.setattr(provider.aiter_fp8, "shared_config", resolve)
+    with pytest.raises(ValueError, match="canonical"):
+        provider._resolve(17)
+
+
+def test_rebind_uses_current_registered_tensor_storage(monkeypatch):
+    def build_kernel(*args, **kwargs):
+        return SimpleNamespace(fused_experts=SimpleNamespace())
+
+    def tensor_set():
+        return (
+            torch.zeros((1, 2, 4), dtype=torch.float8_e4m3fn),
+            torch.zeros((1, 4, 1), dtype=torch.float8_e4m3fn),
+            torch.ones((1, 2, 1)),
+            torch.ones((1, 4, 1)),
+        )
+
+    api = provider.aiter_fp8
+    problem = api.Problem(1, 1, 2, 4, 4, 1, torch.bfloat16)
+    vendor = SimpleNamespace(
+        need_shuffle=False, need_shuffle_scale=False,
+        quant_type="fp8_w8a8", solution_type="triton", config={"BLOCK_SIZE_M": 16},
+    )
+    resolved = api.ResolvedConfig(
+        problem, vendor, "vendor_query", api._layout_key(problem, vendor),
+        api._definition_key(vendor),
+    )
+    monkeypatch.setattr(provider, "_is_gfx938", lambda: True)
+    monkeypatch.setattr(provider, "_resolve", lambda tokens: resolved)
+    monkeypatch.setattr(provider, "make_fp8_moe_kernel", build_kernel)
+    method = SimpleNamespace(
+        moe=None, experts_cls=None, fp8_backend=None,
+        get_fused_moe_quant_config=lambda layer: None,
+    )
+    bind = provider.Qwen4ChannelFp8Method.process_weights_after_loading
+    names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+    producer = tensor_set()
+    layer = SimpleNamespace(
+        **dict(zip(names, producer)), apply_router_weight_on_input=False, expert_map=None,
+        _expert_routing_tables=lambda: None,
+    )
+    bind(method, layer)
+    assert method.moe_kernel.fused_experts.prepared.is_current(producer)
+
+    assert provider.Qwen4ChannelFp8Method.supports_pre_processed_weights
+    consumer = tensor_set()
+    old_kernel = method.moe_kernel
+    for name, tensor in zip(names, consumer):
+        setattr(layer, name, tensor)
+    bind(method, layer)
+    assert method.moe_kernel is not old_kernel
+    assert method.moe_kernel.fused_experts.prepared.is_current(consumer)
+    assert all(getattr(layer, name) is tensor for name, tensor in zip(names, consumer))
+    with pytest.raises(ValueError, match="weights changed"):
+        method.moe_kernel.fused_experts.prepared.validate_bindings(producer)
+
+
+def test_bf16_vendor_default_preserves_unpadded_weights(monkeypatch):
+    from aiter import moe as vendor
+
+    config = vendor.AiterMoeConfig(
+        quant_type=vendor.MoeQuantType.W16A16,
+        solution_type=vendor.MoeSolutionType.TRITON,
+        config={},
+        need_shuffle=False,
+        need_shuffle_scale=False,
+        dtype=torch.bfloat16,
+    )
+
+    def get_config(m, e, n1, n2, k, topk, block, dtype, quant, **options):
+        assert (m, e, n1, n2, k, topk, block) == (17, 512, 640, 2560, 2560, 10, 0)
+        assert dtype == torch.bfloat16
+        assert quant == vendor.MoeQuantType.W16A16
+        assert options == {
+            "activation": "silu", "gated": True, "use_shuffle": 0,
+            "spec_sol_type": vendor.MoeSolutionType.TRITON,
+        }
+        return True, config
+
+    monkeypatch.setattr(vendor, "get_aiter_moe_config", get_config)
+    shared = provider._shared_bf16(17)
+    assert provider._shared_bf16(17) is shared
+    assert shared.config == config.config
+    config.need_shuffle = True
+    assert not shared.need_shuffle
+    with pytest.raises(ValueError, match="no canonical BF16 config"):
+        provider._query_bf16(get_config, 17)
+
+
+@pytest.mark.parametrize("phase", ["producer", "consumer", "ordinary"])
+def test_bf16_ple_uses_core_ipc_allocation_mode(monkeypatch, phase):
+    layer = provider.Qwen4ExpPLEPinnedHostEmbedding.__new__(
+        provider.Qwen4ExpPLEPinnedHostEmbedding
+    )
+    torch.nn.Module.__init__(layer)
+    observed = []
+
+    def allocate(rows, width, dtype):
+        observed.append((layer._host_weight_producer, layer._host_weight_consumer))
+        return torch.empty((rows, width), dtype=dtype, device="meta")
+
+    layer.allocate_embedding_weight = allocate
+    monkeypatch.setattr(provider, "is_exporting_host_weights", lambda: phase == "producer")
+    monkeypatch.setattr(
+        provider, "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(load_config=SimpleNamespace(
+            load_format="ipc_cache" if phase == "consumer" else "safetensors",
+        )),
+    )
+    monkeypatch.setattr(
+        torch, "get_default_device",
+        lambda: torch.device("meta" if phase == "consumer" else "cpu"),
+    )
+    method = provider.Qwen4Bf16PleMethod()
+    method.create_weights(layer, 4, [3], 4, 3, torch.bfloat16)
+    assert observed == [(phase == "producer", phase == "consumer")]
+    assert tuple(layer.weight.shape) == (3, 4)
+    owner = object()
+    if phase == "producer":
+        monkeypatch.setattr(provider, "is_weights_pre_processed", lambda: False)
+        monkeypatch.setattr(provider, "get_host_weight_handle", lambda weight: owner)
+    elif phase == "consumer":
+        layer.weight = torch.nn.Parameter(torch.ones(3, 4), requires_grad=False)
+        layer.weight.is_pinned = lambda: True
+        monkeypatch.setattr(provider, "is_weights_pre_processed", lambda: True)
+        monkeypatch.setattr(provider, "get_accelerator_view_from_cpu_tensor", lambda weight: owner)
+
+    method.process_weights_after_loading(layer)
+    assert getattr(layer, "_uva_weight", None) is (owner if phase == "consumer" else None)
+
+
+@pytest.mark.parametrize("quantized_shard", [False, True])
+def test_bf16_ple_hook_only_selects_unquantized_tables(monkeypatch, quantized_shard):
+    config = provider.Qwen4ChannelFp8Config.__new__(provider.Qwen4ChannelFp8Config)
+    monkeypatch.setattr(
+        provider, "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(split_ngram_parts=2),
+        )),
+    )
+    monkeypatch.setattr(
+        config, "get_scheme_dict",
+        lambda layer, name: {"weights": object()}
+        if quantized_shard and name.endswith(".shard_1") else None,
+    )
+    method = config.get_embedding_method(
+        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding",
+        provider.Qwen4ExpPLEEmbeddingMethod,
+    )
+    if quantized_shard:
+        assert method is None
+    else:
+        assert isinstance(method, provider.Qwen4Bf16PleMethod)
+
+
+@pytest.mark.parametrize("channel_fp8", [False, True])
+def test_core_constructs_plugin_expert_kernel(channel_fp8):
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        FusedMoEQuantConfig,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+        make_unquantized_moe_kernel,
+    )
+
+    parallel = FusedMoEParallelConfig(
+        tp_size=2, pcp_size=1, dp_size=1, ep_size=1, sp_size=1,
+        tp_rank=0, pcp_rank=0, dp_rank=0, ep_rank=0, use_ep=False,
+        all2all_backend="allgather_reducescatter", enable_eplb=False,
+    )
+    moe = FusedMoEConfig(
+        num_experts=512, experts_per_token=10, hidden_dim=2560, intermediate_size=640,
+        num_local_experts=512, num_logical_experts=512, in_dtype=torch.bfloat16,
+        activation=provider.MoEActivation.SILU, device="cpu",
+        routing_method=RoutingMethodType.RenormalizeNaive,
+        moe_parallel_config=parallel, moe_backend="aiter",
+    )
+    if channel_fp8:
+        experts = provider.Qwen4ChannelFp8Experts
+        scales = FusedMoEQuantConfig.make(
+            quant_dtype=torch.float8_e4m3fn,
+            per_act_token_quant=True,
+            per_out_ch_quant=True,
+        )
+        kernel = provider.make_fp8_moe_kernel(
+            scales, moe, experts, provider.Fp8MoeBackend.AITER
+        )
+    else:
+        experts = provider.Qwen4MtpBf16Experts
+        kernel = make_unquantized_moe_kernel(
+            FusedMoEQuantConfig.make(), moe, provider.UnquantizedMoeBackend.AITER, experts
+        )
+    assert type(kernel.fused_experts) is experts
+    assert experts.apply is provider.Qwen4AiterExpertsMixin.apply
+
+
+@pytest.mark.parametrize("family", ["qwen3", "qwen4"])
+def test_ct_channel_linear_ipc_round_trip(monkeypatch, family):
+    from compressed_tensors.quantization import QuantizationArgs
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.layers.quantization.compressed_tensors import (
+        compressed_tensors as ct,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+        CompressedTensorsW8A8Fp8,
+    )
+    from vllm.preload.protocol import check_ipc_quant_support
+    from vllm.model_executor.utils import weights_already_processed
+    from vllm.model_executor.kernels.linear.fp8.triton import (
+        TritonFp8LinearKernel,
+    )
+    from hcu_vllm_das.quantization.qwen3_channel_fp8 import Qwen3ChannelFp8Config
+
+    cls = Qwen3ChannelFp8Config if family == "qwen3" else provider.Qwen4ChannelFp8Config
+    config = object.__new__(cls)
+    config.transform_config = None
+    config.packed_modules_mapping = {}
+    scheme_dict = {
+        "format": "float-quantized",
+        "weights": QuantizationArgs(num_bits=8, type="float", strategy="channel"),
+        "input_activations": QuantizationArgs(
+            num_bits=8, type="float", strategy="token", dynamic=True
+        ),
+    }
+    monkeypatch.setattr(config, "get_scheme_dict", lambda *args: scheme_dict)
+    monkeypatch.setattr(ct, "get_linear_transform_schemes", lambda *args: ({}, {}))
+    prefix = "model.layers.0.self_attn.qkv_proj"
+    calls = []
+
+    def make_layer():
+        layer = object.__new__(ReplicatedLinear)
+        torch.nn.Module.__init__(layer)
+        scheme = object.__new__(CompressedTensorsW8A8Fp8)
+        scheme.strategy = scheme_dict["weights"].strategy
+        scheme.is_static_input_scheme = False
+        kernel = object.__new__(TritonFp8LinearKernel)
+        kernel.config = SimpleNamespace(weight_shape=(12, 8))
+        kernel.fp8_dtype = torch.float8_e4m3fn
+        kernel.process_weights_after_loading = lambda layer: calls.append(layer)
+        scheme.fp8_linear = kernel
+        monkeypatch.setattr(config, "get_scheme", lambda **kw: scheme)
+        layer.quant_method = config.get_quant_method(layer, prefix)
+        check_ipc_quant_support(layer)
+        return layer
+
+    producer = make_layer()
+    producer.weight = torch.nn.Parameter(
+        torch.zeros(12, 8, dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    producer.weight_scale = torch.nn.Parameter(torch.ones(12, 1), requires_grad=False)
+    producer.quant_method.process_weights_after_loading(producer)
+    assert producer.weight.shape == (8, 12)
+    consumer = make_layer()
+    consumer.weight = producer.weight
+    consumer.weight_scale = producer.weight_scale
+    with weights_already_processed():
+        consumer.quant_method.process_weights_after_loading(consumer)
+        assert consumer.weight is producer.weight
+        assert consumer.weight_scale is producer.weight_scale
+        assert consumer.processed_weight_dims == (0, 1)
+        assert consumer.input_scale is None
+        assert calls == [producer]
+        consumer.weight = torch.nn.Parameter(producer.weight.contiguous(), requires_grad=False)
+        with pytest.raises(ValueError, match="linear tensor layout"):
+            consumer.quant_method.process_weights_after_loading(consumer)
+
+    scheme_dict["input_activations"].dynamic = False
+    if family == "qwen3":
+        with pytest.raises(ValueError, match="dynamic token"):
+            config.get_quant_method(consumer, prefix)
+    else:
+        method = config.get_quant_method(consumer, prefix)
+        assert type(method) is ct.CompressedTensorsLinearMethod
+        assert not method.supports_pre_processed_weights
+
+
+@pytest.mark.parametrize("family", ["fp8", "int8"])
+def test_qwen4_non_qsa_kv_restore(family):
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.model_executor.utils import weights_already_processed
+    from hcu_vllm_das.quantization.qwen4_channel_int8 import Qwen4ChannelInt8Config
+
+    cls = provider.Qwen4ChannelFp8Config if family == "fp8" else Qwen4ChannelInt8Config
+    config = object.__new__(cls)
+    config.kv_cache_scheme = None
+
+    def build(device):
+        layer = object.__new__(Attention)
+        torch.nn.Module.__init__(layer)
+        layer.quant_method = config.get_quant_method(layer, "model.layers.0.self_attn.attn")
+        layer._k_scale_cpu = torch.zeros(())
+        layer._v_scale_cpu = torch.zeros(())
+        with torch.device(device):
+            layer.quant_method.create_weights(layer)
+        return layer
+
+    producer = build("cpu")
+    producer.quant_method.process_weights_after_loading(producer)
+    consumer = build("meta")
+    assert consumer.k_scale.is_meta
+    for name, value in producer.named_buffers():
+        consumer.register_buffer(name, value)
+    with weights_already_processed():
+        consumer.quant_method.process_weights_after_loading(consumer)
+    for key in ("_k_scale", "_v_scale", "_q_scale"):
+        assert getattr(consumer, key) is getattr(producer, key)
+        assert getattr(consumer, key + "_float") == 1.0
+    assert consumer._k_scale_cpu.item() == consumer._v_scale_cpu.item() == 1.0
+    assert not list(consumer.parameters())
+
+    # Calibrated scales keep Core's normal disk path but do not advertise
+    # support for the uncalibrated scalar IPC contract.
+    config.kv_cache_scheme = dict(type="float", num_bits=8, strategy="tensor", symmetric=True)
+    calibrated = build("cpu")
+    assert not calibrated.quant_method.supports_pre_processed_weights
+    calibrated.quant_method.process_weights_after_loading(calibrated)
+    assert calibrated._k_scale_float == 1.0

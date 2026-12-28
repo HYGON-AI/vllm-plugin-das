@@ -214,7 +214,7 @@ def _validate_core_targets(
             "A_log", "a", "b", "dt_bias", "q", "k", "v", "beta", "threshold",
             "scale", "initial_state", "inplace_final_state", "cu_seqlens",
             "ssm_state_indices", "num_accepted_tokens",
-            "use_qk_l2norm_in_kernel", "is_kda",
+            "use_qk_l2norm_in_kernel", "is_kda", "beta_scale",
         ),
         defaults={
             "beta": 1.0,
@@ -227,6 +227,7 @@ def _validate_core_targets(
             "num_accepted_tokens": None,
             "use_qk_l2norm_in_kernel": False,
             "is_kda": False,
+            "beta_scale": 1.0,
         },
     )
     require_exact_signature(
@@ -266,6 +267,11 @@ def _build_wrappers(
     def hcu_sigmoid_update(*args, **kwargs):
         bound = sigmoid_sig.bind(*args, **kwargs)
         bound.apply_defaults()
+        # The local AITER and BoltOps signatures predate beta_scale.
+        # Core owns the scaled update, including the recurrent state write.
+        if bound.arguments["beta_scale"] != 1.0:
+            return official_sigmoid(*args, **kwargs)
+        bound.arguments.pop("beta_scale")
         provider, kernel = select_sigmoid()
         if provider == AITER:
             reason = _aiter_sigmoid_unsupported(bound.arguments)
@@ -323,8 +329,11 @@ def _prepare_decode_attention_oot(qwen, importer):
         raise GdnAbiError(f"{_TARGET_MODULE}.{_ATTENTION_CLASS}.register_oot is unavailable")
     require_exact_signature(
         target.__init__, f"{_ATTENTION_CLASS}.__init__",
-        positional=("self", "config", "vllm_config", "prefix", "gqa_interleaved_layout", "reduce_results"),
-        defaults={"prefix": "", "gqa_interleaved_layout": False, "reduce_results": True},
+        positional=("self", "config", "vllm_config", "prefix", "gqa_interleaved_layout", "reduce_results",
+                    "overlap_ba_proj", "fused_gdn_gated_rms_norm", "norm_eps", "a_log_dtype"),
+        defaults={"prefix": "", "gqa_interleaved_layout": False, "reduce_results": True,
+                  "overlap_ba_proj": False, "fused_gdn_gated_rms_norm": None,
+                  "norm_eps": None, "a_log_dtype": torch.float32},
     )
     require_exact_signature(
         getattr(target, "_can_use_fused_gdn_mtp_decode", None),
@@ -361,7 +370,7 @@ def _prepare_decode_attention_oot(qwen, importer):
             # Keep Core's normal frontend and output projection for every batch.
             # A fallback must see the original QKV view, including its row stride.
             replay = getattr(self, "_hcu_gdn_replay", None)
-            if replay is not None and replay.decode(
+            if getattr(self, "beta_scale", 1.0) == 1.0 and replay is not None and replay.decode(
                 self, mixed_qkv, b, a, core_attn_out, qwen.causal_conv1d_update
             ):
                 return

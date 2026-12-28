@@ -31,7 +31,7 @@ def _eligible_topk(router, method):
 
 
 def _compute_routing(router, hidden_states, router_logits, indices_type, *, input_ids=None):
-    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import _get_padding_mask
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import get_moe_padding_mask
 
     original, module = router._hcu_topk_384_k6_binding
     if (_topk_enabled() and _topk_contract(module)
@@ -52,7 +52,7 @@ def _compute_routing(router, hidden_states, router_logits, indices_type, *, inpu
             indices_dtype=indices_type,
             # Core trims a long mask. Preserve a short/malformed mask so the
             # provider refuses it and the original path reports its error.
-            is_padding=_get_padding_mask(router_logits.shape[0]),
+            is_padding=get_moe_padding_mask(router_logits.shape[0]),
             input_ids=input_ids,
             bias_vl=router.bias_vl.data if router.bias_vl is not None else None,
             image_sentinel_lo=router.image_sentinel_lo,
@@ -93,14 +93,7 @@ def _eligible(gate):
         getattr(current, '_vllm_hcu_nn_layout_wrapper', False)
         and getattr(current, '__wrapped__', None) is expected))
     return (known_forward and getattr(gate.forward, '__func__', None) is current
-            and gate.is_unquantized and gate.allow_cublas_router_gemm
-            and not gate.is_gfx950 and gate.bias is None
-            and gate.out_dtype == torch.float32
-            and not getattr(gate, '_vllm_hcu_deepseek_v4_gate', False)
-            and not any(getattr(gate, name, False) for name in (
-                'allow_ll_bf16_gemm', 'allow_fp32_router_gemm',
-                'allow_ll_fp32w_gemm', 'allow_bf16x3_router_gemm',
-                'allow_rocm_bf16x3_router_gemm')))
+            and _eligible_bound(gate))
 
 
 def _forward(gate, x):
@@ -116,10 +109,10 @@ def _forward(gate, x):
 def _eligible_bound(gate):
     return (gate.is_unquantized and gate.allow_cublas_router_gemm
             and gate.bias is None and gate.out_dtype == torch.float32
-            and not gate.is_gfx950
+            and gate.cdna_version < 4
             and not getattr(gate, '_vllm_hcu_deepseek_v4_gate', False)
             and not any(getattr(gate, name, False) for name in (
-                'allow_ll_bf16_gemm', 'allow_fp32_router_gemm',
+                'allow_specialized_router_gemm', 'allow_ll_bf16_gemm', 'allow_fp32_router_gemm',
                 'allow_ll_fp32w_gemm', 'allow_bf16x3_router_gemm',
                 'allow_rocm_bf16x3_router_gemm')))
 

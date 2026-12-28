@@ -14,7 +14,6 @@ from transformers import PreTrainedConfig
 
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
-    get_ep_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
@@ -203,22 +202,10 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
             self.tp_size = get_tensor_model_parallel_world_size()
             if self.tp_size > config.num_experts:
                 raise ValueError("Tensor parallel size exceeds the number of experts")
-            ep = get_ep_group()
-            self.ep_group = ep.device_group
-            self.ep_rank = ep.rank_in_group
-            self.ep_size = self.ep_group.size()
-            # Match Core HYV4's loader/EPLB-facing metadata, even though latent
-            # EPLB execution itself is not admitted yet.
             self.enable_eplb = False
             self.n_routed_experts = config.num_experts
             self.n_logical_experts = self.n_routed_experts
             self.n_redundant_experts = 0
-            self.n_physical_experts = self.n_logical_experts
-            self.n_local_physical_experts = self.n_physical_experts // self.ep_size
-            self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
-            self.physical_expert_end = (
-                self.physical_expert_start + self.n_local_physical_experts
-            )
             self.prefix = prefix
             self.gate = GateLinear(
                 config.hidden_size,
@@ -287,6 +274,12 @@ class HYV4FlashMoE(CoreHYV4MoEFused):
                 reduce_results=not self._late_reduce,
                 swiglu_limit=float(limit) if limit and float(limit) > 0 else None,
             )
+            # A TP group need not partition experts. Use the same authoritative
+            # map as the upstream layer, including uneven EP partitions.
+            mapping = self.experts.routed_experts.expert_map_manager
+            self.ep_size, self.ep_rank = mapping.ep_size, mapping.ep_rank
+            self.n_physical_experts = mapping.global_num_experts
+            self.n_local_physical_experts = mapping.local_num_experts
         # W4A8's eager reference combines router slots in deterministic score
         # order. This is an instance-local Core router, not a global patch.
         if getattr(config, "flash_w4a8_backend", "disabled") == "adapter_reference":

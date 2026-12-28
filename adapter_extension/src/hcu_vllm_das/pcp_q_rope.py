@@ -66,7 +66,10 @@ def _packed_forward_kernel(query, positions, table):
     odd = tl.load(query + offset + 1).to(tl.float32)
     real = tl.where(lane % 8 == 0, even * cosine - odd * sine,
                     tl.fma(even, cosine, -(odd * sine)))
-    imag = tl.fma(odd, cosine, even * sine)
+    # DTK 26.10 builds the Core vector-of-eight tail without contracting
+    # the last two sums. The runtime probe still guards other toolchains.
+    imag = tl.where(lane % 8 >= 6, even * sine + odd * cosine,
+                    tl.fma(odd, cosine, even * sine))
     tl.store(query + offset, real.to(tl.bfloat16))
     tl.store(query + offset + 1, imag.to(tl.bfloat16))
 

@@ -3,19 +3,26 @@
 from hcu_adapter.extensions import ExtensionSpec
 
 _active = False
+_native = False
 
 
 def activate(context):
-    global _active
+    global _active, _native
     if (
         "hy4-hisparse" not in context.requested_capabilities
         and "das_hcu_hy4_hisparse" not in context.requested_extensions
     ):
         return
-    from .models.hy_v4_flash import dfly_compat, hisparse_config_compat, hisparse_planner_compat
     from hcu_adapter.kernels.hisparse import ensure_hisparse_ops
 
     ensure_hisparse_ops()
+    from . import hy4_native
+    if hy4_native.supported(context):
+        hy4_native.activate()
+        _native = True
+        _active = True
+        return
+    from .models.hy_v4_flash import dfly_compat, hisparse_config_compat, hisparse_planner_compat
     # Flash can stay dormant until config parsing or worker restore. Publish
     # its DFly KV wrappers before the planner records their identities.
     dfly_compat.install_compat()
@@ -25,6 +32,10 @@ def activate(context):
 
 
 def check_health():
+    if _native:
+        from . import hy4_native
+        hy4_native.check_health()
+        return
     from .models.hy_v4_flash import hisparse_config_compat, hisparse_planner_compat
 
     if _active:

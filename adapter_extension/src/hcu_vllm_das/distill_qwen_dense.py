@@ -6,7 +6,7 @@ import torch
 
 from vllm import envs
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
-from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
+from vllm.model_executor.models.transformers import TransformersForCausalLM as Qwen2ForCausalLM
 
 from .environment import distill_qwen_nn_enabled
 
