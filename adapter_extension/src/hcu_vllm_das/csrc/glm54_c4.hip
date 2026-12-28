@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <hip/hip_runtime.h>
+extern "C" int glm54_c4_abi() { return 1; }
 using b16=unsigned short;
 __device__ inline b16 bf(float x) {
     unsigned u=__float_as_uint(x);

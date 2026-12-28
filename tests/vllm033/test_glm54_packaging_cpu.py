@@ -35,6 +35,7 @@ def test_glm54_wheel(tmp_path, mode):
             "    assert 'src/hcu_vllm_das/csrc/glm54_ep_ipc.hip' in args\n"
             "    assert '-DGLM54_EP_ROWS=' + name[2:] in args\n"
             "    assert '-mcode-object-version=5' in args\n"
+            "elif name == '_glm54_c4': assert 'src/hcu_vllm_das/csrc/glm54_c4.hip' in args\n"
             "else: assert 'src/hcu_vllm_das/csrc/glm54_decode_fp8.hip' in args\n"
             f"if {mode == 'compile-error'}: sys.exit('failed HIP build')\n"
             "Path(args[args.index('-o') + 1]).write_bytes(b'gfx938')\n"
@@ -58,10 +59,10 @@ def test_glm54_wheel(tmp_path, mode):
     assert result.returncode == 0, result.stdout + result.stderr
     wheel, = tmp_path.glob("*.whl")
     with ZipFile(wheel) as archive:
-        for name in ("glm54_decode.hip", "glm54_decode_fp8.hip", "glm54_ep_ipc.hip"):
+        for name in ("glm54_c4.hip", "glm54_decode.hip", "glm54_decode_fp8.hip", "glm54_ep_ipc.hip"):
             assert f"hcu_vllm_das/csrc/{name}" in archive.namelist()
-        for width in (4, 8, 12, 16):
-            name = str(Path(LIBRARY).with_name(f"ep{width}.so"))
+        for name in ("hcu_vllm_das/parallel/_glm54_c4.so",
+                     *(str(Path(LIBRARY).with_name(f"ep{w}.so")) for w in (4, 8, 12, 16))):
             if mode == "no-compiler":
                 assert name not in archive.namelist()
             else:
@@ -143,3 +144,20 @@ def test_ipc_library(tmp_path, monkeypatch, fault):
     else:
         with pytest.raises(RuntimeError, match="ep12.so"):
             glm54_decode.load_ipc_library(12)
+
+
+def test_c4_rejects_incomplete_wheels(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from hcu_vllm_das.parallel import glm54_c4_lib as c4
+
+    monkeypatch.setattr(c4, "__file__", str(tmp_path / "glm54_c4_lib.py"))
+    c4.packaged_path().touch()
+    lib = Mock()
+    monkeypatch.setattr(c4.ctypes, "CDLL", lambda _: lib)
+    lib.glm54_c4_abi.return_value = 2
+    with pytest.raises(RuntimeError, match="ABI"):
+        c4.library_path()
+    lib.glm54_c4_abi.return_value = 1
+    del lib.glm54_select_route
+    with pytest.raises(RuntimeError, match="glm54_select_route"):
+        c4.library_path()

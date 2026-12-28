@@ -41,8 +41,7 @@ def c4_ep_schedule(layout, device, group, *, c4):
         missing = "08_placement_required"
     else:
         from .glm54_c4 import library
-        if not hasattr(library(), "glm54_select_route"):
-            missing = "route_symbol_missing"
+        library()  # The package ABI includes glm54_select_route.
     if missing:
         if mode == "1":
             raise ValueError(f"GLM54_C4_EP_SCHEDULE=1 is incompatible: {missing}")

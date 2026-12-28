@@ -58,6 +58,11 @@ if supports_gfx938():
         sources=[f"{CSRC}/glm54_decode_fp8.hip"],
         depends=[f"{CSRC}/glm54_decode.hip"],
     ))
+    # Keep the DSO name distinct from the Python wrapper (glm54_c4.py).
+    extensions.append(Extension(
+        "hcu_vllm_das.parallel._glm54_c4",
+        sources=[f"{CSRC}/glm54_c4.hip"],
+    ))
     for width in (4, 8, 12, 16):
         extensions.append(Extension(
             f"hcu_vllm_das.parallel.glm54_decode.ep{width}",

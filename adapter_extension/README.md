@@ -66,7 +66,9 @@ loads ep4.so, ep8.so, ep12.so and ep16.so in a fresh environment and checks
 their exports, compiled widths and arena sizes. Install this wheel before
 upgrading the Adapter. Eager Decode only needs the FP8 library. Serving loads
 package-local binaries without compiling kernels or searching the launch
-directory. C4 Prefill retains its separate build procedure.
+directory. The same wheel provides C4 Prefill ABI 1. The default C4 library
+is packaged alongside the Python wrapper. C4 validates the ABI and required
+exports before use. No external C4 library or separate build is needed.
 
 ## DeepSeek V4.1 prefill defaults
 
