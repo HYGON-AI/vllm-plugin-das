@@ -41,8 +41,11 @@ def validate_topology(config, moe):
         else:
             from ..moe.channel_agrs import validate_target
             validate_target(config, moe)
+    elif actual.all2all_backend == "deepep_auto":
+        from ..moe.deepep_auto import validate_channel_auto
+        validate_channel_auto(config, moe)
     elif actual.all2all_backend not in ('deepep_high_throughput','deepep_low_latency'):
-        errors.append('DeepEP HT/LL or Core AG-RS is required')
+        errors.append('DeepEP HT/LL/auto or Core AG-RS is required')
     if not actual.use_ep:
         errors.append('actual expert parallel ownership is required')
     from hcu_vllm_das.pcp_dspark_draft import moe_pcp_size

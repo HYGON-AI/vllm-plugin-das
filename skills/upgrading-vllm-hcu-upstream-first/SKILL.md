@@ -15,6 +15,15 @@ configured group and the target prepare/finalize implementation. Keep
 explicit DeepEP throughput and latency cases separate, including the
 Mooncake producer and consumer. Never infer a KV role from DP size.
 
+Test explicit `--all2all-backend deepep_auto` independently of Core `auto`.
+For packed channel W4A8 validate linear TP1 DP8 EP8, shared storage and the
+native buffer before graph capture. In mixed graph mode only decode FULL
+buckets use LL. On PIECEWISE-only breakable V2 runners, use the synchronized
+padded bucket size against the decode capacity. Small prefills can also use LL.
+Keep eager fallbacks on HT. Never choose from unsynchronized per-rank rows.
+Do not force FULL on a host-reading indexer. Check both capture paths and
+verify changed inputs and overlapping requests on the same DP rank at replay.
+
 Verify `--moe-backend` independently. Keep `deep_gemm` for packed channel
 W4A8 validation. With the generic INT8 fallback, measure expansion and
 check the selected kernel before claiming AITER. Exercise the shared
@@ -596,6 +605,13 @@ shared weights, quantization exclusions, gates and separate MTP loading before
 testing real W4A8 generation. Keep model registration separate from operator
 selection. Use the common switches and backend configuration. Document the
 exact Core, Adapter, Plugin, hardware and test commands together in both MRs.
+
+For GLM Loop conditional generation, inspect the visual tensors and processor.
+Preserve the engine architecture and use the shared GLM5 Next image processor
+only on the Rust frontend. Keep explicit user overrides. For constrained image
+tests limit video slots separately. Test multiple distinct images with identical
+text via Adapter's `tools.vllm_image_probe`. Report text-only evaluation,
+image preprocessing, visual question answering and video coverage separately.
 
 For GLM Loop, check for the installed AITER persistent metadata API before
 selecting the metadata builder. The local D576 path keeps the upstream common

@@ -1,11 +1,7 @@
 """V4 SlimQuant HIPC and tensor-parallel experts using Core routing and modular kernels."""
 
-from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
-
-from dataclasses import replace
-from math import prod
-
 import torch
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
 from vllm.config import CUDAGraphMode
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
@@ -13,11 +9,11 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 
 from ..quantization.dsv4_slimquant_weights import SlimQuantWeights
 from .ct_w4a8_runtime import (
-    HcuCTContiguousExperts, HcuCTMaskedExperts, contiguous_aligned_rows,
-    contiguous_workspace_shapes, get_ops, make_prepare, validate_ops,
+    HcuCTContiguousExperts, HcuCTMaskedExperts, get_ops, make_prepare, validate_ops,
 )
-from .deepep_auto import DeepEPAutoKernel
+from .deepep_auto import DeepEPAutoKernel, prepare_w4a8_pair
 from .packed_reload import require_update_preflight
+from .w4a8_auto import reserve_ht_workspace
 
 
 def _is_tp8_ep8(parallel, target):
@@ -39,23 +35,6 @@ def _is_pro_tp16(parallel, target):
         and target.tensor_parallel_size == 16 and target.data_parallel_size == 1
         and parallel.all2all_backend == "allgather_reducescatter"
     )
-
-
-def _reserve_ht_workspace(moe):
-    from vllm.v1.worker.workspace import current_workspace_manager
-
-    manager = current_workspace_manager()
-    if manager.is_locked():
-        return
-    tokens = moe.max_num_tokens * moe.moe_parallel_config.dp_size
-    rows = contiguous_aligned_rows(
-        tokens, moe.experts_per_token, moe.num_local_experts, HcuCTContiguousExperts.ALIGNMENT,
-    )
-    scratch, intermediate, output = contiguous_workspace_shapes(
-        tokens, rows, 2 * moe.intermediate_size_per_partition, moe.hidden_dim,
-    )
-    shared = max(prod(scratch), prod(output))
-    manager.get_simultaneous(((shared,), moe.in_dtype), (intermediate, moe.in_dtype))
 
 
 class SlimQuantMethodBase(FusedMoEMethodBase):
@@ -188,22 +167,9 @@ class HcuDSV4SlimQuantMoEMethod(SlimQuantMethodBase):
         tables = layer._expert_routing_tables()
         try:
             if self._backend == "deepep_auto":
-                parallel = self.moe.moe_parallel_config
-                speculative = self._config.speculative_config
-                speculative_tokens = (
-                    speculative.num_speculative_tokens if speculative is not None else 0
-                )
-                capacity = self._config.scheduler_config.max_num_seqs * (
-                    1 + speculative_tokens)
-                ht_moe = replace(self.moe, moe_parallel_config=replace(
-                    parallel, all2all_backend="deepep_high_throughput"))
-                ll_moe = replace(self.moe, moe_parallel_config=replace(
-                    parallel, all2all_backend="deepep_low_latency"), max_num_tokens=capacity)
-                ll_prepare = make_prepare(ll_moe, quant, tables, config=self._config)
-                ll_prepare.reset_before_dispatch = True
-                ht_prepare = make_prepare(ht_moe, quant, tables, config=self._config)
-                if ht_prepare.buffer is not ll_prepare.buffer:
-                    raise RuntimeError("V4 auto HT/LL must share their native buffer")
+                ht_moe, ll_moe, ht_prepare, ll_prepare = prepare_w4a8_pair(
+                    self._config, self.moe, quant, tables, make_prepare)
+                capacity = ll_moe.max_num_tokens
             elif self._local_ep:
                 from vllm.model_executor.layers.fused_moe.all2all_utils import (
                     maybe_make_prepare_finalize,
@@ -261,7 +227,7 @@ class HcuDSV4SlimQuantMoEMethod(SlimQuantMethodBase):
                 w2_scale=weights.s2, gemm1_limit=10., output_dtype=x.dtype,
             )
         if self._backend == "deepep_auto":
-            _reserve_ht_workspace(self.moe)
+            reserve_ht_workspace(self.moe)
         return self.moe_kernel.apply(
             hidden_states=x, w1=layer.w13_weight, w2=layer.w2_weight,
             topk_weights=topk_weights, topk_ids=topk_ids, activation=layer.activation,

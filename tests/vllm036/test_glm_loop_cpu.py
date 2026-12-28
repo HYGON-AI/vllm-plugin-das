@@ -12,7 +12,34 @@ from hcu_vllm_das.models.glm_loop.common.layout import (
     expand_glm_loop_config,
     remap_glm_loop_weight_name,
 )
-from hcu_vllm_das.models.glm_loop.registration import draft_override
+from hcu_vllm_das.models.glm_loop.registration import draft_override, rust_media_args
+
+
+def test_glm_rust_image_processor_is_frontend_only():
+    hf = NS(model_type="glm_loop", architectures=["GlmLoopForConditionalGeneration"],
+            vision_config=NS())
+    cfg = NS(hf_config=hf, multimodal_config=NS())
+    payload = {"model": "/weights", "hf_overrides": {"custom": True}}
+    build = rust_media_args(lambda args, model_config: payload)
+    result = build(NS(), cfg)
+    assert result == {"model": "/weights",
+                      "hf_overrides": {"model_type": "glm5_next", "custom": True}}
+    assert hf.model_type == "glm_loop"
+    assert payload["hf_overrides"] == {"custom": True}
+    assert build(NS(language_model_only=True), cfg) is payload
+    assert build(NS(), None) is payload
+    for key, value in (("model_type", "other"), ("architectures", ["Other"]),
+                       ("vision_config", None)):
+        other = NS(**{**vars(hf), key: value})
+        assert build(NS(), NS(hf_config=other, multimodal_config=NS())) is payload
+    for value in ({"model_type": "explicit"}, "custom"):
+        payload["hf_overrides"] = value
+        assert build(NS(), cfg) is payload
+    payload.clear()
+    assert build(NS(), cfg) == {"hf_overrides": {"model_type": "glm5_next"}}
+    assert not payload
+    cfg.multimodal_config = None
+    assert build(NS(), cfg) is payload
 
 
 def text_config(cycles=2):

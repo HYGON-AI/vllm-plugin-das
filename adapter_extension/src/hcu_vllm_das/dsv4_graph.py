@@ -42,11 +42,18 @@ def scoped_factory(factory):
 def matches(config):
     from .dsv4_registration import is_channel_quantization
 
-    return (
-        config.model_config.hf_config.model_type == "deepseek_v4"
-        and config.parallel_config.all2all_backend == "deepep_auto"
-        and is_channel_quantization(config.quant_config)
-    )
+    if config.parallel_config.all2all_backend != "deepep_auto":
+        return False
+    if config.model_config.hf_config.model_type == "deepseek_v4":
+        return is_channel_quantization(config.quant_config)
+    # The capture intent is required during warmup (Core runs it in NONE).
+    # Match concrete channel configs, never a model path or an INT4 dtype.
+    from .quantization.channel_w4a8 import ChannelW4A8Config
+    from .quantization.ct_w4a8 import HcuDSV41CTW4A8Config
+    from .quantization.dsv41_channel_fp8 import HcuDSV41ChannelFP8Config
+
+    return isinstance(config.quant_config, (
+        ChannelW4A8Config, HcuDSV41CTW4A8Config, HcuDSV41ChannelFP8Config))
 
 
 def create_runner(config, device):

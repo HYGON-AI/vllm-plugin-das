@@ -1,6 +1,6 @@
 """Replay the actual post-load body with explicit CPU leaf doubles."""
 import ast
-from dataclasses import dataclass,replace
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace as S
 import pytest
@@ -25,7 +25,8 @@ def test_auto_postload_without_speculation(tokens,graph_mode):
         return S(buffer=buffer,num_dispatchers=lambda:8)
     def auto(ht,ll,w1,w2,capacity,**kwargs):
         return S(capacity=capacity,**kwargs)
-    ns=dict(replace=replace,make_prepare=prepare,
+    from hcu_vllm_das.moe.deepep_auto import prepare_w4a8_pair
+    ns=dict(prepare_w4a8_pair=prepare_w4a8_pair,make_prepare=prepare,
             HcuCTContiguousExperts=lambda *a:S(),
             HcuCTMaskedExperts=lambda *a:S(),
             FusedMoEKernel=lambda *a:S(),DeepEPAutoKernel=auto,

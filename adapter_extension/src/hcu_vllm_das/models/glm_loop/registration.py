@@ -85,6 +85,28 @@ def draft_override(original):
     return override
 
 
+def rust_media_args(original):
+    """Translate only the frontend's processor lookup, never the engine config."""
+    @wraps(original)
+    def build(args, model_config):
+        payload = original(args, model_config)
+        hf = getattr(model_config, "hf_config", None)
+        if (getattr(hf, "model_type", None) != "glm_loop"
+                or getattr(hf, "architectures", None) != ["GlmLoopForConditionalGeneration"]
+                or getattr(hf, "vision_config", None) is None
+                or getattr(args, "language_model_only", False)
+                or getattr(model_config, "multimodal_config", None) is None):
+            return payload
+        # Core 0.36's Glm5NextProfilingProcessor delegates images to Rust.
+        # The Rust registry recognizes the shared processor by model_type.
+        overrides = payload.get("hf_overrides", {})
+        if not isinstance(overrides, dict) or "model_type" in overrides:
+            return payload
+        return {**payload, "hf_overrides": {**overrides, "model_type": "glm5_next"}}
+
+    return build
+
+
 def register():
     from vllm.config.speculative import SpeculativeConfig
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP, register_model_config
@@ -121,6 +143,9 @@ def register():
                 publication.append((MODELS_CONFIG_MAP, name, GlmLoopModelConfig))
             ModelRegistry.register_model(name, target)
             publication.append((ModelRegistry.models, name, ModelRegistry.models[name]))
+        from vllm.v1 import utils as engine_utils
+        engine_utils.rust_frontend_args = rust_media_args(engine_utils.rust_frontend_args)
+        publication.append((vars(engine_utils), "rust_frontend_args", engine_utils.rust_frontend_args))
         SpeculativeConfig.hf_config_override = staticmethod(
             draft_override(SpeculativeConfig.hf_config_override)
         )
