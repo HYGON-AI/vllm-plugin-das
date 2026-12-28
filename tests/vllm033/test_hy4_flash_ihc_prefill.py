@@ -30,6 +30,21 @@ def test_launch(monkeypatch, mode, warps):
     assert mod.triton_ihc_pre.__globals__["_PRE_STAGE1_WARPS"] == 8
 
 
+def test_default_prefill_launch_and_rollbacks(monkeypatch):
+    mod = backend()
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.delenv("HCU_HY4_FLASH_IHC_PRE", raising=False)
+    chosen = mod._select_prefill_pre()
+    assert chosen is not mod.triton_ihc_pre
+    assert chosen.__globals__["_BLOCK_K"] == 2048
+    assert chosen.__globals__["_PRE_STAGE1_WARPS"] == 1
+    monkeypatch.setenv("HCU_HY4_FLASH_IHC_PRE", "native")
+    assert mod._select_prefill_pre() is mod.triton_ihc_pre
+    monkeypatch.delenv("HCU_HY4_FLASH_IHC_PRE")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "off")
+    assert mod._select_prefill_pre() is mod.triton_ihc_pre
+
+
 def test_bad_configuration(monkeypatch):
     mod = backend()
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
@@ -49,9 +64,12 @@ def test_row_bound_and_model_guard(monkeypatch, rows):
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: prop)
     x = NS(shape=(rows, 4, 3072), is_cuda=True, device=0,
            dtype=torch.bfloat16, is_contiguous=lambda: True)
-    w = NS(shape=(8, 12288), dtype=torch.float32, is_contiguous=lambda: True)
+    w = NS(shape=(8, 12288), device=0, dtype=torch.float32, is_contiguous=lambda: True)
     expected = fast if 128 <= rows <= 1024 else mod.triton_ihc_pre
     assert mod._pre_provider(x, w) is expected
+    w.device = 1
+    assert mod._pre_provider(x, w) is mod.triton_ihc_pre
+    w.device = 0
     prop.gcnArchName = "gfx938"
     assert mod._pre_provider(x, w) is mod.triton_ihc_pre
     prop.gcnArchName = "gfx936"

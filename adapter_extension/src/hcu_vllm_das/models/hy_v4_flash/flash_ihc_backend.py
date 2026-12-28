@@ -11,7 +11,7 @@ from vllm.models.hy_v4.amd.triton_ihc import triton_ihc_post, triton_ihc_pre
 from vllm.models.hy_v4.nvidia import hc
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from ...environment import custom_ops_enabled
+from ...environment import _MASTER_SWITCH, _flag
 from ...hy4_constructor import bind_constructor
 from .runtime import is_hcu_platform
 
@@ -21,8 +21,8 @@ logger = init_logger(__name__)
 
 def _select_prefill_pre():
     """Read once before graph capture. Keep Core's globals and other models intact."""
-    mode = os.environ.get("HCU_HY4_FLASH_IHC_PRE", "native")
-    if not custom_ops_enabled() or mode == "native":
+    mode = os.environ.get("HCU_HY4_FLASH_IHC_PRE", "2048x1")
+    if mode == "native" or not _flag(_MASTER_SWITCH, default=True):
         return triton_ihc_pre
     warps = {"2048x1": 1, "2048x4": 4}
     if mode not in warps:
@@ -37,10 +37,11 @@ _prefill_pre = _select_prefill_pre()
 
 def _pre_provider(x, weight):
     # The custom op receives real, rank-local tensors even under PIECEWISE.
-    # For HY4-Flash PCP8 a full 8192-token scheduler chunk gives 1024 rows.
+    # Use the local row count and layout independently of the parallel configuration.
     if (_prefill_pre is not triton_ihc_pre and 128 <= x.shape[0] <= 1024
             and x.shape[1:] == (4, 3072) and weight.shape == (8, 12288)
-            and x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous()
+            and x.is_cuda and weight.device == x.device
+            and x.dtype == torch.bfloat16 and x.is_contiguous()
             and weight.dtype == torch.float32 and weight.is_contiguous()
             and not envs.VLLM_BATCH_INVARIANT and is_hcu_platform()
             and torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0] == "gfx936"):
