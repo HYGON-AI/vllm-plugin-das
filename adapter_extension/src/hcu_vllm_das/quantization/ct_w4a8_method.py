@@ -8,6 +8,18 @@ from vllm.model_executor.utils import set_weight_attrs
 from .ct_w4a8_weights import PackedCTWeights
 
 
+def _resolve_deferred_reduction(config, moe, kernel):
+    """Reconcile the model's late TP hint with the selected combine kernel."""
+    if (moe.skip_final_all_reduce and config.parallel_config.tensor_parallel_size == 1
+            and moe.moe_parallel_config.use_ep
+            and moe.moe_parallel_config.all2all_backend in (
+                "deepep_high_throughput", "deepep_low_latency", "deepep_auto")
+            and kernel.output_is_reduced()):
+        # No TP shards remain for a subsequent fused norm to sum. The Core
+        # runner uses output_is_reduced() to avoid a second all-reduce.
+        moe.skip_final_all_reduce = False
+
+
 class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
     def __init__(self, weight, activation, moe, config):
         super().__init__(moe)
@@ -72,6 +84,7 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
         if self._packed.state=='ready':
             self._packed.pack(self._ops.pack, view)
             if self.moe_kernel is None: raise RuntimeError('CT W4A8 has packed weights but no ready kernel')
+            _resolve_deferred_reduction(self._config, self.moe, self.moe_kernel)
             return
         # Build/validate communication before destructive conversion. A plain
         # INT8 descriptor is sufficient to configure its wire format/capacity.
@@ -103,11 +116,13 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
                     bundle, bundle, ll.max_num_tokens, full_decode_only=True,
                     piecewise_buckets=(self._config.compilation_config.cudagraph_mode
                                        == CUDAGraphMode.PIECEWISE))
+                _resolve_deferred_reduction(self._config, self.moe, self.moe_kernel)
                 return
             experts=make_experts(self.moe,self.moe_quant_config,self._packed.weights,self._ops,prepare)
             from hcu_vllm_das.hy4_expert_gather import configure
             configure(experts, self._config, self.moe, prepare)
             self.moe_kernel=mk.FusedMoEKernel(prepare,experts)
+            _resolve_deferred_reduction(self._config, self.moe, self.moe_kernel)
         except BaseException:
             self._failed=True
             raise

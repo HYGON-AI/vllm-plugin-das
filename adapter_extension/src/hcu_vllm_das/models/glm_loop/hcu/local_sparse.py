@@ -11,7 +11,7 @@ from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend, ROCMAiterMLASparseMetadata,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import (
-    flat_kv_row_view, triton_convert_req_index_to_global_index,
+    SparseMLAPrefillRoute, flat_kv_row_view, triton_convert_req_index_to_global_index,
 )
 from hcu_vllm_das.environment import optional_custom_ops_allowed
 
@@ -19,6 +19,11 @@ from hcu_vllm_das.environment import optional_custom_ops_allowed
 class LocalMetadata(SparseMLACommonMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     metadata_cls = ROCMAiterMLASparseMetadata
+
+    def _prefill_route(self, *args, **kwargs):
+        # The local reader consumes logical top-k, including short warmup prompts.
+        # A dense route would re-enter AITER without its private sequence offsets.
+        return SparseMLAPrefillRoute.SPARSE_MQA
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
@@ -102,3 +107,36 @@ def local_attention(provider, query, cache, logical, metadata, layer, kv_layer):
         output[part] = out.masked_fill(empty[:, None, None], 0)
         lse[part] = logsum.masked_fill(empty[:, None], -torch.inf)
     return output, lse
+
+
+def _local_mqa(layer, query, cache, metadata):
+    count = metadata.num_actual_tokens
+    if layer.kv_cache_dtype == "fp8_e5m2":
+        # Core can hand us a view in the platform default FP8 dtype.
+        cache = cache.view(torch.float8_e5m2)
+    out, _ = local_attention(
+        layer._hcu_local_sparse, query, cache, layer.topk_indices_buffer[:count],
+        metadata, layer, layer,
+    )
+    return out
+
+
+def bind_sparse_reader(model, config):
+    """Keep Core's projections, indexer and cache writes on each local layer."""
+    from types import MethodType
+    from vllm.models.deepseek_v32.amd.rocm import DeepseekV32MLAAttention
+
+    if getattr(config.attention_config, "hisparse_config", None) is not None:
+        return
+    provider = local_sparse_provider(config)
+    if provider is None:
+        return
+    for layer in model.modules():
+        if not isinstance(layer, DeepseekV32MLAAttention):
+            continue
+        if layer.attn_backend is not ROCMAiterMLASparseBackend:
+            continue
+        layer.attn_backend = LocalSparseBackend
+        layer._dense_mha_metadata_layer_name = ""
+        layer._hcu_local_sparse = provider
+        layer._forward_sparse_mqa = MethodType(_local_mqa, layer)

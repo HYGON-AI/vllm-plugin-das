@@ -679,6 +679,18 @@ RocSHMEM heap bytes and device XDP capacity on allocation failures. The
 Adapter owns capacity handling. Keep manual XDP overrides out of the default
 test, check the original buffer size and verify the environment after init.
 
+Keep the normal paired kernel installation. Check vLLM startup without
+sgl_kernel metadata or imports on every supported architecture. Test both an
+installed image and a clean isolated process. Distinguish device evidence from
+mocked architecture tests. Do not remove SGLang's ABI pins.
+
+For GLM-5.3 W4A8 test TP8, TP8 with MTP3 and DP8 with EP8, DeepEP low
+latency and MTP3 separately. Do not combine TP8 with DP8 in a single-node
+case. Test PCP8 with EP8 and high throughput separately. Check the selected
+draft quantization, the real combine operation and both short and long
+prefills. Where Core's AITER metadata API is present, prefer it. A local
+sparse reader must own the prefill route as well as decode.
+
 Prefer native Core ownership. For GLM-5.4 compare upstream PRs 77252 and 77220,
 use the platform-selected DSA entry point and name local code HCU. Check for
 native registration first, reject partial collisions and remove the bridge

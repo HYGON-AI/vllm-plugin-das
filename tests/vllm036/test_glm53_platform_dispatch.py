@@ -26,3 +26,38 @@ def test_admitted_config_keeps_specialized_owner(monkeypatch):
     monkeypatch.setattr(owner,'local_config',lambda _:object())
     assert isinstance(owner.Glm53ForCausalLM.__new__(owner.Glm53ForCausalLM,vllm_config=cfg),owner.Glm53ForCausalLM)
     assert isinstance(owner.Glm53MTP.__new__(owner.Glm53MTP,vllm_config=cfg),owner.Glm53MTP)
+
+
+def test_local_sparse_owns_short_prefill_and_keeps_other_backends(monkeypatch):
+    from hcu_vllm_das.models.glm_loop.hcu import local_sparse as local
+    from vllm.models.deepseek_v32.amd import rocm
+    class Layer:
+        attn_backend = local.ROCMAiterMLASparseBackend
+        kv_cache_dtype = "auto"
+        topk_indices_buffer = torch.tensor([[1], [3], [-1]], dtype=torch.int32)
+
+    monkeypatch.setattr(rocm, "DeepseekV32MLAAttention", Layer)
+    provider = object()
+    monkeypatch.setattr(local, "local_sparse_provider", lambda config: provider)
+    layer, other = Layer(), Layer()
+    other.attn_backend = object
+    model = NS(modules=lambda: [layer, other])
+    cfg = NS(attention_config=NS(hisparse_config=object()))
+    local.bind_sparse_reader(model, cfg)
+    assert layer.attn_backend is local.ROCMAiterMLASparseBackend
+    cfg.attention_config.hisparse_config = None
+    local.bind_sparse_reader(model, cfg)
+    assert other.attn_backend is object
+    assert layer.attn_backend.get_builder_cls() is local.LocalMetadata
+    builder = object.__new__(local.LocalMetadata)
+    assert builder._prefill_route(1, 1, None, None, use_shardq=False) is local.SparseMLAPrefillRoute.SPARSE_MQA
+    seen = []
+    def attend(*args):
+        seen.append(args)
+        return "out", None
+    monkeypatch.setattr(local, "local_attention", attend)
+    meta = NS(num_actual_tokens=2)
+    assert layer._forward_sparse_mqa("q", "cache", meta) == "out"
+    assert seen[0][:3] == (provider, "q", "cache")
+    assert seen[0][3].tolist() == [[1], [3]]
+    assert seen[0][4:] == (meta, layer, layer)

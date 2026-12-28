@@ -141,3 +141,22 @@ def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant):
     resolve = draft.quant_config._draft_expert_scheme
     assert resolve(layer, prefix) == (packed if variant == "decoder" else None)
     assert resolve(layer, prefix.replace("78", "77")) is None
+
+
+@pytest.mark.parametrize("backend", ["deepep_high_throughput", "deepep_low_latency", "deepep_auto",
+                                     "allgather_reducescatter"])
+@pytest.mark.parametrize("tp,ep,reduced,skip", [
+    (1, True, True, True), (1, True, False, True), (2, True, True, True),
+    (1, False, True, True), (1, True, True, False),
+])
+def test_deferred_reduction_respects_selected_combine(backend, tp, ep, reduced, skip):
+    from hcu_vllm_das.quantization.ct_w4a8_method import _resolve_deferred_reduction
+
+    cfg = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=tp))
+    moe = SimpleNamespace(skip_final_all_reduce=skip, moe_parallel_config=SimpleNamespace(
+        use_ep=ep, all2all_backend=backend))
+    kernel = SimpleNamespace(output_is_reduced=lambda: reduced)
+    for _ in range(2):
+        _resolve_deferred_reduction(cfg, moe, kernel)
+        assert moe.skip_final_all_reduce == (
+            skip and not (tp == 1 and ep and reduced and backend.startswith("deepep_")))
