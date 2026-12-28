@@ -97,13 +97,36 @@ class DeepEPChannelInt8Method(CompressedTensorsW8A8Int8MoEMethod):
     def process_weights_after_loading(self, layer):
         from vllm.model_executor.layers.fused_moe.oracle.int8 import Int8MoeBackend
 
+        from .ct_w4a8 import use_pcp_ht_break
         from .ct_w4a8_method import _resolve_deferred_reduction
 
         super().process_weights_after_loading(layer)
-        if (self.int8_backend == Int8MoeBackend.TRITON
-                and self.moe.moe_parallel_config.all2all_backend == "deepep_high_throughput"):
-            self.moe_kernel = _token_quantized_ht(self.moe_kernel)
+        backend = self.moe.moe_parallel_config.all2all_backend
+        self._pcp_ht_break = False
+        if self.int8_backend == Int8MoeBackend.TRITON and backend == "deepep_high_throughput":
+            native = self.moe_kernel
+            self.moe_kernel = _token_quantized_ht(native)
+            self._pcp_ht_break = self.moe_kernel is not native and use_pcp_ht_break(
+                self._config, backend)
         _resolve_deferred_reduction(self._config, self.moe, self.moe_kernel)
+
+    def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
+        # The draft has a separate capture from the packed target. A dynamic
+        # HT dispatch waits on the host for counts from the submitted kernels.
+        if self._pcp_ht_break:
+            from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+            if BreakableCUDAGraphCapture.is_active():
+                from ..dsv4_breakable import apply_ht_capture
+
+                return apply_ht_capture(
+                    self.moe_kernel, x, layer.w13_weight, layer.w2_weight,
+                    topk_weights=topk_weights, topk_ids=topk_ids, activation=layer.activation,
+                    global_num_experts=layer.global_num_experts, expert_map=layer.expert_map,
+                    apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                    shared_experts=shared_experts, shared_experts_input=shared_experts_input,
+                )
+        return super().apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
 
 
 def _deep_ep_int8(scheme, moe):

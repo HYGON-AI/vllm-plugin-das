@@ -16,7 +16,7 @@ WORLD, LOCAL, HIDDEN, INTERMEDIATE, CAPACITY = 8, 8, 6144, 2048, 64
 
 def _layer(rank, device, ll, buffer):
     from compressed_tensors.quantization import QuantizationArgs
-    from vllm.config import set_current_vllm_config
+    from vllm.config import CUDAGraphMode, set_current_vllm_config
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import (
         FusedMoEConfig, FusedMoEParallelConfig, RoutingMethodType,
@@ -38,14 +38,18 @@ def _layer(rank, device, ll, buffer):
         in_dtype=torch.bfloat16, max_num_tokens=CAPACITY, skip_final_all_reduce=True,
     )
     config = SimpleNamespace(
-        model_config=None, quant_config=None, speculative_config=None, additional_config={},
+        model_config=SimpleNamespace(quantization="hcu_channel_w4a8", enforce_eager=False),
+        quant_config=None, speculative_config=None, additional_config={},
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=dp,
             prefill_context_parallel_size=pcp, decode_context_parallel_size=1,
             enable_elastic_ep=False, enable_eplb=False, all2all_backend=kind,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=CAPACITY),
-        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 8, 16, 32, 64]),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[1, 8, 16, 32, 64], use_breakable_cudagraph=True,
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE if ll else CUDAGraphMode.PIECEWISE,
+        ),
         lora_config=None,
     )
     scheme = dict(
@@ -108,8 +112,8 @@ def _run(rank, device, ll, buffer):
     ids = ids.to(method.topk_indices_dtype)
     weights = torch.randn(len(x), WORLD, device=device, generator=rng).softmax(-1)
 
-    def forward():
-        return method.apply(layer, x, weights, ids, None, None)
+    def forward(values=x):
+        return method.apply(layer, values, weights, ids, None, None)
 
     def error(output):
         value = x.float()
@@ -132,14 +136,23 @@ def _run(rank, device, ll, buffer):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=stream):
                 output = forward()
+        else:
+            from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+            # Do not let a missing HT capture policy block all ranks waiting
+            # for receive counts from work that has only been recorded.
+            assert method._pcp_ht_break
+            graph = BreakableCUDAGraphCapture()
+            with graph:
+                # Exercise both segments. Replay must read the updated input
+                # and must copy the dynamic result to a stable output address.
+                output = forward(x.clone()).clone()
+            assert graph.num_eager_breaks == 1 and graph.num_graphs == 2
         x.neg_()
         ids.add_(LOCAL // 2)
         weights.copy_(weights.flip(1))
         dist.barrier()
-        if ll:
-            graph.replay()
-        else:
-            output = forward()
+        graph.replay()
         changed = error(output)
         torch.cuda.synchronize()
     dist.barrier()

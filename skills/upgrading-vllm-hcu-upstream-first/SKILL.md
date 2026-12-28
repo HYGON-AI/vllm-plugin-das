@@ -38,9 +38,12 @@ the master switch, default graph and long prompts on the installed packages.
   `python tools/run_v036_ci.py --tier ct-int8-ep8 --junit ct-int8-ep8.xml`.
   This tier installs the Plugin and requires one successful report per rank.
   It uses synthetic channel weights, real DeepEP communication and a test
-  group manager. Check the HT receiver's FP32 scale per token and the LL
-  graph after changing the inputs, expert IDs and routing weights. HT uses
-  dynamic eager dispatch. Verify the model's graph policy separately.
+  group manager. Check the HT receiver's FP32 scale per token. Replay both
+  LL and breakable PCP HT after changing inputs, expert IDs and routing
+  weights. HT must run the dynamic dispatch outside recorded segments and
+  feed the next segment through a stable output buffer. Verify target and
+  draft capture separately on the model. A complete target capture can
+  still leave the draft waiting for receive counts on its first prefill.
 - Resolve single-decoder aliases through Core CT matching for every expert and
   projection. Preserve ignored and explicitly mapped layers. Keep the mapping
   local to the draft and check the custom-op switch. Use Core's matched target

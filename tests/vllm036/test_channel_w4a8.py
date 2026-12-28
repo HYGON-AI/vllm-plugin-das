@@ -63,6 +63,36 @@ def test_int8_reduction_runs_after_upstream_load(monkeypatch):
     assert not moe.skip_final_all_reduce
 
 
+@pytest.mark.parametrize("owned,capturing", [(True, True), (True, False), (False, True)])
+def test_int8_ht_only_breaks_owned_piecewise_capture(monkeypatch, owned, capturing):
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from hcu_vllm_das import dsv4_breakable
+
+    method = object.__new__(provider.DeepEPChannelInt8Method)
+    method._pcp_ht_break = owned
+    method.moe_kernel = object()
+    layer = SimpleNamespace(w13_weight=object(), w2_weight=object(), activation="silu",
+                            global_num_experts=256, expert_map=object(),
+                            apply_router_weight_on_input=False)
+    x, weights, ids, shared, shared_x = (object() for _ in range(5))
+    monkeypatch.setattr(BreakableCUDAGraphCapture, "is_active", lambda: capturing)
+    core = provider.CompressedTensorsW8A8Int8MoEMethod
+    monkeypatch.setattr(core, "apply", lambda *args: ("core", args))
+
+    def capture(*args, **kwargs):
+        assert args == (method.moe_kernel, x, layer.w13_weight, layer.w2_weight)
+        assert kwargs == dict(topk_weights=weights, topk_ids=ids, activation="silu",
+                              global_num_experts=256, expert_map=layer.expert_map,
+                              apply_router_weight_on_input=False, shared_experts=shared,
+                              shared_experts_input=shared_x)
+        return "capture"
+
+    monkeypatch.setattr(dsv4_breakable, "apply_ht_capture", capture)
+    args = (layer, x, weights, ids, shared, shared_x)
+    result = method.apply(*args)
+    assert result == ("capture" if owned and capturing else ("core", (method, *args)))
+
+
 def test_ht_keeps_core_experts_and_quantizes_after_dispatch(monkeypatch):
     from vllm.model_executor.layers.fused_moe import modular_kernel as mk
     from hcu_vllm_das.moe import ct_w4a8_prepare as ht
