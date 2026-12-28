@@ -837,7 +837,10 @@ def run_paged_attention(
             if descale is not None and descale.numel() != 1:
                 raise NotImplementedError("HCU native PA requires scalar descales")
             if descale is not None:
-                arguments[name] = descale.reshape(())
+                # Preserve FP32 promotion when scaling the output. A CPU scale
+                # paired with a device tensor must remain a scalar.
+                vector = name == "v_descale" and descale.device == arguments["q"].device
+                arguments[name] = descale.reshape((1,) if vector else ())
         query = arguments["q"]
         if query.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
             query = query.float()

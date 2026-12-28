@@ -615,6 +615,46 @@ def test_hcu_fa_native_pa_folds_scalar_descales_without_cache_copy(
     torch.testing.assert_close(output, torch.ones_like(output))
 
 
+@pytest.mark.parametrize("device,scale_device", [
+    ("cpu", "cpu"),
+    pytest.param("cuda", "cuda", marks=pytest.mark.hcu),
+    pytest.param("cuda", "cpu", marks=pytest.mark.hcu),
+])
+@pytest.mark.parametrize("dtype,value,scale", [
+    (torch.bfloat16, 1.5, 1.003),
+    (torch.float16, 60000.0, 1e-8),
+])
+def test_hcu_fa_native_pa_preserves_fp32_v_descale(
+    monkeypatch, device, scale_device, dtype, value, scale,
+):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("Requires a device tensor for the native multiplication")
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    key, val = torch.empty(2, 1, 64, 2, 128, dtype=torch.float8_e5m2, device=device).unbind(0)
+    query = torch.empty(1, 4, 128, dtype=dtype, device=device)
+    output = torch.full_like(query, value)
+    vscale = torch.tensor(scale, dtype=torch.float32, device=scale_device)
+    expected = (output.float() * vscale).to(dtype)
+
+    def checked_mul(factor):
+        # CPU scalar kernels can hide the rounding seen with device tensors.
+        assert torch.result_type(output, factor) == torch.float32
+        return torch.Tensor.mul_(output, factor)
+
+    def vendor(**kwargs):
+        assert kwargs["v_descale"] is None
+        return output
+
+    if device == "cpu":
+        monkeypatch.setattr(output, "mul_", checked_mul)
+    result = fa.run_paged_attention(vendor, dict(
+        q=query, k=key, v=val, max_seqlen_q=1, v_descale=vscale,
+        block_table=torch.zeros(1, 1, dtype=torch.int32, device=device),
+    ))
+    assert result is output
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+
 def test_hcu_fa_oversized_virtual_pages_use_stride_aware_fallback(monkeypatch):
     fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
     # Meta tensors exercise the real >2-GiB span without allocating GPU/CPU RAM.
