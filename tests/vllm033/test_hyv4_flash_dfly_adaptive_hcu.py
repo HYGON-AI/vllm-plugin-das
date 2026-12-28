@@ -21,6 +21,7 @@ def test_native_acceptance_and_sampling_replay(probabilistic):
     device = torch.device('cuda', 0)
     draft = HYV4DFlySpeculator.__new__(HYV4DFlySpeculator)
     draft.enable_adaptive_verification = True
+    draft.use_confidence_head = False
     draft.use_local_argmax_reduction = False
     draft.use_fp64_gumbel = False
     draft.draft_watermarker = None

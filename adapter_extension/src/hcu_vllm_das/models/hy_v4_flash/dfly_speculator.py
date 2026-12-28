@@ -53,8 +53,8 @@ def _dfly_capture_sizes(
     Always include draft capacity: short target prefills may expand to a larger
     query block. This does not change target admission or its capture buckets.
     """
-    if query_width < 2 or max_num_reqs < 1:
-        raise ValueError("DFly requires a positive capacity and query width >= 2")
+    if query_width < 1 or max_num_reqs < 1:
+        raise ValueError("DFly requires a positive capacity and query width >= 1")
     capacity = query_width * max_num_reqs
     return sorted({
         min(((n + query_width - 1) // query_width) * query_width, capacity)
@@ -63,7 +63,7 @@ def _dfly_capture_sizes(
 
 
 def _dfly_padded_batch(count: int, query_width: int, max_num_reqs: int) -> int:
-    if query_width < 2 or max_num_reqs < 1 or count <= 0 or count % query_width:
+    if query_width < 1 or max_num_reqs < 1 or count <= 0 or count % query_width:
         raise ValueError("DFly graph token bucket must contain whole query blocks")
     batch = count // query_width
     if batch > max_num_reqs:
@@ -113,11 +113,14 @@ class HYV4DFlyQueryModel(nn.Module):
         self,
         model: HYV4DFlyForCausalLM,
         draft_tokens: torch.Tensor,
-        sample_fn: Callable[[int, torch.Tensor], torch.Tensor],
+        sample_fn: Callable[..., torch.Tensor],
     ):
         super().__init__()
         self.model = model
         self.query_width = model.model.query_width
+        self.slot_offset = int(not model.model.sample_from_anchor)
+        self.steps = self.query_width - self.slot_offset
+        self.logit_correction = model.model.logit_correction is not None
         self.sample_fn = sample_fn
         self.register_buffer("draft_tokens", draft_tokens, persistent=False)
 
@@ -130,19 +133,32 @@ class HYV4DFlyQueryModel(nn.Module):
     ) -> torch.Tensor:
         batch = active.shape[0]
         embeddings = self.model.embed_input_ids(input_ids)
-        embeddings[:: self.query_width] = self.model.model.mtp_fusion(
-            embeddings[:: self.query_width], target_hidden
-        )
+        # DFly2.1 (vLLM #77374) predicts from the anchor and conditions each
+        # correction on the previous draft ID. Project all base logits at once.
+        blocks = embeddings.view(batch, self.query_width, -1)
+        blocks = self.model.model.mtp_fusion(blocks, target_hidden)
         hidden = self.model(
-            input_ids=input_ids, positions=positions, inputs_embeds=embeddings
+            input_ids=input_ids, positions=positions,
+            inputs_embeds=blocks.reshape_as(embeddings),
         ).view(batch, self.query_width, -1)
         previous = input_ids.view(batch, self.query_width)[:, 0].long()
-        for step in range(self.query_width - 1):
-            corrected = self.model.apply_hidden_correction(
-                hidden[:, step + 1], previous
-            )
-            previous = self.sample_fn(step, corrected)
-            self.draft_tokens[:batch, step] = torch.where(active, previous, -1)
+        if self.logit_correction:
+            states = hidden[:, self.slot_offset:].transpose(0, 1).contiguous()
+            base = self.model.compute_logits(states.flatten(0, 1)).view(self.steps, batch, -1)
+            for step in range(self.steps):
+                logits, low = self.model.model.logit_correction(
+                    base[step], states[step], self.model.embed_input_ids(previous),
+                    slot=step, inplace=True,
+                )
+                previous = self.sample_fn(step, states[step], logits=logits, low=low)
+                self.draft_tokens[:batch, step] = torch.where(active, previous, -1)
+        else:
+            for step in range(self.steps):
+                corrected = self.model.apply_hidden_correction(
+                    hidden[:, step + self.slot_offset], previous
+                )
+                previous = self.sample_fn(step, corrected)
+                self.draft_tokens[:batch, step] = torch.where(active, previous, -1)
         return self.draft_tokens[:batch]
 
 
@@ -193,16 +209,18 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         ):
             raise ValueError("DFly does not support LoRA or microbatching")
         # A target step can admit max_num_seqs short prefills, but DFly
-        # expands every request into K+1 simultaneous queries. Size *all*
+        # expands each request into a block of queries. Size *all*
         # inherited draft buffers and the draft model/attention configuration
         # for that expansion before the Core constructor allocates them.
         # Never widen the target scheduler or its token admission budget.
         self._requested_cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
         draft_vllm_config = copy(vllm_config)
         draft_vllm_config.scheduler_config = copy(vllm_config.scheduler_config)
-        query_capacity = (
-            vllm_config.scheduler_config.max_num_seqs * (spec.num_speculative_tokens + 1)
+        draft_hf = spec.draft_model_config.hf_config
+        query_width = spec.num_speculative_tokens + int(
+            not getattr(draft_hf, "sample_from_anchor", False)
         )
+        query_capacity = vllm_config.scheduler_config.max_num_seqs * query_width
         draft_vllm_config.scheduler_config.max_num_batched_tokens = (
             query_capacity if self._hy4_pd_role == "producer" else max(
                 vllm_config.scheduler_config.max_num_batched_tokens, query_capacity,
@@ -234,7 +252,8 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         config.cache_config = vllm_config.cache_config
         config.quant_config = None
         self._draft_vllm_config = config
-        self.num_query_per_req = self.num_speculative_steps + 1
+        self.num_query_per_req = query_width
+        self.use_confidence_head = False
         self.max_model_len_gpu = torch.tensor(self.max_model_len, dtype=torch.int32, device=device)
         self.uses_mrope = self.draft_model_config.uses_mrope
         self.target_hidden_states = torch.zeros(
@@ -314,7 +333,18 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             or draft.model.embed_tokens.weight.dtype != self.dtype
         ):
             raise ValueError("DFly requires BF16 shared embedding and LM head weights")
-        draft.logits_processor.head_dtype = self.vllm_config.model_config.head_dtype
+        fp32 = getattr(draft.config, "dfly_enable_lm_head_fp32", None)
+        draft.logits_processor.head_dtype = (
+            self.vllm_config.model_config.head_dtype if fp32 is None
+            else torch.float32 if fp32 else self.dtype
+        )
+        if draft.model.query_width != self.num_query_per_req:
+            raise ValueError("Draft query width disagrees with the prepared buffers")
+        self.use_confidence_head = (
+            self.enable_adaptive_verification and draft.model.confidence_head is not None
+        )
+        if self.use_confidence_head:
+            self.use_acceptance_estimator = False
         self.reuse = HYV4DFlyTargetReuse(
             target_model, draft, self.vllm_config,
             capture_target_indices=self._hy4_pd_role != "producer",
@@ -327,12 +357,16 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         config.model_config.hf_text_config = draft.config
         logger.info(
             "HYV4 DFly: %d layers, N=%d, TP=%d, DP=%d (TP-local draft), "
+            "query_width=%d, fusion=%s, logit_correction=%s, "
             "target index/KV=%s/%s, %s writable KV aliases, "
             "max length=%d, draft quantization=%s, draft sampling=%s",
             len(draft.model.layers),
             self.num_speculative_steps,
             config.parallel_config.tensor_parallel_size,
             config.parallel_config.data_parallel_size,
+            self.num_query_per_req,
+            draft.config.mtp_fusion,
+            draft.model.logit_correction is not None,
             draft.config.target_index_layer,
             draft.config.target_kv_layers,
             config.cache_config.cache_dtype,
@@ -570,27 +604,33 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 padded_batch,
             )
 
-    def _sample_step(self, step: int, hidden: torch.Tensor) -> torch.Tensor:
-        """The draft tokens at query offset `step + 1` of every row."""
-        if self.enable_adaptive_verification:
-            batch = hidden.shape[0]
-            # Core's sampler also updates the online acceptance estimator.
-            return self.sample_draft(
-                hidden,
-                self.anchors[:batch] + step,
-                self.idx_mapping[:batch],
-                self.temperature,
-                self.seeds,
-                self._step_cols[step],
-                self.draft_logits,
-            )
-        if self.draft_logits is None:
-            return self.model.greedy_draft_tokens(hidden)
+    def _sample_step(
+        self, step: int, hidden: torch.Tensor, *,
+        logits: torch.Tensor | None = None, low: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Preserve Core v0.33 verification while accepting corrected logits."""
         batch = hidden.shape[0]
+        if self.use_confidence_head:
+            draft = self.model.model
+            score = draft.confidence_head(hidden, low if draft.confidence_head_with_lc else None)
+            self.draft_token_confidence_probs[:batch, step] = torch.sigmoid(score)
+        if self.enable_adaptive_verification and logits is None and not self.use_confidence_head:
+            return self.sample_draft(
+                hidden, self.anchors[:batch] + step, self.idx_mapping[:batch],
+                self.temperature, self.seeds, self._step_cols[step], self.draft_logits,
+            )
+        if self.draft_logits is None and logits is None:
+            return self.model.greedy_draft_tokens(hidden)
+        if logits is None:
+            logits = self.model.compute_logits(hidden)
+        if self.enable_adaptive_verification and not self.use_confidence_head:
+            self._maybe_predict_acceptance(logits, self.idx_mapping[:batch], self._step_cols[step])
+        if self.draft_logits is None:
+            return logits.argmax(dim=-1)
         # Draws are keyed by the position before the predicted token.
         pos = self.anchors[:batch] + step
         return gumbel_sample(
-            self.model.compute_logits(hidden),
+            logits,
             self.idx_mapping[:batch],
             self.temperature,
             self.seeds,

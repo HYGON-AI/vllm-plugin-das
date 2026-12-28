@@ -122,6 +122,7 @@ def test_all_target_cache_groups_admit_device_varlen_without_changing_core(monke
 def test_greedy_sampling_uses_native_predict_and_verification_feedback(step):
     draft = HYV4DFlySpeculator.__new__(HYV4DFlySpeculator)
     draft.enable_adaptive_verification = True
+    draft.use_confidence_head = False
     draft.use_local_argmax_reduction = False
     draft.draft_logits = None
     draft.anchors = torch.tensor([17, 39, 100])
