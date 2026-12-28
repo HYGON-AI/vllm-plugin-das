@@ -9,6 +9,18 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ### E5M2 graph parity
 
+For a 16K table with 256 columns, run the installed Plugin on gfx936 or gfx928:
+
+```bash
+VLLM036_HCU_TEST=1 python -B -m pytest -q tests/vllm036/test_paged_attention_hcu.py::test_e5m2_gqa4_live_vs_capture_bound
+```
+
+Compare prefill at Q=K=5 and decode at Q=1 with K=6, 7 and 8. Keep the inputs
+and E5M2 bytes identical across eager with the live K, eager with the capture
+bound and graph replay. Check both layouts, changed pages and actual vendor
+dispatch. Report end-to-end G5 separately. A short-answer match with explicit
+RMSNorm and SiLU settings does not establish default graph parity.
+
 On gfx928 or gfx936 run the installed Plugin's
 `tests/vllm036/test_e5m2_scales_hcu.py` with `VLLM036_HCU_TEST=1`.
 Check both BHSD and BSHD. Capture ragged (3, 11) and rectangular (7, 7)

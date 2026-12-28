@@ -241,6 +241,106 @@ def test_fp8_gqa4_short_decode_graph(monkeypatch, layout, heads, kvheads, batch)
         torch.testing.assert_close(observed, output, atol=0, rtol=0)
 
 
+@pytest.mark.kv_e5m2
+@pytest.mark.parametrize("layout", ("LBHNC", "LBNHC"))
+@pytest.mark.parametrize("nq,lengths", [(5, (5,)), (1, (6, 7, 8))])
+@torch.inference_mode()
+def test_e5m2_gqa4_live_vs_capture_bound(monkeypatch, layout, nq, lengths):
+    """Compare short prefill and decode with the same cache and a 16K graph bound."""
+    import vllm._C_stable_libtorch  # noqa: F401
+    from hcu_vllm_das.attention import flash_attn
+
+    device = torch.device("cuda")
+    assert torch.version.hip and torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] in (
+        "gfx928", "gfx936",
+    )
+    page, limit, heads, kvheads, dim = 64, 16384, 16, 4, 128
+    blocks = limit // page
+    impl = _make_impl(layout, dim)
+    impl.kv_cache_dtype = "fp8_e5m2"
+    impl.model_config = SimpleNamespace(max_model_len=limit)
+    impl.num_heads, impl.num_kv_heads = heads, kvheads
+    impl.scale, impl.alibi_slopes, impl.logits_soft_cap = dim ** -0.5, None, 0.0
+    packed = _make_packed_cache(
+        layout_name=layout, num_blocks=blocks, num_heads=kvheads, block_size=page,
+        head_size=dim, device=device, dtype=torch.uint8,
+    )
+    wk, wv = impl._get_kv_cache_write_views(packed)
+    table = torch.zeros((1, blocks), device=device, dtype=torch.int32)
+    lens = torch.empty(1, device=device, dtype=torch.int32)
+    meta = SimpleNamespace(
+        num_actual_tokens=nq, query_start_loc=torch.tensor([0, nq], device=device, dtype=torch.int32),
+        max_query_len=nq, seq_lens=lens, block_table=table, causal=True,
+        mm_prefix_query_range_tensor=None, rswa_prefix_lens=None, dcp_context_kv_lens=None,
+    )
+    one = torch.ones((), device=device, dtype=torch.float32)
+    layer = SimpleNamespace(_k_scale=one, _v_scale=one)
+    query = torch.empty(nq, heads, dim, device=device, dtype=torch.bfloat16)
+    key = torch.empty(nq, kvheads, dim, device=device, dtype=query.dtype)
+    value, output = torch.empty_like(key), torch.empty_like(query)
+    vendor = flash_attn._vendor_varlen_func()
+    calls = []
+
+    def native(**kw):
+        assert kw["layout"] == ("bhsd" if layout == "LBHNC" else "bshd")
+        assert kw["block_table"].shape == table.shape
+        for name, cache in (("k", wk), ("v", wv)):
+            assert kw[name].dtype == torch.float8_e5m2 and kw[name].data_ptr() == cache.data_ptr()
+        calls.append((torch.cuda.is_current_stream_capturing(), kw["max_seqlen_q"], kw["max_seqlen_k"]))
+        return vendor(**kw)
+
+    monkeypatch.setattr(flash_attn, "_vendor_varlen_func", lambda: native)
+
+    def run(bound):
+        calls.clear()
+        meta.max_seq_len = bound
+        result = impl.forward(layer, query, key, value, packed, meta, output)
+        assert result.data_ptr() == output.data_ptr()
+        # Rectangular short prefill uses a raised Q bound to avoid the MTP tile.
+        assert calls == [(torch.cuda.is_current_stream_capturing(), 6 if nq == 5 else 1, bound)]
+
+    rng = torch.Generator(device=device).manual_seed(1485)
+    graph = torch.cuda.CUDAGraph()
+    for block in (3, blocks - 1, 1):
+        queries = torch.randn(8, heads, dim, device=device, dtype=query.dtype, generator=rng)
+        keys, values = [torch.randn(8, kvheads, dim, device=device, dtype=query.dtype, generator=rng)
+                        for _ in range(2)]
+        for length in lengths:
+            table[0, 0] = block
+            lens.fill_(length)
+            for target, source in ((query, queries), (key, keys), (value, values)):
+                target.copy_(source[length - nq:length])
+            packed.zero_()
+            slots = block * page + torch.arange(length, device=device)
+            impl.do_kv_cache_update(layer, keys[:length], values[:length], packed, slots)
+            k, v = (x[:length].to(torch.float8_e5m2) for x in (keys, values))
+            for cache, expected in ((wk, k), (wv, v)):
+                assert torch.equal(cache[block, :length].view(torch.uint8), expected.view(torch.uint8))
+            if block == 3 and length == lengths[0]:
+                for _ in range(3):
+                    run(length)
+                    run(limit)
+                with torch.cuda.graph(graph):
+                    run(limit)
+                assert calls[0][0]
+
+            reference = _reference_attention(query.float(), k.float(), v.float())
+            inputs = (query, packed, table, lens)
+            saved = [x.clone() for x in inputs]
+            for bound in (length, limit, None):
+                output.fill_(float("nan"))
+                if bound is None:
+                    graph.replay()
+                else:
+                    run(bound)
+                assert all(torch.equal(x, y) for x, y in zip(inputs, saved))
+                if bound == length:
+                    live = output.clone()
+                    torch.testing.assert_close(live.float(), reference, atol=0.025, rtol=0.025)
+                else:
+                    torch.testing.assert_close(output, live, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize('layout', ['LBHNC', 'LBNHC'])
 @pytest.mark.parametrize('cache_dtype', ['fp8_e4m3', 'fp8_e5m2'])
 @pytest.mark.parametrize('padding', [0, 64])
