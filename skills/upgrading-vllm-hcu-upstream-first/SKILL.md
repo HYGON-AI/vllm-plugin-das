@@ -24,6 +24,13 @@ Keep eager fallbacks on HT. Never choose from unsynchronized per-rank rows.
 Do not force FULL on a host-reading indexer. Check both capture paths and
 verify changed inputs and overlapping requests on the same DP rank at replay.
 
+For DSpark, test both the target configuration and the object returned by
+`dspark_agrs.draft_config` before loading shards. The copied draft has its
+own AG/RS construction backend while the target retains DeepEP auto. Check
+ownership, quantization metadata and token capacity after copying. A copied
+draft must remain eligible for DSpark without activating target graph capture.
+Reject an unowned AG/RS object or a mismatched quantization record.
+
 Verify `--moe-backend` independently. Keep `deep_gemm` for packed channel
 W4A8 validation. With the generic INT8 fallback, measure expansion and
 check the selected kernel before claiming AITER. Exercise the shared
