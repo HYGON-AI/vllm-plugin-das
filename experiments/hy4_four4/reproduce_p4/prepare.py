@@ -26,6 +26,7 @@ OVERLAYS={
     'joint29': (*COMBO, 'dense29'),
     'ep4host': (*COMBO, 'dense29', 'ep4_host'),
     'peak29': (*COMBO, 'dense29', 'gate29'),
+    'swa30': (*COMBO, 'dense29', 'gate29', 'swa30'),
 }
 VARIANTS=tuple(OVERLAYS)
 

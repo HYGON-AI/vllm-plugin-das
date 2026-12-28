@@ -88,7 +88,7 @@ def materialize(args):
             'c6135fff90740b61345f95f2965aabf73d849ca40e129721c3a4631748eaad0a')
     require(sha(mls)=='958105abd325fd4b9999e21f3a53696de781b1ff3fe70bb29c9875708e9f477a','MLS kernel mismatch')
     prefix='HCU_HY4_FLASH_'
-    dsa_variant='dsa_hot' if args.dsa_hot or args.variant=='peak29' else 'dsa_wait4'
+    dsa_variant='dsa_hot' if args.dsa_hot or args.variant in ('peak29','swa30') else 'dsa_wait4'
     dsa=resident/dsa_variant/'libhy4_h32_strided.so'
     features=OVERLAYS[args.variant]
     swa_variant='swa_hot' if 'array' in features else 'swa_base'
@@ -116,6 +116,8 @@ def materialize(args):
         argv[idx]=str(args.engine_fraction)
     else:
         require(args.engine_fraction is None, '--engine-fraction is only for ep4host')
+    if 'swa30' in features:
+        env[prefix+'STEP_WINDOW']='sample'
     if 'gate29' in features:
         env[prefix+'GATE29']='1'
         env[prefix+'GATE29_CHECK']='1'
