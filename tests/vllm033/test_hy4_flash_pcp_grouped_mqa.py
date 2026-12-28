@@ -28,7 +28,7 @@ class TestAdmission(unittest.TestCase):
             "vllm.config": NS(CUDAGraphMode=self.modes),
             "vllm.triton_utils": NS(tl=NS(), triton=NS(jit=lambda fn: fn)),
             "torch": self.torch,
-            "_hy4_test.environment": NS(custom_ops_enabled=lambda: True),
+            "_hy4_test.environment": NS(fp8_fusions_enabled=lambda: True),
         }
         update = patch.dict(sys.modules, mods)
         update.start()
@@ -36,45 +36,40 @@ class TestAdmission(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("_hy4_test.models.flash.g4", path)
         self.g4 = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.g4)
-        self.config = NS(
-            parallel_config=NS(tensor_parallel_size=1, prefill_context_parallel_size=8,
-                               data_parallel_size=1, pipeline_parallel_size=1,
-                               decode_context_parallel_size=1, enable_expert_parallel=True),
-            kv_transfer_config=NS(kv_role="kv_producer"),
-            cache_config=NS(cache_dtype="fp8_ds_mla"),
-            attention_config=NS(hisparse_config=None),
-        )
         dev = NS(type="cuda")
         self.cache = NS(device=dev, dtype="uint8", ndim=3, shape=(4000, 64, 132),
-                        stride=lambda: (2015232, 132, 1), storage_offset=lambda: 16)
+                        stride=self.stride(2015232), storage_offset=lambda: 16)
         self.km = NS(block_table=NS(device=dev, dtype="int32", ndim=2, shape=(2, 1024)),
                      num_actual_tokens=1024, pcp=object(), write_metadata=object())
         self.q = NS(device=dev, dtype="fp8", shape=(16384, 128), is_contiguous=lambda: True)
 
-    def test_default_off(self):
-        with patch.dict(os.environ):
-            os.environ.pop(self.g4.FLAG, None)
-            self.assertFalse(self.g4.enabled(self.config, 16, 4, 511))
+    @staticmethod
+    def stride(pitch):
+        values = (pitch, 132, 1)
+        return lambda axis=None: values if axis is None else values[axis]
+
+    def test_automatic_without_launch_flags(self):
+        with patch.dict(os.environ, {}, clear=True):
+            # The scorer never consumes a parallel or transfer configuration.
+            self.assertTrue(self.g4.enabled(16))
+            os.environ[self.g4.FLAG] = "0"
+            self.assertFalse(self.g4.enabled(16))
             os.environ[self.g4.FLAG] = "yes"
             with self.assertRaises(ValueError):
-                self.g4.enabled(self.config, 16, 4, 511)
+                self.g4.enabled(16)
 
-    def test_topology_and_hardware(self):
-        with patch.dict(os.environ, {self.g4.FLAG: "1"}):
-            self.assertTrue(self.g4.enabled(self.config, 16, 4, 511))
+    def test_format_and_runtime(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.props.multi_processor_count = 64
+            self.assertTrue(self.g4.enabled(16))
             for obj, field, bad in [
-                (self.props, "multi_processor_count", 64),
                 (self.props, "gcnArchName", "gfx938"),
-                (self.config.parallel_config, "enable_expert_parallel", False),
-                (self.config.parallel_config, "prefill_context_parallel_size", 1),
-                (self.config.kv_transfer_config, "kv_role", "kv_consumer"),
-                (self.config.attention_config, "hisparse_config", object()),
-                (self.config.cache_config, "cache_dtype", "auto"),
                 (self.g4.envs, "VLLM_BATCH_INVARIANT", True),
+                (sys.modules["_hy4_test.environment"], "fp8_fusions_enabled", lambda: False),
             ]:
                 with self.subTest(field=field), patch.object(obj, field, bad):
-                    self.assertFalse(self.g4.enabled(self.config, 16, 4, 511))
-            self.assertFalse(self.g4.enabled(self.config, 32, 4, 511))
+                    self.assertFalse(self.g4.enabled(16))
+            self.assertFalse(self.g4.enabled(32))
 
     def admit(self, mode=1, width=64000, budget=65536000):
         return self.g4.admit(mode, self.km, self.q, self.cache, width, budget)
@@ -84,15 +79,23 @@ class TestAdmission(unittest.TestCase):
         self.assertTrue(self.admit(mode=0, width=15360))
         self.assertFalse(self.admit(mode=2))
         self.assertFalse(self.admit(width=64001))
-        self.assertFalse(self.admit(budget=65535999))
+        self.assertFalse(self.admit(width=0))
+        self.assertFalse(self.admit(budget=3 * 64000))
+        self.assertTrue(self.admit(budget=65535999))
+        self.km.pcp = self.km.write_metadata = None
+        for pitch in (8448, 16384, 1385472, 2015232):
+            self.cache.stride = self.stride(pitch)
+            self.assertTrue(self.admit(width=4096))
+            self.assertTrue(self.admit(width=65536))
         for obj, name, value in [
-            (self.km, "pcp", None),
-            (self.km, "write_metadata", None),
             (self.km.block_table, "shape", (2, 999)),
-            (self.km.block_table, "shape", (33, 1024)),
+            (self.km.block_table, "shape", (0, 1024)),
+            (self.km.block_table, "shape", (1024, 1024)),
             (self.q, "dtype", "bf16"),
             (self.q, "is_contiguous", lambda: False),
-            (self.cache, "stride", lambda: (8448, 132, 1)),
+            (self.cache, "stride", self.stride(8449)),
+            (self.cache, "stride", self.stride(8192)),
+            (self.cache, "stride", lambda: (8448, 1, 132)),
             (self.cache, "storage_offset", lambda: 8),
             (self.cuda, "is_current_stream_capturing", lambda: True),
         ]:
@@ -100,12 +103,26 @@ class TestAdmission(unittest.TestCase):
                 self.assertFalse(self.admit())
 
     def test_local_query_count(self):
-        self.cache.stride = lambda: (1385472, 132, 1)
-        for n, expected in [(0, False), (127, False), (128, True), (129, False),
-                            (512, True), (1024, True), (1028, False)]:
+        self.cache.stride = self.stride(1385472)
+        for n, expected in [(0, False), (8, True), (124, True), (127, False),
+                            (128, True), (129, False), (512, True), (1024, True),
+                            (1028, True), (2048, True), (4096, True), (8192, True)]:
             self.km.num_actual_tokens = n
             self.q.shape = (n * 16, 128)
             self.assertEqual(self.admit(width=15360), expected)
+
+    def test_chunk_respects_score_budget_and_g4_rows(self):
+        width = 15360
+        for n in (128, 1024, 2048, 4096, 8192):
+            for rows in (4, 5, 511, 1001, 1024, 4096, 8192):
+                budget = rows * width
+                chunk = self.g4.query_chunk(width, budget)
+                self.assertGreaterEqual(chunk, 4)
+                self.assertEqual(chunk % 4, 0)
+                self.assertLessEqual(chunk * width, budget)
+                parts = [min(chunk, n - i) for i in range(0, n, chunk)]
+                self.assertEqual(sum(parts), n)
+                self.assertTrue(all(size % 4 == 0 for size in parts))
 
 
 @unittest.skipUnless(os.environ.get("HCU_TEST_PCP_MQA_G4") == "1", "opt-in HCU test")

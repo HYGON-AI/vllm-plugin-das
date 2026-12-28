@@ -114,8 +114,7 @@ class FlashCompressedIndexer(nn.Module):
 
         self._pcp_g4 = (
             is_hcu_platform() and not self.use_mx_scales
-            and self._lightop_prefill_scorer is None and self._aiter_prefill_scorer is None
-            and pcp_grouped_mqa.enabled(vllm_config, self.num_heads, self.ratio, self.group_budget)
+            and pcp_grouped_mqa.enabled(self.num_heads)
         )
 
     def forward(self, hidden_states, q_c, positions, rope=None):
@@ -224,8 +223,19 @@ class FlashCompressedIndexer(nn.Module):
         )
         if self.logits_budget < width:
             raise ValueError("IndexPool logits budget cannot hold a single scoring row")
+        # Prefer an existing specialized scorer only if it accepts this call.
+        scorer = self._lightop_prefill_scorer
+        use_lightop = use_lightop_scorer(
+            scorer, context.cudagraph_runtime_mode, cache,
+            km.block_table, tokens, width,
+        )
+        aiter_scorer = self._aiter_prefill_scorer
+        use_aiter = use_aiter_prefill_scorer(
+            aiter_scorer, context.cudagraph_runtime_mode, cache,
+            km.block_table, tokens, width,
+        )
         use_g4 = (
-            getattr(self, "_pcp_g4", False)
+            not use_lightop and not use_aiter and getattr(self, "_pcp_g4", False)
             and self._hcu_fullgraph_capture_bound is None
             and self._hcu_fullgraph_scoring_bound is None
             and pcp_grouped_mqa.admit(
@@ -246,17 +256,8 @@ class FlashCompressedIndexer(nn.Module):
         mx_scales = None
         if self.use_mx_scales:
             mx_scales, weights = mqa_logits_mx_inputs(quant_q, None, weights)
-        chunk = max(1, self.logits_budget // width)
-        scorer = self._lightop_prefill_scorer
-        use_lightop = use_lightop_scorer(
-            scorer, get_forward_context().cudagraph_runtime_mode, cache,
-            km.block_table, tokens, width,
-        )
-        aiter_scorer = self._aiter_prefill_scorer
-        use_aiter = use_aiter_prefill_scorer(
-            aiter_scorer, get_forward_context().cudagraph_runtime_mode, cache,
-            km.block_table, tokens, width,
-        )
+        chunk = (pcp_grouped_mqa.query_chunk(width, self.logits_budget)
+                 if use_g4 else max(1, self.logits_budget // width))
         if not use_aiter and tokens >= 2048:
             logger.debug_once(
                 "Flash AITER prefill not admitted: mode=%s tokens=%d width=%d stride=%s available=%s",
@@ -285,7 +286,7 @@ class FlashCompressedIndexer(nn.Module):
             if not use_g4:
                 lengths = bounds.clamp_min(1).int()[:, None].contiguous()
             if use_g4:
-                logger.info_once("HYV4 PCP8 IndexPool H16 grouped MQA active")
+                logger.info_once("HYV4 IndexPool H16 grouped MQA active")
                 logits = pcp_grouped_mqa.grouped_logits(
                     quant_q[begin:end], cache, weights[begin:end], bounds,
                     owner[begin:end], table, width,

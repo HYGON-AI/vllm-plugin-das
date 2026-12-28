@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in non-MX H16 IndexPool scoring for local PCP8 producer queries."""
+"""Automatic non-MX H16 IndexPool scoring for local HY4 Flash queries."""
 import os
 
 import torch
@@ -10,29 +10,32 @@ from vllm.triton_utils import tl, triton
 FLAG = "HCU_HY4_FLASH_PCP_MQA_G4"
 
 
-def enabled(config, heads, ratio, budget):
-    """Called once at construction, after the regular PCP/EP checks."""
-    mode = os.environ.get(FLAG, "0")
+def enabled(heads):
+    """Check the scoring format, independently of worker placement."""
+    mode = os.environ.get(FLAG, "1")
     if mode == "0":
         return False
     if mode != "1":
         raise ValueError(f"{FLAG} expects 0 or 1")
-    from ...environment import custom_ops_enabled
+    from ...environment import fp8_fusions_enabled
 
-    p = config.parallel_config
-    if (not custom_ops_enabled() or envs.VLLM_BATCH_INVARIANT
-            or (heads, ratio, budget) != (16, 4, 511)
-            or (p.tensor_parallel_size, p.prefill_context_parallel_size,
-                p.data_parallel_size, p.pipeline_parallel_size,
-                p.decode_context_parallel_size) != (1, 8, 1, 1, 1)
-            or not p.enable_expert_parallel
-            or getattr(config.kv_transfer_config, "kv_role", None) != "kv_producer"
-            or config.cache_config.cache_dtype != "fp8_ds_mla"
-            or config.attention_config.hisparse_config is not None
+    # Follow the default-on FP8 policy while respecting an explicit rollback.
+    # Only the local H16 layout is required by the dot product. Group selection
+    # and compression happen outside this kernel. IndexPool owns a separate
+    # byte cache. The main attention cache dtype does not determine its layout.
+    if (not fp8_fusions_enabled() or envs.VLLM_BATCH_INVARIANT or heads != 16
             or not torch.cuda.is_available()):
         return False
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    return (props.gcnArchName.split(":")[0], props.multi_processor_count) == ("gfx936", 80)
+    return props.gcnArchName.split(":")[0] == "gfx936"
+
+
+def query_chunk(width, budget):
+    # Bound the row offsets of the score tensor and respect the logits budget.
+    # Each workgroup consumes four complete rows. Larger local batches split
+    # into multiple calls instead of depending on tokens per worker.
+    rows = min(budget, 2**31 - 1) // width
+    return rows - rows % 4
 
 
 def admit(mode, km, q, cache, width, budget):
@@ -41,19 +44,20 @@ def admit(mode, km, q, cache, width, budget):
     table = km.block_table
     return (
         mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE)
-        and km.pcp is not None and km.write_metadata is not None
-        and 128 <= n <= 1024 and n % 4 == 0
-        and 12288 <= width <= 64000 and width % 64 == 0 and n * width <= budget
+        and n > 0 and n % 4 == 0
+        and width > 0 and width % 64 == 0 and query_chunk(width, budget) >= 4
         and cache.device.type == "cuda" and cache.dtype == torch.uint8
         and cache.ndim == 3 and cache.shape[0] > 0 and cache.shape[1:] == (64, 132)
-        and cache.stride() in ((1385472, 132, 1), (2015232, 132, 1))
+        # A page is 8192 E4M3 bytes followed by 64 float scales.
+        # The containing allocation can have any aligned, nonoverlapping pitch.
+        and cache.stride()[1:] == (132, 1) and cache.stride(0) >= 8448
+        and cache.stride(0) % 16 == 0
         and cache.storage_offset() % 16 == 0
         and table.device == cache.device and table.dtype == torch.int32
         and table.ndim == 2 and table.shape[1] >= width // 64
-        # prepare_query_metadata assigns ordered runs by query_start_loc.
-        # Each request boundary can spoil one group of four. Limit that
-        # fraction without a device-to-host read of the actual owner array.
-        and 0 < table.shape[0] <= n // 32
+        # Avoid running grouped prefill for a decode batch with fewer
+        # than one group of queries per request on average.
+        and 0 < table.shape[0] <= n // 4
         and q.device == cache.device and q.dtype == torch.float8_e4m3fn
         and q.shape == (n * 16, 128) and q.is_contiguous()
         and not torch.cuda.is_current_stream_capturing()
@@ -132,7 +136,9 @@ def grouped_logits(q, cache, weights, upper, owner, table, width):
         q, flat.view(q.dtype), flat.view(torch.float32), weights.contiguous(),
         upper.contiguous(), owner.contiguous(), table, logits, valid,
         flat.stride(0), width, table.stride(0), cache.shape[0],
-        num_warps=1, num_stages=2,
+        # One wave processes a 64x64 page. On gfx936 a single stage uses
+        # less LDS for this dot and its boundary fallback (8 vs 10.25 KiB).
+        num_warps=1, num_stages=1,
     )
     torch._assert_async(valid, "Invalid live IndexPool page ID")
     return logits
