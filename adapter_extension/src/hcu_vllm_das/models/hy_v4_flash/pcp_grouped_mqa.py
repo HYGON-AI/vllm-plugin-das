@@ -34,8 +34,19 @@ def query_chunk(width, budget):
     # Bound the row offsets of the score tensor and respect the logits budget.
     # Each workgroup consumes four complete rows. Larger local batches split
     # into multiple calls instead of depending on tokens per worker.
-    rows = min(budget, 2**31 - 1) // width
+    # _request_limits reduces up to 1024 rows per launch.
+    rows = min(1024, min(budget, 2**31 - 1) // width)
     return rows - rows % 4
+
+
+def admit_expansion(tokens, request_table, width):
+    # At most 64 MiB of keys, 1 MiB of scales, 4 MiB of Q and 4 MiB
+    # of row indices. The score tensor was already present in the G4 path.
+    return (0 < tokens <= 1024 and tokens % 4 == 0
+            and width > 0 and width % 64 == 0
+            and request_table.ndim == 2 and request_table.shape[1] >= width // 64
+            and request_table.stride(1) == 1
+            and 0 < request_table.shape[0] * (width // 64) <= 4096)
 
 
 def admit(mode, km, q, cache, width, budget):
@@ -94,7 +105,10 @@ def _score(Q, KV, SC, W, LENS, OWNERS, TABLE, OUT, VALID,
         mask = pos < tl.max(lens, 0)
         kv = tl.load(KV + base + col[:, None] * 128 + d[None, :],
                      mask=mask[:, None], other=0.)
-        scale = tl.load(SC + base // 4 + 2048 + col, mask=mask, other=0.)
+        if KV.dtype.element_ty == tl.float16:
+            scale = tl.load(SC + base // 128 + col, mask=mask, other=0.)
+        else:
+            scale = tl.load(SC + base // 4 + 2048 + col, mask=mask, other=0.)
         w = tl.load(W + group * 64 + h)
         s = tl.maximum(tl.dot(kv, tl.trans(q)), 0.) * w[None, :]
         logits = tl.sum(tl.reshape(s, (64, 4, 16)), axis=2) * scale[:, None]
@@ -115,7 +129,10 @@ def _score(Q, KV, SC, W, LENS, OWNERS, TABLE, OUT, VALID,
             q = tl.load(Q + (row * 16 + head[:, None]) * 128 + d[None, :])
             kv = tl.load(KV + base + col[:, None] * 128 + d[None, :],
                          mask=mask[:, None], other=0.)
-            scale = tl.load(SC + base // 4 + 2048 + col, mask=mask, other=0.)
+            if KV.dtype.element_ty == tl.float16:
+                scale = tl.load(SC + base // 128 + col, mask=mask, other=0.)
+            else:
+                scale = tl.load(SC + base // 4 + 2048 + col, mask=mask, other=0.)
             w = tl.load(W + row * 16 + head)
             x = tl.maximum(tl.dot(kv, tl.trans(q)), 0.) * w[None, :]
             tl.store(OUT + row * WIDTH + pos, tl.where(mask, tl.sum(x, 1) * scale, 0.))

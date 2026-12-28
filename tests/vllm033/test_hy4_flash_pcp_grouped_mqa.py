@@ -102,6 +102,29 @@ class TestAdmission(unittest.TestCase):
             with self.subTest(field=name), patch.object(obj, name, value):
                 self.assertFalse(self.admit())
 
+    def test_expand_admission(self):
+        table = NS(ndim=2, shape=(4, 1024), stride=lambda axis: 1)
+        self.assertTrue(self.g4.admit_expansion(1024, table, 64000))
+        self.assertTrue(self.g4.admit_expansion(64, table, 4096))
+        self.assertTrue(self.g4.admit_expansion(1024, table, 65536))
+        self.assertFalse(self.g4.admit_expansion(0, table, 4096))
+        self.assertFalse(self.g4.admit_expansion(1028, table, 4096))
+        self.assertEqual(self.g4.query_chunk(65536, 8192 * 65536), 1024)
+        self.assertFalse(self.g4.admit_expansion(127, table, 64000))
+        self.assertFalse(self.g4.admit_expansion(128, table, 63999))
+        for shape in ((0, 1024), (4, 999), (5, 1024)):
+            table.shape = shape
+            self.assertFalse(self.g4.admit_expansion(1024, table, 64000))
+        table.shape = (8, 512)
+        self.assertTrue(self.g4.admit_expansion(1024, table, 32768))
+        table.shape = (8, 513)
+        self.assertFalse(self.g4.admit_expansion(1024, table, 32832))
+        table.shape = (5, 1024)
+        self.assertFalse(self.g4.admit_expansion(1024, table, 64000))
+        self.assertTrue(self.g4.admit_expansion(1024, table, 15360))
+        table.stride = lambda axis: 2
+        self.assertFalse(self.g4.admit_expansion(1024, table, 15360))
+
     def test_local_query_count(self):
         self.cache.stride = self.stride(1385472)
         for n, expected in [(0, False), (8, True), (124, True), (127, False),
@@ -127,6 +150,36 @@ class TestAdmission(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("HCU_TEST_PCP_MQA_G4") == "1", "opt-in HCU test")
 class TestGroupedScores(unittest.TestCase):
+    def test_expanded_matches_live_pages(self):
+        import torch
+        from hcu_vllm_das.models.hy_v4_flash.pcp_grouped_mqa import grouped_logits
+        from hcu_vllm_das.models.hy_v4_flash.pcp_mqa_expand import expanded_logits
+
+        if (not torch.cuda.is_available()
+                or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936"):
+            self.skipTest("requires gfx936")
+        with torch.inference_mode():
+            n, width, pitch = 128, 12288, 2015232
+            cache = torch.empty_strided(
+                (6, 64, 132), (pitch, 132, 1), device="cuda", dtype=torch.uint8,
+            )
+            raw = cache.as_strided((6, 8448), (pitch, 1))
+            # Include FP8 subnormals, negative zero and the largest finite codes.
+            x = torch.arange(256, device="cuda", dtype=torch.int32)
+            x[(x & 127) == 127] = 126
+            raw[:, :8192].copy_(x.byte().repeat(32)[None, :])
+            raw[:, 8192:].view(torch.float32).fill_(0.25)
+            q = x.byte().repeat(n * 8).view(n, 1, 16, 128).view(torch.float8_e4m3fn)
+            weights = torch.linspace(-1., 1., n * 16, device="cuda").view(n, 16)
+            upper = torch.tensor([0, 1, 63, 65, 127, 64, 32, 128],
+                                 device="cuda", dtype=torch.int32).repeat(n // 8)
+            owners = (torch.arange(n, device="cuda") // 9) % 2
+            table = torch.full((3, 1024), -1, device="cuda", dtype=torch.int32)
+            table[:2, :2] = torch.tensor([[1, 5], [1, 4]], device="cuda")
+            reference = grouped_logits(q, cache, weights, upper, owners, table[owners], width)
+            packed = expanded_logits(q, cache, weights, upper, owners, table, width)
+            self.assertTrue(torch.equal(reference.view(torch.int32), packed.view(torch.int32)))
+
     def test_owner_page_and_partial_rows(self):
         import torch
         from hcu_vllm_das.models.hy_v4_flash.pcp_grouped_mqa import grouped_logits

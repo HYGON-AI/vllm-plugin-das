@@ -282,10 +282,22 @@ class FlashCompressedIndexer(nn.Module):
         for begin in range(0, tokens, chunk):
             end = min(tokens, begin + chunk)
             bounds = upper[begin:end]
-            table = score_table[owner[begin:end]]
+            expand = use_g4 and pcp_grouped_mqa.admit_expansion(
+                end - begin, score_table, width,
+            )
+            if not expand:
+                table = score_table[owner[begin:end]]
             if not use_g4:
                 lengths = bounds.clamp_min(1).int()[:, None].contiguous()
-            if use_g4:
+            if expand:
+                from .pcp_mqa_expand import expanded_logits
+
+                logger.info_once("HYV4 IndexPool H16 expanded MQA active")
+                logits = expanded_logits(
+                    quant_q[begin:end], cache, weights[begin:end], bounds,
+                    owner[begin:end], score_table, width,
+                )
+            elif use_g4:
                 logger.info_once("HYV4 IndexPool H16 grouped MQA active")
                 logits = pcp_grouped_mqa.grouped_logits(
                     quant_q[begin:end], cache, weights[begin:end], bounds,
