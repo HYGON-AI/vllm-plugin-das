@@ -20,7 +20,7 @@ from flash_attn import (
 from torch import Tensor
 from vllm_hcu.platforms import envs as hcu_envs
 from vllm_hcu.v1.attention.kv_cache_layout import get_kv_cache_layout
-from vllm_hcu.v1.attention._legacy_pa_scale import legacy_k_scale_unit
+from vllm_hcu.v1.attention._legacy_pa_scale import legacy_k_scale_unit, legacy_pa_requested
 from vllm_hcu.v1.attention._flash_attn_compat import (
     require_compatible_flash_attn as _require_compatible_flash_attn,
     supports_legacy_strided_e5m2_pa,
@@ -712,7 +712,8 @@ def _can_use_legacy_strided_e5m2_pa(vendor, arguments: dict[str, Any]) -> bool:
     q, k, v = (arguments[name] for name in ("q", "k", "v"))
     shape = (2, 64, 256) if arguments.get("layout") == "bhsd" else (64, 2, 256)
     return (
-        hcu_envs.optional_custom_op_enabled()
+        legacy_pa_requested()
+        and hcu_envs.optional_custom_op_enabled()
         # Folding a non-unit K scale into BF16 Q changes rounding relative
         # to Core's K dequantization, especially for cancelling dot products.
         and (arguments.get("k_descale") is None or legacy_k_scale_unit.get())

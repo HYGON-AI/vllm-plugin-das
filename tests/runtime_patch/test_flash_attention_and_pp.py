@@ -645,9 +645,13 @@ def test_hcu_fa_oversized_virtual_pages_use_stride_aware_fallback(monkeypatch):
 
 
 @pytest.mark.parametrize("layout", ["bhsd", "bshd"])
-@pytest.mark.parametrize("qualified", [False, True])
-def test_qualified_legacy_e5m2_pa_preserves_real_pages(monkeypatch, layout, qualified):
+@pytest.mark.parametrize("qualified,enabled", [(False, True), (True, False), (True, True)])
+def test_qualified_legacy_e5m2_pa_preserves_real_pages(monkeypatch, layout, qualified, enabled):
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    if enabled:
+        monkeypatch.setenv("VLLM_HCU_QWEN_LEGACY_E5M2_PA", "1")
+    else:
+        monkeypatch.delenv("VLLM_HCU_QWEN_LEGACY_E5M2_PA", raising=False)
     fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
     shape = (2, 64, 256) if layout == "bhsd" else (64, 2, 256)
     key, value = torch.empty(44055, 2, *shape, device="meta", dtype=torch.float8_e5m2).unbind(1)
@@ -669,7 +673,7 @@ def test_qualified_legacy_e5m2_pa_preserves_real_pages(monkeypatch, layout, qual
     monkeypatch.setattr(fa_utils, "supports_legacy_strided_e5m2_pa", lambda device: qualified)
     monkeypatch.setattr(fa_utils, "_run_stride_aware_paged_attention", lambda kwargs: "fallback")
     result = fa_utils.run_paged_attention(native, arguments)
-    if qualified:
+    if qualified and enabled:
         assert result is query
         assert calls == ["native"]
     else:
@@ -713,6 +717,7 @@ def test_legacy_pa_capability_is_build_and_arch_specific(monkeypatch, version, a
 
 @pytest.mark.parametrize("blocks,expected", [(65535, True), (65536, False)])
 def test_legacy_pa_keeps_larger_unqualified_spans_guarded(monkeypatch, blocks, expected):
+    monkeypatch.setenv("VLLM_HCU_QWEN_LEGACY_E5M2_PA", "1")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
     key, value = torch.empty(blocks, 2, 2, 64, 256, device="meta",
@@ -3624,6 +3629,7 @@ def test_qwen3_fa_bi_switches(monkeypatch, vllm_bi, fa_bi, arch, expected):
 def test_legacy_large_cache_scale_cancellation_and_master(
     monkeypatch, layout, rank, kscale, host_proof, master, native_expected,
 ):
+    monkeypatch.setenv("VLLM_HCU_QWEN_LEGACY_E5M2_PA", "1")
     from vllm_hcu.v1.attention._legacy_pa_scale import with_legacy_unit_k_scale
     fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", str(int(master)))
@@ -3676,7 +3682,8 @@ def test_legacy_large_cache_scale_cancellation_and_master(
         assert (old_scores.softmax(-1)[..., 0] - old_scores.softmax(-1)[..., 1]).abs().max() > .003
 
 
-def test_legacy_host_scale_scope_restores_on_exception():
+def test_legacy_host_scale_scope_restores_on_exception(monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_QWEN_LEGACY_E5M2_PA", "1")
     from vllm_hcu.v1.attention._legacy_pa_scale import legacy_k_scale_unit, with_legacy_unit_k_scale
     @with_legacy_unit_k_scale
     def run(_, layer):

@@ -1,8 +1,10 @@
 # Qwen3.6 legacy E5M2 paged-attention compatibility
 
-Validation date: 2026-12-10. Runtime: vLLM 0.28.1 `29071fe`, DAS base
-`f779883b48cf`, BW100/gfx936, FlashAttention
-`2.8.4+dtk2610.torch2110.2611140208.g38948d`.
+Set `VLLM_HCU_QWEN_LEGACY_E5M2_PA=1` before worker startup to opt in on
+BW100/gfx936 with FlashAttention `2.8.4+dtk2610.torch2110.2611140208.g38948d`.
+The default keeps Core's stride-aware path for large interleaved caches.
+Different kernel rounding can change greedy decoding. Validate model outputs
+on the intended workload before enabling the legacy path.
 
 ## Problem and resulting behavior
 

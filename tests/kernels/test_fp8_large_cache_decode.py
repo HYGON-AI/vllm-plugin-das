@@ -16,6 +16,11 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def enable_legacy_pa(monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_QWEN_LEGACY_E5M2_PA", "1")
+
+
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
 @pytest.mark.parametrize("query_dtype", [torch.bfloat16, torch.float8_e5m2])
 @pytest.mark.parametrize("with_out", [False, True])
