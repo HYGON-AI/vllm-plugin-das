@@ -8,7 +8,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / 'phase4_proxy_fresh_20261218_v1/mooncake_connector_proxy.py'
-SHA256 = 'eb5ece79778d7d57a97bd78cef1dcabec290efb775cb418d682db3e36a3c23b3'
+SHA256 = 'eeb6a29c9c9b8b92a71eb886b35ea98793f74025d3f33c8613863f929fc8ae50'
 
 
 def main():

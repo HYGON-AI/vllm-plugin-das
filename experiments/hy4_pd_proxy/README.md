@@ -1,6 +1,10 @@
 # Mooncake proxy cancellation experiment
 
-The exact combined proxy qualified with the unified HY4 Flash P/D adapter on 2026-12-21 is also included in `phase4_proxy_fresh_20261218_v1/mooncake_connector_proxy.py`. Its SHA256 is `eb5ece79778d7d57a97bd78cef1dcabec290efb775cb418d682db3e36a3c23b3`. The adjacent `serve_pd_fresh_20261218.py` wrapper checks that digest and adds health and model-discovery endpoints. Run it with the standard `--host`, `--port`, repeated `--prefill URL BOOTSTRAP_PORT`, and `--decode URL` arguments. This exact source completed 44 native PD requests and HumanEval32 32/32; full workload performance revalidation is separate.
+The wrapper `serve_pd_fresh_20261218.py` verifies the SHA256 of `phase4_proxy_fresh_20261218_v1/mooncake_connector_proxy.py` before startup. The current digest is `eeb6a29c9c9b8b92a71eb886b35ea98793f74025d3f33c8613863f929fc8ae50`. Use the usual `--host`, `--port`, repeated `--prefill URL BOOTSTRAP_PORT`, and `--decode URL` arguments.
+
+Long token prompts are validated and forwarded as raw JSON using the vLLM environment's msgspec package. Only the coordinator's other fields are converted to Python objects. Check the forwarded P and D payloads, rank and transfer IDs, streaming mode and wrapper digest with `python3 -m pytest -q experiments/hy4_pd_proxy/test_proxy_request_fields.py`.
+
+The 2026-12-21 proxy and matching wrapper can be retrieved together from commit `4c69831e`. That proxy had SHA256 `eb5ece79778d7d57a97bd78cef1dcabec290efb775cb418d682db3e36a3c23b3`. Its qualification covered 44 native PD requests and HumanEval32 32/32. The measurements apply only to that revision.
 
 This opt-in patch targets vLLM commit `5f1df80d3663a236c4b30d0948dca6f83619f227` and the Python 3.12 serving environment. It follows the paired request lifetime idea in the HY4 inference cookbook at `9a80d7831700d82e3963c46855182a6adb357e04`.
 

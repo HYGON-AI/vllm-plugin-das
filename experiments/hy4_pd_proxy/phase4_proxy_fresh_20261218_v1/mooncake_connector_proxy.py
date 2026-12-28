@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import ipaddress
 import itertools
+import json
 import logging
 import os
 import urllib
@@ -14,6 +15,7 @@ from typing import Any
 
 import anyio
 import httpx
+import msgspec
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
@@ -250,6 +252,21 @@ def get_next_client(app, service_type: str):
         raise ValueError(f"Unknown service type: {service_type}")
 
 
+# Decode the fields used by the coordinator, while keeping the prompt's
+# original JSON representation for both upstream requests. Large token lists
+# otherwise expand into Python integers and get serialized twice.
+_REQUEST_FIELDS = msgspec.json.Decoder(dict[str, msgspec.Raw])
+
+
+def _decode_request(body: bytes) -> dict:
+    # Validate the input encoding before passing through any raw JSON.
+    fields = _REQUEST_FIELDS.decode(body.decode(json.detect_encoding(body)))
+    return {
+        key: value if key == "prompt" else msgspec.json.decode(value)
+        for key, value in fields.items()
+    }
+
+
 async def send_request_to_service(
     client_info: dict, dp_rank: int, endpoint: str, req_data: dict, request_id: str
 ):
@@ -268,12 +285,13 @@ async def send_request_to_service(
         del req_data["stream_options"]
     headers = {
         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
+        "Content-Type": "application/json",
         "X-Request-Id": request_id,
         "X-data-parallel-rank": str(dp_rank),
     }
 
     response = await client_info["client"].post(
-        endpoint, json=req_data, headers=headers
+        endpoint, content=msgspec.json.encode(req_data), headers=headers
     )
     response.raise_for_status()
 
@@ -292,6 +310,7 @@ async def stream_service_response(
     """Asynchronously stream response from a service using a client from the pool."""
     headers = {
         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
+        "Content-Type": "application/json",
         "X-Request-Id": request_id,
     }
 
@@ -304,7 +323,7 @@ async def stream_service_response(
     }
 
     async with decode_client_info["client"].stream(
-        "POST", endpoint, json=req_data, headers=headers
+        "POST", endpoint, content=msgspec.json.encode(req_data), headers=headers
     ) as response:
         response.raise_for_status()
         async for chunk in response.aiter_bytes():
@@ -367,7 +386,7 @@ async def _handle_completions(api: str, request: Request):
         raise HTTPException(status_code=503, detail="Service Unavailable")
 
     try:
-        req_data = await request.json()
+        req_data = _decode_request(await request.body())
         request_id = str(uuid.uuid4())
 
         # Get the next prefill client in round-robin fashion
