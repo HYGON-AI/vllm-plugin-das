@@ -145,7 +145,23 @@ def test_mismatched_settings():
         h.agree([("auto", None)] * 7 + [("native", None)])
 
 
-def test_83_hooks_only_full_batch(config, monkeypatch):
+@pytest.mark.parametrize("wqb,cut", [("0", 19), ("run", 0)])
+def test_strict_requires_nonempty_registration(config, monkeypatch, wqb, cut):
+    monkeypatch.setitem(sys.modules, "vllm", NS(_custom_ops=NS()))
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.int8_wq_b", NS(HcuDSV41Int8LinearMethod=object))
+    monkeypatch.setattr(h, "probe_projections", lambda: (Mock(), Mock()))
+    monkeypatch.setattr(proj.prefill_wqb, "bind", Mock(return_value=0))
+    monkeypatch.setenv("HCU_DSV41_PREFILL_HUMMING_WQB", wqb)
+    core = model()
+    core.decoder_replay_start = cut
+    proj.bind_projections(core, config)
+    monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", "humming")
+    with pytest.raises(RuntimeError, match="no projections were registered"):
+        proj.bind_projections(core, config)
+
+
+@pytest.mark.parametrize("wqb", ["run", "0"])
+def test_hooks_only_full_batch(config, monkeypatch, wqb):
     class Method:
         def process_weights_after_loading(self, layer):
             return layer
@@ -161,6 +177,9 @@ def test_83_hooks_only_full_batch(config, monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm", NS(_custom_ops=NS(scaled_int8_quant=Mock())))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(h, "probe_projections", lambda: (Mock(), Mock()))
+    if wqb == "0":
+        monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", "humming")
+        monkeypatch.setenv("HCU_DSV41_PREFILL_HUMMING_WQB", wqb)
     core = model()
     for dec in core.layers:
         dec.attn = Attention()
@@ -174,8 +193,9 @@ def test_83_hooks_only_full_batch(config, monkeypatch):
         layers = [dec.attn.wq_b, dec.attn.wo_b, dec.attn.indexer.wq_b,
                   dec.ffn.shared_experts.gate_up_proj, dec.ffn.shared_experts.down_proj]
         counts.append(sum("process_weights_after_loading" in vars(l.quant_method) for l in layers))
-    assert counts == [4 + (i in (2, 8, 14)) for i in range(20)] + [0] * 20
-    assert sum(counts) == 83
+    per_layer = 4 if wqb == "run" else 3
+    assert counts == [per_layer + (i in (2, 8, 14)) for i in range(20)] + [0] * 20
+    assert sum(counts) == (83 if wqb == "run" else 63)
 
 
 @pytest.mark.parametrize("name", ["gate_up", "down", "wo_b", "indexer"])

@@ -416,34 +416,43 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
         # Capacity and the short tile determine both buffer allocation order
         # and forward collective counts. Check on the CPU group before packing
         # this layer, even when it will reuse buffers from an earlier layer.
-        policy = (self.buffer_capacity, self.short_capacity,
-                  self.descriptorless_extent, self.hang_fix)
-        proposal = policy
-        target = type(self) is HcuDSV41W4A8MegaMoEMethod and ep.world_size == 8
-        if target:
-            vote, provider = self._humming_vote(layer, ep)
-            proposal = (policy, vote)
-        policies = [None] * ep.world_size
+        # A local checkpoint or configuration error must not strand peers
+        # in this gather or let them proceed to packing and IPC.
+        vote = provider = None
+        try:
+            self._validate_local_weights(ep, layer)
+            policy = (self.buffer_capacity, self.short_capacity,
+                      self.descriptorless_extent, self.hang_fix)
+            if type(self) is HcuDSV41W4A8MegaMoEMethod and ep.world_size == 8:
+                vote, provider = self._humming_vote(layer, ep)
+            proposal = (policy, vote, None)
+        except Exception as exc:
+            proposal = (None, None, f"{type(exc).__name__}: {exc}")
+        proposals = [None] * ep.world_size
         with torch.inference_mode(False):
-            torch.distributed.all_gather_object(policies, proposal, group=ep.cpu_group)
-        if target:
-            policies, votes = zip(*policies)
-        if any(peer != policy for peer in policies):
+            torch.distributed.all_gather_object(proposals, proposal, group=ep.cpu_group)
+        policies, votes, errors = zip(*proposals)
+        for rank, error in enumerate(errors):
+            if error is not None:
+                raise RuntimeError(f"DSV4.1 W4A8 MegaMoE validation failed on EP rank {rank}: {error}")
+        if any(peer != policies[0] for peer in policies):
             raise RuntimeError(
                 "DSV4.1 W4A8 MegaMoE workspace policy differs across EP ranks "
                 f"(main capacity, short capacity, descriptorless extent, hang fix): {policies}"
             )
-        if target:
-            use, reason = humming.agree(votes)
-            if use:
-                return provider, vote[0]
-            if ep.rank_in_group == 0:
-                init_logger(f"vllm.{__name__}").info_once(
-                    "Humming MegaMoE: native DeepGEMM (%s)", reason)
+        if all(peer is None for peer in votes):
+            return None
+        if any(peer is None for peer in votes):
+            raise RuntimeError("MegaMoE backend eligibility differs across EP ranks")
+        use, reason = humming.agree(votes)
+        if use:
+            return provider, vote[0]
+        if ep.rank_in_group == 0:
+            init_logger(f"vllm.{__name__}").info_once(
+                "Humming MegaMoE: native DeepGEMM (%s)", reason)
         return None
 
-    @torch.inference_mode()
-    def _process_weights(self, layer):
+    def _validate_local_weights(self, ep, layer):
         if self._processed:
             raise RuntimeError("MegaMoE packed weights cannot be postprocessed twice")
         if self._packed.state != "loaded":
@@ -454,14 +463,18 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
         if (layer.apply_router_weight_on_input or layer.expert_map_manager.num_fused_shared_experts
                 or layer.swiglu_limit != 10.0):
             raise ValueError("DSV4.1 W4A8 requires separate shared experts, output routing and clamp=10")
-        ep = get_ep_group()
         if ep.world_size != self.moe.ep_size:
             raise ValueError("MegaMoE EP group differs from expert placement")
-        candidate = self._validate_ep_workspace_policy(ep, layer)
         h, i = self.moe.hidden_dim, self.moe.intermediate_size_per_partition
         for meta, shape in ((layer.w13_weight_shape, (i, h)), (layer.w2_weight_shape, (h, i))):
             if not torch.equal(meta, meta.new_tensor(shape).expand_as(meta)):
                 raise ValueError("Unexpected DSV4.1 checkpoint expert weight_shape")
+
+    @torch.inference_mode()
+    def _process_weights(self, layer):
+        ep = get_ep_group()
+        candidate = self._validate_ep_workspace_policy(ep, layer)
+        h = self.moe.hidden_dim
         self._packed.state = "packing"
         w1, w2 = layer.w13_weight_packed, layer.w2_weight_packed
         if candidate is not None:

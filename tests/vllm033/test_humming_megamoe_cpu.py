@@ -36,7 +36,10 @@ def worker(monkeypatch):
                     hidden_dim=5120, intermediate_size_per_partition=2304)
     method._humming_config = NS()
     device = torch.device("cuda:0")
-    layer = NS(w13_weight_packed=NS(device=device, shape=(56, 4608, 640), dtype=torch.int32),
+    layer = NS(apply_router_weight_on_input=False, swiglu_limit=10.0,
+               expert_map_manager=NS(num_fused_shared_experts=0),
+               w13_weight_shape=torch.tensor([[2304, 5120]]), w2_weight_shape=torch.tensor([[5120, 2304]]),
+               w13_weight_packed=NS(device=device, shape=(56, 4608, 640), dtype=torch.int32),
                w2_weight_packed=NS(device=device, shape=(56, 5120, 288), dtype=torch.int32),
                w13_weight_scale=NS(device=device, shape=(56, 4608, 1), dtype=torch.float32),
                w2_weight_scale=NS(device=device, shape=(56, 5120, 1), dtype=torch.float32))
@@ -70,11 +73,50 @@ def test_mixed_ep_and_packing(worker, monkeypatch):
 
     def unavailable(received, local, *, group):
         received[:] = [local] * 8
-        received[6] = (local[0], ("auto", "missing HIP library"))
+        received[6] = (local[0], ("auto", "missing HIP library"), None)
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", unavailable)
     assert method._validate_ep_workspace_policy(ep, layer) is None
     assert method._packed.state == "loaded"
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("shard", "missing shard"), ("shape", "weight_shape"), ("mode", "must be auto"),
+])
+def test_preflight_failure_stops_all_ranks_before_packing(worker, monkeypatch, failure, reason):
+    method, layer, ep = worker
+    monkeypatch.setattr(w4.humming, "probe", lambda *a, **kw: (object(), None))
+    monkeypatch.setattr(w4, "_prepare_humming", lambda *a: pytest.fail("packing must not start"))
+    policy = (2048, 0, 4096, True)
+    proposals = [(policy, ("auto", None), None)] * ep.world_size
+    entered = []
+
+    def gather(received, local, *, group):
+        assert group is ep.cpu_group
+        rank = ep.rank_in_group
+        if rank == 5:
+            assert reason in local[2]
+            proposals[rank] = local
+        else:
+            assert local == proposals[rank]
+        entered.append(rank)
+        received[:] = proposals
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    for rank in (5, 0, 1, 2, 3, 4, 6, 7):
+        ep.rank_in_group = rank
+        with monkeypatch.context() as mp:
+            if rank == 5:
+                if failure == "shard":
+                    mp.setattr(method._packed, "require_complete", Mock(side_effect=RuntimeError("missing shard")))
+                elif failure == "shape":
+                    mp.setattr(layer, "w2_weight_shape", torch.tensor([[1, 2]]))
+                else:
+                    mp.setenv("HCU_DSV41_HUMMING_MEGAMOE", "typo")
+            with pytest.raises(RuntimeError, match=f"EP rank 5: .*{reason}"):
+                method._process_weights(layer)
+            assert method._packed.state == "loaded" and not method._processed
+    assert sorted(entered) == list(range(ep.world_size))
 
 
 @pytest.mark.parametrize("reason", ["local", "peer", "success"])

@@ -101,7 +101,17 @@ def test_w4a8_static_eplb_requires_explicit_admission():
         validate_config(config, moe)
 
 
-def test_w4a8_failed_reload_blocks_forward():
+@pytest.fixture
+def local_ep(monkeypatch):
+    monkeypatch.setattr(w4, "get_ep_group", lambda: NS(world_size=1, cpu_group=None))
+
+    def gather(received, local, *, group):
+        received[:] = [local]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+
+
+def test_w4a8_failed_reload_blocks_forward(local_ep):
     method = object.__new__(w4.HcuDSV41W4A8MegaMoEMethod)
     method._processed = True
     method._failure = None
@@ -112,7 +122,7 @@ def test_w4a8_failed_reload_blocks_forward():
 
 
 @pytest.mark.parametrize("state", ["loading", "packing", "failed", "ready"])
-def test_w4a8_requires_loaded_state_before_packing(state):
+def test_w4a8_requires_loaded_state_before_packing(state, local_ep):
     method = object.__new__(w4.HcuDSV41W4A8MegaMoEMethod)
     method._processed = False
     method._failure = None
@@ -399,10 +409,10 @@ def test_mixed_ep_workspace_policy_fails_before_collectives(monkeypatch, rank):
      method.descriptorless_extent, method.hang_fix) = policies[rank]
     calls = []
 
-    def gather(received, policy, *, group):
-        assert group is ep.cpu_group and policy == policies[rank]
-        received[:] = policies
-        calls.append(policy)
+    def gather(received, proposal, *, group):
+        assert group is ep.cpu_group and proposal == (policies[rank], None, None)
+        received[:] = [(policy, None, None) for policy in policies]
+        calls.append(proposal[0])
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     monkeypatch.setattr(w4, "_layer_buffer",

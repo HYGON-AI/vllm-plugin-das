@@ -23,14 +23,17 @@ def _cold_prefill(pages):
             and not pages.has_cached_prefix and not pages.transport_only)
 
 
+def eligible_batch(name, rows, pages):
+    # On gfx938 both auto and the tuned schedules lose to native in this band.
+    return (rows >= _MIN_ROWS[name] and _cold_prefill(pages)
+            and not (name in ("wo_b", "gate_up") and 1536 < rows <= 1792))
+
+
 def _eligible(name, x, extra, device, pages):
-    if (not _cold_prefill(pages) or not isinstance(x, torch.Tensor)
-            or x.ndim != 2 or x.shape[0] < _MIN_ROWS[name] or x.shape[1] != _SPEC[name][1]
+    if (not isinstance(x, torch.Tensor) or x.ndim != 2
+            or not eligible_batch(name, x.shape[0], pages) or x.shape[1] != _SPEC[name][1]
             or not x.is_contiguous()
             or x.device != device or x.requires_grad or x.is_neg()):
-        return False
-    # On gfx938 both auto and the tuned schedules lose to native in this band.
-    if name in ("wo_b", "gate_up") and 1536 < x.shape[0] <= 1792:
         return False
     if name == "down":
         return (x.dtype == torch.int8 and isinstance(extra, torch.Tensor)
@@ -182,4 +185,6 @@ def bind_projections(model, cfg):
                     _finalize, method.process_weights_after_loading, layer, name,
                     provider, ops.scaled_int8_quant, active_prefill_pages, selection)
                 counts[name] = counts.get(name, 0) + 1
+    if strict and not any(counts.values()):
+        raise RuntimeError("Humming projections required but no projections were registered")
     _LOG.info("Humming projections registered for CT finalization: %s", counts)
