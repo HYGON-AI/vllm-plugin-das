@@ -33,7 +33,9 @@ _FP8_ARCHES = {_E5M2: "gfx936", _E4M3: "gfx938"}
 _BF16_FUSED_MIN_ROWS = 512
 _DEFAULT_E5M2_PREPARE_DIR = "/jsyadmin/guanyu/qwen4-35b-a3b/new_kernel/qsa_prepare_fp8_e5m2"
 logger = logging.getLogger(__name__)
-_QSA_PREPARE_FACTOR = "VLLM_HCU_QSA_E5M2_PREPARE_ENABLED"
+# V1 traced the non-fused op on selected HiSparse layers even when the
+# provider was present on other layers. Do not load those mixed graphs.
+_QSA_PREPARE_FACTOR = "VLLM_HCU_QSA_E5M2_PREPARE_ENABLED_V2"
 
 
 def _uses_e5m2_prepare():
@@ -174,6 +176,24 @@ def _cache_views(kv_cache, head_size):
     return kv_cache.transpose(1, 2).split(head_size, dim=-1)
 
 
+def _write_views(host, cache, head_size):
+    if host is not None:
+        host.bind(cache)
+        if host.resident_size:
+            # Core allocates just one descriptor row per logical page.
+            return host.mapped_views()
+    return _cache_views(cache, head_size)
+
+
+def _after_write(host, cache, slots):
+    if host is None or not slots.numel():
+        return
+    if host.resident_size:
+        host.invalidate(slots)
+    else:
+        host.publish(cache, slots)
+
+
 def install():
     attention = qsa.Qwen4ExpQSAAttention
     impl = qsa.Qwen4ExpQSAFlashAttentionImpl
@@ -181,6 +201,7 @@ def install():
         return
 
     init_attention = attention.__init__
+    cache_spec = getattr(attention, "get_kv_cache_spec", None)
     select_tokens = QSAIndexer._select
     fused_prepare_core = QSAIndexer._fused_prepare
     update_cache = impl.do_kv_cache_update
@@ -191,6 +212,26 @@ def install():
                    reduce_results=True, prefix=""):
         cache = vllm_config.cache_config
         kv_cache_dtype = cache.cache_dtype if cache is not None else None
+        options = qwen4_graph_dispatch.hisparse_options(vllm_config)
+        if options is not None:
+            # MTP computes its offset from the target, then replaces model_config
+            # with the draft config before constructing these attention layers.
+            spec = getattr(vllm_config, "speculative_config", None)
+            target = getattr(spec, "target_model_config", None)
+            text = getattr(target, "hf_text_config", None) or config
+            target_layers = getattr(text, "num_hidden_layers", None)
+            if target_layers is None and hasattr(text, "layer_types"):
+                target_layers = len(text.layer_types)
+            if target_layers is not None and layer_id >= target_layers:
+                options = None
+        if options is not None:
+            from .qwen4_host_cache import QsaHostCache, geometry, select_layer
+
+            if not qwen4_optional_ops_enabled():
+                raise ValueError("Qwen4 HiSparse conflicts with VLLM_HCU_USE_CUSTOM_OPS=0")
+            shape = geometry(vllm_config, kv_cache_dtype, options)
+            if not select_layer(options, config, layer_id):
+                options = None
         fp8_arch = _FP8_ARCHES.get(kv_cache_dtype)
         stable = False
         if fp8_arch is not None and os.environ.get("VLLM_HCU_QWEN4_STABLE_PREFIX") == "1":
@@ -234,6 +275,18 @@ def install():
                 self.indexer._hcu_stable_prefix = True
                 self.impl._stable_prefix = True
             self.indexer.raw_key_cache.get_attn_backend = raw_state_backend
+            if options is not None:
+                if (self.num_kv_heads != 2 or self.head_dim != 256
+                        or self.indexer.token_topk != 2048 or self.indexer.compress_ratio != 4):
+                    raise ValueError("Qwen4 HCU HiSparse requires 2 KV heads, D256 and 2048x4 QSA")
+                current = torch.device("cuda", torch.cuda.current_device())
+                self.impl._hcu_hisparse = QsaHostCache(
+                    *shape, current, resident_size=options.get("resident_size", 0),
+                )
+                if getattr(vllm_config.model_config, "enable_sleep_mode", False):
+                    from .qwen4_host_cache import install_sleep_restore
+
+                    install_sleep_restore()
             e5m2_fused_prepare = (
                 _resolve_e5m2_prepare()
                 if kv_cache_dtype == _E5M2 and getattr(self, "use_fused_qsa_prepare", False)
@@ -254,6 +307,14 @@ def install():
             if getattr(device, "gcnArchName", "").split(":")[0] == "gfx938":
                 self.indexer._hcu_qsa_large_batch_selector = _load_native_selector()
 
+    @wraps(cache_spec)
+    def get_spec(self, vllm_config):
+        spec = cache_spec(self, vllm_config)
+        host = getattr(self.impl, "_hcu_hisparse", None)
+        if host is None or not host.resident_size:
+            return spec
+        return host.offload_spec(spec, vllm_config.model_config.max_model_len)
+
     @wraps(fused_prepare_core)
     def fused_prepare(
         self, projected_q, raw_keys, positions, raw_metadata, compressed_metadata,
@@ -268,7 +329,9 @@ def install():
         num_tokens = raw_metadata.num_actual_tokens
         raw_key_cache = self.raw_key_cache
         q = projected_q.new_empty(num_tokens, self.index_n_heads, self.index_head_dim)
-        key_cache, value_cache = _cache_views(attn.kv_cache, attn.head_dim)
+        host = getattr(attn.impl, "_hcu_hisparse", None)
+        key_cache, value_cache = _write_views(host, attn.kv_cache, attn.head_dim)
+        slots = slot_mapping[:num_tokens]
         main_outputs = e5m2_prepare(
             projected_q,
             raw_keys,
@@ -295,11 +358,12 @@ def install():
             main_eps=attn.q_norm.variance_epsilon,
             main_k_cache=key_cache,
             main_v_cache=value_cache,
-            main_slot_mapping=slot_mapping[:num_tokens],
+            main_slot_mapping=slots,
             main_k_scale=attn._k_scale,
             main_v_scale=attn._v_scale,
             main_gate_out=None if gate_out is None else gate_out[:num_tokens],
         )
+        _after_write(host, attn.kv_cache, slots)
         return q, main_outputs
 
     @wraps(select_tokens)
@@ -342,11 +406,13 @@ def install():
         if getattr(self, "_hcu_qsa_reader", None) is None or self.kv_cache_dtype != _E5M2:
             return update_cache(self, layer, key, value, kv_cache, slot_mapping)
         if slot_mapping.numel():
-            key_cache, value_cache = _cache_views(kv_cache, self.head_size)
+            host = getattr(self, "_hcu_hisparse", None)
+            key_cache, value_cache = _write_views(host, kv_cache, self.head_size)
             reshape_and_cache_e5m2(
                 key, value, key_cache, value_cache, slot_mapping,
                 layer._k_scale, layer._v_scale,
             )
+            _after_write(host, kv_cache, slot_mapping)
 
     @wraps(run_attention)
     def attend(self, layer, query, key, value, kv_cache, attn_metadata, output,
@@ -367,14 +433,70 @@ def install():
         output.zero_()
         if n:
             key_cache, value_cache = _cache_views(kv_cache, self.head_size)
+            output_suffix = output[:n]
             logical_indices = layer.topk_indices_buffer[:n]
+            read_table = attn_metadata.block_table
+            host = getattr(self, "_hcu_hisparse", None)
+            if (host is not None and n <= host.max_rows
+                    and 0 < attn_metadata.max_query_len <= host.rows_per_request):
+                logical_indices = host.resolve(n, logical_indices, token_to_req[:n], read_table)
+                key_cache, value_cache = host.reader.k, host.reader.v
+                read_table = host.reader.table
+                token_to_req = host.reader.requests[:n]
+            elif host is not None:
+                host.report_once()
+                if host.resident_size:
+                    split = None
+                    if (not getattr(self, "_stable_prefix", False)
+                            and not qwen4_graph_dispatch.in_target_full_capture()
+                            and (not query.is_cuda or not torch.cuda.is_current_stream_capturing())):
+                        split = host.split_prefill(layer, attn_metadata, n)
+                    first_request = 0
+                    if split is not None:
+                        # Each reader finishes on this stream before the next
+                        # prompt reuses the same bounded pool of stage pages.
+                        first_request, offsets, bounds = split
+                        rows = offsets[0]
+                        if rows:
+                            physical = host.resolve(
+                                rows, logical_indices[:rows], token_to_req[:rows], read_table,
+                            )
+                            vendor(
+                                query[:rows], host.reader.k, host.reader.v, physical,
+                                host.reader.table, host.reader.requests[:rows], out=output[:rows],
+                                k_scale=layer._k_scale, v_scale=layer._v_scale,
+                                kv_cache_dtype=self.kv_cache_dtype,
+                            )
+                        for end, bound in zip(offsets[1:-1], bounds[:-1], strict=True):
+                            k, v, table = host.prefill(
+                                attn_metadata, first_request, first_request + 1,
+                                seq_bound=bound, query_rows=end - rows,
+                            )
+                            vendor(
+                                query[rows:end], k, v, logical_indices[rows:end], table,
+                                token_to_req[rows:end] - first_request, out=output[rows:end],
+                                k_scale=layer._k_scale, v_scale=layer._v_scale,
+                                kv_cache_dtype=self.kv_cache_dtype,
+                            )
+                            rows = end
+                            first_request += 1
+                        query = query[rows:]
+                        output_suffix = output[rows:n]
+                        logical_indices = logical_indices[rows:]
+                        token_to_req = token_to_req[rows:n] - first_request
+                        n -= rows
+                    key_cache, value_cache, read_table = host.prefill(
+                        attn_metadata, first_request,
+                        seq_bound=bounds[-1] if split is not None else None,
+                        query_rows=n if split is not None else None,
+                    )
             max_seq_len = attn_metadata.max_seq_len
             if self.kv_cache_dtype in _FP8_ARCHES and 0 < max_seq_len < logical_indices.shape[1]:
                 # The native selector packs valid tokens, including the causal
                 # tail, before padding. FULL capture uses the model length bound.
                 width = (max_seq_len + 15) // 16 * 16
                 logical_indices = logical_indices[:, :width]
-            attention_query, attention_output = query[:n], output[:n]
+            attention_query, attention_output = query[:n], output_suffix
             start = 0
             use_mmac = False
             stable = getattr(self, "_stable_prefix", False)
@@ -423,7 +545,7 @@ def install():
             if start:
                 vendor(
                     attention_query[:start], key_cache, value_cache,
-                    logical_indices[:start], attn_metadata.block_table,
+                    logical_indices[:start], read_table,
                     token_to_req[:start], out=attention_output[:start],
                     k_scale=layer._k_scale, v_scale=layer._v_scale,
                     kv_cache_dtype=self.kv_cache_dtype,
@@ -443,7 +565,7 @@ def install():
 
                 if dispatch(
                     g8, attention_query, key_cache, value_cache, logical_indices,
-                    attn_metadata.block_table, token_to_req[:n], attention_output,
+                    read_table, token_to_req[:n], attention_output,
                     layer._k_scale, layer._v_scale, getattr(attn_metadata, "max_query_len", None),
                 ):
                     return output
@@ -462,7 +584,7 @@ def install():
                         key_cache,
                         value_cache,
                         logical_indices[off:end],
-                        attn_metadata.block_table,
+                        read_table,
                         t2r_slice[off:end],
                         out=attention_output[off:end],
                         k_scale=layer._k_scale,
@@ -472,7 +594,7 @@ def install():
             else:
                 vendor(
                     attention_query, key_cache, value_cache, logical_indices,
-                    attn_metadata.block_table, token_to_req[start:n], out=attention_output,
+                    read_table, token_to_req[start:n], out=attention_output,
                     k_scale=layer._k_scale, v_scale=layer._v_scale,
                     kv_cache_dtype=self.kv_cache_dtype,
                 )
@@ -501,6 +623,8 @@ def install():
     )
     initialize._hcu_vendor_qsa = True
     attention.__init__ = initialize
+    if cache_spec is not None:
+        attention.get_kv_cache_spec = get_spec
     QSAIndexer._fused_prepare = fused_prepare
     QSAIndexer._select = select
     impl.do_kv_cache_update = update
