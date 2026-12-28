@@ -28,19 +28,21 @@ def validate_topology(config, moe):
         errors.append('parallel widths/capacity must be positive integers')
     if actual.all2all_backend == 'allgather_reducescatter':
         from hcu_vllm_das.dspark_agrs import _capacity_from_metadata, is_owned_draft, token_capacity
-        if not is_owned_draft(config):
-            errors.append('AG-RS is restricted to the owned DSpark draft configuration')
-        elif token_capacity(config) != _capacity_from_metadata(config):
-            errors.append('DSpark query/verify capacity changed after construction')
-        if not config.model_config.enforce_eager or p.prefill_context_parallel_size != 1:
-            from hcu_vllm_das.dspark_graph import native_decode_dspark, validate_graph_capacity
+        if is_owned_draft(config):
+            if token_capacity(config) != _capacity_from_metadata(config):
+                errors.append('DSpark query/verify capacity changed after construction')
+            if not config.model_config.enforce_eager or p.prefill_context_parallel_size != 1:
+                from hcu_vllm_das.dspark_graph import native_decode_dspark, validate_graph_capacity
 
-            if not native_decode_dspark(config):
-                errors.append('DSpark AG-RS Graph requires native V41 TP1 DP/EP')
-            else:
-                validate_graph_capacity(config, moe)
+                if not native_decode_dspark(config):
+                    errors.append('DSpark AG-RS Graph requires native V41 TP1 DP/EP')
+                else:
+                    validate_graph_capacity(config, moe)
+        else:
+            from ..moe.channel_agrs import validate_target
+            validate_target(config, moe)
     elif actual.all2all_backend not in ('deepep_high_throughput','deepep_low_latency'):
-        errors.append('fixed DeepEP HT/LL or owned DSpark AG-RS is required')
+        errors.append('DeepEP HT/LL or Core AG-RS is required')
     if not actual.use_ep:
         errors.append('actual expert parallel ownership is required')
     from hcu_vllm_das.pcp_dspark_draft import moe_pcp_size

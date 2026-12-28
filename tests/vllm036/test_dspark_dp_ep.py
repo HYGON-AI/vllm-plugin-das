@@ -66,12 +66,25 @@ def test_dspark_set_attn_forwards_core_kernel_block_sizes(owned):
     ("data_parallel_size", 0), ("data_parallel_size", 1),
     ("data_parallel_size", True), ("tensor_parallel_size", 2),
     ("prefill_context_parallel_size", 2), ("decode_context_parallel_size", 2),
-    ("enable_expert_parallel", False), ("all2all_backend", "allgather_reducescatter"),
+    ("enable_expert_parallel", False), ("all2all_backend", "deepep_high_throughput"),
 ])
 def test_graph_policy_rejects_other_execution_contracts(field, value):
     cfg = config(4)
     setattr(cfg.parallel_config, field, value)
     assert not dspark_graph.native_decode_dspark(cfg)
+
+
+@pytest.mark.parametrize("width", [2, 4, 8])
+def test_core_agrs_target_never_uses_ll_draft(width):
+    from hcu_vllm_das import dspark_backend
+
+    cfg = config(width)
+    cfg.parallel_config.all2all_backend = "allgather_reducescatter"
+    assert dspark_graph.native_decode_dspark(cfg)
+    assert not dspark_backend.native_draft_ll_requested(cfg)
+    cfg.additional_config = {dspark_backend.KEY: "deepep_low_latency"}
+    with pytest.raises(ValueError, match="LL target"):
+        dspark_backend.native_draft_ll_requested(cfg)
 
 
 def manager(width):

@@ -66,7 +66,9 @@ def native_decode_dspark(config) -> bool:
             and getattr(parallel, "data_parallel_size", None) == 8
         )
     else:
-        backend_owned = backend == "deepep_low_latency"
+        backend_owned = backend == "deepep_low_latency" or (
+            backend == _BACKEND and getattr(hf, "model_type", None) == "deepseek_v41"
+        )
     return bool(
         spec is not None
         and getattr(spec, "method", None) == "dspark"

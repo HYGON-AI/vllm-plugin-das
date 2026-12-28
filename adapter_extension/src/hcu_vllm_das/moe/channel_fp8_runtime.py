@@ -130,7 +130,7 @@ def select_channel_backend(parallel, *, requested=None):
             raise ChannelFP8RuntimeError("DeepEP auto channel-FP8 requires explicit deep_gemm")
         return "auto"
     if getattr(parallel, "all2all_backend", None) == "allgather_reducescatter":
-        # Owned DSpark draft: AG-RS gather + contiguous DeepGEMM, no RocSHMEM.
+        # Core target and private DSpark draft both use contiguous DeepGEMM.
         if requested not in (None, "auto", "deep_gemm"):
             raise ChannelFP8RuntimeError("Channel-FP8 requires the owned deep_gemm backend")
         return "agrs"
@@ -143,7 +143,7 @@ def select_channel_backend(parallel, *, requested=None):
         return "ht"
     if ll:
         return "ll"
-    raise ChannelFP8RuntimeError("Channel-FP8 DeepGEMM requires DeepEP HT/LL or owned AG-RS")
+    raise ChannelFP8RuntimeError("Channel-FP8 DeepGEMM requires DeepEP HT/LL or AG-RS")
 
 
 def deepgemm_contiguous(*args, **kwargs):
@@ -221,7 +221,7 @@ class ChannelFP8ContiguousExperts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_parallel_config(parallel):
-        # DeepEP HT target, or owned DSpark AG-RS draft (neither HT nor LL flags).
+        # Both Core AG-RS targets and DSpark drafts have neither DeepEP flag.
         if getattr(parallel, "all2all_backend", None) == "allgather_reducescatter":
             return bool(getattr(parallel, "use_ep", True))
         return parallel.use_deepep_ht_kernels and not parallel.use_deepep_ll_kernels
@@ -252,7 +252,7 @@ class ChannelFP8ContiguousExperts(mk.FusedMoEExpertsModular):
         scale = _token_scale(a1q_scale, (m, 1))
         if m == 0:
             return
-        # DeepEP HT supplies counts; owned AG-RS draft does not — mirror CT and
+        # DeepEP HT supplies counts; AG-RS does not. Mirror CT and
         # derive local expert occupancy from topk_ids + expert_map.
         counts = getattr(expert_tokens_meta, "expert_num_tokens", None)
         if counts is None:

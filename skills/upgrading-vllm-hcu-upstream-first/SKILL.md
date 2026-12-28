@@ -7,6 +7,20 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+### EP communication and MoE computation
+
+For a standalone service, omit `--all2all-backend` and check the resolved
+Core backend. On HCU v0.36 expect `allgather_reducescatter`. Check both the
+configured group and the target prepare/finalize implementation. Keep
+explicit DeepEP throughput and latency cases separate, including the
+Mooncake producer and consumer. Never infer a KV role from DP size.
+
+Verify `--moe-backend` independently. Keep `deep_gemm` for packed channel
+W4A8 validation. With the generic INT8 fallback, measure expansion and
+check the selected kernel before claiming AITER. Exercise the shared
+channel path with both MTP and DSpark. Report the target and draft separately,
+including the actual backend, token budget, graph evidence and scores.
+
 ### Local FlashAttention and batch invariance
 
 Keep `FA_BATCH_INVARIANCE_ENABLE` unset in normal service recipes, benchmarks

@@ -94,9 +94,12 @@ class HcuDSV41ChannelFP8MoEMethod(CompressedTensorsW8A8Fp8MoEMethod):
         elif self._backend_mode == "ht":
             expected = HcuChannelFP8HTPrepareAndFinalize
         else:
-            from hcu_vllm_das.dspark_agrs import HcuChannelFP8AgRsPrepareAndFinalize
-
-            expected = HcuChannelFP8AgRsPrepareAndFinalize
+            from ..dspark_agrs import HcuChannelFP8AgRsPrepareAndFinalize, is_owned_draft
+            from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
+                MoEPrepareAndFinalizeNaiveDPEPModular,
+            )
+            expected = (HcuChannelFP8AgRsPrepareAndFinalize if is_owned_draft(self._config)
+                        else MoEPrepareAndFinalizeNaiveDPEPModular)
         if not isinstance(prepare, expected):
             raise runtime.ChannelFP8RuntimeError("Channel-FP8 prepare owner/backend mismatch")
         limits = dict(max_num_tokens=prepare.max_num_tokens_per_rank(), num_dispatchers=prepare.num_dispatchers()) if self._backend_mode == "ll" else {}

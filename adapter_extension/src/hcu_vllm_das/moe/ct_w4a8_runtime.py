@@ -154,8 +154,11 @@ def make_prepare(moe,descriptor,routing_tables,config=None):
         from .hy4_mori_ll import make_mori_ll_prepare
         return make_mori_ll_prepare(moe, descriptor, routing_tables, config)
     if backend=='allgather_reducescatter':
-        from hcu_vllm_das.dspark_agrs import make_draft_prepare
-        return make_draft_prepare(moe,config)
+        from ..dspark_agrs import is_owned_draft, make_draft_prepare
+        from .channel_agrs import make_target_prepare
+        if is_owned_draft(config):
+            return make_draft_prepare(moe, config)
+        return make_target_prepare(config, moe, descriptor, routing_tables)
     shared_ipc = False
     factory_args = {}
     factory_moe = moe
