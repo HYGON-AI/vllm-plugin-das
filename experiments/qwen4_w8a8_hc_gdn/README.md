@@ -15,7 +15,7 @@
 
 ## 构建
 
-在仓库根目录运行。需要本地 Git 已有指定提交，且当前容器已有上述依赖。使用干净归档，避免把工作区里的改动带到复现包。
+在仓库根目录运行。需要本地 Git 已有指定提交，且当前容器已有上述依赖。使用支持符号链接的文件系统解开干净归档。脚本保留 `src/triton_tmp_dir/minimax31_prefill_triton.py` 指向 `../hcu_vllm_das/parallel/minimax31_prefill_triton.py` 的原始链接，清单只计算目标模块一次。更改链接目标或新增其他链接会导致校验失败。
 
 ```bash
 set -euo pipefail

@@ -167,7 +167,10 @@ def test_qwen4_host_cache_replay_rewrite_and_padding():
     for tensor in (hot.hot, hot.table, hot.state, hot.lru, hot.mapped,
                    hot.reader.table, hot.reader.requests):
         tensor.zero_()
+    for tensor in (hot.write_clock, hot.written, hot.checked):
+        tensor.fill_(12345)
     hot.restore_after_wake()
+    assert not any(t.any().item() for t in (hot.write_clock, hot.written, hot.checked))
     graph.replay()
     torch.cuda.synchronize()
     assert out[0].eq(4).all() and out[1].eq(5).all()
@@ -177,7 +180,8 @@ def test_qwen4_host_cache_replay_rewrite_and_padding():
     real_cache = torch.zeros((7, 2, 1120, 512), device=dev, dtype=torch.uint8)
     with pytest.raises(RuntimeError, match="live cache"):
         hot.bind(real_cache)
-    del graph, cache
+    del graph
+    cache = None
     hot.bind(real_cache)
     assert hot.mapped.eq(-1).all()
     assert hot.stats.eq(0).all()
@@ -526,3 +530,269 @@ def test_hisparse_long_prefills_share_stage_without_cross_request_reads():
         assert k.data_ptr() == host.stage.data_ptr()
         read(q[rows], k, v, indices[rows], table, ids[rows] - i, out=actual[rows], **args)
     assert torch.equal(actual, expected)
+
+
+@pytest.fixture
+def qsa_provider(monkeypatch):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    attention = provider.qsa.Qwen4ExpQSAAttention
+    impl = provider.qsa.Qwen4ExpQSAFlashAttentionImpl
+    for owner, name in (
+        (attention, "__init__"), (attention, "get_kv_cache_spec"),
+        (provider.QSAIndexer, "_fused_prepare"), (provider.QSAIndexer, "_select"),
+        (impl, "forward_qsa"), (impl, "do_kv_cache_update"),
+    ):
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+    monkeypatch.setattr(provider.qwen4_graph_dispatch, "install", lambda *_: None)
+    provider.install()
+    return provider
+
+
+@pytest.mark.parametrize("offload", [True, False])
+@torch.inference_mode()
+def test_fused_prepare_matches_device_kv_on_replay(qsa_provider, offload, monkeypatch):
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
+    monkeypatch.delenv("VLLM_HCU_QSA_PREPARE_DIR", raising=False)
+    # Probe the installed wheel without changing the process-wide cached choice.
+    prepare = qsa_provider._load_e5m2_fused_prepare.__wrapped__()
+    if prepare is None:
+        pytest.skip("FlashAttention wheel lacks the optional native QSA prepare")
+    select, _ = qsa_provider._load_vendor_qsa()
+    torch.manual_seed(14613)
+    device = torch.device("cuda", torch.cuda.current_device())
+    n, page = 4096, 2176
+
+    def rand(*shape):
+        return torch.randn(shape, dtype=torch.bfloat16, device=device)
+
+    def norm(size):
+        return SimpleNamespace(weight=rand(size), variance_epsilon=1e-6)
+
+    host = QsaHostCache(2, 8256, 4, device, resident_size=page if offload else 0)
+    full = torch.zeros(3, 2, page, 512, dtype=torch.uint8, device=device)
+    cache = torch.full_like(full[:, :, :1], 17) if offload else torch.zeros_like(full)
+    if offload:
+        host.logical_page = page
+    host.bind(cache)
+    host.host.zero_()
+    pos = torch.arange(n, device=device)
+    axes = pos.repeat(3, 1)
+    slots = page + pos
+    theta = torch.randn(n, 32, device=device)
+    rope = torch.cat((theta.cos(), theta.sin()), 1).bfloat16()
+    raw = SimpleNamespace(
+        num_actual_tokens=n, logical_positions=pos.int(),
+        slot_mapping=torch.where(pos >= n - 8, 8 + pos % 8, -1),
+        block_table=torch.tensor([[1]], device=device, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, n], device=device, dtype=torch.int32),
+    )
+    groups = pos[:n // 4]
+    comp = SimpleNamespace(
+        slot_mapping=torch.where((pos + 1) % 4 == 0, pos // 4, -1),
+        k_work_metadata=torch.stack((torch.zeros_like(groups), groups), 1).int(),
+    )
+    projected, keys = rand(n, 640).split([512, 128], 1)
+    qkv = rand(n, 9216)
+    scale = torch.ones(1, device=device)
+    shared = dict(head_dim=256, kv_cache_dtype="fp8_e5m2", q_norm=norm(256),
+                  k_norm=norm(256), _k_scale=scale, _v_scale=scale)
+    native = SimpleNamespace(impl=SimpleNamespace(), kv_cache=full, **shared)
+    backed = SimpleNamespace(impl=SimpleNamespace(_hcu_hisparse=host), kv_cache=cache, **shared)
+    common = dict(
+        index_n_heads=4, index_head_dim=128, compress_ratio=4,
+        rotary_emb=SimpleNamespace(cos_sin_cache=rope, mrope_section=(11, 11, 10)),
+        q_layernorm=norm(128), k_layernorm=norm(128),
+        _hcu_e5m2_fused_prepare=prepare,
+    )
+
+    def indexer():
+        return SimpleNamespace(
+            **common,
+            raw_key_cache=SimpleNamespace(
+                kv_cache=torch.zeros(2, 8, 1, 140, dtype=torch.bfloat16, device=device),
+                cache_rope_positions=True,
+            ),
+            compressed_key_cache=SimpleNamespace(
+                kv_cache=torch.zeros(3, page // 4, 1, 128, dtype=torch.bfloat16, device=device),
+            ),
+        )
+
+    ref, actual = indexer(), indexer()
+    comp_table = torch.tensor([[0, 1]], device=device, dtype=torch.int32)
+    req_ids = torch.zeros(n, device=device, dtype=torch.int32)
+    seq_lens = torch.tensor([n], device=device, dtype=torch.int32)
+
+    def topk(outputs):
+        index_q, _, _, compressed, _ = outputs
+        selected = select(index_q, compressed, comp_table, req_ids, pos, seq_lens,
+                          token_topk=2048, compress_ratio=4, deterministic=True)
+        assert selected.shape == (n, 2051)
+        assert (selected[-1] >= 0).sum().item() == 2048
+        return selected.sort(dim=-1).values
+
+    def run(idx, layer):
+        q, (main, gate) = qsa_provider.QSAIndexer._fused_prepare(
+            idx, projected, keys, axes, raw, comp, layer, qkv, slots, None,
+        )
+        return q, main, gate, idx.compressed_key_cache.kv_cache, idx.raw_key_cache.kv_cache
+
+    def check(outputs):
+        expected = run(ref, native)
+        torch.cuda.synchronize()
+        for a, b in zip(outputs, expected, strict=True):
+            assert torch.equal(a, b)
+        assert torch.equal(topk(outputs), topk(expected))
+        assert torch.equal(host.host[:-1].view(3, page, 2, 512), full.transpose(1, 2).cpu())
+        if offload:
+            assert cache.eq(17).all()
+        else:
+            assert torch.equal(cache, full)
+
+    check(run(actual, backed))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = run(actual, backed)
+    for _ in range(2):
+        projected.normal_()
+        keys.normal_()
+        qkv.normal_()
+        graph.replay()
+        check(outputs)
+
+
+@pytest.mark.parametrize("lengths", [(4, 512), (4, 4, 512, 1024), (4, 8, 512), (4, 4, 4, 4, 512)])
+@torch.inference_mode()
+def test_mixed_reader_separates_staging_from_batch_rounding(qsa_provider, lengths):
+    from itertools import accumulate
+
+    from flash_attn import sparse_gqa_paged_attn_fp8_func as read
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    torch.manual_seed(14613)
+    device = torch.device("cuda", torch.cuda.current_device())
+    page, n = 2176, sum(lengths)
+    first = next(i for i, count in enumerate(lengths) if count > 4)
+    offsets = tuple(accumulate(lengths, initial=0))
+    contexts = [196608] * first + [16384] * (len(lengths) - first)
+    width = (max(contexts) + page - 1) // page
+    table = torch.zeros(len(lengths), width, device=device, dtype=torch.int32)
+    ids = torch.empty(n, device=device, dtype=torch.int32)
+    indices = torch.empty(n, 2051, device=device, dtype=torch.int32)
+    blocks = 1  # Physical page zero is reserved.
+    for req, (count, length) in enumerate(zip(lengths, contexts, strict=True)):
+        pages = (length + page - 1) // page
+        table[req, :pages] = torch.arange(blocks, blocks + pages, device=device)
+        blocks += pages
+        rows = slice(offsets[req], offsets[req + 1])
+        ids[rows] = req
+        # Causal indices spanning the whole prefix, with no duplicate keys.
+        end = torch.arange(length - count + 1, length + 1, device=device)
+        indices[rows] = end[:, None] * torch.arange(2051, device=device) // 2051
+    full = torch.empty(blocks, page, 2, 512, dtype=torch.uint8, device=device)
+    for chunk in full.split(8):
+        chunk.copy_(torch.randn_like(chunk, dtype=torch.bfloat16).to(torch.float8_e5m2)
+                    .view(torch.uint8))
+    host = QsaHostCache(32, 8256, 4, device, resident_size=4352)
+    host.logical_page = page
+    descriptor = torch.full((blocks, 2, 1, 512), 17, device=device, dtype=torch.uint8)
+    host.bind(descriptor)
+    host.host[:-1].copy_(full.view(-1, 1024))
+    host.invalidate(torch.arange(page, page + n, device=device))
+    raw = SimpleNamespace(
+        num_actual_tokens=n, _hcu_hisparse_split=(first, offsets[first:]),
+        _hcu_prefill_bounds=tuple(contexts[first:]),
+    )
+    meta = SimpleNamespace(
+        max_seq_len=max(contexts), max_query_len=max(lengths), num_actual_tokens=n,
+        block_table=table, seq_lens=torch.tensor(contexts, device=device, dtype=torch.int32),
+    )
+    scale = torch.ones(1, device=device)
+    layer = SimpleNamespace(
+        _k_scale=scale, _v_scale=scale, topk_indices_buffer=indices,
+        indexer=SimpleNamespace(_metadata=lambda: (raw, raw)),
+    )
+    impl = SimpleNamespace(
+        _hcu_qsa_reader=read, _hcu_hisparse=host, head_size=256, kv_cache_dtype="fp8_e5m2",
+        alibi_slopes=None, sinks=None, sliding_window=(-1, -1),
+    )
+    q = torch.randn(n, 16, 256, device=device, dtype=torch.bfloat16)
+    k, v = full.chunk(2, -1)
+    args = dict(k_scale=scale, v_scale=scale, kv_cache_dtype="fp8_e5m2")
+    split, whole, actual = (torch.empty_like(q) for _ in range(3))
+    read(q, k, v, indices, table, ids, out=whole, **args)
+    cut = offsets[first]
+    read(q[:cut], k, v, indices[:cut], table, ids[:cut], out=split[:cut], **args)
+    for req in range(first, len(lengths)):
+        rows = slice(offsets[req], offsets[req + 1])
+        read(q[rows], k, v, indices[rows], table[req:req + 1], ids[rows] - req,
+             out=split[rows], **args)
+    gathered = None
+    for _ in range(2):
+        qsa_provider.qsa.Qwen4ExpQSAFlashAttentionImpl.forward_qsa(
+            impl, layer, q, None, None, descriptor, meta, actual, ids,
+        )
+        # Identical calls must match exactly, including a second read from the LRU.
+        assert torch.equal(actual, split)
+        if gathered is None:
+            gathered = host.stats[0].item()
+            assert gathered > 0
+        else:
+            assert host.stats[0].item() == gathered
+        assert descriptor.eq(17).all()
+    # A different batch shape can select a different reduction tree.
+    for req, count in enumerate(lengths):
+        rows = slice(offsets[req], offsets[req + 1])
+        if count >= 512:
+            assert torch.equal(split[rows], whole[rows])
+        else:
+            torch.testing.assert_close(split[rows], whole[rows], rtol=0, atol=2**-9)
+
+
+@torch.inference_mode()
+def test_lazy_expiry_recycled_slots_and_idle_states_replay():
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+    from hcu_vllm_das.attention.qwen4_stage import expire_active
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    host = QsaHostCache(4, 8256, 4, dev, resident_size=128)
+    host.logical_page = 64
+    desc = torch.empty((6, 2, 1, 512), device=dev, dtype=torch.uint8)
+    host.bind(desc)
+    ids = torch.tensor([2, -1, 2, 0], device=dev, dtype=torch.int32)
+    slots = torch.tensor([67, -1, 67, 129], device=dev)
+
+    def run():
+        host.invalidate(slots)
+        expire_active(host.mapped, host.written, host.checked, host.write_clock, ids)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    # Another request rewrites a speculative row shared by four states.
+    host.mapped[:, 0] = 67
+    host.mapped[:, 1] = 68
+    host.mapped[:, -1] = 129
+    graph.replay()
+    assert host.mapped[:, 0].tolist() == [-1, 67, -1, 67]
+    assert host.mapped[:, -1].tolist() == [-1, 129, -1, 129]
+    assert host.mapped[:, 1].eq(68).all()
+    # Repopulating after a miss must not treat the old write as a new write.
+    host.mapped[2, 0] = 67
+    slots.fill_(70)
+    ids.fill_(2)
+    graph.replay()
+    assert host.mapped[2, 0].item() == 67
+    ids.fill_(1)
+    graph.replay()
+    assert host.mapped[1, 0].item() == host.mapped[1, -1].item() == -1
+    assert host.mapped[1, 1].item() == 68
+    # Recycle the same physical slot once more during replay.
+    ids.fill_(2)
+    slots.fill_(67)
+    graph.replay()
+    assert host.mapped[2, 0].item() == -1

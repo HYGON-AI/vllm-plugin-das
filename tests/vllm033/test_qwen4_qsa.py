@@ -114,6 +114,12 @@ def test_qsa_compile_keys_follow_the_resolved_prepare_abi(monkeypatch):
     monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
     monkeypatch.setattr(envs, "VLLM_USE_MEGA_AOT_ARTIFACT", False)
     monkeypatch.setenv("VLLM_HCU_QSA_FUSED_PREPARE", "flash_attn")
+    # Old graphs could advertise fused=True but have non-fused offload layers.
+    legacy = "VLLM_HCU_QSA_E5M2_PREPARE_ENABLED"
+    envs.environment_variables.pop(key, None)
+    envs.environment_variables[legacy] = lambda: True
+    old_mixed = aot_compile_hash_factors(config)
+    del envs.environment_variables[legacy]
     # Identical switch, but one wheel lacks the native op.
     monkeypatch.setattr(provider, "_load_e5m2_fused_prepare", lambda: None)
     assert provider._resolve_e5m2_prepare() is None
@@ -123,7 +129,9 @@ def test_qsa_compile_keys_follow_the_resolved_prepare_abi(monkeypatch):
     monkeypatch.setattr(provider, "_load_e5m2_fused_prepare", lambda: prepare)
     assert provider._resolve_e5m2_prepare() is prepare
     assert envs.compile_factors()[key] is True
-    assert aot_compile_hash_factors(config) != unfused
+    fused = aot_compile_hash_factors(config)
+    assert fused != unfused
+    assert fused != old_mixed
     envs.environment_variables[key] = lambda: False
     with pytest.raises(RuntimeError, match="another owner"):
         provider._resolve_e5m2_prepare()
@@ -616,9 +624,13 @@ def test_hisparse_only_replaces_selected_target_cache_and_writer(monkeypatch, dr
     attention(vllm_config=cfg, config=config, layer_id=1)
     restore.assert_called_once_with()
 
-    assert not offload.use_fused_qsa_prepare
+    assert offload.use_fused_qsa_prepare
+    assert offload.indexer._hcu_e5m2_fused_prepare is prepare
     assert offload.get_kv_cache_spec(cfg) is host.offload_spec.return_value
     host.offload_spec.assert_called_once_with(original_spec, 262144)
+    monkeypatch.setattr(provider, "_resolve_e5m2_prepare", lambda: None)
+    offload = attention(vllm_config=cfg, config=config, layer_id=1)
+    assert not offload.use_fused_qsa_prepare
     descriptor = torch.empty((3, 2, 1, 512), dtype=torch.uint8)
     slots = torch.tensor([2177, -1])
     offload._k_scale = offload._v_scale = torch.ones(1)
@@ -626,3 +638,77 @@ def test_hisparse_only_replaces_selected_target_cache_and_writer(monkeypatch, dr
     host.bind.assert_called_once_with(descriptor)
     assert writer.call_args.args[2:4] == host.mapped_views.return_value
     host.invalidate.assert_called_once_with(slots)
+
+
+@pytest.mark.parametrize("mode", ["device", "mirror", "offload"])
+def test_fused_prepare_publishes_only_actual_slots_after_success(mode):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    provider.install()
+    host = Mock(resident_size=4352 if mode == "offload" else 0)
+    cache = torch.full((3, 2, 1 if host.resident_size else 2176, 512), 17, dtype=torch.uint8)
+    mapped = torch.zeros((3, 2176, 2, 512), dtype=torch.uint8)
+    host.mapped_views.return_value = mapped.chunk(2, -1)
+    impl = SimpleNamespace()
+    if mode != "device":
+        impl._hcu_hisparse = host
+    norm = SimpleNamespace(weight=object(), variance_epsilon=1e-6)
+    layer = SimpleNamespace(
+        impl=impl, head_dim=256, kv_cache=cache, kv_cache_dtype="fp8_e5m2",
+        q_norm=norm, k_norm=norm, _k_scale=object(), _v_scale=object(),
+    )
+    index = SimpleNamespace(
+        index_n_heads=4, index_head_dim=128, compress_ratio=4,
+        raw_key_cache=SimpleNamespace(kv_cache=object(), cache_rope_positions=False),
+        compressed_key_cache=SimpleNamespace(kv_cache=object()),
+        rotary_emb=SimpleNamespace(cos_sin_cache=object()), q_layernorm=norm, k_layernorm=norm,
+    )
+    raw = SimpleNamespace(num_actual_tokens=2, slot_mapping=None, block_table=None,
+                          query_start_loc=None, logical_positions=None)
+    comp = SimpleNamespace(slot_mapping=None, k_work_metadata=None)
+    slots = torch.tensor([2177, -1, 19])
+    gate = torch.empty(3, 16, 256)
+    qkv = torch.zeros(3, 32)
+    projected = torch.empty(3, 4, 128)
+
+    def prepare(*args, **kwargs):
+        if mode != "device":
+            host.bind.assert_called_once_with(cache)
+        host.publish.assert_not_called()
+        host.invalidate.assert_not_called()
+        assert torch.equal(kwargs["main_slot_mapping"], slots[:2])
+        assert kwargs["main_gate_out"].shape[0] == kwargs["main_qkv"].shape[0] == 2
+        expected = mapped if host.resident_size else cache.transpose(1, 2)
+        for name, view in zip(("main_k_cache", "main_v_cache"), expected.chunk(2, -1), strict=True):
+            assert kwargs[name].data_ptr() == view.data_ptr()
+            assert kwargs[name].shape == view.shape and kwargs[name].stride() == view.stride()
+        kwargs["main_k_cache"][1, 1].fill_(99)
+        return gate
+
+    index._hcu_e5m2_fused_prepare = prepare
+
+    def run():
+        return provider.QSAIndexer._fused_prepare(
+            index, projected, None, None, raw, comp, layer, qkv, slots, gate,
+        )
+
+    q, result = run()
+    assert result is gate and q.shape == (2, 4, 128)
+    if mode == "offload":
+        assert cache.eq(17).all() and mapped[1, 1, :, :256].eq(99).all()
+        host.invalidate.assert_called_once()
+        assert torch.equal(host.invalidate.call_args.args[0], slots[:2])
+        host.publish.assert_not_called()
+    elif mode == "mirror":
+        host.publish.assert_called_once()
+        full, selected = host.publish.call_args.args
+        assert full is cache and torch.equal(selected, slots[:2])
+        host.invalidate.assert_not_called()
+    else:
+        assert not host.mock_calls
+    host.reset_mock()
+    index._hcu_e5m2_fused_prepare = Mock(side_effect=RuntimeError("launch failed"))
+    with pytest.raises(RuntimeError, match="launch failed"):
+        run()
+    host.publish.assert_not_called()
+    host.invalidate.assert_not_called()

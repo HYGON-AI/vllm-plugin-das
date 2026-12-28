@@ -205,6 +205,10 @@ class QsaHostCache:
         self.reader.requests.zero_()
         self.mapped.fill_(-1)
         self.stats.zero_()
+        if self.host is not None:
+            self.write_clock.zero_()
+            self.written.zero_()
+            self.checked.zero_()
         if hasattr(self, "tags"):
             self.tags.fill_(-1)
         if self.overflow is not None:
@@ -426,7 +430,15 @@ class QsaHostCache:
             torch.int8, cache.device,
         )
         self.alias = alias.view(torch.uint8)
-        self.dirty = torch.zeros(self.host.shape[0], device=cache.device, dtype=torch.bool)
+        from .qwen4_stage import MAPPING_TILE
+
+        # Slot stamps must survive arbitrary idle periods and advance on replay.
+        # A page stamp alone would also evict unchanged rows on every append.
+        tiles = (self.capacity + MAPPING_TILE - 1) // MAPPING_TILE
+        self.write_clock = torch.zeros(1, device=cache.device, dtype=torch.int64)
+        self.written = torch.zeros(self.host.shape[0], device=cache.device, dtype=torch.int64)
+        self.checked = torch.zeros((self.state.numel(), tiles), device=cache.device,
+                                   dtype=torch.int64)
         logger.info(
             "Qwen4 HiSparse bound %d pinned rows, %d hot and %d resident rows per request",
             self.host.shape[0] - 1, self.capacity, self.resident_size,
@@ -449,11 +461,10 @@ class QsaHostCache:
             # The final entry receives padded writes only.
             pages = (indices // self.page).long()
             self.version.index_add_(0, pages, torch.full_like(pages, self.version.numel()))
-        # New writes can replace speculative rows and recycled prefix pages.
-        # Invalidate matching physical slots across *all* request states.
-        self.dirty.index_fill_(0, indices, True)
-        self.mapped.masked_fill_(self.dirty[self.mapped], -1)
-        self.dirty.index_fill_(0, indices, False)
+        # No scan on writes. Inactive states must still observe this write on
+        # their next resolve, even after another request has reused the page.
+        self.write_clock.add_(1)
+        self.written.scatter_(0, indices.long(), self.write_clock.expand_as(indices))
 
     def decode(self, query, logical, ids, table, out, k_scale, v_scale):
         physical = self.resolve(query.shape[0], logical, ids, table)
@@ -471,6 +482,9 @@ class QsaHostCache:
         counts, copies = torch.empty_like(ids), torch.empty_like(ids)
         ops = torch.ops._C_cache_ops
         resident = self.resident_table(table) if self.resident_size else None
+        from .qwen4_stage import expire_active
+
+        expire_active(self.mapped, self.written, self.checked, self.write_clock, ids)
         ops.hisparse_resolve_residency(
             self.host, self.hot, self.table, logical, slots, self.mapped, self.lru,
             self.state, self.capacity, self.rows_per_request * _TOPK, None, None,

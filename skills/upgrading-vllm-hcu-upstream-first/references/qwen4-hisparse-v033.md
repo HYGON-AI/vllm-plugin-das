@@ -17,8 +17,11 @@
 
 * 层号从零开始，只选主模型的 `indexed_attention` 或旧名
   `qwen_sparse_attention` 层。其他层、草稿模型、
-  GDN 状态和压缩索引仍使用原路径。选中层通过独立写入操作更新主机 KV，
-  不允许融合预处理直接向单行设备描述符写入整页。
+  GDN 状态和压缩索引仍使用原路径。使用与显存基线相同的 E5M2 预处理。
+  当 `VLLM_HCU_QSA_FUSED_PREPARE=flash_attn` 且原生接口可用时，卸载层
+  直接写入完整的主机映射，镜像层写完整设备 KV 后再发布到主机。
+  禁用或缺少接口时沿用独立写入。两条路径都不得把单行设备描述符当作整页。
+  重新安装后首次启动会因预处理编译因子版本变化重新编译。
   原生 MTP 从主模型的 `num_hidden_layers` 开始编号。即使草稿模型层数不同，
   也按主模型配置划分层号。草稿 KV 可独立选择 `auto` 或 `bfloat16`，
   目标层仍要求 E5M2。
@@ -81,3 +84,42 @@ WorkspaceManager 预留一个共享缓冲区。页数按 `min(max_model_len, 262
 4. 运行 `test_qwen4_hisparse_mapping.py`、`test_qwen4_qsa.py`、
    `test_qwen4_mixed_prefill.py`、`test_qwen4_graph_dispatch.py`
    和 gfx936 上的 `test_qwen4_hisparse_hcu.py`。
+
+## 隔离数值差异
+
+在相同 wheel、权重、种子、请求顺序和形状下做以下对照。各轮先预热再重置前缀。
+保持 KV 精度、前缀策略、DMTP3 和 Reader 参数不变。禁用融合只设置
+`VLLM_HCU_QSA_FUSED_PREPARE=0`，不要关闭整个算子总控。
+
+| 组 | Prepare | 主 KV | Reader |
+| --- | --- | --- | --- |
+| A | FlashAttention 融合 | GPU | 整批 |
+| B | 独立 | GPU | 整批 |
+| C | FlashAttention 融合 | GPU | 与 D 相同的分段 |
+| D | FlashAttention 融合 | Host | 分段 |
+| E | 独立 | Host | 分段 |
+
+A/B 和 D/E 检查预处理，A/C 检查调用规模，C/D 检查映射和搬运。
+C 是算子对照，生产服务没有强制 GPU 分段的开关。
+`test_mixed_reader_separates_staging_from_batch_rounding` 同时调用三种
+Reader，要求同分段逐位一致，另行检查整批调用的舍入误差。
+端到端的 C 组需要额外的诊断插桩，不能把该单测当成整模型结果。
+记录主 Q、E5M2 KV 字节、索引 Q、压缩 K、逐行排序后的 TopK 集合、
+Attention 和 logits 的第一处分歧。长上下文 IFB 记录 4 层、8 层的
+首个分歧 token、完全相同的请求数、投机接受率、TTFT 和 TPOT，另测
+全量 164 道 HumanEval。保持输入相同，单独回放命中前缀和重用槽位的请求。
+
+## 失效开销
+
+每次写入更新物理槽的 64 位版本。请求再次参与解析时，检查对应热缓存，
+同一请求的多个草稿行只检查一次。每层每百万物理行比旧布尔标记多约
+6.68 MiB，另有每 512 个热槽 8 字节的检查时间戳和一个设备计数器。
+二级休眠后清空映射和时间戳，Graph 回放地址保持不变。
+
+在已安装对应 wheel 的空闲 gfx936 上执行
+`python benchmarks/kernels/benchmark_qwen4_hisparse.py --replays 50`。
+固定 32 个请求槽、8256 热行、4352 驻留行和每请求 4 个查询行，
+交叉测量 1、8、32 个活跃请求与 1、4、8 层。每项取五组图回放的中位数。
+单项分别测写入失效、延迟检查、驻留页表、热解析和重写行换入。
+`write_and_resolve` 覆盖从记录写入到完成换入，不包含模型的 KV 投影和
+Attention。分项计时使用不同命中状态，不能直接相加或外推为整模型 TPOT。

@@ -33,7 +33,9 @@ _FP8_ARCHES = {_E5M2: "gfx936", _E4M3: "gfx938"}
 _BF16_FUSED_MIN_ROWS = 512
 _DEFAULT_E5M2_PREPARE_DIR = "/jsyadmin/guanyu/qwen4-35b-a3b/new_kernel/qsa_prepare_fp8_e5m2"
 logger = logging.getLogger(__name__)
-_QSA_PREPARE_FACTOR = "VLLM_HCU_QSA_E5M2_PREPARE_ENABLED"
+# V1 traced the non-fused op on selected HiSparse layers even when the
+# provider was present on other layers. Do not load those mixed graphs.
+_QSA_PREPARE_FACTOR = "VLLM_HCU_QSA_E5M2_PREPARE_ENABLED_V2"
 
 
 def _uses_e5m2_prepare():
@@ -174,6 +176,24 @@ def _cache_views(kv_cache, head_size):
     return kv_cache.transpose(1, 2).split(head_size, dim=-1)
 
 
+def _write_views(host, cache, head_size):
+    if host is not None:
+        host.bind(cache)
+        if host.resident_size:
+            # Core allocates just one descriptor row per logical page.
+            return host.mapped_views()
+    return _cache_views(cache, head_size)
+
+
+def _after_write(host, cache, slots):
+    if host is None or not slots.numel():
+        return
+    if host.resident_size:
+        host.invalidate(slots)
+    else:
+        host.publish(cache, slots)
+
+
 def install():
     attention = qsa.Qwen4ExpQSAAttention
     impl = qsa.Qwen4ExpQSAFlashAttentionImpl
@@ -267,10 +287,6 @@ def install():
                     from .qwen4_host_cache import install_sleep_restore
 
                     install_sleep_restore()
-                # Fused prepare writes directly into the full device cache.
-                # Host-backed layers must publish through do_kv_cache_update.
-                self.use_fused_qsa_prepare = False
-                return
             e5m2_fused_prepare = (
                 _resolve_e5m2_prepare()
                 if kv_cache_dtype == _E5M2 and getattr(self, "use_fused_qsa_prepare", False)
@@ -313,7 +329,9 @@ def install():
         num_tokens = raw_metadata.num_actual_tokens
         raw_key_cache = self.raw_key_cache
         q = projected_q.new_empty(num_tokens, self.index_n_heads, self.index_head_dim)
-        key_cache, value_cache = _cache_views(attn.kv_cache, attn.head_dim)
+        host = getattr(attn.impl, "_hcu_hisparse", None)
+        key_cache, value_cache = _write_views(host, attn.kv_cache, attn.head_dim)
+        slots = slot_mapping[:num_tokens]
         main_outputs = e5m2_prepare(
             projected_q,
             raw_keys,
@@ -340,11 +358,12 @@ def install():
             main_eps=attn.q_norm.variance_epsilon,
             main_k_cache=key_cache,
             main_v_cache=value_cache,
-            main_slot_mapping=slot_mapping[:num_tokens],
+            main_slot_mapping=slots,
             main_k_scale=attn._k_scale,
             main_v_scale=attn._v_scale,
             main_gate_out=None if gate_out is None else gate_out[:num_tokens],
         )
+        _after_write(host, attn.kv_cache, slots)
         return q, main_outputs
 
     @wraps(select_tokens)
@@ -388,20 +407,12 @@ def install():
             return update_cache(self, layer, key, value, kv_cache, slot_mapping)
         if slot_mapping.numel():
             host = getattr(self, "_hcu_hisparse", None)
-            if host is not None and host.resident_size:
-                host.bind(kv_cache)
-                key_cache, value_cache = host.mapped_views()
-            else:
-                key_cache, value_cache = _cache_views(kv_cache, self.head_size)
+            key_cache, value_cache = _write_views(host, kv_cache, self.head_size)
             reshape_and_cache_e5m2(
                 key, value, key_cache, value_cache, slot_mapping,
                 layer._k_scale, layer._v_scale,
             )
-            if host is not None:
-                if host.resident_size:
-                    host.invalidate(slot_mapping)
-                else:
-                    host.publish(kv_cache, slot_mapping)
+            _after_write(host, kv_cache, slot_mapping)
 
     @wraps(run_attention)
     def attend(self, layer, query, key, value, kv_cache, attn_metadata, output,

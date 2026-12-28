@@ -111,6 +111,30 @@ def worker_seams(monkeypatch):
     assert all(getattr(owner, name) is original for owner, name, original in originals)
 
 
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.PIECEWISE])
+def test_hisparse_binds_before_first_graph_forward(worker_seams, mode):
+    layer = object.__new__(provider.qsa.Qwen4ExpQSAAttention)
+    host = Mock()
+    descriptor = torch.empty((3, 2, 1, 512), dtype=torch.uint8)
+    object.__setattr__(layer, "impl", SimpleNamespace(_hcu_hisparse=host))
+    object.__setattr__(layer, "kv_cache", descriptor)
+    config = SimpleNamespace(
+        additional_config={"hcu_qwen4_hisparse": {}},
+        compilation_config=SimpleNamespace(static_forward_context={"qsa": layer}),
+    )
+    manager = object.__new__(ModelCudaGraphManager)
+    manager.vllm_config = config
+    manager.cudagraph_mode = mode
+    manager.test_descs = [SimpleNamespace(cg_mode=CUDAGraphMode.PIECEWISE)]
+
+    def create(desc, warmup):
+        host.bind.assert_called_once_with(descriptor)
+        return lambda mode: None
+
+    CudaGraphManager.capture(manager, create)
+    host.bind.assert_called_once_with(descriptor)
+
+
 @pytest.fixture
 def call_reader(worker_seams, monkeypatch):
     monkeypatch.setenv("VLLM_HCU_QSA_PAD_G12", "1")

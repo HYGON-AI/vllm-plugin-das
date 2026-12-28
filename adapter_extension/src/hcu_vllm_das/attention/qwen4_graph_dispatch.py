@@ -48,6 +48,16 @@ def install(target_models, qsa_layer):
     @wraps(capture)
     def capture_target(self, create_forward_fn, progress_bar_desc="Capturing CUDA graphs"):
         config = getattr(self, "vllm_config", None)
+        if isinstance(self, ModelCudaGraphManager) and hisparse_options(config) is not None:
+            # A fused writer can be the very first cache access. Bind outside
+            # capture even with zero warmup passes, including PIECEWISE.
+            compilation = getattr(config, "compilation_config", None)
+            for layer in getattr(compilation, "static_forward_context", {}).values():
+                if isinstance(layer, qsa_layer):
+                    host = getattr(layer.impl, "_hcu_hisparse", None)
+                    cache = getattr(layer, "kv_cache", None)
+                    if host is not None and getattr(cache, "ndim", 0) == 4:
+                        host.bind(cache)
         model_architectures = getattr(getattr(config, "model_config", None), "architectures", None)
         cache_dtype = getattr(getattr(config, "cache_config", None), "cache_dtype", None)
         resolved_mode = getattr(self, "cudagraph_mode", None)
