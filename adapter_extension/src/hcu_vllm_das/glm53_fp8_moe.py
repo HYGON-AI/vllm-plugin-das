@@ -197,7 +197,9 @@ class Glm53MTP(CoreMTP):
         if local_config(vllm_config) is vllm_config:
             # Preserve Core's platform entry point for every unadmitted config.
             from vllm.models.deepseek_v32 import DeepseekV32MTP
-            return DeepseekV32MTP(vllm_config=vllm_config, prefix=prefix)
+            from .quantization.channel_w4a8 import single_decoder_config
+
+            return DeepseekV32MTP(vllm_config=single_decoder_config(vllm_config), prefix=prefix)
         return super().__new__(cls)
 
     def __init__(self,*,vllm_config,prefix=''):

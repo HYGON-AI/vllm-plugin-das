@@ -94,3 +94,50 @@ def test_ct_head_explicit_wrapped_scheme_has_priority():
         "lm_head": "language_model.lm_head",
     }))
     assert config.target_scheme_map["language_model.lm_head"] == "bf16"
+
+
+@pytest.mark.parametrize("variant", [
+    "decoder", "plain", "partial", "ignored", "native", "disabled", "multi",
+])
+def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant):
+    from hcu_vllm_das import environment
+
+    monkeypatch.setattr(environment, "optional_custom_ops_allowed", lambda: variant != "disabled")
+    quant = object.__new__(provider.ChannelW4A8Config)
+    packed = {
+        "format": "pack-quantized",
+        "weights": {"type": "int", "num_bits": 4, "strategy": "channel"},
+        "input_activations": {"type": "int", "num_bits": 8, "strategy": "token", "dynamic": True},
+    }
+    native = {"format": "int-quantized", "weights": {"type": "int", "num_bits": 8}}
+    quant.target_scheme_map = {"Linear": native}
+    quant.ignore = []
+    quant.packed_modules_mapping = {}
+    prefix = "model.layers.78.mlp.experts"
+    if variant != "plain":
+        rule = r"re:^model\.decoder\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)$"
+        if variant == "partial":
+            rule = rule.replace(r"\d+", "0")
+        quant.target_scheme_map[rule] = packed
+    if variant == "ignored":
+        quant.ignore = [prefix + ".1.down_proj"]
+    if variant == "native":
+        quant.target_scheme_map[prefix + ".1.up_proj"] = dict(native)
+    hf = SimpleNamespace(num_hidden_layers=78, num_nextn_predict_layers=2 if variant == "multi" else 1)
+    cfg = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf), quant_config=quant)
+    draft = provider.single_decoder_config(cfg)
+    if variant in ("disabled", "multi"):
+        assert draft is cfg
+        return
+    assert draft is not cfg
+    assert not hasattr(quant, "_draft_index")
+    layer = type("RoutedExperts", (), {})()
+    layer.moe_config = SimpleNamespace(num_logical_experts=2)
+    layer.ckpt_gate_proj_name = "gate_proj"
+    layer.ckpt_up_proj_name = "up_proj"
+    layer.ckpt_down_proj_name = "down_proj"
+    draft.quant_config._add_fused_moe_to_target_scheme_map()
+    assert "RoutedExperts" not in quant.target_scheme_map
+    resolve = draft.quant_config._draft_expert_scheme
+    assert resolve(layer, prefix) == (packed if variant == "decoder" else None)
+    assert resolve(layer, prefix.replace("78", "77")) is None

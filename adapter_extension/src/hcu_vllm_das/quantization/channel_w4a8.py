@@ -98,6 +98,29 @@ class ChannelW4A8Config(CompressedTensorsConfig):
                 if name in self.ignore and mapped[0] not in self.ignore:
                     self.ignore.append(mapped[0])
 
+    def _draft_expert_scheme(self, layer, prefix):
+        """Resolve a single decoder group without overriding native layer rules."""
+        index = getattr(self, "_draft_index", None)
+        if index is None or not ("." + prefix).endswith(f".model.layers.{index}.mlp.experts"):
+            return None
+        fallback = self.target_scheme_map.get("Linear")
+        if fallback is None or self.target_scheme_map.get("RoutedExperts") is not fallback:
+            return None
+        projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
+                       layer.ckpt_down_proj_name)
+        first = None
+        for expert in range(layer.moe_config.num_logical_experts):
+            for proj in projections:
+                suffix = f"{expert}.{proj}"
+                native = self.get_scheme_dict(layer, f"{prefix}.{suffix}")
+                if native is not fallback:
+                    return None
+                alias = self.get_scheme_dict(layer, f"model.decoder.mlp.experts.{suffix}")
+                if not _channel_int4(alias) or (first is not None and alias != first):
+                    return None
+                first = alias
+        return first
+
     def get_quant_method(self, layer, prefix):
         if isinstance(layer, RoutedExperts):
             self._add_fused_moe_to_target_scheme_map()
@@ -110,7 +133,31 @@ class ChannelW4A8Config(CompressedTensorsConfig):
             scheme = schemes[0]
             if _channel_int4(scheme) and all(item == scheme for item in schemes):
                 return channel_moe_method(scheme, layer.moe_config, prefix)
+            draft = self._draft_expert_scheme(layer, prefix)
+            if draft is not None:
+                return channel_moe_method(draft, layer.moe_config, prefix)
         return super().get_quant_method(layer, prefix)
+
+
+def single_decoder_config(config):
+    """Keep CT alias resolution local to the draft. No changes to the target."""
+    from copy import copy, deepcopy
+
+    from ..environment import optional_custom_ops_allowed
+
+    quant = getattr(config, "quant_config", None)
+    if not isinstance(quant, ChannelW4A8Config) or not optional_custom_ops_allowed():
+        return config
+    hf = config.model_config.hf_config
+    index = getattr(hf, "num_hidden_layers", None)
+    if (getattr(hf, "num_nextn_predict_layers", None) != 1
+            or type(index) is not int or index < 1):
+        return config
+    draft = copy(config)
+    draft.quant_config = copy(quant)
+    draft.quant_config.target_scheme_map = deepcopy(quant.target_scheme_map)
+    draft.quant_config._draft_index = index
+    return draft
 
 
 def channel_moe_method(scheme, moe, prefix):

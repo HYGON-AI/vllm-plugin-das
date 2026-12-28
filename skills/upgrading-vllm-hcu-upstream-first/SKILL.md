@@ -16,6 +16,21 @@ Record the driver and toolkit versions as evidence. Avoid exact version gates
 for allocator and cache sizing. Preserve explicit Core options and verify
 the master switch, default graph and long prompts on the installed packages.
 
+## Packed DSA checkpoints and MTP
+
+- Check the target and draft separately. Compare the safetensors names, dtypes
+  and physical order against the CT groups and the actual Core layer prefixes.
+  A packed target can carry either INT8 or packed INT4 draft experts.
+- Resolve single-decoder aliases through Core CT matching for every expert and
+  projection. Preserve ignored and explicitly mapped layers. Keep the mapping
+  local to the draft and check the custom-op switch.
+- For a BF16 Core indexer without a native scale, verify the INT8 row pairs
+  before grouping by child. Exercise scale-first, weight-first, intervening
+  modules and reload. Compare dequantized values against a high precision
+  reference using real shards.
+- Report loading, first forward, graph capture, generation and MTP acceptance
+  separately. A completed weight load alone does not qualify a topology.
+
 ## vLLM 0.36 release
 
 Start each new Plugin and Adapter change from the latest upstream `main`.

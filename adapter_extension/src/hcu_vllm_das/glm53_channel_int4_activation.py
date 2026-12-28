@@ -44,7 +44,7 @@ def activate(context):
 
         from vllm import envs
         from vllm.model_executor.layers import quantization as registry
-        from .quantization import glm53_channel_int4
+        from .quantization import glm53_channel_int4, indexer_weights
 
         factors = envs.environment_variables
         if QUANTIZATION in registry.QUANTIZATION_METHODS or FACTOR in factors:
@@ -52,6 +52,7 @@ def activate(context):
         digest = sha256()
         here = Path(__file__).resolve().parent
         for asset in (
+            "quantization/indexer_weights.py",
             "quantization/glm53_channel_int4.py", "quantization/ct_w4a8_schema.py",
             "qwen4/w4a8_policy.py", "models/hy_v4_flash/aiter_w4a8_moe.py",
             "models/hy_v4_flash/w4a8.py", "moe/aiter_fp8.py", "moe/int8_experts.py",
@@ -66,6 +67,7 @@ def activate(context):
         config = glm53_channel_int4.Glm53PackedConfig
         try:
             registry.register_quantization_config(QUANTIZATION)(config)
+            indexer_weights.install()
             factors[FACTOR] = compile_factor
             _publication = registry, factors, config, policy
             check_health()

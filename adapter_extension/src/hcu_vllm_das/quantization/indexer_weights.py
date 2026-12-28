@@ -32,3 +32,57 @@ def bf16_indexer_weights(
         yield key, (matrix.float() * factors.to(matrix.device, torch.float32)).bfloat16()
     if pending:
         raise ValueError(f"unpaired INT8 indexer tensors: {sorted(pending)}")
+
+
+def _bind_core_loader(owner):
+    """Keep the Core loader and post-load fusion for packed DSA checkpoints."""
+    from functools import wraps
+
+    from ..environment import optional_custom_ops_allowed
+
+    original = owner.load_weights
+    if getattr(original, "_hcu_indexer_int8", False):
+        return
+
+    @wraps(original)
+    def load_weights(self, weights):
+        cfg = getattr(getattr(self, "config", None), "quantization_config", None)
+        if (isinstance(cfg, dict) and cfg.get("quant_method") == "compressed-tensors"
+                and cfg.get("format") == "pack-quantized" and optional_custom_ops_allowed()
+                and _uses_bf16_indexer(self)):
+            weights = bf16_indexer_weights(weights)
+        return original(self, weights)
+
+    load_weights._hcu_indexer_int8 = True
+    owner.load_weights = load_weights
+
+
+def _uses_bf16_indexer(model):
+    """Defer to Core if any local indexer already owns a scale or non-BF16 weight."""
+    found = False
+    for name, layer in model.named_modules():
+        if name.endswith(".indexer.wk"):
+            if (getattr(layer, "weight_scale", None) is not None
+                    or getattr(getattr(layer, "weight", None), "dtype", None) != torch.bfloat16):
+                return False
+            found = True
+    return found
+
+
+def install():
+    """Both the backbone and standalone MTP reader own an independent weight stream."""
+    from hcu_adapter.infra import post_import
+
+    from ..environment import optional_custom_ops_allowed
+
+    if optional_custom_ops_allowed():
+        post_import.on_module_loaded(
+            "vllm.models.deepseek_v32.amd.model",
+            # Join before AutoWeightsLoader groups by child module. An intervening
+            # lm_head can split one channel pair across two backbone calls.
+            lambda module: _bind_core_loader(module.DeepseekV32ForCausalLM),
+        )
+        post_import.on_module_loaded(
+            "vllm.models.deepseek_v32.amd.mtp",
+            lambda module: _bind_core_loader(module.DeepseekV32MTP),
+        )
