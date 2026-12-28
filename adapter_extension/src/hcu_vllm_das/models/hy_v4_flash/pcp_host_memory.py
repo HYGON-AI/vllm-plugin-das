@@ -29,7 +29,12 @@ def _arena():
 
     source = Path(__file__).resolve().parents[2] / "csrc/hy4_pcp_arena.c"
     name = "_hy4_pcp_arena"
-    with tempfile.TemporaryDirectory(prefix="hy4-pcp-") as directory:
+    # A network-backed temp directory may retain a mapped .so until process
+    # exit (EBUSY or ENOTEMPTY). Only cleanup is best-effort. A failed build
+    # or import must still propagate to configure_worker().
+    with tempfile.TemporaryDirectory(
+        prefix="hy4-pcp-", ignore_cleanup_errors=True,
+    ) as directory:
         target = Path(directory) / (name + sysconfig.get_config_var("EXT_SUFFIX"))
         cc = shlex.split(sysconfig.get_config_var("CC") or "cc")
         subprocess.run(
@@ -55,6 +60,7 @@ def configure_worker():
         helper = _arena()
         helper.enable(True)
     except (ImportError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        _LOG.warning("Skipping HY4 arena reuse (%s)", type(exc).__name__)
+        _LOG.warning("Skipping HY4 arena reuse (%s): %s", type(exc).__name__, exc)
         return False
+    _LOG.info("HY4 worker arena reuse enabled")
     return True
