@@ -26,9 +26,10 @@ Both rotary paths require the original HIP method bound to the current rotary
 module. The gfx936 linear paths require both the quantization scheme and the
 linear method to accept prequantized inputs.
 
-The patches use function identity, so install plain class replacements after
-the vision patches and LayerNorm operator have loaded. Use `functools.wraps`
-for decorators installed earlier so the original function can be identified.
+Both MLP adapters forward positional and keyword arguments to an existing
+wrapper, including arguments supplied by a PyTorch pre-hook. This also
+applies when GELU fusion is disabled. For other modules, use `functools.wraps`
+for preinstalled decorators or install plain replacements after the patches.
 Install customizations before compilation or graph capture. If a binding
 changes later, start a fresh worker to rebuild compiled graphs and captures.
 Calling `torch.compile` again can reuse a graph with the old method binding.
@@ -77,3 +78,30 @@ both padding paths inactive.
 For ordinary padding, `VLLM_HCU_VISION_FC2_PADDING_AUDIT=1` compares the MLP
 output with unpadded prequantized FC2 on actual activations. Disable the audit
 for timed runs.
+
+## Optional LayerNorm build
+
+Use a clean checkout in the DTK gfx936 build environment with the target
+PyTorch installation. Set HIPCC if hipcc is outside /opt/dtk/bin. Run the
+following from the repository root before building the wheel.
+
+```sh
+python tools/build_vision_norm_quant.py
+python -m pip wheel . --no-build-isolation --no-deps -w dist
+python -m zipfile -l dist/vllm_hcu-*.whl | grep 'ops/_vision_norm_quant_gfx936.so'
+```
+
+Install this wheel in a fresh gfx936 runtime with the matching LightOp and
+PyTorch versions. Run from outside the checkout to exercise the installed
+package. Set SRC to the absolute checkout path.
+
+```sh
+python -c 'from vllm_hcu.ops.vision_layer_norm_quant import _library; _library()'
+site=$(python -c 'import pathlib, vllm_hcu; print(pathlib.Path(vllm_hcu.__file__).parents[1])')
+PYTHONPATH="$site:$SRC" python -m pytest --noconftest --import-mode=importlib -m hcu "$SRC"/tests/kernels/test_vision*.py
+```
+
+The library is optional. Without it the worker falls back to the original
+LayerNorm and native-only tests skip. A build intended to provide this
+optimization must pass the explicit library load check before running tests.
+Use a fresh build directory for each target to avoid packaging stale binaries.

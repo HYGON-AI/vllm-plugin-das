@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -95,6 +96,15 @@ def test_page_span_checked_before_any_subcall(runtime, monkeypatch, lead, suffix
     assert pages[0].size(0) == 65535
 
 
+class Launch:
+    def __init__(self, fn, kernel_hash=None):
+        self.run = fn
+        self.hash = kernel_hash
+
+    def __getitem__(self, grid):
+        return self.run
+
+
 @pytest.mark.parametrize("suffix,route", [(5, "grouped_4"), (129, "compact_8_fixed"),
                                           (2049, "compact_16")])
 def test_interleaved_pages_and_partial_group(runtime, monkeypatch, suffix, route):
@@ -103,13 +113,6 @@ def test_interleaved_pages_and_partial_group(runtime, monkeypatch, suffix, route
     args[6].block_table[2].fill_(7)
     native = sys.modules["flash_attn_2_cuda"]
     calls = []
-
-    class Launch:
-        def __init__(self, fn):
-            self.run = fn
-
-        def __getitem__(self, grid):
-            return self.run
 
     def group(cu, lens, table, pages, *rest, **kwargs):
         assert table.is_contiguous()
@@ -141,10 +144,45 @@ def test_interleaved_pages_and_partial_group(runtime, monkeypatch, suffix, route
     assert calls == [(2, 1), {5: (2, 4), 129: "fixed", 2049: "varlen"}[suffix]]
 
 
+def test_pack_only_falls_back_for_qualified_pure_prompt_misses(runtime, monkeypatch):
+    compact = load_provider(monkeypatch, "attention.compact_prefill")
+    binary, fallback = Mock(), Mock()
+    monkeypatch.setattr(compact, "_pack", Launch(binary, compact._PACK_ABI))
+    monkeypatch.setitem(sys.modules, "vllm_hcu.ops.qwen_prompt_pack",
+                        SimpleNamespace(pack_prompt={(17, 2, 1): fallback}))
+    _, _, _, k, v, _, meta, _ = _batch(runtime, 129, lead=0)
+    p = dict(k=k.transpose(1, 2), v=v.transpose(1, 2), seqused_k=meta.seq_lens,
+             block_table=meta.block_table, cu_seqlens_q=meta.query_start_loc)
+    ck, cq = torch.empty((2, 2), dtype=torch.int32).unbind()
+
+    def launch(lead=0):
+        compact._pack_kv(p, None, None, ck, cq, lead, 8, 129)
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    launch()
+    binary.assert_called_once()
+    binary.side_effect = ValueError("bad launch")
+    with pytest.raises(ValueError, match="bad launch"):
+        launch()
+    binary.side_effect = compact.BinaryUnavailable()
+    with pytest.raises(compact.BinaryUnavailable):
+        launch(lead=1)
+    compact._pack.hash = "unknown"
+    with pytest.raises(compact.BinaryUnavailable):
+        launch()
+    compact._pack.hash = compact._PACK_ABI
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    with pytest.raises(compact.BinaryUnavailable):
+        launch()
+    fallback.assert_not_called()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    launch()
+    assert len(binary.call_args.args) == 20
+    fallback.assert_called_once_with(*binary.call_args.args, num_warps=4)
+
+
 @pytest.mark.parametrize("live", [129, 4095])
 def test_compact_varlen_clears_masked_tile_after_prompt_pack(runtime, monkeypatch, live):
-    from vllm_hcu.gfx936_fusions.attention.prompt_pack import _PromptPack
-
     args = _batch(runtime, 129, device="cpu", lead=0)
     args[6].seq_lens.fill_(live)  # The builder recorded a 4096-token upper bound.
     compact = load_provider(monkeypatch, "attention.compact_prefill")
@@ -170,7 +208,7 @@ def test_compact_varlen_clears_masked_tile_after_prompt_pack(runtime, monkeypatc
     grid = (512, 2, 1)
     source = SimpleNamespace(pack_prompt={grid: pack})
     monkeypatch.setitem(sys.modules, "vllm_hcu.ops.qwen_prompt_pack", source)
-    monkeypatch.setattr(compact, "_pack", _PromptPack({grid: miss}, missing))
+    monkeypatch.setattr(compact, "_pack", Launch(miss, compact._PACK_ABI))
     monkeypatch.setattr(compact.native, "varlen_fwd", varlen)
     args[5].zero_()
     assert runtime.backend._gfx936_prefill(*args)

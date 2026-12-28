@@ -7,6 +7,15 @@ import pytest
 import torch
 
 
+@pytest.fixture(autouse=True)
+def require_gfx936():
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("requires HCU")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx936":
+        pytest.skip("requires gfx936")
+
+
 @pytest.mark.hcu
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("blocks,route", [
@@ -14,12 +23,6 @@ import torch
 ])
 @torch.inference_mode()
 def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, route):
-    if not torch.cuda.is_available() or not torch.version.hip:
-        pytest.skip("requires HCU")
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx936":
-        pytest.skip("requires gfx936")
-
     from vllm_hcu.gfx936_fusions import aot
     from vllm_hcu.gfx936_fusions.attention import compact_prefill, dispatch
     from vllm_hcu.v1.attention import kv_cache_layout
@@ -40,16 +43,13 @@ def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, route):
     dispatch.install_hcu_metadata(backend)
     routes, packed = [], []
     monkeypatch.setattr(dispatch, "record", lambda cell, name, n: routes.append(name))
-    pack = compact_prefill._pack
+    pack = compact_prefill._pack_kv
 
-    class CapturePack:
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                pack[grid](*args, **kwargs)
-                packed.append(args[5:7])
-            return launch
+    def capture(p, kbuf, vbuf, *args):
+        pack(p, kbuf, vbuf, *args)
+        packed.append((kbuf, vbuf))
 
-    monkeypatch.setattr(compact_prefill, "_pack", CapturePack())
+    monkeypatch.setattr(compact_prefill, "_pack_kv", capture)
     torch.manual_seed(705)
     tokens, live = 129, 3 * batch
     query = (torch.randn(batch * tokens, 16, 256, device="cuda") * 0.3).bfloat16()
@@ -115,3 +115,36 @@ def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, route):
         else:
             assert not packed
         torch.testing.assert_close(output.float(), reference.float(), atol=0.003, rtol=0.04)
+
+
+@pytest.mark.hcu
+@torch.inference_mode()
+def test_prompt_pack_cache_miss_uses_live_lengths(monkeypatch):
+    from vllm_hcu.gfx936_fusions.attention import compact_prefill as compact
+
+    class Missing:
+        hash = compact._PACK_ABI
+
+        def __getitem__(self, grid):
+            raise compact.BinaryUnavailable("_pack")
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(compact, "_pack", Missing())
+    lengths = torch.tensor([3, 65, 129], dtype=torch.int32, device="cuda")
+    cu = torch.tensor([0, 2, 7, 136], dtype=torch.int32, device="cuda")
+    table = torch.tensor([[5, 0, 0], [3, 2, 0], [0, 4, 1]], dtype=torch.int32, device="cuda")
+    cache = torch.randn(6, 2, 2, 64, 256, device="cuda").to(torch.float8_e5m2)
+    k, v = cache.unbind(1)
+    ck, cq = torch.empty((2, 4), device="cuda", dtype=torch.int32)
+    out = torch.full((2, 256, 2, 256), float("nan"), device="cuda", dtype=torch.bfloat16)
+    p = dict(k=k, v=v, seqused_k=lengths, block_table=table, cu_seqlens_q=cu)
+    with pytest.raises(compact.BinaryUnavailable):
+        compact._pack_kv(p, *out.unbind(), ck, cq, lead=1, rows=8, max_k=129)
+    compact._pack_kv(p, *out.unbind(), ck, cq, lead=0, rows=8, max_k=129)
+    assert ck.tolist() == [0, 3, 68, 197]
+    assert torch.equal(cq, cu)
+    for actual, source in zip(out, (k, v)):
+        pages = source.float()[table.long()].transpose(2, 3).flatten(1, 2)
+        expected = torch.cat([pages[i, :n] for i, n in enumerate([3, 65, 129])])
+        torch.testing.assert_close(actual[:197].float(), expected, atol=0, rtol=0)
+        assert actual[197:].isnan().all()

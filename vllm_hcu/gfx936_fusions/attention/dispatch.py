@@ -13,9 +13,21 @@ from vllm_hcu.platforms import envs as henvs
 from .._hash import sha256_file
 from ..aot import BinaryUnavailable
 from ..model import _Audit, eager
-from .contracts import text_class
 
 _POLICY_PATH = Path(__file__).resolve().parents[1] / "policy" / "attention.json"
+
+
+def _text_class(lengths, max_q):
+    """Return the number of leading singleton queries and the tuning cell."""
+    b = len(lengths)
+    if not b or min(lengths) < 1 or max(lengths) != max_q or max_q <= 1:
+        return 0, None
+    lead = next((i for i, length in enumerate(lengths) if length != 1), b)
+    if not lead:
+        return lead, "prompt_single" if b == 1 else "prompt_batch"
+    cohort = "one" if b - lead == 1 else "few" if lead * 2 >= b else "many"
+    size = "short" if max_q <= 64 else "medium" if max_q <= 2048 else "long"
+    return lead, f"extend_{cohort}_{size}"
 
 
 def install_hcu_metadata(module):
@@ -36,7 +48,7 @@ def install_hcu_metadata(module):
             return meta
         starts = cu[:n+1].tolist()
         lengths = tuple(b-a for a,b in zip(starts,starts[1:]))
-        lead, cell = text_class(lengths, meta.max_query_len)
+        lead, cell = _text_class(lengths, meta.max_query_len)
         if cell is None or starts[0] != 0 or starts[-1] != meta.num_actual_tokens:
             return meta
         upper = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)

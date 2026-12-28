@@ -4,14 +4,13 @@ import torch
 import triton
 from triton.language import constexpr
 
-from ..aot import binary_kernel
-from .prompt_pack import with_prompt_fallback
+from ..aot import BinaryUnavailable, binary_kernel
 
 _VARLEN_TILE = 256
+_PACK_ABI = "4a6bb4d26ea42bd5a53705edd351d13aea3a6f18a0b8497552cc3a54c85d31f0"
 
 
-@with_prompt_fallback
-@binary_kernel("4a6bb4d26ea42bd5a53705edd351d13aea3a6f18a0b8497552cc3a54c85d31f0")
+@binary_kernel(_PACK_ABI)
 def _pack(K, V, LENGTH, TAB, CU, KBUF, VBUF, CK, CQ,
           LEAD, B, KP: constexpr, VP: constexpr, KH: constexpr, VH: constexpr,
           KT: constexpr, VT: constexpr, TS: constexpr,
@@ -19,8 +18,31 @@ def _pack(K, V, LENGTH, TAB, CU, KBUF, VBUF, CK, CQ,
     ...
 
 
+def _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k):
+    k, v, table = p["k"], p["v"], p["block_table"]
+    n = ck.numel() - 1
+    grid = (triton.cdiv(max_k, rows), 2, n)
+    args = (
+        k.view(torch.uint8), v.view(torch.uint8), p["seqused_k"], table,
+        p["cu_seqlens_q"], kbuf, vbuf, ck, cq, lead, n, k.stride(0), v.stride(0),
+        k.stride(1), v.stride(1), k.stride(2), v.stride(2), table.stride(0),
+        rows, triton.next_power_of_2(n),
+    )
+    try:
+        _pack[grid](*args, num_warps=4)
+    except BinaryUnavailable:
+        # The source kernel supports only pure prompts with this page layout.
+        from vllm_hcu.platforms.envs import custom_ops_enabled
+
+        if lead or getattr(_pack, "hash", None) != _PACK_ABI or not custom_ops_enabled():
+            raise
+        from vllm_hcu.ops.qwen_prompt_pack import pack_prompt
+
+        pack_prompt[grid](*args, num_warps=4)
+
+
 def compact(p, lead, rows, capacity, max_k, fixed, pa_pages):
-    q,k,v = (p[n] for n in ("q","k","v"))
+    q = p["q"]
     n = p["cu_seqlens_q"].numel()-1-lead
     out = p["out"]
     scale = p["softmax_scale"]
@@ -30,11 +52,7 @@ def compact(p, lead, rows, capacity, max_k, fixed, pa_pages):
     buf = torch.empty((2,cap,2,256),device=q.device,dtype=torch.bfloat16)
     kbuf,vbuf = buf.unbind(0)
     ck,cq = torch.empty((2,n+1),device=q.device,dtype=torch.int32).unbind(0)
-    _pack[(triton.cdiv(max_k,rows),2,n)](
-        k.view(torch.uint8),v.view(torch.uint8),p["seqused_k"],p["block_table"],
-        p["cu_seqlens_q"],kbuf,vbuf,ck,cq,lead,n,k.stride(0),v.stride(0),
-        k.stride(1),v.stride(1),k.stride(2),v.stride(2),p["block_table"].stride(0),
-        rows,triton.next_power_of_2(n),num_warps=4)
+    _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k)
     if lead:
         # _pack uses the original strides. Only native PA needs virtual pages.
         pa_key, pa_value, pa_table = pa_pages
