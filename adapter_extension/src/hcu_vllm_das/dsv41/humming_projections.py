@@ -133,7 +133,10 @@ def _targets(dec, index):
     mlp = getattr(getattr(dec, "ffn", None), "shared_experts", None)
     attn = getattr(dec, "attn", None)
     yield "gate_up", getattr(mlp, "gate_up_proj", None)
-    yield "down", getattr(mlp, "down_proj", None)
+    # Only the bound INT8 forward consumes Down via apply_prequantized.
+    fused = getattr(mlp, "_hcu_shared_int8_forward", None)
+    if fused is not None and getattr(mlp, "forward", None) is fused:
+        yield "down", getattr(mlp, "down_proj", None)
     yield "wo_b", getattr(attn, "wo_b", None)
     if index in (2, 8, 14):
         yield "indexer", getattr(getattr(attn, "indexer", None), "wq_b", None)

@@ -70,12 +70,15 @@ def bind_shared_expert(config, moe):
     try:
         from lightop import fuse_silu_mul_clamp_quant
     except ImportError:
+        fuse_silu_mul_clamp_quant = None
+    if not callable(fuse_silu_mul_clamp_quant):
         _LOG.warning_once('Shared expert INT8 fusion skipped because LightOp clamp quantization is unavailable')
         return
     # Keep the original fusion limit unless a bound Humming Down opts in.
     max_rows = 4096 if pcp == 8 else 256
     mlp.forward = partial(_forward, mlp, mlp.forward, fuse_silu_mul_clamp_quant,
                           max_rows=max_rows)
+    mlp._hcu_shared_int8_forward = mlp.forward
     if pcp == 8:
         # Avoid HIP event handoffs between the shared INT8 GEMMs and the
         # routed experts. Core still runs and combines the shared expert.

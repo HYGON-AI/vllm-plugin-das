@@ -45,6 +45,74 @@ def test_modes(monkeypatch):
     assert h.mode("MEGAMOE") == "native"
 
 
+@pytest.fixture
+def target_ep(config, monkeypatch):
+    config.kernel_config = NS(moe_backend="deep_gemm")
+    group = NS(world_size=8, cpu_group=object())
+    monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_ep_group=lambda: group))
+
+    def gather(out, local, *, group):
+        assert not torch.is_inference_mode_enabled()
+        out[:] = [local] * 8
+
+    spy = Mock(side_effect=gather)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", spy)
+    return spy
+
+
+@pytest.mark.parametrize("master,override", [("auto", "humming"), ("humming", "native")])
+def test_strict_megamoe_rejects_ordinary_backend(config, monkeypatch, target_ep, master, override):
+    monkeypatch.setenv("HCU_DSV41_HUMMING", master)
+    monkeypatch.setenv("HCU_DSV41_HUMMING_MEGAMOE", override)
+    monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", "native")
+    with torch.inference_mode(), pytest.raises(
+        RuntimeError, match="requires moe_backend=deep_gemm_mega_moe, got moe_backend=deep_gemm$"
+    ):
+        h.validate_megamoe_backend(config)
+    target_ep.assert_called_once()
+
+
+@pytest.mark.parametrize("master,override,allowed,backend", [
+    ("auto", "auto", True, "deep_gemm"),
+    ("auto", "native", True, "deep_gemm"),
+    ("native", "humming", True, "deep_gemm"),
+    ("humming", "humming", False, "deep_gemm"),
+    ("auto", "humming", True, "deep_gemm_mega_moe"),
+])
+def test_megamoe_backend_allowed(config, monkeypatch, target_ep, master, override, allowed, backend):
+    config.kernel_config.moe_backend = backend
+    monkeypatch.setenv("HCU_DSV41_HUMMING", master)
+    monkeypatch.setenv("HCU_DSV41_HUMMING_MEGAMOE", override)
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.environment",
+                        NS(optional_custom_ops_allowed=lambda: allowed))
+    h.validate_megamoe_backend(config)
+    target_ep.assert_called_once()
+
+
+@pytest.mark.parametrize("pcp", [1, 4])
+def test_megamoe_backend_excludes_non_pcp8_and_draft(config, monkeypatch, target_ep, pcp):
+    config.parallel_config.prefill_context_parallel_size = pcp
+    if pcp == 1:
+        config.additional_config = {"_hcu_dsv41_pcp_dspark_draft": {"pcp_size": 8}}
+    monkeypatch.setenv("HCU_DSV41_HUMMING", "humming")
+    h.validate_megamoe_backend(config)
+    target_ep.assert_not_called()
+
+
+@pytest.mark.parametrize("peer,match", [
+    (("deep_gemm", "invalid mode"), "EP rank 5: invalid mode"),
+    (("deep_gemm_mega_moe", None), "moe_backend differs"),
+])
+def test_megamoe_backend_peer_error(config, target_ep, peer, match):
+    def gather(out, local, *, group):
+        out[:] = [local] * 8
+        out[5] = peer
+
+    target_ep.side_effect = gather
+    with pytest.raises(RuntimeError, match=match):
+        h.validate_megamoe_backend(config)
+
+
 def test_native_skips_probe(monkeypatch):
     monkeypatch.setenv("HCU_DSV41_HUMMING", "native")
     monkeypatch.setattr(h, "probe", lambda *_: pytest.fail("must not probe"))
@@ -199,7 +267,9 @@ def finalized_model(config, monkeypatch):
         dec.attn.wq_b = linear()
         dec.attn.wo_b = linear()
         dec.attn.indexer = NS(wq_b=linear())
-        dec.ffn = NS(shared_experts=NS(gate_up_proj=linear(), down_proj=linear()))
+        fused = Mock()
+        dec.ffn = NS(shared_experts=NS(gate_up_proj=linear(), down_proj=linear(),
+                                       forward=fused, _hcu_shared_int8_forward=fused))
     return core
 
 
@@ -219,6 +289,29 @@ def test_hooks_only_full_batch(config, monkeypatch, wqb, finalized_model):
     per_layer = 4 if wqb == "run" else 3
     assert counts == [per_layer + (i in (2, 8, 14)) for i in range(20)] + [0] * 20
     assert sum(counts) == (83 if wqb == "run" else 63)
+
+
+@pytest.mark.parametrize("selection", ["auto", "humming"])
+@pytest.mark.parametrize("binding", ["skipped", "replaced", "bound"])
+def test_down_packs_only_for_bound_fusion(config, monkeypatch, finalized_model, selection, binding):
+    monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", selection)
+    for dec in finalized_model.layers:
+        mlp = dec.ffn.shared_experts
+        mlp.down_proj.weight.fill_(7)
+        if binding == "skipped":
+            del mlp._hcu_shared_int8_forward
+        elif binding == "replaced":
+            mlp.forward = Mock()
+    pack, gemm = h.probe_projections()
+    spy = Mock(wraps=pack)
+    monkeypatch.setattr(h, "probe_projections", lambda: (spy, gemm))
+    proj.bind_projections(finalized_model, config)
+    down_count = 20 if binding == "bound" else 0
+    assert sum(call.args[0][0, 0].item() == 7 for call in spy.call_args_list) == down_count
+    assert spy.call_count == 63 + down_count
+    for i, dec in enumerate(finalized_model.layers):
+        method = dec.ffn.shared_experts.down_proj.quant_method
+        assert ("apply_prequantized" in vars(method)) == (i < down_count)
 
 
 @pytest.mark.parametrize("name", ["wq_b", "wo_b"])

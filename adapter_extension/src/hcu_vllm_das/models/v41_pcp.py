@@ -275,6 +275,7 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         return super().get_model_state_cls()
 
     def __init__(self, *, vllm_config, prefix=''):
+        from ..quantization.ct_w4a8 import HcuDSV41CTW4A8Config
         from ..v41_pcp_activation import pcp_enabled_for, registration_is_auto_only
 
         self._hcu_pcp_config = vllm_config
@@ -282,6 +283,10 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         uses_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         pcp_enabled = uses_pcp and pcp_enabled_for(vllm_config)
         quant = getattr(vllm_config, "quant_config", None)
+        if isinstance(quant, HcuDSV41CTW4A8Config):
+            from ..dsv41.humming_backend import validate_megamoe_backend
+
+            validate_megamoe_backend(vllm_config)
         self._hcu_int4_engram = getattr(quant, "engram_embed_int4", False) is True
         if self._hcu_int4_engram and not (pcp_enabled or use_host_target(vllm_config)):
             raise ValueError("INT4 Engram requires HCU PCP or the private host Engram route")
@@ -337,8 +342,6 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         from ..dspark_ll import install_model_entry_reset
         install_model_entry_reset(self, vllm_config, 384)
         self._hcu_int8_lm_head = False
-        from ..quantization.ct_w4a8 import HcuDSV41CTW4A8Config
-
         quant_config = vllm_config.quant_config
         if isinstance(quant_config, HcuDSV41CTW4A8Config):
             from ..moe.ct_w4a8_overlap import bind_shared_overlap

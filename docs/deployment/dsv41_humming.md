@@ -53,6 +53,7 @@ export HCU_DSV41_HUMMING_MEGAMOE=auto
 
 ## 适用条件与回退边界
 
+- PCP8 W4A8 目标模型在构造各层前通过 EP 的 CPU 组核对后端。全局设为 `humming`，或全局为 `auto` 且 `HCU_DSV41_HUMMING_MEGAMOE=humming` 时，必须设置 `moe_backend=deep_gemm_mega_moe`。若使用普通 `deep_gemm`，所有进程都会报告所需后端和实际后端。MegaMoE 生效模式为 `auto` 或 `native` 时仍可使用普通 DeepGEMM。该检查不影响 PCP1 的 DSpark 草稿模型。
 - 本次覆盖 1214 Channel INT4 W4A8 的 Eager、TP1、PCP8、LayerSplit Mooncake 生产端，目标硬件为 gfx938、64 CU。加载前检查 Python 接口和 HIP 动态库符号。原生 DeepGEMM 仍为必需依赖。
 - 五个 W8A8 投影在 40 层中仅注册完整批次的前 20 层，Indexer 覆盖第 2、8、14 层。仅无缓存前缀的完整 Prefill 请求可用。即使指定 humming，未达行数下限、分块未完成、回放、捕图及输入不匹配时仍调用原实现。打包副本最多额外占用约 2290 MiB/卡，请留意 KV 容量。
 - MegaMoE 针对 EP8、448 个物理专家、Top-6、hidden 5120、intermediate 2304。8 卡先通过 CPU 组交换能力检查结果，随后在提交权重前再次统一检查打包结果。自动模式下，可恢复的打包失败使该层全组回退到 DeepGEMM。遇到未预期的校验异常（如 AssertionError、AttributeError），全组在投票后统一报错。保留框架路由、共享专家、外层缩放及 DSpark。Humming 使用容量 4096 的 PrefillPlan，空行也参与集合通信。
@@ -84,7 +85,9 @@ export HCU_DSV41_HUMMING_MEGAMOE=auto
 | 共享专家 Down | 1024 | 2304 | INT8 和形状为 (M, 1) 的 FP32 缩放系数 |
 | Indexer WQ-B | 2048 | 1280 | BF16 |
 
-Down 还依赖共享专家的融合 SwiGLU 预量化路径。PCP8 分片不均时，本卡行数可能超过 4096。仅当 Down 已成功绑定 Humming 且当前批次满足完整、无缓存前缀的预填充条件时，才允许该路径超过 4096 行。未绑定、捕图或其他不满足条件的超长批次仍调用原始 MLP。这个判断不改变 MegaMoE 的容量。
+Down 只在共享专家已绑定融合 SwiGLU 预量化且该入口仍生效时打包。设置 `HCU_DSV41_SHARED_EXPERT_INT8_FUSION=0`、缺少 LightOp 融合算子或绑定被跳过时，`auto` 和 `humming` 均跳过 Down，其他投影独立判断。按 20 层 INT8 权重形状估算，每卡可少保留 20 × 2304 × 5120 字节，即 225 MiB 打包副本。
+
+PCP8 分片不均时，本卡行数可能超过 4096。仅当 Down 已成功绑定 Humming 且当前批次满足完整、无缓存前缀的预填充条件时，才允许该路径超过 4096 行。未绑定、捕图或其他不满足条件的超长批次仍调用原始 MLP。这个判断不改变 MegaMoE 的容量。
 
 WO-B 和 Gate+Up 在 1537 至 1792 行（含两端）保留原生路径，单卡抽测时两种 Humming 调度在这个区间内都较慢。无需将行数填充到 2 的幂。主 WQ-B 使用 Humming 自动调度。其余投影在满足条件且 M ≤ 1152 时使用自动调度，超过 1152 行后，Gate+Up 使用调度 35，其他三项使用调度 34。首次命中日志记录实际 M。行数判断仅影响这五个投影，MegaMoE 的选择逻辑独立。
 
@@ -97,6 +100,7 @@ PYTHONPATH="$PWD/adapter_extension/src:$PYTHONPATH" PYTEST_DISABLE_PLUGIN_AUTOLO
 python3 -B -m pytest -q --noconftest -p no:cacheprovider \
   tests/vllm033/test_humming_backend.py tests/vllm033/test_humming_megamoe_cpu.py \
   tests/vllm033/test_prefill_bindings.py tests/vllm033/test_prefill_humming_wqb.py \
+  tests/vllm033/test_shared_act_quant_dispatch.py::test_humming_down_skips_unbound_fusion \
   tests/vllm033/test_shared_act_quant_dispatch.py::test_humming_down_from_shared_forward \
   tests/vllm033/test_shared_act_quant_dispatch.py::test_shared_int8_row_gate \
   tests/vllm033/test_shared_act_quant_dispatch.py::test_shared_int8_binding_preserves_existing_scope

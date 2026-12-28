@@ -25,6 +25,35 @@ def mode(group):
     return value
 
 
+def validate_megamoe_backend(cfg):
+    """Check the W4A8 target before vLLM selects separate MoE constructors."""
+    # A DSpark draft has PCP1 attention even when it shares the target EP8.
+    if cfg.parallel_config.prefill_context_parallel_size != 8:
+        return
+    from vllm.distributed import get_ep_group
+
+    ep = get_ep_group()
+    # All ranks participate, including native and ordinary DeepGEMM workers.
+    # Otherwise a local configuration error can strand peers in weight loading.
+    error = None
+    actual = None
+    try:
+        actual = cfg.kernel_config.moe_backend
+        if mode("MEGAMOE") == "humming" and actual != "deep_gemm_mega_moe":
+            error = ("Humming MegaMoE requires moe_backend=deep_gemm_mega_moe, "
+                     f"got moe_backend={actual}")
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    votes = [None] * ep.world_size
+    with torch.inference_mode(False):
+        torch.distributed.all_gather_object(votes, (actual, error), group=ep.cpu_group)
+    for rank, (_, reason) in enumerate(votes):
+        if reason:
+            raise RuntimeError(f"EP rank {rank}: {reason}")
+    if len({backend for backend, _ in votes}) != 1:
+        raise RuntimeError(f"moe_backend differs across EP ranks: {votes}")
+
+
 def unsupported(cfg, device):
     from ..dsa_prefill_pages import is_layer_split_mooncake_producer
 
