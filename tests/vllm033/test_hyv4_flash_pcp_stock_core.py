@@ -57,17 +57,14 @@ def test_stock_abi_and_scoped_factories():
     assert not hasattr(write.PCPManager, "init_cache_write")
 
 
-def test_dispatch_admission_does_not_capture_decoder(monkeypatch):
+def test_dispatch_admission_does_not_capture_decoder():
     config = configuration(1, 8)
-    monkeypatch.setenv("HCU_HY4_FLASH_EXPERIMENTAL_PCP", "1")
-    monkeypatch.delenv("HCU_HY4_FLASH_EXPERIMENTAL_PCP_EP_HT", raising=False)
     assert runtime.use_plugin_runner(config)
     config.parallel_config.prefill_context_parallel_size = 1
     assert not runtime.use_plugin_runner(config)
     config.parallel_config.prefill_context_parallel_size = 8
     config.model_config.hf_text_config.model_type = "other"
     assert not runtime.use_plugin_runner(config)
-    monkeypatch.delenv("HCU_HY4_FLASH_EXPERIMENTAL_PCP")
     assert not runtime.use_plugin_runner(NS())
 
 
@@ -199,25 +196,13 @@ def test_planner_accepts_plugin_indexpool_source():
     assert planner._ABI[indexpool_cache.__name__] == digest
 
 
-def test_worker_checks_single_installation(monkeypatch, capsys):
-    import json
-    import os
-    from pathlib import Path
-
-    monkeypatch.setenv("HCU_HY4_FLASH_REQUIRE_STOCK_CORE", "1")
+def test_worker_checks_single_installation(monkeypatch, tmp_path):
     runtime.check_stock_worker()
-    line = next(
-        s for s in capsys.readouterr().out.splitlines()
-        if s.startswith("HY4_FLASH_SOURCES ")
-    )
-    proof = json.loads(line.split(" ", 1)[1])
-    assert proof["pid"] == os.getpid()
-    paths = proof["origins"]
-    location = Path(paths["vllm"]).parent
-    assert Path(paths["vllm.v1.worker.gpu.model_runner"]) == (
-        location / "v1/worker/gpu/model_runner.py"
-    )
-    assert Path(paths[runtime.__name__]).is_relative_to(Path(paths["hcu_vllm_das"]).parent)
-    monkeypatch.setattr(runtime, "native_global_write", lambda: True)
-    with pytest.raises(RuntimeError, match="Expected stock vLLM"):
+    monkeypatch.setattr(core, "__file__", str(tmp_path / "model_runner.py"))
+    with pytest.raises(RuntimeError, match="outside"):
         runtime.check_stock_worker()
+
+
+def test_dispatch_preserves_core_global_write(monkeypatch):
+    monkeypatch.setattr(runtime, "native_global_write", lambda: True)
+    assert not runtime.use_plugin_runner(configuration(1, 8))
