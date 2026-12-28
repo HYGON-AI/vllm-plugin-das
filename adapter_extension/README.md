@@ -61,8 +61,11 @@ library and all five exports without running any kernels.
 python3 -c 'from hcu_vllm_das.parallel.glm54_decode import library_path; print(library_path())'
 ```
 
-Decode loads only this package-local library. Rebuild after HIP source or
-toolchain changes. Serving never compiles the library or searches the launch
+The same build includes GLM54 IPC ABI 1 for online Graph. The release check
+loads ep4.so, ep8.so, ep12.so and ep16.so in a fresh environment and checks
+their exports, compiled widths and arena sizes. Install this wheel before
+upgrading the Adapter. Eager Decode only needs the FP8 library. Serving loads
+package-local binaries without compiling kernels or searching the launch
 directory. C4 Prefill retains its separate build procedure.
 
 ## DeepSeek V4.1 prefill defaults
