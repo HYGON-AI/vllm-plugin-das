@@ -7,6 +7,23 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+### Local FlashAttention and batch invariance
+
+Keep `FA_BATCH_INVARIANCE_ENABLE` unset in normal service recipes, benchmarks
+and default G5. Use a fresh process for each comparison. For an explicit
+`VLLM_BATCH_INVARIANT=1` run, check that the local FA provider sees
+`FA_BATCH_INVARIANCE_ENABLE=1` before import. Respect an explicit zero and
+the custom-ops master switch. If another import already loaded FA with the
+flag off, restart the consistency run with both variables set before launch.
+Never mutate a loaded module to change its capability.
+
+Run `VLLM036_HCU_TEST=1 python -m pytest -q tests/vllm036/test_flash_batch_invariance_hcu.py`.
+The child sets the FA flag for this test only. Compare the same decode request
+alone and with prefill, on BHSD and BSHD, in eager and changed-input graph
+replay. Check BF16 plus the card's native FP8 KV format. Keep graph gathers
+within the DTK 16,384-token allocation. Report byte equality separately from
+FP32 tolerance, generated token equality and top-5 logprob comparisons.
+
 ### E5M2 graph parity
 
 For a 16K table with 256 columns, run the installed Plugin on gfx936 or gfx928:

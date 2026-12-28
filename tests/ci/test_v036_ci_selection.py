@@ -129,6 +129,7 @@ class SelectionTests(unittest.TestCase):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v036_ci import test_files
         devices = ('tests/vllm036/test_flash_attention_hcu.py',
+                   'tests/vllm036/test_flash_batch_invariance_hcu.py',
                    'tests/vllm036/test_paged_attention_hcu.py',
                    'tests/vllm036/test_dense_varlen_hcu.py')
         unit = 'tests/vllm036/test_paged_attention.py'

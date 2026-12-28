@@ -532,6 +532,27 @@ def test_backend_selects_fa2_dual_layout_and_64_token_pages(monkeypatch):
     assert flash.HcuFlashAttentionBackend.supports_batch_invariance() is False
 
 
+def test_batch_invariance_requires_active_vendor_flag_and_identity(monkeypatch):
+    backend = load_flash_attention(monkeypatch).HcuFlashAttentionBackend
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("FA_BATCH_INVARIANCE_ENABLE", "1")
+    public = SimpleNamespace(flash_attn_varlen_func=lambda: None)
+    interface = SimpleNamespace(flash_attn_varlen_func=public.flash_attn_varlen_func)
+    monkeypatch.setitem(sys.modules, "flash_attn", public)
+    monkeypatch.setitem(sys.modules, "flash_attn.flash_attn_interface", interface)
+    assert not backend.supports_batch_invariance()
+    for value in (False, "1", 1):
+        interface.FA_BATCH_INVARIANCE_ENABLE = value
+        assert not backend.supports_batch_invariance()
+    interface.FA_BATCH_INVARIANCE_ENABLE = True
+    assert backend.supports_batch_invariance()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not backend.supports_batch_invariance()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    public.flash_attn_varlen_func = lambda: None
+    assert not backend.supports_batch_invariance()
+
+
 def test_backend_accepts_only_hcu_e5m2_extension_and_delegates_other_dtypes(
     monkeypatch,
 ):

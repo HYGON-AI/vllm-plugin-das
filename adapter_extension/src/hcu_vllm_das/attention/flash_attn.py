@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from importlib import import_module
 from inspect import signature
+import sys
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -48,9 +49,29 @@ def _vendor_varlen_func() -> Callable[..., Any]:
     return function
 
 
+def _vendor_batch_invariance() -> bool:
+    # DTK reads the flag once at import. A later environment change must not
+    # advertise a capability that the published function will not execute.
+    interface = sys.modules.get("flash_attn.flash_attn_interface")
+    if getattr(interface, "FA_BATCH_INVARIANCE_ENABLE", None) is not True:
+        return False
+    public = getattr(sys.modules.get("flash_attn"), "flash_attn_varlen_func", None)
+    return callable(public) and public is getattr(interface, "flash_attn_varlen_func", None)
+
+
 def _run_vendor_varlen(**kwargs: Any) -> Any:
     from hcu_vllm_das.attention.paged_attention import run_paged_attention
 
+    table = kwargs.get("block_table")
+    if table is not None and _vendor_batch_invariance():
+        # DTK disables direct PA even for decode. Its graph gather has a
+        # fixed capacity and its E4M3 gather casts Q to the cache dtype.
+        # Keep the same bounded dense-FA composition for eager and replay.
+        if (kwargs["k"].dtype == torch.float8_e4m3fn
+                or table.numel() * _KERNEL_BLOCK_SIZE > _CAPTURE_GATHER_KV_TOKENS):
+            from hcu_vllm_das.attention.e4m3_attention import _prefill
+
+            return _prefill(_vendor_varlen_func(), kwargs)
     return run_paged_attention(_vendor_varlen_func(), kwargs)
 
 
@@ -466,6 +487,7 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
                 and isinstance(max_query_len, int)
                 and max_query_len > 1
                 and block_table.numel() * _KERNEL_BLOCK_SIZE > _CAPTURE_GATHER_KV_TOKENS
+                and not _vendor_batch_invariance()
                 and torch.cuda.is_current_stream_capturing()
             ):
                 table = _bounded_capture_table(kwargs, getattr(self, "model_config", None))
@@ -602,7 +624,9 @@ class HcuFlashAttentionBackend(FlashAttentionBackend):
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
-        return False
+        from hcu_vllm_das.environment import optional_custom_ops_allowed
+
+        return _vendor_batch_invariance() and optional_custom_ops_allowed()
 
     @classmethod
     def supports_per_head_quant_scales(cls) -> bool:

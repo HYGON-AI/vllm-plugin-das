@@ -75,6 +75,7 @@ INT8_DEVICE_TESTS = ('tests/vllm036/test_aiter_int8_public_hcu.py',
                     'tests/vllm036/test_v41_int8_projections_hcu.py')
 E4M3_ATTENTION_TEST = 'tests/vllm036/test_e4m3_attention_hcu.py'
 ATTENTION_DEVICE_TESTS = ('tests/vllm036/test_flash_attention_hcu.py',
+                          'tests/vllm036/test_flash_batch_invariance_hcu.py',
                           'tests/vllm036/test_paged_attention_hcu.py',
                           'tests/vllm036/test_dense_varlen_hcu.py',
                           'tests/vllm036/test_glm_loop_sparse_hcu.py',
