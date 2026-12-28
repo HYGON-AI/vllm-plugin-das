@@ -143,6 +143,7 @@ class SmallHeadContracts(unittest.TestCase):
                 self._indexer = kwargs.get("indexer")
                 self.index_group = kwargs.get("index_group", object())
                 self.index_group_index = 0
+                self.kv_cache_dtype = kwargs.get("kv_cache_dtype", "auto")
                 self.fp8_decode_padded_heads = 64
                 self.softmax_scale = .0625
                 self.sinks = kwargs.get("sinks")

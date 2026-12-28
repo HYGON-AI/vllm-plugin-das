@@ -117,6 +117,8 @@ def harness(tp=8, arch='gfx936', cu=80, master=True, provider='native', availabl
     ns = dict(__name__='_concat_contract.sparse_backend', __package__='_concat_contract',
         Core=Core, torch=torch, is_hcu_platform=lambda: True, get_flashmla_ops=lambda: object(),
         fp8_fusions_enabled=lambda: master,
+        envs=SimpleNamespace(VLLM_BATCH_INVARIANT=False),
+        _flag=lambda name, default: default,
         get_current_vllm_config=lambda: SimpleNamespace(parallel_config=SimpleNamespace(
             prefill_context_parallel_size=1, decode_context_parallel_size=1, tensor_parallel_size=tp),
             attention_config=SimpleNamespace(hisparse_config=None)),
@@ -167,10 +169,10 @@ class QueryConcatTests(unittest.TestCase):
                 self.assertEqual(obj.seen[1:], ('cache', 'metadata', 'layer'))
                 self.assertEqual([op for op, _ in calls], ['native'])
 
-    def test_tp1_tp2_copy_keeps_unqualified_mla_kernels_disabled(self):
+    def test_tp1_tp2_copy_keeps_mla_kernels_disabled_on_rollback(self):
         for tp, heads in ((1, 32), (1, 64), (2, 16), (2, 32)):
             for rows in (0, 1, 33):
-                with self.subTest(tp=tp, heads=heads, rows=rows), harness(tp=tp) as (Impl, buffers, calls, _):
+                with self.subTest(tp=tp, heads=heads, rows=rows), harness(tp=tp, master=False) as (Impl, buffers, calls, _):
                     obj = Impl(num_heads=heads)
                     buffers[0] = Tensor((64, heads, 576))
                     result = obj.forward_mqa(query(rows, heads), 'cache', 'metadata', 'layer')
