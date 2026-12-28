@@ -192,6 +192,22 @@ def _host_bytes(kv):
     return budget
 
 
+def _residency_geometry(config, *, draft):
+    """Match Core's default union and LRU slack for this verified graph."""
+    spec = config.speculative_config
+    width = spec.num_speculative_tokens + 1
+    topk = config.model_config.hf_text_config.index_topk
+    target_stride = (width + 1) * topk
+    if draft:
+        # HYV4DFlyModel rounds its own top-k to 128. Anchor sampling
+        # omits one draft query, but Core still sizes for the full verifier.
+        hf = spec.draft_model_config.hf_config
+        queries = width - int(getattr(hf, "sample_from_anchor", False))
+        rows = hf.target_index_topk + (hf.context_local_window or 0) + queries
+        topk = ((rows + 127) // 128) * 128
+    return (topk, (width + 1) * topk, width * topk), target_stride
+
+
 @contextmanager
 def hisparse_residency_scope(config, *, construction_config=None, draft=False):
     """Select the provider for one owned target or draft construction."""
@@ -202,7 +218,9 @@ def hisparse_residency_scope(config, *, construction_config=None, draft=False):
         return
     check_health()
     validate_hisparse_runtime(config)
-    token = _residency_scope.set((config if construction_config is None else construction_config, draft))
+    expected, target_stride = _residency_geometry(config, draft=draft)
+    constructor = config if construction_config is None else construction_config
+    token = _residency_scope.set((constructor, draft, expected, target_stride))
     try:
         yield
     finally:
@@ -218,8 +236,7 @@ def _make_residency_check(original, resolved_type):
 
         from vllm.config import get_current_vllm_config_or_none
 
-        construction_config, draft = active
-        expected = (2176, 15232, 13056) if draft else (2048, 14336, 12288)
+        construction_config, draft, expected, target_stride = active
         if (get_current_vllm_config_or_none() is not construction_config
                 or (config.top_k, config.device_buffer_size, config.max_union_rows) != expected):
             return original(device, config)
@@ -232,6 +249,8 @@ def _make_residency_check(original, resolved_type):
         if arch != "gfx936" or getattr(properties, "multi_processor_count", None) != 80:
             return original(device, config)
 
+        if draft and config.max_union_rows > target_stride:
+            raise ValueError("HiSparse draft top-k union exceeds target capacity")
         try:
             from hcu_adapter.kernels.hisparse import validate_hisparse_residency_capacity
         except ImportError as exc:
@@ -239,8 +258,8 @@ def _make_residency_check(original, resolved_type):
         validate_hisparse_residency_capacity(device_index, config.device_buffer_size, config.max_union_rows)
         if draft:
             # DFly initially constructs a separate runtime, then shares the
-            # target's smaller stride while keeping its wider union.
-            validate_hisparse_residency_capacity(device_index, 14336, config.max_union_rows)
+            # target's stride while keeping its own union.
+            validate_hisparse_residency_capacity(device_index, target_stride, config.max_union_rows)
 
     return validate
 

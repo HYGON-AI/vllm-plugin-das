@@ -37,7 +37,16 @@ class TestHiSparseResidencyAdmission(unittest.TestCase):
         self.calls = []
         self.device = SimpleNamespace(type="cuda", index=3)
         self.properties = SimpleNamespace(gcnArchName="gfx936:sramecc+", multi_processor_count=80)
-        self.cfg = SimpleNamespace(admitted=True)
+        self.cfg = SimpleNamespace(
+            admitted=True,
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
+            speculative_config=SimpleNamespace(
+                num_speculative_tokens=5,
+                draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(
+                    target_index_topk=2048, context_local_window=0,
+                )),
+            ),
+        )
         self.current_config = self.cfg
         self.stock = Mock(side_effect=lambda device, cfg: self.calls.append(("stock", device.index, cfg)))
         self.query = Mock(side_effect=lambda *geometry: self.calls.append(geometry))
@@ -102,6 +111,54 @@ class TestHiSparseResidencyAdmission(unittest.TestCase):
             ("stock", 3, replace(TARGET, max_union_rows=1)), ("stock", 3, TARGET),
         ])
         self.assertEqual(self.validator.call_count, 2)
+
+    def test_provider_follows_verifier_width_and_target_stride(self):
+        spec = self.cfg.speculative_config
+        for steps in (1, 5, 7):
+            with self.subTest(steps=steps):
+                self.calls.clear()
+                spec.num_speculative_tokens = steps
+                width = steps + 1
+                target = ResolvedConfig(2048, 2048 * (width + 1), 2048 * width)
+                draft = ResolvedConfig(2176, 2176 * (width + 1), 2176 * width)
+                with PLANNER.hisparse_residency_scope(self.cfg):
+                    self.check(self.device, target)
+                    with PLANNER.hisparse_residency_scope(self.cfg, draft=True):
+                        self.check(self.device, draft)
+                self.assertEqual(self.calls, [
+                    (3, target.device_buffer_size, target.max_union_rows),
+                    (3, draft.device_buffer_size, draft.max_union_rows),
+                    (3, target.device_buffer_size, draft.max_union_rows),
+                ])
+
+    def test_seven_steps_do_not_claim_stale_five_step_geometry(self):
+        self.cfg.speculative_config.num_speculative_tokens = 7
+        with PLANNER.hisparse_residency_scope(self.cfg):
+            self.check(self.device, TARGET)
+            with PLANNER.hisparse_residency_scope(self.cfg, draft=True):
+                self.check(self.device, DRAFT)
+        self.assertEqual(self.calls, [("stock", 3, TARGET), ("stock", 3, DRAFT)])
+
+    def test_anchor_omits_one_query_but_still_reserves_verification_bonus(self):
+        spec = self.cfg.speculative_config
+        spec.num_speculative_tokens = 7
+        hf = spec.draft_model_config.hf_config
+        # At this boundary, seven draft queries round to 1152, eight to 1280.
+        self.cfg.model_config.hf_text_config.index_topk = 1024
+        hf.target_index_topk = 1024
+        hf.context_local_window = 121
+        hf.sample_from_anchor = True
+        with PLANNER.hisparse_residency_scope(self.cfg, draft=True):
+            self.check(self.device, ResolvedConfig(1152, 10368, 9216))
+        self.assertEqual(self.calls, [(3, 10368, 9216), (3, 9216, 9216)])
+
+    def test_reader_union_larger_than_target_fails_before_capacity_query(self):
+        self.cfg.speculative_config.num_speculative_tokens = 7
+        self.cfg.speculative_config.draft_model_config.hf_config.context_local_window = 256
+        with self.assertRaisesRegex(ValueError, "union exceeds target"):
+            with PLANNER.hisparse_residency_scope(self.cfg, draft=True):
+                self.check(self.device, ResolvedConfig(2432, 21888, 19456))
+        self.assertEqual(self.calls, [])
 
     def test_provider_failure_never_enters_stock_and_scope_resets(self):
         self.query.side_effect = ValueError("residency workspace unavailable")
