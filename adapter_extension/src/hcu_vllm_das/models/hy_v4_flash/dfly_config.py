@@ -109,6 +109,33 @@ def _derive_dfly_config(
     return config
 
 
+def resolve_flash_width(target, requested):
+    """The slot scales bound the usable draft count even with anchor sampling."""
+    anchor = getattr(target, "dfly_sample_from_anchor", False)
+    if type(anchor) is not bool:
+        raise ValueError("DFly sample_from_anchor must be boolean")
+    slots = (getattr(target, "dfly_logit_correction_num_slots", None)
+             if getattr(target, "dfly_enable_logit_correction", False) else None)
+    if slots is not None and (type(slots) is not int or slots <= 0):
+        raise ValueError("DFly logit correction needs positive slot count")
+    block = getattr(target, "dfly_block_size", None)
+    if block is not None and (type(block) is not int or not 1 <= block - int(not anchor) <= 16):
+        raise ValueError("DFly block size must allow 1..16 draft tokens")
+    if requested is None:
+        if block is None:
+            raise ValueError("DFly needs num_speculative_tokens or dfly_block_size")
+        requested = block - int(not anchor)
+        if slots is not None:
+            requested = min(requested, slots)
+    if type(requested) is not int or not 1 <= requested <= 16:
+        raise ValueError("DFly requires 1..16 speculative tokens")
+    if slots is not None and requested > slots:
+        raise ValueError("DFly draft count exceeds checkpoint logit correction slots")
+    if block is not None and requested + int(not anchor) > block:
+        raise ValueError("DFly query count exceeds the checkpoint block size")
+    return requested
+
+
 def derive_flash_dfly_config(target_config):
     draft = _derive_dfly_config(target_config, target_config=target_config,
                                 target_model_type="hy_v4_flash")
@@ -196,23 +223,21 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
                     raise ValueError(f"HCU v0.33 DFly requires {name}=1")
         if family == "hy_v4_flash" and target.supports_multimodal_inputs and not (ep_graph or tp_dp_graph):
             mm = target.multimodal_config
-            if (parallel.tensor_parallel_size != 4
-                    or target.enforce_eager
+            if (target.enforce_eager
                     or self.enforce_eager is True
                     or target.architectures != ["HYV4FlashVLForConditionalGeneration"]
                     or target.quantization != "compressed-tensors"
                     or mm is None or mm.language_model_only
                     or mm.get_limit_per_prompt("image") != 1
-                    or mm.get_limit_per_prompt("video") != 0
-                    or self.num_speculative_tokens != 5):
+                    or mm.get_limit_per_prompt("video") != 0):
                 raise NotImplementedError(
-                    "HYV4 Flash multimodal DFly requires TP4, single-image "
-                    "W4A8 and a non-eager DFly5 draft"
+                    "HYV4 Flash multimodal DFly requires single-image "
+                    "CT and a non-eager DFly draft"
                 )
-        if (ep_graph or tp_dp_graph) and (self.enforce_eager is True or self.num_speculative_tokens != 5
+        if (ep_graph or tp_dp_graph) and (self.enforce_eager is True
                          or target.multimodal_config is None
                          or target.multimodal_config.language_model_only is not True):
-            raise ValueError('Flash distributed DFly requires a language-only target and non-eager DFly5')
+            raise ValueError('Flash distributed DFly requires a language-only target and non-eager DFly')
         # None inherits the target policy; an explicitly eager draft is still
         # useful with target graphs. Never force target graphs off for DFly.
         draft_eager = (target.enforce_eager if self.enforce_eager is None
@@ -236,11 +261,8 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
         if family == "hy_v4":
             from ..hy4_standard.dfly_config import resolve_dfly_width
             n = resolve_dfly_width(target.hf_config, n)
-        if n is None:
-            block = getattr(target.hf_config, "dfly_block_size", None)
-            if type(block) is not int or not 2 <= block <= 17:
-                raise ValueError("DFly needs num_speculative_tokens or dfly_block_size")
-            n = block - 1
+        else:
+            n = resolve_flash_width(target.hf_config, n)
         if type(n) is not int or not 1 <= n <= 16:
             raise ValueError("DFly requires 1..16 speculative tokens")
         self.num_speculative_tokens = n
