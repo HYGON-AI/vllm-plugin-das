@@ -66,12 +66,14 @@ def _load_fused():
 
 
 def _fuse_mhc_available():
+    # The registered provider can lack the projection or TileLang entry even
+    # when the LightOP wheel exports fuse_mhc. Older Adapters keep paired RMS.
     try:
-        from hcu_adapter.bridges.vllm_mhc import selected_mode, selected_split_k
-        from hcu_adapter.kernels.mhc_boundary_triton import load_fuse_mhc
-
-        mode = selected_mode()
-        return mode == 'aiter' and selected_split_k(mode) == 'auto' and load_fuse_mhc() is not None
+        from hcu_adapter.bridges.vllm_mhc import fuse_mhc_available
+    except ImportError:
+        return False
+    try:
+        return fuse_mhc_available()
     except torch.cuda.OutOfMemoryError:
         raise
     except (ImportError, OSError, RuntimeError) as error:
@@ -127,7 +129,8 @@ def install_owned_decoder(decoder):
             and _eligible_rms_norm(getattr(decoder, 'ffn_norm', None), original.weight.device)
             and original.weight.dtype == torch.bfloat16 and _fuse_mhc_available()):
         decoder.fuse_seam_norm = True
-        _LOG.info('HCU W4A8 LightOP fuse_mhc for M < 64 and seam RMS/INT8 enabled: %s', decoder.attn.prefix)
+        _LOG.info('HCU W4A8 RMS/INT8 delegated to mHC, LightOP fuse_mhc eligible '
+                  'for supported small batches: %s', decoder.attn.prefix)
     else:
         _LOG.info('HCU W4A8 paired native RMS/dynamic INT8 enabled: %s', decoder.attn.prefix)
     return True
