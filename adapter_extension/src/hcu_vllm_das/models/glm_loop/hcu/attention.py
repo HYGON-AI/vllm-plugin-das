@@ -134,7 +134,7 @@ class GlmLoopHCUAttention(DeepseekV32MLAAttention):
         num_actual: int,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self._fp8_kv and self.kv_cache_dtype != "fp8_ds_mla":
-            # fp8_e4m3 KV: mqa_q is the full [ql_nope; q_pe] packed as fp8.
+            # Core packs [ql_nope; q_pe] in its query format for both FP8 KV types.
             return mqa_q[:num_actual]
         return (ql_nope[:num_actual], mqa_q[:num_actual])
 
@@ -147,9 +147,6 @@ class GlmLoopHCUAttention(DeepseekV32MLAAttention):
     ) -> None:
         num_actual = attn_metadata.num_actual_tokens
         kv_cache = self.kv_cache
-        if self._fp8_kv_needs_view:
-            kv_cache = kv_cache.view(current_platform.fp8_dtype())
-
         q_for_attn = self._build_q_for_attn(ql_nope, mqa_q, num_actual)
         if self._local_sparse is not None:
             attn_out, _ = local_attention(
@@ -158,6 +155,8 @@ class GlmLoopHCUAttention(DeepseekV32MLAAttention):
             )
             self._compute_uv_out(attn_out, output, num_actual)
             return
+        if self._fp8_kv_needs_view:
+            kv_cache = kv_cache.view(current_platform.fp8_dtype())
         attn_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
             q_for_attn, kv_cache, attn_metadata, self
         )
@@ -223,6 +222,11 @@ class GlmLoopHCUAttention(DeepseekV32MLAAttention):
             mla_kv_cache = self.kv_cache
             mla_k_scale = self._k_scale
 
+        # Core's fused FP8 store casts to E4M3 before writing. For E5M2 reuse
+        # its materialized latents, keeping the indexer on the fused path.
+        write_e5m2 = mla_kv_cache is not None and self.kv_cache_dtype == "fp8_e5m2"
+        kv_out = torch.empty_like(kv_c, dtype=torch.float32) if write_e5m2 else None
+        pe_out = torch.empty_like(k_pe, dtype=torch.float32) if write_e5m2 else None
         q_c = fused_norm_rope(
             rope_positions,
             q_c,
@@ -242,13 +246,24 @@ class GlmLoopHCUAttention(DeepseekV32MLAAttention):
             slot_mapping=mla_slot,
             indexer_k_cache=indexer_k_cache,
             indexer_cache_shuffled=indexer_cache_shuffled,
-            mla_kv_cache=mla_kv_cache,
+            mla_kv_cache=None if write_e5m2 else mla_kv_cache,
+            kv_c_out=kv_out,
+            k_pe_out=pe_out,
             mla_kv_cache_dtype=self.kv_cache_dtype,
             mla_k_scale=mla_k_scale,
             skip_scale=self._k_scale_float == 1.0,
             has_indexer=has_indexer,
             index_rope_interleave=self._index_rope_interleave,
         )
+
+        if write_e5m2:
+            from hcu_adapter.kernels.vllm_dense_e5m2_cache_triton import store_dense_e5m2
+
+            assert mla_slot is not None
+            store_dense_e5m2(
+                kv_out, pe_out, mla_kv_cache, mla_slot[:kv_c.shape[0]], mla_k_scale,
+                skip_scale=self._k_scale_float == 1.0,
+            )
 
         ql_nope, q_pe = self._compute_ql_nope(q_c)
 

@@ -176,11 +176,12 @@ def test_local_mla_respects_master_and_native_metadata(monkeypatch):
     import sys
     from hcu_vllm_das.models.glm_loop.hcu.local_sparse import local_sparse_provider
 
+    cfg = NS(cache_config=NS(cache_dtype="auto"))
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert local_sparse_provider(None) is None
+    assert local_sparse_provider(cfg) is None
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
     monkeypatch.setitem(sys.modules, "aiter", NS(get_mla_metadata_info_v1=lambda: None))
-    assert local_sparse_provider(None) is None
+    assert local_sparse_provider(cfg) is None
     monkeypatch.setitem(sys.modules, "aiter", NS())
     parallel = NS(prefill_context_parallel_size=2, decode_context_parallel_size=1)
     cfg = NS(parallel_config=parallel, cache_config=NS(cache_dtype="fp8_ds_mla"))
@@ -189,6 +190,28 @@ def test_local_mla_respects_master_and_native_metadata(monkeypatch):
     parallel.prefill_context_parallel_size = 1
     with pytest.raises(ValueError, match="BF16"):
         local_sparse_provider(cfg)
+
+
+def test_e5m2_requires_local_cache_even_with_native_metadata(monkeypatch):
+    import sys
+    from hcu_vllm_das.models.glm_loop.hcu.local_sparse import local_sparse_provider
+
+    parallel = NS(prefill_context_parallel_size=1, decode_context_parallel_size=1)
+    cfg = NS(parallel_config=parallel, cache_config=NS(cache_dtype="fp8_e5m2"))
+    monkeypatch.setitem(sys.modules, "aiter", NS(get_mla_metadata_info_v1=lambda: None))
+    provider = object()
+    monkeypatch.setitem(sys.modules, "flash_mla.flash_mla_interface",
+                        NS(flash_mla_sparse_fwd=provider))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    with pytest.raises(ValueError, match="fp8_e5m2"):
+        local_sparse_provider(cfg)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS")
+    assert local_sparse_provider(cfg) is provider
+    parallel.decode_context_parallel_size = 2
+    with pytest.raises(ValueError, match="DCP1"):
+        local_sparse_provider(cfg)
+    cfg.cache_config.cache_dtype = "fp8_e4m3"
+    assert local_sparse_provider(cfg) is None
 
 
 def test_glm_loop_hcu_banks_use_actual_page_stride(monkeypatch):

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Nonpersistent D576 attention for HCU installations without AITER MLA metadata."""
+"""Nonpersistent HCU D576 attention for missing AITER metadata or E5M2 KV."""
 import torch
 
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -28,21 +28,26 @@ class LocalMetadata(SparseMLACommonMetadataBuilder):
 
 
 class LocalSparseBackend(ROCMAiterMLASparseBackend):
+    supported_kv_cache_dtypes = ["auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"]
+
     @staticmethod
     def get_builder_cls():
         return LocalMetadata
 
 
 def local_sparse_provider(config):
+    e5m2 = config.cache_config.cache_dtype == "fp8_e5m2"
     if not optional_custom_ops_allowed():
+        if e5m2:
+            raise ValueError("GLM Loop fp8_e5m2 requires local sparse attention")
         return None
     import aiter
-    if callable(getattr(aiter, "get_mla_metadata_info_v1", None)):
+    if not e5m2 and callable(getattr(aiter, "get_mla_metadata_info_v1", None)):
         return None
     parallel = config.parallel_config
     if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
         raise ValueError("Local GLM Loop sparse attention requires PCP1 and DCP1")
-    if config.cache_config.cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"):
+    if config.cache_config.cache_dtype not in LocalSparseBackend.supported_kv_cache_dtypes:
         raise ValueError("Local GLM Loop sparse attention requires BF16 or per-tensor FP8 KV")
     from flash_mla.flash_mla_interface import flash_mla_sparse_fwd
     return flash_mla_sparse_fwd
@@ -55,10 +60,16 @@ def local_attention(provider, query, cache, logical, metadata, layer, kv_layer):
         if q.dtype != current_platform.fp8_dtype():
             raise ValueError("Expected BF16 or FP8 queries")
         q = (q.float() * layer._q_scale).bfloat16()
-    if cache.dtype == torch.uint8:
-        cache = cache.view(current_platform.fp8_dtype())
-    if cache.dtype not in (torch.bfloat16, current_platform.fp8_dtype()):
-        raise ValueError("Expected BF16 or FP8 cache")
+    # Each bank owns its storage format and scale, independently of fused_q.
+    if kv_layer.kv_cache_dtype.startswith("fp8"):
+        dtype = (torch.float8_e5m2 if kv_layer.kv_cache_dtype == "fp8_e5m2"
+                 else current_platform.fp8_dtype())
+        if cache.dtype == torch.uint8:
+            cache = cache.view(dtype)
+        if cache.dtype != dtype:
+            raise ValueError(f"Expected {dtype} cache, got {cache.dtype}")
+    elif cache.dtype != torch.bfloat16:
+        raise ValueError("Expected BF16 cache")
     rows, stride = flat_kv_row_view(cache, metadata.block_size)
     count, width = logical.shape
     if rows.shape[-1] != 576 or q.shape[-1] != 576:

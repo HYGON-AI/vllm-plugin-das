@@ -688,6 +688,15 @@ independently, then change the logical indices, page table and sequence
 lengths after capture. Do not infer a fused kernel capability from an
 unrelated platform's architecture predicate.
 
+Use the Adapter's `FP8_KV_DTYPE` map for GLM Loop device tests. Record query
+and KV formats independently. On 0.36 the fused MLA writer converts to E4M3
+even with E5M2 KV requested. Reuse Core's materialized norm and RoPE outputs
+with the Adapter E5M2 writer for that format only. Check raw cache bytes
+including a value outside E4M3 range, padded slots, changed pages and scales.
+With custom ops disabled reject unsupported E5M2 instead of relabeling bytes.
+Run `tests/vllm036/test_glm_loop_sparse_hcu.py` on each card family and
+report model accuracy separately from the kernel and graph checks.
+
 Before declaring that a checkpoint cannot fit a node, sum tensor bytes from
 safetensors headers. Separate expert and replicated weights, metadata, staging,
 KV, communication buffers and graph pools. Record the method actually selected.

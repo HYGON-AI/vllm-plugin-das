@@ -8,6 +8,16 @@ import torch
 pytestmark = pytest.mark.hcu
 
 
+def cache_format(use_fp8):
+    if not use_fp8:
+        return "auto", torch.bfloat16
+    from hcu_adapter.bridges.vllm_capabilities import FP8_KV_DTYPE
+
+    arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    fmt = FP8_KV_DTYPE[arch]
+    return fmt, {"fp8_e4m3": torch.float8_e4m3fn, "fp8_e5m2": torch.float8_e5m2}[fmt]
+
+
 @pytest.mark.parametrize("width", [128, 2048])
 @pytest.mark.parametrize("use_fp8", [False, True])
 def test_local_sparse_queries_and_lse(width, use_fp8):
@@ -19,10 +29,11 @@ def test_local_sparse_queries_and_lse(width, use_fp8):
     q = torch.randn(3, 64, 576, device="cuda", dtype=torch.bfloat16)
     cache = torch.randn(6, 64, 576, device="cuda", dtype=torch.bfloat16)[::2]
     scale = torch.tensor(0.5 if use_fp8 else 1., device="cuda")
+    fmt, dtype = cache_format(use_fp8)
     if use_fp8:
-        dtype = current_platform.fp8_dtype()
-        q, cache = q.to(dtype), cache.to(dtype)
-    layer = NS(_k_scale=scale, _q_scale=scale, impl=NS(scale=0.06))
+        q = q.to(current_platform.fp8_dtype())
+        cache = cache.to(dtype)
+    layer = NS(_k_scale=scale, _q_scale=scale, impl=NS(scale=0.06), kv_cache_dtype=fmt)
 
     def indices(data):
         return torch.tensor(data, device="cuda", dtype=torch.int32)
@@ -68,7 +79,7 @@ def test_later_cycle_two_banks_changed_graph(monkeypatch, use_fp8):
 
     torch.manual_seed(54)
     cls = attention.GlmLoopHCULaterCycleAttention
-    dtype = current_platform.fp8_dtype() if use_fp8 else torch.bfloat16
+    fmt, dtype = cache_format(use_fp8)
 
     def data(*shape):
         return torch.randn(*shape, device="cuda", dtype=torch.bfloat16).to(dtype)
@@ -85,13 +96,17 @@ def test_later_cycle_two_banks_changed_graph(monkeypatch, use_fp8):
     src_meta = NS(**{**vars(meta), "block_table": table.flip(1)})
     prefix = data(10, 64, 576)[::2]
     window = data(15, 64, 576)[::3]
-    q = data(3, 64, 576)
+    q = torch.randn(3, 64, 576, device="cuda", dtype=torch.bfloat16)
+    if use_fp8:
+        q = q.to(current_platform.fp8_dtype())
     topk = torch.full((3, 2048), -1, dtype=torch.int32, device="cuda")
     topk[:, :3] = ints([[0, 1, 91], [0, 128, 283], [1, 64, 129]])
-    src = NS(_k_scale=torch.tensor(0.5 if use_fp8 else 1., device="cuda"))
+    src = NS(_k_scale=torch.tensor(0.5 if use_fp8 else 1., device="cuda"), kv_cache_dtype=fmt)
+    raw_prefix = prefix.view(torch.uint8) if use_fp8 else prefix
     monkeypatch.setattr(attention, "get_attention_context",
-                        lambda name: (src_meta, src, prefix, None))
+                        lambda name: (src_meta, src, raw_prefix, None))
     layer = NS(impl=NS(scale=0.06), loop_source_layer_name="prefix",
+               kv_cache_dtype=fmt,
                topk_indices_buffer=topk, kv_cache=window, loop_step_cache=None,
                loop_window_offsets=ints(list(range(0, -128, -1))),
                _k_scale=torch.tensor(1.5 if use_fp8 else 1., device="cuda"),
@@ -136,3 +151,82 @@ def test_later_cycle_two_banks_changed_graph(monkeypatch, use_fp8):
     assert not torch.equal(initial, replay)
     torch.testing.assert_close(replay.float(), reference(), atol=0.03, rtol=0.01)
     torch.testing.assert_close(replay, run())
+
+
+@pytest.mark.parametrize("scale", [0.5, 1.0])
+def test_fused_mla_cache_bytes_and_first_cycle(monkeypatch, scale, record_property):
+    """Exercise Core norm/RoPE and query packing with the local HCU cache."""
+    from flash_mla.flash_mla_interface import flash_mla_sparse_fwd
+    from vllm.platforms import current_platform
+    from hcu_vllm_das.models.glm_loop.hcu import attention
+
+    fmt, dtype = cache_format(True)
+    record_property("kv_cache_dtype", fmt)
+    record_property("query_dtype", str(current_platform.fp8_dtype()))
+    cls = attention.GlmLoopHCUAttention
+
+    def ones(*shape):
+        return torch.ones(*shape, device="cuda", dtype=torch.bfloat16)
+
+    raw = torch.zeros((4, 64, 576), device="cuda", dtype=torch.uint8)
+    # The slot buffer can have unused capacity after the current batch.
+    slots = torch.tensor([65, -1, 7], device="cuda")
+    positions = torch.arange(2, device="cuda")
+    rope = ones(2, 64)
+    rope[:, :32] = 0  # 90 degree rotation.
+    qc, kv, pe = ones(2, 1024), ones(2, 512), ones(2, 64)
+    pe[:, 1::2] = 2
+    weight = ones(512)
+    # A round trip through E4M3 would overflow the first E5M2 value.
+    weight[0] = 1024 if fmt == "fp8_e5m2" else 16
+    ql = ones(2, 64, 512) * 0.125
+    qp = ones(2, 64, 64) * 0.125
+    out = torch.empty_like(ql[:1])
+    topk = torch.full((2, 128), -1, device="cuda", dtype=torch.int32)
+    topk[0, 0] = 1
+    meta = NS(num_actual_tokens=1, block_size=64,
+              block_table=torch.ones((1, 1), device="cuda", dtype=torch.int32),
+              req_id_per_token=torch.zeros(1, device="cuda", dtype=torch.int32))
+    ctx = NS(attn_metadata=meta, slot_mapping={"test": slots})
+    monkeypatch.setattr(attention, "get_forward_context", lambda: ctx)
+    layer = NS(layer_name="test", indexer=None, topk_indices_buffer=topk,
+               kv_cache=raw[::2], kv_cache_dtype=fmt, impl=NS(scale=0.06),
+               _local_sparse=flash_mla_sparse_fwd, _index_rope_interleave=True,
+               _fp8_kv=True, _fp8_kv_needs_view=True, _k_scale_float=scale,
+               _k_scale=torch.tensor(scale, device="cuda"), _q_scale=torch.ones(1, device="cuda"),
+               q_a_layernorm=NS(weight=ones(1024), variance_epsilon=1e-6),
+               kv_a_layernorm=NS(weight=weight, variance_epsilon=1e-6),
+               _get_rope_inputs=lambda pos: (pos, rope, rope),
+               _compute_ql_nope=lambda q: (ql, qp),
+               _compute_uv_out=lambda result, dst, count: dst.copy_(result))
+    layer._build_q_for_attn = cls._build_q_for_attn.__get__(layer)
+    layer._attend_mqa = cls._attend_mqa.__get__(layer)
+
+    def run():
+        cls._fused_attention(layer, positions, qc, kv, pe, None, None, out)
+
+    def check(page, row):
+        expected = torch.zeros_like(raw)
+        rotated = torch.stack((-pe[0, 1::2], pe[0, ::2]), dim=-1).flatten()
+        values = torch.cat((weight, rotated))
+        expected[page, row] = (values / scale).to(dtype).view(torch.uint8)
+        assert torch.equal(raw, expected)
+        torch.testing.assert_close(out, weight.expand_as(out))
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    check(2, 1)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run()
+    raw.zero_()
+    slots[0] = 5
+    meta.block_table.zero_()
+    topk[0, 0] = 5
+    weight.neg_()
+    pe.mul_(2)
+    graph.replay()
+    check(0, 5)
