@@ -88,6 +88,14 @@ def test_fuse_mhc_respects_runtime_mode(monkeypatch, mode, split, expected):
     monkeypatch.setattr(vllm_mhc, "selected_mode", lambda: mode)
     monkeypatch.setattr(vllm_mhc, "selected_split_k", lambda _: split)
     probe = Mock(return_value=(object(), object()))
-    monkeypatch.setattr(boundary, "load_fuse_mhc", probe)
+    monkeypatch.setattr(boundary, "load_fuse_mhc", probe, raising=False)
     assert rms._fuse_mhc_available() is expected
     assert probe.call_count == int(expected)
+
+
+def test_missing_adapter_fuse_mhc_keeps_separate_norm(monkeypatch):
+    from hcu_adapter.kernels import mhc_boundary_triton as boundary
+    from hcu_vllm_das import rms_int8 as rms
+
+    monkeypatch.delattr(boundary, "load_fuse_mhc", raising=False)
+    assert rms._fuse_mhc_available() is False
