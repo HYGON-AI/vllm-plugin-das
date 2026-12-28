@@ -133,11 +133,20 @@ def test_actual_latent_constructor_admits_ht_before_owned_factory(monkeypatch, d
     ('model_config', 'enforce_eager', False),
     ('kernel_config', 'moe_backend', 'aiter'),
     ('scheduler_config', 'max_num_batched_tokens', 8193),
-    ('scheduler_config', 'max_num_scheduled_tokens', None),
+    ('scheduler_config', 'max_num_scheduled_tokens', False),
+    ('scheduler_config', 'max_num_scheduled_tokens', 0),
+    ('scheduler_config', 'max_num_scheduled_tokens', -1),
+    ('scheduler_config', 'max_num_scheduled_tokens', 512.0),
+    ('scheduler_config', 'max_num_scheduled_tokens', 8193),
     ('attention_config', 'hisparse_config', object()),
 ])
 def test_unowned_compositions_are_rejected(section, field, value):
     cfg = configuration()
+    if field == 'enforce_eager':
+        # Exercise graph admission with a non-producer config.
+        cfg.compilation_config = None
+        cfg.kernel_config.ir_op_priority = NS()
+        cfg.parallel_config.data_parallel_size_local = cfg.parallel_config.data_parallel_size
     setattr(getattr(cfg, section), field, value)
     with pytest.raises(ValueError):
         runtime.validate_config(cfg)
@@ -146,9 +155,18 @@ def test_unowned_compositions_are_rejected(section, field, value):
 @pytest.mark.parametrize('field', ['speculative_config', 'kv_transfer_config', 'lora_config'])
 def test_unqualified_features_rejected(field):
     cfg = configuration()
-    setattr(cfg, field, NS())
+    setattr(cfg, field, NS(kv_connector='unsupported') if field == 'kv_transfer_config' else NS())
     with pytest.raises(ValueError):
         runtime.validate_config(cfg)
+
+
+@pytest.mark.parametrize('scheduled', [None, 1, 512])
+def test_eager_accepts_default_or_explicit_schedule_without_mutation(scheduled):
+    cfg = configuration()
+    cfg.scheduler_config.max_num_scheduled_tokens = scheduled
+    before = deepcopy(cfg.scheduler_config)
+    runtime.validate_config(cfg)
+    assert cfg.scheduler_config == before
 
 
 def test_opt_in_is_exclusive():
@@ -247,6 +265,7 @@ def fixture(monkeypatch, *, failure=None):
     method._config, method._backend, method._capacity = cfg, 'deepep_high_throughput', 512
     method._packed = NS(state='loaded', pack=pack, weights=('w13', 'w2'))
     method._ops, method._failed, method.moe_kernel = NS(pack=object()), False, None
+    method._graph_output_capacity = 0
     method.moe_quant_config = NS()
     layer = NS(_expert_routing_tables=lambda: 'routing')
     return method, layer, prepare, calls

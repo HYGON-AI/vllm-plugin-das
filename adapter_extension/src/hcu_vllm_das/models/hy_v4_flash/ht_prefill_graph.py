@@ -27,6 +27,7 @@ def requested(config):
 
 
 def validate_config(config, *, require_splitting=False, breakable=False):
+    from .deepep_ht_runtime import validate_token_budgets
     from .pcp_ep_ht_runtime import requested as pcp_requested, validate_topology
     from .megamoe_runtime import selected_backend
 
@@ -63,9 +64,6 @@ def validate_config(config, *, require_splitting=False, breakable=False):
             or config.cache_config.cache_dtype != 'fp8_ds_mla' or config.cache_config.enable_prefix_caching is not True
             or config.speculative_config is not None or config.lora_config is not None
             or config.attention_config.hisparse_config is not None
-            or any(type(getattr(config.scheduler_config, name)) is not int
-                   or not 1 <= getattr(config.scheduler_config, name) <= 8192 for name in (
-                       'max_num_batched_tokens', 'max_num_scheduled_tokens'))
             or breakable or compilation.mode.name != 'VLLM_COMPILE'
             or compilation.cudagraph_mode.name != 'PIECEWISE' or compilation.cudagraph_mm_encoder
             or compilation.use_inductor_graph_partition or compilation.pass_config.fuse_attn_quant
@@ -76,6 +74,7 @@ def validate_config(config, *, require_splitting=False, breakable=False):
                          'TP2DP2EP4/TP2DP4EP8 or separately opted-in PCP8EP8 producer '
                          'with PIECEWISE, APC, native norms and bounded W4A8, '
                          'without DFly/HiSparse/PP/SP/DBO')
+    validate_token_budgets(config.scheduler_config)
     splitting = compilation.splitting_ops
     if splitting is not None and (not isinstance(splitting, list) or not splitting):
         raise ValueError('Flash HT Graph requires native nonempty attention splitting')

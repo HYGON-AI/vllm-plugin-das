@@ -65,6 +65,16 @@ class HTPrefillGraph(unittest.TestCase):
                 cfg.compilation_config.splitting_ops = ['vllm::unified_attention', *GRAPH._MOE_OPS]
                 self.assertTrue(PD.parallel_pd_enabled(cfg))
 
+    def test_omitted_schedule_still_checks_batch_capacity(self):
+        cfg = configuration()
+        del cfg.scheduler_config.max_num_scheduled_tokens
+        GRAPH.validate_config(cfg)
+        self.assertFalse(hasattr(cfg.scheduler_config, 'max_num_scheduled_tokens'))
+        for batched in (None, True, 0, -1, 8193):
+            with self.subTest(batched=batched), self.assertRaises(ValueError):
+                cfg.scheduler_config.max_num_batched_tokens = batched
+                GRAPH.validate_config(cfg)
+
     def test_each_capture_boundary_is_required(self):
         for missing in GRAPH._MOE_OPS:
             cfg = configuration()
