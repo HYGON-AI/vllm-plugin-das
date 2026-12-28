@@ -2,6 +2,36 @@
 
 默认模式为 `auto`。部署本版 vllm-plugin-das 后，未安装 Humming 的镜像可以沿用原有启动命令和原生依赖。需要加速时，向所有 worker 提供兼容的 Humming HIP 包、其编译依赖或可复用的缓存，重启服务。框架不会自动下载任何库。
 
+## 复现实测版本
+
+测试使用内部 GitLab 项目 `wanghl6/humming-das` 的源码快照 `49a027c92a4d2bdd47ceadf5a19dd4913e0d1d55`。有访问权限的用户可以从该项目的 Clone 菜单复制仓库 URL，设置 `HUMMING_REPO_URL` 后按下列命令检出。无访问权限时，请向该库维护者申请对应版本。公开仓库 `HYGON-AI/humming-das` 的 `7f35fe4` 缺少 `humming.jit.hip.has_symbol` 和 `humming.ops.hip_megamoe`，该版本在 auto 模式下会回退到原生。
+
+```bash
+git clone "${HUMMING_REPO_URL:?set HUMMING_REPO_URL}" humming-1214
+git -C humming-1214 checkout --detach 49a027c92a4d2bdd47ceadf5a19dd4913e0d1d55
+export PYTHONPATH="$PWD/humming-1214${PYTHONPATH:+:$PYTHONPATH}"
+export HUMMING_TUNE_MODEL=deepseek-v4.1-flash
+unset HUMMING_TUNE_CONFIG
+```
+
+在各 worker 的实际 Python 环境中、启动模型前执行下列检查。前两项导入检查 Python 接口，后续探测还会检查调用签名、查询布局并加载或编译 HIP 符号，需要能访问目标设备。请核对打印的模块路径，避免加载其他安装版本。
+
+```bash
+python3 - <<'PY'
+import torch
+from humming.jit import hip
+from humming.ops import hip_megamoe
+from hcu_vllm_das.dsv41.humming_backend import probe_mega, probe_projections
+
+print(hip.__file__, hip_megamoe.__file__)
+if not callable(getattr(hip, "has_symbol", None)):
+    raise ImportError("Humming HIP backend requires humming.jit.hip.has_symbol")
+probe_projections()
+probe_mega(torch.device("cuda", torch.cuda.current_device()))
+print("Humming W8A8 and MegaMoE probes passed")
+PY
+```
+
 ## 启动选项
 
 | 启动环境变量 | 行为 |
@@ -25,7 +55,7 @@ export HCU_DSV41_HUMMING_MEGAMOE=auto
 
 - 本次覆盖 1214 Channel INT4 W4A8 的 Eager、TP1、PCP8、LayerSplit Mooncake 生产端，目标硬件为 gfx938、64 CU。加载前检查 Python 接口和 HIP 动态库符号。原生 DeepGEMM 仍为必需依赖。
 - 五个 W8A8 投影在 40 层中仅注册完整批次的前 20 层，Indexer 覆盖第 2、8、14 层。仅无缓存前缀的完整 Prefill 请求可用。即使指定 humming，未达行数下限、分块未完成、回放、捕图及输入不匹配时仍调用原实现。打包副本最多额外占用约 2290 MiB/卡，请留意 KV 容量。
-- MegaMoE 针对 EP8、448 个物理专家、Top-6、hidden 5120、intermediate 2304。8 卡先通过 CPU 组交换能力检查结果，随后在提交权重前再次统一检查打包结果。auto 下任一卡未通过则该层全组用原生 DeepGEMM。保留框架路由、共享专家、外层缩放及 DSpark。Humming 使用容量 4096 的 PrefillPlan，空行也参与集合通信。
+- MegaMoE 针对 EP8、448 个物理专家、Top-6、hidden 5120、intermediate 2304。8 卡先通过 CPU 组交换能力检查结果，随后在提交权重前再次统一检查打包结果。自动模式下，可恢复的打包失败使该层全组回退到 DeepGEMM。遇到未预期的校验异常（如 AssertionError、AttributeError），全组在投票后统一报错。保留框架路由、共享专家、外层缩放及 DSpark。Humming 使用容量 4096 的 PrefillPlan，空行也参与集合通信。
 - 启动日志中 Humming projections registered 表示已注册候选，hit 表示投影已实际调用。Humming MegaMoE ready 表示已选中 Humming，native DeepGEMM 或 pack fallback 表示原生路径。分布式配置冲突、原始权重损坏、IPC 初始化开始后的错误和执行中故障会抛出。请用 native 重启排查，避免单卡在通信中途切换后端。
 
 ## 投影行数下限
@@ -40,6 +70,8 @@ export HCU_DSV41_HUMMING_MEGAMOE=auto
 | 共享专家 Down | 1024 | 2304 | INT8 和形状为 (M, 1) 的 FP32 缩放系数 |
 | Indexer WQ-B | 2048 | 1280 | BF16 |
 
+Down 还依赖共享专家的融合 SwiGLU 预量化路径。PCP8 分片不均时，本卡行数可能超过 4096。仅当 Down 已成功绑定 Humming 且当前批次满足完整、无缓存前缀的预填充条件时，才允许该路径超过 4096 行。未绑定、捕图或其他不满足条件的超长批次仍调用原始 MLP。这个判断不改变 MegaMoE 的容量。
+
 WO-B 和 Gate+Up 在 1537 至 1792 行（含两端）保留原生路径，单卡抽测时两种 Humming 调度在这个区间内都较慢。无需将行数填充到 2 的幂。主 WQ-B 使用 Humming 自动调度。其余投影在满足条件且 M ≤ 1152 时使用自动调度，超过 1152 行后，Gate+Up 使用调度 35，其他三项使用调度 34。首次命中日志记录实际 M。行数判断仅影响这五个投影，MegaMoE 的选择逻辑独立。
 
 ## 检查方式
@@ -50,7 +82,10 @@ WO-B 和 Gate+Up 在 1537 至 1792 行（含两端）保留原生路径，单卡
 PYTHONPATH="$PWD/adapter_extension/src:$PYTHONPATH" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
 python3 -B -m pytest -q --noconftest -p no:cacheprovider \
   tests/vllm033/test_humming_backend.py tests/vllm033/test_humming_megamoe_cpu.py \
-  tests/vllm033/test_prefill_bindings.py tests/vllm033/test_prefill_humming_wqb.py
+  tests/vllm033/test_prefill_bindings.py tests/vllm033/test_prefill_humming_wqb.py \
+  tests/vllm033/test_shared_act_quant_dispatch.py::test_humming_down_from_shared_forward \
+  tests/vllm033/test_shared_act_quant_dispatch.py::test_shared_int8_row_gate \
+  tests/vllm033/test_shared_act_quant_dispatch.py::test_shared_int8_binding_preserves_existing_scope
 ```
 
 CPU 测试用模拟的设备属性和 EP 通信覆盖分支。实际八卡运行时要复核每卡日志、KV 容量和输出。

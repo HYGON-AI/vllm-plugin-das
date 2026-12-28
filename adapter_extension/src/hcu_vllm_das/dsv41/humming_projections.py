@@ -18,9 +18,13 @@ _SPEC = {"gate_up": (4608, 5120, 35), "down": (5120, 2304, 34),
 _MIN_ROWS = {"gate_up": 1024, "down": 1024, "wo_b": 1024, "indexer": 2048}
 
 
+def _cold_prefill(pages):
+    return (pages is not None and pages.complete_prompts
+            and not pages.has_cached_prefix and not pages.transport_only)
+
+
 def _eligible(name, x, extra, device, pages):
-    if (pages is None or not pages.complete_prompts or pages.has_cached_prefix
-            or pages.transport_only or not isinstance(x, torch.Tensor)
+    if (not _cold_prefill(pages) or not isinstance(x, torch.Tensor)
             or x.ndim != 2 or x.shape[0] < _MIN_ROWS[name] or x.shape[1] != _SPEC[name][1]
             or not x.is_contiguous()
             or x.device != device or x.requires_grad or x.is_neg()):
@@ -56,6 +60,12 @@ class _Projection:
 
     def apply_prequantized(self, layer, x_q, x_scale):
         return self._run(layer, x_q, x_scale)
+
+    def allow_large_shared_input(self, layer, x):
+        # Before SwiGLU, x is the MLP input [M, hidden], not the INT8 operand.
+        return (layer is self.layer and x.shape[1] == self.n and x.device == self.device
+                and not x.requires_grad and not torch.compiler.is_compiling()
+                and not torch.cuda.is_current_stream_capturing() and _cold_prefill(self.pages()))
 
     def _run(self, layer, x, extra):
         if (torch.compiler.is_compiling() or layer is not self.layer
@@ -117,6 +127,8 @@ def _finalize(original, target, name, provider, quant, pages, selection, layer):
         backend.fallback(name, selection, exc)
     else:
         setattr(method, attr, getattr(op, attr))
+        if name == "down":
+            method._hcu_humming_large_down = op.allow_large_shared_input
     return result
 
 

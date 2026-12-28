@@ -72,7 +72,7 @@ def bind_shared_expert(config, moe):
     except ImportError:
         _LOG.warning_once('Shared expert INT8 fusion skipped because LightOp clamp quantization is unavailable')
         return
-    # PCP8 serves up to 4096 local prefill rows in a 32768-token step.
+    # Keep the original fusion limit unless a bound Humming Down opts in.
     max_rows = 4096 if pcp == 8 else 256
     mlp.forward = partial(_forward, mlp, mlp.forward, fuse_silu_mul_clamp_quant,
                           max_rows=max_rows)
@@ -89,8 +89,13 @@ def bind_shared_expert(config, moe):
 def _forward(mlp, original, quantize, x, *, max_rows=256):
     down = mlp.down_proj
     method = down.quant_method
+    if x.ndim == 2 and x.shape[0] > max_rows:
+        # Uneven PCP8 splits can exceed 4096 local rows even at a 32K budget.
+        allow = getattr(method, "_hcu_humming_large_down", None)
+        if max_rows != 4096 or allow is None or not x.is_cuda or not allow(down, x):
+            return original(x)
     if (mlp._gateup_scale is not None or x.ndim != 2 or x.dtype != torch.bfloat16
-            or not x.is_cuda or not 1 <= x.shape[0] <= max_rows
+            or not x.is_cuda or x.shape[0] < 1
             or not method.supports_shared_expert_prequantized(down)):
         if x.ndim == 2 and 1 <= x.shape[0] <= max_rows:
             _LOG.warning_once('Shared expert INT8 fallback: shape=%s dtype=%s gateup=%s weight=%s scale=%s',

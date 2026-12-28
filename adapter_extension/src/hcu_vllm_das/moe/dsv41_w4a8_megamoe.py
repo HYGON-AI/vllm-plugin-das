@@ -261,18 +261,25 @@ def _prepare_humming(ep, provider, layer, selection):
         return data, sf
 
     reason = None
+    recoverable = True
     try:
         l1 = packed(layer.w13_weight_packed, layer.w13_weight_scale, 4608, 5120)
         l2 = packed(layer.w2_weight_packed, layer.w2_weight_scale, 5120, 2304)
-    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+    except Exception as exc:
+        # Even unexpected local failures must reach the same CPU collective.
+        recoverable = isinstance(exc, (ImportError, OSError, RuntimeError, TypeError, ValueError))
         reason = f"{type(exc).__name__}: {exc}"
 
     # Packed copies are still temporary. If one local pack fails, all peers
     # can safely discard them and pack the original CT weights for DeepGEMM.
     votes = [None] * ep.world_size
     with torch.inference_mode(False):
-        torch.distributed.all_gather_object(votes, (selection, reason), group=ep.cpu_group)
-    use, reason = humming.agree(votes)
+        torch.distributed.all_gather_object(votes, (selection, reason, recoverable), group=ep.cpu_group)
+    # A recoverable failure on an earlier rank must not mask a fatal one.
+    for rank, (_, error, can_fallback) in enumerate(votes):
+        if not can_fallback:
+            raise RuntimeError(f"Humming MegaMoE packing failed on EP rank {rank}: {error}")
+    use, reason = humming.agree([(mode, error) for mode, error, _ in votes])
     if not use:
         if ep.rank_in_group == 0:
             init_logger(f"vllm.{__name__}").warning("Humming MegaMoE pack fallback: %s", reason)

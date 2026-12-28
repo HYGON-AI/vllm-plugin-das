@@ -55,9 +55,10 @@ def probe_projections():
     from humming.ops.hip_w8a8 import hip_w8a8_gemm, pack_w8a8_n32
 
     signature(pack_w8a8_n32).bind(None)
-    signature(hip_w8a8_gemm).bind(None, None, None, None, gemm_type="dense",
-                                   weight_format="mmac_n32", output_dtype=torch.bfloat16,
-                                   schedule_id=35)
+    gemm = signature(hip_w8a8_gemm)
+    kwargs = dict(gemm_type="dense", weight_format="mmac_n32", output_dtype=torch.bfloat16)
+    gemm.bind(None, None, None, None, **kwargs)  # Main WQ-B uses the default schedule.
+    gemm.bind(None, None, None, None, schedule_id=35, **kwargs)
     _require_symbols("w8a8_n32", ("humming_pack_w8a8_n32", "humming_gemm_w8a8_n32"))
     return pack_w8a8_n32, hip_w8a8_gemm
 
@@ -73,7 +74,9 @@ def probe_mega(device):
     spec.validate()
     signature(HummingMegaMoEPool).bind(None, device, control_group=None)
     signature(HummingMegaMoEPool.get_prefill_plan).bind(None, spec)
-    signature(HummingMegaMoEPool.close).bind(None, collective=False)
+    close = signature(HummingMegaMoEPool.close)
+    close.bind(None)  # Normal EP teardown.
+    close.bind(None, collective=False)  # Local cleanup after failed initialization.
     signature(HummingMegaMoEPrefillPlan.forward).bind(
         None, None, None, None, None, None, None, x_bf16=None, out=None,
         routed_scale=1.0, activation_limit=10.0, global_max_tokens=None)

@@ -92,7 +92,7 @@ def test_pack_keeps_ct_storage_until_commit(worker, monkeypatch, reason):
     if reason == "peer":
         def gather(received, local, *, group):
             received[:] = [local] * 8
-            received[4] = ("auto", "failed W13 pack")
+            received[4] = ("auto", "failed W13 pack", True)
         monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     result = w4._prepare_humming(ep, (Mock(), Mock(), pack, Mock()), layer, "auto")
     if reason == "success":
@@ -101,6 +101,45 @@ def test_pack_keeps_ct_storage_until_commit(worker, monkeypatch, reason):
         assert result is None
         plan.assert_not_called()
     assert torch.equal(layer.w13_weight_packed, saved) and torch.equal(layer.w2_weight_packed, saved)
+
+
+@pytest.mark.parametrize("mode,error,fallback", [
+    ("auto", ValueError, True),
+    ("humming", ValueError, False),
+    ("auto", AssertionError, False),
+    ("auto", AttributeError, False),
+])
+def test_one_rank_rejects_packed_weight(worker, monkeypatch, mode, error, fallback):
+    _, _, ep = worker
+    x = torch.arange(8, dtype=torch.int32)
+    layer = NS(w13_weight_packed=x, w2_weight_packed=x,
+               w13_weight_scale=x.float(), w2_weight_scale=x.float())
+    monkeypatch.setattr(w4, "_humming_plan", lambda *_: pytest.fail("IPC must not start"))
+    failure = (mode, f"{error.__name__}: invalid W2", error is ValueError)
+    votes = [(mode, None, True)] * ep.world_size
+    votes[5] = failure
+    entered = []
+
+    def gather(received, local, *, group):
+        assert group is ep.cpu_group
+        assert local == votes[ep.rank_in_group]
+        entered.append(ep.rank_in_group)
+        received[:] = votes
+
+    def check(spec, data, scale, n, k, device):
+        if ep.rank_in_group == 5 and k == 2304:
+            raise error("invalid W2")
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    provider = (object(), None, torch.clone, check)
+    for rank in range(ep.world_size):
+        ep.rank_in_group = rank
+        if fallback:
+            assert w4._prepare_humming(ep, provider, layer, mode) is None
+        else:
+            with pytest.raises(RuntimeError, match=f"rank 5: {error.__name__}: invalid W2"):
+                w4._prepare_humming(ep, provider, layer, mode)
+    assert entered == list(range(ep.world_size))
 
 
 @pytest.mark.parametrize("live", [0, 2, 4])

@@ -77,6 +77,39 @@ def test_incompatible_signature(monkeypatch, config):
     assert provider is None and "TypeError" in reason
 
 
+def test_main_wqb_needs_default_schedule(monkeypatch, config):
+    def gemm(a, w, sx, sw, *, gemm_type, weight_format, output_dtype, schedule_id):
+        pass
+
+    monkeypatch.setitem(sys.modules, "humming.ops.hip_w8a8",
+                        NS(pack_w8a8_n32=lambda x: x, hip_w8a8_gemm=gemm))
+    monkeypatch.setattr(h, "_require_symbols", Mock())
+    provider, reason = h.probe(config, None, h.probe_projections)
+    assert provider is None and "TypeError" in reason and "schedule_id" in reason
+    h._require_symbols.assert_not_called()
+
+
+def test_mega_needs_default_close(monkeypatch, config):
+    class Pool:
+        def __init__(self, group, device, *, control_group):
+            pass
+
+        def get_prefill_plan(self, spec):
+            pass
+
+        def close(self, *, collective):
+            pass
+
+    layout = Mock()
+    monkeypatch.setitem(sys.modules, "humming.ops.hip_megamoe", NS(
+        HummingMegaMoEPool=Pool, HummingMegaMoEPrefillPlan=Mock(),
+        MoESpec=Mock(), check_n32_weight=Mock(), query_layout_v2=layout))
+    monkeypatch.setitem(sys.modules, "humming.ops.hip_w4a8", NS(pack_w4a8_n32=Mock()))
+    provider, reason = h.probe(config, None, lambda: h.probe_mega("cuda:0"))
+    assert provider is None and "TypeError" in reason and "collective" in reason
+    layout.assert_not_called()
+
+
 @pytest.mark.parametrize("case", ["arch", "cu", "consumer", "graph", "tp", "pcp", "offload"])
 def test_unsupported_target_never_imports(monkeypatch, config, case):
     if case in ("arch", "cu"):
