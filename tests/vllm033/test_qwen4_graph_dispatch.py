@@ -522,3 +522,21 @@ def test_capture_rejects_missing_noninteger_or_long_decode_width(call_reader, wi
     CudaGraphManager.capture(manager, lambda desc, warmup: lambda mode:
                              seen.append(call_reader(max_seq=32768)))
     assert seen == [8, 8]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_g8_unchunk_excludes_prompt_placeholders_from_decode_graph(call_reader, enabled):
+    # A one-token prompt followed by three placeholder drafts looks like
+    # uniform four-token decode to the QSA builder.
+    impl = call_reader.layer.impl
+    impl.kv_cache_dtype = "fp8_e5m2"
+    impl.num_heads, impl.num_kv_heads = 16, 2
+    impl._hcu_unchunk_decode = enabled
+    state = request_state([4] * 24, [False] * 23 + [True])
+    state.prefill_runs_as_decode_np[-1] = True
+    state.num_computed_prefill_tokens_np[-1] = 275
+    runner = runner_with_state(model_with_reader(call_reader), state, 4)
+    actual, uniform = GPUModelRunner.gather_batch_req_state(runner, object(), False)
+    assert actual.decode_graph_eligible is (not enabled)
+    assert uniform == (None if enabled else 4)
+    assert actual.prefill_runs_as_decode_np is state.prefill_runs_as_decode_np

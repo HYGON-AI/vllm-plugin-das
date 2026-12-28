@@ -272,6 +272,65 @@ def _cache_views(kv_cache, head_size):
     return kv_cache.transpose(1, 2).split(head_size, dim=-1)
 
 
+def _unchunk_decode_enabled(stable):
+    # Read once per layer. Do not override explicit non-stable chunk sizes.
+    mode = os.getenv("VLLM_HCU_QSA_DECODE_UNCHUNK", "off")
+    return (
+        not stable
+        and mode == "normal"
+        and not os.getenv("DAS_QWEN4_G8_READER")
+        and "VLLM_HCU_QSA_ATTN_CHUNK_ROWS" not in os.environ
+        and qwen4_optional_ops_enabled()
+    )
+
+
+def _can_unchunk_decode(layer, metadata, query, key_cache, indices, stable):
+    # This branch only replaces a previously sliced E5M2 vendor call.
+    # Four rows per request are the TP1 DMTP k=3 decode layout.
+    n = query.shape[0]
+    if (
+        stable
+        or not 40 < n <= 128
+        or n % 4
+        or getattr(metadata, "max_query_len", None) != 4
+        or query.shape[1:] != (16, 256)
+        or query.dtype != torch.bfloat16
+        or key_cache.shape[1:] != (2144, 2, 256)
+        or key_cache.dtype != torch.uint8
+        or indices.shape != (n, 2051)
+    ):
+        return False
+
+    # A short query alone cannot distinguish decode from a mixed batch.
+    # Only use CPU-side metadata available before HIP graph capture.
+    from vllm.forward_context import is_forward_context_available
+
+    lookup = getattr(getattr(layer, "indexer", None), "_metadata", None)
+    if lookup is None or not is_forward_context_available():
+        return False
+    try:
+        side = lookup()
+    except KeyError:
+        return False
+    if not side or len(side) != 2:
+        return False
+    # Core may count a one-token prompt plus placeholder drafts as decode.
+    # The MRV2 graph admission guard excludes those batches from FULL replay.
+    if not (
+        qwen4_graph_dispatch.in_target_full_capture()
+        or getattr(side[0], "_hcu_qsa_decode_only", False)
+    ):
+        return False
+    return all(
+        getattr(m, "num_actual_tokens", None) == n
+        and getattr(m, "num_decode_tokens", None) == n
+        and getattr(m, "num_prefill_tokens", None) == 0
+        and getattr(m, "num_prefills", None) == 0
+        and getattr(m, "decode_query_len", None) == 4
+        for m in side
+    )
+
+
 def install():
     attention = qsa.Qwen4ExpQSAAttention
     impl = qsa.Qwen4ExpQSAFlashAttentionImpl
@@ -325,6 +384,11 @@ def install():
             self.attn_backend = HcuFP8QSAFlashAttentionBackend
             self.impl.kv_cache_dtype = kv_cache_dtype
             self.impl._hcu_qsa_reader = read
+            self.impl._hcu_unchunk_decode = (
+                kv_cache_dtype == _E5M2 and _unchunk_decode_enabled(stable)
+            )
+            if self.impl._hcu_unchunk_decode:
+                qwen4_graph_dispatch.install_decode_phase()
             g8_path = os.getenv("DAS_QWEN4_G8_READER")
             if g8_path and not stable and kv_cache_dtype == _E5M2:
                 from . import qwen4_g8_reader
@@ -580,6 +644,15 @@ def install():
                 and chunk_rows > 0
                 and chunk_rows < attn_n
                 and (stable or (attn_n <= 128 and getattr(attn_metadata, "max_query_len", 999) <= 16))
+                and not (
+                    getattr(self, "_hcu_unchunk_decode", False)
+                    and not start
+                    and g8 is None
+                    and chunk_rows == 40
+                    and _can_unchunk_decode(
+                        layer, attn_metadata, attention_query, key_cache, logical_indices, stable
+                    )
+                )
             ):
                 t2r_slice = token_to_req[start:n]
                 for off in range(0, attn_n, chunk_rows):

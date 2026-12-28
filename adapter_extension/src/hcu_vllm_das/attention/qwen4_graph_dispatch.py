@@ -20,6 +20,40 @@ def in_target_full_warmup():
     return _TARGET_FULL_WARMUP.get()
 
 
+def install_decode_phase():
+    """Preserve the pre-mask MRV2 request phase on QSA side metadata."""
+    import numpy as np
+    from vllm.models.qwen4_exp.common.qsa_cache import QSAForwardMetadata
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    prepare = MambaHybridModelState.prepare_attn
+    if getattr(prepare, "_hcu_qsa_decode_phase", False):
+        return
+
+    @wraps(prepare)
+    def with_phase(self, input_batch, *args, **kwargs):
+        # A prompt extension may be masked out of Core's is_prefilling tensor.
+        # Use only the CPU array and attach the decision to this batch.
+        flags = getattr(input_batch, "is_prefilling_np", None)
+        count = getattr(input_batch, "num_reqs", 0)
+        decode = (
+            isinstance(flags, np.ndarray)
+            and flags.dtype == np.bool_
+            and flags.ndim == 1
+            and 0 < count <= len(flags)
+            and not flags[:count].any()
+        )
+        result = prepare(self, input_batch, *args, **kwargs)
+        if isinstance(result, dict):
+            for meta in result.values():
+                if isinstance(meta, QSAForwardMetadata):
+                    meta._hcu_qsa_decode_only = decode
+        return result
+
+    with_phase._hcu_qsa_decode_phase = True
+    MambaHybridModelState.prepare_attn = with_phase
+
+
 def install(target_models, qsa_layer):
     from vllm.config import CUDAGraphMode
     from vllm.v1.worker.gpu.cudagraph_utils import (
@@ -123,7 +157,11 @@ def install(target_models, qsa_layer):
                 getattr(impl, "num_heads", None),
                 getattr(impl, "num_kv_heads", None),
                 getattr(impl, "head_size", None),
-            ) == (8, 1, 256):
+            ) in (
+                ((8, 1, 256), (16, 2, 256))
+                if getattr(impl, "_hcu_unchunk_decode", False)
+                else ((8, 1, 256),)
+            ):
                 # Keep GDN's prefill_runs_as_decode_np and other per-row state.
                 return state._replace(decode_graph_eligible=False), None
         return result
