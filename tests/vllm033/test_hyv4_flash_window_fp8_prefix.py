@@ -74,6 +74,10 @@ class Tensor:
         raise AssertionError('No GPU value read or synchronization is allowed')
 
 
+class CompressedProducer(NS):
+    pass
+
+
 class WindowProducer:
     def __init__(self, window=512, device=None):
         self.window = window
@@ -150,6 +154,9 @@ def setup(monkeypatch):
     swa = ModuleType(package+'.swa'); swa.FlashWindowIndexer = WindowProducer
     monkeypatch.setitem(sys.modules, package, parent)
     monkeypatch.setitem(sys.modules, package+'.swa', swa)
+    compressed = ModuleType(package + '.compressed_indexer')
+    compressed.FlashCompressedIndexer = CompressedProducer
+    monkeypatch.setitem(sys.modules, compressed.__name__, compressed)
     pcp = ModuleType(package + '.pcp_runtime')
     pcp.enabled = lambda config: config.parallel_config.prefill_context_parallel_size > 1
     pcp.require_core_contract = lambda: None
@@ -384,13 +391,13 @@ def test_pcp_h64_swa_has_own_scheduler(setup, case):
          'boundary': 64, 'irregular': 513}.get(case, 1024)
     obj, _, _, _, meta = setup.make(owner, heads)
     if case == 'compressed':
-        obj._indexer = NS(topk_indices_buffer=owner.topk_indices_buffer)
+        obj._indexer = CompressedProducer(topk_indices_buffer=owner.topk_indices_buffer)
     q = Tensor((1, t, heads, 576), device=dev)
     cache = Tensor((4096, 64, 656), 'uint8', dev)
     if case == 'padded':
         cache.is_contiguous = lambda: False
     indices = Tensor((1, t, 2048), 'int32', dev)
-    narrow = case in ('valid', 'small', 'ep_off', 'pcp4', 'boundary', 'irregular')
+    narrow = case in ('valid', 'small', 'ep_off', 'pcp4', 'boundary', 'irregular', 'd_model')
     assert not obj._use_fp8_small_heads(q, cache, indices)
     invoke((obj, q, cache, indices, meta))
     call = setup.provider.calls[-1]
@@ -426,7 +433,7 @@ def test_h32_reuses_only_real_head_leaf(setup, case):
         _flag=lambda name, default: default and case != 'rollback',
     )
     dev = Device('cuda', 0)
-    owner = NS(topk_indices_buffer=Tensor((8192, 2048), 'int32', dev))
+    owner = CompressedProducer(topk_indices_buffer=Tensor((8192, 2048), 'int32', dev))
     impl, _, _, _, meta = setup.make(owner, 32)
     q = Tensor((1, 1024, 32, 576), device=dev)
     cache = Tensor((512, 64, 656), 'uint8', dev)
@@ -437,7 +444,7 @@ def test_h32_reuses_only_real_head_leaf(setup, case):
     assert not impl._use_fp8_small_heads(q, cache, ids)
     out, lse = invoke((impl, q, cache, ids, meta))
     call = setup.provider.calls[-1]
-    real_heads = case in ('on', 'pcp4', 'ep_off')
+    real_heads = case in ('on', 'pcp4', 'ep_off', 'd')
     assert call['q'].shape[2] == (32 if real_heads else 64)
     assert (call['tile_scheduler_metadata'] is not meta.scheduler_metadata) == real_heads
     assert call['indices'].shape[-1] == width
@@ -445,7 +452,8 @@ def test_h32_reuses_only_real_head_leaf(setup, case):
 
 
 def d4_window(setup, monkeypatch, *, flag=None, small=None, consumer=True, dfly=True,
-              adaptive=False, invariant=False, master=True, hisparse=False, heads=32):
+              adaptive=False, invariant=False, master=True, hisparse=False, heads=32,
+              tp=2, pcp=1):
     setup.cuda.current = 0
     setup.cuda.is_current_stream_capturing = lambda: True
     device = Device('cuda', 0)
@@ -457,7 +465,9 @@ def d4_window(setup, monkeypatch, *, flag=None, small=None, consumer=True, dfly=
         monkeypatch.setitem(sys.modules, ns['__package__']+'.'+name, NS(**fn))
     config = ns['get_current_vllm_config']()
     parallel = config.parallel_config
-    parallel.tensor_parallel_size = parallel.data_parallel_size = 2
+    parallel.tensor_parallel_size = tp
+    parallel.prefill_context_parallel_size = pcp
+    parallel.data_parallel_size = 2
     parallel.pipeline_parallel_size = 1
     parallel.enable_expert_parallel = False
     config.speculative_config = NS(enable_adaptive_verification=adaptive)
@@ -599,3 +609,51 @@ def test_local_h16_fallback(setup, monkeypatch, case):
                  "int64" if case == "dtype" else "int32", dev)
     invoke((obj, q, cache, ids, metadata))
     assert setup.provider.calls[-1]["q"].shape[2] == 64
+
+
+@pytest.mark.parametrize("tp,pcp", [(1, 1), (1, 4), (2, 2), (2, 4), (4, 1)])
+@pytest.mark.parametrize("rows,heads,expected,k", [
+    (48, 32, 32, 512), (24, 32, 32, 2048), (63, 64, 64, 2048), (64, 64, 64, 512),
+])
+def test_window_uses_local_layout_for_both_roles(
+    setup, monkeypatch, tp, pcp, rows, heads, expected, k,
+):
+    obj, cache, meta, device = d4_window(setup, monkeypatch, tp=tp, pcp=pcp, heads=heads)
+    q = Tensor((1, rows, heads, 576), device=device)
+    ids = Tensor((1, rows, 2048), "int32", device)
+    invoke((obj, q, cache, ids, meta))
+    call = setup.provider.calls[-1]
+    assert (call["q"].shape[2], call["indices"].shape[-1]) == (expected, k)
+
+
+@pytest.mark.parametrize("pcp", [1, 2, 4])
+@pytest.mark.parametrize("window_flag", [True, False])
+def test_compressed_h32_never_bypasses_short_or_disabled_window(
+    setup, monkeypatch, pcp, window_flag,
+):
+    obj, cache, meta, device = d4_window(
+        setup, monkeypatch, pcp=pcp, flag=window_flag, small=False,
+    )
+    q = Tensor((1, 24, 32, 576), device=device)
+    ids = Tensor((1, 24, 2048), "int32", device)
+    source = obj.topk_indices_buffer
+    for owner in (obj._indexer, None, NS(topk_indices_buffer=source),
+                  CompressedProducer(topk_indices_buffer=source)):
+        obj._indexer = owner
+        invoke((obj, q, cache, ids, meta))
+        call = setup.provider.calls[-1]
+        assert call["q"].shape[2] == (32 if type(owner) is CompressedProducer else 64)
+        assert call["indices"].shape[2] == 2048
+        assert meta.scheduler_metadata.config.topk == 2048
+
+
+@pytest.mark.parametrize("pcp", [1, 2, 4])
+@pytest.mark.parametrize("rows,expected", [(3, 64), (24, 32), (96, 16)])
+def test_h16_uses_local_reduction_under_pcp(setup, monkeypatch, pcp, rows, expected):
+    obj, cache, meta, device = d4_window(setup, monkeypatch, heads=16, pcp=pcp)
+    q = Tensor((1, rows, 16, 576), device=device)
+    ids = Tensor((1, rows, 2048), "int32", device)
+    invoke((obj, q, cache, ids, meta))
+    call = setup.provider.calls[-1]
+    assert call["q"].shape[2] == expected
+    assert call["indices"].shape[2] == 2048

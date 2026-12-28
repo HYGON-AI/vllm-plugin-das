@@ -140,8 +140,8 @@ class FlashSparseImpl(CoreSinkImpl):
         # Qualify the current worker device once, outside compilation/capture.
         # Keep bank and real-head admission scoped to qualified worker pairs.
         self._hcu_window_device = None
-        self._hcu_pcp_window = False
-        self._hcu_pcp_h32_device = None
+        self._hcu_window_h64 = False
+        self._hcu_compressed_h32_device = None
         self._hcu_d4_window = False
         self._hcu_decode_h16_device = None
         self._hcu_fp8_ds_mla_writer = False
@@ -157,17 +157,6 @@ class FlashSparseImpl(CoreSinkImpl):
             properties = torch.cuda.get_device_properties(device)
             arch = properties.gcnArchName.split(":")[0]
             self._hcu_fp8_ds_mla_writer = arch == "gfx936"
-            # The kernel consumes rank-local queries and pages. PCP width,
-            # expert placement and KV transport do not determine either shape.
-            # The leaf checks the live window owner before narrowing the indices.
-            if (pcp and arch == "gfx936" and self.kv_cache_dtype == "fp8_ds_mla"
-                    and config.attention_config.hisparse_config is None
-                    and fp8_fusions_enabled() and not envs.VLLM_BATCH_INVARIANT):
-                if self.num_heads == 64 and _flag("HCU_HY4_FLASH_PCP_SWA512", default=True):
-                    self._hcu_window_device = torch.device("cuda", device)
-                    self._hcu_pcp_window = True
-                if self.num_heads == 32 and _flag("HCU_HY4_FLASH_PCP_MLA_H32", default=True):
-                    self._hcu_pcp_h32_device = torch.device("cuda", device)
             qualified_worker = arch == "gfx938"
             if arch == "gfx936":
                 from .fullgraph_runner import _qualified_worker_tuple
@@ -200,22 +189,29 @@ class FlashSparseImpl(CoreSinkImpl):
                 # the owned BF16 copy without enabling real-head MLA kernels.
                 self._hcu_query_concat_device = torch.device("cuda", device)
                 self._hcu_query_concat_heads = (16, 32, 64)
-            # Only the live per-rank FP8 layout controls these kernels. They
-            # need neither a particular DFly graph nor a KV connector.
-            if (not pcp and arch == "gfx936" and self.kv_cache_dtype == "fp8_ds_mla"
-                    and self.num_heads in (16, 32) and fp8_fusions_enabled()
+            # After remapping, the kernel sees local heads, pages and indices.
+            # Select both window and compressed attention on every rank. Keep
+            # the existing switches for users who explicitly opt out.
+            if (arch == "gfx936" and self.kv_cache_dtype == "fp8_ds_mla"
                     and config.attention_config.hisparse_config is None
-                    and not envs.VLLM_BATCH_INVARIANT):
+                    and fp8_fusions_enabled() and not envs.VLLM_BATCH_INVARIANT):
+                local_device = torch.device("cuda", device)
                 self._hcu_decode_cus = properties.multi_processor_count
-                if self.num_heads == 32 and _flag("HCU_HY4_FLASH_D4_SWA_H32", default=True):
-                    self._hcu_window_device = torch.device("cuda", device)
-                    self._hcu_d4_window = True
-                    self._hcu_d4_capture_rows = set()
-                    self._hcu_d4_small_window = _flag(
-                        "HCU_HY4_FLASH_D4_SWA_SMALL_H32", default=True)
-                    self._hcu_d4_full_width_rows = set()
-                if self.num_heads == 16 and self._hcu_small_head_device is None:
-                    self._hcu_decode_h16_device = torch.device("cuda", device)
+                if self.num_heads == 64 and _flag("HCU_HY4_FLASH_PCP_SWA512", default=True):
+                    self._hcu_window_device = local_device
+                    self._hcu_window_h64 = True
+                elif self.num_heads == 32:
+                    if _flag("HCU_HY4_FLASH_PCP_MLA_H32", default=True):
+                        self._hcu_compressed_h32_device = local_device
+                    if _flag("HCU_HY4_FLASH_D4_SWA_H32", default=True):
+                        self._hcu_window_device = local_device
+                        self._hcu_d4_window = True
+                        self._hcu_d4_capture_rows = set()
+                        self._hcu_d4_small_window = _flag(
+                            "HCU_HY4_FLASH_D4_SWA_SMALL_H32", default=True)
+                        self._hcu_d4_full_width_rows = set()
+                elif self.num_heads == 16 and self._hcu_small_head_device is None:
+                    self._hcu_decode_h16_device = local_device
         self._install_hisparse_hook()
         if self._hcu_query_concat_device is not None:
             try:
@@ -586,7 +582,7 @@ class FlashSparseImpl(CoreSinkImpl):
             return None
         source = owner.topk_indices_buffer
         width = 512
-        if getattr(self, "_hcu_pcp_window", False):
+        if getattr(self, "_hcu_window_h64", False):
             # With fewer than 64 rows, cropping can change the split-K
             # reduction. Preserve Core's full width for those short queries.
             if (not self._qualified_sparse_fp8_query_batch(q)
@@ -658,20 +654,26 @@ class FlashSparseImpl(CoreSinkImpl):
             and indices.stride(-1) == 1
         )
 
-    def _use_pcp_h32(self, q, cache, indices):
-        # The compact separate-prefill path has a different ABI. Bind only
-        # the paged FP8 leaf and keep all 2048 compressed index columns.
-        dev = getattr(self, "_hcu_pcp_h32_device", None)
+    def _use_compressed_h32(self, q, cache, indices):
+        # Never let a window fallback (including an explicit opt-out) use
+        # the compressed path. Core buffer replacement clears the owner.
+        dev = getattr(self, "_hcu_compressed_h32_device", None)
+        if dev is None:
+            return False
+        from .compressed_indexer import FlashCompressedIndexer
+
+        owner = getattr(self, "_indexer", None)
         return (
-            dev is not None and q.device == dev and q.ndim == 4
+            type(owner) is FlashCompressedIndexer
+            and q.device == dev and q.ndim == 4
             and q.shape[0] == 1 and 1 <= q.shape[1] <= 1024
             and q.shape[2:] == (32, 576) and q.dtype == torch.bfloat16
             and self.fp8_decode_padded_heads == 64
             and cache.device == dev and cache.dtype == torch.uint8
             and cache.ndim == 3 and cache.shape[1:] == (64, 656)
             and cache.is_contiguous() and indices.device == dev
+            and indices.ndim == 3 and indices.shape == (*q.shape[:2], 2048)
             and indices.dtype == torch.int32 and indices.stride(-1) == 1
-            and indices.shape == (*q.shape[:2], 2048)
         )
 
     def _decode_h16_width(self, q, cache, indices) -> int | None:
@@ -707,7 +709,7 @@ class FlashSparseImpl(CoreSinkImpl):
         )
         use_small_heads = self._use_fp8_small_heads(
             q, kv_c_and_k_pe_cache, topk_indices
-        ) or self._use_pcp_h32(q, kv_c_and_k_pe_cache, topk_indices)
+        ) or self._use_compressed_h32(q, kv_c_and_k_pe_cache, topk_indices)
         d4_window = window_width is not None and getattr(self, "_hcu_d4_window", False)
         if d4_window:
             # Never change the shared H64 scheduler or crop compressed indices.
@@ -755,10 +757,10 @@ class FlashSparseImpl(CoreSinkImpl):
             indices=topk_indices.clone(),
             attn_sink=sinks,
         )
-        if window_width == 512 and getattr(self, "_hcu_pcp_window", False):
-            logger.info_once("HYV4 PCP window FlashMLA H64 K512 active")
-        if use_small_heads and heads == 32 and getattr(self, "_hcu_pcp_h32_device", None) is not None:
-            logger.info_once("HYV4 PCP FlashMLA H32 K2048 active")
+        if window_width == 512 and getattr(self, "_hcu_window_h64", False):
+            logger.info_once("HYV4 window FlashMLA H64 K512 active")
+        if use_small_heads and heads == 32 and not d4_window:
+            logger.info_once("HYV4 compressed FlashMLA H32 K2048 active")
         if d4_window and torch.cuda.is_current_stream_capturing():
             # Report the two kernel widths independently to worker inspection.
             rows = (self._hcu_d4_capture_rows if window_width == 512
