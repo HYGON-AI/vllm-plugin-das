@@ -1,15 +1,15 @@
-"""Opt-in gfx936 PA integration checks; no model or performance measurements.
+"""Opt-in gfx936 PA integration checks in a fresh process on one leased BW100.
 
-Run only in a fresh process on an explicitly leased device. Required variables:
-VLLM_HCU_RUN_PA_DEVICE_TESTS=1, QWEN_PA_TEST_CORE_SHA256,
-QWEN_PA_TEST_EXPECTED_PCI and QWEN_PA_TEST_OUTPUT (persistent evidence directory).
-The installed wrapper must be this reviewed revision and exact96fe/6cfed FA.
-All16 ordinary native/standalone candidates must use the new precision entry
-and unchanged independent FP32/product ORACLE1 gates. Six original non-unit
-fixtures are explicit saved-Core bitwise/zero-PA fallbacks, not new ABI cases.
-The old4735 raw-tail xfail remains separate and uses that exact old library.
-Both production-tail regressions must actually submit the new entry through
-DAS native/standalone, including high physical pages and changed-input Graph.
+Set VLLM_HCU_RUN_PA_DEVICE_TESTS, VLLM_HCU_USE_CUSTOM_OPS,
+VLLM_HCU_QWEN_PA_DECODE and its _AUDIT and _AUDIT_ORACLE flags to 1.
+Provide VLLM_HCU_QWEN_PA_DECODE_MANIFEST for the qualified extension,
+QWEN_PA_TEST_CORE_SHA256 for the wrapper, QWEN_PA_TEST_EXPECTED_PCI and
+a fresh absolute QWEN_PA_TEST_OUTPUT directory. Set
+VLLM_HCU_QWEN_PA_DECODE_AUDIT_CAPTURE to a subdirectory of that output.
+
+Unit-scale cases check the candidate against FP32 and the product audit.
+Non-unit cases require bitwise equality to Core and zero PA submissions.
+Both interfaces exercise the probability tail with changed-input graph replay.
 """
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ import ctypes
 import gc
 import hashlib
 import inspect
-import importlib.util
 import json
 import math
 import os
@@ -33,7 +32,6 @@ pytestmark = pytest.mark.skipif(os.environ.get("VLLM_HCU_RUN_PA_DEVICE_TESTS") !
                               reason="Requires explicit device lease and operator identity")
 LIBRARY_SHA = "6cfed0f531788ac118221708702176260dda4587349fdf12207d2696985d3dac"
 NEW_ENTRY = "forward_precise_bf16_residual"
-LEGACY_SHA = "4735927f575674dcef6b20b8778f6c6c4a0258289abc4ecc43e9c7f26f4b2815"
 STD = .0625
 R1_TEST_SHA = "2ac37d9a017294477482bb7c92e958c879d14128ecbc60657c4ae9b6a76a396f"
 
@@ -279,6 +277,15 @@ class Pages:
                         output=self.out.cpu()), path)
 
 
+def _finish_case(runtime, keep, name, report):
+    try:
+        (runtime["output"] / (name + ".json")).write_text(json.dumps(report, indent=2) + "\n")
+    finally:
+        # Drop the case's graph before releasing its stream workspace.
+        gc.collect()
+        runtime["pa"].release_profile_workspaces(runtime["device"], keep)
+
+
 def exercise(runtime, pages, name, standalone, scales=(None, None), expect_pa=True):
     pa, device = runtime["pa"], runtime["device"]
     parameters = pages.arguments(scales) if standalone else None
@@ -395,11 +402,8 @@ def exercise(runtime, pages, name, standalone, scales=(None, None), expect_pa=Tr
             report["sample_save_error"] = repr(error)
         raise
     finally:
-        (runtime["output"]/(name+".json")).write_text(json.dumps(report, indent=2)+"\n")
         del graph
-        gc.collect()
-        # This fresh, model-free process owns these temporary test graphs only.
-        pa.release_profile_workspaces(device, keep)
+        _finish_case(runtime, keep, name, report)
 
 
 @pytest.mark.parametrize("lengths,rank", [
@@ -420,38 +424,28 @@ def host_backend_scope(runtime, tensors, host_values, action):
     return module.FlashAttentionImpl().forward(layer)
 
 
-@pytest.mark.parametrize("lengths,shape,scales,large", [
-    ([513], (), (1., 1.), False), ([0, 511], (1,), (1., 1.), False),
-    (([0, 512, 513, 40960]*8), (1, 1, 1, 1), (1., 1.), False),
-    ([512]*64, (1,), (1., 1.), False), ([0, 0], (), (1., 1.), False),
-    ([7, 513]*16, (1,), (1., 1.), True),
-])
-def test_real_standalone_final_semantics_without_raw_native(runtime, monkeypatch, lengths, shape, scales, large):
-    def forbidden(*a, **k):
-        pytest.fail("Standalone reference/candidate reached raw native PA")
-    monkeypatch.setattr(runtime["native"], "paged_attention", forbidden)
-    descales = tuple(torch.full(shape, value, dtype=torch.float32, device="cuda") for value in scales)
-    def run():
-        exercise(runtime, Pages(lengths, 3, True, large),
-                 "standalone_b%d_k%d_large%d_std%g" % (len(lengths), max(lengths), large, STD), True, descales)
-    host_backend_scope(runtime, descales, (1.,1.), run)
-
-
+@pytest.mark.parametrize("unit", [True, False], ids=["PA512", "Core"])
 @pytest.mark.parametrize("lengths,shape,scales,large", [
     ([513], (), (.5, .5), False), ([0, 511], (1,), (.5, .5), False),
     (([0, 512, 513, 40960]*8), (1, 1, 1, 1), (.5, .5), False),
     ([512]*64, (1,), (.7, 1.3), False), ([0, 0], (), (.5, .5), False),
     ([7, 513]*16, (1,), (.5, .5), True),
 ])
-def test_nonunit_standalone_retains_saved_Core_without_PA(runtime, monkeypatch, lengths, shape, scales, large):
+def test_standalone_scale_dispatch(runtime, monkeypatch, unit, lengths, shape, scales, large):
     def forbidden(*a, **k):
         pytest.fail("Standalone reference/candidate reached raw native PA")
+
     monkeypatch.setattr(runtime["native"], "paged_attention", forbidden)
+    if unit:
+        scales = (1., 1.)
     descales = tuple(torch.full(shape, value, dtype=torch.float32, device="cuda") for value in scales)
+
     def run():
+        prefix = "standalone" if unit else "nonunit_standalone"
         exercise(runtime, Pages(lengths, 3, True, large),
-                 "nonunit_standalone_b%d_k%d_large%d_std%g" % (len(lengths), max(lengths), large, STD),
-                 True, descales, expect_pa=False)
+                 "%s_b%d_k%d_large%d_std%g" % (prefix, len(lengths), max(lengths), large, STD),
+                 True, descales, expect_pa=unit)
+
     host_backend_scope(runtime, descales, scales, run)
 
 
@@ -501,45 +495,7 @@ def test_strict_oracle0_std2_rejects_without_publishing(runtime, monkeypatch):
         (runtime["output"] / "strict_oracle0_std2_expected_rejection.json").write_text(json.dumps(report, indent=2)+"\n")
 
 
-def test_inherited_tiny_probability_tail_is_an_explicit_diagnostic(runtime):
-    pages = Pages([512], 4, False)
-    pages.q_storage.zero_()
-    pages.q[..., 0] = 16
-    keys = torch.zeros(pages.k.shape, dtype=torch.bfloat16, device="cuda")
-    values = torch.full_like(keys, 57344)
-    first = pages.host_table[0][0]
-    keys[first, :, 0, 0] = 20
-    values[first, :, 0, :] = 0
-    pages.k.view(torch.uint8).copy_(keys.to(torch.float8_e5m2).view(torch.uint8))
-    pages.v.view(torch.uint8).copy_(values.to(torch.float8_e5m2).view(torch.uint8))
-    assert runtime["pa"].prepare_for_stream(runtime["device"])
-    _, workspace = runtime["pa"]._candidate_resources(runtime["device"])
-    # Load the exact old artifact only for its preserved diagnostic; it is
-    # never returned by the current production qualifier or prepared cache.
-    manifest=Path(os.environ["QWEN_PA_TEST_LEGACY_MANIFEST"])
-    proof=json.loads(manifest.read_text());library=manifest.parent/proof["library"]
-    assert proof["fa_commit"]=="f68c1a8dd163701a729d4c4adaeb2d552b7c5b6b"
-    assert proof["library_sha256"]==LEGACY_SHA and hashlib.sha256(library.read_bytes()).hexdigest()==LEGACY_SHA
-    spec=importlib.util.spec_from_file_location("legacy_tail_diagnostic.qwen36_pa_decode_probe",library)
-    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-    module.forward_precise_fp32_partial(pages.out, pages.q, pages.k, pages.v,
-        pages.table, pages.lengths, 512, 512, workspace)
-    torch.cuda.synchronize()
-    expected = 511*math.exp(-20)/(1+511*math.exp(-20))*57344
-    actual = float(pages.out[0, 0, 0, 0])
-    record = dict(kind="known_kernel_limit_diagnostic", diagnostic_only=True, qualified=False, kernel_fix_claimed=False,
-                  library_sha256=LEGACY_SHA, source_commit=proof["fa_commit"], function="forward_precise_fp32_partial",
-                  library_path=str(library), qualified_DAS_library_sha256=LIBRARY_SHA,
-                  qualified_DAS_entry=NEW_ENTRY, expected_fp32=expected, observed=actual,
-                  scope="Inherited FP16 P underflow; excluded from ordinary small-std qualification")
-    (runtime["output"]/"known_tiny_tail_diagnostic.json").write_text(json.dumps(record, indent=2)+"\n")
-    assert bool((pages.out == 0).all()) and expected > .05, "Unexpected change to the frozen known boundary"
-    pytest.xfail("Known approved-kernel FP16 probability underflow; wrapper repair does not fix its math")
-
-
-@pytest.mark.parametrize("large", [False, True])
-def test_actual_DAS_new_entry_preserves_tail_at_both_interfaces(runtime, monkeypatch, large):
-    """Require real new-entry submission, with no original/Core tail waiver."""
+def exercise_tail(runtime, monkeypatch, large):
     pa, fa_utils = runtime["pa"], runtime["fa_utils"]
     monkeypatch.setenv("VLLM_HCU_QWEN_PA_DECODE_AUDIT", "0")
     monkeypatch.setenv("VLLM_HCU_QWEN_PA_DECODE_AUDIT_ORACLE", "0")
@@ -611,5 +567,10 @@ def test_actual_DAS_new_entry_preserves_tail_at_both_interfaces(runtime, monkeyp
                           high_physical_id=pages.pool-1 if large else None,
                           high_physical_byte_offset=(pages.pool-1)*pages.k.stride(0) if large else None)
     finally:
-        (runtime["output"]/("production_tail_route_large%d.json"%large)).write_text(json.dumps(report,indent=2)+"\n")
-        del graph;gc.collect();pa.release_profile_workspaces(runtime["device"],keep)
+        del graph
+        _finish_case(runtime, keep, "production_tail_route_large%d" % large, report)
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_actual_DAS_new_entry_preserves_tail_at_both_interfaces(runtime, monkeypatch, large):
+    exercise_tail(runtime, monkeypatch, large)

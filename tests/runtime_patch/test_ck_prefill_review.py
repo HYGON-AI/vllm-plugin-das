@@ -235,30 +235,61 @@ def test_audit_preserves_failure_and_captures_failed_head(monkeypatch, tmp_path,
         assert sample['native_state'][0, 0] == 0
 
 
-def test_reused_bounds_follow_runtime_policy_and_ck_availability(monkeypatch):
-    returned = object()
-    original = Mock(return_value=returned)
-
+@pytest.fixture
+def builder_cls():
+    # Installation wraps the class method, so each case needs a fresh owner.
     class Builder:
-        def _build_chunk_metadata(self, prefill_query_start_loc, prefill_query_start_loc_cpu, device):
-            return original(prefill_query_start_loc, prefill_query_start_loc_cpu, device)
+        original = Mock(return_value=(object(), object()))
 
-    rule, args, _ = fixture(monkeypatch, snapshot=True, builder=Builder)
+        def _build_chunk_metadata(self, prefill_query_start_loc, prefill_query_start_loc_cpu, device):
+            return self.original(prefill_query_start_loc, prefill_query_start_loc_cpu, device)
+
+    return Builder
+
+
+def test_preserves_builder_result_and_refreshes_reused_tensor(builder_cls):
+    assert ck._install_cpu_metadata(builder_cls, lambda: True)
+    assert not ck._install_cpu_metadata(builder_cls, lambda: True)
+    build = builder_cls()._build_chunk_metadata
+    cpu = torch.tensor([0, 1, 65, 132], dtype=torch.int32)
+    cu = torch.empty_like(cpu)
+    returned = builder_cls.original.return_value
+    assert build(cu, cpu, 'cpu') is returned
+    first = ck._host_bounds(cu)
+    assert first == (0, 1, 65, 132)
+    cpu.copy_(torch.tensor([0, 64, 129, 2048]))
+    assert first == (0, 1, 65, 132)
+    assert build(cu, cpu, 'cpu') is returned
+    assert ck._host_bounds(cu) == (0, 64, 129, 2048)
+    assert builder_cls.original.call_count == 2
+
+
+def test_mixed_decode_prefill_rebased_bounds(builder_cls):
+    ck._install_cpu_metadata(builder_cls, lambda: True)
+    starts = torch.tensor([0, 1, 2, 3, 640, 832], dtype=torch.int64)
+    prefill = starts[3:] - 3
+    cu = prefill.clone()
+    builder_cls()._build_chunk_metadata(cu, prefill, 'cpu')
+    assert ck._host_bounds(cu) == (0, 637, 829)
+
+
+def test_reused_bounds_follow_runtime_policy_and_ck_availability(monkeypatch, builder_cls):
+    rule, args, _ = fixture(monkeypatch, snapshot=True, builder=builder_cls)
     load = Mock(return_value=None)
     monkeypatch.setattr(ck, '_load_ck_kernels', load)
     cu = args[-1]
     cpu = torch.tensor([0, 8192], dtype=torch.int32)
     convert = Mock(wraps=cpu.tolist)
     monkeypatch.setattr(cpu, 'tolist', convert)
-    builder = Builder()
+    builder = builder_cls()
 
     def build(master, provider, expected):
         monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', master)
         monkeypatch.setattr(backend, '_prefill_requested', provider)
         convert.reset_mock()
-        original.reset_mock()
-        assert builder._build_chunk_metadata(cu, cpu, 'cuda') is returned
-        original.assert_called_once_with(cu, cpu, 'cuda')
+        builder.original.reset_mock()
+        assert builder._build_chunk_metadata(cu, cpu, 'cuda') is builder.original.return_value
+        builder.original.assert_called_once_with(cu, cpu, 'cuda')
         if expected is None:
             convert.assert_not_called()
             assert not hasattr(cu, ck._HOST_BOUNDS)
@@ -313,26 +344,20 @@ def test_capture_skips_bounds_and_first_ck_lookup(monkeypatch, snapshot, master)
 
 
 @torch.inference_mode()
-def test_new_build_invalidates_only_aliases_even_on_error(monkeypatch):
-    original = Mock()
-
-    class Builder:
-        def _build_chunk_metadata(self, prefill_query_start_loc, prefill_query_start_loc_cpu, device):
-            return original()
-
-    fixture(monkeypatch, snapshot=True, builder=Builder)
+def test_new_build_invalidates_only_aliases_even_on_error(monkeypatch, builder_cls):
+    fixture(monkeypatch, snapshot=True, builder=builder_cls)
     monkeypatch.setattr(backend, '_prefill_requested', backend.AITER)
     cu = torch.tensor([0, 4096, 8192], dtype=torch.int32)
     other = cu.clone()
     alias = cu.view_as(cu)
-    build = Builder()._build_chunk_metadata
+    build = builder_cls()._build_chunk_metadata
     build(cu, cu.clone(), cu.device)
     build(other, other.clone(), other.device)
     assert ck._host_bounds(cu) == (0, 4096, 8192)
     build(alias, alias.clone(), alias.device)
     assert ck._host_bounds(cu) is None
     assert ck._host_bounds(alias) == (0, 4096, 8192)
-    original.side_effect = RuntimeError('build failed')
+    builder_cls.original.side_effect = RuntimeError('build failed')
     with pytest.raises(RuntimeError, match='build failed'):
         build(cu, cu.clone(), cu.device)
     assert ck._host_bounds(alias) is None
@@ -342,12 +367,8 @@ def test_new_build_invalidates_only_aliases_even_on_error(monkeypatch):
 @pytest.mark.parametrize('grouped', [False, True])
 @pytest.mark.parametrize('alias', [False, True])
 @torch.inference_mode()
-def test_replay_after_eager_rebuild_uses_live_split(monkeypatch, grouped, alias):
-    class Builder:
-        def _build_chunk_metadata(self, prefill_query_start_loc, prefill_query_start_loc_cpu, device):
-            return None, None
-
-    rule, _, native = fixture(monkeypatch, snapshot=True, builder=Builder, grouped=grouped)
+def test_replay_after_eager_rebuild_uses_live_split(monkeypatch, builder_cls, grouped, alias):
+    rule, _, native = fixture(monkeypatch, snapshot=True, builder=builder_cls, grouped=grouped)
     monkeypatch.setattr(backend, '_prefill_requested', backend.AITER)
     launches = []
 
@@ -367,7 +388,7 @@ def test_replay_after_eager_rebuild_uses_live_split(monkeypatch, grouped, alias)
     def run(bounds):
         return rule.forward_native(x, x, x, x, x, state, True, bounds)
 
-    builder = Builder()
+    builder = builder_cls()
     builder._build_chunk_metadata(cu, cu.clone(), cu.device)
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
     assert run(view)[0] == 'native'

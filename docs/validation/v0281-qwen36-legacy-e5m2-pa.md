@@ -63,8 +63,11 @@ Host scale metadata must continue to match the layer; changing that static
 qualification requires a new capture. The fallback can replay changed device
 scales without recasting Q under the legacy rule.
 
-Single-element Q/K/V descales are reshaped to zero dimensions before Python
-broadcast arithmetic, including gathered LSE and stride-aware query conversion.
+Q and K descales use scalar views so higher-rank inputs preserve the query
+shape. Native PA scales its BF16 or FP16 output with a one-element view of
+the device V descale to preserve FP32 multiplication. A CPU descale paired
+with a device output stays scalar. Gathered LSE and stride-aware attention
+continue to use scalar views for all three descales.
 The CPU cancellation regression uses K scale 0.75 and the original 0.003 bound.
 The device regression adds rank-four descales, master-off, empty rows and
 changed-scale/table/length Graph replay. Native kernels and their existing

@@ -54,17 +54,7 @@ register_hcu_ci(
 )
 register_hcu_ci(
     job="accuracy-gfx936",
-    target="tests/kernels/test_vision_bias_gelu_quant.py",
-    est_time=10,
-)
-register_hcu_ci(
-    job="accuracy-gfx936",
     target="tests/kernels/test_vision_bias_residual_kernel.py",
-    est_time=10,
-)
-register_hcu_ci(
-    job="accuracy-gfx936",
-    target="tests/kernels/test_vision_bias_rotary_kernel.py",
     est_time=10,
 )
 register_hcu_ci(
@@ -75,12 +65,7 @@ register_hcu_ci(
 register_hcu_ci(
     job="accuracy-gfx936",
     target="tests/kernels/test_vision_gelu_quant.py",
-    est_time=10,
-)
-register_hcu_ci(
-    job="accuracy-gfx936",
-    target="tests/kernels/test_vision_gelu_split_layout.py",
-    est_time=10,
+    est_time=30,
 )
 register_hcu_ci(
     job="accuracy-gfx936",
@@ -90,7 +75,7 @@ register_hcu_ci(
 register_hcu_ci(
     job="accuracy-gfx936",
     target="tests/kernels/test_vision_strided_rotary_kernel.py",
-    est_time=10,
+    est_time=20,
 )
 register_hcu_ci(
     job="accuracy-gfx936",
@@ -101,6 +86,19 @@ register_hcu_ci(
     job="accuracy-gfx936",
     target="tests/kernels/test_fp8_large_cache_decode.py",
     est_time=60,
+)
+register_hcu_ci(
+    job="accuracy-gfx936",
+    target="tests/kernels/test_gfx936_prefill.py",
+    est_time=60,
+)
+register_hcu_ci(
+    job="accuracy-gfx936",
+    target=(
+        "tests/runtime_patch/test_flash_attention_and_pp.py"
+        "::test_hcu_fa_native_pa_preserves_fp32_v_descale"
+    ),
+    est_time=10,
 )
 register_hcu_ci(
     job="accuracy-gfx936",

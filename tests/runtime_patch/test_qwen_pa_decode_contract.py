@@ -57,8 +57,8 @@ def _load_subject(monkeypatch):
     common = ROOT / "vllm_hcu/patch/worker/op_opt/_common.py"
     _module(monkeypatch, "vllm_hcu.patch.worker.op_opt._common", common)
     adapters = []
-    for suffix in ["backend", "interface", "route"]:
-        stem = "patch_qwen_pa_decode_" + suffix
+    for stem in ("patch_qwen_pa_decode_backend", "patch_qwen_pa_decode_interface",
+                 "patch_qwen_pa_decode_route"):
         adapters.append(_module(monkeypatch, "vllm_hcu.patch.worker.op_opt." + stem,
                                 common.with_name(stem + ".py")))
     return subject, adapters
@@ -96,9 +96,8 @@ def test_all_callbacks_honor_master_and_keep_pa_opt_in(subject, monkeypatch, ind
     assert runtime.enabled() is enabled
     assert adapter.apply_to_module(target) is enabled
     if enabled:
-        assert len(calls) == 1
         assert not adapter.apply_to_module(target)
-        assert len(calls) == 1
+        assert calls == ([()] if installer == "install_interface" else [(target,)])
     else:
         assert not calls
         assert vars(target) == before
@@ -189,10 +188,14 @@ def test_unprepared_precision_refusal_never_reads_a_library(subject, monkeypatch
     assert not runtime._standalone_precision_qualified(torch.device("cuda",0))
 
 
-def test_core_equivalence_protocol_records_math_error_without_relaxing_pa_gate():
-    spec = importlib.util.spec_from_file_location("pa_device_protocol", PA.parents[2] / "tests/runtime_patch/test_qwen_pa_decode_device.py")
-    device = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(device)
+@pytest.fixture
+def device_protocol(monkeypatch):
+    return _module(monkeypatch, "pa_device_protocol",
+                   Path(__file__).with_name("test_qwen_pa_decode_device.py"))
+
+
+def test_core_equivalence_protocol_records_math_error_without_relaxing_pa_gate(device_protocol):
+    device = device_protocol
     arguments = _inputs(lengths=(2,))
     arguments[1].zero_()
     values = torch.zeros(arguments[3].shape, dtype=torch.bfloat16)
@@ -537,6 +540,52 @@ def test_profile_workspace_release_syncs_and_preserves_production_owners(subject
     with pytest.raises(RuntimeError):
         runtime.release_profile_workspaces(device, frozenset())
     assert len(synced) == 1 and runtime._workspaces[(device, 11)] is first
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+@pytest.mark.parametrize("tail", [False, True])
+def test_device_case_releases_temporary_stream_on_early_failure(
+    calls, device_protocol, monkeypatch, tmp_path, standalone, tail,
+):
+    pa, native, *_ = calls
+    device = torch.device("cuda", 0)
+    pa._workspaces[device, 11] = object()
+    failure = RuntimeError("before graph creation")
+    synced, samples = [], []
+
+    def fail(*args):
+        pa._workspaces[device, 22] = object()
+        raise failure
+
+    def synchronize(owner):
+        synced.append((owner, pa.snapshot_prepared_streams(owner)))
+
+    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+    monkeypatch.setattr(pa, "_native_supported", fail)
+    monkeypatch.setattr(pa, "_standalone_route_supported", fail)
+    pages = SimpleNamespace(
+        batch=1, initial=[512], rank=3 if standalone else 4, interleaved=standalone,
+        pool=64, large=False, std=.0625, k=torch.empty(1), out=torch.empty(1),
+        q_storage=SimpleNamespace(zero_=fail), arguments=lambda scales: {},
+        native_args=lambda: (), failure_sample=samples.append,
+    )
+    monkeypatch.setattr(device_protocol, "Pages", lambda *args: pages)
+    runtime = dict(pa=pa, device=device, output=tmp_path, launches=[],
+                   native=native, raw=native.paged_attention, fallback=lambda args: None,
+                   fa_utils=SimpleNamespace(_run_stride_aware_paged_attention=None))
+    with pytest.raises(RuntimeError) as caught:
+        if tail:
+            device_protocol.exercise_tail(runtime, monkeypatch, standalone)
+        else:
+            device_protocol.exercise(runtime, pages, "early", standalone)
+    assert caught.value is failure
+    assert synced == [(device, {11, 22})]
+    assert pa.snapshot_prepared_streams(device) == {11}
+    report = json.loads(next(tmp_path.glob("*.json")).read_text())
+    assert not report["qualified"]
+    if not tail:
+        assert str(failure) in report["failure"]
+        assert samples == [tmp_path / "early_failed_sample.pt"]
 
 
 @pytest.mark.parametrize("case", ["valid", "table_batch", "length_batch", "scale", "descale",
