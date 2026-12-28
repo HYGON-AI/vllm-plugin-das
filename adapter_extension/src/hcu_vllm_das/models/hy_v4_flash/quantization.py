@@ -169,8 +169,31 @@ def validate_channel_w4a8_config(config: object) -> None:
         raise ValueError(error)
 
 
+def validate_channel_int8_config(config: object) -> None:
+    """Validate HY4.1 static per-channel weights and dynamic token INT8."""
+    error = (
+        "HYV4 Flash W8A8 requires symmetric channel INT8 weights and "
+        "dynamic token INT8 activations in compressed CT format"
+    )
+    if not _matches(config, dict(quant_method="compressed-tensors",
+                                 format="int-quantized",
+                                 quantization_status="compressed")):
+        raise ValueError(error)
+    weight = dict(num_bits=8, type="int", strategy="channel", symmetric=True, dynamic=False)
+    activation = dict(num_bits=8, type="int", strategy="token", symmetric=True, dynamic=True)
+    for group in _groups(config, error):
+        w, a = group.get("weights"), group.get("input_activations")
+        if (group.get("format") != "int-quantized"
+                or not _matches(w, weight) or not _matches(a, activation)
+                or not _plain_args(w, channel=True) or not _plain_args(a, channel=True)):
+            raise ValueError(error)
+
+
 def validate_flash_quant_config(config: object) -> str:
-    """Return ``fp8`` or ``channel_w4a8`` without mutating serialized input."""
+    """Classify the serialized Flash recipe without changing it."""
+    if isinstance(config, dict) and config.get("format") == "int-quantized":
+        validate_channel_int8_config(config)
+        return "channel_int8"
     if isinstance(config, dict) and config.get("format") == "pack-quantized":
         validate_channel_w4a8_config(config)
         return "channel_w4a8"
