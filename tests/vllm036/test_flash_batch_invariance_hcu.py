@@ -7,8 +7,9 @@ import sys
 
 import pytest
 
+pytestmark = pytest.mark.hcu
 
-@pytest.mark.hcu
+
 @pytest.mark.skipif(os.getenv("VLLM036_HCU_TEST") != "1", reason="requires prepared HCU runtime")
 def test_local_fa_batch_invariance():
     subprocess.run(
