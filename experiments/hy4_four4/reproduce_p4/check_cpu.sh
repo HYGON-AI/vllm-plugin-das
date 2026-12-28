@@ -41,6 +41,21 @@ assert files('ep4async')=={**host,**delta}
 assert len(delta)==6
 extra=json.loads((tools/'overlays/async_shared.json').read_text())
 assert files('ep4asyncshare')=={**host,**delta,**extra}
+assert files('mix81')==files('mix89')==files('ep4asyncshare')
+import csv
+def table(name):
+    with (tools/'data'/name).open() as f: rows=list(csv.reader(f))[1:]
+    data={tuple(r[:-1]):r[-1] for r in rows}
+    assert len(data)==len(rows)
+    return data
+base_csv=table('value_async.csv')
+first=table('qv81.csv')
+second=table('qv89.csv')
+assert base_csv.items()<=first.items() and len(first)-len(base_csv)==23
+assert first.keys()==second.keys()
+changes=[k for k in first if first[k]!=second[k]]
+assert len(changes)==8 and all(k[0]=='T' and k[4]=='64' and second[k] in ('24268','24310') for k in changes)
+
 assert len(extra)==5
 s=json.loads((tools/'service.json').read_text())
 argv=s['argv']

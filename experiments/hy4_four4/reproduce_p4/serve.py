@@ -153,7 +153,13 @@ def materialize(args):
     if 'async50' in features:
         configure_async(argv, env)
         table=HERE/'data/value_async.csv'
-    expected = {'value_async.csv':'c17ac99a8ee7dae069f8dab55d0d70a545777da89e3d468c75bbd73f3cfdfa9b',
+    if args.variant in ('mix81','mix89'):
+        env[prefix+'ROUTE28']='1'
+        env['HY4_LINEAR_CHUNKS']='1'
+        table=HERE/'data'/('qv81.csv' if args.variant=='mix81' else 'qv89.csv')
+    expected = {'qv81.csv':'75a126d5ebe99d5f5b649450ec2ea2429fd4fe9ace9ee20dc3ec5c2e2bb728a4',
+                'qv89.csv':'76d9507a40737b551000f354207db0d9cba1d2f3f49dc0458f1ce1016c7e6e16',
+                'value_async.csv':'c17ac99a8ee7dae069f8dab55d0d70a545777da89e3d468c75bbd73f3cfdfa9b',
                 'qv.csv':'d93289acdd7282f28fd54a18811d7642b4edc177b0e093d9b62a9109989f0570',
                 'value.csv':'c54acc868a90af1ff3eae046d7782b01bc854c8896d5b8ea115220439beec966'}
     require(sha(table)==expected[table.name], 'BMM table mismatch')

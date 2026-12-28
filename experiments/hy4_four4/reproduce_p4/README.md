@@ -36,6 +36,10 @@
 
 和 ep4host 对照时重新构建、使用独立缓存。预热覆盖两组 240 条不同请求和目标并发下 80 条请求。若计时窗口出现新编译、抢占或两轮波动超限，保留原始数据并用新请求重新确认。各实例的图捕获应在计时前完成。256K C34 为内部扩展并发，模型精度和 1M 需另行验证。
 
+### 96 GB 四卡调优候选 mix81 和 mix89
+
+两者沿用 ep4asyncshare 的环境和 0.896 的显存比例，开启 ROUTE28 和 HY4_LINEAR_CHUNKS。构建与启动时使用相同的 VARIANT，每次使用独立目录和新进程。mix81 在 value_async.csv 基础上增加 23 个 Query BMM 配置。mix89 另替换 8 个 H64 Value BMM 配置。两张表针对 gfx938 64 CU 的原始张量布局和测试软件栈，换硬件或算子版本后需重新验证。表项已通过独立算子验证，整机收益和完整精度待验证。不要用 ep4asyncshare 的成绩代替这两个候选的成绩。
+
 ### 96 GB 异步调度加 DSA 共享前缀实验 ep4asyncshare
 
 使用 `VARIANT=ep4asyncshare` 和上面异步方案的相同预算。四个 rank 均应有 `HY4_DSA_SHARED exact`，检查共享页计划中的实际行数。这个版本保留了可选的路由及 RPC 代码，测量时未开启 HCU_HY4_FLASH_ROUTE28、HY4_LINEAR_CHUNKS 或 HCU_HY4_FLASH_RPC_PAIR，无须导入可选的 _hy4_rpc_pair 二进制扩展。仅在独立采集 trace 时创建 `$BUILD/run/cc/trace_slots.enabled`，记录 DSA_BARRIER71 和调度槽位。采集后移除该标记。
@@ -133,7 +137,7 @@ args=(--variant "$VARIANT" --src "$BUILD/topk/src" --model "$MODEL" --tokenizer 
       --mls "$BUILD/mls/libhy4_mls_template.so" --mqa "$BUILD/mqa"
       --devices "$DEVICES" --interface "$IFACE" --address "$NODE_IP" --port "$PORT")
 start_opts=()
-if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare ]]; then
+if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare || "$VARIANT" == mix81 || "$VARIANT" == mix89 ]]; then
     args+=(--engine-fraction "${ENGINE_FRACTION:-0.896}")
     start_opts+=(--precompile)
 elif [[ "$VARIANT" == ep4host || "$VARIANT" == ep4share || "$VARIANT" == gate30host ]]; then

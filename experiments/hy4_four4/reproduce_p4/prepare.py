@@ -32,6 +32,8 @@ OVERLAYS={
 OVERLAYS['ep4share']=(*OVERLAYS['ep4host'], 'shared')
 OVERLAYS['ep4async']=(*OVERLAYS['ep4host'], 'async50')
 OVERLAYS['ep4asyncshare']=(*OVERLAYS['ep4async'], 'async_shared')
+for candidate in ('mix81','mix89'):
+    OVERLAYS[candidate]=OVERLAYS['ep4asyncshare']
 GATE_MODES={'gate30serial':'serial','gate30equal':'equal'}
 for name in GATE_MODES:
     OVERLAYS[name]=OVERLAYS['peak29']
