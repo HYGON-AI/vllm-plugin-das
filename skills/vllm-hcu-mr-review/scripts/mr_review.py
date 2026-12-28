@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 REPO = "HYGON-AI/vllm-plugin-das"
-TARGET = "v0.36.0"
+TARGET = "main"
 
 
 def run(*args):

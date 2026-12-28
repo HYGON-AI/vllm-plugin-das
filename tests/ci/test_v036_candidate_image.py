@@ -43,7 +43,7 @@ def wheel_bytes(changed=None, omitted=None):
 
 class CandidateTests(unittest.TestCase):
     def setUp(self):
-        self.env = dict(GITHUB_REF='refs/heads/v0.36.0', GITHUB_EVENT_NAME='workflow_dispatch',
+        self.env = dict(GITHUB_REF='refs/heads/main', GITHUB_EVENT_NAME='workflow_dispatch',
             PACKAGE_VERSION='0.36.0-ci-reviewed', CORE_SOURCE='a' * 40, WHEEL_SHA256='b' * 64,
             HARBOR_SITE='registry.invalid:5000',
             BASE_IMAGE='registry.invalid:5000/hcu/base_env/vllm@sha256:' + 'c' * 64,
@@ -155,7 +155,7 @@ class CandidateTests(unittest.TestCase):
 
     def test_publisher_has_no_pr_entry_public_wheel_or_runtime_variable_write(self):
         source = (ROOT / '.github/workflows/hcu-ci-image-v036.yml').read_text()
-        self.assertIn("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/v0.36.0'", source)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", source)
         self.assertIn('ref: ${{ github.sha }}', source)
         self.assertIn('persist-credentials: false', source)
         self.assertIn('docker build --network=none', source)
@@ -172,7 +172,7 @@ class CandidateTests(unittest.TestCase):
         from test_v036_ci_image_policy import job_block
         source = (ROOT / '.github/workflows/hcu-ci-image-v036.yml').read_text()
         events = source.split('permissions:\n', 1)[0]
-        self.assertIn('branches: [v0.36.0]', events)
+        self.assertIn('branches: [main]', events)
         self.assertIn("- '.github/workflows/hcu-ci-image-v036.yml'", events)
         registration = job_block(source, 'register-manual-entry')
         self.assertIn("if: github.event_name == 'push'", registration)

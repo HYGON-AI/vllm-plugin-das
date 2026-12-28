@@ -16,7 +16,8 @@ SPEC.loader.exec_module(review)
 
 def test_review_target_and_links():
     release = json.loads((ROOT / ".github/configs/hcu-test-map-v036.json").read_text(encoding="utf-8"))
-    assert release["release"] == review.TARGET
+    assert release["release"] == "v0.36.0"
+    assert review.TARGET == "main"
     assert review.REPO == "HYGON-AI/vllm-plugin-das"
     assert "name: vllm-hcu-mr-review" in (SKILL / "SKILL.md").read_text(encoding="utf-8")
     assert (SKILL / "example/usage.md").is_file()
@@ -59,10 +60,10 @@ def test_review_uses_committed_or_staged_scope(tmp_path, monkeypatch):
 def test_foreign_target_rejected_before_fetch(monkeypatch):
     def wrong_target(*args):
         assert args[0] == "gh"
-        return b'{"number": 1, "state": "OPEN", "baseRefName": "main"}'
+        return b'{"number": 1, "state": "OPEN", "baseRefName": "v0.36.0"}'
 
     monkeypatch.setattr(review, "run", wrong_target)
-    with pytest.raises(ValueError, match="v0.36.0"):
+    with pytest.raises(ValueError, match="main"):
         review.pull_request(1)
 
 

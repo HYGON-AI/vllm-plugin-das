@@ -52,9 +52,9 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def request_inputs(environment):
-    if (environment.get('GITHUB_REF') != 'refs/heads/v0.36.0'
+    if (environment.get('GITHUB_REF') != 'refs/heads/main'
             or environment.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'):
-        raise CandidateError('publisher requires trusted v0.36.0 dispatch')
+        raise CandidateError('publisher requires trusted main dispatch')
     values = {key: environment.get(key, '') for key in
               ('PACKAGE_VERSION', 'CORE_SOURCE', 'WHEEL_SHA256', 'BASE_IMAGE', 'HARBOR_SITE')}
     for key, pattern in [('PACKAGE_VERSION', r'[A-Za-z0-9][A-Za-z0-9._+-]{0,127}'),

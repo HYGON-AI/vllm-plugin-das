@@ -32,8 +32,8 @@ def resolve(event, environment, github):
     candidate = inputs.get("candidate_image", "")
     if kind not in ("push", "workflow_dispatch", "pull_request_target"):
         raise AUTH.AuthorizationError("unsupported release event")
-    if kind != "pull_request_target" and environment["GITHUB_REF"] != "refs/heads/v0.36.0":
-        raise AUTH.AuthorizationError("release/manual runs require ref v0.36.0")
+    if kind != "pull_request_target" and environment["GITHUB_REF"] != "refs/heads/main":
+        raise AUTH.AuthorizationError("release/manual runs require ref main")
     if candidate and (kind != "workflow_dispatch" or not number or not expected):
         raise AUTH.AuthorizationError("candidate image requires an exact-head manual PR run")
     manual_pr = kind == "workflow_dispatch" and bool(number or expected)
@@ -55,9 +55,9 @@ def resolve(event, environment, github):
     pull = github(f"/repos/{repository}/pulls/{number}")
     if (not isinstance(pull, dict) or pull.get("state") != "open"
             or pull.get("number") != int(number)
-            or pull.get("base", {}).get("ref") != "v0.36.0"
+            or pull.get("base", {}).get("ref") != "main"
             or pull.get("base", {}).get("repo", {}).get("full_name") != repository):
-        raise AUTH.AuthorizationError("PR must be open against this repository's v0.36.0")
+        raise AUTH.AuthorizationError("PR must be open against this repository's main")
     if sha(pull.get("head", {}).get("sha")) != expected:
         raise AUTH.AuthorizationError("PR head moved; dispatch the current expected_head")
     if manual_pr:

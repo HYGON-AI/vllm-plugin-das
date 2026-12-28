@@ -64,8 +64,8 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 
 先读 [升级分工和验收流程](../../docs/validation/hcu-release-upgrade.md) 与
 [升级 Skill](../upgrading-vllm-hcu-upstream-first/SKILL.md)。以 PR 实际目标分支、
-合并基点和待审 HEAD 为准。当前目标是 `HYGON-AI/vllm-plugin-das` 的 `v0.36.0`，
-配套 Adapter 目标为 `release/vllm_v0.36.0`。一个仓库维护一个升级 PR，核对相互
+合并基点和待审 HEAD 为准。Plugin 与 Adapter 均以各自仓库的 `main` 为目标。
+测试映射的 `v0.36.0` 表示上游运行时版本。一个仓库维护一个升级 PR，核对相互
 链接、提交和配套 wheel。检查实际安装版本、镜像和 DTK。禁止把 0.33 历史实测当作
 0.36 的验收。升级引用以 `.github/workflows/hcu-pr-ci-v036.yml` 锁定的 Core 为准。
 

@@ -142,11 +142,11 @@ class ManualPrTests(unittest.TestCase):
     def setUp(self):
         self.head, self.base = 'a' * 40, 'b' * 40
         self.environment = dict(GITHUB_EVENT_NAME='workflow_dispatch',
-            GITHUB_REPOSITORY='test/repository', GITHUB_REF='refs/heads/v0.36.0',
+            GITHUB_REPOSITORY='test/repository', GITHUB_REF='refs/heads/main',
             GITHUB_SHA=self.base, GITHUB_ACTOR='reviewer')
         self.event = {'inputs': {'pr_number': '42', 'expected_head': self.head}}
         self.pull = dict(number=42, state='open', head={'sha': self.head},
-            base={'sha': self.base, 'ref': 'v0.36.0',
+            base={'sha': self.base, 'ref': 'main',
                   'repo': {'full_name': 'test/repository'}},
             labels=[{'name': 'ready-hcu'}], user={'login': 'external'})
         self.permission = 'write'
@@ -208,10 +208,10 @@ class ManualPrTests(unittest.TestCase):
             with self.assertRaises(RESOLVER.AUTH.AuthorizationError):
                 self.resolve()
             self.pull[field] = previous
-        self.pull['base']['ref'] = 'v0.28.1-dev'
+        self.pull['base']['ref'] = 'v0.36.0'
         with self.assertRaises(RESOLVER.AUTH.AuthorizationError):
             self.resolve()
-        self.pull['base']['ref'] = 'v0.36.0'
+        self.pull['base']['ref'] = 'main'
         self.pull['base']['repo']['full_name'] = 'foreign/repository'
         with self.assertRaises(RESOLVER.AUTH.AuthorizationError):
             self.resolve()
@@ -271,7 +271,7 @@ class WorkflowTargetTests(unittest.TestCase):
                 self.assertNotIn('github.sha', checkout)
                 self.assertNotIn('inputs.expected_head', checkout)
         resolver = job_block(source, 'resolve-target')
-        self.assertIn("ref: ${{ github.event_name == 'pull_request_target' && 'v0.36.0' || github.sha }}", resolver)
+        self.assertIn("ref: ${{ github.event_name == 'pull_request_target' && 'main' || github.sha }}", resolver)
         self.assertNotIn('pull_request.head.sha', resolver)
         authorization = job_block(source, 'authorize-device')
         self.assertIn('ref: ${{ needs.resolve-target.outputs.trusted_sha }}', authorization)

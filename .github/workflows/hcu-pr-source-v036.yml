@@ -1,10 +1,9 @@
 name: HCU v0.36 PR source checks
 
-# A release may receive its first PR before the default branch has the
-# release dispatcher. This job runs only on GitHub-hosted CPU runners.
+# Run unprivileged source checks on GitHub-hosted CPU runners.
 on:
   pull_request:
-    branches: [v0.36.0]
+    branches: [main]
 
 permissions:
   contents: read
@@ -51,7 +50,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: HYGON-AI/adapter-das
-          ref: 3c90a2023503da8ad1a460757ebfbf7535e1471e
+          ref: main
           path: target-adapter
           sparse-checkout: hcu_adapter
           persist-credentials: false

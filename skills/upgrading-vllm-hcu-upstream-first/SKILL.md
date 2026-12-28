@@ -7,6 +7,12 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 ## vLLM 0.36 release
 
+Start each new Plugin and Adapter change from the latest upstream `main`.
+Push to the personal fork and target `main` in both repositories. Keep the
+CI selector release at `v0.36.0` while that version is the Core baseline.
+Verify the trusted branch and the runtime version independently. Keep package
+publication on its dedicated release branch.
+
 ### EP communication and MoE computation
 
 For a standalone service, omit `--all2all-backend` and check the resolved
