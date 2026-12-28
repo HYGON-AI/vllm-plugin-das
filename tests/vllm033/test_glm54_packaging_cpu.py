@@ -13,14 +13,14 @@ PROJECT = Path(__file__).resolve().parents[2] / "adapter_extension"
 LIBRARY = "hcu_vllm_das/parallel/glm54_decode/glm54_decode_fp8.so"
 
 
-@pytest.mark.parametrize("mode", ["no-compiler", "required", "probe-error", "gfx938", "compile-error"])
+@pytest.mark.parametrize("mode", ["no-compiler", "required", "default-missing", "probe-error", "gfx938", "compile-error"])
 def test_glm54_wheel(tmp_path, mode):
     project = tmp_path / "plugin"
     shutil.copytree(PROJECT, project, ignore=shutil.ignore_patterns(
         "build", "dist", "*.egg-info", "*.so", "__pycache__",
     ))
     compiler = tmp_path / "hipcc"
-    if mode not in ("no-compiler", "required"):
+    if mode not in ("no-compiler", "required", "default-missing"):
         compiler.write_text(
             f"#!{sys.executable}\n"
             "from pathlib import Path\n"
@@ -41,14 +41,17 @@ def test_glm54_wheel(tmp_path, mode):
             "Path(args[args.index('-o') + 1]).write_bytes(b'gfx938')\n"
         )
         compiler.chmod(0o700)
+    env = {**os.environ, "HIPCC": str(compiler), "HCU_BUILD_QWEN4_GFX936": "0"}
+    env.pop("HCU_REQUIRE_GLM54_GFX938", None)
+    if mode in ("no-compiler", "required"):
+        env["HCU_REQUIRE_GLM54_GFX938"] = "0" if mode == "no-compiler" else "1"
     result = subprocess.run(
         [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-index",
          "--no-cache-dir", "--no-build-isolation", str(project)],
         cwd=tmp_path, capture_output=True, text=True, timeout=120,
-        env={**os.environ, "HIPCC": str(compiler), "HCU_BUILD_QWEN4_GFX936": "0",
-             "HCU_REQUIRE_GLM54_GFX938": "0" if mode == "no-compiler" else "1"},
+        env=env,
     )
-    if mode in ("required", "probe-error"):
+    if mode in ("required", "default-missing", "probe-error"):
         assert result.returncode and "gfx938-capable HIP compiler" in result.stderr + result.stdout
         assert not list(tmp_path.glob("*.whl"))
         return

@@ -16,7 +16,6 @@ GFX938 = "--offload-arch=gfx938"
 
 
 def supports_gfx938():
-    # Generic CPU and other HIP toolchains must still build the Python plugin.
     if not shutil.which(HIPCC):
         return False
     probe = subprocess.run(
@@ -70,9 +69,9 @@ if supports_gfx938():
             extra_compile_args=[f"-DGLM54_EP_ROWS={width}", "-mcode-object-version=5"],
         ))
     commands.update(build_ext=BuildHIP, bdist_wheel=PlatformWheel)
-elif os.environ.get("HCU_REQUIRE_GLM54_GFX938") == "1":
+elif os.environ.get("HCU_REQUIRE_GLM54_GFX938", "1") != "0":
     raise RuntimeError(
-        "GLM54 Decode requires a gfx938-capable HIP compiler. "
+        "GLM54 C4, FP8 Decode and IPC require a gfx938-capable HIP compiler. "
         f"Check HIPCC={HIPCC!r} and DTK 26.10."
     )
 
