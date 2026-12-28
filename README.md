@@ -1,15 +1,15 @@
-# vLLM HCU Plugin — v0.33.0
+# vLLM HCU Plugin — v0.36.0
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-This release line provides optional HCU optimizations for official vLLM 0.33
+The `main` branch targets official vLLM 0.36.0. It provides HCU optimizations
 through `adapter-das`. Build the independent project in
 [`adapter_extension/`](adapter_extension/); its distribution is
 `hcu-vllm-das-plugin` and its Python package is `hcu_vllm_das`.
 
 ## Compatibility and ownership
 
-The target is the epoch-zero vLLM 0.33 release line, including patch,
+The target is the epoch-zero vLLM 0.36 release line, including patch,
 prerelease, development, postrelease and local build suffixes. Package and
 upstream metadata live in
 [`version.py`](adapter_extension/src/hcu_vllm_das/version.py).
@@ -25,7 +25,7 @@ Passing release admission does not validate the native ABI or a model.
   loading, model routing and MoE runner/reductions. Each provider has separate
   prerequisites and acceptance gates; historical private overrides remain retired.
 
-The Plugin distribution version is `0.33.0`, aligned with the vLLM release
+The Plugin distribution version is `0.36.0`, aligned with the vLLM release
 line. The retained repository-root `vllm_hcu` source is the legacy vLLM 0.28.1
 development reference. Root `setup.py` rejects builds before importing Torch
 and points to `./adapter_extension`; it must not produce a legacy wheel on
@@ -34,42 +34,48 @@ this branch. Use the original release branch for historical builds.
 ## Build and install
 
 Prepare ABI-matched DTK PyTorch, Triton and the required vendor libraries in
-an isolated environment. From the repository root:
+an isolated environment. Place the three prerequisite wheels in `/wheels` as described below. Run from the repository root.
 
 ```bash
 python3 -m pip wheel --no-deps --no-build-isolation \
   --wheel-dir ./dist ./adapter_extension
-python3 -m pip install --no-deps /wheels/vllm-0.33.0+*.whl
+python3 -m pip install --no-deps --no-index --find-links /wheels 'vllm==0.36.0'
 python3 -m pip install --no-deps /wheels/sgl_kernel-*.whl /wheels/hcu_adapter-*.whl
-python3 -m pip install --no-deps ./dist/hcu_vllm_das_plugin-*.whl
+python3 -m pip install --no-deps ./dist/hcu_vllm_das_plugin-0.36.0-*.whl
+vllm --version
 ```
 
-Installation, provider switches, rollback and runtime verification are described
-in the [Plugin guide](adapter_extension/README.md).
+Use a matching pair of `sgl-kernel` and `hcu-adapter` wheels from
+[Adapter main](https://github.com/HYGON-AI/adapter-das/tree/main). Place them
+and one DTK-compatible vLLM wheel in `/wheels` before installation. The
+vLLM version pin accepts a local build suffix.
 
-## Validation and development
+## Serving and validation
 
-Use [`tests/vllm033/`](tests/vllm033/) for this release. Actual test commands,
-implementation boundaries and remaining device/model gates are recorded in
-[v0.33 validation](docs/validation/vllm033-upgrade.md). CPU contracts, device
-numerics, changed-input Graph replay, model accuracy and performance are
-separate results; source tests do not certify an installed wheel.
+Replace the path with your local checkpoint. Stop the Python service before
+starting the second command, which requires a vLLM wheel with the Rust frontend.
+Both frontends use the standard vLLM entry point and automatic plugin discovery.
 
-For rebases and upgrades, use the [upstream-first upgrade skill](skills/upgrading-vllm-hcu-upstream-first/SKILL.md)
-and its portable static preflight. The report provides review candidates;
-device and model validation remain separate.
+```bash
+vllm serve /models/Qwen3-8B
+```
 
-The current task's user-authorized acceptance of precision differences for
-models below 7B, preserved original scores and PR330 review scope are recorded
-in [the acceptance review](docs/validation/vllm033-small-model-acceptance.md).
+```bash
+VLLM_USE_RUST_FRONTEND=1 vllm serve /models/Qwen3-8B
+```
 
-Files under `validation/v0.32.0`, `tests/vllm032` and older versioned design or
-validation documents are historical evidence. Their scores and artifacts do
-not certify this release. The historical compatibility-lock test is retained
-with its original inputs.
+Run source checks from the repository root. Select [device and multi-GPU
+tests](tests/vllm036/) from the [CI map](.github/configs/hcu-test-map-v036.json).
+Check the installed wheel, model accuracy and graph dispatch separately.
 
-For legacy/ARC Kubernetes device-runner selection and rollback, see the
-[v0.33 CI guide](docs/validation/vllm033-ci-coverage.md#switch-v033-device-ci-between-legacy-runners-and-arck8s).
+```bash
+python3 tools/run_v036_ci.py --tier source --junit source.xml
+```
+
+See the [Plugin guide](adapter_extension/README.md),
+[upstream-first upgrade skill](skills/upgrading-vllm-hcu-upstream-first/SKILL.md)
+and [review checklist](skills/vllm-hcu-mr-review/SKILL.md).
+Results for earlier releases are historical evidence only.
 
 ## License
 

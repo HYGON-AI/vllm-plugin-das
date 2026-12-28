@@ -48,6 +48,17 @@ def test_release_files_follow_runner_minor():
     assert all(job.startswith(tag + "-") for job in config["jobs"])
     assert set(config["fallback_jobs"]) == set(config["jobs"])
     assert all((root / name).is_file() for name in runner.SOURCE_TESTS)
+    for name in ("README.md", "README.zh-CN.md", "adapter_extension/README.md"):
+        guide = (root / name).read_text(encoding="utf-8")
+        assert str(version) in guide.splitlines()[0], name
+        assert f"vllm=={version}" in guide, name
+        assert f"hcu_vllm_das_plugin-{version}-*.whl" in guide, name
+        assert all(f"vllm{tag[1:]}" == path for path in re.findall(r"tests/(vllm\d+)/", guide))
+        if name != "adapter_extension/README.md":
+            assert f"tests/vllm{tag[1:]}/" in guide
+            assert f"tools/run_{tag}_ci.py --tier source" in guide
+            assert "VLLM_USE_RUST_FRONTEND=1 vllm serve" in guide
+    assert f"hcu-vllm-das-plugin {version}" in (root / "setup.py").read_text()
     ci = root / ".github" / "scripts" / "hcu_ci"
     for path in (
         ci / f"select_{tag}_tests.py",

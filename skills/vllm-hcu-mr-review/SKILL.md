@@ -7,6 +7,15 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 
 ## 0.36 评测与分组检查
 
+- **提交前必查启动命令**。逐项对照目标版 `vllm serve --help=all`、解析代码和
+  生效配置。默认组使用官方入口和默认值，复现命令与 CI 隔离、诊断参数分开。
+  对强制后端、覆盖默认值和新增环境变量，要求提供上游复现、作用范围、对照
+  结果和移除条件。缺少依据时要求修改。Rust 组只切换
+  `VLLM_USE_RUST_FRONTEND=1`，核对实际进程和被忽略的选项。
+- Qwen4、Qwen3.8 的容量组至少 64 序列。核对块内前缀命中与冷缓存输出、
+  ReplaySSM 解码、MTP3、多模态和流式工具调用。按实际架构检查 PLE。
+  CPU 卸载、同机 DP 共享、跨 DP 分片和 KV 回读各要有独立证据。
+
 - 单机 IFB 分开检查默认通信和显式 `deepep_auto`。在专用 DP8 服务上从
   Adapter 仓库执行 `python -m tools.vllm_ifb_probe --model "$MODEL" --dp 8 --rank 0`，
   完成后改为 `--rank 7` 再测。短答正确且返回后长流仍有有效输出，两次快照

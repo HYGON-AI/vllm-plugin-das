@@ -1,6 +1,10 @@
-# HCU vLLM DAS optimization plugin
+# HCU vLLM DAS optimization plugin for vLLM 0.36.0
 
-Independent Flash public-registry publication and health contract:
+For the `main` branch, start with the [build and serving instructions](../README.md)
+and [0.36 test selection](../.github/configs/hcu-test-map-v036.json).
+References to earlier releases below describe historical behavior and validation.
+
+Historical Flash public-registry publication and health contract:
 [v0.33 provider ownership](../docs/validation/vllm033-upgrade.md#ownership-and-changes). Its
 activation dependencies are independent of the optional RMS provider.
 
@@ -17,7 +21,7 @@ requires a separate opt-in for these models.
 
 Version `0.36.0` targets `v0.36.0`. Historical migration notes and earlier
 evidence are recorded in [v0.33 validation](../docs/validation/vllm033-upgrade.md);
-the v0.32 documents below are historical evidence and do not certify v0.33.
+check the current release separately with `tools/run_v036_ci.py`.
 Separate extensions provide default-OFF RMSNorm, HCU FlashAttention, SlimQuant
 and the AITER INT8 backend below. Core retains CT scheme selection,
 weight loading, generic quantization and kernel construction.
@@ -196,13 +200,17 @@ model qualification.
 
 ## Qwen4-35B-A3B
 
-The Adapter loads the Qwen4 MoE compatibility extension at startup. The
-released `qwen4_moe` checkpoint uses Core 0.33's Qwen4Exp execution path.
+In vLLM 0.36, Core owns the released `qwen4_moe` model and its parsers.
+For co-located DP replicas, check Core's resolved Engram configuration.
+With CPU offload and `dp_shared_memory=true`, workers with matching vocabulary
+shards can share the PLE table. Check the backing file and per-row scales
+in each worker. `embedding_across_dp=true` distributes different vocabulary
+shards across DP ranks and does not share a replica of the same table.
 The default tokenizer mode selects Qwen4's native chat encoder for this
 checkpoint. Enable the Qwen4 output protocol with `--reasoning-parser qwen4`
 and `--enable-auto-tool-choice --tool-call-parser qwen4`.
 
-Validation used the BF16 checkpoint and BF16 KV cache on gfx938 in TP2/EP2
+Earlier validation used the BF16 checkpoint and BF16 KV cache on gfx938 in TP2/EP2
 with prefix caching, FULL_AND_PIECEWISE, and MTP3.
 
 ## V4.1 indexer cache default
@@ -294,7 +302,7 @@ accuracy and performance remain open in the ledger.
 
 ### HY4 EP16 MegaMoE and D576 MLS
 
-The active 0.33 `hcu_vllm_das` path ports the HY4 behavior from
+The 0.33 `hcu_vllm_das` migration ported the HY4 behavior from
 [`99307de`](https://github.com/HYGON-AI/vllm-plugin-das/commit/99307dee875f1572c1aa3f97409d56eaa52fc2ff),
 [`d7b61c5`](https://github.com/HYGON-AI/vllm-plugin-das/commit/d7b61c514ddf3be407d6f02fe775b37eea20a745)
 and [`646085a`](https://github.com/HYGON-AI/vllm-plugin-das/commit/646085a34c3aadcd81686899bc5c8b0ed3e58ce4).
@@ -338,8 +346,8 @@ cannot make a cold request eligible. Native FlashMLA applies the sink once;
 the wrapper masks invalid TopK entries and folds the sink into the returned
 LSE, including empty rows.
 
-CPU contract tests are `tests/vllm033/test_hy4_megamoe.py` and
-`tests/vllm033/test_hy4_d576.py`. Run them with the existing HY4 static-model,
+CPU contract tests are `tests/vllm036/test_hy4_megamoe.py` and
+`tests/vllm036/test_hy4_d576.py`. Run them with the existing HY4 static-model,
 static-runtime, static-scope, prefill-workspace and PCP-producer CPU tests.
 Use `HCU_ADAPTER_HOST=none VLLM_PLUGINS=__disabled__ VLLM_TARGET_DEVICE=cpu`
 and empty `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`,
@@ -605,7 +613,7 @@ and the private dSpark draft continue to use their existing dispatch policies.
 
 ## Compatibility
 
-- vLLM release line: `>=0.33.0,<0.34.0`; prerelease, postrelease,
+- vLLM release line: `>=0.36.0,<0.37.0`; prerelease, postrelease,
   development, patch, and local version suffixes are accepted when the
   required operator APIs and LightOp capabilities are present. FLASH_ATTN uses
   the official public backend registry and AttentionImpl contract.
@@ -620,10 +628,10 @@ and the private dSpark draft continue to use their existing dispatch policies.
 - The plugin does not own `vllm.platform_plugins` or `vllm.general_plugins`.
 
 The repository-root legacy build is disabled on this branch. Build only
-this directory for vLLM 0.33:
+the extension for vLLM 0.36.0 from the repository root.
 
 ```bash
-python3 -m pip wheel --no-deps --wheel-dir ./dist ./adapter_extension
+python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir ./dist ./adapter_extension
 ```
 
 ## Production installation
@@ -633,9 +641,9 @@ PyTorch, DTK, LightOp, and AITER builds. Install audited local wheels without
 dependency resolution, in this order:
 
 ```bash
-python3 -m pip install --no-deps /wheels/vllm-0.33.0+*.whl
+python3 -m pip install --no-deps --no-index --find-links /wheels 'vllm==0.36.0'
 python3 -m pip install --no-deps /wheels/sgl_kernel-*.whl /wheels/hcu_adapter-*.whl
-python3 -m pip install --no-deps /wheels/hcu_vllm_das_plugin-*.whl
+python3 -m pip install --no-deps /wheels/hcu_vllm_das_plugin-0.36.0-*.whl
 ```
 
 Current Adapter releases split the pure `sgl-kernel` package from the
@@ -1050,7 +1058,7 @@ vllm serve /model/Qwen2-0.5B-Instruct --attention-backend TRITON_ATTN
 ```
 
 Device acceptance for v0.33 is tracked separately in the
-[current validation record](../docs/validation/vllm033-upgrade.md).
+[historical validation record](../docs/validation/vllm033-upgrade.md).
 Historical gfx936 results do not certify this release or another architecture.
 Keep RMSNorm disabled until the intended stack has a live-device validation
 record:
@@ -1129,9 +1137,9 @@ NVFP4 gathers retain their existing paths. No Core operator global is replaced.
 This switch is independent of `VLLM_HCU_HYV4_D576_MLS`.
 
 Single-GPU accuracy tests live in
-`tests/vllm033/gfx938/test_hy4_cp_gather_hcu.py` and are selected by the gfx938 CI
+`tests/vllm036/gfx938/test_hy4_cp_gather_hcu.py` and are selected by the gfx938 CI
 tier. The explicit two-GPU device/stream regressions live in
-`tests/vllm033/multigpu/test_hy4_cp_gather_multigpu.py`; run them on at least two gfx938
+`tests/vllm036/multigpu/test_hy4_cp_gather_multigpu.py`; run them on at least two gfx938
 devices.
 
 ## Adapter directory layouts
@@ -1225,7 +1233,7 @@ of this native path remains rejected.
 先检查模型的权重加载器是否支持上游 initial_placement。支持时优先用官方 .npz 和 rebalance=false。下面的命令验证映射转换，在 Plugin 仓库根目录执行。用已有 JSON 方案的 model_maps 键和 model_name 替换相应变量。EP 大小必须等于部署时的专家并行规模。连续 MoE 层使用 --first-moe-layer，非连续层改用 --layer-ids 逐项列举真实层号。
 
 ```bash
-python -m pytest -q tests/vllm033/test_offline_eplb_roundtrip.py
+python -m pytest -q tests/vllm036/test_offline_eplb_roundtrip.py
 python -m hcu_vllm_das.export_eplb "$PROPOSAL_JSON" "$OUTPUT_NPZ" --model-key "$MODEL_KEY" --model-name "$MODEL_NAME" --ep-size "$EP_SIZE" --first-moe-layer "$FIRST_MOE_LAYER"
 ```
 

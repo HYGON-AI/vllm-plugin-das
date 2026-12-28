@@ -12,7 +12,8 @@ def activate(context):
     if not current_platform.is_rocm() or current_platform.device_name != "hcu":
         raise RuntimeError("HCU QSA requires the HCU platform")
 
-    from . import qwen4_gdn_replay
+    # v0.36 owns GDN ReplaySSM admission, state layout and speculative
+    # decoding. The 0.33 fallback would clear use_replayssm and reject DP.
     from .attention.qwen4_qsa import install
     from .attention.qwen4_qsa_bf16 import install as install_bf16_reader
     from .moe.qwen4_softmax import install_qwen4_packed_dp_router
@@ -22,7 +23,6 @@ def activate(context):
     install_bf16_reader()
     install_qwen4_packed_dp_router()
     install_mtp_local_argmax()
-    qwen4_gdn_replay.install()
 
 
 def extension_spec():

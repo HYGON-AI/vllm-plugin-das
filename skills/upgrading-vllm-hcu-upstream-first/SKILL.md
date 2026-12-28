@@ -13,6 +13,34 @@ CI selector release at `v0.36.0` while that version is the Core baseline.
 Verify the trusted branch and the runtime version independently. Keep package
 publication on its dedicated release branch.
 
+### Required upstream CLI check
+
+Verify the target tag, installed `vllm serve --help=all`, resolved options and
+actual dispatch. Run the upstream defaults first. Publish a minimal command
+separately from the CI harness. Keep only model requirements, deployment
+topology and the feature under test. Never force a backend or inject a
+platform selector to make a baseline pass. For each unavoidable deviation,
+document the reproducer, affected scope, control result and removal condition.
+Apply the same rule to all models and both frontends. For Rust, change only
+`VLLM_USE_RUST_FRONTEND=1` and check the selected frontend and ignored options.
+
+For Qwen4 and Qwen3.8, use at least 64 sequences in the capacity run. Record
+the limit, completed requests and observed concurrency separately. Compare
+MTP3 with and without `--use-replayssm`. Test `--prefix-match-unit 64` with
+`--enable-mamba-shared-prefix-checkpoint` on sibling prompts against cold
+outputs. Check the actual architecture and PLE weights before exercising
+Engram. Verify CPU residency, shared mappings and ETP shards independently.
+Require a KV read after a write for Mooncake Store. Exercise image inputs,
+reasoning and both streaming and non-streaming tool calls on each frontend.
+
+In 0.36 leave GDN ReplaySSM admission and the state layout to Core. Do not
+activate the 0.33 single-rank fallback. For Qwen4 PLE, test co-located DP
+replicas with `embedding_across_dp` off. Compare the device, inode and length
+of the shared mappings in both workers, including per-row scales. Test
+`embedding_across_dp=true` separately, since different vocabulary shards
+cannot share the same table. A true configuration flag or pinned CPU weights
+alone do not demonstrate physical sharing.
+
 ### EP communication and MoE computation
 
 For a standalone service, omit `--all2all-backend` and check the resolved
