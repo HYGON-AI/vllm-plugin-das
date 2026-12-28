@@ -30,6 +30,12 @@
 
 `swa30` 只在完整窗口预填充、单段工作区、H64、窗口 512、设备与执行流一致时复用本次前向计算的偏移和长度。各层仍独立计算 KV 和注意力。首次复用时按设备、分段数和行数区间抽查两项整数张量，差异会中止执行。没有命中日志时不得归因于复用。开关只在该候选启用，回退使用 `peak29`。该版本供实验复现，精度验收和客户协议测试另行执行。
 
+### 96 GB 四卡共享前缀实验 ep4share
+
+构建、启动时均选 `VARIANT=ep4share`，使用全新 BUILD 和运行目录。这个变体在 `ep4host` 上增加 DSA 物理前缀页去重。保留 EP4 主存分片、RPC 数组、Value BMM 表、H32 dsa_wait4 和 SWA swa_hot。早期的 `shkv` 使用不同的基线。对照时将 VARIANT 改回 `ep4host` 并重新构建。
+
+在 98,288 MiB 的 gfx938 上使用 `--engine-fraction 0.89 --precompile`。核对 launch.json 中 HCU_HY4_FLASH_DSA_SHARED_PREFIX 和 HCU_HY4_FLASH_EP4_PINNED_ENGRAM 都为 1。对四个 worker 分别检查 `HY4_DSA_SHARED plan` 中的 raw、shared、packed 和 `HY4_DSA_SHARED exact`。只合并同一步同一层中物理页号相同的完整前缀页。遇到 `skipped` 表示该次采用原路径，不能据此推断其余请求均命中。两轮独立预热后检查正式轮次的编译和抢占记录。短答及长输入冒烟测试不能替代完整精度验证。
+
 ### 四卡主存查表实验 ep4host 和 gate30host
 
 `gate30host` 在 `gate30equal` 上仅替换两份 Engram 源文件，激活 EP4 主存分片。此版本保留 H32 的 dsa_hot 和 SWA 同优先级调度。与 `ep4host` 比较时要区分这两项差异。请在四个 rank 核查映射页、CPU 内存策略及门控实际命中，再做长输入验证。
@@ -117,7 +123,7 @@ args=(--variant "$VARIANT" --src "$BUILD/topk/src" --model "$MODEL" --tokenizer 
       --mls "$BUILD/mls/libhy4_mls_template.so" --mqa "$BUILD/mqa"
       --devices "$DEVICES" --interface "$IFACE" --address "$NODE_IP" --port "$PORT")
 start_opts=()
-if [[ "$VARIANT" == ep4host || "$VARIANT" == gate30host ]]; then
+if [[ "$VARIANT" == ep4host || "$VARIANT" == ep4share || "$VARIANT" == gate30host ]]; then
     # 98,288 MiB/card. Adjust for other device capacities.
     args+=(--engine-fraction "${ENGINE_FRACTION:-0.89}")
     start_opts+=(--precompile)

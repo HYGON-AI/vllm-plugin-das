@@ -29,6 +29,7 @@ OVERLAYS={
     'peak29': (*COMBO, 'dense29', 'gate29'),
     'swa30': (*COMBO, 'dense29', 'gate29', 'swa30'),
 }
+OVERLAYS['ep4share']=(*OVERLAYS['ep4host'], 'shared')
 GATE_MODES={'gate30serial':'serial','gate30equal':'equal'}
 for name in GATE_MODES:
     OVERLAYS[name]=OVERLAYS['peak29']

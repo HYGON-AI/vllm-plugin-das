@@ -131,7 +131,7 @@ def materialize(args):
         env[prefix+'FWHT_EXTRA29']='1'
     if 'ihc29' in features:env[prefix+'IHC_STAGE29']='1'
     if 'skip_meta' in features:env[prefix+'SKIP_DENSE_META']='1'
-    if args.variant=='shkv':env[prefix+'DSA_SHARED_PREFIX']='1'
+    if 'shared' in features:env[prefix+'DSA_SHARED_PREFIX']='1'
     table=HERE/'data'/('qv.csv' if args.variant=='rpc' else 'value.csv')
     expected = {'qv.csv':'d93289acdd7282f28fd54a18811d7642b4edc177b0e093d9b62a9109989f0570',
                 'value.csv':'c54acc868a90af1ff3eae046d7782b01bc854c8896d5b8ea115220439beec966'}
@@ -181,7 +181,7 @@ def main():
     p.add_argument('--interface',required=True)
     p.add_argument('--dsa-hot',action='store_true',help="Opt in to the separately tested H32 candidate")
     p.add_argument('--engine-fraction',type=float,
-                   help='Explicit vLLM memory fraction for the ep4host experiment only')
+                   help='Explicit vLLM memory fraction for pinned EP4 host tables')
     p.add_argument('--precompile',action='store_true',
                    help='Compile Triton tail shapes on CPU into this new run directory')
     p.add_argument('--start',action='store_true')

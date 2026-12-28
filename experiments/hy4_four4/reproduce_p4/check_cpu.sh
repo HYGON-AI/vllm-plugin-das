@@ -33,6 +33,10 @@ def files(variant):
     root=scratch/variant
     return {str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
             for p in root.rglob("*.py")}
+host=files('ep4host')
+sharing=json.loads((tools/'overlays/shared.json').read_text())
+assert files('ep4share')=={**host,**sharing}
+assert {Path(k).name for k in sharing if host.get(k)!=sharing[k]}=={'sparse_backend.py','dsa_shared.py'}
 expected=files('gate30equal')
 delta=json.loads((tools/'overlays/ep4_host.json').read_text())
 assert len(delta)==2 and all(expected[k]!=v for k,v in delta.items())
