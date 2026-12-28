@@ -254,6 +254,28 @@ def test_core_ple_owner(monkeypatch, dtype, enabled, expected):
         assert native_ple._wrap_loader(native)(owner, sentinel) is sentinel
 
 
+def test_ct_sharded_embedding_without_dtype(monkeypatch):
+    from vllm import config as runtime
+    from hcu_vllm_das.qwen4 import native_ple
+
+    quant = object.__new__(ple.CompressedTensorsConfig)
+    weights = QuantizationArgs(num_bits=8, type="int", strategy="channel", symmetric=True)
+    quant.target_scheme_map = {"Linear": {"weights": weights}}
+    monkeypatch.setattr(runtime, "get_current_vllm_config_or_none",
+                        lambda: SimpleNamespace(quant_config=quant))
+    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    text = SimpleNamespace(split_ngram_parts=128)
+    assert not native_ple._needs_ple_loader(text)
+    quant.target_scheme_map["re:.*ngram_embedding.*"] = {"weights": weights}
+    assert native_ple._needs_ple_loader(text)
+    assert native_ple._needs_ple_loader(SimpleNamespace(text_config=text))
+    text.ple_embedding_dtype = "float8_e4m3fn"
+    assert not native_ple._needs_ple_loader(text)
+    text.ple_embedding_dtype = None
+    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    assert not native_ple._needs_ple_loader(text)
+
+
 @pytest.mark.parametrize("missing", [None, "row scales", "embedding rows"])
 def test_core_ple_loader_reentry(monkeypatch, int8_table, missing):
     from hcu_vllm_das.qwen4 import native_ple, ple_amd

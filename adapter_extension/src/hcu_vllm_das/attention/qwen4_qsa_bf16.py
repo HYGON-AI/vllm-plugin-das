@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Native BF16 paged QSA reader for large Qwen4 batches on gfx938."""
+"""Native BF16 paged QSA reader for verified HCU prefill shapes."""
 
 from functools import lru_cache, wraps
 from importlib import import_module
@@ -34,11 +34,11 @@ def _load_native_reader():
 
 
 @lru_cache(maxsize=None)
-def _is_gfx938(device):
+def _supports_reader(device):
     if device.type != "cuda":
         return False
     properties = torch.cuda.get_device_properties(device)
-    return getattr(properties, "gcnArchName", "").split(":")[0] == "gfx938"
+    return getattr(properties, "gcnArchName", "").split(":")[0] in ("gfx936", "gfx938")
 
 
 def install():
@@ -54,7 +54,7 @@ def install():
         if (
             q.ndim == 3
             and q.shape[0] >= _MIN_ROWS
-            and q.shape[1:] == (8, 256)
+            and q.shape[1:] in ((8, 256), (12, 256))
             and q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16
             and k_cache.ndim == 4
             and k_cache.shape[-2:] == (1, 256)
@@ -64,7 +64,7 @@ def install():
             and logical_indices.stride(-1) == block_table.stride(-1) == 1
             and token_to_req.stride(0) == 1
             and (out is None or (out.shape == q.shape and out.stride(-1) == 1))
-            and _is_gfx938(q.device)
+            and _supports_reader(q.device)
         ):
             reader = _load_native_reader() or core_reader
         return reader(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out)

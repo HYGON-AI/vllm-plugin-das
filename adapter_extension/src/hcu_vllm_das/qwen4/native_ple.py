@@ -8,10 +8,27 @@ from hcu_adapter.infra.native_namespace import bind_native
 
 
 def _needs_ple_loader(config):
+    if not hcu_env.vllm_custom_ops_allowed():
+        return False
     text = getattr(config, "text_config", config)
-    return (
-        getattr(text, "ple_embedding_dtype", None) in ("int8", "fp8_e4m3")
-        and hcu_env.vllm_custom_ops_allowed()
+    dtype = getattr(text, "ple_embedding_dtype", None)
+    if dtype is not None or not getattr(text, "split_ngram_parts", None):
+        return dtype in ("int8", "fp8_e4m3")
+
+    # W8A8 can declare the table solely in the parent CT config. Use the
+    # resolved scheme map for both the text constructor and outer loader.
+    # ple.from_quant_config still validates every named shard and row scale.
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+
+    quant = getattr(get_current_vllm_config_or_none(), "quant_config", None)
+    return isinstance(quant, CompressedTensorsConfig) and any(
+        "ngram_embedding" in target
+        and getattr(scheme.get("weights"), "type", None) == "int"
+        and scheme["weights"].num_bits == 8
+        for target, scheme in quant.target_scheme_map.items()
     )
 
 

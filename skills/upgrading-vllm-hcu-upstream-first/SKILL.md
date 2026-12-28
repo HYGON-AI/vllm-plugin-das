@@ -798,6 +798,19 @@ PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、Specu
 
 v0.36 的 Qwen4 QSA 从官方 qsa_indexer 取得元数据和缓存，沿用 get_kv_cache_config 的 manager_config，仅替换必要的 spec。图调度分别验按解码宽度和按 token 数索引的路径。HCU FP8 KV 匹配复用 Adapter 的 FP8_KV_DTYPE。架构匹配后还要检查本地算子可用性。配置测试、设备测试、模型精度分开记录。
 
+Qwen3.8 Flash Next 与 Qwen4 复用同一套分页 QSA。先用 BF16 索引 Q、压缩 K
+和压缩页表调用 `qsa_paged_select_tokens_func`。2048/4 配置输出 int32 的
+`[M, 2051]`。固定同分顺序的专项才设 `deterministic=True`。主注意力使用自己的
+BF16 Q、主 K/V 和主页表，把上述索引原样作为第四个参数传给
+`sparse_gqa_paged_attn_func` 或 `sparse_gqa_paged_attn_fp8_func`。
+FP8 读路径分别传入同设备、单元素 FP32 的 K 和 V 缩放张量。设备 CI 运行
+`test_paged_selector_feeds_both_readers`。服务另验实际选点和读取调用，
+区分视觉、文本和草稿层，避免仅凭后端名称或视觉 FA 判定文本路径。
+gfx936 和 gfx938 的 BF16 主缓存分别验证每组 8、12 个查询头，
+维度 256，至少 512 行时使用匹配的本地读接口。其他形状和缺失接口走 Core。
+W8A8 的 PLE 可能只在父配置的 compressed-tensors 规则里声明 INT8。
+验证命名分片、逐行缩放和总开关，不能根据 Linear 通配规则推断嵌入表格式。
+
 AITER 普通 AllReduce 由总控和算子开关共同控制。选用时默认分发上限为 8 MiB，显式配置优先。不要改写全局环境、融合算子或 IPC 缓冲区大小。双卡分别跑 Adapter 仓的以下两条专项命令，核对阈值两侧、通信结果和改变输入后的图重放。记录延时和拓扑，不能由一组测量推断所有卡型的最优值。
 
 ```bash
