@@ -7,6 +7,7 @@ import json
 import os
 import re
 import runpy
+import subprocess
 import sys
 import sysconfig
 import tempfile
@@ -87,7 +88,7 @@ def materialize(args):
             'c6135fff90740b61345f95f2965aabf73d849ca40e129721c3a4631748eaad0a')
     require(sha(mls)=='958105abd325fd4b9999e21f3a53696de781b1ff3fe70bb29c9875708e9f477a','MLS kernel mismatch')
     prefix='HCU_HY4_FLASH_'
-    dsa_variant='dsa_hot' if args.dsa_hot else 'dsa_wait4'
+    dsa_variant='dsa_hot' if args.dsa_hot or args.variant=='peak29' else 'dsa_wait4'
     dsa=resident/dsa_variant/'libhy4_h32_strided.so'
     features=OVERLAYS[args.variant]
     swa_variant='swa_hot' if 'array' in features else 'swa_base'
@@ -105,6 +106,9 @@ def materialize(args):
     if 'dense29' in features:
         env[prefix+'DENSE_V2']='1'
         env[prefix+'DENSE_V2_CHECK']='1'
+    if 'gate29' in features:
+        env[prefix+'GATE29']='1'
+        env[prefix+'GATE29_CHECK']='1'
     if 'fwht29' in features:
         env[prefix+'FWHT_TUNED']='1'
         env[prefix+'FWHT_EXTRA29']='1'
@@ -159,10 +163,19 @@ def main():
     p.add_argument('--address',required=True)
     p.add_argument('--interface',required=True)
     p.add_argument('--dsa-hot',action='store_true',help="Opt in to the separately tested H32 candidate")
+    p.add_argument('--precompile',action='store_true',
+                   help='Compile Triton tail shapes on CPU into this new run directory')
     p.add_argument('--start',action='store_true')
     args=p.parse_args()
     argv,env,w=materialize(args)
     print('Prepared',w/'launch.json',flush=True)
+    if args.precompile:
+        # CPU-only compiler subprocess. Do not import torch into this launcher.
+        proc_env = dict(os.environ, HIP_VISIBLE_DEVICES='', ROCR_VISIBLE_DEVICES='',
+                        CUDA_VISIBLE_DEVICES='')
+        subprocess.run([sys.executable, '-S', '-B', str(HERE/'triton/warm29.py'),
+                        str(args.src.resolve()), env['TRITON_CACHE_DIR'],
+                        str(w/'precompile29.json')], check=True, env=proc_env)
     if not args.start:return
     for key in tuple(os.environ):
         if key.startswith(('HCU_HY4_FLASH_', 'HCU_FLASH_P_')):

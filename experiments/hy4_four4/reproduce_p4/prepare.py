@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 HERE=Path(__file__).resolve().parent
 REPO=HERE.parents[2]
 BASE_ARRAY=('rpc', 'array')
+COMBO=(*BASE_ARRAY, 'skip_meta', 'fwht29', 'ihc29')
 OVERLAYS={
     'rpc': ('rpc',),
     'rpcvalue': ('rpc',),
@@ -21,7 +22,9 @@ OVERLAYS={
     'skip29': (*BASE_ARRAY, 'skip_meta'),
     'fwht29': (*BASE_ARRAY, 'fwht29'),
     'ihc29': (*BASE_ARRAY, 'ihc29'),
-    'combo29': (*BASE_ARRAY, 'skip_meta', 'fwht29', 'ihc29'),
+    'combo29': COMBO,
+    'joint29': (*COMBO, 'dense29'),
+    'peak29': (*COMBO, 'dense29', 'gate29'),
 }
 VARIANTS=tuple(OVERLAYS)
 

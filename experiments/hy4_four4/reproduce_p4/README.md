@@ -19,7 +19,11 @@
 | skip29 | 跳过纯稀疏预填充用不到的稠密 MHA 元数据 | 检查四个 rank 的 `HY4 P4 skip dense MHA metadata`。保留 FP8 元数据，短序列、混合批和需要掩码的路径回退 |
 | fwht29 | 扩展 IndexPool 的 FWHT 单 warp 分派 | 对连续 BF16、128 列、新增 163376 至 163840 行且为 16 的倍数进行逐形状校验 |
 | ihc29 | 改变 iHC 残差更新与下一层投影的 Triton 分块 | 仅 gfx938 64 CU，每卡 10218、10220、10222 行 |
-| combo29 | 同时启用上述三项 | 先与 fastids 同并发比较，再与 skip29 比较以区分主机和设备的影响 |
+| combo29 | 启用 skip29、fwht29、ihc29 | 先与 fastids 同并发比较，再与 skip29 比较以区分主机和设备的影响 |
+| joint29 | 在 combo29 基础上启用 dense29 | 各 rank 分别核验三种宽度的量化结果 |
+| peak29 | 在 joint29 基础上融合 attention 输出门控和量化，选用 H32 dsa_hot | 每个 rank 核验门控融合与 H32 内核。名称仅标记实验，不能据此判定最优 |
+
+复测联合方案时，在构建和启动时选择同一个 VARIANT。启动命令附加 `--precompile` 可在独立 CPU 子进程向本次运行的 Triton 缓存预编译 IndexPool 和 iHC 尾部形状。需要 gfx938 的 HCU Triton 3.7.0 环境。核对 `precompile29.json` 的 complete、cuda_initialized 和键数，联合方案预期 91 个键。仍需分别预热真实请求并检查计时区间内有无新增编译。
 
 这些变体只在明确选择时启用。逐位校验、冒烟与正式精度验收分别记录。比较同一数据集两轮的实际输入、未命中输入、TTFT 和抢占，不能用单算子收益推算整机成绩。
 
