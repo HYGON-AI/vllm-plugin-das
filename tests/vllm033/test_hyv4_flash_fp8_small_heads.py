@@ -143,6 +143,7 @@ class SmallHeadContracts(unittest.TestCase):
                 self._indexer = kwargs.get("indexer")
                 self.index_group = kwargs.get("index_group", object())
                 self.index_group_index = 0
+                self.kv_cache_dtype = kwargs.get("kv_cache_dtype", "auto")
                 self.fp8_decode_padded_heads = 64
                 self.softmax_scale = .0625
                 self.sinks = kwargs.get("sinks")
@@ -178,7 +179,10 @@ class SmallHeadContracts(unittest.TestCase):
         spec.loader.exec_module(gate)
         group = ModuleType("vllm.v1.attention.backends.mla.index_group")
         group.HiSparseMLAIndexGroup = HiSparseGroup
+        pcp = NS(enabled=lambda cfg: cfg.parallel_config.prefill_context_parallel_size > 1,
+                 require_core_contract=self.fail, require_worker=self.fail)
         self.modules = patch.dict(sys.modules, {
+            package + ".pcp_runtime": pcp,
             package: parent, package + ".swa": swa, gate_name: gate,
             "vllm.v1.attention.backends.mla.index_group": group,
         })

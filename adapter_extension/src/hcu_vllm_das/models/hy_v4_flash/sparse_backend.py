@@ -143,6 +143,7 @@ class FlashSparseImpl(CoreSinkImpl):
         self._hcu_pcp_window = False
         self._hcu_pcp_h32_device = None
         self._hcu_d4_window = False
+        self._hcu_decode_h16_device = None
         self._hcu_fp8_ds_mla_writer = False
         self._hcu_use_resident_hisparse = False
         self._hcu_small_head_device = None
@@ -203,29 +204,22 @@ class FlashSparseImpl(CoreSinkImpl):
                 # the owned BF16 copy without enabling real-head MLA kernels.
                 self._hcu_query_concat_device = torch.device("cuda", device)
                 self._hcu_query_concat_heads = (16, 32, 64)
-                # Keep this separate from _qualified_worker_tuple, which also
-                # controls graph banks and paths unrelated to sliding windows.
-                if (parallel.tensor_parallel_size == 2
-                        and getattr(parallel, "data_parallel_size", None) == 2
-                        and parallel.pipeline_parallel_size == 1
-                        and not parallel.enable_expert_parallel
-                        and self.num_heads == 32 and fp8_fusions_enabled()
-                        and _flag("HCU_HY4_FLASH_D4_SWA_H32", default=False)
-                        and not envs.VLLM_BATCH_INVARIANT):
-                    from .tp_dp_dfly_graph import enabled as dfly_graph_enabled
-                    from .tp_dp_graph import native_pd_consumer_requested
-
-                    config = get_current_vllm_config()
-                    if (config.attention_config.hisparse_config is None
-                            and native_pd_consumer_requested(config)
-                            and dfly_graph_enabled(config)
-                            and not getattr(config.speculative_config, "enable_adaptive_verification", False)):
-                        self._hcu_window_device = self._hcu_query_concat_device
-                        self._hcu_d4_window = True
-                        self._hcu_d4_capture_rows = set()
-                        self._hcu_d4_small_window = _flag(
-                            "HCU_HY4_FLASH_D4_SWA_SMALL_H32", default=False)
-                        self._hcu_d4_full_width_rows = set()
+            # Only the live per-rank FP8 layout controls these kernels. They
+            # need neither a particular DFly graph nor a KV connector.
+            if (not pcp and arch == "gfx936" and self.kv_cache_dtype == "fp8_ds_mla"
+                    and self.num_heads in (16, 32) and fp8_fusions_enabled()
+                    and config.attention_config.hisparse_config is None
+                    and not envs.VLLM_BATCH_INVARIANT):
+                self._hcu_decode_cus = properties.multi_processor_count
+                if self.num_heads == 32 and _flag("HCU_HY4_FLASH_D4_SWA_H32", default=True):
+                    self._hcu_window_device = torch.device("cuda", device)
+                    self._hcu_d4_window = True
+                    self._hcu_d4_capture_rows = set()
+                    self._hcu_d4_small_window = _flag(
+                        "HCU_HY4_FLASH_D4_SWA_SMALL_H32", default=True)
+                    self._hcu_d4_full_width_rows = set()
+                if self.num_heads == 16 and self._hcu_small_head_device is None:
+                    self._hcu_decode_h16_device = torch.device("cuda", device)
         self._install_hisparse_hook()
         if self._hcu_query_concat_device is not None:
             try:
@@ -608,11 +602,12 @@ class FlashSparseImpl(CoreSinkImpl):
                     or cache.ndim != 3 or cache.shape[1:] != (64, 656)
                     or not cache.is_contiguous()):
                 return None
-            if q.shape[1] not in (48, 96):
-                # Cropping small queries changes the split-K reduction.
-                # Keep every index and drop just the unused query heads.
-                if (not self._hcu_d4_small_window
-                        or q.shape[1] not in (6, 12, 24)):
+            if not 4 <= q.shape[1] <= 512:
+                return None
+            # Keep the full index width while the H32 kernel can split
+            # across CUs. Cropping here would change reduction rounding.
+            if 2 * q.shape[1] <= self._hcu_decode_cus:
+                if not self._hcu_d4_small_window:
                     return None
                 width = 2048
             heads = (32,)
@@ -681,6 +676,23 @@ class FlashSparseImpl(CoreSinkImpl):
             and indices.shape == (*q.shape[:2], 2048)
         )
 
+    def _decode_h16_width(self, q, cache, indices) -> int | None:
+        # Keep every compressed/draft index. For small batches padding to
+        # 32 preserves the H64 split-K reduction; using 16 heads directly
+        # changes it. Use 16 only above the device's split threshold.
+        dev = getattr(self, "_hcu_decode_h16_device", None)
+        if (dev is None or q.device != dev or q.ndim != 4 or q.shape[0] != 1
+                or not 4 <= q.shape[1] <= 512 or q.shape[2:] != (16, 576)
+                or q.dtype != torch.bfloat16 or self.fp8_decode_padded_heads != 64
+                or cache.device != dev or cache.dtype != torch.uint8
+                or cache.ndim != 3 or cache.shape[1:] != (64, 656)
+                or not cache.is_contiguous() or indices.device != dev
+                or indices.ndim != 3 or indices.shape[:2] != q.shape[:2]
+                or indices.shape[-1] not in (2048, 2176)
+                or indices.dtype != torch.int32 or indices.stride(-1) != 1):
+            return None
+        return 32 if q.shape[1] <= self._hcu_decode_cus else 16
+
     def _fp8_flash_mla_kernel(
         self,
         q: torch.Tensor,
@@ -700,10 +712,13 @@ class FlashSparseImpl(CoreSinkImpl):
         ) or self._use_pcp_h32(q, kv_c_and_k_pe_cache, topk_indices)
         d4_window = window_width is not None and getattr(self, "_hcu_d4_window", False)
         if d4_window:
-            # Never change the shared H64 scheduler or DFly's compressed K2176.
+            # Never change the shared H64 scheduler or crop compressed indices.
             use_small_heads = True
+        decode_heads = self._decode_h16_width(q, kv_c_and_k_pe_cache, topk_indices)
         heads = q.shape[2]
-        padded = heads if use_small_heads else self.fp8_decode_padded_heads
+        if decode_heads == heads:
+            use_small_heads = True
+        padded = heads if use_small_heads else (decode_heads or self.fp8_decode_padded_heads)
         sinks = self._sinks_for_query(q, 2, padded)
         if use_small_heads:
             # Core's query workspace can retain a padded 64-head row stride.
@@ -714,7 +729,7 @@ class FlashSparseImpl(CoreSinkImpl):
             q = F.pad(q, (0, 0, 0, padded - heads))
         # IndexGroup paths may deliberately omit kernel metadata. A fresh
         # vendor scheduler is valid for sparse decode (no dummy tables needed).
-        if kernel_metadata is None or use_small_heads:
+        if kernel_metadata is None or use_small_heads or decode_heads is not None:
             # Core may already have initialized its shared scheduler for H64
             # or a different top-k width. Never mutate/reuse it for real heads.
             scheduler, _ = self._hcu_ops.get_metadata()
