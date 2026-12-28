@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Use Core Qwen4 PLE placement and extend explicit INT8 checkpoint loading."""
+"""Use Core Qwen4 PLE placement and extend unsupported checkpoint formats."""
 from functools import lru_cache, partial, wraps
 from types import SimpleNamespace
 
@@ -7,10 +7,10 @@ from hcu_adapter.infra import hcu_env, post_import
 from hcu_adapter.infra.native_namespace import bind_native
 
 
-def _int8(config):
+def _needs_ple_loader(config):
     text = getattr(config, "text_config", config)
     return (
-        getattr(text, "ple_embedding_dtype", None) == "int8"
+        getattr(text, "ple_embedding_dtype", None) in ("int8", "fp8_e4m3")
         and hcu_env.vllm_custom_ops_allowed()
     )
 
@@ -69,7 +69,8 @@ def _bind(module):
     @wraps(native)
     def init(self, config, *args, **kwargs):
         shared = _shared_host(module)
-        parts = int(getattr(config, "split_ngram_parts", 512)) if _int8(config) else None
+        text = getattr(config, "text_config", config)
+        parts = int(getattr(text, "split_ngram_parts", 512)) if _needs_ple_loader(config) else None
         if parts is None and shared is None:
             return native(self, config, *args, **kwargs)
         impl = table_init(parts, shared)
@@ -82,7 +83,7 @@ def _bind(module):
 def _wrap_loader(native):
     @wraps(native)
     def load_weights(self, weights):
-        if not _int8(self.config):
+        if not _needs_ple_loader(self.config):
             return native(self, weights)
         from .ple_amd import ple_checkpoint_loading
 

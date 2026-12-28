@@ -233,6 +233,8 @@ def test_slimquant_ple_explicit_int8(monkeypatch, mode, declaration):
 @pytest.mark.parametrize("dtype,enabled,expected", [
     ("int8", True, True),
     ("int8", False, False),
+    ("fp8_e4m3", True, True),
+    ("fp8_e4m3", False, False),
     ("float8_e4m3fn", True, False),
     (None, True, False),
 ])
@@ -241,8 +243,8 @@ def test_core_ple_owner(monkeypatch, dtype, enabled, expected):
 
     monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: enabled)
     config = SimpleNamespace(ple_embedding_dtype=dtype)
-    assert native_ple._int8(config) is expected
-    assert native_ple._int8(SimpleNamespace(text_config=config)) is expected
+    assert native_ple._needs_ple_loader(config) is expected
+    assert native_ple._needs_ple_loader(SimpleNamespace(text_config=config)) is expected
     if not expected:
         def native(self, weights):
             assert ple_amd._PLE_CHECKPOINT_LOAD.get() is None
