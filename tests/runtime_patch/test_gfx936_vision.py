@@ -273,8 +273,9 @@ def vision_block(unpatched_vision_block):
     return block, kernels
 
 
-@pytest.mark.parametrize("custom", [None, "decorated", "plain"])
-def test_existing_gelu_patch_and_later_decorator(monkeypatch, unpatched_vision_block, custom):
+@pytest.mark.parametrize("custom", [None, "decorated", "wraps_native", "plain"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_existing_gelu_patch_and_later_decorator(monkeypatch, unpatched_vision_block, custom, enabled):
     # Keep the real GELU callback isolated from vLLM and native operators.
     monkeypatch.setitem(sys.modules, "vllm.logger", SimpleNamespace(init_logger=Mock()))
     monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.linear", SimpleNamespace(
@@ -296,7 +297,7 @@ def test_existing_gelu_patch_and_later_decorator(monkeypatch, unpatched_vision_b
         return x, None
 
     monkeypatch.setattr(kernels, "norm_add_quant", pack)
-    monkeypatch.setenv("VLLM_HCU_VISION_GELU_QUANT", "1")
+    monkeypatch.setenv("VLLM_HCU_VISION_GELU_QUANT", str(int(enabled)))
     monkeypatch.setenv("VLLM_HCU_VISION_BIAS_GELU_QUANT", "0")
     monkeypatch.setenv("VLLM_HCU_VISION_FC2_PADDING", "0")
     monkeypatch.setitem(sys.modules, "vllm_hcu.ops.gelu_quant", SimpleNamespace(gelu_quant_int8=quantize))
@@ -305,6 +306,7 @@ def test_existing_gelu_patch_and_later_decorator(monkeypatch, unpatched_vision_b
     block.mlp.linear_fc2._forward_with_hcu_quanted = lambda x, pair: pair[0]
     target = ModuleType(gelu.TARGET_MODULE)
     target.Qwen3_VisionMLP = cls = type(block.mlp)
+    native = cls.forward
     assert gelu.apply_to_module(target)
     if custom:
         installed = cls.forward
@@ -313,12 +315,14 @@ def test_existing_gelu_patch_and_later_decorator(monkeypatch, unpatched_vision_b
             calls.append("custom")
             return installed(self, x) + 7
 
-        cls.forward = functools.wraps(installed)(wrapped) if custom == "decorated" else wrapped
+        if custom != "plain":
+            functools.update_wrapper(wrapped, native if custom == "wraps_native" else installed)
+        cls.forward = wrapped
     hooks.install_vision(block)
     x = torch.zeros((1344, 1, 1152), dtype=torch.bfloat16)
     result = block(x, None, None, None, None, None)
     assert torch.all(result == (7 if custom else 0))
-    assert calls == (["custom", "gelu"] if custom else ["norm", "gelu"])
+    assert calls == ["custom" if custom else "norm"] + (["gelu"] if enabled else [])
 
 
 @pytest.mark.parametrize("globally", [True, False])

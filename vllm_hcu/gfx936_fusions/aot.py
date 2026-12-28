@@ -148,7 +148,9 @@ def install() -> str | None:
     if reason:
         raise BinaryUnavailable(reason)
     configured = os.environ.get("TRITON_CACHE_DIR")
-    if configured is None:
+    # Path("") resolves to the worker's current directory, which may be
+    # read-only or shared with unrelated jobs.
+    if not configured:
         root = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
         cache = (Path(root) / "vllm-hcu/gfx936-fusions").resolve()
     else:
@@ -163,7 +165,7 @@ def install() -> str | None:
     # Triton sees the default only after every archive is ready. Never
     # redirect unrelated kernels to a failed or partially unpacked cache.
     published = None
-    if configured is None and "TRITON_CACHE_DIR" not in os.environ:
+    if not configured and os.environ.get("TRITON_CACHE_DIR") == configured:
         published = str(cache)
         os.environ["TRITON_CACHE_DIR"] = published
     _binaries.clear()

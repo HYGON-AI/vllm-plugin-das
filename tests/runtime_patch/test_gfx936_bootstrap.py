@@ -317,8 +317,8 @@ def test_incompatible_launcher_skips_before_cache_or_registration(
 
 
 @pytest.mark.parametrize("failure", ["mkdir", "unpack", "callbacks", None])
-@pytest.mark.parametrize("explicit", [False, True])
-def test_cache_publication(monkeypatch, tmp_path, failure, explicit):
+@pytest.mark.parametrize("setting", [None, "", "custom"])
+def test_cache_publication(monkeypatch, tmp_path, failure, setting):
     from vllm_hcu import gfx936_fusions as gfx
     from vllm_hcu.gfx936_fusions import aot
 
@@ -327,19 +327,23 @@ def test_cache_publication(monkeypatch, tmp_path, failure, explicit):
     monkeypatch.setattr(aot, "_binaries", {})
     monkeypatch.setattr(aot, "unavailable_reason", lambda: None)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     # Record even an initially absent key for teardown after a successful install.
     monkeypatch.setenv("TRITON_CACHE_DIR", "temporary")
     monkeypatch.delenv("TRITON_CACHE_DIR")
     cache = tmp_path / "vllm-hcu" / "gfx936-fusions"
-    if explicit:
-        cache = tmp_path / "custom"
-        monkeypatch.setenv("TRITON_CACHE_DIR", str(cache))
+    if setting:
+        cache = tmp_path / setting
+        setting = str(cache)
+    if setting is not None:
+        monkeypatch.setenv("TRITON_CACHE_DIR", setting)
     if failure == "mkdir":
         cache.parent.mkdir(exist_ok=True)
         cache.touch()
 
     def unpack(archive, folder, *, index):
-        assert os.environ.get("TRITON_CACHE_DIR") == (str(cache) if explicit else None)
+        assert os.environ.get("TRITON_CACHE_DIR") == setting
+        assert folder == cache.resolve()
         index["sample"] = folder
         if failure == "unpack":
             raise OSError("full disk")
@@ -359,7 +363,7 @@ def test_cache_publication(monkeypatch, tmp_path, failure, explicit):
         gfx.activate()
         expected = runtime_state.PatchStatus.SKIPPED if failure else runtime_state.PatchStatus.APPLIED
     assert registry.get("gfx936_fusions.bootstrap").status is expected
-    assert os.environ.get("TRITON_CACHE_DIR") == (str(cache) if explicit or not failure else None)
+    assert os.environ.get("TRITON_CACHE_DIR") == (setting if failure else str(cache))
     if failure in ("mkdir", "unpack"):
         assert not aot._binaries
 

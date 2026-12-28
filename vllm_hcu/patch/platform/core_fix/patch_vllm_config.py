@@ -662,9 +662,14 @@ def validate_and_update_hcu_config(vllm_config: object) -> HcuFeatureConfig:
         glm53_kda_cp_head_shard_enabled,
     )
 
+    # Keep these keys explicit for the EngineArgs retainment check.
+    gemma = graph_policy()
     updates: dict[str, str | bool] = {
-        # Resolve before hashing without importing worker kernels or Triton.
-        **graph_policy(),
+        "custom_gemma_rms_norm": gemma["custom_gemma_rms_norm"],
+        "gemma_norm_quant": gemma["gemma_norm_quant"],
+        "gemma_norm_quant_compile": gemma["gemma_norm_quant_compile"],
+        "gemma_norm_quant_bound_only": gemma["gemma_norm_quant_bound_only"],
+        "gemma_norm_quant_audit": gemma["gemma_norm_quant_audit"],
         # The Qwen3 forward wrapper closes over this effective policy. Persist
         # the exact same master-and-child result before VllmConfig.compute_hash
         # so feature-off and feature-on AOT graphs cannot share a cache entry.

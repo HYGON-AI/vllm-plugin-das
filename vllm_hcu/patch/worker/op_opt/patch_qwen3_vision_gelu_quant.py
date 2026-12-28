@@ -286,6 +286,9 @@ def apply_to_module(module: ModuleType) -> bool:
 
     setattr(forward, _WRAPPER, True)
     setattr(cls, "_vllm_hcu_original_vision_mlp_forward", original)
+    # The packaged vision provider must recognize this exact entry even
+    # when GELU is disabled and the wrapper simply delegates.
+    cls._vllm_hcu_vision_gelu_entry = forward
     if enabled:
         setattr(cls, _INSTALLED_FORWARD, forward)
     setattr(cls, "forward", forward)

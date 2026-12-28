@@ -76,6 +76,7 @@ def activate() -> None:
     PATCH_REGISTRY.declare(patch_id, ("vllm_hcu.gfx936_fusions",))
     if not PATCH_REGISTRY.begin(patch_id):
         return
+    previous = os.environ.get("TRITON_CACHE_DIR")
     published = None
     try:
         # Only skip before any import callback can modify a live module.
@@ -89,7 +90,10 @@ def activate() -> None:
         _register_callbacks()
     except BaseException as error:
         if published is not None and os.environ.get("TRITON_CACHE_DIR") == published:
-            del os.environ["TRITON_CACHE_DIR"]
+            if previous is None:
+                del os.environ["TRITON_CACHE_DIR"]
+            else:
+                os.environ["TRITON_CACHE_DIR"] = previous
         PATCH_REGISTRY.mark_failed(patch_id, error)
         raise
     PATCH_REGISTRY.mark_applied(patch_id)
