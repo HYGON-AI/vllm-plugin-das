@@ -12,6 +12,7 @@ import asyncio
 from functools import partial
 
 import httpx
+import torch
 
 from hcu_adapter.infra.kill_switch import op_disabled
 from hcu_adapter.infra.native_namespace import bind_native
@@ -82,6 +83,33 @@ def _validate(config) -> bool:
         if transfer.kv_role != 'kv_producer':
             raise ValueError('HY4 PCP Mooncake supports a PCP producer and non-PCP consumer')
     return request_sender
+
+
+def _sync_pcp_sender_config(config, group, engine_id):
+    # A headless node may have generated its own engine ID. Core only syncs
+    # TP/PP. Even disabled ranks must join before any listener can start.
+    try:
+        if group.world_size != config.parallel_config.prefill_context_parallel_size:
+            raise ValueError('HY4 PCP Mooncake group size disagrees with configuration')
+        local = (_validate(config), engine_id, None)
+    except ValueError as exc:
+        # A malformed switch must not leave the other ranks in the collective.
+        local = (False, engine_id, str(exc))
+    peers = [None] * group.world_size
+    with torch.inference_mode(False):
+        torch.distributed.all_gather_object(peers, local, group=group.cpu_group)
+    enabled, primary_id, _ = peers[0]
+    for rank, (flag, _, error) in enumerate(peers):
+        if error:
+            raise ValueError(f'Invalid Mooncake configuration on PCP rank {rank}: {error}')
+        if flag != enabled:
+            raise ValueError(
+                'VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER differs across PCP ranks '
+                f'(rank 0: {enabled}, rank {rank}: {flag})'
+            )
+    if enabled:
+        engine_id = config.kv_transfer_config.engine_id = primary_id
+    return enabled, engine_id
 
 
 _BOOTSTRAP_QUERY_ATTEMPTS = 30
@@ -188,20 +216,14 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
 
     def __init__(self, vllm_config, engine_id, kv_cache_config):
         self._native_entered = False
-        self._pcp_request_sender = _validate(vllm_config)
-        self._ready_sends_enabled = (
-            is_standard_vl_target(vllm_config.model_config.hf_config)
-            and vllm_config.kv_transfer_config.kv_role == 'kv_producer'
-        )
-        self._native_send_tasks = set()
-        self._ready_send_slots = None
+        producer = vllm_config.kv_transfer_config.kv_role == 'kv_producer'
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.pcp_rank = 0
-        self._pcp_receive_tasks = set()
-        if self.pcp_size > 1:
+        if producer and self.pcp_size > 1:
             group = get_pcp_group()
-            if group.world_size != self.pcp_size:
-                raise ValueError('HY4 PCP Mooncake group size disagrees with configuration')
+            self._pcp_request_sender, engine_id = _sync_pcp_sender_config(
+                vllm_config, group, engine_id
+            )
             self.pcp_rank = int(group.rank_in_group)
             if self._pcp_request_sender:
                 native.logger.info(
@@ -209,6 +231,14 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
                     group.rank_in_group,
                     group.world_size,
                 )
+        else:
+            self._pcp_request_sender = _validate(vllm_config)
+        self._ready_sends_enabled = producer and is_standard_vl_target(
+            vllm_config.model_config.hf_config
+        )
+        self._native_send_tasks = set()
+        self._ready_send_slots = None
+        self._pcp_receive_tasks = set()
         self._canonical_pcp_sender = self.pcp_rank == 0
         self._remote_pcp_senders = {}
         try:
@@ -524,9 +554,14 @@ class MooncakeConnector(native.MooncakeConnector):
     # The explicit external module path selects this class, not a registry edit.
     # Reuse the complete native constructor and transport, substituting this
     # worker class in a private namespace.
-    __init__ = bind_native(native.MooncakeConnector.__init__,
-                          {'MooncakeConnectorWorker': HY4PCPMooncakeWorker,
-                           'MooncakeConnectorScheduler': HY4PCPMooncakeScheduler})
+    _init_core = bind_native(native.MooncakeConnector.__init__,
+                             {'MooncakeConnectorWorker': HY4PCPMooncakeWorker,
+                              'MooncakeConnectorScheduler': HY4PCPMooncakeScheduler})
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        self._init_core(vllm_config, role, kv_cache_config)
+        # Core cached the local ID before constructing the worker.
+        self.engine_id = vllm_config.kv_transfer_config.engine_id
 
     def bind_connector_metadata(self, connector_metadata):
         self._early_send_metadata = None

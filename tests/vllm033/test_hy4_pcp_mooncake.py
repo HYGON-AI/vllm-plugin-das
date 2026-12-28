@@ -30,6 +30,19 @@ def config(pcp=2):
         kv_transfer_config=transfer)
 
 
+@pytest.fixture
+def pcp_group(monkeypatch):
+    pcp = NS(world_size=2, rank_in_group=0, cpu_group=object())
+
+    def gather(peers, local, *, group):
+        assert group is pcp.cpu_group
+        peers[:] = [local] * pcp.world_size
+
+    monkeypatch.setattr(owned, 'get_pcp_group', lambda: pcp)
+    monkeypatch.setattr(owned.torch.distributed, 'all_gather_object', gather)
+    return pcp
+
+
 def worker(canonical=False):
     obj = object.__new__(owned.HY4PCPMooncakeWorker)
     obj._canonical_pcp_sender = canonical
@@ -75,19 +88,86 @@ from hcu_vllm_das.hy4_pcp_mooncake import MooncakeConnector
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_worker_binding_retains_native_constructor_and_globals(monkeypatch):
+def test_worker_binding_retains_native_constructor_and_globals(monkeypatch, pcp_group):
     original = native.MooncakeConnector.__init__
     calls = []
     monkeypatch.setattr(base.KVConnectorBase_V1, '__init__', lambda *args: None)
     monkeypatch.setattr(owned, '_init_native',
         lambda self, *args: calls.append(type(self)))
     monkeypatch.setattr(native.MooncakeConnectorWorker, 'shutdown', lambda self: None)
-    monkeypatch.setattr(owned, 'get_pcp_group', lambda: NS(world_size=2, rank_in_group=1))
+    pcp_group.rank_in_group = 1
     connector = owned.MooncakeConnector(config(), base.KVConnectorRole.WORKER, NS())
     assert type(connector.connector_worker) is owned.HY4PCPMooncakeWorker
     assert calls == [owned.HY4PCPMooncakeWorker]
     assert native.MooncakeConnector.__init__ is original
     assert original.__globals__['MooncakeConnectorWorker'] is native.MooncakeConnectorWorker
+
+
+@pytest.mark.parametrize('flags, shared', [
+    ((True, True), False), ((True, True), True), ((False, False), False),
+    ((True, False), True), ((False, True), True),
+])
+def test_two_node_pcp_consensus_before_native_init(monkeypatch, pcp_group, flags, shared):
+    from vllm.config.kv_transfer import KVTransferConfig
+
+    pcp_group.world_size = 16
+    nodes = [config(pcp=16), config(pcp=16)]
+    for cfg in nodes:
+        cfg.kv_transfer_config = KVTransferConfig(
+            kv_connector='MooncakeConnector', kv_role='kv_producer',
+            kv_buffer_device='cuda', engine_id='shared' if shared else None,
+        )
+    ids = [cfg.kv_transfer_config.engine_id for cfg in nodes]
+    assert (ids[0] == ids[1]) == shared
+    peers = [(flags[i // 8], ids[i // 8], None) for i in range(16)]
+    joined, initialized = [], []
+
+    def gather(output, local, *, group):
+        assert group is pcp_group.cpu_group
+        assert local == peers[pcp_group.rank_in_group]
+        joined.append(pcp_group.rank_in_group)
+        output[:] = peers
+
+    def initialize(worker, cfg, engine_id, cache):
+        assert cfg.kv_transfer_config.engine_id == engine_id
+        initialized.append(engine_id)
+        worker.engine_id = engine_id
+
+    monkeypatch.setattr(owned.torch.distributed, 'all_gather_object', gather)
+    monkeypatch.setattr(base.KVConnectorBase_V1, '__init__', lambda *args: None)
+    monkeypatch.setattr(owned, '_init_native', initialize)
+    monkeypatch.setattr(native.MooncakeConnectorWorker, 'shutdown', lambda self: None)
+    for rank in range(16):
+        pcp_group.rank_in_group = rank
+        node = rank // 8
+        cfg = nodes[node]
+        cfg.kv_transfer_config.engine_id = ids[node]
+        flag = 'VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER'
+        if flags[node]:
+            monkeypatch.setenv(flag, '1')
+        else:
+            monkeypatch.delenv(flag, raising=False)
+        if flags[0] != flags[1]:
+            with pytest.raises(ValueError, match='differs across PCP ranks'):
+                owned.MooncakeConnector(cfg, base.KVConnectorRole.WORKER, NS())
+            continue
+        obj = owned.MooncakeConnector(cfg, base.KVConnectorRole.WORKER, NS())
+        expected = ids[0] if flags[0] else ids[node]
+        assert obj.engine_id == obj.connector_worker.engine_id == expected
+    assert joined == list(range(16))
+    assert len(initialized) == (16 if flags[0] == flags[1] else 0)
+
+
+def test_invalid_local_switch_still_joins_pcp_collective(monkeypatch, pcp_group):
+    monkeypatch.setenv('VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER', 'invalid')
+    pcp_group.rank_in_group = 1
+
+    def gather(output, local, *, group):
+        output[:] = [(True, 'head', None), local]
+
+    monkeypatch.setattr(owned.torch.distributed, 'all_gather_object', gather)
+    with pytest.raises(ValueError, match='PCP rank 1: .*must be a boolean'):
+        owned.HY4PCPMooncakeWorker(config(), 'headless', NS())
 
 
 def test_replica_does_not_bind_or_register_but_primary_delegates(monkeypatch):
@@ -131,7 +211,39 @@ def test_native_aggregator_keeps_kv_lease_until_primary_ack():
     assert finished.kv_connector_output.finished_sending == {'r'}
 
 
-def test_unsupported_pcp_topology_fails_before_native_engine(monkeypatch):
+def test_pcp16_waits_for_remote_owner_ack_and_ignores_cancellation():
+    transfer, cancelled = _transfers_for_owner(13, 2, 16)
+    ranks = [worker(canonical=i == 0) for i in range(16)]
+    aggregator = KVOutputAggregator(expected_finished_count=16)
+
+    async def finished():
+        outputs = [
+            ModelRunnerOutput.with_kv_conn_output_only(
+                KVConnectorOutput(finished_sending=await obj.fetch_finished_sending_reqs())
+            ) for obj in ranks
+        ]
+        return aggregator.aggregate(outputs).kv_connector_output.finished_sending
+
+    async def replay():
+        for rank, obj in enumerate(ranks):
+            obj.pcp_rank, obj.pcp_size, obj._pcp_request_sender = rank, 16, True
+            await obj.record_send_reqs(NS(reqs_to_send={
+                'r': (transfer, []), 'cancel': (cancelled, []),
+            }, reqs_not_processed=set()))
+            await obj.record_send_reqs(NS(reqs_to_send={'r': (transfer, [[1]])},
+                                          reqs_not_processed={cancelled}))
+            assert cancelled not in obj.reqs_need_send
+        assert [i for i, obj in enumerate(ranks) if transfer in obj.reqs_need_send] == [13]
+        assert not await finished()
+        assert not await finished()
+        ranks[13].reqs_need_send.pop(transfer)
+        ranks[13].finished_sending_reqs.add('r')
+        assert await finished() == {'r'}
+
+    asyncio.run(replay())
+
+
+def test_unsupported_pcp_topology_fails_before_native_engine(monkeypatch, pcp_group):
     monkeypatch.setattr(owned, '_init_native',
         lambda *args: pytest.fail('native engine initialized'))
     cfg = config()
@@ -140,7 +252,7 @@ def test_unsupported_pcp_topology_fails_before_native_engine(monkeypatch):
         owned.HY4PCPMooncakeWorker(cfg, 'probe', NS())
 
 
-def test_failed_prevalidation_has_no_native_resources_to_destroy(monkeypatch):
+def test_failed_prevalidation_has_no_native_resources_to_destroy(monkeypatch, pcp_group):
     calls = []
     monkeypatch.setattr(native.MooncakeConnectorWorker, 'shutdown', lambda self: calls.append(self))
     obj = object.__new__(owned.HY4PCPMooncakeWorker)
@@ -670,7 +782,8 @@ def test_request_sender_retains_receive_tasks_until_completion(monkeypatch, fail
 
 
 @pytest.mark.parametrize('component', ['scheduler', 'worker'])
-def test_request_sender_rejects_external_bootstrap_before_native_init(monkeypatch, component):
+def test_request_sender_rejects_external_bootstrap_before_native_init(monkeypatch, component, pcp_group):
+    pcp_group.world_size = 16
     monkeypatch.setenv('VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER', '1')
     cfg = config(pcp=16)
     cfg.kv_transfer_config.kv_connector_extra_config['bootstrap_server_address'] = 'localhost:19100'
@@ -698,8 +811,9 @@ def test_external_bootstrap_validation_keeps_other_modes(monkeypatch, enabled, p
 
 
 @pytest.fixture
-def native_constructor(monkeypatch):
+def native_constructor(monkeypatch, pcp_group):
     """Execute Core's complete constructor; stub device/transport/thread leaves."""
+    pcp_group.world_size = 16
     calls = []
     class Engine:
         def initialize(self, *args):
@@ -759,13 +873,16 @@ def native_constructor(monkeypatch):
     return cfg, cache, calls
 
 
-def test_real_native_constructor_starts_one_bootstrap_for_sixteen_pcp_ranks(monkeypatch, native_constructor):
+def test_real_native_constructor_starts_one_bootstrap_for_sixteen_pcp_ranks(
+    monkeypatch, native_constructor, pcp_group
+):
+    monkeypatch.delenv('VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER', raising=False)
     cfg, cache, calls = native_constructor
     original = native.MooncakeConnectorWorker.__init__
     workers = []
     try:
         for rank in range(16):
-            monkeypatch.setattr(owned, 'get_pcp_group', lambda rank=rank: NS(world_size=16, rank_in_group=rank))
+            pcp_group.rank_in_group = rank
             workers.append(owned.HY4PCPMooncakeWorker(cfg, 'probe', cache))
         assert calls.count('bootstrap start') == 1
         assert native.MooncakeConnectorWorker.__init__ is original
@@ -778,7 +895,7 @@ def test_real_native_constructor_starts_one_bootstrap_for_sixteen_pcp_ranks(monk
 
 @pytest.mark.parametrize('enabled', [False, True])
 def test_nonzero_pcp_rank_listens_and_sends_only_when_enabled(
-    monkeypatch, native_constructor, enabled
+    monkeypatch, native_constructor, pcp_group, enabled
 ):
     cfg, cache, calls = native_constructor
     flag = 'VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER'
@@ -786,9 +903,7 @@ def test_nonzero_pcp_rank_listens_and_sends_only_when_enabled(
         monkeypatch.setenv(flag, '1')
     else:
         monkeypatch.delenv(flag, raising=False)
-    monkeypatch.setattr(
-        owned, 'get_pcp_group', lambda: NS(world_size=16, rank_in_group=7)
-    )
+    pcp_group.rank_in_group = 7
 
     async def listener(self, ready):
         calls.append('listener')
@@ -822,10 +937,8 @@ def test_nonzero_pcp_rank_listens_and_sends_only_when_enabled(
         obj._native_entered = False
 
 
-def test_request_sender_rejects_active_layer_split_before_native_init(monkeypatch):
+def test_request_sender_rejects_active_layer_split_before_native_init(monkeypatch, pcp_group):
     monkeypatch.setenv('VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER', '1')
-    monkeypatch.setattr(owned, 'get_pcp_group',
-                        lambda: NS(world_size=2, rank_in_group=0))
     monkeypatch.setattr(owned, '_init_native',
                         lambda *args: pytest.fail('native engine initialized'))
     cfg = config()
@@ -836,7 +949,6 @@ def test_request_sender_rejects_active_layer_split_before_native_init(monkeypatc
 
 def test_partial_native_constructor_cleans_sender_without_masking_error(monkeypatch, native_constructor):
     cfg, cache, calls = native_constructor
-    monkeypatch.setattr(owned, 'get_pcp_group', lambda: NS(world_size=16, rank_in_group=0))
     def fail(self):
         raise OSError('bootstrap bind failed')
     monkeypatch.setattr(native.MooncakeBootstrapServer, 'start', fail)
@@ -853,7 +965,6 @@ def test_external_bootstrap_remains_external_with_pcp(monkeypatch, native_constr
     monkeypatch.delenv('VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER', raising=False)
     cfg, cache, calls = native_constructor
     cfg.kv_transfer_config.kv_connector_extra_config['bootstrap_server_address'] = 'localhost:19100'
-    monkeypatch.setattr(owned, 'get_pcp_group', lambda: NS(world_size=16, rank_in_group=0))
     obj = owned.HY4PCPMooncakeWorker(cfg, 'probe', cache)
     obj.__del__()
     obj._native_entered = False

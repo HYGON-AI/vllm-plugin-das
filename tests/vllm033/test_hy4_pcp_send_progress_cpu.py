@@ -26,6 +26,7 @@ class ReadyEvent(asyncio.Event):
 def test_progress_policy_is_published_before_native_threads_start(
     monkeypatch, producer
 ):
+    monkeypatch.delenv("VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER", raising=False)
     cfg = NS(
         model_config=NS(
             hf_config=NS(model_type="hy_v4", hy4_standard_vl=True),
@@ -55,9 +56,15 @@ def test_progress_policy_is_published_before_native_threads_start(
 
     monkeypatch.setattr(owned, "_init_native", initialize)
     monkeypatch.setattr(
-        owned, "get_pcp_group", lambda: NS(world_size=16, rank_in_group=0)
+        owned, "get_pcp_group", lambda: NS(world_size=16, rank_in_group=0, cpu_group=object())
     )
     monkeypatch.setattr(native.MooncakeConnectorWorker, "shutdown", lambda _: None)
+
+    def gather(output, local, *, group):
+        assert producer
+        output[:] = [local] * 16
+
+    monkeypatch.setattr(owned.torch.distributed, "all_gather_object", gather)
     obj = owned.HY4PCPMooncakeWorker(cfg, "e", NS())
     assert seen == [(producer, 0)] and obj._native_entered
 
