@@ -7,6 +7,17 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 
 ## 0.36 评测与分组检查
 
+- 图文验收先查实际权重索引、视觉处理器和引擎架构。GLM Loop 的 Rust
+  处理器可复用 GLM5 Next，引擎仍应为 `GlmLoopForConditionalGeneration`。
+  核对纯文本开关和用户显式覆盖均未被改写。检查 Rust 忽略的选项，
+  工具调用还要有独立的结构化回执。
+- 在 Adapter 仓库运行 `python -m tools.vllm_image_probe --model "$MODEL" --sizes 224 448`。
+  固定提示，逐尺寸核对蓝、红、绿三次回答、结束原因和输入 token 数。
+  检查实际送进视觉塔的通道顺序、数值范围和归一化次数。不得将渲染 HTTP 200、
+  编码器预热或纯文本 HumanEval 计为图文通过。视频槽为零时单独标记视频未测。
+- 合入后的后续 MR 要从对应目标分支重新拉取，核对合入提交为新分支祖先，
+  并复核差异仅含增量改动。旧 MR 的真机数据仅作对照，不替代新提交的验证。
+
 - 检查 E5M2 的短请求时，复核 `test_e5m2_gqa4_live_vs_capture_bound` 的两个布局。
   要求同一份 KV 数据分别按当前 K、16K 捕获上界执行 eager，再与图重放对照。
   保留默认图与 eager 的模型级短答、逐 token 回执和分数。单项或组合算子诊断
