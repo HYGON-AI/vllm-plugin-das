@@ -17,15 +17,21 @@ original path. Local and global forward hooks and pre-hooks prevent bypassing
 the affected modules. Optional LayerNorm fusion falls back to the original
 module when the native library is unavailable.
 
-The vision patches check the forward methods that fusion would skip on GELU,
-FC1, FC2, QKV, rotary embedding, the attention output projection and LayerNorm.
+The vision patches check the forward methods that fusion would skip on the
+vision block, attention, GELU, FC1, FC2, QKV, rotary embedding, the attention
+output projection and LayerNorm.
 An instance override or a changed class method keeps the affected module call.
 An FC2 callable without an instance dictionary also takes the safe fallback.
+Both rotary paths require the original HIP method bound to the current rotary
+module. The gfx936 linear paths require both the quantization scheme and the
+linear method to accept prequantized inputs.
+
 The patches use function identity, so install plain class replacements after
 the vision patches and LayerNorm operator have loaded. Use `functools.wraps`
 for decorators installed earlier so the original function can be identified.
-Install customizations before compilation or graph capture. Recompile or
-recapture after changing those entry points.
+Install customizations before compilation or graph capture. If a binding
+changes later, start a fresh worker to rebuild compiled graphs and captures.
+Calling `torch.compile` again can reuse a graph with the old method binding.
 
 ## Cache lifetime and reloads
 

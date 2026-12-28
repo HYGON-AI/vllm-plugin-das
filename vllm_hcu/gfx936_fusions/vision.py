@@ -8,6 +8,11 @@ import inspect
 
 import torch
 
+from vllm_hcu.patch.worker.op_opt._common import passthrough_forward
+from vllm_hcu.patch.worker.op_opt._vision_rotary import (
+    record_rotary_dispatch,
+    supports_rotary_dispatch,
+)
 from vllm_hcu.platforms import envs as henvs
 
 from .aot import BinaryUnavailable
@@ -61,9 +66,14 @@ def _mlp_layers(mlp):
 
 def _supports_packed(layer):
     scheme = getattr(layer, "scheme", None)
+    method = getattr(layer, "quant_method", None)
     return (getattr(layer, "tp_size", None) == 1
             and callable(getattr(scheme, "supports_quanted_inputs", None))
             and scheme.supports_quanted_inputs()
+            # _linear passes the packed keyword directly to method.apply.
+            and callable(getattr(method, "apply", None))
+            and callable(getattr(method, "supports_quanted_inputs", None))
+            and method.supports_quanted_inputs()
             and getattr(layer, "weight", None) is not None
             and layer.weight.dtype == torch.int8)
 
@@ -115,7 +125,10 @@ class Vision:
             return self.original_mlp(mlp, x)
         rows = x.numel() // x.shape[-1]
         fc1, fc2 = mlp.linear_fc1, mlp.linear_fc2
-        supported = (_supports_packed(fc1) and _supports_packed(fc2)
+        fc1_supported = _supports_packed(fc1)
+        if packed is not None and not fc1_supported:
+            raise UnusedPrequant("Vision FC1 no longer accepts packed input")
+        supported = (fc1_supported and _supports_packed(fc2)
                      and self.activation_name == "gelu_pytorch_tanh"
                      and not fc1.skip_bias_add and fc1.bias is not None
                      and fc1.bias.dtype == torch.bfloat16 and fc1.bias.numel() == 4304
@@ -146,6 +159,13 @@ class Vision:
             return
         self.original_mlp = mlp_cls.forward
         original_block = block_cls.forward
+        # Only bypass the native block or our own residual entry directly
+        # over it. A decorator on either side must run exactly once.
+        native_block = inspect.unwrap(original_block)
+        fuse_block = (
+            original_block is getattr(block_cls, "_vllm_hcu_vision_block_entry", native_block)
+            and getattr(block_cls, "_vllm_hcu_original_vision_block_forward", native_block) is native_block
+        )
         hooks = self
 
         @functools.wraps(self.original_mlp)
@@ -206,13 +226,16 @@ class Vision:
         before_gelu = getattr(mlp_cls, "_vllm_hcu_original_vision_mlp_forward", native)
         if self.original_mlp is entry and before_gelu is native:
             self._forwards[mlp_cls] = mlp_forward
+        if not fuse_block:
+            block_forward = passthrough_forward(original_block)
         block_forward._gfx936_vision_installed = True
         mlp_cls.forward = mlp_forward
         block_cls.forward = block_forward
 
     def _install_attention(self, attention):
-        self._record_forwards(getattr(attention, "apply_rotary_emb", None))
         attention_cls = type(attention)
+        if getattr(attention, "apply_rotary_emb", None) is not None:
+            record_rotary_dispatch(attention_cls)
         # Keep the installed entry point and its markers. A strided-RoPE
         # wrapper gets first choice in either order, and calls the native
         # function it captured when its own guard misses.
@@ -245,14 +268,12 @@ class Vision:
             return None
         rows = packed.shape[0] * packed.shape[1]
         cfg = self.policy.config("rope", rows)
-        rotary = layer.apply_rotary_emb
-        if (not cfg or self._requires_module_call(rotary) or not eager(packed) or not packed.is_contiguous()
-                or packed.size(-1) != 3 * 16 * 72 or not rotary.is_neox_style
-                or rotary.enable_fp32_compute or cosine.shape != (packed.shape[0], 36)
+        if (not cfg or not eager(packed) or not packed.is_contiguous()
+                or packed.size(-1) != 3 * 16 * 72 or cosine.shape != (packed.shape[0], 36)
                 or sine.shape != cosine.shape or not cosine.is_contiguous()
                 or not sine.is_contiguous() or cosine.device != packed.device
                 or sine.device != packed.device or cosine.dtype != sine.dtype
-                or rotary.apply_rotary_emb_flash_attn is None):
+                or not supports_rotary_dispatch(layer)):
             return None
         from .vision_kernels import rope_pack
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import os
 from types import ModuleType
 
@@ -14,6 +15,7 @@ from . import patch_qwen3_vision_gelu_quant as mlp_patch
 from ._common import (
     already_applied,
     load_exact_module,
+    passthrough_forward,
     require_callable,
     require_class,
     require_exact_signature,
@@ -126,7 +128,9 @@ def apply_to_module(module: ModuleType) -> bool:
             "sequence_lengths",
         ),
     )
-    enabled = os.environ.get("VLLM_HCU_VISION_BIAS_RESIDUAL", "0") == "1"
+    # A pre-existing decorator owns the full block, including its residual.
+    decorated = original is not inspect.unwrap(original)
+    enabled = not decorated and os.environ.get("VLLM_HCU_VISION_BIAS_RESIDUAL", "0") == "1"
     if enabled:
         mlp_patch._record_forwards(mlp_cls)
     attention_residual = os.environ.get("VLLM_HCU_VISION_ATTN_BIAS_RESIDUAL", "0") == "1"
@@ -225,7 +229,11 @@ def apply_to_module(module: ModuleType) -> bool:
             )
         return output
 
+    if decorated:
+        forward = passthrough_forward(original)
     setattr(forward, _WRAPPER, True)
+    cls._vllm_hcu_original_vision_block_forward = original
+    cls._vllm_hcu_vision_block_entry = forward
     cls.forward = forward
     setattr(cls, _MARKER, True)
     return True

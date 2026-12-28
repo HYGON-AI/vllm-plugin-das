@@ -7,7 +7,7 @@ from __future__ import annotations
 import functools
 import inspect
 import os
-from types import MethodType, ModuleType
+from types import ModuleType
 
 import torch
 from vllm.logger import init_logger
@@ -15,10 +15,12 @@ from vllm.logger import init_logger
 from ._common import (
     already_applied,
     load_exact_module,
+    passthrough_forward,
     require_callable,
     require_class,
     require_exact_signature,
 )
+from ._vision_rotary import record_rotary_dispatch, supports_rotary_dispatch
 
 TARGET_MODULE = "vllm.model_executor.models.qwen2_5_vl"
 PATCH_ID = "worker.op_opt.qwen_vision.strided_rope"
@@ -30,17 +32,13 @@ logger = init_logger("vllm." + __name__)
 
 def _supports(attention, x, cos, sin):
     from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
-    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
     from vllm_hcu.platforms import envs as henvs
 
-    rope = attention.apply_rotary_emb
     qkv = attention.qkv
     if not (
         bool(henvs.VLLM_HCU_USE_CUSTOM_OPS)
         and bool(torch.version.hip)
-        and not torch.nn.modules.module._global_forward_hooks
-        and not torch.nn.modules.module._global_forward_pre_hooks
         and attention.tp_size == 1
         and attention.num_attention_heads_per_partition == 16
         and attention.hidden_size_per_attention_head == 72
@@ -54,19 +52,6 @@ def _supports(attention, x, cos, sin):
         )
         and not qkv._forward_hooks
         and not qkv._forward_pre_hooks
-        and type(rope) is ApplyRotaryEmb
-        and "forward" not in rope.__dict__
-        and ApplyRotaryEmb.forward is getattr(
-            type(attention), "_vllm_hcu_vision_rope_forward", ApplyRotaryEmb.forward
-        )
-        # Dynamo can trace direct method access but may take getattr's default.
-        and isinstance(getattr(rope, "_forward_method", None), MethodType)
-        and rope._forward_method.__func__ is ApplyRotaryEmb.forward_hip
-        and rope.is_neox_style
-        and not rope.enable_fp32_compute
-        and callable(getattr(rope, "apply_rotary_emb_flash_attn", None))
-        and not rope._forward_hooks
-        and not rope._forward_pre_hooks
         and x.ndim == 3
         and x.shape[1:] == (1, 1152)
         and 0 < x.shape[0] <= 524280
@@ -82,13 +67,7 @@ def _supports(attention, x, cos, sin):
         and sin.is_contiguous()
     ):
         return False
-    try:
-        from flash_attn.ops.triton.rotary import apply_rotary, rotary_kernel
-    except ImportError:
-        return False
-    return rope.apply_rotary_emb_flash_attn is apply_rotary and callable(
-        getattr(rotary_kernel, "__getitem__", None)
-    )
+    return supports_rotary_dispatch(attention)
 
 
 def _supports_bias_projection(attention, x):
@@ -186,19 +165,21 @@ def apply_to_module(module: ModuleType) -> bool:
             "sequence_lengths",
         ),
     )
-    enabled = os.environ.get("VLLM_HCU_VISION_STRIDED_ROPE", "0").lower() in (
-        "1",
-        "true",
+    # The optimized path replaces the entire attention body. A decorator
+    # present at installation must still receive both ordinary and residual calls.
+    decorated = original is not inspect.unwrap(original)
+    enabled = (
+        not decorated
+        and os.environ.get("VLLM_HCU_VISION_STRIDED_ROPE", "0").lower() in ("1", "true")
     )
     if enabled:
         from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
-        from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
         from vllm_hcu.ops.vision_strided_rotary import vision_strided_rotary
 
         # QKV and the output projection can share the MLP's linear forwards.
         cls._vllm_hcu_vision_qkv_forward = inspect.unwrap(QKVParallelLinear.forward)
-        cls._vllm_hcu_vision_rope_forward = inspect.unwrap(ApplyRotaryEmb.forward)
+        record_rotary_dispatch(cls)
         cls._vllm_hcu_vision_proj_forward = inspect.unwrap(RowParallelLinear.forward)
     bias_enabled = os.environ.get("VLLM_HCU_VISION_BIAS_ROTARY", "0").lower() in (
         "1",
@@ -223,7 +204,8 @@ def apply_to_module(module: ModuleType) -> bool:
         # override or later wrapper, including one that delegates to forward.
         # Dynamo can misidentify a bound method's __func__ during tracing.
         if residual is not None and (
-            type(self) is not cls
+            decorated
+            or type(self) is not cls
             or cls.forward is not forward
             or "forward" in self.__dict__
         ):
@@ -354,6 +336,8 @@ def apply_to_module(module: ModuleType) -> bool:
         return with_residual(self, x, cu_seqlens, rotary_pos_emb_cos,
                              rotary_pos_emb_sin, max_seqlen, sequence_lengths)
 
+    if decorated:
+        forward = passthrough_forward(original)
     cls._vllm_hcu_vision_attention_with_residual = with_residual
     setattr(forward, _WRAPPER, True)
     cls._vllm_hcu_original_vision_strided_rope_forward = original

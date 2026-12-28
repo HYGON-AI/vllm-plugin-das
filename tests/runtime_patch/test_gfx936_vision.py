@@ -4,6 +4,7 @@
 import functools
 import importlib.util
 import sys
+from contextlib import ExitStack
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -162,18 +163,41 @@ def _customize(layer, kind, globally, seen):
 
 
 @pytest.mark.parametrize("wrapper_first", [True, False])
-@pytest.mark.parametrize("globally", [True, False])
-@pytest.mark.parametrize("kind", ["pre", "post", "forward"])
+@pytest.mark.parametrize("kind,globally", [
+    (kind, globally) for kind in ("pre", "post", "forward") for globally in (True, False)
+] + [(kind, False) for kind in ("dispatch", "foreign", "class_hip", "flash")])
 def test_rotary_customization_after_install(monkeypatch, wrapper_first, globally, kind):
     stub_fusion_binaries(monkeypatch)
     vision = load_provider(monkeypatch, "vision")
     kernels = load_provider(monkeypatch, "vision_kernels")
     monkeypatch.setitem(globals(), "_gfx936_vision_rope", None)
     monkeypatch.setattr(vision, "eager", lambda x: True)
-    rotary = torch.nn.Identity()
-    rotary.is_neox_style = True
-    rotary.enable_fp32_compute = False
-    rotary.apply_rotary_emb_flash_attn = object()
+    def apply_rotary(x):
+        return x
+
+    class CustomOp(torch.nn.Module):
+        def forward(self, x):
+            return self._forward_method(x)
+
+    class ApplyRotaryEmb(CustomOp):
+        is_neox_style = True
+        enable_fp32_compute = False
+
+        def __init__(self):
+            super().__init__()
+            self.apply_rotary_emb_flash_attn = apply_rotary
+            self._forward_method = self.forward_hip
+
+        def forward_hip(self, x):
+            return self.apply_rotary_emb_flash_attn(x)
+
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.custom_op",
+                        SimpleNamespace(CustomOp=CustomOp))
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.rotary_embedding.common",
+                        SimpleNamespace(ApplyRotaryEmb=ApplyRotaryEmb))
+    monkeypatch.setitem(sys.modules, "flash_attn.ops.triton.rotary",
+                        SimpleNamespace(apply_rotary=apply_rotary, rotary_kernel={}))
+    rotary = ApplyRotaryEmb()
 
     class Attention:
         apply_rotary_emb = rotary
@@ -213,7 +237,28 @@ def test_rotary_customization_after_install(monkeypatch, wrapper_first, globally
     cos = torch.zeros((1344, 36), dtype=x.dtype)
     args = x, None, cos, cos, None, None
     seen = []
-    with _customize(rotary, kind, globally, seen):
+    def custom(x):
+        seen.append(rotary)
+        return x + 7
+
+    with ExitStack() as stack:
+        if kind == "class_hip":
+            stack.enter_context(patch.object(ApplyRotaryEmb, "forward_hip", lambda self, x: custom(x)))
+            stack.enter_context(patch.object(rotary, "_forward_method", rotary.forward_hip))
+        elif kind == "foreign":
+            other = ApplyRotaryEmb()
+            other.apply_rotary_emb_flash_attn = custom
+            stack.enter_context(patch.object(rotary, "_forward_method", other.forward_hip))
+        elif kind in ("dispatch", "flash"):
+            attr = "_forward_method" if kind == "dispatch" else "apply_rotary_emb_flash_attn"
+            stack.enter_context(patch.object(rotary, attr, custom))
+        else:
+            stack.enter_context(_customize(rotary, kind, globally, seen))
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+        assert torch.all(Attention().forward(*args) == 7)
+        assert seen == [rotary] and not calls
+        seen.clear()
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
         output = Attention().forward(*args)
         assert seen == [rotary] and not calls
         assert torch.all(output == 7)
@@ -258,7 +303,7 @@ def unpatched_vision_block(monkeypatch):
             self.norm1, self.norm2 = torch.nn.Identity(), torch.nn.LayerNorm(1152).bfloat16()
             self.attn, self.mlp = Attention(), MLP()
 
-        def forward(self, x, *args):
+        def forward(self, x, *args, **kwargs):
             return x + self.mlp(self.norm2(x))
 
     block = Block()
@@ -271,6 +316,48 @@ def vision_block(unpatched_vision_block):
     block, kernels, hooks = unpatched_vision_block
     hooks.install_vision(block)
     return block, kernels
+
+
+@pytest.mark.parametrize("wrapper", ["alone", "under_residual", "over_residual", None])
+def test_block_wrapper_before_gfx936(monkeypatch, unpatched_vision_block, wrapper):
+    block, kernels, hooks = unpatched_vision_block
+    block.mlp.linear_fc1.skip_bias_add = True
+    cls = type(block)
+    calls = []
+
+    def wrap(original):
+        @functools.wraps(original)
+        def forward(self, x, **kwargs):
+            calls.append("wrapper")
+            return original(self, x, **kwargs) + 7
+
+        return forward
+
+    if wrapper in ("alone", "under_residual"):
+        cls.forward = wrap(cls.forward)
+    if wrapper != "alone":
+        original = cls.forward
+
+        @functools.wraps(original)
+        def residual(*args, **kwargs):
+            return original(*args, **kwargs)
+
+        cls._vllm_hcu_original_vision_block_forward = original
+        cls._vllm_hcu_vision_block_entry = cls.forward = residual
+    if wrapper == "over_residual":
+        cls.forward = wrap(cls.forward)
+
+    def pack(*args):
+        calls.append("pack")
+        raise kernels.BinaryUnavailable()
+
+    monkeypatch.setattr(kernels, "norm_add_quant", pack)
+    hooks.install_vision(block)
+    x = torch.zeros(1344, 1, 1152, dtype=torch.bfloat16)
+    result = block(x, cu_seqlens=None, rotary_pos_emb_cos=None, rotary_pos_emb_sin=None,
+                   max_seqlen=None, sequence_lengths=None)
+    assert torch.all(result == (7 if wrapper else 0))
+    assert calls == ["wrapper" if wrapper else "pack"]
 
 
 @pytest.mark.parametrize("custom", [None, "decorated", "wraps_native", "plain"])
@@ -428,3 +515,60 @@ def test_master_off_after_norm_discards_packed_residual(monkeypatch, vision_bloc
     x = torch.randn(1344, 1, 1152, dtype=torch.bfloat16)
     actual = block(x, None, None, None, None, None)
     torch.testing.assert_close(actual, x + block.norm2(x))
+
+
+@pytest.mark.parametrize("target", ["linear_fc1", "linear_fc2"])
+@pytest.mark.parametrize("reason", ["no_method", "missing_capability", "declined", "changed"])
+def test_packed_linear_requires_method_support(monkeypatch, unpatched_vision_block, target, reason):
+    block, kernels, hooks = unpatched_vision_block
+    # Reload the provider to exercise the actual admission and consumption
+    # logic, which the customization fixture replaces with sentinels.
+    vision = load_provider(monkeypatch, "vision")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(vision, "eager", lambda x: True)
+    monkeypatch.setattr(vision.Vision, "_install_attention", lambda *args: None)
+    consumed = []
+
+    def apply(layer, x, bias, *, x_and_scale_quanted):
+        assert vision._use_prequant(x, x_and_scale_quanted)
+        consumed.append(layer)
+        return x_and_scale_quanted[0]
+
+    fc1, fc2 = block.mlp.linear_fc1, block.mlp.linear_fc2
+    fc2.bias = None
+    capable = SimpleNamespace(supports_quanted_inputs=lambda: True, apply=apply)
+    for layer in (fc1, fc2):
+        layer.tp_size, layer.skip_bias_add = 1, False
+        layer.weight = torch.ones(1, dtype=torch.int8)
+        layer.scheme = SimpleNamespace(supports_quanted_inputs=lambda: True)
+        layer.quant_method = capable
+    monkeypatch.setattr(
+        kernels, "norm_add_quant", lambda x, a, *_: (x + a, (block.norm2(x + a), None))
+    )
+    monkeypatch.setattr(kernels, "gelu_quant", lambda x, *_: (x, None))
+    vision.Vision(hooks.policy, hooks.activation_name).install_vision(block)
+    x = torch.randn(1344, 1, 1152, dtype=torch.bfloat16)
+    expected = x + block.norm2(x)
+
+    # A legacy method only accepts the three positional arguments.
+    legacy = SimpleNamespace(apply=lambda layer, value, bias: value)
+    if reason == "declined":
+        legacy.supports_quanted_inputs = lambda: False
+    layer = getattr(block.mlp, target)
+    if reason == "changed":
+        def pack(x, a, *_):
+            layer.quant_method = legacy
+            return x + a, (block.norm2(x + a), None)
+
+        with patch.object(kernels, "norm_add_quant", pack):
+            torch.testing.assert_close(block(x, None, None, None, None, None), expected)
+        assert consumed == ([] if layer is fc1 else [fc1])
+        return
+    layer.quant_method = None if reason == "no_method" else legacy
+    torch.testing.assert_close(block(x, None, None, None, None, None), expected)
+    assert consumed == ([] if layer is fc1 else [fc1])
+
+    layer.quant_method = capable
+    consumed.clear()
+    torch.testing.assert_close(block(x, None, None, None, None, None), expected)
+    assert consumed == [fc1, fc2]

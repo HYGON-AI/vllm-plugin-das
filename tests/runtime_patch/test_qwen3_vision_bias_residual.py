@@ -1,3 +1,4 @@
+import functools
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -167,7 +168,8 @@ def test_padded_mlp_releases_bf16_projection_before_fc2(monkeypatch):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_block_keeps_attention_and_norm_order(monkeypatch, enabled):
+@pytest.mark.parametrize("wrapper", [None, "before", "after"])
+def test_block_keeps_attention_and_norm_order(monkeypatch, enabled, wrapper):
     monkeypatch.setenv("VLLM_HCU_VISION_NORM_QUANT", "0")
     monkeypatch.setenv("VLLM_HCU_VISION_ATTN_BIAS_RESIDUAL", "0")
     calls = []
@@ -212,13 +214,33 @@ def test_block_keeps_attention_and_norm_order(monkeypatch, enabled):
         calls.append("fused_mlp")
         return residual + x
 
+    def decorate():
+        original = Block.forward
+
+        @functools.wraps(original)
+        def wrapped(self, x, **kwargs):
+            calls.append("wrapper")
+            return original(self, x, **kwargs) + 7
+
+        Block.forward = wrapped
+
     monkeypatch.setattr(patch, "_forward_mlp_residual", fused)
     module = ModuleType(patch.TARGET_MODULE)
     module.Qwen3_VisionBlock, module.Qwen3_VisionMLP = Block, Mlp
+    if wrapper == "before":
+        decorate()
+    original = Block.forward
     assert patch.apply_to_module(module)
+    assert Block._vllm_hcu_original_vision_block_forward is original
+    assert Block._vllm_hcu_vision_block_entry is Block.forward
+    if wrapper == "after":
+        decorate()
     assert not patch.apply_to_module(module)
     x = torch.ones(2, 1, 1152)
-    assert torch.equal(Block().forward(x, None, None, None, None, None), x * 4)
-    assert calls == (
-        ["norm1", "attention", "norm2", "fused_mlp"] if enabled else ["original"]
-    )
+    result = Block().forward(x, cu_seqlens=None, rotary_pos_emb_cos=None,
+                             rotary_pos_emb_sin=None, max_seqlen=None, sequence_lengths=None)
+    assert torch.equal(result, x * 4 + (7 if wrapper else 0))
+    expected = ["norm1", "attention", "norm2", "fused_mlp"]
+    if not enabled or wrapper == "before":
+        expected = ["original"]
+    assert calls == (["wrapper"] if wrapper else []) + expected

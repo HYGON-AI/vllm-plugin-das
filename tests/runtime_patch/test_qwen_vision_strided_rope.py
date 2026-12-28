@@ -248,10 +248,27 @@ def rotary_inputs(monkeypatch):
     return qkv, projection, rope, x, cos, torch.zeros_like(cos)
 
 
-@pytest.mark.parametrize("dispatch", ["hip", "native", "callable"])
-def test_compiled_guard_preserves_rotary_dispatch(rotary_inputs, dispatch):
+@pytest.mark.parametrize("dispatch", [
+    "hip", "native", "callable", "foreign", "class_hip", "instance_hip",
+    "preinstalled_hip", "preinstalled_forward",
+])
+def test_compiled_guard_preserves_rotary_dispatch(monkeypatch, rotary_inputs, dispatch):
     qkv, proj, rope, x, cos, sin = rotary_inputs
-    attention = SimpleNamespace(
+
+    class Attention(SimpleNamespace):
+        def forward(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
+                    max_seqlen, sequence_lengths):
+            return x
+
+    if dispatch == "preinstalled_hip":
+        monkeypatch.setattr(type(rope), "forward_hip", lambda self, x: x + 7)
+        rope._forward_method = rope.forward_hip
+    elif dispatch == "preinstalled_forward":
+        monkeypatch.setattr(type(rope), "forward", lambda self, x: x + 7)
+    module = ModuleType(patch.TARGET_MODULE)
+    module.Qwen2_5_VisionAttention = Attention
+    assert patch.apply_to_module(module)
+    attention = Attention(
         qkv=qkv, proj=proj, apply_rotary_emb=rope, tp_size=1,
         num_attention_heads_per_partition=16, hidden_size_per_attention_head=72,
     )
@@ -259,6 +276,15 @@ def test_compiled_guard_preserves_rotary_dispatch(rotary_inputs, dispatch):
         rope._forward_method = rope.forward_native
     elif dispatch == "callable":
         rope._forward_method = lambda *args: None
+    elif dispatch == "foreign":
+        other = object.__new__(type(rope))
+        torch.nn.Module.__init__(other)
+        rope._forward_method = other.forward_hip
+    elif dispatch == "class_hip":
+        monkeypatch.setattr(type(rope), "forward_hip", lambda self, x: x + 7)
+        rope._forward_method = rope.forward_hip
+    elif dispatch == "instance_hip":
+        rope.forward_hip = lambda x: x + 7
 
     def select(value):
         return value + 1 if patch._supports(attention, x, cos, sin) else value - 1
@@ -272,6 +298,8 @@ def test_compiled_guard_preserves_rotary_dispatch(rotary_inputs, dispatch):
 @pytest.mark.parametrize("target", ["qkv", "apply_rotary_emb", "proj"])
 @pytest.mark.parametrize("scope", ["instance", "class"])
 def test_inner_forward_override_and_removal(monkeypatch, rotary_inputs, target, scope):
+    from vllm.model_executor.custom_op import CustomOp
+
     from vllm_hcu.ops import vision_bias_residual, vision_bias_rotary
     from vllm_hcu.platforms import envs as henvs
 
@@ -292,7 +320,7 @@ def test_inner_forward_override_and_removal(monkeypatch, rotary_inputs, target, 
     proj.quant_method.apply = lambda layer, x, bias: x
     monkeypatch.setattr(type(qkv), "forward", lambda self, x: (x.repeat(1, 1, 3), None))
     monkeypatch.setattr(type(proj), "forward", lambda self, x: (x, None))
-    monkeypatch.setattr(type(rope), "forward", lambda self, x, cos, sin: x)
+    monkeypatch.setattr(CustomOp, "forward", lambda self, x, cos, sin: x)
     calls = []
 
     def rotate(packed, *_):
@@ -354,6 +382,8 @@ def test_inner_forward_override_and_removal(monkeypatch, rotary_inputs, target, 
 def test_global_hooks_keep_original_qkv_and_rotary_calls(
     monkeypatch, rotary_inputs, bias_rotary, target_name, hook_kind
 ):
+    from vllm.model_executor.custom_op import CustomOp
+
     from vllm_hcu.ops import vision_bias_rotary as bias_op
 
     qkv, projection, rope, x, cos, sin = rotary_inputs
@@ -366,7 +396,7 @@ def test_global_hooks_keep_original_qkv_and_rotary_calls(
     monkeypatch.setattr(bias_op, "vision_bias_rotary", forbidden)
     monkeypatch.setattr(patch, "_supports_bias_projection", lambda *_: True)
     monkeypatch.setattr(type(qkv), "forward", lambda self, value: (value + 1, None))
-    monkeypatch.setattr(type(rope), "forward", lambda self, q, k, cos, sin: (q * 2, k + 3))
+    monkeypatch.setattr(CustomOp, "forward", lambda self, q, k, cos, sin: (q * 2, k + 3))
     qkv.quant_method = SimpleNamespace(apply=forbidden)
 
     class Attention:
@@ -387,8 +417,8 @@ def test_global_hooks_keep_original_qkv_and_rotary_calls(
     module = ModuleType(patch.TARGET_MODULE)
     module.Qwen2_5_VisionAttention = Attention
     attention = Attention()
-    assert patch._supports(attention, x, cos, sin)
     assert patch.apply_to_module(module)
+    assert patch._supports(attention, x, cos, sin)
     target = getattr(attention, target_name)
     observed = []
 

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
 from collections.abc import Callable, Sequence
@@ -13,6 +14,15 @@ from typing import Any
 
 class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""
+
+
+def passthrough_forward(original):
+    """Keep an adapter's own marker without changing a decorator's arguments."""
+    @functools.wraps(original)
+    def forward(*args, **kwargs):
+        return original(*args, **kwargs)
+
+    return forward
 
 
 def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
@@ -127,6 +137,7 @@ __all__ = [
     "PatchCompatibilityError",
     "already_applied",
     "load_exact_module",
+    "passthrough_forward",
     "require_callable",
     "require_class",
     "require_exact_signature",
