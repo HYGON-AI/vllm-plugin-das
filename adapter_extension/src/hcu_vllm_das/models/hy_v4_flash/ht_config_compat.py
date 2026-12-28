@@ -40,8 +40,8 @@ def _methods(original_decision, original_split, piecewise):
         enabled = original_decision(self)
         if not admission.requested(self):
             return enabled
-        if enabled or os.environ.get('VLLM_USE_BREAKABLE_CUDAGRAPH') != '0':
-            raise ValueError('HT PIECEWISE trial requires explicit breakable graphs off')
+        if enabled:
+            raise ValueError('HT PIECEWISE requires breakable graphs off')
         admission.bind_config(self)
         return enabled
 
