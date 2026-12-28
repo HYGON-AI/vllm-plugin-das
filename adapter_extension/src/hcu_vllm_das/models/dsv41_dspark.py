@@ -5,7 +5,7 @@ The native loader and the compressed-tensors scale-alias load view belong to the
 adapter (`hcu_adapter.dsv41_draft_weight_alias`): they are the naming bridge the
 distinct channel-FP8 route creates, which is an adapter route this plugin does
 not own. This plugin owns the AG-RS construction config, the draft compute
-path, and admission to checkpoint shard filtering for PCP drafts.
+path, and admission to checkpoint shard filtering for PCP and DP drafts.
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
         from hcu_vllm_das.dspark_post import requested, initialize_owned
 
         native_ll = native_draft_ll_requested(vllm_config)
+        filter_draft = native_ll
         constructor_config = vllm_config
         constructor = super().__init__
         if requested(vllm_config):
@@ -42,6 +43,7 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
             and not native_ll
         ):
             local = draft_config(vllm_config)
+            filter_draft = True
             constructor_config = local
             # Native draft decoder construction reads current_config as well as
             # its explicit argument. Keep both references on the same private
@@ -59,9 +61,7 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
             constructor_config = local
             with set_current_vllm_config(local):
                 constructor(vllm_config=local, prefix=prefix)
-            # Core's remap drops all target-only weights for both draft schemas.
-            # Filter before iterating tensors to avoid reading those shards twice.
-            self.is_unused_checkpoint_weight = self._is_unused_draft_weight
+            filter_draft = True
             init_logger('vllm.hcu_dspark_pcp').info(
                 'HCU PCP DSpark drafter ready: attention_PCP=%d expert_PCP=%d speculative_tokens=%d',
                 local.parallel_config.prefill_context_parallel_size, moe_pcp_size(local),
@@ -69,6 +69,13 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
             )
         else:
             constructor(vllm_config=vllm_config, prefix=prefix)
+
+        # Use the same mapping as Core's load_weights. Its safetensors loader
+        # keeps mixed shards and skips files containing only target weights.
+        # The default DP low-latency path does not construct an AG/RS copy.
+        if (filter_draft and not hasattr(self, "is_unused_checkpoint_weight")
+                and _adapter_module("hcu_env").vllm_custom_ops_allowed()):
+            self.is_unused_checkpoint_weight = self._is_unused_draft_weight
 
         # Draft decoder layers use the native constructor, so the target's
         # HcuV41Fp4DecoderLayer activation binding never visits them. Reuse the

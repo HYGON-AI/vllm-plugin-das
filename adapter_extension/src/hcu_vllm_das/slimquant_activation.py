@@ -10,7 +10,7 @@ from threading import RLock
 
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
 
-from .extension import _require_vllm_033_release_line
+from .extension import _require_vllm_release_line
 
 CAPABILITY = "hcu-slimquant-w4a8"
 METHOD = "slimquant_w4a8"
@@ -53,7 +53,7 @@ def _attempt():
 
 def activate(context):
     global _published, _failure
-    _require_vllm_033_release_line(context.vllm_version)
+    _require_vllm_release_line(context.vllm_version)
     if (_SPECIALIZED_EXTENSIONS.intersection(context.requested_extensions)
             or _SPECIALIZED_CAPABILITIES.intersection(context.requested_capabilities)):
         # Those explicitly selected extensions own the same checkpoint method.

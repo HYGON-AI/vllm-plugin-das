@@ -11,8 +11,10 @@ from .dsv4_graph import scoped_factory
 
 
 class CaptureIntentManager(CudaGraphManager):
-    def capture(self, create_forward_fn, progress_bar_desc="Capturing CUDA graphs"):
-        return super().capture(scoped_factory(create_forward_fn), progress_bar_desc)
+    def capture(self, create_forward_fn, progress_bar_desc="Capturing CUDA graphs",
+                stream=None):
+        return super().capture(scoped_factory(create_forward_fn), progress_bar_desc,
+                               stream=stream)
 
 
 class HcuV4GraphManager(ModelCudaGraphManager, CaptureIntentManager):

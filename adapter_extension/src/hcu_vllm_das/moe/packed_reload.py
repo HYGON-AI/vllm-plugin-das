@@ -1,18 +1,12 @@
-"""Core requirements for methods retaining packed expert storage."""
+# SPDX-License-Identifier: Apache-2.0
+"""Require the Adapter Worker before retaining non-reloadable packed storage."""
 
 
 def require_update_preflight():
-    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
-    from vllm.model_executor.model_loader.reload import inplace, utils
+    from hcu_adapter.bridges import vllm_model_load
+    from vllm.config import get_current_vllm_config_or_none
 
-    validate = getattr(utils, "validate_model_weight_update", None)
-    if not (
-        callable(validate)
-        and getattr(inplace, "validate_model_weight_update", None) is validate
-        and callable(getattr(QuantizeMethodBase, "validate_weight_update", None))
-    ):
-        raise RuntimeError(
-            "Packed DeepSeek experts require OpenDAS Core with weight update "
-            "preflight before checkpoint and kernel reload (e.g. 3e7a4fe); "
-            "upstream v0.33.0 alone is not supported"
-        )
+    config = get_current_vllm_config_or_none()
+    if config is None or not callable(getattr(vllm_model_load, "validate_model_weight_update", None)):
+        raise RuntimeError("Packed experts require an active HCU weight update preflight")
+    vllm_model_load.require_model_mutation_guard(config)

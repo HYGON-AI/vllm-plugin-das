@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 """Optional HY4 dense/shared FFN INT8 fusion; execution belongs to Adapter."""
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import torch
 
 from .adapter_api import adapter_module
@@ -12,7 +14,7 @@ from .quantization.hy4_ct_policy import is_hy4
 def _supported_config(cfg):
     return (is_hy4(cfg.model_config.hf_config)
             and cfg.model_config.dtype == torch.bfloat16
-            and cfg.lora_config is None and cfg.use_v2_model_runner
+            and cfg.lora_config is None and uses_gpu_model_runner(cfg)
             and cfg.compilation_config.mode == 0 and _device_arch() == 'gfx938')
 
 

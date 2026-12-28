@@ -4,6 +4,8 @@
 Core owns capture, dispatch and target DP consensus. This policy does not
 change buffers, attention, routing or a producer's eager execution policy.
 """
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from ...environment import _flag
 
 
@@ -53,7 +55,7 @@ def enabled(config):
     compilation = config.compilation_config
     spec = config.speculative_config
     if (
-        not config.use_v2_model_runner
+        not uses_gpu_model_runner(config)
         or compilation.mode.name != "NONE"
         or compilation.cudagraph_mode.name != "FULL_AND_PIECEWISE"
         or not _flag("VLLM_USE_BREAKABLE_CUDAGRAPH", default=False)

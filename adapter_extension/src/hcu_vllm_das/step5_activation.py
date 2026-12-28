@@ -3,11 +3,12 @@
 
 Discovery imports no framework. Adapter calls activation before model-config
 construction; its platform/general entry points remain the sole host owners.
-This capability describes configuration parsing, not model execution.
+Also install deferred HCU guards and account for the Step-5 prompt opener.
 """
 
 from __future__ import annotations
 
+from hcu_vllm_das.version import TARGET_VLLM_RELEASE
 from importlib import import_module
 import os
 from threading import RLock
@@ -39,6 +40,27 @@ def _after_fork_child():
     _lock = RLock()
     if _publishing and _failure is None:
         _failure = "fork inherited unfinished Step5 config publication; use spawn"
+
+
+def _bind_step5_reasoning(module):
+    parsers = module.ReasoningParserManager
+    # Only specialize Core's unclaimed R1 alias. Leave other aliases, loaded
+    # parsers and any upstream replacement of the Step-5 parser untouched.
+    if "step5" in parsers.reasoning_parsers or parsers.lazy_parsers.get("step5") != (
+        "vllm.reasoning.deepseek_r1_reasoning_parser",
+        "DeepSeekR1ReasoningParser",
+    ):
+        return
+    parsers.register_lazy_module(
+        "step5", "hcu_vllm_das.step5_reasoning", "Step5ReasoningParser"
+    )
+
+
+def _install_step5_reasoning():
+    from hcu_adapter.infra import hcu_env, post_import
+
+    if hcu_env.vllm_custom_ops_allowed():
+        post_import.on_module_loaded("vllm.reasoning", _bind_step5_reasoning)
 
 
 if hasattr(os, "register_at_fork"):
@@ -86,11 +108,11 @@ def activate(context: ExtensionContext):
         version = Version(context.vllm_version or "")
     except InvalidVersion:
         version = None
-    if version is None or version.epoch != 0 or version.release[:2] != (0, 33):
+    if version is None or version.epoch != 0 or version.release[:2] != TARGET_VLLM_RELEASE[:2]:
         if _publication is not None:
             _fatal("published Step5 config release-line drift")
         raise Step5ConfigError(
-            "Step5 config requires the epoch-zero vLLM 0.33 release line"
+            "Step5 config requires the epoch-zero vLLM 0.36 release line"
         )
     with _lock:
         if _failure is not None:
@@ -121,7 +143,12 @@ def activate(context: ExtensionContext):
             if _failure is not None:
                 _fatal(_failure)
             try:
+                from .step5_csa import install
+
                 transformers.AutoConfig.register("step5_mtp", cls)
+                install()
+                if version.release[:2] == (0, 36):
+                    _install_step5_reasoning()
                 _publication = (os.getpid(), mapping, cls)
                 check_health()
             except BaseException:

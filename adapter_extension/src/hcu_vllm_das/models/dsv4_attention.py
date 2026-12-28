@@ -161,13 +161,13 @@ def _global_scores(module, inputs):
 
 def _paged(q, cache, weights, lengths, tables, schedule, max_model_len, *, compress_ratio):
     # V4 C4 stores token-major FP8 rows followed by one FP32 scale per row.
-    # The generic V4.1 decode scorer assumes shuffled 16x16 tiles.
+    # Core 0.36 routes C4A to this block-flat kernel without a layout keyword.
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_fp8_paged_mqa_logits_triton
 
     if compress_ratio != 4 or cache.shape[1] != 64:
         raise ValueError("V4 requires C4 with 64 index keys per page")
     return rocm_fp8_paged_mqa_logits_triton(
-        q, cache, weights, lengths, tables, max_model_len, cache_layout="NORMAL")
+        q, cache, weights, lengths, tables, max_model_len)
 
 
 @cache

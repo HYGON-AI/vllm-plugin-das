@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax DSpark greedy proposal with a tiled BF16 Markov epilogue."""
 
-from functools import wraps
+from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
 import torch
 import triton
@@ -136,44 +136,6 @@ def fused_markov_greedy(base, seed, embedding, projection, *, out=None):
     return out
 
 
-def _greedy_argmax(logits):
-    # vLLM 0.33 still uses torch.argmax in the D-Spark loop.
-    return torch.nan_to_num(
-        logits, nan=float("-inf"), posinf=float("inf"), neginf=float("-inf")
-    ).argmax(dim=-1)
-
-
-def after_minimax31_markov_load(context):
-    """Keep the MiniMax instance's vLLM 0.33 fallback on the same greedy policy."""
-    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
-
-    from ..models.minimax31_dspark import DSparkMiniMaxDraftModel
-
-    speculator = getattr(context.worker.model_runner, "speculator", None)
-    if not isinstance(speculator, DSparkSpeculator) or not isinstance(
-        speculator.model, DSparkMiniMaxDraftModel
-    ):
-        return
-
-    original = speculator._sample_logits
-    if getattr(original, "_minimax31_greedy_nan_mask", False):
-        return
-
-    @wraps(original)
-    def sample_logits(logits, idx_map, sample_pos, step):
-        if (
-            speculator.draft_logits is not None
-            or speculator._draft_topk is not None
-            or not isinstance(speculator.model, DSparkMiniMaxDraftModel)
-        ):
-            return original(logits, idx_map, sample_pos, step)
-        speculator._maybe_predict_acceptance(logits, idx_map, speculator._step_cols[step])
-        return speculator.model.map_draft_to_target(_greedy_argmax(logits))
-
-    sample_logits._minimax31_greedy_nan_mask = True
-    speculator._sample_logits = sample_logits
-
-
 def _greedy_markov_weights(model, vocab):
     processor = model.logits_processor
     head = model.model.markov_head
@@ -253,7 +215,7 @@ def greedy_markov_tokens(model, base, seed, *, out=None, fused=False):
     tokens = []
     for step in range(base.shape[1]):
         bias = model.markov_bias(model.markov_embed(previous))
-        previous = model.map_draft_to_target(_greedy_argmax(base[:, step] + bias))
+        previous = model.map_draft_to_target(greedy_argmax(base[:, step] + bias))
         if out is None:
             tokens.append(previous)
         else:

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import cache
 from importlib.metadata import version
 import json
@@ -76,6 +76,28 @@ def prepare_packed_provider_inputs(x, topk_weights, topk_ids):
     )
 
 
+def _guard_packed_weights(context):
+    """Reject changes before a packed layout or its derived scales are touched."""
+    worker = context.worker
+    runner = getattr(worker, "model_runner", worker)
+    if context.role == "draft":
+        getter = getattr(runner, "get_draft_model", None)
+        model = getter() if getter else None
+    else:
+        getter = getattr(runner, "get_model", None)
+        model = getter() if getter else getattr(runner, "model", None)
+        if context.operation == "start_weight_update":
+            engine = getattr(worker, "weight_transfer_engine", None)
+            target = getattr(engine, "model", None)
+            if target is not None:
+                model = target
+    if isinstance(model, torch.nn.Module):
+        for layer in model.modules():
+            method = getattr(layer, "quant_method", None)
+            if isinstance(method, SlimQuantPackedAiterExperts):
+                method.validate_weight_update(layer, operation=context.operation)
+
+
 class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
     """Native AITER moe_c over channel-wise packed SlimQuant weights."""
 
@@ -89,15 +111,14 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             or config.offload_config.prefetch.offload_group_size
         ):
             raise ValueError("AITER packed SlimQuant requires resident expert weights")
-        if not callable(
-            getattr(FusedMoEMethodBase, "validate_weight_update", None)
-        ) or not all(
-            callable(getattr(runtime_utils, name, None))
-            for name in ("register_derived_buffer", "set_derived_buffer")
-        ):
-            raise ValueError(
-                "packed SlimQuant requires Core derived-buffer reload APIs and weight-update preflight"
+        if config is not None:
+            # 0.36 uses ordinary buffers for the prepared scales. The worker
+            # must still reject reload and transfer before either mutates data.
+            from hcu_adapter.bridges.vllm_model_load import (
+                register_model_mutation_guard, require_model_mutation_guard,
             )
+            require_model_mutation_guard(config)
+            register_model_mutation_guard("das_slimquant_packed", _guard_packed_weights)
         parallel = moe.moe_parallel_config
         unsupported = any(
             getattr(parallel, name, 1) != 1
@@ -326,8 +347,9 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
                 raise ValueError(f"incomplete packed SlimQuant generation for {name}")
         legacy = prepare_legacy_moec(self.moe, layer)
         if legacy is not None:
-            for name, weight in zip(("w13_weight", "w2_weight"), legacy.weights):
-                runtime_utils.replace_parameter(layer, name, weight)
+            runtime_utils.replace_parameter(layer, "w13_weight", legacy.weights[0])
+            runtime_utils.replace_parameter(layer, "w2_weight", legacy.weights[1])
+            legacy.weights = (layer.w13_weight, layer.w2_weight)
             # The gfx936 legacy provider has no portable PreparedMoe metadata.
             self.supports_pre_processed_weights = False
             self._legacy_moec = legacy
@@ -356,11 +378,13 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         contract = (prepared.decision.family, prepared.layout)
         if contract not in _PACKED_LAYOUTS or prepared.decision.layout != prepared.layout:
             raise RuntimeError(f"unsupported packed SlimQuant AITER layout: {contract}")
-        # Rebind storage after preparation. The uint8 representation keeps the
-        # logical int4 contract. Retain the PreparedMoe tensor owners, so there
-        # is only one resident weight layout.
+        # Core may copy the prepared bytes into existing checkpoint storage.
+        # Keep one pair of weights and point AITER's identity checks at it.
         runtime_utils.replace_parameter(layer, "w13_weight", p1)
         runtime_utils.replace_parameter(layer, "w2_weight", p2)
+        if p1 is not layer.w13_weight or p2 is not layer.w2_weight:
+            p1, p2 = layer.w13_weight, layer.w2_weight
+            prepared = replace(prepared, _w1_ref=ref(p1), _w2_ref=ref(p2))
         self._prepared = (p1, p2, prepared)
         decision = asdict(prepared.decision)
         decision["feasible"] = sorted(decision["feasible"])

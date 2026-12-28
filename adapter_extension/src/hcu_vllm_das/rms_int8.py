@@ -12,7 +12,7 @@ from .adapter_api import adapter_module
 HcuDSV41Int8LinearMethod = adapter_module('dsv41_int8_linear').HcuDSV41Int8LinearMethod
 from vllm import envs, ir
 from vllm.config import CompilationMode, get_current_vllm_config
-from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import CompressedTensorsW8A8Int8
 
 from .environment import fp8_fusions_enabled, rms_norm_enabled
@@ -108,7 +108,7 @@ def install_owned_decoder(decoder):
             or type(scheme) is not CompressedTensorsW8A8Int8
             or scheme.strategy != 'channel' or scheme.is_static_input_scheme
             or not scheme.input_symmetric
-            or type(scheme.kernel) is not TritonInt8ScaledMMLinearKernel):
+            or type(scheme.kernel) is not TritonInt8LinearKernel):
         return False
     # The scoped handoff is Python orchestration. It is captured normally by
     # whole-model CUDA graphs, but is not an Inductor graph rewrite.

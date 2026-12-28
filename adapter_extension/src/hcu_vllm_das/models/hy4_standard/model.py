@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Standard HY4 VL/DFly bindings around unchanged stock c440 backbones."""
+"""Standard HY4 VL/DFly bindings around v0.36 backbones."""
 
 from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.models.hy_v4.amd import model as native
 
 from ... import hy4_ihc_launch
-from ...hy4_constructor import bind_constructor
-from ...hy4_indexer_loader import load_indexer_wk
 from .attention import (
     HYV4StandardAttention,
-    bind_stock_constructor,
-    raw_constructor,
+    verify_stock_anchor,
 )
 from .weight_utils import filter_target_weights
 
@@ -18,11 +15,10 @@ _STOCK_DECODER_INIT = native.HYV4DecoderLayer.__init__
 _STOCK_MODEL_INIT = native.HYV4Model.__init__
 _STOCK_MODEL_FORWARD = native.HYV4Model.forward
 _STOCK_LM_LOAD = native.HYV4ForCausalLM.load_weights
-_BOUND_DECODER_INIT = bind_stock_constructor(
-    _STOCK_DECODER_INIT,
-    "23f13c4ac55911256dd824d311527ce8fbeb1d4d2d90ccad55f9c7d0affc189e",
-    {"HYV4MLAAttention": HYV4StandardAttention},
-)
+verify_stock_anchor(_STOCK_DECODER_INIT,
+                    "f09671a30f53a46811fa54c5a638df1dbad5d73f3a609d2fc7efca4547b9bc17")
+verify_stock_anchor(_STOCK_MODEL_INIT,
+                    "213efd33bc66cd268dadb7a300bd30eec817a10b644c7cef9fe2df0c1897d9a2")
 
 
 def require_execution_mode(vllm_config):
@@ -48,45 +44,25 @@ def check_stock_model_anchors():
         or native.HYV4Model.__init__ is not _STOCK_MODEL_INIT
         or native.HYV4Model.forward is not _STOCK_MODEL_FORWARD
         or native.HYV4ForCausalLM.load_weights is not _STOCK_LM_LOAD
-        or raw_constructor(_STOCK_MODEL_INIT).__globals__["HYV4DecoderLayer"]
+        or native.HYV4Model.decoder_layer_cls
         is not native.HYV4DecoderLayer
-        or _STOCK_DECODER_INIT.__globals__["HYV4MLAAttention"]
-        is not HYV4StandardAttention.__bases__[0]
+        or native.HYV4DecoderLayer.attention_cls
+        is not native.HYV4MLAAttention
     ):
         raise RuntimeError("HY4 stock model code/global owner changed")
 
 
 class HYV4StandardDecoderLayer(native.HYV4DecoderLayer):
-    __init__ = _BOUND_DECODER_INIT
+    attention_cls = HYV4StandardAttention
 
 
 class HYV4StandardTunedDecoderLayer(hy4_ihc_launch.TunedDecoder):
-    # Keep standard attention/cache ownership while reusing the existing
-    # optional HC constructor and native forward launch policy.
-    __init__ = bind_stock_constructor(
-        _STOCK_DECODER_INIT,
-        "23f13c4ac55911256dd824d311527ce8fbeb1d4d2d90ccad55f9c7d0affc189e",
-        {"HYV4MLAAttention": HYV4StandardAttention,
-         "HYV4HCLayer": hy4_ihc_launch.TunedHCLayer},
-    )
-
-
-_BOUND_MODEL_INIT = bind_stock_constructor(
-    _STOCK_MODEL_INIT,
-    "c629c45638077b0c3f7634e1bf52979b5522c7acec8d113bc1da361125f537c0",
-    {"HYV4DecoderLayer": HYV4StandardDecoderLayer},
-)
-_BOUND_TUNED_MODEL_INIT = bind_stock_constructor(
-    _STOCK_MODEL_INIT,
-    "c629c45638077b0c3f7634e1bf52979b5522c7acec8d113bc1da361125f537c0",
-    {"HYV4DecoderLayer": HYV4StandardTunedDecoderLayer},
-)
+    attention_cls = HYV4StandardAttention
 
 
 class HYV4StandardModel(native.HYV4Model):
-    load_weights = bind_constructor(
-        native.HYV4Model.load_weights, {"_try_load_fp8_indexer_wk": load_indexer_wk}
-    )
+    decoder_layer_cls = HYV4StandardDecoderLayer
+    tuned_decoder_layer_cls = HYV4StandardTunedDecoderLayer
 
     def __init__(self, *, vllm_config, prefix=""):
         check_stock_model_anchors()
@@ -105,26 +81,13 @@ class HYV4StandardModel(native.HYV4Model):
             raise ValueError("Standard HY4 VL/DFly does not admit LoRA")
         if vllm_config.attention_config.hisparse_config is not None:
             raise ValueError("Standard HY4 VL/DFly does not admit HiSparse")
-        constructor = (
-            _BOUND_TUNED_MODEL_INIT
-            if hy4_ihc_launch.selected(vllm_config)
-            else _BOUND_MODEL_INIT
-        )
-        constructor(self, vllm_config=vllm_config, prefix=prefix)
-        self.dfly_enabled = (
-            getattr(vllm_config.speculative_config, "method", None) == "dfly"
-        )
-
-    def embed_input_ids(self, input_ids):
-        if self.dfly_enabled:
-            input_ids = input_ids.clamp_min(0)
-        return super().embed_input_ids(input_ids)
+        if hy4_ihc_launch.selected(vllm_config):
+            self.decoder_layer_cls = self.tuned_decoder_layer_cls
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
 
 
 class HYV4ForCausalLM(native.HYV4ForCausalLM):
-    __init__ = bind_constructor(
-        native.HYV4ForCausalLM.__init__, {"HYV4Model": HYV4StandardModel}
-    )
+    model_cls = HYV4StandardModel
 
     def load_weights(self, weights):
         check_stock_model_anchors()

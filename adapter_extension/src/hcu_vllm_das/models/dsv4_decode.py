@@ -8,7 +8,7 @@ import torch
 from hcu_adapter.bridges import vllm_flashmla_decode, vllm_mhc
 from hcu_adapter.kernels.mla_decode_io_triton import try_mask_copy
 from vllm.config import get_current_vllm_config, set_current_vllm_config
-from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonFP8ScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.fp8.triton import TritonFp8LinearKernel
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
     scaled_mm_kernel,
@@ -265,7 +265,7 @@ class _DecodeLaunch:
 _decode_mm = bind_constructor(triton_scaled_mm, {"scaled_mm_kernel": _DecodeLaunch()})
 
 
-class _DecodeFP8(TritonFP8ScaledMMLinearKernel):
+class _DecodeFP8(TritonFp8LinearKernel):
     """Reuse Core's scaled MM with smaller tiles on gfx938 decode shapes."""
 
     narrow_block_k = 256
@@ -298,7 +298,7 @@ def _tune_linears(decoder):
     for layer in decoder.modules():
         scheme = getattr(layer, "scheme", None)
         kernel = getattr(scheme, "fp8_linear", None)
-        if (type(kernel) is TritonFP8ScaledMMLinearKernel
+        if (type(kernel) is TritonFp8LinearKernel
                 and kernel.config.activation_quant_key == kFp8DynamicTokenSym):
             scheme.fp8_linear = _DecodeFP8(kernel.config, kernel.layer_param_names)
             scheme.fp8_linear.narrow_block_k = block_k

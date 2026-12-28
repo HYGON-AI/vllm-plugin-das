@@ -42,7 +42,7 @@ def _multimodal_pcp(config):
 
 
 def _page_groups(cache_config, block_sizes):
-    from vllm.v1.kv_cache_interface import get_kv_cache_spec_sliding_window
+    from .dsa_cache_layout import _swa
 
     from .dsa_cache_layer_split import _source_block_sizes, _transport_regions
 
@@ -65,7 +65,7 @@ def _page_groups(cache_config, block_sizes):
         if any(_source_block_sizes[name] != size or _transport_regions[name][2] != count
                for name in names):
             return ()
-        window = get_kv_cache_spec_sliding_window(group.kv_cache_spec) if swa else None
+        window = _swa(group).sliding_window if swa and _swa(group) is not None else None
         if swa and not window:
             continue
         groups.append(PageGroup(slot, size, count, names, window))

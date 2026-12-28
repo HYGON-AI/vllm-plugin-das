@@ -40,14 +40,15 @@ def install(target_models, qsa_layer):
     })
 
     @wraps(capture)
-    def capture_target(self, create_forward_fn, progress_bar_desc="Capturing CUDA graphs"):
+    def capture_target(self, create_forward_fn, *args, **kwargs):
+        if not isinstance(self, ModelCudaGraphManager):
+            return capture(self, create_forward_fn, *args, **kwargs)
         config = getattr(self, "vllm_config", None)
         model_architectures = getattr(getattr(config, "model_config", None), "architectures", None)
         cache_dtype = getattr(getattr(config, "cache_config", None), "cache_dtype", None)
         resolved_mode = getattr(self, "cudagraph_mode", None)
         admitted = bool(
-            isinstance(self, ModelCudaGraphManager)
-            and resolved_mode in admitted_modes
+            resolved_mode in admitted_modes
             and cache_dtype in _FP8_CACHE_DTYPES
             and type(getattr(self, "decode_query_len", None)) is int
             and 1 <= self.decode_query_len <= 4
@@ -61,29 +62,32 @@ def install(target_models, qsa_layer):
             cache_dtype, admitted,
         )
         if not admitted:
-            return capture(self, create_forward_fn, progress_bar_desc)
+            return capture(self, create_forward_fn, *args, **kwargs)
 
-        def create_target_forward(desc, warmup):
-            forward = create_forward_fn(desc, warmup=warmup)
+        def create_target_forward(desc, warmup=None):
+            # Core 0.36 prepares a fresh forward from the descriptor alone.
+            # Older factories receive a flag and run both phases with NONE.
+            forward = (create_forward_fn(desc) if warmup is None
+                       else create_forward_fn(desc, warmup=warmup))
             if (
                 desc.cg_mode != CUDAGraphMode.FULL
                 or desc.num_ubatches != 1
                 or (desc.uniform_token_count is None and desc.max_query_len is None)
             ):
                 return forward
-            if warmup:
-                logger.info(
-                    "Qwen4 G12 FULL descriptor receipt n=%s uniform=%s max_q=%s ubatches=%s",
-                    desc.num_tokens, desc.uniform_token_count, desc.max_query_len,
-                    desc.num_ubatches,
-                )
 
             @wraps(forward)
             def run(mode):
-                # Core calls FULL warmup and capture forwards with mode=NONE.
-                # Run the same reader in warmup to initialize before capture.
+                # Core may skip warmup for descriptors in a warmed regime.
+                warming = mode == CUDAGraphMode.NONE if warmup is None else warmup
+                if warming:
+                    logger.info(
+                        "Qwen4 G12 FULL descriptor receipt n=%s uniform=%s max_q=%s ubatches=%s",
+                        desc.num_tokens, desc.uniform_token_count, desc.max_query_len,
+                        desc.num_ubatches,
+                    )
                 token = _TARGET_FULL.set(True)
-                warmup_token = _TARGET_FULL_WARMUP.set(warmup)
+                warmup_token = _TARGET_FULL_WARMUP.set(warming)
                 try:
                     return forward(mode)
                 finally:
@@ -92,7 +96,7 @@ def install(target_models, qsa_layer):
 
             return run
 
-        return capture(self, create_target_forward, progress_bar_desc)
+        return capture(self, create_target_forward, *args, **kwargs)
 
     @wraps(gather)
     def gather_target(self, scheduler_output, dummy_run):

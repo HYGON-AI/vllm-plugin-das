@@ -52,7 +52,7 @@ class QsaPhysicalReader:
         """One Core index-group leader per layer, including draft layers."""
         if (not handle.decode_batch or not handle.runtime.is_group_leader
                 or handle.runtime.hot is not self.view
-                or handle.source_block_table is None
+                or handle.host_block_table is None
                 or metadata.block_size != self.view.block_size
                 or logical.ndim != 2 or logical.shape[0] != query.shape[0]
                 or not 0 < query.shape[0] <= self.requests.numel()):
@@ -65,8 +65,8 @@ class QsaPhysicalReader:
                 or request_ids.device != logical.device
                 or request_ids.dtype not in (torch.int32, torch.int64)):
             raise ValueError("req_id_per_token must contain one request ID per QSA row")
-        physical = handle.swap_in(
-            request_ids, handle.source_block_table, logical,
+        physical = handle.resolve_residency(
+            request_ids, handle.host_block_table, logical,
             block_size=metadata.block_size, num_valid_rows=metadata.query_start_loc[-1:],
             return_valid_counts=True,
         )[0]

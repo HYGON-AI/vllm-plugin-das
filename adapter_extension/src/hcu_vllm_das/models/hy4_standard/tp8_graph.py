@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Decode-only CUDA Graph for gfx938 TP8 with optional eager DFly5."""
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import torch
 from hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe import HYV4FlashAiterW4A8Method
 from hcu_vllm_das.models.hy_v4_flash.quantization import validate_flash_quant_parallelism
@@ -15,7 +17,7 @@ def validate_graph_execution(config):
         raise ValueError("TP8 Graph only supports an eager DFly5 draft")
     if (
         config.parallel_config.tensor_parallel_size != 8
-        or not config.use_v2_model_runner
+        or not uses_gpu_model_runner(config)
         or config.model_config.enforce_eager
         or config.compilation_config.cudagraph_mode.name != "FULL_DECODE_ONLY"
         or config.compilation_config.mode.name != "NONE"

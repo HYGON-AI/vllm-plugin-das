@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "release": "v0.36.0",
+  "jobs": {
+    "v036-source-contract": {
+      "scope": "CPU source and packaging contracts"
+    },
+    "v036-device-gfx938": {
+      "scope": "installed-wheel Channel-FP8 DeepGEMM and AITER INT8/Graph contracts"
+    },
+    "v036-device-gfx936": {
+      "scope": "installed-wheel HCU operator and Graph contracts"
+    }
+  },
+  "groups": {
+    "v036-package": [
+      "adapter_extension/**"
+    ],
+    "v036-tests": [
+      "tests/vllm036/**",
+      "tests/ci/**"
+    ],
+    "ci": [
+      ".github/**",
+      "tools/**",
+      "pytest.ini",
+      "requirements*.txt"
+    ]
+  },
+  "docs_only_patterns": [
+    "**/*.md",
+    "*.md",
+    "**/*.rst",
+    "*.rst",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "fallback_jobs": [
+    "v036-source-contract",
+    "v036-device-gfx936",
+    "v036-device-gfx938"
+  ]
+}

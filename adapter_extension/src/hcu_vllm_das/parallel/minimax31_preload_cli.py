@@ -14,7 +14,7 @@ import uuid
 
 from vllm.engine.arg_utils import EngineArgs
 from vllm.entrypoints.cli.preload import PreloadSubcommand, _HealthState, _start_health_server
-from vllm.model_executor.model_loader.weight_cache.protocol import check_ipc_platform_support
+from vllm.preload.protocol import check_ipc_platform_support
 from vllm.plugins import load_general_plugins
 from vllm.utils.network_utils import get_distributed_init_method, get_open_port
 
@@ -33,6 +33,7 @@ def _worker(rank, config, address, socket_dir, ready_queue, generation):
     daemon.warmup()
     from .minimax31_static_ipc import freeze_publication, publication_identity
     freeze_publication(daemon)
+    daemon.capture_state()
     daemon.release_distributed()
     daemon.serve_forever(ready_callback=lambda: ready_queue.put({
         "rank": rank, "pid": os.getpid(), "gpu_uuid": daemon._partition.gpu_uuid,

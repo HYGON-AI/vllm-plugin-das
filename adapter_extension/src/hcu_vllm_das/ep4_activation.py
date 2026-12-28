@@ -20,9 +20,9 @@ def check_health():
 
 def activate(context):
     from hcu_adapter.bridges import vllm_moe_aiter
-    from .extension import _require_vllm_033_release_line
+    from .extension import _require_vllm_release_line
 
-    _require_vllm_033_release_line(context.vllm_version)
+    _require_vllm_release_line(context.vllm_version)
     _lifecycle.require_runtime_healthy()
     vllm_moe_aiter.check_ipc_slot()
 

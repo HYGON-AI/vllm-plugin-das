@@ -30,6 +30,11 @@ def _validate(config):
     from .dspark_agrs import _owned_quant_kind, draft_config, is_owned_draft
     from .dspark_graph import native_decode_dspark
 
+    parallel = getattr(getattr(config, "speculative_config", None), "target_parallel_config", None)
+    if parallel is None:
+        parallel = config.parallel_config
+    if parallel.all2all_backend != "deepep_low_latency":
+        raise ValueError("W4A8 draft LL requires a DeepEP LL target")
     if (_owned_quant_kind(config) != "ct_w4a8"
             or not native_decode_dspark(config) or is_owned_draft(config)):
         raise ValueError("W4A8 draft LL requires the native CT TP1 DP/EP target")
@@ -41,9 +46,6 @@ def _validate(config):
 
     from .dspark_ll_quant import receiver_quantizer_available
 
-    parallel = getattr(config.speculative_config, 'target_parallel_config', None)
-    if parallel is None:
-        parallel = config.parallel_config
     validate_legacy_ipc(Buffer, parallel.data_parallel_size)
     if not receiver_quantizer_available():
         raise ValueError("W4A8 draft LL requires vLLM public per-token INT8 quantization")

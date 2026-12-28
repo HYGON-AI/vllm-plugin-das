@@ -61,13 +61,31 @@ def entry_metadata(entry):
     if entry.ipc_args is None:
         t=entry.cpu_tensor
         if t is None:raise ValueError('static entry has neither IPC nor CPU storage')
-        out=metadata(t,entry.kind);out['cpu_bytes_sha256']=_hash_bytes(t.detach().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes());return out
+        out=metadata(t,"storage");out['cpu_bytes_sha256']=_hash_bytes(t.detach().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes());return out
     a=entry.ipc_args
     if len(a)!=15:raise ValueError('unsupported native IPC reduction ABI')
-    return {'kind':entry.kind,'shape':list(a[1]),'stride':list(a[2]),'storage_offset':a[3],'dtype':str(a[5]),'device':a[6],'storage_handle_sha256':_hash_bytes(a[7]),'storage_size_bytes':a[8],'storage_offset_bytes':a[9],'requires_grad':a[10],'ref_counter_handle_sha256':_hash_bytes(a[11]),'ref_counter_offset':a[12],'event_handle_sha256':_hash_bytes(a[13]),'event_sync_required':a[14]}
+    return {'kind':'storage','shape':list(a[1]),'stride':list(a[2]),'storage_offset':a[3],'dtype':str(a[5]),'device':a[6],'storage_handle_sha256':_hash_bytes(a[7]),'storage_size_bytes':a[8],'storage_offset_bytes':a[9],'requires_grad':a[10],'ref_counter_handle_sha256':_hash_bytes(a[11]),'ref_counter_offset':a[12],'event_handle_sha256':_hash_bytes(a[13]),'event_sync_required':a[14]}
 
 def response_digest(response):
-    return sha({'entries':{n:entry_metadata(e) for n,e in response['entries'].items()},'aliases':response.get('aliases',{}),'attrs':response.get('attrs',{})})
+    return sha({"backend":response["backend"], "manifest":response["manifest"],
+                "storages":[entry_metadata(entry) for entry in response["storages"]],
+                "aliases":response["aliases"], "attrs":response["attrs"]})
+
+
+def tensor_inventory(response):
+    manifest = response["manifest"]
+    if len(response["storages"]) != len(manifest["storages"]):
+        raise ValueError("static IPC storage count differs from manifest")
+    inventory = {}
+    for name, view in manifest["tensors"].items():
+        if not 0 <= view["storage"] < len(response["storages"]):
+            raise ValueError("invalid static IPC storage index")
+        inventory[name] = {"kind": "param" if view["is_param"] else "buffer",
+                           "shape": view["shape"], "stride": view["stride"],
+                           "storage_offset": view["offset"], "dtype": "torch." + view["dtype"]}
+    return inventory
+
+
 class CaptureWire:
     def __init__(self):self.buffer=bytearray()
     def sendall(self,b):self.buffer.extend(b)
@@ -75,8 +93,8 @@ class CaptureWire:
         data=bytes(self.buffer[:n]);del self.buffer[:n];return data
 
 def serve_static(daemon,conn,request):
-    from vllm.model_executor.model_loader.weight_cache.daemon import WeightCacheDaemon
-    from vllm.model_executor.model_loader.weight_cache.protocol import send_msg,recv_msg
+    from vllm.preload.daemon import WeightCacheDaemon
+    from vllm.preload.ipc_backends.serial_utils import send_msg, recv_msg
     expected=publication_identity(daemon)
     if expected is None or request.get('publication')!=expected:
         send_msg(conn,{'status':'mismatch','fields':['static_generation_or_publication']});return
@@ -105,10 +123,8 @@ def verify_response(response,expected,partition):
     if envelope['identity']!=expected or sha(manifest)!=expected['manifest_sha256'] or envelope['response_sha256']!=response_digest(response):raise ValueError('static IPC generation/manifest/handle binding mismatch')
     fields={'schema':'minimax31-static-publication-v1','generation':expected['generation'],'rank':partition.ep_rank,'gpu_uuid':partition.gpu_uuid,'map_sha256':partition.map_sha256,'weight_contract_sha256':partition.weight_contract_sha256,'loader_abi':ABI,'logical_experts':128,'physical_experts':136,'slots_per_rank':17}
     if any(manifest.get(k)!=v for k,v in fields.items()) or response.get('gpu_uuid')!=partition.gpu_uuid:raise ValueError('static IPC publication contract mismatch')
-    if set(response['entries'])!=set(manifest['tensors']) or response.get('aliases',{})!=manifest['aliases']:raise ValueError('static IPC tensor inventory differs from publication')
-    for name,entry in response['entries'].items():
-        info=entry_metadata(entry)
-        if any(info.get(k)!=v for k,v in manifest['tensors'][name].items()):raise ValueError('static IPC tensor metadata differs: '+name)
+    if tensor_inventory(response) != manifest["tensors"] or response["aliases"] != manifest["aliases"]:
+        raise ValueError("static IPC tensor inventory differs from publication")
     return manifest
 
 def verify_mapped_model(model,manifest,target):

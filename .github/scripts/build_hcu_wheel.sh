@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
-# 组件编译入口（v0.33 adapter extension），本地与 CI 共用。
+# 组件编译入口（v0.36 adapter extension），本地与 CI 共用。
 # 产物：dist/hcu_vllm_das_plugin-<version>[+hcu.<YYMMDDHHMM>.g<commit6>[.dirty]]-*.whl
 # 纯 Python wheel（py3-none-any），不依赖 DTK/torch/aicc，无需 manylinux 重打。
 set -euo pipefail

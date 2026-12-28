@@ -13,7 +13,7 @@ from .dsa_cache_pools import (
 )
 
 logger = init_logger(f'vllm.{__name__}')
-_native_plan = planning.get_kv_cache_configs
+_native_plan = planning.plan_kv_cache
 
 
 def _fits_one(sizing, budget, override):
@@ -86,17 +86,17 @@ def _grow_swa_headroom(sizing, bundles, budget, batch_tokens):
 
 
 @wraps(_native_plan)
-def _plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups):
-    from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+def _plan(vllm_config, layer_configs, available_memory, global_kv_cache_groups):
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_builder
 
     builder = get_kv_cache_config_builder(vllm_config)
     if not global_kv_cache_groups or not isinstance(builder, IndependentDSACacheBuilder):
-        return _native_plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
+        return _native_plan(vllm_config, layer_configs, available_memory, global_kv_cache_groups)
 
     # Layer Split requires PP=1. Every PCP rank has all groups, including
     # receive slots for remote layers. Geometry uses the worst owner pitch.
     names = {name for group in global_kv_cache_groups for name in group.layer_names}
-    if len(kv_cache_specs) != len(available_memory) or any(spec.keys() != names for spec in kv_cache_specs):
+    if len(layer_configs) != len(available_memory) or any(spec.keys() != names for spec in layer_configs):
         raise ValueError('Independent PCP cache workers must agree on their layer set')
     budget = min(available_memory)
     override = vllm_config.cache_config.num_gpu_blocks_override
@@ -115,9 +115,13 @@ def _plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
         elif override is not None:
             raise ValueError(f'Independent KV pools need at least {sizing.units} logical blocks, got {override}')
         else:
-            planning._check_enough_kv_cache_memory(
-                budget, lambda: sizing.layout(1).total_bytes, model.max_model_len,
-                lambda available: _max_context(vllm_config, groups, sizing, available, None),
+            # Independent pools have nonlinear floors and a wire region.
+            # The native scalar bytes-per-block hint cannot price this layout.
+            fit = _max_context(vllm_config, groups, sizing, budget, None)
+            raise ValueError(
+                f"To serve at least one request of length {model.max_model_len}, "
+                f"independent KV pools need {sizing.layout(1).total_bytes} bytes, "
+                f"but only {budget} are available (estimated maximum length {fit})."
             )
 
     blocks = sizing.blocks_for_budget(budget) if override is None else override
@@ -133,7 +137,7 @@ def _plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
             swa_headroom_tokens = _grow_swa_headroom(
                 sizing, bundles, budget, vllm_config.scheduler_config.max_num_batched_tokens)
     plans = []
-    for _ in kv_cache_specs:
+    for _ in layer_configs:
         plan = builder.get_kv_cache_config_from_groups(
             vllm_config, groups, blocks, compressor_slot_floor=compressor_slot_floor,
             swa_headroom_tokens=swa_headroom_tokens)
@@ -141,6 +145,11 @@ def _plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
             groups, vllm_config.parallel_config.tensor_parallel_size,
             vllm_config.parallel_config.decode_context_parallel_size,
         )
+        plan.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
+        plan.global_kv_cache_groups = tuple(groups)
+        plan.pipeline_stages = (planning.KVCacheStage(
+            bytes_per_block=builder._get_pool_bytes_per_block(vllm_config, groups),
+            layers=frozenset(names)),)
         plans.append(plan)
     if getattr(vllm_config.scheduler_config, 'async_scheduling', False):
         shared = any(peak is not None for _, peak in sizing.async_swa)
@@ -152,7 +161,8 @@ def _plan(vllm_config, kv_cache_specs, available_memory, global_kv_cache_groups)
             'extra SWA pages=%d, extra pages by pool=%s',
             'shared' if shared else 'native', blocks // sizing.units, sum(extra.values()), extra,
         )
-    return plans
+    # Scheduler owns admission metadata only. Workers own the backing tensors.
+    return plans[0].for_scheduler(), plans
 
 
 def install_budget_planner():
@@ -160,5 +170,5 @@ def install_budget_planner():
     # builder during get_global_kv_cache_groups, before the first budget plan.
     engine = sys.modules.get('vllm.v1.engine.core')
     for module in (planning, engine):
-        if module is not None and getattr(module, 'get_kv_cache_configs', None) is _native_plan:
-            module.get_kv_cache_configs = _plan
+        if module is not None and getattr(module, 'plan_kv_cache', None) is _native_plan:
+            module.plan_kv_cache = _plan

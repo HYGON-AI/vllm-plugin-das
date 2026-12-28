@@ -12,6 +12,8 @@ from typing import Any
 
 import torch
 
+from hcu_vllm_das.attention.dense_varlen import run_dense_varlen
+
 # Target the combined FP8 gathers and BF16/FP16 conversions. A single
 # context can exceed this target, but batch size must never multiply it.
 _PREFILL_SCRATCH_TARGET_BYTES = 64 * 1024**2
@@ -59,7 +61,7 @@ def _prefill_chunk(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     wants_lse = arguments.pop("return_softmax_lse", False)
     if wants_lse:
         arguments["return_attn_probs"] = True
-    result = vendor(**arguments)
+    result = run_dense_varlen(vendor, arguments)
     produced = result[0] if isinstance(result, tuple) else result
     if produced.data_ptr() != output.data_ptr():
         output.copy_(produced)

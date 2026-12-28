@@ -26,6 +26,8 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
         from hcu_vllm_das.moe.ct_w4a8_runtime import get_ops, validate_ops
         self._ops=get_ops()
         validate_ops(self._ops,self._backend,moe.swiglu_limit)
+        if self._backend == "deepep_auto":
+            validate_ops(self._ops, "deepep_low_latency", moe.swiglu_limit)
 
     @property
     def supports_eplb(self):
@@ -38,7 +40,7 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
     def maybe_roundup_sizes(self, hidden_size, intermediate_size_per_partition, act_dtype, moe_parallel_config):
         if hidden_size%512 or intermediate_size_per_partition%256:
             raise ValueError('HIPC requires H%512==0 and I%256==0; implicit padding is unsupported')
-        if moe_parallel_config.all2all_backend=='deepep_low_latency':
+        if moe_parallel_config.all2all_backend in ("deepep_low_latency", "deepep_auto"):
             from hcu_vllm_das.moe.ct_w4a8_prepare import HcuCTLLPrepareAndFinalize
             if hidden_size not in HcuCTLLPrepareAndFinalize.SUPPORTED_HIDDEN_SIZES:
                 raise ValueError('HCU DeepEP LL does not support this hidden size')
@@ -65,17 +67,43 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
         validate_topology(self._config,self.moe)
         if self._backend!=self.moe.moe_parallel_config.all2all_backend or self._capacity!=self.moe.max_num_tokens:
             raise RuntimeError('CT W4A8 backend/capacity changed after construction')
+        auto = self._backend == "deepep_auto"
+        view = self._ops.view_n32 if auto or self._backend == "deepep_low_latency" else None
         if self._packed.state=='ready':
-            self._packed.pack(self._ops.pack,self._ops.view_n32 if self._backend=='deepep_low_latency' else None)
+            self._packed.pack(self._ops.pack, view)
             if self.moe_kernel is None: raise RuntimeError('CT W4A8 has packed weights but no ready kernel')
             return
         # Build/validate communication before destructive conversion. A plain
         # INT8 descriptor is sufficient to configure its wire format/capacity.
         descriptor=FusedMoEQuantConfig.make(torch.int8,per_act_token_quant=True,weight_dtype='int4')
-        prepare=make_prepare(self.moe,descriptor,layer._expert_routing_tables(),config=self._config)
+        tables = layer._expert_routing_tables()
+        if auto:
+            from ..moe.deepep_auto import DeepEPAutoKernel, prepare_w4a8_pair
+            from ..moe.w4a8_auto import WeightBundle
+            if layer.expert_placement_strategy != "linear":
+                raise ValueError("W4A8 deepep_auto requires linear expert placement")
+            ht, ll, ht_pf, ll_pf = prepare_w4a8_pair(
+                self._config, self.moe, descriptor, tables, make_prepare)
+        else:
+            prepare=make_prepare(self.moe,descriptor,tables,config=self._config)
         try:
-            self._packed.pack(self._ops.pack,self._ops.view_n32 if self._backend=='deepep_low_latency' else None)
+            self._packed.pack(self._ops.pack, view)
             self.moe_quant_config=self.get_fused_moe_quant_config(layer)
+            if auto:
+                from vllm.config import CUDAGraphMode
+                # The LL N32 views alias the contiguous HIPC weights installed
+                # on the layer. Neither kernel retains a second weight copy.
+                raw = (layer.w13_weight_packed, layer.w2_weight_packed)
+                bundle = WeightBundle(*raw, *self._packed.scales)
+                ht_experts = make_experts(ht, self.moe_quant_config, raw, self._ops, ht_pf)
+                ll_experts = make_experts(
+                    ll, self.moe_quant_config, self._packed.weights, self._ops, ll_pf)
+                self.moe_kernel = DeepEPAutoKernel(
+                    mk.FusedMoEKernel(ht_pf, ht_experts), mk.FusedMoEKernel(ll_pf, ll_experts),
+                    bundle, bundle, ll.max_num_tokens, full_decode_only=True,
+                    piecewise_buckets=(self._config.compilation_config.cudagraph_mode
+                                       == CUDAGraphMode.PIECEWISE))
+                return
             experts=make_experts(self.moe,self.moe_quant_config,self._packed.weights,self._ops,prepare)
             from hcu_vllm_das.hy4_expert_gather import configure
             configure(experts, self._config, self.moe, prepare)
@@ -88,6 +116,9 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
         if self._failed or self.moe_kernel is None or self._packed.state!='ready':
             raise RuntimeError('CT W4A8 weights/kernel are not ready')
         if x.shape[0]>self._capacity: raise ValueError('CT W4A8 input exceeds checked token capacity')
+        if self._backend == "deepep_auto":
+            from ..moe.w4a8_auto import reserve_ht_workspace
+            reserve_ht_workspace(self.moe)
         kwargs = dict(hidden_states=x,w1=layer.w13_weight_packed,w2=layer.w2_weight_packed,
             topk_weights=topk_weights,topk_ids=topk_ids,activation=layer.activation,
             global_num_experts=layer.global_num_experts,expert_map=layer.expert_map,

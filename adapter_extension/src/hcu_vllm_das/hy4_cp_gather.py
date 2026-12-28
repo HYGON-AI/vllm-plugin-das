@@ -77,16 +77,17 @@ def cp_gather_and_upconvert_fp8_kv_cache(
     batch_size: int,
 ) -> None:
     """Opt-in plugin kernel; unsupported layouts retain the upstream operator."""
+    # The 0.36 HCU native implementation aborts the process on non-int32
+    # metadata. Reject before either launch, including on the fallback path.
+    if any(t.device != src_cache.device for t in (dst, block_table, workspace_starts)):
+        raise RuntimeError("CP gather tensors must share the same device")
+    if block_table.dtype != torch.int32 or workspace_starts.dtype != torch.int32:
+        raise RuntimeError("CP gather requires int32 block_table and workspace_starts")
     if (
-        os.environ.get("VLLM_HCU_ENABLE_TRITON_CP_GATHER", "0") != "1"
+        not enabled()
         or not src_cache.is_cuda
-        or dst.device != src_cache.device
-        or block_table.device != src_cache.device
-        or workspace_starts.device != src_cache.device
         or src_cache.dtype != torch.uint8
         or dst.dtype != torch.bfloat16
-        or block_table.dtype != torch.int32
-        or workspace_starts.dtype != torch.int32
         or block_table.ndim != 2
         or workspace_starts.ndim != 1
         or src_cache.ndim != 3
@@ -115,7 +116,10 @@ def cp_gather_and_upconvert_fp8_kv_cache(
 
 
 def enabled():
-    return os.environ.get("VLLM_HCU_ENABLE_TRITON_CP_GATHER", "0") == "1"
+    from .environment import optional_custom_ops_allowed
+
+    return (optional_custom_ops_allowed()
+            and os.environ.get("VLLM_HCU_ENABLE_TRITON_CP_GATHER", "0") == "1")
 
 
 @lru_cache(maxsize=None)

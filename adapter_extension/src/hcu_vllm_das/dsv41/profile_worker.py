@@ -17,7 +17,10 @@ def local_token_bound(global_tokens, max_reqs, pcp_size):
 
 def profile_token_capacity(config, pcp_size, default_capacity):
     """Size per-rank storage for the worker selected during config resolution."""
-    if config.parallel_config.worker_cls != WORKER:
+    # Bounded replay pads retained rows to the global batch. The worker runs
+    # Core's full dummy forward in this case, including Engram and MoE.
+    if (config.parallel_config.worker_cls != WORKER
+            or config.cache_config.swa_bounded_replay):
         return default_capacity
     from .worker import uses_pcp_channel_fp8
 

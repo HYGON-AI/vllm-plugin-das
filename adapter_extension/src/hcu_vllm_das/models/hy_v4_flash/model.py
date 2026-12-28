@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HYV4 Flash backbone using the public HYV4 checkpoint contract."""
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
 from typing import Any
@@ -55,7 +57,7 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
             raise NotImplementedError("HYV4 Flash requires NVIDIA CUDA or HCU")
     if vllm_config.model_config.dtype != torch.bfloat16:
         raise ValueError("HYV4 Flash requires bfloat16 compute")
-    if not vllm_config.use_v2_model_runner:
+    if not uses_gpu_model_runner(vllm_config):
         raise ValueError("HYV4 Flash requires the V2 model runner")
     hisparse = _admits_hisparse_graph(vllm_config)
     if ((vllm_config.kv_transfer_config is not None and not hisparse

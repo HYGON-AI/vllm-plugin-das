@@ -3,7 +3,7 @@
 
 name: hcu-release-pypi
 
-# v0.33 line: the plugin is a pure python wheel built from adapter_extension.
+# v0.36 line: the plugin is a pure python wheel built from adapter_extension.
 # .github/scripts/build_hcu_wheel.sh stamps the version at build time
 # (+hcu.<time>.g<commit6>), so the artifact is final and no CIUpload REPAIR
 # post-processing is needed.
@@ -11,7 +11,7 @@ name: hcu-release-pypi
 on:
   push:
     branches:
-      - v0.33.0
+      - v0.36.0
   workflow_dispatch:
 
 permissions:

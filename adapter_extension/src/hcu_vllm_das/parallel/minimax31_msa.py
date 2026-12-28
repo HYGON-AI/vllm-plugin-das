@@ -255,8 +255,10 @@ def _get_adapter(extension_dir,stage2_receipt=None):
     if root is None:
         from flash_mla import cuda as native
         paged = getattr(native, "msa128_paged_prefill", None)
-        if not callable(paged):
-            raise RuntimeError("flash_mla_paged requires FlashMLA with msa128_paged_prefill")
+        # DTK FlashMLA 1.2 provides the index expansion and sparse prefill
+        # entry points separately. Keep the page table and all four scales.
+        if paged is not None and not callable(paged):
+            raise TypeError("FlashMLA msa128_paged_prefill must be callable")
         _ADAPTER = TeacherMSAPrefill(native, paged_prefill=paged)
         return _ADAPTER
     try:

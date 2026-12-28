@@ -13,13 +13,15 @@ hcu_env = adapter_module('hcu_env')
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.all2all_utils import maybe_make_prepare_finalize as native_make_prepare_finalize
-from vllm.model_executor.layers.fused_moe.deep_gemm_utils import compute_aligned_M, deepgemm_unpermute_and_reduce, ep_scatter
+from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
+    compute_aligned_M_and_alignment, deepgemm_unpermute_and_reduce, ep_scatter,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import TopKWeightAndReduceDelegate, TopKWeightAndReduceNoOP
 from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt4W4A8StaticChannelSym, kInt8DynamicTokenSym
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from .ct_w4a8_hints import expected_m, masked_gemm
+from .ct_w4a8_hints import bind_masked_gemm, expected_m
 from .ct_w4a8_prepare import (
     DeepEPHTPrepareAndFinalize,
     DeepEPLLPrepareAndFinalize,
@@ -47,7 +49,7 @@ def get_ops():
     return SimpleNamespace(pack=getattr(deepgemm,'pack_w4a8_moe_hipc_weight',None),
         view_n32=getattr(deepgemm,'view_w4a8_moe_hipc_weight_n32_layout',None),
         gemm_contiguous=getattr(deepgemm,'m_grouped_w4a8_gemm_nt_contiguous_hipc',None),
-        gemm_masked=getattr(deepgemm,'m_grouped_w4a8_gemm_nt_masked_hipc',None),
+        gemm_masked=bind_masked_gemm(getattr(deepgemm,'m_grouped_w4a8_gemm_nt_masked_hipc',None)),
         silu_quant=getattr(activation,'fuse_silu_mul_quant',None),
         silu_quant_ep=getattr(activation,'fuse_silu_mul_quant_ep',None),
         clamp_quant=getattr(lightop,'fuse_silu_mul_clamp_quant',None),
@@ -152,8 +154,11 @@ def make_prepare(moe,descriptor,routing_tables,config=None):
         from .hy4_mori_ll import make_mori_ll_prepare
         return make_mori_ll_prepare(moe, descriptor, routing_tables, config)
     if backend=='allgather_reducescatter':
-        from hcu_vllm_das.dspark_agrs import make_draft_prepare
-        return make_draft_prepare(moe,config)
+        from ..dspark_agrs import is_owned_draft, make_draft_prepare
+        from .channel_agrs import make_target_prepare
+        if is_owned_draft(config):
+            return make_draft_prepare(moe, config)
+        return make_target_prepare(config, moe, descriptor, routing_tables)
     shared_ipc = False
     factory_args = {}
     factory_moe = moe
@@ -337,10 +342,14 @@ class HcuCTContiguousExperts(_Experts):
         if isinstance(metadata, FixedHTExpertTokens):
             return contiguous_aligned_rows(tokens, topk, local_experts, self._fixed_segment_alignment
                                            if isinstance(metadata, FixedHTInt8ExpertTokens) else self.ALIGNMENT)
-        return compute_aligned_M(
+        rows, actual = compute_aligned_M_and_alignment(
             M=tokens, num_topk=topk, local_num_experts=local_experts,
             alignment=self.ALIGNMENT, expert_tokens_meta=metadata,
         )
+        if actual != self.ALIGNMENT:
+            # Our DTK scatter uses a fixed tile, unlike Core's dynamic BLOCK_M.
+            return contiguous_aligned_rows(tokens, topk, local_experts, self.ALIGNMENT)
+        return rows
 
     def workspace_shapes(self,M,N,K,topk,global_num_experts,local_num_experts,expert_tokens_meta,activation):
         aligned = self._aligned_rows(M, topk, local_num_experts, expert_tokens_meta)
@@ -441,8 +450,8 @@ class HcuCTMaskedExperts(_Experts):
             hint = expected_m(topk_ids.shape[0], self.num_dispatchers, topk_ids.shape[1],
                               global_num_experts, t)
         gateup=_resize_cache(workspace13,(e,t,n))
-        self._masked_gemm((hidden_states, a1q_scale), (self.weights[0], self.w1_scale),
-                          gateup, counts, hint, use_hint)
+        self.ops.gemm_masked((hidden_states, a1q_scale), (self.weights[0], self.w1_scale),
+                             gateup, counts, hint)
         limit=self.quant_config.gemm1_clamp_limit
         activation_hint=hint if use_hint else t
         if (self._live_row_activation
@@ -453,13 +462,7 @@ class HcuCTMaskedExperts(_Experts):
             mid,ms=self.ops.clamp_quant_ep(gateup,limit=limit,mask_m=counts,expect_m=activation_hint)
         else:
             mid,ms=self.ops.silu_quant_ep(gateup,tokens_per_expert=counts)
-        self._masked_gemm((mid, ms), (self.weights[1], self.w2_scale), output, counts,
-                          hint, use_hint)
-
-    def _masked_gemm(self, inputs, weights, output, counts, hint, use_hint):
-        if use_hint:
-            return masked_gemm(self.ops.gemm_masked, inputs, weights, output, counts, hint)
-        return self.ops.gemm_masked(inputs, weights, output, counts, hint)
+        self.ops.gemm_masked((mid, ms), (self.weights[1], self.w2_scale), output, counts, hint)
 
 
 def make_experts(moe,quant,weights,ops,prepare):

@@ -3,7 +3,6 @@
 from ...hy4_constructor import bind_constructor
 from ..hy4_static import HcuHY4StaticBackbone, HcuHY4StaticMoE
 from . import model
-from .attention import bind_stock_constructor
 
 
 class HYV4StandardStaticDecoderLayer(model.HYV4StandardDecoderLayer):
@@ -16,24 +15,9 @@ class HYV4StandardStaticTunedDecoderLayer(model.HYV4StandardTunedDecoderLayer):
                                {'HYV4MoEFused': HcuHY4StaticMoE})
 
 
-_STATIC_MODEL_INIT = bind_stock_constructor(
-    model._STOCK_MODEL_INIT,
-    'c629c45638077b0c3f7634e1bf52979b5522c7acec8d113bc1da361125f537c0',
-    {'HYV4DecoderLayer': HYV4StandardStaticDecoderLayer,
-     'HYV4MoEFused': HcuHY4StaticMoE},
-)
-_STATIC_TUNED_MODEL_INIT = bind_stock_constructor(
-    model._STOCK_MODEL_INIT,
-    'c629c45638077b0c3f7634e1bf52979b5522c7acec8d113bc1da361125f537c0',
-    {'HYV4DecoderLayer': HYV4StandardStaticTunedDecoderLayer,
-     'HYV4MoEFused': HcuHY4StaticMoE},
-)
-
-
 class HYV4StandardStaticModel(model.HYV4StandardModel):
-    __init__ = bind_constructor(model.HYV4StandardModel.__init__,
-                               {'_BOUND_MODEL_INIT': _STATIC_MODEL_INIT,
-                                '_BOUND_TUNED_MODEL_INIT': _STATIC_TUNED_MODEL_INIT})
+    decoder_layer_cls = HYV4StandardStaticDecoderLayer
+    tuned_decoder_layer_cls = HYV4StandardStaticTunedDecoderLayer
     get_expert_mapping = HcuHY4StaticBackbone.get_expert_mapping
 
     def forward(self, input_ids, positions, intermediate_tensors=None,

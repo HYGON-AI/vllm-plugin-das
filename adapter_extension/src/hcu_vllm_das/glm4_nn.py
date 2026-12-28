@@ -266,8 +266,9 @@ def activate(context):
     if not enabled():
         _active = True
         return
-    if not str(context.vllm_version).startswith("0.33."):
-        raise RuntimeError("GLM4 NN requires Core0.33")
+    from .extension import _require_vllm_release_line
+
+    _require_vllm_release_line(context.vllm_version)
     from hcu_adapter.bridges.vllm_model_load import register_post_model_load
     register_post_model_load(OWNER, after_load, applies_to=applies_to)
     _active = True

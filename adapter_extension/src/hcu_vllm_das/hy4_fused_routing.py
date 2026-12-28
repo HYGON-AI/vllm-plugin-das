@@ -5,6 +5,8 @@
 Core retains select_experts, capture callbacks, EPLB mapping, index dtype,
 padding masks and the actual operator. Restart when changing this policy.
 """
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import math
 from types import MethodType
 
@@ -35,7 +37,7 @@ def _supported_config(cfg):
         text_only = standard_graph_enabled(cfg)
     return (is_hy4(hf) and text_only
         and model.dtype==torch.bfloat16 and cfg.lora_config is None
-        and cfg.use_v2_model_runner and cfg.compilation_config.mode==0
+        and uses_gpu_model_runner(cfg) and cfg.compilation_config.mode==0
         and (hf.hidden_size,hf.n_routed_experts,hf.num_experts_per_tok)==(6144,256,8)
         and (p.tensor_parallel_size,p.pipeline_parallel_size,p.prefill_context_parallel_size,
              p.decode_context_parallel_size,p.data_parallel_size)==(1,1,1,1,16)

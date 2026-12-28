@@ -17,13 +17,15 @@ from vllm.distributed.parallel_state import (
     get_world_group, init_distributed_environment,
 )
 from vllm.model_executor.model_loader import register_model_loader
-from vllm.model_executor.model_loader.weight_cache.daemon import (
-    WeightCacheDaemon, exported_weight_bytes,
-)
-from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
-from vllm.model_executor.model_loader.weight_cache.protocol import (
-    CacheConfigMismatchError, WeightCacheState, WeightCacheUnavailableError,
-    get_current_device_uuid, hash_rope_parameters, recv_msg, send_msg,
+from vllm.preload.daemon import WeightCacheDaemon
+from vllm.preload.utils import collect_tensors, exported_weight_bytes, export_model_attrs
+from vllm.preload.ipc_backends.base import StorageRecord
+from vllm.preload.weight_seed.utils import build_manifest
+from .minimax31_ipc_common import request_partition
+from vllm.model_executor.model_loader.ipc_weight_cache_loader import IpcWeightCacheLoader as IpcModelLoader
+from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
+from vllm.preload.protocol import (
+    WeightCacheState, get_current_device_uuid, hash_rope_parameters,
 )
 from vllm.platforms import current_platform
 import torch
@@ -35,15 +37,17 @@ from .minimax31_preload import (
 LOAD_FORMAT = "minimax31_pcp_ep_ipc"
 COMMAND = "get_minimax31_pcp_ep_state"
 _GUARDS = {
-    (WeightCacheDaemon, "__init__"): "c6a69a065d1bb6d3e74db00d36563c2d042efbb3ad3c2405427b221aad834b82",
-    (WeightCacheDaemon, "load_model"): "66e4182a03ff17f6494dec58f8ee506bcdaa6fa868e2050696d63ed07927ce28",
-    (WeightCacheDaemon, "_handle_get_state"): "fdc32a17791d489efe311fe1fcb5c04fbd2ad4efd4a199aa924050d2f5247549",
-    (WeightCacheDaemon, "serve_forever"): "34d66b795d80e657c124adfa9698dbb4954434d7b20a82871d8e401bc6c5dfaf",
-    (IpcModelLoader, "__init__"): "83c52a09f03d7c56a223972e363a6e20f0021dc23ead46eb3f5b70563891893e",
-    (IpcModelLoader, "load_model"): "6aef627d4f915f37dec8aae68bf1f538886272c3b1884158a7e7052f9a697e25",
-    (IpcModelLoader, "_fetch_entries"): "29624d9f665827f331e393029450cc0cc0141aac2d3bc9cb24b13bde0e4d2852",
-    (IpcModelLoader, "_request_state"): "dd3a9a79d5a13ee1a52e0601051e1c5ae194a42dc83ed6ac39c91290ce3ec52b",
-    (IpcModelLoader, "_build_model"): "fbe680e4271ceab2a91835f0e94afa66d71b8120fb57bdcaf4e547e8e80e592d",
+    (IpcModelLoader, "_request_state_once"): "08634ee7653a07ca93c209e958220ba60dee8d434ef72ac8af62e8d81e625c75",
+    (WeightCacheDaemon, "_export_state"): "6e6ed5edf4d13e2da6ca7f273aeefd962884fd651439f35f59551967b0f67784",
+    (WeightCacheDaemon, "__init__"): "056e037b3c1a75a60cab305e2fb4c552ea7b51a36fda230e2e2a1dcac6612e26",
+    (WeightCacheDaemon, "load_model"): "4f66ea1594581696737a512771527fa97d57ca972e571f471971bd0da31e4164",
+    (WeightCacheDaemon, "_handle_get_state"): "cc551ae1c41cde5dd89f9857483abf74ec02078aa0f31bf622574e550e5d170d",
+    (WeightCacheDaemon, "serve_forever"): "5fdd52ff6bf92ff190d4f68046a214b8da3e942f144d28edbc62a3caee289d99",
+    (IpcModelLoader, "__init__"): "087870e9b2218fe7dea66ad547a23456f0a98a04a1a9e2a7258b9344e9d0e44e",
+    (IpcModelLoader, "load_model"): "fb5f89fbe3b6be98e64b6b44081d933e319a06cd5b6660a0f9124a35cf1cae70",
+    (IpcModelLoader, "_fetch_state"): "29e35bada6ae8d630fb66d397f13d5abd85e65cd714a1d5c33c1bd5e2b86ebcc",
+    (IpcModelLoader, "_request_state"): "bf1a85206d8eabdd7d9e367c483fa34759828d1de74aa848220e6fe403e6baa3",
+    (IpcModelLoader, "_build_model"): "71743f20938cf9744cd23b16382804053515dae558bb99bc5d5dad04eb5b1db5",
 }
 
 
@@ -94,7 +98,10 @@ class MiniMax31PcpEpIpcLoader(IpcModelLoader):
     """Strict no-fallback loader using both PCP partition and native keys."""
     def __init__(self, load_config):
         require_core_contract()
-        super().__init__(load_config)
+        from vllm.config import replace
+        extra = dict(load_config.model_loader_extra_config or {})
+        self.mode = extra.pop("mode", "zero_copy")
+        super().__init__(replace(load_config, model_loader_extra_config=extra))
         if self.fallback or self.mode != "zero_copy" or self.is_draft or self.socket_path:
             raise ValueError("PCP/EP IPC requires target zero_copy, fallback=false and per-device sockets")
         self._partition = None
@@ -111,40 +118,25 @@ class MiniMax31PcpEpIpcLoader(IpcModelLoader):
             verify_mapped_model(model, self._static_manifest, self._runtime_artifacts.require("consumer_receipts"))
         return model
 
-    def _fetch_entries(self, model_config, cache_config, parallel_config,
-                       kernel_config, *, is_reload=False):
-        if is_reload:
-            raise ValueError("PCP/EP in-place reload is not supported")
-        self._partition = live_partition(parallel_config, model_config)
-        return super()._fetch_entries(model_config, cache_config, parallel_config,
-                                      kernel_config, is_reload=False)
+    def _fetch_state(self, vllm_config, model_config):
+        self._partition = live_partition(vllm_config.parallel_config, model_config)
+        return super()._fetch_state(vllm_config, model_config)
 
     def _request_state(self, cache_key, *, is_reload=False):
         if is_reload or self._partition is None:
             raise ValueError("PCP/EP identity must be established before IPC")
-        with self._connect(self.state_timeout_s) as conn:
-            request={"cmd": COMMAND, "cache_key": cache_key,
-                     "is_reload": False, "partition": asdict(self._partition)}
-            static=hasattr(self._partition,"map_sha256")
-            if static:
-                from .minimax31_static_ipc import COMMAND as STATIC_COMMAND, expected_publication
-                expected=expected_publication(self._partition, self._runtime_artifacts.require("ready_manifest"))
-                request.update(cmd=STATIC_COMMAND,publication=expected)
-            send_msg(conn, request)
-            response = recv_msg(conn)
-        status = response.get("status")
-        if status == "mismatch":
-            raise CacheConfigMismatchError("strict PCP/EP or native key mismatch: %s" % response.get("fields"))
-        if status != "ok":
-            raise WeightCacheUnavailableError("PCP/EP daemon refused: %s" % response.get("message"))
-        if not response.get("gpu_uuid"):
-            raise CacheConfigMismatchError("PCP/EP daemon omitted its GPU UUID")
-        self._check_gpu_uuid(response["gpu_uuid"])
-        if static:
-            from .minimax31_static_ipc import verify_response
-            self._static_manifest=verify_response(response,expected,self._partition)
-        return WeightCacheState(entries=response["entries"], aliases=response.get("aliases", {}),
-                                attrs=response.get("attrs", {}))
+        partition = asdict(self._partition)
+        if not hasattr(self._partition, "map_sha256"):
+            return request_partition(self, cache_key, COMMAND, partition)
+
+        from .minimax31_static_ipc import COMMAND as STATIC_COMMAND, expected_publication, verify_response
+        expected = expected_publication(self._partition, self._runtime_artifacts.require("ready_manifest"))
+
+        def verify(response):
+            self._static_manifest = verify_response(response, expected, self._partition)
+
+        return request_partition(self, cache_key, STATIC_COMMAND, partition,
+                                 publication=expected, verify=verify)
 
     def load_weights(self, model, model_config):
         raise ValueError("PCP/EP in-place weight reload is unsupported")
@@ -164,9 +156,9 @@ class MiniMax31PcpEpDaemon(WeightCacheDaemon):
         self._partition = None
 
     def load_model(self):
-        torch.accelerator.set_device_index(self.local_rank)
+        torch.accelerator.set_device_index(self.device_index)
         init_distributed_environment(world_size=8, rank=self.global_rank,
-             distributed_init_method=self.distributed_init_method, local_rank=self.local_rank,
+             distributed_init_method=self.distributed_init_method, local_rank=self.device_index,
              backend=current_platform.dist_backend)
         with set_current_vllm_config(self.vllm_config):
             ensure_model_parallel_initialized(1, 1, 8, 1)
@@ -177,6 +169,19 @@ class MiniMax31PcpEpDaemon(WeightCacheDaemon):
         self.loaded_rope_parameters_hash = hash_rope_parameters(self.model_config)
         gc.collect()
         torch.accelerator.empty_cache()
+
+    def capture_state(self):
+        # Static publication rechecks the live tensors after READY. Keep them
+        # alive, with a single native storage record for all views of a tensor.
+        if not hasattr(self._partition, "map_sha256"):
+            return super().capture_state()
+        if self.backend_name != "torch_ipc":
+            raise ValueError("Static PCP weights require the torch_ipc backend")
+        tensors, kinds, aliases = collect_tensors(self.model)
+        manifest, stores = build_manifest(tensors, kinds)
+        records = [StorageRecord(owner=storage, storage=storage) for storage in stores]
+        self.state = WeightCacheState(manifest=manifest, storages=records,
+                                     aliases=aliases, attrs=export_model_attrs(self.model))
 
     def _handle_connection(self, conn):
         request = recv_msg(conn)
@@ -206,7 +211,7 @@ class MiniMax31PcpEpDaemon(WeightCacheDaemon):
             # field before it constructs or sends any IPC entries.
             self._handle_get_state(conn, request)
         elif cmd == "get_memory":
-            send_msg(conn, {"status": "ok", "memory_bytes": exported_weight_bytes(self.model)})
+            send_msg(conn, {"status": "ok", "memory_bytes": exported_weight_bytes(self.state.storages)})
         elif cmd == "watch":
             self._handle_watch(conn)
         else:

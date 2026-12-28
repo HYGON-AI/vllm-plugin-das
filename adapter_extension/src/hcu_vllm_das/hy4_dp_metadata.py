@@ -5,6 +5,8 @@
 Only the owned runner instance gets private function bindings. All seven native
 fields, Graph dispatch and draft consensus reuse remain Core-owned.
 """
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from types import CellType, FunctionType, MethodType
 import weakref
 
@@ -16,7 +18,7 @@ from .hy4_ihc_launch import _device_arch
 def _supported_config(cfg):
     p = cfg.parallel_config
     return (cfg.model_config.hf_config.model_type == 'hy_v4'
-        and not cfg.model_config.is_multimodal_model and cfg.use_v2_model_runner
+        and not cfg.model_config.is_multimodal_model and uses_gpu_model_runner(cfg)
         and 2 <= p.data_parallel_size <= 32
         and p.data_parallel_size_local == p.data_parallel_size
         and p.data_parallel_backend == 'mp' and p.nnodes == 1

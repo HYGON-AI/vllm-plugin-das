@@ -27,6 +27,8 @@ def activate(context):
     check_health()
     from .hy4_ct_model_activation import activate as activate_models
     activate_models(context)
+    from . import hy4_dfly_ct
+    hy4_dfly_ct.install()
 
 
 def extension_spec():

@@ -18,6 +18,10 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+class _MappedAllocationOOM(RuntimeError):
+    """HIP could not allocate a mapped region. Registration can still work."""
+
+
 class _HipRuntime:
     def __init__(self):
         path = ctypes.util.find_library('amdhip64') or 'libamdhip64.so'
@@ -41,6 +45,8 @@ class _HipRuntime:
     def allocate_mapped(self, nbytes):
         pointer = ctypes.c_void_p()
         result = self._allocate(ctypes.byref(pointer), nbytes, 2)  # hipHostMallocMapped
+        if result == 2 and not pointer.value:  # hipErrorOutOfMemory
+            raise _MappedAllocationOOM(f'Engram hipHostMalloc failed: code=2, bytes={nbytes}')
         if result or not pointer.value:
             raise RuntimeError(f'Engram hipHostMalloc failed: code={result}, bytes={nbytes}')
         return pointer.value
@@ -120,7 +126,13 @@ def allocate_mapped(nbytes):
     if not isinstance(nbytes, int) or nbytes <= 0:
         raise ValueError('HCU Engram storage requires a positive byte count')
     hip = runtime()
-    pointer = hip.allocate_mapped(nbytes)
+    try:
+        pointer = hip.allocate_mapped(nbytes)
+    except _MappedAllocationOOM:
+        # The kernel-side allocator can reject a large NUMA-local allocation
+        # even with reclaimable page cache. Still require pinned UVA storage.
+        logger.warning("Engram hipHostMalloc exhausted, registering %d host bytes", nbytes)
+        return allocate_registered(nbytes)
     try:
         buffer = (ctypes.c_uint8 * nbytes).from_address(pointer)
         owner = np.ctypeslib.as_array(buffer)

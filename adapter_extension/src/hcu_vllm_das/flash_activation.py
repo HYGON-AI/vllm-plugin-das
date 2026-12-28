@@ -127,11 +127,11 @@ def activate(context: ExtensionContext) -> None:
     except InvalidVersion as error:
         if _published is not None:
             _fatal("published Flash activation version drift")
-        raise FlashActivationError("HCU Flash requires the vLLM 0.33 release line") from error
+        raise FlashActivationError("HCU Flash requires the vLLM 0.36 release line") from error
     if version.epoch != 0 or version.release[:2] != TARGET_VLLM_RELEASE[:2]:
         if _published is not None:
             _fatal("published Flash activation version drift")
-        raise FlashActivationError("HCU Flash requires the vLLM 0.33 release line")
+        raise FlashActivationError("HCU Flash requires the vLLM 0.36 release line")
 
     # Hardware/runtime admission belongs to Adapter. This owner prepares only
     # its backend/vendor ABI, then uses the official process-local registry.
