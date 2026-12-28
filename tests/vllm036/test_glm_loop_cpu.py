@@ -189,3 +189,24 @@ def test_local_mla_respects_master_and_native_metadata(monkeypatch):
     parallel.prefill_context_parallel_size = 1
     with pytest.raises(ValueError, match="BF16"):
         local_sparse_provider(cfg)
+
+
+def test_glm_loop_hcu_banks_use_actual_page_stride(monkeypatch):
+    """A padded cache has more physical rows per page than its logical block size."""
+    from hcu_vllm_das.models.glm_loop.hcu import banks
+
+    seen = []
+
+    def convert(requests, table, ids, **kwargs):
+        seen.append(kwargs["BLOCK_STRIDE_ROWS"])
+        return ids, torch.ones(ids.shape[0], dtype=torch.int32)
+
+    monkeypatch.setattr(banks, "convert_logical_to_global_index", convert)
+    monkeypatch.setattr(banks, "_compact_dcp_indices", lambda ids, counts: (counts, ids))
+    impl = banks.SparseBanks(NS())
+    meta = NS(block_size=64, req_id_per_token=torch.zeros(1), block_table=torch.zeros(1, 2))
+    for width, stride in ((2048, 2), (128, 3)):
+        kv = torch.empty(3 * stride, 64, 576, dtype=torch.bfloat16)[::stride]
+        impl.build_sparse_bank_csr(impl.prepare_sparse_bank(width), kv,
+                                   torch.zeros(1, width, dtype=torch.int32), meta)
+    assert seen == [128, 192]

@@ -68,8 +68,6 @@ class SparseBanks:
         kv_cache: torch.Tensor,
         logical_topk: torch.Tensor,
         attn_metadata: ROCMAiterMLASparseMetadata,
-        *,
-        unstrided: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Convert logical top-k token indices into compacted physical CSR."""
         num_tokens = logical_topk.shape[0]
@@ -78,12 +76,7 @@ class SparseBanks:
             f"{logical_topk.shape[-1]}"
         )
         assert attn_metadata.req_id_per_token is not None
-        if unstrided:
-            block_stride_rows = attn_metadata.block_size
-        else:
-            _, block_stride_rows = flat_kv_row_view(
-                kv_cache, attn_metadata.block_size
-            )
+        _, block_stride_rows = flat_kv_row_view(kv_cache, attn_metadata.block_size)
         physical, valid_counts = cast(
             "tuple[torch.Tensor, torch.Tensor]",
             convert_logical_to_global_index(
@@ -123,70 +116,6 @@ class SparseBanks:
         else:
             ops.concat_mla_q(ql_nope, q_pe, packed)
         return packed
-
-    def forward_dual_sparse_banks(
-        self,
-        q: torch.Tensor,
-        window_kv_cache: torch.Tensor,
-        window_csr: tuple[torch.Tensor, torch.Tensor],
-        prefix_kv_cache: torch.Tensor,
-        prefix_csr: tuple[torch.Tensor, torch.Tensor],
-        attn_metadata: ROCMAiterMLASparseMetadata,
-        layer: AttentionLayer,
-        *,
-        prefix_layer: AttentionLayer | None = None,
-    ) -> torch.Tensor:
-        """Attend both window and prefix FP8 scalar KV banks in one gfx950 kernel."""
-        num_tokens = q.shape[0]
-        out_dtype = attn_metadata.attn_out_dtype or torch.bfloat16
-        if num_tokens == 0:
-            return torch.empty(
-                (0, self.num_heads, self.kv_lora_rank),
-                dtype=out_dtype,
-                device=q.device,
-            )
-
-        fp8_dtype = current_platform.fp8_dtype()
-        win_indptr, win_packed = window_csr
-        pre_indptr, pre_packed = prefix_csr
-        win_kv = window_kv_cache.view(fp8_dtype)
-        pre_kv = prefix_kv_cache.view(fp8_dtype)
-        if win_kv.ndim == 4 and win_kv.shape[2] == 1:
-            win_kv = win_kv.squeeze(2)
-        if pre_kv.ndim == 4 and pre_kv.shape[2] == 1:
-            pre_kv = pre_kv.squeeze(2)
-
-        q_scale = layer._q_scale if q.dtype == fp8_dtype else None
-        win_scale = layer._k_scale
-        pre_scale = (prefix_layer if prefix_layer is not None else layer)._k_scale
-
-        from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
-
-        output = torch.empty(
-            (num_tokens, self.num_heads, self.kv_lora_rank),
-            dtype=out_dtype,
-            device=q.device,
-        )
-        sparse_mla_fwd(
-            q,
-            win_kv,
-            win_indptr,
-            win_packed,
-            self.scale,
-            kv_scale=win_scale,
-            kv_lora_rank=self.kv_lora_rank,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            has_invalid=False,
-            dot_precision="fp8",
-            q_scale=q_scale,
-            out=output,
-            extra_kv=pre_kv,
-            extra_indptr=pre_indptr,
-            extra_indices=pre_packed,
-            extra_kv_scale=pre_scale,
-            return_lse=False,
-        )
-        return output
 
     def forward_sparse_bank(
         self,
@@ -229,7 +158,7 @@ class SparseBanks:
             indptr, packed = precomputed_csr
         else:
             indptr, packed = self.build_sparse_bank_csr(
-                bank, kv_cache, logical_topk, attn_metadata, unstrided=False
+                bank, kv_cache, logical_topk, attn_metadata
             )
         has_keys = (indptr[1:] > indptr[:-1]).unsqueeze(-1)
         kv_scale = (kv_layer if kv_layer is not None else layer)._k_scale

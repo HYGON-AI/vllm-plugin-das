@@ -682,6 +682,11 @@ selecting the metadata builder. The local D576 path keeps the upstream common
 metadata and page mapping. Validate empty rows, discontiguous pages, FP8 scales,
 both attention banks and changed-input graph replay. Require separate engine
 metrics for the graph mode actually used, including automatic downgrades.
+For later cycles, compare the merged output against one FP32 softmax over
+the prefix and window together. Vary the physical page strides and scales
+independently, then change the logical indices, page table and sequence
+lengths after capture. Do not infer a fused kernel capability from an
+unrelated platform's architecture predicate.
 
 Before declaring that a checkpoint cannot fit a node, sum tensor bytes from
 safetensors headers. Separate expert and replicated weights, metadata, staging,

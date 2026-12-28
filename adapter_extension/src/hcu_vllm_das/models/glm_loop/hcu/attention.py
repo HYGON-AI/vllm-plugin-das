@@ -360,13 +360,6 @@ class GlmLoopHCULaterCycleAttention(GlmLoopHCUAttention):
         impl = SparseBanks(self.impl)
         self.loop_prefix_bank = impl.prepare_sparse_bank(topk_indices_buffer.shape[-1])
         self.loop_window_bank = impl.prepare_sparse_bank(window)
-        from vllm.platforms.rocm import on_gfx950
-
-        self._use_fused_dual_fp8 = (
-            on_gfx950()
-            and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
-            and self.num_local_heads in (8, 16, 32, 64, 128)
-        )
 
     def _step_cached_csr(
         self,
@@ -376,12 +369,10 @@ class GlmLoopHCULaterCycleAttention(GlmLoopHCUAttention):
         kv_cache: torch.Tensor,
         logical_topk: torch.Tensor,
         metadata: ROCMAiterMLASparseMetadata,
-        *,
-        unstrided: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         def compute() -> tuple[torch.Tensor, torch.Tensor]:
             return impl.build_sparse_bank_csr(
-                bank, kv_cache, logical_topk, metadata, unstrided=unstrided
+                bank, kv_cache, logical_topk, metadata
             )
 
         if self.loop_step_cache is None:
@@ -427,61 +418,9 @@ class GlmLoopHCULaterCycleAttention(GlmLoopHCUAttention):
             self._compute_uv_out(merged, output, num_actual)
             return
 
-        if (
-            self._use_fused_dual_fp8
-            and self.kv_cache.ndim in (3, 4)
-            and source_kv_cache.ndim in (3, 4)
-        ):
-            win_csr = self._step_cached_csr(
-                (
-                    "csr_win",
-                    True,
-                    id(attn_metadata.block_table),
-                    attn_metadata.block_size,
-                    self.kv_cache.stride(0),
-                    num_actual,
-                ),
-                impl,
-                self.loop_window_bank,
-                self.kv_cache,
-                window_topk,
-                attn_metadata,
-                unstrided=True,
-            )
-            pre_csr = self._step_cached_csr(
-                (
-                    "csr_pre",
-                    True,
-                    id(self.topk_indices_buffer),
-                    id(source_metadata.block_table),
-                    source_metadata.block_size,
-                    source_kv_cache.stride(0),
-                    num_actual,
-                ),
-                impl,
-                self.loop_prefix_bank,
-                source_kv_cache,
-                prefix_topk,
-                source_metadata,
-                unstrided=True,
-            )
-            merged = impl.forward_dual_sparse_banks(
-                q,
-                self.kv_cache,
-                win_csr,
-                source_kv_cache,
-                pre_csr,
-                attn_metadata,
-                self,
-                prefix_layer=source_layer,
-            )
-            self._compute_uv_out(merged, output, num_actual)
-            return
-
         pre_csr = self._step_cached_csr(
             (
                 "csr_pre",
-                False,
                 id(self.topk_indices_buffer),
                 id(source_metadata.block_table),
                 source_metadata.block_size,
@@ -493,12 +432,10 @@ class GlmLoopHCULaterCycleAttention(GlmLoopHCUAttention):
             source_kv_cache,
             prefix_topk,
             source_metadata,
-            unstrided=False,
         )
         win_csr = self._step_cached_csr(
             (
                 "csr_win",
-                False,
                 id(attn_metadata.block_table),
                 attn_metadata.block_size,
                 self.kv_cache.stride(0),
@@ -509,7 +446,6 @@ class GlmLoopHCULaterCycleAttention(GlmLoopHCUAttention):
             self.kv_cache,
             window_topk,
             attn_metadata,
-            unstrided=False,
         )
 
         prefix_out, prefix_lse = impl.forward_sparse_bank(
