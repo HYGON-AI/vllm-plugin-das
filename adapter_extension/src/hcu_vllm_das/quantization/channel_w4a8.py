@@ -68,6 +68,23 @@ class ChannelW4A8Method(CompressedTensorsW8A8Int8MoEMethod):
         self.packed.state = "ready"
 
 
+def _token_quantized_ht(kernel):
+    # Core 0.36's HT receiver requests per-tensor quantization after BF16
+    # dispatch. That produces a BF16 scalar where the INT8 op requires FP32.
+    # Reuse the CT token-wise receiver, keeping Core's buffer and experts.
+    from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
+
+    from ..moe.ct_w4a8_prepare import DeepEPHTPrepareAndFinalize, HcuCTHTPrepareAndFinalize
+
+    native = kernel.prepare_finalize
+    if type(native) is not DeepEPHTPrepareAndFinalize:
+        return kernel
+    prepare = HcuCTHTPrepareAndFinalize(
+        native.buffer, native.num_dispatchers(), native.dp_size, native.rank_expert_offset,
+    )
+    return FusedMoEKernel(prepare, kernel.fused_experts)
+
+
 class DeepEPChannelInt8Method(CompressedTensorsW8A8Int8MoEMethod):
     """Keep Core's INT8 weights and kernel selection in a mixed CT checkpoint."""
 
@@ -78,9 +95,14 @@ class DeepEPChannelInt8Method(CompressedTensorsW8A8Int8MoEMethod):
         self._config = get_current_vllm_config()
 
     def process_weights_after_loading(self, layer):
+        from vllm.model_executor.layers.fused_moe.oracle.int8 import Int8MoeBackend
+
         from .ct_w4a8_method import _resolve_deferred_reduction
 
         super().process_weights_after_loading(layer)
+        if (self.int8_backend == Int8MoeBackend.TRITON
+                and self.moe.moe_parallel_config.all2all_backend == "deepep_high_throughput"):
+            self.moe_kernel = _token_quantized_ht(self.moe_kernel)
         _resolve_deferred_reduction(self._config, self.moe, self.moe_kernel)
 
 

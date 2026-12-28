@@ -149,6 +149,16 @@ class HardwareClassificationTests(unittest.TestCase):
         with patch.dict(runner.sys.modules, {'torch': SimpleNamespace(cuda=cuda)}):
             self.assertEqual(runner._visible_arches(), ['gfx92a', 'gfx936'])
 
+    def test_ct_int8_requires_eight_identical_hcus(self):
+        tier = 'ct-int8-ep8'
+        self.assertEqual(runner.test_files(tier), ['tests/vllm036/multigpu/test_ct_int8_ep8.py'])
+        for arch in runner.QUALIFICATION.values():
+            runner.check_multi_hcu(tier, [arch] * 8)
+        for devices in ([], ['gfx936'] * 7, ['gfx938'] * 9, ['unknown'] * 8,
+                        ['gfx936', 'gfx938'] * 4):
+            with self.assertRaises(ValueError):
+                runner.check_multi_hcu(tier, devices)
+
     def test_megamoe_requires_eight_identical_hcus(self):
         tier = 'w4a8-megamoe-ep8'
         self.assertEqual(runner.test_files(tier),
@@ -210,6 +220,7 @@ class HardwareClassificationTests(unittest.TestCase):
 
     def test_junit_requires_each_rank_and_exact_kernel_case(self):
         for tier, filename, case in (
+                ('ct-int8-ep8', 'test_ct_int8_ep8', 'test_ct_int8_ep8'),
                 ('w4a8-megamoe-ep8', 'test_w4a8_megamoe_ep8', 'test_w4a8_megamoe_ep8'),
                 ('gfx938-dp8', 'test_dsv4_decode_dp8', 'test_flash_decode_dp8_transport')):
             with self.subTest(tier=tier):

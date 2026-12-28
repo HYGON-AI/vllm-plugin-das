@@ -47,6 +47,7 @@ def test_int8_reduction_runs_after_upstream_load(monkeypatch):
 
     def init(self, weight, activation, config, prefix):
         self.moe = config
+        self.int8_backend = None
 
     def load(self, layer):
         assert self.moe.skip_final_all_reduce
@@ -60,6 +61,39 @@ def test_int8_reduction_runs_after_upstream_load(monkeypatch):
     assert moe.skip_final_all_reduce
     method.process_weights_after_loading(SimpleNamespace(reduced=True))
     assert not moe.skip_final_all_reduce
+
+
+def test_ht_keeps_core_experts_and_quantizes_after_dispatch(monkeypatch):
+    from vllm.model_executor.layers.fused_moe import modular_kernel as mk
+    from hcu_vllm_das.moe import ct_w4a8_prepare as ht
+
+    buffer, experts = object(), object()
+    native = ht.DeepEPHTPrepareAndFinalize(buffer, 8, 1, 16)
+    core = SimpleNamespace(prepare_finalize=native, fused_experts=experts)
+    monkeypatch.setattr(mk, "FusedMoEKernel", lambda p, e: SimpleNamespace(
+        prepare_finalize=p, fused_experts=e))
+    kernel = provider._token_quantized_ht(core)
+    assert kernel.fused_experts is experts and core.prepare_finalize is native
+    assert provider._token_quantized_ht(kernel) is kernel
+    pf = kernel.prepare_finalize
+    assert isinstance(pf, ht.HcuCTHTPrepareAndFinalize)
+    assert pf.buffer is buffer and pf.num_dispatchers() == 8
+    assert pf.dp_size == 1 and pf.rank_expert_offset == 16
+    x = torch.ones(3, 64, dtype=torch.bfloat16)
+
+    def dispatch(self, *args, **kwargs):
+        assert kwargs["defer_input_quant"] is True
+        return lambda: (x, None, None, None, None)
+
+    def quantize(value, scale, **kwargs):
+        assert value is x and scale is None and kwargs["per_act_token_quant"]
+        return x.to(torch.int8), torch.ones(3, 1)
+
+    monkeypatch.setattr(ht.DeepEPHTPrepareAndFinalize, "prepare_async", dispatch)
+    monkeypatch.setattr(ht, "moe_kernel_quantize_input", quantize)
+    quant = SimpleNamespace(quant_dtype=torch.int8, per_act_token_quant=True, block_shape=None)
+    q, scale, *_ = pf.prepare_async(x, None, None, 64, None, False, quant)()
+    assert q.dtype == torch.int8 and scale.dtype == torch.float32 and scale.shape == (3, 1)
 
 
 def test_signed_codes_and_expert_order():

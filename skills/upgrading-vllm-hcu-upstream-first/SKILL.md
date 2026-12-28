@@ -33,6 +33,14 @@ the master switch, default graph and long prompts on the installed packages.
   and compare live rows after both projections. Use Core's FP32 scale
   parameters when checking BF16 checkpoint scales. Record transport,
   MTP acceptance and end-to-end accuracy separately from these component tests.
+- On a dedicated eight-card node use an isolated environment with Core, Adapter
+  and the vendor libraries installed. Run
+  `python tools/run_v036_ci.py --tier ct-int8-ep8 --junit ct-int8-ep8.xml`.
+  This tier installs the Plugin and requires one successful report per rank.
+  It uses synthetic channel weights, real DeepEP communication and a test
+  group manager. Check the HT receiver's FP32 scale per token and the LL
+  graph after changing the inputs, expert IDs and routing weights. HT uses
+  dynamic eager dispatch. Verify the model's graph policy separately.
 - Resolve single-decoder aliases through Core CT matching for every expert and
   projection. Preserve ignored and explicitly mapped layers. Keep the mapping
   local to the draft and check the custom-op switch. Use Core's matched target

@@ -35,6 +35,7 @@ PUBLIC_SELECTOR_CASES = ('normal', 'optional', 'required', 'commit',
 
 
 MULTI_HCU_TESTS = {
+    'ct-int8-ep8': (8, 'tests/vllm036/multigpu/test_ct_int8_ep8.py'),
     'gfx938-cp2': (2, 'tests/vllm036/multigpu/test_hy4_cp_gather_multigpu.py'),
     'gfx938-dp8': (8, 'tests/vllm036/multigpu/test_dsv4_decode_dp8.py'),
     'w4a8-megamoe-ep8': (8, 'tests/vllm036/multigpu/test_w4a8_megamoe_ep8.py'),
@@ -42,6 +43,7 @@ MULTI_HCU_TESTS = {
 # Expected pytest node names per process. A successful, filtered run cannot
 # stand in for either direction of CP2 or for the required kernel on a rank.
 MULTI_HCU_CASES = {
+    'ct-int8-ep8': ('test_ct_int8_ep8',),
     'gfx938-cp2': (
         'test_cp_gather_uses_cache_device_stream[0-1]',
         'test_cp_gather_uses_cache_device_stream[1-0]',
@@ -695,6 +697,8 @@ def _visible_arches():
 def check_multi_hcu(tier, devices):
     count, _ = MULTI_HCU_TESTS[tier]
     allowed = ('gfx936', 'gfx938') if tier == 'w4a8-megamoe-ep8' else ('gfx938',)
+    if tier == 'ct-int8-ep8':
+        allowed = tuple(QUALIFICATION.values())
     if len(devices) != count or len(set(devices)) != 1 or devices[0] not in allowed:
         raise ValueError(f'{tier} requires {count} identical visible HCUs from {allowed}')
 
