@@ -178,7 +178,10 @@ class SmallHeadContracts(unittest.TestCase):
         spec.loader.exec_module(gate)
         group = ModuleType("vllm.v1.attention.backends.mla.index_group")
         group.HiSparseMLAIndexGroup = HiSparseGroup
+        pcp = NS(enabled=lambda cfg: cfg.parallel_config.prefill_context_parallel_size > 1,
+                 require_core_contract=self.fail, require_worker=self.fail)
         self.modules = patch.dict(sys.modules, {
+            package + ".pcp_runtime": pcp,
             package: parent, package + ".swa": swa, gate_name: gate,
             "vllm.v1.attention.backends.mla.index_group": group,
         })

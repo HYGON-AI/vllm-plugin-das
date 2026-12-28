@@ -24,7 +24,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from ...environment import _flag, custom_ops_enabled, fp8_fusions_enabled
+from ...environment import _flag, fp8_fusions_enabled
 from .compact_prefill import compact_prefill_offsets
 from .hisparse_fp8_prefill import get_compact_prefill_gather as _get_compact_prefill_gather
 from .hisparse_fp8_prefill import hisparse_fp8_prefill_scope
@@ -156,20 +156,16 @@ class FlashSparseImpl(CoreSinkImpl):
             properties = torch.cuda.get_device_properties(device)
             arch = properties.gcnArchName.split(":")[0]
             self._hcu_fp8_ds_mla_writer = arch == "gfx936"
-            # Only the SWA producer fills the first 512 columns, with -1 in
-            # the remaining 1536. Do not change the compressed indexer ABI.
-            if (pcp and arch == "gfx936" and properties.multi_processor_count == 80
-                    and parallel.tensor_parallel_size == 1
-                    and parallel.prefill_context_parallel_size == 8
-                    and parallel.enable_expert_parallel
-                    and self.num_heads in (32, 64) and self.kv_cache_dtype == "fp8_ds_mla"
+            # The kernel consumes rank-local queries and pages. PCP width,
+            # expert placement and KV transport do not determine either shape.
+            # The leaf checks the live window owner before narrowing the indices.
+            if (pcp and arch == "gfx936" and self.kv_cache_dtype == "fp8_ds_mla"
                     and config.attention_config.hisparse_config is None
-                    and getattr(config.kv_transfer_config, "kv_role", None) == "kv_producer"
-                    and custom_ops_enabled()):
-                if self.num_heads == 64 and _flag("HCU_HY4_FLASH_PCP_SWA512", default=False):
+                    and fp8_fusions_enabled() and not envs.VLLM_BATCH_INVARIANT):
+                if self.num_heads == 64 and _flag("HCU_HY4_FLASH_PCP_SWA512", default=True):
                     self._hcu_window_device = torch.device("cuda", device)
                     self._hcu_pcp_window = True
-                if self.num_heads == 32 and _flag("HCU_HY4_FLASH_PCP_MLA_H32", default=False):
+                if self.num_heads == 32 and _flag("HCU_HY4_FLASH_PCP_MLA_H32", default=True):
                     self._hcu_pcp_h32_device = torch.device("cuda", device)
             qualified_worker = arch == "gfx938"
             if arch == "gfx936":
@@ -597,8 +593,10 @@ class FlashSparseImpl(CoreSinkImpl):
         source = owner.topk_indices_buffer
         width = 512
         if getattr(self, "_hcu_pcp_window", False):
+            # With fewer than 64 rows, cropping can change the split-K
+            # reduction. Preserve Core's full width for those short queries.
             if (not self._qualified_sparse_fp8_query_batch(q)
-                    or q.shape[0] != 1 or q.shape[1] > 1024
+                    or q.shape[0] != 1 or not 64 <= q.shape[1] <= 1024
                     or cache.ndim != 3 or cache.shape[1:] != (64, 656)
                     or not cache.is_contiguous()):
                 return None
@@ -743,9 +741,9 @@ class FlashSparseImpl(CoreSinkImpl):
             attn_sink=sinks,
         )
         if window_width == 512 and getattr(self, "_hcu_pcp_window", False):
-            logger.info_once("HYV4 PCP8 window FlashMLA H64 K512 active")
+            logger.info_once("HYV4 PCP window FlashMLA H64 K512 active")
         if use_small_heads and heads == 32 and getattr(self, "_hcu_pcp_h32_device", None) is not None:
-            logger.info_once("HYV4 PCP8 compressed FlashMLA H32 K2048 active")
+            logger.info_once("HYV4 PCP FlashMLA H32 K2048 active")
         if d4_window and torch.cuda.is_current_stream_capturing():
             # Report the two kernel widths independently to worker inspection.
             rows = (self._hcu_d4_capture_rows if window_width == 512

@@ -106,6 +106,8 @@ class Provider:
 
 @pytest.fixture
 def setup(monkeypatch):
+    # Keep the optional KV writer from probing for hardware in this CPU fixture.
+    monkeypatch.setitem(sys.modules, 'lightop', None)
     source = Path(__file__).resolve().parents[2] / 'adapter_extension/src/hcu_vllm_das/models/hy_v4_flash/sparse_backend.py'
     tree = ast.parse(source.read_text())
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'FlashSparseImpl')
@@ -355,24 +357,31 @@ def test_non_hcu_keeps_inherited_leaf(setup):
     assert not setup.provider.calls
 
 
-@pytest.mark.parametrize('case', ['valid', 'small', 'default', 'master_off', 'd_model',
+@pytest.mark.parametrize('case', ['valid', 'small', 'rollback', 'master_off', 'd_model', 'invariant',
                                   'hisparse', 'ep_off', 'pcp4', 'compressed',
-                                  'padded', 'too_many_rows', 'different_owner'])
-def test_pcp8_h64_swa_has_own_scheduler(setup, case):
+                                  'padded', 'too_many_rows', 'different_owner',
+                                   'few', 'boundary', 'irregular'])
+def test_pcp_h64_swa_has_own_scheduler(setup, case):
     parallel = setup.parallel
     parallel.tensor_parallel_size = 1
-    parallel.prefill_context_parallel_size = 4 if case == 'pcp4' else 8
+    parallel.prefill_context_parallel_size = {'pcp4': 4, 'd_model': 1}.get(case, 8)
     parallel.enable_expert_parallel = case != 'ep_off'
     setup.cuda.current = 0
     cfg = NS(parallel_config=parallel,
-             kv_transfer_config=NS(kv_role='kv_consumer' if case == 'd_model' else 'kv_producer'),
+             kv_transfer_config=None if case == 'ep_off' else NS(
+                 kv_role='kv_consumer' if case == 'd_model' else 'kv_producer'),
              attention_config=NS(hisparse_config={} if case == 'hisparse' else None))
-    setup.namespace.update(get_current_vllm_config=lambda: cfg, custom_ops_enabled=lambda: case != 'master_off',
-                           _flag=lambda name, default: name == 'HCU_HY4_FLASH_PCP_SWA512' and case != 'default')
+    setup.namespace.update(
+        get_current_vllm_config=lambda: cfg,
+        fp8_fusions_enabled=lambda: case != 'master_off',
+        envs=NS(VLLM_BATCH_INVARIANT=case == 'invariant'),
+        _flag=lambda name, default: default and case != 'rollback',
+    )
     dev = Device('cuda', 0)
     owner = WindowProducer(window=511 if case == 'different_owner' else 512, device=dev)
     heads = 32 if case == 'compressed' else 64
-    t = 1025 if case == 'too_many_rows' else 128 if case == 'small' else 1024
+    t = {'too_many_rows': 1025, 'small': 128, 'few': 63,
+         'boundary': 64, 'irregular': 513}.get(case, 1024)
     obj, _, _, _, meta = setup.make(owner, heads)
     if case == 'compressed':
         obj._indexer = NS(topk_indices_buffer=owner.topk_indices_buffer)
@@ -381,26 +390,41 @@ def test_pcp8_h64_swa_has_own_scheduler(setup, case):
     if case == 'padded':
         cache.is_contiguous = lambda: False
     indices = Tensor((1, t, 2048), 'int32', dev)
-    narrow = case in ('valid', 'small')
+    narrow = case in ('valid', 'small', 'ep_off', 'pcp4', 'boundary', 'irregular')
     assert not obj._use_fp8_small_heads(q, cache, indices)
     invoke((obj, q, cache, indices, meta))
     call = setup.provider.calls[-1]
     assert call['indices'].shape[-1] == (512 if narrow else 2048)
-    assert (call['tile_scheduler_metadata'] is not meta.scheduler_metadata) == narrow
+    # The compressed 32-head path also owns a scheduler, with the full K2048.
+    assert (call['tile_scheduler_metadata'] is not meta.scheduler_metadata) == (
+        narrow or case == 'compressed'
+    )
+    assert call['q'].shape[2] == heads
     assert meta.scheduler_metadata.config.topk == 2048
     assert indices.shape[-1] == 2048
 
 
-@pytest.mark.parametrize('case', ['on', 'off', 'swa_only', 'non_contiguous', 'd', 'short_index'])
+@pytest.mark.parametrize('case', ['on', 'off', 'rollback', 'non_contiguous', 'd', 'short_index',
+                                   'invariant', 'pcp4', 'ep_off', 'hisparse'])
 def test_h32_reuses_only_real_head_leaf(setup, case):
     p = setup.parallel
     p.tensor_parallel_size, p.prefill_context_parallel_size, p.enable_expert_parallel = 1, 8, True
+    if case == 'pcp4':
+        p.tensor_parallel_size, p.prefill_context_parallel_size = 2, 4
+    if case == 'ep_off':
+        p.enable_expert_parallel = False
+    if case == 'd':
+        p.prefill_context_parallel_size = 1
+    if case == 'hisparse':
+        setup.attention.hisparse_config = {}
     setup.cuda.current = 0
-    cfg = NS(parallel_config=p, attention_config=setup.attention,
-             kv_transfer_config=NS(kv_role='kv_consumer' if case == 'd' else 'kv_producer'))
-    setup.namespace.update(get_current_vllm_config=lambda: cfg, custom_ops_enabled=lambda: case != 'off',
-                           _flag=lambda name, default: (name == 'HCU_HY4_FLASH_PCP_MLA_H32'
-                                                        and case != 'swa_only'))
+    cfg = NS(parallel_config=p, attention_config=setup.attention, kv_transfer_config=None)
+    setup.namespace.update(
+        get_current_vllm_config=lambda: cfg,
+        fp8_fusions_enabled=lambda: case != 'off',
+        envs=NS(VLLM_BATCH_INVARIANT=case == 'invariant'),
+        _flag=lambda name, default: default and case != 'rollback',
+    )
     dev = Device('cuda', 0)
     owner = NS(topk_indices_buffer=Tensor((8192, 2048), 'int32', dev))
     impl, _, _, _, meta = setup.make(owner, 32)
@@ -413,8 +437,9 @@ def test_h32_reuses_only_real_head_leaf(setup, case):
     assert not impl._use_fp8_small_heads(q, cache, ids)
     out, lse = invoke((impl, q, cache, ids, meta))
     call = setup.provider.calls[-1]
-    assert call['q'].shape[2] == (32 if case == 'on' else 64)
-    assert (call['tile_scheduler_metadata'] is not meta.scheduler_metadata) == (case == 'on')
+    real_heads = case in ('on', 'pcp4', 'ep_off')
+    assert call['q'].shape[2] == (32 if real_heads else 64)
+    assert (call['tile_scheduler_metadata'] is not meta.scheduler_metadata) == real_heads
     assert call['indices'].shape[-1] == width
     assert out.shape == (1, 1024, 32, 512) and lse.shape == (1, 32, 1024)
 
