@@ -13,7 +13,8 @@ import sysconfig
 import tempfile
 
 from base.check_env import check_mqa
-from prepare import HERE, REPO, VARIANTS, OVERLAYS, read, sha
+import gate30
+from prepare import GATE_MODES, HERE, REPO, VARIANTS, OVERLAYS, read, sha
 
 MODEL=Path("hcu_vllm_das/models/hy_v4_flash")
 GOLD={
@@ -35,6 +36,8 @@ def check_src(src,variant):
     expected={**m['unchanged'],**m['overlay']}
     for name in OVERLAYS[variant]:
         expected.update(read(HERE/'overlays'/(name+'.json')))
+    if variant in GATE_MODES:
+        expected[str(gate30.ATTN)] = gate30.TARGET
     for rel,checksum in expected.items():
         if Path(rel).name in ('mqa_rank_adapter.py','mqa_rank_top511.py'):
             continue  # These two qualified binary pins are checked below.
@@ -88,7 +91,7 @@ def materialize(args):
             'c6135fff90740b61345f95f2965aabf73d849ca40e129721c3a4631748eaad0a')
     require(sha(mls)=='958105abd325fd4b9999e21f3a53696de781b1ff3fe70bb29c9875708e9f477a','MLS kernel mismatch')
     prefix='HCU_HY4_FLASH_'
-    dsa_variant='dsa_hot' if args.dsa_hot or args.variant in ('peak29','swa30') else 'dsa_wait4'
+    dsa_variant='dsa_hot' if args.dsa_hot or 'gate29' in OVERLAYS[args.variant] else 'dsa_wait4'
     dsa=resident/dsa_variant/'libhy4_h32_strided.so'
     features=OVERLAYS[args.variant]
     swa_variant='swa_hot' if 'array' in features else 'swa_base'
@@ -118,6 +121,8 @@ def materialize(args):
         require(args.engine_fraction is None, '--engine-fraction is only for ep4host')
     if 'swa30' in features:
         env[prefix+'STEP_WINDOW']='sample'
+    if args.variant in GATE_MODES:
+        env[prefix+'SWA_GATE30']=GATE_MODES[args.variant]
     if 'gate29' in features:
         env[prefix+'GATE29']='1'
         env[prefix+'GATE29_CHECK']='1'

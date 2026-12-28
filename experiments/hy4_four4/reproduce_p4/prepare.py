@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build an isolated, source-checked HY4 Flash PCP4 producer. Does not start a server."""
 import argparse
+import gate30
 import hashlib
 import json
 from pathlib import Path
@@ -28,6 +29,9 @@ OVERLAYS={
     'peak29': (*COMBO, 'dense29', 'gate29'),
     'swa30': (*COMBO, 'dense29', 'gate29', 'swa30'),
 }
+GATE_MODES={'gate30serial':'serial','gate30equal':'equal'}
+for name in GATE_MODES:
+    OVERLAYS[name]=OVERLAYS['peak29']
 VARIANTS=tuple(OVERLAYS)
 
 def sha(p):
@@ -58,6 +62,10 @@ def build(out,variant,source_only):
                     raise ValueError('Unreviewed overlay '+rel)
                 (temp/rel).write_bytes(p.read_bytes())
                 expected[rel]=digest
+        if variant in GATE_MODES:
+            rendered = gate30.render(temp)
+            (temp/gate30.ATTN).write_text(rendered)
+            expected[str(gate30.ATTN)] = gate30.TARGET
         for rel,digest in expected.items():
             p=temp/rel
             if sha(p)!=digest:

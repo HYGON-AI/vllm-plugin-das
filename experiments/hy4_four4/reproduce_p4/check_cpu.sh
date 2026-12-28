@@ -19,6 +19,9 @@ python3 -B "$t/test_gate29_cpu.py"
 python3 -B "$t/test_host_cpu.py"
 ( cd "$t/triton"; python3 -S -B -m unittest -q test_warm29_cpu.py )
 python3 -B "$t/test_swa30_cpu.py"
+cmp "$scratch/gate30serial/hcu_vllm_das/models/hy_v4_flash/attention.py" \
+    "$scratch/gate30equal/hcu_vllm_das/models/hy_v4_flash/attention.py"
+python3 -B "$t/test_gate30_cpu.py" "$scratch/gate30equal"
 for profile in skip29 combo29 joint29 peak29 swa30; do
     python3 -B "$t/skip_meta/test_gate.py" "$scratch/$profile"
 done
