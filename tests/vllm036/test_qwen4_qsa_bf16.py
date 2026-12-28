@@ -68,7 +68,9 @@ def test_bf16_qsa_reader_uses_native_only_on_supported_batches(
 
 
 @pytest.mark.parametrize("arch,expected", [
-    ("gfx936", True), ("gfx938:sramecc+:xnack-", True), ("gfx946", False),
+    ("gfx928", True), ("gfx92a", True), ("gfx936", True),
+    ("gfx938:sramecc+:xnack-", True), ("gfx946", True),
+    ("gfx950", False), ("gfx92a0", False), ("", False),
 ])
 def test_bf16_reader_architecture(monkeypatch, arch, expected):
     from hcu_vllm_das.attention import qwen4_qsa_bf16 as provider

@@ -16,12 +16,11 @@ pytestmark = [
 
 
 def _device_fp8_dtype() -> tuple[str, torch.dtype]:
+    from hcu_adapter.bridges.vllm_capabilities import FP8_KV_DTYPE
+
     arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
-    if arch == "gfx936":
-        return "fp8_e5m2", torch.float8_e5m2
-    if arch == "gfx938":
-        return "fp8_e4m3", torch.float8_e4m3fn
-    raise AssertionError(f"Unsupported HCU architecture for Qwen4 FP8 QSA: {arch}")
+    fmt = FP8_KV_DTYPE[arch]
+    return fmt, {"fp8_e5m2": torch.float8_e5m2, "fp8_e4m3": torch.float8_e4m3fn}[fmt]
 
 
 def _populate_interleaved_kv(

@@ -11,6 +11,7 @@ import torch
 from vllm.models.qwen4_exp.amd import model as _core_model  # noqa: F401
 from vllm.models.qwen4_exp.amd.ops import qsa as ops
 
+from hcu_adapter.bridges.vllm_capabilities import SUPPORTED_HCU_ARCHES
 from hcu_vllm_das.environment import optional_custom_ops_allowed
 
 _MIN_ROWS = 512
@@ -40,7 +41,7 @@ def _supports_reader(device):
     if device.type != "cuda":
         return False
     properties = torch.cuda.get_device_properties(device)
-    return getattr(properties, "gcnArchName", "").split(":")[0] in ("gfx936", "gfx938")
+    return getattr(properties, "gcnArchName", "").split(":")[0] in SUPPORTED_HCU_ARCHES
 
 
 def install():
