@@ -32,6 +32,8 @@ OVERLAYS={
 GATE_MODES={'gate30serial':'serial','gate30equal':'equal'}
 for name in GATE_MODES:
     OVERLAYS[name]=OVERLAYS['peak29']
+GATE_MODES['gate30host']='equal'
+OVERLAYS['gate30host']=(*OVERLAYS['gate30equal'],'ep4_host')
 VARIANTS=tuple(OVERLAYS)
 
 def sha(p):

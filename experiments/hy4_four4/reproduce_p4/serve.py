@@ -111,14 +111,14 @@ def materialize(args):
         env[prefix+'DENSE_V2_CHECK']='1'
     if 'ep4_host' in features:
         require(args.engine_fraction is not None and 0.0 < args.engine_fraction < 1.0,
-                'For ep4host, set --engine-fraction explicitly for the local hardware')
-        require(not args.dsa_hot, 'ep4host was tested with the joint29 DSA path')
+                'For EP4 pinned tables, set --engine-fraction explicitly for the local hardware')
+        require(not args.dsa_hot, 'Pinned table experiments select the DSA kernel via their base variant')
         env[prefix+'EP4_PINNED_ENGRAM']='1'
         idx=argv.index('--gpu-memory-utilization')+1
         require(argv[idx]=='0.86','Unexpected base GPU utilization')
         argv[idx]=str(args.engine_fraction)
     else:
-        require(args.engine_fraction is None, '--engine-fraction is only for ep4host')
+        require(args.engine_fraction is None, '--engine-fraction requires EP4 pinned tables')
     if 'swa30' in features:
         env[prefix+'STEP_WINDOW']='sample'
     if args.variant in GATE_MODES:

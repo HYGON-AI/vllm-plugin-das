@@ -24,6 +24,20 @@ python3 -B "$t/test_swa30_cpu.py"
 cmp "$scratch/gate30serial/hcu_vllm_das/models/hy_v4_flash/attention.py" \
     "$scratch/gate30equal/hcu_vllm_das/models/hy_v4_flash/attention.py"
 python3 -B "$t/test_gate30_cpu.py" "$scratch/gate30equal"
+python3 -B "$t/test_gate30_cpu.py" "$scratch/gate30host"
+python3 -B - "$scratch" "$t" <<'PYTEST'
+from pathlib import Path
+import json, sys, hashlib
+scratch, tools = map(Path, sys.argv[1:])
+def files(variant):
+    root=scratch/variant
+    return {str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in root.rglob("*.py")}
+expected=files('gate30equal')
+delta=json.loads((tools/'overlays/ep4_host.json').read_text())
+assert len(delta)==2 and all(expected[k]!=v for k,v in delta.items())
+assert files('gate30host')=={**expected,**delta}
+PYTEST
 for profile in skip29 combo29 joint29 peak29 swa30; do
     python3 -B "$t/skip_meta/test_gate.py" "$scratch/$profile"
 done
