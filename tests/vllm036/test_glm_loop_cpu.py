@@ -55,16 +55,24 @@ def test_glm_render_detects_patch_reordering_and_wrong_placeholder():
     pixels = torch.arange(12).view(4, 3).bfloat16()
     payload = {"image_grid_thw": field(grid), "pixel_values": field(pixels)}
     encoded = base64.b64encode(msgspec.msgpack.encode(payload)).decode()
-    slot = {"length": 1, "is_embed": [True]}
-    reply = {"features": {"kwargs_data": {"image": [encoded]},
+    slot = {"offset": 1, "length": 1, "is_embed": [True]}
+    reply = {"token_ids": [10, 42, 11],
+             "features": {"kwargs_data": {"image": [encoded]},
                           "mm_placeholders": {"image": [slot]}}}
     ref = {"image_grid_thw": grid[None, :], "pixel_values": pixels}
-    assert compare(reply, ref) == 1
+    assert compare(reply, ref, image_token_id=42) == 1
     with pytest.raises(AssertionError):
-        compare(reply, {**ref, "pixel_values": pixels.flip(0)})
-    slot["is_embed"] = [False]
-    with pytest.raises(ValueError, match="placeholder"):
-        compare(reply, ref)
+        compare(reply, {**ref, "pixel_values": pixels.flip(0)}, image_token_id=42)
+    for ids in ([10, 11], [10, 41, 11], [42, 42, 11], [10, 42, 11, 42]):
+        with pytest.raises(ValueError, match="placeholder"):
+            compare({**reply, "token_ids": ids}, ref, image_token_id=42)
+    for field, wrong in (("offset", -1), ("offset", True), ("offset", 2),
+                         ("length", True), ("is_embed", [False]), ("is_embed", [1])):
+        previous = slot[field]
+        slot[field] = wrong
+        with pytest.raises(ValueError, match="placeholder"):
+            compare(reply, ref, image_token_id=42)
+        slot[field] = previous
 
 
 def text_config(cycles=2):
@@ -181,3 +189,24 @@ def test_local_mla_respects_master_and_native_metadata(monkeypatch):
     parallel.prefill_context_parallel_size = 1
     with pytest.raises(ValueError, match="BF16"):
         local_sparse_provider(cfg)
+
+
+def test_glm_loop_hcu_banks_use_actual_page_stride(monkeypatch):
+    """A padded cache has more physical rows per page than its logical block size."""
+    from hcu_vllm_das.models.glm_loop.hcu import banks
+
+    seen = []
+
+    def convert(requests, table, ids, **kwargs):
+        seen.append(kwargs["BLOCK_STRIDE_ROWS"])
+        return ids, torch.ones(ids.shape[0], dtype=torch.int32)
+
+    monkeypatch.setattr(banks, "convert_logical_to_global_index", convert)
+    monkeypatch.setattr(banks, "_compact_dcp_indices", lambda ids, counts: (counts, ids))
+    impl = banks.SparseBanks(NS())
+    meta = NS(block_size=64, req_id_per_token=torch.zeros(1), block_table=torch.zeros(1, 2))
+    for width, stride in ((2048, 2), (128, 3)):
+        kv = torch.empty(3 * stride, 64, 576, dtype=torch.bfloat16)[::stride]
+        impl.build_sparse_bank_csr(impl.prepare_sparse_bank(width), kv,
+                                   torch.zeros(1, width, dtype=torch.int32), meta)
+    assert seen == [128, 192]

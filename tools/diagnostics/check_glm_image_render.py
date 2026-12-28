@@ -22,7 +22,7 @@ def tensor(item, name, dtype, shape):
     return torch.frombuffer(bytearray(raw.data), dtype=dtype).reshape(shape)
 
 
-def compare(reply, reference):
+def compare(reply, reference, *, image_token_id):
     features = reply["features"]
     encoded, = features["kwargs_data"]["image"]
     item = msgspec.msgpack.decode(base64.b64decode(encoded, validate=True))
@@ -32,9 +32,17 @@ def compare(reply, reference):
     pixels = tensor(item, "pixel_values", torch.bfloat16, expected.shape)
     placeholder, = features["mm_placeholders"]["image"]
     # GLM merges each 2x2 patch group into one image token.
-    length = placeholder["length"]
-    if length * 4 != expected.shape[0] or placeholder["is_embed"] != [True] * length:
+    length, offset = placeholder["length"], placeholder["offset"]
+    mask = placeholder["is_embed"]
+    tokens = reply["token_ids"]
+    if (type(length) is not int or length <= 0 or length * 4 != expected.shape[0]
+            or type(offset) is not int or offset < 0 or offset + length > len(tokens)
+            or len(mask) != length or not all(bit is True for bit in mask)):
         raise ValueError("image placeholder does not cover the merged grid")
+    # Correct pixels are not sufficient if the engine replaces a text token.
+    positions = [i for i, token in enumerate(tokens) if token == image_token_id]
+    if positions != list(range(offset, offset + length)):
+        raise ValueError("image placeholder does not match the prompt token positions")
     torch.testing.assert_close(pixels, expected, rtol=0, atol=0)
     return length
 
@@ -61,19 +69,28 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
+    cfg = json.loads((Path(args.model) / "config.json").read_text(encoding="utf-8"))
+    image_token_id = cfg["image_token_id"]
+    if type(image_token_id) is not int or image_token_id < 0:
+        raise ValueError("invalid image_token_id in checkpoint")
     processor = Glm5NextImageProcessor.from_pretrained(
         Path(args.model), local_files_only=True)
-    for size in (224, 448):
+    for width, height in ((224, 224), (448, 448), (448, 224), (224, 448), (896, 896)):
         for label, color in (("blue", "#0000ff"), ("red", "#ff0000"),
                              ("green", "#00ff00"), ("pattern", "#0000ff")):
-            image = Image.new("RGB", (size, size), color)
+            image = Image.new("RGB", (width, height), color)
             if label == "pattern":
                 # Off-grid edges reveal wrong patch order hidden by solid colors.
-                image.paste("#ff0000", (5, 17, size // 2, size - 1))
-                image.paste("#00ff00", (size // 2, 11, size - 2, size // 3))
+                image.paste("#ff0000", (5, 17, width // 2, height - 1))
+                image.paste("#00ff00", (width // 2, 11, width - 2, height // 3))
             expected = processor(images=[image], return_tensors="pt")
-            length = compare(render(args.model, args.port, image), expected)
-            print(json.dumps(dict(size=size, fixture=label, image_tokens=length,
+            reply = render(args.model, args.port, image)
+            length = compare(reply, expected, image_token_id=image_token_id)
+            offset = reply["features"]["mm_placeholders"]["image"][0]["offset"]
+            print(json.dumps(dict(size=width if width == height else None,
+                                  width=width, height=height, fixture=label,
+                                  image_tokens=length, offset=offset,
+                                  grid=expected["image_grid_thw"][0].tolist(),
                                   bf16_equal=True)), flush=True)
 
 
