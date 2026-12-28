@@ -23,7 +23,10 @@ the master switch, default graph and long prompts on the installed packages.
   A packed target can carry either INT8 or packed INT4 draft experts.
 - Resolve single-decoder aliases through Core CT matching for every expert and
   projection. Preserve ignored and explicitly mapped layers. Keep the mapping
-  local to the draft and check the custom-op switch.
+  local to the draft and check the custom-op switch. Use Core's matched target
+  name to distinguish explicit expert rules from an inferred class fallback.
+  Test exact, regex and class targets sharing the same scheme object as
+  `Linear`, including a draft copied after Core added the class fallback.
 - For a BF16 Core indexer without a native scale, verify the INT8 row pairs
   before grouping by child. Exercise scale-first, weight-first, intervening
   modules and reload. Compare dequantized values against a high precision

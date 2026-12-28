@@ -13,6 +13,10 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_int8 import (  # noqa: E501
     CompressedTensorsW8A8Int8MoEMethod,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+    find_matched_target,
+    should_ignore_layer,
+)
 
 from .ct_w4a8_schema import schema_matches
 from .ct_w4a8_weights import PackedCTParameters
@@ -98,13 +102,20 @@ class ChannelW4A8Config(CompressedTensorsConfig):
                 if name in self.ignore and mapped[0] not in self.ignore:
                     self.ignore.append(mapped[0])
 
+    def _add_fused_moe_to_target_scheme_map(self):
+        # Core adds a class fallback for Linear. An explicit RoutedExperts
+        # target can share the very same scheme, including after deepcopy.
+        missing = "RoutedExperts" not in self.target_scheme_map
+        super()._add_fused_moe_to_target_scheme_map()
+        if missing:
+            self._experts_from_linear = "RoutedExperts" in self.target_scheme_map
+
     def _draft_expert_scheme(self, layer, prefix):
         """Resolve a single decoder group without overriding native layer rules."""
         index = getattr(self, "_draft_index", None)
         if index is None or not ("." + prefix).endswith(f".model.layers.{index}.mlp.experts"):
             return None
-        fallback = self.target_scheme_map.get("Linear")
-        if fallback is None or self.target_scheme_map.get("RoutedExperts") is not fallback:
+        if not getattr(self, "_experts_from_linear", False):
             return None
         projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
                        layer.ckpt_down_proj_name)
@@ -112,8 +123,14 @@ class ChannelW4A8Config(CompressedTensorsConfig):
         for expert in range(layer.moe_config.num_logical_experts):
             for proj in projections:
                 suffix = f"{expert}.{proj}"
-                native = self.get_scheme_dict(layer, f"{prefix}.{suffix}")
-                if native is not fallback:
+                name = f"{prefix}.{suffix}"
+                if should_ignore_layer(name, self.ignore, self.packed_modules_mapping):
+                    return None
+                target = find_matched_target(
+                    layer_name=name, module=layer, targets=self.target_scheme_map.keys(),
+                    fused_mapping=self.packed_modules_mapping,
+                )
+                if target != "RoutedExperts":
                     return None
                 alias = self.get_scheme_dict(layer, f"model.decoder.mlp.experts.{suffix}")
                 if not _channel_int4(alias) or (first is not None and alias != first):

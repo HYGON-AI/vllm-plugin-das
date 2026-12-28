@@ -97,7 +97,8 @@ def test_ct_head_explicit_wrapped_scheme_has_priority():
 
 
 @pytest.mark.parametrize("variant", [
-    "decoder", "plain", "partial", "ignored", "native", "disabled", "multi",
+    "decoder", "inherited", "plain", "partial", "ignored", "native",
+    "shared-exact", "shared-regex", "shared-class", "disabled", "multi",
 ])
 def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant):
     from hcu_vllm_das import environment
@@ -123,6 +124,15 @@ def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant):
         quant.ignore = [prefix + ".1.down_proj"]
     if variant == "native":
         quant.target_scheme_map[prefix + ".1.up_proj"] = dict(native)
+    if variant == "shared-exact":
+        quant.target_scheme_map[prefix + ".1.up_proj"] = native
+    if variant == "shared-regex":
+        quant.target_scheme_map[r"re:^model\.layers\.78\.mlp\.experts\.1\.down_proj$"] = native
+    if variant == "shared-class":
+        quant.target_scheme_map["RoutedExperts"] = native
+    if variant == "inherited":
+        quant._add_fused_moe_to_target_scheme_map()
+    before = dict(quant.target_scheme_map)
     hf = SimpleNamespace(num_hidden_layers=78, num_nextn_predict_layers=2 if variant == "multi" else 1)
     cfg = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf), quant_config=quant)
     draft = provider.single_decoder_config(cfg)
@@ -137,9 +147,9 @@ def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant):
     layer.ckpt_up_proj_name = "up_proj"
     layer.ckpt_down_proj_name = "down_proj"
     draft.quant_config._add_fused_moe_to_target_scheme_map()
-    assert "RoutedExperts" not in quant.target_scheme_map
+    assert quant.target_scheme_map == before
     resolve = draft.quant_config._draft_expert_scheme
-    assert resolve(layer, prefix) == (packed if variant == "decoder" else None)
+    assert resolve(layer, prefix) == (packed if variant in ("decoder", "inherited") else None)
     assert resolve(layer, prefix.replace("78", "77")) is None
 
 
