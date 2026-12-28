@@ -111,6 +111,19 @@ class HYV4FlashVLForConditionalGeneration(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         validate_runtime(vllm_config)
         super().__init__()
+        # N1 selects the NUMA node of a PCP worker. TP1 has no PCP group.
+        import os
+        parallel = vllm_config.parallel_config
+        standalone = (
+            parallel.world_size == parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and not parallel.enable_expert_parallel
+            and vllm_config.kv_transfer_config is None
+            and os.getenv("HY4_P_N1", "0") == "0"
+        )
+        if not standalone:
+            from .p_local import bind as bind_main
+            bind_main(vllm_config)
         self.model_config = vllm_config.model_config
         self.config = vllm_config.model_config.hf_config
         self.multimodal_config = vllm_config.model_config.get_multimodal_config()

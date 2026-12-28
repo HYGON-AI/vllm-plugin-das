@@ -1,5 +1,6 @@
 """Actual leaf/constructor with explicit control doubles, never GPU numerics."""
 import ast
+import os
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import sys
@@ -153,7 +154,7 @@ def setup(monkeypatch):
     monkeypatch.setitem(sys.modules, 'lightop.kvcache', None)
     # Use the actual PCP admission check in the isolated control package.
     # The TP4 configuration below has no PCP opt-in.
-    for dependency in ('fullgraph_runner', 'pcp_runtime'):
+    for dependency in ('fullgraph_runner', 'pcp_runtime', 'indexpool_dynamic_gate'):
         name = package + '.' + dependency
         spec = spec_from_file_location(name, source.with_name(dependency + '.py'))
         module = module_from_spec(spec)
@@ -168,6 +169,8 @@ def setup(monkeypatch):
                   decode_context_parallel_size=1)
     attention = NS(hisparse_config=None)
     namespace = {'fp8_fusions_enabled':lambda:False, '__package__':package, 'CoreSinkImpl':Core, 'torch':NS(cuda=cuda,device=Device,bfloat16='bfloat16',uint8='uint8',int32='int32'), 'F':NS(pad=pad), 'get_current_vllm_config':lambda:NS(parallel_config=parallel,attention_config=attention), 'get_flashmla_ops':lambda:provider, 'is_hcu_platform':lambda:True}
+    namespace['small_producer'] = sys.modules[package + '.indexpool_dynamic_gate'].small_producer
+    namespace['os'] = os
     module = ast.Module(body=[ast.ImportFrom(module='__future__',names=[ast.alias(name='annotations')],level=0),node],type_ignores=[])
     exec(compile(ast.fix_missing_locations(module),str(source)+'::<actual-class-control-test>','exec'),namespace)
     cls = namespace['FlashSparseImpl']
@@ -204,7 +207,8 @@ def test_only_window_metadata_forces_fp8_mixed_on_hisparse():
             self._hcu_pcp_bf16_prefill = False
             self.fp8_use_mixed_batch = False
 
-    ns = {'CompactPrefillMetadataBuilder':CoreBuilder, 'is_hcu_platform':lambda:False,
+    import os
+    ns = {'os':os, 'CompactPrefillMetadataBuilder':CoreBuilder, 'is_hcu_platform':lambda:False,
           'AttentionCGSupport':NS(UNIFORM_BATCH=object())}
     exec(compile(ast.Module(body=builders,type_ignores=[]),str(source),'exec'),ns)
     sparse, window = (ns[name] for name in ('FlashSparseMetadataBuilder','FlashSWAMetadataBuilder'))

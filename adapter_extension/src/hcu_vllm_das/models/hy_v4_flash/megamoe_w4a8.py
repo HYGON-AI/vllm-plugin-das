@@ -15,6 +15,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExper
 from ...moe.dsv41_w4a8_megamoe import (
     HcuDSV41W4A8MegaMoEMethod, W4A8MegaExperts, _W4A8MegaTile, stage_ct_w4a8,
 )
+from . import mls_specialization
 from .deepep_ht_runtime import validate_moe
 from .megamoe_runtime import BACKEND, selected_backend, validate_provider
 from .w4a8 import HYV4FlashW4A8Config
@@ -55,6 +56,7 @@ class _FlashW4A8Staging:
         self.mls = getattr(self.buffer, '_w4a8_mls', None) is not None
         if os.environ.get('DG_W4A8_MLS') == '1' and not self.mls:
             raise RuntimeError('Flash requested MLS but got a legacy workspace')
+        self._mls_spec = None
         # MLS requires a paired prepare even when a rank has no tokens.
         self.stage_empty = self.mls
         if self.mls:
@@ -65,6 +67,11 @@ class _FlashW4A8Staging:
             if a.ndim != 5 or b.ndim != 5:
                 raise RuntimeError('Unexpected MLS weights')
             self.l1, self.l2 = (a, sa), (b, sb)
+            spec, reason = mls_specialization.bind(self)
+            if spec is not None:
+                self._mls_spec = spec
+            elif reason is not None:
+                mls_specialization.warn_once(reason)
 
     def run(self, output, x, ids, weights):
         with _retirement_scope(self.buffer, output, x, ids, weights):
@@ -88,6 +95,11 @@ class _FlashW4A8Staging:
             if retirement is not None and output.shape[0] == 0:
                 # Empty ranks and the short-buffer warmup still join the collective.
                 retirement.begin()
+            if self._mls_spec is not None:
+                if mls_specialization.launch(
+                        self._mls_spec, output, self.buffer._w4a8_mls,
+                        self.quant_config.gemm1_clamp_limit):
+                    return
             return super().launch(output)
 
 
@@ -111,19 +123,6 @@ class FlashMegaMoEConfig(HYV4FlashW4A8Config):
                                  layer.moe_config, prefix, self._runtime_config)
 
 
-def flash_p16_capacity(capacity, pcp, ep):
-    # Bound only the MegaMoE tile. W4A8MegaExperts.run splits the common
-    # PCP descriptor and still dispatches an empty tile on shorter ranks.
-    opt = os.getenv('HCU_HY4_FLASH_MLS_TILE64', '0')
-    if opt == '0':
-        return capacity
-    if (opt != '1' or os.getenv('DG_W4A8_MLS') != '1'
-            or os.getenv('W4A8_HANG_FIX') != '0' or (pcp, ep) != (16, 16)
-            or os.getenv('DG_MEGA_PEER_MEMORY') != 'ipc' or capacity < 64):
-        raise ValueError('MLS tile64 requires EP16 PCP16 IPC and no legacy workspace')
-    return 64
-
-
 class FlashMegaMoEMethod(HcuDSV41W4A8MegaMoEMethod):
     supports_static_eplb = False
     supports_swa_bounded_replay = False
@@ -143,23 +142,32 @@ class FlashMegaMoEMethod(HcuDSV41W4A8MegaMoEMethod):
         if offload is not None and (offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size):
             raise ValueError('Flash MegaMoE does not admit routed expert weight offloading')
         self._config = config
+        from .mls_weight_storage import requested as weight_alias_requested
+        self._mls_alias_requested = weight_alias_requested(config)
+        self._mls_weight_guard = None
         self.hang_fix = os.environ.get('W4A8_HANG_FIX', '0') == '1'
         if os.environ.get('DG_W4A8_MLS') == '1':
             # A single workspace serves short and long tiles with the same 5D weights.
             self.short_capacity = 0
         self.buffer_capacity = self._buffer_capacity(config, moe)
         self.buffer_capacity = (self.buffer_capacity + 3) // 4 * 4
-        self.buffer_capacity = flash_p16_capacity(
-            self.buffer_capacity, moe.pcp_size, moe.ep_size)
         self.weight_quant, self.input_quant = weight_quant, input_quant
         self._prefix = prefix
         self._processed = False
         self._failure = None
-        self.mega = validate_provider()
+        self.mega = validate_provider(config, self.buffer_capacity)
         self.experts_cls = FlashW4A8MegaExperts
         self._graph_output = None
         sizes = config.compilation_config.cudagraph_capture_sizes
-        if not sizes or any(type(size) is not int or size <= 0 for size in sizes):
+        eager_diagnostic = (
+            os.environ.get("HCU_FLASH_PCP_EAGER_DIAGNOSTIC") == "1"
+            and config.model_config.enforce_eager is True
+            and config.compilation_config.mode.name == "NONE"
+            and config.compilation_config.cudagraph_mode.name == "NONE"
+        )
+        if not sizes and eager_diagnostic:
+            sizes = [0]
+        if not sizes or any(type(size) is not int or size < (0 if eager_diagnostic else 1) for size in sizes):
             raise ValueError('Flash MegaMoE requires explicit positive capture sizes')
         self._graph_output_capacity = max(sizes)
         if self._graph_output_capacity > moe.max_num_tokens:
@@ -174,12 +182,18 @@ class FlashMegaMoEMethod(HcuDSV41W4A8MegaMoEMethod):
             ep.barrier()
             ep._hcu_flash_megamoe_weights_loaded = True
         super()._process_weights(layer)
+        if self._mls_alias_requested:
+            from .mls_weight_storage import bind
+            bind(self, layer)
         self._graph_output = torch.empty(
             (self._graph_output_capacity, self.moe.hidden_dim),
             dtype=self.moe.in_dtype, device=layer.w13_weight_packed.device,
         )
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
+        if self._mls_weight_guard is not None:
+            from .mls_weight_storage import verify
+            verify(self, layer)
         if shared_experts is not None:
             raise ValueError('Flash MegaMoE shared experts must remain outside the routed executor')
         result = super().apply(layer, x, topk_weights, topk_ids,

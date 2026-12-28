@@ -155,7 +155,11 @@ def bind_native_fused_router(router, quant_config):
     topology = (p.tensor_parallel_size, p.pipeline_parallel_size, p.data_parallel_size,
                 p.prefill_context_parallel_size, p.decode_context_parallel_size)
     extra = cfg.additional_config or {}
-    if (extra.get('hyv4_flash_single_group', False) is True and topology == (1, 1, 1, 16, 1)
+    from .indexpool_dynamic_gate import small_producer
+
+    pcp_size = p.prefill_context_parallel_size if small_producer(cfg) else 16
+    if (extra.get('hyv4_flash_single_group', False) is True
+            and topology == (1, 1, 1, pcp_size, 1)
             and p.enable_expert_parallel and not p.enable_elastic_ep
             and p.all2all_backend == 'deepep_high_throughput'
             and cfg.model_config.hf_text_config.model_type == 'hy_v4_flash'
@@ -167,14 +171,15 @@ def bind_native_fused_router(router, quant_config):
 
         from .megamoe_w4a8 import FlashMegaMoEConfig
 
-        if (isinstance(quant_config, FlashMegaMoEConfig) and get_ep_group().world_size == 16
+        if (isinstance(quant_config, FlashMegaMoEConfig) and get_ep_group().world_size == pcp_size
                 and router.e_score_correction_bias is not None
                 and router._compute_routing.__func__ is GroupedTopKRouter._compute_routing
                 and not rocm_aiter_ops.is_fused_moe_enabled()):
             router._hcu_flash_single_group = _compiled_single_group()
             router._compute_routing = MethodType(_compute_single_group, router)
             init_logger(__name__).info_once(
-                "Flash PCP16/EP16 MegaMoE single-group routing enabled: E=512 topk=16")
+                "Flash PCP%d/EP%d MegaMoE single-group routing enabled: E=512 topk=16",
+                pcp_size, pcp_size)
         return
     native_ll = (
         os.environ.get('HCU_HY4_FLASH_NATIVE_LL_OPTIMIZATIONS') == '1'

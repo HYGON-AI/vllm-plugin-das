@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from itertools import accumulate
 from pathlib import Path
+from types import SimpleNamespace as NS
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "adapter_extension/src"))
@@ -22,13 +23,63 @@ class FlashCalibration(unittest.TestCase):
         self.root = Path(temp.name)
         self.output = self.root / "map.json"
 
-    def write_inputs(self, role):
-        for rank in range(16):
+    def write_inputs(self, role, ep_size=16):
+        for rank in range(ep_size):
             # Include one idle source. Other ranks route only to experts 0..31.
             counts = [[(rank * layer if e < 32 else 0) for e in range(512)]
                       for layer in range(1, 42)]
             doc = dict(role=role, model_type="hy_v4_flash", rank=rank, counts=counts)
-            (self.root / f"worker{15-rank}.json").write_text(json.dumps(doc))
+            (self.root / f"worker{ep_size-1-rank}.json").write_text(json.dumps(doc))
+
+    def test_p_ep8_calibration_and_scope(self):
+        self.write_inputs("p", 8)
+        cmd = [sys.executable, "-IB", str(HERE / "calibrate_hyv4_flash_static.py"),
+               "--input-dir", str(self.root), "--role", "p", "--ep-size", "8",
+               "--output", str(self.output)]
+        result = json.loads(subprocess.check_output(cmd, text=True))
+        doc = json.loads(self.output.read_text())
+        self.assertEqual(result["ep_size"], doc["ep_size"])
+        self.assertEqual(doc["ep_size"], 8)
+        self.assertEqual(len(doc["physical_to_logical_map"]), 41)
+        self.assertTrue(all(sorted(row) == list(range(512))
+                            for row in doc["physical_to_logical_map"]))
+        self.assertEqual(len(json.loads(Path(result["summary"]).read_text())["sources"]), 8)
+        p = NS(tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1,
+               prefill_context_parallel_size=8, enable_eplb=False,
+               enable_expert_parallel=True, enable_ep_weight_filter=False,
+               eplb_config=NS(num_redundant_experts=0), expert_placement_strategy="linear",
+               all2all_backend="deepep_high_throughput")
+        cfg = NS(additional_config={flash_static.KEY: dict(role="p",
+                  expert_map_path=str(self.output), sha256=result["sha256"])},
+                  model_config=NS(quantization="compressed-tensors",
+                      hf_text_config=NS(model_type="hy_v4_flash", n_routed_experts=512,
+                                        num_hidden_layers=42, num_experts_per_tok=16)),
+                  parallel_config=p, kv_transfer_config=NS(kv_role="kv_producer"),
+                  kernel_config=NS(moe_backend="deep_gemm_mega_moe"))
+        self.assertEqual(len(flash_static.placement_for(cfg, 1)), 512)
+        with self.assertRaises(ValueError):
+            flash_static._read_map(self.output, result["sha256"], "p", 16)
+        cfg.additional_config["hy4_flash_supernode16"] = True
+        with self.assertRaises(ValueError):
+            flash_static.validate_static(cfg)
+        cmd[cmd.index("--role") + 1] = "d"
+        with self.assertRaises(subprocess.CalledProcessError):
+            subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
+
+    def test_p16_routes_can_produce_ep8_estimated_map(self):
+        self.write_inputs("p", 16)
+        cmd = [sys.executable, "-IB", str(HERE / "calibrate_hyv4_flash_static.py"),
+               "--input-dir", str(self.root), "--role", "p", "--ep-size", "8",
+               "--source-ep-size", "16", "--output", str(self.output)]
+        result = json.loads(subprocess.check_output(cmd, text=True))
+        summary = json.loads(Path(result["summary"]).read_text())
+        self.assertEqual((result["source_ep_size"], result["ep_size"]), (16, 8))
+        self.assertEqual((summary["source_ep_size"], summary["ep_size"]), (16, 8))
+        self.assertTrue(summary["cross_topology_estimate"])
+        self.assertEqual(len(summary["sources"]), 16)
+        self.assertEqual(json.loads(self.output.read_text())["ep_size"], 8)
+        self.assertEqual(len(flash_static._read_map(
+            self.output, result["sha256"], "p", 8)), 41)
 
     def test_cli_each_role_and_replay(self):
         for role in ("p", "d"):

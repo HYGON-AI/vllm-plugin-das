@@ -8,6 +8,21 @@ This admits an experiment; it does not establish model correctness or speed.
 import os
 
 
+def bf16_prefill_requested(*, window_owned):
+    """Select a PCP prefill leaf by layer ownership, independently of heads.
+
+    The original experiment keeps its all-layer default. A scoped experiment
+    can keep DSA on paged FP8 while using BF16 prefill for window-owned SWA,
+    without changing stored KV precision or the decode path.
+    """
+    if os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PCP_BF16_PREFILL") != "1":
+        return False
+    scope = os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PCP_BF16_SCOPE", "all")
+    if scope not in ("all", "swa", "dsa"):
+        raise ValueError("BF16 PCP prefill scope must be all, swa or dsa")
+    return scope == "all" or (scope == "swa") == bool(window_owned)
+
+
 _PLANNER_ABI = {
     "vllm.v1.worker.utils": "51b204a4c888c97df8c540e71cf92880fb3e52345c39d3a533a82020144a4ef4",
 }

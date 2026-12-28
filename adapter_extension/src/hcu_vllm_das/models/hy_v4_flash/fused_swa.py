@@ -15,6 +15,7 @@ _COUNTS = ("num_segments", "num_actual_tokens")
 def _fill_window_indices(
     output, starts, seq_lens, num_segments, num_actual_tokens,
     WINDOW: tl.constexpr, WIDTH: tl.constexpr,
+    origins=None, HAS_ORIGINS: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     # searchsorted(starts[1:], row, right=True) also skips empty segments.
@@ -36,10 +37,13 @@ def _fill_window_indices(
     column = tl.arange(0, WIDTH)
     index = logical - WINDOW + 1 + column
     valid = live & (logical >= 0) & (column < WINDOW) & (index >= 0)
+    if HAS_ORIGINS:
+        origin = tl.load(origins + request, live, 0)
+        index -= origin
     tl.store(output + row * WIDTH + column, tl.where(valid, index, -1))
 
 
-def try_fill_window_indices(output, starts, seq_lens, num_actual_tokens, window):
+def try_fill_window_indices(output, starts, seq_lens, num_actual_tokens, window, *, origins=None):
     """Return False before writing anything if the metadata layout differs."""
     if (window != 512 or output.ndim != 2 or output.shape[1] != 2048
             or output.dtype != torch.int32 or not output.is_contiguous()
@@ -49,9 +53,14 @@ def try_fill_window_indices(output, starts, seq_lens, num_actual_tokens, window)
             or not starts.is_contiguous() or not seq_lens.is_contiguous()
             or starts.numel() < 2 or seq_lens.numel() < starts.numel() - 1):
         return False
+    if origins is not None and (origins.shape != (starts.numel() - 1,)
+            or origins.device != output.device or origins.dtype != torch.int32
+            or not origins.is_contiguous()):
+        return False
     if output.shape[0]:
         _fill_window_indices[(output.shape[0],)](
             output, starts, seq_lens, starts.numel() - 1, num_actual_tokens,
             WINDOW=window, WIDTH=output.shape[1],
+            origins=origins, HAS_ORIGINS=origins is not None,
         )
     return True

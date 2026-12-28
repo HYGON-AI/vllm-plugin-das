@@ -6,6 +6,8 @@ from types import MethodType
 
 import numpy as np
 
+from .indexpool_dynamic_gate import small_producer
+
 
 def _packed_or_original(ids):
     # Only large lists need acceleration. On CPython an unsigned array packs a
@@ -140,7 +142,9 @@ def _bind_prefill(context):
     p = config.parallel_config
     if (type(runner) is not GPUModelRunner or not config.use_v2_model_runner
             or config.model_config.hf_text_config.model_type != 'hy_v4_flash'
-            or p.prefill_context_parallel_size != 16 or p.data_parallel_size != 1
+            or not (p.prefill_context_parallel_size == 16
+                    or small_producer(config))
+            or p.data_parallel_size != 1
             or p.tensor_parallel_size != 1 or not p.enable_expert_parallel):
         return
     if os.environ.get('HCU_HY4_FLASH_P_PACKED_IDS') == 'chunks':
@@ -162,6 +166,6 @@ def prepare_prefill(config):
     from ...environment import custom_ops_enabled
     from .supernode16 import enabled
 
-    if custom_ops_enabled() and enabled(config):
+    if custom_ops_enabled() and (enabled(config) or small_producer(config)):
         require_post_model_load(config)
         register_post_model_load('hy4-flash-prefill-packed-ids', _bind_prefill)

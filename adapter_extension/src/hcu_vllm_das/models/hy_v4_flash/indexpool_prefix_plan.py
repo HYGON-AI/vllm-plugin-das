@@ -101,7 +101,7 @@ def _host_fields(bad, sizes, pages, shared, differs):
             [not x for x in values[1+3*n:]])
 
 
-def score_plan(api, q, cache, weights, upper, width, chunk, select, plan):
+def score_plan(api, q, cache, weights, upper, width, chunk, select, plan, *, select_into=None):
     metadata, score = api
     raw = cache.as_strided((cache.shape[0], 8448), (cache.stride(0), 1))
     groups = upper.new_full((upper.numel(), 511), -1)
@@ -118,7 +118,9 @@ def score_plan(api, q, cache, weights, upper, width, chunk, select, plan):
                                width, is_prefill=True)
                 if logits.shape != (lens.shape[0], width) or logits.dtype != torch.float32:
                     raise ValueError("unexpected DeepGEMM MQA output")
-                groups[sl].copy_(select(logits, bounds, 511))
+                destination = groups[sl]
+                if select_into is None or not select_into(logits, bounds, 511, destination):
+                    destination.copy_(select(logits, bounds, 511))
                 calls += 1
                 del logits
         del packed
