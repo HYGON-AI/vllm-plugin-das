@@ -74,10 +74,10 @@ def test_ep_trims_then_pads_and_shared_branch_is_local(monkeypatch):
         ("auto", True, 8, "gfx938", 256, True, True, (False, "ep8_264_slots_required")),
         ("auto", True, 8, "gfx936", 264, True, True, (False, "gfx938_required")),
         ("auto", True, 8, "gfx938", 264, False, True, (False, "08_placement_required")),
-        ("auto", True, 8, "gfx938", 264, True, False, (False, "route_symbol_missing")),
+        ("auto", True, 8, "gfx938", 264, True, False, RuntimeError),
         ("0", True, 8, "gfx938", 264, True, True, (False, "explicit_off")),
         ("1", True, 8, "gfx938", 264, False, True, (True, "explicit_on")),
-        ("1", True, 8, "gfx938", 264, True, False, ValueError),
+        ("1", True, 8, "gfx938", 264, True, False, RuntimeError),
     ],
 )
 def test_c4_ep_schedule(
@@ -102,59 +102,47 @@ def test_c4_ep_schedule(
     monkeypatch.setattr(
         torch.cuda, "get_device_properties", lambda _: SimpleNamespace(gcnArchName=arch)
     )
-    read_library = Mock(
-        return_value=SimpleNamespace(
-            **({"glm54_select_route": object()} if symbol else {})
-        )
-    )
+    read_library = Mock()
+    if not symbol:
+        read_library.side_effect = RuntimeError("missing glm54_select_route")
     monkeypatch.setattr(glm54_c4, "library", read_library)
 
-    if expected is ValueError:
-        with pytest.raises(ValueError, match="route_symbol_missing"):
+    if expected is RuntimeError:
+        with pytest.raises(RuntimeError, match="missing glm54_select_route"):
             glm54_hipc.c4_ep_schedule([[0] * slots], None, None, c4=c4)
     else:
         assert glm54_hipc.c4_ep_schedule([[0] * slots], None, None, c4=c4) == expected
-        if not expected[0] and expected[1] != "route_symbol_missing":
+        if not expected[0]:
             read_library.assert_not_called()
 
 
-def test_c4_library_path_sources(tmp_path, monkeypatch):
+def test_c4_loads_only_installed_artifact(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from hcu_vllm_das.parallel import glm54_c4 as c4
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("GLM54_C4_LIB", raising=False)
-    monkeypatch.setattr(c4, "_configured_library", None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
         torch.cuda, "get_device_properties", lambda _: SimpleNamespace(gcnArchName="gfx938")
     )
     load = Mock()
     monkeypatch.setattr(c4.ct, "CDLL", load)
     (tmp_path / "lib").mkdir()
-    default = tmp_path / "lib" / "glm54_c4.so"
-    legacy = tmp_path / "legacy.so"
-    explicit = tmp_path / "explicit.so"
+    # An unrelated library in the launch directory must not shadow the wheel.
+    (tmp_path / "lib" / "glm54_c4.so").touch()
+    monkeypatch.setattr(c4.glm54_c4_lib, "__file__", str(tmp_path / "module.py"))
+    default = tmp_path / "_glm54_c4.so"
+    load.return_value.glm54_c4_abi.return_value = 1
+    monkeypatch.setenv("GLM54_C4_LIB", str(tmp_path / "lib/glm54_c4.so"))
+    c4.library.cache_clear()
     try:
-        with pytest.raises(FileNotFoundError, match="build_kernels.sh"):
+        with pytest.raises(FileNotFoundError, match="gfx938"):
             c4.library()
-        for path in (default, legacy, explicit):
-            path.touch()
-
-        c4.library()
+        default.touch()
+        assert c4.library() is c4.library()
         load.assert_called_once_with(str(default))
-        c4.library.cache_clear()
-
-        monkeypatch.setenv("GLM54_C4_LIB", str(legacy))
-        c4.library()
-        load.assert_called_with(str(legacy))
-        c4.library.cache_clear()
-
-        c4.configure_library("explicit.so")
-        c4.library()
-        load.assert_called_with(str(explicit))
-        with pytest.raises(RuntimeError, match="cannot change"):
-            c4.configure_library("legacy.so")
     finally:
         c4.library.cache_clear()
 

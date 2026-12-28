@@ -3,10 +3,10 @@
 import ctypes as ct
 from functools import cache
 import os
-from pathlib import Path
 
 import torch
 
+from . import glm54_c4_lib
 from .glm54_profile import region, receipt, grouped
 
 PREFIX = 131072
@@ -15,56 +15,22 @@ PART = 1024
 SUFFIX_ROWS = (2048, 4096, 6144)
 
 
-_configured_library = None
-
-
-def default_library_path():
-    return Path("lib/glm54_c4.so").resolve()
-
-
-def configure_library(path):
-    """Bind the vLLM-configured artifact before loading kernels in this worker."""
-    global _configured_library
-    if not isinstance(path, str) or not path.strip():
-        raise ValueError("glm54_prefill.c4_library must be a nonempty path")
-    path = Path(path).resolve(strict=True)
-    if path == _configured_library:
-        return
-    if _configured_library is not None or library.cache_info().currsize:
-        raise RuntimeError("a worker cannot change its bound GLM54 C4 library")
-    _configured_library = path
-
-
 @cache
 def library():
-    legacy = os.environ.get("GLM54_C4_LIB")
-    if _configured_library is not None:
-        path, source = _configured_library, "additional_config"
-    elif legacy:
-        path, source = Path(legacy), "env"
-    else:
-        path, source = default_library_path(), "default"
-    if (not path.is_absolute()
-            or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx938"):
-        raise ValueError("expected absolute gfx938 kernel path")
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"Missing GLM54 C4 library {path}. Run build_kernels.sh or supply "
-            "--additional-config with glm54_prefill.c4_library."
-        )
-    lib = ct.CDLL(str(path))
+    device = torch.cuda.current_device()
+    if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx938":
+        raise ValueError("GLM54 C4 requires gfx938")
+    lib = glm54_c4_lib.load_packaged()
     for name, ptr, sizes in (("pack", 3, 3), ("pg", 3, 1), ("rope", 5, 2),
                              ("glm54_join", 5, 1), ("gather8", 5, 1),
                              ("fill_rope", 4, 1), ("index_rope", 4, 2), ("split_kv", 4, 0),
                              ("wire", 2, 1), ("store_wire", 4, 1),
                              ("glm54_select2048", 4, 3), ("glm54_order2048", 1, 2),
                              ("glm54_select_route", 4, 4)):
-        if name in ("glm54_select2048", "glm54_order2048", "glm54_select_route") and not hasattr(lib, name):
-            continue  # Keep earlier C4 libraries usable with their original paths.
         fn = getattr(lib, name)
         fn.restype = ct.c_int
         fn.argtypes = [ct.c_void_p]*ptr + [ct.c_int]*sizes + [ct.c_void_p]
-    print(f"GLM54_C4 LIB source={source} path={path.resolve()}", flush=True)
+    print(f"GLM54_C4 LIB source=package path={glm54_c4_lib.packaged_path()}", flush=True)
     return lib
 
 
@@ -353,11 +319,8 @@ def restore(states, order, group, workspace):
 def _ordered_indices(ids, offset):
     # Keep the selected set, including the original LightOp tie resolution.
     # Stabilize the reduction order before sharing indices across layers.
-    if hasattr(library(), "glm54_order2048"):
-        launch("glm54_order2048", (ids,), len(ids), offset)
-        return ids
-    ordered = ids.sort(dim=1).values
-    return torch.where(ordered >= PREFIX, ordered + offset, ordered) if offset else ordered
+    launch("glm54_order2048", (ids,), len(ids), offset)
+    return ids
 
 
 class Suffix:
@@ -420,7 +383,7 @@ class Suffix:
         end = (pos+1).int()
         start = torch.zeros_like(end)
         scaled = w*(128**-.5)
-        radix = os.getenv("GLM54_C4_RADIX", "1") == "1" and hasattr(library(), "glm54_select2048")
+        radix = os.getenv("GLM54_C4_RADIX", "1") == "1"
         for i,(sl,read,_) in enumerate(self.parts):
             if i%2==0:
                 k = keys.index_select(0,self.keys[i//2])

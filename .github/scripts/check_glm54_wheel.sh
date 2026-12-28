@@ -15,6 +15,12 @@ from pathlib import Path
 import sys
 from hcu_vllm_das.parallel.glm54_decode import DECODE_ABI, library_path, load_ipc_library
 
+from hcu_vllm_das.parallel import glm54_c4_lib
+
+c4 = glm54_c4_lib.library_path()
+if not c4.resolve().is_relative_to(Path(sys.prefix).resolve()):
+    raise SystemExit(f"Unexpected GLM54 C4 library location: {c4}")
+print(f"Verified GLM54 C4 ABI {glm54_c4_lib.C4_ABI} at {c4}")
 path = library_path()
 if DECODE_ABI != 1 or not path.resolve().is_relative_to(Path(sys.prefix).resolve()):
     raise SystemExit(f"Unexpected GLM54 Decode ABI or library location: {path}")
