@@ -55,16 +55,24 @@ def test_glm_render_detects_patch_reordering_and_wrong_placeholder():
     pixels = torch.arange(12).view(4, 3).bfloat16()
     payload = {"image_grid_thw": field(grid), "pixel_values": field(pixels)}
     encoded = base64.b64encode(msgspec.msgpack.encode(payload)).decode()
-    slot = {"length": 1, "is_embed": [True]}
-    reply = {"features": {"kwargs_data": {"image": [encoded]},
+    slot = {"offset": 1, "length": 1, "is_embed": [True]}
+    reply = {"token_ids": [10, 42, 11],
+             "features": {"kwargs_data": {"image": [encoded]},
                           "mm_placeholders": {"image": [slot]}}}
     ref = {"image_grid_thw": grid[None, :], "pixel_values": pixels}
-    assert compare(reply, ref) == 1
+    assert compare(reply, ref, image_token_id=42) == 1
     with pytest.raises(AssertionError):
-        compare(reply, {**ref, "pixel_values": pixels.flip(0)})
-    slot["is_embed"] = [False]
-    with pytest.raises(ValueError, match="placeholder"):
-        compare(reply, ref)
+        compare(reply, {**ref, "pixel_values": pixels.flip(0)}, image_token_id=42)
+    for ids in ([10, 11], [10, 41, 11], [42, 42, 11], [10, 42, 11, 42]):
+        with pytest.raises(ValueError, match="placeholder"):
+            compare({**reply, "token_ids": ids}, ref, image_token_id=42)
+    for field, wrong in (("offset", -1), ("offset", True), ("offset", 2),
+                         ("length", True), ("is_embed", [False]), ("is_embed", [1])):
+        previous = slot[field]
+        slot[field] = wrong
+        with pytest.raises(ValueError, match="placeholder"):
+            compare(reply, ref, image_token_id=42)
+        slot[field] = previous
 
 
 def text_config(cycles=2):

@@ -653,8 +653,11 @@ RS="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/vllm/v
 "$RS" render "$MODEL" --hf-overrides '{"model_type":"glm5_next"}' --host 127.0.0.1 --port 27689
 ```
 
-From the Plugin repository, check RGB and patterned inputs at both sizes.
-Require BF16 equality, matching grid geometry and valid image placeholders.
+From the Plugin repository, check RGB and patterned inputs at 224, 448 and
+896 pixels and both orientations of 224 × 448. Require BF16 equality, matching
+grid geometry and exactly one contiguous run of the checkpoint's image token
+at the declared offset. Equal token counts on transposed grids cannot prove
+correct patch order. Preserve the 224 and 448 answer gates independently.
 
 ```bash
 python tools/diagnostics/check_glm_image_render.py --model /llm-models-qua/GLM-5.4-Channel-INT4-w4a8 --port 27689
