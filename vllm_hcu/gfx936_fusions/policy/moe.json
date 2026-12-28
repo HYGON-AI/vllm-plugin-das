@@ -1,0 +1,41 @@
+{
+  "aiter_sha256": "27f30444af14920dbd4bb42efc428d4445bb5d303d29b036dd4930c978c64458",
+  "cells": [
+    {
+      "min_tokens": 512,
+      "max_tokens": 6103,
+      "backend": "hip",
+      "schedule": {
+        "rows": 8,
+        "warps": 2,
+        "lanes": 16,
+        "vector": 4,
+        "precise_div": false
+      }
+    },
+    {
+      "min_tokens": 6104,
+      "max_tokens": 16383,
+      "backend": "triton",
+      "schedule": {
+        "rows": 4,
+        "warps": 1,
+        "lanes": 16,
+        "vector": 4,
+        "precise_div": true
+      }
+    },
+    {
+      "min_tokens": 16384,
+      "max_tokens": 32768,
+      "backend": "triton",
+      "schedule": {
+        "rows": 8,
+        "warps": 2,
+        "lanes": 16,
+        "vector": 4,
+        "precise_div": false
+      }
+    }
+  ]
+}

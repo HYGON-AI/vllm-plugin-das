@@ -20,8 +20,10 @@ from flash_attn import (
 from torch import Tensor
 from vllm_hcu.platforms import envs as hcu_envs
 from vllm_hcu.v1.attention.kv_cache_layout import get_kv_cache_layout
+from vllm_hcu.v1.attention._legacy_pa_scale import legacy_k_scale_unit
 from vllm_hcu.v1.attention._flash_attn_compat import (
     require_compatible_flash_attn as _require_compatible_flash_attn,
+    supports_legacy_strided_e5m2_pa,
 )
 
 _require_compatible_flash_attn()
@@ -484,6 +486,39 @@ def _page_view(cache: torch.Tensor) -> tuple[torch.Tensor, int | None]:
     return view, ratio
 
 
+def _native_pa_views_supported(
+    key: torch.Tensor, key_ratio: int | None, value: torch.Tensor, value_ratio: int | None,
+) -> bool:
+    """Dense virtual views include all gaps between physical K/V pages."""
+    if key_ratio != value_ratio:
+        raise ValueError("HCU PA requires K and V to have the same page stride")
+    return key_ratio is not None and max(
+        key.numel() * key.element_size(), value.numel() * value.element_size(),
+    ) <= torch.iinfo(torch.int32).max
+
+
+def _native_pa_table(block_table: torch.Tensor, ratio: int | None) -> torch.Tensor:
+    if ratio is not None and ratio != 1:
+        block_table = block_table * ratio
+    return block_table.contiguous()
+
+
+def prepare_native_pa_pages(
+    key_cache: torch.Tensor, value_cache: torch.Tensor, block_table: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+    """Check the full cache span, optionally preparing virtual IDs for PA.
+
+    Pack-only callers pass no table. Their kernel consumes the original cache
+    strides and logical page IDs, but must satisfy the same address limit.
+    """
+    key, key_ratio = _page_view(key_cache)
+    value, value_ratio = _page_view(value_cache)
+    if not _native_pa_views_supported(key, key_ratio, value, value_ratio):
+        return None
+    table = None if block_table is None else _native_pa_table(block_table, key_ratio)
+    return key, value, table
+
+
 def _run_stride_aware_paged_attention(arguments: dict[str, Any]) -> Any:
     """Use Core's stride-aware FP8 kernel without copying the allocated cache."""
     from vllm.v1.attention.ops.triton_unified_attention import unified_attention
@@ -517,7 +552,7 @@ def _run_stride_aware_paged_attention(arguments: dict[str, Any]) -> Any:
             raise NotImplementedError("HCU stride-aware PA requires scalar descales")
         if scale is None and quantized:
             scale = torch.ones(1, device=q.device, dtype=torch.float32)
-        scales[name] = scale
+        scales[name] = scale.reshape(()) if scale is not None else None
     # BF16 Q also avoids the native FP8 probability-rounding error and works
     # for E5M2 queries when Core's platform default FP8 format is E4M3.
     if q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
@@ -577,7 +612,7 @@ def _run_gathered_paged_attention_with_lse(
         scale = arguments.get(name)
         if scale is not None and scale.numel() != 1:
             raise NotImplementedError("HCU gathered PA requires scalar descales")
-        scales[name] = scale
+        scales[name] = scale.reshape(()) if scale is not None else None
     if query.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         query = query.float()
         if scales["q_descale"] is not None:
@@ -673,6 +708,41 @@ def requires_e4m3_stride_aware_paged_attention(
     )
 
 
+def _can_use_legacy_strided_e5m2_pa(vendor, arguments: dict[str, Any]) -> bool:
+    q, k, v = (arguments[name] for name in ("q", "k", "v"))
+    shape = (2, 64, 256) if arguments.get("layout") == "bhsd" else (64, 2, 256)
+    return (
+        hcu_envs.optional_custom_op_enabled()
+        # Folding a non-unit K scale into BF16 Q changes rounding relative
+        # to Core's K dequantization, especially for cancelling dot products.
+        and (arguments.get("k_descale") is None or legacy_k_scale_unit.get())
+        and vendor is _flash_attn_varlen_func
+        and q.shape[1:] == (16, 256)
+        and q.dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2)
+        and k.dtype == v.dtype == torch.float8_e5m2
+        and k.shape[1:] == v.shape[1:] == shape
+        and k.stride(0) == v.stride(0) == 2 * prod(shape)
+        # Qualification retains an int32 logical cache extent, even though
+        # interleaved physical pages can span almost 4 GiB. Larger logical
+        # extents still use the guarded fallback.
+        and k.numel() <= torch.iinfo(torch.int32).max
+        and isinstance(arguments.get("seqused_k"), torch.Tensor)
+        and q.shape[0] == arguments["seqused_k"].shape[0]
+        and arguments.get("max_seqlen_q") == 1
+        and arguments.get("causal", False) is True
+        and tuple(arguments.get("window_size") or (-1, -1)) == (-1, -1)
+        and arguments.get("dropout_p", 0.0) == 0.0
+        and arguments.get("softcap", 0.0) == 0.0
+        and arguments.get("cp_world_size", 1) == 1
+        and not arguments.get("return_softmax_lse", False)
+        and not arguments.get("return_attn_probs", False)
+        and arguments.get("q_v") is None
+        and arguments.get("s_aux") is None
+        and arguments.get("alibi_slopes") is None
+        and supports_legacy_strided_e5m2_pa(q.device)
+    )
+
+
 def run_paged_attention(
     vendor: Callable[..., Any], kwargs: dict[str, Any]
 ) -> Any:
@@ -712,26 +782,28 @@ def run_paged_attention(
         return vendor(**kwargs)
 
     arguments = dict(kwargs)
+    legacy_strided = False
     key, key_ratio = _page_view(arguments["k"])
     value, value_ratio = _page_view(arguments["v"])
-    if key_ratio != value_ratio:
-        raise ValueError("HCU PA requires K and V to have the same page stride")
-    if key_ratio is None or max(
-        key.numel() * key.element_size(), value.numel() * value.element_size(),
-    ) > torch.iinfo(torch.int32).max:
+    if not _native_pa_views_supported(key, key_ratio, value, value_ratio):
         # Virtual pages double the addressable span for fused K/V storage.
         # Avoid the vendor's signed-32-bit indexing limit and never copy the
         # full cache. LSE consumers need the bounded B16 varlen composition;
         # Core's stride-aware 64-bit kernel only returns attention output.
-        if kwargs.get("return_softmax_lse", False):
+        if _can_use_legacy_strided_e5m2_pa(vendor, kwargs):
+            # This build consumes real strided pages with wide addressing;
+            # contiguous virtual-page indexing is a later native ABI. Keep
+            # its original cache views/page IDs and the scalar adaptation
+            # below, without exposing an oversized contiguous PA tensor.
+            key, value, key_ratio = arguments["k"], arguments["v"], 1
+            legacy_strided = True
+        elif kwargs.get("return_softmax_lse", False):
             return _run_gathered_paged_attention_with_lse(vendor, kwargs)
-        return _run_stride_aware_paged_attention(kwargs)
+        else:
+            return _run_stride_aware_paged_attention(kwargs)
     arguments.update(k=key, v=value)
 
-    block_table = arguments["block_table"]
-    if key_ratio is not None and key_ratio != 1:
-        block_table = block_table * key_ratio
-    arguments["block_table"] = block_table.contiguous()
+    arguments["block_table"] = _native_pa_table(arguments["block_table"], key_ratio)
 
     for name in (
         "q",
@@ -763,6 +835,8 @@ def run_paged_attention(
             descale = arguments.get(name)
             if descale is not None and descale.numel() != 1:
                 raise NotImplementedError("HCU native PA requires scalar descales")
+            if descale is not None:
+                arguments[name] = descale.reshape(())
         query = arguments["q"]
         if query.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
             query = query.float()
@@ -777,6 +851,12 @@ def run_paged_attention(
     if value_scale is not None:
         produced = result[0] if isinstance(result, tuple) else result
         produced.mul_(value_scale)
+    if legacy_strided:
+        # The legacy combine kernel leaves empty-context rows undefined.
+        # This path admits one query per sequence; normalize those rows on
+        # device, including Graph padding, without reading lengths on CPU.
+        produced = result[0] if isinstance(result, tuple) else result
+        produced.masked_fill_(arguments["seqused_k"][:, None, None] == 0, 0.0)
     if output is not None and arguments.get("out") is not output:
         output.copy_(arguments["out"])
         if isinstance(result, tuple):

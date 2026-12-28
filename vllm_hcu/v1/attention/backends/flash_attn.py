@@ -83,6 +83,7 @@ if is_flash_attn_varlen_func_available():
         paged_fp8_d192_fwd,
         reshape_and_cache_flash,
     )
+from vllm_hcu.v1.attention._legacy_pa_scale import with_legacy_unit_k_scale
 import vllm.envs as envs
 from vllm.config import (
     VllmConfig,
@@ -102,6 +103,9 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
+
+# Installed only when the optional gfx936 provider is enabled.
+_gfx936_prefill = None
 
 
 def _split_kv_cache(
@@ -1088,6 +1092,7 @@ class FlashAttentionImpl(AttentionImpl):
         if vllm_config is not None and self.dcp_world_size > 1:
             self._dcp_dtype = vllm_config.model_config.dtype
 
+    @with_legacy_unit_k_scale
     def forward(
         self,
         layer: torch.nn.Module,
@@ -1191,6 +1196,22 @@ class FlashAttentionImpl(AttentionImpl):
             max_seqlen_k = attn_metadata.max_seq_len
             block_table = attn_metadata.block_table
             scheduler_metadata = attn_metadata.scheduler_metadata
+
+            # Select on the original geometry. Split-PD rebases cu_seqlens_q
+            # and slices the page table, so neither child owns the full batch.
+            if (
+                _gfx936_prefill is not None and max_seqlen_q > 1
+                and not torch.compiler.is_compiling() and henvs.optional_custom_op_enabled()
+                and self.dcp_world_size == 1 and attn_type == AttentionType.DECODER
+                and _get_flash_attn_mode() == "varlen"
+                and _gfx936_prefill(
+                    self, layer, query, key_cache, value_cache, output, attn_metadata,
+                    _get_native_sliding_window(
+                        attn_metadata.sliding_window, self.sliding_window, attn_metadata.causal
+                    ),
+                )
+            ):
+                return output
 
             descale_shape = (cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
             q_descale = (
