@@ -12,7 +12,10 @@ umask 077
 t=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$t/../../.." && pwd -P)
 [[ $DEVICE =~ ^(0|[1-9][0-9]*)$ ]] || { echo "Select one physical device" >&2; exit 2; }
-case "$VARIANT" in rpc|rpcvalue|fastids|shkv) ;; *) echo "Unknown VARIANT" >&2; exit 2;; esac
+if ! python3 -B "$t/prepare.py" --list-variants | grep -Fx -- "$VARIANT" >/dev/null; then
+    echo "Unknown VARIANT" >&2
+    exit 2
+fi
 DG=$(realpath -e "$DG")
 FLASHMLA_SRC=$(realpath -e "$FLASHMLA_SRC")
 LIGHTOP_ROOT=$(realpath -e "$LIGHTOP_ROOT")

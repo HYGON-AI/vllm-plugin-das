@@ -11,8 +11,18 @@ from tempfile import TemporaryDirectory
 
 HERE=Path(__file__).resolve().parent
 REPO=HERE.parents[2]
-VARIANTS=('rpc','rpcvalue','fastids','shkv')
-OVERLAYS={'rpc':('rpc',),'rpcvalue':('rpc',),'fastids':('rpc','array'),'shkv':('rpc','shared')}
+BASE_ARRAY=('rpc', 'array')
+OVERLAYS={
+    'rpc': ('rpc',),
+    'rpcvalue': ('rpc',),
+    'fastids': BASE_ARRAY,
+    'shkv': ('rpc', 'shared'),
+    'skip29': (*BASE_ARRAY, 'skip_meta'),
+    'fwht29': (*BASE_ARRAY, 'fwht29'),
+    'ihc29': (*BASE_ARRAY, 'ihc29'),
+    'combo29': (*BASE_ARRAY, 'skip_meta', 'fwht29', 'ihc29'),
+}
+VARIANTS=tuple(OVERLAYS)
 
 def sha(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -55,6 +65,9 @@ def build(out,variant,source_only):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:] == ["--list-variants"]:
+        print(*VARIANTS, sep="\n")
+        sys.exit()
     p.add_argument('out',type=Path)
     p.add_argument('--variant',choices=VARIANTS,default='rpc')
     p.add_argument('--source-only',action='store_true')

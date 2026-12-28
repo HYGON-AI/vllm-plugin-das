@@ -89,7 +89,8 @@ def materialize(args):
     prefix='HCU_HY4_FLASH_'
     dsa_variant='dsa_hot' if args.dsa_hot else 'dsa_wait4'
     dsa=resident/dsa_variant/'libhy4_h32_strided.so'
-    swa_variant='swa_hot' if args.variant=='fastids' else 'swa_base'
+    features=OVERLAYS[args.variant]
+    swa_variant='swa_hot' if 'array' in features else 'swa_base'
     swa=resident/swa_variant/'libhy4_swa512.so'
     r=read(args.resident_results)
     check_resident(r)
@@ -100,7 +101,12 @@ def materialize(args):
         require(pin==digest,'Resident mismatch')
         env[prefix+label+'_LIBRARY']=str(path)
         env[prefix+label+'_SHA256']=digest
-    if args.variant=='fastids':env[prefix+'RPC_ARRAY']='1'
+    if 'array' in features:env[prefix+'RPC_ARRAY']='1'
+    if 'fwht29' in features:
+        env[prefix+'FWHT_TUNED']='1'
+        env[prefix+'FWHT_EXTRA29']='1'
+    if 'ihc29' in features:env[prefix+'IHC_STAGE29']='1'
+    if 'skip_meta' in features:env[prefix+'SKIP_DENSE_META']='1'
     if args.variant=='shkv':env[prefix+'DSA_SHARED_PREFIX']='1'
     table=HERE/'data'/('qv.csv' if args.variant=='rpc' else 'value.csv')
     expected = {'qv.csv':'d93289acdd7282f28fd54a18811d7642b4edc177b0e093d9b62a9109989f0570',

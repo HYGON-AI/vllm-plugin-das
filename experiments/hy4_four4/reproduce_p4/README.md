@@ -11,6 +11,28 @@
 | fastids | 增加连续数组路径 | 仅 Value | 热分支版本 |
 | shkv | 增加 DSA 共享前缀路径 | 仅 Value | 基准 |
 
+在 fastids 基础上可选以下 256K 单 P 实验。更换 VARIANT 时请新建 BUILD，保留干净的编译目录。
+
+| VARIANT | 改动 | 核验要点 |
+|---|---|---|
+| skip29 | 跳过纯稀疏预填充用不到的稠密 MHA 元数据 | 检查四个 rank 的 `HY4 P4 skip dense MHA metadata`。保留 FP8 元数据，短序列、混合批和需要掩码的路径回退 |
+| fwht29 | 扩展 IndexPool 的 FWHT 单 warp 分派 | 对连续 BF16、128 列、新增 163376 至 163840 行且为 16 的倍数进行逐形状校验 |
+| ihc29 | 改变 iHC 残差更新与下一层投影的 Triton 分块 | 仅 gfx938 64 CU，每卡 10218、10220、10222 行 |
+| combo29 | 同时启用上述三项 | 先与 fastids 同并发比较，再与 skip29 比较以区分主机和设备的影响 |
+
+这些变体只在明确选择时启用。逐位校验、冒烟与正式精度验收分别记录。比较同一数据集两轮的实际输入、未命中输入、TTFT 和抢占，不能用单算子收益推算整机成绩。
+
+可在空闲的单张 gfx938 上复核 FWHT 与 iHC。先执行第 1 节设置 T，令 DEVICE 为分配的本机空闲卡号。微测只使用合成输入，单独保存原始计时，避免与服务压测同时占用同一张卡。
+
+```bash
+out=$(mktemp -d)
+python3 -B "$T/prepare.py" "$out/ref" --source-only --variant fastids
+HIP_VISIBLE_DEVICES="$DEVICE" python3 -B "$T/triton/fwht29.py" "$out/ref" "$out/fwht.json"
+HIP_VISIBLE_DEVICES="$DEVICE" python3 -B "$T/triton/verify_ihc29.py" "$out/ref" "$out/ihc.json" --device cuda
+```
+
+检查两个 JSON 都有 `complete=true`。FWHT 需核对输出与 scale 的逐字节一致性和缓冲区哨兵。iHC 仅选用 post 路径的 m32n16w4，核对该配置的误差、哨兵及图回放。元数据裁剪的适用范围见 [skip29 检查](skip_meta/README.md)。
+
 共同设置见 [service.json](service.json)。每步全实例 token 预算 40,832，最多 16 条活跃序列。每个 rank 实际行数还取决于缓存、切分和填充。FP8 KV、BF16 prefill、MegaMoE、固定专家映射、MQA 编码、TopK、iHC、Query 工作区和输出拷贝优化均随本目录复现。DSA 默认用 H32 wait4。保持启动环境干净，特别是不要强制设置解码内核。
 
 ## 1. 检出和离线核验
@@ -24,7 +46,7 @@ export T="$PWD/experiments/hy4_four4/reproduce_p4"
 bash "$T/check_cpu.sh"
 ```
 
-保留输出的提交号，复测同一版用 `git checkout --detach <提交号>`。离线检查会生成四套独立源码、五个 Attention 候选源码，并运行 MQA、TopK 和路由测试。只检出代码不会改变当前服务。已有 Python 测试依赖时，可在仓库根目录补跑 13 个适配回归文件。
+保留输出的提交号，复测同一版用 `git checkout --detach <提交号>`。离线检查会生成各变体的独立源码、五个 Attention 候选源码，并运行 MQA、TopK 和路由测试。只检出代码不会改变当前服务。已有 Python 测试依赖时，可在仓库根目录补跑 13 个适配回归文件。
 
 ```bash
 mapfile -t tests < "$T/cpu-tests.txt"
