@@ -213,19 +213,17 @@ def test_mismatched_settings():
         h.agree([("auto", None)] * 7 + [("native", None)])
 
 
-@pytest.mark.parametrize("wqb,cut", [("0", 19), ("run", 0)])
-def test_strict_requires_nonempty_registration(config, monkeypatch, wqb, cut):
-    monkeypatch.setitem(sys.modules, "vllm", NS(_custom_ops=NS()))
-    monkeypatch.setitem(sys.modules, "hcu_vllm_das.int8_wq_b", NS(HcuDSV41Int8LinearMethod=object))
-    monkeypatch.setattr(h, "probe_projections", lambda: (Mock(), Mock()))
-    monkeypatch.setattr(proj.prefill_wqb, "bind", Mock(return_value=0))
+@pytest.mark.parametrize("wqb,cut", [("0", 19), ("run", 0), ("check", 21)])
+def test_invalid_prefix_rejected_before_probe(config, monkeypatch, wqb, cut):
+    monkeypatch.setattr(h, "probe_projections", Mock())
     monkeypatch.setenv("HCU_DSV41_PREFILL_HUMMING_WQB", wqb)
     core = model()
     core.decoder_replay_start = cut
     proj.bind_projections(core, config)
     monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", "humming")
-    with pytest.raises(RuntimeError, match="no projections were registered"):
+    with pytest.raises(RuntimeError, match="20-layer full-batch prefix"):
         proj.bind_projections(core, config)
+    h.probe_projections.assert_not_called()
 
 
 @pytest.fixture
@@ -273,22 +271,50 @@ def finalized_model(config, monkeypatch):
     return core
 
 
-@pytest.mark.parametrize("wqb", ["run", "0"])
-def test_hooks_only_full_batch(config, monkeypatch, wqb, finalized_model):
+@pytest.mark.parametrize("wqb", [None, "run", "check", "0"])
+@pytest.mark.parametrize("selection", ["auto", "humming"])
+@pytest.mark.parametrize("replay", [True, False])
+def test_projection_layout(config, monkeypatch, target_ep, finalized_model, wqb, selection, replay):
     core = finalized_model
-    if wqb == "0":
-        monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", "humming")
+    if not replay:
+        core.decoder_replay_start = 40
+        core.decoder_replay_layers = None
+    monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", selection)
+    if wqb is not None:
         monkeypatch.setenv("HCU_DSV41_PREFILL_HUMMING_WQB", wqb)
-    proj.bind_projections(core, config)
-    counts = []
+    pack, gemm = h.probe_projections()
+    spy = Mock(wraps=pack)
+    monkeypatch.setattr(h, "probe_projections", Mock(return_value=(spy, gemm)))
+    with torch.inference_mode():
+        if not replay and selection == "humming":
+            with pytest.raises(RuntimeError, match="EP rank 0: .*20-layer full-batch prefix"):
+                proj.finalize_projections(core, config)
+        else:
+            proj.finalize_projections(core, config)
+            assert target_ep.call_args.args[1] is None
+    target_ep.assert_called_once()
+    if not replay:
+        h.probe_projections.assert_not_called()
+    expected_packs = 63 if wqb == "0" else 83
+    assert spy.call_count == (expected_packs if replay else 0)
     for i, dec in enumerate(core.layers):
-        layers = [dec.attn.wo_b, dec.attn.indexer.wq_b,
-                  dec.ffn.shared_experts.gate_up_proj, dec.ffn.shared_experts.down_proj]
-        counts.append(("_wq_b_proj" in vars(dec.attn)) + sum(
-            bool({"apply", "apply_prequantized"} & vars(layer.quant_method).keys()) for layer in layers))
-    per_layer = 4 if wqb == "run" else 3
-    assert counts == [per_layer + (i in (2, 8, 14)) for i in range(20)] + [0] * 20
-    assert sum(counts) == (83 if wqb == "run" else 63)
+        active = replay and i < 20
+        mlp = dec.ffn.shared_experts
+        assert ("_wq_b_proj" in vars(dec.attn)) == (active and wqb != "0")
+        if active and wqb != "0":
+            assert dec.attn._wq_b_proj.check == (wqb == "check")
+        assert ("apply" in vars(dec.attn.wo_b.quant_method)) == active
+        assert ("apply" in vars(mlp.gate_up_proj.quant_method)) == active
+        assert ("apply_prequantized" in vars(mlp.down_proj.quant_method)) == active
+        assert ("apply" in vars(dec.attn.indexer.wq_b.quant_method)) == (active and i in (2, 8, 14))
+
+
+def test_strict_requires_nonempty_registration(config, monkeypatch, finalized_model):
+    monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", "humming")
+    monkeypatch.setenv("HCU_DSV41_PREFILL_HUMMING_WQB", "0")
+    monkeypatch.setattr(proj, "_install", Mock(return_value=False))
+    with pytest.raises(RuntimeError, match="no projections were registered"):
+        proj.bind_projections(finalized_model, config)
 
 
 @pytest.mark.parametrize("selection", ["auto", "humming"])

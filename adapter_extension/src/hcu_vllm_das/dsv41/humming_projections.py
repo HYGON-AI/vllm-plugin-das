@@ -147,14 +147,15 @@ def bind_projections(model, cfg):
     if selection == "native":
         backend.fallback("projections", selection, "disabled")
         return
+    # Without bounded replay full_batch_layers returns the entire model.
+    # An explicit WQ-B mode must never expand the projection group's scope.
+    layers = list(prefill_wqb.full_batch_layers(model))
+    if len(model.layers) != 40 or len(layers) != 20:
+        backend.fallback("projections", selection, "requires 40 layers and a 20-layer full-batch prefix")
+        return
     wqb = os.getenv("HCU_DSV41_PREFILL_HUMMING_WQB", "run")
     if wqb not in ("0", "check", "run"):
         raise ValueError("HCU_DSV41_PREFILL_HUMMING_WQB must be 0, check or run")
-    layers = list(prefill_wqb.full_batch_layers(model))
-    full = len(model.layers) == 40 and len(layers) == 20
-    if not full and "HCU_DSV41_PREFILL_HUMMING_WQB" not in os.environ:
-        backend.fallback("projections", selection, "requires 40 layers and a 20-layer full-batch prefix")
-        return
     provider, reason = backend.probe(cfg, None, backend.probe_projections)
     if reason:
         backend.fallback("projections", selection, reason)
@@ -170,16 +171,15 @@ def bind_projections(model, cfg):
         counts["wq_b"] = prefill_wqb.bind(layers, cfg, wqb, provider=provider, strict=strict)
         if strict and counts["wq_b"] != len(layers):
             raise RuntimeError("Humming WQ-B could not bind all full-batch layers")
-    if full:
-        for index, dec in enumerate(layers):
-            for name, layer in _targets(dec, index):
-                method = getattr(layer, "quant_method", None)
-                if (type(method) is not HcuDSV41Int8LinearMethod
-                        or "process_weights_after_loading" in vars(method)):
-                    backend.fallback(name, selection, f"unsupported linear method at layer {index}")
-                    continue
-                if _install(layer, name, provider, ops.scaled_int8_quant, active_prefill_pages, selection, index):
-                    counts[name] = counts.get(name, 0) + 1
+    for index, dec in enumerate(layers):
+        for name, layer in _targets(dec, index):
+            method = getattr(layer, "quant_method", None)
+            if (type(method) is not HcuDSV41Int8LinearMethod
+                    or "process_weights_after_loading" in vars(method)):
+                backend.fallback(name, selection, f"unsupported linear method at layer {index}")
+                continue
+            if _install(layer, name, provider, ops.scaled_int8_quant, active_prefill_pages, selection, index):
+                counts[name] = counts.get(name, 0) + 1
     if strict and not any(counts.values()):
         raise RuntimeError("Humming projections required but no projections were registered")
     _LOG.info("Humming projections installed after CT finalization: %s", counts)

@@ -49,7 +49,9 @@ export HCU_DSV41_HUMMING_PROJECTIONS=native
 export HCU_DSV41_HUMMING_MEGAMOE=auto
 ```
 
-保留原有 `HCU_DSV41_PREFILL_HUMMING_WQB` 作为主 WQ-B 的单项设置。0 关闭主 WQ-B，check 对照 BF16 位模式并返回原生结果，run 使用满足条件的 Humming 输出。要恢复全部默认行为，清除三个 HCU_DSV41_HUMMING 变量及旧 WQ-B 覆盖配置。修改后重启 worker。
+投影组先检查模型是否为 40 层，且启用 SWA bounded replay 后恰有前 20 层处理完整批次。关闭回放或布局不符时，`auto` 保留全部原生投影，`humming` 在 EP 组内统一报错。两种模式都不会探测或打包投影。显式设置 WQ-B 也无法绕过此检查。
+
+布局满足要求后，`HCU_DSV41_PREFILL_HUMMING_WQB` 仅控制主 WQ-B。未设置与 `run` 等价，使用满足条件的 Humming 输出。`0` 关闭主 WQ-B，`check` 对照 BF16 位模式并返回原生结果。其他四类投影独立判断。要恢复全部默认行为，清除三个 HCU_DSV41_HUMMING 变量及旧 WQ-B 覆盖配置。修改后重启 worker。
 
 ## 适用条件与回退边界
 
