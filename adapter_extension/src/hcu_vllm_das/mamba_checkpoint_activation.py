@@ -25,6 +25,10 @@ def activate(context) -> None:
             "mamba-prefill-checkpoint capability requires "
             "VLLM_HCU_MAMBA_PREFILL_CHECKPOINT=1"
         )
+    # Install below the checkpoint wrapper so export follows the live state update.
+    from . import gdn_conv1d_prefill
+
+    gdn_conv1d_prefill.install()
     if not checkpoint_on:
         return
 

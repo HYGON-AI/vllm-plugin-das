@@ -54,6 +54,15 @@ def qwen4_optional_ops_enabled() -> bool:
     return _flag(_MASTER_SWITCH, default=True)
 
 
+def gdn_conv1d_prefill_enabled() -> bool:
+    """Opt in to AITER mixed-output convolution for Qwen GDN prefill."""
+    return (
+        qwen4_optional_ops_enabled()
+        and _flag("VLLM_HCU_GDN_CONV1D_PREFILL", default=False)
+        and _flag("VLLM_HCU_QWEN4_AITER_OPS", default=True)
+    )
+
+
 def gdn_ck_prefill_enabled() -> bool:
     """Allow the ``hcu-ck`` GDN prefill kernel; set ``VLLM_HCU_GDN_CK_PREFILL=0`` to veto it."""
 
