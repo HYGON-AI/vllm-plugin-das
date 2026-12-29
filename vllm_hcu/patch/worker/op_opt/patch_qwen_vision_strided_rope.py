@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from ._common import (
     already_applied,
     declared_forward,
+    has_vision_quant_override,
     load_exact_module,
     passthrough_forward,
     require_class,
@@ -84,6 +85,7 @@ def _supports_bias_projection(attention, x):
         and getattr(qkv, "return_bias", False)
         and not getattr(qkv, "skip_bias_add", True)
         and not getattr(qkv, "gather_output", True)
+        and not has_vision_quant_override(qkv)
         and type(method).__name__ == "SlimQuantW4A8Int8LinearMethod"
         and type(method).__module__
         == "vllm_hcu.model_executor.layers.quantization.slimquant_w4a8"
@@ -115,6 +117,9 @@ def _supports_output_residual(attention, context, residual):
         )
         and not proj._forward_hooks
         and not proj._forward_pre_hooks
+        and not torch.nn.modules.module._global_forward_hooks
+        and not torch.nn.modules.module._global_forward_pre_hooks
+        and not has_vision_quant_override(proj)
         and type(method).__name__ == "SlimQuantW4A8Int8LinearMethod"
         and type(method).__module__ == "vllm_hcu.model_executor.layers.quantization.slimquant_w4a8"
         and isinstance(bias, torch.Tensor)

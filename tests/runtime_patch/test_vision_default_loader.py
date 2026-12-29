@@ -40,6 +40,14 @@ def test_actual_triton_final_missing_loader_tracks_default_reload(monkeypatch,in
         owner.weight_loader(w,torch.full_like(w,3))
         assert pad.loader_tracked(w) and a.data_ptr()==ptr
         assert a[:,:4304].eq(3).all() and a[:,4304:].eq(0).all()
+        load = w.weight_loader
+        with monkeypatch.context() as proxy:
+            proxy.setattr(w, "weight_loader", lambda param, value: load(param, value))
+            assert not pad.loader_tracked(w)
+            w.weight_loader(w, torch.full_like(w, 4))
+        assert pad.loader_tracked(w)
+        assert pad._padded_weight(w, w.data_ptr(), pad._version(w)) is a
+        assert a.data_ptr() == ptr and a[:, :4304].eq(4).all() and a[:, 4304:].eq(0).all()
         old=a.clone()
         with pytest.raises(AssertionError):w.weight_loader(w,torch.ones(1,dtype=torch.int8))
         assert torch.equal(a,old)
@@ -48,6 +56,51 @@ def test_actual_triton_final_missing_loader_tracks_default_reload(monkeypatch,in
         del owner,previous
         gc.collect()
         assert ref() is None and not pad.loader_tracked(w)
+
+
+@pytest.mark.parametrize("target, name", [("quant_method", "apply"), ("scheme", "apply_weights")])
+@pytest.mark.parametrize("class_level", [False, True])
+def test_fc2_guard_preserves_wrapped_slimquant(monkeypatch, target, name, class_level):
+    from functools import wraps
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from vllm_hcu.model_executor.layers.quantization import int8_runtime
+    from vllm_hcu.patch.worker.op_opt._common import has_vision_quant_override
+    from vllm_hcu.patch.worker.op_opt.patch_qwen3_vision_gelu_quant import _supports_padded_fc2
+
+    monkeypatch.setattr(int8_runtime, "apply_int8_linear", lambda input, **kwargs: input)
+    owner, _, _ = actual_triton_owner(monkeypatch)
+    owner.quant_method.process_weights_after_loading(owner)
+    owner.return_bias = owner.skip_bias_add = False
+    owner.params_dtype = torch.bfloat16
+    mlp = SimpleNamespace(linear_fc2=owner)
+    with patch.object(torch.Tensor, "is_cuda", property(lambda _: True)):
+        assert _supports_padded_fc2(mlp)
+    instance = getattr(owner, target)
+    obj = type(instance) if class_level else instance
+    original = getattr(obj, name)
+
+    @wraps(original)
+    def wrapped(*args, **kwargs):
+        return original(*args, **kwargs) + 7
+
+    # A cached graph must notice wrappers installed after its first call.
+    torch.compiler.reset()
+
+    @torch.compile(fullgraph=True, backend="eager")
+    def route(x):
+        if has_vision_quant_override(owner):
+            return owner.quant_method.apply(owner, x)
+        return x.clone()
+
+    x = torch.tensor(0)
+    assert route(x).item() == 0
+    with patch.object(obj, name, wrapped):
+        with patch.object(torch.Tensor, "is_cuda", property(lambda _: True)):
+            assert not _supports_padded_fc2(mlp)
+            assert not _supports_padded_fc2(mlp, require_loader_tracking=False)
+        assert route(x).item() == 7
+    assert route(x).item() == 0
 
 
 def test_actual_core_process_without_upgrade_loses_loader(monkeypatch):

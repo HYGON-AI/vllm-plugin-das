@@ -16,7 +16,8 @@ def test_deferred_bias_is_consumed_or_restored(monkeypatch, supported):
         def forward(self, x):
             pytest.fail("unexpected original")
 
-        def act_fn(self, x):
+        @staticmethod
+        def act_fn(x):
             calls.append(("act", x.item()))
             return x + 10
 

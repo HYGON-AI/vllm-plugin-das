@@ -52,6 +52,12 @@ def test_padding_cache_tracks_real_loader_reload_and_lifetime(inference, loader)
             weight.add_(1)
         third = fn(weight, weight.data_ptr(), vision_padded_linear._version(weight))
         assert third is first and third[:, :4304].eq(2 if inference else 3).all()
+        # A proxy revokes future admission but cannot revoke a graph's pointer.
+        weight.weight_loader = lambda param, value, delegate=load: delegate(param, value)
+        weight.weight_loader(weight, torch.full_like(weight, 4))
+        assert not vision_padded_linear.loader_tracked(weight)
+        assert first.data_ptr() == pointer
+        assert first[:, :4304].eq(4).all() and first[:, 4304:].eq(0).all()
         # No global cache owns either the Parameter or its padded allocation.
         refs = weight_ref, weakref.ref(first)
         del layer, load, weight, first, second, third
@@ -178,6 +184,7 @@ def test_mlp_passes_padded_operands_and_audits_bits(
 
     class MLP:
         linear_fc2 = fc2
+        act_fn = torch.nn.GELU()
 
         def forward(self, x):
             return x

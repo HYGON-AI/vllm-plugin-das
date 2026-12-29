@@ -77,10 +77,10 @@ def _refresh_vision_padding_after_load(param, owner):
         if valid:
             loader_func = loader.original
     param._vllm_hcu_vision_pad_loader_tracked = valid
-    if not valid:
-        return
-    param._vllm_hcu_vision_pad_loader_owner = weakref.ref(owner)
-    param._vllm_hcu_vision_pad_loader_func = loader_func
+    if valid:
+        param._vllm_hcu_vision_pad_loader_owner = weakref.ref(owner)
+        param._vllm_hcu_vision_pad_loader_func = loader_func
+    # Loader identity gates future use, not upkeep of a captured allocation.
     refresh = getattr(param, "_vllm_hcu_vision_pad_refresh", None)
     if refresh is not None:
         refresh(param)

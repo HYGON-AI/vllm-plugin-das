@@ -130,6 +130,28 @@ def test_mlp_uses_original_gemms_and_shared_quantized_operands(monkeypatch):
     assert calls == ["fc1", "gelu_quant", "fc2", "bias_residual"]
 
 
+def test_deferred_projection_is_not_repeated_on_fallback(monkeypatch):
+    calls = []
+    x = torch.zeros(2, 1, 1152, dtype=torch.bfloat16)
+
+    def project(layer, value, bias):
+        calls.append(bias)
+        return value + len(calls)
+
+    class MLP:
+        linear_fc1 = SimpleNamespace(bias=x + 3, quant_method=SimpleNamespace(apply=project))
+        linear_fc2 = torch.nn.Identity()
+        act_fn = torch.nn.Identity()
+
+        def __call__(self, value):
+            return project(self.linear_fc1, value, None) + self.linear_fc1.bias
+
+    monkeypatch.setattr(patch, "_supports", lambda *args: True)
+    monkeypatch.setattr(patch.mlp_patch, "_supports_fusion", lambda *args: False)
+    assert torch.equal(patch._forward_mlp_residual(MLP(), x, x + 2), x + 6)
+    assert calls == [None]
+
+
 def test_padded_mlp_releases_bf16_projection_before_fc2(monkeypatch):
     import weakref
     from vllm_hcu.ops import gelu_quant, vision_padded_linear

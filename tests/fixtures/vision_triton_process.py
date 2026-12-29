@@ -88,10 +88,11 @@ def actual_triton_owner(monkeypatch):
     path=local/'vllm_hcu/model_executor/layers/quantization/slimquant_w4a8.py'
     name='vllm_hcu.model_executor.layers.quantization.slimquant_w4a8'
     slim=ModuleType(name);slim.__file__=str(path);slim.torch=torch
-    method=_function(path,'process_weights_after_loading','SlimQuantW4A8Int8LinearMethod')
-    node=ast.ClassDef(name='SlimQuantW4A8Int8LinearMethod',bases=[],keywords=[],body=[method],decorator_list=[])
+    node = next(n for n in ast.parse(path.read_text()).body
+                if isinstance(n, ast.ClassDef) and n.name == 'SlimQuantW4A8Int8LinearMethod')
+    node.bases = []
     _execute([node],path,slim.__dict__)
     slim.CompressedTensorsW8A8Int8=scheme_module.CompressedTensorsW8A8Int8
     monkeypatch.setitem(sys.modules,name,slim)
-    owner.quant_method=slim.SlimQuantW4A8Int8LinearMethod()
+    owner.quant_method=slim.SlimQuantW4A8Int8LinearMethod(None)
     return owner,module,default_module.default_weight_loader

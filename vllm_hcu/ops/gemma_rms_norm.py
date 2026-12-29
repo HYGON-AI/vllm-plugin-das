@@ -57,12 +57,17 @@ class HcuGemmaRMSNorm(GemmaRMSNorm):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        compiling = torch.compiler.is_compiling()
+        if gemma_norm_quant is not None and not compiling and residual is not None:
+            # Both operands can be overwritten without a version bump, even
+            # when hooks or policy force this particular norm to fall back.
+            gemma_norm_quant.discard(x)
+            gemma_norm_quant.discard(residual)
         if not henvs.optional_custom_op_enabled(
             henvs.VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM
         ):
             return self.forward_native(x, residual)
 
-        compiling = torch.compiler.is_compiling()
         if gemma_norm_quant is not None:
             bound = getattr(self, "_hcu_gemma_bound", False)
             if bound:
@@ -82,7 +87,6 @@ class HcuGemmaRMSNorm(GemmaRMSNorm):
                     self._hcu_gemma_packed = (output, q, scale)
                 return output if residual is None else (output, residual)
             if fuse_operand and not compiling:
-                gemma_norm_quant.discard(x)
                 if (not torch.is_inference_mode_enabled()
                         and gemma_norm_quant.supports(x, residual, self.weight, self.variance_epsilon)):
                     output = gemma_norm_quant.apply(x, residual, self.weight, producer=self)

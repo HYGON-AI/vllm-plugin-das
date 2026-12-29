@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the AITER import guard and chunk ownership without HCU binaries."""
 
+import copy
 import functools
 import hashlib
 import importlib
@@ -339,6 +340,12 @@ def reduction_case(monkeypatch, runtime, marlin):
         calls.append("fused")
         return shared + 2.
 
+    class Quant:
+        def apply(self, layer, hidden_states):
+            return hidden_states, layer.aiter.triton_moe_sum(layer.partial, layer.out)
+
+        _vllm_hcu_slimquant_moe_apply = apply
+
     class Runner:
         moe_config = SimpleNamespace(tp_size=1, dp_size=1, ep_size=1, pcp_size=1,
                                      is_sequence_parallel=False)
@@ -347,13 +354,24 @@ def reduction_case(monkeypatch, runtime, marlin):
         _ep_fused_combine = False
         shared_experts = object()
 
-        def forward(self, hidden_states):
-            fused_output = self.aiter.triton_moe_sum(self.partial, self.out)
+        def _forward_impl(self, hidden_states):
+            self.before_reduce()
+            outputs = self._quant_method.apply(self, hidden_states)
             self.after_reduce()
-            shared_output = hidden_states
+            return outputs
+
+        def forward(self, hidden_states):
+            shared_output, fused_output = self._forward_entry(self, hidden_states)
             return shared_output + fused_output
 
+    def shared_entry(layer, hidden_states):
+        return layer._forward_impl(hidden_states)
+
+    monkeypatch.setattr(torch.ops.vllm, "moe_forward_shared", shared_entry, raising=False)
     runner = Runner()
+    runner._quant_method = Quant()
+    runner._forward_entry = shared_entry
+    runner.before_reduce = lambda: None
     runner.after_reduce = lambda: None
     runner.aiter = marlin
     # AITER re-exports this function from its Triton module.
@@ -399,8 +417,9 @@ def test_reduction_preserves_preinstalled_wrapper(monkeypatch, reduction_case, t
 
 
 @pytest.mark.parametrize("target", ["triton_moe_sum", "fused_experts_impl_marlin"])
+@pytest.mark.parametrize("during_forward", [False, True])
 def test_late_aiter_wrapper_disables_deferral_until_removed(
-    monkeypatch, runtime, reduction_case, target
+    monkeypatch, runtime, reduction_case, target, during_forward
 ):
     dispatch, _, _ = runtime
     runner, calls, hooks = reduction_case
@@ -410,13 +429,65 @@ def test_late_aiter_wrapper_disables_deferral_until_removed(
     x = torch.ones_like(runner.out)
     assert torch.all(runner.forward(x) == 3)
     with monkeypatch.context() as changes:
-        changes.setattr(runner.aiter, target, _wrap(getattr(runner.aiter, target), "external"))
+        def wrap():
+            changes.setattr(runner.aiter, target, _wrap(getattr(runner.aiter, target), "external"))
+
+        if during_forward:
+            changes.setattr(runner, "before_reduce", wrap)
+        else:
+            wrap()
         # A wrapper can read the reduction output before the shared add.
         runner.out.fill_(float("nan"))
         changes.setattr(runner, "after_reduce", lambda: calls.append(runner.out[0, 0].item()))
         assert torch.all(runner.forward(x) == (10 if target == "triton_moe_sum" else 3))
     assert torch.all(runner.forward(x) == 3)
     assert calls == ["fused", "native", 2., "fused"]
+
+
+@pytest.mark.parametrize("target,owner", [
+    ("_forward_entry", "instance"), ("_forward_impl", "instance"),
+    ("_forward_impl", "class"), ("_forward_impl", "late_class"),
+    ("apply", "instance"), ("apply", "late_class"),
+])
+def test_wrapped_shared_entry_reads_completed_output(monkeypatch, reduction_case, target, owner):
+    runner, calls, hooks = reduction_case
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    obj = runner._quant_method if target == "apply" else runner
+    if owner != "instance":
+        obj = type(obj)
+    original = getattr(obj, target)
+
+    @functools.wraps(original)
+    def wrapped(*args):
+        shared, routed = original(*args)
+        return shared, routed + 7
+
+    if owner == "late_class":
+        hooks.install_moe(type(runner), runner.aiter)
+        setattr(obj, target, wrapped)
+    else:
+        setattr(obj, target, wrapped)
+        hooks.install_moe(type(runner), runner.aiter)
+    for rows in (1024, 512):
+        runner.partial, runner.out = runner.partial[:rows], runner.out[:rows]
+        runner.out.fill_(float("nan"))
+        assert torch.all(runner.forward(torch.ones_like(runner.out)) == 10)
+    assert calls == ["native", "native"]
+
+
+def test_nested_native_runner_cannot_defer_into_parent(monkeypatch, reduction_case):
+    runner, calls, hooks = reduction_case
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    hooks.install_moe(type(runner), runner.aiter)
+    x = torch.ones_like(runner.out)
+    nested = copy.copy(runner)
+    nested.routed_scaling_factor = 0.5
+    nested.out = torch.full_like(x, float("nan"))
+    results = []
+    runner.before_reduce = lambda: results.append(nested.forward(x))
+    assert torch.all(runner.forward(x) == 3)
+    assert torch.all(results[0] == 3)
+    assert calls == ["native", "fused"]
 
 
 def test_master_off_does_not_defer_or_fuse_reduction(monkeypatch, reduction_case):

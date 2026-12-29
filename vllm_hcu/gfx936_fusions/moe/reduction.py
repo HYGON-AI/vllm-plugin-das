@@ -43,9 +43,17 @@ class Reduction:
         native = runner.forward
         reducer = aiter_module.triton_moe_sum
         marlin = getattr(aiter_module, "fused_experts_impl_marlin", None)
-        # Deferring the sum is safe only when the runner and AITER agree on
-        # when its output becomes valid. Check both before publishing any hook.
-        if (not _can_rewrite(native, "forward", runner.__module__)
+        shared_entry = getattr(torch.ops.vllm, "moe_forward_shared", None)
+        # A wrapper anywhere between the reduction and the shared add can
+        # consume the unwritten output. Recomputing at the add is then too late.
+        consumers = {name: getattr(runner, name) for name in (
+            "_apply_quant_method", "_maybe_combine", "_forward_impl",
+            "_can_fuse_kimi_k3_latent_all_reduce", "_maybe_apply_routed_scale_to_output",
+            "apply_routed_output_transform",
+        ) if hasattr(runner, name)}
+        if (shared_entry is None or not _can_rewrite(native, "forward", runner.__module__)
+                or any(not _can_rewrite(fn, name, runner.__module__)
+                       for name, fn in consumers.items())
                 or not _can_rewrite(reducer, "triton_moe_sum", "aiter.ops.triton.fused_moe")
                 or (marlin is not None and not _can_rewrite(
                     marlin, "fused_experts_impl_marlin", aiter_module.__name__))):
@@ -74,8 +82,11 @@ class Reduction:
             if scope is not None and scope["deferred"]:
                 source, output, scaling = scope["input"]
                 if (henvs.optional_custom_op_enabled()
-                        and output.data_ptr() == routed.data_ptr() and shared.shape == routed.shape
-                        and shared.dtype == torch.bfloat16 and shared.is_contiguous()):
+                        and output.data_ptr() == routed.data_ptr()
+                        and output.shape == routed.shape == shared.shape
+                        and output.device == routed.device == shared.device
+                        and output.dtype == routed.dtype == shared.dtype
+                        and routed.is_contiguous() and shared.is_contiguous()):
                     try:
                         result = moe_sum_add(source, shared, scaling, scope["config"])
                     except BinaryUnavailable:
@@ -90,14 +101,27 @@ class Reduction:
 
         replacement = _compile(native, code, lineno, {"_gfx936_moe_final_sum": merge})
 
+        def can_defer(layer):
+            method = getattr(layer, "_quant_method", None)
+            expected = getattr(type(method), "_vllm_hcu_slimquant_moe_apply", None)
+            return (aiter_module.triton_moe_sum is maybe_reduce
+                    and getattr(aiter_module, "fused_experts_impl_marlin", None) is marlin
+                    and getattr(layer, "_forward_entry", None) is shared_entry
+                    and expected is not None and "apply" not in vars(method)
+                    and type(method).apply is expected
+                    and all(name not in vars(layer) and getattr(type(layer), name, None) is fn
+                            for name, fn in consumers.items()))
+
         @functools.wraps(reducer)
         def maybe_reduce(input_tensor, output_tensor, routed_scaling_factor=1.0, **kwargs):
             scope = _ROUTED.get()
             source, output = input_tensor, output_tensor
             if (scope is not None and henvs.optional_custom_op_enabled()
+                    and can_defer(scope["layer"])  # Callbacks can install wrappers mid-forward.
                     and not kwargs and output.shape == (scope["rows"], 2048)
                     and output.dtype == torch.bfloat16 and output.is_contiguous()
-                    and source.shape == (scope["rows"], 8, 2048) and source.device == output.device
+                    and source.shape == (scope["rows"], 8, 2048)
+                    and source.device == output.device == scope["device"]
                     and source.dtype == torch.bfloat16 and source.is_contiguous()
                     and routed_scaling_factor is not None
                     and output.data_ptr() != scope["hidden_ptr"]
@@ -111,9 +135,16 @@ class Reduction:
         def forward(layer, hidden_states, *args, **kwargs):
             # The eager policy uses concrete row bins and a Python scope.
             # During fullgraph tracing retain the original MoE custom-op path.
-            if (torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled()
-                    or aiter_module.triton_moe_sum is not maybe_reduce
-                    or getattr(aiter_module, "fused_experts_impl_marlin", None) is not marlin):
+            if torch.compiler.is_compiling():
+                return native(layer, hidden_states, *args, **kwargs)
+            if _ROUTED.get() is not None:
+                # A nested native runner must not defer into its caller's scope.
+                token = _ROUTED.set(None)
+                try:
+                    return native(layer, hidden_states, *args, **kwargs)
+                finally:
+                    _ROUTED.reset(token)
+            if not henvs.optional_custom_op_enabled():
                 return native(layer, hidden_states, *args, **kwargs)
             rows = hidden_states.size(0)
             cfg = hooks.policy.config("moe_sum_add", rows)
@@ -121,11 +152,13 @@ class Reduction:
             if (not cfg or not 512 <= rows <= 32768 or not eager(hidden_states)
                     or hidden_states.shape != (rows, 2048) or m.tp_size != 1 or m.dp_size != 1
                     or m.ep_size != 1 or m.pcp_size != 1 or m.is_sequence_parallel
-                    or layer.routed_scaling_factor != 1.0 or layer.routed_input_transform is not None
+                    or layer.routed_scaling_factor != 1.0
+                    or layer.routed_input_transform is not None
                     or layer.routed_output_transform is not None or layer._ep_fused_combine
-                    or layer.shared_experts is None):
+                    or layer.shared_experts is None or not can_defer(layer)):
                 return native(layer, hidden_states, *args, **kwargs)
-            scope = {"rows": rows, "hidden_ptr": hidden_states.data_ptr(),
+            scope = {"layer": layer, "rows": rows, "device": hidden_states.device,
+                     "hidden_ptr": hidden_states.data_ptr(),
                      "config": cfg, "input": None, "deferred": False}
             token = _ROUTED.set(scope)
             try:

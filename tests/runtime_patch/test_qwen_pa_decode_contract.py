@@ -7,13 +7,15 @@ These tests prove wrapper/loader behavior, not numerical validity of the GPU FA.
 from __future__ import annotations
 
 from contextlib import nullcontext
+import functools
 import importlib.util
 import json
 import math
 from pathlib import Path
 import subprocess
 import sys
-from types import ModuleType, SimpleNamespace
+from types import BuiltinFunctionType, ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -128,14 +130,32 @@ def test_registration_never_loads_the_extension(subject, monkeypatch):
 
     monkeypatch.setattr(runtime, "extension", forbidden_load)
     native = ModuleType("flash_attn_2_cuda")
-    native.paged_attention = lambda *a, **k: None
+    native.paged_attention = _cpu_native(lambda *a, **k: None)
     monkeypatch.setitem(sys.modules, "flash_attn_2_cuda", native)
     backend = SimpleNamespace(FlashAttentionImpl=type("Impl", (), {"forward": lambda *a: None}))
-    route = SimpleNamespace(_run_stride_aware_paged_attention=lambda arguments: arguments["out"])
+    route = _cpu_route(monkeypatch, lambda arguments: arguments["out"])
     runtime.install_backend(backend)
     runtime.install_interface()
     runtime.install_standalone_route(route)
+    assert native.paged_attention._qwen36_decode512
+    assert route._run_stride_aware_paged_attention._qwen36_standalone_pa512
     assert not loads
+
+
+def _cpu_native(reference):
+    # Model a builtin extension entry while exercising the real owner check.
+    return Mock(spec=BuiltinFunctionType, __name__="paged_attention",
+                __qualname__="paged_attention", side_effect=reference)
+
+
+def _cpu_route(monkeypatch, reference):
+    def _run_stride_aware_paged_attention(arguments, _reference=reference):
+        return _reference(arguments)
+
+    route = sys.modules[__name__]
+    monkeypatch.setattr(route, "_run_stride_aware_paged_attention",
+                        _run_stride_aware_paged_attention, raising=False)
+    return route
 
 
 @pytest.mark.parametrize("commit,library", [
@@ -171,11 +191,11 @@ def test_known_fp16_probability_builds_retain_each_original(subject, monkeypatch
         return value if standalone else None
     if standalone:
         parameters=dict(q=arguments[1][:,0],out=arguments[0])
-        route=SimpleNamespace(_run_stride_aware_paged_attention=original)
+        route = _cpu_route(monkeypatch, original)
         runtime.install_standalone_route(route)
         assert route._run_stride_aware_paged_attention(parameters) is arguments[0]
     else:
-        native=ModuleType("flash_attn_2_cuda");native.paged_attention=original
+        native=ModuleType("flash_attn_2_cuda");native.paged_attention=_cpu_native(original)
         monkeypatch.setitem(sys.modules,"flash_attn_2_cuda",native)
         runtime.install_interface();assert native.paged_attention(*arguments) is None
     assert len(selected)==1 and not runtime._workspaces
@@ -303,6 +323,55 @@ def _inputs(lengths=(7, 10), output_rank=4, output=True):
             upper, None, 1, -1, -1, True]
 
 
+@pytest.mark.parametrize("batch", [1, 2, 64])
+@pytest.mark.parametrize("standalone", [False, True])
+@pytest.mark.parametrize("decorated", [False, True])
+def test_pa_keeps_preinstalled_proxy(subject, monkeypatch, batch, standalone, decorated):
+    runtime, _ = subject
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: True))
+    monkeypatch.setattr(runtime, "supported_device", lambda device: True)
+    monkeypatch.setattr(runtime, "_candidate_resources", lambda device: pytest.fail("bypassed proxy"))
+    monkeypatch.setattr(runtime, "_unit_scales", runtime.contextvars.ContextVar("unit", default=True))
+    args = _inputs((10,) * batch, output_rank=3)
+    out, q, k, v, _, table, lengths = args[:7]
+    if standalone:
+        target = ModuleType("vllm_hcu.v1.attention.backends.fa_utils")
+        name = "_run_stride_aware_paged_attention"
+        params = dict(q=q[:, 0], k=k, v=v, out=out, block_table=table, seqused_k=lengths,
+                      max_seqlen_k=args[12], max_seqlen_q=1, layout="bhsd", causal=True,
+                      cu_seqlens_q=torch.arange(batch + 1, dtype=torch.int32))
+        assert runtime._standalone_route_supported(params)
+        arguments = (params,)
+    else:
+        target = ModuleType("flash_attn_2_cuda")
+        monkeypatch.setitem(sys.modules, target.__name__, target)
+        name = "paged_attention"
+        assert runtime._native_supported(tuple(args))
+        arguments = args
+
+    def original(*inputs):
+        result = inputs[0]["out"] if standalone else inputs[0]
+        result.fill_(2)
+        return result if standalone else None
+
+    def proxy(*inputs):
+        result = original(*inputs)
+        out.add_(7)
+        return result
+
+    if decorated:
+        functools.update_wrapper(proxy, original)
+    setattr(target, name, proxy)
+    if standalone:
+        runtime.install_standalone_route(target)
+    else:
+        runtime.install_interface()
+    assert getattr(target, name) is proxy
+    out.zero_()
+    assert getattr(target, name)(*arguments) is (out if standalone else None)
+    assert torch.all(out == 9)
+
+
 @pytest.fixture
 def calls(subject, monkeypatch):
     """Exercise the real wrappers with CPU buffers and a non-native operator."""
@@ -347,7 +416,7 @@ def calls(subject, monkeypatch):
         return out
 
     native = ModuleType("flash_attn_2_cuda")
-    native.paged_attention = reference
+    native.paged_attention = _cpu_native(reference)
     monkeypatch.setitem(sys.modules, "flash_attn_2_cuda", native)
     operator = SimpleNamespace(forward=forward,fa_commit="96fe836ccb72a2ffe725b749ec274a0acef1b42c",
                                library_sha256="6cfed0f531788ac118221708702176260dda4587349fdf12207d2696985d3dac",
@@ -697,7 +766,9 @@ def test_real_standalone_guard_rejects_output_overlapping_descale(subject, monke
 
 @pytest.mark.parametrize("supplied_output", [False, True])
 @pytest.mark.parametrize("lengths", [(0, 7, 513), (0, 0)])
-def test_standalone_audits_saved_stride_aware_unit_scale_and_zero_contract(calls, supplied_output, lengths):
+def test_standalone_audits_saved_stride_aware_unit_scale_and_zero_contract(
+    calls, monkeypatch, supplied_output, lengths,
+):
     runtime, native, state, operator, _, write = calls
     arguments = _inputs(lengths=lengths, output_rank=3, output=supplied_output)
     query = arguments[1].squeeze(1)
@@ -731,7 +802,7 @@ def test_standalone_audits_saved_stride_aware_unit_scale_and_zero_contract(calls
         return out
 
     operator.forward = forward
-    route = SimpleNamespace(_run_stride_aware_paged_attention=fallback)
+    route = _cpu_route(monkeypatch, fallback)
     runtime.install_standalone_route(route)
     produced = route._run_stride_aware_paged_attention(parameters)
     if supplied_output:
@@ -801,6 +872,20 @@ def test_backend_unit_scope_requires_host_number_and_restores_tensor_binding(sub
     assert observed[0][0] is expected
     assert observed[0][1] == ((key,value) if expected else (None,None))
     assert (runtime._unit_scales.get(),runtime._unit_scale_tensors.get()) == before
+
+
+def test_backend_preserves_keyword_only_layer(subject):
+    runtime, _ = subject
+
+    def original(self, *, layer, gain):
+        assert runtime._unit_scales.get()
+        return gain
+
+    backend = SimpleNamespace(FlashAttentionImpl=type("Impl", (), {"forward": original}))
+    runtime.install_backend(backend)
+    layer = SimpleNamespace(_k_scale_float=1., _v_scale_float=1.)
+    assert backend.FlashAttentionImpl().forward(layer=layer, gain=7) == 7
+    assert not runtime._unit_scales.get()
 
 
 @pytest.mark.parametrize('batch,stride,table_numel,expected', [

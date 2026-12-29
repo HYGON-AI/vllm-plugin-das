@@ -320,6 +320,33 @@ def _run_cpu_suite():
                     self.assertIsNone(quant.take(consumer, out))
                     self.assertFalse(hasattr(out, quant._CARRIER_ATTRIBUTE))
 
+        def test_eager_add_invalidates_both_operands_even_on_fallback(self):
+            first, second, consumer = norm.HcuGemmaRMSNorm(), norm.HcuGemmaRMSNorm(), Projection()
+
+            def add(x, residual, weight, eps):
+                # Emulate native writes that do not bump PyTorch versions.
+                native_add(x.data, residual.data, weight, eps)
+
+            def execute(x, residual, weight):
+                if residual is not None:
+                    add(x, residual, weight, 1e-6)
+                return x, *quantize(x)
+
+            with (torch.no_grad(), patch.object(quant, 'COMPILED_ENABLED', False),
+                  patch.object(quant, 'BOUND_ONLY', False),
+                  patch.object(quant, 'supports', return_value=True),
+                  patch.object(quant, '_execute', execute),
+                  patch.object(norm_module, 'gemma_fused_add_rmsnorm', add)):
+                x = torch.ones(4, 2048, dtype=torch.bfloat16)
+                output, residual = second(-2 * x, first(x.clone()))
+                self.assertTrue(residual.eq(-1).all())
+                self.assertIsNone(quant.take(consumer, residual))
+                self.assertTrue(quant.take(consumer, output)[0].eq(-127).all())
+                second.register_forward_hook(lambda *args: None)
+                output, _ = second(first(x.clone()), -2 * x)
+                self.assertTrue(output.eq(-1).all())
+                self.assertIsNone(quant.take(consumer, output))
+
         def test_eager_checks_policy_only_for_a_pending_operand(self):
             quant.COMPILED_ENABLED = False
             producer, consumer = norm.HcuGemmaRMSNorm(), Projection()

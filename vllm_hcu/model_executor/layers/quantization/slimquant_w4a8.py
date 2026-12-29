@@ -205,6 +205,8 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
             )
         return scheme.apply_weights(layer, x, bias=bias)
 
+    _vllm_hcu_slimquant_apply = apply
+
     def supports_quanted_inputs(self) -> bool:
         return True
 
@@ -792,3 +794,5 @@ class SlimQuantW4A8Int8AiterMoEMethod(FusedMoEMethodBase):
             activation_scale=i_s,
             output_dtype=output_dtype,
         )
+
+    _vllm_hcu_slimquant_moe_apply = apply

@@ -8,12 +8,30 @@ import functools
 import importlib
 import inspect
 from collections.abc import Callable, Sequence
-from types import ModuleType
+from types import MethodType, ModuleType
 from typing import Any
 
 
 class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""
+
+
+def has_vision_quant_override(layer):
+    """Avoid bypassing a custom W8A8 implementation or changing its bias."""
+    def changed(obj, name, saved):
+        expected = getattr(type(obj), saved, None)
+        if expected is None:
+            return False
+        # Read the bound method so Dynamo guards instance replacements too.
+        bound = getattr(obj, name, None)
+        return (not isinstance(bound, MethodType) or bound.__func__ is not expected
+                or bound.__self__ is not obj)
+
+    return changed(
+        getattr(layer, "quant_method", None), "apply", "_vllm_hcu_slimquant_apply"
+    ) or changed(
+        getattr(layer, "scheme", None), "apply_weights", "_vllm_hcu_w8a8_apply_weights"
+    )
 
 
 def declared_forward(cls, *, inherited=False):

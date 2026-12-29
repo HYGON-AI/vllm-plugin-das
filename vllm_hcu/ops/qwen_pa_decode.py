@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import threading
+from types import BuiltinFunctionType, FunctionType
 
 import torch
 from vllm_hcu.platforms import envs as henvs
@@ -341,7 +342,8 @@ def install_backend(module):
     if getattr(original, '_qwen36_unit_scale_scope', False):
         return
     @functools.wraps(original)
-    def forward(self, layer, *args, **kwargs):
+    def forward(self, *args, **kwargs):
+        layer = args[0] if args else kwargs.get('layer')
         known = (getattr(layer, '_k_scale_float', None), getattr(layer, '_v_scale_float', None))
         unit = all(type(value) in (int, float) and value == 1. for value in known)
         token = _unit_scales.set(unit)
@@ -349,7 +351,7 @@ def install_backend(module):
             (getattr(layer, '_k_scale', None), getattr(layer, '_v_scale', None))
             if unit else (None, None))
         try:
-            return original(self, layer, *args, **kwargs)
+            return original(self, *args, **kwargs)
         finally:
             _unit_scale_tensors.reset(bindings)
             _unit_scales.reset(token)
@@ -471,12 +473,23 @@ def _log_selected(entry, prepared):
         _selected_entries.add(entry)
 
 
+def _is_original_pa_entry(fn, module, name):
+    # PA512 replaces the computation outright. A decorated entry or even
+    # a plain Python proxy can add behavior that the candidate cannot replay.
+    if hasattr(fn, '__wrapped__'):
+        return False
+    if name == 'paged_attention':
+        return isinstance(fn, BuiltinFunctionType) and fn.__name__ == name
+    return (isinstance(fn, FunctionType) and fn.__globals__ is vars(module)
+            and fn.__code__.co_name == name and not fn.__closure__)
+
+
 def install_interface():
     if not enabled():
         return
     import flash_attn_2_cuda as native
     original = native.paged_attention
-    if getattr(original, '_qwen36_decode512', False):
+    if not _is_original_pa_entry(original, native, 'paged_attention'):
         return
     audit = os.environ.get('VLLM_HCU_QWEN_PA_DECODE_AUDIT', '0') == '1'
     if audit and os.environ.get('VLLM_HCU_QWEN_PA_DECODE_AUDIT_ORACLE', '0') == '1':
@@ -590,7 +603,7 @@ def install_standalone_route(module):
     if not enabled():
         return
     original = module._run_stride_aware_paged_attention
-    if getattr(original, '_qwen36_standalone_pa512', False):
+    if not _is_original_pa_entry(original, module, '_run_stride_aware_paged_attention'):
         return
     audit = os.environ.get('VLLM_HCU_QWEN_PA_DECODE_AUDIT', '0') == '1'
     marker = os.environ.get('VLLM_HCU_QWEN_PA_DECODE_AUDIT_AFTER')

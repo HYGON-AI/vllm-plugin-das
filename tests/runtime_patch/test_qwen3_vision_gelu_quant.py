@@ -74,6 +74,7 @@ def test_supported_path_passes_prequantized_operand_once(monkeypatch):
             calls.append("fc1")
             return projected
 
+        act_fn = torch.nn.GELU()
         linear_fc2 = SimpleNamespace(
             _forward_with_hcu_quanted=lambda value, pair: (value, pair)
         )
@@ -277,6 +278,21 @@ def test_plain_child_proxy_before_gelu(monkeypatch, vision_mlp, target):
     patch.apply_to_module(module)
     assert torch.equal(MLP().forward(x.zero_()), torch.full_like(x, 10))
     assert calls == [target]
+
+
+@pytest.mark.parametrize("target", ["act_fn", "linear_fc2"])
+def test_fc1_hook_replacement_applies_on_next_call(vision_mlp, target):
+    mlp, x, calls = vision_mlp
+    x.zero_()
+    replacement = torch.nn.Identity()
+    replacement.register_forward_hook(lambda m, a, y: y + 7)
+    with mlp.linear_fc1.register_forward_hook(
+        lambda *_: setattr(mlp, target, replacement)
+    ):
+        # Core resolves both outer callables before entering FC1.
+        assert torch.equal(mlp.forward(x), x + 3)
+    assert torch.equal(mlp.forward(x), x + (10 if target == "act_fn" else 7))
+    assert not calls
 
 
 def test_real_module_hooks_modify_fallback_outputs(vision_mlp):

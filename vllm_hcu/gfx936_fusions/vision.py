@@ -7,7 +7,11 @@ import importlib
 
 import torch
 
-from vllm_hcu.patch.worker.op_opt._common import declared_forward, passthrough_forward
+from vllm_hcu.patch.worker.op_opt._common import (
+    declared_forward,
+    has_vision_quant_override,
+    passthrough_forward,
+)
 from vllm_hcu.patch.worker.op_opt._vision_rotary import (
     record_rotary_dispatch,
     supports_rotary_dispatch,
@@ -71,6 +75,7 @@ def _supports_packed(layer):
     scheme = getattr(layer, "scheme", None)
     method = getattr(layer, "quant_method", None)
     return (getattr(layer, "tp_size", None) == 1
+            and not has_vision_quant_override(layer)
             and callable(getattr(scheme, "supports_quanted_inputs", None))
             and scheme.supports_quanted_inputs()
             # _linear passes the packed keyword directly to method.apply.
@@ -81,23 +86,24 @@ def _supports_packed(layer):
             and layer.weight.dtype == torch.int8)
 
 
+def _dense_bf16(t, device, shape):
+    # Raw pointers don't carry stride or lazy negation metadata.
+    return (isinstance(t, torch.Tensor) and t.shape == shape and t.device == device
+            and t.dtype == torch.bfloat16 and t.layout == torch.strided
+            and t.is_contiguous() and not t.is_neg())
+
+
 def _norm_add_params(norm, x, attention, rows, cfg):
     # Attention hooks can replace norm2 or mutate its parameters in place.
     if (type(norm) is not torch.nn.LayerNorm or norm.normalized_shape != (1152,)
-            or x.shape[-1:] != (1152,) or x.numel() != rows * 1152
-            or not isinstance(attention, torch.Tensor) or attention.shape != x.shape):
+            or x.shape[-1:] != (1152,) or x.numel() != rows * 1152):
         return None
     weight, bias, eps = norm.weight, norm.bias, norm.eps
-    if (type(eps) is not float or not isinstance(weight, torch.Tensor)
-            or not isinstance(bias, torch.Tensor) or weight.shape != bias.shape
-            or weight.shape != (1152,)):
+    if (type(eps) is not float
+            or not all(_dense_bf16(t, x.device, x.shape) for t in (x, attention))
+            or not all(_dense_bf16(t, x.device, (1152,)) for t in (weight, bias))
+            or ("hip_quant" in cfg and any(t.data_ptr() % 8 for t in (x, attention, weight, bias)))):
         return None
-    # Raw pointers don't carry stride or lazy negation metadata.
-    for t in (x, attention, weight, bias):
-        if (t.device != x.device or t.dtype != torch.bfloat16
-                or t.layout != torch.strided or not t.is_contiguous() or t.is_neg()
-                or ("hip_quant" in cfg and t.data_ptr() % 8)):
-            return None
     return weight, bias, eps
 
 
@@ -146,33 +152,35 @@ class Vision:
                 raise UnusedPrequant("Vision MLP requires native module calls")
             return self.original_mlp(mlp, x)
         rows = x.numel() // x.shape[-1]
-        fc1, fc2 = mlp.linear_fc1, mlp.linear_fc2
+        fc1, activation, fc2 = mlp.linear_fc1, mlp.act_fn, mlp.linear_fc2
         fc1_supported = _supports_packed(fc1)
         if packed is not None and not fc1_supported:
             raise UnusedPrequant("Vision FC1 no longer accepts packed input")
         supported = (fc1_supported and _supports_packed(fc2)
                      and self.activation_name == "gelu_pytorch_tanh"
-                     and not fc1.skip_bias_add and fc1.bias is not None
-                     and fc1.bias.dtype == torch.bfloat16 and fc1.bias.numel() == 4304
+                     and not fc1.skip_bias_add and _dense_bf16(fc1.bias, x.device, (4304,))
                      and not fc1.return_bias and not fc2.return_bias)
         if not (eager(x) and supported):
             if packed is not None:
-                return fc2(mlp.act_fn(_linear(fc1, x, packed)))
+                return fc2(activation(_linear(fc1, x, packed)))
             return self.original_mlp(mlp, x)
         cfg = self.policy.config("gelu", rows)
         if cfg:
             from .vision_kernels import gelu_quant
 
+            bias = fc1.bias
             unbiased = _linear(fc1, x, packed, bias=False)
+            if not _dense_bf16(unbiased, x.device, (*x.shape[:-1], 4304)):
+                return fc2(activation(unbiased + bias))
             try:
-                quant = gelu_quant(unbiased, fc1.bias, mlp.act_fn, cfg)
+                quant = gelu_quant(unbiased, bias, activation, cfg)
                 out = _linear(fc2, unbiased, quant)
             except (BinaryUnavailable, UnusedPrequant):
-                return fc2(mlp.act_fn(unbiased + fc1.bias))
+                return fc2(activation(unbiased + bias))
             self.policy.observe("gelu", rows)
             return out
         if packed is not None:
-            return fc2(mlp.act_fn(_linear(fc1, x, packed)))
+            return fc2(activation(_linear(fc1, x, packed)))
         return self.original_mlp(mlp, x)
 
     def install_vision(self, block):
@@ -297,11 +305,9 @@ class Vision:
             return None
         rows = packed.shape[0] * packed.shape[1]
         cfg = self.policy.config("rope", rows)
-        if (not cfg or not eager(packed) or not packed.is_contiguous()
-                or packed.size(-1) != 3 * 16 * 72 or cosine.shape != (packed.shape[0], 36)
-                or sine.shape != cosine.shape or not cosine.is_contiguous()
-                or not sine.is_contiguous() or cosine.device != packed.device
-                or sine.device != packed.device or cosine.dtype != sine.dtype
+        if (not cfg or not eager(packed)
+                or not _dense_bf16(packed, packed.device, (*packed.shape[:2], 3 * 16 * 72))
+                or not all(_dense_bf16(t, packed.device, (packed.shape[0], 36)) for t in (cosine, sine))
                 or not supports_rotary_dispatch(layer)):
             return None
         from .vision_kernels import rope_pack

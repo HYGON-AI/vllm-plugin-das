@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from ._common import (
     already_applied,
     declared_forward,
+    has_vision_quant_override,
     load_exact_module,
     passthrough_forward,
     require_class,
@@ -91,6 +92,7 @@ def _supports_fusion(mlp, x):
         and callable(scheme_supports)
         and scheme_supports()
         and type(fc2) is RowParallelLinear
+        and not has_vision_quant_override(fc2)
         and not _has_activation_or_fc2_override(mlp)
         # RowParallelLinear otherwise discards the pair and consumes the
         # pre-GELU projection, which may also be missing its deferred bias.
@@ -133,6 +135,7 @@ def _supports_bias_projection(mlp, x):
         and getattr(fc1, "tp_size", None) == 1
         and not getattr(fc1, "return_bias", True)
         and not getattr(fc1, "skip_bias_add", True)
+        and not has_vision_quant_override(fc1)
         and type(method).__name__ == "SlimQuantW4A8Int8LinearMethod"
         and type(method).__module__
         == "vllm_hcu.model_executor.layers.quantization.slimquant_w4a8"
@@ -167,6 +170,7 @@ def _supports_padded_fc2(mlp, *, require_loader_tracking=True):
     return (
         not getattr(fc2, "return_bias", True)
         and not getattr(fc2, "skip_bias_add", True)
+        and not has_vision_quant_override(fc2)
         and getattr(fc2, "params_dtype", None) == torch.bfloat16
         and type(method).__name__ == "SlimQuantW4A8Int8LinearMethod"
         and type(method).__module__
@@ -224,24 +228,27 @@ def apply_to_module(module: ModuleType) -> bool:
 
     @functools.wraps(original)
     def forward(self, x):
+        # Core resolves fc2(activation(fc1(x))) from the outside in.
+        # An FC1 hook may replace either module for subsequent calls.
+        fc2, activation = self.linear_fc2, self.act_fn
         bias = None
         if bias_enabled and _supports_bias_projection(self, x):
             # Same TP1 SlimQuant method/weight/scale; defer only its bias add.
+            bias = self.linear_fc1.bias
             projected = self.linear_fc1.quant_method.apply(
                 self.linear_fc1, x, bias=None
             )
-            bias = self.linear_fc1.bias
         else:
             projected = self.linear_fc1(x)
-        if not _supports_fusion(self, projected):
+        if (activation is not self.act_fn or fc2 is not self.linear_fc2
+                or not _supports_fusion(self, projected)):
             if bias is not None:
                 projected = projected + bias
-            return self.linear_fc2(self.act_fn(projected))
+            return fc2(activation(projected))
         # The reference activation supplies only shape/dtype to the INT8 GEMM;
         # its values are replaced by the explicitly supplied (q, scale) pair.
         if padded_enabled and _supports_padded_fc2(self):
             q, scale = gelu_quant_int8_padded(projected, bias)
-            fc2 = self.linear_fc2
             output = vision_padded_linear(
                 q, scale, fc2.weight, fc2.weight_scale, fc2.bias
             )
@@ -279,7 +286,7 @@ def apply_to_module(module: ModuleType) -> bool:
                     "HCU Qwen vision bias+GELU+INT8 fusion selected from %s", __file__
                 )
             logger.info_once("HCU Qwen vision GELU+INT8 fusion selected from %s", __file__)
-        return self.linear_fc2._forward_with_hcu_quanted(projected, quanted)
+        return fc2._forward_with_hcu_quanted(projected, quanted)
 
     # A pre-hook can supply arguments accepted only by a prior decorator.
     if not enabled:

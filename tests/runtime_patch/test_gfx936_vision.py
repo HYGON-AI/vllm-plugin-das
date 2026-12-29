@@ -470,6 +470,27 @@ def test_norm_add_uses_current_affine_parameters(monkeypatch, vision_block, rows
             assert torch.equal(out, residual + block.norm2(residual))
 
 
+@pytest.mark.parametrize("change", ["stride", "negative", "shape", "projection", "dense"])
+def test_gelu_checks_raw_operands(monkeypatch, unpatched_vision_block, change):
+    block, kernels, hooks = unpatched_vision_block
+    vision = sys.modules[type(hooks).__module__]
+    hooks.install_vision(block)
+    fc1 = block.mlp.linear_fc1
+    x = torch.zeros(1344, 1, 4304, dtype=torch.bfloat16)
+    if change == "stride":
+        fc1.bias = torch.tensor([0., 7.], dtype=x.dtype).repeat(4304)[::2]
+    elif change == "negative":
+        fc1.bias = torch._neg_view(fc1.bias)
+    elif change == "shape":
+        fc1.bias = fc1.bias[None]
+    projected = torch._neg_view(x) if change == "projection" else x
+    monkeypatch.setattr(vision, "_linear", lambda layer, x, *a, **kw: projected if layer is fc1 else x)
+    pack = Mock(return_value=(x, None))
+    monkeypatch.setattr(kernels, "gelu_quant", pack)
+    assert torch.equal(block.mlp(x), x)
+    assert pack.call_count == int(change == "dense")
+
+
 def test_gelu_table_tracks_approximation(monkeypatch):
     stub_fusion_binaries(monkeypatch)
     kernels = load_provider(monkeypatch, "vision_kernels")
@@ -815,7 +836,10 @@ def test_packed_linear_requires_method_support(monkeypatch, unpatched_vision_blo
     def apply(layer, x, bias, *, x_and_scale_quanted):
         assert vision._use_prequant(x, x_and_scale_quanted)
         consumed.append(layer)
-        return x_and_scale_quanted[0]
+        value = x_and_scale_quanted[0]
+        if layer is fc1 and bias is None:
+            return torch.nn.functional.pad(value, (0, 4304 - 1152))
+        return value[..., :1152]
 
     fc1, fc2 = block.mlp.linear_fc1, block.mlp.linear_fc2
     fc2.bias = None

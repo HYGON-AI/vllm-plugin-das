@@ -252,6 +252,12 @@ def test_projection_guard_is_narrow(monkeypatch, unsupported):
         x = torch.empty(8, 1, 1152, dtype=torch.bfloat16, device="cuda")
         residual = torch.empty(4 if unsupported == "residual_shape" else 8, 1, 1152, dtype=torch.bfloat16, device="cuda")
         assert patch._supports_output_residual(SimpleNamespace(proj=proj), x, residual) is (unsupported is None)
+        if unsupported is None:
+            # The inner attention can register a global hook after entry.
+            module = torch.nn.modules.module
+            for register in (module.register_module_forward_pre_hook, module.register_module_forward_hook):
+                with register(lambda *_: None):
+                    assert not patch._supports_output_residual(SimpleNamespace(proj=proj), x, residual)
 
 
 def test_consumed_qkv_storage_released_before_output_projection(monkeypatch):

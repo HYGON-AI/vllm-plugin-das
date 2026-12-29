@@ -32,8 +32,9 @@ class _TrackedDefaultWeightLoader:
     def __call__(self, param, loaded_weight):
         with _weight_lock(param):
             self.original(param, loaded_weight)
-            if self.matches(param):
-                _refresh_cached_weight_locked(param)
+            # A temporary proxy may delegate to us. Graphs still hold the
+            # existing pad even while new consumers cannot qualify for it.
+            _refresh_cached_weight_locked(param)
 
 
 def _bind_tracked_default_loader(weight, owner, original):

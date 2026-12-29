@@ -168,6 +168,7 @@ def apply_to_module(module: ModuleType) -> bool:
     setattr(int8_module, "apply_int8_linear", apply_int8_linear)
     setattr(scheme_class, "_vllm_hcu_original_process_weights", original_process)
     setattr(scheme_class, "_vllm_hcu_original_apply_weights", original_apply)
+    setattr(scheme_class, "_vllm_hcu_w8a8_apply_weights", hcu_apply_weights)
     setattr(
         scheme_class,
         "process_weights_after_loading",

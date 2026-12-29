@@ -75,8 +75,9 @@ def _forward_mlp_residual(mlp, x, residual, quanted_norm=None, input_norm=None):
         projected = mlp.linear_fc1.quant_method.apply(
             mlp.linear_fc1, x, bias=None, x_and_scale_quanted=quanted_norm)
     if not mlp_patch._supports_fusion(mlp, projected):
-        del projected
-        return residual + mlp(x)
+        # FC1 has already run without its bias. Finish the ordinary MLP
+        # instead of executing the projection a second time.
+        return residual + mlp.linear_fc2(mlp.act_fn(projected + mlp.linear_fc1.bias))
     if quanted_norm is not None:
         del quanted_norm
         if input_norm is not None:
