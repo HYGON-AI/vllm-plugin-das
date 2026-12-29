@@ -33,6 +33,11 @@ def clear_lookup(fn):
         raise RuntimeError("Lookup cache not empty")
 
 
+def matched(observed, pair, key):
+    expected = [(int(mode), key) for mode in pair.split("+")]
+    return bool(observed) and observed == expected * (len(observed) // 2)
+
+
 def make_tables(out):
     path = HERE / TABLE
     verify(path, TABLE_SHA)
@@ -226,7 +231,7 @@ def bench(torch, out, sizes):
                     )
 
                 g, y, checks = capture(torch, fn, buf, other, ref, expected)
-                if set(observed) != {(int(pair.split("+")[0]), key)}:
+                if not matched(observed, pair, key):
                     raise RuntimeError((m, pair, key, observed[:6]))
                 bank[pair] = (g, y)
                 logs[pair] = {

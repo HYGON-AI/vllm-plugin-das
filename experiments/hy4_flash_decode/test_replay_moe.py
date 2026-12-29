@@ -68,3 +68,11 @@ class TableTests(unittest.TestCase):
         self.assertEqual(inner.cache_info().currsize, 1)
         clear_lookup(outer)
         self.assertEqual(inner.cache_info().currsize, 0)
+
+    def test_both_stage_lookups(self):
+        from replay_moe import matched
+
+        obs = [(11201101, 48), (21201101, 48)]
+        self.assertTrue(matched(obs * 3, PAIRS[0], 48))
+        for bad in ([], obs[:1], obs[::-1], obs + obs[:1], obs[:1] + [(21201101, 24)]):
+            self.assertFalse(matched(bad, PAIRS[0], 48))
