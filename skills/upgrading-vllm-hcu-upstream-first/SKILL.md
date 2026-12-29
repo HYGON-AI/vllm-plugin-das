@@ -5,6 +5,23 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+## Reuse shared operators across models
+
+Before adding a vendor kernel, check the pinned Core interface and the public
+Adapter and Plugin APIs. Identify other callers with the same tensor contract.
+Keep model code responsible for model semantics. Put package discovery,
+signature adaptation, configuration, capability checks and dispatch in one
+shared component. Do not branch on model names to select a general kernel.
+Preserve explicit Core choices, the master switch and existing defaults.
+
+For example, a caller with gathered FP8 keys can use
+`hcu_adapter.bridges.vllm_prefill_mqa.fp8_mqa_logits` with Core's five arguments.
+Use the Adapter deployment setting `ops.vllm_prefill_mqa_logits` for provider
+selection. Keep paged cache handling separate. Test a standalone caller,
+existing consumers, unsupported layouts, a missing package, disabled controls
+and changed inputs on graph replay. Report actual dispatch, numerical
+agreement and timing separately from model-level qualification.
+
 ## HCU naming and runtime decisions
 
 Use HCU in project identifiers, comments, tests, documentation, logs and review
