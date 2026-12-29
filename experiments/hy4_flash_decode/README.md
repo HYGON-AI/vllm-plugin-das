@@ -273,3 +273,16 @@ global idle calculation is restricted to the time intersection and interior
 holes longer than 2 ms with no recorded GPU work on any rank. Gloo overlap
 does not establish causality. Neither local nor global holes directly predict
 removable latency. Keep the full capture and its separate timing logs.
+
+## Greedy checks outside timing
+
+Run compare_tokens.py with a single port twice on the same service and prompts.
+Use a separate output directory for each run. Pass --scores only on the second
+run. Each invocation generates two repetitions per prompt. For example, after
+obtaining a repeatable scored reference on the control service, run
+`python3 -B audit_greedy.py "$REFERENCE_SCORED" "$PLAIN" "$SCORED"`.
+The tool rejects different input digests and incomplete score data. It reports
+repeatability and agreement with the control separately. The top-two margin is
+only comparable until the first differing token. A nonzero exit requires
+investigation. A zero exit does not prove model accuracy or equivalence of
+stochastic distributions.
