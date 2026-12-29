@@ -201,21 +201,25 @@ def test_eplb_first_failure_retry_and_report(monkeypatch, eplb) -> None:
 
 
 @pytest.mark.parametrize("explicit", [True, False])
-@pytest.mark.parametrize("denied", [False, True])
-def test_redacted_factory_frames(coordinator, explicit, denied, eplb) -> None:
+@pytest.mark.parametrize("failure", [ImportError, PermissionError, AttributeError])
+def test_redacted_factory_frames(coordinator, explicit, failure, eplb) -> None:
     from vllm_hcu.patch.runtime_state import display_target
 
     target = eplb.TARGET_MODULE
 
+    module = ModuleType(target)
+
     def dependency():
-        if denied:
+        if failure is AttributeError:
+            return module.DeepseekV4MoE
+        if failure is PermissionError:
             raise PermissionError(13, "permission denied", target)
         raise ImportError(target)
 
     def factory():
         try:
             dependency()
-        except (ImportError, PermissionError) as exc:
+        except failure as exc:
             if explicit:
                 raise RuntimeError("load failed") from exc
             raise RuntimeError("load failed")
@@ -227,11 +231,11 @@ def test_redacted_factory_frames(coordinator, explicit, denied, eplb) -> None:
         importlib.import_module(name)
     error = caught.value
     inner = error.__cause__ if explicit else error.__context__
-    if denied:
-        assert isinstance(inner, PermissionError)
+    assert type(inner) is failure
+    if failure is PermissionError:
         assert inner.errno == 13 and inner.filename == display_target(target)
-    else:
-        assert isinstance(inner, ImportError)
+    elif failure is AttributeError:
+        assert inner.name == "DeepseekV4MoE" and inner.obj is module
     assert error.__suppress_context__ is explicit
     assert (error.__cause__ is None) is not explicit
     assert "factory" in [f.name for f in traceback.extract_tb(error.__traceback__)]
