@@ -423,3 +423,11 @@ sizes and draft settings fixed. The last two set
 in a new profile. This reorders BF16 addition and projection. Require output
 and accuracy comparisons, including separate joint and per-option results,
 before accepting it. Unsupported versions must be requalified.
+
+After a successful fixed-width stable-router diagnostic, run
+`python3 -B align_tp.py "$TRIAL/profiles" > "$TRIAL/cycles.json"`. It aligns
+41 routed layers per step across TP ranks using the first stable gate and
+discards partial cycles. Check the cycle count. The family labels are kernel
+name heuristics. Simultaneous work across families is counted once in overlap.
+An exclusive duration measures device activity, not the time a proposed
+optimization would save.
