@@ -388,3 +388,24 @@ match the requested variant. The trial changes the original 48-row nearest
 lookup, which also covers other sizes. Check all relevant widths separately.
 Keep failures, memory settings and scores. Host Engram and device Engram
 runs have different memory budgets for prefix caching.
+
+## Diagnose the fixed-width TP4 candidate
+
+Start an independent TP4 service with the same arguments as the measured
+candidate, a new run directory and port, and add `--profile`. Never use this
+service for throughput or latency scores. With the original benchmark client
+environment active, run the following after the service becomes ready.
+
+```bash
+python3 -Bu trace_trial.py --trial "$TRIAL/trial.json" --out "$TRIAL/diagnostics" \
+  --kit "$KIT" --datasets "$DATASETS" --bucket 256k --concurrency 8
+```
+
+Use the matching dataset directory for each bucket. This repeats the pinned
+kit's fill, touch and full-length warmups. The diagnostic uses a fresh client
+with the same load and starts capture after the first tokens of the full
+concurrent wave arrive. Check the exit status before using ranks.json. The
+checks require five live decode annotations per rank at the requested batch,
+fixed DFly width, all requests completed, prefix hits of at least 99.9%,
+no preemption and active speculative decoding. Failed traces stay on disk.
+Keep raw profiles separate from timed benchmark output.

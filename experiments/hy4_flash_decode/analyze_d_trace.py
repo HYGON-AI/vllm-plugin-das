@@ -65,6 +65,7 @@ def summarize(events):
     ]
     return {
         "step_annotations": len(steps),
+        "contexts": [s[2] for s in sorted(steps)],
         "gpu_span_ms": (intervals[-1][1] - intervals[0][0]) / 1000,
         "busy_union_ms": sum(b - a for a, b in intervals) / 1000,
         "gaps_over_2ms": sum(b - a for a, b in holes) / 1000,
