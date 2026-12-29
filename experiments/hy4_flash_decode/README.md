@@ -932,3 +932,22 @@ downstream check). Retain mismatches and avoid selecting a new service
 path from latency alone. The alternatives were motivated by the
 [merged value and gate projection in vLLM](https://github.com/vllm-project/vllm/blob/36735366b89758f294b650bb263e6812f3c41a6b/vllm/models/hy_v4_flash/nvidia/compressed_indexer.py#L70-L80)
 and the [key and head projection in SGLang](https://github.com/sgl-project/sglang/blob/493fe054b13d73c28676514464d13b9da01ffef5/python/sglang/srt/models/hunyuan_v4_flash.py#L512-L524).
+
+### Local gate overlap during TP4 decode graph capture
+
+[Ascend's graph decode implementation](https://github.com/vllm-project/vllm-ascend/blob/3f890258a62f558a234ab4d8b8c9bd4c1223eb41/vllm_ascend/models/hy_v4_flash/attention.py#L1305-L1330)
+schedules its output gate independently of paged attention. This experiment
+uses a per-device HIP stream for the existing local W4A8 model's linear
+gate. It joins before sigmoid and projection. The gate buffer adds a copy.
+Concurrent execution and contention must be checked on the target HCU.
+
+```bash
+python3 -B stage_attention_gate.py "$ROPE_SRC" "$WORK/tp_attngate"
+```
+
+Keep the generated plugin in its own process as this changes a private
+operator schema. Use the TP4 DFly3 rotation recipe and fresh compiler
+caches. Verify graph capture messages for 32 rows at local widths 2048
+and 4096 on all four ranks. Check parity and the unprofiled client
+against the rotation control. Eager calls run the original projection
+on the main stream and copy the result to the new output buffer.
