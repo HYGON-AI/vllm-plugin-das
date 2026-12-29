@@ -18,6 +18,7 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import re
 import sys
 import threading
 from collections.abc import Iterator, Sequence
@@ -28,6 +29,11 @@ from types import ModuleType
 from typing import Callable, Literal
 
 from .runtime_state import PATCH_REGISTRY, LatchedPatchError, PatchRegistry, PatchStatus
+
+
+def display_target(value: object) -> str:
+    """Normalize platform tokens in diagnostics only, never in import keys."""
+    return re.sub(r"(?<![a-z0-9])amd(?![a-z0-9])", "hcu", str(value), flags=re.I)
 
 
 ModuleCallback = Callable[[ModuleType], None]
@@ -164,10 +170,10 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         if not isinstance(module_name, str) or not module_name:
             raise ValueError("module_name must be a non-empty absolute module name")
         if module_name.startswith(".") or module_name.endswith("."):
-            raise ValueError(f"relative or incomplete module name is not allowed: {module_name!r}")
+            raise ValueError(f"relative or incomplete module name is not allowed: {display_target(module_name)!r}")
         parts = module_name.split(".")
         if any(not part.isidentifier() for part in parts):
-            raise ValueError(f"invalid exact module name: {module_name!r}")
+            raise ValueError(f"invalid exact module name: {display_target(module_name)!r}")
         return module_name
 
     def install(self) -> None:
@@ -201,7 +207,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             if replacement is not None:
                 if replacement.late_policy == "fail":
                     error = LateModuleReplacementError(
-                        f"cannot replace already imported module {module_name!r}; "
+                        f"cannot replace already imported module {display_target(module_name)!r}; "
                         "the module loaded between HCU registration and coordinator install"
                     )
                     self._registry.mark_failed(replacement.patch_id, error)
@@ -323,7 +329,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         if loaded is not _MISSING:
             if late_policy == "fail":
                 error = LateModuleReplacementError(
-                    f"cannot replace already imported module {entry.module_name!r}; "
+                    f"cannot replace already imported module {display_target(entry.module_name)!r}; "
                     "register this replacement during platform plugin initialization"
                 )
                 self._registry.mark_failed(entry.patch_id, error)
@@ -354,14 +360,14 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             if applied_entry is not None:
                 entry = applied_entry
                 message = (
-                    f"reload of {fullname!r} is blocked because HCU patch "
-                    f"{entry.patch_id!r} is already applied; reload could discard "
+                    f"reload of {display_target(fullname)!r} is blocked because HCU patch "
+                    f"{display_target(entry.patch_id)!r} is already applied; reload could discard "
                     "a wrapper or register a custom op twice"
                 )
                 return importlib.util.spec_from_loader(
                     fullname,
                     _BlockedLoader(ModuleReloadBlockedError, message),
-                    origin=f"vllm-hcu reload guard:{entry.patch_id}",
+                    origin=f"vllm-hcu reload guard:{display_target(entry.patch_id)}",
                 )
 
         for entry in entries:
@@ -374,10 +380,10 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                     fullname,
                     _BlockedLoader(
                         LatchedPatchError,
-                        f"re-entrant import of {fullname!r} blocked while HCU patch "
-                        f"{entry.patch_id!r} is applying",
+                        f"re-entrant import of {display_target(fullname)!r} blocked while HCU patch "
+                        f"{display_target(entry.patch_id)!r} is applying",
                     ),
-                    origin=f"vllm-hcu applying patch:{entry.patch_id}",
+                    origin=f"vllm-hcu applying patch:{display_target(entry.patch_id)}",
                 )
 
         for entry in entries:
@@ -389,10 +395,10 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                     fullname,
                     _BlockedLoader(
                         LatchedPatchError,
-                        f"import blocked by failed HCU patch {entry.patch_id!r}: "
-                        f"{record.failure_reason or 'unknown failure'}",
+                        f"import blocked by failed HCU patch {display_target(entry.patch_id)!r}: "
+                        f"{display_target(record.failure_reason or 'unknown failure')}",
                     ),
-                    origin=f"vllm-hcu failed patch:{entry.patch_id}",
+                    origin=f"vllm-hcu failed patch:{display_target(entry.patch_id)}",
                 )
 
         replacement = self._active_replacement(entries)
@@ -400,7 +406,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             return importlib.util.spec_from_loader(
                 fullname,
                 _ReplacementLoader(self, fullname),
-                origin=f"vllm-hcu replacement:{replacement.patch_id}",
+                origin=f"vllm-hcu replacement:{display_target(replacement.patch_id)}",
             )
 
         if not any(
@@ -460,7 +466,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             try:
                 entry = self._entries[patch_id]
             except KeyError as exc:
-                raise KeyError(f"unknown import registration {patch_id!r}") from exc
+                raise KeyError(f"unknown import registration {display_target(patch_id)!r}") from exc
             entry.feature_enabled = enabled
             self._registry.set_feature_enabled(patch_id, enabled)
             return self._view(entry)
@@ -504,7 +510,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             if existing is not None:
                 if not self._same_registration(existing, entry):
                     raise ValueError(
-                        f"conflicting import registration for patch {entry.patch_id!r}"
+                        f"conflicting import registration for patch {display_target(entry.patch_id)!r}"
                     )
                 self._raise_if_failed(existing)
                 if existing.feature_enabled != entry.feature_enabled:
@@ -518,8 +524,8 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                     other = self._entries[patch_id]
                     if other.action is ImportAction.REPLACEMENT:
                         raise ValueError(
-                            f"module {entry.module_name!r} already has replacement "
-                            f"{other.patch_id!r}"
+                            f"module {display_target(entry.module_name)!r} already has replacement "
+                            f"{display_target(other.patch_id)!r}"
                         )
             self._registry.declare(entry.patch_id, entry.targets)
             self._registry.set_feature_enabled(
@@ -533,8 +539,8 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         record = self._registry.get(entry.patch_id)
         if record is not None and record.status is PatchStatus.FAILED:
             raise LatchedPatchError(
-                f"patch {entry.patch_id!r} previously failed: "
-                f"{record.failure_reason or 'unknown failure'}"
+                f"patch {display_target(entry.patch_id)!r} previously failed: "
+                f"{display_target(record.failure_reason or 'unknown failure')}"
             )
 
     @staticmethod
@@ -632,7 +638,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         if record is not None and record.status is PatchStatus.APPLIED:
             if entry.replacement_module is None:
                 error = RuntimeError(
-                    f"replacement {entry.patch_id!r} is applied but its module reference is missing"
+                    f"replacement {display_target(entry.patch_id)!r} is applied but its module reference is missing"
                 )
                 raise LatchedPatchError(str(error))
             return entry.replacement_module
@@ -686,7 +692,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         module.__spec__ = importlib.util.spec_from_loader(
             entry.module_name,
             guarded_loader,
-            origin=f"vllm-hcu replacement:{entry.patch_id}",
+            origin=f"vllm-hcu replacement:{display_target(entry.patch_id)}",
             is_package=hasattr(module, "__path__"),
         )
         module.__loader__ = guarded_loader
@@ -697,7 +703,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                 entry = self._entries[patch_id]
                 if entry.action is ImportAction.REPLACEMENT:
                     return entry
-        raise ImportError(f"no HCU replacement registered for {fullname!r}")
+        raise ImportError(f"no HCU replacement registered for {display_target(fullname)!r}")
 
     @staticmethod
     def _resolve_replacement(replacement: ModuleReplacement) -> ModuleType:

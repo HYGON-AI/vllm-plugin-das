@@ -1091,7 +1091,7 @@ def test_legacy_owner_rejects_indirect_dependency_updates(
     'TARGET_MODULE = "vllm.models.deepseek_v4.amd.rocm"',
     "TARGET_MODULE = __name__",
     "",
-])
+], ids=["canonical", "dynamic", "empty"])
 def test_legacy_owner_pins_exact_loader_target(tmp_path: Path, target: str) -> None:
     root = _write_mutation_owner(tmp_path)
     relative_path, _, _ = next(iter(LEGACY_TOP_LEVEL_MODULE_IMPORTS))
