@@ -43,7 +43,13 @@ def hip():
         assert os.environ.get("HIP_VISIBLE_DEVICES") == "0"
         assert os.environ.get("CUDA_VISIBLE_DEVICES") == "0"
     # Establish the physical PCI identity before initializing a Torch context.
-    library = ctypes.CDLL("libamdhip64.so")
+    try:
+        library = ctypes.CDLL("libamdhip64.so")
+    except OSError as exc:
+        detail = (exc.strerror or str(exc)).replace("amdhip64", "HIP runtime")
+        if exc.errno is None:
+            raise OSError(detail) from None
+        raise OSError(exc.errno, detail) from None
     bus = ctypes.create_string_buffer(64)
     assert library.hipDeviceGetPCIBusId(bus, 64, 0) == 0
     if standalone:

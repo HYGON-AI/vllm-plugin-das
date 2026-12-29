@@ -137,6 +137,21 @@ def test_exact_post_load_callback_does_not_match_ancestors_or_siblings(
     assert observations == [True]
 
 
+def test_reload_diagnostic_preserves_backend_import_key(
+    coordinator: ExactImportCoordinator, module_path: Path,
+) -> None:
+    name = "hcu_coord_test_amd_loaded"
+    _write_module(module_path, name, "VALUE = 3\n")
+    module = importlib.import_module(name)
+    coordinator.register_callback("loaded.amd.callback", name, lambda value: None)
+    coordinator.install()
+    with pytest.raises(ModuleReloadBlockedError) as error:
+        importlib.reload(module)
+    assert "hcu_coord_test_hcu_loaded" in str(error.value)
+    assert "loaded.hcu.callback" in str(error.value)
+    assert sys.modules[name] is module
+
+
 def test_loaded_module_callback_is_immediate_and_reload_fails_closed(
     coordinator: ExactImportCoordinator,
     module_path: Path,

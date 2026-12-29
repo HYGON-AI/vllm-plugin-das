@@ -96,7 +96,7 @@ def _host_reload_shards(module, source):
         yield f"ngram_embedding.shard_{shard}.weight", source[begin : begin + size]
 
 
-@pytest.mark.parametrize("backend", ["amd", "nvidia"])
+@pytest.mark.parametrize("backend", ["amd", "nvidia"], ids=["hcu", "nvidia"])
 def test_pinned_ple_reload_avoids_a_full_accelerator_table(
     dist_init, tmp_path, backend
 ):
@@ -130,7 +130,7 @@ def test_pinned_ple_reload_avoids_a_full_accelerator_table(
         torch.testing.assert_close(original, source, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("backend", ["amd", "nvidia"])
+@pytest.mark.parametrize("backend", ["amd", "nvidia"], ids=["hcu", "nvidia"])
 def test_pinned_ple_reload_does_not_buffer_nonoverlapping_shards(
     dist_init, tmp_path, backend
 ):
@@ -162,7 +162,7 @@ def test_pinned_ple_reload_does_not_buffer_nonoverlapping_shards(
         torch.testing.assert_close(original, source, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("backend", ["amd", "nvidia"])
+@pytest.mark.parametrize("backend", ["amd", "nvidia"], ids=["hcu", "nvidia"])
 @pytest.mark.parametrize("hash_first", [True, False])
 def test_pinned_ple_reload_updates_serialized_hash_buffers(
     dist_init, tmp_path, backend, hash_first
@@ -364,7 +364,7 @@ def test_custom_ple_quantization_rejects_an_incompatible_method() -> None:
         )
 
 
-def test_amd_per_row_reload_discards_empty_shards_before_buffering(tmp_path):
+def test_hcu_per_row_reload_discards_empty_shards_before_buffering(tmp_path):
     """Both row weights and scales bypass deferred loading for empty shards."""
     from contextlib import ExitStack
 
@@ -483,7 +483,7 @@ def test_amd_per_row_reload_discards_empty_shards_before_buffering(tmp_path):
     not torch.cuda.is_available(),
     reason="Device/Graph/UVA lookup requires CUDA or ROCm",
 )
-def test_amd_per_row_ple_streams_scales_and_replays(
+def test_hcu_per_row_ple_streams_scales_and_replays(
     dist_init, tmp_path, cpu_offload, storage
 ):
     """Shard-local row scales survive loading and changed-input Graph replay."""
