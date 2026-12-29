@@ -8,11 +8,11 @@ import argparse
 import importlib.metadata
 import importlib.util
 import json
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Sequence
 
-from vllm_hcu._diagnostic_text import display_target as _display_detail
 from vllm_hcu.compatibility import inspect_vllm_compatibility
 
 
@@ -56,7 +56,7 @@ def _source_integrity_checks(vllm_root: Path) -> list[Diagnostic]:
                 Diagnostic(
                     "vllm_source_readable",
                     False,
-                    _display_detail(f"cannot inspect {path}: {type(exc).__name__}: {exc}"),
+                    f"cannot inspect {path}: {type(exc).__name__}: {exc}",
                 )
             ]
     return [
@@ -122,7 +122,7 @@ def collect_diagnostics(*, arm_platform: bool = True) -> list[Diagnostic]:
             report = patch_report()
             patches = report.get("patches", {})
             failures = [
-                _display_detail(patch_id)
+                patch_id
                 for patch_id, record in patches.items()
                 if isinstance(record, dict) and record.get("status") == "failed"
             ]
@@ -138,7 +138,7 @@ def collect_diagnostics(*, arm_platform: bool = True) -> list[Diagnostic]:
                 Diagnostic(
                     "platform_runtime_patches_armed",
                     False,
-                    _display_detail(f"{type(exc).__name__}: {exc}"),
+                    f"{type(exc).__name__}: {exc}",
                 )
             )
     return checks
@@ -161,7 +161,9 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     checks = collect_diagnostics(arm_platform=not args.no_arm)
-    checks = [Diagnostic(item.check, item.ok, _display_detail(item.detail)) for item in checks]
+    # Only redact CLI output. Keep source paths and patch IDs intact for callers.
+    backend = re.compile(r"(?<![a-z0-9])(?:(?:lib)?amdhip64(?:\.so)?|amd)(?![a-z0-9])", re.I)
+    checks = [Diagnostic(c.check, c.ok, backend.sub("<backend>", c.detail)) for c in checks]
     if args.json:
         print(json.dumps([asdict(check) for check in checks], indent=2, sort_keys=True))
     else:
