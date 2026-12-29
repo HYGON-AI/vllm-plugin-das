@@ -135,27 +135,29 @@ def make_common(lengths, phases, contexts):
     )
 
 
-def call_reader(qsa_layer, common, side):
-    layer, _, state, _, forward = qsa_layer
+def call_reader(qsa_layer, common, side, *, kv_heads=1):
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    layer, config, state, _, forward = qsa_layer
     state.side = side
     n = common.num_actual_tokens
     query = (
         torch.arange(n + 4, dtype=torch.bfloat16)[:, None, None]
-        .expand(-1, 8, 256)
+        .expand(-1, 8 * kv_heads, 256)
         .contiguous()
     )
     output = torch.full_like(query, float("nan"))
     layer.topk_indices_buffer = torch.empty(n, 2051, dtype=torch.int32)
     layer.topk_indices_buffer[:, :].fill_(-1)
     layer.topk_indices_buffer[:, 0] = common.query_start_loc_cpu[-1]
-    owner = torch.empty(2, 1, 2144, 512, dtype=torch.uint8)
+    owner = torch.empty(2, kv_heads, 2144, 512, dtype=torch.uint8)
     main_table = common.block_table_tensor.clone()
-    main = SimpleNamespace(
-        num_actual_tokens=n,
-        max_seq_len=common.max_seq_len,
-        max_query_len=common.max_query_len,
-        block_table=main_table,
+    # Core 0.36 keeps lengths in the indexer, not the main QSA metadata.
+    spec = AttentionSpec(
+        block_size=2144, num_kv_heads=kv_heads, head_size=256, dtype=torch.uint8,
     )
+    builder = layer.attn_backend.get_builder_cls()(spec, ["target"], config, torch.device("cpu"))
+    main = builder.build(0, common.replace(block_table_tensor=main_table))
     result = forward(
         layer.impl, layer, query, owner, main, output, token_to_req=side.token_to_req
     )
@@ -209,10 +211,69 @@ def test_real_builder_drives_q8_prefix_and_q12_long_prefill_suffix(qsa_layer):
         assert options["kv_cache_dtype"] == config.cache_config.cache_dtype
 
 
+@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize("qsa_layer", [("fp8_e5m2", "gfx936")], indirect=True)
+def test_resident_long_prompts_use_main_pages_and_rebase_rows(
+    qsa_layer, monkeypatch, decode,
+):
+    from hcu_vllm_das.attention import qwen4_stage
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    layer, config, _, used, _ = qsa_layer
+    page = config.cache_config.block_size
+    config.additional_config = {"hcu_qwen4_hisparse": {"resident_size": page}}
+    prefix = [4] if decode else []
+    common = make_common(prefix + [512, 512], [False] * len(prefix) + [True, True],
+                         prefix + [2 * page, page])
+    side = make_group(layer, config).build_metadata(common)
+    # Reusing the runner's CPU buffers must not change the captured bounds.
+    common.seq_lens_cpu_upper_bound.zero_()
+    pages = torch.tensor([[1, 0], [4, 3], [2, 0]], dtype=torch.int32)[-common.num_reqs:]
+    common = common.replace(block_table_tensor=pages)
+
+    host = object.__new__(QsaHostCache)
+    host.resident_size = host.page = page
+    host.max_rows, host.rows_per_request = 12, 4
+    host.report_once = lambda: None
+    host.columns = 1
+    host.alias = torch.empty((5 * page + 1, 1024), dtype=torch.uint8)
+    host.stage = torch.empty((common.num_reqs * page, 1024), dtype=torch.uint8)
+    host.tags = torch.full((common.num_reqs, 1), -1, dtype=torch.int64)
+    host.version = torch.arange(6, dtype=torch.int64)
+    host.col = torch.arange(common.num_reqs)
+    host.remap = torch.arange(common.num_reqs, dtype=torch.int32)
+    layer.impl._hcu_hisparse = host
+    staged = []
+
+    def record_stage(src, dst, ids, changed, *args):
+        staged.append(ids[changed].tolist())
+
+    monkeypatch.setattr(qwen4_stage, "stage_rows", record_stage)
+    call_reader(qsa_layer, common, side, kv_heads=2)
+    assert staged == [[4, 3], [2]]
+    if decode:
+        q, k, _, _, table, ids, *_ = used.pop(0)
+        assert q.shape[:2] == (4, 16) and ids.tolist() == [0] * 4
+        assert k.data_ptr() == host.alias.data_ptr()
+        assert torch.equal(table, pages)
+    assert len(used) == 2
+    for q, k, _, _, table, ids, *_ in used:
+        assert q.shape[:2] == (512, 24) and ids.tolist() == [0] * 512
+        assert k.data_ptr() == host.stage.data_ptr() and table.shape[0] == 1
+    # Fitting batches and unverified or oversized layouts never split.
+    main = SimpleNamespace(block_table=pages, num_actual_tokens=common.num_actual_tokens)
+    assert not host.prefill_slices(main, side, sum(prefix) + 1)
+    host.tags = torch.empty(1)
+    assert not host.prefill_slices(main, side, sum(prefix))
+    host.tags = torch.empty(2 * common.num_reqs)
+    assert not host.prefill_slices(main, side, sum(prefix))
+
+
 def test_capture_and_drafting_do_not_reuse_an_ordinary_offset(qsa_layer):
     from hcu_vllm_das.attention import qwen4_graph_dispatch
 
     layer, config, _, used, _ = qsa_layer
+    config.additional_config = {"hcu_qwen4_hisparse": {"resident_size": 2144}}
     group = make_group(layer, config)
     common = make_common([4, 512], [False, True], [4096, 2144])
     ordinary = group.build_metadata(common)
@@ -221,6 +282,9 @@ def test_capture_and_drafting_do_not_reuse_an_ordinary_offset(qsa_layer):
     assert getattr(ordinary, "_hcu_mixed_prefill_start", None) == 4
     assert getattr(capture, "_hcu_mixed_prefill_start", None) is None
     assert getattr(drafting, "_hcu_mixed_prefill_start", None) is None
+    assert ordinary._hcu_prefill_split == (1, (4, 516), (2144,))
+    assert not hasattr(capture, "_hcu_prefill_split")
+    assert not hasattr(drafting, "_hcu_prefill_split")
     assert ordinary is not capture and ordinary is not drafting
     next_step = group.build_metadata(common.replace(is_prefilling=None))
     assert getattr(next_step, "_hcu_mixed_prefill_start", None) is None
@@ -262,6 +326,7 @@ def test_uncertain_or_pure_batches_keep_existing_reader(
 @pytest.mark.parametrize("alternate", ["adaptive", "pcp", "dcp"])
 def test_offsets_are_disabled_when_layout_can_differ(qsa_layer, alternate):
     layer, config, _, used, _ = qsa_layer
+    config.additional_config = {"hcu_qwen4_hisparse": {"resident_size": 2144}}
     if alternate == "adaptive":
         config.speculative_config.enable_adaptive_verification = True
     elif alternate == "pcp":
@@ -272,5 +337,6 @@ def test_offsets_are_disabled_when_layout_can_differ(qsa_layer, alternate):
     common = make_common([1, 512], [False, True], [4096, 2144])
     side = group.build_metadata(common)
     assert getattr(side, "_hcu_mixed_prefill_start", None) is None
+    assert not hasattr(side, "_hcu_prefill_split")
     call_reader(qsa_layer, common, side)
     assert [call[0].shape[1] for call in used] == [8]

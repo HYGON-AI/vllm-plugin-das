@@ -140,6 +140,20 @@ def test_existing_large_prefill_path(call_reader):
     assert call_reader(rows=512, max_query=512, max_seq=2144, prefill=511) == 8
 
 
+def test_master_rollback_keeps_unpadded_reader_on_released_model(call_reader, monkeypatch):
+    assert call_reader(rows=512, max_query=512, max_seq=2144, prefill=512) == 12
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert call_reader(rows=512, max_query=512, max_seq=2144, prefill=512) == 8
+    manager = manager_of(ModelCudaGraphManager, [descriptor()], arch="Qwen4MoeForConditionalGeneration")
+    seen = []
+
+    def create_forward_fn(_desc, warmup):
+        return lambda mode: seen.append(call_reader())
+
+    CudaGraphManager.capture(manager, create_forward_fn)
+    assert seen == [8, 8]
+
+
 def model_with_reader(call_reader, model_type=provider.core_model.Qwen4ExpForConditionalGeneration):
     model = object.__new__(model_type)
     torch.nn.Module.__init__(model)
@@ -272,6 +286,9 @@ def dispatch_cpu(desc, uniform, maximum):
 @pytest.mark.parametrize(("manager_type", "mode", "desc", "arch", "cache_dtype", "heads"), [
     (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(), "Qwen4ExpForConditionalGeneration", "fp8_e4m3", 12),
     (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(), "Qwen4ExpForConditionalGeneration", "fp8_e5m2", 12),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(), "Qwen4MoeForConditionalGeneration", "fp8_e5m2", 12),
+    (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(uniform=None, maximum=4), "Qwen4MoeForConditionalGeneration", "fp8_e4m3", 12),
+    (SpeculatorCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(), "Qwen4MoeForConditionalGeneration", "fp8_e5m2", 8),
     (ModelCudaGraphManager, CUDAGraphMode.FULL_DECODE_ONLY, descriptor(), "Qwen4ExpForConditionalGeneration", "fp8_e4m3", 12),
     (ModelCudaGraphManager, CUDAGraphMode.FULL_DECODE_ONLY, descriptor(), "Qwen4ExpForConditionalGeneration", "fp8_e5m2", 12),
     (ModelCudaGraphManager, CUDAGraphMode.FULL_AND_PIECEWISE, descriptor(uniform=None, maximum=4), "Qwen4ExpForConditionalGeneration", "fp8_e4m3", 12),

@@ -171,22 +171,55 @@ class QsaHostCache:
     def mapped_views(self):
         return self.alias[:-1].view(-1, self.page, 2, 512).chunk(2, -1)
 
-    def prefill(self, metadata):
+    def prefill_slices(self, metadata, indexer, start):
+        """Reuse one resident pool only when the full table would spill."""
+        layout = getattr(indexer, "_hcu_prefill_split", None)
+        if layout is None:
+            return ()
+        first, offsets, bounds = layout
+        nr, columns = metadata.block_table.shape
+        capacity = self.tags.numel()
+        width = (indexer.max_seq_len + self.page - 1) // self.page
+        if (nr * width <= capacity or first + len(bounds) != nr
+                or len(offsets) != len(bounds) + 1 or offsets[0] != start
+                or offsets[-1] != metadata.num_actual_tokens
+                or indexer.seq_lens.shape[0] < nr):
+            return ()
+        slices = []
+        for i, length in enumerate(bounds):
+            lo, hi = offsets[i:i + 2]
+            if not 0 < hi - lo <= length <= min(columns, capacity) * self.page:
+                return ()
+            request = first + i
+            view = SimpleNamespace(
+                block_table=metadata.block_table[request:request + 1],
+                seq_lens=indexer.seq_lens[request:request + 1],
+                max_seq_len=length,
+            )
+            slices.append((request, slice(lo - start, hi - start), view))
+        return slices
+
+    def prefill(self, metadata, *, indexer=None):
         from .qwen4_stage import stage_rows
 
         table = metadata.block_table
         nr = table.shape[0]
-        width = (metadata.max_seq_len + self.page - 1) // self.page
+        # Core 0.36 exposes lengths only on the raw indexer. Its circular
+        # block table must never replace the main attention page addresses.
+        bounds = metadata if indexer is None else indexer
+        lengths = getattr(bounds, "seq_lens", None)
+        width = (getattr(bounds, "max_seq_len", 0) + self.page - 1) // self.page
         # Borrow idle request slots for long prefills. Tags describe physical
         # stage pages, so decode can still check its original fixed layout.
         columns = max(width, self.columns)
         pages = nr * columns
-        if not 0 < width <= table.shape[1] or pages > self.tags.numel():
+        if (not 0 < width <= table.shape[1] or pages > self.tags.numel()
+                or lengths is None or lengths.shape[0] < nr):
             return *self.mapped_views(), table
         tags = self.tags.view(-1)[:pages].view(nr, columns)[:, :width]
         remap = self.remap.view(-1)[:pages].view(nr, columns)
         ids = table[:, :width].long()
-        valid = self.col[:width] * self.page < metadata.seq_lens[:nr, None]
+        valid = self.col[:width] * self.page < lengths[:nr, None]
         valid &= (ids >= 0) & (ids < self.version.numel() - 1)
         keys = self.version[ids.clamp(0, self.version.numel() - 1)]
         changed = (keys != tags) & valid

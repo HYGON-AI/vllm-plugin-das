@@ -1035,6 +1035,17 @@ PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、Specu
 
 v0.36 的 Qwen4 QSA 从官方 qsa_indexer 取得元数据和缓存，沿用 get_kv_cache_config 的 manager_config，仅替换必要的 spec。图调度分别验按解码宽度和按 token 数索引的路径。HCU FP8 KV 匹配复用 Adapter 的 FP8_KV_DTYPE。架构匹配后还要检查本地算子可用性。配置测试、设备测试、模型精度分开记录。
 
+Qwen4 W8A8 先核对 Core 加载后的 `text_config.layer_types` 和 `indexer_n_heads`。
+正式架构 `Qwen4MoeForConditionalGeneration` 沿用 Core 的 Qwen4Exp 实现。
+用真实主注意力 builder 复测，长度取自 raw indexer，KV 页地址取自主层。
+分别验长预填充、混合批后缀、目标 FULL 和草稿图。
+`VLLM_HCU_USE_CUSTOM_OPS=0` 后重启，确认关闭按 KV 组补齐到 12 个查询头的优化。
+gfx936 单卡显式 E5M2 驻留卸载时，只有已核实的长预填充后缀可逐请求复用页池。
+整批可放下、单请求超预算、捕图、草稿、动态验证或上下文并行均保持原读取方式。
+用 `tests/vllm036/test_qwen4_{graph_dispatch,mixed_prefill}.py` 测分派，
+再用 `tests/vllm036/test_qwen4_hisparse_hcu.py` 对比实际 FP8 读取与全设备结果。
+验收服务另查 FULL 和 PIECEWISE 实际执行、热前缀与真实主机页搬运。
+
 Qwen3.8 Flash Next 与 Qwen4 复用同一套分页 QSA。先用 BF16 索引 Q、压缩 K
 和压缩页表调用 `qsa_paged_select_tokens_func`。2048/4 配置输出 int32 的
 `[M, 2051]`。固定同分顺序的专项才设 `deterministic=True`。主注意力使用自己的

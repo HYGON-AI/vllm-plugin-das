@@ -178,6 +178,47 @@ def test_qwen4_host_cache_replay_rewrite_and_padding():
 
 
 @torch.inference_mode()
+def test_long_prefills_reuse_resident_pages_without_cross_request_reads():
+    from flash_attn import sparse_gqa_paged_attn_fp8_func as read
+    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+
+    torch.manual_seed(133)
+    device = torch.device("cuda", torch.cuda.current_device())
+    page = 2176
+    host = QsaHostCache(2, 8256, 4, device, resident_size=page)
+    host.logical_page = page
+    descriptor = torch.empty((5, 2, 1, 512), device=device, dtype=torch.uint8)
+    host.bind(descriptor)
+    full = torch.randn(5, page, 2, 512, device=device).to(torch.float8_e5m2).view(torch.uint8)
+    host.host[:-1].copy_(full.reshape(-1, 1024))
+    main = SimpleNamespace(
+        num_actual_tokens=1024,
+        block_table=torch.tensor([[2, 4], [3, 1]], dtype=torch.int32, device=device),
+    )
+    raw = SimpleNamespace(
+        max_seq_len=2 * page,
+        seq_lens=torch.tensor([2 * page, page + 512], dtype=torch.int32, device=device),
+        _hcu_prefill_split=(0, (0, 512, 1024), (2 * page, page + 512)),
+    )
+    scale = torch.tensor(1.0, device=device)
+    # The MMAC reader sees twelve padded query heads per KV head.
+    q = torch.randn(1024, 24, 256, device=device, dtype=torch.bfloat16)
+    indices = torch.randint(page + 512, (1024, 2051), device=device, dtype=torch.int32)
+    ids = torch.arange(2, device=device, dtype=torch.int32).repeat_interleave(512)
+    args = dict(k_scale=scale, v_scale=scale, kv_cache_dtype="fp8_e5m2")
+    expected = torch.empty_like(q)
+    read(q, *full.chunk(2, -1), indices, main.block_table, ids, out=expected, **args)
+    actual = torch.empty_like(q)
+    slices = host.prefill_slices(main, raw, 0)
+    assert len(slices) == 2
+    for request, rows, view in slices:
+        k, v, table = host.prefill(view)
+        assert k.data_ptr() == host.stage.data_ptr()
+        read(q[rows], k, v, indices[rows], table, ids[rows] - request, out=actual[rows], **args)
+    assert torch.equal(actual, expected)
+
+
+@torch.inference_mode()
 def test_qwen4_host_descriptor_prefill_overwrite_and_graph():
     from vllm.v1.kv_cache_interface import AttentionSpec
 
