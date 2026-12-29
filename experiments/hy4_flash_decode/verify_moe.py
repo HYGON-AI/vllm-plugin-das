@@ -152,10 +152,10 @@ def verify(inter=384, src=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--inter", type=int, choices=(384, 768, 1536), default=384)
+    parser.add_argument("--inter", type=int, choices=(192, 384, 768, 1536), default=384)
     parser.add_argument("--src", type=Path)
     args = parser.parse_args()
     if args.inter != 384 and not args.src:
-        parser.error("Small TP checks need staged --src")
+        parser.error("Alternate TP checks need staged --src")
     with torch.inference_mode():
         verify(args.inter, args.src)

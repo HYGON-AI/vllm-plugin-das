@@ -104,3 +104,33 @@ class TableTests(unittest.TestCase):
             self.assertNotIn(TABLE_SHA, (out / "hy4_n384.py").read_text())
             with self.assertRaises(ValueError):
                 stage(src, dest)
+
+
+class TrialWidthTests(unittest.TestCase):
+    def test_n192(self):
+        from replay_moe import TP8_PAIRS
+
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder)
+            keys = make_tables(p, TP8_PAIRS, 192)
+            self.assertEqual(set(keys.values()), {TP8_PAIRS[0]})
+            for pair in TP8_PAIRS:
+                with (p / pair / TABLE).open() as f:
+                    rows = list(csv.DictReader(f))
+                self.assertTrue(rows)
+                self.assertEqual(
+                    {(r["inter_dim"], r["time_us"], r["sol_id"]) for r in rows},
+                    {("192", "", pair)},
+                )
+            with self.assertRaises(ValueError):
+                make_tables(p, PAIRS, 192)
+
+    def test_extra_modes(self):
+        from replay_moe import CROSS
+
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder)
+            modes = PAIRS + CROSS
+            keys = make_tables(p, modes)
+            self.assertEqual(set(keys.values()), set(PAIRS))
+            self.assertEqual({f.name for f in p.iterdir()}, set(modes))

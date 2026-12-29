@@ -18,6 +18,19 @@ PAIRS = (
     "11202102+21202102",
     "11203102+21203102",
 )
+# Additional same-BM pairs present in the gfx938 channelwise vendor table.
+CROSS = (
+    "11001104+21201101",
+    "11001104+21201102",
+    "11201102+21201101",
+    "11201101+21201102",
+    "11001104+21001101",
+    "11201101+21001101",
+    "11001104+21101201",
+    "11201101+21101201",
+    "11001104+21201104",
+    "11201101+21201104",
+)
 HERE = Path(__file__).resolve().parent
 
 
@@ -38,22 +51,33 @@ def matched(observed, pair, key):
     return bool(observed) and observed == expected * (len(observed) // 2)
 
 
-def make_tables(out):
+TP8_PAIRS = (
+    "11201101+21201101",
+    "11001104+21201101",
+    "11001104+21201102",
+    "11201101+21201102",
+    "11001104+21001101",
+)
+
+
+def make_tables(out, modes=PAIRS, inter=384):
+    if inter not in (192, 384) or (inter == 192 and tuple(modes) != TP8_PAIRS):
+        raise ValueError("Unknown intermediate width or solution")
     path = HERE / TABLE
     verify(path, TABLE_SHA)
     with path.open() as stream:
         rows = list(csv.DictReader(stream))
     if {r["sol_id"] for r in rows} != set(PAIRS):
         raise ValueError("Unqualified modes")
-    for pair in PAIRS:
+    for pair in modes:
         d = out / pair
         d.mkdir()
         with (d / TABLE).open("x") as stream:
             w = csv.DictWriter(stream, fieldnames=list(rows[0]))
             w.writeheader()
             for row in rows:
-                w.writerow({**row, "sol_id": pair, "time_us": ""})
-    return {int(r["token"]): r["sol_id"] for r in rows}
+                w.writerow({**row, "inter_dim": inter, "sol_id": pair, "time_us": ""})
+    return {int(r["token"]): (r["sol_id"] if inter == 384 else modes[0]) for r in rows}
 
 
 def capture(torch, fn, buf, other, ref, expected):
@@ -108,7 +132,7 @@ def window(torch, fn, count):
     return start.elapsed_time(end) * 1000 / count
 
 
-def bench(torch, out, sizes):
+def bench(torch, out, sizes, modes=PAIRS, inter=384):
     import aiter.fused_moe_c as native
     from aiter.moe import (
         MoeQuantType,
@@ -119,7 +143,7 @@ def bench(torch, out, sizes):
     )
 
     verify(Path(native.__file__), AITER_SHA)
-    control = make_tables(out)
+    control = make_tables(out, modes, inter)
     path = HERE.parents[1] / "tests/models/hy_v4/qualify_flash_w4a8_native.py"
     verify(path, "d2fac5dc530abe2461b54468fb2214b9f3943a01bbbc2e9537a6d171297cba32")
     spec = importlib.util.spec_from_file_location("reference", path)
@@ -128,7 +152,7 @@ def bench(torch, out, sizes):
     choose = native._find_closest_channelwise_config
     select = native.try_get_optimal_moe_config_marlin
     observed = []
-    root = HERE
+    root = out / modes[0] if inter == 192 else HERE
 
     def lookup(
         E, N, dtype, is_bottom, K, top_k, num_cu, arch, config_root=None, indtype=None
@@ -142,7 +166,7 @@ def bench(torch, out, sizes):
             num_cu,
             arch,
             str(indtype),
-        ) != (512, 384, "int8_w4a8", 1536, 16, 64, "gfx938", "torch.bfloat16"):
+        ) != (512, inter, "int8_w4a8", 1536, 16, 64, "gfx938", "torch.bfloat16"):
             raise ValueError("Unexpected lookup")
         return choose(
             E, N, dtype, is_bottom, K, top_k, num_cu, arch, str(root), indtype
@@ -158,7 +182,7 @@ def bench(torch, out, sizes):
         ok, cfg = get_aiter_moe_config(
             m,
             512,
-            768,
+            2 * inter,
             1536,
             1536,
             16,
@@ -187,12 +211,16 @@ def bench(torch, out, sizes):
     try:
         torch.manual_seed(20261230)
         rng = random.Random(20261230)
-        ct1 = torch.randint(0, 256, (512, 768, 768), device="cuda", dtype=torch.uint8)
-        ct2 = torch.randint(0, 256, (512, 1536, 192), device="cuda", dtype=torch.uint8)
+        ct1 = torch.randint(
+            0, 256, (512, 2 * inter, 768), device="cuda", dtype=torch.uint8
+        )
+        ct2 = torch.randint(
+            0, 256, (512, 1536, inter // 2), device="cuda", dtype=torch.uint8
+        )
         w1, w2 = aiter_moe_shfl_weight(pack(ct1), pack(ct2), config(1))
         s1, s2 = [
             (torch.rand(512, n, 1, device="cuda") * 0.05 + 0.03).bfloat16()
-            for n in (768, 1536)
+            for n in (2 * inter, 1536)
         ]
         q1, q2 = s1.float() / 16, s2.float() / 16
         for m in sizes:
@@ -209,7 +237,7 @@ def bench(torch, out, sizes):
             key = min(control, key=lambda n: abs(m - n))
             bank = {}
             logs = {}
-            for pair in PAIRS:
+            for pair in modes:
                 root = out / pair
                 cfg = config(m)
                 observed.clear()
@@ -240,7 +268,7 @@ def bench(torch, out, sizes):
                     "rounds_us": [],
                 }
             for _ in range(9):
-                order = list(PAIRS)
+                order = list(modes)
                 rng.shuffle(order)
                 for pair in order:
                     logs[pair]["rounds_us"].append(
@@ -250,6 +278,7 @@ def bench(torch, out, sizes):
                 item["median_graph_us"] = statistics.median(item["rounds_us"])
                 ref.checked(bank[pair][1], expected)
             result = {
+                "inter": inter,
                 "rows": m,
                 "lookup": key,
                 "baseline": control[key],
@@ -272,7 +301,15 @@ def main():
     p.add_argument(
         "--rows", type=int, nargs="+", default=[48, 32, 6, 4, 96, 64, 24, 12]
     )
+    p.add_argument("--cross", choices=CROSS, nargs="+", default=[])
+    p.add_argument(
+        "--tp8", action="store_true", help="Probe synthetic TP8 N192 geometry only"
+    )
     a = p.parse_args()
+    if a.tp8 and a.cross:
+        p.error("Use the fixed TP8 solution list")
+    if len(set(a.cross)) != len(a.cross):
+        raise ValueError("Duplicate mode")
     if not all(1 <= m <= 128 for m in a.rows) or len(set(a.rows)) != len(a.rows):
         raise ValueError(a.rows)
     if torch.cuda.device_count() != 1 or os.getenv("WHICH_TO_TEST"):
@@ -286,7 +323,10 @@ def main():
     a.out.mkdir(parents=True, exist_ok=False)
     stream = torch.cuda.Stream()
     with torch.inference_mode(), torch.cuda.stream(stream):
-        bench(torch, a.out, a.rows)
+        if a.tp8:
+            bench(torch, a.out, a.rows, TP8_PAIRS, 192)
+        else:
+            bench(torch, a.out, a.rows, PAIRS + tuple(a.cross))
 
 
 if __name__ == "__main__":

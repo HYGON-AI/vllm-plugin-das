@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Branch from the stable TP4 tree for one- and two-device MoE checks."""
+"""Branch from the stable TP4 tree for one-, two- and eight-device MoE checks."""
 
 import argparse
 import csv
@@ -17,6 +17,7 @@ FILES = {
     TABLE: "7efa8809661a49bcd33170395a40faf5d4686c88363517b90114f2c256046107",
 }
 DIGESTS = {
+    192: "fb2127d54a5bc44bb925c0ef07cf0f40e882dbaa2579f31b8f257b5e1e8ff10e",
     768: "5bd928c084e3f05786e31866d19ab4c28bc306ed447a06c92a97e64c1ac2557a",
     1536: "0160769c92d8ba97ff7ab81f650220eed8fb6539d883f0a7478b7ea6151928b1",
 }
@@ -56,8 +57,8 @@ def table(n):
 
 
 def stage(src, dst, tp):
-    if tp not in (1, 2):
-        raise ValueError("Need a pure TP1 or TP2 topology")
+    if tp not in (1, 2, 8):
+        raise ValueError("Need a pure TP1, TP2 or TP8 topology")
     src = src.resolve(strict=True)
     if dst.exists() or src in dst.resolve().parents:
         raise ValueError("Use a fresh external path")
@@ -117,6 +118,6 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser()
     cli.add_argument("src", type=Path)
     cli.add_argument("dst", type=Path)
-    cli.add_argument("--tp", type=int, choices=[1, 2], required=True)
+    cli.add_argument("--tp", type=int, choices=[1, 2, 8], required=True)
     args = cli.parse_args()
     stage(args.src, args.dst, args.tp)

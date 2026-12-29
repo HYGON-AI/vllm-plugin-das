@@ -1,0 +1,13 @@
+arch,quant_type,indtype,token,inter_dim,model_dim,expert,topk,q_size_n,q_size_k,sol_type,sol_id,time_us,cu_num
+gfx938,int8_w4a8_channel,torch.bfloat16,1,192,1536,512,16,0,0,moe_c,11201101+21201102,,64
+gfx938,int8_w4a8_channel,torch.bfloat16,2,192,1536,512,16,0,0,moe_c,11201101+21201102,,64
+gfx938,int8_w4a8_channel,torch.bfloat16,4,192,1536,512,16,0,0,moe_c,11201101+21201102,,64
+gfx938,int8_w4a8_channel,torch.bfloat16,6,192,1536,512,16,0,0,moe_c,11201101+21201102,,64
+gfx938,int8_w4a8_channel,torch.bfloat16,12,192,1536,512,16,0,0,moe_c,11201101+21201102,,64
+gfx938,int8_w4a8_channel,torch.bfloat16,24,192,1536,512,16,0,0,moe_c,11201101+21201102,,64
+gfx938,int8_w4a8_channel,torch.bfloat16,48,192,1536,512,16,0,0,moe_c,11201101+21201102,,64
+gfx938,int8_w4a8_channel,torch.bfloat16,96,192,1536,512,16,0,0,moe_c,11201101+21201102,,64
+gfx938,int8_w4a8_channel,torch.bfloat16,192,192,1536,512,16,0,0,moe_c,11201101+21201102,,64
+gfx938,int8_w4a8_channel,torch.bfloat16,384,192,1536,512,16,0,0,moe_c,11201101+21201102,,64
+gfx938,int8_w4a8_channel,torch.bfloat16,2048,192,1536,512,16,0,0,moe_c,11201101+21201102,,64
+gfx938,int8_w4a8_channel,torch.bfloat16,4096,192,1536,512,16,0,0,moe_c,11201101+21201102,,64

@@ -634,3 +634,30 @@ graph, then reports medians over 30 iterations after four warmups in events.json
 The boundaries include event overhead and operations dispatched by the
 wrapper. Report these separately from the uninstrumented m32.json medians.
 These probes cannot determine the time of an individual layer in a service.
+
+## Cross-check Marlin pairs and the N192 shard for TP8
+
+Use the same reference and environment as the TP4 MoE probe. Choose a
+fresh directory for each run. Every cross run retains the original four
+TP4 candidates. The N192 run uses a separate fixed list, the first pair
+is only a synthetic control. The TP8 table contains no timing claims.
+
+```bash
+export HIP_VISIBLE_DEVICES="$DEVICE" OMP_NUM_THREADS=1
+python3 -Bu replay_moe.py "$RUN/cross_a" --rows 32 4 16 48 64 8 --cross \
+  11001104+21201101 11001104+21201102 11201102+21201101 11201101+21201102 11001104+21001101
+python3 -Bu replay_moe.py "$RUN/cross_b" --rows 32 4 16 48 64 8 --cross \
+  11201101+21001101 11001104+21101201 11201101+21101201 11001104+21201104 11201101+21201104
+python3 -Bu replay_moe.py "$RUN/wide" --rows 32 4 16 48 64 8 --tp8
+python3 -B stage_small.py "$TP4_ROUTED_SRC" "$TP8_SRC" --tp 8
+python3 -Bu verify_moe.py --inter 192 --src "$TP8_SRC"
+```
+
+The service TP4 lookup uses the updated 48-row entry. Compare the actual
+selected modes instead of using the old 48-row entry in the original CSV.
+For a service check supply the staged TP8 source to candidate.py with the
+same tokenizer and model, 8 assigned devices, a free port, TP8, DP1,
+DFly3 probabilistic drafts, standard rejection, budget 512, device Engram
+and memory fraction 0.84. Omit --start for configuration validation.
+Use a separate run directory with --start for real measurements. Do not
+use single-device timings as an estimate of all-reduce or model latency.
