@@ -75,7 +75,7 @@ def _is_qwen4_dmtp_draft_config(hf_config: Any) -> bool:
 
 
 def _has_native_mtp_prefix(spec):
-    if spec.method != "dflash":
+    if getattr(spec, "method", None) != "dflash":
         return False
     target = getattr(spec.target_model_config, "hf_config", None)
     draft = getattr(spec.draft_model_config, "hf_config", None)
@@ -1060,9 +1060,10 @@ def _patch_dflash2_model_and_speculator() -> None:
             from .qwen4_dmtp_ops import install_bounded_cow
             from .qwen4_silu_xblock import install_qwen4_silu_xblock
 
-            install_qwen4_silu_xblock(vllm_config, device)
-
             spec_cfg = vllm_config.speculative_config
+            if _has_native_mtp_prefix(spec_cfg):
+                install_qwen4_silu_xblock(vllm_config, device)
+
             dc = getattr(spec_cfg.draft_model_config.hf_config, "dflash_config", None)
             restored = False
             if isinstance(dc, dict) and dc.get("sample_from_anchor"):

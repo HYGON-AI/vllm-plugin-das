@@ -40,6 +40,16 @@ and `--enable-auto-tool-choice --tool-call-parser qwen4`.
 Validation used the BF16 checkpoint and BF16 KV cache on gfx938 in TP2/EP2
 with prefix caching, FULL_AND_PIECEWISE, and MTP3.
 
+### Qwen4 DMTP on gfx936
+
+TP1 workers cap the backbone SiLU kernel's tuned `XBLOCK` at 1024. The
+process-wide Inductor hooks match the PyTorch 2.13 kernel name and signature
+and leave the DFlash selector and smaller tiles unchanged. The cap applies
+after tuning and does not overwrite the saved winner. Set
+`VLLM_HCU_QWEN4_SILU_XBLOCK_1024=0` or `VLLM_HCU_USE_CUSTOM_OPS=0` and restart
+the workers to restore native tuning. Performance was measured on DP2 decode
+with synthetic acceptance. The benefit depends on the original tile size.
+
 ### Qwen4 DSpine2 b8 (experimental)
 
 The opt-in PyTorch drafter targets the local
