@@ -237,3 +237,22 @@ python3 -Bu "$WORK/graph_standard29/d.py" --run-dir "$OUT/dp16std"
 Use the second directory and separate run paths to change only the draft
 sampler. Verify the effective engine configuration, not just the model
 checkpoint default. Neither variant requests a simulated acceptance rate.
+
+## Fixed-width DFly yield diagnostic
+
+Run after both measured repeats, in a separate process. For example, for TP4
+with a single DP engine, a 5-token draft and 8 concurrent requests, run
+
+```bash
+python3 -B draft_yield.py "$OUT/d_only/server_metrics" --dp 1 --width 5 --tier 8
+```
+
+The script checks the counter deltas per DP engine before pooling actual draft
+attempts. It rejects inconsistent snapshots, counter resets and variable draft
+width. Each position's count is divided by all draft attempts. The nominal
+yield counts one target token plus accepted draft tokens per attempt. It can
+differ from client output due to warmup and sequence ends. For a shorter K, the
+reported break-even fraction equals accepted tokens past K divided by nominal
+total yield. This approximation assumes unchanged prefix acceptance and ignores
+queueing and request boundaries. Validate with a full shorter-draft run using
+the same sampling policy. No synthetic acceptance is permitted for this comparison.
