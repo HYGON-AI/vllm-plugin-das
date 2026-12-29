@@ -56,6 +56,7 @@ def _proposal(cache):
     )
     draft.num_speculative_steps = 3
     draft.draft_logits = cache
+    draft.max_num_reqs = cache.size(0)
     draft.use_local_argmax_reduction = False
     draft.use_fp64_gumbel = False
     draft.sample_draft = Mock(side_effect=AssertionError("unexpected stock sampler"))
@@ -91,6 +92,61 @@ def test_invalid_cache_fails_before_packing(monkeypatch, strides):
     with pytest.raises(ValueError, match="draft logits"):
         draft_head.make_sampler(draft, Mock())
     pack.assert_not_called()
+    draft.sample_draft.assert_not_called()
+
+
+def test_undersized_request_axis_fails_before_packing(monkeypatch):
+    cache = torch.empty((1, 3, 248320), dtype=torch.bfloat16, device="meta")
+    draft = _proposal(cache)
+    draft.max_num_reqs = 64
+    pack = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(draft_head, "pack", pack)
+    with pytest.raises(ValueError, match="draft logits"):
+        draft_head.make_sampler(draft, Mock())
+    pack.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["requests", "steps", "vocab", "same_shape", "resize", "argument", "attribute"],
+)
+def test_bound_cache_cannot_change(monkeypatch, change):
+    from vllm_hcu.model_executor.layers.shaobo_qwen35.tuned import fusions
+
+    cache = torch.empty((64, 3, 248320), dtype=torch.bfloat16, device="meta")
+    draft = _proposal(cache)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    pack = Mock(side_effect=lambda x: (x, torch.ones(1)))
+    monkeypatch.setattr(draft_head, "pack", pack)
+    monkeypatch.setattr(fusions, "gemv", Mock(return_value=cache[:1, 0]))
+    gumbel = Mock()
+    monkeypatch.setitem(
+        sys.modules, "vllm.v1.worker.gpu.sample.gumbel", NS(gumbel_sample=gumbel)
+    )
+    sample = draft_head.make_sampler(draft, Mock())
+    x = draft.model.lm_head.weight[:1]
+    shapes = {
+        "requests": (1, 3, 248320),
+        "steps": (64, 2, 248320),
+        "vocab": (64, 3, 32),
+    }
+    replacement = cache.new_empty(shapes.get(change, cache.shape))
+    if change == "resize":
+        replacement = cache.resize_(64, 2, 248320)
+    if change != "argument":
+        draft.draft_logits = replacement
+    with pytest.raises(ValueError, match="draft logits"):
+        sample(
+            x,
+            None,
+            None,
+            None,
+            None,
+            None,
+            cache if change == "attribute" else replacement,
+        )
+    pack.assert_called_once()
+    gumbel.assert_not_called()
     draft.sample_draft.assert_not_called()
 
 

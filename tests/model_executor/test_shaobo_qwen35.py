@@ -623,3 +623,39 @@ def test_tuned_norm_respects_vllm_dispatch(
     assert layer._forward_method is (
         specialize.return_value if expect_tuned else original
     )
+
+
+@pytest.mark.parametrize("change", ["replace", "storage", "stride", "capacity"])
+def test_draft_cache_checked_before_graph_replay_and_verification(
+    runner, monkeypatch, change
+):
+    from vllm_hcu.model_executor.layers.shaobo_qwen35 import draft_head
+
+    monkeypatch.setenv("VLLM_HCU_SHAOBO_QWEN35_TUNED", "1")
+    monkeypatch.setenv("VLLM_HCU_Q27_DRAFT_FP8", "1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(binding, "load_for_runner", lambda *_: NS(INTEGRATED=True))
+    monkeypatch.setattr(draft_head, "make_sampler", lambda *_: Mock())
+    draft = runner.speculator
+    draft.num_speculative_steps = 3
+    draft.max_num_reqs = 3
+    draft.draft_logits = torch.empty((3, 3, 16))
+    propose = draft.propose = Mock()
+    sample = runner.sample = Mock()
+    binding.bind_runner(runner)
+    assert draft.propose(1) is propose.return_value
+    assert runner.sample(step=2) is sample.return_value
+    if change == "replace":
+        draft.draft_logits = torch.empty_like(draft.draft_logits)
+    elif change == "storage":
+        draft.draft_logits.set_(torch.empty_like(draft.draft_logits))
+    elif change == "stride":
+        draft.draft_logits.transpose_(0, 1)
+    else:
+        draft.max_num_reqs += 1
+    with pytest.raises(ValueError, match="restart the worker"):
+        draft.propose(2)
+    with pytest.raises(ValueError, match="restart the worker"):
+        runner.sample(step=3)
+    propose.assert_called_once_with(1)
+    sample.assert_called_once_with(step=2)

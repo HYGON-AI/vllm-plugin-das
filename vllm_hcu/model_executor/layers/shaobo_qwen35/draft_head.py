@@ -2,6 +2,7 @@
 """Optional full-vocabulary FP8 proposal head for a bound gfx946 MTP worker."""
 
 import logging
+from functools import wraps
 
 import torch
 
@@ -35,6 +36,34 @@ def _check_cache_layout(cache):
             span += (size - 1) * stride
 
 
+def guard_cache(draft, method):
+    """Keep graph writes and rejection reads on the same bound allocation."""
+    cache = draft.draft_logits
+
+    def signature():
+        return (
+            cache.shape,
+            cache.stride(),
+            cache.dtype,
+            cache.device,
+            cache.data_ptr(),
+            getattr(draft, "max_num_reqs", None),
+            draft.num_speculative_steps,
+        )
+
+    bound = signature()
+
+    @wraps(method)
+    def checked(*args, **kwargs):
+        if draft.draft_logits is not cache or signature() != bound:
+            raise ValueError(
+                "MTP draft logits changed after binding, restart the worker"
+            )
+        return method(*args, **kwargs)
+
+    return checked
+
+
 def make_sampler(draft, hit):
     # A proposal may have a different distribution from the target. Keep
     # all target weights and the target temperature, top-k, top-p untouched.
@@ -50,6 +79,9 @@ def make_sampler(draft, hit):
     ):
         return None
     _check_cache_layout(draft.draft_logits)
+    capacity = draft.draft_logits.size(0)
+    if capacity < getattr(draft, "max_num_reqs", capacity):
+        raise ValueError("MTP draft logits have too few request slots")
     head = getattr(draft.model, "lm_head", None)
     w = getattr(head, "weight", None)
     if not (
@@ -85,8 +117,10 @@ def make_sampler(draft, hit):
         draft_logits,
     ):
         x = hidden_states
-        if draft_logits is not None:
-            _check_cache_layout(draft_logits)
+        if draft_logits is not draft.draft_logits:
+            if draft_logits is not None:
+                _check_cache_layout(draft_logits)
+            raise ValueError("MTP draft logits must use the bound cache")
         if not (
             x.ndim == 2
             and 1 <= x.shape[0] <= 64
@@ -94,7 +128,6 @@ def make_sampler(draft, hit):
             and x.dtype == torch.bfloat16
             and x.device == w.device
             and x.is_contiguous()
-            and draft_logits is draft.draft_logits
             and head.weight is w
         ):
             return orig(
@@ -133,4 +166,4 @@ def make_sampler(draft, hit):
         )
 
     logger.info("Q27 MTP full-vocabulary FP8 draft head x1.125, target unchanged")
-    return sample_draft
+    return guard_cache(draft, sample_draft)

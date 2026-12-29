@@ -496,10 +496,14 @@ def bind_runner(runner):
             (draft, "_greedy_sample_draft", _draft(draft, draft._greedy_sample_draft))
         )
     if integrated and os.getenv("VLLM_HCU_Q27_DRAFT_FP8") == "1":
-        from .draft_head import make_sampler
+        from .draft_head import guard_cache, make_sampler
 
         sampler = make_sampler(draft, _hit)
         if sampler is not None:
+            # Full graph replay skips sample_draft. Guard the host entry
+            # points for both the proposer and the rejection sampler.
+            plan.append((draft, "propose", guard_cache(draft, draft.propose)))
+            plan.append((runner, "sample", guard_cache(draft, runner.sample)))
             plan.append((draft, "sample_draft", sampler))
     for obj, name, impl in plan:
         setattr(obj, name, impl)

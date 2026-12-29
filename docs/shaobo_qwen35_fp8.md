@@ -210,6 +210,13 @@ an incompatible head keep the original sampler. The Gumbel writer requires
 a unit-stride vocabulary and disjoint rows for requests and draft steps.
 Unsafe strides raise an error before sampling because the stock sampler
 shares that writer.
+
+The cache must cover every configured request slot. Keep the bound tensor,
+its allocation and its layout fixed for the worker lifetime. Captured graphs
+write to the original address even when a replacement has the same shape.
+The worker checks the binding before proposal, sampling and verification.
+Restart the worker and recapture graphs to change the cache.
+
 To restore the previous integrated configuration, unset
 `VLLM_HCU_Q27_DRAFT_FP8`, restore
 `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`
