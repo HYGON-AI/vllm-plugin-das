@@ -239,6 +239,8 @@ def test_rotary_customization(monkeypatch, wrapper_first, globally, kind):
     vendor = ModuleType("flash_attn.ops.triton.rotary")
     exec("def apply_rotary(x): return x", vars(vendor))
     vendor.rotary_kernel = {}
+    monkeypatch.setattr("vllm_hcu.patch.worker.op_opt._vision_rotary._native_kernel",
+                        lambda module, kernel: kernel is vendor.rotary_kernel)
     original_helper = vendor.apply_rotary
     seen = []
 

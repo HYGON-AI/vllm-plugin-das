@@ -11,6 +11,22 @@ import torch
 from ._common import _changed_method, declared_forward, has_vision_call_override
 
 
+def _declared_helper(module, fn, name):
+    return (inspect.isfunction(fn) and not hasattr(fn, "__wrapped__")
+            and not fn.__closure__ and fn.__globals__ is vars(module)
+            and fn.__qualname__ == fn.__code__.co_name == name)
+
+
+def _native_kernel(module, kernel):
+    try:
+        from triton.runtime.jit import JITFunction
+    except ImportError:
+        return False
+
+    return (type(kernel) is JITFunction
+            and _declared_helper(module, getattr(kernel, "fn", None), "rotary_kernel"))
+
+
 def _native_rotary():
     # The instance may have cached the same decorator as the module. Check
     # the actual definition before either fusion can skip the helper.
@@ -20,12 +36,16 @@ def _native_rotary():
         return None
     helper = getattr(module, "apply_rotary", None)
     kernel = getattr(module, "rotary_kernel", None)
-    if (not inspect.isfunction(helper) or hasattr(helper, "__wrapped__")
-            or helper.__closure__ or helper.__globals__ is not vars(module)
-            or helper.__qualname__ != "apply_rotary" or helper.__code__.co_name != "apply_rotary"
-            or not callable(getattr(kernel, "__getitem__", None))):
+    if not _declared_helper(module, helper, "apply_rotary") or not _native_kernel(module, kernel):
         return None
-    return module, helper, helper.__code__, kernel
+
+    # Dynamo guards a JITFunction load by identity, but cannot trace "is"
+    # between Triton kernels. Only fold the comparison, never the load below.
+    @torch.compiler.assume_constant_result
+    def kernel_matches():
+        return module.__dict__.get("rotary_kernel") is kernel
+
+    return module, helper, helper.__code__, kernel_matches
 
 
 def record_rotary_dispatch(attention_cls):
@@ -76,8 +96,9 @@ def supports_rotary_dispatch(attention):
         and callable(getattr(rope, "apply_rotary_emb_flash_attn", None))
     ):
         return False
-    module, helper, code, kernel = vendor
+    module, helper, code, kernel_matches = vendor
     return (sys.modules.get("flash_attn.ops.triton.rotary") is module
             and rope.apply_rotary_emb_flash_attn is helper and helper.__code__ is code
-            and getattr(module, "apply_rotary", None) is helper
-            and getattr(module, "rotary_kernel", None) is kernel)
+            and module.__dict__.get("apply_rotary") is helper
+            and module.__dict__.get("rotary_kernel") is not None
+            and kernel_matches())

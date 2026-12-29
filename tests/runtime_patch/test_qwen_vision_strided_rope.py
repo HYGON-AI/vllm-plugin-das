@@ -21,6 +21,8 @@ def _stub_rotary(monkeypatch):
             pytest.fail("dispatch tests must not launch FlashAttention")
 
     rotary.rotary_kernel = Kernel()
+    monkeypatch.setattr("vllm_hcu.patch.worker.op_opt._vision_rotary._native_kernel",
+                        lambda module, kernel: type(kernel) is Kernel)
     monkeypatch.setitem(sys.modules, rotary.__name__, rotary)
     return rotary
 
@@ -240,7 +242,7 @@ def test_fake_contiguous_qk_output_is_independent_of_v():
 
 
 @pytest.fixture
-def rotary_inputs(monkeypatch):
+def rotary_inputs(monkeypatch, request):
     from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
     from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
@@ -265,7 +267,11 @@ def rotary_inputs(monkeypatch):
     rope = object.__new__(ApplyRotaryEmb)
     torch.nn.Module.__init__(rope)
     rope.is_neox_style, rope.enable_fp32_compute = True, False
-    rope.apply_rotary_emb_flash_attn = _stub_rotary(monkeypatch).apply_rotary
+    if getattr(request, "param", None) == "flash_attn":
+        vendor = pytest.importorskip("flash_attn.ops.triton.rotary")
+    else:
+        vendor = _stub_rotary(monkeypatch)
+    rope.apply_rotary_emb_flash_attn = vendor.apply_rotary
     rope._forward_method = MethodType(ApplyRotaryEmb.forward_hip, rope)
     x = torch.zeros(2, 1, 1152, dtype=torch.bfloat16).as_subclass(CPUWithCudaAdmission)
     cos = torch.zeros(2, 36, dtype=x.dtype)
@@ -319,6 +325,7 @@ def test_compiled_guard_preserves_rotary_dispatch(monkeypatch, rotary_inputs, di
     torch.testing.assert_close(compiled(value), select(value))
 
 
+@pytest.mark.parametrize("rotary_inputs", ["stub", "flash_attn"], indirect=True)
 def test_compiled_rotary_helper_identity(monkeypatch, rotary_inputs):
     from vllm_hcu.patch.worker.op_opt._vision_rotary import supports_rotary_dispatch
 
@@ -340,11 +347,23 @@ def test_compiled_rotary_helper_identity(monkeypatch, rotary_inputs):
         def __getitem__(self, grid):
             return adjust
 
+    with monkeypatch.context() as changes:
+        changes.setattr(vendor, "rotary_kernel", KernelProxy())
+
+        class Prewrapped:
+            apply_rotary_emb = rope
+
+        patch.record_rotary_dispatch(Prewrapped)
+        assert not supports_rotary_dispatch(Prewrapped())
+
+    # Each vendor runs a complete sequence of guard invalidations.
+    torch._dynamo.reset_code(select.__code__)
     compiled = torch.compile(select, backend="eager", fullgraph=True)
     value = torch.zeros(1)
     patch.record_rotary_dispatch(Attention)
     assert compiled(value).item() == 1
-    for change in ("kernel", "code", "decorator", "_pre_process", "_post_process", "forward_hip"):
+    for change in ("kernel", "missing", "code", "decorator",
+                   "_pre_process", "_post_process", "forward_hip"):
         with monkeypatch.context() as changes:
             if change in ("_pre_process", "_post_process", "forward_hip"):
                 changes.setattr(rope, change, adjust)
@@ -352,6 +371,8 @@ def test_compiled_rotary_helper_identity(monkeypatch, rotary_inputs):
                 changes.setattr(original, "__code__", adjust.__code__)
             elif change == "kernel":
                 changes.setattr(vendor, "rotary_kernel", KernelProxy())
+            elif change == "missing":
+                changes.delattr(vendor, "rotary_kernel")
             else:
                 functools.update_wrapper(adjust, original)
                 changes.setattr(vendor, "apply_rotary", adjust)
