@@ -11,6 +11,8 @@ import torch
 
 from ._aiter_fla import make_aiter_gdn_resolver
 from ._boltops_fla import make_boltops_gdn_resolver
+from vllm_hcu.model_executor.layers.shaobo_qwen35.scope import active as shaobo_active
+
 from ._common import (
     already_applied,
     load_exact_module,
@@ -109,6 +111,13 @@ def apply_to_module(module: ModuleType) -> bool:
             )
 
         # aiter HIP and BoltOPs share this contract and return a fresh output.
+        cfg = None
+        if provider == AITER and not torch.compiler.is_compiling() and shaobo_active(q):
+            from vllm_hcu.model_executor.layers.shaobo_qwen35.tuned.chunk import select_chunk_o
+
+            kernel, cfg = select_chunk_o(
+                kernel, q, k, v, h, g, cu_seqlens, chunk_indices, chunk_size
+            )
         output = kernel(
             q=q,
             k=k,
@@ -122,7 +131,7 @@ def apply_to_module(module: ModuleType) -> bool:
             chunk_indices=chunk_indices,
             use_exp2=False,
             transpose_state_layout=True,
-            kernel_cfg=None,
+            kernel_cfg=cfg,
         )
         if core_attn_out is None:
             return output

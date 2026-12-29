@@ -43,9 +43,9 @@ def _layout(t):
     )
 
 
-def supported(pool, slots, active, count):
+def supported(pool, slots, active, count, *, tuned=False):
     return (
-        16 <= count <= 64
+        (1 if tuned else 16) <= count <= 64
         and slots is not None
         and active is not None
         and slots.shape == active.shape == (count,)

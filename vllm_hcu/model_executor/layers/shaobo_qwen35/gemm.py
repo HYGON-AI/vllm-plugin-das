@@ -122,7 +122,7 @@ def split(args, tile, parts):
     return output
 
 
-def scaled_mm_impl(stock, log):
+def scaled_mm_impl(stock, log, tuned=None):
     """Dispatch an individual ChannelWiseTorchFP8ScaledMMLinearKernel."""
 
     def apply_scaled_mm(*, A, B, As, Bs, out_dtype, bias, output_shape):
@@ -143,7 +143,8 @@ def scaled_mm_impl(stock, log):
         n = B.shape[1]
         tile = FP8.get((m, n, k))
         pad = (m, n, k) == (1771, 16384, 5120)
-        if not (tile or pad):
+        use_lt = tuned is not None and (m, n, k) in tuned.MM
+        if not (tile or pad or use_lt):
             return fallback()
         if not (
             bias is None
@@ -164,6 +165,13 @@ def scaled_mm_impl(stock, log):
             and tuple(output_shape) == (m, n)
         ):
             return fallback()
+        if use_lt:
+            result = tuned.matmul(A, B, As, Bs)
+            if result is not None:
+                log(f"lt {m}x{n}x{k}")
+                return result
+            if not (tile or pad):
+                return fallback()
         if pad:
             if torch.cuda.is_current_stream_capturing():
                 return fallback()

@@ -11,6 +11,8 @@ import torch
 
 from ._aiter_fla import make_aiter_gdn_resolver
 from ._boltops_fla import make_boltops_gdn_resolver
+from vllm_hcu.model_executor.layers.shaobo_qwen35.scope import active as shaobo_active
+
 from ._common import (
     already_applied,
     load_exact_module,
@@ -120,6 +122,16 @@ def apply_to_module(module: ModuleType) -> bool:
             # kernel requires int64 chunk_offsets.
             if chunk_offsets is not None and chunk_offsets.dtype != torch.int64:
                 chunk_offsets = chunk_offsets.to(torch.int64)
+            if not torch.compiler.is_compiling() and shaobo_active(k):
+                from vllm_hcu.model_executor.layers.shaobo_qwen35.tuned.chunk import try_chunk_h
+
+                result = try_chunk_h(
+                    k, w, u, g, gk, initial_state, output_final_state,
+                    chunk_size, save_new_value, cu_seqlens, chunk_indices,
+                    chunk_offsets, use_exp2,
+                )
+                if result is not None:
+                    return result
             return kernel(
                 k, w, u, g, gk, initial_state, None, output_final_state,
                 chunk_size, save_new_value, cu_seqlens, chunk_indices,

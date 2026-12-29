@@ -37,7 +37,7 @@ def _supported(x, b, a, alog, bias, state, indices, offsets, accepted, n):
     )
 
 
-def q4_impl(layer, stock, log):
+def q4_impl(layer, stock, log, tuned=None):
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
 
     from .recurrent import fused_sigmoid_gating_delta_rule_update
@@ -58,10 +58,11 @@ def q4_impl(layer, stock, log):
                     meta.prefill_state_indices,
                     meta.prefill_has_initial_state,
                     meta.num_prefills,
+                    tuned=tuned is not None,
                 )
             ):
                 log(f"prefill-state mixed={meta.spec_sequence_masks is not None}")
-                return _prefill(layer, meta, mixed_qkv, b, a, core_attn_out)
+                return _prefill(layer, meta, mixed_qkv, b, a, core_attn_out, tuned)
             return stock(mixed_qkv, b, a, core_attn_out)
         if meta.spec_sequence_masks is None or meta.num_spec_decodes not in GDN_Q4:
             return stock(mixed_qkv, b, a, core_attn_out)
@@ -105,6 +106,23 @@ def q4_impl(layer, stock, log):
         q, k, v = (
             part.view(1, rows, -1, 128) for part in x.split([2048, 2048, 6144], dim=-1)
         )
+        if tuned is not None and tuned.update(
+            n,
+            q,
+            k,
+            v,
+            a,
+            b,
+            layer.A_log,
+            layer.dt_bias,
+            indices,
+            accepted,
+            offsets,
+            state,
+            core_attn_out[:rows],
+        ):
+            log(f"vec4 {n}")
+            return
         bv, warps = GDN_Q4[n]
         log(f"q4 {n} pitch={x.stride(0)} ba={a.stride(0)}")
         result, _ = fused_sigmoid_gating_delta_rule_update(
@@ -127,9 +145,13 @@ def q4_impl(layer, stock, log):
     return core
 
 
-def packed_forward(layer, stock):
+def packed_forward(layer, stock, tuned=None):
     """Skip the two BA copies made by the generic frontend for pure Q4."""
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
+
+    if tuned is not None:
+        from .tuned.ba import launch
+        from .tuned.config import BA
 
     def forward(hidden_states):
         rows = hidden_states.size(0)
@@ -150,7 +172,26 @@ def packed_forward(layer, stock):
         ):
             return stock(hidden_states)
         packed, _ = layer.in_proj_qkvz(hidden_states)
-        ba, _ = layer.in_proj_ba(hidden_states)
+        proj = layer.in_proj_ba
+        weight = getattr(proj, "weight", None)
+        if (
+            tuned is not None
+            and rows in BA
+            and weight is not None
+            and weight.is_cuda
+            and weight.device == hidden_states.device
+            and weight.shape == (96, 5120)
+            and hidden_states.shape == (rows, 5120)
+            and weight.is_contiguous()
+            and hidden_states.is_contiguous()
+            and weight.dtype == hidden_states.dtype == torch.bfloat16
+            and proj.bias is None
+            and proj.tp_size == 1
+            and type(proj.quant_method).__name__ == "UnquantizedLinearMethod"
+        ):
+            ba = launch(hidden_states, weight, BA[rows])
+        else:
+            ba, _ = proj(hidden_states)
         qkv, z = packed.split([10240, 6144], dim=-1)
         b, a = ba.chunk(2, dim=-1)
         result = hidden_states.new_zeros((rows, 48, 128))
@@ -162,7 +203,7 @@ def packed_forward(layer, stock):
     return forward
 
 
-def _prefill(layer, meta, x, b, a, out):
+def _prefill(layer, meta, x, b, a, out, tuned=None):
     """Use stock conv, spec recurrence and chunk math with indexed state I/O."""
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
 
@@ -213,7 +254,19 @@ def _prefill(layer, meta, x, b, a, out):
         out[:rows].index_copy_(0, idx, result.squeeze(0))
         x, a, b = (t.index_select(0, meta.non_spec_token_indx) for t in (x, a, b))
 
-    x = gdn.causal_conv1d_fn(
+    conv_fn = gdn.causal_conv1d_fn
+    if (
+        tuned is not None
+        and 4096 <= x.shape[0] <= 16384
+        and x.shape[1] == 10240
+        and x.stride(1) == 1
+        and w.shape == (10240, 4)
+        and layer.conv1d.bias is None
+        and layer.activation in ("silu", "swish")
+        and x.dtype == torch.bfloat16
+    ):
+        from .tuned.conv import causal_conv1d_fn as conv_fn
+    x = conv_fn(
         x.T,
         w,
         layer.conv1d.bias,
