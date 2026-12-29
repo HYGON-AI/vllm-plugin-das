@@ -847,3 +847,36 @@ verification batch has 24, 32 or 48 rows for K=2, 3 or 5 before padding.
 Use the measured count of accepted tokens per attempt, the client
 TPOT and the effective graph shape. A shorter draft reduces verified
 rows and can also lower accepted tokens per step.
+
+### IndexPool packed writes
+
+Start from the TP4 DFly3 MRoPE trial. The source page contains 64
+entries, with 8,192 quantized bytes followed by 256 scale bytes. Physical
+page stride can exceed this payload. Keep the original path for other
+layouts and for more than 64 slots.
+
+```bash
+ops="$WORK/tp_rope30/hcu_vllm_das/models/hy_v4_flash/indexpool_ops.py"
+TRITON_INTERPRET=1 HIP_VISIBLE_DEVICES="" python3 -B verify_pool_write.py "$ops" --cpu
+HIP_VISIBLE_DEVICES="$TEST_CARD" python3 -B verify_pool_write.py "$ops"
+python3 -B stage_pool_write.py "$WORK/tp_rope30" "$WORK/tp_poolwrite30"
+```
+
+Use a dedicated card for the second command. Compare graph and eager
+writes to the pinned path over the entire destination including guards.
+The CPU interpreter checks addressing only. Confirm HY4 IndexPool packed
+write and capture=True on every rank before attributing benchmark changes.
+
+### Cold greedy length comparison
+
+After benchmarks use a separate diagnostic directory for each server.
+This sweep uses synthetic histories, independent cache salts, 12 greedy
+tokens and two repetitions. It tests repeatability and can help locate
+the first prefix with a difference. It does not replace either long-input
+replay or customer accuracy tests.
+
+```bash
+python3 -B probe_length.py --port "$PORT_A" --out "$WORK/length_a"
+python3 -B probe_length.py --port "$PORT_B" --out "$WORK/length_b"
+python3 -B probe_length.py --compare "$WORK/length_a" "$WORK/length_b" --out "$WORK/length_diff.json"
+```
