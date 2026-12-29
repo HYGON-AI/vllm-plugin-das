@@ -91,9 +91,11 @@ the master switch, default graph and long prompts on the installed packages.
   Check every shard in Core's packed mapping before the fused name. A single
   gate target or up ignore must leave the choice (including any error) to Core.
   Use an unrelated layer as a negative control, with and without a global
-  `Linear` rule. For both W4A8 and W8A8 defaults, resolve stacked rules before
-  selecting the DeepEP HT, LL or allgather method. Explicit class and numbered
-  targets retain precedence. Check the registered weight names and dtypes on
+  `Linear` rule. Resolve stacked rules under W4A8, W8A8 and absent defaults
+  before selecting the DeepEP HT, LL or allgather method. Explicit class and
+  numbered targets retain precedence. Check a numbered-only W4A8 group and
+  reject split gate/up/down widths of 8/4/8 even when the fused lookup returns
+  the gate scheme. Verify the real method and registered weight names and dtypes on
   the target and draft. Fully ignored projections must stay unquantized.
   Reject partial or conflicting stacked rules. Run
   `python -m pytest -q tests/vllm036/test_channel_w4a8.py -k "single_mtp_decoder or stacked_expert_rules"`.

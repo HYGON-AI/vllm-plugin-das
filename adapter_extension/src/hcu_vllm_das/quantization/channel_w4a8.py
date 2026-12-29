@@ -244,9 +244,10 @@ class ChannelW4A8Config(CompressedTensorsConfig):
         return first
 
     def _stacked_scheme(self, layer, prefix, projections, fallback):
-        # Core only probes stacked targets if its numbered lookups all miss.
-        # An automatically added RoutedExperts class masks that miss.
-        if not getattr(self, "_experts_from_linear", False):
+        # A miss may appear as None or as Core's inferred Linear default.
+        # Keep explicit class and numbered targets ahead of stacked names.
+        if (not getattr(self, "_experts_from_linear", False)
+                and (fallback is not None or "RoutedExperts" in self.target_scheme_map)):
             return fallback
         rules = list(self._stacked_expert_rules(layer, prefix, projections))
         if not any(hit for _, hit in rules):
@@ -283,9 +284,8 @@ class ChannelW4A8Config(CompressedTensorsConfig):
                 draft = self._draft_expert_scheme(layer, prefix)
                 if draft is not None:
                     return channel_moe_method(draft, layer.moe_config, prefix)
-            if packed or (uniform and _channel_int8(numbered)):
-                # A Linear-derived class is only a fallback for either bit width.
-                # Resolve native stacked rules before selecting a communication kernel.
+            if uniform and (numbered is None or packed or _channel_int8(numbered)):
+                # Resolve stacked rules even when no global Linear target exists.
                 scheme = self._stacked_scheme(layer, prefix, projections, numbered)
                 if _channel_int4(scheme):
                     index = getattr(self, "_draft_index", None)
@@ -298,7 +298,7 @@ class ChannelW4A8Config(CompressedTensorsConfig):
                     if scheme == numbered:
                         self._require_uniform_experts(layer, prefix, projections, numbered, "DeepEP INT8")
                     return _int8_method(scheme, layer.moe_config, prefix)
-                if scheme != numbered:
+                if scheme != numbered and getattr(self, "_experts_from_linear", False):
                     # Let Core handle ignored and other native stacked formats
                     # without re-adding the inferred class on this lookup.
                     from copy import copy

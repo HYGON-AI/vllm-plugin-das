@@ -404,10 +404,13 @@ def test_single_mtp_decoder_preserves_stacked_rules(monkeypatch, projections, ru
     elif rule == "unfused":
         targets[prefix + ".up"] = native
 
-    # Let Core choose the native method or reject mixed groups, never replace
-    # its decision with the decoder alias.
+    # A partial native rule must never be replaced by the decoder alias.
     monkeypatch.setattr(provider.CompressedTensorsConfig, "get_quant_method", lambda *args: "core")
     monkeypatch.setattr(provider, "channel_moe_method", lambda *args: "alias")
+    if not has_linear and rule not in ("exact", "other-layer", "other-shard"):
+        with pytest.raises(ValueError, match="uniform stacked projections"):
+            quant.get_quant_method(layer, prefix)
+        return
     expected = "alias" if rule in ("other-layer", "other-shard") else "core"
     assert quant.get_quant_method(layer, prefix) == expected
 
@@ -468,12 +471,12 @@ def test_single_mtp_decoder_checks_all_native_experts(monkeypatch, backend, vari
 @pytest.mark.parametrize("backend", [
     "deepep_high_throughput", "deepep_low_latency", "allgather_reducescatter",
 ])
-@pytest.mark.parametrize("linear_bits", [8, 4])
+@pytest.mark.parametrize("linear_bits", [8, 4, None])
 @pytest.mark.parametrize("rule, expected", [
     ("alias", "w4"), ("ignore", "bf16"), ("packed", "w4"), ("int8", "int8"),
     ("mixed", "error"), ("partial-ignore", "error"), ("split", "w4"),
-    ("mixed-shards", "error"), ("partial-shard", "error"),
-    ("explicit-class", "int8"), ("numbered", "int8"),
+    ("mixed-shards", "error"), ("mixed-up-w4", "error"), ("partial-shard", "error"),
+    ("explicit-class", "int8"), ("numbered", "int8"), ("numbered-w4", "w4"),
 ])
 def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits, rule, expected):
     from replay_dsv41_int8_linear import ct_description
@@ -489,8 +492,9 @@ def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits,
     packed = groups["draft"] = dict(
         int8, format="pack-quantized", weights=dict(int8["weights"], num_bits=4),
         targets=[r"re:^model\.decoder\.mlp\.experts\.\d+\.(gate|up|down)_proj$"])
-    if linear_bits == 4:
+    if linear_bits != 8:
         int8["targets"].remove("Linear")
+    if linear_bits == 4:
         packed["targets"].append("Linear")
     if rule == "ignore":
         raw["ignore"] = [gate, down]
@@ -501,6 +505,11 @@ def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits,
     elif rule == "mixed":
         packed["targets"].append(gate)
         int8["targets"].append(down)
+    elif rule == "mixed-up-w4":
+        int8["targets"].extend([prefix + ".gate_proj", down])
+        packed["targets"].append(prefix + ".up_proj")
+    elif rule == "numbered-w4":
+        packed["targets"].append(r"re:^model\.layers\.78\.mlp\.experts\.\d+\..+$")
     elif rule in ("split", "mixed-shards", "partial-shard"):
         packed["targets"].extend([prefix + ".gate_proj", down])
         if rule != "partial-shard":
@@ -561,7 +570,8 @@ def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits,
     check(draft, expected)
     assert ("RoutedExperts" in quant.target_scheme_map) == (rule == "explicit-class")
     # The target never inherits the single-decoder alias.
-    check(quant, "int8" if rule == "alias" and linear_bits == 8 else expected)
+    default = {8: "int8", 4: "w4", None: "bf16"}[linear_bits]
+    check(quant, default if rule == "alias" else expected)
 
 
 @pytest.mark.parametrize("backend", ["deepep_high_throughput", "deepep_low_latency", "deepep_auto",
