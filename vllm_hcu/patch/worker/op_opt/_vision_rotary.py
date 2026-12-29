@@ -20,7 +20,7 @@ def _declared_helper(module, fn, name):
 def _native_kernel(module, kernel):
     try:
         from triton.runtime.jit import JITFunction
-    except ImportError:
+    except (ImportError, OSError):
         return False
 
     return (type(kernel) is JITFunction
@@ -28,11 +28,16 @@ def _native_kernel(module, kernel):
 
 
 def _native_rotary():
+    from vllm_hcu.platforms import envs as henvs
+
+    if not henvs.optional_custom_op_enabled():
+        return None
+
     # The instance may have cached the same decorator as the module. Check
     # the actual definition before either fusion can skip the helper.
     try:
         module = import_module("flash_attn.ops.triton.rotary")
-    except ImportError:
+    except (ImportError, OSError):
         return None
     helper = getattr(module, "apply_rotary", None)
     kernel = getattr(module, "rotary_kernel", None)

@@ -1,4 +1,3 @@
-import builtins
 import functools
 import sys
 from types import MethodType, ModuleType, SimpleNamespace
@@ -34,6 +33,7 @@ def _stub_rotary(monkeypatch):
         "master",
         "package",
         "submodule",
+        "binary",
         "apply_rotary",
         "decorated_helper",
         "plain_helper",
@@ -63,6 +63,7 @@ def test_strict_guard_preserves_unqualified_paths(monkeypatch, unsupported):
 
     from vllm_hcu.platforms import envs as henvs
 
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if unsupported == "master" else "1")
     monkeypatch.setattr(henvs, "VLLM_HCU_USE_CUSTOM_OPS", unsupported != "master")
     monkeypatch.setattr(torch.version, "hip", "qualified-test")
     qkv = object.__new__(QKVParallelLinear)
@@ -113,6 +114,18 @@ def test_strict_guard_preserves_unqualified_paths(monkeypatch, unsupported):
     module = ModuleType(patch.TARGET_MODULE)
     module.Qwen2_5_VisionAttention = Attention
     monkeypatch.setenv("VLLM_HCU_VISION_STRIDED_ROPE", "1")
+
+    def import_rotary(name):
+        assert name == rotary.__name__
+        if unsupported == "master":
+            pytest.fail("master-disabled patch imported rotary")
+        if unsupported == "package":
+            raise ModuleNotFoundError(name="flash_attn")
+        if unsupported == "binary":
+            raise OSError("missing FlashAttention shared library")
+        return rotary
+
+    monkeypatch.setattr("vllm_hcu.patch.worker.op_opt._vision_rotary.import_module", import_rotary)
     assert patch.apply_to_module(module)
     original_output = torch.tensor([2.0])
     residual = torch.tensor([3.0])
@@ -144,24 +157,12 @@ def test_strict_guard_preserves_unqualified_paths(monkeypatch, unsupported):
             rope.apply_rotary_emb_flash_attn = None
         if unsupported in ("apply_rotary", "rotary_kernel"):
             monkeypatch.delattr(rotary, unsupported)
-        if unsupported in ("package", "submodule"):
+        if unsupported == "submodule":
             monkeypatch.delitem(sys.modules, target)
-        real_import = builtins.__import__
-
-        def guarded_import(name, *args, **kwargs):
-            if name == target:
-                if unsupported in ("master", "tp", "inactive"):
-                    pytest.fail("ineligible path imported rotary")
-                if unsupported in ("package", "submodule"):
-                    missing = "flash_attn" if unsupported == "package" else target
-                    raise ModuleNotFoundError(missing, name=missing)
-            return real_import(name, *args, **kwargs)
-
-        monkeypatch.setattr(builtins, "__import__", guarded_import)
         assert patch._supports(
             attention, x, None if unsupported == "cos_none" else cos, sin
         ) is (unsupported is None)
-    if unsupported in ("master", "tp", "inactive", "package", "submodule",
+    if unsupported in ("master", "tp", "inactive", "package", "submodule", "binary",
                        "decorated_helper", "plain_helper",
                        "apply_rotary", "rotary_kernel"):
         args = (x, None, cos, sin, None, None)
@@ -408,6 +409,63 @@ def rotary_calls(monkeypatch, rotary_inputs):
     qkv.gather_output, qkv.return_bias, qkv.skip_bias_add, qkv.bias = False, True, False, None
     proj.tp_rank, proj.input_is_parallel, proj.reduce_results = 0, True, False
     return qkv, proj, rope, x, cos, sin
+
+
+@pytest.mark.parametrize("bias_rotary", [False, True])
+@pytest.mark.parametrize("strided", [False, True])
+def test_qkv_installs_rotary_helper(monkeypatch, rotary_inputs, bias_rotary, strided):
+    from vllm_hcu.ops import vision_bias_rotary
+
+    qkv, proj, rope, x, cos, sin = rotary_inputs
+    monkeypatch.setenv("VLLM_HCU_VISION_BIAS_ROTARY", "1" if bias_rotary else "0")
+    monkeypatch.setenv("VLLM_HCU_VISION_BIAS_ROTARY_AUDIT", "0")
+    monkeypatch.setattr(patch, "_supports_bias_projection", lambda *_: True)
+    calls = []
+
+    def adjust(qk, *args, **kwargs):
+        calls.append("helper")
+        assert qk.shape == (2, 2, 16, 72) and qk.is_contiguous()
+        return qk + 7
+
+    def project(layer, value, bias):
+        calls.append("qkv")
+        assert (bias is None) == bias_rotary
+        rope.apply_rotary_emb_flash_attn = adjust
+        packed = value.repeat(1, 1, 3)
+        if bias is not None:
+            packed = packed + bias
+        return packed.repeat_interleave(2, dim=-1)[..., ::2] if strided else packed
+
+    def forbidden(*args):
+        pytest.fail("rotary dispatch changed during QKV projection")
+
+    monkeypatch.setattr(rotary_op, "vision_strided_rotary", forbidden)
+    monkeypatch.setattr(vision_bias_rotary, "vision_bias_rotary", forbidden)
+    qkv.gather_output, qkv.return_bias, qkv.skip_bias_add = False, True, False
+    qkv.bias = torch.tensor([2, 3, 5], dtype=x.dtype).repeat_interleave(1152)
+    qkv.quant_method = SimpleNamespace(apply=project)
+    proj.tp_rank, proj.input_is_parallel, proj.reduce_results = 0, True, False
+    proj.return_bias, proj.skip_bias_add, proj.bias = True, False, None
+    proj.quant_method = SimpleNamespace(apply=lambda layer, value, bias: value)
+
+    class Attention:
+        tp_size, num_attention_heads_per_partition, hidden_size_per_attention_head = 1, 16, 72
+
+        def attn(self, query, key, value, **kwargs):
+            return query + key + value
+
+        def forward(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
+                    max_seqlen, sequence_lengths):
+            pytest.fail("fallback must reuse the projected QKV")
+
+    module = ModuleType(patch.TARGET_MODULE)
+    module.Qwen2_5_VisionAttention = Attention
+    assert patch.apply_to_module(module)
+    attention = Attention()
+    attention.qkv, attention.proj, attention.apply_rotary_emb = qkv, proj, rope
+    result = attention.forward(x, None, cos, sin, None, None)
+    assert calls == ["qkv", "helper"]
+    torch.testing.assert_close(result, torch.full_like(x, (2 + 7) + (3 + 7) + 5))
 
 
 @pytest.mark.parametrize("target", ["qkv", "apply_rotary_emb", "proj"])

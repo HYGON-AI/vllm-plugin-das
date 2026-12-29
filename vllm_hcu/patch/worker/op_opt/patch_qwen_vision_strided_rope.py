@@ -238,6 +238,7 @@ def apply_to_module(module: ModuleType) -> bool:
             return fallback if residual is None else residual + fallback
         fused_bias = bias_enabled and _supports_bias_projection(self, x)
         if fused_bias:
+            bias = self.qkv.bias
             if quanted_norm is None:
                 projected = self.qkv.quant_method.apply(self.qkv, x, bias=None)
             else:
@@ -245,30 +246,34 @@ def apply_to_module(module: ModuleType) -> bool:
                     self.qkv, x, bias=None, x_and_scale_quanted=quanted_norm)
         else:
             projected, _ = self.qkv(x)
-        rows = x.shape[0]
-        if not (
-            projected.shape == (rows, 1, 3456)
+        # QKV can install a rotary hook or replace the helper during this
+        # call. Recheck before bypassing it and never execute QKV twice.
+        fuse_rotary = (
+            projected.shape == (x.shape[0], 1, 3456)
             and projected.dtype == torch.bfloat16
             and projected.device == x.device
             and projected.is_contiguous()
-        ):
-            fallback = original(
-                self,
-                x,
-                cu_seqlens,
-                rotary_pos_emb_cos,
-                rotary_pos_emb_sin,
-                max_seqlen,
-                sequence_lengths,
-            )
-            return fallback if residual is None else residual + fallback
+            and _supports(self, x, rotary_pos_emb_cos, rotary_pos_emb_sin)
+        )
+        rows, batch, _ = projected.shape
         if quanted_norm is not None:
             del quanted_norm
         if owned_norm and os.environ.get("VLLM_HCU_VISION_BIAS_ROTARY_AUDIT") != "1":
             del x
-        if fused_bias:
+        if not fuse_rotary:
+            if fused_bias:
+                projected = projected + bias
+                fused_bias = False
+            qkv = projected.reshape(rows, batch, 3, 16, 72).transpose(0, 1)
+            v = qkv[:, :, 2]
+            qk = qkv[:, :, :2].permute(2, 0, 1, 3, 4).reshape(2 * batch, rows, 16, 72)
+            rotated = self.apply_rotary_emb(
+                qk.contiguous(), rotary_pos_emb_cos, rotary_pos_emb_sin
+            )
+            del qk, qkv
+        elif fused_bias:
             rotated, v = vision_bias_rotary(
-                projected, self.qkv.bias, rotary_pos_emb_cos, rotary_pos_emb_sin
+                projected, bias, rotary_pos_emb_cos, rotary_pos_emb_sin
             )
             # Both outputs own storage; no view keeps the large QKV alive.
             # Same-stream allocator reuse happens after the queued readers.
@@ -278,7 +283,7 @@ def apply_to_module(module: ModuleType) -> bool:
                 projected, rotary_pos_emb_cos, rotary_pos_emb_sin
             )
             v = projected.view(rows, 1, 3, 16, 72).permute(1, 0, 2, 3, 4)[:, :, 2]
-        q, k = rotated.view(2, 1, rows, 16, 72).unbind(dim=0)
+        q, k = rotated.view(2, batch, rows, 16, 72).unbind(dim=0)
         context = self.attn(
             query=q,
             key=k,
@@ -293,7 +298,7 @@ def apply_to_module(module: ModuleType) -> bool:
             del q, k, v, rotated
             if not fused_bias:
                 del projected
-        context = context.permute(1, 0, 2, 3).reshape(rows, 1, 1152).contiguous()
+        context = context.permute(1, 0, 2, 3).reshape(rows, batch, 1152).contiguous()
         if residual is None:
             output, _ = self.proj(context)
         else:
@@ -326,7 +331,7 @@ def apply_to_module(module: ModuleType) -> bool:
                     "HCU vision bias rotary full attention audit bitwise equal rows=%d",
                     rows,
                 )
-        if not torch.compiler.is_compiling():
+        if fuse_rotary and not torch.compiler.is_compiling():
             logger.info_once("HCU vision strided rotary selected from %s", __file__)
         return output
 
