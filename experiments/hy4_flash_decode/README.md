@@ -579,3 +579,30 @@ graph replay consistency, gate scores within 1e-4 relative and 1e-5 absolute
 tolerance, and output relative L2 at most 0.0002. Model correctness still
 needs independent verification. Check for hcu_hy4_d_ihc_chain in generated
 Inductor calls on all four devices. Retain all failed requests and checks.
+
+## Graph intervals and replay sensitivity
+
+Run `python3 -B graph_intervals.py "$TRIAL/profiles" > "$TRIAL/gaps.json"`
+on the fixed TP4 projection diagnostic described above. The coverage check
+uses the union of recorded device intervals across streams. It counts a
+gap inside one graph only when the two boundary events share a verified
+hipGraphLaunch correlation. The neighboring operation names describe
+boundaries. The missing time may include device work and dependencies.
+Do not attribute that time to an operator or to host dispatch from these
+counters alone.
+
+Use a quiet TP4 service after check_reuse.py. Keep the same prompts and cold
+controls. Run the following outside benchmark and profiler windows.
+
+```bash
+python3 -B check_prefix_path.py --data "$REPLAY" --port "$PORT" \
+    --cold "$SALT_RUN" --out "$FRESH_DIR"
+```
+
+The test uses two independent salts and visits the first three cases in
+forward then reverse order. Each case is immediately repeated. The process
+returns failure on a missing partial hit, a differing greedy result, or
+a selected token below the reported maximum. It logs the observed state
+even if the expected partial reuse did not happen. Shared prompt text
+alone does not establish a cache hit. Counter inconsistencies and active
+requests abort the test.
