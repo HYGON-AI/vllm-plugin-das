@@ -33,6 +33,20 @@ Record the driver and toolkit versions as evidence. Avoid exact version gates
 for allocator and cache sizing. Preserve explicit Core options and verify
 the master switch, default graph and long prompts on the installed packages.
 
+## MTP checkpoint loading
+
+- Check Core's `is_unused_checkpoint_weight` first. Preserve any upstream
+  implementation. If a draft lacks the hook, derive eligibility from its
+  existing name mapper and the exact weights shared with the target.
+  Keep the default loader and the original order of the retained files.
+- Compare retained names with the unfiltered draft loader on mixed shards,
+  aliases, scale-only files, and shared heads and embeddings. Disable the
+  optimization with the master switch and preserve Core's fallback when
+  no shard qualifies. Recheck these contracts when upgrading the mapper.
+- Record files selected, tensor names and shapes, weight iteration time,
+  model startup and request accuracy separately. A shard count alone
+  cannot measure I/O or end-to-end speedup.
+
 ## Packed DSA checkpoints and MTP
 
 - Check the target and draft separately. Compare the safetensors names, dtypes

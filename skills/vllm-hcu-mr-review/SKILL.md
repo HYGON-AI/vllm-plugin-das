@@ -27,6 +27,10 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 - Qwen4、Qwen3.8 的容量组至少 64 序列。核对块内前缀命中与冷缓存输出、
   ReplaySSM 解码、MTP3、多模态和流式工具调用。按实际架构检查 PLE。
   CPU 卸载、同机 DP 共享、跨 DP 分片和 KV 回读各要有独立证据。
+- MTP 加载先核对 Core 的 `is_unused_checkpoint_weight` 及权重映射。
+  用未筛选的草稿加载器核对名称、形状、精度和混合分片，保留共享头和嵌入的真实语义。
+  核查上游已有实现、总控关闭及映射缺失时的行为。分片数、实际读取耗时和
+  整机启动耗时分开报告，不从进度条推算节省的字节数。
 
 - 单机 IFB 分开检查默认通信和显式 `deepep_auto`。在专用 DP8 服务上从
   Adapter 仓库执行 `python -m tools.vllm_ifb_probe --model "$MODEL" --dp 8 --rank 0`，
