@@ -13,6 +13,13 @@ def prefill(**kw):
     return NS(**dict(dict(complete_prompts=True, has_cached_prefix=False, transport_only=False), **kw))
 
 
+@pytest.fixture(autouse=True)
+def compressor_defaults(monkeypatch):
+    for switch in ("VLLM_HCU_DSV41_COMPRESSOR_PREFILL", "HCU_DISABLE_OPS",
+                   "VLLM_HCU_PREFILL_COMPRESSOR_GEMM", "VLLM_HCU_COMPRESSOR_GEMM_MODE"):
+        monkeypatch.delenv(switch, raising=False)
+
+
 def test_default_and_overrides(monkeypatch):
     monkeypatch.delenv(extra._ENV, raising=False)
     assert extra.selected() == {"router", "engram", "single_kv", "compressor"}
@@ -110,6 +117,34 @@ def test_missing_dense_provider(monkeypatch, name):
         extra.bind_dense(None, None, {name}, "humming", counts)
 
 
+@pytest.mark.parametrize("key,value", [
+    ("VLLM_HCU_DSV41_COMPRESSOR_PREFILL", "1"),
+    ("HCU_DISABLE_OPS", "vllm_compressor_gemm"),
+    ("VLLM_HCU_PREFILL_COMPRESSOR_GEMM", "0"),
+    ("VLLM_HCU_COMPRESSOR_GEMM_MODE", "auto"),
+])
+@pytest.mark.parametrize("selection", ["auto", "humming"])
+def test_compressor_override_prevents_packing(dense, monkeypatch, key, value, selection):
+    monkeypatch.setenv(key, value)
+    w, (pack, gemm) = dense
+    pack = Mock(wraps=pack)
+    probe = Mock(return_value=((pack, gemm), None))
+    monkeypatch.setattr(extra.backend, "probe", probe)
+    owners = {i: NS() for i in (2, 8, 14, 20)}
+    monkeypatch.setattr(extra, "_target", lambda model, name, i: (owners[i], w))
+    names = {"compressor", "single_kv"}
+    counts = {}
+    if selection == "humming":
+        with pytest.raises(RuntimeError, match=key):
+            extra.bind_dense(None, None, names, selection, counts)
+    else:
+        extra.bind_dense(None, None, names, selection, counts)
+    pack.assert_not_called()
+    probe.assert_not_called()
+    assert not counts
+    assert not any(hasattr(owner, "_hcu_humming_compressor") for owner in owners.values())
+
+
 @pytest.mark.parametrize("pages", [
     prefill(), prefill(has_cached_prefix=True),
     prefill(complete_prompts=False),
@@ -154,8 +189,6 @@ def test_post_load_targets_and_native_fallback(dense, monkeypatch, cached):
     monkeypatch.setattr(router_stagger, "_eligible", lambda gate: True)
     monkeypatch.setattr(router_stagger, "_eligible_bound", lambda gate: gate.allowed)
     monkeypatch.setitem(sys.modules, "hcu_vllm_das.v41_pcp_layer_split", NS(LayerSplitAttentionMixin=NS))
-    monkeypatch.delenv("VLLM_HCU_PREFILL_COMPRESSOR_GEMM", raising=False)
-    monkeypatch.delenv("VLLM_HCU_COMPRESSOR_GEMM_MODE", raising=False)
 
     def layer():
         gate = NS(weight=w, allowed=True, forward=lambda x: "native", _return=lambda y: (y, None))

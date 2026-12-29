@@ -68,6 +68,8 @@ export HCU_DSV41_HUMMING_MEGAMOE=auto
 
 投影组仍遵循全局和分组开关。显式使用严格模式 `humming` 时，默认也要求这四项的依赖可用。只验证原有投影时，请同时设置 `HCU_DSV41_HUMMING_EXTRA=none`。
 
+若设置 `VLLM_HCU_DSV41_COMPRESSOR_PREFILL=1`，或 `HCU_DISABLE_OPS` 包含 `vllm_compressor_gemm`，加载时即排除 Humming 的 Compressor KV+Score 和 Single KV。`auto` 模式跳过这四份权重的打包，每卡可少占约 35 MiB，Router 和 Engram 仍独立选择。严格模式下若选中了冲突的投影，加载会报错并指出对应开关。只需另外两项时，可设置 `HCU_DSV41_HUMMING_EXTRA=router,engram`。
+
 | 名称 | 层号（从 0 开始） | 本地输入行数 M | 操作 |
 |---|---|---|---|
 | `router` | 0–19 | 2817–4112，排除 2944、3072、3200 | 384×5120 BF16→FP32，沿用 GateLinear 的返回协议、偏置处理和 TopK |

@@ -142,8 +142,30 @@ def _target(model, name, index):
     return None, None
 
 
+def _compressor_override():
+    # Use the same flag parser and Adapter kill switch as LayerSplit forward.
+    from ..adapter_api import adapter_module
+    from ..environment import compressor_prefill_enabled
+
+    if compressor_prefill_enabled():
+        return "VLLM_HCU_DSV41_COMPRESSOR_PREFILL selects the native prefill backend"
+    if adapter_module("kill_switch").op_disabled("vllm_compressor_gemm"):
+        return "HCU_DISABLE_OPS disables vllm_compressor_gemm"
+    if os.getenv("VLLM_HCU_PREFILL_COMPRESSOR_GEMM", "1") != "1":
+        return "VLLM_HCU_PREFILL_COMPRESSOR_GEMM disables the prefill GEMM"
+    if os.getenv("VLLM_HCU_COMPRESSOR_GEMM_MODE", "split_n").strip().lower() != "split_n":
+        return "VLLM_HCU_COMPRESSOR_GEMM_MODE overrides split_n"
+    return None
+
+
 def bind_dense(model, cfg, names, selection, counts):
     targets = {"router": range(20), "compressor": (2, 8, 14), "single_kv": (20,)}
+    compressors = names.intersection(("compressor", "single_kv"))
+    if compressors:
+        reason = _compressor_override()
+        if reason:
+            backend.fallback(", ".join(sorted(compressors)), selection, reason)
+            names = names - compressors
     if not names.intersection(targets):
         return
     provider, reason = backend.probe(cfg, None, _probe)
@@ -152,11 +174,6 @@ def bind_dense(model, cfg, names, selection, counts):
         return
     for name, indices in targets.items():
         if name not in names:
-            continue
-        if name != "router" and (
-                os.getenv("VLLM_HCU_PREFILL_COMPRESSOR_GEMM", "1") != "1"
-                or os.getenv("VLLM_HCU_COMPRESSOR_GEMM_MODE", "split_n").strip().lower() != "split_n"):
-            backend.fallback(name, selection, "explicit compressor backend override")
             continue
         for index in indices:
             owner, weight = _target(model, name, index)

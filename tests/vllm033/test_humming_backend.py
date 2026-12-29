@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from hcu_vllm_das.dsv41 import humming_backend as h, humming_projections as proj
+from hcu_vllm_das.environment import compressor_prefill_enabled
 
 
 @pytest.fixture(autouse=True)
@@ -16,7 +17,8 @@ def config(monkeypatch):
                  "HCU_DSV41_HUMMING_MEGAMOE", "HCU_DSV41_PREFILL_HUMMING_WQB"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setitem(sys.modules, "hcu_vllm_das.environment",
-                        NS(optional_custom_ops_allowed=lambda: True))
+                        NS(optional_custom_ops_allowed=lambda: True,
+                           compressor_prefill_enabled=compressor_prefill_enabled))
     monkeypatch.setitem(sys.modules, "hcu_vllm_das.dsa_prefill_pages", NS(
         active_prefill_pages=Mock(), is_layer_split_mooncake_producer=lambda c: c.producer))
     monkeypatch.setattr(torch.version, "hip", "mock")
@@ -394,8 +396,12 @@ def test_strict_requires_nonempty_registration(config, monkeypatch, finalized_mo
         proj.bind_projections(finalized_model, config)
 
 
-@pytest.mark.parametrize("w16,w8", [(True, True), (False, False), (False, True), (True, False)])
-def test_default_extra_projections(monkeypatch, config, finalized_model, w16, w8):
+@pytest.mark.parametrize("w16,w8,override", [
+    (True, True, None), (False, False, None), (False, True, None), (True, False, None),
+    (True, True, ("VLLM_HCU_DSV41_COMPRESSOR_PREFILL", "on")),
+    (True, True, ("HCU_DISABLE_OPS", "other,vllm_compressor_gemm")),
+])
+def test_default_extra_projections(monkeypatch, config, finalized_model, w16, w8, override):
     from hcu_vllm_das.dsv41 import humming_extra as extra
 
     assert h.mode("PROJECTIONS") == "auto"
@@ -421,10 +427,15 @@ def test_default_extra_projections(monkeypatch, config, finalized_model, w16, w8
     monkeypatch.setattr(torch.cuda, "current_device", lambda: None)
     monkeypatch.delenv("VLLM_HCU_PREFILL_COMPRESSOR_GEMM", raising=False)
     monkeypatch.delenv("VLLM_HCU_COMPRESSOR_GEMM_MODE", raising=False)
+    monkeypatch.delenv("VLLM_HCU_DSV41_COMPRESSOR_PREFILL", raising=False)
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    if override:
+        monkeypatch.setenv(*override)
     proj.bind_projections(finalized_model, config)
     probe.assert_called_once()
-    expected = ([("router", i) for i in range(20)]
-                + [("compressor", i) for i in (2, 8, 14)] + [("single_kv", 20)])
+    expected = [("router", i) for i in range(20)]
+    if not override:
+        expected += [("compressor", i) for i in (2, 8, 14)] + [("single_kv", 20)]
     assert sorted(targets) == (sorted(expected) if w16 else [])
     for index, dec in enumerate(finalized_model.layers):
         assert ("apply" in vars(dec.engram.wkv.quant_method)) == (w8 and index in (1, 14))
