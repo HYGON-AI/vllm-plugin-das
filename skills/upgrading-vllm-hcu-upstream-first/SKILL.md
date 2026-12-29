@@ -450,6 +450,16 @@ synthetic activations alone cannot qualify a new default. Test #808 after
 the projection independently. Preserve the model's reasoning template and
 parser. Track truncated thinking separately from failed code.
 
+When reasoning uses up the response budget, check the checkpoint limit,
+the service's effective `--max-model-len`, available KV capacity and the
+request's `max_tokens` separately. Allow for the rendered prompt and tool
+schema. Raising the context limit alone leaves the generation cap unchanged.
+For a longer run preserve thinking, the task IDs, decoding parameters and
+judge. Use a new output directory and a fresh metrics window. Report recovered
+and newly failing IDs, output length, truncation and empty answers for each
+checkpoint. Never replace failures with retries in the earlier score. A long
+output allowance does not demonstrate long-input retrieval or concurrency.
+
 Exercise an actual AITER W8A8 plan and the no-plan branch separately.
 A missing tuned CSV may still yield a valid vendor Triton plan. In the
 isolated miss test, control only the local plan lookup. Leave the provider
