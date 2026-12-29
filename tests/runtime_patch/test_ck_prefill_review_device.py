@@ -3,8 +3,8 @@
 The operator owns the physical-card lock. This test never selects another card
 and reports no throughput; CPU policy tests cover unavailable optional packages.
 """
+import functools
 import os
-from types import SimpleNamespace
 
 import pytest
 
@@ -13,9 +13,7 @@ pytestmark = pytest.mark.skipif(
     reason='explicit physical-card owner authorization required')
 
 
-def _install_rule(monkeypatch, snapshot, group_tokens=None, audit=False, *, builder=None):
-    import inspect
-
+def _configure(monkeypatch, snapshot, group_tokens, audit):
     import torch
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as core
 
@@ -24,8 +22,6 @@ def _install_rule(monkeypatch, snapshot, group_tokens=None, audit=False, *, buil
 
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     assert props.gcnArchName.split(':')[0] == 'gfx936'
-    native = inspect.unwrap(core.ChunkGatedDeltaRule.forward_native)
-    assert native.__code__.co_filename.endswith('qwen_gdn_linear_attn.py')
     monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
     monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_PREFILL', '1')
     monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_CPU_METADATA', str(int(snapshot)))
@@ -33,6 +29,13 @@ def _install_rule(monkeypatch, snapshot, group_tokens=None, audit=False, *, buil
     monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_GROUP_TOKENS', str(group_tokens or 65536))
     monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_AUDIT', str(int(audit)))
     monkeypatch.setattr(backend, '_prefill_requested', backend.AITER)
+    return core, ck
+
+
+def _install_rule(monkeypatch, snapshot, group_tokens=None, audit=False, *, builder=None):
+    import torch
+
+    core, ck = _configure(monkeypatch, snapshot, group_tokens, audit)
     # Install the real snapshot callback only on the test's private builder.
     if builder is None:
         monkeypatch.setattr(ck, '_install_cpu_metadata', lambda *args: None)
@@ -56,17 +59,24 @@ def _install_rule(monkeypatch, snapshot, group_tokens=None, audit=False, *, buil
 
     monkeypatch.setattr(ck, '_load_ck_kernels', load)
 
-    class Rule:
-        def forward_native(self, q, k, v, g, beta, initial_state, output_final_state,
-                           cu_seqlens=None, chunk_indices=None, chunk_offsets=None,
-                           use_qk_l2norm_in_kernel=True, core_attn_out=None):
-            calls.append('original')
-            return native(None, q, k, v, g, beta, initial_state, output_final_state,
-                          cu_seqlens, chunk_indices, chunk_offsets,
-                          use_qk_l2norm_in_kernel, core_attn_out)
+    # Trace below the actual Core method so the positive path tests its identity.
+    cls = core.ChunkGatedDeltaRule
+    native = cls.forward_native
+    fla = core.fla_chunk_gated_delta_rule
 
-    assert ck.install(SimpleNamespace(ChunkGatedDeltaRule=Rule))
-    return Rule(), native, calls
+    def traced_fla(*args, **kwargs):
+        calls.append('original')
+        return fla(*args, **kwargs)
+
+    def reference(*args, **kwargs):
+        with monkeypatch.context() as clean:
+            clean.setattr(core, 'fla_chunk_gated_delta_rule', fla)
+            return native(*args, **kwargs)
+
+    monkeypatch.setattr(core, 'fla_chunk_gated_delta_rule', traced_fla)
+    monkeypatch.setattr(cls, 'forward_native', native)
+    assert ck.install(core)
+    return object.__new__(cls), reference, calls
 
 
 def _inputs(lengths, snapshot, with_state=True):
@@ -93,6 +103,34 @@ def _inputs(lengths, snapshot, with_state=True):
         setattr(cu, ck._HOST_BOUNDS, snapshot)
         setattr(cu.untyped_storage(), ck._HOST_BOUNDS, snapshot)
     return q, k, v, g, beta, state, True, cu
+
+
+@pytest.mark.parametrize('group_tokens', [None, 65536])
+def test_preinstalled_forward_keeps_custom_output(monkeypatch, group_tokens):
+    import torch
+
+    core, ck = _configure(monkeypatch, False, group_tokens, False)
+    cls = core.ChunkGatedDeltaRule
+    native = cls.forward_native
+    calls = []
+
+    @functools.wraps(native)
+    def wrapped(*args, **kwargs):
+        calls.append('wrapper')
+        output, state = native(*args, **kwargs)
+        return output + 7, state
+
+    monkeypatch.setattr(cls, 'forward_native', wrapped)
+    installed = ck.install(core)
+    inputs = _inputs((4096, 4096), snapshot=False)
+    assert ck._supported(*inputs[:6], inputs[-1], False, None)
+    with torch.inference_mode():
+        expected, state = native(None, *inputs, use_qk_l2norm_in_kernel=False)
+        actual, final = cls.forward_native(None, *inputs, use_qk_l2norm_in_kernel=False)
+        assert calls == ['wrapper']
+        assert torch.equal(actual, expected + 7)
+        assert torch.equal(final, state)
+    assert not installed and cls.forward_native is wrapped
 
 
 def _check_eager(monkeypatch, rule, native, inputs, *, audit=False, padded=False, metadata=()):

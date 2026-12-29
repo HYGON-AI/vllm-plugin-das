@@ -1,4 +1,6 @@
 """CPU control-flow regressions: real policy/wrapper, no accelerator context."""
+import functools
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,6 +9,7 @@ import torch
 
 from vllm_hcu.patch.worker.op_opt import _ck_gdn_prefill as ck
 from vllm_hcu.patch.worker.op_opt import _gdn_backend as backend
+from vllm_hcu.patch.worker.op_opt._common import PatchCompatibilityError
 
 
 class Descriptor:
@@ -41,7 +44,15 @@ class Bounds:
         return list(self.values)
 
 
-def fixture(monkeypatch, boundaries=(0, 8192), snapshot=False, builder=None, grouped=False):
+class ChunkGatedDeltaRule:
+    def forward_native(self, q, k, v, g, beta, initial_state, output_final_state,
+                       cu_seqlens=None, chunk_indices=None, chunk_offsets=None,
+                       use_qk_l2norm_in_kernel=True, core_attn_out=None):
+        self.original(initial_state, tuple(cu_seqlens.tolist()), output_final_state)
+        return 'native', initial_state.clone() if initial_state is not None else None
+
+
+def configure(monkeypatch, grouped=False):
     import vllm.logger
     monkeypatch.setattr(vllm.logger, 'init_logger', lambda name: SimpleNamespace(
         info_once=Mock(), warning_once=Mock(), info=Mock()))
@@ -51,25 +62,24 @@ def fixture(monkeypatch, boundaries=(0, 8192), snapshot=False, builder=None, gro
     monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_AUDIT', '0')
     monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_GROUPED', str(int(grouped)))
     monkeypatch.setattr(backend, '_prefill_requested', None)
-    original = Mock()
 
-    class Rule:
-        def forward_native(self, q, k, v, g, beta, initial_state, output_final_state,
-                           cu_seqlens=None, chunk_indices=None, chunk_offsets=None,
-                           use_qk_l2norm_in_kernel=True, core_attn_out=None):
-            original(initial_state, tuple(cu_seqlens.tolist()), output_final_state)
-            return 'native', initial_state.clone() if initial_state is not None else None
 
+def fixture(monkeypatch, boundaries=(0, 8192), snapshot=False, builder=None, grouped=False):
+    configure(monkeypatch, grouped)
+    rule = ChunkGatedDeltaRule()
+    rule.original = Mock()
+    # Restore the declared method after each successful installation.
+    monkeypatch.setattr(ChunkGatedDeltaRule, 'forward_native', ChunkGatedDeltaRule.forward_native)
     monkeypatch.setattr(ck, '_supported', lambda *a: True)
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
     if snapshot:
         monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_CPU_METADATA', '1')
         if builder is None:
             monkeypatch.setattr(ck, '_install_cpu_metadata', Mock())
-        import sys
         monkeypatch.setitem(sys.modules, 'vllm.v1.attention.backends.gdn_attn',
                             SimpleNamespace(GDNAttentionMetadataBuilder=builder or object))
-    assert ck.install(SimpleNamespace(ChunkGatedDeltaRule=Rule))
+    assert ck.install(sys.modules[__name__])
+    assert not ck.install(sys.modules[__name__])
     cu = Bounds(boundaries)
     if snapshot:
         setattr(cu, ck._HOST_BOUNDS, tuple(boundaries))
@@ -77,7 +87,57 @@ def fixture(monkeypatch, boundaries=(0, 8192), snapshot=False, builder=None, gro
     args = (Descriptor((1, 8192, 16, 128)), Descriptor((1, 8192, 16, 128)),
             Descriptor((1, 8192, 32, 128)), Descriptor((1, 8192, 32)),
             Descriptor((1, 8192, 32)), state, True, cu)
-    return Rule(), args, original
+    return rule, args, rule.original
+
+
+@pytest.mark.parametrize('kind', ['wraps', 'plain', 'staticmethod'])
+def test_preinstalled_forward_preserved_without_metadata(monkeypatch, kind):
+    configure(monkeypatch)
+    monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_CPU_METADATA', '1')
+    monkeypatch.setattr(backend, '_prefill_requested', backend.AITER)
+    monkeypatch.setitem(sys.modules, 'vllm.v1.attention.backends.gdn_attn',
+                        SimpleNamespace(GDNAttentionMetadataBuilder=object))
+    metadata = Mock()
+    monkeypatch.setattr(ck, '_install_cpu_metadata', metadata)
+
+    def forward_native(self, q, k, v, g, beta, initial_state, output_final_state,
+                       cu_seqlens=None, chunk_indices=None, chunk_offsets=None,
+                       use_qk_l2norm_in_kernel=True, core_attn_out=None):
+        return q + 7, initial_state
+
+    native = ChunkGatedDeltaRule.forward_native
+    if kind == 'wraps':
+        functools.update_wrapper(forward_native, native)
+    override = staticmethod(native) if kind == 'staticmethod' else forward_native
+    monkeypatch.setattr(ChunkGatedDeltaRule, 'forward_native', override)
+    assert not ck.install(sys.modules[__name__])
+    assert vars(ChunkGatedDeltaRule)['forward_native'] is override
+    metadata.assert_not_called()
+    if kind != 'staticmethod':
+        assert ChunkGatedDeltaRule().forward_native(0, 0, 0, 0, 0, None, False) == (7, None)
+
+
+def test_declared_forward_signature_drift_still_fails(monkeypatch):
+    configure(monkeypatch)
+    monkeypatch.setattr(ChunkGatedDeltaRule.forward_native, '__defaults__', ())
+    with pytest.raises(PatchCompatibilityError):
+        ck.install(sys.modules[__name__])
+
+
+def test_reinstall_preserves_later_wrapper_and_extra_kwargs(monkeypatch):
+    rule, args, original = fixture(monkeypatch)
+    installed = ChunkGatedDeltaRule.forward_native
+
+    @functools.wraps(installed)
+    def wrapped(self, *args, gain, **kwargs):
+        output, state = installed(self, *args, **kwargs)
+        return output, state + gain
+
+    monkeypatch.setattr(ChunkGatedDeltaRule, 'forward_native', wrapped)
+    monkeypatch.setattr(backend, '_prefill_requested', backend.TRITON)
+    assert not ck.install(sys.modules[__name__])
+    assert torch.equal(rule.forward_native(*args, gain=7)[1], args[5] + 7)
+    original.assert_called_once()
 
 
 def test_master_off_install_does_not_import_aiter_or_touch_target(monkeypatch):
@@ -162,7 +222,6 @@ def test_bounds_validation_is_explicit_under_optimized_python():
 
 @pytest.mark.parametrize('master', ['0', '1'])
 def test_conv_master_policy_keeps_required_nn_layout(monkeypatch, master):
-    import sys
     from types import ModuleType
     from vllm_hcu.patch.worker.op_opt import patch_gdn_causal_conv1d as conv
 

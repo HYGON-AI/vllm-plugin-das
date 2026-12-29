@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import inspect
 import math
 import os
 
@@ -195,10 +196,17 @@ def install(qwen):
             or os.environ.get('VLLM_HCU_QWEN_CK_GDN_PREFILL', '0') != '1'):
         return False
     cls = qwen.ChunkGatedDeltaRule
-    original = cls.forward_native
-    if getattr(original, '_hcu_ck_gdn_prefill', False):
+    # CK skips the method body. A decorator can preserve its signature, so
+    # check the raw declaration before installing even the metadata callback.
+    original = vars(cls).get('forward_native') if isinstance(cls, type) else None
+    declared = 'ChunkGatedDeltaRule.forward_native'
+    if (not inspect.isfunction(original) or hasattr(original, '__wrapped__')
+            or original.__closure__ or original.__globals__ is not vars(qwen)
+            or original.__qualname__ != declared
+            or original.__code__.co_name != 'forward_native'
+            or getattr(original.__code__, 'co_qualname', declared) != declared):
         return False
-    require_exact_signature(original, 'Qwen.ChunkGatedDeltaRule.forward_native',
+    require_exact_signature(original, f'Qwen.{declared}',
         positional=('self', 'q', 'k', 'v', 'g', 'beta', 'initial_state',
                     'output_final_state', 'cu_seqlens', 'chunk_indices',
                     'chunk_offsets', 'use_qk_l2norm_in_kernel', 'core_attn_out'),
