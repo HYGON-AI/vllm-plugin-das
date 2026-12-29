@@ -92,6 +92,20 @@ class Tests(unittest.TestCase):
                 ]
                 self.assertEqual(max(sizes), a.seqs * (1 + k))
                 self.assertTrue(all(i * (1 + k) in sizes for i in range(1, a.seqs + 1)))
+            self.assertNotIn("TORCHINDUCTOR_AUTOTUNE_AT_COMPILE_TIME", env)
+            a.run = root / "deferred"
+            a.defer_autotune = True
+            deferred, de = make(a)
+            self.assertEqual(de["TORCHINDUCTOR_AUTOTUNE_AT_COMPILE_TIME"], "0")
+            for flag in ("--speculative-config", "--compilation-config"):
+
+                def value(argv, flag=flag):
+                    config = json.loads(argv[argv.index(flag) + 1])
+                    config.pop("cache_dir", None)
+                    return config
+
+                self.assertEqual(value(new), value(deferred))
+            a.defer_autotune = False
             a.run = root / "adaptive"
             a.adaptive = True
             a.ep = False

@@ -472,3 +472,14 @@ other requests' caches, but changes residency and must remain outside all
 benchmarks. The 32-token greedy diagnostic compares first fills, repeated hits
 and independent fills. A mismatch is retained. Matching outputs alone do not
 qualify an accuracy run.
+
+## Low memory startup trial
+
+For TP2 on 96 GiB, try `--defer-autotune` in a new run directory if the
+allocator reports repeated failures in Inductor's compile-time tuning block.
+This records `TORCHINDUCTOR_AUTOTUNE_AT_COMPILE_TIME=0` in trial.json.
+The first two pilot launches set the same variable through docker exec.
+Check the installed torch build honors the override before testing.
+Keep full graph capture, normal rejection sampling and the same cache policy.
+Warm up all tested tiers and inspect logs for compilation during timing.
+Treat allocation failures or a lack of cache space as failed trials.

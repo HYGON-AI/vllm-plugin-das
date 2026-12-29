@@ -97,6 +97,9 @@ def make(args):
         "PYTHONPATH": str(src),
         "TOKENIZERS_PARALLELISM": "false",
     }
+    if getattr(args, "defer_autotune", False):
+        # Avoid live tuning buffers for all fused kernels in a compiled block.
+        env["TORCHINDUCTOR_AUTOTUNE_AT_COMPILE_TIME"] = "0"
     env["HY4_REPLAY_STRIPE_NEW"] = "1" if args.stripe_new else "0"
     for k in (
         "VLLM_CACHE_ROOT",
@@ -344,6 +347,11 @@ if __name__ == "__main__":
         "--adaptive",
         action="store_true",
         help="Opt into Core adaptive DFly verification, retaining standard rejection",
+    )
+    p.add_argument(
+        "--defer-autotune",
+        action="store_true",
+        help="Move Inductor tuning to first execution. Warm up before timing.",
     )
     p.add_argument("--latent", choices=("native", "control", "late"), default="native")
     p.add_argument("--profile", action="store_true")
