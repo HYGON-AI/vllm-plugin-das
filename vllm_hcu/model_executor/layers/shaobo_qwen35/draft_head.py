@@ -19,6 +19,22 @@ def pack(x):
     return y, scale
 
 
+def _check_cache_layout(cache):
+    # Gumbel stores by token ID without a vocabulary stride. Its stock
+    # implementation has the same restriction, so falling back is unsafe.
+    if cache.ndim != 3 or not cache.numel() or cache.stride(2) != 1:
+        raise ValueError("MTP draft logits need a nonempty, unit-stride vocabulary")
+    if cache.is_contiguous():
+        return
+    # Accept padding and either ordering of the request and draft-step axes.
+    span = cache.size(2)
+    for stride, size in sorted(zip(cache.stride()[:2], cache.shape[:2])):
+        if size > 1:
+            if stride < span:
+                raise ValueError("MTP draft logits require non-overlapping rows")
+            span += (size - 1) * stride
+
+
 def make_sampler(draft, hit):
     # A proposal may have a different distribution from the target. Keep
     # all target weights and the target temperature, top-k, top-p untouched.
@@ -33,6 +49,7 @@ def make_sampler(draft, hit):
         or draft.draft_logits.dtype not in (torch.bfloat16, torch.float32)
     ):
         return None
+    _check_cache_layout(draft.draft_logits)
     head = getattr(draft.model, "lm_head", None)
     w = getattr(head, "weight", None)
     if not (
@@ -68,6 +85,8 @@ def make_sampler(draft, hit):
         draft_logits,
     ):
         x = hidden_states
+        if draft_logits is not None:
+            _check_cache_layout(draft_logits)
         if not (
             x.ndim == 2
             and 1 <= x.shape[0] <= 64

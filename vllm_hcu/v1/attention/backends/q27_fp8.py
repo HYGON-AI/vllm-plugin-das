@@ -128,6 +128,18 @@ def _native_inputs(a):
     v, rv = _page_view(a["v"].transpose(1, 2))
     if rk != 2 or rv != rk:
         return None
+    # Match run_paged_attention's signed byte limit on the dense virtual
+    # views. Check before remapping or launching either half of a hybrid
+    # batch. The live page IDs can change on each graph replay.
+    span = max(k.numel() * k.element_size(), v.numel() * v.element_size())
+    if span > torch.iinfo(torch.int32).max:
+        _record(
+            "kv-span-fallback",
+            a["seqused_k"].numel(),
+            a["max_seqlen_q"],
+            a["q"].shape[0],
+        )
+        return None
     from vllm_hcu.model_executor.layers.shaobo_qwen35.scope import remap_pages
 
     pages, reused = remap_pages(a["block_table"])

@@ -68,3 +68,57 @@ def test_four_token_recurrence_both_libraries(native, n):
         stripe = state[1 + i :: 4, :, :, ::32]
         torch.testing.assert_close(stripe, torch.full_like(stripe, expected))
     assert not state[0].count_nonzero().item()
+
+
+@pytest.mark.parametrize("length", [1, 128])
+def test_q27_high_pages_use_original_table(native, monkeypatch, length):
+    """Exercise the guarded decode and prefill fallback with real high pages."""
+    from vllm_hcu.model_executor.layers.shaobo_qwen35 import scope
+    from vllm_hcu.v1.attention.backends import fa_utils
+    from vllm_hcu.v1.attention.backends import q27_fp8 as fp
+
+    def unexpected_vendor(**kwargs):
+        pytest.fail("oversized cache reached the native FP8 entry point")
+
+    def fallback(**kwargs):
+        return fa_utils.run_paged_attention(unexpected_vendor, kwargs)
+
+    monkeypatch.setenv("VLLM_HCU_Q27_FP8_NATIVE", "1")
+    monkeypatch.setattr(fp, "_native_vendor", lambda: unexpected_vendor)
+    # One cache with two distinct pages beyond 2 GiB. Every V token in a
+    # page holds the same value, so the expected causal output is constant.
+    ids = [0, 8191, 8192, 8194]
+    cache = torch.empty(
+        (8195, 2, 4, 128, 256), dtype=torch.float8_e4m3fn, device="cuda"
+    )
+    k, v = cache.unbind(1)
+    for page, value in zip(ids, (1, 2, 3, 4)):
+        k[page].zero_()
+        v[page].copy_(torch.full_like(v[page], value, dtype=torch.bfloat16))
+    q = torch.zeros((4 * length, 24, 256), device="cuda", dtype=cache.dtype)
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+    out = torch.full_like(q, float("nan"), dtype=torch.bfloat16)
+    result = scope.scoped(fp.invoke, q.device)(
+        "hybrid",
+        (),
+        fallback,
+        q=q,
+        k=k.transpose(1, 2),
+        v=v.transpose(1, 2),
+        out=out,
+        causal=True,
+        softmax_scale=0.0625,
+        block_table=torch.tensor(ids, dtype=torch.int32, device="cuda")[:, None],
+        cu_seqlens_q=torch.arange(5, dtype=torch.int32, device="cuda") * length,
+        seqused_k=torch.full((4,), 128, dtype=torch.int32, device="cuda"),
+        max_seqlen_q=length,
+        max_seqlen_k=128,
+        q_descale=scale,
+        k_descale=scale,
+        v_descale=scale,
+    )
+    assert result is out
+    for i, rows in enumerate(out.chunk(4)):
+        torch.testing.assert_close(
+            rows, torch.full_like(rows, i + 1), atol=0.02, rtol=0
+        )

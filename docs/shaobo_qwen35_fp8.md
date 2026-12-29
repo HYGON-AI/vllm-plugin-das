@@ -160,8 +160,13 @@ With the segment path enabled, `VLLM_HCU_Q27_FP8_NATIVE=1` lets the scoped
 The default keeps the previous varlen path. This requires the native FP8
 prefix prefill and decode entry points, a scalar descale for each of Q, K and
 V, and interleaved HND pages. A dense view of each cache and a doubled page
-index preserve the underlying KV storage. Unsupported configurations use the
-prior implementation. An exception after a kernel launch propagates.
+index preserve the underlying KV storage. Each virtual view must fit in
+2,147,483,647 bytes. For the interleaved E4M3 geometry above, 8,192 physical
+pages fit and 8,193 trigger fallback. The check uses the full per-layer view
+because the active page IDs can change during graph replay. An oversized
+view routes the whole call to the existing varlen path before remapping
+or launching a hybrid segment. Look for `Q27 FP8 segment kv-span-fallback`
+in the dispatch log. An exception after a kernel launch propagates.
 
 The native implementation has known small numerical differences on the
 53-case validation suite. Qualify it for the workload before enabling this
@@ -200,10 +205,31 @@ All 248320 rows remain available. The target projection stays BF16.
 Use static weights. Rebuild the worker after a weight change.
 
 Look for `Q27 MTP full-vocabulary FP8 draft head` at binding and
-`shaobo-dispatch mtp-fp8-proposal` at dispatch. Incompatible cache layouts,
-unsupported batch sizes or an incompatible head keep the original sampler.
+`shaobo-dispatch mtp-fp8-proposal` at dispatch. Unsupported batch sizes or
+an incompatible head keep the original sampler. The Gumbel writer requires
+a unit-stride vocabulary and disjoint rows for requests and draft steps.
+Unsafe strides raise an error before sampling because the stock sampler
+shares that writer.
 To restore the previous integrated configuration, unset
 `VLLM_HCU_Q27_DRAFT_FP8`, restore
 `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`
 and restart the service. A matching greedy HumanEval run does not imply
 identical stochastic responses or establish long-running stability.
+
+### Device regression checks
+
+After building in place as above, run the following on an idle gfx946.
+
+```bash
+VLLM_HCU_TEST_SHAOBO_QWEN35_NATIVE=1 python3 -m pytest -q \
+  tests/model_executor/test_shaobo_qwen35_native.py \
+  tests/model_executor/test_shaobo_draft_head.py \
+  tests/model_executor/test_shaobo_q27_fp8.py
+```
+
+The high-page tests allocate just over 2 GiB of KV storage and verify the
+fallback output for pages 0, 8191, 8192 and 8194 in decode and prefill.
+The graph test uses a full BF16 head and its FP8 copy. It checks all three
+draft positions for 1, 2, 4, 8, 16, 32 and 64 rows, including reordered
+requests, non-unit temperatures, untouched cache slots and resampling.
+Recheck serving performance when the cache geometry changes dispatch.

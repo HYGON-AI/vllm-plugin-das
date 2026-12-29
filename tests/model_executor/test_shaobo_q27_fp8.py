@@ -293,3 +293,58 @@ def test_hybrid_native_offsets(monkeypatch, short_first):
     with pytest.raises(RuntimeError, match="launch"):
         invoke("hybrid", plan, fallback, **a)
     fallback.assert_called_once()
+
+
+@pytest.mark.parametrize("pages", [8192, 8193])
+@pytest.mark.parametrize("lens", [[1], [4096], [4] * 16 + [4096]])
+def test_native_virtual_page_span(monkeypatch, pages, lens):
+    """Use real page views without allocating a multi-GiB cache."""
+    from tests.fixtures.flash_attention import stub_flash_attn_extensions
+
+    stub_flash_attn_extensions(monkeypatch)
+    monkeypatch.setenv("VLLM_HCU_Q27_FP8_NATIVE", "1")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    vendor, fallback, launch = Mock(), Mock(), Mock()
+    monkeypatch.setattr(fp, "_native_vendor", lambda: vendor)
+    monkeypatch.setattr(fp, "launch", launch)
+    remap = Mock(wraps=scope.remap_pages)
+    monkeypatch.setattr(scope, "remap_pages", remap)
+    starts = list(accumulate(lens, initial=0))
+    plan = fp.mixed_plan(starts, sum(lens), max(lens))
+    with torch.device("meta"):
+        q = torch.empty((sum(lens), 24, 256), dtype=torch.float8_e4m3fn)
+        cache = torch.empty((pages, 2, 4, 128, 256), dtype=q.dtype)
+        k, v = cache.unbind(1)
+        table = torch.full((len(lens), 32), pages - 1, dtype=torch.int32)
+        scale = torch.ones(1)
+        out = torch.empty_like(q, dtype=torch.bfloat16)
+        args = {
+            "q": q,
+            "k": k.transpose(1, 2),
+            "v": v.transpose(1, 2),
+            "out": out,
+            "block_table": table,
+            "cu_seqlens_q": torch.tensor(starts, dtype=torch.int32),
+            "seqused_k": torch.tensor(lens, dtype=torch.int32),
+            "max_seqlen_q": max(lens),
+            "max_seqlen_k": max(lens),
+            "q_descale": scale,
+            "k_descale": scale,
+            "v_descale": scale,
+            "softmax_scale": 0.0625,
+            "causal": True,
+        }
+    result = scope.scoped(fp.invoke, q.device)("hybrid", plan, fallback, **args)
+    if pages == 8192:
+        assert result is out
+        vendor.assert_called_once()
+        assert vendor.call_args.kwargs["k"].shape[0] == 2 * pages - 1
+        assert launch.call_count == int(bool(plan))
+        fallback.assert_not_called()
+    else:
+        assert result is fallback.return_value
+        fallback.assert_called_once_with(**args)
+        remap.assert_not_called()
+        vendor.assert_not_called()
+        launch.assert_not_called()
