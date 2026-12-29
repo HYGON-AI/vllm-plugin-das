@@ -286,3 +286,23 @@ repeatability and agreement with the control separately. The top-two margin is
 only comparable until the first differing token. A nonzero exit requires
 investigation. A zero exit does not prove model accuracy or equivalence of
 stochastic distributions.
+
+## DFly shape replay for the TP4 and TP2 DP2 MoE owner
+
+From this directory in the original image, with the repository's reference
+checker available, run this on one reserved and otherwise idle gfx938 card.
+
+```bash
+HIP_VISIBLE_DEVICES="$DEVICE" OMP_NUM_THREADS=1 python3 -Bu replay_moe.py "$OUTPUT"
+```
+
+Use a fresh OUTPUT directory. The process stages private CSV files and
+instruments the runtime lookup because AITER selects the W4A8 mode again
+during execution. A mismatched mode or nearest row invalidates the trial.
+The same packed weights and two alternating BF16 input batches exercise graph
+replay. The first input is also checked against the independent reference for
+every row. The output includes repeat drift, an eager timing and the median of
+nine shuffled rounds of 32 graph replays per mode. The service table is unchanged.
+The row counts are hypotheses for full batches with no padding or DP imbalance.
+Verify the actual lookup and stage shapes in a service profile before promoting
+a mode. Synthetic timings cannot establish customer throughput or accuracy.
