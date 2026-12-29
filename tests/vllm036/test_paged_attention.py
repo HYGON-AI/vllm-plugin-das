@@ -239,7 +239,7 @@ def test_stride_aware_fp8_query_and_cache_descales_reach_core(monkeypatch, dtype
     assert result.dtype == torch.bfloat16 and bool((result == 5).all())
 
 
-class _CPUBackedCudaCache(torch.Tensor):
+class _CPUBackedDeviceCache(torch.Tensor):
     """Expose cache placement for dispatch tests without allocating on a GPU."""
 
     @property
@@ -268,7 +268,7 @@ def test_fp8_direct_decode_uses_cache_device_arch(monkeypatch, layout, arch, dty
     shape = (3, 2, 64, 64) if layout == 'bhsd' else (3, 64, 2, 64)
     # Packed K/V pages expose a dense virtual view with doubled page IDs.
     key = torch.empty((6, *shape[1:]), dtype=dtype)[::2]
-    key = key.as_subclass(_CPUBackedCudaCache)
+    key = key.as_subclass(_CPUBackedDeviceCache)
     table = torch.tensor([[2], [1]], dtype=torch.int32)
     kwargs = dict(q=torch.empty(2, 4, 64), k=key, v=key,
                   block_table=table, max_seqlen_q=1, layout=layout)
@@ -310,7 +310,7 @@ def test_e4m3_short_decode_admission(monkeypatch, layout, arch, groups, dim, dty
     monkeypatch.setattr(pa, "_cache_arch", lambda device: arch)
     monkeypatch.setattr(pa, "run_stride_aware_paged_attention", lambda kw: "core")
     shape = (4, 64) if layout == "bhsd" else (64, 4)
-    pages = torch.empty(6, *shape, dim, dtype=torch.float8_e4m3fn).as_subclass(_CPUBackedCudaCache)
+    pages = torch.empty(6, *shape, dim, dtype=torch.float8_e4m3fn).as_subclass(_CPUBackedDeviceCache)
     arguments = dict(q=torch.empty(1, 4 * groups, dim, dtype=dtype), k=pages[::2], v=pages[1::2],
                      block_table=torch.tensor([[1]], dtype=torch.int32),
                      layout=layout, max_seqlen_q=1)
@@ -329,8 +329,8 @@ def test_fp8_dispatch_leaves_other_paths_without_gpu_probe(monkeypatch, kind):
     dtype = torch.bfloat16 if kind == 'bf16' else torch.float8_e5m2
     key = torch.empty(3, page, 2, 64, dtype=dtype)
     if kind != 'cpu':
-        key = key.as_subclass(_CPUBackedCudaCache)
-    value = (torch.empty(3, page, 2, 128, dtype=dtype).as_subclass(_CPUBackedCudaCache)
+        key = key.as_subclass(_CPUBackedDeviceCache)
+    value = (torch.empty(3, page, 2, 128, dtype=dtype).as_subclass(_CPUBackedDeviceCache)
              if kind == 'unequal' else key)
     arguments = dict(q=torch.empty(2, 4, 64), k=key, v=value,
                      block_table=torch.zeros(2, 1, dtype=torch.int32),
@@ -347,7 +347,7 @@ def test_unsupported_e5m2_lse_preserves_original_views_and_tuple(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'get_device_properties',
                         lambda device: SimpleNamespace(gcnArchName='gfx938'))
     key = torch.empty(6, 64, 2, 64, dtype=torch.float8_e5m2)[::2]
-    key = key.as_subclass(_CPUBackedCudaCache)
+    key = key.as_subclass(_CPUBackedDeviceCache)
     arguments = dict(q=torch.empty(2, 4, 64), k=key, v=key,
                      block_table=torch.tensor([[2], [1]], dtype=torch.int32),
                      max_seqlen_q=1, layout='bshd', return_softmax_lse=True)
@@ -406,8 +406,8 @@ def test_e5m2_page_validation_precedes_arch_admission(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'get_device_properties', unexpected)
     key = torch.empty(6, 64, 2, 64, dtype=torch.float8_e5m2)[::2]
     value = torch.empty(9, 64, 2, 64, dtype=torch.float8_e5m2)[::3]
-    kwargs = dict(q=torch.empty(2, 4, 64), k=key.as_subclass(_CPUBackedCudaCache),
-                  v=value.as_subclass(_CPUBackedCudaCache),
+    kwargs = dict(q=torch.empty(2, 4, 64), k=key.as_subclass(_CPUBackedDeviceCache),
+                  v=value.as_subclass(_CPUBackedDeviceCache),
                   block_table=torch.zeros(2, 1, dtype=torch.int32),
                   max_seqlen_q=1, layout='bshd')
     with pytest.raises(ValueError, match='same page stride'):

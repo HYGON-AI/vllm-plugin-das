@@ -243,7 +243,7 @@ def test_int8_markov_admission_requires_native_quantization(monkeypatch):
     hidden = make_cuda(torch.empty((6, 5120), dtype=torch.bfloat16))
 
     monkeypatch.delenv(routes._SGLANG_WOA_ENV, raising=False)
-    # Native 0.36 AMD models own a fused chain. Exercise the fallback
+    # Native 0.36 upstream models own a fused chain. Exercise the fallback
     # separately on a head without that hook or recurrent state.
     assert callable(model.sample_markov_chain)
     assert admission.supported(model, spec, 2, hidden) is False

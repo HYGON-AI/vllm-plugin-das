@@ -211,7 +211,7 @@ def main():
                 if arch != ARCH:
                     assert ModelRegistry.models[arch] is entry, arch
         case("public_model_selection_and_inherited_execution", selected_model)
-        # The baseline can still execute its real AMD loader and show its failures.
+        # The baseline can still execute its real upstream loader and show its failures.
         cls = selected if selected.__module__ == MODULE else Native
 
         def differential():

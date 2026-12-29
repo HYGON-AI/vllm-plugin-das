@@ -272,7 +272,7 @@ def try_attention_split(attention, q, kv, positions, attn_metadata):
 
 
 def _draft_qkv(self, q, kv, positions, attn_metadata):
-    # Core 0.36 gives AMD kernels first refusal, including after rebinding.
+    # Core 0.36 gives upstream kernels first refusal, including after rebinding.
     if self.akr is not None:
         return self._hcu_native_qkv(q, kv, positions, attn_metadata)
     value = try_attention_split(self, q, kv, positions, attn_metadata)
