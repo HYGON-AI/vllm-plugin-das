@@ -13,12 +13,24 @@ pytestmark = pytest.mark.hcu
 
 @torch.inference_mode()
 def test_qwen4_hisparse_e5m2_host_misses_and_replay():
+    from hcu_adapter.kernels import hisparse
     from hcu_vllm_das.attention.qwen4_hisparse import QsaPhysicalReader, select_hisparse_ops
 
     torch.manual_seed(143)
     device = "cuda"
     page, width, rows, topk = 64, 1024, 4, 2051
     resolve, gather = select_hisparse_ops(device, 10752, topk, rows)
+    core = torch.ops._C_cache_ops
+    if resolve is getattr(hisparse, "_private_resolve", None):
+        companion = getattr(torch.ops.hcu_hisparse, "hisparse_gather_compact", None)
+        expected = companion if callable(companion) else core.hisparse_gather_compact
+        resolver_name = "hcu_hisparse"
+    else:
+        assert resolve is core.hisparse_resolve_residency
+        expected = core.hisparse_gather_compact
+        resolver_name = "_C_cache_ops"
+    assert gather is expected
+    print(f"HiSparse resolver={resolver_name} gather={gather}")
     host = torch.empty(40 * page, width, dtype=torch.uint8, pin_memory=True)
     host.copy_(torch.randn(host.shape).to(torch.float8_e5m2).view(torch.uint8))
     # Leave a gap between pages to exercise the real block stride.
