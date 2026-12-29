@@ -4,12 +4,14 @@ Hardware discovery, host health and native file acquisition are controlled here.
 The Core registry, Plugin publication, expert predicates, conversion and cache
 factor are real. Device/provider acceptance is a separate marked HCU gate.
 """
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import json
+import logging
 import os
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from importlib.machinery import ModuleSpec
 from unittest.mock import patch
@@ -17,6 +19,72 @@ from unittest.mock import patch
 import pytest
 
 TAG = 'HCU_INT8_ARCH_RESULT='
+
+
+def test_channel_csv_debug_is_local_to_the_identity_load(capsys, caplog):
+    from hcu_vllm_das import int8_activation as owner
+
+    # AITER mutates a module-level cache. Other callers must see those writes
+    # and keep their original print, even while the identity load is running.
+    asm = ModuleType("asm")
+    asm.MoeQuantType = SimpleNamespace(INT8_W8A8_C="int8")
+    asm.path = "/config/int8.csv"
+    exec("""
+_cached_data_by_quant = {}
+def load_and_cache_csv_for_quant(quant_type, use_shuffle):
+    global _cached_data_by_quant
+    if not use_shuffle:
+        other_thread()
+    print(f"Load asm moe tuned csv: {path}")
+    _cached_data_by_quant[quant_type, use_shuffle] = path
+    return True
+""", vars(asm))
+    original = asm.load_and_cache_csv_for_quant
+    message = f"Load asm moe tuned csv: {asm.path}"
+    with ThreadPoolExecutor(max_workers=1) as pool, caplog.at_level(logging.DEBUG, logger=owner.__name__):
+        asm.other_thread = lambda: pool.submit(asm.load_and_cache_csv_for_quant, "int8", 1).result()
+        assert owner._load_channel_csv(asm, asm.path) is True
+    assert asm._cached_data_by_quant == {("int8", 0): asm.path, ("int8", 1): asm.path}
+    assert asm.load_and_cache_csv_for_quant is original and "print" not in vars(asm)
+    assert capsys.readouterr().out == message + "\n"
+    assert (owner.__name__, logging.DEBUG, message) in caplog.record_tuples
+
+
+def test_channel_csv_keeps_other_paths_and_errors(capsys):
+    from hcu_vllm_das import int8_activation as owner
+
+    def load(quant_type, use_shuffle):
+        print("Load asm moe tuned csv: /config/int8.csv.bak")
+        print("Asm moe tuned csv not found: /config/int8.csv")
+        print("Load asm moe tuned csv failed /config/int8.csv: invalid")
+        return False
+
+    asm = SimpleNamespace(MoeQuantType=SimpleNamespace(INT8_W8A8_C="int8"),
+                          load_and_cache_csv_for_quant=load)
+    assert owner._load_channel_csv(asm, "/config/int8.csv") is False
+    assert capsys.readouterr().out.splitlines() == [
+        "Load asm moe tuned csv: /config/int8.csv.bak",
+        "Asm moe tuned csv not found: /config/int8.csv",
+        "Load asm moe tuned csv failed /config/int8.csv: invalid",
+    ]
+
+
+def test_channel_csv_global_rebinding_uses_original_loader(capsys):
+    from hcu_vllm_das import int8_activation as owner
+
+    asm = ModuleType("asm")
+    asm.MoeQuantType = SimpleNamespace(INT8_W8A8_C="int8")
+    exec("""
+def load_and_cache_csv_for_quant(quant_type, use_shuffle):
+    global cache
+    cache = (quant_type, use_shuffle)
+    print("Load asm moe tuned csv: /config/int8.csv")
+    raise ValueError("bad row")
+""", vars(asm))
+    with pytest.raises(ValueError, match="bad row"):
+        owner._load_channel_csv(asm, "/config/int8.csv")
+    assert asm.cache == ("int8", 0)
+    assert capsys.readouterr().out == "Load asm moe tuned csv: /config/int8.csv\n"
 
 
 def _scenario_supported(architecture, drift="value"):
