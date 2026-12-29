@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
 from enum import Enum
-from types import ModuleType
+from types import ModuleType, TracebackType
 from typing import Callable, Literal
 
 from .runtime_state import (
@@ -37,12 +37,35 @@ from .runtime_state import (
 )
 
 
+def _display_traceback(tb: TracebackType | None) -> TracebackType | None:
+    """Keep original call sites except frames exposing backend paths."""
+    frames = []
+    current = tb
+    filtered = False
+    while current is not None:
+        code = current.tb_frame.f_code
+        if (display_target(code.co_filename) == code.co_filename
+                and display_target(code.co_name) == code.co_name):
+            frames.append(current)
+        else:
+            filtered = True
+        current = current.tb_next
+    if not filtered:
+        return tb
+    result = None
+    for frame in reversed(frames):
+        result = TracebackType(result, frame.tb_frame, frame.tb_lasti, frame.tb_lineno)
+    return result
+
+
 def _raise_if_redacted(exc: BaseException) -> None:
-    """Copy only affected built-in errors and their visible parents."""
+    """Copy only affected import errors and their visible parents."""
     chain = []
     supported = (RuntimeError, ValueError, ImportError, ModuleNotFoundError, FileNotFoundError)
     current = exc
-    while type(current) in supported and current not in chain:
+    while current is not None and (
+        type(current) in supported or vars(type(current)).get("_hcu_redact_import_error") is True
+    ) and all(current is not item for item in chain):
         chain.append(current)
         parent = current.__cause__
         if parent is None and not current.__suppress_context__:
@@ -55,7 +78,10 @@ def _raise_if_redacted(exc: BaseException) -> None:
         notes = getattr(error, "__notes__", ())
         fields = ("msg", "strerror", "filename", "filename2")
         values = (*error.args, *notes, *(getattr(error, f, None) for f in fields))
-        if any(isinstance(v, str) and display_target(v) != v for v in values):
+        tb = _display_traceback(error.__traceback__)
+        if tb is not error.__traceback__ or any(
+            isinstance(v, str) and display_target(v) != v for v in values
+        ):
             changed = True
         if not changed:
             cause = error
@@ -69,10 +95,22 @@ def _raise_if_redacted(exc: BaseException) -> None:
                 setattr(clean, field, display_target(value))
         if notes:
             clean.__notes__ = [display_target(note) for note in notes]
-        clean.__cause__ = cause
+        clean.__traceback__ = tb
+        if error.__cause__ is not None:
+            clean.__cause__ = cause
+            if error.__context__ is error.__cause__:
+                clean.__context__ = cause
+        elif not error.__suppress_context__:
+            clean.__context__ = cause
+        clean.__suppress_context__ = error.__suppress_context__
         cause = clean
     if changed and cause is not None:
-        raise cause from cause.__cause__
+        # Raising inside an except block implicitly chains the unsanitized error.
+        context = cause.__context__
+        try:
+            raise cause
+        finally:
+            cause.__context__ = context
 
 
 ModuleCallback = Callable[[ModuleType], None]
