@@ -391,6 +391,7 @@ def moe_c_fused_experts(partial, out):
             return hidden_states, layer.routed_experts.forward_modular(layer, hidden_states)
 
         _vllm_hcu_slimquant_moe_apply = apply
+        _vllm_hcu_slimquant_moe_apply_code = apply.__code__
 
     class Runner:
         moe_config = SimpleNamespace(tp_size=1, dp_size=1, ep_size=1, pcp_size=1,
@@ -400,9 +401,11 @@ def moe_c_fused_experts(partial, out):
         _ep_fused_combine = False
         shared_experts = object()
 
+        def _apply_quant_method(self, hidden_states):
+            return self._quant_method.apply(self, hidden_states)
+
         def _forward_impl(self, hidden_states):
-            self.before_reduce()
-            outputs = self._quant_method.apply(self, hidden_states)
+            outputs = self._apply_quant_method(hidden_states)
             self.after_reduce()
             return outputs
 
@@ -411,11 +414,13 @@ def moe_c_fused_experts(partial, out):
             shared_output, fused_output = _unpack(result)
             return shared_output + fused_output
 
-    def shared_entry(layer, hidden_states):
+    def _moe_forward_shared(layer, hidden_states):
+        layer.before_reduce()
         return layer._forward_impl(hidden_states)
 
+    monkeypatch.setitem(globals(), "_moe_forward_shared", _moe_forward_shared)
     shared_entry = torch._ops.OpOverloadPacket(
-        "vllm::moe_forward_shared", "moe_forward_shared", shared_entry, [])
+        "vllm::moe_forward_shared", "moe_forward_shared", _moe_forward_shared, [])
     monkeypatch.setattr(torch.ops.vllm, "moe_forward_shared", shared_entry, raising=False)
     runner = Runner()
     runner.routed_experts = Experts()
@@ -695,6 +700,52 @@ def test_wrapped_shared_entry_reads_completed_output(monkeypatch, reduction_case
         runner.out.fill_(float("nan"))
         assert torch.all(runner.forward(torch.ones_like(runner.out)) == 10)
     assert calls == ["native", "native"]
+
+
+@pytest.mark.parametrize("target,stage", [
+    ("_moe_forward_shared", "late"),
+    pytest.param("_forward_impl", "pre", marks=pytest.mark.skipif(
+        not hasattr(_unpack.__code__, "co_qualname"), reason="requires qualified code names")),
+    ("_forward_impl", "late"), ("_forward_impl", "during"),
+    ("_apply_quant_method", "during"),
+    ("apply", "pre"), ("apply", "late"), ("apply", "during"),
+])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_moe_consumer_code_replacement(monkeypatch, reduction_case, target, stage, inplace):
+    runner, calls, hooks = reduction_case
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    owner = type(runner._quant_method if target == "apply" else runner)
+    fn = runner._forward_entry.op if target == "_moe_forward_shared" else getattr(owner, target)
+    owner.original = FunctionType(fn.__code__, fn.__globals__)
+    owner.inplace = inplace
+
+    def postprocess(self, *args):
+        shared, routed = self.original(*args)
+        assert torch.all(routed == 2)
+        return shared, routed.add_(7) if self.inplace else routed + 7
+
+    partial, out = runner.partial, runner.out
+    with monkeypatch.context() as changes:
+        def replace_code():
+            # Keep the same function object and code name.
+            changes.setattr(fn, "__code__", postprocess.__code__.replace(co_name=target))
+
+        if stage == "pre":
+            replace_code()
+        hooks.install_moe(type(runner), runner.aiter)
+        if stage == "during":
+            changes.setattr(runner, "before_reduce", replace_code)
+        elif stage == "late":
+            replace_code()
+        for rows in (1024, 512):
+            runner.partial, runner.out = partial[:rows], out[:rows].fill_(float("nan"))
+            assert torch.all(runner.forward(torch.ones_like(runner.out)) == 10)
+
+    runner.partial, runner.out = partial, out.fill_(float("nan"))
+    if stage == "pre" and target == "_forward_impl":
+        hooks.install_moe(type(runner), runner.aiter)
+    assert torch.all(runner.forward(torch.ones_like(out)) == 3)
+    assert calls == ["native", "native", "fused"]
 
 
 def test_nested_native_runner_cannot_defer_into_parent(monkeypatch, reduction_case):

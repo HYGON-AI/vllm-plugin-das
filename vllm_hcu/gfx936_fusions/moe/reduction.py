@@ -23,7 +23,7 @@ from ..model import Policy, _can_rewrite, _compile, _name, _source, eager
 _ROUTED = dispatch._MOE_REDUCTION_SCOPE
 
 
-def _reduction_consumers(native, aiter):
+def _reduction_consumers(native, aiter, other_consumers):
     """Capture the actual lookup sites between SlimQuant and the shared add."""
     from vllm_hcu.model_executor.layers import quantization
     from vllm_hcu.model_executor.layers.quantization import (
@@ -31,6 +31,7 @@ def _reduction_consumers(native, aiter):
     )
 
     unpack = native.__globals__.get("_unpack")
+    shared = native.__globals__.get("_moe_forward_shared")
     routed = native.__globals__.get("RoutedExperts")
     modular = getattr(routed, "forward_modular", None)
     apply = getattr(runtime, "apply_aiter_w4a8_moe", None)
@@ -43,6 +44,7 @@ def _reduction_consumers(native, aiter):
     # The compiler guard itself calls this public torch.ops binding.
     expert_op = getattr(torch.ops.aiter, "moe_c_fused_experts", None)
     if (not _can_rewrite(unpack, "_unpack", native.__module__)
+            or not _can_rewrite(shared, "_moe_forward_shared", native.__module__)
             or type(expert_op) is not torch._ops.OpOverloadPacket
             or not isinstance(routed, type)
             or not _can_rewrite(modular, "forward_modular", routed.__module__)
@@ -56,12 +58,20 @@ def _reduction_consumers(native, aiter):
             or expert.__qualname__ != "torch_compile_guard.<locals>.decorator.<locals>.wrapper_custom"):
         return None
 
-    codes = [(fn, fn.__code__) for fn in (unpack, modular, apply, execute, expert, outplace)]
     expert_impl = expert_op.op
+    # A plugin can replace __code__ in place, including on a function
+    # already registered as a custom op. Keep the code independently.
+    functions = (unpack, shared, modular, apply, execute, expert, outplace,
+                 expert_impl, *other_consumers)
+    codes = [(fn, fn.__code__) for fn in functions if inspect.isfunction(fn)]
+    if any(getattr(code, "co_qualname", fn.__qualname__) != fn.__qualname__
+           for fn, code in codes):
+        return None
 
     def unchanged(layer):
         experts = getattr(layer, "routed_experts", None)
         return (native.__globals__.get("_unpack") is unpack
+                and native.__globals__.get("_moe_forward_shared") is shared
                 and getattr(type(experts), "forward_modular", None) is modular
                 and "forward_modular" not in vars(experts)
                 and getattr(quantization, "compressed_tensors_moe_runtime", None) is runtime
@@ -149,7 +159,9 @@ class Reduction:
             return
         public, entry, entry_code = binding
         shared_impl = shared_entry.op
-        direct = _reduction_consumers(native, aiter_module)
+        direct = _reduction_consumers(
+            native, aiter_module, (native, reducer, marlin, shared_impl, *consumers.values())
+        )
         if direct is None:
             return
         tree, lineno = _source(native)
@@ -198,6 +210,7 @@ class Reduction:
         def can_defer(layer, tensor):
             method = getattr(layer, "_quant_method", None)
             expected = getattr(type(method), "_vllm_hcu_slimquant_moe_apply", None)
+            expected_code = getattr(type(method), "_vllm_hcu_slimquant_moe_apply_code", None)
             # execute_aiter_moe resolves this binding on each call. Even an
             # in-place postprocessor needs the completed output before merge.
             # Dispatch modes may postprocess the packet result without
@@ -211,8 +224,9 @@ class Reduction:
                     and getattr(aiter_module, "fused_experts_impl_marlin", None) is marlin
                     and getattr(layer, "_forward_entry", None) is shared_entry
                     and shared_entry.op is shared_impl
-                    and expected is not None and "apply" not in vars(method)
-                    and type(method).apply is expected
+                    and inspect.isfunction(expected) and "apply" not in vars(method)
+                    and getattr(type(method), "apply", None) is expected
+                    and expected.__code__ is expected_code
                     and direct(layer)
                     and all(name not in vars(layer) and getattr(type(layer), name, None) is fn
                             for name, fn in consumers.items()))

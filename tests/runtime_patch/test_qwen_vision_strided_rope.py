@@ -367,7 +367,9 @@ def test_compiled_rotary_helper_identity(monkeypatch, rotary_inputs):
                    "_pre_process", "_post_process", "forward_hip"):
         with monkeypatch.context() as changes:
             if change in ("_pre_process", "_post_process", "forward_hip"):
-                changes.setattr(rope, change, adjust)
+                # Older pytest versions restore inherited methods as instance
+                # attributes, forcing Dynamo to recompile after each undo.
+                changes.setitem(vars(rope), change, adjust)
             elif change == "code":
                 changes.setattr(original, "__code__", adjust.__code__)
             elif change == "kernel":

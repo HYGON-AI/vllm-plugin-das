@@ -796,3 +796,4 @@ class SlimQuantW4A8Int8AiterMoEMethod(FusedMoEMethodBase):
         )
 
     _vllm_hcu_slimquant_moe_apply = apply
+    _vllm_hcu_slimquant_moe_apply_code = apply.__code__
