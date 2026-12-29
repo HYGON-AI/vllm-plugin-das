@@ -24,6 +24,12 @@ def require_gfx936():
 @torch.inference_mode()
 def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, route):
     from vllm_hcu.gfx936_fusions import aot
+    from vllm_hcu.patch.import_coordinator import OptionalPatchUnavailable
+
+    # gfx936 runners may have a different Triton ABI. Qualify before
+    # importing the binary kernel, but still fail on missing packaged files.
+    if reason := aot.unavailable_reason():
+        pytest.skip(reason)
     from vllm_hcu.gfx936_fusions.attention import compact_prefill, dispatch
     from vllm_hcu.v1.attention import kv_cache_layout
     from vllm_hcu.v1.attention.backends import fa_utils, flash_attn as fa
@@ -40,7 +46,10 @@ def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, route):
             return meta
 
     backend = SimpleNamespace(FlashAttentionMetadataBuilder=Builder)
-    dispatch.install_hcu_metadata(backend)
+    try:
+        dispatch.install_hcu_metadata(backend)
+    except OptionalPatchUnavailable as exc:
+        pytest.skip(str(exc))
     routes, packed = [], []
     monkeypatch.setattr(dispatch, "record", lambda cell, name, n: routes.append(name))
     pack = compact_prefill._pack_kv
