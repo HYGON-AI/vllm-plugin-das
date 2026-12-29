@@ -92,6 +92,21 @@ class Tests(unittest.TestCase):
                 ]
                 self.assertEqual(max(sizes), a.seqs * (1 + k))
                 self.assertTrue(all(i * (1 + k) in sizes for i in range(1, a.seqs + 1)))
+            a.run = root / "adaptive"
+            a.adaptive = True
+            a.ep = False
+            a.dp = 1
+            a.devices = "0,1,2,3"
+            a.offload = a.private_engram = False
+            cmd, _ = make(a)
+            adaptive = json.loads(cmd[cmd.index("--speculative-config") + 1])
+            self.assertEqual(adaptive.pop("enable_adaptive_verification"), True)
+            self.assertEqual(
+                adaptive, json.loads(new[new.index("--speculative-config") + 1])
+            )
+            a.adaptive = False
+            a.ep = True
+            a.devices = "0,1,2,3,4,5,6,7"
             a.dp8_engram = True
             with self.assertRaises(ValueError):
                 make(a)

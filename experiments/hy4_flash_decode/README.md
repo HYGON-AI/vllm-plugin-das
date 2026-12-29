@@ -340,3 +340,15 @@ the installed Core concat operator against exact BF16 concatenation at 8,
 NoPE, RoPE slices and adjacent buffer guards. Each pair in the log counts
 remaining NaNs and elements differing from the reference. This check does
 not exercise the whole attention implementation.
+
+## Adaptive verification trial
+
+Use a fresh run directory for each variant. Add `--adaptive` to candidate.py
+for a separate configuration check before launch, keeping the same draft
+sampling method, maximum width and standard rejection. Check the resolved
+configuration, startup and actual graph route. After the timed run, pass
+`--adaptive` to draft_yield.py with the original maximum width. Reports give
+the observed number of submitted and omitted positions. Zero omitted positions
+provide no evidence of runtime savings. The position fractions are per attempt,
+because this Core build does not export per-position submission counts.
+Do not apply the fixed-width break-even formula to these measurements.

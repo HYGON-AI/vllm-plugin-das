@@ -46,3 +46,14 @@ class YieldTests(unittest.TestCase):
                 snap("r_after", values)
                 with self.assertRaises(ValueError):
                     summarize([f], 2, 2)
+
+            snap("r_after", [13, 20, 12, 8, 4])
+            adaptive = summarize([f], 2, 2, adaptive=True)
+            self.assertEqual(adaptive["submitted"], 28)
+            self.assertEqual(adaptive["omitted_slots"], 12)
+            self.assertEqual(adaptive["mean_width"], 1.4)
+            self.assertNotIn("break_even_step_reduction_fraction", adaptive)
+            for count in (13, 27):
+                snap("r_after", [13, count, 12, 8, 4])
+                with self.assertRaises(ValueError):
+                    summarize([f], 2, 2, adaptive=True)

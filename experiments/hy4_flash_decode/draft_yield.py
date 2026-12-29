@@ -36,7 +36,8 @@ def read(file, dp, width):
     return out
 
 
-def summarize(files, dp, width):
+def summarize(files, dp, width, *, adaptive=False):
+    submitted = 0
     tries = 0
     counts = [0] * width
     if dp < 1 or width < 1 or len(files) != len(set(files)):
@@ -50,21 +51,38 @@ def summarize(files, dp, width):
         for i in range(dp):
             n = delta[i, "drafts"]
             row = [delta[i, j] for j in range(width)]
+            issued = delta[i, "draft_tokens"]
+            submitted += issued
+            # Core can count an attempt with no valid slots after invalidation.
+            # Each accepted prefix must fit the observed submitted budget.
             if not (
-                n * width == delta[i, "draft_tokens"]
+                (sum(row) <= issued <= n * width if adaptive else n * width == issued)
                 and sum(row) == delta[i, "accepted_tokens"]
                 and n >= max(row)
                 and min(row) >= 0
                 and sorted(row, reverse=True) == row
             ):
                 raise ValueError(
-                    f"Reset or inconsistent fixed-width counters in {f} engine {i}"
+                    f"Reset or inconsistent DFly counters in {f} engine {i}"
                 )
             tries += n
             counts = [x + y for x, y in zip(counts, row, strict=True)]
     if not tries:
         raise ValueError("No drafts")
     total = tries + sum(counts)
+    if adaptive:
+        if submitted < 1:
+            raise ValueError("No verified slots")
+        return {
+            "drafts": tries,
+            "submitted": submitted,
+            "mean_width": submitted / tries,
+            "omitted_slots": width * tries - submitted,
+            "accepted_by_position": counts,
+            "accepted_per_attempt": [v / tries for v in counts],
+            "accepted_fraction": sum(counts) / submitted,
+            "nominal_tokens_per_attempt": total / tries,
+        }
     return {
         "drafts": tries,
         "accepted_by_position": counts,
@@ -81,7 +99,8 @@ if __name__ == "__main__":
     p.add_argument("metrics", type=Path)
     p.add_argument("--dp", type=int, required=True)
     p.add_argument("--width", type=int, required=True)
+    p.add_argument("--adaptive", action="store_true")
     p.add_argument("--tier", type=int, required=True)
     a = p.parse_args()
     paths = [a.metrics / f"c{a.tier}_r{i}_after.txt" for i in (1, 2)]
-    print(json.dumps(summarize(paths, a.dp, a.width), indent=2))
+    print(json.dumps(summarize(paths, a.dp, a.width, adaptive=a.adaptive), indent=2))

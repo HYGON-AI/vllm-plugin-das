@@ -102,6 +102,8 @@ def make(args):
         "kv_cache_dtype": "fp8_ds_mla",
         "rejection_sample_method": "standard",
     }
+    if getattr(args, "adaptive", False):
+        spec["enable_adaptive_verification"] = True
     compilation = {
         "mode": 3,
         "cudagraph_mode": "FULL_AND_PIECEWISE",
@@ -275,6 +277,8 @@ def check(argv):
         cfg.parallel_config.data_parallel_size,
         cfg.cache_config.enable_prefix_caching,
         cfg.speculative_config.rejection_sample_method,
+        "adaptive",
+        cfg.speculative_config.enable_adaptive_verification,
         flush=True,
     )
 
@@ -305,6 +309,11 @@ if __name__ == "__main__":
     p.add_argument("--drafts", type=int, choices=(2, 3, 5), default=5)
     p.add_argument("--budget", type=int, default=384)
     p.add_argument("--fraction", type=float, default=0.90)
+    p.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="Opt into Core adaptive DFly verification, retaining standard rejection",
+    )
     p.add_argument("--profile", action="store_true")
     p.add_argument("--start", action="store_true")
     args = p.parse_args()
