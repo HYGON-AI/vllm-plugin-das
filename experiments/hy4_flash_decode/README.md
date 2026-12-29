@@ -330,3 +330,13 @@ Repeated inputs must return identical results after intervening updates.
 Check the loaded module path, capture and real dispatch on the service before
 attributing any change to this gate. A successful probe alone does not
 establish model accuracy or explain differences between generated sequences.
+
+## Check the MLA query buffer
+
+With the same environment as the routing probe, point PYTHONPATH at the
+unmodified baseline and run `python3 -Bu verify_concat.py`. The probe checks
+the installed Core concat operator against exact BF16 concatenation at 8,
+16, 32 and 64 local heads. It covers changed inputs, contiguous and transposed
+NoPE, RoPE slices and adjacent buffer guards. Each pair in the log counts
+remaining NaNs and elements differing from the reference. This check does
+not exercise the whole attention implementation.
