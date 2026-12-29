@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import multiprocessing
 import os
-import re
 import threading
 import time
 from contextlib import contextmanager
@@ -19,13 +18,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Callable, Iterator, Sequence, TypeVar
 
-
-def display_target(value: object) -> str:
-    """Normalize platform tokens in diagnostics only, never in import keys."""
-    text = re.sub(
-        r"(?<![a-z0-9])(?:lib)?amdhip64(?:\.so)?(?![a-z0-9])", "HIP runtime", str(value), flags=re.I
-    )
-    return re.sub(r"(?<![a-z0-9])amd(?![a-z0-9])", "hcu", text, flags=re.I)
+from vllm_hcu._diagnostic_text import display_target
 
 
 class ProcessRole(str, Enum):
