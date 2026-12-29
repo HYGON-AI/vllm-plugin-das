@@ -912,3 +912,23 @@ median times in reference and trial order, then confirm four workers log
 count. Rerun the unprofiled service for both request lengths before
 drawing any throughput conclusions. This trial does not install a patch
 in the serving package.
+
+### Projection pair checks on the local HY4 checkpoint
+
+Use a dedicated device. The HCU experiment loads the two unquantized
+FP32 projections and the two BF16 projections in each of the 12 compressed
+indexers. Activations are synthetic. It tests the separate and concatenated
+weight layouts over the same inputs. Graph timing uses layer 5. The FP32
+measurement includes the reduction and norm. The BF16 measurement includes
+the head weight conversion. Changing the GEMM shape can change rounding.
+
+```bash
+HIP_VISIBLE_DEVICES="" python3 -B verify_index_pairs.py "$MODEL" --cpu
+HIP_VISIBLE_DEVICES="$TEST_HCU" python3 -B verify_index_pairs.py "$MODEL" >"$WORK/index_pairs.jsonl"
+```
+
+Inspect all three mismatch counts per shape (each projection and the
+downstream check). Retain mismatches and avoid selecting a new service
+path from latency alone. The alternatives were motivated by the
+[merged value and gate projection in vLLM](https://github.com/vllm-project/vllm/blob/36735366b89758f294b650bb263e6812f3c41a6b/vllm/models/hy_v4_flash/nvidia/compressed_indexer.py#L70-L80)
+and the [key and head projection in SGLang](https://github.com/sgl-project/sglang/blob/493fe054b13d73c28676514464d13b9da01ffef5/python/sglang/srt/models/hunyuan_v4_flash.py#L512-L524).
