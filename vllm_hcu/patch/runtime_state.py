@@ -18,8 +18,6 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Callable, Iterator, Sequence, TypeVar
 
-from vllm_hcu._diagnostic_text import display_target
-
 
 class ProcessRole(str, Enum):
     """The vLLM process in which a patch was observed."""
@@ -146,8 +144,8 @@ class PatchRegistry:
             if existing is not None:
                 if existing.targets != target_tuple:
                     raise ValueError(
-                        f"patch id {display_target(patch_id)!r} is already bound to "
-                        f"{display_target(existing.targets)}, not {display_target(target_tuple)}"
+                        f"patch id {patch_id!r} is already bound to "
+                        f"{existing.targets!r}, not {target_tuple!r}"
                     )
                 return existing
             record = PatchRecord(
@@ -171,16 +169,16 @@ class PatchRegistry:
         current_thread = threading.get_ident()
         with self._condition:
             if patch_id not in self._records:
-                raise KeyError(f"patch {display_target(patch_id)!r} has not been declared")
+                raise KeyError(f"patch {patch_id!r} has not been declared")
             while self._records[patch_id].status is PatchStatus.APPLYING:
                 if self._owners.get(patch_id) == current_thread:
-                    raise RuntimeError(f"re-entrant application of patch {display_target(patch_id)!r}")
+                    raise RuntimeError(f"re-entrant application of patch {patch_id!r}")
                 self._condition.wait()
 
             record = self._records[patch_id]
             if record.status is PatchStatus.FAILED:
                 raise LatchedPatchError(
-                    f"patch {display_target(patch_id)!r} previously failed: {display_target(record.failure_reason)}"
+                    f"patch {patch_id!r} previously failed: {record.failure_reason}"
                 )
             if record.status in {PatchStatus.APPLIED, PatchStatus.SKIPPED}:
                 return False
@@ -203,7 +201,7 @@ class PatchRegistry:
                 return record
             if record.status is not PatchStatus.APPLYING:
                 raise RuntimeError(
-                    f"cannot mark patch {display_target(patch_id)!r} applied from {record.status.value!r}"
+                    f"cannot mark patch {patch_id!r} applied from {record.status.value!r}"
                 )
             updated = replace(
                 record,
@@ -222,7 +220,7 @@ class PatchRegistry:
                 return record
             if record.status not in {PatchStatus.ARMED, PatchStatus.APPLYING}:
                 raise RuntimeError(
-                    f"cannot skip patch {display_target(patch_id)!r} from {record.status.value!r}"
+                    f"cannot skip patch {patch_id!r} from {record.status.value!r}"
                 )
             updated = replace(
                 record,
@@ -245,7 +243,7 @@ class PatchRegistry:
                 return record
             if record.status in {PatchStatus.APPLIED, PatchStatus.SKIPPED}:
                 raise RuntimeError(
-                    f"cannot fail patch {display_target(patch_id)!r} from {record.status.value!r}"
+                    f"cannot fail patch {patch_id!r} from {record.status.value!r}"
                 )
             updated = replace(
                 record,
@@ -307,7 +305,7 @@ class PatchRegistry:
                 "process_role": role,
                 "status": record.status.value,
                 "targets": list(record.targets),
-                "failure_reason": record.failure_reason and display_target(record.failure_reason),
+                "failure_reason": record.failure_reason,
                 "feature_enabled": record.feature_enabled,
                 "updated_at": record.updated_at,
             }
@@ -331,7 +329,7 @@ class PatchRegistry:
         try:
             return self._records[patch_id]
         except KeyError as exc:
-            raise KeyError(f"patch {display_target(patch_id)!r} has not been declared") from exc
+            raise KeyError(f"patch {patch_id!r} has not been declared") from exc
 
     def _finish(self, patch_id: str, record: PatchRecord) -> None:
         self._records[patch_id] = record
