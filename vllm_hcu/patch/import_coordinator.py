@@ -18,6 +18,7 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import linecache
 import sys
 import threading
 from collections.abc import Iterator, Sequence
@@ -44,8 +45,11 @@ def _display_traceback(tb: TracebackType | None) -> TracebackType | None:
     filtered = False
     while current is not None:
         code = current.tb_frame.f_code
+        # A neutral filename can still display a backend-specific import line.
+        source = linecache.getline(code.co_filename, current.tb_lineno)
         if (display_target(code.co_filename) == code.co_filename
-                and display_target(code.co_name) == code.co_name):
+                and display_target(code.co_name) == code.co_name
+                and display_target(source) == source):
             frames.append(current)
         else:
             filtered = True
@@ -61,10 +65,12 @@ def _display_traceback(tb: TracebackType | None) -> TracebackType | None:
 def _raise_if_redacted(exc: BaseException) -> None:
     """Copy only affected import errors and their visible parents."""
     chain = []
-    supported = (RuntimeError, ValueError, ImportError, ModuleNotFoundError, FileNotFoundError)
+    supported = (RuntimeError, ValueError, ImportError, ModuleNotFoundError)
     current = exc
     while current is not None and (
-        type(current) in supported or vars(type(current)).get("_hcu_redact_import_error") is True
+        type(current) in supported
+        or (isinstance(current, OSError) and type(current).__module__ == "builtins")
+        or vars(type(current)).get("_hcu_redact_import_error") is True
     ) and all(current is not item for item in chain):
         chain.append(current)
         parent = current.__cause__

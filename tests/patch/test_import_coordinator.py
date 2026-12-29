@@ -170,16 +170,25 @@ def test_backend_diagnostics_on_first_failure_and_retry(
         assert target not in "".join(traceback.format_exception(caught.value))
 
 
-def test_eplb_first_failure_retry_and_report(monkeypatch) -> None:
-    from vllm_hcu.patch.worker.core_fix import patch_deepseek_v4_eplb as eplb
-    from vllm_hcu.patch.worker.core_fix._common import PatchCompatibilityError
+@pytest.fixture
+def eplb(module_path: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    # Load only the callback and its relative helper, without the torch-dependent
+    # core_fix package initializer. module_path cleans up this temporary namespace.
+    package = ModuleType("hcu_coord_test_core_fix")
+    core = Path(__file__).resolve().parents[2] / "vllm_hcu/patch/worker/core_fix"
+    package.__path__ = [str(core)]
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    return importlib.import_module(f"{package.__name__}.patch_deepseek_v4_eplb")
+
+
+def test_eplb_first_failure_retry_and_report(monkeypatch, eplb) -> None:
     from vllm_hcu.patch.runtime_state import display_target
 
     registry = PatchRegistry()
     coordinator = ExactImportCoordinator(registry=registry)
     target = eplb.TARGET_MODULE
     monkeypatch.setitem(sys.modules, target, ModuleType(target))
-    for kind in (PatchCompatibilityError, LatchedPatchError):
+    for kind in (eplb.PatchCompatibilityError, LatchedPatchError):
         with pytest.raises(kind) as caught:
             coordinator.register_callback(eplb.PATCH_ID, target, eplb.apply_to_module)
         assert type(caught.value) is kind
@@ -192,19 +201,21 @@ def test_eplb_first_failure_retry_and_report(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("explicit", [True, False])
-def test_redacted_factory_frames(coordinator: ExactImportCoordinator, explicit: bool) -> None:
-    from vllm_hcu.patch.worker.core_fix.patch_deepseek_v4_eplb import TARGET_MODULE
+@pytest.mark.parametrize("denied", [False, True])
+def test_redacted_factory_frames(coordinator, explicit, denied, eplb) -> None:
     from vllm_hcu.patch.runtime_state import display_target
 
-    target = TARGET_MODULE
+    target = eplb.TARGET_MODULE
 
     def dependency():
+        if denied:
+            raise PermissionError(13, "permission denied", target)
         raise ImportError(target)
 
     def factory():
         try:
             dependency()
-        except ImportError as exc:
+        except (ImportError, PermissionError) as exc:
             if explicit:
                 raise RuntimeError("load failed") from exc
             raise RuntimeError("load failed")
@@ -216,7 +227,11 @@ def test_redacted_factory_frames(coordinator: ExactImportCoordinator, explicit: 
         importlib.import_module(name)
     error = caught.value
     inner = error.__cause__ if explicit else error.__context__
-    assert isinstance(inner, ImportError)
+    if denied:
+        assert isinstance(inner, PermissionError)
+        assert inner.errno == 13 and inner.filename == display_target(target)
+    else:
+        assert isinstance(inner, ImportError)
     assert error.__suppress_context__ is explicit
     assert (error.__cause__ is None) is not explicit
     assert "factory" in [f.name for f in traceback.extract_tb(error.__traceback__)]
@@ -226,10 +241,19 @@ def test_redacted_factory_frames(coordinator: ExactImportCoordinator, explicit: 
     assert error.__context__ is inner
 
 
-def test_backend_frame_does_not_hide_factory(coordinator: ExactImportCoordinator) -> None:
-    from vllm_hcu.patch.worker.core_fix.patch_deepseek_v4_eplb import TARGET_MODULE
+def test_source_line_does_not_expose_backend(coordinator, module_path, eplb) -> None:
+    name = "hcu_coord_test_source_line"
+    target = eplb.TARGET_MODULE
+    _write_module(module_path, name, f"raise ImportError('missing {target}')\n")
+    coordinator.register_callback("test.source", name, lambda module: None)
+    coordinator.install()
+    with pytest.raises(ImportError) as caught:
+        importlib.import_module(name)
+    assert target not in "".join(traceback.format_exception(caught.value))
 
-    path = TARGET_MODULE.replace(".", "/") + ".py"
+
+def test_backend_frame_does_not_hide_factory(coordinator, eplb) -> None:
+    path = eplb.TARGET_MODULE.replace(".", "/") + ".py"
     code = compile("raise ImportError('missing dependency')", path, "exec")
 
     def factory():
