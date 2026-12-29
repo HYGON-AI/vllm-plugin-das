@@ -18,7 +18,6 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
-import re
 import sys
 import threading
 from collections.abc import Iterator, Sequence
@@ -28,12 +27,24 @@ from enum import Enum
 from types import ModuleType
 from typing import Callable, Literal
 
-from .runtime_state import PATCH_REGISTRY, LatchedPatchError, PatchRegistry, PatchStatus
+from .runtime_state import (
+    PATCH_REGISTRY,
+    LatchedPatchError,
+    PatchRegistry,
+    PatchStatus,
+    display_target,
+)
 
 
-def display_target(value: object) -> str:
-    """Normalize platform tokens in diagnostics only, never in import keys."""
-    return re.sub(r"(?<![a-z0-9])amd(?![a-z0-9])", "hcu", str(value), flags=re.I)
+def _raise_if_redacted(exc: BaseException) -> None:
+    """Filter textual import errors without rebuilding custom or control-flow exceptions."""
+    if type(exc) in (RuntimeError, ValueError, ImportError, ModuleNotFoundError):
+        if len(exc.args) == 1 and isinstance(exc.args[0], str):
+            message = display_target(exc.args[0])
+            if message != exc.args[0]:
+                if isinstance(exc, ImportError):
+                    raise type(exc)(message, name=exc.name, path=exc.path) from None
+                raise type(exc)(message) from None
 
 
 ModuleCallback = Callable[[ModuleType], None]
@@ -120,6 +131,7 @@ class _PostLoadLoader(importlib.abc.Loader):
                 self._delegate.exec_module(module)
         except BaseException as exc:
             self._coordinator._module_load_failed(self._fullname, exc)
+            _raise_if_redacted(exc)
             raise
         self._coordinator._module_loaded(self._fullname, module)
 
@@ -465,8 +477,8 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         with self._lock:
             try:
                 entry = self._entries[patch_id]
-            except KeyError as exc:
-                raise KeyError(f"unknown import registration {display_target(patch_id)!r}") from exc
+            except KeyError:
+                raise KeyError(f"unknown import registration {display_target(patch_id)!r}") from None
             entry.feature_enabled = enabled
             self._registry.set_feature_enabled(patch_id, enabled)
             return self._view(entry)
@@ -626,6 +638,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             return
         except BaseException as exc:
             self._registry.mark_failed(entry.patch_id, exc)
+            _raise_if_redacted(exc)
             raise
         self._registry.mark_applied(
             entry.patch_id,
@@ -648,6 +661,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             module = self._resolve_replacement(entry.payload)
         except BaseException as exc:
             self._registry.mark_failed(entry.patch_id, exc)
+            _raise_if_redacted(exc)
             raise
         entry.previous_module = _MISSING
         entry.replacement_module = module
@@ -675,6 +689,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                 sys.modules[entry.module_name] = replacement
         except BaseException as exc:
             self._registry.mark_failed(entry.patch_id, exc)
+            _raise_if_redacted(exc)
             raise
         self._registry.mark_applied(
             entry.patch_id,

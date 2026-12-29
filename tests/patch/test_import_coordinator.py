@@ -10,6 +10,7 @@ import importlib.util
 import os
 import sys
 import threading
+import traceback
 from pathlib import Path
 from types import ModuleType
 
@@ -150,6 +151,40 @@ def test_reload_diagnostic_preserves_backend_import_key(
     assert "hcu_coord_test_hcu_loaded" in str(error.value)
     assert "loaded.hcu.callback" in str(error.value)
     assert sys.modules[name] is module
+
+
+def test_backend_diagnostics_on_first_failure_and_retry(
+    coordinator: ExactImportCoordinator,
+) -> None:
+    name = "hcu_coord_test_missing"
+    target = "models.amd.ple"
+
+    def missing():
+        raise RuntimeError(f"missing {target}")
+
+    coordinator.register_replacement("loaded.amd.callback", name, missing)
+    coordinator.install()
+    for error in (RuntimeError, LatchedPatchError):
+        with pytest.raises(error, match="models.hcu.ple") as caught:
+            importlib.import_module(name)
+        assert target not in "".join(traceback.format_exception(caught.value))
+
+
+def test_registry_diagnostics_keep_original_lookup_keys() -> None:
+    registry = PatchRegistry()
+    coordinator = ExactImportCoordinator(registry=registry)
+    key = "loaded.amd.callback"
+    with pytest.raises(KeyError) as caught:
+        coordinator.set_feature_enabled(key, True)
+    assert key not in "".join(traceback.format_exception(caught.value))
+    registry.declare(key, "models.amd.ple")
+    with pytest.raises(ValueError) as conflict:
+        registry.declare(key, "other.amd.ple")
+    assert ".amd." not in str(conflict.value)
+    assert ".amd." not in str(registry.report())
+    assert registry.get(key).targets == ("models.amd.ple",)
+    registry.declare("loaded.hcu.callback", "another.module")
+    assert len(registry.report()["patches"]) == 2
 
 
 def test_loaded_module_callback_is_immediate_and_reload_fails_closed(
