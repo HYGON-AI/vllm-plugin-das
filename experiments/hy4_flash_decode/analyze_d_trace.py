@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Cross-rank D trace summary. Keep diagnostic kernels and timing results separate."""
+
+import argparse
+import gzip
+import itertools
+import json
+import re
+from collections import defaultdict
+from pathlib import Path
+
+BINS = {
+    "projection_bss": "BSS_BH_MT128x128x32",
+    "deep_ep_dispatch": "deep_ep::internode_ll::dispatch<",
+    "deep_ep_combine": "deep_ep::internode_ll::combine<",
+    "grouped_int8": "DEEPGEMM_W4A8_I8_PERC",
+    "sparse_mla": "flash_fwd_fixed_splitkv_mla_fp8_sparse",
+    "int8_quant": "dynamic_scaled_int8_quant_kernel",
+}
+
+
+def merge(items):
+    result = []
+    for a, b in sorted(items):
+        if result and a <= result[-1][1]:
+            result[-1][1] = max(result[-1][1], b)
+        else:
+            result.append([a, b])
+    return result
+
+
+def summarize(events):
+    times = []
+    recv = []
+    steps = set()
+    totals = defaultdict(float)
+    calls = defaultdict(int)
+    for event in events:
+        if event.get("dur", 0) <= 0:
+            continue
+        ts = event["ts"]
+        dur = event["dur"]
+        name = event["name"]
+        cat = event.get("cat")
+        if name == "gloo:recv":
+            recv.append((ts, ts + dur))
+        if cat == "user_annotation" and name.startswith("execute_context_"):
+            steps.add((ts, dur, name))
+        if cat not in {"kernel", "gpu_memcpy", "gpu_memset"}:
+            continue
+        times.append((ts, ts + dur))
+        for group, marker in BINS.items():
+            if marker in name:
+                totals[group] += dur
+                calls[group] += 1
+                break
+    intervals = merge(times)
+    if not intervals:
+        raise ValueError("No GPU events")
+    waits = merge(recv)
+    holes = [
+        (left[1], right[0])
+        for left, right in itertools.pairwise(intervals)
+        if right[0] - left[1] > 2000
+    ]
+    return {
+        "step_annotations": len(steps),
+        "gpu_span_ms": (intervals[-1][1] - intervals[0][0]) / 1000,
+        "busy_union_ms": sum(b - a for a, b in intervals) / 1000,
+        "gaps_over_2ms": sum(b - a for a, b in holes) / 1000,
+        "gap_gloo_overlap_ms": sum(
+            max(0, min(b, d) - max(a, c)) for a, b in holes for c, d in waits
+        )
+        / 1000,
+        "calls": dict(calls),
+        "sum_ms": {k: v / 1000 for k, v in totals.items()},
+    }
+
+
+def run(folder, expected):
+    ranks = {}
+    for path in sorted(folder.rglob("*.pt.trace.json.gz")):
+        m = re.search(r"_dp(\d+)_", path.name)
+        if not m or int(m[1]) in ranks:
+            raise ValueError("Use one capture with TP1 and unique DP ranks")
+        with gzip.open(path) as f:
+            ranks[int(m[1])] = summarize(json.load(f)["traceEvents"])
+    if set(ranks) != set(range(expected)):
+        raise ValueError("Missing rank trace")
+    return ranks
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--dp", type=int, required=True)
+    args = parser.parse_args()
+    print(json.dumps(run(args.folder, args.dp), indent=2, sort_keys=True))

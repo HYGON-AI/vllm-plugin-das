@@ -195,3 +195,10 @@ temperature 0.9 customer runs.
 ```bash
 python3 -B compare_tokens.py --ports 31840 31810 --data "$REPLAY_256K" --out "$WORK/smoke_1"
 ```
+
+Use `python3 -B analyze_d_trace.py "$PROFILE_DIR" --dp 16 > report.json` for a
+single TP1 capture. Kernel duration sums are diagnostic and may overlap across
+streams. The script merges device intervals and CPU Gloo receive intervals
+independently before measuring intersections with gaps longer than 2 ms.
+Temporal overlap alone does not establish causality. Compare matching windows
+and check target and draft invocation counts before attributing a change.

@@ -221,6 +221,26 @@ class Tests(unittest.TestCase):
             self.assertFalse(valid())
             setattr(p, field, old)
 
+    def test_trace(self):
+        from analyze_d_trace import summarize
+
+        def event(name, ts, dur, category="kernel"):
+            return {"ts": ts, "dur": dur, "name": name, "cat": category}
+
+        d = summarize(
+            [
+                event("a", 0, 1000),
+                event("b", 500, 1500),
+                event("gloo:recv", 1200, 4000, "cpu_op"),
+                event("gloo:recv", 2500, 2200, "cpu_op"),
+                event("BSS_BH_MT128x128x32", 5000, 500),
+            ]
+        )
+        self.assertEqual(d["busy_union_ms"], 2.5)
+        self.assertEqual(d["gap_gloo_overlap_ms"], 3.0)
+        self.assertEqual(d["gaps_over_2ms"], 3.0)
+        self.assertEqual(d["calls"]["projection_bss"], 1)
+
     def test_parity(self):
         from compare_tokens import compare
 
