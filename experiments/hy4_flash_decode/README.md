@@ -880,3 +880,11 @@ python3 -B probe_length.py --port "$PORT_A" --out "$WORK/length_a"
 python3 -B probe_length.py --port "$PORT_B" --out "$WORK/length_b"
 python3 -B probe_length.py --compare "$WORK/length_a" "$WORK/length_b" --out "$WORK/length_diff.json"
 ```
+
+To inspect a staged cross-layer iHC run, pass the service directory and
+the artifact manifest's files mapping to audit_cross_ihc.check. Each rank's
+backbone graph must contain precisely the 42 MLP and 37 eligible attention
+calls. Inspect the Inductor partitions for matching device IDs separately.
+Repeated graph fragments can share a compiled module. Counting unique
+fragment files alone does not give the number of layer calls. This checks
+graph construction only. Use profile data for runtime costs.
