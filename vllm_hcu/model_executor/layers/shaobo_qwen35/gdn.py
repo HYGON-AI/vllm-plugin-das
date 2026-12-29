@@ -199,8 +199,8 @@ def packed_forward(layer, stock, tuned=None):
             qkv, b, a, result, layer_name=gdn._encode_layer_name(layer.prefix)
         )
         if getattr(tuned, "INTEGRATED", False):
-            from .tuned.fusions import project_gdn
             from .binding import _hit
+            from .tuned.fusions import project_gdn
 
             projected = project_gdn(layer, result, z)
             if projected is not None:

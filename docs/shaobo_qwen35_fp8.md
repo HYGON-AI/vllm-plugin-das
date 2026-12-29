@@ -169,10 +169,29 @@ option. A `Q27 FP8 segment native` log records a completed Python call, which
 can happen during graph capture. It does not count replays. This option
 does not change barrier state or trigger any device recovery operation.
 
-### Optional full-vocabulary probabilistic MTP head
+### Integrated decoder and full-vocabulary probabilistic MTP head
 
-On the integrated gfx946 27B TP1 path, enable
-`VLLM_HCU_Q27_DRAFT_FP8=1` at startup and pass
+For the measured gfx946 27B TP1 configuration, use the tuned build and
+runtime prerequisites above. Set these flags before the worker imports the
+plugin. Leave `VLLM_HCU_Q27_LT_COMPAT` unset for this configuration.
+
+```bash
+export VLLM_HCU_SHAOBO_QWEN35_FP8=1
+export VLLM_HCU_SHAOBO_QWEN35_TUNED=1
+export VLLM_HCU_Q27_INTEGRATED=1
+export VLLM_HCU_Q27_FP8_SEGMENT=hybrid
+export VLLM_HCU_Q27_FP8_NATIVE=1
+export VLLM_HCU_Q27_DRAFT_FP8=1
+```
+
+`INTEGRATED` enables decoder-local norm and quantization reuse, fused
+SwiGLU quantization, strided GDN output and selected GEMV and GEMM paths.
+It is required for the FP8 draft head. The `hybrid` mode pairs eligible
+four-token groups with native FP8 attention for the longer segment.
+If the native path is unavailable, the mixed batch uses the previous
+varlen implementation.
+
+Pass
 `--speculative-config '{"method":"mtp","num_speculative_tokens":3,"draft_sample_method":"probabilistic","rejection_sample_method":"block"}'`.
 The draft uses a separate row-scaled E4M3 copy of the shared LM head
 (roughly 1.19 GiB extra), per-token scaling and a 1.125 logit gain.
@@ -183,7 +202,8 @@ Use static weights. Rebuild the worker after a weight change.
 Look for `Q27 MTP full-vocabulary FP8 draft head` at binding and
 `shaobo-dispatch mtp-fp8-proposal` at dispatch. Incompatible cache layouts,
 unsupported batch sizes or an incompatible head keep the original sampler.
-To restore the previous configuration, unset the flag, restore
+To restore the previous integrated configuration, unset
+`VLLM_HCU_Q27_DRAFT_FP8`, restore
 `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`
 and restart the service. A matching greedy HumanEval run does not imply
 identical stochastic responses or establish long-running stability.

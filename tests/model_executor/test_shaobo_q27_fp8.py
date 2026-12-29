@@ -255,22 +255,22 @@ def test_hybrid_native_offsets(monkeypatch, short_first):
     table = torch.arange(18, dtype=torch.int32)[:, None]
     cu = torch.tensor(starts, dtype=torch.int32)
     d = torch.ones(1)
-    a = dict(
-        q=q,
-        k=kv,
-        v=kv,
-        out=torch.empty_like(q, dtype=torch.bfloat16),
-        causal=True,
-        cu_seqlens_q=cu,
-        softmax_scale=0.0625,
-        seqused_k=cu[1:],
-        block_table=table,
-        max_seqlen_q=128,
-        max_seqlen_k=512,
-        q_descale=d,
-        k_descale=d,
-        v_descale=d,
-    )
+    a = {
+        "q": q,
+        "k": kv,
+        "v": kv,
+        "out": torch.empty_like(q, dtype=torch.bfloat16),
+        "causal": True,
+        "cu_seqlens_q": cu,
+        "softmax_scale": 0.0625,
+        "seqused_k": cu[1:],
+        "block_table": table,
+        "max_seqlen_q": 128,
+        "max_seqlen_k": 512,
+        "q_descale": d,
+        "k_descale": d,
+        "v_descale": d,
+    }
     launch = Mock()
     vendor = Mock()
     fallback = Mock()
