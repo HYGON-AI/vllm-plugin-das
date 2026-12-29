@@ -1039,9 +1039,11 @@ Qwen4 W8A8 先核对 Core 加载后的 `text_config.layer_types` 和 `indexer_n_
 正式架构 `Qwen4MoeForConditionalGeneration` 沿用 Core 的 Qwen4Exp 实现。
 用真实主注意力 builder 复测，长度取自 raw indexer，KV 页地址取自主层。
 分别验长预填充、混合批后缀、目标 FULL 和草稿图。
-`VLLM_HCU_USE_CUSTOM_OPS=0` 后重启，确认关闭按 KV 组补齐到 12 个查询头的优化。
-gfx936 单卡显式 E5M2 驻留卸载时，只有已核实的长预填充后缀可逐请求复用页池。
-整批可放下、单请求超预算、捕图、草稿、动态验证或上下文并行均保持原读取方式。
+`VLLM_HCU_USE_CUSTOM_OPS=0` 后移除显式 HiSparse 配置并重启。两者冲突时应报错，
+避免把驻留描述符当成完整设备 KV。关闭总控和草稿层均保留每组 8 个查询头。
+gfx936 单卡显式 E5M2 驻留卸载时，整批放不下但混合批的长预填充后缀整体可容纳，
+才能单独暂存后缀。保持一次读取的行数，24 头 1024 行拆成两次 512 行会改变结果。
+超预算、捕图、草稿、动态验证或上下文并行均保留原有读取方式。
 用 `tests/vllm036/test_qwen4_{graph_dispatch,mixed_prefill}.py` 测分派，
 再用 `tests/vllm036/test_qwen4_hisparse_hcu.py` 对比实际 FP8 读取与全设备结果。
 验收服务另查 FULL 和 PIECEWISE 实际执行、热前缀与真实主机页搬运。

@@ -171,33 +171,28 @@ class QsaHostCache:
     def mapped_views(self):
         return self.alias[:-1].view(-1, self.page, 2, 512).chunk(2, -1)
 
-    def prefill_slices(self, metadata, indexer, start):
-        """Reuse one resident pool only when the full table would spill."""
-        layout = getattr(indexer, "_hcu_prefill_split", None)
+    def prefill_suffix(self, metadata, indexer, start):
+        """Stage the entire verified suffix without changing the G12 batch."""
+        layout = getattr(indexer, "_hcu_prefill_suffix", None)
         if layout is None:
-            return ()
-        first, offsets, bounds = layout
+            return None
+        first, offset, requests, bound = layout
         nr, columns = metadata.block_table.shape
         capacity = self.tags.numel()
         width = (indexer.max_seq_len + self.page - 1) // self.page
-        if (nr * width <= capacity or first + len(bounds) != nr
-                or len(offsets) != len(bounds) + 1 or offsets[0] != start
-                or offsets[-1] != metadata.num_actual_tokens
+        suffix_width = (bound + self.page - 1) // self.page
+        if (not 0 < first < nr or requests != nr or offset != start
+                or not 0 < start < metadata.num_actual_tokens
+                or nr * width <= capacity or not 0 < suffix_width <= columns
+                or (nr - first) * max(suffix_width, self.columns) > capacity
                 or indexer.seq_lens.shape[0] < nr):
-            return ()
-        slices = []
-        for i, length in enumerate(bounds):
-            lo, hi = offsets[i:i + 2]
-            if not 0 < hi - lo <= length <= min(columns, capacity) * self.page:
-                return ()
-            request = first + i
-            view = SimpleNamespace(
-                block_table=metadata.block_table[request:request + 1],
-                seq_lens=indexer.seq_lens[request:request + 1],
-                max_seq_len=length,
-            )
-            slices.append((request, slice(lo - start, hi - start), view))
-        return slices
+            return None
+        view = SimpleNamespace(
+            block_table=metadata.block_table[first:],
+            seq_lens=indexer.seq_lens[first:nr],
+            max_seq_len=bound,
+        )
+        return first, self.prefill(view)
 
     def prefill(self, metadata, *, indexer=None):
         from .qwen4_stage import stage_rows

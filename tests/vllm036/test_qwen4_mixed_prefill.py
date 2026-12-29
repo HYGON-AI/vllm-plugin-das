@@ -269,10 +269,15 @@ def test_disabled_hisparse_rejects_explicit_config_and_bound_cache(
     assert not used and not host.mock_calls
 
 
-@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize(("decode", "slots", "source"), [
+    (False, 2, "mapped"),
+    (True, 3, "mapped"),
+    (True, 4, "suffix"),
+    (True, 6, "whole"),
+])
 @pytest.mark.parametrize("qsa_layer", [("fp8_e5m2", "gfx936")], indirect=True)
-def test_resident_long_prompts_use_main_pages_and_rebase_rows(
-    qsa_layer, monkeypatch, decode,
+def test_resident_long_prompts_keep_the_full_reader_batch(
+    qsa_layer, monkeypatch, decode, slots, source,
 ):
     from hcu_vllm_das.attention import qwen4_host_cache, qwen4_stage
 
@@ -282,7 +287,7 @@ def test_resident_long_prompts_use_main_pages_and_rebase_rows(
     prefix = [4] if decode else []
     common = make_common(prefix + [512, 512], [False] * len(prefix) + [True, True],
                          prefix + [2 * page, page])
-    config.scheduler_config.max_num_seqs = common.num_reqs
+    config.scheduler_config.max_num_seqs = slots
     config.compilation_config.static_forward_context.clear()
     text_config = SimpleNamespace(layer_types=["linear_attention"] * 3 + ["indexed_attention"])
     # Keep geometry, layer admission and Core spec replacement real. Only
@@ -291,7 +296,7 @@ def test_resident_long_prompts_use_main_pages_and_rebase_rows(
     allocate = Mock(return_value=host)
     monkeypatch.setattr(qwen4_host_cache, "QsaHostCache", allocate)
     layer = type(layer)(vllm_config=config, config=text_config, layer_id=3)
-    allocate.assert_called_once_with(common.num_reqs, 8256, 4, torch.device("cuda", 0),
+    allocate.assert_called_once_with(slots, 8256, 4, torch.device("cuda", 0),
                                      resident_size=page)
     assert layer.impl._hcu_hisparse is host
     host.resident_size = host.page = page
@@ -302,15 +307,15 @@ def test_resident_long_prompts_use_main_pages_and_rebase_rows(
     pages = torch.tensor([[1, 0], [4, 3], [2, 0]], dtype=torch.int32)[-common.num_reqs:]
     common = common.replace(block_table_tensor=pages)
 
-    host.max_rows, host.rows_per_request = common.num_reqs * 4, 4
+    host.max_rows, host.rows_per_request = slots * 4, 4
     host.report_once = lambda: None
     host.columns = 1
     host.alias = torch.empty((5 * page + 1, 1024), dtype=torch.uint8)
-    host.stage = torch.empty((common.num_reqs * page, 1024), dtype=torch.uint8)
-    host.tags = torch.full((common.num_reqs, 1), -1, dtype=torch.int64)
+    host.stage = torch.empty((slots * page, 1024), dtype=torch.uint8)
+    host.tags = torch.full((slots, 1), -1, dtype=torch.int64)
     host.version = torch.arange(6, dtype=torch.int64)
-    host.col = torch.arange(common.num_reqs)
-    host.remap = torch.arange(common.num_reqs, dtype=torch.int32)
+    host.col = torch.arange(slots)
+    host.remap = torch.arange(slots, dtype=torch.int32)
     staged = []
 
     def record_stage(src, dst, ids, changed, *args):
@@ -318,23 +323,23 @@ def test_resident_long_prompts_use_main_pages_and_rebase_rows(
 
     monkeypatch.setattr(qwen4_stage, "stage_rows", record_stage)
     call_reader((layer, config, state, used, forward), common, side, kv_heads=2)
-    assert staged == [[4, 3], [2]]
+    assert staged == {"mapped": [], "suffix": [[4, 3, 2]], "whole": [[1, 4, 3, 2]]}[source]
     if decode:
         q, k, _, _, table, ids, *_ = used.pop(0)
         assert q.shape[:2] == (4, 16) and ids.tolist() == [0] * 4
+        assert k.data_ptr() == (host.stage if source == "whole" else host.alias).data_ptr()
+    # G12 changes its arithmetic when 1024 rows are split into 2 x 512.
+    assert len(used) == 1
+    q, k, _, _, table, ids, *_ = used[0]
+    assert q.shape[:2] == (1024, 24)
+    first = int(decode and source != "suffix")
+    assert ids.tolist() == [first] * 512 + [first + 1] * 512
+    if source == "mapped":
         assert k.data_ptr() == host.alias.data_ptr()
         assert torch.equal(table, pages)
-    assert len(used) == 2
-    for q, k, _, _, table, ids, *_ in used:
-        assert q.shape[:2] == (512, 24) and ids.tolist() == [0] * 512
-        assert k.data_ptr() == host.stage.data_ptr() and table.shape[0] == 1
-    # Fitting batches and unverified or oversized layouts never split.
-    main = SimpleNamespace(block_table=pages, num_actual_tokens=common.num_actual_tokens)
-    assert not host.prefill_slices(main, side, sum(prefix) + 1)
-    host.tags = torch.empty(1)
-    assert not host.prefill_slices(main, side, sum(prefix))
-    host.tags = torch.empty(2 * common.num_reqs)
-    assert not host.prefill_slices(main, side, sum(prefix))
+    else:
+        assert k.data_ptr() == host.stage.data_ptr()
+        assert torch.equal(table, host.remap.view(-1, 2))
 
 
 def test_capture_and_drafting_do_not_reuse_an_ordinary_offset(qsa_layer):
@@ -351,10 +356,9 @@ def test_capture_and_drafting_do_not_reuse_an_ordinary_offset(qsa_layer):
     assert getattr(ordinary, "_hcu_mixed_prefill_start", None) == 4
     assert getattr(capture, "_hcu_mixed_prefill_start", None) is None
     assert getattr(drafting, "_hcu_mixed_prefill_start", None) is None
-    if config.cache_config.cache_dtype == "fp8_e5m2":
-        assert ordinary._hcu_prefill_split == (1, (4, 516), (2144,))
-    assert not hasattr(capture, "_hcu_prefill_split")
-    assert not hasattr(drafting, "_hcu_prefill_split")
+    assert ordinary._hcu_prefill_suffix == (1, 4, 2, 2144)
+    assert not hasattr(capture, "_hcu_prefill_suffix")
+    assert not hasattr(drafting, "_hcu_prefill_suffix")
     assert ordinary is not capture and ordinary is not drafting
     next_step = group.build_metadata(common.replace(is_prefilling=None))
     assert getattr(next_step, "_hcu_mixed_prefill_start", None) is None
@@ -408,6 +412,6 @@ def test_offsets_are_disabled_when_layout_can_differ(qsa_layer, alternate):
     common = make_common([1, 512], [False, True], [4096, 2144])
     side = group.build_metadata(common)
     assert getattr(side, "_hcu_mixed_prefill_start", None) is None
-    assert not hasattr(side, "_hcu_prefill_split")
+    assert not hasattr(side, "_hcu_prefill_suffix")
     call_reader(qsa_layer, common, side)
     assert [call[0].shape[1] for call in used] == [8]

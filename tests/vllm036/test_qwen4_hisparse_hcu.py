@@ -177,44 +177,58 @@ def test_qwen4_host_cache_replay_rewrite_and_padding():
     assert hot.host.shape[0] == 7 * 1120 + 1
 
 
+@pytest.mark.parametrize("slots", [2, 3, 4], ids=["pure-overflow", "mixed-overflow", "mixed-stage"])
 @torch.inference_mode()
-def test_long_prefills_reuse_resident_pages_without_cross_request_reads():
+def test_long_prefills_reuse_resident_pages_without_cross_request_reads(slots):
     from flash_attn import sparse_gqa_paged_attn_fp8_func as read
     from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
 
     torch.manual_seed(133)
     device = torch.device("cuda", torch.cuda.current_device())
     page = 2176
-    host = QsaHostCache(2, 8256, 4, device, resident_size=page)
+    host = QsaHostCache(slots, 8256, 4, device, resident_size=page)
     host.logical_page = page
     descriptor = torch.empty((5, 2, 1, 512), device=device, dtype=torch.uint8)
     host.bind(descriptor)
     full = torch.randn(5, page, 2, 512, device=device).to(torch.float8_e5m2).view(torch.uint8)
     host.host[:-1].copy_(full.reshape(-1, 1024))
+    prefix = int(slots > 2)
+    start = 4 * prefix
+    pages = [[2, 4], [3, 1]]
     main = SimpleNamespace(
-        num_actual_tokens=1024,
-        block_table=torch.tensor([[2, 4], [3, 1]], dtype=torch.int32, device=device),
+        num_actual_tokens=start + 1024,
+        block_table=torch.tensor([[1, 0]] * prefix + pages, dtype=torch.int32, device=device),
     )
     raw = SimpleNamespace(
         max_seq_len=2 * page,
-        seq_lens=torch.tensor([2 * page, page + 512], dtype=torch.int32, device=device),
-        _hcu_prefill_split=(0, (0, 512, 1024), (2 * page, page + 512)),
+        seq_lens=torch.tensor([4] * prefix + [2 * page, page + 512], dtype=torch.int32,
+                              device=device),
     )
+    if prefix:
+        raw._hcu_prefill_suffix = (1, start, 3, 2 * page)
     scale = torch.tensor(1.0, device=device)
     # The MMAC reader sees twelve padded query heads per KV head.
     q = torch.randn(1024, 24, 256, device=device, dtype=torch.bfloat16)
     indices = torch.randint(page + 512, (1024, 2051), device=device, dtype=torch.int32)
-    ids = torch.arange(2, device=device, dtype=torch.int32).repeat_interleave(512)
+    ids = torch.arange(2, device=device, dtype=torch.int32).repeat_interleave(512) + prefix
     args = dict(k_scale=scale, v_scale=scale, kv_cache_dtype="fp8_e5m2")
     expected = torch.empty_like(q)
     read(q, *full.chunk(2, -1), indices, main.block_table, ids, out=expected, **args)
     actual = torch.empty_like(q)
-    slices = host.prefill_slices(main, raw, 0)
-    assert len(slices) == 2
-    for request, rows, view in slices:
-        k, v, table = host.prefill(view)
+    # Keep both prompts in a single launch. A per-request split changes
+    # the 24-head reduction even when the copied FP8 bytes are identical.
+    k, v, table = host.prefill(main, indexer=raw)
+    assert k.data_ptr() == host.alias.data_ptr()
+    staged = host.prefill_suffix(main, raw, start)
+    if slots == 4:
+        first, (k, v, table) = staged
+        assert first == 1
+        ids = ids - first
         assert k.data_ptr() == host.stage.data_ptr()
-        read(q[rows], k, v, indices[rows], table, ids[rows] - request, out=actual[rows], **args)
+        assert torch.equal(host.stage.view(4, page, 2, 512), full[[2, 4, 3, 1]])
+    else:
+        assert staged is None
+    read(q, k, v, indices, table, ids, out=actual, **args)
     assert torch.equal(actual, expected)
 
 

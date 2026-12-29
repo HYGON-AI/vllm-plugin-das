@@ -46,9 +46,9 @@ def _long_prefill_layout(common, num_decode_tokens):
         ):
             break
         first = req
-    if num_decode_tokens <= offsets[first] < tokens:
+    if 0 < num_decode_tokens <= offsets[first] < tokens:
         # Snapshot the verified bounds before Core recycles its CPU buffers.
-        return first, tuple(offsets[first:]), tuple(contexts[first:])
+        return first, offsets[first], num_reqs, max(contexts[first:])
     return None
 
 
@@ -67,17 +67,13 @@ class HcuMixedPrefillMetadataBuilder(QSAIndexerMetadataBuilder):
             )
             and parallel.prefill_context_parallel_size == 1
             and parallel.decode_context_parallel_size == 1
+            and metadata.num_decode_tokens > 0
             and metadata.num_prefill_tokens >= MIN_QUERY_LENGTH
         ):
-            options = (getattr(config, "additional_config", None) or {}).get("hcu_qwen4_hisparse")
-            resident = options and "resident_size" in options and common_attn_metadata.num_reqs > 1
-            if metadata.num_decode_tokens or resident:
-                layout = _long_prefill_layout(common_attn_metadata, metadata.num_decode_tokens)
-                if layout is not None:
-                    if metadata.num_decode_tokens:
-                        metadata._hcu_mixed_prefill_start = layout[1][0]
-                    if resident:
-                        metadata._hcu_prefill_split = layout
+            layout = _long_prefill_layout(common_attn_metadata, metadata.num_decode_tokens)
+            if layout is not None:
+                metadata._hcu_mixed_prefill_start = layout[1]
+                metadata._hcu_prefill_suffix = layout
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata):

@@ -345,6 +345,7 @@ def install():
                     and getattr(raw, "num_prefill_tokens", None) == 0
                     and getattr(raw, "num_decode_tokens", None) == n
                 )
+            requests = token_to_req[start:n]
             if start:
                 vendor(
                     attention_query[:start], key_cache, value_cache,
@@ -355,6 +356,13 @@ def install():
                 )
                 attention_query = attention_query[start:]
                 logical_indices = logical_indices[start:]
+                if host is not None and host.resident_size:
+                    # Splitting G12 by request changes the reader's reduction
+                    # order. Reuse resident pages only for the entire suffix.
+                    staged = host.prefill_suffix(attn_metadata, raw, start)
+                    if staged is not None:
+                        first, (key_cache, value_cache, read_table) = staged
+                        requests = requests - first
             if use_mmac:
                 # The native FP8 MMAC reader takes twelve query heads per
                 # KV head. Pad each group separately to preserve the Q-to-KV
@@ -363,29 +371,12 @@ def install():
                     attention_query.unflatten(1, (kv_heads, 8)), (0, 0, 0, 4),
                 ).flatten(1, 2)
                 attention_output = torch.empty_like(attention_query)
-            slices = ()
-            if (use_mmac and host is not None and host.resident_size
-                    and not qwen4_graph_dispatch.in_target_full_capture()
-                    and (not query.is_cuda or not torch.cuda.is_current_stream_capturing())):
-                slices = host.prefill_slices(attn_metadata, raw, start)
-            if slices:
-                # The next prompt may reuse the same physical stage only
-                # after the previous reader was enqueued on this stream.
-                for request, rows, view in slices:
-                    k, v, table = host.prefill(view)
-                    vendor(
-                        attention_query[rows], k, v, logical_indices[rows],
-                        table, token_to_req[start:n][rows] - request, out=attention_output[rows],
-                        k_scale=layer._k_scale, v_scale=layer._v_scale,
-                        kv_cache_dtype=self.kv_cache_dtype,
-                    )
-            else:
-                vendor(
-                    attention_query, key_cache, value_cache, logical_indices,
-                    read_table, token_to_req[start:n], out=attention_output,
-                    k_scale=layer._k_scale, v_scale=layer._v_scale,
-                    kv_cache_dtype=self.kv_cache_dtype,
-                )
+            vendor(
+                attention_query, key_cache, value_cache, logical_indices,
+                read_table, requests, out=attention_output,
+                k_scale=layer._k_scale, v_scale=layer._v_scale,
+                kv_cache_dtype=self.kv_cache_dtype,
+            )
             if use_mmac:
                 output[start:n].unflatten(1, (kv_heads, 8)).copy_(
                     attention_output.unflatten(1, (kv_heads, 12))[:, :, :8],
