@@ -21,7 +21,6 @@ from .import_coordinator import (
     IMPORT_COORDINATOR,
     ExactImportCoordinator,
     ImportRegistration,
-    display_target,
 )
 
 _Entry = tuple[str, str, str]
@@ -175,15 +174,15 @@ def _validate_hcu_replacement_path(module_name: str) -> None:
         or any(not part.isidentifier() for part in parts)
     ):
         raise ValueError(
-            f"replacement must be an absolute vllm_hcu module name: {display_target(module_name)!r}"
+            f"replacement must be an absolute vllm_hcu module name: {module_name!r}"
         )
     relative = _HCU_PACKAGE_ROOT.joinpath(*parts[1:])
     module_file = relative.with_suffix(".py")
     package_file = relative / "__init__.py"
     if not module_file.is_file() and not package_file.is_file():
         raise ModuleNotFoundError(
-            f"HCU replacement module {display_target(module_name)!r} has no source at "
-            f"{display_target(module_file)} or {display_target(package_file)}"
+            f"HCU replacement module {module_name!r} has no source at "
+            f"{module_file} or {package_file}"
         )
 
 
