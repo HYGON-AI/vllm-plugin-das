@@ -18,7 +18,7 @@ from vllm import __version__ as core_version
 from hcu_adapter.extensions import ExtensionContext
 from vllm.models.deepseek_v41.common import engram as native
 from vllm.models.deepseek_v41.amd import engram as platform_engram
-from vllm.models.deepseek_v41.amd import model as amd
+from vllm.models.deepseek_v41.amd import model as core_backend
 from vllm.model_executor.models import ModelRegistry
 from hcu_vllm_das.models import v41_pcp as bridge
 from hcu_vllm_das import v41_pcp_activation as activation
@@ -90,10 +90,10 @@ def registration_and_decoder():
         c=cfg();group=Group(0,8);configure(s,c,group)
         assert prod.use_host_target(c)
         ctor=bridge._HOST_DECODER_INIT
-        assert ctor.__code__ is amd.DeepseekV4DecoderLayer.__init__.__code__
+        assert ctor.__code__ is core_backend.DeepseekV4DecoderLayer.__init__.__code__
         assert ctor.__globals__['RocmEngram'] is prod.HcuV41HostEngram
-        assert ctor.__globals__['_select_dsv4_attn_cls'] is amd._select_dsv4_attn_cls
-        assert amd.DeepseekV4DecoderLayer.__init__.__globals__['RocmEngram'] is amd.RocmEngram
+        assert ctor.__globals__['_select_dsv4_attn_cls'] is core_backend._select_dsv4_attn_cls
+        assert core_backend.DeepseekV4DecoderLayer.__init__.__globals__['RocmEngram'] is core_backend.RocmEngram
         # Execute real native decoder constructor, retaining real owned Engram.
         class Noop(torch.nn.Module):
             def __init__(self,*a,**k):super().__init__();self.mono=None
@@ -104,8 +104,8 @@ def registration_and_decoder():
             decoder=bridge.HcuV41HostDecoderLayer(c,'model.layers.1',engram_layout=layout([2]*48))
         assert type(decoder.engram) is prod.HcuV41HostEngram and type(decoder.engram.embed_tokens) is prod.HcuV41HostEmbedding
         assert isinstance(decoder.attn,Noop)
-        assert decoder.engram.forward.__func__ is amd.RocmEngram.forward
-        assert amd.DeepseekV4Model.forward is bridge.HcuV41PcpBackbone.forward
+        assert decoder.engram.forward.__func__ is core_backend.RocmEngram.forward
+        assert core_backend.DeepseekV4Model.forward is bridge.HcuV41PcpBackbone.forward
         c.engram_config.dp_shared_memory=True;reject(lambda:prod.validate_host_config(c));c.engram_config.dp_shared_memory=False
         c.model_config.enforce_eager=False;reject(lambda:prod.validate_host_config(c));c.model_config.enforce_eager=True
         c.parallel_config.prefill_context_parallel_size=2;reject(lambda:prod.validate_host_config(c));c.parallel_config.prefill_context_parallel_size=1

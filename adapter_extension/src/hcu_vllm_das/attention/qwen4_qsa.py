@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""HCU FlashAttention providers for v0.36 AMD Qwen4Exp QSA."""
+"""HCU FlashAttention providers for v0.36 Qwen4Exp QSA."""
 
 import logging
 from copy import copy

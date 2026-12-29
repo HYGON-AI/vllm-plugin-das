@@ -29,7 +29,7 @@ A retry cannot publish a different lookup layout under the old key. IPC
 and disk fallback models retain the original lookup identity for reloads
 and Worker updates, even when the table shapes stay the same.
 The QSA index buffer, MTP scratch and DeepStack buffers belong to each engine.
-The optional pinned table provider targets AMD Qwen4Exp only. Core and
+The optional pinned table provider targets HCU Qwen4Exp only. Core and
 the Qwen4 compatibility model resolve the same pinned allocator at model
 construction time. CPU-offloaded PLE tables require zero_copy mode.
 With Channel INT8, explicit and inferred INT8 tables use the same shard
