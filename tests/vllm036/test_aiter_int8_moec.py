@@ -181,14 +181,43 @@ def test_prepare_preserves_storage_scales_and_never_uses_raw_fallback(resident):
     for tensor, (ptr, original) in zip(owners, before):
         assert tensor.data_ptr() == ptr and torch.equal(tensor, original.flip(2))
     scales = NS(w1_scale=object(), w2_scale=object())
-    args, kwargs = route.apply(torch.zeros(4, 8), *owners, None, None, scales)
+    ids = torch.tensor([[0, 1], [1, 0], [-1, 0], [1, -1]], dtype=torch.int32)
+    args, kwargs = route.apply(torch.zeros(4, 8), *owners, torch.ones(4, 2), ids, scales)
     assert args[1] is owners[0] and args[2] is owners[1]
+    assert args[4] is ids
     assert kwargs["w1_scale"] is scales.w1_scale and kwargs["w2_scale"] is scales.w2_scale
     assert kwargs["use_weight_shuffle"] is True
     assert c.calls.count("shuffle") == c.calls.count(("auto", 4)) == 1
     c.missing.add(17)
     with pytest.raises(RuntimeError, match="M=17"):
         route.plan(17)
+
+
+def test_moe_c_checks_int64_routes_before_narrowing(resident):
+    import torch
+
+    c = resident
+    route = candidate.prepare(c.moe, c.layer)
+    ids = torch.tensor([[0, 1], [-1, 2], [2**40, -(2**40) + 1], [1, 0]], dtype=torch.int64)
+    before = ids.clone()
+    weights = torch.ones(4, 2)
+    args, _ = route.apply(torch.zeros(4, 8), c.layer.w13_weight, c.layer.w2_weight,
+                          weights, ids, NS(w1_scale=None, w2_scale=None))
+    native = args[4]
+    assert native.dtype == torch.int32 and native.is_contiguous()
+    assert native.device == ids.device and args[3] is weights
+    assert native.tolist() == [[0, 1], [-1, -1], [-1, -1], [1, 0]]
+    assert torch.equal(ids, before)
+
+
+def test_moe_c_rejects_non_integer_routes(resident):
+    import torch
+
+    c = resident
+    route = candidate.prepare(c.moe, c.layer)
+    with pytest.raises(ValueError, match="expert IDs"):
+        route.apply(torch.zeros(4, 8), c.layer.w13_weight, c.layer.w2_weight,
+                    torch.ones(4, 2), torch.zeros(4, 2), NS(w1_scale=None, w2_scale=None))
 
 
 def test_changed_shuffle_shape_is_rejected_before_copy(resident):

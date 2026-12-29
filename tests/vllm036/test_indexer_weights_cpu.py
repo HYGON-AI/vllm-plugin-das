@@ -343,3 +343,146 @@ def test_native_reader_owns_other_formats(monkeypatch, case):
     key = "model.layers.0.self_attn.indexer.wk.weight"
     matrix = torch.ones(2, 2, dtype=torch.int8)
     assert model.load_weights(iter([(key, matrix)]))[key] is matrix
+
+
+def _transfer_reader(monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    owner = _owner()
+
+    def load_weights(self, weights):
+        received = dict(weights)
+        self.received.update(received)
+        return set(received)
+
+    owner.load_weights = load_weights
+    bridge._bind_core_loader(owner)
+    model = owner()
+    cfg = model.config.quantization_config = _grouped_config("int-quantized")
+    del cfg["config_groups"]["experts"]
+    group = cfg["config_groups"]["wk"]
+    model.quant_config = NS(get_scheme_dict=lambda layer, name: group)
+    model.received = {}
+    return model, group["targets"][0] + ".weight"
+
+
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_nccl_unpacked_indexer_update(monkeypatch, scale_first):
+    """Use Core's actual no-plan receive loop and the paired Adapter lifecycle."""
+    from vllm.distributed.weight_transfer.nccl_engine import NCCLWeightTransferEngine
+
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: None)
+    model, key = _transfer_reader(monkeypatch)
+    hook = getattr(model, "_hcu_ple_weight_update", lambda action: None)
+    engine = NS(model=model, _default_model=model, _plan=None, packed=False,
+                _last_update_info={}, rank_offset=1, device=torch.device("cpu"))
+    for multiplier in (1, 3):
+        model.received.clear()
+        hook("start")
+        matrix = torch.tensor([[3, 4], [-5, 8]], dtype=torch.int8)
+        scale = torch.tensor([[0.25], [0.5]]) * multiplier
+        pair = [(key, "int8", matrix), (key + "_scale", "float32", scale)]
+        if scale_first:
+            pair.reverse()
+        for i, (name, dtype, source) in enumerate(pair):
+            buffers = []
+
+            def broadcast(tensor, *, src, stream):
+                buffers.append(tensor)
+                tensor.copy_(source)
+
+            engine.model_update_group = NS(broadcast=broadcast)
+            info = NS(src=0, names=[name], dtype_names=[dtype], shapes=[source.shape])
+            NCCLWeightTransferEngine.receive_weights(engine, info)
+            # A transport may reuse the storage before the next chunk.
+            for buffer in buffers:
+                buffer.zero_()
+            if not i:
+                assert not model.received
+        hook("validate")
+        hook("end")
+        assert set(model.received) == {key}
+        torch.testing.assert_close(model.received[key], (matrix.float() * scale).bfloat16(),
+                                   rtol=0, atol=0)
+    with pytest.raises(ValueError, match="unpaired"):
+        model.load_weights([(key, matrix)])
+
+
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_update_incomplete_abort_and_retry(monkeypatch, scale_first):
+    model, key = _transfer_reader(monkeypatch)
+    hook = model._hcu_ple_weight_update
+    pair = [(key, torch.ones(2, 2, dtype=torch.int8)), (key + "_scale", torch.ones(2, 1))]
+    if scale_first:
+        pair.reverse()
+    for fragment in pair:
+        hook("start")
+        assert not model.load_weights([fragment])
+        with pytest.raises(ValueError, match="unpaired"):
+            hook("validate")
+        hook("abort")
+    hook("start")
+    assert not model.load_weights(pair[:1])
+    with pytest.raises(ValueError, match="duplicate"):
+        model.load_weights(pair[:1])
+    hook("abort")
+    hook("start")
+    assert not model.load_weights([(key, torch.ones(2, 2, dtype=torch.int8))])
+    with pytest.raises(ValueError, match="per-output-channel"):
+        model.load_weights([(key + "_scale", torch.ones(3, 1))])
+    hook("abort")
+    assert not model.received
+    hook("start")
+    assert model.load_weights(pair) == {key}
+    hook("validate")
+    hook("end")
+
+
+def test_updates_are_per_reader_and_chain_existing_hook(monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    owner = _owner()
+
+    def previous(self, action):
+        self.events.append(action)
+
+    owner._hcu_ple_weight_update = previous
+    bridge._bind_core_loader(owner)
+    bridge._bind_core_loader(owner)
+    a, b = owner(), owner()
+    cfg = _grouped_config("int-quantized")
+    for reader in (a, b):
+        reader.events = []
+        reader.config.quantization_config = cfg
+        reader.quant_config = NS(get_scheme_dict=lambda layer, name: cfg["config_groups"]["wk"])
+        reader._hcu_ple_weight_update("start")
+    key = "model.layers.0.self_attn.indexer.wk.weight"
+    weight = (key, torch.ones(2, 2, dtype=torch.int8))
+    scale = (key + "_scale", torch.ones(2, 1))
+    assert not a.load_weights([weight])
+    assert not b.load_weights([scale])
+    assert set(a.load_weights([scale])) == {key}
+    a._hcu_ple_weight_update("validate")
+    a._hcu_ple_weight_update("end")
+    b._hcu_ple_weight_update("abort")
+    assert a.events == ["start", "validate", "end"]
+    assert b.events == ["start", "abort"]
+    for reader in (a, b):
+        with pytest.raises(ValueError, match="unpaired"):
+            reader.load_weights([weight])
+
+
+@pytest.mark.parametrize("case", ["disabled", "native_scale", "unused"])
+def test_split_update_preserves_native_reader(monkeypatch, case):
+    model, key = _transfer_reader(monkeypatch)
+    if case == "disabled":
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    elif case == "native_scale":
+        model.wk.weight_scale = torch.ones(2, 1)
+    else:
+        model.is_unused_checkpoint_weight = lambda name: name == key
+    hook = model._hcu_ple_weight_update
+    hook("start")
+    scale = torch.ones(2, 1)
+    model.load_weights([(key + "_scale", scale)])
+    hook("validate")
+    hook("end")
+    assert model.received[key + "_scale"] is scale

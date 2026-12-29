@@ -81,9 +81,18 @@ class _Layout:
                         self.quant_type, self.solution)
 
     def apply(self, x, w1, w2, weights, ids, scales):
+        import torch
         from aiter.moe import aiter_moe
+        from .int8_asm import _prepare_sorting_routes
+
+        if ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("AITER W8A8 MOE_C requires int32 or int64 expert IDs")
+        # Pure TP has no expert map. Mask invalid wide IDs before narrowing
+        # exactly as ASM does, while leaving contiguous int32 routes in place.
+        experts = self.geometry[0]
+        routes, _ = _prepare_sorting_routes(ids, None, experts, experts)
         return aiter_moe(
-            x, w1, w2, weights, ids, moe_config=self.plan(x.shape[0]), activation="silu",
+            x, w1, w2, weights, routes.contiguous(), moe_config=self.plan(x.shape[0]), activation="silu",
             w1_scale=scales.w1_scale, w2_scale=scales.w2_scale,
             use_weight_shuffle=True, output_dtype=self.dtype,
         )

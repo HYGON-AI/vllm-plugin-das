@@ -26,11 +26,12 @@ def test_public_ct_small_config_miss_full_forward_and_changed_graph():
     _run_component('bfloat16', 3, True)
 
 
-def test_public_ct_w8a8_tp8_rank1_moe_c_and_changed_graph():
-    _run_component('bfloat16', 16, False, tp_w8a8=True)
+@pytest.mark.parametrize('id_dtype', ['int32', 'int64'])
+def test_public_ct_w8a8_tp8_rank1_moe_c_and_changed_graph(id_dtype):
+    _run_component('bfloat16', 16, False, tp_w8a8=True, id_dtype=id_dtype)
 
 
-def _run_component(dtype, tokens, small, *, tp_w8a8=False):
+def _run_component(dtype, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
     if os.environ.get('HCU_VLLM036_AITER_INT8_LIVE') != '1':
         pytest.skip('set HCU_VLLM036_AITER_INT8_LIVE=1 for public CT forward')
     env = dict(os.environ)
@@ -39,7 +40,7 @@ def _run_component(dtype, tokens, small, *, tp_w8a8=False):
     command = [sys.executable, '-P', '-B', __file__, '--component',
         '--dtype', dtype, '--tokens', str(tokens)] + (['--small'] if small else [])
     if tp_w8a8:
-        command.append('--tp-w8a8')
+        command.extend(['--tp-w8a8', '--id-dtype', id_dtype])
     process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
@@ -53,6 +54,8 @@ def _run_component(dtype, tokens, small, *, tp_w8a8=False):
     assert len(rows) == 1 and rows[0]['graph_replays'] == 6, stdout
     assert rows[0]['raw_generations'] == 2
     assert rows[0]['route'] == ('moe_c' if tp_w8a8 else 'official-triton' if small else 'asm')
+    if tp_w8a8:
+        assert rows[0]['id_dtype'] == id_dtype
 
 
 def _metrics(actual, reference, *, tp_w8a8=False):
@@ -165,7 +168,7 @@ def _load(layer, raw):
         assert torch.equal(getattr(layer, name).cpu(), source) == expected_equal
 
 
-def _component(dtype_name, tokens, small, *, tp_w8a8=False):
+def _component(dtype_name, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
     import ctypes
     import hashlib
     import importlib.metadata
@@ -222,6 +225,8 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=False):
                 assert plan.solution_type == vendor.MoeSolutionType.MOE_C
                 assert plan.quant_type == vendor.MoeQuantType.W8A8
                 assert frame.f_locals['use_weight_shuffle']
+                native_ids = frame.f_locals['topk_ids']
+                assert native_ids.dtype == torch.int32 and native_ids.is_contiguous()
                 counts['moe_c'] += 1
         if event == 'call' and frame.f_code is int8_asm.execute.__code__: counts['asm'] += 1
         if event == 'call' and frame.f_code is fused_experts_impl.__code__: counts['official_triton'] += 1
@@ -235,7 +240,7 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=False):
         assert layer.quant_method.int8_backend.value == 'aiter'
         x = torch.empty((tokens, hidden), device='cuda', dtype=dtype)
         weights = torch.empty((tokens, topk), device='cuda', dtype=torch.float32)
-        ids = torch.empty((tokens, topk), device='cuda', dtype=torch.int32)
+        ids = torch.empty((tokens, topk), device='cuda', dtype=getattr(torch, id_dtype))
         def change(generation, state):
             rng = torch.Generator().manual_seed(8303 + generation * 10 + state)
             x.copy_(torch.randn((tokens, hidden), generator=rng, dtype=dtype) * (.5 if small else .1))
@@ -326,7 +331,8 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=False):
         factor=int8_activation.compile_factor(),padding_policy=os.environ.get('VLLM_MOE_SKIP_PADDING'),
         scope='Actual public host activation, CT raw loader/postprocess, complete official kernel forward and6changed Graph replays including2raw loader generations. No physicalTP/router/padded-serving/public engine reload/model/performance/clean claim.')
     if tp_w8a8:
-        report.update(scope='TP8 rank 1 local W8A8, two loads, six changed graph replays. No all-reduce.')
+        report.update(id_dtype=id_dtype,
+                      scope='TP8 rank 1 local W8A8, two loads, six changed graph replays. No all-reduce.')
     print(TAG + json.dumps(report,default=str),flush=True)
 
 
@@ -338,5 +344,6 @@ if __name__ == '__main__':
     parser.add_argument('--tokens', type=int, required=True)
     parser.add_argument('--small', action='store_true')
     parser.add_argument('--tp-w8a8', action='store_true')
+    parser.add_argument('--id-dtype', choices=['int32', 'int64'], default='int32')
     args = parser.parse_args()
-    _component(args.dtype,args.tokens,args.small,tp_w8a8=args.tp_w8a8)
+    _component(args.dtype,args.tokens,args.small,tp_w8a8=args.tp_w8a8,id_dtype=args.id_dtype)
