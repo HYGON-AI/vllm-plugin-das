@@ -200,6 +200,10 @@ def materialize(args):
     runpy.run_path(str(generator))['build_overlay'](adapter,overlay)
     for name,digest in INDEX.items():
         require(sha(overlay/'hcu_adapter/kernels'/name)==digest,'Dynamic indexer mismatch')
+    if args.p_trial:
+        from optional29.stage import stage
+        src, trial_env = stage(src, w/'trial_src', args.variant, args.p_trial)
+        env.update(trial_env)
     roots=[overlay,src,encoder,adapter.parent]
     env['PYTHONPATH']=os.pathsep.join(map(str,roots))
     for name in ('cc','tmp','config'):(w/name).mkdir()
@@ -216,6 +220,8 @@ def main():
     p.add_argument('--variant',choices=VARIANTS,default='rpc')
     for name in ('src','model','tokenizer','run','mqa','mls','resident','resident-results'):
         p.add_argument('--'+name,type=Path,required=True)
+    p.add_argument('--p-trial', choices=('head','head-engram','indexpool'),
+                   help='Patch a separate copy of an already verified producer')
     p.add_argument('--devices',required=True)
     p.add_argument('--host',default='127.0.0.1')
     p.add_argument('--port',type=int,default=29420)
@@ -235,13 +241,14 @@ def main():
         proc_env = dict(os.environ, HIP_VISIBLE_DEVICES='', ROCR_VISIBLE_DEVICES='',
                         CUDA_VISIBLE_DEVICES='')
         subprocess.run([sys.executable, '-S', '-B', str(HERE/'triton'/('warm52.py' if 'async50' in OVERLAYS[args.variant] else 'warm29.py')),
-                        str(args.src.resolve()), env['TRITON_CACHE_DIR'],
+                        str(w/'trial_src' if args.p_trial else args.src.resolve()), env['TRITON_CACHE_DIR'],
                         str(w/'precompile29.json')], check=True, env=proc_env)
     if not args.start:return
     for key in tuple(os.environ):
         if key.startswith(('HCU_HY4_FLASH_', 'HCU_FLASH_P_')):
             os.environ.pop(key, None)
-    for key in ('HCU_HY4_FLASH_EXPERIMENTAL_SUPERNODE16','HY4_FLASH_MAP_MODE','HY4_FLASH_MAP_SOURCE',
+    for key in ('HY4_P_EXPAND29','HY4_P_HEAD_WORKSPACE','HY4_P_ENGRAM_FUSE29',
+                'HCU_HY4_FLASH_EXPERIMENTAL_SUPERNODE16','HY4_FLASH_MAP_MODE','HY4_FLASH_MAP_SOURCE',
                 'HY4_FLASH_MAP_SHA256','DG_W4A8_MLS_DECODE','HY4_ASYNC37','HY4_LINEAR_CHUNKS'):
         os.environ.pop(key,None)
     os.environ.update(env)
