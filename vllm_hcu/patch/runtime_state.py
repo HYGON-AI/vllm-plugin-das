@@ -305,18 +305,12 @@ class PatchRegistry:
         pid = os.getpid()
         role = self.process_role().value
         patches: dict[str, object] = {}
-        # Reserve unchanged IDs first so aliases cannot take their report keys.
-        records = self.snapshot()
-        for record in sorted(records, key=lambda r: display_target(r.patch_id) != r.patch_id):
-            key = display_target(record.patch_id)
-            # Two distinct backend IDs may share a display name.
-            while key in patches:
-                key += " (alias)"
-            patches[key] = {
+        for record in self.snapshot():
+            patches[record.patch_id] = {
                 "pid": pid,
                 "process_role": role,
                 "status": record.status.value,
-                "targets": [display_target(target) for target in record.targets],
+                "targets": list(record.targets),
                 "failure_reason": record.failure_reason and display_target(record.failure_reason),
                 "feature_enabled": record.feature_enabled,
                 "updated_at": record.updated_at,
@@ -340,8 +334,8 @@ class PatchRegistry:
         patch_id = self._validate_patch_id(patch_id)
         try:
             return self._records[patch_id]
-        except KeyError:
-            raise KeyError(f"patch {display_target(patch_id)!r} has not been declared") from None
+        except KeyError as exc:
+            raise KeyError(f"patch {display_target(patch_id)!r} has not been declared") from exc
 
     def _finish(self, patch_id: str, record: PatchRecord) -> None:
         self._records[patch_id] = record
