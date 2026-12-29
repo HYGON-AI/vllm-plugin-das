@@ -256,3 +256,20 @@ reported break-even fraction equals accepted tokens past K divided by nominal
 total yield. This approximation assumes unchanged prefix acceptance and ignores
 queueing and request boundaries. Validate with a full shorter-draft run using
 the same sampling policy. No synthetic acceptance is permitted for this comparison.
+
+## Align asynchronous EP captures
+
+For a single local TP1 DP16 EP16 capture with 41 routed layers, use
+`python3 -B align_ep.py "$PROFILES" --dp 16`. All ranks must use the same
+host time base and start on graph boundaries. The script pairs step starts
+by the first recorded DeepEP dispatch, rejects ambiguous or missing interior
+steps, and compares dispatch-to-dispatch intervals. Five matched starts give
+four intervals. It excludes unmatched leading and trailing graphs, including
+extra dummy iterations on idle ranks. Times are GPU activity timestamps.
+Start spread is the range of device kernel starts, not a CPU launch latency.
+
+The rank-local union covers all recorded kernel and memory activity. The
+global idle calculation is restricted to the time intersection and interior
+holes longer than 2 ms with no recorded GPU work on any rank. Gloo overlap
+does not establish causality. Neither local nor global holes directly predict
+removable latency. Keep the full capture and its separate timing logs.
