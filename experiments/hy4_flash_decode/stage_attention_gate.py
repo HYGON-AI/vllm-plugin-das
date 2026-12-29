@@ -45,7 +45,7 @@ RUN = """    rows = hidden_states.shape[0]
     elif (rows, gate.shape[1]) not in _d_seen:
         _d_seen.add((rows, gate.shape[1]))
         from vllm.logger import init_logger
-        init_logger(__name__).info("HY4 local gate overlap captured rows=%d cols=%d", rows, gate.shape[1])
+        init_logger("vllm").info("HY4 local gate overlap captured rows=%d cols=%d", rows, gate.shape[1])
 """
 INIT = """        current = torch.device("cuda",torch.cuda.current_device())
         if current not in _d_gate_streams:
