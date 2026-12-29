@@ -1,10 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Preserve Core state handling while preparing positions for PCP segments."""
+"""HY4 Flash text, multimodal and PCP position handling."""
 
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 
 from .pcp_positions import prepare_pcp_positions
+
+
+class _FlashRopeState:
+    """Keep Core's buffers and M-RoPE logic, with a fast text-only writer."""
+
+    def __init__(self, state):
+        import torch
+
+        self._state = state
+        self._text = torch.arange(
+            state.max_model_len, dtype=torch.int32, device=state.device
+        ).expand(state.num_dims, -1)
+
+    def __getattr__(self, name):
+        return getattr(self._state, name)
+
+    def init_prefill_positions(self, req_idx, model, prefill_token_ids, mm_features):
+        if mm_features:
+            return self._state.init_prefill_positions(
+                req_idx, model, prefill_token_ids, mm_features
+            )
+
+        # HY4 Flash text uses the same zero-based positions on every axis.
+        # Write all absolute positions, including the cached prefix. The
+        # normal per-slot update resets a previous multimodal delta as well.
+        length = len(prefill_token_ids)
+        if length > self._state.max_model_len:
+            raise ValueError("HY4 Flash text positions exceed the request capacity")
+        self._state.update_prefill_positions(req_idx, self._text[:, :length], 0)
 
 
 class HYV4FlashModelState(DeepseekV41ModelState):
@@ -22,6 +51,8 @@ class HYV4FlashModelState(DeepseekV41ModelState):
             from .pcp_host_memory import configure_worker
 
             configure_worker()
+            if getattr(self, "rope_state", None) is not None:
+                self.rope_state = _FlashRopeState(self.rope_state)
 
     def configure_pcp(self, manager):
         if self._flash_pcp is not None and self._flash_pcp is not manager:

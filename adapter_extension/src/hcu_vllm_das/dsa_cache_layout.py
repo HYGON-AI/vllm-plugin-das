@@ -133,8 +133,20 @@ class DsaLayerSplitCacheBuilder(DefaultKVCacheConfigBuilder):
         return _materialize(vllm_config, kv_cache_groups, num_blocks, rank=0)
 
 
+def _select_flash_scheduler(config):
+    # Preserve user-provided scheduler classes and Core's sync/async choice.
+    model = getattr(config, "model_config", None)
+    if getattr(getattr(model, "hf_text_config", None), "model_type", None) != "hy_v4_flash":
+        return
+    scheduler = config.scheduler_config
+    if config.use_v2_model_runner and scheduler.scheduler_cls is None:
+        name = "FlashAsyncScheduler" if scheduler.async_scheduling else "FlashScheduler"
+        scheduler.scheduler_cls = "hcu_vllm_das.models.hy_v4_flash.prompt_transport." + name
+
+
 def builder_for_config(config):
     if split_config(config) is None:
+        _select_flash_scheduler(config)
         transfer = config.kv_transfer_config
         if (transfer is not None and transfer.kv_role == 'kv_consumer'
                 and transfer.kv_connector == 'HcuLayerSplitMooncakeConnector'):
