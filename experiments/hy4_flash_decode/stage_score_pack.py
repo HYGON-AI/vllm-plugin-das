@@ -7,6 +7,7 @@ import shutil
 import textwrap
 from pathlib import Path
 
+import stage_pool_write as pool
 from stage_ihc import ROOT, check
 from stage_pool_write import PINS
 from stage_score_bank import once
@@ -44,16 +45,23 @@ def rewrite(src):
     return once(src, META, REUSE + textwrap.indent(META, "    "))
 
 
-def stage(src, dst):
+def stage(src, dst, *, packed_write=False):
     src, dst = src.resolve(strict=True), dst.resolve()
     if dst.exists() or src in dst.parents:
         raise ValueError("Expected a fresh sibling")
     check(src / ROOT, PINS)
     edited = rewrite((src / ROOT / MODEL).read_text())
     compile(edited, MODEL, "exec")
-    shutil.copytree(
-        src, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
-    )
+    if packed_write:
+        # Both edits are derived from the same checked rotation snapshot.
+        pool.stage(src, dst)
+    else:
+        shutil.copytree(
+            src,
+            dst,
+            symlinks=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
     path = dst / ROOT / MODEL
     extra = path.with_name("_d_score_pack.py")
     with extra.open("xb") as f:
