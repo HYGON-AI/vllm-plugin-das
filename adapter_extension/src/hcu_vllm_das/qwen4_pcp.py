@@ -394,7 +394,7 @@ def _install_backend(layer) -> None:
 
 
 def _patch_qwen4_gdn_state_shape() -> None:
-    # Always import amd.model BEFORE amd.qsa to avoid Core's circular import.
+    # Import the model before QSA to avoid a circular import in Core.
     from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM
 
     cls = Qwen4ExpForCausalLM
@@ -420,7 +420,7 @@ def install_qwen4_pcp(runner) -> None:
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
     )
-    # Import amd.model before amd.qsa to prevent Core circular import.
+    # Import the model before QSA to avoid a circular import in Core.
     from vllm.models.qwen4_exp.amd import model as _qwen4_model  # noqa: F401
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
     from vllm.models.qwen4_exp.common.qsa_cache import (
@@ -768,7 +768,7 @@ def apply_ple_vocab_to_module(module: ModuleType) -> bool:
 
 def apply_model_construction() -> bool:
     """Patch Qwen4Exp QSA, GDN, PLE, and Mamba state shape constructors."""
-    # Always import amd.model BEFORE amd.qsa to avoid Core's circular import.
+    # Import the model before QSA to avoid a circular import in Core.
     from vllm.model_executor.layers.mamba.gdn import (
         qwen_gdn_linear_attn as gdn_mod,
     )

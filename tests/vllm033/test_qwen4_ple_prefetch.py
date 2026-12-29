@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Unit tests for Qwen4Exp AMD PLE async prefetch stream extension (vLLM 0.33)."""
+"""Unit tests for Qwen4Exp HCU PLE async prefetch stream extension (vLLM 0.33)."""
 
 from __future__ import annotations
 
@@ -159,9 +159,9 @@ def test_gpu_prefetch_and_finalize_matches_sync(monkeypatch: pytest.MonkeyPatch)
         offs = torch.arange(heads, device=input_ids.device, dtype=torch.int64).unsqueeze(0)
         output.copy_((base + offs) % vocab)
 
-    import vllm.models.qwen4_exp.amd.ple_layer as amd_ple_mod
+    import vllm.models.qwen4_exp.amd.ple_layer as core_ple_mod
 
-    monkeypatch.setattr(amd_ple_mod, "ple_ngram_ids", fake_ple_ngram_ids)
+    monkeypatch.setattr(core_ple_mod, "ple_ngram_ids", fake_ple_ngram_ids)
 
     input_ids = torch.tensor([1, 5, 10, 20, 33], dtype=torch.int64, device=device)
     qsl = torch.tensor([0, 5], dtype=torch.int32, device=device)

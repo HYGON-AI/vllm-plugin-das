@@ -81,7 +81,7 @@ MR or copy an existing mechanism just to obtain three MRs.
 
 | ID | 0.25.1 feature / control | Owner and 0.33 disposition | Status / required evidence |
 | --- | --- | --- | --- |
-| H01 | HY4 backbone, iHC, routing and SwiGLU clamp | Reuse Core `vllm/models/hy_v4/{amd,nvidia}` | Source inspected; HCU checkpoint/accuracy pending |
+| H01 | HY4 backbone, iHC, routing and SwiGLU clamp | Reuse Core `vllm/models/hy_v4` | Source inspected; HCU checkpoint/accuracy pending |
 | H02 | MTP3 and inherited quantization | Reuse Core `hy_v4/nvidia/mtp.py`; preserve the checkpoint's actual MTP dtype | Source inspected; HCU loader/drafted/accepted tokens pending |
 | H03 | PCP16 metadata, indexer and cache ownership | Reuse Core `v1/attention/backends/mla/{indexer,flashmla_sparse}.py` | Requires HY4 HCU dispatch/stride/empty-chunk and distributed tests |
 | H04 | Learnable attention sink | Reuse Core wrappers; Adapter restores DTK call ABI through the public backend registry | Component prefill/packed decode/changed-input Graph checks pass on gfx938; distributed/model accuracy pending; DCP excluded |
