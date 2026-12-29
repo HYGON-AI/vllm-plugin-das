@@ -3,7 +3,7 @@
 
 import pytest
 
-from vllm.reasoning import ReasoningParserManager
+from vllm.reasoning import ReasoningParserManager, register_lazy_reasoning_parsers
 from vllm.reasoning.deepseek_r1_reasoning_parser import DeepSeekR1ReasoningParser
 
 from hcu_vllm_das.prompt_reasoning import PromptReasoningParser
@@ -21,10 +21,11 @@ class Tokenizer:
 @pytest.fixture
 def registry(monkeypatch):
     manager = ReasoningParserManager
-    # Keep changes out of other extensions and aliases in this interpreter.
-    monkeypatch.setattr(manager, "reasoning_parsers", dict(manager.reasoning_parsers))
-    monkeypatch.setattr(manager, "lazy_parsers", dict(manager.lazy_parsers))
-    manager.reasoning_parsers.pop("deepseek_r1", None)
+    # Collection can already have activated the Plugin. Rebuild Core's real
+    # aliases in private maps, then restore the caller's maps on teardown.
+    monkeypatch.setattr(manager, "reasoning_parsers", {})
+    monkeypatch.setattr(manager, "lazy_parsers", {})
+    register_lazy_reasoning_parsers()
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     return manager
 

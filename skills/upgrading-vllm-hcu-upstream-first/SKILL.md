@@ -766,7 +766,11 @@ usage against generated IDs. Avoid logging response text. A marker in an
 earlier turn or a closed prompt must not initialize the next response.
 Only specialize the stock unresolved R1 aliases. Keep registered parsers,
 the shared R1 class, extraction and tool parsing untouched. With
-`VLLM_HCU_USE_CUSTOM_OPS=0` keep both aliases unchanged. On upgrade, recheck
+the Plugin already activated during collection, run registration tests
+against private maps rebuilt by Core's `register_lazy_reasoning_parsers()`.
+Verify the original maps and their bindings are unchanged after pytest.
+Run both focused tests and the full portable tier to catch ordering effects.
+With `VLLM_HCU_USE_CUSTOM_OPS=0` keep both aliases unchanged. On upgrade, recheck
 Core's prompt handling and remove the correction when it already counts
 these tokens. Run
 `python -I -m pytest -q tests/vllm036/test_prompt_reasoning_cpu.py tests/vllm036/test_step5_config_cpu.py -k reasoning`
