@@ -275,11 +275,12 @@ def test_ct_head_explicit_wrapped_scheme_has_priority():
     assert config.target_scheme_map["language_model.lm_head"] == "bf16"
 
 
+@pytest.mark.parametrize("has_linear", [True, False])
 @pytest.mark.parametrize("variant", [
-    "decoder", "inherited", "plain", "partial", "ignored", "native",
+    "decoder", "exact", "inherited", "plain", "partial", "mixed", "ignored", "ignored-alias", "native",
     "shared-exact", "shared-regex", "shared-class", "disabled", "multi",
 ])
-def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant):
+def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant, has_linear):
     from hcu_vllm_das import environment
 
     monkeypatch.setattr(environment, "optional_custom_ops_allowed", lambda: variant != "disabled")
@@ -290,17 +291,26 @@ def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant):
         "input_activations": {"type": "int", "num_bits": 8, "strategy": "token", "dynamic": True},
     }
     native = {"format": "int-quantized", "weights": {"type": "int", "num_bits": 8}}
-    quant.target_scheme_map = {"Linear": native}
+    quant.target_scheme_map = {"Linear": native} if has_linear else {}
     quant.ignore = []
     quant.packed_modules_mapping = {}
     prefix = "model.layers.78.mlp.experts"
-    if variant != "plain":
+    if variant in ("exact", "mixed"):
+        for expert in range(2):
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                key = f"model.decoder.mlp.experts.{expert}.{proj}"
+                quant.target_scheme_map[key] = packed
+        if variant == "mixed":
+            quant.target_scheme_map["model.decoder.mlp.experts.1.down_proj"] = native
+    elif variant != "plain":
         rule = r"re:^model\.decoder\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)$"
         if variant == "partial":
             rule = rule.replace(r"\d+", "0")
         quant.target_scheme_map[rule] = packed
     if variant == "ignored":
         quant.ignore = [prefix + ".1.down_proj"]
+    if variant == "ignored-alias":
+        quant.ignore = ["model.decoder.mlp.experts.1.down_proj"]
     if variant == "native":
         quant.target_scheme_map[prefix + ".1.up_proj"] = dict(native)
     if variant == "shared-exact":
@@ -320,7 +330,8 @@ def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant):
         return
     assert draft is not cfg
     assert not hasattr(quant, "_draft_index")
-    layer = type("RoutedExperts", (), {})()
+    monkeypatch.setattr(provider, "RoutedExperts", type("RoutedExperts", (), {}))
+    layer = provider.RoutedExperts()
     layer.moe_config = SimpleNamespace(num_logical_experts=2)
     layer.ckpt_gate_proj_name = "gate_proj"
     layer.ckpt_up_proj_name = "up_proj"
@@ -328,8 +339,14 @@ def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant):
     draft.quant_config._add_fused_moe_to_target_scheme_map()
     assert quant.target_scheme_map == before
     resolve = draft.quant_config._draft_expert_scheme
-    assert resolve(layer, prefix) == (packed if variant in ("decoder", "inherited") else None)
+    expected = packed if variant in ("decoder", "exact", "inherited") else None
+    assert resolve(layer, prefix) == expected
     assert resolve(layer, prefix.replace("78", "77")) is None
+    # Exercise the actual CT method selection before constructing a device kernel.
+    monkeypatch.setattr(provider, "channel_moe_method", lambda scheme, moe, name: scheme)
+    monkeypatch.setattr(provider.CompressedTensorsConfig, "get_quant_method", lambda *args: None)
+    assert draft.quant_config.get_quant_method(layer, prefix) == expected
+    assert quant.target_scheme_map == before
 
 
 @pytest.mark.parametrize("backend", ["deepep_high_throughput", "deepep_low_latency", "deepep_auto",

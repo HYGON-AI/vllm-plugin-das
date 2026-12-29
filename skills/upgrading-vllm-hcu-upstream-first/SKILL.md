@@ -50,6 +50,11 @@ the master switch, default graph and long prompts on the installed packages.
   name to distinguish explicit expert rules from an inferred class fallback.
   Test exact, regex and class targets sharing the same scheme object as
   `Linear`, including a draft copied after Core added the class fallback.
+  Also test a GLM MTP draft without a global `Linear` target. If Core finds
+  no native target, require the same packed W4A8 scheme on every decoder
+  gate, up and down projection. Cover exact and regex aliases, a missing
+  expert, mixed schemes and ignored paths on both sides. Check method
+  selection with `python -m pytest -q tests/vllm036/test_channel_w4a8.py -k single_mtp_decoder`.
 - For a BF16 Core indexer without a native scale, verify the INT8 row pairs
   before grouping by child. Exercise scale-first, weight-first, intervening
   modules and reload. Compare dequantized values against a high precision

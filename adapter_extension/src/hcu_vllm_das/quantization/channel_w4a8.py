@@ -205,8 +205,7 @@ class ChannelW4A8Config(CompressedTensorsConfig):
         index = getattr(self, "_draft_index", None)
         if index is None or not ("." + prefix).endswith(f".model.layers.{index}.mlp.experts"):
             return None
-        if not getattr(self, "_experts_from_linear", False):
-            return None
+        inferred = getattr(self, "_experts_from_linear", False)
         projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
                        layer.ckpt_down_proj_name)
         first = None
@@ -220,7 +219,10 @@ class ChannelW4A8Config(CompressedTensorsConfig):
                     layer_name=name, module=layer, targets=self.target_scheme_map.keys(),
                     fused_mapping=self.packed_modules_mapping,
                 )
-                if target != "RoutedExperts":
+                # Without a global Linear rule, Core may have no match at the
+                # native path. Only that case and its inferred class fallback
+                # may use the checkpoint's single-decoder alias.
+                if target is not None and not (target == "RoutedExperts" and inferred):
                     return None
                 alias = self.get_scheme_dict(layer, f"model.decoder.mlp.experts.{suffix}")
                 if not _channel_int4(alias) or (first is not None and alias != first):
