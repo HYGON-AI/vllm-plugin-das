@@ -42,7 +42,8 @@ def device_bdf(index):
     try:
         api=ctypes.CDLL('/opt/dtk/lib/libamdhip64.so').hipDeviceGetPCIBusId
     except OSError as exc:
-        detail = (exc.strerror or str(exc)).replace("amdhip64", "HIP runtime")
+        detail = (exc.strerror or str(exc)).replace("libamdhip64.so", "HIP runtime")
+        detail = detail.replace("amdhip64", "HIP runtime")
         if exc.errno is None:
             raise OSError(detail) from None
         raise OSError(exc.errno, detail) from None
