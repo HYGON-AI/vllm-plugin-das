@@ -306,3 +306,27 @@ nine shuffled rounds of 32 graph replays per mode. The service table is unchange
 The row counts are hypotheses for full batches with no padding or DP imbalance.
 Verify the actual lookup and stage shapes in a service profile before promoting
 a mode. Synthetic timings cannot establish customer throughput or accuracy.
+
+## Test stable expert routing on gfx938
+
+Only stage this experiment from the pinned four-card D source prepared above.
+The original architecture check excludes gfx938. The trial reuses the original
+sigmoid and Top-16 code for 64-CU gfx938 TP4 or TP2 DP2, AITER, no EP, no EPLB,
+DFly and local replay. The environment switches still apply. It leaves the
+original plugin tree unchanged. Use one isolated device for the probe.
+
+```bash
+python3 -B stage_gate.py "$WORK/tp_src" "$WORK/tp_gate"
+HIP_VISIBLE_DEVICES="$DEVICE" PYTHONPATH="$WORK/tp_gate" VLLM_PLUGINS=hcu_adapter \
+ HCU_ADAPTER_HOST=vllm VLLM_USE_V2_MODEL_RUNNER=1 OMP_NUM_THREADS=1 \
+ TRITON_CACHE_DIR="$WORK/gate_triton" TORCHINDUCTOR_CACHE_DIR="$WORK/gate_inductor" \
+ python3 -Bu verify_gate.py
+```
+
+The probe measures isolated graph latency and reports differences in expert
+sets and slot order. It requires the stable reference and the staged gate to
+agree on expert IDs and checks the new weights at rtol 2e-6 and atol 2e-7.
+Repeated inputs must return identical results after intervening updates.
+Check the loaded module path, capture and real dispatch on the service before
+attributing any change to this gate. A successful probe alone does not
+establish model accuracy or explain differences between generated sequences.
