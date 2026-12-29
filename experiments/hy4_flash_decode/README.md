@@ -764,3 +764,23 @@ a fresh run path, reserve eight devices and append --start. Confirm the iHC
 and SWA capture messages for all eight workers and repeat model-level
 checks. Compare the TP8 baseline at the same client concurrency before
 comparing per-device TPM to TP4.
+
+### Bound IndexPool scoring by the complete request budget
+
+The scorer normally uses the model limit during FULL graph replay. This
+isolated TP4 DFly3 trial keeps APC and the 327680-token upper limit.
+It adds a middle scoring width for text requests whose largest prompt plus
+generation limit and draft lookahead fit 131072 tokens. Unknown budgets,
+larger requests and dummy batches use the wide bank. Core still controls
+graph dispatch. Independent memory pools can reduce available KV capacity.
+
+```bash
+python3 -B verify_score_bank.py "$WORK/tp_window30/hcu_vllm_das/models/hy_v4_flash"
+python3 -B stage_score_bank.py "$WORK/tp_window30" "$WORK/tp_score30"
+```
+
+Use the TP4 window recipe with a fresh run path and tp_score30 as source.
+Check each rank for HY4 decode IndexPool bank=middle during 256K decode
+and bank=wide during 1M decode. Inspect actual request_limit in the logs.
+Repeat both cached and cold greedy probes. The CPU test uses synthetic
+graph managers and checks boundary selection only.
