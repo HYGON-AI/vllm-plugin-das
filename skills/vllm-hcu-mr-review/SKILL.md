@@ -21,6 +21,10 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
   完成后改为 `--rank 7` 再测。短答正确且返回后长流仍有有效输出，两次快照
   都要覆盖八个空闲引擎，只有指定 rank 分别新增一次 stop 和一次 length。
   逐项核对实际通信后端和图回放。捕获时两种布局都被接纳，不能证明运行时发生切换。
+- HCU 稀疏 MLA 优先核对 `FLASHMLA_SPARSE`。GLM-5.3 Channel W4A8 同时检查
+  `--kv-cache-dtype fp8_ds_mla`，对照 cookbook 中匹配的权重、版本、卡型与拓扑。
+  核验 P、D 各自的主干、MTP 草稿层表和 KV 布局。自动选择的
+  `ROCM_AITER_MLA_SPARSE` 只记对照，不得作为目标组合的通过证据。
 - GLM 图文分层核对渲染、视觉塔、首层输入和最终答案。按占位位置对照图像嵌入、
   检查点文本嵌入和三轴 MRoPE。诊断钩子仅用于关闭前缀缓存的 eager 对照。
   即使输入逐元素一致，仍需移除钩子，按原提示在默认图上分尺寸验收。
