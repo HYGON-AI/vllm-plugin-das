@@ -63,7 +63,7 @@ def test_qwen4_forward_aot_closure(monkeypatch, tmp_path, order):
         if hook == "dmtp":
             qwen4_aux._install_model()
         else:
-            assert qwen4_ple_prefetch._patch_amd_model(module)
+            assert qwen4_ple_prefetch._patch_core_model(module)
     AOTCompilePickler({}, io.BytesIO()).dump(Model.forward.__closure__)
     model = Model()
     assert model.forward(2, 3) == 5

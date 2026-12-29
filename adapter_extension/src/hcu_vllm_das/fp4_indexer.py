@@ -194,7 +194,7 @@ class _Fp4CommonAttention(common.DeepseekV4Attention):
 
 
 class Fp4Attention(rocm.DeepseekV41ROCMAiterMLAAttention, _Fp4CommonAttention):
-    # MRO routes native AMD super().__init__ to our private common constructor;
+    # MRO routes native super().__init__ to our private common constructor;
     # Its post-init, attention/forward and loading stay native.
     def __init__(self, *args, **kwargs):
         from .environment import _flag
@@ -269,7 +269,7 @@ class Fp4Attention(rocm.DeepseekV41ROCMAiterMLAAttention, _Fp4CommonAttention):
 class Fp4PcpAttention(HcuV41PcpAttention, _Fp4CommonAttention):
     """Native PCP preparation plus the FP4 private common constructor.
 
-    MRO keeps the AMD post-init and PCP local-row/empty-rank handling. Only
+    MRO keeps the upstream post-init and PCP local-row/empty-rank handling. Only
     the index cache and indexer change; collectives and source-layer sharing
     remain in the unmodified common forward.
     """

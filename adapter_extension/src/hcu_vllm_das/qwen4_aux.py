@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen4Exp AMD auxiliary taps for vLLM 0.33 (vllm-project/vllm#72364).
+"""Qwen4Exp HCU auxiliary taps for vLLM 0.33 (vllm-project/vllm#72364).
 
 Keep the 0.33 decoder and its lazy HC combine for all uncaptured blocks.
 Only selected hc_mix blocks need to expose an additional return value.

@@ -35,7 +35,7 @@ python -m pip install --no-deps --no-index --force-reinstall "$run"/dist/*.whl
 
 实测使用 12 个 BF16 投影形状，见 [hc.csv](hc.csv)。[selected.csv](selected.csv) 记录每个形状在独立探针中实际命中的内核。3 个形状存在 BF16 舍入差异。进程内匹配形状的其他算子也可能受影响。不要全局替换系统库。
 
-已有实验包时，进入解压目录执行 `bash prepare.sh`，将生成的 `library_gpu5` 绝对路径传给启动脚本。没有现成配置时，可以用 DTK 自带的调优工具和 dcu-infer-pilot 重新搜索。先将 `PILOT` 设为 dcu-infer-pilot 的本地路径。以下用空闲的 0 号卡举例。
+已有实验包时，进入解压目录执行 `bash prepare.sh`，将生成的 `library_gpu5` 绝对路径传给启动脚本。没有现成配置时，可以用 DTK 自带的调优工具和推理性能分析工具重新搜索。先将 `PILOT` 设为该分析工具的本地路径。以下用空闲的 0 号卡举例。
 
 ```bash
 gpu=0
