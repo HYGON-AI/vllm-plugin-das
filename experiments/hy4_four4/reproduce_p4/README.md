@@ -230,3 +230,14 @@ python3 -B audit_stalls.py "$SERVER_LOG" "$TRACE_DIR"/*rank*.gz --year 2026 --bu
 ```bash
 HIP_VISIBLE_DEVICES="$FREE_DEVICE" OMP_NUM_THREADS=1 python3 -Bu probe_head_chunks.py > head_chunks.jsonl
 ```
+
+### 检查 iHC 对行数的重复编译
+
+在独立 gfx938 设备上运行，使用新建缓存目录。SRC 指向 prepare.py 生成的 combo34 或 t34 源码根目录。
+
+```bash
+TRITON_CACHE_DIR="$(mktemp -d)" HIP_VISIBLE_DEVICES="$GPU" python3 -B probe_ihc_rows.py \
+  "$SRC/hcu_vllm_das/models/hy_v4_flash/ihc_pre_norm_gfx938.py" --gpu
+```
+
+去掉 --gpu 只检查源码哈希和两组 Python 源码的语法。GPU 模式对 11 种行数验证两个 stage1 内核，保持分块参数一致，比较输出字节、末行保护区与 Triton 编译键数量。该实验不修改服务端的代码或缓存，不能用来推算端到端吞吐。
