@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Isolate the AMD iHC chain on the pinned TP4 HY4 Flash base."""
+"""Isolate the AMD iHC chain on the pinned TP4 or TP8 HY4 Flash base."""
 
 import argparse
 import hashlib
@@ -90,7 +90,20 @@ def check(root, pins):
             raise ValueError(f"Requalify {p}")
 
 
-def rewrite(model, backend):
+TP8_PINS = {
+    "hy4_n192.py": "59f9574c5cdd8dff34e057073f999271c5a3a86d4c4eae35fa05a38e77ef4358",
+    "aiter_w4a8_moe.py": "838d3cc656a304d88f5c93c9efa73f89d6e9a6a081e63c2b5f2c5f645067210e",
+    "fused_routing.py": "4240c5937008fa51e5610587da86de573934bfb0840b0f92714394152d59b413",
+    "quantization.py": "31ffc323abbbfa983372b686baba19ac02849719d1580d9fb314506821a335cb",
+}
+
+
+def rewrite(model, backend, tp=4):
+    if tp not in (4, 8):
+        raise ValueError("Unsupported TP")
+    chain = CHAIN.replace("(4, 1, 1, 1, 1)", f"({tp}, 1, 1, 1, 1)").replace(
+        "TP4", f"TP{tp}"
+    )
     anchor = "\n\n# The pinned Core HYV4 backbone"
     device = (
         'and torch.cuda.get_device_properties().gcnArchName.split(":")[0] == "gfx936"):'
@@ -98,7 +111,7 @@ def rewrite(model, backend):
     if model.count(anchor) != 1 or backend.count(device) != 1:
         raise ValueError("Unexpected Flash source")
     model = model.replace(anchor, FORWARD + anchor)
-    backend = backend.replace(device, device.replace("gfx936", "gfx938")) + CHAIN
+    backend = backend.replace(device, device.replace("gfx936", "gfx938")) + chain
     compile(model, "model.py", "exec")
     compile(backend, "flash_ihc_backend.py", "exec")
     return model, backend
@@ -132,13 +145,17 @@ rounded_chain = bind_constructor(triton_ihc_post_pre_rms_norm, {
     return script
 
 
-def stage(src, dst, core):
+def stage(src, dst, core, tp=4):
     src, dst = src.resolve(strict=True), dst.resolve()
     if dst.exists() or src in dst.parents:
         raise ValueError("Fresh independent output required")
     check(core.resolve(strict=True), CORE)
     check(src / ROOT, PINS)
-    model, backend = rewrite(*((src / ROOT / f).read_text() for f in PINS))
+    if tp == 8:
+        from stage_small import DIGESTS, TABLE
+
+        check(src / ROOT, {**TP8_PINS, TABLE: DIGESTS[192]})
+    model, backend = rewrite(*((src / ROOT / f).read_text() for f in PINS), tp=tp)
     rms = rms_chain((core / "amd/triton_ihc.py").read_text())
     shutil.copytree(
         src, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
@@ -160,5 +177,6 @@ if __name__ == "__main__":
         type=Path,
         default=Path("/usr/local/lib/python3.12/site-packages/vllm/models/hy_v4"),
     )
+    parser.add_argument("--tp", type=int, choices=(4, 8), default=4)
     a = parser.parse_args()
-    stage(a.src, a.dst, a.core)
+    stage(a.src, a.dst, a.core, a.tp)

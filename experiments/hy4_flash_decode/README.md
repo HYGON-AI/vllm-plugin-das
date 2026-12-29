@@ -742,3 +742,25 @@ and the output of the last layer in the original residual representation.
 The expected graph has 42 MLP-entry chains plus 37 attention-entry chains.
 Inspect all four ranks and compare warm and cold generations separately.
 Numerical tolerance in the probe does not establish model accuracy.
+
+### Matched TP8 iHC and window probe
+
+Start with the isolated TP8 tree from stage_small.py and its pinned N192
+selector table. The default iHC build remains TP4 only. The alternate
+build enforces TP8 at runtime and checks the selector, quantization, routing,
+expert implementation and table before writing an independent tree.
+
+```bash
+python3 -B stage_ihc.py "$WORK/tp8stage30" "$WORK/tp8ihc30" --tp 8
+python3 -B stage_window.py "$WORK/tp8ihc30" "$WORK/tp8window30"
+python3 -B candidate.py --src "$WORK/tp8window30" --run "$WORK/check8" \
+  --model "$MODEL" --tokenizer "$TOKENIZER" --tp 8 --dp 1 \
+  --devices 0,1,2,3,4,5,6,7 --port 32750 --budget 512 --fraction .84 \
+  --draft-sample probabilistic --drafts 3
+```
+
+This checks configuration without starting a server. For a timed run choose
+a fresh run path, reserve eight devices and append --start. Confirm the iHC
+and SWA capture messages for all eight workers and repeat model-level
+checks. Compare the TP8 baseline at the same client concurrency before
+comparing per-device TPM to TP4.

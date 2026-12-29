@@ -53,6 +53,16 @@ class TestIhc(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rewrite(*pair)
 
+    def test_tp_scope(self):
+        self.assertEqual(rewrite(MODEL, BACKEND), rewrite(MODEL, BACKEND, 4))
+        for tp, other in ((4, 8), (8, 4)):
+            _, backend = rewrite(MODEL, BACKEND, tp)
+            self.assertIn(f"== ({tp}, 1, 1, 1, 1)", backend)
+            self.assertNotIn(f"== ({other}, 1, 1, 1, 1)", backend)
+            self.assertIn(f"TP{tp} D iHC chain selected", backend)
+        with self.assertRaises(ValueError):
+            rewrite(MODEL, BACKEND, 2)
+
     def test_affine_cast_order(self):
         text = """@triton.jit
 def _ihc_post_pre_rms_norm_stage2():
