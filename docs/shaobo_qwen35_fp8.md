@@ -106,3 +106,84 @@ with the additional switch off and on. Run profiling separately.
 To roll back only the additional kernels, unset
 `VLLM_HCU_SHAOBO_QWEN35_TUNED` and restart the worker. Unset both runtime
 switches to disable the entire Shaobo path.
+
+## Optional segmented FP8 attention on gfx946
+
+Build the plugin with `VLLM_HCU_BUILD_SHAOBO_QWEN35_FP8=1` for gfx946 and install
+the resulting wheel with the matching vLLM and DTK versions. The two HIP
+libraries belong to the tuned plugin. The attention kernels ship as Python
+modules and are JIT-compiled by Triton. No flash-attn library replacement is
+required. Start the worker with the existing tuned settings plus this opt-in.
+
+```bash
+export VLLM_HCU_SHAOBO_QWEN35_FP8=1
+export VLLM_HCU_SHAOBO_QWEN35_TUNED=1
+export VLLM_HCU_Q27_FP8_SEGMENT=mixed
+```
+
+Use `1` to select the fixed short-query configurations only. The `mixed`
+setting additionally splits an eligible eager batch when a supported group of
+four-token requests is contiguous at one end of the batch. The longer segment
+uses the existing tuned BF16-query kernel. The plan uses CPU sequence offsets
+and is disabled during graph capture. The new short-query kernel uses FP8
+Q/K/V, FP32 partial results and BF16 output. Its dispatch table is keyed by
+the batch size seen by the kernel and the maximum query length. Graph padding
+and draft steps can make the kernel batch differ from client concurrency.
+
+This path requires a scoped 27B worker, 96 CU, 24 Q heads, four KV heads,
+head dimension 256, 128-token HND pages and scalar descales. Unsupported
+layouts, sizes, masks or modes use the previous varlen implementation.
+Unset `VLLM_HCU_Q27_FP8_SEGMENT` and restart to restore the prior routing.
+A `Q27 FP8 segment dispatch` log only records a candidate. Look for
+`short` or `mixed` to check selection. These records include graph capture
+and are deduplicated. Use a separate trace to count graph replays.
+
+```bash
+python3 -m pytest -q tests/model_executor/test_shaobo_q27_fp8.py
+```
+
+### Optional Lt compatibility table
+
+On the pinned gfx946 DTK build, set `VLLM_HCU_Q27_LT_COMPAT=1` before
+worker startup to bypass tuned Lt index 26634. This is a separate
+opt-in for the bound 27B projection layers. It does not catch device faults
+or change global BLAS behavior. Unset the flag and restart to restore the
+original table. The compatibility table selects 26577 for 256 rows, 26633 for
+K=17408 and 26592 for the remaining affected shapes. Existing tail kernels
+and index 26655 are unchanged. Keep this setting identical on both sides of an attention
+comparison and report it with the measurements.
+
+### Opt in to native FP8 attention for the other shapes
+
+With the segment path enabled, `VLLM_HCU_Q27_FP8_NATIVE=1` lets the scoped
+27B backend call flash-attn for eligible shapes outside the segment table.
+The default keeps the previous varlen path. This requires the native FP8
+prefix prefill and decode entry points, a scalar descale for each of Q, K and
+V, and interleaved HND pages. A dense view of each cache and a doubled page
+index preserve the underlying KV storage. Unsupported configurations use the
+prior implementation. An exception after a kernel launch propagates.
+
+The native implementation has known small numerical differences on the
+53-case validation suite. Qualify it for the workload before enabling this
+option. A `Q27 FP8 segment native` log records a completed Python call, which
+can happen during graph capture. It does not count replays. This option
+does not change barrier state or trigger any device recovery operation.
+
+### Optional full-vocabulary probabilistic MTP head
+
+On the integrated gfx946 27B TP1 path, enable
+`VLLM_HCU_Q27_DRAFT_FP8=1` at startup and pass
+`--speculative-config '{"method":"mtp","num_speculative_tokens":3,"draft_sample_method":"probabilistic","rejection_sample_method":"block"}'`.
+The draft uses a separate row-scaled E4M3 copy of the shared LM head
+(roughly 1.19 GiB extra), per-token scaling and a 1.125 logit gain.
+Gumbel sampling and rejection use the same pre-temperature draft logits.
+All 248320 rows remain available. The target projection stays BF16.
+Use static weights. Rebuild the worker after a weight change.
+
+Look for `Q27 MTP full-vocabulary FP8 draft head` at binding and
+`shaobo-dispatch mtp-fp8-proposal` at dispatch. Incompatible cache layouts,
+unsupported batch sizes or an incompatible head keep the original sampler.
+To restore the previous configuration, unset the flag, restore
+`--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`
+and restart the service. A matching greedy HumanEval run does not imply
+identical stochastic responses or establish long-running stability.

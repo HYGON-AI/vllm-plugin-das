@@ -198,6 +198,14 @@ def packed_forward(layer, stock, tuned=None):
         torch.ops.vllm.qwen_gdn_attention_core(
             qkv, b, a, result, layer_name=gdn._encode_layer_name(layer.prefix)
         )
+        if getattr(tuned, "INTEGRATED", False):
+            from .tuned.fusions import project_gdn
+            from .binding import _hit
+
+            projected = project_gdn(layer, result, z)
+            if projected is not None:
+                _hit(f"strided-gdn {rows}")
+                return projected
         return layer._output_projection(result, z.reshape(rows, 48, 128))
 
     return forward
