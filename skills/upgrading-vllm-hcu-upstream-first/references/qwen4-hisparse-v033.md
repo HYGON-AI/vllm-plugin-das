@@ -1,6 +1,6 @@
 # Qwen4 QSA host-backed decode on gfx936
 
-Use the Plugin's opt-in route with the v0.33 AMD Qwen4Exp implementation.
+Use the Plugin's opt-in route with the v0.33 upstream Qwen4Exp implementation.
 Keep the model loader, hybrid block tables, prefix ownership, GDN state and
 compressed QSA index on Core's existing path. Adapter supplies the residency
 resolver and compact gather. The FlashAttention FP8 reader consumes physical
