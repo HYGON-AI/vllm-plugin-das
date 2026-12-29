@@ -28,8 +28,8 @@ linear method to accept prequantized inputs.
 
 Both MLP adapters forward positional and keyword arguments to an existing
 wrapper, including arguments supplied by a PyTorch pre-hook. This also
-applies when GELU fusion is disabled. For other modules, use `functools.wraps`
-for preinstalled decorators or install plain replacements after the patches.
+applies when GELU fusion is disabled. The vision adapters preserve plain
+forward replacements as well as decorators using `functools.wraps`.
 Install customizations before compilation or graph capture. If a binding
 changes later, start a fresh worker to rebuild compiled graphs and captures.
 Calling `torch.compile` again can reuse a graph with the old method binding.

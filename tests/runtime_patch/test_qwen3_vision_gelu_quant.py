@@ -255,6 +255,30 @@ def vision_mlp(monkeypatch):
     return mlp, x, calls
 
 
+@pytest.mark.parametrize("target", ["act_fn", "linear_fc2"])
+def test_plain_child_proxy_before_gelu(monkeypatch, vision_mlp, target):
+    mlp, x, calls = vision_mlp
+    owner = type(getattr(mlp, target))
+    original = owner.forward
+
+    def proxy(self, value):
+        calls.append(target)
+        return original(self, value) + 7
+
+    class MLP:
+        linear_fc1, act_fn, linear_fc2 = mlp.linear_fc1, mlp.act_fn, mlp.linear_fc2
+
+        def forward(self, x):
+            return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
+
+    monkeypatch.setattr(owner, "forward", proxy)
+    module = ModuleType(patch.TARGET_MODULE)
+    module.Qwen3_VisionMLP = MLP
+    patch.apply_to_module(module)
+    assert torch.equal(MLP().forward(x.zero_()), torch.full_like(x, 10))
+    assert calls == [target]
+
+
 def test_real_module_hooks_modify_fallback_outputs(vision_mlp):
     mlp, x, calls = vision_mlp
     mlp.act_fn.register_forward_pre_hook(

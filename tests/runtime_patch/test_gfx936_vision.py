@@ -412,6 +412,24 @@ def test_block_wrapper_before_gfx936(monkeypatch, unpatched_vision_block, wrappe
     assert calls == ["wrapper" if wrapper else "pack"]
 
 
+@pytest.mark.parametrize("target", ["norm2", "act_fn", "linear_fc1", "linear_fc2"])
+def test_plain_child_proxy_before_install(monkeypatch, unpatched_vision_block, target):
+    block, kernels, hooks = unpatched_vision_block
+    layer = block.norm2 if target == "norm2" else getattr(block.mlp, target)
+    original = type(layer).forward
+
+    def proxy(self, x):
+        return original(self, x) + (7 if self is layer else 0)
+
+    if target == "norm2":
+        block.mlp.linear_fc1.skip_bias_add = True
+    monkeypatch.setattr(type(layer), "forward", proxy)
+    monkeypatch.setattr(kernels, "norm_add_quant", lambda *a: pytest.fail("bypassed child proxy"))
+    hooks.install_vision(block)
+    x = torch.zeros(1344, 1, 1152, dtype=torch.bfloat16)
+    assert torch.all(block(x, None, None, None, None, None) == 7)
+
+
 def test_restored_mlp_proxy_keeps_control(monkeypatch, unpatched_vision_block):
     block, kernels, hooks = unpatched_vision_block
     cls = type(block.mlp)

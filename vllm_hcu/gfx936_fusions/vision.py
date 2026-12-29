@@ -4,7 +4,6 @@ import ast
 import contextvars
 import functools
 import importlib
-import inspect
 
 import torch
 
@@ -104,9 +103,9 @@ class Vision:
 
     def _record_forwards(self, *layers):
         for layer in layers:
-            forward = getattr(type(layer), "forward", None)
-            if callable(forward):
-                self._forwards[type(layer)] = inspect.unwrap(forward)
+            forward = declared_forward(type(layer), inherited=True)
+            if forward is not None:
+                self._forwards[type(layer)] = forward
 
     def _requires_module_call(self, *layers):
         # A fallback from the strided-RoPE or GELU patch can still enter

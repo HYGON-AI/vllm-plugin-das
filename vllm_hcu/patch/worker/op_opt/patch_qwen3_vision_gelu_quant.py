@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import functools
-import inspect
 import os
 from types import ModuleType
 
@@ -40,9 +39,9 @@ def _record_forwards(mlp_cls):
     # Compare against the unwrapped functions, but never call them directly.
     # A pre-existing decorator must keep control of its module.
     setattr(mlp_cls, _INSTALLED_FORWARD, declared_forward(mlp_cls))
-    mlp_cls._vllm_hcu_vision_fc1_forward = inspect.unwrap(ColumnParallelLinear.forward)
-    mlp_cls._vllm_hcu_vision_act_forward = inspect.unwrap(torch.nn.GELU.forward)
-    mlp_cls._vllm_hcu_vision_fc2_forward = inspect.unwrap(RowParallelLinear.forward)
+    mlp_cls._vllm_hcu_vision_fc1_forward = declared_forward(ColumnParallelLinear)
+    mlp_cls._vllm_hcu_vision_act_forward = declared_forward(torch.nn.GELU)
+    mlp_cls._vllm_hcu_vision_fc2_forward = declared_forward(RowParallelLinear)
 
 
 def _has_activation_or_fc2_override(mlp):

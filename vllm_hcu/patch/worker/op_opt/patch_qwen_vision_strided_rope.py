@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import functools
-import inspect
 import os
 from types import ModuleType
 
@@ -14,6 +13,7 @@ from vllm.logger import init_logger
 
 from ._common import (
     already_applied,
+    declared_forward,
     load_exact_module,
     passthrough_forward,
     require_class,
@@ -161,9 +161,9 @@ def apply_to_module(module: ModuleType) -> bool:
         from vllm_hcu.ops.vision_strided_rotary import vision_strided_rotary
 
         # QKV and the output projection can share the MLP's linear forwards.
-        cls._vllm_hcu_vision_qkv_forward = inspect.unwrap(QKVParallelLinear.forward)
+        cls._vllm_hcu_vision_qkv_forward = declared_forward(QKVParallelLinear, inherited=True)
         record_rotary_dispatch(cls)
-        cls._vllm_hcu_vision_proj_forward = inspect.unwrap(RowParallelLinear.forward)
+        cls._vllm_hcu_vision_proj_forward = declared_forward(RowParallelLinear)
     bias_enabled = os.environ.get("VLLM_HCU_VISION_BIAS_ROTARY", "0").lower() in (
         "1",
         "true",

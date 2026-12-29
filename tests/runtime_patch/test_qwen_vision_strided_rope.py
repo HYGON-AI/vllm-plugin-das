@@ -41,6 +41,8 @@ def _stub_rotary(monkeypatch):
         "rope_dispatch",
         "rope_hook",
         "qkv_hook",
+        "qkv_proxy",
+        "dispatcher_proxy",
         "batch",
         "dtype",
         "cos_none",
@@ -79,6 +81,12 @@ def test_strict_guard_preserves_unqualified_paths(monkeypatch, unsupported):
         rope._forward_hooks[1] = object()
     if unsupported == "qkv_hook":
         qkv._forward_hooks[1] = object()
+    if unsupported in ("qkv_proxy", "dispatcher_proxy"):
+        from vllm.model_executor.custom_op import CustomOp
+
+        owner = QKVParallelLinear if unsupported == "qkv_proxy" else CustomOp
+        original = owner.forward
+        monkeypatch.setattr(owner, "forward", lambda *a, **kw: original(*a, **kw) + 7)
     calls = []
 
     class Attention(SimpleNamespace):
@@ -295,15 +303,35 @@ def test_compiled_guard_preserves_rotary_dispatch(monkeypatch, rotary_inputs, di
     torch.testing.assert_close(compiled(value), select(value))
 
 
+@pytest.fixture
+def rotary_calls(monkeypatch, rotary_inputs):
+    """Stub device math while keeping the actual linear and CustomOp forwards."""
+    from vllm.model_executor.custom_op import CustomOp
+    from vllm.model_executor.layers.rotary_embedding import common
+
+    class Rotary(CustomOp):
+        def forward_hip(self, *args):
+            return self.compute(*args)
+
+    monkeypatch.setattr(common, "ApplyRotaryEmb", Rotary)
+    qkv, proj, original, x, cos, sin = rotary_inputs
+    rope = object.__new__(Rotary)
+    torch.nn.Module.__init__(rope)
+    rope.is_neox_style, rope.enable_fp32_compute = True, False
+    rope.apply_rotary_emb_flash_attn = original.apply_rotary_emb_flash_attn
+    rope._forward_method = rope.forward_hip
+    qkv.gather_output, qkv.return_bias, qkv.skip_bias_add, qkv.bias = False, True, False, None
+    proj.tp_rank, proj.input_is_parallel, proj.reduce_results = 0, True, False
+    return qkv, proj, rope, x, cos, sin
+
+
 @pytest.mark.parametrize("target", ["qkv", "apply_rotary_emb", "proj"])
 @pytest.mark.parametrize("scope", ["instance", "class"])
-def test_inner_forward_override_and_removal(monkeypatch, rotary_inputs, target, scope):
-    from vllm.model_executor.custom_op import CustomOp
-
+def test_inner_forward_override_and_removal(monkeypatch, rotary_calls, target, scope):
     from vllm_hcu.ops import vision_bias_residual, vision_bias_rotary
     from vllm_hcu.platforms import envs as henvs
 
-    qkv, proj, rope, x, cos, sin = rotary_inputs
+    qkv, proj, rope, x, cos, sin = rotary_calls
     monkeypatch.setenv("VLLM_HCU_VISION_BIAS_ROTARY", "1")
     monkeypatch.setenv("VLLM_HCU_VISION_BIAS_ROTARY_AUDIT", "0")
     monkeypatch.setattr(henvs, "custom_quantization_gemm_enabled", lambda: True)
@@ -315,12 +343,9 @@ def test_inner_forward_override_and_removal(monkeypatch, rotary_inputs, target, 
         layer.return_bias, layer.skip_bias_add = True, False
         layer.bias = torch.zeros(width, dtype=x.dtype)
         layer.quant_method = method()
-    qkv.gather_output = False
     qkv.quant_method.apply = lambda layer, x, bias: x.repeat(1, 1, 3)
     proj.quant_method.apply = lambda layer, x, bias: x
-    monkeypatch.setattr(type(qkv), "forward", lambda self, x: (x.repeat(1, 1, 3), None))
-    monkeypatch.setattr(type(proj), "forward", lambda self, x: (x, None))
-    monkeypatch.setattr(CustomOp, "forward", lambda self, x, cos, sin: x)
+    rope.compute = lambda x, cos, sin: x
     calls = []
 
     def rotate(packed, *_):
@@ -380,13 +405,11 @@ def test_inner_forward_override_and_removal(monkeypatch, rotary_inputs, target, 
 @pytest.mark.parametrize("target_name", ["qkv", "apply_rotary_emb"])
 @pytest.mark.parametrize("hook_kind", ["pre", "forward", "observer"])
 def test_global_hooks_keep_original_qkv_and_rotary_calls(
-    monkeypatch, rotary_inputs, bias_rotary, target_name, hook_kind
+    monkeypatch, rotary_calls, bias_rotary, target_name, hook_kind
 ):
-    from vllm.model_executor.custom_op import CustomOp
-
     from vllm_hcu.ops import vision_bias_rotary as bias_op
 
-    qkv, projection, rope, x, cos, sin = rotary_inputs
+    qkv, projection, rope, x, cos, sin = rotary_calls
     monkeypatch.setenv("VLLM_HCU_VISION_BIAS_ROTARY", "1" if bias_rotary else "0")
 
     def forbidden(*args, **kwargs):
@@ -395,9 +418,8 @@ def test_global_hooks_keep_original_qkv_and_rotary_calls(
     monkeypatch.setattr(rotary_op, "vision_strided_rotary", forbidden)
     monkeypatch.setattr(bias_op, "vision_bias_rotary", forbidden)
     monkeypatch.setattr(patch, "_supports_bias_projection", lambda *_: True)
-    monkeypatch.setattr(type(qkv), "forward", lambda self, value: (value + 1, None))
-    monkeypatch.setattr(CustomOp, "forward", lambda self, q, k, cos, sin: (q * 2, k + 3))
-    qkv.quant_method = SimpleNamespace(apply=forbidden)
+    qkv.quant_method = SimpleNamespace(apply=lambda layer, value, bias: value + 1)
+    rope.compute = lambda q, k, cos, sin: (q * 2, k + 3)
 
     class Attention:
         def __init__(self):

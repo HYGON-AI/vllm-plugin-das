@@ -7,6 +7,8 @@ from types import MethodType
 
 import torch
 
+from ._common import declared_forward
+
 
 def record_rotary_dispatch(attention_cls):
     # Whichever provider installs first owns the snapshot. A second install
@@ -22,7 +24,7 @@ def record_rotary_dispatch(attention_cls):
         hip = None
     # ApplyRotaryEmb normally inherits the dispatcher from CustomOp.
     attention_cls._vllm_hcu_vision_rotary_dispatch = (
-        ApplyRotaryEmb, inspect.unwrap(CustomOp.forward), hip,
+        ApplyRotaryEmb, declared_forward(CustomOp), hip,
     )
 
 

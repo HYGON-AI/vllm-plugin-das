@@ -16,9 +16,13 @@ class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""
 
 
-def declared_forward(cls):
-    """Find the class's own forward, excluding unmarked plugin replacements."""
-    fn = inspect.unwrap(getattr(cls, "forward", None))
+def declared_forward(cls, *, inherited=False):
+    """Identify the declared method without looking past a plugin override."""
+    if inherited:
+        # QKVParallelLinear inherits ColumnParallelLinear.forward. A proxy on
+        # the subclass must stop the search before that parent declaration.
+        cls = next((base for base in cls.__mro__ if "forward" in vars(base)), cls)
+    fn = inspect.unwrap(vars(cls).get("forward"))
     if (inspect.isfunction(fn) and fn.__module__ == cls.__module__
             and fn.__qualname__ == f"{cls.__qualname__}.forward"):
         return fn

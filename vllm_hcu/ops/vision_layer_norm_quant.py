@@ -1,15 +1,16 @@
 """Exact gfx936 BF16 LayerNorm and dynamic symmetric INT8 operands."""
 from functools import cache
 import ctypes
-import inspect
 import os
 from pathlib import Path
 
 import torch
 from vllm.logger import init_logger
 
+from vllm_hcu.patch.worker.op_opt._common import declared_forward
+
 logger = init_logger("vllm." + __name__)
-_LAYER_NORM_FORWARD = inspect.unwrap(torch.nn.LayerNorm.forward)
+_LAYER_NORM_FORWARD = declared_forward(torch.nn.LayerNorm)
 
 
 @cache
