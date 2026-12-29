@@ -9,6 +9,36 @@ import sys
 from pathlib import Path
 
 
+def late_reduction(args, cfg, env):
+    """Exercise the qualified plugin switch and a shared-stream-only control."""
+    mode = getattr(args, "latent", "native")
+    if mode == "native":
+        return
+    if (
+        mode not in {"control", "late"}
+        or (args.tp, args.dp) != (4, 1)
+        or args.ep
+        or args.offload
+        or getattr(args, "adaptive", False)
+    ):
+        raise ValueError("Require resident non-EP TP4 with fixed DFly")
+    src = args.src / "hcu_vllm_das/models/hy_v4_flash"
+    for name, digest in (
+        (
+            "core_moe.py",
+            "64a0e268b24942f3ae062cf3c2b21a45319c382922cc814da44a08ae307e615b",
+        ),
+        (
+            "latent_reduction.py",
+            "39014071bdeef3254daaf4d97b133e1ad185337674c7ebf786bbd3ed32756673",
+        ),
+    ):
+        if hashlib.sha256((src / name).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Requalify {name} before latent TP experiments")
+    env["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
+    cfg["hy4_flash_latent_reduce"] = mode == "late"
+
+
 def make(args):
     tp, dp = args.tp, args.dp
     devices = list(map(int, args.devices.split(",")))
@@ -83,6 +113,7 @@ def make(args):
         dest.mkdir(parents=True)
         env[k] = str(dest)
     cfg = {"hyv4_flash_engram_cpu_offload": args.offload}
+    late_reduction(args, cfg, env)
     if args.dp8_engram:
         cfg.update(hyv4_flash_engram_ep8=True, hy4_decode_ep8_trial=True)
         env.update(HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY="1")
@@ -314,6 +345,7 @@ if __name__ == "__main__":
         action="store_true",
         help="Opt into Core adaptive DFly verification, retaining standard rejection",
     )
+    p.add_argument("--latent", choices=("native", "control", "late"), default="native")
     p.add_argument("--profile", action="store_true")
     p.add_argument("--start", action="store_true")
     args = p.parse_args()

@@ -409,3 +409,17 @@ checks require five live decode annotations per rank at the requested batch,
 fixed DFly width, all requests completed, prefix hits of at least 99.9%,
 no preemption and active speculative decoding. Failed traces stay on disk.
 Keep raw profiles separate from timed benchmark output.
+
+## Optional TP4 latent reduction control
+
+The pinned plugin implements late reduction for the unquantized, bias-free
+latent output projection. With ordinary TP4 and resident Engram, run three
+separate candidate processes using `--latent native` (default), `--latent control`
+and `--latent late`. Keep the model, source tree, devices, cache settings, graph
+sizes and draft settings fixed. The last two set
+`VLLM_DISABLE_SHARED_EXPERTS_STREAM=1`. They differ only in
+`hy4_flash_latent_reduce`. Check the installed Core MoE runner supports
+`reduce_commutative` and confirm the collective count on the critical stream
+in a new profile. This reorders BF16 addition and projection. Require output
+and accuracy comparisons, including separate joint and per-option results,
+before accepting it. Unsupported versions must be requalified.

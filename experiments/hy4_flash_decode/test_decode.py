@@ -125,6 +125,32 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 make(a)
 
+    def test_latent_controls(self):
+        from unittest.mock import patch
+
+        from candidate import late_reduction
+
+        a = SimpleNamespace(tp=4, dp=1, ep=False, offload=False, src=Path("unused"))
+        cfg, env = {}, {}
+        late_reduction(a, cfg, env)
+        self.assertEqual((cfg, env), ({}, {}))
+        a.latent = "late"
+        with (
+            patch.object(Path, "read_bytes", return_value=b"unexpected revision"),
+            self.assertRaises(ValueError),
+        ):
+            late_reduction(a, cfg, env)
+        for k, v in [
+            ("dp", 2),
+            ("ep", True),
+            ("tp", 2),
+            ("offload", True),
+            ("adaptive", True),
+        ]:
+            with self.assertRaises(ValueError):
+                late_reduction(SimpleNamespace(**{**vars(a), k: v}), cfg, env)
+        self.assertEqual((cfg, env), ({}, {}))
+
     def test_ep8_decoder_admission(self):
         import ast
 
