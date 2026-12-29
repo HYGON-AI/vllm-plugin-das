@@ -22,7 +22,10 @@ from typing import Callable, Iterator, Sequence, TypeVar
 
 def display_target(value: object) -> str:
     """Normalize platform tokens in diagnostics only, never in import keys."""
-    return re.sub(r"(?<![a-z0-9])amd(?![a-z0-9])", "hcu", str(value), flags=re.I)
+    text = re.sub(
+        r"(?<![a-z0-9])(?:lib)?amdhip64(?:\.so)?(?![a-z0-9])", "HIP runtime", str(value), flags=re.I
+    )
+    return re.sub(r"(?<![a-z0-9])amd(?![a-z0-9])", "hcu", text, flags=re.I)
 
 
 class ProcessRole(str, Enum):
