@@ -184,7 +184,49 @@ def test_registry_diagnostics_keep_original_lookup_keys() -> None:
     assert ".amd." not in str(registry.report())
     assert registry.get(key).targets == ("models.amd.ple",)
     registry.declare("loaded.hcu.callback", "another.module")
-    assert len(registry.report()["patches"]) == 2
+    registry.mark_failed(key, RuntimeError("failed"))
+    registry.begin("loaded.hcu.callback")
+    registry.mark_applied("loaded.hcu.callback")
+    patches = registry.report()["patches"]
+    assert len(patches) == 2
+    assert patches["loaded.hcu.callback"]["status"] == "applied"
+    assert patches["loaded.hcu.callback (alias)"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("case", ["chain", "multi", "file", "note"])
+def test_import_error_details(coordinator: ExactImportCoordinator, case: str) -> None:
+    name = "hcu_coord_test_details"
+    target = "models.amd.ple"
+    error = RuntimeError("load failed")
+    if case == "chain":
+        error.__cause__ = ImportError(target)
+    elif case == "multi":
+        error = RuntimeError("missing", target)
+    elif case == "file":
+        error = FileNotFoundError(2, "missing", target)
+    else:
+        if not hasattr(error, "add_note"):
+            pytest.skip("exception notes require Python 3.11")
+        error.add_note(target)
+
+    def broken():
+        raise error
+
+    coordinator.register_replacement("test.details", name, broken)
+    coordinator.install()
+    with pytest.raises(type(error)) as caught:
+        importlib.import_module(name)
+    text = "".join(traceback.format_exception(caught.value))
+    assert target not in text and "models.hcu.ple" in text
+    if case == "file":
+        assert caught.value.errno == 2 and error.filename == target
+    if case == "multi":
+        assert caught.value.args == ("missing", "models.hcu.ple")
+    if case == "chain":
+        assert isinstance(caught.value.__cause__, ImportError)
+    with pytest.raises(LatchedPatchError) as retry:
+        importlib.import_module(name)
+    assert target not in str(retry.value)
 
 
 def test_loaded_module_callback_is_immediate_and_reload_fails_closed(
