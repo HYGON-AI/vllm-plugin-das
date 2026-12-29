@@ -36,6 +36,12 @@
 
 新增的 iHC 行数为 9362、9363、9364、9367、9392 和 9408。这些是四卡分片后的实际行数，与客户端并发不同。BMM 表基于 mix89 追加 26 条 Value 和 36 条 Query。仅在 gfx938 64 CU 同软件栈上测试，属于可选实验。对照时分开编译缓存，先预热再按 C24 两轮各 240 条核对 PC 命中率、平均 TTFT（ms）、单卡输入和未命中 TPM，另做数值与精度回归。
 
+### 96 GB 四卡 INT8 对照 int24
+
+对照组用 `VARIANT=fit24`，实验组用 `VARIANT=int24`。请在干净的进程环境启动，并先清除父进程中的 `HIPBLASLT_TUNING_OVERRIDE_FILE`。后者从服务启动时指定 `data/int8_fit24.txt`，只适用于相同的 gfx938 64 CU 和 hipBLASLt 构建。文件里每条数据前都有版本行和表头。此版本将所有数据写在同一个表头下时，逐个抓取内核发现只有第一条生效。LightOp 的 NT 接口在调用底层 TN 时会交换操作数，表中 N 对应每卡行数。
+
+独立测试在 9,392 和 9,408 行各校验四个尺寸，核对默认和选优两种路径的内核与输出。服务端仍须独立检查长短输入、模型精度、预热后的延迟与吞吐。单算子结果无法代替整机测试。
+
 ### 96 GB 四卡异步调度实验 ep4async
 
 构建和启动都设 `VARIANT=ep4async`。该版本使用独立的 20 个调度槽、40,800 个全局调度 token、PCP4 EP4、主存分片和异步调度器。使用原有静态专家表，关闭 DSA 共享页。四卡在同一 NUMA 节点上，运行时将主存优先分配在对应节点。98,288 MiB 每卡实测使用 `--engine-fraction 0.896 --precompile`。检查 launch.json 中 HY4_ASYNC37=1、HY4PackedSchedulerAsync、两个 40800 参数、value_async.csv 路径及哈希。预编译使用 warm52.py，预期 112 个键，结果仍写在 precompile29.json。
@@ -143,7 +149,7 @@ args=(--variant "$VARIANT" --src "$BUILD/topk/src" --model "$MODEL" --tokenizer 
       --mls "$BUILD/mls/libhy4_mls_template.so" --mqa "$BUILD/mqa"
       --devices "$DEVICES" --interface "$IFACE" --address "$NODE_IP" --port "$PORT")
 start_opts=()
-if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare || "$VARIANT" == mix81 || "$VARIANT" == mix89 || "$VARIANT" == fit24 ]]; then
+if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare || "$VARIANT" == mix81 || "$VARIANT" == mix89 || "$VARIANT" == fit24 || "$VARIANT" == int24 ]]; then
     args+=(--engine-fraction "${ENGINE_FRACTION:-0.896}")
     start_opts+=(--precompile)
 elif [[ "$VARIANT" == ep4host || "$VARIANT" == ep4share || "$VARIANT" == gate30host ]]; then
