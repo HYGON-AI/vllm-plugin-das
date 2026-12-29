@@ -23,7 +23,7 @@ def q27_norm(X, R, W, Out, Residual, EPS: tl.constexpr, NR: tl.constexpr):
     tl.store(Out + b, y * m[:, None] * v[None, :])
 
 
-def specialize(layer, orig, hit):
+def specialize(layer, orig, hit, consumer=None):
     def forward(x, residual=None):
         m = x.shape[0]
         w = layer.weight
@@ -46,6 +46,12 @@ def specialize(layer, orig, hit):
             or m not in (4, 8, 16, 32, 64, 128, 256)
         ):
             return orig(x, residual)
+        if consumer is not None:
+            from .fusions import norm_pair
+
+            if norm_pair(x, residual, w, consumer):
+                hit(f"add-norm-quant {m}")
+                return x, residual
         q27_norm[(m,)](x, residual, w, x, residual, 1.0e-6, 1, num_warps=4)
         hit(f"q27-norm {m}")
         return x, residual

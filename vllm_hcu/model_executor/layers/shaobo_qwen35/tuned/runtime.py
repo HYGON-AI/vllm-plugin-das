@@ -3,6 +3,7 @@
 """Native calls are local to the device, thread and HIP stream that own a plan."""
 
 import ctypes as ct
+import os
 import threading
 import weakref
 from functools import lru_cache
@@ -14,6 +15,27 @@ from .config import GRID3, MM, Q4, QUANT
 from .kernels import prepare3, q27_prep, q27_signed
 
 tls = threading.local()
+INTEGRATED = os.getenv("VLLM_HCU_Q27_INTEGRATED") == "1"
+if INTEGRATED:
+    MM = {**MM, (64, 16384, 5120): [(16384, 26705)], (8, 34816, 5120): [(34816, 26702)]}
+
+
+def _compat_plans(plans):
+    # gfx946, pinned Lt table. Decide before plan creation, never retry a
+    # failed device launch. Preserve existing column splits and tail kernels.
+    result = plans.copy()
+    for shape, stripes in plans.items():
+        if any(idx == 26634 for _, idx in stripes):
+            m, _, k = shape
+            replacement = 26577 if m == 256 else (26633 if k == 17408 else 26592)
+            result[shape] = [
+                (width, replacement if idx == 26634 else idx) for width, idx in stripes
+            ]
+    return result
+
+
+if os.getenv("VLLM_HCU_Q27_LT_COMPAT") == "1":
+    MM = _compat_plans(MM)
 
 
 @lru_cache(maxsize=1)

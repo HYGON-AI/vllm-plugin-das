@@ -165,6 +165,11 @@ def scaled_mm_impl(stock, log, tuned=None):
             and tuple(output_shape) == (m, n)
         ):
             return fallback()
+        if (m, n, k) == (1, 34816, 5120) and getattr(tuned, "INTEGRATED", False):
+            from .tuned.fusions import gemv
+
+            log("gemv-gateup 1")
+            return gemv(A, B.T, As, Bs)
         if use_lt:
             result = tuned.matmul(A, B, As, Bs)
             if result is not None:

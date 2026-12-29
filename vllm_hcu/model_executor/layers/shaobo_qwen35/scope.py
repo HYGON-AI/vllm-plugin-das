@@ -23,3 +23,30 @@ def scoped(fn, device):
 def active(tensor):
     device = _active.get()
     return device is not None and getattr(tensor, "device", None) == device
+
+
+_pages = ContextVar("q27_forward_pages", default=None)
+
+
+def page_scope(fn):
+    """Own the remap only within this model invocation, including graph capture."""
+
+    @wraps(fn)
+    def call(*args, **kwargs):
+        token = _pages.set([])
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _pages.reset(token)
+
+    return call
+
+
+def remap_pages(table):
+    slot = _pages.get()
+    if slot and slot[0] is table:
+        return slot[1], True
+    pages = (table * 2).contiguous()
+    if slot is not None:
+        slot[:] = [table, pages]
+    return pages, False

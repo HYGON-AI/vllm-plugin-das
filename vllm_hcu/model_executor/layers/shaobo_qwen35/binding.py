@@ -90,6 +90,11 @@ def _head(processor, stock, tuned=None):
                 and w.device == x.device
                 and w.dtype == x.dtype == torch.bfloat16
             ):
+                if x.size(0) == 1 and getattr(tuned, "INTEGRATED", False):
+                    from .tuned.fusions import gemv
+
+                    _hit("gemv-head 1")
+                    return gemv(x, w)
                 result = tuned.matmul(x, w.T) if tuned is not None else None
                 if result is not None:
                     _hit(f"lt-head {x.size(0)}")
@@ -125,7 +130,7 @@ def _draft(spec, stock):
     return sample
 
 
-def _quant(stock, tuned=None):
+def _quant(stock, tuned=None, consumer=None):
     from .quant import quant_pair
 
     def forward(x, scale=None, scale_ub=None, *args, **kwargs):
@@ -140,6 +145,13 @@ def _quant(stock, tuned=None):
                 or (tuned is not None and tuple(x.shape) in tuned.QUANT)
             )
         ):
+            if consumer is not None:
+                from .tuned.fusions import consume
+
+                pair = consume(x, consumer)
+                if pair is not None:
+                    _hit(f"reuse-norm-quant {x.size(0)}")
+                    return pair
             result = tuned.quantize(x) if tuned is not None else None
             if result is not None:
                 _hit(f"fast-quant {x.size(0)}x{x.size(1)}")
@@ -366,6 +378,45 @@ def bind_runner(runner):
         from .tuned.norm import specialize
 
     plan = []
+    consumers = {}
+    integrated = getattr(tuned, "INTEGRATED", False)
+    if integrated:
+        from .scope import page_scope
+        from .tuned.fusions import decoder_scope, mlp_forward
+
+        for model in dict.fromkeys(models):
+            if model is not None:
+                plan.append((model, "forward", page_scope(model.forward)))
+        for block in modules:
+            if (
+                type(block).__name__ != "Qwen3_5DecoderLayer"
+                or block.use_attn_reduce_scatter_for_moe
+            ):
+                continue
+            mlp = block.mlp
+            if (
+                type(mlp).__name__ != "Qwen2MoeMLP"
+                or mlp.expert_gate is not None
+                or type(mlp.act_fn).__name__ not in ("SiluAndMul", "HcuSiluAndMul")
+            ):
+                continue
+            source = (
+                block.linear_attn.in_proj_qkvz
+                if hasattr(block, "linear_attn")
+                else block.self_attn.qkv_proj
+            )
+            for norm, proj in [
+                (block.input_layernorm, source),
+                (block.post_attention_layernorm, mlp.gate_up_proj),
+            ]:
+                target = _channel(proj)
+                if target is not None:
+                    consumers[id(norm)] = target.quant_fp8
+            plan.append((block, "forward", decoder_scope(block.forward)))
+            down = _channel(mlp.down_proj)
+            if down is not None and compilation.is_custom_op_enabled("silu_and_mul"):
+                plan.append((mlp, "forward", mlp_forward(mlp, down, _hit)))
+        logger.info("Q27 integrated decoder norm pairs=%d", len(consumers))
     seen = set()
     for layer in modules:
         kernel = _channel(layer) if bind_gemm else None
@@ -384,7 +435,11 @@ def bind_runner(runner):
                     (
                         kernel.quant_fp8,
                         "forward",
-                        _quant(kernel.quant_fp8.forward, tuned),
+                        _quant(
+                            kernel.quant_fp8.forward,
+                            tuned,
+                            kernel.quant_fp8 if integrated else None,
+                        ),
                     )
                 )
         if (
@@ -400,7 +455,9 @@ def bind_runner(runner):
                 (
                     layer,
                     "_forward_method",
-                    specialize(layer, layer._forward_method, _hit),
+                    specialize(
+                        layer, layer._forward_method, _hit, consumers.get(id(layer))
+                    ),
                 )
             )
         if isinstance(layer, LogitsProcessor):
@@ -438,6 +495,16 @@ def bind_runner(runner):
         plan.append(
             (draft, "_greedy_sample_draft", _draft(draft, draft._greedy_sample_draft))
         )
+    if integrated and os.getenv("VLLM_HCU_Q27_DRAFT_FP8") == "1":
+        from .draft_head import guard_cache, make_sampler
+
+        sampler = make_sampler(draft, _hit)
+        if sampler is not None:
+            # Full graph replay skips sample_draft. Guard the host entry
+            # points for both the proposer and the rejection sampler.
+            plan.append((draft, "propose", guard_cache(draft, draft.propose)))
+            plan.append((runner, "sample", guard_cache(draft, runner.sample)))
+            plan.append((draft, "sample_draft", sampler))
     for obj, name, impl in plan:
         setattr(obj, name, impl)
     runner._shaobo_bound = True

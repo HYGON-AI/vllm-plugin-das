@@ -460,6 +460,8 @@ class FlashAttentionMetadata:
     num_decode_tokens: int = 0
     decode_query_len: int = 0
     prefill_max_query_len: int = 0
+    q27_mode: str = ""
+    q27_plan: tuple = ()
 
     # All layers of this attention group share the same step and block table.
     prefill_page_map: PrefillPageMap | None = field(
@@ -616,6 +618,14 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.num_heads_kv = self.model_config.get_num_kv_heads(self.parallel_config)
         self.kv_cache_dtype = kv_cache_spec.dtype
         self.headdim = self.model_config.get_head_size()
+        self.q27_mode = ""
+        if (
+            os.getenv("VLLM_HCU_Q27_FP8_SEGMENT") in ("1", "mixed", "hybrid")
+            and not _SPLIT_PD
+        ):
+            from .q27_fp8 import mode_for
+
+            self.q27_mode = mode_for(vllm_config)
         self.block_size = kv_cache_spec.block_size
 
         self.max_num_splits = 0  # No upper bound on the number of splits.
@@ -928,6 +938,17 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             causal=causal,
             sliding_window=effective_sliding_window,
         )
+        if getattr(self, "q27_mode", "") and pcp_plan is None and not use_cascade:
+            from .q27_fp8 import prepare
+
+            attn_metadata.q27_mode = self.q27_mode
+            attn_metadata.q27_plan = prepare(
+                self.q27_mode,
+                common_attn_metadata.query_start_loc_cpu,
+                num_reqs,
+                num_actual_tokens,
+                max_query_len,
+            )
         if getattr(self, "_reuse_prefill_pages", False) and max_query_len > 16:
             attn_metadata.prefill_page_map = PrefillPageMap()
         return attn_metadata
@@ -1320,7 +1341,19 @@ class FlashAttentionImpl(AttentionImpl):
                         f"[HCU FLASH_ATTN PATH] {path_name}",
                         scope="local",
                     )
-                    _select_flash_attn_varlen_func()(
+                    varlen = _select_flash_attn_varlen_func()
+                    if getattr(attn_metadata, "q27_mode", ""):
+                        from functools import partial
+
+                        from .q27_fp8 import invoke
+
+                        varlen = partial(
+                            invoke,
+                            attn_metadata.q27_mode,
+                            attn_metadata.q27_plan,
+                            varlen,
+                        )
+                    varlen(
                         **_page_map_kwargs(attn_metadata),
                         q=query[:num_actual_tokens],
                         k=key_cache,
