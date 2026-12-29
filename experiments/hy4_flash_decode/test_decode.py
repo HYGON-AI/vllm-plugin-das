@@ -241,6 +241,53 @@ class Tests(unittest.TestCase):
         self.assertEqual(d["gaps_over_2ms"], 3.0)
         self.assertEqual(d["calls"]["projection_bss"], 1)
 
+    def test_standard_d16(self):
+        import runpy
+
+        from stage_d16 import stage
+
+        with tempfile.TemporaryDirectory() as temp:
+            for prob in (False, True):
+                d = Path(temp) / str(prob)
+                stage(d, prob)
+                policy = runpy.run_path(str(d / "graph_policy.py"))
+                spec = {
+                    "method": "dfly",
+                    "num_speculative_tokens": 5,
+                    "enforce_eager": True,
+                    "synthetic_acceptance_length": 4.5,
+                    "rejection_sample_method": "synthetic",
+                }
+                cmd = policy["graph_argv"](
+                    [
+                        "--additional-config",
+                        json.dumps(
+                            {
+                                "hy4_flash_supernode16": True,
+                                "hy4_flash_eager_dfly_draft": True,
+                            }
+                        ),
+                        "--speculative-config",
+                        json.dumps(spec),
+                        "--compilation-config",
+                        json.dumps(
+                            {
+                                "cudagraph_mode": "FULL_AND_PIECEWISE",
+                                "cache_dir": "/eager_dfly_draft_v1/d16",
+                            }
+                        ),
+                    ]
+                )
+                verified = json.loads(cmd[3])
+                self.assertNotIn("synthetic_acceptance_length", verified)
+                self.assertEqual(verified["rejection_sample_method"], "standard")
+                self.assertEqual(
+                    verified.get("draft_sample_method", "greedy"),
+                    "probabilistic" if prob else "greedy",
+                )
+                self.assertFalse(verified["enforce_eager"])
+                self.assertIn("stripe_new=True", (d / "bin/vllm").read_text())
+
     def test_scores(self):
         from compare_tokens import analyze_scores
 

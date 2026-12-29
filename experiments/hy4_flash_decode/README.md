@@ -209,3 +209,31 @@ token log probabilities. Compare only up to and including the first difference,
 where preceding tokens still match. A positive chosen gap means the selected
 token was below the highest reported score. Raw logits and sampling-time
 scores may have different semantics. Never include this in a speed test.
+
+## Standard rejection on the 16-card reference role
+
+On the original benchmark host, use the existing role bundle from
+`experiments/hy4_flash_trace_20261216/pdbench127` and its checked project
+dependencies. The staging script verifies source digests. It converts the
+historical fixed acceptance configuration to standard rejection in both
+the expected launch command and the service configuration, and enables
+striping for previously unseen prompts. Keep fresh output and cache paths.
+
+```bash
+python3 -B stage_d16.py "$WORK/graph_standard29"
+python3 -B stage_d16.py "$WORK/graph_probability29" --probabilistic
+```
+
+Inside the benchmark container with the project and model mounts, select
+one staged directory at a time and verify the effective settings before
+starting. The original project paths in the reference role are required.
+
+```bash
+export OMP_NUM_THREADS=1 HY4_D_ROUTE=1 HY4_D_BUDGET=128 HY4_D_GRAPH_TRIAL=1
+python3 -Bu "$WORK/graph_standard29/d.py" --run-dir "$OUT/verify_std" --check-only
+python3 -Bu "$WORK/graph_standard29/d.py" --run-dir "$OUT/dp16std"
+```
+
+Use the second directory and separate run paths to change only the draft
+sampler. Verify the effective engine configuration, not just the model
+checkpoint default. Neither variant requests a simulated acceptance rate.
