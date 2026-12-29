@@ -14,9 +14,6 @@ from typing import Any
 class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""
 
-    # Opt in without importing the registry in standalone callback loaders.
-    _hcu_redact_import_error = True
-
 
 def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
     """Import *target* or validate a module delivered by the coordinator."""
