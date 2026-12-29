@@ -27,6 +27,13 @@ _WRAPPER = "_vllm_hcu_vision_bias_residual_wrapper"
 logger = init_logger("vllm." + __name__)
 
 
+def _has_mlp_override(mlp):
+    # GELU can install later. Wrappers can copy its marker, so check identity.
+    cls = type(mlp)
+    return ("forward" in mlp.__dict__
+            or getattr(cls, "forward", None) is not getattr(cls, mlp_patch._INSTALLED_FORWARD, None))
+
+
 def _supports(mlp, x):
     return (
         os.environ.get("VLLM_HCU_VISION_GELU_QUANT") == "1"
@@ -56,7 +63,8 @@ def _supports(mlp, x):
 def _forward_mlp_residual(mlp, x, residual, quanted_norm=None, input_norm=None):
     if input_norm is not None:
         x, quanted_norm = _norm_with_quants(input_norm, x, mlp.linear_fc1)
-    if not _supports(mlp, x):
+    # A custom norm can rebind forward even without registered hooks.
+    if _has_mlp_override(mlp) or not _supports(mlp, x):
         return residual + mlp(x)
     from vllm_hcu.ops.gelu_quant import gelu_quant_int8
     from vllm_hcu.ops.vision_bias_residual import vision_bias_residual
@@ -119,14 +127,6 @@ def apply_to_module(module: ModuleType) -> bool:
     attention_residual = os.environ.get("VLLM_HCU_VISION_ATTN_BIAS_RESIDUAL", "0") == "1"
     audit = os.environ.get("VLLM_HCU_VISION_BIAS_RESIDUAL_AUDIT", "0") == "1"
 
-    def can_bypass_mlp(mlp):
-        # GELU can install later. Wrappers can copy its marker, so check identity.
-        return (
-            type(mlp) is mlp_cls
-            and "forward" not in mlp.__dict__
-            and getattr(mlp_cls, "forward", None) is getattr(mlp_cls, mlp_patch._INSTALLED_FORWARD)
-        )
-
     @functools.wraps(original)
     def forward(
         self,
@@ -140,7 +140,8 @@ def apply_to_module(module: ModuleType) -> bool:
         if (
             not enabled
             or type(self) is not cls
-            or not can_bypass_mlp(self.mlp)
+            or type(self.mlp) is not mlp_cls
+            or _has_mlp_override(self.mlp)
             or not _supports(self.mlp, x)
         ):
             return original(
@@ -177,7 +178,7 @@ def apply_to_module(module: ModuleType) -> bool:
             )
         # Attention or norm hooks can replace the MLP or its forward.
         # Keep the completed attention result and let the module handle the rest.
-        if (not can_bypass_mlp(self.mlp)
+        if (type(self.mlp) is not mlp_cls or _has_mlp_override(self.mlp)
                 or getattr(self.norm2, "_forward_pre_hooks", None)
                 or getattr(self.norm2, "_forward_hooks", None)):
             return x + self.mlp(self.norm2(x))

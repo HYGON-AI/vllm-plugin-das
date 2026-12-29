@@ -104,11 +104,11 @@ class Vision:
 
     def _requires_module_call(self, mlp, norm=None):
         # Attention hooks may have swapped in a proxy with opaque children.
-        if type(mlp) not in self._forwards:
+        if type(mlp) is not self.mlp_cls or (norm is not None and type(norm) is not torch.nn.LayerNorm):
             return True
         children = (getattr(mlp, "linear_fc1", None), getattr(mlp, "act_fn", None),
                     getattr(mlp, "linear_fc2", None))
-        if tuple(map(type, children)) != self.mlp_types:
+        if any(type(child) is not cls for child, cls in zip(children, self.mlp_types)):
             return True
         module = torch.nn.modules.module
         return bool(module._global_forward_hooks or module._global_forward_pre_hooks or any(
@@ -233,10 +233,12 @@ class Vision:
         entry = getattr(mlp_cls, "_vllm_hcu_vision_gelu_entry", native)
         before_gelu = getattr(mlp_cls, "_vllm_hcu_original_vision_mlp_forward", native)
         if native is not None and self.original_mlp is entry and before_gelu is native:
+            self.mlp_cls = mlp_cls
             self._forwards[mlp_cls] = mlp_forward
         else:
             # Preserve hook-supplied arguments without authorizing norm_add
             # to bypass the custom MLP.
+            self.mlp_cls = None
             mlp_forward = passthrough_forward(self.original_mlp)
         if not fuse_block:
             block_forward = passthrough_forward(original_block)

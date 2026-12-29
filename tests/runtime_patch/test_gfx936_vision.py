@@ -406,7 +406,10 @@ def test_attention_hook_replaces_mlp_before_packing(vision_block):
     block, _ = vision_block
     calls = []
 
-    class Proxy(torch.nn.Module):
+    class ProxyMeta(type):
+        __hash__ = None  # Even a type lookup in a dispatch dict is unsafe.
+
+    class Proxy(torch.nn.Module, metaclass=ProxyMeta):
         @property
         def linear_fc1(self):
             pytest.fail("inspected an opaque proxy")

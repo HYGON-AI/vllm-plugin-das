@@ -194,6 +194,26 @@ def test_three_callbacks_keep_installed_routes(monkeypatch, residual_enabled, re
         calls.clear()
         torch.testing.assert_close(block(*args), expected)
         assert calls == eager_calls
+        if residual_enabled:
+            # In eager mode a custom norm can rebind forward without hooks.
+            def normalize(x):
+                calls.append('norm')
+                if override_mlp == 'instance':
+                    block.mlp.forward = custom_mlp
+                else:
+                    MLP.forward = wrapped
+                return x + 1
+
+            block.norm2.forward = normalize
+            for quant in ('0', '1'):
+                monkeypatch.setenv('VLLM_HCU_VISION_NORM_QUANT', quant)
+                calls.clear()
+                torch.testing.assert_close(block(*args), torch.full_like(expected, 12))
+                assert calls == ['rope', 'norm', *expected_calls[1:]]
+                if override_mlp == 'instance':
+                    del block.mlp.forward
+                else:
+                    MLP.forward = installed
         return
     compiled = torch.compile(block, backend="eager", fullgraph=True)
     torch.testing.assert_close(compiled(*args), expected)
