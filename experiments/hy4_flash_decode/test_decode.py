@@ -36,6 +36,18 @@ class Tests(unittest.TestCase):
             cmd, env = make(a)
             self.assertEqual(json.loads((a.run / "trial.json").read_text())["cards"], 8)
             self.assertIn("--enable-expert-parallel", cmd)
+            self.assertLess(int(env["VLLM_DEEPEP_BUFFER_SIZE_MB"]) * 2**20, 2**31)
+            self.assertEqual(
+                json.loads(cmd[cmd.index("--engram-config") + 1]),
+                {"cpu_offload": False, "dp_shared_memory": False},
+            )
+            a.run = root / "offload"
+            a.offload = True
+            other, _ = make(a)
+            self.assertEqual(
+                json.loads(other[other.index("--engram-config") + 1]),
+                {"cpu_offload": True, "dp_shared_memory": True},
+            )
             self.assertIn("--enable-prefix-caching", cmd)
             self.assertEqual(env["HIP_VISIBLE_DEVICES"], a.devices)
             self.assertEqual(

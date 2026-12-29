@@ -70,7 +70,8 @@ def make(args):
         cfg["hy4_flash_text_apc_trial"] = True
     if args.ep:
         cfg["hy4_flash_ll_capacity"] = args.budget
-        env["VLLM_DEEPEP_BUFFER_SIZE_MB"] = "4096"
+        # With nonzero RDMA storage, the single-node LL buffer must fit signed int32.
+        env["VLLM_DEEPEP_BUFFER_SIZE_MB"] = "1024"
     spec = {
         "method": "dfly",
         "num_speculative_tokens": 5,
@@ -146,6 +147,10 @@ def make(args):
         "bfloat16",
         "--quantization",
         "compressed-tensors",
+        "--engram-config",
+        json.dumps(
+            {"cpu_offload": args.offload, "dp_shared_memory": args.offload and dp > 1}
+        ),
         "--additional-config",
         json.dumps(cfg),
         "--speculative-config",
@@ -219,6 +224,11 @@ def check(argv):
     cfg = EngineArgs.from_cli_args(parsed).create_engine_config()
     with set_current_vllm_config(cfg):
         model.validate_runtime(cfg)
+        from hcu_vllm_das.models.hy_v4_flash.engram_ops import get_engram_cpu_offload
+
+        get_engram_cpu_offload(
+            cfg.engram_config, additional_config=cfg.additional_config
+        )
     print(
         "VALIDATED",
         model.__file__,
