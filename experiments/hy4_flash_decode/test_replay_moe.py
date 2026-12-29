@@ -50,3 +50,21 @@ class TableTests(unittest.TestCase):
         b["measurements"][PAIRS[1]]["rounds_us"][3] = float("nan")
         with self.assertRaises(ValueError):
             compare([a, b])
+
+    def test_clear_wrapped(self):
+        from functools import lru_cache, wraps
+
+        from replay_moe import clear_lookup
+
+        @lru_cache
+        def inner(key):
+            return key
+
+        @wraps(inner)
+        def outer(key):
+            return inner(key)
+
+        outer(2)
+        self.assertEqual(inner.cache_info().currsize, 1)
+        clear_lookup(outer)
+        self.assertEqual(inner.cache_info().currsize, 0)

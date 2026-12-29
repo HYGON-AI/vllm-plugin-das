@@ -21,6 +21,18 @@ PAIRS = (
 HERE = Path(__file__).resolve().parent
 
 
+def clear_lookup(fn):
+    # Dynamo may hide the lru_cache API on its outer callable.
+    import inspect
+
+    target = inspect.unwrap(
+        fn, stop=lambda f: callable(getattr(f, "cache_clear", None))
+    )
+    target.cache_clear()
+    if target.cache_info().currsize:
+        raise RuntimeError("Lookup cache not empty")
+
+
 def make_tables(out):
     path = HERE / TABLE
     verify(path, TABLE_SHA)
@@ -137,7 +149,7 @@ def bench(torch, out, sizes):
         return cfg
 
     def config(m):
-        native.get_moe_configs_marlin.cache_clear()
+        clear_lookup(native.get_moe_configs_marlin)
         ok, cfg = get_aiter_moe_config(
             m,
             512,
@@ -244,7 +256,7 @@ def bench(torch, out, sizes):
     finally:
         native._find_closest_channelwise_config = choose
         native.try_get_optimal_moe_config_marlin = select
-        native.get_moe_configs_marlin.cache_clear()
+        clear_lookup(native.get_moe_configs_marlin)
 
 
 def main():
