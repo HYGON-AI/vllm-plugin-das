@@ -40,6 +40,13 @@
 
 使用 `VARIANT=combo34` 和 `ENGINE_FRACTION=0.910`。沿用 int24 的 BMM 和 INT8 调优表，扩展 iHC 的行数白名单，启用 BF16x3 路由候选。先核对路由实际调用，再做长短请求精度对照。该组合同时改变了显存预算和代码，不能用它单独归因。单 P 输出 1 token，C34 和 C36 分别单独预热后各测两轮，检查正式窗口未触发编译、无抢占及 PC 命中率一致性。此配置仅供实验。
 
+### 同卡对照 matched
+
+对照组使用 `VARIANT=int24`，实验组使用 `VARIANT=matched`。两组使用相同的四张卡和
+`ENGINE_FRACTION=0.896`，预算 40,800，保持原路由、iHC 和 BMM 配置。实验组仅为
+输出宽度 16,384、输入宽度 1,024 的 INT8 GEMM 新增 10,206 到 10,214 之间的五个偶数行数。
+使用 gfx938 64 CU 对应的 hipBLASLt 版本，按文末方法检查实际内核。该配置用于实验，收益待整机验证。
+
 ### 高并发 INT8 对照 t34
 
 沿用 combo34 的启动参数和显存预算，设置 `VARIANT=t34`、`ENGINE_FRACTION=0.910`。仅改动 hipBLASLt 调优表。在 gfx938 64 CU、表头版本 4a0cab8a-dirty 上，为 M=16384、K=1024、N 为 10158、10164、10212 或 10214 的形状选择 27200。四组 LightOp 输出哈希与默认算法一致。每个尺寸单独保留版本和表头，替换运行库后需要重新验证。微测结果不能替代服务性能和精度验证。
@@ -157,7 +164,7 @@ args=(--variant "$VARIANT" --src "$BUILD/topk/src" --model "$MODEL" --tokenizer 
       --mls "$BUILD/mls/libhy4_mls_template.so" --mqa "$BUILD/mqa"
       --devices "$DEVICES" --interface "$IFACE" --address "$NODE_IP" --port "$PORT")
 start_opts=()
-if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare || "$VARIANT" == mix81 || "$VARIANT" == mix89 || "$VARIANT" == fit24 || "$VARIANT" == int24 || "$VARIANT" == combo34 || "$VARIANT" == t34 ]]; then
+if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare || "$VARIANT" == mix81 || "$VARIANT" == mix89 || "$VARIANT" == fit24 || "$VARIANT" == int24 || "$VARIANT" == combo34 || "$VARIANT" == t34 || "$VARIANT" == matched ]]; then
     args+=(--engine-fraction "${ENGINE_FRACTION:-0.896}")
     start_opts+=(--precompile)
 elif [[ "$VARIANT" == ep4host || "$VARIANT" == ep4share || "$VARIANT" == gate30host ]]; then

@@ -42,6 +42,7 @@ OVERLAYS['gate30host']=(*OVERLAYS['gate30equal'],'ep4_host')
 OVERLAYS['fit24']=(*OVERLAYS['mix89'], 'fit24')
 OVERLAYS['int24']=OVERLAYS['fit24']
 OVERLAYS['combo34']=(*OVERLAYS['int24'], 'combo34')
+OVERLAYS['matched']=OVERLAYS['int24']
 OVERLAYS['t34']=OVERLAYS['combo34']
 VARIANTS=tuple(OVERLAYS)
 
