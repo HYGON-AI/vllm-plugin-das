@@ -40,6 +40,10 @@
 
 使用 `VARIANT=combo34` 和 `ENGINE_FRACTION=0.910`。沿用 int24 的 BMM 和 INT8 调优表，扩展 iHC 的行数白名单，启用 BF16x3 路由候选。先核对路由实际调用，再做长短请求精度对照。该组合同时改变了显存预算和代码，不能用它单独归因。单 P 输出 1 token，C34 和 C36 分别单独预热后各测两轮，检查正式窗口未触发编译、无抢占及 PC 命中率一致性。此配置仅供实验。
 
+### 对照 combo34 的 INT8 实验 combo_matched
+
+同卡先后运行 `VARIANT=combo34` 和 `VARIANT=combo_matched`，两者均设 `ENGINE_FRACTION=0.896`。沿用相同的 BF16x3 路由、iHC、BMM 表及调度参数。唯一配置差异是后者使用下文 matched 的 INT8 表。分别用新缓存预热和复测，另采四卡 trace 核实 16,384 × N × 1,024 的实际调用。按 INT8 调用确定 N，不能用 BMM 的行数代替。微测的单算子收益不代表服务吞吐提升。
+
 ### 同卡对照 matched
 
 对照组使用 `VARIANT=int24`，实验组使用 `VARIANT=matched`。两组使用相同的四张卡和
@@ -164,7 +168,7 @@ args=(--variant "$VARIANT" --src "$BUILD/topk/src" --model "$MODEL" --tokenizer 
       --mls "$BUILD/mls/libhy4_mls_template.so" --mqa "$BUILD/mqa"
       --devices "$DEVICES" --interface "$IFACE" --address "$NODE_IP" --port "$PORT")
 start_opts=()
-if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare || "$VARIANT" == mix81 || "$VARIANT" == mix89 || "$VARIANT" == fit24 || "$VARIANT" == int24 || "$VARIANT" == combo34 || "$VARIANT" == t34 || "$VARIANT" == matched ]]; then
+if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare || "$VARIANT" == mix81 || "$VARIANT" == mix89 || "$VARIANT" == fit24 || "$VARIANT" == int24 || "$VARIANT" == combo34 || "$VARIANT" == t34 || "$VARIANT" == matched || "$VARIANT" == combo_matched ]]; then
     args+=(--engine-fraction "${ENGINE_FRACTION:-0.896}")
     start_opts+=(--precompile)
 elif [[ "$VARIANT" == ep4host || "$VARIANT" == ep4share || "$VARIANT" == gate30host ]]; then
