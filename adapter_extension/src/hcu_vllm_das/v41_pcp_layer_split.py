@@ -128,7 +128,18 @@ class LayerSplitAttentionMixin:
                     supported = getattr(mod, 'prefill_supported', None)
                     project = getattr(mod, 'prefill_bf16_to_fp32_mm', None)
             kv_score = None
-            if callable(supported) and callable(project) and supported(inp, weight) is True:
+            humming = getattr(self, '_hcu_humming_compressor', None)
+            if (humming is not None and weight is not None and pages is not None
+                    and fp8_fusions_enabled() and not slice_rows
+                    and not adapter_module('kill_switch').op_disabled('vllm_compressor_gemm')
+                    and (replay is None or get_forward_context().attn_metadata
+                         is not replay.forward_context.attn_metadata)):
+                from .environment import compressor_prefill_enabled
+
+                if not compressor_prefill_enabled():
+                    kv_score = humming.project(inp, weight, pages)
+            if (kv_score is None and callable(supported) and callable(project)
+                    and supported(inp, weight) is True):
                 kv_score = project(inp, weight)
             if kv_score is not None and kv_score is not NotImplemented:
                 qr_kv = self._fused_wqa_wkv_gemm(inp)

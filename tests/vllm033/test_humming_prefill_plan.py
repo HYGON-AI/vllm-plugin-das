@@ -27,7 +27,7 @@ def test_humming_plan_splits_uneven_pcp8(monkeypatch, descriptor, rows, live):
     plan = object.__new__(hip.HummingMegaMoEPrefillPlan)
     plan.spec, plan.device = spec, torch.device("meta")
     maximum = Mock(return_value=4098)
-    plan.arena = NS(_closed=False, _prefill_graph_captured=False, cu_count=64,
+    plan.arena = NS(_closed=False, _retired=False, _prefill_graph_captured=False, cu_count=64,
                     all_reduce_int64=maximum)
     calls = []
 
