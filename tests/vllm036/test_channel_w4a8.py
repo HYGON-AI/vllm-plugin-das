@@ -137,6 +137,32 @@ def test_signed_codes_and_expert_order():
         provider.expand_codes(packed.float())
 
 
+@pytest.mark.parametrize("hidden,width", [(2048, 128), (768, 64), (512, 256)])
+def test_expanded_int4_uses_ct_word_alignment(monkeypatch, hidden, width):
+    method = object.__new__(provider.ChannelW4A8Method)
+    method.moe = SimpleNamespace(has_bias=False, is_act_and_mul=True)
+    layer = torch.nn.Module()
+    method.create_weights(layer, 1, hidden, width, torch.bfloat16,
+                          weight_loader=lambda p, value: p.copy_(value))
+    for weight in (layer.w13_weight_packed, layer.w2_weight_packed):
+        weight.weight_loader(weight, torch.full_like(weight, 0x76543210))
+    scales = (layer.w13_weight_scale, layer.w2_weight_scale)
+    called = []
+    monkeypatch.setattr(provider.CompressedTensorsW8A8Int8MoEMethod,
+                        "process_weights_after_loading", lambda self, obj: called.append(obj))
+    method.process_weights_after_loading(layer)
+    assert called == [layer]
+    assert layer.w13_weight_scale is scales[0] and layer.w2_weight_scale is scales[1]
+    assert layer.w13_weight.shape == (1, 2 * width, hidden)
+    assert layer.w2_weight.shape == (1, hidden, width)
+    for weight in (layer.w13_weight, layer.w2_weight):
+        assert weight.dtype == torch.int8
+        words = weight.reshape(-1, 8)
+        assert torch.equal(words, torch.arange(-8, 0, dtype=torch.int8).expand_as(words))
+    with pytest.raises(RuntimeError, match="already converted"):
+        method.process_weights_after_loading(layer)
+
+
 def test_int8_batched_only_after_core_declines(monkeypatch):
     from hcu_vllm_das.quantization import ct_int8_ll as ll
 

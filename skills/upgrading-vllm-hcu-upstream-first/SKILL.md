@@ -98,6 +98,18 @@ Local Triton uses signed raw INT4 and the original channel scales.
 Reject missing or incompatible plans on the selected
 path. Never reinterpret shuffled weights as the original checkpoint.
 
+For the upstream INT8 expansion path, validate both CT K dimensions after
+TP sharding. A signed INT32 stores eight INT4 codes. Keep this storage rule
+separate from the packed backend's 512 by 256 tile requirement. Include
+local widths 128 and 64 in loader tests and rerun the original service
+without a MoE override. Record explicit AITER results separately.
+Use a paired Adapter exposing `RawCTParameters` for the smaller widths.
+The legacy loader retains its stricter shape checks.
+
+```bash
+python -m pytest -q tests/vllm036/test_channel_w4a8.py tests/vllm036/test_ct_aiter_tp.py
+```
+
 On one idle HCU with the paired packages installed, run
 `HCU_VLLM036_AITER_INT8_LIVE=1 python -m pytest -q tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py`.
 The flag is test-only. This exercises synthetic TP2, TP4 and TP8 rank 1 on a single HCU.

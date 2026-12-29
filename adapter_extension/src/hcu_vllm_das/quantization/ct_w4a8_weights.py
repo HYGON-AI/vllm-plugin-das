@@ -10,12 +10,15 @@ view shape. No backend or selector is published here.
 """
 from __future__ import annotations
 
+import torch
+from vllm.model_executor.utils import replace_parameter
+
 from ..adapter_api import adapter_module as _adapter_module
 
-import torch
-
-PackedCTParameters = _adapter_module('ct_w4a8_packed_loader').PackedCTParameters
-from vllm.model_executor.utils import replace_parameter
+_loader = _adapter_module("ct_w4a8_packed_loader")
+PackedCTParameters = _loader.PackedCTParameters
+# Older adapters only expose the stricter packed layout. Keep their checks.
+RawCTParameters = getattr(_loader, "RawCTParameters", PackedCTParameters)
 
 _GUARD_FLOATS = (2 * 1024 * 1024) // 4
 

@@ -21,7 +21,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
 
 from .ct_w4a8_schema import channel_int4_group as _channel_int4
 from .ct_w4a8_schema import has_channel_w4a8_group, schema_matches
-from .ct_w4a8_weights import PackedCTParameters
+from .ct_w4a8_weights import RawCTParameters
 from .dsv41_channel_fp8 import _is_hcu, _is_v41
 from .hy4_ct_policy import is_hy4
 
@@ -48,7 +48,7 @@ class ChannelW4A8Method(CompressedTensorsW8A8Int8MoEMethod):
                        intermediate_size_per_partition, params_dtype, **attrs):
         if self.moe.has_bias or not self.moe.is_act_and_mul:
             raise ValueError("Channel W4A8 requires bias-free gated experts")
-        self.packed = PackedCTParameters(
+        self.packed = RawCTParameters(
             layer, num_experts, hidden_size, intermediate_size_per_partition,
             attrs["weight_loader"],
         )
