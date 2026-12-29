@@ -97,6 +97,13 @@ class Tests(unittest.TestCase):
             a.defer_autotune = True
             deferred, de = make(a)
             self.assertEqual(de["TORCHINDUCTOR_AUTOTUNE_AT_COMPILE_TIME"], "0")
+            for key in (
+                "VLLM_USE_STANDALONE_COMPILE",
+                "VLLM_USE_AOT_COMPILE",
+                "VLLM_USE_MEGA_AOT_ARTIFACT",
+            ):
+                self.assertNotIn(key, env)
+                self.assertEqual(de[key], "0")
             for flag in ("--speculative-config", "--compilation-config"):
 
                 def value(argv, flag=flag):

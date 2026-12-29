@@ -478,7 +478,10 @@ qualify an accuracy run.
 For TP2 on 96 GiB, try `--defer-autotune` in a new run directory if the
 allocator reports repeated failures in Inductor's compile-time tuning block.
 This records `TORCHINDUCTOR_AUTOTUNE_AT_COMPILE_TIME=0` in trial.json.
-The first two pilot launches set the same variable through docker exec.
+The first two pilots set only this variable through docker exec. It was
+overridden inside torch 2.13 standalone_compile. The updated switch also
+sets VLLM_USE_STANDALONE_COMPILE, VLLM_USE_AOT_COMPILE and
+VLLM_USE_MEGA_AOT_ARTIFACT to zero, keeping the ordinary Inductor backend.
 Check the installed torch build honors the override before testing.
 Keep full graph capture, normal rejection sampling and the same cache policy.
 Warm up all tested tiers and inspect logs for compilation during timing.

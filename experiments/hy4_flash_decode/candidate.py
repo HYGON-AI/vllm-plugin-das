@@ -98,7 +98,13 @@ def make(args):
         "TOKENIZERS_PARALLELISM": "false",
     }
     if getattr(args, "defer_autotune", False):
-        # Avoid live tuning buffers for all fused kernels in a compiled block.
+        # Torch 2.13 standalone_compile patches autotune_at_compile_time
+        # to True, overriding the environment during code generation.
+        env.update(
+            VLLM_USE_STANDALONE_COMPILE="0",
+            VLLM_USE_AOT_COMPILE="0",
+            VLLM_USE_MEGA_AOT_ARTIFACT="0",
+        )
         env["TORCHINDUCTOR_AUTOTUNE_AT_COMPILE_TIME"] = "0"
     env["HY4_REPLAY_STRIPE_NEW"] = "1" if args.stripe_new else "0"
     for k in (
