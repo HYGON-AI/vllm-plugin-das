@@ -14,6 +14,13 @@ import torch
 from tests.fixtures.gfx936 import load_provider, stub_fusion_binaries
 
 
+def _block_provider(monkeypatch):
+    vision = load_provider(monkeypatch, "vision")
+    # CPU blocks below use Identity in place of both projections and GELU.
+    monkeypatch.setattr(vision, "_mlp_types", lambda: (torch.nn.Identity,) * 3)
+    return vision
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_int8_runtime_preserves_entry_and_imported_alias(monkeypatch, wrapped):
     stub_fusion_binaries(monkeypatch)
@@ -51,7 +58,7 @@ def test_int8_runtime_preserves_entry_and_imported_alias(monkeypatch, wrapped):
 
 def test_dynamic_fullgraph_matches_native_block(monkeypatch):
     stub_fusion_binaries(monkeypatch)
-    vision = load_provider(monkeypatch, "vision")
+    vision = _block_provider(monkeypatch)
     lookups = []
 
     class Policy:
@@ -124,7 +131,7 @@ def test_attention_keeps_same_module_forward_proxy(monkeypatch):
 @pytest.mark.parametrize("route", ["wrapper", "fusion", "native"])
 def test_attention_preserves_existing_entry_and_fallback(monkeypatch, wrapper_first, route):
     stub_fusion_binaries(monkeypatch)
-    vision = load_provider(monkeypatch, "vision")
+    vision = _block_provider(monkeypatch)
     monkeypatch.setattr(sys.modules[__name__], "_gfx936_vision_rope", None, raising=False)
 
     class Attention:
@@ -324,7 +331,7 @@ def test_rotary_customization_after_install(monkeypatch, wrapper_first, globally
 @pytest.fixture
 def unpatched_vision_block(monkeypatch):
     stub_fusion_binaries(monkeypatch)
-    vision = load_provider(monkeypatch, "vision")
+    vision = _block_provider(monkeypatch)
     kernels = load_provider(monkeypatch, "vision_kernels")
     monkeypatch.setattr(vision, "eager", lambda x: True)
     monkeypatch.setattr(vision, "_supports_packed", lambda layer: True)
@@ -410,6 +417,27 @@ def test_block_wrapper_before_gfx936(monkeypatch, unpatched_vision_block, wrappe
                    max_seqlen=None, sequence_lengths=None)
     assert torch.all(result == (7 if wrapper else 0))
     assert calls == ["wrapper" if wrapper else "pack"]
+
+
+@pytest.mark.parametrize("target", ["linear_fc1", "linear_fc2", "act_fn"])
+def test_custom_mlp_child_type_before_install(monkeypatch, unpatched_vision_block, target):
+    block, kernels, hooks = unpatched_vision_block
+
+    class Shifted(torch.nn.Identity):
+        def forward(self, x):
+            return super().forward(x) + 7
+
+    custom = Shifted()
+    if target == "linear_fc1":
+        custom.skip_bias_add = False
+        custom.bias = block.mlp.linear_fc1.bias
+    custom.return_bias = False
+    setattr(block.mlp, target, custom)
+    monkeypatch.setattr(kernels, "norm_add_quant", lambda *a: pytest.fail("bypassed child subclass"))
+    x = torch.zeros(1344, 1, 1152, dtype=torch.bfloat16)
+    hooks.install_vision(block)
+    assert torch.all(block(x, None, None, None, None, None) == 7)
+    assert torch.all(block.mlp(x) == 7)
 
 
 @pytest.mark.parametrize("target", ["norm2", "act_fn", "linear_fc1", "linear_fc2"])
@@ -664,7 +692,7 @@ def test_packed_linear_requires_method_support(monkeypatch, unpatched_vision_blo
     block, kernels, hooks = unpatched_vision_block
     # Reload the provider to exercise the actual admission and consumption
     # logic, which the customization fixture replaces with sentinels.
-    vision = load_provider(monkeypatch, "vision")
+    vision = _block_provider(monkeypatch)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setattr(vision, "eager", lambda x: True)
     monkeypatch.setattr(vision.Vision, "_install_attention", lambda *args: None)

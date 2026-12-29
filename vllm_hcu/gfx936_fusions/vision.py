@@ -61,9 +61,10 @@ def _patch_int8_runtime(module):
     return True
 
 
-def _mlp_children(mlp):
-    return (getattr(mlp, "linear_fc1", None), getattr(mlp, "act_fn", None),
-            getattr(mlp, "linear_fc2", None))
+def _mlp_types():
+    from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+
+    return ColumnParallelLinear, torch.nn.GELU, RowParallelLinear
 
 
 def _supports_packed(layer):
@@ -101,26 +102,24 @@ class Vision:
         self.activation_name = activation_name
         self._forwards = {}
 
-    def _record_forwards(self, *layers):
-        for layer in layers:
-            forward = declared_forward(type(layer), inherited=True)
-            if forward is not None:
-                self._forwards[type(layer)] = forward
-
-    def _requires_module_call(self, *layers):
+    def _requires_module_call(self, mlp, norm=None):
         # A fallback from the strided-RoPE or GELU patch can still enter
         # this provider. Preserve the same hooks and forward overrides here.
+        children = (getattr(mlp, "linear_fc1", None), getattr(mlp, "act_fn", None),
+                    getattr(mlp, "linear_fc2", None))
+        if tuple(map(type, children)) != self.mlp_types:
+            return True
         module = torch.nn.modules.module
         return bool(module._global_forward_hooks or module._global_forward_pre_hooks or any(
             getattr(layer, "_forward_hooks", None) or getattr(layer, "_forward_pre_hooks", None)
             or "forward" in getattr(layer, "__dict__", {})
-            or type(layer) not in self._forwards
+            or self._forwards.get(type(layer)) is None
             or getattr(type(layer), "forward", None) is not self._forwards[type(layer)]
-            for layer in layers if layer is not None
+            for layer in (mlp, *children, norm) if layer is not None
         ))
 
     def run_mlp(self, mlp, x, packed=None):
-        if not henvs.optional_custom_op_enabled() or self._requires_module_call(mlp, *_mlp_children(mlp)):
+        if not henvs.optional_custom_op_enabled() or self._requires_module_call(mlp):
             if packed is not None:
                 # The carrier is the residual, not the normalized MLP input.
                 raise UnusedPrequant("Vision MLP requires native module calls")
@@ -200,7 +199,7 @@ class Vision:
             norm = layer.norm2
             hip = "hip_quant" in cfg
             if (not henvs.optional_custom_op_enabled()
-                    or hooks._requires_module_call(norm, layer.mlp, *_mlp_children(layer.mlp))
+                    or hooks._requires_module_call(layer.mlp, norm)
                     or attention.shape != x.shape or attention.dtype != x.dtype or not attention.is_contiguous()
                     or (hip and any(t.dtype != torch.bfloat16 or not t.is_contiguous()
                                     or t.data_ptr() % 8 for t in (x, attention, norm.weight, norm.bias)))):
@@ -221,7 +220,10 @@ class Vision:
             return residual + output
 
         self._install_attention(block.attn)
-        self._record_forwards(getattr(block, "norm2", None), *_mlp_children(block.mlp))
+        # A subclass on the first block can declare its own forward. Only
+        # the known Core layer types are eligible for direct operator calls.
+        self.mlp_types = _mlp_types()
+        self._forwards = {cls: declared_forward(cls) for cls in (*self.mlp_types, torch.nn.LayerNorm)}
         # A later proxy can copy either function's metadata. Only the exact
         # GELU entry over the original MLP may be bypassed.
         native = declared_forward(mlp_cls)
@@ -298,7 +300,11 @@ def install(module, model, audit):
     activation = importlib.import_module("vllm.model_executor.layers.activation")
     policy = Policy("vision", audit)
     policy.verify((module, int8, vision, rope, activation))
+    block = model.visual.blocks[0]
+    if (type(block) is not vision.Qwen3_VisionBlock or type(block.mlp) is not vision.Qwen3_VisionMLP
+            or type(block.attn) is not rope.Qwen2_5_VisionAttention):
+        return
     if not _patch_int8_runtime(int8):
         # Do not pass packed inputs to a customized linear implementation.
         return
-    Vision(policy, model.config.vision_config.hidden_act).install_vision(model.visual.blocks[0])
+    Vision(policy, model.config.vision_config.hidden_act).install_vision(block)
