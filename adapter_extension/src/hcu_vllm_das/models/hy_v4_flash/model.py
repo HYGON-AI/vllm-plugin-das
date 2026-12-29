@@ -28,6 +28,18 @@ from .core_moe import HYV4FlashFeedForward, HYV4FlashMoE, _check_quantization
 from .fullgraph_runner import _admits_hisparse_graph
 from .runtime import is_hcu_platform
 
+# The target model must account for draft-only checkpoint entries without
+# consuming them as target weights. Keep the list exact to catch typos.
+_DFLY_LOGIT_CORRECTION_WEIGHTS = frozenset((
+    "logit_correction.down_proj.weight",
+    "logit_correction.embed_norm.weight",
+    "logit_correction.gate_proj.weight",
+    "logit_correction.hidden_norm.weight",
+    "logit_correction.out_proj.weight",
+    "logit_correction.slot_scale",
+    "logit_correction.up_proj.weight",
+))
+
 _EXPERT_WEIGHT = re.compile(
     r"(.*\.experts)\.(?:(\d+)\.)?(gate_proj|up_proj|down_proj|gate_up_proj)"
     r"(\.weight(?:_scale(?:_inv)?|_packed|_shape)?|_scale(?:_inv)?)?"
@@ -634,6 +646,8 @@ class HYV4FlashForCausalLM(HYV4ForCausalLMWithFactories):
                     layer = local.removeprefix("layers.").split(".", 1)[0]
                     declared = count > 0 and layer.isdigit() and 0 <= int(layer) < count
                     if prefix == "model.dfly_layers." and count > 0:
+                        if getattr(self.config, "dfly_enable_logit_correction", False) is True:
+                            declared |= local in _DFLY_LOGIT_CORRECTION_WEIGHTS
                         declared |= local.startswith(
                             (
                                 "mtp_fusion.",
