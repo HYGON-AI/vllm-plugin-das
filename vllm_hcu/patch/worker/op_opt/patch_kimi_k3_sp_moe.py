@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Sequence-parallel MoE (SP-MoE) for the Kimi-K3 AMD attn-residual layer.
+"""Sequence-parallel MoE (SP-MoE) for the Kimi-K3 HCU attn-residual layer.
 
 Opt-in with ``VLLM_HCU_K3_SP_MOE=1``. Unset or ``0`` (the default) leaves the
 target module untouched: the patch only sets its marker and installs nothing.
@@ -32,7 +32,7 @@ is how many of those rows are real (``< N``)::
     shard  KimiMoE: gate, latent down-proj, DeepEP dispatch of S rows,
            masked GEMM, combine, latent up-proj
            shared expert: plain MLP(x_local) over disable_tp full-width
-           (replicated) weights -- no collective; the amd KimiMLP is
+           (replicated) weights -- no collective; the HCU KimiMLP is
            rebuilt at layer construction (see _replicate_shared_experts)
     shard  prefix_local += moe_local
     AG     -> prefix_sum[N_pad] -> [:N]           (collective 2)
@@ -42,7 +42,7 @@ Per MoE layer this is RS+AG (2 collectives; today it is AR(o_proj) + AR
 communication volume stays the same), and the shared expert contributes
 none of them: its weights are rebuilt as disable_tp full-width
 parameters -- the nvidia ``KimiMLP`` replicate semantics, applied here by
-reconstructing the projections because the amd construction ships no
+reconstructing the projections because the model constructor ships no
 replication switch. Each rank's DeepEP dispatch drops from ``N`` to
 ``ceil(N/TP)`` rows.
 
@@ -84,7 +84,7 @@ layers this patch, at the instance level only:
   collective -- the nvidia ``KimiMLP`` replicate semantics (and
   deepseek_v2's ``ReplicatedLinear`` shared experts) that upstream uses
   for the same problem, applied by reconstructing the projections since
-  the amd construction ships no replication switch. Weights load at their
+  the model constructor ships no replication switch. Weights load at their
   full widths afterwards -- identical loading semantics to a
   ``ReplicatedLinear``;
 * makes that runner's ``_maybe_reduce_shared_expert_output`` a passthrough;
@@ -1142,7 +1142,7 @@ def _wrap_shared_experts(shared: torch.nn.Module, tp_size: int) -> None:
             f"{SHARED_REPLICATE_SWITCH}=0: shared expert down_proj must emit TP partial sums"
         )
     # SharedExperts must call this forward, not bypass it via a quantized
-    # fast path. This is the original amd KimiMLP signature and row domain.
+    # fast path. This is the original HCU KimiMLP signature and row domain.
     require_exact_signature(original_forward, "KimiMLP.forward", positional=("x",))
 
     @functools.wraps(original_forward)
@@ -1175,7 +1175,7 @@ def _replicate_shared_experts(shared: torch.nn.Module, tp_size: int) -> str:
     nvidia ``KimiMLP`` replicate semantics (``vllm/models/kimi_k3/nvidia/
     model.py``: under sequence parallelism the shared expert's projections
     are ``disable_tp``-replicated and the block needs no collective). Applied
-    to the amd row-sharded SP path it removes the shared expert's AG->MLP->RS
+    to the HCU row-sharded SP path it removes the shared expert's AG->MLP->RS
     pair entirely: every rank holds the full shared weights and computes its
     own rows directly, exactly like the reference ``MLP(x)`` restricted to
     this rank's rows.
@@ -1207,7 +1207,7 @@ def _replicate_shared_experts(shared: torch.nn.Module, tp_size: int) -> str:
         return "already replicated"
 
     # Forward contracts this rebuild preserves (KimiMLP.forward unpacks the
-    # bias tuples and down never reduces; the amd construction sets both).
+    # bias tuples and down never reduces; the model constructor sets both).
     if getattr(gate_up, "return_bias", True) is not True or getattr(
         down, "return_bias", True
     ) is not True:

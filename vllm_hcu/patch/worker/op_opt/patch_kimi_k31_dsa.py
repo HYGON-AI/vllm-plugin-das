@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Route Kimi-K3.1 DSA full-attention layers through the HCU sparse MLA path.
 
-Three exact-name post-import hooks on ``vllm.models.kimi_k3.amd.linear``:
+Three exact-name post-import hooks on the Kimi-K3 linear module:
 
 * ``KimiLinearModel.__init__`` -- for ``model_type == kimi_k31`` checkpoints
   with ``text_config.dsa_config``, create the model-level shared
