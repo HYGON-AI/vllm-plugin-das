@@ -882,6 +882,14 @@ Build `adapter_extension/`. Pin Core to `770a0d5eab903ce8c34f7fd24334cb190dabae9
 Run the current `tests/vllm036` suite through `tools/run_v036_ci.py`. Validate the actual release in installed subprocesses, compare the
 workflow checkout with version.py and keep all existing JUnit and authorization
 checks. The 0.36 image has its own digest variable `HCU_CI_IMAGE_V036`.
+Report source checks, independent wheel runs and hosted HCU jobs separately. Check that the
+default branch contains the PR workflow and that a reviewed image digest is available before
+counting hosted coverage. A missing or skipped device job provides no hardware evidence.
+For mixed compressed-tensors checkpoints, share the per-group format predicate across method
+selection and indexer loading. Test scale-first and weight-first reloads, a real scale owner
+and the custom-op switch. Check stacked and numbered expert targets, ignore patterns and
+partial shards under both DeepEP modes. A class inferred from Linear must preserve explicit
+rules. Reject inconsistent projections before choosing a fused method.
 For INT8 test the compressed-tensors consumer with explicit aiter, verify that auto still reaches Core, then replay changed inputs and reloaded weights. Record eager, graph and official Triton errors independently.
 On 0.36 prefer the native SHUFFLE-aware paged MQA dispatcher when both page sizes agree with the writer. Test 32 and 64 pools per page, partially supported legacy ABIs, and real prefill and decode separately. Confirm NUMA policy, KV growth and AWQ execution in engine logs.
 ### vLLM serve 参数与 CUDA Graph 验收

@@ -465,6 +465,92 @@ def test_single_mtp_decoder_checks_all_native_experts(monkeypatch, backend, vari
         assert quant.get_quant_method(layer, prefix) == expected[variant]
 
 
+@pytest.mark.parametrize("backend", [
+    "deepep_high_throughput", "deepep_low_latency", "allgather_reducescatter",
+])
+@pytest.mark.parametrize("rule, expected", [
+    ("alias", "w4"), ("ignore", "bf16"), ("packed", "w4"), ("int8", "int8"),
+    ("mixed", "error"), ("partial-ignore", "error"), ("split", "w4"),
+    ("mixed-shards", "error"), ("partial-shard", "error"),
+    ("explicit-class", "int8"), ("numbered", "int8"),
+])
+def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, rule, expected):
+    from replay_dsv41_int8_linear import ct_description
+    from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
+    from hcu_vllm_das import environment
+
+    prefix = "model.layers.78.mlp.experts"
+    gate, down = prefix + ".gate_up_proj", prefix + ".down_proj"
+    raw = ct_description()
+    groups = raw["config_groups"]
+    linear = groups["linear"]
+    packed = groups["draft"] = dict(
+        linear, format="pack-quantized", weights=dict(linear["weights"], num_bits=4),
+        targets=[r"re:^model\.decoder\.mlp\.experts\.\d+\.(gate|up|down)_proj$"])
+    if rule == "ignore":
+        raw["ignore"] = [gate, down]
+    elif rule == "partial-ignore":
+        raw["ignore"] = [down]
+    elif rule == "int8":
+        linear["targets"].extend([gate, down])
+    elif rule == "mixed":
+        packed["targets"].append(gate)
+        linear["targets"].append(down)
+    elif rule in ("split", "mixed-shards", "partial-shard"):
+        packed["targets"].extend([prefix + ".gate_proj", down])
+        if rule != "partial-shard":
+            group = packed if rule == "split" else linear
+            group["targets"].append(prefix + ".up_proj")
+    elif rule != "alias":
+        packed["targets"].extend([r"re:^model\.layers\.78\.mlp\.experts\.gate_up_proj$", down])
+        if rule == "explicit-class":
+            linear["targets"].append("RoutedExperts")
+        if rule == "numbered":
+            linear["targets"].append(r"re:^model\.layers\.78\.mlp\.experts\.\d+\..+$")
+
+    # Parse the actual CT groups and run Core's target and ignore resolution.
+    monkeypatch.setattr(provider, "_is_hcu", lambda: True)
+    monkeypatch.setattr(environment, "optional_custom_ops_allowed", lambda: True)
+    monkeypatch.setattr(provider, "DeepEPChannelInt8Method", lambda *args: "int8")
+    if expected == "int8" and backend == "allgather_reducescatter":
+        # Core owns the standard INT8 kernel, even in a mixed checkpoint.
+        monkeypatch.setattr(provider.CompressedTensorsConfig, "get_quant_method", lambda *args: "core")
+        expected = "core"
+    monkeypatch.setattr(provider, "ChannelW4A8Method", lambda *args: "w4")
+    monkeypatch.setattr(UnquantizedFusedMoEMethod, "__init__", lambda self, moe: None)
+    quant = provider.ChannelW4A8Config.from_config(raw)
+    quant.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    hf = SimpleNamespace(num_hidden_layers=78, num_nextn_predict_layers=1)
+    cfg = SimpleNamespace(quant_config=quant, model_config=SimpleNamespace(hf_config=hf))
+    draft = provider.single_decoder_config(cfg).quant_config
+    layer = object.__new__(provider.RoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.ckpt_gate_proj_name = "gate_proj"
+    layer.ckpt_up_proj_name = "up_proj"
+    layer.ckpt_down_proj_name = "down_proj"
+    layer.moe_config = SimpleNamespace(num_logical_experts=2, moe_backend="auto",
+                                     moe_parallel_config=SimpleNamespace(use_ep=True, all2all_backend=backend))
+    if expected == "error":
+        with pytest.raises(ValueError, match="uniform|same scheme|multiple"):
+            draft.get_quant_method(layer, prefix)
+    else:
+        result = draft.get_quant_method(layer, prefix)
+        if expected == "bf16":
+            assert isinstance(result, UnquantizedFusedMoEMethod)
+        else:
+            assert result == expected
+    assert ("RoutedExperts" in quant.target_scheme_map) == (rule == "explicit-class")
+    if rule in ("packed", "split", "ignore", "partial-ignore", "mixed"):
+        # Main model has no draft alias. Native rules still apply.
+        if expected == "error":
+            with pytest.raises(ValueError, match="uniform|same scheme|multiple"):
+                quant.get_quant_method(layer, prefix)
+        elif expected == "bf16":
+            assert isinstance(quant.get_quant_method(layer, prefix), UnquantizedFusedMoEMethod)
+        else:
+            assert quant.get_quant_method(layer, prefix) == expected
+
+
 @pytest.mark.parametrize("backend", ["deepep_high_throughput", "deepep_low_latency", "deepep_auto",
                                      "allgather_reducescatter"])
 @pytest.mark.parametrize("tp,ep,reduced,skip", [

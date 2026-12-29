@@ -97,6 +97,11 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 链接、提交和配套 wheel。检查实际安装版本、镜像和 DTK。禁止把 0.33 历史实测当作
 0.36 的验收。升级引用以 `.github/workflows/hcu-pr-ci-v036.yml` 锁定的 Core 为准。
 
+混合量化同时审查选路与权重重载。逐组检查格式覆盖和 BF16 索引器的缩放参数归属。
+对 DeepEP 高吞吐和低延时分别验证编号专家、堆叠投影、分片与 ignore，检查从
+`Linear` 推导的 `RoutedExperts` 是否遮蔽显式规则。将源码检查、独立装包回归
+与托管 HCU 作业分别列出，缺少镜像或未触发的作业不得计入通过数。
+
 在 Plugin 根目录执行 [示例](example/usage.md)。脚本只生成材料，默认不发布。
 远程 PR 比较前刷新基线与 head，验证 PR 号码、仓库、目标分支和 SHA。不要直接运行
 未审查的 PR 脚本。先读 `meta.json` 和 `change.diff`，再读修改处的调用者、上下文、

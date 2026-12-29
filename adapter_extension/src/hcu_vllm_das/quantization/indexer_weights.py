@@ -4,23 +4,38 @@ from collections.abc import Iterable, Iterator
 
 import torch
 
+from .ct_w4a8_schema import has_channel_w4a8_group
+
 
 def bf16_indexer_weights(
     weights: Iterable[tuple[str, torch.Tensor]],
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Join only wk weight/scale pairs. Preserve all other projection formats."""
+    """Join only INT8 wk pairs. Core filters other stages later in the stream."""
     pending: dict[str, torch.Tensor] = {}
+    native_scales: set[str] = set()
     for name, tensor in weights:
         scale = name.endswith(".indexer.wk.weight_scale")
-        quantized = name.endswith(".indexer.wk.weight") and tensor.dtype == torch.int8
-        if not (scale or quantized):
+        if not (scale or name.endswith(".indexer.wk.weight")):
             yield name, tensor
             continue
         key = name.removesuffix("_scale")
         other = key if scale else key + "_scale"
+        if name in pending or (not scale and other in native_scales):
+            raise ValueError(f"duplicate indexer tensor {name}")
+        if name in native_scales:
+            native_scales.remove(name)
+            yield name, tensor
+            continue
+        if not scale and tensor.dtype != torch.int8:
+            # A native FP8 scale can arrive first. Otherwise remember only
+            # its name, since BF16 weights can also arrive without scales.
+            if other in pending:
+                yield other, pending.pop(other)
+            else:
+                native_scales.add(other)
+            yield name, tensor
+            continue
         if other not in pending:
-            if name in pending:
-                raise ValueError(f"duplicate indexer tensor {name}")
             pending[name] = tensor
             continue
         partner = pending.pop(other)
@@ -47,8 +62,11 @@ def _bind_core_loader(owner):
     @wraps(original)
     def load_weights(self, weights):
         cfg = getattr(getattr(self, "config", None), "quantization_config", None)
+        # Top-level packed checkpoints also cover the explicit W4A16 reader.
+        # Mixed checkpoints declare their packed experts in config_groups.
         if (isinstance(cfg, dict) and cfg.get("quant_method") == "compressed-tensors"
-                and cfg.get("format") == "pack-quantized" and optional_custom_ops_allowed()
+                and optional_custom_ops_allowed()
+                and (cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg))
                 and _uses_bf16_indexer(self)):
             weights = bf16_indexer_weights(weights)
         return original(self, weights)

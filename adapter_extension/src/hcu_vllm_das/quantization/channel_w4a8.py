@@ -18,17 +18,11 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
 
-from .ct_w4a8_schema import schema_matches
+from .ct_w4a8_schema import channel_int4_group as _channel_int4
+from .ct_w4a8_schema import has_channel_w4a8_group, schema_matches
 from .ct_w4a8_weights import PackedCTParameters
 from .dsv41_channel_fp8 import _is_hcu, _is_v41
 from .hy4_ct_policy import is_hy4
-
-
-def _channel_int4(group, default_format=None):
-    return (isinstance(group, dict)
-            and group.get("format", default_format) == "pack-quantized"
-            and not group.get("output_activations")
-            and schema_matches(group.get("weights"), group.get("input_activations")))
 
 
 def expand_codes(packed):
@@ -129,17 +123,20 @@ class DeepEPChannelInt8Method(CompressedTensorsW8A8Int8MoEMethod):
         return super().apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
 
 
-def _deep_ep_int8(scheme, moe):
+def _channel_int8(scheme):
     from ..environment import optional_custom_ops_allowed
 
     return (isinstance(scheme, dict) and scheme.get("format") == "int-quantized"
             and not scheme.get("output_activations")
             and schema_matches(scheme.get("weights"), scheme.get("input_activations"),
                                weight_bits=8)
-            and moe.moe_parallel_config.use_ep
-            and moe.moe_parallel_config.all2all_backend in (
-                "deepep_high_throughput", "deepep_low_latency")
             and _is_hcu() and optional_custom_ops_allowed())
+
+
+def _deep_ep_int8(scheme, moe):
+    return (_channel_int8(scheme) and moe.moe_parallel_config.use_ep
+            and moe.moe_parallel_config.all2all_backend in (
+                "deepep_high_throughput", "deepep_low_latency"))
 
 
 def _int8_method(scheme, moe, prefix):
@@ -170,10 +167,7 @@ class ChannelW4A8Config(CompressedTensorsConfig):
                 or hf_quant_cfg.get("quant_method") != "compressed-tensors"
                 or not _is_hcu() or _is_v41(hf_config) or is_hy4(hf_config)):
             return None
-        groups = hf_quant_cfg.get("config_groups")
-        if isinstance(groups, dict) and any(
-            _channel_int4(group, hf_quant_cfg.get("format")) for group in groups.values()
-        ):
+        if has_channel_w4a8_group(hf_quant_cfg):
             from ..ct_w4a8_activation import check_health
             check_health()
             return cls.get_name()
@@ -200,51 +194,71 @@ class ChannelW4A8Config(CompressedTensorsConfig):
         if missing:
             self._experts_from_linear = "RoutedExperts" in self.target_scheme_map
 
+    def _has_expert_rule(self, layer, name, *, direct=False):
+        mapping = {} if direct else self.packed_modules_mapping
+        if should_ignore_layer(name, self.ignore, mapping):
+            return True
+        target = find_matched_target(name, layer, self.target_scheme_map.keys(), mapping)
+        return target is not None and not (
+            target == "RoutedExperts" and getattr(self, "_experts_from_linear", False))
+
+    def _stacked_expert_rules(self, layer, prefix, projections):
+        # Use Core's stacked names and direct-name precedence. Inspect each
+        # component when a fused match would otherwise report just shard zero.
+        gate_up = {("gate_proj", "up_proj"): "gate_up_proj", ("w1", "w3"): "w13"}.get(
+            projections[:2])
+        for proj in ((gate_up, projections[2]) if gate_up else projections):
+            if proj is None:
+                continue
+            name = f"{prefix}.{proj}"
+            direct = self._has_expert_rule(layer, name, direct=True)
+            shards = self.packed_modules_mapping.get(proj, ())
+            if direct or not shards:
+                yield name, direct
+            else:
+                for shard in shards:
+                    name = f"{prefix}.{shard}"
+                    yield name, self._has_expert_rule(layer, name)
+
     def _draft_expert_scheme(self, layer, prefix):
         """Resolve a single decoder group without overriding native layer rules."""
         index = getattr(self, "_draft_index", None)
         if index is None or not ("." + prefix).endswith(f".model.layers.{index}.mlp.experts"):
             return None
-        inferred = getattr(self, "_experts_from_linear", False)
         projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
                        layer.ckpt_down_proj_name)
-
-        def has_native_rule(name):
-            if should_ignore_layer(name, self.ignore, self.packed_modules_mapping):
-                return True
-            target = find_matched_target(
-                layer_name=name, module=layer, targets=self.target_scheme_map.keys(),
-                fused_mapping=self.packed_modules_mapping,
-            )
-            # Only Core's inferred Linear fallback may yield to an alias.
-            return target is not None and not (target == "RoutedExperts" and inferred)
 
         first = None
         for expert in range(layer.moe_config.num_logical_experts):
             for proj in projections:
                 suffix = f"{expert}.{proj}"
-                if has_native_rule(f"{prefix}.{suffix}"):
+                if self._has_expert_rule(layer, f"{prefix}.{suffix}"):
                     return None
                 alias = self.get_scheme_dict(layer, f"model.decoder.mlp.experts.{suffix}")
                 if not _channel_int4(alias) or (first is not None and alias != first):
                     return None
                 first = alias
 
-        # Core 0.36 also probes unnumbered, stacked checkpoints. Leave even
-        # a partial match to CompressedTensorsMoEMethod for its uniformity check.
-        gate_up = {("gate_proj", "up_proj"): "gate_up_proj", ("w1", "w3"): "w13"}.get(
-            projections[:2])
-        stacked = (gate_up, projections[2]) if gate_up else projections
-        for proj in stacked:
-            if proj is None:
-                continue
-            # A lone shard target is invisible to Core's all-shards match.
-            # Defer a partial ignore too, before probing the fused name can
-            # raise for a lookup Core may skip after matching Linear.
-            shards = self.packed_modules_mapping.get(proj, ())
-            if any(has_native_rule(f"{prefix}.{name}") for name in (*shards, proj)):
-                return None
+        if any(hit for _, hit in self._stacked_expert_rules(layer, prefix, projections)):
+            return None
         return first
+
+    def _stacked_scheme(self, layer, prefix, projections, fallback):
+        # Core only probes stacked targets if its numbered lookups all miss.
+        # An automatically added RoutedExperts class masks that miss.
+        if not getattr(self, "_experts_from_linear", False):
+            return fallback
+        rules = list(self._stacked_expert_rules(layer, prefix, projections))
+        if not any(hit for _, hit in rules):
+            return fallback
+        if any(self._has_expert_rule(layer, f"{prefix}.{expert}.{proj}")
+               for expert in range(layer.moe_config.num_logical_experts)
+               for proj in projections if proj is not None):
+            return fallback
+        schemes = [self.get_scheme_dict(layer, name) for name, _ in rules]
+        if not all(hit for _, hit in rules) or any(s != schemes[0] for s in schemes):
+            raise ValueError(f"Fused MoE requires uniform stacked projections in {prefix}")
+        return schemes[0]
 
     def _require_uniform_experts(self, layer, prefix, projections, scheme, kind):
         # Core 0.36 also samples only expert zero. Falling back on a
@@ -271,9 +285,25 @@ class ChannelW4A8Config(CompressedTensorsConfig):
             draft = self._draft_expert_scheme(layer, prefix)
             if draft is not None:
                 return channel_moe_method(draft, layer.moe_config, prefix)
-            if all(item == scheme for item in schemes) and _deep_ep_int8(scheme, layer.moe_config):
-                self._require_uniform_experts(layer, prefix, projections, scheme, "DeepEP INT8")
-                return _int8_method(scheme, layer.moe_config, prefix)
+            if all(item == scheme for item in schemes) and _channel_int8(scheme):
+                # Resolve checkpoint formats before choosing communication kernels.
+                # Switching from allgather to DeepEP must not change weight bits.
+                numbered = scheme
+                scheme = self._stacked_scheme(layer, prefix, projections, numbered)
+                if _channel_int4(scheme):
+                    return channel_moe_method(scheme, layer.moe_config, prefix)
+                if _deep_ep_int8(scheme, layer.moe_config):
+                    self._require_uniform_experts(layer, prefix, projections, numbered, "DeepEP INT8")
+                    return _int8_method(scheme, layer.moe_config, prefix)
+                if scheme != numbered:
+                    # Let Core handle ignored and other native stacked formats
+                    # without re-adding the inferred class on this lookup.
+                    from copy import copy
+
+                    native = copy(self)
+                    native.target_scheme_map = {k: v for k, v in self.target_scheme_map.items()
+                                                if k not in ("Linear", "RoutedExperts")}
+                    return super(ChannelW4A8Config, native).get_quant_method(layer, prefix)
         return super().get_quant_method(layer, prefix)
 
 
