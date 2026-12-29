@@ -31,6 +31,9 @@ class Tests(unittest.TestCase):
                 model=root,
                 tokenizer=root,
                 offload=False,
+                private_engram=False,
+                drafts=5,
+                draft_sample="greedy",
                 profile=False,
             )
             cmd, env = make(a)
@@ -48,6 +51,13 @@ class Tests(unittest.TestCase):
                 json.loads(other[other.index("--engram-config") + 1]),
                 {"cpu_offload": True, "dp_shared_memory": True},
             )
+            a.run = root / "private"
+            a.private_engram = True
+            private, _ = make(a)
+            self.assertEqual(
+                json.loads(private[private.index("--engram-config") + 1]),
+                {"cpu_offload": True, "dp_shared_memory": False},
+            )
             self.assertIn("--enable-prefix-caching", cmd)
             self.assertEqual(env["HIP_VISIBLE_DEVICES"], a.devices)
             self.assertEqual(
@@ -58,9 +68,60 @@ class Tests(unittest.TestCase):
             )
             with self.assertRaises(FileExistsError):
                 make(a)
+            for k in (2, 3, 5):
+                a.draft_sample = "probabilistic"
+                a.drafts = k
+                a.run = root / str(k)
+                new, _ = make(a)
+                self.assertEqual(
+                    json.loads(new[new.index("--speculative-config") + 1])[
+                        "num_speculative_tokens"
+                    ],
+                    k,
+                )
+                self.assertEqual(
+                    json.loads(new[new.index("--speculative-config") + 1])[
+                        "draft_sample_method"
+                    ],
+                    "probabilistic",
+                )
+                sizes = json.loads(new[new.index("--compilation-config") + 1])[
+                    "cudagraph_capture_sizes"
+                ]
+                self.assertEqual(max(sizes), a.seqs * (1 + k))
+                self.assertTrue(all(i * (1 + k) in sizes for i in range(1, a.seqs + 1)))
             a.devices = "0,1,2,3,4,5,6,6"
             with self.assertRaises(ValueError):
                 make(a)
+
+    def test_idle_only(self):
+        import idle_guard as guard
+
+        p = SimpleNamespace(
+            is_moe_model=False,
+            enable_expert_parallel=False,
+            pipeline_parallel_size=1,
+            tensor_parallel_size=4,
+        )
+        cfg = SimpleNamespace(parallel_config=p, kv_transfer_config=None)
+        owner = SimpleNamespace(
+            dp_size=2,
+            _flash_pd=False,
+            _hy4_pd_role=None,
+            _hisparse_config_owner=None,
+            _draft_vllm_config=cfg,
+            _flash_ep_graph=True,
+            _flash_tp_dp_graph=False,
+            _flash_ep_target_tp_size=4,
+        )
+        self.assertTrue(guard.supported(owner, object()))
+        self.assertFalse(guard.idle_only(owner, object()))
+        self.assertFalse(guard.supported(owner, None))
+        p.enable_expert_parallel = True
+        self.assertFalse(guard.supported(owner, object()))
+        p.enable_expert_parallel = False
+        cfg.kv_transfer_config = object()
+        self.assertFalse(guard.supported(owner, object()))
 
     def test_route(self):
         c = SimpleNamespace(

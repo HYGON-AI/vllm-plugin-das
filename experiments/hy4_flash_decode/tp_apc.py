@@ -22,9 +22,9 @@ ADMISSION = """
         and not parallel.enable_eplb and cfg.lora_config is None
         and cfg.kv_transfer_config is None and cfg.speculative_config is not None
         and cfg.speculative_config.rejection_sample_method == "standard"
-        and cfg.speculative_config.num_speculative_tokens == 5
-        and cfg.scheduler_config.max_num_seqs * 6 <= cfg.scheduler_config.max_num_batched_tokens
-        and cfg.scheduler_config.max_num_seqs * 6 <= cfg.scheduler_config.max_num_scheduled_tokens
+        and cfg.speculative_config.num_speculative_tokens in (2, 3, 5)
+        and cfg.scheduler_config.max_num_seqs * (1 + cfg.speculative_config.num_speculative_tokens) <= cfg.scheduler_config.max_num_batched_tokens
+        and cfg.scheduler_config.max_num_seqs * (1 + cfg.speculative_config.num_speculative_tokens) <= cfg.scheduler_config.max_num_scheduled_tokens
     )
 """
 

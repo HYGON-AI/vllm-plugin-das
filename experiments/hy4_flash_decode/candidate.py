@@ -18,9 +18,14 @@ def make(args):
         )
     if tp * dp != len(devices) or len(set(devices)) != len(devices):
         raise ValueError("Supply exactly TP x DP distinct devices")
+    if args.private_engram and (not args.offload or dp < 2):
+        raise ValueError("Private Engram requires host offload and multiple DP workers")
     if args.ep and dp < 2:
         raise ValueError("This EP trial requires DP")
-    if args.port < 1024 or args.port > 65530 or args.seqs * 6 > args.budget:
+    if args.drafts not in (2, 3, 5):
+        raise ValueError("Supported draft counts are 2, 3 and 5")
+    width = args.drafts + 1
+    if args.port < 1024 or args.port > 65530 or args.seqs * width > args.budget:
         raise ValueError("Check ports and DFly token budget")
     if args.ep and args.budget not in (64, 384):
         raise ValueError("The native low latency transport requires 64 or 384")
@@ -72,9 +77,12 @@ def make(args):
         cfg["hy4_flash_ll_capacity"] = args.budget
         # With nonzero RDMA storage, the single-node LL buffer must fit signed int32.
         env["VLLM_DEEPEP_BUFFER_SIZE_MB"] = "1024"
+    if args.draft_sample not in ("greedy", "probabilistic"):
+        raise ValueError("Invalid draft sampling method")
     spec = {
+        "draft_sample_method": args.draft_sample,
         "method": "dfly",
-        "num_speculative_tokens": 5,
+        "num_speculative_tokens": args.drafts,
         "enforce_eager": False,
         "kv_cache_dtype": "fp8_ds_mla",
         "rejection_sample_method": "standard",
@@ -82,7 +90,9 @@ def make(args):
     compilation = {
         "mode": 3,
         "cudagraph_mode": "FULL_AND_PIECEWISE",
-        "cudagraph_capture_sizes": [1, 2, 4] + list(range(6, 6 * args.seqs + 1, 6)),
+        "cudagraph_capture_sizes": sorted(
+            {1, 2, min(4, width)} | set(range(width, width * args.seqs + 1, width))
+        ),
         "inductor_compile_config": {"benchmark_combo_kernel": False},
         "cache_dir": str(root / "cc" / "graphs"),
     }
@@ -149,7 +159,10 @@ def make(args):
         "compressed-tensors",
         "--engram-config",
         json.dumps(
-            {"cpu_offload": args.offload, "dp_shared_memory": args.offload and dp > 1}
+            {
+                "cpu_offload": args.offload,
+                "dp_shared_memory": args.offload and dp > 1 and not args.private_engram,
+            }
         ),
         "--additional-config",
         json.dumps(cfg),
@@ -180,7 +193,8 @@ def make(args):
         )
     files = {
         str(f.relative_to(src)): hashlib.sha256(f.read_bytes()).hexdigest()
-        for f in sorted((src / "hcu_vllm_das").rglob("*.py"))
+        for f in sorted(src.rglob("*.py"))
+        if not f.is_symlink()
     }
     (root / "trial.json").write_text(
         json.dumps(
@@ -252,7 +266,16 @@ if __name__ == "__main__":
     p.add_argument("--devices", required=True)
     p.add_argument("--ep", action="store_true")
     p.add_argument("--offload", action="store_true")
+    p.add_argument(
+        "--private-engram",
+        action="store_true",
+        help="Use independently pinned host tables on each DP worker",
+    )
     p.add_argument("--seqs", type=int, default=16)
+    p.add_argument(
+        "--draft-sample", choices=("greedy", "probabilistic"), default="greedy"
+    )
+    p.add_argument("--drafts", type=int, choices=(2, 3, 5), default=5)
     p.add_argument("--budget", type=int, default=384)
     p.add_argument("--fraction", type=float, default=0.90)
     p.add_argument("--profile", action="store_true")

@@ -53,7 +53,8 @@ Use a fresh directory and `--profile` for a separate torch profiler run.
 ## Scope of the trial copies
 
 * The HCU adapter and Core must agree on CPU storage for frozen Engram tables.
-  Only TP2 DP2 uses shared host tables in this sweep. For EP8 the local LL
+  For TP2 DP2, compare shared host tables with independent pinned copies using
+  `--offload --private-engram`. Check the host pinning limit first. For EP8 the local LL
   buffer is 1024 MiB alongside a separately computed RDMA buffer.
 * The AITER package on this host lacks the exact N=384 configuration needed by
   the 4-card non-EP trials. stage_moe.py installs a process-local lookup for
@@ -64,8 +65,8 @@ Use a fresh directory and `--profile` for a separate torch profiler run.
   as noise until repeated in isolation. Run verify_moe.py on a free card to check
   the combined table against the repository's torch_reference before reuse.
 * The source EP owner admits gfx936 only. stage_ep8.py creates a separate
-  gfx938/64CU owner for TP4 DP2, eight local EP ranks, 64 experts per rank,
-  one RDMA domain and LL capacity 384. It retains weight and shape checks.
+  gfx938/64CU owner for TP4 DP2 EP8 or TP2 DP2 EP4. Each EP rank owns 64 or 128
+  experts respectively. Both require one RDMA domain and LL capacity 384 or 64. It retains weight and shape checks.
   Porting a device guard alone provides no evidence of numerical correctness.
 
 ## Measurement
@@ -92,3 +93,34 @@ preemptions and output TPM divided by all physical devices. The two D targets
 are 110,000 and 45,000 output TPM/card at mean TPOT ≤ 6.67 ms. These local KV
 replays do not measure full PD transfer or accuracy. The client's standard tiers
 cap at 20 concurrent requests across the entire service.
+
+## Controlled follow-ups
+
+Use a fresh run directory and record the command and trial.json for each variant.
+Keep the target sampler and temperature unchanged. The baseline explicitly sets
+`--drafts 5 --draft-sample greedy`. Change only the second option to
+`--draft-sample probabilistic` for a first comparison using the checkpoint's
+recommended draft distribution. Check the resolved Core config in the server log.
+Then compare `--drafts 2` and `--drafts 3` at fixed draft sampling. Each option
+generates its own list of capture sizes including the bonus token. Compare the
+time per iteration alongside accepted tokens per iteration and the client's TPOT.
+
+For a separate cold-start experiment run the following **inside the server image**
+before launching the isolated plugin. Run it on a new copy without an existing
+adapter. The overlay links the local wheel and must be regenerated in each image.
+
+```bash
+python3 -B stage_index.py ../hy4_flash_share_20261212/prepare_dynamic_indexpool.py "$WORK/mixed_src"
+```
+
+This uses the same source-hash checks and runtime scalars as the existing
+prefill experiment. Measure first-touch compilation separately from steady decode.
+
+For an independent idle-DP experiment use
+`python3 -B stage_idle.py "$WORK/ep8_src" "$WORK/idle_src"` and run with
+`--src "$WORK/idle_src"`. Only a named V2 worker idle batch with discarded
+dense draft results may return early, after target execution. Real requests,
+profiling, graph capture, PD transfers and other Core revisions keep their
+existing path. Keep TP peers in the same experiment. Verify inactive ranks
+with a separate trace and compare mixed busy/idle DP utilization against an
+all-busy control. These switches are experiments and require device validation.

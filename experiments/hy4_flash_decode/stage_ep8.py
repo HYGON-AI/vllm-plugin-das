@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Isolate the supernode TP4 DP2 EP8 LL trial from the gfx936 source."""
+"""Isolate the supernode TP2/4 DP2 EP4/8 LL trial from the gfx936 source."""
 
 import hashlib
 import shutil
@@ -13,11 +13,11 @@ GUARD = """        if (props.gcnArchName.split(':')[0], props.multi_processor_co
 TRIAL = """        # Same local W4A8 geometry as the supernode native1536 LL adapter.
         # Keep the dense draft outside the target's EP group.
         if ((props.gcnArchName.split(':')[0], props.multi_processor_count) != ('gfx938', 64)
-                or self._ranks != 8 or self._local != 64 or self._capacity != 384
+                or (self._ranks, self._local) not in ((4, 128), (8, 64)) or self._capacity not in (64, 384)
                 or self.moe.moe_parallel_config.dp_size != 2
-                or self._buffer.group.size() != 8
+                or self._buffer.group.size() != self._ranks
                 or self._buffer.runtime.get_num_rdma_ranks() != 1):
-            raise ValueError('Expected local gfx938/64CU TP4 DP2 EP8 Flash LL trial')"""
+            raise ValueError('Expected local gfx938/64CU TP2/4 DP2 EP4/8 Flash LL trial')"""
 
 
 def stage(src, dest):
