@@ -2,9 +2,16 @@
 """Exercise Plugin admission using the installed Core CPU metadata path."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+
+
+def resident_config():
+    return {"hcu_qwen4_hisparse": {
+        "device_buffer_size": 8256, "resident_size": 2176, "offload_layers": [3],
+    }}
 
 
 @pytest.fixture(params=[("fp8_e4m3", "gfx938"), ("fp8_e5m2", "gfx936")])
@@ -32,7 +39,10 @@ def qsa_layer(monkeypatch, request):
         monkeypatch.setattr(owner, name, getattr(owner, name))
 
     config = SimpleNamespace(
-        cache_config=SimpleNamespace(cache_dtype=cache_dtype, block_size=2144),
+        cache_config=SimpleNamespace(
+            cache_dtype=cache_dtype, block_size=2176, enable_prefix_caching=True,
+            enable_mamba_shared_prefix_checkpoint=False, prefix_match_unit=None,
+        ),
         compilation_config=SimpleNamespace(static_forward_context={}),
         model_config=SimpleNamespace(),
         speculative_config=SimpleNamespace(
@@ -45,6 +55,7 @@ def qsa_layer(monkeypatch, request):
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
+            tensor_parallel_size=1, data_parallel_size=1, pipeline_parallel_size=1,
         ),
         num_speculative_tokens=3,
         use_v2_model_runner=True,
@@ -58,6 +69,8 @@ def qsa_layer(monkeypatch, request):
 
     def initialize(layer, *, vllm_config, **kwargs):
         torch.nn.Module.__init__(layer)
+        layer.num_kv_heads = 2
+        layer.head_dim = 256
         cache_args = {
             "head_size": 128,
             "dtype": torch.bfloat16,
@@ -66,6 +79,7 @@ def qsa_layer(monkeypatch, request):
             "vllm_config": vllm_config,
         }
         layer.indexer = SimpleNamespace(
+            token_topk=2048, compress_ratio=4,
             raw_key_cache=qsa_cache.QSARawKeyCache(prefix="target.raw", **cache_args),
             compressed_key_cache=qsa_cache.QSACompressedKeyCache(
                 prefix="target.compressed", **cache_args
@@ -150,11 +164,14 @@ def call_reader(qsa_layer, common, side, *, kv_heads=1):
     layer.topk_indices_buffer = torch.empty(n, 2051, dtype=torch.int32)
     layer.topk_indices_buffer[:, :].fill_(-1)
     layer.topk_indices_buffer[:, 0] = common.query_start_loc_cpu[-1]
-    owner = torch.empty(2, kv_heads, 2144, 512, dtype=torch.uint8)
+    page = config.cache_config.block_size
+    host = getattr(layer.impl, "_hcu_hisparse", None)
+    stored = 1 if host is not None and host.resident_size else page
+    owner = torch.empty(2, kv_heads, stored, 512, dtype=torch.uint8)
     main_table = common.block_table_tensor.clone()
     # Core 0.36 keeps lengths in the indexer, not the main QSA metadata.
     spec = AttentionSpec(
-        block_size=2144, num_kv_heads=kv_heads, head_size=256, dtype=torch.uint8,
+        block_size=page, num_kv_heads=kv_heads, head_size=256, dtype=torch.uint8,
     )
     builder = layer.attn_backend.get_builder_cls()(spec, ["target"], config, torch.device("cpu"))
     main = builder.build(0, common.replace(block_table_tensor=main_table))
@@ -211,29 +228,81 @@ def test_real_builder_drives_q8_prefix_and_q12_long_prefill_suffix(qsa_layer):
         assert options["kv_cache_dtype"] == config.cache_config.cache_dtype
 
 
+def test_draft_pure_prefill_keeps_unpadded_heads(qsa_layer):
+    layer, config, _, used, _ = qsa_layer
+    common = make_common([512], [True], [2176])
+    side = make_group(layer, config).build_metadata(common)
+    call_reader(qsa_layer, common, side, kv_heads=2)
+    layer.is_draft_layer = True
+    call_reader(qsa_layer, common, side, kv_heads=2)
+    assert [call[0].shape[1] for call in used] == [24, 16]
+
+
+@pytest.mark.parametrize("qsa_layer", [("fp8_e5m2", "gfx936")], indirect=True)
+@pytest.mark.parametrize("resident", [False, True])
+def test_disabled_hisparse_rejects_explicit_config_and_bound_cache(
+    qsa_layer, monkeypatch, resident,
+):
+    from hcu_vllm_das.attention import qwen4_qsa as provider
+
+    layer, config, _, used, _ = qsa_layer
+    options = {"device_buffer_size": 8256}
+    if resident:
+        options.update(resident_size=2176, offload_layers=[3])
+    config.additional_config = {"hcu_qwen4_hisparse": options}
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    with pytest.raises(ValueError, match="HiSparse.*VLLM_HCU_USE_CUSTOM_OPS"):
+        type(layer)(vllm_config=config, config=None, layer_id=3)
+
+    # A resident descriptor is not a full KV allocation. Never reinterpret it
+    # as ordinary device KV after a process-wide policy change.
+    host = Mock(max_rows=8, rows_per_request=4, resident_size=2176 if resident else 0)
+    layer.impl._hcu_hisparse = host
+    with pytest.raises(ValueError, match="HiSparse.*VLLM_HCU_USE_CUSTOM_OPS"):
+        provider.qsa.Qwen4ExpQSAImpl.do_kv_cache_update(
+            layer.impl, layer, None, None, None, torch.tensor([0]),
+        )
+    common = make_common([512], [True], [2176])
+    side = make_group(layer, config).build_metadata(common)
+    with pytest.raises(ValueError, match="HiSparse.*VLLM_HCU_USE_CUSTOM_OPS"):
+        call_reader(qsa_layer, common, side, kv_heads=2)
+    assert not used and not host.mock_calls
+
+
 @pytest.mark.parametrize("decode", [False, True])
 @pytest.mark.parametrize("qsa_layer", [("fp8_e5m2", "gfx936")], indirect=True)
 def test_resident_long_prompts_use_main_pages_and_rebase_rows(
     qsa_layer, monkeypatch, decode,
 ):
-    from hcu_vllm_das.attention import qwen4_stage
-    from hcu_vllm_das.attention.qwen4_host_cache import QsaHostCache
+    from hcu_vllm_das.attention import qwen4_host_cache, qwen4_stage
 
-    layer, config, _, used, _ = qsa_layer
+    layer, config, state, used, forward = qsa_layer
     page = config.cache_config.block_size
-    config.additional_config = {"hcu_qwen4_hisparse": {"resident_size": page}}
+    config.additional_config = resident_config()
     prefix = [4] if decode else []
     common = make_common(prefix + [512, 512], [False] * len(prefix) + [True, True],
                          prefix + [2 * page, page])
+    config.scheduler_config.max_num_seqs = common.num_reqs
+    config.compilation_config.static_forward_context.clear()
+    text_config = SimpleNamespace(layer_types=["linear_attention"] * 3 + ["indexed_attention"])
+    # Keep geometry, layer admission and Core spec replacement real. Only
+    # the device allocator, pinned memory and Triton copy are CPU stand-ins.
+    host = object.__new__(qwen4_host_cache.QsaHostCache)
+    allocate = Mock(return_value=host)
+    monkeypatch.setattr(qwen4_host_cache, "QsaHostCache", allocate)
+    layer = type(layer)(vllm_config=config, config=text_config, layer_id=3)
+    allocate.assert_called_once_with(common.num_reqs, 8256, 4, torch.device("cuda", 0),
+                                     resident_size=page)
+    assert layer.impl._hcu_hisparse is host
+    host.resident_size = host.page = page
+    assert layer.get_kv_cache_config(config).spec.tokens_per_state == page
     side = make_group(layer, config).build_metadata(common)
     # Reusing the runner's CPU buffers must not change the captured bounds.
     common.seq_lens_cpu_upper_bound.zero_()
     pages = torch.tensor([[1, 0], [4, 3], [2, 0]], dtype=torch.int32)[-common.num_reqs:]
     common = common.replace(block_table_tensor=pages)
 
-    host = object.__new__(QsaHostCache)
-    host.resident_size = host.page = page
-    host.max_rows, host.rows_per_request = 12, 4
+    host.max_rows, host.rows_per_request = common.num_reqs * 4, 4
     host.report_once = lambda: None
     host.columns = 1
     host.alias = torch.empty((5 * page + 1, 1024), dtype=torch.uint8)
@@ -242,14 +311,13 @@ def test_resident_long_prompts_use_main_pages_and_rebase_rows(
     host.version = torch.arange(6, dtype=torch.int64)
     host.col = torch.arange(common.num_reqs)
     host.remap = torch.arange(common.num_reqs, dtype=torch.int32)
-    layer.impl._hcu_hisparse = host
     staged = []
 
     def record_stage(src, dst, ids, changed, *args):
         staged.append(ids[changed].tolist())
 
     monkeypatch.setattr(qwen4_stage, "stage_rows", record_stage)
-    call_reader(qsa_layer, common, side, kv_heads=2)
+    call_reader((layer, config, state, used, forward), common, side, kv_heads=2)
     assert staged == [[4, 3], [2]]
     if decode:
         q, k, _, _, table, ids, *_ = used.pop(0)
@@ -273,7 +341,8 @@ def test_capture_and_drafting_do_not_reuse_an_ordinary_offset(qsa_layer):
     from hcu_vllm_das.attention import qwen4_graph_dispatch
 
     layer, config, _, used, _ = qsa_layer
-    config.additional_config = {"hcu_qwen4_hisparse": {"resident_size": 2144}}
+    if config.cache_config.cache_dtype == "fp8_e5m2":
+        config.additional_config = resident_config()
     group = make_group(layer, config)
     common = make_common([4, 512], [False, True], [4096, 2144])
     ordinary = group.build_metadata(common)
@@ -282,7 +351,8 @@ def test_capture_and_drafting_do_not_reuse_an_ordinary_offset(qsa_layer):
     assert getattr(ordinary, "_hcu_mixed_prefill_start", None) == 4
     assert getattr(capture, "_hcu_mixed_prefill_start", None) is None
     assert getattr(drafting, "_hcu_mixed_prefill_start", None) is None
-    assert ordinary._hcu_prefill_split == (1, (4, 516), (2144,))
+    if config.cache_config.cache_dtype == "fp8_e5m2":
+        assert ordinary._hcu_prefill_split == (1, (4, 516), (2144,))
     assert not hasattr(capture, "_hcu_prefill_split")
     assert not hasattr(drafting, "_hcu_prefill_split")
     assert ordinary is not capture and ordinary is not drafting
@@ -326,7 +396,8 @@ def test_uncertain_or_pure_batches_keep_existing_reader(
 @pytest.mark.parametrize("alternate", ["adaptive", "pcp", "dcp"])
 def test_offsets_are_disabled_when_layout_can_differ(qsa_layer, alternate):
     layer, config, _, used, _ = qsa_layer
-    config.additional_config = {"hcu_qwen4_hisparse": {"resident_size": 2144}}
+    if config.cache_config.cache_dtype == "fp8_e5m2":
+        config.additional_config = resident_config()
     if alternate == "adaptive":
         config.speculative_config.enable_adaptive_verification = True
     elif alternate == "pcp":

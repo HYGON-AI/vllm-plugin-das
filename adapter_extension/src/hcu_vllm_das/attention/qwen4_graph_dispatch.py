@@ -117,7 +117,7 @@ def install(target_models, qsa_layer):
                 and getattr(getattr(self, "cudagraph_manager", None), "graphs", None)):
             config = getattr(self, "vllm_config", None)
             options = getattr(config, "additional_config", None) or {}
-            if "hcu_qwen4_hisparse" in options:
+            if "hcu_qwen4_hisparse" in options and optional_custom_ops_allowed():
                 for layer in self.compilation_config.static_forward_context.values():
                     if isinstance(layer, qsa_layer):
                         host = getattr(layer.impl, "_hcu_hisparse", None)

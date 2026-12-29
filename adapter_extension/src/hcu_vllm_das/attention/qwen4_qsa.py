@@ -47,6 +47,17 @@ def _supports_fp8_arch(cache_dtype, architecture, quant_config):
     return isinstance(quant_config, Qwen4ChannelInt8Config)
 
 
+def _checked_hisparse(value):
+    # Resident KV holds one descriptor per page, not an ordinary device
+    # cache. Refuse a conflicting configuration before allocation or use.
+    if value is not None and not optional_custom_ops_allowed():
+        raise ValueError(
+            "Qwen4 HiSparse conflicts with VLLM_HCU_USE_CUSTOM_OPS=0. "
+            "Remove hcu_qwen4_hisparse and restart the service."
+        )
+    return value
+
+
 def _prefill_metadata(layer, main):
     side = layer.indexer._metadata()
     if side is None:
@@ -138,7 +149,9 @@ def install():
                    reduce_results=True, prefix=""):
         cache = vllm_config.cache_config
         kv_cache_dtype = cache.cache_dtype if cache is not None else None
-        options = (getattr(vllm_config, "additional_config", None) or {}).get("hcu_qwen4_hisparse")
+        options = _checked_hisparse(
+            (getattr(vllm_config, "additional_config", None) or {}).get("hcu_qwen4_hisparse")
+        )
         if options is not None:
             from .qwen4_host_cache import QsaHostCache, geometry, select_layer
 
@@ -199,7 +212,7 @@ def install():
     @wraps(cache_spec)
     def get_spec(self, vllm_config):
         spec = cache_spec(self, vllm_config)
-        host = getattr(self.impl, "_hcu_hisparse", None)
+        host = _checked_hisparse(getattr(self.impl, "_hcu_hisparse", None))
         if host is None or not host.resident_size:
             return spec
         return replace(spec, spec=host.offload_spec(spec.spec))
@@ -233,7 +246,7 @@ def install():
         if getattr(self, "_hcu_qsa_reader", None) is None or self.kv_cache_dtype != _E5M2:
             return update_cache(self, layer, key, value, kv_cache, slot_mapping, positions=positions)
         if slot_mapping.numel():
-            host = getattr(self, "_hcu_hisparse", None)
+            host = _checked_hisparse(getattr(self, "_hcu_hisparse", None))
             if host is not None and host.resident_size:
                 host.bind(kv_cache)
                 key_cache, value_cache = host.mapped_views()
@@ -257,12 +270,12 @@ def install():
             return run_attention(
                 self, layer, query, kv_cache, attn_metadata, output, token_to_req=token_to_req
             )
+        host = _checked_hisparse(getattr(self, "_hcu_hisparse", None))
         n = attn_metadata.num_actual_tokens
         output.zero_()
         if n:
             key_cache, value_cache = _cache_views(kv_cache, self.head_size)
             logical_indices = layer.topk_indices_buffer[:n]
-            host = getattr(self, "_hcu_hisparse", None)
             read_table = attn_metadata.block_table
             raw = None
             if (host is not None and n <= host.max_rows
@@ -288,8 +301,9 @@ def install():
                 logical_indices = logical_indices[:, :width]
             attention_query, attention_output = query[:n], output[:n]
             kv_heads = key_cache.shape[-2]
-            mmac_shape = (
-                kv_heads in (1, 2)
+            target_mmac = (
+                getattr(layer, "is_draft_layer", None) is False
+                and kv_heads in (1, 2)
                 and key_cache.shape[-1] == 256
                 and query.shape[1:] == (8 * kv_heads, 256)
             )
@@ -299,7 +313,7 @@ def install():
                 self.kv_cache_dtype in _FP8_ARCHES
                 and n >= MIN_QUERY_LENGTH
                 and attn_metadata.max_query_len >= MIN_QUERY_LENGTH
-                and mmac_shape
+                and target_mmac
                 and optional_custom_ops_allowed()
             ):
                 if raw is None:
@@ -307,11 +321,7 @@ def install():
                 # 0.36 keeps the host-side sequence bound on the raw indexer.
                 long_context = (max_seq_len or getattr(raw, "max_seq_len", 0)) >= MIN_CONTEXT_LENGTH
                 use_mmac = long_context and raw is not None and raw.num_prefill_tokens == n
-                if (
-                    long_context and raw is not None
-                    and not use_mmac
-                    and getattr(layer, "is_draft_layer", None) is False
-                ):
+                if long_context and raw is not None and not use_mmac:
                     offset = getattr(raw, "_hcu_mixed_prefill_start", None)
                     if (
                         type(offset) is int
@@ -326,7 +336,7 @@ def install():
                 qwen4_graph_dispatch.in_target_full_capture()
                 and self.kv_cache_dtype in _FP8_ARCHES
                 and 1 <= n <= qwen4_graph_dispatch.TARGET_FULL_G12_MAX_TOKENS
-                and mmac_shape
+                and target_mmac
                 and 1 <= getattr(attn_metadata, "max_query_len", 0) <= 4
             ):
                 raw = _prefill_metadata(layer, attn_metadata)
@@ -355,7 +365,6 @@ def install():
                 attention_output = torch.empty_like(attention_query)
             slices = ()
             if (use_mmac and host is not None and host.resident_size
-                    and getattr(layer, "is_draft_layer", None) is False
                     and not qwen4_graph_dispatch.in_target_full_capture()
                     and (not query.is_cuda or not torch.cuda.is_current_stream_capturing())):
                 slices = host.prefill_slices(attn_metadata, raw, start)
