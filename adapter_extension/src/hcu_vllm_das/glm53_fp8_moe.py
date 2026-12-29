@@ -179,12 +179,24 @@ from vllm.models.deepseek_v32.nvidia.model import DeepseekV32ForCausalLM as Core
 from vllm.models.deepseek_v32.nvidia.mtp import DeepseekV32MTP as CoreMTP
 
 
+def _bind_packed_sparse(model, config):
+    """Use the same D576 reader for the admitted packed target and draft."""
+    if getattr(config.model_config, "quantization", None) != "hcu_channel_w4a8":
+        return model
+    from hcu_adapter.features.dsa.glm_sparse_indexer import matches
+    if matches(config):
+        from .models.glm_loop.hcu.local_sparse import bind_sparse_reader
+        bind_sparse_reader(model, config)
+    return model
+
+
 class Glm53ForCausalLM(CoreModel):
     def __new__(cls, *, vllm_config, prefix=''):
         if local_config(vllm_config) is vllm_config:
             # Preserve Core's platform entry point for every unadmitted config.
             from vllm.models.deepseek_v32 import GlmMoeDsaForCausalLM
-            return GlmMoeDsaForCausalLM(vllm_config=vllm_config, prefix=prefix)
+            model = GlmMoeDsaForCausalLM(vllm_config=vllm_config, prefix=prefix)
+            return _bind_packed_sparse(model, vllm_config)
         return super().__new__(cls)
 
     def __init__(self,*,vllm_config,prefix=''):
@@ -197,7 +209,11 @@ class Glm53MTP(CoreMTP):
         if local_config(vllm_config) is vllm_config:
             # Preserve Core's platform entry point for every unadmitted config.
             from vllm.models.deepseek_v32 import DeepseekV32MTP
-            return DeepseekV32MTP(vllm_config=vllm_config, prefix=prefix)
+            from .quantization.channel_w4a8 import single_decoder_config
+
+            cfg = single_decoder_config(vllm_config)
+            model = DeepseekV32MTP(vllm_config=cfg, prefix=prefix)
+            return _bind_packed_sparse(model, cfg)
         return super().__new__(cls)
 
     def __init__(self,*,vllm_config,prefix=''):

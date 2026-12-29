@@ -16,12 +16,11 @@ pytestmark = [
 
 
 def _device_fp8_dtype() -> tuple[str, torch.dtype]:
+    from hcu_adapter.bridges.vllm_capabilities import FP8_KV_DTYPE
+
     arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
-    if arch == "gfx936":
-        return "fp8_e5m2", torch.float8_e5m2
-    if arch == "gfx938":
-        return "fp8_e4m3", torch.float8_e4m3fn
-    raise AssertionError(f"Unsupported HCU architecture for Qwen4 FP8 QSA: {arch}")
+    fmt = FP8_KV_DTYPE[arch]
+    return fmt, {"fp8_e5m2": torch.float8_e5m2, "fp8_e4m3": torch.float8_e4m3fn}[fmt]
 
 
 def _populate_interleaved_kv(
@@ -57,6 +56,69 @@ def _populate_interleaved_kv(
         total_tokens, head_size
     )
     return k_cache, v_cache, k_deq, v_deq
+
+
+@pytest.mark.parametrize("heads", [8, 12])
+@pytest.mark.parametrize("rows", [8, 512])
+@torch.inference_mode()
+def test_paged_selector_feeds_both_readers(rows, heads):
+    """Exercise Qwen3.8 Flash Next and Qwen4's two-stage QSA contract."""
+    from flash_attn import (
+        qsa_paged_select_tokens_func,
+        sparse_gqa_paged_attn_fp8_func,
+        sparse_gqa_paged_attn_func,
+    )
+
+    _, fp8 = _device_fp8_dtype()
+    torch.manual_seed(452)
+    device = "cuda"
+    bf16 = torch.bfloat16
+    # Different page sets and strides ensure index pages cannot be used as KV pages.
+    lengths = torch.tensor([31, 2063], dtype=torch.int32, device=device)
+    owners = torch.arange(rows, dtype=torch.int32, device=device) % 2
+    positions = lengths[owners].long() - 1
+    compressed_table = torch.arange(18, dtype=torch.int32, device=device).view(2, 9).flip(1)
+    index_q = torch.rand(rows, 4, 128, dtype=bf16, device=device)
+    compressed_k = torch.ones(18, 64, 1, 128, dtype=bf16, device=device)
+    args = (index_q, compressed_k, compressed_table, owners, positions, lengths)
+    indices = qsa_paged_select_tokens_func(
+        *args, token_topk=2048, compress_ratio=4, deterministic=True,
+    )
+    assert indices.shape == (rows, 2051) and indices.dtype == torch.int32
+    # Equal scores prefer the most recent groups. Include the incomplete tail.
+    expected = (positions[:, None] - torch.arange(2051, device=device)).clamp_min(-1).int()
+    assert torch.equal(indices, expected)
+    assert torch.equal(indices, qsa_paged_select_tokens_func(*args, deterministic=True))
+    # Default tie order is unspecified. Do not require deterministic ordering here.
+    default = qsa_paged_select_tokens_func(*args)
+    assert default.shape == indices.shape and default.dtype == indices.dtype
+    assert torch.equal((default >= 0).sum(1), (expected >= 0).sum(1))
+    assert ((default >= -1) & (default <= positions[:, None])).all()
+
+    q = torch.randn(rows, heads, 256, dtype=bf16, device=device)
+    k = torch.randn(66, 64, 1, 256, dtype=bf16, device=device) * 0.5
+    v = torch.randn_like(k) * 0.5
+    kv_table = torch.arange(66, dtype=torch.int32, device=device).view(2, 33).flip(1)
+    k_scale = torch.tensor([0.375], dtype=torch.float32, device=device)
+    v_scale = torch.tensor([1.25], dtype=torch.float32, device=device)
+    k8, v8 = (k.float() / k_scale).to(fp8), (v.float() / v_scale).to(fp8)
+    plain = sparse_gqa_paged_attn_func(q, k, v, indices, kv_table, owners)
+    quant = sparse_gqa_paged_attn_fp8_func(
+        q, k8, v8, indices, kv_table, owners, k_scale=k_scale, v_scale=v_scale,
+    )
+    for out, keys, values in (
+        (plain, k, v),
+        (quant, k8.float() * k_scale, v8.float() * v_scale),
+    ):
+        assert out.shape == q.shape and out.dtype == bf16
+        assert torch.isfinite(out).all()
+        for row in (0, 1, rows - 2, rows - 1):
+            ids = expected[row][expected[row] >= 0].long()
+            pages = kv_table[owners[row], ids // 64].long()
+            loc = (pages, ids % 64, 0)
+            scores = (q[row].double() @ keys[loc].double().T) / 16
+            ref = (scores.softmax(-1) @ values[loc].double()).to(bf16)
+            torch.testing.assert_close(out[row], ref, rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.parametrize("max_seq", [17, 512, 2048])

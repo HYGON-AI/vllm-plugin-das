@@ -64,6 +64,7 @@ def install():
         if not callable(getattr(bridge,'bind_attention_indexer',None)) or not callable(getattr(provider,'get_operator',None)):
             raise RuntimeError('GLM DSA requires the paired Adapter indexer consumer API')
         for asset in (here/'glm53_fp8_moe.py',here/'moe/aiter_fp8.py',
+                      here/'models/glm_loop/hcu/local_sparse.py',
                       Path(bridge.__file__),Path(provider.__file__)):
 
             digest.update(asset.read_bytes())

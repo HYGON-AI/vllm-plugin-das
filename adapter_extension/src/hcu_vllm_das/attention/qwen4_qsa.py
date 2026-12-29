@@ -13,6 +13,7 @@ from hcu_adapter.bridges.vllm_capabilities import FP8_KV_DTYPE
 from vllm.models.qwen4_exp.amd import model as core_model
 from vllm.models.qwen4_exp.amd.qsa_indexer import QSAIndexer
 
+from hcu_vllm_das.environment import optional_custom_ops_allowed
 from hcu_vllm_das.attention import qwen4_graph_dispatch
 from hcu_vllm_das.attention.qwen4_cache_views import cache_views as _cache_views
 from hcu_vllm_das.attention.e5m2_cache import reshape_and_cache_e5m2
@@ -176,6 +177,7 @@ def install():
         elif (
             cache is not None
             and cache.cache_dtype in ("auto", "bfloat16")
+            and optional_custom_ops_allowed()
             and torch.cuda.is_available()
         ):
             device = torch.cuda.get_device_properties(torch.cuda.current_device())
@@ -204,6 +206,7 @@ def install():
                 or self.compress_ratio != 4
                 or out is None
                 or not out.is_contiguous()
+                or not optional_custom_ops_allowed()
             ):
                 return select_tokens(self, query, metadata, out)
             vendor = large_batch_selector

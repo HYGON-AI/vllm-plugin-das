@@ -289,6 +289,11 @@ def test_qwen4_bf16_fused_selector_only_for_supported_large_batches(
         assert indexer._select(layer.indexer, query, metadata, noncontiguous) is noncontiguous
         core_select.assert_called_once_with(layer.indexer, query, metadata, noncontiguous)
         assert select.call_count == 1
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+        core_select.reset_mock()
+        assert indexer._select(layer.indexer, query, metadata, out) is out
+        core_select.assert_called_once_with(layer.indexer, query, metadata, out)
+        assert select.call_count == 1
     else:
         core_select.assert_called_once_with(layer.indexer, query, metadata, out)
         select.assert_not_called()

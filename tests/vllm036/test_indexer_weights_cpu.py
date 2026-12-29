@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Core DSA packed checkpoints must preserve both scale ownership and reload."""
+from types import SimpleNamespace as NS
+
+import pytest
+import torch
+
+from hcu_vllm_das.quantization import indexer_weights as bridge
+
+
+def _owner():
+    class Reader:
+        def __init__(self):
+            self.config = NS(quantization_config={
+                "quant_method": "compressed-tensors", "format": "pack-quantized",
+            })
+            self.wk = NS(weight=torch.empty(2, 2, dtype=torch.bfloat16))
+
+        def named_modules(self):
+            return [("layers.0.self_attn.indexer.wk", self.wk)]
+
+        def load_weights(self, weights):
+            return dict(weights)
+
+    return Reader
+
+
+def _grouped_config(default_format):
+    def group(target, bits, fmt):
+        return {
+            "targets": [target], "format": fmt,
+            "weights": dict(type="int", num_bits=bits, strategy="channel"),
+            "input_activations": dict(type="int", num_bits=8, strategy="token", dynamic=True),
+        }
+
+    return {
+        "quant_method": "compressed-tensors", "format": default_format,
+        "config_groups": {
+            "wk": group("model.layers.0.self_attn.indexer.wk", 8, "int-quantized"),
+            "experts": group("re:.*[.]experts[.].*", 4, "pack-quantized"),
+        },
+    }
+
+
+@pytest.mark.parametrize("default_format", ["pack-quantized", "mixed-precision", "int-quantized"])
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_grouped_packed_selection_and_bf16_reload(monkeypatch, default_format, scale_first):
+    from hcu_vllm_das import ct_w4a8_activation
+    from hcu_vllm_das.quantization import channel_w4a8
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(channel_w4a8, "_is_hcu", lambda: True)
+    monkeypatch.setattr(ct_w4a8_activation, "check_health", lambda: None)
+    config = _grouped_config(default_format)
+    assert channel_w4a8.ChannelW4A8Config.override_quantization_method(
+        config, None, NS(model_type="glm_moe_dsa")
+    ) == "hcu_channel_w4a8"
+    owner = _owner()
+    bridge._bind_core_loader(owner)
+    model = owner()
+    model.config.quantization_config = config
+    key = "model.layers.0.self_attn.indexer.wk.weight"
+    matrix = torch.tensor([[8, -3], [-7, 2]], dtype=torch.int8)
+    for factor in (1, 2):
+        scale = torch.tensor([[0.125], [0.75]]) * factor
+        pair = [(key, matrix), (key + "_scale", scale)]
+        if scale_first:
+            pair.reverse()
+        loaded = model.load_weights(iter(pair))
+        assert set(loaded) == {key}
+        torch.testing.assert_close(loaded[key], (matrix.float() * scale).bfloat16(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("native_scale_first", [True, False])
+@pytest.mark.parametrize("int8_scale_first", [True, False])
+def test_mixed_indexer_pairs_before_core_stage_filter(monkeypatch, native_scale_first, int8_scale_first):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    owner = _owner()
+    bridge._bind_core_loader(owner)
+    model = owner()
+    model.config.quantization_config = _grouped_config("mixed-precision")
+    key = "model.layers.0.self_attn.indexer.wk.weight"
+    other = key.replace(".0.", ".78.")
+    matrix = torch.tensor([[8, -3], [-7, 2]], dtype=torch.int8)
+    scale = torch.tensor([[0.125], [0.75]])
+    native = [(other, torch.empty(2, 2, dtype=torch.float8_e4m3fn)),
+              (other + "_scale", torch.ones(1))]
+    local = [(key, matrix), (key + "_scale", scale)]
+    if native_scale_first:
+        native.reverse()
+    if int8_scale_first:
+        local.reverse()
+    for _ in range(2):
+        loaded = model.load_weights(iter((native[0], local[0], native[1], local[1])))
+        assert list(loaded) == [native[0][0], native[1][0], key]
+        assert all(loaded[name] is value for name, value in native)
+        torch.testing.assert_close(loaded[key], (matrix.float() * scale).bfloat16(), rtol=0, atol=0)
+
+
+def test_float_indexer_is_streamed_and_cannot_claim_another_scale():
+    key = "model.layers.0.self_attn.indexer.wk.weight"
+    weight = torch.empty(2, 2, dtype=torch.bfloat16)
+    orphan = (key.replace(".0.", ".78.") + "_scale", torch.ones(1))
+    stream = bridge.bf16_indexer_weights([(key, weight), orphan])
+    assert next(stream)[1] is weight
+    with pytest.raises(ValueError, match="unpaired"):
+        list(stream)
+    with pytest.raises(ValueError, match="duplicate"):
+        list(bridge.bf16_indexer_weights([orphan, orphan]))
+
+
+@pytest.mark.parametrize("case", ["disabled", "has_scale", "int8", "not_packed", "other_bits",
+                                   "output_activations", "bad_groups", "other_method"])
+def test_grouped_indexer_preserves_native_ownership(monkeypatch, case):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "disabled" else "1")
+    owner = _owner()
+    bridge._bind_core_loader(owner)
+    model = owner()
+    config = model.config.quantization_config = _grouped_config("mixed-precision")
+    packed = config["config_groups"]["experts"]
+    if case == "has_scale":
+        model.wk.weight_scale = torch.ones(2, 1)
+    elif case == "int8":
+        model.wk.weight = model.wk.weight.to(torch.int8)
+    elif case == "not_packed":
+        packed["format"] = "int-quantized"
+    elif case == "other_bits":
+        packed["weights"]["num_bits"] = 8
+    elif case == "output_activations":
+        packed["output_activations"] = packed["input_activations"]
+    elif case == "bad_groups":
+        config["config_groups"] = [packed]
+    elif case == "other_method":
+        config["quant_method"] = "other"
+    key = "model.layers.0.self_attn.indexer.wk.weight"
+    pair = [(key, torch.ones(2, 2, dtype=torch.int8)), (key + "_scale", torch.ones(2, 1))]
+    loaded = model.load_weights(iter(pair))
+    assert all(loaded[name] is value for name, value in pair)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_core_reader_registration(monkeypatch, enabled):
+    """Exercise the CLI-aware GLM reader as well as the platform and MTP readers."""
+    from hcu_adapter.infra import post_import
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1" if enabled else "0")
+    modules = {
+        "vllm.model_executor.models.deepseek_v2": NS(
+            GlmMoeDsaForCausalLM=_owner(), DeepseekV2ForCausalLM=_owner()),
+        "vllm.models.deepseek_v32.amd.model": NS(DeepseekV32ForCausalLM=_owner()),
+        "vllm.models.deepseek_v32.amd.mtp": NS(DeepseekV32MTP=_owner()),
+    }
+    monkeypatch.setattr(post_import, "on_module_loaded", lambda name, callback: callback(modules[name]))
+    bridge.install()
+    key = "model.layers.0.self_attn.indexer.wk.weight"
+    matrix = torch.tensor([[1, -4], [3, -8]], dtype=torch.int8)
+    scale = torch.tensor([[0.25], [0.5]])
+    for module in modules.values():
+        for name, reader in vars(module).items():
+            pair = [(key + "_scale", scale), (key, matrix)]
+            result = reader().load_weights(iter(pair))
+            if enabled and name != "DeepseekV2ForCausalLM":
+                assert set(result) == {key}
+                torch.testing.assert_close(result[key], (matrix.float() * scale).bfloat16(), rtol=0, atol=0)
+            else:
+                assert result[key] is matrix and result[key + "_scale"] is scale
+
+
+@pytest.mark.parametrize("layer", [0, 78])
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_packed_dsa_core_load_and_reload(monkeypatch, layer, scale_first):
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    owner = _owner()
+    bridge._bind_core_loader(owner)
+    loader = owner.load_weights
+    bridge._bind_core_loader(owner)
+    assert owner.load_weights is loader
+    model = owner()
+    key = f"model.layers.{layer}.self_attn.indexer.wk.weight"
+    matrix = torch.tensor([[1, -4], [3, -8]], dtype=torch.int8)
+    for multiplier in (1, 2):
+        scale = torch.tensor([[0.25], [0.5]]) * multiplier
+        pair = [(key, matrix), (key + "_scale", scale)]
+        if scale_first:
+            pair.reverse()
+        head = ("lm_head.weight", torch.ones(1))
+        loaded = model.load_weights(iter((pair[0], head, pair[1])))
+        assert set(loaded) == {key, head[0]}
+        assert loaded[head[0]] is head[1]
+        torch.testing.assert_close(loaded[key], (matrix.float() * scale).bfloat16(),
+                                   rtol=0, atol=0)
+    with pytest.raises(ValueError, match="unpaired"):
+        model.load_weights(iter(pair[:1]))
+
+
+@pytest.mark.parametrize("case", ["disabled", "foreign", "unpacked", "has_scale", "int8", "no_indexer"])
+def test_native_reader_owns_other_formats(monkeypatch, case):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "disabled" else "1")
+    owner = _owner()
+    bridge._bind_core_loader(owner)
+    model = owner()
+    if case == "foreign":
+        model.config.quantization_config["quant_method"] = "other"
+    if case == "unpacked":
+        model.config.quantization_config["format"] = "float-quantized"
+    if case == "has_scale":
+        model.wk.weight_scale = torch.ones(2, 1)
+    if case == "int8":
+        model.wk.weight = model.wk.weight.to(torch.int8)
+    if case == "no_indexer":
+        model.named_modules = lambda: []
+    key = "model.layers.0.self_attn.indexer.wk.weight"
+    matrix = torch.ones(2, 2, dtype=torch.int8)
+    assert model.load_weights(iter([(key, matrix)]))[key] is matrix

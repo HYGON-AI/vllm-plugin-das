@@ -476,6 +476,8 @@ def test_adapter_platform_and_worker_use_registered_layout(monkeypatch):
         original = copy.deepcopy(plan)
         worker = object.__new__(Worker)
         worker.vllm_config = cfg
+        # Match WorkerBase.__init__ even though this CPU test skips device setup.
+        worker.cache_config = cfg.cache_config
         captured = []
         with patch.object(runtime, 'get_pcp_group', return_value=NS(rank_in_group=7)), \
              patch.object(OfficialWorker, 'initialize_from_config', lambda self, value: captured.append(value)):

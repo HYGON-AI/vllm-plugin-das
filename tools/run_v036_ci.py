@@ -35,6 +35,7 @@ PUBLIC_SELECTOR_CASES = ('normal', 'optional', 'required', 'commit',
 
 
 MULTI_HCU_TESTS = {
+    'ct-int8-ep8': (8, 'tests/vllm036/multigpu/test_ct_int8_ep8.py'),
     'gfx938-cp2': (2, 'tests/vllm036/multigpu/test_hy4_cp_gather_multigpu.py'),
     'gfx938-dp8': (8, 'tests/vllm036/multigpu/test_dsv4_decode_dp8.py'),
     'w4a8-megamoe-ep8': (8, 'tests/vllm036/multigpu/test_w4a8_megamoe_ep8.py'),
@@ -42,6 +43,7 @@ MULTI_HCU_TESTS = {
 # Expected pytest node names per process. A successful, filtered run cannot
 # stand in for either direction of CP2 or for the required kernel on a rank.
 MULTI_HCU_CASES = {
+    'ct-int8-ep8': ('test_ct_int8_ep8',),
     'gfx938-cp2': (
         'test_cp_gather_uses_cache_device_stream[0-1]',
         'test_cp_gather_uses_cache_device_stream[1-0]',
@@ -70,6 +72,7 @@ HY4_GFX938_TESTS = ('tests/vllm036/test_hy4_fused_routing_padding_gpu.py',
                     'tests/vllm036/test_hy4_native_activation_hint_gpu.py',
                     'tests/vllm036/test_hy4_persistent_native_activation_gpu.py')
 INT8_DEVICE_TESTS = ('tests/vllm036/test_aiter_int8_public_hcu.py',
+                    'tests/vllm036/test_ct_int8_ll_hcu.py',
                     'tests/vllm036/test_aiter_int8_ct_graph_hcu.py',
                     'tests/vllm036/test_dsv41_megamoe_staging_hcu.py',
                     'tests/vllm036/test_v41_int8_projections_hcu.py')
@@ -195,6 +198,14 @@ def _run_public_selector_cases(environment):
                        env=environment, cwd=ROOT, check=True)
 
 
+# These fixtures live outside the directory enumerated by the portable runner.
+PORTABLE_AUXILIARY = (
+    'README.md', 'README.zh-CN.md', 'adapter_extension/README.md', 'setup.py',
+    'tests/fixtures/artifacts.py',
+    'skills/upgrading-vllm-hcu-upstream-first/references/glm4-linear-nn.md',
+)
+
+
 def _check_portable_inputs():
     """Catch partial copies before installing the wheel, also in a git archive."""
     hint = ('Extract git archive HEAD on Linux from the intended revision. '
@@ -206,7 +217,7 @@ def _check_portable_inputs():
             raise ValueError(f'Missing or empty portable input {relative}. {hint}')
         return path.read_bytes().replace(b'\r\n', b'\n')
 
-    for module in (*SOURCE_TESTS, PUBLIC_SELECTOR_TEST):
+    for module in (*SOURCE_TESTS, PUBLIC_SELECTOR_TEST, *PORTABLE_AUXILIARY):
         read(module)
     # Published QwQ runs are frozen. Bind each filename to its contents so
     # even a nonempty log copied from the other run fails without Git metadata.
@@ -582,6 +593,12 @@ def main():
     files = selected_files(args.tier, os.environ)
     if args.list:
         print(json.dumps(files)); return 0
+    # DFly lives outside tests/vllm036. A partial archive would silently
+    # shrink the device tier or fail qualification only after installation.
+    if args.tier in ('device', 'device-gfx938', 'qualify-gfx936', 'qualify-gfx938'):
+        path = ROOT / DFLY_QUERY_TEST
+        if not path.is_file() or not _has_hcu_contracts(path):
+            raise ValueError(f'Missing HCU test {DFLY_QUERY_TEST}. Extract the complete git archive.')
     if not files:
         raise ValueError('v0.36 suite is empty')
     # Pytest normally creates these directories, but isolated workers need them first.
@@ -694,6 +711,8 @@ def _visible_arches():
 def check_multi_hcu(tier, devices):
     count, _ = MULTI_HCU_TESTS[tier]
     allowed = ('gfx936', 'gfx938') if tier == 'w4a8-megamoe-ep8' else ('gfx938',)
+    if tier == 'ct-int8-ep8':
+        allowed = tuple(QUALIFICATION.values())
     if len(devices) != count or len(set(devices)) != 1 or devices[0] not in allowed:
         raise ValueError(f'{tier} requires {count} identical visible HCUs from {allowed}')
 

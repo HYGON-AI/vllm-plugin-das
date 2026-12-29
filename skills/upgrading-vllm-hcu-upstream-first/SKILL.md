@@ -5,6 +5,118 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+## Reuse shared operators across models
+
+Before adding a vendor kernel, check the pinned Core interface and the public
+Adapter and Plugin APIs. Identify other callers with the same tensor contract.
+Keep model code responsible for model semantics. Put package discovery,
+signature adaptation, configuration, capability checks and dispatch in one
+shared component. Do not branch on model names to select a general kernel.
+Preserve explicit Core choices, the master switch and existing defaults.
+
+For example, a caller with gathered FP8 keys can use
+`hcu_adapter.bridges.vllm_prefill_mqa.fp8_mqa_logits` with Core's five arguments.
+Use the Adapter deployment setting `ops.vllm_prefill_mqa_logits` for provider
+selection. Keep paged cache handling separate. Test a standalone caller,
+existing consumers, unsupported layouts, a missing package, disabled controls
+and changed inputs on graph replay. Report actual dispatch, numerical
+agreement and timing separately from model-level qualification.
+
+## HCU naming and runtime decisions
+
+Use HCU in project identifiers, comments, tests, documentation, logs and review
+messages. Check consumers before removing a legacy symbol. Preserve external
+ABI names when required and record the compatibility constraint for review.
+
+Use capability checks and actual per-rank resources for runtime decisions.
+Record the driver and toolkit versions as evidence. Avoid exact version gates
+for allocator and cache sizing. Preserve explicit Core options and verify
+the master switch, default graph and long prompts on the installed packages.
+
+## MTP checkpoint loading
+
+- Check Core's `is_unused_checkpoint_weight` first. Preserve any upstream
+  implementation. If a draft lacks the hook, derive eligibility from its
+  existing name mapper and the exact weights shared with the target.
+  Keep the default loader and the original order of the retained files.
+- Compare retained names with the unfiltered draft loader on mixed shards,
+  aliases, scale-only files, and shared heads and embeddings. Disable the
+  optimization with the master switch and preserve Core's fallback when
+  no shard qualifies. Recheck these contracts when upgrading the mapper.
+- Record files selected, tensor names and shapes, weight iteration time,
+  model startup and request accuracy separately. A shard count alone
+  cannot measure I/O or end-to-end speedup.
+
+## Packed DSA checkpoints and MTP
+
+- Check the target and draft separately. Compare the safetensors names, dtypes
+  and physical order against the CT groups and the actual Core layer prefixes.
+  A packed target can carry either INT8 or packed INT4 draft experts.
+- For a packed DeepGEMM target with genuine INT8 experts in the draft, use
+  `--speculative-config '{"method":"mtp","num_speculative_tokens":3,"moe_backend":"auto"}'`.
+  Keep the official INT8 oracle first. Test TP, PCP with DeepEP HT, and DP
+  with DeepEP LL independently. Check the selected kernel on the draft.
+  Reconcile deferred reduction only after the combine implementation reports
+  a reduced result with no remaining TP shards. Preserve explicit backends.
+- Test the masked INT8 fallback with
+  `python -m pytest -q tests/vllm036/test_ct_int8_ll_hcu.py` on an idle HCU.
+  Include a zero-count expert, change the counts and inputs on graph replay,
+  and compare live rows after both projections. Use Core's FP32 scale
+  parameters when checking BF16 checkpoint scales. Record transport,
+  MTP acceptance and end-to-end accuracy separately from these component tests.
+- On a dedicated eight-card node use an isolated environment with Core, Adapter
+  and the vendor libraries installed. Run
+  `python tools/run_v036_ci.py --tier ct-int8-ep8 --junit ct-int8-ep8.xml`.
+  This tier installs the Plugin and requires one successful report per rank.
+  It uses synthetic channel weights, real DeepEP communication and a test
+  group manager. Check the HT receiver's FP32 scale per token. Replay both
+  LL and breakable PCP HT after changing inputs, expert IDs and routing
+  weights. HT must run the dynamic dispatch outside recorded segments and
+  feed the next segment through a stable output buffer. Verify target and
+  draft capture separately on the model. A complete target capture can
+  still leave the draft waiting for receive counts on its first prefill.
+- Resolve single-decoder aliases through Core CT matching for every expert and
+  projection. Preserve ignored and explicitly mapped layers. Keep the mapping
+  local to the draft and check the custom-op switch. Use Core's matched target
+  name to distinguish explicit expert rules from an inferred class fallback.
+  Test exact, regex and class targets sharing the same scheme object as
+  `Linear`, including a draft copied after Core added the class fallback.
+  Also test a GLM MTP draft without a global `Linear` target. If Core finds
+  no native target, require the same packed W4A8 scheme on every decoder
+  gate, up and down projection. Cover exact and regex aliases, a missing
+  expert, mixed schemes and ignored paths on both sides. Check Core's
+  unnumbered stacked names as well as numbered expert paths. For
+  `gate_up_proj` and `down_proj`, `w13` and `w2`, or the original projection
+  names, defer any explicit target or ignore to Core before using an alias.
+  Honor a direct fused target, then inspect every component on a split match. A single
+  gate target or up ignore must leave the choice (including any error) to Core.
+  Use an unrelated layer as a negative control, with and without a global
+  `Linear` rule. Resolve stacked rules under W4A8, W8A8 and absent defaults
+  before selecting the DeepEP HT, LL or allgather method. Explicit class and
+  numbered targets retain precedence. Resolve each expert and projection
+  separately. Use stacked targets only where a numbered or explicit class
+  rule is absent. An explicit ignore remains unquantized. Avoid evaluating
+  shadowed fused rules. Repeat the matrix with just expert zero, just a later
+  expert, and a single numbered projection. A later conflicting width or
+  partial ignore must fail before weight registration on target and draft.
+  Check a numbered-only W4A8 group and
+  reject split gate/up/down widths of 8/4/8 even when the fused lookup returns
+  the gate scheme. Verify the real method and registered weight names and dtypes on
+  the target and draft. Fully ignored projections must stay unquantized.
+  Reject partial or conflicting stacked rules. Run
+  `python -m pytest -q tests/vllm036/test_channel_w4a8.py -k "single_mtp_decoder or stacked_expert_rules"`.
+- For a BF16 Core indexer without a native scale, verify the INT8 row pairs
+  before grouping by child. Exercise scale-first, weight-first, intervening
+  modules and reload. Compare dequantized values against a high precision
+  reference using real shards. Check each registered reader separately.
+  Explicit packed GLM FlashMLA can select Core's generic
+  `GlmMoeDsaForCausalLM` even when the platform V3.2 reader passes. Verify
+  both and the standalone MTP reader with
+  `python -m pytest -q tests/vllm036/test_indexer_weights_cpu.py`. Preserve
+  the original stream when custom ops are disabled or Core owns the scale.
+- Report loading, first forward, graph capture, generation and MTP acceptance
+  separately. A completed weight load alone does not qualify a topology.
+
 ## vLLM 0.36 release
 
 Start each new Plugin and Adapter change from the latest upstream `main`.
@@ -653,6 +765,18 @@ RocSHMEM heap bytes and device XDP capacity on allocation failures. The
 Adapter owns capacity handling. Keep manual XDP overrides out of the default
 test, check the original buffer size and verify the environment after init.
 
+Keep the normal paired kernel installation. Check vLLM startup without
+sgl_kernel metadata or imports on every supported architecture. Test both an
+installed image and a clean isolated process. Distinguish device evidence from
+mocked architecture tests. Do not remove SGLang's ABI pins.
+
+For GLM-5.3 W4A8 test TP8, TP8 with MTP3 and DP8 with EP8, DeepEP low
+latency and MTP3 separately. Do not combine TP8 with DP8 in a single-node
+case. Test PCP8 with EP8 and high throughput separately. Check the selected
+draft quantization, the real combine operation and both short and long
+prefills. Follow the HCU sparse MLA policy below for both prefill and decode.
+Prefer compatible upstream metadata APIs within the selected backend.
+
 Prefer native Core ownership. For GLM-5.4 compare upstream PRs 77252 and 77220,
 use the platform-selected DSA entry point and name local code HCU. Check for
 native registration first, reject partial collisions and remove the bridge
@@ -784,6 +908,22 @@ Build `adapter_extension/`. Pin Core to `770a0d5eab903ce8c34f7fd24334cb190dabae9
 Run the current `tests/vllm036` suite through `tools/run_v036_ci.py`. Validate the actual release in installed subprocesses, compare the
 workflow checkout with version.py and keep all existing JUnit and authorization
 checks. The 0.36 image has its own digest variable `HCU_CI_IMAGE_V036`.
+Report source checks, independent wheel runs and hosted HCU jobs separately. Check that the
+default branch contains the PR workflow and that a reviewed image digest is available before
+counting hosted coverage. A missing or skipped device job provides no hardware evidence.
+Keep the ordinary vLLM startup check independent of the optional kernel package. For the
+full CI image, check both `sgl_kernel/native_ops` and `sgl_kernel/hisparse_private` against
+RECORD and inspect each binary for gfx936 and gfx938. Run the large-union HiSparse cases with
+the paired wheel. A successful small-cache test alone does not exercise the private resolver.
+Use a complete Linux checkout for installed tiers. Before installing, validate the root and
+extension READMEs, root setup.py, artifact loader and GLM4 recipe for portable tests. Include
+`tests/models/hy_v4/test_flash_dfly_expanded_query.py` in both gfx936 and gfx938 device
+and qualification runs. Reject a partial archive and retain its failure separately on retry.
+For mixed compressed-tensors checkpoints, share the per-group format predicate across method
+selection and indexer loading. Test scale-first and weight-first reloads, a real scale owner
+and the custom-op switch. Check stacked and numbered expert targets, ignore patterns and
+partial shards under both DeepEP modes. A class inferred from Linear must preserve explicit
+rules. Reject inconsistent projections before choosing a fused method.
 For INT8 test the compressed-tensors consumer with explicit aiter, verify that auto still reaches Core, then replay changed inputs and reloaded weights. Record eager, graph and official Triton errors independently.
 On 0.36 prefer the native SHUFFLE-aware paged MQA dispatcher when both page sizes agree with the writer. Test 32 and 64 pools per page, partially supported legacy ABIs, and real prefill and decode separately. Confirm NUMA policy, KV growth and AWQ execution in engine logs.
 ### vLLM serve 参数与 CUDA Graph 验收
@@ -797,6 +937,26 @@ PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、Specu
 验证时记录当前 Python 与 vllm 入口所在环境、安装的两仓版本和实际命中路径，禁止从 PATH 借用另一版本的 CLI。默认启动先做真实请求，再单独测有显存上限的边界条件。从新终端复验，既查 CLI 位置也查包导入来源，防止镜像的 PYTHONPATH 遮蔽本地 wheel。并发测试隔离各自的打包目录。
 
 v0.36 的 Qwen4 QSA 从官方 qsa_indexer 取得元数据和缓存，沿用 get_kv_cache_config 的 manager_config，仅替换必要的 spec。图调度分别验按解码宽度和按 token 数索引的路径。HCU FP8 KV 匹配复用 Adapter 的 FP8_KV_DTYPE。架构匹配后还要检查本地算子可用性。配置测试、设备测试、模型精度分开记录。
+
+Qwen3.8 Flash Next 与 Qwen4 复用同一套分页 QSA。先用 BF16 索引 Q、压缩 K
+和压缩页表调用 `qsa_paged_select_tokens_func`。2048/4 配置输出 int32 的
+`[M, 2051]`。固定同分顺序的专项才设 `deterministic=True`。主注意力使用自己的
+BF16 Q、主 K/V 和主页表，把上述索引原样作为第四个参数传给
+`sparse_gqa_paged_attn_func` 或 `sparse_gqa_paged_attn_fp8_func`。
+FP8 读路径分别传入同设备、单元素 FP32 的 K 和 V 缩放张量。设备 CI 运行
+`test_paged_selector_feeds_both_readers`。服务另验实际选点和读取调用，
+区分视觉、文本和草稿层，避免仅凭后端名称或视觉 FA 判定文本路径。
+BF16 主缓存读取复用 Adapter 的 `SUPPORTED_HCU_ARCHES`，不按已实测的卡型缩小范围。
+必须检查本地原生符号、总开关和输入布局。每种卡型分别验证每组 8、12 个查询头，
+维度 256，至少 512 行时使用匹配的本地读接口。其他形状和缺失接口走 Core。
+gfx936 的 BF16 选点沿用 Core。gfx938 在满足形状约束时可使用本地选点。
+设置 `VLLM_HCU_USE_CUSTOM_OPS=0` 后，BF16 选点和读取都须回到 Core。
+先命中本地路径再关闭开关，验证已缓存的函数也不会绕过开关。服务需重启后重新捕图。
+W8A8 的 PLE 可能只在父配置的 compressed-tensors 规则里声明 INT8。
+按实际表前缀和分片名调用 Core 的 `get_scheme_dict`，覆盖不含表名字面量的正则、
+128 个分片、忽略规则和部分匹配。不能根据 Linear 通配规则推断嵌入表格式。
+在没有当前 vLLM 配置的上下文中重载已构建的表。将权重和逐行缩放分组，
+正序和逆序都须成功。缺少任一组时在最外层加载结束时拒绝。
 
 AITER 普通 AllReduce 由总控和算子开关共同控制。选用时默认分发上限为 8 MiB，显式配置优先。不要改写全局环境、融合算子或 IPC 缓冲区大小。双卡分别跑 Adapter 仓的以下两条专项命令，核对阈值两侧、通信结果和改变输入后的图重放。记录延时和拓扑，不能由一组测量推断所有卡型的最优值。
 
@@ -1847,6 +2007,29 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 - Use the upstream MooncakeConnector for ordinary P/D. Check which class now owns scheduler and worker creation, request metadata, transfer planning, registration and teardown on each rebase. Reuse the upstream planner when it already coalesces contiguous runs. Qualify custom PCP/PD independently.
 - On isolated endpoints, compare a new long prompt through the upstream proxy and a standalone reference. Require matching content, positive transfer bytes and count, external KV at decode, and no receive, transfer or expiry errors. Record the backend, protocol, host count, KV format and graph mode. A same-host test does not establish cross-host RDMA performance or Mooncake Store coverage.
 - Use the adapter's `python -m tools.vllm_mooncake_probe --help` for the live gate. Preserve nonzero exits and skipped device tests as incomplete. For PP2+MTP3 record both PP ranks, drafts, three draft tokens per draft, accepted tokens by position and actual graph dispatches. Keep precision results separate from smoke gates.
+
+### HCU 稀疏 MLA 的部署与验收
+
+- HCU 的稀疏 MLA 服务优先使用 `--attention-backend FLASHMLA_SPARSE`。GLM-5.3
+  Channel INT4 W4A8 的目标配置还要显式加 `--kv-cache-dtype fp8_ds_mla`。
+  两项同时写进单机、P 端和 D 端的复现命令。普通稠密 MLA、GQA、其他 KV
+  布局按各自的模型和硬件能力选择，不要全局改写 vLLM 的默认值。
+- v0.36 的 `glm_moe_dsa` 与 `deepseek_v32` 共用 V3.2 构造器。显式选择上述组合
+  时，在实例化前交给 Core 选择后端，保留平台的索引器、PCP 收集、权重加载和 MTP。
+  验证查询精度由实际后端能力决定。每行 KV 包含 512 字节 FP8、16 字节缩放值
+  和 128 字节 BF16 旋转位置编码，共 656 字节。不要把它传给普通 FP8 读取器，
+  不要伪造卡型或删除其他内核的设备检查。
+- GLM-5.4 Loop 的多组缓存、滑窗和 LSE 合并需单独验证。DeepSeek V4/V4.1
+  有独立压缩缓存路径。不得把 V3.2 路径的通过结果外推到这些模型。
+- 先对照 [HCU cookbook 中对应的权重、卡型和并行策略](https://github.com/HYGON-AI/inference-cookbook-das/blob/main/docs/model-deployment/vllm/glm-5.3.md)。
+  记录参考版本与实测差异。0.28.1 的 BW1100 单机 W4A8 参考为 TP8+EP8、
+  AITER MoE、块大小 64 和 MTP3。不能套用 Flash 版 FP8 权重的双节点结果。
+  以当前 vLLM 的 CLI 和能力为准，逐项验证后再精简参数。
+- 逐端核验启动配置、实际缓存布局、主干和启用 MTP 时的草稿层表、生成和图调度。
+  省略参数后选择 `ROCM_AITER_MLA_SPARSE` 或 KV 显示 `auto` 时只记对照。
+  目标组合失败、被降级或缺少证据时保留失败或未验证状态。记录限制并在公共
+  组件中修复，禁止改写旧命令冒充复测。DeepEP 通信使用镜像内安装的 `deep_ep`
+  包，按真实 rank 验证分发与合并，CPU 模拟结果单列。
 
 ### v0.36 cache and mHC checks
 

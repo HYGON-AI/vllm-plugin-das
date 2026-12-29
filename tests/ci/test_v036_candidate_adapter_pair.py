@@ -20,6 +20,7 @@ C = fixtures.C
 BUILD = 'dtk2610.torch2130.2611172048.g1c9448'
 HOST_VERSION = '0.5.22+' + BUILD
 KERNEL_VERSION = '0.0.0+' + BUILD
+PRIVATE = 'sgl_kernel/hisparse_private.cpython-312-x86_64-linux-gnu.so'
 SHARED = ('kernels/pcp_rope_policy.py', 'bridges/vllm_cli.py',
           'operator_contracts.py', 'bridges/vllm_dsv41/replay.py',
           'bridges/vllm_all2all.py')
@@ -58,6 +59,7 @@ def component_wheel(distribution, *, version=None, requirement=None, extra=None,
                 payload['hcu_adapter/' + new] = payload.pop('hcu_adapter/' + old)
     elif not missing_native:
         payload['sgl_kernel/native_ops.cpython-312-x86_64-linux-gnu.so'] = b'native fixture, not device evidence'
+        payload[PRIVATE] = b'private fixture, not device evidence'
     meta = 'Name: ' + (metadata_name or distribution) + '\nVersion: ' + version + '\n'
     if host:
         meta += 'Requires-Dist: ' + (requirement or 'sgl-kernel==' + KERNEL_VERSION) + '\n'
@@ -209,6 +211,17 @@ class PairedPreparationTests(PairFixture, unittest.TestCase):
             with self.subTest(index=index), tempfile.TemporaryDirectory() as directory, self.assertRaises(C.CandidateError):
                 self.prepare(Path(directory), host, kernel)
 
+    def test_pair_requires_one_top_level_hisparse_library(self):
+        cases = [
+            dict(omit=(PRIVATE,)),
+            dict(omit=(PRIVATE,), extra={'sgl_kernel/hisparse_private.old/stale.so': b'stale'}),
+            dict(extra={'sgl_kernel/hisparse_private.abi3.so': b'duplicate'}),
+        ]
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory, \
+                    self.assertRaisesRegex(C.CandidateError, 'exactly one hisparse_private'):
+                self.prepare(Path(directory), kernel=component_wheel('sgl-kernel', **case))
+
     def test_pair_cannot_write_another_owner_or_escape_the_wheel(self):
         for distribution, extra in [
                 ('hcu-adapter', {'vllm/__init__.py':b'foreign Core replacement'}),
@@ -271,7 +284,7 @@ print(json.dumps(result))
         result = json.loads(child.stdout)
         if 'error' in result:
             raise C.CandidateError(result['error'])
-        self.assertEqual(result['architecture_calls'], len(C.GPU_LIBRARIES) + 1)
+        self.assertEqual(result['architecture_calls'], len(C.GPU_LIBRARIES) + 2)
         return result['report']
 
     def test_pair_inspection_is_independent_of_parent_torch_import(self):
@@ -311,7 +324,32 @@ print(json.dumps(result))
             result = self.inspect(report, owners)
             self.assertTrue(result['prepared_payload_verified'])
             self.assertEqual(set(result['installed_records']), set(owners))
+            self.assertEqual(result['embedded_architectures'][Path(PRIVATE).name], ['gfx936', 'gfx938'])
             self.assertFalse(result['model_qualified'])
+
+    def test_installed_hisparse_refuses_unrecorded_duplicate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            site, report, owners = self.installed(Path(directory))
+            (site / 'sgl_kernel/hisparse_private.so').write_bytes(b'stale')
+            with self.assertRaisesRegex(C.CandidateError, 'exactly one hisparse_private'):
+                self.inspect(report, owners)
+
+    def test_installed_hisparse_requires_both_targets_in_its_own_binary(self):
+        original = C.architectures
+        with tempfile.TemporaryDirectory() as directory:
+            _, report, owners = self.installed(Path(directory))
+            for single in ('gfx936', 'gfx938'):
+                def inspect_arch(binary):
+                    targets = [single] if binary.name == Path(PRIVATE).name else ['gfx936', 'gfx938']
+                    output = '\n'.join('hipv4-amdgcn-amd-amdhsa--' + target for target in targets)
+                    return original(binary, runner=lambda *a, **kw: subprocess.CompletedProcess([], 0, output))
+
+                with self.subTest(target=single), \
+                        patch.object(metadata, 'distributions', return_value=list(owners.values())), \
+                        patch.object(metadata, 'distribution', side_effect=owners.__getitem__), \
+                        patch.object(C, 'architectures', side_effect=inspect_arch), \
+                        self.assertRaisesRegex(C.CandidateError, 'gfx936/gfx938: hisparse_private'):
+                    C.inspect_image(report)
 
     def test_installed_relocated_pair_retains_record_and_prepared_byte_checks(self):
         with tempfile.TemporaryDirectory() as directory:
