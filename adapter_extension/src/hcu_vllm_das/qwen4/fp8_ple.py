@@ -92,6 +92,11 @@ def _read_tables(config):
                 owner, sep, leaf = name.partition(marker)
                 if not sep:
                     continue
+                # Match the PLE loader. These auxiliary tensors are not rows
+                # or scales and may belong to a shard or to the whole table.
+                field = leaf.rsplit(".", 1)[-1]
+                if field.startswith("hashstats_") or field == "token_lookup":
+                    continue
                 table = tables.setdefault(owner + marker[:-1], {})
                 if leaf in table:
                     raise ValueError(f"Duplicate PLE tensor: {name}")

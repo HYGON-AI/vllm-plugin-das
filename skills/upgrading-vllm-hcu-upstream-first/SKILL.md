@@ -2118,6 +2118,12 @@ Read the two Git commits and group findings by module and symbol. Conditional im
   记录参考版本与实测差异。0.28.1 的 BW1100 单机 W4A8 参考为 TP8+EP8、
   AITER MoE、块大小 64 和 MTP3。不能套用 Flash 版 FP8 权重的双节点结果。
   以当前 vLLM 的 CLI 和能力为准，逐项验证后再精简参数。
+- 加载索引权重时，先按 Core 判断当前阶段需要的层，再逐层核对本地 BF16 参数、
+  缩放和 CT 规则。用同时含主干、草稿的分片测试两种读取顺序。被过滤的主干半对
+  交给 Core 处理，本地 INT8 层缺少缩放必须报错。测精确、正则、ignore 与混合专家规则。
+- PLE 自动识别只读实际选中文件的头信息。与加载器一致地跳过 `hashstats_*` 和
+  `token_lookup`，拒绝未知字段、混合精度或不完整分片。最终服务移除诊断用的
+  `--hf-overrides`，复核主干和草稿的实际层表、图调度与回答。
 - 逐端核验启动配置、实际缓存布局、主干和启用 MTP 时的草稿层表、生成和图调度。
   省略参数后选择 `ROCM_AITER_MLA_SPARSE` 或 KV 显示 `auto` 时只记对照。
   目标组合失败、被降级或缺少证据时保留失败或未验证状态。记录限制并在公共

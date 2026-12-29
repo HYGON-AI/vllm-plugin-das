@@ -352,6 +352,8 @@ def test_linear_fp8_uses_proven_ple_rows(split_fp8, int8_table, monkeypatch):
     from hcu_vllm_das.qwen4 import fp8_ple
 
     case = split_fp8
+    case.tensors[case.table + ".shard_0.hashstats_counts"] = torch.ones(2)
+    case.tensors[case.table + ".token_lookup"] = torch.arange(2)
     save_file(case.tensors, str(case.path))
     assert case.needs()
     monkeypatch.setattr(fp8_ple, "_read_tables", lambda _: pytest.fail("rescanned checkpoint"))
@@ -371,7 +373,7 @@ def test_linear_fp8_uses_proven_ple_rows(split_fp8, int8_table, monkeypatch):
     assert torch.equal(table.weight_scale, torch.tensor([[0.25], [0.5]]))
 
 
-@pytest.mark.parametrize("case", ["bf16", "missing", "mixed", "scalar", "ambiguous"])
+@pytest.mark.parametrize("case", ["bf16", "missing", "mixed", "scalar", "ambiguous", "unknown"])
 def test_linear_fp8_never_guesses_ple_storage(split_fp8, case):
     from safetensors.torch import save_file
 
@@ -386,6 +388,8 @@ def test_linear_fp8_never_guesses_ple_storage(split_fp8, case):
         tensors[last + ".weight"] = torch.ones((2, 2), dtype=torch.bfloat16)
     elif case == "scalar":
         tensors[last + ".weight_scale"] = torch.ones(1)
+    elif case == "unknown":
+        tensors[last + ".token_lookup_extra"] = torch.arange(2)
     else:
         tensors["language_model.model.layers.1.ple.ple_embedding.ngram_embedding.weight"] = torch.ones(2, 2)
     save_file(tensors, str(fixture.path))

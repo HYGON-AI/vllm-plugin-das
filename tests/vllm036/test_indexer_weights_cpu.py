@@ -8,7 +8,7 @@ import torch
 from hcu_vllm_das.quantization import indexer_weights as bridge
 
 
-def _owner():
+def _owner(layer=0):
     class Reader:
         def __init__(self):
             self.config = NS(quantization_config={
@@ -17,7 +17,7 @@ def _owner():
             self.wk = NS(weight=torch.empty(2, 2, dtype=torch.bfloat16))
 
         def named_modules(self):
-            return [("layers.0.self_attn.indexer.wk", self.wk)]
+            return [(f"layers.{layer}.self_attn.indexer.wk", self.wk)]
 
         def load_weights(self, weights):
             return dict(weights)
@@ -44,7 +44,8 @@ def _grouped_config(default_format):
 
 @pytest.mark.parametrize("layer", [0, 78])
 @pytest.mark.parametrize("scale_first", [True, False])
-def test_global_linear_w8a8_obeys_core_targets_and_reload(monkeypatch, layer, scale_first):
+@pytest.mark.parametrize("packed", [False, True])
+def test_global_linear_w8a8_obeys_core_targets_and_reload(monkeypatch, layer, scale_first, packed):
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
         CompressedTensorsConfig,
     )
@@ -53,7 +54,7 @@ def test_global_linear_w8a8_obeys_core_targets_and_reload(monkeypatch, layer, sc
         pass
 
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
-    owner = _owner()
+    owner = _owner(layer)
     bridge._bind_core_loader(owner)
     model = owner()
     model.wk = ReplicatedLinear(weight=model.wk.weight)
@@ -65,6 +66,8 @@ def test_global_linear_w8a8_obeys_core_targets_and_reload(monkeypatch, layer, sc
         "quant_method": "compressed-tensors", "format": "int-quantized",
         "config_groups": {"linear": linear},
     }
+    if packed:
+        cfg["config_groups"]["experts"] = _grouped_config("int-quantized")["config_groups"]["experts"]
     quant = model.quant_config = CompressedTensorsConfig.from_config(cfg)
     matrix = torch.tensor([[1, -4], [3, -8]], dtype=torch.int8)
     others = [("lm_head.weight", torch.ones(1)), (prefix + "wq_b.weight_scale", torch.ones(2, 1)),
@@ -88,6 +91,86 @@ def test_global_linear_w8a8_obeys_core_targets_and_reload(monkeypatch, layer, sc
         quant.target_scheme_map[pattern] = dict(quant.target_scheme_map["Linear"], format="float-quantized")
         assert model.load_weights(iter(pair))[key + "_scale"] is scale
         del quant.target_scheme_map[pattern]
+
+
+@pytest.mark.parametrize("target", ["model.layers.0.self_attn.indexer.wk", r"re:.*\.indexer\.wk$"])
+@pytest.mark.parametrize("native", [None, "weight_scale", "weight_scale_inv"])
+def test_explicit_w8_without_linear_is_local_to_each_layer(monkeypatch, target, native):
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    owner = _owner()
+    bridge._bind_core_loader(owner)
+    model = owner()
+    cfg = model.config.quantization_config = _grouped_config("mixed-precision")
+    del cfg["config_groups"]["experts"]
+    cfg["config_groups"]["wk"]["targets"] = [target]
+    model.quant_config = CompressedTensorsConfig.from_config(cfg)
+    wk = "model.layers.0.self_attn.indexer.wk"
+    second = wk.replace(".0.", ".1.")
+    modules = [(wk, model.wk)]
+    matrix = torch.tensor([[8, -3], [-7, 2]], dtype=torch.int8)
+    scale = torch.tensor([[0.125], [0.75]])
+    others = []
+    if native:
+        # A native FP8 layer may expose BF16 rows during a reload.
+        other = NS(weight=torch.empty_like(model.wk.weight))
+        setattr(other, native, scale)
+        modules.append((second, other))
+        others = [(second + ".weight", matrix), (second + ".weight_scale", scale)]
+    model.named_modules = lambda: modules
+    result = model.load_weights([(wk + ".weight_scale", scale), *others, (wk + ".weight", matrix)])
+    assert wk + ".weight_scale" not in result
+    torch.testing.assert_close(result[wk + ".weight"], (matrix.float() * scale).bfloat16())
+    assert all(result[name] is value for name, value in others)
+    with pytest.raises(ValueError, match="unpaired"):
+        model.load_weights([(wk + ".weight", matrix)])
+
+
+@pytest.mark.parametrize("packed", [True, False])
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_mtp_filtered_shards_ignore_only_unused_half_pairs(monkeypatch, tmp_path, packed, scale_first):
+    from safetensors.torch import save_file
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+    from vllm.model_executor.model_loader.weight_utils import filter_safetensors_files_by_weight_name
+    from vllm.model_executor.models.utils import get_spec_layer_idx_from_weight_name
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    owner = _owner()
+    bridge._bind_core_loader(owner)
+    model = owner()
+    model.config.num_hidden_layers = 78
+    model.config.num_nextn_predict_layers = 1
+    model.is_unused_checkpoint_weight = lambda n: get_spec_layer_idx_from_weight_name(model.config, n) is None
+    src = "model.layers.0.self_attn.indexer.wk"
+    dst = src.replace(".0.", ".78.")
+    model.named_modules = lambda: [(dst.replace(".78.", ".78.mtp_block."), model.wk)]
+    if not packed:
+        cfg = model.config.quantization_config = _grouped_config("int-quantized")
+        del cfg["config_groups"]["experts"]
+        cfg["config_groups"]["wk"]["targets"] = [src, dst]
+        model.quant_config = CompressedTensorsConfig.from_config(cfg)
+    pair = [(".weight", torch.tensor([[1, 2], [-3, 4]], dtype=torch.int8)),
+            (".weight_scale", torch.tensor([[0.25], [0.5]]))]
+    if scale_first:
+        pair.reverse()
+    first, last = (str(tmp_path / f"{i}.safetensors") for i in range(2))
+    half = src + pair[0][0]
+    mixed = {half: pair[0][1].clone(), **{dst + suffix: value for suffix, value in pair}}
+    save_file(mixed, first)
+    save_file({src + pair[1][0]: pair[1][1]}, last)
+    assert filter_safetensors_files_by_weight_name([first, last], model.is_unused_checkpoint_weight) == [first]
+    result = model.load_weights(iter(mixed.items()))
+    assert result[half] is mixed[half]  # Core will discard the target-only key.
+    assert dst + ".weight_scale" not in result
+    torch.testing.assert_close(result[dst + ".weight"], torch.tensor(
+        [[0.25, 0.5], [-1.5, 2.]], dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="unpaired"):
+        model.load_weights([(dst + pair[0][0], pair[0][1])])
 
 
 @pytest.mark.parametrize("default_format", ["pack-quantized", "mixed-precision", "int-quantized"])
@@ -218,7 +301,7 @@ def test_core_reader_registration(monkeypatch, enabled):
 @pytest.mark.parametrize("scale_first", [True, False])
 def test_packed_dsa_core_load_and_reload(monkeypatch, layer, scale_first):
     monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
-    owner = _owner()
+    owner = _owner(layer)
     bridge._bind_core_loader(owner)
     loader = owner.load_weights
     bridge._bind_core_loader(owner)

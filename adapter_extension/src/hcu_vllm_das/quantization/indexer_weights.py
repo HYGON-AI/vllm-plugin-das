@@ -61,6 +61,51 @@ def _channel_w8a8(scheme, default_format):
             and schema_matches(scheme.get("weights"), scheme.get("input_activations"), weight_bits=8))
 
 
+def _wk_path(name):
+    # Core accepts all three checkpoint roots. MTP inserts mtp_block only
+    # when looking up the runtime module, not in the CT checkpoint rule.
+    return (name.removeprefix("model.").removeprefix("language_model.")
+            .replace(".mtp_block.self_attn.", ".self_attn.", 1))
+
+
+def _indexer_selector(model, cfg):
+    packed = cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg)
+    quant = getattr(model, "quant_config", None)
+    resolve = getattr(quant, "get_scheme_dict", None)
+    if not packed and not callable(resolve):
+        return None
+    local = {
+        _wk_path(name): layer for name, layer in model.named_modules()
+        if name.endswith(".indexer.wk")
+        and getattr(layer, "weight_scale", None) is None
+        and getattr(layer, "weight_scale_inv", None) is None
+        and getattr(getattr(layer, "weight", None), "dtype", None) == torch.bfloat16
+    }
+    if not local:
+        return None
+    unused = getattr(model, "is_unused_checkpoint_weight", None)
+
+    def selected(name):
+        # Core may have filtered the other half of a target-only pair out
+        # with its safetensors shard. Leave such keys for the native loader.
+        if callable(unused) and unused(name + ".weight"):
+            return False
+        wk = local.get(_wk_path(name))
+        if wk is None:
+            return False
+        scheme = resolve(wk, name) if callable(resolve) else None
+        if scheme is not None or not packed:
+            return _channel_w8a8(scheme, cfg.get("format"))
+        # Legacy packed readers can lack a WK rule or a CT resolver. Keep
+        # their per-row pairs, but never interpret an explicit ignore as INT8.
+        from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
+
+        return not should_ignore_layer(name, getattr(quant, "ignore", cfg.get("ignore", ())),
+                                       getattr(quant, "packed_modules_mapping", {}))
+
+    return selected
+
+
 def _bind_core_loader(owner):
     """Keep the Core loader and post-load fusion for CT DSA checkpoints."""
     from functools import wraps
@@ -74,38 +119,15 @@ def _bind_core_loader(owner):
     @wraps(original)
     def load_weights(self, weights):
         cfg = getattr(getattr(self, "config", None), "quantization_config", None)
-        # Top-level packed checkpoints also cover the explicit W4A16 reader.
-        # Mixed checkpoints declare their packed experts in config_groups.
         if (isinstance(cfg, dict) and cfg.get("quant_method") == "compressed-tensors"
                 and optional_custom_ops_allowed()):
-            packed = cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg)
-            quant = getattr(self, "quant_config", None)
-            linear = getattr(quant, "target_scheme_map", {}).get("Linear")
-            if packed or _channel_w8a8(linear, cfg.get("format")):
-                wk = _bf16_indexer(self)
-                if wk is not None:
-                    # Core resolves ignore and exact/regex targets before the
-                    # Linear default. Match the original checkpoint path.
-                    def selected(name):
-                        return _channel_w8a8(quant.get_scheme_dict(wk, name), cfg.get("format"))
-
-                    weights = bf16_indexer_weights(weights, selected=None if packed else selected)
+            selected = _indexer_selector(self, cfg)
+            if selected is not None:
+                weights = bf16_indexer_weights(weights, selected=selected)
         return original(self, weights)
 
     load_weights._hcu_indexer_int8 = True
     owner.load_weights = load_weights
-
-
-def _bf16_indexer(model):
-    """Defer to Core if any local indexer already owns a scale or non-BF16 weight."""
-    found = None
-    for name, layer in model.named_modules():
-        if name.endswith(".indexer.wk"):
-            if (getattr(layer, "weight_scale", None) is not None
-                    or getattr(getattr(layer, "weight", None), "dtype", None) != torch.bfloat16):
-                return None
-            found = layer
-    return found
 
 
 def install():

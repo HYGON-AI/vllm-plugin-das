@@ -158,5 +158,8 @@ class GlmLoopMTP(DeepseekV32MTP, GlmLoopTextMRoPE):
                 ),
                 tensor,
             )
-            for name, tensor in bf16_indexer_weights(remap_mxfp8_scales(weights, self.quant_config))
+            for name, tensor in bf16_indexer_weights(
+                remap_mxfp8_scales(weights, self.quant_config),
+                selected=lambda name: not self.is_unused_checkpoint_weight(name + ".weight"),
+            )
         )
