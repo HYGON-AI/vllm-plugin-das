@@ -20,7 +20,10 @@ mkdir "$WORK"
 git -C "$REPO" archive "$REV" adapter_extension/src | tar -x -C "$WORK"
 SRC="$WORK/adapter_extension/src"
 python3 -B -m unittest test_decode
-python3 -B tp_apc.py "$SRC" "$WORK/tp_src"
+python3 -B tp_apc.py "$SRC" "$WORK/tp_base"
+python3 -B stage_moe.py "$WORK/tp_base" "$WORK/tp_src"
+python3 -B stage_moe.py "$SRC" "$WORK/mixed_src"
+python3 -B stage_ep8.py "$SRC" "$WORK/ep8_src"
 common=(--model "$MODEL" --tokenizer "$TOKENIZER")
 python3 -B candidate.py "${common[@]}" --run "$WORK/check" --src "$WORK/tp_src" \
   --tp 4 --dp 1 --devices 4,5,6,7 --port 31840 --budget 2048
@@ -33,7 +36,8 @@ The first command validates the model configuration only. The second launches
 the API. TP-only text APC is an opt-in trial on a hash-pinned copy of the plugin.
 It needs on-device accuracy and graph validation before deployment. The source
 commit above is from HYGON-AI/vllm-plugin-das, branch proj_033_hy4_flash_w4a8.
-Use the untouched SRC directory for both other initial candidates.
+For TP2 DP2 pass `--src "$WORK/mixed_src"`. For EP8 pass `--src "$WORK/ep8_src"`.
+Both directories must be generated from the original SRC independently.
 
 | Candidate | Devices | Flags |
 |---|---|---|
@@ -45,6 +49,24 @@ EP spans TP × DP. The EP transfer capacity limits the scheduled token budget.
 Offload means frozen Engram host storage, not expert weight offload. Each trial
 records source hashes, command, cache paths and device selection in trial.json.
 Use a fresh directory and `--profile` for a separate torch profiler run.
+
+## Scope of the trial copies
+
+* The HCU adapter and Core must agree on CPU storage for frozen Engram tables.
+  Only TP2 DP2 uses shared host tables in this sweep. For EP8 the local LL
+  buffer is 1024 MiB alongside a separately computed RDMA buffer.
+* The AITER package on this host lacks the exact N=384 configuration needed by
+  the 4-card non-EP trials. stage_moe.py installs a process-local lookup for
+  gfx938/64CU, E512, N384, K1536, top-k 16, BF16 activations with W4A8 only.
+  It checks the AITER module and table hashes and leaves other lookups unchanged.
+  The CSV records the shortest observed time among four candidate pairs at each
+  sampled M. The candidates ran on different devices. Treat small differences
+  as noise until repeated in isolation. Run verify_moe.py on a free card to check
+  the combined table against the repository's torch_reference before reuse.
+* The source EP owner admits gfx936 only. stage_ep8.py creates a separate
+  gfx938/64CU owner for TP4 DP2, eight local EP ranks, 64 experts per rank,
+  one RDMA domain and LL capacity 384. It retains weight and shape checks.
+  Porting a device guard alone provides no evidence of numerical correctness.
 
 ## Measurement
 
