@@ -533,3 +533,17 @@ of the last output of each graph. Unsupported connectivity, missing
 communicators, non-finite or different outputs fail the trial.
 Microbenchmark results exclude model interactions and cannot be
 reported as client throughput.
+
+For the **isolated** two-card trial run
+`python3 -B stage_tp_ar.py "$TP2_SRC" "$NEW_TP2" "$CHAIN_LOG"` with the
+16-operation graph log from the same HCU pair. This requires successful
+exact comparisons for the full size grid and retains only shapes where
+AITER has the lower median. Run the candidate with the same devices,
+Engram placement, precision, draft settings and budget as its baseline.
+Only BF16 TP graph captures at the selected sizes can use the AITER IPC
+communicator. Other shapes retain their previous implementation. The
+platform's default stays unchanged outside this tree. The original
+communicator initialization log alone cannot verify the trial. Require
+`HY4 TP2 captured AITER AR` on each rank and check the actual graph shapes.
+This needs independent accuracy checks and a steady-state comparison
+before use. The trial does not enable AITER on EP or DP groups.
