@@ -77,7 +77,7 @@ def _make_host_reload_module(backend: str, vocab_base: int, parts: int):
         params_dtype=torch.float32,
     )
     with torch.device(current_platform.device_type):
-        if backend == "amd":
+        if backend == "hcu":
             module = amd_ple_layer.Qwen4ExpNGramEmbedding(
                 **kwargs, layer_name="host_reload_test"
             )
@@ -96,7 +96,7 @@ def _host_reload_shards(module, source):
         yield f"ngram_embedding.shard_{shard}.weight", source[begin : begin + size]
 
 
-@pytest.mark.parametrize("backend", ["amd", "nvidia"], ids=["hcu", "nvidia"])
+@pytest.mark.parametrize("backend", ["hcu", "nvidia"])
 def test_pinned_ple_reload_avoids_a_full_accelerator_table(
     dist_init, tmp_path, backend
 ):
@@ -130,7 +130,7 @@ def test_pinned_ple_reload_avoids_a_full_accelerator_table(
         torch.testing.assert_close(original, source, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("backend", ["amd", "nvidia"], ids=["hcu", "nvidia"])
+@pytest.mark.parametrize("backend", ["hcu", "nvidia"])
 def test_pinned_ple_reload_does_not_buffer_nonoverlapping_shards(
     dist_init, tmp_path, backend
 ):
@@ -162,7 +162,7 @@ def test_pinned_ple_reload_does_not_buffer_nonoverlapping_shards(
         torch.testing.assert_close(original, source, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("backend", ["amd", "nvidia"], ids=["hcu", "nvidia"])
+@pytest.mark.parametrize("backend", ["hcu", "nvidia"])
 @pytest.mark.parametrize("hash_first", [True, False])
 def test_pinned_ple_reload_updates_serialized_hash_buffers(
     dist_init, tmp_path, backend, hash_first
