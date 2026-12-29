@@ -110,6 +110,30 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 make(a)
 
+    def test_ep8_decoder_admission(self):
+        import ast
+
+        from stage_dp8 import REL, stage
+
+        src = Path(__file__).resolve().parents[2] / "adapter_extension/src"
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "trial"
+            stage(src, dest)
+            for filename in [REL, REL.with_name("vl_model.py")]:
+                tree = ast.parse((dest / filename).read_text())
+                self.assertEqual(
+                    sum(
+                        isinstance(n, ast.Constant)
+                        and n.value == "hy4_decode_ep8_trial"
+                        for n in ast.walk(tree)
+                    ),
+                    1,
+                )
+            with self.assertRaises(ValueError):
+                stage(src, dest)
+            with self.assertRaises(RuntimeError):
+                stage(dest, Path(temp) / "duplicate")
+
     def test_idle_only(self):
         import idle_guard as guard
 

@@ -163,3 +163,13 @@ checks, pressure fallback and Core request accounting retain their original
 rules. The default uses Core for first placement. Keep replays in separate
 output directories, including failed runs. The reported server metric deltas
 include the client's two warmup requests, which are excluded from client timing.
+
+The DP8 stage also checks the VL constructor. It accepts an EP8 decoder outside
+the PCP-only NUMA pinning path only after validating its full Engram geometry,
+draft policy and standalone role. A producer N1 flag fails closed.
+
+For variable acceptance across small warmups, use a fresh output path and
+`replay.py --warm-samples 16 --warm-rounds 5` with the normal replay arguments.
+The sample size is capped at the fill count. The same consecutive 5% TPOT
+stability gate and all cache and completion checks apply. Retain earlier
+unstable warmups and never combine them with the timed repeats.

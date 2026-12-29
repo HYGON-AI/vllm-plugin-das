@@ -170,12 +170,12 @@ def warm(args, kit, client, dp):
     run("fill", max(4, dp), n, 1)
     run("touch", 4, n, 1)
     last = None
-    for i in range(3):
-        row = run("full" + str(i), c, min(n, max(8, 2 * c, dp)), gen)
+    for i in range(args.warm_rounds):
+        row = run("full" + str(i), c, min(n, max(args.warm_samples, 2 * c, dp)), gen)
         if last and abs(row["tpot_ms"] / last - 1) <= 0.05:
             return
         last = row["tpot_ms"]
-    raise RuntimeError("Unstable TPOT after three warmups, inspect before timing")
+    raise RuntimeError("Unstable TPOT after configured warmups, inspect before timing")
 
 
 def main(args):
@@ -262,6 +262,8 @@ if __name__ == "__main__":
     p.add_argument("--revision", required=True)
     p.add_argument("--bucket", required=True, choices=TARGETS)
     p.add_argument("--tiers", nargs="+", type=int, default=[4])
+    p.add_argument("--warm-rounds", type=int, choices=range(2, 9), default=3)
+    p.add_argument("--warm-samples", type=int, choices=range(8, 41), default=8)
     p.add_argument("--exclusive", action="store_true")
     p.add_argument("--cold", action="store_true")
     sys.exit(main(p.parse_args()))
