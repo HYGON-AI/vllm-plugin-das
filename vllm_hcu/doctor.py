@@ -162,7 +162,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     checks = collect_diagnostics(arm_platform=not args.no_arm)
     # Only redact CLI output. Keep source paths and patch IDs intact for callers.
-    backend = re.compile(r"(?<![a-z0-9])(?:(?:lib)?amdhip64(?:\.so)?|amd)(?![a-z0-9])", re.I)
+    vendor = r"[Aa][Mm][Dd]"
+    backend = re.compile(
+        rf"(?<![a-zA-Z0-9])(?:(?i:lib)?{vendor}(?i:hip64(?:\.so)?)|{vendor})(?![a-zA-Z0-9])"
+    )
     checks = [Diagnostic(c.check, c.ok, backend.sub("<backend>", c.detail)) for c in checks]
     if args.json:
         print(json.dumps([asdict(check) for check in checks], indent=2, sort_keys=True))
