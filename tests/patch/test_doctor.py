@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -124,3 +127,35 @@ def test_repository_contains_no_legacy_source_patch_path():
     assert not (package_root / "patches").exists()
     assert not (package_root / "patch_utils.py").exists()
     assert list(package_root.rglob("vllm*.patch.py")) == []
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_doctor_does_not_blame_clean_sibling(tmp_path, monkeypatch, capsys, as_json):
+    parent = Path("models/qwen4_exp")
+    marked = parent / "amd" / "model.py"
+    clean = parent / "hcu" / "model.py"
+    for path in (marked, clean):
+        (tmp_path / path).parent.mkdir(parents=True)
+        (tmp_path / path).write_text("PATCHED_TEST" if path == marked else "", encoding="utf-8")
+    monkeypatch.setattr(doctor, "_vllm_location", lambda: ("0.28.1", tmp_path))
+    compatibility_info = SimpleNamespace(compatible=True, detail=lambda: "ok")
+    monkeypatch.setattr(doctor, "inspect_vllm_compatibility", lambda: compatibility_info)
+    keys = ("models.amd.layer", "models.AMD.layer", "models.hcu.layer")
+    patches = {key: {"status": "failed"} for key in keys}
+    patch_api = SimpleNamespace(
+        apply_platform_patches=lambda: None, patch_report=lambda: {"patches": patches}
+    )
+    monkeypatch.setitem(sys.modules, "vllm_hcu.patch", patch_api)
+    checks = {item.check: item for item in doctor.collect_diagnostics()}
+    assert checks["no_source_patch_markers"].detail == str(marked)
+    assert doctor.main(["--json"] if as_json else []) == 1
+    output = capsys.readouterr().out
+    detail = output
+    if as_json:
+        results = {item["check"]: item["detail"] for item in json.loads(output)}
+        detail = results["no_source_patch_markers"]
+    labels = {doctor._display_detail(key) for key in keys}
+    assert len(labels) == 3 and all(label in output for label in labels)
+    assert keys[0] not in output and keys[1] not in output
+    assert str(clean) not in detail and str(marked) not in detail
+    assert "[redacted]" in detail and "model.py" in detail
