@@ -431,3 +431,25 @@ discards partial cycles. Check the cycle count. The family labels are kernel
 name heuristics. Simultaneous work across families is counted once in overlap.
 An exclusive duration measures device activity, not the time a proposed
 optimization would save.
+
+## Screen independent TP1 and TP2 workers
+
+Use the private stable_lookup tree prepared above. These experiments reuse
+earlier gfx938 64-CU BF16 activation / W4A8 channel tables for the appropriate
+intermediate widths. Their stored timings came from a different workload.
+Validate on one free card in the service container before starting each trial.
+
+```bash
+python3 -B stage_small.py "$WORK/stable_lookup" "$WORK/solo2" --tp 2
+HIP_VISIBLE_DEVICES="$DEVICE" OMP_NUM_THREADS=1 python3 -Bu verify_moe.py \
+  --inter 768 --src "$WORK/solo2"
+python3 -B stage_small.py "$WORK/stable_lookup" "$WORK/solo1" --tp 1
+HIP_VISIBLE_DEVICES="$DEVICE" OMP_NUM_THREADS=1 python3 -Bu verify_moe.py \
+  --inter 1536 --src "$WORK/solo1"
+```
+
+The verifier exercises the two projections, sampling up to eight rows per
+shape against a dequantized reference. This checks the operator only.
+For a successful check use the staged source with candidate.py, matching
+`--tp`, `--dp 1 --offload --draft-sample probabilistic --drafts 3 --budget 512`
+and exactly TP devices. Compare accuracy separately on the live service.
