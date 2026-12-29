@@ -1,4 +1,5 @@
 import builtins
+import functools
 import sys
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import patch as mock_patch
@@ -13,12 +14,13 @@ from vllm_hcu.patch.worker.op_opt import patch_qwen_vision_strided_rope as patch
 def _stub_rotary(monkeypatch):
     # Dispatch checks callable identity and kernel indexing without launching.
     rotary = ModuleType("flash_attn.ops.triton.rotary")
+    exec("def apply_rotary(x, *args, **kwargs): return x", vars(rotary))
 
-    def apply_rotary(*args, **kwargs):
-        pytest.fail("dispatch tests must not execute FlashAttention")
+    class Kernel:
+        def __getitem__(self, grid):
+            pytest.fail("dispatch tests must not launch FlashAttention")
 
-    rotary.apply_rotary = apply_rotary
-    rotary.rotary_kernel = {}
+    rotary.rotary_kernel = Kernel()
     monkeypatch.setitem(sys.modules, rotary.__name__, rotary)
     return rotary
 
@@ -31,6 +33,8 @@ def _stub_rotary(monkeypatch):
         "package",
         "submodule",
         "apply_rotary",
+        "decorated_helper",
+        "plain_helper",
         "rotary_kernel",
         "inactive",
         "tp",
@@ -70,6 +74,15 @@ def test_strict_guard_preserves_unqualified_paths(monkeypatch, unsupported):
     rope.is_neox_style = unsupported != "rope_style"
     rope.enable_fp32_compute = unsupported == "fp32"
     rotary = _stub_rotary(monkeypatch)
+    if unsupported in ("decorated_helper", "plain_helper"):
+        original = rotary.apply_rotary
+
+        def proxy(x, *args, **kwargs):
+            return original(x, *args, **kwargs) + 7
+
+        if unsupported == "decorated_helper":
+            functools.update_wrapper(proxy, original)
+        rotary.apply_rotary = proxy
     rope.apply_rotary_emb_flash_attn = rotary.apply_rotary
     rope._forward_method = MethodType(
         ApplyRotaryEmb.forward_native
@@ -129,6 +142,8 @@ def test_strict_guard_preserves_unqualified_paths(monkeypatch, unsupported):
             rope.apply_rotary_emb_flash_attn = None
         if unsupported in ("apply_rotary", "rotary_kernel"):
             monkeypatch.delattr(rotary, unsupported)
+        if unsupported in ("package", "submodule"):
+            monkeypatch.delitem(sys.modules, target)
         real_import = builtins.__import__
 
         def guarded_import(name, *args, **kwargs):
@@ -145,6 +160,7 @@ def test_strict_guard_preserves_unqualified_paths(monkeypatch, unsupported):
             attention, x, None if unsupported == "cos_none" else cos, sin
         ) is (unsupported is None)
     if unsupported in ("master", "tp", "inactive", "package", "submodule",
+                       "decorated_helper", "plain_helper",
                        "apply_rotary", "rotary_kernel"):
         args = (x, None, cos, sin, None, None)
         assert attention.forward(*args) is original_output
@@ -303,6 +319,48 @@ def test_compiled_guard_preserves_rotary_dispatch(monkeypatch, rotary_inputs, di
     torch.testing.assert_close(compiled(value), select(value))
 
 
+def test_compiled_rotary_helper_identity(monkeypatch, rotary_inputs):
+    from vllm_hcu.patch.worker.op_opt._vision_rotary import supports_rotary_dispatch
+
+    class Attention:
+        pass
+
+    attention = Attention()
+    rope = attention.apply_rotary_emb = rotary_inputs[2]
+    vendor = sys.modules["flash_attn.ops.triton.rotary"]
+    original = vendor.apply_rotary
+
+    def adjust(x, *args, **kwargs):
+        return x + 7
+
+    def select(value):
+        return value + 1 if supports_rotary_dispatch(attention) else value - 1
+
+    class KernelProxy:
+        def __getitem__(self, grid):
+            return adjust
+
+    compiled = torch.compile(select, backend="eager", fullgraph=True)
+    value = torch.zeros(1)
+    patch.record_rotary_dispatch(Attention)
+    assert compiled(value).item() == 1
+    for change in ("kernel", "code", "decorator", "_pre_process", "_post_process", "forward_hip"):
+        with monkeypatch.context() as changes:
+            if change in ("_pre_process", "_post_process", "forward_hip"):
+                changes.setattr(rope, change, adjust)
+            elif change == "code":
+                changes.setattr(original, "__code__", adjust.__code__)
+            elif change == "kernel":
+                changes.setattr(vendor, "rotary_kernel", KernelProxy())
+            else:
+                functools.update_wrapper(adjust, original)
+                changes.setattr(vendor, "apply_rotary", adjust)
+                changes.setattr(rope, "apply_rotary_emb_flash_attn", adjust)
+            patch.record_rotary_dispatch(Attention)
+            assert select(value).item() == compiled(value).item() == -1, change
+        assert compiled(value).item() == 1
+
+
 @pytest.fixture
 def rotary_calls(monkeypatch, rotary_inputs):
     """Stub device math while keeping the actual linear and CustomOp forwards."""
@@ -310,6 +368,12 @@ def rotary_calls(monkeypatch, rotary_inputs):
     from vllm.model_executor.layers.rotary_embedding import common
 
     class Rotary(CustomOp):
+        def _pre_process(self, x):
+            return x
+
+        def _post_process(self, x):
+            return x
+
         def forward_hip(self, *args):
             return self.compute(*args)
 

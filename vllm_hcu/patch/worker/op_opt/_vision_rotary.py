@@ -3,11 +3,29 @@
 """Shared admission for vision paths that skip the rotary module call."""
 
 import inspect
-from types import MethodType
+import sys
+from importlib import import_module
 
 import torch
 
-from ._common import declared_forward, has_vision_call_override
+from ._common import _changed_method, declared_forward, has_vision_call_override
+
+
+def _native_rotary():
+    # The instance may have cached the same decorator as the module. Check
+    # the actual definition before either fusion can skip the helper.
+    try:
+        module = import_module("flash_attn.ops.triton.rotary")
+    except ImportError:
+        return None
+    helper = getattr(module, "apply_rotary", None)
+    kernel = getattr(module, "rotary_kernel", None)
+    if (not inspect.isfunction(helper) or hasattr(helper, "__wrapped__")
+            or helper.__closure__ or helper.__globals__ is not vars(module)
+            or helper.__qualname__ != "apply_rotary" or helper.__code__.co_name != "apply_rotary"
+            or not callable(getattr(kernel, "__getitem__", None))):
+        return None
+    return module, helper, helper.__code__, kernel
 
 
 def record_rotary_dispatch(attention_cls):
@@ -18,13 +36,18 @@ def record_rotary_dispatch(attention_cls):
     from vllm.model_executor.custom_op import CustomOp
     from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
-    hip = inspect.unwrap(ApplyRotaryEmb.forward_hip)
-    # A plain pre-installed proxy has no __wrapped__ chain to follow.
-    if getattr(hip, "__qualname__", None) != f"{ApplyRotaryEmb.__qualname__}.forward_hip":
-        hip = None
+    methods = []
+    for name in ("forward_hip", "_pre_process", "_post_process"):
+        fn = getattr(ApplyRotaryEmb, name, None)
+        if (not inspect.isfunction(fn) or hasattr(fn, "__wrapped__")
+                or fn.__qualname__ != f"{ApplyRotaryEmb.__qualname__}.{name}"
+                or fn.__code__.co_name != name):
+            attention_cls._vllm_hcu_vision_rotary_dispatch = None
+            return
+        methods.append((name, fn, fn.__code__))
     # ApplyRotaryEmb normally inherits the dispatcher from CustomOp.
     attention_cls._vllm_hcu_vision_rotary_dispatch = (
-        ApplyRotaryEmb, declared_forward(CustomOp), hip,
+        ApplyRotaryEmb, declared_forward(CustomOp), tuple(methods), _native_rotary(),
     )
 
 
@@ -32,20 +55,18 @@ def supports_rotary_dispatch(attention):
     snapshot = getattr(type(attention), "_vllm_hcu_vision_rotary_dispatch", None)
     if snapshot is None:
         return False
-    cls, forward, hip = snapshot
+    cls, forward, methods, vendor = snapshot
     rope = attention.apply_rotary_emb
     if not (
         type(rope) is cls
-        and hip is not None
+        and vendor is not None
         and cls.forward is forward
-        and cls.forward_hip is hip
         and not has_vision_call_override(rope)
-        and "forward_hip" not in rope.__dict__
+        and all(getattr(cls, name, None) is fn and fn.__code__ is code
+                and not _changed_method(rope, name, fn) for name, fn, code in methods)
         # CustomOp caches the bound method at construction. Checking the
         # class alone misses a rebound method or one from another instance.
-        and isinstance(getattr(rope, "_forward_method", None), MethodType)
-        and rope._forward_method.__self__ is rope
-        and rope._forward_method.__func__ is hip
+        and not _changed_method(rope, "_forward_method", cls.forward_hip)
         and not torch.nn.modules.module._global_forward_hooks
         and not torch.nn.modules.module._global_forward_pre_hooks
         and not rope._forward_hooks
@@ -55,10 +76,8 @@ def supports_rotary_dispatch(attention):
         and callable(getattr(rope, "apply_rotary_emb_flash_attn", None))
     ):
         return False
-    try:
-        from flash_attn.ops.triton.rotary import apply_rotary, rotary_kernel
-    except ImportError:
-        return False
-    return rope.apply_rotary_emb_flash_attn is apply_rotary and callable(
-        getattr(rotary_kernel, "__getitem__", None)
-    )
+    module, helper, code, kernel = vendor
+    return (sys.modules.get("flash_attn.ops.triton.rotary") is module
+            and rope.apply_rotary_emb_flash_attn is helper and helper.__code__ is code
+            and getattr(module, "apply_rotary", None) is helper
+            and getattr(module, "rotary_kernel", None) is kernel)

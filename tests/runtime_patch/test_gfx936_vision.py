@@ -228,15 +228,27 @@ def _customize(layer, kind, globally, seen):
 
 @pytest.mark.parametrize("wrapper_first", [True, False])
 @pytest.mark.parametrize("kind,globally", _CUSTOMIZATIONS + [
-    (kind, False) for kind in ("dispatch", "foreign", "class_hip", "flash")])
-def test_rotary_customization_after_install(monkeypatch, wrapper_first, globally, kind):
+    (kind, False) for kind in ("dispatch", "foreign", "class_hip", "flash",
+                               "preinstalled_helper", "late_helper", "preprocess", "postprocess")])
+def test_rotary_customization(monkeypatch, wrapper_first, globally, kind):
     stub_fusion_binaries(monkeypatch)
     vision = load_provider(monkeypatch, "vision")
     kernels = load_provider(monkeypatch, "vision_kernels")
     monkeypatch.setitem(globals(), "_gfx936_vision_rope", None)
     monkeypatch.setattr(vision, "eager", lambda x: True)
-    def apply_rotary(x):
-        return x
+    vendor = ModuleType("flash_attn.ops.triton.rotary")
+    exec("def apply_rotary(x): return x", vars(vendor))
+    vendor.rotary_kernel = {}
+    original_helper = vendor.apply_rotary
+    seen = []
+
+    @functools.wraps(original_helper)
+    def decorated(x):
+        seen.append(rotary)
+        return original_helper(x) + 7
+
+    if kind == "preinstalled_helper":
+        vendor.apply_rotary = decorated
 
     class CustomOp(torch.nn.Module):
         def forward(self, x):
@@ -248,18 +260,23 @@ def test_rotary_customization_after_install(monkeypatch, wrapper_first, globally
 
         def __init__(self):
             super().__init__()
-            self.apply_rotary_emb_flash_attn = apply_rotary
+            self.apply_rotary_emb_flash_attn = vendor.apply_rotary
             self._forward_method = self.forward_hip
 
+        def _pre_process(self, x):
+            return x
+
+        def _post_process(self, x):
+            return x
+
         def forward_hip(self, x):
-            return self.apply_rotary_emb_flash_attn(x)
+            return self._post_process(self.apply_rotary_emb_flash_attn(self._pre_process(x)))
 
     monkeypatch.setitem(sys.modules, "vllm.model_executor.custom_op",
                         SimpleNamespace(CustomOp=CustomOp))
     monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.rotary_embedding.common",
                         SimpleNamespace(ApplyRotaryEmb=ApplyRotaryEmb))
-    monkeypatch.setitem(sys.modules, "flash_attn.ops.triton.rotary",
-                        SimpleNamespace(apply_rotary=apply_rotary, rotary_kernel={}))
+    monkeypatch.setitem(sys.modules, vendor.__name__, vendor)
     rotary = ApplyRotaryEmb()
 
     class Attention:
@@ -299,13 +316,21 @@ def test_rotary_customization_after_install(monkeypatch, wrapper_first, globally
     x = torch.zeros((1344, 1, 3456), dtype=torch.bfloat16)
     cos = torch.zeros((1344, 36), dtype=x.dtype)
     args = x, None, cos, cos, None, None
-    seen = []
+
     def custom(x):
         seen.append(rotary)
         return x + 7
 
     with ExitStack() as stack:
-        if kind == "class_hip":
+        if kind == "preinstalled_helper":
+            assert rotary.apply_rotary_emb_flash_attn is decorated
+        elif kind == "late_helper":
+            stack.enter_context(patch.object(vendor, "apply_rotary", decorated))
+            stack.enter_context(patch.object(rotary, "apply_rotary_emb_flash_attn", decorated))
+        elif kind in ("preprocess", "postprocess"):
+            name = "_pre_process" if kind == "preprocess" else "_post_process"
+            stack.enter_context(patch.object(rotary, name, custom))
+        elif kind == "class_hip":
             stack.enter_context(patch.object(ApplyRotaryEmb, "forward_hip", lambda self, x: custom(x)))
             stack.enter_context(patch.object(rotary, "_forward_method", rotary.forward_hip))
         elif kind == "foreign":
@@ -325,6 +350,8 @@ def test_rotary_customization_after_install(monkeypatch, wrapper_first, globally
         output = Attention().forward(*args)
         assert seen == [rotary] and not calls
         assert torch.all(output == 7)
+    if kind == "preinstalled_helper":
+        return
     assert torch.all(Attention().forward(*args) == 0)
     assert calls == ["pack"]
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
