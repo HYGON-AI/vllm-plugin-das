@@ -3,11 +3,14 @@
 import ctypes
 from contextlib import nullcontext
 from dataclasses import dataclass
+import dis
 from importlib import import_module
+import logging
 import os
 import sys
 from pathlib import Path
 from threading import RLock
+from types import FunctionType
 
 from hcu_adapter.extensions import (
     ExtensionCommitError, ExtensionSpec, is_fatal_extension_error,
@@ -15,6 +18,7 @@ from hcu_adapter.extensions import (
 
 from .extension import _require_vllm_release_line
 
+_logger = logging.getLogger(__name__)
 CAPABILITY = 'hcu-aiter-int8-moe'
 FACTOR = 'VLLM_HCU_DAS_INT8_ASM_IDENTITY'
 REGISTRY = 'hcu_vllm_das.moe.int8_backend_registry'
@@ -144,6 +148,31 @@ def _asm_objects(root):
         yield from (directory / name for name in files if name.endswith(('.co', '.hsaco')))
 
 
+def _load_channel_csv(asm, path):
+    """Demote only the success banner of this one AITER startup call."""
+    load = asm.load_and_cache_csv_for_quant
+    # AITER updates the shared cache in place. A private namespace would
+    # lose global rebindings, so leave unfamiliar implementations alone.
+    if (isinstance(load, FunctionType) and not hasattr(load, '__wrapped__')
+            and 'print' in load.__code__.co_names and 'print' not in load.__globals__
+            and load.__builtins__.get('print') is print
+            and not any(op.opname in ('STORE_GLOBAL', 'DELETE_GLOBAL')
+                        for op in dis.get_instructions(load))):
+        banner = f'Load asm moe tuned csv: {path}'
+
+        def report(*args, **kwargs):
+            if not kwargs and len(args) == 1 and type(args[0]) is str and args[0] == banner:
+                _logger.debug('%s', banner)
+            else:
+                print(*args, **kwargs)
+
+        private = FunctionType(load.__code__, dict(load.__globals__, print=report),
+                               load.__name__, load.__defaults__, load.__closure__)
+        private.__kwdefaults__ = load.__kwdefaults__
+        load = private
+    return load(asm.MoeQuantType.INT8_W8A8_C, 0)
+
+
 def _prepare_identity(native, moe, architecture):
     from .moe.int8_identity import FrozenFiles
     module = "aiter.fused_moe_asm_wna16"
@@ -170,6 +199,7 @@ def _prepare_identity(native, moe, architecture):
         modules = [native, moe, asm, jit, chip_info, import_module('hcu_vllm_das.moe.int8_experts'),
                    import_module('hcu_vllm_das.moe.fused_moe_aiter'),
                    import_module('hcu_vllm_das.moe.int8_asm'),
+                   import_module('hcu_vllm_das.moe.int8_moec'),
                    import_module('hcu_vllm_das.moe.int8_routes'),
                    import_module('hcu_vllm_das.moe.int8_identity'),
                    import_module(__name__)]
@@ -197,10 +227,14 @@ def _prepare_identity(native, moe, architecture):
             (asm, 'get_csv_path'), (jit, 'get_module'),
             (chip_info, 'get_gfx'),
         ))
+        # Older ASM-only packages need neither optional MOE_C callable.
+        bindings += tuple((moe, name, getattr(moe, name))
+                          for name in ('aiter_moe_shfl_weight', 'aiter_moe')
+                          if callable(getattr(moe, name, None)))
         if not all(callable(function) for _, _, function in bindings):
             raise RuntimeError('INT8 ASM native API is unavailable')
         identity = FrozenFiles.capture(files, watch_paths=(root,))
-        if not asm.load_and_cache_csv_for_quant(asm.MoeQuantType.INT8_W8A8_C, 0):
+        if not _load_channel_csv(asm, path):
             raise RuntimeError("INT8 ASM channel config is unavailable")
         identity.validate()
         if minimax is not None:

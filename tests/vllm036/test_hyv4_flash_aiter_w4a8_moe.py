@@ -88,9 +88,9 @@ def test_native_decision_and_storage_ownership_are_frozen(monkeypatch):
     method.process_weights_after_loading(layer)
     assert [c[0] for c in calls] == ['config', 'config', 'prepare']
     assert calls[0][1][:6] == (1, 2, 16, 8, 8, 2)
-    assert calls[0][2]['spec_sol_type'] == 'moe_c'
+    assert 'spec_sol_type' not in calls[0][2]
     assert calls[1][1][0] == 64
-    assert calls[1][2]['spec_sol_type'] == 'moe_c'
+    assert 'spec_sol_type' not in calls[1][2]
     assert layer.w13_weight_scale.dtype == layer.w2_weight_scale.dtype == torch.float32
     assert torch.equal(layer.w13_weight_scale, torch.full((2, 16, 1), 1 / 16))
     assert torch.equal(layer.w2_weight_scale, torch.full((2, 8, 1), 1 / 16))

@@ -22,6 +22,99 @@ existing consumers, unsupported layouts, a missing package, disabled controls
 and changed inputs on graph replay. Report actual dispatch, numerical
 agreement and timing separately from model-level qualification.
 
+### Mandatory TP AllReduce checks
+
+Use Core's TP group and fallback chain. A TP size, model name or
+`--moe-backend aiter` alone must never activate process-wide AITER.
+Only consider ordinary AllReduce on the local multi-rank TP group.
+Check IPC topology, dtype, layout and the installed provider's eligibility.
+Keep EP, ETP, inter-node communication, other collectives and fused
+reductions independent.
+
+Today `HCU_AITER_AR=1` selects the dedicated comparison. Once selected,
+ordinary dispatch defaults to 8 MiB. Omit `AITER_AR_MAX_SIZE_MB` from
+normal service commands. Preserve explicit limits and provider buffers.
+`VLLM_HCU_USE_CUSTOM_OPS=0` wins over explicit selection. Honor operator
+and upstream vetoes, `--disable-custom-all-reduce` and batch invariance.
+Before changing defaults check dispatch at 8 MiB and 16 bytes on either
+side, actual calls and fallback, changed-input graph replay and model G5
+against eager. Initialization alone cannot establish actual dispatch.
+
+### Mandatory dense MLA verification
+
+For compatible dense MLA models and devices, run the installed FlashMLA first
+with `--attention-backend FLASHMLA`. Include DeepSeek R1 TP, EP, DCP2 and
+MTP3. Check page size, KV layout, sharding, LSE and multi-token decode.
+Use BF16 computation and default BF16 KV for the current dense DCP2 path.
+Run `TRITON_MLA` as a separate native control. Record any unsupported
+combination and its reproducer. Preserve Core auto selection, explicit
+requests and the master switch. Never force a backend by model name.
+
+Verify the target and enabled draft in the same worker's layer inventory.
+Check real requests and graph dispatch. An import, a `FLASH_ATTN` prefill
+message or a successful Triton run cannot qualify FlashMLA decode.
+Test sparse MLA separately with `--attention-backend FLASHMLA_SPARSE`
+on compatible models and keep its cache contract separate.
+
+### Mandatory AITER MoE dispatch rule
+
+For ordinary TP, `--moe-backend aiter` selects the installed AITER package.
+The first `aiter.moe.get_aiter_moe_config` query must omit `spec_sol_type`
+or pass `None`. Use the resolved Core config for each target and draft,
+device, local shard, quantization, activation and token count. Reject
+model-name routing and forced internal solutions on ordinary paths.
+Preserve Core defaults, explicit alternative backends and the master switch.
+
+The local DTK 26.10 AITER build `g56e760` tries channel W8A8 and FP8 in
+`ASM → MOE_C → Triton` order and W4A8 in `MOE_C → Triton` order. Recheck the
+installed implementation on every upgrade. Never encode this order in callers.
+Check capture sizes and layout compatibility before packing and at dynamic
+sizes. Never retry a failed launch with reinterpreted weights. Document any
+ABI-specific exception, its failing counterexample and its removal condition.
+Distinguish Triton selected and executed by AITER from a Core Triton fallback.
+
+#### Compressed-tensors experts
+
+Treat `--moe-backend aiter` as a public backend choice for channel W4A8,
+INT8 W8A8 and channel FP8. Use the Core request, weight/activation schema,
+parallel topology and installed provider plans, never a model-name list.
+Keep a single prepared layout per layer. Check each precision separately.
+Do not count an ASM miss, a Triton fallback, a plan query, or a graph
+capture without successful execution as a local AITER kernel result.
+Run FP8 weights on gfx938 only in the current hardware pool.
+
+#### Packed channel W4A8
+
+Resolve Core targets and ignores for every projection before considering
+aliases or selecting a backend. Keep `auto`, explicit `deep_gemm`, EP and
+offload on their existing paths. For eligible resident BF16 pure TP on
+the Adapter's `AITER_MOE_ARCHES`, route `--moe-backend aiter` through
+`channel_moe_method` and `supports_packed_tp` before expanding INT4 to INT8.
+`VLLM_HCU_USE_CUSTOM_OPS=0` disables this optimization. No extra opt-in is
+needed. Reuse `shared_plan` with the installed `aiter.moe.get_aiter_moe_config`
+and the rank-local width. Query without forcing a solution. Validate capture
+sizes before packing. MOE_C needs shuffling and a one-time scale conversion.
+Local Triton uses signed raw INT4 and the original channel scales.
+Reject missing or incompatible plans on the selected
+path. Never reinterpret shuffled weights as the original checkpoint.
+
+On one idle HCU with the paired packages installed, run
+`HCU_VLLM036_AITER_INT8_LIVE=1 python -m pytest -q tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py`.
+The flag is test-only. This exercises synthetic TP2, TP4 and TP8 rank 1 on a single HCU.
+Check Core slicing, the layout-specific scale, actual config, shuffle count
+and kernel calls, and changed-input graph replay. Keep explicit restrictions
+only for a documented ABI such as clamp semantics, IPC raw weights or tiled
+EP ownership. Do not force a solution for ordinary CT TP.
+
+For INT8, exercise public CT generation and reload with
+`HCU_VLLM036_AITER_INT8_LIVE=1 python -m pytest -q tests/vllm036/test_aiter_int8_ct_graph_hcu.py`.
+For channel FP8 on gfx938, use
+`python -m pytest -q tests/vllm036/gfx938/test_deepseek_v3_channel_fp8_hcu.py`.
+Record the returned solution and the actual graph result separately.
+Qualify an eight-rank service separately with real weights, TP reduction,
+observed backend, live graph dispatch, generation and accuracy. Check the
+draft separately when using MTP. Do not infer EP coverage from pure TP.
+
 ## HCU naming and runtime decisions
 
 Use HCU in project identifiers, comments, tests, documentation, logs and review
@@ -39,6 +132,10 @@ the master switch, default graph and long prompts on the installed packages.
   implementation. If a draft lacks the hook, derive eligibility from its
   existing name mapper and the exact weights shared with the target.
   Keep the default loader and the original order of the retained files.
+- Exercise the split target and draft configurations used by the V2 loader.
+  Identify the draft from its own architecture. Follow the Core mapper
+  for layer numbering, including when the constructor receives the target
+  configuration. Preserve all files if an explicit draft is unrecognized.
 - Compare retained names with the unfiltered draft loader on mixed shards,
   aliases, scale-only files, and shared heads and embeddings. Disable the
   optimization with the master switch and preserve Core's fallback when
@@ -2025,6 +2122,18 @@ Read the two Git commits and group findings by module and symbol. Conditional im
   记录参考版本与实测差异。0.28.1 的 BW1100 单机 W4A8 参考为 TP8+EP8、
   AITER MoE、块大小 64 和 MTP3。不能套用 Flash 版 FP8 权重的双节点结果。
   以当前 vLLM 的 CLI 和能力为准，逐项验证后再精简参数。
+- GLM-5.3 Channel INT8 的双机 PP2、每机 TP8 与 PP2+TP8+EP8 分列。
+  先对两端的配置、索引、分片头和草稿权重，再检查首级和末级的真实显存。
+  区分预检、跨机通信、载入、图重放和 MTP 接受率。不要把单独的 RDMA
+  连通测试或配置解析当作模型服务通过。使用 prefetch 时不叠加多线程加载。
+- 成功注册和配置预加载仅在 DEBUG 记录。检查默认启动时插件与厂商包的实际输出，
+  校验厂商方案表仍填入同一份缓存。不得全局替换 print、重定向标准流或隐藏异常。
+- 加载索引权重时，先按 Core 判断当前阶段需要的层，再逐层核对本地 BF16 参数、
+  缩放和 CT 规则。用同时含主干、草稿的分片测试两种读取顺序。被过滤的主干半对
+  交给 Core 处理，本地 INT8 层缺少缩放必须报错。测精确、正则、ignore 与混合专家规则。
+- PLE 自动识别只读实际选中文件的头信息。与加载器一致地跳过 `hashstats_*` 和
+  `token_lookup`，拒绝未知字段、混合精度或不完整分片。最终服务移除诊断用的
+  `--hf-overrides`，复核主干和草稿的实际层表、图调度与回答。
 - 逐端核验启动配置、实际缓存布局、主干和启用 MTP 时的草稿层表、生成和图调度。
   省略参数后选择 `ROCM_AITER_MLA_SPARSE` 或 KV 显示 `auto` 时只记对照。
   目标组合失败、被降级或缺少证据时保留失败或未验证状态。记录限制并在公共

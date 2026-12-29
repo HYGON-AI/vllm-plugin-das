@@ -17,8 +17,10 @@ from dataclasses import dataclass
 import functools
 import inspect
 from importlib import import_module
+import logging
 from threading import RLock, get_ident
 
+_logger = logging.getLogger(__name__)
 _BACKEND = "allgather_reducescatter"
 _ACTIVE_SCOPE = ContextVar("hcu_dsv41_dspark_draft_scope", default=None)
 _SCOPE_LOCK = RLock()
@@ -701,7 +703,7 @@ def install_dspark_graph_support() -> None:
         _failure = f"DSpark Graph support installation failed: {error}"
         raise RuntimeError(_failure) from error
     _installed = True
-    print("HCU DSV41: DSpark FULL-graph bridge installed", flush=True)
+    _logger.debug("HCU DSV41: DSpark FULL-graph bridge installed")
 
 
 def check_dspark_graph_support() -> None:

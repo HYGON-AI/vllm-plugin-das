@@ -112,6 +112,10 @@ class GlmLoopForConditionalGeneration(
         ):
             setattr(self, name, getattr(self.language_model, name))
 
+    def _hcu_ple_weight_update(self, action):
+        # The transfer engine addresses the outer model, not its text reader.
+        self.language_model._hcu_ple_weight_update(action)
+
     def make_sharded_verify(self, rejection_sampler):
         make = getattr(self.language_model, "make_sharded_verify", None)
         return make(rejection_sampler) if make is not None else None

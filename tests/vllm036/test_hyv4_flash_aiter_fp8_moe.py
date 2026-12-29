@@ -291,6 +291,7 @@ def test_postload_queries_public_vendor_config_before_selecting_layout(monkeypat
     args, kwargs = calls[0]
     assert args[:6] == (1, 512, 768, 1536, 1536, 16)
     assert kwargs["activation"] == "silu"
+    assert kwargs["spec_sol_type"] is None
 
 
 def test_shuffle_policy_is_frozen_and_official_model_hash_separates_layout(tmp_path):

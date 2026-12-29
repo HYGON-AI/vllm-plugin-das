@@ -153,7 +153,24 @@ def test_missing_query_requires_explicit_matching_evidence(vendor):
         api.get_config(replace(problem, k=8), use_shuffle=False, profiles=(profile,))
 
 
-@pytest.mark.parametrize("invalid", ["dtype", "backend"])
+@pytest.mark.parametrize("lookup", [api.shared_config, api.get_config])
+def test_default_follows_automatic_vendor_selection(lookup, vendor):
+    original = vendor.get_aiter_moe_config
+
+    def answer(*args, **kwargs):
+        assert kwargs["spec_sol_type"] is None
+        found, config = original(*args, **kwargs)
+        config.solution_type = "moe_c"
+        config.config = {"MODE": 1, "BLOCK_SIZE_M": 16}
+        return found, config
+
+    vendor.get_aiter_moe_config = answer
+    selected = lookup(_problem())
+    assert selected.vendor_config.solution_type == "moe_c"
+    assert selected.provenance == "vendor_query"
+
+
+@pytest.mark.parametrize("invalid", ["dtype", "backend", "missing_backend"])
 def test_incompatible_vendor_answers_refuse(invalid, vendor):
     original = vendor.get_aiter_moe_config
 
@@ -162,12 +179,14 @@ def test_incompatible_vendor_answers_refuse(invalid, vendor):
         if invalid == "dtype":
             config.dtype = torch.float16
         else:
-            config.solution_type = "triton"
+            config.solution_type = "triton" if invalid == "backend" else None
         return found, config
 
     vendor.get_aiter_moe_config = answer
     with pytest.raises(ValueError, match="incompatible"):
-        api.get_config(_problem(), use_shuffle=False)
+        api.get_config(
+            _problem(), use_shuffle=False, solution_type="asm" if invalid == "backend" else None
+        )
 
 
 def test_returned_config_controls_prepared_layout(vendor):

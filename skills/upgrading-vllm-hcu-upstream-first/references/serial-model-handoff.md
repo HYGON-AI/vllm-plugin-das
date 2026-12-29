@@ -574,7 +574,8 @@ loader paths and both IPC roles. The gfx938 TP4 route uses 256 routed experts,
 hidden size 3072, rank-local intermediate size 256 and top-8 routing. Keep
 the canonical CT tensors in producer and consumer. The installed AITER
 automatic query can return a shuffled MOE_C plan despite a raw layout
-request. Select AITER's explicit raw Triton solution for this profile.
+request. On v0.36, query automatically first. Only request the qualified
+raw Triton plan if the automatic plan would reorder these IPC weights.
 Verify the actual vendor plan, component numerics and changed-input Graph
 replay before validating target and MTP in the full service.
 

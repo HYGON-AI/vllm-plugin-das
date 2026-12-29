@@ -143,6 +143,13 @@ def convert_weights(*, w13, w2, layer=None, w13_scale=None):
 class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
     consumes_expert_mask = False
     required_vendor_solution: str | None = None
+    _tp_layout = None
+
+    def process_weights_after_loading(self, layer):
+        if self.required_vendor_solution is None and not self.moe_config.moe_parallel_config.use_ep:
+            from .int8_moec import prepare
+
+            self._tp_layout = prepare(self.moe_config, layer)
 
     def __init__(self, moe_config, quant_config):
         published_architecture = _require_active()
@@ -246,14 +253,22 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
                 raise ValueError('INT8 ASM received an unsupported EP routing contract')
         elif expert_map is not None:
             raise ValueError('INT8 ASM received an unexpected non-EP routing map')
+        tp_layout = getattr(self, '_tp_layout', None)
+        if tp_layout is not None and not hidden_states.shape[0]:
+            return
+        if tp_layout is not None and tp_layout.solution is not None:
+            output.copy_(tp_layout.apply(
+                hidden_states, w1, w2, topk_weights, topk_ids, self.quant_config))
+            return
         from .fused_moe_aiter import apply_aiter_int8_moe
         result = apply_aiter_int8_moe(
             hidden_states=hidden_states, w1=w1, w2=w2, topk_weights=topk_weights,
             topk_ids=topk_ids, moe_config=self.moe_config, quant_config=self.quant_config,
             activation=activation, expert_map=expert_map, output_dtype=output.dtype,
-            # An explicit vendor solution takes precedence over the default
-            # ASM policy. MiniMax (H=3072) keeps its ASM-first EP8 path.
-            asm_only=self.required_vendor_solution is None and not (
+            # Ordinary CT TP uses AITER's automatic plan. Preserve the qualified
+            # raw ASM profiles, IPC owner and clamped activation paths.
+            tp_layout=tp_layout,
+            asm_only=tp_layout is None and self.required_vendor_solution is None and not (
                 (ep and self.moe_config.moe_parallel_config.ep_size == 8
                  and self.moe_config.hidden_dim != 3072)
                 # Local EP4 weights have a raw AITER Triton plan but no ASM plan.

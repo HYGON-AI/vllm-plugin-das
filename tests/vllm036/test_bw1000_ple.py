@@ -314,6 +314,116 @@ def test_ct_sharded_embedding_without_dtype(monkeypatch):
     assert not native_ple._needs_ple_loader(text, quant, prefix)
 
 
+@pytest.fixture
+def split_fp8(monkeypatch, tmp_path):
+    from hcu_vllm_das.qwen4 import native_ple
+
+    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    quant = ple.CompressedTensorsConfig.from_config(dict(
+        quant_method="compressed-tensors", format="float-quantized",
+        config_groups={"FP8_DYNAMIC": dict(
+            targets=["Linear"], weights=dict(type="float", num_bits=8, strategy="channel"),
+            input_activations=dict(type="float", num_bits=8, strategy="token", dynamic=True))},
+        ignore=[r"re:.*\.ple\.(?!ple_embedding\.ngram_embedding\.shard_\d+$).*"],
+    ))
+    quant.packed_modules_mapping = {}
+    runtime = SimpleNamespace(
+        model_config=SimpleNamespace(model=str(tmp_path), revision=None),
+        load_config=SimpleNamespace(load_format="safetensors", ignore_patterns=[], download_dir=None),
+        quant_config=quant,
+    )
+    text = SimpleNamespace(split_ngram_parts=2)
+    prefix = "language_model.model.layers.1.ple"
+    table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    tensors = {}
+    for i in range(2):
+        tensors[f"{table}.shard_{i}.weight"] = torch.full((2, 2), i + 1.).to(torch.float8_e4m3fn)
+        tensors[f"{table}.shard_{i}.weight_scale"] = torch.tensor([[0.25], [0.5]], dtype=torch.bfloat16)
+
+    def needs(path=prefix):
+        return native_ple._needs_ple_loader(text, quant, path, runtime=runtime)
+
+    return SimpleNamespace(tensors=tensors, runtime=runtime, text=text, prefix=prefix,
+                           table=table, needs=needs, path=tmp_path / "model.safetensors")
+
+
+def test_linear_fp8_uses_proven_ple_rows(split_fp8, int8_table, monkeypatch):
+    from safetensors.torch import save_file
+    from hcu_vllm_das.qwen4 import fp8_ple
+
+    case = split_fp8
+    case.tensors[case.table + ".shard_0.hashstats_counts"] = torch.ones(2)
+    case.tensors[case.table + ".token_lookup"] = torch.arange(2)
+    save_file(case.tensors, str(case.path))
+    assert case.needs()
+    monkeypatch.setattr(fp8_ple, "_read_tables", lambda _: pytest.fail("rescanned checkpoint"))
+    assert not case.needs("language_model.model.layers.2.ple")
+    assert case.needs("model.layers.1.ple")
+    method = ple.from_quant_config(case.runtime.quant_config,
+                                   case.prefix + ".ple_embedding.ngram_embedding",
+                                   split_ngram_parts=2)
+    assert type(method) is ple.Qwen4ExpPLEChannelFp8EmbeddingMethod
+    table = int8_table.ngram_embedding
+    table.quant_method = method
+    method.create_weights(table, 2, [2], 2, 4, torch.bfloat16, weight_loader=table.weight_loader)
+    loaded = int8_table.load_weights((name.split(".ple_embedding.")[1], value)
+                                     for name, value in case.tensors.items())
+    assert loaded == {"ngram_embedding.weight", "ngram_embedding.weight_scale"}
+    assert torch.equal(table.weight.float(), torch.ones(2, 2))
+    assert torch.equal(table.weight_scale, torch.tensor([[0.25], [0.5]]))
+
+
+@pytest.mark.parametrize("case", ["bf16", "missing", "mixed", "scalar", "ambiguous", "unknown"])
+def test_linear_fp8_never_guesses_ple_storage(split_fp8, case):
+    from safetensors.torch import save_file
+
+    fixture = split_fp8
+    tensors = fixture.tensors
+    last = fixture.table + ".shard_1"
+    if case == "bf16":
+        tensors = {k: v.bfloat16() for k, v in tensors.items() if k.endswith(".weight")}
+    elif case == "missing":
+        del tensors[last + ".weight_scale"]
+    elif case == "mixed":
+        tensors[last + ".weight"] = torch.ones((2, 2), dtype=torch.bfloat16)
+    elif case == "scalar":
+        tensors[last + ".weight_scale"] = torch.ones(1)
+    elif case == "unknown":
+        tensors[last + ".token_lookup_extra"] = torch.arange(2)
+    else:
+        tensors["language_model.model.layers.1.ple.ple_embedding.ngram_embedding.weight"] = torch.ones(2, 2)
+    save_file(tensors, str(fixture.path))
+    if case == "bf16":
+        assert not fixture.needs()
+    else:
+        with pytest.raises(ValueError, match="FP8 PLE"):
+            fixture.needs()
+
+
+def test_linear_fp8_respects_ple_overrides(split_fp8, monkeypatch):
+    from hcu_vllm_das.qwen4 import fp8_ple, native_ple
+
+    monkeypatch.setattr(fp8_ple, "_read_tables", lambda _: pytest.fail("unexpected header scan"))
+    case = split_fp8
+    quant = case.runtime.quant_config
+    name = case.prefix + ".ple_embedding.ngram_embedding.shard_1"
+    quant.target_scheme_map[name] = quant.target_scheme_map["Linear"]
+    assert not case.needs()
+    del quant.target_scheme_map[name]
+    quant.ignore.append(name)
+    assert not case.needs()
+    quant.ignore.pop()
+    case.text.ple_embedding_dtype = "float8_e4m3fn"
+    assert not case.needs()
+    case.text.ple_embedding_dtype = None
+    for fmt in ("dummy", "ipc_cache"):
+        case.runtime.load_config.load_format = fmt
+        assert not case.needs()
+    case.runtime.load_config.load_format = "auto"
+    monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    assert not case.needs()
+
+
 @pytest.mark.parametrize("missing", [None, "row scales", "embedding rows"])
 @pytest.mark.parametrize("dtype", ["int8", None])
 def test_core_ple_loader_reentry(monkeypatch, int8_table, missing, dtype):

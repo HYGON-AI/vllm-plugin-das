@@ -190,7 +190,7 @@ def shared_plan(query, resolve, *args):
         return exc.args[0]
 
 
-def shared_config(problem, *, use_shuffle=True, profiles=(), solution_type="asm"):
+def shared_config(problem, *, use_shuffle=True, profiles=(), solution_type=None):
     """Share only validated plans for identical device, geometry and tuning policy."""
     # Python treats True and 1 as identical cache keys.
     _validate_problem(problem, use_shuffle)
@@ -200,7 +200,7 @@ def shared_config(problem, *, use_shuffle=True, profiles=(), solution_type="asm"
     )
 
 
-def get_config(problem, *, use_shuffle=True, profiles=(), solution_type="asm"):
+def get_config(problem, *, use_shuffle=True, profiles=(), solution_type=None):
     """Use actual AITER lookup, otherwise an explicit matching native profile."""
     _validate_problem(problem, use_shuffle)
     return _resolve_fp8(_vendor().get_aiter_moe_config, problem, use_shuffle, profiles, solution_type)
@@ -230,6 +230,7 @@ def _resolve_fp8(query, problem, use_shuffle, profiles, solution_type):
             config.quant_type != api.MoeQuantType.FP8_W8A8
             or not isinstance(config.config, dict)
             or not config.config
+            or getattr(config, "solution_type", None) in (None, "")
             or (solution_type is not None and config.solution_type != solution_type)
             or getattr(config, "dtype", None) not in (None, problem.dtype)
         ):

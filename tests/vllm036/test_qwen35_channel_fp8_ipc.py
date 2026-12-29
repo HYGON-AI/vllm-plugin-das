@@ -50,16 +50,47 @@ def test_rejects_other_profiles(tp, hidden, local_intermediate, ep):
         target.Qwen35ChannelFp8Method(None, None, moe)
 
 
-@pytest.mark.parametrize("problem,solution", [(target._A3B, None), (target._A10B, "triton")])
-def test_queries_the_vendor_with_the_profile_layout(monkeypatch, problem, solution):
+@pytest.mark.parametrize("problem", [target._A3B, target._A10B])
+def test_queries_the_vendor_with_the_profile_layout(monkeypatch, problem):
     def query(request, *, use_shuffle, solution_type):
         assert request.weight_key == problem.weight_key
         assert request.tokens == 512
         assert use_shuffle is False
-        assert solution_type == solution
+        assert solution_type is None
         return SimpleNamespace(
             vendor_config=SimpleNamespace(need_shuffle=False, need_shuffle_scale=False)
         )
 
     monkeypatch.setattr(target.aiter_fp8, "shared_config", query)
     target.resolve_aiter_config(problem, 512)
+
+
+@pytest.mark.parametrize("problem,automatic,raw_available,expected", [
+    (target._A10B, "moe_c", True, [None, "triton"]),
+    (target._A10B, "moe_c", False, [None, "triton"]),
+    (target._A10B, "asm", False, [None]),
+    (target._A3B, "moe_c", False, [None]),
+])
+def test_only_a10b_shuffled_moe_c_can_retry_raw_query(
+    monkeypatch, problem, automatic, raw_available, expected
+):
+    calls = []
+
+    def query(request, *, use_shuffle, solution_type):
+        assert request.weight_key == problem.weight_key
+        assert request.tokens == 17 and use_shuffle is False
+        calls.append(solution_type)
+        return SimpleNamespace(vendor_config=SimpleNamespace(
+            solution_type=solution_type or automatic,
+            need_shuffle=solution_type is None,
+            need_shuffle_scale=solution_type is not None and not raw_available,
+        ))
+
+    monkeypatch.setattr(target.aiter_fp8, "shared_config", query)
+    if raw_available:
+        selected = target.resolve_aiter_config(problem, 17)
+        assert selected.vendor_config.solution_type == "triton"
+    else:
+        with pytest.raises(ValueError, match="canonical expert tensors"):
+            target.resolve_aiter_config(problem, 17)
+    assert calls == expected

@@ -207,6 +207,7 @@ def test_weight_only_checkpoint_is_rejected_after_official_ct_parsing(deployment
 
 
 def test_compile_factor_is_source_bound_and_changed_owner_is_fatal(monkeypatch):
+    monkeypatch.setattr(policy, '_bind_channel_fp8', lambda: None)
     envs = SimpleNamespace(environment_variables={})
     monkeypatch.setattr(policy, 'import_module', lambda name: envs)
     monkeypatch.setattr(policy, 'adapter_module', lambda name: SimpleNamespace(
@@ -231,6 +232,7 @@ def test_compile_factor_is_source_bound_and_changed_owner_is_fatal(monkeypatch):
 
 @pytest.mark.parametrize('initial', [False, True])
 def test_compile_policy_latches_kill_switch_drift(monkeypatch, initial):
+    monkeypatch.setattr(policy, '_bind_channel_fp8', lambda: None)
     envs = SimpleNamespace(environment_variables={})
     state = {'disabled': initial}
     monkeypatch.setattr(policy, 'import_module', lambda name: envs)

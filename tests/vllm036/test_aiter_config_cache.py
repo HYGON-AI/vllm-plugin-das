@@ -96,7 +96,8 @@ def test_scope_and_immutability(monkeypatch, vendor):
     assert api.shared_config(replace(p, n1=p.n1 // 2)) is not plan
     assert api.shared_config(replace(p, architecture="gfx936")) is not plan
     assert api.shared_config(p, use_shuffle=False) is not plan
-    assert api.shared_config(p, solution_type=None) is not plan
+    assert api.shared_config(p, solution_type=None) is plan
+    assert api.shared_config(p, solution_type="asm") is not plan
     profile = api.QualifiedProfile(p.weight_key, True, (("BLOCK_SIZE_M", 64),), "test", 8192)
     assert api.shared_config(p, profiles=[profile]) is not plan
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)

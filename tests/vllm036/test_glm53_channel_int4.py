@@ -231,7 +231,7 @@ def test_w4a8_rejects_late_checkpoint_writes(monkeypatch, rank):
         with pytest.raises(ValueError, match="already processed"):
             param.weight_loader(param, src, name, shard, 0, return_success=True)
         assert torch.equal(param.view(torch.uint8), before)
-        assert not hasattr(param, "_glm_loaded_shards")
+        assert not hasattr(param, "_ct_loaded_shards")
     assert aiter._identity(layer) == method._lifecycle
     with pytest.raises(NotImplementedError, match="requires restart"):
         method.validate_weight_update(layer, operation="reload")

@@ -157,9 +157,7 @@ def install_engram_edp_guard() -> None:
             ) from error
         _parallel_state = parallel_state
         _installed = True
-        message = 'HCU DSV41: Engram EDP independent-group guard installed'
-        print(message, flush=True)
-        _logger.info('%s', message)
+        _logger.debug('HCU DSV41: Engram EDP independent-group guard installed')
 
 
 def check_engram_edp_guard() -> None:

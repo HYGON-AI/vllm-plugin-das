@@ -41,7 +41,7 @@ from hcu_vllm_das.models.glm_loop.common.layout import (
 )
 from hcu_vllm_das.models.glm_loop.common.mrope import GlmLoopTextMRoPE
 from hcu_vllm_das.models.glm_loop.common.mxfp8 import remap_mxfp8_scales
-from hcu_vllm_das.quantization.indexer_weights import bf16_indexer_weights
+from hcu_vllm_das.quantization.indexer_weights import bf16_indexer_weights, with_indexer_updates
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
@@ -369,6 +369,7 @@ class GlmLoopHCUModel(DeepseekV32Model):
         return hidden_states.clone(), None
 
 
+@with_indexer_updates
 class GlmLoopForCausalLM(DeepseekV32ForCausalLM, GlmLoopTextMRoPE):
     model_cls = GlmLoopHCUModel
 
@@ -405,11 +406,18 @@ class GlmLoopForCausalLM(DeepseekV32ForCausalLM, GlmLoopTextMRoPE):
             layout = cast(GlmLoopHCUModel, self.model).loop_layout
             check_glm_loop_gate_weights(layout, loaded)
 
+    def _hcu_ple_weight_update(self, action):
+        # A missing indexer partner can abort after load_weights returned.
+        if action == "abort":
+            self.__dict__.pop("_glm_loop_loaded", None)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         layout = cast(GlmLoopHCUModel, self.model).loop_layout
         remapped = (
             (new_name, tensor)
-            for name, tensor in bf16_indexer_weights(remap_mxfp8_scales(weights, self.quant_config))
+            for name, tensor in bf16_indexer_weights(
+                remap_mxfp8_scales(weights, self.quant_config), model=self
+            )
             if (new_name := remap_glm_loop_weight_name(name, layout)) is not None
         )
         try:

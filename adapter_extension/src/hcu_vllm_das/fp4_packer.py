@@ -111,7 +111,8 @@ def _require_cold(modules):
         for value in values:
             if isinstance(value, staticmethod):
                 value = value.__func__
-            fn = getattr(value, 'fn', None)
+            # Imported platform objects may forward missing attributes to the device.
+            fn = inspect.getattr_static(value, 'fn', None)
             if not inspect.isfunction(fn) or fn.__globals__ is not vars(module):
                 continue
             if not {SYMBOL, '_quantize_mxfp4_pair'}.intersection(fn.__code__.co_names):

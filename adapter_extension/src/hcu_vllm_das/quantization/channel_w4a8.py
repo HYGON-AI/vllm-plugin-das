@@ -2,7 +2,8 @@
 """Channel INT4 experts with a backend selected by the public MoE config.
 
 Core 0.36's packed W4A8 INT8 oracle is CPU-only. Keep packed weights
-for explicit DeepGEMM. Otherwise expand once for the upstream INT8 backend.
+for explicit DeepGEMM or eligible local AITER. Otherwise expand once for
+the upstream INT8 backend.
 """
 import torch
 from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
@@ -159,6 +160,16 @@ def _int8_method(scheme, moe, prefix):
 
 
 class ChannelW4A8Config(CompressedTensorsConfig):
+    @classmethod
+    def _quantization_scheme_map_from_config(cls, config):
+        schemes = super()._quantization_scheme_map_from_config(config)
+        # Core represents an inherited group format as None in this map.
+        # Resolve only channel INT4. Preserve explicit mixed-precision groups.
+        for scheme in schemes.values():
+            if scheme.get("format") is None and _channel_int4(scheme, config.get("format")):
+                scheme["format"] = config["format"]
+        return schemes
+
     @classmethod
     def get_name(cls):
         return "hcu_channel_w4a8"
@@ -354,4 +365,9 @@ def channel_moe_method(scheme, moe, prefix):
         from .ct_w4a8 import make_packed_method
 
         return make_packed_method(scheme, moe)
+    if moe.moe_backend == "aiter" and _channel_int4(scheme):
+        from .ct_aiter_tp import CTTPAiterW4A8Method, supports_packed_tp
+
+        if supports_packed_tp(scheme, moe):
+            return CTTPAiterW4A8Method(moe)
     return ChannelW4A8Method(scheme["weights"], scheme["input_activations"], moe, prefix)

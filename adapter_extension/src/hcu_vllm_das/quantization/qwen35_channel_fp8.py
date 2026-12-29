@@ -57,12 +57,17 @@ def _is_gfx938():
 
 
 def resolve_aiter_config(problem, tokens):
-    # AITER's automatic query may select shuffled MOE_C despite use_shuffle=False.
-    # Request the vendor's raw Triton solution for the A10B TP4 IPC profile.
-    solution = "triton" if problem == _A10B else None
-    config = aiter_fp8.shared_config(
-        replace(problem, tokens=tokens), use_shuffle=False, solution_type=solution
-    )
+    request = replace(problem, tokens=tokens)
+    config = aiter_fp8.shared_config(request, use_shuffle=False, solution_type=None)
+    vendor = config.vendor_config
+    # A10B TP4 IPC binds canonical tensors. Some AITER builds return shuffled
+    # MOE_C even for a raw lookup. Resolve the qualified raw plan before launch.
+    if (
+        problem == _A10B
+        and (vendor.need_shuffle or vendor.need_shuffle_scale)
+        and vendor.solution_type == "moe_c"
+    ):
+        config = aiter_fp8.shared_config(request, use_shuffle=False, solution_type="triton")
     if config.vendor_config.need_shuffle or config.vendor_config.need_shuffle_scale:
         raise ValueError("Qwen3.5 AITER requires canonical expert tensors")
     return config

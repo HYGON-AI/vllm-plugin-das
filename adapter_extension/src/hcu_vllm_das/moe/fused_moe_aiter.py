@@ -14,6 +14,7 @@ import torch
 
 LOG = logging.getLogger(__name__)
 VLLM_LOGGER_NAME = f"vllm.{__name__}"
+TP1_ASM_PROFILE = (128, 1536, 2048, 2048, 8)
 
 
 @dataclass(frozen=True)
@@ -267,6 +268,7 @@ def apply_aiter_int8_moe(
     output_dtype: object,
     asm_only: bool = False,
     required_vendor_solution: str | None = None,
+    tp_layout=None,
     allow_ep_global_profile: bool = False,
     output: object | None = None,
     fallback_impl: Callable[..., object] | None = None,
@@ -314,20 +316,17 @@ def apply_aiter_int8_moe(
             raise ValueError("INT8 clamp10 requires a public AITER Triton plan")
         solution_request = "triton"
     api = _load_aiter_api()
-    found, selected = api.get_config(
-        m,
-        e,
-        n1,
-        n2,
-        k,
-        top_k,
-        0,
-        getattr(hidden_states, "dtype", None),
-        api.quant_type_w8a8,
-        activation=activation_name,
-        use_shuffle=0,
-        **({"spec_sol_type": solution_request} if solution_request else {}),
-    )
+    if tp_layout is not None:
+        if (solution_request or expert_map is not None or tp_layout.solution is not None
+                or problem[1:] != tp_layout.geometry or hidden_states.dtype != tp_layout.dtype):
+            raise ValueError("AITER W8A8 raw TP plan does not match the live problem")
+        found, selected = tp_layout.raw(m)
+    else:
+        found, selected = api.get_config(
+            *problem, 0, getattr(hidden_states, "dtype", None), api.quant_type_w8a8,
+            activation=activation_name, use_shuffle=0,
+            **({"spec_sol_type": solution_request} if solution_request else {}),
+        )
     # Actual local lookup remains authoritative. Reuse a global routing
     # profile only for the exact installed-stage qualification, never label it
     # a locally tuned config. Other token counts keep whole-call Core fallback.
@@ -378,7 +377,7 @@ def apply_aiter_int8_moe(
     parallel = getattr(moe_config, "moe_parallel_config", None)
     if (not found and asm_only and expert_map is None
             and global_num_experts == 128
-            and problem[1:] == (128, 1536, 2048, 2048, 8)
+            and problem[1:] == TP1_ASM_PROFILE
             and getattr(hidden_states, "dtype", None) in (torch.bfloat16, torch.float16)
             and output_dtype == hidden_states.dtype
             and getattr(quant_config, "per_act_token_quant", False)

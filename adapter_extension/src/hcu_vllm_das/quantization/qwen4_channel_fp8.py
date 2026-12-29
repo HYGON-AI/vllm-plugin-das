@@ -113,13 +113,14 @@ def _query_bf16(query, tokens):
     found, config = query(
         tokens, EXPERTS, 2 * LOCAL_INTERMEDIATE, HIDDEN, HIDDEN, TOPK, 0,
         torch.bfloat16, vendor.MoeQuantType.W16A16, activation="silu", gated=True,
-        spec_sol_type=vendor.MoeSolutionType.TRITON, use_shuffle=0,
+        spec_sol_type=None, use_shuffle=0,
     )
     if (
         not found
         or config.quant_type != vendor.MoeQuantType.W16A16
-        or config.solution_type != vendor.MoeSolutionType.TRITON
+        or getattr(config, "solution_type", None) in (None, "")
         or not isinstance(config.config, dict)
+        or config.config.get("PADDED_K") not in (None, HIDDEN)
         or config.need_shuffle
         or config.need_shuffle_scale
         or config.dtype not in (None, torch.bfloat16)

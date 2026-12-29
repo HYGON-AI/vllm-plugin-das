@@ -155,6 +155,86 @@ def test_channel_indexer_recovers_bf16_rows(reverse):
         list(bf16_indexer_weights([pair[0], (key + "_scale", scale.flatten())]))
 
 
+@pytest.mark.parametrize("orphan", ["weight", "weight_scale"])
+def test_loop_draft_can_skip_target_half_pair_before_remapping(monkeypatch, orphan):
+    from hcu_vllm_das.models.glm_loop.hcu import mtp
+
+    monkeypatch.setattr(mtp.DeepseekV32MTP, "load_weights", lambda self, weights: dict(weights))
+    monkeypatch.setattr(mtp.DeepseekV32MTP, "is_unused_checkpoint_weight",
+                        lambda self, name: name.startswith("model.layers.0."))
+    model = object.__new__(mtp.GlmLoopMTP)
+    torch.nn.Module.__init__(model)
+    model.quant_config = None
+    stem = "model.language_model.layers.0.self_attn.indexer.wk."
+    draft = stem.replace(".0.", ".78.")
+    weight = torch.tensor([[4, -2]], dtype=torch.int8)
+    scale = torch.tensor([[0.25]])
+    leftover = (stem + orphan, weight if orphan == "weight" else scale)
+    loaded = model.load_weights([(draft + "weight_scale", scale), leftover, (draft + "weight", weight)])
+    assert loaded[model._checkpoint_name(leftover[0])] is leftover[1]
+    torch.testing.assert_close(loaded[model._checkpoint_name(draft + "weight")],
+                               torch.tensor([[1., -0.5]], dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="unpaired"):
+        model.load_weights([(draft + "weight", weight), leftover])
+
+
+@pytest.mark.parametrize("draft", [True, False])
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_loop_update_pairs_before_remapping(monkeypatch, draft, scale_first):
+    from hcu_vllm_das.models.glm_loop.common.multimodal import GlmLoopForConditionalGeneration
+    from hcu_vllm_das.models.glm_loop.hcu import model, mtp
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    base = mtp.DeepseekV32MTP if draft else model.DeepseekV32ForCausalLM
+    monkeypatch.setattr(base, "load_weights", lambda self, weights: dict(weights))
+    reader = object.__new__(mtp.GlmLoopMTP if draft else model.GlmLoopForCausalLM)
+    torch.nn.Module.__init__(reader)
+    reader.quant_config = None
+    if draft:
+        monkeypatch.setattr(base, "is_unused_checkpoint_weight",
+                            lambda self, name: not name.startswith("model.layers.78."))
+        key = "model.language_model.layers.78.self_attn.indexer.wk.weight"
+        expected = reader._checkpoint_name(key)
+        root = reader
+    else:
+        reader.model = NS(loop_layout=expand_glm_loop_config(text_config()))
+        key = "model.layers.54.self_attn.indexer.wk.weight"
+        expected = key.replace(".54.", ".82.")
+        root = object.__new__(GlmLoopForConditionalGeneration)
+        torch.nn.Module.__init__(root)
+        root.language_model = reader
+    pair = [(key, torch.tensor([[4, -2]], dtype=torch.int8)),
+            (key + "_scale", torch.tensor([[0.25]]))]
+    if scale_first:
+        pair.reverse()
+    hook = root._hcu_ple_weight_update
+    hook("start")
+    assert not reader.load_weights(pair[:1])
+    loaded = reader.load_weights(pair[1:])
+    hook("validate")
+    hook("end")
+    assert set(loaded) == {expected}
+    torch.testing.assert_close(loaded[expected], torch.tensor([[1., -0.5]], dtype=torch.bfloat16))
+    hook("start")
+    assert not reader.load_weights(pair[:1])
+    if not draft:
+        gates = [(f"loop_region_gate_1_{i}.{part}", torch.ones(1))
+                 for i in range(2) for part in ("weight", "bias")]
+        reader.load_weights(gates[:1])
+    with pytest.raises(ValueError, match="unpaired"):
+        hook("validate")
+    hook("abort")
+    if not draft:
+        hook("start")
+        reader.load_weights(gates[1:])
+        hook("validate")
+        with pytest.raises(RuntimeError, match="missing damp gates"):
+            reader.process_weights_after_loading()
+        hook("abort")
+    with pytest.raises(ValueError, match="unpaired"):
+        reader.load_weights(pair[1:])
+
+
 @pytest.mark.parametrize("tp_size,expected", [(1, False), (8, True)])
 def test_defer_only_tensor_parallel_output(monkeypatch, tp_size, expected):
     from hcu_vllm_das.models.glm_loop.hcu import model

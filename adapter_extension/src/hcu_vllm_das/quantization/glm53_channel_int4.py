@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit GLM-5.3 packed CT experts. Core owns model, routing and TP."""
-from functools import partial, wraps
-from types import MethodType
 
 import torch
 from compressed_tensors.quantization import QuantizationArgs
@@ -22,7 +20,7 @@ from ..models.hy_v4_flash.aiter_w4a8_moe import HYV4FlashAiterW4A8Method
 from ..moe.int8_experts import _device_architecture
 from ..qwen4.w4a8_policy import packed_channel
 
-_GROUP_SIZE = 128
+from .ct_expert_inputs import CheckpointInputs as _CheckpointInputs, _GROUP_SIZE
 
 
 def _profile(hf, *, worker=False):
@@ -124,89 +122,6 @@ class Glm53PackedConfig(CompressedTensorsConfig):
             })
             return Glm53W4A16Method(grouped, None, moe, prefix)
         raise ValueError("GLM requires AITER for W4A8 or Triton for H6144 W4A16")
-
-
-class _CheckpointInputs:
-    _group_scales = False
-
-    def create_weights(self, layer, *args, **kwargs):
-        super().create_weights(layer, *args, **kwargs)
-        for name, param in self._inputs(layer):
-            param.weight_loader = self._track(param.weight_loader, name)
-
-    @staticmethod
-    def _inputs(layer):
-        for stem in ("w13", "w2"):
-            for kind in ("packed", "shape", "scale"):
-                name = f"{stem}_weight_{kind}"
-                yield name, getattr(layer, name)
-
-    def _track(self, loader, name):
-        # Core receives full checkpoint tensors, then slices each TP rank.
-        # Gate and up share the destination shape buffer. Track both inputs.
-        down = name.startswith("w2_")
-        shards = ("w2",) if down else ("w1", "w3")
-        full_i = self.moe.intermediate_size_per_partition * self.moe.tp_size
-        hidden = self.moe.hidden_dim
-        n, k = (hidden, full_i) if down else (full_i, hidden)
-        kind = name.rsplit("_", 1)[1]
-        shape, dtype = {
-            "packed": ((n, k // 8), torch.int32),
-            "shape": ((2,), torch.int64 if self._group_scales else torch.int32),
-            "scale": ((n, 1), torch.bfloat16),
-        }[kind]
-
-        # Core sanitizes bound methods in reload metadata. Do not retain the
-        # original layer or its quantization method via a closure or __wrapped__.
-        num_experts = self.moe.num_logical_experts
-        group_scales = self._group_scales
-
-        def checked(load, param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
-            if (shard_id not in shards or not 0 <= expert_id < num_experts
-                    or loaded_weight.shape != shape or loaded_weight.dtype != dtype):
-                raise ValueError(f"Invalid GLM packed expert {expert_id} {shard_id} for {name}")
-            if getattr(param, "_glm_processed", False):
-                raise ValueError(f"GLM INT4 already processed; refusing late shard for {name}")
-            if kind == "shape":
-                expected = loaded_weight.new_tensor((n, k))
-                torch._assert_async(torch.all(loaded_weight == expected), "Invalid GLM expert dimensions")
-            if kind == "scale" and group_scales:
-                loaded_weight = loaded_weight.expand(n, k // _GROUP_SIZE)
-            ok = load(param, loaded_weight, weight_name, shard_id, expert_id, return_success=True)
-            # Core reuses the loader across reloads, including a counting pass
-            # on meta. Only credit writes to this round's materialized tensor.
-            if ok and not param.is_meta:
-                param.__dict__.setdefault("_glm_loaded_shards", set()).add((expert_id, shard_id))
-            return ok if return_success else None
-
-        if not isinstance(loader, MethodType):
-            return wraps(loader)(partial(checked, loader))
-        unbound = loader.__func__
-
-        @wraps(unbound)
-        def load(layer, *args, **kwargs):
-            return checked(unbound.__get__(layer), *args, **kwargs)
-
-        return MethodType(load, loader.__self__)
-
-    def process_weights_after_loading(self, layer):
-        # Each of the three input kinds needs w1 and w3 in w13, and w2
-        # separately. Consume all receipts before packing, even on failure.
-        inputs = tuple(self._inputs(layer))
-        missing = 0
-        for name, param in inputs:
-            expected = self.moe.num_logical_experts * (2 if name.startswith("w13_") else 1)
-            missing += expected - len(param.__dict__.pop("_glm_loaded_shards", ()))
-        if missing:
-            raise ValueError(f"GLM INT4 incomplete expert checkpoint ({missing} missing)")
-        result = super().process_weights_after_loading(layer)
-        # AITER reuses the parameters with repacked weights and /16 scales;
-        # Triton may replace them with views. Seal both sets after success,
-        # not the loader: a fresh W4A16 meta restore must remain writable.
-        for name, param in inputs:
-            param._glm_processed = True
-            getattr(layer, name)._glm_processed = True
-        return result
 
 
 class Glm53W4A16Method(_CheckpointInputs, CompressedTensorsWNA16MoEMethod):

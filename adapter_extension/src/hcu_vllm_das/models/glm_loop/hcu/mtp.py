@@ -24,7 +24,7 @@ from .backbone import (
 from vllm.models.deepseek_v32.common.kernels import fused_eh_norm
 from hcu_vllm_das.models.glm_loop.common.mrope import GlmLoopTextMRoPE
 from hcu_vllm_das.models.glm_loop.common.mxfp8 import remap_mxfp8_scales
-from hcu_vllm_das.quantization.indexer_weights import bf16_indexer_weights
+from hcu_vllm_das.quantization.indexer_weights import bf16_indexer_weights, with_indexer_updates
 from vllm.platforms import current_platform
 
 from .attention import GlmLoopHCUStepCache
@@ -115,6 +115,7 @@ class GlmLoopHCUMultiTokenPredictor(DeepseekV32MultiTokenPredictor):
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
 
+@with_indexer_updates
 class GlmLoopMTP(DeepseekV32MTP, GlmLoopTextMRoPE):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         speculative_config = vllm_config.speculative_config
@@ -158,5 +159,9 @@ class GlmLoopMTP(DeepseekV32MTP, GlmLoopTextMRoPE):
                 ),
                 tensor,
             )
-            for name, tensor in bf16_indexer_weights(remap_mxfp8_scales(weights, self.quant_config))
+            for name, tensor in bf16_indexer_weights(
+                remap_mxfp8_scales(weights, self.quant_config),
+                model=self,
+                selected=lambda name: not self.is_unused_checkpoint_weight(name + ".weight"),
+            )
         )

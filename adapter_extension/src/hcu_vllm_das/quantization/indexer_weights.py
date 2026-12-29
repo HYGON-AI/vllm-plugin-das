@@ -1,27 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 """Adapt channel INT8 checkpoint rows to Core's replicated BF16 indexer."""
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 import torch
 
-from .ct_w4a8_schema import has_channel_w4a8_group
+from .ct_w4a8_schema import has_channel_w4a8_group, schema_matches
+
+
+class _Pairs:
+    """Pending pairs in one checkpoint namespace."""
+
+    def __init__(self):
+        self.pending: dict[str, torch.Tensor] = {}
+        self.native_scales: set[str] = set()
+        self.seen: set[str] = set()
+
+    def validate(self):
+        if self.pending:
+            raise ValueError(f"unpaired INT8 indexer tensors: {sorted(self.pending)}")
 
 
 def bf16_indexer_weights(
     weights: Iterable[tuple[str, torch.Tensor]],
+    *,
+    selected: Callable[[str], bool] | None = None,
+    model=None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
+    """Join before remapping. Core's second pass uses its own namespace."""
+    update = getattr(model, "_hcu_indexer_update", None)
+    return _join(weights, selected, update.source if update is not None else None)
+
+
+def _join(weights, selected, update):
     """Join only INT8 wk pairs. Core filters other stages later in the stream."""
-    pending: dict[str, torch.Tensor] = {}
-    native_scales: set[str] = set()
+    state = update if update is not None else _Pairs()
+    pending, native_scales = state.pending, state.native_scales
     for name, tensor in weights:
         scale = name.endswith(".indexer.wk.weight_scale")
         if not (scale or name.endswith(".indexer.wk.weight")):
             yield name, tensor
             continue
         key = name.removesuffix("_scale")
+        if selected is not None and not selected(key.removesuffix(".weight")):
+            yield name, tensor
+            continue
         other = key if scale else key + "_scale"
-        if name in pending or (not scale and other in native_scales):
+        if name in state.seen:
             raise ValueError(f"duplicate indexer tensor {name}")
+        state.seen.add(name)
         if name in native_scales:
             native_scales.remove(name)
             yield name, tensor
@@ -36,7 +62,8 @@ def bf16_indexer_weights(
             yield name, tensor
             continue
         if other not in pending:
-            pending[name] = tensor
+            # NCCL/IPC receive buffers can be recycled before the next call.
+            pending[name] = tensor.detach().clone() if update is not None else tensor
             continue
         partner = pending.pop(other)
         matrix, factors = (partner, tensor) if scale else (tensor, partner)
@@ -45,15 +72,110 @@ def bf16_indexer_weights(
             raise ValueError(f"expected a per-output-channel scale for {key}")
         # The upstream post-load hook fuses wk with its BF16 weights_proj.
         yield key, (matrix.float() * factors.to(matrix.device, torch.float32)).bfloat16()
-    if pending:
-        raise ValueError(f"unpaired INT8 indexer tensors: {sorted(pending)}")
+    if update is None:
+        state.validate()
+
+
+def _channel_w8a8(scheme, default_format):
+    return (isinstance(scheme, dict)
+            and (scheme.get("format") or default_format) == "int-quantized"
+            and not scheme.get("output_activations")
+            and schema_matches(scheme.get("weights"), scheme.get("input_activations"), weight_bits=8))
+
+
+def _wk_path(name):
+    # Core accepts all three checkpoint roots. MTP inserts mtp_block only
+    # when looking up the runtime module, not in the CT checkpoint rule.
+    return (name.removeprefix("model.").removeprefix("language_model.")
+            .replace(".mtp_block.self_attn.", ".self_attn.", 1))
+
+
+def _indexer_selector(model, cfg):
+    packed = cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg)
+    quant = getattr(model, "quant_config", None)
+    resolve = getattr(quant, "get_scheme_dict", None)
+    if not packed and not callable(resolve):
+        return None
+    local = {
+        _wk_path(name): layer for name, layer in model.named_modules()
+        if name.endswith(".indexer.wk")
+        and getattr(layer, "weight_scale", None) is None
+        and getattr(layer, "weight_scale_inv", None) is None
+        and getattr(getattr(layer, "weight", None), "dtype", None) == torch.bfloat16
+    }
+    if not local:
+        return None
+    unused = getattr(model, "is_unused_checkpoint_weight", None)
+
+    def selected(name):
+        # Core may have filtered the other half of a target-only pair out
+        # with its safetensors shard. Leave such keys for the native loader.
+        if callable(unused) and unused(name + ".weight"):
+            return False
+        wk = local.get(_wk_path(name))
+        if wk is None:
+            return False
+        scheme = resolve(wk, name) if callable(resolve) else None
+        if scheme is not None or not packed:
+            return _channel_w8a8(scheme, cfg.get("format"))
+        # Legacy packed readers can lack a WK rule or a CT resolver. Keep
+        # their per-row pairs, but never interpret an explicit ignore as INT8.
+        from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
+
+        return not should_ignore_layer(name, getattr(quant, "ignore", cfg.get("ignore", ())),
+                                       getattr(quant, "packed_modules_mapping", {}))
+
+    return selected
+
+
+def _selection(model):
+    from ..environment import optional_custom_ops_allowed
+
+    cfg = getattr(getattr(model, "config", None), "quantization_config", None)
+    if (isinstance(cfg, dict) and cfg.get("quant_method") == "compressed-tensors"
+            and optional_custom_ops_allowed()):
+        return _indexer_selector(model, cfg)
+    return None
+
+
+class _IndexerUpdate:
+    def __init__(self, model):
+        self.selected = _selection(model)
+        self.source = _Pairs()
+        self.core = _Pairs()
+
+
+def with_indexer_updates(owner):
+    """Join the Adapter Worker's existing model-local weight update lifecycle."""
+    from ..environment import optional_custom_ops_allowed
+
+    previous = getattr(owner, "_hcu_ple_weight_update", None)
+    if getattr(previous, "_hcu_indexer_int8", False):
+        return owner
+
+    def weight_update(self, action):
+        if action in ("end", "abort"):
+            vars(self).pop("_hcu_indexer_update", None)
+        if previous is not None:
+            previous(self, action)
+        if action == "start" and optional_custom_ops_allowed():
+            if "_hcu_indexer_update" in vars(self):
+                raise RuntimeError("INT8 indexer weight update already active")
+            self._hcu_indexer_update = _IndexerUpdate(self)
+        elif action == "validate":
+            update = getattr(self, "_hcu_indexer_update", None)
+            if update is not None:
+                update.source.validate()
+                update.core.validate()
+
+    weight_update._hcu_indexer_int8 = True
+    owner._hcu_ple_weight_update = weight_update
+    return owner
 
 
 def _bind_core_loader(owner):
-    """Keep the Core loader and post-load fusion for packed DSA checkpoints."""
+    """Keep the Core loader and post-load fusion for CT DSA checkpoints."""
     from functools import wraps
-
-    from ..environment import optional_custom_ops_allowed
 
     original = owner.load_weights
     if getattr(original, "_hcu_indexer_int8", False):
@@ -61,30 +183,15 @@ def _bind_core_loader(owner):
 
     @wraps(original)
     def load_weights(self, weights):
-        cfg = getattr(getattr(self, "config", None), "quantization_config", None)
-        # Top-level packed checkpoints also cover the explicit W4A16 reader.
-        # Mixed checkpoints declare their packed experts in config_groups.
-        if (isinstance(cfg, dict) and cfg.get("quant_method") == "compressed-tensors"
-                and optional_custom_ops_allowed()
-                and (cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg))
-                and _uses_bf16_indexer(self)):
-            weights = bf16_indexer_weights(weights)
+        update = getattr(self, "_hcu_indexer_update", None)
+        selected = update.selected if update is not None else _selection(self)
+        if selected is not None:
+            weights = _join(weights, selected, update.core if update is not None else None)
         return original(self, weights)
 
     load_weights._hcu_indexer_int8 = True
     owner.load_weights = load_weights
-
-
-def _uses_bf16_indexer(model):
-    """Defer to Core if any local indexer already owns a scale or non-BF16 weight."""
-    found = False
-    for name, layer in model.named_modules():
-        if name.endswith(".indexer.wk"):
-            if (getattr(layer, "weight_scale", None) is not None
-                    or getattr(getattr(layer, "weight", None), "dtype", None) != torch.bfloat16):
-                return False
-            found = True
-    return found
+    with_indexer_updates(owner)
 
 
 def install():
