@@ -437,6 +437,66 @@ def test_update_incomplete_abort_and_retry(monkeypatch, scale_first):
     hook("end")
 
 
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_unpaired_indexer_returns_worker_kv_loan(monkeypatch, scale_first):
+    """A failed Plugin validation precedes Core's normal finish path."""
+    from contextlib import ExitStack
+    from hcu_adapter.bridges import vllm_worker
+    from vllm.v1.worker import extensible_kv_cache as kv
+
+    model, key = _transfer_reader(monkeypatch)
+    model.modules = lambda: (model, model.wk)
+    pair = [(key, torch.ones(2, 2, dtype=torch.int8)), (key + "_scale", torch.ones(2, 1))]
+    if scale_first:
+        pair.reverse()
+    events = []
+    cache = NS(buffer=NS(physical_bytes=4096), torch_memory_limit=1024,
+               release_physical=lambda: events.append("release"),
+               recommit=lambda: events.append("recommit"))
+    cache.set_torch_memory_limit = lambda limit: setattr(cache, "torch_memory_limit", limit)
+    monkeypatch.setattr(kv, "current_platform", NS(free_device_memory=lambda: 0))
+    monkeypatch.setattr(kv, "torch", NS(accelerator=NS(
+        memory_reserved=lambda: 0, memory_allocated=lambda: 0, empty_cache=lambda: None)))
+    monkeypatch.setattr(kv, "max_layer_reload_bytes", lambda model: 1024)
+    monkeypatch.setattr(kv, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(vllm_worker, "_check_optimized_owners", lambda: None)
+
+    worker = object.__new__(vllm_worker.Worker)
+    worker.vllm_config = NS(parallel_config=NS(), model_config=NS(dtype=torch.bfloat16),
+                            speculative_config=None, weight_transfer_config=NS(backend="nccl"),
+                            load_config=NS(load_format="auto"))
+    worker.model_runner = NS(get_model=lambda: model, extensible_kv_cache=cache,
+                             on_target_weights_replaced=lambda: events.append("replaced"))
+    worker._weight_update_active = False
+    worker._weight_update_is_draft = False
+    worker._incomplete_weight_updates = set()
+    worker._kv_cache_reclaimable = True
+    worker._weight_update_kv_cache_loan = ExitStack()
+    worker.weight_transfer_engine = NS(
+        model=model, start_weight_update=lambda: None, drain_pending=lambda: None,
+        update_weights=lambda info: model.load_weights([pair[info["item"]]]),
+        finish_weight_update=lambda: events.append("finish"),
+        reset_weight_update_target=lambda: events.append("reset"),
+    )
+    worker.start_weight_update()
+    assert cache.torch_memory_limit is None
+    worker.update_weights({"item": 0})
+    with pytest.raises(ValueError, match="unpaired"):
+        worker.finish_weight_update()
+    assert events == ["release", "recommit", "reset"]
+    assert cache.torch_memory_limit == 1024 and not worker._weight_update_active
+    assert worker._incomplete_weight_updates == {False} and not model.received
+
+    events.clear()
+    worker.start_weight_update()
+    for index in (0, 1):
+        worker.update_weights({"item": index})
+    worker.finish_weight_update()
+    assert events == ["release", "finish", "recommit", "reset", "replaced"]
+    assert cache.torch_memory_limit == 1024 and not worker._incomplete_weight_updates
+    assert set(model.received) == {key}
+
+
 def test_updates_are_per_reader_and_chain_existing_hook(monkeypatch):
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     owner = _owner()

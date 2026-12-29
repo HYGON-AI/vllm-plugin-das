@@ -10,6 +10,9 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 - INT8 索引更新同时审查整批冷加载与未打包的逐张量传输。用复用接收缓冲区的
   正序、逆序和中止重试覆盖权重及尺度配对。未配对数据只属于当前模型这轮更新，
   更新结束检查缺件并清理。区分主干、草稿、重映射前后和原生尺度。
+  缺权重、缺尺度分别通过真实 Adapter Worker 的 finish_weight_update 触发失败。
+  验证 Core 归还 KV、恢复显存上限并重置目标，重试前模型保持未完成状态。
+  检查两仓配套版本。单独调用 Plugin 的 validate 或 abort 不能覆盖 Worker 清理。
 - W8A8 普通 TP 的 AITER MOE_C 与 ASM 复用路由检查，在原始 INT64 宽度判断
   越界与填充，再交付连续 INT32。检查大整数截断、合规 INT32 免拷贝和变输入图重放。
 
