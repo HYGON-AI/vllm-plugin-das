@@ -13,8 +13,12 @@ class RepeatTest(unittest.TestCase):
         self.assertEqual(rows[0], ('warm_edge', 34, 0, 80))
         self.assertEqual([n for _, _, _, n in rows], [80, 340, 340, 360, 360])
         self.assertEqual(len({DATA['256k'][k][1] for k, *_ in rows}), 5)
-        with self.assertRaises(ValueError):
-            list(plan([24, 36]))
+        self.assertEqual(list(plan([38])), [('warm_edge', 38, 0, 80),
+                                           ('c38_r1', 38, 1, 380), ('c38_r2', 38, 2, 380)])
+        self.assertEqual(len({DATA['256k'][k][1] for k, *_ in plan([34, 36, 38])}), 7)
+        for c in (36, 38):
+            with self.assertRaises(ValueError):
+                list(plan([24, c]))
 
     def test_qpm_ttft_and_extra_guard(self):
         kit = SimpleNamespace(PROTO=dict(disp_warn=.01, disp_fail=.03),

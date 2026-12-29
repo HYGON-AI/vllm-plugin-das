@@ -107,7 +107,7 @@ def main():
     p.add_argument('--tokenizer', type=Path, default=os.environ.get('TOKENIZER'))
     p.add_argument('--data', type=Path, required=True)
     p.add_argument('--bucket', required=True, choices=TIERS)
-    p.add_argument('--tiers', help='1m: 6. 256k: 24,30 or 34,36 (or one tier).')
+    p.add_argument('--tiers', help='1m: 6. 256k: 24,30 or 34,36,38 (or one tier).')
     p.add_argument('--base-url')
     p.add_argument('--served-model-name', default='hy4-flash-int4-w4a8')
     p.add_argument('--cache-dir', type=Path)

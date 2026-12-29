@@ -4,9 +4,9 @@
 set -euo pipefail
 : "${KIT:?set KIT to the original pdbench.py}"
 : "${TOKENIZER:?set TOKENIZER to a local tokenizer directory}"
-: "${1:?usage: bash make_data.sh NEW_DATA_ROOT [1m|256k|edge|both]}"
+: "${1:?usage: bash make_data.sh NEW_DATA_ROOT [1m|256k|edge|edge38|both]}"
 bucket=${2:-both}
-case "$bucket" in 1m|256k|edge|both) ;; *) echo "Expected 1m, 256k, edge or both" >&2; exit 2;; esac
+case "$bucket" in 1m|256k|edge|edge38|both) ;; *) echo "Expected 1m, 256k, edge, edge38 or both" >&2; exit 2;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 KIT=$(realpath -e "$KIT")
 TOKENIZER=$(realpath -e "$TOKENIZER")
@@ -31,6 +31,38 @@ verify_inputs() {
     "$py" -B "$here/client.py" --check-inputs --data "$root" --bucket "$1" > "$root/$1.inputs.json"
     echo "$1 verified"
 }
+if [[ $bucket == edge38 ]]; then
+    mkdir "$root/256k"
+    generate 256k warm_edge 80 24190700 0.9544753086419753
+    # Disjoint suffix offsets. Preserve original row indices and RNG sequence.
+    while read -r name offset first last; do
+        generate 256k part 380 "$offset" 0.9544753086419753
+        sed -n "${first},${last}p" "$root/256k/part.jsonl" >> "$root/256k/$name.jsonl"
+        mv "$root/256k/part.gen.log" "$root/256k/$name.$first.gen.log"
+        rm -- "$root/256k/part.jsonl"
+    done <<'BLOCKS'
+c38_r1 24191400 1 100
+c38_r1 24191600 101 200
+c38_r1 24192400 201 300
+c38_r1 24192120 301 380
+c38_r2 24193140 1 60
+c38_r2 24194080 61 120
+c38_r2 24190332 121 168
+c38_r2 24191002 169 198
+c38_r2 24191972 199 228
+c38_r2 24193242 229 258
+c38_r2 24190142 259 278
+c38_r2 24190502 279 298
+c38_r2 24194182 299 318
+c38_r2 24194462 319 338
+c38_r2 24195142 339 358
+c38_r2 24195422 359 378
+c38_r2 24193392 379 380
+BLOCKS
+    "$py" -B "$here/client.py" --check-inputs --data "$root" --bucket 256k --tiers 38 > "$root/edge38.inputs.json"
+    echo 'C38 verified'
+    exit 0
+fi
 if [[ $bucket == edge ]]; then
     mkdir "$root/256k"
     generate 256k warm_edge 80 24190700 0.9544753086419753

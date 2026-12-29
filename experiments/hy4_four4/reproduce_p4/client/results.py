@@ -13,7 +13,7 @@ import re
 TARGETS = {'256k': (9_100_000, 410_000), '1m': (5_300_000, 300_000)}
 KIT_SHA = 'e0d4c7108a9abc2e845373bc30f6d61757b09f08f6d44059ffa292990a14a672'
 DEFAULT_TIERS = {'1m': (6,), '256k': (24, 30)}
-TIERS = {**DEFAULT_TIERS, '256k': (24, 30, 34, 36)}
+TIERS = {**DEFAULT_TIERS, '256k': (24, 30, 34, 36, 38)}
 CARDS = 4
 
 
@@ -26,6 +26,8 @@ DATA = {
     },
     '256k': {
         'warm_edge': (80, '72f4c267ce6210b4f5969ba1089a669a853dc1fcc36253ee36737a5cecdfb987'),
+        'c38_r1': (380, '0b0ddfc747fa32b5ad446b530bb47d5eefa9ab6cd50f1ee0143513f35f6c7a72'),
+        'c38_r2': (380, '0cb62a10567cef2c7282b719095aa39c1485f090d231a9a9b9be0bf070f644ee'),
         'c34_r1': (340, '0f0d2de6b032c6b4f82eaa19c9681cd9c9c0566b033097d84744193e2fd1e6c1'),
         'c34_r2': (340, '0259de5de9097cbfcb75b7fe9d5c7be3f37f4aa22a8b0da4e33a89b519f38683'),
         'c36_r1': (360, '4beacad4bb4734cc1d9a1b657d1b72494a450618d5fe7d7933255ff225ded02e'),
@@ -40,8 +42,8 @@ DATA = {
 
 
 def plan(tiers):
-    edge = [c in (34, 36) for c in tiers]
-    require(not any(edge) or all(edge), 'Run C34/C36 separately from C24/C30')
+    edge = [c in (34, 36, 38) for c in tiers]
+    require(not any(edge) or all(edge), 'Run C34/C36/C38 separately from C24/C30')
     yield ('warm_edge' if all(edge) else 'warm'), tiers[0], 0, 80
     for c in tiers:
         for i in (1, 2):
