@@ -450,6 +450,21 @@ synthetic activations alone cannot qualify a new default. Test #808 after
 the projection independently. Preserve the model's reasoning template and
 parser. Track truncated thinking separately from failed code.
 
+Keep context length, total generation and reasoning budgets separate. For
+the Hy4.1 long-context check, run each checkpoint at 65,536 context and
+32,768 output tokens. Verify a near-limit retrieval with measured prompt
+usage and an exact answer outside the scoring window. Report actual
+concurrency separately from the KV capacity estimate.
+
+First keep the upstream thinking template with no extra budget. For a
+controlled comparison set `thinking_token_budget` at the request top level,
+keep thinking enabled and rerun all 64 HumanEval tasks in a fresh directory.
+Keep the prompt set, temperature, batch size and retry policy fixed. Reconcile
+each run with its own HTTP successes, token histogram and FULL/PIECEWISE
+dispatches. Report empty answers, truncation and wrong answers separately.
+Never substitute selected retries into a score or turn a benchmark budget
+into a server default.
+
 When reasoning uses up the response budget, check the checkpoint limit,
 the service's effective `--max-model-len`, available KV capacity and the
 request's `max_tokens` separately. Allow for the rendered prompt and tool
