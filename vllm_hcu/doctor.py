@@ -31,6 +31,11 @@ def _display_detail(text: str) -> str:
     return re.sub(r"(?<![a-z0-9])amd(?![a-z0-9])", "hcu", text, flags=re.I)
 
 
+def _display_patch_id(patch_id: str) -> str:
+    label = _display_detail(patch_id)
+    return f"{label} [redacted]" if label != patch_id else label
+
+
 def _vllm_location() -> tuple[str | None, Path | None]:
     try:
         version = importlib.metadata.version("vllm")
@@ -130,7 +135,7 @@ def collect_diagnostics(*, arm_platform: bool = True) -> list[Diagnostic]:
             report = patch_report()
             patches = report.get("patches", {})
             failures = [
-                _display_detail(patch_id)
+                _display_patch_id(patch_id)
                 for patch_id, record in patches.items()
                 if isinstance(record, dict) and record.get("status") == "failed"
             ]
