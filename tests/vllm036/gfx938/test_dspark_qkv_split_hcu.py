@@ -100,7 +100,7 @@ def test_draft_binding_keeps_foreign_overrides(monkeypatch):
     assert owner._fused_qnorm_rope_kv_insert is replacement
 
 
-def test_native_amd_dispatch_keeps_draft_ownership(monkeypatch):
+def test_native_hcu_dispatch_keeps_draft_ownership(monkeypatch):
     owner = object.__new__(DeepseekV41ROCMAiterMLAAttention)
     torch.nn.Module.__init__(owner)
     owner.akr = object()

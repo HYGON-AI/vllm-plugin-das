@@ -50,7 +50,7 @@ AI-assisted implementation; human-operated full-model evaluation.
 ## Review repair after the historical model run
 
 The platform factory now delegates unadmitted GLM configurations and unrelated
-DeepSeek MTP to the Core platform entry, retaining AMD/CUDA dispatch.
+DeepSeek MTP to the Core platform entry, retaining platform-specific dispatch.
 Checkpoint postprocessing repacks newly loaded raw tensors, copies packed values
 into Core's saved Graph-owned parameters and binds quantization/kernel state to
 those final owners before Core restores them.

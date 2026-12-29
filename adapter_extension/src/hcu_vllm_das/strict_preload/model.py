@@ -202,7 +202,7 @@ def check_ple_owner():
 
 
 def prepare_ple(config, model_config):
-    """Only load the AMD implementation for a Qwen PLE CPU-offload recipe."""
+    """Only load the HCU implementation for a Qwen PLE CPU-offload recipe."""
     if not (getattr(config.engram_config, "cpu_offload", False)
             and getattr(model_config.hf_text_config, "ple_layer_ids", None)):
         return

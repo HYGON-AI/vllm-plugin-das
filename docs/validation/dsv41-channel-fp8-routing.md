@@ -33,7 +33,7 @@ LightOp, AITER, or the legacy `vllm_hcu` package for discovery.
 | F06 | A non-V4.1 model uses the same FP8 schema. | Reject automatic override for other model types/architectures. |
 | F07 | Block/tensor/MXFP8/Quark/static-activation or non-channel schemes are incorrectly captured. | Negative schema matrix must preserve native selection. |
 | F08 | An explicit incompatible user quantization choice is silently overridden. | Only compatible FP8/custom choices may match; other explicit choices remain native or fail through the official parser. |
-| F09 | CPU, CUDA, or ordinary AMD ROCm accidentally gets HCU routing. | Automatic override is limited to the actual HCU platform contract, not a fabricated architecture identity. |
+| F09 | CPU, CUDA, or non-HCU ROCm accidentally gets HCU routing. | Automatic override is limited to the actual HCU platform contract, not a fabricated architecture identity. |
 | F10 | Config construction loses native FP8 exclusions, activation settings or packed-name mappings. | Construct through the native v0.33 configuration contract and compare inherited policy; leave the input dictionary unchanged. |
 | F11 | BF16 `wo_a` is quantized because the channel scheme targets all Linear layers. | Both ordinary and packed prefixes preserve native exclusion behavior; `.wo_a` selects the native unquantized method. |
 | F12 | Native ignored Linear/MoE layers are translated into CT's different ignore syntax. | Check native exclusions before delegation, including exact expert checks and configured matching mode. |
