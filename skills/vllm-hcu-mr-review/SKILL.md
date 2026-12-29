@@ -7,6 +7,18 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 
 ## 公共算子接入必查
 
+- **按 TP 组的普通 AllReduce 判断 AITER 资格**。沿用 Core 的通信组和后备链。
+  禁止根据 `-tp` 的数值、模型名或 `--moe-backend aiter` 全局打开 AITER。
+  仅限有实际归约的本机多卡 TP 组。核对 IPC 拓扑、数据类型、布局及本地包判断，
+  不扩大到 EP、ETP、跨节点、其他集合通信或融合归约。
+- 当前通过 `HCU_AITER_AR=1` 单独验证。普通归约启用后，默认分发上限为 8 MiB。
+  常规命令省略 `AITER_AR_MAX_SIZE_MB`，保留显式上限和供应商缓冲区。
+  `VLLM_HCU_USE_CUSTOM_OPS=0` 优先于启用请求。尊重算子关闭、官方子开关、
+  `--disable-custom-all-reduce` 和批次不变限制，不在不兼容组合中强启。
+- 变更默认行为前，至少验证 8 MiB 及其前后各 16 字节的选路、变输入图重放、
+  真实调用数和后备路径。另跑整模 eager 与默认图 G5。单次延时、初始化日志和
+  候选后端列表均不能证明每次调用都走 AITER。
+
 - **稠密 MLA 优先实测本机 FlashMLA**。适用的模型和卡型使用官方参数
   `--attention-backend FLASHMLA`，含 DeepSeek R1 的 TP、EP、DCP2 和 MTP3。
   `TRITON_MLA` 作为原生对照单独运行。禁止把 Triton 的结果写成 FlashMLA 通过。

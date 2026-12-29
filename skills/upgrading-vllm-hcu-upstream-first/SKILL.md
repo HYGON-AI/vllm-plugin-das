@@ -22,6 +22,24 @@ existing consumers, unsupported layouts, a missing package, disabled controls
 and changed inputs on graph replay. Report actual dispatch, numerical
 agreement and timing separately from model-level qualification.
 
+### Mandatory TP AllReduce checks
+
+Use Core's TP group and fallback chain. A TP size, model name or
+`--moe-backend aiter` alone must never activate process-wide AITER.
+Only consider ordinary AllReduce on the local multi-rank TP group.
+Check IPC topology, dtype, layout and the installed provider's eligibility.
+Keep EP, ETP, inter-node communication, other collectives and fused
+reductions independent.
+
+Today `HCU_AITER_AR=1` selects the dedicated comparison. Once selected,
+ordinary dispatch defaults to 8 MiB. Omit `AITER_AR_MAX_SIZE_MB` from
+normal service commands. Preserve explicit limits and provider buffers.
+`VLLM_HCU_USE_CUSTOM_OPS=0` wins over explicit selection. Honor operator
+and upstream vetoes, `--disable-custom-all-reduce` and batch invariance.
+Before changing defaults check dispatch at 8 MiB and 16 bytes on either
+side, actual calls and fallback, changed-input graph replay and model G5
+against eager. Initialization alone cannot establish actual dispatch.
+
 ### Mandatory dense MLA verification
 
 For compatible dense MLA models and devices, run the installed FlashMLA first
