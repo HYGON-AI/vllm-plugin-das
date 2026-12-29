@@ -8,7 +8,7 @@ FLAG = 'HCU_HY4_FLASH_EXPERIMENTAL_MEGAMOE'
 KEY = 'hy4_flash_megamoe'
 BACKEND = 'deep_gemm_mega_moe'
 VERSION = '2.1.0+dtk2610.torch2130.2612111218.g1b0abc'
-MLS_VERSION = '2.1.0+dtk2610.torch2130.2612161609.gef0832'
+MLS_VERSION = '2.1.0+dtk2610.torch2130.2612181344.g00880b'
 RETIREMENT_SYMBOLS = ('w4a8_mega_moe_hang_fix', 'w4a8_mega_moe_hang_fix_generic',
     'w4a8_hang_fix_prepare', 'w4a8_hang_fix_init',
     'w4a8_hang_fix_context_size', 'w4a8_hang_fix_control_words')
@@ -34,7 +34,34 @@ def selected_backend(config):
     return BACKEND
 
 
-def validate_provider():
+def _ep8_mls_geometry(config, capacity):
+    """Admit only the explicit single-node P8 producer to the MLS provider."""
+    if config is None:
+        raise RuntimeError('Flash EP8 MLS requires an explicit P8 configuration')
+    opts = getattr(config, 'additional_config', None) or {}
+    p = config.parallel_config
+    from .indexpool_dynamic_gate import ep4_producer
+    if ep4_producer(config):
+        limit = 16384 if os.environ.get('HCU_HY4_FLASH_PCP4_64K_BUDGET') == '1' else 10240
+        if type(capacity) is not int or not 1 <= capacity <= limit:
+            raise RuntimeError('Flash EP4 workspace out of bounds')
+        return 512, capacity, 16, 1536, 1536, 4
+    if (opts.get('hy4_flash_pcp') is not True
+            or opts.get('hy4_flash_pcp_ep_ht') is not True
+            or opts.get('hy4_flash_megamoe') is not True
+            or opts.get('hyv4_flash_engram_ep8') is not True
+            or opts.get('hy4_flash_supernode16', False) is not False
+            or p.enable_expert_parallel is not True
+            or (p.tensor_parallel_size, p.prefill_context_parallel_size,
+                p.data_parallel_size, p.pipeline_parallel_size,
+                p.decode_context_parallel_size) != (1, 8, 1, 1, 1)
+            or getattr(config.kv_transfer_config, 'kv_role', None) != 'kv_producer'
+            or type(capacity) is not int or not 1 <= capacity <= 32768):
+        raise RuntimeError('Flash EP8 MLS requires opted-in PCP8/EP8 P and a bounded workspace')
+    return 512, capacity, 16, 1536, 1536, 8
+
+
+def validate_provider(config=None, capacity=None):
     from importlib.metadata import version
     from ...moe.dsv41_w4a8_megamoe import native_w4a8_provider
 
@@ -43,11 +70,13 @@ def validate_provider():
     if mls:
         from deepgemm.mega.mega_moe import w4a8_mls_enabled_for_config
 
-        if (os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_SUPERNODE16') != '1'
-                or os.environ.get('DG_W4A8_MLS') != '1'
+        supernode = os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_SUPERNODE16') == '1'
+        geometry = ((512, 4608, 16, 1536, 1536, 16) if supernode
+                    else _ep8_mls_geometry(config, capacity))
+        if (os.environ.get('DG_W4A8_MLS') != '1'
                 or os.environ.get('W4A8_HANG_FIX') != '0'
-                or not w4a8_mls_enabled_for_config(512, 4608, 16, 1536, 1536, 16)):
-            raise RuntimeError('Flash ef0832 requires gfx938 EP16 MLS with legacy retirement disabled')
+                or not w4a8_mls_enabled_for_config(*geometry)):
+            raise RuntimeError('Flash g00880b requires supported gfx938 MLS with legacy retirement disabled')
     elif installed != VERSION:
         raise RuntimeError(f'Flash latent1536 MegaMoE requires the generic W4A8 build {VERSION}')
     for name, default in (('W4A8_BM', '64'), ('W4A8_L1_LAYOUT', 'tile256'),

@@ -38,6 +38,7 @@ from .hisparse_runtime import (
 )
 from .flashmla_ops import get_flashmla_ops
 from .runtime import is_hcu_platform
+from .indexpool_dynamic_gate import small_producer
 
 logger = init_logger(__name__)
 _GATHER_GROUP_SIZE = 512
@@ -61,13 +62,20 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._hcu_pcp_bf16_prefill = (
-            os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_PCP_BF16_PREFILL') == '1'
+        from .pcp_runtime import bf16_prefill_requested
+
+        self._hcu_pcp_bf16_prefill = bf16_prefill_requested(
+            window_owned=getattr(self, '_window_owned_kv', False),
         )
         if self._hcu_pcp_bf16_prefill:
-            from .pcp_runtime import enabled, require_worker
+            from .pcp_runtime import requested, require_worker
 
-            if (not is_hcu_platform() or not enabled(vllm_config)
+            # Model/worker construction already validates the live scheduler.
+            # Core also builds metadata against temporary Graph-memory configs
+            # whose request capacity exceeds the live producer limit. Select
+            # this leaf without re-running whole-engine scheduler admission on
+            # those profiling configs; retain the device/cache prerequisites.
+            if (not is_hcu_platform() or not requested(vllm_config)
                     or vllm_config.parallel_config.decode_context_parallel_size != 1
                     or vllm_config.cache_config.cache_dtype != 'fp8_ds_mla'):
                 raise ValueError('BF16 PCP prefill requires the admitted HCU PCP producer and FP8 DS MLA cache')
@@ -76,7 +84,10 @@ class CompactPrefillMetadataBuilder(FlashMLASparseMetadataBuilder):
             # separate FP8-cache prefill path. Upconvert into Core's workspace
             # and run the sink-aware prefill kernel; keep decode on FP8.
             self.fp8_use_mixed_batch = False
-            logger.info_once('HYV4 Flash PCP uses separate BF16 prefill / FP8 decode')
+            logger.info_once(
+                'HYV4 Flash PCP uses BF16 prefill / FP8 decode for %s layers',
+                'SWA' if getattr(self, '_window_owned_kv', False) else 'DSA',
+            )
         self._use_compact_prefill = False
         if (
             self.fp8_use_mixed_batch and is_hcu_platform()
@@ -157,8 +168,8 @@ class FlashSparseImpl(CoreSinkImpl):
         # Keep bank and real-head admission scoped to qualified worker pairs.
         self._hcu_window_device = None
         self._hcu_pcp_swa_k512 = False
+        self._hcu_p_dsa_resident_prefill = False
         self._hcu_p_h32 = self._hcu_d_h32 = self._hcu_d_swa_k512 = False
-        self._hcu_d_split66 = False
         self._hcu_fp8_ds_mla_writer = False
         self._hcu_use_resident_hisparse = False
         self._hcu_small_head_device = None
@@ -196,6 +207,11 @@ class FlashSparseImpl(CoreSinkImpl):
                     pcp and arch == "gfx938" and properties.multi_processor_count == 64
                     and self._allow_pcp_swa_k512(config)
                 )
+                self._hcu_p_dsa_resident_prefill = (
+                    pcp and arch == "gfx938" and properties.multi_processor_count == 64
+                    and self.num_heads == 32 and self.kv_cache_dtype == "fp8_ds_mla"
+                    and os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_DSA_RESIDENT_PREFILL") == "1"
+                )
                 if (arch == "gfx938" and properties.multi_processor_count == 64
                         and fp8_fusions_enabled()):
                     self._configure_supernode_fp8(config, pcp)
@@ -213,6 +229,16 @@ class FlashSparseImpl(CoreSinkImpl):
                 # the owned BF16 copy without enabling real-head MLA kernels.
                 self._hcu_query_concat_device = torch.device("cuda", device)
                 self._hcu_query_concat_heads = (16, 32, 64)
+        self._hcu_swa_resident512 = None
+        self._hcu_dsa_resident32 = None
+        if os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_DSA_RESIDENT32', '0') != '0':
+            from .dsa_resident32 import configure
+
+            self._hcu_dsa_resident32 = configure(config, self._hcu_window_device, self.num_heads)
+        if os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_SWA_RESIDENT512', '0') != '0':
+            from .swa_resident512 import configure
+
+            self._hcu_swa_resident512 = configure(config, self._hcu_window_device, self.num_heads)
         self._install_hisparse_hook()
         if self._hcu_query_concat_device is not None:
             try:
@@ -231,8 +257,9 @@ class FlashSparseImpl(CoreSinkImpl):
         # SWA and compressed paths unchanged in all other deployments.
         p = config.parallel_config
         extra = getattr(config, "additional_config", None) or {}
+        p8 = small_producer(config)
         if not (
-            extra.get("hy4_flash_supernode16") is True
+            (extra.get("hy4_flash_supernode16") is True or p8)
             and p.enable_expert_parallel is True
             and p.tensor_parallel_size == p.pipeline_parallel_size == 1
             and p.decode_context_parallel_size == 1
@@ -242,7 +269,9 @@ class FlashSparseImpl(CoreSinkImpl):
         ):
             return
         role = getattr(config.kv_transfer_config, "kv_role", None)
-        if (pcp and role == "kv_producer" and p.prefill_context_parallel_size == 16
+        if (pcp and role == "kv_producer"
+                and ((extra.get("hy4_flash_supernode16") is True
+                      and p.prefill_context_parallel_size == 16) or p8)
                 and p.data_parallel_size == 1 and config.speculative_config is None):
             self._hcu_p_h32 = (self.num_heads == 32
                                and os.environ.get("HCU_HY4_FLASH_P_H32") == "1")
@@ -253,9 +282,6 @@ class FlashSparseImpl(CoreSinkImpl):
                 and getattr(spec, "num_speculative_tokens", None) == 5):
             self._hcu_d_h32 = (self.num_heads == 32
                                and os.environ.get("HCU_HY4_FLASH_D_H32") == "1")
-            self._hcu_d_split66 = (
-                self._hcu_d_h32 and os.environ.get("HCU_HY4_FLASH_D_SPLIT66") == "1"
-            )
             self._hcu_d_swa_k512 = (self.num_heads == 64
                                     and os.environ.get("HCU_HY4_FLASH_D_SWA_K512") == "1")
 
@@ -265,11 +291,12 @@ class FlashSparseImpl(CoreSinkImpl):
             return False
         p = config.parallel_config
         return (
-            extra.get("hy4_flash_supernode16") is True
+            ((extra.get("hy4_flash_supernode16") is True
+              and p.prefill_context_parallel_size == 16)
+             or small_producer(config))
             and getattr(config.kv_transfer_config, "kv_role", None) == "kv_producer"
             and p.tensor_parallel_size == p.pipeline_parallel_size == 1
             and p.data_parallel_size == p.decode_context_parallel_size == 1
-            and p.prefill_context_parallel_size == 16
             and p.enable_expert_parallel is True
             and config.speculative_config is None
             and config.attention_config.hisparse_config is None
@@ -508,7 +535,8 @@ class FlashSparseImpl(CoreSinkImpl):
     def _forward_fp8_kv_separate_prefill_decode(
         self, q, kv_c_and_k_pe_cache, topk_indices, attn_metadata,
     ):
-        forward = super()._forward_fp8_kv_separate_prefill_decode
+        forward = getattr(self, '_hcu_swa_core_prefill',
+                          super()._forward_fp8_kv_separate_prefill_decode)
         if (self._hcu_use_resident_hisparse
                 and q.shape[0] > attn_metadata.fp8_extra_metadata.num_decode_tokens):
             with hisparse_fp8_prefill_scope(self.index_group):
@@ -595,24 +623,66 @@ class FlashSparseImpl(CoreSinkImpl):
         sinks = self._sinks_for_query(q[:, :heads], 1, kernel_heads)
         # Never expose uninitialized workspace padding to the vendor kernel.
         q = q[:, :heads]
+        kv = kv_c_and_k_pe_cache.view(-1, 1, kv_c_and_k_pe_cache.shape[-1])
+        padded_out = out is not None and out.shape == (q.shape[0], kernel_heads, 512)
+        compact_out = out is not None and out.shape == (q.shape[0], heads, 512)
+        if out is not None and not (padded_out or compact_out):
+            raise ValueError("FlashMLA out must match the padded or compact query output layout")
+        if out is not None and (out.device != q.device or out.dtype != q.dtype):
+            raise ValueError("FlashMLA out must match the padded or compact query output layout")
+        private_dsa = getattr(self, '_hcu_dsa_resident32', None)
+        if private_dsa is not None and heads == 32 and kernel_heads == 64:
+            selected = private_dsa.try_forward(
+                q, kv, topk_indices, topk_length, sinks[:heads],
+                self.softmax_scale, None if out is None else out[:, :heads],
+            )
+            if selected is not None:
+                return selected
         if heads < kernel_heads:
             q = F.pad(q, (0, 0, 0, kernel_heads - heads))
-        kv = kv_c_and_k_pe_cache.view(-1, 1, kv_c_and_k_pe_cache.shape[-1])
-        if out is not None and (
-            out.shape != (q.shape[0], kernel_heads, 512)
-            or out.device != q.device or out.dtype != q.dtype
-        ):
-            raise ValueError("FlashMLA out must match the padded query output layout")
         # Some vendor shapes sort indices in-place. Keep Core-owned shared
         # top-k buffers immutable at this explicit ABI boundary.
-        indices = topk_indices.view(q.shape[0], 1, -1).clone()
+        private_swa = getattr(self, '_hcu_swa_resident512', None)
+        if private_swa is not None:
+            from .swa import FlashWindowIndexer
+
+            owner = getattr(self, '_indexer', None)
+            if type(owner) is FlashWindowIndexer and type(owner.window) is int and owner.window == 512:
+                selected = private_swa.try_forward(q, kv, topk_indices, topk_length,
+                                                  sinks, self.softmax_scale, out)
+                if selected is not None:
+                    logger.info_once('HYV4 SWA private D576 H64 K512 resident prefill active')
+                    return selected
+        indices = topk_indices.view(q.shape[0], 1, -1)
+        resident = (
+            getattr(self, '_hcu_p_dsa_resident_prefill', False)
+            and kernel_heads == 64 and q.shape[-1] == 576
+            and indices.shape[-1] == 2048 and q.dtype == kv.dtype == torch.bfloat16
+            and 0 < kv.stride(0) < 8192
+            and os.environ.get('FLASH_MLA_ENABLE_MLS_RESIDENT_PREFILL', '1') == '1'
+            and 'FLASH_MLA_DISABLE_DSA_MLS_PREFILL' not in os.environ
+            and os.environ.get('FLASH_MLA_DSA_FP8_QK', '0') != '1'
+        )
+        if resident and topk_length is not None:
+            from .prefill_indices import mask_prefill_index_prefix
+
+            indices = mask_prefill_index_prefix(indices, topk_length)
+            topk_length = None
+            logger.info_once('HYV4 Flash PCP DSA requests resident BF16 prefill with private prefix-masked indices')
+        else:
+            indices = indices.clone()
         result, _, lse = self._hcu_ops.sparse_fwd(
             q, kv, indices, self.softmax_scale,
             attn_sink=sinks, topk_length=topk_length,
         )
         if out is not None:
-            out.copy_(result)
+            if compact_out and result.shape[1] != heads:
+                out.copy_(result[:, :heads])
+            else:
+                out.copy_(result)
             result = out
+        if compact_out:
+            return result, lse[:, :heads]
         return result[:, :heads], lse[:, :heads]
 
     def _qualified_sparse_fp8_query_batch(self, q):
@@ -733,19 +803,6 @@ class FlashSparseImpl(CoreSinkImpl):
             q, kv_c_and_k_pe_cache, topk_indices
         )
         heads = q.shape[2]
-        if (use_small_heads and not use_window_prefix
-                and getattr(self, "_hcu_d_h32", False)
-                and getattr(self, "_hcu_d_split66", False)
-                and heads == 32 and q.shape[1] == 66 and topk_indices.shape[-1] == 2048):
-            # Re-enter the qualified H32 path with two smaller row counts.
-            # Each call creates its own scheduler and private index buffer.
-            left, left_lse = self._fp8_flash_mla_kernel(
-                q[:, :64], kv_c_and_k_pe_cache, topk_indices[:, :64], None
-            )
-            right, right_lse = self._fp8_flash_mla_kernel(
-                q[:, 64:], kv_c_and_k_pe_cache, topk_indices[:, 64:], None
-            )
-            return torch.cat((left, right), dim=1), torch.cat((left_lse, right_lse), dim=-1)
         padded = heads if use_small_heads else self.fp8_decode_padded_heads
         sinks = self._sinks_for_query(q, 2, padded)
         if use_small_heads:
@@ -794,9 +851,24 @@ class FlashSparseImpl(CoreSinkImpl):
         return result[:, :, :heads], lse[:, :heads]
 
 
+class _SingleSWAOutputCopyImpl(FlashSparseImpl):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if os.environ.get('HCU_HY4_FLASH_SWA_COMPACT_OUTPUT') == '1':
+            from .swa_compact_output import bind
+        else:
+            from .swa_output_staging import bind
+        self._hcu_single_output_copy_active = bind(
+            self, 'f4b45639050f9df0c8932396ae268c90de35eb9308b9174ab16c8a09ee7eceb6'
+        )
+
+
 class FlashSparseKernelBackend(CoreSinkBackend):
     @staticmethod
     def get_impl_cls():
+        if (os.environ.get('HCU_HY4_FLASH_SWA_SINGLE_OUTPUT_COPY') == '1'
+                or os.environ.get('HCU_HY4_FLASH_SWA_COMPACT_OUTPUT') == '1'):
+            return _SingleSWAOutputCopyImpl
         return FlashSparseImpl
 
     @classmethod

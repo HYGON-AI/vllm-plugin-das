@@ -35,6 +35,62 @@ def producer(tokens, *, pcp=16, mega=True, large=True):
 
 
 class FlashPrefillBudget(unittest.TestCase):
+    def test_pcp4_64k_budget_keeps_dual_chunk_padding_within16384(self):
+        cfg, flags = producer(65408, pcp=4)
+        cfg.additional_config.update(hyv4_flash_engram_ep4=True,
+                                     hyv4_flash_dynamic_indexpool=True)
+        cfg.scheduler_config.async_scheduling = False
+        cfg.compilation_config.cudagraph_capture_sizes = [1, 2, 4, 8, 16, 32, 64]
+        flags.update(HCU_HY4_FLASH_EXPERIMENTAL_EP4='1',HCU_HY4_FLASH_PCP4_64K_BUDGET='1')
+        self.assertEqual(local_token_bound(65408,16,4),16384)
+        self.assertGreater(local_token_bound(65536,16,4),16384)
+        for lengths in ([65408],[1]*15+[65393],[4088]*16):
+            self.assertEqual(sum(lengths),65408)
+            self.assertLessEqual(sum(2*((n+7)//8) for n in lengths),16384)
+        with patch.dict(os.environ,flags,clear=True):
+            graph.validate_config(cfg,require_splitting=True)
+            for obj,field,value in (
+                (cfg.scheduler_config,'max_num_batched_tokens',65536),
+                (cfg.scheduler_config,'max_num_scheduled_tokens',65536),
+                (cfg.scheduler_config,'max_num_seqs',17),
+                (cfg.scheduler_config,'async_scheduling',True),
+                (cfg.parallel_config,'prefill_context_parallel_size',8),
+            ):
+                with self.subTest(field=field),patch.object(obj,field,value):
+                    with self.assertRaises(ValueError):graph.validate_config(cfg)
+            with patch.dict(os.environ,{'HCU_HY4_FLASH_PCP4_MAX_LOCAL_BUDGET':'1'}):
+                with self.assertRaises(ValueError):graph.validate_config(cfg)
+            del os.environ['HCU_HY4_FLASH_PCP4_64K_BUDGET']
+            with self.assertRaises(ValueError):graph.validate_config(cfg)
+
+    def test_pcp4_maximum_budget_preserves_the_native_workspace_ceiling(self):
+        cfg, flags = producer(40832, pcp=4)
+        cfg.additional_config.update(hyv4_flash_engram_ep4=True,
+                                     hyv4_flash_dynamic_indexpool=True)
+        cfg.scheduler_config.async_scheduling = False
+        cfg.compilation_config.cudagraph_capture_sizes = [1, 2, 4, 8, 16, 32, 64]
+        flags.update(HCU_HY4_FLASH_EXPERIMENTAL_EP4='1',
+                     HCU_HY4_FLASH_PCP4_MAX_LOCAL_BUDGET='1')
+        self.assertEqual(local_token_bound(40832, 16, 4), 10240)
+        self.assertGreater(local_token_bound(40960, 16, 4), 10240)
+        for lengths in ([40832], [1] * 15 + [40817], [2552] * 16):
+            self.assertEqual(sum(lengths), 40832)
+            self.assertLessEqual(sum(2 * ((n + 7) // 8) for n in lengths), 10240)
+        with patch.dict(os.environ, flags, clear=True):
+            graph.validate_config(cfg, require_splitting=True)
+            for obj, field, value in (
+                (cfg.scheduler_config, 'max_num_seqs', 17),
+                (cfg.scheduler_config, 'max_num_batched_tokens', 40960),
+                (cfg.scheduler_config, 'max_num_scheduled_tokens', 40960),
+                (cfg.scheduler_config, 'async_scheduling', True),
+                (cfg.parallel_config, 'prefill_context_parallel_size', 8),
+                (cfg.kernel_config, 'moe_backend', 'deep_gemm'),
+            ):
+                with self.subTest(field=field), patch.object(obj, field, value):
+                    with self.assertRaises(ValueError):graph.validate_config(cfg)
+            del os.environ['HCU_HY4_FLASH_PCP4_MAX_LOCAL_BUDGET']
+            with self.assertRaises(ValueError):graph.validate_config(cfg)
+
     def test_limits_for_both_scheduler_fields(self):
         for pcp, mega, large, limit in (
             (16, True, True, 40960), (16, False, True, 32768),

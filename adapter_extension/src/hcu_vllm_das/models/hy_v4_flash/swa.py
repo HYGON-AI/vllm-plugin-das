@@ -16,6 +16,7 @@ from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilde
 from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadata
 from .runtime import is_hcu_platform
 from .flashmla_ops import get_flashmla_ops
+from .indexpool_dynamic_gate import small_producer
 
 
 class FlashWindowIndexGroupBuilder(SparseMLAIndexGroupBuilder):
@@ -52,6 +53,24 @@ class FlashSparseMetadataBuilder(CompactPrefillMetadataBuilder):
                 and (self._window_owned_kv or not self.use_hisparse)):
             self.fp8_use_mixed_batch = True
         self._hcu_ops = get_flashmla_ops() if is_hcu_platform() else None
+        self._hcu_pcp_workspace_dedup = False
+        prepare_once = os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_PREFILL_PREP_ONCE', '0')
+        if prepare_once not in ('0', '1'):
+            raise ValueError('HCU_HY4_FLASH_EXPERIMENTAL_PREFILL_PREP_ONCE must be 0 or 1')
+        self._hcu_prefill_prepare_once = prepare_once == '1'
+        if self._hcu_pcp_bf16_prefill:
+            mode = os.environ.get('VLLM_HCU_SPARSE_MLA_PREFILL_WORKSPACE_DEDUP', '0')
+            if mode not in ('0', '1'):
+                raise ValueError('VLLM_HCU_SPARSE_MLA_PREFILL_WORKSPACE_DEDUP must be 0 or 1')
+            if mode == '1':
+                from hcu_adapter.infra.kill_switch import op_disabled
+
+                self._hcu_pcp_workspace_dedup = not op_disabled('hy4_prefill_workspace')
+                if self._hcu_pcp_workspace_dedup:
+                    properties = torch.cuda.get_device_properties(device)
+                    self._hcu_workspace_l2_bytes = max(
+                        0, int(getattr(properties, 'L2_cache_size', 0) or 0)
+                    )
         self._hcu_hisparse_fp8_metadata = None
         if not self.fp8_use_mixed_batch and self._hcu_ops is not None:
             from .hisparse_fp8_prefill import bind_hisparse_fp8_metadata_builder
@@ -59,11 +78,55 @@ class FlashSparseMetadataBuilder(CompactPrefillMetadataBuilder):
             self._hcu_hisparse_fp8_metadata = bind_hisparse_fp8_metadata_builder(
                 self._hcu_ops.get_metadata
             )
+        self._hcu_swa_origins_buffer = None
+        window_workspace = os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_SWA_WINDOW_WORKSPACE', '0')
+        if window_workspace not in ('0', '1'):
+            raise ValueError('SWA_WINDOW_WORKSPACE must be 0 or 1')
+        if window_workspace == '1' and self._window_owned_kv:
+            from ...hy4_swa_workspace import configure_window_workspace
+
+            configure_window_workspace(self, kv_cache_spec, vllm_config, device, layer_names=layer_names)
 
     def _build_fp8_separate_prefill_decode(self, common_attn_metadata, metadata):
+        from ...hy4_swa_workspace import build_window_pure_prefill, publish_window_origins
+
+        def finish(extra):
+            return publish_window_origins(self, common_attn_metadata, extra)
+
+        if getattr(self, '_hcu_swa_origins_buffer', None) is not None:
+            bounded = build_window_pure_prefill(self, common_attn_metadata, metadata,
+                block_size=self._hcu_swa_workspace_block_size)
+            if bounded is not None:
+                if not getattr(self, '_hcu_swa_window_reported', False):
+                    print(f'HY4 SWA bounded workspace pid={os.getpid()} '
+                          f'block={self._hcu_swa_workspace_block_size} '
+                          f'segments={metadata.num_prefills} '
+                          f'query_rows={common_attn_metadata.num_actual_tokens} '
+                          f'workspace_rows={sum(c.chunk_tot_seqlen for c in bounded.prefill.chunks)}',
+                          flush=True)
+                    self._hcu_swa_window_reported = True
+                return finish(bounded)
+        if self._hcu_pcp_workspace_dedup and self._hcu_prefill_prepare_once:
+            from ...hy4_prefill_workspace import build_coalesced_pure_prefill
+
+            merged = build_coalesced_pure_prefill(self, common_attn_metadata, metadata)
+            if merged is not None:
+                return finish(merged)
         if self._hcu_hisparse_fp8_metadata is not None:
-            return self._hcu_hisparse_fp8_metadata(self, common_attn_metadata, metadata)
-        return super()._build_fp8_separate_prefill_decode(common_attn_metadata, metadata)
+            native = self._hcu_hisparse_fp8_metadata(self, common_attn_metadata, metadata)
+        else:
+            native = super()._build_fp8_separate_prefill_decode(common_attn_metadata, metadata)
+        if self._hcu_pcp_workspace_dedup:
+            from ...hy4_prefill_workspace import coalesce_prefill
+
+            # Reuse only adjacent segments owned by the same logical request.
+            # Decode/padding row counts and all native cache/index semantics
+            # remain governed by Core's metadata and the shared helper.
+            return finish(coalesce_prefill(
+                self, common_attn_metadata, native,
+                num_decode_rows=metadata.num_decodes,
+            ))
+        return finish(native)
 
     def _build_fp8_mixed_decode_prefill(self):
         if not is_hcu_platform():
@@ -143,7 +206,8 @@ def _fused_swa_enabled(config):
         is_hcu_platform()
         and getattr(config.kv_transfer_config, "kv_role", None) == "kv_producer"
         and parallel.tensor_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 16
+        and (parallel.prefill_context_parallel_size == 16
+             or small_producer(config))
         and parallel.enable_expert_parallel is True
         and parallel.data_parallel_size == 1
         and parallel.pipeline_parallel_size == 1
@@ -175,11 +239,13 @@ class FlashWindowIndexer(nn.Module):
         meta: Any = metadata[self.attention_prefix]
         if meta.num_actual_tokens == 0 or meta.seq_lens.numel() == 0:
             return output.fill_(-1)
+        origins = getattr(getattr(meta, 'fp8_extra_metadata', None),
+                          'hcu_swa_workspace_origins', None)
         # Only publish this layer's original output slice. Other indexers
         # own the same storage between layers, so regenerate it each time.
         if self._fill_window is not None and self._fill_window(
             output, meta.query_start_loc, meta.seq_lens, meta.num_actual_tokens,
-            self.window,
+            self.window, origins=origins,
         ):
             return output
         rows = torch.arange(output.shape[0], device=output.device)
@@ -189,7 +255,8 @@ class FlashWindowIndexer(nn.Module):
         logical = meta.seq_lens[requests] - (starts[requests + 1] - starts[requests])
         logical = logical + rows - starts[requests]
         live = (rows < meta.num_actual_tokens) & (rows < starts[-1])
-        output.copy_(
-            window_indices(torch.where(live, logical, -1), self.window, output.shape[1])
-        )
+        indices = window_indices(torch.where(live, logical, -1), self.window, output.shape[1])
+        if origins is not None:
+            indices = torch.where(indices >= 0, indices - origins[requests, None], -1)
+        output.copy_(indices)
         return output

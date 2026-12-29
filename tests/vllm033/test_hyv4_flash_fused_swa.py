@@ -161,6 +161,17 @@ def _check_cpu():
             assert got.data_ptr() == storage[1].data_ptr()
     with patch.object(swa, "get_forward_context", return_value=NS(attn_metadata=None)):
         assert torch.all(fused(torch.empty((3, 1)), None, None) == -1)
+    origins = torch.tensor([3520, 89408], dtype=torch.int32)
+    metadata = NS(seq_lens=torch.tensor([4096,90000],dtype=torch.int32),
+                  query_start_loc=torch.tensor([0,3,5],dtype=torch.int32),
+                  num_actual_tokens=5,
+                  fp8_extra_metadata=NS(hcu_swa_workspace_origins=origins))
+    with patch.object(swa, 'get_forward_context', return_value=NS(attn_metadata={'layer':metadata})):
+        expected=original(torch.empty((5,1)),None,None).clone()
+        assert torch.equal(fused(torch.empty((5,1)),None,None),expected)
+        origins.zero_()
+        expected=original(torch.empty((5,1)),None,None).clone()
+        assert torch.equal(fused(torch.empty((5,1)),None,None),expected)
     assert not torch.cuda.is_initialized()
 
 

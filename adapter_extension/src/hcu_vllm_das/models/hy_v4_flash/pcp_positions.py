@@ -30,6 +30,8 @@ def _prepare_positions(
     PADDED_TOKENS,
     NUM_DIMS: tl.constexpr,
     BLOCK: tl.constexpr,
+    TextFlags=None,
+    HAS_TEXT: tl.constexpr = False,
 ):
     request = tl.program_id(0)
     if request == NUM_REQUESTS:
@@ -49,6 +51,8 @@ def _prepare_positions(
             live = row < end
             position = tl.load(token_positions + row, live, 0).to(tl.int64)
             in_prefill = live & (position < prefill_length)
+            if HAS_TEXT:
+                in_prefill = tl.where(tl.load(TextFlags + state_id) == 0, in_prefill, False)
             for dimension in tl.static_range(NUM_DIMS):
                 coordinate = tl.load(
                     prefill + state_id * prefill_request_stride
@@ -72,6 +76,7 @@ def prepare_pcp_positions(rope_state, batch, req_states):
     assert batch.positions.ndim == 1 and batch.positions.numel() >= padded_tokens
     assert batch.idx_mapping.numel() >= num_requests
     assert batch.query_start_loc.numel() >= num_requests + 1
+    text_flags = getattr(rope_state, "_hcu_flash_text_flags", None)
     _prepare_positions[(num_requests + 1,)](
         output, output.stride(0), prefill,
         rope_state.num_dims * prefill.stride(0), prefill.stride(0),
@@ -79,4 +84,6 @@ def prepare_pcp_positions(rope_state, batch, req_states):
         batch.query_start_loc, req_states.prefill_len.gpu, batch.positions,
         NUM_REQUESTS=num_requests, NUM_TOKENS=num_tokens,
         PADDED_TOKENS=padded_tokens, NUM_DIMS=rope_state.num_dims, BLOCK=256,
+        TextFlags=text_flags.gpu if text_flags is not None else None,
+        HAS_TEXT=text_flags is not None,
     )

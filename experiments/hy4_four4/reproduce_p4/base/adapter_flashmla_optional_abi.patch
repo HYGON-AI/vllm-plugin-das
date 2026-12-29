@@ -1,0 +1,19 @@
+--- a/hcu_adapter/bridges/vllm_sparse_flashmla.py
++++ b/hcu_adapter/bridges/vllm_sparse_flashmla.py
+@@ -39,7 +39,15 @@
+     vendor = import_module('flash_mla.flash_mla_interface')
+     parameters = inspect.signature(vendor.flash_mla_sparse_fwd).parameters
+     names = ('q', 'kv', 'indices', 'sm_scale', 'd_v', 'attn_sink', 'topk_length')
+-    if (tuple(parameters) != names or parameters['d_v'].default != 512
++    # New DTK providers append optional MSA/scaling arguments to this ABI.
++    # The existing sparse caller still supplies exactly these seven positions.
++    if (tuple(parameters)[:len(names)] != names
++            or any(p.kind not in (inspect.Parameter.POSITIONAL_ONLY,
++                                  inspect.Parameter.POSITIONAL_OR_KEYWORD)
++                   for p in list(parameters.values())[:len(names)])
++            or any(p.default is inspect.Parameter.empty
++                   for p in list(parameters.values())[len(names):])
++            or parameters['d_v'].default != 512
+             or parameters['attn_sink'].default is not None
+             or parameters['topk_length'].default is not None):
+         raise ValueError('DTK sparse FlashMLA prefill ABI is unsupported')

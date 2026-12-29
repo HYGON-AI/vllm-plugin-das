@@ -226,6 +226,71 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
             config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer"
         )
 
+    def _forward_ihc(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, None]:
+        from .flash_ihc_backend import (
+            try_fused_post_pre_norm,
+            try_fused_pre_norm,
+        )
+
+        hidden_states = self.hc_attn_layer.prepare_input(hidden_states)
+        residual = hidden_states
+        fused = (
+            try_fused_pre_norm(
+                getattr(self.hc_attn_layer, "hc_pre", None),
+                self.input_layernorm,
+                hidden_states,
+            )
+            if getattr(self.hc_attn_layer, "enable_ihc", False)
+            else None
+        )
+        if fused is None:
+            reduced, post_gates, _ = self.hc_attn_layer.pre(hidden_states)
+            reduced = self.input_layernorm(reduced)
+        else:
+            reduced, post_gates = fused
+        attn_out = self.self_attn(positions=positions, hidden_states=reduced)
+        fused_post = (
+            try_fused_post_pre_norm(
+                getattr(self.hc_attn_layer, "hc_post", None),
+                getattr(self.hc_mlp_layer, "hc_pre", None),
+                self.post_attention_layernorm,
+                attn_out,
+                residual,
+                post_gates,
+            )
+            if getattr(self.hc_attn_layer, "enable_ihc", False)
+            and getattr(self.hc_mlp_layer, "enable_ihc", False)
+            else None
+        )
+        if fused_post is not None:
+            hidden_states, reduced, post_gates = fused_post
+            residual = hidden_states
+        else:
+            hidden_states = self.hc_attn_layer.post(attn_out, residual, post_gates)
+            hidden_states = self.hc_mlp_layer.prepare_input(hidden_states)
+            residual = hidden_states
+            fused = (
+                try_fused_pre_norm(
+                    getattr(self.hc_mlp_layer, "hc_pre", None),
+                    self.post_attention_layernorm,
+                    hidden_states,
+                )
+                if getattr(self.hc_mlp_layer, "enable_ihc", False)
+                else None
+            )
+            if fused is None:
+                reduced, post_gates, _ = self.hc_mlp_layer.pre(hidden_states)
+                reduced = self.post_attention_layernorm(reduced)
+            else:
+                reduced, post_gates = fused
+        hidden_states = self.mlp(reduced)
+        hidden_states = self.hc_mlp_layer.post(hidden_states, residual, post_gates)
+        return hidden_states, None
+
 
 # The pinned Core HYV4 backbone is not compile-decorated. Own this
 # token-axis contract here so PIECEWISE is real compilation, not a
@@ -263,7 +328,8 @@ class HYV4FlashModel(HYV4ModelWithFactories):
         self.engram_hash = None
         self.engram_ep_slots = 0
         ep_head = None
-        if "hyv4_flash_engram_ep16" in (vllm_config.additional_config or {}):
+        engram_options = vllm_config.additional_config or {}
+        if "hyv4_flash_engram_ep16" in engram_options:
             from .engram_ep16 import ep16_options, prepare_rows
 
             self.engram_ep_slots = ep16_options(vllm_config)
@@ -274,6 +340,34 @@ class HYV4FlashModel(HYV4ModelWithFactories):
                 if ep.world_size != 16 or len(self.config.engram_layer_ids or ()) != 4:
                     raise ValueError("Flash Engram requires four tables and an EP16 group")
                 ep_head = ep.rank_in_group
+                self._prepare_ep_rows = prepare_rows
+        if "hyv4_flash_engram_ep4" in engram_options:
+            from .indexpool_dynamic_gate import ep4_producer
+            from .engram_ep8 import ep8_options, prepare_rows
+            from vllm.distributed import get_ep_group
+
+            if self.engram_ep_slots or not ep4_producer(vllm_config):
+                raise ValueError("Invalid or conflicting Flash EP4 opt-in")
+            ep = get_ep_group()
+            if ep.world_size != 4 or len(self.config.engram_layer_ids or ()) != 4:
+                raise ValueError("Flash EP4 requires four layers and a group of four")
+            self.engram_ep_slots = ep8_options(vllm_config, ep=4)
+            ep_head = (4 * ep.rank_in_group, 4 * ep.rank_in_group + 4)
+            self._prepare_ep_rows = prepare_rows
+        if "hyv4_flash_engram_ep8" in engram_options:
+            from .engram_ep8 import ep8_options, prepare_rows
+
+            ep8_slots = ep8_options(vllm_config)
+            if ep8_slots:
+                if self.engram_ep_slots:
+                    raise ValueError("Select exactly one Flash Engram EP group")
+                from vllm.distributed import get_ep_group
+
+                ep = get_ep_group()
+                if ep.world_size != 8 or len(self.config.engram_layer_ids or ()) != 4:
+                    raise ValueError("Flash Engram requires four tables and an EP8 group")
+                self.engram_ep_slots = ep8_slots
+                ep_head = (2 * ep.rank_in_group, 2 * ep.rank_in_group + 2)
                 self._prepare_ep_rows = prepare_rows
         if self.config.engram_layer_ids:
             from .engram import FlashEngram, FlashNgramHashState
@@ -489,6 +583,7 @@ class HYV4FlashModel(HYV4ModelWithFactories):
         return loaded
 
     def verify_loaded_parts(self) -> None:
+        self._prepare_fused_ihc_weights()
         for layer_id in self.config.engram_layer_ids or ():
             prefix = f"layers.{layer_id - 1}.engram_layer."
             required = {
@@ -522,6 +617,15 @@ class HYV4FlashModel(HYV4ModelWithFactories):
                 expected = set(range(len(module.output_sizes)))
             if parts != expected:
                 raise ValueError(f"Incomplete Flash checkpoint shards: {name}")
+
+    def _prepare_fused_ihc_weights(self) -> None:
+        for layer in getattr(self, "layers", ()):
+            for owner_name in ("hc_attn_layer", "hc_mlp_layer"):
+                owner = getattr(layer, owner_name, None)
+                hc_pre = getattr(owner, "hc_pre", None)
+                prepare = getattr(hc_pre, "prepare_fused_weights", None)
+                if callable(prepare):
+                    prepare()
 
 
 class HYV4FlashForCausalLM(HYV4ForCausalLMWithFactories):

@@ -1,0 +1,13 @@
+{
+  "hcu_vllm_das/hy4_swa_workspace.py": "c0ccec5d017306ffc4c298f4c6a46939df639cea1655aeb520ef1cd221058179",
+  "hcu_vllm_das/models/hy_v4_flash/attention.py": "3e7c9bcb91fe7b27797bc5fce601c9b616c57d1a1c62bbc9777a3464ef15b731",
+  "hcu_vllm_das/models/hy_v4_flash/fullgraph_runner.py": "bf99106541bb725a85ce9d4157aab50192d53613ca33982c2c44d5dcb1eb8b17",
+  "hcu_vllm_das/models/hy_v4_flash/fused_swa.py": "d7f7227c624c9d44a956ff74189e3473467f4c4b6d88c72547a348622f70219a",
+  "hcu_vllm_das/models/hy_v4_flash/indexpool_triton.py": "048b6723feedb39483e1078fb4663b2d8314d5b5ec6329197a28e94f600a0131",
+  "hcu_vllm_das/models/hy_v4_flash/ipc_scheduler.py": "1f70ef38584d7f26c461a9e995f586cf5291b94792e2812b0a9e421d477d62ac",
+  "hcu_vllm_das/models/hy_v4_flash/mla_caller_out.py": "f348435315db7c236798869adba86e5e6047977340b7d5c492f92d417d8e6985",
+  "hcu_vllm_das/models/hy_v4_flash/mqa_rank_top511.py": "8592d300f0e6ac5b24e850528306e3a68cbed109f9dc536ae01ef24b5bb45e0c",
+  "hcu_vllm_das/models/hy_v4_flash/pcp4_profile_runner.py": "648d662a83b5789241943ba3f823d8410946bd0871d0a1ed3083415146b2505d",
+  "hcu_vllm_das/models/hy_v4_flash/swa.py": "a676f0db62e379bc5251be9cf2e39c93ad2ef2f14da8a3656467cda9acab7278",
+  "hcu_vllm_das/models/hy_v4_flash/top511_single.py": "8dc63c0c7dc16d9989e12da1c67a2e2725888e1c0c6ce3bc235ea14aa464250d"
+}

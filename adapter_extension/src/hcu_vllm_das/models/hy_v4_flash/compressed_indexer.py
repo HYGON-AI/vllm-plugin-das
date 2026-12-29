@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Flash coarse-only gated IndexPool with bounded paged FP8 scoring."""
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -38,8 +40,10 @@ from .indexpool_ops import (
 )
 from .indexpool_prepare import prepare_pool_groups, prepare_query_metadata, write_tails
 from .fullgraph_banks import scoring_max_seq_len
+from .pcp_index_step import begin as begin_index_step, resolve_order
+from .indexpool_dynamic_gate import dynamic_indexpool_topology
 from .indexpool_deepgemm import report_deepgemm, resolve_deepgemm, score_deepgemm
-from .indexpool_scored_prefix import resolve_scored_prefix, score_prefix
+from .indexpool_select_into import resolve_select_into
 from .long_prefill_mqa_lightop import (
     LIGHTOP_QUERY_CHUNK, resolve_lightop_scorer, use_lightop_scorer,
 )
@@ -56,15 +60,13 @@ def _check_dynamic_indexpool(config):
     opts = getattr(config, "additional_config", None) or {}
     if not opts.get("hyv4_flash_dynamic_indexpool", False):
         return
-    p = config.parallel_config
-    if (opts["hyv4_flash_dynamic_indexpool"] is not True
-            or opts.get("hy4_flash_supernode16") is not True
-            or not is_hcu_platform() or not p.enable_expert_parallel
-            or p.prefill_context_parallel_size != 16
-            or (p.tensor_parallel_size, p.data_parallel_size,
-                p.pipeline_parallel_size, p.decode_context_parallel_size) != (1, 1, 1, 1)
-            or getattr(config.kv_transfer_config, "kv_role", None) != "kv_producer"):
-        raise ValueError("Dynamic IndexPool requires the HCU PCP16/EP16 producer")
+    topology = dynamic_indexpool_topology(
+        config,
+        ep8_opt_in=os.environ.get("HCU_HY4_FLASH_DYNAMIC_INDEXPOOL_EP8") == "1",
+    )
+    if not is_hcu_platform() or topology is None:
+        raise ValueError("Dynamic IndexPool requires an opted-in HCU "
+                         "PCP16/EP16 or PCP8/EP8 producer")
     from hcu_adapter.kernels._paged_mqa_mask_triton import _owned_logits_mask
     from hcu_adapter.kernels.indexer_topk_lightop import (
         _indexpool_top511_output, _topk_live_scores,
@@ -79,7 +81,8 @@ def _check_dynamic_indexpool(config):
                 or not dynamic.issubset(kernel.do_not_specialize_on_alignment or ())
                 or any(kernel.arg_names[i] in dynamic for i in kernel.constexprs)):
             raise RuntimeError("IndexPool runtime scalar kernels missing in P worker")
-    logger.info_once("Flash P16 IndexPool runtime width and row strides verified")
+    logger.info_once("Flash %s IndexPool runtime width and row strides verified",
+                     topology.upper())
 
 
 class FlashCompressedIndexer(nn.Module):
@@ -136,8 +139,9 @@ class FlashCompressedIndexer(nn.Module):
         )
         self.num_sms = num_compute_units()
         self.varlen = self.use_mx_scales
+        self._index_order = resolve_order(vllm_config, config.layer_types, prefix)
         self._dg_mqa = resolve_deepgemm(vllm_config, self)
-        self._prefix_scorer = resolve_scored_prefix(vllm_config, self)
+        self._dg_select_into = resolve_select_into() if self._dg_mqa is not None else None
         self._lightop_prefill_scorer = (
             resolve_lightop_scorer(vllm_config, self.num_heads, self.ratio)
             if is_hcu_platform() and not self.use_mx_scales else None
@@ -170,14 +174,23 @@ class FlashCompressedIndexer(nn.Module):
         ).bfloat16()
         cache, tail = self.k_cache.kv_cache, self.tail_cache.kv_cache
         write_km, write_tm = km.write_metadata or km, tm.write_metadata or tm
+        step = None
         cache_keys, cache_positions = keys, positions
         if km.pcp is not None:
             from vllm.v1.attention.ops.pcp import pcp_causal_gather
 
             cache_keys = pcp_causal_gather(keys, km.pcp)
-            cache_positions = pcp_causal_gather(
-                positions.movedim(-1, 0), km.pcp
-            ).movedim(0, -1)
+            if (self._index_order is not None
+                    and context.cudagraph_runtime_mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE)
+                    and not torch.cuda.is_current_stream_capturing()):
+                step = begin_index_step(context, self._index_order, positions, km.pcp,
+                                        torch.cuda.current_stream(positions.device).cuda_stream,
+                                        pcp_causal_gather)
+                cache_positions = step.positions
+            else:
+                cache_positions = pcp_causal_gather(
+                    positions.movedim(-1, 0), km.pcp
+                ).movedim(0, -1)
         (
             raw,
             group_positions,
@@ -216,9 +229,12 @@ class FlashCompressedIndexer(nn.Module):
         )
         if tokens == 0:
             return output
-        owner, logical, upper, live = prepare_query_metadata(
-            km.query_start_loc, km.seq_lens, tokens, self.ratio
-        )
+        if step is not None:
+            owner, logical, upper, live = step.query(prepare_query_metadata, km, self.ratio)
+        else:
+            owner, logical, upper, live = prepare_query_metadata(
+                km.query_start_loc, km.seq_lens, tokens, self.ratio
+            )
         # With no group pruning the sorted group expansion is exactly the
         # causal range [0, position]. Keep ALL cache writes above this branch:
         # a later decode can cross the boundary and need the scoring path.
@@ -259,7 +275,8 @@ class FlashCompressedIndexer(nn.Module):
             selected, calls = score_deepgemm(
                 self._dg_mqa, quant_q.reshape(tokens, 1, self.num_heads, 128),
                 cache, weights.contiguous(), km.block_table, owner, upper, width,
-                self.logits_budget // width, select_groups,
+                self.logits_budget // width, select_groups, step=step,
+                select_into=self._dg_select_into,
             )
             if calls:
                 report_deepgemm(cache.stride(0), tokens, width)
@@ -298,18 +315,6 @@ class FlashCompressedIndexer(nn.Module):
             aiter_scorer, get_forward_context().cudagraph_runtime_mode, cache,
             km.block_table, tokens, width,
         )
-        if (self._prefix_scorer is not None and not use_aiter and not use_lightop
-                and km.pcp is not None and km.block_table.shape[0] == km.seq_lens.numel()
-                and context.cudagraph_runtime_mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE)):
-            selected = score_prefix(
-                self._prefix_scorer, quant_q, cache, weights, km.block_table,
-                owner, upper, width, chunk,
-            )
-            if selected is not None:
-                logger.info_once("Flash P16 IndexPool prefix selector=%s stride=%d",
-                                 self._prefix_scorer[0], cache.stride(0))
-                output[:tokens].copy_(expand_groups(selected, logical, self.ratio, active=live))
-                return output
         if not use_aiter and tokens >= 2048:
             logger.debug_once(
                 "Flash AITER prefill not admitted: mode=%s tokens=%d width=%d stride=%s available=%s",

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in offline, fixed-size HY4 Flash EP16 placement and calibration.
+"""Opt-in offline HY4 Flash EP8/EP16 placement and calibration.
 
 Keep 512 physical slots, not a replica map. One immutable map per role.
 Calibration records input routes on each worker before expert dispatch.
@@ -25,9 +25,8 @@ def _validate_scope(cfg, options):
     if role not in ('p', 'd'):
         raise ValueError('Flash static EPLB requires role p or d')
     additional = cfg.additional_config
-    if (additional.get('hy4_flash_supernode16') is not True
-            or additional.get('hcu_static_eplb') is not None):
-        raise ValueError('Flash placement requires isolated supernode16 configuration')
+    if additional.get('hcu_static_eplb') is not None:
+        raise ValueError('Flash placement cannot be combined with core static EPLB')
     p = cfg.parallel_config
     model = cfg.model_config.hf_text_config
     logical = getattr(model, 'n_routed_experts', getattr(model, 'num_experts', None))
@@ -40,20 +39,29 @@ def _validate_scope(cfg, options):
             or getattr(p, 'enable_elastic_ep', False)
             or str(p.expert_placement_strategy).split('.')[-1].lower() != 'linear'
             or p.tensor_parallel_size != 1 or p.pipeline_parallel_size != 1):
-        raise ValueError('Offline Flash placement requires linear W4A8 EP16 without EP filtering or replicas')
+        raise ValueError('Offline Flash placement requires linear W4A8 EP without EP filtering or replicas')
     if role == 'p':
-        target = (16, 1, 'deepep_high_throughput', 'deep_gemm_mega_moe', 'kv_producer')
+        ep_size = p.prefill_context_parallel_size
+        from .indexpool_dynamic_gate import ep4_producer
+        if ((ep_size not in (8, 16) and not ep4_producer(cfg))
+                or (additional.get('hy4_flash_supernode16') is True) != (ep_size == 16)):
+            raise ValueError('Flash P placement requires PCP4/EP4, PCP8/EP8 or supernode PCP16/EP16')
+        target = (ep_size, 1, 'deepep_high_throughput', 'deep_gemm_mega_moe', 'kv_producer')
     else:
+        ep_size = EP
+        if additional.get('hy4_flash_supernode16') is not True:
+            raise ValueError('Flash D placement requires the supernode16 configuration')
         target = (1, 16, 'deepep_low_latency', 'deep_gemm', 'kv_consumer')
     actual = (p.prefill_context_parallel_size, p.data_parallel_size,
               p.all2all_backend, cfg.kernel_config.moe_backend,
               getattr(cfg.kv_transfer_config, 'kv_role', None))
     if actual != target:
         raise ValueError(f'Flash static placement does not match {role}: {actual!r}')
+    return ep_size
 
 
 @lru_cache(maxsize=4)
-def _read_map(path, sha256, role):
+def _read_map(path, sha256, role, ep_size=EP):
     data = Path(path).read_bytes()
     if hashlib.sha256(data).hexdigest() != sha256:
         raise ValueError('Flash placement SHA256 mismatch')
@@ -62,7 +70,7 @@ def _read_map(path, sha256, role):
             or doc.get('model_type') != 'hy_v4_flash'
             or doc.get('num_logical_experts') != EXPERTS
             or type(doc.get('num_redundant_experts')) is not int
-            or doc['num_redundant_experts'] != 0 or doc.get('ep_size') != EP
+            or doc['num_redundant_experts'] != 0 or doc.get('ep_size') != ep_size
             or doc.get('layer_indices') != list(LAYERS)):
         raise ValueError('Flash map must match role, model, 41 target layers and 512 slots')
     rows = doc.get('physical_to_logical_map')
@@ -85,7 +93,7 @@ def _options(cfg):
     if KEY not in extra:
         return None
     options = extra[KEY]
-    _validate_scope(cfg, options)
+    ep_size = _validate_scope(cfg, options)
     if set(options) == {'role', 'record_dir'}:
         folder = Path(options['record_dir'])
         if not folder.is_absolute() or not folder.is_dir():
@@ -93,7 +101,7 @@ def _options(cfg):
     elif set(options) == {'role', 'expert_map_path', 'sha256'}:
         if not Path(options['expert_map_path']).is_absolute():
             raise ValueError('Flash map must use an absolute path')
-        _read_map(options['expert_map_path'], options['sha256'], options['role'])
+        _read_map(options['expert_map_path'], options['sha256'], options['role'], ep_size)
     else:
         raise ValueError('Supply exactly one Flash placement or calibration configuration')
     return options
@@ -105,7 +113,8 @@ def placement_for(cfg, layer_index):
         return None
     if layer_index not in LAYERS:
         raise ValueError(f'Unexpected Flash MoE layer {layer_index}')
-    return _read_map(options['expert_map_path'], options['sha256'], options['role'])[layer_index]
+    ep_size = _validate_scope(cfg, options)
+    return _read_map(options['expert_map_path'], options['sha256'], options['role'], ep_size)[layer_index]
 
 
 def recording_for(cfg):
@@ -185,8 +194,9 @@ def get_counter(cfg, layer_index, device):
     if not options or 'record_dir' not in options:
         raise ValueError('Flash calibration was not requested')
     group = get_ep_group()
-    if group.world_size != EP:
-        raise ValueError('Expected one EP16 group')
+    ep_size = _validate_scope(cfg, options)
+    if group.world_size != ep_size:
+        raise ValueError(f'Expected one EP{ep_size} group')
     rank = group.rank_in_group
     if _session is None:
         _session = _Session(options, device, rank)

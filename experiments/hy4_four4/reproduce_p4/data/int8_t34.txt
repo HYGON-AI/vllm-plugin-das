@@ -1,0 +1,36 @@
+Git Version: 4a0cab8a-dirty
+transA,transB,grouped_gemm,batch_count,m,n,k,alpha,lda,stride_a,beta,ldb,stride_b,ldc,stride_c,ldd,stride_d,a_type,b_type,c_type,d_type,compute_type,scaleA,scaleB,scaleC,scaleD,amaxD,activation_type,bias_vector,bias_type,rotating_buffer,hipblaslt-Gflops,us,solution_index,gcnArchName,CUs
+T,N,0,1,3072,9392,3072,1,3072,9437184,0,3072,28852224,3072,28852224,3072,28852224,i8_r,i8_r,i32_r,bf16_r,i32_r,2,2,0,0,0,none,0,f32_r,0,0,0,27208,gfx938:sramecc+:xnack-,64
+Git Version: 4a0cab8a-dirty
+transA,transB,grouped_gemm,batch_count,m,n,k,alpha,lda,stride_a,beta,ldb,stride_b,ldc,stride_c,ldd,stride_d,a_type,b_type,c_type,d_type,compute_type,scaleA,scaleB,scaleC,scaleD,amaxD,activation_type,bias_vector,bias_type,rotating_buffer,hipblaslt-Gflops,us,solution_index,gcnArchName,CUs
+T,N,0,1,16384,9392,1024,1,1024,16777216,0,1024,9617408,16384,153878528,16384,153878528,i8_r,i8_r,i32_r,bf16_r,i32_r,2,2,0,0,0,none,0,f32_r,0,0,0,27200,gfx938:sramecc+:xnack-,64
+Git Version: 4a0cab8a-dirty
+transA,transB,grouped_gemm,batch_count,m,n,k,alpha,lda,stride_a,beta,ldb,stride_b,ldc,stride_c,ldd,stride_d,a_type,b_type,c_type,d_type,compute_type,scaleA,scaleB,scaleC,scaleD,amaxD,activation_type,bias_vector,bias_type,rotating_buffer,hipblaslt-Gflops,us,solution_index,gcnArchName,CUs
+T,N,0,1,8192,9392,3072,1,3072,25165824,0,3072,28852224,8192,76939264,8192,76939264,i8_r,i8_r,i32_r,bf16_r,i32_r,2,2,0,0,0,none,0,f32_r,0,0,0,27208,gfx938:sramecc+:xnack-,64
+Git Version: 4a0cab8a-dirty
+transA,transB,grouped_gemm,batch_count,m,n,k,alpha,lda,stride_a,beta,ldb,stride_b,ldc,stride_c,ldd,stride_d,a_type,b_type,c_type,d_type,compute_type,scaleA,scaleB,scaleC,scaleD,amaxD,activation_type,bias_vector,bias_type,rotating_buffer,hipblaslt-Gflops,us,solution_index,gcnArchName,CUs
+T,N,0,1,3072,9392,8192,1,8192,25165824,0,8192,76939264,3072,28852224,3072,28852224,i8_r,i8_r,i32_r,bf16_r,i32_r,2,2,0,0,0,none,0,f32_r,0,0,0,27200,gfx938:sramecc+:xnack-,64
+Git Version: 4a0cab8a-dirty
+transA,transB,grouped_gemm,batch_count,m,n,k,alpha,lda,stride_a,beta,ldb,stride_b,ldc,stride_c,ldd,stride_d,a_type,b_type,c_type,d_type,compute_type,scaleA,scaleB,scaleC,scaleD,amaxD,activation_type,bias_vector,bias_type,rotating_buffer,hipblaslt-Gflops,us,solution_index,gcnArchName,CUs
+T,N,0,1,3072,9408,3072,1,3072,9437184,0,3072,28901376,3072,28901376,3072,28901376,i8_r,i8_r,i32_r,bf16_r,i32_r,2,2,0,0,0,none,0,f32_r,0,0,0,27208,gfx938:sramecc+:xnack-,64
+Git Version: 4a0cab8a-dirty
+transA,transB,grouped_gemm,batch_count,m,n,k,alpha,lda,stride_a,beta,ldb,stride_b,ldc,stride_c,ldd,stride_d,a_type,b_type,c_type,d_type,compute_type,scaleA,scaleB,scaleC,scaleD,amaxD,activation_type,bias_vector,bias_type,rotating_buffer,hipblaslt-Gflops,us,solution_index,gcnArchName,CUs
+T,N,0,1,16384,9408,1024,1,1024,16777216,0,1024,9633792,16384,154140672,16384,154140672,i8_r,i8_r,i32_r,bf16_r,i32_r,2,2,0,0,0,none,0,f32_r,0,0,0,27200,gfx938:sramecc+:xnack-,64
+Git Version: 4a0cab8a-dirty
+transA,transB,grouped_gemm,batch_count,m,n,k,alpha,lda,stride_a,beta,ldb,stride_b,ldc,stride_c,ldd,stride_d,a_type,b_type,c_type,d_type,compute_type,scaleA,scaleB,scaleC,scaleD,amaxD,activation_type,bias_vector,bias_type,rotating_buffer,hipblaslt-Gflops,us,solution_index,gcnArchName,CUs
+T,N,0,1,8192,9408,3072,1,3072,25165824,0,3072,28901376,8192,77070336,8192,77070336,i8_r,i8_r,i32_r,bf16_r,i32_r,2,2,0,0,0,none,0,f32_r,0,0,0,27208,gfx938:sramecc+:xnack-,64
+Git Version: 4a0cab8a-dirty
+transA,transB,grouped_gemm,batch_count,m,n,k,alpha,lda,stride_a,beta,ldb,stride_b,ldc,stride_c,ldd,stride_d,a_type,b_type,c_type,d_type,compute_type,scaleA,scaleB,scaleC,scaleD,amaxD,activation_type,bias_vector,bias_type,rotating_buffer,hipblaslt-Gflops,us,solution_index,gcnArchName,CUs
+T,N,0,1,3072,9408,8192,1,8192,25165824,0,8192,77070336,3072,28901376,3072,28901376,i8_r,i8_r,i32_r,bf16_r,i32_r,2,2,0,0,0,none,0,f32_r,0,0,0,27200,gfx938:sramecc+:xnack-,64
+Git Version: 4a0cab8a-dirty
+transA,transB,grouped_gemm,batch_count,m,n,k,alpha,lda,stride_a,beta,ldb,stride_b,ldc,stride_c,ldd,stride_d,a_type,b_type,c_type,d_type,compute_type,scaleA,scaleB,scaleC,scaleD,amaxD,activation_type,bias_vector,bias_type,rotating_buffer,hipblaslt-Gflops,us,solution_index,gcnArchName,CUs
+T,N,0,1,16384,10212,1024,1,1024,16777216,0,1024,10457088,16384,167313408,16384,167313408,i8_r,i8_r,i32_r,bf16_r,i32_r,2,2,0,0,0,none,0,f32_r,0,0,0,27200,gfx938:sramecc+:xnack-,64
+Git Version: 4a0cab8a-dirty
+transA,transB,grouped_gemm,batch_count,m,n,k,alpha,lda,stride_a,beta,ldb,stride_b,ldc,stride_c,ldd,stride_d,a_type,b_type,c_type,d_type,compute_type,scaleA,scaleB,scaleC,scaleD,amaxD,activation_type,bias_vector,bias_type,rotating_buffer,hipblaslt-Gflops,us,solution_index,gcnArchName,CUs
+T,N,0,1,16384,10214,1024,1,1024,16777216,0,1024,10459136,16384,167346176,16384,167346176,i8_r,i8_r,i32_r,bf16_r,i32_r,2,2,0,0,0,none,0,f32_r,0,0,0,27200,gfx938:sramecc+:xnack-,64
+Git Version: 4a0cab8a-dirty
+transA,transB,grouped_gemm,batch_count,m,n,k,alpha,lda,stride_a,beta,ldb,stride_b,ldc,stride_c,ldd,stride_d,a_type,b_type,c_type,d_type,compute_type,scaleA,scaleB,scaleC,scaleD,amaxD,activation_type,bias_vector,bias_type,rotating_buffer,hipblaslt-Gflops,us,solution_index,gcnArchName,CUs
+T,N,0,1,16384,10158,1024,1,1024,16777216,0,1024,10401792,16384,166428672,16384,166428672,i8_r,i8_r,i32_r,bf16_r,i32_r,2,2,0,0,0,none,0,f32_r,0,0,0,27200,gfx938:sramecc+:xnack-,64
+Git Version: 4a0cab8a-dirty
+transA,transB,grouped_gemm,batch_count,m,n,k,alpha,lda,stride_a,beta,ldb,stride_b,ldc,stride_c,ldd,stride_d,a_type,b_type,c_type,d_type,compute_type,scaleA,scaleB,scaleC,scaleD,amaxD,activation_type,bias_vector,bias_type,rotating_buffer,hipblaslt-Gflops,us,solution_index,gcnArchName,CUs
+T,N,0,1,16384,10164,1024,1,1024,16777216,0,1024,10407936,16384,166526976,16384,166526976,i8_r,i8_r,i32_r,bf16_r,i32_r,2,2,0,0,0,none,0,f32_r,0,0,0,27200,gfx938:sramecc+:xnack-,64

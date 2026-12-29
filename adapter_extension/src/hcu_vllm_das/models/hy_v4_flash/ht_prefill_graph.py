@@ -51,6 +51,44 @@ def validate_config(config, *, require_splitting=False, breakable=False):
     # 40960 tokens plus rounding for 1024 requests need at most 4608 rows/rank.
     if large_budget and supernode and backend == MEGAMOE_BACKEND:
         token_limit = 40960
+    if os.environ.get('HCU_HY4_FLASH_PCP4_MAX_LOCAL_BUDGET') == '1':
+        from ...dsv41.profile_worker import local_token_bound
+        from .indexpool_dynamic_gate import ep4_producer
+
+        schedule = config.scheduler_config
+        # The qualified EP4 baseline admits 10240 rows, INCLUDING
+        # PCP's two mirrored chunks and per-request rounding. A raw40960
+        # budget with16 requests would require10272 rows and is unsafe.
+        if (not (large_budget and pcp and backend == MEGAMOE_BACKEND
+                 and ep4_producer(config))
+                or schedule.max_num_seqs != 16
+                or schedule.max_num_batched_tokens != 40832
+                or schedule.max_num_scheduled_tokens != 40832
+                or schedule.async_scheduling is not False
+                or max(compilation.cudagraph_capture_sizes or (0,)) > 10240
+                or local_token_bound(40832, 16, 4) != 10240):
+            raise ValueError('Flash PCP4 maximum-local-budget experiment requires '
+                             'synchronous EP4 MegaMoE, 40832/40832 tokens, '
+                             '16 sequences and at most10240 local rows')
+        token_limit = 40832
+    if os.environ.get('HCU_HY4_FLASH_PCP4_64K_BUDGET') == '1':
+        from ...dsv41.profile_worker import local_token_bound
+        from .indexpool_dynamic_gate import ep4_producer
+
+        schedule = config.scheduler_config
+        # Subtract the worst-case mirrored-chunk padding before selecting a
+        # power-of-two per-rank workspace. Provider MLS g00880b supports this
+        # capacity; GPU memory fit and throughput still need qualification.
+        if (not (large_budget and pcp and backend == MEGAMOE_BACKEND and ep4_producer(config))
+                or os.environ.get('HCU_HY4_FLASH_PCP4_MAX_LOCAL_BUDGET') == '1'
+                or schedule.max_num_seqs != 16 or schedule.async_scheduling is not False
+                or schedule.max_num_batched_tokens != 65408
+                or schedule.max_num_scheduled_tokens != 65408
+                or max(compilation.cudagraph_capture_sizes or (0,)) > 16384
+                or local_token_bound(65408, 16, 4) != 16384):
+            raise ValueError('Flash PCP4 64K experiment requires synchronous MegaMoE, '
+                             '65408/65408 tokens,16 sequences and<=16384 local rows')
+        token_limit = 65408
     # P-only experiment. Protect the existing IPC/Engram ceiling even at
     # worst-case two-chunk PCP rounding. Do not expand admission on DP or D.
     if os.environ.get('HCU_HY4_FLASH_PCP16_65K') == '1':
@@ -68,6 +106,12 @@ def validate_config(config, *, require_splitting=False, breakable=False):
             raise ValueError('Flash PCP16 65K requires synchronous MegaMoE P16, '
                              'Engram EP16, 65536/65536 tokens and 256 sequences')
         token_limit = 65536
+    eager_diagnostic = (
+        os.environ.get("HCU_FLASH_PCP_EAGER_DIAGNOSTIC") == "1"
+        and pcp and model.enforce_eager is True
+        and compilation.mode.name == "NONE"
+        and compilation.cudagraph_mode.name == "NONE"
+    )
     connector_module = 'hcu_vllm_das.hy4_pcp_mooncake' if pcp else None
     topologies = ((1, 1, 1),) if pcp else ((2, 2, 2), (2, 4, 4))
     dimensions = (p.tensor_parallel_size, p.data_parallel_size, p.data_parallel_size_local)
@@ -88,7 +132,7 @@ def validate_config(config, *, require_splitting=False, breakable=False):
             or p.eplb_config.num_redundant_experts != 0
             or getattr(model.hf_text_config, 'flash_deepep_native1536', False)
             or any(additional.get(name, False) for name in ('hy4_flash_tp_dp', 'hy4_flash_pp'))
-            or model.enforce_eager is not False or not config.use_v2_model_runner
+            or (not eager_diagnostic and model.enforce_eager is not False) or not config.use_v2_model_runner
             or model.hf_text_config.model_type != 'hy_v4_flash' or model.quantization != 'compressed-tensors'
             or model.multimodal_config is None or model.multimodal_config.language_model_only is not True
             or config.kernel_config.moe_backend != backend
@@ -98,8 +142,8 @@ def validate_config(config, *, require_splitting=False, breakable=False):
             or any(type(getattr(config.scheduler_config, name)) is not int
                    or not 1 <= getattr(config.scheduler_config, name) <= token_limit for name in (
                        'max_num_batched_tokens', 'max_num_scheduled_tokens'))
-            or breakable or compilation.mode.name != 'VLLM_COMPILE'
-            or compilation.cudagraph_mode.name != 'PIECEWISE' or compilation.cudagraph_mm_encoder
+            or breakable or (not eager_diagnostic and compilation.mode.name != 'VLLM_COMPILE')
+            or (not eager_diagnostic and compilation.cudagraph_mode.name != 'PIECEWISE') or compilation.cudagraph_mm_encoder
             or compilation.use_inductor_graph_partition or compilation.pass_config.fuse_attn_quant
             or getattr(compilation.pass_config, 'enable_sp', False)
             or not priority.rms_norm or priority.rms_norm[0] != 'native'
@@ -108,6 +152,8 @@ def validate_config(config, *, require_splitting=False, breakable=False):
                          'TP2DP2EP4/TP2DP4EP8 or separately opted-in PCP8EP8/PCP16EP16 producer '
                          'with PIECEWISE, APC, native norms and bounded W4A8, '
                          'without DFly/HiSparse/PP/SP/DBO')
+    if eager_diagnostic:
+        return
     splitting = compilation.splitting_ops
     if splitting is not None and (not isinstance(splitting, list) or not splitting):
         raise ValueError('Flash HT Graph requires native nonempty attention splitting')
@@ -146,6 +192,9 @@ def _check_split_abi(function):
 
 
 def prepare_splitting(compilation, backend, dp_size, original):
+    if (os.environ.get('HCU_FLASH_PCP_EAGER_DIAGNOSTIC') == '1'
+            and compilation.mode.name == compilation.cudagraph_mode.name == 'NONE'):
+        return False
     if os.environ.get(FLAG) != '1' or backend != 'deepep_high_throughput':
         return False
     with _lock:

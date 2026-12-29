@@ -21,7 +21,8 @@ def validate_topology(config):
     p, model = config.parallel_config, config.model_config
     hf = model.hf_text_config
     from .supernode16 import enabled as supernode_enabled
-    pcp_size = 16 if supernode_enabled(config) else 8
+    from .indexpool_dynamic_gate import ep4_producer
+    pcp_size = 16 if supernode_enabled(config) else (4 if ep4_producer(config) else 8)
     dimensions = (p.tensor_parallel_size, p.prefill_context_parallel_size,
                   p.data_parallel_size, p.data_parallel_size_local,
                   p.pipeline_parallel_size, p.decode_context_parallel_size)

@@ -1,0 +1,7 @@
+{
+  "hcu_vllm_das/models/hy_v4_flash/dsa_shared.py": "7c1ec1016fb1df8c684dc9dcc36ef0703518113b3ee2193a6d10c7b864895199",
+  "hcu_vllm_das/models/hy_v4_flash/ipc_scheduler.py": "932c5910c203fe9fb4f96c6e7a9d2308a04de4c33d61183931024a06dc6037a2",
+  "hcu_vllm_das/models/hy_v4_flash/packed_ids.py": "9803cf4301c6c119813c772485e8e374bb074cc8f2f5186c86581df5af792bc9",
+  "hcu_vllm_das/models/hy_v4_flash/sigmoid_gate.py": "85fad8548153a2835cd5872554f02d77b331e6ebeea319137af57a6719ad76b5",
+  "hcu_vllm_das/models/hy_v4_flash/sparse_backend.py": "5356d645476880d0a6f76323b736c3bcaffb55fbb3164ec65e4bb394161cc215"
+}

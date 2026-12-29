@@ -66,6 +66,58 @@ class MiniMax31HipBlasLtInt8Kernel(TritonInt8ScaledMMLinearKernel):
                                     quantizer="vllm.scaled_int8_quant")
         return out.view(*x.shape[:-1], n)
 
+    def apply_weights_into(self,layer,x,out,bias=None):
+        """Write the INT8 linear result directly into ``out``.
+
+        This is the same hipBLASLt descriptor and algorithm query as
+        :meth:`apply_weights`, but targets the caller-owned BF16 buffer via
+        LightOp's out-buffer op.  It removes the temporary output allocation
+        and the DtoD copy used by the overlapped gate path.  Return ``False``
+        for any shape/ABI outside the qualified gate case so the caller can
+        fall back to the original path.
+        """
+        if bias is not None:
+            return False
+        w,ws,ins,izp,azp=self._get_layer_params(layer)
+        if ins is not None or izp is not None or azp is not None:
+            return False
+        if (x.ndim!=2 or x.dtype!=torch.bfloat16 or not x.is_cuda
+                or out.dtype!=x.dtype or out.device!=x.device
+                or not out.is_contiguous()):
+            return False
+        k,n=w.shape if w.ndim==2 else (0,0)
+        if (w.dtype!=torch.int8 or w.stride()!=(1,k) or x.shape[-1]!=k
+                or k%16 or n%16 or k<=0 or n<=0):
+            return False
+        if (ws.dtype!=torch.float32 or ws.shape!=(n,1) or not ws.is_contiguous()
+                or w.device!=x.device or ws.device!=x.device):
+            return False
+        m=x.shape[0]
+        if out.shape!=(m,n):
+            return False
+        if m==0:
+            return True
+        if max(m,k,n,m*k,m*n,k*n)>=2**31:
+            return False
+        flat=x.contiguous()
+        q,qs,zp=ops.scaled_int8_quant(flat,None,None,symmetric=True)
+        if zp is not None:
+            raise RuntimeError("unexpected vLLM dynamic symmetric INT8 quant zero point")
+        # Import registers the out-buffer custom op on the same LightOp
+        # library as the channelwise entry point.
+        from lightop._lmslim_native.quantize import quant_ops as _quant_ops  # noqa: F401
+        b=w.t()
+        if not b.is_contiguous() or b.data_ptr()!=w.data_ptr():
+            raise RuntimeError("hipBLASLt weight view unexpectedly copied")
+        torch.ops.lmslim.blaslt_w8a8_bf16_gemm(
+            b,q,ws,qs,out,m,n,k,1,"TN",None)
+        self._log("native_out",api="torch.ops.lmslim.blaslt_w8a8_bf16_gemm",
+                  source="lightop._lmslim_native.quantize.quant_ops",
+                  m=m,n=n,k=k,weight_stride=list(w.stride()),zero_copy_weight_view=True,
+                  quantizer="vllm.scaled_int8_quant",bias=False,
+                  tuning_override=os.environ.get("HIPBLASLT_TUNING_OVERRIDE_FILE"))
+        return True
+
     def supports_prequantized_qkv(self, layer, device):
         w, ws, ins, izp, azp = self._get_layer_params(layer)
         return (

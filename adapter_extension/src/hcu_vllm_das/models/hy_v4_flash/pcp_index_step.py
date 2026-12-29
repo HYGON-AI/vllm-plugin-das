@@ -4,6 +4,8 @@ import os
 import re
 
 import torch
+from .indexpool_dynamic_gate import small_producer
+from .indexpool_dynamic_gate import native_ep2_producer
 
 
 _KEY = "hcu_hy4_pcp_index_step"
@@ -19,8 +21,10 @@ def resolve_order(cfg, layer_types, prefix):
     layer = re.search(r"(?:^|\.)layers\.(\d+)\.self_attn\.indexer$", prefix)
     if not (os.environ["HY4_P_INDEX_STEP"] == "1"
             and opts.get("hyv4_flash_dynamic_indexpool") is True
-            and opts.get("hy4_flash_supernode16") is True
-            and p.prefill_context_parallel_size == 16 and p.enable_expert_parallel
+            and ((opts.get("hy4_flash_supernode16") is True
+                  and p.prefill_context_parallel_size == 16)
+                 or small_producer(cfg) or native_ep2_producer(cfg))
+            and p.enable_expert_parallel
             and p.tensor_parallel_size == p.data_parallel_size == 1
             and p.pipeline_parallel_size == p.decode_context_parallel_size == 1
             and not getattr(p, "use_ubatching", False) and cfg.use_v2_model_runner
@@ -29,7 +33,8 @@ def resolve_order(cfg, layer_types, prefix):
             and cfg.cache_config.cache_dtype == "fp8_ds_mla"
             and len(layer_types) == 42 and len(layers) == 12
             and layer and int(layer[1]) in layers):
-        raise ValueError("IndexPool reuse requires the reviewed HY4-Flash P16 layer order")
+        raise ValueError("IndexPool reuse requires the reviewed HY4-Flash "
+                         "P16 or opted-in P8 layer order")
     return layers.index(int(layer[1])), len(layers)
 
 

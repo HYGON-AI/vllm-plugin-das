@@ -292,11 +292,21 @@ class FlashEmbedding(nn.Module):
         # Only storage is partitioned. The projection below consumes all heads.
         self.ep_head = ep_head
         if ep_head is not None:
-            if (self.tp_size != 1 or len(sizes) != 16 or not 0 <= ep_head < 16
+            if type(ep_head) is int:
+                first, stop = ep_head, ep_head + 1
+                valid = 0 <= first < 16
+            elif (type(ep_head) is tuple and len(ep_head) == 2
+                  and all(type(head) is int for head in ep_head)):
+                first, stop = ep_head
+                valid = stop - first in (2, 4) and first in range(0, 16, stop - first)
+            else:
+                first = stop = 0
+                valid = False
+            if (self.tp_size != 1 or len(sizes) != 16 or not valid
                     or dim != 96 or shared is not None or cpu_offload or dtype is not None):
-                raise ValueError("EP16 Engram requires 16 BF16 heads of width 96 and TP1")
-            self.vocab_start = sum(sizes[:ep_head])
-            self.vocab_end = self.vocab_start + sizes[ep_head]
+                raise ValueError("EP Engram requires one, two or four BF16 heads of width 96 and TP1")
+            self.vocab_start = sum(sizes[:first])
+            self.vocab_end = sum(sizes[:stop])
         self.num_embeddings = sum(sizes)
         self.n_hash_cols = len(sizes)
         self.dim = dim

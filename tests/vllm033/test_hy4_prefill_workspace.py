@@ -153,6 +153,52 @@ def test_collective_padding_decode_row_does_not_shift_prefill_ids():
     assert result.prefill.chunks[0].chunk_tot_seqlen == 85
 
 
+@pytest.mark.parametrize('ids,lengths,queries,capacity', [
+    ((7, 7), (79354, 84835), (189, 189), 440000),
+    ((7, 7, 9, 9, 11), (60, 85, 64, 90, 71), (2, 3, 1, 4, 2), 180),
+    ((7, 7), (85, 60), (0, 4), 90),
+])
+def test_direct_pure_prefill_matches_native_first(ids, lengths, queries, capacity):
+    from hcu_vllm_das.hy4_prefill_workspace import build_coalesced_pure_prefill
+
+    builder, common, native = case(ids, lengths, queries, capacity)
+    expected = coalesce(builder, common, native)
+    got = build_coalesced_pure_prefill(builder, common, NS(
+        num_decodes=0, num_decode_tokens=0, num_prefills=len(ids)))
+    assert got is not None and got.hcu_workspace_dedup
+    assert got.num_prefills == expected.num_prefills
+    assert got.num_prefill_tokens == expected.num_prefill_tokens
+    assert got.num_decodes == got.num_decode_tokens == 0 and got.decode is None
+    assert torch.equal(got.prefill.request_ids, expected.prefill.request_ids)
+    assert torch.equal(got.prefill.workspace_starts, expected.prefill.workspace_starts)
+    assert len(got.prefill.chunks) == len(expected.prefill.chunks)
+    for actual, want in zip(got.prefill.chunks, expected.prefill.chunks):
+        assert actual.tokens_slice == want.tokens_slice
+        assert actual.req_start_idx == want.req_start_idx
+        assert actual.chunk_tot_seqlen == want.chunk_tot_seqlen
+        for field in ('block_table', 'seq_lens', 'workspace_starts'):
+            assert torch.equal(getattr(actual, field), getattr(want, field))
+
+
+@pytest.mark.parametrize('mode', ['decode', 'collective_padding', 'unique', 'cache_resident'])
+def test_direct_declines_without_materializing_gpu_metadata(monkeypatch, mode):
+    from hcu_vllm_das import hy4_prefill_workspace as module
+
+    builder, common, _ = case()
+    metadata = NS(num_decodes=0, num_decode_tokens=0, num_prefills=2)
+    if mode == 'decode':
+        metadata.num_decodes = metadata.num_decode_tokens = 1
+    elif mode == 'collective_padding':
+        metadata.num_decodes = 1
+    elif mode == 'unique':
+        common.req_idx = np.array([7, 9])
+    else:
+        builder._hcu_workspace_l2_bytes = 0
+    monkeypatch.setattr(module, '_materialize_prefill',
+                        lambda *a: pytest.fail('declined plan allocated GPU metadata'))
+    assert module.build_coalesced_pure_prefill(builder, common, metadata) is None
+
+
 @pytest.mark.parametrize('disabled', [False, True])
 def test_attention_factory_default_and_kill_leave_native_owner(monkeypatch, disabled):
     from hcu_vllm_das import hy4_prefill_workspace as module
