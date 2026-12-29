@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Pinned PR #68296 DFly derivation for the v0.33 HCU plugin."""
+"""DFly and DFly2.1 derivation for Core v0.33, based on vLLM #68296 and #77374."""
 from copy import deepcopy
 from functools import partial
 from transformers import PreTrainedConfig
@@ -48,12 +48,26 @@ def _derive_dfly_config(
         or config.dfly_intermediate_size < 1
     ):
         raise ValueError("DFly intermediate size must be positive")
+    lc = getattr(target_config, "dfly_enable_logit_correction", False)
+    if type(lc) is not bool:
+        raise ValueError("dfly_enable_logit_correction must be boolean")
+    default_fusion = (
+        "fuse012" if getattr(target_config, "dfly_use_mtp_fuse012", False) is True
+        else "slot0"
+    )
     for name, default in (
         ("enable_ihc", False),
-        ("mtp_fusion", "slot0"),
+        ("mtp_fusion", default_fusion),
+        ("sample_from_anchor", False),
+        ("enable_logit_correction", lc),
+        ("logit_correction_rank", None),
+        ("logit_correction_intermediate_size", config.hidden_size),
+        ("logit_correction_num_slots", None),
+        ("enable_confidence_head", False),
+        ("confidence_head_with_lc", False),
         ("target_index_topk", config.index_topk),
         ("context_local_window", None),
-        ("enable_hidden_correction", True),
+        ("enable_hidden_correction", not lc),
         ("mlp_type", "dense"),
         ("intermediate_size", config.intermediate_size),
         ("attn_post_proj_norm", None),
@@ -72,8 +86,31 @@ def _derive_dfly_config(
         raise ValueError("DFly requires dense FFNs and dfly_enable_ihc=false")
     if getattr(target_config, "dfly_attn_causal", True) is not True:
         raise ValueError("DFly requires causal MLA attention")
-    if config.mtp_fusion != "slot0" or config.enable_hidden_correction is not True:
-        raise ValueError("DFly requires slot0 fusion and hidden correction")
+    if config.mtp_fusion not in ("slot0", "fuse012"):
+        raise ValueError("DFly requires slot0 or fuse012 fusion")
+    for field in ("enable_hidden_correction", "sample_from_anchor",
+                  "enable_confidence_head", "confidence_head_with_lc"):
+        if type(getattr(config, field)) is not bool:
+            raise ValueError(f"DFly {field} must be boolean")
+    if config.enable_hidden_correction == lc:
+        raise ValueError("DFly requires exactly one of hidden or logit correction")
+    if config.confidence_head_with_lc and not (lc and config.enable_confidence_head):
+        raise ValueError("A confidence head with LC requires logit correction")
+    config.dfly_enable_lm_head_fp32 = getattr(target_config, "dfly_enable_lm_head_fp32", None)
+    if config.dfly_enable_lm_head_fp32 is not None and type(config.dfly_enable_lm_head_fp32) is not bool:
+        raise ValueError("DFly enable_lm_head_fp32 must be boolean")
+    if getattr(target_config, "dfly_has_own_lm_head", False):
+        raise ValueError("HCU DFly requires a shared target LM head")
+    if lc:
+        if config.logit_correction_intermediate_size is None:
+            config.logit_correction_intermediate_size = config.hidden_size
+        for field in ("logit_correction_rank", "logit_correction_intermediate_size",
+                      "logit_correction_num_slots"):
+            value = getattr(config, field)
+            if value is None and field == "logit_correction_num_slots":
+                continue
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"DFly {field} must be positive")
     if type(config.mask_token_id) is not int or not (
         0 <= config.mask_token_id < config.vocab_size
     ):
@@ -90,7 +127,7 @@ def _derive_dfly_config(
         )
     ):
         raise ValueError("DFly needs positive target top-k and nonnegative window")
-    if (
+    if config.enable_hidden_correction and (
         type(config.hidden_correction_intermediate_size) is not int
         or config.hidden_correction_intermediate_size <= 0
     ):
@@ -107,6 +144,33 @@ def _derive_dfly_config(
     config.layer_types = ["deepseek_sparse_attention"] * num_layers
     config.indexer_types = ["full"] * num_layers
     return config
+
+
+def resolve_flash_width(target, requested):
+    """The slot scales bound the usable draft count even with anchor sampling."""
+    anchor = getattr(target, "dfly_sample_from_anchor", False)
+    if type(anchor) is not bool:
+        raise ValueError("DFly sample_from_anchor must be boolean")
+    slots = (getattr(target, "dfly_logit_correction_num_slots", None)
+             if getattr(target, "dfly_enable_logit_correction", False) else None)
+    if slots is not None and (type(slots) is not int or slots <= 0):
+        raise ValueError("DFly logit correction needs positive slot count")
+    block = getattr(target, "dfly_block_size", None)
+    if block is not None and (type(block) is not int or not 1 <= block - int(not anchor) <= 16):
+        raise ValueError("DFly block size must allow 1..16 draft tokens")
+    if requested is None:
+        if block is None:
+            raise ValueError("DFly needs num_speculative_tokens or dfly_block_size")
+        requested = block - int(not anchor)
+        if slots is not None:
+            requested = min(requested, slots)
+    if type(requested) is not int or not 1 <= requested <= 16:
+        raise ValueError("DFly requires 1..16 speculative tokens")
+    if slots is not None and requested > slots:
+        raise ValueError("DFly draft count exceeds checkpoint logit correction slots")
+    if block is not None and requested + int(not anchor) > block:
+        raise ValueError("DFly query count exceeds the checkpoint block size")
+    return requested
 
 
 def derive_flash_dfly_config(target_config):
@@ -196,23 +260,21 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
                     raise ValueError(f"HCU v0.33 DFly requires {name}=1")
         if family == "hy_v4_flash" and target.supports_multimodal_inputs and not (ep_graph or tp_dp_graph):
             mm = target.multimodal_config
-            if (parallel.tensor_parallel_size != 4
-                    or target.enforce_eager
+            if (target.enforce_eager
                     or self.enforce_eager is True
                     or target.architectures != ["HYV4FlashVLForConditionalGeneration"]
                     or target.quantization != "compressed-tensors"
                     or mm is None or mm.language_model_only
                     or mm.get_limit_per_prompt("image") != 1
-                    or mm.get_limit_per_prompt("video") != 0
-                    or self.num_speculative_tokens != 5):
+                    or mm.get_limit_per_prompt("video") != 0):
                 raise NotImplementedError(
-                    "HYV4 Flash multimodal DFly requires TP4, single-image "
-                    "W4A8 and a non-eager DFly5 draft"
+                    "HYV4 Flash multimodal DFly requires single-image "
+                    "CT and a non-eager DFly draft"
                 )
-        if (ep_graph or tp_dp_graph) and (self.enforce_eager is True or self.num_speculative_tokens != 5
+        if (ep_graph or tp_dp_graph) and (self.enforce_eager is True
                          or target.multimodal_config is None
                          or target.multimodal_config.language_model_only is not True):
-            raise ValueError('Flash distributed DFly requires a language-only target and non-eager DFly5')
+            raise ValueError('Flash distributed DFly requires a language-only target and non-eager DFly')
         # None inherits the target policy; an explicitly eager draft is still
         # useful with target graphs. Never force target graphs off for DFly.
         draft_eager = (target.enforce_eager if self.enforce_eager is None
@@ -236,11 +298,8 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
         if family == "hy_v4":
             from ..hy4_standard.dfly_config import resolve_dfly_width
             n = resolve_dfly_width(target.hf_config, n)
-        if n is None:
-            block = getattr(target.hf_config, "dfly_block_size", None)
-            if type(block) is not int or not 2 <= block <= 17:
-                raise ValueError("DFly needs num_speculative_tokens or dfly_block_size")
-            n = block - 1
+        else:
+            n = resolve_flash_width(target.hf_config, n)
         if type(n) is not int or not 1 <= n <= 16:
             raise ValueError("DFly requires 1..16 speculative tokens")
         self.num_speculative_tokens = n
@@ -271,8 +330,12 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
                                           target.quantization, target.hf_config):
                     raise ValueError("Standard DFly requires the admitted HY4 CT checkpoint recipe")
             derived = derive_standard_dfly_config(target.hf_config)
-        for size in (derived.num_attention_heads, derived.dfly_intermediate_size,
-                     derived.hidden_correction_intermediate_size):
+        widths = [derived.num_attention_heads, derived.dfly_intermediate_size]
+        if getattr(derived, "enable_logit_correction", False):
+            widths.extend((derived.logit_correction_intermediate_size, derived.vocab_size))
+        else:
+            widths.append(derived.hidden_correction_intermediate_size)
+        for size in widths:
             if size is not None and size % parallel.tensor_parallel_size:
                 raise ValueError("DFly heads and FFN widths must be divisible by TP")
         if self.draft_tensor_parallel_size not in (None, parallel.tensor_parallel_size):
@@ -328,5 +391,5 @@ class HCUDFlySpeculativeConfig(SpeculativeConfig):
 
     @property
     def max_num_new_slots_for_drafting(self) -> int:
-        # DFly uses a separate six-query pass, not extra target-batch queries.
+        # DFly uses a separate query pass, not extra target-batch queries.
         return 0

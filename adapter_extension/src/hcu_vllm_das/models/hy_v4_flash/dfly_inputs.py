@@ -215,10 +215,10 @@ def _build_dfly_reuse_indices_kernel(
 
 
 def _check_query_capacity(query_width, padded_batch, rows):
-    if (type(query_width) is not int or not 2 <= query_width <= 17
+    if (type(query_width) is not int or not 1 <= query_width <= 17
             or type(padded_batch) is not int or padded_batch < 0
             or rows < padded_batch * query_width):
-        raise ValueError("DFly query shape exceeds allocated K+1 capacity")
+        raise ValueError("DFly query shape exceeds allocated query capacity")
 
 
 def _check_tensors(*tensors):

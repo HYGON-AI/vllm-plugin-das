@@ -63,19 +63,28 @@ def make_speculator(enabled, *, scheduler=None):
                     for t in node.targets))
     constructor.body = constructor.body[:tail]
     tree.body = [target]
-    scope = dict(DraftModelSpeculator=DraftModelSpeculator,
+    from contextlib import nullcontext
+    scope = dict(nullcontext=nullcontext, __name__="hcu_vllm_das.models.hy_v4_flash.dfly_speculator",
+                 __package__="hcu_vllm_das.models.hy_v4_flash",
+                 DraftModelSpeculator=DraftModelSpeculator,
                  torch=SimpleNamespace(int64="int64", full=lambda shape, *_a, **_k: SlotMappings(*shape)),
                  copy=copy, _admits_hisparse_graph=lambda _: enabled,
                  PAD_SLOT_ID=-1, write_dfly_query_slots=lambda dst, *_: calls.append(dst))
     exec(compile(tree, str(SOURCE), "exec"), scope)
     if scheduler is None:
         scheduler = SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=384)
-    vllm_config = SimpleNamespace(
+    model = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="hy_v4_flash"),
+                            enforce_eager=True, quantization="compressed-tensors")
+    parallel = SimpleNamespace(tensor_parallel_size=4, data_parallel_size=1,
+                               prefill_context_parallel_size=1, use_ubatching=False)
+    vllm_config = SimpleNamespace(model_config=model,
         attention_config=SimpleNamespace(hisparse_config=object() if enabled else None),
         cache_config=SimpleNamespace(cache_dtype="fp8_ds_mla"),
-        speculative_config=SimpleNamespace(kv_cache_dtype=None, num_speculative_tokens=5),
+        speculative_config=SimpleNamespace(kv_cache_dtype=None, num_speculative_tokens=5,
+            method="dfly", target_model_config=model, target_parallel_config=parallel,
+            draft_model_config=SimpleNamespace(hf_config=SimpleNamespace())),
         compilation_config=SimpleNamespace(cudagraph_mode=object()),
-        parallel_config=SimpleNamespace(use_ubatching=False),
+        parallel_config=parallel,
         scheduler_config=scheduler, kv_transfer_config=None, lora_config=None,
     )
     instance = scope[target.name](vllm_config, "device")

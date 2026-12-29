@@ -108,6 +108,7 @@ class HYV4DFlyQuantizationConfig(CompressedTensorsConfig):
         return scheme
 
 
+# DFly2.1 fusion and logit correction adapted from vLLM #77374 (a8a0566).
 class HYV4DFlyFusion(nn.Module):
     def __init__(
         self,
@@ -117,20 +118,42 @@ class HYV4DFlyFusion(nn.Module):
     ):
         super().__init__()
         d = config.hidden_size
+        self.mode = getattr(config, "mtp_fusion", "slot0")
         self.enorm = RMSNorm(d, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(d, eps=config.rms_norm_eps)
         self.eh_proj = ReplicatedLinear(
             2 * d, d, bias=False, prefix=f"{prefix}.eh_proj", quant_config=quant_config
         )
         self.gate = nn.Parameter(torch.empty(d), requires_grad=False)
+        self.gate1: nn.Parameter | None = (
+            nn.Parameter(torch.empty(d), requires_grad=False)
+            if self.mode == "fuse012"
+            else None
+        )
+        self.gate2: nn.Parameter | None = (
+            nn.Parameter(torch.empty(d), requires_grad=False)
+            if self.mode == "fuse012"
+            else None
+        )
 
     def forward(
-        self, anchors: torch.Tensor, target_hidden: torch.Tensor
+        self, blocks: torch.Tensor, target_hidden: torch.Tensor
     ) -> torch.Tensor:
+        if blocks.ndim == 2:
+            fused, _ = self.eh_proj(
+                torch.cat((self.enorm(blocks), self.hnorm(target_hidden)), -1)
+            )
+            return blocks + self.gate * fused
+        anchors = blocks[:, 0]
         fused, _ = self.eh_proj(
             torch.cat((self.enorm(anchors), self.hnorm(target_hidden)), -1)
         )
-        return anchors + self.gate * fused
+        blocks[:, 0] = anchors + self.gate * fused
+        if self.gate1 is not None and blocks.shape[1] > 1:
+            blocks[:, 1] = blocks[:, 1] + self.gate1 * fused
+        if self.gate2 is not None and blocks.shape[1] > 2:
+            blocks[:, 2] = blocks[:, 2] + self.gate2 * fused
+        return blocks
 
 
 class HYV4DFlyHiddenCorrection(nn.Module):
@@ -170,6 +193,99 @@ class HYV4DFlyHiddenCorrection(nn.Module):
         gate_up, _ = self.gate_up_proj(combined)
         delta, _ = self.down_proj(self.act(gate_up))
         return hidden + delta
+
+
+class HYV4DFlyLogitCorrection(nn.Module):
+    """Low-rank logit correction:
+    `logits + out_proj(slot_scale[s] * down_proj(swiglu(norm(h) :: norm(E(prev)))))`.
+    """
+
+    def __init__(
+        self,
+        config: HYV4Config,
+        prefix: str,
+        quant_config: QuantizationConfig | None = None,
+    ):
+        super().__init__()
+        d = config.hidden_size
+        intermediate = config.logit_correction_intermediate_size or d
+        rank = config.logit_correction_rank
+        num_slots = config.logit_correction_num_slots
+        self.rank = rank
+        self.hidden_norm = RMSNorm(d, eps=config.rms_norm_eps)
+        self.embed_norm = RMSNorm(d, eps=config.rms_norm_eps)
+        self.gate_up_proj = MergedColumnParallelLinear(
+            2 * d,
+            [intermediate, intermediate],
+            bias=False,
+            prefix=f"{prefix}.gate_up_proj",
+            quant_config=quant_config,
+        )
+        self.act = SiluAndMul()
+        self.down_proj = RowParallelLinear(
+            intermediate,
+            rank,
+            bias=False,
+            prefix=f"{prefix}.down_proj",
+            quant_config=quant_config,
+        )
+        self.out_proj = ColumnParallelLinear(
+            rank,
+            config.vocab_size,
+            bias=False,
+            gather_output=True,
+            prefix=f"{prefix}.out_proj",
+            quant_config=quant_config,
+        )
+        self.slot_scale: nn.Parameter | None = (
+            nn.Parameter(torch.ones(num_slots), requires_grad=False)
+            if num_slots is not None
+            else None
+        )
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        hidden: torch.Tensor,
+        previous_embed: torch.Tensor,
+        slot: int | None = None,
+        *,
+        inplace: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        combined = torch.cat(
+            (
+                self.hidden_norm(hidden),
+                self.embed_norm(previous_embed.to(hidden.dtype)),
+            ),
+            -1,
+        )
+        gate_up, _ = self.gate_up_proj(combined)
+        low, _ = self.down_proj(self.act(gate_up))
+        if self.slot_scale is not None:
+            if slot is None:
+                raise ValueError("LogitCorrection with slot_scale requires slot")
+            low = low * self.slot_scale[slot].to(low.dtype)
+        delta, _ = self.out_proj(low)
+        delta = delta.to(logits.dtype)
+        corrected = (
+            logits.add_(delta) if inplace and logits.is_contiguous() else logits + delta
+        )
+        return corrected, low
+
+
+class HYV4DFlyConfidenceHead(nn.Module):
+    """Per-position acceptance predictor: one logit per draft slot."""
+
+    def __init__(self, input_size: int):
+        super().__init__()
+        self.proj = nn.Linear(input_size, 1)
+
+    def forward(
+        self, hidden: torch.Tensor, lc_low: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if lc_low is not None:
+            hidden = torch.cat((hidden, lc_low.to(hidden.dtype)), dim=-1)
+        return self.proj(hidden.to(self.proj.weight.dtype)).squeeze(-1).float()
 
 
 class HYV4DFlyFeedForward(HYV4FeedForward):
@@ -433,12 +549,14 @@ class HYV4DFlyModel(nn.Module):
                         "model.dfly_layers.hidden_correction.": (
                             f"{prefix}.hidden_correction."
                         ),
+                        "model.dfly_layers.logit_correction.": f"{prefix}.logit_correction.",
                         "model.dfly_layers.": f"{prefix}.layers.",
                     }
                 )
             )
         self.quant_config = quant_config
-        self.query_width = spec.num_speculative_tokens + 1
+        self.sample_from_anchor = getattr(config, "sample_from_anchor", False)
+        self.query_width = spec.num_speculative_tokens + int(not self.sample_from_anchor)
         config.index_topk = round_up(
             config.target_index_topk
             + (config.context_local_window or 0)
@@ -490,9 +608,21 @@ class HYV4DFlyModel(nn.Module):
         self.mtp_fusion = HYV4DFlyFusion(
             config, f"{prefix}.mtp_fusion", quant_config=quant_config
         )
-        self.hidden_correction = HYV4DFlyHiddenCorrection(
-            config, f"{prefix}.hidden_correction", quant_config=quant_config
-        )
+        self.hidden_correction = None
+        self.logit_correction = None
+        if getattr(config, "enable_logit_correction", False):
+            self.logit_correction = HYV4DFlyLogitCorrection(
+                config, f"{prefix}.logit_correction", quant_config=quant_config
+            )
+        else:
+            self.hidden_correction = HYV4DFlyHiddenCorrection(
+                config, f"{prefix}.hidden_correction", quant_config=quant_config
+            )
+        self.confidence_head_with_lc = getattr(config, "confidence_head_with_lc", False)
+        self.confidence_head = None
+        if getattr(config, "enable_confidence_head", False):
+            extra = config.logit_correction_rank if self.confidence_head_with_lc else 0
+            self.confidence_head = HYV4DFlyConfidenceHead(config.hidden_size + extra)
         if dummy or self.declared_ffn_width is not None:
             self.materialize_ffn(self.declared_ffn_width or config.intermediate_size)
 
@@ -582,12 +712,13 @@ class HYV4DFlyForCausalLM(nn.Module):
         self.lm_head: ParallelLMHead | None = None
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.logits_processor.use_all_gather = True
+        if self.model.confidence_head is not None:
+            self._ignored_prefixes = ()
 
-    @classmethod
-    def is_unused_checkpoint_weight(cls, name: str) -> bool:
-        return not name.startswith(cls.checkpoint_prefix) or name.removeprefix(
-            cls.checkpoint_prefix
-        ).startswith(cls._ignored_prefixes)
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return not name.startswith(self.checkpoint_prefix) or name.removeprefix(
+            self.checkpoint_prefix
+        ).startswith(self._ignored_prefixes)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         assert self.model.embed_tokens is not None, "DFly embedding is not bound"
@@ -604,6 +735,8 @@ class HYV4DFlyForCausalLM(nn.Module):
     def apply_hidden_correction(
         self, hidden: torch.Tensor, previous_ids: torch.Tensor
     ) -> torch.Tensor:
+        if self.model.hidden_correction is None:
+            raise ValueError("The loaded draft uses logit correction")
         return self.model.hidden_correction(hidden, self.embed_input_ids(previous_ids))
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -622,9 +755,9 @@ class HYV4DFlyForCausalLM(nn.Module):
             and is_hcu_platform()
             and hidden_states.dtype == torch.bfloat16
             and 8 <= hidden_states.shape[0] <= 16
-            and head is not None and head.tp_size == 4
+            and head is not None and head.tp_size > 0
             and head.num_embeddings == head.org_vocab_size == processor.org_vocab_size
-            and head.num_embeddings == 4 * head.num_embeddings_per_partition
+            and head.num_embeddings == head.tp_size * head.num_embeddings_per_partition
             and processor.use_all_gather and processor.scale == 1.0
             and processor.soft_cap is None and not processor.logits_as_input
         ):
