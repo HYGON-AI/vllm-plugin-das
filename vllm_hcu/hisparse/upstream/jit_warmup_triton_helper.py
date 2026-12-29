@@ -279,7 +279,7 @@ class VllmTritonJitKernel(VllmJitKernel[CompileKeyT], Generic[CompileKeyT]):
 
     @property
     def supports_parallel_compile(self) -> bool:
-        # AMD LLVM code generation can abort under concurrent compilation.
+        # Concurrent LLVM compilation can abort during GPU code generation.
         return (
             current_platform.is_cuda()
             and not self._run_autotune

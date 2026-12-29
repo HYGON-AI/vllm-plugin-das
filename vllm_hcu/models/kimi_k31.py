@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Kimi-K3.1 Pro DSA (DeepSeek Sparse Attention) inference path on HCU.
 
-Adapted from the vLLM PR #65685 ROCm reference (``kimi_k3.amd.dsa``) and the
+Adapted from the vLLM PR #65685 ROCm reference and the
 HY-V4/V3.2 sparse stack already shipped in this plugin:
 
 * every DSA full-attention layer builds its own indexer (``index_topk_freq``
@@ -16,7 +16,7 @@ HY-V4/V3.2 sparse stack already shipped in this plugin:
   ``AutoWeightsLoader`` routes the BF16 indexer tensors without renames;
 * the sparse MLA attention is wired through the plain
   ``MultiHeadLatentAttentionWrapper`` (``MLAModules(is_sparse=True)``).  The
-  AMD ``KimiK3MultiHeadLatentAttentionWrapper`` fused decode Q-prep writes
+  The upstream ``KimiK3MultiHeadLatentAttentionWrapper`` fused decode Q-prep writes
   dense 576-wide rows, which the 656-byte ``fp8_ds_mla`` records cannot take.
 """
 
@@ -785,7 +785,7 @@ class KimiK31DSAAttention:
             topk_indices_buffer=self.topk_indices_buffer,
             g_proj=getattr(self, "g_proj", None),
         )
-        # The plain wrapper, not the AMD Kimi wrapper: see module docstring.
+        # The plain wrapper, not the HCU Kimi wrapper: see module docstring.
         # Env-gated fused rmsnorm+quant swaps in the audited subclass so the
         # decoder's FusedRMSNormAndQuant pair reaches fused_qkv_a_proj via
         # the explicit kwarg; the default path stays type-identical to stock

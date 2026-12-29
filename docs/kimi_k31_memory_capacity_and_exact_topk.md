@@ -44,7 +44,7 @@ At 128K + 128 output tokens, the current layout needs approximately 4.29 GiB
 per request, or 64.34 GiB for 15. An ideal split without attention-page padding
 would need approximately 3.57 GiB/request or 53.51 GiB for 15 (eight-state
 example). These are geometry estimates, not a claim that an independent pool
-or RecoverSSM implementation is available on this AMD backend.
+or RecoverSSM implementation is available on this ROCm backend.
 
 ## Memory changes
 

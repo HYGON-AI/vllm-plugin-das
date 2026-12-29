@@ -728,7 +728,7 @@ class _ActStub(torch.nn.Module):
 
 
 class _SharedMLPStub(torch.nn.Module):
-    """amd KimiMLP shape: gate_up [I/TP]*2 -> down I/TP -> H, no reduce."""
+    """HCU KimiMLP shape: gate_up [I/TP]*2 -> down I/TP -> H, no reduce."""
 
     def __init__(self, *, tp_sharded=True):
         super().__init__()
@@ -871,7 +871,7 @@ def test_switch_enabled_is_sourced_from_the_envs_parser(monkeypatch):
 
 
 def _make_target_module():
-    """Minimal vllm.models.kimi_k3.amd.linear stand-in for apply tests."""
+    """Minimal stand-in for the Kimi-K3 linear module in apply tests."""
     module = types.ModuleType(sp.TARGET_MODULE)
 
     class KimiDecoderLayer:

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Full-KV PCP for the native AMD DeepSeek V4 execution path.
+"""Full-KV PCP for the native DeepSeek V4 execution path.
 
 Reuse the GLM5Next PCP batch binding (``vllm_hcu.v1.glm53_pcp``): attention
 consumes full KV in the original request order, while the input/query/output
