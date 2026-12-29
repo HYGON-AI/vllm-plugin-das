@@ -39,11 +39,7 @@ def _installed_kda_forward():
     # without importing a GPU model or allocating its weights.
     import vllm
     path = Path(vllm.__file__).parent / "models/kimi_k3/amd/kda.py"
-    try:
-        source = path.read_text()
-    except OSError as exc:
-        raise OSError(exc.errno, exc.strerror, "Kimi K3 KDA source") from None
-    module = ast.parse(source)
+    module = ast.parse(path.read_text())
     cls = next(n for n in module.body if isinstance(n, ast.ClassDef)
                and n.name == "KimiK3DeltaAttention")
     fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "forward")

@@ -116,12 +116,13 @@ def collect_diagnostics(*, arm_platform: bool = True) -> list[Diagnostic]:
     if arm_platform:
         try:
             from vllm_hcu.patch import apply_platform_patches, patch_report
+            from vllm_hcu.patch.runtime_state import display_target
 
             apply_platform_patches()
             report = patch_report()
             patches = report.get("patches", {})
             failures = [
-                patch_id
+                display_target(patch_id)
                 for patch_id, record in patches.items()
                 if isinstance(record, dict) and record.get("status") == "failed"
             ]
