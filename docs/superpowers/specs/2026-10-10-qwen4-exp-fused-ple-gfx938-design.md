@@ -2,7 +2,7 @@
 
 ## Goal
 
-Backport the AMD fused Qwen4Exp PLE implementation merged in upstream vLLM
+Backport the fused Qwen4Exp PLE implementation merged in upstream vLLM
 PR #60021 onto the plugin's vLLM 0.28.1 integration seam. The change must
 preserve the plugin's existing Qwen3.8 INT8/SlimQuant PLE storage, ETP-across-DP
 sharding, UVA CPU offload, side-stream prefetch, MTP, and FULL_AND_PIECEWISE
@@ -35,7 +35,7 @@ The upstream change contributes four related optimizations:
 - Add plugin-owned common PLE Triton operators derived from upstream #60021.
 - Route the HCU Qwen4Exp replacement PLE module through the fused operators.
 - Preserve the existing HCU INT8/SlimQuant embedding methods and ETP group.
-- Adapt the narrow AMD model integration points required by `kv_proj`, packed
+- Adapt the narrow upstream model integration points required by `kv_proj`, packed
   checkpoint loading, and fused-convolution residual ownership.
 - Keep the current non-fused path as a fallback controlled by the HCU custom-op
   master switch.
@@ -106,7 +106,7 @@ may be backed only by a CUDA graph-pool temporary.
 
 ### Model integration
 
-Use a narrow, signature-checked patch rather than replacing the whole AMD model
+Use a narrow, signature-checked patch rather than replacing the whole upstream model
 module. It will:
 
 - map checkpoint `ple.key_proj` and `ple.value_proj` weights to `ple.kv_proj`;
