@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bracket TP4 decode cycles by the actual stable router device kernel."""
+"""Bracket TP4 decode cycles by the stable routing or a qualified projection kernel."""
 
 import argparse
 import gzip
@@ -67,9 +67,16 @@ def overlap(events):
     return dict(durations)
 
 
-def cycles(data, layers=41):
+PROJECTION = (
+    "Cijk_Alik_Bljk_I8BS_MT16x16x64_TT2_2_WG8_8_1_MFWGS64_WGM1_bias_channelwise"
+)
+
+
+def cycles(data, layers=41, marker=GATE):
     gate = {
-        r: sorted(e["ts"] for e in events if e["cat"] == "kernel" and GATE in e["name"])
+        r: sorted(
+            e["ts"] for e in events if e["cat"] == "kernel" and marker in e["name"]
+        )
         for r, events in data.items()
     }
     aligned = match(gate, layers)
@@ -92,7 +99,8 @@ def cycles(data, layers=41):
         stats[r] = {
             "first_cycle": aligned[0][r],
             "cycle_ms": (stop - start) / 1000 / steps,
-            "idle_ms_per_cycle": ((stop - start) / 1000 - gpu["busy_union_ms"]) / steps,
+            "unattributed_ms_per_cycle": ((stop - start) / 1000 - gpu["busy_union_ms"])
+            / steps,
             "exclusive_family_ms_per_cycle": {
                 k: v / steps for k, v in breakdown.items()
             },
@@ -106,14 +114,15 @@ def cycles(data, layers=41):
     return {
         "cycles": steps,
         "ranks": stats,
-        "gate_start_skew_median_us": statistics.median(spread),
-        "global_idle": global_gaps(
+        "marker": marker,
+        "marker_start_skew_median_us": statistics.median(spread),
+        "global_trace_gaps": global_gaps(
             data, max(a for a, b in bounds), min(b for a, b in bounds)
         ),
     }
 
 
-def analyze(folder):
+def analyze(folder, projection=False):
     data = {}
     epochs = set()
     for f in folder.rglob("*.pt.trace.json.gz"):
@@ -128,10 +137,20 @@ def analyze(folder):
         ]
     if set(data) != set(range(4)) or len(epochs) != 1:
         raise ValueError("Incomplete ranks or inconsistent epochs")
+    if projection:
+        for events in data.values():
+            if (
+                sum(e["cat"] == "kernel" and PROJECTION in e["name"] for e in events)
+                != 5 * 41
+            ):
+                raise ValueError("Expected five steps of 41 matching projections")
+        return cycles(data, marker=PROJECTION)
     return cycles(data)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("folder", type=Path)
-    print(json.dumps(analyze(parser.parse_args().folder), indent=2, sort_keys=True))
+    parser.add_argument("--projection", action="store_true")
+    a = parser.parse_args()
+    print(json.dumps(analyze(a.folder, a.projection), indent=2, sort_keys=True))

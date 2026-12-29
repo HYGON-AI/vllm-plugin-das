@@ -28,8 +28,8 @@ class TpWindow(unittest.TestCase):
         r = cycles(trace, 2)
         self.assertEqual(r["cycles"], 2)
         self.assertEqual(r["ranks"][1]["first_cycle"], 1)
-        self.assertAlmostEqual(r["ranks"][2]["idle_ms_per_cycle"], 0.1)
-        self.assertEqual(r["gate_start_skew_median_us"], 3)
+        self.assertAlmostEqual(r["ranks"][2]["unattributed_ms_per_cycle"], 0.1)
+        self.assertEqual(r["marker_start_skew_median_us"], 3)
         trace[0].pop()
         with self.assertRaises(ValueError):
             cycles(trace, 2)

@@ -453,3 +453,10 @@ shape against a dequantized reference. This checks the operator only.
 For a successful check use the staged source with candidate.py, matching
 `--tp`, `--dp 1 --offload --draft-sample probabilistic --drafts 3 --budget 512`
 and exactly TP devices. Compare accuracy separately on the live service.
+
+If the profiler omits the stable gate, keep that failed check. An independent
+cycle estimate is available with `align_tp.py "$TRIAL/profiles" --projection`
+only after validating five complete fixed-width steps and finding exactly
+205 matching INT8 launches on each rank. Inspect the marker and the
+unattributed time before using the result. In particular, gaps can include
+device work omitted by tracing. They cannot be counted as recoverable time.
