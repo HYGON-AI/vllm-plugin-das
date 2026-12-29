@@ -18,15 +18,13 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
-import linecache
 import sys
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from copy import copy
 from dataclasses import dataclass
 from enum import Enum
-from types import ModuleType, TracebackType
+from types import ModuleType
 from typing import Callable, Literal
 
 from .runtime_state import (
@@ -36,89 +34,6 @@ from .runtime_state import (
     PatchStatus,
     display_target,
 )
-
-
-def _display_traceback(tb: TracebackType | None) -> TracebackType | None:
-    """Keep original call sites except frames exposing backend paths."""
-    frames = []
-    current = tb
-    filtered = False
-    while current is not None:
-        code = current.tb_frame.f_code
-        # A neutral filename can still display a backend-specific import line.
-        source = linecache.getline(code.co_filename, current.tb_lineno)
-        if (display_target(code.co_filename) == code.co_filename
-                and display_target(code.co_name) == code.co_name
-                and display_target(source) == source):
-            frames.append(current)
-        else:
-            filtered = True
-        current = current.tb_next
-    if not filtered:
-        return tb
-    result = None
-    for frame in reversed(frames):
-        result = TracebackType(result, frame.tb_frame, frame.tb_lasti, frame.tb_lineno)
-    return result
-
-
-def _raise_if_redacted(exc: BaseException) -> None:
-    """Copy only affected import errors and their visible parents."""
-    chain = []
-    supported = (RuntimeError, ValueError, ImportError, ModuleNotFoundError, AttributeError)
-    current = exc
-    while current is not None and (
-        type(current) in supported
-        or (isinstance(current, OSError) and type(current).__module__ == "builtins")
-        or vars(type(current)).get("_hcu_redact_import_error") is True
-    ) and all(current is not item for item in chain):
-        chain.append(current)
-        parent = current.__cause__
-        if parent is None and not current.__suppress_context__:
-            parent = current.__context__
-        current = parent
-
-    cause = None if any(current is item for item in chain) else current
-    changed = False
-    for error in reversed(chain):
-        notes = getattr(error, "__notes__", ())
-        fields = ("msg", "strerror", "filename", "filename2")
-        values = (*error.args, *notes, *(getattr(error, f, None) for f in fields))
-        tb = _display_traceback(error.__traceback__)
-        if tb is not error.__traceback__ or any(
-            isinstance(v, str) and display_target(v) != v for v in values
-        ):
-            changed = True
-        if not changed:
-            cause = error
-            continue
-        clean = copy(error)
-        if type(error) is AttributeError:
-            clean.name, clean.obj = error.name, error.obj
-        clean.args = tuple(display_target(v) if isinstance(v, str) else v for v in error.args)
-        # These exceptions format their messages from fields outside args.
-        for field in fields:
-            value = getattr(error, field, None)
-            if isinstance(value, str):
-                setattr(clean, field, display_target(value))
-        if notes:
-            clean.__notes__ = [display_target(note) for note in notes]
-        clean.__traceback__ = tb
-        if error.__cause__ is not None:
-            clean.__cause__ = cause
-            if error.__context__ is error.__cause__:
-                clean.__context__ = cause
-        elif not error.__suppress_context__:
-            clean.__context__ = cause
-        clean.__suppress_context__ = error.__suppress_context__
-        cause = clean
-    if changed and cause is not None:
-        # Raising inside an except block implicitly chains the unsanitized error.
-        context = cause.__context__
-        try:
-            raise cause
-        finally:
-            cause.__context__ = context
 
 
 ModuleCallback = Callable[[ModuleType], None]
@@ -205,7 +120,6 @@ class _PostLoadLoader(importlib.abc.Loader):
                 self._delegate.exec_module(module)
         except BaseException as exc:
             self._coordinator._module_load_failed(self._fullname, exc)
-            _raise_if_redacted(exc)
             raise
         self._coordinator._module_loaded(self._fullname, module)
 
@@ -453,7 +367,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                 return importlib.util.spec_from_loader(
                     fullname,
                     _BlockedLoader(ModuleReloadBlockedError, message),
-                    origin=f"vllm-hcu reload guard:{display_target(entry.patch_id)}",
+                    origin=f"vllm-hcu reload guard:{entry.patch_id}",
                 )
 
         for entry in entries:
@@ -469,7 +383,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                         f"re-entrant import of {display_target(fullname)!r} blocked while HCU patch "
                         f"{display_target(entry.patch_id)!r} is applying",
                     ),
-                    origin=f"vllm-hcu applying patch:{display_target(entry.patch_id)}",
+                    origin=f"vllm-hcu applying patch:{entry.patch_id}",
                 )
 
         for entry in entries:
@@ -484,7 +398,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                         f"import blocked by failed HCU patch {display_target(entry.patch_id)!r}: "
                         f"{display_target(record.failure_reason or 'unknown failure')}",
                     ),
-                    origin=f"vllm-hcu failed patch:{display_target(entry.patch_id)}",
+                    origin=f"vllm-hcu failed patch:{entry.patch_id}",
                 )
 
         replacement = self._active_replacement(entries)
@@ -492,7 +406,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             return importlib.util.spec_from_loader(
                 fullname,
                 _ReplacementLoader(self, fullname),
-                origin=f"vllm-hcu replacement:{display_target(replacement.patch_id)}",
+                origin=f"vllm-hcu replacement:{replacement.patch_id}",
             )
 
         if not any(
@@ -551,8 +465,8 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         with self._lock:
             try:
                 entry = self._entries[patch_id]
-            except KeyError:
-                raise KeyError(f"unknown import registration {display_target(patch_id)!r}") from None
+            except KeyError as exc:
+                raise KeyError(f"unknown import registration {display_target(patch_id)!r}") from exc
             entry.feature_enabled = enabled
             self._registry.set_feature_enabled(patch_id, enabled)
             return self._view(entry)
@@ -712,7 +626,6 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             return
         except BaseException as exc:
             self._registry.mark_failed(entry.patch_id, exc)
-            _raise_if_redacted(exc)
             raise
         self._registry.mark_applied(
             entry.patch_id,
@@ -735,7 +648,6 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
             module = self._resolve_replacement(entry.payload)
         except BaseException as exc:
             self._registry.mark_failed(entry.patch_id, exc)
-            _raise_if_redacted(exc)
             raise
         entry.previous_module = _MISSING
         entry.replacement_module = module
@@ -763,7 +675,6 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
                 sys.modules[entry.module_name] = replacement
         except BaseException as exc:
             self._registry.mark_failed(entry.patch_id, exc)
-            _raise_if_redacted(exc)
             raise
         self._registry.mark_applied(
             entry.patch_id,
@@ -781,7 +692,7 @@ class ExactImportCoordinator(importlib.abc.MetaPathFinder):
         module.__spec__ = importlib.util.spec_from_loader(
             entry.module_name,
             guarded_loader,
-            origin=f"vllm-hcu replacement:{display_target(entry.patch_id)}",
+            origin=f"vllm-hcu replacement:{entry.patch_id}",
             is_package=hasattr(module, "__path__"),
         )
         module.__loader__ = guarded_loader
