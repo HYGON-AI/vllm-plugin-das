@@ -606,3 +606,31 @@ a selected token below the reported maximum. It logs the observed state
 even if the expected partial reuse did not happen. Shared prompt text
 alone does not establish a cache hit. Counter inconsistencies and active
 requests abort the test.
+
+## Check whether W4A8 graph kernels are missing in the profiler
+
+Use a reserved idle gfx938 64-CU card, the pinned AITER package and the
+reference checker used by replay_moe.py. Run in separate fresh directories.
+Pair index 1 selects 11201102+21201102 for the instrumented call.
+The probes use a synthetic 32-row BF16 batch, E512, N384, H1536 and Top-16.
+They also run the other candidates for numerical checks. The externally
+profiled CSV therefore covers several modes and all warmups.
+
+```bash
+export HIP_VISIBLE_DEVICES="$DEVICE" OMP_NUM_THREADS=1
+python3 -Bu probe_moe_trace.py "$WORK/torch32" --index 1
+hipprof --hip-trace --output-type 0 -o "$WORK/external" -d "$WORK" \
+    python3 -Bu probe_moe_trace.py "$WORK/hip32" --index 1 --external
+python3 -Bu probe_moe_events.py "$WORK/event32"
+```
+
+Compare kernel counts for the ten eager and ten graph invocations in
+coverage.json. A small sum of reported device durations combined with
+a much larger event window can include missing device records. Inspect
+whether both Marlin projections actually appear. The events probe embeds
+six external timing events in a separate replay graph around the two
+Marlin calls, checks the output against the reference and uninstrumented
+graph, then reports medians over 30 iterations after four warmups in events.json.
+The boundaries include event overhead and operations dispatched by the
+wrapper. Report these separately from the uninstrumented m32.json medians.
+These probes cannot determine the time of an individual layer in a service.
