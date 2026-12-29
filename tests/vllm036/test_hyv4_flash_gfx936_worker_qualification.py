@@ -20,14 +20,14 @@ def load_runner():
     return module
 
 
-def postload_prefix():
+def postload_prefix(device_supported=lambda _: True):
     tree = ast.parse((SOURCE / 'aiter_w4a8_moe.py').read_text(encoding='utf-8'))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef)
                and n.name == 'HYV4FlashAiterW4A8Method')
     method = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
                   and n.name == 'process_weights_after_loading')
-    guard = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
-                 and n.name == '_check_graph_worker')
+    guards = [n for n in cls.body if isinstance(n, ast.FunctionDef)
+              and n.name in ('_supports_device', '_check_graph_worker')]
     # Execute the actual admission prefix up to Core's first postload call.
     boundary = next(i for i, n in enumerate(method.body)
                     if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
@@ -38,11 +38,12 @@ def postload_prefix():
     class ReachedPrepare(Exception):
         pass
     namespace = {'__package__': 'hy4_worker_fixture',
-                 '_device_supported': lambda _: True,
+                 '_device_supported': device_supported,
                  'ReachedPrepare': ReachedPrepare}
-    exec(compile(ast.Module(body=[guard, method], type_ignores=[]), '<actual-postload>', 'exec'),
+    exec(compile(ast.Module(body=[*guards, method], type_ignores=[]), '<actual-postload>', 'exec'),
          namespace)
-    owner = type('PostloadFixture', (SimpleNamespace,), {guard.name: namespace[guard.name], '_expert_parallel': False})
+    attrs = {guard.name: namespace[guard.name] for guard in guards}
+    owner = type('PostloadFixture', (SimpleNamespace,), dict(attrs, _expert_parallel=False))
     return namespace[method.name], ReachedPrepare, owner
 
 
@@ -81,6 +82,15 @@ class WorkerQualificationTests(unittest.TestCase):
                         'hy4_worker_fixture.fullgraph_runner': runner}):
                     with self.assertRaises(reached if accepted else NotImplementedError):
                         method(self_obj, layer)
+
+    def test_unsupported_device_rejected_before_graph_lookup(self):
+        observed = []
+        method, _, owner = postload_prefix(lambda tensor: observed.append(tensor) or False)
+        obj = owner(_graph_admitted=True, moe=SimpleNamespace(moe_backend='aiter'))
+        packed = object()
+        with self.assertRaisesRegex(NotImplementedError, 'Unsupported device'):
+            method(obj, SimpleNamespace(w13_weight_packed=packed))
+        self.assertEqual(observed, [packed])
 
     def test_eager_postload_does_not_query_graph_worker_properties(self):
         method, reached, owner = postload_prefix()

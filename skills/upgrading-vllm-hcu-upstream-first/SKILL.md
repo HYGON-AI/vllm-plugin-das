@@ -438,6 +438,25 @@ Test both custom-op settings, verify pinned storage and device reads on
 reload, then check actual table placement, all ranks loaded, graph runs,
 HumanEval and shutdown separately. Distinguish a passing extracted code
 block from a complete answer when the response hits the token limit.
+
+Separate the router projection from expert quantization and sigmoid top-k.
+Inspect both the checkpoint gate dtype and Core's GateLinear parameters.
+On Hy4.1, a BF16 checkpoint gate can run as FP32 even for INT4/INT8
+experts. Check the actual backend table before claiming native packed
+execution. Keep Core's FP32 default. When comparing #554 with a new HCU
+or shape, record logit errors, top-k set changes, slot permutations,
+normalized weights, changed-input graph replay and latency. A speedup on
+synthetic activations alone cannot qualify a new default. Test #808 after
+the projection independently. Preserve the model's reasoning template and
+parser. Track truncated thinking separately from failed code.
+
+Exercise an actual AITER W8A8 plan and the no-plan branch separately.
+A missing tuned CSV may still yield a valid vendor Triton plan. In the
+isolated miss test, control only the local plan lookup. Leave the provider
+identity and Core fallback intact. For live vendor Triton, verify the
+actual return, changed-input graph parity and independent raw-weight CPU
+results. Report both absolute and normalized errors across implementations.
+
 Test DFly separately. A fuse012 draft with logit correction requires its
 own validation. Never rewrite it to slot0 or enable hidden correction to
 pass configuration checks. Record target generation and draft acceptance
