@@ -693,3 +693,32 @@ service. It verifies the alternating 41/0 projection markers and matches
 GPU events to HIP graph launches by correlation ID within each rank.
 These are visible first-to-last spans. Gaps can include unrecorded kernels.
 Do not use the spans as exact graph times or sum across ranks.
+
+## IndexPool rotary embedding and BF16 input projection probes
+
+Keep the following checks separate from client timing. Bind each probe to
+one available local device. The weight probe loads eight layers of the
+local checkpoint. Do not ship the combined Q/KV projection on the strength
+of a single shape. Several small batches show different BF16 values.
+
+```bash
+python3 -B remap_intervals.py "$TRIAL/profiles" > "$WORK/remap.json"
+HIP_VISIBLE_DEVICES=4 OMP_NUM_THREADS=1 python3 -Bu verify_qkv_a.py "$MODEL"
+HIP_VISIBLE_DEVICES=4 OMP_NUM_THREADS=1 python3 -Bu verify_rope.py \
+  "$WORK/tp_window30/hcu_vllm_das/models/hy_v4_flash/indexpool_ops.py"
+python3 -B stage_rope.py "$WORK/tp_window30" "$WORK/tp_rope30"
+```
+
+The interval report checks all 42 remap markers per graph and the expected
+DSA expansion sequence. Every interval includes work on both sides of the
+layer boundary. It cannot isolate just the indexer or attention kernel.
+
+The rotary trial fuses interleaved position selection with frequency
+scaling, then rotates and rearranges adjacent BF16 pairs. It retains
+Torch sin/cos, two distinct FP32 multiplies and a separate add. It uses
+the existing path for unsupported dimensions and multi-axis layouts.
+Check every bit_diff for zero over the 16 probe cases before launching.
+Compare the staged source with the SWA trial on TP4 DFly3, keeping all
+other flags identical. Check "HY4 IndexPool fused MRoPE" graph capture
+lines for both pooled keys and queries. Cold and warm generation checks
+still apply even when all microbenchmarks match.

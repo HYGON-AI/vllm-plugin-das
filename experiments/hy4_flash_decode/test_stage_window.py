@@ -63,3 +63,46 @@ class WindowTests(unittest.TestCase):
             phases(rows[:-1])
         with self.assertRaises(ValueError):
             phases(rows[1:])
+
+    def test_remap_anchors(self):
+        from remap_intervals import intervals
+
+        events = []
+        for n in range(42):
+            if n in (0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41):
+                events.append({"name": "_expand_groups", "ts": n * 50})
+            events.append({"name": "sparse_mla_index_remap_kernel", "ts": n * 50 + 1})
+        rows = intervals(events, 321)
+        self.assertEqual(len(rows), 41)
+        self.assertEqual(sum(x["nxt"] == "ds" for x in rows), 11)
+        self.assertTrue(all(x["span_us"] == 50 for x in rows))
+        with self.assertRaises(ValueError):
+            intervals(events[:-1], 321)
+        with self.assertRaises(ValueError):
+            intervals(events[:-2] + events[-1:], 321)
+
+    def test_rope_patch(self):
+        import stage_rope as sr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "w"
+            dst = Path(tmp) / "wr"
+            p = src / sr.ROOT / "indexpool_ops.py"
+            p.parent.mkdir(parents=True)
+            text = sr.ANCHOR + "    return x\n"
+            p.write_text(text)
+            with patch.object(
+                sr, "PINS", {p.name: hashlib.sha256(p.read_bytes()).hexdigest()}
+            ):
+                sr.stage(src, dst)
+                p.write_text(text + "\n")
+                with self.assertRaises(ValueError):
+                    sr.stage(src, Path(tmp) / "new")
+            self.assertEqual(
+                (dst / sr.ROOT / p.name).read_text(),
+                sr.ANCHOR + sr.FAST + "    return x\n",
+            )
+            self.assertEqual(
+                (dst / sr.ROOT / "_d_rope.py").read_text(),
+                Path(__file__).with_name("d_rope.py").read_text(),
+            )
