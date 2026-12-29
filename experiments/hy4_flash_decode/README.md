@@ -547,3 +547,35 @@ communicator initialization log alone cannot verify the trial. Require
 `HY4 TP2 captured AITER AR` on each rank and check the actual graph shapes.
 This needs independent accuracy checks and a steady-state comparison
 before use. The trial does not enable AITER on EP or DP groups.
+
+## gfx938 TP4 DFly3 residual chain trial
+
+Use the isolated stable routing and N384 graph table tree from the TP4 trial.
+Keep the installed Core untouched. Run the following in the qualified vLLM
+container, with the current directory set to this experiment directory.
+Choose an unused output directory and a GPU with no benchmark traffic.
+
+```bash
+python3 -B stage_ihc.py "$TP4_ROUTED_SRC" "$TRIAL_SRC"
+HIP_VISIBLE_DEVICES="$ONE_GPU" HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=hcu_adapter \
+VLLM_USE_V2_MODEL_RUNNER=1 PYTHONPATH="$TRIAL_SRC" OMP_NUM_THREADS=1 \
+TRITON_CACHE_DIR="$RUN/triton" TORCHINDUCTOR_CACHE_DIR="$RUN/inductor" \
+python3 -Bu verify_ihc.py --src "$TRIAL_SRC" --model "$MODEL" --out "$RUN/ihc.json"
+```
+
+The overlay selects AMD iHC pre/post and uses the Core fused post, pre and
+RMSNorm chain between attention and MoE on the target backbone. The generated
+second stage restores native RMSNorm rounding to BF16 before affine scaling.
+The draft uses its existing implementation. The stage checks Core and plugin
+source hashes. The comparison service uses the unmodified TP4 trial tree.
+Keep graph modes, DFly3 probabilistic proposals, standard rejection sampling,
+Engram location, scheduling budget, cache state and dataset fixed.
+
+The probe uses layer 1, 8 and 41 checkpoint parameters and seeded synthetic
+activations. It times separate AMD operations and the fused chain in graphs.
+The separate path uses PyTorch operations for RMSNorm. These timings cannot
+establish speedup over the compiled service. Require exact residuals and
+graph replay consistency, gate scores within 1e-4 relative and 1e-5 absolute
+tolerance, and output relative L2 at most 0.0002. Model correctness still
+needs independent verification. Check for hcu_hy4_d_ihc_chain in generated
+Inductor calls on all four devices. Retain all failed requests and checks.
