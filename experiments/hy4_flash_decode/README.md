@@ -181,3 +181,17 @@ decoder or a native Mooncake consumer. Check the first skip per idle worker in
 the server log (`HY4 discarded local dummy draft skipped DP`). An all-active
 trace must still show draft evaluation on every busy rank. Reject any differences
 in deterministic replay. This change is only applied in the staged copy.
+
+## Output smoke test after timing
+
+Run only once both clients have exited, with a separate output directory on
+the local benchmark host. The test uses the first three long replay prompts,
+with two greedy requests per endpoint per prompt. It compares server-reported
+prompt token IDs by digest and returns the first differing output position
+(zero-based). Store the generated IDs and results locally. A matching prefix
+of 32 generated tokens does not establish model accuracy or replace the
+temperature 0.9 customer runs.
+
+```bash
+python3 -B compare_tokens.py --ports 31840 31810 --data "$REPLAY_256K" --out "$WORK/smoke_1"
+```

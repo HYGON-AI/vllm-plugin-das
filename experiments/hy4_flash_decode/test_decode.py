@@ -221,6 +221,22 @@ class Tests(unittest.TestCase):
             self.assertFalse(valid())
             setattr(p, field, old)
 
+    def test_parity(self):
+        from compare_tokens import compare
+
+        control = {"prompt_tokens": 103680, "prompt_sha256": "aa", "tokens": [1, 2, 3]}
+        self.assertEqual(
+            compare([control, control, {**control, "tokens": [1, 4, 3]}]),
+            [None, None, 1],
+        )
+        for other in (
+            {"prompt_sha256": "bb"},
+            {"prompt_tokens": 103681},
+            {"tokens": [1, 2]},
+        ):
+            with self.assertRaises(ValueError):
+                compare([control, {**control, **other}])
+
     def test_route(self):
         c = SimpleNamespace(
             core_engines=[b"A", b"B"],
