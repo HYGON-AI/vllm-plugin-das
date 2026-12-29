@@ -155,6 +155,27 @@ def test_ipc_workers_publish_from_separate_staging_paths(tmp_path: Path) -> None
     assert library.read_bytes() == b"gfx936\n"
 
 
+@pytest.mark.parametrize("hipcc", ["hipcc", "./hipcc", "tool chain/hipcc"])
+def test_gfx936_builder_stages_in_path_with_spaces(tmp_path, monkeypatch, hipcc):
+    builder = runpy.run_path(str(SOURCE_ROOT / "hcu_vllm_das/build_qwen4_gfx936.py"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HIPCC", hipcc)
+    library = Path("shared cache") / "libipc_agrs_v1.so"
+
+    def compile_library(command, *, cwd, check):
+        assert check
+        assert command[0] == ("hipcc" if hipcc == "hipcc" else str(tmp_path / hipcc))
+        assert Path(command[-3]).is_absolute() and Path(command[-3]).is_file()
+        assert command[-2:] == ["-o", library.name]
+        assert Path(cwd).parent.resolve() == library.parent.resolve()
+        (Path(cwd) / library.name).write_bytes(b"gfx936")
+
+    monkeypatch.setattr(subprocess, "run", compile_library)
+    builder["build_library"]("ipc_agrs", library)
+    assert library.read_bytes() == b"gfx936"
+    assert list(library.parent.iterdir()) == [library]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux HIP wheel")
 def test_gfx936_wheel_bundles_only_qwen4_libraries(tmp_path: Path) -> None:
     # Exercise the build backend on CPU CI without requiring DTK.
