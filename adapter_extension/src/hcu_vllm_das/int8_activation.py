@@ -170,6 +170,7 @@ def _prepare_identity(native, moe, architecture):
         modules = [native, moe, asm, jit, chip_info, import_module('hcu_vllm_das.moe.int8_experts'),
                    import_module('hcu_vllm_das.moe.fused_moe_aiter'),
                    import_module('hcu_vllm_das.moe.int8_asm'),
+                   import_module('hcu_vllm_das.moe.int8_moec'),
                    import_module('hcu_vllm_das.moe.int8_routes'),
                    import_module('hcu_vllm_das.moe.int8_identity'),
                    import_module(__name__)]
@@ -197,6 +198,10 @@ def _prepare_identity(native, moe, architecture):
             (asm, 'get_csv_path'), (jit, 'get_module'),
             (chip_info, 'get_gfx'),
         ))
+        # Older ASM-only packages need neither optional MOE_C callable.
+        bindings += tuple((moe, name, getattr(moe, name))
+                          for name in ('aiter_moe_shfl_weight', 'aiter_moe')
+                          if callable(getattr(moe, name, None)))
         if not all(callable(function) for _, _, function in bindings):
             raise RuntimeError('INT8 ASM native API is unavailable')
         identity = FrozenFiles.capture(files, watch_paths=(root,))

@@ -22,6 +22,65 @@ existing consumers, unsupported layouts, a missing package, disabled controls
 and changed inputs on graph replay. Report actual dispatch, numerical
 agreement and timing separately from model-level qualification.
 
+### Mandatory AITER MoE dispatch rule
+
+For ordinary TP, `--moe-backend aiter` selects the installed AITER package.
+The first `aiter.moe.get_aiter_moe_config` query must omit `spec_sol_type`
+or pass `None`. Use the resolved Core config for each target and draft,
+device, local shard, quantization, activation and token count. Reject
+model-name routing and forced internal solutions on ordinary paths.
+Preserve Core defaults, explicit alternative backends and the master switch.
+
+The local DTK 26.10 AITER build `g56e760` tries channel W8A8 and FP8 in
+`ASM → MOE_C → Triton` order and W4A8 in `MOE_C → Triton` order. Recheck the
+installed implementation on every upgrade. Never encode this order in callers.
+Check capture sizes and layout compatibility before packing and at dynamic
+sizes. Never retry a failed launch with reinterpreted weights. Document any
+ABI-specific exception, its failing counterexample and its removal condition.
+Distinguish Triton selected and executed by AITER from a Core Triton fallback.
+
+#### Compressed-tensors experts
+
+Treat `--moe-backend aiter` as a public backend choice for channel W4A8,
+INT8 W8A8 and channel FP8. Use the Core request, weight/activation schema,
+parallel topology and installed provider plans, never a model-name list.
+Keep a single prepared layout per layer. Check each precision separately.
+Do not count an ASM miss, a Triton fallback, a plan query, or a graph
+capture without successful execution as a local AITER kernel result.
+Run FP8 weights on gfx938 only in the current hardware pool.
+
+#### Packed channel W4A8
+
+Resolve Core targets and ignores for every projection before considering
+aliases or selecting a backend. Keep `auto`, explicit `deep_gemm`, EP and
+offload on their existing paths. For eligible resident BF16 pure TP on
+the Adapter's `AITER_MOE_ARCHES`, route `--moe-backend aiter` through
+`channel_moe_method` and `supports_packed_tp` before expanding INT4 to INT8.
+`VLLM_HCU_USE_CUSTOM_OPS=0` disables this optimization. No extra opt-in is
+needed. Reuse `shared_plan` with the installed `aiter.moe.get_aiter_moe_config`
+and the rank-local width. Query without forcing a solution. Validate capture
+sizes before packing. MOE_C needs shuffling and a one-time scale conversion.
+Local Triton uses signed raw INT4 and the original channel scales.
+Reject missing or incompatible plans on the selected
+path. Never reinterpret shuffled weights as the original checkpoint.
+
+On one idle HCU with the paired packages installed, run
+`HCU_VLLM036_AITER_INT8_LIVE=1 python -m pytest -q tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py`.
+The flag is test-only. This exercises synthetic TP2, TP4 and TP8 rank 1 on a single HCU.
+Check Core slicing, the layout-specific scale, actual config, shuffle count
+and kernel calls, and changed-input graph replay. Keep explicit restrictions
+only for a documented ABI such as clamp semantics, IPC raw weights or tiled
+EP ownership. Do not force a solution for ordinary CT TP.
+
+For INT8, exercise public CT generation and reload with
+`HCU_VLLM036_AITER_INT8_LIVE=1 python -m pytest -q tests/vllm036/test_aiter_int8_ct_graph_hcu.py`.
+For channel FP8 on gfx938, use
+`python -m pytest -q tests/vllm036/gfx938/test_deepseek_v3_channel_fp8_hcu.py`.
+Record the returned solution and the actual graph result separately.
+Qualify an eight-rank service separately with real weights, TP reduction,
+observed backend, live graph dispatch, generation and accuracy. Check the
+draft separately when using MTP. Do not infer EP coverage from pure TP.
+
 ## HCU naming and runtime decisions
 
 Use HCU in project identifiers, comments, tests, documentation, logs and review

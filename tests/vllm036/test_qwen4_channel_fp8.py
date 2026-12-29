@@ -138,7 +138,7 @@ def test_bf16_vendor_default_preserves_unpadded_weights(monkeypatch):
         assert quant == vendor.MoeQuantType.W16A16
         assert options == {
             "activation": "silu", "gated": True, "use_shuffle": 0,
-            "spec_sol_type": vendor.MoeSolutionType.TRITON,
+            "spec_sol_type": None,
         }
         return True, config
 
@@ -148,6 +148,14 @@ def test_bf16_vendor_default_preserves_unpadded_weights(monkeypatch):
     assert shared.config == config.config
     config.need_shuffle = True
     assert not shared.need_shuffle
+    with pytest.raises(ValueError, match="no canonical BF16 config"):
+        provider._query_bf16(get_config, 17)
+    config.need_shuffle = False
+    config.need_shuffle_scale = True
+    with pytest.raises(ValueError, match="no canonical BF16 config"):
+        provider._query_bf16(get_config, 17)
+    config.need_shuffle_scale = False
+    config.config = {"PADDED_K": 3072}
     with pytest.raises(ValueError, match="no canonical BF16 config"):
         provider._query_bf16(get_config, 17)
 

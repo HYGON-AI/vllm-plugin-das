@@ -13,6 +13,12 @@ import torch
 from vllm.logger import init_logger
 
 from ...moe.aiter_fp8 import shared_plan
+from ...moe.aiter_w4a8 import (
+    MissingShape as _MissingShape,
+    ct_to_aiter_packed,
+    resolve_w4a8 as _w4a8_config,
+    vendor_api as _vendor_api,
+)
 from .w4a8 import (
     HYV4FlashChannelW4A8Method,
     HYV4FlashW4A8Config,
@@ -23,33 +29,11 @@ from .w4a8 import (
 logger = init_logger(__name__)
 
 
-def ct_to_aiter_packed(value):
-    """Losslessly convert CT offset/low-even nibbles to HIPC signed/high-even."""
-    if value.dtype != torch.uint8 or value.ndim != 3 or not value.is_contiguous():
-        raise ValueError('AITER packing needs contiguous uint8 [experts, N, K/2]')
-    return (((value << 4) | (value >> 4)) ^ 0x88).contiguous()
-
-
 def _device_supported(value):
     if value.device.type != 'cuda':
         return False
     arch = torch.cuda.get_device_properties(value.device).gcnArchName.split(':')[0]
     return arch in ('gfx938', 'gfx936')
-
-
-def _vendor_api():
-    from aiter.moe import (
-        MoeQuantType, MoeSolutionType, aiter_moe, aiter_moe_shfl_weight,
-        get_aiter_moe_config,
-    )
-    from hcu_adapter._base import Missing
-
-    for value in (aiter_moe, aiter_moe_shfl_weight, get_aiter_moe_config):
-        if isinstance(value, Missing) or not callable(value):
-            raise RuntimeError('Requested AITER W4A8 native API is unavailable')
-    return SimpleNamespace(execute=aiter_moe, prepare=aiter_moe_shfl_weight,
-                           config=get_aiter_moe_config,
-                           w4a8=MoeQuantType.W4A8, moe_c=MoeSolutionType.MOE_C)
 
 
 def _raw_offload_vendor_api():
@@ -111,25 +95,6 @@ class HYV4FlashAiterW4A8Config(HYV4FlashW4A8Config):
         return method
 
 
-class _MissingShape(RuntimeError):
-    """AITER reported no plan. Malformed plans and launch errors still propagate."""
-
-
-def _w4a8_config(query, tokens, experts, intermediate, hidden, topk, quant_type, solution):
-    ok, config = query(
-        tokens, experts, 2 * intermediate, hidden, hidden, topk, 0, torch.bfloat16,
-        quant_type, activation='silu', gated=True, spec_sol_type=solution,
-    )
-    if (not ok or config.solution_type != solution or config.quant_type != quant_type
-            or config.dtype != torch.bfloat16 or not config.need_shuffle
-            or config.need_shuffle_scale):
-        error = RuntimeError if ok else _MissingShape
-        raise error(
-            'AITER MOE_C W4A8 configuration unavailable/incompatible: '
-            f'M={tokens}, E={experts}, N={intermediate}, K={hidden}, topk={topk}')
-    return config
-
-
 def _tile_routes(ids, rank, offsets, remote):
     local = ids - rank * 128
     in_range = (local >= 0) & (local < 128)
@@ -178,6 +143,11 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
     _supports_ep = True
     _use_packed_routes = False
     _expert_parallel = False
+    _allow_raw_triton = False
+
+    @staticmethod
+    def _supports_device(value):
+        return _device_supported(value)
 
     def _check_graph_worker(self, device):
         from .fullgraph_runner import _require_qualified_graph_worker
@@ -201,6 +171,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             self._api.config, _w4a8_config, tokens, self._experts,
             self.intermediate // self._partitions,
             self.hidden, self.moe.experts_per_token, self._api.w4a8, self._api.moe_c,
+            self._allow_raw_triton,
         )
 
     def create_weights(self, layer, *args, **kwargs):
@@ -221,6 +192,9 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             raise NotImplementedError('Flash W4A8 EP requires resident expert weights')
         return super().create_weights(layer, *args, **kwargs)
 
+    def _validate_capture_plans(self):
+        """Additional layout checks for consumers with a fixed capture grid."""
+
     def validate_weight_update(self, layer, *, operation):
         # Native repacking replaces CT storage and is deliberately one-shot.
         raise NotImplementedError(f"AITER W4A8 requires restart for {operation}")
@@ -230,8 +204,8 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             raise RuntimeError('AITER W4A8 weights already processed; cannot repack')
         if self.moe.moe_backend != 'aiter':
             raise ValueError('Flash AITER W4A8 requires explicit moe_backend=aiter')
-        if not _device_supported(layer.w13_weight_packed):
-            raise NotImplementedError('Flash AITER W4A8 requires gfx938 or gfx936')
+        if not self._supports_device(layer.w13_weight_packed):
+            raise NotImplementedError('Unsupported device for the selected AITER W4A8 method')
         if self._graph_admitted:
             self._check_graph_worker(layer.w13_weight_packed.device)
         if self._expert_parallel:
@@ -270,6 +244,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             try:
                 vendor_config = self._config_for_tokens(1)
                 self._config_for_tokens(self.moe.max_num_tokens)
+                self._validate_capture_plans()
             except _MissingShape:
                 self._triton_fallback = True
         if self._triton_fallback:
@@ -300,6 +275,14 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 dtype=torch.bfloat16, topk=self.moe.experts_per_token,
                 activation='silu', quant_dtype_a=torch.int8, backend='auto',
                 max_num_tokens=self.moe.max_num_tokens,
+            )
+        elif self._allow_raw_triton and vendor_config.solution_type == 'triton':
+            # AITER Triton reads signed high-nibble-first INT4. It expands
+            # into [-8, 7], so the original CT scales are already correct.
+            w1, w2 = w1.view(torch.int8), w2.view(torch.int8)
+            prepared = SimpleNamespace(
+                layout='triton_w4a8', w1_scale=layer.w13_weight_scale.float(),
+                w2_scale=layer.w2_weight_scale.float(),
             )
         else:
             scale1 = layer.w13_weight_scale
@@ -376,8 +359,8 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         self._schema = _parameter_schema(layer)
         self._weights_processed = True
         logger.info_once(
-            'HY4 W4A8 MoE: backend=%s E=%s N=%s K=%s topk=%s layout=%s',
-            'fused_moe (CPU weight offload)' if raw_offload else 'aiter_moe/moe_c',
+            'HCU W4A8 MoE: backend=%s E=%s N=%s K=%s topk=%s layout=%s',
+            'fused_moe (CPU weight offload)' if raw_offload else 'aiter_moe',
             experts, self.intermediate, self.hidden,
             self.moe.experts_per_token, prepared.layout,
         )
@@ -471,8 +454,8 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             ))
         ):
             raise RuntimeError('AITER W4A8 raw offload parameter schema/device changed')
-        if x.dtype != torch.bfloat16 or not _device_supported(x):
-            raise ValueError('AITER W4A8 requires gfx938 or gfx936 BF16 activations')
+        if x.dtype != torch.bfloat16 or not self._supports_device(x):
+            raise ValueError('AITER W4A8 requires supported HCU BF16 activations')
         if (x.ndim != 2 or x.shape[1] != self.hidden or x.shape[0] > self.moe.max_num_tokens
                 or topk_ids.shape != topk_weights.shape or topk_ids.ndim != 2
                 or topk_ids.shape != (x.shape[0], self.moe.experts_per_token)
@@ -550,7 +533,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                 values, *native_weights, weights, ids,
                 moe_config=self._config_for_tokens(x.shape[0]), activation='silu',
                 w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
-                use_weight_shuffle=True, output_dtype=torch.bfloat16,
-                gemm1_limit=self._limit,
+                use_weight_shuffle=self._prepared.layout != 'triton_w4a8',
+                output_dtype=torch.bfloat16, gemm1_limit=self._limit,
             )
         return self._mask_output(result, active)

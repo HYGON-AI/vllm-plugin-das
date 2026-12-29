@@ -470,6 +470,7 @@ def test_single_mtp_decoder_checks_all_native_experts(monkeypatch, backend, vari
 
 @pytest.mark.parametrize("backend", [
     "deepep_high_throughput", "deepep_low_latency", "allgather_reducescatter", "tp-aiter",
+    "tp-aiter-packed",
 ])
 @pytest.mark.parametrize("linear_bits", [8, 4, None])
 @pytest.mark.parametrize("rule, expected", [
@@ -558,7 +559,18 @@ def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits,
     monkeypatch.setattr(provider, "_is_hcu", lambda: True)
     monkeypatch.setattr(environment, "optional_custom_ops_allowed", lambda: True)
     core_int8 = provider.CompressedTensorsW8A8Int8MoEMethod
-    tp_only = backend == "tp-aiter"
+    tp_only = backend in ("tp-aiter", "tp-aiter-packed")
+    packed_tp = backend == "tp-aiter-packed"
+    w4_method = provider.ChannelW4A8Method
+    if packed_tp:
+        from hcu_vllm_das.models.hy_v4_flash import w4a8
+        from hcu_vllm_das.quantization import ct_aiter_tp
+
+        monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+        monkeypatch.setattr(ct_aiter_tp, "_device_architecture", lambda: "gfx936")
+        w4_method = ct_aiter_tp.CTTPAiterW4A8Method
+        if rule == "alias":
+            packed["targets"].append(r"re:^model\.layers\.0\.mlp\.experts\.\d+\.(gate|up|down)_proj$")
     selected = []
 
     def select_backend(*, config, **kwargs):
@@ -575,9 +587,18 @@ def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits,
     quant.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     hf = SimpleNamespace(num_hidden_layers=78, num_nextn_predict_layers=1)
     cfg = SimpleNamespace(quant_config=quant, model_config=SimpleNamespace(hf_config=hf))
+    if packed_tp:
+        cfg.load_config = SimpleNamespace(load_format="auto")
+        cfg.offload_config = None
+        cfg.compilation_config = SimpleNamespace(
+            cudagraph_mode=ct_aiter_tp.CUDAGraphMode.FULL_AND_PIECEWISE,
+            cudagraph_capture_sizes=[1, 4, 16])
+        monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: cfg)
+        monkeypatch.setattr(ct_aiter_tp, "get_current_vllm_config", lambda: cfg)
+        monkeypatch.setattr(w4a8, "get_current_vllm_config", lambda: cfg)
     draft = provider.single_decoder_config(cfg).quant_config
 
-    def check(config, kind):
+    def check(config, kind, prefix=prefix):
         selected.clear()
         layer = object.__new__(provider.RoutedExperts)
         torch.nn.Module.__init__(layer)
@@ -589,6 +610,16 @@ def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits,
             hidden_dim_unpadded=512, intermediate_size_per_partition_unpadded=256,
             moe_parallel_config=SimpleNamespace(use_ep=not tp_only, tp_size=8 if tp_only else 1,
                                                 all2all_backend="allgather_reducescatter" if tp_only else backend))
+        if packed_tp:
+            layer.apply_router_weight_on_input = False
+            vars(layer.moe_config.moe_parallel_config).update(
+                tp_rank=1, ep_size=1, dp_size=1, pcp_size=1, enable_eplb=False)
+            vars(layer.moe_config).update(
+                tp_size=8, ep_size=1, dp_size=1, pcp_size=1, is_sequence_parallel=False,
+                in_dtype=torch.bfloat16, num_experts=2, num_local_experts=2, experts_per_token=1,
+                hidden_dim=512, intermediate_size_per_partition=256, max_num_tokens=16,
+                activation=SimpleNamespace(value="silu"), is_lora_enabled=False,
+                swiglu_alpha=None, swiglu_beta=None)
         if kind == "error":
             with pytest.raises(ValueError, match="uniform|same scheme|multiple"):
                 config.get_quant_method(layer, prefix)
@@ -596,10 +627,11 @@ def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits,
             return
         result = config.get_quant_method(layer, prefix)
         if tp_only:
-            assert selected == ([] if kind == "bf16" else [("aiter", False)])
+            uses_int8 = kind == "int8" or (kind == "w4" and not packed_tp)
+            assert selected == ([("aiter", False)] if uses_int8 else [])
         int8_method = (core_int8 if tp_only or backend == "allgather_reducescatter"
                        else provider.DeepEPChannelInt8Method)
-        assert type(result) is {"w4": provider.ChannelW4A8Method, "int8": int8_method,
+        assert type(result) is {"w4": w4_method, "int8": int8_method,
                                 "bf16": UnquantizedFusedMoEMethod}[kind]
         result.create_weights(layer, 2, 512, 256, torch.bfloat16, weight_loader=layer.weight_loader)
         weights = {"w4": {"_packed": torch.int32, "_shape": torch.int64, "_scale": torch.float32},
@@ -613,6 +645,8 @@ def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits,
     # The target never inherits the single-decoder alias.
     default = {8: "int8", 4: "w4", None: "bf16"}[linear_bits]
     check(quant, default if rule == "alias" else expected)
+    if packed_tp and rule == "alias":
+        check(quant, "w4", "model.layers.0.mlp.experts")
 
 
 @pytest.mark.parametrize("backend", ["deepep_high_throughput", "deepep_low_latency", "deepep_auto",

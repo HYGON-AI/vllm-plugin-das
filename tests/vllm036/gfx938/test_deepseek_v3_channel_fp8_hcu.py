@@ -140,3 +140,68 @@ def test_native_asm_graph_replays_changed_input_and_routing(weights, tokens):
         torch.cuda.synchronize()
         torch.testing.assert_close(captured, eager, rtol=0, atol=0)
         assert_numerics(captured, reference(hidden, routing, indices, raw))
+
+
+@torch.inference_mode()
+def test_ordinary_ct_aiter_local_forward_and_changed_graph(weights):
+    """One TP-local shard on one gfx938. No model loader or inter-rank reduction."""
+    from hcu_adapter.bridges.vllm import hcu_runtime_plugin
+    from hcu_adapter.bridges.vllm_model_load import POST_MODEL_LOAD_WORKER
+
+    hcu_runtime_plugin()
+    from hcu_vllm_das.quantization.ct_aiter_fp8 import CTChannelFp8Method
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.kernel import KernelConfig
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig, FusedMoEParallelConfig, MoEActivation, RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.quantization import get_quantization_config
+    from vllm.v1.worker import workspace
+
+    raw, _, problem = weights
+    quant = get_quantization_config("compressed-tensors").from_config(dict(
+        quant_method="compressed-tensors", format="float-quantized", config_groups={
+            "group": dict(targets=["Linear"], weights=dict(num_bits=8, type="float", strategy="channel",
+                                                          symmetric=True, dynamic=False),
+                          input_activations=dict(num_bits=8, type="float", strategy="token",
+                                                 symmetric=True, dynamic=True))}))
+    config = VllmConfig(kernel_config=KernelConfig(moe_backend="aiter"))
+    config.parallel_config.worker_cls = POST_MODEL_LOAD_WORKER
+    config.parallel_config.distributed_executor_backend = "uni"
+    if not workspace.is_workspace_manager_initialized():
+        workspace.init_workspace_manager(torch.device("cuda", torch.cuda.current_device()))
+    with set_current_vllm_config(config):
+        p = FusedMoEParallelConfig.make_no_parallel()
+        p.tp_size, p.tp_rank = 8, 1
+        moe = FusedMoEConfig(
+            num_experts=256, num_local_experts=256, num_logical_experts=256, experts_per_token=8,
+            hidden_dim=7168, intermediate_size=2048, activation=MoEActivation.SILU, device="cuda",
+            routing_method=RoutingMethodType.Default, moe_parallel_config=p,
+            in_dtype=torch.bfloat16, moe_backend="aiter", max_num_tokens=256,
+        )
+        maps = ExpertMapManager(7168, 8, 256, 0, None, p, "linear", False)
+        with torch.device("cuda"):
+            layer = RoutedExperts("model.layers.0.mlp.experts", torch.bfloat16, moe, quant, maps)
+        method = layer.quant_method
+        assert type(method) is CTChannelFp8Method
+        assert method.problem.weight_key == problem.weight_key
+        for name, tensor in zip(("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"), raw):
+            getattr(layer, name).copy_(tensor)
+        method.process_weights_after_loading(layer)
+        method.process_weights_after_loading(layer)
+        hidden, routing, indices = inputs(16)
+        for _ in range(3):
+            layer.forward_modular(hidden, routing, indices)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = layer.forward_modular(hidden, routing, indices)
+        for _ in range(2):
+            for dst, src in zip((hidden, routing, indices), inputs(16)):
+                dst.copy_(src)
+            eager = layer.forward_modular(hidden, routing, indices)
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(captured, eager, rtol=0, atol=0)
+            assert_numerics(captured, reference(hidden, routing, indices, raw))

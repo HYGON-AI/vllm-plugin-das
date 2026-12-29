@@ -16,10 +16,27 @@ def schema_matches(weight, activation, *, weight_bits=4):
         and value(activation,'dynamic') is True)
 
 
+def packed_channel(scheme, default_format):
+    if not scheme or (scheme.get("format") or default_format) != "pack-quantized":
+        return False
+    w, a = scheme.get("weights"), scheme.get("input_activations")
+    return (
+        schema_matches(w, a)
+        and getattr(a, "group_size", None) in (None, -1)
+        and not scheme.get("output_activations")
+        and not any(
+            getattr(q, key, None) is not None
+            for q in (w, a)
+            for key in ("actorder", "scale_dtype")
+        )
+    )
+
+
 def channel_int4_group(group, default_format=None):
     """An explicit group format takes precedence over the checkpoint default."""
     return (isinstance(group, dict)
-            and group.get("format", default_format) == "pack-quantized"
+            and (group.get("format") if group.get("format") is not None else default_format)
+            == "pack-quantized"
             and not group.get("output_activations")
             and schema_matches(group.get("weights"), group.get("input_activations")))
 

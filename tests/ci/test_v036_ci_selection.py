@@ -120,6 +120,7 @@ class SelectionTests(unittest.TestCase):
         sys.path.insert(0, str(ROOT / 'tools'))
         from run_v036_ci import test_files
         expected = {'tests/vllm036/test_aiter_int8_public_hcu.py',
+                    'tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py',
                     'tests/vllm036/test_ct_int8_ll_hcu.py',
                     'tests/vllm036/test_aiter_int8_ct_graph_hcu.py'}
         for tier in ('device', 'device-gfx938'):

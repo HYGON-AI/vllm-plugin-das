@@ -3,23 +3,7 @@
 
 from functools import wraps
 
-from ..quantization.ct_w4a8_schema import schema_matches
-
-
-def packed_channel(scheme, default_format):
-    if not scheme or (scheme.get("format") or default_format) != "pack-quantized":
-        return False
-    w, a = scheme.get("weights"), scheme.get("input_activations")
-    return (
-        schema_matches(w, a)
-        and getattr(a, "group_size", None) in (None, -1)
-        and not scheme.get("output_activations")
-        and not any(
-            getattr(q, key, None) is not None
-            for q in (w, a)
-            for key in ("actorder", "scale_dtype")
-        )
-    )
+from ..quantization.ct_w4a8_schema import packed_channel
 
 
 def install_draft_config():

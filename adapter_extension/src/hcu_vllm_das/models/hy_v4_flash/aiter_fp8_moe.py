@@ -168,7 +168,7 @@ class HYV4FlashAiterFP8Config(CompressedTensorsConfig):
 
 
 class HYV4FlashAiterFP8Experts(AiterFp8ChannelExperts):
-    """Raw FN FP8 ASM stages and clamped SiLU, inside the official modular runner."""
+    """FN FP8 and clamped SiLU with the selected AITER plan in Core's modular runner."""
 
     use_shuffle = False
 

@@ -1,7 +1,7 @@
 """Real public CT loader, postprocessing and complete forward/Graph contract.
 
 A fresh process activates the real Adapter owner and registered INT8 expert.
-These are single-GPU TP1 component tests; model/router/padded-serving/reload
+These are single-GPU TP1 or TP8 rank-local tests; model/router/padded-serving/reload
 acceptance and performance require their own gates.
 """
 import json
@@ -26,7 +26,11 @@ def test_public_ct_small_config_miss_full_forward_and_changed_graph():
     _run_component('bfloat16', 3, True)
 
 
-def _run_component(dtype, tokens, small):
+def test_public_ct_w8a8_tp8_rank1_moe_c_and_changed_graph():
+    _run_component('bfloat16', 16, False, tp_w8a8=True)
+
+
+def _run_component(dtype, tokens, small, *, tp_w8a8=False):
     if os.environ.get('HCU_VLLM036_AITER_INT8_LIVE') != '1':
         pytest.skip('set HCU_VLLM036_AITER_INT8_LIVE=1 for public CT forward')
     env = dict(os.environ)
@@ -34,6 +38,8 @@ def _run_component(dtype, tokens, small):
     env.pop('HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS', None)
     command = [sys.executable, '-P', '-B', __file__, '--component',
         '--dtype', dtype, '--tokens', str(tokens)] + (['--small'] if small else [])
+    if tp_w8a8:
+        command.append('--tp-w8a8')
     process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
@@ -46,10 +52,10 @@ def _run_component(dtype, tokens, small):
     rows = [json.loads(line[len(TAG):]) for line in stdout.splitlines() if line.startswith(TAG)]
     assert len(rows) == 1 and rows[0]['graph_replays'] == 6, stdout
     assert rows[0]['raw_generations'] == 2
-    assert rows[0]['route'] == ('official-triton' if small else 'asm')
+    assert rows[0]['route'] == ('moe_c' if tp_w8a8 else 'official-triton' if small else 'asm')
 
 
-def _metrics(actual, reference):
+def _metrics(actual, reference, *, tp_w8a8=False):
     import torch
     assert actual.shape == reference.shape and actual.dtype == reference.dtype
     assert torch.isfinite(actual).all() and torch.isfinite(reference).all()
@@ -61,11 +67,48 @@ def _metrics(actual, reference):
     nrmse = (delta.square().mean().sqrt() / rms).item()
     error = delta.abs().max().item()
     assert rms >= 1e-3, rms
-    assert nmae <= .03 and nrmse <= .03 and error <= .001, (rms, nmae, nrmse, error)
-    return dict(reference_rms=rms, nmae=nmae, nrmse=nrmse, max_abs_error=error)
+    result = dict(reference_rms=rms, nmae=nmae, nrmse=nrmse, max_abs_error=error)
+    assert nmae <= .03 and nrmse <= .03, result
+    if tp_w8a8:
+        # The TP8 workload has a different output scale. Apply the same
+        # relative budget to the infinity norm, without dividing by tiny logits.
+        import math
+        assert reference.dtype == torch.bfloat16
+        peak = b.abs().max().item()
+        peak_ulp = math.ldexp(torch.finfo(reference.dtype).eps, math.floor(math.log2(peak)))
+        result.update(reference_peak=peak, relative_peak_error=error / peak,
+                      peak_ulp=peak_ulp, error_in_peak_ulps=error / peak_ulp)
+        assert error <= .03 * peak, result
+    else:
+        assert error <= .001, result
+    return result
 
 
-def _layer(config, dtype, backend, experts, hidden, width, topk):
+def _cpu_w8a8(inputs, raw):
+    """Independent CT arithmetic using only selected raw experts on CPU."""
+    import torch
+    x, weights, ids = (t.cpu() for t in inputs)
+    w13, w2, s13, s2 = raw
+
+    def project(a, w, scale):
+        # Core int8_utils: symmetric per-token, libdevice.round (ties away).
+        peak = a.abs().amax(-1, keepdim=True).clamp_min(1e-10)
+        v = a * (127 / peak)
+        q = v.sign() * (v.abs() + .5).floor()
+        # Integer dots are exact in FP32 for this fixture (6144*127*16 < 2**24).
+        return (q @ w.float().T) * (peak / 127) * scale.T
+
+    routed = torch.empty((*ids.shape, x.shape[1]), dtype=x.dtype)
+    for expert in ids.unique().tolist():
+        rows, slots = torch.where(ids == expert)
+        gate, up = project(x[rows].float(), w13[expert], s13[expert]).to(x.dtype).float().chunk(2, -1)
+        hidden = (torch.nn.functional.silu(gate) * up).to(x.dtype)
+        down = project(hidden.float(), w2[expert], s2[expert])
+        routed[rows, slots] = (down * weights[rows, slots, None]).to(x.dtype)
+    return routed.float().sum(1).to(x.dtype)
+
+
+def _layer(config, dtype, backend, experts, hidden, width, topk, *, tp_w8a8=False):
     import copy
     import torch
     from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, FusedMoEParallelConfig, RoutingMethodType, MoEActivation
@@ -73,9 +116,11 @@ def _layer(config, dtype, backend, experts, hidden, width, topk):
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsConfig
     parallel = FusedMoEParallelConfig.make_no_parallel()
+    if tp_w8a8:
+        parallel.tp_size, parallel.tp_rank = 8, 1
     moe = FusedMoEConfig(num_experts=experts, num_local_experts=experts,
         num_logical_experts=experts, experts_per_token=topk, hidden_dim=hidden,
-        intermediate_size=width, activation=MoEActivation.SILU, device='cuda',
+        intermediate_size=width * parallel.tp_size, activation=MoEActivation.SILU, device='cuda',
         routing_method=RoutingMethodType.Default, moe_parallel_config=parallel,
         in_dtype=dtype, moe_backend=backend)
     maps = ExpertMapManager(hidden, topk, experts, 0, None, parallel, 'linear', False)
@@ -87,6 +132,7 @@ def _layer(config, dtype, backend, experts, hidden, width, topk):
 
 
 def _load(layer, raw):
+    import torch
     w13, w2, s1, s2 = raw
     width = w13.shape[1] // 2
     def weights():
@@ -97,14 +143,29 @@ def _load(layer, raw):
             yield f'{expert}.gate_proj.weight_scale', s1[expert, :width]
             yield f'{expert}.up_proj.weight_scale', s1[expert, width:]
             yield f'{expert}.down_proj.weight_scale', s2[expert]
-    assert len(list(layer.load_weights(weights()))) == 6 * w13.shape[0]
+    def checkpoint():
+        for name, value in weights():
+            if layer.moe_config.tp_size == 8 and not name.endswith('down_proj.weight_scale'):
+                # Supply the full CT shape, but only rank 1 has the reference values.
+                axis = 1 if name.endswith('down_proj.weight') else 0
+                shape = list(value.shape)
+                shape[axis] *= 8
+                full = value.new_zeros(shape)
+                full.chunk(8, dim=axis)[1].copy_(value)
+                value = full
+            yield name, value
+    assert len(list(layer.load_weights(checkpoint()))) == 6 * w13.shape[0]
+    packed = layer.moe_config.tp_size == 8
+    if packed:
+        for name, source in zip(['w13_weight', 'w2_weight'], raw):
+            assert torch.equal(getattr(layer, name).cpu(), source)
     layer.quant_method.process_weights_after_loading(layer)
-    import torch
     for name, source in zip(['w13_weight', 'w2_weight', 'w13_weight_scale', 'w2_weight_scale'], raw):
-        assert torch.equal(getattr(layer, name).cpu(), source)
+        expected_equal = not packed or name.endswith('_scale')
+        assert torch.equal(getattr(layer, name).cpu(), source) == expected_equal
 
 
-def _component(dtype_name, tokens, small):
+def _component(dtype_name, tokens, small, *, tp_w8a8=False):
     import ctypes
     import hashlib
     import importlib.metadata
@@ -142,13 +203,26 @@ def _component(dtype_name, tokens, small):
     config = VllmConfig(kernel_config=KernelConfig(moe_backend='aiter'))
     dtype = getattr(torch, dtype_name)
     experts, hidden, width, topk = (8, 256, 128, 2) if small else (256, 2048, 512, 8)
+    if tp_w8a8:
+        experts, hidden, width, topk = 256, 6144, 256, 8
     scheme = dict(quant_method='compressed-tensors', format='int-quantized', ignore=[],
         config_groups={'group_0':dict(targets=['Linear'],
             weights=dict(num_bits=8, type='int', strategy='channel', symmetric=True),
             input_activations=dict(num_bits=8, type='int', strategy='token', symmetric=True, dynamic=True))})
     states, plans = [], []
     counts = dict(asm=0, official_triton=0)
+    if tp_w8a8:
+        counts.update(shuffle=0, moe_c=0)
     def observe(frame, event, result):
+        if tp_w8a8 and event == 'call':
+            if frame.f_code is vendor.aiter_moe_shfl_weight.__code__:
+                counts['shuffle'] += 1
+            if frame.f_code is vendor.aiter_moe.__code__:
+                plan = frame.f_locals['moe_config']
+                assert plan.solution_type == vendor.MoeSolutionType.MOE_C
+                assert plan.quant_type == vendor.MoeQuantType.W8A8
+                assert frame.f_locals['use_weight_shuffle']
+                counts['moe_c'] += 1
         if event == 'call' and frame.f_code is int8_asm.execute.__code__: counts['asm'] += 1
         if event == 'call' and frame.f_code is fused_experts_impl.__code__: counts['official_triton'] += 1
         if (event == 'return' and frame.f_code is vendor.get_aiter_moe_config.__code__
@@ -156,7 +230,7 @@ def _component(dtype_name, tokens, small):
             found, selected = result
             plans.append(dict(found=found, solution=str(getattr(selected,'solution_type',None)), config=getattr(selected,'config',None)))
     with set_current_vllm_config(config), torch.inference_mode():
-        layer = _layer(scheme, dtype, 'aiter', experts, hidden, width, topk)
+        layer = _layer(scheme, dtype, 'aiter', experts, hidden, width, topk, tp_w8a8=tp_w8a8)
         twin = _layer(scheme, dtype, 'triton', experts, hidden, width, topk)
         assert layer.quant_method.int8_backend.value == 'aiter'
         x = torch.empty((tokens, hidden), device='cuda', dtype=dtype)
@@ -177,27 +251,45 @@ def _component(dtype_name, tokens, small):
                 torch.randint(-16, 17, (experts, hidden, width), dtype=torch.int8, generator=rng),
                 torch.rand((experts, 2 * width, 1), generator=rng) * .006 + .0015,
                 torch.rand((experts, hidden, 1), generator=rng) * .006 + .0015)
-            for target in (layer, twin): _load(target, raw)
-            del target, raw
+            if tp_w8a8:
+                sys.setprofile(observe)
+                try: _load(layer, raw)
+                finally: sys.setprofile(None)
+                assert counts['shuffle'] == generation + 1, counts
+            else:
+                _load(layer, raw)
+            _load(twin, raw)
+            if not tp_w8a8:
+                del raw
             current = {name:p.data_ptr() for name,p in layer.named_parameters()}
             if pointers is None: pointers = current
             else: assert current == pointers
             assert type(layer.quant_method.moe_kernel.fused_experts).__name__ == 'HcuAiterInt8Experts'
             change(generation, 0)
             if graph is None:
+                inputs = tuple(t.clone() for t in (x, weights, ids))
                 sys.setprofile(observe)
-                try: initial = forward()
+                try: initial = forward().clone()
                 finally: sys.setprofile(None)
-                _metrics(initial, twin.forward_modular(x, weights, ids))
+                _metrics(initial, twin.forward_modular(*inputs), tp_w8a8=tp_w8a8)
                 del initial
                 for _ in range(2): forward()
                 torch.cuda.synchronize()
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph): output = forward()
+                if tp_w8a8: sys.setprofile(observe)
+                try:
+                    with torch.cuda.graph(graph): output = forward()
+                finally:
+                    if tp_w8a8: sys.setprofile(None)
             for state in (0, 1, 2):
                 change(generation, state)
+                inputs = tuple(t.clone() for t in (x, weights, ids))
+                if tp_w8a8:
+                    oracle = _cpu_w8a8(inputs, raw)
                 eager = forward().clone()
-                reference = twin.forward_modular(x, weights, ids).clone()
+                reference = twin.forward_modular(*inputs).clone()
+                if tp_w8a8:
+                    change(generation, state)
                 graph.replay(); torch.cuda.synchronize()
                 saved = output.clone()
                 if state == 2 and tokens == 1:
@@ -206,13 +298,24 @@ def _component(dtype_name, tokens, small):
                     assert not torch.count_nonzero(saved)
                     states.append(dict(generation=generation,state=state,
                         deliberate_zero_route=True))
+                elif tp_w8a8:
+                    torch.testing.assert_close(saved, eager, atol=0, rtol=0)
+                    states.append(dict(generation=generation,state=state,
+                        official_triton=_metrics(saved, reference, tp_w8a8=True),
+                        eager_exact=True, cpu=_metrics(saved.cpu(), oracle, tp_w8a8=True),
+                        triton_cpu=_metrics(reference.cpu(), oracle, tp_w8a8=True)))
                 else:
                     states.append(dict(generation=generation,state=state,
                         official_triton=_metrics(saved,reference),eager=_metrics(saved,eager)))
                 if state == 2: assert not torch.count_nonzero(saved[0])
                 del eager, reference, saved
-    route = 'official-triton' if small else 'asm'
-    assert counts['asm'] == (0 if small else 1) and counts['official_triton'] == (1 if small else 0), counts
+            if tp_w8a8:
+                del raw
+    route = 'moe_c' if tp_w8a8 else 'official-triton' if small else 'asm'
+    assert counts['asm'] == int(route == 'asm') and counts['official_triton'] == int(small), counts
+    if tp_w8a8:
+        assert counts['moe_c'] == 2 and counts['shuffle'] == 2, counts
+        assert any(plan['found'] and plan['solution'] == 'moe_c' for plan in plans), plans
     report = dict(architecture=architecture,provider_architecture=get_gfx(),pci=pci.value.decode(),
         core=importlib.metadata.version('vllm'),core_origin=vllm.__file__,
         platform=type(current_platform).__module__+'.'+type(current_platform).__name__,
@@ -222,6 +325,8 @@ def _component(dtype_name, tokens, small):
         graph_replays=6,route=route,observed_initial_eager_calls=counts,plans=plans,states=states,
         factor=int8_activation.compile_factor(),padding_policy=os.environ.get('VLLM_MOE_SKIP_PADDING'),
         scope='Actual public host activation, CT raw loader/postprocess, complete official kernel forward and6changed Graph replays including2raw loader generations. No physicalTP/router/padded-serving/public engine reload/model/performance/clean claim.')
+    if tp_w8a8:
+        report.update(scope='TP8 rank 1 local W8A8, two loads, six changed graph replays. No all-reduce.')
     print(TAG + json.dumps(report,default=str),flush=True)
 
 
@@ -232,5 +337,6 @@ if __name__ == '__main__':
     parser.add_argument('--dtype', choices=['bfloat16','float16'], required=True)
     parser.add_argument('--tokens', type=int, required=True)
     parser.add_argument('--small', action='store_true')
+    parser.add_argument('--tp-w8a8', action='store_true')
     args = parser.parse_args()
-    _component(args.dtype,args.tokens,args.small)
+    _component(args.dtype,args.tokens,args.small,tp_w8a8=args.tp_w8a8)
