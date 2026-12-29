@@ -415,6 +415,12 @@ Run the W4A8 and W8A8 targets separately with the upstream HY4 reasoning and
 tool parsers. Verify that Core owns both registry entries. Restrict HCU
 sparse attention to the Flash decoder under the custom-op switch. Check
 duplicate and undeclared draft tensors and missing target weights.
+Run `python -P tests/vllm036/test_hy41_flash.py 1 "$MODEL"` against an
+installed wheel and a local Flash VL checkpoint. Confirm that Core resolves
+the VL class with `--language-model-only`, then compare all three text M-RoPE
+axes with Core, including signed PD offsets. Keep media requests, standard
+HY4, token transport and position staging with Core. The reported byte
+counts measure CPU position storage only.
 Test DFly separately. A fuse012 draft with logit correction requires its
 own validation. Never rewrite it to slot0 or enable hidden correction to
 pass configuration checks. Record target generation and draft acceptance

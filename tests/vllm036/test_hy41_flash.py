@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -58,7 +59,105 @@ def test_master_switch(monkeypatch):
     assert calls == [
         ("vllm.config.vllm", flash._bind_graph_policy),
         ("vllm.models.hy_v4_flash.amd.model", flash._bind),
+        ("vllm.models.hy_v4_flash.common.vl_model", flash._bind_text_positions),
     ]
+
+
+def test_text_positions_only_on_inherited_flash_method(monkeypatch):
+    class Standard:
+        def get_mrope_input_positions(self, input_tokens, mm_features):
+            return input_tokens, mm_features
+
+    class Flash(Standard):
+        pass
+
+    runtime = SimpleNamespace(is_hcu_platform=lambda: False)
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.models.hy_v4_flash.runtime", runtime)
+    module = SimpleNamespace(HYV4VLForConditionalGeneration=Standard,
+                             HYV4FlashVLForConditionalGeneration=Flash)
+    native = Standard.get_mrope_input_positions
+    monkeypatch.setattr(flash.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    flash._bind_text_positions(module)
+    assert Flash.get_mrope_input_positions is native
+    runtime.is_hcu_platform = lambda: True
+    flash._bind_text_positions(module)
+    selected = Flash.get_mrope_input_positions
+    assert selected is not native and Standard.get_mrope_input_positions is native
+    flash._bind_text_positions(module)
+    assert Flash.get_mrope_input_positions is selected
+
+    class LengthOnly:
+        def __len__(self):
+            return 65536
+
+    torch = SimpleNamespace(long=object(), arange=Mock())
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    positions, delta = Flash().get_mrope_input_positions(LengthOnly(), [])
+    torch.arange.assert_called_once_with(65536, dtype=torch.long, device="cpu")
+    torch.arange.return_value.expand.assert_called_once_with(3, -1)
+    assert positions is torch.arange.return_value.expand.return_value and delta == 0
+    features = [object()]
+    assert Flash().get_mrope_input_positions([42], features) == ([42], features)
+    monkeypatch.setattr(flash.hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    assert Flash().get_mrope_input_positions([42], []) == ([42], [])
+
+    # Keep a future Flash-specific implementation in control.
+    monkeypatch.setattr(flash.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+
+    def custom(*args):
+        raise AssertionError
+
+    Flash.get_mrope_input_positions = custom
+    flash._bind_text_positions(module)
+    assert Flash.get_mrope_input_positions is custom
+
+
+def _check_installed_positions(enabled, checkpoint=None):
+    import torch
+    from vllm.models.hy_v4.common.vl_model import HYV4VLForConditionalGeneration
+    from vllm.models.hy_v4_flash.common.vl_model import HYV4FlashVLForConditionalGeneration
+    from vllm.v1.worker.gpu.mm.rope import RopeState
+
+    cls = HYV4FlashVLForConditionalGeneration
+    if checkpoint:
+        from vllm.engine.arg_utils import EngineArgs
+        from vllm.model_executor.model_loader.utils import get_model_architecture
+
+        config = EngineArgs(model=checkpoint, language_model_only=True).create_model_config()
+        cls, arch = get_model_architecture(config)
+        assert cls is HYV4FlashVLForConditionalGeneration, arch
+        assert config.get_multimodal_config().language_model_only
+        assert config.uses_mrope and config.mrope_num_dims == 3
+        print(f"{arch} language_model_only=True mrope_num_dims=3 quant={config.quantization}")
+
+    native = HYV4VLForConditionalGeneration.get_mrope_input_positions
+    selected = cls.get_mrope_input_positions
+    assert (selected is not native) == enabled
+    writes = []
+    state = SimpleNamespace(
+        num_dims=3, prefill_delta=SimpleNamespace(np={}),
+        prefill_positions=SimpleNamespace(stage_write=lambda *args: writes.append(args)),
+    )
+    model = object.__new__(cls)
+    for length, offset in ((0, None), (1, 2), (65536, None), (31, -4)):
+        tokens = list(range(length))
+        expected, delta = native(None, tokens, [])
+        actual, got_delta = selected(None, tokens, [])
+        torch.testing.assert_close(actual, expected)
+        assert got_delta == delta == 0
+        if enabled:
+            assert actual.stride(0) == 0
+        writes.clear()
+        RopeState.init_prefill_positions(state, 1, model, tokens, [], offset)
+        assert state.prefill_delta.np[1] == (offset or 0)
+        assert [(row, start) for row, start, _ in writes] == [(3, 0), (4, 0), (5, 0)]
+        shifted = (expected + (offset or 0)).clamp_min(0)
+        for axis, (_, _, values) in enumerate(writes):
+            torch.testing.assert_close(torch.from_numpy(values), shifted[axis])
+        if checkpoint:
+            print(f"tokens={length} delta={offset} axes_verified={len(writes)} "
+                  f"storage_bytes={actual.untyped_storage().nbytes()} "
+                  f"native_bytes={expected.untyped_storage().nbytes()}")
 
 
 @pytest.mark.hcu
@@ -86,6 +185,8 @@ if __name__ == "__main__":
     from vllm.models.hy_v4_flash.amd import model
 
     assert is_hcu_platform(), "The decoder binding test requires a visible HCU"
+    assert len(sys.argv) in (2, 3) and sys.argv[1] in ("0", "1")
+    _check_installed_positions(sys.argv[1] == "1", *sys.argv[2:])
     defaults = default_breakable_cudagraph_architectures()
     for arch in (*flash._FLASH_ARCHES, "HYV4ForCausalLM", "Qwen3ForCausalLM"):
         expected = arch in defaults or (sys.argv[1] == "1" and arch in flash._FLASH_ARCHES)

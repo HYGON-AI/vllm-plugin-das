@@ -63,6 +63,31 @@ def _bind(module):
     layer.__init__ = init
 
 
+def _bind_text_positions(module):
+    """Share one CPU position range across the three Flash text axes."""
+    from .models.hy_v4_flash.runtime import is_hcu_platform
+
+    if not is_hcu_platform() or not hcu_env.vllm_custom_ops_allowed():
+        return
+    cls = module.HYV4FlashVLForConditionalGeneration
+    native = module.HYV4VLForConditionalGeneration.get_mrope_input_positions
+    if cls.get_mrope_input_positions is not native:
+        return
+
+    @wraps(native)
+    def text_positions(self, input_tokens, mm_features):
+        if mm_features or not hcu_env.vllm_custom_ops_allowed():
+            return native(self, input_tokens, mm_features)
+        import torch
+
+        # Core's RopeState reads each axis separately. A PD position shift
+        # creates a new tensor before clamping, so all three can share storage.
+        axis = torch.arange(len(input_tokens), dtype=torch.long, device="cpu")
+        return axis.expand(3, -1), 0
+
+    cls.get_mrope_input_positions = text_positions
+
+
 def _bind_graph_policy(module):
     """Extend the 0.36 default list without overriding explicit graph choices."""
     config = module.VllmConfig
@@ -91,3 +116,6 @@ def install():
     if hcu_env.vllm_custom_ops_allowed():
         post_import.on_module_loaded("vllm.config.vllm", _bind_graph_policy)
         post_import.on_module_loaded("vllm.models.hy_v4_flash.amd.model", _bind)
+        post_import.on_module_loaded(
+            "vllm.models.hy_v4_flash.common.vl_model", _bind_text_positions
+        )
