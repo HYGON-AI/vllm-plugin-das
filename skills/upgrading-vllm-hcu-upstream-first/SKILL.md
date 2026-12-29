@@ -885,6 +885,10 @@ checks. The 0.36 image has its own digest variable `HCU_CI_IMAGE_V036`.
 Report source checks, independent wheel runs and hosted HCU jobs separately. Check that the
 default branch contains the PR workflow and that a reviewed image digest is available before
 counting hosted coverage. A missing or skipped device job provides no hardware evidence.
+Keep the ordinary vLLM startup check independent of the optional kernel package. For the
+full CI image, check both `sgl_kernel/native_ops` and `sgl_kernel/hisparse_private` against
+RECORD and inspect each binary for gfx936 and gfx938. Run the large-union HiSparse cases with
+the paired wheel. A successful small-cache test alone does not exercise the private resolver.
 For mixed compressed-tensors checkpoints, share the per-group format predicate across method
 selection and indexer loading. Test scale-first and weight-first reloads, a real scale owner
 and the custom-op switch. Check stacked and numbered expert targets, ignore patterns and

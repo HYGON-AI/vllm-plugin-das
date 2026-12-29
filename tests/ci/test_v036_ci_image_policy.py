@@ -182,7 +182,8 @@ class ImagePolicyTests(unittest.TestCase):
                 workspace, foreign = root / 'checkout with spaces', root / 'foreign'
                 for path in [workspace, foreign]:
                     subprocess.run(['git', 'init', '-q', str(path)], check=True)
-                environment = dict(os.environ, GITHUB_WORKSPACE=str(workspace),
+                # Git for Windows compares safe.directory with slash-separated paths.
+                environment = dict(os.environ, GITHUB_WORKSPACE=workspace.as_posix(),
                     GIT_CONFIG_GLOBAL=str(root / 'gitconfig'),
                     GIT_CONFIG_SYSTEM=os.devnull, GIT_TEST_ASSUME_DIFFERENT_OWNER='1')
                 def status(path):
@@ -197,7 +198,7 @@ class ImagePolicyTests(unittest.TestCase):
                 self.assertNotEqual(status(foreign).returncode, 0)
                 configured = subprocess.run(['git', 'config', '--global', '--get-all', 'safe.directory'],
                     env=environment, check=True, capture_output=True, text=True, timeout=10)
-                self.assertEqual(configured.stdout.splitlines(), [str(workspace)])
+                self.assertEqual(configured.stdout.splitlines(), [workspace.as_posix()])
 
 
     def resolved(self, mode):

@@ -198,6 +198,21 @@ def adapter_seams(payload, new_layout=None):
     return seams
 
 
+def kernel_libraries(payload, package=None):
+    """Require one recorded binary per module, without stale installed alternatives."""
+    libraries = []
+    for module in ('native_ops', 'hisparse_private'):
+        matches = [name for name in payload if name.startswith('sgl_kernel/' + module + '.')
+                   and name.endswith('.so') and name.count('/') == 1]
+        if package is not None:
+            installed = ['sgl_kernel/' + path.name for path in package.glob(module + '.*')
+                         if path.name.endswith('.so') and path.is_file()]
+        if len(matches) != 1 or (package is not None and installed != matches):
+            raise CandidateError('paired kernel requires exactly one ' + module + ' library')
+        libraries.append(matches[0])
+    return libraries
+
+
 def component_payload(path, digest, distribution):
     payload = wheel_payload(path, digest)
     info, metadata = wheel_identity(path)
@@ -220,9 +235,8 @@ def component_payload(path, digest, distribution):
         seams = adapter_seams(payload)
         with zipfile.ZipFile(path) as archive:
             adapter_catalog(archive.read(seams['hcu_config.py']))
-    elif len([name for name in payload if name.startswith('sgl_kernel/native_ops.')
-              and name.endswith('.so')]) != 1:
-        raise CandidateError('paired kernel requires exactly one native_ops library')
+    else:
+        kernel_libraries(payload)
     return payload, metadata
 
 
@@ -381,9 +395,10 @@ def inspect_image(expected=None):
     native = {}
     for name in GPU_LIBRARIES:
         native['vllm/' + name] = architectures(Path(core.locate_file('vllm/' + name)))
-    library, = [Path(kernel.locate_file(name)) for name in kernel.files
-                if str(name).startswith('sgl_kernel/native_ops.') and str(name).endswith('.so')]
-    native[str(library.name)] = architectures(library)
+    package = Path(kernel.locate_file('sgl_kernel'))
+    for name in kernel_libraries(recorded_payloads['sgl-kernel'], package):
+        library = Path(kernel.locate_file(name))
+        native[library.name] = architectures(library)
     if 'torch' in sys.modules:
         raise CandidateError('metadata inspection unexpectedly imported Torch')
     return dict(versions={'vllm': core.version, 'hcu-adapter': adapter.version,
