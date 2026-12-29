@@ -18,10 +18,19 @@ import torch.distributed as dist
 logger = logging.getLogger("vllm.hcu_das_ipc_agrs")
 
 
-def _default_lib_path() -> Path:
-    override = os.environ.get("VLLM_HCU_IPC_AGRS_LIB")
+def _default_lib_path() -> Path | None:
+    path = os.environ.get("VLLM_HCU_IPC_AGRS_LIB")
+    override = Path(path).expanduser() if path is not None else None
+    if override is not None and override.is_file():
+        return override
+    # Both the prebuilt library and the bundled build script target only gfx936.
+    if not torch.cuda.is_available():
+        return None
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx936":
+        return None
     if override is not None:
-        return Path(override).expanduser()
+        return override
     packaged = Path(__file__).resolve().parent / "_gfx936" / "libipc_agrs_v1.so"
     if packaged.is_file():
         return packaged
@@ -33,6 +42,8 @@ def _load_ipc_agrs_lib():
     if os.environ.get("VLLM_HCU_IPC_AGRS", "1") == "0":
         return None
     lib_path = _default_lib_path()
+    if lib_path is None:
+        return None
     if not lib_path.is_file():
         build_sh = Path(__file__).resolve().parent / "csrc" / "ipc_agrs" / "build.sh"
         if build_sh.is_file():
@@ -40,10 +51,9 @@ def _load_ipc_agrs_lib():
                 subprocess.run(
                     ["bash", str(build_sh), str(lib_path)],
                     check=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    capture_output=True,
                 )
-            except Exception as exc:
+            except (OSError, subprocess.CalledProcessError) as exc:
                 logger.warning("Failed to build ipc_agrs (%s): %s", build_sh, exc)
                 return None
     try:
@@ -418,24 +428,64 @@ def _norm_sizes(sizes) -> list[int]:
     return [int(x) for x in sizes]
 
 
+def _can_dispatch_int8(config) -> bool:
+    # Only the Qwen4 AITER INT8 experts consume _hcu_prequant. Other backends
+    # need real BF16 activations, even when their hidden width is also 2048.
+    if getattr(getattr(config, "kernel_config", None), "moe_backend", None) != "aiter":
+        return False
+    hf = getattr(getattr(config, "model_config", None), "hf_config", None)
+    if getattr(hf, "model_type", None) not in (
+        "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text",
+    ):
+        return False
+    schemes = getattr(getattr(config, "quant_config", None), "target_scheme_map", None)
+    if not isinstance(schemes, dict):
+        return False
+    scheme = schemes.get("RoutedExperts", schemes.get("Linear"))
+    if not isinstance(scheme, dict):
+        return False
+    weight, act = scheme.get("weights"), scheme.get("input_activations")
+    return (
+        all(
+            getattr(q, "type", None) == "int"
+            and getattr(q, "num_bits", None) == 8
+            and getattr(q, "symmetric", False)
+            for q in (weight, act)
+        )
+        and getattr(weight, "dynamic", None) is False
+        and getattr(act, "dynamic", None) is True
+        and getattr(act, "strategy", None) == "token"
+    )
+
+
 def install_ipc_agrs() -> None:
-    """Patch AgRsAll2AllManager.{dispatch,dispatch_router_logits,combine,combine_into_output,destroy}."""
+    """Bind IPC dispatch and reduction to each AgRsAll2AllManager."""
     if os.environ.get("VLLM_HCU_IPC_AGRS", "1") == "0":
         return
     lib = _load_ipc_agrs_lib()
     if lib is None:
         return
 
+    from vllm.config import get_current_vllm_config_or_none
     from vllm.distributed.device_communicators.all2all import AgRsAll2AllManager
 
     if getattr(AgRsAll2AllManager.dispatch, "_hcu_ipc_agrs", False):
         return
 
+    orig_init = AgRsAll2AllManager.__init__
     orig_dispatch = AgRsAll2AllManager.dispatch
     orig_dispatch_router = AgRsAll2AllManager.dispatch_router_logits
     orig_combine = AgRsAll2AllManager.combine
     orig_combine_into = AgRsAll2AllManager.combine_into_output
     orig_destroy = AgRsAll2AllManager.destroy
+
+    @functools.wraps(orig_init)
+    def patched_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        # Core sets the model context during construction, not every forward.
+        self._hcu_ipc_int8 = self.use_ep and _can_dispatch_int8(
+            get_current_vllm_config_or_none()
+        )
 
     @functools.wraps(orig_dispatch_router)
     def patched_dispatch_router_logits(
@@ -479,6 +529,7 @@ def install_ipc_agrs() -> None:
             # once before HSW IPC AG, halving HSW bytes and per_token_quant work!
             if (
                 extra_tensors is None
+                and getattr(self, "_hcu_ipc_int8", False)
                 and os.environ.get("VLLM_HCU_IPC_INT8_DISPATCH", "1") != "0"
                 and hidden_states.is_cuda
                 and hidden_states.dtype == torch.bfloat16
@@ -586,6 +637,7 @@ def install_ipc_agrs() -> None:
         return orig_destroy(self)
 
     patched_dispatch._hcu_ipc_agrs = True
+    AgRsAll2AllManager.__init__ = patched_init
     AgRsAll2AllManager.dispatch_router_logits = patched_dispatch_router_logits
     AgRsAll2AllManager.dispatch = patched_dispatch
     AgRsAll2AllManager.combine = patched_combine

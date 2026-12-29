@@ -6,4 +6,16 @@ for Hygon BW (`gfx936`) 1-hop HSW intra-node DP/EP MoE communication (`AgRsAll2A
 - `ipc_agrs.hip`: Uncached IPC memory allocator/mapper (`hipDeviceMallocUncached`),
   single-handshake double-buffered 2-GPU IPC AllGather (1..4 tensors along dim 0),
   and fused 2-GPU IPC BF16 ReduceScatter.
-- `build.sh`: Compiles `libipc_agrs_v1.so` via `/opt/dtk/bin/hipcc --offload-arch=gfx936`.
+- `build.sh` compiles `libipc_agrs_v1.so` for gfx936 with `HIPCC` (default
+  `/opt/dtk/bin/hipcc`). Concurrent workers use separate staging directories.
+
+Set `HCU_BUILD_QWEN4_GFX936=1` to build the library with the other gfx936
+wheel kernels. On gfx936, `VLLM_HCU_IPC_AGRS_LIB` takes precedence over the
+packaged library, followed by `~/.local/lib/vllm-hcu/libipc_agrs_v1.so`.
+Workers build a missing library at the selected path. Set
+`VLLM_HCU_IPC_AGRS=0` to disable IPC.
+
+Pre-quantized dispatch requires Qwen4 expert parallelism with the AITER
+backend and symmetric, dynamic per-token INT8 W8A8. Other backends receive
+the original activations. Set `VLLM_HCU_IPC_INT8_DISPATCH=0` to disable this
+optimization while keeping IPC enabled.
