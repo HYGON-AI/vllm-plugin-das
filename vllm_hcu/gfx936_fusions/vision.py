@@ -103,8 +103,9 @@ class Vision:
         self._forwards = {}
 
     def _requires_module_call(self, mlp, norm=None):
-        # A fallback from the strided-RoPE or GELU patch can still enter
-        # this provider. Preserve the same hooks and forward overrides here.
+        # Attention hooks may have swapped in a proxy with opaque children.
+        if type(mlp) not in self._forwards:
+            return True
         children = (getattr(mlp, "linear_fc1", None), getattr(mlp, "act_fn", None),
                     getattr(mlp, "linear_fc2", None))
         if tuple(map(type, children)) != self.mlp_types:
@@ -179,9 +180,8 @@ class Vision:
         @functools.wraps(original_block)
         def block_forward(layer, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
                           max_seqlen, sequence_lengths):
-            # Dynamic token counts must never reach the eager policy lookup.
-            # Installation inspects only the first block. Other blocks can
-            # own an opaque MLP proxy, even after the class patch is installed.
+            # Installation inspects only the first block. Check each instance
+            # before accessing FC1 and keep dynamic shapes out of eager policy.
             if (torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled()
                     or type(layer) is not block_cls or type(layer.mlp) is not mlp_cls):
                 return original_block(layer, x, cu_seqlens, rotary_pos_emb_cos,

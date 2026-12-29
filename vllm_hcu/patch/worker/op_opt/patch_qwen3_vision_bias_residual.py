@@ -175,8 +175,11 @@ def apply_to_module(module: ModuleType) -> bool:
                 max_seqlen=max_seqlen,
                 sequence_lengths=sequence_lengths,
             )
-        # An attention hook can replace the MLP. Never repeat attention on fallback.
-        if not can_bypass_mlp(self.mlp):
+        # Attention or norm hooks can replace the MLP or its forward.
+        # Keep the completed attention result and let the module handle the rest.
+        if (not can_bypass_mlp(self.mlp)
+                or getattr(self.norm2, "_forward_pre_hooks", None)
+                or getattr(self.norm2, "_forward_hooks", None)):
             return x + self.mlp(self.norm2(x))
         if os.environ.get("VLLM_HCU_VISION_NORM_QUANT", "0") == "1":
             output = _forward_mlp_residual(self.mlp, x, x, input_norm=self.norm2)

@@ -168,7 +168,7 @@ def test_padded_mlp_releases_bf16_projection_before_fc2(monkeypatch):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("wrapper", [None, "before", "plain", "proxy", "after", "during_attention"])
+@pytest.mark.parametrize("wrapper", [None, "before", "plain", "proxy", "after", "during_attention", "norm_hook"])
 def test_block_keeps_attention_and_norm_order(monkeypatch, enabled, wrapper):
     monkeypatch.setenv("VLLM_HCU_VISION_NORM_QUANT", "0")
     monkeypatch.setenv("VLLM_HCU_VISION_ATTN_BIAS_RESIDUAL", "0")
@@ -177,14 +177,25 @@ def test_block_keeps_attention_and_norm_order(monkeypatch, enabled, wrapper):
     monkeypatch.setenv("VLLM_HCU_VISION_BIAS_RESIDUAL_AUDIT", "0")
     monkeypatch.setattr(patch, "_supports", lambda *args: True)
 
-    class Mlp:
-        def __call__(self, x):
+    class Mlp(torch.nn.Module):
+        def forward(self, x):
             calls.append("original_mlp")
             return x
+
+    def proxy(value):
+        calls.append("proxy")
+        return value + 7
 
     class Block:
         def __init__(self):
             self.mlp = Mlp()
+            if wrapper == "norm_hook":
+                self.norm2 = torch.nn.Identity()
+                self.norm2.register_forward_hook(self.replace_forward)
+
+        def replace_forward(self, *args):
+            calls.append("norm2")
+            self.mlp.forward = proxy
 
         def norm1(self, x):
             calls.append("norm1")
@@ -197,10 +208,6 @@ def test_block_keeps_attention_and_norm_order(monkeypatch, enabled, wrapper):
         def attn(self, x, **kwargs):
             calls.append("attention")
             if wrapper == "during_attention":
-                def proxy(value):
-                    calls.append("proxy")
-                    return value + 7
-
                 self.mlp = proxy
             return x
 
@@ -255,7 +262,7 @@ def test_block_keeps_attention_and_norm_order(monkeypatch, enabled, wrapper):
     x = torch.ones(2, 1, 1152)
     result = Block().forward(x, cu_seqlens=None, rotary_pos_emb_cos=None,
                              rotary_pos_emb_sin=None, max_seqlen=None, sequence_lengths=None)
-    if wrapper == "during_attention":
+    if wrapper in ("during_attention", "norm_hook"):
         assert torch.equal(result, x * 4 + (7 if enabled else 0))
         assert calls == (["norm1", "attention", "norm2", "proxy"] if enabled else ["original"])
         return

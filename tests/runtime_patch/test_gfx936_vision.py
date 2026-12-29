@@ -402,6 +402,29 @@ def test_second_block_with_mlp_proxy(monkeypatch, vision_block, rows):
         assert torch.equal(out, x + 7)
 
 
+def test_attention_hook_replaces_mlp_before_packing(vision_block):
+    block, _ = vision_block
+    calls = []
+
+    class Proxy(torch.nn.Module):
+        @property
+        def linear_fc1(self):
+            pytest.fail("inspected an opaque proxy")
+
+        def forward(self, x):
+            calls.append("mlp")
+            return x + 7
+
+    def replace_mlp(*args):
+        calls.append("attention")
+        block.mlp = Proxy()
+
+    x = torch.full((1344, 1, 1152), 3, dtype=torch.bfloat16)
+    with block.attn.register_forward_hook(replace_mlp):
+        assert torch.equal(block(x, None, None, None, None, None), x + 7)
+    assert calls == ["attention", "mlp"]
+
+
 def test_gelu_table_tracks_approximation(monkeypatch):
     stub_fusion_binaries(monkeypatch)
     kernels = load_provider(monkeypatch, "vision_kernels")
