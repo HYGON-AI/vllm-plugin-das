@@ -81,6 +81,26 @@ def _supports_packed(layer):
             and layer.weight.dtype == torch.int8)
 
 
+def _norm_add_params(norm, x, attention, rows, cfg):
+    # Attention hooks can replace norm2 or mutate its parameters in place.
+    if (type(norm) is not torch.nn.LayerNorm or norm.normalized_shape != (1152,)
+            or x.shape[-1:] != (1152,) or x.numel() != rows * 1152
+            or not isinstance(attention, torch.Tensor) or attention.shape != x.shape):
+        return None
+    weight, bias, eps = norm.weight, norm.bias, norm.eps
+    if (type(eps) is not float or not isinstance(weight, torch.Tensor)
+            or not isinstance(bias, torch.Tensor) or weight.shape != bias.shape
+            or weight.shape != (1152,)):
+        return None
+    # Raw pointers don't carry stride or lazy negation metadata.
+    for t in (x, attention, weight, bias):
+        if (t.device != x.device or t.dtype != torch.bfloat16
+                or t.layout != torch.strided or not t.is_contiguous() or t.is_neg()
+                or ("hip_quant" in cfg and t.data_ptr() % 8)):
+            return None
+    return weight, bias, eps
+
+
 def _linear(layer, x, packed, bias=True):
     bias_value = layer.bias if bias and not layer.skip_bias_add else None
     if packed is None:
@@ -189,9 +209,7 @@ class Vision:
             m = x.numel() // x.shape[-1]
             cfg = hooks.policy.config("norm_add", m)
             if (not cfg or not eager(x) or not x.is_contiguous()
-                    or x.shape[-1] != 1152 or not _supports_packed(getattr(layer.mlp, "linear_fc1", None))
-                    or type(layer.norm2) is not torch.nn.LayerNorm
-                    or layer.norm2.normalized_shape != (1152,) or layer.norm2.bias is None):
+                    or x.shape[-1] != 1152 or not _supports_packed(getattr(layer.mlp, "linear_fc1", None))):
                 return original_block(layer, x, cu_seqlens, rotary_pos_emb_cos,
                                       rotary_pos_emb_sin, max_seqlen, sequence_lengths)
             attention = layer.attn(
@@ -200,18 +218,16 @@ class Vision:
                 rotary_pos_emb_sin=rotary_pos_emb_sin,
                 max_seqlen=max_seqlen, sequence_lengths=sequence_lengths)
             norm = layer.norm2
-            hip = "hip_quant" in cfg
-            if (not henvs.optional_custom_op_enabled()
-                    or hooks._requires_module_call(layer.mlp, norm)
-                    or attention.shape != x.shape or attention.dtype != x.dtype or not attention.is_contiguous()
-                    or (hip and any(t.dtype != torch.bfloat16 or not t.is_contiguous()
-                                    or t.data_ptr() % 8 for t in (x, attention, norm.weight, norm.bias)))):
+            params = None
+            if henvs.optional_custom_op_enabled() and not hooks._requires_module_call(layer.mlp, norm):
+                params = _norm_add_params(norm, x, attention, m, cfg)
+            if params is None:
                 residual = x + attention
                 return residual + layer.mlp(norm(residual))
             from .vision_kernels import norm_add_quant
 
             try:
-                residual, packed = norm_add_quant(x, attention, norm.weight, norm.bias, norm.eps, cfg)
+                residual, packed = norm_add_quant(x, attention, *params, cfg)
             except BinaryUnavailable:
                 residual = x + attention
                 return residual + layer.mlp(norm(residual))

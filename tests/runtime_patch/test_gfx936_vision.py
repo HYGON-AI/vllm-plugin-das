@@ -363,6 +363,7 @@ def unpatched_vision_block(monkeypatch):
             self.attn, self.mlp = Attention(), MLP()
 
         def forward(self, x, *args, **kwargs):
+            x = x + self.attn(self.norm1(x))
             return x + self.mlp(self.norm2(x))
 
     block = Block()
@@ -426,6 +427,47 @@ def test_attention_hook_replaces_mlp_before_packing(vision_block):
     with block.attn.register_forward_hook(replace_mlp):
         assert torch.equal(block(x, None, None, None, None, None), x + 7)
     assert calls == ["attention", "mlp"]
+
+
+@pytest.mark.parametrize("rows", [1343, 1344, 5184, 5376])
+@pytest.mark.parametrize("change", ["no_bias", "no_weight", "replace", "drop_bias", "drop_weight",
+                                    "reshape", "fp32", "strided", "negative"])
+def test_norm_add_uses_current_affine_parameters(monkeypatch, vision_block, rows, change):
+    block, kernels = vision_block
+    block.mlp.linear_fc1.skip_bias_add = True  # Isolate norm_add from GELU.
+    monkeypatch.setattr(kernels, "norm_add_quant", lambda *a: pytest.fail("unsafe norm operands"))
+    x = torch.randn(rows, 1, 1152, dtype=torch.bfloat16)
+    calls = []
+
+    def update_norm(*args):
+        calls.append("attention")
+        if change == "replace":
+            block.norm2 = torch.nn.LayerNorm(1152, bias=False).bfloat16()
+        elif change == "drop_bias":
+            block.norm2.bias = None
+        elif change == "drop_weight":
+            block.norm2.weight = None
+        elif change == "reshape":
+            block.norm2 = torch.nn.LayerNorm((1, 1152)).bfloat16()
+        elif change == "fp32":
+            block.norm2.float()
+        elif change == "strided":
+            block.norm2.weight = torch.nn.Parameter(torch.ones(2304, dtype=x.dtype)[::2])
+        elif change == "negative":
+            block.norm2.weight = torch.nn.Parameter(block.norm2.weight._neg_view())
+        return torch.ones_like(x)
+
+    with block.attn.register_forward_hook(update_norm):
+        for enabled in ("0", "1"):
+            monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
+            block.norm2 = torch.nn.LayerNorm(1152).bfloat16()
+            if change in ("no_weight", "no_bias"):
+                setattr(block.norm2, change[3:], None)
+            calls.clear()
+            out = block(x, None, None, None, None, None)
+            assert calls == ["attention"]
+            residual = x + 1
+            assert torch.equal(out, residual + block.norm2(residual))
 
 
 def test_gelu_table_tracks_approximation(monkeypatch):

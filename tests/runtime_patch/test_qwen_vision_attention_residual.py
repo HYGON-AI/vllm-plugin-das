@@ -1,4 +1,5 @@
 import functools
+from contextlib import ExitStack
 from types import ModuleType, SimpleNamespace
 import weakref
 
@@ -139,6 +140,60 @@ def test_residual_honors_replaced_attention_forward(monkeypatch, override, enabl
     )
     torch.testing.assert_close(out, x + (x * 2 + 7))
     assert calls == ["norm", "override", "base"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("inside", [False, True])
+@pytest.mark.parametrize("change", ["pre", "post", "global_pre", "global_post", "instance", "class"])
+def test_norm_can_customize_current_attention(monkeypatch, enabled, inside, change):
+    monkeypatch.setenv("VLLM_HCU_VISION_STRIDED_ROPE", str(int(enabled)))
+    monkeypatch.setenv("VLLM_HCU_VISION_NORM_QUANT", str(int(inside)))
+    monkeypatch.setattr(patch, "_supports", lambda *_: False)
+    calls = []
+
+    class Attention(torch.nn.Module):
+        qkv = None
+
+        def forward(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
+                    max_seqlen, sequence_lengths):
+            calls.append("attention")
+            return x
+
+    module = ModuleType(patch.TARGET_MODULE)
+    module.Qwen2_5_VisionAttention = Attention
+    assert patch.apply_to_module(module)
+    attention = Attention()
+    original = attention.forward
+
+    def shift(value):
+        calls.append("shift")
+        return value + 7
+
+    def normalize(x):
+        calls.append("norm")
+        if change == "instance":
+            attention.forward = lambda x, **kw: shift(original(x, **kw))
+        elif change == "class":
+            Attention.forward = lambda self, x, **kw: shift(original(x, **kw))
+        elif change.endswith("pre"):
+            register = (torch.nn.modules.module.register_module_forward_pre_hook
+                        if change == "global_pre" else attention.register_forward_pre_hook)
+            stack.enter_context(register(lambda layer, args: (shift(args[0]),)))
+        else:
+            register = (torch.nn.modules.module.register_module_forward_hook
+                        if change == "global_post" else attention.register_forward_hook)
+            stack.enter_context(register(lambda layer, args, out: shift(out)))
+        return x
+
+    x = torch.ones(2, 1, 1152, dtype=torch.bfloat16)
+    with ExitStack() as stack:
+        out = attention._vllm_hcu_vision_attention_with_residual(
+            x if inside else normalize(x), None, None, None, None, None,
+            residual=x, input_norm=normalize if inside else None,
+        )
+    assert torch.equal(out, x + x + 7)
+    assert calls == (["norm", "shift", "attention"] if change.endswith("pre")
+                     else ["norm", "attention", "shift"])
 
 
 @pytest.mark.parametrize("eligible", [False, True])

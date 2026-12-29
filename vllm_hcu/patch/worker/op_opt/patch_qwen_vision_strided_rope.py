@@ -171,6 +171,20 @@ def apply_to_module(module: ModuleType) -> bool:
     if enabled and bias_enabled:
         from vllm_hcu.ops.vision_bias_rotary import vision_bias_rotary
 
+    def can_bypass_attention(layer):
+        # The residual entry bypasses Module.__call__, including its hooks.
+        # Check the class function directly, as Dynamo traces bound methods.
+        return (
+            is_native
+            and type(layer) is cls
+            and cls.forward is forward
+            and "forward" not in layer.__dict__
+            and not getattr(layer, "_forward_pre_hooks", None)
+            and not getattr(layer, "_forward_hooks", None)
+            and not torch.nn.modules.module._global_forward_pre_hooks
+            and not torch.nn.modules.module._global_forward_hooks
+        )
+
     def with_residual(
         self,
         x,
@@ -183,26 +197,23 @@ def apply_to_module(module: ModuleType) -> bool:
         quanted_norm=None,
         input_norm=None,
     ):
-        # The block calls this helper directly. Preserve a subclass, instance
-        # override or later wrapper, including one that delegates to forward.
-        # Dynamo can misidentify a bound method's __func__ during tracing.
-        if residual is not None and (
-            not is_native
-            or type(self) is not cls
-            or cls.forward is not forward
-            or "forward" in self.__dict__
-        ):
+        if input_norm is not None:
+            if can_bypass_attention(self):
+                from vllm_hcu.ops.vision_layer_norm_quant import apply_or_original
+                x, quanted_norm = apply_or_original(input_norm, x, getattr(self, "qkv", None))
+            else:
+                x = input_norm(x)
+        # norm1 may have installed a hook or rebound forward on this very call.
+        # A regular module call already runs its hooks, so never re-enter it.
+        if residual is not None and not can_bypass_attention(self):
             return residual + self(
-                input_norm(x) if input_norm is not None else x,
+                x,
                 cu_seqlens=cu_seqlens,
                 rotary_pos_emb_cos=rotary_pos_emb_cos,
                 rotary_pos_emb_sin=rotary_pos_emb_sin,
                 max_seqlen=max_seqlen,
                 sequence_lengths=sequence_lengths,
             )
-        if input_norm is not None:
-            from vllm_hcu.ops.vision_layer_norm_quant import apply_or_original
-            x, quanted_norm = apply_or_original(input_norm, x, self.qkv)
         owned_norm = input_norm is not None and quanted_norm is not None
         if (
             not enabled
