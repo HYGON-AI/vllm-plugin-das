@@ -132,6 +132,10 @@ the master switch, default graph and long prompts on the installed packages.
   implementation. If a draft lacks the hook, derive eligibility from its
   existing name mapper and the exact weights shared with the target.
   Keep the default loader and the original order of the retained files.
+- Exercise the split target and draft configurations used by the V2 loader.
+  Identify the draft from its own architecture. Follow the Core mapper
+  for layer numbering, including when the constructor receives the target
+  configuration. Preserve all files if an explicit draft is unrecognized.
 - Compare retained names with the unfiltered draft loader on mixed shards,
   aliases, scale-only files, and shared heads and embeddings. Disable the
   optimization with the master switch and preserve Core's fallback when

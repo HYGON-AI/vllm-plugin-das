@@ -15,9 +15,15 @@ def _bind(module):
         return
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
-        if (type(self) is not draft
-                or getattr(self.config, "architectures", None) != ["DeepSeekMTPModel"]
-                or not hcu_env.vllm_custom_ops_allowed()):
+        if type(self) is not draft or not hcu_env.vllm_custom_ops_allowed():
+            return False
+        # V2 selects the draft class separately while DeepSeekMTP keeps the
+        # target config for its layer numbering. Only standalone loads may
+        # identify the draft from self.config when no draft config is supplied.
+        spec = getattr(getattr(self, "vllm_config", None), "speculative_config", None)
+        model = getattr(spec, "draft_model_config", None)
+        hf = self.config if model is None else getattr(model, "hf_config", None)
+        if getattr(hf, "architectures", None) != ["DeepSeekMTPModel"]:
             return False
         # Core loads the top-level embedding separately for pipeline parallelism.
         return "embed_tokens" not in name and spec_layer(self.config, name) is None

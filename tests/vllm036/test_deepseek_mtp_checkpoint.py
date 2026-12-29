@@ -59,11 +59,20 @@ def test_lazy_activation_preserves_core_ownership_and_master_switch(monkeypatch,
     alias = Draft()
     alias.config = SimpleNamespace(architectures=["DeepseekV32MTPModel"])
     assert not alias.is_unused_checkpoint_weight(target)
+    # An explicit draft takes precedence, even when self.config looks eligible.
+    instance = Draft()
+    spec = SimpleNamespace()
+    instance.vllm_config = SimpleNamespace(speculative_config=spec)
+    for other in (SimpleNamespace(hf_config=alias.config), SimpleNamespace(),
+                  SimpleNamespace(hf_config=SimpleNamespace(architectures=[]))):
+        spec.draft_model_config = other
+        assert not instance.is_unused_checkpoint_weight(target)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert not Draft().is_unused_checkpoint_weight(target)
 
 
-def test_core_draft_shards_keep_pp_embedding_aliases_and_scales(monkeypatch, tmp_path):
+@pytest.mark.parametrize("separate", [False, True])
+def test_core_draft_shards_keep_pp_embedding_aliases_and_scales(monkeypatch, tmp_path, separate):
     import torch
     from safetensors.torch import save_file
     from vllm.model_executor.model_loader.weight_utils import filter_safetensors_files_by_weight_name
@@ -89,6 +98,17 @@ def test_core_draft_shards_keep_pp_embedding_aliases_and_scales(monkeypatch, tmp
         get_spec_layer_idx_from_weight_name=mtp.get_spec_layer_idx_from_weight_name,
     ))
     draft = Draft()
+    if separate:
+        # V2 selects the class using draft_model_config, but DeepSeekMTP.__init__
+        # receives the target VllmConfig. Core uses self.config for layer numbering.
+        target = SimpleNamespace(architectures=["DeepseekV3ForCausalLM"], num_hidden_layers=3,
+                                 num_nextn_predict_layers=2, n_routed_experts=1)
+        draft.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=target),
+            speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["DeepSeekMTPModel"]))),
+        )
+        draft.config = draft.vllm_config.model_config.hf_config
     shards = (
         ("model.layers.2.mlp.gate.weight", "lm_head.weight"),
         ("model.layers.30.hnorm.weight", "model.layers.5.enorm.weight"),
