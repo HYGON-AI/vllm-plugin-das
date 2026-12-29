@@ -14,7 +14,7 @@ python3 -B "$t/resident/build.py" "$scratch/kernels"
 python3 -B "$t/resident/build_headmajor.py" "$scratch/head"
 python3 -B "$t/resident/test_headmajor.py"
 ( cd "$t/topk"; python3 -B -m unittest -q test_single.py test_reproduce.py )
-( cd "$t/mqa"; python3 -B -m unittest -q test_mqa.py )
+( cd "$t/mqa"; python3 -B -m unittest -q test_mqa.py test_scratch.py )
 ( cd "$t/routing"; python3 -B -m unittest -q test_router28.py )
 python3 -B "$t/test_triton29_cpu.py"
 python3 -B "$t/test_gate29_cpu.py"
@@ -87,7 +87,7 @@ done
 python3 -B "$t/serve.py" --help >/dev/null
 python3 -B "$t/client/client.py" --help >/dev/null
 python3 -B "$t/client/test_repeat.py"
-( cd "$t"; python3 -B -m unittest -q test_audit_int8 test_audit_alloc )
+( cd "$t"; python3 -B -m unittest -q test_audit_int8 test_audit_alloc test_audit_stalls )
 python3 -B "$t/client/results.py" --help >/dev/null
 bash -n "$t/client/make_data.sh"
 bash -n "$t/build.sh"

@@ -40,3 +40,27 @@ export HCU_HY4_FLASH_MQA_RANK_EPILOGUE=1
 ```
 
 启动后分别预热 256K 与 1M，核对四个 worker 的 `HY4 MQA rank epilogue active` 日志、导入的插件路径和实际形状。若需回滚，关闭 `HCU_HY4_FLASH_MQA_RANK_EPILOGUE` 和 `HCU_HY4_FLASH_TOP512_FAST4`，恢复原插件路径并重启对应 worker。源码、构建产物和对照组件各自的许可与分发要求仍然适用。
+
+### 同层临时缓冲区实验
+
+独立测试使用已经装好 fast4 库的 int24 目录。下列命令在空闲的单张 gfx938 上执行，当前目录应可写。模型服务不加载这个副本。
+
+```bash
+python3 -B "$MQA_DIR/stage_scratch.py" "$PLUGIN_SRC/hcu_vllm_das/models/hy_v4_flash" day29_scratch
+export HCU_HY4_FLASH_TOP512_FAST4=1 HCU_HY4_FLASH_MQA_RANK_EPILOGUE=1
+export HCU_HY4_FLASH_MQA_RANK_ROOT="$QUALIFIED_RANK_ROOT"
+export TRITON_CACHE_DIR="$PWD/scratch_cache"
+PYTHONPATH="$PWD:${PYTHONPATH:-}" python3 -B "$MQA_DIR/probe_scratch.py"
+```
+
+默认 off 保留调度元数据，meta 仅对配套编码内核跳过未读的元数据，reuse 另在同一调用中复用分数和 TopK 工作区并直接写入结果切片。图捕获和原生生产者沿用原路径。比较 3 个宽度、不同尾段及两套权重的 Top511 全部有序结果。报告每组 10 次调用的平均墙钟时间与增量显存峰值，不包含服务端排队、模型计算和客户端请求开销。
+
+2026-12-29 单卡合成测试中，三组均通过有序结果比对。下表取四组计时的中位数，每组 10 次调用。使用默认路径作为参考。跳过元数据单项无稳定收益，复用路径仅作为独立实验保留，未并入服务。
+
+|宽度|分段调用数|off ms|meta ms|reuse ms|off 峰值 MiB|reuse 峰值 MiB|
+|---:|---:|---:|---:|---:|---:|---:|
+|25920|5|4.405|4.408|4.377|175.38|173.26|
+|25472|7|5.014|5.013|4.945|187.33|184.81|
+|76672|5|4.166|4.175|4.120|172.35|171.49|
+
+本次单进程测试启动出现 ROCT Version mismatch 提示，退出时有 SharedSignalPool 资源告警。进程正常退出，未验证长期资源行为。
