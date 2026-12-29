@@ -65,7 +65,7 @@ def _display_traceback(tb: TracebackType | None) -> TracebackType | None:
 def _raise_if_redacted(exc: BaseException) -> None:
     """Copy only affected import errors and their visible parents."""
     chain = []
-    supported = (RuntimeError, ValueError, ImportError, ModuleNotFoundError)
+    supported = (RuntimeError, ValueError, ImportError, ModuleNotFoundError, AttributeError)
     current = exc
     while current is not None and (
         type(current) in supported
@@ -93,6 +93,8 @@ def _raise_if_redacted(exc: BaseException) -> None:
             cause = error
             continue
         clean = copy(error)
+        if type(error) is AttributeError:
+            clean.name, clean.obj = error.name, error.obj
         clean.args = tuple(display_target(v) if isinstance(v, str) else v for v in error.args)
         # These exceptions format their messages from fields outside args.
         for field in fields:
