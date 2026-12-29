@@ -661,3 +661,35 @@ DFly3 probabilistic drafts, standard rejection, budget 512, device Engram
 and memory fraction 0.84. Omit --start for configuration validation.
 Use a separate run directory with --start for real measurements. Do not
 use single-device timings as an estimate of all-reduce or model latency.
+
+## Fused logical SWA window for TP4 decode
+
+Use the private TP4 rounded iHC tree above, with the pinned Flash window
+indexer. On an idle test device run the probe before staging a new tree.
+
+```bash
+HIP_VISIBLE_DEVICES=12 OMP_NUM_THREADS=1 python3 -Bu verify_window.py "$WORK/tp_ihc30b" > "$WORK/window.jsonl"
+python3 -B stage_window.py "$WORK/tp_ihc30b" "$WORK/tp_window30"
+python3 -B graph_phases.py "$TRIAL/profiles" > "$WORK/graph_phases.json"
+```
+
+The first command checks the pinned eager implementation, graph replay,
+variable sequence lengths, padded rows, empty intervals, and untouched
+padding in a strided buffer. Require exact matches before serving. The
+kernel fuses request lookup, logical token positions and causal masking
+into one launch for up to 128 rows and 512 or 2048 output columns. It
+keeps the full tail at -1. Unsupported layouts retain the original path.
+It does not replace physical page remapping, the side-stream event or DSA.
+
+Use a new TP4 DFly3 run with the staged source, budget 512, device Engram,
+0.84 memory fraction and probabilistic drafts with standard rejection.
+Check for "Fused HY4 SWA window" with capture=True on all workers and
+compare against the rounded iHC tree with the same request mix and APC.
+A microbenchmark alone cannot establish which path ran in the service.
+Keep deterministic comparisons and profiling separate from timed runs.
+
+The third command accepts a four-rank profile of the baseline TP4 DFly3
+service. It verifies the alternating 41/0 projection markers and matches
+GPU events to HIP graph launches by correlation ID within each rank.
+These are visible first-to-last spans. Gaps can include unrecorded kernels.
+Do not use the spans as exact graph times or sum across ranks.
