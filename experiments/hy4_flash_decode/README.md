@@ -888,3 +888,27 @@ calls. Inspect the Inductor partitions for matching device IDs separately.
 Repeated graph fragments can share a compiled module. Counting unique
 fragment files alone does not give the number of layer calls. This checks
 graph construction only. Use profile data for runtime costs.
+
+### H16 IndexPool scoring inputs
+
+Use the isolated TP4 MRoPE snapshot as input. In the dense paged scorer
+path for up to 128 decode rows with one logits chunk, this trial packs
+the padded FP8 queries and the scaled FP32 weights, gathers the per-token
+block table and clamps the scoring lengths. It preserves the original
+bounds for group selection. The helper requires the clamped owners from
+the pinned query metadata producer. Other paths retain the original
+padding and indexing operations.
+
+```bash
+python3 -B stage_score_pack.py "$ROPE_SRC" "$WORK/tp_scorepack"
+HIP_VISIBLE_DEVICES="" TRITON_INTERPRET=1 python3 -B verify_score_pack.py --cpu
+HIP_VISIBLE_DEVICES="$TEST_HCU" python3 -B verify_score_pack.py >"$WORK/score_pack.jsonl"
+```
+
+Use an idle HCU for the last command. Check all 22 cases, including
+non-contiguous tables and changed owner IDs on graph replay. Compare
+median times in reference and trial order, then confirm four workers log
+`HY4 IndexPool score pack` during graph capture at the intended row
+count. Rerun the unprofiled service for both request lengths before
+drawing any throughput conclusions. This trial does not install a patch
+in the serving package.
