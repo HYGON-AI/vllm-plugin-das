@@ -30,26 +30,31 @@ def validate_config(config, *, require_splitting=False, breakable=False):
     from .pcp_ep_ht_runtime import requested as pcp_requested, validate_topology
     from .megamoe_runtime import selected_backend
 
-    model, p, compilation = config.model_config, config.parallel_config, config.compilation_config
+    compilation = getattr(config, "compilation_config", None)
+    if compilation is None:
+        raise ValueError("Flash HT graphs require a compilation configuration")
+    model, p = config.model_config, config.parallel_config
     transfer, priority = config.kv_transfer_config, config.kernel_config.ir_op_priority
     additional = getattr(config, 'additional_config', None) or {}
     pcp = pcp_requested(config)
     if pcp:
         validate_topology(config)
     connector_module = 'hcu_vllm_das.hy4_pcp_mooncake' if pcp else None
-    topologies = ((1, 1, 1),) if pcp else ((2, 2, 2), (2, 4, 4))
-    dimensions = (p.tensor_parallel_size, p.data_parallel_size, p.data_parallel_size_local)
+    from .parallel_layout import ep_layout
+    if not pcp and not ep_layout(model.hf_text_config, p.tensor_parallel_size, p.data_parallel_size):
+        raise ValueError("Flash HT requires even expert sharding across TP and DP")
     if (not requested(config)
-            or transfer is None or transfer.kv_connector != 'MooncakeConnector'
-            or transfer.kv_connector_module_path != connector_module or transfer.kv_role != 'kv_producer'
-            or any(type(value) is not int for value in dimensions)
-            or dimensions not in topologies
-            or type(p.data_parallel_rank) is not int or not 0 <= p.data_parallel_rank < p.data_parallel_size
+            or transfer is None or getattr(transfer, "kv_connector", None) != 'MooncakeConnector'
+            or getattr(transfer, "kv_connector_module_path", None) != connector_module or getattr(transfer, "kv_role", None) != 'kv_producer'
+            or type(getattr(p, 'data_parallel_size_local', None)) is not int
+            or p.data_parallel_size_local != p.data_parallel_size
+            or type(getattr(p, 'data_parallel_rank', None)) is not int or not 0 <= p.data_parallel_rank < p.data_parallel_size
             or p.enable_expert_parallel is not True or p.all2all_backend != 'deepep_high_throughput'
             or any(type(getattr(p, name)) is not int or getattr(p, name) != value
                    for name, value in (('pipeline_parallel_size', 1),
-                                       ('prefill_context_parallel_size', 8 if pcp else 1),
                                        ('decode_context_parallel_size', 1)))
+            or (not pcp and (type(p.prefill_context_parallel_size) is not int
+                             or p.prefill_context_parallel_size != 1))
             or any(getattr(p, name, False) for name in (
                 'enable_dbo', 'enable_eplb', 'enable_elastic_ep', 'enable_fault_tolerance',
                 'use_ubatching'))
@@ -73,7 +78,7 @@ def validate_config(config, *, require_splitting=False, breakable=False):
             or (priority.rms_norm and priority.rms_norm[0] != 'native')
             or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != 'native')):
         raise ValueError('Flash HT Graph requires an explicit target-only native Mooncake '
-                         'TP2DP2EP4/TP2DP4EP8 or separately opted-in PCP8EP8 producer '
+                         'EP producer with DP or PCP token ownership '
                          'with PIECEWISE, APC, native norms and bounded W4A8, '
                          'without DFly/HiSparse/PP/SP/DBO')
     splitting = compilation.splitting_ops
@@ -135,7 +140,7 @@ def finish_splitting(compilation, piecewise):
         entry = _bindings.get(id(compilation))
         if entry is None or entry[0]() is not compilation or entry[1] != os.getpid():
             raise RuntimeError('Flash HT Graph splitting requires its admitted config binding')
-        # Core disables HT capture only for DP > 1; PCP8/EP8 has DP = 1.
+        # Core disables HT capture only for DP > 1; the PCP producer has DP = 1.
         expected_mode = 'PIECEWISE' if entry[2] == 1 else 'NONE'
     if (compilation.cudagraph_mode.name != expected_mode
             or not isinstance(compilation.splitting_ops, list) or not compilation.splitting_ops):

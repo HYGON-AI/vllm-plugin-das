@@ -32,7 +32,8 @@ def bind_projection(config, projection):
         )
     if (
         not requested(config)
-        or parallel.tensor_parallel_size not in (2, 4, 8)
+        or type(parallel.tensor_parallel_size) is not int
+        or parallel.tensor_parallel_size <= 1
         or any(getattr(parallel, field) != 1 for field in (
             "pipeline_parallel_size", "prefill_context_parallel_size",
             "decode_context_parallel_size"))
@@ -48,7 +49,7 @@ def bind_projection(config, projection):
         or config.lora_config is not None
     ):
         raise ValueError(
-            "Flash latent reduction requires ordinary TP2/4/8 or admitted non-EP "
+            "Flash latent reduction requires ordinary TP or admitted non-EP "
             "TP/DP, without PP/CP/SP/EPLB/DBO/HiSparse/LoRA"
         )
     if (

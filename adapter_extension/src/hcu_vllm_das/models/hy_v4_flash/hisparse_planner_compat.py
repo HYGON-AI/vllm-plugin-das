@@ -192,6 +192,22 @@ def _host_bytes(kv):
     return budget
 
 
+def _residency_geometry(config, *, draft):
+    """Match Core's default union and LRU slack for this verified graph."""
+    spec = config.speculative_config
+    width = spec.num_speculative_tokens + 1
+    topk = config.model_config.hf_text_config.index_topk
+    target_stride = (width + 1) * topk
+    if draft:
+        # HYV4DFlyModel rounds its own top-k to 128. Anchor sampling
+        # omits one draft query, but Core still sizes for the full verifier.
+        hf = spec.draft_model_config.hf_config
+        queries = width - int(getattr(hf, "sample_from_anchor", False))
+        rows = hf.target_index_topk + (hf.context_local_window or 0) + queries
+        topk = ((rows + 127) // 128) * 128
+    return (topk, (width + 1) * topk, width * topk), target_stride
+
+
 @contextmanager
 def hisparse_residency_scope(config, *, construction_config=None, draft=False):
     """Select the provider for one owned target or draft construction."""
@@ -202,7 +218,9 @@ def hisparse_residency_scope(config, *, construction_config=None, draft=False):
         return
     check_health()
     validate_hisparse_runtime(config)
-    token = _residency_scope.set((config if construction_config is None else construction_config, draft))
+    expected, target_stride = _residency_geometry(config, draft=draft)
+    constructor = config if construction_config is None else construction_config
+    token = _residency_scope.set((constructor, draft, expected, target_stride))
     try:
         yield
     finally:
@@ -218,8 +236,7 @@ def _make_residency_check(original, resolved_type):
 
         from vllm.config import get_current_vllm_config_or_none
 
-        construction_config, draft = active
-        expected = (2176, 15232, 13056) if draft else (2048, 14336, 12288)
+        construction_config, draft, expected, target_stride = active
         if (get_current_vllm_config_or_none() is not construction_config
                 or (config.top_k, config.device_buffer_size, config.max_union_rows) != expected):
             return original(device, config)
@@ -232,6 +249,8 @@ def _make_residency_check(original, resolved_type):
         if arch != "gfx936" or getattr(properties, "multi_processor_count", None) != 80:
             return original(device, config)
 
+        if draft and config.max_union_rows > target_stride:
+            raise ValueError("HiSparse draft top-k union exceeds target capacity")
         try:
             from hcu_adapter.kernels.hisparse import validate_hisparse_residency_capacity
         except ImportError as exc:
@@ -239,8 +258,8 @@ def _make_residency_check(original, resolved_type):
         validate_hisparse_residency_capacity(device_index, config.device_buffer_size, config.max_union_rows)
         if draft:
             # DFly initially constructs a separate runtime, then shares the
-            # target's smaller stride while keeping its wider union.
-            validate_hisparse_residency_capacity(device_index, 14336, config.max_union_rows)
+            # target's stride while keeping its own union.
+            validate_hisparse_residency_capacity(device_index, target_stride, config.max_union_rows)
 
     return validate
 
@@ -248,7 +267,7 @@ def _make_residency_check(original, resolved_type):
 def validate_config_scope(value, *, final=False) -> None:
     """Internal config-owner handshake. Does not install or admit execution.
 
-    Only explicit plugin connector enables the additional planner/DFly5 scope;
+    Only explicit plugin connector enables the additional planner/DFly scope;
     arbitrary/native/MultiConnector KV-transfer configurations remain rejected.
     """
     from .hisparse_config_compat import _graph_requested
@@ -258,7 +277,7 @@ def validate_config_scope(value, *, final=False) -> None:
     graph = _graph_requested(value, final=final)
     spec = value.speculative_config
     if graph and spec is None:
-        raise ValueError("HiSparse FP8 graph requires explicit DFly5")
+        raise ValueError("HiSparse FP8 graph requires DFly for resident KV readers")
     if final:
         if value.model_config.original_max_model_len == -1:
             raise ValueError("HiSparse planner does not admit auto-fit model length")
@@ -269,18 +288,18 @@ def validate_config_scope(value, *, final=False) -> None:
             admitted_dtypes = ("fp8_ds_mla",) if graph else (None, "auto", "bfloat16")
             if (type(spec) is not HCUDFlySpeculativeConfig or spec.method != "dfly"
                     or type(spec.num_speculative_tokens) is not int
-                    or spec.num_speculative_tokens != 5
+                    or not 1 <= spec.num_speculative_tokens <= 16
                     or spec.target_model_config is not value.model_config
                     or spec.target_parallel_config is not value.parallel_config
-                    or value.num_lookahead_tokens != 6
+                    or value.num_lookahead_tokens != spec.num_speculative_tokens + 1
                     or spec.parallel_drafting
                     or spec.draft_model_config.dtype != value.model_config.dtype
                     or spec.draft_model_config.enforce_eager is not (not graph)
                     or spec.kv_cache_dtype not in admitted_dtypes
                     or (graph and (spec.enforce_eager is not False
-                        or spec.draft_parallel_config.tensor_parallel_size != 4
+                        or spec.draft_parallel_config.tensor_parallel_size != value.parallel_config.tensor_parallel_size
                         or spec.draft_model_config.max_model_len != value.model_config.max_model_len))):
-                raise ValueError("HiSparse planner requires intact owned DFly5 matching the cache and graph mode")
+                raise ValueError("HiSparse planner requires intact owned DFly matching the cache and graph mode")
     else:
         if value.max_model_len == -1:
             raise ValueError("HiSparse planner does not admit auto-fit model length")
@@ -294,10 +313,10 @@ def validate_config_scope(value, *, final=False) -> None:
                 or set(spec) != args
                 or spec.get("method") != "dfly"
                 or type(spec.get("num_speculative_tokens")) is not int
-                or spec["num_speculative_tokens"] != 5
+                or not 1 <= spec["num_speculative_tokens"] <= 16
                 or (graph and (spec["enforce_eager"] is not False
                                or spec["kv_cache_dtype"] != "fp8_ds_mla"))):
-            raise ValueError("HiSparse planner supports explicit DFly5 only")
+            raise ValueError("HiSparse planner supports explicit DFly only")
 
 
 def _validate_owned(config):

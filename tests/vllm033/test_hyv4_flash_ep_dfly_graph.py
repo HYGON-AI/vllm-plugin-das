@@ -18,7 +18,6 @@ def configuration(monkeypatch):
     from vllm.config.parallel import ParallelConfig
     from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY', '1')
     model = NS(enforce_eager=False, dtype=torch.bfloat16, quantization='compressed-tensors',
                hf_text_config=NS(model_type='hy_v4_flash', flash_deepep_native1536=True),
                multimodal_config=NS(language_model_only=True))
@@ -64,7 +63,7 @@ def test_graph_and_native_ll_keep_target_parallel_owner(monkeypatch):
 
 
 @pytest.mark.parametrize('section,field,value', [
-    ('parallel_config', 'tensor_parallel_size', 2),
+    ('parallel_config', 'tensor_parallel_size', 0),
     ('parallel_config', 'data_parallel_size_local', 4),
     ('parallel_config', 'enable_expert_parallel', False),
     ('parallel_config', 'enable_dbo', True),
@@ -75,7 +74,7 @@ def test_graph_and_native_ll_keep_target_parallel_owner(monkeypatch):
     ('compilation_config', 'cudagraph_mode', NS(name='NONE')),
     ('compilation_config', 'mode', NS(name='NONE')),
     ('speculative_config', 'enforce_eager', True),
-    ('speculative_config', 'num_speculative_tokens', 1),
+    ('speculative_config', 'num_speculative_tokens', 0),
     ('speculative_config', 'rejection_sample_method', 'synthetic'),
     ('scheduler_config', 'max_num_seqs', 16),
     ('attention_config', 'hisparse_config', NS()),
@@ -87,12 +86,9 @@ def test_incompatible_composition_rejected(monkeypatch, section, field, value):
         runtime.validate_config(cfg)
 
 
-def test_opt_in_and_draft_ep_exclusion(monkeypatch):
+def test_native_graph_and_draft_ep_exclusion(monkeypatch):
     cfg = configuration(monkeypatch)
-    monkeypatch.delenv('HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY')
-    with pytest.raises(ValueError):
-        runtime.validate_config(cfg)
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY', '1')
+    runtime.validate_config(cfg)
     draft = make_rank_local_draft_parallel(cfg.parallel_config)
     draft.enable_expert_parallel = True
     with pytest.raises(ValueError, match='dense DFly'):

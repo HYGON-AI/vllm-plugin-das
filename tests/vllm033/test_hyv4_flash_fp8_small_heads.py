@@ -140,6 +140,7 @@ class SmallHeadContracts(unittest.TestCase):
 
         class Core:
             def __init__(self, **kwargs):
+                self.num_heads = kwargs["num_heads"]
                 self._indexer = kwargs.get("indexer")
                 self.index_group = kwargs.get("index_group", object())
                 self.index_group_index = 0
@@ -209,7 +210,7 @@ class SmallHeadContracts(unittest.TestCase):
 
     def make(self, heads=8, width=2048, window=False, hisparse=False):
         sinks = Tensor((heads,), "float32", contiguous=False)
-        obj = self.cls(indexer=WindowProducer() if window else None,
+        obj = self.cls(indexer=WindowProducer() if window else None, num_heads=heads,
                        index_group=HiSparseGroup() if hisparse else object(),
                        sinks=sinks)
         q = Tensor((1, 33, heads, 576), contiguous=False)

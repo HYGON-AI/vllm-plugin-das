@@ -252,10 +252,15 @@ def test_constructor_qualifies_current_device_not_zero(setup):
     assert setup.cuda.property_reads == [2]
     setup.cuda.current = 0
     values = setup.make()
-    assert values[0]._hcu_window_device == Device('cuda',0)
+    # On gfx936 the H16 fallback still owns the concat copy. With
+    # fusions off it must not opt into the H4/H8 window implementation.
+    assert values[0]._hcu_query_concat_device == Device('cuda',0)
+    assert values[0]._hcu_window_device is None
     assert setup.cuda.property_reads == [2,0]
     invoke(values)
     assert setup.provider.calls[-1]['indices'].shape[-1] == 2048
+    assert setup.make(heads=8)[0]._hcu_window_device == Device('cuda',0)
+    assert setup.cuda.property_reads == [2,0,0]
 
 
 @pytest.mark.parametrize('shared_pages', [False, True])

@@ -57,7 +57,7 @@ def validate(api, cfg):
     return function(cfg)
 
 
-@pytest.mark.parametrize("tensor_parallel_size", [4, 8])
+@pytest.mark.parametrize("tensor_parallel_size", [1, 2, 4, 8, 16])
 @pytest.mark.parametrize("disable_custom_all_reduce", [True, False])
 def test_qualified_fullpiecewise_preserves_config(
         api, disable_custom_all_reduce, tensor_parallel_size):
@@ -67,6 +67,13 @@ def test_qualified_fullpiecewise_preserves_config(
     before = deepcopy(cfg)
     assert validate(api, cfg) is True
     assert cfg == before
+
+
+def test_incomplete_pcp_graph_reports_layout_error(api):
+    cfg = current()
+    cfg.parallel_config.prefill_context_parallel_size = 2
+    with pytest.raises(ValueError, match="Flash PCP"):
+        validate(api, cfg)
 
 
 def test_eager_retains_reference_execution(api):
@@ -79,11 +86,10 @@ def test_eager_retains_reference_execution(api):
     ("compilation_config", "mode", NS(name="NONE")),
     ("compilation_config", "cudagraph_mode", NS(name="PIECEWISE")),
     ("compilation_config", "cudagraph_mode", NS(name="FULL")),
-    ("parallel_config", "tensor_parallel_size", 2),
-    ("parallel_config", "tensor_parallel_size", 16),
+    ("parallel_config", "tensor_parallel_size", 0),
+    ("parallel_config", "tensor_parallel_size", True),
     ("parallel_config", "data_parallel_size", 2),
     ("parallel_config", "pipeline_parallel_size", 2),
-    ("parallel_config", "prefill_context_parallel_size", 2),
     ("parallel_config", "decode_context_parallel_size", 2),
     ("parallel_config", "enable_expert_parallel", True),
     ("parallel_config", "enable_elastic_ep", True),
@@ -95,7 +101,7 @@ def test_eager_retains_reference_execution(api):
     ("parallel_config", "disable_custom_all_reduce", 1),
     ("parallel_config", "disable_custom_all_reduce", "false"),
     ("speculative_config", "method", "mtp"),
-    ("speculative_config", "num_speculative_tokens", 3),
+    ("speculative_config", "num_speculative_tokens", 0),
     ("cache_config", "cache_dtype", "auto"),
     ("cache_config", "enable_prefix_caching", True),
     ("model_config", "enable_prompt_embeds", True),
@@ -213,7 +219,7 @@ def test_image_prefix_uses_native_graph_runner(api):
     ("model_config", "multimodal_config", ImageLimits(image=2)),
     ("model_config", "multimodal_config", ImageLimits(video=1)),
     ("compilation_config", "cudagraph_mm_encoder", True),
-    ("parallel_config", "tensor_parallel_size", 8),
+    ("parallel_config", "tensor_parallel_size", 0),
     ("cache_config", "enable_prefix_caching", False),
     ("kernel_config", "moe_backend", "auto"),
 ])

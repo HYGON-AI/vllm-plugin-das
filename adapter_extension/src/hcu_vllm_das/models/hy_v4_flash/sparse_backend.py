@@ -166,27 +166,31 @@ class FlashSparseImpl(CoreSinkImpl):
                     getattr(properties, "multi_processor_count", None))
             if qualified_worker:
                 self._hcu_fp8_grouped_batch = (
-                    arch == "gfx936" and parallel.tensor_parallel_size == 4
+                    arch == "gfx936"
                     and properties.multi_processor_count == 80
                     and self.num_heads == 16 and self.kv_cache_dtype == "fp8_ds_mla"
                     and get_current_vllm_config().attention_config.hisparse_config is not None
                 )
-                self._hcu_small_head_counts = (
-                    (4, 8) if arch == "gfx936" and parallel.tensor_parallel_size == 8
-                    else (8, 16))
-                self._hcu_window_device = torch.device("cuda", device)
-                if (arch == "gfx936" and self.kv_cache_dtype == "fp8_ds_mla"
-                        and self.num_heads in self._hcu_small_head_counts):
+                # Local H16 decode preserves the padded split-K reduction and
+                # the complete index width. Grouped HiSparse uses a separate ABI.
+                if arch == "gfx936":
+                    self._hcu_small_head_counts = (4, 8)
+                # Qualifying the worker alone does not select a window kernel.
+                # Larger local heads use the dedicated paths below, including
+                # their existing opt-outs. The concat copy stays independent.
+                small = self.num_heads in self._hcu_small_head_counts
+                if small or self._hcu_fp8_grouped_batch:
+                    self._hcu_window_device = torch.device("cuda", device)
+                    if fp8_fusions_enabled():
+                        self._hcu_small_head_device = self._hcu_window_device
+                if arch == "gfx936" and self.kv_cache_dtype == "fp8_ds_mla" and small:
                     self._hcu_query_concat_device = self._hcu_window_device
-                if fp8_fusions_enabled():
-                    self._hcu_small_head_device = self._hcu_window_device
             self._hcu_query_concat_heads = self._hcu_small_head_counts
             if (arch == "gfx936" and properties.multi_processor_count == 80
-                    and parallel.tensor_parallel_size in (1, 2)
                     and self.kv_cache_dtype == "fp8_ds_mla"
                     and self.num_heads in (16, 32, 64)):
-                # Core's concat leaf leaves this HCU output unwritten. Reuse
-                # the owned BF16 copy without enabling real-head MLA kernels.
+                # Core's concat leaf can leave the HCU output unwritten. The
+                # BF16 copy is independent of the sparse kernel choice.
                 self._hcu_query_concat_device = torch.device("cuda", device)
                 self._hcu_query_concat_heads = (16, 32, 64)
             # After remapping, the kernel sees local heads, pages and indices.
@@ -607,6 +611,8 @@ class FlashSparseImpl(CoreSinkImpl):
             heads = (32,)
         else:
             heads = getattr(self, "_hcu_small_head_counts", (8, 16))
+            if getattr(self, "_hcu_fp8_grouped_batch", False) and q.ndim == 4 and q.shape[0] > 1:
+                heads = (16,)
         valid = (
             q.device == self._hcu_window_device
             and self._qualified_sparse_fp8_query_batch(q)
@@ -627,13 +633,15 @@ class FlashSparseImpl(CoreSinkImpl):
 
     def _use_fp8_small_heads(self, q, cache, indices):
         # The public sparse API takes the real query head count. Qualification
-        # covers the admitted gfx938/TP4 and gfx936/TP8 BF16 Q576 worker pairs;
+        # uses the local BF16 Q576 layout and the worker kernel capabilities;
         # other layouts retain Core's padding. No device/env probe during replay.
         return (
             self._hcu_small_head_device is not None
             and q.device == self._hcu_small_head_device
             and self._qualified_sparse_fp8_query_batch(q)
-            and q.shape[2] in getattr(self, "_hcu_small_head_counts", (8, 16))
+            and (q.shape[2] in getattr(self, "_hcu_small_head_counts", (8, 16))
+                 or (getattr(self, "_hcu_fp8_grouped_batch", False)
+                     and q.shape[0] > 1 and q.shape[2] == 16))
             and q.shape[3] == 576
             and q.dtype == torch.bfloat16
             and self.fp8_decode_padded_heads == 64

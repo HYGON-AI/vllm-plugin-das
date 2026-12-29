@@ -1,40 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit single-node Flash EP8 Graph and matching dense DFly policy.
+"""Single-node Flash EP Graph and matching dense DFly policy.
 
 Core owns target capture, DP synchronization and KV transfer. The dense draft
 keeps the target's DP identity but never joins its expert collectives.
 """
 
-import os
+from .parallel_layout import draft_fits, ep_layout, positive
 
 
 def _topology_enabled(tp, dp):
-    if type(tp) is not int or type(dp) is not int:
-        return False
-    return ((tp, dp) == (1, 8)
-            or (os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_MIXED_EP_DFLY') == '1'
-                and (tp, dp) in ((2, 4), (4, 2))))
+    return positive(tp) and positive(dp) and dp > 1
 
 
 def requested(model, parallel):
-    if os.environ.get('HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY') != '1':
-        return False
     hf = model.hf_text_config
     expected = dict(pipeline_parallel_size=1, prefill_context_parallel_size=1,
                     decode_context_parallel_size=1)
-    dp = parallel.data_parallel_size
+    dp = getattr(parallel, "data_parallel_size", None)
     return (
         hf.model_type == 'hy_v4_flash'
         and getattr(hf, 'flash_deepep_native1536', False) is True
-        and model.enforce_eager is False
+        and getattr(model, 'enforce_eager', True) is False
         and str(model.dtype) == 'torch.bfloat16'
         and model.quantization == 'compressed-tensors'
-        and _topology_enabled(parallel.tensor_parallel_size, dp)
+        and ep_layout(hf, parallel.tensor_parallel_size, dp)
         and all(type(getattr(parallel, name, None)) is int
                 and getattr(parallel, name) == value for name, value in expected.items())
-        and type(parallel.data_parallel_size_local) is int
+        and type(getattr(parallel, 'data_parallel_size_local', None)) is int
         and parallel.data_parallel_size_local == dp
-        and type(parallel.data_parallel_rank) is int
+        and type(getattr(parallel, 'data_parallel_rank', None)) is int
         and 0 <= parallel.data_parallel_rank < dp
         and parallel.enable_expert_parallel is True
         and parallel.all2all_backend == 'deepep_low_latency'
@@ -45,7 +39,8 @@ def requested(model, parallel):
 
 
 def enabled(config):
-    if not requested(config.model_config, config.parallel_config):
+    if (getattr(config, 'speculative_config', None) is None
+            or not requested(config.model_config, config.parallel_config)):
         return False
     spec, compilation = config.speculative_config, config.compilation_config
     mm = config.model_config.multimodal_config
@@ -66,29 +61,28 @@ def enabled(config):
             or (priority.rms_norm and priority.rms_norm[0] != 'native')
             or (priority.fused_add_rms_norm and priority.fused_add_rms_norm[0] != 'native')
             or spec is None or spec.method != 'dfly'
-            or type(spec.num_speculative_tokens) is not int or spec.num_speculative_tokens != 5
             or spec.enforce_eager is not False
             or spec.draft_model_config.enforce_eager is not False
             or spec.kv_cache_dtype not in (None, 'fp8_ds_mla')
             or spec.rejection_sample_method != 'standard'
             or type(config.scheduler_config.max_num_seqs) is not int
-            or not 1 <= config.scheduler_config.max_num_seqs * 6 <= capacity):
-        raise ValueError('Flash EP Graph trial requires admitted single-node EP8, APC, native norms, '
-                         'FULL_AND_PIECEWISE and non-eager DFly5 within token capacity')
+            or not draft_fits(spec.num_speculative_tokens, config.scheduler_config.max_num_seqs, capacity)):
+        raise ValueError('Flash EP Graph trial requires single-node EP, APC, native norms, '
+                         'FULL_AND_PIECEWISE and non-eager DFly within token capacity')
     validate_runtime_parallel(config.parallel_config, spec.target_model_config,
                               spec.target_parallel_config)
     transfer = config.kv_transfer_config
     if transfer is not None and not (
-            transfer.kv_connector == 'MooncakeConnector'
-            and transfer.kv_connector_module_path is None
-            and transfer.kv_role == 'kv_consumer'):
+            getattr(transfer, "kv_connector", None) == 'MooncakeConnector'
+            and getattr(transfer, "kv_connector_module_path", None) is None
+            and getattr(transfer, "kv_role", None) == 'kv_consumer'):
         raise ValueError('Flash EP Graph PD requires a native Mooncake consumer')
     return True
 
 
 def validate_runtime_parallel(actual, target_model, target_parallel):
     if not requested(target_model, target_parallel):
-        raise ValueError('Flash EP DFly requires its immutable EP8 target owner')
+        raise ValueError('Flash EP DFly requires its immutable EP target owner')
     for name in ('tensor_parallel_size', 'data_parallel_size', 'data_parallel_size_local',
                  'data_parallel_rank', 'pipeline_parallel_size',
                  'prefill_context_parallel_size', 'decode_context_parallel_size'):
@@ -98,7 +92,7 @@ def validate_runtime_parallel(actual, target_model, target_parallel):
         if actual.enable_expert_parallel:
             raise ValueError('Flash dense DFly draft cannot join target EP')
     elif not requested(target_model, actual):
-        raise ValueError('Flash target lost its EP8 ownership')
+        raise ValueError('Flash target lost its EP ownership')
 
 
 def validate_step(dp_size, dp_rank, state, *, local_reqs, dummy_run, target_tp_size=1):

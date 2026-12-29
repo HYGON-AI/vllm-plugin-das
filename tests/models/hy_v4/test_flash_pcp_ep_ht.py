@@ -66,10 +66,20 @@ class PCPHTComposition(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             GRAPH.finish_splitting(comp, NS(name='PIECEWISE'))
 
+    def test_pcp_can_share_the_world_with_tp(self):
+        for tp, pcp in ((1, 4), (2, 2), (2, 4)):
+            with self.subTest(tp=tp, pcp=pcp):
+                cfg = configuration()
+                cfg.parallel_config.tensor_parallel_size = tp
+                cfg.parallel_config.prefill_context_parallel_size = pcp
+                self.assertTrue(PCP.enabled(cfg))
+                self.assertTrue(PD.experimental_pd_enabled(cfg))
+                GRAPH.validate_config(cfg, require_splitting=True)
+
     def test_token_topology_backend_and_kv_layout_cannot_be_substituted(self):
         mutations = (
-            ('parallel_config', 'tensor_parallel_size', 2),
-            ('parallel_config', 'prefill_context_parallel_size', 4),
+            ('parallel_config', 'tensor_parallel_size', 3),
+            ('parallel_config', 'prefill_context_parallel_size', 3),
             ('parallel_config', 'data_parallel_size', 8),
             ('parallel_config', 'data_parallel_size_local', 8),
             ('parallel_config', 'data_parallel_rank', True),

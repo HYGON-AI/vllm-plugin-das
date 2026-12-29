@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit Flash PCP8 admission for the generic gfx936 W4A8 provider."""
+"""Explicit Flash PCP admission for the generic gfx936 W4A8 provider."""
 
 from functools import lru_cache
 import os
@@ -21,7 +21,7 @@ def selected_backend(config):
     from .pcp_ep_ht_runtime import requested as pcp_requested
 
     if not pcp_requested(config):
-        raise ValueError('Flash MegaMoE currently admits only the explicit PCP8/EP8 producer')
+        raise ValueError('Flash MegaMoE currently admits only the explicit PCP/EP producer')
     return BACKEND
 
 
@@ -54,7 +54,7 @@ def validate_provider(moe, capacity):
         raise ValueError('W4A8_HANG_FIX must be 0 or 1')
     for name in ('DG_MEGA_PEER_MEMORY', 'MEGAMOE_HCU_PEER_MEMORY'):
         if os.environ.get(name, 'ipc') != 'ipc':
-            raise ValueError('Flash PCP8 MegaMoE currently requires single-node IPC peer memory')
+            raise ValueError('Flash PCP MegaMoE currently requires single-node IPC peer memory')
     if os.environ.get('DG_SF_DIV16_OFF', '0') != '0':
         raise ValueError('Flash CT MegaMoE requires native HIPC scale compensation')
     mega = native_w4a8_provider()

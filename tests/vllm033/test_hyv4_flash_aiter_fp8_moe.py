@@ -338,3 +338,14 @@ def test_shuffle_policy_is_frozen_and_official_model_hash_separates_layout(tmp_p
     assert configs[0].hf_config.flash_aiter_moe_use_shuffle is False
     assert configs[1].hf_config.flash_aiter_moe_use_shuffle is True
     assert configs[0].compute_hash() != configs[1].compute_hash()
+
+
+@pytest.mark.parametrize("parts,expected", [
+    (1, 1536), (2, 768), (4, 384), (8, 192), (16, 96), (0, None), (5, None), (True, None)
+])
+def test_weight_profiles_are_bound_to_kernel_shapes(parts, expected):
+    from hcu_vllm_das.models.hy_v4_flash import aiter_fp8_moe as fp8
+    actual = fp8._local_width(parts)
+    assert actual == expected
+    if actual is not None:
+        assert bool(fp8._profiles(fp8._problem(1, actual), False)) == (actual in (192, 384))

@@ -23,7 +23,7 @@ def configuration():
     return NS(
         use_v2_model_runner=True,
         model_config=NS(enforce_eager=False, enable_prompt_embeds=False,
-                        hf_text_config=NS(model_type="hy_v4_flash"),
+                        hf_text_config=NS(model_type="hy_v4_flash", num_attention_heads=32),
                         multimodal_config=None),
         parallel_config=NS(tensor_parallel_size=4, data_parallel_size=1,
                            pipeline_parallel_size=1,
@@ -48,7 +48,7 @@ def test_current_configuration_and_text_only_multimodal_shell(api):
     assert not api.is_qualified_config(cfg, breakable=False)
 
 
-@pytest.mark.parametrize("tp_size", [4, 8])
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
 @pytest.mark.parametrize("disable_custom_all_reduce", [True, False])
 def test_supported_tp_and_all_reduce_policy(api, tp_size, disable_custom_all_reduce):
     cfg = configuration()
@@ -61,7 +61,7 @@ def test_supported_tp_and_all_reduce_policy(api, tp_size, disable_custom_all_red
 @pytest.mark.parametrize("owner,field,value", [
     ("model_config", "enforce_eager", True),
     ("model_config", "enable_prompt_embeds", True),
-    ("parallel_config", "tensor_parallel_size", 2),
+    ("parallel_config", "tensor_parallel_size", 3),
     ("parallel_config", "data_parallel_size", 2),
     ("parallel_config", "pipeline_parallel_size", 2),
     ("parallel_config", "prefill_context_parallel_size", 2),
@@ -71,7 +71,7 @@ def test_supported_tp_and_all_reduce_policy(api, tp_size, disable_custom_all_red
     ("parallel_config", "disable_custom_all_reduce", None),
     ("parallel_config", "disable_custom_all_reduce", 0),
     ("speculative_config", "method", "mtp"),
-    ("speculative_config", "num_speculative_tokens", 6),
+    ("speculative_config", "num_speculative_tokens", 0),
     ("cache_config", "cache_dtype", "auto"),
     ("cache_config", "enable_prefix_caching", True),
 ])
@@ -85,8 +85,7 @@ def test_eager_piecewise_breakable_and_unknown_never_select_bank(api):
     cfg = configuration()
     assert not api.is_qualified_config(cfg, breakable=True)
     for field, value in [("lora_config", object()), ("kv_transfer_config", object()),
-                         ("use_v2_model_runner", False),
-                         ("speculative_config", None)]:
+                         ("use_v2_model_runner", False)]:
         changed = copy.deepcopy(cfg)
         setattr(changed, field, value)
         assert not api.is_qualified_config(changed, breakable=False)
@@ -102,3 +101,15 @@ def test_config_predicate_does_not_mutate_callers(api):
     before = repr(cfg)
     assert api.is_qualified_config(cfg, breakable=False)
     assert repr(cfg) == before
+
+
+@pytest.mark.parametrize("steps", [None, 1, 2, 5, 6, 7])
+def test_full_graph_uses_validated_target_and_optional_draft(api, steps):
+    cfg = configuration()
+    if steps is None:
+        cfg.speculative_config = None
+    else:
+        cfg.speculative_config.num_speculative_tokens = steps
+    assert api.is_qualified_config(cfg, breakable=False)
+    assert api._qualified_worker_tuple(2, "gfx936", 80)
+    assert not api._qualified_worker_tuple(2, "gfx936", 1)

@@ -95,7 +95,7 @@ class Admission(unittest.TestCase):
 
     def test_dfly_requires_exact_policy(self):
         self.assertTrue(MODULE.experimental_pd_enabled(config(dfly=True)))
-        changes = (("num_speculative_tokens", 4), ("num_speculative_tokens", True),
+        changes = (("num_speculative_tokens", 0), ("num_speculative_tokens", True),
                    ("method", "eagle"), ("enforce_eager", True),
                    ("kv_cache_dtype", "bfloat16"))
         with patch.dict(os.environ, {}, clear=True):
@@ -105,6 +105,14 @@ class Admission(unittest.TestCase):
                     setattr(cfg.speculative_config, field, value)
                     with self.assertRaises(ValueError):
                         MODULE.experimental_pd_enabled(cfg)
+
+    def test_matching_target_and_draft_do_not_need_exact_sizes(self):
+        for tp, steps in ((1, 1), (2, 4), (8, 7)):
+            cfg = config(dfly=True)
+            cfg.parallel_config.tensor_parallel_size = tp
+            cfg.speculative_config.target_parallel_config.tensor_parallel_size = tp
+            cfg.speculative_config.num_speculative_tokens = steps
+            self.assertTrue(MODULE.experimental_pd_enabled(cfg))
 
     def test_draft_cannot_hide_unsupported_target_owner(self):
         cfg = config(dfly=True)

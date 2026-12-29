@@ -12,9 +12,10 @@ from hcu_vllm_das.models.hy_v4_flash import deepep1536_runtime as runtime
 
 def configuration(ranks=8):
     return NS(model_config=NS(enforce_eager=True, quantization='compressed-tensors',
-            hf_text_config=NS(model_type='hy_v4_flash', flash_deepep_native1536=True),
+            hf_text_config=NS(model_type='hy_v4_flash', flash_deepep_native1536=True,
+                num_attention_heads=32, n_routed_experts=512),
             multimodal_config=NS(language_model_only=True)),
-        parallel_config=NS(data_parallel_size=ranks, tensor_parallel_size=1,
+        parallel_config=NS(data_parallel_size=ranks, data_parallel_size_local=ranks, tensor_parallel_size=1,
             data_parallel_rank=ranks - 1, enable_expert_parallel=True,
             all2all_backend='deepep_low_latency', pipeline_parallel_size=1,
             prefill_context_parallel_size=1, decode_context_parallel_size=1,
@@ -134,7 +135,7 @@ def test_core_expert_partition_preserves_dense_tp_and_dp(monkeypatch, tp, dp):
 
 @pytest.mark.parametrize('section,field,value', [
     ('parallel_config', 'data_parallel_size', 2),
-    ('parallel_config', 'tensor_parallel_size', 2),
+    ('parallel_config', 'tensor_parallel_size', 3),
     ('parallel_config', 'all2all_backend', 'deepep_high_throughput'),
     ('parallel_config', 'enable_expert_parallel', False),
     ('parallel_config', 'data_parallel_rank', 8),

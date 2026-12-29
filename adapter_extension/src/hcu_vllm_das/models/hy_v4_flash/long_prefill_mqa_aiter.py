@@ -10,7 +10,6 @@ def resolve_aiter_prefill_scorer(config, num_heads, ratio):
     parallel = config.parallel_config
     if (num_heads != 16 or ratio != 4
             or config.cache_config.cache_dtype != 'fp8_ds_mla'
-            or parallel.tensor_parallel_size != 4
             or any(getattr(parallel, name) != 1 for name in (
                 'data_parallel_size', 'pipeline_parallel_size',
                 'prefill_context_parallel_size', 'decode_context_parallel_size'))

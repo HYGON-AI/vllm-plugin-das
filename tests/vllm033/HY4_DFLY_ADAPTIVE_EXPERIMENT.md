@@ -18,17 +18,11 @@ individual device query lengths, and padding requests can have zero queries.
 
 ## Enable
 
-In an isolated candidate environment with the existing validated Graph/DFly
-launch configuration, additionally set:
-
-```bash
-export HCU_HY4_FLASH_EXPERIMENTAL_DFLY_AV=1
-```
-
-Add `"enable_adaptive_verification":true` to `--speculative-config`. This is a
-text-only Flash experiment using target and draft graphs with standard rejection
-sampling. Existing EP, parallel ownership, capacity, and PD gates still apply.
-Setting only the environment variable does not enable adaptive verification.
+In a text-only Flash graph configuration, set
+`"enable_adaptive_verification":true` in the standard `--speculative-config`
+option. The target and draft both need graph execution and standard rejection
+sampling. Expert ownership, KV layout and verifier capacity checks still apply.
+Fixed-width DFly runs with the original defaults.
 
 ## Validation
 

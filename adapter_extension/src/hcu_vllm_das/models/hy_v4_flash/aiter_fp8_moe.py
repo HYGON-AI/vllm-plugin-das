@@ -31,6 +31,14 @@ from .quantization import validate_flash_quant_parallelism
 logger = init_logger(__name__)
 
 
+def _local_width(parts):
+    # Topology only sets the shard width. Native capability is checked by
+    # common.get_config on the actual problem at load time and at dispatch.
+    if type(parts) is not int or parts <= 0 or 1536 % parts:
+        return None
+    return 1536 // parts
+
+
 def _problem(tokens, intermediate):
     return common.Problem(
         tokens,
@@ -48,6 +56,10 @@ def _problem(tokens, intermediate):
 
 
 def _profiles(problem, use_shuffle):
+    # Only these weight shapes have a measured fallback. For other shapes
+    # require a solution returned by the vendor lookup.
+    if problem.n1 not in (384, 768):
+        return ()
     return (
         common.QualifiedProfile(
             problem.weight_key,
@@ -183,7 +195,7 @@ class HYV4FlashAiterFP8Experts(AiterFp8ChannelExperts):
     @staticmethod
     def _supports_parallel_config(parallel):
         return bool(
-            parallel.tp_size in (4, 8)
+            _local_width(parallel.tp_size) is not None
             and parallel.dp_size == 1
             and not parallel.use_ep
             and not parallel.use_deepep_ht_kernels
@@ -205,8 +217,8 @@ class HYV4FlashAiterFP8Experts(AiterFp8ChannelExperts):
                 "Flash AITER FP8 requires the qualified clamp10 activation"
             )
         tp_size = moe_config.moe_parallel_config.tp_size
-        if tp_size not in (4, 8):
-            raise ValueError("Flash AITER FP8 is qualified for ordinary TP4/TP8")
+        if _local_width(tp_size) is None:
+            raise ValueError("Flash AITER FP8 requires integral per-rank FFN widths")
         self._intermediate = 1536 // tp_size
         self._prepared = None
         self._configs = {}
@@ -260,7 +272,7 @@ class HYV4FlashAiterFP8Experts(AiterFp8ChannelExperts):
             or tuple(topk_weights.shape) != (tokens, 16)
         ):
             raise ValueError(
-                "Flash AITER FP8 shape is outside the qualified TP4/TP8 top16 profile"
+                "Flash AITER FP8 shape is incompatible with the local top16 weights"
             )
         if tokens == 0:
             return
@@ -323,9 +335,9 @@ class HYV4FlashAiterFP8Method(CompressedTensorsW8A8Fp8MoEMethod):
         current = get_current_vllm_config()
         validate_flash_quant_parallelism(current)
         tp_size = current.parallel_config.tensor_parallel_size
-        if tp_size not in (4, 8) or not _is_gfx938():
+        if _local_width(tp_size) is None or not _is_gfx938():
             raise NotImplementedError(
-                "Flash AITER channel FP8 is qualified for gfx938 ordinary TP4/TP8"
+                "Flash AITER channel FP8 requires gfx938 and divisible local FFN weights"
             )
         tensors = (
             layer.w13_weight,
@@ -364,7 +376,7 @@ class HYV4FlashAiterFP8Method(CompressedTensorsW8A8Fp8MoEMethod):
             or not w.is_contiguous()
             for w, shape in zip(weights, expected)
         ):
-            raise ValueError("Flash AITER requires canonical raw FN FP8 TP4 weights")
+            raise ValueError("Flash AITER requires canonical raw FN FP8 weights")
         if any(
             tuple(s.shape) != (w.shape[0], w.shape[1], 1)
             or s.dtype != torch.float32

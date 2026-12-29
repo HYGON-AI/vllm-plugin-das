@@ -16,7 +16,6 @@ def configuration(monkeypatch, tp=2, dp=4):
     from vllm.config.parallel import ParallelConfig
 
     cfg = ep_configuration(monkeypatch)
-    monkeypatch.delenv('HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY')
     cfg.model_config.hf_text_config.flash_deepep_native1536 = False
     cfg.parallel_config = ParallelConfig(tensor_parallel_size=tp,
         data_parallel_size=dp, data_parallel_size_local=dp, data_parallel_rank=dp - 1)
@@ -37,7 +36,6 @@ def test_native_execution_and_av_keep_target_draft_and_geometry(monkeypatch, tp,
     from hcu_vllm_das.models.hy_v4_flash.swa import FlashSparseMetadataBuilder
 
     monkeypatch.setattr(breakable_cudagraph, 'is_breakable_cudagraph_enabled', lambda: False)
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_DFLY_AV', '1')
     cfg = configuration(monkeypatch, tp, dp)
     cfg.speculative_config.enable_adaptive_verification = adaptive
     cfg.speculative_config.parallel_drafting = False
@@ -100,7 +98,7 @@ def test_dense_draft_cannot_change_target_owner(monkeypatch, field, value):
     ('parallel_config', 'enable_dbo', True),
     ('model_config', 'enforce_eager', True),
     ('model_config', 'multimodal_config', NS(language_model_only=False)),
-    ('speculative_config', 'num_speculative_tokens', 4),
+    ('speculative_config', 'num_speculative_tokens', 0),
     ('speculative_config', 'enforce_eager', True),
     ('speculative_config', 'rejection_sample_method', 'synthetic'),
     ('scheduler_config', 'max_num_scheduled_tokens', 8),
@@ -116,6 +114,73 @@ def test_unsupported_compositions_keep_runtime_guards(monkeypatch, section, fiel
 
 def test_dfly_requires_matching_tp_dp_topology(monkeypatch):
     cfg = configuration(monkeypatch)
+    cfg.parallel_config = deepcopy(cfg.parallel_config)
     cfg.parallel_config.tensor_parallel_size = 1
     with pytest.raises(ValueError):
         runtime.validate_config(cfg)
+
+
+@pytest.mark.parametrize("steps", [1, 4, 5, 7])
+def test_target_budget_counts_bonus_and_keeps_the_draft_owner(monkeypatch, steps):
+    cfg = configuration(monkeypatch, tp=1, dp=2)
+    cfg.speculative_config.num_speculative_tokens = steps
+    budget = cfg.scheduler_config.max_num_seqs * (steps + 1)
+    cfg.scheduler_config.max_num_batched_tokens = budget
+    cfg.scheduler_config.max_num_scheduled_tokens = budget
+    assert graph.enabled(cfg)
+    cfg.scheduler_config.max_num_scheduled_tokens = None
+    assert graph.enabled(cfg)
+    assert cfg.scheduler_config.max_num_scheduled_tokens is None
+    del cfg.scheduler_config.max_num_scheduled_tokens
+    assert graph.enabled(cfg)
+    assert not hasattr(cfg.scheduler_config, "max_num_scheduled_tokens")
+    cfg.scheduler_config.max_num_scheduled_tokens = budget - 1
+    with pytest.raises(ValueError, match="capacity"):
+        graph.enabled(cfg)
+
+
+@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize("steps", [1, 5, 7, None])
+def test_owned_dfly_config_and_graph_agree_on_width(monkeypatch, ep, steps):
+    from hcu_vllm_das.models.hy_v4_flash import dfly_config, ep_dfly_graph
+    from hcu_vllm_das.models.hy_v4_flash.configs import HYV4FlashConfig
+    from test_hyv4_flash_aiter_w4a8_selector import recipe
+
+    cfg = ep_configuration(monkeypatch) if ep else configuration(monkeypatch, tp=2, dp=2)
+    hf = HYV4FlashConfig(
+        num_hidden_layers=2, mlp_layer_types=["dense", "sparse"],
+        dfly_num_hidden_layers=1, dfly_target_index_layer=[1], dfly_target_kv_layers=[1],
+        dfly_mask_token_id=4, dfly_block_size=8,
+    )
+    hf.flash_deepep_native1536 = ep
+    target = cfg.model_config
+    vars(target).update(
+        hf_config=hf, hf_text_config=hf, supports_multimodal_inputs=False,
+        model_arch_config=NS(quantization_config=recipe()),
+        model="flash", model_weights=None, tokenizer="flash", tokenizer_mode="auto",
+        skip_tokenizer_init=True, trust_remote_code=False, allowed_local_media_path="",
+        allowed_media_domains=None, seed=42, tokenizer_revision=None, max_model_len=4096,
+        max_logprobs=20, config_format="auto",
+    )
+
+    # Avoid checkpoint I/O. Keep the real speculative config, HF derivation,
+    # Core parallel config and graph admission in this test.
+    def draft(**kwargs):
+        return NS(**kwargs, is_moe=False, verify_with_parallel_config=lambda _: None)
+
+    monkeypatch.setattr(dfly_config, "ModelConfig", draft)
+    options = dict(target_model_config=target, target_parallel_config=cfg.parallel_config,
+                   method="dfly", enforce_eager=False, kv_cache_dtype="fp8_ds_mla")
+    width = {} if steps is None else {"num_speculative_tokens": steps}
+    spec = dfly_config.HCUDFlySpeculativeConfig(**options, **width)
+    assert spec.num_speculative_tokens == (7 if steps is None else steps)
+    assert spec.draft_parallel_config.data_parallel_size == cfg.parallel_config.data_parallel_size
+    assert not spec.draft_parallel_config.enable_expert_parallel
+    cfg.speculative_config = spec
+    cfg.scheduler_config = NS(max_num_seqs=8, max_num_batched_tokens=64,
+                              max_num_scheduled_tokens=64)
+    assert (ep_dfly_graph if ep else graph).enabled(cfg)
+    with pytest.raises(ValueError, match="block size"):
+        dfly_config.HCUDFlySpeculativeConfig(**options, num_speculative_tokens=8)
+    with pytest.raises(ValueError, match="non-eager"):
+        dfly_config.HCUDFlySpeculativeConfig(**dict(options, enforce_eager=True), **width)

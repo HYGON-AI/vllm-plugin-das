@@ -100,17 +100,21 @@ def test_explicit_aiter_preserves_qualified_graph_gate(context, monkeypatch):
     from hcu_vllm_das.models.hy_v4_flash.quantization import prepare_flash_quant_config
     monkeypatch.setattr(vllm.compilation.breakable_cudagraph, 'is_breakable_cudagraph_enabled', lambda: False)
     context.model_config.enforce_eager = False
-    context.parallel_config.tensor_parallel_size = 2
+    context.model_config.hf_text_config.num_attention_heads = 32
+    context.parallel_config.tensor_parallel_size = 3
     with pytest.raises(NotImplementedError, match='FULL_AND_PIECEWISE'):
         prepare_flash_quant_config(SimpleNamespace(), source(), for_moe=True)
 
 
-def test_explicit_aiter_accepts_qualified_graph_with_original_metadata(context, monkeypatch):
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_explicit_aiter_accepts_qualified_graph_with_original_metadata(context, monkeypatch, tp):
     import vllm.compilation.breakable_cudagraph
     from hcu_vllm_das.models.hy_v4_flash.quantization import prepare_flash_quant_config
     from hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe import HYV4FlashAiterW4A8Config
     monkeypatch.setattr(vllm.compilation.breakable_cudagraph, 'is_breakable_cudagraph_enabled', lambda: False)
     context.model_config.enforce_eager = False
+    context.model_config.hf_text_config.num_attention_heads = 32
+    context.parallel_config.tensor_parallel_size = tp
     selected = prepare_flash_quant_config(SimpleNamespace(), source(), for_moe=True)
     assert isinstance(selected, HYV4FlashAiterW4A8Config)
 

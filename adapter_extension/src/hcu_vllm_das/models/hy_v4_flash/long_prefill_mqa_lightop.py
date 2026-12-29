@@ -11,7 +11,6 @@ LIGHTOP_QUERY_CHUNK = 1024
 
 def resolve_lightop_scorer(config, num_heads, ratio):
     if (num_heads != 16 or ratio != 4 or config.cache_config.cache_dtype != 'fp8_ds_mla'
-            or config.parallel_config.tensor_parallel_size != 4
             or config.attention_config.hisparse_config is None or not torch.cuda.is_available()):
         return None
     props = torch.cuda.get_device_properties(torch.cuda.current_device())

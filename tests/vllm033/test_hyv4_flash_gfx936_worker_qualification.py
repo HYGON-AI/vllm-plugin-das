@@ -48,7 +48,9 @@ class WorkerQualificationTests(unittest.TestCase):
         predicate = load_runner()._qualified_worker_tuple
         for triple, expected in [
             ((4, 'gfx938', 64), True), ((8, 'gfx936', 80), True),
-            ((8, 'gfx938', 64), False), ((4, 'gfx936', 80), True),
+            ((8, 'gfx938', 64), True), ((4, 'gfx936', 80), True),
+            ((2, 'gfx936', 80), True), ((0, 'gfx936', 80), False),
+            ((True, 'gfx936', 80), False), ((1, 'gfx936', 80), True),
             ((8, 'gfx936', 64), False), ((4, 'gfx938', 80), False),
             ((8, 'gfx942', 80), False), (('8', 'gfx936', 80), False),
         ]:
@@ -61,7 +63,8 @@ class WorkerQualificationTests(unittest.TestCase):
         package = ModuleType('hy4_worker_fixture')
         for tp, arch, cu, accepted in [
             (4, 'gfx938', 64, True), (8, 'gfx936', 80, True),
-            (8, 'gfx938', 64, False), (4, 'gfx936', 80, True),
+            (8, 'gfx938', 64, True), (4, 'gfx936', 80, True),
+            (2, 'gfx936', 80, True), (0, 'gfx936', 80, False),
             (8, 'gfx936', 64, False), (8, 'gfx942', 80, False),
         ]:
             with self.subTest(tp=tp, arch=arch, cu=cu):
@@ -130,7 +133,7 @@ class WorkerQualificationTests(unittest.TestCase):
         for tp, arch, cu, expected in [
             (2, 'gfx938', 64, (8, 16)), (8, 'gfx938', 64, (8, 16)),
             (2, 'gfx938', 80, (8, 16)), (4, 'gfx938', 64, (8, 16)),
-            (8, 'gfx936', 80, (4, 8)), (4, 'gfx936', 80, (8, 16)),
+            (8, 'gfx936', 80, (4, 8)), (4, 'gfx936', 80, (4, 8)),
             (8, 'gfx936', 64, None), (8, 'gfx942', 80, None),
         ]:
             with self.subTest(tp=tp, arch=arch, cu=cu):
@@ -145,7 +148,10 @@ class WorkerQualificationTests(unittest.TestCase):
                     get_device_properties=lambda _: props),
                     device=lambda kind, index: f'{kind}:{index}')
                 namespace = {'__package__': 'hy4_worker_fixture', 'torch': torch,
-                    'get_current_vllm_config': lambda: SimpleNamespace(parallel_config=parallel),
+                    'get_current_vllm_config': lambda: SimpleNamespace(
+                        parallel_config=parallel,
+                        attention_config=SimpleNamespace(hisparse_config=None)),
+                    'envs': SimpleNamespace(VLLM_BATCH_INVARIANT=False),
                     'is_hcu_platform': lambda: True, 'get_flashmla_ops': lambda: object(),
                     'fp8_fusions_enabled': lambda: True}
                 exec(compile(ast.Module(body=[ctor], type_ignores=[]),
@@ -156,6 +162,10 @@ class WorkerQualificationTests(unittest.TestCase):
                     _install_hisparse_hook=lambda: None)
                 with patch.dict(sys.modules, {
                     'hy4_worker_fixture': ModuleType('hy4_worker_fixture'),
+                    'hy4_worker_fixture.pcp_runtime': SimpleNamespace(
+                        enabled=lambda cfg: cfg.parallel_config.prefill_context_parallel_size > 1,
+                        require_core_contract=None, require_worker=None),
+                    'lightop.kvcache': None,
                     'hy4_worker_fixture.fullgraph_runner': (
                         runner if arch == 'gfx936' else None)}):
                     namespace['__init__'](owner)

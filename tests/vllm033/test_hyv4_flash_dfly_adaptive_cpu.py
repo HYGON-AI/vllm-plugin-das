@@ -25,15 +25,12 @@ def spec():
                   multimodal_config=NS(language_model_only=True)))
 
 
-def test_adaptive_requires_explicit_flash_graph_opt_in(monkeypatch):
+def test_adaptive_uses_speculative_config():
     item = spec()
-    monkeypatch.delenv('HCU_HY4_FLASH_EXPERIMENTAL_DFLY_AV', raising=False)
-    with pytest.raises(ValueError, match='explicit opt-in'):
-        requested(item)
+    assert requested(item)
     item.enable_adaptive_verification = False
     assert not requested(item)
     assert not requested(None)
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_DFLY_AV', '1')
     item.enable_adaptive_verification = True
     assert requested(item)
     for owner, name, value in ((item, 'enforce_eager', True),
@@ -51,7 +48,6 @@ def test_adaptive_requires_explicit_flash_graph_opt_in(monkeypatch):
                                        swa.FlashSWAMetadataBuilder])
 @pytest.mark.parametrize('adaptive', [False, True])
 def test_native_varlen_admission_and_nonuniform_decode_split(monkeypatch, builder_cls, adaptive):
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_DFLY_AV', '1')
     item = spec()
     item.enable_adaptive_verification = adaptive
     cfg = NS(speculative_config=item, use_v2_model_runner=True)
@@ -93,7 +89,6 @@ def test_all_target_cache_groups_admit_device_varlen_without_changing_core(monke
     digest = hashlib.sha256(ast.dump(ast.parse(inspect.getsource(indexpool_cache)),
                                     include_attributes=False).encode()).hexdigest()
     assert hisparse_planner_compat._ABI[indexpool_cache.__name__] == digest
-    monkeypatch.setenv('HCU_HY4_FLASH_EXPERIMENTAL_DFLY_AV', '1')
     cfg = NS(speculative_config=spec(), use_v2_model_runner=True,
              parallel_config=NS(prefill_context_parallel_size=1,
                                 decode_context_parallel_size=1),
