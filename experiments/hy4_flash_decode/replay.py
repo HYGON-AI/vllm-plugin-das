@@ -125,6 +125,27 @@ def prepare(args, trial, kit):
     return client, manifest
 
 
+def check_capacity(args, kit):
+    """Record C11/C12 before issuing requests. Keep kit checks on timed runs."""
+    c = max(args.tiers)
+    n = kit.d_fill_n(args.tiers, str(args.datasets))
+    cfg = kit.PROTO
+    available = kit.server_kv_tokens(str(args.log))
+    need = (cfg["prefix_tokens"] + (n + c) * cfg["suffix_tokens"]) * cfg["kv_margin"]
+    ok = available is not None and available >= need
+    result = {
+        "bucket": args.bucket,
+        "concurrency": c,
+        "fill": n,
+        "available": available,
+        "required": need,
+        "passed": ok,
+        "scope": "preflight only",
+    }
+    save(args.out / "capacity_preflight.json", result)
+    require(ok, f"KV preflight failed C11/C12. No timed samples. {result}")
+
+
 def warm(args, kit, client, dp):
     d = args.out / "warm"
     d.mkdir()
@@ -186,6 +207,7 @@ def main(args):
     args.out.mkdir(parents=True)
     save(args.out / "manifest.json", manifest)
     save(args.out / "trial.json", trial)
+    check_capacity(args, kit)
     warm(args, kit, client, trial["dp"])
     cmd = [
         sys.executable,
