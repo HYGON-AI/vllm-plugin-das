@@ -23,7 +23,13 @@ wrapper, or an unavailable library on any rank, keeps the group on Core.
 Set `VLLM_HCU_IPC_INT8_DISPATCH=0` before initialization to keep BF16 IPC.
 
 INT8 dispatch restores BF16 values locally so a wrapper can read or copy the
-tensor. ASM reuses the gathered INT8 rows and FP32 scales until an in-place
+tensor. The optional `ipc_quant_ag_bf16_2gpu_launch` entry writes these values
+while gathering both local and remote rows. It multiplies the transmitted
+signed bytes by the FP32 row scale before rounding to BF16. IPC records and
+handshakes are unchanged. Older v1 libraries and wrapped quantized gathers
+use the original four outputs followed by a local `torch.mul`.
+
+ASM reuses the gathered INT8 rows and FP32 scales until an in-place
 PyTorch operation changes the tensor version. Triton uses the BF16 values.
 The local expert sum finishes before returning to the caller. This keeps
 wrapper postprocessing visible and gives ASM and Triton the same BF16

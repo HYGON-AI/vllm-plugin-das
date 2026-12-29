@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+import ctypes
 import functools
+import os
 import sys
 from contextlib import nullcontext
 from pathlib import Path
@@ -34,6 +36,29 @@ def test_library_priority(packaged, monkeypatch, tmp_path):
     monkeypatch.delenv("VLLM_HCU_IPC_AGRS_LIB")
     library.unlink()
     assert ipc._default_lib_path() == Path("~/.local/lib/vllm-hcu/libipc_agrs_v1.so").expanduser()
+
+
+@pytest.mark.parametrize("has_fused", [False, True])
+def test_quant_library_abi(packaged, monkeypatch, has_fused):
+    class Library:
+        def __getattr__(self, name):
+            if not has_fused and name == "ipc_quant_ag_bf16_2gpu_launch":
+                raise AttributeError(name)
+            function = SimpleNamespace()
+            setattr(self, name, function)
+            return function
+
+    monkeypatch.delenv("VLLM_HCU_IPC_AGRS", raising=False)
+    monkeypatch.setattr(ipc.ctypes, "CDLL", lambda path: Library())
+    lib = ipc._load_ipc_agrs_lib.__wrapped__()
+    original = lib.ipc_quant_ag_2gpu_launch.argtypes
+    assert len(original) == 21
+    fused = getattr(lib, "ipc_quant_ag_bf16_2gpu_launch", None)
+    if has_fused:
+        assert fused.argtypes == [*original, ctypes.c_void_p]
+        assert fused.restype == ctypes.c_int
+    else:
+        assert fused is None
 
 
 def test_non_gfx936_workers_skip_packaged_binary_and_build(packaged, monkeypatch, tmp_path):
@@ -182,6 +207,78 @@ def test_wrapped_dispatch_preserves_bf16_and_invalidates_edits(
         assert ipc_prequant(x) is None
 
 
+@pytest.mark.parametrize("mode", ["fused", "legacy", "proxy", "rebound", "error"])
+def test_quant_dispatch_writes_once_and_respects_proxies(manager_cls, monkeypatch, mode):
+    ipc.install_ipc_agrs()
+    manager = manager_cls()
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: SimpleNamespace(cuda_stream=1))
+    w = torch.ones(1, 8)
+    ids = torch.zeros(1, 8, dtype=torch.int32)
+    x = torch.zeros(1, 2048, dtype=torch.bfloat16)
+    buffers = {}
+    calls = []
+    empty = torch.empty
+
+    def allocate(*args, **kwargs):
+        output = empty(*args, **kwargs)
+        buffers[output.data_ptr()] = output
+        return output
+
+    def launch(*args):
+        calls.append(len(args))
+        if mode == "error":
+            return -2
+        buffers[args[3]].fill_(-7)
+        buffers[args[4]].fill_(0.25)
+        if len(args) == 22:
+            assert buffers[args[-1]].dtype == torch.bfloat16
+            buffers[args[-1]].fill_(-1.75)
+        return 0
+
+    comm = object.__new__(ipc.IpcAgRs2Gpu)
+    comm.rank, comm.device = 0, x.device
+    comm.region_bytes, comm.slot_bytes = 8192, 16384
+    comm.data_ptrs = comm.flag_ptrs = [0, 0]
+    comm.call_cnts = torch.zeros(64, dtype=torch.int64)
+    comm.lib = SimpleNamespace(ipc_quant_ag_2gpu_launch=launch)
+    if mode != "legacy":
+        comm.lib.ipc_quant_ag_bf16_2gpu_launch = launch
+    manager._hcu_ipc_comms = {id(manager): comm}
+    original = comm.quant_all_gatherv
+
+    class Proxy:
+        def __getattr__(self, name):
+            return getattr(original, name)
+
+        def __call__(self, *args):
+            q, scale, weights, indices = original(*args)
+            return q, scale * 2, weights, indices
+
+    if mode == "proxy":
+        comm.quant_all_gatherv = Proxy()
+    if mode == "rebound":
+        other = object.__new__(ipc.IpcAgRs2Gpu)
+        other.__dict__.update(vars(comm))
+        comm.quant_all_gatherv = other.quant_all_gatherv
+    monkeypatch.setattr(torch, "empty", allocate)
+    if mode == "fused":
+        monkeypatch.setattr(torch, "mul", lambda *a, **kw: pytest.fail("redundant BF16 write"))
+    with torch.inference_mode():
+        if mode == "error":
+            with pytest.raises(RuntimeError, match="rc=-2"):
+                manager.dispatch(x, w, ids)
+            assert calls == [22]
+            return
+        hidden, _, _ = manager.dispatch(x, w, ids)
+        assert calls == [22 if mode == "fused" else 21]
+        assert not hidden.is_inference()
+        assert torch.all(hidden.clone() == (-3.5 if mode == "proxy" else -1.75))
+        assert ipc_prequant(hidden) is not None
+        hidden.view(-1).add_(1)
+        assert ipc_prequant(hidden) is None
+
+
 @pytest.mark.parametrize("offset", [True, False])
 def test_strided_or_unaligned_output_stays_on_ipc(manager_cls, offset):
     ipc.install_ipc_agrs()
@@ -236,3 +333,58 @@ def test_setup_agrees_on_failure_and_releases_partial_handles(monkeypatch, failu
     assert freed == ([2048] if failure == "allocation" else [2048, 1024])
     assert closed == [12] * {"import": 1, "peer-import": 2}.get(failure, 0)
     assert phases == (["allocate", "import"] if "import" in failure else ["allocate"])
+
+
+def _check_quant_gather_worker(rank, rendezvous):
+    import torch.distributed as dist
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    lib = ipc._load_ipc_agrs_lib()
+    assert getattr(lib, "ipc_quant_ag_bf16_2gpu_launch", None) is not None
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        comm = ipc.IpcAgRs2Gpu(lib, dist.group.WORLD, device)
+        try:
+            gen = torch.Generator(device=device).manual_seed(785 + rank)
+            for sizes in ([0, 1], [3, 5], [56, 56], [65, 127], [255, 1]):
+                n = sizes[rank]
+                x = torch.randn((n, 2048), device=device, dtype=torch.bfloat16, generator=gen)
+                if n:
+                    x[0].zero_()
+                if n > 1:
+                    # A small negative rounds to INT8 zero, then positive BF16 zero.
+                    x[1, 0] = -0.0001
+                w = torch.rand((n, 8), device=device, generator=gen)
+                for dtype in (torch.int32, torch.int64):
+                    ids = torch.randint(256, (n, 8), device=device, dtype=dtype, generator=gen)
+                    ref = comm.quant_all_gatherv(x, w, ids, sizes)
+                    expected = torch.empty_like(ref[0], dtype=torch.bfloat16)
+                    torch.mul(ref[0], ref[1], out=expected)
+                    for mixed in (False, True):
+                        if mixed and rank:
+                            comm.quant_all_gatherv(x, w, ids, sizes)
+                            continue
+                        out = torch.full_like(expected, float("nan"))
+                        got = comm._quant_all_gatherv(x, w, ids, sizes, out)
+                        assert all(torch.equal(a, b) for a, b in zip(ref, got))
+                        assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+        finally:
+            comm.close()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.hcu
+@pytest.mark.multi_hcu
+@pytest.mark.hcu_count(2)
+@pytest.mark.skipif(os.environ.get("VLLM033_HCU_TEST") != "1", reason="requires HCU opt-in")
+def test_quant_gather_fused_bf16_bitwise_hcu(tmp_path):
+    if not torch.version.hip or torch.cuda.device_count() < 2 or any(
+        not torch.cuda.get_device_properties(i).gcnArchName.startswith("gfx936")
+        for i in (0, 1)
+    ):
+        pytest.skip("requires two gfx936 devices")
+    torch.multiprocessing.spawn(
+        _check_quant_gather_worker, args=((tmp_path / "ipc_gloo").as_uri(),), nprocs=2
+    )

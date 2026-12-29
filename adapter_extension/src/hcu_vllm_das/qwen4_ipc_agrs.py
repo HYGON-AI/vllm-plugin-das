@@ -11,7 +11,7 @@ import os
 import subprocess
 from contextlib import suppress
 from pathlib import Path
-from types import FunctionType
+from types import FunctionType, MethodType
 
 import torch
 import torch.distributed as dist
@@ -120,6 +120,14 @@ def _load_ipc_agrs_lib():
             + [ctypes.c_void_p]
         )
         lib.ipc_quant_ag_2gpu_launch.restype = ctypes.c_int
+        # Older v1 libraries have the same IPC records but no BF16 output.
+        fused = getattr(lib, "ipc_quant_ag_bf16_2gpu_launch", None)
+        if fused is not None:
+            fused.argtypes = [*lib.ipc_quant_ag_2gpu_launch.argtypes, ctypes.c_void_p]
+            fused.restype = ctypes.c_int
+        else:
+            # Avoid repeating a failed dynamic symbol lookup in every layer.
+            lib.ipc_quant_ag_bf16_2gpu_launch = None
     except (OSError, AttributeError) as exc:
         logger.warning("Failed to load ipc_agrs (%s): %s", lib_path, exc)
         return None
@@ -370,6 +378,16 @@ class IpcAgRs2Gpu:
         topk_ids: torch.Tensor,
         sizes: list[int],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._quant_all_gatherv(hidden_states, topk_weights, topk_ids, sizes, None)
+
+    def _quant_all_gatherv(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        sizes: list[int],
+        out_bf16: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         s0, s1 = sizes[0], sizes[1]
         total = s0 + s1
         x = _aligned(hidden_states, 16)
@@ -382,7 +400,7 @@ class IpcAgRs2Gpu:
         out_w = torch.empty((total,) + tuple(w.shape[1:]), dtype=w.dtype, device=w.device)
         out_ids = torch.empty((total,) + tuple(ids.shape[1:]), dtype=ids.dtype, device=ids.device)
         stream = torch.cuda.current_stream(self.device).cuda_stream
-        rc = self.lib.ipc_quant_ag_2gpu_launch(
+        args = (
             x.data_ptr(), w.data_ptr(), ids.data_ptr(),
             out_q.data_ptr(), out_scale.data_ptr(), out_w.data_ptr(), out_ids.data_ptr(),
             rb_w, rb_ids,
@@ -394,8 +412,13 @@ class IpcAgRs2Gpu:
             self.rank, self.NBLOCKS,
             stream,
         )
+        if out_bf16 is None:
+            rc = self.lib.ipc_quant_ag_2gpu_launch(*args)
+        else:
+            rc = self.lib.ipc_quant_ag_bf16_2gpu_launch(*args, out_bf16.data_ptr())
         if rc != 0:
-            raise RuntimeError(f"ipc_quant_ag_2gpu_launch failed: rc={rc}")
+            # A second launch could advance just one rank's handshake.
+            raise RuntimeError(f"IPC INT8 AllGather failed: rc={rc}")
         return out_q, out_scale, out_w, out_ids
 
     def close(self) -> None:
@@ -412,6 +435,9 @@ class IpcAgRs2Gpu:
             with suppress(Exception):
                 self.lib.ipc_free_uncached(p)
         self._owned.clear()
+
+
+_NATIVE_QUANT_AG = IpcAgRs2Gpu.quant_all_gatherv
 
 
 def _get_or_init_comm(manager, dist_group, device: torch.device, lib) -> IpcAgRs2Gpu | None:
@@ -606,14 +632,26 @@ def install_ipc_agrs() -> None:
                 and 0 < total <= 256
                 and max(sizes[0], sizes[1]) * 2304 <= comm.region_bytes
             ):
-                g_hq, g_hs, g_w, g_ids = comm.quant_all_gatherv(
-                    hidden_states, topk_weights, topk_ids, sizes
-                )
                 # dispatch is public: even a clone that drops Python attributes
                 # must see real BF16. Track in-place edits in inference mode too.
                 with torch.inference_mode(False):
-                    carrier = torch.empty_like(g_hq, dtype=torch.bfloat16)
-                torch.mul(g_hq, g_hs, out=carrier)
+                    carrier = torch.empty(
+                        (total, 2048), device=hidden_states.device, dtype=torch.bfloat16
+                    )
+                gather = comm.quant_all_gatherv
+                args = (hidden_states, topk_weights, topk_ids, sizes)
+                if (
+                    type(comm) is IpcAgRs2Gpu
+                    and type(gather) is MethodType
+                    and gather.__self__ is comm
+                    and gather.__func__ is _NATIVE_QUANT_AG
+                    and getattr(comm.lib, "ipc_quant_ag_bf16_2gpu_launch", None) is not None
+                ):
+                    g_hq, g_hs, g_w, g_ids = comm._quant_all_gatherv(*args, carrier)
+                else:
+                    # A proxy may replace q or scale. Use its actual return values.
+                    g_hq, g_hs, g_w, g_ids = gather(*args)
+                    torch.mul(g_hq, g_hs, out=carrier)
                 carrier._hcu_prequant = (g_hq, g_hs)
                 carrier._hcu_prequant_version = carrier._version
                 return carrier, g_w, g_ids
