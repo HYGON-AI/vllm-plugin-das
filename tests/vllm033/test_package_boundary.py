@@ -124,12 +124,13 @@ def test_ipc_workers_publish_from_separate_staging_paths(tmp_path: Path) -> None
     compiler.write_text(
         "#!/bin/sh\nset -eu\n"
         'while [ "$1" != "-o" ]; do shift; done\n'
-        'echo "$2" >> "$OUTPUTS"\n'
+        'test "$2" = libipc_agrs_v1.so\n'
+        'pwd >> "$OUTPUTS"\n'
         'echo gfx936 > "$2"\n',
         encoding="utf-8",
     )
     compiler.chmod(0o755)
-    library = tmp_path / "shared" / "libipc_agrs_v1.so"
+    library = tmp_path / "shared cache" / "libipc_agrs_v1.so"
     outputs = tmp_path / "outputs"
     env = dict(os.environ, HIPCC=str(compiler), OUTPUTS=str(outputs))
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -141,6 +142,15 @@ def test_ipc_workers_publish_from_separate_staging_paths(tmp_path: Path) -> None
         for build in builds:
             build.result()
     assert len(set(outputs.read_text().splitlines())) == 2
+    assert list(library.parent.iterdir()) == [library]
+    assert library.read_bytes() == b"gfx936\n"
+
+    # A failed rebuild must not replace the last published library.
+    failed = subprocess.run(
+        ["bash", script, library], env=dict(env, HIPCC="/bin/false"),
+        check=False, timeout=30,
+    )
+    assert failed.returncode != 0
     assert list(library.parent.iterdir()) == [library]
     assert library.read_bytes() == b"gfx936\n"
 
