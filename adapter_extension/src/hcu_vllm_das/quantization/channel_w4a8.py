@@ -276,24 +276,27 @@ class ChannelW4A8Config(CompressedTensorsConfig):
             projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
                            layer.ckpt_down_proj_name)
             schemes = [self.get_scheme_dict(layer, f"{prefix}.0.{proj}") for proj in projections]
-            scheme = schemes[0]
-            if _channel_int4(scheme) and all(item == scheme for item in schemes):
-                index = getattr(self, "_draft_index", None)
-                if index is not None and ("." + prefix).endswith(f".model.layers.{index}.mlp.experts"):
-                    self._require_uniform_experts(layer, prefix, projections, scheme, "MTP W4A8")
-                return channel_moe_method(scheme, layer.moe_config, prefix)
-            draft = self._draft_expert_scheme(layer, prefix)
-            if draft is not None:
-                return channel_moe_method(draft, layer.moe_config, prefix)
-            if all(item == scheme for item in schemes) and _channel_int8(scheme):
-                # Resolve checkpoint formats before choosing communication kernels.
-                # Switching from allgather to DeepEP must not change weight bits.
-                numbered = scheme
+            numbered = schemes[0]
+            uniform = all(item == numbered for item in schemes)
+            packed = uniform and _channel_int4(numbered)
+            if not packed:
+                draft = self._draft_expert_scheme(layer, prefix)
+                if draft is not None:
+                    return channel_moe_method(draft, layer.moe_config, prefix)
+            if packed or (uniform and _channel_int8(numbered)):
+                # A Linear-derived class is only a fallback for either bit width.
+                # Resolve native stacked rules before selecting a communication kernel.
                 scheme = self._stacked_scheme(layer, prefix, projections, numbered)
                 if _channel_int4(scheme):
+                    index = getattr(self, "_draft_index", None)
+                    if (packed and index is not None
+                            and ("." + prefix).endswith(f".model.layers.{index}.mlp.experts")):
+                        self._require_uniform_experts(layer, prefix, projections, numbered, "MTP W4A8")
                     return channel_moe_method(scheme, layer.moe_config, prefix)
                 if _deep_ep_int8(scheme, layer.moe_config):
-                    self._require_uniform_experts(layer, prefix, projections, numbered, "DeepEP INT8")
+                    # An override already ruled out numbered targets on all experts.
+                    if scheme == numbered:
+                        self._require_uniform_experts(layer, prefix, projections, numbered, "DeepEP INT8")
                     return _int8_method(scheme, layer.moe_config, prefix)
                 if scheme != numbered:
                     # Let Core handle ignored and other native stacked formats

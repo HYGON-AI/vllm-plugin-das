@@ -91,8 +91,12 @@ the master switch, default graph and long prompts on the installed packages.
   Check every shard in Core's packed mapping before the fused name. A single
   gate target or up ignore must leave the choice (including any error) to Core.
   Use an unrelated layer as a negative control, with and without a global
-  `Linear` rule. Check method
-  selection with `python -m pytest -q tests/vllm036/test_channel_w4a8.py -k single_mtp_decoder`.
+  `Linear` rule. For both W4A8 and W8A8 defaults, resolve stacked rules before
+  selecting the DeepEP HT, LL or allgather method. Explicit class and numbered
+  targets retain precedence. Check the registered weight names and dtypes on
+  the target and draft. Fully ignored projections must stay unquantized.
+  Reject partial or conflicting stacked rules. Run
+  `python -m pytest -q tests/vllm036/test_channel_w4a8.py -k "single_mtp_decoder or stacked_expert_rules"`.
 - For a BF16 Core indexer without a native scale, verify the INT8 row pairs
   before grouping by child. Exercise scale-first, weight-first, intervening
   modules and reload. Compare dequantized values against a high precision
