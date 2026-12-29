@@ -23,7 +23,11 @@ def install(dp, seqs):
         native(client, *args, **kwargs)
         if len(client.core_engines) != dp or client.client_count != 1:
             raise RuntimeError("Expected one local API and all DP engines")
-        client.get_core_engine_for_request = LocalRoute(client, max_active=seqs)
+        stripe = os.environ.get("HY4_REPLAY_STRIPE_NEW", "0") == "1"
+        client.get_core_engine_for_request = LocalRoute(
+            client, max_active=seqs, stripe_new=stripe
+        )
+        print(f"HY4 replay stripe new prompts={stripe}", flush=True)
         print(f"HY4 local full-prompt affinity enabled DP{dp}", flush=True)
 
     cls.__init__ = init

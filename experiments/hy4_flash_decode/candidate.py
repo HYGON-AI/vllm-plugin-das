@@ -20,6 +20,8 @@ def make(args):
         raise ValueError("Supply exactly TP x DP distinct devices")
     if args.private_engram and (not args.offload or dp < 2):
         raise ValueError("Private Engram requires host offload and multiple DP workers")
+    if args.stripe_new and dp < 2:
+        raise ValueError("Striping requires DP")
     if args.ep and dp < 2:
         raise ValueError("This EP trial requires DP")
     if args.drafts not in (2, 3, 5):
@@ -65,6 +67,7 @@ def make(args):
         "PYTHONPATH": str(src),
         "TOKENIZERS_PARALLELISM": "false",
     }
+    env["HY4_REPLAY_STRIPE_NEW"] = "1" if args.stripe_new else "0"
     for k in (
         "VLLM_CACHE_ROOT",
         "TRITON_CACHE_DIR",
@@ -286,6 +289,7 @@ if __name__ == "__main__":
     for name in ("tp", "dp", "port"):
         p.add_argument("--" + name, type=int, required=True)
     p.add_argument("--devices", required=True)
+    p.add_argument("--stripe-new", action="store_true")
     p.add_argument("--dp8-engram", action="store_true")
     p.add_argument("--ep", action="store_true")
     p.add_argument("--offload", action="store_true")

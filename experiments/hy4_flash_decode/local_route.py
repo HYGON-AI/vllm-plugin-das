@@ -31,7 +31,7 @@ def prompt_key(req):
 class LocalRoute:
     """Per-client routing hint. vLLM still owns queueing, KV checks and cancellation."""
 
-    def __init__(self, client, limit=4096, max_active=11):
+    def __init__(self, client, limit=4096, max_active=11, stripe_new=False):
         if len(client.core_engines) < 2 or client.client_count != 1:
             raise ValueError("Expected one API client with multiple local engines")
         if limit < 1 or max_active < 1:
@@ -42,6 +42,29 @@ class LocalRoute:
         self.routes = OrderedDict()
         self.limit = limit
         self.max_active = max_active
+        self.stripe_new = stripe_new
+        self.cursor = 0
+
+    def _explicit(self, req, rank):
+        # Use Core's existing accounting. Never forward a modified request.
+        req.data_parallel_rank = rank
+        try:
+            return self.pick(req)
+        finally:
+            req.data_parallel_rank = None
+
+    def _next_cold_rank(self):
+        # Only for equal-length replay. Avoid permanently skewing ownership
+        # when one engine spends longer compiling its first prefill.
+        c = self.client
+        for i in range(len(self.engines)):
+            rank = (self.cursor + i) % len(self.engines)
+            waiting, running, pressure = c.lb_engines[rank]
+            busy = max(waiting + running, c.engine_inflight[self.engines[rank]])
+            if busy < self.max_active and pressure < 0.95:
+                self.cursor = (rank + 1) % len(self.engines)
+                return rank
+        return None
 
     def __call__(self, req):
         c = self.client
@@ -67,14 +90,9 @@ class LocalRoute:
                 < self.max_active
             ):
                 self.routes.move_to_end(key)
-                # Reuse the existing explicit-rank API only for this synchronous
-                # decision. Do not forward a modified request or bypass Core.
-                req.data_parallel_rank = rank
-                try:
-                    return self.pick(req)
-                finally:
-                    req.data_parallel_rank = None
-        chosen = self.pick(req)
+                return self._explicit(req, rank)
+        cold = self._next_cold_rank() if rank is None and self.stripe_new else None
+        chosen = self.pick(req) if cold is None else self._explicit(req, cold)
         self.routes[key] = self.engines.index(chosen)
         self.routes.move_to_end(key)
         if len(self.routes) > self.limit:

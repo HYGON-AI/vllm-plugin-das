@@ -34,6 +34,7 @@ class Tests(unittest.TestCase):
                 private_engram=False,
                 drafts=5,
                 dp8_engram=False,
+                stripe_new=False,
                 draft_sample="greedy",
                 profile=False,
             )
@@ -174,6 +175,26 @@ class Tests(unittest.TestCase):
         self.assertEqual(route(req), b"B")
         req.data_parallel_rank = 0
         self.assertEqual(route(req), b"A")
+
+        req.data_parallel_rank = None
+        c.lb_engines[0][-1] = 0.1
+        striped = LocalRoute(c, stripe_new=True)
+
+        def burst():
+            seen = []
+            for ix in range(40):
+                req.prompt_token_ids[-1] = ix
+                seen.append(striped(req))
+                self.assertIsNone(req.data_parallel_rank)
+            return seen
+
+        self.assertEqual(burst(), [b"A", b"B"] * 20)
+        self.assertEqual(burst(), [b"A", b"B"] * 20)
+        c.engine_inflight[b"A"] = 11
+        req.prompt_token_ids[-1] = 999
+        self.assertEqual(striped(req), b"B")
+        req.data_parallel_rank = 0
+        self.assertEqual(striped(req), b"A")
 
     def test_audit(self):
         with tempfile.TemporaryDirectory() as temp:

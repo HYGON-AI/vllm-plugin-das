@@ -148,3 +148,16 @@ The CPU check uses synthetic BF16 tables with eight real Gloo ranks, rotated
 input lengths including zero, and both 64 and 128 slots. It compares every
 returned value against an unsharded reference. Validate the actual device
 lookup, graph replay, draft tokens and model outputs separately.
+
+## Replay affinity
+
+Check the per-engine prompt counts as well as cache hit rates. A slow initial
+compilation on one engine can give the faster engine most of the new prefixes.
+That ownership persists after the compilation ends. To test this effect on a
+fresh service with the equal-length local replay dataset, add `--stripe-new`.
+It distributes previously unseen full prompts cyclically among engines with
+capacity. Existing hints, client-specified ranks, streaming inputs, admission
+checks, pressure fallback and Core request accounting retain their original
+rules. The default uses Core for first placement. Keep replays in separate
+output directories, including failed runs. The reported server metric deltas
+include the client's two warmup requests, which are excluded from client timing.
