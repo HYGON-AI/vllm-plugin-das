@@ -141,10 +141,10 @@ def test_gfx936_wheel_bundles_only_qwen4_libraries(tmp_path: Path) -> None:
     assert "-py3-none-linux_" in wheel.name
     with ZipFile(wheel) as archive:
         libraries = [name for name in archive.namelist() if name.endswith(".so")]
-        assert len(libraries) == 3
+        assert len(libraries) == 4
         assert {"/".join(name.split("/")[-3:]) for name in libraries} == {
             f"hcu_vllm_das/_gfx936/lib{name}_v1.so"
-            for name in ("fast_metadata", "skinny_lm_head", "gdn_conv_ssm_mtp_nt")
+            for name in ("fast_metadata", "skinny_lm_head", "gdn_conv_ssm_mtp_nt", "ipc_agrs")
         }
         assert all(archive.read(name) == b"gfx936\n" for name in libraries)
 
@@ -188,6 +188,9 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
             assert path in names
             assert archive.read(path) == (PROJECT_ROOT / "src" / path).read_bytes()
         assert not any(name.endswith(".so") for name in names)
+        for filename in ("build.sh", "ipc_agrs.hip"):
+            member = f"hcu_vllm_das/csrc/ipc_agrs/{filename}"
+            assert archive.read(member) == (PROJECT_ROOT / "src" / member).read_bytes()
         assert "triton_tmp_dir/minimax31_decode_remap.py" in names
         assert "triton_tmp_dir/minimax31_dspark_attention.py" in names
         installed = tmp_path / "installed"
