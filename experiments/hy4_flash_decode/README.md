@@ -811,3 +811,20 @@ The alignment checks the dispatch signature and overlapping timestamps.
 A label identifies the next visible kernel on that stream. Intervals
 before the last rank enters can include useful work. Use the graph and
 layer timing to investigate attribution before estimating any savings.
+
+### Shared expert overlap with two ordered TP reductions
+
+```bash
+python3 -B stage_overlap.py "$WORK/tp_window30" "$WORK/tp_overlap30"
+```
+
+Use the TP4 window setup in a fresh directory. Keep latent reduction off
+and enable Core's shared expert stream, threshold at least 64 rows.
+This trial moves the local shared MLP to the auxiliary stream. The Core
+runner waits for that output, reduces the routed latent rows and shared
+rows separately, then projects the routed result and adds. The shared
+down projection must have reduce_results=False. Check each of four ranks
+for HY4 shared expert aux captured at 32 rows with distinct stream IDs.
+The probe confirms dispatch during graph capture. Actual concurrency and
+speedup require measurement. Recheck the pinned Core runner before porting
+this trial as it inspects private shared-expert state.
