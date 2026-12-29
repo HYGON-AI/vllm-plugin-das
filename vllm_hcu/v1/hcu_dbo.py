@@ -294,7 +294,8 @@ def _patch_thread_device() -> None:
     try:
         hip = ctypes.CDLL("libamdhip64.so")
     except OSError as exc:
-        detail = (exc.strerror or str(exc)).replace("amdhip64", "HIP runtime")
+        detail = (exc.strerror or str(exc)).replace("libamdhip64.so", "HIP runtime")
+        detail = detail.replace("amdhip64", "HIP runtime")
         if exc.errno is None:
             raise OSError(detail) from None
         raise OSError(exc.errno, detail) from None
