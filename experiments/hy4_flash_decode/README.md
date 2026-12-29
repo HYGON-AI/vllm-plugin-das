@@ -360,3 +360,10 @@ in each filename and rejects missing, duplicate and out-of-range ranks.
 The numeric key is DP index times TP size plus TP index. Stream durations and
 kernel totals can overlap. Only the busy union merges concurrent work on the
 same worker. This basic report does not align forward windows across ranks.
+
+Run `python3 -B compare_moe.py "$FIRST/data" "$SECOND/data"` after two independent
+successful replays of the same shapes. It checks the records and reports a
+candidate only when alternating inputs replay exactly and the median time
+decreases on both devices. The minimum relative reduction is a screen, not
+a significance test. The lookup key can cover several actual sizes. Do not
+replace an entire bucket based on a single measured size.

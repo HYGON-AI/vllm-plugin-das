@@ -23,3 +23,30 @@ class TableTests(unittest.TestCase):
                 )
             with self.assertRaises(FileExistsError):
                 make_tables(root)
+
+    def test_cross_device(self):
+        from compare_moe import compare
+
+        def sample(times):
+            return {
+                "rows": 48,
+                "lookup": 48,
+                "baseline": PAIRS[0],
+                "measurements": {
+                    p: {
+                        "rounds_us": [t] * 9,
+                        "exact": True,
+                        "ref": {"finite": True, "nrmse": 0.002},
+                    }
+                    for p, t in zip(PAIRS, times, strict=True)
+                },
+            }
+
+        a = sample([10, 5, 8, 12])
+        b = sample([20, 21, 19, 20])
+        self.assertEqual(compare([a, b])["candidate"], PAIRS[2])
+        b["measurements"][PAIRS[2]]["exact"] = False
+        self.assertIsNone(compare([a, b])["candidate"])
+        b["measurements"][PAIRS[1]]["rounds_us"][3] = float("nan")
+        with self.assertRaises(ValueError):
+            compare([a, b])
