@@ -169,6 +169,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     checks = collect_diagnostics(arm_platform=not args.no_arm)
+    checks = [Diagnostic(item.check, item.ok, _display_detail(item.detail)) for item in checks]
     if args.json:
         print(json.dumps([asdict(check) for check in checks], indent=2, sort_keys=True))
     else:
