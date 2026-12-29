@@ -784,3 +784,30 @@ Check each rank for HY4 decode IndexPool bank=middle during 256K decode
 and bank=wide during 1M decode. Inspect actual request_limit in the logs.
 Repeat both cached and cold greedy probes. The CPU test uses synthetic
 graph managers and checks boundary selection only.
+
+### Four-rank communication and graph timing
+
+Use a separate diagnostic service for event timing. Start it with the
+TP4 window recipe, DFly3, a 512-token budget, 16 sequences and a 0.84
+memory fraction. Use the staged tp_marks30 directory for the plugin
+source and a fresh cache. Keep the torch profiler off in this run.
+
+```bash
+python3 -B stage_marks.py "$WORK/tp_window30" "$WORK/tp_marks30"
+# Start the diagnostic server before the following command.
+python3 -Bu run_marks.py --kit "$KIT" --datasets "$DATASETS" \
+  --trial "$WORK/run/trial.json" --log "$WORK/server.log" --out "$WORK/diag"
+```
+
+The C8 client warms full requests before arming the graph events. Keep
+diagnostic timings separate from benchmark scores. To align the original
+TP4 DFly3 C8 torch traces, run the following on their common directory.
+
+```bash
+python3 -B communication_tp.py "$TRACE_DIR" > tp4_collectives.json
+```
+
+The alignment checks the dispatch signature and overlapping timestamps.
+A label identifies the next visible kernel on that stream. Intervals
+before the last rank enters can include useful work. Use the graph and
+layer timing to investigate attribution before estimating any savings.
