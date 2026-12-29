@@ -24,6 +24,9 @@ from .ct_w4a8_weights import PackedCTParameters
 from .dsv41_channel_fp8 import _is_hcu, _is_v41
 from .hy4_ct_policy import is_hy4
 
+# None is an explicit unquantized projection, not a missing CT rule.
+_MISSING = object()
+
 
 def expand_codes(packed):
     """Use the CT reference unpacker on bounded batches of expert rows."""
@@ -207,18 +210,17 @@ class ChannelW4A8Config(CompressedTensorsConfig):
         # component when a fused match would otherwise report just shard zero.
         gate_up = {("gate_proj", "up_proj"): "gate_up_proj", ("w1", "w3"): "w13"}.get(
             projections[:2])
-        for proj in ((gate_up, projections[2]) if gate_up else projections):
+        for proj in projections:
             if proj is None:
                 continue
+            if gate_up and proj in projections[:2]:
+                fused = f"{prefix}.{gate_up}"
+                if self._has_expert_rule(layer, fused, direct=True):
+                    yield proj, fused
+                    continue
             name = f"{prefix}.{proj}"
-            direct = self._has_expert_rule(layer, name, direct=True)
-            shards = self.packed_modules_mapping.get(proj, ())
-            if direct or not shards:
-                yield name, direct
-            else:
-                for shard in shards:
-                    name = f"{prefix}.{shard}"
-                    yield name, self._has_expert_rule(layer, name)
+            if self._has_expert_rule(layer, name):
+                yield proj, name
 
     def _draft_expert_scheme(self, layer, prefix):
         """Resolve a single decoder group without overriding native layer rules."""
@@ -239,34 +241,47 @@ class ChannelW4A8Config(CompressedTensorsConfig):
                     return None
                 first = alias
 
-        if any(hit for _, hit in self._stacked_expert_rules(layer, prefix, projections)):
+        if any(self._stacked_expert_rules(layer, prefix, projections)):
             return None
         return first
 
-    def _stacked_scheme(self, layer, prefix, projections, fallback):
-        # A miss may appear as None or as Core's inferred Linear default.
-        # Keep explicit class and numbered targets ahead of stacked names.
-        if (not getattr(self, "_experts_from_linear", False)
-                and (fallback is not None or "RoutedExperts" in self.target_scheme_map)):
-            return fallback
-        rules = list(self._stacked_expert_rules(layer, prefix, projections))
-        if not any(hit for _, hit in rules):
-            return fallback
-        if any(self._has_expert_rule(layer, f"{prefix}.{expert}.{proj}")
-               for expert in range(layer.moe_config.num_logical_experts)
-               for proj in projections if proj is not None):
-            return fallback
-        schemes = [self.get_scheme_dict(layer, name) for name, _ in rules]
-        if not all(hit for _, hit in rules) or any(s != schemes[0] for s in schemes):
-            raise ValueError(f"Fused MoE requires uniform stacked projections in {prefix}")
-        return schemes[0]
+    def _stacked_scheme(self, layer, prefix, projections):
+        # Numbered names, explicit class targets and ignore win per projection.
+        # A class inferred from Linear must not hide a stacked checkpoint.
+        if "RoutedExperts" in self.target_scheme_map and not getattr(self, "_experts_from_linear", False):
+            return _MISSING
+        stacked = dict(self._stacked_expert_rules(layer, prefix, projections))
+        if not stacked:
+            return _MISSING
+        # Do not evaluate lower-priority fused rules that no expert needs.
+        cache = {}
+        resolved = _MISSING
+        for expert in range(layer.moe_config.num_logical_experts):
+            for proj in projections:
+                if proj is None:
+                    continue
+                name = f"{prefix}.{expert}.{proj}"
+                if self._has_expert_rule(layer, name):
+                    scheme = self.get_scheme_dict(layer, name)
+                elif proj in stacked:
+                    key = stacked[proj]
+                    if key not in cache:
+                        cache[key] = self.get_scheme_dict(layer, key)
+                    scheme = cache[key]
+                else:
+                    scheme = _MISSING
+                if scheme is _MISSING or (resolved is not _MISSING and scheme != resolved):
+                    raise ValueError(f"Fused MoE requires uniform stacked projections in {prefix}: "
+                                     f"expert {expert} {proj} differs, is missing or ignored")
+                resolved = scheme
+        return resolved
 
     def _require_uniform_experts(self, layer, prefix, projections, scheme, kind):
         # Core 0.36 also samples only expert zero. Falling back on a
         # conflict would still give the entire fused layer that scheme.
         for expert in range(1, layer.moe_config.num_logical_experts):
             for proj in projections:
-                if self.get_scheme_dict(layer, f"{prefix}.{expert}.{proj}") != scheme:
+                if proj is not None and self.get_scheme_dict(layer, f"{prefix}.{expert}.{proj}") != scheme:
                     raise ValueError(
                         f"{kind} requires uniform projections in {prefix}: "
                         f"expert {expert} {proj} differs or is ignored")
@@ -276,7 +291,8 @@ class ChannelW4A8Config(CompressedTensorsConfig):
             self._add_fused_moe_to_target_scheme_map()
             projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
                            layer.ckpt_down_proj_name)
-            schemes = [self.get_scheme_dict(layer, f"{prefix}.0.{proj}") for proj in projections]
+            schemes = [self.get_scheme_dict(layer, f"{prefix}.0.{proj}") for proj in projections
+                       if proj is not None]
             numbered = schemes[0]
             uniform = all(item == numbered for item in schemes)
             packed = uniform and _channel_int4(numbered)
@@ -284,28 +300,29 @@ class ChannelW4A8Config(CompressedTensorsConfig):
                 draft = self._draft_expert_scheme(layer, prefix)
                 if draft is not None:
                     return channel_moe_method(draft, layer.moe_config, prefix)
-            if uniform and (numbered is None or packed or _channel_int8(numbered)):
-                # Resolve stacked rules even when no global Linear target exists.
-                scheme = self._stacked_scheme(layer, prefix, projections, numbered)
+            if all(item is None or _channel_int4(item) or _channel_int8(item) for item in schemes):
+                scheme = self._stacked_scheme(layer, prefix, projections)
+                stacked = scheme is not _MISSING
+                if not stacked:
+                    if not uniform:
+                        return super().get_quant_method(layer, prefix)
+                    scheme = numbered
                 if _channel_int4(scheme):
-                    index = getattr(self, "_draft_index", None)
-                    if (packed and index is not None
-                            and ("." + prefix).endswith(f".model.layers.{index}.mlp.experts")):
-                        self._require_uniform_experts(layer, prefix, projections, numbered, "MTP W4A8")
+                    if not stacked:
+                        kind = "MTP W4A8" if hasattr(self, "_draft_index") else "W4A8"
+                        self._require_uniform_experts(layer, prefix, projections, scheme, kind)
                     return channel_moe_method(scheme, layer.moe_config, prefix)
                 if _deep_ep_int8(scheme, layer.moe_config):
-                    # An override already ruled out numbered targets on all experts.
-                    if scheme == numbered:
+                    if not stacked:
                         self._require_uniform_experts(layer, prefix, projections, numbered, "DeepEP INT8")
                     return _int8_method(scheme, layer.moe_config, prefix)
-                if scheme != numbered and getattr(self, "_experts_from_linear", False):
-                    # Let Core handle ignored and other native stacked formats
-                    # without re-adding the inferred class on this lookup.
+                if stacked and (not uniform or scheme != numbered):
+                    # Core samples expert zero. Supply the verified class only
+                    # for this lookup, without changing another layer's rules.
                     from copy import copy
 
                     native = copy(self)
-                    native.target_scheme_map = {k: v for k, v in self.target_scheme_map.items()
-                                                if k not in ("Linear", "RoutedExperts")}
+                    native.target_scheme_map = {} if scheme is None else {"RoutedExperts": scheme}
                     return super(ChannelW4A8Config, native).get_quant_method(layer, prefix)
         return super().get_quant_method(layer, prefix)
 

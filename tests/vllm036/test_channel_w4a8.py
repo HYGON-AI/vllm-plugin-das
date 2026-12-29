@@ -469,7 +469,7 @@ def test_single_mtp_decoder_checks_all_native_experts(monkeypatch, backend, vari
 
 
 @pytest.mark.parametrize("backend", [
-    "deepep_high_throughput", "deepep_low_latency", "allgather_reducescatter",
+    "deepep_high_throughput", "deepep_low_latency", "allgather_reducescatter", "tp-aiter",
 ])
 @pytest.mark.parametrize("linear_bits", [8, 4, None])
 @pytest.mark.parametrize("rule, expected", [
@@ -477,6 +477,11 @@ def test_single_mtp_decoder_checks_all_native_experts(monkeypatch, backend, vari
     ("mixed", "error"), ("partial-ignore", "error"), ("split", "w4"),
     ("mixed-shards", "error"), ("mixed-up-w4", "error"), ("partial-shard", "error"),
     ("explicit-class", "int8"), ("numbered", "int8"), ("numbered-w4", "w4"),
+    ("stacked-w4-expert1", "w4"), ("stacked-w4-expert0", "w4"),
+    ("stacked-w4-one-proj", "w4"), ("stacked-int8-down-w4", "error"),
+    ("stacked-w4-ignore", "error"), ("stacked-int8-ignore", "error"),
+    ("stacked-int8-first-proj", "int8"), ("explicit-class-shard", "int8"),
+    ("numbered-only-mixed", "error"), ("numbered-only-ignore", "error"),
 ])
 def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits, rule, expected):
     from replay_dsv41_int8_linear import ct_description
@@ -510,6 +515,30 @@ def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits,
         packed["targets"].append(prefix + ".up_proj")
     elif rule == "numbered-w4":
         packed["targets"].append(r"re:^model\.layers\.78\.mlp\.experts\.\d+\..+$")
+    elif rule == "explicit-class-shard":
+        int8["targets"].append("RoutedExperts")
+        raw["ignore"] = [prefix + ".up_proj"]
+    elif rule.startswith("numbered-only-"):
+        packed["targets"].extend(f"{prefix}.0.{proj}_proj" for proj in ("gate", "up", "down"))
+        packed["targets"].extend([prefix + ".1.gate_proj", prefix + ".1.up_proj"])
+        if rule.endswith("-ignore"):
+            raw["ignore"] = [prefix + ".1.down_proj"]
+        else:
+            int8["targets"].append(prefix + ".1.down_proj")
+    elif rule.startswith("stacked-"):
+        # A numbered rule overrides only its matching projections. The other
+        # weights still inherit the stacked group, even with a Linear default.
+        group = packed if rule.startswith("stacked-w4-") else int8
+        group["targets"].extend([gate, down])
+        if rule == "stacked-int8-first-proj":
+            int8["targets"].append(prefix + ".0.up_proj")
+        elif rule.endswith("-ignore"):
+            raw["ignore"] = [prefix + ".1.up_proj"]
+        elif rule.endswith(("-expert0", "-expert1")):
+            packed["targets"].extend(f"{prefix}.{rule[-1]}.{proj}_proj"
+                                     for proj in ("gate", "up", "down"))
+        else:
+            packed["targets"].append(prefix + ".1.down_proj")
     elif rule in ("split", "mixed-shards", "partial-shard"):
         packed["targets"].extend([prefix + ".gate_proj", down])
         if rule != "partial-shard":
@@ -529,9 +558,16 @@ def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits,
     monkeypatch.setattr(provider, "_is_hcu", lambda: True)
     monkeypatch.setattr(environment, "optional_custom_ops_allowed", lambda: True)
     core_int8 = provider.CompressedTensorsW8A8Int8MoEMethod
+    tp_only = backend == "tp-aiter"
+    selected = []
+
+    def select_backend(*, config, **kwargs):
+        selected.append((config.moe_backend, config.moe_parallel_config.use_ep))
+        return None, None
+
     # Core probes FP8 capability before its native INT8 allgather method.
     monkeypatch.setattr(current_platform, "get_device_capability", lambda: None)
-    monkeypatch.setattr(core_int8.__module__ + ".select_int8_moe_backend", lambda **kw: (None, None))
+    monkeypatch.setattr(core_int8.__module__ + ".select_int8_moe_backend", select_backend)
     monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: None)
     monkeypatch.setattr(UnquantizedFusedMoEMethod, "__init__",
                         lambda self, moe: setattr(self, "moe", moe))
@@ -542,21 +578,26 @@ def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits,
     draft = provider.single_decoder_config(cfg).quant_config
 
     def check(config, kind):
+        selected.clear()
         layer = object.__new__(provider.RoutedExperts)
         torch.nn.Module.__init__(layer)
         layer.ckpt_gate_proj_name = "gate_proj"
         layer.ckpt_up_proj_name = "up_proj"
         layer.ckpt_down_proj_name = "down_proj"
         layer.moe_config = SimpleNamespace(
-            num_logical_experts=2, moe_backend="auto", has_bias=False, is_act_and_mul=True,
+            num_logical_experts=2, moe_backend="aiter" if tp_only else "auto", has_bias=False, is_act_and_mul=True,
             hidden_dim_unpadded=512, intermediate_size_per_partition_unpadded=256,
-            moe_parallel_config=SimpleNamespace(use_ep=True, all2all_backend=backend))
+            moe_parallel_config=SimpleNamespace(use_ep=not tp_only, tp_size=8 if tp_only else 1,
+                                                all2all_backend="allgather_reducescatter" if tp_only else backend))
         if kind == "error":
             with pytest.raises(ValueError, match="uniform|same scheme|multiple"):
                 config.get_quant_method(layer, prefix)
+            assert not selected
             return
         result = config.get_quant_method(layer, prefix)
-        int8_method = (core_int8 if backend == "allgather_reducescatter"
+        if tp_only:
+            assert selected == ([] if kind == "bf16" else [("aiter", False)])
+        int8_method = (core_int8 if tp_only or backend == "allgather_reducescatter"
                        else provider.DeepEPChannelInt8Method)
         assert type(result) is {"w4": provider.ChannelW4A8Method, "int8": int8_method,
                                 "bf16": UnquantizedFusedMoEMethod}[kind]
@@ -568,7 +609,7 @@ def test_deepep_respects_stacked_expert_rules(monkeypatch, backend, linear_bits,
             for suffix, dtype in weights[kind].items()}
 
     check(draft, expected)
-    assert ("RoutedExperts" in quant.target_scheme_map) == (rule == "explicit-class")
+    assert ("RoutedExperts" in quant.target_scheme_map) == rule.startswith("explicit-class")
     # The target never inherits the single-decoder alias.
     default = {8: "int8", 4: "w4", None: "bf16"}[linear_bits]
     check(quant, default if rule == "alias" else expected)

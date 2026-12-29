@@ -88,12 +88,18 @@ the master switch, default graph and long prompts on the installed packages.
   unnumbered stacked names as well as numbered expert paths. For
   `gate_up_proj` and `down_proj`, `w13` and `w2`, or the original projection
   names, defer any explicit target or ignore to Core before using an alias.
-  Check every shard in Core's packed mapping before the fused name. A single
+  Honor a direct fused target, then inspect every component on a split match. A single
   gate target or up ignore must leave the choice (including any error) to Core.
   Use an unrelated layer as a negative control, with and without a global
   `Linear` rule. Resolve stacked rules under W4A8, W8A8 and absent defaults
   before selecting the DeepEP HT, LL or allgather method. Explicit class and
-  numbered targets retain precedence. Check a numbered-only W4A8 group and
+  numbered targets retain precedence. Resolve each expert and projection
+  separately. Use stacked targets only where a numbered or explicit class
+  rule is absent. An explicit ignore remains unquantized. Avoid evaluating
+  shadowed fused rules. Repeat the matrix with just expert zero, just a later
+  expert, and a single numbered projection. A later conflicting width or
+  partial ignore must fail before weight registration on target and draft.
+  Check a numbered-only W4A8 group and
   reject split gate/up/down widths of 8/4/8 even when the fused lookup returns
   the gate scheme. Verify the real method and registered weight names and dtypes on
   the target and draft. Fully ignored projections must stay unquantized.
