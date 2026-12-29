@@ -1,0 +1,4 @@
+{
+  "hcu_vllm_das/models/hy_v4_flash/ihc_pre_norm_gfx938.py": "25428502aa6f85e68ca57342e49e74855ae0403908dedf7fbddbcfed342b19b6",
+  "hcu_vllm_das/models/hy_v4_flash/router_blaslt.py": "37fdf9f004489e3c01085f3ba6cd21512606ecef7ed2103399d1798a31005e11"
+}

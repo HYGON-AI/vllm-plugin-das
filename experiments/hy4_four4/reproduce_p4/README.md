@@ -36,6 +36,10 @@
 
 新增的 iHC 行数为 9362、9363、9364、9367、9392 和 9408。这些是四卡分片后的实际行数，与客户端并发不同。BMM 表基于 mix89 追加 26 条 Value 和 36 条 Query。仅在 gfx938 64 CU 同软件栈上测试，属于可选实验。对照时分开编译缓存，先预热再按 C24 两轮各 240 条核对 PC 命中率、平均 TTFT（ms）、单卡输入和未命中 TPM，另做数值与精度回归。
 
+### 96 GB 四卡高并发实验 combo34
+
+使用 `VARIANT=combo34` 和 `ENGINE_FRACTION=0.910`。沿用 int24 的 BMM 和 INT8 调优表，扩展 iHC 的行数白名单，启用 BF16x3 路由候选。先核对路由实际调用，再做长短请求精度对照。该组合同时改变了显存预算和代码，不能用它单独归因。单 P 输出 1 token，C34 和 C36 分别单独预热后各测两轮，检查正式窗口未触发编译、无抢占及 PC 命中率一致性。此配置仅供实验。
+
 ### 96 GB 四卡 INT8 对照 int24
 
 对照组用 `VARIANT=fit24`，实验组用 `VARIANT=int24`。请在干净的进程环境启动，并先清除父进程中的 `HIPBLASLT_TUNING_OVERRIDE_FILE`。后者从服务启动时指定 `data/int8_fit24.txt`，只适用于相同的 gfx938 64 CU 和 hipBLASLt 构建。文件里每条数据前都有版本行和表头。此版本将所有数据写在同一个表头下时，逐个抓取内核发现只有第一条生效。LightOp 的 NT 接口在调用底层 TN 时会交换操作数，表中 N 对应每卡行数。
@@ -149,7 +153,7 @@ args=(--variant "$VARIANT" --src "$BUILD/topk/src" --model "$MODEL" --tokenizer 
       --mls "$BUILD/mls/libhy4_mls_template.so" --mqa "$BUILD/mqa"
       --devices "$DEVICES" --interface "$IFACE" --address "$NODE_IP" --port "$PORT")
 start_opts=()
-if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare || "$VARIANT" == mix81 || "$VARIANT" == mix89 || "$VARIANT" == fit24 || "$VARIANT" == int24 ]]; then
+if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare || "$VARIANT" == mix81 || "$VARIANT" == mix89 || "$VARIANT" == fit24 || "$VARIANT" == int24 || "$VARIANT" == combo34 ]]; then
     args+=(--engine-fraction "${ENGINE_FRACTION:-0.896}")
     start_opts+=(--precompile)
 elif [[ "$VARIANT" == ep4host || "$VARIANT" == ep4share || "$VARIANT" == gate30host ]]; then

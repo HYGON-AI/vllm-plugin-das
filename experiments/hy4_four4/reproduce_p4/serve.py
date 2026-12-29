@@ -153,15 +153,17 @@ def materialize(args):
     if 'async50' in features:
         configure_async(argv, env)
         table=HERE/'data/value_async.csv'
-    if args.variant in ('mix81','mix89','fit24','int24'):
+    if args.variant in ('mix81','mix89','fit24','int24','combo34'):
         env[prefix+'ROUTE28']='1'
         env['HY4_LINEAR_CHUNKS']='1'
         table=HERE/'data'/('qv81.csv' if args.variant=='mix81' else 'qv89.csv')
-    if args.variant in ('fit24','int24'):
+    if args.variant in ('fit24','int24','combo34'):
         env[prefix+'IHC_CROSS']='1'
         env['HCU_FLASH_P_GATE_QUANT']='0'
         table=HERE/'data/qv_fit24.csv'
-    if args.variant=='int24':
+    if args.variant=='combo34':
+        env[prefix+'ROUTER_BF16X3']='1'
+    if args.variant in ('int24','combo34'):
         tune=HERE/'data/int8_fit24.txt'
         require(sha(tune)=='c6227754be87ceea6f849161ac811930e44d4d50d7ed2b9849775a3e5ed6f883', 'INT8 tuning table mismatch')
         env['HIPBLASLT_TUNING_OVERRIDE_FILE']=str(tune)
