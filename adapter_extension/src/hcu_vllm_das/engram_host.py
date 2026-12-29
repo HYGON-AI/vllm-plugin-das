@@ -10,6 +10,7 @@ import ctypes
 import ctypes.util
 from functools import lru_cache
 import logging
+import math
 import mmap
 import weakref
 import numpy as np
@@ -119,6 +120,40 @@ def allocate_registered(nbytes):
     finalizer = weakref.finalize(owner, _release, mapping, pointer, hip)
     finalizer.atexit = False
     return tensor
+
+
+class PinnedTableTorch:
+    """Keep Core's table allocation first, with a registered UVA fallback."""
+
+    def __init__(self, native):
+        self._native = native
+
+    def __getattr__(self, name):
+        return getattr(self._native, name)
+
+    def empty(self, *args, **kwargs):
+        from hcu_adapter.infra import hcu_env
+
+        try:
+            return self._native.empty(*args, **kwargs)
+        except getattr(self._native, "AcceleratorError", ()) as error:
+            # The DTK pinned allocator reports hipErrorOutOfMemory as code 2.
+            # Do not reinterpret copy errors, device OOM or new Core layouts.
+            if (getattr(error, "error_code", None) != 2
+                    or len(args) != 1 or set(kwargs) != {"device", "dtype", "pin_memory"}
+                    or kwargs["pin_memory"] is not True
+                    or getattr(kwargs["device"], "type", kwargs["device"]) != "cpu"
+                    or kwargs["dtype"] not in (torch.bfloat16, torch.float8_e4m3fn)
+                    or not hcu_env.vllm_custom_ops_allowed()):
+                raise
+            shape = (args[0],) if isinstance(args[0], int) else args[0]
+            if not isinstance(shape, tuple) or len(shape) not in (1, 2) or min(shape) <= 0:
+                raise
+            dtype = kwargs["dtype"]
+            nbytes = math.prod(shape) * dtype.itemsize
+            storage = allocate_registered(nbytes)
+            logger.info("Engram registered %d pinned CPU bytes after allocation OOM", nbytes)
+            return storage.view(dtype).view(shape)
 
 
 def allocate_mapped(nbytes):
