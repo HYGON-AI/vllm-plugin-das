@@ -780,7 +780,7 @@ HCU_AITER_AR=1 python -m torch.distributed.run --standalone --nproc_per_node=2 -
 ### Kernel and loader checks on 0.36
 
 - Read the installed implementation before changing a constructor digest. Compare shared expert policy, EPLB placement, MTP allocation and names captured by the constructor against the pinned upstream version. Retain the source guard for future changes.
-- Let the AMD DSpark dispatcher handle active AKR layers. For gfx938, qualify Q and every byte of KV, including padding, partially filled pages and graph replay. Check blocks of 32 and 64 with the installed `_C`. A different FMA schedule must keep native dispatch.
+- Let the upstream DSpark dispatcher handle active AKR layers. For gfx938, qualify Q and every byte of KV, including padding, partially filled pages and graph replay. Check blocks of 32 and 64 with the installed `_C`. A different FMA schedule must keep native dispatch.
 - For C4 block-flat logits the 0.36 Triton call takes six arguments. Reserve both the radix scratch and the logits through the official workspace API. Use the vendor's grouped GEMM defaults if the optional W8A8 mode selector is absent. Do not swallow missing dependencies within the selector.
 - Validate INT8 selection and conversion through the compressed-tensors consumer. The Core oracle must remain unmodified. Compare sharded export with the native stride-aware saver and check that live pointers and strides survive reload.
 - Count all device and portable failures before and after a change. Re-run focused failures and the whole tier separately. Keep hardware, installed pair, upstream commit, command and raw results with each report.

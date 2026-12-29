@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Sequence-parallel MoE (SP-MoE) for the Kimi-K3 AMD attn-residual layer.
+"""Sequence-parallel MoE (SP-MoE) for the Kimi-K3 HCU attn-residual layer.
 
 Opt-in with ``VLLM_HCU_K3_SP_MOE=1``. Unset or ``0`` (the default) leaves the
 target module untouched: the patch only sets its marker and installs nothing.
