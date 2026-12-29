@@ -222,3 +222,11 @@ python3 -B audit_stalls.py "$SERVER_LOG" "$TRACE_DIR"/*rank*.gz --year 2026 --bu
 ```
 
 脚本按主流相邻标记之间的间隔裁剪事件。每行按 rank 给出间隔、无设备活动、主机 hipFree、设备通信四项时间，单位均为 ms。告警用设备、线程、字节数及 hipMalloc 结束时间前后 2 ms 联合匹配。需同机同年、日志使用主机本地时区、进程主线程发起分配且设备序号与 rank 对应。跨流或跨 rank 的重叠时间不能累加。告警和停顿同现不能直接推出正式吞吐收益，需在相同设备上单独调整显存预算并复测。
+
+### iHC 输出头 FP32 投影内存预检
+
+在 gfx938 容器内指定一张空闲卡运行。此脚本只测 BF16 激活从 4 × 3072 展平转为 FP32 后与 4 × 12288 权重的投影。按行分块可能改变矩阵库的算法选择，逐比特对比不通过时不得认定等价。此处没有加载服务权重，也没有覆盖完整 iHC 的归一化和门控。服务默认行为不变。
+
+```bash
+HIP_VISIBLE_DEVICES="$FREE_DEVICE" OMP_NUM_THREADS=1 python3 -Bu probe_head_chunks.py > head_chunks.jsonl
+```
