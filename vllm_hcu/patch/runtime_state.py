@@ -305,7 +305,9 @@ class PatchRegistry:
         pid = os.getpid()
         role = self.process_role().value
         patches: dict[str, object] = {}
-        for record in self.snapshot():
+        # Reserve unchanged IDs first so aliases cannot take their report keys.
+        records = self.snapshot()
+        for record in sorted(records, key=lambda r: display_target(r.patch_id) != r.patch_id):
             key = display_target(record.patch_id)
             # Two distinct backend IDs may share a display name.
             while key in patches:

@@ -22,6 +22,7 @@ import sys
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass
 from enum import Enum
 from types import ModuleType
@@ -37,14 +38,41 @@ from .runtime_state import (
 
 
 def _raise_if_redacted(exc: BaseException) -> None:
-    """Filter textual import errors without rebuilding custom or control-flow exceptions."""
-    if type(exc) in (RuntimeError, ValueError, ImportError, ModuleNotFoundError):
-        if len(exc.args) == 1 and isinstance(exc.args[0], str):
-            message = display_target(exc.args[0])
-            if message != exc.args[0]:
-                if isinstance(exc, ImportError):
-                    raise type(exc)(message, name=exc.name, path=exc.path) from None
-                raise type(exc)(message) from None
+    """Copy only affected built-in errors and their visible parents."""
+    chain = []
+    supported = (RuntimeError, ValueError, ImportError, ModuleNotFoundError, FileNotFoundError)
+    current = exc
+    while type(current) in supported and current not in chain:
+        chain.append(current)
+        parent = current.__cause__
+        if parent is None and not current.__suppress_context__:
+            parent = current.__context__
+        current = parent
+
+    cause = None if any(current is item for item in chain) else current
+    changed = False
+    for error in reversed(chain):
+        notes = getattr(error, "__notes__", ())
+        fields = ("msg", "strerror", "filename", "filename2")
+        values = (*error.args, *notes, *(getattr(error, f, None) for f in fields))
+        if any(isinstance(v, str) and display_target(v) != v for v in values):
+            changed = True
+        if not changed:
+            cause = error
+            continue
+        clean = copy(error)
+        clean.args = tuple(display_target(v) if isinstance(v, str) else v for v in error.args)
+        # These exceptions format their messages from fields outside args.
+        for field in fields:
+            value = getattr(error, field, None)
+            if isinstance(value, str):
+                setattr(clean, field, display_target(value))
+        if notes:
+            clean.__notes__ = [display_target(note) for note in notes]
+        clean.__cause__ = cause
+        cause = clean
+    if changed and cause is not None:
+        raise cause from cause.__cause__
 
 
 ModuleCallback = Callable[[ModuleType], None]
