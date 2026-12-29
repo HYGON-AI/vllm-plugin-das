@@ -34,6 +34,16 @@ def requested(model_or_config):
     return pcp_requested(config)
 
 
+def validate_token_budgets(scheduler):
+    """Mirror the vLLM scheduler default without changing its configuration."""
+    batched = getattr(scheduler, 'max_num_batched_tokens', None)
+    scheduled = getattr(scheduler, 'max_num_scheduled_tokens', None)
+    if scheduled is None:
+        scheduled = batched
+    if any(type(n) is not int or not 1 <= n <= 8192 for n in (batched, scheduled)):
+        raise ValueError('Flash HT token budgets must be integers in [1, 8192]')
+
+
 def validate_config(config):
     from .pcp_ep_ht_runtime import requested as pcp_requested, validate_config as validate_pcp
 
@@ -72,10 +82,8 @@ def validate_config(config):
             or (model.multimodal_config is not None and not model.multimodal_config.language_model_only)
             or _validate_aiter_w4a8_weight_residency(config)):
         raise ValueError('Flash HT requires eager or explicitly admitted producer Graph W4A8 and native MRV2')
-    for field in ('max_num_batched_tokens', 'max_num_scheduled_tokens'):
-        value = getattr(config.scheduler_config, field)
-        if type(value) is not int or not 1 <= value <= 8192:
-            raise ValueError('Flash HT token budgets must be explicit integers <=8192')
+    if not graph:
+        validate_token_budgets(config.scheduler_config)
 
 
 def validate_moe(config, moe):

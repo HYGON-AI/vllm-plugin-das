@@ -44,6 +44,16 @@ class PCPHTComposition(unittest.TestCase):
                 'deepep_high_throughput', 1, lambda: None))
         self.assertEqual(cfg, before)
 
+    def test_producer_accepts_core_default_without_overwriting_the_scheduler(self):
+        for scheduled in (None, 4096, 8192):
+            with self.subTest(scheduled=scheduled):
+                cfg = configuration()
+                cfg.scheduler_config.max_num_scheduled_tokens = scheduled
+                before = deepcopy(cfg.scheduler_config)
+                GRAPH.validate_config(cfg, require_splitting=True)
+                self.assertTrue(PD.parallel_pd_enabled(cfg))
+                self.assertEqual(cfg.scheduler_config, before)
+
     def test_official_parallel_flags_select_the_combined_path(self):
         cfg = configuration()
         self.assertTrue(PCP.requested(cfg) and COMBINED.requested(cfg))
