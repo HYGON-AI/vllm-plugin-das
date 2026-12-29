@@ -63,6 +63,22 @@ def test_local_sparse_owns_short_prefill_and_keeps_other_backends(monkeypatch):
     assert seen[0][4:] == (meta, layer, layer)
 
 
+@pytest.mark.parametrize("layers", [0, 1, 78])
+def test_flashmla_does_not_probe_per_tensor_reader(monkeypatch, layers):
+    from hcu_vllm_das.models.glm_loop.hcu import local_sparse as local
+    from vllm.models.deepseek_v32.amd import rocm
+
+    class Layer:
+        attn_backend = object()
+        kv_cache_dtype = "fp8_ds_mla"
+
+    monkeypatch.setattr(rocm, "DeepseekV32MLAAttention", Layer)
+    monkeypatch.setattr(local, "local_sparse_provider",
+                        lambda *a, **kw: pytest.fail("packed KV entered per-tensor fallback"))
+    local.bind_sparse_reader(NS(modules=lambda: (Layer() for _ in range(layers))),
+                             NS(attention_config=NS(hisparse_config=None)))
+
+
 def test_pcp_reader_requires_core_writer_and_no_decode_shards(monkeypatch):
     import sys
     from hcu_vllm_das.models.glm_loop.hcu import local_sparse as local

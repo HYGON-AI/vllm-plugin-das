@@ -132,14 +132,18 @@ def bind_sparse_reader(model, config):
         return
     # Core gathers and writes both caches before calling _forward_sparse_mqa.
     # DCP1 leaves no partial outputs to merge. GLM Loop has its own writer.
-    provider = local_sparse_provider(config, core_pcp=True)
-    if provider is None:
-        return
+    provider = None
     for layer in model.modules():
         if not isinstance(layer, DeepseekV32MLAAttention):
             continue
         if layer.attn_backend is not ROCMAiterMLASparseBackend:
             continue
+        # A CLI-selected FlashMLA layer already owns both writer and reader.
+        # Do not probe D576 fallback packages or reject its packed KV dtype.
+        if provider is None:
+            provider = local_sparse_provider(config, core_pcp=True)
+            if provider is None:
+                return
         layer.attn_backend = LocalSparseBackend
         layer._dense_mha_metadata_layer_name = ""
         layer._hcu_local_sparse = provider

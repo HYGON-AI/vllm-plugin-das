@@ -1943,6 +1943,13 @@ Read the two Git commits and group findings by module and symbol. Conditional im
   Channel INT4 W4A8 的目标配置还要显式加 `--kv-cache-dtype fp8_ds_mla`。
   两项同时写进单机、P 端和 D 端的复现命令。普通稠密 MLA、GQA、其他 KV
   布局按各自的模型和硬件能力选择，不要全局改写 vLLM 的默认值。
+- v0.36 的 `glm_moe_dsa` 与 `deepseek_v32` 共用 V3.2 构造器。显式选择上述组合
+  时，在实例化前交给 Core 选择后端，保留平台的索引器、PCP 收集、权重加载和 MTP。
+  验证查询精度由实际后端能力决定。每行 KV 包含 512 字节 FP8、16 字节缩放值
+  和 128 字节 BF16 旋转位置编码，共 656 字节。不要把它传给普通 FP8 读取器，
+  不要伪造卡型或删除其他内核的设备检查。
+- GLM-5.4 Loop 的多组缓存、滑窗和 LSE 合并需单独验证。DeepSeek V4/V4.1
+  有独立压缩缓存路径。不得把 V3.2 路径的通过结果外推到这些模型。
 - 先对照 [HCU cookbook 中对应的权重、卡型和并行策略](https://github.com/HYGON-AI/inference-cookbook-das/blob/main/docs/model-deployment/vllm/glm-5.3.md)。
   记录参考版本与实测差异。0.28.1 的 BW1100 单机 W4A8 参考为 TP8+EP8、
   AITER MoE、块大小 64 和 MTP3。不能套用 Flash 版 FP8 权重的双节点结果。

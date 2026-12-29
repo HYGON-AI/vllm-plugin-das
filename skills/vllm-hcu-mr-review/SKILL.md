@@ -25,6 +25,9 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
   `--kv-cache-dtype fp8_ds_mla`，对照 cookbook 中匹配的权重、版本、卡型与拓扑。
   核验 P、D 各自的主干、MTP 草稿层表和 KV 布局。自动选择的
   `ROCM_AITER_MLA_SPARSE` 只记对照，不得作为目标组合的通过证据。
+  复核共享 V3.2 构造器时同时覆盖 GLM DSA、DeepSeek-V3.2 和对应 MTP。
+  检查已选后端的层不会探测普通 FP8 读取器。GLM-5.4 Loop 需独立核对
+  多组 KV、滑窗和 LSE 合并，禁止把其他 DSA 模型的结果记到该项。
 - GLM 图文分层核对渲染、视觉塔、首层输入和最终答案。按占位位置对照图像嵌入、
   检查点文本嵌入和三轴 MRoPE。诊断钩子仅用于关闭前缀缓存的 eager 对照。
   即使输入逐元素一致，仍需移除钩子，按原提示在默认图上分尺寸验收。
