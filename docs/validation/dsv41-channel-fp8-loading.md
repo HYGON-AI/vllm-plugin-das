@@ -7,7 +7,7 @@ at `368701db06c78f3e8654bb51f44753e5064e262c`, Adapter is read-only at
 `3257a934e683d31edcf570c7bc455564aa6db00b`. The historical empty-row reference
 is `fae177c6`; loading references are `17c91bab` and `cc1b9a7d`.
 
-The actual v0.33 V41 AMD target loader already resolves direct and inverse scale
+The actual v0.33 V41 target loader already resolves direct and inverse scale
 suffixes at `model.py:1026-1035`, used for stacked, expert and direct parameters.
 The draft loader does not have that resolver. Target compatibility therefore
 reuses the native loader, mapper, CT parameter classes and weight finalization.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reuse the installed AMD iHC kernels with HY4-Flash-specific launch shapes."""
+"""Reuse the installed HCU iHC kernels with HY4-Flash-specific launch shapes."""
 import torch
 
 from vllm.models.hy_v4.amd import triton_ihc as core

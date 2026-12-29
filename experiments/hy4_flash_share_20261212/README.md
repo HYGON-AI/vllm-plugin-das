@@ -43,7 +43,7 @@ python3 -m pip install --no-deps --no-build-isolation -e /path/to/hy4-d-dp8-ep8/
 
 ## 软件与硬件依赖
 
-- 实测平台是 BW1000/gfx936/80CU，单侧八卡；不是任意 AMD/NVIDIA 或其他 CU 配置的通用支持。
+- 实测平台为 BW1000/gfx936/80CU，单侧八卡。其他平台及 CU 配置尚未验证。
 - Python 3.12，DTK2610，Torch `2.13.0+dtk2610.2612041716.g00a6d0`。
 - Core vLLM `0.33.0+dtk2610.torch2130.2612071457.g3e7a4f`，匹配的 `adapter-das`、AITER、Mooncake/RDMA。
 - Core `_C_stable_libtorch.abi3.so` 实测 SHA256：`c1f845b150a9ff05560e4e815d36934e131f92e5bdced055f00bfbeaafdbfff5`。

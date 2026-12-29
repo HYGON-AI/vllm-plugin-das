@@ -30,7 +30,7 @@ def _verify_upstream_source() -> None:
         digest = hashlib.sha256(source.read_bytes()).hexdigest()
     except OSError as exc:
         raise RuntimeError(
-            f"cannot verify Qwen4Exp PLE source for HCU mirror at {source}"
+            f"cannot verify Qwen4Exp PLE source for HCU mirror (errno={exc.errno})"
         ) from exc
     if digest != _UPSTREAM_SHA256:
         raise RuntimeError(

@@ -12,7 +12,7 @@ Parent 5262be5. Core 368701db06 and Adapter 3257a934 read-only. No packages, GPU
 6. Reuse reviewed native VL/backbone/decoder constructors in separate private namespaces, substituting only target Engram; preserve native attention selection for PCP1. Never change Core module globals or mutate model_config/Engram config to disable layers/sharing.
 7. First supported storage is private CPU offload with `dp_shared_memory=False`, `use_thp=False`; support both native embedding_across_dp settings by retaining actual native group semantics. Shared mmap host tables, device tables and THP remain explicit refusals, not silent private copies. Require eager MRV2 and PCP1/DCP1/PP1, no DBO/EPLB/ElasticEP/LoRA.
 8. Registration must reuse exactly the storage lifetime/pinning/device-pointer checks proven by PCP CPU replay. Extract allocation/view identity into shared helpers rather than duplicate the HIP ownership path or inherit PCP sharding by accident. Native `_storage` obtains HIPified UVA views; it must not fall back to pageable copies after storage replacement.
-9. Preserve native hash/tokenizer/vocabulary/lookback and forward/loader, including dummy hash participation and canonical loaded names. No EngramBatch/peer path is enabled on AMD: it is absent from AMD target construction.
+9. Preserve native hash/tokenizer/vocabulary/lookback and forward/loader, including dummy hash participation and canonical loaded names. No EngramBatch/peer path is enabled on ROCm: it is absent from ROCm target construction.
 10. The public target entry must resolve and actually build owned native decoder→Engram→table objects before a native gate forward. CPU replay uses explicit projection/attention/hash/device/kernel doubles, not full-model numerics.
 
 ## Fixed source replay (before production)
@@ -38,12 +38,12 @@ Requires a resolved Engram config selecting `cpu_offload=True`, `dp_shared_memor
 | Allocation | Existing mmap/HIP register/get-device-pointer/pinning contract, shared helpers for both PCP and target |
 | Weights / scales | Native FP8/E8M0 Parameters, bucket span loader and canonical names |
 | Hash / lookup / gather | Native NgramHashState, local hashes, native padded DP gather and local-token/head restoration |
-| Empty or unbound-cache DP worker | Native AMD dummy_hashes path and native collectives retained |
+| Empty or unbound-cache DP worker | Native dummy_hashes path and native collectives retained |
 | Streams | Synchronous eager staging; no asynchronous host prefetch stream |
 
 The small storage slicing/address-check code was extracted verbatim into `engram_host.allocate_table` and `check_table_storage`, keeping HIP registration/finalizer unchanged. PCP invokes the same helpers and keeps its original shard/gather semantics. DP target uses a different embedding subclass inheriting the original native sharding, rather than inheriting PCP behavior. Core private/sharing configuration is never changed or disabled on the user's behalf. Shared host tables and THP requests are refused before allocation.
 
-AMD target does not construct EngramBatch/peer exchange; the owned target keeps its per-layer native prepare/embed path. DSpark draft has no Engram and is unchanged. A successful eager DP host constructor is not a Graph or whole-model enablement claim.
+The upstream target does not construct EngramBatch/peer exchange; the owned target keeps its per-layer native prepare/embed path. DSpark draft has no Engram and is unchanged. A successful eager DP host constructor is not a Graph or whole-model enablement claim.
 
 ## CPU evidence
 
