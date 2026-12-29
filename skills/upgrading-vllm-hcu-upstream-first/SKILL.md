@@ -757,12 +757,19 @@ tensors on each replay. Run `VLLM036_HCU_TEST=1 python -m pytest -q tests/vllm03
 Keep padded-page fallback evidence separate from contiguous vendor dispatch.
 Keep the raw Adapter vendor test result even when the Plugin passes.
 
-On v0.36 serve Step-5 with `--reasoning-parser step5 --tool-call-parser step5`.
-Only the stock lazy Step-5 alias to DeepSeek R1 needs the usage correction.
-Preserve upstream extraction and tool parsing. On upgrade, recheck whether
-Core already counts a prompt-supplied opener and retire the correction when
-it does. Keep registered parsers and the shared R1 class untouched. Run
-`python -I -m pytest -q tests/vllm036/test_step5_config_cpu.py -k reasoning`
+On v0.36 keep the upstream aliases `--reasoning-parser deepseek_r1` and
+`--reasoning-parser step5`. For Step-5 use `--tool-call-parser step5`.
+Check the rendered prompt and generated IDs separately. When the template
+ends in an opening marker with optional whitespace, count only generated
+IDs before the closing marker. Verify cumulative streaming and non-streaming
+usage against generated IDs. Avoid logging response text. A marker in an
+earlier turn or a closed prompt must not initialize the next response.
+Only specialize the stock unresolved R1 aliases. Keep registered parsers,
+the shared R1 class, extraction and tool parsing untouched. With
+`VLLM_HCU_USE_CUSTOM_OPS=0` keep both aliases unchanged. On upgrade, recheck
+Core's prompt handling and remove the correction when it already counts
+these tokens. Run
+`python -I -m pytest -q tests/vllm036/test_prompt_reasoning_cpu.py tests/vllm036/test_step5_config_cpu.py -k reasoning`
 after installing the wheel. Test prompts with a terminal opening marker,
 its trailing newline, closed or missing markers, and generated openers.
 Compare streaming and non-streaming usage against output token IDs from the

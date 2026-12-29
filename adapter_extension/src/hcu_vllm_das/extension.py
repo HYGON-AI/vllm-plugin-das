@@ -248,6 +248,9 @@ def activate_extension(context: ExtensionContext) -> None:
                         _import_module("hcu_vllm_das.qwen3_vl_tie_embeddings").install()
                         _import_module("hcu_vllm_das.offline_placement").install()
                         _import_module("hcu_vllm_das.deepseek_mtp_checkpoint").install()
+                        from .reasoning_registration import install as install_reasoning
+
+                        install_reasoning("deepseek_r1")
                     except Exception as error:
                         raise ExtensionCommitError(
                             f"cannot complete DAS operator registration: {error}"
