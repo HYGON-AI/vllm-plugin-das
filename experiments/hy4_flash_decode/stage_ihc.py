@@ -98,12 +98,17 @@ TP8_PINS = {
 }
 
 
-def rewrite(model, backend, tp=4):
+def rewrite(model, backend, tp=4, drafts=3):
     if tp not in (4, 8):
         raise ValueError("Unsupported TP")
     chain = CHAIN.replace("(4, 1, 1, 1, 1)", f"({tp}, 1, 1, 1, 1)").replace(
         "TP4", f"TP{tp}"
     )
+    if type(drafts) is not int or drafts not in ((2, 3, 5) if tp == 4 else (3,)):
+        raise ValueError("Unsupported TP and DFly combination")
+    chain = chain.replace(
+        "spec.num_speculative_tokens == 3", f"spec.num_speculative_tokens == {drafts}"
+    ).replace("DFly3", f"DFly{drafts}")
     anchor = "\n\n# The pinned Core HYV4 backbone"
     device = (
         'and torch.cuda.get_device_properties().gcnArchName.split(":")[0] == "gfx936"):'
@@ -145,7 +150,7 @@ rounded_chain = bind_constructor(triton_ihc_post_pre_rms_norm, {
     return script
 
 
-def stage(src, dst, core, tp=4):
+def stage(src, dst, core, tp=4, drafts=3):
     src, dst = src.resolve(strict=True), dst.resolve()
     if dst.exists() or src in dst.parents:
         raise ValueError("Fresh independent output required")
@@ -155,7 +160,9 @@ def stage(src, dst, core, tp=4):
         from stage_small import DIGESTS, TABLE
 
         check(src / ROOT, {**TP8_PINS, TABLE: DIGESTS[192]})
-    model, backend = rewrite(*((src / ROOT / f).read_text() for f in PINS), tp=tp)
+    model, backend = rewrite(
+        *((src / ROOT / f).read_text() for f in PINS), tp=tp, drafts=drafts
+    )
     rms = rms_chain((core / "amd/triton_ihc.py").read_text())
     shutil.copytree(
         src, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
@@ -178,5 +185,6 @@ if __name__ == "__main__":
         default=Path("/usr/local/lib/python3.12/site-packages/vllm/models/hy_v4"),
     )
     parser.add_argument("--tp", type=int, choices=(4, 8), default=4)
+    parser.add_argument("--drafts", type=int, choices=(2, 3, 5), default=3)
     a = parser.parse_args()
-    stage(a.src, a.dst, a.core, a.tp)
+    stage(a.src, a.dst, a.core, a.tp, a.drafts)

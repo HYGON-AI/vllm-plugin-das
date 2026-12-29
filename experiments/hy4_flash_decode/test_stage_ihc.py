@@ -63,6 +63,17 @@ class TestIhc(unittest.TestCase):
         with self.assertRaises(ValueError):
             rewrite(MODEL, BACKEND, 2)
 
+    def test_draft_width(self):
+        for k in (2, 3, 5):
+            model, backend = rewrite(MODEL, BACKEND, 4, k)
+            self.assertEqual(model, rewrite(MODEL, BACKEND)[0])
+            self.assertIn(f"spec.num_speculative_tokens == {k}", backend)
+            self.assertIn('spec.rejection_sample_method == "standard"', backend)
+            self.assertEqual(backend.count("spec.num_speculative_tokens"), 1)
+        for tp, k in [(4, 1), (4, 3.0), (4, 4), (8, 5), (8, 2)]:
+            with self.assertRaises(ValueError):
+                rewrite(MODEL, BACKEND, tp, k)
+
     def test_affine_cast_order(self):
         text = """@triton.jit
 def _ihc_post_pre_rms_norm_stage2():

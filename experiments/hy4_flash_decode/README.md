@@ -828,3 +828,22 @@ for HY4 shared expert aux captured at 32 rows with distinct stream IDs.
 The probe confirms dispatch during graph capture. Actual concurrency and
 speedup require measurement. Recheck the pinned Core runner before porting
 this trial as it inspects private shared-expert state.
+
+The TP4 iHC staging script also accepts an explicit --drafts 2 or
+--drafts 5 for separate DFly experiments. The default remains 3. Use
+the same draft count for staging and candidate.py. Keep probabilistic
+draft sampling and standard rejection. Use separate cache paths for
+each variant. The generated guard accepts just the chosen width.
+
+```bash
+k=2
+python3 -B stage_ihc.py "$WORK/tp_route30" "$WORK/ihc_k$k" --drafts "$k"
+python3 -B stage_window.py "$WORK/ihc_k$k" "$WORK/window_k$k"
+python3 -B stage_rope.py "$WORK/window_k$k" "$WORK/rope_k$k"
+```
+
+Compare at fixed client concurrency. At concurrency 8 a complete
+verification batch has 24, 32 or 48 rows for K=2, 3 or 5 before padding.
+Use the measured count of accepted tokens per attempt, the client
+TPOT and the effective graph shape. A shorter draft reduces verified
+rows and can also lower accepted tokens per step.
