@@ -903,3 +903,16 @@ def test_modular_kernel_strict_late_policy_keeps_official_and_hcu_exclusive(
     assert replacement not in sys.modules
     record = registry.get("module_exchange.modular_kernel")
     assert record is not None and record.status is PatchStatus.FAILED
+
+
+def test_missing_replacement_never_points_to_clean_sibling(tmp_path, monkeypatch):
+    monkeypatch.setattr("vllm_hcu.patch.module_exchange._HCU_PACKAGE_ROOT", tmp_path)
+    sibling = tmp_path / "models" / "hcu" / "ple_layer.py"
+    sibling.parent.mkdir(parents=True)
+    sibling.touch()
+    with pytest.raises(ModuleNotFoundError) as caught:
+        _validate_hcu_replacement_path("vllm_hcu.models.amd.ple_layer")
+    message = str(caught.value)
+    assert "[redacted]" in message and "ple_layer.py" in message
+    assert str(sibling) not in message and "models.hcu." not in message
+    assert "amd" not in message.lower()
