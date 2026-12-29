@@ -460,3 +460,15 @@ only after validating five complete fixed-width steps and finding exactly
 205 matching INT8 launches on each rank. Inspect the marker and the
 unattributed time before using the result. In particular, gaps can include
 device work omitted by tracing. They cannot be counted as recoverable time.
+
+## Separate cache sensitivity check
+
+Only after all timed work on a single-engine service has ended, use
+`python3 -Bu check_reuse.py --port "$PORT" --data "$REPLAY_JSONL" --out "$FRESH_DIR"`.
+Run on a dedicated server without concurrent traffic. The same three long
+prompts each get two unique cache salts. For each salt the first request
+requires zero hits and two replays require at least 99.9%. This never resets
+other requests' caches, but changes residency and must remain outside all
+benchmarks. The 32-token greedy diagnostic compares first fills, repeated hits
+and independent fills. A mismatch is retained. Matching outputs alone do not
+qualify an accuracy run.

@@ -35,7 +35,7 @@ def analyze_scores(choice, ids):
     return scores
 
 
-def sample(port, model, prompt, count, with_scores=False):
+def sample(port, model, prompt, count, with_scores=False, *, cache_salt=None):
     body = {
         "model": model,
         "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
@@ -46,6 +46,8 @@ def sample(port, model, prompt, count, with_scores=False):
         "max_completion_tokens": count,
         "return_token_ids": True,
     }
+    if cache_salt is not None:
+        body["cache_salt"] = cache_salt
     if with_scores:
         body.update(logprobs=True, top_logprobs=3, return_tokens_as_token_ids=True)
     req = Request(
