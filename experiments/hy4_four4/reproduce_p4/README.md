@@ -180,3 +180,15 @@ python3 -B -u "$T/serve.py" "${args[@]}" --run "$BUILD/run" "${start_opts[@]}" -
 - 独立预热并确认编译、调优、图捕获已稳定。每桶另跑 80 条预热，各并发两轮。单独保留预热、失败、抢占、命中和编译变化，跳过不稳定数据的性能比较。
 - 结果按四卡折算。联合达成率取输入和未命中输入两项达成率的较小值。带 profiler 的数据只用于归因。多实例并行筛选后还须独占复核并完成模型精度验收。
 - 保存提交号、容器版本、运行目录、客户端原始记录和服务日志。原始日志留在受控环境。分析入口包括 [逐流算子拆解](breakdown.py)、[主机与设备间隔](host_gaps.py) 和 [BMM 覆盖核验](verify_bmm.py)。
+
+### 核验 INT8 GEMM 的实际行数
+
+开启 record_shapes 后，单独采集四个 rank 的 trace。用下面的命令检查 40,800 token 的完整预填充 step。
+
+```bash
+python3 audit_int8.py --budget 40800 --output int8.json "$TRACE_DIR"/*rank*.gz
+```
+
+脚本通过 External id 关联 LightOp 与 GPU 内核。按输入张量的行数统计，区分主流和辅助流，
+保留每次实际选用的内核名。汇总值为每卡每步的内核累计时长，两条流之间可能重叠。
+如果没有匹配预算的完整 step、四卡窗口不一致或者 CPU 算子归属不明确，检查会失败。
