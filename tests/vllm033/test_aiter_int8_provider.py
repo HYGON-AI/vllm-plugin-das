@@ -418,6 +418,61 @@ def ep_inputs(tokens=1):
     return result
 
 
+@pytest.mark.parametrize("reason", ["config-miss", "padded-layout"])
+def test_ipc_int8_triton_fallback_ignores_carrier_storage(monkeypatch, reason):
+    args = ep_inputs(4)
+    lookups, events, received = [], [], []
+
+    def lookup(m, experts, *values, **kwargs):
+        lookups.append(experts)
+        if reason == "config-miss":
+            return False, None
+        profile = native_config()
+        profile.config["PADDED_K"] = 4096  # Selected, then rejected by ASM.
+        return True, profile
+
+    def no_launch(*args, **kwargs):
+        pytest.fail("rejected ASM configuration reached a native kernel")
+
+    vendor = SimpleNamespace(
+        MoeQuantType=SimpleNamespace(W8A8="int8_w8a8"), get_aiter_moe_config=lookup
+    )
+    monkeypatch.setitem(sys.modules, "aiter.moe", vendor)
+    monkeypatch.setitem(sys.modules, "aiter", SimpleNamespace(
+        moe_sorting_fwd=no_launch, asm_fmoe_a8=no_launch,
+    ))
+    monkeypatch.setattr(provider, "_record_once", lambda level, event, *a: events.append(event))
+
+    def quantize(x):
+        maximum = x.float().abs().amax(dim=1, keepdim=True).clamp_min(1e-10)
+        return (x.float() * (127 / maximum)).round().to(torch.int8), maximum / 127
+
+    def core(**kwargs):
+        assert kwargs["expert_map"] is args["expert_map"]
+        x = kwargs["hidden_states"]
+        received.append(x)
+        return quantize(x)
+
+    monkeypatch.setattr(provider, "_load_triton_fallback", lambda: core)
+    original = torch.full((4, 2048), 3.0, dtype=torch.bfloat16)
+    original[1] = torch.linspace(-0.37, 0.91, 2048)
+    original[2].zero_()
+    original[3] = torch.linspace(-11.0, 2.5, 2048)
+    args["hidden_states"] = original
+    q, scale = provider.apply_aiter_int8_moe(**args, allow_ep_global_profile=True)
+    assert received[-1] is original
+    for marker in (77, -88):
+        carrier = torch.full_like(original, marker)
+        carrier._hcu_prequant = (q, scale)
+        args["hidden_states"] = carrier
+        actual, actual_scale = provider.apply_aiter_int8_moe(**args, allow_ep_global_profile=True)
+        assert torch.equal(received[-1], (q.float() * scale).bfloat16())
+        assert torch.equal(actual, q)
+        assert torch.equal(actual_scale, scale)
+    assert lookups == ([128, 256] if reason == "config-miss" else [128]) * 3
+    assert events.count(f"fallback:{reason}") == 3
+
+
 # Expected plans come from the independently audited native stage.
 EP2_QUALIFIED_PROFILES = json.loads(
     (Path(__file__).parent / 'data/int8_ep2_gfx936_qualified_profiles.json').read_text()

@@ -543,6 +543,8 @@ def install_ipc_agrs() -> None:
                 g_hq, g_hs, g_w, g_ids = comm.quant_all_gatherv(
                     hidden_states, topk_weights, topk_ids, sizes
                 )
+                # Shape/dtype carrier only. ASM consumes the pair directly,
+                # and the Triton fallback reconstructs BF16 from the same pair.
                 carrier = torch.empty(
                     (total, 2048),
                     dtype=torch.bfloat16,

@@ -17,5 +17,8 @@ Workers build a missing library at the selected path. Set
 
 Pre-quantized dispatch requires Qwen4 expert parallelism with the AITER
 backend and symmetric, dynamic per-token INT8 W8A8. Other backends receive
-the original activations. Set `VLLM_HCU_IPC_INT8_DISPATCH=0` to disable this
-optimization while keeping IPC enabled.
+the original activations. If AITER cannot use an ASM configuration, the
+Triton fallback reconstructs BF16 from the gathered INT8 rows and FP32
+scales locally. It performs no additional collective. Set
+`VLLM_HCU_IPC_INT8_DISPATCH=0` on all ranks to use BF16 transport while
+keeping IPC enabled.

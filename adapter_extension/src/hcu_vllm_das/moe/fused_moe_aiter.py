@@ -186,6 +186,15 @@ def _triton_fallback(
     expert_map: object,
     quant_config: object,
 ) -> object:
+    from .int8_asm import ipc_prequant
+
+    # IPC gathered INT8 rows instead of writing the BF16 carrier. Core
+    # quantizes its input again, so reconstruct locally on either fallback
+    # path. A second collective here could deadlock against a peer using ASM.
+    prequant = ipc_prequant(hidden_states)
+    if prequant is not None:
+        q, scale = prequant
+        hidden_states = (q * scale).to(hidden_states.dtype)
     return _load_triton_fallback()(
         hidden_states=hidden_states,
         w1=w1,

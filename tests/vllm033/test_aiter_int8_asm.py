@@ -12,6 +12,20 @@ sys.path.insert(
 from hcu_vllm_das.moe import fused_moe_aiter as provider, int8_asm
 
 
+def test_ipc_prequant_rejects_invalid_carrier_data():
+    carrier = torch.empty((3, 8), dtype=torch.bfloat16)
+    assert int8_asm.ipc_prequant(carrier) is None
+    q = torch.ones_like(carrier, dtype=torch.int8)
+    scale = torch.ones((3, 1), dtype=torch.float32)
+    carrier._hcu_prequant = (q, scale)
+    assert int8_asm.ipc_prequant(carrier) is carrier._hcu_prequant
+    for pair in ((q,), (q[:, :-1], scale), (q, scale.flatten()), (q, scale.half()),
+                 (q.float(), scale), (q, scale.to("meta"))):
+        carrier._hcu_prequant = pair
+        with pytest.raises(ValueError, match="IPC INT8"):
+            int8_asm.ipc_prequant(carrier)
+
+
 def arguments(device="cpu"):
     return dict(
         hidden_states=torch.empty((3, 8), dtype=torch.bfloat16, device=device),
