@@ -1,14 +1,19 @@
 """Binary gfx936 routed reduction and shared expert addition."""
 
 import ast
-import contextvars
 import functools
+import hashlib
 import importlib
+from pathlib import Path
+import sys
 
 import torch
 import triton
 from triton.language import constexpr
 
+from vllm_hcu.model_executor.layers.fused_moe.aiter_moe_dispatch import (
+    _MOE_REDUCTION_SCOPE as _ROUTED,
+)
 from vllm_hcu.platforms import envs as henvs
 
 from . import _warn_incompatible, verified_policy
@@ -16,7 +21,31 @@ from ..aot import BinaryUnavailable, binary_kernel
 from ..model import Policy, _can_rewrite, _compile, _name, _source, eager
 
 
-_ROUTED = contextvars.ContextVar("gfx936_moe_routed", default=None)
+def _public_aiter_entry(expected_digest):
+    """Qualify the public dispatcher separately from the Marlin kernel module."""
+    try:
+        public = importlib.import_module("aiter.moe")
+    except ModuleNotFoundError as error:
+        if error.name not in ("aiter", "aiter.moe"):
+            raise
+        return None
+    entry = getattr(public, "aiter_moe", None)
+    path = getattr(public, "__file__", None)
+    if (not isinstance(path, str) or not _can_rewrite(entry, "aiter_moe", "aiter.moe")
+            or entry.__globals__ is not vars(public)):
+        return None
+    try:
+        source = Path(path).read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(source).hexdigest() != expected_digest:
+        return None
+    # A runtime rewrite can reuse the same filename and globals. Compile once
+    # without executing the module, then compare against its top-level code.
+    code = entry.__code__
+    if code not in compile(source, path, "exec", dont_inherit=True).co_consts:
+        return None
+    return public, entry, code
 
 
 @binary_kernel("26422b335edd4a7a4a12ab4f5fca9e6f2a71fd3affc4dbac49754f4f52e624fb")
@@ -58,6 +87,10 @@ class Reduction:
                 or (marlin is not None and not _can_rewrite(
                     marlin, "fused_experts_impl_marlin", aiter_module.__name__))):
             return
+        binding = _public_aiter_entry(self.policy.data["aiter_moe_sha256"])
+        if binding is None:
+            return
+        public, entry, entry_code = binding
         tree, lineno = _source(native)
         hooks = self
 
@@ -104,7 +137,12 @@ class Reduction:
         def can_defer(layer):
             method = getattr(layer, "_quant_method", None)
             expected = getattr(type(method), "_vllm_hcu_slimquant_moe_apply", None)
-            return (aiter_module.triton_moe_sum is maybe_reduce
+            # execute_aiter_moe resolves this binding on each call. Even an
+            # in-place postprocessor needs the completed output before merge.
+            return (sys.modules.get("aiter.moe") is public
+                    and getattr(public, "aiter_moe", None) is entry
+                    and entry.__code__ is entry_code
+                    and aiter_module.triton_moe_sum is maybe_reduce
                     and getattr(aiter_module, "fused_experts_impl_marlin", None) is marlin
                     and getattr(layer, "_forward_entry", None) is shared_entry
                     and expected is not None and "apply" not in vars(method)
@@ -117,6 +155,7 @@ class Reduction:
             scope = _ROUTED.get()
             source, output = input_tensor, output_tensor
             if (scope is not None and henvs.optional_custom_op_enabled()
+                    and scope.get("public_code") is entry_code
                     and can_defer(scope["layer"])  # Callbacks can install wrappers mid-forward.
                     and not kwargs and output.shape == (scope["rows"], 2048)
                     and output.dtype == torch.bfloat16 and output.is_contiguous()
@@ -158,6 +197,7 @@ class Reduction:
                     or layer.shared_experts is None or not can_defer(layer)):
                 return native(layer, hidden_states, *args, **kwargs)
             scope = {"layer": layer, "rows": rows, "device": hidden_states.device,
+                     "public_entry": entry,
                      "hidden_ptr": hidden_states.data_ptr(),
                      "config": cfg, "input": None, "deferred": False}
             token = _ROUTED.set(scope)

@@ -17,6 +17,7 @@ import torch
 
 from tests.fixtures.gfx936 import load_provider, stub_fusion_binaries
 from vllm_hcu.gfx936_fusions import model, moe
+from vllm_hcu.model_executor.layers.fused_moe.aiter_moe_dispatch import execute_aiter_moe
 from vllm_hcu.patch.import_coordinator import ExactImportCoordinator
 from vllm_hcu.patch.runtime_state import PatchRegistry, PatchStatus
 
@@ -325,7 +326,7 @@ def test_optional_reduction_import(monkeypatch, runtime, caplog, missing):
 
 
 @pytest.fixture
-def reduction_case(monkeypatch, runtime, marlin):
+def reduction_case(monkeypatch, runtime, marlin, tmp_path):
     _, _, reduction = runtime
     monkeypatch.delenv("VLLM_HCU_GFX936_FUSION_AUDIT", raising=False)
     monkeypatch.setitem(globals(), "_gfx936_moe_final_sum", None)
@@ -342,7 +343,9 @@ def reduction_case(monkeypatch, runtime, marlin):
 
     class Quant:
         def apply(self, layer, hidden_states):
-            return hidden_states, layer.aiter.triton_moe_sum(layer.partial, layer.out)
+            return hidden_states, execute_aiter_moe(
+                None, hidden_states=hidden_states, w1=layer.partial, w2=layer.out,
+                topk_weights=None, topk_ids=None)
 
         _vllm_hcu_slimquant_moe_apply = apply
 
@@ -383,8 +386,105 @@ def reduction_case(monkeypatch, runtime, marlin):
     runner.partial = torch.empty(1024, 8, 2048, dtype=torch.bfloat16)
     runner.out = torch.empty(1024, 2048, dtype=torch.bfloat16)
     policy = model.Policy("moe_reduction", model._Audit())
+    # Use the real dispatcher's dynamic lookup, with just the expert math stubbed.
+    public = ModuleType("aiter.moe")
+    public.__file__ = str(tmp_path / "moe.py")
+    public.marlin = marlin
+    source = b"def aiter_moe(w1, w2, **kwargs):\n    return marlin.triton_moe_sum(w1, w2)\n"
+    Path(public.__file__).write_bytes(source)
+    exec(compile(source, public.__file__, "exec"), vars(public))
+    monkeypatch.setitem(sys.modules, "aiter.moe", public)
+    policy.data["aiter_moe_sha256"] = hashlib.sha256(source).hexdigest()
     monkeypatch.setattr(reduction, "moe_sum_add", fused)
     return runner, calls, reduction.Reduction(policy)
+
+
+@pytest.mark.parametrize("change", ["missing", "unreadable", "modified", "proxy"])
+def test_unverified_public_entry_leaves_reduction_unmodified(monkeypatch, reduction_case, change):
+    runner, _, hooks = reduction_case
+    public = sys.modules["aiter.moe"]
+    if change == "missing":
+        monkeypatch.setitem(sys.modules, "aiter.moe", None)
+    elif change == "unreadable":
+        Path(public.__file__).unlink()
+    elif change == "modified":
+        Path(public.__file__).write_bytes(b"# unsupported version")
+    else:
+        # A source rewrite can preserve both the filename and module globals.
+        public.invoke = public.aiter_moe
+        proxy = "def aiter_moe(**kw): return invoke(**kw) + 7"
+        exec(compile(proxy, public.__file__, "exec"), vars(public))
+    forward, reducer = type(runner).forward, runner.aiter.triton_moe_sum
+    hooks.install_moe(type(runner), runner.aiter)
+    assert type(runner).forward is forward
+    assert runner.aiter.triton_moe_sum is reducer
+    assert globals()["_gfx936_moe_final_sum"] is None
+
+
+@pytest.mark.parametrize("stage", [
+    "pre", "late", "during", "temporary", "module", "code", "temporary_code",
+])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_public_aiter_postprocessing(monkeypatch, reduction_case, stage, inplace):
+    runner, calls, hooks = reduction_case
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    public = sys.modules["aiter.moe"]
+    original = public.aiter_moe
+    forward, reducer = type(runner).forward, runner.aiter.triton_moe_sum
+    observed = []
+
+    @functools.wraps(original)
+    def postprocess(**kwargs):
+        with monkeypatch.context() as delegate:
+            if stage == "temporary":
+                delegate.setattr(public, "aiter_moe", original)
+            elif stage == "temporary_code":
+                delegate.setattr(public.aiter_moe, "__code__", original.__code__)
+            output = original(**kwargs)
+        observed.append(output[0, 0].item())
+        return output.add_(7) if inplace else output + 7
+
+    partial, out = runner.partial, runner.out
+    with monkeypatch.context() as changes:
+        def wrap():
+            changes.setattr(public, "aiter_moe", postprocess)
+
+        if stage == "pre":
+            wrap()
+        hooks.install_moe(type(runner), runner.aiter)
+        if stage == "pre":
+            assert type(runner).forward is forward
+            assert runner.aiter.triton_moe_sum is reducer
+        elif stage in ("during", "temporary"):
+            changes.setattr(runner, "before_reduce", wrap)
+        elif stage == "module":
+            changes.setitem(sys.modules, "aiter.moe", SimpleNamespace(aiter_moe=postprocess))
+        elif stage in ("code", "temporary_code"):
+            # Keep the same function object, but change its implementation.
+            public.postprocess = postprocess
+            exec("def proxy(**kw): return postprocess(**kw)", vars(public))
+            original = FunctionType(original.__code__, vars(public))
+
+            def replace_code():
+                changes.setattr(public.aiter_moe, "__code__", public.proxy.__code__)
+
+            if stage == "temporary_code":
+                changes.setattr(runner, "before_reduce", replace_code)
+            else:
+                replace_code()
+        else:
+            wrap()
+        for rows in (1024, 512):
+            runner.partial, runner.out = partial[:rows], out[:rows].fill_(float("nan"))
+            assert torch.all(runner.forward(torch.ones_like(runner.out)) == 10)
+        assert calls == ["native", "native"]
+        assert observed == [2., 2.]
+
+    runner.partial, runner.out = partial, out.fill_(float("nan"))
+    if stage == "pre":
+        hooks.install_moe(type(runner), runner.aiter)
+    assert torch.all(runner.forward(torch.ones_like(out)) == 3)
+    assert calls == ["native", "native", "fused"]
 
 
 @pytest.mark.parametrize("target,scope", [
