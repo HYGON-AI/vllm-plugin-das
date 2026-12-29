@@ -483,3 +483,21 @@ Check the installed torch build honors the override before testing.
 Keep full graph capture, normal rejection sampling and the same cache policy.
 Warm up all tested tiers and inspect logs for compilation during timing.
 Treat allocation failures or a lack of cache space as failed trials.
+
+## Experimental Engram communication
+
+Use `python3 -B stage_engram_tp.py "$SRC" "$NEW_SRC"` on the pinned D
+source only. The isolated tree concatenates four key projections and one
+value projection along the row dimension for a single TP all-reduce.
+The local linear layers, rank-zero bias and subsequent normalizations are
+unchanged. Compare with the original source in a separate run. This is
+experimental and must stay out of the default path.
+
+Run `python3 -m torch.distributed.run --standalone --nproc-per-node=2 verify_engram_tp.py "$SRC"`
+and repeat with 4 processes. These tests use synthetic inputs, including
+masked positions, and the original and staged forward methods on CPU.
+The fixed-order collective distinguishes layout errors from reduction
+order sensitivity. The Gloo comparison also requires bitwise parity.
+TP2 passed both checks in the pilot, TP4 failed Gloo parity despite passing
+the fixed-order check. Retain failures. Neither CPU result qualifies the
+RCCL path. Validate on device before using this variant for benchmarks.
