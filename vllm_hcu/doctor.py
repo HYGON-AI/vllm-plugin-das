@@ -8,6 +8,7 @@ import argparse
 import importlib.metadata
 import importlib.util
 import json
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Sequence
@@ -20,6 +21,14 @@ class Diagnostic:
     check: str
     ok: bool
     detail: str
+
+
+def _display_detail(text: str) -> str:
+    # Doctor must also work when the patch package cannot be imported.
+    text = re.sub(
+        r"(?<![a-z0-9])(?:lib)?amdhip64(?:\.so)?(?![a-z0-9])", "HIP runtime", text, flags=re.I
+    )
+    return re.sub(r"(?<![a-z0-9])amd(?![a-z0-9])", "hcu", text, flags=re.I)
 
 
 def _vllm_location() -> tuple[str | None, Path | None]:
@@ -55,7 +64,7 @@ def _source_integrity_checks(vllm_root: Path) -> list[Diagnostic]:
                 Diagnostic(
                     "vllm_source_readable",
                     False,
-                    f"cannot inspect {path}: {type(exc).__name__}: {exc}",
+                    _display_detail(f"cannot inspect {path}: {type(exc).__name__}: {exc}"),
                 )
             ]
     return [
@@ -116,13 +125,12 @@ def collect_diagnostics(*, arm_platform: bool = True) -> list[Diagnostic]:
     if arm_platform:
         try:
             from vllm_hcu.patch import apply_platform_patches, patch_report
-            from vllm_hcu.patch.runtime_state import display_target
 
             apply_platform_patches()
             report = patch_report()
             patches = report.get("patches", {})
             failures = [
-                display_target(patch_id)
+                _display_detail(patch_id)
                 for patch_id, record in patches.items()
                 if isinstance(record, dict) and record.get("status") == "failed"
             ]
@@ -138,7 +146,7 @@ def collect_diagnostics(*, arm_platform: bool = True) -> list[Diagnostic]:
                 Diagnostic(
                     "platform_runtime_patches_armed",
                     False,
-                    f"{type(exc).__name__}: {exc}",
+                    _display_detail(f"{type(exc).__name__}: {exc}"),
                 )
             )
     return checks
