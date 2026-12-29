@@ -51,14 +51,14 @@ if current_platform.is_rocm() and _Version(_vllm.__version__).release[:2] == (0,
 
 # Install the plugin-owned HCU decode hook before either model is constructed.
 if current_platform.is_rocm():
-    from vllm.models.qwen4_exp.amd import model as _amd_model, mtp as _amd_mtp
+    from vllm.models.qwen4_exp.amd import model as _core_model, mtp as _core_mtp
     from .low_latency import enable_qwen4_decode_lm_head
 
-    _amd_model.enable_qwen4_exp_low_latency_gemm = enable_qwen4_decode_lm_head
-    _amd_mtp.enable_qwen4_exp_low_latency_gemm = enable_qwen4_decode_lm_head
+    _core_model.enable_qwen4_exp_low_latency_gemm = enable_qwen4_decode_lm_head
+    _core_mtp.enable_qwen4_exp_low_latency_gemm = enable_qwen4_decode_lm_head
 
     from .startup_reservation import install_startup_reservation
-    install_startup_reservation(_amd_model.Qwen4ExpForCausalLM)
+    install_startup_reservation(_core_model.Qwen4ExpForCausalLM)
 
     from .low_latency_greedy_rejection import enable as _enable_greedy_rejection
     _enable_greedy_rejection()

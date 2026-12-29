@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Deterministic expansion of native QSA top-k results on AMD.
+"""Deterministic expansion of native QSA top-k results on ROCm.
 
 Native top-k may permute its output and choose different groups tied at the
 cutoff. Use its cutoff score, retain every strictly higher score, then fill

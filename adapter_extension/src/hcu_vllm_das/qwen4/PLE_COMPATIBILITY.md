@@ -24,7 +24,7 @@ which tables use it and validate the checkpoint layout; selection alone does
 not implement packed expert decoding or a full quantization format.
 The explicit `ple_embedding_dtype="int8"` setting selects INT8 row-scaled
 storage and requires each serialized row's scale, independent of expert format.
-Row-scaled INT8 and channel-FP8 PLE loading currently require the AMD model path;
+Row-scaled INT8 and channel-FP8 PLE loading currently require the HCU model path;
 the NVIDIA loader rejects these methods before allocating the table.
 
 

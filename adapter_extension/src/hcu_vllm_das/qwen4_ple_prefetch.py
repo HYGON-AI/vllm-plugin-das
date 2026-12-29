@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Cross-layer async UVA PLE prefetch stream for Qwen4Exp AMD/HCU on vLLM 0.33.
+"""Cross-layer async UVA PLE prefetch stream for Qwen4Exp HCU on vLLM 0.33.
 
 Ported from vLLM 0.28.1 ``patch_qwen4_exp_ple_prefetch.py`` and
 ``patch_qwen4_exp_ple_cudagraph.py`` onto vLLM 0.33.0's
@@ -345,7 +345,7 @@ def _bind_model_ple_chain(model) -> tuple[object, ...]:
     return tuple(local)
 
 
-def _patch_amd_model(model_module: ModuleType) -> bool:
+def _patch_core_model(model_module: ModuleType) -> bool:
     if getattr(model_module, _MODEL_MARKER, False):
         return False
     model_cls = getattr(model_module, "Qwen4ExpModel", None)
@@ -404,7 +404,7 @@ def _patch_amd_model(model_module: ModuleType) -> bool:
     return True
 
 
-def _patch_amd_ple_layer(ple_module: ModuleType) -> bool:
+def _patch_core_ple_layer(ple_module: ModuleType) -> bool:
     if getattr(ple_module, _PLE_MARKER, False):
         return False
     ngram_cls = getattr(ple_module, "Qwen4ExpNGramEmbedding", None)
@@ -509,7 +509,7 @@ def _patch_cudagraph_wrapper(cudagraph_module: ModuleType) -> bool:
 
 
 def install() -> bool:
-    """Install Qwen4Exp AMD PLE async prefetch stream when enabled by env."""
+    """Install Qwen4Exp HCU PLE async prefetch stream when enabled by env."""
     global _INSTALLED
     _register_env_var()
     if not ple_prefetch_enabled():
@@ -518,12 +518,12 @@ def install() -> bool:
         if _INSTALLED:
             return True
         import vllm.compilation.cuda_graph as cg_mod
-        import vllm.models.qwen4_exp.amd.model as amd_model_mod
-        import vllm.models.qwen4_exp.amd.ple_layer as amd_ple_mod
+        import vllm.models.qwen4_exp.amd.model as core_model_mod
+        import vllm.models.qwen4_exp.amd.ple_layer as core_ple_mod
 
         _ensure_custom_ops_registered()
-        _patch_amd_model(amd_model_mod)
-        _patch_amd_ple_layer(amd_ple_mod)
+        _patch_core_model(core_model_mod)
+        _patch_core_ple_layer(core_ple_mod)
         _patch_cudagraph_wrapper(cg_mod)
         _INSTALLED = True
         logger.info("Installed HCU Qwen4Exp PLE async prefetch stream")
