@@ -367,3 +367,24 @@ candidate only when alternating inputs replay exactly and the median time
 decreases on both devices. The minimum relative reduction is a screen, not
 a significance test. The lookup key can cover several actual sizes. Do not
 replace an entire bucket based on a single measured size.
+
+## TP4 follow-up with device Engram
+
+Start from the isolated TP4 source with APC, stage_moe and the same runtime
+IndexPool overlay used by the control. Use separate output directories.
+
+```bash
+python3 -B stage_gate.py "$TP4" "$WORK/stable"
+python3 -B stage_n384_graph.py "$WORK/stable" "$WORK/stable_lookup"
+python3 -Bu candidate.py --src "$WORK/stable_lookup" --run "$WORK/new5" \
+ --model "$MODEL" --tokenizer "$TOKENIZER" --tp 4 --dp 1 --devices 8,9,10,11 \
+ --port 32050 --budget 512 --fraction 0.84 --draft-sample probabilistic --drafts 5 --start
+```
+
+Repeat with an independent output path, port and devices and --drafts 3.
+Run the same topology with the unchanged source and with just the gate for
+attribution. Require the plugin source, table hash and actual routing path to
+match the requested variant. The trial changes the original 48-row nearest
+lookup, which also covers other sizes. Check all relevant widths separately.
+Keep failures, memory settings and scores. Host Engram and device Engram
+runs have different memory budgets for prefix caching.

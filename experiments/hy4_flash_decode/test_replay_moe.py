@@ -76,3 +76,31 @@ class TableTests(unittest.TestCase):
         self.assertTrue(matched(obs * 3, PAIRS[0], 48))
         for bad in ([], obs[:1], obs[::-1], obs + obs[:1], obs[:1] + [(21201101, 24)]):
             self.assertFalse(matched(bad, PAIRS[0], 48))
+
+    def test_graph_stage(self):
+        import shutil
+
+        from stage_moe import REL, TABLE_SHA
+        from stage_n384_graph import stage
+
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "original"
+            dest = Path(d) / "trial"
+            folder = (src / REL).parent
+            folder.mkdir(parents=True)
+            shutil.copy(HERE / TABLE, folder / TABLE)
+            shutil.copy(HERE / "stage_moe.py", folder / "hy4_n384.py")
+            stage(src, dest)
+            out = (dest / REL).parent
+            with (out / TABLE).open() as f:
+                new = list(csv.DictReader(f))
+            with (folder / TABLE).open() as f:
+                rows = list(csv.DictReader(f))
+            changed = [r for a, r in zip(rows, new, strict=True) if a != r]
+            self.assertEqual(len(changed), 1)
+            self.assertEqual(changed[0]["token"], "48")
+            self.assertEqual(changed[0]["sol_id"], PAIRS[1])
+            self.assertIn(TABLE_SHA, (folder / "hy4_n384.py").read_text())
+            self.assertNotIn(TABLE_SHA, (out / "hy4_n384.py").read_text())
+            with self.assertRaises(ValueError):
+                stage(src, dest)
