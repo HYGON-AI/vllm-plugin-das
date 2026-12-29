@@ -42,6 +42,54 @@ def _grouped_config(default_format):
     }
 
 
+@pytest.mark.parametrize("layer", [0, 78])
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_global_linear_w8a8_obeys_core_targets_and_reload(monkeypatch, layer, scale_first):
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+
+    class ReplicatedLinear(NS):
+        pass
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    owner = _owner()
+    bridge._bind_core_loader(owner)
+    model = owner()
+    model.wk = ReplicatedLinear(weight=model.wk.weight)
+    prefix = f"model.layers.{layer}.self_attn.indexer."
+    key = prefix + "wk.weight"
+    linear = _grouped_config("int-quantized")["config_groups"]["wk"]
+    linear["targets"] = ["Linear"]
+    cfg = model.config.quantization_config = {
+        "quant_method": "compressed-tensors", "format": "int-quantized",
+        "config_groups": {"linear": linear},
+    }
+    quant = model.quant_config = CompressedTensorsConfig.from_config(cfg)
+    matrix = torch.tensor([[1, -4], [3, -8]], dtype=torch.int8)
+    others = [("lm_head.weight", torch.ones(1)), (prefix + "wq_b.weight_scale", torch.ones(2, 1)),
+              (prefix + "weights_proj.weight", torch.ones(1, 2, dtype=torch.bfloat16))]
+    for multiplier in (1, 2):
+        scale = torch.tensor([[0.25], [0.5]], dtype=torch.bfloat16) * multiplier
+        pair = [(key, matrix), (key + "_scale", scale)]
+        if scale_first:
+            pair.reverse()
+        loaded = model.load_weights(iter((pair[0], *others, pair[1])))
+        assert key + "_scale" not in loaded
+        assert all(loaded[name] is value for name, value in others)
+        torch.testing.assert_close(loaded[key], (matrix.float() * scale).bfloat16(), rtol=0, atol=0)
+
+    # Neither exact/regex ignore nor a more specific format may be swallowed
+    # by the global Linear default.
+    for pattern in (prefix + "wk", r"re:.*\.indexer\.wk$"):
+        quant.ignore = [pattern]
+        assert model.load_weights(iter(pair))[key + "_scale"] is scale
+        quant.ignore = []
+        quant.target_scheme_map[pattern] = dict(quant.target_scheme_map["Linear"], format="float-quantized")
+        assert model.load_weights(iter(pair))[key + "_scale"] is scale
+        del quant.target_scheme_map[pattern]
+
+
 @pytest.mark.parametrize("default_format", ["pack-quantized", "mixed-precision", "int-quantized"])
 @pytest.mark.parametrize("scale_first", [True, False])
 def test_grouped_packed_selection_and_bf16_reload(monkeypatch, default_format, scale_first):

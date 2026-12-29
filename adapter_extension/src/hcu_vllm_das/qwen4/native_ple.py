@@ -8,7 +8,7 @@ from hcu_adapter.infra import hcu_env, post_import
 from hcu_adapter.infra.native_namespace import bind_native
 
 
-def _needs_ple_loader(config, quant=None, prefix=""):
+def _needs_ple_loader(config, quant=None, prefix="", *, runtime=None):
     if not hcu_env.vllm_custom_ops_allowed():
         return False
     text = getattr(config, "text_config", config)
@@ -27,13 +27,33 @@ def _needs_ple_loader(config, quant=None, prefix=""):
         return False
     probe = nn.Module()
     table = f"{prefix}.ple_embedding.ngram_embedding"
+    named = False
     for index in range(text.split_ngram_parts):
         scheme = quant.get_scheme_dict(probe, layer_name=f"{table}.shard_{index}")
         weights = scheme.get("weights") if scheme else None
         if getattr(weights, "type", None) == "int" and weights.num_bits == 8:
             # ple.from_quant_config validates uniform coverage across all shards.
             return True
-    return False
+        named |= scheme is not None
+    if named or runtime is None:
+        return False
+
+    # Some exports only target Linear, yet serialize the split PLE table with
+    # row scales. Preserve explicit rules and ignores, including a single shard.
+    default = quant.target_scheme_map.get("Linear")
+    weight = default.get("weights") if default else None
+    if (getattr(weight, "type", None) != "float" or weight.num_bits != 8
+            or weight.strategy != "channel" or weight.dynamic or not weight.symmetric
+            or weight.block_structure is not None):
+        return False
+    linear = nn.Linear(1, 1, bias=False, device="meta")
+    for index in range(text.split_ngram_parts):
+        scheme = quant.get_scheme_dict(linear, layer_name=f"{table}.shard_{index}")
+        if scheme is not default or scheme.get("format") != "float-quantized":
+            return False
+    from .fp8_ple import checkpoint_has_channel_fp8_table
+
+    return checkpoint_has_channel_fp8_table(runtime, table, text.split_ngram_parts)
 
 
 def _shared_host(module):
@@ -94,9 +114,10 @@ def _bind(module):
         shared = _shared_host(module)
         text = getattr(config, "text_config", config)
         bound = constructor.bind(self, config, *args, **kwargs).arguments
-        quant = bound["vllm_config"].quant_config
+        runtime = bound["vllm_config"]
+        quant = runtime.quant_config
         parts = None
-        if _needs_ple_loader(config, quant, bound.get("prefix", "")):
+        if _needs_ple_loader(config, quant, bound.get("prefix", ""), runtime=runtime):
             parts = int(getattr(text, "split_ngram_parts", 512))
         if parts is None and shared is None:
             return native(self, config, *args, **kwargs)

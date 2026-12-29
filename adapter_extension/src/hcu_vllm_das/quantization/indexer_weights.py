@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Adapt channel INT8 checkpoint rows to Core's replicated BF16 indexer."""
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 import torch
 
-from .ct_w4a8_schema import has_channel_w4a8_group
+from .ct_w4a8_schema import has_channel_w4a8_group, schema_matches
 
 
 def bf16_indexer_weights(
     weights: Iterable[tuple[str, torch.Tensor]],
+    *,
+    selected: Callable[[str], bool] | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Join only INT8 wk pairs. Core filters other stages later in the stream."""
     pending: dict[str, torch.Tensor] = {}
@@ -19,6 +21,9 @@ def bf16_indexer_weights(
             yield name, tensor
             continue
         key = name.removesuffix("_scale")
+        if selected is not None and not selected(key.removesuffix(".weight")):
+            yield name, tensor
+            continue
         other = key if scale else key + "_scale"
         if name in pending or (not scale and other in native_scales):
             raise ValueError(f"duplicate indexer tensor {name}")
@@ -49,8 +54,15 @@ def bf16_indexer_weights(
         raise ValueError(f"unpaired INT8 indexer tensors: {sorted(pending)}")
 
 
+def _channel_w8a8(scheme, default_format):
+    return (isinstance(scheme, dict)
+            and (scheme.get("format") or default_format) == "int-quantized"
+            and not scheme.get("output_activations")
+            and schema_matches(scheme.get("weights"), scheme.get("input_activations"), weight_bits=8))
+
+
 def _bind_core_loader(owner):
-    """Keep the Core loader and post-load fusion for packed DSA checkpoints."""
+    """Keep the Core loader and post-load fusion for CT DSA checkpoints."""
     from functools import wraps
 
     from ..environment import optional_custom_ops_allowed
@@ -65,25 +77,34 @@ def _bind_core_loader(owner):
         # Top-level packed checkpoints also cover the explicit W4A16 reader.
         # Mixed checkpoints declare their packed experts in config_groups.
         if (isinstance(cfg, dict) and cfg.get("quant_method") == "compressed-tensors"
-                and optional_custom_ops_allowed()
-                and (cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg))
-                and _uses_bf16_indexer(self)):
-            weights = bf16_indexer_weights(weights)
+                and optional_custom_ops_allowed()):
+            packed = cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg)
+            quant = getattr(self, "quant_config", None)
+            linear = getattr(quant, "target_scheme_map", {}).get("Linear")
+            if packed or _channel_w8a8(linear, cfg.get("format")):
+                wk = _bf16_indexer(self)
+                if wk is not None:
+                    # Core resolves ignore and exact/regex targets before the
+                    # Linear default. Match the original checkpoint path.
+                    def selected(name):
+                        return _channel_w8a8(quant.get_scheme_dict(wk, name), cfg.get("format"))
+
+                    weights = bf16_indexer_weights(weights, selected=None if packed else selected)
         return original(self, weights)
 
     load_weights._hcu_indexer_int8 = True
     owner.load_weights = load_weights
 
 
-def _uses_bf16_indexer(model):
+def _bf16_indexer(model):
     """Defer to Core if any local indexer already owns a scale or non-BF16 weight."""
-    found = False
+    found = None
     for name, layer in model.named_modules():
         if name.endswith(".indexer.wk"):
             if (getattr(layer, "weight_scale", None) is not None
                     or getattr(getattr(layer, "weight", None), "dtype", None) != torch.bfloat16):
-                return False
-            found = True
+                return None
+            found = layer
     return found
 
 
