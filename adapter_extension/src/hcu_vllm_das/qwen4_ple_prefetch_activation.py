@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Discover HCU Qwen4Exp AMD PLE async prefetch stream extension for vLLM 0.33."""
+"""Discover HCU Qwen4Exp PLE async prefetch stream extension for vLLM 0.33."""
 
 from __future__ import annotations
 

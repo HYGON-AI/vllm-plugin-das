@@ -14,17 +14,17 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.model_loader.reload import finalize_layerwise_reload, initialize_layerwise_reload, record_metadata_for_reloading
 from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
-from vllm.models.qwen4_exp.amd import ple_layer as amd_ple_layer
+from vllm.models.qwen4_exp.amd import ple_layer as core_ple_layer
 from vllm.models.qwen4_exp.nvidia.ngram_embedding import Qwen4ExpPLEEmbeddingMethod, Qwen4ExpPLEFp8EmbeddingMethod, Qwen4ExpPLEPinnedHostEmbedding, Qwen4ExpPLEUnquantizedEmbeddingMethod
 from vllm.platforms import current_platform
 from hcu_vllm_das.qwen4.ple_nvidia import HcuQwen4NGramEmbedding as Qwen4ExpNGramEmbedding
-from hcu_vllm_das.qwen4.ple_amd import HcuQwen4NGramEmbedding as AmdNGramEmbedding
+from hcu_vllm_das.qwen4.ple_amd import HcuQwen4NGramEmbedding as CoreNGramEmbedding
 from hcu_vllm_das.qwen4.ple import from_quant_config
 
 @pytest.fixture(autouse=True)
 def plugin_ple_overrides(monkeypatch):
     monkeypatch.setattr(Qwen4ExpPLEEmbeddingMethod, "from_quant_config", staticmethod(from_quant_config))
-    monkeypatch.setattr(amd_ple_layer, "Qwen4ExpNGramEmbedding", AmdNGramEmbedding)
+    monkeypatch.setattr(core_ple_layer, "Qwen4ExpNGramEmbedding", CoreNGramEmbedding)
 
 
 def _host_reload_config(path):
@@ -78,7 +78,7 @@ def _make_host_reload_module(backend: str, vocab_base: int, parts: int):
     )
     with torch.device(current_platform.device_type):
         if backend == "hcu":
-            module = amd_ple_layer.Qwen4ExpNGramEmbedding(
+            module = core_ple_layer.Qwen4ExpNGramEmbedding(
                 **kwargs, layer_name="host_reload_test"
             )
         else:
@@ -429,7 +429,7 @@ def test_hcu_per_row_reload_discards_empty_shards_before_buffering(tmp_path):
             vocab_size=64,
         )
         with torch.device("cpu"):
-            module = amd_ple_layer.Qwen4ExpNGramEmbedding(
+            module = core_ple_layer.Qwen4ExpNGramEmbedding(
                 config,
                 embedding_dim=6,
                 ple_dense_layer_id=0,
@@ -529,7 +529,7 @@ def test_hcu_per_row_ple_streams_scales_and_replays(
         ),
         torch.device("cuda:0"),
     ):
-        module = amd_ple_layer.Qwen4ExpNGramEmbedding(
+        module = core_ple_layer.Qwen4ExpNGramEmbedding(
             config,
             embedding_dim=6,
             ple_dense_layer_id=0,

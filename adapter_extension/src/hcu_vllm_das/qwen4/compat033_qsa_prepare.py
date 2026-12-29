@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused QSA prepare kernel for the AMD Qwen4Exp path.
+"""Fused QSA prepare kernel for the HCU Qwen4Exp path.
 
 Started as a copy of the NVIDIA kernel (`nvidia/ops/qsa_prepare.py`) and is
 kept separate so either vendor can change its own copy without re-validating
