@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import functools
 import logging
+from types import FunctionType
 
 from .environment import qwen4_silu_xblock_enabled
 
@@ -41,7 +42,11 @@ def _cap_winner(tuner):
     ):
         return
 
-    with tuner.lock:
+    # Opportunistic only. Re-entry while the tuner owns its non-recursive
+    # lock must not wait for this same compilation to finish.
+    if not tuner.lock.acquire(blocking=False):
+        return
+    try:
         if len(tuner.launchers) != 1:
             return
         winner = tuner.launchers[0].config
@@ -66,6 +71,8 @@ def _cap_winner(tuner):
         except BaseException:
             tuner.compile_results, tuner.launchers = results, launchers
             raise
+    finally:
+        tuner.lock.release()
     logger.info(
         "Qwen4 backbone SiLU: %s XBLOCK=%d -> %d, warps=%d stages=%d "
         "waves_per_eu=%s source=%s",
@@ -74,13 +81,23 @@ def _cap_winner(tuner):
     )
 
 
-def _after_selection(method):
+def _after_selection(cls, methods, name):
+    method = methods[name]
+
     @functools.wraps(method)
-    def wrapped(tuner, *args, **kwargs):
-        result = method(tuner, *args, **kwargs)
+    def wrapped(self, *args, **kwargs):
+        result = method(self, *args, **kwargs)
+        if name == "precompile" and (args[0] if args else kwargs.get("warm_cache_only")):
+            return result
         # Never suppress an error from Inductor's own compilation or tuning.
         try:
-            _cap_winner(tuner)
+            # A later decorator may delegate to this wrapper but own the
+            # selected launcher. Respect class and per-instance replacements.
+            if type(self) is cls and all(
+                vars(cls).get(key) is expected and key not in vars(self)
+                for key, expected in methods.items()
+            ):
+                _cap_winner(self)
         except Exception:
             logger.warning("Cannot cap Qwen4 backbone SiLU; keeping the tuned launcher",
                            exc_info=True)
@@ -96,13 +113,25 @@ def _install(heuristics):
     # wait for stock autotuning to finish instead of guessing a winner.
     hooks = ("precompile", "autotune_to_one_config")
     required = hooks + ("_ensure_kernel_loaded", "_precompile_config", "_make_launchers")
-    if not all(callable(getattr(cls, name, None)) for name in required):
+    namespace = vars(cls) if isinstance(cls, type) else {}
+    methods = {name: namespace.get(name) for name in required}
+    if all(getattr(methods[name], "_qwen4_silu_xblock", False) for name in hooks):
+        return
+    # Inspect raw declarations. Do not replace descriptors, wrap an existing
+    # proxy, or unwrap a decorator to reach its original implementation.
+    if not all(
+        isinstance(method, FunctionType)
+        and not hasattr(method, "__wrapped__")
+        and method.__module__ == cls.__module__
+        and method.__code__.co_qualname == f"{cls.__qualname__}.{name}"
+        for name, method in methods.items()
+    ):
         logger.warning("Qwen4 SiLU cap disabled: incompatible Inductor runtime")
         return
     for name in hooks:
-        method = getattr(cls, name)
-        if not getattr(method, "_qwen4_silu_xblock", False):
-            setattr(cls, name, _after_selection(method))
+        methods[name] = _after_selection(cls, methods, name)
+    for name in hooks:
+        setattr(cls, name, methods[name])
 
 
 def install_qwen4_silu_xblock(vllm_config, device):

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only contract tests for the Qwen4 DMTP Inductor policy."""
+import functools
 import sys
 from threading import Lock
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 from hcu_vllm_das import qwen4_silu_xblock as silu
@@ -12,7 +14,7 @@ def _cfg(block):
     return NS(kwargs={"XBLOCK": block, "waves_per_eu": 2}, num_warps=4, num_stages=1)
 
 
-def _runtime(*blocks):
+def _runtime(*blocks, install=True):
     class Tuner:
         def __init__(self):
             self.inductor_meta = {"kernel_name": "triton_poi_fused_mul_silu_slice_0"}
@@ -28,15 +30,20 @@ def _runtime(*blocks):
             self.compile_results = [NS(config=_cfg(b)) for b in blocks]
             self.launchers = []
             self.reloaded = self.saved = None
+            self.fail_at = None
 
         def _ensure_kernel_loaded(self):
             self.reloaded = True
 
         def _precompile_config(self, cfg):
             assert self.reloaded
+            if self.fail_at == "compile":
+                raise RuntimeError("compile")
             return NS(config=cfg)
 
         def _make_launchers(self):
+            if self.fail_at == "launcher" and self.reloaded:
+                raise RuntimeError("capped launcher")
             self.launchers = [NS(config=c.config) for c in self.compile_results]
 
         def precompile(self, warm_cache_only=False):
@@ -49,7 +56,8 @@ def _runtime(*blocks):
             self.launchers = [self.launchers[winner]]
             self.compile_results = [self.compile_results[winner]]
 
-    silu._install(NS(CachingAutotuner=Tuner))
+    if install:
+        silu._install(NS(CachingAutotuner=Tuner))
     return Tuner()
 
 
@@ -111,17 +119,79 @@ def test_scope_and_repeated_install():
     assert not t.reloaded
 
 
-def test_restore_winner_if_recompilation_fails():
+def test_warm_only_preserves_existing_launcher_and_keyword_self():
     t = _runtime(8192)
-    original = t.compile_results
+    t._make_launchers()
+    original = t.launchers
+    assert type(t).precompile(self=t, warm_cache_only=True) == 42
+    assert t.precompile(True) == 42
+    assert t.launchers is original and not t.reloaded
+    assert type(t).precompile(self=t) == 42
+    assert t.launchers[0].config.kwargs["XBLOCK"] == 1024
 
-    def fail(cfg):
-        raise RuntimeError("compile")
 
-    t._precompile_config = fail
+def test_nested_selection_does_not_reacquire_owned_lock():
+    t = _runtime(512, 8192)
     t.precompile()
-    assert t.compile_results is original
-    assert t.launchers[0].config is original[0].config
+    # A real blocking acquisition would hang this test on regression.
+    t.lock = Mock()
+    t.lock.acquire.return_value = False
+    t.autotune_to_one_config(1)
+    t.lock.acquire.assert_called_once_with(blocking=False)
+    t.lock.release.assert_not_called()
+    assert not t.reloaded and t.launchers[0].config is t.saved
+
+
+@pytest.mark.parametrize("kind", ["decorator", "plain", "descriptor"])
+def test_foreign_method_prevents_partial_install(kind):
+    cls = type(_runtime(8192, install=False))
+    original = cls.precompile
+
+    def proxy(self, *args, **kwargs):
+        return original(self, *args, **kwargs)
+
+    if kind == "decorator":
+        cls.precompile = functools.wraps(original)(proxy)
+    elif kind == "plain":
+        cls.precompile = proxy
+    else:
+        cls._make_launchers = staticmethod(cls._make_launchers)
+    before = (cls.precompile, cls.autotune_to_one_config)
+    silu._install(NS(CachingAutotuner=cls))
+    assert (cls.precompile, cls.autotune_to_one_config) == before
+
+
+def test_later_decorator_keeps_its_returned_and_cached_launcher():
+    t = _runtime(8192)
+    cls = type(t)
+    installed = cls.precompile
+
+    @functools.wraps(installed)
+    def proxy(self, *, token):
+        assert token == 7
+        installed(self)
+        self._cached_launcher = self.launchers[0]
+        return self._cached_launcher
+
+    cls.precompile = proxy
+    silu._install(NS(CachingAutotuner=cls))
+    result = t.precompile(token=7)
+    assert result is t._cached_launcher is t.launchers[0]
+    assert result.config.kwargs["XBLOCK"] == 8192 and not t.reloaded
+
+
+def test_later_instance_helper_owns_dispatch():
+    t = _runtime(8192)
+    make = t._make_launchers
+    calls = []
+
+    def custom():
+        calls.append(1)
+        make()
+
+    t._make_launchers = custom
+    assert t.precompile() == 42
+    assert calls == [1] and not t.reloaded
 
 
 @pytest.mark.parametrize("key", ["coordinate_descent_tuning", "combo_tuning_groups"])
@@ -150,19 +220,14 @@ def test_private_api_change_does_not_break_native_precompile():
     assert t.launchers[0].config.kwargs["XBLOCK"] == 8192
 
 
-def test_launcher_failure_restores_native_state():
+@pytest.mark.parametrize("failure", ["compile", "launcher"])
+def test_cap_failure_restores_native_state(failure):
     t = _runtime(8192)
     results = t.compile_results
     cached = t._cached_launcher = object()
-    make = t._make_launchers
-
-    def fail_capped():
-        if t.compile_results is not results:
-            raise RuntimeError("capped launcher")
-        make()
-
-    t._make_launchers = fail_capped
+    t.fail_at = failure
     assert t.precompile() == 42
+    assert t.reloaded and not t.lock.locked()
     assert t.compile_results is results
     assert t.launchers[0].config is results[0].config
     assert t._cached_launcher is cached
