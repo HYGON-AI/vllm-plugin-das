@@ -261,6 +261,8 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
 
     @functools.wraps(function)
     def wrapped(*args: Any, **kwargs: Any):
+        # Internal metadata must never enter the vendor signature.
+        page_map = kwargs.pop("_prefill_page_map", None)
         # Core expands layer-global scales to [batch, kv_heads]. The vendor
         # paged-attention ABI requires one FP32 value, including for 64-token
         # pages used by decode/MTP. Collapse only genuine scalar broadcasts:
@@ -443,7 +445,9 @@ def _with_kv_cache_layout(function: Callable[..., Any], name: str):
         for parameter in signature.parameters.values():
             if parameter.kind is inspect.Parameter.VAR_KEYWORD:
                 arguments.update(arguments.pop(parameter.name, {}))
-        return run_paged_attention(function, arguments)
+        if page_map is None:
+            return run_paged_attention(function, arguments)
+        return run_paged_attention(function, arguments, page_map=page_map)
 
     return wrapped
 
@@ -476,7 +480,35 @@ def _uses_direct_paged_attention(arguments: dict[str, Any]) -> bool:
     )
 
 
-def _gather_prefill_pages(arguments: dict[str, Any]) -> dict[str, Any] | None:
+class PrefillPageMap:
+    """One 128-token page mapping per attention metadata instance, never K/V."""
+
+    def __init__(self) -> None:
+        self.mapping: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def get(
+        self, table: torch.Tensor, lengths: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.mapping is None:
+            # Build on first use so decode never synchronizes with the host.
+            # Ignore stale IDs in the unused suffix of each block-table row.
+            host_table = table.cpu()
+            pages = (lengths.cpu().long() + 127) // 128
+            used = torch.arange(table.shape[1], device="cpu") < pages[:, None]
+            ids = host_table[used].long()
+            remapped = torch.zeros_like(host_table, memory_format=torch.contiguous_format)
+            if ids.numel():
+                unique, inverse = torch.unique(ids, return_inverse=True)
+                remapped[used] = inverse.to(table.dtype)
+            else:
+                unique = ids
+            self.mapping = (unique.to(table.device), remapped.to(table.device))
+        return self.mapping
+
+
+def _gather_prefill_pages(
+    arguments: dict[str, Any], page_map: PrefillPageMap | None = None,
+) -> dict[str, Any] | None:
     """Materialize the active 128-token pages for the vendor prefill ABI.
 
     The gfx946 prefix-prefill kernel requires physically contiguous Q/K/V. A
@@ -500,16 +532,21 @@ def _gather_prefill_pages(arguments: dict[str, Any]) -> dict[str, Any] | None:
     max_q = arguments.get("max_seqlen_q")
     if max_q is None or int(max_q) <= 16:
         return None
-    # Only the leading ceil(seqused_k / page) table entries are real; the rest
-    # may hold stale page IDs that must not be pulled into the copy.
-    per_row = (seqused.long() + page - 1) // page
-    used = torch.arange(table.shape[1], device=table.device) < per_row[:, None]
-    ids = table.long()[used]
-    if ids.numel() == 0:
-        return None
-    unique, inverse = torch.unique(ids, return_inverse=True)
-    remapped = torch.zeros_like(table)
-    remapped[used] = inverse.to(table.dtype)
+    if page_map is None:
+        # Only the leading ceil(seqused_k / page) table entries are real; the rest
+        # may hold stale page IDs that must not be pulled into the copy.
+        per_row = (seqused.long() + page - 1) // page
+        used = torch.arange(table.shape[1], device=table.device) < per_row[:, None]
+        ids = table.long()[used]
+        if ids.numel() == 0:
+            return None
+        unique, inverse = torch.unique(ids, return_inverse=True)
+        remapped = torch.zeros_like(table)
+        remapped[used] = inverse.to(table.dtype)
+    else:
+        unique, remapped = page_map.get(table, seqused)
+        if unique.numel() == 0:
+            return None
     prepared = dict(arguments)
     prepared.update(
         q=q.contiguous(),
@@ -736,7 +773,8 @@ def requires_e4m3_stride_aware_paged_attention(
 
 
 def run_paged_attention(
-    vendor: Callable[..., Any], kwargs: dict[str, Any]
+    vendor: Callable[..., Any], kwargs: dict[str, Any],
+    *, page_map: PrefillPageMap | None = None,
 ) -> Any:
     """Adapt decode and MTP calls to the contiguous vendor PA ABI."""
     key_cache = kwargs.get("k")
@@ -763,7 +801,7 @@ def run_paged_attention(
                 return _run_gathered_paged_attention_with_lse(vendor, kwargs)
     # Match the vendor's 64-token direct-PA admission, including uniform MTP.
     if not _uses_direct_paged_attention(kwargs):
-        prefill = _gather_prefill_pages(kwargs)
+        prefill = _gather_prefill_pages(kwargs, page_map)
         if prefill is not None:
             return vendor(**prefill)
         return vendor(**kwargs)

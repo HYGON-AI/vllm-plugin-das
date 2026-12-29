@@ -220,7 +220,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
         self._vl_mlp = None
         config = get_current_vllm_config_or_none()
         policy = get_hcu_config(config)
-        if policy.qwen3_vl_mlp:
+        self._phase_gemm = policy.qwen3_vl_phase_gemm
+        if policy.qwen3_vl_mlp and not self._phase_gemm:
             from . import qwen3_vl_mlp
 
             if qwen3_vl_mlp.enabled():
@@ -285,6 +286,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
     ) -> torch.Tensor:
         if envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda_alike():
             return linear_batch_invariant(x, layer.weight, bias)
+        if self._phase_gemm and not henvs.VLLM_USE_NN:
+            from vllm_hcu.model_executor.layers.qwen3_vl_phase import eligible, project
+
+            if eligible(layer.weight):
+                return project(x, layer.weight, bias)
         if self._bolt_gemm is not None:
             weight = layer.weight.t() if henvs.VLLM_USE_NN else layer.weight
             return self._bolt_gemm(layer, x, weight, bias)

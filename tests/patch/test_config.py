@@ -61,6 +61,7 @@ def test_dict_vllm_config_uses_canonical_storage_path() -> None:
                 "vision_rope": None,
                 "vision_bias": None,
                 "qwen3_vl_mlp": None,
+                "qwen3_vl_phase_gemm": False,
                 "glm53_kda_cp_head_shard": None,
                 "glm53_pcp_mtp_sync": None,
                 "dp_int8_allgather": False,

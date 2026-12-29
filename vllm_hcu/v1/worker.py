@@ -24,6 +24,7 @@ logger = init_logger(__name__)
 runner_logger = init_logger("vllm.hcu.runner")
 
 if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 
@@ -125,39 +126,43 @@ class HcuGPUWorker(Worker):
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         """Load the model, then require every enabled patch chain to be live."""
 
-        super().load_model(load_dummy_weights=load_dummy_weights)
-        from vllm_hcu.patch.worker import validate_worker_patches
-        model_runner = getattr(self, "model_runner", None)
-        if not load_dummy_weights and os.getenv("VLLM_HCU_SHAOBO_QWEN35_FP8") == "1":
-            from vllm_hcu.model_executor.layers.shaobo_qwen35.binding import bind_runner
+        try:
+            super().load_model(load_dummy_weights=load_dummy_weights)
+            from vllm_hcu.patch.worker import validate_worker_patches
+            model_runner = getattr(self, "model_runner", None)
+            if not load_dummy_weights and os.getenv("VLLM_HCU_SHAOBO_QWEN35_FP8") == "1":
+                from vllm_hcu.model_executor.layers.shaobo_qwen35.binding import bind_runner
 
-            bind_runner(model_runner)
-        from vllm_hcu.model_executor.layers.kimi_k3_mixed_precision import record_kimi_kda_offload_ownership
-        record_kimi_kda_offload_ownership(getattr(model_runner, "model", None))
-        get_draft_model = getattr(model_runner, "get_draft_model", None)
-        if callable(get_draft_model):
-            record_kimi_kda_offload_ownership(get_draft_model())
-        if os.environ.get("VLLM_KIMI_KDA_PREFILL_BACKEND", "legacy").lower() == "boltops":
-            from vllm_hcu.model_executor.layers.kimi_k3_kda import validate_loaded_kda_model
+                bind_runner(model_runner)
+            from vllm_hcu.model_executor.layers.kimi_k3_mixed_precision import record_kimi_kda_offload_ownership
+            record_kimi_kda_offload_ownership(getattr(model_runner, "model", None))
+            get_draft_model = getattr(model_runner, "get_draft_model", None)
+            if callable(get_draft_model):
+                record_kimi_kda_offload_ownership(get_draft_model())
+            if os.environ.get("VLLM_KIMI_KDA_PREFILL_BACKEND", "legacy").lower() == "boltops":
+                from vllm_hcu.model_executor.layers.kimi_k3_kda import validate_loaded_kda_model
 
-            validate_loaded_kda_model(getattr(model_runner, "model", None))
-        num_compressor_weights = getattr(
-            model_runner, "_vllm_hcu_num_compressor_weights", 0
-        )
-        if num_compressor_weights:
-            runner_logger.info(
-                "DeepSeek V4 compressor NT weights bound: %d layers",
-                num_compressor_weights,
+                validate_loaded_kda_model(getattr(model_runner, "model", None))
+            num_compressor_weights = getattr(
+                model_runner, "_vllm_hcu_num_compressor_weights", 0
             )
+            if num_compressor_weights:
+                runner_logger.info(
+                    "DeepSeek V4 compressor NT weights bound: %d layers",
+                    num_compressor_weights,
+                )
 
-        num_router_gates = getattr(
-            model_runner, "_vllm_hcu_num_router_gates", 0
-        )
-        if num_router_gates:
-            runner_logger.info(
-                "GLM5Next FP32 router GEMV bound to %d layers", num_router_gates
+            num_router_gates = getattr(
+                model_runner, "_vllm_hcu_num_router_gates", 0
             )
-        validate_worker_patches(require_applied=True)
+            if num_router_gates:
+                runner_logger.info(
+                    "GLM5Next FP32 router GEMV bound to %d layers", num_router_gates
+                )
+            validate_worker_patches(require_applied=True)
+        except BaseException:
+            self._release_phase_tables()
+            raise
 
     def reload_weights(self, *args, **kwargs) -> None:
         super().reload_weights(*args, **kwargs)
@@ -235,15 +240,33 @@ class HcuGPUWorker(Worker):
 
             refresh_glm53_router_gates(self.model_runner.model)
 
-    def compile_or_warm_up_model(self):
-        if self.use_v2_model_runner:
-            from vllm_hcu.v1.hcu_model_runner_v2 import sampler_warmup_scope
+    def determine_available_memory(self) -> int:
+        try:
+            return super().determine_available_memory()
+        except BaseException:
+            self._release_phase_tables()
+            raise
 
-            scope = sampler_warmup_scope()
-        else:
-            scope = nullcontext()
-        with scope:
-            return self._compile_or_warm_up_model()
+    def initialize_from_config(self, kv_cache_config: "KVCacheConfig") -> None:
+        try:
+            super().initialize_from_config(kv_cache_config)
+        except BaseException:
+            self._release_phase_tables()
+            raise
+
+    def compile_or_warm_up_model(self):
+        try:
+            if self.use_v2_model_runner:
+                from vllm_hcu.v1.hcu_model_runner_v2 import sampler_warmup_scope
+
+                scope = sampler_warmup_scope()
+            else:
+                scope = nullcontext()
+            with scope:
+                return self._compile_or_warm_up_model()
+        except BaseException:
+            self._release_phase_tables()
+            raise
 
     def _compile_or_warm_up_model(self):
         if (
@@ -259,7 +282,27 @@ class HcuGPUWorker(Worker):
                 return super().compile_or_warm_up_model()
         return super().compile_or_warm_up_model()
 
+    def _release_phase_tables(self) -> None:
+        cleanup = getattr(self, "_phase_cleanup", None)
+        if cleanup is not None:
+            self._phase_cleanup = None
+            cleanup()
+
+    def shutdown(self):
+        try:
+            return super().shutdown()
+        finally:
+            self._release_phase_tables()
+
     def init_device(self):
+        try:
+            return self._init_hcu_device()
+        except BaseException:
+            # Failed construction may never reach Worker.shutdown().
+            self._release_phase_tables()
+            raise
+
+    def _init_hcu_device(self):
         if self.device_config.device_type == "cuda":
             # This env var set by Ray causes exceptions with graph building.
             os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
@@ -298,6 +341,14 @@ class HcuGPUWorker(Worker):
             torch.accelerator.set_device_index(self.device)
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
+            from vllm_hcu.patch.config import get_hcu_config
+
+            if get_hcu_config(self.vllm_config).qwen3_vl_phase_gemm:
+                from vllm_hcu.gemm_tuning.launcher import prepare_qwen3_vl
+
+                self._phase_cleanup = prepare_qwen3_vl(
+                    self.vllm_config, self.device, owner=self
+                )
 
             # Initialize the distributed environment BEFORE taking
             # memory snapshot
