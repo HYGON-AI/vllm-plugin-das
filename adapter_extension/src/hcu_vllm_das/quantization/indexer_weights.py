@@ -70,12 +70,18 @@ def _uses_bf16_indexer(model):
 
 
 def install():
-    """Both the backbone and standalone MTP reader own an independent weight stream."""
+    """Join pairs on each Core reader before it splits the stream by child."""
     from hcu_adapter.infra import post_import
 
     from ..environment import optional_custom_ops_allowed
 
     if optional_custom_ops_allowed():
+        # Explicit packed GLM FlashMLA can select Core's generic DSA reader.
+        # It shares a base with V32. Leave the base and unrelated models alone.
+        post_import.on_module_loaded(
+            "vllm.model_executor.models.deepseek_v2",
+            lambda module: _bind_core_loader(module.GlmMoeDsaForCausalLM),
+        )
         post_import.on_module_loaded(
             "vllm.models.deepseek_v32.amd.model",
             # Join before AutoWeightsLoader groups by child module. An intervening

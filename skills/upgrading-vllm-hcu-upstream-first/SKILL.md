@@ -58,7 +58,12 @@ the master switch, default graph and long prompts on the installed packages.
 - For a BF16 Core indexer without a native scale, verify the INT8 row pairs
   before grouping by child. Exercise scale-first, weight-first, intervening
   modules and reload. Compare dequantized values against a high precision
-  reference using real shards.
+  reference using real shards. Check each registered reader separately.
+  Explicit packed GLM FlashMLA can select Core's generic
+  `GlmMoeDsaForCausalLM` even when the platform V3.2 reader passes. Verify
+  both and the standalone MTP reader with
+  `python -m pytest -q tests/vllm036/test_indexer_weights_cpu.py`. Preserve
+  the original stream when custom ops are disabled or Core owns the scale.
 - Report loading, first forward, graph capture, generation and MTP acceptance
   separately. A completed weight load alone does not qualify a topology.
 
