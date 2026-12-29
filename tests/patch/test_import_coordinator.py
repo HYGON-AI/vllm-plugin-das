@@ -627,4 +627,31 @@ def test_report_preserves_registered_keys_and_formats_failure() -> None:
         registry.mark_failed(key, RuntimeError(f"failed {key}"))
     patches = registry.report()["patches"]
     assert set(patches) == {original, label}
-    assert patches[original]["failure_reason"] == f"RuntimeError: failed {label}"
+    reason = patches[original]["failure_reason"]
+    assert "[redacted]" in reason and original not in reason and label not in reason
+    assert patches[label]["failure_reason"] == f"RuntimeError: failed {label}"
+
+
+def test_conflicts_and_retries_distinguish_hidden_targets():
+    registry = PatchRegistry()
+    keys = ("models.amd.layer", "models.AMD.layer", "models.hcu.layer")
+    registry.declare("probe", keys[0])
+    for key in keys[1:]:
+        with pytest.raises(ValueError) as conflict:
+            registry.declare("probe", key)
+        previous, attempted = str(conflict.value).split("already bound to ")[1].split(", not ")
+        assert previous != attempted
+        assert keys[0] not in previous and keys[1] not in attempted
+        assert (keys[2] in attempted) == (key == keys[2])
+
+    messages = set()
+    for key in keys:
+        registry.declare(key, "models.backend")
+        registry.mark_failed(key, RuntimeError("same cause"))
+        with pytest.raises(LatchedPatchError) as retry:
+            registry.begin(key)
+        message = str(retry.value)
+        assert keys[0] not in message and keys[1] not in message
+        assert (keys[2] in message) == (key == keys[2])
+        messages.add(message)
+    assert len(messages) == len(keys)
