@@ -1,6 +1,4 @@
 {
-  "hcu_vllm_das/models/hy_v4_flash/attention.py": "27ae4db574cd878ec87774ad5f347abb2f9d19e1a131e8b7b9aabab5e0392684",
-  "hcu_vllm_das/models/hy_v4_flash/flash_gate_quant.py": "9ca1317563cfdcca911eaf7f4b7321d0936fa626b18434ac486128ddd563c808",
   "hcu_vllm_das/models/hy_v4_flash/ihc_cross.py": "6436fd7a8ceabce5d5d40d0c85103242609bd3130758c9214cb633845903d223",
   "hcu_vllm_das/models/hy_v4_flash/ihc_pre_norm_gfx938.py": "4a77f6275a1cadf22895fccfe63838ade603bb20035b9401b254b9ec11c9a6ec",
   "hcu_vllm_das/models/hy_v4_flash/model.py": "a0c04fa2f9e2496a8f8de475cef5922a9e12fc853ac6b81903eb2dc85f84e386"

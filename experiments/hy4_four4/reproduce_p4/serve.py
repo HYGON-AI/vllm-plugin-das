@@ -159,7 +159,7 @@ def materialize(args):
         table=HERE/'data'/('qv81.csv' if args.variant=='mix81' else 'qv89.csv')
     if args.variant=='fit24':
         env[prefix+'IHC_CROSS']='1'
-        env['HCU_FLASH_P_GATE_QUANT']='1'
+        env['HCU_FLASH_P_GATE_QUANT']='0'
         table=HERE/'data/qv_fit24.csv'
     expected = {'qv_fit24.csv':'f4ab3458d8dff17a6b1f5b86cebd03755200bad943ed5123f778e58f9f37ab30',
                 'qv81.csv':'75a126d5ebe99d5f5b649450ec2ea2429fd4fe9ace9ee20dc3ec5c2e2bb728a4',
