@@ -355,6 +355,9 @@ def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant, has_linear)
     (("gate_proj", "up_proj", "down_proj"), "regex-ignore"),
     (("gate_proj", "up_proj", "down_proj"), "mixed"),
     (("gate_proj", "up_proj", "down_proj"), "fused"),
+    (("gate_proj", "up_proj", "down_proj"), "single-target"),
+    (("gate_proj", "up_proj", "down_proj"), "single-ignore"),
+    (("gate_proj", "up_proj", "down_proj"), "other-shard"),
     (("gate_proj", "up_proj", "down_proj"), "other-layer"),
     (("w1", "w3", "w2"), "regex"),
     (("w1", "w3", "w2"), "ignore"),
@@ -385,6 +388,13 @@ def test_single_mtp_decoder_preserves_stacked_rules(monkeypatch, projections, ru
         targets[prefix + ".down_proj"] = native
     elif rule == "fused":
         targets[prefix + ".gate_proj"] = targets[prefix + ".up_proj"] = native
+    elif rule == "single-target":
+        targets[prefix + ".gate_proj"] = native
+    elif rule == "single-ignore":
+        quant.ignore = [r"re:^model\.layers\.78\.mlp\.experts\.up_proj$"]
+    elif rule == "other-shard":
+        targets["model.layers.77.mlp.experts.gate_proj"] = native
+        quant.ignore = ["model.layers.77.mlp.experts.up_proj"]
     elif rule == "other-layer":
         targets["model.layers.77.mlp.experts.gate_up_proj"] = native
     elif rule == "regex":
@@ -398,7 +408,7 @@ def test_single_mtp_decoder_preserves_stacked_rules(monkeypatch, projections, ru
     # its decision with the decoder alias.
     monkeypatch.setattr(provider.CompressedTensorsConfig, "get_quant_method", lambda *args: "core")
     monkeypatch.setattr(provider, "channel_moe_method", lambda *args: "alias")
-    expected = "alias" if rule == "other-layer" else "core"
+    expected = "alias" if rule in ("other-layer", "other-shard") else "core"
     assert quant.get_quant_method(layer, prefix) == expected
 
 

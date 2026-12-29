@@ -235,8 +235,15 @@ class ChannelW4A8Config(CompressedTensorsConfig):
         gate_up = {("gate_proj", "up_proj"): "gate_up_proj", ("w1", "w3"): "w13"}.get(
             projections[:2])
         stacked = (gate_up, projections[2]) if gate_up else projections
-        if any(has_native_rule(f"{prefix}.{proj}") for proj in stacked if proj is not None):
-            return None
+        for proj in stacked:
+            if proj is None:
+                continue
+            # A lone shard target is invisible to Core's all-shards match.
+            # Defer a partial ignore too, before probing the fused name can
+            # raise for a lookup Core may skip after matching Linear.
+            shards = self.packed_modules_mapping.get(proj, ())
+            if any(has_native_rule(f"{prefix}.{name}") for name in (*shards, proj)):
+                return None
         return first
 
     def _require_uniform_experts(self, layer, prefix, projections, scheme, kind):

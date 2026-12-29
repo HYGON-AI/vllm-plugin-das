@@ -57,8 +57,10 @@ the master switch, default graph and long prompts on the installed packages.
   unnumbered stacked names as well as numbered expert paths. For
   `gate_up_proj` and `down_proj`, `w13` and `w2`, or the original projection
   names, defer any explicit target or ignore to Core before using an alias.
-  Test fused mappings, partial matches and unrelated layers with and without
-  a global `Linear` rule. Check method
+  Check every shard in Core's packed mapping before the fused name. A single
+  gate target or up ignore must leave the choice (including any error) to Core.
+  Use an unrelated layer as a negative control, with and without a global
+  `Linear` rule. Check method
   selection with `python -m pytest -q tests/vllm036/test_channel_w4a8.py -k single_mtp_decoder`.
 - For a BF16 Core indexer without a native scale, verify the INT8 row pairs
   before grouping by child. Exercise scale-first, weight-first, intervening
