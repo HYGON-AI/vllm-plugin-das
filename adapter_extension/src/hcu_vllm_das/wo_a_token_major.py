@@ -97,7 +97,7 @@ def _wrap_o_proj(original, attention_classes, swa_cls, cached_weight, torch,
                  get_context, has_context, no_graph):
     @wraps(original)
     def project(self, attn_out, positions):
-        # This exact AMD reference path gets BF16 rows after inverse RoPE.
+        # This exact upstream reference path gets BF16 rows after inverse RoPE.
         # QuantizedActivation, other backends, and alternate weight/row layouts
         # continue to use the original projection including its WO-B dispatch.
         if (type(self) not in attention_classes or not isinstance(attn_out, torch.Tensor)
