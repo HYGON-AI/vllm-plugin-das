@@ -17,9 +17,8 @@ from ._common import (
     declared_forward,
     load_exact_module,
     passthrough_forward,
-    require_callable,
     require_class,
-    require_exact_signature,
+    require_vision_forward,
 )
 
 TARGET_MODULE = "vllm.model_executor.models.qwen3_vl"
@@ -205,10 +204,7 @@ def apply_to_module(module: ModuleType) -> bool:
     cls = require_class(qwen, "Qwen3_VisionMLP", f"{TARGET_MODULE}.Qwen3_VisionMLP")
     if already_applied(cls, _MARKER, ((cls, "forward", TARGETS[0], _WRAPPER),)):
         return False
-    original = require_callable(cls, "forward", TARGETS[0])
-    native = declared_forward(cls)
-    if native is not None:
-        require_exact_signature(native, TARGETS[0], positional=("self", "x"))
+    original, is_native = require_vision_forward(cls, TARGETS[0], positional=("self", "x"))
     enabled = os.environ.get("VLLM_HCU_VISION_GELU_QUANT", "0").lower() in ("1", "true")
     bias_enabled = os.environ.get("VLLM_HCU_VISION_BIAS_GELU_QUANT", "0").lower() in (
         "1",
@@ -216,7 +212,7 @@ def apply_to_module(module: ModuleType) -> bool:
     )
     if enabled:
         _record_forwards(cls)
-        enabled = original is native and original is getattr(cls, _INSTALLED_FORWARD)
+        enabled = is_native and original is getattr(cls, _INSTALLED_FORWARD)
     if enabled:
         from vllm_hcu.ops.gelu_quant import gelu_quant_int8
     padded_enabled = os.environ.get("VLLM_HCU_VISION_FC2_PADDING", "0").lower() in (

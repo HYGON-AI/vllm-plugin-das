@@ -168,7 +168,7 @@ def test_padded_mlp_releases_bf16_projection_before_fc2(monkeypatch):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("wrapper", [None, "before", "after"])
+@pytest.mark.parametrize("wrapper", [None, "before", "plain", "proxy", "after"])
 def test_block_keeps_attention_and_norm_order(monkeypatch, enabled, wrapper):
     monkeypatch.setenv("VLLM_HCU_VISION_NORM_QUANT", "0")
     monkeypatch.setenv("VLLM_HCU_VISION_ATTN_BIAS_RESIDUAL", "0")
@@ -217,17 +217,27 @@ def test_block_keeps_attention_and_norm_order(monkeypatch, enabled, wrapper):
     def decorate():
         original = Block.forward
 
-        @functools.wraps(original)
-        def wrapped(self, x, **kwargs):
+        def wrapped(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
+                    max_seqlen, sequence_lengths):
+            calls.append("wrapper")
+            return original(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
+                            max_seqlen, sequence_lengths) + 7
+
+        def proxy(self, x, **kwargs):
             calls.append("wrapper")
             return original(self, x, **kwargs) + 7
 
-        Block.forward = wrapped
+        if wrapper == "plain":
+            Block.forward = wrapped
+        elif wrapper == "proxy":
+            Block.forward = proxy
+        else:
+            Block.forward = functools.wraps(original)(proxy)
 
     monkeypatch.setattr(patch, "_forward_mlp_residual", fused)
     module = ModuleType(patch.TARGET_MODULE)
     module.Qwen3_VisionBlock, module.Qwen3_VisionMLP = Block, Mlp
-    if wrapper == "before":
+    if wrapper in ("before", "plain", "proxy"):
         decorate()
     original = Block.forward
     assert patch.apply_to_module(module)
@@ -241,6 +251,6 @@ def test_block_keeps_attention_and_norm_order(monkeypatch, enabled, wrapper):
                              rotary_pos_emb_sin=None, max_seqlen=None, sequence_lengths=None)
     assert torch.equal(result, x * 4 + (7 if wrapper else 0))
     expected = ["norm1", "attention", "norm2", "fused_mlp"]
-    if not enabled or wrapper == "before":
+    if not enabled or wrapper in ("before", "plain", "proxy"):
         expected = ["original"]
     assert calls == (["wrapper"] if wrapper else []) + expected

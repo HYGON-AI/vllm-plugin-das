@@ -25,6 +25,20 @@ def declared_forward(cls):
     return None
 
 
+def require_vision_forward(
+    cls, target, *, positional=(
+        "self", "x", "cu_seqlens", "rotary_pos_emb_cos", "rotary_pos_emb_sin",
+        "max_seqlen", "sequence_lengths",
+    ),
+):
+    """Check Core's signature, leaving any plugin's calling convention intact."""
+    original = require_callable(cls, "forward", target)
+    native = declared_forward(cls)
+    if native is not None:
+        require_exact_signature(native, target, positional=positional)
+    return original, original is native
+
+
 def passthrough_forward(original):
     """Keep an adapter's own marker without changing a decorator's arguments."""
     @functools.wraps(original)
@@ -151,5 +165,6 @@ __all__ = [
     "require_callable",
     "require_class",
     "require_exact_signature",
+    "require_vision_forward",
     "require_unpatched",
 ]

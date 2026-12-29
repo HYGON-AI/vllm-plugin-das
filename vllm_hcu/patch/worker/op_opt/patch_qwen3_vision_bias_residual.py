@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import functools
-import inspect
 import os
 from types import ModuleType
 
@@ -16,9 +15,8 @@ from ._common import (
     already_applied,
     load_exact_module,
     passthrough_forward,
-    require_callable,
     require_class,
-    require_exact_signature,
+    require_vision_forward,
 )
 
 TARGET_MODULE = "vllm.model_executor.models.qwen3_vl"
@@ -114,23 +112,8 @@ def apply_to_module(module: ModuleType) -> bool:
     mlp_cls = require_class(qwen, "Qwen3_VisionMLP", f"{TARGET_MODULE}.Qwen3_VisionMLP")
     if already_applied(cls, _MARKER, ((cls, "forward", TARGETS[0], _WRAPPER),)):
         return False
-    original = require_callable(cls, "forward", TARGETS[0])
-    require_exact_signature(
-        original,
-        TARGETS[0],
-        positional=(
-            "self",
-            "x",
-            "cu_seqlens",
-            "rotary_pos_emb_cos",
-            "rotary_pos_emb_sin",
-            "max_seqlen",
-            "sequence_lengths",
-        ),
-    )
-    # A pre-existing decorator owns the full block, including its residual.
-    decorated = original is not inspect.unwrap(original)
-    enabled = not decorated and os.environ.get("VLLM_HCU_VISION_BIAS_RESIDUAL", "0") == "1"
+    original, is_native = require_vision_forward(cls, TARGETS[0])
+    enabled = is_native and os.environ.get("VLLM_HCU_VISION_BIAS_RESIDUAL", "0") == "1"
     if enabled:
         mlp_patch._record_forwards(mlp_cls)
     attention_residual = os.environ.get("VLLM_HCU_VISION_ATTN_BIAS_RESIDUAL", "0") == "1"
@@ -229,7 +212,7 @@ def apply_to_module(module: ModuleType) -> bool:
             )
         return output
 
-    if decorated:
+    if not is_native:
         forward = passthrough_forward(original)
     setattr(forward, _WRAPPER, True)
     cls._vllm_hcu_original_vision_block_forward = original

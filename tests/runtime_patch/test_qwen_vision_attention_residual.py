@@ -8,7 +8,7 @@ import torch
 from vllm_hcu.patch.worker.op_opt import patch_qwen_vision_strided_rope as patch
 
 
-@pytest.mark.parametrize("wrapper", [None, "before", "after"])
+@pytest.mark.parametrize("wrapper", [None, "before", "plain", "after"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_compiled_attention_keeps_residual_projection(monkeypatch, wrapper, enabled):
     from vllm_hcu.ops import vision_strided_rotary
@@ -42,15 +42,16 @@ def test_compiled_attention_keeps_residual_projection(monkeypatch, wrapper, enab
     def decorate():
         original = Attention.forward
 
-        @functools.wraps(original)
-        def wrapped(*args, **kwargs):
-            return original(*args, **kwargs) + 11
+        def wrapped(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
+                    max_seqlen, sequence_lengths):
+            return original(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
+                            max_seqlen, sequence_lengths) + 11
 
-        Attention.forward = wrapped
+        Attention.forward = wrapped if wrapper == "plain" else functools.wraps(original)(wrapped)
 
     module = ModuleType(patch.TARGET_MODULE)
     module.Qwen2_5_VisionAttention = Attention
-    if wrapper == "before":
+    if wrapper in ("before", "plain"):
         decorate()
     assert patch.apply_to_module(module)
     if wrapper == "after":
@@ -68,7 +69,7 @@ def test_compiled_attention_keeps_residual_projection(monkeypatch, wrapper, enab
     x = torch.ones(2, 1, 1152, dtype=torch.bfloat16)
     # A later wrapper delegates to the ordinary optimized attention and
     # retains its own output adjustment before the residual addition.
-    direct = x if enabled and wrapper != "before" else x + 1
+    direct = x if enabled and wrapper not in ("before", "plain") else x + 1
     if wrapper:
         direct = direct + 11
     residual = x + direct + (7 if enabled and not wrapper else 0)
@@ -77,7 +78,7 @@ def test_compiled_attention_keeps_residual_projection(monkeypatch, wrapper, enab
     torch.testing.assert_close(compiled(x), (direct, residual))
 
 
-@pytest.mark.parametrize("override", ["subclass", "instance", "wrapper", "preinstalled"])
+@pytest.mark.parametrize("override", ["subclass", "instance", "wrapper", "preinstalled", "proxy"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_residual_honors_replaced_attention_forward(monkeypatch, override, enabled):
     from types import MethodType
@@ -96,7 +97,7 @@ def test_residual_honors_replaced_attention_forward(monkeypatch, override, enabl
 
     module = ModuleType(patch.TARGET_MODULE)
     module.Qwen2_5_VisionAttention = Attention
-    if override != "preinstalled":
+    if override not in ("preinstalled", "proxy"):
         patch.apply_to_module(module)
     previous = Attention.forward
 
@@ -113,10 +114,11 @@ def test_residual_honors_replaced_attention_forward(monkeypatch, override, enabl
         attention = Attention()
         if override == "instance":
             attention.forward = MethodType(custom_forward, attention)
-        elif override == "preinstalled":
+        elif override in ("preinstalled", "proxy"):
             # The decorator need not expose a projection for fused norm.
             del Attention.qkv
-            Attention.forward = functools.wraps(previous)(custom_forward)
+            Attention.forward = (custom_forward if override == "proxy"
+                                 else functools.wraps(previous)(custom_forward))
             patch.apply_to_module(module)
         else:
             Attention.forward = custom_forward

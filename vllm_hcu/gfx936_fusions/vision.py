@@ -62,8 +62,8 @@ def _patch_int8_runtime(module):
     return True
 
 
-def _mlp_layers(mlp):
-    return (mlp, getattr(mlp, "linear_fc1", None), getattr(mlp, "act_fn", None),
+def _mlp_children(mlp):
+    return (getattr(mlp, "linear_fc1", None), getattr(mlp, "act_fn", None),
             getattr(mlp, "linear_fc2", None))
 
 
@@ -121,7 +121,7 @@ class Vision:
         ))
 
     def run_mlp(self, mlp, x, packed=None):
-        if not henvs.optional_custom_op_enabled() or self._requires_module_call(*_mlp_layers(mlp)):
+        if not henvs.optional_custom_op_enabled() or self._requires_module_call(mlp, *_mlp_children(mlp)):
             if packed is not None:
                 # The carrier is the residual, not the normalized MLP input.
                 raise UnusedPrequant("Vision MLP requires native module calls")
@@ -164,9 +164,10 @@ class Vision:
         original_block = block_cls.forward
         # Only bypass the native block or our own residual entry directly
         # over it. A decorator on either side must run exactly once.
-        native_block = inspect.unwrap(original_block)
+        native_block = declared_forward(block_cls)
         fuse_block = (
-            original_block is getattr(block_cls, "_vllm_hcu_vision_block_entry", native_block)
+            native_block is not None
+            and original_block is getattr(block_cls, "_vllm_hcu_vision_block_entry", native_block)
             and getattr(block_cls, "_vllm_hcu_original_vision_block_forward", native_block) is native_block
         )
         hooks = self
@@ -200,7 +201,7 @@ class Vision:
             norm = layer.norm2
             hip = "hip_quant" in cfg
             if (not henvs.optional_custom_op_enabled()
-                    or hooks._requires_module_call(norm, *_mlp_layers(layer.mlp))
+                    or hooks._requires_module_call(norm, layer.mlp, *_mlp_children(layer.mlp))
                     or attention.shape != x.shape or attention.dtype != x.dtype or not attention.is_contiguous()
                     or (hip and any(t.dtype != torch.bfloat16 or not t.is_contiguous()
                                     or t.data_ptr() % 8 for t in (x, attention, norm.weight, norm.bias)))):
@@ -221,7 +222,7 @@ class Vision:
             return residual + output
 
         self._install_attention(block.attn)
-        self._record_forwards(getattr(block, "norm2", None), *_mlp_layers(block.mlp))
+        self._record_forwards(getattr(block, "norm2", None), *_mlp_children(block.mlp))
         # A later proxy can copy either function's metadata. Only the exact
         # GELU entry over the original MLP may be bypassed.
         native = declared_forward(mlp_cls)
@@ -246,7 +247,7 @@ class Vision:
         # Keep the installed entry point and its markers. A strided-RoPE
         # wrapper gets first choice in either order, and calls the native
         # function it captured when its own guard misses.
-        native = inspect.unwrap(attention_cls.forward)
+        native = declared_forward(attention_cls)
         if getattr(native, "_gfx936_rope_installed", False):
             return
         if not _can_rewrite(native, "forward", attention_cls.__module__):

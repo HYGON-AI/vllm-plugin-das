@@ -103,6 +103,23 @@ def test_dynamic_fullgraph_matches_native_block(monkeypatch):
         assert not lookups
 
 
+def test_attention_keeps_same_module_forward_proxy(monkeypatch):
+    stub_fusion_binaries(monkeypatch)
+    vision = load_provider(monkeypatch, "vision")
+
+    class Attention:
+        def forward(self, x):
+            return x
+
+    # Same module and name as Core, no closure or __wrapped__ attribute.
+    def forward(self, x):
+        return x + 7
+
+    Attention.forward = forward
+    vision.Vision(None, "")._install_attention(Attention())
+    assert Attention.forward is forward and Attention().forward(0) == 7
+
+
 @pytest.mark.parametrize("wrapper_first", [True, False])
 @pytest.mark.parametrize("route", ["wrapper", "fusion", "native"])
 def test_attention_preserves_existing_entry_and_fallback(monkeypatch, wrapper_first, route):
@@ -353,7 +370,8 @@ def vision_block(unpatched_vision_block):
     return block, kernels
 
 
-@pytest.mark.parametrize("wrapper", ["alone", "under_residual", "over_residual", None])
+@pytest.mark.parametrize("wrapper", ["alone", "under_residual", "over_residual",
+                                     "plain", "plain_under_residual", None])
 def test_block_wrapper_before_gfx936(monkeypatch, unpatched_vision_block, wrapper):
     block, kernels, hooks = unpatched_vision_block
     block.mlp.linear_fc1.skip_bias_add = True
@@ -361,16 +379,15 @@ def test_block_wrapper_before_gfx936(monkeypatch, unpatched_vision_block, wrappe
     calls = []
 
     def wrap(original):
-        @functools.wraps(original)
         def forward(self, x, **kwargs):
             calls.append("wrapper")
             return original(self, x, **kwargs) + 7
 
-        return forward
+        return forward if wrapper.startswith("plain") else functools.wraps(original)(forward)
 
-    if wrapper in ("alone", "under_residual"):
+    if wrapper in ("alone", "under_residual", "plain", "plain_under_residual"):
         cls.forward = wrap(cls.forward)
-    if wrapper != "alone":
+    if wrapper not in ("alone", "plain"):
         original = cls.forward
 
         @functools.wraps(original)
@@ -393,6 +410,22 @@ def test_block_wrapper_before_gfx936(monkeypatch, unpatched_vision_block, wrappe
                    max_seqlen=None, sequence_lengths=None)
     assert torch.all(result == (7 if wrapper else 0))
     assert calls == ["wrapper" if wrapper else "pack"]
+
+
+def test_restored_mlp_proxy_keeps_control(monkeypatch, unpatched_vision_block):
+    block, kernels, hooks = unpatched_vision_block
+    cls = type(block.mlp)
+
+    def proxy(self, x):
+        return x + 7
+
+    cls.forward = proxy
+    monkeypatch.setattr(kernels, "norm_add_quant", lambda *a: pytest.fail("bypassed MLP proxy"))
+    hooks.install_vision(block)
+    x = torch.zeros(1344, 1, 1152, dtype=torch.bfloat16)
+    assert torch.all(block(x, None, None, None, None, None) == 7)
+    cls.forward = proxy
+    assert torch.all(block(x, None, None, None, None, None) == 7)
 
 
 @pytest.fixture

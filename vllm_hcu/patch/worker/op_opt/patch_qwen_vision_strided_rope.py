@@ -16,9 +16,8 @@ from ._common import (
     already_applied,
     load_exact_module,
     passthrough_forward,
-    require_callable,
     require_class,
-    require_exact_signature,
+    require_vision_forward,
 )
 from ._vision_rotary import record_rotary_dispatch, supports_rotary_dispatch
 
@@ -151,25 +150,9 @@ def apply_to_module(module: ModuleType) -> bool:
     )
     if already_applied(cls, _MARKER, ((cls, "forward", TARGETS[0], _WRAPPER),)):
         return False
-    original = require_callable(cls, "forward", TARGETS[0])
-    require_exact_signature(
-        original,
-        TARGETS[0],
-        positional=(
-            "self",
-            "x",
-            "cu_seqlens",
-            "rotary_pos_emb_cos",
-            "rotary_pos_emb_sin",
-            "max_seqlen",
-            "sequence_lengths",
-        ),
-    )
-    # The optimized path replaces the entire attention body. A decorator
-    # present at installation must still receive both ordinary and residual calls.
-    decorated = original is not inspect.unwrap(original)
+    original, is_native = require_vision_forward(cls, TARGETS[0])
     enabled = (
-        not decorated
+        is_native
         and os.environ.get("VLLM_HCU_VISION_STRIDED_ROPE", "0").lower() in ("1", "true")
     )
     if enabled:
@@ -204,7 +187,7 @@ def apply_to_module(module: ModuleType) -> bool:
         # override or later wrapper, including one that delegates to forward.
         # Dynamo can misidentify a bound method's __func__ during tracing.
         if residual is not None and (
-            decorated
+            not is_native
             or type(self) is not cls
             or cls.forward is not forward
             or "forward" in self.__dict__
@@ -336,7 +319,7 @@ def apply_to_module(module: ModuleType) -> bool:
         return with_residual(self, x, cu_seqlens, rotary_pos_emb_cos,
                              rotary_pos_emb_sin, max_seqlen, sequence_lengths)
 
-    if decorated:
+    if not is_native:
         forward = passthrough_forward(original)
     cls._vllm_hcu_vision_attention_with_residual = with_residual
     setattr(forward, _WRAPPER, True)
