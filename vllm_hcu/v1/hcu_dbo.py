@@ -291,7 +291,13 @@ def _patch_thread_device() -> None:
     orig_enter = UBatchContext.__enter__
     if getattr(orig_enter, "_hcu_dbo", False):
         return
-    hip = ctypes.CDLL("libamdhip64.so")
+    try:
+        hip = ctypes.CDLL("libamdhip64.so")
+    except OSError as exc:
+        detail = (exc.strerror or str(exc)).replace("amdhip64", "HIP runtime")
+        if exc.errno is None:
+            raise OSError(detail) from None
+        raise OSError(exc.errno, detail) from None
     ctxs: dict[int, ctypes.c_void_p] = {}
 
     def set_context(index: int) -> None:
