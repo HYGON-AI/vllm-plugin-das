@@ -52,7 +52,7 @@ LOG = """
             if label not in self._d_seen:
                 self._d_seen.add(label)
                 from vllm.logger import init_logger
-                init_logger(__name__).info(
+                init_logger("vllm").info(
                     "HY4 decode IndexPool bank=%s request_limit=%s middle_limit=%d",
                     label, self._request_bound, self._scoring_banks[0][0],
                 )"""
