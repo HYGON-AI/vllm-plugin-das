@@ -15,6 +15,7 @@ python3 -B "$t/resident/build_headmajor.py" "$scratch/head"
 python3 -B "$t/resident/test_headmajor.py"
 ( cd "$t/topk"; python3 -B -m unittest -q test_single.py test_reproduce.py )
 ( cd "$t/mqa"; python3 -B -m unittest -q test_mqa.py test_scratch.py )
+( cd "$t/head"; python3 -B -m unittest -q test_stage )
 ( cd "$t/routing"; python3 -B -m unittest -q test_router28.py )
 python3 -B "$t/test_triton29_cpu.py"
 python3 -B "$t/test_gate29_cpu.py"
