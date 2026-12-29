@@ -21,7 +21,13 @@ logger = logging.getLogger(__name__)
 class _HipRuntime:
     def __init__(self):
         path = ctypes.util.find_library('amdhip64') or 'libamdhip64.so'
-        self.lib = ctypes.CDLL(path)
+        try:
+            self.lib = ctypes.CDLL(path)
+        except OSError as exc:
+            detail = (exc.strerror or str(exc)).replace("amdhip64", "HIP runtime")
+            if exc.errno is None:
+                raise OSError(detail) from None
+            raise OSError(exc.errno, detail) from None
         self._register = self.lib.hipHostRegister
         self._register.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint)
         self._register.restype = ctypes.c_int
