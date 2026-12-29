@@ -4,9 +4,9 @@
 set -euo pipefail
 : "${KIT:?set KIT to the original pdbench.py}"
 : "${TOKENIZER:?set TOKENIZER to a local tokenizer directory}"
-: "${1:?usage: bash make_data.sh NEW_DATA_ROOT [1m|256k|edge|edge38|both]}"
+: "${1:?usage: bash make_data.sh NEW_DATA_ROOT [1m|256k|edge|edge38|long34|both]}"
 bucket=${2:-both}
-case "$bucket" in 1m|256k|edge|edge38|both) ;; *) echo "Expected 1m, 256k, edge, edge38 or both" >&2; exit 2;; esac
+case "$bucket" in 1m|256k|edge|edge38|long34|both) ;; *) echo "Expected 1m, 256k, edge, edge38, long34 or both" >&2; exit 2;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 KIT=$(realpath -e "$KIT")
 TOKENIZER=$(realpath -e "$TOKENIZER")
@@ -31,6 +31,43 @@ verify_inputs() {
     "$py" -B "$here/client.py" --check-inputs --data "$root" --bucket "$1" > "$root/$1.inputs.json"
     echo "$1 verified"
 }
+if [[ $bucket == long34 ]]; then
+    mkdir "$root/256k"
+    generate 256k warm_edge 80 24190700 0.9544753086419753
+    # Disjoint suffix offsets. Preserve original row indices and RNG sequence.
+    while read -r name offset first last; do
+        generate 256k part 1000 "$offset" 0.9544753086419753
+        sed -n "${first},${last}p" "$root/256k/part.jsonl" >> "$root/256k/$name.jsonl"
+        mv "$root/256k/part.gen.log" "$root/256k/$name.$first.gen.log"
+        rm -- "$root/256k/part.jsonl"
+    done <<'BLOCKS'
+c34_r1 24192200 1 220
+c34_r1 24190280 221 420
+c34_r1 24190380 421 620
+c34_r1 24190580 621 820
+c34_r1 24190680 821 1000
+c34_r2 24192700 1 200
+c34_r2 24193572 201 328
+c34_r2 24189972 329 428
+c34_r2 24191372 429 528
+c34_r2 24191972 529 628
+c34_r2 24192572 629 728
+c34_r2 24192772 729 828
+c34_r2 24193372 829 928
+c34_r2 24193572 929 1000
+BLOCKS
+    mkdir "$root/client"
+    cp "$here"/{client,results}.py "$root/client/"
+    patch -s -d "$root/client" -p0 < "$here/long34.patch"
+    (cd "$root/client" && sha256sum -c - <<'SUMS'
+b5bb0de9b4bbb3c88da9385505d556199cf9de09f44091e94e474ea380d44476  client.py
+b21b97d9b367f08585f8d3654969935251f5b7b72371076d0b5c3d2a2cea197d  results.py
+SUMS
+    )
+    here="$root/client"
+    verify_inputs 256k
+    exit 0
+fi
 if [[ $bucket == edge38 ]]; then
     mkdir "$root/256k"
     generate 256k warm_edge 80 24190700 0.9544753086419753

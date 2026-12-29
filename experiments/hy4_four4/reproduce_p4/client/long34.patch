@@ -1,0 +1,30 @@
+--- client.py
++++ client.py
+@@ -110 +110 @@
+-    p.add_argument('--tiers', help='1m: 6. 256k: 24,30 or 34,36,38 (or one tier).')
++    p.add_argument('--tiers', help='256K C34, 1000 requests per round.')
+--- results.py
++++ results.py
+@@ -15,2 +15,2 @@
+-DEFAULT_TIERS = {'1m': (6,), '256k': (24, 30)}
+-TIERS = {**DEFAULT_TIERS, '256k': (24, 30, 34, 36, 38)}
++DEFAULT_TIERS = {'256k': (34,)}
++TIERS = DEFAULT_TIERS
+@@ -29,4 +29,2 @@
+-        'c38_r1': (380, '0b0ddfc747fa32b5ad446b530bb47d5eefa9ab6cd50f1ee0143513f35f6c7a72'),
+-        'c38_r2': (380, '0cb62a10567cef2c7282b719095aa39c1485f090d231a9a9b9be0bf070f644ee'),
+-        'c34_r1': (340, '0f0d2de6b032c6b4f82eaa19c9681cd9c9c0566b033097d84744193e2fd1e6c1'),
+-        'c34_r2': (340, '0259de5de9097cbfcb75b7fe9d5c7be3f37f4aa22a8b0da4e33a89b519f38683'),
++        'c34_r1': (1000, 'c68dd66892860d434e0608e78d3fd0d1616faccd74729e84909bebb2bc27f9d5'),
++        'c34_r2': (1000, 'e136f6dace9d0f78421012930e25a96853255558b7467f830e298270b37925e2'),
+@@ -45,2 +43,2 @@
+-    edge = [c in (34, 36, 38) for c in tiers]
+-    require(not any(edge) or all(edge), 'Run C34/C36/C38 separately from C24/C30')
++    edge = [c in (34, 36) for c in tiers]
++    require(not any(edge) or all(edge), 'Run C34/C36 separately from C24/C30')
+@@ -50 +48 @@
+-            yield f'c{c}_r{i}', c, i, max(80, 10*c)
++            yield f'c{c}_r{i}', c, i, max(1000, 10*c)
+@@ -169 +167 @@
+-        rows = [make_row(kit, folder, f'c{c}_r{rep}', c, rep, max(80, 10*c))
++        rows = [make_row(kit, folder, f'c{c}_r{rep}', c, rep, max(1000, 10*c))

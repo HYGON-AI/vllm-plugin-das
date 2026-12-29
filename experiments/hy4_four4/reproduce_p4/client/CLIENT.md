@@ -77,3 +77,19 @@ done
 ### C38 边界测试
 
 在相同客户端环境下单独执行 `bash make_data.sh "$DATA38" edge38`，其中 DATA38 指向全新目录。沿用上述测试命令并指定 `--data "$DATA38" --bucket 256k --tiers 38`。预热 80 条，正式两轮各 380 条。生成器分段沿用原始行号，并对两轮请求文件分别验证 SHA256。该档用于分析并发上限，不与其他并发的成绩合并。
+
+### 256K C34 补充长测
+
+用于检查起始和收尾请求对整轮吞吐的影响。和常规 C34 的 340 条结果分开报告。
+需要 GNU patch。生成时会在新目录内创建独立的客户端，校验脚本和输入文件的 SHA256。
+使用与上文相同的 KIT、TOKENIZER、服务地址和该实例编译缓存路径。
+
+```bash
+bash make_data.sh /tmp/hy4-long34 long34
+python3 /tmp/hy4-long34/client/client.py --data /tmp/hy4-long34 --bucket 256k --tiers 34 \
+  --base-url "$BASE_URL" --cache-dir "$CACHE_DIR" --out "$LONG_OUTPUT"
+python3 /tmp/hy4-long34/client/results.py "$LONG_OUTPUT"
+```
+
+每个实例先独立预热 80 条，再做两轮各 1,000 条。保留原始客户端内部预热和所有正式请求，
+包含首尾波次。只比较相同输入、相同缓存条件且通过重复性检查的长测结果。
