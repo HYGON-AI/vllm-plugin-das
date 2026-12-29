@@ -482,6 +482,9 @@ The first two pilots set only this variable through docker exec. It was
 overridden inside torch 2.13 standalone_compile. The updated switch also
 sets VLLM_USE_STANDALONE_COMPILE, VLLM_USE_AOT_COMPILE and
 VLLM_USE_MEGA_AOT_ARTIFACT to zero, keeping the ordinary Inductor backend.
+The trial additionally sets VLLM_DISABLE_COMPILE_CACHE=1 to avoid reuse
+of incompatible target and draft graphs under the same backbone cache
+prefix. KV prefix caching and device graph capture stay enabled.
 Check the installed torch build honors the override before testing.
 Keep full graph capture, normal rejection sampling and the same cache policy.
 Warm up all tested tiers and inspect logs for compilation during timing.
@@ -510,3 +513,23 @@ group of exactly 2 or 4 cards and append `--rccl` after the source path in
 the torch.distributed.run command. Run separately from benchmark clients.
 This uses the torch process group directly. Recheck the actual vLLM backend
 and compiled graph on a separate service even if direct RCCL passes.
+
+## Isolated TP collective probe
+
+On two or four dedicated gfx938 64 CU devices in one node, with an
+appropriate HIP_VISIBLE_DEVICES mask, run
+`python3 -m torch.distributed.run --standalone --nproc-per-node=2 bench_ar.py --chain 16`.
+Set the process count to the number of visible devices. Set
+`AITER_AR_TRANSPORT=ipc` to reproduce the two-card comparison. This
+invokes the installed PyNcclCommunicator and AiterCustomAllreduce
+directly. It does not change communicator selection in any running server.
+
+Use `--chain 1` to examine replay overhead separately. With 16 operations
+per graph, a single launch replays 16 reductions of the same input on
+one stream. Each measurement contains 64 replays, summarized by the
+median of the slowest rank over 9 alternating rounds. A constant-input
+check is followed by 9 different random inputs, with exact comparison
+of the last output of each graph. Unsupported connectivity, missing
+communicators, non-finite or different outputs fail the trial.
+Microbenchmark results exclude model interactions and cannot be
+reported as client throughput.

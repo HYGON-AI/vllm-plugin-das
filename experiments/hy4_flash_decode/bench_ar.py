@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Probe TP all-reduce with alternating HCU graph replay, outside the server."""
+
+import argparse
+import contextlib
+import json
+import os
+import statistics
+from datetime import timedelta
+
+
+def main(chain):
+    import torch
+    from torch import distributed as dist
+    from vllm.distributed.device_communicators.aiter_custom_all_reduce import (
+        AiterCustomAllreduce,
+    )
+    from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+
+    n = int(os.environ["WORLD_SIZE"])
+    r = int(os.environ["LOCAL_RANK"])
+    if not torch.version.hip or torch.cuda.device_count() != n or n not in (2, 4):
+        raise ValueError("Require 2 or 4 dedicated HCUs")
+    torch.cuda.set_device(r)
+    dev = torch.device("cuda", r)
+    props = torch.cuda.get_device_properties(dev)
+    if props.gcnArchName.split(":")[0] != "gfx938" or props.multi_processor_count != 64:
+        raise ValueError("Unqualified device")
+    dist.init_process_group("gloo", timeout=timedelta(seconds=90))
+    nc, ar = None, None
+    try:
+        group = dist.group.WORLD
+        nc = PyNcclCommunicator(group, dev)
+        ar = AiterCustomAllreduce(group, dev)
+        if nc.disabled or ar.disabled:
+            raise RuntimeError("Unavailable communicator")
+        functions = {"rccl": nc.all_reduce, "aiter": ar.custom_all_reduce}
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for m in (4, 12, 24, 32, 48, 64):
+                for h in (1536, 3072):
+                    x = torch.empty((m, h), dtype=torch.bfloat16, device=dev)
+                    if not ar.should_custom_ar(x):
+                        raise ValueError((m, h))
+                    torch.manual_seed(1033 + r)
+                    x.normal_()
+                    graphs = {}
+                    outputs = {}
+                    for name, fn in functions.items():
+                        for _ in range(5):
+                            fn(x)
+                        stream.synchronize()
+                        dist.barrier()
+                        graph = torch.cuda.CUDAGraph()
+                        ctx = (
+                            ar.capture()
+                            if name == "aiter"
+                            else contextlib.nullcontext()
+                        )
+                        with ctx, torch.cuda.graph(graph, stream=stream):
+                            for _ in range(chain):
+                                out = fn(x)
+                        graphs[name] = graph
+                        outputs[name] = out
+                    samples = {name: [] for name in graphs}
+                    exact = True
+                    max_diff = 0.0
+                    for rep in range(10):
+                        if rep == 0:
+                            x.fill_(r + 1)
+                        else:
+                            x.normal_()
+                        for name in (
+                            list(graphs) if rep % 2 == 0 else list(graphs)[::-1]
+                        ):
+                            g = graphs[name]
+                            for _ in range(3):
+                                g.replay()
+                            stream.synchronize()
+                            dist.barrier()
+                            a, b = (
+                                torch.cuda.Event(enable_timing=True),
+                                torch.cuda.Event(enable_timing=True),
+                            )
+                            a.record()
+                            for _ in range(64):
+                                g.replay()
+                            b.record()
+                            b.synchronize()
+                            costs = [None] * n
+                            dist.all_gather_object(
+                                costs, a.elapsed_time(b) * 1000 / (64 * chain)
+                            )
+                            if rep:
+                                samples[name].append(max(costs))
+                        ref, candidate = outputs.values()
+                        if rep == 0 and not (
+                            torch.all(ref == n * (n + 1) // 2)
+                            and torch.equal(ref, candidate)
+                        ):
+                            raise ValueError("Constant input graph replay failed")
+                        if not (
+                            torch.isfinite(ref).all()
+                            and torch.isfinite(candidate).all()
+                        ):
+                            raise ValueError("Non-finite output")
+                        max_diff = max(
+                            max_diff,
+                            (candidate.float() - ref.float()).abs().max().item(),
+                        )
+                        exact = exact and torch.equal(ref, candidate)
+                    parity = [None] * n
+                    dist.all_gather_object(parity, (exact, max_diff))
+                    ok = all(a[0] for a in parity)
+                    if r == 0:
+                        print(
+                            json.dumps(
+                                {
+                                    "world": n,
+                                    "operations_per_graph": chain,
+                                    "m": m,
+                                    "h": h,
+                                    "exact": ok,
+                                    "max_abs": max(a[1] for a in parity),
+                                    "median_us": {
+                                        k: statistics.median(v)
+                                        for k, v in samples.items()
+                                    },
+                                    "samples_us": samples,
+                                }
+                            ),
+                            flush=True,
+                        )
+                    if not ok:
+                        raise ValueError("All-reduce exact parity failed")
+        torch.cuda.synchronize()
+        dist.barrier()
+    finally:
+        if ar is not None:
+            ar.close()
+        if nc is not None:
+            nc.destroy()
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--chain", choices=(1, 16), type=int, default=1)
+    main(parser.parse_args().chain)

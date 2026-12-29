@@ -104,6 +104,8 @@ def make(args):
             VLLM_USE_STANDALONE_COMPILE="0",
             VLLM_USE_AOT_COMPILE="0",
             VLLM_USE_MEGA_AOT_ARTIFACT="0",
+            # A common cache prefix can alias target and draft FX graphs.
+            VLLM_DISABLE_COMPILE_CACHE="1",
         )
         env["TORCHINDUCTOR_AUTOTUNE_AT_COMPILE_TIME"] = "0"
     env["HY4_REPLAY_STRIPE_NEW"] = "1" if args.stripe_new else "0"

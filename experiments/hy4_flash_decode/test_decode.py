@@ -112,6 +112,9 @@ class Tests(unittest.TestCase):
                     return config
 
                 self.assertEqual(value(new), value(deferred))
+            self.assertEqual(de["VLLM_DISABLE_COMPILE_CACHE"], "1")
+            self.assertNotIn("VLLM_DISABLE_COMPILE_CACHE", env)
+            self.assertIn("--enable-prefix-caching", deferred)
             a.defer_autotune = False
             a.run = root / "adaptive"
             a.adaptive = True
