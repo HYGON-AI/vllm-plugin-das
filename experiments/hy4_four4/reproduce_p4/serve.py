@@ -153,11 +153,16 @@ def materialize(args):
     if 'async50' in features:
         configure_async(argv, env)
         table=HERE/'data/value_async.csv'
-    if args.variant in ('mix81','mix89'):
+    if args.variant in ('mix81','mix89','fit24'):
         env[prefix+'ROUTE28']='1'
         env['HY4_LINEAR_CHUNKS']='1'
         table=HERE/'data'/('qv81.csv' if args.variant=='mix81' else 'qv89.csv')
-    expected = {'qv81.csv':'75a126d5ebe99d5f5b649450ec2ea2429fd4fe9ace9ee20dc3ec5c2e2bb728a4',
+    if args.variant=='fit24':
+        env[prefix+'IHC_CROSS']='1'
+        env['HCU_FLASH_P_GATE_QUANT']='1'
+        table=HERE/'data/qv_fit24.csv'
+    expected = {'qv_fit24.csv':'f4ab3458d8dff17a6b1f5b86cebd03755200bad943ed5123f778e58f9f37ab30',
+                'qv81.csv':'75a126d5ebe99d5f5b649450ec2ea2429fd4fe9ace9ee20dc3ec5c2e2bb728a4',
                 'qv89.csv':'76d9507a40737b551000f354207db0d9cba1d2f3f49dc0458f1ce1016c7e6e16',
                 'value_async.csv':'c17ac99a8ee7dae069f8dab55d0d70a545777da89e3d468c75bbd73f3cfdfa9b',
                 'qv.csv':'d93289acdd7282f28fd54a18811d7642b4edc177b0e093d9b62a9109989f0570',

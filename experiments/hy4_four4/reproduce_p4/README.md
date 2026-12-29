@@ -30,6 +30,12 @@
 
 `swa30` 只在完整窗口预填充、单段工作区、H64、窗口 512、设备与执行流一致时复用本次前向计算的偏移和长度。各层仍独立计算 KV 和注意力。首次复用时按设备、分段数和行数区间抽查两项整数张量，差异会中止执行。没有命中日志时不得归因于复用。开关只在该候选启用，回退使用 `peak29`。该版本供实验复现，精度验收和客户协议测试另行执行。
 
+### 96 GB 四卡 256K C24 候选 fit24
+
+按下文统一流程设置 `VARIANT=fit24`，构建、预检和启动使用同一个变体名。保持 mix89 的 40,800 token 调度预算、PCP4 EP4 和客户前缀缓存。增加跨层 iHC、允许 producer 尝试门控量化，使用 `data/qv_fit24.csv`。第一层 BF16 输出投影保留回退。门控量化是否生效需检查稳态 trace 的 `_gate_quant`，单次启动日志不足以判定。
+
+新增的 iHC 行数为 9362、9363、9364、9367、9392 和 9408。这些是四卡分片后的实际行数，与客户端并发不同。BMM 表基于 mix89 追加 26 条 Value 和 36 条 Query。仅在 gfx938 64 CU 同软件栈上测试，属于可选实验。对照时分开编译缓存，先预热再按 C24 两轮各 240 条核对 PC 命中率、平均 TTFT（ms）、单卡输入和未命中 TPM，另做数值与精度回归。
+
 ### 96 GB 四卡异步调度实验 ep4async
 
 构建和启动都设 `VARIANT=ep4async`。该版本使用独立的 20 个调度槽、40,800 个全局调度 token、PCP4 EP4、主存分片和异步调度器。使用原有静态专家表，关闭 DSA 共享页。四卡在同一 NUMA 节点上，运行时将主存优先分配在对应节点。98,288 MiB 每卡实测使用 `--engine-fraction 0.896 --precompile`。检查 launch.json 中 HY4_ASYNC37=1、HY4PackedSchedulerAsync、两个 40800 参数、value_async.csv 路径及哈希。预编译使用 warm52.py，预期 112 个键，结果仍写在 precompile29.json。
@@ -137,7 +143,7 @@ args=(--variant "$VARIANT" --src "$BUILD/topk/src" --model "$MODEL" --tokenizer 
       --mls "$BUILD/mls/libhy4_mls_template.so" --mqa "$BUILD/mqa"
       --devices "$DEVICES" --interface "$IFACE" --address "$NODE_IP" --port "$PORT")
 start_opts=()
-if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare || "$VARIANT" == mix81 || "$VARIANT" == mix89 ]]; then
+if [[ "$VARIANT" == ep4async || "$VARIANT" == ep4asyncshare || "$VARIANT" == mix81 || "$VARIANT" == mix89 || "$VARIANT" == fit24 ]]; then
     args+=(--engine-fraction "${ENGINE_FRACTION:-0.896}")
     start_opts+=(--precompile)
 elif [[ "$VARIANT" == ep4host || "$VARIANT" == ep4share || "$VARIANT" == gate30host ]]; then
