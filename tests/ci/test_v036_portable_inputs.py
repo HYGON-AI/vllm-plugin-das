@@ -22,6 +22,7 @@ class PortableInputs(unittest.TestCase):
         self.evidence = Path('docs/validation/qwq32b-v033')
         shutil.copytree(ROOT / self.evidence, self.root / self.evidence)
         for module in (*runner.SOURCE_TESTS, runner.PUBLIC_SELECTOR_TEST,
+                       *runner.PORTABLE_AUXILIARY, runner.DFLY_QUERY_TEST,
                        'tests/vllm036/test_rms_norm_hcu.py'):
             path = self.root / module
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -35,6 +36,29 @@ class PortableInputs(unittest.TestCase):
         root = patch.object(runner, 'ROOT', self.root)
         root.start()
         self.addCleanup(root.stop)
+
+    def test_incomplete_auxiliary_tree_is_rejected_before_pytest(self):
+        for name in runner.PORTABLE_AUXILIARY:
+            path = self.root / name
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                path.unlink()
+                runner._check_portable_inputs()
+            shutil.copyfile(ROOT / name, path)
+
+    def test_external_dfly_file_is_required_before_device_probe(self):
+        path = self.root / runner.DFLY_QUERY_TEST
+        for tier in ('device', 'device-gfx938', 'qualify-gfx936', 'qualify-gfx938'):
+            for data in (None, 'def test_cpu(): pass'):
+                path.unlink(missing_ok=True)
+                if data:
+                    path.write_text(data)
+                args = ['ci', '--tier', tier, '--junit', str(self.root / 'device.xml')]
+                with (self.subTest(tier=tier, data=data),
+                      patch.object(sys, 'argv', args),
+                      patch.object(runner, '_visible_arches', side_effect=AssertionError),
+                      patch.object(runner, '_install_plugin', side_effect=AssertionError),
+                      self.assertRaisesRegex(ValueError, 'test_flash_dfly_expanded_query')):
+                    runner.main()
 
     def test_archive_and_worktree_need_no_git_and_reject_bad_copies(self):
         with patch.object(runner.subprocess, 'run', side_effect=AssertionError):

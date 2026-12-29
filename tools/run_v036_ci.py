@@ -198,6 +198,14 @@ def _run_public_selector_cases(environment):
                        env=environment, cwd=ROOT, check=True)
 
 
+# These fixtures live outside the directory enumerated by the portable runner.
+PORTABLE_AUXILIARY = (
+    'README.md', 'README.zh-CN.md', 'adapter_extension/README.md', 'setup.py',
+    'tests/fixtures/artifacts.py',
+    'skills/upgrading-vllm-hcu-upstream-first/references/glm4-linear-nn.md',
+)
+
+
 def _check_portable_inputs():
     """Catch partial copies before installing the wheel, also in a git archive."""
     hint = ('Extract git archive HEAD on Linux from the intended revision. '
@@ -209,7 +217,7 @@ def _check_portable_inputs():
             raise ValueError(f'Missing or empty portable input {relative}. {hint}')
         return path.read_bytes().replace(b'\r\n', b'\n')
 
-    for module in (*SOURCE_TESTS, PUBLIC_SELECTOR_TEST):
+    for module in (*SOURCE_TESTS, PUBLIC_SELECTOR_TEST, *PORTABLE_AUXILIARY):
         read(module)
     # Published QwQ runs are frozen. Bind each filename to its contents so
     # even a nonempty log copied from the other run fails without Git metadata.
@@ -585,6 +593,12 @@ def main():
     files = selected_files(args.tier, os.environ)
     if args.list:
         print(json.dumps(files)); return 0
+    # DFly lives outside tests/vllm036. A partial archive would silently
+    # shrink the device tier or fail qualification only after installation.
+    if args.tier in ('device', 'device-gfx938', 'qualify-gfx936', 'qualify-gfx938'):
+        path = ROOT / DFLY_QUERY_TEST
+        if not path.is_file() or not _has_hcu_contracts(path):
+            raise ValueError(f'Missing HCU test {DFLY_QUERY_TEST}. Extract the complete git archive.')
     if not files:
         raise ValueError('v0.36 suite is empty')
     # Pytest normally creates these directories, but isolated workers need them first.

@@ -889,6 +889,10 @@ Keep the ordinary vLLM startup check independent of the optional kernel package.
 full CI image, check both `sgl_kernel/native_ops` and `sgl_kernel/hisparse_private` against
 RECORD and inspect each binary for gfx936 and gfx938. Run the large-union HiSparse cases with
 the paired wheel. A successful small-cache test alone does not exercise the private resolver.
+Use a complete Linux checkout for installed tiers. Before installing, validate the root and
+extension READMEs, root setup.py, artifact loader and GLM4 recipe for portable tests. Include
+`tests/models/hy_v4/test_flash_dfly_expanded_query.py` in both gfx936 and gfx938 device
+and qualification runs. Reject a partial archive and retain its failure separately on retry.
 For mixed compressed-tensors checkpoints, share the per-group format predicate across method
 selection and indexer loading. Test scale-first and weight-first reloads, a real scale owner
 and the custom-op switch. Check stacked and numbered expert targets, ignore patterns and
