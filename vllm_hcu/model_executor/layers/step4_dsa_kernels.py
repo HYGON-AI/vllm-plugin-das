@@ -2438,7 +2438,7 @@ def _sparse_attn_prefill_tiled_hd192_kernel(
       multiplies the whole ``[BLOCK_Q, BLOCK_R*region_size]`` score tile by
       ``softmax_scale`` and calls ``exp``; folding it into a base-2 exponent makes
       that multiply disappear. It was the single largest instruction in the loop.
-    * **``num_stages=1``.** The wrapper passes it. The AMD backend's pipeliner is a
+    * **``num_stages=1``.** The wrapper passes it. The ROCm backend's pipeliner is a
       4x pessimization here and its extra buffering is what pushes ``BLOCK_R=16``
       past the shared-memory limit.
 
@@ -3098,7 +3098,7 @@ def sparse_attention_prefill(
     # score tile, where it costs nothing and cannot re-quantize an fp8 operand.
     scale = scale * k_scale
 
-    # Only OCP e4m3 goes into the dot as fp8. The AMD-native ``float8_e4m3fnuz`` is
+    # Only OCP e4m3 goes into the dot as fp8. The native ``float8_e4m3fnuz`` is
     # rejected by the Triton backend here, and reinterpreting its bytes as e4m3fn would
     # be off by an exponent bias, so refuse rather than quietly produce a plausible
     # wrong answer. Checked before the path split so the untiled and general kernels
@@ -3937,7 +3937,7 @@ def sparse_attention_decode(
     )
 
     if head_dim == 192 and query.dtype in (torch.bfloat16, torch.float16):
-        # Only OCP e4m3 goes into the dot as fp8. The AMD-native ``float8_e4m3fnuz`` is
+        # Only OCP e4m3 goes into the dot as fp8. The native ``float8_e4m3fnuz`` is
         # rejected by the Triton backend here, and reinterpreting its bytes as e4m3fn
         # would be off by an exponent bias, so refuse rather than quietly produce a
         # plausible wrong answer.
