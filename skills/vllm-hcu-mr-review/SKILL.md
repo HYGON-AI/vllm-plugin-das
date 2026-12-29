@@ -7,6 +7,16 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 
 ## 公共算子接入必查
 
+- **稠密 MLA 优先实测本机 FlashMLA**。适用的模型和卡型使用官方参数
+  `--attention-backend FLASHMLA`，含 DeepSeek R1 的 TP、EP、DCP2 和 MTP3。
+  `TRITON_MLA` 作为原生对照单独运行。禁止把 Triton 的结果写成 FlashMLA 通过。
+  按本机算子检查 KV 格式、页长、分片、LSE 和多 token 解码。当前稠密 DCP2
+  使用 BF16 计算和默认 BF16 KV。遇到不支持的组合，记录限制与复现命令。
+- 检查同一服务、同一 Worker 的主干及启用的 MTP 层表，核对实际后端与显式请求。
+  保持官方自动选择与总控语义。不得按模型名强制切换。预填充显示 `FLASH_ATTN`、
+  仅导入本地包或仅捕获图均不足以证明解码命中。另验真实请求和图调度。
+  稀疏 MLA 独立验证 `--attention-backend FLASHMLA_SPARSE`，不得混用两类 KV 布局。
+
 - **AITER MoE 自动选路是强制要求**。普通路径的 `--moe-backend aiter` 只指定本地
   AITER。不得按模型名或精度写死内部方案。主干、草稿与其他模型统一按生效配置、
   实际卡型、分片维度和 token 数调用 `aiter.moe.get_aiter_moe_config`，首次查询

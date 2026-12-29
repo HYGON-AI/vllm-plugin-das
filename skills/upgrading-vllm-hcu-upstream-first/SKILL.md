@@ -22,6 +22,22 @@ existing consumers, unsupported layouts, a missing package, disabled controls
 and changed inputs on graph replay. Report actual dispatch, numerical
 agreement and timing separately from model-level qualification.
 
+### Mandatory dense MLA verification
+
+For compatible dense MLA models and devices, run the installed FlashMLA first
+with `--attention-backend FLASHMLA`. Include DeepSeek R1 TP, EP, DCP2 and
+MTP3. Check page size, KV layout, sharding, LSE and multi-token decode.
+Use BF16 computation and default BF16 KV for the current dense DCP2 path.
+Run `TRITON_MLA` as a separate native control. Record any unsupported
+combination and its reproducer. Preserve Core auto selection, explicit
+requests and the master switch. Never force a backend by model name.
+
+Verify the target and enabled draft in the same worker's layer inventory.
+Check real requests and graph dispatch. An import, a `FLASH_ATTN` prefill
+message or a successful Triton run cannot qualify FlashMLA decode.
+Test sparse MLA separately with `--attention-backend FLASHMLA_SPARSE`
+on compatible models and keep its cache contract separate.
+
 ### Mandatory AITER MoE dispatch rule
 
 For ordinary TP, `--moe-backend aiter` selects the installed AITER package.
