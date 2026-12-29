@@ -34,6 +34,7 @@ def _configure(monkeypatch, snapshot, group_tokens, audit):
 
 def _install_rule(monkeypatch, snapshot, group_tokens=None, audit=False, *, builder=None):
     import torch
+    from vllm.third_party.flash_linear_attention.ops import chunk
 
     core, ck = _configure(monkeypatch, snapshot, group_tokens, audit)
     # Install the real snapshot callback only on the test's private builder.
@@ -59,10 +60,10 @@ def _install_rule(monkeypatch, snapshot, group_tokens=None, audit=False, *, buil
 
     monkeypatch.setattr(ck, '_load_ck_kernels', load)
 
-    # Trace below the actual Core method so the positive path tests its identity.
+    # Trace inside FLA without replacing Qwen's public entry or its alias.
     cls = core.ChunkGatedDeltaRule
     native = cls.forward_native
-    fla = core.fla_chunk_gated_delta_rule
+    fla = chunk.chunk_gated_delta_rule_fwd
 
     def traced_fla(*args, **kwargs):
         calls.append('original')
@@ -70,10 +71,10 @@ def _install_rule(monkeypatch, snapshot, group_tokens=None, audit=False, *, buil
 
     def reference(*args, **kwargs):
         with monkeypatch.context() as clean:
-            clean.setattr(core, 'fla_chunk_gated_delta_rule', fla)
+            clean.setattr(chunk, 'chunk_gated_delta_rule_fwd', fla)
             return native(*args, **kwargs)
 
-    monkeypatch.setattr(core, 'fla_chunk_gated_delta_rule', traced_fla)
+    monkeypatch.setattr(chunk, 'chunk_gated_delta_rule_fwd', traced_fla)
     monkeypatch.setattr(cls, 'forward_native', native)
     assert ck.install(core)
     return object.__new__(cls), reference, calls
@@ -106,31 +107,39 @@ def _inputs(lengths, snapshot, with_state=True):
 
 
 @pytest.mark.parametrize('group_tokens', [None, 65536])
-def test_preinstalled_forward_keeps_custom_output(monkeypatch, group_tokens):
+@pytest.mark.parametrize('target', ['forward_native', 'fla_pre', 'fla_late'])
+def test_preinstalled_forward_keeps_custom_output(monkeypatch, group_tokens, target):
     import torch
 
     core, ck = _configure(monkeypatch, False, group_tokens, False)
     cls = core.ChunkGatedDeltaRule
     native = cls.forward_native
-    calls = []
-
-    @functools.wraps(native)
-    def wrapped(*args, **kwargs):
-        calls.append('wrapper')
-        output, state = native(*args, **kwargs)
-        return output + 7, state
-
-    monkeypatch.setattr(cls, 'forward_native', wrapped)
-    installed = ck.install(core)
     inputs = _inputs((4096, 4096), snapshot=False)
     assert ck._supported(*inputs[:6], inputs[-1], False, None)
     with torch.inference_mode():
         expected, state = native(None, *inputs, use_qk_l2norm_in_kernel=False)
+    owner, name = ((cls, 'forward_native') if target == 'forward_native'
+                   else (core, 'fla_chunk_gated_delta_rule'))
+    original = getattr(owner, name)
+    calls = []
+
+    @functools.wraps(original)
+    def wrapped(*args, **kwargs):
+        calls.append('wrapper')
+        output, state = original(*args, **kwargs)
+        return output + 7, state
+
+    monkeypatch.setattr(cls, 'forward_native', native)
+    if target == 'fla_late':
+        assert ck.install(core)
+    monkeypatch.setattr(owner, name, wrapped)
+    assert not ck.install(core)
+    with torch.inference_mode():
         actual, final = cls.forward_native(None, *inputs, use_qk_l2norm_in_kernel=False)
         assert calls == ['wrapper']
         assert torch.equal(actual, expected + 7)
         assert torch.equal(final, state)
-    assert not installed and cls.forward_native is wrapped
+    assert getattr(owner, name) is wrapped
 
 
 def _check_eager(monkeypatch, rule, native, inputs, *, audit=False, padded=False, metadata=()):

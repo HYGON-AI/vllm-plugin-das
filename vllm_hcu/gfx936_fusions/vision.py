@@ -9,6 +9,7 @@ import torch
 
 from vllm_hcu.patch.worker.op_opt._common import (
     declared_forward,
+    has_vision_call_override,
     has_vision_quant_override,
     passthrough_forward,
 )
@@ -139,7 +140,7 @@ class Vision:
         module = torch.nn.modules.module
         return bool(module._global_forward_hooks or module._global_forward_pre_hooks or any(
             getattr(layer, "_forward_hooks", None) or getattr(layer, "_forward_pre_hooks", None)
-            or "forward" in getattr(layer, "__dict__", {})
+            or has_vision_call_override(layer)
             or self._forwards.get(type(layer)) is None
             or getattr(type(layer), "forward", None) is not self._forwards[type(layer)]
             for layer in (mlp, *children, norm) if layer is not None

@@ -5,6 +5,9 @@ exactly match LightOp applied to the returned BF16 carrier. Model accuracy
 qualification is required before enabling this experiment in a profile.
 """
 from functools import cache
+import inspect
+import sys
+from types import MethodType
 import weakref
 
 import torch
@@ -20,6 +23,14 @@ ENABLED, COMPILED_ENABLED, BOUND_ONLY, AUDIT = requested_flags()
 _CARRIER_ATTRIBUTE = "_hcu_gemma_norm_quanted"
 _PRODUCER_ATTRIBUTE = "_hcu_gemma_norm_producer_ref"
 _VERSION_ATTRIBUTE = "_hcu_gemma_norm_carrier_version"
+_STOCK_MODULES = {
+    "Qwen3_5DecoderLayer": "vllm.model_executor.models.qwen3_5",
+    "Qwen3NextAttention": "vllm.model_executor.models.qwen3_next",
+    "QwenGatedDeltaNetAttention": "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+    "HcuGemmaRMSNorm": "vllm_hcu.ops.gemma_rms_norm",
+    "QKVParallelLinear": "vllm_hcu.model_executor.layers.linear",
+    "MergedColumnParallelLinear": "vllm_hcu.model_executor.layers.linear",
+}
 
 
 def fusion_enabled(*, compiled=False):
@@ -190,12 +201,73 @@ def supports_graph(x, residual, weight, eps):
                                      and residual.device == x.device and residual.is_contiguous())))
 
 
+def _stock_type(name):
+    # Resolve only modules already loaded by the worker. A subclass can have
+    # a perfectly ordinary forward declaration and still mutate its input.
+    source = _STOCK_MODULES.get(name)
+    module = sys.modules.get(source)
+    cls = vars(module).get(name) if module is not None else None
+    if isinstance(cls, type) and cls.__module__ == source and cls.__qualname__ == name:
+        return cls
+    return None
+
+
+def _declared_path(module):
+    """Record class declarations, never a decorator or a bound instance."""
+    if type(module) is not _stock_type(type(module).__name__):
+        return ()
+    entries = []
+    for name in ("forward", "forward_hip", "forward_cuda", "_forward_with_hcu_quanted"):
+        owner = next((base for base in type(module).__mro__ if name in vars(base)), None)
+        if owner is None:
+            continue
+        fn = vars(owner)[name]
+        if (not inspect.isfunction(fn) or hasattr(fn, "__wrapped__") or fn.__code__.co_name != name
+                or fn.__qualname__ != f"{owner.__qualname__}.{name}"
+                or fn.__module__ != owner.__module__):
+            return ()
+        entries.append((name, fn, fn.__code__))
+    # CustomOp and GDN can cache a different bound method on the instance.
+    if hasattr(module, "_forward_method"):
+        dispatch = getattr(module._forward_method, "__func__", None)
+        if not any(dispatch is fn for _, fn, _ in entries):
+            return ()
+        entries.append(("_forward_method", dispatch, dispatch.__code__))
+    return tuple(entries)
+
+
+def _unchanged(module, entries):
+    from vllm_hcu.patch.worker.op_opt._common import has_vision_call_override
+
+    if not entries or has_vision_call_override(module):
+        return False
+    for name, expected, code in entries:
+        current = getattr(module, name, None)
+        if (not isinstance(current, MethodType) or current.__self__ is not module
+                or current.__func__ is not expected or current.__func__.__code__ is not code):
+            return False
+    return True
+
+
+def _direct_path(norm, layer):
+    # Inference tensors have no version counter. A wrapper can write in place
+    # between normalization and projection without changing the tensor identity.
+    attention = norm._hcu_gemma_input_parent_refs[0]()
+    decoder_ref, names, entries = layer._hcu_gemma_entries
+    decoder = decoder_ref()
+    return (getattr(decoder, "input_layernorm", None) is norm
+            and getattr(decoder, names[0], None) is attention
+            and getattr(attention, names[1], None) is layer
+            and all(_unchanged(module, methods) for module, methods in
+                    zip((decoder, norm, attention, layer), entries)))
+
+
 def bind_model(model):
     """Bind the stock Qwen Norm -> input projection path for compilation.
 
     The compiled carrier assumes that this direct path does not write the
-    returned Norm tensor before the projection. Custom preprocessing must
-    disable this binding and quantize its current input instead. Eager calls
+    returned Norm tensor before the projection. Unknown implementations
+    skip binding and quantize their current input instead. Eager calls
     never consume the module carrier, including with the compile flag enabled:
     inference tensors have no version counter that could prove no intervening
     write. No device value or version counter is read while tracing a graph.
@@ -204,18 +276,24 @@ def bind_model(model):
         return
     from vllm.model_executor.models.utils import PPMissingLayer
 
+    layers = model.language_model.model.layers
+    if not layers:
+        raise RuntimeError("No Gemma normalization producers bound")
     bindings = []
-    has_remote_layers = False
-    for index, layer in enumerate(model.language_model.model.layers):
+    for index, layer in enumerate(layers):
         if isinstance(layer, PPMissingLayer):
-            has_remote_layers = True
             continue
         norm = getattr(layer, "input_layernorm", None)
-        attention = getattr(layer, "linear_attn", None)
-        projection = getattr(attention, "in_proj_qkvz", None)
+        names = ("linear_attn", "in_proj_qkvz")
+        attention = getattr(layer, names[0], None)
+        projection = getattr(attention, names[1], None)
         if projection is None:
-            attention = getattr(layer, "self_attn", None)
-            projection = getattr(attention, "qkv_proj", None)
+            names = ("self_attn", "qkv_proj")
+            attention = getattr(layer, names[0], None)
+            projection = getattr(attention, names[1], None)
+        entries = tuple(_declared_path(m) for m in (layer, norm, attention, projection))
+        if not all(entries):
+            continue
         method = getattr(projection, "quant_method", None)
         if not (norm is not None and projection is not None
                 and getattr(projection, "tp_size", None) == 1
@@ -228,14 +306,10 @@ def bind_model(model):
                 "Gemma module fusion requires an explicit TP1 INT8 input projection "
                 f"per decoder layer (layer={index}, tp_size={getattr(projection, 'tp_size', None)}, dtype={dtype})"
             )
-        bindings.append((norm, projection, weakref.ref(attention)))
-    if not bindings:
-        if has_remote_layers:
-            return
-        raise RuntimeError("No Gemma normalization producers bound")
+        bindings.append((norm, projection, weakref.ref(attention), (weakref.ref(layer), names, entries)))
 
     # Validate the entire model before publishing any producer/consumer pair.
-    for norm, projection, parent in bindings:
+    for norm, projection, parent, entries in bindings:
         norm._hcu_gemma_bound = True
         norm._hcu_gemma_packed = None
         # Attention's input hook runs between this norm and its projection.
@@ -244,6 +318,7 @@ def bind_model(model):
         # The norm is already registered in the decoder. This non-owning
         # reference creates neither duplicate state_dict entries nor cycles.
         object.__setattr__(projection, "_hcu_gemma_norm_producer", norm)
+        projection._hcu_gemma_entries = entries
     logger.info("HCU Gemma module producers bound count=%d", len(bindings))
     if BOUND_ONLY:
         logger.info("HCU Gemma bound-only quantization enabled; unbound norms keep native RMS")
@@ -265,6 +340,8 @@ def _compiled_operand_audit_fake(q, scale):
 
 def take(layer, x):
     """Consume once on the bound, compiled, direct path; otherwise requantize."""
+    from vllm_hcu.patch.worker.op_opt._common import has_vision_quant_override
+
     if COMPILED_ENABLED:
         producer = getattr(layer, "_hcu_gemma_norm_producer", None)
         if producer is not None:
@@ -277,6 +354,7 @@ def take(layer, x):
                 return None
             if (packed is not None and packed[0] is x
                     and fusion_enabled(compiled=True) and hooks_allow(producer, layer)
+                    and _direct_path(producer, layer) and not has_vision_quant_override(layer)
                     and not (getattr(layer, 'input_is_parallel', True) is False
                              and getattr(layer, 'tp_size', 1) > 1)):
                 if AUDIT:
@@ -297,6 +375,8 @@ def take(layer, x):
     # A module binding cannot rule out an in-place write in eager mode.
     safe = (version is not None and version == _version(x)
             and producer is not None and hooks_allow(producer, layer)
+            # A wrapped projection can still change x after this version check.
+            and _unchanged(layer, _declared_path(layer)) and not has_vision_quant_override(layer)
             and not (getattr(layer, 'input_is_parallel', True) is False
                      and getattr(layer, 'tp_size', 1) > 1))
     discard(x)

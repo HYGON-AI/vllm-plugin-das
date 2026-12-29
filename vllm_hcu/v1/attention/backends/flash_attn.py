@@ -25,11 +25,13 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm_hcu.v1.attention.backends.fa_utils import (
+    can_bypass_varlen,
     flash_attn_supports_fp8,
     flash_attn_supports_quant_query_input,
     get_flash_attn_version,
     is_fa_version_supported,
     is_flash_attn_varlen_func_available,
+    original_function_guard,
     requires_e4m3_stride_aware_paged_attention,
 )
 from vllm_hcu.v1.attention.kv_cache_layout import get_kv_cache_layout
@@ -1204,6 +1206,7 @@ class FlashAttentionImpl(AttentionImpl):
                 and not torch.compiler.is_compiling() and henvs.optional_custom_op_enabled()
                 and self.dcp_world_size == 1 and attn_type == AttentionType.DECODER
                 and _get_flash_attn_mode() == "varlen"
+                and _uses_native_varlen_path(self)
                 and _gfx936_prefill(
                     self, layer, query, key_cache, value_cache, output, attn_metadata,
                     _get_native_sliding_window(
@@ -1986,6 +1989,20 @@ class FlashAttentionImpl(AttentionImpl):
         if attention_output is not None and attention_output is not output:
             output.copy_(attention_output)
         return output
+
+
+_is_native_varlen_selector = original_function_guard(_select_flash_attn_varlen_func)
+_is_native_split_pd = original_function_guard(FlashAttentionImpl._forward_split_pd)
+
+
+def _uses_native_varlen_path(impl: FlashAttentionImpl) -> bool:
+    split = impl._forward_split_pd
+    return (
+        _is_native_varlen_selector(_select_flash_attn_varlen_func)
+        and can_bypass_varlen(flash_attn_varlen_func)
+        and getattr(split, "__self__", None) is impl
+        and _is_native_split_pd(getattr(split, "__func__", None))
+    )
 
 
 def use_cascade_attention(

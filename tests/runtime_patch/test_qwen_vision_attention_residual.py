@@ -79,6 +79,24 @@ def test_compiled_attention_keeps_residual_projection(monkeypatch, wrapper, enab
     torch.testing.assert_close(compiled(x), (direct, residual))
 
 
+@pytest.mark.parametrize("name", ["forward", "_call_impl"])
+def test_compiled_call_guard_tracks_instance_replacement(name):
+    from vllm_hcu.patch.worker.op_opt._common import has_vision_call_override
+
+    attention = torch.nn.Identity()
+
+    @torch.compile(backend="eager", fullgraph=True)
+    def run(x):
+        return x + 7 if has_vision_call_override(attention) else x * 2
+
+    x = torch.ones(1)
+    torch.testing.assert_close(run(x), x * 2)
+    setattr(attention, name, lambda x: x + 7)
+    torch.testing.assert_close(run(x), x + 7)
+    delattr(attention, name)
+    torch.testing.assert_close(run(x), x * 2)
+
+
 @pytest.mark.parametrize("override", ["subclass", "instance", "wrapper", "preinstalled", "proxy"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_residual_honors_replaced_attention_forward(monkeypatch, override, enabled):
@@ -144,7 +162,10 @@ def test_residual_honors_replaced_attention_forward(monkeypatch, override, enabl
 
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("inside", [False, True])
-@pytest.mark.parametrize("change", ["pre", "post", "global_pre", "global_post", "instance", "class"])
+@pytest.mark.parametrize("change", [
+    "pre", "post", "global_pre", "global_post", "instance", "class",
+    "__call__", "_call_impl", "_compiled_call_impl",
+])
 def test_norm_can_customize_current_attention(monkeypatch, enabled, inside, change):
     monkeypatch.setenv("VLLM_HCU_VISION_STRIDED_ROPE", str(int(enabled)))
     monkeypatch.setenv("VLLM_HCU_VISION_NORM_QUANT", str(int(inside)))
@@ -175,6 +196,12 @@ def test_norm_can_customize_current_attention(monkeypatch, enabled, inside, chan
             attention.forward = lambda x, **kw: shift(original(x, **kw))
         elif change == "class":
             Attention.forward = lambda self, x, **kw: shift(original(x, **kw))
+        elif change == "__call__":
+            call = Attention.__call__
+            Attention.__call__ = lambda self, *a, **kw: shift(call(self, *a, **kw))
+        elif change in ("_call_impl", "_compiled_call_impl"):
+            call = attention._call_impl
+            setattr(attention, change, lambda *a, **kw: shift(call(*a, **kw)))
         elif change.endswith("pre"):
             register = (torch.nn.modules.module.register_module_forward_pre_hook
                         if change == "global_pre" else attention.register_forward_pre_hook)

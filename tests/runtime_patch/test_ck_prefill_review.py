@@ -44,16 +44,26 @@ class Bounds:
         return list(self.values)
 
 
+@torch.compiler.disable
+def chunk_gated_delta_rule(initial_state):
+    return 'native', initial_state.clone() if initial_state is not None else None
+
+
+fla_chunk_gated_delta_rule = chunk_gated_delta_rule
+
+
 class ChunkGatedDeltaRule:
     def forward_native(self, q, k, v, g, beta, initial_state, output_final_state,
                        cu_seqlens=None, chunk_indices=None, chunk_offsets=None,
                        use_qk_l2norm_in_kernel=True, core_attn_out=None):
         self.original(initial_state, tuple(cu_seqlens.tolist()), output_final_state)
-        return 'native', initial_state.clone() if initial_state is not None else None
+        return fla_chunk_gated_delta_rule(initial_state)
 
 
 def configure(monkeypatch, grouped=False):
     import vllm.logger
+    monkeypatch.setitem(sys.modules, 'vllm.third_party.flash_linear_attention.ops.chunk',
+                        sys.modules[__name__])
     monkeypatch.setattr(vllm.logger, 'init_logger', lambda name: SimpleNamespace(
         info_once=Mock(), warning_once=Mock(), info=Mock()))
     monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
@@ -122,6 +132,44 @@ def test_declared_forward_signature_drift_still_fails(monkeypatch):
     monkeypatch.setattr(ChunkGatedDeltaRule.forward_native, '__defaults__', ())
     with pytest.raises(PatchCompatibilityError):
         ck.install(sys.modules[__name__])
+
+
+@pytest.mark.parametrize('stage', ['pre', 'both', 'late'])
+def test_preserve_fla_postprocessing(monkeypatch, stage):
+    module = sys.modules[__name__]
+    original = fla_chunk_gated_delta_rule
+
+    @functools.wraps(original)
+    def wrapped(state):
+        output, final = original(state)
+        return output, final + 7
+
+    if stage != 'late':
+        configure(monkeypatch)
+        monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_CPU_METADATA', '1')
+        install_metadata = Mock()
+        monkeypatch.setattr(ck, '_install_cpu_metadata', install_metadata)
+        monkeypatch.setitem(sys.modules, 'vllm.v1.attention.backends.gdn_attn',
+                            SimpleNamespace(GDNAttentionMetadataBuilder=object))
+        monkeypatch.setattr(ChunkGatedDeltaRule, 'forward_native', ChunkGatedDeltaRule.forward_native)
+        monkeypatch.setattr(module, 'fla_chunk_gated_delta_rule', wrapped)
+        if stage == 'both':
+            monkeypatch.setattr(module, 'chunk_gated_delta_rule', wrapped)
+        assert not ck.install(module)
+        install_metadata.assert_not_called()
+        return
+
+    rule, args, native = fixture(monkeypatch)
+    monkeypatch.setattr(backend, '_prefill_requested', backend.AITER)
+    kernel = Mock(return_value=(Descriptor((8192, 32, 128)), args[5]))
+    monkeypatch.setattr(ck, '_load_ck_kernels', Mock(return_value=(kernel, Mock())))
+    with monkeypatch.context() as late:
+        late.setattr(module, 'fla_chunk_gated_delta_rule', wrapped)
+        assert torch.equal(rule.forward_native(*args)[1], args[5] + 7)
+        native.assert_called_once()
+        kernel.assert_not_called()
+    assert rule.forward_native(*args)[1] is args[5]
+    kernel.assert_called_once()
 
 
 def test_reinstall_preserves_later_wrapper_and_extra_kwargs(monkeypatch):

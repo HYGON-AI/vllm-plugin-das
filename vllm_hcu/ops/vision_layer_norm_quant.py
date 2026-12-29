@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from vllm.logger import init_logger
 
-from vllm_hcu.patch.worker.op_opt._common import declared_forward
+from vllm_hcu.patch.worker.op_opt._common import declared_forward, has_vision_call_override
 
 logger = init_logger("vllm." + __name__)
 _LAYER_NORM_FORWARD = declared_forward(torch.nn.LayerNorm)
@@ -24,7 +24,7 @@ def supports(norm, x, projection):
     if not (
         type(norm) is torch.nn.LayerNorm
         and torch.nn.LayerNorm.forward is _LAYER_NORM_FORWARD
-        and "forward" not in norm.__dict__
+        and not has_vision_call_override(norm)
         and norm.normalized_shape == (1152,)
         and norm.eps == 1e-6
         and not norm._forward_hooks

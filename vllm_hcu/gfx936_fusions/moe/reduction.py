@@ -4,21 +4,77 @@ import ast
 import functools
 import hashlib
 import importlib
+import inspect
 from pathlib import Path
 import sys
 
 import torch
+from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 import triton
 from triton.language import constexpr
 
-from vllm_hcu.model_executor.layers.fused_moe.aiter_moe_dispatch import (
-    _MOE_REDUCTION_SCOPE as _ROUTED,
-)
+from vllm_hcu.model_executor.layers.fused_moe import aiter_moe_dispatch as dispatch
 from vllm_hcu.platforms import envs as henvs
 
 from . import _warn_incompatible, verified_policy
 from ..aot import BinaryUnavailable, binary_kernel
 from ..model import Policy, _can_rewrite, _compile, _name, _source, eager
+
+_ROUTED = dispatch._MOE_REDUCTION_SCOPE
+
+
+def _reduction_consumers(native, aiter):
+    """Capture the actual lookup sites between SlimQuant and the shared add."""
+    from vllm_hcu.model_executor.layers import quantization
+    from vllm_hcu.model_executor.layers.quantization import (
+        compressed_tensors_moe_runtime as runtime,
+    )
+
+    unpack = native.__globals__.get("_unpack")
+    routed = native.__globals__.get("RoutedExperts")
+    modular = getattr(routed, "forward_modular", None)
+    apply = getattr(runtime, "apply_aiter_w4a8_moe", None)
+    execute = getattr(runtime, "execute_aiter_moe", None)
+    outplace = getattr(aiter, "outplace_fused_experts", None)
+    expert = getattr(aiter, "moe_c_fused_experts", None)
+    # AITER itself decorates this entry. Only its own compiler guard is
+    # transparent; unwrapping an arbitrary decorator would lose postprocessing.
+    guard = getattr(aiter, "torch_compile_guard", None)
+    # The compiler guard itself calls this public torch.ops binding.
+    expert_op = getattr(torch.ops.aiter, "moe_c_fused_experts", None)
+    if (not _can_rewrite(unpack, "_unpack", native.__module__)
+            or type(expert_op) is not torch._ops.OpOverloadPacket
+            or not isinstance(routed, type)
+            or not _can_rewrite(modular, "forward_modular", routed.__module__)
+            or not _can_rewrite(apply, "apply_aiter_w4a8_moe", runtime.__name__)
+            or execute is not dispatch.execute_aiter_moe
+            or not _can_rewrite(execute, "execute_aiter_moe", dispatch.__name__)
+            or not _can_rewrite(outplace, "outplace_fused_experts", aiter.__name__)
+            or not _can_rewrite(guard, "torch_compile_guard", "aiter.jit.utils.torch_guard")
+            or not inspect.isfunction(expert) or hasattr(expert, "__wrapped__")
+            or getattr(expert, "__globals__", None) is not guard.__globals__
+            or expert.__qualname__ != "torch_compile_guard.<locals>.decorator.<locals>.wrapper_custom"):
+        return None
+
+    codes = [(fn, fn.__code__) for fn in (unpack, modular, apply, execute, expert, outplace)]
+    expert_impl = expert_op.op
+
+    def unchanged(layer):
+        experts = getattr(layer, "routed_experts", None)
+        return (native.__globals__.get("_unpack") is unpack
+                and getattr(type(experts), "forward_modular", None) is modular
+                and "forward_modular" not in vars(experts)
+                and getattr(quantization, "compressed_tensors_moe_runtime", None) is runtime
+                and getattr(runtime, "apply_aiter_w4a8_moe", None) is apply
+                and getattr(runtime, "execute_aiter_moe", None) is execute
+                and sys.modules.get("aiter.fused_moe_c") is aiter
+                and getattr(aiter, "moe_c_fused_experts", None) is expert
+                and getattr(torch.ops.aiter, "moe_c_fused_experts", None) is expert_op
+                and expert_op.op is expert_impl
+                and getattr(aiter, "outplace_fused_experts", None) is outplace
+                and all(fn.__code__ is code for fn, code in codes))
+
+    return unchanged
 
 
 def _public_aiter_entry(expected_digest):
@@ -80,7 +136,8 @@ class Reduction:
             "_can_fuse_kimi_k3_latent_all_reduce", "_maybe_apply_routed_scale_to_output",
             "apply_routed_output_transform",
         ) if hasattr(runner, name)}
-        if (shared_entry is None or not _can_rewrite(native, "forward", runner.__module__)
+        if (type(shared_entry) is not torch._ops.OpOverloadPacket
+                or not _can_rewrite(native, "forward", runner.__module__)
                 or any(not _can_rewrite(fn, name, runner.__module__)
                        for name, fn in consumers.items())
                 or not _can_rewrite(reducer, "triton_moe_sum", "aiter.ops.triton.fused_moe")
@@ -91,6 +148,10 @@ class Reduction:
         if binding is None:
             return
         public, entry, entry_code = binding
+        shared_impl = shared_entry.op
+        direct = _reduction_consumers(native, aiter_module)
+        if direct is None:
+            return
         tree, lineno = _source(native)
         hooks = self
 
@@ -134,19 +195,25 @@ class Reduction:
 
         replacement = _compile(native, code, lineno, {"_gfx936_moe_final_sum": merge})
 
-        def can_defer(layer):
+        def can_defer(layer, tensor):
             method = getattr(layer, "_quant_method", None)
             expected = getattr(type(method), "_vllm_hcu_slimquant_moe_apply", None)
             # execute_aiter_moe resolves this binding on each call. Even an
             # in-place postprocessor needs the completed output before merge.
-            return (sys.modules.get("aiter.moe") is public
+            # Dispatch modes may postprocess the packet result without
+            # replacing the packet or any of the Python entry points.
+            return (not is_in_torch_dispatch_mode()
+                    and not torch.overrides.has_torch_function_unary(tensor)
+                    and sys.modules.get("aiter.moe") is public
                     and getattr(public, "aiter_moe", None) is entry
                     and entry.__code__ is entry_code
                     and aiter_module.triton_moe_sum is maybe_reduce
                     and getattr(aiter_module, "fused_experts_impl_marlin", None) is marlin
                     and getattr(layer, "_forward_entry", None) is shared_entry
+                    and shared_entry.op is shared_impl
                     and expected is not None and "apply" not in vars(method)
                     and type(method).apply is expected
+                    and direct(layer)
                     and all(name not in vars(layer) and getattr(type(layer), name, None) is fn
                             for name, fn in consumers.items()))
 
@@ -156,7 +223,7 @@ class Reduction:
             source, output = input_tensor, output_tensor
             if (scope is not None and henvs.optional_custom_op_enabled()
                     and scope.get("public_code") is entry_code
-                    and can_defer(scope["layer"])  # Callbacks can install wrappers mid-forward.
+                    and can_defer(scope["layer"], source)  # Recheck after callbacks.
                     and not kwargs and output.shape == (scope["rows"], 2048)
                     and output.dtype == torch.bfloat16 and output.is_contiguous()
                     and source.shape == (scope["rows"], 8, 2048)
@@ -194,7 +261,7 @@ class Reduction:
                     or layer.routed_scaling_factor != 1.0
                     or layer.routed_input_transform is not None
                     or layer.routed_output_transform is not None or layer._ep_fused_combine
-                    or layer.shared_experts is None or not can_defer(layer)):
+                    or layer.shared_experts is None or not can_defer(layer, hidden_states)):
                 return native(layer, hidden_states, *args, **kwargs)
             scope = {"layer": layer, "rows": rows, "device": hidden_states.device,
                      "public_entry": entry,

@@ -17,6 +17,7 @@ import torch
 
 from tests.fixtures.gfx936 import load_provider, stub_fusion_binaries
 from vllm_hcu.gfx936_fusions import model, moe
+from vllm_hcu.model_executor.layers import quantization
 from vllm_hcu.model_executor.layers.fused_moe.aiter_moe_dispatch import execute_aiter_moe
 from vllm_hcu.patch.import_coordinator import ExactImportCoordinator
 from vllm_hcu.patch.runtime_state import PatchRegistry, PatchStatus
@@ -325,6 +326,10 @@ def test_optional_reduction_import(monkeypatch, runtime, caplog, missing):
         moe._warn_incompatible.cache_clear()
 
 
+def _unpack(result):
+    return result
+
+
 @pytest.fixture
 def reduction_case(monkeypatch, runtime, marlin, tmp_path):
     _, _, reduction = runtime
@@ -341,11 +346,49 @@ def reduction_case(monkeypatch, runtime, marlin, tmp_path):
         calls.append("fused")
         return shared + 2.
 
+    # Use the actual dispatch helper and exercise each result consumer.
+    adapter = ModuleType("test_runtime")
+    adapter.execute_aiter_moe = execute_aiter_moe
+    exec("""
+def apply_aiter_w4a8_moe(layer, x):
+    return execute_aiter_moe(None, hidden_states=x, w1=layer.partial, w2=layer.out,
+                             topk_weights=None, topk_ids=None)
+""", vars(adapter))
+    monkeypatch.setattr(quantization, "compressed_tensors_moe_runtime", adapter, raising=False)
+    guard = ModuleType("aiter.jit.utils.torch_guard")
+    guard.torch = torch
+    exec("""
+def torch_compile_guard():
+    def decorator(fn):
+        def wrapper_custom(*args):
+            return torch.ops.aiter.moe_c_fused_experts(*args)
+        return wrapper_custom
+    return decorator
+""", vars(guard))
+    marlin.torch_compile_guard = guard.torch_compile_guard
+    monkeypatch.setitem(sys.modules, "aiter.fused_moe_c", marlin)
+    exec("""
+def outplace_fused_experts(partial, out):
+    return triton_moe_sum(partial, out)
+
+@torch_compile_guard()
+def moe_c_fused_experts(partial, out):
+    return outplace_fused_experts(partial, out)
+""", vars(marlin))
+    expert_op = torch._ops.OpOverloadPacket(
+        "aiter::moe_c_fused_experts", "moe_c_fused_experts",
+        lambda *args: marlin.outplace_fused_experts(*args), [])
+    monkeypatch.setattr(torch.ops.aiter, "moe_c_fused_experts", expert_op, raising=False)
+
+    class Experts:
+        def forward_modular(self, layer, x):
+            return quantization.compressed_tensors_moe_runtime.apply_aiter_w4a8_moe(layer, x)
+
+    monkeypatch.setitem(globals(), "RoutedExperts", Experts)
+
     class Quant:
         def apply(self, layer, hidden_states):
-            return hidden_states, execute_aiter_moe(
-                None, hidden_states=hidden_states, w1=layer.partial, w2=layer.out,
-                topk_weights=None, topk_ids=None)
+            return hidden_states, layer.routed_experts.forward_modular(layer, hidden_states)
 
         _vllm_hcu_slimquant_moe_apply = apply
 
@@ -364,14 +407,18 @@ def reduction_case(monkeypatch, runtime, marlin, tmp_path):
             return outputs
 
         def forward(self, hidden_states):
-            shared_output, fused_output = self._forward_entry(self, hidden_states)
+            result = self._forward_entry(self, hidden_states)
+            shared_output, fused_output = _unpack(result)
             return shared_output + fused_output
 
     def shared_entry(layer, hidden_states):
         return layer._forward_impl(hidden_states)
 
+    shared_entry = torch._ops.OpOverloadPacket(
+        "vllm::moe_forward_shared", "moe_forward_shared", shared_entry, [])
     monkeypatch.setattr(torch.ops.vllm, "moe_forward_shared", shared_entry, raising=False)
     runner = Runner()
+    runner.routed_experts = Experts()
     runner._quant_method = Quant()
     runner._forward_entry = shared_entry
     runner.before_reduce = lambda: None
@@ -390,13 +437,88 @@ def reduction_case(monkeypatch, runtime, marlin, tmp_path):
     public = ModuleType("aiter.moe")
     public.__file__ = str(tmp_path / "moe.py")
     public.marlin = marlin
-    source = b"def aiter_moe(w1, w2, **kwargs):\n    return marlin.triton_moe_sum(w1, w2)\n"
+    source = b"def aiter_moe(w1, w2, **kwargs):\n    return marlin.moe_c_fused_experts(w1, w2)\n"
     Path(public.__file__).write_bytes(source)
     exec(compile(source, public.__file__, "exec"), vars(public))
     monkeypatch.setitem(sys.modules, "aiter.moe", public)
     policy.data["aiter_moe_sha256"] = hashlib.sha256(source).hexdigest()
     monkeypatch.setattr(reduction, "moe_sum_add", fused)
     return runner, calls, reduction.Reduction(policy)
+
+
+@pytest.mark.parametrize("stage", ["pre", "late", "during"])
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("key", [
+    "_unpack", "forward_modular", "apply_aiter_w4a8_moe", "execute_aiter_moe",
+    "moe_c_fused_experts", "outplace_fused_experts", "expert_op",
+])
+def test_intermediate_postprocessing(monkeypatch, reduction_case, stage, inplace, key):
+    runner, calls, hooks = reduction_case
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    if key == "_unpack":
+        owner = sys.modules[__name__]
+    elif key == "forward_modular":
+        owner = type(runner.routed_experts)
+    elif key in ("apply_aiter_w4a8_moe", "execute_aiter_moe"):
+        owner = quantization.compressed_tensors_moe_runtime
+    elif key == "expert_op":
+        owner, key = torch.ops.aiter, "moe_c_fused_experts"
+    else:
+        owner = runner.aiter
+    original = getattr(owner, key)
+
+    @functools.wraps(original)
+    def wrapped(*args, **kwargs):
+        result = original(*args, **kwargs)
+        out = result[1] if key == "_unpack" else result
+        assert torch.all(out == 2)
+        out = out.add_(7) if inplace else out + 7
+        return (result[0], out) if key == "_unpack" else out
+
+    x = torch.ones_like(runner.out)
+    runner.out.fill_(float("nan"))
+    with monkeypatch.context() as changes:
+        def wrap():
+            changes.setattr(owner, key, wrapped)
+
+        if stage == "pre":
+            wrap()
+        hooks.install_moe(type(runner), runner.aiter)
+        if stage == "during":
+            changes.setattr(runner, "before_reduce", wrap)
+        elif stage == "late":
+            wrap()
+        partial, out = runner.partial, runner.out
+        for rows in (1024, 512):
+            runner.partial, runner.out = partial[:rows], out[:rows].fill_(float("nan"))
+            assert torch.all(runner.forward(x[:rows]) == 10)
+        runner.partial, runner.out = partial, out
+    if stage == "pre":
+        hooks.install_moe(type(runner), runner.aiter)
+    assert torch.all(runner.forward(x) == 3)
+    assert calls == ["native", "native", "fused"]
+
+
+def test_operator_modes_observe_completed_reduction(monkeypatch, reduction_case):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class TraceOps(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            return func(*args, **(kwargs or {}))
+
+    class TraceFunctions(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            return func(*args, **(kwargs or {}))
+
+    runner, calls, hooks = reduction_case
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    hooks.install_moe(type(runner), runner.aiter)
+    x = torch.ones_like(runner.out)
+    for mode in (TraceOps(), TraceFunctions()):
+        with mode:
+            assert torch.all(runner.forward(x) == 3)
+    assert torch.all(runner.forward(x) == 3)
+    assert calls == ["native", "native", "fused"]
 
 
 @pytest.mark.parametrize("change", ["missing", "unreadable", "modified", "proxy"])

@@ -13,9 +13,10 @@ pytestmark = pytest.mark.skipif(
     reason='explicit physical-card owner authorization required')
 
 
-def pair():
+def pair(*, custom_attention=False):
     import torch
     from types import SimpleNamespace
+    from unittest.mock import patch
     from vllm_hcu.ops import gemma_norm_quant as quant
     from vllm_hcu.ops.gemma_rms_norm import HcuGemmaRMSNorm
     from vllm_hcu.model_executor.layers.quantization.int8_runtime import apply_int8_linear
@@ -24,7 +25,9 @@ def pair():
     assert torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] == 'gfx936'
 
     class Norm(torch.nn.Module):
-        forward = HcuGemmaRMSNorm.forward_hip
+        def forward(self, x):
+            return HcuGemmaRMSNorm.forward_hip(self, x)
+
         def __init__(self):
             super().__init__()
             self.weight = torch.nn.Parameter(torch.randn(2048, device='cuda', dtype=torch.bfloat16) * .05,
@@ -52,16 +55,23 @@ def pair():
         def forward(self, x):
             return self.qkv_proj(x)
 
+    class DecoratedAttention(Attention):
+        def forward(self, x):
+            return super().forward(x.neg_())
+
     class Pipeline(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.input_layernorm = Norm()
-            self.self_attn = Attention()
+            self.self_attn = DecoratedAttention() if custom_attention else Attention()
         def forward(self, x):
             return self.self_attn(self.input_layernorm(x))
 
     model = Pipeline()
-    quant.bind_model(SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=[model]))))
+    stock = {cls.__name__: cls for cls in (Pipeline, Norm, Attention, Projection)}
+    with patch.object(quant, '_stock_type', stock.get):
+        quant.bind_model(SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=[model]))))
+    assert getattr(model.input_layernorm, '_hcu_gemma_bound', False) is not custom_attention
     return model
 
 
@@ -111,6 +121,41 @@ def test_late_inference_hooks_requantize_current_carrier(location):
         assert (normalized < 0).all() and (projected < 0).all()
         assert model.input_layernorm._hcu_gemma_packed is None
         check_projection(model, normalized, projected)
+
+
+def test_prebound_attention_subclass_requantizes_current_carrier():
+    import torch
+    model = pair(custom_attention=True)
+    with torch.inference_mode():
+        x = torch.ones(32, 2048, dtype=torch.bfloat16, device='cuda')
+        for run in (model, torch.compile(model, fullgraph=True)):
+            current, projected = run(x)
+            assert (current < 0).all() and (projected < 0).all()
+            check_projection(model, current, projected)
+
+
+def test_compiled_attention_wrapper_requantizes_current_carrier(monkeypatch):
+    import functools
+    import torch
+
+    model = pair()
+    attention = model.self_attn
+    original = attention.forward
+
+    @functools.wraps(original)
+    def negate(x):
+        return original(x.neg_())
+
+    with torch.inference_mode():
+        x = torch.ones(32, 2048, dtype=torch.bfloat16, device="cuda")
+        compiled = torch.compile(model, fullgraph=True)
+        reference = compiled(x)
+        with monkeypatch.context() as changes:
+            changes.setattr(attention, "forward", negate)
+            current, projected = compiled(x)
+            assert (current < 0).all() and (projected < 0).all()
+            check_projection(model, current, projected)
+        assert all(torch.equal(a, b) for a, b in zip(compiled(x), reference))
 
 
 def test_compile_flag_eager_direct_write_requantizes_current_carrier():

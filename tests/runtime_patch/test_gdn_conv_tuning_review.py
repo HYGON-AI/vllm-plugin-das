@@ -13,6 +13,7 @@ import pytest
 import torch
 
 _CONV_MODULE = "vllm.model_executor.layers.mamba.ops.causal_conv1d"
+_causal_conv1d_fwd_kernel = {}  # Rebound in the launcher's own module.
 
 
 def causal_conv1d_fn(x, weight, conv_states, cache_indices, launch):
@@ -94,6 +95,24 @@ def test_decorated_launcher_keeps_wrapper_and_runs_once(invoke, launcher):
     assert invoke(wrapped, launch) is launch.return_value
     observed.assert_called_once_with()
     launch.assert_called_once()
+
+
+def test_cached_variant_follows_replaced_kernel(invoke, launcher, monkeypatch):
+    def causal_conv1d_fn(x, weight, conv_states, cache_indices, launch):
+        return _causal_conv1d_fwd_kernel[0](conv_states, BLOCK_N=256)
+
+    owner = sys.modules[_CONV_MODULE]
+    fn = FunctionType(causal_conv1d_fn.__code__, vars(owner))
+    owner.causal_conv1d_fn = fn
+    kernel = {0: lambda x, **kwargs: x[1] + 2}
+    owner._causal_conv1d_fwd_kernel = kernel
+    monkeypatch.setenv("VLLM_HCU_GDN_CONV_TILE_AUDIT", "0")
+    assert invoke(fn, None).item() == 2
+    owner._causal_conv1d_fwd_kernel = {0: lambda *a, **kw: kernel[0](*a, **kw) + 7}
+    assert invoke(fn, None).item() == 9
+    owner._causal_conv1d_fwd_kernel = kernel
+    assert invoke(fn, None).item() == 2
+    assert owner.causal_conv1d_fn is fn
 
 
 def test_closure_preserves_local_binding(invoke):

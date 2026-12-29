@@ -154,16 +154,32 @@ def _run_cpu_suite():
             return int8.apply_int8_linear(x, self.weight, torch.ones((1, 1)), x.dtype,
                                           x_and_scale_quanted=self.last_carrier)
 
-    def bound_pair():
-        producer, consumer = norm.HcuGemmaRMSNorm(), Projection()
-        attention = torch.nn.Module()
-        attention.qkv_proj = consumer
-        attention.forward = lambda x: attention.qkv_proj(x)
+    class Attention(torch.nn.Module):
+        def forward(self, x):
+            return self.qkv_proj(x)
+
+    class Decoder(torch.nn.Module):
+        def forward(self, x):
+            return self.self_attn(self.input_layernorm(x))
+
+    assert quant._stock_type('HcuGemmaRMSNorm') is norm.HcuGemmaRMSNorm
+    stock = (Decoder, norm.HcuGemmaRMSNorm, Attention, Projection)
+    quant._stock_type = {cls.__name__: cls for cls in stock}.get
+
+    def make_decoder(attention_cls=Attention):
+        decoder = Decoder()
+        decoder.input_layernorm = norm.HcuGemmaRMSNorm()
+        decoder.self_attn = attention_cls()
+        decoder.self_attn.qkv_proj = Projection()
+        return decoder
+
+    def bound_pair(attention_cls=Attention):
+        decoder = make_decoder(attention_cls)
+        producer, consumer = decoder.input_layernorm, decoder.self_attn.qkv_proj
         model = types.SimpleNamespace(language_model=types.SimpleNamespace(model=types.SimpleNamespace(
-            layers=[types.SimpleNamespace(input_layernorm=producer, self_attn=attention)])))
+            layers=[decoder])))
         quant.bind_model(model)
-        # Retain the actual intervening module as the real decoder does.
-        object.__setattr__(consumer, '_test_attention_owner', attention)
+        object.__setattr__(consumer, '_test_decoder', decoder)
         return producer, consumer
 
     class Contracts(unittest.TestCase):
@@ -173,27 +189,19 @@ def _run_cpu_suite():
             events.update(norm=0, quant=0, gemm=[])
 
         def test_only_local_pipeline_layers_bind(self):
-            attention = torch.nn.Module()
-            attention.qkv_proj = Projection()
-            norm_layer = norm.HcuGemmaRMSNorm()
-            local = types.SimpleNamespace(input_layernorm=norm_layer, self_attn=attention)
+            local = make_decoder()
             layers = [missing.PPMissingLayer(), local, missing.PPMissingLayer()]
             model = types.SimpleNamespace(language_model=types.SimpleNamespace(
                 model=types.SimpleNamespace(layers=layers)))
             quant.bind_model(model)
-            self.assertIs(attention.qkv_proj._hcu_gemma_norm_producer, norm_layer)
+            self.assertIs(local.self_attn.qkv_proj._hcu_gemma_norm_producer, local.input_layernorm)
             layers.pop(1)
             quant.bind_model(model)
 
         def test_validate_all_layers_before_binding(self):
             for tp, dtype in ((2, torch.int8), (1, torch.bfloat16)):
                 with self.subTest(tp=tp, dtype=dtype):
-                    layers = []
-                    for _ in range(2):
-                        attention = torch.nn.Module()
-                        attention.qkv_proj = Projection()
-                        layers.append(types.SimpleNamespace(
-                            input_layernorm=norm.HcuGemmaRMSNorm(), self_attn=attention))
+                    layers = [make_decoder(), make_decoder()]
                     model = types.SimpleNamespace(language_model=types.SimpleNamespace(
                         model=types.SimpleNamespace(layers=layers)))
                     bad = layers[1].self_attn.qkv_proj
@@ -292,7 +300,7 @@ def _run_cpu_suite():
 
         def test_late_attention_parent_prehook_never_uses_stale_operand(self):
             producer, consumer = bound_pair()
-            attention = consumer._test_attention_owner
+            attention = consumer._test_decoder.self_attn
             attention.register_forward_pre_hook(lambda module, args: (args[0].neg_(),))
             with torch.inference_mode():
                 attention(producer(torch.ones(4, 2048, dtype=torch.bfloat16)))
@@ -347,6 +355,28 @@ def _run_cpu_suite():
                 self.assertTrue(output.eq(-1).all())
                 self.assertIsNone(quant.take(consumer, output))
 
+        def test_eager_declines_wrapped_quant_method(self):
+            class Method:
+                def supports_quanted_inputs(self):
+                    return True
+
+                def apply(self, x, packed):
+                    return packed if packed is not None else quantize(x)
+
+                _vllm_hcu_slimquant_apply = apply
+
+            quant.COMPILED_ENABLED = False
+            producer, consumer = norm.HcuGemmaRMSNorm(), Projection()
+            method = consumer.quant_method = Method()
+            original = method.apply
+            with torch.no_grad():
+                x = torch.ones(4, 2048, dtype=torch.bfloat16)
+                with patch.object(quant, '_execute', return_value=(x, *quantize(x))):
+                    quant.apply(x, None, producer.weight, producer=producer)
+                method.apply = lambda x, packed: original(x.neg_(), packed)
+                q, _ = method.apply(x, quant.take(consumer, x))
+                self.assertTrue(q.eq(-127).all())
+
         def test_eager_checks_policy_only_for_a_pending_operand(self):
             quant.COMPILED_ENABLED = False
             producer, consumer = norm.HcuGemmaRMSNorm(), Projection()
@@ -380,6 +410,68 @@ def _run_cpu_suite():
                 output = ns[f.name](layer, x, (torch.ones_like(x, dtype=torch.int8), torch.ones((4, 1))))
             self.assertEqual(tuple(output.shape), (4, 1))
             self.assertEqual(tuple(events['gemm'][-1][0].shape), (4, 1024))
+
+        def test_attention_subclass_before_binding_requantizes_after_in_place_change(self):
+            class DecoratedAttention(Attention):
+                def forward(self, x):
+                    return super().forward(x.neg_())
+
+            producer, consumer = bound_pair(DecoratedAttention)
+            decoder = consumer._test_decoder
+            with torch.inference_mode():
+                x = torch.ones(4, 2048, dtype=torch.bfloat16)
+                for run in (decoder, torch.compile(decoder, backend='eager', fullgraph=True)):
+                    self.assertTrue(run(x).eq(-2048).all())
+                    self.assertIsNone(consumer.last_carrier)
+            self.assertFalse(getattr(producer, '_hcu_gemma_bound', False))
+
+        def test_compiled_wrappers_requantize_after_in_place_change(self):
+            import functools
+
+            producer, consumer = bound_pair()
+            decoder = consumer._test_decoder
+            x = torch.ones(4, 2048, dtype=torch.bfloat16)
+
+            def wrap(original, post):
+                @functools.wraps(original)
+                def negate(*args):
+                    if post:
+                        return original(*args).neg_()
+                    args[-1].neg_()
+                    return original(*args)
+                return negate
+
+            with torch.inference_mode():
+                compiled = torch.compile(decoder, backend='eager', fullgraph=True)
+                self.assertTrue(compiled(x).eq(2048).all())
+                self.assertIsNotNone(consumer.last_carrier)
+                for obj in (producer, type(decoder.self_attn), consumer):
+                    with self.subTest(target=obj), patch.object(
+                        obj, 'forward', wrap(obj.forward, obj is producer)
+                    ):
+                        self.assertTrue(compiled(x).eq(-2048).all())
+                        self.assertIsNone(consumer.last_carrier)
+
+                class Proxy(torch.nn.Module):
+                    def forward(self, x):
+                        return consumer(x.neg_())
+
+                with patch.object(decoder.self_attn, 'qkv_proj', Proxy()):
+                    self.assertTrue(compiled(x).eq(-2048).all())
+                    self.assertIsNone(consumer.last_carrier)
+
+                def preprocess(self, x):
+                    return self.qkv_proj(x.neg_())
+
+                saved = Attention.forward.__code__
+                try:
+                    Attention.forward.__code__ = preprocess.__code__
+                    self.assertTrue(compiled(x).eq(-2048).all())
+                    self.assertIsNone(consumer.last_carrier)
+                finally:
+                    Attention.forward.__code__ = saved
+                self.assertTrue(compiled(x).eq(2048).all())
+                self.assertIsNotNone(consumer.last_carrier)
 
         def test_bound_hook_free_fullgraph_changed_input(self):
             producer, consumer = bound_pair()

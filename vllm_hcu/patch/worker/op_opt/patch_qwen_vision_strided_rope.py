@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from ._common import (
     already_applied,
     declared_forward,
+    has_vision_call_override,
     has_vision_quant_override,
     load_exact_module,
     passthrough_forward,
@@ -46,7 +47,7 @@ def _supports(attention, x, cos, sin):
         and qkv.tp_size == 1
         and type(attention.proj) is RowParallelLinear
         and attention.proj.tp_size == 1
-        and "forward" not in qkv.__dict__
+        and not has_vision_call_override(qkv)
         and QKVParallelLinear.forward is getattr(
             type(attention), "_vllm_hcu_vision_qkv_forward", QKVParallelLinear.forward
         )
@@ -111,7 +112,7 @@ def _supports_output_residual(attention, context, residual):
         and proj.tp_size == 1
         and proj.return_bias
         and not proj.skip_bias_add
-        and "forward" not in proj.__dict__
+        and not has_vision_call_override(proj)
         and RowParallelLinear.forward is getattr(
             type(attention), "_vllm_hcu_vision_proj_forward", RowParallelLinear.forward
         )
@@ -183,7 +184,7 @@ def apply_to_module(module: ModuleType) -> bool:
             is_native
             and type(layer) is cls
             and cls.forward is forward
-            and "forward" not in layer.__dict__
+            and not has_vision_call_override(layer)
             and not getattr(layer, "_forward_pre_hooks", None)
             and not getattr(layer, "_forward_hooks", None)
             and not torch.nn.modules.module._global_forward_pre_hooks

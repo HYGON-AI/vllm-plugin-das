@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from ._common import (
     already_applied,
     declared_forward,
+    has_vision_call_override,
     has_vision_quant_override,
     load_exact_module,
     passthrough_forward,
@@ -48,13 +49,9 @@ def _record_forwards(mlp_cls):
 def _has_activation_or_fc2_override(mlp):
     from vllm.model_executor.layers.linear import RowParallelLinear
 
-    # A custom FC2 callable may have no instance dictionary. In that case
-    # we cannot establish that it is safe to bypass the module call.
-    fc2_state = getattr(mlp.linear_fc2, "__dict__", None)
     return (
-        "forward" in mlp.act_fn.__dict__
-        or fc2_state is None
-        or "forward" in fc2_state
+        has_vision_call_override(mlp.act_fn)
+        or has_vision_call_override(mlp.linear_fc2)
         or torch.nn.GELU.forward is not getattr(
             type(mlp), "_vllm_hcu_vision_act_forward", torch.nn.GELU.forward
         )
@@ -128,7 +125,7 @@ def _supports_bias_projection(mlp, x):
     method = getattr(fc1, "quant_method", None)
     return (
         type(fc1) is ColumnParallelLinear
-        and "forward" not in fc1.__dict__
+        and not has_vision_call_override(fc1)
         and ColumnParallelLinear.forward is getattr(
             type(mlp), "_vllm_hcu_vision_fc1_forward", ColumnParallelLinear.forward
         )

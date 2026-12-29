@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from . import patch_qwen3_vision_gelu_quant as mlp_patch
 from ._common import (
     already_applied,
+    has_vision_call_override,
     load_exact_module,
     passthrough_forward,
     require_class,
@@ -30,7 +31,7 @@ logger = init_logger("vllm." + __name__)
 def _has_mlp_override(mlp):
     # GELU can install later. Wrappers can copy its marker, so check identity.
     cls = type(mlp)
-    return ("forward" in mlp.__dict__
+    return (has_vision_call_override(mlp)
             or getattr(cls, "forward", None) is not getattr(cls, mlp_patch._INSTALLED_FORWARD, None))
 
 

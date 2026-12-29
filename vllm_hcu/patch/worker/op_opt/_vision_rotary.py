@@ -7,7 +7,7 @@ from types import MethodType
 
 import torch
 
-from ._common import declared_forward
+from ._common import declared_forward, has_vision_call_override
 
 
 def record_rotary_dispatch(attention_cls):
@@ -39,7 +39,7 @@ def supports_rotary_dispatch(attention):
         and hip is not None
         and cls.forward is forward
         and cls.forward_hip is hip
-        and "forward" not in rope.__dict__
+        and not has_vision_call_override(rope)
         and "forward_hip" not in rope.__dict__
         # CustomOp caches the bound method at construction. Checking the
         # class alone misses a rebound method or one from another instance.

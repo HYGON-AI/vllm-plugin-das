@@ -9,6 +9,7 @@ import importlib
 import inspect
 import math
 import os
+import sys
 
 import torch
 
@@ -212,6 +213,22 @@ def install(qwen):
                     'chunk_offsets', 'use_qk_l2norm_in_kernel', 'core_attn_out'),
         defaults={'cu_seqlens': None, 'chunk_indices': None, 'chunk_offsets': None,
                   'use_qk_l2norm_in_kernel': True, 'core_attn_out': None})
+    # Core delegates through this module alias. Only the declared FLA entry
+    # and its own torch.compiler.disable decorator may be bypassed.
+    chunk = sys.modules.get('vllm.third_party.flash_linear_attention.ops.chunk')
+    fla = getattr(qwen, 'fla_chunk_gated_delta_rule', None)
+    if not inspect.isfunction(fla) or getattr(chunk, 'chunk_gated_delta_rule', None) is not fla:
+        return False
+    impl = getattr(fla, '__wrapped__', fla)
+    if impl is not fla and (fla.__globals__.get('__name__') != 'torch._dynamo.eval_frame'
+                            or not getattr(fla, '_torchdynamo_disable', False)
+                            or getattr(fla, '_torchdynamo_orig_callable', None) is not impl):
+        return False
+    if (not inspect.isfunction(impl) or impl.__globals__ is not vars(chunk)
+            or impl.__code__.co_name != 'chunk_gated_delta_rule' or impl.__closure__
+            or hasattr(impl, '__wrapped__')):
+        return False
+    fla_code, impl_code = fla.__code__, impl.__code__
     from vllm.logger import init_logger
     from ._gdn_backend import AITER, requested_backend
     logger = init_logger('vllm.' + __name__)
@@ -231,6 +248,8 @@ def install(qwen):
         # The builder runs before the first lazy CK lookup. Once absence is
         # confirmed, skip both snapshot creation and device metadata copies.
         return (kernels is not None and henvs.custom_ops_enabled()
+                and getattr(qwen, 'fla_chunk_gated_delta_rule', None) is fla
+                and fla.__code__ is fla_code and impl.__code__ is impl_code
                 and requested_backend('prefill') == AITER)
 
     if cpu_metadata:

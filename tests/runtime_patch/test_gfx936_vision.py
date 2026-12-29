@@ -191,10 +191,15 @@ def test_attention_preserves_existing_entry_and_fallback(monkeypatch, wrapper_fi
     assert calls == (["wrapper"] if route == "wrapper" else ["wrapper", "fusion"])
 
 
+_CUSTOMIZATIONS = [
+    (kind, globally) for kind in ("pre", "post", "forward", "_call_impl") for globally in (True, False)
+] + [("__call__", True), ("_compiled_call_impl", False)]
+
+
 def _customize(layer, kind, globally, seen):
-    if kind == "forward":
+    if kind not in ("pre", "post"):
         owner = type(layer) if globally else layer
-        original = owner.forward
+        original = owner._call_impl if kind == "_compiled_call_impl" else getattr(owner, kind)
 
         @functools.wraps(original)
         def forward(*args):
@@ -204,7 +209,7 @@ def _customize(layer, kind, globally, seen):
             seen.append(layer)
             return value + 7
 
-        return patch.object(owner, "forward", forward)
+        return patch.object(owner, kind, forward)
 
     pre = kind == "pre"
 
@@ -222,9 +227,8 @@ def _customize(layer, kind, globally, seen):
 
 
 @pytest.mark.parametrize("wrapper_first", [True, False])
-@pytest.mark.parametrize("kind,globally", [
-    (kind, globally) for kind in ("pre", "post", "forward") for globally in (True, False)
-] + [(kind, False) for kind in ("dispatch", "foreign", "class_hip", "flash")])
+@pytest.mark.parametrize("kind,globally", _CUSTOMIZATIONS + [
+    (kind, False) for kind in ("dispatch", "foreign", "class_hip", "flash")])
 def test_rotary_customization_after_install(monkeypatch, wrapper_first, globally, kind):
     stub_fusion_binaries(monkeypatch)
     vision = load_provider(monkeypatch, "vision")
@@ -716,9 +720,8 @@ def test_existing_gelu_patch_and_later_decorator(
         assert torch.all(block.mlp(x, gain=9) == 9)
 
 
-@pytest.mark.parametrize("globally", [True, False])
 @pytest.mark.parametrize("target", ["norm2", "mlp", "linear_fc1", "linear_fc2", "act_fn"])
-@pytest.mark.parametrize("kind", ["pre", "post", "forward"])
+@pytest.mark.parametrize("kind,globally", _CUSTOMIZATIONS)
 def test_norm_and_mlp_preserve_customizations(monkeypatch, vision_block, target, kind, globally):
     block, kernels = vision_block
     if target == "norm2":

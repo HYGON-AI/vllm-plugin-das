@@ -17,7 +17,6 @@ def _gfx936(device):
     return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx936"
 
 
-@functools.lru_cache(maxsize=8)
 def _variant(original, tile, warps):
     # Qwen's imported alias may be a plain proxy, even with copied metadata.
     # Only rewrite the function defined in the upstream launcher's namespace.
@@ -30,8 +29,13 @@ def _variant(original, tile, warps):
         or original.__closure__
     ):
         return None
+    return _compile_variant(original, original.__code__, tile, warps)
+
+
+@functools.lru_cache(maxsize=8)
+def _compile_variant(original, code, tile, warps):
     try:
-        source = inspect.getsource(original)
+        source = inspect.getsource(code)
     except (OSError, TypeError):
         return None
     tree = ast.parse(dedent(source))
@@ -53,9 +57,11 @@ def _variant(original, tile, warps):
         raise RuntimeError("The qualified causal-conv launch site changed")
     block.value = ast.Constant(tile)
     keywords.append(ast.keyword(arg="num_warps", value=ast.Constant(warps)))
-    namespace = dict(original.__globals__)
-    exec(compile(ast.fix_missing_locations(tree), original.__code__.co_filename, "exec"), namespace)
-    return functools.update_wrapper(namespace[original.__code__.co_name], original)
+    # Resolve kernel replacements at launch time without rebinding Core's function.
+    namespace = {}
+    exec(compile(ast.fix_missing_locations(tree), code.co_filename, "exec"),
+         original.__globals__, namespace)
+    return functools.update_wrapper(namespace[code.co_name], original)
 
 
 def run(original, bound):

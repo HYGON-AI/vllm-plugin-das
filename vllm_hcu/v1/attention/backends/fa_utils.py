@@ -886,6 +886,36 @@ varlen_fwd_unified = _with_kv_cache_layout(
 )
 
 
+def original_function_guard(function):
+    """Detect both rebinding and in-place code replacement on a Python function."""
+    code = function.__code__
+    return lambda current: current is function and function.__code__ is code
+
+
+# The layout adapter itself uses functools.wraps. Only its original, bare
+# vendor implementation may be bypassed by the full-batch prefill kernels.
+_is_native_vendor = (
+    original_function_guard(_flash_attn_varlen_func)
+    if inspect.isfunction(_flash_attn_varlen_func)
+    and not hasattr(_flash_attn_varlen_func, "__wrapped__")
+    and not _flash_attn_varlen_func.__closure__
+    and _flash_attn_varlen_func.__code__.co_name == "flash_attn_varlen_func"
+    and _flash_attn_varlen_func.__globals__.get("__name__") == "flash_attn.flash_attn_interface"
+    else None
+)
+_is_native_layout = original_function_guard(flash_attn_varlen_func)
+_is_native_paged_attention = original_function_guard(run_paged_attention)
+
+
+def can_bypass_varlen(entry: Callable[..., Any]) -> bool:
+    return (
+        _is_native_vendor is not None
+        and _is_native_layout(entry)
+        and _is_native_vendor(getattr(entry, "__wrapped__", None))
+        and _is_native_paged_attention(run_paged_attention)
+    )
+
+
 def can_use_paged_fp8_d192_fwd(
     key_cache: Tensor,
     value_cache: Tensor,

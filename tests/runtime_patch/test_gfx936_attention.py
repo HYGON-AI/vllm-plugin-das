@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host contracts for mixed prefill, independent of device kernel execution."""
 
+import functools
 import hashlib
 import importlib
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -19,10 +20,28 @@ from vllm_hcu.patch.import_coordinator import ExactImportCoordinator, OptionalPa
 from vllm_hcu.patch.runtime_state import PatchRegistry, PatchStatus
 
 
+def _postprocess(original):
+    @functools.wraps(original)
+    def wrapped(*args, **kwargs):
+        return original(*args, **kwargs).add_(7)
+
+    return wrapped
+
+
 @pytest.fixture
-def runtime(monkeypatch):
+def runtime(monkeypatch, request):
     stub_flash_attn_extensions(monkeypatch)
     stub_fusion_binaries(monkeypatch)
+
+    def flash_attn_varlen_func(q, k, v, *, layout, **kwargs):
+        return kwargs["out"].fill_(2).add_(kwargs.get("softcap", 0))
+
+    vendor = FunctionType(flash_attn_varlen_func.__code__,
+                          {"__name__": "flash_attn.flash_attn_interface"})
+    target = getattr(request, "param", None)
+    if target == "vendor":
+        vendor = _postprocess(vendor)
+    monkeypatch.setattr(sys.modules["flash_attn"], "flash_attn_varlen_func", vendor)
     from vllm_hcu.v1.attention.backends import fa_utils
 
     dispatch = load_provider(monkeypatch, "attention.dispatch")
@@ -44,7 +63,7 @@ def runtime(monkeypatch):
     backend = SimpleNamespace(FlashAttentionMetadataBuilder=Builder)
     dispatch.install_hcu_metadata(backend)
     return SimpleNamespace(backend=backend, utils=fa_utils, routes=routes, builder=Builder(),
-                           dispatch=dispatch, record=record)
+                           dispatch=dispatch, record=record, target=target)
 
 
 def _batch(runtime, suffix, blocks=64, interleaved=True, device="meta", *,
@@ -246,7 +265,13 @@ def test_full_batch_selected_before_split_pd(runtime, monkeypatch, split, suffix
     monkeypatch.setattr(fa, "_SPLIT_PD", split)
     monkeypatch.setattr(fa, "_get_flash_attn_mode", lambda: "varlen")
     native = []
-    monkeypatch.setattr(fa, "flash_attn_varlen_func", lambda **kw: native.append(kw["q"].size(0)))
+
+    def trace_native(kwargs):
+        # Trace below the public entry so custom dispatch still gets considered.
+        native.append(kwargs["q"].size(0))
+        return False
+
+    monkeypatch.setattr(runtime.utils, "_uses_direct_paged_attention", trace_native)
     cfg, layer, q, k, v, out, meta, _ = _batch(runtime, suffix)
     impl = object.__new__(fa.FlashAttentionImpl)
     vars(impl).update(vars(cfg), attn_type=fa.AttentionType.DECODER)
@@ -268,6 +293,65 @@ def test_full_batch_selected_before_split_pd(runtime, monkeypatch, split, suffix
     layer._k_scale_float = 2.0
     assert impl.forward(layer, q, q, q, cache, meta, out) is out
     assert native == ([2, suffix] if split else [2 + suffix])
+
+
+@pytest.mark.parametrize("runtime", [
+    "vendor", "entry", "selector", "paged", "class", "instance", "rebound",
+    "vendor_code", "entry_code", "selector_code", "paged_code", "split_code",
+], indirect=True)
+def test_prefill_preserves_varlen_postprocessing(runtime, monkeypatch):
+    from vllm_hcu.v1.attention.backends import flash_attn as fa
+
+    target = runtime.target
+    cfg, layer, q, k, v, out, meta, _ = _batch(runtime, 5, device="cpu")
+    impl = object.__new__(fa.FlashAttentionImpl)
+    vars(impl).update(vars(cfg), attn_type=fa.AttentionType.DECODER)
+    cache = torch.stack((k, v), dim=1).transpose(2, 3).contiguous().transpose(2, 3)
+    grouped = load_provider(monkeypatch, "attention.grouped_rows")
+    monkeypatch.setattr(grouped, "grouped", lambda p, *args: p["out"].fill_(2))
+    monkeypatch.setattr(fa, "_gfx936_prefill", runtime.backend._gfx936_prefill)
+    monkeypatch.setattr(fa, "_get_flash_attn_mode", lambda: "varlen")
+    monkeypatch.setattr(fa, "_SPLIT_PD", target in ("class", "instance", "rebound", "split_code"))
+    monkeypatch.setattr(runtime.utils, "_uses_direct_paged_attention", lambda _: False)
+
+    with monkeypatch.context() as patch:
+        expected = 9
+        if target == "entry":
+            patch.setattr(fa, "flash_attn_varlen_func", _postprocess(fa.flash_attn_varlen_func))
+        elif target == "selector":
+            patch.setattr(fa, "_select_flash_attn_varlen_func",
+                          lambda: _postprocess(fa.flash_attn_varlen_func))
+        elif target == "paged":
+            patch.setattr(runtime.utils, "run_paged_attention",
+                          _postprocess(runtime.utils.run_paged_attention))
+        elif target in ("class", "instance"):
+            owner = type(impl) if target == "class" else impl
+            patch.setattr(owner, "_forward_split_pd", _postprocess(owner._forward_split_pd))
+        elif target == "rebound":
+            other = object.__new__(type(impl))
+            vars(other).update(vars(impl), logits_soft_cap=7)
+            patch.setattr(impl, "_forward_split_pd", other._forward_split_pd)
+        elif target == "vendor_code":
+            def replacement(q, k, v, *, layout, **kwargs):
+                return kwargs["out"].fill_(2).add_(7)
+
+            patch.setattr(runtime.utils._flash_attn_varlen_func, "__code__", replacement.__code__)
+        elif target.endswith("_code"):
+            # Even a cloned code object invalidates the original dispatch contract.
+            fn = {
+                "entry_code": fa.flash_attn_varlen_func,
+                "paged_code": runtime.utils.run_paged_attention,
+                "split_code": type(impl)._forward_split_pd,
+                "selector_code": fa._select_flash_attn_varlen_func,
+            }[target]
+            patch.setattr(fn, "__code__", fn.__code__.replace())
+            expected = 2
+        assert impl.forward(layer, q, q, q, cache, meta, out) is out
+        assert (out == expected).all() and not runtime.routes
+
+    if target != "vendor":  # The preinstalled wrapper lives inside the adapter.
+        assert impl.forward(layer, q, q, q, cache, meta, out) is out
+        assert (out == 2).all() and runtime.routes == ["grouped_4"]
 
 
 @pytest.mark.parametrize("prompts", [1, 2])

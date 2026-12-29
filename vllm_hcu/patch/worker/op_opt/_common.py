@@ -16,16 +16,34 @@ class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""
 
 
+def _changed_method(obj, name, expected):
+    # Read the bound method so Dynamo guards instance replacements too.
+    bound = getattr(obj, name, None)
+    return (not isinstance(bound, MethodType) or bound.__func__ is not expected
+            or bound.__self__ is not obj)
+
+
+def has_vision_call_override(layer):
+    """A direct kernel also skips PyTorch's call dispatch before forward."""
+    from torch.nn import Module
+
+    if not isinstance(layer, Module):
+        state = getattr(layer, "__dict__", None)
+        return state is None or "forward" in state
+    return (
+        type(layer).__call__ is not Module._wrapped_call_impl
+        or type(layer)._call_impl is not Module._call_impl
+        or layer._compiled_call_impl is not None
+        or _changed_method(layer, "_call_impl", Module._call_impl)
+        or _changed_method(layer, "forward", type(layer).forward)
+    )
+
+
 def has_vision_quant_override(layer):
     """Avoid bypassing a custom W8A8 implementation or changing its bias."""
     def changed(obj, name, saved):
         expected = getattr(type(obj), saved, None)
-        if expected is None:
-            return False
-        # Read the bound method so Dynamo guards instance replacements too.
-        bound = getattr(obj, name, None)
-        return (not isinstance(bound, MethodType) or bound.__func__ is not expected
-                or bound.__self__ is not obj)
+        return expected is not None and _changed_method(obj, name, expected)
 
     return changed(
         getattr(layer, "quant_method", None), "apply", "_vllm_hcu_slimquant_apply"
