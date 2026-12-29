@@ -163,6 +163,64 @@ class Tests(unittest.TestCase):
         cfg.kv_transfer_config = object()
         self.assertFalse(guard.supported(owner, object()))
 
+    def test_supernode_idle_guard(self):
+        import idle_guard as guard
+        from stage_idle import BASE, stage
+
+        src = Path(__file__).resolve().parents[2] / "adapter_extension/src"
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "candidate"
+            stage(src, dest)
+            self.assertIn(
+                "idle_only(self, dp_sync_state, supernode=True)",
+                (dest / BASE / "dfly_speculator.py").read_text(),
+            )
+        p = SimpleNamespace(
+            is_moe_model=False,
+            enable_expert_parallel=False,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            pipeline_parallel_size=1,
+            tensor_parallel_size=1,
+            data_parallel_size=16,
+        )
+        transfer = SimpleNamespace(
+            kv_role="kv_consumer", kv_connector="MooncakeConnector"
+        )
+        owner = SimpleNamespace(
+            dp_size=16,
+            _flash_pd=True,
+            _flash_ep_graph=True,
+            _hy4_pd_role=None,
+            _hisparse_config_owner=None,
+            vllm_config=SimpleNamespace(kv_transfer_config=transfer),
+            _draft_vllm_config=SimpleNamespace(
+                kv_transfer_config=None, parallel_config=p
+            ),
+        )
+
+        def valid():
+            return guard.supported(owner, object(), supernode=True)
+
+        self.assertTrue(valid())
+        self.assertFalse(guard.idle_only(owner, object(), supernode=True))
+        transfer.kv_role = "kv_producer"
+        self.assertFalse(valid())
+        owner._flash_pd = False
+        owner.vllm_config.kv_transfer_config = None
+        p.data_parallel_size = owner.dp_size = 8
+        self.assertTrue(valid())
+        for field in (
+            "is_moe_model",
+            "enable_expert_parallel",
+            "tensor_parallel_size",
+            "data_parallel_size",
+        ):
+            old = getattr(p, field)
+            setattr(p, field, 2)
+            self.assertFalse(valid())
+            setattr(p, field, old)
+
     def test_route(self):
         c = SimpleNamespace(
             core_engines=[b"A", b"B"],

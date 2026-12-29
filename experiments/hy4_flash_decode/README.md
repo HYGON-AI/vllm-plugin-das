@@ -173,3 +173,11 @@ For variable acceptance across small warmups, use a fresh output path and
 The sample size is capped at the fill count. The same consecutive 5% TPOT
 stability gate and all cache and completion checks apply. Retain earlier
 unstable warmups and never combine them with the timed repeats.
+
+For a supernode DP8 or DP16 test, stage the idle variant from the corresponding
+validated plugin tree. The source digest selects a TP1-specific guard. The draft
+has no KV connector or expert communication. The target can be a standalone
+decoder or a native Mooncake consumer. Check the first skip per idle worker in
+the server log (`HY4 discarded local dummy draft skipped DP`). An all-active
+trace must still show draft evaluation on every busy rank. Reject any differences
+in deterministic replay. This change is only applied in the staged copy.
