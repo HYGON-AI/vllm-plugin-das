@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Keep small Qwen4 DMTP SiLU launches parallel on gfx936.
+"""Cap oversized Qwen4 backbone SiLU tiles after Inductor selects a winner.
 
-The same generated kernel name is used in the backbone and the DFlash
-candidate selector. Their launch options need not match. Torch 2.13 uses
-check_autotune_cache both for source compilation and for rechecking static
-AOT bundles. A singleton result lets the latter compile a missing variant.
+DFlash's candidate selector has the same generated kernel name, but only
+one symbolic stride. Leave its tuning, and unknown signatures, alone.
 """
 from __future__ import annotations
 
@@ -17,53 +15,76 @@ from .environment import qwen4_silu_xblock_enabled
 _LOG = logging.getLogger("hcu_vllm_das.qwen4_dmtp.silu")
 _KERNEL = "triton_poi_fused_mul_silu_slice_0"
 _XBLOCK = 1024
+# Torch 2.13 dynamic [rows, 1024] -> [rows, 512] backbone specialization.
+_BACKBONE = {
+    "in_ptr0": "*bf16",
+    "out_ptr0": "*bf16",
+    "ks0": "i64",
+    "ks1": "i64",
+    "xnumel": "i32",
+    "XBLOCK": "constexpr",
+}
 
 
-def _pin(configs):
-    # A cache hit supplies one tuned config. On a miss, prefer the closest
-    # existing size in heuristic order, including a native 1024 if available.
-    candidates = [c for c in configs if isinstance(c.kwargs.get("XBLOCK"), int)
-                  and c.kwargs["XBLOCK"] > 0]
-    if not candidates:
-        return None
-    base = min(candidates, key=lambda c: abs(c.kwargs["XBLOCK"] - _XBLOCK))
-    pinned = copy.deepcopy(base)
+def _cap_winner(tuner):
+    if (tuner.inductor_meta.get("kernel_name") != _KERNEL
+            or tuner.triton_meta.get("signature") != _BACKBONE
+            or len(tuner.launchers) != 1):
+        return
+
+    winner = tuner.launchers[0].config
+    block = winner.kwargs.get("XBLOCK")
+    if not isinstance(block, int) or block <= _XBLOCK:
+        return
+
+    # Keep the original tuning result on disk. Build the capped variant
+    # locally, using Inductor's device guard when creating its launcher.
+    pinned = copy.deepcopy(winner)
     pinned.kwargs["XBLOCK"] = _XBLOCK
-    return base, pinned
+    results, launchers = tuner.compile_results, tuner.launchers
+    try:
+        tuner._ensure_kernel_loaded()
+        compiled = tuner._precompile_config(pinned)
+        tuner.compile_results = [compiled]
+        tuner.launchers = []
+        tuner._make_launchers()
+    except Exception:
+        tuner.compile_results, tuner.launchers = results, launchers
+        _LOG.warning("Cannot cap Qwen4 backbone SiLU; keeping the tuned launcher",
+                     exc_info=True)
+        return
+    _LOG.info(
+        "Qwen4 backbone SiLU: %s XBLOCK=%d -> %d, warps=%d stages=%d "
+        "waves_per_eu=%s source=%s",
+        _KERNEL, block, _XBLOCK, pinned.num_warps, pinned.num_stages,
+        pinned.kwargs.get("waves_per_eu"), tuner.filename,
+    )
+
+
+def _after_selection(method):
+    @functools.wraps(method)
+    def wrapped(tuner, *args, **kwargs):
+        result = method(tuner, *args, **kwargs)
+        _cap_winner(tuner)
+        return result
+
+    wrapped._qwen4_silu_xblock = True
+    return wrapped
 
 
 def _install(heuristics):
-    original = getattr(heuristics, "check_autotune_cache", None)
-    if original is None or not hasattr(heuristics, "triton_config_to_hashable"):
-        _LOG.warning("Qwen4 SiLU pin disabled: incompatible Inductor runtime")
+    cls = getattr(heuristics, "CachingAutotuner", None)
+    # Cache hits, including static AOT, converge in precompile. On misses
+    # wait for stock autotuning to finish instead of guessing a winner.
+    hooks = ("precompile", "autotune_to_one_config")
+    required = hooks + ("_ensure_kernel_loaded", "_precompile_config", "_make_launchers")
+    if not all(callable(getattr(cls, name, None)) for name in required):
+        _LOG.warning("Qwen4 SiLU cap disabled: incompatible Inductor runtime")
         return
-    if getattr(original, "_qwen4_silu_xblock", False):
-        return
-    logged = set()
-
-    @functools.wraps(original)
-    def check(configs, filename, inductor_meta):
-        result = original(configs, filename, inductor_meta)
-        if inductor_meta.get("kernel_name") != _KERNEL:
-            return result
-        selected = _pin(result[0])
-        if selected is None:
-            return result
-        base, pinned = selected
-        key = heuristics.triton_config_to_hashable(pinned)
-        if (filename, key) not in logged:
-            logged.add((filename, key))
-            _LOG.info(
-                "Qwen4 SiLU pin: %s XBLOCK=%s -> %d, warps=%d stages=%d "
-                "waves_per_eu=%s source=%s",
-                _KERNEL, base.kwargs["XBLOCK"], _XBLOCK, pinned.num_warps,
-                pinned.num_stages, pinned.kwargs.get("waves_per_eu"), filename,
-            )
-        # Do not save a forced choice to the shared autotuning cache.
-        return [pinned], None, {"autotune_cache_state": "only 1 config", "only_config": key}
-
-    check._qwen4_silu_xblock = True
-    heuristics.check_autotune_cache = check
+    for name in hooks:
+        method = getattr(cls, name)
+        if not getattr(method, "_qwen4_silu_xblock", False):
+            setattr(cls, name, _after_selection(method))
 
 
 def install_qwen4_silu_xblock(vllm_config, device):
