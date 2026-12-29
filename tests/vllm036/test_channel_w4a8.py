@@ -349,6 +349,59 @@ def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant, has_linear)
     assert quant.target_scheme_map == before
 
 
+@pytest.mark.parametrize("backend", ["deepep_high_throughput", "deepep_low_latency"])
+@pytest.mark.parametrize("variant", [
+    "uniform", "alias", "exact", "regex", "ignored", "disabled", "w4", "w4-mixed", "w4-ignored",
+])
+def test_single_mtp_decoder_checks_all_native_experts(monkeypatch, backend, variant):
+    from hcu_vllm_das import environment
+
+    monkeypatch.setattr(provider, "_is_hcu", lambda: True)
+    monkeypatch.setattr(environment, "optional_custom_ops_allowed", lambda: variant != "disabled")
+    monkeypatch.setattr(provider, "RoutedExperts", type("RoutedExperts", (), {}))
+    layer = provider.RoutedExperts()
+    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = (
+        "gate_proj", "up_proj", "down_proj")
+    layer.moe_config = SimpleNamespace(num_logical_experts=2, moe_parallel_config=SimpleNamespace(
+        use_ep=True, all2all_backend=backend))
+    activation = dict(type="int", strategy="token", num_bits=8, dynamic=True)
+    native = dict(format="int-quantized", weights=dict(type="int", strategy="channel", num_bits=8),
+                  input_activations=activation)
+    packed = dict(format="pack-quantized", weights=dict(type="int", strategy="channel", num_bits=4),
+                  input_activations=activation)
+    prefix = "model.layers.78.mlp.experts"
+    quant = object.__new__(provider.ChannelW4A8Config)
+    quant.target_scheme_map = {"Linear": native}
+    quant.ignore = []
+    quant.packed_modules_mapping = {}
+    quant._draft_index = 78
+    if variant.startswith("w4"):
+        quant.target_scheme_map["Linear"] = packed
+        if variant == "w4-mixed":
+            quant.target_scheme_map[prefix + ".1.down_proj"] = native
+        if variant == "w4-ignored":
+            quant.ignore.append(prefix + ".1.up_proj")
+    elif variant == "alias":
+        quant.target_scheme_map[r"re:^model\.decoder\.mlp\.experts\.\d+\..+$"] = packed
+    elif variant == "exact":
+        quant.target_scheme_map[prefix + ".1.down_proj"] = packed
+    elif variant == "regex":
+        quant.target_scheme_map[r"re:^model\.layers\.78\.mlp\.experts\.1\.gate_proj$"] = packed
+    elif variant == "ignored":
+        quant.ignore.append(prefix + ".1.up_proj")
+
+    monkeypatch.setattr(provider, "_int8_method", lambda *args: "int8")
+    monkeypatch.setattr(provider, "channel_moe_method", lambda *args: "packed")
+    monkeypatch.setattr(provider.CompressedTensorsConfig, "get_quant_method", lambda *args: "core")
+    if variant in ("exact", "regex", "ignored", "w4-mixed", "w4-ignored"):
+        kind = "MTP W4A8" if variant.startswith("w4") else "DeepEP INT8"
+        with pytest.raises(ValueError, match=f"{kind}.*expert 1"):
+            quant.get_quant_method(layer, prefix)
+    else:
+        expected = {"uniform": "int8", "alias": "packed", "disabled": "core", "w4": "packed"}
+        assert quant.get_quant_method(layer, prefix) == expected[variant]
+
+
 @pytest.mark.parametrize("backend", ["deepep_high_throughput", "deepep_low_latency", "deepep_auto",
                                      "allgather_reducescatter"])
 @pytest.mark.parametrize("tp,ep,reduced,skip", [

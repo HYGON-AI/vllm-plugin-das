@@ -230,22 +230,33 @@ class ChannelW4A8Config(CompressedTensorsConfig):
                 first = alias
         return first
 
+    def _require_uniform_experts(self, layer, prefix, projections, scheme, kind):
+        # Core 0.36 also samples only expert zero. Falling back on a
+        # conflict would still give the entire fused layer that scheme.
+        for expert in range(1, layer.moe_config.num_logical_experts):
+            for proj in projections:
+                if self.get_scheme_dict(layer, f"{prefix}.{expert}.{proj}") != scheme:
+                    raise ValueError(
+                        f"{kind} requires uniform projections in {prefix}: "
+                        f"expert {expert} {proj} differs or is ignored")
+
     def get_quant_method(self, layer, prefix):
         if isinstance(layer, RoutedExperts):
             self._add_fused_moe_to_target_scheme_map()
-            schemes = [
-                self.get_scheme_dict(layer, f"{prefix}.0.{projection}")
-                for projection in (
-                    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name,
-                )
-            ]
+            projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
+                           layer.ckpt_down_proj_name)
+            schemes = [self.get_scheme_dict(layer, f"{prefix}.0.{proj}") for proj in projections]
             scheme = schemes[0]
             if _channel_int4(scheme) and all(item == scheme for item in schemes):
+                index = getattr(self, "_draft_index", None)
+                if index is not None and ("." + prefix).endswith(f".model.layers.{index}.mlp.experts"):
+                    self._require_uniform_experts(layer, prefix, projections, scheme, "MTP W4A8")
                 return channel_moe_method(scheme, layer.moe_config, prefix)
             draft = self._draft_expert_scheme(layer, prefix)
             if draft is not None:
                 return channel_moe_method(draft, layer.moe_config, prefix)
             if all(item == scheme for item in schemes) and _deep_ep_int8(scheme, layer.moe_config):
+                self._require_uniform_experts(layer, prefix, projections, scheme, "DeepEP INT8")
                 return _int8_method(scheme, layer.moe_config, prefix)
         return super().get_quant_method(layer, prefix)
 
