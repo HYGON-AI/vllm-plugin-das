@@ -4,7 +4,6 @@
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace as NS
 
 import pytest
 import torch
@@ -20,11 +19,15 @@ pytestmark = [
 
 @pytest.fixture(scope='module', params=[0, 37])
 def weights(request):
+    from vllm.transformers_utils.config import get_config
+
     from hcu_vllm_das import hy4_ihc_launch as owned
     torch.cuda.set_device(0)
     assert torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] == 'gfx938'
     root = Path(os.getenv('HY4_TEST_MODEL_DIR', '/models/hy4'))
-    cfg = NS(**json.loads(root.joinpath('config.json').read_text()))
+    # Flash keeps the IHC and RMS parameters under text_config. Let Core
+    # resolve both multimodal and flat checkpoints as it does for serving.
+    cfg = get_config(str(root), trust_remote_code=False).get_text_config()
     mapping = json.loads(root.joinpath('model.safetensors.index.json').read_text())['weight_map']
     prefix = f'model.layers.{request.param}.'
 

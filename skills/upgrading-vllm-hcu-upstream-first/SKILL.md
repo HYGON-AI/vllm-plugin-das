@@ -411,6 +411,13 @@ VLLM036_HCU_TEST=1 python -B -m pytest -q tests/vllm036/test_paged_attention_hcu
 ### Hy4.1 Flash
 
 Inspect both the outer and text configs and the indexed draft tensors.
+For component tests resolve the decoder config with Core's
+`get_config(path, trust_remote_code=False).get_text_config()`. Flash can
+store the IHC and RMS parameters exclusively in `text_config`. Do not
+substitute the draft head epsilon, the vision width or a hardcoded default.
+Run the gfx938 IHC test on standard and Flash checkpoints, including
+changed-input graph replay. This checks a component using real weights
+with stubbed attention and MLP. Count full-model requests separately.
 Run the W4A8 and W8A8 targets separately with the upstream HY4 reasoning and
 tool parsers. Verify that Core owns both registry entries. Restrict HCU
 sparse attention to the Flash decoder under the custom-op switch. Check
