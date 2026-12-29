@@ -27,7 +27,16 @@ def make(args):
     width = args.drafts + 1
     if args.port < 1024 or args.port > 65530 or args.seqs * width > args.budget:
         raise ValueError("Check ports and DFly token budget")
-    if args.ep and args.budget not in (64, 384):
+    if args.dp8_engram:
+        if (
+            not args.ep
+            or (tp, dp) != (1, 8)
+            or args.drafts != 5
+            or args.offload
+            or args.budget not in (64, 128)
+        ):
+            raise ValueError("Expected local EP8 DFly5 with sharded device tables")
+    elif args.ep and args.budget not in (64, 384):
         raise ValueError("The native low latency transport requires 64 or 384")
     root = args.run.resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -71,6 +80,9 @@ def make(args):
         dest.mkdir(parents=True)
         env[k] = str(dest)
     cfg = {"hyv4_flash_engram_cpu_offload": args.offload}
+    if args.dp8_engram:
+        cfg.update(hyv4_flash_engram_ep8=True, hy4_decode_ep8_trial=True)
+        env.update(HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY="1")
     if dp == 1:
         cfg["hy4_flash_text_apc_trial"] = True
     if args.ep:
@@ -173,6 +185,11 @@ def make(args):
         "--kernel-config",
         '{"ir_op_priority":{"rms_norm":["native"],"fused_add_rms_norm":["native"]}}',
     ]
+    if args.dp8_engram:
+        # The supernode plugin owns its EP tables and does not advertise
+        # Core's Engram storage protocol. Offload was excluded above.
+        pos = argv.index("--engram-config")
+        del argv[pos : pos + 2]
     if args.ep:
         argv.append("--enable-expert-parallel")
     if args.profile:
@@ -243,6 +260,11 @@ def check(argv):
         get_engram_cpu_offload(
             cfg.engram_config, additional_config=cfg.additional_config
         )
+        if (cfg.additional_config or {}).get("hy4_decode_ep8_trial"):
+            from hcu_vllm_das.models.hy_v4_flash.engram_ep8 import ep8_options
+
+            if ep8_options(cfg) != cfg.scheduler_config.max_num_batched_tokens:
+                raise ValueError("Invalid EP8 decode exchange size")
     print(
         "VALIDATED",
         model.__file__,
@@ -264,6 +286,7 @@ if __name__ == "__main__":
     for name in ("tp", "dp", "port"):
         p.add_argument("--" + name, type=int, required=True)
     p.add_argument("--devices", required=True)
+    p.add_argument("--dp8-engram", action="store_true")
     p.add_argument("--ep", action="store_true")
     p.add_argument("--offload", action="store_true")
     p.add_argument(

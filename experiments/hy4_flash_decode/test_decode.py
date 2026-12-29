@@ -33,6 +33,7 @@ class Tests(unittest.TestCase):
                 offload=False,
                 private_engram=False,
                 drafts=5,
+                dp8_engram=False,
                 draft_sample="greedy",
                 profile=False,
             )
@@ -90,6 +91,20 @@ class Tests(unittest.TestCase):
                 ]
                 self.assertEqual(max(sizes), a.seqs * (1 + k))
                 self.assertTrue(all(i * (1 + k) in sizes for i in range(1, a.seqs + 1)))
+            a.dp8_engram = True
+            with self.assertRaises(ValueError):
+                make(a)
+            a.run = root / "dp8"
+            a.tp, a.dp, a.budget = 1, 8, 128
+            a.offload = a.private_engram = False
+            args, env = make(a)
+            self.assertNotIn("--engram-config", args)
+            self.assertTrue(
+                json.loads(args[args.index("--additional-config") + 1])[
+                    "hyv4_flash_engram_ep8"
+                ]
+            )
+            self.assertEqual(env["HCU_HY4_FLASH_EXPERIMENTAL_EP_DFLY"], "1")
             a.devices = "0,1,2,3,4,5,6,6"
             with self.assertRaises(ValueError):
                 make(a)

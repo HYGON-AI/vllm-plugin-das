@@ -124,3 +124,27 @@ profiling, graph capture, PD transfers and other Core revisions keep their
 existing path. Keep TP peers in the same experiment. Verify inactive ranks
 with a separate trace and compare mixed busy/idle DP utilization against an
 all-busy control. These switches are experiments and require device validation.
+
+## DP8 Engram trial on the company supernode sources
+
+Use the 07c55824913787ae9ac3dbf8a60444fb60763e8e supernode plugin source for
+this experiment. The other TP sweep uses a different plugin revision. Run the
+following from the experiment directory inside the server container.
+
+```bash
+mkdir "$WORK/super"
+git -C "$REPO" archive 07c55824913787ae9ac3dbf8a60444fb60763e8e:adapter_extension/src | tar -xf - -C "$WORK/super"
+python3 -B stage_dp8.py "$WORK/super" "$WORK/dp8_src"
+python3 -B stage_index.py ../hy4_flash_share_20261212/prepare_dynamic_indexpool.py "$WORK/dp8_src"
+HIP_VISIBLE_DEVICES="" GLOO_SOCKET_IFNAME=lo OMP_NUM_THREADS=1 python3 -B verify_dp8.py "$WORK/dp8_src"
+setup=(--tp 1 --dp 8 --ep --dp8-engram --budget 128 --seqs 16 --devices 8,9,10,11,12,13,14,15 --port 31880)
+python3 -B candidate.py "${common[@]}" "${setup[@]}" --run "$WORK/check_dp8" --src "$WORK/dp8_src"
+python3 -Bu candidate.py "${common[@]}" "${setup[@]}" --run "$WORK/dp8" --src "$WORK/dp8_src" --start >"$WORK/dp8.log" 2>&1
+```
+
+Each rank owns two of 16 Engram heads. The exchange uses the entire local
+scheduler budget, so an idle worker and a busy worker have identical wire sizes.
+The CPU check uses synthetic BF16 tables with eight real Gloo ranks, rotated
+input lengths including zero, and both 64 and 128 slots. It compares every
+returned value against an unsharded reference. Validate the actual device
+lookup, graph replay, draft tokens and model outputs separately.
