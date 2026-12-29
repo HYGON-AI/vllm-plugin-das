@@ -504,3 +504,9 @@ order sensitivity. The Gloo comparison also requires bitwise parity.
 TP2 passed both checks in the pilot, TP4 failed Gloo parity despite passing
 the fixed-order check. Retain failures. Neither CPU result qualifies the
 RCCL path. Validate on device before using this variant for benchmarks.
+
+For the corresponding HCU diagnostic set HIP_VISIBLE_DEVICES to an idle
+group of exactly 2 or 4 cards and append `--rccl` after the source path in
+the torch.distributed.run command. Run separately from benchmark clients.
+This uses the torch process group directly. Recheck the actual vLLM backend
+and compiled graph on a separate service even if direct RCCL passes.

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare the pinned FlashEngram forward methods with real Gloo collectives."""
+"""Compare the pinned FlashEngram forward methods with Gloo or RCCL collectives."""
 
+import argparse
 import ast
-import sys
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,13 +24,20 @@ def forward(text, torch, reduce):
     return scope["forward"]
 
 
-def main(src):
+def main(src, rccl):
     import torch
     from torch import distributed as dist
     from torch import nn
 
     torch.set_num_threads(1)
-    dist.init_process_group("gloo")
+    if rccl:
+        if not torch.version.hip or torch.cuda.device_count() != int(
+            os.environ["WORLD_SIZE"]
+        ):
+            raise ValueError("Require one visible HCU per rank")
+        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+        torch.set_default_device("cuda")
+    dist.init_process_group("nccl" if rccl else "gloo")
     try:
         tp, rank = dist.get_world_size(), dist.get_rank()
         assert tp in (2, 4)
@@ -110,7 +118,7 @@ def main(src):
                                 tp,
                                 dtype,
                                 n,
-                                "ordered" if ordered else "gloo",
+                                "ordered" if ordered else ("rccl" if rccl else "gloo"),
                                 "exact" if match else "mismatch",
                                 delta.max().item(),
                                 torch.count_nonzero(delta).item(),
@@ -123,4 +131,8 @@ def main(src):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("src", type=Path)
+    parser.add_argument("--rccl", action="store_true")
+    args = parser.parse_args()
+    main(args.src, args.rccl)
