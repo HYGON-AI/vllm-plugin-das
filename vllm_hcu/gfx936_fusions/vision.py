@@ -180,13 +180,16 @@ class Vision:
         def block_forward(layer, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
                           max_seqlen, sequence_lengths):
             # Dynamic token counts must never reach the eager policy lookup.
-            if torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled():
+            # Installation inspects only the first block. Other blocks can
+            # own an opaque MLP proxy, even after the class patch is installed.
+            if (torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled()
+                    or type(layer) is not block_cls or type(layer.mlp) is not mlp_cls):
                 return original_block(layer, x, cu_seqlens, rotary_pos_emb_cos,
                                       rotary_pos_emb_sin, max_seqlen, sequence_lengths)
             m = x.numel() // x.shape[-1]
             cfg = hooks.policy.config("norm_add", m)
             if (not cfg or not eager(x) or not x.is_contiguous()
-                    or x.shape[-1] != 1152 or not _supports_packed(layer.mlp.linear_fc1)
+                    or x.shape[-1] != 1152 or not _supports_packed(getattr(layer.mlp, "linear_fc1", None))
                     or type(layer.norm2) is not torch.nn.LayerNorm
                     or layer.norm2.normalized_shape != (1152,) or layer.norm2.bias is None):
                 return original_block(layer, x, cu_seqlens, rotary_pos_emb_cos,

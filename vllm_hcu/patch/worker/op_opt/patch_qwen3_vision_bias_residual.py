@@ -119,6 +119,14 @@ def apply_to_module(module: ModuleType) -> bool:
     attention_residual = os.environ.get("VLLM_HCU_VISION_ATTN_BIAS_RESIDUAL", "0") == "1"
     audit = os.environ.get("VLLM_HCU_VISION_BIAS_RESIDUAL_AUDIT", "0") == "1"
 
+    def can_bypass_mlp(mlp):
+        # GELU can install later. Wrappers can copy its marker, so check identity.
+        return (
+            type(mlp) is mlp_cls
+            and "forward" not in mlp.__dict__
+            and getattr(mlp_cls, "forward", None) is getattr(mlp_cls, mlp_patch._INSTALLED_FORWARD)
+        )
+
     @functools.wraps(original)
     def forward(
         self,
@@ -132,13 +140,7 @@ def apply_to_module(module: ModuleType) -> bool:
         if (
             not enabled
             or type(self) is not cls
-            or type(self.mlp) is not mlp_cls
-            or "forward" in self.mlp.__dict__
-            # GELU may install after this callback. Check its actual function,
-            # since functools.wraps also copies the marker to later wrappers.
-            or getattr(mlp_cls, "forward", None) is not getattr(
-                mlp_cls, mlp_patch._INSTALLED_FORWARD
-            )
+            or not can_bypass_mlp(self.mlp)
             or not _supports(self.mlp, x)
         ):
             return original(
@@ -173,6 +175,9 @@ def apply_to_module(module: ModuleType) -> bool:
                 max_seqlen=max_seqlen,
                 sequence_lengths=sequence_lengths,
             )
+        # An attention hook can replace the MLP. Never repeat attention on fallback.
+        if not can_bypass_mlp(self.mlp):
+            return x + self.mlp(self.norm2(x))
         if os.environ.get("VLLM_HCU_VISION_NORM_QUANT", "0") == "1":
             output = _forward_mlp_residual(self.mlp, x, x, input_norm=self.norm2)
         else:

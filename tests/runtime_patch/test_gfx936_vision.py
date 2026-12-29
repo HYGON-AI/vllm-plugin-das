@@ -377,6 +377,52 @@ def vision_block(unpatched_vision_block):
     return block, kernels
 
 
+@pytest.mark.parametrize("rows", [1343, 1344, 5184, 5376])
+def test_second_block_with_mlp_proxy(monkeypatch, vision_block, rows):
+    first, kernels = vision_block
+    block = type(first)()
+    inner = block.mlp
+    inner.linear_fc1.skip_bias_add = True  # Isolate norm_add from GELU fusion.
+    calls = []
+
+    class Proxy(torch.nn.Module):
+        def forward(self, x):
+            calls.append(x)
+            return self.inner(x) + 7
+
+    block.mlp = Proxy()
+    block.mlp.inner = inner
+    monkeypatch.setattr(kernels, "norm_add_quant", lambda *a: pytest.fail("packed a proxy"))
+    x = torch.full((rows, 1, 1152), 3, dtype=torch.bfloat16)
+    for enabled in ("0", "1"):
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
+        calls.clear()
+        out = block(x, None, None, None, None, None)
+        assert len(calls) == 1 and torch.equal(calls[0], block.norm2(x))
+        assert torch.equal(out, x + 7)
+
+
+def test_gelu_table_tracks_approximation(monkeypatch):
+    stub_fusion_binaries(monkeypatch)
+    kernels = load_provider(monkeypatch, "vision_kernels")
+    launch = Mock()
+    monkeypatch.setattr(kernels, "_bias_gelu_int8", {(1,): launch})
+    monkeypatch.setattr(kernels, "triton", SimpleNamespace(
+        cdiv=lambda m, r: m // r, next_power_of_2=lambda n: n))
+    cfg = dict(rows=1, table=True, warps=4, fma=False)
+    x = torch.tensor([[2.078125]], dtype=torch.bfloat16)
+    activation = torch.nn.GELU()
+    tables = {}
+    for mode in ("tanh", "none", "tanh", "none"):
+        activation.approximate = mode
+        kernels.gelu_quant(x, torch.zeros_like(x), activation, cfg)
+        args = launch.call_args.args
+        table = args[2]
+        assert args[10] is (mode == "none")
+        assert torch.equal(table[x.view(torch.int16).long()], activation(x))
+        assert table is tables.setdefault(mode, table)
+
+
 @pytest.mark.parametrize("wrapper", ["alone", "under_residual", "over_residual",
                                      "plain", "plain_under_residual", None])
 def test_block_wrapper_before_gfx936(monkeypatch, unpatched_vision_block, wrapper):

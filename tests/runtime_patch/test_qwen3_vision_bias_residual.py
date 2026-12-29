@@ -168,7 +168,7 @@ def test_padded_mlp_releases_bf16_projection_before_fc2(monkeypatch):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("wrapper", [None, "before", "plain", "proxy", "after"])
+@pytest.mark.parametrize("wrapper", [None, "before", "plain", "proxy", "after", "during_attention"])
 def test_block_keeps_attention_and_norm_order(monkeypatch, enabled, wrapper):
     monkeypatch.setenv("VLLM_HCU_VISION_NORM_QUANT", "0")
     monkeypatch.setenv("VLLM_HCU_VISION_ATTN_BIAS_RESIDUAL", "0")
@@ -196,6 +196,12 @@ def test_block_keeps_attention_and_norm_order(monkeypatch, enabled, wrapper):
 
         def attn(self, x, **kwargs):
             calls.append("attention")
+            if wrapper == "during_attention":
+                def proxy(value):
+                    calls.append("proxy")
+                    return value + 7
+
+                self.mlp = proxy
             return x
 
         def forward(
@@ -249,6 +255,10 @@ def test_block_keeps_attention_and_norm_order(monkeypatch, enabled, wrapper):
     x = torch.ones(2, 1, 1152)
     result = Block().forward(x, cu_seqlens=None, rotary_pos_emb_cos=None,
                              rotary_pos_emb_sin=None, max_seqlen=None, sequence_lengths=None)
+    if wrapper == "during_attention":
+        assert torch.equal(result, x * 4 + (7 if enabled else 0))
+        assert calls == (["norm1", "attention", "norm2", "proxy"] if enabled else ["original"])
+        return
     assert torch.equal(result, x * 4 + (7 if wrapper else 0))
     expected = ["norm1", "attention", "norm2", "fused_mlp"]
     if not enabled or wrapper in ("before", "plain", "proxy"):

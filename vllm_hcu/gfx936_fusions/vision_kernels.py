@@ -23,11 +23,10 @@ def _bias_gelu_int8(X, B, LUT, Q, S, M, K: constexpr, R: constexpr,
 
 
 @lru_cache(maxsize=4)
-def gelu_lookup(device, activation):
-    # The post-bias value is BF16. Applying the installed GELU to every BF16
-    # bit pattern yields its exact rounded result in a 128 KiB table.
+def gelu_lookup(device, approximate: str):
+    # Cache the exact BF16 results by mode, not by mutable module identity.
     bits = torch.arange(65536, device=device, dtype=torch.int32).to(torch.int16)
-    return activation(bits.view(torch.bfloat16))
+    return torch.nn.functional.gelu(bits.view(torch.bfloat16), approximate=approximate)
 
 
 def _quant_output(x):
@@ -70,8 +69,9 @@ def gelu_quant(x, bias, activation, cfg):
     k = x.size(-1)
     m = x.numel() // k
     q, scale = _quant_output(x)
-    table = gelu_lookup(x.device, activation) if cfg["table"] else bias
-    erf = getattr(activation, "approximate", "tanh") == "none"
+    approximate = activation.approximate
+    table = gelu_lookup(x.device, approximate) if cfg["table"] else bias
+    erf = approximate == "none"
     r = cfg["rows"]
     _bias_gelu_int8[(triton.cdiv(m, r),)](
         x, bias, table, q, scale, m, k, r, triton.next_power_of_2(k), cfg["table"], erf,

@@ -21,6 +21,38 @@ def _assert_operands(actual, expected):
     assert torch.equal(scale.view(torch.int32), expected_scale.view(torch.int32))
 
 
+@torch.inference_mode()
+def test_gfx936_gelu_mode_switch():
+    from vllm_hcu.gfx936_fusions import aot
+
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx936":
+        pytest.skip("requires gfx936")
+    if reason := aot.unavailable_reason():
+        pytest.skip(reason)
+    from lightop.quant import per_token_quant_int8
+    from vllm_hcu.gfx936_fusions.model import Policy
+    from vllm_hcu.gfx936_fusions.vision_kernels import gelu_quant
+
+    aot.install()
+    cfg = Policy("vision", None).config("gelu", 1344)
+    torch.manual_seed(42)
+    x = torch.randn(1344, 1, 4304, device="cuda", dtype=torch.bfloat16)
+    bias = torch.zeros(4304, device="cuda", dtype=x.dtype)
+    x[0].fill_(2.078125)  # The two BF16 results also give different row scales.
+    activation = torch.nn.GELU()
+    for mode in ("tanh", "none", "tanh", "none"):
+        activation.approximate = mode
+        try:
+            operands = gelu_quant(x, bias, activation, cfg)
+        except aot.BinaryUnavailable:
+            # A tanh lookup can populate the cache even on a binary miss.
+            if mode == "tanh":
+                continue
+            raise
+        _assert_operands(operands, per_token_quant_int8(activation(x + bias)))
+
+
 def _check_gelu_quant(shape, magnitude, *, with_bias):
     from lightop.quant import per_token_quant_int8
     from vllm_hcu.ops.gelu_quant import gelu_quant_int8
