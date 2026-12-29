@@ -190,6 +190,12 @@ class Tests(unittest.TestCase):
 
         self.assertEqual(burst(), [b"A", b"B"] * 20)
         self.assertEqual(burst(), [b"A", b"B"] * 20)
+        req.prompt_token_ids[-1] = 0
+        c.lb_engines[0][:2] = [1, 1]
+        self.assertEqual(striped(req), b"A")
+        c.lb_engines[0][:2] = [1, 10]
+        self.assertEqual(striped(req), b"B")
+        c.lb_engines[0][:2] = [0, 0]
         c.engine_inflight[b"A"] = 11
         req.prompt_token_ids[-1] = 999
         self.assertEqual(striped(req), b"B")

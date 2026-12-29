@@ -84,9 +84,9 @@ class LocalRoute:
         if rank is not None:
             waiting, running, pressure = c.lb_engines[rank]
             if (
-                not waiting
+                (not waiting or self.stripe_new)
                 and pressure < 0.95
-                and max(running, c.engine_inflight[self.engines[rank]])
+                and max(waiting + running, c.engine_inflight[self.engines[rank]])
                 < self.max_active
             ):
                 self.routes.move_to_end(key)

@@ -156,7 +156,9 @@ compilation on one engine can give the faster engine most of the new prefixes.
 That ownership persists after the compilation ends. To test this effect on a
 fresh service with the equal-length local replay dataset, add `--stripe-new`.
 It distributes previously unseen full prompts cyclically among engines with
-capacity. Existing hints, client-specified ranks, streaming inputs, admission
+capacity. A cached prompt keeps its worker through transient waiting if total
+waiting plus running requests and client inflight counts are below the sequence
+limit and KV pressure is under 95%. Client-specified ranks, streaming inputs, admission
 checks, pressure fallback and Core request accounting retain their original
 rules. The default uses Core for first placement. Keep replays in separate
 output directories, including failed runs. The reported server metric deltas
