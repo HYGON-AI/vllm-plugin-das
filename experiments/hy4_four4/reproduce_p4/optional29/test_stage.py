@@ -17,10 +17,10 @@ def test_stage():
                               ("base/overlay", "compressed_indexer.py")):
             shutil.copy2(root / overlay / MODEL / name, src / MODEL / name)
         for trial, variant in (("head","t34"), ("head-engram","t34"),
-                               ("indexpool","matched"), ("indexpool","combo_matched")):
+                               ("head-indexpool","t34"), ("indexpool","matched"), ("indexpool","combo_matched")):
             dest = Path(temp) / (variant + trial)
             _, env = stage(src, dest, variant, trial)
-            assert len(env) == (2 if trial == "head-engram" else 1)
+            assert len(env) == (2 if trial.startswith("head-") else 1)
             for path in dest.rglob("*.py"):
                 compile(path.read_text(), str(path), "exec")
             assert dest.with_suffix(".manifest.json").exists()

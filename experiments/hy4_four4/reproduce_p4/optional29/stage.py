@@ -17,12 +17,15 @@ def stage(src, dest, variant, trial):
     if dest.exists() or src.resolve() in dest.resolve().parents:
         raise ValueError("Use an independent new destination")
     env = {}
-    if trial in ("head", "head-engram") and variant == "t34":
+    if trial in ("head", "head-engram", "head-indexpool") and variant == "t34":
         stage_head(src, dest)
         env["HY4_P_HEAD_WORKSPACE"] = "1"
         if trial == "head-engram":
             adapt.apply(dest / MODEL)
             env["HY4_P_ENGRAM_FUSE29"] = "1"
+        elif trial == "head-indexpool":
+            adapt_idx.apply(dest / MODEL)
+            env["HY4_P_EXPAND29"] = "1"
     elif trial == "indexpool":
         shutil.copytree(src, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         adapt_idx.apply(dest / MODEL)

@@ -6,6 +6,7 @@
 |---|---|---|
 | t34 | --p-trial head | HY4 iHC head workspace 及 active=True |
 | t34 加 --p-trial head | --p-trial head-engram | 上述日志和 HY4 Engram fused epilogue |
+| t34 加 --p-trial head | --p-trial head-indexpool | iHC 日志和 HY4 IndexPool compact |
 | matched、combo_matched 或 t34 | --p-trial indexpool | HY4 IndexPool compact |
 
 Engram 只试编译路径的 TP1、EP、四通道 3072 列、16 个哈希头。保留点积、归一化因子和通信，合并门控尾部、掩码和残差。对照是本环境编译后的舍入边界，eager 中间 BF16 舍入可产生不同输出。IndexPool 只在已有 PCP DeepGEMM 且未捕图的路径尝试。按 511 个候选组与当前组做四列展开，满组直接写回，有空洞时在组级压紧，保留原有无效值和行外填充。其他形状沿用原路径。

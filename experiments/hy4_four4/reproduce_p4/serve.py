@@ -220,7 +220,7 @@ def main():
     p.add_argument('--variant',choices=VARIANTS,default='rpc')
     for name in ('src','model','tokenizer','run','mqa','mls','resident','resident-results'):
         p.add_argument('--'+name,type=Path,required=True)
-    p.add_argument('--p-trial', choices=('head','head-engram','indexpool'),
+    p.add_argument('--p-trial', choices=('head','head-engram','head-indexpool','indexpool'),
                    help='Patch a separate copy of an already verified producer')
     p.add_argument('--devices',required=True)
     p.add_argument('--host',default='127.0.0.1')
