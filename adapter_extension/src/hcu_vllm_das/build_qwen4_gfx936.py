@@ -13,6 +13,10 @@ KERNELS = {
         "fast_metadata/fast_metadata.hip",
         "VLLM_HCU_FAST_METADATA_LIB",
     ),
+    "ipc_agrs": (
+        "ipc_agrs/ipc_agrs.hip",
+        "VLLM_HCU_IPC_AGRS_LIB",
+    ),
     "skinny_lm_head": (
         "skinny_lm_head/skinny_lm_head.hip",
         "VLLM_HCU_SKINNY_LM_HEAD_LIB",
