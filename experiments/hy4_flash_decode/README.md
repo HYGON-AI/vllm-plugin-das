@@ -722,3 +722,23 @@ Compare the staged source with the SWA trial on TP4 DFly3, keeping all
 other flags identical. Check "HY4 IndexPool fused MRoPE" graph capture
 lines for both pooled keys and queries. Cold and warm generation checks
 still apply even when all microbenchmarks match.
+
+## Optional iHC chain across decoder layer boundaries
+
+This independent variant uses the SWA trial as its parent. Keep it
+separate from the rotary trial to isolate effects.
+
+```bash
+PYTHONPATH="$WORK/tp_window30" HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=hcu_adapter \
+  VLLM_USE_V2_MODEL_RUNNER=1 HIP_VISIBLE_DEVICES=4 OMP_NUM_THREADS=1 \
+  python3 -Bu verify_ihc.py --entry attn --model "$MODEL" \
+  --src "$WORK/tp_window30" --out "$WORK/attention_entry.json"
+python3 -B stage_cross_ihc.py "$WORK/tp_window30" "$WORK/tp_crossihc30"
+```
+
+Use the same TP4 DFly3 admission, new cache directories and BF16 checks
+as the MLP-entry probe. This variant must keep all four Engram inputs
+and the output of the last layer in the original residual representation.
+The expected graph has 42 MLP-entry chains plus 37 attention-entry chains.
+Inspect all four ranks and compare warm and cold generations separately.
+Numerical tolerance in the probe does not establish model accuracy.

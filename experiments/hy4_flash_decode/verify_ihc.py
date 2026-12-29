@@ -36,7 +36,7 @@ def ref(torch, args):
     return result, post, residual
 
 
-def inputs(torch, model, layer, rows):
+def inputs(torch, model, layer, rows, entry="mlp"):
     from safetensors import safe_open
 
     index = json.loads((model / "model.safetensors.index.json").read_text())[
@@ -50,9 +50,13 @@ def inputs(torch, model, layer, rows):
             return f.get_tensor(key).cuda()
 
     w, s, b = [
-        read("hc_mlp_layer.hc_pre." + k) for k in ("hc_fn", "hc_scale", "hc_base")
+        read(f"hc_{entry}_layer.hc_pre." + k) for k in ("hc_fn", "hc_scale", "hc_base")
     ]
-    norm = read("post_attention_layernorm.weight")
+    norm = read(
+        "input_layernorm.weight"
+        if entry == "attn"
+        else "post_attention_layernorm.weight"
+    )
     x = torch.randn(rows, 3072, dtype=torch.bfloat16, device="cuda")
     r = torch.randn(rows, 4, 3072, dtype=torch.bfloat16, device="cuda")
     g = torch.rand(rows, 4, device="cuda", dtype=torch.float32) * 2
@@ -109,7 +113,7 @@ def run(a):
             (41, 32),
             (1, 512),
         ]:
-            args = inputs(torch, a.model, layer, m)
+            args = inputs(torch, a.model, layer, m, a.entry)
             target = ref(torch, args)
             record = {"layer": layer, "tokens": m}
             cases.append(record)
@@ -168,4 +172,5 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     for flag in ("model", "src", "out"):
         p.add_argument("--" + flag, type=Path, required=True)
+    p.add_argument("--entry", choices=["mlp", "attn"], default="mlp")
     run(p.parse_args())
