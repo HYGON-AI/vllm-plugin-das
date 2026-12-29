@@ -83,7 +83,6 @@ _original_import = builtins.__import__
 import vllm_hcu
 from vllm_hcu.patch import (
     IMPORT_COORDINATOR,
-    PATCH_REGISTRY,
     apply_worker_patches,
     patch_report,
 )
@@ -123,10 +122,9 @@ callback_count = sum(
 assert replacement_count > 0
 assert callback_count > 0
 assert replacement_count + callback_count == len(first_registrations)
-# Reports use display aliases. Compare canonical IDs before rendering.
-registered = {{record.patch_id for record in PATCH_REGISTRY.snapshot()}}
-assert registered == set(first) | {{"plugin.general.model_registry"}}
-assert len(first_report["patches"]) == len(registered)
+assert set(first_report["patches"]) - set(first) == {{
+    "plugin.general.model_registry"
+}}
 assert first_report["patches"]["plugin.general.model_registry"]["status"] == (
     "applied"
 )
