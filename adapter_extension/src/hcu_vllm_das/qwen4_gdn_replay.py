@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """One-step Qwen4 GDN replay for the HCU v0.33 V2 runner.
 
-Keep Core's four paged slots. During verification, log FP32 rank-one updates
-instead of spilling four matrices. Resolve the accepted state and any crossed
-prefix checkpoint on the same stream before Core can migrate either page.
+DFlash3 retains four paged slots. DSpine2 b8 uses a compact running page
+and records all verification lengths. Both commit the accepted state and
+any crossed prefix checkpoint before migration and draft readback.
 """
 
 import ctypes
@@ -19,11 +19,14 @@ MIN_BATCH = 8
 def configure(cfg):
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
 
+    from .dspine2 import is_dspine2
+
     spec = cfg.speculative_config
+    compact = spec.num_speculative_tokens == 7 and is_dspine2(spec)
     parallel = cfg.parallel_config
     if not (
         spec.method == "dflash"
-        and spec.num_speculative_tokens == 3
+        and (spec.num_speculative_tokens == 3 or compact)
         and cfg.use_v2_model_runner
         and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
         and parallel.data_parallel_size == 1
@@ -35,7 +38,7 @@ def configure(cfg):
         and 8 <= cfg.scheduler_config.max_num_seqs <= 64
     ):
         raise ValueError(
-            "Qwen4 --use-replayssm requires V2, DFlash3, TP=PP=DP=1, "
+            "Qwen4 --use-replayssm requires V2, DFlash3 or DSpine2 b8, TP=PP=DP=1, "
             "8-64 sequences, FP32 SSM, local prefix caching, no DBO and default buffer length"
         )
     # Core resolves the HF SSM preference first. A remaining "auto" inherits
@@ -53,18 +56,21 @@ def configure(cfg):
         )
     # Stock 0.33 only implements the Mamba2 allocator. Select our own
     # lifecycle instead, and separate compiled graphs from the direct path.
+    if compact:
+        spec._hcu_dspine_replay7 = True
     spec._hcu_qwen4_replay = True
     cfg.cache_config.use_replayssm = False
 
 
-def validate_buffers(rows, history, state, requests):
+def validate_buffers(rows, history, state, requests, width=4):
     capacity = rows.size(0)
     if not (
         0 < requests <= capacity
         and rows.shape == (capacity, 5)
         and rows.dtype == torch.int64
         and history is not None
-        and history.shape == (capacity, 4, 32, 260)
+        and width in (4, 8)
+        and history.shape == (capacity, width, 32, 260)
         and history.dtype == state.dtype == torch.float32
         and state.shape[1:] == (32, 128, 128)
         and state.stride()[1:] == (16384, 128, 1)
@@ -76,12 +82,16 @@ def validate_buffers(rows, history, state, requests):
 
 
 class _Replay:
+    width = 4
+    symbol = "gdn_replay_commit"
+    extra = ()
+
     def __init__(self, model, capacity, device):
         from .qwen4_new_kernels import _selected_gdn_decode
 
         decode = _selected_gdn_decode()
         lib = getattr(decode, "_replay_lib", None)
-        self.commit = getattr(lib, "gdn_replay_commit", None)
+        self.commit = getattr(lib, self.symbol, None)
         arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
         layers = [
             layer
@@ -102,17 +112,26 @@ class _Replay:
             )
         ):
             raise ValueError(
-                "Qwen4 GDN replay requires gfx936, 16/32 heads and HIP NT v2"
+                f"Qwen4 GDN replay requires gfx936, 16/32 heads and HIP NT {self.symbol}"
             )
+        self.layers = layers
         self.commit.argtypes = (
-            [ctypes.c_void_p] * 5 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+            [ctypes.c_void_p] * (6 if self.width == 8 else 5)
+            + [ctypes.c_int] * (5 if self.width == 8 else 4)
+            + [ctypes.c_void_p]
         )
         self.commit.restype = ctypes.c_int
         self.rows = torch.zeros(
             len(layers), capacity, 5, device=device, dtype=torch.int64
         )
         self.history = torch.empty(
-            len(layers), capacity, 4, 32, 260, device=device, dtype=torch.float32
+            len(layers),
+            capacity,
+            self.width,
+            32,
+            260,
+            device=device,
+            dtype=torch.float32,
         )
         self.active = False
         for i, layer in enumerate(layers):
@@ -163,6 +182,7 @@ class _Replay:
             sampled.data_ptr(),
             mapping.data_ptr(),
             computed.data_ptr(),
+            *self.extra,
             capacity,
             layers,
             n,
@@ -187,7 +207,13 @@ def install():
         if getattr(vllm_config.speculative_config, "_hcu_qwen4_replay", False):
             if not self._align_mode:
                 raise ValueError("Qwen4 GDN replay requires aligned prefix caching")
-            self._replay = _Replay(model, self.max_num_reqs, device)
+            replay_type = _Replay
+            if getattr(vllm_config.speculative_config, "_hcu_dspine_replay7", False):
+                from .qwen4_replay7 import CompactReplay, install_specs
+
+                install_specs()
+                replay_type = CompactReplay
+            self._replay = replay_type(model, self.max_num_reqs, device)
 
     @wraps(pre)
     def preprocess(self, input_batch, *args, **kwargs):
@@ -210,4 +236,7 @@ def install():
     State.__init__ = initialize
     State.preprocess_state = preprocess
     State.postprocess_state = postprocess
+    from .qwen4_replay7 import install_compact
+
+    install_compact(State)
     State._hcu_replay_installed = True

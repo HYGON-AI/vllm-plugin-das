@@ -92,6 +92,31 @@ def install_fast_metadata() -> None:
     _install_fast_short_conv_metadata(lib)
 
 
+def install_ple_graph_boundaries() -> None:
+    """Keep PLE's persistent request boundaries valid across graph replays."""
+    from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+
+    prepare = Qwen4ExpModelState.prepare_inputs
+    if getattr(prepare, "_hcu_ple_graph_boundaries", False):
+        return
+
+    @functools.wraps(prepare)
+    def prepare_inputs(self, input_batch, req_states):
+        inputs = prepare(self, input_batch, req_states)
+        if self.uses_ngram_embedding:
+            # A piecewise graph captured with more requests binary-searches
+            # the full captured extent. Make unused requests zero-length.
+            # Broadcast the device value without synchronizing to the host.
+            loc = self.ple_query_start_loc
+            end = input_batch.num_reqs_after_padding
+            if end + 1 < loc.shape[0]:
+                loc[end + 1 :].copy_(loc[end : end + 1])
+        return inputs
+
+    prepare_inputs._hcu_ple_graph_boundaries = True
+    Qwen4ExpModelState.prepare_inputs = prepare_inputs
+
+
 def _install_fast_ngram_context(lib) -> None:
     from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 

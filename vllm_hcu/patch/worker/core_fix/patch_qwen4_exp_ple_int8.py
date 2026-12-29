@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Add HCU INT8 and SlimQuant unquantized PLE CPU storage support.
 
-The vLLM snapshot used by HCU still constructs the AMD Qwen4Exp PLE table as
+The vLLM snapshot used by HCU still constructs the HCU Qwen4Exp PLE table as
 an unquantized ``PLEVocabParallelEmbedding``.  This patch keeps that model
 implementation intact and replaces only the module-local PLE storage class
 and its shard loader at worker startup.

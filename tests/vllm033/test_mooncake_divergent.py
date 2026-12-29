@@ -22,29 +22,31 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 
-def manager(window=2048):
+def manager(window=2048, *, dspine2=False):
+    page = 2208 if dspine2 else 2144
     props = dict(num_kv_heads=1, head_size=64, dtype=torch.float16)
     state = MambaSpec(
-        block_size=2144, shapes=((4,),), dtypes=(torch.float32,),
-        mamba_cache_mode="align", num_speculative_blocks=3,
+        block_size=page, shapes=((4,),), dtypes=(torch.float32,),
+        mamba_cache_mode="align", num_speculative_blocks=7 if dspine2 else 3,
     )
     specs = [
         state, state, state, state,
-        CircularBufferSpec(block_size=8, **props),
-        MLAAttentionSpec(block_size=2144, tokens_per_state=4, **props),
-        SlidingWindowSpec(block_size=2144, sliding_window=window, **props),
+        CircularBufferSpec(block_size=12 if dspine2 else 8, **props),
+        MLAAttentionSpec(block_size=page, tokens_per_state=4, **props),
     ]
+    if not dspine2:
+        specs.append(SlidingWindowSpec(block_size=page, sliding_window=window, **props))
     cfg = KVCacheConfig(
         num_blocks=1336, kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec([f"layer{i}"], spec, is_eagle_group=i in (5, 6))
+            KVCacheGroupSpec([f"layer{i}"], spec, is_eagle_group=not dspine2 and i in (5, 6))
             for i, spec in enumerate(specs)
         ],
         prefix_cache_retention_interval=0, hash_block_size=32,
     )
     return KVCacheManager(
-        cfg, 262144, 2144, 32, max_in_flight_tokens=124,
-        use_eagle=True, num_prefill_lookahead=1,
+        cfg, 262144, page, 32, max_in_flight_tokens=128 if dspine2 else 124,
+        use_eagle=not dspine2, num_prefill_lookahead=1,
     )
 
 
@@ -197,3 +199,29 @@ def test_proof_page_minimum(n):
     else:
         lookup.assert_called_once_with(req, None)
         original.assert_not_called()
+
+
+@pytest.mark.parametrize("limit,expected", [(None, 6624), (4448, 4416)])
+def test_dspine2_reserves_remote_suffix_without_eagle_drop(limit, expected):
+    s = scheduler()
+    sp = s.vllm_config.speculative_config
+    sp.draft_model_config.hf_config = NS(architectures=["DFlashQwen4DSpine2DraftModel"])
+    sp.num_speculative_tokens = 7
+    cache = s.kv_cache_manager = manager(dspine2=True)
+    assert not cache.coordinator.drop_eagle_group_ids
+    assert cache.coordinator.enable_partial_hash_hits
+    mod._configure(s)
+    first, second = (request(i, 8832, 8832) for i in (1, 2))
+    cache.allocate_slots(first, 0, num_external_computed_tokens=8832, delay_cache_blocks=True)
+    cache.cache_blocks(first, 8832)
+    blocks, hit, _, _ = s._get_local_prefix_cache_hit(second, limit)
+    assert hit == expected
+    assert cache.allocate_slots(second, 0, hit, blocks, num_external_computed_tokens=8832-hit,
+                                delay_cache_blocks=True) is not None
+    src = cache.get_blocks(first.request_id).get_block_ids()
+    dst = cache.get_blocks(second.request_id).get_unhashed_block_ids_all_groups()
+    assert len(dst[5]) == (8832 - hit) // 2208
+    assert not set(src[5]).intersection(dst[5])
+    cache.free(second)
+    cache.free(first)
+    assert cache.block_pool.get_num_free_blocks() == 1335
