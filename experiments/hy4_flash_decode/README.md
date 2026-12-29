@@ -202,3 +202,10 @@ streams. The script merges device intervals and CPU Gloo receive intervals
 independently before measuring intersections with gaps longer than 2 ms.
 Temporal overlap alone does not establish causality. Compare matching windows
 and check target and draft invocation counts before attributing a change.
+
+With a single port the test compares two identical requests at that endpoint.
+Add `--scores` for a separate diagnostic request series with the top three
+token log probabilities. Compare only up to and including the first difference,
+where preceding tokens still match. A positive chosen gap means the selected
+token was below the highest reported score. Raw logits and sampling-time
+scores may have different semantics. Never include this in a speed test.

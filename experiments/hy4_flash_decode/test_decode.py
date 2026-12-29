@@ -241,6 +241,20 @@ class Tests(unittest.TestCase):
         self.assertEqual(d["gaps_over_2ms"], 3.0)
         self.assertEqual(d["calls"]["projection_bss"], 1)
 
+    def test_scores(self):
+        from compare_tokens import analyze_scores
+
+        selected = {"token": "token_id:10", "logprob": -1.25}
+        alt = {"token": "token_id:13", "logprob": -0.75}
+        choice = {
+            "logprobs": {"content": [{**selected, "top_logprobs": [selected, alt]}]}
+        }
+        scores = analyze_scores(choice, [10])
+        self.assertEqual(scores[0]["margin"], 0.5)
+        self.assertEqual(scores[0]["chosen_gap"], 0.5)
+        with self.assertRaises(ValueError):
+            analyze_scores(choice, [11])
+
     def test_parity(self):
         from compare_tokens import compare
 
