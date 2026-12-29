@@ -170,6 +170,80 @@ def test_backend_diagnostics_on_first_failure_and_retry(
         assert target not in "".join(traceback.format_exception(caught.value))
 
 
+def test_eplb_first_failure_retry_and_report(monkeypatch) -> None:
+    from vllm_hcu.patch.worker.core_fix import patch_deepseek_v4_eplb as eplb
+    from vllm_hcu.patch.worker.core_fix._common import PatchCompatibilityError
+    from vllm_hcu.patch.runtime_state import display_target
+
+    registry = PatchRegistry()
+    coordinator = ExactImportCoordinator(registry=registry)
+    target = eplb.TARGET_MODULE
+    monkeypatch.setitem(sys.modules, target, ModuleType(target))
+    for kind in (PatchCompatibilityError, LatchedPatchError):
+        with pytest.raises(kind) as caught:
+            coordinator.register_callback(eplb.PATCH_ID, target, eplb.apply_to_module)
+        assert type(caught.value) is kind
+        assert target not in "".join(traceback.format_exception(caught.value))
+        assert display_target(target) in str(caught.value)
+    assert registry.get(eplb.PATCH_ID).targets == (target,)
+    report = registry.report()["patches"]
+    assert target not in str(report)
+    assert "DeepseekV4MoE" in report[display_target(eplb.PATCH_ID)]["failure_reason"]
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_redacted_factory_frames(coordinator: ExactImportCoordinator, explicit: bool) -> None:
+    from vllm_hcu.patch.worker.core_fix.patch_deepseek_v4_eplb import TARGET_MODULE
+    from vllm_hcu.patch.runtime_state import display_target
+
+    target = TARGET_MODULE
+
+    def dependency():
+        raise ImportError(target)
+
+    def factory():
+        try:
+            dependency()
+        except ImportError as exc:
+            if explicit:
+                raise RuntimeError("load failed") from exc
+            raise RuntimeError("load failed")
+
+    name = "hcu_coord_test_frames"
+    coordinator.register_replacement("test.frames", name, factory)
+    coordinator.install()
+    with pytest.raises(RuntimeError) as caught:
+        importlib.import_module(name)
+    error = caught.value
+    inner = error.__cause__ if explicit else error.__context__
+    assert isinstance(inner, ImportError)
+    assert error.__suppress_context__ is explicit
+    assert (error.__cause__ is None) is not explicit
+    assert "factory" in [f.name for f in traceback.extract_tb(error.__traceback__)]
+    assert "dependency" in [f.name for f in traceback.extract_tb(inner.__traceback__)]
+    text = "".join(traceback.format_exception(error))
+    assert target not in text and display_target(target) in text
+    assert error.__context__ is inner
+
+
+def test_backend_frame_does_not_hide_factory(coordinator: ExactImportCoordinator) -> None:
+    from vllm_hcu.patch.worker.core_fix.patch_deepseek_v4_eplb import TARGET_MODULE
+
+    path = TARGET_MODULE.replace(".", "/") + ".py"
+    code = compile("raise ImportError('missing dependency')", path, "exec")
+
+    def factory():
+        exec(code, {})
+
+    name = "hcu_coord_test_frame_path"
+    coordinator.register_replacement("test.path", name, factory)
+    coordinator.install()
+    with pytest.raises(ImportError) as caught:
+        importlib.import_module(name)
+    assert path not in "".join(traceback.format_exception(caught.value))
+    assert "factory" in [f.name for f in traceback.extract_tb(caught.value.__traceback__)]
+
+
 def test_registry_diagnostics_keep_original_lookup_keys() -> None:
     registry = PatchRegistry()
     coordinator = ExactImportCoordinator(registry=registry)
