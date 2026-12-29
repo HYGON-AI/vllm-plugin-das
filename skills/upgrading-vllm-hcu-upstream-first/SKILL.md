@@ -1046,6 +1046,9 @@ gfx936 单卡显式 E5M2 驻留卸载时，整批放不下但混合批的长预�
 超预算、捕图、草稿、动态验证或上下文并行均保留原有读取方式。
 用 `tests/vllm036/test_qwen4_{graph_dispatch,mixed_prefill}.py` 测分派，
 再用 `tests/vllm036/test_qwen4_hisparse_hcu.py` 对比实际 FP8 读取与全设备结果。
+HiSparse 在捕图前同时绑定驻留解析和紧凑搬运算子。保留 Core 可承载的几何；
+仅当 Adapter 已选私有解析器且配套搬运可用时才使用同一套实现。
+分别测试冷缺页、命中、重写、捕图及改变输入后的重放，并记录实际载入的算子来源。
 验收服务另查 FULL 和 PIECEWISE 实际执行、热前缀与真实主机页搬运。
 
 Qwen3.8 Flash Next 与 Qwen4 复用同一套分页 QSA。先用 BF16 索引 Q、压缩 K

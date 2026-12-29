@@ -52,6 +52,8 @@ def install(target_models, qsa_layer):
             return capture(self, create_forward_fn, *args, **kwargs)
         config = getattr(self, "vllm_config", None)
         model_architectures = getattr(getattr(config, "model_config", None), "architectures", None)
+        if not model_architectures or architectures.isdisjoint(model_architectures):
+            return capture(self, create_forward_fn, *args, **kwargs)
         cache_dtype = getattr(getattr(config, "cache_config", None), "cache_dtype", None)
         resolved_mode = getattr(self, "cudagraph_mode", None)
         admitted = bool(
@@ -59,8 +61,6 @@ def install(target_models, qsa_layer):
             and cache_dtype in _FP8_CACHE_DTYPES
             and type(getattr(self, "decode_query_len", None)) is int
             and 1 <= self.decode_query_len <= 4
-            and model_architectures
-            and architectures.intersection(model_architectures)
             and optional_custom_ops_allowed()
         )
         logger.info(

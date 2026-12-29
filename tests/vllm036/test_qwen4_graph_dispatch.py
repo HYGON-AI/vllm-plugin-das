@@ -497,6 +497,10 @@ def test_receipts_use_local_handler_and_cpu_never_queries_stream(call_reader, mo
         return lambda mode: call_reader(max_seq=32768)
 
     try:
+        unrelated = manager_of(ModelCudaGraphManager, [descriptor()],
+                               arch="HYV4FlashVLForConditionalGeneration")
+        CudaGraphManager.capture(unrelated, create)
+        assert records == []
         CudaGraphManager.capture(manager, create)
     finally:
         receipt.setLevel(original_level)

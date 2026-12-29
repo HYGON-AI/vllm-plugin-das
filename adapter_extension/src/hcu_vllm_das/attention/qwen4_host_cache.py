@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import torch
 
-from .qwen4_hisparse import QsaPhysicalReader
+from .qwen4_hisparse import QsaPhysicalReader, select_hisparse_ops
 
 logger = logging.getLogger("vllm.hcu_qwen4_hisparse")
 _PAGE = 64
@@ -109,9 +109,9 @@ class QsaHostCache:
     """
 
     def __init__(self, requests, capacity, rows_per_request, device, resident_size=0):
-        from hcu_adapter.kernels.hisparse import select_hisparse_resolver
-
-        self.resolve_op = select_hisparse_resolver(device, capacity, _TOPK, rows_per_request)
+        self.resolve_op, self.gather_op = select_hisparse_ops(
+            device, capacity, _TOPK, rows_per_request,
+        )
         self.capacity = capacity
         self.rows_per_request = rows_per_request
         self.max_rows = requests * rows_per_request
@@ -331,7 +331,6 @@ class QsaHostCache:
             torch.empty_like(logical, memory_format=torch.contiguous_format) for _ in range(4)
         )
         counts, copies = torch.empty_like(ids), torch.empty_like(ids)
-        ops = torch.ops._C_cache_ops
         resident = self.resident_table(table) if self.resident_size else None
         self.resolve_op(
             self.host, self.hot, self.table, logical, slots, self.mapped, self.lru,
@@ -341,7 +340,7 @@ class QsaHostCache:
             swap_host_physical_rows=src, swap_device_physical_rows=dst, swap_counts=copies,
             device_block_table=resident, device_block_size=_PAGE if resident is not None else 0,
         )
-        ops.hisparse_gather_compact(self.host, self.hot, src, dst, copies)
+        self.gather_op(self.host, self.hot, src, dst, copies)
         self.stats[0].add_(copies.sum())
         self.stats[1].add_(counts.sum())
         return physical

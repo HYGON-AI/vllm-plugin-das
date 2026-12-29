@@ -13,14 +13,12 @@ pytestmark = pytest.mark.hcu
 
 @torch.inference_mode()
 def test_qwen4_hisparse_e5m2_host_misses_and_replay():
-    from hcu_adapter.kernels.hisparse import select_hisparse_resolver
-    from hcu_vllm_das.attention.qwen4_hisparse import QsaPhysicalReader
+    from hcu_vllm_das.attention.qwen4_hisparse import QsaPhysicalReader, select_hisparse_ops
 
-    ops = torch.ops._C_cache_ops
     torch.manual_seed(143)
     device = "cuda"
     page, width, rows, topk = 64, 1024, 4, 2051
-    resolve = select_hisparse_resolver(device, 10752, topk, rows)
+    resolve, gather = select_hisparse_ops(device, 10752, topk, rows)
     host = torch.empty(40 * page, width, dtype=torch.uint8, pin_memory=True)
     host.copy_(torch.randn(host.shape).to(torch.float8_e5m2).view(torch.uint8))
     # Leave a gap between pages to exercise the real block stride.
@@ -54,7 +52,7 @@ def test_qwen4_hisparse_e5m2_host_misses_and_replay():
             swap_host_physical_rows=src, swap_device_physical_rows=dst, swap_counts=copies,
             device_block_table=resident, device_block_size=page,
         )
-        ops.hisparse_gather_compact(host, hot, src, dst, copies)
+        gather(host, hot, src, dst, copies)
         reader.read(q, physical, out, scale, scale)
 
     logical[:, :2] = gpu([0, 64])
