@@ -36,6 +36,14 @@ def files(variant):
 host=files('ep4host')
 sys.path.insert(0, str(tools))
 import serve
+import runpy
+from prepare import OVERLAYS
+for name, overlays in OVERLAYS.items():
+    script = "warm52.py" if "async50" in overlays else "warm29.py"
+    compiler = runpy.run_path(str(tools/"triton"/script))
+    for module, allowed in compiler["PINS"].items():
+        source = scratch/name/compiler["MODEL"]/(module+".py")
+        assert serve.sha(source) in allowed, (name, module, script)
 delta=json.loads((tools/'overlays/async50.json').read_text())
 assert files('ep4async')=={**host,**delta}
 assert len(delta)==6

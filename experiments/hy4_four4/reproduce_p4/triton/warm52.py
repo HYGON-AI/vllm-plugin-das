@@ -19,6 +19,7 @@ MODEL=Path('hcu_vllm_das/models/hy_v4_flash')
 PINS={
     'indexpool_prepare':{'8c884cdb4c8b22b014c544e501b107e56da7e4cf409b3bac2a1d521da7e7554a'},
     'ihc_pre_norm_gfx938':{'4a77f6275a1cadf22895fccfe63838ade603bb20035b9401b254b9ec11c9a6ec',
+                          '25428502aa6f85e68ca57342e49e74855ae0403908dedf7fbddbcfed342b19b6',
                           'f94719a9f89d8052717123f59d9d8c4eddf26e438e6380bc7565aae115ad8011',
                           '64148d8a4bab617a3e3032d103477155528256105ae309ccc4d9969ed2ecd9bb'},
 }
