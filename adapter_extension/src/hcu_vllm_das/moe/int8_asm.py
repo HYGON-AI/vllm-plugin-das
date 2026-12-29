@@ -260,9 +260,12 @@ def _prepare_sorting_routes(topk_ids, expert_map, global_num_experts, local_num_
 
 
 def ipc_prequant(hidden_states):
-    """Return validated IPC data. The carrier itself has no activation values."""
+    """Reuse IPC quantization only while the dispatched BF16 values are current."""
     pair = getattr(hidden_states, "_hcu_prequant", None)
     if pair is None:
+        return None
+    version = getattr(hidden_states, "_hcu_prequant_version", None)
+    if version is not None and hidden_states._version != version:
         return None
     if not isinstance(pair, tuple) or len(pair) != 2:
         raise ValueError("Expected IPC INT8 activations and per-token scales")
@@ -485,21 +488,9 @@ def execute(
     result = output if reuse_output else torch.empty(
         (m, w2.shape[1]), dtype=output_dtype, device=device
     )
-    ipc_sizes = getattr(hidden_states, "_hcu_ipc_sizes", None)
-    if (
-        (masked_sum is not None or sum_op is not None)
-        and ipc_sizes is not None
-        and reuse_output
-        and output_dtype == torch.bfloat16
-        and w2.shape[1] == 2048
-        and top_k <= 32
-        and len(ipc_sizes) == 2
-        and ipc_sizes[0] + ipc_sizes[1] == m
-        and os.environ.get("VLLM_HCU_FUSED_MOE_SUM_RS", "1") != "0"
-    ):
-        # Defer masked_moe_sum directly into 2-GPU HSW IPC ReduceScatter!
-        result._hcu_deferred_moe_sum = (second, topk_ids, expert_map, global_num_experts)
-        return result
+    # The expert output is public before combine. A wrapper can read or
+    # replace it, and a peer taking Triton must use the same RS protocol.
+    # Finish the local reduction here, including for reusable output buffers.
     if sum_op is not None:
         sum_op(second, topk_ids, expert_map, result, global_num_experts)
     elif masked_sum is not None:

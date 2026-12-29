@@ -349,8 +349,7 @@ def _init_dp2_lm_head_comm(device: torch.device):
         if not all(in_the_same_node_as(dp_group.cpu_group, source_rank=0)):
             return None
         ipc_lib = _load_ipc_agrs_lib()
-        if ipc_lib is None:
-            return None
+        # Participate even on a local load failure so both ranks can fall back.
         comm = IpcAgRs2Gpu(
             ipc_lib,
             dp_group.cpu_group,

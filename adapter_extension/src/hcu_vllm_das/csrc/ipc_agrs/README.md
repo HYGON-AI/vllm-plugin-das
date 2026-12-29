@@ -13,12 +13,19 @@ Set `HCU_BUILD_QWEN4_GFX936=1` to build the library with the other gfx936
 wheel kernels. On gfx936, `VLLM_HCU_IPC_AGRS_LIB` takes precedence over the
 packaged library, followed by `~/.local/lib/vllm-hcu/libipc_agrs_v1.so`.
 Workers build a missing library at the selected path. Set
-`VLLM_HCU_IPC_AGRS=0` to disable IPC.
+`VLLM_HCU_IPC_AGRS=0` to disable IPC. Use the same plugin and enablement
+settings on every rank. Restart workers after changing these settings.
 
 Pre-quantized dispatch requires Qwen4 expert parallelism with the AITER
-backend and symmetric, dynamic per-token INT8 W8A8. Other backends receive
-the original activations. If AITER cannot use an ASM configuration, the
-Triton fallback reconstructs BF16 from the gathered INT8 rows and FP32
-scales locally. It performs no additional collective. Set
-`VLLM_HCU_IPC_INT8_DISPATCH=0` on all ranks to use BF16 transport while
-keeping IPC enabled.
+backend and symmetric, dynamic per-token INT8 W8A8. At manager construction,
+the CPU group selects a common mode. A preinstalled dispatch or combine
+wrapper, or an unavailable library on any rank, keeps the group on Core.
+Set `VLLM_HCU_IPC_INT8_DISPATCH=0` before initialization to keep BF16 IPC.
+
+INT8 dispatch restores BF16 values locally so a wrapper can read or copy the
+tensor. ASM reuses the gathered INT8 rows and FP32 scales until an in-place
+PyTorch operation changes the tensor version. Triton uses the BF16 values.
+The local expert sum finishes before returning to the caller. This keeps
+wrapper postprocessing visible and gives ASM and Triton the same BF16
+ReduceScatter protocol even if only one rank falls back. The former
+`VLLM_HCU_FUSED_MOE_SUM_RS` switch no longer defers this public result.

@@ -11,6 +11,7 @@ import os
 import subprocess
 from contextlib import suppress
 from pathlib import Path
+from types import FunctionType
 
 import torch
 import torch.distributed as dist
@@ -131,6 +132,14 @@ def _row_bytes(t: torch.Tensor) -> int:
     return math.prod(t.shape[1:]) * t.element_size()
 
 
+def _aligned(tensor: torch.Tensor, alignment: int) -> torch.Tensor:
+    # A contiguous slice may still have a misaligned storage offset.
+    tensor = tensor.contiguous()
+    if tensor.data_ptr() % alignment:
+        return tensor.clone()
+    return tensor
+
+
 class IpcAgRs2Gpu:
     """Graph-capturable 2-GPU HSW IPC AllGather & BF16 ReduceScatter communicator."""
 
@@ -161,36 +170,59 @@ class IpcAgRs2Gpu:
         self._imported: list[int] = []
         self.closed = False
 
-        with torch.cuda.device(device):
-            self.data_ptrs = self._share_buffer(self._data_bytes)
-            self.flag_ptrs = self._share_buffer(self._flag_bytes)
-            self.call_cnts = torch.zeros(self.NBLOCKS, dtype=torch.int64, device=device)
-            torch.cuda.synchronize(device)
-        dist.barrier(group=cpu_group)
+        with torch.cuda.device(device), torch.inference_mode(False):
+            try:
+                self._connect()
+            except BaseException:
+                self.close()
+                raise
 
-    def _share_buffer(self, nbytes: int) -> list[int]:
+    def _allocate(self, nbytes: int) -> bytes:
         ptr = ctypes.c_void_p()
         handle = ctypes.create_string_buffer(64)
         rc = self.lib.ipc_alloc_uncached(nbytes, ctypes.byref(ptr), handle)
         if rc != 0:
             raise RuntimeError(f"ipc_alloc_uncached({nbytes}) failed: rc={rc}")
         self._owned.append(ptr.value)
+        return handle.raw
 
-        handles: list[bytes | None] = [None, None]
-        dist.all_gather_object(handles, handle.raw, group=self.cpu_group)
+    def _connect(self) -> None:
+        # Both ranks must enter the same collectives even when one library,
+        # allocation or handle import fails. Exchange both handles together.
+        try:
+            if self.lib is None:
+                raise RuntimeError("IPC library unavailable")
+            local = (self._allocate(self._data_bytes), self._allocate(self._flag_bytes))
+            self.call_cnts = torch.zeros(self.NBLOCKS, dtype=torch.int64, device=self.device)
+            torch.cuda.synchronize(self.device)
+        except (RuntimeError, OSError, MemoryError) as exc:
+            local = str(exc)
 
-        ptrs = [0, 0]
-        for r in range(2):
-            if r == self.rank:
-                ptrs[r] = ptr.value
-            else:
-                p = ctypes.c_void_p()
-                rc = self.lib.ipc_open_handle(handles[r], ctypes.byref(p))
-                if rc != 0:
-                    raise RuntimeError(f"ipc_open_handle(rank={r}) failed: rc={rc}")
-                self._imported.append(p.value)
-                ptrs[r] = p.value
-        return ptrs
+        handles = [None, None]
+        dist.all_gather_object(handles, local, group=self.cpu_group)
+        for rank, pair in enumerate(handles):
+            if isinstance(pair, str):  # Strings carry allocation failures.
+                raise RuntimeError(f"IPC setup failed on rank {rank}: {pair}")  # noqa: TRY004
+
+        peer = 1 - self.rank
+        rc = 0
+        for handle in handles[peer]:
+            ptr = ctypes.c_void_p()
+            try:
+                rc = self.lib.ipc_open_handle(handle, ctypes.byref(ptr))
+            except (RuntimeError, OSError):
+                logger.exception("IPC handle import failed")
+                rc = -1
+            if rc != 0:
+                break
+            self._imported.append(ptr.value)
+        failed = torch.tensor(int(rc != 0), dtype=torch.int32, device="cpu")
+        dist.all_reduce(failed, group=self.cpu_group)
+        if failed.item():
+            raise RuntimeError(f"IPC handle import failed on {failed.item()} rank(s), local rc={rc}")
+        buffers = (self._imported, self._owned) if self.rank else (self._owned, self._imported)
+        self.data_ptrs = [ptrs[0] for ptrs in buffers]
+        self.flag_ptrs = [ptrs[1] for ptrs in buffers]
 
     def can_all_gather(self, tensors: list[torch.Tensor], sizes: list[int]) -> bool:
         if self.closed or len(sizes) != 2 or not (1 <= len(tensors) <= self.MAX_TENSORS):
@@ -214,12 +246,7 @@ class IpcAgRs2Gpu:
     ) -> list[torch.Tensor]:
         s0, s1 = sizes[0], sizes[1]
         total = s0 + s1
-        prepared: list[torch.Tensor] = []
-        for t in tensors:
-            c = t.contiguous()
-            if (c.storage_offset() * c.element_size()) & 3:
-                c = c.clone()
-            prepared.append(c)
+        prepared = [_aligned(t, 4) for t in tensors]
 
         outs = [
             torch.empty((total,) + tuple(t.shape[1:]), dtype=t.dtype, device=t.device)
@@ -279,7 +306,7 @@ class IpcAgRs2Gpu:
         sizes: list[int],
     ) -> torch.Tensor:
         s0, s1 = sizes[0], sizes[1]
-        inp = hidden_states.contiguous()
+        inp = _aligned(hidden_states, 16)
         H = inp.shape[1]
         assert output.is_contiguous(), "IPC reduce_scatter output must be contiguous"
         assert output.shape == (sizes[self.rank], H)
@@ -345,9 +372,9 @@ class IpcAgRs2Gpu:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         s0, s1 = sizes[0], sizes[1]
         total = s0 + s1
-        x = hidden_states.contiguous()
-        w = topk_weights.contiguous()
-        ids = topk_ids.contiguous()
+        x = _aligned(hidden_states, 16)
+        w = _aligned(topk_weights, 4)
+        ids = _aligned(topk_ids, 4)
         rb_w = _row_bytes(w)
         rb_ids = _row_bytes(ids)
         out_q = torch.empty((total, 2048), dtype=torch.int8, device=x.device)
@@ -388,6 +415,8 @@ class IpcAgRs2Gpu:
 
 
 def _get_or_init_comm(manager, dist_group, device: torch.device, lib) -> IpcAgRs2Gpu | None:
+    if not getattr(manager, "_hcu_ipc_enabled", False):
+        return None
     comms = getattr(manager, "_hcu_ipc_comms", None)
     if comms is None:
         comms = {}
@@ -458,34 +487,69 @@ def _can_dispatch_int8(config) -> bool:
     )
 
 
+def _native_collectives(cls) -> bool:
+    # functools.wraps copies the public name. Check the actual declarations
+    # without invoking descriptors or unwrapping somebody else's proxy.
+    for name in ("dispatch", "dispatch_router_logits", "combine", "combine_into_output"):
+        fn = vars(cls).get(name)
+        if (not isinstance(fn, FunctionType) or hasattr(fn, "__wrapped__")
+                or fn.__globals__.get("__name__") != cls.__module__
+                or fn.__code__.co_qualname != f"{cls.__qualname__}.{name}"):
+            return False
+    return True
+
+
+def _ipc_mode(manager, available: bool) -> int:
+    """Agree once at construction, before either peer exchanges IPC handles."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    mode = 0
+    if available:
+        mode = 1
+        if (manager.use_ep and os.environ.get("VLLM_HCU_IPC_INT8_DISPATCH", "1") != "0"
+                and _can_dispatch_int8(get_current_vllm_config_or_none())):
+            mode = 2
+    # A missing library, a preinstalled proxy, or a different backend on one
+    # worker must downgrade the whole group to Core or ordinary BF16 IPC.
+    if getattr(manager, "world_size", 1) > 1:
+        if getattr(manager, "tcp_store_group", None) is not None:
+            return 0
+        agreed = torch.tensor(mode, dtype=torch.int32, device="cpu")
+        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=manager.cpu_group)
+        mode = int(agreed.item())
+    return mode
+
+
 def install_ipc_agrs() -> None:
     """Bind IPC dispatch and reduction to each AgRsAll2AllManager."""
     if os.environ.get("VLLM_HCU_IPC_AGRS", "1") == "0":
         return
-    lib = _load_ipc_agrs_lib()
-    if lib is None:
-        return
-
-    from vllm.config import get_current_vllm_config_or_none
     from vllm.distributed.device_communicators.all2all import AgRsAll2AllManager
 
-    if getattr(AgRsAll2AllManager.dispatch, "_hcu_ipc_agrs", False):
+    if getattr(AgRsAll2AllManager.__init__, "_hcu_ipc_agrs", False):
         return
 
+    lib = _load_ipc_agrs_lib() if _native_collectives(AgRsAll2AllManager) else None
     orig_init = AgRsAll2AllManager.__init__
-    orig_dispatch = AgRsAll2AllManager.dispatch
-    orig_dispatch_router = AgRsAll2AllManager.dispatch_router_logits
-    orig_combine = AgRsAll2AllManager.combine
-    orig_combine_into = AgRsAll2AllManager.combine_into_output
-    orig_destroy = AgRsAll2AllManager.destroy
 
     @functools.wraps(orig_init)
     def patched_init(self, *args, **kwargs):
         orig_init(self, *args, **kwargs)
         # Core sets the model context during construction, not every forward.
-        self._hcu_ipc_int8 = self.use_ep and _can_dispatch_int8(
-            get_current_vllm_config_or_none()
-        )
+        mode = _ipc_mode(self, lib is not None)
+        self._hcu_ipc_enabled = mode > 0
+        self._hcu_ipc_int8 = mode == 2
+
+    patched_init._hcu_ipc_agrs = True
+    AgRsAll2AllManager.__init__ = patched_init
+    if lib is None:
+        return
+
+    orig_dispatch = AgRsAll2AllManager.dispatch
+    orig_dispatch_router = AgRsAll2AllManager.dispatch_router_logits
+    orig_combine = AgRsAll2AllManager.combine
+    orig_combine_into = AgRsAll2AllManager.combine_into_output
+    orig_destroy = AgRsAll2AllManager.destroy
 
     @functools.wraps(orig_dispatch_router)
     def patched_dispatch_router_logits(
@@ -530,28 +594,28 @@ def install_ipc_agrs() -> None:
             if (
                 extra_tensors is None
                 and getattr(self, "_hcu_ipc_int8", False)
-                and os.environ.get("VLLM_HCU_IPC_INT8_DISPATCH", "1") != "0"
                 and hidden_states.is_cuda
                 and hidden_states.dtype == torch.bfloat16
                 and hidden_states.ndim == 2
                 and hidden_states.shape[1] == 2048
+                and hidden_states.shape[0] == sizes[comm.rank]
+                and topk_weights.shape == topk_ids.shape == (hidden_states.shape[0], 8)
+                and topk_weights.device == topk_ids.device == hidden_states.device
+                and topk_weights.dtype == torch.float32
+                and topk_ids.dtype in (torch.int32, torch.int64)
                 and 0 < total <= 256
                 and max(sizes[0], sizes[1]) * 2304 <= comm.region_bytes
-                and (_row_bytes(topk_weights) & 3) == 0
-                and (_row_bytes(topk_ids) & 3) == 0
             ):
                 g_hq, g_hs, g_w, g_ids = comm.quant_all_gatherv(
                     hidden_states, topk_weights, topk_ids, sizes
                 )
-                # Shape/dtype carrier only. ASM consumes the pair directly,
-                # and the Triton fallback reconstructs BF16 from the same pair.
-                carrier = torch.empty(
-                    (total, 2048),
-                    dtype=torch.bfloat16,
-                    device=hidden_states.device,
-                )
+                # dispatch is public: even a clone that drops Python attributes
+                # must see real BF16. Track in-place edits in inference mode too.
+                with torch.inference_mode(False):
+                    carrier = torch.empty_like(g_hq, dtype=torch.bfloat16)
+                torch.mul(g_hq, g_hs, out=carrier)
                 carrier._hcu_prequant = (g_hq, g_hs)
-                carrier._hcu_ipc_sizes = sizes
+                carrier._hcu_prequant_version = carrier._version
                 return carrier, g_w, g_ids
 
             tensors = [hidden_states, topk_weights, topk_ids]
@@ -559,12 +623,6 @@ def install_ipc_agrs() -> None:
                 tensors.extend(extra_tensors)
             if comm.can_all_gather(tensors, sizes):
                 gathered = comm.all_gatherv(tensors, sizes)
-                if (
-                    hidden_states.dtype == torch.bfloat16
-                    and hidden_states.ndim == 2
-                    and hidden_states.shape[1] == 2048
-                ):
-                    gathered[0]._hcu_ipc_sizes = sizes
                 if extra_tensors is None:
                     return gathered[0], gathered[1], gathered[2]
                 return gathered[0], gathered[1], gathered[2], gathered[3:]
@@ -590,13 +648,6 @@ def install_ipc_agrs() -> None:
                     dtype=hidden_states.dtype,
                     device=hidden_states.device,
                 )
-                deferred = getattr(hidden_states, "_hcu_deferred_moe_sum", None)
-                if deferred is not None:
-                    hidden_states._hcu_deferred_moe_sum = None
-                    second, topk_ids, expert_map, global_num_experts = deferred
-                    return comm.masked_moe_sum_reduce_scatterv_into(
-                        second, topk_ids, expert_map, global_num_experts, out, sizes
-                    )
                 return comm.reduce_scatterv_into(hidden_states, out, sizes)
         return orig_combine(self, hidden_states, is_sequence_parallel)
 
@@ -614,17 +665,15 @@ def install_ipc_agrs() -> None:
                 self._get_sizes(hidden_states.shape[0] // dist_group.world_size, dist_group)
             )
             if (
-                output.is_contiguous()
-                and output.dtype == torch.bfloat16
+                output.dtype == torch.bfloat16
+                and output.device == hidden_states.device
                 and comm.can_reduce_scatter(hidden_states, sizes)
             ):
-                deferred = getattr(hidden_states, "_hcu_deferred_moe_sum", None)
-                if deferred is not None:
-                    hidden_states._hcu_deferred_moe_sum = None
-                    second, topk_ids, expert_map, global_num_experts = deferred
-                    return comm.masked_moe_sum_reduce_scatterv_into(
-                        second, topk_ids, expert_map, global_num_experts, output, sizes
-                    )
+                # Output layout can be rank-local. Keep the collective identical.
+                if not output.is_contiguous() or output.data_ptr() % 16:
+                    tmp = torch.empty_like(output, memory_format=torch.contiguous_format)
+                    comm.reduce_scatterv_into(hidden_states, tmp, sizes)
+                    return output.copy_(tmp)
                 return comm.reduce_scatterv_into(hidden_states, output, sizes)
         return orig_combine_into(self, hidden_states, output, is_sequence_parallel)
 
@@ -638,8 +687,6 @@ def install_ipc_agrs() -> None:
             comms.clear()
         return orig_destroy(self)
 
-    patched_dispatch._hcu_ipc_agrs = True
-    AgRsAll2AllManager.__init__ = patched_init
     AgRsAll2AllManager.dispatch_router_logits = patched_dispatch_router_logits
     AgRsAll2AllManager.dispatch = patched_dispatch
     AgRsAll2AllManager.combine = patched_combine
