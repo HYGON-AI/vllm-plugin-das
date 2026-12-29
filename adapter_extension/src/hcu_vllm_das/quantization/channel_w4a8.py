@@ -208,26 +208,35 @@ class ChannelW4A8Config(CompressedTensorsConfig):
         inferred = getattr(self, "_experts_from_linear", False)
         projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name,
                        layer.ckpt_down_proj_name)
+
+        def has_native_rule(name):
+            if should_ignore_layer(name, self.ignore, self.packed_modules_mapping):
+                return True
+            target = find_matched_target(
+                layer_name=name, module=layer, targets=self.target_scheme_map.keys(),
+                fused_mapping=self.packed_modules_mapping,
+            )
+            # Only Core's inferred Linear fallback may yield to an alias.
+            return target is not None and not (target == "RoutedExperts" and inferred)
+
         first = None
         for expert in range(layer.moe_config.num_logical_experts):
             for proj in projections:
                 suffix = f"{expert}.{proj}"
-                name = f"{prefix}.{suffix}"
-                if should_ignore_layer(name, self.ignore, self.packed_modules_mapping):
-                    return None
-                target = find_matched_target(
-                    layer_name=name, module=layer, targets=self.target_scheme_map.keys(),
-                    fused_mapping=self.packed_modules_mapping,
-                )
-                # Without a global Linear rule, Core may have no match at the
-                # native path. Only that case and its inferred class fallback
-                # may use the checkpoint's single-decoder alias.
-                if target is not None and not (target == "RoutedExperts" and inferred):
+                if has_native_rule(f"{prefix}.{suffix}"):
                     return None
                 alias = self.get_scheme_dict(layer, f"model.decoder.mlp.experts.{suffix}")
                 if not _channel_int4(alias) or (first is not None and alias != first):
                     return None
                 first = alias
+
+        # Core 0.36 also probes unnumbered, stacked checkpoints. Leave even
+        # a partial match to CompressedTensorsMoEMethod for its uniformity check.
+        gate_up = {("gate_proj", "up_proj"): "gate_up_proj", ("w1", "w3"): "w13"}.get(
+            projections[:2])
+        stacked = (gate_up, projections[2]) if gate_up else projections
+        if any(has_native_rule(f"{prefix}.{proj}") for proj in stacked if proj is not None):
+            return None
         return first
 
     def _require_uniform_experts(self, layer, prefix, projections, scheme, kind):

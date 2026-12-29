@@ -349,6 +349,59 @@ def test_single_mtp_decoder_uses_core_ct_rules(monkeypatch, variant, has_linear)
     assert quant.target_scheme_map == before
 
 
+@pytest.mark.parametrize("has_linear", [False, True])
+@pytest.mark.parametrize("projections, rule", [
+    (("gate_proj", "up_proj", "down_proj"), "exact"),
+    (("gate_proj", "up_proj", "down_proj"), "regex-ignore"),
+    (("gate_proj", "up_proj", "down_proj"), "mixed"),
+    (("gate_proj", "up_proj", "down_proj"), "fused"),
+    (("gate_proj", "up_proj", "down_proj"), "other-layer"),
+    (("w1", "w3", "w2"), "regex"),
+    (("w1", "w3", "w2"), "ignore"),
+    (("gate", "up", "down"), "unfused"),
+])
+def test_single_mtp_decoder_preserves_stacked_rules(monkeypatch, projections, rule, has_linear):
+    monkeypatch.setattr(provider, "RoutedExperts", type("RoutedExperts", (), {}))
+    layer = provider.RoutedExperts()
+    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = projections
+    layer.moe_config = SimpleNamespace(num_logical_experts=2)
+    prefix = "model.layers.78.mlp.experts"
+    quant = object.__new__(provider.ChannelW4A8Config)
+    quant._draft_index = 78
+    quant.ignore = []
+    quant.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    native = {"format": "int-quantized", "weights": {"type": "int", "num_bits": 8}}
+    packed = dict(format="pack-quantized", weights=dict(type="int", strategy="channel", num_bits=4),
+                  input_activations=dict(type="int", strategy="token", num_bits=8, dynamic=True))
+    targets = quant.target_scheme_map = {r"re:^model\.decoder\.mlp\.experts\.\d+\.\w+$": packed}
+    if has_linear:
+        targets["Linear"] = native
+    if rule == "exact":
+        targets[prefix + ".gate_up_proj"] = targets[prefix + ".down_proj"] = native
+    elif rule == "regex-ignore":
+        quant.ignore = [r"re:^model\.layers\.78\.mlp\.experts\.down_proj$"]
+    elif rule == "mixed":
+        targets[prefix + ".gate_up_proj"] = packed
+        targets[prefix + ".down_proj"] = native
+    elif rule == "fused":
+        targets[prefix + ".gate_proj"] = targets[prefix + ".up_proj"] = native
+    elif rule == "other-layer":
+        targets["model.layers.77.mlp.experts.gate_up_proj"] = native
+    elif rule == "regex":
+        targets[r"re:^model\.layers\.78\.mlp\.experts\.w13$"] = native
+    elif rule == "ignore":
+        quant.ignore = [prefix + ".w2"]
+    elif rule == "unfused":
+        targets[prefix + ".up"] = native
+
+    # Let Core choose the native method or reject mixed groups, never replace
+    # its decision with the decoder alias.
+    monkeypatch.setattr(provider.CompressedTensorsConfig, "get_quant_method", lambda *args: "core")
+    monkeypatch.setattr(provider, "channel_moe_method", lambda *args: "alias")
+    expected = "alias" if rule == "other-layer" else "core"
+    assert quant.get_quant_method(layer, prefix) == expected
+
+
 @pytest.mark.parametrize("backend", ["deepep_high_throughput", "deepep_low_latency"])
 @pytest.mark.parametrize("variant", [
     "uniform", "alias", "exact", "regex", "ignored", "disabled", "w4", "w4-mixed", "w4-ignored",
