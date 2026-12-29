@@ -436,6 +436,21 @@ def test_cold_check_allows_a_fresh_packer() -> None:
     packer._require_cold((module,))
 
 
+def test_cold_check_skips_platform_lookup_but_checks_static_kernels() -> None:
+    class Platform:
+        def __getattr__(self, name):
+            pytest.fail(f"unexpected dynamic platform lookup: {name}")
+
+    module = types.ModuleType("fake_owner_platform")
+    module.current_platform = Platform()
+    kernel = _packer_stub(module)
+    module.Owner = type("Owner", (), {"__module__": module.__name__, "op": staticmethod(kernel)})
+    packer._require_cold((module,))
+    kernel.device_caches[0] = {"kernel": object()}
+    with pytest.raises(packer.Fp4PackerCompatibilityError, match="already hashed/compiled"):
+        packer._require_cold((module,))
+
+
 @pytest.mark.parametrize("hashed", ["578a2929", ""])
 def test_cold_check_refuses_an_already_hashed_packer(hashed) -> None:
     module = types.ModuleType("fake_owner_stale")
