@@ -352,3 +352,11 @@ the observed number of submitted and omitted positions. Zero omitted positions
 provide no evidence of runtime savings. The position fractions are per attempt,
 because this Core build does not export per-position submission counts.
 Do not apply the fixed-width break-even formula to these measurements.
+
+For follow-up profile runs with a dedicated service, analyze all captured
+workers together using `python3 -B analyze_d_trace.py "$FOLDER" --dp 2 --tp 2 --top 25`.
+Supply the actual TP and DP degrees. The script checks the DP and TP indices
+in each filename and rejects missing, duplicate and out-of-range ranks.
+The numeric key is DP index times TP size plus TP index. Stream durations and
+kernel totals can overlap. Only the busy union merges concurrent work on the
+same worker. This basic report does not align forward windows across ranks.

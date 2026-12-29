@@ -6,7 +6,7 @@ import gzip
 import itertools
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 BINS = {
@@ -77,15 +77,58 @@ def summarize(events):
     }
 
 
-def run(folder, expected):
+def hotspots(events, top):
+    kernels = Counter()
+    counts = Counter()
+    intervals = defaultdict(list)
+    for e in events:
+        if (
+            e.get("cat") not in {"kernel", "gpu_memcpy", "gpu_memset"}
+            or e.get("dur", 0) <= 0
+        ):
+            continue
+        key = e["name"]
+        counts[key] += 1
+        kernels[key] += e["dur"]
+        intervals[e.get("args", {}).get("stream", e.get("tid", "unknown"))].append(
+            (e["ts"], e["ts"] + e["dur"])
+        )
+    return {
+        "busy_by_stream_ms": {
+            str(i): sum(b - a for a, b in merge(v)) / 1000 for i, v in intervals.items()
+        },
+        "top_by_total": [
+            {
+                "name": key,
+                "calls": counts[key],
+                "total_ms": total / 1000,
+                "mean_us": total / counts[key],
+            }
+            for key, total in kernels.most_common(top)
+        ],
+    }
+
+
+def run(folder, expected, tp=1, top=0):
+    if min(tp, expected) < 1 or top < 0:
+        raise ValueError("Check degree and kernel count")
     ranks = {}
     for path in sorted(folder.rglob("*.pt.trace.json.gz")):
-        m = re.search(r"_dp(\d+)_", path.name)
-        if not m or int(m[1]) in ranks:
-            raise ValueError("Use one capture with TP1 and unique DP ranks")
+        m = re.search(r"_dp(\d+)_pp0_tp(\d+)_dcp0_", path.name)
+        if not m:
+            raise ValueError("Expected a single PP/DCP stage and explicit DP/TP ranks")
+        dp_rank, tp_rank = map(int, m.groups())
+        flat = dp_rank * tp + tp_rank
+        if dp_rank >= expected or tp_rank >= tp or flat in ranks:
+            raise ValueError("Out-of-range or duplicate DP/TP rank")
         with gzip.open(path) as f:
-            ranks[int(m[1])] = summarize(json.load(f)["traceEvents"])
-    if set(ranks) != set(range(expected)):
+            events = json.load(f)["traceEvents"]
+        ranks[flat] = summarize(events)
+        if top:
+            ranks[flat].update(hotspots(events, top))
+        if tp != 1:
+            ranks[flat].update(dp=dp_rank, tp=tp_rank)
+    if set(ranks) != set(range(expected * tp)):
         raise ValueError("Missing rank trace")
     return ranks
 
@@ -94,5 +137,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("folder", type=Path)
     parser.add_argument("--dp", type=int, required=True)
+    parser.add_argument("--tp", type=int, default=1)
+    parser.add_argument("--top", type=int, default=0)
     args = parser.parse_args()
-    print(json.dumps(run(args.folder, args.dp), indent=2, sort_keys=True))
+    print(
+        json.dumps(
+            run(args.folder, args.dp, args.tp, args.top), indent=2, sort_keys=True
+        )
+    )
