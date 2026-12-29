@@ -39,7 +39,13 @@ def select(bdf,allowed,root=Path('/sys')):
 
 
 def device_bdf(index):
-    api=ctypes.CDLL('/opt/dtk/lib/libamdhip64.so').hipDeviceGetPCIBusId
+    try:
+        api=ctypes.CDLL('/opt/dtk/lib/libamdhip64.so').hipDeviceGetPCIBusId
+    except OSError as exc:
+        detail = (exc.strerror or str(exc)).replace("amdhip64", "HIP runtime")
+        if exc.errno is None:
+            raise OSError(detail) from None
+        raise OSError(exc.errno, detail) from None
     api.argtypes=[ctypes.POINTER(ctypes.c_char),ctypes.c_int,ctypes.c_int]
     api.restype=ctypes.c_int
     buf=ctypes.create_string_buffer(64)
