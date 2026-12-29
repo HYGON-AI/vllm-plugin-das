@@ -351,6 +351,23 @@ that the contiguous copy follows the new IDs while the original table stays
 intact. Compare each row with an independent FP32 reference. Revisit the
 guard when the vendor wrapper removes the fixed capture workspace.
 
+Apply the same graph safety check to BF16 and FP16 KV with 64-token
+pages. DTK 26.10 captures the multi-token gather with capacity 16,384
+even when the next request has a much longer prefix. Use Core's paged
+attention for captures that can exceed that capacity. Preserve ordinary
+local FA for safe shapes and eager execution. Record this distinction
+when reporting a service launched with `--attention-backend FLASH_ATTN`.
+Keep the guard independent of the model name and the optimization switches.
+
+Run `tests/vllm036/test_flash_attention_hcu.py::test_dense_prefill_graph_crosses_gather_limit`
+on both HCU device tiers. Cover one 257-page row and two 129-page rows,
+change the page IDs after capture, and compare with independent FP32
+attention on short, long, then short inputs. For a model regression, use
+default graphs, MTP, a long prefill and a second request that reuses its
+prefix. Check worker logs for `KERNEL VMFault` and `Invalid address access`
+even if the parent exits successfully. Keep short-suffix output parity
+separate from the capacity and long-context checks.
+
 ### SlimQuant W4A8 storage
 
 For the packed AITER backend, test Core's real `replace_parameter` with both

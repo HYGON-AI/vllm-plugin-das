@@ -670,6 +670,61 @@ def test_hcu_e5m2_writer_and_vendor_replay_changed_graph_inputs(layout_name):
 
 
 @pytest.mark.parametrize("layout_name", ["LBHNC", "LBNHC"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("batch,width", [(1, 257), (2, 129)])
+@torch.inference_mode()
+def test_dense_prefill_graph_crosses_gather_limit(monkeypatch, layout_name, dtype, batch, width):
+    """Replay changed page IDs and aggregate KV lengths beyond DTK's 16K scratch."""
+    from hcu_vllm_das.attention import flash_attn
+
+    torch.manual_seed(301)
+    page, dim, heads, qlen = 64, 256, 8, 4
+    limit = width * page
+    impl = _make_impl(layout_name, dim)
+    impl.model_config = SimpleNamespace(max_model_len=limit)
+    packed = _make_packed_cache(
+        layout_name=layout_name, num_blocks=batch * width, num_heads=1,
+        block_size=page, head_size=dim, device=torch.device("cuda"), dtype=dtype,
+    )
+    k, v = impl._get_kv_cache_views(packed)
+    k.normal_()
+    v.normal_()
+    q = torch.randn(batch * qlen, heads, dim, device="cuda", dtype=dtype)
+    out = torch.empty_like(q)
+    table = torch.randperm(batch * width, dtype=torch.int32, device="cuda").view(batch, width)
+    lengths = torch.full((batch,), 64, device="cuda", dtype=torch.int32)
+    cuq = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * qlen
+    args = dict(q=q, k=k, v=v, out=out, block_table=table, seqused_k=lengths,
+                max_seqlen_q=qlen, max_seqlen_k=limit, cu_seqlens_q=cuq,
+                softmax_scale=dim ** -0.5, causal=True)
+    # Avoid ever invoking an unsafe vendor kernel, even on a regression.
+    monkeypatch.setattr(flash_attn, "_vendor_varlen_func",
+                        lambda: pytest.fail("unsafe fixed-size gather during capture"))
+    args["layout"] = "bhsd" if layout_name == "LBHNC" else "bshd"
+    flash_attn._run_paged_graph(args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        impl._run_flash_attention(**args)
+    for live in (67, limit - 1, 128):
+        lengths.fill_(live)
+        table.copy_(table.roll(1, dims=1))
+        q.normal_()
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        pos = torch.arange(live, device="cuda")
+        for row in range(batch):
+            span = slice(row * qlen, (row + 1) * qlen)
+            ids = table[row, pos // page].long()
+            indexes = ((ids, 0, pos % page) if layout_name == "LBHNC"
+                       else (ids, pos % page, 0))
+            scores = (q[span].float() @ k[indexes].float().T) * dim ** -0.5
+            scores.masked_fill_(pos > pos[-qlen:, None, None], -torch.inf)
+            expected = scores.softmax(-1) @ v[indexes].float()
+            torch.testing.assert_close(out[span].float(), expected, atol=0.025, rtol=0.025)
+
+
+@pytest.mark.parametrize("layout_name", ["LBHNC", "LBNHC"])
 @pytest.mark.parametrize("batch,limit,width", [(1, 16384, 272), (2, 8191, 129), (4, 4096, 68)])
 @pytest.mark.kv_e5m2
 @torch.inference_mode()
@@ -715,7 +770,7 @@ def test_e5m2_padded_table_short_prefill_graph(monkeypatch, layout_name, batch, 
         return vendor(**kw)
 
     monkeypatch.setattr(flash_attn, "_vendor_varlen_func", lambda: native)
-    monkeypatch.setattr(flash_attn, "_run_e5m2_paged_graph",
+    monkeypatch.setattr(flash_attn, "_run_paged_graph",
                         lambda _: pytest.fail("bounded E5M2 capture fell back to Triton"))
 
     def run(max_k):

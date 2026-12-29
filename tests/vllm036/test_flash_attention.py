@@ -967,7 +967,7 @@ def _e5m2_graph_case(
         config = flash.get_current_vllm_config_or_none()
         config.model_config = SimpleNamespace(max_model_len=cap)
         monkeypatch.setattr(flash, "get_current_vllm_config_or_none", lambda: config)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(flash, "_capturing_on_device", lambda key: capturing)
     calls = []
     scales = ModuleType("hcu_vllm_das.attention.e5m2_scales")
     scales.run_e5m2_attention = lambda vendor, kw: calls.append(("vendor", kw))
@@ -977,7 +977,7 @@ def _e5m2_graph_case(
     monkeypatch.setitem(sys.modules, ops.__name__, ops)
     kv = ModuleType("vllm.v1.kv_cache_interface")
     quant_mode = object()
-    kv.KVQuantMode = SimpleNamespace(FP8_PER_TENSOR=quant_mode)
+    kv.KVQuantMode = SimpleNamespace(FP8_PER_TENSOR=quant_mode, NONE=0)
     monkeypatch.setitem(sys.modules, kv.__name__, kv)
 
     impl = make_impl(flash, kv_cache_dtype="fp8_e5m2")
@@ -996,6 +996,33 @@ def _e5m2_graph_case(
         q_descale=None, k_descale=k_descale, v_descale=v_descale,
     )
     return impl, kwargs, calls, quant_mode
+
+
+@pytest.mark.parametrize("layout", ["LBHNC", "LBNHC"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("width,capture,expected", [
+    (129, True, "paged"), (128, True, "native"), (129, False, "native"),
+])
+def test_dense_graph_limits_total_gather(monkeypatch, layout, dtype, width, capture, expected):
+    impl, kwargs, calls, _ = _e5m2_graph_case(
+        monkeypatch, 2, width, capturing=capture, layout=layout,
+    )
+    impl.kv_cache_dtype = "auto"
+    for name in ("q", "out", "k", "v"):
+        kwargs[name] = kwargs[name].to(dtype)
+    kwargs.update(k_descale=None, v_descale=None)
+    flash = sys.modules[impl.__class__.__module__]
+    monkeypatch.setattr(flash, "_run_vendor_varlen", lambda **kw: calls.append(("native", kw)))
+    result = impl._run_flash_attention(**kwargs)
+    (path, used), = calls
+    assert path == expected
+    if expected == "paged":
+        assert result is kwargs["out"]
+        assert used["kv_quant_mode"] == 0
+        assert used["k"].shape == (1, 64, 1, 64)
+        assert used["k"].data_ptr() == kwargs["k"].data_ptr()
+        assert used["block_table"] is kwargs["block_table"]
+        assert used["seqused_k"] is kwargs["seqused_k"]
 
 
 @pytest.mark.parametrize(
