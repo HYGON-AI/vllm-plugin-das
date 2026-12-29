@@ -397,6 +397,7 @@ class _PrefillPolicy:
         )
         self._prefill_batch_wait = window_ms / 1000 if can_wait else 0
         self._prefill_deadline = None
+        self._prefill_wait_hits = {}
 
         # Supply defaults locally. Legacy per-feature settings still win and
         # incompatible combinations go through the same checks as before.
@@ -444,6 +445,15 @@ class _PrefillPolicy:
         install_independent_pools(self.kv_cache_manager, self.kv_cache_config)
         if self._async_prefill and window_ms:
             _install_async_prefill_wait()
+            if ((cfg.additional_config or {}).get("hcu_prefill_reuse_block_hashes") is True
+                    and self._prefill_batch_wait and not self._spf
+                    and self.scheduler_config.policy == "fcfs"
+                    and cfg.cache_config.enable_prefix_caching
+                    and cfg.num_hash_lookahead_tokens == 0
+                    and self.hash_block_size in (32, 64)):
+                from .prefill_input import LivePrefix, install_input_reuse
+                self._hcu_input_prefix = LivePrefix(self.hash_block_size)
+                install_input_reuse()
         if local_prefill and (window_ms or self._spf):
             logger.info("Local LayerSplit prefill: async=%s SPF=%s SLO=%s wait_ms=%s",
                         self._async_prefill, self._spf, self._spf_slo is not None, window_ms)
@@ -489,13 +499,25 @@ class _PrefillPolicy:
             if misses is not None:
                 misses.pop(rid, None)
 
+    def _probe_prefill_prefix(self, request):
+        manager = self.kv_cache_manager
+        if not request.block_hashes or not manager.prefix_cache_lookup_enabled(request):
+            return 0
+        _, hit, _ = manager.coordinator.find_longest_cache_hit(
+            request.block_hashes, request.num_tokens - 1)
+        return hit
+
     def add_request(self, request):
         # Start the async window when the first waiter arrives, including time
         # spent ingesting requests and probing prefixes. Later arrivals never
         # extend it. A cancelled queue must not donate its deadline to a new one.
         if (self._async_prefill and self._prefill_batch_wait
-                and not self.waiting and request.request_id not in self.requests):
-            self._prefill_deadline = time.monotonic() + self._prefill_batch_wait
+                and request.request_id not in self.requests):
+            if not self.waiting:
+                self._prefill_deadline = time.monotonic() + self._prefill_batch_wait
+                self._prefill_wait_hits.clear()
+            else:
+                self._prefill_wait_hits.pop(request.request_id, None)
         if not self._spf or request.request_id in self.requests:
             return super().add_request(request)
         if getattr(self, "_spf_arrivals", None) is not None:
@@ -509,10 +531,7 @@ class _PrefillPolicy:
         started = time.monotonic()
         # A prompt shorter than one cache block has no hashes, but it still
         # needs an arrival timestamp for SPF, aging and first-token accounting.
-        hit = 0
-        if request.block_hashes and self.kv_cache_manager.prefix_cache_lookup_enabled(request):
-            coordinator = self.kv_cache_manager.coordinator
-            _, hit, _ = coordinator.find_longest_cache_hit(request.block_hashes, request.num_tokens - 1)
+        hit = self._probe_prefill_prefix(request)
         self._spf_arrivals[request.request_id] = (request.num_prompt_tokens, hit, started)
         # Arrival time and aging retries belong to each live request until
         # admission or finish. Only sweep on excess metadata, not on every
@@ -618,6 +637,8 @@ class _PrefillPolicy:
             finally:
                 self._pause_state = PauseState.UNPAUSED
         self._prefill_deadline = None
+        if self._async_prefill and self._prefill_batch_wait:
+            self._prefill_wait_hits.clear()
         if (not getattr(self, "_spf", False) or throttle_prefills
                 or self._pause_state != PauseState.UNPAUSED or self.kv_holding_waiting
                 or self.deferred_waiting or not self.waiting):
@@ -801,29 +822,45 @@ class _PrefillPolicy:
             slo.observe(time.monotonic(), sum(tokens.values()), starts)
         return result
 
-    def _should_wait_for_prefill(self):
-        if (self._pause_state != PauseState.UNPAUSED or self.running or not self.waiting
-                or self.kv_holding_waiting or self.deferred_waiting
-                or len(self.waiting) >= self.max_num_running_reqs):
+    def _should_wait_for_prefill(self, *, pending=0, overlap=False):
+        if (self._pause_state != PauseState.UNPAUSED or (self.running and not overlap)
+                or not self.waiting or self.kv_holding_waiting or self.deferred_waiting
+                or len(self.running) + len(self.waiting) >= self.max_num_running_reqs):
             return False
         now = time.monotonic()
         if self._prefill_deadline is None:
             self._prefill_deadline = now + self._prefill_batch_wait
         if now >= self._prefill_deadline:
             return False
-        # Reuse the enqueue probe for both the async budget and the SLO
-        # deadline. Reprobing the cache on every engine poll is expensive.
+        # SPF already probed at enqueue. For FCFS only probe requests that
+        # actually reach the wait gate, once per window, never for admission.
         arrivals = self._spf_arrivals if self._async_prefill and self._spf else None
         slo = self._spf_slo if self._async_prefill else None
         budget = (self._prefill_token_budget() if self._async_prefill
                   else self.max_num_scheduled_tokens)
-        pending = 0
+        if pending >= budget:
+            return False
         for req in self.waiting:
             work = req.num_prompt_tokens
             arrival = arrivals.get(req.request_id) if arrivals is not None else None
-            if (arrival is not None and req.status == RequestStatus.WAITING
-                    and not req.num_computed_tokens and arrival[0] == work
-                    and 0 <= arrival[1] < work):
+            if self._async_prefill and not self._spf:
+                if (req.status != RequestStatus.WAITING or req.num_computed_tokens
+                        or req.resumable or req.mm_features
+                        or (overlap and (req.max_tokens != 1 or req.use_structured_output))):
+                    return False
+                cached = self._prefill_wait_hits.get(req.request_id)
+                if cached is None or cached[0] != work:
+                    cached = (work, self._probe_prefill_prefix(req))
+                    self._prefill_wait_hits[req.request_id] = cached
+                    if time.monotonic() >= self._prefill_deadline:
+                        return False
+                hit = cached[1]
+                if not 0 <= hit < work:
+                    return False
+                work -= max(0, hit - self.prefix_replay_tokens)
+            elif (arrival is not None and req.status == RequestStatus.WAITING
+                  and not req.num_computed_tokens and arrival[0] == work
+                  and 0 <= arrival[1] < work):
                 size, hit, started = arrival
                 work = size - hit + min(hit, self.prefix_replay_tokens)
                 if slo is not None:
@@ -846,29 +883,64 @@ class IndependentScheduler(_PrefillPolicy, Scheduler):
 
 class IndependentAsyncScheduler(_PrefillPolicy, AsyncScheduler):
     _async_prefill = True
+    _prefill_overlap_deadline = None
+    _hcu_input_prefix = None
+
+    def _free_request(self, request, delay_free_blocks=False):
+        if self._hcu_input_prefix is not None:
+            self._hcu_input_prefix.discard(request)
+        return super()._free_request(request, delay_free_blocks=delay_free_blocks)
 
     def reset_prefix_cache(self, reset_running_requests: bool = False,
                            reset_connector: bool = False) -> bool:
+        if self._hcu_input_prefix is not None:
+            self._hcu_input_prefix.clear()
         success = super().reset_prefix_cache(reset_running_requests, reset_connector)
         # A connector failure can mask a successful local reset. End the
         # window without losing arrival times. Planning probes APC again.
         if success or reset_connector:
             self._prefill_deadline = None
+            self._prefill_overlap_deadline = None
+            self._prefill_wait_hits.clear()
         return success
 
-    def _wait_before_submit(self):
+    def _wait_before_submit(self, batch_queue=()):
         # Only add_request can arm an async window. Never start a second
         # window for leftover work after a partial admission or KV stall.
-        if (not self._prefill_batch_wait or self._prefill_deadline is None
-                or not self._should_wait_for_prefill()
-                or len(self.waiting) + self.num_waiting_for_streaming_input
+        if (not self._prefill_batch_wait or self._prefill_deadline is None or not self.waiting
+                or time.monotonic() >= self._prefill_deadline
+                or len(self.running) + len(self.waiting) + self.num_waiting_for_streaming_input
                 >= self.max_num_active_reqs):
             return False
         if (self.has_finished_requests()
                 or (self.connector is not None and self.connector.has_pending_push_work())
                 or (self.ec_connector is not None and self.ec_connector.has_pending_push_work())):
             return False
-        return time.monotonic() < self._prefill_deadline
+        if not batch_queue:
+            return self._should_wait_for_prefill() and time.monotonic() < self._prefill_deadline
+
+        # Only overlap a fresh, single-output prefill. An outstanding future
+        # may be resolved lazily in result(), so done() alone is not a clock.
+        until = self._prefill_overlap_deadline
+        if (self._spf or until is None or len(batch_queue) != 1 or not self.running
+                or self.num_waiting_for_streaming_input or time.monotonic() >= until
+                or batch_queue[0][0].done()):
+            return False
+        pending = 0
+        for req in self.running:
+            if (req.max_tokens != 1 or not req.num_in_flight_tokens
+                    or req.num_stale_output_tokens or req.num_output_tokens
+                    or req.resumable or req.mm_features or req.use_structured_output):
+                return False
+            if req.is_prefill_chunk and not req.num_output_placeholders:
+                pending += req.num_prompt_tokens - req.num_computed_tokens
+            elif (req.num_output_placeholders != 1
+                  or req.num_prompt_tokens != req.num_computed_tokens):
+                return False
+        self._prefill_deadline = min(until, self._prefill_deadline)
+        return (self._should_wait_for_prefill(pending=pending, overlap=True)
+                and time.monotonic() < self._prefill_deadline
+                and not batch_queue[0][0].done())
 
     def update_from_output(self, scheduler_output, model_runner_output):
         step = getattr(scheduler_output.kv_connector_metadata, 'hcu_pd_step', 0)
@@ -910,9 +982,15 @@ def _install_async_prefill_wait():
     @wraps(original)
     def step_with_batch_queue(engine):
         scheduler = engine.scheduler
-        if (isinstance(scheduler, IndependentAsyncScheduler)
-                and not engine.batch_queue and scheduler._wait_before_submit()):
+        if (not isinstance(scheduler, IndependentAsyncScheduler)
+                or not scheduler._prefill_batch_wait):
+            return original(engine)
+        if scheduler._wait_before_submit(engine.batch_queue):
             return None, False
+        # Include submission time and any wait for the previous result.
+        # Polling and later arrivals must never renew the overlap window.
+        if not scheduler._spf:
+            scheduler._prefill_overlap_deadline = time.monotonic() + scheduler._prefill_batch_wait
         return original(engine)
 
     step_with_batch_queue._hcu_async_prefill_wait = True

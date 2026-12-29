@@ -38,7 +38,7 @@ def big_scheduler(asynchronous, replay, caching=False):
     return scheduler_for_plan(cfg, plan, asynchronous, replay, caching)
 
 
-def scheduler_for_plan(cfg, plan, asynchronous, replay, caching=False):
+def scheduler_for_plan(cfg, plan, asynchronous, replay, caching=False, *, hash_block_size=8):
     from vllm.config import CacheConfig, SchedulerConfig, ObservabilityConfig
     from hcu_vllm_das.dsa_cache_scheduler import IndependentScheduler, IndependentAsyncScheduler
     cfg.scheduler_config = SchedulerConfig(
@@ -67,7 +67,7 @@ def scheduler_for_plan(cfg, plan, asynchronous, replay, caching=False):
     cfg.use_v2_model_runner = True
     cfg.max_concurrent_batches = 2 if asynchronous else 1
     cls = IndependentAsyncScheduler if asynchronous else IndependentScheduler
-    return cls(cfg, generate_scheduler_kv_cache_config([plan]), NS(), 64, 8)
+    return cls(cfg, generate_scheduler_kv_cache_config([plan]), NS(), 64, hash_block_size)
 
 
 def add_waiter(engine, key, size, age):
