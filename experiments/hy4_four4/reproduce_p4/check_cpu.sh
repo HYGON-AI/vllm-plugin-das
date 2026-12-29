@@ -79,7 +79,7 @@ done
 python3 -B "$t/serve.py" --help >/dev/null
 python3 -B "$t/client/client.py" --help >/dev/null
 python3 -B "$t/client/test_repeat.py"
-( cd "$t"; python3 -B -m unittest -q test_audit_int8 )
+( cd "$t"; python3 -B -m unittest -q test_audit_int8 test_audit_alloc )
 python3 -B "$t/client/results.py" --help >/dev/null
 bash -n "$t/client/make_data.sh"
 bash -n "$t/build.sh"
