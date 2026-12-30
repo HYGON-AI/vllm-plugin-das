@@ -1060,3 +1060,31 @@ all trials and a qualified setting for 4, 32 and 64 rows. Other unqualified
 sizes stay on the original implementation. Check four rank capture logs,
 end-to-end accuracy, and timed client results separately. The probe does
 not measure the preceding native selection or predict total TPOT.
+
+### Balanced four-device TP2 DP2 test
+
+Use a fresh directory alongside the TP4 DFly3 rotary tree. The two replicas
+use TP2 and share no expert-parallel worker. Stage the width-768 table and
+keep the existing DP-aware guards on routing and quantization.
+
+```bash
+python3 -B stage_tp2dp2.py "$WORK/tp_rope30" "$WORK/tp_d2r30"
+python3 -B verify_index_carry.py "$WORK/tp_rope30/hcu_vllm_das/models/hy_v4_flash/indexpool_prepare.py"
+```
+
+Set candidate.py --src to the new directory and use the following arguments
+in addition to the existing model, tokenizer, run, devices and port options.
+
+```bash
+--tp 2 --dp 2 --budget 512 --fraction 0.84 --draft-sample probabilistic \
+  --drafts 3 --stripe-new --private-engram --offload
+```
+
+Validate first and add --start to serve. Keep the default standard rejection
+sampler. Record graph capture, replica placement and both per-replica cache
+audits. At total concurrency 8 each replica should carry four clients with
+warm request affinity. Compare against the same 4-card TP4 rotary settings
+at total concurrency 8. Report CPU Engram on the DP pair and device Engram on
+TP4. These measurements compare deployable configurations and do not isolate
+hardware effects. The separate carry probe uses synthetic chunk boundaries
+and checks kernel output only.
