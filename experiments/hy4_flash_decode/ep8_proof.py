@@ -32,6 +32,9 @@ def read_flags(trial, bucket):
         raise ValueError("Wrong DFly benchmark")
     env = trial["env"]
     variant = int(env["HY4_EP8_TARGET"])
+    chain = env.get("HY4_EP8_CHAIN", "0")
+    if chain not in ("0", "2048"):
+        raise ValueError("Unexpected iHC variant")
     shared = env["HCU_HY4_FLASH_DP_METADATA_SHM"]
     live = env.get("HY4_EP8_LIVE", "0")
     active = int(arg("max-num-active-seqs"))
@@ -82,6 +85,7 @@ def read_flags(trial, bucket):
         "acceptance_length": expected,
         "mode": mode,
         "variant": variant,
+        "chain": chain == "2048",
         "profiled": profiled,
         "events": stages == "1",
         "diagnostic_only": profiled or stages == "1" or mode == "count",
@@ -98,6 +102,18 @@ def check_text(text, info):
 
     if markers("FLASH_D8_TIMER_ENABLED") != (ranks if info.get("events") else set()):
         raise ValueError("Mismatched stage instrumentation")
+    captures = {
+        (int(p), int(m))
+        for p, m in re.findall(r"HY4_EP8_CHAIN_CAPTURE +(\d+) +(\d+)", text)
+    }
+    owners = {int(p) for p in re.findall(r"HY4_EP8_CHAIN_BOUND +(\d+) +42\b", text)}
+    if info.get("chain"):
+        if len(owners) != 8 or any(
+            (p, m) not in captures for p in owners for m in ROWS
+        ):
+            raise ValueError("Unconfirmed iHC paths or graph sizes")
+    elif owners or captures:
+        raise ValueError("Unexpected iHC fusion flags")
     shared = markers("DP8_LOCAL_SUM_READY")
     if shared != (ranks if info["shared"] else set()):
         raise ValueError(f"Wrong shared memory participation {shared}")

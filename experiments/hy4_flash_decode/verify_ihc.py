@@ -86,10 +86,21 @@ def run(a):
     if prop.gcnArchName.split(":")[0] != "gfx938" or prop.multi_processor_count != 64:
         raise RuntimeError("Unqualified device")
     torch.manual_seed(938)
+    pre = triton_ihc_pre
+    if a.ep8:
+        from hcu_vllm_das.models.hy_v4_flash._d_rms_chain import rounded_chain
+        from hcu_vllm_das.models.hy_v4_flash.ihc_pre_gfx938 import tuned_pre
+
+        if (
+            rounded_chain.__globals__["_BLOCK_K"],
+            rounded_chain.__globals__["_PRE_STAGE1_WARPS"],
+        ) != (2048, 4):
+            raise ValueError("Missing EP8 launch geometry")
+        pre = tuned_pre
 
     def separate(x, r, g, w, s, b, n, m, eps, rms):
         residual = triton_ihc_post(x, r, g)
-        y, post = triton_ihc_pre(residual, w, s, b, m, eps, rms)
+        y, post = pre(residual, w, s, b, m, eps, rms)
         y = y.float()
         return (
             (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + rms)).to(x.dtype) * n,
@@ -104,7 +115,7 @@ def run(a):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.default_stream())
     with torch.inference_mode(), torch.cuda.stream(stream):
-        for layer, m in [
+        shape_set = [
             (1, 32),
             (1, 4),
             (1, 16),
@@ -112,10 +123,27 @@ def run(a):
             (8, 32),
             (41, 32),
             (1, 512),
-        ]:
+        ]
+        if a.ep8:
+            shape_set = [
+                (i, m)
+                for i in [1, 8, 41]
+                for m in (1, 2, 4, 6, 12, 18, 24, 30, 36, 42, 48, 128)
+            ]
+        for layer, m in shape_set:
             args = inputs(torch, a.model, layer, m, a.entry)
             target = ref(torch, args)
             record = {"layer": layer, "tokens": m}
+            if a.ep8:
+                direct = separate(*args)
+                joined = chain(*args)
+                record["difference"] = [
+                    error(torch, y, z) for y, z in zip(joined, direct, strict=True)
+                ]
+                torch.testing.assert_close(joined[2], direct[2], rtol=0, atol=0)
+                torch.testing.assert_close(joined[1], direct[1], rtol=1e-5, atol=1e-6)
+                if record["difference"][0]["relative_l2"] > 0.0002:
+                    raise RuntimeError("Fused vs tuned RMS error above 0.02%")
             cases.append(record)
             for name, fn in [("separate", separate), ("chain", chain)]:
                 for _ in range(3):
@@ -173,4 +201,5 @@ if __name__ == "__main__":
     for flag in ("model", "src", "out"):
         p.add_argument("--" + flag, type=Path, required=True)
     p.add_argument("--entry", choices=["mlp", "attn"], default="mlp")
+    p.add_argument("--ep8", action="store_true")
     run(p.parse_args())

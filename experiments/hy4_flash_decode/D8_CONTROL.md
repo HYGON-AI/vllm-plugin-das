@@ -240,3 +240,9 @@ python3 -B "$TOOLS/ep8_calibrate.py" --trial "$RUN/trial.json" --kit "$KIT" --da
 1. 在试验目录运行 `python3 -B "$TOOLS/stage_ep8_events.py" sm98`，生成诊断副本 ts98。需要逐行掩码时，输入 lr98，生成 tl98。使用对应的启动器，保留与基线相同的草稿数、接受长度和容量。计时事件与 PyTorch Profiler 分开采集。
 2. 发压时给 `pressure_d5.py` 增加 `--events`。所有 rank 每 12 个符合条件的步最多抽取一条记录，覆盖准备、主模型、采样、草稿准备、草稿推理、收尾和下一步的间隔。通过当前流的事件查询已完成样本。采样可能扰动耗时，输出只用于定位瓶颈。
 3. 运行 `python3 -B "$TOOLS/ep8_stage_report.py" "$SERVER_LOG" "$RESULTS/c16r1_summary.json"`。仅统计邻近各 rank 活跃数一致、无排队的观测点且本地请求数符合预期、无填充、使用完整图的记录。客户端每 2 秒采样一次，不能据此证明所有 rank 同步执行了相同请求数的每一步。各 rank 分别统计，不叠加时间，各阶段中位数之和也不等同于整步中位数。生产式测试须切回无事件副本。
+
+### 跨层 iHC 融合试验
+
+`python3 -B "$TOOLS/stage_ep8_chain.py" sm98 "$CORE"` 生成 cs98，lr98 生成 cl98。CORE 指向本地 vLLM 的 `models/hy_v4`。试验在进入 Engram 的前一层和最后一层保留原有残差写回。其余层把前一子层的 post、当前子层的 pre 和 RMSNorm 放到同一组算子，保留两个 BF16 舍入点。EP8 的四处 Engram 仍使用对应的预取行。预归约沿用 2048 列和 4 个 warp。
+
+使用同一容器的独立空闲卡，设置 `PYTHONPATH` 指向 cs98。在实际服务前分别以 `--entry attn` 和 `--entry mlp` 运行 `python3 -B "$TOOLS/verify_ihc.py" --ep8 --src "$PWD/cs98" --model "$MODEL" --out "$OUT"`，两次使用不同的 OUT。该命令在多组真实权重、合成输入下比较分开执行与融合执行的残差、门控和归一化输出，检查图回放和输入变化。RMS 误差门槛用于内部筛选。比较时应保留输入语料和整机输出一致性检查。若不能通过，回到 sm98 或 lr98。
