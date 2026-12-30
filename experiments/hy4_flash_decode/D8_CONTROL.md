@@ -111,3 +111,23 @@ python3 -B "$TOOLS/stage_local_head.py" . lm304s 4 --local-max --long-context
 ```
 
 本目录中的工具用于隔离试验，未附本地权重、同事的源码包、设备二进制及实测输入。单算子结果不能替代客户客户端的端到端结果。
+
+## TP4 路由投影和大批量通信对照
+
+使用上面的 TP4 DFly5 词表头工作区 `lm304` 或 `lm304s`，以及经过 TP2 验证的 `tx48d` 绑定器。在同一设备和运行库复测路由与升降维投影。每个候选需在 41 层通过 164 次逐位比较，耗时至少降低 5%。本版 rocBLAS 绑定器限定在 128 行以内。大于 128 行时保留原来的投影实现。工具还核对节点上的绑定器和本地库指纹。变更库文件、权重或硬件后需要重新验证。
+
+```bash
+# 追加两个独立调优点，沿用上文的环境和隔离方式
+(cd ../tune80 && for m in 72 96; do python3 -Bu local_sweep.py "$m" >"ret$m.log" 2>&1 || exit 1; done)
+python3 -B "$TOOLS/stage_tp_gemm.py" lm304 rt304 6 12 18 24 36 48 72 96
+python3 -B "$TOOLS/stage_tp_gemm.py" lm304s rt304s 6 12 18 24 36 48
+mkdir ../arwide30
+HIP_VISIBLE_DEVICES=0,1,2,3 python3 -Bm torch.distributed.run --standalone --nproc-per-node=4 "$TOOLS/bench_ar.py" --chain 16 --diagnose --wide >../arwide30/diag.log 2>&1
+```
+
+诊断程序会将与 RCCL 逐位不同的比较报告为失败。保留原始退出状态和完整日志，逐项确认所有轮次、设备与参考值。只有在单独进行数值验证的实验里才允许使用下列候选。AITER 与 RCCL 的归约顺序不同。实验脚本要求四个 rank 的结果一致，在 9 次回放中与 CPU 双精度相加再舍入的结果一致，且中位数至少快 10%。任何缺失或协议不符都应停止这项实验。下列命令使用新目录预检，不会直接运行基准测试。
+
+```bash
+python3 -B "$TOOLS/stage_wide_ar.py" .
+bash gortw304.sh check_ar --tp 4 --dp 1 --devices 0,1,2,3 --port 34040 --budget 512 --seqs 32 --fraction 0.855 --draft-sample greedy --drafts 5
+```

@@ -37,7 +37,8 @@ def oracle_checked(row):
     )
 
 
-def select(log, world=2):
+def select(log, world=2, *, shapes=None):
+    shapes = SHAPES if shapes is None else shapes
     import math
     import statistics
 
@@ -55,7 +56,7 @@ def select(log, world=2):
             or (world == 2 and (row["exact"] is not True or row["max_abs"] != 0))
             or (world == 4 and not oracle_checked(row))
             or pair in seen
-            or pair not in SHAPES
+            or pair not in shapes
         ):
             raise ValueError("Unqualified collective comparison")
         seen.add(pair)
@@ -69,7 +70,7 @@ def select(log, world=2):
                 raise ValueError("Inconsistent median")
         if med["aiter"] < med["rccl"] * (0.9 if world == 4 else 1.0):
             admitted.add(pair)
-    if seen != SHAPES or not admitted:
+    if seen != shapes or not admitted:
         raise ValueError("Require complete replay and at least one improvement")
     return tuple(sorted(admitted))
 

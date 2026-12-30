@@ -43,7 +43,14 @@ def dispatch_info(impl):
     return {"mode": actual, "max_bytes": cap, "transport": impl.transport}
 
 
-def main(chain, diagnose=False):
+def main(chain, diagnose=False, wide=False):
+    rows = (4, 12, 24, 32, 48, 64)
+    if wide:
+        from stage_wide_ar import M
+
+        rows = M
+        if not diagnose or chain != 16 or os.environ.get("WORLD_SIZE") != "4":
+            raise ValueError("Use four cards, --chain 16 and --diagnose")
     import hashlib
 
     failed = []
@@ -80,7 +87,7 @@ def main(chain, diagnose=False):
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            for m in (4, 12, 24, 32, 48, 64):
+            for m in rows:
                 for h in (1536, 3072):
                     x = torch.empty((m, h), dtype=torch.bfloat16, device=dev)
                     if not ar.should_custom_ar(x):
@@ -231,5 +238,8 @@ if __name__ == "__main__":
         action="store_true",
         help="Record every shape and compare with rounded CPU FP64. Exact parity remains mandatory.",
     )
+    parser.add_argument(
+        "--wide", action="store_true", help="Requalify TP4 DFly5 under load"
+    )
     args = parser.parse_args()
-    main(args.chain, args.diagnose)
+    main(args.chain, args.diagnose, args.wide)
