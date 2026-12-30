@@ -1021,3 +1021,42 @@ greedy checks and independent cold checks under directories suffixed
 _greedy_plain, _greedy_scores and _salt30. Their fill history and timing
 can differ. Ordinary checks lack per-request cache counters. A discrepancy
 alone cannot identify a faulty kernel or establish the cause.
+
+### Checking fill boundaries
+
+After all timing, run this diagnostic on an idle single-engine TP4 service
+with scheduler token budget 512 and APC. Keep the ordinary prompt files local.
+
+```bash
+python3 -B probe_fill_offset.py --port "$PORT" --data "$DATA" --out "$WORK/offset"
+```
+
+The second chat prompt stays fixed. Only the synthetic leading request
+changes length. Independent cache salts prevent earlier trials from supplying
+KV. The script checks actual input counts, cold and hot cache counters,
+overlap at the client, greedy top scores and repeated 32-token replies.
+The output lists the first divergence, if any. Confirm actual scheduler
+boundaries separately before assigning a cause.
+
+### Testing the IndexPool Top511 postprocessor
+
+Native Top512 produces an unordered list. Keep its membership, numerical
+rank and tie rule unchanged. The trial removes one lowest-ranked candidate
+by reduction and sorts the remaining logical IDs once. A repeated worst ID
+loses only one occurrence. The source hash pins the provider implementation.
+
+```bash
+REF="$TP4_ROTATION/hcu_adapter/kernels/indexer_topk_lightop.py"
+HIP_VISIBLE_DEVICES=-1 TRITON_INTERPRET=1 python3 -B verify_top511.py "$REF" --cpu
+HIP_VISIBLE_DEVICES="$FREE_GPU" TRITON_CACHE_DIR="$WORK/triton" \
+  python3 -Bu verify_top511.py "$REF" >"$WORK/post.log" 2>&1
+python3 -B stage_top511.py "$TP4_ROTATION" "$NEW_TREE" "$WORK/post.log"
+```
+
+Run on a free gfx938 64 CU device after service timing. The probe compares
+outputs on identical candidate lists across 10 inputs and records nine
+interleaved graph timings for each size. Staging requires matching output on
+all trials and a qualified setting for 4, 32 and 64 rows. Other unqualified
+sizes stay on the original implementation. Check four rank capture logs,
+end-to-end accuracy, and timed client results separately. The probe does
+not measure the preceding native selection or predict total TPOT.
