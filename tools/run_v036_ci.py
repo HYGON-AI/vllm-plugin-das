@@ -19,6 +19,7 @@ import shutil
 import tempfile
 import subprocess
 import sys
+from time import monotonic
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -498,6 +499,28 @@ def pytest_sessionstart(session):
         raise ValueError(f'{tier}: unexpected visible architectures: {visible}')
     if session.config.getini('junit_suite_name') != tier and len(visible) != 1:
         raise ValueError('device shard must see exactly one HCU of the selected architecture')
+
+
+def _device_file_progress(session, path=None):
+    """Report file boundaries even if a timeout prevents the final JUnit write."""
+    previous, started = getattr(session, '_v036_file', (None, None))
+    if path == previous:
+        return
+    tier = session.config.getini('junit_suite_name')
+    now = monotonic()
+    if previous:
+        print(f'\n{tier} done {previous} {now - started:.1f}s', flush=True)
+    if path:
+        print(f'{tier} start {path}', flush=True)
+    session._v036_file = path, now
+
+
+def pytest_runtest_protocol(item):
+    _device_file_progress(item.session, item.nodeid.partition('::')[0])
+
+
+def pytest_sessionfinish(session):
+    _device_file_progress(session)
 
 
 def pytest_deselected(items):

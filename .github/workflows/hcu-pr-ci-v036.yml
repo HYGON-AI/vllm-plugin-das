@@ -411,7 +411,8 @@ jobs:
     runs-on: ${{ fromJSON(needs.resolve-device-image.outputs.gfx938_runner) }}
     permissions:
       contents: read
-    timeout-minutes: 45
+    # Both single-card jobs run the isolated INT8 and W4A8 Graph suites.
+    timeout-minutes: 100
     container:
       image: ${{ needs.resolve-device-image.outputs.image }}
       credentials:

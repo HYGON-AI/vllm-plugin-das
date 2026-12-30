@@ -1539,6 +1539,12 @@ inventory for the same optional inputs. Keep qualification and distributed
 tests separate. Report per-rank coverage without counting repeated validation
 or the dedicated qualification subset as additional device cases.
 
+For a cancelled single-card job, check the last file start, completed
+file durations, and the runner allocation. Preserve fresh processes for
+import and Graph contracts. A partial progress line cannot replace a
+validated JUnit report. Check the timeout on the trusted workflow ref,
+including the parent job that waits for both device jobs.
+
 For V4.1 CT W4A8, resolve MegaMoE through `native_w4a8_provider()` and expert projections through `ct_w4a8_runtime.get_ops()`. Check the installed `deepgemm.mega` ABI and the tiled gate/up scales separately from standalone HIPC projections. The contiguous GEMM requires 128-row expert tiles and `hipc_channel_scale`. Keep the original channel scales for MegaMoE, which applies its own conversion.
 
 Check collection as well as execution. Every test module under `tests/vllm036/gfx936` or `gfx938` needs a hardware marker and must appear once in its own device tier. Run `python -m unittest discover -s tests/ci -p test_v036_gpu_classification.py` and inspect `python -I tools/run_v036_ci.py --tier device-gfx938 --list`. Repeat with `DSV41_W4A8_CHECKPOINT` set to the verified checkpoint directory for real projection coverage. Track W4A8 staging, LightOP expert projections, HY4 gated output and full-model MegaMoE separately. A DeepGEMM service run alone cannot establish MegaMoE coverage.
