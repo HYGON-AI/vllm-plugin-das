@@ -240,7 +240,7 @@ and a vocabulary of 120832. Compare all four timelines before attributing
 a long collective to communication. A delayed graph launch on one worker
 can stall its peers.
 
-For kernel attribution, use the [OpenDAS profiler](https://developer.sourcefind.cn/codes/OpenDAS/dcu-infer-pilot)
+For kernel attribution, use the OpenDAS profiler
 on one rank. Check dispatch coverage before assigning gaps to the host.
 Separate routing from the W4A8 expert kernel. In particular, inspect both
 group selection and expert selection for a single group. Keep Core's bias,
