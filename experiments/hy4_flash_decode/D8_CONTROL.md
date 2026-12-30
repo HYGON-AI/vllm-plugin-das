@@ -230,3 +230,7 @@ python3 -B "$TOOLS/ep8_calibrate.py" --trial "$RUN/trial.json" --kit "$KIT" --da
 2. 查看 `$RUN/calibration/plans/report.json`。校准器同时生成原序、总路由数均衡和考虑分块的三种映射。可以单独用 `ep8_replay_routes.py "$RUN/routes" "$NEW_OUTPUT" --plugin "$PWD/lr98"` 从已有的校准记录复算。对照组的原序表名为 `identity.json`。
 3. 新开使用相同参数的服务，增加 `--ep8-map /absolute/path/to/plan.json`。配置中固定本次映射的 SHA256。各层仍是 512 个专家、每个 rank 64 个、零冗余。权重和量化比例按物理位置加载，路由预处理只执行一次逻辑到物理转换。回退时按相同位置访问。拒绝不完整映射、运行时 EPLB 和有副本的配置。
 4. 8 个 rank 的 41 层都要核验 `EP8_LIVE_MODE` 的实际模式。对照、计数、重排分别为 keep、count、move。使用相同的预热、请求和合成接受率重新跑独立计时，并继续核对模型输出。不同模型的专家热度不可直接套用。
+
+### 启动后检查
+
+在发压前运行 `python3 -B "$TOOLS/ep8_proof.py" "$RUN" 256k`。1M 使用参数 `1m`。工具核对图捕获、DFly5 合成接受长度、8 个 rank 的通信与 MoE 日志、逐层分派记录和源码摘要。日志中需要保留带 rank 的启动信息。如果结果包含 `"profiled": true` 或 `"mode": "count"`，只用于诊断。正式计时要使用单独的无采集进程，且总并发不高于输出中的 `max_concurrency`。启动检查只验证配置和执行路径，端到端指标另按客户端结果核对。

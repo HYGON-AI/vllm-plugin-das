@@ -1,0 +1,181 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qualify a local DP8 service before accepting its latency measurements."""
+
+import argparse
+import hashlib
+import json
+import re
+from collections import Counter
+from pathlib import Path
+
+from ep8_tail_checks import ROWS, audit
+
+
+def read_flags(trial, bucket):
+    def arg(key):
+        k = "--" + key
+        if trial["argv"].count(k) != 1:
+            raise ValueError("Require one " + key)
+        return trial["argv"][trial["argv"].index(k) + 1]
+
+    if [trial[k] for k in ("tp", "dp", "ep", "cards")] != [1, 8, 8, 8]:
+        raise ValueError("Require standalone TP1 DP8 EP8")
+    spec = json.loads(arg("speculative-config"))
+    expected = {"256k": 4.4575, "1m": 4.042}[bucket]
+    if (
+        spec["method"] != "dfly"
+        or spec["draft_sample_method"] != "greedy"
+        or spec["num_speculative_tokens"] != 5
+        or spec["rejection_sample_method"] != "synthetic"
+        or spec["synthetic_acceptance_length"] != expected
+    ):
+        raise ValueError("Wrong DFly benchmark")
+    env = trial["env"]
+    variant = int(env["HY4_EP8_TARGET"])
+    shared = env["HCU_HY4_FLASH_DP_METADATA_SHM"]
+    live = env.get("HY4_EP8_LIVE", "0")
+    active = int(arg("max-num-active-seqs"))
+    comp = json.loads(arg("compilation-config"))
+    profiled = "--profiler-config" in trial["argv"]
+    if (
+        int(arg("tensor-parallel-size")) != 1
+        or int(arg("data-parallel-size")) != 8
+        or int(arg("max-num-seqs")) != 8
+        or active not in range(1, 9)
+        or int(arg("max-num-batched-tokens")) != 128
+        or int(arg("max-model-len")) != {"256k": 262144, "1m": 327680}[bucket]
+        or "--enable-expert-parallel" not in trial["argv"]
+        or "--enable-prefix-caching" not in trial["argv"]
+        or variant not in (3, 5)
+        or env["DG_HY41_EP8_TAIL"] != str(variant)
+        or env["DG_HY41_EP8_DIRECT"] != "1"
+        or env["DG_HY41_EP8_COOP_A"] != "1"
+        or env["VLLM_HCU_USE_CUSTOM_OPS"] != "1"
+        or shared not in ("0", "1")
+        or env["HY41_D8_LOCAL_SUM"] != shared
+        or live not in ("0", "1")
+        or comp["cudagraph_mode"] != "FULL_AND_PIECEWISE"
+        or not all(n in comp["cudagraph_capture_sizes"] for n in ROWS)
+        or (profiled and env.get("HIP_GRAPH_ACCUMULATE_DISPATCH") != "0")
+    ):
+        raise ValueError("Unexpected EP8 runtime options")
+    opt = json.loads(arg("additional-config")).get("hy4_flash_static_eplb")
+    if opt is not None and (live != "1" or opt["role"] != "d"):
+        raise ValueError("Placement requires guarded EP8 row selection")
+    mode = "scalar"
+    if live == "1":
+        mode = "keep"
+        if opt is not None:
+            if set(opt) == {"record_dir", "role"}:
+                mode = "count"
+            elif set(opt) == {"expert_map_path", "sha256", "role"}:
+                mode = "move"
+            else:
+                raise ValueError("Unknown placement")
+    return {
+        "bucket": bucket,
+        "per_dp": active,
+        "max_concurrency": 8 * active,
+        "acceptance_length": expected,
+        "mode": mode,
+        "variant": variant,
+        "profiled": profiled,
+        "shared": shared == "1",
+        "placement": opt,
+    }
+
+
+def check_text(text, info):
+    ranks = set(range(8))
+
+    def markers(name):
+        return {int(r) for r in re.findall(r"\b" + name + r" +([0-9]+)\b", text)}
+
+    shared = markers("DP8_LOCAL_SUM_READY")
+    if shared != (ranks if info["shared"] else set()):
+        raise ValueError(f"Wrong shared memory participation {shared}")
+    if (
+        markers("HY41_COMPARE") != ranks
+        or markers("D8_WIRE_EXACT rank") != ranks
+        or markers("D8_SPLIT64_EXACT rank") != ranks
+    ):
+        raise ValueError("Missing numerical comparisons")
+    pattern = r" +(\d+) +(?:[\w.]+\.)?layers\.(\d+)\.mlp\.experts +(\w+)"
+    expected = {(r, i) for r in ranks for i in range(1, 42)}
+
+    def all_layers(key, mode):
+        entries = re.findall(key + pattern, text)
+        seen = Counter((int(r), int(i), s) for r, i, s in entries)
+        if seen != Counter((r, i, mode) for r, i in expected):
+            raise ValueError(f"Incomplete or mixed {key} ({len(entries)} records)")
+
+    all_layers("QUALIFIED_EP8", "mls")
+    if info["mode"] != "scalar":
+        if markers("EP8_LIVE_BOUND") != ranks:
+            raise ValueError("Missing per-row mask")
+        all_layers("EP8_LIVE_MODE", info["mode"])
+    if (
+        text.count("DP8 dummy capture mask cleared") < 8
+        or len(markers("HY4_H16_FULL")) != 8
+    ):
+        raise ValueError("Check the graph mask and H16 selection")
+    if (
+        text.count("DG80_CAPTURE router 12 ") < 8
+        or text.count("D76_HIT capture=True m=2 ") < 8
+    ):
+        raise ValueError("Missing router or shared head graph markers")
+    if "HY4 bounded replay queue 8" not in text:
+        raise ValueError("Missing cache affinity")
+    return {"moe": len(expected), "participants": len(shared), "h16": 8}
+
+
+def verify(directory, bucket):
+    trial = json.loads((directory / "trial.json").read_text())
+    meta = read_flags(trial, bucket)
+
+    def sha(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    env = trial["env"]
+    src = Path(env["PYTHONPATH"])
+    if (
+        src.resolve() != src
+        or not src.is_relative_to(directory.parent)
+        or Path(env["HY4_EP8_CHECK_ROOT"]) != directory / "dispatch_checks"
+    ):
+        raise ValueError("Unknown code or log path")
+    current = {
+        str(f.relative_to(src)): sha(f)
+        for f in src.rglob("*.py")
+        if f.is_file() and not f.is_symlink()
+    }
+    if current != trial["files"]:
+        raise ValueError("Source changed after launch")
+    if (
+        meta["mode"] == "move"
+        and sha(directory / "map.json") != meta["placement"]["sha256"]
+    ):
+        raise ValueError("Map changed after launch")
+    for name, digest in trial["replay_sources"].items():
+        if (
+            name not in ("serve.py", "local_route.py")
+            or sha(directory.parent / "eval/experiments/hy4_flash_decode" / name)
+            != digest
+        ):
+            raise ValueError("Check replay source")
+    proof = audit(directory / "dispatch_checks", variant=meta["variant"])
+    log = (directory.parent / (directory.name + ".log")).read_text(errors="replace")
+    return dict(
+        **meta,
+        dispatch=proof,
+        bindings=check_text(log, meta),
+        manifest_sha256=sha(directory / "trial.json"),
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("bucket", choices=["256k", "1m"])
+    args = parser.parse_args()
+    print(json.dumps(verify(args.directory.resolve(), args.bucket)))
