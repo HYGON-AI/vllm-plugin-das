@@ -129,6 +129,24 @@ def test_flash_mla_requires_explicit_span_contract(module, monkeypatch):
         module.Verify8Runtime(**kwargs)
 
 
+@pytest.mark.parametrize("requests", [1, 2, 4, 5, 6])
+def test_small_batch_requires_flash_mla_and_full_cache(monkeypatch, requests):
+    import sys
+
+    kwargs = dict(index_native=None, decode_native=None, page_native=None,
+                  requests=requests, fake_zero_history=True)
+    with pytest.raises(ValueError, match="require the FlashMLA selector"):
+        attention_expanded.Verify8Runtime(**kwargs)
+
+    monkeypatch.setenv("M31_VERIFY8_ATTN_IMPL", "direct_spans")
+    monkeypatch.setenv("M31_FUSE_ATTN_OUTPUT_QUANT", "1")
+    ops = SimpleNamespace(Verify8PageSelector=None, msa128_verify8_spans_int8=None)
+    monkeypatch.setitem(sys.modules, "flash_mla", SimpleNamespace(cuda=ops))
+    with pytest.raises(ValueError, match="cache capacity"):
+        attention_expanded.Verify8Runtime(
+            **kwargs, msa_selector="flash_mla", host_slots=128 + requests * 148608 - 1)
+
+
 def test_adaptive_launch_config_is_scoped(monkeypatch):
     workspace = object.__new__(MaskedExperts)
     workspace.gemm = original = object()
