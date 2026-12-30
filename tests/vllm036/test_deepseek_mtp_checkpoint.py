@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hcu_vllm_das import deepseek_mtp_checkpoint as checkpoint
+from hcu_vllm_das import mtp_checkpoint as checkpoint
 
 
 @pytest.fixture
@@ -71,10 +71,19 @@ def test_lazy_activation_preserves_core_ownership_and_master_switch(monkeypatch,
     assert not Draft().is_unused_checkpoint_weight(target)
 
 
-@pytest.mark.parametrize("separate", [False, True])
-def test_core_draft_shards_keep_pp_embedding_aliases_and_scales(monkeypatch, tmp_path, separate):
+def _write_shards(tmp_path, shards):
     import torch
     from safetensors.torch import save_file
+
+    files = []
+    for i, keys in enumerate(shards):
+        files.append(str(tmp_path / f"{i}.safetensors"))
+        save_file({key: torch.ones(1) for key in keys}, files[-1])
+    return files
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_core_draft_shards_keep_pp_embedding_aliases_and_scales(monkeypatch, tmp_path, separate):
     from vllm.model_executor.model_loader.weight_utils import filter_safetensors_files_by_weight_name
     from vllm.model_executor.models import deepseek_mtp as mtp
     from vllm.platforms import current_platform
@@ -118,10 +127,7 @@ def test_core_draft_shards_keep_pp_embedding_aliases_and_scales(monkeypatch, tmp
         ("model.language_model.layers.3.enorm.weight",),
         ("model.layers.4.self_attn.k_proj.weight_scale",),
     )
-    files = []
-    for i, keys in enumerate(shards):
-        files.append(str(tmp_path / f"{i}.safetensors"))
-        save_file({key: torch.ones(1) for key in keys}, files[-1])
+    files = _write_shards(tmp_path, shards)
     accepted = []
     param = SimpleNamespace(weight_loader=lambda _, name: accepted.append(name))
     draft.named_parameters = lambda: [
@@ -135,5 +141,118 @@ def test_core_draft_shards_keep_pp_embedding_aliases_and_scales(monkeypatch, tmp
     assert accepted == [name for name in names if not unused(name)]
     assert filter_safetensors_files_by_weight_name(files, unused) == files[2:]
     assert filter_safetensors_files_by_weight_name(files[:2], unused) == files[:2]
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert filter_safetensors_files_by_weight_name(files, unused) == files
+
+
+def _hy_bind(monkeypatch):
+    watched = {}
+    monkeypatch.setattr(checkpoint.post_import, "on_module_loaded", watched.__setitem__)
+    checkpoint.install()
+    return watched["vllm.model_executor.models.hy_v3_mtp"]
+
+
+def test_hy_v3_lazy_binding_preserves_native_and_checks_draft_range(monkeypatch, hcu):
+    bind = _hy_bind(monkeypatch)
+
+    class Draft:
+        config = SimpleNamespace(architectures=["HYV3MTPModel"], num_hidden_layers=3,
+                                 num_nextn_predict_layers=2)
+        model = SimpleNamespace(mtp_start_layer_idx=3, num_mtp_layers=2)
+
+    module = SimpleNamespace(HYV3MTP=Draft)
+    bind(module)
+    assert not hasattr(Draft, "is_unused_checkpoint_weight")
+    module.get_spec_layer_idx_from_weight_name = lambda config, name: None
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    bind(module)
+    assert not hasattr(Draft, "is_unused_checkpoint_weight")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    native = object()
+    Draft.is_unused_checkpoint_weight = native
+    bind(module)
+    assert Draft.is_unused_checkpoint_weight is native
+    del Draft.is_unused_checkpoint_weight
+    bind(module)
+    hook = Draft.is_unused_checkpoint_weight
+    bind(module)
+    assert Draft.is_unused_checkpoint_weight is hook
+
+    target = "model.layers.0.mlp.gate.weight"
+    assert Draft().is_unused_checkpoint_weight(target)
+    draft = Draft()
+    for start, count in ((4, 2), (3, 1)):
+        draft.model = SimpleNamespace(mtp_start_layer_idx=start, num_mtp_layers=count)
+        assert not draft.is_unused_checkpoint_weight(target)
+    for start, count in ((0, 2), (3, 0), (3, None)):
+        draft.model = SimpleNamespace(mtp_start_layer_idx=start, num_mtp_layers=count)
+        draft.config = SimpleNamespace(architectures=["HYV3MTPModel"], num_hidden_layers=start,
+                                       num_nextn_predict_layers=count)
+        assert not draft.is_unused_checkpoint_weight(target)
+    draft = Draft()
+    draft.config = SimpleNamespace()
+    assert not draft.is_unused_checkpoint_weight(target)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not Draft().is_unused_checkpoint_weight(target)
+
+
+@pytest.mark.parametrize("architecture", ["HYV3MTPModel", "HYV3ForCausalLM"])
+def test_hy_v3_core_draft_shards_keep_shared_head_and_all_spec_layers(
+    monkeypatch, tmp_path, architecture,
+):
+    from vllm.model_executor.model_loader.weight_utils import filter_safetensors_files_by_weight_name
+    from vllm.model_executor.models import hy_v3_mtp as mtp
+    from vllm.platforms import current_platform
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_platform, "device_name", "hcu")
+
+    class Draft:
+        config = SimpleNamespace(architectures=[architecture], num_hidden_layers=3,
+                                 num_nextn_predict_layers=2, num_attention_heads=4,
+                                 tie_word_embeddings=False)
+        model = SimpleNamespace(mtp_start_layer_idx=3, num_mtp_layers=2)
+        quant_config = None
+        load_weights = mtp.HYV3MTP.load_weights
+        _rewrite_spec_layer_name = mtp.HYV3MTP._rewrite_spec_layer_name
+        _split_qkv_weight = mtp.HYV3MTP._split_qkv_weight
+
+        def named_modules(self):
+            return []
+
+    _hy_bind(monkeypatch)(SimpleNamespace(
+        HYV3MTP=Draft,
+        get_spec_layer_idx_from_weight_name=mtp.get_spec_layer_idx_from_weight_name,
+    ))
+    draft = Draft()
+    shards = (
+        ("model.layers.0.mlp.gate.weight", "model.layers.2.self_attn.o_proj.weight"),
+        ("model.layers.30.hnorm.weight", "model.layers.5.enorm.weight"),
+        ("model.embed_tokens.weight",),
+        ("lm_head.weight",),
+        ("model.layers.3.enorm.weight",),
+        ("model.layers.4.self_attn.o_proj.weight",),
+        ("model.layers.1.mlp.gate.weight", "model.layers.4.hnorm.weight"),
+        ("layers.3.hnorm.weight", "model.language_model.layers.4.enorm.weight"),
+    )
+    files = _write_shards(tmp_path, shards)
+    accepted = []
+    param = SimpleNamespace(weight_loader=lambda _, name: accepted.append(name))
+    draft.named_parameters = lambda: [
+        ("model.embed_tokens.weight", param),
+        ("model.layers.3.shared_head.head.weight", param),
+        ("model.layers.3.enorm.weight", param),
+        ("model.layers.4.mtp_block.self_attn.o_proj.weight", param),
+        ("model.layers.4.hnorm.weight", param),
+        ("layers.3.hnorm.weight", param),
+        ("model.language_model.layers.4.enorm.weight", param),
+    ]
+    names = [key for keys in shards for key in keys]
+    draft.load_weights((key, key) for key in names)
+    unused = draft.is_unused_checkpoint_weight
+    assert accepted[:2] == ["model.embed_tokens.weight", "lm_head.weight"]
+    assert accepted == [name for name in names if not unused(name)]
+    assert filter_safetensors_files_by_weight_name(files, unused) == files[2:]
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert filter_safetensors_files_by_weight_name(files, unused) == files

@@ -51,7 +51,7 @@ def reset_activation(monkeypatch: pytest.MonkeyPatch):
 
 _MODEL_INSTALLERS = (
     "hcu_vllm_das.offline_placement",
-    "hcu_vllm_das.deepseek_mtp_checkpoint",
+    "hcu_vllm_das.mtp_checkpoint",
     "hcu_vllm_das.models.ling_csa.registration",
     "hcu_vllm_das.quantization.mixed_projection",
 )
