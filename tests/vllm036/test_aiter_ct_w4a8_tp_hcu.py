@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""One real HCU running local TP rank 1, without all-reduce."""
+"""Local TP/EP rank checks and an optional torchrun EP8 collective test."""
 
 import inspect
 import json
@@ -11,10 +11,12 @@ import pytest
 
 pytestmark = pytest.mark.hcu
 E, H, I, TOPK, TP, RANK = 256, 6144, 256, 8, 8, 1
+EP = False
+DISTRIBUTED = False
 TAG = "HCU_CT_TP_W4A8="
 
 
-@pytest.mark.parametrize("tp", [2, 4, 8])
+@pytest.mark.parametrize("tp", [2, 4, 8, "ep8"])
 def test_stacked_w4a8_rank1_aiter_and_changed_graph(tp):
     if os.environ.get("HCU_VLLM036_AITER_INT8_LIVE") != "1":
         pytest.skip("requires the installed HCU AITER runtime")
@@ -23,7 +25,7 @@ def test_stacked_w4a8_rank1_aiter_and_changed_graph(tp):
     assert result.returncode == 0, result.stdout
     rows = [json.loads(line[len(TAG):]) for line in result.stdout.splitlines() if line.startswith(TAG)]
     assert len(rows) == 1 and len(rows[0]["replays"]) == 2, result.stdout
-    assert rows[0]["tp"] == tp and rows[0]["rank"] == 1
+    assert rows[0]["tp"] == (8 if tp == "ep8" else tp) and rows[0]["ep"] == (tp == "ep8") and rows[0]["rank"] == 1
 
 
 def _layer():
@@ -54,17 +56,24 @@ def _layer():
     quant = ChannelW4A8Config.from_config(config)
     quant.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     parallel = FusedMoEParallelConfig.make_no_parallel()
-    parallel.tp_size, parallel.tp_rank = TP, RANK
+    if EP:
+        parallel.use_ep = True
+        parallel.ep_size, parallel.ep_rank = TP, RANK
+    else:
+        parallel.tp_size, parallel.tp_rank = TP, RANK
+    limit = 10.0 if EP else None
     moe = FusedMoEConfig(
-        num_experts=E, num_local_experts=E, num_logical_experts=E, experts_per_token=TOPK,
-        hidden_dim=H, intermediate_size=I * TP, activation=MoEActivation.SILU, device="cuda",
+        num_experts=E, num_local_experts=E // TP if EP else E, num_logical_experts=E, experts_per_token=TOPK,
+        hidden_dim=H, intermediate_size=I if EP else I * TP, device="cuda",
+        activation=MoEActivation.SWIGLUSTEP if EP else MoEActivation.SILU,
+        swiglu_limit=limit,
         routing_method=RoutingMethodType.Default, moe_parallel_config=parallel,
         in_dtype=torch.bfloat16, moe_backend="aiter",
     )
-    maps = ExpertMapManager(H, TOPK, E, 0, None, parallel, "linear", False)
     with torch.device("cuda"):
-        layer = RoutedExperts(prefix, torch.bfloat16, moe, quant, maps)
-    assert not parallel.use_ep and moe.intermediate_size_per_partition == I
+        maps = ExpertMapManager(H, TOPK, E, 0, None, parallel, "linear", False)
+        layer = RoutedExperts(prefix, torch.bfloat16, moe, quant, maps, swiglu_limit=limit)
+    assert parallel.use_ep == EP and moe.intermediate_size_per_partition == I
     assert type(layer.quant_method).__name__ == "CTTPAiterW4A8Method"
     return layer
 
@@ -75,12 +84,14 @@ def _load(layer):
     # Uniform random INT32 words are eight offset-binary INT4 codes each.
     # Keep an independent rank-1 oracle, materializing just one full projection
     # at a time. XOR a different nibble into every other rank's codes.
+    local = E // TP if EP else E
+
     def words(rows, cols):
-        return torch.randint(-(1 << 31), 1 << 31, (E, rows, cols // 8),
+        return torch.randint(-(1 << 31), 1 << 31, (local, rows, cols // 8),
                              dtype=torch.int32, device="cuda")
 
     def scale(rows):
-        return (torch.rand((E, rows, 1), device="cuda") * .003 + .004).bfloat16()
+        return (torch.rand((local, rows, 1), device="cuda") * .003 + .004).bfloat16()
 
     gate, down = words(2 * I, H), words(H, I)
     s13, s2 = scale(2 * I), scale(H)
@@ -89,14 +100,18 @@ def _load(layer):
     factors = (1 + ranks.bfloat16() / 2)[:, None, None]
 
     def checkpoint():
-        for expert in range(E):
+        for row in range(local):
+            expert = row + (RANK * local if EP else 0)
             for proj, data, scales in (
-                ("gate_proj", gate[expert, :I], s13[expert, :I]),
-                ("up_proj", gate[expert, I:], s13[expert, I:]),
-                ("down_proj", down[expert], s2[expert]),
+                ("gate_proj", gate[row, :I], s13[row, :I]),
+                ("up_proj", gate[row, I:], s13[row, I:]),
+                ("down_proj", down[row], s2[row]),
             ):
                 prefix = f"{expert}.{proj}.weight"
-                if proj == "down_proj":
+                if EP:
+                    packed = data
+                    shape = (data.shape[0], data.shape[1] * 8)
+                elif proj == "down_proj":
                     packed = (data[:, None, :] ^ mask[None, :, None]).reshape(H, -1)
                     shape = (H, I * TP)
                 else:
@@ -107,7 +122,7 @@ def _load(layer):
                 yield prefix + "_scale", scales
                 yield prefix + "_shape", torch.tensor(shape, dtype=torch.int32)
 
-    assert len(list(layer.load_weights(checkpoint()))) == 9 * E
+    assert len(list(layer.load_weights(checkpoint()))) == 9 * local
     for key, data in (("w13", gate), ("w2", down)):
         assert torch.equal(getattr(layer, key + "_weight_packed"), data)
     return gate.view(torch.uint8), down.view(torch.uint8), s13.float(), s2.float()
@@ -116,8 +131,13 @@ def _load(layer):
 def _component():
     import torch
     torch.set_num_threads(1)
-    torch.cuda.set_device(0)
-    props = torch.cuda.get_device_properties(0)
+    import torch.distributed as dist
+    device = RANK if DISTRIBUTED else 0
+    torch.cuda.set_device(device)
+    if DISTRIBUTED:
+        dist.init_process_group("nccl")
+        assert dist.get_world_size() == TP and dist.get_rank() == RANK
+    props = torch.cuda.get_device_properties(device)
     arch = props.gcnArchName.split(":")[0]
     from hcu_adapter.bridges.vllm_capabilities import AITER_MOE_ARCHES
     assert arch in AITER_MOE_ARCHES
@@ -131,7 +151,7 @@ def _component():
     from vllm.config.kernel import KernelConfig
     from vllm.v1.worker.workspace import init_workspace_manager
 
-    init_workspace_manager(torch.device("cuda:0"))
+    init_workspace_manager(torch.device("cuda", device))
     functions = ("get_aiter_moe_config", "aiter_moe_shfl_weight", "aiter_moe")
     codes = {inspect.unwrap(getattr(vendor, name)).__code__: name for name in functions}
     counts = dict.fromkeys(functions, 0)
@@ -169,7 +189,18 @@ def _component():
         def change(offset):
             x.normal_(0, .1)
             weights.copy_(torch.softmax(torch.randn_like(weights), -1))
-            ids.copy_((torch.arange(ids.numel(), device="cuda").view_as(ids) + offset) % E)
+            if DISTRIBUTED:
+                # Each rank owns one route per token, in a different slot.
+                rows = torch.arange(ids.numel(), device="cuda").view_as(ids)
+                ids.copy_((rows * (E // TP + 1) + offset) % E)
+                for tensor in (x, weights, ids):
+                    dist.broadcast(tensor, src=0)
+            elif EP:
+                # Mix local, remote and exclusively remote tokens on rank one.
+                ids.copy_((torch.arange(ids.numel(), device="cuda").view_as(ids)
+                           + offset + E // TP - 4) % (E // TP * 3))
+            else:
+                ids.copy_((torch.arange(ids.numel(), device="cuda").view_as(ids) + offset) % E)
 
         def forward():
             return layer.forward_modular(x, weights, ids)
@@ -178,6 +209,7 @@ def _component():
         sys.setprofile(observe)
         try:
             layer = _layer()
+            torch.manual_seed(822 + RANK if DISTRIBUTED else 822)
             raw = _load(layer)
             layer.quant_method.process_weights_after_loading(layer)
             forward()
@@ -201,30 +233,48 @@ def _component():
             sys.setprofile(None)
         assert counts["aiter_moe"] == before + 1, counts
         replays = []
-        for offset in (1, 128):
+        for offset in (1, 17 if EP else 128):
             change(offset)
-            expected = routed_reference(x, weights, ids, *raw)
+            local_ids = ids
+            if EP:
+                local_ids = ids - RANK * (E // TP)
+                local_ids = torch.where((local_ids >= 0) & (local_ids < E // TP), local_ids, -1)
+            expected = routed_reference(x, weights, local_ids, *raw, swiglu_limit=layer.swiglu_limit)
             eager = forward().clone()
             graph.replay()
             torch.cuda.synchronize()
             torch.testing.assert_close(output, eager, atol=0, rtol=0)
             assert output.shape == expected.shape and output.dtype == expected.dtype
             assert torch.isfinite(output).all() and torch.isfinite(expected).all()
-            delta = (output.float() - expected.float()).square().mean().sqrt().item()
+            actual = output.float()
+            if DISTRIBUTED:
+                # This harness owns the reduction only because forward_modular
+                # is a local expert call. A serving engine uses Core's reducer.
+                expected = expected.float()
+                dist.all_reduce(actual)
+                dist.all_reduce(expected)
+            delta = (actual - expected.float()).square().mean().sqrt().item()
             rms = expected.float().square().mean().sqrt().item()
             assert rms >= .001 and delta <= .03 * rms, (delta, rms)
             replays.append(dict(rms=rms, nrmse=delta / rms))
-    print(TAG + json.dumps(dict(arch=arch, tp=TP, rank=RANK, solution=solution,
+    if DISTRIBUTED:
+        dist.destroy_process_group()
+    print(TAG + json.dumps(dict(arch=arch, ep=EP, distributed=DISTRIBUTED, tp=TP, rank=RANK, solution=solution,
                                 calls=counts, replays=replays)))
 
 
 if __name__ == "__main__":
     if os.environ.get("HCU_VLLM036_AITER_INT8_LIVE") != "1":
         raise SystemExit("Set HCU_VLLM036_AITER_INT8_LIVE=1 on an idle HCU")
-    if sys.argv[1:] == ["2"]:
+    if sys.argv[1:] in (["ep8"], ["ep8-dist"]):
+        DISTRIBUTED = sys.argv[1] == "ep8-dist"
+        if DISTRIBUTED:
+            RANK = int(os.environ["LOCAL_RANK"])
+        EP, E, H, I, TP, TOPK = True, 512, 4096, 1280, 8, 8
+    elif sys.argv[1:] == ["2"]:
         H, I, TP = 2048, 512, 2
     elif sys.argv[1:] == ["4"]:
         E, H, I, TP, TOPK = 512, 2560, 320, 4, 10
     elif sys.argv[1:] not in ([], ["8"]):
-        raise SystemExit("expected a TP width of 2, 4 or 8")
+        raise SystemExit("expected TP width 2, 4, 8, ep8 or ep8-dist")
     _component()

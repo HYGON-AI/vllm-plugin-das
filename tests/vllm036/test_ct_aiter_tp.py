@@ -218,3 +218,28 @@ def test_checkpoint_scales_preserve_fp32_and_missing_shards_fail(case, monkeypat
         shape.weight_loader(shape, torch.tensor([6144, 2048], dtype=dtype), "w2_weight_shape", "w2", 0)
     with pytest.raises(ValueError, match="incomplete expert checkpoint"):
         method.process_weights_after_loading(layer)
+
+
+@pytest.mark.parametrize("ep", [2, 4, 8])
+@pytest.mark.parametrize("activation", ["silu", "swiglustep"])
+def test_tp_ep_uses_full_width_local_experts(case, ep, activation):
+    p, moe = case.parallel, case.moe
+    p.use_ep, p.ep_size, p.ep_rank, p.tp_size, p.tp_rank = True, ep, 1, 1, 0
+    moe.tp_size, moe.ep_size = 1, ep
+    moe.num_local_experts = moe.num_logical_experts // ep
+    moe.activation.value = activation
+    moe.swiglu_limit = 10.0 if activation == "swiglustep" else None
+    method = case.owner.channel_moe_method(case.scheme, moe, "model.mlp.experts")
+    assert type(method) is case.tp.CTTPAiterW4A8Method
+    assert method._partitions == 1
+    method._validate_ep(NS(expert_placement_strategy="linear"), moe.num_local_experts,
+                        moe.hidden_dim, moe.intermediate_size_per_partition)
+    with pytest.raises(ValueError, match="linear"):
+        method._validate_ep(NS(expert_placement_strategy="round_robin"),
+                            moe.num_local_experts, moe.hidden_dim,
+                            moe.intermediate_size_per_partition)
+    p.dp_size = 2
+    assert not case.tp.supports_packed_tp(case.scheme, moe)
+    p.dp_size = 1
+    moe.num_local_experts -= 1
+    assert not case.tp.supports_packed_tp(case.scheme, moe)

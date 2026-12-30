@@ -22,3 +22,59 @@ def test_csa_long_decode_matches_stable_selection():
     assert torch.equal(output[1:, :2051], expected)
     assert (output[0] == -1).all()
     assert (output[:, 2051:] == -1).all()
+
+
+def test_csa_decode_graph_replays_paged_rows():
+    from types import SimpleNamespace as NS
+
+    from hcu_vllm_das.models.ling_csa.csa_decode import (
+        score_decode_keys,
+        store_decode_keys,
+        update_decode_ring,
+    )
+
+    # Page zero is reserved. Two requests swap physical page order, and
+    # the padded row must not consume a slot or change the page contents.
+    device = "cuda"
+    dim, ratio, heads = 128, 4, 32
+    table = torch.tensor([[2], [1]], device=device, dtype=torch.int32)
+    raw = NS(block_table=table,
+             logical_positions=torch.tensor([3, 2, -1], device=device),
+             token_to_req=torch.tensor([0, 1, -1], device=device, dtype=torch.int32))
+    compressed = NS(block_table=table, storage_block_size=16)
+    cache = torch.zeros((3, 16, dim + 4), dtype=torch.uint8, device=device)
+    ring = torch.zeros((3, ratio, 2 * dim), device=device, dtype=torch.bfloat16)
+    packed = torch.ones_like(ring[:, 0]).contiguous()
+    keys = torch.ones((3, dim), device=device).to(torch.float8_e4m3fn)
+    scales = torch.tensor([0.5, 2.0, 1.0], device=device)
+    query = torch.ones((3, heads, dim), dtype=torch.bfloat16, device=device)
+    weights = torch.ones((3, heads), device=device)
+    indices = torch.full((3, 2176), -1, dtype=torch.int32, device=device)
+
+    def run():
+        _, _, valid = update_decode_ring(packed, None, raw, ring, None, ratio, dim)
+        store_decode_keys(cache, keys, scales, raw, compressed, valid, ratio)
+        scores = score_decode_keys(query, weights, cache, raw.logical_positions,
+                                   raw.token_to_req, compressed, valid, ratio, 16)
+        select_decode_indices(scores, raw.logical_positions, valid, indices, ratio, 2048)
+        return scores
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        scores = run()
+    graph.replay()
+    assert scores[:, 0].tolist() == [heads * dim / 2, 0, 0]
+    assert indices[1, :4].tolist() == [0, 1, 2, -1]
+    assert torch.count_nonzero(cache[:2]) == 0
+    raw.logical_positions[1] = 3
+    query[0].neg_()
+    graph.replay()
+    assert scores[:, 0].tolist() == [0, heads * dim * 2, 0]
+    assert indices[1, :5].tolist() == [0, 1, 2, 3, -1]
+    assert (indices[2] == -1).all()
+    assert torch.count_nonzero(cache[0]) == 0

@@ -144,8 +144,8 @@ Run FP8 weights on gfx938 only in the current hardware pool.
 #### Packed channel W4A8
 
 Resolve Core targets and ignores for every projection before considering
-aliases or selecting a backend. Keep `auto`, explicit `deep_gemm`, EP and
-offload on their existing paths. For eligible resident BF16 pure TP on
+aliases or selecting a backend. Keep `auto`, explicit `deep_gemm`, DP+EP and
+offload on their existing paths. For eligible resident BF16 TP and TP+EP on
 the Adapter's `AITER_MOE_ARCHES`, route `--moe-backend aiter` through
 `channel_moe_method` and `supports_packed_tp` before expanding INT4 to INT8.
 `VLLM_HCU_USE_CUSTOM_OPS=0` disables this optimization. No extra opt-in is
@@ -170,7 +170,14 @@ python -m pytest -q tests/vllm036/test_channel_w4a8.py tests/vllm036/test_ct_ait
 
 On one idle HCU with the paired packages installed, run
 `HCU_VLLM036_AITER_INT8_LIVE=1 python -m pytest -q tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py`.
-The flag is test-only. This exercises synthetic TP2, TP4 and TP8 rank 1 on a single HCU.
+The flag is test-only. This exercises synthetic TP2, TP4, TP8 and TP8+EP rank 1
+on a single HCU. With eight idle cards, also run
+`HCU_VLLM036_AITER_INT8_LIVE=1 torchrun --standalone --nproc-per-node=8 tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py ep8-dist`.
+For Ling W4A8 use `-tp 8 --enable-expert-parallel --moe-backend aiter`.
+For uniform TP+EP, query local expert count and full intermediate width,
+validate Core's linear map and pass global IDs with that map to local AITER.
+Keep Core's single reduction. Test SiLU and clamped SwiGLU layers. Report
+single-rank, collective and actual service results separately.
 Check Core slicing, the layout-specific scale, actual config, shuffle count
 and kernel calls, and changed-input graph replay. Keep explicit restrictions
 only for a documented ABI such as clamp semantics, IPC raw weights or tiled

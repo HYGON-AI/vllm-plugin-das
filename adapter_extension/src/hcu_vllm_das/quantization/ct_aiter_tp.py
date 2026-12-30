@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Keep ordinary TP channel INT4 experts packed for the local AITER backend."""
+"""Keep TP and TP+EP channel INT4 experts packed for the local AITER backend."""
 
 from collections.abc import Mapping
 
@@ -17,24 +17,40 @@ from .ct_w4a8_schema import packed_channel
 logger = init_logger(f"vllm.{__name__}")
 
 
+def _activation_supported(moe):
+    if moe.activation.value == "silu":
+        return True
+    return (moe.activation.value == "swiglustep"
+            and getattr(moe, "swiglu_limit", None) is not None
+            and moe.swiglu_limit > 0)
+
+
 def supports_packed_tp(scheme, moe):
-    """Leave auto, EP transports, other input types and offload to their owners."""
+    """Leave auto, DP transports, other input types and offload to their owners."""
     p = getattr(moe, "moe_parallel_config", None)
-    if (moe.moe_backend != "aiter" or p is None or p.use_ep
+    if (moe.moe_backend != "aiter" or p is None
             or getattr(moe, "in_dtype", None) != torch.bfloat16
             or not packed_channel(scheme, None)):
         return False
-    if (p.ep_size != 1 or p.dp_size != 1 or p.pcp_size != 1 or p.enable_eplb
+    if p.use_ep:
+        # With TP+EP Core reassigns the TP group to EP. One full-width
+        # local expert per owner, no extra all-to-all or output reduction.
+        if (p.ep_size <= 1 or p.tp_size != 1 or not 0 <= p.ep_rank < p.ep_size
+                or moe.num_local_experts < moe.experts_per_token):
+            return False
+    elif p.ep_size != 1:
+        return False
+    if (p.dp_size != 1 or p.pcp_size != 1 or p.enable_eplb
             or moe.is_sequence_parallel or not 0 <= p.tp_rank < p.tp_size
-            or moe.num_logical_experts != moe.num_local_experts
-            or moe.num_experts != moe.num_local_experts
+            or moe.num_logical_experts != moe.num_local_experts * p.ep_size
+            or moe.num_experts != moe.num_logical_experts
             # The MOE_C shuffle operates on tiles of 32 packed bytes.
             # Let the installed provider decide which aligned shapes it tunes.
             or moe.hidden_dim <= 0 or moe.intermediate_size_per_partition <= 0
             or moe.hidden_dim % 64 or moe.intermediate_size_per_partition % 64
             or moe.hidden_dim_unpadded != moe.hidden_dim
             or moe.intermediate_size_per_partition_unpadded != moe.intermediate_size_per_partition
-            or moe.activation.value != "silu" or not moe.is_act_and_mul
+            or not _activation_supported(moe) or not moe.is_act_and_mul
             or moe.swiglu_alpha is not None or moe.swiglu_beta is not None
             or moe.has_bias or moe.is_lora_enabled):
         return False
@@ -51,8 +67,17 @@ class CTTPAiterW4A8Method(CheckpointInputs, HYV4FlashAiterW4A8Method):
     """Reuse the resident CT shuffle and public AITER plan cache, not model policy."""
 
     _shape_dtypes = (torch.int32, torch.int64)
-    _allow_raw_triton = True
     _scale_dtypes = (torch.bfloat16, torch.float32)
+    _allow_raw_triton = True
+    _tiled_ep = False
+
+    def _validate_ep(self, layer, num_experts, hidden_size, intermediate):
+        if (layer.expert_placement_strategy != "linear" or self.moe.tp_size != 1
+                or num_experts * self.moe.ep_size != self.moe.num_logical_experts):
+            raise ValueError("AITER TP+EP requires uniform linear expert placement")
+
+    def _supports_activation(self):
+        return _activation_supported(self.moe)
 
     @staticmethod
     def _supports_device(value):
@@ -104,6 +129,6 @@ class CTTPAiterW4A8Method(CheckpointInputs, HYV4FlashAiterW4A8Method):
             if 0 < size <= self.moe.max_num_tokens:
                 self._config_for_tokens(size)
         if hasattr(self, "_solution"):
-            logger.info_once("HCU AITER TP W4A8 selected %s E=%d I=%d H=%d topk=%d TP=%d",
+            logger.info_once("HCU AITER TP W4A8 selected %s E=%d I=%d H=%d topk=%d TP=%d EP=%d",
                              self._solution, self._experts, self.intermediate, self.hidden,
-                             self.moe.experts_per_token, self.moe.tp_size)
+                             self.moe.experts_per_token, self.moe.tp_size, self.moe.ep_size)

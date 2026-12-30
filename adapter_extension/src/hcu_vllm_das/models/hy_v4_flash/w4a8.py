@@ -203,6 +203,17 @@ class HYV4FlashChannelW4A8Method(FusedMoEMethodBase):
 
     _supports_ep = False
 
+    def _supports_activation(self):
+        return self.moe.activation.value == "silu"
+
+    def _validate_ep(self, layer, num_experts, hidden_size, intermediate_size_per_partition):
+        if not (self._supports_ep and self.moe.ep_size == 4
+                and self.moe.tp_size == 1 and self.moe.num_logical_experts == 512
+                and self.moe.experts_per_token == 16 and num_experts == 128
+                and hidden_size == intermediate_size_per_partition == 1536
+                and layer.expert_placement_strategy == "linear"):
+            raise ValueError("W4A8 EP requires four linear partitions of 128 experts")
+
     def _admit_graph(self, config):
         return validate_w4a8_execution(config)
 
@@ -244,12 +255,7 @@ class HYV4FlashChannelW4A8Method(FusedMoEMethodBase):
     ):
         p = self.moe.moe_parallel_config
         if p.use_ep:
-            if not (self._supports_ep and self.moe.ep_size == 4
-                    and self.moe.tp_size == 1 and self.moe.num_logical_experts == 512
-                    and self.moe.experts_per_token == 16 and num_experts == 128
-                    and hidden_size == intermediate_size_per_partition == 1536
-                    and layer.expert_placement_strategy == "linear"):
-                raise ValueError("W4A8 EP requires four linear partitions of 128 experts")
+            self._validate_ep(layer, num_experts, hidden_size, intermediate_size_per_partition)
         elif self.moe.ep_size != 1 or num_experts != self.moe.num_logical_experts:
             raise ValueError("Channel W4A8 ordinary-TP expert count mismatch")
         if (
@@ -260,7 +266,7 @@ class HYV4FlashChannelW4A8Method(FusedMoEMethodBase):
             or self.moe.pcp_size != 1
             or p.enable_eplb
             or self.moe.is_sequence_parallel
-            or self.moe.activation.value != "silu"
+            or not self._supports_activation()
             or self.moe.has_bias
             or self.moe.is_lora_enabled
             or self.moe.swiglu_alpha is not None

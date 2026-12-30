@@ -79,7 +79,8 @@ class CheckpointInputs:
         inputs = tuple(self._inputs(layer))
         missing = 0
         for name, param in inputs:
-            expected = self.moe.num_logical_experts * (2 if name.startswith("w13_") else 1)
+            # Core returns success only for experts owned by this EP rank.
+            expected = param.shape[0] * (2 if name.startswith("w13_") else 1)
             missing += expected - len(param.__dict__.pop("_ct_loaded_shards", ()))
         if missing:
             raise ValueError(f"CT INT4 incomplete expert checkpoint ({missing} missing)")
