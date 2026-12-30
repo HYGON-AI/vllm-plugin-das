@@ -1,1 +1,1 @@
-"""HCU-owned Kimi-K3 AMD operators."""
+"""HCU-owned Kimi-K3 operators."""

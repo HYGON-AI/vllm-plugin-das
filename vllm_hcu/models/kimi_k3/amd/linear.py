@@ -924,7 +924,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 residual=residual,
             )
             if (layer_idx + 1) in self.aux_hidden_state_layers:
-                # AMD attn-res layer already returns prefix_sum + MLP delta as
+                # ROCm attn-res layer already returns prefix_sum + MLP delta as
                 # hidden_states; the override drops the block bank in residual.
                 self._maybe_add_hidden_state(
                     aux_hidden_states, layer_idx + 1, hidden_states, residual
