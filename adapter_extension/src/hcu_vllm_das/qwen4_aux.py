@@ -6,6 +6,7 @@ Keep the 0.33 decoder and its lazy HC combine for all uncaptured blocks.
 Only selected hc_mix blocks need to expose an additional return value.
 """
 
+import os
 from collections.abc import Mapping
 from functools import wraps
 from hashlib import sha256
@@ -95,10 +96,11 @@ def _install_config():
             original(vllm_config)
         finally:
             vllm_config.speculative_config = spec
-        if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
+        dp2 = os.getenv("VLLM_HCU_GDN_REPLAY_DP2") == "1"
+        if dp2 or getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
             from .qwen4_gdn_replay import configure
 
-            configure(vllm_config)
+            configure(vllm_config, dp2=dp2)
 
     compute_hash = SpeculativeConfig.compute_hash
 
@@ -119,6 +121,8 @@ def _install_config():
         # Keep the caller's additional_config (including SupportsHash) intact.
         if getattr(self, "_hcu_qwen4_replay", False):
             key += ("hcu-qwen4-gdn-replay-v1",)
+        if getattr(self, "_hcu_qwen4_replay_dp2", False):
+            key += ("hcu-qwen4-gdn-replay-dp2-v1",)
         if getattr(self, "_hcu_dspine_replay7", False):
             key += ("hcu-dspine-replay7-v1",)
         return sha256(repr(key).encode()).hexdigest()

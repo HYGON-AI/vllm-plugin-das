@@ -16,7 +16,17 @@ logger = logging.getLogger(__name__)
 MIN_BATCH = 8
 
 
-def configure(cfg):
+def _rank_local_kv(transfer):
+    # Only the built-in benchmark connector has no outgoing KV writes.
+    # A real transfer may publish pages before postprocess_state commits.
+    return transfer is None or (
+        getattr(transfer, "kv_connector", None) == "DecodeBenchConnector"
+        and getattr(transfer, "kv_role", None) == "kv_both"
+        and not getattr(transfer, "kv_connector_module_path", None)
+    )
+
+
+def configure(cfg, *, dp2=False):
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
 
     from .dspine2 import is_dspine2
@@ -24,22 +34,38 @@ def configure(cfg):
     spec = cfg.speculative_config
     compact = spec.num_speculative_tokens == 7 and is_dspine2(spec)
     parallel = cfg.parallel_config
+    if dp2 and not (
+        parallel.data_parallel_size == 2
+        and getattr(parallel, "prefill_context_parallel_size", 1) == 1
+        and getattr(parallel, "decode_context_parallel_size", 1) == 1
+        and spec.method == "dflash"
+        and spec.num_speculative_tokens == 3
+        and not is_dspine2(spec)
+        and not getattr(spec, "enable_adaptive_verification", False)
+        and _rank_local_kv(cfg.kv_transfer_config)
+    ):
+        raise ValueError(
+            "VLLM_HCU_GDN_REPLAY_DP2=1 requires DP=2, PCP=DCP=1, DFlash3 "
+            "without adaptive verification and local KV or the built-in "
+            "DecodeBenchConnector with kv_role=kv_both"
+        )
     if not (
         spec.method == "dflash"
         and (spec.num_speculative_tokens == 3 or compact)
         and cfg.use_v2_model_runner
         and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
-        and parallel.data_parallel_size == 1
+        and (dp2 or parallel.data_parallel_size == 1)
         and not getattr(parallel, "enable_dbo", False)
-        and cfg.kv_transfer_config is None
+        and (dp2 or cfg.kv_transfer_config is None)
         and not getattr(cfg.cache_config, "kv_offloading_size", None)
         and cfg.cache_config.replayssm_buffer_len == 16
         and cfg.cache_config.enable_prefix_caching
         and 8 <= cfg.scheduler_config.max_num_seqs <= 64
     ):
         raise ValueError(
-            "Qwen4 --use-replayssm requires V2, DFlash3 or DSpine2 b8, TP=PP=DP=1, "
-            "8-64 sequences, FP32 SSM, local prefix caching, no DBO and default buffer length"
+            "Qwen4 replay requires V2, DFlash3 or DSpine2 b8, TP=PP=1, "
+            "DP=1 with local KV unless VLLM_HCU_GDN_REPLAY_DP2=1, "
+            "8-64 sequences, FP32 SSM, prefix caching, no DBO and default buffer length"
         )
     # Core resolves the HF SSM preference first. A remaining "auto" inherits
     # the convolution cache dtype, which can be BF16 even on a W8A8 model.
@@ -58,6 +84,8 @@ def configure(cfg):
     # lifecycle instead, and separate compiled graphs from the direct path.
     if compact:
         spec._hcu_dspine_replay7 = True
+    if dp2:
+        spec._hcu_qwen4_replay_dp2 = True
     spec._hcu_qwen4_replay = True
     cfg.cache_config.use_replayssm = False
 
@@ -156,12 +184,16 @@ class _Replay:
             self.rows.zero_()
 
     def finish(self, mapping, sampled, computed, block_size):
-        if not self.active or not mapping.numel():
+        if not self.active:
             return
         self.active = False
         n = mapping.numel()
-        if isinstance(sampled, int) and sampled == 0:
+        if not n or (isinstance(sampled, int) and sampled == 0):
             return  # chunked prefill without sampling
+        self._commit(mapping, sampled, computed, block_size)
+
+    def _commit(self, mapping, sampled, computed, block_size):
+        n = mapping.numel()
         if (
             not isinstance(sampled, torch.Tensor)
             or computed is None
@@ -193,6 +225,66 @@ class _Replay:
             raise RuntimeError(f"Qwen4 GDN replay commit failed: {rc}")
 
 
+class _RankLocalReplay(_Replay):
+    """Commit the real request rows on this DP rank, independently of its peer."""
+
+    def begin(self, batch):
+        # DP padding can select a larger FULL graph than the local CPU batch
+        # suggests. Only the HIP kernel knows which rows it actually deferred.
+        # Clear the entire address table, including rows left by dummy graphs.
+        self.rows.zero_()
+        n = batch.num_reqs
+        self.active = False
+        if not n:
+            return
+        # idx_mapping_np is the CPU source for Core's nonblocking H2D copy.
+        # Validate the request pool bound without reading back GPU tensors.
+        ids = batch.idx_mapping_np
+        if (
+            not 0 < n <= self.rows.size(1)
+            or ids.shape != (n,)
+            or ids.min() < 0
+        ):
+            raise RuntimeError("invalid rank-local GDN request mapping")
+        self.num_reqs = n
+        self.required_slots = int(ids.max()) + 1
+        self.prefill_extension = batch.prefill_runs_as_decode_np
+        self.active = True
+
+    def finish(self, mapping, sampled, computed, block_size):
+        if not self.active:
+            return
+        self.active = False
+        n = self.num_reqs
+        # PP=1 always supplies post-update counts, even for prefill. Do not
+        # silently drop a deferred write if the runner contract changes.
+        if (
+            not all(
+                isinstance(t, torch.Tensor)
+                and t.ndim == 1
+                and t.dtype in (torch.int32, torch.int64)
+                for t in (mapping, sampled, computed)
+            )
+            or mapping.numel() != n
+            or sampled.numel() < n
+            or computed.numel() < self.required_slots
+            or block_size < self.width
+        ):
+            raise RuntimeError("invalid rank-local GDN acceptance metadata")
+        # A one-token extension routed through a four-token graph can include
+        # placeholder drafts. An intermediate prompt token advances SSM even
+        # if no token was sampled. Keep Core's original counters untouched.
+        mask = self.prefill_extension
+        if mask is not None and mask.any():
+            if mask.shape != (n,):
+                raise RuntimeError("invalid rank-local GDN prefill mask")
+            extension = torch.from_numpy(mask).to(sampled.device, non_blocking=True)
+            counts = sampled[:n]
+            sampled = torch.where(extension & (counts == 0), 1, counts)
+        # No host sync or DP collective. Unrecorded/short rows have null src.
+        self._commit(mapping, sampled, computed, block_size)
+
+
 def install():
     from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState as State
 
@@ -208,7 +300,10 @@ def install():
             if not self._align_mode:
                 raise ValueError("Qwen4 GDN replay requires aligned prefix caching")
             replay_type = _Replay
-            if getattr(vllm_config.speculative_config, "_hcu_dspine_replay7", False):
+            if getattr(vllm_config.speculative_config, "_hcu_qwen4_replay_dp2", False):
+                replay_type = _RankLocalReplay
+                logger.warning("Qwen4 GDN DP2 rank-local replay enabled")
+            elif getattr(vllm_config.speculative_config, "_hcu_dspine_replay7", False):
                 from .qwen4_replay7 import CompactReplay, install_specs
 
                 install_specs()

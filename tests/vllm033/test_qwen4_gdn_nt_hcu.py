@@ -76,15 +76,11 @@ def test_gdn_nt_graph_survives_workspace_growth(monkeypatch, tmp_path):
             torch.testing.assert_close(small[key], expected[key], rtol=0, atol=0)
 
 
-@pytest.mark.hcu
-@pytest.mark.skipif(os.getenv("VLLM033_HCU_TEST") != "1", reason="requires HCU")
-def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
+def _gdn_replay_graph(monkeypatch, tmp_path, replay_cls):
     from types import SimpleNamespace as NS
 
-    import numpy as np
     from hcu_vllm_das import qwen4_new_kernels as kernels
     from hcu_vllm_das.build_qwen4_gfx936 import build_library
-    from hcu_vllm_das.qwen4_gdn_replay import _Replay
 
     library = Path(kernels.__file__).parent / "_gfx936/libgdn_conv_ssm_mtp_nt_v1.so"
     if not library.is_file():
@@ -104,22 +100,13 @@ def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
         activation="silu",
     )
     device = torch.device("cuda", torch.cuda.current_device())
-    replay = _Replay(NS(modules=lambda: [layer]), 8, device)
-    batch = NS(
-        num_reqs_after_padding=8,
-        num_tokens_after_padding=32,
-        decode_graph_eligible=True,
-        num_draft_tokens=24,
-        num_draft_tokens_per_req=np.full(8, 3),
-    )
+    replay = replay_cls(NS(modules=lambda: [layer]), 8, device)
 
     def rand(*shape):
         return torch.randn(*shape, device=device, dtype=torch.bfloat16)
 
     slots = torch.arange(1, 33, dtype=torch.int32, device=device).view(8, 4)
     counts = torch.arange(8, dtype=torch.int32, device=device) % 4 + 1
-    mapping = torch.arange(7, -1, -1, device=device)
-    computed = torch.arange(2176, 2184, device=device, dtype=torch.int32)
     inputs = {
         "raw_qkv": rand(32, 8192),
         "conv_state": rand(33, 8192, 6),
@@ -144,6 +131,30 @@ def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         run(**inputs, replay=layer._hcu_gdn_replay)
+    return run, replay, inputs, graph
+
+
+@pytest.mark.hcu
+@pytest.mark.skipif(os.getenv("VLLM033_HCU_TEST") != "1", reason="requires HCU")
+def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
+    from types import SimpleNamespace as NS
+
+    import numpy as np
+    from hcu_vllm_das.qwen4_gdn_replay import _Replay
+
+    run, replay, inputs, graph = _gdn_replay_graph(monkeypatch, tmp_path, _Replay)
+    slots = inputs["state_indices"]
+    device = slots.device
+    counts = torch.arange(8, dtype=torch.int32, device=device) % 4 + 1
+    mapping = torch.arange(7, -1, -1, device=device)
+    computed = torch.arange(2176, 2184, device=device, dtype=torch.int32)
+    batch = NS(
+        num_reqs_after_padding=8,
+        num_tokens_after_padding=32,
+        decode_graph_eligible=True,
+        num_draft_tokens=24,
+        num_draft_tokens_per_req=np.full(8, 3),
+    )
 
     for offset in range(4):
         inputs["raw_qkv"].normal_()
@@ -182,6 +193,68 @@ def test_gdn_replay_accepted_and_prefix_slots(monkeypatch, tmp_path):
         replay.finish(mapping, torch.zeros_like(counts), computed, 2176)
         replay.begin(batch)
         assert not replay.rows.any()
+
+
+@pytest.mark.hcu
+@pytest.mark.skipif(os.getenv("VLLM033_HCU_TEST") != "1", reason="requires HCU")
+def test_gdn_replay_dp2_continuation_and_padding(monkeypatch, tmp_path):
+    from types import SimpleNamespace as NS
+
+    import numpy as np
+    from hcu_vllm_das.qwen4_gdn_replay import _RankLocalReplay
+
+    run, replay, inputs, graph = _gdn_replay_graph(monkeypatch, tmp_path, _RankLocalReplay)
+    device = replay.rows.device
+    # Keep *independent* states between steps. The next verification must
+    # read the page accepted on the previous step, even after crossing B.
+    direct = {k: v.clone() for k, v in inputs.items()}
+    ids = np.array([7, 2, 6, 1, 5, 0, 4, 3])
+    block = 2176
+    base = np.array([1, 2, 3, 4, 4, 4, 2, 3])
+    positions = block + np.array([-1, 0, 1, 2, 3, 0, 1, 2]) - base
+    for step in range(5):
+        lengths = [4] * 8
+        counts = np.roll(base, step)
+        extension = None
+        n = 8
+        if step == 4:
+            # A dummy step has no post hook. Leave a stale pointer table,
+            # then switch to a smaller batch in the same captured graph.
+            replay.rows.fill_(1)
+            lengths = [4, 4, 4, 4, 1, 2, 3, 0]
+            counts = np.array([0, 0, 3, 4, 1, 2, 3, 0])
+            n = 7
+            extension = np.arange(n) == 1
+        sampled = torch.tensor(counts[:n], device=device, dtype=torch.int32)
+        if extension is not None:
+            counts[1] = 1
+        positions += counts
+        mapping = torch.tensor(ids[:n], device=device)
+        computed = torch.empty(8, device=device, dtype=torch.int32)
+        computed[mapping] = torch.tensor(positions[:n], device=device, dtype=torch.int32)
+        inputs["cu_seqlens"][1:].copy_(torch.tensor(np.cumsum(lengths), device=device))
+        inputs["raw_qkv"].normal_()
+        for key in ("raw_qkv", "cu_seqlens", "num_accepted_tokens"):
+            direct[key].copy_(inputs[key])
+        run(**direct)
+        expected = inputs["ssm_state"].clone()
+        replay.begin(NS(num_reqs=n, idx_mapping_np=ids[:n], prefill_runs_as_decode_np=extension))
+        assert not replay.rows.any()
+        graph.replay()
+        assert (replay.rows[0, :, 0] != 0).tolist() == [q == 4 for q in lengths]
+        replay.finish(mapping, sampled, computed, block)
+        for key in ("out", "conv_state"):
+            torch.testing.assert_close(inputs[key], direct[key], rtol=0, atol=0)
+        # Check the full page pool. Unaccepted slots and padding retain
+        # their previous values. Short rows still use direct stores.
+        for i, qlen in enumerate(lengths):
+            for t in range(qlen):
+                last = counts[i] - 1
+                if qlen < 4 or t == last or t == last - positions[i] % block:
+                    slot = 1 + 4 * i + t
+                    expected[slot].copy_(direct["ssm_state"][slot])
+        torch.testing.assert_close(inputs["ssm_state"], expected, rtol=0, atol=0)
+        inputs["num_accepted_tokens"].copy_(torch.tensor(counts, device=device))
 
 
 @pytest.mark.hcu
