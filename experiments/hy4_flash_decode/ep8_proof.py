@@ -42,6 +42,9 @@ def read_flags(trial, bucket):
     index_fused = env.get("HY4_EP8_INDEX_FUSED", "0")
     if index_fused not in ("0", "1"):
         raise ValueError("Wrong IndexPool variant")
+    masked = env.get("HY4_EP8_MASK_OUT", "0")
+    if masked not in ("0", "1"):
+        raise ValueError("Wrong route output mask")
     score_cap = env.get("HY4_EP8_SCORE_CAP", "0")
     if score_cap != "0" and (
         bucket != "256k" or score_cap != "131072" or shared != "1"
@@ -99,6 +102,7 @@ def read_flags(trial, bucket):
         "chain": chain == "2048",
         "score_cap": int(score_cap),
         "slots": slots == "1",
+        "masked": masked == "1",
         "index_fused": index_fused == "1",
         "profiled": profiled,
         "events": stages == "1",
@@ -154,6 +158,16 @@ def check_text(text, info):
             raise ValueError("Missing fused EP8 IndexPool captures")
     elif index_ops:
         raise ValueError("Unexpected IndexPool variant")
+    fused_route = {
+        (int(p), int(m))
+        for p, m in re.findall(r"EP8_MASKED_OUTPUT +(\d+) +(\d+)\b", text)
+    }
+    if info.get("masked"):
+        pids = {p for p, _ in fused_route}
+        if len(pids) != 8 or fused_route != {(p, m) for p in pids for m in ROWS}:
+            raise ValueError("Missing masked routing captures")
+    elif fused_route:
+        raise ValueError("Unexpected routing variant")
     guards = {int(r) for r in re.findall(r"EP8_SCORE_GUARD +(\d+) +131072\b", text)}
     if info.get("score_cap"):
         captured = [

@@ -266,3 +266,9 @@ python3 -B "$TOOLS/ep8_calibrate.py" --trial "$RUN/trial.json" --kit "$KIT" --da
 1. 用 `TRITON_INTERPRET=1 EP8_INDEX_BASE="$PWD/sm98/hcu_vllm_das/models/hy_v4_flash" python3 -B -m unittest test_ep8_index` 运行 CPU 字节对照。在安装了 HCU Triton 的容器内将三种设备可见性变量都设为空，使用 `python3 -B "$TOOLS/compile_ep8_gfx938.py" "$EP8_INDEX_BASE" "$LOG"` 检查 gfx938 编译。该步骤无需显卡。TOOLS 目录中要同时包含上一节和本节使用的脚本。
 2. 在一张空闲卡上用独立解释器设置 PYTHONPATH 指向 xs98，执行 `python3 -B "$TOOLS/verify_ep8_index.py" --src "$PWD/xs98" --out "$OUT"`。覆盖 6 至 48 行、两种页面跨度、页表变化与无效组，所有 FP8 值、缩放系数及原始页面必须逐字节一致。微测计入本层三角函数的计算。
 3. 通过单卡对拍后再启动八卡试验，核对每个 rank、每种图尺寸都有键写入与查询量化的捕获记录，另用无采样服务对照整步和 TPOT。
+
+### 逻辑路由输出时处理填充
+
+执行 `python3 -B "$TOOLS/stage_ep8_mask.py" sm98` 生成 ms98，lr98 生成 ml98。使用框架原有的逐行填充标志，在 Top-16 归一化后对填充行直接写入专家 ID −1、权重 0。保留原有的 FP32 sigmoid、偏置、并列值排序、归一化累加顺序和逻辑专家编号。专家映射仍由通信前处理完成，空闲 rank 的活动掩码独立保留。
+
+使用独立单卡运行 `python3 -B "$TOOLS/verify_ep8_mask.py" --src "$PWD/ms98" --out "$OUT"`，PYTHONPATH 指向 ms98。比较原有两次填充和融合版本，对照并列值、接近并列、全填充、部分填充、无效行 NaN、图回放和两种索引类型。每个 rank 和每种图尺寸必须记录命中。离线编译脚本也会检查两种索引类型的原始和融合内核。

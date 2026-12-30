@@ -34,10 +34,18 @@ def compile_cases(root):
     def build(fn, runtime, constants, warps):
         typesig = runtime.split()
         n = len(typesig)
-        if len(fn.arg_names) != n + len(constants):
+        if isinstance(constants, dict):
+            runtime_args = [a for a in fn.arg_names if a not in constants]
+            if len(runtime_args) != n:
+                raise ValueError(fn.arg_names)
+            by_name = dict(zip(runtime_args, typesig))
+            sig = {a: by_name.get(a, "constexpr") for a in fn.arg_names}
+            constexprs = constants
+        elif len(fn.arg_names) != n + len(constants):
             raise ValueError(fn.arg_names)
-        sig = dict(zip(fn.arg_names, typesig + ["constexpr"] * len(constants)))
-        constexprs = dict(zip(fn.arg_names[n:], constants))
+        else:
+            sig = dict(zip(fn.arg_names, typesig + ["constexpr"] * len(constants)))
+            constexprs = dict(zip(fn.arg_names[n:], constants))
         src = ASTSource(fn, signature=sig, constexprs=constexprs)
         so = triton.compile(
             src, target=target, options={"num_warps": warps, "enable_fp_fusion": False}
@@ -85,6 +93,26 @@ def compile_cases(root):
                     4,
                 )
             )
+    from tempfile import TemporaryDirectory
+
+    from stage_ep8_mask import SIGMOID, gate
+
+    with TemporaryDirectory() as tmp:
+        name = Path(tmp) / "gate_out.py"
+        name.write_text(gate(checked(root / "sigmoid_gate.py", SIGMOID).decode()))
+        pkg.__path__.append(tmp)
+        op = importlib.import_module("hy4_offline_check.gate_out")
+        for dtype in ("i32", "i64"):
+            inputs = f"*fp32 *fp32 *fp32 *{dtype}"
+            entries.append(
+                build(
+                    op._flash_sigmoid_gate,
+                    inputs + " *i1",
+                    {"SCALE": 1.0, "PRECOMPUTED": True},
+                    4,
+                )
+            )
+            entries.append(build(op._flash_sigmoid_gate, inputs, (1.0, True, None), 4))
     return entries
 
 
