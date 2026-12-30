@@ -13,6 +13,7 @@ import torch
 PLUGIN_SOURCE_ROOT = Path(__file__).resolve().parents[2] / "adapter_extension" / "src"
 sys.path.insert(0, os.fspath(PLUGIN_SOURCE_ROOT))
 
+from hcu_vllm_das.moe import aiter_plans
 from hcu_vllm_das.moe import fused_moe_aiter as provider
 
 
@@ -419,7 +420,7 @@ def test_runtime_int8_queries_are_shared_and_isolated(monkeypatch):
     assert len(calls) == 4
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     assert query(16)[0] and len(calls) == 5
-    monkeypatch.setattr(provider, "os", SimpleNamespace(getpid=lambda: -1))
+    monkeypatch.setattr(aiter_plans, "os", SimpleNamespace(getpid=lambda: -1))
     assert query(16)[0] and len(calls) == 6
     for _ in range(2):
         with pytest.raises(RuntimeError, match="provider failure"):

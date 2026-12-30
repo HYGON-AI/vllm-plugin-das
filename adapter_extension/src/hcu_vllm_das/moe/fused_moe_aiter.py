@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
 import logging
-import os
 from threading import Lock
 from typing import Callable
 from types import SimpleNamespace
@@ -59,10 +58,9 @@ def _runtime_logger() -> logging.Logger:
 
 
 def _load_aiter_api() -> _AiterApi:
-    from .int8_moec import cached_int8_query
+    from .aiter_plans import shared_plan
 
     module = import_module("aiter.moe")
-    device = torch.cuda.current_device() if torch.cuda.is_initialized() else None
 
     def execute(*, require_asm=False, **arguments):
         output = arguments.pop("output", None)
@@ -135,7 +133,7 @@ def _load_aiter_api() -> _AiterApi:
 
     return _AiterApi(
         quant_type_w8a8=module.MoeQuantType.W8A8,
-        get_config=partial(cached_int8_query, os.getpid(), device, module.get_aiter_moe_config),
+        get_config=partial(shared_plan, module.get_aiter_moe_config, None),
         aiter_moe=execute,
     )
 

@@ -200,6 +200,7 @@ def _prepare_identity(native, moe, architecture):
                    import_module('hcu_vllm_das.moe.fused_moe_aiter'),
                    import_module('hcu_vllm_das.moe.int8_asm'),
                    import_module('hcu_vllm_das.moe.int8_moec'),
+                   import_module('hcu_vllm_das.moe.aiter_plans'),
                    import_module('hcu_vllm_das.moe.int8_routes'),
                    import_module('hcu_vllm_das.moe.int8_identity'),
                    import_module(__name__)]

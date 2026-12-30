@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
+from hcu_vllm_das.moe import aiter_plans
 from hcu_vllm_das.moe import aiter_fp8 as api
 from hcu_vllm_das.quantization import qwen3_235b_channel_fp8 as q3
 from hcu_vllm_das.quantization import qwen35_channel_fp8 as q35
@@ -27,9 +28,9 @@ def vendor(monkeypatch):
 
     module = NS(get_aiter_moe_config=query, MoeQuantType=NS(FP8_W8A8="fp8_w8a8"))
     monkeypatch.setattr(api, "_vendor", lambda: module)
-    api._cached_plan.cache_clear()
+    aiter_plans._cached_plan.cache_clear()
     yield module, calls
-    api._cached_plan.cache_clear()
+    aiter_plans._cached_plan.cache_clear()
 
 
 @pytest.mark.parametrize("cls,experts", [
@@ -102,17 +103,17 @@ def test_scope_and_immutability(monkeypatch, vendor):
     assert api.shared_config(p, profiles=[profile]) is not plan
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     assert api.shared_config(p) is not plan
-    monkeypatch.setattr(api, "os", NS(getpid=lambda: -1))
+    monkeypatch.setattr(aiter_plans, "os", NS(getpid=lambda: -1))
     assert api.shared_config(p) is not plan
     assert len(calls) == 9
 
 
 def test_lru_evicts_oldest(vendor):
     _, calls = vendor
-    limit = api._cached_plan.cache_info().maxsize
+    limit = aiter_plans._cached_plan.cache_info().maxsize
     for n in range(1, limit + 2):
         api.shared_config(replace(q35._A3B, tokens=n))
-    assert api._cached_plan.cache_info().currsize == limit
+    assert aiter_plans._cached_plan.cache_info().currsize == limit
     api.shared_config(replace(q35._A3B, tokens=1))
     assert calls.count(1) == 2
 
@@ -132,3 +133,44 @@ def test_failed_and_nested_configs_are_not_shared(vendor):
     api.shared_config(q35._A3B).vendor_config.config["future"].append(1)
     assert not api.shared_config(q35._A3B).vendor_config.config["future"]
     assert len(calls) == 3
+
+
+def test_native_and_resolved_policies_do_not_share_mutable_plans(vendor):
+    module, calls = vendor
+    query = module.get_aiter_moe_config
+    shape = (17, 128, 1536, 2048, 2048, 8, 0, torch.bfloat16)
+
+    def resolve(fn, *problem):
+        return fn(*problem, use_shuffle=1, spec_sol_type="moe_c")[1]
+
+    for _ in range(3):
+        for kind in ("w4a8", "fp8_w8a8"):
+            frozen = aiter_plans.shared_plan(query, resolve, *shape, kind)
+            assert frozen.quant_type == kind
+            with pytest.raises(TypeError):
+                frozen.config["BLOCK_SIZE_M"] = 64
+        ok, native = aiter_plans.shared_plan(
+            query, None, *shape, "w8a8", use_shuffle=0, spec_sol_type=None,
+        )
+        assert ok and native.quant_type == "w8a8" and isinstance(native.config, dict)
+    assert calls == [17, 17, 17]
+
+
+def test_unknown_native_payload_is_never_shared():
+    def query():
+        return True, NS(config={"workspace": torch.zeros(2)})
+
+    plan = aiter_plans.shared_plan(query, None)
+    assert aiter_plans.shared_plan(query, None) is not plan
+
+
+def test_miss_with_empty_vendor_object_is_cached_without_the_placeholder():
+    calls = []
+
+    def query():
+        calls.append(1)
+        return False, NS(solution_type=None, config=None)
+
+    for _ in range(2):
+        assert aiter_plans.shared_plan(query, None) == (False, None)
+    assert len(calls) == 1

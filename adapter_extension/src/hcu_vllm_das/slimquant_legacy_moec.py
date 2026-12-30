@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-from .moe.aiter_fp8 import shared_plan
+from .moe.aiter_plans import shared_plan
 
 
 _VERSIONS = {

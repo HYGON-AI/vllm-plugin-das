@@ -7,12 +7,11 @@ capture; subsequent token counts must use a compatible config. Native and model
 qualification remain the consumer's responsibility. No platform/oracle is patched.
 """
 
-import os
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from functools import lru_cache
-from types import MappingProxyType
 from typing import Any
+
+from .aiter_plans import shared_plan
 
 
 @dataclass(frozen=True)
@@ -146,57 +145,13 @@ def _validate_problem(problem, use_shuffle):
         raise ValueError("Invalid AITER MoE problem geometry")
 
 
-@dataclass(frozen=True)
-class _ReadOnlyConfig:
-    quant_type: Any
-    solution_type: Any
-    dtype: Any
-    need_shuffle: bool
-    need_shuffle_scale: bool
-    config: MappingProxyType
-
-
-class _Unshareable(Exception):
-    """Return an unfamiliar vendor layout without placing it in the LRU."""
-
-
-@lru_cache(maxsize=512)
-def _cached_plan(pid, device, query, resolve, *args):
-    # Only module-level resolvers and immutable query arguments belong here.
-    # Never retain an expert, its tensors or its per-layer PreparedWeights.
-    plan = resolve(query, *args)
-    vendor = plan.vendor_config if isinstance(plan, ResolvedConfig) else plan
-    if not isinstance(getattr(vendor, "config", None), dict) or not all(
-        isinstance(k, str) and type(v) in (str, int, float, bool, type(None))
-        for k, v in vendor.config.items()
-    ):
-        raise _Unshareable(plan)
-    frozen = _ReadOnlyConfig(
-        vendor.quant_type, vendor.solution_type, getattr(vendor, "dtype", None),
-        vendor.need_shuffle, vendor.need_shuffle_scale, MappingProxyType(dict(vendor.config)),
-    )
-    return replace(plan, vendor_config=frozen) if isinstance(plan, ResolvedConfig) else frozen
-
-
-def shared_plan(query, resolve, *args):
-    import torch
-
-    device = None
-    if torch.cuda.is_initialized() or torch.cuda.is_available():
-        device = torch.cuda.current_device()
-    try:
-        return _cached_plan(os.getpid(), device, query, resolve, *args)
-    except _Unshareable as exc:
-        return exc.args[0]
-
-
-def shared_config(problem, *, use_shuffle=True, profiles=(), solution_type=None):
+def shared_config(problem, *, use_shuffle=True, profiles=(), solution_type=None, device=None):
     """Share only validated plans for identical device, geometry and tuning policy."""
     # Python treats True and 1 as identical cache keys.
     _validate_problem(problem, use_shuffle)
     return shared_plan(
         _vendor().get_aiter_moe_config, _resolve_fp8, problem, use_shuffle,
-        tuple(profiles), solution_type,
+        tuple(profiles), solution_type, device=device,
     )
 
 

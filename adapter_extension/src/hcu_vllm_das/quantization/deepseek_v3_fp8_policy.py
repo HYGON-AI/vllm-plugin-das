@@ -67,6 +67,7 @@ def prepare():
         for path in (
             root / "slimquant.py", Path(__file__),
             root / "quantization/deepseek_v3_fp8.py", root / "moe/aiter_fp8.py",
+            root / "moe/aiter_plans.py",
             root / "quantization/ct_aiter_fp8.py", root / "quantization/channel_fp8_linear.py",
         ):
             digest.update(path.read_bytes())

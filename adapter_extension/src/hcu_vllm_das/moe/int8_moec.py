@@ -5,21 +5,16 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 import os
 
+from .aiter_plans import shared_plan
+
 
 class _NoPlan(RuntimeError):
     """Raw CT weights can still use the current kernel before preparation."""
 
 
-@lru_cache(maxsize=512)
-def cached_int8_query(pid, device, query, *args, **kwargs):
-    # Only provider identity, scalar problem dimensions and selection policy
-    # are keys. Keep hits and misses, never tensors, layers or raised errors.
-    return query(*args, **kwargs)
-
-
 def _automatic(pid, device, query, tokens, geometry, dtype, quant_type):
-    return cached_int8_query(pid, device, query, tokens, *geometry, 0, dtype,
-                             quant_type, activation="silu", use_shuffle=0)
+    return shared_plan(query, None, tokens, *geometry, 0, dtype, quant_type,
+                       activation="silu", use_shuffle=0, device=device)
 
 
 def _resolve(found, plan, tokens, geometry, dtype, quant_type, solution):

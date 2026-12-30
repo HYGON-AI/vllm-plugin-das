@@ -7,7 +7,7 @@ from vllm.logger import init_logger
 from ..environment import optional_custom_ops_allowed
 from ..models.hy_v4_flash.aiter_w4a8_moe import HYV4FlashAiterW4A8Method
 from ..quantization.dsv4_slimquant_weights import WeightBundle
-from .aiter_fp8 import shared_plan
+from .aiter_plans import shared_plan
 from .aiter_w4a8 import resolve_w4a8 as _w4a8_config, vendor_api as _vendor_api
 from .dsv4_slimquant import SlimQuantMethodBase
 from .int8_experts import _device_architecture

@@ -1135,8 +1135,12 @@ Avoid per-forward provider lookups, splitting rows or raw fallback with
 packed weights. Verify changed inputs, unsampled prefill sizes and reload
 against a reference on each available architecture. Do not generalize this
 contract to ASM, Triton, EP or other quantization formats without evidence.
-For M-dependent dispatch, share provider queries across layers using bounded
-caches keyed by process, device, provider, geometry, dtype and explicit policy.
+Route v0.36 W4A8, W8A8 INT8 and channel FP8 lookups through
+`moe/aiter_plans.py`. Use the quantization resolver to validate layouts and
+the native query form only for consumers requiring the vendor dict ABI.
+Do not add a selection cache to a model. The shared bounded cache separates
+process, device, provider, resolver, shape (including M), dtype and policy.
+Keep graph fingerprints current when changing the common resolver.
 Compare cold, repeated and eviction-heavy workloads through the same API.
 Keep routing tensors, weights, execution errors and graph state out of caches.
 Keep numerical safety guards until changed-input replay and reference

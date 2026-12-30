@@ -152,9 +152,10 @@ def test_reject_unsupported(monkeypatch, case):
 def test_loader_requires_every_projection_and_full_tp_source(monkeypatch):
     _, layer = setup(monkeypatch)
     method = owner.Glm53PackedMethod(layer.moe_config)
+    local_experts = layer.moe_config.num_local_experts
     for stem in ("w13", "w2"):
         for kind in ("packed", "scale", "shape"):
-            setattr(layer, f"{stem}_weight_{kind}", torch.empty(1))
+            setattr(layer, f"{stem}_weight_{kind}", torch.empty(local_experts))
     param = layer.w2_weight_packed
     success = False
 
@@ -174,7 +175,7 @@ def test_loader_requires_every_projection_and_full_tp_source(monkeypatch):
     assert wrapped(param, good, "w2_weight_packed", "w2", 0) is None
     # Duplicate writes do not cover another expert or a previous attempt.
     wrapped(param, good, "w2_weight_packed", "w2", 0)
-    count = 9 * layer.moe_config.num_logical_experts
+    count = 9 * local_experts
     for absent in (count - 1, count):
         with pytest.raises(ValueError, match=f"{absent} missing"):
             method.process_weights_after_loading(layer)

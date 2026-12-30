@@ -12,7 +12,7 @@ import os
 import torch
 from vllm.logger import init_logger
 
-from ...moe.aiter_fp8 import shared_plan
+from ...moe.aiter_plans import shared_plan
 from ...moe.aiter_w4a8 import (
     MissingShape as _MissingShape,
     ct_to_aiter_packed,
