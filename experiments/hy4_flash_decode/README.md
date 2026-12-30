@@ -951,3 +951,73 @@ caches. Verify graph capture messages for 32 rows at local widths 2048
 and 4096 on all four ranks. Check parity and the unprofiled client
 against the rotation control. Eager calls run the original projection
 on the main stream and copy the result to the new output buffer.
+
+### TP4 diagnostics and isolated staging
+
+Use the same pinned rotation tree as the score-pack trial. For the
+combined tree, retain both standalone HCU probe logs and verify both
+capture messages on all ranks. The original source directory stays intact.
+
+```bash
+python3 -B stage_index_combo.py "$ROPE_SRC" "$WORK/tp_combo"
+python3 -B group_marks.py "$MARKS_OUT/summary.json" "$WORK/phases.csv"
+```
+
+The second command reads the summary from run_marks.py on the
+instrumented window tree. Each number is a median over 12 samples per
+layer, then over sampled layers of the same kind, then over ranks.
+The CSV also preserves each rank separately. Intervals crossing streams
+are excluded. Probe costs, overlapping work and unsampled layers limit
+extrapolation. Time the uninstrumented service independently.
+
+For short-row expert input preparation, use a dedicated idle device.
+The negative tests inspect the fused bounds predicate directly. Valid
+graph replays include the original asynchronous assertion. Compare all
+four output tensors, including partial padding and masked NaNs.
+
+```bash
+set -e
+MODEL_SRC="$ROPE_SRC/hcu_vllm_das/models/hy_v4_flash"
+HIP_VISIBLE_DEVICES="" TRITON_INTERPRET=1 python3 -B verify_routes.py \
+  "$MODEL_SRC/w4a8_route_prepare.py" --cpu
+HIP_VISIBLE_DEVICES="$TEST_HCU" python3 -B verify_routes.py \
+  "$MODEL_SRC/w4a8_route_prepare.py" >"$WORK/routes.log"
+python3 -B stage_routes.py "$ROPE_SRC" "$WORK/tp_routes" "$WORK/routes.log"
+```
+
+Separately compare 4, 1 and 2 waves with the same FWHT kernel, layout
+and FP32 butterfly order. Exercise normal, near-zero, high magnitude,
+signed zero, nonfinite and sparse inputs. Keep both FP8 bytes and FP32
+scale bytes unchanged. Per size, a candidate must win at least eight of
+nine paired timings and have a lower median. Unseen sizes retain four
+waves. Confirm the selected rows were actually captured on all ranks.
+
+```bash
+set -e
+HIP_VISIBLE_DEVICES="$TEST_HCU" python3 -B verify_fwht.py \
+  "$MODEL_SRC/indexpool_triton.py" >"$WORK/fwht.log"
+python3 -B stage_fwht.py "$ROPE_SRC" "$WORK/tp_fwht" "$WORK/fwht.log"
+```
+
+### Cache history check outside performance runs
+
+An isolated, warm single-engine TP4 service should have no other clients.
+The order probe fills three long prompts, each with a distinct cache salt,
+first serially and then concurrently in two submission orders, with a new
+salt per prompt on every pass. Each fill generates one token. The two
+subsequent serial visits generate 32 tokens each. Require zero aggregate
+hits on cold fill, at least 99.9% hits per revisit and zero preemptions.
+Submission times establish client overlap only. Actual GPU grouping needs
+scheduler data. An output difference is a diagnostic failure. Preserve
+the complete directory, including failed runs, outside the repository.
+
+```bash
+python3 -B probe_fill_order.py --port "$PORT" --data "$DATA" --out "$WORK/order"
+python3 -B audit_cache_history.py "$SWEEP" "$TAG" >"$WORK/history.json"
+```
+
+The second command is offline. It expects the same service's ordinary
+greedy checks and independent cold checks under directories suffixed
+_greedy_plain, _greedy_scores and _salt30. Their fill history and timing
+can differ. Ordinary checks lack per-request cache counters. A discrepancy
+alone cannot identify a faulty kernel or establish the cause.
