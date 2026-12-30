@@ -204,35 +204,34 @@ def _bind_core_loader(owner):
     with_indexer_updates(owner)
 
 
+def _bind_model_factory(module):
+    """Inspect the constructed root before Core splits the checkpoint by child."""
+    from functools import wraps
+
+    loader = module.BaseModelLoader
+    original = loader.create_model
+    if getattr(original, "_hcu_indexer_int8", False):
+        return
+
+    @wraps(original)
+    def create_model(self, *args, **kwargs):
+        model = original(self, *args, **kwargs)
+        # Existing readers that pair before their own remap (e.g. GLM Loop)
+        # already own the update lifecycle. Never pair the same stream twice.
+        if (callable(getattr(model, "load_weights", None))
+                and not getattr(getattr(model, "_hcu_ple_weight_update", None), "_hcu_indexer_int8", False)
+                and _selection(model) is not None):
+            _bind_core_loader(type(model))
+        return model
+
+    create_model._hcu_indexer_int8 = True
+    loader.create_model = create_model
+
+
 def install():
-    """Join pairs on each Core reader before it splits the stream by child."""
     from hcu_adapter.infra import post_import
 
     from ..environment import optional_custom_ops_allowed
 
     if optional_custom_ops_allowed():
-        # Explicit packed GLM FlashMLA can select Core's generic DSA reader.
-        # It shares a base with V32. Leave the base and unrelated models alone.
-        post_import.on_module_loaded(
-            "vllm.model_executor.models.deepseek_v2",
-            lambda module: _bind_core_loader(module.GlmMoeDsaForCausalLM),
-        )
-        post_import.on_module_loaded(
-            "vllm.models.deepseek_v32.amd.model",
-            # Join before AutoWeightsLoader groups by child module. An intervening
-            # lm_head can split one channel pair across two backbone calls.
-            lambda module: _bind_core_loader(module.DeepseekV32ForCausalLM),
-        )
-        post_import.on_module_loaded(
-            "vllm.models.deepseek_v32.amd.mtp",
-            lambda module: _bind_core_loader(module.DeepseekV32MTP),
-        )
-
-        def bind_glm5next(module):
-            _bind_core_loader(module.Glm5NextForConditionalGeneration)
-            _bind_core_loader(module.Glm5NextForCausalLM)
-
-        post_import.on_module_loaded("vllm.models.glm5next.common.model", bind_glm5next)
-        post_import.on_module_loaded(
-            "vllm.models.glm5next.common.mtp", lambda module: _bind_core_loader(module.Glm5NextMTP)
-        )
+        post_import.on_module_loaded("vllm.model_executor.model_loader.base_loader", _bind_model_factory)

@@ -1297,7 +1297,10 @@ Build `adapter_extension/`. Pin Core to `770a0d5eab903ce8c34f7fd24334cb190dabae9
 Run the current `tests/vllm036` suite through `tools/run_v036_ci.py`. Validate the actual release in installed subprocesses, compare the
 workflow checkout with version.py and keep all existing JUnit and authorization
 checks. For channel INT8 indexer weights, exercise the actual Core reader for each
-entry point, including multimodal wrappers and draft loaders. Pair WK and its
+entry point, including multimodal wrappers and draft loaders. Detect the local
+BF16 destination and CT scheme at Core model creation. Never add reader
+class allowlists. Test an unregistered reader and preserve native handlers.
+Pair WK and its
 scale before child grouping. Use Core's mapper for rule lookup and leave the
 stream in checkpoint names. Cover both arrival orders, interleaved vision
 weights, native scale ownership, ignored projections and split reloads.
