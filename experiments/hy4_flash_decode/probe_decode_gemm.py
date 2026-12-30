@@ -98,22 +98,33 @@ def run(out, rows):
                     raise ValueError("Changed input failed")
                 stream.synchronize()
                 path = out / f"{label}_{m}.json"
-                with torch.profiler.profile(
-                    activities=[
-                        torch.profiler.ProfilerActivity.CPU,
-                        torch.profiler.ProfilerActivity.CUDA,
-                    ]
-                ) as prof:
-                    begin = torch.cuda.Event(enable_timing=True)
-                    end = torch.cuda.Event(enable_timing=True)
-                    begin.record()
-                    for _ in range(16):
-                        g.replay()
-                    end.record()
-                    end.synchronize()
-                prof.export_chrome_trace(str(path))
-                events = json.loads(path.read_text())["traceEvents"]
-                kernels = validate_trace(events)
+                # Preserve every incomplete trace. Require a full 16/16 sample
+                # from one profile, without combining separate captures.
+                for attempt in range(3):
+                    with torch.profiler.profile(
+                        activities=[
+                            torch.profiler.ProfilerActivity.CPU,
+                            torch.profiler.ProfilerActivity.CUDA,
+                        ]
+                    ) as prof:
+                        begin = torch.cuda.Event(enable_timing=True)
+                        end = torch.cuda.Event(enable_timing=True)
+                        begin.record()
+                        for _ in range(16):
+                            g.replay()
+                        end.record()
+                        end.synchronize()
+                    prof.export_chrome_trace(str(path))
+                    events = json.loads(path.read_text())["traceEvents"]
+                    try:
+                        kernels = validate_trace(events)
+                    except ValueError:
+                        path.rename(path.with_suffix(f".incomplete{attempt}.json"))
+                        if attempt == 2:
+                            raise
+                        torch.cuda.synchronize()
+                    else:
+                        break
                 print(
                     json.dumps(
                         {
