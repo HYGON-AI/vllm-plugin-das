@@ -11,10 +11,11 @@ import stage_ep8_index as index
 import stage_ep8_mask as mask
 import stage_ep8_score as score
 import stage_ep8_slots as slots
+import stage_ep8_vote as vote
 from ep8_variant import create
 from stage_d8_peer import change
 
-OPTIONS = ("chain", "score", "slots", "index", "mask", "draft", "fx", "events")
+OPTIONS = ("chain", "score", "slots", "index", "mask", "draft", "vote", "fx", "events")
 
 
 def backend_config(code):
@@ -89,6 +90,7 @@ def plan(base, features, core=None, widths=None):
         ("index", index),
         ("mask", mask),
         ("draft", draft),
+        ("vote", vote),
     ):
         if name in requested:
             extras = {} if name == "mask" else package.extensions()

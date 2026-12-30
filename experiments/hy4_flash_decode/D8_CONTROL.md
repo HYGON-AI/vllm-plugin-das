@@ -322,3 +322,9 @@ HIP_VISIBLE_DEVICES=8 python3 -Bu "$TOOLS/ep8_int8_tune.py" --model "$MODEL" --b
 1. 校验实测过的工具与库版本。先获取默认算法，再枚举全部解。候选需在独立进程重新读入对应的覆盖文件，实际编号和内核名称匹配。
 2. 用四个独立的 LightOp 进程按原始、候选、候选、原始的顺序，回放所有相关层的实际 INT8 权重和四组可复现的合成激活。每个进程有独立后端缓存。将只有 kernel 采样或形状匹配、未通过数值一致性验证的条目排除。
 3. 仅当输出摘要相同、内核名验证通过、两轮均快于原始组且平均改善高于 3.5% 时生成 qualified.csv。shortlist.csv 只用于回放。核对 guard.json 后才可在独立服务中对照 qualified.csv，仍需进行端到端精度检查和无 profiler 的延迟、吞吐复测。其他并发独立测 24、36 和 48 行，不从短桶小并发外推。
+
+### DP8 调度侧投票
+
+在共享内存 SUM 基础上增加 `vote` 候选。用一个 7 行 8 列的 CPU 数组传入本 rank 的数据。每次等待八个 rank 的 SUM 完成，再统一读取各列处理不等长请求、空闲 rank、图规格、草稿跳过和请求数。禁用实际同步或微批处理时走原流程。每一步独立分配，上一轮仍持有的视图保持有效。
+
+先运行 `python3 -B "$TOOLS/verify_ep8_vote.py" "$CORE/v1/worker/gpu/dp_utils.py"`。使用已核对版本的原始函数和模拟 SUM 比较 2,432 组结果及通信调用数。计时包含本地投票生成和解析，不包含真实进程等待。只在共享内存版本使用 `stage_ep8_mix.py sm98 vote1 vote`，要求 8 个进程全部有 EP8_VOTE_SUM 和 DP8_LOCAL_SUM_READY 记录。

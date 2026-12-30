@@ -38,6 +38,9 @@ def read_flags(trial, bucket):
     if chain not in ("0", "2048"):
         raise ValueError("Unexpected iHC variant")
     shared = env["HCU_HY4_FLASH_DP_METADATA_SHM"]
+    vote = env.get("HY4_EP8_CPU_VOTE", "0")
+    if vote not in ("0", "1") or (vote == "1" and shared != "1"):
+        raise ValueError("Vector voting requires the shared memory SUM")
     slots = env.get("HY4_EP8_SLOTS", "0")
     if slots not in ("0", "1"):
         raise ValueError("Wrong slot policy")
@@ -128,6 +131,7 @@ def read_flags(trial, bucket):
         "variant": variant,
         "fx": fx == "1",
         "act": act,
+        "vote": vote == "1",
         "draft32": draft == "32",
         "chain": chain == "2048",
         "score_cap": int(score_cap),
@@ -154,6 +158,8 @@ def check_text(text, info):
     def markers(name):
         return {int(r) for r in re.findall(r"\b" + name + r" +([0-9]+)\b", text)}
 
+    if markers("EP8_VOTE_SUM") != (ranks if info.get("vote") else set()):
+        raise ValueError("Incomplete CPU vote coverage")
     if markers("FLASH_D8_TIMER_ENABLED") != (ranks if info.get("events") else set()):
         raise ValueError("Mismatched stage instrumentation")
     captures = {
