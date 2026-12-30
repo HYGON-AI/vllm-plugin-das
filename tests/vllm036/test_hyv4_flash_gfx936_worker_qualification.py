@@ -20,6 +20,11 @@ def load_runner():
     return module
 
 
+def tp_moe(tp_size):
+    return SimpleNamespace(moe_backend='aiter', tp_size=tp_size,
+                           moe_parallel_config=SimpleNamespace(use_ep=False))
+
+
 def postload_prefix(device_supported=lambda _: True):
     tree = ast.parse((SOURCE / 'aiter_w4a8_moe.py').read_text(encoding='utf-8'))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef)
@@ -75,7 +80,7 @@ class WorkerQualificationTests(unittest.TestCase):
                     get_device_properties=lambda _: props))
                 self_obj = owner(_weights_processed=False, _prepared=None,
                                            _graph_admitted=True,
-                                           moe=SimpleNamespace(moe_backend='aiter', tp_size=tp))
+                                           moe=tp_moe(tp))
                 layer = SimpleNamespace(w13_weight_packed=SimpleNamespace(device='cuda:0'))
                 with patch.dict(sys.modules, {'torch': torch,
                         'hy4_worker_fixture': package,
@@ -96,7 +101,7 @@ class WorkerQualificationTests(unittest.TestCase):
         method, reached, owner = postload_prefix()
         self_obj = owner(_weights_processed=False, _prepared=None,
                                    _graph_admitted=False,
-                                   moe=SimpleNamespace(moe_backend='aiter', tp_size=8))
+                                   moe=tp_moe(8))
         layer = SimpleNamespace(w13_weight_packed=SimpleNamespace(device='cuda:0'))
         with patch.dict(sys.modules, {'torch': None}):
             with self.assertRaises(reached):

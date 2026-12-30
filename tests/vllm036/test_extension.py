@@ -49,6 +49,14 @@ def reset_activation(monkeypatch: pytest.MonkeyPatch):
         runtime_action=rms_provider._GATED_ACTION, error_type=extension.DasExtensionError))
 
 
+_MODEL_INSTALLERS = (
+    "hcu_vllm_das.offline_placement",
+    "hcu_vllm_das.deepseek_mtp_checkpoint",
+    "hcu_vllm_das.models.ling_csa.registration",
+    "hcu_vllm_das.quantization.mixed_projection",
+)
+
+
 def successful_importer(calls: list[str]):
     class RMSNorm:
         register_oot = staticmethod(lambda value: value)
@@ -137,8 +145,7 @@ def successful_importer(calls: list[str]):
         "hcu_vllm_das.gdn_decode": SimpleNamespace(
             install=lambda transaction: True, check_health=lambda: None,
         ),
-        "hcu_vllm_das.offline_placement": SimpleNamespace(install=lambda: True),
-        "hcu_vllm_das.deepseek_mtp_checkpoint": SimpleNamespace(install=lambda: True),
+        **{name: SimpleNamespace(install=lambda: True) for name in _MODEL_INSTALLERS},
         "hcu_vllm_das.qwen3_vl_tie_embeddings": SimpleNamespace(
             install=lambda: True, check_health=lambda: None,
         ),
@@ -257,7 +264,7 @@ assert not introduced, introduced
         "0.36.7+das.1",
     ),
 )
-def test_activation_accepts_the_vllm_033_release_line(
+def test_activation_accepts_the_vllm_036_release_line(
     monkeypatch: pytest.MonkeyPatch, version: str
 ) -> None:
     calls: list[str] = []
@@ -277,8 +284,7 @@ def test_activation_accepts_the_vllm_033_release_line(
         "hcu_vllm_das.gemma_rms_norm",
         "hcu_vllm_das.rms_norm_gated",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
-        "hcu_vllm_das.offline_placement",
-        "hcu_vllm_das.deepseek_mtp_checkpoint",
+        *_MODEL_INSTALLERS,
     ]
 
 
@@ -494,7 +500,7 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
 
     assert calls.count("hcu_vllm_das.rms_norm") == 1
     assert importer.int8_oracle.installs == 0
-    assert calls[:13] == [
+    activation = [
         "lightop.norm",
         "vllm.model_executor.layers.layernorm",
         "vllm.utils.torch_utils",
@@ -506,10 +512,10 @@ def test_repeated_and_concurrent_activation_registers_capability_once(
         "hcu_vllm_das.gemma_rms_norm",
         "hcu_vllm_das.rms_norm_gated",
         "hcu_vllm_das.qwen3_vl_tie_embeddings",
-        "hcu_vllm_das.offline_placement",
-        "hcu_vllm_das.deepseek_mtp_checkpoint",
+        *_MODEL_INSTALLERS,
     ]
-    assert set(calls[13:]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
+    assert calls[:len(activation)] == activation
+    assert set(calls[len(activation):]) == {"hcu_vllm_das.qwen3_vl_tie_embeddings"}
 
 
 @pytest.mark.parametrize("documentation", (
@@ -749,8 +755,7 @@ def test_disabled_rms_publishes_official_fallback_without_importing_vendor(
                      "hcu_vllm_das.gemma_rms_norm",
                      "hcu_vllm_das.rms_norm_gated",
                      "hcu_vllm_das.qwen3_vl_tie_embeddings",
-                     "hcu_vllm_das.offline_placement",
-                     "hcu_vllm_das.deepseek_mtp_checkpoint",
+                     *_MODEL_INSTALLERS,
                      "hcu_vllm_das.qwen3_vl_tie_embeddings"]
     assert extension._activated
 

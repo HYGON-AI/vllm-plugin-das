@@ -29,6 +29,10 @@ _QWEN = _GDN + "qwen_gdn_linear_attn"
 def test_dynamic_prefill_registers_replay_boundary(monkeypatch, module, entry):
     load_general_plugins()
     fn = import_module(module)
+    if module == "vllm.model_executor.models.bailing_moe_v3":
+        from tests.vllm036.ling_csa_utils import bind_ling
+
+        fn = bind_ling(monkeypatch, fn)
     for name in entry.split("."):
         fn = getattr(fn, name)
     # Stop before any model math. A missing boundary enters the real kernel
@@ -46,10 +50,12 @@ def test_dynamic_prefill_registers_replay_boundary(monkeypatch, module, entry):
 
 def test_bailing_kda_full_decode_keeps_graph(monkeypatch):
     load_general_plugins()
-    from vllm.model_executor.models.bailing_moe_v3 import BailingMoeV3KimiDeltaAttention
+    from tests.vllm036.ling_csa_utils import bind_ling
+
+    bound = bind_ling(monkeypatch, import_module("vllm.model_executor.models.bailing_moe_v3"))
 
     capture = SimpleNamespace(_capturing=True, add_eager=lambda _: pytest.fail("FULL split"))
     monkeypatch.setattr(BreakableCUDAGraphCapture, "current", lambda: capture)
     ctx = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL, attn_metadata=None)
     with override_forward_context(ctx):
-        BailingMoeV3KimiDeltaAttention._forward(object(), *([None] * 6))
+        bound.BailingMoeV3KimiDeltaAttention._forward(object(), *([None] * 6))
