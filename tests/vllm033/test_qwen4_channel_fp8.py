@@ -292,6 +292,103 @@ def _bf16_config():
     )
 
 
+_PLE_PREFIX = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+
+
+@pytest.fixture
+def bf16_ple_runtime(monkeypatch):
+    from hcu_vllm_das.qwen4 import ple
+
+    config = _bf16_config()
+    config.engram_config = SimpleNamespace(cpu_offload=False)
+    config.load_config = SimpleNamespace(load_format="safetensors")
+    monkeypatch.setattr(ple, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(provider, "_is_gfx938", lambda: True)
+    monkeypatch.setattr(provider, "optional_custom_ops_allowed", lambda: True)
+    return config
+
+
+def test_tp8_bf16_device_ple_ipc(monkeypatch, bf16_ple_runtime):
+    from vllm.model_executor.model_loader.weight_cache.protocol import check_ipc_quant_support
+    from vllm.model_executor.utils import weights_already_processed
+    from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEDeviceEmbedding
+
+    from hcu_vllm_das.qwen4 import ple
+    from hcu_vllm_das.strict_preload.host_weights import export_host_weights
+    from hcu_vllm_das.strict_preload.model import quant_layout
+
+    def make_layer(device):
+        layer = object.__new__(Qwen4ExpPLEDeviceEmbedding)
+        torch.nn.Module.__init__(layer)
+        layer.allocate_embedding_weight = lambda rows, width, dtype: torch.empty(
+            (rows, width), dtype=dtype, device=device,
+        )
+        layer.quant_method = method = ple.from_quant_config(None, _PLE_PREFIX)
+        assert type(method) is provider.Qwen4Bf16PleMethod
+        method.create_weights(layer, 4, [3], 4, 3, torch.bfloat16)
+        check_ipc_quant_support(layer)
+        return layer
+
+    with export_host_weights():
+        producer = make_layer("cpu")
+        producer.weight.detach().copy_(torch.arange(12).view(3, 4))
+        producer.quant_method.process_weights_after_loading(producer)
+    check_ipc_quant_support(producer)
+    bf16_ple_runtime.load_config.load_format = "ipc_cache"
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "get_default_device", lambda: torch.device("meta"))
+        consumer = make_layer("meta")
+    assert consumer.weight.is_meta
+    assert quant_layout(consumer) == quant_layout(producer)
+    assert set(quant_layout(producer)) == {"weight"}
+    consumer.weight = producer.weight
+    with weights_already_processed():
+        consumer.quant_method.process_weights_after_loading(consumer)
+    assert consumer.weight is producer.weight
+    assert torch.equal(consumer.weight, torch.arange(12, dtype=torch.bfloat16).view(3, 4))
+    assert not hasattr(consumer, "_uva_weight")
+
+
+@pytest.mark.parametrize("change", [
+    "disk", "ipc_non_meta", "disk_meta", "pinned", "unset", "tp4", "prefix", "fp8", "int8",
+])
+def test_tp8_bf16_device_ple_boundaries(monkeypatch, bf16_ple_runtime, change):
+    from contextlib import nullcontext
+
+    from vllm.model_executor.model_loader.weight_cache.protocol import (
+        UnsupportedQuantForIPCError, check_ipc_quant_support,
+    )
+
+    from hcu_vllm_das.qwen4 import ple
+    from hcu_vllm_das.strict_preload.host_weights import export_host_weights
+
+    config = bf16_ple_runtime
+    if change == "ipc_non_meta":
+        config.load_config.load_format = "ipc_cache"
+    elif change == "disk_meta":
+        monkeypatch.setattr(torch, "get_default_device", lambda: torch.device("meta"))
+    elif change in ("pinned", "unset"):
+        config.engram_config.cpu_offload = True if change == "pinned" else None
+    elif change == "tp4":
+        config.parallel_config.tensor_parallel_size = 4
+    prefix = "model.ngram_embedding" if change == "prefix" else _PLE_PREFIX
+    dtype = {"fp8": "fp8_e4m3", "int8": "int8"}.get(change)
+    ordinary = change in ("disk", "ipc_non_meta", "disk_meta")
+    with nullcontext() if ordinary else export_host_weights():
+        method = ple.from_quant_config(None, prefix, dtype)
+    if change == "fp8":
+        assert type(method) is ple.Qwen4ExpPLEFp8EmbeddingMethod
+    elif change == "int8":
+        assert type(method) is ple.Qwen4ExpPLEPerRowEmbeddingMethod
+        assert method.storage_dtype is torch.int8
+    else:
+        assert type(method) is ple.Qwen4ExpPLEUnquantizedEmbeddingMethod
+        layer = torch.nn.Module()
+        layer.quant_method = method
+        with pytest.raises(UnsupportedQuantForIPCError):
+            check_ipc_quant_support(layer)
+
+
 @pytest.mark.parametrize("change", [
     "tp4", "ep", "dp", "other_model", "quantized", "auto", "fp16", "width", "arch", "off",
 ])

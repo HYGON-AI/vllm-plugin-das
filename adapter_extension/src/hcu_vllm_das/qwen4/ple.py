@@ -228,6 +228,31 @@ def _compressed_tensors_embedding_method(
     return None
 
 
+def _unquantized_ple_method(prefix: str) -> Qwen4ExpPLEEmbeddingMethod:
+    """Use the native BF16 device layout on both sides of Flash Next TP8 IPC."""
+    runtime = get_current_vllm_config_or_none()
+    if (
+        prefix.endswith(".ple.ple_embedding.ngram_embedding")
+        and getattr(getattr(runtime, "engram_config", None), "cpu_offload", None) is False
+    ):
+        from ..strict_preload.host_weights import is_exporting_host_weights
+
+        if is_exporting_host_weights() or (
+            getattr(getattr(runtime, "load_config", None), "load_format", None) == "ipc_cache"
+            and torch.get_default_device().type == "meta"
+        ):
+            from ..quantization.qwen4_channel_fp8 import (
+                Qwen4Bf16PleMethod,
+                local_bf16_config,
+            )
+
+            # Reuse the exact TP8 admission rule. Never mark Core's unquantized
+            # method IPC-safe globally, or opt ordinary disk loads into IPC.
+            if local_bf16_config(runtime) is not runtime:
+                return Qwen4Bf16PleMethod()
+    return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+
+
 def from_quant_config(
     quant_config: QuantizationConfig | None,
     prefix: str,
@@ -289,7 +314,7 @@ def from_quant_config(
             f"got {embedding_dtype!r}"
         )
     if quant_config is None:
-        return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+        return _unquantized_ple_method(prefix)
     get_embedding_method = getattr(quant_config, "get_embedding_method", None)
     custom_method = (
         get_embedding_method(prefix, Qwen4ExpPLEEmbeddingMethod)
