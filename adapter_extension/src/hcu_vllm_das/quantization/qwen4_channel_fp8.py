@@ -417,11 +417,15 @@ def local_bf16_config(config):
     """Select the exact Flash Next BF16 profile for the target and MTP blocks."""
     model, parallel = config.model_config, config.parallel_config
     text = model.hf_text_config
+    # Core selects the LoRA backend and folds PCP into the MoE shard count.
+    # Leave both paths untouched before choosing a local expert or PLE method.
     if not (
         config.quant_config is None and model.quantization is None
+        and getattr(config, "lora_config", None) is None
         and config.kernel_config.moe_backend == "aiter"
         and model.dtype == torch.bfloat16
         and parallel.tensor_parallel_size == 8
+        and getattr(parallel, "prefill_context_parallel_size", 1) == 1
         and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
         and not parallel.enable_expert_parallel and not parallel.enable_eplb
         and getattr(text, "model_type", None) in ("qwen4_exp_text", "qwen4_exp_mtp")

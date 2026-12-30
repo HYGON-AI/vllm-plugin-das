@@ -364,6 +364,7 @@ def test_tp8_bf16_device_ple_ipc(monkeypatch, bf16_ple_runtime):
 
 @pytest.mark.parametrize("change", [
     "disk", "ipc_non_meta", "disk_meta", "pinned", "unset", "tp4", "prefix", "fp8", "int8",
+    "lora", "pcp2",
 ])
 def test_tp8_bf16_device_ple_boundaries(monkeypatch, bf16_ple_runtime, change):
     from contextlib import nullcontext
@@ -384,6 +385,10 @@ def test_tp8_bf16_device_ple_boundaries(monkeypatch, bf16_ple_runtime, change):
         config.engram_config.cpu_offload = True if change == "pinned" else None
     elif change == "tp4":
         config.parallel_config.tensor_parallel_size = 4
+    elif change == "lora":
+        config.lora_config = object()
+    elif change == "pcp2":
+        config.parallel_config.prefill_context_parallel_size = 2
     prefix = "model.ngram_embedding" if change == "prefix" else _PLE_PREFIX
     dtype = {"fp8": "fp8_e4m3", "int8": "int8"}.get(change)
     ordinary = change in ("disk", "ipc_non_meta", "disk_meta")
@@ -404,7 +409,7 @@ def test_tp8_bf16_device_ple_boundaries(monkeypatch, bf16_ple_runtime, change):
 
 @pytest.mark.parametrize("change", [
     "tp4", "ep", "dp", "other_model", "quantized", "auto", "fp16", "width", "arch", "off",
-    "missing_shared_width",
+    "missing_shared_width", "lora", "pcp2",
 ])
 def test_bf16_other_profiles_keep_core_config(monkeypatch, change):
     config = _bf16_config()
@@ -416,6 +421,10 @@ def test_bf16_other_profiles_keep_core_config(monkeypatch, change):
         config.parallel_config.enable_expert_parallel = True
     elif change == "dp":
         config.parallel_config.data_parallel_size = 2
+    elif change == "lora":
+        config.lora_config = object()
+    elif change == "pcp2":
+        config.parallel_config.prefill_context_parallel_size = 2
     elif change == "other_model":
         config.model_config.hf_text_config.model_type = "qwen3_next"
     elif change == "quantized":
@@ -431,18 +440,11 @@ def test_bf16_other_profiles_keep_core_config(monkeypatch, change):
     assert provider.local_bf16_config(config) is config
 
 
-@pytest.mark.parametrize(
-    "tp,channel_fp8", [(2, False), (2, True), (4, False), (4, True), (8, False)],
-)
-def test_core_constructs_plugin_expert_kernel(monkeypatch, channel_fp8, tp):
+def _core_moe(tp, *, lora=False):
     from vllm.model_executor.layers.fused_moe.config import (
         FusedMoEConfig,
         FusedMoEParallelConfig,
-        FusedMoEQuantConfig,
         RoutingMethodType,
-    )
-    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
-        make_unquantized_moe_kernel,
     )
 
     parallel = FusedMoEParallelConfig(
@@ -450,14 +452,55 @@ def test_core_constructs_plugin_expert_kernel(monkeypatch, channel_fp8, tp):
         tp_rank=0, pcp_rank=0, dp_rank=0, ep_rank=0, use_ep=False,
         all2all_backend="allgather_reducescatter", enable_eplb=False,
     )
-    moe = FusedMoEConfig(
+    return FusedMoEConfig(
         num_experts=512, experts_per_token=10, hidden_dim=2560, intermediate_size=640,
         num_local_experts=512, num_logical_experts=512, in_dtype=torch.bfloat16,
         activation=provider.MoEActivation.SILU, device="cpu",
         routing_method=RoutingMethodType.RenormalizeNaive,
-        moe_parallel_config=parallel, moe_backend="aiter",
+        moe_parallel_config=parallel, moe_backend="aiter", is_lora_enabled=lora,
     )
+
+
+def test_tp8_lora_builds_core_triton_experts(monkeypatch):
+    from vllm.config import LoRAConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+
+    monkeypatch.setattr(provider, "_is_gfx938", lambda: True)
+    monkeypatch.setattr(provider, "optional_custom_ops_allowed", lambda: True)
+    config = _bf16_config()
+    config.lora_config = LoRAConfig()
+    local = provider.local_bf16_config(config)
+    moe = _core_moe(8, lora=local.lora_config is not None)
+    assert moe.intermediate_size_per_partition == 80
+    manager = ExpertMapManager(
+        max_num_batched_tokens=1, top_k=moe.experts_per_token, global_num_experts=moe.num_experts,
+        num_redundant_experts=0, num_expert_group=None, moe_parallel_config=moe.moe_parallel_config,
+        placement_strategy="linear", enable_eplb=False,
+    )
+    with set_current_vllm_config(VllmConfig()), torch.device("meta"):
+        layer = provider.RoutedExperts(
+            layer_name="model.layers.0.mlp.experts", params_dtype=torch.bfloat16,
+            moe_config=moe, quant_config=local.quant_config, expert_map_manager=manager,
+        )
+    assert local is config and local.quant_config is None
+    # Core may dispatch to the Adapter's registered unquantized subclass.
+    assert isinstance(layer.quant_method, provider.UnquantizedFusedMoEMethod)
+    assert not isinstance(layer.quant_method, provider.Qwen4MtpBf16Method)
+    assert layer.quant_method.unquantized_backend == provider.UnquantizedMoeBackend.TRITON
+
+
+@pytest.mark.parametrize(
+    "tp,channel_fp8", [(2, False), (2, True), (4, False), (4, True), (8, False)],
+)
+def test_core_constructs_plugin_expert_kernel(monkeypatch, channel_fp8, tp):
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+        make_unquantized_moe_kernel,
+    )
+
+    moe = _core_moe(tp)
     if tp == 8:
+        assert moe.intermediate_size_per_partition == 80
         monkeypatch.setattr(provider, "_is_gfx938", lambda: True)
         monkeypatch.setattr(provider, "optional_custom_ops_allowed", lambda: True)
         from vllm.config import VllmConfig, set_current_vllm_config
