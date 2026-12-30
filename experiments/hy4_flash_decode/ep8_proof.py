@@ -36,6 +36,9 @@ def read_flags(trial, bucket):
     if chain not in ("0", "2048"):
         raise ValueError("Unexpected iHC variant")
     shared = env["HCU_HY4_FLASH_DP_METADATA_SHM"]
+    slots = env.get("HY4_EP8_SLOTS", "0")
+    if slots not in ("0", "1"):
+        raise ValueError("Wrong slot policy")
     score_cap = env.get("HY4_EP8_SCORE_CAP", "0")
     if score_cap != "0" and (
         bucket != "256k" or score_cap != "131072" or shared != "1"
@@ -92,6 +95,7 @@ def read_flags(trial, bucket):
         "variant": variant,
         "chain": chain == "2048",
         "score_cap": int(score_cap),
+        "slots": slots == "1",
         "profiled": profiled,
         "events": stages == "1",
         "diagnostic_only": profiled or stages == "1" or mode == "count",
@@ -120,6 +124,18 @@ def check_text(text, info):
             raise ValueError("Unconfirmed iHC paths or graph sizes")
     elif owners or captures:
         raise ValueError("Unexpected iHC fusion flags")
+    private = {
+        (int(p), int(m), int(k))
+        for p, m, k in re.findall(r"EP8_OWNED_SLOTS +(\d+) +(\d+) +(\d+)\b", text)
+    }
+    if info.get("slots"):
+        pids = {p for p, _, _ in private}
+        if len(pids) != 8 or private != {
+            (p, m, k) for p in pids for m in ROWS for k in (512, 2048)
+        }:
+            raise ValueError("Missing EP8 direct slot captures")
+    elif private:
+        raise ValueError("Unexpected direct slot conversion")
     guards = {int(r) for r in re.findall(r"EP8_SCORE_GUARD +(\d+) +131072\b", text)}
     if info.get("score_cap"):
         captured = [

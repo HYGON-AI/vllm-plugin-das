@@ -252,3 +252,9 @@ python3 -B "$TOOLS/ep8_calibrate.py" --trial "$RUN/trial.json" --kit "$KIT" --da
 仅用于 256K 桶。执行 `python3 -B "$TOOLS/stage_ep8_score.py" sm98` 生成 bs98，lr98 生成 bl98。保留服务最大长度 262144 和 KV 布局。仅当本步所有活动请求的最大序列长度加 6 个查询位都不超过 131072，才允许使用打分宽度为 32768 的完整图。任意 rank 不满足时，通过已有的 DP 同步协议共同回到原来的动态图外路径。不要在该试验上开启微批次、启用多个图长度分组或用于 1M。
 
 启动前，使用单张空闲卡，令 `PYTHONPATH` 指向 bs98，执行 `python3 -B "$TOOLS/verify_ep8_score.py" "$OUT" --src "$PWD/bs98"`。脚本分别捕获 65536 与 32768 列的图，核对所有 2048 个输出位置、因果边界、无效行、并列值和随机页表。检查 6 至 48 行每种规格，所有输出须逐项一致。宽度变化不代表有效 KV 读取量同比变化，计时另用端到端 200 请求对照。
+
+### 在 FlashMLA 的输入缓冲区直接生成物理位置
+
+用 `python3 -B "$TOOLS/stage_ep8_slots.py" sm98` 生成 ps98，lr98 生成 pl98。仅处理独占索引组的完整 Decode 图，保持生产者事件等待。滑窗 H64 映射前 512 列，压缩注意力 H32 保留 2048 列。遇到预填充、共享索引组、DCP、HiSparse、LSE、非标准布局或未匹配的查询头数，继续使用框架原路径。禁止把共享的逻辑索引原位传给可能重排输入的 FlashMLA。
+
+运行 `TRITON_INTERPRET=1 python3 -B -m unittest test_ep8_slots` 比较 CPU 参考结果。在单张空闲 gfx938 上设置 PYTHONPATH 指向 ps98，再执行 `python3 -B "$TOOLS/verify_ep8_slots.py" --src "$PWD/ps98" --out "$OUT"`。逐项对照本机 vLLM 的转换结果和逻辑输入，完成 48 组图回放检查。这里的微测不覆盖跨流等待和后继 FlashMLA。启动后以 8 个进程、每种图尺寸和两种宽度的命中记录作为启用依据，最终用单独的无采集服务核对性能和输出。
