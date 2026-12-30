@@ -13,6 +13,73 @@ against the declared release. Never derive a trusted checkout from PR code,
 the Plugin build suffix, a moving tag or an unrelated image. Upgrade the
 reviewed metadata and test inventory together.
 
+## Preserve multimodal serving by default
+
+Check the checkpoint, processor and Core for supported modalities. Keep the
+upstream multimodal entry point in examples, CI and full-model runs across
+TP, DP and EP combinations. Do not add `--language-model-only` or set all
+media limits to zero to fit memory or bypass a startup failure. Reserve
+text-only overrides for an explicit user request, a control or a diagnostic.
+Document the reason and the limitation separately.
+On the same default graph service, send text and actual supported media
+requests separately. For image inputs check that the answer matches the
+image. Record commands and results by modality in the PR. Mark blocked or
+untested cases explicitly. Text accuracy alone cannot validate media inputs.
+
+## Check shared attention boundaries before adding a model workaround
+
+Trace variable-length prefill from the registered op to the installed kernel.
+Device reads such as `.tolist()`, `.item()` or a CPU copy need review when
+they depend on current request lengths. Check whether Core already computes
+metadata outside capture or protects the in-place op. Reuse its split point
+when available. Never wrap a fresh-output helper, disable graphs globally or
+change a shared FLA primitive just to handle one model.
+For breakable graphs, test the effective entry point in
+`tests/vllm036/test_breakable_attention_cpu.py`. Extend the table when
+introducing a new dynamic prefill path. Verify PIECEWISE records the
+callback and FULL decode stays captured. Replay with different sequence
+lengths on HCU and verify results change. Check real prefill and decode
+dispatch separately before claiming end-to-end coverage.
+
+## Hybrid sparse attention backports
+
+Prefer Core's FULL_AND_PIECEWISE default with no forced compilation flags.
+For Bailing V3 follow upstream #75175 for breakable capture. Preserve explicit
+opt-outs and exercise both full decode and piecewise prefill on real requests.
+Use FULL_DECODE_ONLY only as a separate diagnostic or documented fallback.
+Check the resolved mode and per-worker dispatch before declaring success.
+
+For hybrid indexers, register the in-place break before choosing a kernel
+from dummy batch metadata. A decode-shaped PIECEWISE capture may replay a
+prefill in the same padded bucket. Verify two consecutive distinct prompts
+in that bucket and changing live metadata, then verify FULL decode separately.
+Do not infer replay correctness from capture success or a single response.
+
+Inspect the installed Core and the checkpoint's actual schedule, tensor index
+and quantization groups first. For Ling 3.3 use upstream #77379 as the CSA
+reference. Keep Core's existing Bailing V3 KDA, MoE and multimodal paths.
+Use Core's sparse MLA provider and per-model index storage. Do not substitute
+QSA scoring for Ling's learned pooling. Check incomplete tails, equal scores,
+padding, strided rotary positions and split projection pairs. Include negative
+spatial positions and strided 3-D Q/K head slices for Bailing M-RoPE. Compare
+both adjacent and NeoX layouts to Core's signed native rotation. Flattening
+to fit a generic 2-D kernel alone cannot preserve spatial semantics. Exercise the
+portable tests and the HCU selector on both device tiers. Use device-side
+visible lengths for captured selection. Replay short and long rows in the
+same graph across the dense boundary and test million-token capacity.
+Never sort the full capacity for a short request.
+
+Resolve packed CT members with Core rules before grouping adjacent compatible
+projections. Preserve explicit packed overrides, ignored members, channel
+scales, TP shard order and replicated projections. Test the real loader,
+including partial reloads. Leave homogeneous modules with Core. Disable via
+`VLLM_HCU_USE_CUSTOM_OPS=0` and retire the backport once Core provides it.
+
+Verify the target independently before enabling a separate DSpark draft.
+Keep `ling3` reasoning and tools. Confirm the actual language-layer backend,
+graph dispatch, long sparse requests, and HumanEval for the installed model.
+Do not infer W4A8 support from an FP8 recipe or from a passing config probe.
+
 ## Avoid redundant setup
 
 Check upstream defaults, installed packages and existing CI steps first.
@@ -122,8 +189,8 @@ Run FP8 weights on gfx938 only in the current hardware pool.
 #### Packed channel W4A8
 
 Resolve Core targets and ignores for every projection before considering
-aliases or selecting a backend. Keep `auto`, explicit `deep_gemm`, EP and
-offload on their existing paths. For eligible resident BF16 pure TP on
+aliases or selecting a backend. Keep `auto`, explicit `deep_gemm`, DP+EP and
+offload on their existing paths. For eligible resident BF16 TP and TP+EP on
 the Adapter's `AITER_MOE_ARCHES`, route `--moe-backend aiter` through
 `channel_moe_method` and `supports_packed_tp` before expanding INT4 to INT8.
 `VLLM_HCU_USE_CUSTOM_OPS=0` disables this optimization. No extra opt-in is
@@ -148,7 +215,31 @@ python -m pytest -q tests/vllm036/test_channel_w4a8.py tests/vllm036/test_ct_ait
 
 On one idle HCU with the paired packages installed, run
 `HCU_VLLM036_AITER_INT8_LIVE=1 python -m pytest -q tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py`.
-The flag is test-only. This exercises synthetic TP2, TP4 and TP8 rank 1 on a single HCU.
+The flag is test-only. This exercises synthetic TP2, TP4, TP8 and TP8+EP rank 1
+on a single HCU. Include a partial prefill and the scheduler maximum. A
+positive config lookup alone cannot confirm the installed MOE_C binary
+accepts a GEMM mode. Only retry its explicit synchronous GEMM1 prefill
+mode rejection outside capture, on smaller token slices with the same
+weights, routing and scales. Propagate all other errors. Verify against
+independent CT output. With eight idle cards, also run
+`HCU_VLLM036_AITER_INT8_LIVE=1 torchrun --standalone --nproc-per-node=8 tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py ep8-dist`.
+For Ling W4A8 use `-tp 8 --enable-expert-parallel --moe-backend aiter`.
+For uniform TP+EP, query local expert count and full intermediate width,
+validate Core's linear map and pass global IDs with that map to local AITER.
+Keep Core's single reduction. For channel INT8, check dtype, layout, local
+weight sizes, ranks, uniform ownership, maps and reduction semantics. Use the
+local AITER lookup with actual M, local E, widths and top-k. Keep model names,
+sample widths, routing labels, measured EP degrees and clamp values in tests.
+A compatible new checkpoint must work without editing a dispatch table.
+Use Core's resolved activation config (quantization override first). Preserve
+the limit, including zero. Only select a clamp-capable raw plan for clamped
+SiLU. Fail before launch if unavailable. Never substitute unclamped output.
+On ordinary EP use the local automatic plan first. Keep any borrowed tuning
+entry or known numerical exclusion isolated, documented and regression-tested.
+Do not extend one to a new shape without device evidence. Validate an unseen
+shard with and without a limit, remote expert IDs and changed-route replay.
+Test SiLU and clamped SwiGLU layers. Report
+single-rank, collective and actual service results separately.
 Check Core slicing, the layout-specific scale, actual config, shuffle count
 and kernel calls, and changed-input graph replay. Keep explicit restrictions
 only for a documented ABI such as clamp semantics, IPC raw weights or tiled
@@ -488,8 +579,8 @@ tool parsers. Verify that Core owns both registry entries. Restrict HCU
 sparse attention to the Flash decoder under the custom-op switch. Check
 duplicate and undeclared draft tensors and missing target weights.
 Run `python -P tests/vllm036/test_hy41_flash.py 1 "$MODEL"` against an
-installed wheel and a local Flash VL checkpoint. Confirm that Core resolves
-the VL class with `--language-model-only`, then compare all three text M-RoPE
+installed wheel and a local Flash VL checkpoint. For the text-only M-RoPE
+control, confirm that Core resolves the VL class with `--language-model-only`, then compare all three text M-RoPE
 axes with Core, including signed PD offsets. Keep media requests, standard
 HY4, token transport and position staging with Core. The reported byte
 counts measure CPU position storage only.
@@ -723,12 +814,21 @@ Verify the approved image digest and the authorization result separately.
 Changing the default branch requires administrator access. An existing label
 does not replay its event or authorize later commits from an untrusted author.
 
+For a red confirmation, check the child run and its trusted main SHA first.
+Distinguish parent queue handoff, image resolution and actual device failures.
+Use the job-scoped GitHub token for API reads. Never print it or relay child
+logs to the coordinator. Reproduce queue handoff with both the parent run and
+confirmation job initially queued. A passing fork test still requires a
+trusted main rerun after merge.
+
 Keep fork code out of the trusted PR workflow. Select files through the
 paginated PR API on the frozen main revision. Check both paths of a rename.
 Only the authorized dispatcher can write Actions. It must dispatch main with
 the validated PR number and exact head, and use the run ID in the response.
 Bind the child to that active parent confirmation job before any PR checkout.
-Allow up to 15 minutes on a monotonic clock for a queued confirmation to start.
+Use one 15-minute monotonic deadline for both the parent run and its
+confirmation job to leave the queue. Recheck parent identity on every poll.
+A queued parent never grants access even if its job list is stale.
 Only an exact, running confirmation authorizes the child. Reject cancellation,
 identity changes and expiration. Recheck the live PR and base after the wait.
 Use the same bounded GET policy in the dispatcher and child resolver. On
@@ -1023,6 +1123,25 @@ test or an HT-only run cannot qualify this pair.
 When extending a local INT8 MoE profile, qualify the exact geometry, dtype and
 device. Prefer a local vendor match. Require numerical comparisons on every
 rank and a negative fallback case before reusing a global profile.
+Qualification tables apply only after local selection. Never use a measured
+shape to disable automatic TP layout selection. Distinguish a true vendor
+miss from a returned plan incompatible with resident weights. Test an
+automatic hit, a true miss and an incompatible hit on the same geometry.
+For local channelwise W8A8 TP, validate the automatic M=1 MOE_C layout
+and capture grid before shuffling. Leave mixed grids raw. Reuse the resident
+plan for the whole batch only when AITER chooses both GEMM tiles from the
+live row count internally. Recheck this contract when upgrading AITER.
+Avoid per-forward provider lookups, splitting rows or raw fallback with
+packed weights. Verify changed inputs, unsampled prefill sizes and reload
+against a reference on each available architecture. Do not generalize this
+contract to ASM, Triton, EP or other quantization formats without evidence.
+For M-dependent dispatch, share provider queries across layers using bounded
+caches keyed by process, device, provider, geometry, dtype and explicit policy.
+Compare cold, repeated and eviction-heavy workloads through the same API.
+Keep routing tensors, weights, execution errors and graph state out of caches.
+Keep numerical safety guards until changed-input replay and reference
+comparisons pass on the affected configuration.
+
 
 For Step-5, keep Core's text, VL and MTP registration. Check the exact
 checkpoint tensor index, packed expert ranges, ignored BF16 layers and INT8
@@ -1213,7 +1332,28 @@ Adapter L1 matrix. Do not infer model dispatch or latency from a kernel check.
 Build `adapter_extension/`. Pin Core to `770a0d5eab903ce8c34f7fd24334cb190dabae94`.
 Run the current `tests/vllm036` suite through `tools/run_v036_ci.py`. Validate the actual release in installed subprocesses, compare the
 workflow checkout with version.py and keep all existing JUnit and authorization
-checks. The 0.36 image has its own digest variable `HCU_CI_IMAGE_V036`.
+checks. For channel INT8 indexer weights, exercise the actual Core reader for each
+entry point, including multimodal wrappers and draft loaders. Detect the local
+BF16 destination and CT scheme at Core model creation. Never add reader
+class allowlists. Test an unregistered reader and preserve native handlers.
+Pair WK and its
+scale before child grouping. Use Core's mapper for rule lookup and leave the
+stream in checkpoint names. Cover both arrival orders, interleaved vision
+weights, native scale ownership, ignored projections and split reloads.
+Verify W4A8 and W8A8 checkpoints independently with real tensors. Keep the
+packed KV layout decision in Adapter and record whole-model results separately.
+
+For every upgrade, derive the full three-part release from trusted Core
+metadata and check it against the release test map. Keep the approved Daily
+and release repositories in that map and compare the Daily path with Adapter
+`ci/line_card.json`. Read the registry from `HARBOR_SITE`. Never hardcode a tag,
+date, digest or version-specific override key in the workflow. Test a different
+release and repository before merging. A trusted manual candidate takes priority
+over the release-specific digest override. When both are absent, resolve the
+versioned Daily tag once per run on the internal image builder. Require the
+same immutable digest on both devices. Do not check out PR code or expose
+credentials during lookup. Fail on malformed overrides or a failed lookup.
+Record the digest as run evidence only. Repeat resolution on the next run.
 Report source checks, independent wheel runs and hosted HCU jobs separately. Check that the
 default branch contains the PR workflow and that a reviewed image digest is available before
 counting hosted coverage. A missing or skipped device job provides no hardware evidence.
@@ -1458,8 +1598,8 @@ of native execution. Retain failed component evidence alongside model results.
 
 ## DeepSeek-V4-Flash Channel INT8
 
-The BW1000 candidate adds genuine gfx936 admission to the same exact
-EP8/top6/clamp10 profile. Retain the explicit clamped Triton plan and fail
+The gfx936 baseline covers EP8/top6/clamp10. Treat these dimensions as a
+regression case. Retain the explicit clamped Triton plan and fail
 before native launch if that plan is unavailable; do not use an unclamped
 fallback. `tests/vllm036/gfx936/test_deepseek_v4_int8_bw1000_hcu.py` exercises the
 same six local EP cases and eighteen changing-route Graph replays as gfx938.

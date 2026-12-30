@@ -16,6 +16,7 @@ from ...moe.aiter_fp8 import shared_plan
 from ...moe.aiter_w4a8 import (
     MissingShape as _MissingShape,
     ct_to_aiter_packed,
+    execute_w4a8,
     resolve_w4a8 as _w4a8_config,
     vendor_api as _vendor_api,
 )
@@ -143,6 +144,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
     _supports_ep = True
     _use_packed_routes = False
     _expert_parallel = False
+    _tiled_ep = True
     _allow_raw_triton = False
 
     @staticmethod
@@ -187,7 +189,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         self._raw_offload = _validate_aiter_w4a8_weight_residency(
             get_current_vllm_config()
         )
-        self._expert_parallel = self.moe.moe_parallel_config.use_ep
+        self._expert_parallel = self._tiled_ep and self.moe.moe_parallel_config.use_ep
         if self._expert_parallel and self._raw_offload:
             raise NotImplementedError('Flash W4A8 EP requires resident expert weights')
         return super().create_weights(layer, *args, **kwargs)
@@ -208,14 +210,15 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             raise NotImplementedError('Unsupported device for the selected AITER W4A8 method')
         if self._graph_admitted:
             self._check_graph_worker(layer.w13_weight_packed.device)
-        if self._expert_parallel:
+        if self.moe.moe_parallel_config.use_ep:
             # The AITER sorter consumes global IDs and a canonical -1/local
             # map. Reject 0/1 masks and shuffled ownership before capture.
             mapping = layer.expert_map
-            start = self.moe.ep_rank * 128
-            expected = torch.full((512,), -1, dtype=torch.int32,
+            local = layer.w13_weight_packed.shape[0]
+            start = self.moe.ep_rank * local
+            expected = torch.full((self.moe.num_logical_experts,), -1, dtype=torch.int32,
                                   device=layer.w13_weight_packed.device)
-            expected[start:start + 128] = torch.arange(128, device=expected.device)
+            expected[start:start + local] = torch.arange(local, device=expected.device)
             if (mapping is None or mapping.dtype != torch.int32
                     or mapping.device != expected.device or not mapping.is_contiguous()
                     or not torch.equal(mapping, expected)):
@@ -231,6 +234,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         if not 0 < self.moe.experts_per_token <= experts:
             raise ValueError('AITER W4A8 requires 0 < topk <= number of experts')
         self._api, self._experts = api, experts
+        self._rejected_prefill_modes = set()
         self._triton_fallback = False
         if raw_offload:
             ok, _ = api.config(
@@ -480,7 +484,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         # Plan GEMMs with local E=128, but validate routes in the global
         # domain so remote experts and Graph padding remain distinguishable.
         experts = layer.w13_weight_packed.shape[0]
-        if self._expert_parallel:
+        if self.moe.moe_parallel_config.use_ep:
             experts = self.moe.num_logical_experts
         values, weights, ids, active = self._prepare_routes(
             x, topk_weights, topk_ids, experts,
@@ -529,9 +533,12 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
                     result.add_(partial)
             result = result.to(x.dtype)
         else:
-            result = self._api.execute(
-                values, *native_weights, weights, ids,
-                moe_config=self._config_for_tokens(x.shape[0]), activation='silu',
+            routes = {}
+            if self.moe.moe_parallel_config.use_ep:
+                routes = dict(global_num_experts=experts, expert_map=layer.expert_map)
+            result = execute_w4a8(
+                self._api.execute, self._config_for_tokens, self._rejected_prefill_modes,
+                values, *native_weights, weights, ids, **routes, activation='silu',
                 w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
                 use_weight_shuffle=self._prepared.layout != 'triton_w4a8',
                 output_dtype=torch.bfloat16, gemm1_limit=self._limit,

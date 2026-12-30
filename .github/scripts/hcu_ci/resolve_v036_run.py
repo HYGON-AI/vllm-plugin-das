@@ -16,7 +16,8 @@ SPEC = importlib.util.spec_from_file_location(
 )
 AUTH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(AUTH)
-VERSION, UPSTREAM_SHA = runpy.run_path(str(Path(__file__).with_name("vllm_target.py")))["read_target"]()
+TARGET = runpy.run_path(str(Path(__file__).with_name("vllm_target.py")))
+VERSION, UPSTREAM_SHA = TARGET["read_target"]()
 
 
 def sha(value):
@@ -44,8 +45,19 @@ def check_dispatch(environment, github, parent, number, head):
     while time.monotonic() < deadline:
         run = AUTH.read_with_retry(github, path, deadline=deadline)
         if (run.get("event") != "pull_request_target" or run.get("path") != WORKFLOW
-                or run.get("status") != "in_progress" or str(run.get("id")) != parent):
+                or str(run.get("id")) != parent or run.get("conclusion") is not None):
             raise AUTH.AuthorizationError("invalid or inactive authorization run")
+        # The child may be scheduled before the parent confirmation job.
+        # A queued run can only be polled, never used to grant access.
+        status = run.get("status")
+        if status in ("queued", "waiting", "pending", "requested"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(10, remaining))
+            continue
+        if status != "in_progress":
+            raise AUTH.AuthorizationError("inactive authorization run")
         jobs = AUTH.read_with_retry(
             github, path + "/jobs?filter=latest&per_page=100", deadline=deadline
         )["jobs"]
@@ -130,6 +142,23 @@ def resolve(event, environment, github):
     return result
 
 
+def image_policy(release, path=None):
+    """Read only the release policy in the trusted checkout, never the PR tree."""
+    path = path or TARGET["release_map"](release)
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if config["release"] != release:
+        raise AUTH.AuthorizationError("image policy and Core release differ")
+    suffix = TARGET["release_key"](release).upper()
+    values = {"image_variable": "HCU_CI_IMAGE_" + suffix,
+              "runner_variable": "HCU_CI_RUNNER_MODE_" + suffix}
+    for role in ("daily", "release"):
+        repo = config["image_repositories"][role]
+        if not re.fullmatch(r"(?:[a-z0-9][a-z0-9_.-]*/)+vllm", repo):
+            raise AUTH.AuthorizationError("invalid vLLM image repository")
+        values[role + "_repository"] = repo
+    return values
+
+
 def main():
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
@@ -138,6 +167,7 @@ def main():
                                      os.environ["GITHUB_TOKEN"])
         output = resolve(event, os.environ, github)
         output["upstream_sha"] = UPSTREAM_SHA
+        output.update(image_policy(output["release"]))
         AUTH._write_outputs(output)
         print(json.dumps(output, sort_keys=True))
     except (AUTH.AuthorizationError, KeyError, OSError, ValueError, TypeError) as exc:

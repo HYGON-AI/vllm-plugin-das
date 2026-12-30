@@ -199,3 +199,31 @@ def test_tp1_plan_declines_unresolved_or_non_cuda_tensor_device(monkeypatch,devi
     lookups,native,_,_,_=setup(monkeypatch)
     assert provider.apply_aiter_int8_moe(**args) == 'fallback'
     assert len(lookups) == 1 and not native
+
+
+@pytest.mark.parametrize("local", ["miss", "triton", "shuffled", "wrong_dtype"])
+def test_automatic_tp1_borrows_only_after_real_miss(monkeypatch, local):
+    from hcu_vllm_das.moe.int8_moec import _Layout
+
+    args = inputs()
+    args["asm_only"] = False
+    dtype = torch.bfloat16
+    plan = None if local == "miss" else config(
+        solution_type="moe_c" if local == "shuffled" else "triton",
+        need_shuffle=local == "shuffled", quant_type="int8_w8a8",
+        dtype=torch.float16 if local == "wrong_dtype" else dtype,
+    )
+    lookups, native, fallback, _, donor = setup(monkeypatch, local=plan)
+    api = provider._load_aiter_api()
+    args["tp_layout"] = _Layout(
+        os.getpid(), 0, api.get_config, (128, 1536, 2048, 2048, 8),
+        dtype, api.quant_type_w8a8, None,
+    )
+    result = provider.apply_aiter_int8_moe(**args)
+    assert "spec_sol_type" not in lookups[0][1]
+    assert len(lookups) == (2 if local == "miss" else 1)
+    if local in ("shuffled", "wrong_dtype"):
+        assert result == "fallback" and fallback and not native
+    else:
+        assert result == "native" and not fallback
+        assert native[0]["moe_config"] is (donor if local == "miss" else plan)

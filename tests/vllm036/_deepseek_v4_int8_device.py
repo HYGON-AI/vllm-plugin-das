@@ -1,4 +1,4 @@
-"""Exact V4 geometry with analytically clamped outputs and changing EP routes."""
+"""Channel INT8 shards with analytically clamped outputs and changing EP routes."""
 
 import json
 import os
@@ -32,7 +32,7 @@ def run_component(expected_arch, variant='clamp'):
                if line.startswith(TAG)]
     assert len(records) == 1, stdout
     assert records[0]['cases'] == 6 and records[0]['changed_replays'] == 18, stdout
-    assert records[0]['observed_clamped_triton_calls'] >= 6, stdout
+    assert records[0]['observed_native_calls'] >= 6, stdout
     assert records[0]['variant'] == variant, stdout
     if variant == 'nonuniform':
         assert records[0]['negative_controls'] == 4, stdout
@@ -70,22 +70,25 @@ def _nonuniform_reference(hidden, ids, routing, coefficients, scale1, scale2,
     return result.bfloat16()
 
 
-def _expert_coefficients(device):
-    """Encode all five local-ID bits across output channels, using exact powers of two."""
+def _expert_coefficients(device, local):
+    """Encode all local-ID bits across output channels, using exact powers of two."""
     import torch
 
-    experts = torch.arange(32, device=device)[:, None]
-    bits = torch.arange(4096, device=device) % 5
+    experts = torch.arange(local, device=device)[:, None]
+    bits = torch.arange(4096, device=device) % (local - 1).bit_length()
     return torch.where((experts >> bits) & 1 == 1, 8, 1).to(torch.int8)
 
 
-def _clamp_reference(ids, weights, coefficients, expert_map, signs):
+def _clamp_reference(ids, weights, coefficients, expert_map, signs, limit):
     import torch
 
     local = expert_map[ids.long()]
     contributions = coefficients[local.clamp_min(0).long()].float()
     contributions = torch.where(local[..., None] >= 0, contributions, 0)
-    return ((contributions * weights[..., None]).sum(1) * (100 / 64) * signs[:, None]).bfloat16()
+    value = 32.0 if limit is None else min(32.0, limit)
+    gate = torch.tensor(value, device=ids.device, dtype=torch.float32)
+    product = (torch.nn.functional.silu(gate) * value).bfloat16().float()
+    return ((contributions * weights[..., None]).sum(1) * (product / 64) * signs[:, None]).bfloat16()
 
 
 def _assert_numerics(actual, expected, variant, ids, expert_map):
@@ -122,16 +125,27 @@ def _component(variant):
     assert torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] == os.environ['HCU_DEEPSEEK_V4_EXPECTED_ARCH']
     hcu_runtime_plugin()
     device = torch.device('cuda', 0)
-    w1 = torch.zeros((32, 4096, 4096), device=device, dtype=torch.int8)
+    limit = 7.5 if variant == 'limit' else None if variant == 'plain' else 10
+    if variant in ('limit', 'plain'):
+        ep, total, topk = 4, 96, 4
+        routing = RoutingMethodType.Default
+    elif variant in ('ep4', 'ep8'):
+        ep, total, topk = int(variant[-1]), 288, 8
+        routing = RoutingMethodType.DeepSeekV3
+    else:
+        ep, total, topk = 8, 256, 6
+        routing = RoutingMethodType.DeepseekV4
+    local = total // ep
+    w1 = torch.zeros((local, 4096, 4096), device=device, dtype=torch.int8)
     w1[:, :2048, 0] = 1
     w1[:, 2048:, 1] = 1
-    w2 = torch.zeros((32, 4096, 2048), device=device, dtype=torch.int8)
-    coefficients = _expert_coefficients(device)
+    w2 = torch.zeros((local, 4096, 2048), device=device, dtype=torch.int8)
+    coefficients = _expert_coefficients(device, local)
     w2[:, :, 0] = coefficients
-    scale1 = torch.ones((32, 4096, 1), device=device)
-    scale2 = torch.full((32, 4096, 1), 1 / 64, device=device)
+    scale1 = torch.ones((local, 4096, 1), device=device)
+    scale2 = torch.full((local, 4096, 1), 1 / 64, device=device)
     if variant == 'nonuniform':
-        expert_axis = torch.arange(32, device=device)[:, None]
+        expert_axis = torch.arange(local, device=device)[:, None]
         channel_axis = torch.arange(4096, device=device)[None, :]
         scale1.copy_((2.0 ** ((expert_axis + channel_axis) % 4) / 16).unsqueeze(-1))
         scale2.copy_((2.0 ** ((expert_axis + channel_axis) % 4) / 64).unsqueeze(-1))
@@ -147,42 +161,50 @@ def _component(variant):
         nonlocal observed
         if (event == 'call' and frame.f_code.co_name == 'aiter_moe'
                 and frame.f_globals.get('__name__') == 'aiter.moe'):
-            assert frame.f_locals['gemm1_limit'] == 10
+            assert frame.f_locals['gemm1_limit'] == limit
             assert frame.f_locals['gemm1_alpha'] is None
-            assert frame.f_locals['moe_config'].solution_type == 'triton'
+            if limit is not None:
+                assert frame.f_locals['moe_config'].solution_type == 'triton'
+            observed += 1
+        elif (limit is None and event == 'call' and frame.f_code.co_name == 'execute'
+              and frame.f_globals.get('__name__') == 'hcu_vllm_das.moe.int8_asm'):
             observed += 1
 
     with torch.inference_mode(), set_current_vllm_config(VllmConfig()):
         init_workspace_manager(0)
-        for rank in (0, 7):
+        for rank in (0, ep - 1):
             parallel = FusedMoEParallelConfig(
-                tp_size=1, pcp_size=1, dp_size=1, ep_size=8,
+                tp_size=1, pcp_size=1, dp_size=1, ep_size=ep,
                 tp_rank=0, pcp_rank=0, dp_rank=0, ep_rank=rank, sp_size=1,
                 use_ep=True, all2all_backend='allgather_reducescatter',
                 enable_eplb=False,
             )
             config = FusedMoEConfig(
-                num_experts=256, num_logical_experts=256, num_local_experts=32,
-                experts_per_token=6, hidden_dim=4096, intermediate_size=2048,
+                num_experts=total, num_logical_experts=total, num_local_experts=local,
+                experts_per_token=topk, hidden_dim=4096, intermediate_size=2048,
                 activation=MoEActivation.SILU, in_dtype=torch.bfloat16,
-                device='cuda', routing_method=RoutingMethodType.DeepseekV4,
-                moe_backend='aiter', moe_parallel_config=parallel, swiglu_limit=10,
+                device='cuda', routing_method=routing,
+                moe_backend='aiter', moe_parallel_config=parallel,
+                swiglu_limit=10 if variant == 'limit' else limit,
             )
             backend, experts_cls = ct.select_int8_moe_backend(config)
             assert backend.value == 'aiter' and experts_cls.__name__ == 'HcuAiterInt8Experts'
             quant = oracle.make_int8_moe_quant_config(
                 backend, scale1, scale2, per_act_token_quant=True,
             )
+            if variant == 'limit':
+                # Core gives a quantization override priority over the model.
+                quant.gemm1_clamp_limit = limit
             kernel = oracle.make_int8_moe_kernel(backend, quant, config, experts_cls)
             expert = kernel.fused_experts
-            expert_map = torch.full((256,), -1, device=device, dtype=torch.int32)
-            expert_map[rank * 32:(rank + 1) * 32] = torch.arange(
-                32, device=device, dtype=torch.int32,
+            expert_map = torch.full((total,), -1, device=device, dtype=torch.int32)
+            expert_map[rank * local:(rank + 1) * local] = torch.arange(
+                local, device=device, dtype=torch.int32,
             )
             for rows in (1, 16, 64):
                 hidden = torch.zeros((rows, 4096), device=device, dtype=torch.bfloat16)
-                ids = torch.empty((rows, 6), device=device, dtype=torch.int32)
-                weights = torch.empty((rows, 6), device=device)
+                ids = torch.empty((rows, topk), device=device, dtype=torch.int32)
+                weights = torch.empty((rows, topk), device=device)
                 output = torch.empty_like(hidden)
                 empty = torch.empty(0, device=device)
 
@@ -194,26 +216,27 @@ def _component(variant):
                         hidden[:, 0] = torch.where(
                             (torch.arange(rows, device=device) + epoch) % 3 == 0, -32, 32,
                         )
-                    local_ids = (torch.arange(rows * 6, device=device).reshape(rows, 6)
-                                 + epoch * 7) % 32
-                    ids.copy_(local_ids + rank * 32)
-                    ids[:, -1] = ((rank + 1) % 8) * 32
+                    local_ids = (torch.arange(rows * topk, device=device).reshape(rows, topk)
+                                 + epoch * 7) % local
+                    ids.copy_(local_ids + rank * local)
+                    ids[:, -1] = ((rank + 1) % ep) * local
                     if epoch == 2:
-                        ids[::2] = ((rank + 1) % 8) * 32
+                        ids[::2] = ((rank + 1) % ep) * local
                     route_weights = torch.tensor(
-                        [.5, .25, .125, .0625, .03125, .03125], device=device,
+                        [.5, .25, .125, .0625, .03125, .03125] if topk == 6 else [1 / topk] * topk,
+                        device=device,
                     ).roll(epoch)
-                    weights.copy_(route_weights.expand(rows, 6))
+                    weights.copy_(route_weights.expand(rows, topk))
                     if variant == 'nonuniform':
                         return _nonuniform_reference(
                             hidden, ids, weights, coefficients, scale1, scale2, expert_map,
                         )
-                    return _clamp_reference(ids, weights, coefficients, expert_map, signs)
+                    return _clamp_reference(ids, weights, coefficients, expert_map, signs, limit)
 
                 def execute():
                     expert.apply(
                         output, hidden, w1, w2, weights, ids, MoEActivation.SILU,
-                        256, expert_map, None, None, empty, empty, None, False,
+                        total, expert_map, None, None, empty, empty, None, False,
                     )
 
                 reference = update(0)
@@ -264,11 +287,11 @@ def _component(variant):
     for actual, expected in zip((scale1, scale2), frozen_scales):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     print(TAG + json.dumps(dict(cases=cases, changed_replays=replays,
-                               observed_clamped_triton_calls=observed,
+                               observed_native_calls=observed,
                                variant=variant, negative_controls=negative_controls)), flush=True)
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] != '--component' or sys.argv[2] not in ('clamp', 'nonuniform'):
-        raise SystemExit('Use pytest or --component {clamp,nonuniform}')
+    if len(sys.argv) != 3 or sys.argv[1] != '--component' or sys.argv[2] not in ('clamp', 'nonuniform', 'ep4', 'ep8', 'plain', 'limit'):
+        raise SystemExit('Use pytest or --component {clamp,nonuniform,ep4,ep8,plain,limit}')
     _component(sys.argv[2])

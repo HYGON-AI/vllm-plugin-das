@@ -451,7 +451,11 @@ def test_ep_refuses_mask_in_place_of_map(monkeypatch):
     method._expert_parallel = True
     method.moe.ep_size = 4
     method.moe.ep_rank = 0
-    layer.expert_map = torch.ones(512, dtype=torch.int32)
+    method.moe.moe_parallel_config.use_ep = True
+    method.moe.tp_size = 1
+    method.moe.num_logical_experts = method.moe.ep_size * layer.w13_weight_packed.shape[0]
+    layer.expert_map = torch.zeros(method.moe.num_logical_experts, dtype=torch.int32)
+    layer.expert_map[:layer.w13_weight_packed.shape[0]] = 1
     with pytest.raises(ValueError, match="canonical linear"):
         method.process_weights_after_loading(layer)
 

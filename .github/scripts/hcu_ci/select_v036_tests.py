@@ -6,12 +6,10 @@ certify hardware, model quality, or an installed artifact.
 from __future__ import annotations
 import fnmatch
 import json
-from pathlib import Path
-from vllm_target import read_target
+from vllm_target import read_target, release_map
 
-REPOSITORY = Path(__file__).resolve().parents[3]
-DEFAULT_CONFIG = REPOSITORY / '.github/configs/hcu-test-map-v036.json'
 RELEASE = 'v' + read_target()[0]
+DEFAULT_CONFIG = release_map(RELEASE)
 
 
 def select_jobs(changed_paths, *, full=False, accuracy=False, config_path=DEFAULT_CONFIG):

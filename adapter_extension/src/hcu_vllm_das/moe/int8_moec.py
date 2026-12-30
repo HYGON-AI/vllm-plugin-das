@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Use AITER's automatic W8A8 plans to choose one layout for ordinary CT TP."""
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import os
 
@@ -11,10 +11,15 @@ class _NoPlan(RuntimeError):
 
 
 @lru_cache(maxsize=512)
+def cached_int8_query(pid, device, query, *args, **kwargs):
+    # Only provider identity, scalar problem dimensions and selection policy
+    # are keys. Keep hits and misses, never tensors, layers or raised errors.
+    return query(*args, **kwargs)
+
+
 def _automatic(pid, device, query, tokens, geometry, dtype, quant_type):
-    # Cache misses as well as hits. The raw ASM admission check needs the
-    # vendor's original dict config, not a converted or synthesized plan.
-    return query(tokens, *geometry, 0, dtype, quant_type, activation="silu", use_shuffle=0)
+    return cached_int8_query(pid, device, query, tokens, *geometry, 0, dtype,
+                             quant_type, activation="silu", use_shuffle=0)
 
 
 def _resolve(found, plan, tokens, geometry, dtype, quant_type, solution):
@@ -44,11 +49,15 @@ def _select(pid, device, query, sizes, geometry, dtype, quant_type, solution):
     if solution is None:
         return layout
     try:
+        # Check capture sizes and the upper bound once, before mutating CT
+        # weights. Never pack a mixed grid that can use raw ASM/Triton.
+        plan = layout.plan(1)
         for tokens in sizes:
-            layout.plan(tokens)
+            if tokens != 1:
+                layout.plan(tokens)
     except _NoPlan:
         return _Layout(pid, device, query, geometry, dtype, quant_type, None)
-    return layout
+    return replace(layout, packed_plan=plan)
 
 
 @dataclass(frozen=True)
@@ -60,6 +69,7 @@ class _Layout:
     dtype: object
     quant_type: object
     solution: object
+    packed_plan: object = None
 
     def lookup(self, tokens):
         return _automatic(self.pid, self.device, self.query, tokens, self.geometry,
@@ -76,7 +86,6 @@ class _Layout:
         return True, plan
 
     def plan(self, tokens):
-        # After shuffling, a miss must never reach the raw ASM/Triton paths.
         return _resolve(*self.lookup(tokens), tokens, self.geometry, self.dtype,
                         self.quant_type, self.solution)
 
@@ -91,9 +100,11 @@ class _Layout:
         # exactly as ASM does, while leaving contiguous int32 routes in place.
         experts = self.geometry[0]
         routes, _ = _prepare_sorting_routes(ids, None, experts, experts)
+        # Local channelwise INT8 MOE_C selects both GEMM tiles internally
+        # from the live token count. Keep only its validated layout handle.
         return aiter_moe(
-            x, w1, w2, weights, routes.contiguous(), moe_config=self.plan(x.shape[0]), activation="silu",
-            w1_scale=scales.w1_scale, w2_scale=scales.w2_scale,
+            x, w1, w2, weights, routes.contiguous(), moe_config=self.packed_plan,
+            activation="silu", w1_scale=scales.w1_scale, w2_scale=scales.w2_scale,
             use_weight_shuffle=True, output_dtype=self.dtype,
         )
 
@@ -124,11 +135,8 @@ def prepare(moe, layer):
         return None
 
     import aiter.moe as vendor
-    from .fused_moe_aiter import TP1_ASM_PROFILE
     geometry = (moe.num_experts, 2 * moe.intermediate_size_per_partition, moe.hidden_dim,
                 moe.hidden_dim, moe.experts_per_token)
-    if p.tp_size == 1 and geometry == TP1_ASM_PROFILE:
-        return None
     solution = getattr(getattr(vendor, "MoeSolutionType", None), "MOE_C", None)
     shuffle = getattr(vendor, "aiter_moe_shfl_weight", None)
     if not callable(getattr(vendor, "aiter_moe", None)):
@@ -142,7 +150,7 @@ def prepare(moe, layer):
     if layout.solution is None:
         return layout
     originals = layer.w13_weight, layer.w2_weight
-    packed = shuffle(*originals, layout.plan(1), block_shape=None)
+    packed = shuffle(*originals, layout.packed_plan, block_shape=None)
     if len(packed) != 2 or any(
         new.shape != raw.shape or new.dtype != raw.dtype or new.device != raw.device
         or not new.is_contiguous() for new, raw in zip(packed, originals)

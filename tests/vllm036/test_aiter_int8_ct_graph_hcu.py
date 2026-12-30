@@ -32,10 +32,18 @@ def test_public_ct_small_automatic_plan_full_forward_and_changed_graph():
 
 @pytest.mark.parametrize('id_dtype', ['int32', 'int64'])
 def test_public_ct_w8a8_tp8_rank1_moe_c_and_changed_graph(id_dtype):
-    _run_component('bfloat16', 16, False, tp_w8a8=True, id_dtype=id_dtype)
+    _run_component('bfloat16', 16, False, tp_w8a8=8, id_dtype=id_dtype)
 
 
-def _run_component(dtype, tokens, small, *, tp_w8a8=False, id_dtype='int32', force_miss=False):
+def test_public_ct_w8a8_tp1_local_plan_and_changed_graph():
+    _run_component('bfloat16', 16, False, tp_w8a8=1, id_dtype='int64')
+
+
+def test_public_ct_w8a8_tp1_unsampled_prefill_and_changed_graph():
+    _run_component('bfloat16', 17, False, tp_w8a8=1, id_dtype='int64', force_miss=True)
+
+
+def _run_component(dtype, tokens, small, *, tp_w8a8=None, id_dtype='int32', force_miss=False):
     if os.environ.get('HCU_VLLM036_AITER_INT8_LIVE') != '1':
         pytest.skip('set HCU_VLLM036_AITER_INT8_LIVE=1 for public CT forward')
     env = dict(os.environ)
@@ -44,7 +52,7 @@ def _run_component(dtype, tokens, small, *, tp_w8a8=False, id_dtype='int32', for
     command = [sys.executable, '-P', '-B', __file__, '--component',
         '--dtype', dtype, '--tokens', str(tokens)] + (['--small'] if small else [])
     if tp_w8a8:
-        command.extend(['--tp-w8a8', '--id-dtype', id_dtype])
+        command.extend(['--tp-w8a8', str(tp_w8a8), '--id-dtype', id_dtype])
     if force_miss:
         command.append('--force-miss')
     process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
@@ -120,7 +128,7 @@ def _cpu_w8a8(inputs, raw):
     return routed.float().sum(1).to(x.dtype)
 
 
-def _layer(config, dtype, backend, experts, hidden, width, topk, *, tp_w8a8=False):
+def _layer(config, dtype, backend, experts, hidden, width, topk, *, tp_w8a8=None):
     import copy
     import torch
     from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, FusedMoEParallelConfig, RoutingMethodType, MoEActivation
@@ -128,7 +136,7 @@ def _layer(config, dtype, backend, experts, hidden, width, topk, *, tp_w8a8=Fals
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsConfig
     parallel = FusedMoEParallelConfig.make_no_parallel()
-    if tp_w8a8:
+    if tp_w8a8 == 8:
         parallel.tp_size, parallel.tp_rank = 8, 1
     moe = FusedMoEConfig(num_experts=experts, num_local_experts=experts,
         num_logical_experts=experts, experts_per_token=topk, hidden_dim=hidden,
@@ -143,7 +151,7 @@ def _layer(config, dtype, backend, experts, hidden, width, topk, *, tp_w8a8=Fals
     return layer
 
 
-def _load(layer, raw):
+def _load(layer, raw, *, packed=False):
     import torch
     w13, w2, s1, s2 = raw
     width = w13.shape[1] // 2
@@ -167,7 +175,6 @@ def _load(layer, raw):
                 value = full
             yield name, value
     assert len(list(layer.load_weights(checkpoint()))) == 6 * w13.shape[0]
-    packed = layer.moe_config.tp_size == 8
     if packed:
         for name, source in zip(['w13_weight', 'w2_weight'], raw):
             assert torch.equal(getattr(layer, name).cpu(), source)
@@ -177,7 +184,7 @@ def _load(layer, raw):
         assert torch.equal(getattr(layer, name).cpu(), source) == expected_equal
 
 
-def _component(dtype_name, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
+def _component(dtype_name, tokens, small, *, tp_w8a8=None, id_dtype='int32', force_miss=False):
     import ctypes
     import hashlib
     import importlib.metadata
@@ -215,8 +222,10 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
     config = VllmConfig(kernel_config=KernelConfig(moe_backend='aiter'))
     dtype = getattr(torch, dtype_name)
     experts, hidden, width, topk = (8, 256, 128, 2) if small else (256, 2048, 512, 8)
-    if tp_w8a8:
+    if tp_w8a8 == 8:
         experts, hidden, width, topk = 256, 6144, 256, 8
+    elif tp_w8a8 == 1:
+        experts, hidden, width, topk = 128, 2048, 768, 8
     scheme = dict(quant_method='compressed-tensors', format='int-quantized', ignore=[],
         config_groups={'group_0':dict(targets=['Linear'],
             weights=dict(num_bits=8, type='int', strategy='channel', symmetric=True),
@@ -272,7 +281,7 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
                 torch.rand((experts, hidden, 1), generator=rng) * .006 + .0015)
             if tp_w8a8:
                 sys.setprofile(observe)
-                try: _load(layer, raw)
+                try: _load(layer, raw, packed=True)
                 finally: sys.setprofile(None)
                 assert counts['shuffle'] == generation + 1, counts
             else:
@@ -346,6 +355,7 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
         route = 'aiter-triton'
     assert counts['asm'] == int(route == 'asm') and counts['official_triton'] == int(route == 'official-triton'), counts
     if tp_w8a8:
+        # One whole-batch launch in eager and one during graph capture.
         assert counts['moe_c'] == 2 and counts['shuffle'] == 2, counts
         assert any(plan['found'] and plan['solution'] == 'moe_c' for plan in plans), plans
     report = dict(architecture=architecture,provider_architecture=get_gfx(),pci=pci.value.decode(),
@@ -359,7 +369,7 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
         scope='Actual public host activation, CT raw loader/postprocess, complete official kernel forward and6changed Graph replays including2raw loader generations. No physicalTP/router/padded-serving/public engine reload/model/performance/clean claim.')
     if tp_w8a8:
         report.update(id_dtype=id_dtype,
-                      scope='TP8 rank 1 local W8A8, two loads, six changed graph replays. No all-reduce.')
+                      scope=f'TP{tp_w8a8} local W8A8, two loads, six changed graph replays. No all-reduce.')
     print(TAG + json.dumps(report,default=str),flush=True)
 
 
@@ -371,18 +381,28 @@ if __name__ == '__main__':
     parser.add_argument('--tokens', type=int, required=True)
     parser.add_argument('--small', action='store_true')
     parser.add_argument('--force-miss', action='store_true')
-    parser.add_argument('--tp-w8a8', action='store_true')
+    parser.add_argument('--tp-w8a8', type=int, nargs='?', const=8, choices=(1, 8))
     parser.add_argument('--id-dtype', choices=['int32', 'int64'], default='int32')
     args = parser.parse_args()
     if args.force_miss:
         from unittest.mock import patch
         from hcu_vllm_das.moe import int8_moec
 
-        assert args.small and not args.tp_w8a8
-        # Control just the plan lookup in this isolated child. Do not replace
-        # the registered provider, the weight loader or either execution path.
-        with patch.object(int8_moec, '_automatic', return_value=(False, None)) as miss:
-            _component(args.dtype, args.tokens, True)
-            miss.assert_called()
+        assert args.small or (args.tp_w8a8 == 1 and args.tokens == 17)
+        # A missing unsampled outer plan must never be queried after
+        # packing. AITER selects the GEMM tiles internally for the live M.
+        lookup = int8_moec._automatic
+        missing = []
+
+        def query(pid, device, provider, tokens, *rest):
+            if args.small or tokens == args.tokens:
+                missing.append(tokens)
+                return False, None
+            return lookup(pid, device, provider, tokens, *rest)
+
+        with patch.object(int8_moec, '_automatic', query):
+            _component(args.dtype, args.tokens, args.small, tp_w8a8=args.tp_w8a8,
+                       id_dtype=args.id_dtype, force_miss=True)
+        assert (args.tokens in missing) == args.small
     else:
         _component(args.dtype,args.tokens,args.small,tp_w8a8=args.tp_w8a8,id_dtype=args.id_dtype)

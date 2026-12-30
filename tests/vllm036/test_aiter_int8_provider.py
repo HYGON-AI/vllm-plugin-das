@@ -387,6 +387,48 @@ def test_unknown_ep_solution_uses_official_fallback_before_vendor(monkeypatch):
     assert len(calls) == 1 and calls[0]["expert_map"] is canonical
 
 
+def test_runtime_int8_queries_are_shared_and_isolated(monkeypatch):
+    calls = []
+
+    def lookup(*args, **kwargs):
+        calls.append((args, kwargs))
+        if args[0] == 13:
+            raise RuntimeError("provider failure")
+        return (True, native_config()) if args[0] != 17 else (False, None)
+
+    vendor = SimpleNamespace(
+        MoeQuantType=SimpleNamespace(W8A8="int8_w8a8"), get_aiter_moe_config=lookup,
+    )
+    original = provider.import_module
+    monkeypatch.setattr(provider, "import_module", lambda n: vendor if n == "aiter.moe" else original(n))
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def query(m, e=128, **policy):
+        # API handles are reconstructed by different experts on every call.
+        return provider._load_aiter_api().get_config(
+            m, e, 1536, 2048, 2048, 8, 0, torch.bfloat16, "int8_w8a8",
+            activation="silu", use_shuffle=0, **policy,
+        )
+
+    for _ in range(3):
+        assert query(16)[0]
+        assert query(17) == (False, None)
+        assert query(16, spec_sol_type="asm")[0]
+        assert query(16, e=32)[0]
+    assert len(calls) == 4
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    assert query(16)[0] and len(calls) == 5
+    monkeypatch.setattr(provider, "os", SimpleNamespace(getpid=lambda: -1))
+    assert query(16)[0] and len(calls) == 6
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="provider failure"):
+            query(13)
+    assert len(calls) == 8
+    vendor.get_aiter_moe_config = lambda *a, **kw: (False, None)
+    assert query(16) == (False, None)
+
+
 def test_ck_keeps_binary_ownership_mask_abi(monkeypatch):
     canonical = torch.tensor([1, -1, 0, -1], dtype=torch.int32)
     seen = []
@@ -547,3 +589,39 @@ def test_hy3_ep8_never_launches_unqualified_plan(monkeypatch, solution, shuffle)
     assert provider.apply_aiter_int8_moe(**args) == "fallback"
     assert calls[0]["w1"] is args["w1"]
     assert calls[0]["expert_map"] is args["expert_map"]
+
+
+@pytest.mark.parametrize("incompatibility", ["shuffle", "map"])
+@pytest.mark.parametrize("raw_result", ["ok", "missing", "wrong_dtype", "shuffled", "wrong_plan"])
+def test_ep_automatic_plan_requeries_raw_local_layout(monkeypatch, incompatibility, raw_result):
+    args = ep_inputs(3)
+    args["asm_only"] = False
+    automatic = native_config(
+        solution_type="moe_c", need_shuffle=incompatibility == "shuffle",
+        config={"SORTING_METHOD": "moe_align" if incompatibility == "shuffle" else "other"},
+    )
+    raw = native_config(
+        solution_type="ck" if raw_result == "wrong_plan" else "triton",
+        need_shuffle_scale=raw_result == "shuffled", quant_type="w8a8",
+        dtype=torch.float16 if raw_result == "wrong_dtype" else torch.bfloat16,
+    )
+    queries = []
+    calls = []
+
+    def lookup(*values, **options):
+        queries.append((values, options))
+        return (True, automatic) if len(queries) == 1 else (raw_result != "missing", raw)
+
+    monkeypatch.setattr(provider, "_load_aiter_api", lambda: provider._AiterApi(
+        quant_type_w8a8="w8a8", get_config=lookup,
+        aiter_moe=lambda **kwargs: calls.append(kwargs) or "native",
+    ))
+    monkeypatch.setattr(provider, "_triton_fallback", lambda **kwargs: calls.append(kwargs) or "core")
+    result = provider.apply_aiter_int8_moe(**args)
+    assert result == ("native" if raw_result == "ok" else "core")
+    assert len(queries) == 2 and queries[0][0] == queries[1][0]
+    assert "spec_sol_type" not in queries[0][1]
+    assert queries[1][1] == dict(queries[0][1], spec_sol_type="triton")
+    assert len(calls) == 1 and calls[0]["expert_map"] is args["expert_map"]
+    if raw_result == "ok":
+        assert calls[0]["moe_config"] is raw

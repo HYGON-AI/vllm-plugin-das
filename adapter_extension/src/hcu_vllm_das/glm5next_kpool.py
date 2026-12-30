@@ -28,9 +28,14 @@ def _eligible(cfg):
     # Dedicated P/D kernels own their cache layout. Only use the regular
     # upstream pooled path on the matching unpartitioned TP configuration.
     if arch == 'gfx938':
-        if (p.tensor_parallel_size != 4 or getattr(cfg, 'kv_transfer_config', None) is not None
-                or getattr(model, 'quantization', None) != 'fp8'):
+        if p.tensor_parallel_size != 4 or getattr(cfg, 'kv_transfer_config', None) is not None:
             return False
+        if getattr(model, 'quantization', None) != 'fp8':
+            # Share the Adapter's packed NoPE admission for channel weights.
+            from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
+            supports = getattr(dtk, "supports_glm5next_packed_nope", None)
+            if supports is None or not supports(cfg, arch):
+                return False
     elif arch != 'gfx936' or p.tensor_parallel_size != 8:
         return False
     return (

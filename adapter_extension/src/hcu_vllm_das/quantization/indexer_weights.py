@@ -92,7 +92,9 @@ def _wk_path(name):
 
 def _indexer_selector(model, cfg):
     packed = cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg)
-    quant = getattr(model, "quant_config", None)
+    text = getattr(model, "language_model", None)
+    quant = getattr(text, "quant_config", None) or getattr(model, "quant_config", None)
+    mapper = getattr(model, "hf_to_vllm_mapper", None) if text is not None else None
     resolve = getattr(quant, "get_scheme_dict", None)
     if not packed and not callable(resolve):
         return None
@@ -112,6 +114,14 @@ def _indexer_selector(model, cfg):
         # with its safetensors shard. Leave such keys for the native loader.
         if callable(unused) and unused(name + ".weight"):
             return False
+        # The multimodal owner receives checkpoint keys. Core already mapped
+        # CT targets and ignores into the child namespace. Map for lookup
+        # only, leaving the stream for AutoWeightsLoader to transform once.
+        if mapper is not None:
+            mapped = mapper.apply_list([name])
+            if len(mapped) != 1:
+                return False
+            name = mapped[0]
         wk = local.get(_wk_path(name))
         if wk is None:
             return False
@@ -194,26 +204,34 @@ def _bind_core_loader(owner):
     with_indexer_updates(owner)
 
 
+def _bind_model_factory(module):
+    """Inspect the constructed root before Core splits the checkpoint by child."""
+    from functools import wraps
+
+    loader = module.BaseModelLoader
+    original = loader.create_model
+    if getattr(original, "_hcu_indexer_int8", False):
+        return
+
+    @wraps(original)
+    def create_model(self, *args, **kwargs):
+        model = original(self, *args, **kwargs)
+        # Existing readers that pair before their own remap (e.g. GLM Loop)
+        # already own the update lifecycle. Never pair the same stream twice.
+        if (callable(getattr(model, "load_weights", None))
+                and not getattr(getattr(model, "_hcu_ple_weight_update", None), "_hcu_indexer_int8", False)
+                and _selection(model) is not None):
+            _bind_core_loader(type(model))
+        return model
+
+    create_model._hcu_indexer_int8 = True
+    loader.create_model = create_model
+
+
 def install():
-    """Join pairs on each Core reader before it splits the stream by child."""
     from hcu_adapter.infra import post_import
 
     from ..environment import optional_custom_ops_allowed
 
     if optional_custom_ops_allowed():
-        # Explicit packed GLM FlashMLA can select Core's generic DSA reader.
-        # It shares a base with V32. Leave the base and unrelated models alone.
-        post_import.on_module_loaded(
-            "vllm.model_executor.models.deepseek_v2",
-            lambda module: _bind_core_loader(module.GlmMoeDsaForCausalLM),
-        )
-        post_import.on_module_loaded(
-            "vllm.models.deepseek_v32.amd.model",
-            # Join before AutoWeightsLoader groups by child module. An intervening
-            # lm_head can split one channel pair across two backbone calls.
-            lambda module: _bind_core_loader(module.DeepseekV32ForCausalLM),
-        )
-        post_import.on_module_loaded(
-            "vllm.models.deepseek_v32.amd.mtp",
-            lambda module: _bind_core_loader(module.DeepseekV32MTP),
-        )
+        post_import.on_module_loaded("vllm.model_executor.model_loader.base_loader", _bind_model_factory)

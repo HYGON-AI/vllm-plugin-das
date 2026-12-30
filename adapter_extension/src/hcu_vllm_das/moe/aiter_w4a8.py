@@ -57,3 +57,39 @@ def resolve_w4a8(query, tokens, experts, intermediate, hidden, topk, quant_type,
             f'AITER {layout} configuration unavailable/incompatible: '
             f'M={tokens}, E={experts}, N={intermediate}, K={hidden}, topk={topk}')
     return config
+
+
+def execute_w4a8(execute, plan_for, rejected, x, w1, w2, weights, ids, **kwargs):
+    """Keep the prepared layout when a tuned prefill mode is absent in the binary.
+
+    MOE_C can return a valid tuning row but reject its GEMM1 mode before
+    launch. Only that synchronous rejection is safe to retry. Requery on
+    smaller token slices, preserving expert IDs and Core's single reduction.
+    """
+    start, limit = 0, x.shape[0]
+    parts = []
+    while start < x.shape[0]:
+        stop = min(start + limit, x.shape[0])
+        rows = stop - start
+        plan = plan_for(rows)
+        mode = plan.config.get("MODE") if plan.solution_type == "moe_c" else None
+        if mode is not None and mode in rejected and rows > 1:
+            limit = rows // 2
+            continue
+        whole = start == 0 and stop == x.shape[0]
+        try:
+            if whole:
+                return execute(x, w1, w2, weights, ids, moe_config=plan, **kwargs)
+            part = execute(x[start:stop], w1, w2, weights[start:stop], ids[start:stop],
+                           moe_config=plan, **kwargs)
+        except RuntimeError as exc:
+            if (rows <= 1 or mode is None or not kwargs["use_weight_shuffle"]
+                    or str(exc).partition("\n")[0] != f"unsupported w4a8 GEMM1 prefill kernel mode: {mode}"
+                    or torch.cuda.is_current_stream_capturing()):
+                raise
+            rejected.add(mode)
+            limit = rows // 2
+            continue
+        parts.append(part)
+        start = stop
+    return torch.cat(parts)

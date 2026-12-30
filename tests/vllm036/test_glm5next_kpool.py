@@ -487,6 +487,15 @@ def test_gfx938_fp8_pooled_tp4_keeps_pd_separate(config, monkeypatch):
     assert not owner._eligible(config)
     config.parallel_config.tensor_parallel_size = 4
     assert not owner._eligible(config)
+    from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as dtk
+    with monkeypatch.context() as patch:
+        patch.setattr(dtk, 'supports_glm5next_packed_nope',
+                      lambda cfg, arch: cfg is config and arch == 'gfx938', raising=False)
+        config.model_config.quantization = 'hcu_channel_w4a8'
+        assert owner._eligible(config)
+        config.kv_transfer_config = NS(kv_role='kv_producer')
+        assert not owner._eligible(config)
+        config.kv_transfer_config = None
     config.model_config.quantization = 'fp8'
     assert owner._eligible(config)
     config.kv_transfer_config = NS(kv_role="kv_producer")
