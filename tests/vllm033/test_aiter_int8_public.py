@@ -205,20 +205,22 @@ def test_static_ep2_config_is_admitted_for_qualified_bf16_geometry(qualified_ep2
     assert HcuAiterInt8Experts._supports_parallel_config(actual.moe_parallel_config)
 
 
-@pytest.mark.parametrize('size,experts,hidden,width,topk', [
-    (4, 256, 3072, 1024, 8),
-    (4, 128, 4096, 1536, 8),
-    (8, 512, 4096, 1024, 10),
-    (8, 160, 6144, 2560, 8),
+@pytest.mark.parametrize('arch,size,experts,hidden,width,topk', [
+    ('gfx936', 4, 256, 3072, 1024, 8),
+    ('gfx936', 4, 128, 4096, 1536, 8),
+    ('gfx936', 8, 512, 4096, 1024, 10),
+    ('gfx936', 8, 160, 6144, 2560, 8),
+    ('gfx938', 2, 256, 3072, 1024, 8),
+    ('gfx938', 8, 512, 4096, 1024, 10),
 ])
-def test_bw1000_qwen_int8_ep_profiles(monkeypatch, size, experts, hidden, width, topk):
+def test_qwen_int8_ep_profiles(monkeypatch, arch, size, experts, hidden, width, topk):
     from hcu_vllm_das.moe import int8_experts
 
     parallel = replace(ep_config().moe_parallel_config, ep_size=size, ep_rank=size - 1)
     actual = config(num_experts=experts, num_logical_experts=experts,
                     num_local_experts=experts // size, experts_per_token=topk,
                     hidden_dim=hidden, intermediate_size=width, moe_parallel_config=parallel)
-    monkeypatch.setattr(int8_experts, '_device_architecture', lambda: 'gfx936')
+    monkeypatch.setattr(int8_experts, '_device_architecture', lambda: arch)
     assert config_rejection(actual) is None
     assert int8_experts.HcuAiterInt8Experts._supports_parallel_config(parallel)
     for changes in (dict(in_dtype=torch.float16), dict(num_local_experts=1),
@@ -229,8 +231,69 @@ def test_bw1000_qwen_int8_ep_profiles(monkeypatch, size, experts, hidden, width,
                     dict(enable_eplb=True), dict(all2all_backend='passthrough')):
         other = replace(parallel, **changes)
         assert config_rejection(replace(actual, moe_parallel_config=other)) is not None
-    monkeypatch.setattr(int8_experts, '_device_architecture', lambda: 'gfx938')
+    if experts != 512:  # Only the 397B EP8 profile is shared across both architectures.
+        other_arch = 'gfx936' if arch == 'gfx938' else 'gfx938'
+        monkeypatch.setattr(int8_experts, '_device_architecture', lambda: other_arch)
+        assert config_rejection(actual) is not None
+    monkeypatch.setattr(int8_experts, '_device_architecture', lambda: 'gfx942')
     assert config_rejection(actual) is not None
+
+
+@pytest.mark.parametrize('size,experts,hidden,width,topk,solution', [
+    (1, 256, 2048, 512, 8, 'asm'),
+    (2, 256, 3072, 1024, 8, None),
+    (8, 512, 4096, 1024, 10, None),
+])
+def test_qwen35_int8_ipc_experts(monkeypatch, size, experts, hidden, width, topk, solution):
+    from hcu_vllm_das.moe import int8_experts
+    from hcu_vllm_das.quantization import qwen3_channel_int8 as provider
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
+        compressed_tensors_moe_w8a8_int8,
+    )
+    from vllm.model_executor.model_loader.weight_cache.protocol import check_ipc_quant_support
+
+    quant = dict(type='int', num_bits=8, symmetric=True)
+    cfg = provider.Qwen3ChannelInt8Config.from_config({
+        'quant_method': 'compressed-tensors',
+        'format': 'int-quantized',
+        'ignore': [],
+        'config_groups': {'group_0': {
+            'targets': ['Linear'],
+            'weights': dict(quant, dynamic=False, strategy='channel'),
+            'input_activations': dict(quant, dynamic=True, strategy='token'),
+        }},
+    })
+    parallel = (replace(ep_config().moe_parallel_config, ep_size=size, ep_rank=size - 1)
+                if size > 1 else FusedMoEParallelConfig.make_no_parallel())
+    layer = object.__new__(provider.RoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.moe_config = config(
+        num_experts=experts, num_logical_experts=experts, num_local_experts=experts // size,
+        experts_per_token=topk, hidden_dim=hidden, intermediate_size=width,
+        moe_parallel_config=parallel,
+    )
+    layer.ckpt_gate_proj_name = 'gate_proj'
+    layer.ckpt_up_proj_name = 'up_proj'
+    layer.ckpt_down_proj_name = 'down_proj'
+    monkeypatch.setattr(int8_experts, '_device_architecture', lambda: 'gfx938')
+    monkeypatch.setattr(
+        compressed_tensors_moe_w8a8_int8, 'select_int8_moe_backend',
+        lambda **kw: (None, int8_experts.HcuAiterInt8Experts),
+    )
+    for prefix in ('model.layers.0.mlp.experts', 'mtp.layers.0.mlp.experts'):
+        layer.quant_method = cfg.get_quant_method(layer, prefix)
+        assert type(layer.quant_method) is provider.ChannelInt8IpcMoEMethod
+        assert layer.quant_method.vendor_solution == solution
+        check_ipc_quant_support(layer)
+    if size > 1:
+        # Public EP8 support on gfx936 does not also grant IPC admission.
+        monkeypatch.setattr(int8_experts, '_device_architecture', lambda: 'gfx936')
+        with pytest.raises(ValueError, match='BW1100'):
+            cfg.get_quant_method(layer, prefix)
+        monkeypatch.setattr(int8_experts, '_device_architecture', lambda: 'gfx938')
+    cfg.ignore.append(f'{prefix}.{experts - 1}.down_proj')
+    with pytest.raises(ValueError, match='uniform'):
+        cfg.get_quant_method(layer, prefix)
 
 
 @pytest.mark.parametrize('assigned_arch', ['gfx936', 'gfx938', 'gfx942'])

@@ -15,6 +15,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW8A8Int8,
 )
 
+from ..moe.int8_experts import is_bw1100_qwen35_ep
 from ..qwen3_channel_int8_activation import QUANTIZATION
 from ..slimquant import SlimQuantInt8Linear
 from .channel_int8_ipc_moe import ChannelInt8IpcMoEMethod, is_channel_int8
@@ -52,7 +53,7 @@ class Qwen3ChannelInt8Config(CompressedTensorsConfig):
         if isinstance(layer, RoutedExperts):
             moe = layer.moe_config
             parallel = moe.moe_parallel_config
-            if not (
+            a3b_tp1 = (
                 moe.moe_backend == "aiter"
                 and moe.in_dtype == torch.bfloat16
                 and parallel.tp_size == parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
@@ -62,8 +63,9 @@ class Qwen3ChannelInt8Config(CompressedTensorsConfig):
                 and moe.experts_per_token == 8
                 and moe.hidden_dim == 2048
                 and moe.intermediate_size_per_partition == 512
-            ):
-                raise ValueError("Qwen3.5 A3B Channel INT8 IPC requires the AITER TP1 recipe")
+            )
+            if not (a3b_tp1 or is_bw1100_qwen35_ep(moe)):
+                raise ValueError("Qwen3.5 Channel INT8 IPC requires AITER A3B TP1 or BW1100 EP2/EP8")
 
             self._add_fused_moe_to_target_scheme_map()
             projections = (
@@ -75,10 +77,11 @@ class Qwen3ChannelInt8Config(CompressedTensorsConfig):
                 for expert in range(moe.num_logical_experts)
                 for projection in projections
             ):
-                raise ValueError("Qwen3.5 A3B requires uniform channel-INT8 routed experts")
+                raise ValueError("Qwen3.5 requires uniform channel-INT8 routed experts")
             return ChannelInt8IpcMoEMethod(
                 scheme["weights"], scheme["input_activations"], moe, prefix,
-                vendor_solution="asm",
+                # Retain the normal AITER selection and whole-call fallback on EP.
+                vendor_solution="asm" if a3b_tp1 else None,
             )
 
         method = super().get_quant_method(layer, prefix)
