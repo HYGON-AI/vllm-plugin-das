@@ -227,6 +227,13 @@ def test_pack_only_falls_back_for_qualified_pure_prompt_misses(runtime, monkeypa
     compact._pack_kv(p, None, None, ck, cq, 0, 8, 129, wide=True)
     binary.assert_not_called()
     fallback.assert_called_once()
+    fallback.reset_mock()
+    compact._pack_kv(p, None, None, ck, cq, 0, 8, 129, stride=544)
+    binary.assert_not_called()
+    assert fallback.call_args.args[-1] == 544
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    with pytest.raises(compact.BinaryUnavailable):
+        compact._pack_kv(p, None, None, ck, cq, 0, 8, 129, stride=544)
 
 
 @pytest.mark.parametrize("live", [129, 4095])
@@ -563,3 +570,33 @@ def test_master_off_after_install_skips_gdn_join(monkeypatch):
         torch.testing.assert_close(value, expected)
         if not enabled:
             assert torch.all(out == -1)
+
+
+@pytest.mark.parametrize("enabled,capacity,max_q,expected", [
+    (False, 8192, 4096, 512),
+    (True, 8191, 4096, 512),
+    (True, 8192, 1087, 512),
+    (True, 8192, 1088, 544),
+    (True, 40960, 4096, 544),
+    (True, 40961, 4096, 512),
+])
+def test_prompt_pack_stride(runtime, monkeypatch, enabled, capacity, max_q, expected):
+    compact = load_provider(monkeypatch, "attention.compact_prefill")
+    monkeypatch.setattr(compact, "_PAD_PROMPT", enabled)
+    p = dict(q=torch.empty(max_q, 1), out=torch.empty(max_q, 1),
+             cu_seqlens_q=torch.tensor([0, max_q]), max_seqlen_q=max_q,
+             softmax_scale=.0625)
+
+    def pack(params, k, v, ck, cq, lead, rows, max_k, wide, stride):
+        assert stride == expected == k.stride(0) == v.stride(0)
+        ck.copy_(torch.tensor([0, max_q]))
+        k[max_q:max_q + 256].fill_(1)
+        v[max_q:max_q + 256].fill_(1)
+
+    def check(q, k, v, *args):
+        assert not k[max_q:max_q + 256].count_nonzero()
+        assert not v[max_q:max_q + 256].count_nonzero()
+
+    monkeypatch.setattr(compact, "_pack_kv", pack)
+    compact.native.varlen_fwd = check
+    compact.compact(p, 0, 8, capacity, capacity, False, None)
