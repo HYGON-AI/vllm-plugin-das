@@ -95,11 +95,12 @@ def test_native_e4m3_writer_reader_graph(
             return_softmax_lse=wants_lse)
         assert (result[0] if isinstance(result, tuple) else result) is output
         if wants_lse:
-            assert isinstance(result, tuple) and result[1].shape == (heads, sum(nq))
+            assert isinstance(result, tuple) and result[1].shape == (heads, q.shape[0])
             lse[:] = [result[1]]
     def check():
         if lse:
-            assert bool(torch.isfinite(lse[0]).all())
+            assert bool(torch.isfinite(lse[0][:, :sum(nq)]).all())
+        assert bool((output[sum(nq):] == -99).all())
         start = 0
         for b, n in enumerate(nq):
             quant_k = (keys[b].float() / ks[b, :, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
@@ -133,11 +134,12 @@ def test_native_e4m3_writer_reader_graph(
     graph_lse = tuple(lse)
     pointers = [x.data_ptr() for x in (q, packed, table, cu, lengths, ks, vs, output)]
     previous = output.clone()
-    for wave in range(2):
-        if not chunked and sum(nq) == 2 and max_q == 2:
-            # Same number of rows as sequences, changing device-side lengths.
-            nq = (1, 1) if wave == 0 else (0, 2)
-            cu.copy_(torch.tensor([0, nq[0], 2], device=q.device, dtype=cu.dtype))
+    # Keep the captured capacity while shrinking and regrowing the valid prefix.
+    ragged = ((1, 1), (0, 1), (0, 0), (1, 0), (0, 2)) if max_q == 2 else ()
+    for wave in range(len(ragged) or 2):
+        if ragged:
+            nq = ragged[wave]
+            cu.copy_(torch.tensor([0, nq[0], sum(nq)], device=q.device, dtype=cu.dtype))
         if chunked:
             # Keep addresses and static maxima, change actual query boundaries
             # and KV lengths. Include empty query rows in the 14-token case.
@@ -150,11 +152,13 @@ def test_native_e4m3_writer_reader_graph(
             k.copy_(torch.randn_like(k)); v.copy_(torch.randn_like(v))
         ks.add_(.125); vs.add_(.125)
         table.copy_(table.flip(1))
+        output.fill_(-99)
         graph.replay(); torch.cuda.synchronize()
         lse[:] = graph_lse
         assert not torch.equal(output, previous)
         check()
         observed = output.clone()
+        output.fill_(-99)
         run(); torch.cuda.synchronize()
         assert torch.equal(output, observed)
         assert pointers == [x.data_ptr() for x in (q, packed, table, cu, lengths, ks, vs, output)]

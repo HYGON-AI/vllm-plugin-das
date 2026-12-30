@@ -24,7 +24,7 @@ def _scale_rows(
     dest_token_stride: tl.constexpr, dest_head_stride: tl.constexpr,
     scale_batch_stride: tl.constexpr, scale_head_stride: tl.constexpr,
     BATCH: tl.constexpr, HEADS: tl.constexpr, GROUPS: tl.constexpr,
-    DIM: tl.constexpr, TILE: tl.constexpr,
+    DIM: tl.constexpr, TILE: tl.constexpr, MASK_PADDING: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     offsets = tl.program_id(1) * TILE + tl.arange(0, TILE)
@@ -38,6 +38,9 @@ def _scale_rows(
         low = tl.where(at_or_after, middle, low)
         high = tl.where(at_or_after, high, middle)
     mask = head < HEADS
+    if MASK_PADDING:
+        # Preserve the same caller-owned tail as the E4M3 prefill copy.
+        mask = mask & (token < tl.load(cu_lens + BATCH))
     value = tl.load(
         source + token * source_token_stride + head * source_head_stride + component,
         mask, other=0,
@@ -81,14 +84,15 @@ def run_e5m2_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> An
             _scale_strides(scale, batch, kv_heads)
         scales.append(scale)
 
-    def multiply(source: torch.Tensor, destination: torch.Tensor, scale: torch.Tensor):
+    def multiply(source: torch.Tensor, destination: torch.Tensor, scale: torch.Tensor,
+                 *, mask_padding: bool = False):
         _scale_rows[(tokens, triton.cdiv(heads * dimension, 1024))](
-            source, destination, scale, kwargs["cu_seqlens_q"],
+            source, destination, scale, kwargs["cu_seqlens_q"].contiguous(),
             source.stride(0), source.stride(1),
             destination.stride(0), destination.stride(1),
             *_scale_strides(scale, batch, kv_heads),
             BATCH=batch, HEADS=heads, GROUPS=heads // kv_heads,
-            DIM=dimension, TILE=1024,
+            DIM=dimension, TILE=1024, MASK_PADDING=mask_padding,
         )
 
     arguments = dict(kwargs)
@@ -102,5 +106,6 @@ def run_e5m2_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> An
     if scales[1] is not None:
         if output.shape != query.shape or output.stride(-1) != 1:
             raise ValueError("HCU E5M2 attention received an incompatible output")
-        multiply(output, output, scales[1])
+        multiply(output, output, scales[1],
+                 mask_padding=key.dtype == torch.float8_e4m3fn and tokens == batch)
     return result

@@ -69,7 +69,13 @@ def _prefill_chunk(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
         arguments["return_attn_probs"] = True
     result = vendor(**arguments)
     produced = result[0] if isinstance(result, tuple) else result
-    if produced.data_ptr() != output.data_ptr():
+    if pad_query:
+        # Graph replay can leave unused rows in the original output as well.
+        # The vendor only has to write rows covered by the device offsets.
+        rows = torch.arange(output.shape[0], device=output.device)
+        valid = rows < arguments["cu_seqlens_q"][-1:]
+        torch.where(valid[:, None, None], produced[:output.shape[0]], output, out=output)
+    elif produced.data_ptr() != output.data_ptr():
         output.copy_(produced[:output.shape[0]])
     if pad_query and isinstance(result, tuple):
         return (output, result[1][:, :output.shape[0]].contiguous(), *result[2:])
