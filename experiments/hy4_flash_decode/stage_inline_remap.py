@@ -49,7 +49,7 @@ def _convert_logical_to_physical_topk(
             NUM_TOPK_TOKENS=x.shape[1], return_valid_counts=return_valid_counts,
         )
         if n == 32:
-            logger.info_once("HY4 TP4 inline remap captured rows=32")
+            logger.info_once("HY4 TP4 inline remap captured rows=32", scope="process")
         return result
     return super()._convert_logical_to_physical_topk(
         x, attn_metadata, block_stride_rows=block_stride_rows,

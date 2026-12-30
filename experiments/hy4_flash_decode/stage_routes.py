@@ -27,7 +27,7 @@ ENTRY = """        from ._d_routes import supported, checked
                 and supported(x, topk_weights, topk_ids, experts)):
             values, weights, ids, active = checked(x, topk_weights, topk_ids)
             if torch.cuda.is_current_stream_capturing() and x.shape[0]==32:
-                init_logger("vllm").info_once("HY4 D checked route graph rows=32")
+                init_logger("vllm").info_once("HY4 D checked route graph rows=32", scope="process")
         else:
 """
 START = "        torch._assert_async(torch.all((topk_ids >= -1)"
