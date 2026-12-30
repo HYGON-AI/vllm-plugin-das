@@ -503,6 +503,18 @@ void ipc_masked_moe_sum_rs_bf16_2gpu_kernel(
     }
 }
 
+// Match torch.mul(int8, fp32, out=bf16) on both ranks, including the sign of
+// quantized zeros. Convert the signed bytes actually transmitted, not the input.
+static __device__ __forceinline__ uint4 dequant_bf16_vec8(uint64_t packed, float scale) {
+    uint16_t bits[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int8_t q = static_cast<int8_t>(packed >> (8 * j));
+        bits[j] = __builtin_bit_cast(uint16_t, __float2bfloat16(float(q) * scale));
+    }
+    return __builtin_bit_cast(uint4, bits);
+}
+
 // ============================================================================
 // Fused Per-Token Dynamic INT8 Quant + 2-GPU HSW IPC AllGather (H=2048)
 //
@@ -522,6 +534,7 @@ void ipc_quant_ag_2gpu_kernel(
     float* __restrict__ out_scale,          // [s0+s1]
     uint8_t* __restrict__ out_w,            // [s0+s1, rb_w]
     uint8_t* __restrict__ out_ids,          // [s0+s1, rb_ids]
+    uint4* __restrict__ out_bf16,           // optional local [s0+s1, 256], never sent
     int32_t rb_w,                           // bytes per row of topk_weights (multiple of 4)
     int32_t rb_ids,                         // bytes per row of topk_ids (multiple of 4)
     PtrArray data_bufs,
@@ -622,6 +635,9 @@ void ipc_quant_ag_2gpu_kernel(
             reinterpret_cast<uint32_t*>(out_ids + (int64_t)dst_row * rb_ids)[tid] = iv;
             reinterpret_cast<uint32_t*>(peer_rec + off_ids)[tid] = iv;
         }
+        if (out_bf16) {
+            out_bf16[(int64_t)dst_row * 256 + tid] = dequant_bf16_vec8(packed8, scale);
+        }
         if (r + nblocks < my_rows) __syncthreads();
     }
 
@@ -642,10 +658,16 @@ void ipc_quant_ag_2gpu_kernel(
         const int32_t dst_row = peer_row_start + r;
         const uint8_t* src_rec = my_recv + (int64_t)r * rec_bytes;
         // Pull 2048B int8 as 128 x uint4 (tid < 128) or 256 x uint64 (all 256 threads)
-        reinterpret_cast<uint64_t*>(out_q + (int64_t)dst_row * 2048)[tid] =
-            reinterpret_cast<const uint64_t*>(src_rec)[tid];
+        const uint64_t packed8 = reinterpret_cast<const uint64_t*>(src_rec)[tid];
+        reinterpret_cast<uint64_t*>(out_q + (int64_t)dst_row * 2048)[tid] = packed8;
+        // The acquire above covers the scale in the same record. Reading
+        // out_scale here would race the write by thread 0.
+        const float scale = *reinterpret_cast<const float*>(src_rec + off_scale);
         if (tid == 0) {
-            out_scale[dst_row] = *reinterpret_cast<const float*>(src_rec + off_scale);
+            out_scale[dst_row] = scale;
+        }
+        if (out_bf16) {
+            out_bf16[(int64_t)dst_row * 256 + tid] = dequant_bf16_vec8(packed8, scale);
         }
         int32_t nw4 = rb_w >> 2;
         if (tid < nw4) {
@@ -806,7 +828,7 @@ int ipc_masked_moe_sum_rs_bf16_2gpu_launch(
     return (hipGetLastError() == hipSuccess) ? 0 : -2;
 }
 
-int ipc_quant_ag_2gpu_launch(
+int ipc_quant_ag_bf16_2gpu_launch(
     const void* in_bf16,
     const void* in_w,
     const void* in_ids,
@@ -822,7 +844,7 @@ int ipc_quant_ag_2gpu_launch(
     int32_t s0, int32_t s1,
     int64_t slot_bytes, int64_t region_bytes,
     int32_t rank, int32_t nblocks,
-    hipStream_t stream
+    hipStream_t stream, void* out_bf16
 ) {
     if ((rb_w & 3) != 0 || (rb_ids & 3) != 0) return -1;
     PtrArray data_bufs{};
@@ -840,12 +862,28 @@ int ipc_quant_ag_2gpu_launch(
         reinterpret_cast<float*>(out_scale),
         reinterpret_cast<uint8_t*>(out_w),
         reinterpret_cast<uint8_t*>(out_ids),
+        reinterpret_cast<uint4*>(out_bf16),
         rb_w, rb_ids,
         data_bufs, flag_bufs,
         reinterpret_cast<uint64_t*>(call_cnts),
         s0, s1, slot_bytes, region_bytes, rank
     );
     return (hipGetLastError() == hipSuccess) ? 0 : -2;
+}
+
+// Preserve the v1 ABI and the same wire protocol for mixed installations.
+int ipc_quant_ag_2gpu_launch(
+    const void* in_bf16, const void* in_w, const void* in_ids,
+    void* out_q, void* out_scale, void* out_w, void* out_ids,
+    int32_t rb_w, int32_t rb_ids,
+    void* data_buf0, void* data_buf1, void* flag_buf0, void* flag_buf1,
+    void* call_cnts, int32_t s0, int32_t s1, int64_t slot_bytes, int64_t region_bytes,
+    int32_t rank, int32_t nblocks, hipStream_t stream
+) {
+    return ipc_quant_ag_bf16_2gpu_launch(
+        in_bf16, in_w, in_ids, out_q, out_scale, out_w, out_ids, rb_w, rb_ids,
+        data_buf0, data_buf1, flag_buf0, flag_buf1, call_cnts, s0, s1,
+        slot_bytes, region_bytes, rank, nblocks, stream, nullptr);
 }
 
 }  // extern "C"

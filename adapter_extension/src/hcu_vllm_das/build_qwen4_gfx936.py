@@ -13,6 +13,10 @@ KERNELS = {
         "fast_metadata/fast_metadata.hip",
         "VLLM_HCU_FAST_METADATA_LIB",
     ),
+    "ipc_agrs": (
+        "ipc_agrs/ipc_agrs.hip",
+        "VLLM_HCU_IPC_AGRS_LIB",
+    ),
     "skinny_lm_head": (
         "skinny_lm_head/skinny_lm_head.hip",
         "VLLM_HCU_SKINNY_LM_HEAD_LIB",
@@ -34,13 +38,17 @@ KERNELS = {
 
 def build_library(name: str, library: Path) -> None:
     source = Path(__file__).resolve().parent / "csrc" / KERNELS[name][0]
+    compiler = os.environ.get("HIPCC") or "hipcc"
+    if os.path.dirname(compiler):
+        compiler = os.path.abspath(compiler)
     library.parent.mkdir(parents=True, exist_ok=True)
     # Workers can start together. Never dlopen another worker's partial file.
     with tempfile.TemporaryDirectory(dir=library.parent) as tmp:
         staged = Path(tmp) / library.name
+        # DTK 2610 splits output paths containing spaces during device linking.
         subprocess.run(
             [
-                os.environ.get("HIPCC", "hipcc"),
+                compiler,
                 "-x",
                 "hip",
                 "--offload-arch=gfx936",
@@ -50,8 +58,9 @@ def build_library(name: str, library: Path) -> None:
                 "-shared",
                 str(source),
                 "-o",
-                str(staged),
+                staged.name,
             ],
+            cwd=tmp,
             check=True,
         )
         staged.replace(library)

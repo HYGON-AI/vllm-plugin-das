@@ -259,6 +259,37 @@ def _prepare_sorting_routes(topk_ids, expert_map, global_num_experts, local_num_
     return torch.where(valid, mapped, -1).to(torch.int32), local_num_experts
 
 
+def ipc_prequant(hidden_states):
+    """Reuse IPC quantization only while the dispatched BF16 values are current."""
+    pair = getattr(hidden_states, "_hcu_prequant", None)
+    if pair is None:
+        return None
+    version = getattr(hidden_states, "_hcu_prequant_version", None)
+    # Python copies preserve attributes but reset the version counter or
+    # produce an inference tensor without one. Only reuse the original pair.
+    if version is not None and (
+        hidden_states.is_inference()
+        or version != (id(hidden_states), hidden_states._version)
+    ):
+        return None
+    if not isinstance(pair, tuple) or len(pair) != 2:
+        raise ValueError("Expected IPC INT8 activations and per-token scales")
+    q, scale = pair
+    if not (
+        isinstance(q, torch.Tensor)
+        and isinstance(scale, torch.Tensor)
+        and q.shape == hidden_states.shape
+        and scale.shape == (hidden_states.shape[0], 1)
+        and q.dtype == torch.int8
+        and scale.dtype == torch.float32
+        and q.device == scale.device == hidden_states.device
+        and q.is_contiguous()
+        and scale.is_contiguous()
+    ):
+        raise ValueError("Invalid IPC INT8 activations or per-token scales")
+    return pair
+
+
 def execute(
     *,
     native: object,
@@ -297,6 +328,7 @@ def execute(
         return output if reuse_output else torch.empty(
             (0, w2.shape[1]), dtype=output_dtype, device=hidden_states.device
         )
+    prequant = ipc_prequant(hidden_states)
     top_k = topk_ids.shape[1]
     routes = m * top_k
     block = config["BLOCK_SIZE_M"]
@@ -368,16 +400,7 @@ def execute(
     # so `first` needs no zero-init; when `masked_moe_sum` is active, `second`
     # also needs no zero-init because remote/invalid routes are skipped.
     first = torch.empty((routes, w1.shape[1]), dtype=output_dtype, device=device)
-    prequant = getattr(hidden_states, "_hcu_prequant", None)
-    if (
-        prequant is not None
-        and isinstance(prequant, tuple)
-        and len(prequant) == 2
-        and prequant[0].shape == hidden_states.shape
-        and prequant[0].dtype == torch.int8
-        and prequant[1].shape == (m, 1)
-        and prequant[1].dtype == torch.float32
-    ):
+    if prequant is not None:
         hidden_q, hidden_scale = prequant
     else:
         hidden_q, hidden_scale = per_token_quant_int8(hidden_states)
@@ -470,21 +493,9 @@ def execute(
     result = output if reuse_output else torch.empty(
         (m, w2.shape[1]), dtype=output_dtype, device=device
     )
-    ipc_sizes = getattr(hidden_states, "_hcu_ipc_sizes", None)
-    if (
-        (masked_sum is not None or sum_op is not None)
-        and ipc_sizes is not None
-        and reuse_output
-        and output_dtype == torch.bfloat16
-        and w2.shape[1] == 2048
-        and top_k <= 32
-        and len(ipc_sizes) == 2
-        and ipc_sizes[0] + ipc_sizes[1] == m
-        and os.environ.get("VLLM_HCU_FUSED_MOE_SUM_RS", "1") != "0"
-    ):
-        # Defer masked_moe_sum directly into 2-GPU HSW IPC ReduceScatter!
-        result._hcu_deferred_moe_sum = (second, topk_ids, expert_map, global_num_experts)
-        return result
+    # The expert output is public before combine. A wrapper can read or
+    # replace it, and a peer taking Triton must use the same RS protocol.
+    # Finish the local reduction here, including for reusable output buffers.
     if sum_op is not None:
         sum_op(second, topk_ids, expert_map, result, global_num_experts)
     elif masked_sum is not None:

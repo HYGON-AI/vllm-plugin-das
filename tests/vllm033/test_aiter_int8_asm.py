@@ -12,6 +12,20 @@ sys.path.insert(
 from hcu_vllm_das.moe import fused_moe_aiter as provider, int8_asm
 
 
+def test_ipc_prequant_rejects_invalid_carrier_data():
+    carrier = torch.empty((3, 8), dtype=torch.bfloat16)
+    assert int8_asm.ipc_prequant(carrier) is None
+    q = torch.ones_like(carrier, dtype=torch.int8)
+    scale = torch.ones((3, 1), dtype=torch.float32)
+    carrier._hcu_prequant = (q, scale)
+    assert int8_asm.ipc_prequant(carrier) is carrier._hcu_prequant
+    for pair in ((q,), (q[:, :-1], scale), (q, scale.flatten()), (q, scale.half()),
+                 (q.float(), scale), (q, scale.to("meta"))):
+        carrier._hcu_prequant = pair
+        with pytest.raises(ValueError, match="IPC INT8"):
+            int8_asm.ipc_prequant(carrier)
+
+
 def arguments(device="cpu"):
     return dict(
         hidden_states=torch.empty((3, 8), dtype=torch.bfloat16, device=device),
@@ -36,6 +50,53 @@ def arguments(device="cpu"):
         w1_zp=None,
         w2_zp=None,
     )
+
+
+def test_ipc_asm_returns_materialized_output_before_combine(monkeypatch):
+    a = arguments()
+    a["hidden_states"] = torch.ones((3, 2048), dtype=torch.bfloat16)
+    a["hidden_states"]._hcu_ipc_sizes = [1, 2]
+    a["w1"] = torch.empty((4, 12, 2048), dtype=torch.int8)
+    a["w2"] = torch.empty((4, 2048, 6), dtype=torch.int8)
+    a["w2_scale"] = torch.ones((4, 2048, 1))
+    a["topk_ids"][:, 1] = 1  # Expert 1 is remote and its slot is unwritten.
+    output = torch.full_like(a["hidden_states"], float("nan"))
+    for name in ("USE_CUSTOM_OPS", "FUSED_MOE_SUM_RS", "MASKED_MOE_SUM", "DPEP_ACT_QUANT"):
+        monkeypatch.setenv("VLLM_HCU_" + name, "1")
+    monkeypatch.setenv("VLLM_HCU_MOE_MAP_SORT", "0")
+    # Only the first GEMM scratch needs to qualify for the device operators.
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t.shape == (6, 12)))
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(_custom_ops=None))
+    quant = SimpleNamespace(per_token_quant_int8=lambda x: (x.to(torch.int8), torch.ones(3, 1)))
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.quantization.utils.int8_utils", quant)
+
+    def gemm(out, *args):
+        if out.ndim == 3:
+            out.fill_(float("nan"))
+            out[:, 0].fill_(4)
+
+    def masked_sum(second, ids, mapping, dst, num_experts):
+        dst.copy_(second.masked_fill((mapping[ids] < 0).unsqueeze(-1), 0).sum(dim=1))
+
+    ops = {
+        "masked_moe_sum": masked_sum,
+        "fused_silu_mul_per_token_quant_int8": lambda x: (None, None),
+    }
+    monkeypatch.setattr(int8_asm, "prebuilt", lambda device, module, name, *args: ops[name])
+    native = SimpleNamespace(moe_sorting_fwd=lambda *args: None, asm_fmoe_a8=gemm)
+    result = int8_asm.execute(native=native, **a, output=output, qwen4_ops=True)
+
+    # Model both combine wrappers reading the expert output before IPC.
+    def combine(x):
+        return (x + 7)[:1]
+
+    def combine_into_output(x, dst):
+        return dst.copy_((x + 7)[1:])
+
+    assert result is output
+    assert torch.all(combine(result) == 11)
+    assert torch.all(combine_into_output(result, torch.empty_like(output[1:])) == 11)
+    assert getattr(result, "_hcu_deferred_moe_sum", None) is None
 
 
 @pytest.mark.parametrize(

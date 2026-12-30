@@ -54,6 +54,13 @@ def qwen4_optional_ops_enabled() -> bool:
     return _flag(_MASTER_SWITCH, default=True)
 
 
+def qwen4_silu_xblock_enabled() -> bool:
+    """Set VLLM_HCU_QWEN4_SILU_XBLOCK_1024=0 to use stock Triton tuning."""
+    return qwen4_optional_ops_enabled() and _flag(
+        "VLLM_HCU_QWEN4_SILU_XBLOCK_1024", default=True
+    )
+
+
 def gdn_ck_prefill_enabled() -> bool:
     """Allow the ``hcu-ck`` GDN prefill kernel; set ``VLLM_HCU_GDN_CK_PREFILL=0`` to veto it."""
 

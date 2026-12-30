@@ -418,6 +418,61 @@ def ep_inputs(tokens=1):
     return result
 
 
+@pytest.mark.parametrize("reason", ["config-miss", "padded-layout"])
+def test_ipc_int8_triton_fallback_ignores_carrier_storage(monkeypatch, reason):
+    args = ep_inputs(4)
+    lookups, events, received = [], [], []
+
+    def lookup(m, experts, *values, **kwargs):
+        lookups.append(experts)
+        if reason == "config-miss":
+            return False, None
+        profile = native_config()
+        profile.config["PADDED_K"] = 4096  # Selected, then rejected by ASM.
+        return True, profile
+
+    def no_launch(*args, **kwargs):
+        pytest.fail("rejected ASM configuration reached a native kernel")
+
+    vendor = SimpleNamespace(
+        MoeQuantType=SimpleNamespace(W8A8="int8_w8a8"), get_aiter_moe_config=lookup
+    )
+    monkeypatch.setitem(sys.modules, "aiter.moe", vendor)
+    monkeypatch.setitem(sys.modules, "aiter", SimpleNamespace(
+        moe_sorting_fwd=no_launch, asm_fmoe_a8=no_launch,
+    ))
+    monkeypatch.setattr(provider, "_record_once", lambda level, event, *a: events.append(event))
+
+    def quantize(x):
+        maximum = x.float().abs().amax(dim=1, keepdim=True).clamp_min(1e-10)
+        return (x.float() * (127 / maximum)).round().to(torch.int8), maximum / 127
+
+    def core(**kwargs):
+        assert kwargs["expert_map"] is args["expert_map"]
+        x = kwargs["hidden_states"]
+        received.append(x)
+        return quantize(x)
+
+    monkeypatch.setattr(provider, "_load_triton_fallback", lambda: core)
+    original = torch.full((4, 2048), 3.0, dtype=torch.bfloat16)
+    original[1] = torch.linspace(-0.37, 0.91, 2048)
+    original[2].zero_()
+    original[3] = torch.linspace(-11.0, 2.5, 2048)
+    args["hidden_states"] = original
+    q, scale = provider.apply_aiter_int8_moe(**args, allow_ep_global_profile=True)
+    assert received[-1] is original
+    for marker in (77, -88):
+        carrier = torch.full_like(original, marker)
+        carrier._hcu_prequant = (q, scale)
+        args["hidden_states"] = carrier
+        actual, actual_scale = provider.apply_aiter_int8_moe(**args, allow_ep_global_profile=True)
+        assert torch.equal(received[-1], (q.float() * scale).bfloat16())
+        assert torch.equal(actual, q)
+        assert torch.equal(actual_scale, scale)
+    assert lookups == ([128, 256] if reason == "config-miss" else [128]) * 3
+    assert events.count(f"fallback:{reason}") == 3
+
+
 # Expected plans come from the independently audited native stage.
 EP2_QUALIFIED_PROFILES = json.loads(
     (Path(__file__).parent / 'data/int8_ep2_gfx936_qualified_profiles.json').read_text()
@@ -447,13 +502,15 @@ def test_ep_uses_explicit_qualified_global_profile_after_real_local_miss(monkeyp
     assert any('ep-global-profile' in event for event in events)
 
 
-@pytest.mark.parametrize('kind', ['not-opted-in', 'tokens5', 'fp16', 'unknown-sol', 'shuffle', 'padded'])
+@pytest.mark.parametrize('kind', ['not-opted-in', 'invalid-block', 'fp16', 'unknown-sol', 'shuffle', 'padded'])
 def test_unqualified_ep_profile_uses_complete_official_fallback(monkeypatch, kind):
-    args = ep_inputs(5 if kind == 'tokens5' else 1)
+    args = ep_inputs(5 if kind == 'invalid-block' else 1)
     if kind == 'fp16':
         args['hidden_states'].dtype = torch.float16
         args['output_dtype'] = torch.float16
     profile = native_config()
+    if kind == 'invalid-block':
+        profile.config['BLOCK_SIZE_M'] = 0
     if kind == 'unknown-sol':profile.config['SOL_ID1'] = 99999
     if kind == 'shuffle':profile.need_shuffle = True
     if kind == 'padded':profile.config['PADDED_K'] = 4096
@@ -466,7 +523,7 @@ def test_unqualified_ep_profile_uses_complete_official_fallback(monkeypatch, kin
     monkeypatch.setattr(provider, '_load_aiter_api', lambda: api)
     monkeypatch.setattr(provider, '_load_triton_fallback', lambda: lambda **kw: fallbacks.append(kw) or 'fallback')
     assert provider.apply_aiter_int8_moe(**args, allow_ep_global_profile=kind != 'not-opted-in') == 'fallback'
-    assert lookups == ([128] if kind in ('not-opted-in', 'tokens5', 'fp16') else [128, 256])
+    assert lookups == ([128] if kind in ('not-opted-in', 'fp16') else [128, 256])
     assert fallbacks[0]['expert_map'] is args['expert_map']
     assert fallbacks[0]['w1'] is args['w1'] and fallbacks[0]['hidden_states'] is args['hidden_states']
 
@@ -507,10 +564,12 @@ def test_ep_compatibility_rejects_any_changed_stage_or_block(monkeypatch, tokens
 
 
 @pytest.mark.parametrize('tokens', [5, 7, 15, 33, 63, 65, 127, 129, 255, 257, 511, 513, 1023, 1025])
-def test_untested_token_counts_do_not_borrow_a_global_profile(monkeypatch, tokens):
+def test_ep_falls_back_after_local_and_global_miss_outside_fixed_plans(monkeypatch, tokens):
     args = ep_inputs(tokens)
     lookups, fallbacks = [], []
     def lookup(*values, **kwargs):
+        assert values[0] == tokens
+        assert kwargs["spec_sol_type"] == "asm"
         lookups.append(values[1])
         return False, SimpleNamespace(solution_type=None, config=None)
     monkeypatch.setattr(provider, '_load_aiter_api', lambda: SimpleNamespace(
@@ -519,7 +578,29 @@ def test_untested_token_counts_do_not_borrow_a_global_profile(monkeypatch, token
     ))
     monkeypatch.setattr(provider, '_load_triton_fallback', lambda: lambda **kw: fallbacks.append(kw) or 'fallback')
     assert provider.apply_aiter_int8_moe(**args, allow_ep_global_profile=True) == 'fallback'
-    assert lookups == [128]
+    assert lookups == [128, 256]
+    assert len(fallbacks) == 1
     assert fallbacks[0]['hidden_states'] is args['hidden_states']
     assert fallbacks[0]['w1'] is args['w1'] and fallbacks[0]['expert_map'] is args['expert_map']
     assert fallbacks[0]['use_int8_w8a8'] and fallbacks[0]['per_channel_quant']
+
+
+def test_ep_outside_fixed_plans_requires_opt_in_and_a_matching_token_count(monkeypatch):
+    args = ep_inputs(5)
+    lookups = []
+    profile = native_config()
+
+    def lookup(tokens, experts, *values, **kwargs):
+        lookups.append((tokens, experts))
+        return (True, profile) if (tokens, experts) == (5, 256) else (False, None)
+
+    api = SimpleNamespace(
+        quant_type_w8a8="int8_w8a8", get_config=lookup, aiter_moe=lambda **kw: kw["moe_config"]
+    )
+    monkeypatch.setattr(provider, "_load_aiter_api", lambda: api)
+    monkeypatch.setattr(provider, "_load_triton_fallback", lambda: lambda **kw: "fallback")
+    assert provider.apply_aiter_int8_moe(**args) == "fallback"
+    assert lookups == [(5, 128)]
+    lookups.clear()
+    assert provider.apply_aiter_int8_moe(**args, allow_ep_global_profile=True) is profile
+    assert lookups == [(5, 128), (5, 256)]

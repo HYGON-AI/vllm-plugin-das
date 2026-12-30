@@ -186,6 +186,15 @@ def _triton_fallback(
     expert_map: object,
     quant_config: object,
 ) -> object:
+    from .int8_asm import ipc_prequant
+
+    # Current IPC dispatch exposes real BF16, including any wrapper edits.
+    # Older unversioned carriers only stored the pair. Recover them locally.
+    if not hasattr(hidden_states, "_hcu_prequant_version"):
+        prequant = ipc_prequant(hidden_states)
+        if prequant is not None:
+            q, scale = prequant
+            hidden_states = (q * scale).to(hidden_states.dtype)
     return _load_triton_fallback()(
         hidden_states=hidden_states,
         w1=w1,

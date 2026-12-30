@@ -5,6 +5,7 @@ import runpy
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -116,6 +117,65 @@ assert not introduced, introduced
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux HIP build script")
+def test_ipc_workers_publish_from_separate_staging_paths(tmp_path: Path) -> None:
+    script = SOURCE_ROOT / "hcu_vllm_das/csrc/ipc_agrs/build.sh"
+    compiler = tmp_path / "hipcc"
+    compiler.write_text(
+        "#!/bin/sh\nset -eu\n"
+        'while [ "$1" != "-o" ]; do shift; done\n'
+        'test "$2" = libipc_agrs_v1.so\n'
+        'pwd >> "$OUTPUTS"\n'
+        'echo gfx936 > "$2"\n',
+        encoding="utf-8",
+    )
+    compiler.chmod(0o755)
+    library = tmp_path / "shared cache" / "libipc_agrs_v1.so"
+    outputs = tmp_path / "outputs"
+    env = dict(os.environ, HIPCC=str(compiler), OUTPUTS=str(outputs))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        builds = [
+            pool.submit(subprocess.run, ["bash", script, library], env=env,
+                        check=True, timeout=30)
+            for _ in range(2)
+        ]
+        for build in builds:
+            build.result()
+    assert len(set(outputs.read_text().splitlines())) == 2
+    assert list(library.parent.iterdir()) == [library]
+    assert library.read_bytes() == b"gfx936\n"
+
+    # A failed rebuild must not replace the last published library.
+    failed = subprocess.run(
+        ["bash", script, library], env=dict(env, HIPCC="/bin/false"),
+        check=False, timeout=30,
+    )
+    assert failed.returncode != 0
+    assert list(library.parent.iterdir()) == [library]
+    assert library.read_bytes() == b"gfx936\n"
+
+
+@pytest.mark.parametrize("hipcc", ["hipcc", "./hipcc", "tool chain/hipcc"])
+def test_gfx936_builder_stages_in_path_with_spaces(tmp_path, monkeypatch, hipcc):
+    builder = runpy.run_path(str(SOURCE_ROOT / "hcu_vllm_das/build_qwen4_gfx936.py"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HIPCC", hipcc)
+    library = Path("shared cache") / "libipc_agrs_v1.so"
+
+    def compile_library(command, *, cwd, check):
+        assert check
+        assert command[0] == ("hipcc" if hipcc == "hipcc" else str(tmp_path / hipcc))
+        assert Path(command[-3]).is_absolute() and Path(command[-3]).is_file()
+        assert command[-2:] == ["-o", library.name]
+        assert Path(cwd).parent.resolve() == library.parent.resolve()
+        (Path(cwd) / library.name).write_bytes(b"gfx936")
+
+    monkeypatch.setattr(subprocess, "run", compile_library)
+    builder["build_library"]("ipc_agrs", library)
+    assert library.read_bytes() == b"gfx936"
+    assert list(library.parent.iterdir()) == [library]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux HIP wheel")
 def test_gfx936_wheel_bundles_only_qwen4_libraries(tmp_path: Path) -> None:
     # Exercise the build backend on CPU CI without requiring DTK.
@@ -141,10 +201,10 @@ def test_gfx936_wheel_bundles_only_qwen4_libraries(tmp_path: Path) -> None:
     assert "-py3-none-linux_" in wheel.name
     with ZipFile(wheel) as archive:
         libraries = [name for name in archive.namelist() if name.endswith(".so")]
-        assert len(libraries) == 3
+        assert len(libraries) == 4
         assert {"/".join(name.split("/")[-3:]) for name in libraries} == {
             f"hcu_vllm_das/_gfx936/lib{name}_v1.so"
-            for name in ("fast_metadata", "skinny_lm_head", "gdn_conv_ssm_mtp_nt")
+            for name in ("fast_metadata", "skinny_lm_head", "gdn_conv_ssm_mtp_nt", "ipc_agrs")
         }
         assert all(archive.read(name) == b"gfx936\n" for name in libraries)
 
@@ -188,6 +248,10 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
             assert path in names
             assert archive.read(path) == (PROJECT_ROOT / "src" / path).read_bytes()
         assert not any(name.endswith(".so") for name in names)
+        for filename in ("ipc_agrs/build.sh", "dspine2/indexed_scores.hip",
+                         "dspine2/weighted_embedding.hip"):
+            member = f"hcu_vllm_das/csrc/{filename}"
+            assert archive.read(member) == (PROJECT_ROOT / "src" / member).read_bytes()
         assert "triton_tmp_dir/minimax31_decode_remap.py" in names
         assert "triton_tmp_dir/minimax31_dspark_attention.py" in names
         installed = tmp_path / "installed"
