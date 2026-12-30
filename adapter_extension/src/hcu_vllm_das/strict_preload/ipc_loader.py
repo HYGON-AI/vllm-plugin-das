@@ -32,7 +32,8 @@ from .protocol import (
     DISK_FORMATS, GET_SOURCE, GET_STATE, RELEASE, UnsupportedWeightCacheModeError,
     PrimarySource, QuantLayout, model_identity, quant_config_hash, secondary_identity, secondary_sources,
     WeightCacheKey, WeightCacheState, attention_layout, bias_layout, changed_biases,
-    close_entries, embedding_layout, hash_checkpoint, hash_engram_config, hash_ple_config,
+    close_entries, constructed_embedding_layout, embedding_layout, hash_checkpoint,
+    hash_engram_config, hash_ple_config,
     multimodal_layout, pp_layer_range, rotary_signature,
 )
 
@@ -503,7 +504,9 @@ class IpcModelLoader(native.IpcModelLoader):
         self._cache_key = None
         with rollback_model_on_error(vllm_config, model_config):
             quant = QuantLayout.from_config(model_config, vllm_config.kernel_config)
-            layout = _ReloadLayout.from_config(model_config, vllm_config)
+            layout = _ReloadLayout.from_config(model_config, vllm_config)._replace(
+                tie_word_embeddings=constructed_embedding_layout(model_config),
+            )
             model = super()._fallback_load(vllm_config, model_config, prefix)
             if isinstance(model, torch.nn.Module):
                 # Constructors can resolve draft layer types and RoPE in place.
@@ -541,6 +544,13 @@ class IpcModelLoader(native.IpcModelLoader):
         try:
             with rollback_model_on_error(vllm_config, model_config), _isolated_rope_cache():
                 self._check_lookup(model_config, self._cache_key)
+                if embedding_layout(model_config) != self._cache_key.tie_word_embeddings:
+                    raise CacheConfigMismatchError("tie_word_embeddings changed before IPC mapping")
+                # The request matched the original producer key. Predict what
+                # _check_sources must see before it accepts any mapped tensor.
+                self._cache_key = replace(
+                    self._cache_key, tie_word_embeddings=constructed_embedding_layout(model_config),
+                )
                 prepare_ple(vllm_config, model_config)
                 self._check_mapping_quantization()
                 model = super()._build_model(vllm_config, model_config, prefix, state)

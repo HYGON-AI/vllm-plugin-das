@@ -16,7 +16,7 @@ def rollback_layout_on_error(model_config):
     # Cohere EAGLE replaces hf_config.layer_types, which need not be the
     # text config's list. Other constructors edit nested RoPE data in place.
     fields = ("layer_types", "mlp_layer_types", "mtp_layer_types",
-              "mtp_mlp_layer_types", "rope_parameters", "rope_scaling")
+              "mtp_mlp_layer_types", "rope_parameters", "rope_scaling", "tie_word_embeddings")
     owners, containers = {}, {}
 
     def remember(value):

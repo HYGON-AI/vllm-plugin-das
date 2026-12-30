@@ -702,6 +702,83 @@ def test_zero_copy_requires_worker_guard(pair, tmp_path, monkeypatch, fallback):
             client.load_model(pair.runtime, pair.config)
 
 
+def _qwen3_vl_moe_config(cfg):
+    cfg.hf_text_config = NS(model_type="qwen3_vl_moe_text", tie_word_embeddings=True)
+    cfg.hf_config = NS(model_type="qwen3_vl_moe", tie_word_embeddings=False,
+                       architectures=["Qwen3VLMoeForConditionalGeneration"],
+                       text_config=cfg.hf_text_config)
+
+
+@pytest.mark.parametrize("mode", ["copy", "zero_copy"])
+def test_qwen3_vl_moe_forwarded_embeddings(pair, tmp_path, monkeypatch, mode):
+    from hcu_vllm_das.qwen3_vl_tie_embeddings import _forward_to_text_config
+
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    _qwen3_vl_moe_config(pair.config)
+    request = copy.deepcopy(pair.config)
+
+    def construct(cfg):
+        _forward_to_text_config(cfg.hf_config)
+        return _tiny_lm(cfg.hf_text_config.tie_word_embeddings)
+
+    pair.loader.create_model = lambda *a: construct(pair.config)
+    owner, client = pair.start(mode=mode)
+    assert owner.cache_key.tie_word_embeddings == (False, True, True, False)
+    assert owner.model.lm_head.weight is not owner.model.model.embed_tokens.weight
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(ipc_loader.native, "process_weights_after_loading", lambda *a: None)
+    monkeypatch.setattr(client, "_watch_daemon", lambda: None)
+    monkeypatch.setattr(client, "_send_release", lambda: None)
+    for module in (ipc_loader, ipc_loader.native):
+        monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
+
+    # Two fresh consumers must both negotiate the unmodified request.
+    for _ in range(2):
+        cfg = pair.runtime.model_config = copy.deepcopy(request)
+        monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: construct(cfg))
+        target = client.load_model(pair.runtime, cfg)
+        assert target.lm_head.weight is not target.model.embed_tokens.weight
+        assert target._hcu_ipc_layout.tie_word_embeddings == (False, False, False, False)
+        assert torch.equal(target.lm_head.weight, owner.model.lm_head.weight)
+        client.load_weights(target, cfg)
+        cfg.hf_text_config.tie_word_embeddings = True
+        with pytest.raises(CacheConfigMismatchError, match="tie_word_embeddings"):
+            client.load_weights(target, cfg)
+
+    # A different original request is not interchangeable, even if its
+    # constructor would have produced the same layout.
+    cfg.hf_text_config.tie_word_embeddings = False
+    with pytest.raises(CacheConfigMismatchError, match="tie_word_embeddings"):
+        client.load_model(pair.runtime, cfg)
+    cfg.hf_text_config.tie_word_embeddings = True
+    monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: _tiny_lm(False))
+    with pytest.raises(CacheConfigMismatchError, match="tie_word_embeddings"):
+        client.load_model(pair.runtime, cfg)
+
+
+@pytest.mark.parametrize("case", ["plain", "distinct", "checkpoint", "missing", "post_load"])
+def test_qwen3_vl_moe_rejects_other_embedding_changes(pair, tmp_path, case):
+    from hcu_vllm_das.qwen3_vl_tie_embeddings import _forward_to_text_config
+
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    cfg = pair.config
+    _qwen3_vl_moe_config(cfg)
+    if case == "plain":
+        cfg.hf_config.model_type = "qwen3_moe"
+        cfg.hf_config.architectures = ["Qwen3MoeForCausalLM"]
+    elif case == "distinct":
+        cfg.hf_text_config = copy.deepcopy(cfg.hf_config.text_config)
+    elif case == "checkpoint":
+        cfg.word_embeddings_untied_by_checkpoint = True
+    elif case == "post_load":
+        pair.loader.load_weights = lambda *a: setattr(cfg.hf_text_config, "tie_word_embeddings", True)
+    if case != "missing":
+        pair.loader.create_model = lambda *a: _forward_to_text_config(cfg.hf_config) or _tiny_lm(False)
+    with pytest.raises(RuntimeError, match="Embedding sharing changed"):
+        pair.start()
+    assert cfg.hf_config.text_config.tie_word_embeddings is True
+
+
 @pytest.mark.parametrize("field", ["hf_text_config", "text_config", "checkpoint"])
 def test_effective_text_layout_is_in_key(pair, tmp_path, field):
     torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")

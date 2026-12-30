@@ -22,7 +22,8 @@ from .model import packing_matches, prepare_ple, private_buffers, quant_layout, 
 from .protocol import (
     GET_SOURCE, GET_STATE, RELEASE, PrimarySource, QuantLayout, TensorEntry, WeightCacheKey,
     attention_layout, bias_layout, changed_biases, defer_checkpoint, embedding_layout, hash_checkpoint,
-    close_entries, model_identity, multimodal_layout, pp_layer_range, rotary_signature,
+    close_entries, constructed_embedding_layout, model_identity, multimodal_layout,
+    pp_layer_range, rotary_signature,
     secondary_identity, secondary_sources,
 )
 
@@ -164,6 +165,8 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         with native.set_default_torch_dtype(self.model_config.dtype):
             with device:
                 model = loader.create_model(config, self.model_config)
+            if embedding_layout(self.model_config) != self._expected_embeddings:
+                raise RuntimeError("Embedding sharing changed during preload construction")
             check_ipc_quant_support(model)
             self._check_load_layout()
             if self.cache_key.is_draft:
@@ -229,6 +232,10 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
 
     def _load_and_validate_model(self):
         self._check_load_layout()
+        requested = getattr(self, "_loaded_embeddings", self.cache_key.tie_word_embeddings)
+        if embedding_layout(self.model_config) != requested:
+            raise RuntimeError("Embedding sharing changed before preload")
+        self._expected_embeddings = constructed_embedding_layout(self.model_config)
         prepare_ple(self.vllm_config, self.model_config)
         with export_host_weights():
             model = self._load_model()
@@ -244,7 +251,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
             raise RuntimeError("attention_layout changed during preload")
         if changed := changed_biases(bias_layout(self.model_config), key.linear_biases):
             raise RuntimeError(f"{changed} changed during preload")
-        if embedding_layout(self.model_config) != key.tie_word_embeddings:
+        if embedding_layout(self.model_config) != self._expected_embeddings:
             raise RuntimeError("Embedding sharing changed during preload")
         if pp_layer_range(self.model_config, key.pp_rank, key.pp_size) != key.pp_layers:
             raise RuntimeError("PP layer range changed during preload")
@@ -257,6 +264,7 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         if not packing_matches(model, self.model_config, processed=True):
             raise RuntimeError("Packed quantization layout differs from the daemon key")
         self.loaded_rope_parameters_hash = hash_rope_parameters(self.model_config)
+        self._loaded_embeddings = self._expected_embeddings
         return model
 
     def _handle_connection(self, conn: socket.socket) -> None:
@@ -306,7 +314,15 @@ class WeightCacheDaemon(native.WeightCacheDaemon):
         resolved = getattr(self, "_draft_layout", key.attention_layout)
         if key.is_draft and request.get("is_reload"):
             key = replace(key, attention_layout=resolved)
+        # Initial clients present the original request. In-place reloads use
+        # the already constructed model, including its resolved text flags.
+        embeddings = getattr(self, "_loaded_embeddings", key.tie_word_embeddings)
+        if request.get("is_reload"):
+            key = replace(key, tie_word_embeddings=embeddings)
         mismatched = key.mismatched_fields(client_key)
+        if ("tie_word_embeddings" not in mismatched
+                and embedding_layout(self.model_config) != embeddings):
+            mismatched.append("tie_word_embeddings")
         if ("attention_layout" not in mismatched
                 and attention_layout(self.model_config) != resolved):
             mismatched.append("attention_layout")
