@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 
 
+PLE_TARGET_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
+
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _MASTER_SWITCH = "VLLM_HCU_USE_CUSTOM_OPS"
