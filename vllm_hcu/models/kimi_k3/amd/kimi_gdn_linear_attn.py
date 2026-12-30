@@ -532,8 +532,8 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
         if attn_metadata_raw is None:
             return
 
-        # Vendor-specific KDA kernels: AMD/ROCm and NVIDIA keep their own copies
-        # under kimi_k3/{amd,nvidia}/ops so each can diverge independently.
+        # Vendor-specific KDA kernels: ROCm and NVIDIA keep their own copies
+        # in separate backend directories so each can evolve independently.
         # On ROCm the decode/recurrent kernels dispatch to boltops; the prefill
         # orchestration (chunk_kda_with_fused_gate) stays vendored in vLLM.
         if current_platform.is_rocm():

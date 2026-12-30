@@ -104,8 +104,8 @@ RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
 # 构建完成后移除内网 pip 源, 避免运行时意外拉取内网依赖
 RUN rm -rf ~/.pip/pip.conf
 
-# amdsmi 库路径固化到镜像 ENV: ~/.bashrc 只对交互/登录 shell 生效,
-# docker run 直接给命令或 k8s 启动时读不到, amdsmi 动态库会找不到
+# 将管理库路径写入镜像 ENV，避免依赖仅在交互式或登录 shell 中加载的 ~/.bashrc。
+# 这样 docker run 和 Kubernetes 启动的进程也能找到动态库。
 ENV LD_LIBRARY_PATH=/usr/local/lib/python3.10/dist-packages/amdsmi:$LD_LIBRARY_PATH
 
 # /etc/image.info (口径同基础镜像 dtk 段: ASCII 大字 + 名称/构建时间, 容器启动时由
