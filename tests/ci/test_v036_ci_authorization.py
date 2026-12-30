@@ -10,7 +10,7 @@ import tempfile
 import textwrap
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -294,7 +294,7 @@ class DispatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 DISPATCH.dispatch('42', 'a' * 40, '77')
 
-    def test_bot_needs_active_confirmation_for_this_exact_child_and_pr(self):
+    def child_context(self):
         env = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REPOSITORY='test/repository',
                    GITHUB_REF='refs/heads/main', GITHUB_SHA='b' * 40, GITHUB_ACTOR='github-actions[bot]',
                    GITHUB_RUN_ID='88', GITHUB_RUN_ATTEMPT='1')
@@ -309,6 +309,66 @@ class DispatchTests(unittest.TestCase):
                     'actions/runs/77/jobs?filter=latest&per_page=100': {'jobs': [job]}}[
                         path.removeprefix('/repos/test/repository/')]
 
+        return event, env, parent, job, pull, github
+
+    def test_child_recovers_one_503_per_read_and_checks_fresh_data(self):
+        for endpoint in ('/actions/runs/77', '/jobs?filter=latest&per_page=100', '/pulls/42'):
+            for wrapped in (True, False):
+                event, env, *_, github = self.child_context()
+                seen = []
+
+                def read(path):
+                    seen.append(path)
+                    if path.endswith(endpoint) and seen.count(path) == 1:
+                        error = urllib.error.HTTPError(path, 503, 'Unavailable', {}, None)
+                        if not wrapped:
+                            raise error
+                        with patch.object(RESOLVER.AUTH.urllib.request, 'urlopen', side_effect=error):
+                            return RESOLVER.AUTH._github_json('https://example.invalid' + path, 'test')
+                    return github(path)
+
+                with self.subTest(endpoint=endpoint, wrapped=wrapped), patch.object(RESOLVER.time, 'sleep') as delay:
+                    self.assertEqual(RESOLVER.resolve(event, env, read)['dispatch_authorized'], 'true')
+                    self.assertEqual(len(seen), 4)
+                    self.assertEqual(sum(path.endswith(endpoint) for path in seen), 2)
+                    delay.assert_called_once_with(2)
+
+    def test_child_rejects_missing_authorization_after_retry(self):
+        for index in range(3):
+            event, env, parent, job, pull, _ = self.child_context()
+            responses = [parent, {'jobs': [job]}, pull]
+            responses.insert(index, urllib.error.HTTPError('read', 503, 'Unavailable', {}, None))
+            if index == 0:
+                parent['status'] = 'completed'
+            elif index == 1:
+                job['name'] = 'Confirm HCU 89 for PR 42 at ' + 'a' * 40
+            else:
+                pull['head']['sha'] = 'c' * 40
+            api = Mock(side_effect=responses)
+            with self.subTest(index=index), patch.object(RESOLVER.time, 'sleep') as delay:
+                with self.assertRaises(RESOLVER.AUTH.AuthorizationError):
+                    RESOLVER.resolve(event, env, api)
+                self.assertEqual(api.call_count, index + 2)
+                delay.assert_called_once_with(2)
+
+    def test_child_does_not_retry_permanent_errors_or_extend_queue_budget(self):
+        event, env, *_ = self.child_context()
+        for code, count in [(503, 3), (403, 1), (404, 1)]:
+            api = Mock(side_effect=urllib.error.HTTPError('read', code, 'Unavailable', {}, None))
+            with self.subTest(code=code), patch.object(RESOLVER.time, 'sleep') as delay:
+                with self.assertRaises(urllib.error.HTTPError):
+                    RESOLVER.resolve(event, env, api)
+                self.assertEqual(api.call_count, count)
+                self.assertEqual([c.args[0] for c in delay.call_args_list], [2, 4][:count - 1])
+        api = Mock(side_effect=TimeoutError())
+        with patch.object(RESOLVER, 'CONFIRM_QUEUE_SECONDS', 1), patch.object(RESOLVER.time, 'sleep') as delay:
+            with self.assertRaises(TimeoutError):
+                RESOLVER.resolve(event, env, api)
+            api.assert_called_once()
+            delay.assert_not_called()
+
+    def test_bot_needs_active_confirmation_for_this_exact_child_and_pr(self):
+        event, env, parent, job, pull, github = self.child_context()
         result = RESOLVER.resolve(event, env, github)
         self.assertEqual(result['head_sha'], 'a' * 40)
         self.assertEqual(result['dispatch_authorized'], 'true')

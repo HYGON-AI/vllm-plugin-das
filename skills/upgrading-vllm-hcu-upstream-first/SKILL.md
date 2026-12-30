@@ -731,9 +731,11 @@ Bind the child to that active parent confirmation job before any PR checkout.
 Allow up to 15 minutes on a monotonic clock for a queued confirmation to start.
 Only an exact, running confirmation authorizes the child. Reject cancellation,
 identity changes and expiration. Recheck the live PR and base after the wait.
-Bound dispatcher GET requests to three attempts for timeouts and 502/503/504,
-including changed files and the final live PR check. Validate the fresh head
-and base after recovery. Never repeat the dispatch POST.
+Use the same bounded GET policy in the dispatcher and child resolver. On
+timeouts or HTTP 502/503/504, retry at most twice after 2 and 4 seconds within
+the original queue deadline. Cover parent status, jobs, PR metadata, changed
+files and the final PR check. Revalidate fresh responses. Reject permission
+errors immediately and never repeat the dispatch POST.
 An automatic run cannot supply a candidate image. Require a successful source
 check and both hardware jobs on that same child before reporting success.
 Test cancellation, stale heads, skipped devices and a foreign run ID. Never

@@ -5,12 +5,15 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import sys
 import time
-import urllib.error
 import urllib.request
 
 
+read_with_retry = runpy.run_path(
+    str(Path(__file__).with_name("check_hcu_ci_authorization.py"))
+)["read_with_retry"]
 WORKFLOW = "hcu-pr-ci-v036.yml"
 REQUIRED = {
     "resolve-target", "select", "authorize-device", "v036-source-contract",
@@ -68,17 +71,8 @@ def dispatch(number, head, parent):
 
 
 def read_github(path):
-    """Retry transient reads only. A dispatch POST must never be replayed."""
-    for delay in (2, 4, None):
-        try:
-            return github(path)
-        except (TimeoutError, urllib.error.URLError) as exc:
-            transient = (isinstance(exc, TimeoutError)
-                         or isinstance(getattr(exc, "reason", None), TimeoutError)
-                         or getattr(exc, "code", None) in (502, 503, 504))
-            if not transient or delay is None:
-                raise
-            time.sleep(delay)
+    # Only GET paths go through this helper. Never replay a dispatch POST.
+    return read_with_retry(github, path)
 
 
 def confirm(child, base):

@@ -42,11 +42,13 @@ def check_dispatch(environment, github, parent, number, head):
     path = f'/repos/{environment["GITHUB_REPOSITORY"]}/actions/runs/{parent}'
     deadline = time.monotonic() + CONFIRM_QUEUE_SECONDS
     while time.monotonic() < deadline:
-        run = github(path)
+        run = AUTH.read_with_retry(github, path, deadline=deadline)
         if (run.get("event") != "pull_request_target" or run.get("path") != WORKFLOW
                 or run.get("status") != "in_progress" or str(run.get("id")) != parent):
             raise AUTH.AuthorizationError("invalid or inactive authorization run")
-        jobs = github(path + "/jobs?filter=latest&per_page=100")["jobs"]
+        jobs = AUTH.read_with_retry(
+            github, path + "/jobs?filter=latest&per_page=100", deadline=deadline
+        )["jobs"]
         confirmations = [j for j in jobs if j["name"].startswith("Confirm HCU ")]
         if confirmations:
             if len(confirmations) != 1 or confirmations[0]["name"] != marker:
@@ -99,7 +101,7 @@ def resolve(event, environment, github):
     if parent:
         check_dispatch(environment, github, parent, number, expected)
     # Read the live head and base *after* any runner queue delay.
-    pull = github(f"/repos/{repository}/pulls/{number}")
+    pull = AUTH.read_with_retry(github, f"/repos/{repository}/pulls/{number}")
     if (not isinstance(pull, dict) or pull.get("state") != "open"
             or pull.get("number") != int(number)
             or pull.get("base", {}).get("ref") != "main"
@@ -115,7 +117,9 @@ def resolve(event, environment, github):
         # Explicit dispatch binds this actor's authorization to expected_head.
         # A persistent ready-hcu label never grants manual authorization.
         from urllib.parse import quote
-        permission = github(f"/repos/{repository}/collaborators/{quote(actor, safe='')}/permission")
+        permission = AUTH.read_with_retry(
+            github, f"/repos/{repository}/collaborators/{quote(actor, safe='')}/permission"
+        )
         if permission.get("permission") not in AUTH.TRUSTED_PERMISSIONS:
             raise AUTH.AuthorizationError("manual PR execution requires a trusted dispatch actor")
     result = dict(head_sha=expected, base_sha=sha(pull["base"].get("sha")),
