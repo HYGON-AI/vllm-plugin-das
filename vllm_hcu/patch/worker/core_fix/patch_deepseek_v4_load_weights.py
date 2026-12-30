@@ -29,9 +29,9 @@ def _scale_alias(name: str) -> str | None:
 
 
 def apply_to_module(module: ModuleType) -> bool:
-    amd_model = load_exact_module(TARGET_MODULE, module)
+    core_model = load_exact_module(TARGET_MODULE, module)
     model_class = require_class(
-        amd_model,
+        core_model,
         "DeepseekV4Model",
         f"{TARGET_MODULE}.DeepseekV4Model",
     )

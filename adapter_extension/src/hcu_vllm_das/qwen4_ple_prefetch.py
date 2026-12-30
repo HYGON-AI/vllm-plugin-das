@@ -345,7 +345,7 @@ def _bind_model_ple_chain(model) -> tuple[object, ...]:
     return tuple(local)
 
 
-def _patch_amd_model(model_module: ModuleType) -> bool:
+def _patch_rocm_model(model_module: ModuleType) -> bool:
     if getattr(model_module, _MODEL_MARKER, False):
         return False
     model_cls = getattr(model_module, "Qwen4ExpModel", None)
@@ -404,7 +404,7 @@ def _patch_amd_model(model_module: ModuleType) -> bool:
     return True
 
 
-def _patch_amd_ple_layer(ple_module: ModuleType) -> bool:
+def _patch_rocm_ple_layer(ple_module: ModuleType) -> bool:
     if getattr(ple_module, _PLE_MARKER, False):
         return False
     ngram_cls = getattr(ple_module, "Qwen4ExpNGramEmbedding", None)
@@ -518,12 +518,12 @@ def install() -> bool:
         if _INSTALLED:
             return True
         import vllm.compilation.cuda_graph as cg_mod
-        import vllm.models.qwen4_exp.amd.model as amd_model_mod
-        import vllm.models.qwen4_exp.amd.ple_layer as amd_ple_mod
+        import vllm.models.qwen4_exp.amd.model as model_mod
+        import vllm.models.qwen4_exp.amd.ple_layer as ple_mod
 
         _ensure_custom_ops_registered()
-        _patch_amd_model(amd_model_mod)
-        _patch_amd_ple_layer(amd_ple_mod)
+        _patch_rocm_model(model_mod)
+        _patch_rocm_ple_layer(ple_mod)
         _patch_cudagraph_wrapper(cg_mod)
         _INSTALLED = True
         logger.info("Installed HCU Qwen4Exp PLE async prefetch stream")
