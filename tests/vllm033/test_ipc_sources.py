@@ -3256,7 +3256,7 @@ def _ple_table(kind, rank, padding=0):
     from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEPerRowEmbeddingMethod
     from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
     from hcu_vllm_das.quantization.qwen4_channel_fp8 import Qwen4Bf16PleMethod
-    from hcu_vllm_das.qwen4.ple_amd import HcuQwen4NGramEmbedding
+    from hcu_vllm_das.qwen4.ple_loader import HcuQwen4NGramEmbedding
 
     # Exercise the checkpoint loader without a device or UVA registration.
     layer = HcuQwen4NGramEmbedding.__new__(HcuQwen4NGramEmbedding)
@@ -3341,7 +3341,7 @@ def test_inferred_ple_scale_coverage(linear_ipc, tmp_path, defect, reason):
 
 @pytest.mark.parametrize("kind", ["bf16", "inferred"])
 def test_ple_incremental_coverage(linear_ipc, tmp_path, kind):
-    from hcu_vllm_das.qwen4.ple_amd import ple_weight_update
+    from hcu_vllm_das.qwen4.ple_loader import ple_weight_update
 
     model = _ple_table(kind, 1)
     shards = _ple_shards(tmp_path, kind, None)
@@ -3374,7 +3374,7 @@ def _ple_worker(model, monkeypatch):
     from vllm.distributed.weight_transfer.nccl_engine import NCCLWeightTransferEngine
     from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
     from hcu_adapter.bridges import vllm_worker
-    from hcu_vllm_das.qwen4.ple_amd import ple_weight_update
+    from hcu_vllm_das.qwen4.ple_loader import ple_weight_update
 
     model._hcu_ple_weight_update = partial(ple_weight_update, model)
     record_metadata_for_reloading(model)
@@ -3462,7 +3462,7 @@ def test_ple_worker_transfer(linear_ipc, monkeypatch, tmp_path, kind, rank, spli
 
 def _ple_tables(kind, rank, tmp_path):
     from vllm.model_executor.models.utils import AutoWeightsLoader
-    from hcu_vllm_das.qwen4.ple_amd import ple_checkpoint_loading
+    from hcu_vllm_das.qwen4.ple_loader import ple_checkpoint_loading
 
     class Tables(torch.nn.Module):
         def load_weights(self, weights):
@@ -3702,11 +3702,11 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch, kind, defec
     from hcu_adapter.infra import hcu_config, registry
     from hcu_vllm_das.quantization import qwen4_channel_fp8 as fp8
     from hcu_vllm_das.quantization import qwen4_channel_int8 as int8
-    from hcu_vllm_das.qwen4 import ple, ple_amd
+    from hcu_vllm_das.qwen4 import ple, ple_loader
     from hcu_vllm_das.strict_preload import host_weights, model as storage
 
     # Mirror qwen4.model registration without modifying unrelated model classes.
-    monkeypatch.setattr(ple_layer, "Qwen4ExpNGramEmbedding", ple_amd.HcuQwen4NGramEmbedding)
+    monkeypatch.setattr(ple_layer, "Qwen4ExpNGramEmbedding", ple_loader.HcuQwen4NGramEmbedding)
     monkeypatch.setattr(embedding.Qwen4ExpPLEEmbeddingMethod, "from_quant_config",
                         staticmethod(ple.from_quant_config))
     monkeypatch.setattr(registry, "_OVERRIDES", registry._OVERRIDES.copy())
@@ -3718,7 +3718,7 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch, kind, defec
     monkeypatch.setattr(embedding, "get_tp_group", lambda: group)
     monkeypatch.setattr(embedding, "get_etp_group", lambda: group)
     monkeypatch.setattr(embedding, "is_uva_available", lambda: True)
-    monkeypatch.setattr(ple_amd, "get_current_vllm_config", lambda: pair.runtime)
+    monkeypatch.setattr(ple_loader, "get_current_vllm_config", lambda: pair.runtime)
     for module in (config, fp8, int8, ple):
         monkeypatch.setattr(module, "get_current_vllm_config_or_none", lambda: pair.runtime)
     for module in (torch_utils, fp8, embedding):
@@ -3831,7 +3831,7 @@ def test_qwen4_ple_host_ipc(pair, linear_ipc, tmp_path, monkeypatch, kind, defec
     del target, source
     gc.collect()
     assert not registered
-    monkeypatch.setattr(ple_amd.HcuQwen4NGramEmbedding, "_pinned_embedding_cls",
+    monkeypatch.setattr(ple_loader.HcuQwen4NGramEmbedding, "_pinned_embedding_cls",
                         staticmethod(lambda: original))
     with pytest.raises(RuntimeError, match="PLE consumer changed owner"):
         storage.check_ple_owner()

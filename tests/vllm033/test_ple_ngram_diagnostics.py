@@ -337,7 +337,7 @@ def test_lookahead_diagnostics_after_warmup(runtime, monkeypatch, compiled, over
         stub(f"vllm.models.qwen4_exp.{backend}", ple_layer=None)
         stub("vllm.utils.torch_utils", direct_register_custom_op=lambda *a, **kw: None)
         stub("hcu_vllm_das.environment", ple_prefetch_enabled=None)
-        stub(f"{package}.ple_{backend}", HcuQwen4NGramEmbedding=None)
+        stub(f"{package}.ple_loader", HcuQwen4NGramEmbedding=None)
         path = Path(runtime["__file__"]).with_name("ple_prefetch.py")
         spec = importlib.util.spec_from_file_location(f"{package}._test_prefetch", path)
         prefetch = importlib.util.module_from_spec(spec)
