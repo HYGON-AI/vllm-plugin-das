@@ -517,7 +517,10 @@ separate from the capacity and long-context checks.
 
 ### SlimQuant W4A8 storage
 
-For sparse indexers, check how Core constructed the local target and MTP
+Follow Core's checkpoint lookup order for sparse indexers. Read
+`quantization_config`, then `text_config.quantization_config`, then
+`compression_config`, advancing only when the prior value is absent or
+`None`. Check how Core constructed the local target and MTP
 `wk` layers. When Core rebuilt a layer in BF16 without a native scale,
 use the same INT8 selection rules as the linear loader, including exclusions
 and mixed-precision lists. Test both orders of the weight and per-row scale,
@@ -533,6 +536,14 @@ R1 EP8 the two INT4 weights per layer and rank total 672 MiB at local geometry
 provider output. Test IPC restore separately and keep the legacy provider's
 existing eligibility and IPC restrictions. Use `--moe-backend aiter` for the
 packed test and record the auto result separately.
+
+For numbered experts on slow mounts, compare Core's
+`--enable-ep-weight-filter` against the same launch without filtering.
+Verify local expert placement, replicated scales, MTP and generation before
+recommending the flag. Respect incompatible static mappings and draft
+layouts. Record foreground load and readiness times separately from
+background prefetch. Multithreaded safetensors loading in 0.36 bypasses
+this per-expert filter.
 
 ### DSpark checkpoint loading
 

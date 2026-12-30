@@ -149,7 +149,13 @@ def _indexer_selector(model, cfg):
 def _selection(model):
     from ..environment import optional_custom_ops_allowed
 
-    cfg = getattr(getattr(model, "config", None), "quantization_config", None)
+    # Match Core's get_quant_config. An explicit empty declaration also wins.
+    hf = getattr(model, "config", None)
+    cfg = getattr(hf, "quantization_config", None)
+    if cfg is None:
+        cfg = getattr(getattr(hf, "text_config", None), "quantization_config", None)
+    if cfg is None:
+        cfg = getattr(hf, "compression_config", None)
     if (isinstance(cfg, dict) and cfg.get("quant_method") in ("compressed-tensors", "slimquant_w4a8")
             and optional_custom_ops_allowed()):
         return _indexer_selector(model, cfg)

@@ -95,7 +95,8 @@ def test_global_linear_w8a8_obeys_core_targets_and_reload(monkeypatch, layer, sc
 
 @pytest.mark.parametrize("layer", [0, 78])
 @pytest.mark.parametrize("scale_first", [True, False])
-def test_slimquant_w4a8_bf16_indexer(monkeypatch, layer, scale_first):
+@pytest.mark.parametrize("source", ["root", "text", "compression"])
+def test_slimquant_w4a8_bf16_indexer(monkeypatch, layer, scale_first, source):
     from hcu_vllm_das.slimquant import SlimQuantConfig
 
     class ReplicatedLinear(NS):
@@ -105,9 +106,14 @@ def test_slimquant_w4a8_bf16_indexer(monkeypatch, layer, scale_first):
     owner = _owner(layer)
     bridge._bind_core_loader(owner)
     model = owner()
-    cfg = model.config.quantization_config = {
+    cfg = {
         "activation_scheme": "dynamic", "quant_method": "slimquant_w4a8",
     }
+    model.config = {
+        "root": NS(quantization_config=cfg),
+        "text": NS(text_config=NS(quantization_config=cfg)),
+        "compression": NS(compression_config=cfg),
+    }[source]
     quant = model.quant_config = SlimQuantConfig.from_config(cfg)
     prefix = f"model.layers.{layer}.self_attn.indexer."
     key = prefix + "wk.weight"
@@ -140,6 +146,25 @@ def test_slimquant_w4a8_bf16_indexer(monkeypatch, layer, scale_first):
     del wk.weight_scale
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert model.load_weights(pair)[key + "_scale"] is scale
+
+
+@pytest.mark.parametrize("explicit", [{}, {"quant_method": "fp8"}])
+def test_indexer_quantization_config_precedence(monkeypatch, explicit):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    owner = _owner()
+    model = owner()
+    packed = model.config.quantization_config
+
+    def selected(root, text, compression):
+        model.config = NS(quantization_config=root, text_config=NS(quantization_config=text),
+                          compression_config=compression)
+        return bridge._selection(model) is not None
+
+    assert selected(packed, explicit, explicit)
+    assert not selected(explicit, packed, packed)
+    assert selected(None, packed, explicit)
+    assert not selected(None, explicit, packed)
+    assert selected(None, None, packed)
 
 
 @pytest.mark.parametrize("target", ["model.layers.0.self_attn.indexer.wk", r"re:.*\.indexer\.wk$"])
