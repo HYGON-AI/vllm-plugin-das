@@ -17,8 +17,7 @@ import sys
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 import torch
-from vllm.models.deepseek_v41.amd import model as native_model, rocm
-from vllm.models.deepseek_v41.amd import vl_model
+from vllm.models.deepseek_v41.amd import model as native_model, rocm, vl_model
 from vllm.models.deepseek_v41 import attention as common, compressor
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata, DeepSeekV32IndexerDecodeMetadata
