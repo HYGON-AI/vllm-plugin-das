@@ -36,9 +36,9 @@ trigger to `pull_request_target`, expose secrets or alter repository settings.
   dropped capabilities, no-new-privileges and PID limits. The final gate requires
   these jobs too; this is an explicit security exception, not a skipped test.
 
-`HCU_CI_IMAGE_V0281` retains the existing release-specific fallback
-`10.16.1.152:5000/jenkins/model_test_env/vllm:0.28.1rc1-latest`. Before scheduling
-any job containers, a CPU job resolves the tag via the internal registry's
+ARC uses `HCU_CI_IMAGE_V0281` when set. Otherwise it uses the pinned image
+`10.16.1.152:5000/hcu/base_env/vllm@sha256:c946b462b96cf867411b495cf5a79847133b29a2f4c0bf14a4cd85181145f06f`.
+If the override specifies a tag, a CPU job resolves it via the internal registry's
 manifest API and verifies its SHA256 against `Docker-Content-Digest`. Only the
 existing internal registry's `jenkins/model_test_env/vllm` and
 `hcu/base_env/vllm` repositories are accepted. Explicit SHA256 references are

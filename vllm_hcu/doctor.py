@@ -164,7 +164,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Only redact CLI output. Keep source paths and patch IDs intact for callers.
     vendor = r"[Aa][Mm][Dd]"
     backend = re.compile(
-        rf"(?<![a-zA-Z0-9])(?:(?i:lib)?{vendor}(?i:hip64(?:\.so)?)|{vendor})(?![a-zA-Z0-9])"
+        rf"(?<![a-zA-Z0-9])(?:(?i:lib)?{vendor}(?i:(?:hip64|gpu|smi)(?:\.so)?)|{vendor})(?![a-zA-Z0-9])"
     )
     checks = [Diagnostic(c.check, c.ok, backend.sub("<backend>", c.detail)) for c in checks]
     if args.json:
