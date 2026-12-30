@@ -25,7 +25,7 @@ def _vllm_config(config: SimpleNamespace) -> SimpleNamespace:
 
 
 def _owner(*, scale_loading: bool = False) -> ModuleType:
-    """A stand-in for ``vllm.models.qwen4_exp.amd.model``."""
+    """A stand-in for the Qwen4Exp target module."""
 
     owner = ModuleType(disable_qsa.TARGET_MODULE)
     owner._QWEN4_EXP_IGNORED_MISSING_SUFFIXES = ["_k_scale", "_v_scale"]

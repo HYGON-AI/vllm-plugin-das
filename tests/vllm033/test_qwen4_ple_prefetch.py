@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Unit tests for Qwen4Exp AMD PLE async prefetch stream extension (vLLM 0.33)."""
+"""Unit tests for Qwen4Exp PLE async prefetch stream extension (vLLM 0.33)."""
 
 from __future__ import annotations
 
