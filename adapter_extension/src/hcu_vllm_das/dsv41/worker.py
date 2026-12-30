@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reuse Core profiling with rank-local HCU V4.1 PCP dummy inputs."""
+from contextlib import contextmanager, nullcontext
+
 from vllm.logger import init_logger
 from hcu_adapter.bridges.vllm_worker import Worker
 
@@ -35,7 +37,27 @@ def uses_pcp_channel_fp8(config):
     )
 
 
-def _tune_v4_zeroing(zeroer):
+def _compact_zeroing(meta):
+    """Flatten only nonempty page tiles once, before any request arrives."""
+    addresses, strides, sizes, chunks, width, segments = meta
+    # A new Core layout must not silently truncate segments through zip.
+    if any(getattr(t, "shape", None) != (segments,) for t in (addresses, strides, sizes)):
+        return meta
+    tiles = []
+    for addr, stride, size in zip(addresses.tolist(), strides.tolist(), sizes.tolist()):
+        # Core stores byte addresses but uses int32 units for strides and lengths.
+        for offset in range(0, size, width):
+            tiles.append((addr + 4 * offset, stride, min(width, size - offset)))
+    if not tiles or len(tiles) >= segments * chunks:
+        return meta
+    columns = zip(*tiles)
+    arrays = [old.new_tensor(values) for old, values in zip(meta[:3], columns)]
+    logger.info_once("V4 Flash KV zeroing: %d -> %d active tiles per block",
+                     segments * chunks, len(tiles))
+    return (*arrays, 1, width, len(tiles))
+
+
+def _tune_v4_zeroing(zeroer, *, compact=False):
     """Use wider stores per Core program without changing pages or masks."""
     from vllm.v1.worker.utils import KVBlockZeroer
 
@@ -52,6 +74,68 @@ def _tune_v4_zeroing(zeroer):
     zeroer._meta = (addresses, strides, sizes, (chunks + 3) // 4, 4096, segments)
     logger.info_once("V4 Flash Core KV zeroing: %d segments, %d chunks of %d -> %d of 4096",
                      segments, chunks, width, (chunks + 3) // 4)
+    if compact:
+        zeroer._meta = _compact_zeroing(zeroer._meta)
+
+
+def _check_v4_collectives(runner, config):
+    """Check the actual layer decisions once, before the first PCP forward."""
+    import torch
+    from vllm.distributed import get_pcp_group
+    from ..environment import optional_custom_ops_allowed
+    from ..models.dsv4_attention import V4Attention
+    from .prefill_sample_rpc import install_rank_local_projection
+
+    layers = tuple((m._bundle_kv, m._pair_scores) for m in runner.model.modules()
+                   if isinstance(m, V4Attention))
+    project = False
+    if config.speculative_config is not None and optional_custom_ops_allowed():
+        # Installing the sampler modifies Core classes for the entire process.
+        draft = runner.speculator.model
+        if draft.get_pcp_context_projector(config) is not None:
+            project = install_rank_local_projection()
+    group = get_pcp_group()
+    policy = (layers, project)
+    policies = [None] * group.world_size
+    with torch.inference_mode(False):
+        torch.distributed.all_gather_object(policies, policy, group=group.cpu_group)
+    if any(other != policy for other in policies):
+        raise RuntimeError("V4 PCP ranks disagree on KV/score packing or DSpark projection")
+
+
+@contextmanager
+def _profile_global_draft(speculator, tokens):
+    """Measure global DFlash context inside Core's peak tracker and draft lane."""
+    propose = speculator.propose
+    previous = vars(speculator).get("propose")
+
+    def profile(*args, **kwargs):
+        if kwargs.get("is_profile") and kwargs.get("skip_attn_for_dummy_run"):
+            # The normal dummy pass uses local PCP rows. Mixed batches and
+            # prompt logprobs can still restore *all* target and auxiliary rows.
+            # Keep them live together through Core's cat, projection and KV norm.
+            # last_hidden_states may be the preallocated, hc_mult-wide
+            # MTP buffer. Sampling restores the post-hc_head target instead,
+            # with the same width and dtype as each DSpark auxiliary state.
+            aux = [x.new_zeros((tokens, x.shape[-1])) for x in kwargs["aux_hidden_states"]]
+            hidden = aux[0].new_zeros(aux[0].shape)
+            speculator._store_hidden_states(tokens, hidden, aux)
+            # Slot mappings and cache pages do not exist yet. As in DFlash,
+            # run the actual layer projections without writing dummy slots.
+            speculator._precompute_context_kv(0, tokens, dummy_run=True)
+            logger.info_once("V4 Flash DSpark: profiled %d global context rows "
+                             "(%d aux, hidden width %d)", tokens, len(aux), hidden.shape[-1])
+            del hidden, aux
+        return propose(*args, **kwargs)
+
+    speculator.propose = profile
+    try:
+        yield
+    finally:
+        if previous is None:
+            del speculator.propose
+        else:
+            speculator.propose = previous
 
 
 class HcuDSV41PcpWorker(Worker):
@@ -76,7 +160,12 @@ class HcuDSV41PcpWorker(Worker):
         if dsv4_prefill.is_v4(self.vllm_config):
             import torch
             if torch.cuda.get_device_properties(self.device).gcnArchName.startswith("gfx938"):
-                _tune_v4_zeroing(self.model_runner.kv_block_zeroer)
+                from ..environment import _flag, optional_custom_ops_allowed
+                _tune_v4_zeroing(
+                    self.model_runner.kv_block_zeroer,
+                    compact=(optional_custom_ops_allowed()
+                             and _flag("HCU_DSV4_PCP_COMPACT_ZERO", default=True)),
+                )
         return result
 
     def determine_available_memory(self):
@@ -86,7 +175,14 @@ class HcuDSV41PcpWorker(Worker):
         if (not self._uses_pcp_channel_fp8() or runner.pcp_manager is None
                 or self.vllm_config.cache_config.swa_bounded_replay):
             return super().determine_available_memory()
+        from .. import dsv4_prefill
+
         global_tokens = runner.max_num_tokens
+        draft_profile = nullcontext()
+        if dsv4_prefill.is_v4(self.vllm_config):
+            _check_v4_collectives(runner, self.vllm_config)
+            if self.vllm_config.speculative_config is not None:
+                draft_profile = _profile_global_draft(runner.speculator, global_tokens)
         local_tokens = local_token_bound(
             global_tokens, runner.max_num_reqs,
             self.parallel_config.prefill_context_parallel_size)
@@ -100,6 +196,7 @@ class HcuDSV41PcpWorker(Worker):
         # their global budget. Real inference restores the original runner bound.
         runner.max_num_tokens = local_tokens
         try:
-            return super().determine_available_memory()
+            with draft_profile:
+                return super().determine_available_memory()
         finally:
             runner.max_num_tokens = global_tokens

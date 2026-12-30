@@ -65,17 +65,20 @@ def _load_fused():
     return fused
 
 
-def _load_mhc_stage2(device):
-    if _op_disabled('vllm_mhc_stage2'):
-        return None
+def _fuse_mhc_available():
+    # The registered provider can lack the projection or TileLang entry even
+    # when the LightOP wheel exports fuse_mhc. Older Adapters keep paired RMS.
     try:
-        from hcu_adapter.kernels.mhc_boundary_triton import stage2_lightop_available
-        return stage2_lightop_available(device)
+        from hcu_adapter.bridges.vllm_mhc import fuse_mhc_available
+    except ImportError:
+        return False
+    try:
+        return fuse_mhc_available()
     except torch.cuda.OutOfMemoryError:
         raise
     except (ImportError, OSError, RuntimeError) as error:
-        _LOG.warning('HCU mHC Stage-2 LightOp unavailable, keeping separate seam norm: %s', error)
-        return None
+        _LOG.warning('HCU fuse_mhc unavailable, keeping separate seam norm: %s', error)
+        return False
 
 
 def _eligible_rms_norm(norm, device):
@@ -124,9 +127,10 @@ def install_owned_decoder(decoder):
     if (fp8_fusions_enabled() and not _op_disabled('vllm_mhc')
             and not _op_disabled('vllm_mhc_seam_norm')
             and _eligible_rms_norm(getattr(decoder, 'ffn_norm', None), original.weight.device)
-            and _load_mhc_stage2(original.weight.device) is not None):
+            and original.weight.dtype == torch.bfloat16 and _fuse_mhc_available()):
         decoder.fuse_seam_norm = True
-        _LOG.info('HCU W4A8 fused mHC seam RMS/INT8 enabled: %s', decoder.attn.prefix)
+        _LOG.info('HCU W4A8 RMS/INT8 delegated to mHC, LightOP fuse_mhc eligible '
+                  'for supported small batches: %s', decoder.attn.prefix)
     else:
         _LOG.info('HCU W4A8 paired native RMS/dynamic INT8 enabled: %s', decoder.attn.prefix)
     return True

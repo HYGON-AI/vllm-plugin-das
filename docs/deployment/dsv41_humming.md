@@ -4,11 +4,11 @@
 
 ## 复现实测版本
 
-测试使用内部 GitLab 项目 `wanghl6/humming-das` 的源码快照 `49a027c92a4d2bdd47ceadf5a19dd4913e0d1d55`。有访问权限的用户可以从该项目的 Clone 菜单复制仓库 URL，设置 `HUMMING_REPO_URL` 后按下列命令检出。无访问权限时，请向该库维护者申请对应版本。公开仓库 `HYGON-AI/humming-das` 的 `7f35fe4` 缺少 `humming.jit.hip.has_symbol` 和 `humming.ops.hip_megamoe`，该版本在 auto 模式下会回退到原生。
+原有五个投影与 MegaMoE 测试使用内部 GitLab 项目 `wanghl6/humming-das` 的源码快照 `49a027c92a4d2bdd47ceadf5a19dd4913e0d1d55`。有访问权限的用户可以从该项目的 Clone 菜单复制仓库 URL，设置 `HUMMING_REPO_URL` 后按下列命令检出。无访问权限时，请向该库维护者申请对应版本。公开仓库 `HYGON-AI/humming-das` 的 `7f35fe4` 缺少 `humming.jit.hip.has_symbol` 和 `humming.ops.hip_megamoe`，该版本在 auto 模式下会回退到原生。
 
 ```bash
 git clone "${HUMMING_REPO_URL:?set HUMMING_REPO_URL}" humming-1214
-git -C humming-1214 checkout --detach 49a027c92a4d2bdd47ceadf5a19dd4913e0d1d55
+git -C humming-1214 checkout --detach d18a937ab0fd413b250381a0f2752458b83696c6
 export PYTHONPATH="$PWD/humming-1214${PYTHONPATH:+:$PYTHONPATH}"
 export HUMMING_TUNE_MODEL=deepseek-v4.1-flash
 unset HUMMING_TUNE_CONFIG
@@ -22,13 +22,16 @@ import torch
 from humming.jit import hip
 from humming.ops import hip_megamoe
 from hcu_vllm_das.dsv41.humming_backend import probe_mega, probe_projections
+from hcu_vllm_das.dsv41.humming_extra import _probe, check_engram_abi
 
 print(hip.__file__, hip_megamoe.__file__)
 if not callable(getattr(hip, "has_symbol", None)):
     raise ImportError("Humming HIP backend requires humming.jit.hip.has_symbol")
 probe_projections()
+_probe()
+check_engram_abi()
 probe_mega(torch.device("cuda", torch.cuda.current_device()))
-print("Humming W8A8 and MegaMoE probes passed")
+print("Humming W16A16, W8A8 and MegaMoE probes passed")
 PY
 ```
 
@@ -37,13 +40,13 @@ PY
 | 启动环境变量 | 行为 |
 | --- | --- |
 | `HCU_DSV41_HUMMING=auto` 或未设置 | 优先使用支持的 Humming 算子，缺包、接口不匹配或设备不支持时沿用原生实现 |
-| `HCU_DSV41_HUMMING=native` | 六处均走原生路径，跳过 Humming 导入和编译探测 |
+| `HCU_DSV41_HUMMING=native` | 所有路径均走原生，跳过 Humming 导入和编译探测 |
 | `HCU_DSV41_HUMMING=humming` | 要求目标后端加载成功，缺库或探测失败时报错，便于排查配置 |
 
 现有总开关 `VLLM_HCU_USE_CUSTOM_OPS=0` 优先级最高。全局为 auto 时，以下两个变量也接受 auto、native、humming，便于单组对照。所有 EP 进程应使用相同配置。
 
 ```bash
-# 仅启用 MegaMoE 的自动选择，五个投影均保持原生
+# 仅启用 MegaMoE 的自动选择，所有投影均保持原生
 export HCU_DSV41_HUMMING=auto
 export HCU_DSV41_HUMMING_PROJECTIONS=native
 export HCU_DSV41_HUMMING_MEGAMOE=auto
@@ -51,15 +54,50 @@ export HCU_DSV41_HUMMING_MEGAMOE=auto
 
 投影组先检查模型是否为 40 层，且启用 SWA bounded replay 后恰有前 20 层处理完整批次。关闭回放或布局不符时，`auto` 保留全部原生投影，`humming` 在 EP 组内统一报错。两种模式都不会探测或打包投影。显式设置 WQ-B 也无法绕过此检查。
 
-布局满足要求后，`HCU_DSV41_PREFILL_HUMMING_WQB` 仅控制主 WQ-B。未设置与 `run` 等价，使用满足条件的 Humming 输出。`0` 关闭主 WQ-B，`check` 对照 BF16 位模式并返回原生结果。其他四类投影独立判断。要恢复全部默认行为，清除三个 HCU_DSV41_HUMMING 变量及旧 WQ-B 覆盖配置。修改后重启 worker。
+布局满足要求后，`HCU_DSV41_PREFILL_HUMMING_WQB` 仅控制主 WQ-B。未设置与 `run` 等价，使用满足条件的 Humming 输出。`0` 关闭主 WQ-B，`check` 对照 BF16 位模式并返回原生结果。其他四类投影独立判断。要恢复全部默认行为，清除 HCU_DSV41_HUMMING、其分组和 EXTRA 变量及旧 WQ-B 覆盖配置。修改后重启 worker。
+
+## 额外投影的自动选择
+
+不设置任何 Humming 环境变量时，以下四项默认参与自动选择。缺包或接口不兼容时保留对应的原生实现，已安装的投影仍按行数和布局逐次判断。切换代码或配置后重启所有 worker。单卡复核使用 Humming `d18a937ab0fd413b250381a0f2752458b83696c6`。
+
+| `HCU_DSV41_HUMMING_EXTRA` | 行为 |
+|---|---|
+| 未设置或 `all` | 四项均参与投影组的后端选择 |
+| `none` 或显式空字符串 | 只关闭这四项，保留原有五个投影和 MegaMoE 的配置 |
+| 逗号分隔的名称，如 `router,compressor` | 只选择列出的额外投影 |
+
+投影组仍遵循全局和分组开关。显式使用严格模式 `humming` 时，默认也要求这四项的依赖可用。只验证原有投影时，请同时设置 `HCU_DSV41_HUMMING_EXTRA=none`。
+
+若设置 `VLLM_HCU_DSV41_COMPRESSOR_PREFILL=1`，或 `HCU_DISABLE_OPS` 包含 `vllm_compressor_gemm`，加载时即排除 Humming 的 Compressor KV+Score 和 Single KV。`auto` 模式跳过这四份权重的打包，每卡可少占约 35 MiB，Router 和 Engram 仍独立选择。严格模式下若选中了冲突的投影，加载会报错并指出对应开关。只需另外两项时，可设置 `HCU_DSV41_HUMMING_EXTRA=router,engram`。
+
+| 名称 | 层号（从 0 开始） | 本地输入行数 M | 操作 |
+|---|---|---|---|
+| `router` | 0–19 | 2817–4112，排除 2944、3072、3200 | 384×5120 BF16→FP32，沿用 GateLinear 的返回协议、偏置处理和 TopK |
+| `compressor` | 2、8、14 | 1665–4112，排除 1836 | 1024×5120 BF16→FP32，沿用 WQ-A、Indexer 和 KV 写入 |
+| `single_kv` | 20 | 2049–4096 | 512×5120 BF16→FP32，仅替换边界层非回放的 KV 投影 |
+| `engram` | 1、14 | 49–128、257–640、769–897、4032–4112 | 25600×6144 W8A8→BF16，保留查表、跨卡交换和动态量化 |
+
+区间包含两端，按本次调用的单卡行数判断。区间取代原来的离散测点。例如 Router 的 3072 行、单 KV 的 8192 行和 Engram 的 1024 行现在走原生。仅保留至少 32 个连续通过的行数。单卡筛选要求测试输出逐位一致、各层中位数均更快、平均耗时降低至少 3%，且至少 5/6 的配对计时胜出。Compressor 的重复计算还发现原生输出自身存在波动，相关点已排除。
+
+BF16 使用 W16A16 调度 22。Engram 使用 W8A8 调度 51、11、19。全开时各卡额外常驻打包权重约 410 MiB，其中 Engram 300 MiB、Router 75 MiB、两个 Compressor 合计 35 MiB，不含打包时的临时张量和工作区。检查每卡 KV 容量和各投影首次命中日志。新增投影沿用全局及投影组的原生、自动和严格模式。自动模式下缺少 W16A16 能力不影响 W8A8，已有权重继续提供原生路径。运行中内核错误和非法输出会直接报错。
+
+这四项允许命中前缀缓存，也支持未完成的首个分块及后续分块。仅在运行器确认整批为预填充并建立页计划时，按各卡实际输入行数和张量布局判断。续算计划的 `transport_only` 标记不影响逐行投影。无计划、捕图、压缩器回放及未列出的行数继续走原生。原有五个投影的缓存策略保持不变。
+
+自动模式下未安装对应的 Humming 接口，或者运行时行数和布局不符合要求时，各投影沿用原先的调用路径。
+
+- Router 调用保存的 `GateLinear.forward`。本次 PCP8 环境使用 `torch.mm` 输出 FP32。
+- 双投影和单 KV 继续按 LayerSplit 的原生逻辑分派。小批次满足条件时可用 Triton Split-K。默认 `split_n` 路径在 N=1024、M≥832 且显存等条件允许时将输出列拆成两半，执行两次 `torch.mm` 再拼接。单 KV 的 N=512，常规路径为一次 `torch.mm`。显式选择其他 Compressor 后端时保留对应实现。
+- Engram WKV 调用保存的量化层 `apply`。单测环境的动态 INT8 量化使用 LightOp，矩阵乘根据适配器和形状选择 HIP、hipBLASLt 等后端。
+
+单卡数据来自真实权重与合成激活。八卡性能测试已确认四项在无缓存和前缀缓存场景都有命中。部署时还应核对路由选择、压缩缓存和模型输出。
 
 ## 适用条件与回退边界
 
 - PCP8 W4A8 目标模型在构造各层前通过 EP 的 CPU 组核对后端。全局设为 `humming`，或全局为 `auto` 且 `HCU_DSV41_HUMMING_MEGAMOE=humming` 时，必须设置 `moe_backend=deep_gemm_mega_moe`。若使用普通 `deep_gemm`，所有进程都会报告所需后端和实际后端。MegaMoE 生效模式为 `auto` 或 `native` 时仍可使用普通 DeepGEMM。该检查不影响 PCP1 的 DSpark 草稿模型。
 - 本次覆盖 1214 Channel INT4 W4A8 的 Eager、TP1、PCP8、LayerSplit Mooncake 生产端，目标硬件为 gfx938、64 CU。加载前检查 Python 接口和 HIP 动态库符号。原生 DeepGEMM 仍为必需依赖。
-- 五个 W8A8 投影在 40 层中仅注册完整批次的前 20 层，Indexer 覆盖第 2、8、14 层。仅无缓存前缀的完整 Prefill 请求可用。即使指定 humming，未达行数下限、分块未完成、回放、捕图及输入不匹配时仍调用原实现。打包副本最多额外占用约 2290 MiB/卡，请留意 KV 容量。
+- 原有五个 W8A8 投影在 40 层中仅注册完整批次的前 20 层，Indexer 覆盖第 2、8、14 层。仅无缓存前缀的完整 Prefill 请求可用。即使指定 humming，未达行数下限、分块未完成、回放、捕图及输入不匹配时仍调用原实现。打包副本最多额外占用约 2290 MiB/卡，请留意 KV 容量。
 - MegaMoE 针对 EP8、448 个物理专家、Top-6、hidden 5120、intermediate 2304。8 卡先通过 CPU 组交换能力检查结果，随后在提交权重前再次统一检查打包结果。自动模式下，可恢复的打包失败使该层全组回退到 DeepGEMM。遇到未预期的校验异常（如 AssertionError、AttributeError），全组在投票后统一报错。保留框架路由、共享专家、外层缩放及 DSpark。Humming 使用容量 4096 的 PrefillPlan，空行也参与集合通信。
-- 五个投影在模型级加载回调中打包，此时各层 CT 后处理和 MegaMoE 初始化均已完成。PCP8 的所有 EP 进程共同汇总一次投影错误，包括未安装 Humming、关闭投影或没有命中任何层的进程。自动模式遇到投影打包 OOM 或不兼容的返回布局时，仅该投影保留原生实现。严格模式下的打包失败和未预期异常会使全组报错。日志会标明 rank、层号和投影名。
+- 各投影在模型级加载回调中打包，此时各层 CT 后处理和 MegaMoE 初始化均已完成。PCP8 的所有 EP 进程共同汇总一次投影错误，包括未安装 Humming、关闭投影或没有命中任何层的进程。自动模式遇到投影打包 OOM 或不兼容的返回布局时，仅该投影保留原生实现。严格模式下的打包失败和未预期异常会使全组报错。日志会标明 rank、层号和投影名。
 - 投影和 MegaMoE 给打包函数传入独立的连续权重副本。MegaMoE 的缩放系数也单独复制，避免打包或校验函数原地修改后污染原生回退。加载期间需要额外的临时显存。
 - 启动日志中 Humming projections installed 表示已安装的投影数，hit 表示投影已实际调用。Humming MegaMoE ready 表示已选中 Humming，native DeepGEMM 或 pack fallback 表示原生路径。分布式配置冲突、原始权重损坏、IPC 初始化开始后的错误和执行中故障会抛出。请用 native 重启排查，避免单卡在通信中途切换后端。
 
@@ -101,6 +139,7 @@ WO-B 和 Gate+Up 在 1537 至 1792 行（含两端）保留原生路径，单卡
 PYTHONPATH="$PWD/adapter_extension/src:$PYTHONPATH" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
 python3 -B -m pytest -q --noconftest -p no:cacheprovider \
   tests/vllm033/test_humming_backend.py tests/vllm033/test_humming_megamoe_cpu.py \
+  tests/vllm033/test_humming_extra.py tests/vllm033/test_tra173_v3_layer_split_compressor_cpu.py \
   tests/vllm033/test_prefill_bindings.py tests/vllm033/test_prefill_humming_wqb.py \
   tests/vllm033/test_shared_act_quant_dispatch.py::test_humming_down_skips_unbound_fusion \
   tests/vllm033/test_shared_act_quant_dispatch.py::test_humming_down_from_shared_forward \

@@ -8,15 +8,17 @@ import pytest
 import torch
 
 from hcu_vllm_das.dsv41 import humming_backend as h, humming_projections as proj
+from hcu_vllm_das.environment import compressor_prefill_enabled
 
 
 @pytest.fixture(autouse=True)
 def config(monkeypatch):
-    for name in ("HCU_DSV41_HUMMING", "HCU_DSV41_HUMMING_PROJECTIONS",
+    for name in ("HCU_DSV41_HUMMING", "HCU_DSV41_HUMMING_PROJECTIONS", "HCU_DSV41_HUMMING_EXTRA",
                  "HCU_DSV41_HUMMING_MEGAMOE", "HCU_DSV41_PREFILL_HUMMING_WQB"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setitem(sys.modules, "hcu_vllm_das.environment",
-                        NS(optional_custom_ops_allowed=lambda: True))
+                        NS(optional_custom_ops_allowed=lambda: True,
+                           compressor_prefill_enabled=compressor_prefill_enabled))
     monkeypatch.setitem(sys.modules, "hcu_vllm_das.dsa_prefill_pages", NS(
         active_prefill_pages=Mock(), is_layer_split_mooncake_producer=lambda c: c.producer))
     monkeypatch.setattr(torch.version, "hip", "mock")
@@ -144,6 +146,7 @@ def test_native_skips_probe(monkeypatch):
 
 @pytest.mark.parametrize("exc", [ImportError, OSError, AttributeError, TypeError, RuntimeError])
 def test_no_partial_registration_on_probe_failure(config, monkeypatch, exc):
+    monkeypatch.setenv("HCU_DSV41_HUMMING_EXTRA", "none")
     monkeypatch.setattr(h, "probe_projections", Mock(side_effect=exc("missing ABI")))
     monkeypatch.setattr(proj.prefill_wqb, "bind", Mock())
     proj.bind_projections(model(), config)
@@ -298,6 +301,7 @@ def finalized_model(config, monkeypatch):
 @pytest.mark.parametrize("selection", ["auto", "humming"])
 @pytest.mark.parametrize("replay", [True, False])
 def test_projection_layout(config, monkeypatch, target_ep, finalized_model, wqb, selection, replay):
+    monkeypatch.setenv("HCU_DSV41_HUMMING_EXTRA", "none")
     core = finalized_model
     if not replay:
         core.decoder_replay_start = 40
@@ -384,6 +388,7 @@ def test_weight_scale_rechecked_at_dispatch(finalized_model, monkeypatch, vector
 
 
 def test_strict_requires_nonempty_registration(config, monkeypatch, finalized_model):
+    monkeypatch.setenv("HCU_DSV41_HUMMING_EXTRA", "none")
     monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", "humming")
     monkeypatch.setenv("HCU_DSV41_PREFILL_HUMMING_WQB", "0")
     monkeypatch.setattr(proj, "_install", Mock(return_value=False))
@@ -391,9 +396,75 @@ def test_strict_requires_nonempty_registration(config, monkeypatch, finalized_mo
         proj.bind_projections(finalized_model, config)
 
 
+@pytest.mark.parametrize("w16,w8,override", [
+    (True, True, None), (False, False, None), (False, True, None), (True, False, None),
+    (True, True, ("VLLM_HCU_DSV41_COMPRESSOR_PREFILL", "on")),
+    (True, True, ("HCU_DISABLE_OPS", "other,vllm_compressor_gemm")),
+])
+def test_default_extra_projections(monkeypatch, config, finalized_model, w16, w8, override):
+    from hcu_vllm_das.dsv41 import humming_extra as extra
+
+    assert h.mode("PROJECTIONS") == "auto"
+    for dec in finalized_model.layers:
+        dec.engram = NS(wkv=NS(**vars(dec.attn.wo_b)))
+        dec.engram.wkv.quant_method = type(dec.attn.wo_b.quant_method)()
+    probe = Mock(return_value=object())
+    if not w16:
+        probe.side_effect = ModuleNotFoundError("humming")
+    if not w8:
+        monkeypatch.setattr(h, "probe_projections", Mock(side_effect=ModuleNotFoundError("humming")))
+    monkeypatch.setattr(extra, "_probe", probe)
+    monkeypatch.setattr(extra, "check_engram_abi", lambda: True)
+    targets = []
+
+    def target(model, name, index):
+        targets.append((name, index))
+        return NS(forward=Mock()), torch.empty(1)
+
+    monkeypatch.setattr(extra, "_target", target)
+    monkeypatch.setattr(extra, "_matrix", lambda *_: True)
+    monkeypatch.setattr(extra, "_Dense", Mock())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: None)
+    monkeypatch.delenv("VLLM_HCU_PREFILL_COMPRESSOR_GEMM", raising=False)
+    monkeypatch.delenv("VLLM_HCU_COMPRESSOR_GEMM_MODE", raising=False)
+    monkeypatch.delenv("VLLM_HCU_DSV41_COMPRESSOR_PREFILL", raising=False)
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    if override:
+        monkeypatch.setenv(*override)
+    proj.bind_projections(finalized_model, config)
+    probe.assert_called_once()
+    expected = [("router", i) for i in range(20)]
+    if not override:
+        expected += [("compressor", i) for i in (2, 8, 14)] + [("single_kv", 20)]
+    assert sorted(targets) == (sorted(expected) if w16 else [])
+    for index, dec in enumerate(finalized_model.layers):
+        assert ("apply" in vars(dec.engram.wkv.quant_method)) == (w8 and index in (1, 14))
+
+
+@pytest.mark.parametrize("compatible", [True, False])
+def test_engram_only_hooks_qualified_layers(monkeypatch, config, finalized_model, compatible):
+    from hcu_vllm_das.dsv41 import humming_extra
+
+    def probe():
+        if not compatible:
+            raise ImportError("incompatible Engram")
+        return True
+
+    monkeypatch.setattr(humming_extra, "check_engram_abi", probe)
+    monkeypatch.setenv("HCU_DSV41_HUMMING_EXTRA", "engram")
+    for dec in finalized_model.layers:
+        dec.engram = NS(wkv=NS(**vars(dec.attn.wo_b)))
+        dec.engram.wkv.quant_method = type(dec.attn.wo_b.quant_method)()
+    proj.bind_projections(finalized_model, config)
+    for index, dec in enumerate(finalized_model.layers):
+        assert ("apply" in vars(dec.engram.wkv.quant_method)) == (compatible and index in (1, 14))
+        assert ("apply" in vars(dec.attn.wo_b.quant_method)) == (index < 20)
+
+
 @pytest.mark.parametrize("selection", ["auto", "humming"])
 @pytest.mark.parametrize("binding", ["skipped", "replaced", "bound"])
 def test_down_packs_only_for_bound_fusion(config, monkeypatch, finalized_model, selection, binding):
+    monkeypatch.setenv("HCU_DSV41_HUMMING_EXTRA", "none")
     monkeypatch.setenv("HCU_DSV41_HUMMING_PROJECTIONS", selection)
     for dec in finalized_model.layers:
         mlp = dec.ffn.shared_experts
@@ -420,6 +491,7 @@ def test_down_packs_only_for_bound_fusion(config, monkeypatch, finalized_model, 
     ("assert", "auto", True), ("tuple", "humming", True), ("oom", "humming", True),
 ])
 def test_projection_pack_failure(config, monkeypatch, finalized_model, name, failure, mode, fatal):
+    monkeypatch.setenv("HCU_DSV41_HUMMING_EXTRA", "none")
     # Mark just the last eligible layer. The packer must never see CT storage.
     attn = finalized_model.layers[19].attn
     layer = getattr(attn, name)

@@ -16,7 +16,7 @@ _INT4_DUMMY_PACKED_ZERO = -0x77777778  # signed int32 representation of 0x888888
 def map_embedding_weights(weights, layers):
     """Validate the three checkpoint entries in any order, without buffering shards.
 
-    Keep the native parameter names and head-shard loader. The AMD mapper
+    Keep the native parameter names and head-shard loader. The HCU mapper
     already understands embed.weight and embed.weight_scale.
     """
     tables = {}
@@ -33,7 +33,7 @@ def map_embedding_weights(weights, layers):
     pending = {(key, field) for key in tables for field in fields}
     for name, tensor in weights:
         # Runtime names bypass the checkpoint keys in pending but can load
-        # the same parameters after AMD mapping and native scale remapping.
+        # the same parameters after HCU mapping and native scale remapping.
         if ".engram.embed_tokens." in name:
             raise ValueError(f"Unexpected INT4 Engram parameter alias: {name}")
         if ".engram.embed." not in name:

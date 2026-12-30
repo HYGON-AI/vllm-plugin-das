@@ -35,7 +35,7 @@ def activate(monkeypatch):
     assert calls == ["qsa", "bf16", "router"]
 
 
-def test_activates_only_amd_qwen4_draft_class_and_delegates(monkeypatch, draft_cls):
+def test_activates_only_hcu_qwen4_draft_class_and_delegates(monkeypatch, draft_cls):
     from vllm.models.qwen4_exp.amd.model import Qwen4ExpForCausalLM
 
     target_method = Qwen4ExpForCausalLM.__dict__.get("get_top_tokens")

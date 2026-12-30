@@ -253,7 +253,7 @@ def _needs_install(targets):
     return True
 
 
-def install():
+def install(*, defer_projection=False):
     """Prepare all enabled patches before publishing into the loaded Core."""
     patches = []
     if os.getenv(INDEXER_REUSE_ENV, "1") == "1":
@@ -299,4 +299,4 @@ def install():
 
     from .prefill_sample_rpc import install as install_sample_rpc
 
-    install_sample_rpc()
+    install_sample_rpc(defer_projection=defer_projection)

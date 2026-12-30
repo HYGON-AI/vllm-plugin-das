@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional W8A8 projections on full 1214 PCP8 prefill batches."""
+"""Optional W8A8 projections on 1214 PCP8 prefill batches."""
 from __future__ import annotations
 
 from functools import partial
@@ -14,16 +14,24 @@ from . import prefill_wqb
 _LOG = logging.getLogger("vllm." + __name__)
 # Output channels, input channels and the preferred gfx938 schedule.
 _SPEC = {"gate_up": (4608, 5120, 35), "down": (5120, 2304, 34),
-         "wo_b": (5120, 8192, 34), "indexer": (4096, 1280, 34)}
+         "wo_b": (5120, 8192, 34), "indexer": (4096, 1280, 34),
+         "engram": (25600, 6144, 19)}
 _MIN_ROWS = {"gate_up": 1024, "down": 1024, "wo_b": 1024, "indexer": 2048}
 
 
 def _cold_prefill(pages):
     return (pages is not None and pages.complete_prompts
-            and not pages.has_cached_prefix and not pages.transport_only)
+            and not pages.transport_only and not pages.has_cached_prefix)
 
 
 def eligible_batch(name, rows, pages):
+    if name == "engram":
+        # Only WKV is replaced. Lookup and cross-rank exchange stay native
+        # even on first chunks and continuations validated by prefill_requests.
+        return pages is not None and (
+            49 <= rows <= 128 or 257 <= rows <= 640
+            or 769 <= rows <= 897 or 4032 <= rows <= 4112
+        )
     # On gfx938 both auto and the tuned schedules lose to native in this band.
     return (rows >= _MIN_ROWS[name] and _cold_prefill(pages)
             and not (name in ("wo_b", "gate_up") and 1536 < rows <= 1792))
@@ -97,6 +105,8 @@ class _Projection:
                 raise RuntimeError("Invalid dynamic INT8 operands")
         # The fixed tiles lose to automatic dispatch on these smaller batches.
         schedule = 0 if rows <= 1152 else self.schedule
+        if self.name == "engram":
+            schedule = 51 if rows <= 64 else 11 if rows <= 128 else 19
         y = self.gemm(q, self.packed, sx, layer.weight_scale, weight_format="mmac_n32",
                       gemm_type="dense", output_dtype=torch.bfloat16, schedule_id=schedule)
         if y.shape != (rows, self.n) or y.dtype != torch.bfloat16 or y.device != self.device:
@@ -134,7 +144,9 @@ def _install(layer, name, provider, quant, pages, selection, index):
     return True
 
 
-def _targets(dec, index):
+def _targets(dec, index, extras=()):
+    if "engram" in extras and index in (1, 14):
+        yield "engram", getattr(getattr(dec, "engram", None), "wkv", None)
     mlp = getattr(getattr(dec, "ffn", None), "shared_experts", None)
     attn = getattr(dec, "attn", None)
     yield "gate_up", getattr(mlp, "gate_up_proj", None)
@@ -161,9 +173,17 @@ def bind_projections(model, cfg):
     wqb = os.getenv("HCU_DSV41_PREFILL_HUMMING_WQB", "run")
     if wqb not in ("0", "check", "run"):
         raise ValueError("HCU_DSV41_PREFILL_HUMMING_WQB must be 0, check or run")
+    from . import humming_extra
+
+    counts = {}
+    extras = humming_extra.selected()
+    if extras:
+        humming_extra.bind_dense(model, cfg, extras, selection, counts)
     provider, reason = backend.probe(cfg, None, backend.probe_projections)
     if reason:
         backend.fallback("projections", selection, reason)
+        if counts:
+            _LOG.info("Humming BF16 projections installed: %s", counts)
         return
 
     from vllm import _custom_ops as ops
@@ -171,13 +191,17 @@ def bind_projections(model, cfg):
     from ..int8_wq_b import HcuDSV41Int8LinearMethod
 
     strict = selection == "humming"
-    counts = {}
     if wqb != "0":
         counts["wq_b"] = prefill_wqb.bind(layers, cfg, wqb, provider=provider, strict=strict)
         if strict and counts["wq_b"] != len(layers):
             raise RuntimeError("Humming WQ-B could not bind all full-batch layers")
+    if "engram" in extras:
+        _, reason = backend.probe(cfg, None, humming_extra.check_engram_abi)
+        if reason:
+            backend.fallback("engram", selection, reason)
+            extras = extras - {"engram"}
     for index, dec in enumerate(layers):
-        for name, layer in _targets(dec, index):
+        for name, layer in _targets(dec, index, extras):
             method = getattr(layer, "quant_method", None)
             if (type(method) is not HcuDSV41Int8LinearMethod
                     or "process_weights_after_loading" in vars(method)):

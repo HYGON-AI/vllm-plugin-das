@@ -9,6 +9,8 @@ ARCH = "DeepseekV4ForCausalLM"
 CAPABILITY = "dsv4-prefill"
 _TARGET = ("hcu_vllm_das.models.dsv4_prefill", "HcuV4PrefillForCausalLM")
 _entry = None
+_draft_entry = None
+_DRAFT = ("hcu_vllm_das.models.dsv4_decode", "HcuV4DraftForCausalLM")
 
 # The shared quantization providers publish the same Core model names.
 # Only an explicitly requested standalone role takes precedence. Older
@@ -54,12 +56,29 @@ def validate(cfg):
         or cfg.kernel_config.moe_backend not in ("deep_gemm", "deep_gemm_mega_moe")
     ):
         raise ValueError("V4 prefill requires PCP8 EP8, DeepEP HT and static DeepGEMM placement")
-    if (not m.enforce_eager or not cfg.use_v2_model_runner or cfg.speculative_config
+    if (not m.enforce_eager or not cfg.use_v2_model_runner
             or cfg.kv_transfer_config or cfg.lora_config or cache.enable_prefix_caching
             or cache.swa_bounded_replay or cache.block_size != 256
             or cache.cache_dtype not in ("fp8", "fp8_ds_mla")
             or m.quantization != "compressed-tensors"):
         raise ValueError("V4 prefill requires standalone eager MRV2 with Channel FP8 and FP8 KV")
+    if "dsv4_all2all_backend" in (getattr(cfg, "additional_config", None) or {}):
+        raise ValueError("V4 PCP8 prefill requires DeepEP HT without dsv4_all2all_backend")
+    spec = cfg.speculative_config
+    if spec is not None:
+        if _entry is not None and _draft_entry is None:
+            raise ValueError("V4 prefill cannot use a foreign DSpark draft registration")
+        draft = getattr(spec, "draft_model_config", None)
+        draft_hf = getattr(draft, "hf_config", None)
+        if (getattr(spec, "method", None) != "dspark"
+                or getattr(draft_hf, "model_type", None) != "deepseek_v4"
+                or getattr(draft_hf, "dspark_block_size", None) != 5
+                or spec.num_speculative_tokens != 5
+                or not getattr(draft, "enforce_eager", False)
+                or getattr(spec, "enable_adaptive_verification", False)
+                or spec.moe_backend != "deep_gemm"
+                or cfg.kernel_config.moe_backend != "deep_gemm_mega_moe"):
+            raise ValueError("V4 PCP8 requires MegaMoE and eager DSpark 5 with a DeepGEMM draft")
     if p.worker_cls != profile_worker.WORKER:
         raise ValueError(f"V4 prefill requires --worker-cls {profile_worker.WORKER} "
                          "or automatic HCU worker selection")
@@ -81,10 +100,14 @@ def is_active():
 def check_health():
     if _entry is None or _registry().models.get(ARCH) is not _entry or _key(_entry) != _TARGET:
         raise ExtensionCommitError("DeepSeek V4 prefill model registration changed")
+    if _draft_entry is not None and (
+            _registry().models.get("DSparkDraftModel") is not _draft_entry
+            or _key(_draft_entry) != _DRAFT):
+        raise ExtensionCommitError("DeepSeek V4 prefill draft registration changed")
 
 
 def activate(context):
-    global _entry
+    global _entry, _draft_entry
     if ENTRY not in context.requested_extensions and CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("DeepSeek V4 prefill requires an explicit extension request")
     if ("das_hcu_dsv4_decode" in context.requested_extensions
@@ -95,11 +118,18 @@ def activate(context):
     registry = _registry()
     if _key(registry.models.get(ARCH)) != ("vllm.models.deepseek_v4", ARCH):
         raise RuntimeError("Refusing to overwrite foreign DeepSeek V4 registration")
+    # Activation precedes CLI parsing. Publish the lazy draft class alongside
+    # the target, but only --speculative-config actually builds a drafter.
+    native_draft = _key(registry.models.get("DSparkDraftModel")) == (
+        "vllm.models.deepseek_v4", "DSparkDeepseekV4ForCausalLM")
     from vllm.platforms import current_platform
 
     try:
         profile_worker.install(current_platform)
         registry.register_model(ARCH, ":".join(_TARGET))
+        if native_draft:
+            registry.register_model("DSparkDraftModel", ":".join(_DRAFT))
+            _draft_entry = registry.models["DSparkDraftModel"]
         _entry = registry.models[ARCH]
         check_health()
     except BaseException as exc:

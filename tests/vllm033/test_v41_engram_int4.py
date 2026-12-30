@@ -53,7 +53,7 @@ def mapped(table, items):
 
 
 @pytest.mark.parametrize('rank', range(8))
-def test_native_pcp_shard_and_amd_mapper(monkeypatch, rank):
+def test_native_pcp_shard_and_hcu_mapper(monkeypatch, rank):
     table = table_for_rank(monkeypatch, rank)
     data = tensors()
     mapper = _make_deepseek_v4_vl_weights_mapper('fp4', 'weight_scale')
