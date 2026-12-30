@@ -69,6 +69,14 @@ visible lengths for captured selection. Replay short and long rows in the
 same graph across the dense boundary and test million-token capacity.
 Never sort the full capacity for a short request.
 
+For Ling-3.3-flash-Channel-INT4-w4a8 on one eight-card node, start with
+TP8 + EP, local AITER MoE, FLASHMLA_SPARSE and multimodal input enabled.
+Use the default compilation mode first. Keep the Ling tool and reasoning
+parsers active. Check two different prompts in one padded bucket, image
+requests and HumanEval 32. Inspect the worker logs through shutdown for
+VM faults. Repeat with FULL_DECODE_ONLY only to isolate a failure, keeping
+the checkpoint, parallelism, quantization and request order unchanged.
+
 Resolve packed CT members with Core rules before grouping adjacent compatible
 projections. Preserve explicit packed overrides, ignored members, channel
 scales, TP shard order and replicated projections. Test the real loader,

@@ -143,6 +143,10 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 
 - 核对 portable 单进程与多进程用例是否一致。缺少、损坏、空白或跳过的报告都不能算通过。单列 RSIbox 外部依赖的三个用例和真实 gfx938 测试。
 - 检查 EvalScope 前 32 题的推理 token、截断、失败题号和重试。工具调用结构正确但没有推理内容时，分别记录两项结论。对照同一模型的后端时固定采样和预算。
+- Ling-3.3-flash-Channel-INT4-w4a8 复审须核对 TP8+EP、AITER MoE、
+  FLASHMLA_SPARSE 和多模态。默认图验收要求同一填充长度下两个不同提示、
+  图片请求、FULL 解码与 PIECEWISE 预填充的回放记录，并检查退出前的 VM fault。
+  FULL_DECODE_ONLY 仅作对照，单列 HumanEval 32 的结果。
 - 双节点检查 P、D 各 8 卡，核对两端日志和 Mooncake 传输增量。逐项确认默认图模式、思考和工具调用，分开记录 Hy4-preview MTP3 和正式版 DFly5。
 - V4.1 W4A8 在 gfx936 上先查默认延迟 mHC、实际索引器和 Core 解析的可中断图设置。
   FP8 参考索引器的 D 端核对 PIECEWISE 的新增调度，P 端 Layer Split 单列 eager。
