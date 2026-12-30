@@ -11,7 +11,7 @@ from stage_ihc import ROOT, check
 PIN = {
     "model.py": "d4ddf0c8304a06a7032980669c41324407c93461c0d1d956cbbc793d77d47423",
     "flash_ihc_backend.py": "0ffaa509cf57990a97d016fa475f38d356c6ea9f85d5b459be93d396241b38f3",
-    "_d_rms_chain.py": "f1c0612778a489638c3a7f27da9332a22fb39afbebf01d1c42a8fef26225eaf5",
+    "_d_rms_chain.py": "9fdad2889d42cef1a03e64096d90ee5a1cf6d60ae00ce067b2666462c33dd3ad",
 }
 
 OLD = """        for index, layer in enumerate(self.layers):

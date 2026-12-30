@@ -25,7 +25,7 @@ trace_recheck.csv 和 trace_gaps.json 的单位为毫秒，除注明调用次数
 
 ## 参考和复查
 
-[vLLM IndexPool](https://github.com/vllm-project/vllm/blob/39507ffb479aedcf22969054ac34ab4a63722d37/vllm/models/hy_v4_flash/amd/indexpool_prepare.py) 将运行时大小排除在专门化之外。[SGLang iHC](https://github.com/sgl-project/sglang/blob/2abe3d0679338ca2ce81f722ad8ec0580c2093c2/python/sglang/kernels/ops/layernorm/hy4_ihc_single_pass.py) 区分小批次和大批次，具体实现受硬件限制。采用本机实测的 iHC 分档。[HYGON d7b61c](https://github.com/HYGON-AI/vllm-plugin-das/commit/d7b61c514ddf3be407d6f02fe775b37eea20a745) 的 D576 MLS 路径和本次 Flash 的 paged FP8 路径有差异，详见上一级目录 mls/README.md。
+vLLM IndexPool 将运行时大小排除在专门化之外。[SGLang iHC](https://github.com/sgl-project/sglang/blob/2abe3d0679338ca2ce81f722ad8ec0580c2093c2/python/sglang/kernels/ops/layernorm/hy4_ihc_single_pass.py) 区分小批次和大批次，具体实现受硬件限制。采用本机实测的 iHC 分档。[HYGON d7b61c](https://github.com/HYGON-AI/vllm-plugin-das/commit/d7b61c514ddf3be407d6f02fe775b37eea20a745) 的 D576 MLS 路径和本次 Flash 的 paged FP8 路径有差异，详见上一级目录 mls/README.md。
 
 分析脚本依赖已有的 16 卡原始压缩文件，测试控制器时不调用设备。部署脚本仅适用于本次预备完成的专用目录，依赖原项目中的服务脚本和校验记录。
 

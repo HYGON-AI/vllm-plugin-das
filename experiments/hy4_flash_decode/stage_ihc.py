@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Isolate the AMD iHC chain on the pinned TP4 or TP8 HY4 Flash base."""
+"""Isolate the ROCm iHC chain on the pinned TP4 or TP8 HY4 Flash base."""
 
 import argparse
 import hashlib
@@ -133,7 +133,7 @@ def rms_chain(source):
         raise ValueError("Review RMSNorm affine")
     script = (
         """# SPDX-License-Identifier: Apache-2.0
-# Derived from vLLM amd/triton_ihc.py at staging time.
+# Derived from the upstream vLLM triton_ihc.py at staging time.
 from vllm.triton_utils import tl, triton
 from vllm.models.hy_v4.amd.triton_ihc import triton_ihc_post_pre_rms_norm
 from ...hy4_constructor import bind_constructor

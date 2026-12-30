@@ -563,7 +563,7 @@ TRITON_CACHE_DIR="$RUN/triton" TORCHINDUCTOR_CACHE_DIR="$RUN/inductor" \
 python3 -Bu verify_ihc.py --src "$TRIAL_SRC" --model "$MODEL" --out "$RUN/ihc.json"
 ```
 
-The overlay selects AMD iHC pre/post and uses the Core fused post, pre and
+The overlay selects ROCm iHC pre/post and uses the Core fused post, pre and
 RMSNorm chain between attention and MoE on the target backbone. The generated
 second stage restores native RMSNorm rounding to BF16 before affine scaling.
 The draft uses its existing implementation. The stage checks Core and plugin
@@ -572,7 +572,7 @@ Keep graph modes, DFly3 probabilistic proposals, standard rejection sampling,
 Engram location, scheduling budget, cache state and dataset fixed.
 
 The probe uses layer 1, 8 and 41 checkpoint parameters and seeded synthetic
-activations. It times separate AMD operations and the fused chain in graphs.
+activations. It times separate ROCm operations and the fused chain in graphs.
 The separate path uses PyTorch operations for RMSNorm. These timings cannot
 establish speedup over the compiled service. Require exact residuals and
 graph replay consistency, gate scores within 1e-4 relative and 1e-5 absolute
