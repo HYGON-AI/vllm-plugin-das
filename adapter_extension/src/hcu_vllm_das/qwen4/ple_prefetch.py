@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""One decoder layer of lookahead for the AMD Qwen4Exp pinned PLE table."""
+"""One decoder layer of lookahead for the ROCm Qwen4Exp pinned PLE table."""
 
 from functools import partial
 
@@ -76,7 +76,7 @@ def _lookahead(ngram, module, args, kwargs):
 
 
 def _after_decoder(ngram, module, args, output):
-    # AMD decoder returns (hidden_states, mlp_out, injection).
+    # ROCm decoder returns (hidden_states, mlp_out, injection).
     ngram._previous_mlp = output[1]
 
 

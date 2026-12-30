@@ -5,7 +5,7 @@
 Reuses vLLM 0.33 Core's ``MambaPrefillCheckpointBuilder`` and
 ``MambaPrefillCheckpointMetadata`` across GDN and PLE attention metadata
 builders, and supplies the HCU GDN recurrence (native AITER HIP checkpoint
-kernel from aiter-das PR #41 when available, with Triton fallback) and AMD
+kernel from aiter-das PR #41 when available, with Triton fallback) and ROCm
 Qwen4Exp PLE conv-history checkpoint export.
 """
 
@@ -514,7 +514,7 @@ def patch_gdn(module=None) -> bool:
 
 
 def patch_ple(module=None) -> bool:
-    """Enable AMD Qwen4Exp PLE internal prefill checkpoints matching Core NVIDIA."""
+    """Enable ROCm Qwen4Exp PLE internal prefill checkpoints matching Core NVIDIA."""
     if module is None:
         module = importlib.import_module(PLE_TARGET_MODULE)
     layer_cls = module.Qwen4ExpPLELayer

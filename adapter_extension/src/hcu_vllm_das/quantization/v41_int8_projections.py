@@ -62,7 +62,7 @@ class _GroupedInt8Method(CompressedTensorsLinearMethod):
 
 
 def _int8_o_proj(self, attn_out, positions):
-    # The AMD attention backend has already applied inverse RoPE to these rows.
+    # The ROCm attention backend has already applied inverse RoPE to these rows.
     rows = attn_out.shape[0]
     x = attn_out[:, :self.n_local_heads].reshape(rows, self.n_local_groups, self.wo_a.weight.shape[1])
     candidate = getattr(self, '_hcu_grouped_int8_candidate', None)

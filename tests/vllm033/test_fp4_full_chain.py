@@ -157,7 +157,7 @@ def chain(monkeypatch):
 
 
 def make_attention(chain):
-    # The unmodified native AMD __init__ runs, including its native super call.
+    # The unmodified native __init__ runs, including its native super call.
     # Its super now reaches the private common constructor through the MRO.
     return impl.Fp4Attention(vllm_config=chain.cfg, prefix='model.layers.0.self_attn',
                              topk_indices_buffer=torch.full((16, 4), -77, dtype=torch.int32))
