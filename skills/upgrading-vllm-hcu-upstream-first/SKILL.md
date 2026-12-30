@@ -679,6 +679,13 @@ In a clean source run set HCU_ADAPTER_SOURCE_ROOT to the Adapter release checkou
 alongside VLLM_TARGET_ROOT. Keep both source workflows on the same host commit.
 GLM4 registration uses the actual host API. Installed suites must load their wheels.
 
+For each target branch, check that the shared Quality Gate covers the PR base.
+On the submitted SHA, verify Code compliance, Code security, Code quality and
+All required checks separately from the v0.36 source job. Keep the legacy HCU
+matrix scoped to its release. For a missing device run, check the default
+branch for the trusted `pull_request_target` workflow and verify the approved
+image digest and PR authorization. Report missing runs separately from skips.
+
 Check the PR source workflow on the submitted commit. It runs the selector,
 upgrade helper and source suites on a hosted CPU runner. Record the authorized
 device workflow independently, including when it has no run on a new branch.

@@ -24,7 +24,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install pytest packaging 'setuptools>=77' wheel fastapi httpx
+      - run: python -m pip install pytest packaging 'setuptools>=77' wheel fastapi httpx PyYAML
+      - name: Check the shared PR quality gate covers both release lines
+        run: python -B -m pytest -q tests/patch/test_hcu_ci_release_environment.py::test_pull_request_gate_targets
       - name: Release selection and checkout integrity
         run: |
           python -B -m unittest discover -s tests/ci -v

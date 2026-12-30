@@ -114,10 +114,17 @@ def test_cli_writes_complete_github_outputs(
     ]
 
 
-def test_pull_request_gates_target_v0281_dev() -> None:
-    for workflow_name in ("hcu-pr-ci.yml", "quality-gate.yml"):
-        workflow = _workflow(workflow_name)
-        assert workflow["on"]["pull_request"]["branches"] == ["v0.28.1-dev"]
+def test_pull_request_gate_targets() -> None:
+    # Only the shared quality gate should span both release lines.
+    legacy = _workflow("hcu-pr-ci.yml")["on"]["pull_request"]
+    assert legacy["branches"] == ["v0.28.1-dev"]
+    source = _workflow("hcu-pr-source-v036.yml")["on"]["pull_request"]
+    assert source["branches"] == ["main"]
+    quality = _workflow("quality-gate.yml")
+    trigger = quality["on"]["pull_request"]
+    assert set(trigger["branches"]) == set(legacy["branches"] + source["branches"])
+    assert {"opened", "reopened", "synchronize", "ready_for_review"} <= set(trigger["types"])
+    assert quality["permissions"] == {"contents": "read"}
 
 
 def test_default_image_build_runtime_matches_the_ci_environment_lock() -> None:
