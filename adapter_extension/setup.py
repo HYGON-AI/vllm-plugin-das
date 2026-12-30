@@ -14,7 +14,7 @@ if os.environ.get("HCU_BUILD_QWEN4_GFX936") == "1":
             super().run()
             build = runpy.run_path("src/hcu_vllm_das/build_qwen4_gfx936.py")["build_library"]
             dest = Path(self.install_dir) / "hcu_vllm_das" / "_gfx936"
-            for name in ("fast_metadata", "skinny_lm_head", "gdn_conv_ssm_mtp_nt"):
+            for name in ("fast_metadata", "skinny_lm_head", "gdn_conv_ssm_mtp_nt", "kvserve_mixhq"):
                 build(name, dest / f"lib{name}_v1.so")
 
     class PlatformWheel(bdist_wheel):

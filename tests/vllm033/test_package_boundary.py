@@ -141,10 +141,10 @@ def test_gfx936_wheel_bundles_only_qwen4_libraries(tmp_path: Path) -> None:
     assert "-py3-none-linux_" in wheel.name
     with ZipFile(wheel) as archive:
         libraries = [name for name in archive.namelist() if name.endswith(".so")]
-        assert len(libraries) == 3
+        assert len(libraries) == 4
         assert {"/".join(name.split("/")[-3:]) for name in libraries} == {
             f"hcu_vllm_das/_gfx936/lib{name}_v1.so"
-            for name in ("fast_metadata", "skinny_lm_head", "gdn_conv_ssm_mtp_nt")
+            for name in ("fast_metadata", "skinny_lm_head", "gdn_conv_ssm_mtp_nt", "kvserve_mixhq")
         }
         assert all(archive.read(name) == b"gfx936\n" for name in libraries)
 

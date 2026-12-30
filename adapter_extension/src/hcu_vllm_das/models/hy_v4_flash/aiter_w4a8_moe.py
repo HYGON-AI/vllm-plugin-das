@@ -111,6 +111,11 @@ class HYV4FlashAiterW4A8Config(HYV4FlashW4A8Config):
 class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
     """Use the exact CT loader ABI and a single postload native packed owner."""
 
+    def _check_graph_worker(self, device):
+        from .fullgraph_runner import _require_qualified_graph_worker
+
+        _require_qualified_graph_worker(self.moe.tp_size, device)
+
     def _config_for_tokens(self, tokens):
         if tokens not in self._configs:
             ok, config = self._api.config(
@@ -142,6 +147,10 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         )
         return super().create_weights(layer, *args, **kwargs)
 
+    def validate_weight_update(self, layer, *, operation):
+        # Native repacking replaces CT storage and is deliberately one-shot.
+        raise NotImplementedError(f"AITER W4A8 requires restart for {operation}")
+
     def process_weights_after_loading(self, layer):
         if getattr(self, '_weights_processed', False) or getattr(self, '_prepared', None) is not None:
             raise RuntimeError('AITER W4A8 weights already processed; cannot repack')
@@ -150,10 +159,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         if not _device_supported(layer.w13_weight_packed):
             raise NotImplementedError('Flash AITER W4A8 requires gfx938 or gfx936')
         if self._graph_admitted:
-            from .fullgraph_runner import _require_qualified_graph_worker
-
-            _require_qualified_graph_worker(
-                self.moe.tp_size, layer.w13_weight_packed.device)
+            self._check_graph_worker(layer.w13_weight_packed.device)
         super().process_weights_after_loading(layer)
         self._weights_processed = False
         raw_offload = getattr(self, '_raw_offload', False)

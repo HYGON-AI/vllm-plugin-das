@@ -59,6 +59,9 @@ def activate(context):
     )
 
     install()
+    from . import qwen4_w4a8_policy
+
+    qwen4_w4a8_policy.install()
     if os.environ.get("VLLM_HCU_QWEN4_DSPINE2") == "1":
         from . import dspine2, mooncake_divergent, qwen4_aux
 

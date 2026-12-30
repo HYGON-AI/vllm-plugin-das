@@ -9,6 +9,10 @@ import tempfile
 from pathlib import Path
 
 KERNELS = {
+    "kvserve_mixhq": (
+        "kvserve/mixhq4.hip",
+        "VLLM_HCU_KVSERVE_MIXHQ_LIB",
+    ),
     "fast_metadata": (
         "fast_metadata/fast_metadata.hip",
         "VLLM_HCU_FAST_METADATA_LIB",
