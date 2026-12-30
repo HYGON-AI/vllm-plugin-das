@@ -221,7 +221,12 @@ on a single HCU. With eight idle cards, also run
 For Ling W4A8 use `-tp 8 --enable-expert-parallel --moe-backend aiter`.
 For uniform TP+EP, query local expert count and full intermediate width,
 validate Core's linear map and pass global IDs with that map to local AITER.
-Keep Core's single reduction. Test SiLU and clamped SwiGLU layers. Report
+Keep Core's single reduction. For channel INT8 with clamped SwiGLU, derive
+local shapes from Core's TP/EP ownership and validate real weights, expert
+maps and limits before dispatch. Avoid adding model names or per-model shape
+tables. Query local AITER for a clamp-capable plan, fail on a missing plan
+and verify changed routes, nonlocal experts and graph replay on device.
+Test SiLU and clamped SwiGLU layers. Report
 single-rank, collective and actual service results separately.
 Check Core slicing, the layout-specific scale, actual config, shuffle count
 and kernel calls, and changed-input graph replay. Keep explicit restrictions

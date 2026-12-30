@@ -1,4 +1,4 @@
-"""Exact V4 geometry with analytically clamped outputs and changing EP routes."""
+"""Channel INT8 shards with analytically clamped outputs and changing EP routes."""
 
 import json
 import os
@@ -70,12 +70,12 @@ def _nonuniform_reference(hidden, ids, routing, coefficients, scale1, scale2,
     return result.bfloat16()
 
 
-def _expert_coefficients(device):
-    """Encode all five local-ID bits across output channels, using exact powers of two."""
+def _expert_coefficients(device, local):
+    """Encode all local-ID bits across output channels, using exact powers of two."""
     import torch
 
-    experts = torch.arange(32, device=device)[:, None]
-    bits = torch.arange(4096, device=device) % 5
+    experts = torch.arange(local, device=device)[:, None]
+    bits = torch.arange(4096, device=device) % (local - 1).bit_length()
     return torch.where((experts >> bits) & 1 == 1, 8, 1).to(torch.int8)
 
 
@@ -122,16 +122,23 @@ def _component(variant):
     assert torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] == os.environ['HCU_DEEPSEEK_V4_EXPECTED_ARCH']
     hcu_runtime_plugin()
     device = torch.device('cuda', 0)
-    w1 = torch.zeros((32, 4096, 4096), device=device, dtype=torch.int8)
+    if variant in ('ep4', 'ep8'):
+        ep, total, topk = int(variant[-1]), 288, 8
+        routing = RoutingMethodType.DeepSeekV3
+    else:
+        ep, total, topk = 8, 256, 6
+        routing = RoutingMethodType.DeepseekV4
+    local = total // ep
+    w1 = torch.zeros((local, 4096, 4096), device=device, dtype=torch.int8)
     w1[:, :2048, 0] = 1
     w1[:, 2048:, 1] = 1
-    w2 = torch.zeros((32, 4096, 2048), device=device, dtype=torch.int8)
-    coefficients = _expert_coefficients(device)
+    w2 = torch.zeros((local, 4096, 2048), device=device, dtype=torch.int8)
+    coefficients = _expert_coefficients(device, local)
     w2[:, :, 0] = coefficients
-    scale1 = torch.ones((32, 4096, 1), device=device)
-    scale2 = torch.full((32, 4096, 1), 1 / 64, device=device)
+    scale1 = torch.ones((local, 4096, 1), device=device)
+    scale2 = torch.full((local, 4096, 1), 1 / 64, device=device)
     if variant == 'nonuniform':
-        expert_axis = torch.arange(32, device=device)[:, None]
+        expert_axis = torch.arange(local, device=device)[:, None]
         channel_axis = torch.arange(4096, device=device)[None, :]
         scale1.copy_((2.0 ** ((expert_axis + channel_axis) % 4) / 16).unsqueeze(-1))
         scale2.copy_((2.0 ** ((expert_axis + channel_axis) % 4) / 64).unsqueeze(-1))
@@ -154,18 +161,18 @@ def _component(variant):
 
     with torch.inference_mode(), set_current_vllm_config(VllmConfig()):
         init_workspace_manager(0)
-        for rank in (0, 7):
+        for rank in (0, ep - 1):
             parallel = FusedMoEParallelConfig(
-                tp_size=1, pcp_size=1, dp_size=1, ep_size=8,
+                tp_size=1, pcp_size=1, dp_size=1, ep_size=ep,
                 tp_rank=0, pcp_rank=0, dp_rank=0, ep_rank=rank, sp_size=1,
                 use_ep=True, all2all_backend='allgather_reducescatter',
                 enable_eplb=False,
             )
             config = FusedMoEConfig(
-                num_experts=256, num_logical_experts=256, num_local_experts=32,
-                experts_per_token=6, hidden_dim=4096, intermediate_size=2048,
+                num_experts=total, num_logical_experts=total, num_local_experts=local,
+                experts_per_token=topk, hidden_dim=4096, intermediate_size=2048,
                 activation=MoEActivation.SILU, in_dtype=torch.bfloat16,
-                device='cuda', routing_method=RoutingMethodType.DeepseekV4,
+                device='cuda', routing_method=routing,
                 moe_backend='aiter', moe_parallel_config=parallel, swiglu_limit=10,
             )
             backend, experts_cls = ct.select_int8_moe_backend(config)
@@ -175,14 +182,14 @@ def _component(variant):
             )
             kernel = oracle.make_int8_moe_kernel(backend, quant, config, experts_cls)
             expert = kernel.fused_experts
-            expert_map = torch.full((256,), -1, device=device, dtype=torch.int32)
-            expert_map[rank * 32:(rank + 1) * 32] = torch.arange(
-                32, device=device, dtype=torch.int32,
+            expert_map = torch.full((total,), -1, device=device, dtype=torch.int32)
+            expert_map[rank * local:(rank + 1) * local] = torch.arange(
+                local, device=device, dtype=torch.int32,
             )
             for rows in (1, 16, 64):
                 hidden = torch.zeros((rows, 4096), device=device, dtype=torch.bfloat16)
-                ids = torch.empty((rows, 6), device=device, dtype=torch.int32)
-                weights = torch.empty((rows, 6), device=device)
+                ids = torch.empty((rows, topk), device=device, dtype=torch.int32)
+                weights = torch.empty((rows, topk), device=device)
                 output = torch.empty_like(hidden)
                 empty = torch.empty(0, device=device)
 
@@ -194,16 +201,17 @@ def _component(variant):
                         hidden[:, 0] = torch.where(
                             (torch.arange(rows, device=device) + epoch) % 3 == 0, -32, 32,
                         )
-                    local_ids = (torch.arange(rows * 6, device=device).reshape(rows, 6)
-                                 + epoch * 7) % 32
-                    ids.copy_(local_ids + rank * 32)
-                    ids[:, -1] = ((rank + 1) % 8) * 32
+                    local_ids = (torch.arange(rows * topk, device=device).reshape(rows, topk)
+                                 + epoch * 7) % local
+                    ids.copy_(local_ids + rank * local)
+                    ids[:, -1] = ((rank + 1) % ep) * local
                     if epoch == 2:
-                        ids[::2] = ((rank + 1) % 8) * 32
+                        ids[::2] = ((rank + 1) % ep) * local
                     route_weights = torch.tensor(
-                        [.5, .25, .125, .0625, .03125, .03125], device=device,
+                        [.5, .25, .125, .0625, .03125, .03125] if topk == 6 else [1 / topk] * topk,
+                        device=device,
                     ).roll(epoch)
-                    weights.copy_(route_weights.expand(rows, 6))
+                    weights.copy_(route_weights.expand(rows, topk))
                     if variant == 'nonuniform':
                         return _nonuniform_reference(
                             hidden, ids, weights, coefficients, scale1, scale2, expert_map,
@@ -213,7 +221,7 @@ def _component(variant):
                 def execute():
                     expert.apply(
                         output, hidden, w1, w2, weights, ids, MoEActivation.SILU,
-                        256, expert_map, None, None, empty, empty, None, False,
+                        total, expert_map, None, None, empty, empty, None, False,
                     )
 
                 reference = update(0)
@@ -269,6 +277,6 @@ def _component(variant):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] != '--component' or sys.argv[2] not in ('clamp', 'nonuniform'):
-        raise SystemExit('Use pytest or --component {clamp,nonuniform}')
+    if len(sys.argv) != 3 or sys.argv[1] != '--component' or sys.argv[2] not in ('clamp', 'nonuniform', 'ep4', 'ep8'):
+        raise SystemExit('Use pytest or --component {clamp,nonuniform,ep4,ep8}')
     _component(sys.argv[2])

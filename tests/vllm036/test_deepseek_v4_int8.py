@@ -166,7 +166,7 @@ def test_all_nonlocal_routes_require_exact_zero_output(value):
 @pytest.mark.parametrize('variant', ['clamp', 'nonuniform'])
 def test_truncated_local_expert_ids_fail_numerics(variant):
     helper = runpy.run_path(str(Path(__file__).with_name('_deepseek_v4_int8_device.py')))
-    coefficients = helper['_expert_coefficients']('cpu')
+    coefficients = helper['_expert_coefficients']('cpu', 32)
     assert len(coefficients.unique(dim=0)) == 32
     expert_map = torch.arange(33)
     expert_map[-1] = -1

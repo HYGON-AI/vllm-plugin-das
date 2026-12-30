@@ -44,19 +44,19 @@ def is_deepseek_v4_clamped_profile(config):
     )
 
 
-def is_glm53_flash_clamped_profile(config):
-    """Native GLM-5.3 Flash channel INT8. Core owns TP reduction and routing."""
-    p = config.moe_parallel_config
+def _channel_clamp_supported(m):
+    """Core owns routing. Query AITER with the actual local shard at dispatch."""
+    p = m.moe_parallel_config
     return (
-        config.swiglu_limit == 10 and config.moe_backend == 'aiter'
-        and not p.use_ep and p.ep_size == 1 and p.ep_rank == 0
-        and p.tp_size == 8 and 0 <= p.tp_rank < 8
-        and config.in_dtype == torch.bfloat16
-        and (config.num_experts, config.num_logical_experts,
-             config.num_local_experts, config.hidden_dim,
-             config.intermediate_size_per_partition, config.experts_per_token)
-        == (288, 288, 288, 4096, 256, 8)
-        and config.routing_method == RoutingMethodType.DeepSeekV3
+        m.swiglu_limit == 10 and m.moe_backend == 'aiter'
+        and m.in_dtype == torch.bfloat16
+        and m.routing_method == RoutingMethodType.DeepSeekV3
+        and 0 <= p.ep_rank < p.ep_size and 0 <= p.tp_rank < p.tp_size
+        and (p.use_ep or p.ep_size == 1)
+        and m.num_local_experts * p.ep_size == m.num_experts == m.num_logical_experts
+        and 0 < m.experts_per_token <= m.num_experts
+        and m.hidden_dim > 0 and m.intermediate_size_per_partition > 0
+        and m.intermediate_size_per_partition * p.tp_size == m.intermediate_size
     )
 
 
@@ -79,10 +79,15 @@ def config_rejection(config):
     if m.has_bias or m.is_lora_enabled or getattr(m, 'apply_router_weight_on_input', False):
         return 'INT8 ASM does not support bias, LoRA or router-weight-on-input'
     p = m.moe_parallel_config
-    deepseek_v4 = is_deepseek_v4_clamped_profile(m)
+    clamped = is_deepseek_v4_clamped_profile(m) or _channel_clamp_supported(m)
     if not _parallel_supported(p):
         return 'INT8 ASM topology is not validated (TP-only EP2/EP4/EP8 with allgather_reducescatter or ordinary TP)'
-    if p.use_ep:
+    if m.swiglu_limit not in (None, 0.0):
+        if not clamped or _device_architecture() not in ('gfx936', 'gfx938'):
+            return 'INT8 ASM activation parameters are unsupported'
+        if m.elastic_ep_max_dp_size not in (None, 1):
+            return 'INT8 clamp10 does not support elastic EP'
+    elif p.use_ep:
         geometry = _ep_geometry(m)
         profiles = {
             (2, 256, 256, 128, 2048, 512, 8),
@@ -100,7 +105,7 @@ def config_rejection(config):
         if bw1000_qwen and (m.moe_backend != 'aiter' or not 0 <= p.ep_rank < p.ep_size):
             return 'BW1000 INT8 Qwen EP requires explicit AITER and a valid EP rank'
         if (m.in_dtype != torch.bfloat16 or m.elastic_ep_max_dp_size not in (None, 1)
-                or not (geometry in profiles or bw1000_qwen or deepseek_v4)):
+                or not (geometry in profiles or bw1000_qwen)):
             return 'INT8 EP requires a qualified BF16 EP2, EP4 or EP8 geometry'
         arches = ('gfx936',) if bw1000_qwen or m.num_experts == 192 else ('gfx936', 'gfx938')
         if _device_architecture() not in arches:
@@ -112,9 +117,6 @@ def config_rejection(config):
             or m.intermediate_size_per_partition != m.intermediate_size_per_partition_unpadded
             or m.intermediate_pad not in (None, 0) or m.tp_shard_with_padding):
         return 'INT8 ASM padded weight storage is unsupported'
-    if m.swiglu_limit not in (None, 0.0) and not deepseek_v4:
-        if not is_glm53_flash_clamped_profile(m) or _device_architecture() != 'gfx936':
-            return 'INT8 ASM activation parameters are unsupported'
     if any(value is not None for value in (
         m.swiglu_alpha, m.swiglu_beta, m.activation_situ_beta, m.activation_situ_linear_beta,
     )):
@@ -273,7 +275,7 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
                  and self.moe_config.hidden_dim != 3072)
                 # Local EP4 weights have a raw AITER Triton plan but no ASM plan.
                 or (ep and _ep_geometry(self.moe_config) == _QWEN3_235B_EP4)
-                or (not ep and self.moe_config.swiglu_limit == 10)
+                or self.moe_config.swiglu_limit == 10
             ),
             required_vendor_solution=self.required_vendor_solution,
             allow_ep_global_profile=ep and (

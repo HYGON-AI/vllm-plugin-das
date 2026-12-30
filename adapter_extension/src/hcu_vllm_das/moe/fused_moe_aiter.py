@@ -296,17 +296,17 @@ def apply_aiter_int8_moe(
     clamp_limit = getattr(moe_config, "swiglu_limit", None)
     clamped = clamp_limit not in (None, 0.0)
     if clamped:
-        from .int8_experts import config_rejection, is_glm53_flash_clamped_profile
+        from .int8_experts import config_rejection
 
-        if config_rejection(moe_config) is not None:
-            raise ValueError("AITER INT8 clamp10 requires a qualified DeepSeekV4 or GLM-5.3 Flash profile")
-        glm_flash = is_glm53_flash_clamped_profile(moe_config)
-        if glm_flash and (
-            (e, n1, n2, k, top_k) != (288, 512, 4096, 4096, 8)
-            or intermediate != 256 or expert_map is not None or activation_name != "silu"
-            or hidden_states.dtype != torch.bfloat16 or output_dtype != torch.bfloat16
-        ):
-            raise ValueError("AITER INT8 clamp10 received an incompatible GLM-5.3 Flash TP8 layout")
+        reason = config_rejection(moe_config)
+        if reason:
+            raise ValueError(f"AITER INT8 clamp10: {reason}")
+        if (e != moe_config.num_local_experts or intermediate != moe_config.intermediate_size_per_partition
+                or k != moe_config.hidden_dim or n2 != k or top_k != moe_config.experts_per_token
+                or (expert_map is not None) != moe_config.moe_parallel_config.use_ep
+                or activation_name != "silu" or hidden_states.dtype != torch.bfloat16
+                or output_dtype != torch.bfloat16):
+            raise ValueError("AITER INT8 clamp10 received an incompatible local shard")
     problem = (m, e, n1, n2, k, top_k)
     if asm_only and required_vendor_solution is not None:
         raise ValueError("AITER ASM and an explicit vendor solution are mutually exclusive")
@@ -468,8 +468,7 @@ def apply_aiter_int8_moe(
     if clamped:
         if solution != "triton":
             raise ValueError("INT8 clamp10 requires a public AITER Triton plan")
-        event = "selected:glm53-flash-clamp10" if glm_flash else "selected:deepseek-v4-clamp10"
-        _record_once(logging.INFO, event, problem, solution, selected)
+        _record_once(logging.INFO, "selected:channel-clamp10", problem, solution, selected)
     elif solution != "asm":
         event = "selected-vendor-required" if required_vendor_solution else "selected"
         _record_once(logging.INFO, event, problem, solution, selected)
