@@ -103,7 +103,7 @@ def test_qwen4_fp8_keeps_bf16_indexer_and_routes_the_paged_cache(
         cache_config=cache_config, compilation_config=compilation_config,
         num_speculative_tokens=num_speculative_tokens,
     )
-    layer = SimpleNamespace()
+    layer = SimpleNamespace(is_draft_layer=False)
     attention.__init__(layer, vllm_config=vllm_config, config=None, layer_id=3)
     assert cache_config.cache_dtype == cache_dtype
     assert layer.kv_cache_torch_dtype == torch.uint8
@@ -329,6 +329,7 @@ def test_host_decode_preserves_target_reader_policy(monkeypatch, resident_size, 
     side = SimpleNamespace(num_decode_tokens=n, num_prefill_tokens=0)
     logical = torch.arange(2051, dtype=torch.int32).repeat(n, 1)
     layer = SimpleNamespace(
+        is_draft_layer=False,
         indexer=SimpleNamespace(_metadata=lambda: (side, side)),
         topk_indices_buffer=logical, _k_scale=torch.tensor(1.), _v_scale=torch.tensor(1.),
     )

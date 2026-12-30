@@ -5,6 +5,8 @@ import logging
 from contextvars import ContextVar
 from functools import wraps
 
+from hcu_vllm_das.environment import optional_custom_ops_allowed
+
 logger = logging.getLogger("vllm.hcu_qwen4_phase_diagnostic")
 _TARGET_FULL = ContextVar("hcu_qwen4_target_full_capture", default=False)
 _TARGET_FULL_WARMUP = ContextVar("hcu_qwen4_target_full_warmup", default=False)
@@ -21,6 +23,7 @@ def in_target_full_warmup():
 
 
 def install(target_models, qsa_layer):
+    from ..qwen4_moe_config import CORE_ARCH, RELEASED_ARCH
     from vllm.config import CUDAGraphMode
     from vllm.v1.worker.gpu.cudagraph_utils import (
         CudaGraphManager,
@@ -34,6 +37,10 @@ def install(target_models, qsa_layer):
         return
 
     architectures = {model.__name__ for model in target_models}
+    # 0.36 resolves the released alias to the same Core class but keeps
+    # the original HF architecture in the graph manager's ModelConfig.
+    if CORE_ARCH in architectures:
+        architectures.add(RELEASED_ARCH)
     admitted_modes = frozenset({
         CUDAGraphMode.FULL_AND_PIECEWISE,
         CUDAGraphMode.FULL_DECODE_ONLY,
@@ -45,6 +52,8 @@ def install(target_models, qsa_layer):
             return capture(self, create_forward_fn, *args, **kwargs)
         config = getattr(self, "vllm_config", None)
         model_architectures = getattr(getattr(config, "model_config", None), "architectures", None)
+        if not model_architectures or architectures.isdisjoint(model_architectures):
+            return capture(self, create_forward_fn, *args, **kwargs)
         cache_dtype = getattr(getattr(config, "cache_config", None), "cache_dtype", None)
         resolved_mode = getattr(self, "cudagraph_mode", None)
         admitted = bool(
@@ -52,8 +61,7 @@ def install(target_models, qsa_layer):
             and cache_dtype in _FP8_CACHE_DTYPES
             and type(getattr(self, "decode_query_len", None)) is int
             and 1 <= self.decode_query_len <= 4
-            and model_architectures
-            and architectures.intersection(model_architectures)
+            and optional_custom_ops_allowed()
         )
         logger.info(
             "Qwen4 G12 manager receipt manager=%s resolved_mode=%s "
@@ -109,7 +117,7 @@ def install(target_models, qsa_layer):
                 and getattr(getattr(self, "cudagraph_manager", None), "graphs", None)):
             config = getattr(self, "vllm_config", None)
             options = getattr(config, "additional_config", None) or {}
-            if "hcu_qwen4_hisparse" in options:
+            if "hcu_qwen4_hisparse" in options and optional_custom_ops_allowed():
                 for layer in self.compilation_config.static_forward_context.values():
                     if isinstance(layer, qsa_layer):
                         host = getattr(layer.impl, "_hcu_hisparse", None)
@@ -129,7 +137,7 @@ def install(target_models, qsa_layer):
         ):
             return result
         model = getattr(self, "model", None)
-        if not isinstance(model, target_models):
+        if not isinstance(model, target_models) or not optional_custom_ops_allowed():
             return result
         for module in model.modules():
             if not isinstance(module, qsa_layer):

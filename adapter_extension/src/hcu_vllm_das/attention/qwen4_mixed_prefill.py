@@ -12,7 +12,7 @@ MIN_QUERY_LENGTH = 512
 MIN_CONTEXT_LENGTH = 2048
 
 
-def _long_prefill_start(common, num_decode_tokens):
+def _long_prefill_layout(common, num_decode_tokens):
     num_reqs = common.num_reqs
     tokens = common.num_actual_tokens
     fields = (
@@ -36,7 +36,7 @@ def _long_prefill_start(common, num_decode_tokens):
         return None
     phases = common.is_prefilling.tolist()
     contexts = common.seq_lens_cpu_upper_bound.tolist()
-    start = tokens
+    first = num_reqs
     for req in range(num_reqs - 1, -1, -1):
         length = lengths[req]
         if (
@@ -45,8 +45,11 @@ def _long_prefill_start(common, num_decode_tokens):
             or contexts[req] < max(MIN_CONTEXT_LENGTH, length)
         ):
             break
-        start = offsets[req]
-    return start if num_decode_tokens <= start < tokens else None
+        first = req
+    if 0 < num_decode_tokens <= offsets[first] < tokens:
+        # Snapshot the verified bounds before Core recycles its CPU buffers.
+        return first, offsets[first], num_reqs, max(contexts[first:])
+    return None
 
 
 class HcuMixedPrefillMetadataBuilder(QSAIndexerMetadataBuilder):
@@ -64,12 +67,13 @@ class HcuMixedPrefillMetadataBuilder(QSAIndexerMetadataBuilder):
             )
             and parallel.prefill_context_parallel_size == 1
             and parallel.decode_context_parallel_size == 1
-            and 0 < metadata.num_decode_tokens < metadata.num_actual_tokens
+            and metadata.num_decode_tokens > 0
             and metadata.num_prefill_tokens >= MIN_QUERY_LENGTH
         ):
-            metadata._hcu_mixed_prefill_start = _long_prefill_start(
-                common_attn_metadata, metadata.num_decode_tokens
-            )
+            layout = _long_prefill_layout(common_attn_metadata, metadata.num_decode_tokens)
+            if layout is not None:
+                metadata._hcu_mixed_prefill_start = layout[1]
+                metadata._hcu_prefill_suffix = layout
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata):

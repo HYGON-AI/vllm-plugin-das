@@ -98,6 +98,18 @@ Local Triton uses signed raw INT4 and the original channel scales.
 Reject missing or incompatible plans on the selected
 path. Never reinterpret shuffled weights as the original checkpoint.
 
+For the upstream INT8 expansion path, validate both CT K dimensions after
+TP sharding. A signed INT32 stores eight INT4 codes. Keep this storage rule
+separate from the packed backend's 512 by 256 tile requirement. Include
+local widths 128 and 64 in loader tests and rerun the original service
+without a MoE override. Record explicit AITER results separately.
+Use a paired Adapter exposing `RawCTParameters` for the smaller widths.
+The legacy loader retains its stricter shape checks.
+
+```bash
+python -m pytest -q tests/vllm036/test_channel_w4a8.py tests/vllm036/test_ct_aiter_tp.py
+```
+
 On one idle HCU with the paired packages installed, run
 `HCU_VLLM036_AITER_INT8_LIVE=1 python -m pytest -q tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py`.
 The flag is test-only. This exercises synthetic TP2, TP4 and TP8 rank 1 on a single HCU.
@@ -1138,6 +1150,30 @@ PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、Specu
 验证时记录当前 Python 与 vllm 入口所在环境、安装的两仓版本和实际命中路径，禁止从 PATH 借用另一版本的 CLI。默认启动先做真实请求，再单独测有显存上限的边界条件。从新终端复验，既查 CLI 位置也查包导入来源，防止镜像的 PYTHONPATH 遮蔽本地 wheel。并发测试隔离各自的打包目录。
 
 v0.36 的 Qwen4 QSA 从官方 qsa_indexer 取得元数据和缓存，沿用 get_kv_cache_config 的 manager_config，仅替换必要的 spec。图调度分别验按解码宽度和按 token 数索引的路径。HCU FP8 KV 匹配复用 Adapter 的 FP8_KV_DTYPE。架构匹配后还要检查本地算子可用性。配置测试、设备测试、模型精度分开记录。
+
+Qwen4 W8A8 先核对 Core 加载后的 `text_config.layer_types` 和 `indexer_n_heads`。
+正式架构 `Qwen4MoeForConditionalGeneration` 沿用 Core 的 Qwen4Exp 实现。
+用真实主注意力 builder 复测，长度取自 raw indexer，KV 页地址取自主层。
+分别验长预填充、混合批后缀、目标 FULL 和草稿图。
+`VLLM_HCU_USE_CUSTOM_OPS=0` 后移除显式 HiSparse 配置并重启。两者冲突时应报错，
+避免把驻留描述符当成完整设备 KV。关闭总控和草稿层均保留每组 8 个查询头。
+gfx936 单卡显式 E5M2 驻留卸载时，整批放不下但混合批的长预填充后缀整体可容纳，
+才能单独暂存后缀。保持一次读取的行数，24 头 1024 行拆成两次 512 行会改变结果。
+超预算、捕图、草稿、动态验证或上下文并行均保留原有读取方式。
+用 `tests/vllm036/test_qwen4_{graph_dispatch,mixed_prefill}.py` 测分派，
+再用 `tests/vllm036/test_qwen4_hisparse_hcu.py` 对比实际 FP8 读取与全设备结果。
+HiSparse 在捕图前同时绑定驻留解析和紧凑搬运算子。保留 Core 可承载的几何；
+仅当 Adapter 已选私有解析器且配套搬运可用时才使用同一套实现。
+分别测试冷缺页、命中、重写、捕图及改变输入后的重放，并记录实际载入的算子来源。
+验收服务另查 FULL 和 PIECEWISE 实际执行、热前缀与真实主机页搬运。
+
+Qwen4 W4A8、W8A8 的 Python 和 Rust 前端分别记录完整的 HumanEval 轮次。
+同一题分数变化时，先对齐用户提示、采样参数、模型、KV、MTP 和并发数。
+区分超长截断、EOS 前代码块未闭合、判题提取错误和代码断言失败。保留原始分数，
+不可修补生成文本再计分，也不可跨轮拼分。另开窗口，先逐题，再对同一题并发重放。
+使用独立缓存盐并核对实际返回的 token ID、首处分歧、结束原因和候选对数概率。
+不要在报告中输出思考正文。客户端并发不证明同批调度。只有核对 Worker 的实际
+批次和开关后才能报告批次不变性，普通服务保持官方默认配置。
 
 Qwen3.8 Flash Next 与 Qwen4 复用同一套分页 QSA。先用 BF16 索引 Q、压缩 K
 和压缩页表调用 `qsa_paged_select_tokens_func`。2048/4 配置输出 int32 的
@@ -2301,7 +2337,7 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 ### Native HiSparse and HYV4 on vLLM 0.36
 
 - Bind the host pool with bind_host_cache and use the Core handle for request offsets, valid rows and device sources. Test pitched GPU pages plus pinned host updates across changed-input capture and replay.
-- Validate both a small QSA cache and an MTP3 union of 4 × 2051 rows. Select the resolver before capture using the shared Adapter capacity check. Retain Core gathering for both cases.
+- Validate both a small QSA cache and an MTP3 union of 4 × 2051 rows. Bind the resolver and gather before capture. Keep Core gathering unless the shared Adapter capacity check selects its private resolver and the companion gather is registered. Record both operators in the device test and verify actual misses on changed-input replay.
 - Exercise SlimQuant after general plugin discovery and test the INT8 PLE path with new graph inputs. On gfx936 run BoltOps from the installed physical package directory and require all five token sizes. Keep FP8 KV format tests separate from FP8 checkpoint eligibility.
 
 - For 0.36 HY4, retain upstream text and VL registry entries, DFly factory and HiSparse handlers. Check both extension and capability selection in fresh processes. Round-trip config serialization and test deliberate owner replacement without changing production bindings. Run isolated -I -S tests in a real installed Python environment with packaging present in purelib.

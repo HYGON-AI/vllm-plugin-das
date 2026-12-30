@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import torch
 
-from .qwen4_hisparse import QsaPhysicalReader
+from .qwen4_hisparse import QsaPhysicalReader, select_hisparse_ops
 
 logger = logging.getLogger("vllm.hcu_qwen4_hisparse")
 _PAGE = 64
@@ -109,9 +109,9 @@ class QsaHostCache:
     """
 
     def __init__(self, requests, capacity, rows_per_request, device, resident_size=0):
-        from hcu_adapter.kernels.hisparse import select_hisparse_resolver
-
-        self.resolve_op = select_hisparse_resolver(device, capacity, _TOPK, rows_per_request)
+        self.resolve_op, self.gather_op = select_hisparse_ops(
+            device, capacity, _TOPK, rows_per_request,
+        )
         self.capacity = capacity
         self.rows_per_request = rows_per_request
         self.max_rows = requests * rows_per_request
@@ -171,22 +171,50 @@ class QsaHostCache:
     def mapped_views(self):
         return self.alias[:-1].view(-1, self.page, 2, 512).chunk(2, -1)
 
-    def prefill(self, metadata):
+    def prefill_suffix(self, metadata, indexer, start):
+        """Stage the entire verified suffix without changing the G12 batch."""
+        layout = getattr(indexer, "_hcu_prefill_suffix", None)
+        if layout is None:
+            return None
+        first, offset, requests, bound = layout
+        nr, columns = metadata.block_table.shape
+        capacity = self.tags.numel()
+        width = (indexer.max_seq_len + self.page - 1) // self.page
+        suffix_width = (bound + self.page - 1) // self.page
+        if (not 0 < first < nr or requests != nr or offset != start
+                or not 0 < start < metadata.num_actual_tokens
+                or nr * width <= capacity or not 0 < suffix_width <= columns
+                or (nr - first) * max(suffix_width, self.columns) > capacity
+                or indexer.seq_lens.shape[0] < nr):
+            return None
+        view = SimpleNamespace(
+            block_table=metadata.block_table[first:],
+            seq_lens=indexer.seq_lens[first:nr],
+            max_seq_len=bound,
+        )
+        return first, self.prefill(view)
+
+    def prefill(self, metadata, *, indexer=None):
         from .qwen4_stage import stage_rows
 
         table = metadata.block_table
         nr = table.shape[0]
-        width = (metadata.max_seq_len + self.page - 1) // self.page
+        # Core 0.36 exposes lengths only on the raw indexer. Its circular
+        # block table must never replace the main attention page addresses.
+        bounds = metadata if indexer is None else indexer
+        lengths = getattr(bounds, "seq_lens", None)
+        width = (getattr(bounds, "max_seq_len", 0) + self.page - 1) // self.page
         # Borrow idle request slots for long prefills. Tags describe physical
         # stage pages, so decode can still check its original fixed layout.
         columns = max(width, self.columns)
         pages = nr * columns
-        if not 0 < width <= table.shape[1] or pages > self.tags.numel():
+        if (not 0 < width <= table.shape[1] or pages > self.tags.numel()
+                or lengths is None or lengths.shape[0] < nr):
             return *self.mapped_views(), table
         tags = self.tags.view(-1)[:pages].view(nr, columns)[:, :width]
         remap = self.remap.view(-1)[:pages].view(nr, columns)
         ids = table[:, :width].long()
-        valid = self.col[:width] * self.page < metadata.seq_lens[:nr, None]
+        valid = self.col[:width] * self.page < lengths[:nr, None]
         valid &= (ids >= 0) & (ids < self.version.numel() - 1)
         keys = self.version[ids.clamp(0, self.version.numel() - 1)]
         changed = (keys != tags) & valid
@@ -303,7 +331,6 @@ class QsaHostCache:
             torch.empty_like(logical, memory_format=torch.contiguous_format) for _ in range(4)
         )
         counts, copies = torch.empty_like(ids), torch.empty_like(ids)
-        ops = torch.ops._C_cache_ops
         resident = self.resident_table(table) if self.resident_size else None
         self.resolve_op(
             self.host, self.hot, self.table, logical, slots, self.mapped, self.lru,
@@ -313,7 +340,7 @@ class QsaHostCache:
             swap_host_physical_rows=src, swap_device_physical_rows=dst, swap_counts=copies,
             device_block_table=resident, device_block_size=_PAGE if resident is not None else 0,
         )
-        ops.hisparse_gather_compact(self.host, self.hot, src, dst, copies)
+        self.gather_op(self.host, self.hot, src, dst, copies)
         self.stats[0].add_(copies.sum())
         self.stats[1].add_(counts.sum())
         return physical

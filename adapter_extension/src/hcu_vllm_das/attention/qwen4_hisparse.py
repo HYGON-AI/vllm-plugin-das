@@ -1,7 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4 HiSparse decode reader for Core033 resolved physical rows."""
+"""HiSparse operator binding and Qwen4 physical-row attention."""
 
 import torch
+
+from hcu_vllm_das.environment import optional_custom_ops_allowed
+
+
+def select_hisparse_ops(device, capacity, topk, rows_per_request):
+    """Bind the resolver and compact gather together, before graph capture."""
+    from hcu_adapter.kernels import hisparse
+
+    if not optional_custom_ops_allowed():
+        hisparse.ensure_hisparse_ops()
+        core = torch.ops._C_cache_ops
+        return core.hisparse_resolve_residency, core.hisparse_gather_compact
+
+    resolve = hisparse.select_hisparse_resolver(device, capacity, topk, rows_per_request)
+    gather = torch.ops._C_cache_ops.hisparse_gather_compact
+    # Only the Adapter's private resolver has validated and loaded the
+    # companion library. Never import it just to replace a Core operation.
+    if resolve is getattr(hisparse, "_private_resolve", None):
+        private = getattr(torch.ops.hcu_hisparse, "hisparse_gather_compact", None)
+        if callable(private):
+            gather = private
+    return resolve, gather
 
 
 class QsaPhysicalReader:
