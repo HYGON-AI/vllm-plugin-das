@@ -285,3 +285,9 @@ python3 -B "$TOOLS/stage_ep8_mix.py" lr98 mix2 slots index mask score chain --co
 ```
 
 单独的 fx 配置使用 vLLM 的 eager 编译后端并关闭 AOT 编译，保留模式 3 和完整图回放。提供该配置是为了对齐同事的实验，检查图融合及其实际收益。启动检查会拒绝强制 Eager 服务及后端不匹配的记录。其他选项 chain、score、slots、index、mask 依次对应上文的五项试验，只有 chain 要求 CORE，加入 score 后仅生成短桶启动文件。追加 events 的变体只可分阶段计时，禁止用于成绩、同时采 trace 或校准专家。混合版本和单项共用每项命中的检查。
+
+### 核对主模型 INT8 投影与 trace
+
+`python3 -B "$TOOLS/ep8_projection_audit.py" "$RUN" "$OUT"` 从八个 rank 的计算图统计输入和输出维数。RUN 指向包含 trial.json 的试验目录。在完成独立采集后追加 `--trace`。采集要求程序启动前设置 `HIP_GRAPH_ACCUMULATE_DISPATCH=0`。脚本以最长的设备标注流选取解码窗口，对窗口内的多流活动取并集计算空闲时间，按每卡实际并发和行数分组。
+
+基线的每个主模型前向有 207 处 INT8 投影，其中 41 层注意力的 Q、门控、输出投影各 41 处，42 层前馈的两类投影各 42 处。计算图识别的是逻辑操作，单独检查捕获时的库和设备实际执行的内核。若数量不一致，先核对采集是否完整、是否包含额外草稿或采样操作，再识别回退。内核名本身不能证明具体 hipBLASLt 方案生效。多流活动时长不能直接相加作为可减少的延迟。
