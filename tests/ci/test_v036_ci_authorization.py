@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -361,7 +362,7 @@ class DispatchTests(unittest.TestCase):
         run = dict(id=88, event='workflow_dispatch', head_branch='main', head_sha='b' * 40,
                    path=RESOLVER.WORKFLOW, status='completed', conclusion='success', run_attempt=1)
         jobs = [dict(name=name, conclusion='success') for name in DISPATCH.REQUIRED]
-        responses = [TimeoutError(), run, DISPATCH.urllib.error.URLError(TimeoutError()), {'jobs': jobs}]
+        responses = [TimeoutError(), run, urllib.error.URLError(TimeoutError()), {'jobs': jobs}]
         with patch.object(DISPATCH, 'github', side_effect=responses) as api, patch.object(DISPATCH.time, 'sleep'):
             DISPATCH.confirm('88', 'b' * 40)
             self.assertEqual(api.call_count, 4)
@@ -373,6 +374,38 @@ class DispatchTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 DISPATCH.dispatch('42', 'a' * 40, '77')
             api.assert_called_once()
+
+    def test_final_pr_read_retries_503_and_validates_the_fresh_head(self):
+        env = dict(PR_NUMBER='42', HEAD_SHA='a' * 40, BASE_SHA='b' * 40, CHILD_ID='88',
+                   GITHUB_REPOSITORY='test/repository', GITHUB_EVENT_NAME='pull_request_target',
+                   GITHUB_SERVER_URL='https://github.com')
+        pr = dict(state='open', head={'sha': env['HEAD_SHA']},
+                  base=dict(ref='main', sha=env['BASE_SHA'], repo={'full_name': env['GITHUB_REPOSITORY']}))
+        for changed in (False, True):
+            failure = urllib.error.HTTPError('pulls/42', 503, 'Unavailable', {}, None)
+            final = dict(pr, head={'sha': 'c' * 40}) if changed else pr
+            with self.subTest(changed=changed), patch.dict(os.environ, env), \
+                    patch.object(DISPATCH.sys, 'argv', ['dispatch.py', 'confirm']), \
+                    patch.object(DISPATCH, 'confirm') as confirm, patch.object(DISPATCH.time, 'sleep') as delay, \
+                    patch.object(DISPATCH, 'github', side_effect=[pr, failure, final]) as api:
+                if changed:
+                    with self.assertRaisesRegex(ValueError, 'PR or main changed'):
+                        DISPATCH.main()
+                else:
+                    DISPATCH.main()
+                confirm.assert_called_once_with('88', env['BASE_SHA'])
+                self.assertEqual([c.args for c in api.call_args_list], [('pulls/42',)] * 3)
+                delay.assert_called_once_with(2)
+
+    def test_pr_read_bounds_retries_and_rejects_permission_errors_immediately(self):
+        for code, calls in [(503, 3), (403, 1), (404, 1)]:
+            error = urllib.error.HTTPError('pulls/42', code, 'Unavailable', {}, None)
+            with self.subTest(code=code), patch.object(DISPATCH.time, 'sleep') as delay, \
+                    patch.object(DISPATCH, 'github', side_effect=error) as api:
+                with self.assertRaises(urllib.error.HTTPError):
+                    DISPATCH.live_pr('42', 'a' * 40, 'b' * 40)
+                self.assertEqual(api.call_count, calls)
+                self.assertEqual(delay.call_count, calls - 1)
 
     def test_confirm_rejects_unrelated_or_incomplete_child_even_when_green(self):
         run = dict(id=88, event='workflow_dispatch', head_branch='main', head_sha='b' * 40,

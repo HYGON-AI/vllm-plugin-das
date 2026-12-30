@@ -30,7 +30,7 @@ def github(path, body=None):
 
 
 def live_pr(number, head, base):
-    pr = github(f"pulls/{number}")
+    pr = read_github(f"pulls/{number}")
     if (pr["state"] != "open" or pr["head"]["sha"] != head
             or pr["base"]["ref"] != "main" or pr["base"]["sha"] != base
             or pr["base"]["repo"]["full_name"] != os.environ["GITHUB_REPOSITORY"]):
@@ -44,7 +44,7 @@ def changed_paths(number, count):
         return [".github/"]
     paths = []
     for offset in range(0, count, 100):
-        page = github(f"pulls/{number}/files?per_page=100&page={offset // 100 + 1}")
+        page = read_github(f"pulls/{number}/files?per_page=100&page={offset // 100 + 1}")
         if not isinstance(page, list) or len(page) != min(100, count - offset):
             return [".github/"]
         for item in page:
@@ -67,7 +67,7 @@ def dispatch(number, head, parent):
     return child
 
 
-def read_result(path):
+def read_github(path):
     """Retry transient reads only. A dispatch POST must never be replayed."""
     for delay in (2, 4, None):
         try:
@@ -84,7 +84,7 @@ def read_result(path):
 def confirm(child, base):
     path = f"actions/runs/{child}"
     while True:
-        run = read_result(path)
+        run = read_github(path)
         if (str(run["id"]) != child or run["event"] != "workflow_dispatch"
                 or run["head_branch"] != "main" or run["head_sha"] != base
                 or run["path"] != f".github/workflows/{WORKFLOW}" or run["run_attempt"] != 1):
@@ -92,7 +92,7 @@ def confirm(child, base):
         if run["status"] == "completed":
             if run["conclusion"] != "success":
                 raise ValueError("device workflow did not succeed")
-            jobs = read_result(path + "/jobs?per_page=100")["jobs"]
+            jobs = read_github(path + "/jobs?per_page=100")["jobs"]
             if not REQUIRED.issubset({j["name"] for j in jobs if j["conclusion"] == "success"}):
                 raise ValueError("missing successful device or source checks")
             return
