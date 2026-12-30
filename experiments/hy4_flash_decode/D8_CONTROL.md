@@ -300,3 +300,11 @@ python3 -B "$TOOLS/stage_ep8_mix.py" lr98 mix2 slots index mask score chain --co
 2. 在单张空闲 gfx938 上，设置 PYTHONPATH 指向 as98。运行 `python3 -B "$TOOLS/verify_ep8_act.py" --src "$PWD/as98" --out "$OUT"`，对比 Inductor 激活和 Core 动态量化，检查每个 INT8 值和 FP32 比例的位表示。覆盖 6 至 48 行全部图规格，并在图回放之间改变输入。
 3. 用 OUT 中的 recommended 选择范围。格式为以逗号分隔的宽度、除法模式和工作组 wave 数，p 表示精确除法，f 表示普通除法。1536 对应共享专家，8192 和 16384 对应两个注意力门控宽度。16384 列的 2 wave 版本存在寄存器溢出，不予使用。任一组数值有差异就排除该组。推荐器要求 12、24、36、48 行的耗时比中位数低于 0.95，且所有四档的耗时比均低于 1.04。若没有可选项，保留原路径。
 4. 在新目录用 `stage_ep8_act.py sm98 chosen1 --widths "$RECOMMENDED"` 构造入选组合。也可把同一参数传给 stage_ep8_mix.py 的其他 Inductor 组合试验。每个进程必须对每个入选宽度和行数记录图捕获，检查八个 rank 的日志和实际 kernel，再在同一组卡上做无采样端到端对照。
+
+### DFly5 的 32 头稀疏注意力
+
+主模型保留既有分派。草稿模型每个请求有一个锚点和 5 个草稿，稀疏索引从 2048 加 6 列后按 128 列补齐到 2176。原生 32 头试验保留完整 2176 列、全部 5 层和原来的串行词表投影。未启用时沿用补齐 64 头的旧路径。
+
+1. 从 sweep 目录运行 `python3 -B "$TOOLS/stage_ep8_draft.py" sm98` 生成 hs98。对 lr98 重复生成 hl98。
+2. 先在单卡上用 `PYTHONPATH="$PWD/hs98" python3 -B "$TOOLS/verify_ep8_draft.py" --src "$PWD/hs98" --out "$OUT"` 验证。保持部署时的 FlashMLA 和 FP8 KV 存储格式。比较 6 至 48 行、两种页步长和两种 Q 步长的图回放，逐一检查带洞、尾部填充、重排和正常索引下的输出与 LSE。绝对容差 0.001，相对容差 0.01。检查五层合计收益和图内权重投影开销。
+3. 通过设备验证后先做单变量对照，核对八个进程各 5 层和 8 个图规格均有 H32 记录。组合试验可向 stage_ep8_mix.py 添加 draft。对独立草稿词表头或锚点布局不同的模型禁用此试验。

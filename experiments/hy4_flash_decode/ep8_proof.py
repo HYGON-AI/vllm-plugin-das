@@ -9,6 +9,7 @@ from collections import Counter
 from pathlib import Path
 
 from ep8_act_config import audit_capture, selection
+from ep8_draft_heads import audit_draft
 from ep8_tail_checks import ROWS, audit
 
 
@@ -56,6 +57,11 @@ def read_flags(trial, bucket):
     comp = json.loads(arg("compilation-config"))
     fx = env.get("HY4_EP8_FX", "0")
     act = env.get("HY4_EP8_ACT")
+    draft = env.get("HY4_EP8_DRAFT_HEADS")
+    if draft not in (None, "32") or (
+        draft is not None and env.get("FLASH_MLA_FP8_FIXED_SPLITS")
+    ):
+        raise ValueError("Unexpected draft attention profile")
     if act is not None:
         selection(act)
         if fx != "0" or comp.get("mode") != 3:
@@ -122,6 +128,7 @@ def read_flags(trial, bucket):
         "variant": variant,
         "fx": fx == "1",
         "act": act,
+        "draft32": draft == "32",
         "chain": chain == "2048",
         "score_cap": int(score_cap),
         "slots": slots == "1",
@@ -138,6 +145,7 @@ def read_flags(trial, bucket):
 def check_text(text, info):
     ranks = set(range(8))
     audit_capture(text, info.get("act"), ROWS)
+    audit_draft(text, info.get("draft32", False))
     if info.get("fx"):
         backends = re.findall(r"compilation_config=\{[^\n]*?'backend': '([^']+)'", text)
         if set(backends) != {"eager"}:

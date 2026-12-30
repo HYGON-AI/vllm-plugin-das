@@ -5,6 +5,7 @@ import argparse
 from pathlib import Path
 
 import stage_ep8_chain as chain
+import stage_ep8_draft as draft
 import stage_ep8_events as timers
 import stage_ep8_index as index
 import stage_ep8_mask as mask
@@ -13,7 +14,7 @@ import stage_ep8_slots as slots
 from ep8_variant import create
 from stage_d8_peer import change
 
-OPTIONS = ("chain", "score", "slots", "index", "mask", "fx", "events")
+OPTIONS = ("chain", "score", "slots", "index", "mask", "draft", "fx", "events")
 
 
 def backend_config(code):
@@ -87,6 +88,7 @@ def plan(base, features, core=None, widths=None):
         ("slots", slots),
         ("index", index),
         ("mask", mask),
+        ("draft", draft),
     ):
         if name in requested:
             extras = {} if name == "mask" else package.extensions()
