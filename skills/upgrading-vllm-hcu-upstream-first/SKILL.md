@@ -1127,12 +1127,18 @@ Qualification tables apply only after local selection. Never use a measured
 shape to disable automatic TP layout selection. Distinguish a true vendor
 miss from a returned plan incompatible with resident weights. Test an
 automatic hit, a true miss and an incompatible hit on the same geometry.
-Before in-place packing, prove coverage of unsampled eager sizes. For W8A8,
-retain compatible local plans for powers of two down to one row. If any are
-unavailable keep the original weights. Prefer a compatible exact plan, then
-split only rows and their matching routes before launch. Never pass packed
-weights to a raw fallback or retry an execution failure. Verify irregular
-prefill, reload and changed-input graph replay on each available architecture.
+For local channelwise W8A8 TP, validate the automatic M=1 MOE_C layout
+and capture grid before shuffling. Leave mixed grids raw. Reuse the resident
+plan for the whole batch only when AITER chooses both GEMM tiles from the
+live row count internally. Recheck this contract when upgrading AITER.
+Avoid per-forward provider lookups, splitting rows or raw fallback with
+packed weights. Verify changed inputs, unsampled prefill sizes and reload
+against a reference on each available architecture. Do not generalize this
+contract to ASM, Triton, EP or other quantization formats without evidence.
+For M-dependent dispatch, share provider queries across layers using bounded
+caches keyed by process, device, provider, geometry, dtype and explicit policy.
+Compare cold, repeated and eviction-heavy workloads through the same API.
+Keep routing tensors, weights, execution errors and graph state out of caches.
 Keep numerical safety guards until changed-input replay and reference
 comparisons pass on the affected configuration.
 

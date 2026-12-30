@@ -355,9 +355,8 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=None, id_dtype='int32', for
         route = 'aiter-triton'
     assert counts['asm'] == int(route == 'asm') and counts['official_triton'] == int(route == 'official-triton'), counts
     if tp_w8a8:
-        # The profiler counts one eager call and one capture. A simulated
-        # unsampled miss executes the local 16- and 1-row plans in each.
-        assert counts['moe_c'] == (4 if force_miss else 2) and counts['shuffle'] == 2, counts
+        # One whole-batch launch in eager and one during graph capture.
+        assert counts['moe_c'] == 2 and counts['shuffle'] == 2, counts
         assert any(plan['found'] and plan['solution'] == 'moe_c' for plan in plans), plans
     report = dict(architecture=architecture,provider_architecture=get_gfx(),pci=pci.value.decode(),
         core=importlib.metadata.version('vllm'),core_origin=vllm.__file__,
@@ -390,8 +389,8 @@ if __name__ == '__main__':
         from hcu_vllm_das.moe import int8_moec
 
         assert args.small or (args.tp_w8a8 == 1 and args.tokens == 17)
-        # With packed weights only the unsampled size misses. The split
-        # plans, CT weight loader, eager calls and graph use the real vendor.
+        # A missing unsampled outer plan must never be queried after
+        # packing. AITER selects the GEMM tiles internally for the live M.
         lookup = int8_moec._automatic
         missing = []
 
@@ -404,6 +403,6 @@ if __name__ == '__main__':
         with patch.object(int8_moec, '_automatic', query):
             _component(args.dtype, args.tokens, args.small, tp_w8a8=args.tp_w8a8,
                        id_dtype=args.id_dtype, force_miss=True)
-        assert args.tokens in missing
+        assert (args.tokens in missing) == args.small
     else:
         _component(args.dtype,args.tokens,args.small,tp_w8a8=args.tp_w8a8,id_dtype=args.id_dtype)

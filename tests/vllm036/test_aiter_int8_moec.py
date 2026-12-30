@@ -140,7 +140,7 @@ def test_qualified_asm_geometry_still_uses_automatic_layout(resident):
     c.moe.hidden_dim, c.moe.experts_per_token = 2048, 8
     route = candidate.prepare(c.moe, c.layer)
     assert route.solution == "moe_c"
-    assert c.calls == [("auto", m) for m in (1, 32, 4, 16, 2, 8)] + ["shuffle"]
+    assert c.calls == [("auto", m) for m in (1, 32, 4, 16)] + ["shuffle"]
 
 
 @pytest.mark.parametrize("capture", [[], [1, 4, 16]])
@@ -155,8 +155,10 @@ def test_unsampled_tp1_prefill_keeps_packed_weights(resident, capture, outcome):
     c.config.compilation_config.cudagraph_capture_sizes = capture
     original = c.vendor.get_aiter_moe_config
     launches = []
+    queries = []
 
     def query(m, *args, **kw):
+        queries.append(m)
         if m == 17 and outcome == "missing":
             return False, None
         if m == 17 and outcome == "raw":
@@ -181,7 +183,7 @@ def test_unsampled_tp1_prefill_keeps_packed_weights(resident, capture, outcome):
         end = start + len(hidden)
         launches.append(len(hidden))
         assert a is w1 and b is w2 and kw["use_weight_shuffle"]
-        assert kw["moe_config"].rows == len(hidden)
+        assert kw["moe_config"].rows == 1
         assert kw["w1_scale"] is scales.w1_scale and kw["w2_scale"] is scales.w2_scale
         assert torch.equal(indices, ids[start:end].int())
         assert torch.equal(scores, weights[start:end])
@@ -195,7 +197,8 @@ def test_unsampled_tp1_prefill_keeps_packed_weights(resident, capture, outcome):
             route.apply(x, w1, w2, weights, ids, scales)
     else:
         assert torch.equal(route.apply(x, w1, w2, weights, ids, scales), x * 2)
-    assert launches == ([16, 1] if outcome in ("missing", "raw") else [17])
+    assert launches == [17]
+    assert 17 not in queries
 
 
 def test_capture_miss_does_not_shuffle(resident):
@@ -254,6 +257,7 @@ def test_prepare_preserves_storage_scales_and_never_uses_raw_fallback(resident):
     assert kwargs["w1_scale"] is scales.w1_scale and kwargs["w2_scale"] is scales.w2_scale
     assert kwargs["use_weight_shuffle"] is True
     assert c.calls.count("shuffle") == c.calls.count(("auto", 4)) == 1
+    assert kwargs["moe_config"] is route.packed_plan
     c.missing.add(17)
     with pytest.raises(RuntimeError, match="M=17"):
         route.plan(17)
