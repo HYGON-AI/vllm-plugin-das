@@ -12,6 +12,7 @@ import stage_ep8_frontend as frontend
 import stage_ep8_ids as ids
 import stage_ep8_index as index
 import stage_ep8_mask as mask
+import stage_ep8_peer as peer
 import stage_ep8_score as score
 import stage_ep8_slots as slots
 import stage_ep8_vote as vote
@@ -32,6 +33,7 @@ OPTIONS = (
     "api8",
     "fx",
     "events",
+    "peer",
 )
 
 
@@ -126,6 +128,8 @@ def plan(base, features, core=None, widths=None, ceiling=None, rotary=None):
         if name in requested:
             extras = {} if name == "mask" else package.extensions()
             ops.append((package.modifications(base), extras, package.cli))
+    if "peer" in requested:
+        ops.append(({}, {}, peer.cli))
     if "fx" in requested:
         ops.append(({}, {}, backend_config))
     if "events" in requested:
