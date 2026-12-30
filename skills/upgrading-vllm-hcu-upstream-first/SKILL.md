@@ -13,6 +13,15 @@ against the declared release. Never derive a trusted checkout from PR code,
 the Plugin build suffix, a moving tag or an unrelated image. Upgrade the
 reviewed metadata and test inventory together.
 
+## Avoid redundant setup
+
+Check upstream defaults, installed packages and existing CI steps first.
+Explain the gap before adding a flag, download, build, install or check.
+Reuse verified results for the same environment and artifacts. Recheck after
+either changes. Install only missing packages from a trusted source at the
+target version and verify the import. Diagnose version mismatches and shadowed
+imports before changing the environment.
+
 ## Reuse shared operators across models
 
 Before adding a vendor kernel, check the pinned Core interface and the public
