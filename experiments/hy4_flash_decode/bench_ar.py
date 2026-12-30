@@ -9,7 +9,31 @@ import statistics
 from datetime import timedelta
 
 
-def main(chain):
+def assess(inputs, outputs):
+    """Count deviations from a CPU double sum rounded once to the output dtype."""
+    import torch
+
+    if not inputs or any(
+        x.shape != inputs[0].shape
+        or x.dtype != torch.bfloat16
+        or x.device.type != "cpu"
+        for x in (*inputs, *outputs.values())
+    ):
+        raise ValueError("Need matching host BF16 data")
+    oracle = torch.stack(inputs).double().sum(0).bfloat16()
+    return {
+        key: {
+            "mismatch": int(torch.count_nonzero(t != oracle)),
+            "max_abs": (t.float() - oracle.float()).abs().max().item(),
+        }
+        for key, t in outputs.items()
+    }
+
+
+def main(chain, diagnose=False):
+    import hashlib
+
+    failed = []
     import torch
     from torch import distributed as dist
     from vllm.distributed.device_communicators.aiter_custom_all_reduce import (
@@ -64,6 +88,7 @@ def main(chain):
                         graphs[name] = graph
                         outputs[name] = out
                     samples = {name: [] for name in graphs}
+                    diagnostic = []
                     exact = True
                     max_diff = 0.0
                     for rep in range(10):
@@ -110,6 +135,36 @@ def main(chain):
                             (candidate.float() - ref.float()).abs().max().item(),
                         )
                         exact = exact and torch.equal(ref, candidate)
+                        if diagnose and rep:
+                            # Use the actual input from each rank, after both
+                            # graph timings. No samples are dropped on failure.
+                            host = x.cpu()
+                            inputs = [torch.empty_like(host) for _ in range(n)]
+                            dist.all_gather(inputs, host)
+                            observed = {key: t.cpu() for key, t in outputs.items()}
+                            digests = {
+                                key: hashlib.sha256(
+                                    t.contiguous().view(torch.uint8).numpy().tobytes()
+                                ).hexdigest()
+                                for key, t in observed.items()
+                            }
+                            all_digests = [None] * n
+                            dist.all_gather_object(all_digests, digests)
+                            if not all(d == digests for d in all_digests):
+                                raise ValueError("Rank disagreement")
+                            diagnostic.append(
+                                {
+                                    "rep": rep,
+                                    "elements": host.numel(),
+                                    "oracle": assess(inputs, observed),
+                                    "peer_mismatches": int(
+                                        torch.count_nonzero(
+                                            observed["rccl"] != observed["aiter"]
+                                        )
+                                    ),
+                                    "rank_consistent": True,
+                                }
+                            )
                     parity = [None] * n
                     dist.all_gather_object(parity, (exact, max_diff))
                     ok = all(a[0] for a in parity)
@@ -128,14 +183,19 @@ def main(chain):
                                         for k, v in samples.items()
                                     },
                                     "samples_us": samples,
+                                    "diagnostic": diagnostic,
                                 }
                             ),
                             flush=True,
                         )
                     if not ok:
-                        raise ValueError("All-reduce exact parity failed")
+                        failed.append((m, h))
+                        if not diagnose:
+                            raise ValueError("All-reduce exact parity failed")
         torch.cuda.synchronize()
         dist.barrier()
+        if failed:
+            raise ValueError(f"All-reduce exact parity failed for {failed}")
     finally:
         if ar is not None:
             ar.close()
@@ -147,4 +207,10 @@ def main(chain):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--chain", choices=(1, 16), type=int, default=1)
-    main(parser.parse_args().chain)
+    parser.add_argument(
+        "--diagnose",
+        action="store_true",
+        help="Record every shape and compare with rounded CPU FP64. Exact parity remains mandatory.",
+    )
+    args = parser.parse_args()
+    main(args.chain, args.diagnose)

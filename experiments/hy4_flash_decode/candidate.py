@@ -240,6 +240,9 @@ def make(args):
     if args.ep:
         argv.append("--enable-expert-parallel")
     if args.profile:
+        # Export before exec so the HIP runtime sees this at initialization.
+        # The default can omit graph kernels from the DTK 26.10 profiler.
+        env["HIP_GRAPH_ACCUMULATE_DISPATCH"] = "0"
         argv.extend(
             [
                 "--profiler-config",

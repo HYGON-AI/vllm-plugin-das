@@ -46,6 +46,19 @@ class Tests(unittest.TestCase):
                 json.loads(cmd[cmd.index("--engram-config") + 1]),
                 {"cpu_offload": False, "dp_shared_memory": False},
             )
+            self.assertNotIn("HIP_GRAPH_ACCUMULATE_DISPATCH", env)
+            a.run = root / "profile"
+            a.profile = True
+            profile_cmd, profile_env = make(a)
+            self.assertIn("--profiler-config", profile_cmd)
+            self.assertEqual(profile_env["HIP_GRAPH_ACCUMULATE_DISPATCH"], "0")
+            self.assertEqual(
+                json.loads((a.run / "trial.json").read_text())["env"][
+                    "HIP_GRAPH_ACCUMULATE_DISPATCH"
+                ],
+                "0",
+            )
+            a.profile = False
             a.run = root / "offload"
             a.offload = True
             other, _ = make(a)

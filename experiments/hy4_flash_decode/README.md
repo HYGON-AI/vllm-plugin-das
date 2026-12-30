@@ -1090,3 +1090,22 @@ at total concurrency 8. Report CPU Engram on the DP pair and device Engram on
 TP4. These measurements compare deployable configurations and do not isolate
 hardware effects. The separate carry probe uses synthetic chunk boundaries
 and checks kernel output only.
+
+### Recording complete HIP Graph events on DTK 26.10
+
+The profile launcher exports `HIP_GRAPH_ACCUMULATE_DISPATCH=0` before
+executing the server. For a separate manual profiler set this on the worker
+processes before starting Python. Keep timed runs separate. Check coverage
+with `probe_moe_trace.py OUTPUT --index 1` on an available device. Compare
+Eager and Graph event names, counts and coverage against device events.
+A blank interval in Kineto alone does not establish device idleness.
+
+For the original TP4 DFly3 trace, use `python3 -B annotate_tp4.py PREFIX
+--graphs G0 G1 G2 G3 --traces T0 T1 T2 T3` with each rank's
+`backbone/computation_graph.py` and gzipped trace in TP rank order.
+The extra inference track duplicates collective intervals for inspection.
+Never add it to the device work. Operator roles follow graph order and
+require the original 146-call structure. For four-rank all-reduce diagnostics
+pass `--chain 16 --diagnose` to bench_ar.py under torchrun. It checks rank
+agreement, records differences against a host sum rounded once to BF16,
+and still fails exact parity if AITER differs from RCCL.
