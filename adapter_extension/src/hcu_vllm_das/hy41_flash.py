@@ -64,27 +64,9 @@ def _bind(module):
 
 
 def _bind_graph_policy(module):
-    """Extend the 0.36 default list without overriding explicit graph choices."""
-    config = module.VllmConfig
-    original = config._uses_breakable_cudagraph_by_default
-    if getattr(original, "_hcu_flash_graphs", False):
-        return
-    defaults = module.default_breakable_cudagraph_architectures
+    from .graph_defaults import register_breakable_architectures
 
-    def architectures():
-        native = defaults()
-        if (type(module.current_platform).__module__ == "hcu_adapter.bridges.vllm"
-                and hcu_env.vllm_custom_ops_allowed()):
-            return native | _FLASH_ARCHES
-        return native
-
-    # Keep Core's lookup of outer/text architectures, opt-out, compilation
-    # policy and graph mode. Only this decision sees the extra defaults.
-    policy = bind_native(
-        original, {"default_breakable_cudagraph_architectures": architectures}
-    )
-    policy._hcu_flash_graphs = True
-    config._uses_breakable_cudagraph_by_default = policy
+    register_breakable_architectures(module, _FLASH_ARCHES)
 
 
 def install():

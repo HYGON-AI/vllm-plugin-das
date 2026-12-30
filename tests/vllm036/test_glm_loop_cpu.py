@@ -15,6 +15,46 @@ from hcu_vllm_das.models.glm_loop.common.layout import (
 from hcu_vllm_das.models.glm_loop.registration import draft_override, rust_media_args
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_backport_graph_defaults_are_additive_and_reversible(monkeypatch, reverse):
+    from vllm.config import vllm as core
+    from hcu_vllm_das.graph_defaults import register_breakable_architectures
+    from hcu_vllm_das.hy41_flash import _FLASH_ARCHES
+    from hcu_vllm_das.models.glm_loop.registration import TARGETS
+
+    class Config:
+        _uses_breakable_cudagraph_by_default = core.VllmConfig._uses_breakable_cudagraph_by_default
+
+    hcu = type("HCU", (), {"__module__": "hcu_adapter.bridges.vllm"})
+    module = NS(VllmConfig=Config, current_platform=hcu(),
+                default_breakable_cudagraph_architectures=lambda: frozenset({"native"}))
+    groups = [TARGETS, _FLASH_ARCHES]
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    for names in reversed(groups) if reverse else groups:
+        register_breakable_architectures(module, names)
+    policy = Config._uses_breakable_cudagraph_by_default
+    register_breakable_architectures(module, TARGETS)
+    assert Config._uses_breakable_cudagraph_by_default is policy
+    cfg = Config()
+    cfg.compilation_config = NS()
+    for arch in (*TARGETS, *_FLASH_ARCHES, "native", "other"):
+        for outer, text in (([arch], []), ([], [arch])):
+            cfg.model_config = NS(architectures=outer, hf_text_config=NS(architectures=text))
+            assert policy(cfg) == (arch != "other")
+    cfg.model_config = NS(architectures=["GlmLoopForConditionalGeneration"])
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
+    assert not core.VllmConfig._maybe_enable_breakable_cudagraph(cfg)
+    monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH")
+    assert core.VllmConfig._maybe_enable_breakable_cudagraph(cfg)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not policy(cfg)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    module.current_platform = object()
+    assert not policy(cfg)
+    cfg.model_config = NS(architectures=["native"])
+    assert policy(cfg)
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_packed_sparse_backend_selection(monkeypatch, explicit):
     from vllm.v1.attention.backends.registry import AttentionBackendEnum as Backend

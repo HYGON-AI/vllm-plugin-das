@@ -914,6 +914,11 @@ window, and graph replay after changing both index sets. Compare the merged
 output with one FP32 softmax over both banks. Exercise the master switch and
 the older per-tensor path separately. In a PCP run check replicated decode,
 the indexer and the cache gather even on a rank with no active query rows.
+Register backported eager backbones through `graph_defaults` only while
+the plugin owns them. Leave the explicit opt-out and graph mode to Core.
+Confirm PCP high-throughput dispatch sees breakable PIECEWISE at runtime
+without exporting a graph override. If Core rejects multimodal PCP, record
+that limitation and keep text-only PCP separate from multimodal DP tests.
 Run the following from the paired Adapter checkout against the same service.
 Keep generation settings and text identical across all six requests.
 

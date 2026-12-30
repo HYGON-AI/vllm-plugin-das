@@ -150,6 +150,12 @@ def register():
                 publication.append((MODELS_CONFIG_MAP, name, GlmLoopModelConfig))
             ModelRegistry.register_model(name, target)
             publication.append((ModelRegistry.models, name, ModelRegistry.models[name]))
+        # This backport reuses the eager V32 backbone. As with Core's GLM
+        # DSA, dynamic DeepEP prefill needs a graph break around dispatch.
+        from vllm.config import vllm as config_module
+        from hcu_vllm_das.graph_defaults import register_breakable_architectures
+
+        register_breakable_architectures(config_module, TARGETS)
         from vllm.v1 import utils as engine_utils
         engine_utils.rust_frontend_args = rust_media_args(engine_utils.rust_frontend_args)
         publication.append((vars(engine_utils), "rust_frontend_args", engine_utils.rust_frontend_args))
