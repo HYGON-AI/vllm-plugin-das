@@ -104,3 +104,44 @@ def test_bailing_mrope_strided_mla_and_signed_positions(neox):
         for result, ref in zip(actual, expected, strict=True):
             torch.testing.assert_close(result, ref, atol=0.016, rtol=0.016)
         assert torch.equal(q[..., :-64], prefix)
+
+
+def test_sparse_prefill_scores_cached_and_new_groups(monkeypatch):
+    """A 7-token chunk follows 8 cached tokens. One new group beats a cached one."""
+    from types import SimpleNamespace as NS
+
+    from hcu_vllm_das.models.ling_csa import csa
+
+    def ids(values):
+        return torch.tensor(values, device="cuda", dtype=torch.int64)
+
+    x = torch.ones((7, 128), dtype=torch.bfloat16, device="cuda")
+    positions = torch.arange(8, 15, device="cuda")
+    cache = torch.zeros((2, 4, 1, 132), dtype=torch.uint8, device="cuda")
+    ring = torch.zeros((2, 4, 1, 256), dtype=x.dtype, device=x.device)
+    raw = NS(num_actual_tokens=7, max_seq_len=15, logical_positions=positions,
+             token_to_req=torch.zeros_like(positions), block_table=ids([[1]]),
+             chunks=[(0, 0, 7, 15)], tail_slots=lambda ratio: ids([-1] * 4 + [4, 5, 6]))
+    compressed = NS(block_table=ids([[1]]), storage_block_size=4,
+                    slot_mapping=ids([-1, -1, -1, 6, -1, -1, -1]))
+    ctx = NS(attn_metadata={"raw": raw, "compressed": compressed})
+    monkeypatch.setattr(csa, "get_forward_context", lambda: ctx)
+
+    def quantize(values):
+        return values.to(torch.float8_e4m3fn), torch.ones(len(values), device=x.device)
+
+    csa.store_csa_index_keys(cache, ids([4, 5]), *quantize(x[:2] * 0.5))
+    indexer = NS(
+        raw_key_cache=NS(prefix="raw", key_cache=ring, rope_position_cache=None),
+        compressed_key_cache=NS(prefix="compressed", kv_cache=cache),
+        topk_indices_buffer=torch.empty((7, 16), device=x.device, dtype=torch.int32),
+        ratio=4, budget=8, head_dim=128, n_heads=1, is_mrope=False, speculative=False,
+        weighted_pooling=False, wk=lambda rows: (rows,), k_norm=NS(forward_native=lambda k: k),
+        _rope=lambda k, pos: k, _quantize=quantize,
+        _query_and_weights=lambda qr, h, pos: (h[:, None], h[:, :1]),
+    )
+    output = csa.LingCSAIndexer._forward_eager(indexer, x, x, positions)
+    assert output[0, :10].tolist() == list(range(9)) + [-1]
+    assert output[-1, :11].tolist() == [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14]
+    assert (output[:, 11:] == -1).all()
+    torch.testing.assert_close(ring[1, :3, 0, :128], x[-3:])

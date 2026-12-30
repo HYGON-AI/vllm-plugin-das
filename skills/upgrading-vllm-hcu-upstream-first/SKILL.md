@@ -13,6 +13,19 @@ against the declared release. Never derive a trusted checkout from PR code,
 the Plugin build suffix, a moving tag or an unrelated image. Upgrade the
 reviewed metadata and test inventory together.
 
+## Preserve multimodal serving by default
+
+Check the checkpoint, processor and Core for supported modalities. Keep the
+upstream multimodal entry point in examples, CI and full-model runs across
+TP, DP and EP combinations. Do not add `--language-model-only` or set all
+media limits to zero to fit memory or bypass a startup failure. Reserve
+text-only overrides for an explicit user request, a control or a diagnostic.
+Document the reason and the limitation separately.
+On the same default graph service, send text and actual supported media
+requests separately. For image inputs check that the answer matches the
+image. Record commands and results by modality in the PR. Mark blocked or
+untested cases explicitly. Text accuracy alone cannot validate media inputs.
+
 ## Hybrid sparse attention backports
 
 Prefer Core's FULL_AND_PIECEWISE default with no forced compilation flags.
@@ -520,8 +533,8 @@ tool parsers. Verify that Core owns both registry entries. Restrict HCU
 sparse attention to the Flash decoder under the custom-op switch. Check
 duplicate and undeclared draft tensors and missing target weights.
 Run `python -P tests/vllm036/test_hy41_flash.py 1 "$MODEL"` against an
-installed wheel and a local Flash VL checkpoint. Confirm that Core resolves
-the VL class with `--language-model-only`, then compare all three text M-RoPE
+installed wheel and a local Flash VL checkpoint. For the text-only M-RoPE
+control, confirm that Core resolves the VL class with `--language-model-only`, then compare all three text M-RoPE
 axes with Core, including signed PD offsets. Keep media requests, standard
 HY4, token transport and position staging with Core. The reported byte
 counts measure CPU position storage only.

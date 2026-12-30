@@ -716,6 +716,7 @@ class LingCSAIndexer(nn.Module):
                 store_csa_index_keys(cached, slots, fp8, scales)
             if dense:
                 continue
+            total_blocks = length // self.ratio
             k, scales = gather_csa_keys(
                 cached,
                 tables[req],
