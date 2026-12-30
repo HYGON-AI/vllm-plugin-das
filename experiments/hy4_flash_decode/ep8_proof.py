@@ -39,6 +39,9 @@ def read_flags(trial, bucket):
     slots = env.get("HY4_EP8_SLOTS", "0")
     if slots not in ("0", "1"):
         raise ValueError("Wrong slot policy")
+    index_fused = env.get("HY4_EP8_INDEX_FUSED", "0")
+    if index_fused not in ("0", "1"):
+        raise ValueError("Wrong IndexPool variant")
     score_cap = env.get("HY4_EP8_SCORE_CAP", "0")
     if score_cap != "0" and (
         bucket != "256k" or score_cap != "131072" or shared != "1"
@@ -96,6 +99,7 @@ def read_flags(trial, bucket):
         "chain": chain == "2048",
         "score_cap": int(score_cap),
         "slots": slots == "1",
+        "index_fused": index_fused == "1",
         "profiled": profiled,
         "events": stages == "1",
         "diagnostic_only": profiled or stages == "1" or mode == "count",
@@ -136,6 +140,20 @@ def check_text(text, info):
             raise ValueError("Missing EP8 direct slot captures")
     elif private:
         raise ValueError("Unexpected direct slot conversion")
+    index_ops = {
+        (int(p), int(m), kind)
+        for p, m, kind in re.findall(
+            r"EP8_INDEX_CAPTURE +(\d+) +(\d+) +(query|keys)\b", text
+        )
+    }
+    if info.get("index_fused"):
+        pids = {p for p, _, _ in index_ops}
+        if len(pids) != 8 or index_ops != {
+            (p, m, k) for p in pids for m in ROWS for k in ("query", "keys")
+        }:
+            raise ValueError("Missing fused EP8 IndexPool captures")
+    elif index_ops:
+        raise ValueError("Unexpected IndexPool variant")
     guards = {int(r) for r in re.findall(r"EP8_SCORE_GUARD +(\d+) +131072\b", text)}
     if info.get("score_cap"):
         captured = [

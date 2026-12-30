@@ -258,3 +258,11 @@ python3 -B "$TOOLS/ep8_calibrate.py" --trial "$RUN/trial.json" --kit "$KIT" --da
 用 `python3 -B "$TOOLS/stage_ep8_slots.py" sm98` 生成 ps98，lr98 生成 pl98。仅处理独占索引组的完整 Decode 图，保持生产者事件等待。滑窗 H64 映射前 512 列，压缩注意力 H32 保留 2048 列。遇到预填充、共享索引组、DCP、HiSparse、LSE、非标准布局或未匹配的查询头数，继续使用框架原路径。禁止把共享的逻辑索引原位传给可能重排输入的 FlashMLA。
 
 运行 `TRITON_INTERPRET=1 python3 -B -m unittest test_ep8_slots` 比较 CPU 参考结果。在单张空闲 gfx938 上设置 PYTHONPATH 指向 ps98，再执行 `python3 -B "$TOOLS/verify_ep8_slots.py" --src "$PWD/ps98" --out "$OUT"`。逐项对照本机 vLLM 的转换结果和逻辑输入，完成 48 组图回放检查。这里的微测不覆盖跨流等待和后继 FlashMLA。启动后以 8 个进程、每种图尺寸和两种宽度的命中记录作为启用依据，最终用单独的无采集服务核对性能和输出。
+
+### 合并 IndexPool 旋转、量化及写入
+
+`python3 -B "$TOOLS/stage_ep8_index.py" sm98` 生成 xs98，lr98 生成 xl98。仅匹配 TP1、DP8、EP8、DFly5，索引头数为 16，压缩比为 4。每次前向按流和输入缓冲区复用查询角度与请求范围。所有层分别计算键的位置、尾部和页表写入。角度沿用 Torch 三角函数，在 Hadamard 变换前显式还原 BF16 舍入，之后使用原有次序量化。每页存放 8192 个 FP8 值和 64 个 FP32 缩放系数。图外或条件不匹配时执行原有逻辑。
+
+1. 用 `TRITON_INTERPRET=1 EP8_INDEX_BASE="$PWD/sm98/hcu_vllm_das/models/hy_v4_flash" python3 -B -m unittest test_ep8_index` 运行 CPU 字节对照。在安装了 HCU Triton 的容器内将三种设备可见性变量都设为空，使用 `python3 -B "$TOOLS/compile_ep8_gfx938.py" "$EP8_INDEX_BASE" "$LOG"` 检查 gfx938 编译。该步骤无需显卡。TOOLS 目录中要同时包含上一节和本节使用的脚本。
+2. 在一张空闲卡上用独立解释器设置 PYTHONPATH 指向 xs98，执行 `python3 -B "$TOOLS/verify_ep8_index.py" --src "$PWD/xs98" --out "$OUT"`。覆盖 6 至 48 行、两种页面跨度、页表变化与无效组，所有 FP8 值、缩放系数及原始页面必须逐字节一致。微测计入本层三角函数的计算。
+3. 通过单卡对拍后再启动八卡试验，核对每个 rank、每种图尺寸都有键写入与查询量化的捕获记录，另用无采样服务对照整步和 TPOT。
