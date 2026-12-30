@@ -1,4 +1,4 @@
-"""CPU routing regressions without initializing the AMD attention backend.
+"""CPU routing regressions without initializing the ROCm attention backend.
 
 Execute the production functions with controlled backend collaborators. GPU
 arithmetic and capture remain covered by the separate HCU kernel tests.
