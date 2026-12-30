@@ -30,6 +30,19 @@ def assess(inputs, outputs):
     }
 
 
+def dispatch_info(impl):
+    configured = os.environ.get("AITER_AR_SMALL_MESSAGE", "off").strip().lower()
+    actual = impl.small_ar_mode
+    if actual != configured:
+        raise ValueError(f"Requested {configured}, active {actual}")
+    cap = min(impl.max_size // 2, impl._all_reduce_max_size)
+    if "AITER_AR_MAX_SIZE_MB" in os.environ:
+        requested = int(os.environ["AITER_AR_MAX_SIZE_MB"]) * 2**20
+        if cap != requested:
+            raise ValueError("AITER AR threshold is limited by the IPC buffer")
+    return {"mode": actual, "max_bytes": cap, "transport": impl.transport}
+
+
 def main(chain, diagnose=False):
     import hashlib
 
@@ -58,6 +71,11 @@ def main(chain, diagnose=False):
         ar = AiterCustomAllreduce(group, dev)
         if nc.disabled or ar.disabled:
             raise RuntimeError("Unavailable communicator")
+        info = dispatch_info(ar.aiter_ca)
+        settings = [None] * n
+        dist.all_gather_object(settings, info)
+        if not all(item == info for item in settings):
+            raise ValueError("Inconsistent AITER protocol across ranks")
         functions = {"rccl": nc.all_reduce, "aiter": ar.custom_all_reduce}
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -174,6 +192,7 @@ def main(chain, diagnose=False):
                                 {
                                     "world": n,
                                     "operations_per_graph": chain,
+                                    "dispatch": info,
                                     "m": m,
                                     "h": h,
                                     "exact": ok,
