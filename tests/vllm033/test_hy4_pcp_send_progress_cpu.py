@@ -265,7 +265,7 @@ def test_layerwise_grant_covers_every_write(case):
                     task.cancel()
                     await until(lambda: not p._grants.live and not d._registration.active)
                 sender = p._layerwise
-                sender.begin(NS(prefill_chunks=(PrefillChunk("x", ((2,),), 1, 0, 1),),
+                sender.begin(NS(prefill_chunks=(PrefillChunk("x", ((2,),), 1, 1),),
                                 reqs_to_send={}, reqs_not_processed=set()))
                 hooks[0](None, (), None)
                 if case in ("cancel", "unknown", "success"):

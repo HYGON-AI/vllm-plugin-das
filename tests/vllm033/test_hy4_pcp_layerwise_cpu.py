@@ -104,6 +104,31 @@ def test_chunked_suffix_and_delayed_ack():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("owns_a", [True, False], ids=["pcp0", "separate-owners"])
+@pytest.mark.parametrize("prefix, dest", [(4, [21, 22]), (8, [21, 22]), (4, [22])])
+def test_early_pull_waits_for_same_step_shared_prefix(owns_a, prefix, dest):
+    async def run():
+        p = Producer(1, lambda tid: owns_a or tid == "b")
+        # B hits pages allocated to A in this step, before A has run.
+        # With eight shared tokens, DFly commits only the two shared pages.
+        pages = [1, 2] if prefix == 8 else [1, 3]
+        pull = p.pull([dest], "b")
+        p.sender.begin(step(chunk(0, 9, [[1, 2]], 9, "a"),
+                            chunk(prefix, 9 - prefix, [pages], 9, "b")))
+        await asyncio.sleep(0)  # Run the queued _begin before the first hook.
+        assert not p.sender.transfers["b"].ready and p.writes.empty()
+        for layer, regions in enumerate(((0, 0), (1,), (2,))):
+            p.sender.layer_done(layer)
+            assert await p.next_write() == ([pages[-len(dest):]], [dest], regions)
+            assert p.events[layer].is_set()
+        p.sender.finish()
+        p.sender.begin(step(final={"req-b": ("b", [pages])}))
+        await pull
+        assert p.finished_sending_reqs == {"req-b"} and p.writes.empty()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("dest", [[], [[]], [[7, 8]], [[], [7]]])
 def test_late_pull_with_prefix_hits(dest):
     async def run():
@@ -185,7 +210,7 @@ def test_abort_and_dma_drain(case):
             assert release.wait(5)
 
         def write(session, src, dst, layers):
-            assert src == [[5]] and dst == [[7]]  # cached prefix before first layer
+            assert src == [[5]] and dst == [[7]]
             block()
             if case == "exception":
                 raise RuntimeError("transport")
@@ -198,8 +223,10 @@ def test_abort_and_dma_drain(case):
         stalled = case in ("timeout", "cancel")
         if stalled:
             p.sender.timeout = 0.2
-        p.sender.begin(step(chunk(4, 8, [[5, 6, 7]])))
+        p.sender.begin(step(chunk(4, 1, [[5, 6, 7]])))
         pull = p.pull([[7, 8, 9]])
+        p.sender.layer_done(0)
+        p.sender.layer_done(1)
         try:
             await asyncio.wait_for(started.wait(), 2)
             p.sender.begin(step(abort={"x": "p"}))
@@ -238,7 +265,8 @@ def test_snapshot_85k_and_dfly_boundaries():
     table.extend(range(512, 665))
     req.num_computed_tokens = 65536
     last = snapshot(req, 85000 - 65536, [table], 128, 84999)
-    assert first.ready == len(first.blocks[0]) == last.prefix == 512
+    assert first.ready == len(first.blocks[0]) == 512
+    assert last.blocks[0][:512] == first.blocks[0]
     assert first.total == last.ready == 665
     assert chunk(0, 1, [[5]], 1).ready == 0
     assert chunk(0, 13, [[1, 2, 3, 4]]).blocks == ((1, 2, 3),)

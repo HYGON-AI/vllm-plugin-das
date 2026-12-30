@@ -120,7 +120,7 @@ def test_layerwise_begin_and_no_forward_retirement(lifecycle, sync, defer, abort
         sender.layers = {0, 1}
         first = metadata()
         first.layerwise_interval = sender.interval
-        first.prefill_chunks = (PrefillChunk('transfer', ((3,), (5,)), 1, 0, 1),)
+        first.prefill_chunks = (PrefillChunk('transfer', ((3,), (5,)), 1, 1),)
         runner.pre_forward(schedule(first, sync=sync))
         assert sender.active == first.prefill_chunks
         sender.layer_done(0)

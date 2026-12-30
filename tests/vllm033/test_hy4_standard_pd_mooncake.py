@@ -136,7 +136,7 @@ def test_layerwise_scheduler_keeps_lease_and_dfly_table(abort):
         output.kv_connector_block_state.get_block_ids = lambda _: ([1, 2, 3],)
         last = obj.build_connector_meta(output)
         assert last.prefill_chunks[0].blocks == ((1, 2),)
-        assert last.prefill_chunks[0].prefix == 1
+        assert last.prefill_chunks[0].ready == 2
     req.status = (RequestStatus.FINISHED_ABORTED if abort
                   else RequestStatus.FINISHED_LENGTH_CAPPED)
     assert obj.request_finished(req, ([1, 2, 3],)) == (True, None)

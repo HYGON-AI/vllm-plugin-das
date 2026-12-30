@@ -29,14 +29,12 @@ class PrefillChunk:
     transfer_id: str
     blocks: tuple[tuple[int, ...], ...]
     total: int
-    prefix: int
     ready: int
 
 
 def snapshot(request, scheduled, groups, block_size, committed):
     """Only the last forward can publish a partially filled page."""
-    computed = request.num_computed_tokens
-    end = computed + scheduled
+    end = request.num_computed_tokens + scheduled
     total = (committed + block_size - 1) // block_size
     ready = total if end >= request.num_prompt_tokens else min(total, end // block_size)
     if not groups or any(len(group) < ready for group in groups):
@@ -44,7 +42,7 @@ def snapshot(request, scheduled, groups, block_size, committed):
     return PrefillChunk(
         request.kv_transfer_params["transfer_id"],
         tuple(tuple(group[:ready]) for group in groups),
-        total, min(computed // block_size, ready), ready,
+        total, ready,
     )
 
 
@@ -105,13 +103,12 @@ class LayerwiseSender:
 
     def begin(self, metadata):
         chunks = tuple(c for c in metadata.prefill_chunks if self.owns(c.transfer_id))
-        self.active = tuple(c for c in chunks if c.ready > c.prefix)
+        # A prefix hit can refer to a sibling's pages allocated in this step.
+        # Keep earlier chunks' fences, but publish new pages only after the layer runs.
+        self.active = tuple(c for c in chunks if c.ready)
         self.remaining = set(self.layers) if self.active else set()
         self.pending.clear()
-        prefix_event = self.record_event() if any(c.prefix for c in chunks) else None
-        self.worker.sender_loop.call_soon_threadsafe(
-            self._begin, metadata, chunks, prefix_event
-        )
+        self.worker.sender_loop.call_soon_threadsafe(self._begin, metadata, chunks)
 
     def layer_done(self, layer):
         if layer not in self.remaining:
@@ -164,7 +161,7 @@ class LayerwiseSender:
         else:
             self._retire(tid, state.final_id if state else None)
 
-    def _begin(self, metadata, chunks, prefix_event):
+    def _begin(self, metadata, chunks):
         if self.fatal_error is not None:
             return  # pin all leases until the worker stops
         for chunk in chunks:
@@ -174,8 +171,6 @@ class LayerwiseSender:
                 state.error = "Layerwise transfer already retired"
                 continue
             state.update(chunk.blocks, chunk.total)
-            if chunk.prefix:
-                state.ready.update(dict.fromkeys(self.layers, (chunk.prefix, prefix_event)))
 
         for req_id, (tid, groups) in metadata.reqs_to_send.items():
             if not groups:  # Core's allocation placeholder
