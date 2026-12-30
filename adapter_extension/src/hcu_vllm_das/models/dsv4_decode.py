@@ -15,8 +15,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm
     triton_scaled_mm,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym
-from vllm.models.deepseek_v4.amd import dspark, rocm
-from vllm.models.deepseek_v4.amd import model as core
+from vllm.models.deepseek_v4.amd import dspark, rocm, model as core
 
 from vllm.models.deepseek_v4.nvidia.flashmla import DeepseekV4FlashMLAAttention
 
