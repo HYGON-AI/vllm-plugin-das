@@ -19,11 +19,11 @@ class DSparkDeepseekV4Model(_dspark.DSparkDeepseekV4Model):
         # Registry inspection happens before HCU module exchange, so HCU-only
         # imports remain local to worker-side model construction.
         from vllm.models.deepseek_v4.amd.model import (
-            DeepseekV4DecoderLayer as AMDDeepseekV4DecoderLayer,
+            DeepseekV4DecoderLayer as CoreDeepseekV4DecoderLayer,
         )
         from vllm.platforms import current_platform
 
-        class HCUDeepseekV4DecoderLayer(AMDDeepseekV4DecoderLayer):
+        class HCUDeepseekV4DecoderLayer(CoreDeepseekV4DecoderLayer):
             def __init__(self, vllm_config, prefix):
                 config = vllm_config.model_config.hf_config
                 topk_indices_buffer = torch.empty(

@@ -36,7 +36,7 @@ _LOG = init_logger(__name__)
 
 
 def _reviewed_source():
-    amd, base, indexer = (rocm.DeepseekV41ROCMAiterMLAAttention,
+    rocm_attention, base, indexer = (rocm.DeepseekV41ROCMAiterMLAAttention,
                           common.DeepseekV4Attention, common.DeepseekV4Indexer)
     kernel = triton.TritonInt8ScaledMMLinearKernel
     method = HcuDSV41Int8LinearMethod
@@ -46,10 +46,10 @@ def _reviewed_source():
         _LOG.warning_once('INT8 WQ-B adapter method contract unavailable')
         return False
     reviewed = (
-        (amd.forward, '3152e366240c837a1b12c2f28094dad235fabe5e2743450c2b38bb6b9b88b5f8'),
-        (amd._forward_csa2_full, '5c5e13336e9d76ea02f585d18a5e3935c11bf5998a42972980c7f89da93b7b6f'),
-        (amd._forward_csa2_reindex, 'a55aa720527b95dd14effc4d9de6316bdd345a5cf447e1f16b5477643001cdcd'),
-        (amd._split_qkv_and_norm, '4af899810969ad71d4fd5ea6de158bd7873234f7b1714581a9b6f8a131125c3f'),
+        (rocm_attention.forward, '3152e366240c837a1b12c2f28094dad235fabe5e2743450c2b38bb6b9b88b5f8'),
+        (rocm_attention._forward_csa2_full, '5c5e13336e9d76ea02f585d18a5e3935c11bf5998a42972980c7f89da93b7b6f'),
+        (rocm_attention._forward_csa2_reindex, 'a55aa720527b95dd14effc4d9de6316bdd345a5cf447e1f16b5477643001cdcd'),
+        (rocm_attention._split_qkv_and_norm, '4af899810969ad71d4fd5ea6de158bd7873234f7b1714581a9b6f8a131125c3f'),
         (base.forward, 'c8d93b381dd17f4e7a44794bd24045694ea199cdad457d810ac6dda6112225df'),
         (base._split_qkv_and_norm, 'b067814c475fd1c9b170bef2e30716f5543851f3355340f3c036731481e5efe8'),
         (base._prepare_and_attn, '7724460d5f00168783bf4b1ea67b9dfbb12dd302ee091afa9b73812e6f7c7470'),
