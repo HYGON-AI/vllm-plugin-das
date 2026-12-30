@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.utils import set_weight_attrs
 
 from . import slimquant_activation as lifecycle
+from .moe.aiter_w4a8 import execute_prepared_w4a8
 from .slimquant_legacy_moec import prepare_legacy_moec, uses_legacy_moec
 
 logger = init_logger("vllm.hcu_vllm_das.slimquant_packed_aiter")
@@ -386,6 +387,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             p1, p2 = layer.w13_weight, layer.w2_weight
             prepared = replace(prepared, _w1_ref=ref(p1), _w2_ref=ref(p2))
         self._prepared = (p1, p2, prepared)
+        self._rejected_prefill_rows = set()
         decision = asdict(prepared.decision)
         decision["feasible"] = sorted(decision["feasible"])
         meta = {
@@ -468,6 +470,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             dtype=self.moe.in_dtype,
         )
         self._prepared = (p1, p2, prepared)
+        self._rejected_prefill_rows = set()
         logger.debug("Restored SlimQuant AITER %s weights from IPC", layout)
 
     def apply(
@@ -508,7 +511,9 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         if self._legacy_moec is not None:
             return self._legacy_moec(x, topk_weights, topk_ids)
         p1, p2, prepared = self._prepared
-        return self._provider(
+        return execute_prepared_w4a8(
+            self._provider,
+            self._rejected_prefill_rows,
             x,
             p1,
             p2,

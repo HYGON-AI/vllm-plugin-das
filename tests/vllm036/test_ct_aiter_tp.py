@@ -297,3 +297,73 @@ def test_no_retry_after_other_errors_or_during_capture(monkeypatch, msg, rows, c
     with pytest.raises(RuntimeError, match=msg):
         execute_w4a8(fail, plan, set(), x, None, None, x, x, use_weight_shuffle=True)
     assert calls == [1]
+
+
+_PREFILL_REJECTION = "unsupported w4a8 GEMM1 prefill kernel mode: 11416401"
+
+
+def test_prepared_w4a8_reuses_rejected_rows_during_capture(monkeypatch):
+    import torch
+    from hcu_vllm_das.moe.aiter_w4a8 import execute_prepared_w4a8
+
+    prepared = NS(layout="marlin", decision=NS(family="moe_c"))
+    w1, w2 = object(), object()
+    x = torch.arange(18, dtype=torch.float32).reshape(9, 2)
+    weights = x + 1
+    ids = torch.arange(18, dtype=torch.int32).reshape(9, 2) + 2
+    calls, rejected = [], set()
+    capturing = False
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+
+    def run(values, gate, down, scores, routes, **kwargs):
+        assert gate is w1 and down is w2 and kwargs["prepared"] is prepared
+        assert kwargs["activation"] == "silu"
+        start, rows = int(values[0, 0]) // 2, values.shape[0]
+        calls.append((start, rows))
+        assert torch.equal(values, x[start:start + rows])
+        assert torch.equal(scores, weights[start:start + rows])
+        assert torch.equal(routes, ids[start:start + rows])
+        if rows == 9:
+            raise RuntimeError(_PREFILL_REJECTION)
+        return values + scores * routes
+
+    slices = [(0, 4), (4, 4), (8, 1)]
+    for capturing, cache in ((False, rejected), (True, rejected), (False, set())):
+        calls.clear()
+        actual = execute_prepared_w4a8(run, cache, x, w1, w2, weights, ids,
+                                       prepared=prepared, activation="silu")
+        assert torch.equal(actual, x + weights * ids)
+        assert calls == (slices if capturing else [(0, 9), *slices])
+        assert cache == {9}
+
+
+@pytest.mark.parametrize("layout,family,rows,capturing,message", [
+    ("marlin", "moe_c", 9, True, _PREFILL_REJECTION),
+    ("raw", "moe_c", 9, False, _PREFILL_REJECTION),
+    ("marlin", "triton", 9, False, _PREFILL_REJECTION),
+    ("marlin", "moe_c", 1, False, _PREFILL_REJECTION),
+    ("marlin", "moe_c", 9, False, _PREFILL_REJECTION + " extra"),
+    ("marlin", "moe_c", 9, False, _PREFILL_REJECTION.replace("11416401", "unknown")),
+    ("marlin", "moe_c", 9, False, _PREFILL_REJECTION.replace("GEMM1", "GEMM2")),
+])
+def test_prepared_w4a8_propagates_unqualified_failures(
+    monkeypatch, layout, family, rows, capturing, message,
+):
+    import torch
+    from hcu_vllm_das.moe.aiter_w4a8 import execute_prepared_w4a8
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    prepared = NS(layout=layout, decision=NS(family=family))
+    error = RuntimeError(message)
+    calls, rejected = [], set()
+
+    def fail(values, *args, **kwargs):
+        calls.append(values.shape[0])
+        raise error
+
+    x = torch.zeros(rows, 1)
+    with pytest.raises(RuntimeError) as caught:
+        execute_prepared_w4a8(fail, rejected, x, None, None, x, x, prepared=prepared)
+    assert caught.value is error
+    assert calls == [rows]
+    assert not rejected

@@ -201,6 +201,17 @@ Run FP8 weights on gfx938 only in the current hardware pool.
 
 #### Packed channel W4A8
 
+For SlimQuant, the installed fused API selects a plan inside each call.
+Keep the original prepared weights, scale units and expert mapping. A tuning
+row can exist even though the installed binary rejects its GEMM1 prefill
+mode before launch. Share the CT row-splitting path only for this synchronous
+rejection on prepared MOE_C Marlin weights outside capture. Remember rejected
+row counts per prepared pair and reset them on IPC restore. Never retry a
+launch fault, GEMM2 error or new failure during capture. Compare a long
+prefill and changed-input graph replay with smaller native batches. Remove
+the compatibility path once supported AITER releases guarantee executable
+plans. Do not hardcode a model, mode number or serving batch limit.
+
 Resolve Core targets and ignores for every projection before considering
 aliases or selecting a backend. Keep `auto`, explicit `deep_gemm`, DP+EP and
 offload on their existing paths. For eligible resident BF16 TP and TP+EP on
