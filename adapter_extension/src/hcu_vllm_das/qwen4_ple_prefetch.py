@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Cross-layer async UVA PLE prefetch stream for Qwen4Exp AMD/HCU on vLLM 0.33.
+"""Cross-layer async UVA PLE prefetch stream for Qwen4Exp HCU on vLLM 0.33.
 
 Ported from vLLM 0.28.1 ``patch_qwen4_exp_ple_prefetch.py`` and
 ``patch_qwen4_exp_ple_cudagraph.py`` onto vLLM 0.33.0's
@@ -509,7 +509,7 @@ def _patch_cudagraph_wrapper(cudagraph_module: ModuleType) -> bool:
 
 
 def install() -> bool:
-    """Install Qwen4Exp AMD PLE async prefetch stream when enabled by env."""
+    """Install Qwen4Exp ROCm PLE async prefetch stream when enabled by env."""
     global _INSTALLED
     _register_env_var()
     if not ple_prefetch_enabled():

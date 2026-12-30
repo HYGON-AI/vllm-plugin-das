@@ -326,7 +326,7 @@ def test_compressor_nt_pool_sleep_wake(monkeypatch, level, with_draft):
     import ctypes.util
 
     # DTK 26.10 loads libgalaxyhip; upstream's loaded-library probe only
-    # searches for libamdhip64. Resolve its HIP-compatible library alias.
+    # searches for the HIP runtime. Resolve its compatible library alias.
     runtime_library = (
         cuda_wrapper.envs.VLLM_CUDART_SO_PATH
         or ctypes.util.find_library("amdhip64")

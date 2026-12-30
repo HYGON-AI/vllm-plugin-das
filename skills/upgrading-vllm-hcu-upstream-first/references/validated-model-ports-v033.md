@@ -53,7 +53,7 @@ MiniMaxM3SparseForConditionalGeneration）及 BF16；普通 BF16、无配置上�
 
 1. 复用 Core 模型/CT 加载/TP，仅对已准入 Channel-FP8 目标及其 MTP 配置选择 HCU MoE。
    非目标 BF16、未量化 GLM、DeepSeek MTP 必须委托原 Core 平台 factory，
-   不能固定 NVIDIA 类或绕过 AMD forward 分派。
+   不能固定 NVIDIA 类或绕过 ROCm forward 分派。
 2. 分开核对权重、scale、分片、packing 与 native 执行 ABI。
    packing 元数据/形状测试不能替代 GPU 数值和变输入 Graph。
 3. reload 按新的 checkpoint 原始 tensor 重新打包，将新值复制进 Core 保留的
