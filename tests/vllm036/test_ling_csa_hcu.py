@@ -183,3 +183,59 @@ def test_kda_chunk_metadata_recomputed_on_piecewise_replay():
             lengths[2].fill_(end)
             graph.replay()
             assert result.item() == expected
+
+
+def test_csa_decode_shaped_capture_replays_prefill_metadata():
+    """A shared bucket must not freeze the capture batch's decode path."""
+    from types import SimpleNamespace as NS
+
+    from vllm.compilation.breakable_cudagraph import (
+        BreakableCUDAGraphCapture,
+        eager_break_during_capture,
+    )
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import override_forward_context
+
+    from hcu_vllm_das.models.ling_csa.csa import LingCSAIndexer
+
+    raw = NS(num_actual_tokens=4, num_prefills=0, decode_query_len=1)
+    ctx = NS(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+             attn_metadata={"raw": raw})
+
+    class Indexer:
+        forward = LingCSAIndexer.forward
+        speculative = False
+        raw_key_cache = NS(prefix="raw")
+
+        def _forward_decode(self, *args):
+            self.topk_indices_buffer.fill_(99)
+            return self.topk_indices_buffer
+
+    with torch.cuda.stream(torch.cuda.Stream()), override_forward_context(ctx):
+        indexer = Indexer()
+        x = torch.zeros(4, 1, device="cuda")
+        buf = torch.empty(4, 1, device="cuda", dtype=torch.int32)
+        result = torch.empty_like(buf)
+        indexer.topk_indices_buffer = buf
+        # Stop after reading fresh metadata, before launching layer math.
+        # The first read in forward used to bypass this boundary entirely.
+        @eager_break_during_capture
+        def record_batch(hidden_states, qr, positions):
+            buf.fill_(ctx.attn_metadata["raw"].num_prefills)
+            return buf
+
+        indexer._forward_eager = record_batch
+        with BreakableCUDAGraphCapture() as graph:
+            buf.zero_()
+            indexer.forward(x, x, x)
+            result.copy_(buf)
+        assert graph.num_eager_breaks == 1
+        for count in (1, 2, 0):
+            ctx.attn_metadata = {"raw": NS(num_prefills=count)}
+            graph.replay()
+            assert result[:, 0].tolist() == [count] * 4
+
+        ctx.cudagraph_runtime_mode = CUDAGraphMode.FULL
+        ctx.attn_metadata = {"raw": raw}
+        indexer.forward(x, x, x)
+        assert buf[:, 0].tolist() == [99] * 4

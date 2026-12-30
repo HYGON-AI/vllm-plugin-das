@@ -49,6 +49,12 @@ opt-outs and exercise both full decode and piecewise prefill on real requests.
 Use FULL_DECODE_ONLY only as a separate diagnostic or documented fallback.
 Check the resolved mode and per-worker dispatch before declaring success.
 
+For hybrid indexers, register the in-place break before choosing a kernel
+from dummy batch metadata. A decode-shaped PIECEWISE capture may replay a
+prefill in the same padded bucket. Verify two consecutive distinct prompts
+in that bucket and changing live metadata, then verify FULL decode separately.
+Do not infer replay correctness from capture success or a single response.
+
 Inspect the installed Core and the checkpoint's actual schedule, tensor index
 and quantization groups first. For Ling 3.3 use upstream #77379 as the CSA
 reference. Keep Core's existing Bailing V3 KDA, MoE and multimodal paths.

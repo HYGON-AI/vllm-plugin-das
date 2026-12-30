@@ -501,7 +501,13 @@ class LingCSAIndexer(nn.Module):
         return query, weights * scales * self.head_dim**-0.5
 
     def forward(self, hidden_states, qr, positions, rotary_emb=None):
-        metadata = get_forward_context().attn_metadata
+        ctx = get_forward_context()
+        # A PIECEWISE capture can look like uniform decode even when the
+        # same bucket later replays prompts. Record the in-place CSA break
+        # before inspecting capture-time metadata. FULL keeps fast decode.
+        if ctx.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+            return self._forward_eager(hidden_states, qr, positions)
+        metadata = ctx.attn_metadata
         if not self.speculative and isinstance(metadata, dict):
             raw = cast(LingCSAIndexerMetadata, metadata[self.raw_key_cache.prefix])
             if (
