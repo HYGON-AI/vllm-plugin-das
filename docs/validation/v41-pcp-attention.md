@@ -21,9 +21,9 @@ The replay is written before production code. It will import production modules 
 
 ## Source seams already inspected
 
-- Core `amd/model.py:152-174,182-217,494-658,1320-1347`: hard rejection and constructor class names.
-- Core `amd/vl_model.py:165-211`: outer language-model constructor.
-- Core `amd/rocm.py:526-550,683-842,964-1095`: backends, fast forward, inverse-RoPE owner.
+- Core ROCm `model.py:152-174,182-217,494-658,1320-1347`: hard rejection and constructor class names.
+- Core ROCm `vl_model.py:165-211`: outer language-model constructor.
+- Core ROCm `rocm.py:526-550,683-842,964-1095`: backends, fast forward, inverse-RoPE owner.
 - Core `attention.py:859-959,1105-1122,1476-1508`: serial PCP preparation, SWA gather and source K store.
 - Core `sparse_mla.py:55-94,213-253`: local query metadata/global cache slots and positions.
 - Core `compressor.py:153-203,322-416`: predecessor/ring and source insertion.
