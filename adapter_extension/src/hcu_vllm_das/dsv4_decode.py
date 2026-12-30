@@ -888,15 +888,15 @@ def _align_idle_burst(add):
     return enqueue
 
 
-def _single_client_route(route):
-    """Use exact local load between coordinator updates for standalone DP8."""
+def _single_client_route(route, *, supports=_supports_local_dp):
+    """Use exact local load between coordinator updates for a single DP8 frontend."""
     from vllm.logger import init_logger
 
     logger = init_logger("vllm." + __name__)
 
     @wraps(route)
     def select(client, request):
-        if not _supports_local_dp(client):
+        if not supports(client):
             return route(client, request)
         snapshot = client.lb_engines
         if (request.data_parallel_rank is not None or request.resumable

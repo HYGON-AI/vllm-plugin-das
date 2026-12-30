@@ -29,6 +29,7 @@ _BUFFER_MARKER = "_hcu_dsv41_dspark_buffer_capacity"
 _WORKSPACE_MARKER = "_hcu_dsv41_dspark_bounded_context"
 _CONTEXT_TILE_ROWS = 8192
 _installed = False
+_dp_route = None
 _loader_module = None
 _speculator_module = None
 _loader_original = None
@@ -674,6 +675,41 @@ def _patch_draft_context() -> None:
     _context_original = original
 
 
+def _supports_exact_dp(client) -> bool:
+    """Only a single local frontend sees every unfinished request on DP8."""
+    cfg = getattr(client, "vllm_config", None)
+    model = getattr(cfg, "model_config", None)
+    hf = getattr(model, "hf_config", None)
+    if (getattr(client, "client_count", None) != 1
+            or getattr(hf, "model_type", None) != "deepseek_v41"
+            or getattr(model, "quantization", None) != "hcu_dsv41_ct_w4a8"
+            or getattr(getattr(hf, "text_config", hf), "n_routed_experts", None) != 384
+            or not native_decode_dspark(cfg)):
+        return False
+    p = cfg.parallel_config
+    return (getattr(cfg, "use_v2_model_runner", False)
+            and getattr(cfg.speculative_config, "num_speculative_tokens", None) == 5
+            and p.data_parallel_size == getattr(p, "data_parallel_size_local", None) == 8
+            and not p.data_parallel_external_lb and not p.data_parallel_hybrid_lb
+            and not p.enable_dbo and not p.enable_eplb
+            and len(client.core_engines) == 8 and hasattr(client, "engine_inflight"))
+
+
+def _install_exact_dp() -> None:
+    global _dp_route
+    from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
+    from .dsv4_decode import _single_client_route
+
+    original = DPLBAsyncMPClient.get_core_engine_for_request
+    # Keep other extensions' routing policies intact.
+    if (getattr(original, "__module__", None) != DPLBAsyncMPClient.__module__
+            or hasattr(original, "__wrapped__")):
+        return
+    _dp_route = _single_client_route(original, supports=_supports_exact_dp)
+    DPLBAsyncMPClient.get_core_engine_for_request = _dp_route
+
+
 def install_dspark_graph_support() -> None:
     global _installed, _failure
     if _failure is not None:
@@ -683,6 +719,7 @@ def install_dspark_graph_support() -> None:
     try:
         _patch_loader()
         _patch_draft_context()
+        _install_exact_dp()
     except BaseException as error:
         _failure = f"DSpark Graph support installation failed: {error}"
         raise RuntimeError(_failure) from error
@@ -695,6 +732,11 @@ def check_dspark_graph_support() -> None:
         raise RuntimeError(_failure)
     if not _installed:
         raise RuntimeError("DSpark Graph bridge is not installed")
+    if _dp_route is not None:
+        from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
+        if DPLBAsyncMPClient.get_core_engine_for_request is not _dp_route:
+            raise RuntimeError("DSV4.1 DP routing wrapper lost its owner")
     if not getattr(_loader_module, _LOADER_MARKER, False):
         raise RuntimeError("DSpark Graph loader wrapper lost its owner")
     cls = getattr(_speculator_module, "DFlashSpeculator", None)
