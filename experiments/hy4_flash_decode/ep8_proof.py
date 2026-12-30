@@ -53,6 +53,21 @@ def read_flags(trial, bucket):
     live = env.get("HY4_EP8_LIVE", "0")
     active = int(arg("max-num-active-seqs"))
     comp = json.loads(arg("compilation-config"))
+    fx = env.get("HY4_EP8_FX", "0")
+    if fx not in ("0", "1"):
+        raise ValueError("Unknown compilation control")
+    if fx == "1":
+        if (
+            comp.get("mode") != 3
+            or comp.get("backend") != "eager"
+            or comp.get("custom_ops") != ["none"]
+            or env.get("VLLM_USE_AOT_COMPILE") != "0"
+            or "--enforce-eager" in trial["argv"]
+            or spec.get("enforce_eager", False)
+        ):
+            raise ValueError("FX control requires graph capture and the eager backend")
+    elif comp.get("backend", "inductor") != "inductor":
+        raise ValueError("Unexpected compiler backend")
     profiled = "--profiler-config" in trial["argv"]
     stages = env.get("HY4_EP8_SAMPLE_EVENTS", "0")
     if stages not in ("0", "1") or (stages == "1" and profiled):
@@ -99,6 +114,7 @@ def read_flags(trial, bucket):
         "acceptance_length": expected,
         "mode": mode,
         "variant": variant,
+        "fx": fx == "1",
         "chain": chain == "2048",
         "score_cap": int(score_cap),
         "slots": slots == "1",
@@ -114,6 +130,10 @@ def read_flags(trial, bucket):
 
 def check_text(text, info):
     ranks = set(range(8))
+    if info.get("fx"):
+        backends = re.findall(r"compilation_config=\{[^\n]*?'backend': '([^']+)'", text)
+        if set(backends) != {"eager"}:
+            raise ValueError("Check actual compilation backend")
 
     def markers(name):
         return {int(r) for r in re.findall(r"\b" + name + r" +([0-9]+)\b", text)}

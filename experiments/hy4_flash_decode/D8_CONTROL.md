@@ -272,3 +272,16 @@ python3 -B "$TOOLS/ep8_calibrate.py" --trial "$RUN/trial.json" --kit "$KIT" --da
 执行 `python3 -B "$TOOLS/stage_ep8_mask.py" sm98` 生成 ms98，lr98 生成 ml98。使用框架原有的逐行填充标志，在 Top-16 归一化后对填充行直接写入专家 ID −1、权重 0。保留原有的 FP32 sigmoid、偏置、并列值排序、归一化累加顺序和逻辑专家编号。专家映射仍由通信前处理完成，空闲 rank 的活动掩码独立保留。
 
 使用独立单卡运行 `python3 -B "$TOOLS/verify_ep8_mask.py" --src "$PWD/ms98" --out "$OUT"`，PYTHONPATH 指向 ms98。比较原有两次填充和融合版本，对照并列值、接近并列、全填充、部分填充、无效行 NaN、图回放和两种索引类型。每个 rank 和每种图尺寸必须记录命中。离线编译脚本也会检查两种索引类型的原始和融合内核。
+
+### 将单项试验合并，核对编译后端
+
+在前述独立试验都生成于同一工作目录的情况下，可从 sm98 或 lr98 一次构建多个改动。后续的组合必须使用已通过各自设备验证的项目。在源目录和命令行文件上校验摘要，相同模块只读取一次，按固定顺序修改。目标目录必须为新路径，不覆盖已有试验。
+
+```bash
+EP8_MIX_ROOT="$PWD" EP8_MIX_CORE="$CORE" python3 -B -m unittest discover -s "$TOOLS" -p test_ep8_mix.py
+python3 -B "$TOOLS/stage_ep8_mix.py" sm98 es98 fx
+python3 -B "$TOOLS/stage_ep8_mix.py" sm98 mix1 slots index mask
+python3 -B "$TOOLS/stage_ep8_mix.py" lr98 mix2 slots index mask score chain --core "$CORE"
+```
+
+单独的 fx 配置使用 vLLM 的 eager 编译后端并关闭 AOT 编译，保留模式 3 和完整图回放。提供该配置是为了对齐同事的实验，检查图融合及其实际收益。启动检查会拒绝强制 Eager 服务及后端不匹配的记录。其他选项 chain、score、slots、index、mask 依次对应上文的五项试验，只有 chain 要求 CORE，加入 score 后仅生成短桶启动文件。追加 events 的变体只可分阶段计时，禁止用于成绩、同时采 trace 或校准专家。混合版本和单项共用每项命中的检查。
