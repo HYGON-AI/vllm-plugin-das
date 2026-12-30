@@ -91,11 +91,14 @@ def _wk_path(name):
 
 
 def _indexer_selector(model, cfg):
-    packed = cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg)
+    slim = cfg.get("quant_method") == "slimquant_w4a8"
+    packed = not slim and (cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg))
     text = getattr(model, "language_model", None)
     quant = getattr(text, "quant_config", None) or getattr(model, "quant_config", None)
     mapper = getattr(model, "hf_to_vllm_mapper", None) if text is not None else None
     resolve = getattr(quant, "get_scheme_dict", None)
+    if slim and not callable(getattr(quant, "is_quantized_linear", None)):
+        return None
     if not packed and not callable(resolve):
         return None
     local = {
@@ -125,6 +128,11 @@ def _indexer_selector(model, cfg):
         wk = local.get(_wk_path(name))
         if wk is None:
             return False
+        # SlimQuant inherits CT's Linear rule but may limit dense INT8 to
+        # an explicit subset. Keep the checkpoint policy even when Core's
+        # bf16_linear rebuilt wk without its original INT8 method.
+        if slim and not quant.is_quantized_linear(name):
+            return False
         scheme = resolve(wk, name) if callable(resolve) else None
         if scheme is not None or not packed:
             return _channel_w8a8(scheme, cfg.get("format"))
@@ -142,7 +150,7 @@ def _selection(model):
     from ..environment import optional_custom_ops_allowed
 
     cfg = getattr(getattr(model, "config", None), "quantization_config", None)
-    if (isinstance(cfg, dict) and cfg.get("quant_method") == "compressed-tensors"
+    if (isinstance(cfg, dict) and cfg.get("quant_method") in ("compressed-tensors", "slimquant_w4a8")
             and optional_custom_ops_allowed()):
         return _indexer_selector(model, cfg)
     return None

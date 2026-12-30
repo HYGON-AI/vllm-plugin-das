@@ -93,6 +93,55 @@ def test_global_linear_w8a8_obeys_core_targets_and_reload(monkeypatch, layer, sc
         del quant.target_scheme_map[pattern]
 
 
+@pytest.mark.parametrize("layer", [0, 78])
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_slimquant_w4a8_bf16_indexer(monkeypatch, layer, scale_first):
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+
+    class ReplicatedLinear(NS):
+        pass
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    owner = _owner(layer)
+    bridge._bind_core_loader(owner)
+    model = owner()
+    cfg = model.config.quantization_config = {
+        "activation_scheme": "dynamic", "quant_method": "slimquant_w4a8",
+    }
+    quant = model.quant_config = SlimQuantConfig.from_config(cfg)
+    prefix = f"model.layers.{layer}.self_attn.indexer."
+    key = prefix + "wk.weight"
+    wk = ReplicatedLinear(weight=model.wk.weight)
+    module = (prefix + "wk").replace(".78.", ".78.mtp_block.")
+    model.named_modules = lambda: [(module, wk)]
+    matrix = torch.tensor([[1, -4], [3, -8]], dtype=torch.int8)
+    scale = torch.tensor([[0.25], [0.5]], dtype=torch.float32)
+    pair = [(key, matrix), (key + "_scale", scale)]
+    if scale_first:
+        pair.reverse()
+    query = [(prefix + "wq_b.weight", matrix), (prefix + "wq_b.weight_scale", scale)]
+    loaded = model.load_weights([pair[0], *query, pair[1]])
+    assert key + "_scale" not in loaded
+    assert all(loaded[k] is v for k, v in query)
+    torch.testing.assert_close(loaded[key], (matrix.float() * scale).bfloat16(), rtol=0, atol=0)
+    with pytest.raises(ValueError, match="unpaired"):
+        model.load_weights([pair[0]])
+
+    quant.ignore = ["model.layers.*.self_attn.indexer.wk"]
+    assert model.load_weights(pair)[key + "_scale"] is scale
+    quant.ignore = []
+    quant.legacy_format = False
+    quant.dense_modules = [prefix + "wq_b"]
+    assert model.load_weights(pair)[key + "_scale"] is scale
+    quant.dense_modules = [prefix + "wk"]
+    assert key + "_scale" not in model.load_weights(pair)
+    wk.weight_scale = scale
+    assert model.load_weights(pair)[key + "_scale"] is scale
+    del wk.weight_scale
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert model.load_weights(pair)[key + "_scale"] is scale
+
+
 @pytest.mark.parametrize("target", ["model.layers.0.self_attn.indexer.wk", r"re:.*\.indexer\.wk$"])
 @pytest.mark.parametrize("native", [None, "weight_scale", "weight_scale_inv"])
 def test_explicit_w8_without_linear_is_local_to_each_layer(monkeypatch, target, native):

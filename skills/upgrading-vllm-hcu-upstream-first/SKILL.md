@@ -517,6 +517,12 @@ separate from the capacity and long-context checks.
 
 ### SlimQuant W4A8 storage
 
+For sparse indexers, check how Core constructed the local target and MTP
+`wk` layers. When Core rebuilt a layer in BF16 without a native scale,
+use the same INT8 selection rules as the linear loader, including exclusions
+and mixed-precision lists. Test both orders of the weight and per-row scale,
+missing pairs, and reload. Leave native scales and `wq_b` to Core.
+
 For the packed AITER backend, test Core's real `replace_parameter` with both
 raw views and a separately allocated shuffle. Core can retain the checkpoint
 storage. Check that each runtime weight uses the installed parameter storage,
