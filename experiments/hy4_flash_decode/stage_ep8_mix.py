@@ -79,12 +79,12 @@ def merge(operations):
     )
 
 
-def plan(base, features, core=None, widths=None, ceiling=None):
+def plan(base, features, core=None, widths=None, ceiling=None, rotary=None):
     requested = set(features)
     if (
         base not in timers.BASES
         or len(requested) != len(features)
-        or (not requested and widths is None and ceiling is None)
+        or (not requested and widths is None and ceiling is None and rotary is None)
         or requested.difference(OPTIONS)
     ):
         raise ValueError("Choose distinct features on a qualified EP8 base")
@@ -98,6 +98,12 @@ def plan(base, features, core=None, widths=None, ceiling=None):
         raise ValueError("Select a single frontend configuration")
     if counts:
         ops.append(frontend.additions(counts[0]))
+    if rotary is not None:
+        if "fx" in requested:
+            raise ValueError("Require Inductor rounding for native Q/K fusion")
+        from stage_ep8_rotary import additions as rotary_additions
+
+        ops.append(rotary_additions(rotary))
     if widths is not None:
         if "fx" in requested:
             raise ValueError("INT8 activation experiment requires Inductor")
@@ -134,12 +140,14 @@ def plan(base, features, core=None, widths=None, ceiling=None):
     return merge(ops)
 
 
-def build(work, base, dest, features, core=None, widths=None, ceiling=None):
+def build(
+    work, base, dest, features, core=None, widths=None, ceiling=None, rotary=None
+):
     return create(
         work,
         base,
         dest,
-        *plan(base, features, core, widths, ceiling),
+        *plan(base, features, core, widths, ceiling, rotary),
         only_short="score" in features,
     )
 
@@ -152,5 +160,10 @@ if __name__ == "__main__":
     p.add_argument("--admit", type=int, choices=(48, 128))
     p.add_argument("--core", type=Path)
     p.add_argument("--widths")
+    p.add_argument("--rotary")
     a = p.parse_args()
-    print(build(Path.cwd(), a.base, a.dest, a.features, a.core, a.widths, a.admit))
+    print(
+        build(
+            Path.cwd(), a.base, a.dest, a.features, a.core, a.widths, a.admit, a.rotary
+        )
+    )

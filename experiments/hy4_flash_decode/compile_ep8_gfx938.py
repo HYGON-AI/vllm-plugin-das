@@ -129,6 +129,14 @@ def compile_cases(root):
                     params["G"] = None
                     sig = "*bf16 *i8 *fp32"
                 entries.append(build(_ep8_act_quant, sig, params, waves))
+    from ep8_rotary import _ep8_rotary
+    from ep8_rotary_plan import CHOICES
+
+    for heads in (32, 64):
+        for tile, waves in CHOICES:
+            for pos in ("*i32", "*i64"):
+                sig = pos + " *bf16 *bf16 *bf16 *bf16 i32 i32 i32 i32"
+                entries.append(build(_ep8_rotary, sig, (heads, tile), waves))
     return entries
 
 

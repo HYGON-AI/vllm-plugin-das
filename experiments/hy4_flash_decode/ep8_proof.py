@@ -72,6 +72,13 @@ def read_flags(trial, bucket):
     comp = json.loads(arg("compilation-config"))
     fx = env.get("HY4_EP8_FX", "0")
     act = env.get("HY4_EP8_ACT")
+    rotary = env.get("HY4_EP8_ROTARY")
+    if rotary is not None:
+        from ep8_rotary_plan import parse
+
+        parse(rotary)
+        if fx != "0" or comp.get("mode") != 3:
+            raise ValueError("Need compiled Inductor rotary")
     draft = env.get("HY4_EP8_DRAFT_HEADS")
     if draft not in (None, "32") or (
         draft is not None and env.get("FLASH_MLA_FP8_FIXED_SPLITS")
@@ -156,6 +163,7 @@ def read_flags(trial, bucket):
         "packed_ids": packed_ids == "1",
         "fx": fx == "1",
         "act": act,
+        "rotary": rotary,
         "vote": vote == "1",
         "draft32": draft == "32",
         "chain": chain == "2048",
@@ -174,6 +182,9 @@ def read_flags(trial, bucket):
 
 def check_text(text, info):
     ranks = set(range(8))
+    from ep8_rotary_plan import audit as audit_rotary
+
+    audit_rotary(text, info.get("rotary"), ROWS)
     audit_capture(text, info.get("act"), ROWS)
     audit_draft(text, info.get("draft32", False))
     if info.get("fx"):
