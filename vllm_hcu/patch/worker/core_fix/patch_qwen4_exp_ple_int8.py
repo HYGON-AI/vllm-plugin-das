@@ -66,7 +66,7 @@ def tensor_model_parallel_all_reduce(tensor):
 
 
 TARGET_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
-REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.amd.ple_layer"
+REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.ple_layer"
 PATCH_ID = "worker.core_fix.qwen4_exp.ple_int8"
 TARGETS = (
     f"{TARGET_MODULE}.PLEVocabParallelEmbedding",
