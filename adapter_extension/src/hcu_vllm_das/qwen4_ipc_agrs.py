@@ -160,6 +160,8 @@ class IpcAgRs2Gpu:
         cpu_group,
         device: torch.device,
         region_bytes: int = 8 * 1024 * 1024,
+        *,
+        defer_connect: bool = False,
     ) -> None:
         self.lib = lib
         self.cpu_group = cpu_group
@@ -179,12 +181,16 @@ class IpcAgRs2Gpu:
         self.closed = False
         self.int8_dispatch = False
 
-        with torch.cuda.device(device), torch.inference_mode(False):
-            try:
+        if not defer_connect:
+            self.connect()
+
+    def connect(self) -> None:
+        try:
+            with torch.inference_mode(False):
                 self._connect()
-            except BaseException:
-                self.close()
-                raise
+        except BaseException:
+            self.close()
+            raise
 
     def _allocate(self, nbytes: int) -> bytes:
         ptr = ctypes.c_void_p()
@@ -201,10 +207,11 @@ class IpcAgRs2Gpu:
         try:
             if self.lib is None:
                 raise RuntimeError("IPC library unavailable")
-            local = (self._allocate(self._data_bytes), self._allocate(self._flag_bytes))
-            self.call_cnts = torch.zeros(self.NBLOCKS, dtype=torch.int64, device=self.device)
-            torch.cuda.synchronize(self.device)
-        except (RuntimeError, OSError, MemoryError) as exc:
+            with torch.cuda.device(self.device):
+                local = (self._allocate(self._data_bytes), self._allocate(self._flag_bytes))
+                self.call_cnts = torch.zeros(self.NBLOCKS, dtype=torch.int64, device=self.device)
+                torch.cuda.synchronize(self.device)
+        except Exception as exc:
             local = str(exc)
 
         handles = [None, None]
@@ -215,16 +222,17 @@ class IpcAgRs2Gpu:
 
         peer = 1 - self.rank
         rc = 0
-        for handle in handles[peer]:
-            ptr = ctypes.c_void_p()
-            try:
-                rc = self.lib.ipc_open_handle(handle, ctypes.byref(ptr))
-            except (RuntimeError, OSError):
-                logger.exception("IPC handle import failed")
-                rc = -1
-            if rc != 0:
-                break
-            self._imported.append(ptr.value)
+        try:
+            with torch.cuda.device(self.device):
+                for handle in handles[peer]:
+                    ptr = ctypes.c_void_p()
+                    rc = self.lib.ipc_open_handle(handle, ctypes.byref(ptr))
+                    if rc != 0:
+                        break
+                    self._imported.append(ptr.value)
+        except Exception:
+            logger.exception("IPC handle import failed")
+            rc = -1
         failed = torch.tensor(int(rc != 0), dtype=torch.int32, device="cpu")
         dist.all_reduce(failed, group=self.cpu_group)
         if failed.item():
@@ -462,14 +470,25 @@ def _get_or_init_comm(manager, dist_group, device: torch.device, lib) -> IpcAgRs
     if not all(in_the_same_node_as(dist_group.cpu_group, source_rank=0)):
         comms[key] = None
         return None
+    # Construct locally first. A worker that cannot construct a communicator
+    # still votes for Core before its peer can enter the handle exchange.
     try:
-        comm = IpcAgRs2Gpu(lib, dist_group.cpu_group, device)
+        comm = IpcAgRs2Gpu(lib, dist_group.cpu_group, device, defer_connect=True)
     except Exception as exc:
-        logger.warning("Failed to initialize 2-GPU HSW IPC AG+RS: %s", exc)
+        logger.warning("Failed to prepare 2-GPU HSW IPC AG+RS: %s", exc)
+        comm = None
+    mode = _agree_comm_mode(comm, manager._hcu_ipc_int8_config, dist_group.cpu_group)
+    if mode == 0:
         comms[key] = None
         return None
-    if manager._hcu_ipc_int8_config is not None:
-        comm.int8_dispatch = _agree_int8(manager._hcu_ipc_int8_config, dist_group.cpu_group)
+    assert comm is not None
+    try:
+        comm.connect()
+    except Exception as exc:
+        logger.warning("Failed to connect 2-GPU HSW IPC AG+RS: %s", exc)
+        comms[key] = None
+        return None
+    comm.int8_dispatch = mode == 2
     comms[key] = comm
     logger.info(
         "Qwen4 enabled pure-HIP 2-GPU HSW IPC AG+RS on group '%s' (rank=%d, region=%d MB)",
@@ -530,17 +549,19 @@ def _can_dispatch_int8(config) -> bool:
     return True
 
 
-def _agree_int8(config, cpu_group) -> bool:
-    # One vote during communicator setup, never during capture or per token.
-    # Even a local inspection failure must enter the peer's collective.
-    try:
-        supported = _can_dispatch_int8(config)
-    except Exception:
-        logger.warning("Unable to verify Qwen4 IPC experts, keeping BF16", exc_info=True)
-        supported = False
-    agreed = torch.tensor(int(supported), dtype=torch.int32, device="cpu")
+def _agree_comm_mode(comm, config, cpu_group) -> int:
+    # All peers vote once before any HIP allocation. An inspection failure
+    # only rules out INT8, while a missing communicator rules out IPC.
+    mode = 0 if comm is None else 1
+    if comm is not None and config is not None:
+        try:
+            if _can_dispatch_int8(config):
+                mode = 2
+        except Exception:
+            logger.warning("Unable to verify Qwen4 IPC experts, keeping BF16", exc_info=True)
+    agreed = torch.tensor(mode, dtype=torch.int32, device="cpu")
     dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=cpu_group)
-    return bool(agreed.item())
+    return int(agreed.item())
 
 
 def _native_collectives(cls) -> bool:

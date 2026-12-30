@@ -169,10 +169,14 @@ def test_dispatch_uses_resolved_experts_on_both_ranks(manager_cls, monkeypatch, 
         pass
 
     class Comm:
-        def __init__(self, lib, group, device):
+        def __init__(self, lib, group, device, *, defer_connect):
+            assert defer_connect
             self.rank = 0
             self.region_bytes = 8192
             self.int8_dispatch = False
+
+        def connect(self):
+            assert len(votes) == 1
 
         def can_all_gather(self, tensors, sizes):
             return True
@@ -240,7 +244,7 @@ def test_dispatch_uses_resolved_experts_on_both_ranks(manager_cls, monkeypatch, 
         assert group is manager.cpu_group and op == ipc.dist.ReduceOp.MIN
         votes.append(vote.item())
         if case == "peer_mixed":
-            vote.zero_()
+            vote.fill_(1)
 
     monkeypatch.setattr(ipc.dist, "all_reduce", agree)
     x = torch.full((1, 2048), 0.25, dtype=torch.bfloat16)
@@ -252,7 +256,37 @@ def test_dispatch_uses_resolved_experts_on_both_ranks(manager_cls, monkeypatch, 
             assert y[0, 0] == 0
         else:
             assert torch.equal(y.view(torch.int16), x.repeat(2, 1).view(torch.int16))
-    assert votes == [int(case in ("pure", "peer_mixed"))]
+    assert votes == [2 if case in ("pure", "peer_mixed") else 1]
+
+
+@pytest.mark.parametrize("local_failure", [False, True])
+@pytest.mark.parametrize("int8", [False, True])
+def test_constructor_failure_agrees_on_core_before_handles(monkeypatch, local_failure, int8):
+    votes = []
+    group = SimpleNamespace(cpu_group=object(), world_size=2)
+    manager = SimpleNamespace(_hcu_ipc_enabled=True,
+                              _hcu_ipc_int8_config=object() if int8 else None)
+
+    def prepare(lib, cpu_group, device, *, defer_connect):
+        assert defer_connect
+        if local_failure:
+            raise RuntimeError("local setup failed")
+        return SimpleNamespace(connect=lambda: pytest.fail("unmatched handle exchange"))
+
+    def agree(mode, *, op, group):
+        assert op == ipc.dist.ReduceOp.MIN
+        votes.append(mode.item())
+        mode.zero_()
+
+    monkeypatch.setattr(ipc, "IpcAgRs2Gpu", prepare)
+    monkeypatch.setattr(ipc, "_can_dispatch_int8", lambda cfg: True)
+    monkeypatch.setattr(ipc.dist, "all_reduce", agree)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state",
+                        SimpleNamespace(in_the_same_node_as=lambda *a, **kw: [True, True]))
+    for _ in range(2):
+        assert ipc._get_or_init_comm(manager, group, torch.device("cpu"), object()) is None
+    assert votes == [0 if local_failure else 1 + int8]
 
 
 @pytest.mark.parametrize("inplace", [False, True])

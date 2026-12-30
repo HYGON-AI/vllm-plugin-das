@@ -20,8 +20,9 @@ Pre-quantized dispatch requires Qwen4 expert parallelism with the AITER
 backend and symmetric, dynamic per-token INT8 W8A8. At manager construction,
 the CPU group checks IPC availability. A preinstalled dispatch or combine
 wrapper, or an unavailable library on any rank, keeps the group on Core.
-When the communicator is first initialized, both ranks check the resolved
-methods and kernels of all registered MoE layers. An ignored expert, a
+Before exchanging handles, both ranks vote on local communicator setup
+and the resolved methods and kernels of all registered MoE layers. If either
+communicator cannot be prepared, both ranks use Core. An ignored expert, a
 different quantization scheme or an unverifiable layer on either rank keeps
 the entire group on BF16 IPC. Unrelated exclusions such as attention layers
 do not affect this check. Set `VLLM_HCU_IPC_INT8_DISPATCH=0` before
