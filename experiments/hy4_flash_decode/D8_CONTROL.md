@@ -175,3 +175,15 @@ python3 -B "$TOOLS/stage_tp_large.py" nw304
 ```
 
 8 卡 EP8 另有一个独立的预处理对照。先准备 lm301 与 lm301q_candidate.py。将对应版本的本地 EP8 运行库放到父目录 peer30/s9libs/d94/dg94/deepgemm/mega，保留原动态库文件名及 _w4a8_mls.py。运行 python3 -B "$TOOLS/stage_mega94.py" 生成 mls94 和 gomls94.sh。启动沿用现有 EP8 参数，选择新端口和新输出目录。此版本的准备核会在同一流上初始化两个状态位，检查非法专家编号和非有限值后，合并为一个异步断言。工具会核对新旧运行库和接口，缺少对应版本时停止。启动后检查 8 个 rank 的 EP8_D94_CAPTURE 和每层的 QUALIFIED_EP8 记录。原运行库、模型和私有数据均不随仓库分发。
+
+## 单机 DP8 的调度信息同步
+
+每个进程在执行模型前交换 7 个 int32 字段，8 进程共 224 字节。在适配层的同一进程组上保留原有求和操作，单独测量共享内存传输。需要同一主机、同一 IPC 命名空间、HCU 适配层及匹配的 sgl-kernel CPU metadata 库。先在没有设备可见性的 8 个进程中核对原生和共享内存传输的一致性。以下命令在实验容器中运行，每次创建独立的结果目录。
+
+```bash
+mkdir ../cpuVote30
+HIP_VISIBLE_DEVICES="" GLOO_SOCKET_IFNAME=lo OMP_NUM_THREADS=1 python3 -B -m torch.distributed.run --nproc-per-node=8 --master-addr=127.0.0.1 --master-port=34321 "$TOOLS/probe_dp_metadata.py" ../cpuVote30/stats.json
+python3 -B "$TOOLS/stage_ep8_shared.py"
+```
+
+需要前文的 mls94、EP8 本地适配文件 flash_dp_metadata.py 及相同的试验目录结构。gosm94.sh 在新目录下只为 EP8 试验选择共享内存同步，保留原生工作进程的图捕获和掩码处理。确认 0 至 7 号 rank 均记录 DP8_LOCAL_SUM_READY，未生效的结果不能计入优化组。若初始化协商失败，所有进程沿用原始通信。运行期间异常需重启整个进程组。CPU 对照只计 64 次操作的均摊耗时，服务收益另用 pdbench 评价。
