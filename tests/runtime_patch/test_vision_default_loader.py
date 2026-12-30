@@ -58,9 +58,16 @@ def test_actual_triton_final_missing_loader_tracks_default_reload(monkeypatch,in
         assert ref() is None and not pad.loader_tracked(w)
 
 
-@pytest.mark.parametrize("target, name", [("quant_method", "apply"), ("scheme", "apply_weights")])
-@pytest.mark.parametrize("class_level", [False, True])
-def test_fc2_guard_preserves_wrapped_slimquant(monkeypatch, target, name, class_level):
+@pytest.mark.parametrize("target, name, scope", [
+    ("quant_method", "apply", "instance"),
+    ("quant_method", "apply", "class"),
+    ("scheme", "apply_weights", "instance"),
+    ("scheme", "apply_weights", "class"),
+    (None, "_forward_with_hcu_quanted", "instance"),
+    (None, "_forward_with_hcu_quanted", "class"),
+    (None, "_forward_with_hcu_quanted", "code"),
+])
+def test_fc2_guard_preserves_wrapped_slimquant(monkeypatch, target, name, scope):
     from functools import wraps
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -72,17 +79,21 @@ def test_fc2_guard_preserves_wrapped_slimquant(monkeypatch, target, name, class_
     owner, _, _ = actual_triton_owner(monkeypatch)
     owner.quant_method.process_weights_after_loading(owner)
     owner.return_bias = owner.skip_bias_add = False
+    owner.input_is_parallel, owner.reduce_results, owner.bias = True, False, None
     owner.params_dtype = torch.bfloat16
     mlp = SimpleNamespace(linear_fc2=owner)
     with patch.object(torch.Tensor, "is_cuda", property(lambda _: True)):
         assert _supports_padded_fc2(mlp)
-    instance = getattr(owner, target)
-    obj = type(instance) if class_level else instance
+    instance = getattr(owner, target) if target else owner
+    obj = instance if scope == "instance" else type(instance)
     original = getattr(obj, name)
 
     @wraps(original)
     def wrapped(*args, **kwargs):
         return original(*args, **kwargs) + 7
+
+    def modified(self, x, pair):
+        return x + 7
 
     # A cached graph must notice wrappers installed after its first call.
     torch.compiler.reset()
@@ -90,12 +101,16 @@ def test_fc2_guard_preserves_wrapped_slimquant(monkeypatch, target, name, class_
     @torch.compile(fullgraph=True, backend="eager")
     def route(x):
         if has_vision_quant_override(owner):
-            return owner.quant_method.apply(owner, x)
+            return owner(x)
         return x.clone()
 
     x = torch.tensor(0)
     assert route(x).item() == 0
-    with patch.object(obj, name, wrapped):
+    with monkeypatch.context() as changes:
+        if scope == "code":
+            changes.setattr(original, "__code__", modified.__code__)
+        else:
+            changes.setattr(obj, name, wrapped)
         with patch.object(torch.Tensor, "is_cuda", property(lambda _: True)):
             assert not _supports_padded_fc2(mlp)
             assert not _supports_padded_fc2(mlp, require_loader_tracking=False)

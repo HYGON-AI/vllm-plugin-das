@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Source fallback for pure-prompt E5M2 packing on an AOT cache miss."""
+"""Pure-prompt E5M2 packing for large cache spans and AOT cache misses."""
 
 import triton
 import triton.language as tl

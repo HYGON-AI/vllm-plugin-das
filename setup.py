@@ -201,6 +201,7 @@ setup(
             "*.so",
             "so/*.so",
             "ops/_vision_norm_quant_gfx936.so",
+            "ops/vision_bias_rotary.LICENSE",
             "include/*.h",
             "csrc/*.h",
             "csrc/*.cuh",

@@ -110,6 +110,10 @@ def try_prefill(policy, impl, layer, query, key, value, output, meta, window):
     """Run a qualified full batch before Split-PD, or leave it to the backend."""
     if torch.compiler.is_compiling() or not henvs.optional_custom_op_enabled():
         return False
+    # A neighboring decode can switch the same prompt from varlen to fixed
+    # or grouped attention. Keep the backend's batch-invariant path intact.
+    if impl.batch_invariant_enabled:
+        return False
 
     from vllm_hcu.v1.attention.backends import fa_utils
 
@@ -185,11 +189,11 @@ def try_prefill(policy, impl, layer, query, key, value, output, meta, window):
         layout="bhsd", softmax_scale=impl.scale,
         k_descale=layer._k_scale.reshape(1), v_descale=layer._v_scale.reshape(1),
     )
-    # Pure prompts also run _pack. Apply the same physical address limit
-    # before any launch, but only materialize virtual IDs for an actual PA.
+    # Mixed batches still need PA. Pure prompts can retain varlen attention
+    # with the 64-bit source packer when the binary cannot address the cache.
     pa_table = params["block_table"] if lead or use_grouped else None
     pages = fa_utils.prepare_native_pa_pages(k, v, pa_table)
-    if pages is None:
+    if pages is None and pa_table is not None:
         fa_utils._run_stride_aware_paged_attention(params)
         record(cell, "stride_aware", count)
         return True
@@ -202,6 +206,8 @@ def try_prefill(policy, impl, layer, query, key, value, output, meta, window):
             from .compact_prefill import compact
 
             compact(params, lead, config["rows"], capacity, max_suffix, fixed, pages)
+            if pages is None:
+                name = "compact_64bit"
     except BinaryUnavailable:
         record(cell, "installed", count)
         return False

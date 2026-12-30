@@ -24,6 +24,20 @@ from vllm_hcu.patch.runtime_state import PatchRegistry, PatchStatus
 
 # Keep the activation and multiline down-call boundaries of the supported ABI.
 _MARLIN = """
+def invoke_fused_moe_kernel_marlin(): pass
+def moe_kernel_prepare_input(): pass
+def per_token_quant_int8(): pass
+
+def torch_compile_guard():
+    def decorator(loadName):
+        def wrapper_custom(x):
+            return 'native' if loadName else None
+        return wrapper_custom
+    return decorator
+
+moe_c_silu_and_mul = torch_compile_guard()("moe_c_silu_and_mul")
+dynamic_per_token_scaled_quant = torch_compile_guard()("dynamic_per_token_scaled_quant")
+
 def fused_experts_impl_marlin(chunks, down):
     w1, w2 = weights
     expert_map = block_shape = gemm1_alpha = gemm1_limit = None
@@ -99,7 +113,6 @@ def marlin(tmp_path, marlin_policy):
     exec(compile(_MARLIN, str(source), "exec"), vars(module))
     module.weights = (SimpleNamespace(shape=(256, 1024, 1024)),
                       SimpleNamespace(shape=(256, 2048, 256)))
-    module.moe_c_silu_and_mul = lambda _: "native"
     return module
 
 
@@ -109,6 +122,9 @@ def runtime(monkeypatch):
     epilogue = load_provider(monkeypatch, "moe.epilogue")
     dispatch = load_provider(monkeypatch, "moe.dispatch")
     reduction = load_provider(monkeypatch, "moe.reduction")
+    for name in ("moe_c_silu_and_mul", "dynamic_per_token_scaled_quant"):
+        monkeypatch.setattr(torch.ops.aiter, name, SimpleNamespace(op=object()), raising=False)
+    monkeypatch.setattr(dispatch, "_native_packet", lambda packet, ns, name: packet is not None)
     monkeypatch.delenv("VLLM_HCU_GFX936_MOE_AUDIT", raising=False)
     monkeypatch.delenv("AITER_PTQ_I8_BACKEND", raising=False)
     monkeypatch.delenv("AITER_PTQ_I8_HIP_MAX_ELEMS", raising=False)
@@ -248,10 +264,47 @@ def test_marlin_preserves_preinstalled_wrapper(monkeypatch, runtime, marlin, sco
         assert registry.get("test.bridge").status is PatchStatus.APPLIED
 
 
+@pytest.mark.parametrize("name", [
+    "moe_c_silu_and_mul", "moe_kernel_prepare_input", "per_token_quant_int8",
+    "invoke_fused_moe_kernel_marlin", "dynamic_per_token_scaled_quant",
+])
+def test_marlin_preserves_custom_activation_and_quantizer(monkeypatch, marlin, runtime, name):
+    dispatch, _, _ = runtime
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(dispatch, "fuse", lambda *args: ("fused", 1))
+    original = getattr(marlin, name)
+
+    @functools.wraps(original)
+    def custom(*args):
+        return original(*args) + "+7"
+
+    with monkeypatch.context() as changes:
+        changes.setattr(marlin, name, custom)
+        with pytest.raises(dispatch.OptionalPatchUnavailable):
+            dispatch.install(marlin)
+        assert not hasattr(marlin, dispatch._DISPATCH_NAME)
+    dispatch.install(marlin)
+
+    def routes():
+        result = []
+        marlin.fused_experts_impl_marlin(
+            [chunk(n) for n in (511, 512, 1024, 6104)],
+            lambda q, scale, is_bottom: result.append(q))
+        return result
+
+    with monkeypatch.context() as changes:
+        changes.setattr(marlin, name, custom)
+        assert routes() == ["native+7" if name == "moe_c_silu_and_mul" else "native"] * 4
+    with monkeypatch.context() as changes:
+        changes.setattr(original, "__code__", original.__code__.replace())
+        assert routes() == ["native"] * 4
+    assert routes() == ["native", "fused", "fused", "fused"]
+
+
 @pytest.mark.parametrize("tokens", [32768, 65536])
 def test_chunk_lifetime_and_quantizer_boundary(monkeypatch, marlin, marlin_policy, runtime, tokens):
     dispatch, epilogue, _ = runtime
-    setattr(marlin, dispatch._DISPATCH_NAME, dispatch.Dispatch(marlin_policy))
+    setattr(marlin, dispatch._DISPATCH_NAME, dispatch.Dispatch(marlin_policy, marlin))
     run = dispatch.rewrite(marlin.fused_experts_impl_marlin, vars(marlin))
     refs, calls = [], []
 
@@ -422,6 +475,11 @@ def moe_c_fused_experts(partial, out):
     shared_entry = torch._ops.OpOverloadPacket(
         "vllm::moe_forward_shared", "moe_forward_shared", _moe_forward_shared, [])
     monkeypatch.setattr(torch.ops.vllm, "moe_forward_shared", shared_entry, raising=False)
+    # The two CPU stand-ins call Python directly, without the Torch dispatcher.
+    # Trust only their original payloads, never a subsequently wrapped packet.
+    originals = {"vllm": shared_entry.op, "aiter": expert_op.op}
+    monkeypatch.setattr(reduction, "_native_packet",
+                        lambda packet, ns, name: getattr(packet, "op", None) is originals[ns])
     runner = Runner()
     runner.routed_experts = Experts()
     runner._quant_method = Quant()
@@ -455,7 +513,7 @@ def moe_c_fused_experts(partial, out):
 @pytest.mark.parametrize("inplace", [False, True])
 @pytest.mark.parametrize("key", [
     "_unpack", "forward_modular", "apply_aiter_w4a8_moe", "execute_aiter_moe",
-    "moe_c_fused_experts", "outplace_fused_experts", "expert_op",
+    "moe_c_fused_experts", "outplace_fused_experts", "expert_op", "expert_impl",
 ])
 def test_intermediate_postprocessing(monkeypatch, reduction_case, stage, inplace, key):
     runner, calls, hooks = reduction_case
@@ -468,17 +526,21 @@ def test_intermediate_postprocessing(monkeypatch, reduction_case, stage, inplace
         owner = quantization.compressed_tensors_moe_runtime
     elif key == "expert_op":
         owner, key = torch.ops.aiter, "moe_c_fused_experts"
+    elif key == "expert_impl":
+        owner, key = torch.ops.aiter.moe_c_fused_experts, "_op"
     else:
         owner = runner.aiter
     original = getattr(owner, key)
 
-    @functools.wraps(original)
     def wrapped(*args, **kwargs):
         result = original(*args, **kwargs)
         out = result[1] if key == "_unpack" else result
         assert torch.all(out == 2)
         out = out.add_(7) if inplace else out + 7
         return (result[0], out) if key == "_unpack" else out
+
+    if key != "_op":
+        functools.update_wrapper(wrapped, original)
 
     x = torch.ones_like(runner.out)
     runner.out.fill_(float("nan"))
@@ -502,6 +564,16 @@ def test_intermediate_postprocessing(monkeypatch, reduction_case, stage, inplace
         hooks.install_moe(type(runner), runner.aiter)
     assert torch.all(runner.forward(x) == 3)
     assert calls == ["native", "native", "fused"]
+
+
+def test_packet_payload_must_be_native():
+    op = torch.ops.aten.sin.op
+    packet = torch._ops.OpOverloadPacket("aten::sin", "sin", op, [])
+    assert moe._native_packet(packet, "aten", "sin")
+    packet._op = functools.wraps(op)(lambda x: op(x) + 7)
+    assert not moe._native_packet(packet, "aten", "sin")
+    packet._op = torch.ops.aten.cos.op
+    assert not moe._native_packet(packet, "aten", "sin")
 
 
 def test_operator_modes_observe_completed_reduction(monkeypatch, reduction_case):
@@ -674,20 +746,25 @@ def test_late_aiter_wrapper_disables_deferral_until_removed(
 @pytest.mark.parametrize("target,owner", [
     ("_forward_entry", "instance"), ("_forward_impl", "instance"),
     ("_forward_impl", "class"), ("_forward_impl", "late_class"),
+    ("_op", "packet"),
     ("apply", "instance"), ("apply", "late_class"),
 ])
 def test_wrapped_shared_entry_reads_completed_output(monkeypatch, reduction_case, target, owner):
     runner, calls, hooks = reduction_case
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     obj = runner._quant_method if target == "apply" else runner
-    if owner != "instance":
+    if owner == "packet":
+        obj = runner._forward_entry
+    elif owner != "instance":
         obj = type(obj)
     original = getattr(obj, target)
 
-    @functools.wraps(original)
     def wrapped(*args):
         shared, routed = original(*args)
         return shared, routed + 7
+
+    if owner != "packet":
+        functools.update_wrapper(wrapped, original)
 
     if owner == "late_class":
         hooks.install_moe(type(runner), runner.aiter)
@@ -703,9 +780,8 @@ def test_wrapped_shared_entry_reads_completed_output(monkeypatch, reduction_case
 
 
 @pytest.mark.parametrize("target,stage", [
-    ("_moe_forward_shared", "late"),
-    pytest.param("_forward_impl", "pre", marks=pytest.mark.skipif(
-        not hasattr(_unpack.__code__, "co_qualname"), reason="requires qualified code names")),
+    ("_moe_forward_shared", "pre"), ("_moe_forward_shared", "late"),
+    ("_forward_impl", "pre"),
     ("_forward_impl", "late"), ("_forward_impl", "during"),
     ("_apply_quant_method", "during"),
     ("apply", "pre"), ("apply", "late"), ("apply", "during"),
@@ -727,8 +803,11 @@ def test_moe_consumer_code_replacement(monkeypatch, reduction_case, target, stag
     partial, out = runner.partial, runner.out
     with monkeypatch.context() as changes:
         def replace_code():
-            # Keep the same function object and code name.
-            changes.setattr(fn, "__code__", postprocess.__code__.replace(co_name=target))
+            # Keep both code names as well as the function object.
+            names = {"co_name": target}
+            if hasattr(fn.__code__, "co_qualname"):
+                names["co_qualname"] = fn.__code__.co_qualname
+            changes.setattr(fn, "__code__", postprocess.__code__.replace(**names))
 
         if stage == "pre":
             replace_code()
@@ -742,7 +821,7 @@ def test_moe_consumer_code_replacement(monkeypatch, reduction_case, target, stag
             assert torch.all(runner.forward(torch.ones_like(runner.out)) == 10)
 
     runner.partial, runner.out = partial, out.fill_(float("nan"))
-    if stage == "pre" and target == "_forward_impl":
+    if stage == "pre" and target != "apply":
         hooks.install_moe(type(runner), runner.aiter)
     assert torch.all(runner.forward(torch.ones_like(out)) == 3)
     assert calls == ["native", "native", "fused"]

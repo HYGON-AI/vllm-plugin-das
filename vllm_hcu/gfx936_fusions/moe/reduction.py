@@ -16,14 +16,14 @@ from triton.language import constexpr
 from vllm_hcu.model_executor.layers.fused_moe import aiter_moe_dispatch as dispatch
 from vllm_hcu.platforms import envs as henvs
 
-from . import _warn_incompatible, verified_policy
+from . import _matches_source, _native_packet, _warn_incompatible, verified_policy
 from ..aot import BinaryUnavailable, binary_kernel
 from ..model import Policy, _can_rewrite, _compile, _name, _source, eager
 
 _ROUTED = dispatch._MOE_REDUCTION_SCOPE
 
 
-def _reduction_consumers(native, aiter, other_consumers):
+def _reduction_consumers(native, aiter, methods, other_consumers):
     """Capture the actual lookup sites between SlimQuant and the shared add."""
     from vllm_hcu.model_executor.layers import quantization
     from vllm_hcu.model_executor.layers.quantization import (
@@ -45,7 +45,7 @@ def _reduction_consumers(native, aiter, other_consumers):
     expert_op = getattr(torch.ops.aiter, "moe_c_fused_experts", None)
     if (not _can_rewrite(unpack, "_unpack", native.__module__)
             or not _can_rewrite(shared, "_moe_forward_shared", native.__module__)
-            or type(expert_op) is not torch._ops.OpOverloadPacket
+            or not _native_packet(expert_op, "aiter", "moe_c_fused_experts")
             or not isinstance(routed, type)
             or not _can_rewrite(modular, "forward_modular", routed.__module__)
             or not _can_rewrite(apply, "apply_aiter_w4a8_moe", runtime.__name__)
@@ -58,10 +58,13 @@ def _reduction_consumers(native, aiter, other_consumers):
             or expert.__qualname__ != "torch_compile_guard.<locals>.decorator.<locals>.wrapper_custom"):
         return None
 
+    runner_functions = (native, unpack, shared, *methods)
+    if not _matches_source(runner_functions):
+        return None
     expert_impl = expert_op.op
     # A plugin can replace __code__ in place, including on a function
     # already registered as a custom op. Keep the code independently.
-    functions = (unpack, shared, modular, apply, execute, expert, outplace,
+    functions = (*runner_functions, modular, apply, execute, expert, outplace,
                  expert_impl, *other_consumers)
     codes = [(fn, fn.__code__) for fn in functions if inspect.isfunction(fn)]
     if any(getattr(code, "co_qualname", fn.__qualname__) != fn.__qualname__
@@ -146,7 +149,7 @@ class Reduction:
             "_can_fuse_kimi_k3_latent_all_reduce", "_maybe_apply_routed_scale_to_output",
             "apply_routed_output_transform",
         ) if hasattr(runner, name)}
-        if (type(shared_entry) is not torch._ops.OpOverloadPacket
+        if (not _native_packet(shared_entry, "vllm", "moe_forward_shared")
                 or not _can_rewrite(native, "forward", runner.__module__)
                 or any(not _can_rewrite(fn, name, runner.__module__)
                        for name, fn in consumers.items())
@@ -160,7 +163,7 @@ class Reduction:
         public, entry, entry_code = binding
         shared_impl = shared_entry.op
         direct = _reduction_consumers(
-            native, aiter_module, (native, reducer, marlin, shared_impl, *consumers.values())
+            native, aiter_module, consumers.values(), (reducer, marlin, shared_impl)
         )
         if direct is None:
             return

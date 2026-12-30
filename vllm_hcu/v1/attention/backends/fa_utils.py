@@ -508,8 +508,8 @@ def prepare_native_pa_pages(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
     """Check the full cache span, optionally preparing virtual IDs for PA.
 
-    Pack-only callers pass no table. Their kernel consumes the original cache
-    strides and logical page IDs, but must satisfy the same address limit.
+    Pack-only callers pass no table. The binary packer has the same limit,
+    while the pure-prompt source kernel accepts 64-bit page offsets.
     """
     key, key_ratio = _page_view(key_cache)
     value, value_ratio = _page_view(value_cache)

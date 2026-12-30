@@ -18,11 +18,13 @@ def require_gfx936():
 
 @pytest.mark.hcu
 @pytest.mark.parametrize("batch", [1, 2])
-@pytest.mark.parametrize("blocks,route", [
-    (32768, "compact_8"), (32769, "stride_aware"), (65537, "stride_aware"),
+@pytest.mark.parametrize("blocks,tokens,route", [
+    (32768, 129, "compact_8"), (32769, 129, "compact_64bit"),
+    (65537, 129, "compact_64bit"), (32769, 512, "compact_64bit"),
+    (65537, 1024, "compact_64bit"),
 ])
 @torch.inference_mode()
-def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, route):
+def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, tokens, route):
     from vllm_hcu.gfx936_fusions import aot
     from vllm_hcu.patch.import_coordinator import OptionalPatchUnavailable
 
@@ -32,7 +34,7 @@ def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, route):
         pytest.skip(reason)
     from vllm_hcu.gfx936_fusions.attention import compact_prefill, dispatch
     from vllm_hcu.v1.attention import kv_cache_layout
-    from vllm_hcu.v1.attention.backends import fa_utils, flash_attn as fa
+    from vllm_hcu.v1.attention.backends import flash_attn as fa
 
     aot.install()
     monkeypatch.setattr(kv_cache_layout, "_worker_kv_cache_layout", "HND")
@@ -60,7 +62,8 @@ def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, route):
 
     monkeypatch.setattr(compact_prefill, "_pack_kv", capture)
     torch.manual_seed(705)
-    tokens, live = 129, 3 * batch
+    pages = (tokens + 63) // 64
+    live = pages * batch
     query = (torch.randn(batch * tokens, 16, 256, device="cuda") * 0.3).bfloat16()
     data = (torch.randn(live, 2, 2, 64, 256, device="cuda") * 0.4).to(torch.float8_e5m2)
     storage = torch.empty((blocks, 2, 2, 64, 256), dtype=data.dtype, device="cuda")
@@ -68,9 +71,9 @@ def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, route):
     cache = storage.transpose(2, 3)
     # The reference uses the same pages at small offsets with dense K and V.
     reference_cache = data.transpose(0, 1).contiguous().transpose(2, 3)
-    ids = torch.arange(live - 1, -1, -1, device="cuda", dtype=torch.int32).view(batch, 3)
+    ids = torch.arange(live - 1, -1, -1, device="cuda", dtype=torch.int32).view(batch, pages)
     table = torch.zeros(batch, 1280, device="cuda", dtype=torch.int32)[:, ::2]
-    table[:, :3] = ids + blocks - live
+    table[:, :pages] = ids + blocks - live
     assert not table.is_contiguous() and table[0, 0].item() == blocks - 1
     starts = torch.arange(batch + 1, dtype=torch.int32) * tokens
     lengths = torch.full((batch,), tokens, dtype=torch.int32)
@@ -90,17 +93,6 @@ def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, route):
     # [batch, page, K/V, head, token, dim] -> [live token, head, K/V, dim].
     ordered = data.float()[ids.long()].transpose(2, 4)
     expected_kv = ordered.flatten(1, 2)[:, :tokens].flatten(0, 1)
-    stride_aware = fa_utils._run_stride_aware_paged_attention
-
-    def check_high_pages(params):
-        page_ids = params["block_table"][:, :3].long()
-        for name, expected in zip(("k", "v"), expected_kv.unbind(2)):
-            pages = params[name].view(torch.uint8)[page_ids].view(data.dtype)
-            actual = pages.transpose(2, 3).flatten(1, 2)[:, :tokens].flatten(0, 1)
-            torch.testing.assert_close(actual.float(), expected, atol=0, rtol=0)
-        return stride_aware(params)
-
-    monkeypatch.setattr(fa_utils, "_run_stride_aware_paged_attention", check_high_pages)
     for split in (False, True):
         monkeypatch.setattr(fa, "_SPLIT_PD", split)
         monkeypatch.setattr(fa, "_gfx936_prefill", None)
@@ -113,17 +105,14 @@ def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, route):
                               torch.full_like(query, float("nan")))
         assert routes == [route], (split, routes)
         routes.clear()
-        if route == "compact_8":
-            ((key, value),) = packed
-            for actual, expected in zip((key, value), expected_kv.unbind(2)):
-                torch.testing.assert_close(actual[:batch * tokens].float(), expected,
-                                           atol=0, rtol=0)
-                tail = actual[batch * tokens:batch * tokens + 256]
-                assert tail.size(0) == 256 and (tail == 0).all()
-            packed.clear()
-        else:
-            assert not packed
-        torch.testing.assert_close(output.float(), reference.float(), atol=0.003, rtol=0.04)
+        ((key, value),) = packed
+        for actual, expected in zip((key, value), expected_kv.unbind(2)):
+            torch.testing.assert_close(actual[:batch * tokens].float(), expected,
+                                       atol=0, rtol=0)
+            tail = actual[batch * tokens:batch * tokens + 256]
+            assert tail.size(0) == 256 and (tail == 0).all()
+        packed.clear()
+        torch.testing.assert_close(output, reference, atol=0, rtol=0)
 
 
 @pytest.mark.hcu

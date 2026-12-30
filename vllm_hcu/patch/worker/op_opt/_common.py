@@ -41,6 +41,15 @@ def has_vision_call_override(layer):
 
 def has_vision_quant_override(layer):
     """Avoid bypassing a custom W8A8 implementation or changing its bias."""
+    # Direct GEMMs also skip the helper called by the HCU linear forward.
+    snapshot = getattr(type(layer), "_vllm_hcu_quanted_forward", None)
+    if snapshot is not None:
+        helper, code = snapshot
+        if helper.__code__ is not code or _changed_method(
+            layer, "_forward_with_hcu_quanted", helper
+        ):
+            return True
+
     def changed(obj, name, saved):
         expected = getattr(type(obj), saved, None)
         return expected is not None and _changed_method(obj, name, expected)

@@ -11,11 +11,12 @@ from pathlib import Path
 from textwrap import indent
 
 import torch
+from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 
 from vllm_hcu.patch.import_coordinator import OptionalPatchUnavailable
 from vllm_hcu.platforms import envs as henvs
 
-from . import verified_policy
+from . import _matches_source, _native_packet, verified_policy
 from ..aot import BinaryUnavailable
 from ..model import _can_rewrite
 from .epilogue import Schedule, TOP_K, fuse, native_quant_backend
@@ -34,8 +35,46 @@ def is_gfx936(device):
     return getattr(props, "gcnArchName", "").split(":")[0] == "gfx936"
 
 
+def _guarded_packet(fn, name):
+    # AITER's compiler guard closes over the operator name. It can be
+    # imported under a second module name, so check the actual binding.
+    packet = getattr(torch.ops.aiter, name, None)
+    if (not inspect.isfunction(fn) or hasattr(fn, "__wrapped__")
+            or fn.__qualname__ != "torch_compile_guard.<locals>.decorator.<locals>.wrapper_custom"
+            or fn.__code__.co_name != "wrapper_custom"
+            or inspect.getclosurevars(fn).nonlocals.get("loadName") != name
+            or not _native_packet(packet, "aiter", name)):
+        raise OptionalPatchUnavailable(f"Keeping the customized AITER {name} entry")
+    return packet
+
+
+def _bridge_guard(module):
+    # Prequantized down-projection skips the activation and input quantizer.
+    # Keep the original block if any of those live call sites change.
+    plain = ("invoke_fused_moe_kernel_marlin", "moe_kernel_prepare_input", "per_token_quant_int8")
+    ops = ("moe_c_silu_and_mul", "dynamic_per_token_scaled_quant")
+    bindings = {name: getattr(module, name, None) for name in (*plain, *ops)}
+    if (not all(_can_rewrite(bindings[name], name, module.__name__) for name in plain)
+            or not _matches_source(tuple(bindings[name] for name in plain))):
+        raise OptionalPatchUnavailable("Keeping the customized Marlin quantizer")
+    packets = {name: _guarded_packet(bindings[name], name) for name in ops}
+    codes = [(name, fn, fn.__code__) for name, fn in bindings.items()]
+    payloads = [(name, packet, packet.op) for name, packet in packets.items()]
+    triton_quant = getattr(module, "_per_token_quant_int8", None)
+
+    def unchanged():
+        return (getattr(module, "_per_token_quant_int8", None) is triton_quant
+                and all(getattr(module, name, None) is fn and fn.__code__ is code
+                        for name, fn, code in codes)
+                and all(getattr(torch.ops.aiter, name, None) is packet and packet.op is op
+                        for name, packet, op in payloads))
+
+    return unchanged
+
+
 class Dispatch:
-    def __init__(self, policy, audit=None, after=None):
+    def __init__(self, policy, module, audit=None, after=None):
+        self.unchanged = _bridge_guard(module)
         self.cells = [
             (cell["min_tokens"], cell["max_tokens"], cell["backend"],
              Schedule(**cell["schedule"]))
@@ -104,7 +143,9 @@ class Dispatch:
         backend = native_quant_backend(tokens * TOP_K)
         for first, last, native, schedule in self.cells:
             if native == backend and first <= tokens <= last:
-                if not is_gfx936(gemm1.device) or torch.cuda.is_current_stream_capturing():
+                if (not is_gfx936(gemm1.device) or torch.cuda.is_current_stream_capturing()
+                        or is_in_torch_dispatch_mode() or torch.overrides.has_torch_function_unary(gemm1)
+                        or not self.unchanged()):
                     return None
                 try:
                     result = fuse(gemm1, schedule, backend)
@@ -177,7 +218,7 @@ def install(module):
     policy = verified_policy(module)
     if policy is None:
         raise OptionalPatchUnavailable("Unrecognized AITER Marlin source")
-    dispatch = Dispatch(policy, os.environ.get("VLLM_HCU_GFX936_MOE_AUDIT"),
+    dispatch = Dispatch(policy, module, os.environ.get("VLLM_HCU_GFX936_MOE_AUDIT"),
                         os.environ.get("VLLM_HCU_GFX936_AUDIT_AFTER"))
     replacement = rewrite(module.fused_experts_impl_marlin, vars(module))
     dispatch.prepare_audit()

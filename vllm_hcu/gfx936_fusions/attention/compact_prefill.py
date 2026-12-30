@@ -18,7 +18,7 @@ def _pack(K, V, LENGTH, TAB, CU, KBUF, VBUF, CK, CQ,
     ...
 
 
-def _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k):
+def _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k, wide=False):
     k, v, table = p["k"], p["v"], p["block_table"]
     n = ck.numel() - 1
     grid = (triton.cdiv(max_k, rows), 2, n)
@@ -28,17 +28,21 @@ def _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k):
         k.stride(1), v.stride(1), k.stride(2), v.stride(2), table.stride(0),
         rows, triton.next_power_of_2(n),
     )
-    try:
-        _pack[grid](*args, num_warps=4)
-    except BinaryUnavailable:
-        # The source kernel supports only pure prompts with this page layout.
-        from vllm_hcu.platforms.envs import custom_ops_enabled
+    if not wide:
+        try:
+            _pack[grid](*args, num_warps=4)
+            return
+        except BinaryUnavailable:
+            if lead or getattr(_pack, "hash", None) != _PACK_ABI:
+                raise
+    # Only the pure-prompt source kernel widens page IDs before multiplying.
+    from vllm_hcu.platforms.envs import custom_ops_enabled
 
-        if lead or getattr(_pack, "hash", None) != _PACK_ABI or not custom_ops_enabled():
-            raise
-        from vllm_hcu.ops.qwen_prompt_pack import pack_prompt
+    if lead or not custom_ops_enabled():
+        raise BinaryUnavailable("No compatible pure-prompt packer")
+    from vllm_hcu.ops.qwen_prompt_pack import pack_prompt
 
-        pack_prompt[grid](*args, num_warps=4)
+    pack_prompt[grid](*args, num_warps=4)
 
 
 def compact(p, lead, rows, capacity, max_k, fixed, pa_pages):
@@ -52,7 +56,7 @@ def compact(p, lead, rows, capacity, max_k, fixed, pa_pages):
     buf = torch.empty((2,cap,2,256),device=q.device,dtype=torch.bfloat16)
     kbuf,vbuf = buf.unbind(0)
     ck,cq = torch.empty((2,n+1),device=q.device,dtype=torch.int32).unbind(0)
-    _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k)
+    _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k, pa_pages is None)
     if lead:
         # _pack uses the original strides. Only native PA needs virtual pages.
         pa_key, pa_value, pa_table = pa_pages

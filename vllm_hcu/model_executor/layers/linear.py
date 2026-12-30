@@ -785,6 +785,8 @@ class ColumnParallelLinear(LinearBase):
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
 
+    _vllm_hcu_quanted_forward = (_forward_with_hcu_quanted, _forward_with_hcu_quanted.__code__)
+
     def forward(self, input_) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         pair = take_gemma_quanted(self, input_) if take_gemma_quanted is not None else None
         return self._forward_with_hcu_quanted(input_, pair)
@@ -2124,6 +2126,8 @@ class RowParallelLinear(LinearBase):
             return output
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
+
+    _vllm_hcu_quanted_forward = (_forward_with_hcu_quanted, _forward_with_hcu_quanted.__code__)
 
     def forward(self, input_) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         pair = take_gemma_quanted(self, input_) if take_gemma_quanted is not None else None

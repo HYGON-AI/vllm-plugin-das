@@ -168,7 +168,8 @@ def test_fusion_guard_rejects_non_equivalent_routes(monkeypatch, unsupported):
     if unsupported != "missing_method_support":
         fc2.quant_method.supports_quanted_inputs = lambda: unsupported != "method_declines"
     fc2.tp_size = 2 if unsupported == "tp" else 1
-    fc2._forward_with_hcu_quanted = lambda *_: None
+    if not hasattr(fc2, "_forward_with_hcu_quanted"):
+        fc2._forward_with_hcu_quanted = lambda *_: None
     mlp = SimpleNamespace(
         linear_fc2=fc2,
         act_fn=torch.nn.GELU(approximate="tanh" if unsupported == "tanh" else "none"),

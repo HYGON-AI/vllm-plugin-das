@@ -87,13 +87,35 @@ def _batch(runtime, suffix, blocks=64, interleaved=True, device="meta", *,
     k, v = cache.transpose(-2, -3).unbind(int(interleaved))
     query = torch.empty(count + padding, 16, 256, dtype=torch.bfloat16, device=device)
     impl = SimpleNamespace(
-        supports_quant_query_input=False, scale=0.0625, alibi_slopes=None,
+        batch_invariant_enabled=False, supports_quant_query_input=False,
+        scale=0.0625, alibi_slopes=None,
         logits_soft_cap=0.0, sinks=None, sliding_window=(-1, -1),
         num_kv_heads=2, dcp_world_size=1, kv_cache_dtype="fp8_e5m2", vllm_flash_attn_version=2,
     )
     unit = torch.ones(1, device=device)
     layer = SimpleNamespace(_k_scale_float=1.0, _v_scale_float=1.0, _k_scale=unit, _v_scale=unit)
     return impl, layer, query, k, v, torch.empty_like(query), meta, [-1, -1]
+
+
+@pytest.mark.parametrize("lead,suffix,blocks,route", [
+    (0, 512, 64, "compact_8"), (1, 512, 64, "compact_8_fixed"),
+    (1, 17, 64, "grouped_4"), (0, 512, 32769, "compact_64bit"),
+    (1, 512, 32769, "stride_aware"),
+])
+def test_batch_invariance_keeps_native_prefill(runtime, monkeypatch, lead, suffix, blocks, route):
+    args = _batch(runtime, suffix, blocks, lead=lead)
+    compact = load_provider(monkeypatch, "attention.compact_prefill")
+    grouped = load_provider(monkeypatch, "attention.grouped_rows")
+    monkeypatch.setattr(compact, "compact", lambda *args: None)
+    monkeypatch.setattr(grouped, "grouped", lambda *args: None)
+    monkeypatch.setattr(runtime.utils, "_run_stride_aware_paged_attention", lambda p: None)
+
+    args[0].batch_invariant_enabled = True
+    assert not runtime.backend._gfx936_prefill(*args)
+    assert not runtime.routes
+    args[0].batch_invariant_enabled = False
+    assert runtime.backend._gfx936_prefill(*args)
+    assert runtime.routes == [route]
 
 
 @pytest.mark.parametrize("lead,suffix", [(1, 5), (2, 5), (2, 129), (2, 2049)])
@@ -198,6 +220,13 @@ def test_pack_only_falls_back_for_qualified_pure_prompt_misses(runtime, monkeypa
     launch()
     assert len(binary.call_args.args) == 20
     fallback.assert_called_once_with(*binary.call_args.args, num_warps=4)
+    # Large page offsets must never reach the binary, even on a cache hit.
+    binary.reset_mock()
+    binary.side_effect = None
+    fallback.reset_mock()
+    compact._pack_kv(p, None, None, ck, cq, 0, 8, 129, wide=True)
+    binary.assert_not_called()
+    fallback.assert_called_once()
 
 
 @pytest.mark.parametrize("live", [129, 4095])
@@ -356,9 +385,9 @@ def test_prefill_preserves_varlen_postprocessing(runtime, monkeypatch):
 
 @pytest.mark.parametrize("prompts", [1, 2])
 @pytest.mark.parametrize("interleaved,blocks,expected", [
-    (False, 65535, "compact_8"), (False, 65536, "stride_aware"),
-    (True, 32768, "compact_8"), (True, 32769, "stride_aware"),
-    (True, 65537, "stride_aware"),
+    (False, 65535, "compact_8"), (False, 65536, "compact_64bit"),
+    (True, 32768, "compact_8"), (True, 32769, "compact_64bit"),
+    (True, 65537, "compact_64bit"),
 ])
 def test_pure_prompt_checks_span_before_pack(
     runtime, monkeypatch, prompts, interleaved, blocks, expected,
@@ -369,8 +398,9 @@ def test_pure_prompt_checks_span_before_pack(
 
     def pack(params, lead, *rest):
         assert lead == 0
-        assert rest[-1][2] is None  # no native PA table for pure prefill
-        calls.append(("compact_8", params))
+        pages = rest[-1]
+        assert pages is None or pages[2] is None  # no PA table for pure prefill
+        calls.append(("compact_64bit" if pages is None else "compact_8", params))
 
     monkeypatch.setattr(compact, "compact", pack)
     monkeypatch.setattr(runtime.utils, "_run_stride_aware_paged_attention",
