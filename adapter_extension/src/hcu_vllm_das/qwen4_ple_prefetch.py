@@ -520,7 +520,7 @@ def install() -> bool:
         import vllm.compilation.cuda_graph as cg_mod
         from importlib import import_module
 
-        from .mamba_prefill_checkpoint import PLE_TARGET_MODULE
+        from .environment import PLE_TARGET_MODULE
 
         model_mod = import_module("..model", package=PLE_TARGET_MODULE)
         ple_mod = import_module(PLE_TARGET_MODULE)

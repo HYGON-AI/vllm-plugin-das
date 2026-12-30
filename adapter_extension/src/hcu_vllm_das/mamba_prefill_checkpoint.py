@@ -23,6 +23,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from .environment import (
+    PLE_TARGET_MODULE,
     mamba_prefill_checkpoint_backend,
     mamba_prefill_checkpoint_enabled,
 )
@@ -30,7 +31,6 @@ from .environment import (
 logger = logging.getLogger(__name__)
 
 GDN_TARGET_MODULE = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
-PLE_TARGET_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
 GDN_CHECKPOINT_ALIGNMENT = 64
 _MARKER = "_hcu_prefill_checkpoint_applied"
 _ACTIVE_GDN: ContextVar[GDNCheckpointContext | None] = ContextVar(

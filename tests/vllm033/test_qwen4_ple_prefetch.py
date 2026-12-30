@@ -161,7 +161,7 @@ def test_gpu_prefetch_and_finalize_matches_sync(monkeypatch: pytest.MonkeyPatch)
 
     from importlib import import_module
 
-    from hcu_vllm_das.mamba_prefill_checkpoint import PLE_TARGET_MODULE
+    from hcu_vllm_das.environment import PLE_TARGET_MODULE
 
     ple_mod = import_module(PLE_TARGET_MODULE)
 
