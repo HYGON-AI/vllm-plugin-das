@@ -209,8 +209,8 @@ setup(
             "csrc/*.cpp",
         ],
         "vllm_hcu.gfx936_fusions": [
-            "assets/manifest.json", "assets/kernels/*.hsaco", "assets/launchers/*.so",
-            "assets/*.so", "policy/*.json",
+            "assets/manifest.json", "assets/gfx936-triton.tgz",
+            "assets/gfx936_layernorm.so", "policy/*.json",
         ],
     },
     ext_modules=ext_modules,

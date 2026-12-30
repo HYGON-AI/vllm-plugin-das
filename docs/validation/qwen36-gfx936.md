@@ -17,12 +17,19 @@ policy, model hooks or kernel packages. The custom-op master switch is
 
 ## Packaged Triton assets
 
-The wheel includes the gfx936 code objects and CPython launchers as individual
-ELF files. `vllm_hcu/gfx936_fusions/assets/manifest.json` lists their SHA-256
-digests, shared compiler defaults and per-kernel metadata. Identical code
-objects share a file. The loader verifies the files locally before updating
-Triton's cache. A missing or damaged asset disables the packaged fusions
-before any callbacks are installed.
+The wheel ships `vllm_hcu/gfx936_fusions/assets/gfx936-triton.tgz` alongside
+`manifest.json` and the separate LayerNorm library. The archive contains the
+88 distinct code objects and 10 CPython launchers from commit `1579bd6`.
+The manifest lists their SHA-256 digests and metadata for 98 kernel
+specializations. Review the archive contents, provenance and licenses when
+updating the binaries. The CI archive check only inspects the header.
+
+Use a single gzip stream with a USTAR archive of regular files named
+`kernels/<sha256>.hsaco` and `launchers/<sha256>.so`. Both the compressed
+and uncompressed archive must fit within 2 MiB. The offline loader checks
+the exact file set and every digest in memory before updating Triton's
+cache. Invalid packages skip fusion registration. The bootstrap tests
+verify the installed cache against the manifest without running the binaries.
 
 ## Device checks
 

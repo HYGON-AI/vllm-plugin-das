@@ -2,11 +2,13 @@
 """Process-level contracts shared by standalone and combined fusion packages."""
 
 import base64
+import gzip
 import hashlib
+import io
 import json
 import os
-import shutil
 import sys
+import tarfile
 from concurrent.futures import ThreadPoolExecutor
 from importlib.machinery import ModuleSpec
 from pathlib import Path
@@ -18,6 +20,7 @@ import vllm_hcu
 from vllm_hcu.patch import import_coordinator, runtime_state
 
 _LAUNCHER = "__triton_launcher.cpython-312-x86_64-linux-gnu.so"
+_ARCHIVE = "gfx936-triton.tgz"
 
 
 @pytest.mark.parametrize(("master", "feature"), [("0", "1"), ("1", "0")])
@@ -124,28 +127,82 @@ def test_file_fingerprint_and_model_guard(tmp_path):
         policy.verify([module])
 
 
+def _bundle(members, failure):
+    if failure == "duplicate":
+        members.insert(1, members[0])
+    elif failure == "extra":
+        members.append(("extra", members[0][1]))
+    elif failure == "traversal":
+        members.insert(0, ("../outside", members[0][1]))
+
+    stream = io.BytesIO()
+    fmt = tarfile.GNU_FORMAT if failure == "gnu" else tarfile.USTAR_FORMAT
+    with tarfile.open(fileobj=stream, mode="w", format=fmt) as archive:
+        for name, data in members:
+            group = name.partition("/")[0]
+            if failure == f"missing_{group}":
+                continue
+            if failure == f"corrupt_{group}":
+                data += b"corrupt"
+            info = tarfile.TarInfo(name)
+            if failure == "pax":
+                info.type = tarfile.XHDTYPE
+            elif failure == "symlink" and group == "launchers":
+                info.type = tarfile.SYMTYPE
+                info.linkname = "../outside"
+                data = b""
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+        end = archive.offset
+    raw = bytearray(stream.getvalue())
+    if failure == "padding":
+        raw[end - 1] = 1
+    elif failure == "truncated_tar":
+        raw = raw[:end]
+    elif failure == "oversized":
+        raw += bytes(2 * 1024 * 1024)
+    compressed = bytearray(gzip.compress(raw))
+    if failure == "truncated_gzip":
+        return compressed[:-1]
+    if failure == "concatenated_gzip":
+        return compressed * 2
+    if failure == "bad_crc":
+        compressed[-8] ^= 1
+    return compressed
+
+
 @pytest.fixture
-def package(monkeypatch, tmp_path):
+def package(monkeypatch, tmp_path, request):
     from vllm_hcu.gfx936_fusions import aot
 
     # A minimal copy keeps damage local and tests the actual shipped metadata.
     manifest = json.loads((aot._ASSETS / "manifest.json").read_bytes())
     kernel = manifest["kernels"][0]
     key, launcher = next(iter(manifest["launchers"].items()))
-    root = tmp_path / "assets"
-    for path in (Path("kernels") / f"{kernel['sha256']}.hsaco",
-                 Path("launchers") / f"{launcher}.so"):
-        (root / path).parent.mkdir(parents=True)
-        shutil.copyfile(aot._ASSETS / path, root / path)
+    names = (f"kernels/{kernel['sha256']}.hsaco", f"launchers/{launcher}.so")
+    with tarfile.open(aot._ASSETS / _ARCHIVE, "r:gz") as source:
+        members = [(name, source.extractfile(name).read()) for name in names]
     manifest.update(kernels=[kernel], launchers={key: launcher})
-    (root / "manifest.json").write_text(json.dumps(manifest))
+    root = tmp_path / "assets"
+    root.mkdir()
+    failure = getattr(request, "param", None)
+    for group, name, data in (
+        ("manifest", "manifest.json", json.dumps(manifest).encode()),
+        ("archive", _ARCHIVE, _bundle(members, failure)),
+    ):
+        if failure != f"missing_{group}":
+            (root / name).write_bytes(b"corrupt" if failure == f"corrupt_{group}" else data)
     monkeypatch.setattr(aot, "_ASSETS", root)
     return manifest
 
 
-@pytest.mark.parametrize("group", ["manifest", "kernels", "launchers"])
-@pytest.mark.parametrize("missing", [True, False])
-def test_invalid_package_skips_before_publication(monkeypatch, tmp_path, package, group, missing):
+@pytest.mark.parametrize("package", [
+    "missing_manifest", "corrupt_manifest", "missing_archive", "corrupt_archive",
+    "missing_kernels", "corrupt_kernels", "missing_launchers", "corrupt_launchers",
+    "duplicate", "extra", "traversal", "symlink", "pax", "truncated_tar",
+    "truncated_gzip", "concatenated_gzip", "bad_crc", "oversized", "gnu", "padding",
+], indirect=True)
+def test_invalid_package_skips_before_publication(monkeypatch, tmp_path, package):
     from vllm_hcu import gfx936_fusions as gfx
     from vllm_hcu.gfx936_fusions import aot
 
@@ -156,16 +213,11 @@ def test_invalid_package_skips_before_publication(monkeypatch, tmp_path, package
     monkeypatch.setattr(aot, "_binaries", {})
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
-    path = (aot._ASSETS / "manifest.json" if group == "manifest"
-            else next((aot._ASSETS / group).iterdir()))
-    if missing:
-        path.unlink()
-    else:
-        path.write_bytes(b"\x7fELFcorrupt")
     gfx.activate()
     assert registry.get("gfx936_fusions.bootstrap").status is runtime_state.PatchStatus.SKIPPED
     assert not aot._binaries and "TRITON_CACHE_DIR" not in os.environ
-    assert not list((tmp_path / "vllm-hcu").rglob("*.hsaco"))
+    assert not any(p.is_file() for p in (tmp_path / "vllm-hcu").rglob("*"))
+    assert not (tmp_path / "outside").exists()
 
 
 @pytest.mark.parametrize("field", ["name", "hash", "sha256", "launcher", "duplicate", "empty"])

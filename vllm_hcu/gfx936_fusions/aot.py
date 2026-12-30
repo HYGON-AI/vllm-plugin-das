@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+from collections import defaultdict
 import fcntl
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
@@ -11,10 +12,13 @@ import json
 import os
 from pathlib import Path
 import re
+import tarfile
 import tempfile
+import zlib
 
 
 _ASSETS = Path(__file__).resolve().with_name("assets")
+_ARCHIVE_LIMIT = 2 * 1024 * 1024  # The uncompressed Triton bundle is under 1 MiB.
 _LAUNCHER = "__triton_launcher.cpython-312-x86_64-linux-gnu.so"
 _TRITON_VERSION = "3.6.0+dtk2610.torch2110.2611131915.g5b2482"
 _binaries: dict[str, Path] = {}
@@ -67,14 +71,45 @@ def unavailable_reason() -> str | None:
     return None
 
 
-def _asset(group: str, digest: str, suffix: str) -> bytes:
-    if not re.fullmatch(r"[0-9a-f]{64}", digest):
-        raise BinaryUnavailable("Invalid gfx936 asset digest")
-    path = _ASSETS / group / f"{digest}{suffix}"
-    data = path.read_bytes()
-    if not data.startswith(b"\x7fELF") or hashlib.sha256(data).hexdigest() != digest:
-        raise BinaryUnavailable(f"Invalid gfx936 binary: {path.name}")
-    return data
+def _read_assets(targets: dict[str, list[Path]]) -> dict[Path, bytes]:
+    """Read one bounded gzip stream. Only the manifest selects cache paths."""
+    with (_ASSETS / "gfx936-triton.tgz").open("rb") as source:
+        compressed = source.read(_ARCHIVE_LIMIT + 1)
+    decoder = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
+    raw = decoder.decompress(compressed, _ARCHIVE_LIMIT + 1)
+    if (len(compressed) > _ARCHIVE_LIMIT or len(raw) > _ARCHIVE_LIMIT
+            or not decoder.eof or decoder.unused_data):
+        raise BinaryUnavailable("Invalid or oversized gfx936 archive")
+
+    # Parse one regular USTAR record per distinct ELF. Reject extension headers
+    # before a general-purpose tar reader can follow links or expand metadata.
+    files = {}
+    block = tarfile.BLOCKSIZE
+    offset = 0
+    while targets:
+        header = raw[offset:offset + block]
+        if not header.startswith(tarfile.POSIX_MAGIC, 257):
+            raise BinaryUnavailable("Expected a gfx936 USTAR header")
+        member = tarfile.TarInfo.frombuf(header, "ascii", "strict")
+        offset += block
+        paths = targets.pop(member.name, None)
+        if (not paths or member.type != tarfile.REGTYPE
+                or not 0 < member.size <= len(raw) - offset):
+            raise BinaryUnavailable("Unexpected or invalid gfx936 archive member")
+        end = offset + member.size
+        data = raw[offset:end]
+        offset = end + (-member.size % block)
+        if any(raw[end:offset]):
+            raise BinaryUnavailable("Invalid gfx936 archive padding")
+        digest = hashlib.sha256(data).hexdigest()
+        if not data.startswith(b"\x7fELF") or member.name not in (
+            f"kernels/{digest}.hsaco", f"launchers/{digest}.so"
+        ):
+            raise BinaryUnavailable("Invalid gfx936 binary")
+        files.update(dict.fromkeys(paths, data))
+    if len(raw) % block or len(raw) - offset < 2 * block or any(raw[offset:]):
+        raise BinaryUnavailable("Incomplete or trailing gfx936 archive data")
+    return files
 
 
 def _install_assets(cache: Path) -> dict[str, Path]:
@@ -83,6 +118,7 @@ def _install_assets(cache: Path) -> dict[str, Path]:
     release = cache / f".gfx936-fusions-{hashlib.sha256(raw).hexdigest()}"
     index = {}
     files = {}
+    targets = defaultdict(list)
     try:
         manifest = json.loads(raw)
         for entry in manifest["kernels"]:
@@ -96,14 +132,17 @@ def _install_assets(cache: Path) -> dict[str, Path]:
             if key in index:
                 raise BinaryUnavailable(f"Duplicate gfx936 binary cache key {key}")
             folder = index[key] = release / key
-            files[folder / f"{name}.hsaco"] = _asset("kernels", entry["sha256"], ".hsaco")
+            targets[f"kernels/{entry['sha256']}.hsaco"].append(folder / f"{name}.hsaco")
             files[folder / f"{name}.json"] = json.dumps(metadata).encode()
         for key, digest in manifest["launchers"].items():
             if not re.fullmatch(r"[A-Z2-7]{52}", key):
                 raise BinaryUnavailable("Invalid gfx936 launcher cache key")
-            files[cache / key / _LAUNCHER] = _asset("launchers", digest, ".so")
+            targets[f"launchers/{digest}.so"].append(cache / key / _LAUNCHER)
         if not index or not manifest["launchers"]:
             raise BinaryUnavailable("Incomplete gfx936 manifest")
+        files.update(_read_assets(targets))
+    except (tarfile.TarError, zlib.error, EOFError) as error:
+        raise BinaryUnavailable("Malformed gfx936 archive") from error
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         raise BinaryUnavailable("Malformed gfx936 manifest") from error
 
