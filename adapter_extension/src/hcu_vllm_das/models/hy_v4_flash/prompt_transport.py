@@ -59,6 +59,15 @@ class _PromptRequest(NewRequestData):
 
 
 class _CompactPrompts:
+    def _get_local_prefix_cache_hit(self, request, max_cache_hit_length=None):
+        if request.kv_transfer_params and request.kv_transfer_params.get("do_remote_prefill"):
+            from .mooncake_prefix import remote_prefix_hit
+
+            hit = remote_prefix_hit(self, request, max_cache_hit_length)
+            if hit is not None:
+                return hit
+        return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+
     def schedule(self, *args, **kwargs):
         output = super().schedule(*args, **kwargs)
         for i, request in enumerate(output.scheduled_new_reqs):
