@@ -187,3 +187,17 @@ python3 -B "$TOOLS/stage_ep8_shared.py"
 ```
 
 需要前文的 mls94、EP8 本地适配文件 flash_dp_metadata.py 及相同的试验目录结构。gosm94.sh 在新目录下只为 EP8 试验选择共享内存同步，保留原生工作进程的图捕获和掩码处理。确认 0 至 7 号 rank 均记录 DP8_LOCAL_SUM_READY，未生效的结果不能计入优化组。若初始化协商失败，所有进程沿用原始通信。运行期间异常需重启整个进程组。CPU 对照只计 64 次操作的均摊耗时，服务收益另用 pdbench 评价。
+
+### 运行时开关核对和长输入试验
+
+`gosm94.sh` 传入两个 DP 开关，适配层还检查 `VLLM_HCU_USE_CUSTOM_OPS`。默认关闭时两项 DP 设置可能完全不生效。此时只记录 V94 对照数据。检查 8 个 rank 的就绪记录后才能标注共享内存生效。以下命令在已有 sm94 的实验目录下执行，每次生成一个独立的启动脚本，保留未修改的对照。
+
+```bash
+python3 -B "$TOOLS/stage_shared_long.py" --bucket 1m
+python3 -B "$TOOLS/stage_shared_long.py" --bucket 256k --master
+python3 -B "$TOOLS/stage_shared_long.py" --bucket 1m --master
+```
+
+脚本分别生成 `gosm94long.sh`、`gosm94ops.sh`、`gosm94longops.sh`。主开关作用于整个进程，可能同时改变其他算子，单凭两个版本的差值不能归因为 CPU 同步。两档使用 5 个草稿，合成平均接受长度分别为 4.4575 和 4.042。长输入设置 `--max-model-len 327680`。各档使用对应的客户端数据、独立编译目录和独立端口。
+
+TP4 对照可运行 `python3 -B "$TOOLS/stage_wide_ar.py" "$PWD" lw304`。该扩展只重选超过 192 行的已测规约。需要本机完整重放 40 组形状，每组两个实现各 9 个计时样本，分别验证数值和计时。候选的 BF16 求和顺序可能与 RCCL 不同，需另做模型精度验收。
