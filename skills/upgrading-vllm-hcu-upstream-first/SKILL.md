@@ -686,8 +686,13 @@ matrix scoped to its release. For a missing device run, check the default
 branch for the trusted `pull_request_target` workflow and verify the approved
 image digest and PR authorization. Report missing runs separately from skips.
 
-Check the PR source workflow on the submitted commit. It runs the selector,
-upgrade helper and source suites on a hosted CPU runner. Record the authorized
+Check both PR jobs on the submitted commit. The hosted `static-and-select`
+job compiles changed Python, checks test registration, runs CI and upgrade
+contracts and exercises the layer split controller on CPU. The parallel
+`source` job checks the upstream tree, wheel and proxy. Inspect the selection
+artifact for the actual PR diff. Counts of registered selectors, selected jobs
+and passing tests measure different things. Check required model paths before
+claiming coverage of optional inputs. Record the authorized
 device workflow independently, including when it has no run on a new branch.
 
 Use a Linux checkout or extract a git archive on Linux before testing. Verify

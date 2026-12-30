@@ -16,6 +16,20 @@ EXPECTED = {'v036-source-contract', 'v036-device-gfx936', 'v036-device-gfx938'}
 
 
 class SelectionTests(unittest.TestCase):
+    def test_registration_rejects_unmapped_missing_and_duplicate_tests(self):
+        from verify_v036_registration import verify
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = 'tests/vllm036/nested/test_new.py'
+            (root / name).parent.mkdir(parents=True)
+            (root / name).touch()
+            verify(root, {'device': [name], 'device-gfx938': [name]})
+            for tiers in ({}, {'portable': []}, {'device': [name, name]},
+                          {'source': [name, 'missing.py']},
+                          {'qualify-gfx936': [name + '::test_one']}):
+                with self.subTest(tiers=tiers), self.assertRaises(ValueError):
+                    verify(root, tiers)
+
     def ids(self, paths, **kwargs):
         result = select_jobs(paths, **kwargs)
         self.assertEqual({j['id'] for j in result['jobs']}, EXPECTED)
