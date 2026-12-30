@@ -42,3 +42,30 @@ bash god8verified.sh d8v256 "${opts[@]}" --start
 EP8 逐层做真实权重的固定输入对照。八个 rank 取最大相对误差和最差余弦，沿用本地内核的 0.01、0.99995 阈值，超限层保留 DeepEP。已通过的层再核对等价映射与 split64 路径。设备错误、映射不等价、图内首次校验均中止。每个 rank 应有 41 条 QUALIFIED_EP8 记录，检查后端选择是否与其他 rank 一致。当前为恒等专家映射。
 
 实测要披露合成接受率、每档请求数、两轮结果、单卡分母、缓存命中率和抢占次数。探索时同时运行的实例及单档扫描只能作内部结果。正式对照需按测试指南完成独占运行、连续时延达标档位和清单自检。精度须保留未验证说明。
+
+## 对齐 EP8 数值参照和 TP4 小消息通信
+
+该组实验使用 256K 合成接受率 69.15%。先在原有工作目录生成 god8verified.sh 和 tp_q256，分别对应前述 EP8 步骤和 stage_reference_rates.py 的 tp 分支。下列命令只生成独立脚本并做预检，使用新的目录名。每次启动前确认设备、端口、容器和源文件哈希均符合现场部署。
+
+```bash
+python3 -B "$TOOLS/stage_decode_variants.py" . native
+python3 -B "$TOOLS/stage_decode_variants.py" . tp --drafts 5
+python3 -B "$TOOLS/stage_decode_variants.py" . tp --drafts 7
+bash god8native30.sh valid_native --tp 1 --dp 8 --ep --dp8-engram --devices 8,9,10,11,12,13,14,15 --port 33640 --budget 128 --seqs 8 --stripe-new --draft-sample greedy --drafts 5
+opts4=(--tp 4 --dp 1 --budget 512 --fraction 0.84 --draft-sample greedy --seqs 8)
+bash goar6q.sh valid_ar6 "${opts4[@]}" --devices 0,1,2,3 --port 33650 --drafts 5
+bash gok7q.sh valid_k7 "${opts4[@]}" --devices 4,5,6,7 --port 33660 --drafts 7
+```
+
+通过预检后换用新实验编号并追加 --start。分别配对 epq256_replay_big.py、ar6q_replay_big.py、k7q_replay_big.py。主测试使用原客户端及两轮计时，记录同一容器镜像、真实卡数和已预填数据指纹。
+
+* EP8 启用 native LL 优化，对齐激活和量化参照。保留逐层精度检查与 DeepEP 回退。8 个 rank 应各自核实 41 层的后端选择及映射、分片校验。
+* TP4 每轮 5 个草稿加 1 个待验证 token。结合四卡图回放的消息尺寸，给 M 为 6、18、36 的 1536 和 3072 列激活加入 AITER AllReduce。检查每个 rank 的 captured AITER AR 日志。通信重排可能引入 BF16 舍入差异，单算子误差通过仍需模型精度验证。
+* TP4 每轮 7 个草稿的对照使用相同的合成接受率和 5.8405 的平均接受长度。它与固定 5 草稿的结果分开列报。比较时检查每轮实际接受长度，另测真实采样。不要将合成数据直接作为线上数据。
+* 初始 TP4 和本次 TP4 的最大上下文及并发上限不同。需要归因时在同样的 262144 长度、8 个序列和设备上做单变量测试。
+
+汇总时将每个含 audit.json、trial.json 和 timed/d_only 的实验目录作为参数传给 decode_summary.py。检查未通过的记录只用于排查。独占验收必须按完整客户端协议重新运行。
+
+```bash
+python3 -B "$TOOLS/decode_summary.py" results.md t4ref6_256k_1 t4ref7_256k_1 d8native30_256k_1
+```
