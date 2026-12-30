@@ -202,3 +202,146 @@ def test_corrected_logits_feed_greedy_confidence_and_sampling_cache(monkeypatch)
     monkeypatch.setattr(dfly_speculator, "gumbel_sample", sample)
     draft._sample_step(2, h, logits=logits, low=h)
     torch.testing.assert_close(draft.draft_logits[:, 2], logits)
+
+
+@pytest.mark.parametrize("shards", [2, 3, 4])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("batch", [1, 5, 24])
+def test_shard_argmax_matches_concatenated_corrected_logits(
+    monkeypatch, shards, dtype, batch
+):
+    rng = torch.Generator().manual_seed(45)
+    buf = torch.randn(batch, shards, 521, generator=rng, dtype=dtype)
+    # Equal maxima both within one partition and across partitions.
+    buf[0, :, 504:506] = 10
+    if batch > 1:
+        buf[1, -1, -1] = 12
+    for rank in range(shards):
+        def gather(x, dim):
+            assert dim == -1
+            torch.testing.assert_close(x, buf[:, rank], rtol=0, atol=0)
+            return buf.flatten(1)
+        monkeypatch.setattr(dfly_speculator, "tensor_model_parallel_all_gather", gather)
+        ids = dfly_speculator._global_argmax(buf[:, rank], graph_query=False)
+        assert ids.dtype == torch.int64
+        assert torch.equal(ids, buf.flatten(1).argmax(-1))
+
+
+@pytest.mark.hcu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="device required")
+@pytest.mark.parametrize("width", [4096, 5121, 60416])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_graph_argmax_matches_flat_vocabulary(monkeypatch, width, dtype):
+    from hcu_vllm_das.models.hy_v4_flash.dfly_argmax import greedy_ids
+
+    # Build each rank's candidate payload using the production reducer.
+    logits = torch.randn((3, 6, width), device="cuda", dtype=dtype)
+    logits[:, 0] = 0
+    logits[2, 1, -1] = 100
+    logits[:, 2] = -float("inf")
+    logits[1:, 3, -3] = float("nan")
+    logits[0, 4, 3] = float("inf")
+    logits[2, 4, 1] = float("nan")
+    logits[:, 5, [9, -1]] = 200
+    payloads = []
+
+    def save(x, dim):
+        assert dim == 0
+        payloads.append(x)
+        return x
+
+    for part in logits:
+        assert torch.equal(greedy_ids(part, save), part.argmax(-1))
+
+    def gather(x, dim):
+        assert dim == 0
+        torch.testing.assert_close(x, payloads[1], equal_nan=True)
+        return torch.cat(payloads, dim=0)
+
+    monkeypatch.setattr(dfly_speculator, "tensor_model_parallel_all_gather", gather)
+    ids = dfly_speculator._global_argmax(logits[1], graph_query=True)
+    assert torch.equal(ids, logits.transpose(0, 1).flatten(1).argmax(-1))
+
+
+def _draft_shards():
+    return NS(
+        lm_head=NS(tp_size=3, num_embeddings_per_partition=12, num_embeddings=36,
+                   org_vocab_size=36),
+        model=NS(logit_correction=NS(out_proj=NS(
+            tp_size=3, output_size_per_partition=12, gather_output=True,
+        )), query_width=2, sample_from_anchor=True),
+        logits_processor=NS(org_vocab_size=36, logits_as_input=False),
+    )
+
+
+def test_shard_admission_preserves_full_logits():
+    for attribute, value in [
+        ("num_embeddings_per_partition", 13), ("org_vocab_size", 35),
+        ("num_embeddings", 35), ("tp_size", 1),
+    ]:
+        model = _draft_shards()
+        setattr(model.lm_head, attribute, value)
+        assert not dfly_speculator._can_shard_correction(model)
+    model = _draft_shards()
+    assert dfly_speculator._can_shard_correction(model)
+    full = dfly_speculator.HYV4DFlyQueryModel(
+        model, torch.empty(3, 2), lambda: None, greedy_only=False,
+    )
+    assert not full.sharded and model.model.logit_correction.out_proj.gather_output
+    model.model.logit_correction.out_proj.tp_size = 2
+    assert not dfly_speculator._can_shard_correction(model)
+    model.model.logit_correction = None
+    assert not dfly_speculator._can_shard_correction(model)
+
+
+def test_greedy_correction_uses_previous_global_id(monkeypatch):
+    draft = _draft_shards()
+    history = []
+    class Correction:
+        out_proj = draft.model.logit_correction.out_proj
+
+        def __call__(self, base, hidden, previous, slot, inplace):
+            assert not self.out_proj.gather_output and inplace
+            history.append(previous[:, 0].tolist())
+            # Local winner changes after applying the correction.
+            base[:, 7] += 10
+            return base, hidden
+
+    def project(head, states, *, skip_gather):
+        assert head is draft.lm_head and skip_gather and len(states) == 4
+        return torch.zeros(4, 12)
+
+    # Rank 1 wins step 0, its token is the input to step 1. Rank 0 wins
+    # the following tie and the inactive row must never be published.
+    def gather(local, dim):
+        assert dim == -1 and (local.argmax(-1) == 7).all()
+        other = local.clone()
+        if len(history) == 1:
+            other[:, 4] = 11
+        return torch.cat((local, other, local), dim=-1)
+
+    monkeypatch.setattr(dfly_speculator, "tensor_model_parallel_all_gather", gather)
+    class Draft(nn.Module):
+        model = draft.model
+        lm_head = draft.lm_head
+        model.logit_correction = Correction()
+        model.mtp_fusion = lambda x, y: x
+
+        def embed_input_ids(self, ids):
+            return ids[:, None].float()
+
+        def forward(self, *, input_ids, positions, inputs_embeds):
+            return inputs_embeds
+
+    project.org_vocab_size = 36
+    project.logits_as_input = False
+    model = Draft()
+    model.logits_processor = project
+    out = torch.full((3, 2), -99, dtype=torch.long)
+    query = dfly_speculator.HYV4DFlyQueryModel(
+        model, out, lambda: None, greedy_only=True,
+    )
+    query(torch.tensor([5, 0, 8, 0]), torch.arange(4), torch.ones(2, 1),
+          torch.tensor([True, False]))
+    assert history == [[5, 8], [16, 16]]
+    assert out.tolist() == [[16, 7], [-1, -1], [-99, -99]]
