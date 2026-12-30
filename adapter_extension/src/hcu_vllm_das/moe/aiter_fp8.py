@@ -151,7 +151,7 @@ def shared_config(problem, *, use_shuffle=True, profiles=(), solution_type=None,
     _validate_problem(problem, use_shuffle)
     return shared_plan(
         _vendor().get_aiter_moe_config, _resolve_fp8, problem, use_shuffle,
-        tuple(profiles), solution_type, device=device,
+        tuple(profiles), solution_type, device=device, family="fp8",
     )
 
 

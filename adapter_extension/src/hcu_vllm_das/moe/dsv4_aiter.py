@@ -68,7 +68,7 @@ class V4AiterTP8Method(SlimQuantMethodBase):
     def _plan(self, tokens):
         api = self._api
         return shared_plan(api.config, _w4a8_config, tokens, 32, 2048, 4096, 6,
-                           api.w4a8, api.moe_c)
+                           api.w4a8, api.moe_c, family="w4a8")
 
     def process_weights_after_loading(self, layer):
         weights = self._weights

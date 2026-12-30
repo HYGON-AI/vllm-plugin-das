@@ -1146,7 +1146,7 @@ contract to ASM, Triton, EP or other quantization formats without evidence.
 Route v0.36 W4A8, W8A8 INT8 and channel FP8 lookups through
 `moe/aiter_plans.py`. Use the quantization resolver to validate layouts and
 the native query form only for consumers requiring the vendor dict ABI.
-Do not add a selection cache to a model. The shared bounded cache separates
+Do not add a selection cache to a model. Each quantization family has its own bounded LRU. Cache keys separate
 process, device, provider, resolver, shape (including M), dtype and policy.
 Keep graph fingerprints current when changing the common resolver.
 For EP, ASM, Triton, W4A8 and FP8, key selection by live M. Keep automatic
@@ -1154,6 +1154,10 @@ and explicit policy entries independent. Count vendor queries across layers
 and separate cold lookup, warm hits and eviction from synchronized eager and
 graph timings. Include an unseen M such as 17. For qualified resident W8A8
 MOE_C, require one intact batch and no new provider query on that input.
+Test alternating formats at 256 and 257 shapes per format for two rounds.
+Verify eviction within one full family leaves other families warm. INT8
+retains immutable scalar metadata only. Verify fresh native dicts, mutations
+by another layer and collection of additional vendor tensor attributes.
 Keep routing tensors, weights, execution errors and graph state out of caches.
 Keep numerical safety guards until changed-input replay and reference
 comparisons pass on the affected configuration.

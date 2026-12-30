@@ -104,7 +104,7 @@ def _resolve(tokens):
 def _shared_bf16(tokens):
     from aiter import moe as vendor
 
-    return aiter_plans.shared_plan(vendor.get_aiter_moe_config, _query_bf16, tokens)
+    return aiter_plans.shared_plan(vendor.get_aiter_moe_config, _query_bf16, tokens, family="fp8")
 
 
 def _query_bf16(query, tokens):

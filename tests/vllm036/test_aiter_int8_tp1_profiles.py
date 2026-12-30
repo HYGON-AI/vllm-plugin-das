@@ -226,4 +226,9 @@ def test_automatic_tp1_borrows_only_after_real_miss(monkeypatch, local):
         assert result == "fallback" and fallback and not native
     else:
         assert result == "native" and not fallback
-        assert native[0]["moe_config"] is (donor if local == "miss" else plan)
+        selected = native[0]["moe_config"]
+        if local == "miss":
+            assert selected is donor
+        else:
+            assert selected is not plan
+            assert all(getattr(selected, key) == value for key, value in vars(plan).items())

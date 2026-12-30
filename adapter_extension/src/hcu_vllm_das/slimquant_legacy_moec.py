@@ -91,7 +91,7 @@ class LegacyMoeC:
         if not 1 <= tokens <= 16384:
             raise ValueError("SlimQuant legacy MOE_C qualifies 1..16384 tokens")
         return shared_plan(
-            self._get_config, _legacy_config, tokens, self._quant_type, self._solution_type,
+            self._get_config, _legacy_config, tokens, self._quant_type, self._solution_type, family="w4a8",
         )
 
     def __call__(self, inputs, routes, ids):

@@ -11,7 +11,7 @@ from typing import Any
 def _flat_config(vendor):
     values = getattr(vendor, "config", None)
     return isinstance(values, dict) and all(
-        isinstance(k, str) and type(v) in (str, int, float, bool, type(None))
+        type(k) is str and type(v) in (str, int, float, bool, type(None))
         for k, v in values.items()
     )
 
@@ -30,22 +30,40 @@ class _Unshareable(Exception):
     """Return an unfamiliar vendor layout without placing it in the LRU."""
 
 
-@lru_cache(maxsize=512)
-def _cached_plan(pid, device, query, resolve, *args, **kwargs):
-    # Only module-level resolvers and immutable query arguments belong here.
-    # Never retain an expert, its tensors or its per-layer PreparedWeights.
+@dataclass(frozen=True, slots=True)
+class _NativeConfig:
+    """Keep only the six native ABI fields, never the vendor object."""
+
+    quant_type: Any
+    solution_type: Any
+    dtype: Any
+    need_shuffle: bool
+    need_shuffle_scale: bool
+    _values: MappingProxyType
+
+    @property
+    def config(self):
+        # AITER's INT8 consumers require a dict. Isolate even in-place writes
+        # from subsequent calls and from the resident TP layout.
+        return self._values.copy()
+
+
+def _lookup(pid, device, query, resolve, *args, **kwargs):
     if resolve is None:
-        # Raw INT8 consumers check native dicts and distinguish a vendor miss
-        # from a layout rejection. Preserve that ABI and the original plan.
         result = query(*args, **kwargs)
         found, vendor = result
         if not found:
-            # Some releases return an empty config object on a miss.
-            # The fallback needs only the status, never the placeholder.
             return False, None
-        if _flat_config(vendor):
-            return result
-        raise _Unshareable(result)
+        if not _flat_config(vendor):
+            raise _Unshareable(result)
+        import torch
+
+        fields = (getattr(vendor, "quant_type", None), getattr(vendor, "solution_type", None),
+                  getattr(vendor, "dtype", None), getattr(vendor, "need_shuffle", None),
+                  getattr(vendor, "need_shuffle_scale", None))
+        if any(type(v) not in (str, int, bool, torch.dtype, type(None)) for v in fields):
+            raise _Unshareable(result)
+        return True, _NativeConfig(*fields, MappingProxyType(dict(vendor.config)))
 
     plan = resolve(query, *args)
     vendor = getattr(plan, "vendor_config", plan)
@@ -58,7 +76,12 @@ def _cached_plan(pid, device, query, resolve, *args, **kwargs):
     return replace(plan, vendor_config=frozen) if vendor is not plan else frozen
 
 
-def shared_plan(query, resolve, *args, device=None, **kwargs):
+# Independent eviction domains prevent one quantization's prefill shapes
+# from evicting every decode plan of another in a mixed checkpoint.
+_CACHES = {family: lru_cache(maxsize=512)(_lookup) for family in ("int8", "w4a8", "fp8")}
+
+
+def shared_plan(query, resolve, *args, device=None, family="int8", **kwargs):
     """Share selection metadata, never weights or outputs. None keeps the native ABI."""
     import torch
 
@@ -66,9 +89,11 @@ def shared_plan(query, resolve, *args, device=None, **kwargs):
         device = device.index
     if device is None and torch.cuda.is_initialized():
         device = torch.cuda.current_device()
+    if (resolve is None) != (family == "int8"):
+        raise ValueError("Choose the AITER plan family matching the resolver")
     if resolve is not None and kwargs:
         raise TypeError("Resolved AITER plans require positional policy arguments")
     try:
-        return _cached_plan(os.getpid(), device, query, resolve, *args, **kwargs)
+        return _CACHES[family](os.getpid(), device, query, resolve, *args, **kwargs)
     except _Unshareable as exc:
         return exc.args[0]

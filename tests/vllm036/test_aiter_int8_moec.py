@@ -64,7 +64,10 @@ def test_mixed_grid_stays_raw_and_reuses_vendor_plan(solution):
 
     layout = candidate._select(1, 0, query, (1, 16, 128), GEOMETRY, "bf16", "w8a8", "moe_c")
     assert layout.solution is None
-    assert layout.raw(16) == (True, raw)
+    found, selected = layout.raw(16)
+    assert found and selected is not raw
+    assert all(getattr(selected, key) == value for key, value in vars(raw).items())
+    assert layout.raw(16)[1] is selected
     assert layout.raw(1) == (False, None)
     assert queried == [1, 16]
 
@@ -164,7 +167,7 @@ def test_unsampled_tp1_prefill_keeps_packed_weights(resident, capture, outcome):
         if m == 17 and outcome == "raw":
             return True, _plan(torch.bfloat16, solution_type="triton", need_shuffle=False)
         found, plan = original(m, *args, **kw)
-        plan.rows = m
+        plan.config["MODE"] = 10000000 + m
         return found, plan
 
     c.vendor.get_aiter_moe_config = query
@@ -183,7 +186,8 @@ def test_unsampled_tp1_prefill_keeps_packed_weights(resident, capture, outcome):
         end = start + len(hidden)
         launches.append(len(hidden))
         assert a is w1 and b is w2 and kw["use_weight_shuffle"]
-        assert kw["moe_config"].rows == 1
+        assert kw["moe_config"] is route.packed_plan
+        assert kw["moe_config"].config["MODE"] == 10000001
         assert kw["w1_scale"] is scales.w1_scale and kw["w2_scale"] is scales.w2_scale
         assert torch.equal(indices, ids[start:end].int())
         assert torch.equal(scores, weights[start:end])
@@ -237,7 +241,8 @@ def test_raw_triton_selected_by_vendor_executes_once_without_requery(resident, f
         tp_layout=route,
     )
     assert calls == [1]
-    assert kw["moe_config"] is plan and kw["use_weight_shuffle"] is False
+    assert kw["moe_config"] is not plan and kw["use_weight_shuffle"] is False
+    assert all(getattr(kw["moe_config"], key) == value for key, value in vars(plan).items())
 
 
 def test_prepare_preserves_storage_scales_and_never_uses_raw_fallback(resident):
