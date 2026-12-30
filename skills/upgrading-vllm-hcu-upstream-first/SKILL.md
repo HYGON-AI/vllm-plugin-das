@@ -13,6 +13,22 @@ against the declared release. Never derive a trusted checkout from PR code,
 the Plugin build suffix, a moving tag or an unrelated image. Upgrade the
 reviewed metadata and test inventory together.
 
+## Hybrid sparse attention backports
+
+Inspect the installed Core and the checkpoint's actual schedule, tensor index
+and quantization groups first. For Ling 3.3 use upstream #77379 as the CSA
+reference. Keep Core's existing Bailing V3 KDA, MoE and multimodal paths.
+Use Core's sparse MLA provider and per-model index storage. Do not substitute
+QSA scoring for Ling's learned pooling. Check incomplete tails, equal scores,
+padding, strided rotary positions and split projection pairs. Exercise the
+portable tests and the HCU selector on both device tiers. Disable via
+`VLLM_HCU_USE_CUSTOM_OPS=0` and retire the backport once Core provides it.
+
+Verify the target independently before enabling a separate DSpark draft.
+Keep `ling3` reasoning and tools. Confirm the actual language-layer backend,
+graph dispatch, long sparse requests, and HumanEval for the installed model.
+Do not infer W4A8 support from an FP8 recipe or from a passing config probe.
+
 ## Avoid redundant setup
 
 Check upstream defaults, installed packages and existing CI steps first.

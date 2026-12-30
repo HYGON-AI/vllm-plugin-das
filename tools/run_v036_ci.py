@@ -84,6 +84,7 @@ ATTENTION_DEVICE_TESTS = ('tests/vllm036/test_flash_attention_hcu.py',
                           'tests/vllm036/test_paged_attention_hcu.py',
                           'tests/vllm036/test_dense_varlen_hcu.py',
                           'tests/vllm036/test_glm_loop_sparse_hcu.py',
+                          'tests/vllm036/test_ling_csa_hcu.py',
                           E4M3_ATTENTION_TEST,
                           'tests/vllm036/test_qwen4_qsa_hcu.py')
 QWEN_DEVICE_TESTS = ('tests/vllm036/test_gdn_prefill_hcu.py',
