@@ -15,6 +15,33 @@ from hcu_vllm_das.models.glm_loop.common.layout import (
 from hcu_vllm_das.models.glm_loop.registration import draft_override, rust_media_args
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_packed_sparse_backend_selection(monkeypatch, explicit):
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum as Backend
+    from hcu_vllm_das.models.glm_loop import registration
+
+    monkeypatch.setattr(registration.GlmMoeDsaForCausalLM, "verify_and_update_config",
+                        staticmethod(lambda cfg: None))
+    verify = registration.GlmLoopModelConfig.verify_and_update_config
+    attention = NS(backend=Backend.FLASHMLA_SPARSE if explicit else None)
+    cfg = NS(model_config=NS(hf_text_config=NS(loop_swa_window=128)),
+             additional_config={}, attention_config=attention,
+             cache_config=NS(cache_dtype="fp8_ds_mla"))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    with pytest.raises(ValueError, match="custom ops"):
+        verify(cfg)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    verify(cfg)
+    assert attention.backend is Backend.FLASHMLA_SPARSE
+    assert attention.sparse_mla_force_mqa
+    attention.backend = Backend.ROCM_AITER_MLA_SPARSE
+    with pytest.raises(ValueError, match="requires FLASHMLA_SPARSE"):
+        verify(cfg)
+    cfg.cache_config.cache_dtype = "fp8_e5m2"
+    verify(cfg)
+    assert attention.backend is Backend.ROCM_AITER_MLA_SPARSE
+
+
 def test_glm_rust_image_processor_is_frontend_only():
     hf = NS(model_type="glm_loop", architectures=["GlmLoopForConditionalGeneration"],
             vision_config=NS())

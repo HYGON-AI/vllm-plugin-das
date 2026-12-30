@@ -70,8 +70,8 @@ def test_local_sparse_queries_and_lse(width, use_fp8):
     torch.testing.assert_close(replay_lse, eager_lse)
 
 
-@pytest.mark.parametrize("use_fp8", [False, True])
-def test_later_cycle_two_banks_changed_graph(monkeypatch, use_fp8):
+@pytest.mark.parametrize("mode", ["bf16", "per_tensor", "fp8_ds_mla"])
+def test_later_cycle_two_banks_changed_graph(monkeypatch, mode):
     """Check the actual local prefix/window merge against one FP32 softmax."""
     from flash_mla.flash_mla_interface import flash_mla_sparse_fwd
     from vllm.platforms import current_platform
@@ -79,7 +79,10 @@ def test_later_cycle_two_banks_changed_graph(monkeypatch, use_fp8):
 
     torch.manual_seed(54)
     cls = attention.GlmLoopHCULaterCycleAttention
+    packed = mode == "fp8_ds_mla"
+    use_fp8 = mode == "per_tensor"
     fmt, dtype = cache_format(use_fp8)
+    torch.manual_seed(54)
 
     def data(*shape):
         return torch.randn(*shape, device="cuda", dtype=torch.bfloat16).to(dtype)
@@ -103,15 +106,41 @@ def test_later_cycle_two_banks_changed_graph(monkeypatch, use_fp8):
     topk[:, :3] = ints([[0, 1, 91], [0, 128, 283], [1, 64, 129]])
     src = NS(_k_scale=torch.tensor(0.5 if use_fp8 else 1., device="cuda"), kv_cache_dtype=fmt)
     raw_prefix = prefix.view(torch.uint8) if use_fp8 else prefix
+    raw_window = window
+    impl = NS(scale=0.06)
+    if packed:
+        from flash_mla import flash_mla_interface
+        from hcu_adapter.kernels.vllm_sparse_flashmla_dtk import build_backend
+
+        # Use the installed provider and Core's actual head padding and LSE.
+        backend = build_backend(flash_mla_interface).get_impl_cls()
+        impl = object.__new__(backend)
+        impl.kv_cache_dtype = fmt = src.kv_cache_dtype = mode
+        impl.softmax_scale = impl.scale = 0.06
+        impl.sinks = None
+        impl.fp8_decode_padded_heads = 64
+
+        def pack(bank, stride):
+            x = bank[..., :512].to(torch.float8_e4m3fn)
+            s = torch.rand((*x.shape[:2], 4), device=x.device) + 0.5
+            rope = bank[..., 512:].contiguous()
+            storage = torch.empty((5 * stride, 64, 656), device=x.device,
+                                  dtype=torch.uint8)[::stride]
+            storage.copy_(torch.cat([t.view(torch.uint8) for t in (x, s, rope)], -1))
+            return storage, torch.cat([x.float() * s.repeat_interleave(128, -1),
+                                       rope.float()], -1)
+
+        raw_prefix, prefix = pack(prefix, 2)
+        raw_window, window = pack(window, 3)
     monkeypatch.setattr(attention, "get_attention_context",
                         lambda name: (src_meta, src, raw_prefix, None))
-    layer = NS(impl=NS(scale=0.06), loop_source_layer_name="prefix",
+    layer = NS(impl=impl, loop_source_layer_name="prefix", _packed_sparse=packed,
                kv_cache_dtype=fmt,
-               topk_indices_buffer=topk, kv_cache=window, loop_step_cache=None,
+               topk_indices_buffer=topk, kv_cache=raw_window, loop_step_cache=None,
                loop_window_offsets=ints(list(range(0, -128, -1))),
                _k_scale=torch.tensor(1.5 if use_fp8 else 1., device="cuda"),
                _q_scale=torch.tensor(0.75 if use_fp8 else 1., device="cuda"),
-               _local_sparse=flash_mla_sparse_fwd,
+               _local_sparse=None if packed else flash_mla_sparse_fwd,
                _build_q_for_attn=lambda nope, packed, count: packed[:count],
                _compute_uv_out=lambda merged, out, count: out.copy_(merged),
                _sequence_positions=cls._sequence_positions)
@@ -189,7 +218,7 @@ def test_fused_mla_cache_bytes_and_first_cycle(monkeypatch, scale, record_proper
               req_id_per_token=torch.zeros(1, device="cuda", dtype=torch.int32))
     ctx = NS(attn_metadata=meta, slot_mapping={"test": slots})
     monkeypatch.setattr(attention, "get_forward_context", lambda: ctx)
-    layer = NS(layer_name="test", indexer=None, topk_indices_buffer=topk,
+    layer = NS(layer_name="test", indexer=None, topk_indices_buffer=topk, _packed_sparse=False,
                kv_cache=raw[::2], kv_cache_dtype=fmt, impl=NS(scale=0.06),
                _local_sparse=flash_mla_sparse_fwd, _index_rope_interleave=True,
                _fp8_kv=True, _fp8_kv_needs_view=True, _k_scale_float=scale,

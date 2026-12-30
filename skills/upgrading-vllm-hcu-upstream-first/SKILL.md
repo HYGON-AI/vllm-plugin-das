@@ -906,6 +906,14 @@ only on the Rust frontend. Keep explicit user overrides. For constrained image
 tests limit video slots separately. Test multiple distinct images with identical
 text via Adapter's `tools.vllm_image_probe`. Report text-only evaluation,
 image preprocessing, visual question answering and video coverage separately.
+For the GLM5 Next processor in Core 0.36 set `VLLM_USE_RUST_FRONTEND=1`
+on both services. Check `--attention-backend FLASHMLA_SPARSE --kv-cache-dtype fp8_ds_mla`
+with a paired Adapter that exposes `forward_packed_bank`. Exercise the target
+and draft, separate page tables and physical page strides for the prefix and
+window, and graph replay after changing both index sets. Compare the merged
+output with one FP32 softmax over both banks. Exercise the master switch and
+the older per-tensor path separately. In a PCP run check replicated decode,
+the indexer and the cache gather even on a rank with no active query rows.
 Run the following from the paired Adapter checkout against the same service.
 Keep generation settings and text identical across all six requests.
 

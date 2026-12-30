@@ -38,9 +38,16 @@ class GlmLoopModelConfig(GlmMoeDsaForCausalLM):
         if GlmLoopKVCacheOptions.from_vllm_config(vllm_config).layer_sharding:
             raise ValueError("GLM Loop KV layer sharding requires newer Core support")
         attention = vllm_config.attention_config
-        required = AttentionBackendEnum.ROCM_AITER_MLA_SPARSE
+        packed = vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
+        required = (AttentionBackendEnum.FLASHMLA_SPARSE if packed
+                    else AttentionBackendEnum.ROCM_AITER_MLA_SPARSE)
+        if packed:
+            from hcu_vllm_das.environment import optional_custom_ops_allowed
+            if not optional_custom_ops_allowed():
+                raise ValueError("GLM Loop packed sparse banks require HCU custom ops")
         if attention.backend not in (None, required):
-            raise ValueError(f"HCU GLM Loop requires {required.name}")
+            raise ValueError(f"GLM Loop {vllm_config.cache_config.cache_dtype} "
+                             f"requires {required.name}")
         attention.backend = required
         attention.sparse_mla_force_mqa = True
 
