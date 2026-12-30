@@ -140,7 +140,62 @@ def test_qualified_asm_geometry_still_uses_automatic_layout(resident):
     c.moe.hidden_dim, c.moe.experts_per_token = 2048, 8
     route = candidate.prepare(c.moe, c.layer)
     assert route.solution == "moe_c"
-    assert c.calls == [("auto", m) for m in (1, 32, 4, 16)] + ["shuffle"]
+    assert c.calls == [("auto", m) for m in (1, 32, 4, 16, 2, 8)] + ["shuffle"]
+
+
+@pytest.mark.parametrize("capture", [[], [1, 4, 16]])
+@pytest.mark.parametrize("outcome", ["missing", "raw", "hit", "launch_error"])
+def test_unsampled_tp1_prefill_keeps_packed_weights(resident, capture, outcome):
+    import torch
+
+    c = resident
+    c.moe.moe_parallel_config.tp_size = 1
+    c.moe.num_experts, c.moe.intermediate_size_per_partition = 128, 768
+    c.moe.hidden_dim, c.moe.experts_per_token = 2048, 8
+    c.config.compilation_config.cudagraph_capture_sizes = capture
+    original = c.vendor.get_aiter_moe_config
+    launches = []
+
+    def query(m, *args, **kw):
+        if m == 17 and outcome == "missing":
+            return False, None
+        if m == 17 and outcome == "raw":
+            return True, _plan(torch.bfloat16, solution_type="triton", need_shuffle=False)
+        found, plan = original(m, *args, **kw)
+        plan.rows = m
+        return found, plan
+
+    c.vendor.get_aiter_moe_config = query
+    w1, w2 = c.layer.w13_weight, c.layer.w2_weight
+    before = w1.clone(), w2.clone()
+    route = candidate.prepare(c.moe, c.layer)
+    assert route.solution == "moe_c"
+    assert torch.equal(w1, before[0].flip(2)) and torch.equal(w2, before[1].flip(2))
+    scales = NS(w1_scale=object(), w2_scale=object())
+    x = torch.arange(17 * 8, dtype=torch.bfloat16).view(17, 8)
+    ids = torch.arange(34, dtype=torch.int64).view(17, 2)
+    weights = ids.float() / 34
+
+    def launch(hidden, a, b, scores, indices, **kw):
+        start = sum(launches)
+        end = start + len(hidden)
+        launches.append(len(hidden))
+        assert a is w1 and b is w2 and kw["use_weight_shuffle"]
+        assert kw["moe_config"].rows == len(hidden)
+        assert kw["w1_scale"] is scales.w1_scale and kw["w2_scale"] is scales.w2_scale
+        assert torch.equal(indices, ids[start:end].int())
+        assert torch.equal(scores, weights[start:end])
+        if outcome == "launch_error":
+            raise RuntimeError("native failure")
+        return hidden * 2
+
+    c.vendor.aiter_moe = launch
+    if outcome == "launch_error":
+        with pytest.raises(RuntimeError, match="native failure"):
+            route.apply(x, w1, w2, weights, ids, scales)
+    else:
+        assert torch.equal(route.apply(x, w1, w2, weights, ids, scales), x * 2)
+    assert launches == ([16, 1] if outcome in ("missing", "raw") else [17])
 
 
 def test_capture_miss_does_not_shuffle(resident):

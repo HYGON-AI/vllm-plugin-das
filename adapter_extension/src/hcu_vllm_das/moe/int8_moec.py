@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Use AITER's automatic W8A8 plans to choose one layout for ordinary CT TP."""
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import os
 
@@ -46,9 +46,13 @@ def _select(pid, device, query, sizes, geometry, dtype, quant_type, solution):
     try:
         for tokens in sizes:
             layout.plan(tokens)
+        # Graph sizes do not cover arbitrary eager prefills. Pin one compatible
+        # vendor plan per power of two before changing either weight in place.
+        # Any in-range batch can then be served in at most bit_length launches.
+        blocks = tuple(layout.plan(1 << bit) for bit in range(max(sizes).bit_length()))
     except _NoPlan:
         return _Layout(pid, device, query, geometry, dtype, quant_type, None)
-    return layout
+    return replace(layout, blocks=blocks)
 
 
 @dataclass(frozen=True)
@@ -60,6 +64,7 @@ class _Layout:
     dtype: object
     quant_type: object
     solution: object
+    blocks: tuple = ()
 
     def lookup(self, tokens):
         return _automatic(self.pid, self.device, self.query, tokens, self.geometry,
@@ -91,11 +96,34 @@ class _Layout:
         # exactly as ASM does, while leaving contiguous int32 routes in place.
         experts = self.geometry[0]
         routes, _ = _prepare_sorting_routes(ids, None, experts, experts)
-        return aiter_moe(
-            x, w1, w2, weights, routes.contiguous(), moe_config=self.plan(x.shape[0]), activation="silu",
-            w1_scale=scales.w1_scale, w2_scale=scales.w2_scale,
-            use_weight_shuffle=True, output_dtype=self.dtype,
-        )
+        routes = routes.contiguous()
+
+        def launch(hidden, scores, indices, plan):
+            return aiter_moe(
+                hidden, w1, w2, scores, indices, moe_config=plan, activation="silu",
+                w1_scale=scales.w1_scale, w2_scale=scales.w2_scale,
+                use_weight_shuffle=True, output_dtype=self.dtype,
+            )
+
+        try:
+            plan = self.plan(x.shape[0])
+        except _NoPlan:
+            # No kernel has run. Slice only tokens and their corresponding
+            # routes. A raw-layout operator cannot read these packed weights.
+            if not self.blocks:
+                raise
+        else:
+            return launch(x, weights, routes, plan)
+
+        parts = []
+        start = 0
+        while start < x.shape[0]:
+            bit = min((x.shape[0] - start).bit_length(), len(self.blocks)) - 1
+            end = start + (1 << bit)
+            parts.append(launch(x[start:end], weights[start:end], routes[start:end],
+                                self.blocks[bit]))
+            start = end
+        return torch.cat(parts, dim=0)
 
 
 def prepare(moe, layer):
@@ -139,7 +167,7 @@ def prepare(moe, layer):
     if layout.solution is None:
         return layout
     originals = layer.w13_weight, layer.w2_weight
-    packed = shuffle(*originals, layout.plan(1), block_shape=None)
+    packed = shuffle(*originals, layout.blocks[0], block_shape=None)
     if len(packed) != 2 or any(
         new.shape != raw.shape or new.dtype != raw.dtype or new.device != raw.device
         or not new.is_contiguous() for new, raw in zip(packed, originals)

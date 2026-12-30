@@ -1127,6 +1127,12 @@ Qualification tables apply only after local selection. Never use a measured
 shape to disable automatic TP layout selection. Distinguish a true vendor
 miss from a returned plan incompatible with resident weights. Test an
 automatic hit, a true miss and an incompatible hit on the same geometry.
+Before in-place packing, prove coverage of unsampled eager sizes. For W8A8,
+retain compatible local plans for powers of two down to one row. If any are
+unavailable keep the original weights. Prefer a compatible exact plan, then
+split only rows and their matching routes before launch. Never pass packed
+weights to a raw fallback or retry an execution failure. Verify irregular
+prefill, reload and changed-input graph replay on each available architecture.
 Keep numerical safety guards until changed-input replay and reference
 comparisons pass on the affected configuration.
 

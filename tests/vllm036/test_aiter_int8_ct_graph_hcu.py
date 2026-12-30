@@ -39,6 +39,10 @@ def test_public_ct_w8a8_tp1_local_plan_and_changed_graph():
     _run_component('bfloat16', 16, False, tp_w8a8=1, id_dtype='int64')
 
 
+def test_public_ct_w8a8_tp1_unsampled_prefill_and_changed_graph():
+    _run_component('bfloat16', 17, False, tp_w8a8=1, id_dtype='int64', force_miss=True)
+
+
 def _run_component(dtype, tokens, small, *, tp_w8a8=None, id_dtype='int32', force_miss=False):
     if os.environ.get('HCU_VLLM036_AITER_INT8_LIVE') != '1':
         pytest.skip('set HCU_VLLM036_AITER_INT8_LIVE=1 for public CT forward')
@@ -180,7 +184,7 @@ def _load(layer, raw, *, packed=False):
         assert torch.equal(getattr(layer, name).cpu(), source) == expected_equal
 
 
-def _component(dtype_name, tokens, small, *, tp_w8a8=None, id_dtype='int32'):
+def _component(dtype_name, tokens, small, *, tp_w8a8=None, id_dtype='int32', force_miss=False):
     import ctypes
     import hashlib
     import importlib.metadata
@@ -351,7 +355,9 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=None, id_dtype='int32'):
         route = 'aiter-triton'
     assert counts['asm'] == int(route == 'asm') and counts['official_triton'] == int(route == 'official-triton'), counts
     if tp_w8a8:
-        assert counts['moe_c'] == 2 and counts['shuffle'] == 2, counts
+        # The profiler counts one eager call and one capture. A simulated
+        # unsampled miss executes the local 16- and 1-row plans in each.
+        assert counts['moe_c'] == (4 if force_miss else 2) and counts['shuffle'] == 2, counts
         assert any(plan['found'] and plan['solution'] == 'moe_c' for plan in plans), plans
     report = dict(architecture=architecture,provider_architecture=get_gfx(),pci=pci.value.decode(),
         core=importlib.metadata.version('vllm'),core_origin=vllm.__file__,
@@ -383,11 +389,21 @@ if __name__ == '__main__':
         from unittest.mock import patch
         from hcu_vllm_das.moe import int8_moec
 
-        assert args.small and not args.tp_w8a8
-        # Control just the plan lookup in this isolated child. Do not replace
-        # the registered provider, the weight loader or either execution path.
-        with patch.object(int8_moec, '_automatic', return_value=(False, None)) as miss:
-            _component(args.dtype, args.tokens, True)
-            miss.assert_called()
+        assert args.small or (args.tp_w8a8 == 1 and args.tokens == 17)
+        # With packed weights only the unsampled size misses. The split
+        # plans, CT weight loader, eager calls and graph use the real vendor.
+        lookup = int8_moec._automatic
+        missing = []
+
+        def query(pid, device, provider, tokens, *rest):
+            if args.small or tokens == args.tokens:
+                missing.append(tokens)
+                return False, None
+            return lookup(pid, device, provider, tokens, *rest)
+
+        with patch.object(int8_moec, '_automatic', query):
+            _component(args.dtype, args.tokens, args.small, tp_w8a8=args.tp_w8a8,
+                       id_dtype=args.id_dtype, force_miss=True)
+        assert args.tokens in missing
     else:
         _component(args.dtype,args.tokens,args.small,tp_w8a8=args.tp_w8a8,id_dtype=args.id_dtype)
