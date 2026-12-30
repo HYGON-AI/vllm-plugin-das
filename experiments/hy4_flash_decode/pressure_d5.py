@@ -13,7 +13,14 @@ from audit import audit
 from replay import load_kit
 
 
-def geometry(trial, bucket):
+def geometry(trial, bucket, events=False):
+    if trial.get("env", {}).get("HY4_EP8_SAMPLE_EVENTS", "0") != (
+        "1" if events else "0"
+    ):
+        raise ValueError("Keep event probes separate from normal pressure tests")
+    if events and (trial["tp"], trial["dp"], trial["ep"]) != (1, 8, 8):
+        raise ValueError("Events require EP8")
+
     def get(flag):
         return trial["argv"][trial["argv"].index("--" + flag) + 1]
 
@@ -68,7 +75,7 @@ def snapshot(text, dp):
 
 def diagnostic(args):
     trial = json.loads(args.trial.read_text())
-    cfg, dp, cap, cards, al, tokens, target = geometry(trial, args.bucket)
+    cfg, dp, cap, cards, al, tokens, target = geometry(trial, args.bucket, args.events)
     kit = load_kit(args.kit, args.bucket, args.datasets)
     if not (tokens == kit.PROTO["d_output_len"] and kit.PROTO["d_hit_min"] >= 0.999):
         raise ValueError("unexpected profile")
@@ -180,7 +187,9 @@ def diagnostic(args):
             "fraction": tpm / target,
             "peak_running": peak("num_requests_running"),
             "peak_waiting": peak("num_requests_waiting"),
-            "valid_internal": ok,
+            "valid_internal": ok and not args.events,
+            "events": args.events,
+            "requests_verified": ok,
             "by_engine": check,
             "minimum_requests_per_tier": 10 * c,
         }
@@ -208,4 +217,5 @@ if __name__ == "__main__":
     p.add_argument("--tiers", type=int, nargs="+", required=True)
     p.add_argument("--repeat", type=int, choices=[1, 2, 3], default=1)
     p.add_argument("--bucket", choices=["256k", "1m"], required=True)
+    p.add_argument("--events", action="store_true")
     diagnostic(p.parse_args())

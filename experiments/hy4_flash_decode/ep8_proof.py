@@ -37,6 +37,9 @@ def read_flags(trial, bucket):
     active = int(arg("max-num-active-seqs"))
     comp = json.loads(arg("compilation-config"))
     profiled = "--profiler-config" in trial["argv"]
+    stages = env.get("HY4_EP8_SAMPLE_EVENTS", "0")
+    if stages not in ("0", "1") or (stages == "1" and profiled):
+        raise ValueError("Invalid stage sampling")
     if (
         int(arg("tensor-parallel-size")) != 1
         or int(arg("data-parallel-size")) != 8
@@ -80,6 +83,8 @@ def read_flags(trial, bucket):
         "mode": mode,
         "variant": variant,
         "profiled": profiled,
+        "events": stages == "1",
+        "diagnostic_only": profiled or stages == "1" or mode == "count",
         "shared": shared == "1",
         "placement": opt,
     }
@@ -91,6 +96,8 @@ def check_text(text, info):
     def markers(name):
         return {int(r) for r in re.findall(r"\b" + name + r" +([0-9]+)\b", text)}
 
+    if markers("FLASH_D8_TIMER_ENABLED") != (ranks if info.get("events") else set()):
+        raise ValueError("Mismatched stage instrumentation")
     shared = markers("DP8_LOCAL_SUM_READY")
     if shared != (ranks if info["shared"] else set()):
         raise ValueError(f"Wrong shared memory participation {shared}")

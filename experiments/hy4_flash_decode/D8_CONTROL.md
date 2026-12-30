@@ -234,3 +234,9 @@ python3 -B "$TOOLS/ep8_calibrate.py" --trial "$RUN/trial.json" --kit "$KIT" --da
 ### 启动后检查
 
 在发压前运行 `python3 -B "$TOOLS/ep8_proof.py" "$RUN" 256k`。1M 使用参数 `1m`。工具核对图捕获、DFly5 合成接受长度、8 个 rank 的通信与 MoE 日志、逐层分派记录和源码摘要。日志中需要保留带 rank 的启动信息。如果结果包含 `"profiled": true` 或 `"mode": "count"`，只用于诊断。正式计时要使用单独的无采集进程，且总并发不高于输出中的 `max_concurrency`。启动检查只验证配置和执行路径，端到端指标另按客户端结果核对。
+
+### 定位单步耗时
+
+1. 在试验目录运行 `python3 -B "$TOOLS/stage_ep8_events.py" sm98`，生成诊断副本 ts98。需要逐行掩码时，输入 lr98，生成 tl98。使用对应的启动器，保留与基线相同的草稿数、接受长度和容量。计时事件与 PyTorch Profiler 分开采集。
+2. 发压时给 `pressure_d5.py` 增加 `--events`。所有 rank 每 12 个符合条件的步最多抽取一条记录，覆盖准备、主模型、采样、草稿准备、草稿推理、收尾和下一步的间隔。通过当前流的事件查询已完成样本。采样可能扰动耗时，输出只用于定位瓶颈。
+3. 运行 `python3 -B "$TOOLS/ep8_stage_report.py" "$SERVER_LOG" "$RESULTS/c16r1_summary.json"`。仅统计邻近各 rank 活跃数一致、无排队的观测点且本地请求数符合预期、无填充、使用完整图的记录。客户端每 2 秒采样一次，不能据此证明所有 rank 同步执行了相同请求数的每一步。各 rank 分别统计，不叠加时间，各阶段中位数之和也不等同于整步中位数。生产式测试须切回无事件副本。
