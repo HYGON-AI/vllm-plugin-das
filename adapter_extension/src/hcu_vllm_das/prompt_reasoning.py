@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Account for Step-5's prompt-supplied opening marker in Core 0.36 usage."""
+"""Count generated tokens after a prompt-supplied opener on Core 0.36."""
 
 from collections.abc import Sequence
 
 from vllm.reasoning.deepseek_r1_reasoning_parser import DeepSeekR1ReasoningParser
 
 
-class Step5ReasoningParser(DeepSeekR1ReasoningParser):
+class PromptReasoningParser(DeepSeekR1ReasoningParser):
     _prompt_open = False
 
     def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
@@ -26,10 +26,15 @@ class Step5ReasoningParser(DeepSeekR1ReasoningParser):
     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
         # Core passes only generated ids, cumulative for streaming usage.
         # Keep its nested-marker handling when the output opens a span itself.
-        if self._prompt_open:
+        if self._prompt_open and token_ids:
+            # Respect a native fix, including one backported under the same
+            # alias. Never pass a synthetic token to Core or edit its output.
+            native = super().count_reasoning_tokens(token_ids)
+            if native:
+                return native
             for i, token in enumerate(token_ids):
                 if token == self.start_token_id:
-                    break
+                    return native
                 if token == self.end_token_id:
                     return i
             else:
