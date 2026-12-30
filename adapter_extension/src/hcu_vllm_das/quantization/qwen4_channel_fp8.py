@@ -42,7 +42,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 from ..adapter_api import adapter_module
-from ..moe import aiter_fp8
+from ..moe import aiter_fp8, aiter_plans
 from ..qwen4_channel_fp8_activation import QUANTIZATION
 from .channel_fp8_linear import channel_fp8_linear, is_channel_fp8
 from .channel_kv_cache import channel_kv_method
@@ -104,7 +104,7 @@ def _resolve(tokens):
 def _shared_bf16(tokens):
     from aiter import moe as vendor
 
-    return aiter_fp8.shared_plan(vendor.get_aiter_moe_config, _query_bf16, tokens)
+    return aiter_plans.shared_plan(vendor.get_aiter_moe_config, _query_bf16, tokens, family="fp8")
 
 
 def _query_bf16(query, tokens):

@@ -35,7 +35,7 @@ def identity():
         "moe/dsv4_slimquant.py", "moe/ct_w4a8_runtime.py", "moe/ct_w4a8_prepare.py",
         "moe/dsv4_aiter.py", "models/hy_v4_flash/aiter_w4a8_moe.py",
         "moe/aiter_w4a8.py",
-        "moe/aiter_fp8.py", "moe/int8_experts.py", "environment.py",
+        "moe/aiter_plans.py", "moe/int8_experts.py", "environment.py",
         "dspark_agrs.py", "dspark_graph.py",
         "dsv4_config.py", "dsv4_graph.py", "dsv4_runner.py",
         "dsv4_registration.py", "models/dsv4_dispatch.py", "dsv4_breakable.py",

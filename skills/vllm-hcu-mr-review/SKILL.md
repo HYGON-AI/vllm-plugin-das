@@ -50,6 +50,15 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
   实测区分 AITER 自选 Triton、AITER 的 ASM 或 MOE_C、绕过 AITER 的 Core 回退。
   记录查询结果、重排次数、实际调用、参考误差和变输入图重放。
   普通路径固定内部方案或只凭配置宣称命中时，要求修复后再合入。
+- **量化 MoE 共用选型入口**。W8A8 INT8、W4A8、逐通道 FP8 经
+  `moe/aiter_plans.py::shared_plan` 跨层复用。检查不同设备、分片、精度、
+  自动与显式策略互不串用。只缓存配置，不持有专家权重、路由张量或图状态。
+  各量化类型独立淘汰。交错访问每种 256、257 个 M 并记录第二轮查询次数。
+  INT8 验证层间写隔离、额外张量可回收，区分查无方案、布局不兼容和执行异常。
+- **M=1 的适用边界**。仅当普通 TP 逐通道 W8A8 的自动结果为 MOE_C、
+  捕获尺寸的布局一致且库内两次 GEMM 均按实际 M 选型时，才允许重排后整批直调。
+  其他路径按实际 M 查询和复用。用未预热的 M（如 17）验证整批执行，禁止拆成
+  16+1 或用重排权重跑原始布局。分别报告冷查询、命中耗时及 eager、图回放算子耗时。
 
 - 从 Core 调用点追踪到实际执行的包。检查其他模型能否直接复用同一公开接口。
   通用算子若按模型名分派、在模型内导入厂商包或重复维护环境变量、探测和回退，
@@ -135,6 +144,10 @@ description: 审查 HYGON-AI/vllm-plugin-das 面向 v0.36.0 的 GitHub PR、工�
 
 - 核对 portable 单进程与多进程用例是否一致。缺少、损坏、空白或跳过的报告都不能算通过。单列 RSIbox 外部依赖的三个用例和真实 gfx938 测试。
 - 检查 EvalScope 前 32 题的推理 token、截断、失败题号和重试。工具调用结构正确但没有推理内容时，分别记录两项结论。对照同一模型的后端时固定采样和预算。
+- Ling-3.3-flash-Channel-INT4-w4a8 复审须核对 TP8+EP、AITER MoE、
+  FLASHMLA_SPARSE 和多模态。默认图验收要求同一填充长度下两个不同提示、
+  图片请求、FULL 解码与 PIECEWISE 预填充的回放记录，并检查退出前的 VM fault。
+  FULL_DECODE_ONLY 仅作对照，单列 HumanEval 32 的结果。
 - 双节点检查 P、D 各 8 卡，核对两端日志和 Mooncake 传输增量。逐项确认默认图模式、思考和工具调用，分开记录 Hy4-preview MTP3 和正式版 DFly5。
 - V4.1 W4A8 在 gfx936 上先查默认延迟 mHC、实际索引器和 Core 解析的可中断图设置。
   FP8 参考索引器的 D 端核对 PIECEWISE 的新增调度，P 端 Layer Split 单列 eager。

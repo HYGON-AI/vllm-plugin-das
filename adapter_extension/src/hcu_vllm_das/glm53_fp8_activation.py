@@ -63,7 +63,7 @@ def install():
         provider=import_module('hcu_adapter.features.dsa.hy4_sparse_indexer')
         if not callable(getattr(bridge,'bind_attention_indexer',None)) or not callable(getattr(provider,'get_operator',None)):
             raise RuntimeError('GLM DSA requires the paired Adapter indexer consumer API')
-        for asset in (here/'glm53_fp8_moe.py',here/'moe/aiter_fp8.py',
+        for asset in (here/'glm53_fp8_moe.py',here/'moe/aiter_fp8.py',here/'moe/aiter_plans.py',
                       here/'models/glm_loop/hcu/local_sparse.py',
                       Path(bridge.__file__),Path(provider.__file__)):
 

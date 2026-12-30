@@ -1,7 +1,5 @@
 """Scoped TP8 channel-FP8 AITER leaf; Core retains models, loading and routing."""
 
-from functools import lru_cache
-
 import torch
 
 from vllm.config import get_current_vllm_config_or_none
@@ -108,9 +106,8 @@ def get_quant_method(config, layer, prefix):
     return DeepseekV3ChannelMethod(weight, activation, layer.moe_config)
 
 
-@lru_cache(maxsize=512)
 def _config(device, geometry, *, use_shuffle=True, solution_type=None):
-    return native.get_config(geometry, use_shuffle=use_shuffle, solution_type=solution_type)
+    return native.shared_config(geometry, device=device, use_shuffle=use_shuffle, solution_type=solution_type)
 
 
 class DeepseekV3ChannelExperts(AiterFp8ChannelExperts):

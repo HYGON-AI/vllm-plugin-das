@@ -12,7 +12,7 @@ import os
 import torch
 from vllm.logger import init_logger
 
-from ...moe.aiter_fp8 import shared_plan
+from ...moe.aiter_plans import shared_plan
 from ...moe.aiter_w4a8 import (
     MissingShape as _MissingShape,
     ct_to_aiter_packed,
@@ -173,7 +173,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             self._api.config, _w4a8_config, tokens, self._experts,
             self.intermediate // self._partitions,
             self.hidden, self.moe.experts_per_token, self._api.w4a8, self._api.moe_c,
-            self._allow_raw_triton,
+            self._allow_raw_triton, family="w4a8",
         )
 
     def create_weights(self, layer, *args, **kwargs):
@@ -403,7 +403,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         try:
             plan = shared_plan(
                 self._api.config, _w4a8_config, tokens * 4, 512, 384, 1536, 16,
-                self._api.w4a8, self._api.moe_c,
+                self._api.w4a8, self._api.moe_c, family="w4a8",
             )
         except _MissingShape:
             # The optional E=512 fusion uses the prepared E=128 tiles.

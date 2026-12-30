@@ -6,6 +6,7 @@ import pytest
 import torch
 from hcu_adapter.bridges import vllm_model_load, vllm_worker
 
+from hcu_vllm_das.moe import aiter_plans
 from hcu_vllm_das.moe import aiter_fp8 as native
 from hcu_vllm_das.quantization import deepseek_v3_fp8 as owner
 from vllm.model_executor.model_loader.reload.layerwise import (
@@ -16,14 +17,25 @@ from vllm.model_executor.model_loader.reload.layerwise import (
 
 @pytest.fixture(autouse=True)
 def clear_configs():
-    owner._config.cache_clear()
+    for cache in aiter_plans._CACHES.values():
+        cache.cache_clear()
     yield
-    owner._config.cache_clear()
+    for cache in aiter_plans._CACHES.values():
+        cache.cache_clear()
 
 
 def test_shared_config_is_bounded_and_device_specific(monkeypatch):
     calls = []
-    monkeypatch.setattr(native, 'get_config', lambda geometry, **kw: calls.append(geometry))
+    def lookup(*args, **kwargs):
+        calls.append(args)
+        return True, SimpleNamespace(
+            solution_type="triton", quant_type=args[8], dtype=args[7],
+            need_shuffle=False, need_shuffle_scale=False, config={"BLOCK_SIZE_M": 16},
+        )
+
+    vendor = SimpleNamespace(get_aiter_moe_config=lookup,
+                             MoeQuantType=SimpleNamespace(FP8_W8A8="fp8_w8a8"))
+    monkeypatch.setattr(native, "_vendor", lambda: vendor)
     for _ in range(58):
         for tokens in range(1, 257):
             owner._config(torch.device('cuda:0'), owner.problem(tokens))
@@ -33,7 +45,7 @@ def test_shared_config_is_bounded_and_device_specific(monkeypatch):
     assert len(calls) == 258
     for tokens in range(257, 769):
         owner._config(torch.device('cuda:0'), owner.problem(tokens))
-    assert owner._config.cache_info().currsize == 512
+    assert aiter_plans._CACHES["fp8"].cache_info().currsize == 512
 
 
 def test_repacking_preserves_core_retained_parameters(monkeypatch):
@@ -68,7 +80,7 @@ def test_repacking_preserves_core_retained_parameters(monkeypatch):
     monkeypatch.setattr(owner, 'is_hcu_gfx938', lambda: True)
     monkeypatch.setattr(owner.policy, 'check_health', lambda: None)
     selected = object()
-    monkeypatch.setattr(native, 'get_config', lambda *args, **kwargs: selected)
+    monkeypatch.setattr(native, 'shared_config', lambda *args, **kwargs: selected)
     runs = []
     monkeypatch.setattr(native, 'run', lambda *args, **kwargs: runs.append(args[3]))
     generations = []

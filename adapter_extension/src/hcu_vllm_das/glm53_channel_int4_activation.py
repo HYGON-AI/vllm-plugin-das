@@ -56,7 +56,7 @@ def activate(context):
             "quantization/glm53_channel_int4.py", "quantization/ct_w4a8_schema.py",
             "quantization/ct_expert_inputs.py", "moe/aiter_w4a8.py",
             "qwen4/w4a8_policy.py", "models/hy_v4_flash/aiter_w4a8_moe.py",
-            "models/hy_v4_flash/w4a8.py", "moe/aiter_fp8.py", "moe/int8_experts.py",
+            "models/hy_v4_flash/w4a8.py", "moe/aiter_plans.py", "moe/int8_experts.py",
             "models/hy_v4_flash/quantization.py", "glm53_channel_int4_activation.py",
         ):
             digest.update((here / asset).read_bytes())
