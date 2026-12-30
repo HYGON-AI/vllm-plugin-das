@@ -61,6 +61,7 @@ def test_dynamic_batches_across_layers(monkeypatch, vendor, cls, experts):
             quant_config=NS(w1_scale=bindings[2], w2_scale=bindings[3]),
         )
         if cls is q4.Qwen4ChannelFp8Experts:
+            layer.moe_config.intermediate_size_per_partition = 320
             layer.run = cls.run.__get__(layer)
         return layer, bindings, checks
 

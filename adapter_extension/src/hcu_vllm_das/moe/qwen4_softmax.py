@@ -70,6 +70,11 @@ def install_qwen4_packed_dp_router():
 
     @wraps(original)
     def initialize(self, vllm_config, prefix="", reduce_results=True):
+        if (vllm_config.quant_config is None
+                and vllm_config.parallel_config.tensor_parallel_size == 8):
+            from ..quantization.qwen4_channel_fp8 import local_bf16_config
+
+            vllm_config = local_bf16_config(vllm_config)
         original(self, vllm_config, prefix, reduce_results)
         runner = self.experts
         parallel = runner.moe_config.moe_parallel_config

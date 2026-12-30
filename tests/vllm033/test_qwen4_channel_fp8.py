@@ -159,10 +159,13 @@ def test_bf16_vendor_default_preserves_unpadded_weights(monkeypatch):
     monkeypatch.setattr(vendor, "get_aiter_moe_config", get_config)
     shared = provider._shared_bf16(17, 320)
     tp4 = provider._shared_bf16(17, 160)
+    tp8 = provider._shared_bf16(17, 80)
+    assert tp8 is not shared and tp8 is not tp4
+    assert provider._shared_bf16(17, 80) is tp8
     assert tp4 is not shared
     assert provider._shared_bf16(17, 160) is tp4
     assert provider._shared_bf16(17, 320) is shared
-    assert widths == [640, 320]
+    assert widths == [640, 320, 160]
     assert shared.config == config.config
     config.need_shuffle = True
     assert not shared.need_shuffle
@@ -170,8 +173,8 @@ def test_bf16_vendor_default_preserves_unpadded_weights(monkeypatch):
         provider._query_bf16(get_config, 17, 320)
 
 
-@pytest.mark.parametrize("local", [320, 160])
-def test_mtp_binds_only_matching_local_shards(monkeypatch, local):
+@pytest.mark.parametrize("local", [320, 160, 80])
+def test_bf16_binds_only_matching_local_shards(monkeypatch, local):
     monkeypatch.setattr(provider, "_is_gfx938", lambda: True)
     queries = []
 
@@ -193,6 +196,12 @@ def test_mtp_binds_only_matching_local_shards(monkeypatch, local):
     bind = provider.Qwen4MtpBf16Method.process_weights_after_loading
     bind(method, layer)
     assert queries == [(1, local)]
+    for weight, key, value in ((layer.w13_weight, "is_shuffled", True),
+                               (layer.w2_weight, "weight_layout", "packed")):
+        with monkeypatch.context() as check:
+            check.setattr(weight, key, value, raising=False)
+            with pytest.raises(ValueError, match="canonical BF16"):
+                bind(method, layer)
     method.moe.intermediate_size_per_partition = 160 if local == 320 else 320
     with pytest.raises(ValueError, match="canonical BF16"):
         bind(method, layer)
@@ -264,9 +273,55 @@ def test_bf16_ple_hook_only_selects_unquantized_tables(monkeypatch, quantized_sh
         assert isinstance(method, provider.Qwen4Bf16PleMethod)
 
 
-@pytest.mark.parametrize("tp", [2, 4])
-@pytest.mark.parametrize("channel_fp8", [False, True])
-def test_core_constructs_plugin_expert_kernel(channel_fp8, tp):
+def _bf16_config():
+    return SimpleNamespace(
+        quant_config=None,
+        model_config=SimpleNamespace(
+            quantization=None, dtype=torch.bfloat16,
+            hf_text_config=SimpleNamespace(
+                model_type="qwen4_exp_text", num_hidden_layers=48, hidden_size=2560,
+                moe_intermediate_size=640, shared_expert_intermediate_size=640,
+                num_experts=512, num_experts_per_tok=10,
+            ),
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=8, data_parallel_size=1, pipeline_parallel_size=1,
+            enable_expert_parallel=False, enable_eplb=False,
+        ),
+        kernel_config=SimpleNamespace(moe_backend="aiter"),
+    )
+
+
+@pytest.mark.parametrize("change", [
+    "tp4", "ep", "dp", "other_model", "quantized", "auto", "fp16", "width", "arch", "off",
+])
+def test_bf16_other_profiles_keep_core_config(monkeypatch, change):
+    config = _bf16_config()
+    monkeypatch.setattr(provider, "_is_gfx938", lambda: change != "arch")
+    monkeypatch.setattr(provider, "optional_custom_ops_allowed", lambda: change != "off")
+    if change == "tp4":
+        config.parallel_config.tensor_parallel_size = 4
+    elif change == "ep":
+        config.parallel_config.enable_expert_parallel = True
+    elif change == "dp":
+        config.parallel_config.data_parallel_size = 2
+    elif change == "other_model":
+        config.model_config.hf_text_config.model_type = "qwen3_next"
+    elif change == "quantized":
+        config.quant_config = object()
+    elif change == "auto":
+        config.kernel_config.moe_backend = "auto"
+    elif change == "fp16":
+        config.model_config.dtype = torch.float16
+    elif change == "width":
+        config.model_config.hf_text_config.moe_intermediate_size = 1280
+    assert provider.local_bf16_config(config) is config
+
+
+@pytest.mark.parametrize(
+    "tp,channel_fp8", [(2, False), (2, True), (4, False), (4, True), (8, False)],
+)
+def test_core_constructs_plugin_expert_kernel(monkeypatch, channel_fp8, tp):
     from vllm.model_executor.layers.fused_moe.config import (
         FusedMoEConfig,
         FusedMoEParallelConfig,
@@ -289,7 +344,35 @@ def test_core_constructs_plugin_expert_kernel(channel_fp8, tp):
         routing_method=RoutingMethodType.RenormalizeNaive,
         moe_parallel_config=parallel, moe_backend="aiter",
     )
-    provider._validate_moe(moe)
+    if tp == 8:
+        monkeypatch.setattr(provider, "_is_gfx938", lambda: True)
+        monkeypatch.setattr(provider, "optional_custom_ops_allowed", lambda: True)
+        from vllm.config import VllmConfig, set_current_vllm_config
+
+        config = _bf16_config()
+        layer = object.__new__(provider.RoutedExperts)
+        torch.nn.Module.__init__(layer)
+        layer.moe_config = moe
+        for kind, prefix in (("qwen4_exp_text", "model.layers.0.mlp.experts"),
+                             ("qwen4_exp_mtp", "mtp.layers.48.mlp.experts")):
+            config.model_config.hf_text_config.model_type = kind
+            local = provider.local_bf16_config(config)
+            assert local is not config and config.quant_config is None
+            with set_current_vllm_config(VllmConfig()):
+                method = layer._get_quant_method(prefix, local.quant_config, moe)
+            assert type(method) is provider.Qwen4MtpBf16Method
+            assert method.supports_pre_processed_weights
+            assert method.experts_cls is provider.Qwen4MtpBf16Experts
+        for key, value in (("tp_shard_with_padding", True), ("swiglu_limit", 10.0),
+                           ("apply_router_weight_on_input", True), ("activation_situ_beta", 1.0)):
+            with monkeypatch.context() as check:
+                check.setattr(moe, key, value)
+                with pytest.raises(ValueError, match="unpadded TP8"):
+                    local.quant_config.get_quant_method(layer, prefix)
+        with pytest.raises(ValueError, match="requires AITER TP2"):
+            provider._validate_moe(moe)
+    else:
+        provider._validate_moe(moe)
     if channel_fp8:
         experts = provider.Qwen4ChannelFp8Experts
         scales = FusedMoEQuantConfig.make(
