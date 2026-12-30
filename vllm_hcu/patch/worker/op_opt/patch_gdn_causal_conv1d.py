@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import functools
 import inspect
+import os
 from types import ModuleType
+
+from vllm_hcu.platforms import envs as henvs
 
 from ._common import already_applied, load_exact_module, require_callable
 from ._gdn_common import (
@@ -36,6 +39,12 @@ def apply_to_module(module: ModuleType) -> bool:
         return False
 
     causal = require_callable(qwen, "causal_conv1d_fn", TARGETS[0])
+    tune_channels = (henvs.custom_ops_enabled()
+                     and os.environ.get("VLLM_HCU_GDN_CONV_TILE", "0") == "1")
+    if tune_channels:
+        from vllm_hcu.ops.gdn_causal_conv_tuning import run as tuned_causal_conv
+        from vllm.logger import init_logger
+        init_logger("vllm." + __name__).info_once("HCU GDN conv channel-tile hook installed, audit=%s", os.environ.get("VLLM_HCU_GDN_CONV_TILE_AUDIT", "0"))
     causal_signature = inspect.signature(causal)
     require_parameter_names(
         causal,
@@ -96,6 +105,8 @@ def apply_to_module(module: ModuleType) -> bool:
         bound.arguments["weight"] = normalize_nn_conv_weight(
             bound.arguments["weight"], expected_dim, TARGETS[0]
         )
+        if tune_channels and henvs.custom_ops_enabled():
+            return tuned_causal_conv(causal, bound)
         return causal(*bound.args, **bound.kwargs)
 
     @functools.wraps(causal_update)

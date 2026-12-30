@@ -615,6 +615,46 @@ def test_hcu_fa_native_pa_folds_scalar_descales_without_cache_copy(
     torch.testing.assert_close(output, torch.ones_like(output))
 
 
+@pytest.mark.parametrize("device,scale_device", [
+    ("cpu", "cpu"),
+    pytest.param("cuda", "cuda", marks=pytest.mark.hcu),
+    pytest.param("cuda", "cpu", marks=pytest.mark.hcu),
+])
+@pytest.mark.parametrize("dtype,value,scale", [
+    (torch.bfloat16, 1.5, 1.003),
+    (torch.float16, 60000.0, 1e-8),
+])
+def test_hcu_fa_native_pa_preserves_fp32_v_descale(
+    monkeypatch, device, scale_device, dtype, value, scale,
+):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("Requires a device tensor for the native multiplication")
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    key, val = torch.empty(2, 1, 64, 2, 128, dtype=torch.float8_e5m2, device=device).unbind(0)
+    query = torch.empty(1, 4, 128, dtype=dtype, device=device)
+    output = torch.full_like(query, value)
+    vscale = torch.tensor(scale, dtype=torch.float32, device=scale_device)
+    expected = (output.float() * vscale).to(dtype)
+
+    def checked_mul(factor):
+        # CPU scalar kernels can hide the rounding seen with device tensors.
+        assert torch.result_type(output, factor) == torch.float32
+        return torch.Tensor.mul_(output, factor)
+
+    def vendor(**kwargs):
+        assert kwargs["v_descale"] is None
+        return output
+
+    if device == "cpu":
+        monkeypatch.setattr(output, "mul_", checked_mul)
+    result = fa.run_paged_attention(vendor, dict(
+        q=query, k=key, v=val, max_seqlen_q=1, v_descale=vscale,
+        block_table=torch.zeros(1, 1, dtype=torch.int32, device=device),
+    ))
+    assert result is output
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+
 def test_hcu_fa_oversized_virtual_pages_use_stride_aware_fallback(monkeypatch):
     fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
     # Meta tensors exercise the real >2-GiB span without allocating GPU/CPU RAM.
@@ -642,6 +682,93 @@ def test_hcu_fa_oversized_virtual_pages_use_stride_aware_fallback(monkeypatch):
     assert seen["k"] is key
     assert seen["v"] is value
     assert seen["block_table"] is kwargs["block_table"]
+
+
+@pytest.mark.parametrize("layout", ["bhsd", "bshd"])
+@pytest.mark.parametrize("qualified,enabled", [(False, True), (True, False), (True, True)])
+def test_qualified_legacy_e5m2_pa_preserves_real_pages(monkeypatch, layout, qualified, enabled):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    if enabled:
+        monkeypatch.setenv("VLLM_HCU_QWEN_LEGACY_E5M2_PA", "1")
+    else:
+        monkeypatch.delenv("VLLM_HCU_QWEN_LEGACY_E5M2_PA", raising=False)
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    shape = (2, 64, 256) if layout == "bhsd" else (64, 2, 256)
+    key, value = torch.empty(44055, 2, *shape, device="meta", dtype=torch.float8_e5m2).unbind(1)
+    query = torch.empty(2, 16, 256, device="meta", dtype=torch.bfloat16)
+    table = torch.tensor([[40007], [40001]], dtype=torch.int32)
+    arguments = dict(q=query, k=key, v=value, layout=layout, block_table=table,
+                     cu_seqlens_q=torch.arange(3, dtype=torch.int32),
+                     seqused_k=torch.empty(2, device="meta", dtype=torch.int32),
+                     max_seqlen_q=1, max_seqlen_k=64, causal=True)
+    calls = []
+
+    def native(**kwargs):
+        assert kwargs["k"] is key and kwargs["v"] is value
+        assert kwargs["block_table"] is table
+        calls.append("native")
+        return query
+
+    monkeypatch.setattr(fa_utils, "_flash_attn_varlen_func", native)
+    monkeypatch.setattr(fa_utils, "supports_legacy_strided_e5m2_pa", lambda device: qualified)
+    monkeypatch.setattr(fa_utils, "_run_stride_aware_paged_attention", lambda kwargs: "fallback")
+    result = fa_utils.run_paged_attention(native, arguments)
+    if qualified and enabled:
+        assert result is query
+        assert calls == ["native"]
+    else:
+        assert result == "fallback"
+        assert calls == []
+
+    # An LSE consumer must still use the bounded gather composition.
+    monkeypatch.setattr(fa_utils, "_run_gathered_paged_attention_with_lse",
+                        lambda vendor, kwargs: "gathered-lse")
+    assert fa_utils.run_paged_attention(native, dict(arguments, return_softmax_lse=True)) == "gathered-lse"
+
+
+@pytest.mark.parametrize("version,arch,expected", [
+    ("2.8.4+dtk2610.torch2110.2611140208.g38948d", "gfx936:sramecc+:xnack-", True),
+    ("2.8.4+dtk2610.torch2110.2611140208.g38948d", "gfx938", False),
+    ("2.8.4+dtk2610.torch2110.2611272153.gece162", "gfx936", False),
+    ("2.8.4", "gfx936", False),
+    (None, "gfx936", False),
+])
+def test_legacy_pa_capability_is_build_and_arch_specific(monkeypatch, version, arch, expected):
+    from vllm_hcu.v1.attention import _flash_attn_compat as compat
+
+    real_version = compat.importlib_metadata.version
+
+    def installed(name):
+        if name != "flash_attn":
+            return real_version(name)
+        if version is None:
+            raise compat.importlib_metadata.PackageNotFoundError(name)
+        return version
+
+    monkeypatch.setattr(compat.importlib_metadata, "version", installed)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(gcnArchName=arch))
+    compat.supports_legacy_strided_e5m2_pa.cache_clear()
+    try:
+        assert compat.supports_legacy_strided_e5m2_pa(torch.device("cuda:0")) is expected
+        assert not compat.supports_legacy_strided_e5m2_pa(torch.device("cpu"))
+    finally:
+        compat.supports_legacy_strided_e5m2_pa.cache_clear()
+
+
+@pytest.mark.parametrize("blocks,expected", [(65535, True), (65536, False)])
+def test_legacy_pa_keeps_larger_unqualified_spans_guarded(monkeypatch, blocks, expected):
+    monkeypatch.setenv("VLLM_HCU_QWEN_LEGACY_E5M2_PA", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    fa_utils, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="HND")
+    key, value = torch.empty(blocks, 2, 2, 64, 256, device="meta",
+                             dtype=torch.float8_e5m2).unbind(1)
+    arguments = dict(q=torch.empty(2, 16, 256, device="meta", dtype=torch.bfloat16),
+                     k=key, v=value, layout="bhsd", max_seqlen_q=1, causal=True,
+                     seqused_k=torch.empty(2, device="meta", dtype=torch.int32))
+    monkeypatch.setattr(fa_utils, "supports_legacy_strided_e5m2_pa", lambda device: True)
+    assert fa_utils._can_use_legacy_strided_e5m2_pa(
+        fa_utils._flash_attn_varlen_func, arguments,
+    ) is expected
 
 
 def test_hcu_fa_boundary_uses_bshd_compat_view_for_hnd_128_pages(monkeypatch):
@@ -3531,3 +3658,78 @@ def test_qwen3_fa_bi_switches(monkeypatch, vllm_bi, fa_bi, arch, expected):
         SimpleNamespace(_get_gcn_arch_name=lambda: arch),
     )
     assert fa._public_fa_bi_enabled() is expected
+
+
+@pytest.mark.parametrize("layout", ["bhsd", "bshd"])
+@pytest.mark.parametrize("rank", [0, 1, 4])
+@pytest.mark.parametrize("kscale,host_proof,master,native_expected", [
+    (.75, True, True, False), (1., False, True, False),
+    (1., True, False, False), (1., True, True, True),
+])
+def test_legacy_large_cache_scale_cancellation_and_master(
+    monkeypatch, layout, rank, kscale, host_proof, master, native_expected,
+):
+    monkeypatch.setenv("VLLM_HCU_QWEN_LEGACY_E5M2_PA", "1")
+    from vllm_hcu.v1.attention._legacy_pa_scale import with_legacy_unit_k_scale
+    fa, _ = _load_hcu_fa_utils_module(monkeypatch, kv_cache_layout="NHD")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", str(int(master)))
+    monkeypatch.setattr(fa, "supports_legacy_strided_e5m2_pa", lambda _: True)
+    shape = (2, 64, 256) if layout == "bhsd" else (64, 2, 256)
+    key, value = torch.empty(32769, 2, *shape, device="meta", dtype=torch.float8_e5m2).unbind(1)
+    query = torch.tensor([1.015625, 1.5234375], dtype=torch.bfloat16).repeat(128).expand(1, 16, 256).contiguous()
+    scalar_shape = () if rank == 0 else (1,) * rank
+    kscale_tensor = torch.full(scalar_shape, kscale)
+    vscale_tensor = torch.full(scalar_shape, .25)
+    calls = []
+    keys = torch.tensor([3., -2.]).repeat(128)
+    keys = torch.stack((keys, -keys))
+
+    def native(**a):
+        calls.append("native")
+        assert a['q'].shape == query.shape
+        scores = (a['q'].float() @ keys.T) / 16
+        return (scores.softmax(-1)[..., 0] - scores.softmax(-1)[..., 1])[..., None].expand_as(query).bfloat16().clone()
+
+    def core(**a):
+        calls.append("core")
+        assert a['k_descale'].ndim == a['v_descale'].ndim == 0
+        # Same K-side dequantization/rounding as the stride-aware Core route.
+        k = (keys * a['k_descale']).bfloat16().float()
+        scores = (a['q'].float() @ k.T) / 16
+        result = (scores.softmax(-1)[..., 0] - scores.softmax(-1)[..., 1]) * a['v_descale']
+        a['out'].copy_(result[..., None].expand_as(query))
+
+    stub = ModuleType('vllm.v1.attention.ops.triton_unified_attention')
+    stub.unified_attention = core
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    monkeypatch.setattr(fa, '_flash_attn_varlen_func', native)
+
+    @with_legacy_unit_k_scale
+    def call(_, layer):
+        return fa.run_paged_attention(native, dict(q=query, k=key, v=value, layout=layout,
+            block_table=torch.tensor([[32768]], dtype=torch.int32),
+            cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+            seqused_k=torch.tensor([2], dtype=torch.int32), max_seqlen_q=1,
+            max_seqlen_k=2, causal=True, softmax_scale=1/16,
+            k_descale=kscale_tensor, v_descale=vscale_tensor))
+    result = call(None, SimpleNamespace(_k_scale_float=kscale if host_proof else None))
+    assert calls == ['native' if native_expected else 'core']
+    assert result.shape == query.shape
+    torch.testing.assert_close(result, torch.zeros_like(result), atol=.003, rtol=0)
+    # This is the actual previous BF16-Q scaling counterexample, not a tolerance change.
+    if kscale == .75:
+        old_scores = (query.float().mul(kscale).bfloat16().float() @ keys.T) / 16
+        assert (old_scores.softmax(-1)[..., 0] - old_scores.softmax(-1)[..., 1]).abs().max() > .003
+
+
+def test_legacy_host_scale_scope_restores_on_exception(monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_QWEN_LEGACY_E5M2_PA", "1")
+    from vllm_hcu.v1.attention._legacy_pa_scale import legacy_k_scale_unit, with_legacy_unit_k_scale
+    @with_legacy_unit_k_scale
+    def run(_, layer):
+        assert legacy_k_scale_unit.get()
+        raise ValueError('original failure')
+    assert not legacy_k_scale_unit.get()
+    with pytest.raises(ValueError, match='original failure'):
+        run(None, SimpleNamespace(_k_scale_float=1.))
+    assert not legacy_k_scale_unit.get()

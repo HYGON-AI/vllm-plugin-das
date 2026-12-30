@@ -168,7 +168,17 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from vllm_hcu.model_executor.layers.linear import (
+            RowParallelLinear, _refresh_vision_padding_after_load,
+            _vision_default_loader_source, _bind_vision_default_loader_after_process,
+        )
+        default_loader = _vision_default_loader_source(layer, self)
         layer.scheme.process_weights_after_loading(layer)
+        # Preserve canonical loaders, or instrument only the known Core
+        # default selected after this exact Triton process drops the attribute.
+        if type(layer) is RowParallelLinear:
+            _refresh_vision_padding_after_load(layer.weight, layer)
+            _bind_vision_default_loader_after_process(layer, default_loader)
 
     def apply(
         self,
@@ -194,6 +204,8 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 x_and_scale_quanted=x_and_scale_quanted,
             )
         return scheme.apply_weights(layer, x, bias=bias)
+
+    _vllm_hcu_slimquant_apply = apply
 
     def supports_quanted_inputs(self) -> bool:
         return True
@@ -782,3 +794,6 @@ class SlimQuantW4A8Int8AiterMoEMethod(FusedMoEMethodBase):
             activation_scale=i_s,
             output_dtype=output_dtype,
         )
+
+    _vllm_hcu_slimquant_moe_apply = apply
+    _vllm_hcu_slimquant_moe_apply_code = apply.__code__

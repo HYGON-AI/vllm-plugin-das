@@ -442,22 +442,13 @@ def test_dynamic_rms_quant_consumes_returned_tensors(
 
 
 def _load_gemma_forward(*, custom_ops_enabled: bool = True):
-    method = copy.deepcopy(
-        next(
-            node
-            for node in next(
-                node
-                for node in _module("vllm_hcu/ops/gemma_rms_norm.py").body
-                if isinstance(node, ast.ClassDef) and node.name == "HcuGemmaRMSNorm"
-            ).body
-            if isinstance(node, ast.FunctionDef) and node.name == "forward_hip"
-        )
-    )
-    method.decorator_list = []
-    module = ast.Module(body=[method], type_ignores=[])
-    ast.fix_missing_locations(module)
+    source = "vllm_hcu/ops/gemma_rms_norm.py"
     namespace: dict[str, object] = {
         "torch": torch,
+        # These categorized-API contracts exercise plain normalization.
+        # Fusion/operand consumption has its own CPU and device contracts.
+        "gemma_norm_quant": None,
+        "_lightop_norm": _function(source, "_lightop_norm", {"torch": torch}),
         "henvs": SimpleNamespace(
             VLLM_HCU_USE_CUSTOM_GEMMA_RMS_NORM=True,
             optional_custom_op_enabled=lambda feature_enabled=True: bool(
@@ -465,8 +456,21 @@ def _load_gemma_forward(*, custom_ops_enabled: bool = True):
             ),
         ),
     }
-    exec(compile(module, "gemma_forward_contract", "exec"), namespace)
-    return namespace["forward_hip"]
+    return _method(source, "HcuGemmaRMSNorm", "forward_hip", namespace)
+
+
+@pytest.mark.parametrize(
+    "name", ["ReplicatedLinear", "ColumnParallelLinear", "RowParallelLinear"]
+)
+def test_gemma_disabled_keeps_plain_linear_input(name: str) -> None:
+    forward = _method(
+        "vllm_hcu/model_executor/layers/linear.py", name, "forward",
+        {"torch": torch, "Parameter": torch.nn.Parameter, "take_gemma_quanted": None},
+    )
+    owner = SimpleNamespace(_forward_with_hcu_quanted=lambda value, pair: (value, pair))
+    x = torch.ones(2, 4)
+    value, pair = forward(owner, x)
+    assert value is x and pair is None
 
 
 def test_gemma_rmsnorm_master_off_delegates_to_current_native_fallback() -> None:

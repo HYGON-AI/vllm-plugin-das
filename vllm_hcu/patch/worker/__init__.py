@@ -257,6 +257,9 @@ _CORE_CALLBACKS: tuple[_CallbackSpec, ...] = (
 # Attention's public package callback consumes the class installed by the
 # ``attention.attention`` callback, hence the non-alphabetical first entries.
 _OP_CALLBACKS: tuple[_CallbackSpec, ...] = (
+    _CallbackSpec(_adapter("op_opt", "patch_qwen_pa_decode_route")),
+    _CallbackSpec(_adapter("op_opt", "patch_qwen_pa_decode_backend")),
+    _CallbackSpec(_adapter("op_opt", "patch_qwen_pa_decode_interface")),
     _CallbackSpec(_adapter("op_opt", "patch_custom_ops")),
     _CallbackSpec(_adapter("op_opt", "patch_attention_layer")),
     _CallbackSpec(_adapter("op_opt", "patch_attention_exports")),
@@ -271,11 +274,15 @@ _OP_CALLBACKS: tuple[_CallbackSpec, ...] = (
     _CallbackSpec(_adapter("op_opt", "patch_qwen4_exp_qsa_flash_attn")),
     _CallbackSpec(_adapter("op_opt", "patch_qwen3_attention")),
     _CallbackSpec(_adapter("op_opt", "patch_qwen3_vl_pos_embed")),
+    _CallbackSpec(_adapter("op_opt", "patch_qwen3_vision_gelu_quant")),
+    _CallbackSpec(_adapter("op_opt", "patch_qwen3_vision_bias_residual")),
+    _CallbackSpec(_adapter("op_opt", "patch_qwen_vision_strided_rope")),
     _CallbackSpec(_adapter("op_opt", "patch_fla_chunk_delta_h")),
     _CallbackSpec(_adapter("op_opt", "patch_fla_recompute_w_u")),
     _CallbackSpec(_adapter("op_opt", "patch_fla_chunk_o")),
     _CallbackSpec(_adapter("op_opt", "patch_mamba_mixer")),
     _CallbackSpec(_adapter("op_opt", "patch_mamba_mixer2")),
+    _CallbackSpec(_adapter("op_opt", "patch_qwen_gemma_binding")),
     _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_kda_gemm_warmup")),
     _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_kda_reference_paths")),
     _CallbackSpec(_adapter("op_opt", "patch_kimi_k3_cpu_metadata")),
