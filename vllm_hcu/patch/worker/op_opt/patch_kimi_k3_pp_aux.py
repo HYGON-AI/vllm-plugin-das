@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Port Kimi's upstream auxiliary-state PP protocol to the AMD decoder."""
+"""Port Kimi's upstream auxiliary-state PP protocol to the ROCm decoder."""
 from functools import wraps
 from types import ModuleType
 
@@ -127,7 +127,7 @@ def apply_to_module(module: ModuleType) -> bool:
                 residual=residual,
             )
             if (layer_idx + 1) in self.aux_hidden_state_layers:
-                # AMD attn-res layer already returns prefix_sum + MLP delta as
+                # ROCm attn-res layer already returns prefix_sum + MLP delta as
                 # hidden_states; the override drops the block bank in residual.
                 self._maybe_add_hidden_state(
                     aux_hidden_states, layer_idx + 1, hidden_states, residual

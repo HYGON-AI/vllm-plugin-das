@@ -1,6 +1,6 @@
 # Kimi-K3 TP8/PP2 + DSpark
 
-AMD Kimi-K3 原 decoder 未接入辅助隐藏状态的 PP relay，末级也未创建 DSpark 共享的 target embedding，导致 PP + DSpark 无法完整初始化。本次补齐这两条路径，使完整模型可在 TP8/PP2 下使用普通 checkpoint 加载和 DSpark 推理；不引入 preload 功能。使用原生 EagleModelMixin 的辅助状态编号与 PP relay 协议；边界层只由发送 stage 捕获一次，末级按层序合并远端与本地状态。attn-res 捕获 prefix sum，保留 target 输出的 pre-norm 语义。
+Kimi-K3 原 decoder 未接入辅助隐藏状态的 PP relay，末级也未创建 DSpark 共享的 target embedding，导致 PP + DSpark 无法完整初始化。本次补齐这两条路径，使完整模型可在 TP8/PP2 下使用普通 checkpoint 加载和 DSpark 推理；不引入 preload 功能。使用原生 EagleModelMixin 的辅助状态编号与 PP relay 协议；边界层只由发送 stage 捕获一次，末级按层序合并远端与本地状态。attn-res 捕获 prefix sum，保留 target 输出的 pre-norm 语义。
 
 外部 causal_conv1d decode 后端需要物理 stride 为 1 的 state indices。block table 的列视图通过 clone 转换，包括被 PyTorch 判定为 contiguous 的单元素视图；原生 speculative verification 路径保持不变。
 
