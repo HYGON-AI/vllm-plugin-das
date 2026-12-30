@@ -78,3 +78,29 @@ def test_csa_decode_graph_replays_paged_rows():
     assert indices[1, :5].tolist() == [0, 1, 2, 3, -1]
     assert (indices[2] == -1).all()
     assert torch.count_nonzero(cache[0]) == 0
+
+
+@pytest.mark.parametrize("neox", [False, True])
+def test_bailing_mrope_strided_mla_and_signed_positions(neox):
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding.bailing_mrope import (
+        BailingMRotaryEmbedding,
+    )
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()
+    config = VllmConfig(device_config=DeviceConfig("cuda"))
+    with set_current_vllm_config(config):
+        rope = BailingMRotaryEmbedding(
+            64, 64, 64, 10000, neox, torch.bfloat16, [16, 8, 8]
+        ).cuda()
+        positions = torch.tensor([[0, 1, 4], [-2, 3, 1], [2, -4, 0]], device="cuda")
+        q = torch.randn(3, 4, 192, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(3, 1, 576, device="cuda", dtype=torch.bfloat16)
+        prefix = q[..., :-64].clone()
+        views = (q[..., -64:], k[..., -64:])
+        expected = rope.forward_native(positions, *views)
+        actual = rope(positions, *views)
+        for result, ref in zip(actual, expected, strict=True):
+            torch.testing.assert_close(result, ref, atol=0.016, rtol=0.016)
+        assert torch.equal(q[..., :-64], prefix)

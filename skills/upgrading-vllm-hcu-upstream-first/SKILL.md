@@ -26,7 +26,10 @@ and quantization groups first. For Ling 3.3 use upstream #77379 as the CSA
 reference. Keep Core's existing Bailing V3 KDA, MoE and multimodal paths.
 Use Core's sparse MLA provider and per-model index storage. Do not substitute
 QSA scoring for Ling's learned pooling. Check incomplete tails, equal scores,
-padding, strided rotary positions and split projection pairs. Exercise the
+padding, strided rotary positions and split projection pairs. Include negative
+spatial positions and strided 3-D Q/K head slices for Bailing M-RoPE. Compare
+both adjacent and NeoX layouts to Core's signed native rotation. Flattening
+to fit a generic 2-D kernel alone cannot preserve spatial semantics. Exercise the
 portable tests and the HCU selector on both device tiers. Disable via
 `VLLM_HCU_USE_CUSTOM_OPS=0` and retire the backport once Core provides it.
 

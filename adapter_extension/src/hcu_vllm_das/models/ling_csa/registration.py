@@ -156,6 +156,25 @@ def _bind_model(module):
     attention.__init__ = build_attention
 
 
+def _bind_bailing_rope(module):
+    """Use Core's signed, alternating H/W rotation on strided MLA head views."""
+    cls = module.BailingMRotaryEmbedding
+    if "forward_hip" in vars(cls) or not hcu_env.vllm_custom_ops_allowed():
+        return
+    inherited = cls.forward_hip
+
+    @wraps(inherited)
+    def forward_hip(self, positions, query, key=None, offsets=None):
+        if not hcu_env.vllm_custom_ops_allowed():
+            return inherited(self, positions, query, key, offsets)
+        # Core's Bailing path uses portable Triton for adjacent pairs and
+        # forward_native for NeoX. The inherited Qwen kernel assumes 2-D Q/K
+        # and a different spatial frequency layout.
+        return self.forward_cuda(positions, query, key, offsets)
+
+    cls.forward_hip = forward_hip
+
+
 def install():
     if not hcu_env.vllm_custom_ops_allowed():
         return
@@ -165,6 +184,9 @@ def install():
 
     post_import.on_module_loaded(
         "vllm.config.vllm", lambda core: register_breakable_architectures(core, BAILING_ARCHES)
+    )
+    post_import.on_module_loaded(
+        "vllm.model_executor.layers.rotary_embedding.bailing_mrope", _bind_bailing_rope
     )
     post_import.on_module_loaded("vllm.transformers_utils.configs.bailing_moe_v3_vl", _bind_config)
     post_import.on_module_loaded("vllm.model_executor.models.bailing_moe_v3", _bind_model)
