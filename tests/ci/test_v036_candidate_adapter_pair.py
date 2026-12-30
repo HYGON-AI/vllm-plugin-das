@@ -295,6 +295,13 @@ print(json.dumps(result))
                 self.assertTrue(self.inspect(report, owners)['prepared_payload_verified'])
                 self.assertIs(sys.modules['torch'], parent_torch)
 
+    def test_inspector_requires_the_prepared_release_even_if_the_wheels_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, report, owners = self.installed(Path(directory))
+            for version in ('0.33.0', None, '0.36.0+candidate'):
+                with self.subTest(version=version), self.assertRaisesRegex(C.CandidateError, 'prepared vLLM release'):
+                    self.inspect(dict(report, target_version=version), owners)
+
     def test_direct_inspection_still_refuses_a_process_with_torch_loaded(self):
         with tempfile.TemporaryDirectory() as directory:
             _, report, owners = self.installed(Path(directory))

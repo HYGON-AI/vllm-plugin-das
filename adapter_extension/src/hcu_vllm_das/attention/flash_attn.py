@@ -87,6 +87,10 @@ def _e5m2_byte_view(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.view(torch.float8_e5m2)
 
 
+def _capturing_on_device(key: torch.Tensor) -> bool:
+    return key.is_cuda and torch.cuda.is_current_stream_capturing()
+
+
 def _bounded_capture_table(
     kwargs: dict[str, Any], model_config: Any
 ) -> torch.Tensor | None:
@@ -113,14 +117,17 @@ def _bounded_capture_table(
     return table[:, :pages].contiguous()
 
 
-def _run_e5m2_paged_graph(kwargs: dict[str, Any]) -> torch.Tensor:
+def _run_paged_graph(kwargs: dict[str, Any]) -> torch.Tensor:
+    """Read the live page table directly, without DTK's fixed capture scratch."""
     from vllm.v1.attention.ops.triton_unified_attention import unified_attention
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     key, value = kwargs["k"], kwargs["v"]
     if kwargs["layout"] == "bhsd":
         key, value = key.transpose(1, 2), value.transpose(1, 2)
-    out = kwargs["out"]
+    out = kwargs.get("out")
+    if out is None:
+        out = torch.empty_like(kwargs["q"])
     unified_attention(
         q=kwargs["q"],
         k=key,
@@ -132,14 +139,15 @@ def _run_e5m2_paged_graph(kwargs: dict[str, Any]) -> torch.Tensor:
         max_seqlen_k=kwargs["max_seqlen_k"],
         softmax_scale=kwargs["softmax_scale"],
         causal=kwargs["causal"],
-        window_size=kwargs["window_size"],
+        window_size=kwargs.get("window_size", (-1, -1)),
         block_table=kwargs["block_table"],
-        softcap=kwargs["softcap"],
-        alibi_slopes=kwargs["alibi_slopes"],
-        q_descale=kwargs["q_descale"],
-        k_descale=kwargs["k_descale"],
-        v_descale=kwargs["v_descale"],
-        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+        softcap=kwargs.get("softcap", 0.0),
+        alibi_slopes=kwargs.get("alibi_slopes"),
+        q_descale=kwargs.get("q_descale"),
+        k_descale=kwargs.get("k_descale"),
+        v_descale=kwargs.get("v_descale"),
+        kv_quant_mode=(KVQuantMode.FP8_PER_TENSOR if key.dtype == torch.float8_e5m2
+                       else KVQuantMode.NONE),
     )
     return out
 
@@ -481,19 +489,36 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
         if self.kv_cache_dtype == _E5M2_KV_CACHE_DTYPE:
             kwargs["k"] = _e5m2_byte_view(kwargs["k"])
             kwargs["v"] = _e5m2_byte_view(kwargs["v"])
-            block_table = kwargs.get("block_table")
-            if (
-                block_table is not None
-                and isinstance(max_query_len, int)
-                and max_query_len > 1
-                and block_table.numel() * _KERNEL_BLOCK_SIZE > _CAPTURE_GATHER_KV_TOKENS
-                and not _vendor_batch_invariance()
-                and torch.cuda.is_current_stream_capturing()
-            ):
-                table = _bounded_capture_table(kwargs, getattr(self, "model_config", None))
-                if table is None:
-                    return _run_e5m2_paged_graph(kwargs)
-                kwargs["block_table"] = table
+        # DTK's multi-token path gathers the entire live KV prefix into a
+        # fixed 16K-token buffer during capture, also for unquantized KV.
+        # A short capture batch does not constrain later graph replays.
+        block_table = kwargs.get("block_table")
+        key = kwargs.get("k")
+        page_axis = 2 if kwargs["layout"] == "bhsd" else 1
+        if (
+            block_table is not None
+            and isinstance(max_query_len, int) and max_query_len > 1
+            and isinstance(key, torch.Tensor) and key.ndim == 4
+            and key.dtype in (torch.float16, torch.bfloat16, torch.float8_e5m2)
+            and key.shape[page_axis] == _KERNEL_BLOCK_SIZE
+            and block_table.numel() * _KERNEL_BLOCK_SIZE > _CAPTURE_GATHER_KV_TOKENS
+            and not _vendor_batch_invariance()
+            and _capturing_on_device(key)
+        ):
+            table = _bounded_capture_table(kwargs, getattr(self, "model_config", None))
+            if table is None:
+                if kwargs.get("return_softmax_lse", False):
+                    from hcu_vllm_das.attention.e4m3_attention import _prefill
+
+                    if key.dtype == torch.float8_e5m2:
+                        from hcu_vllm_das.attention.e5m2_scales import run_e5m2_attention
+
+                        return run_e5m2_attention(
+                            lambda **args: _prefill(_vendor_varlen_func(), args), kwargs
+                        )
+                    return _prefill(_vendor_varlen_func(), kwargs)
+                return _run_paged_graph(kwargs)
+            kwargs["block_table"] = table
         if (
             kwargs.get("block_table") is not None
             and isinstance(max_query_len, int)
@@ -508,8 +533,6 @@ class HcuFlashAttentionImpl(AttentionImpl[FlashAttentionMetadata]):
             # ragged sequence contract while selecting the regular prefill path.
             kwargs["max_seqlen_q"] = max_query_len + 1
         kwargs["fa_version"] = 2
-        key = kwargs.get("k")
-        page_axis = 2 if kwargs["layout"] == "bhsd" else 1
         if (kwargs.get("block_table") is not None
                 and isinstance(key, torch.Tensor) and key.ndim == 4
                 and key.dtype == torch.bfloat16 and key.shape[page_axis] == 128):

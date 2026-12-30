@@ -45,6 +45,17 @@ class PortableInputs(unittest.TestCase):
                 runner._check_portable_inputs()
             shutil.copyfile(ROOT / name, path)
 
+    def test_partial_benchmark_archive_fails_before_wheel_install(self):
+        # test_minimax31_benchmark_cpu imports this script during collection.
+        path = self.root / 'benchmarks/minimax31/compare.py'
+        path.unlink(missing_ok=True)
+        argv = ['ci', '--tier', 'portable', '--junit', str(self.root / 'cpu.xml')]
+        with (patch.object(sys, 'argv', argv),
+              patch.object(runner, 'selected_files', return_value=['tests/vllm036/test_minimax31_benchmark_cpu.py']),
+              patch.object(runner, '_install_plugin', side_effect=AssertionError),
+              self.assertRaisesRegex(ValueError, 'benchmarks/minimax31/compare.py')):
+            runner.main()
+
     def test_external_dfly_file_is_required_before_device_probe(self):
         path = self.root / runner.DFLY_QUERY_TEST
         for tier in ('device', 'device-gfx938', 'qualify-gfx936', 'qualify-gfx938'):

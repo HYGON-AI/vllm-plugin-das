@@ -17,6 +17,10 @@ on:
         description: 'Complete current PR head SHA; empty only for a target run'
         type: string
         default: ''
+      authorization_run:
+        description: 'Reserved for the trusted PR dispatcher. Leave empty for manual runs.'
+        type: string
+        default: ''
       candidate_image:
         description: 'Optional approved image digest for this exact-head manual PR run only'
         type: string
@@ -26,13 +30,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: hcu-v036-${{ github.event.pull_request.number || inputs.pr_number || github.ref }}${{ inputs.candidate_image && format('-candidate-{0}', inputs.candidate_image) || '' }}
+  group: hcu-v036-${{ github.event_name == 'pull_request_target' && 'authorize' || 'execute' }}-${{ github.event.pull_request.number || inputs.pr_number || github.ref }}${{ inputs.candidate_image && format('-candidate-{0}', inputs.candidate_image) || '' }}
   cancel-in-progress: true
 
 jobs:
   resolve-target:
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       pull-requests: read
       issues: read
@@ -42,7 +47,9 @@ jobs:
       base_sha: ${{ steps.target.outputs.base_sha }}
       pr_number: ${{ steps.target.outputs.pr_number }}
       manual_authorized: ${{ steps.target.outputs.manual_authorized }}
+      dispatch_authorized: ${{ steps.target.outputs.dispatch_authorized }}
       release: ${{ steps.target.outputs.release }}
+      upstream_sha: ${{ steps.target.outputs.upstream_sha }}
     steps:
       - name: Checkout trusted release resolver
         id: trusted
@@ -66,12 +73,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
     outputs:
       has_jobs: ${{ steps.select.outputs.has_jobs }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve-target.outputs.head_sha }}
+          ref: ${{ needs.resolve-target.outputs.trusted_sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -80,24 +88,35 @@ jobs:
       - run: python -m pip install packaging
       - name: Release and selector contracts
         env:
-          RELEASE_REF: ${{ needs.resolve-target.outputs.release }}
+          UPSTREAM_SHA: ${{ needs.resolve-target.outputs.upstream_sha }}
         run: |
-          test "$RELEASE_REF" = v0.36.0
+          [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
           python -B -m unittest discover -s tests/ci -v
           python -I -B -m unittest discover -s skills/upgrading-vllm-hcu-upstream-first/scripts -v
+      - name: List PR files from the API without checking out a fork
+        if: github.event_name == 'pull_request_target'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve-target.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.resolve-target.outputs.head_sha }}
+          BASE_SHA: ${{ needs.resolve-target.outputs.trusted_sha }}
+        run: python -ISB .github/scripts/hcu_ci/v036_pr_dispatch.py paths
       - name: Select this release without the legacy registry
         id: select
         env:
           BASE_SHA: ${{ needs.resolve-target.outputs.base_sha || github.event.before }}
           HEAD_SHA: ${{ needs.resolve-target.outputs.head_sha }}
           EVENT_NAME: ${{ github.event_name }}
+          RELEASE_REF: ${{ needs.resolve-target.outputs.release }}
         run: |
-          if [[ "$EVENT_NAME" == workflow_dispatch || -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then
+          if [[ "$EVENT_NAME" == pull_request_target ]]; then
+            test -s changed-v036.txt
+          elif [[ "$EVENT_NAME" == workflow_dispatch || -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then
             printf '%s\n' adapter_extension/ > changed-v036.txt
           else
             git diff --name-only --no-renames "$BASE_SHA" "$HEAD_SHA" > changed-v036.txt
           fi
-          python .github/scripts/hcu_ci/select_hcu_tests.py --release v0.36.0 \
+          python .github/scripts/hcu_ci/select_hcu_tests.py --release "$RELEASE_REF" \
             --paths-from changed-v036.txt --github-output "$GITHUB_OUTPUT" > selection-v036.json
       - uses: actions/upload-artifact@v4
         with:
@@ -106,7 +125,7 @@ jobs:
 
   v036-source-contract:
     needs: [resolve-target, select]
-    if: needs.select.outputs.has_jobs == 'true'
+    if: github.event_name != 'pull_request_target' && needs.select.outputs.has_jobs == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -121,7 +140,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vllm-project/vllm
-          ref: 770a0d5eab903ce8c34f7fd24334cb190dabae94
+          ref: ${{ needs.resolve-target.outputs.upstream_sha }}
           path: target-vllm
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -163,7 +182,8 @@ jobs:
       contents: read
       issues: read
     outputs:
-      authorized: ${{ steps.pr-authorization.outputs.authorized || steps.manual-authorization.outputs.authorized || steps.release-authorization.outputs.authorized }}
+      ready: ${{ steps.pr-authorization.outputs.ready }}
+      authorized: ${{ steps.pr-authorization.outputs.authorized || steps.manual-authorization.outputs.authorized || steps.release-authorization.outputs.authorized || steps.child-authorization.outputs.authorized }}
     steps:
       - name: Checkout trusted PR authorization helper
         if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
@@ -190,17 +210,71 @@ jobs:
           fi
           echo 'authorized=true' >> "$GITHUB_OUTPUT"
       - name: Record trusted exact-head manual authorization
-        if: github.event_name == 'workflow_dispatch' && needs.resolve-target.outputs.pr_number != ''
+        if: github.event_name == 'workflow_dispatch' && needs.resolve-target.outputs.pr_number != '' && inputs.authorization_run == ''
         id: manual-authorization
         env:
           MANUAL_AUTHORIZED: ${{ needs.resolve-target.outputs.manual_authorized }}
         run: |
           [[ "$MANUAL_AUTHORIZED" == true ]] || exit 2
           echo 'authorized=true' >> "$GITHUB_OUTPUT"
+      - name: Record authorization from the active PR coordinator
+        if: github.event_name == 'workflow_dispatch' && inputs.authorization_run != ''
+        id: child-authorization
+        env:
+          DISPATCH_AUTHORIZED: ${{ needs.resolve-target.outputs.dispatch_authorized }}
+        run: |
+          [[ "$DISPATCH_AUTHORIZED" == true ]] || exit 2
+          echo 'authorized=true' >> "$GITHUB_OUTPUT"
+
+  dispatch-device:
+    needs: [resolve-target, select, authorize-device]
+    if: github.event_name == 'pull_request_target' && needs.select.outputs.has_jobs == 'true' && needs.authorize-device.outputs.authorized == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    outputs:
+      child: ${{ steps.send.outputs.child }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-target.outputs.trusted_sha }}
+          persist-credentials: false
+      - id: send
+        env:
+          READY: ${{ needs.authorize-device.outputs.ready }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve-target.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.resolve-target.outputs.head_sha }}
+          BASE_SHA: ${{ needs.resolve-target.outputs.trusted_sha }}
+        run: python3 -ISB .github/scripts/hcu_ci/v036_pr_dispatch.py dispatch
+
+  confirm-device:
+    needs: [resolve-target, dispatch-device]
+    name: Confirm HCU ${{ needs.dispatch-device.outputs.child }} for PR ${{ needs.resolve-target.outputs.pr_number }} at ${{ needs.resolve-target.outputs.head_sha }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-target.outputs.trusted_sha }}
+          persist-credentials: false
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CHILD_ID: ${{ needs.dispatch-device.outputs.child }}
+          PR_NUMBER: ${{ needs.resolve-target.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.resolve-target.outputs.head_sha }}
+          BASE_SHA: ${{ needs.resolve-target.outputs.trusted_sha }}
+        run: python3 -ISB .github/scripts/hcu_ci/v036_pr_dispatch.py confirm
 
   resolve-device-image:
     needs: [resolve-target, select, authorize-device]
-    if: needs.select.outputs.has_jobs == 'true' && needs.authorize-device.outputs.authorized == 'true'
+    if: github.event_name != 'pull_request_target' && needs.select.outputs.has_jobs == 'true' && needs.authorize-device.outputs.authorized == 'true'
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.image.outputs.image }}
@@ -277,7 +351,7 @@ jobs:
 
   v036-device-gfx936:
     needs: [resolve-target, select, authorize-device, resolve-device-image]
-    if: needs.select.outputs.has_jobs == 'true' && needs.authorize-device.outputs.authorized == 'true'
+    if: github.event_name != 'pull_request_target' && needs.select.outputs.has_jobs == 'true' && needs.authorize-device.outputs.authorized == 'true'
     runs-on: ${{ fromJSON(needs.resolve-device-image.outputs.gfx936_runner) }}
     permissions:
       contents: read
@@ -315,7 +389,7 @@ jobs:
 
   v036-device-gfx938:
     needs: [resolve-target, select, authorize-device, resolve-device-image]
-    if: needs.select.outputs.has_jobs == 'true' && needs.authorize-device.outputs.authorized == 'true'
+    if: github.event_name != 'pull_request_target' && needs.select.outputs.has_jobs == 'true' && needs.authorize-device.outputs.authorized == 'true'
     runs-on: ${{ fromJSON(needs.resolve-device-image.outputs.gfx938_runner) }}
     permissions:
       contents: read
@@ -347,7 +421,7 @@ jobs:
 
   v036-ci-gate:
     if: always()
-    needs: [resolve-target, select, v036-source-contract, authorize-device, resolve-device-image, v036-device-gfx936, v036-device-gfx938]
+    needs: [resolve-target, select, v036-source-contract, authorize-device, dispatch-device, confirm-device, resolve-device-image, v036-device-gfx936, v036-device-gfx938]
     runs-on: ubuntu-latest
     env:
       RESOLVE_RESULT: ${{ needs.resolve-target.result }}
@@ -356,6 +430,8 @@ jobs:
       SOURCE_RESULT: ${{ needs.v036-source-contract.result }}
       AUTH_RESULT: ${{ needs.authorize-device.result }}
       AUTHORIZED: ${{ needs.authorize-device.outputs.authorized }}
+      DISPATCH_RESULT: ${{ needs.dispatch-device.result }}
+      CONFIRM_RESULT: ${{ needs.confirm-device.result }}
       IMAGE_RESULT: ${{ needs.resolve-device-image.result }}
       GFX938_RESULT: ${{ needs.v036-device-gfx938.result }}
       DEVICE_RESULT: ${{ needs.v036-device-gfx936.result }}
@@ -367,9 +443,13 @@ jobs:
           if [[ "$HAS_JOBS" == false ]]; then
             exit 0
           fi
-          [[ "$HAS_JOBS" == true && "$SOURCE_RESULT" == success ]] || exit 1
+          [[ "$HAS_JOBS" == true ]] || exit 1
           if [[ "$AUTH_RESULT" != success || "$AUTHORIZED" != true ]]; then
             echo 'Selected HCU tests require a trusted author or trusted ready-hcu authorization' >&2
             exit 1
           fi
-          [[ "$IMAGE_RESULT" == success && "$DEVICE_RESULT" == success && "$GFX938_RESULT" == success ]] || exit 1
+          if [[ "${GITHUB_EVENT_NAME:-}" == pull_request_target ]]; then
+            [[ "$DISPATCH_RESULT" == success && "$CONFIRM_RESULT" == success ]] || exit 1
+          else
+            [[ "$SOURCE_RESULT" == success && "$IMAGE_RESULT" == success && "$DEVICE_RESULT" == success && "$GFX938_RESULT" == success ]] || exit 1
+          fi

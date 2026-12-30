@@ -338,7 +338,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path,
                         help="selector configuration (defaults to the selected release)")
-    parser.add_argument("--release", choices=("v0.28.1-dev", "v0.36.0"), default="v0.28.1-dev")
+    parser.add_argument("--release", default="v0.28.1-dev",
+                        help="legacy v0.28.1-dev or the exact release declared by the Plugin")
     parser.add_argument("--base")
     parser.add_argument("--head")
     parser.add_argument(
@@ -355,7 +356,13 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        config = _load_config(args.config or DEFAULT_CONFIG) if args.release == "v0.28.1-dev" else None
+        legacy = args.release == "v0.28.1-dev"
+        if legacy:
+            config = _load_config(args.config or DEFAULT_CONFIG)
+        else:
+            from select_v036_tests import RELEASE, select_jobs as select_v036
+            if args.release != RELEASE:
+                raise SelectionError("release does not match the Plugin target")
         if args.paths_from is not None:
             if str(args.paths_from) == "-":
                 changed_paths = sys.stdin.read().splitlines()
@@ -363,14 +370,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 changed_paths = args.paths_from.read_text(encoding="utf-8").splitlines()
         elif args.base and args.head:
             changed_paths = _git_changed_paths(
-                args.base, args.head, include_deleted=args.release == "v0.36.0",
+                args.base, args.head, include_deleted=not legacy,
             )
         else:
             raise SelectionError(
                 "provide --base and --head, or provide --paths-from"
             )
-        if args.release == "v0.36.0":
-            from select_v036_tests import select_jobs as select_v036
+        if not legacy:
             overrides = {"config_path": args.config} if args.config is not None else {}
             payload = select_v036(changed_paths, full=args.full, accuracy=args.accuracy,
                                   **overrides)

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import subprocess
 import sys
 from urllib.parse import quote
@@ -76,6 +77,10 @@ def request_inputs(environment):
     return values
 
 
+def target_version():
+    return runpy.run_path(str(Path(__file__).with_name('vllm_target.py')))['read_target']()[0]
+
+
 def validate_manifest(manifest, inputs):
     if (manifest.get('source_head') != inputs['CORE_SOURCE']
             or manifest.get('wheel_sha256') != inputs['WHEEL_SHA256']
@@ -84,8 +89,10 @@ def validate_manifest(manifest, inputs):
             or set(manifest.get('requested_architectures', [])) != {'gfx936', 'gfx938'}):
         raise CandidateError('candidate source, wheel hash or native build contract differs')
     filename = manifest.get('wheel_filename', '')
-    if not re.fullmatch(r'vllm-0\.36\.0[A-Za-z0-9._+\-]*-cp312-cp312-linux_x86_64\.whl', filename):
-        raise CandidateError('candidate must supply a vLLM 0.36 CPython 3.12 Linux wheel')
+    version = target_version()
+    pattern = r'vllm-' + re.escape(version) + r'\+[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*-cp312-cp312-linux_x86_64\.whl'
+    if not isinstance(filename, str) or not re.fullmatch(pattern, filename):
+        raise CandidateError('candidate must supply a vLLM ' + version + ' CPython 3.12 Linux wheel')
     return filename
 
 
@@ -280,9 +287,11 @@ def prepare(destination, environment, fetch=download):
     fetch(base + quote(filename, safe=''), token, wheel, 2 * 1024**3)
     payload = core_payload(wheel, inputs['WHEEL_SHA256'])
     _, metadata = wheel_identity(wheel)
-    if metadata.get('Name', '').lower() != 'vllm':
+    if (metadata.get('Name', '').lower() != 'vllm'
+            or filename.split('-')[1] != metadata.get('Version')):
         raise CandidateError('Core METADATA identity differs')
-    report = dict(core_source=inputs['CORE_SOURCE'], wheel_sha256=inputs['WHEEL_SHA256'],
+    report = dict(target_version=target_version(),
+                  core_source=inputs['CORE_SOURCE'], wheel_sha256=inputs['WHEEL_SHA256'],
                   wheel_filename=filename, record_entries=len(payload), base_image=inputs['BASE_IMAGE'],
                   wheels=[wheel_report(wheel, payload, 'vllm', metadata['Version'])],
                   device_qualified=False, model_qualified=False)
@@ -366,8 +375,12 @@ def inspect_image(expected=None):
         if len(owners) != 1:
             raise CandidateError('installed ' + name + ' requires one distribution owner')
     core = metadata.distribution('vllm')
-    if not core.version.startswith('0.36.0+'):
-        raise CandidateError('image does not contain a vLLM 0.36 candidate')
+    # The isolated inspector receives the trusted preparation receipt read-only.
+    # It need not import the Plugin or mount a source checkout.
+    target = target_version() if expected is None else expected.get('target_version')
+    if (not isinstance(target, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', target)
+            or not core.version.startswith(target + '+')):
+        raise CandidateError('image does not match the prepared vLLM release')
     adapter = metadata.distribution('hcu-adapter')
     kernel = metadata.distribution('sgl-kernel')
     records = {}

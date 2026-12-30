@@ -13,6 +13,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  static-and-select:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest packaging PyYAML
+      - name: Diagnose ready-hcu routing without granting device access
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          ref="refs/remotes/origin/$DEFAULT_BRANCH"
+          if ! git show-ref --verify --quiet "$ref"; then
+            echo '::warning::Cannot verify the default branch checkout for ready-hcu.'
+          elif [[ -z "$(git ls-tree --name-only "$ref" -- .github/workflows/hcu-pr-ci-v036.yml)" ]]; then
+            echo '::warning::The default branch lacks hcu-pr-ci-v036.yml. A ready-hcu label cannot start this workflow.'
+            echo '**Device CI unavailable.** The default branch lacks the v0.36 pull_request_target entry point.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Compile changed Python and verify the v0.36 test inventory
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python -IB .github/scripts/hcu_ci/compile_changed_python.py --base "$BASE_SHA" --head "$HEAD_SHA"
+          release="$(python -ISB .github/scripts/hcu_ci/vllm_target.py)"
+          python -B .github/scripts/hcu_ci/select_hcu_tests.py --release "$release" \
+            --base "$BASE_SHA" --head "$HEAD_SHA" > selection-v036.json
+          python -IB .github/scripts/hcu_ci/verify_v036_registration.py selection-v036.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v036-pr-selection
+          path: selection-v036.json
+          if-no-files-found: error
+      - name: Check the shared gate and Linux selector compatibility
+        run: |
+          python -B -m pytest -q \
+            tests/patch/test_hcu_ci_release_environment.py::test_pull_request_gate_targets \
+            tests/patch/test_hcu_ci_selector.py::test_selector_configuration_is_valid \
+            tests/patch/test_hcu_ci_selector.py::test_every_hcu_marked_test_file_is_registered \
+            tests/patch/test_hcu_ci_selector.py::test_control_preflight_runs_with_python312_only \
+            tests/patch/test_hcu_ci_selector.py::test_default_python312_wins_over_invalid_python310
+      - name: Release selection and checkout integrity
+        run: |
+          python -B -m unittest discover -s tests/ci -v
+          python -I -B -m unittest discover -s skills/upgrading-vllm-hcu-upstream-first/scripts -v
+      - name: Validate layer split scoring, lifecycle and multimodal evidence on CPU
+        run: python -IB -m unittest discover -s tests/vllm036/layer_split_acceptance -v
+
   source:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -25,22 +79,11 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install pytest packaging 'setuptools>=77' wheel fastapi httpx
-      - name: Release selection and checkout integrity
-        run: |
-          python -B -m unittest discover -s tests/ci -v
-          python -I -B -m unittest discover -s skills/upgrading-vllm-hcu-upstream-first/scripts -v
       - name: Read the upstream revision from the package
         id: version
         run: |
-          python -I - <<'PY' >> "$GITHUB_OUTPUT"
-          import re
-          import runpy
-
-          commit = runpy.run_path("adapter_extension/src/hcu_vllm_das/version.py")["VLLM_UPSTREAM_COMMIT"]
-          if not re.fullmatch("[0-9a-f]{40}", commit):
-              raise ValueError("Expected a full vLLM commit")
-          print(f"commit={commit}")
-          PY
+          commit="$(python -ISB .github/scripts/hcu_ci/vllm_target.py --commit)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: vllm-project/vllm

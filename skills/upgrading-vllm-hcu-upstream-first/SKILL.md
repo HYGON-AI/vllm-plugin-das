@@ -5,6 +5,23 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+Read the Core release and reviewed upstream commit from
+`adapter_extension/src/hcu_vllm_das/version.py` using the CI helper
+`.github/scripts/hcu_ci/vllm_target.py`. Keep release selection, candidate wheel
+identity and upstream checkout aligned with this target. Check the test map
+against the declared release. Never derive a trusted checkout from PR code,
+the Plugin build suffix, a moving tag or an unrelated image. Upgrade the
+reviewed metadata and test inventory together.
+
+## Avoid redundant setup
+
+Check upstream defaults, installed packages and existing CI steps first.
+Explain the gap before adding a flag, download, build, install or check.
+Reuse verified results for the same environment and artifacts. Recheck after
+either changes. Install only missing packages from a trusted source at the
+target version and verify the import. Diagnose version mismatches and shadowed
+imports before changing the environment.
+
 ## Reuse shared operators across models
 
 Before adding a vendor kernel, check the pinned Core interface and the public
@@ -56,6 +73,25 @@ message or a successful Triton run cannot qualify FlashMLA decode.
 Test sparse MLA separately with `--attention-backend FLASHMLA_SPARSE`
 on compatible models and keep its cache contract separate.
 
+Prefer `--max-model-len -1` for serving. Record the resolved limit, KV
+capacity and a boundary request. When auto sizing is unsupported, find
+the largest stable length for the actual checkpoint, devices and layout.
+Start with Core defaults, raise `--max-num-seqs` and
+`--max-num-batched-tokens` independently and validate the pair under
+concurrent long requests with default graphs. Record headroom, preemption
+and latency. Separate small diagnostic budgets from deployment commands.
+
+Exercise both target and draft constructors with automatic and explicit
+sparse selection. Check the selected metadata builder and the effective KV
+type after Core applies layer skips. For shared attention, replay both
+orientations of mixed packed and unquantized banks with changed page tables.
+Resolve each reader from the owner of its cache.
+
+For reasoning usage, compare every cumulative streaming prefix with the
+complete response. Include a prompt-opened span, a repeated opener, nested
+spans and a later generated span. Counts must never decrease. Keep native
+prompt-aware accounting when available.
+
 ### Mandatory AITER MoE dispatch rule
 
 For ordinary TP, `--moe-backend aiter` selects the installed AITER package.
@@ -97,6 +133,18 @@ sizes before packing. MOE_C needs shuffling and a one-time scale conversion.
 Local Triton uses signed raw INT4 and the original channel scales.
 Reject missing or incompatible plans on the selected
 path. Never reinterpret shuffled weights as the original checkpoint.
+
+For the upstream INT8 expansion path, validate both CT K dimensions after
+TP sharding. A signed INT32 stores eight INT4 codes. Keep this storage rule
+separate from the packed backend's 512 by 256 tile requirement. Include
+local widths 128 and 64 in loader tests and rerun the original service
+without a MoE override. Record explicit AITER results separately.
+Use a paired Adapter exposing `RawCTParameters` for the smaller widths.
+The legacy loader retains its stricter shape checks.
+
+```bash
+python -m pytest -q tests/vllm036/test_channel_w4a8.py tests/vllm036/test_ct_aiter_tp.py
+```
 
 On one idle HCU with the paired packages installed, run
 `HCU_VLLM036_AITER_INT8_LIVE=1 python -m pytest -q tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py`.
@@ -351,6 +399,23 @@ that the contiguous copy follows the new IDs while the original table stays
 intact. Compare each row with an independent FP32 reference. Revisit the
 guard when the vendor wrapper removes the fixed capture workspace.
 
+Apply the same graph safety check to BF16 and FP16 KV with 64-token
+pages. DTK 26.10 captures the multi-token gather with capacity 16,384
+even when the next request has a much longer prefix. Use Core's paged
+attention for captures that can exceed that capacity. Preserve ordinary
+local FA for safe shapes and eager execution. Record this distinction
+when reporting a service launched with `--attention-backend FLASH_ATTN`.
+Keep the guard independent of the model name and the optimization switches.
+
+Run `tests/vllm036/test_flash_attention_hcu.py::test_dense_prefill_graph_crosses_gather_limit`
+on both HCU device tiers. Cover one 257-page row and two 129-page rows,
+change the page IDs after capture, and compare with independent FP32
+attention on short, long, then short inputs. For a model regression, use
+default graphs, MTP, a long prefill and a second request that reuses its
+prefix. Check worker logs for `KERNEL VMFault` and `Invalid address access`
+even if the parent exits successfully. Keep short-suffix output parity
+separate from the capacity and long-context checks.
+
 ### SlimQuant W4A8 storage
 
 For the packed AITER backend, test Core's real `replace_parameter` with both
@@ -411,10 +476,84 @@ VLLM036_HCU_TEST=1 python -B -m pytest -q tests/vllm036/test_paged_attention_hcu
 ### Hy4.1 Flash
 
 Inspect both the outer and text configs and the indexed draft tensors.
+For component tests resolve the decoder config with Core's
+`get_config(path, trust_remote_code=False).get_text_config()`. Flash can
+store the IHC and RMS parameters exclusively in `text_config`. Do not
+substitute the draft head epsilon, the vision width or a hardcoded default.
+Run the gfx938 IHC test on standard and Flash checkpoints, including
+changed-input graph replay. This checks a component using real weights
+with stubbed attention and MLP. Count full-model requests separately.
 Run the W4A8 and W8A8 targets separately with the upstream HY4 reasoning and
 tool parsers. Verify that Core owns both registry entries. Restrict HCU
 sparse attention to the Flash decoder under the custom-op switch. Check
 duplicate and undeclared draft tensors and missing target weights.
+Run `python -P tests/vllm036/test_hy41_flash.py 1 "$MODEL"` against an
+installed wheel and a local Flash VL checkpoint. Confirm that Core resolves
+the VL class with `--language-model-only`, then compare all three text M-RoPE
+axes with Core, including signed PD offsets. Keep media requests, standard
+HY4, token transport and position staging with Core. The reported byte
+counts measure CPU position storage only.
+Keep the official Engram CPU-offload setting. A pinned host allocation
+failure can report accelerator error 2 even with ample free HCU memory.
+Reproduce with one process per rank, the observed NUMA placement, the
+actual shard dimensions, and all four tables live at once. A single-rank
+success or a low memlock limit alone does not diagnose the failure.
+Record `cat /sys/module/hycu/parameters/no_system_mem_limit` before and
+after loading when the file exists. The host-wide setting in
+[cookbook #832](https://github.com/HYGON-AI/inference-cookbook-das/pull/832)
+is not a vLLM flag. Do not change it from a plugin, launcher or CI test.
+Check allocation and device visibility independently even when it reads Y.
+Use the shared registered-host allocator only after the native private
+CPU table allocation reports this code. Never patch torch.empty globally,
+retry a failed copy, change shared mappings or silently move tables to HCU.
+Test both custom-op settings, verify pinned storage and device reads on
+reload, then check actual table placement, all ranks loaded, graph runs,
+HumanEval and shutdown separately. Distinguish a passing extracted code
+block from a complete answer when the response hits the token limit.
+
+Separate the router projection from expert quantization and sigmoid top-k.
+Inspect both the checkpoint gate dtype and Core's GateLinear parameters.
+On Hy4.1, a BF16 checkpoint gate can run as FP32 even for INT4/INT8
+experts. Check the actual backend table before claiming native packed
+execution. Keep Core's FP32 default. When comparing #554 with a new HCU
+or shape, record logit errors, top-k set changes, slot permutations,
+normalized weights, changed-input graph replay and latency. A speedup on
+synthetic activations alone cannot qualify a new default. Test #808 after
+the projection independently. Preserve the model's reasoning template and
+parser. Track truncated thinking separately from failed code.
+
+Keep context length, total generation and reasoning budgets separate. For
+the Hy4.1 long-context check, run each checkpoint at 65,536 context and
+32,768 output tokens. Verify a near-limit retrieval with measured prompt
+usage and an exact answer outside the scoring window. Report actual
+concurrency separately from the KV capacity estimate.
+
+First keep the upstream thinking template with no extra budget. For a
+controlled comparison set `thinking_token_budget` at the request top level,
+keep thinking enabled and rerun all 64 HumanEval tasks in a fresh directory.
+Keep the prompt set, temperature, batch size and retry policy fixed. Reconcile
+each run with its own HTTP successes, token histogram and FULL/PIECEWISE
+dispatches. Report empty answers, truncation and wrong answers separately.
+Never substitute selected retries into a score or turn a benchmark budget
+into a server default.
+
+When reasoning uses up the response budget, check the checkpoint limit,
+the service's effective `--max-model-len`, available KV capacity and the
+request's `max_tokens` separately. Allow for the rendered prompt and tool
+schema. Raising the context limit alone leaves the generation cap unchanged.
+For a longer run preserve thinking, the task IDs, decoding parameters and
+judge. Use a new output directory and a fresh metrics window. Report recovered
+and newly failing IDs, output length, truncation and empty answers for each
+checkpoint. Never replace failures with retries in the earlier score. A long
+output allowance does not demonstrate long-input retrieval or concurrency.
+
+Exercise an actual AITER W8A8 plan and the no-plan branch separately.
+A missing tuned CSV may still yield a valid vendor Triton plan. In the
+isolated miss test, control only the local plan lookup. Leave the provider
+identity and Core fallback intact. For live vendor Triton, verify the
+actual return, changed-input graph parity and independent raw-weight CPU
+results. Report both absolute and normalized errors across implementations.
+
 Test DFly separately. A fuse012 draft with logit correction requires its
 own validation. Never rewrite it to slot0 or enable hidden correction to
 pass configuration checks. Record target generation and draft acceptance
@@ -557,9 +696,55 @@ In a clean source run set HCU_ADAPTER_SOURCE_ROOT to the Adapter release checkou
 alongside VLLM_TARGET_ROOT. Keep both source workflows on the same host commit.
 GLM4 registration uses the actual host API. Installed suites must load their wheels.
 
-Check the PR source workflow on the submitted commit. It runs the selector,
-upgrade helper and source suites on a hosted CPU runner. Record the authorized
+For each target branch, check that the shared Quality Gate covers the PR base.
+On the submitted SHA, verify Code compliance, Code security, Code quality and
+All required checks separately from the v0.36 source job. Keep the legacy HCU
+matrix scoped to its release. For a missing device run, check the default
+branch for the trusted `pull_request_target` workflow and verify the approved
+image digest and PR authorization. Report missing runs separately from skips.
+
+Check both PR jobs on the submitted commit. The hosted `static-and-select`
+job compiles changed Python, checks test registration, runs CI and upgrade
+contracts and exercises the layer split controller on CPU. The parallel
+`source` job checks the upstream tree, wheel and proxy. Inspect the selection
+artifact for the actual PR diff. When moving or renaming tests, check every
+explicit `file.py::test_function` against the top-level definitions with the
+CPU registration check. Verify actual collection in the target environment.
+Counts of registered selectors, selected jobs
+and passing tests measure different things. Check required model paths before
+claiming coverage of optional inputs. Record the authorized
 device workflow independently, including when it has no run on a new branch.
+
+If `ready-hcu` appears without a device run, compare the event timestamp and
+PR head with Actions. Check the base repository's default branch for the
+`pull_request_target` workflow, its target branch filter and the `labeled`
+event. A successful docs push can skip image resolution and both devices.
+Verify the approved image digest and the authorization result separately.
+Changing the default branch requires administrator access. An existing label
+does not replay its event or authorize later commits from an untrusted author.
+
+Keep fork code out of the trusted PR workflow. Select files through the
+paginated PR API on the frozen main revision. Check both paths of a rename.
+Only the authorized dispatcher can write Actions. It must dispatch main with
+the validated PR number and exact head, and use the run ID in the response.
+Bind the child to that active parent confirmation job before any PR checkout.
+Allow up to 15 minutes on a monotonic clock for a queued confirmation to start.
+Only an exact, running confirmation authorizes the child. Reject cancellation,
+identity changes and expiration. Recheck the live PR and base after the wait.
+Use the same bounded GET policy in the dispatcher and child resolver. On
+timeouts or HTTP 502/503/504, retry at most twice after 2 and 4 seconds within
+the original queue deadline. Cover parent status, jobs, PR metadata, changed
+files and the final PR check. Revalidate fresh responses. Reject permission
+errors immediately and never repeat the dispatch POST.
+An automatic run cannot supply a candidate image. Require a successful source
+check and both hardware jobs on that same child before reporting success.
+Test cancellation, stale heads, skipped devices and a foreign run ID. Never
+enable unsafe checkout to fix a fork error. A PR cannot validate its own
+new trusted entry point until that change reaches the default branch.
+
+Register repository files used outside the installed package and test tree
+in `PORTABLE_AUXILIARY`. Exercise a partial archive before running the full
+suite so missing benchmark scripts fail before installation or collection.
 
 Use a Linux checkout or extract a git archive on Linux before testing. Verify
 that tracked symlinks such as adapter_extension/src/triton_tmp_dir/minimax31_prefill_triton.py
@@ -757,12 +942,23 @@ tensors on each replay. Run `VLLM036_HCU_TEST=1 python -m pytest -q tests/vllm03
 Keep padded-page fallback evidence separate from contiguous vendor dispatch.
 Keep the raw Adapter vendor test result even when the Plugin passes.
 
-On v0.36 serve Step-5 with `--reasoning-parser step5 --tool-call-parser step5`.
-Only the stock lazy Step-5 alias to DeepSeek R1 needs the usage correction.
-Preserve upstream extraction and tool parsing. On upgrade, recheck whether
-Core already counts a prompt-supplied opener and retire the correction when
-it does. Keep registered parsers and the shared R1 class untouched. Run
-`python -I -m pytest -q tests/vllm036/test_step5_config_cpu.py -k reasoning`
+On v0.36 keep the upstream aliases `--reasoning-parser deepseek_r1` and
+`--reasoning-parser step5`. For Step-5 use `--tool-call-parser step5`.
+Check the rendered prompt and generated IDs separately. When the template
+ends in an opening marker with optional whitespace, count only generated
+IDs before the closing marker. Verify cumulative streaming and non-streaming
+usage against generated IDs. Avoid logging response text. A marker in an
+earlier turn or a closed prompt must not initialize the next response.
+Only specialize the stock unresolved R1 aliases. Keep registered parsers,
+the shared R1 class, extraction and tool parsing untouched. With
+the Plugin already activated during collection, run registration tests
+against private maps rebuilt by Core's `register_lazy_reasoning_parsers()`.
+Verify the original maps and their bindings are unchanged after pytest.
+Run both focused tests and the full portable tier to catch ordering effects.
+With `VLLM_HCU_USE_CUSTOM_OPS=0` keep both aliases unchanged. On upgrade, recheck
+Core's prompt handling and remove the correction when it already counts
+these tokens. Run
+`python -I -m pytest -q tests/vllm036/test_prompt_reasoning_cpu.py tests/vllm036/test_step5_config_cpu.py -k reasoning`
 after installing the wheel. Test prompts with a terminal opening marker,
 its trailing newline, closed or missing markers, and generated openers.
 Compare streaming and non-streaming usage against output token IDs from the
@@ -889,6 +1085,19 @@ only on the Rust frontend. Keep explicit user overrides. For constrained image
 tests limit video slots separately. Test multiple distinct images with identical
 text via Adapter's `tools.vllm_image_probe`. Report text-only evaluation,
 image preprocessing, visual question answering and video coverage separately.
+For the GLM5 Next processor in Core 0.36 set `VLLM_USE_RUST_FRONTEND=1`
+on both services. Check `--attention-backend FLASHMLA_SPARSE --kv-cache-dtype fp8_ds_mla`
+with a paired Adapter that exposes `forward_packed_bank`. Exercise the target
+and draft, separate page tables and physical page strides for the prefix and
+window, and graph replay after changing both index sets. Compare the merged
+output with one FP32 softmax over both banks. Exercise the master switch and
+the older per-tensor path separately. In a PCP run check replicated decode,
+the indexer and the cache gather even on a rank with no active query rows.
+Register backported eager backbones through `graph_defaults` only while
+the plugin owns them. Leave the explicit opt-out and graph mode to Core.
+Confirm PCP high-throughput dispatch sees breakable PIECEWISE at runtime
+without exporting a graph override. If Core rejects multimodal PCP, record
+that limitation and keep text-only PCP separate from multimodal DP tests.
 Run the following from the paired Adapter checkout against the same service.
 Keep generation settings and text identical across all six requests.
 
@@ -1034,6 +1243,30 @@ PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、Specu
 验证时记录当前 Python 与 vllm 入口所在环境、安装的两仓版本和实际命中路径，禁止从 PATH 借用另一版本的 CLI。默认启动先做真实请求，再单独测有显存上限的边界条件。从新终端复验，既查 CLI 位置也查包导入来源，防止镜像的 PYTHONPATH 遮蔽本地 wheel。并发测试隔离各自的打包目录。
 
 v0.36 的 Qwen4 QSA 从官方 qsa_indexer 取得元数据和缓存，沿用 get_kv_cache_config 的 manager_config，仅替换必要的 spec。图调度分别验按解码宽度和按 token 数索引的路径。HCU FP8 KV 匹配复用 Adapter 的 FP8_KV_DTYPE。架构匹配后还要检查本地算子可用性。配置测试、设备测试、模型精度分开记录。
+
+Qwen4 W8A8 先核对 Core 加载后的 `text_config.layer_types` 和 `indexer_n_heads`。
+正式架构 `Qwen4MoeForConditionalGeneration` 沿用 Core 的 Qwen4Exp 实现。
+用真实主注意力 builder 复测，长度取自 raw indexer，KV 页地址取自主层。
+分别验长预填充、混合批后缀、目标 FULL 和草稿图。
+`VLLM_HCU_USE_CUSTOM_OPS=0` 后移除显式 HiSparse 配置并重启。两者冲突时应报错，
+避免把驻留描述符当成完整设备 KV。关闭总控和草稿层均保留每组 8 个查询头。
+gfx936 单卡显式 E5M2 驻留卸载时，整批放不下但混合批的长预填充后缀整体可容纳，
+才能单独暂存后缀。保持一次读取的行数，24 头 1024 行拆成两次 512 行会改变结果。
+超预算、捕图、草稿、动态验证或上下文并行均保留原有读取方式。
+用 `tests/vllm036/test_qwen4_{graph_dispatch,mixed_prefill}.py` 测分派，
+再用 `tests/vllm036/test_qwen4_hisparse_hcu.py` 对比实际 FP8 读取与全设备结果。
+HiSparse 在捕图前同时绑定驻留解析和紧凑搬运算子。保留 Core 可承载的几何；
+仅当 Adapter 已选私有解析器且配套搬运可用时才使用同一套实现。
+分别测试冷缺页、命中、重写、捕图及改变输入后的重放，并记录实际载入的算子来源。
+验收服务另查 FULL 和 PIECEWISE 实际执行、热前缀与真实主机页搬运。
+
+Qwen4 W4A8、W8A8 的 Python 和 Rust 前端分别记录完整的 HumanEval 轮次。
+同一题分数变化时，先对齐用户提示、采样参数、模型、KV、MTP 和并发数。
+区分超长截断、EOS 前代码块未闭合、判题提取错误和代码断言失败。保留原始分数，
+不可修补生成文本再计分，也不可跨轮拼分。另开窗口，先逐题，再对同一题并发重放。
+使用独立缓存盐并核对实际返回的 token ID、首处分歧、结束原因和候选对数概率。
+不要在报告中输出思考正文。客户端并发不证明同批调度。只有核对 Worker 的实际
+批次和开关后才能报告批次不变性，普通服务保持官方默认配置。
 
 Qwen3.8 Flash Next 与 Qwen4 复用同一套分页 QSA。先用 BF16 索引 Q、压缩 K
 和压缩页表调用 `qsa_paged_select_tokens_func`。2048/4 配置输出 int32 的
@@ -2107,6 +2340,9 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 
 ### HCU 稀疏 MLA 的部署与验收
 
+- 模型注册和 MTP 构造禁止写死后端。显式选择交给 Core 校验，auto 交给平台按每层能力、
+  KV 布局和总开关选择。稀疏 MLA 要核对注册、实际层、双缓存读取及图重放，不能仅看 CLI。
+  保留 FLASHMLA_SPARSE 自身的元数据构建器。E5M2 与打包 DS MLA 编码不可互换。
 - HCU 的稀疏 MLA 服务优先使用 `--attention-backend FLASHMLA_SPARSE`。GLM-5.3
   Channel INT4 W4A8 的目标配置还要显式加 `--kv-cache-dtype fp8_ds_mla`。
   两项同时写进单机、P 端和 D 端的复现命令。普通稠密 MLA、GQA、其他 KV
@@ -2197,7 +2433,7 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 ### Native HiSparse and HYV4 on vLLM 0.36
 
 - Bind the host pool with bind_host_cache and use the Core handle for request offsets, valid rows and device sources. Test pitched GPU pages plus pinned host updates across changed-input capture and replay.
-- Validate both a small QSA cache and an MTP3 union of 4 × 2051 rows. Select the resolver before capture using the shared Adapter capacity check. Retain Core gathering for both cases.
+- Validate both a small QSA cache and an MTP3 union of 4 × 2051 rows. Bind the resolver and gather before capture. Keep Core gathering unless the shared Adapter capacity check selects its private resolver and the companion gather is registered. Record both operators in the device test and verify actual misses on changed-input replay.
 - Exercise SlimQuant after general plugin discovery and test the INT8 PLE path with new graph inputs. On gfx936 run BoltOps from the installed physical package directory and require all five token sizes. Keep FP8 KV format tests separate from FP8 checkpoint eligibility.
 
 - For 0.36 HY4, retain upstream text and VL registry entries, DFly factory and HiSparse handlers. Check both extension and capability selection in fresh processes. Round-trip config serialization and test deliberate owner replacement without changing production bindings. Run isolated -I -S tests in a real installed Python environment with packaging present in purelib.

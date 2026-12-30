@@ -4,6 +4,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches:
+      - main
       - v0.28.1-dev
 
 permissions:

@@ -63,31 +63,62 @@ def _bind(module):
     layer.__init__ = init
 
 
-def _bind_graph_policy(module):
-    """Extend the 0.36 default list without overriding explicit graph choices."""
-    config = module.VllmConfig
-    original = config._uses_breakable_cudagraph_by_default
-    if getattr(original, "_hcu_flash_graphs", False):
+def _bind_engram(module):
+    """Scope allocation recovery to private Flash tables, including reload."""
+    from .models.hy_v4_flash.runtime import is_hcu_platform
+
+    if not is_hcu_platform() or not hcu_env.vllm_custom_ops_allowed():
         return
-    defaults = module.default_breakable_cudagraph_architectures
+    from .engram_host import PinnedTableTorch
 
-    def architectures():
-        native = defaults()
-        if (type(module.current_platform).__module__ == "hcu_adapter.bridges.vllm"
-                and hcu_env.vllm_custom_ops_allowed()):
-            return native | _FLASH_ARCHES
-        return native
+    cls = module.FlashEmbedding
+    if getattr(cls._load_shard, "_hcu_pinned_tables", False):
+        return
+    # Both functions retain the original validations and weight slicing.
+    # Prepare both before publishing either. Never replace torch.empty.
+    overrides = {"torch": PinnedTableTorch(module.torch)}
+    init = bind_native(cls.__init__, overrides)
+    load = bind_native(cls._load_shard, overrides)
+    load._hcu_pinned_tables = True
+    cls.__init__, cls._load_shard = init, load
 
-    # Keep Core's lookup of outer/text architectures, opt-out, compilation
-    # policy and graph mode. Only this decision sees the extra defaults.
-    policy = bind_native(
-        original, {"default_breakable_cudagraph_architectures": architectures}
-    )
-    policy._hcu_flash_graphs = True
-    config._uses_breakable_cudagraph_by_default = policy
+
+def _bind_text_positions(module):
+    """Share one CPU position range across the three Flash text axes."""
+    from .models.hy_v4_flash.runtime import is_hcu_platform
+
+    if not is_hcu_platform() or not hcu_env.vllm_custom_ops_allowed():
+        return
+    cls = module.HYV4FlashVLForConditionalGeneration
+    native = module.HYV4VLForConditionalGeneration.get_mrope_input_positions
+    if cls.get_mrope_input_positions is not native:
+        return
+
+    @wraps(native)
+    def text_positions(self, input_tokens, mm_features):
+        if mm_features or not hcu_env.vllm_custom_ops_allowed():
+            return native(self, input_tokens, mm_features)
+        import torch
+
+        # Core's RopeState reads each axis separately. A PD position shift
+        # creates a new tensor before clamping, so all three can share storage.
+        axis = torch.arange(len(input_tokens), dtype=torch.long, device="cpu")
+        return axis.expand(3, -1), 0
+
+    cls.get_mrope_input_positions = text_positions
+
+
+def _bind_graph_policy(module):
+    from .graph_defaults import register_breakable_architectures
+
+    register_breakable_architectures(module, _FLASH_ARCHES)
 
 
 def install():
     if hcu_env.vllm_custom_ops_allowed():
         post_import.on_module_loaded("vllm.config.vllm", _bind_graph_policy)
         post_import.on_module_loaded("vllm.models.hy_v4_flash.amd.model", _bind)
+        post_import.on_module_loaded("vllm.models.hy_v4_flash.common.engram", _bind_engram)
+        post_import.on_module_loaded(
+            "vllm.models.hy_v4_flash.common.vl_model", _bind_text_positions
+        )

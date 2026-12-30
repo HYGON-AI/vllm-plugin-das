@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -18,6 +19,26 @@ TRUSTED_PERMISSIONS = {"admin", "maintain", "write", "triage"}
 
 class AuthorizationError(RuntimeError):
     """Raised when an HCU label cannot be attributed to a trusted actor."""
+
+
+def read_with_retry(fetch, path, *, deadline=None):
+    """Retry transient GitHub GET failures within the caller's queue budget."""
+    for delay in (2, 4, None):
+        try:
+            return fetch(path)
+        except (AuthorizationError, TimeoutError, urllib.error.URLError) as exc:
+            # _github_json wraps transport errors. Never retry a policy denial.
+            cause = exc.__cause__ if isinstance(exc, AuthorizationError) else exc
+            transient = (isinstance(cause, TimeoutError)
+                         or isinstance(getattr(cause, "reason", None), TimeoutError)
+                         or getattr(cause, "code", None) in (502, 503, 504))
+            if not transient or delay is None:
+                raise
+            if deadline is not None and time.monotonic() + delay >= deadline:
+                raise
+            time.sleep(delay)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
 
 
 def _required_environment(name: str) -> str:
@@ -186,6 +207,8 @@ def main() -> int:
             issue_number=issue_number,
             token=token,
         )
+        if actor != (event.get("sender") or {}).get("login"):
+            raise AuthorizationError("ready-hcu label actor does not match the event sender")
         permission = _actor_permission(
             api_url=api_url,
             repository=repository,

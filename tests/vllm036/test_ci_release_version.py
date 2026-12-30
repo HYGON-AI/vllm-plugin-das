@@ -72,7 +72,12 @@ def test_release_files_follow_runner_minor():
         for ref in re.findall(r"(?:run_|select_|resolve_|hcu-test-map-|Dockerfile\.)(v\d{3,})", source):
             assert ref == tag, f"{path}: stale release reference {ref}"
     workflow = (root / ".github" / "workflows" / f"hcu-pr-ci-{tag}.yml").read_text()
-    assert config["release"] in workflow
+    import subprocess
+    release = subprocess.check_output(
+        [sys.executable, "-ISB", str(ci / "vllm_target.py")], text=True).strip()
+    assert release == config["release"]
+    assert '--release "$RELEASE_REF"' in workflow
+    assert 'ref: ${{ needs.resolve-target.outputs.upstream_sha }}' in workflow
     assert f"tools/run_{tag}_ci.py --tier source" in workflow
     assert all(f"--tier {tier}" in workflow for tier in ("device", "device-gfx938"))
 

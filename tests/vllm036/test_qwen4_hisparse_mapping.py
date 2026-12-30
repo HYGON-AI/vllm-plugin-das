@@ -11,6 +11,39 @@ import torch
 from hcu_vllm_das.attention.qwen4_hisparse import QsaPhysicalReader
 
 
+@pytest.mark.parametrize("owner", ["core", "private", "other", "missing", "disabled"])
+def test_compact_gather_is_bound_once_with_the_selected_resolver(monkeypatch, owner):
+    from hcu_adapter.kernels import hisparse
+    from hcu_vllm_das.attention import qwen4_hisparse as provider
+
+    core = SimpleNamespace(hisparse_resolve_residency=Mock(), hisparse_gather_compact=Mock())
+    private = SimpleNamespace()
+    if owner != "missing":
+        private.hisparse_gather_compact = Mock()
+    private_resolve = Mock()
+    selected = {"core": core.hisparse_resolve_residency, "other": Mock()}.get(
+        owner, private_resolve,
+    )
+    choose = Mock(return_value=selected)
+    ensure = Mock()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if owner == "disabled" else "1")
+    monkeypatch.setattr(hisparse, "select_hisparse_resolver", choose)
+    monkeypatch.setattr(hisparse, "ensure_hisparse_ops", ensure)
+    monkeypatch.setattr(hisparse, "_private_resolve", private_resolve, raising=False)
+    monkeypatch.setattr(provider, "torch", SimpleNamespace(
+        ops=SimpleNamespace(_C_cache_ops=core, hcu_hisparse=private),
+    ))
+    resolve, gather = provider.select_hisparse_ops("cuda", 8256, 2051, 4)
+    if owner == "disabled":
+        ensure.assert_called_once_with()
+        choose.assert_not_called()
+        assert resolve is core.hisparse_resolve_residency
+    else:
+        choose.assert_called_once_with("cuda", 8256, 2051, 4)
+        assert resolve is selected
+    assert gather is (private if owner == "private" else core).hisparse_gather_compact
+
+
 @pytest.mark.parametrize("ids", [None, [0], [[0, 1]], [0, 1, 2], [0, 1]])
 def test_two_request_mapping_must_cover_every_row(ids):
     view = SimpleNamespace(

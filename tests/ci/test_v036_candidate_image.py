@@ -69,7 +69,9 @@ class CandidateTests(unittest.TestCase):
         for key, bad in [('source_head', 'd' * 40), ('wheel_sha256', 'd' * 64),
                          ('full_native_rebuild', False), ('use_precompiled', True),
                          ('requested_architectures', ['gfx938']), ('wheel_filename', '../other.whl'),
-                         ('wheel_filename', self.filename.replace('0.36.0', '0.28.1'))]:
+                         ('wheel_filename', self.filename.replace('0.36.0', '0.28.1')),
+                         ('wheel_filename', self.filename.replace('0.36.0', '0.36.01')),
+                         ('wheel_filename', None)]:
             with self.subTest(key=key), self.assertRaises(C.CandidateError):
                 C.validate_manifest(dict(self.manifest, **{key: bad}), inputs)
 
@@ -88,6 +90,18 @@ class CandidateTests(unittest.TestCase):
                 else:
                     with self.assertRaises(C.CandidateError):
                         C.verify_wheel(path, digest)
+
+    def test_preparation_rejects_core_metadata_with_a_different_build(self):
+        data = wheel_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        manifest = dict(self.manifest, wheel_sha256=digest,
+                        wheel_filename=self.filename.replace('+candidate', '+other'))
+
+        def fetch(url, token, destination, maximum):
+            destination.write_bytes(json.dumps(manifest).encode() if url.endswith('.json') else data)
+
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(C.CandidateError, 'METADATA'):
+            C.prepare(Path(directory) / 'context', dict(self.env, WHEEL_SHA256=digest), fetch)
 
     def test_preparation_fetches_fixed_private_package_and_validates_download(self):
         data = wheel_bytes()

@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -47,6 +48,67 @@ def test_unknown_or_undeclared_stays_with_core(enabled, layers, leaf):
         list(flash._target_loader(_core)(_model(enabled, layers), [(name, None)]))
 
 
+class _AcceleratorFailure(RuntimeError):
+    error_code = 2
+
+
+def _engram_test_allocator(monkeypatch):
+    from hcu_vllm_das import engram_host
+
+    stub = SimpleNamespace(empty=Mock(), AcceleratorError=_AcceleratorFailure)
+    monkeypatch.setattr(flash.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    register = Mock()
+    monkeypatch.setattr(engram_host, "allocate_registered", register)
+    return engram_host.PinnedTableTorch(stub), stub.empty, register
+
+
+@pytest.mark.parametrize("shape,dtype", [((3, 5), "bfloat16"), (7, "bfloat16"),
+                                        ((2, 8), "float8_e4m3fn")])
+def test_engram_pinned_oom_preserves_layout(monkeypatch, shape, dtype):
+    import torch
+
+    proxy, native, register = _engram_test_allocator(monkeypatch)
+    expected = torch.empty(shape, dtype=getattr(torch, dtype))
+    kwargs = dict(dtype=expected.dtype, device=torch.device("cpu"), pin_memory=True)
+    register.return_value = torch.zeros(expected.nbytes, dtype=torch.uint8)
+    native.return_value = expected
+    assert proxy.empty(shape, **kwargs) is expected
+    register.assert_not_called()
+    native.side_effect = _AcceleratorFailure("localized error")
+    result = proxy.empty(shape, **kwargs)
+    register.assert_called_once_with(expected.nbytes)
+    assert result.dtype == expected.dtype and result.shape == expected.shape
+    assert result.data_ptr() == register.return_value.data_ptr()
+    assert result.is_contiguous()
+
+
+@pytest.mark.parametrize("case", ["disabled", "device", "pageable", "other-code",
+                                  "untyped", "layout", "zero", "registration"])
+def test_engram_pinned_oom_preserves_errors(monkeypatch, case):
+    import torch
+
+    proxy, native, register = _engram_test_allocator(monkeypatch)
+    error = RuntimeError("out of memory") if case == "untyped" else _AcceleratorFailure()
+    if case == "other-code":
+        error.error_code = 1
+    native.side_effect = error
+    monkeypatch.setattr(flash.hcu_env, "vllm_custom_ops_allowed", lambda: case != "disabled")
+    failed = RuntimeError("registration failed")
+    register.side_effect = failed
+    kwargs = dict(dtype=torch.bfloat16, device="cuda" if case == "device" else "cpu",
+                  pin_memory=case != "pageable")
+    if case == "layout":
+        kwargs["layout"] = torch.sparse_coo
+    with pytest.raises(RuntimeError) as caught:
+        proxy.empty((0 if case == "zero" else 2, 3), **kwargs)
+    if case == "registration":
+        assert caught.value is failed and failed.__context__ is error
+        register.assert_called_once_with(12)
+    else:
+        assert caught.value is error
+        register.assert_not_called()
+
+
 def test_master_switch(monkeypatch):
     calls = []
     monkeypatch.setattr(flash.post_import, "on_module_loaded", lambda *a: calls.append(a))
@@ -58,7 +120,150 @@ def test_master_switch(monkeypatch):
     assert calls == [
         ("vllm.config.vllm", flash._bind_graph_policy),
         ("vllm.models.hy_v4_flash.amd.model", flash._bind),
+        ("vllm.models.hy_v4_flash.common.engram", flash._bind_engram),
+        ("vllm.models.hy_v4_flash.common.vl_model", flash._bind_text_positions),
     ]
+
+
+def test_text_positions_only_on_inherited_flash_method(monkeypatch):
+    class Standard:
+        def get_mrope_input_positions(self, input_tokens, mm_features):
+            return input_tokens, mm_features
+
+    class Flash(Standard):
+        pass
+
+    runtime = SimpleNamespace(is_hcu_platform=lambda: False)
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.models.hy_v4_flash.runtime", runtime)
+    module = SimpleNamespace(HYV4VLForConditionalGeneration=Standard,
+                             HYV4FlashVLForConditionalGeneration=Flash)
+    native = Standard.get_mrope_input_positions
+    monkeypatch.setattr(flash.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    flash._bind_text_positions(module)
+    assert Flash.get_mrope_input_positions is native
+    runtime.is_hcu_platform = lambda: True
+    flash._bind_text_positions(module)
+    selected = Flash.get_mrope_input_positions
+    assert selected is not native and Standard.get_mrope_input_positions is native
+    flash._bind_text_positions(module)
+    assert Flash.get_mrope_input_positions is selected
+
+    class LengthOnly:
+        def __len__(self):
+            return 65536
+
+    torch = SimpleNamespace(long=object(), arange=Mock())
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    positions, delta = Flash().get_mrope_input_positions(LengthOnly(), [])
+    torch.arange.assert_called_once_with(65536, dtype=torch.long, device="cpu")
+    torch.arange.return_value.expand.assert_called_once_with(3, -1)
+    assert positions is torch.arange.return_value.expand.return_value and delta == 0
+    features = [object()]
+    assert Flash().get_mrope_input_positions([42], features) == ([42], features)
+    monkeypatch.setattr(flash.hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    assert Flash().get_mrope_input_positions([42], []) == ([42], [])
+
+    # Keep a future Flash-specific implementation in control.
+    monkeypatch.setattr(flash.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+
+    def custom(*args):
+        raise AssertionError
+
+    Flash.get_mrope_input_positions = custom
+    flash._bind_text_positions(module)
+    assert Flash.get_mrope_input_positions is custom
+
+
+def _check_installed_positions(enabled, checkpoint=None):
+    import torch
+    from vllm.models.hy_v4.common.vl_model import HYV4VLForConditionalGeneration
+    from vllm.models.hy_v4_flash.common.vl_model import HYV4FlashVLForConditionalGeneration
+    from vllm.v1.worker.gpu.mm.rope import RopeState
+
+    cls = HYV4FlashVLForConditionalGeneration
+    if checkpoint:
+        from vllm.engine.arg_utils import EngineArgs
+        from vllm.model_executor.model_loader.utils import get_model_architecture
+
+        config = EngineArgs(model=checkpoint, language_model_only=True).create_model_config()
+        cls, arch = get_model_architecture(config)
+        assert cls is HYV4FlashVLForConditionalGeneration, arch
+        assert config.get_multimodal_config().language_model_only
+        assert config.uses_mrope and config.mrope_num_dims == 3
+        print(f"{arch} language_model_only=True mrope_num_dims=3 quant={config.quantization}")
+
+    native = HYV4VLForConditionalGeneration.get_mrope_input_positions
+    selected = cls.get_mrope_input_positions
+    assert (selected is not native) == enabled
+    writes = []
+    state = SimpleNamespace(
+        num_dims=3, prefill_delta=SimpleNamespace(np={}),
+        prefill_positions=SimpleNamespace(stage_write=lambda *args: writes.append(args)),
+    )
+    model = object.__new__(cls)
+    for length, offset in ((0, None), (1, 2), (65536, None), (31, -4)):
+        tokens = list(range(length))
+        expected, delta = native(None, tokens, [])
+        actual, got_delta = selected(None, tokens, [])
+        torch.testing.assert_close(actual, expected)
+        assert got_delta == delta == 0
+        if enabled:
+            assert actual.stride(0) == 0
+        writes.clear()
+        RopeState.init_prefill_positions(state, 1, model, tokens, [], offset)
+        assert state.prefill_delta.np[1] == (offset or 0)
+        assert [(row, start) for row, start, _ in writes] == [(3, 0), (4, 0), (5, 0)]
+        shifted = (expected + (offset or 0)).clamp_min(0)
+        for axis, (_, _, values) in enumerate(writes):
+            torch.testing.assert_close(torch.from_numpy(values), shifted[axis])
+        if checkpoint:
+            print(f"tokens={length} delta={offset} axes_verified={len(writes)} "
+                  f"storage_bytes={actual.untyped_storage().nbytes()} "
+                  f"native_bytes={expected.untyped_storage().nbytes()}")
+
+
+def _check_installed_engram(enabled):
+    import torch
+    from unittest.mock import patch
+    from vllm.models.hy_v4_flash.common import engram
+    from hcu_vllm_das.engram_host import PinnedTableTorch
+
+    cls = engram.FlashEmbedding
+    assert engram.torch is torch
+    if not enabled:
+        assert cls.__init__.__globals__["torch"] is torch
+        assert cls._load_shard.__globals__["torch"] is torch
+        return
+    load = cls._load_shard
+    flash._bind_engram(engram)
+    assert cls._load_shard is load
+    proxy = load.__globals__["torch"]
+    assert isinstance(proxy, PinnedTableTorch)
+    assert cls.__init__.__globals__["torch"] is proxy
+
+    # Induce a failure in the private allocator only. Registration, slicing,
+    # copying, UVA reads and reloading use the installed implementation.
+    owner = object.__new__(cls)
+    torch.nn.Module.__init__(owner)
+    owner.embedding = torch.nn.Module()
+    owner.embedding.weight = torch.nn.Parameter(torch.empty(0), requires_grad=False)
+    owner.embedding.register_parameter("weight_scale_inv", None)
+    owner.vocab_start, owner.vocab_end = 2, 6
+    owner.num_embeddings, owner.dim = 8, 16
+    owner.cpu_offload, owner.fp8 = True, False
+    value = torch.arange(128, dtype=torch.bfloat16).view(8, 16)
+    native = SimpleNamespace(**vars(torch))
+    native.empty = Mock(side_effect=_AcceleratorFailure())
+    native.AcceleratorError = _AcceleratorFailure
+    with patch.object(proxy, "_native", native):
+        for delta in (0, 16):
+            data = value + delta
+            owner.load_weights([("embedding.weight", data)])
+            assert owner.embedding.weight.is_pinned()
+            view, scale = owner.tables()
+            assert view.is_cuda and scale is None
+            assert torch.equal(view.cpu(), data[2:6])
+        assert native.empty.call_count == 1
 
 
 @pytest.mark.hcu
@@ -86,6 +291,9 @@ if __name__ == "__main__":
     from vllm.models.hy_v4_flash.amd import model
 
     assert is_hcu_platform(), "The decoder binding test requires a visible HCU"
+    assert len(sys.argv) in (2, 3) and sys.argv[1] in ("0", "1")
+    _check_installed_positions(sys.argv[1] == "1", *sys.argv[2:])
+    _check_installed_engram(sys.argv[1] == "1")
     defaults = default_breakable_cudagraph_architectures()
     for arch in (*flash._FLASH_ARCHES, "HYV4ForCausalLM", "Qwen3ForCausalLM"):
         expected = arch in defaults or (sys.argv[1] == "1" and arch in flash._FLASH_ARCHES)

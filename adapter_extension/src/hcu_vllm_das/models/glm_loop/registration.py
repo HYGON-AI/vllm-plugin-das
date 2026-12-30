@@ -38,10 +38,15 @@ class GlmLoopModelConfig(GlmMoeDsaForCausalLM):
         if GlmLoopKVCacheOptions.from_vllm_config(vllm_config).layer_sharding:
             raise ValueError("GLM Loop KV layer sharding requires newer Core support")
         attention = vllm_config.attention_config
-        required = AttentionBackendEnum.ROCM_AITER_MLA_SPARSE
-        if attention.backend not in (None, required):
-            raise ValueError(f"HCU GLM Loop requires {required.name}")
-        attention.backend = required
+        packed = vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
+        # Keep auto unresolved for the platform's per-layer capability check.
+        # The packed dual-bank layout is the only format with a required ABI.
+        if packed:
+            from hcu_vllm_das.environment import optional_custom_ops_allowed
+            if not optional_custom_ops_allowed():
+                raise ValueError("GLM Loop packed sparse banks require HCU custom ops")
+            if attention.backend not in (None, AttentionBackendEnum.FLASHMLA_SPARSE):
+                raise ValueError("GLM Loop fp8_ds_mla requires FLASHMLA_SPARSE")
         attention.sparse_mla_force_mqa = True
 
     @staticmethod
@@ -143,6 +148,12 @@ def register():
                 publication.append((MODELS_CONFIG_MAP, name, GlmLoopModelConfig))
             ModelRegistry.register_model(name, target)
             publication.append((ModelRegistry.models, name, ModelRegistry.models[name]))
+        # This backport reuses the eager V32 backbone. As with Core's GLM
+        # DSA, dynamic DeepEP prefill needs a graph break around dispatch.
+        from vllm.config import vllm as config_module
+        from hcu_vllm_das.graph_defaults import register_breakable_architectures
+
+        register_breakable_architectures(config_module, TARGETS)
         from vllm.v1 import utils as engine_utils
         engine_utils.rust_frontend_args = rust_media_args(engine_utils.rust_frontend_args)
         publication.append((vars(engine_utils), "rust_frontend_args", engine_utils.rust_frontend_args))

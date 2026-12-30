@@ -14,6 +14,7 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import tempfile
 import subprocess
@@ -204,6 +205,17 @@ PORTABLE_AUXILIARY = (
     'README.md', 'README.zh-CN.md', 'adapter_extension/README.md', 'setup.py',
     'tests/fixtures/artifacts.py',
     'skills/upgrading-vllm-hcu-upstream-first/references/glm4-linear-nn.md',
+    'skills/vllm-hcu-mr-review/scripts/mr_review.py',
+    # These portable tests read sources directly, outside the installed wheel.
+    'benchmarks/minimax31/compare.py',
+    'benchmarks/minimax31/prefill_schedule_audit.py',
+    'benchmarks/minimax31/qualify_projections.py',
+    'experiments/hy4_tp8/serve_tp8.sh',
+    'experiments/kimi31_slimquant_preload/plan_small_fixture.py',
+    'experiments/kimi31_slimquant_preload/materialize_small_fixture.py',
+    'vllm_hcu/models/hy_v4_flash/hisparse.py',
+    'vllm_hcu/models/hy_v4_flash/nvidia/dfly_speculator.py',
+    'docker/Dockerfile.v036-ci-candidate',
 )
 
 
@@ -654,8 +666,9 @@ def main():
                            HCU_VLLM036_GRAPH_LIVE='1', HCU_VLLM036_AITER_INT8_LIVE='1',
                            HCU_SLIMQUANT_LIVE='1')
         installed_version, installed_root = _installed_vllm(environment)
-        if _vllm_release(installed_version)[:2] != (0, 36):
-            raise ValueError('installed image must provide epoch-zero vLLM 0.36')
+        target = runpy.run_path(str(ROOT / '.github/scripts/hcu_ci/vllm_target.py'))['read_target']()[0]
+        if _vllm_release(installed_version)[:2] != _vllm_release(target)[:2]:
+            raise ValueError('installed image must provide epoch-zero vLLM ' + target.rsplit('.', 1)[0])
         _install_plugin(environment)
         if args.tier == 'portable':
             environment.pop('HCU_DSV4_PEER_SOURCE', None)

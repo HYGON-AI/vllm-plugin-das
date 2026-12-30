@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
-from unittest.mock import patch
+import urllib.error
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -21,13 +22,17 @@ RESOLVER_SPEC = importlib.util.spec_from_file_location(
     'v036_run_resolver', ROOT / '.github/scripts/hcu_ci/resolve_v036_run.py')
 RESOLVER = importlib.util.module_from_spec(RESOLVER_SPEC)
 RESOLVER_SPEC.loader.exec_module(RESOLVER)
+DISPATCH_SPEC = importlib.util.spec_from_file_location(
+    'v036_pr_dispatch', ROOT / '.github/scripts/hcu_ci/v036_pr_dispatch.py')
+DISPATCH = importlib.util.module_from_spec(DISPATCH_SPEC)
+DISPATCH_SPEC.loader.exec_module(DISPATCH)
 
 
 class AuthorizationTests(unittest.TestCase):
     def authorize(self, author_permission, *, ready=False,
                   label_permission='write', api_failure=False,
-                  action='labeled', event_label='ready-hcu'):
-        event = {'action': action, 'label': {'name': event_label},
+                  action='labeled', event_label='ready-hcu', sender='reviewer'):
+        event = {'action': action, 'label': {'name': event_label}, 'sender': {'login': sender},
                  'pull_request': {
                      'number': 42, 'user': {'login': 'contributor'},
                      'labels': [{'name': 'ready-hcu'}] if ready else []}}
@@ -97,6 +102,7 @@ class AuthorizationTests(unittest.TestCase):
 
     def test_untrusted_label_actor_and_api_failure_fail_closed(self):
         for options in [{'ready': True, 'label_permission': 'read'},
+                        {'ready': True, 'sender': 'other'},
                         {'api_failure': True}]:
             with self.subTest(options=options):
                 result, output = self.authorize('read', **options)
@@ -116,8 +122,17 @@ class ReleaseGateTests(unittest.TestCase):
 
     def gate(self, **overrides):
         return subprocess.run(['bash', '--noprofile', '--norc', '-e', '-c', self.script],
-                              env={**os.environ, **self.good, **overrides},
+                              env={**os.environ, 'GITHUB_EVENT_NAME': 'push', **self.good, **overrides},
                               capture_output=True, text=True).returncode
+
+    def test_pr_gate_needs_the_confirmed_child(self):
+        values = dict(GITHUB_EVENT_NAME='pull_request_target', SOURCE_RESULT='skipped',
+                      IMAGE_RESULT='skipped', DEVICE_RESULT='skipped', GFX938_RESULT='skipped',
+                      DISPATCH_RESULT='success', CONFIRM_RESULT='success')
+        self.assertEqual(self.gate(**values), 0)
+        for field in ('DISPATCH_RESULT', 'CONFIRM_RESULT', 'AUTH_RESULT'):
+            for status in ('failure', 'cancelled', 'skipped', ''):
+                self.assertNotEqual(self.gate(**{**values, field: status}), 0)
 
     def test_only_completed_selected_pipeline_or_docs_only_pass(self):
         self.assertEqual(self.gate(), 0)
@@ -259,13 +274,231 @@ class ManualPrTests(unittest.TestCase):
         self.assertEqual(self.calls, ['/repos/test/repository/pulls/42'])
 
 
+class DispatchTests(unittest.TestCase):
+    def test_selection_uses_both_sides_of_renames_and_falls_back_on_incomplete_data(self):
+        with patch.object(DISPATCH, 'github') as api:
+            api.return_value = [{'status': 'renamed', 'filename': 'notes.md', 'previous_filename': 'tools/x.py'}]
+            self.assertEqual(DISPATCH.changed_paths('42', 1), ['notes.md', 'tools/x.py'])
+            self.assertEqual(DISPATCH.changed_paths('42', 2), ['.github/'])
+            self.assertEqual(DISPATCH.changed_paths('42', 3001), ['.github/'])
+            api.return_value = [{'status': 'added', 'filename': 'x.py\nnotes.md'}]
+            self.assertEqual(DISPATCH.changed_paths('42', 1), ['.github/'])
+
+    def test_dispatch_is_bound_to_main_and_api_response_id(self):
+        with patch.object(DISPATCH, 'github', return_value={'workflow_run_id': 88}) as api:
+            self.assertEqual(DISPATCH.dispatch('42', 'a' * 40, '77'), 88)
+            api.assert_called_once_with('actions/workflows/hcu-pr-ci-v036.yml/dispatches', {
+                'ref': 'main', 'inputs': {'pr_number': '42', 'expected_head': 'a' * 40, 'authorization_run': '77'},
+            })
+            api.return_value = {'workflow_run_id': True}
+            with self.assertRaises(ValueError):
+                DISPATCH.dispatch('42', 'a' * 40, '77')
+
+    def child_context(self):
+        env = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REPOSITORY='test/repository',
+                   GITHUB_REF='refs/heads/main', GITHUB_SHA='b' * 40, GITHUB_ACTOR='github-actions[bot]',
+                   GITHUB_RUN_ID='88', GITHUB_RUN_ATTEMPT='1')
+        event = {'inputs': dict(pr_number='42', expected_head='a' * 40, authorization_run='77')}
+        pull = dict(number=42, state='open', head={'sha': 'a' * 40},
+                    base={'ref': 'main', 'sha': 'b' * 40, 'repo': {'full_name': 'test/repository'}})
+        parent = dict(id=77, event='pull_request_target', path=RESOLVER.WORKFLOW, status='in_progress')
+        job = dict(name='Confirm HCU 88 for PR 42 at ' + 'a' * 40, status='in_progress')
+
+        def github(path):
+            return {'pulls/42': pull, 'actions/runs/77': parent,
+                    'actions/runs/77/jobs?filter=latest&per_page=100': {'jobs': [job]}}[
+                        path.removeprefix('/repos/test/repository/')]
+
+        return event, env, parent, job, pull, github
+
+    def test_child_recovers_one_503_per_read_and_checks_fresh_data(self):
+        for endpoint in ('/actions/runs/77', '/jobs?filter=latest&per_page=100', '/pulls/42'):
+            for wrapped in (True, False):
+                event, env, *_, github = self.child_context()
+                seen = []
+
+                def read(path):
+                    seen.append(path)
+                    if path.endswith(endpoint) and seen.count(path) == 1:
+                        error = urllib.error.HTTPError(path, 503, 'Unavailable', {}, None)
+                        if not wrapped:
+                            raise error
+                        with patch.object(RESOLVER.AUTH.urllib.request, 'urlopen', side_effect=error):
+                            return RESOLVER.AUTH._github_json('https://example.invalid' + path, 'test')
+                    return github(path)
+
+                with self.subTest(endpoint=endpoint, wrapped=wrapped), patch.object(RESOLVER.time, 'sleep') as delay:
+                    self.assertEqual(RESOLVER.resolve(event, env, read)['dispatch_authorized'], 'true')
+                    self.assertEqual(len(seen), 4)
+                    self.assertEqual(sum(path.endswith(endpoint) for path in seen), 2)
+                    delay.assert_called_once_with(2)
+
+    def test_child_rejects_missing_authorization_after_retry(self):
+        for index in range(3):
+            event, env, parent, job, pull, _ = self.child_context()
+            responses = [parent, {'jobs': [job]}, pull]
+            responses.insert(index, urllib.error.HTTPError('read', 503, 'Unavailable', {}, None))
+            if index == 0:
+                parent['status'] = 'completed'
+            elif index == 1:
+                job['name'] = 'Confirm HCU 89 for PR 42 at ' + 'a' * 40
+            else:
+                pull['head']['sha'] = 'c' * 40
+            api = Mock(side_effect=responses)
+            with self.subTest(index=index), patch.object(RESOLVER.time, 'sleep') as delay:
+                with self.assertRaises(RESOLVER.AUTH.AuthorizationError):
+                    RESOLVER.resolve(event, env, api)
+                self.assertEqual(api.call_count, index + 2)
+                delay.assert_called_once_with(2)
+
+    def test_child_does_not_retry_permanent_errors_or_extend_queue_budget(self):
+        event, env, *_ = self.child_context()
+        for code, count in [(503, 3), (403, 1), (404, 1)]:
+            api = Mock(side_effect=urllib.error.HTTPError('read', code, 'Unavailable', {}, None))
+            with self.subTest(code=code), patch.object(RESOLVER.time, 'sleep') as delay:
+                with self.assertRaises(urllib.error.HTTPError):
+                    RESOLVER.resolve(event, env, api)
+                self.assertEqual(api.call_count, count)
+                self.assertEqual([c.args[0] for c in delay.call_args_list], [2, 4][:count - 1])
+        api = Mock(side_effect=TimeoutError())
+        with patch.object(RESOLVER, 'CONFIRM_QUEUE_SECONDS', 1), patch.object(RESOLVER.time, 'sleep') as delay:
+            with self.assertRaises(TimeoutError):
+                RESOLVER.resolve(event, env, api)
+            api.assert_called_once()
+            delay.assert_not_called()
+
+    def test_bot_needs_active_confirmation_for_this_exact_child_and_pr(self):
+        event, env, parent, job, pull, github = self.child_context()
+        result = RESOLVER.resolve(event, env, github)
+        self.assertEqual(result['head_sha'], 'a' * 40)
+        self.assertEqual(result['dispatch_authorized'], 'true')
+        self.assertEqual(result['manual_authorized'], '')
+        for obj, changes in [
+            (parent, {'event': 'push'}), (parent, {'status': 'completed'}), (parent, {'path': 'other.yml'}),
+            (env, {'GITHUB_ACTOR': 'someone'}), (env, {'GITHUB_RUN_ATTEMPT': '2'}),
+            (env, {'GITHUB_RUN_ID': '89'}), (env, {'GITHUB_SHA': 'c' * 40}),
+            (job, {'name': job['name'].replace('42', '41')}), (job, {'status': 'completed'}),
+            (event['inputs'], {'candidate_image': 'custom'}), (pull['head'], {'sha': 'd' * 40}),
+        ]:
+            with self.subTest(changes=changes), patch.dict(obj, changes), patch.object(RESOLVER.time, 'sleep'):
+                with self.assertRaises(RESOLVER.AUTH.AuthorizationError):
+                    RESOLVER.resolve(event, env, github)
+
+    def test_parent_must_start_before_deadline_and_stay_active(self):
+        env = dict(GITHUB_REPOSITORY='test/repository', GITHUB_ACTOR='github-actions[bot]',
+                   GITHUB_RUN_ID='88', GITHUB_RUN_ATTEMPT='1')
+        marker = 'Confirm HCU 88 for PR 42 at ' + 'a' * 40
+
+        def wait(start, *, cancelled=False, name=marker):
+            now = 0
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def github(path):
+                if '/jobs?' in path:
+                    if not now:
+                        return {'jobs': []}
+                    status = 'in_progress' if now >= start else 'queued'
+                    return {'jobs': [dict(name=name, status=status)]}
+                return dict(id=77, event='pull_request_target', path=RESOLVER.WORKFLOW,
+                            status='completed' if cancelled and now >= 30 else 'in_progress')
+
+            with patch.object(RESOLVER.time, 'monotonic', lambda: now), patch.object(RESOLVER.time, 'sleep', sleep):
+                RESOLVER.check_dispatch(env, github, '77', '42', 'a' * 40)
+            return now
+
+        for delay in (65, 90):
+            self.assertGreaterEqual(wait(delay), delay)
+        with self.assertRaisesRegex(RESOLVER.AUTH.AuthorizationError, 'inactive'):
+            wait(90, cancelled=True)
+        with self.assertRaisesRegex(RESOLVER.AUTH.AuthorizationError, 'identity mismatch'):
+            wait(90, name=marker.replace('88', '89'))
+        with self.assertRaisesRegex(RESOLVER.AUTH.AuthorizationError, 'timed out'):
+            wait(RESOLVER.CONFIRM_QUEUE_SECONDS)
+
+    def test_retry_transient_result_reads_but_never_repeat_dispatch(self):
+        run = dict(id=88, event='workflow_dispatch', head_branch='main', head_sha='b' * 40,
+                   path=RESOLVER.WORKFLOW, status='completed', conclusion='success', run_attempt=1)
+        jobs = [dict(name=name, conclusion='success') for name in DISPATCH.REQUIRED]
+        responses = [TimeoutError(), run, urllib.error.URLError(TimeoutError()), {'jobs': jobs}]
+        with patch.object(DISPATCH, 'github', side_effect=responses) as api, patch.object(DISPATCH.time, 'sleep'):
+            DISPATCH.confirm('88', 'b' * 40)
+            self.assertEqual(api.call_count, 4)
+        with patch.object(DISPATCH, 'github', side_effect=TimeoutError) as api, patch.object(DISPATCH.time, 'sleep'):
+            with self.assertRaises(TimeoutError):
+                DISPATCH.confirm('88', 'b' * 40)
+            self.assertEqual(api.call_count, 3)
+            api.reset_mock()
+            with self.assertRaises(TimeoutError):
+                DISPATCH.dispatch('42', 'a' * 40, '77')
+            api.assert_called_once()
+
+    def test_final_pr_read_retries_503_and_validates_the_fresh_head(self):
+        env = dict(PR_NUMBER='42', HEAD_SHA='a' * 40, BASE_SHA='b' * 40, CHILD_ID='88',
+                   GITHUB_REPOSITORY='test/repository', GITHUB_EVENT_NAME='pull_request_target',
+                   GITHUB_SERVER_URL='https://github.com')
+        pr = dict(state='open', head={'sha': env['HEAD_SHA']},
+                  base=dict(ref='main', sha=env['BASE_SHA'], repo={'full_name': env['GITHUB_REPOSITORY']}))
+        for changed in (False, True):
+            failure = urllib.error.HTTPError('pulls/42', 503, 'Unavailable', {}, None)
+            final = dict(pr, head={'sha': 'c' * 40}) if changed else pr
+            with self.subTest(changed=changed), patch.dict(os.environ, env), \
+                    patch.object(DISPATCH.sys, 'argv', ['dispatch.py', 'confirm']), \
+                    patch.object(DISPATCH, 'confirm') as confirm, patch.object(DISPATCH.time, 'sleep') as delay, \
+                    patch.object(DISPATCH, 'github', side_effect=[pr, failure, final]) as api:
+                if changed:
+                    with self.assertRaisesRegex(ValueError, 'PR or main changed'):
+                        DISPATCH.main()
+                else:
+                    DISPATCH.main()
+                confirm.assert_called_once_with('88', env['BASE_SHA'])
+                self.assertEqual([c.args for c in api.call_args_list], [('pulls/42',)] * 3)
+                delay.assert_called_once_with(2)
+
+    def test_pr_read_bounds_retries_and_rejects_permission_errors_immediately(self):
+        for code, calls in [(503, 3), (403, 1), (404, 1)]:
+            error = urllib.error.HTTPError('pulls/42', code, 'Unavailable', {}, None)
+            with self.subTest(code=code), patch.object(DISPATCH.time, 'sleep') as delay, \
+                    patch.object(DISPATCH, 'github', side_effect=error) as api:
+                with self.assertRaises(urllib.error.HTTPError):
+                    DISPATCH.live_pr('42', 'a' * 40, 'b' * 40)
+                self.assertEqual(api.call_count, calls)
+                self.assertEqual(delay.call_count, calls - 1)
+
+    def test_confirm_rejects_unrelated_or_incomplete_child_even_when_green(self):
+        run = dict(id=88, event='workflow_dispatch', head_branch='main', head_sha='b' * 40,
+                   path=RESOLVER.WORKFLOW, status='completed', conclusion='success', run_attempt=1)
+        jobs = [dict(name=name, conclusion='success') for name in DISPATCH.REQUIRED]
+        with patch.object(DISPATCH, 'github', side_effect=lambda p: {'jobs': jobs} if '/jobs?' in p else run):
+            DISPATCH.confirm('88', 'b' * 40)
+            for job in jobs:
+                with patch.dict(job, conclusion='skipped'), self.assertRaises(ValueError):
+                    DISPATCH.confirm('88', 'b' * 40)
+            for change in [{'conclusion': 'cancelled'}, {'id': 89}, {'head_sha': 'c' * 40}, {'run_attempt': 2}]:
+                with patch.dict(run, change), self.assertRaises(ValueError):
+                    DISPATCH.confirm('88', 'b' * 40)
+
+
 class WorkflowTargetTests(unittest.TestCase):
     def test_every_submitted_code_checkout_uses_validated_target(self):
         from test_v036_ci_image_policy import job_block
         source = (ROOT / '.github/workflows/hcu-pr-ci-v036.yml').read_text()
-        for name in ['select', 'v036-source-contract', 'v036-device-gfx936', 'v036-device-gfx938']:
+        self.assertEqual(source.count('actions: write'), 1)
+        sender = job_block(source, 'dispatch-device')
+        self.assertIn('actions: write', sender)
+        self.assertIn("needs.authorize-device.outputs.authorized == 'true'", sender)
+        for name in ['select', 'dispatch-device', 'confirm-device']:
+            job = job_block(source, name)
+            self.assertIn('ref: ${{ needs.resolve-target.outputs.trusted_sha }}', job)
+            self.assertNotIn('ref: ${{ needs.resolve-target.outputs.head_sha }}', job)
+            self.assertNotIn('secrets.', job)
+        for name in ['v036-source-contract', 'v036-device-gfx936', 'v036-device-gfx938']:
             with self.subTest(job=name):
                 job = job_block(source, name)
+                self.assertIn("if: github.event_name != 'pull_request_target'", job)
+                self.assertNotIn('actions: write', job)
                 checkout = job.split('uses: actions/checkout@v4', 1)[1].split('\n      - ', 1)[0]
                 self.assertIn('ref: ${{ needs.resolve-target.outputs.head_sha }}', checkout)
                 self.assertNotIn('github.sha', checkout)

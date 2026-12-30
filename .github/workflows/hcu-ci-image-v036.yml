@@ -7,6 +7,8 @@ on:
     paths:
       - '.github/workflows/hcu-ci-image-v036.yml'
       - '.github/scripts/hcu_ci/v036_candidate_image.py'
+      - '.github/scripts/hcu_ci/vllm_target.py'
+      - 'adapter_extension/src/hcu_vllm_das/version.py'
       - 'docker/Dockerfile.v036-ci-candidate'
   workflow_dispatch:
     inputs:
@@ -106,7 +108,8 @@ jobs:
       - name: Build and inspect complete candidate
         run: |
           set -euo pipefail
-          tag="$HARBOR_SITE/jenkins/model_test_env/vllm:ci-0.36.0-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          release="$(python3 -ISB .github/scripts/hcu_ci/vllm_target.py)"
+          tag="$HARBOR_SITE/jenkins/model_test_env/vllm:ci-${release#v}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "CANDIDATE_TAG=$tag" >> "$GITHUB_ENV"
           docker pull "$BASE_IMAGE"
           docker build --network=none --build-arg "BASE_IMAGE=$BASE_IMAGE" \

@@ -23,6 +23,10 @@ def test_public_ct_raw_loading_full_forward_and_changed_graph(dtype, tokens):
 
 
 def test_public_ct_small_config_miss_full_forward_and_changed_graph():
+    _run_component('bfloat16', 3, True, force_miss=True)
+
+
+def test_public_ct_small_automatic_plan_full_forward_and_changed_graph():
     _run_component('bfloat16', 3, True)
 
 
@@ -31,7 +35,7 @@ def test_public_ct_w8a8_tp8_rank1_moe_c_and_changed_graph(id_dtype):
     _run_component('bfloat16', 16, False, tp_w8a8=True, id_dtype=id_dtype)
 
 
-def _run_component(dtype, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
+def _run_component(dtype, tokens, small, *, tp_w8a8=False, id_dtype='int32', force_miss=False):
     if os.environ.get('HCU_VLLM036_AITER_INT8_LIVE') != '1':
         pytest.skip('set HCU_VLLM036_AITER_INT8_LIVE=1 for public CT forward')
     env = dict(os.environ)
@@ -41,6 +45,8 @@ def _run_component(dtype, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
         '--dtype', dtype, '--tokens', str(tokens)] + (['--small'] if small else [])
     if tp_w8a8:
         command.extend(['--tp-w8a8', '--id-dtype', id_dtype])
+    if force_miss:
+        command.append('--force-miss')
     process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
@@ -53,12 +59,15 @@ def _run_component(dtype, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
     rows = [json.loads(line[len(TAG):]) for line in stdout.splitlines() if line.startswith(TAG)]
     assert len(rows) == 1 and rows[0]['graph_replays'] == 6, stdout
     assert rows[0]['raw_generations'] == 2
-    assert rows[0]['route'] == ('moe_c' if tp_w8a8 else 'official-triton' if small else 'asm')
+    if small and not force_miss:
+        assert rows[0]['route'] in ('aiter-triton', 'official-triton')
+    else:
+        assert rows[0]['route'] == ('moe_c' if tp_w8a8 else 'official-triton' if small else 'asm')
     if tp_w8a8:
         assert rows[0]['id_dtype'] == id_dtype
 
 
-def _metrics(actual, reference, *, tp_w8a8=False):
+def _metrics(actual, reference, *, relative_peak=False):
     import torch
     assert actual.shape == reference.shape and actual.dtype == reference.dtype
     assert torch.isfinite(actual).all() and torch.isfinite(reference).all()
@@ -72,8 +81,8 @@ def _metrics(actual, reference, *, tp_w8a8=False):
     assert rms >= 1e-3, rms
     result = dict(reference_rms=rms, nmae=nmae, nrmse=nrmse, max_abs_error=error)
     assert nmae <= .03 and nrmse <= .03, result
-    if tp_w8a8:
-        # The TP8 workload has a different output scale. Apply the same
+    if relative_peak:
+        # Independent BF16 W8A8 implementations round differently. Apply the same
         # relative budget to the infinity norm, without dividing by tiny logits.
         import math
         assert reference.dtype == torch.bfloat16
@@ -213,10 +222,15 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
             weights=dict(num_bits=8, type='int', strategy='channel', symmetric=True),
             input_activations=dict(num_bits=8, type='int', strategy='token', symmetric=True, dynamic=True))})
     states, plans = [], []
+    vendor_outputs = []
     counts = dict(asm=0, official_triton=0)
     if tp_w8a8:
         counts.update(shuffle=0, moe_c=0)
     def observe(frame, event, result):
+        if small and event == 'return' and frame.f_code is vendor.aiter_moe.__code__:
+            plan = frame.f_locals['moe_config']
+            assert plan.solution_type == vendor.MoeSolutionType.TRITON
+            vendor_outputs.append(result.clone())
         if tp_w8a8 and event == 'call':
             if frame.f_code is vendor.aiter_moe_shfl_weight.__code__:
                 counts['shuffle'] += 1
@@ -264,7 +278,7 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
             else:
                 _load(layer, raw)
             _load(twin, raw)
-            if not tp_w8a8:
+            if not (tp_w8a8 or small):
                 del raw
             current = {name:p.data_ptr() for name,p in layer.named_parameters()}
             if pointers is None: pointers = current
@@ -276,7 +290,18 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
                 sys.setprofile(observe)
                 try: initial = forward().clone()
                 finally: sys.setprofile(None)
-                _metrics(initial, twin.forward_modular(*inputs), tp_w8a8=tp_w8a8)
+                if small:
+                    # Identify the call actually executed. A missing tuned CSV
+                    # can still produce a valid AITER Triton plan.
+                    assert len(vendor_outputs) + counts['official_triton'] == 1
+                    layout = layer.quant_method.moe_kernel.fused_experts._tp_layout
+                    found, plan = layout.raw(tokens)
+                    assert bool(vendor_outputs) == found
+                    if vendor_outputs:
+                        assert plan.solution_type == vendor.MoeSolutionType.TRITON
+                        torch.testing.assert_close(initial, vendor_outputs[0], atol=0, rtol=0)
+                compare_cpu = tp_w8a8 or bool(vendor_outputs)
+                _metrics(initial, twin.forward_modular(*inputs), relative_peak=compare_cpu)
                 del initial
                 for _ in range(2): forward()
                 torch.cuda.synchronize()
@@ -289,11 +314,11 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
             for state in (0, 1, 2):
                 change(generation, state)
                 inputs = tuple(t.clone() for t in (x, weights, ids))
-                if tp_w8a8:
+                if compare_cpu:
                     oracle = _cpu_w8a8(inputs, raw)
                 eager = forward().clone()
                 reference = twin.forward_modular(*inputs).clone()
-                if tp_w8a8:
+                if compare_cpu:
                     change(generation, state)
                 graph.replay(); torch.cuda.synchronize()
                 saved = output.clone()
@@ -303,21 +328,23 @@ def _component(dtype_name, tokens, small, *, tp_w8a8=False, id_dtype='int32'):
                     assert not torch.count_nonzero(saved)
                     states.append(dict(generation=generation,state=state,
                         deliberate_zero_route=True))
-                elif tp_w8a8:
+                elif compare_cpu:
                     torch.testing.assert_close(saved, eager, atol=0, rtol=0)
                     states.append(dict(generation=generation,state=state,
-                        official_triton=_metrics(saved, reference, tp_w8a8=True),
-                        eager_exact=True, cpu=_metrics(saved.cpu(), oracle, tp_w8a8=True),
-                        triton_cpu=_metrics(reference.cpu(), oracle, tp_w8a8=True)))
+                        official_triton=_metrics(saved, reference, relative_peak=True),
+                        eager_exact=True, cpu=_metrics(saved.cpu(), oracle, relative_peak=True),
+                        triton_cpu=_metrics(reference.cpu(), oracle, relative_peak=True)))
                 else:
                     states.append(dict(generation=generation,state=state,
                         official_triton=_metrics(saved,reference),eager=_metrics(saved,eager)))
                 if state == 2: assert not torch.count_nonzero(saved[0])
                 del eager, reference, saved
-            if tp_w8a8:
+            if tp_w8a8 or small:
                 del raw
     route = 'moe_c' if tp_w8a8 else 'official-triton' if small else 'asm'
-    assert counts['asm'] == int(route == 'asm') and counts['official_triton'] == int(small), counts
+    if vendor_outputs:
+        route = 'aiter-triton'
+    assert counts['asm'] == int(route == 'asm') and counts['official_triton'] == int(route == 'official-triton'), counts
     if tp_w8a8:
         assert counts['moe_c'] == 2 and counts['shuffle'] == 2, counts
         assert any(plan['found'] and plan['solution'] == 'moe_c' for plan in plans), plans
@@ -343,7 +370,19 @@ if __name__ == '__main__':
     parser.add_argument('--dtype', choices=['bfloat16','float16'], required=True)
     parser.add_argument('--tokens', type=int, required=True)
     parser.add_argument('--small', action='store_true')
+    parser.add_argument('--force-miss', action='store_true')
     parser.add_argument('--tp-w8a8', action='store_true')
     parser.add_argument('--id-dtype', choices=['int32', 'int64'], default='int32')
     args = parser.parse_args()
-    _component(args.dtype,args.tokens,args.small,tp_w8a8=args.tp_w8a8,id_dtype=args.id_dtype)
+    if args.force_miss:
+        from unittest.mock import patch
+        from hcu_vllm_das.moe import int8_moec
+
+        assert args.small and not args.tp_w8a8
+        # Control just the plan lookup in this isolated child. Do not replace
+        # the registered provider, the weight loader or either execution path.
+        with patch.object(int8_moec, '_automatic', return_value=(False, None)) as miss:
+            _component(args.dtype, args.tokens, True)
+            miss.assert_called()
+    else:
+        _component(args.dtype,args.tokens,args.small,tp_w8a8=args.tp_w8a8,id_dtype=args.id_dtype)

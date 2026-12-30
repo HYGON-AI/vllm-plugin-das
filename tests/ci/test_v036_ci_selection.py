@@ -16,6 +16,39 @@ EXPECTED = {'v036-source-contract', 'v036-device-gfx936', 'v036-device-gfx938'}
 
 
 class SelectionTests(unittest.TestCase):
+    def test_registration_checks_explicit_functions_without_importing_tests(self):
+        from verify_v036_registration import verify
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = 'tests/vllm036/test_device.py'
+            test = root / name
+            test.parent.mkdir(parents=True)
+            test.write_text('raise RuntimeError("do not import device tests")\n'
+                            'def test_graph(): pass\n'
+                            'async def test_async(): pass\n', encoding='utf-8')
+            tiers = {'device': [name], 'qualify-gfx936': [
+                name + '::test_graph', name + '::test_async']}
+            verify(root, tiers)
+            test.write_text('def test_renamed(): pass\n'
+                            'class TestNested:\n    def test_graph(self): pass\n'
+                            'async def test_async(): pass\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'qualify-gfx936.*::test_graph'):
+                verify(root, tiers)
+
+    def test_registration_rejects_unmapped_missing_and_duplicate_tests(self):
+        from verify_v036_registration import verify
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = 'tests/vllm036/nested/test_new.py'
+            (root / name).parent.mkdir(parents=True)
+            (root / name).touch()
+            verify(root, {'device': [name], 'device-gfx938': [name]})
+            for tiers in ({}, {'portable': []}, {'device': [name, name]},
+                          {'source': [name, 'missing.py']},
+                          {'qualify-gfx936': [name + '::test_one']}):
+                with self.subTest(tiers=tiers), self.assertRaises(ValueError):
+                    verify(root, tiers)
+
     def ids(self, paths, **kwargs):
         result = select_jobs(paths, **kwargs)
         self.assertEqual({j['id'] for j in result['jobs']}, EXPECTED)
@@ -279,14 +312,32 @@ class SelectionTests(unittest.TestCase):
 
     def test_workflow_is_release_scoped_and_keeps_cpu_device_separate(self):
         source = (ROOT / '.github/workflows/hcu-pr-ci-v036.yml').read_text()
-        self.assertIn('--release v0.36.0', source)
-        self.assertIn('v0.36.0', source)
+        self.assertIn('--release "$RELEASE_REF"', source)
+        self.assertIn('RELEASE_REF: ${{ needs.resolve-target.outputs.release }}', source)
+        self.assertIn('ref: ${{ needs.resolve-target.outputs.upstream_sha }}', source)
         self.assertIn('HCU_CI_IMAGE_V036', source)
         self.assertNotIn('HCU_CI_IMAGE_V0281', source)
         self.assertIn('\n  pull_request_target:\n', source)
         self.assertNotIn('\n  pull_request:\n', source)
         for job in EXPECTED:
             self.assertIn(job + ':', source)
+
+    def test_release_target_is_literal_and_cannot_execute_package_code(self):
+        from vllm_target import read_target
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'version.py'
+            source = ("raise AssertionError('must not import')\n"
+                      "TARGET_VLLM_RELEASE = (1, 2, 3)\n"
+                      "VLLM_UPSTREAM_COMMIT = '" + 'b' * 40 + "'\n")
+            path.write_text(source)
+            self.assertEqual(read_target(path), ('1.2.3', 'b' * 40))
+            for broken in (source.replace('1, 2, 3', 'True, 2, 3'),
+                           source.replace('b' * 40, 'main'),
+                           source.replace('(1, 2, 3)', 'load_version()'),
+                           source + "TARGET_VLLM_RELEASE = (0, 1, 2)\n"):
+                path.write_text(broken)
+                with self.assertRaises(ValueError):
+                    read_target(path)
 
     def test_source_runner_does_not_discover_a_legacy_platform_plugin(self):
         sys.path.insert(0, str(ROOT / 'tools'))

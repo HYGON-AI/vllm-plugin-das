@@ -7,19 +7,62 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import sys
+import time
 
 SPEC = importlib.util.spec_from_file_location(
     "hcu_authorization", Path(__file__).with_name("check_hcu_ci_authorization.py")
 )
 AUTH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(AUTH)
+VERSION, UPSTREAM_SHA = runpy.run_path(str(Path(__file__).with_name("vllm_target.py")))["read_target"]()
 
 
 def sha(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
         raise AUTH.AuthorizationError("expected a complete lowercase commit SHA")
     return value
+
+
+WORKFLOW = ".github/workflows/hcu-pr-ci-v036.yml"
+CONFIRM_QUEUE_SECONDS = 15 * 60
+
+
+def check_dispatch(environment, github, parent, number, head):
+    """Bind the child to an active, trusted PR job naming this exact child ID."""
+    if (environment["GITHUB_ACTOR"] != "github-actions[bot]"
+            or not isinstance(parent, str) or not re.fullmatch(r"[1-9][0-9]*", parent)
+            or environment["GITHUB_RUN_ATTEMPT"] != "1"):
+        raise AUTH.AuthorizationError("invalid automatic dispatch identity")
+    child = environment["GITHUB_RUN_ID"]
+    # A repository token or an existing label alone is never authorization.
+    # Only the parent receives this child ID in the response to its POST.
+    marker = f"Confirm HCU {child} for PR {number} at {head}"
+    path = f'/repos/{environment["GITHUB_REPOSITORY"]}/actions/runs/{parent}'
+    deadline = time.monotonic() + CONFIRM_QUEUE_SECONDS
+    while time.monotonic() < deadline:
+        run = AUTH.read_with_retry(github, path, deadline=deadline)
+        if (run.get("event") != "pull_request_target" or run.get("path") != WORKFLOW
+                or run.get("status") != "in_progress" or str(run.get("id")) != parent):
+            raise AUTH.AuthorizationError("invalid or inactive authorization run")
+        jobs = AUTH.read_with_retry(
+            github, path + "/jobs?filter=latest&per_page=100", deadline=deadline
+        )["jobs"]
+        confirmations = [j for j in jobs if j["name"].startswith("Confirm HCU ")]
+        if confirmations:
+            if len(confirmations) != 1 or confirmations[0]["name"] != marker:
+                raise AUTH.AuthorizationError("parent confirmation identity mismatch")
+            status = confirmations[0]["status"]
+            if status not in ("queued", "waiting", "pending", "requested", "in_progress"):
+                raise AUTH.AuthorizationError("inactive parent confirmation job")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if confirmations and confirmations[0]["status"] == "in_progress":
+            return
+        time.sleep(min(10, remaining))
+    raise AUTH.AuthorizationError("timed out waiting for parent confirmation to start")
 
 
 def resolve(event, environment, github):
@@ -30,6 +73,7 @@ def resolve(event, environment, github):
     number = inputs.get("pr_number", "")
     expected = inputs.get("expected_head", "")
     candidate = inputs.get("candidate_image", "")
+    parent = inputs.get("authorization_run", "")
     if kind not in ("push", "workflow_dispatch", "pull_request_target"):
         raise AUTH.AuthorizationError("unsupported release event")
     if kind != "pull_request_target" and environment["GITHUB_REF"] != "refs/heads/main":
@@ -37,6 +81,8 @@ def resolve(event, environment, github):
     if candidate and (kind != "workflow_dispatch" or not number or not expected):
         raise AUTH.AuthorizationError("candidate image requires an exact-head manual PR run")
     manual_pr = kind == "workflow_dispatch" and bool(number or expected)
+    if parent and (not manual_pr or candidate):
+        raise AUTH.AuthorizationError("automatic dispatch requires a PR and the configured image")
     if manual_pr:
         if not isinstance(number, str) or not re.fullmatch(r"[1-9][0-9]*", number):
             raise AUTH.AuthorizationError("manual PR requires a positive pr_number")
@@ -50,9 +96,12 @@ def resolve(event, environment, github):
         expected = sha(pull.get("head", {}).get("sha"))
     else:
         return dict(head_sha=sha(environment["GITHUB_SHA"]), base_sha="",
-                    pr_number="", manual_authorized="", release="v0.36.0")
+                    pr_number="", manual_authorized="", release="v" + VERSION)
 
-    pull = github(f"/repos/{repository}/pulls/{number}")
+    if parent:
+        check_dispatch(environment, github, parent, number, expected)
+    # Read the live head and base *after* any runner queue delay.
+    pull = AUTH.read_with_retry(github, f"/repos/{repository}/pulls/{number}")
     if (not isinstance(pull, dict) or pull.get("state") != "open"
             or pull.get("number") != int(number)
             or pull.get("base", {}).get("ref") != "main"
@@ -60,17 +109,25 @@ def resolve(event, environment, github):
         raise AUTH.AuthorizationError("PR must be open against this repository's main")
     if sha(pull.get("head", {}).get("sha")) != expected:
         raise AUTH.AuthorizationError("PR head moved; dispatch the current expected_head")
-    if manual_pr:
+    if parent:
+        if sha(environment["GITHUB_SHA"]) != sha(pull["base"].get("sha")):
+            raise AUTH.AuthorizationError("main moved before dispatch")
+    elif manual_pr:
         actor = environment["GITHUB_ACTOR"]
         # Explicit dispatch binds this actor's authorization to expected_head.
         # A persistent ready-hcu label never grants manual authorization.
         from urllib.parse import quote
-        permission = github(f"/repos/{repository}/collaborators/{quote(actor, safe='')}/permission")
+        permission = AUTH.read_with_retry(
+            github, f"/repos/{repository}/collaborators/{quote(actor, safe='')}/permission"
+        )
         if permission.get("permission") not in AUTH.TRUSTED_PERMISSIONS:
             raise AUTH.AuthorizationError("manual PR execution requires a trusted dispatch actor")
-    return dict(head_sha=expected, base_sha=sha(pull["base"].get("sha")),
-                pr_number=number, manual_authorized="true" if manual_pr else "",
-                release="v0.36.0")
+    result = dict(head_sha=expected, base_sha=sha(pull["base"].get("sha")),
+                  pr_number=number, manual_authorized="true" if manual_pr and not parent else "",
+                  release="v" + VERSION)
+    if parent:
+        result["dispatch_authorized"] = "true"
+    return result
 
 
 def main():
@@ -80,6 +137,7 @@ def main():
             return AUTH._github_json(os.environ["GITHUB_API_URL"] + path,
                                      os.environ["GITHUB_TOKEN"])
         output = resolve(event, os.environ, github)
+        output["upstream_sha"] = UPSTREAM_SHA
         AUTH._write_outputs(output)
         print(json.dumps(output, sort_keys=True))
     except (AUTH.AuthorizationError, KeyError, OSError, ValueError, TypeError) as exc:
