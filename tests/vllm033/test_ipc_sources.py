@@ -732,18 +732,71 @@ def test_qwen3_vl_moe_forwarded_embeddings(pair, tmp_path, monkeypatch, mode):
     for module in (ipc_loader, ipc_loader.native):
         monkeypatch.setattr(module, "get_current_vllm_config", lambda: pair.runtime)
 
+    if mode == "zero_copy":
+        # CPU socket serialization copies tensors. Reopen each device handle
+        # as the same producer storage on both initial mapping and reload.
+        request_state = client._request_state
+
+        def shared_state(cache_key, *, is_reload=False):
+            state = request_state(cache_key, is_reload=is_reload)
+            for name, entry in state.entries.items():
+                entry.rebuild = lambda device_index, name=name: owner.model.get_parameter(name).detach()
+            return state
+
+        monkeypatch.setattr(client, "_request_state", shared_state)
+        copy_tensor = torch.Tensor.copy_
+        shared = {p.data_ptr() for p in owner.model.parameters()}
+
+        def private_copy(tensor, *args, **kwargs):
+            assert tensor.data_ptr() not in shared, "shared IPC write"
+            return copy_tensor(tensor, *args, **kwargs)
+
     # Two fresh consumers must both negotiate the unmodified request.
-    for _ in range(2):
+    for attempt in range(2):
         cfg = pair.runtime.model_config = copy.deepcopy(request)
+        if attempt == 0:
+            def fail_after_forward(**kw):
+                model = construct(cfg)
+                cfg.word_embeddings_untied_by_checkpoint = True
+                return model
+
+            monkeypatch.setattr(ipc_loader.native, "initialize_model", fail_after_forward)
+            with pytest.raises(CacheConfigMismatchError, match="tie_word_embeddings"):
+                client.load_model(pair.runtime, cfg)
+            assert client._cache_key is None
+            assert cfg.hf_text_config.tie_word_embeddings is True
+            assert not hasattr(cfg, "word_embeddings_untied_by_checkpoint")
+
         monkeypatch.setattr(ipc_loader.native, "initialize_model", lambda **kw: construct(cfg))
         target = client.load_model(pair.runtime, cfg)
         assert target.lm_head.weight is not target.model.embed_tokens.weight
         assert target._hcu_ipc_layout.tie_word_embeddings == (False, False, False, False)
-        assert torch.equal(target.lm_head.weight, owner.model.lm_head.weight)
-        client.load_weights(target, cfg)
+        before = {name: (p.data_ptr(), p.detach().clone()) for name, p in target.named_parameters()}
+        for name, source in owner.model.named_parameters():
+            address, value = before[name]
+            assert torch.equal(value, source)
+            assert (address == source.data_ptr()) == (mode == "zero_copy")
+            if mode == "copy":
+                with torch.inference_mode():
+                    source.add_(1)
+
         cfg.hf_text_config.tie_word_embeddings = True
         with pytest.raises(CacheConfigMismatchError, match="tie_word_embeddings"):
             client.load_weights(target, cfg)
+        for name, (address, value) in before.items():
+            assert target.get_parameter(name).data_ptr() == address
+            assert torch.equal(target.get_parameter(name), value)
+
+        cfg.hf_text_config.tie_word_embeddings = False
+        with monkeypatch.context() as patch:
+            if mode == "zero_copy":
+                patch.setattr(torch.Tensor, "copy_", private_copy)
+            client.load_weights(target, cfg)
+        for name, (address, value) in before.items():
+            assert target.get_parameter(name).data_ptr() == address
+            expected = value if mode == "zero_copy" else value + 1
+            assert torch.equal(target.get_parameter(name), expected)
+            assert torch.equal(owner.model.get_parameter(name), expected)
 
     # A different original request is not interchangeable, even if its
     # constructor would have produced the same layout.
