@@ -20,7 +20,7 @@ def _target_module() -> tuple[ModuleType, type, type]:
     class Qwen4ExpPLELayer:
         pass
 
-    Qwen4ExpPLELayer.__module__ = "vllm_hcu.models.qwen4_exp.amd.ple_layer"
+    Qwen4ExpPLELayer.__module__ = "vllm_hcu.models.qwen4_exp.ple_layer"
 
     class Qwen4ExpDecoderLayer:
         def forward(
