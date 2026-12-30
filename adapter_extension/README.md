@@ -60,6 +60,10 @@ library and all five exports without running any kernels.
 python3 -c 'from hcu_vllm_das.parallel.glm54_decode import library_path; print(library_path())'
 ```
 
+The DP8EP8 service also requires this build's packaged `hs_exact` kernel.
+The isolated wheel check verifies its ABI and the `hs_dsa10`, `hsread`, `words`
+and `fence` kernels for explicit HiSparse Decode benchmarks.
+
 The same build includes GLM54 IPC ABI 1 for online Graph. The release check
 loads ep4.so, ep8.so, ep12.so and ep16.so in a fresh environment and checks
 their exports, compiled widths and arena sizes. Install this wheel before
