@@ -310,6 +310,17 @@ def test_arc_gate_requires_both_backends_and_trusted_authorization(updates, stat
     assert result.returncode == status, result.stdout + result.stderr
 
 
+def test_arc_fork_image_is_immutable_and_preserves_repository_override():
+    steps = workflow("_hcu-pr-ci-k8s.yml")["jobs"]["resolve-image"]["steps"]
+    resolver = next(step for step in steps if step.get("id") == "image")
+    source = resolver["env"]["SOURCE_IMAGE"]
+    prefix, fallback, suffix = source.split("'")
+    assert prefix == "${{ vars.HCU_CI_IMAGE_V0281 || "
+    assert suffix == " }}"
+    assert "@sha256:" in fallback
+    assert arc.resolve_image(fallback) == fallback
+
+
 def test_workflow_keeps_pr_event_trusted_base_auth_and_head_only_execution():
     outer = workflow("hcu-pr-ci.yml")
     assert outer["on"]["pull_request"]["branches"] == ["v0.28.1-dev"]
