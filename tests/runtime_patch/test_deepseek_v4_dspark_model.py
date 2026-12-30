@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import sys
 from pathlib import Path
@@ -96,21 +97,28 @@ def test_dspark_adapter_construction_keeps_upstream_module_symbols(
     dspark_module: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class AMDDeepseekV4DecoderLayer(nn.Module):
+    class CoreDeepseekV4DecoderLayer(nn.Module):
         def __init__(self, *args, **kwargs) -> None:
             del args, kwargs
             super().__init__()
             self.ffn = SimpleNamespace(use_mega_moe=True)
 
-    amd_model = ModuleType("vllm.models.deepseek_v4.amd.model")
-    amd_model.DeepseekV4DecoderLayer = AMDDeepseekV4DecoderLayer
-    amd = ModuleType("vllm.models.deepseek_v4.amd")
-    amd.__path__ = []  # type: ignore[attr-defined]
-    amd.model = amd_model
+    # Read the patch target without importing the worker stack into this isolated test.
+    patch = REPO / "vllm_hcu/patch/worker/core_fix/patch_deepseek_v4_dspark_target.py"
+    target = next(
+        ast.literal_eval(node.value)
+        for node in ast.parse(patch.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "TARGET_MODULE"
+    )
+    core_model = ModuleType(target)
+    core_model.DeepseekV4DecoderLayer = CoreDeepseekV4DecoderLayer
+    core_backend = ModuleType(importlib.util.resolve_name("..", target))
+    core_backend.__path__ = []  # type: ignore[attr-defined]
+    core_backend.model = core_model
     platforms = ModuleType("vllm.platforms")
     platforms.current_platform = SimpleNamespace(device_type="cpu")
-    monkeypatch.setitem(sys.modules, amd.__name__, amd)
-    monkeypatch.setitem(sys.modules, amd_model.__name__, amd_model)
+    monkeypatch.setitem(sys.modules, core_backend.__name__, core_backend)
+    monkeypatch.setitem(sys.modules, core_model.__name__, core_model)
     monkeypatch.setitem(sys.modules, platforms.__name__, platforms)
 
     config = SimpleNamespace(
