@@ -23,7 +23,7 @@ import triton.language as tl
 _is_hcu = True
 _is_hcu_gfx938 = True
 _kv_layout_hcu_fa = False
-_AMD_LAUNCH_KWARGS = {"waves_per_eu": 4, "matrix_instr_nonkdim": 16}
+_ROCM_LAUNCH_KWARGS = {"waves_per_eu": 4, "matrix_instr_nonkdim": 16}
 
 
 def _extract_kv_strides(buf, page_size, is_value=False):
@@ -42,7 +42,7 @@ TARGET_PROGRAMS = 512  # Target total stage-1 programs
 # DSpark/BW1100: measured for page64, D64, gamma7, Hq8/Hkv2.
 # Retain the existing launch hints for all other attention geometries.
 _DSPARK_PAGED_LAUNCH_KWARGS = (
-    dict(_AMD_LAUNCH_KWARGS, waves_per_eu=1, kpack=2) if _AMD_LAUNCH_KWARGS else {}
+    dict(_ROCM_LAUNCH_KWARGS, waves_per_eu=1, kpack=2) if _ROCM_LAUNCH_KWARGS else {}
 )
 MINIMAX_GQA16_TARGET_PROGRAMS = int(
     os.environ.get("SGLANG_MINIMAX_GQA16_VERIFY_TARGET_PROGRAMS", "128")
@@ -602,7 +602,7 @@ class VerifyMLA:
         paged_v2 = (
             _is_hcu
             and _DSPARK_SPLITKV_V2
-            and bool(_AMD_LAUNCH_KWARGS)
+            and bool(_ROCM_LAUNCH_KWARGS)
             and _kv_layout_hcu_fa
             and self.block_n % 64 == 0
             and page_size == 64
@@ -614,7 +614,7 @@ class VerifyMLA:
             and vp % 64 == 0
             and vh % 64 == 0
         )
-        launch_kwargs = _AMD_LAUNCH_KWARGS
+        launch_kwargs = _ROCM_LAUNCH_KWARGS
         if (
             _is_hcu_gfx938
             and 1 <= bs <= 8
@@ -634,7 +634,7 @@ class VerifyMLA:
         ):
             # M3.1 draft SWA: waves=4 spills 37 registers on gfx938.
             # Measured waves=3 removes spills without changing the arithmetic.
-            launch_kwargs = dict(_AMD_LAUNCH_KWARGS, waves_per_eu=3, kpack=1)
+            launch_kwargs = dict(_ROCM_LAUNCH_KWARGS, waves_per_eu=3, kpack=1)
         if (
             _is_hcu
             and self.head_dim == self.v_head_dim == 64
