@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -256,3 +257,70 @@ def test_hy_v3_core_draft_shards_keep_shared_head_and_all_spec_layers(
     assert filter_safetensors_files_by_weight_name(files, unused) == files[2:]
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert filter_safetensors_files_by_weight_name(files, unused) == files
+
+
+@pytest.fixture
+def hy_v3_draft(monkeypatch):
+    import torch
+    from vllm.model_executor.models import hy_v3_mtp as mtp
+    from vllm.platforms import current_platform
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_platform, "device_name", "hcu")
+    cls = mtp.HYV3MTP
+    original = getattr(cls, "is_unused_checkpoint_weight", None)
+    if original is not None:
+        assert original.__module__ in (mtp.__name__, checkpoint.__name__)
+    try:
+        _hy_bind(monkeypatch)(mtp)
+        hook = cls.is_unused_checkpoint_weight
+        if original is not None:
+            assert hook is original
+        else:
+            assert hook.__module__ == checkpoint.__name__
+        # Keep the real class and descriptor lookup without building the model.
+        draft = cls.__new__(cls)
+        torch.nn.Module.__init__(draft)
+        draft.config = SimpleNamespace(num_hidden_layers=3, num_nextn_predict_layers=1)
+        draft.model = SimpleNamespace(mtp_start_layer_idx=3, num_mtp_layers=1)
+        yield draft
+    finally:
+        if original is None and "is_unused_checkpoint_weight" in vars(cls):
+            del cls.is_unused_checkpoint_weight
+
+
+@pytest.mark.parametrize("mode", ["lazy", "prefetch", "multithread"])
+def test_hy_v3_default_loader_filters_before_reading(monkeypatch, tmp_path, hy_v3_draft, mode):
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.model_loader import default_loader, weight_utils
+
+    shards = (
+        ("model.layers.0.self_attn.o_proj.weight",),
+        ("model.embed_tokens.weight",),
+        ("lm_head.weight",),
+        ("model.layers.2.mlp.gate.weight", "model.layers.3.enorm.weight"),
+    )
+    files = _write_shards(tmp_path, shards)
+    config = SimpleNamespace(model=str(tmp_path), revision=None)
+    threaded = mode == "multithread"
+    loader = default_loader.DefaultModelLoader(LoadConfig(
+        load_format="safetensors", use_tqdm_on_load=False,
+        safetensors_load_strategy="lazy" if threaded else mode,
+        model_loader_extra_config={"enable_multithread_load": True, "num_threads": 2}
+        if threaded else {},
+    ))
+    monkeypatch.setattr(default_loader, "maybe_download_from_modelscope", lambda *a: None)
+    # Record the prefetch boundary instead of spawning a background reader.
+    prefetched = []
+    monkeypatch.setattr(weight_utils, "_prefetch_all_checkpoints",
+                        lambda paths, **kwargs: prefetched.extend(paths))
+    iterator = ("multi_thread_safetensors_weights_iterator" if threaded
+                else "safetensors_weights_iterator")
+    with patch.object(default_loader, iterator, wraps=getattr(default_loader, iterator)) as read:
+        names = sorted(key for key, _ in loader.get_all_weights(config, hy_v3_draft))
+    read.assert_called_once()
+    assert sorted(read.call_args.args[0]) == files[1:]
+    assert prefetched == (files[1:] if mode == "prefetch" else [])
+    # A mixed shard is read in full. HYV3MTP.load_weights discards its target key.
+    assert names == sorted(key for keys in shards[1:] for key in keys)
