@@ -275,7 +275,11 @@ jobs:
   resolve-device-image:
     needs: [resolve-target, select, authorize-device]
     if: github.event_name != 'pull_request_target' && needs.select.outputs.has_jobs == 'true' && needs.authorize-device.outputs.authorized == 'true'
-    runs-on: ubuntu-latest
+    # Only the trusted metadata lookup needs internal registry access.
+    # Never check out submitted code or mount the daemon in a PR job.
+    runs-on: ${{ fromJSON((inputs.candidate_image || vars.HCU_CI_IMAGE_V036) && '["ubuntu-latest"]' || '["self-hosted","hygon-image-build"]') }}
+    permissions: {}
+    timeout-minutes: 5
     outputs:
       image: ${{ steps.image.outputs.image }}
       runner_mode: ${{ steps.image.outputs.runner_mode }}
@@ -286,6 +290,7 @@ jobs:
       - name: Resolve prepared image and runner backend
         id: image
         env:
+          TARGET_RELEASE: ${{ needs.resolve-target.outputs.release }}
           HCU_CI_IMAGE_V036: ${{ vars.HCU_CI_IMAGE_V036 }}
           CANDIDATE_IMAGE: ${{ inputs.candidate_image }}
           MANUAL_AUTHORIZED: ${{ needs.resolve-target.outputs.manual_authorized }}
@@ -295,7 +300,7 @@ jobs:
           HCU_CI_RUNNER_MODE_V036: ${{ vars.HCU_CI_RUNNER_MODE_V036 }}
         run: |
           set -euo pipefail
-          if [[ -z "${HARBOR_SITE:-}" || "$HARBOR_SITE" =~ [[:space:]/@] ]]; then
+          if [[ ! "${HARBOR_SITE:-}" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
             echo 'HARBOR_SITE must name the approved registry host, without a scheme or path' >&2
             exit 2
           fi
@@ -308,14 +313,21 @@ jobs:
             fi
             HCU_CI_IMAGE_V036="$CANDIDATE_IMAGE"
           fi
-          if [[ -z "${HCU_CI_IMAGE_V036//[[:space:]]/}" ]]; then
-            echo 'HCU_CI_IMAGE_V036 must name a prepared v0.36 DTK/Core/Adapter/vendor image' >&2
-            exit 2
-          fi
-          # The Plugin release image and Adapter's prepared v0.36 runtime are
-          # both approved sources; anything else fails before the device job.
           release_repository="${HARBOR_SITE}/jenkins/model_test_env/vllm"
           runtime_repository="${HARBOR_SITE}/hcu/base_env/vllm"
+          if [[ -z "$HCU_CI_IMAGE_V036" ]]; then
+            # Follow Adapter Daily but bind both devices to one manifest.
+            # Ask the runner's Docker engine for registry metadata only.
+            [[ "$TARGET_RELEASE" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || exit 2
+            ref="$runtime_repository:${TARGET_RELEASE#v}-latest"
+            api="$(docker version --format '{{.Server.APIVersion}}')"
+            [[ "$api" =~ ^[0-9]+[.][0-9]+$ ]] || exit 2
+            echo "Resolving Adapter Daily $ref"
+            digest="$(curl -fsS --max-time 30 --retry 2 --unix-socket /var/run/docker.sock \
+              "http://localhost/v$api/distribution/$ref/json" |
+              python3 -ISB -c 'import json, sys; print(json.load(sys.stdin)["Descriptor"]["digest"])')"
+            HCU_CI_IMAGE_V036="$runtime_repository@$digest"
+          fi
           if [[ ( "${HCU_CI_IMAGE_V036%@*}" != "$release_repository" \
                   && "${HCU_CI_IMAGE_V036%@*}" != "$runtime_repository" ) \
               || ! "${HCU_CI_IMAGE_V036##*@}" =~ ^sha256:[0-9a-f]{64}$ ]]; then

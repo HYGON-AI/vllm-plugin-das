@@ -1296,7 +1296,12 @@ Adapter L1 matrix. Do not infer model dispatch or latency from a kernel check.
 Build `adapter_extension/`. Pin Core to `770a0d5eab903ce8c34f7fd24334cb190dabae94`.
 Run the current `tests/vllm036` suite through `tools/run_v036_ci.py`. Validate the actual release in installed subprocesses, compare the
 workflow checkout with version.py and keep all existing JUnit and authorization
-checks. The 0.36 image has its own digest variable `HCU_CI_IMAGE_V036`.
+checks. An authorized manual candidate takes precedence over the optional
+`HCU_CI_IMAGE_V036` digest. If both are absent, resolve Adapter Daily using
+`HARBOR_SITE`, the approved `hcu/base_env/vllm` repository and the full release
+from trusted main. Resolve the versioned latest tag once on the image builder
+and pass the same validated digest to both devices. Keep this job free of PR
+code and credentials. Stop on a malformed override or lookup failure.
 Report source checks, independent wheel runs and hosted HCU jobs separately. Check that the
 default branch contains the PR workflow and that a reviewed image digest is available before
 counting hosted coverage. A missing or skipped device job provides no hardware evidence.

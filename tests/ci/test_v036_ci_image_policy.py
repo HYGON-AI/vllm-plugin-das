@@ -36,12 +36,14 @@ class ImagePolicyTests(unittest.TestCase):
             self.assertLess(block.index(command), block.index('tools/run_v036_ci.py'))
 
     def guard(self, image, harbor=None, runner_mode='', *, candidate='',
-              event='workflow_dispatch', manual_authorized='true', pr_number='42'):
+              event='workflow_dispatch', manual_authorized='true', pr_number='42',
+              release='', probe=None):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'outputs'
             environment = dict(os.environ, HCU_CI_IMAGE_V036=image,
                                HARBOR_SITE=self.harbor if harbor is None else harbor,
                                GITHUB_OUTPUT=str(output), CANDIDATE_IMAGE=candidate,
+                               TARGET_RELEASE=release,
                                GITHUB_EVENT_NAME=event,
                                MANUAL_AUTHORIZED=manual_authorized,
                                RESOLVED_PR_NUMBER=pr_number)
@@ -49,10 +51,40 @@ class ImagePolicyTests(unittest.TestCase):
                 environment.pop('HCU_CI_RUNNER_MODE_V036', None)
             else:
                 environment['HCU_CI_RUNNER_MODE_V036'] = runner_mode
+            # Exercise the real resolver shell without network or a Docker daemon.
+            stubs = """
+docker() { [[ "$*" == "version --format {{.Server.APIVersion}}" ]] && echo 1.47; }
+curl() {
+    [[ "${!#}" == "http://localhost/v1.47/distribution/$HARBOR_SITE/hcu/base_env/vllm:${TARGET_RELEASE#v}-latest/json" ]] || return 1
+    [[ -n "$RESULT" ]] || return 1
+    printf '%s' "$RESULT"
+}
+"""
+            environment['RESULT'] = probe or ''
             result = subprocess.run(
-                ['bash', '--noprofile', '--norc', '-e', '-c', self.script],
+                ['bash', '--noprofile', '--norc', '-e', '-c', stubs + self.script],
                 env=environment, capture_output=True, text=True, timeout=10)
             return result.returncode, output.read_text() if output.exists() else ''
+
+    def test_daily_uses_trusted_release_and_emits_one_immutable_runtime(self):
+        self.assertIn('TARGET_RELEASE: ${{ needs.resolve-target.outputs.release }}', self.resolver)
+        self.assertIn('hygon-image-build', self.resolver)
+        self.assertNotIn('actions/checkout', self.resolver)
+        self.assertNotIn('secrets.', self.resolver)
+        result = json.dumps({'Descriptor': {'digest': self.digest}})
+        for release in ('v0.36.0', 'v0.37.1'):
+            code, output = self.guard('', release=release, probe=result)
+            self.assertEqual(code, 0)
+            self.assertEqual(output.splitlines()[0], 'image=' + self.harbor + '/hcu/base_env/vllm@' + self.digest)
+        for release, response in [('v0.36', result), ('v0.36.0/path', result),
+                                  ('v0.36.0', ''), ('v0.36.0', '{}'),
+                                  ('v0.36.0', result.replace('sha256:', 'sha512:'))]:
+            self.assertNotEqual(self.guard('', release=release, probe=response)[0], 0)
+        # Neither a valid override nor a malformed one may silently switch to Daily.
+        override = self.repository + '@' + self.digest
+        self.assertEqual(self.guard(override, release='v0.36.0')[0], 0)
+        for invalid in (' ', self.repository + ':latest'):
+            self.assertNotEqual(self.guard(invalid, release='v0.36.0', probe=result)[0], 0)
 
     def test_candidate_overrides_only_this_authorized_manual_pr_run(self):
         for repository in ['jenkins/model_test_env/vllm', 'hcu/base_env/vllm']:
