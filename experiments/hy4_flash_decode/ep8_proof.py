@@ -33,6 +33,15 @@ def read_flags(trial, bucket):
     ):
         raise ValueError("Wrong DFly benchmark")
     env = trial["env"]
+    apis = env.get("HY4_EP8_APIS", "1")
+    if apis not in ("1", "2", "4", "8") or arg("api-server-count") != apis:
+        raise ValueError("Invalid API worker count")
+    if apis != "1" and (
+        arg("renderer-num-workers") != "2"
+        or env.get("VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT") != "120"
+        or env.get("VLLM_HTTP_TIMEOUT_KEEP_ALIVE") != "120"
+    ):
+        raise ValueError("Check API configuration")
     variant = int(env["HY4_EP8_TARGET"])
     chain = env.get("HY4_EP8_CHAIN", "0")
     if chain not in ("0", "2048"):
@@ -129,6 +138,7 @@ def read_flags(trial, bucket):
         "acceptance_length": expected,
         "mode": mode,
         "variant": variant,
+        "api_count": int(apis),
         "fx": fx == "1",
         "act": act,
         "vote": vote == "1",
@@ -257,6 +267,21 @@ def check_text(text, info):
         or text.count("D76_HIT capture=True m=2 ") < 8
     ):
         raise ValueError("Missing router or shared head graph markers")
+    count = info.get("api_count", 1)
+    front = [
+        tuple(map(int, r))
+        for r in re.findall(r"EP8_API_ATTACHED +(\d+) +(\d+) +(\d+)", text)
+    ]
+    if count > 1:
+        if (
+            markers("EP8_API_PARENT") != {count}
+            or len(front) != count
+            or len({pid for _, _, pid in front}) != count
+            or {(i, n) for i, n, _ in front} != {(i, count) for i in range(count)}
+        ):
+            raise ValueError("Incomplete multi-API setup")
+    elif front or markers("EP8_API_PARENT"):
+        raise ValueError("Unexpected API fan-out")
     if "HY4 bounded replay queue 8" not in text:
         raise ValueError("Missing cache affinity")
     return {"moe": len(expected), "participants": len(shared), "h16": 8}

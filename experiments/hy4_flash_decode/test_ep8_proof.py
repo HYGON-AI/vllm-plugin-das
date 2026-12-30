@@ -7,6 +7,7 @@ from ep8_proof import check_text, read_flags
 
 def trial():
     base = {
+        "api-server-count": 1,
         "tensor-parallel-size": 1,
         "data-parallel-size": 8,
         "max-num-seqs": 8,

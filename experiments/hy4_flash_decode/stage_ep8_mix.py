@@ -7,6 +7,7 @@ from pathlib import Path
 import stage_ep8_chain as chain
 import stage_ep8_draft as draft
 import stage_ep8_events as timers
+import stage_ep8_frontend as frontend
 import stage_ep8_index as index
 import stage_ep8_mask as mask
 import stage_ep8_score as score
@@ -15,7 +16,20 @@ import stage_ep8_vote as vote
 from ep8_variant import create
 from stage_d8_peer import change
 
-OPTIONS = ("chain", "score", "slots", "index", "mask", "draft", "vote", "fx", "events")
+OPTIONS = (
+    "chain",
+    "score",
+    "slots",
+    "index",
+    "mask",
+    "draft",
+    "vote",
+    "api2",
+    "api4",
+    "api8",
+    "fx",
+    "events",
+)
 
 
 def backend_config(code):
@@ -74,6 +88,11 @@ def plan(base, features, core=None, widths=None):
     if ("chain" in requested) != (core is not None):
         raise ValueError("Only the iHC chain requires an extra core directory")
     ops = []
+    counts = [int(name[3:]) for name in features if name.startswith("api")]
+    if len(counts) > 1:
+        raise ValueError("Select a single frontend configuration")
+    if counts:
+        ops.append(frontend.additions(counts[0]))
     if widths is not None:
         if "fx" in requested:
             raise ValueError("INT8 activation experiment requires Inductor")

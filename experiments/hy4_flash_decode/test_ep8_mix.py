@@ -86,6 +86,10 @@ class Combined(TestCase):
         for base in ("sm98", "lr98"):
             for n in range(1, len(OPTIONS) + 1):
                 for choices in combinations(OPTIONS, n):
+                    if sum(name.startswith("api") for name in choices) > 1:
+                        with self.assertRaises(ValueError):
+                            plan(base, choices, core if "chain" in choices else None)
+                        continue
                     patches, extra, cli = plan(
                         base, choices, core if "chain" in choices else None
                     )
