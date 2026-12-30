@@ -49,7 +49,7 @@ def test_inferred_int8_rejects_unsupported_storage(field, value):
 def int8_table(monkeypatch):
     from vllm.model_executor import parameter
     from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
-    from hcu_vllm_das.qwen4.ple_amd import HcuQwen4NGramEmbedding
+    from hcu_vllm_das.qwen4.ple_loader import HcuQwen4NGramEmbedding
 
     monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 2)
@@ -164,12 +164,12 @@ def test_int8_ple_whole_table_checks_shape_before_copy(int8_table, name, shape):
 def test_int8_ple_invalid_broadcast_drains_before_rejection(
     monkeypatch, int8_table, name, invalid, reason,
 ):
-    from hcu_vllm_das.qwen4 import ple_amd
+    from hcu_vllm_das.qwen4 import ple_loader
 
     layer = int8_table
     runtime = SimpleNamespace(weight_transfer_config=SimpleNamespace(backend="nccl"))
-    monkeypatch.setattr(ple_amd, "get_current_vllm_config_or_none", lambda: runtime)
-    ple_amd.ple_weight_update(layer, "start")
+    monkeypatch.setattr(ple_loader, "get_current_vllm_config_or_none", lambda: runtime)
+    ple_loader.ple_weight_update(layer, "start")
     try:
         # Both owned and non-local defects must be rejected only after the
         # transfer drains. Even complete subsequent rows must not be replayed.
@@ -177,11 +177,11 @@ def test_int8_ple_invalid_broadcast_drains_before_rejection(
         layer.load_weights([("ngram_embedding.weight", torch.ones(4, 2, dtype=torch.int8))])
         layer.load_weights([("ngram_embedding.weight_scale", torch.ones(4, 1))])
         with pytest.raises(ValueError, match=reason):
-            ple_amd.ple_weight_update(layer, "validate")
+            ple_loader.ple_weight_update(layer, "validate")
         assert not layer.ngram_embedding.weight.any()
         assert torch.all(layer.ngram_embedding.weight_scale < 0)
     finally:
-        ple_amd.ple_weight_update(layer, "abort")
+        ple_loader.ple_weight_update(layer, "abort")
 
 
 @pytest.mark.parametrize("mode", ["disk", "producer", "consumer"])
@@ -239,7 +239,7 @@ def test_slimquant_ple_explicit_int8(monkeypatch, mode, declaration):
     (None, True, False),
 ])
 def test_core_ple_owner(monkeypatch, dtype, enabled, expected):
-    from hcu_vllm_das.qwen4 import native_ple, ple_amd
+    from hcu_vllm_das.qwen4 import native_ple, ple_loader
 
     monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: enabled)
     config = SimpleNamespace(ple_embedding_dtype=dtype)
@@ -247,7 +247,7 @@ def test_core_ple_owner(monkeypatch, dtype, enabled, expected):
     assert native_ple._needs_ple_loader(SimpleNamespace(text_config=config)) is expected
     if not expected:
         def native(self, weights):
-            assert ple_amd._PLE_CHECKPOINT_LOAD.get() is None
+            assert ple_loader._PLE_CHECKPOINT_LOAD.get() is None
             return weights
         sentinel = object()
         owner = torch.nn.Module()
@@ -427,7 +427,7 @@ def test_linear_fp8_respects_ple_overrides(split_fp8, monkeypatch):
 @pytest.mark.parametrize("missing", [None, "row scales", "embedding rows"])
 @pytest.mark.parametrize("dtype", ["int8", None])
 def test_core_ple_loader_reentry(monkeypatch, int8_table, missing, dtype):
-    from hcu_vllm_das.qwen4 import native_ple, ple_amd
+    from hcu_vllm_das.qwen4 import native_ple, ple_loader
 
     monkeypatch.setattr(native_ple.hcu_env, "vllm_custom_ops_allowed", lambda: True)
     config = SimpleNamespace(ple_embedding_dtype=dtype, split_ngram_parts=2)
@@ -458,4 +458,4 @@ def test_core_ple_loader_reentry(monkeypatch, int8_table, missing, dtype):
     else:
         with pytest.raises(ValueError, match=f"missing {missing}"):
             model.load_weights(iter(groups))
-    assert ple_amd._PLE_CHECKPOINT_LOAD.get() is None
+    assert ple_loader._PLE_CHECKPOINT_LOAD.get() is None
