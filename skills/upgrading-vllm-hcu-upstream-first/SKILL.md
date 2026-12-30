@@ -797,6 +797,13 @@ Verify the approved image digest and the authorization result separately.
 Changing the default branch requires administrator access. An existing label
 does not replay its event or authorize later commits from an untrusted author.
 
+For a red confirmation, check the child run and its trusted main SHA first.
+Distinguish parent queue handoff, image resolution and actual device failures.
+Use the job-scoped GitHub token for API reads. Never print it or relay child
+logs to the coordinator. Reproduce queue handoff with both the parent run and
+confirmation job initially queued. A passing fork test still requires a
+trusted main rerun after merge.
+
 Keep fork code out of the trusted PR workflow. Select files through the
 paginated PR API on the frozen main revision. Check both paths of a rename.
 Only the authorized dispatcher can write Actions. It must dispatch main with

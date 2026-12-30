@@ -84,9 +84,15 @@ def confirm(child, base):
                 or run["path"] != f".github/workflows/{WORKFLOW}" or run["run_attempt"] != 1):
             raise ValueError("unexpected device workflow")
         if run["status"] == "completed":
-            if run["conclusion"] != "success":
-                raise ValueError("device workflow did not succeed")
             jobs = read_github(path + "/jobs?per_page=100")["jobs"]
+            if run["conclusion"] != "success":
+                # The aggregate gate fails along with the underlying job.
+                # Report only trusted stage names, never fetch job logs.
+                failed = {j["name"] for j in jobs if j["conclusion"] == "failure"}
+                stages = sorted((failed & REQUIRED) - {"v036-ci-gate"})
+                if stages:
+                    raise ValueError(f"device workflow {child} failed at {', '.join(stages)}")
+                raise ValueError(f"device workflow {child} did not succeed")
             if not REQUIRED.issubset({j["name"] for j in jobs if j["conclusion"] == "success"}):
                 raise ValueError("missing successful device or source checks")
             return
