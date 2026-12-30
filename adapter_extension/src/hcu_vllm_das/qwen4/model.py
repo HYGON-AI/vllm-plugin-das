@@ -12,7 +12,7 @@ ngram_embedding.Qwen4ExpPLEEmbeddingMethod.from_quant_config = staticmethod(
 if current_platform.is_rocm():
     from vllm.models.qwen4_exp.amd import ple_layer
 
-    from .ple_amd import HcuQwen4NGramEmbedding
+    from .ple_loader import HcuQwen4NGramEmbedding
 
     ple_layer.Qwen4ExpNGramEmbedding = HcuQwen4NGramEmbedding
     from .fp8_ple import install as _install_fp8_ple

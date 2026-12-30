@@ -18,7 +18,7 @@ from vllm.models.qwen4_exp.amd import ple_layer as core_ple_layer
 from vllm.models.qwen4_exp.nvidia.ngram_embedding import Qwen4ExpPLEEmbeddingMethod, Qwen4ExpPLEFp8EmbeddingMethod, Qwen4ExpPLEPinnedHostEmbedding, Qwen4ExpPLEUnquantizedEmbeddingMethod
 from vllm.platforms import current_platform
 from hcu_vllm_das.qwen4.ple_nvidia import HcuQwen4NGramEmbedding as Qwen4ExpNGramEmbedding
-from hcu_vllm_das.qwen4.ple_amd import HcuQwen4NGramEmbedding as CoreNGramEmbedding
+from hcu_vllm_das.qwen4.ple_loader import HcuQwen4NGramEmbedding as CoreNGramEmbedding
 from hcu_vllm_das.qwen4.ple import from_quant_config
 
 @pytest.fixture(autouse=True)
