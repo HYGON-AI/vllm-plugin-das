@@ -273,6 +273,7 @@ class SelectionTests(unittest.TestCase):
              'tests/vllm036/test_minimax31_online_markov.py',
              'tests/vllm036/test_dsv4_decode.py',
              'tests/vllm036/test_dsv4_prefill.py',
+             'tests/vllm036/test_dsv4_slimquant.py',
              'tests/vllm036/test_hy4_dfly_synthetic_config.py',
              'tests/vllm036/test_hy41_flash.py',
              'tests/vllm036/test_hy4_standalone_gate_flags.py',
