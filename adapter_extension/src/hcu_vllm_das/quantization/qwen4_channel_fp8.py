@@ -71,6 +71,8 @@ def _is_gfx938():
 
 
 def _matches_moe(moe, tp_sizes):
+    # All raw AITER paths consume unpadded shards and run ordinary gated
+    # SiLU. Reject unsupported Core options before selecting either method.
     parallel = moe.moe_parallel_config
     return (
         moe.moe_backend == "aiter"
@@ -80,20 +82,28 @@ def _matches_moe(moe, tp_sizes):
         and not moe.has_bias
         and not moe.is_lora_enabled
         and parallel.tp_size in tp_sizes
+        and 0 <= parallel.tp_rank < parallel.tp_size
         and parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
         and not parallel.use_ep
         and not parallel.enable_eplb
-        and moe.num_logical_experts == EXPERTS
+        and moe.num_logical_experts == moe.num_experts == moe.num_local_experts == EXPERTS
+        and not moe.aiter_fmoe_shared_expert_enabled
+        and not moe.apply_router_weight_on_input
         and moe.experts_per_token == TOPK
-        and moe.hidden_dim == HIDDEN
+        and moe.hidden_dim == moe.hidden_dim_unpadded == HIDDEN
         and moe.intermediate_size_per_partition == INTERMEDIATE // parallel.tp_size
+        and moe.intermediate_size_per_partition_unpadded == moe.intermediate_size_per_partition
+        and moe.intermediate_pad in (None, 0) and not moe.tp_shard_with_padding
+        and moe.swiglu_limit in (None, 0.0)
+        and moe.swiglu_alpha in (None, 1.0) and moe.swiglu_beta in (None, 0.0)
+        and moe.activation_situ_beta is None and moe.activation_situ_linear_beta is None
     )
 
 
 def _validate_moe(moe):
     if not _matches_moe(moe, (2, 4)):
         raise ValueError(
-            "Qwen4 Flash Next requires AITER TP2 or TP4 with BF16 SiLU, "
+            "Qwen4 Flash Next requires AITER TP2 or TP4 with unpadded BF16 SiLU, "
             "512 routed experts, top-10, H2560 and local I320 (TP2) or I160 (TP4)"
         )
 
@@ -137,6 +147,14 @@ def _query_bf16(query, tokens, local_intermediate):
     ):
         raise ValueError("AITER has no canonical BF16 config for Qwen4 Flash Next")
     return config
+
+
+def _raw_layout(*tensors):
+    return all(
+        not getattr(tensor, "is_shuffled", False)
+        and getattr(tensor, "weight_layout", None) in (None, "raw")
+        for tensor in tensors
+    )
 
 
 def _validate_layer(layer):
@@ -349,9 +367,7 @@ class Qwen4MtpBf16Method(UnquantizedFusedMoEMethod):
             or w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16
             or not w1.is_contiguous() or not w2.is_contiguous()
             or w1.device != w2.device
-            or any(getattr(w, "is_shuffled", False)
-                   or getattr(w, "weight_layout", None) not in (None, "raw")
-                   for w in (w1, w2))
+            or not _raw_layout(w1, w2)
         ):
             raise ValueError("Qwen4 requires canonical BF16 expert tensors")
         selected = _shared_bf16(1, local)
@@ -387,19 +403,7 @@ class _Tp8Bf16Config(QuantizationConfig):
     def get_quant_method(self, layer, prefix):
         if isinstance(layer, RoutedExperts):
             moe = layer.moe_config
-            if not (
-                _matches_moe(moe, (8,))
-                and 0 <= moe.moe_parallel_config.tp_rank < 8
-                and moe.num_experts == moe.num_local_experts == EXPERTS
-                and not moe.aiter_fmoe_shared_expert_enabled
-                and not moe.apply_router_weight_on_input
-                and moe.hidden_dim_unpadded == moe.hidden_dim
-                and moe.intermediate_size_per_partition_unpadded == moe.intermediate_size_per_partition
-                and moe.intermediate_pad in (None, 0) and not moe.tp_shard_with_padding
-                and moe.swiglu_limit in (None, 0.0)
-                and moe.swiglu_alpha in (None, 1.0) and moe.swiglu_beta in (None, 0.0)
-                and moe.activation_situ_beta is None and moe.activation_situ_linear_beta is None
-            ):
+            if not _matches_moe(moe, (8,)):
                 raise ValueError("Qwen4 BF16 requires unpadded TP8 AITER experts with local I80")
             # The BF16 target and draft have the same raw layout. Bind each
             # consumer's mapped tensors without invoking the padded oracle.
@@ -421,9 +425,12 @@ def local_bf16_config(config):
         and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
         and not parallel.enable_expert_parallel and not parallel.enable_eplb
         and getattr(text, "model_type", None) in ("qwen4_exp_text", "qwen4_exp_mtp")
-        and text.num_hidden_layers == 48 and text.hidden_size == HIDDEN
-        and text.moe_intermediate_size == text.shared_expert_intermediate_size == INTERMEDIATE
-        and text.num_experts == EXPERTS and text.num_experts_per_tok == TOPK
+        and getattr(text, "num_hidden_layers", None) == 48
+        and getattr(text, "hidden_size", None) == HIDDEN
+        and getattr(text, "moe_intermediate_size", None) == INTERMEDIATE
+        and getattr(text, "shared_expert_intermediate_size", None) == INTERMEDIATE
+        and getattr(text, "num_experts", None) == EXPERTS
+        and getattr(text, "num_experts_per_tok", None) == TOPK
         and optional_custom_ops_allowed() and _is_gfx938()
     ):
         return config
@@ -449,11 +456,11 @@ class Qwen4ChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
 
     def process_weights_after_loading(self, layer):
         _validate_layer(layer)
+        tensors = (layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale)
+        if not _raw_layout(*tensors):
+            raise ValueError("Qwen4 requires canonical FP8 weights and channel scales")
         selected = _resolve(1, self.moe.intermediate_size_per_partition)
-        prepared = aiter_fp8.prepare_weights(
-            layer.w13_weight, layer.w2_weight, layer.w13_weight_scale,
-            layer.w2_weight_scale, selected,
-        )
+        prepared = aiter_fp8.prepare_weights(*tensors, selected)
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         self.moe_kernel = make_fp8_moe_kernel(
             self.moe_quant_config, self.moe, self.experts_cls, self.fp8_backend,

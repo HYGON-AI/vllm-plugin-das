@@ -49,9 +49,14 @@ def test_topology_admission(tp, local, backend, ep, admitted):
         moe_backend=backend, in_dtype=torch.bfloat16,
         activation=provider.MoEActivation.SILU, is_act_and_mul=True,
         has_bias=False, is_lora_enabled=False, num_logical_experts=512,
-        experts_per_token=10, hidden_dim=2560, intermediate_size_per_partition=local,
+        num_experts=512, num_local_experts=512, aiter_fmoe_shared_expert_enabled=False,
+        apply_router_weight_on_input=False, experts_per_token=10,
+        hidden_dim=2560, hidden_dim_unpadded=2560, intermediate_size_per_partition=local,
+        intermediate_size_per_partition_unpadded=local, intermediate_pad=None,
+        tp_shard_with_padding=False, swiglu_limit=None, swiglu_alpha=None, swiglu_beta=None,
+        activation_situ_beta=None, activation_situ_linear_beta=None,
         moe_parallel_config=SimpleNamespace(
-            tp_size=tp, dp_size=1, pcp_size=1, sp_size=1,
+            tp_size=tp, tp_rank=0, dp_size=1, pcp_size=1, sp_size=1,
             use_ep=ep, enable_eplb=False,
         ),
     )
@@ -115,6 +120,14 @@ def test_rebind_uses_current_registered_tensor_storage(monkeypatch):
         **dict(zip(names, producer)), apply_router_weight_on_input=False, expert_map=None,
         _expert_routing_tables=lambda: None,
     )
+    for tensor, flag, value in (
+        (producer[0], "is_shuffled", True), (producer[1], "weight_layout", "packed"),
+        (producer[2], "weight_layout", "packed"), (producer[3], "is_shuffled", True),
+    ):
+        with monkeypatch.context() as check:
+            check.setattr(tensor, flag, value, raising=False)
+            with pytest.raises(ValueError, match="canonical"):
+                bind(method, layer)
     bind(method, layer)
     assert method.moe_kernel.fused_experts.prepared.is_current(producer)
 
@@ -391,6 +404,7 @@ def test_tp8_bf16_device_ple_boundaries(monkeypatch, bf16_ple_runtime, change):
 
 @pytest.mark.parametrize("change", [
     "tp4", "ep", "dp", "other_model", "quantized", "auto", "fp16", "width", "arch", "off",
+    "missing_shared_width",
 ])
 def test_bf16_other_profiles_keep_core_config(monkeypatch, change):
     config = _bf16_config()
@@ -412,6 +426,8 @@ def test_bf16_other_profiles_keep_core_config(monkeypatch, change):
         config.model_config.dtype = torch.float16
     elif change == "width":
         config.model_config.hf_text_config.moe_intermediate_size = 1280
+    elif change == "missing_shared_width":
+        del config.model_config.hf_text_config.shared_expert_intermediate_size
     assert provider.local_bf16_config(config) is config
 
 
@@ -460,16 +476,22 @@ def test_core_constructs_plugin_expert_kernel(monkeypatch, channel_fp8, tp):
             assert type(method) is provider.Qwen4MtpBf16Method
             assert method.supports_pre_processed_weights
             assert method.experts_cls is provider.Qwen4MtpBf16Experts
-        for key, value in (("tp_shard_with_padding", True), ("swiglu_limit", 10.0),
-                           ("apply_router_weight_on_input", True), ("activation_situ_beta", 1.0)):
-            with monkeypatch.context() as check:
-                check.setattr(moe, key, value)
-                with pytest.raises(ValueError, match="unpadded TP8"):
-                    local.quant_config.get_quant_method(layer, prefix)
         with pytest.raises(ValueError, match="requires AITER TP2"):
             provider._validate_moe(moe)
     else:
         provider._validate_moe(moe)
+    for key, value in (("tp_shard_with_padding", True), ("swiglu_limit", 10.0),
+                       ("apply_router_weight_on_input", True), ("activation_situ_beta", 1.0),
+                       ("activation_situ_linear_beta", 0.5), ("num_local_experts", 256),
+                       ("aiter_fmoe_shared_expert_enabled", True)):
+        with monkeypatch.context() as check:
+            check.setattr(moe, key, value)
+            if tp == 8:
+                with pytest.raises(ValueError, match="unpadded TP8"):
+                    local.quant_config.get_quant_method(layer, prefix)
+            else:
+                with pytest.raises(ValueError, match="requires AITER TP2"):
+                    provider._validate_moe(moe)
     if channel_fp8:
         experts = provider.Qwen4ChannelFp8Experts
         scales = FusedMoEQuantConfig.make(
