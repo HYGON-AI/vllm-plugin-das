@@ -131,3 +131,25 @@ HIP_VISIBLE_DEVICES=0,1,2,3 python3 -Bm torch.distributed.run --standalone --npr
 python3 -B "$TOOLS/stage_wide_ar.py" .
 bash gortw304.sh check_ar --tp 4 --dp 1 --devices 0,1,2,3 --port 34040 --budget 512 --seqs 32 --fraction 0.855 --draft-sample greedy --drafts 5
 ```
+
+## 大并发 DFly5 的 TP4 选词、稀疏索引和同卡数对照
+
+使用独占的 4 张 gfx938，按上面的步骤建好 rtw304。命令中的 TOOLS 是本目录绝对路径，当前工作目录是独立候选的父目录。每次试验使用新建的目录名、独立端口和全新缓存。H16 还需要上面 EP8 核对过的本地 mqa19 运行库、scores.py 和 finish.py，工具会验证指纹。
+
+```bash
+python3 -B "$TOOLS/stage_tp_index.py" rtw304
+export HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=hcu_adapter VLLM_USE_V2_MODEL_RUNNER=1
+export PYTHONPATH="$PWD/q16w304:$TOOLS"
+HIP_VISIBLE_DEVICES=0 python3 -B "$TOOLS/verify_tp_index.py" h16.json
+HIP_VISIBLE_DEVICES=0,1,2,3 python3 -B -m torch.distributed.run --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=33813 "$TOOLS/bench_draft_max.py"
+python3 -B "$TOOLS/stage_draft_max.py" q16w304 nw304 draft_max.json
+bash gonw304.sh check_new --tp 4 --dp 1 --devices 0,1,2,3 --port 34180 --budget 512 --seqs 32 --fraction 0.885 --draft-sample greedy --drafts 5
+```
+
+只有逐行选词和索引核对都通过后再进行服务测试。四卡选词同时核对随机数、相同打分、最后一列、NaN、正负零及无穷值，计时采用四个 rank 的最慢值。选择每个实际行数下的独立配置，保留未测行数的原有路径。只适用于贪心草稿，保持五次串行修正。目标模型仍输出完整 logits。确认四个进程在图捕获阶段打印 TP4_H16_FULL 和 TP4_DRAFT_MAX。记录启用的行数和 KV 跨页步长。该检查不能代替模型精度验收。
+
+同卡数对照可在两组独立 TP4 都已完成预热后运行。每个实例只接收基准数据集的一半，合并后的输入集不变。使用两路最早起始至最晚结束的时间折算 8 卡单卡 TPM，核对计时窗口重叠、在途数、命中和抢占。原始 200 条集在 C32 和 C64 不满足十倍并发的最低样本数，结果限于内部诊断。
+
+```bash
+python3 -B "$TOOLS/pressure_pair.py" --trials "$A/trial.json" "$B/trial.json" --kit "$KIT" --datasets "$DATASETS" --out pair_check --tiers 32 64 --repeat 2 --bucket 256k
+```
