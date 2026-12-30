@@ -11,6 +11,7 @@ import os
 import subprocess
 import threading
 from pathlib import Path
+from types import MethodType
 
 import torch
 
@@ -289,6 +290,35 @@ def _can_split_vocab(valid_n: int) -> bool:
     return valid_n >= 131072 and valid_n % 256 == 0
 
 
+def _uses_direct_draft_argmax(speculator, model) -> bool:
+    # A wrapper can select a token locally or pass a bias to the processor,
+    # leaving its peer alone in the captured AllGather. Require the direct
+    # call chain without unwrapping or replacing anyone else's methods.
+    from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+    from .qwen4_mtp_local_argmax import _get_top_tokens
+
+    for owner, name, expected in (
+        (speculator, "sample_draft", DraftModelSpeculator.sample_draft),
+        (speculator, "get_draft_top_tokens", DraftModelSpeculator.get_draft_top_tokens),
+        (model, "get_top_tokens", _get_top_tokens),
+    ):
+        method = getattr(owner, name, None)
+        if (
+            type(method) is not MethodType
+            or method.__self__ is not owner
+            or method.__func__ is not expected
+            or hasattr(expected, "__wrapped__")
+        ):
+            return False
+        if owner is speculator and (
+            expected.__globals__["__name__"] != DraftModelSpeculator.__module__
+            or expected.__code__.co_qualname != f"DraftModelSpeculator.{name}"
+        ):
+            return False
+    return True
+
+
 def _can_init_dp2_lm_head_comm(speculator) -> bool:
     """Check local eligibility before voting on the draft IPC communicator."""
     from vllm import envs
@@ -306,9 +336,11 @@ def _can_init_dp2_lm_head_comm(speculator) -> bool:
         or envs.VLLM_BATCH_INVARIANT
         or os.getenv("VLLM_HCU_DP_VOCAB_SPLIT_LM_HEAD", "1") == "0"
         or os.getenv("VLLM_HCU_IPC_AGRS", "1") == "0"
+        or getattr(speculator, "draft_logits", None) is not None
         or bound is None
         or processor.get_top_tokens is not bound
         or bound.__self__ is not processor
+        or not _uses_direct_draft_argmax(speculator, model)
         or getattr(head, "tp_size", None) != 1
         or type(getattr(head, "quant_method", None)) is not UnquantizedEmbeddingMethod
         or processor.soft_cap is not None

@@ -33,6 +33,8 @@ def test_skinny_capture_preserves_core_sampling_policy(monkeypatch, adaptive, lo
     "no_split", "no_ipc", "quantized", "padding", "soft_cap",
     "other_model", "capturing", "strided",
     "missing_skinny", "missing_ipc", "load_error", "constructor_error",
+    "model_override", "model_proxy", "other_model_method", "sample_override",
+    "selector_override", "base_override", "draft_logits",
 ])
 def test_dp2_capture_agrees_before_exchanging_handles(monkeypatch, case):
     # Rank 0 may be ineligible. Its healthy peer must also skip every
@@ -51,12 +53,13 @@ def test_dp2_capture_agrees_before_exchanging_handles(monkeypatch, case):
 
 def _capture_rank(monkeypatch, case, votes):
     import torch
-    from hcu_vllm_das import qwen4_ipc_agrs as ipc
+    from hcu_vllm_das import qwen4_ipc_agrs as ipc, qwen4_mtp_local_argmax
     from hcu_vllm_das import qwen4_skinny_lm_head as skinny
     from vllm import envs
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
     )
+    from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
     class Processor:
         soft_cap = 1.0 if case == "soft_cap" else None
@@ -83,7 +86,15 @@ def _capture_rank(monkeypatch, case, votes):
                 shard_indices=SimpleNamespace(num_org_vocab_padding=int(case == "padding")),
             )
 
+    if case == "base_override":
+        def custom_selector(self, hidden, step):
+            return hidden.argmax(-1)
+
+        monkeypatch.setattr(DraftModelSpeculator, "get_draft_top_tokens", custom_selector)
+
     class Draft:
+        sample_draft = DraftModelSpeculator.sample_draft
+        get_draft_top_tokens = DraftModelSpeculator.get_draft_top_tokens
         dp_size = 1 if case == "dp1" else 2
         hf_config = SimpleNamespace(model_type="llama" if case == "other_model" else "qwen4_moe")
         vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config))
@@ -142,11 +153,24 @@ def _capture_rank(monkeypatch, case, votes):
     monkeypatch.setenv("VLLM_HCU_SKINNY_LM_HEAD", "1")
     monkeypatch.setenv("VLLM_HCU_DP_VOCAB_SPLIT_LM_HEAD", "0" if case == "no_split" else "1")
     monkeypatch.setenv("VLLM_HCU_IPC_AGRS", "0" if case == "no_ipc" else "1")
+    if case == "model_override":
+        # A pre-existing model method can bypass an otherwise eligible processor.
+        Model.get_top_tokens = lambda self, hidden: hidden.argmax(-1)
+    qwen4_mtp_local_argmax.install()
     skinny.install_skinny_lm_head()
     draft = Draft()
     draft.model = Model()
-    if case == "wrapped":
-        original = draft.model.logits_processor.get_top_tokens
+    if case == "other_model_method":
+        draft.model.get_top_tokens = Model().get_top_tokens
+    if case == "sample_override":
+        draft.sample_draft = lambda hidden, *args: hidden.argmax(-1)
+    if case == "selector_override":
+        draft.get_draft_top_tokens = lambda hidden, step: hidden.argmax(-1)
+    if case == "draft_logits":
+        draft.draft_logits = object()
+    if case in ("wrapped", "model_proxy"):
+        owner = draft.model if case == "model_proxy" else draft.model.logits_processor
+        original = owner.get_top_tokens
 
         class Proxy:
             def __getattr__(self, name):
@@ -155,7 +179,7 @@ def _capture_rank(monkeypatch, case, votes):
             def __call__(self, *args, **kwargs):
                 return original(*args, **kwargs)
 
-        draft.model.logits_processor.get_top_tokens = Proxy()
+        owner.get_top_tokens = Proxy()
     for _ in range(2):
         assert draft.capture() == "captured"
     return events, getattr(draft, "_hcu_dp2_lm_head_comm", None) is not None
