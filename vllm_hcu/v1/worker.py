@@ -221,6 +221,11 @@ class HcuGPUWorker(Worker):
 
         refresh_hcu_w4a8_scale_caches(model)
         refresh_grouped_w4a16_scale_caches(model, previous_grouped_owners)
+        from vllm_hcu.ops.vision_padded_linear import (
+            refresh_vision_padded_weight_caches,
+        )
+
+        refresh_vision_padded_weight_caches(model)
         self._grouped_w4a16_scale_owners = None
         from vllm_hcu.model_executor.layers.kimi_k3_mixed_precision import refresh_kimi_kda_fused_qkv
         refresh_kimi_kda_fused_qkv(model)
@@ -240,6 +245,14 @@ class HcuGPUWorker(Worker):
             scope = nullcontext()
         with scope:
             return self._compile_or_warm_up_model()
+
+    def determine_available_memory(self) -> int:
+        from vllm_hcu.v1.worker_framework_runtime import (
+            reserve_qwen_pa_decode_graph_memory,
+        )
+
+        available = super().determine_available_memory()
+        return reserve_qwen_pa_decode_graph_memory(self, available)
 
     def _compile_or_warm_up_model(self):
         if (
@@ -292,6 +305,12 @@ class HcuGPUWorker(Worker):
 
             self.device = torch.device(f"cuda:{self.local_rank}")
             torch.accelerator.set_device_index(self.device)
+
+            from vllm_hcu.v1.worker_framework_runtime import (
+                configure_qwen_pa_decode_worker,
+            )
+
+            configure_qwen_pa_decode_worker(self)
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 

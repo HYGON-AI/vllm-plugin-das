@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from importlib import import_module
 from threading import Lock
@@ -24,6 +25,9 @@ _SCALE_CACHE_ATTR = "_hcu_aiter_moe_scale_cache"
 _NATIVE_EXPERT_MAP_ATTR = "_vllm_hcu_native_expert_map"
 _ROUTE_LOG_CACHE: OrderedDict["AiterMoeProblem", None] = OrderedDict()
 _ROUTE_LOG_LOCK = Lock()
+_MOE_REDUCTION_SCOPE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "gfx936_moe_routed", default=None
+)
 
 
 class HcuAiterMoeDispatchError(RuntimeError):
@@ -616,6 +620,13 @@ def execute_aiter_moe(
             "aiter.moe exposes no callable aiter_moe; "
             f"solution={_solution_token(config)}"
         )
+    # A proxy can restore the module attribute or its own code while
+    # delegating. Only trust the original function as seen at dispatch.
+    if not torch.compiler.is_compiling():
+        scope = _MOE_REDUCTION_SCOPE.get()
+        if scope is not None:
+            code = operation.__code__ if operation is scope["public_entry"] else None
+            scope.setdefault("public_code", code)
     result = operation(
         hidden_states=hidden_states,
         w1=w1,

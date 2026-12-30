@@ -306,6 +306,11 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
 
         refresh_hcu_w4a8_scale_caches(self.get_model())
         refresh_grouped_w4a16_scale_caches(self.get_model(), previous_grouped_owners)
+        from vllm_hcu.ops.vision_padded_linear import (
+            refresh_vision_padded_weight_caches,
+        )
+
+        refresh_vision_padded_weight_caches(self.get_model())
 
     @property
     def pcp_manager_cls(self):
@@ -570,6 +575,12 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
         full ``max_num_batched_tokens`` — not divided by PCP.
         """
 
+        from vllm_hcu.v1.worker_framework_runtime import (
+            prepare_qwen_pa_decode_profile,
+        )
+
+        prepare_qwen_pa_decode_profile(self)
+
         pcp_size = int(self.vllm_config.parallel_config.prefill_context_parallel_size)
         # GLM5Next KDA/K-pool and DeepSeek V4 attention see the full,
         # replicated token batch, including during profiling.
@@ -618,6 +629,15 @@ class HcuGPUModelRunnerV2(GPUModelRunner):
         finally:
             self._hcu_profile_mtp_full_batch = False
             self.max_num_tokens = original_max
+
+    def profile_cudagraph_memory(self) -> int:
+        from vllm_hcu.v1.worker_framework_runtime import (
+            profile_qwen_pa_decode_graph_memory,
+        )
+
+        return profile_qwen_pa_decode_graph_memory(
+            self, super().profile_cudagraph_memory
+        )
 
     def _dummy_run(self, num_tokens, *args, **kwargs):
         """Optionally stub target forward while sizing full-batch MTP."""

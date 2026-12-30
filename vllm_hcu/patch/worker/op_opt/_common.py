@@ -4,15 +4,97 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
 from collections.abc import Callable, Sequence
-from types import ModuleType
+from types import MethodType, ModuleType
 from typing import Any
 
 
 class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""
+
+
+def _changed_method(obj, name, expected):
+    # Read the bound method so Dynamo guards instance replacements too.
+    bound = getattr(obj, name, None)
+    return (not isinstance(bound, MethodType) or bound.__func__ is not expected
+            or bound.__self__ is not obj)
+
+
+def has_vision_call_override(layer):
+    """A direct kernel also skips PyTorch's call dispatch before forward."""
+    from torch.nn import Module
+
+    if not isinstance(layer, Module):
+        state = getattr(layer, "__dict__", None)
+        return state is None or "forward" in state
+    return (
+        type(layer).__call__ is not Module._wrapped_call_impl
+        or type(layer)._call_impl is not Module._call_impl
+        or layer._compiled_call_impl is not None
+        or _changed_method(layer, "_call_impl", Module._call_impl)
+        or _changed_method(layer, "forward", type(layer).forward)
+    )
+
+
+def has_vision_quant_override(layer):
+    """Avoid bypassing a custom W8A8 implementation or changing its bias."""
+    # Direct GEMMs also skip the helper called by the HCU linear forward.
+    snapshot = getattr(type(layer), "_vllm_hcu_quanted_forward", None)
+    if snapshot is not None:
+        helper, code = snapshot
+        if helper.__code__ is not code or _changed_method(
+            layer, "_forward_with_hcu_quanted", helper
+        ):
+            return True
+
+    def changed(obj, name, saved):
+        expected = getattr(type(obj), saved, None)
+        return expected is not None and _changed_method(obj, name, expected)
+
+    return changed(
+        getattr(layer, "quant_method", None), "apply", "_vllm_hcu_slimquant_apply"
+    ) or changed(
+        getattr(layer, "scheme", None), "apply_weights", "_vllm_hcu_w8a8_apply_weights"
+    )
+
+
+def declared_forward(cls, *, inherited=False):
+    """Identify the declared method without looking past a plugin override."""
+    if inherited:
+        # QKVParallelLinear inherits ColumnParallelLinear.forward. A proxy on
+        # the subclass must stop the search before that parent declaration.
+        cls = next((base for base in cls.__mro__ if "forward" in vars(base)), cls)
+    fn = inspect.unwrap(vars(cls).get("forward"))
+    if (inspect.isfunction(fn) and fn.__module__ == cls.__module__
+            and fn.__qualname__ == f"{cls.__qualname__}.forward"):
+        return fn
+    return None
+
+
+def require_vision_forward(
+    cls, target, *, positional=(
+        "self", "x", "cu_seqlens", "rotary_pos_emb_cos", "rotary_pos_emb_sin",
+        "max_seqlen", "sequence_lengths",
+    ),
+):
+    """Check Core's signature, leaving any plugin's calling convention intact."""
+    original = require_callable(cls, "forward", target)
+    native = declared_forward(cls)
+    if native is not None:
+        require_exact_signature(native, target, positional=positional)
+    return original, original is native
+
+
+def passthrough_forward(original):
+    """Keep an adapter's own marker without changing a decorator's arguments."""
+    @functools.wraps(original)
+    def forward(*args, **kwargs):
+        return original(*args, **kwargs)
+
+    return forward
 
 
 def load_exact_module(target: str, module: ModuleType | None) -> ModuleType:
@@ -126,9 +208,12 @@ def already_applied(
 __all__ = [
     "PatchCompatibilityError",
     "already_applied",
+    "declared_forward",
     "load_exact_module",
+    "passthrough_forward",
     "require_callable",
     "require_class",
     "require_exact_signature",
+    "require_vision_forward",
     "require_unpatched",
 ]
