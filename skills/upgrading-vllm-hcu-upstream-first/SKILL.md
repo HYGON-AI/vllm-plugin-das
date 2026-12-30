@@ -1296,7 +1296,15 @@ Adapter L1 matrix. Do not infer model dispatch or latency from a kernel check.
 Build `adapter_extension/`. Pin Core to `770a0d5eab903ce8c34f7fd24334cb190dabae94`.
 Run the current `tests/vllm036` suite through `tools/run_v036_ci.py`. Validate the actual release in installed subprocesses, compare the
 workflow checkout with version.py and keep all existing JUnit and authorization
-checks. For every upgrade, derive the full three-part release from trusted Core
+checks. For channel INT8 indexer weights, exercise the actual Core reader for each
+entry point, including multimodal wrappers and draft loaders. Pair WK and its
+scale before child grouping. Use Core's mapper for rule lookup and leave the
+stream in checkpoint names. Cover both arrival orders, interleaved vision
+weights, native scale ownership, ignored projections and split reloads.
+Verify W4A8 and W8A8 checkpoints independently with real tensors. Keep the
+packed KV layout decision in Adapter and record whole-model results separately.
+
+For every upgrade, derive the full three-part release from trusted Core
 metadata and check it against the release test map. Keep the approved Daily
 and release repositories in that map and compare the Daily path with Adapter
 `ci/line_card.json`. Read the registry from `HARBOR_SITE`. Never hardcode a tag,

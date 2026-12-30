@@ -280,6 +280,9 @@ def test_core_reader_registration(monkeypatch, enabled):
             GlmMoeDsaForCausalLM=_owner(), DeepseekV2ForCausalLM=_owner()),
         "vllm.models.deepseek_v32.amd.model": NS(DeepseekV32ForCausalLM=_owner()),
         "vllm.models.deepseek_v32.amd.mtp": NS(DeepseekV32MTP=_owner()),
+        "vllm.models.glm5next.common.model": NS(
+            Glm5NextForConditionalGeneration=_owner(), Glm5NextForCausalLM=_owner()),
+        "vllm.models.glm5next.common.mtp": NS(Glm5NextMTP=_owner()),
     }
     monkeypatch.setattr(post_import, "on_module_loaded", lambda name, callback: callback(modules[name]))
     bridge.install()
@@ -546,3 +549,45 @@ def test_split_update_preserves_native_reader(monkeypatch, case):
     hook("validate")
     hook("end")
     assert model.received[key + "_scale"] is scale
+
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_multimodal_core_loads_channel_indexer_before_grouping(monkeypatch, scale_first):
+    from torch import nn
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+    from vllm.models.glm5next.common.model import Glm5NextForConditionalGeneration
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    source = "model.language_model.layers.0.self_attn.indexer.wk"
+    target = "language_model.model.layers.0.self_attn.indexer.wk"
+
+    class Reader(Glm5NextForConditionalGeneration):
+        def __init__(self):
+            nn.Module.__init__(self)
+            cfg = _grouped_config("pack-quantized")
+            cfg["config_groups"]["wk"]["targets"] = ["Linear"]
+            self.config = NS(quantization_config=cfg)
+            parent = self
+            for part in target.split(".")[:-1]:
+                parent.add_module(part, nn.Module())
+                parent = getattr(parent, part)
+            parent.wk = nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+            self.language_model.quant_config = CompressedTensorsConfig.from_config(cfg)
+            self.language_model.quant_config.apply_vllm_mapper(self.hf_to_vllm_mapper)
+            self.visual = nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+
+    bridge._bind_core_loader(Reader)
+    model = Reader()
+    matrix = torch.tensor([[2, 4], [-3, 1]], dtype=torch.int8)
+    scale = torch.tensor([[0.5], [2.0]])
+    pair = [(source + ".weight", matrix), (source + ".weight_scale", scale)]
+    if scale_first:
+        pair.reverse()
+    visual = torch.ones_like(model.visual.weight)
+    names = model.load_weights(iter([pair[0], ("model.visual.weight", visual), pair[1]]))
+    assert names == {target + ".weight", "visual.weight"}
+    torch.testing.assert_close(model.get_submodule(target).weight, (matrix * scale).bfloat16())
+    # Core applies the checkpoint mapper to ignore rules during construction.
+    model.language_model.quant_config.ignore = [target]
+    assert not bridge._selection(model)(source)

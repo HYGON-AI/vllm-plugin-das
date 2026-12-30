@@ -92,7 +92,9 @@ def _wk_path(name):
 
 def _indexer_selector(model, cfg):
     packed = cfg.get("format") == "pack-quantized" or has_channel_w4a8_group(cfg)
-    quant = getattr(model, "quant_config", None)
+    text = getattr(model, "language_model", None)
+    quant = getattr(text, "quant_config", None) or getattr(model, "quant_config", None)
+    mapper = getattr(model, "hf_to_vllm_mapper", None) if text is not None else None
     resolve = getattr(quant, "get_scheme_dict", None)
     if not packed and not callable(resolve):
         return None
@@ -112,6 +114,14 @@ def _indexer_selector(model, cfg):
         # with its safetensors shard. Leave such keys for the native loader.
         if callable(unused) and unused(name + ".weight"):
             return False
+        # The multimodal owner receives checkpoint keys. Core already mapped
+        # CT targets and ignores into the child namespace. Map for lookup
+        # only, leaving the stream for AutoWeightsLoader to transform once.
+        if mapper is not None:
+            mapped = mapper.apply_list([name])
+            if len(mapped) != 1:
+                return False
+            name = mapped[0]
         wk = local.get(_wk_path(name))
         if wk is None:
             return False
@@ -216,4 +226,13 @@ def install():
         post_import.on_module_loaded(
             "vllm.models.deepseek_v32.amd.mtp",
             lambda module: _bind_core_loader(module.DeepseekV32MTP),
+        )
+
+        def bind_glm5next(module):
+            _bind_core_loader(module.Glm5NextForConditionalGeneration)
+            _bind_core_loader(module.Glm5NextForCausalLM)
+
+        post_import.on_module_loaded("vllm.models.glm5next.common.model", bind_glm5next)
+        post_import.on_module_loaded(
+            "vllm.models.glm5next.common.mtp", lambda module: _bind_core_loader(module.Glm5NextMTP)
         )
