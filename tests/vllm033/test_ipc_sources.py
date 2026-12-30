@@ -779,6 +779,29 @@ def test_qwen3_vl_moe_rejects_other_embedding_changes(pair, tmp_path, case):
     assert cfg.hf_config.text_config.tie_word_embeddings is True
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_qwen3_vl_moe_failed_load_restores_checkpoint_flag(pair, tmp_path, explicit):
+    from hcu_vllm_das.qwen3_vl_tie_embeddings import _forward_to_text_config
+
+    torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
+    cfg = pair.config
+    _qwen3_vl_moe_config(cfg)
+    if explicit:
+        cfg.word_embeddings_untied_by_checkpoint = False
+    pair.loader.create_model = lambda *a: _forward_to_text_config(cfg.hf_config) or _tiny_lm(False)
+    pair.loader.load_weights = lambda *a: setattr(cfg, "word_embeddings_untied_by_checkpoint", True)
+    with pytest.raises(RuntimeError, match="Embedding sharing changed"):
+        pair.start()
+    assert hasattr(cfg, "word_embeddings_untied_by_checkpoint") is explicit
+    assert getattr(cfg, "word_embeddings_untied_by_checkpoint", False) is False
+    assert cfg.hf_text_config.tie_word_embeddings is True
+
+    pair.loader.load_weights = lambda *a: None
+    owner, _ = pair.start()
+    assert owner.cache_key.tie_word_embeddings == (False, True, True, False)
+    assert cfg.hf_text_config.tie_word_embeddings is False
+
+
 @pytest.mark.parametrize("field", ["hf_text_config", "text_config", "checkpoint"])
 def test_effective_text_layout_is_in_key(pair, tmp_path, field):
     torch.save({"w": torch.ones(1)}, tmp_path / "model.bin")
