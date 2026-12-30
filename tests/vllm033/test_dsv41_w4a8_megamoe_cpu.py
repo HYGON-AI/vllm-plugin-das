@@ -520,3 +520,47 @@ def test_descriptorless_bounded_tiles_participate_with_empty_rows(monkeypatch, l
     x = torch.empty(local, 1)
     ex.run(x, x, x, x)
     assert calls == counts
+
+
+@pytest.mark.parametrize("has_repack,mls,short,pcp", [
+    (True, True, 0, 8), (False, True, 0, 8), (True, False, 0, 8),
+    (True, True, 256, 8), (True, True, 0, 4),
+])
+def test_load_time_mls_preserves_storage(monkeypatch, has_repack, mls, short, pcp):
+    from contextlib import nullcontext
+
+    layer, method = _load_checkpoint(monkeypatch, static=True)
+    method.moe.pcp_size = pcp
+    method.short_capacity = short
+    buf = NS(_w4a8_mls=object() if mls else None)
+    monkeypatch.setattr(w4, "_layer_buffer", lambda *args: nullcontext(buf))
+    calls = []
+
+    def repack(w1, s1, w2, s2):
+        a = (w1 + 1).view(*w1.shape, 1, 1)
+        b = (w2 + 2).view(*w2.shape, 1, 1)
+        calls.append((a, s1 + 3, b, s2 + 4))
+        return calls[0]
+
+    native = NS(w4a8_mls_repack_weights=repack) if has_repack else NS()
+    monkeypatch.setattr(method.mega, "_C", native)
+    before = (layer.w13_weight_packed.data_ptr(), layer.w2_weight_packed.data_ptr())
+    method.process_weights_after_loading(layer)
+    w1, s1 = method.moe_kernel.l1
+    w2, s2 = method.moe_kernel.l2
+    assert (w1.data_ptr(), w2.data_ptr()) == before
+    active = has_repack and mls and not short and pcp == 8
+    assert len(calls) == int(active)
+    assert w1.ndim == w2.ndim == (5 if active else 3)
+    if active:
+        for actual, expected in zip((w1, s1, w2, s2), calls[0]):
+            torch.testing.assert_close(actual, expected)
+
+
+def test_mls_rejects_incompatible_repack():
+    src = torch.zeros((2, 4, 8), dtype=torch.int8)
+    valid = torch.ones((2, 4, 8, 1, 1), dtype=torch.int8)
+    wrong = torch.zeros((2, 4, 8, 1, 2), dtype=torch.int8)
+    with pytest.raises(RuntimeError, match="packed weight layout"):
+        w4._prepack_mls(lambda *args: (valid, None, wrong, None), src, None, src, None)
+    assert torch.count_nonzero(src) == 0
