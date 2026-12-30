@@ -9,6 +9,7 @@ from pathlib import Path
 
 def shapes():
     return {
+        "router_fp32": ("fp32", 512, 3072),
         "SWA_gate": ("int8", 4096, 3072),
         "SWA_out": ("int8", 3072, 4096),
         "DSA_gate": ("int8", 2048, 3072),
@@ -16,6 +17,24 @@ def shapes():
         "routed_up": ("bf16", 3072, 1536),
         "dense_down": ("int8", 3072, 3456),
     }
+
+
+def validate_trace(events):
+    ids = [
+        e["args"]["correlation"]
+        for e in events
+        if e.get("name") == "hipGraphLaunch" and e.get("ph") == "X"
+    ]
+    if len(set(ids)) != 16 or len(ids) != 16:
+        raise ValueError("Incomplete graph launch sample")
+    groups = {i: [] for i in ids}
+    for e in events:
+        if e.get("cat") == "kernel":
+            groups[e["args"]["correlation"]].append(e["name"])
+    first = groups[ids[0]]
+    if not first or any(seq != first for seq in groups.values()):
+        raise ValueError("Incomplete graph sample")
+    return first
 
 
 def run(out, rows):
@@ -35,14 +54,18 @@ def run(out, rows):
     with torch.inference_mode(), torch.cuda.stream(stream):
         for label, (kind, n, k) in shapes().items():
             for m in rows:
-                dtype = torch.int8 if kind == "int8" else torch.bfloat16
+                dtype = {
+                    "int8": torch.int8,
+                    "bf16": torch.bfloat16,
+                    "fp32": torch.float32,
+                }[kind]
                 x = torch.randint(-31, 32, (m, k), device="cuda", dtype=dtype)
                 w = torch.randint(-31, 32, (n, k), device="cuda", dtype=dtype)
                 xs = torch.full((m, 1), 1 / 64.0, device="cuda")
                 ws = torch.full((n, 1), 1 / 128.0, device="cuda")
 
                 def invoke(kind=kind, x=x, w=w, xs=xs, ws=ws, m=m, n=n, k=k):
-                    if kind == "bf16":
+                    if kind != "int8":
                         return torch.nn.functional.linear(x, w)
                     ok, y = gemm(x, w, xs, ws, m, n, k, "NT", torch.bfloat16, None)
                     if ok is not True:
@@ -73,16 +96,16 @@ def run(out, rows):
                         torch.profiler.ProfilerActivity.CUDA,
                     ]
                 ) as prof:
-                    g.replay()
-                    stream.synchronize()
+                    begin = torch.cuda.Event(enable_timing=True)
+                    end = torch.cuda.Event(enable_timing=True)
+                    begin.record()
+                    for _ in range(16):
+                        g.replay()
+                    end.record()
+                    end.synchronize()
                 prof.export_chrome_trace(str(path))
-                kernels = [
-                    e["name"]
-                    for e in json.loads(path.read_text())["traceEvents"]
-                    if e.get("cat") == "kernel"
-                ]
-                if not kernels:
-                    raise ValueError("Missing GPU event")
+                events = json.loads(path.read_text())["traceEvents"]
+                kernels = validate_trace(events)
                 print(
                     json.dumps(
                         {
@@ -91,7 +114,8 @@ def run(out, rows):
                             "m": m,
                             "n": n,
                             "k": k,
-                            "kernels": kernels,
+                            "replays": 16,
+                            "kernels": sorted(set(kernels)),
                         }
                     ),
                     flush=True,

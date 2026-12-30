@@ -23,6 +23,7 @@ def eligible(record):
     ):
         raise ValueError("Unexpected shape")
     target = {
+        "fp32": "Cijk_Alik_Bljk_SB_MT32x16x16_",
         "int8": "Cijk_Alik_Bljk_I8BS_MT64x32x128_TT4_2_WG16_16_1_MFWGS256_WGM1_bias_channelwise",
         "bf16": "Cijk_Alik_Bljk_BBH_MT64x32x128_SE_AMAS3_BW_DTL0_BL1_DRB16_ALT_KME0_DRMT_NMZ0",
     }
@@ -162,6 +163,7 @@ def screen(capture, tools, out):
                 data[method] = results[:5]
             summary[key] = data
         else:
+            scalar = "bf16_r" if rec["kind"] == "bf16" else "f32_r"
             cfg = {
                 "rocblas_function": "rocblas_gemm_ex",
                 "transA": "T",
@@ -171,10 +173,10 @@ def screen(capture, tools, out):
                 "K": k,
                 "alpha": 1,
                 "beta": 0,
-                "a_type": "bf16_r",
-                "b_type": "bf16_r",
-                "c_type": "bf16_r",
-                "d_type": "bf16_r",
+                "a_type": scalar,
+                "b_type": scalar,
+                "c_type": scalar,
+                "d_type": scalar,
                 "compute_type": "f32_r",
                 "lda": k,
                 "ldb": k,

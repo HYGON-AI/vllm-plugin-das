@@ -1,10 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
 
+from probe_decode_gemm import validate_trace
 from screen_decode_gemm import eligible, int8_args, parse
 
 
 class TestDecodeScreen(unittest.TestCase):
+    def test_missing_replay(self):
+        events = []
+        for i in range(16):
+            events.append(
+                {"name": "hipGraphLaunch", "ph": "X", "args": {"correlation": i}}
+            )
+            events.append({"cat": "kernel", "name": "gemm", "args": {"correlation": i}})
+        self.assertEqual(validate_trace(events), ["gemm"])
+        with self.assertRaises(ValueError):
+            validate_trace(events[:-1])
+        with self.assertRaises(ValueError):
+            validate_trace(events[:-2])
+
     def test_role(self):
         r = {
             "label": "SWA_out",
@@ -22,6 +36,19 @@ class TestDecodeScreen(unittest.TestCase):
         r["k"] = 3072
         with self.assertRaises(ValueError):
             eligible(r)
+
+    def test_router(self):
+        r = {
+            "label": "router_fp32",
+            "m": 32,
+            "n": 512,
+            "k": 3072,
+            "kind": "fp32",
+            "kernels": ["Cijk_Alik_Bljk_SB_MT32x16x16_SE_AMAS3_BW", "Cijk_S_PostGSU"],
+        }
+        self.assertTrue(eligible(r))
+        r["kernels"] = ["Cijk_Alik_Bljk_SB_MT16x16x32_SE_AMAS3_BW"]
+        self.assertFalse(eligible(r))
 
     def test_transpose(self):
         args = int8_args(32, 4096, 3072)
