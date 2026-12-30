@@ -9,6 +9,7 @@ from pathlib import Path
 
 def shapes():
     return {
+        "lm_head": ("bf16_f32", 30208, 3072),
         "router_fp32": ("fp32", 512, 3072),
         "SWA_gate": ("int8", 4096, 3072),
         "SWA_out": ("int8", 3072, 4096),
@@ -53,10 +54,15 @@ def run(out, rows):
     stream = torch.cuda.Stream()
     with torch.inference_mode(), torch.cuda.stream(stream):
         for label, (kind, n, k) in shapes().items():
-            for m in rows:
+            # A C8 DFly3 cycle has 32 verification rows and 8 per draft slot.
+            sizes = (
+                sorted(set(rows) | {8}) if label == "lm_head" and 32 in rows else rows
+            )
+            for m in sizes:
                 dtype = {
                     "int8": torch.int8,
                     "bf16": torch.bfloat16,
+                    "bf16_f32": torch.bfloat16,
                     "fp32": torch.float32,
                 }[kind]
                 x = torch.randint(-31, 32, (m, k), device="cuda", dtype=dtype)
@@ -65,6 +71,8 @@ def run(out, rows):
                 ws = torch.full((n, 1), 1 / 128.0, device="cuda")
 
                 def invoke(kind=kind, x=x, w=w, xs=xs, ws=ws, m=m, n=n, k=k):
+                    if kind == "bf16_f32":
+                        return torch.mm(x, w.t(), out_dtype=torch.float32)
                     if kind != "int8":
                         return torch.nn.functional.linear(x, w)
                     ok, y = gemm(x, w, xs, ws, m, n, k, "NT", torch.bfloat16, None)

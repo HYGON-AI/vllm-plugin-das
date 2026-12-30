@@ -2,7 +2,7 @@
 import unittest
 
 from probe_decode_gemm import validate_trace
-from screen_decode_gemm import eligible, int8_args, parse
+from screen_decode_gemm import eligible, int8_args, native_types, parse
 
 
 class TestDecodeScreen(unittest.TestCase):
@@ -18,6 +18,24 @@ class TestDecodeScreen(unittest.TestCase):
             validate_trace(events[:-1])
         with self.assertRaises(ValueError):
             validate_trace(events[:-2])
+
+    def test_lm_head(self):
+        rec = {
+            "label": "lm_head",
+            "m": 8,
+            "n": 30208,
+            "k": 3072,
+            "kind": "bf16_f32",
+            "kernels": ["Cijk_Alik_Bljk_BSS_BH_MT256x128x16_SE_AMAS3"],
+        }
+        for m in (8, 32):
+            rec["m"] = m
+            self.assertTrue(eligible(rec))
+        self.assertEqual(native_types(rec["kind"]), ("bf16_r", "f32_r"))
+        self.assertEqual(native_types("bf16"), ("bf16_r", "bf16_r"))
+        rec["kind"] = "bf16"
+        with self.assertRaises(ValueError):
+            eligible(rec)
 
     def test_role(self):
         r = {

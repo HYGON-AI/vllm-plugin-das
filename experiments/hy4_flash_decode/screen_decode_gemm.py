@@ -15,19 +15,31 @@ def eligible(record):
     label = record["label"]
     kind, n, k = shapes()[label]
     m = record["m"]
-    if (record["kind"], record["n"], record["k"]) != (kind, n, k) or m not in (
-        4,
-        16,
-        32,
-        64,
-    ):
+    if (record["kind"], record["n"], record["k"]) != (
+        kind,
+        n,
+        k,
+    ) or m not in valid_rows(kind):
         raise ValueError("Unexpected shape")
     target = {
+        "bf16_f32": "Cijk_Alik_Bljk_BSS_BH_MT256x128x16_",
         "fp32": "Cijk_Alik_Bljk_SB_MT32x16x16_",
         "int8": "Cijk_Alik_Bljk_I8BS_MT64x32x128_TT4_2_WG16_16_1_MFWGS256_WGM1_bias_channelwise",
         "bf16": "Cijk_Alik_Bljk_BBH_MT64x32x128_SE_AMAS3_BW_DTL0_BL1_DRB16_ALT_KME0_DRMT_NMZ0",
     }
     return any(name.startswith(target[kind]) for name in record["kernels"])
+
+
+def valid_rows(kind):
+    return (4, 8, 16, 32, 64) if kind == "bf16_f32" else (4, 16, 32, 64)
+
+
+def native_types(kind):
+    return {
+        "fp32": ("f32_r", "f32_r"),
+        "bf16": ("bf16_r", "bf16_r"),
+        "bf16_f32": ("bf16_r", "f32_r"),
+    }[kind]
 
 
 def int8_args(m, n, k):
@@ -163,7 +175,7 @@ def screen(capture, tools, out):
                 data[method] = results[:5]
             summary[key] = data
         else:
-            scalar = "bf16_r" if rec["kind"] == "bf16" else "f32_r"
+            scalar, output = native_types(rec["kind"])
             cfg = {
                 "rocblas_function": "rocblas_gemm_ex",
                 "transA": "T",
@@ -175,8 +187,8 @@ def screen(capture, tools, out):
                 "beta": 0,
                 "a_type": scalar,
                 "b_type": scalar,
-                "c_type": scalar,
-                "d_type": scalar,
+                "c_type": output,
+                "d_type": output,
                 "compute_type": "f32_r",
                 "lda": k,
                 "ldb": k,
