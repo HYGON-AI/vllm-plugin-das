@@ -1141,7 +1141,11 @@ the native query form only for consumers requiring the vendor dict ABI.
 Do not add a selection cache to a model. The shared bounded cache separates
 process, device, provider, resolver, shape (including M), dtype and policy.
 Keep graph fingerprints current when changing the common resolver.
-Compare cold, repeated and eviction-heavy workloads through the same API.
+For EP, ASM, Triton, W4A8 and FP8, key selection by live M. Keep automatic
+and explicit policy entries independent. Count vendor queries across layers
+and separate cold lookup, warm hits and eviction from synchronized eager and
+graph timings. Include an unseen M such as 17. For qualified resident W8A8
+MOE_C, require one intact batch and no new provider query on that input.
 Keep routing tensors, weights, execution errors and graph state out of caches.
 Keep numerical safety guards until changed-input replay and reference
 comparisons pass on the affected configuration.
