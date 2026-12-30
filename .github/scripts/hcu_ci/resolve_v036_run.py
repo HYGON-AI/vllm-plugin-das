@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import sys
 import time
 
@@ -15,6 +16,7 @@ SPEC = importlib.util.spec_from_file_location(
 )
 AUTH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(AUTH)
+VERSION, UPSTREAM_SHA = runpy.run_path(str(Path(__file__).with_name("vllm_target.py")))["read_target"]()
 
 
 def sha(value):
@@ -92,7 +94,7 @@ def resolve(event, environment, github):
         expected = sha(pull.get("head", {}).get("sha"))
     else:
         return dict(head_sha=sha(environment["GITHUB_SHA"]), base_sha="",
-                    pr_number="", manual_authorized="", release="v0.36.0")
+                    pr_number="", manual_authorized="", release="v" + VERSION)
 
     if parent:
         check_dispatch(environment, github, parent, number, expected)
@@ -118,7 +120,7 @@ def resolve(event, environment, github):
             raise AUTH.AuthorizationError("manual PR execution requires a trusted dispatch actor")
     result = dict(head_sha=expected, base_sha=sha(pull["base"].get("sha")),
                   pr_number=number, manual_authorized="true" if manual_pr and not parent else "",
-                  release="v0.36.0")
+                  release="v" + VERSION)
     if parent:
         result["dispatch_authorized"] = "true"
     return result
@@ -131,6 +133,7 @@ def main():
             return AUTH._github_json(os.environ["GITHUB_API_URL"] + path,
                                      os.environ["GITHUB_TOKEN"])
         output = resolve(event, os.environ, github)
+        output["upstream_sha"] = UPSTREAM_SHA
         AUTH._write_outputs(output)
         print(json.dumps(output, sort_keys=True))
     except (AUTH.AuthorizationError, KeyError, OSError, ValueError, TypeError) as exc:

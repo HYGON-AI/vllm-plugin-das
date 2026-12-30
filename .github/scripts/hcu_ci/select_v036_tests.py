@@ -7,15 +7,17 @@ from __future__ import annotations
 import fnmatch
 import json
 from pathlib import Path
+from vllm_target import read_target
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG = REPOSITORY / '.github/configs/hcu-test-map-v036.json'
+RELEASE = 'v' + read_target()[0]
 
 
 def select_jobs(changed_paths, *, full=False, accuracy=False, config_path=DEFAULT_CONFIG):
     config = json.loads(config_path.read_text())
     expected = {'v036-source-contract', 'v036-device-gfx936', 'v036-device-gfx938'}
-    if (config.get('version') != 1 or config.get('release') != 'v0.36.0'
+    if (config.get('version') != 1 or config.get('release') != RELEASE
             or set(config.get('jobs', {})) != expected
             or set(config.get('fallback_jobs', [])) != expected):
         raise ValueError('invalid v0.36 release job/fallback contract')
@@ -47,4 +49,4 @@ def select_jobs(changed_paths, *, full=False, accuracy=False, config_path=DEFAUL
     return {'jobs': jobs, 'groups': sorted(set(groups)),
             'docs_only': bool(paths) and not executable and not (full or accuracy),
             'fallback': bool(unmapped), 'unmapped_paths': unmapped,
-            'changed_paths': paths, 'release': 'v0.36.0'}
+            'changed_paths': paths, 'release': RELEASE}

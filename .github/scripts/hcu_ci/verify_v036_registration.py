@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from select_v036_tests import RELEASE
 sys.path.insert(0, str(ROOT / "tools"))
 import run_v036_ci as runner
 
@@ -55,7 +57,7 @@ def main(selection):
     tiers = inventory()
     verify(ROOT, tiers)
     jobs = [job["id"] for job in selection["jobs"]]
-    if selection["release"] != "v0.36.0" or (
+    if selection["release"] != RELEASE or (
         selection["changed_paths"] and not selection["docs_only"] and not jobs
     ):
         raise ValueError("Expected v0.36 selection for executable changes")

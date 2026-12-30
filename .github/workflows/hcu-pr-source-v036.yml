@@ -43,7 +43,8 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           python -IB .github/scripts/hcu_ci/compile_changed_python.py --base "$BASE_SHA" --head "$HEAD_SHA"
-          python -B .github/scripts/hcu_ci/select_hcu_tests.py --release v0.36.0 \
+          release="$(python -ISB .github/scripts/hcu_ci/vllm_target.py)"
+          python -B .github/scripts/hcu_ci/select_hcu_tests.py --release "$release" \
             --base "$BASE_SHA" --head "$HEAD_SHA" > selection-v036.json
           python -IB .github/scripts/hcu_ci/verify_v036_registration.py selection-v036.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
@@ -51,8 +52,14 @@ jobs:
           name: v036-pr-selection
           path: selection-v036.json
           if-no-files-found: error
-      - name: Check the shared PR quality gate covers both release lines
-        run: python -B -m pytest -q tests/patch/test_hcu_ci_release_environment.py::test_pull_request_gate_targets
+      - name: Check the shared gate and Linux selector compatibility
+        run: |
+          python -B -m pytest -q \
+            tests/patch/test_hcu_ci_release_environment.py::test_pull_request_gate_targets \
+            tests/patch/test_hcu_ci_selector.py::test_selector_configuration_is_valid \
+            tests/patch/test_hcu_ci_selector.py::test_every_hcu_marked_test_file_is_registered \
+            tests/patch/test_hcu_ci_selector.py::test_control_preflight_runs_with_python312_only \
+            tests/patch/test_hcu_ci_selector.py::test_default_python312_wins_over_invalid_python310
       - name: Release selection and checkout integrity
         run: |
           python -B -m unittest discover -s tests/ci -v
@@ -75,15 +82,8 @@ jobs:
       - name: Read the upstream revision from the package
         id: version
         run: |
-          python -I - <<'PY' >> "$GITHUB_OUTPUT"
-          import re
-          import runpy
-
-          commit = runpy.run_path("adapter_extension/src/hcu_vllm_das/version.py")["VLLM_UPSTREAM_COMMIT"]
-          if not re.fullmatch("[0-9a-f]{40}", commit):
-              raise ValueError("Expected a full vLLM commit")
-          print(f"commit={commit}")
-          PY
+          commit="$(python -ISB .github/scripts/hcu_ci/vllm_target.py --commit)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: vllm-project/vllm

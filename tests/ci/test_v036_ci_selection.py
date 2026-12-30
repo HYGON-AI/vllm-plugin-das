@@ -312,14 +312,32 @@ class SelectionTests(unittest.TestCase):
 
     def test_workflow_is_release_scoped_and_keeps_cpu_device_separate(self):
         source = (ROOT / '.github/workflows/hcu-pr-ci-v036.yml').read_text()
-        self.assertIn('--release v0.36.0', source)
-        self.assertIn('v0.36.0', source)
+        self.assertIn('--release "$RELEASE_REF"', source)
+        self.assertIn('RELEASE_REF: ${{ needs.resolve-target.outputs.release }}', source)
+        self.assertIn('ref: ${{ needs.resolve-target.outputs.upstream_sha }}', source)
         self.assertIn('HCU_CI_IMAGE_V036', source)
         self.assertNotIn('HCU_CI_IMAGE_V0281', source)
         self.assertIn('\n  pull_request_target:\n', source)
         self.assertNotIn('\n  pull_request:\n', source)
         for job in EXPECTED:
             self.assertIn(job + ':', source)
+
+    def test_release_target_is_literal_and_cannot_execute_package_code(self):
+        from vllm_target import read_target
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'version.py'
+            source = ("raise AssertionError('must not import')\n"
+                      "TARGET_VLLM_RELEASE = (1, 2, 3)\n"
+                      "VLLM_UPSTREAM_COMMIT = '" + 'b' * 40 + "'\n")
+            path.write_text(source)
+            self.assertEqual(read_target(path), ('1.2.3', 'b' * 40))
+            for broken in (source.replace('1, 2, 3', 'True, 2, 3'),
+                           source.replace('b' * 40, 'main'),
+                           source.replace('(1, 2, 3)', 'load_version()'),
+                           source + "TARGET_VLLM_RELEASE = (0, 1, 2)\n"):
+                path.write_text(broken)
+                with self.assertRaises(ValueError):
+                    read_target(path)
 
     def test_source_runner_does_not_discover_a_legacy_platform_plugin(self):
         sys.path.insert(0, str(ROOT / 'tools'))

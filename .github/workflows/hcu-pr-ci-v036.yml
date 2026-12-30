@@ -49,6 +49,7 @@ jobs:
       manual_authorized: ${{ steps.target.outputs.manual_authorized }}
       dispatch_authorized: ${{ steps.target.outputs.dispatch_authorized }}
       release: ${{ steps.target.outputs.release }}
+      upstream_sha: ${{ steps.target.outputs.upstream_sha }}
     steps:
       - name: Checkout trusted release resolver
         id: trusted
@@ -87,9 +88,9 @@ jobs:
       - run: python -m pip install packaging
       - name: Release and selector contracts
         env:
-          RELEASE_REF: ${{ needs.resolve-target.outputs.release }}
+          UPSTREAM_SHA: ${{ needs.resolve-target.outputs.upstream_sha }}
         run: |
-          test "$RELEASE_REF" = v0.36.0
+          [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
           python -B -m unittest discover -s tests/ci -v
           python -I -B -m unittest discover -s skills/upgrading-vllm-hcu-upstream-first/scripts -v
       - name: List PR files from the API without checking out a fork
@@ -106,6 +107,7 @@ jobs:
           BASE_SHA: ${{ needs.resolve-target.outputs.base_sha || github.event.before }}
           HEAD_SHA: ${{ needs.resolve-target.outputs.head_sha }}
           EVENT_NAME: ${{ github.event_name }}
+          RELEASE_REF: ${{ needs.resolve-target.outputs.release }}
         run: |
           if [[ "$EVENT_NAME" == pull_request_target ]]; then
             test -s changed-v036.txt
@@ -114,7 +116,7 @@ jobs:
           else
             git diff --name-only --no-renames "$BASE_SHA" "$HEAD_SHA" > changed-v036.txt
           fi
-          python .github/scripts/hcu_ci/select_hcu_tests.py --release v0.36.0 \
+          python .github/scripts/hcu_ci/select_hcu_tests.py --release "$RELEASE_REF" \
             --paths-from changed-v036.txt --github-output "$GITHUB_OUTPUT" > selection-v036.json
       - uses: actions/upload-artifact@v4
         with:
@@ -138,7 +140,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vllm-project/vllm
-          ref: 770a0d5eab903ce8c34f7fd24334cb190dabae94
+          ref: ${{ needs.resolve-target.outputs.upstream_sha }}
           path: target-vllm
           persist-credentials: false
       - uses: actions/checkout@v4

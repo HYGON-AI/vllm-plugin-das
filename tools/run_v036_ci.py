@@ -14,6 +14,7 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import tempfile
 import subprocess
@@ -665,8 +666,9 @@ def main():
                            HCU_VLLM036_GRAPH_LIVE='1', HCU_VLLM036_AITER_INT8_LIVE='1',
                            HCU_SLIMQUANT_LIVE='1')
         installed_version, installed_root = _installed_vllm(environment)
-        if _vllm_release(installed_version)[:2] != (0, 36):
-            raise ValueError('installed image must provide epoch-zero vLLM 0.36')
+        target = runpy.run_path(str(ROOT / '.github/scripts/hcu_ci/vllm_target.py'))['read_target']()[0]
+        if _vllm_release(installed_version)[:2] != _vllm_release(target)[:2]:
+            raise ValueError('installed image must provide epoch-zero vLLM ' + target.rsplit('.', 1)[0])
         _install_plugin(environment)
         if args.tier == 'portable':
             environment.pop('HCU_DSV4_PEER_SOURCE', None)

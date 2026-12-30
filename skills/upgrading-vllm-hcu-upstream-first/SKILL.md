@@ -5,6 +5,14 @@ description: Upgrade or rebase the HCU vLLM plugin against an explicit official 
 
 # Upgrade the HCU plugin upstream first
 
+Read the Core release and reviewed upstream commit from
+`adapter_extension/src/hcu_vllm_das/version.py` using the CI helper
+`.github/scripts/hcu_ci/vllm_target.py`. Keep release selection, candidate wheel
+identity and upstream checkout aligned with this target. Check the test map
+against the declared release. Never derive a trusted checkout from PR code,
+the Plugin build suffix, a moving tag or an unrelated image. Upgrade the
+reviewed metadata and test inventory together.
+
 ## Reuse shared operators across models
 
 Before adding a vendor kernel, check the pinned Core interface and the public
