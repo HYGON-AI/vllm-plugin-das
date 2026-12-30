@@ -2,10 +2,18 @@
 import unittest
 from collections import Counter
 
-from annotate_tp4 import classify, source_sequence
+from annotate_tp4 import check_draft_count, classify, source_sequence
 
 
 class TestTraceMap(unittest.TestCase):
+    def test_draft_visibility(self):
+        for count in (5, 20):
+            self.assertEqual(check_draft_count(count, None), count)
+            self.assertEqual(check_draft_count(count, count), count)
+        for count, prev in [(19, None), (20, 5), (5, 20), (0, None)]:
+            with self.assertRaises(ValueError):
+                check_draft_count(count, prev)
+
     def test_graph(self):
         names = ["embedding", "rocm_unquantized_gemm", "int8_scaled_mm_func"]
         for layer in range(1, 42):

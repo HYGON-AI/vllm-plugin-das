@@ -47,12 +47,21 @@ def classify(index, signature):
     return expected[index][2]
 
 
+def check_draft_count(observed, prior):
+    # This DFly3 build exposes 5 draft collectives with the default HIP
+    # profiler filter and 20 with HIP_GRAPH_ACCUMULATE_DISPATCH=0.
+    if observed not in (5, 20) or (prior is not None and observed != prior):
+        raise ValueError("Inconsistent draft collective coverage")
+    return observed
+
+
 def export(files, signature, out):
     if len(files) != 4:
         raise ValueError("Need four trace files in TP rank order")
     roles = [classify(j, signature) for j in range(146)]
     matrix = []
     slices = []
+    draft_count = None
     origin = None
     for rank, file in enumerate(files):
         with gzip.open(file, "rt") as f:
@@ -72,10 +81,12 @@ def export(files, signature, out):
                 if e["args"].get("correlation") == rec["correlation"]
                 and e["name"].startswith("ncclDevKernel")
             ]
-            if len(ar) != (5 if j % 2 else 146):
-                raise ValueError("Unexpected number of collective kernels")
-            if j % 2 == 0:
-                launches.append(ar)
+            if j % 2:
+                draft_count = check_draft_count(len(ar), draft_count)
+                continue
+            if len(ar) != 146:
+                raise ValueError("Unexpected number of backbone collectives")
+            launches.append(ar)
         matrix.append(launches)
         pid = rank + 1
         slices.append(
