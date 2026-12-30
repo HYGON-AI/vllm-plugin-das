@@ -146,21 +146,33 @@ def worker(hints, count, listen, sock, args, client_config):
             c, hints, count, args.max_num_seqs, extra
         )
         print(f"EP8_API_ATTACHED {idx} {count} {os.getpid()}", flush=True)
+        print(f"HY4 bounded replay queue {extra}", flush=True)
+        print(
+            f"HY4 local full-prompt affinity enabled DP{len(c.core_engines)} API {idx}",
+            flush=True,
+        )
 
     factory.__init__ = init
     return utils.run_api_server_worker_proc(listen, sock, args, client_config)
 
 
 def run():
-    from hcu_vllm_das.models.hy_v4_flash import model
     from vllm.entrypoints.cli import serve
     from vllm.entrypoints.cli.main import main
     from vllm.v1 import utils
 
+    # isort: split
+    # Initialize CLI registration before the adapter, as in the single process CLI.
+    from hcu_vllm_das.models.hy_v4_flash import model
+
     verify(serve, SERVER_HASH)
     verify(utils, UTILS_HASH)
-    if Path(model.__file__).resolve().parent != Path(__file__).resolve().parent:
+    source = Path(model.__file__).resolve()
+    if source.parent != Path(__file__).resolve().parent or not source.is_relative_to(
+        Path(os.environ["PYTHONPATH"]).resolve()
+    ):
         raise RuntimeError("Wrong trial plugin")
+    print("HY4 source", source, "PID", os.getpid(), flush=True)
     count = int(os.environ["HY4_EP8_APIS"])
     manager = serve.APIServerProcessManager
     if manager is not utils.APIServerProcessManager or count not in (2, 4, 8):
@@ -183,7 +195,6 @@ def run():
 
     serve.APIServerProcessManager = LocalAPI
     print(f"EP8_API_PARENT {count} {os.getpid()}", flush=True)
-    print("HY4 bounded replay queue 8", flush=True)
     return main()
 
 

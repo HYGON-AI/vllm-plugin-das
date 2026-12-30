@@ -27,6 +27,16 @@ def additions(count):
             key,
             f'        "--api-server-count",\n        "{count}",\n        "--renderer-num-workers",\n        "2",',
         )
+        code = change(
+            code,
+            'Path(__file__).resolve().parent/"eval/experiments/hy4_flash_decode"/n',
+            f'src/"{Path(REL).parent}"/n',
+        )
+        code = change(
+            code,
+            'for n in ("local_route.py","serve.py")',
+            'for n in ("local_route.py","ep8_frontend.py")',
+        )
         return change(
             code,
             'str(Path(__file__).parent/"eval/experiments/hy4_flash_decode/serve.py")',

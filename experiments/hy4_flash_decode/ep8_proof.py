@@ -325,6 +325,22 @@ def check_text(text, info):
     return {"moe": len(expected), "participants": len(shared), "h16": 8}
 
 
+def check_sources(parent, src, digests, count):
+    multi = count > 1
+    root = (
+        src / "hcu_vllm_das/models/hy_v4_flash"
+        if multi
+        else parent / "eval/experiments/hy4_flash_decode"
+    )
+    expected = {"ep8_frontend.py" if multi else "serve.py", "local_route.py"}
+    if set(digests) != expected:
+        raise ValueError("Check actual frontend manifest")
+    for name, hexdigest in digests.items():
+        f = root / name
+        if f.resolve() != f or hashlib.sha256(f.read_bytes()).hexdigest() != hexdigest:
+            raise ValueError("Check replay source")
+
+
 def verify(directory, bucket):
     trial = json.loads((directory / "trial.json").read_text())
     meta = read_flags(trial, bucket)
@@ -352,15 +368,20 @@ def verify(directory, bucket):
         and sha(directory / "map.json") != meta["placement"]["sha256"]
     ):
         raise ValueError("Map changed after launch")
-    for name, digest in trial["replay_sources"].items():
-        if (
-            name not in ("serve.py", "local_route.py")
-            or sha(directory.parent / "eval/experiments/hy4_flash_decode" / name)
-            != digest
-        ):
-            raise ValueError("Check replay source")
+    check_sources(directory.parent, src, trial["replay_sources"], meta["api_count"])
     proof = audit(directory / "dispatch_checks", variant=meta["variant"])
     log = (directory.parent / (directory.name + ".log")).read_text(errors="replace")
+    if meta["api_count"] > 1 and (
+        "HY4 source " + str(src) + "/" not in log
+        or {
+            int(i)
+            for i in re.findall(
+                r"HY4 local full-prompt affinity enabled DP8 API +(\d+)", log
+            )
+        }
+        != set(range(meta["api_count"]))
+    ):
+        raise ValueError("Check source and per-worker affinity installation")
     return dict(
         **meta,
         dispatch=proof,
