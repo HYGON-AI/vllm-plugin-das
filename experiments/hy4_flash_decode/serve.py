@@ -24,9 +24,25 @@ def install(dp, seqs):
         if len(client.core_engines) != dp or client.client_count != 1:
             raise RuntimeError("Expected one local API and all DP engines")
         stripe = os.environ.get("HY4_REPLAY_STRIPE_NEW", "0") == "1"
-        client.get_core_engine_for_request = LocalRoute(
-            client, max_active=seqs, stripe_new=stripe
+        extra = int(os.environ.get("HY4_REPLAY_AFFINITY_WAIT_SLOTS", "0"))
+        affinity = LocalRoute(
+            client, max_active=seqs, stripe_new=stripe, warm_queue=extra
         )
+        if extra:
+            calls = 0
+
+            def report(req):
+                nonlocal calls
+                engine = affinity(req)
+                calls += 1
+                if calls % 100 == 0:
+                    print("HY4 replay decisions", calls, affinity.counters, flush=True)
+                return engine
+
+            client.get_core_engine_for_request = report
+            print(f"HY4 bounded replay queue {extra}", flush=True)
+        else:
+            client.get_core_engine_for_request = affinity
         print(f"HY4 replay stripe new prompts={stripe}", flush=True)
         print(f"HY4 local full-prompt affinity enabled DP{dp}", flush=True)
 

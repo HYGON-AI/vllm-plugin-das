@@ -31,11 +31,19 @@ def prompt_key(req):
 class LocalRoute:
     """Per-client routing hint. vLLM still owns queueing, KV checks and cancellation."""
 
-    def __init__(self, client, limit=4096, max_active=11, stripe_new=False):
+    def __init__(
+        self, client, limit=4096, max_active=11, stripe_new=False, warm_queue=0
+    ):
         if len(client.core_engines) < 2 or client.client_count != 1:
             raise ValueError("Expected one API client with multiple local engines")
         if limit < 1 or max_active < 1:
             raise ValueError("Invalid route limits")
+        if type(warm_queue) is not int or not 0 <= warm_queue <= max_active:
+            raise ValueError("Warm queue must fit within one batch")
+        if warm_queue and not stripe_new:
+            raise ValueError("Bounded waiting requires the striped replay policy")
+        self.warm_queue = warm_queue
+        self.counters = {"warm": 0, "wait": 0, "spill": 0, "pressure": 0, "cold": 0}
         self.client = client
         self.engines = tuple(client.core_engines)
         self.pick = client.get_core_engine_for_request
@@ -83,14 +91,18 @@ class LocalRoute:
         rank = self.routes.get(key)
         if rank is not None:
             waiting, running, pressure = c.lb_engines[rank]
+            load = max(waiting + running, c.engine_inflight[self.engines[rank]])
             if (
                 (not waiting or self.stripe_new)
                 and pressure < 0.95
-                and max(waiting + running, c.engine_inflight[self.engines[rank]])
-                < self.max_active
+                and load < self.max_active + self.warm_queue
             ):
+                self.counters["wait" if load >= self.max_active else "warm"] += 1
                 self.routes.move_to_end(key)
                 return self._explicit(req, rank)
+            self.counters["pressure" if pressure >= 0.95 else "spill"] += 1
+        else:
+            self.counters["cold"] += 1
         cold = self._next_cold_rank() if rank is None and self.stripe_new else None
         chosen = self.pick(req) if cold is None else self._explicit(req, cold)
         self.routes[key] = self.engines.index(chosen)

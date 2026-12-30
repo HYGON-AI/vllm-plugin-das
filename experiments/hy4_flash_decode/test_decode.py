@@ -459,6 +459,29 @@ class Tests(unittest.TestCase):
         req.data_parallel_rank = 0
         self.assertEqual(striped(req), b"A")
 
+        with self.assertRaises(ValueError):
+            LocalRoute(c, max_active=8, stripe_new=True, warm_queue=9)
+        with self.assertRaises(ValueError):
+            LocalRoute(c, max_active=8, warm_queue=1)
+        c.engine_inflight[b"A"] = 0
+        c.lb_engines[0][:] = [0, 0, 0.1]
+        req.data_parallel_rank = None
+        bounded = LocalRoute(c, max_active=8, stripe_new=True, warm_queue=4)
+        self.assertEqual(bounded(req), b"A")
+        c.lb_engines[0][:2] = [3, 8]
+        self.assertEqual(bounded(req), b"A")
+        self.assertEqual(bounded.counters["wait"], 1)
+        c.engine_inflight[b"A"] = 12
+        self.assertEqual(bounded(req), b"B")
+        self.assertEqual(bounded.counters["spill"], 1)
+        self.assertIsNone(req.data_parallel_rank)
+        self.assertEqual(bounded(req), b"B")
+        native[0] = 0
+        c.lb_engines[1][-1] = 0.95
+        self.assertEqual(bounded(req), b"A")
+        self.assertEqual(bounded.counters["pressure"], 1)
+        self.assertIsNone(req.data_parallel_rank)
+
     def test_audit(self):
         with tempfile.TemporaryDirectory() as temp:
             d = Path(temp)
