@@ -19,8 +19,6 @@ from .environment import qwen4_optional_ops_enabled
 logger = logging.getLogger("vllm.hcu_das_skinny_lm_head")
 
 _TLS = threading.local()
-_DP2_LM_HEAD_COMM = None
-_DP2_LM_HEAD_INIT_ATTEMPTED = False
 _DP2_LM_HEAD_HIT_LOGGED = False
 
 
@@ -292,7 +290,7 @@ def _can_split_vocab(valid_n: int) -> bool:
 
 
 def _can_init_dp2_lm_head_comm(speculator) -> bool:
-    """Use only rank-uniform model/config facts before collective IPC setup."""
+    """Check local eligibility before voting on the draft IPC communicator."""
     from vllm import envs
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
@@ -301,13 +299,16 @@ def _can_init_dp2_lm_head_comm(speculator) -> bool:
     model = getattr(speculator, "model", None)
     processor = getattr(model, "logits_processor", None)
     head = getattr(model, "lm_head", None)
+    bound = getattr(processor, "_hcu_skinny_lm_head", None)
     if (
         not getattr(speculator, "use_local_argmax_reduction", False)
         or getattr(speculator, "dp_size", 1) != 2
         or envs.VLLM_BATCH_INVARIANT
         or os.getenv("VLLM_HCU_DP_VOCAB_SPLIT_LM_HEAD", "1") == "0"
         or os.getenv("VLLM_HCU_IPC_AGRS", "1") == "0"
-        or not getattr(processor, "_hcu_skinny_lm_head", False)
+        or bound is None
+        or processor.get_top_tokens is not bound
+        or bound.__self__ is not processor
         or getattr(head, "tp_size", None) != 1
         or type(getattr(head, "quant_method", None)) is not UnquantizedEmbeddingMethod
         or processor.soft_cap is not None
@@ -316,51 +317,52 @@ def _can_init_dp2_lm_head_comm(speculator) -> bool:
     ):
         return False
     weight = getattr(head, "weight", None)
-    if weight is None or weight.dtype != torch.bfloat16 or weight.shape != (248320, 2048):
+    if (
+        weight is None
+        or weight.dtype != torch.bfloat16
+        or weight.shape != (248320, 2048)
+        or not weight.is_contiguous()
+    ):
         return False
     valid_n = weight.shape[0] - head.shard_indices.num_org_vocab_padding
     return _can_split_vocab(valid_n)
 
 
-def _init_dp2_lm_head_comm(device: torch.device):
-    """Pre-initialize a dedicated 2-GPU HSW IPC comm on the DP group before graph capture."""
-    global _DP2_LM_HEAD_COMM, _DP2_LM_HEAD_INIT_ATTEMPTED
-    if _DP2_LM_HEAD_INIT_ATTEMPTED:
-        return _DP2_LM_HEAD_COMM
-    _DP2_LM_HEAD_INIT_ATTEMPTED = True
+def _init_dp2_lm_head_comm(speculator):
+    """Vote on local draft head readiness before either DP rank exchanges handles."""
+    from vllm.distributed.parallel_state import get_dp_group, in_the_same_node_as
+    from .qwen4_ipc_agrs import IpcAgRs2Gpu, _agree_comm_mode, _load_ipc_agrs_lib
 
-    if os.environ.get("VLLM_HCU_DP_VOCAB_SPLIT_LM_HEAD", "1") == "0":
+    dp_group = get_dp_group()
+    if dp_group.world_size != 2 or getattr(dp_group, "tcp_store_group", None) is not None:
         return None
-    if os.environ.get("VLLM_HCU_IPC_AGRS", "1") == "0":
-        return None
-    if torch.cuda.is_current_stream_capturing():
-        return None
-
+    group = dp_group.cpu_group
+    comm = None
     try:
-        from vllm.distributed.parallel_state import (
-            get_dp_group,
-            in_the_same_node_as,
-        )
-        from .qwen4_ipc_agrs import IpcAgRs2Gpu, _load_ipc_agrs_lib
-
-        dp_group = get_dp_group()
-        if dp_group.world_size != 2:
-            return None
-        if not all(in_the_same_node_as(dp_group.cpu_group, source_rank=0)):
-            return None
-        ipc_lib = _load_ipc_agrs_lib()
-        # Participate even on a local load failure so both ranks can fall back.
-        comm = IpcAgRs2Gpu(
-            ipc_lib,
-            dp_group.cpu_group,
-            device,
-            region_bytes=2 * 1024 * 1024,
-        )
+        if _can_init_dp2_lm_head_comm(speculator):
+            lib = _load_ipc_agrs_lib()
+            if lib is not None:
+                comm = IpcAgRs2Gpu(
+                    lib,
+                    group,
+                    speculator.device,
+                    region_bytes=2 * 1024 * 1024,
+                    defer_connect=True,
+                )
     except Exception as exc:
-        logger.warning("Failed to init DP2 HSW IPC vocab-split lm_head comm: %s", exc)
+        logger.warning("Failed to prepare DP2 vocab-split lm_head IPC: %s", exc)
+
+    if not _agree_comm_mode(comm, None, group):
+        return None
+    assert comm is not None
+    if not all(in_the_same_node_as(group, source_rank=0)):
+        return None
+    try:
+        comm.connect()
+    except Exception as exc:
+        logger.warning("Failed to connect DP2 vocab-split lm_head IPC: %s", exc)
         return None
 
-    _DP2_LM_HEAD_COMM = comm
     atexit.register(comm.close)
     logger.info(
         "Qwen4 enabled DP2 HSW IPC vocab-split Draft lm_head (rank=%d, region=2 MB)",
@@ -389,9 +391,19 @@ def _install_dp2_draft_lockstep_hooks() -> None:
 
     @functools.wraps(orig_capture)
     def patched_capture(self, *args, **kwargs):
-        # Local argmax bypasses Core's confidence update for adaptive verification.
-        if _can_init_dp2_lm_head_comm(self):
-            _init_dp2_lm_head_comm(self.device)
+        # Only shared config can gate the vote. A missing local binding or a
+        # disabled argmax must still let the peer fall back before FULL capture.
+        config = getattr(self, "vllm_config", None)
+        hf = getattr(getattr(config, "model_config", None), "hf_config", None)
+        if (
+            getattr(self, "dp_size", 1) == 2
+            and getattr(hf, "model_type", None) in (
+                "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text",
+            )
+            and not hasattr(self, "_hcu_dp2_lm_head_comm")
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            self._hcu_dp2_lm_head_comm = _init_dp2_lm_head_comm(self)
         return orig_capture(self, *args, **kwargs)
 
     @functools.wraps(orig_prefill)
@@ -411,12 +423,8 @@ def _install_dp2_draft_lockstep_hooks() -> None:
         # capture only captures compiled regions inside `_run_model` (never `sample_draft`).
         # Therefore `torch.cuda.is_current_stream_capturing()` uniquely identifies lockstep
         # FULL-graph capture of `_prefill` / `_generate_draft`.
-        enable = (
-            torch.cuda.is_current_stream_capturing()
-            and not skip_sample
-            and _DP2_LM_HEAD_COMM is not None
-        )
-        if not enable:
+        comm = getattr(self, "_hcu_dp2_lm_head_comm", None)
+        if comm is None or skip_sample or not torch.cuda.is_current_stream_capturing():
             return orig_prefill(
                 self,
                 num_reqs,
@@ -428,8 +436,8 @@ def _install_dp2_draft_lockstep_hooks() -> None:
                 mm_inputs,
                 skip_sample,
             )
-        prev = getattr(_TLS, "dp2_lockstep_draft_full", False)
-        _TLS.dp2_lockstep_draft_full = True
+        prev = getattr(_TLS, "dp2_draft_comm", None)
+        _TLS.dp2_draft_comm = comm
         try:
             return orig_prefill(
                 self,
@@ -443,7 +451,7 @@ def _install_dp2_draft_lockstep_hooks() -> None:
                 skip_sample,
             )
         finally:
-            _TLS.dp2_lockstep_draft_full = prev
+            _TLS.dp2_draft_comm = prev
 
     @functools.wraps(orig_generate_draft)
     def patched_generate_draft(
@@ -456,11 +464,8 @@ def _install_dp2_draft_lockstep_hooks() -> None:
         cudagraph_runtime_mode,
         num_speculative_steps,
     ):
-        enable = (
-            torch.cuda.is_current_stream_capturing()
-            and _DP2_LM_HEAD_COMM is not None
-        )
-        if not enable:
+        comm = getattr(self, "_hcu_dp2_lm_head_comm", None)
+        if comm is None or not torch.cuda.is_current_stream_capturing():
             return orig_generate_draft(
                 self,
                 num_reqs,
@@ -471,8 +476,8 @@ def _install_dp2_draft_lockstep_hooks() -> None:
                 cudagraph_runtime_mode,
                 num_speculative_steps,
             )
-        prev = getattr(_TLS, "dp2_lockstep_draft_full", False)
-        _TLS.dp2_lockstep_draft_full = True
+        prev = getattr(_TLS, "dp2_draft_comm", None)
+        _TLS.dp2_draft_comm = comm
         try:
             return orig_generate_draft(
                 self,
@@ -485,7 +490,7 @@ def _install_dp2_draft_lockstep_hooks() -> None:
                 num_speculative_steps,
             )
         finally:
-            _TLS.dp2_lockstep_draft_full = prev
+            _TLS.dp2_draft_comm = prev
 
     patched_capture._hcu_dp2_lm_head = True
     TargetDependentARSpeculator.capture = patched_capture
@@ -505,7 +510,7 @@ def _bind_qwen4_processor(model_cls, processor_cls, apply_head, get_top_tokens):
         if type(processor) is processor_cls:
             processor._apply_head = apply_head.__get__(processor)
             processor.get_top_tokens = get_top_tokens.__get__(processor)
-            processor._hcu_skinny_lm_head = True
+            processor._hcu_skinny_lm_head = processor.get_top_tokens
 
     init_with_skinny._hcu_skinny_lm_head = True
     model_cls.__init__ = init_with_skinny
@@ -513,6 +518,8 @@ def _bind_qwen4_processor(model_cls, processor_cls, apply_head, get_top_tokens):
 
 def install_skinny_lm_head() -> None:
     """Patch LogitsProcessor._apply_head and .get_top_tokens with pure-HIP MMAC kernels."""
+    # A worker without the local kernel still participates in the DP vote.
+    _install_dp2_draft_lockstep_hooks()
     if os.environ.get("VLLM_HCU_SKINNY_LM_HEAD", "1") == "0":
         return
     loaded = _load_skinny_lm_head_lib()
@@ -564,10 +571,10 @@ def install_skinny_lm_head() -> None:
 
             # DP2 lockstep FULL-graph Draft lm_head: split vocab across both DP ranks
             # via 2-GPU HSW IPC AG (~480us vs ~862us, 100% bit-exact, -1.14ms/step for MTP3).
+            comm = getattr(_TLS, "dp2_draft_comm", None)
             if (
                 tp_size == 1
-                and _DP2_LM_HEAD_COMM is not None
-                and getattr(_TLS, "dp2_lockstep_draft_full", False)
+                and comm is not None
                 and _can_split_vocab(valid_n)
                 and 1 <= M <= 24
             ):
@@ -576,7 +583,6 @@ def install_skinny_lm_head() -> None:
                 dp_variant, dp_grid_g = _select_argmax_cfg(m_all, half)
                 if dp_variant > 0:
                     x2 = hidden_states.reshape(M, K)
-                    comm = _DP2_LM_HEAD_COMM
                     if comm.can_all_gather([x2], [M, M]):
                         global _DP2_LM_HEAD_HIT_LOGGED
                         if not _DP2_LM_HEAD_HIT_LOGGED:
@@ -636,5 +642,4 @@ def install_skinny_lm_head() -> None:
         _bind_qwen4_processor(
             cls, LogitsProcessor, patched_apply_head, patched_get_top_tokens
         )
-    _install_dp2_draft_lockstep_hooks()
     logger.info("Enabled skinny_lm_head for Qwen4 target and MTP instances")

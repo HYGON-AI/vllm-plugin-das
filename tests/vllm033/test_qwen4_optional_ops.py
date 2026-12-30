@@ -155,8 +155,7 @@ def test_skinny_batch_invariant_dispatch(monkeypatch, skinny_processor, invarian
     # DP2 reaches the communication probe before the ordinary argmax path.
     calls = []
     comm = SimpleNamespace(can_all_gather=lambda *args: calls.append(args) or False)
-    monkeypatch.setattr(skinny, "_DP2_LM_HEAD_COMM", comm)
-    monkeypatch.setattr(skinny._TLS, "dp2_lockstep_draft_full", True, raising=False)
+    monkeypatch.setattr(skinny._TLS, "dp2_draft_comm", comm, raising=False)
     x.reshape = lambda *shape: x
     assert processor.get_top_tokens(head, x) == expected
     assert len(calls) == (0 if invariant else 1)
