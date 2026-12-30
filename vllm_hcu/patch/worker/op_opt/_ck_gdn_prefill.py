@@ -30,6 +30,19 @@ def _host_bounds(cu):
     return None
 
 
+def _packed_cu(cu, snapshot):
+    """Reuse only within one validated builder snapshot and execution stream."""
+    if cu.dtype == torch.int64:
+        return cu
+    stream = torch.cuda.current_stream(cu.device).cuda_stream
+    cached = getattr(cu, '_hcu_ck_packed_cu', None)
+    if cached is not None and cached[0] is snapshot and cached[1] == stream:
+        return cached[2]
+    packed = cu.to(dtype=torch.int64)
+    cu._hcu_ck_packed_cu = (snapshot, stream, packed)
+    return packed
+
+
 def _valid_bounds(bounds, count, tokens):
     """CK cannot consume empty/padded rows; let the original path own them."""
     return (count >= 2 and isinstance(bounds, (tuple, list)) and len(bounds) == count
@@ -235,6 +248,7 @@ def install(qwen):
     audit = os.environ.get('VLLM_HCU_QWEN_CK_GDN_AUDIT', '0') == '1'
     cpu_metadata = os.environ.get('VLLM_HCU_QWEN_CK_GDN_CPU_METADATA', '0') == '1'
     grouped = os.environ.get('VLLM_HCU_QWEN_CK_GDN_GROUPED', '0') == '1'
+    reuse_cu = os.environ.get('VLLM_HCU_QWEN_CK_GDN_REUSE_METADATA', '0') == '1'
     group_tokens = int(os.environ.get('VLLM_HCU_QWEN_CK_GDN_GROUP_TOKENS', '32768'))
     if group_tokens not in (32768, 49152, 65536):
         raise ValueError('Unsupported CK GDN group-token limit')
@@ -328,8 +342,14 @@ def install(qwen):
         block = 32768
         if grouped:
             from ._ck_gdn_grouped import grouped_prefill, plan_groups
+            # Split groups need their own offsets relative to each group.
+            packed_cu = None
+            if (reuse_cu and host_bounds is not None and len(boundaries) > 2
+                    and q.shape[1] <= group_tokens):
+                packed_cu = _packed_cu(cu_seqlens, host_bounds)
             out, final = grouped_prefill(q, k, v, g, beta, initial_state,
-                                        boundaries, ck_gdn_prefill, flags, group_tokens)
+                                        boundaries, ck_gdn_prefill, flags, group_tokens,
+                                        packed_cu=packed_cu)
             if audit:
                 # The worker owns peak accounting across the entire profile run.
                 logger.info(

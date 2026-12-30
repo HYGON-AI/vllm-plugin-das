@@ -20,12 +20,14 @@ def plan_groups(boundaries, block=32768):
     return tuple(groups)
 
 
-def grouped_prefill(q, k, v, g, beta, initial_state, boundaries, kernel, flags, block=32768):
+def grouped_prefill(q, k, v, g, beta, initial_state, boundaries, kernel, flags, block=32768, *,
+                    packed_cu=None):
     import torch
 
     if q.shape[1] <= block:
-        cu = (torch.tensor(boundaries, dtype=torch.int64, device=q.device)
-              if len(boundaries) > 2 else None)
+        cu = packed_cu
+        if cu is None and len(boundaries) > 2:
+            cu = torch.tensor(boundaries, dtype=torch.int64, device=q.device)
         return kernel(q[0], k[0], v[0], g[0], beta[0], None,
                       initial_state=initial_state, cu_seqlens=cu,
                       scale=128 ** -.5, **flags)

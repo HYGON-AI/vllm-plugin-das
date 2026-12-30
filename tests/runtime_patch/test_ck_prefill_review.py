@@ -549,3 +549,66 @@ def test_only_qualifies_current_gfx936_device(monkeypatch, device, arch, eligibl
         monkeypatch.setattr(torch.cuda, 'current_device', lambda: device)
         monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: props)
         assert ck._supported(q, q, v, g, g, None, cu, False, None) is eligible
+
+
+def test_packed_cu_snapshot_and_stream(monkeypatch):
+    stream = SimpleNamespace(cuda_stream=1)
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda device: stream)
+    cu = torch.tensor([0, 4096, 8192], dtype=torch.int32)
+    snapshot = tuple(cu.tolist())
+    first = ck._packed_cu(cu, snapshot)
+    assert first.dtype == torch.int64
+    assert ck._packed_cu(cu, snapshot) is first
+    assert ck._packed_cu(first, snapshot) is first
+    stream.cuda_stream = 2
+    second = ck._packed_cu(cu, snapshot)
+    assert second is not first
+    new_snapshot = tuple(cu.tolist())
+    assert ck._packed_cu(cu, new_snapshot) is not second
+    cu[1] = 1024
+    assert ck._packed_cu(cu, tuple(cu.tolist())).tolist() == [0, 1024, 8192]
+    assert first.tolist() == [0, 4096, 8192]
+
+
+@pytest.mark.parametrize('packed', [False, True])
+def test_grouped_prefill_offsets(packed):
+    from vllm_hcu.patch.worker.op_opt._ck_gdn_grouped import grouped_prefill
+    x = torch.empty(1, 8192, 1)
+    cu = torch.tensor([0, 4096, 8192])
+    kernel = Mock()
+    grouped_prefill(x, x, x, x, x, None, cu.tolist(), kernel, {},
+                    packed_cu=cu if packed else None)
+    actual = kernel.call_args.kwargs['cu_seqlens']
+    assert torch.equal(actual, cu)
+    assert (actual is cu) == packed
+
+
+@torch.inference_mode()
+def test_packed_cu_invalidated_by_alias_rebuild(monkeypatch, builder_cls):
+    monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_REUSE_METADATA', '1')
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda device: SimpleNamespace(cuda_stream=1))
+    rule, _, _ = fixture(monkeypatch, snapshot=True, builder=builder_cls, grouped=True)
+    monkeypatch.setattr(backend, '_prefill_requested', backend.AITER)
+    offsets = []
+
+    def kernel(q, k, v, g, beta, workspace, *, initial_state, cu_seqlens, **kwargs):
+        offsets.append(cu_seqlens)
+        return v, initial_state
+
+    monkeypatch.setattr(ck, '_load_ck_kernels', lambda: (kernel, Mock()))
+    builder = builder_cls()
+    cu = torch.tensor([0, 4096, 8192], dtype=torch.int32)
+    x = torch.zeros(1, 8192, 1)
+    state = torch.zeros(2, 1)
+    builder._build_chunk_metadata(cu, cu.clone(), cu.device)
+    for _ in range(2):
+        rule.forward_native(x, x, x, x, x, state, True, cu)
+    assert offsets[0] is offsets[1]
+
+    alias = cu.view_as(cu)
+    alias[1] = 1024
+    builder._build_chunk_metadata(alias, alias.clone(), alias.device)
+    assert ck._host_bounds(cu) is None
+    rule.forward_native(x, x, x, x, x, state, True, cu)
+    assert offsets[-1].tolist() == [0, 1024, 8192]
+    assert offsets[0].tolist() == [0, 4096, 8192]
