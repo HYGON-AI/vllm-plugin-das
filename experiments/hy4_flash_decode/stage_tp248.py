@@ -30,6 +30,36 @@ ROW_SPLIT = """def local_rows(x, rank):
         x = torch.nn.functional.pad(x, (0, 0, 0, 1))
     return x.narrow(0, rank * rows, rows)
 """
+OPS = """# The graph is traced on an even number of rows and can later replay
+# a single dummy row. Keep runtime padding and trimming behind opaque
+# boundaries, with symbolic sizes tied to the original residual tensor.
+@torch.library.custom_op("hy4_t2::split_rows", mutates_args=())
+def split_rows(x: torch.Tensor, rank: int) -> torch.Tensor:
+    part = local_rows(x, rank)
+    return part.clone() if x.shape[0] % 2 == 0 else part
+
+
+@split_rows.register_fake
+def split_fake(x, rank):
+    return x.new_empty(((x.shape[0] + 1) // 2, x.shape[1]))
+
+
+@torch.library.custom_op("hy4_t2::restore_rows", mutates_args=())
+def restore_rows(shard: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
+    from vllm.distributed import tensor_model_parallel_all_gather
+    n = reference.shape[0]
+    if shard.shape[0] != (n + 1) // 2:
+        raise ValueError("Inconsistent TP2 row count")
+    result = tensor_model_parallel_all_gather(shard, dim=0)
+    if result.shape[0] != 2 * shard.shape[0]:
+        raise ValueError("Expected two ordered TP peers")
+    return result.narrow(0, 0, n)
+
+
+@restore_rows.register_fake
+def restore_fake(shard, reference):
+    return shard.new_empty((reference.shape[0], shard.shape[1]))
+"""
 
 
 def modify(files):
@@ -81,8 +111,8 @@ def modify(files):
         f,
         "from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size",
         """from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
-from vllm.distributed import get_tensor_model_parallel_rank, tensor_model_parallel_all_gather
-from .tp2_rows import local_rows""",
+from vllm.distributed import get_tensor_model_parallel_rank
+from .tp2_rows import split_rows, restore_rows""",
     )
     rep(
         f,
@@ -96,7 +126,7 @@ from .tp2_rows import local_rows""",
     rep(
         f,
         "            router_logits, _ = self.gate(flat)\n            latent, _ = self.routed_expert_down_proj(flat)",
-        """            shard = local_rows(flat, self._tp2_rank)
+        """            shard = split_rows(flat, self._tp2_rank)
             router_logits, _ = self.gate(shard)
             latent, _ = self.routed_expert_down_proj(shard)""",
     )
@@ -105,7 +135,7 @@ from .tp2_rows import local_rows""",
         "            result, _ = self.routed_expert_up_proj(routed)",
         """            # Each source row returns after all its experts have combined.
             # Gather the 1536-channel result before expanding it to 3072.
-            routed = tensor_model_parallel_all_gather(routed, dim=0)[:flat.shape[0]]
+            routed = restore_rows(routed, flat)
             result, _ = self.routed_expert_up_proj(routed)""",
     )
     # GateLinear and latent projections inherit tp_size even when replicated.
@@ -132,7 +162,7 @@ from .tp2_rows import local_rows""",
         "p.data_parallel_size == 8 and p.enable_expert_parallel\n                and p.tensor_parallel_size == p.pipeline_parallel_size == 1",
         "p.data_parallel_size == 4 and p.enable_expert_parallel\n                and p.tensor_parallel_size == 2 and p.pipeline_parallel_size == 1",
     )
-    files["tp2_rows.py"] = "import torch\n\n" + ROW_SPLIT
+    files["tp2_rows.py"] = "import torch\n\n" + ROW_SPLIT + "\n\n" + OPS
     return files
 
 

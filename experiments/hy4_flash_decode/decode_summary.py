@@ -12,6 +12,15 @@ from pathlib import Path
 SPECS = {"256k": (103680, 848, 6915, 110000), "1m": (306688, 524, 6084, 45000)}
 
 
+def topology(tp, dp, ep):
+    if min(tp, dp) < 1:
+        raise ValueError("Invalid rank count")
+    if ep:
+        group = f"DP{dp}" if tp == 1 else f"TP{tp}×DP{dp}"
+        return f"{group}+EP{tp * dp}"
+    return f"TP{tp}" if dp == 1 else f"TP{tp}+DP{dp}"
+
+
 def read(path):
     return json.loads(path.read_text())
 
@@ -88,15 +97,7 @@ def row_for(root, bucket, record, flags):
         expect(math.isclose(record[metric], tier[metric]), metric)
     per_card = tier["output_tpm"] / cards
     expect(math.isclose(per_card, record["single_card_output_tpm"]), "single-card TPM")
-    layout = (
-        f"TP{tp}"
-        if dp == 1
-        else (
-            f"DP{dp}+EP{dp}"
-            if tp == 1 and "--enable-expert-parallel" in argv
-            else f"TP{tp}+DP{dp}"
-        )
-    )
+    layout = topology(tp, dp, "--enable-expert-parallel" in argv)
     row = [
         bucket.upper(),
         layout,

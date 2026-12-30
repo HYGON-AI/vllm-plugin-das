@@ -83,8 +83,8 @@ python3 -B "$TOOLS/decode_summary.py" results.md t4ref6_256k_1 d8native30_256k_1
   done
 )
 python3 -B "$TOOLS/stage_d8_tuned.py" .
-python3 -B "$TOOLS/stage_tp248.py" . tx48b
-bash gotx48b.sh valid_248b --tp 2 --dp 4 --ep --dp8-engram --devices 8,9,10,11,12,13,14,15 --port 33750 --budget 128 --seqs 16 --stripe-new --draft-sample greedy --drafts 5
+python3 -B "$TOOLS/stage_tp248.py" . tx48c
+bash gotx48c.sh valid_248c --tp 2 --dp 4 --ep --dp8-engram --devices 8,9,10,11,12,13,14,15 --port 33850 --budget 128 --seqs 16 --stripe-new --draft-sample greedy --drafts 5
 ```
 
 目标模型和草稿模型均保持原有的计算顺序。TP2 每个 rank 取一半路由行，专家计算完成后在 1536 维隐空间恢复原顺序，再投影回 3072 维。共享专家保留自身的张量并行。Engram 表按 EP8 分片，交换返回完整的 16 个头，每个 TP rank 独立执行全量 Engram 投影，避免重复求和。用新目录启动后核对每个 rank 的 41 层对照、实际命中的 DG80_CAPTURE 和 HY4_H16_FULL 标识。
@@ -94,3 +94,20 @@ bash gotx48b.sh valid_248b --tp 2 --dp 4 --ep --dp8-engram --devices 8,9,10,11,1
 sim_d_sweep.py 的第一个参数是以 256k 和 1m 为键的 HCUSim 参数字典，第二个参数是尚不存在的 JSONL 文件。工具按物理卡数折算单卡吞吐。模拟器缺少本模型的 DFly、EP 分片 Engram 和本地 MegaMoE 调度实现。其原始显存数据及无投机延时只能辅助筛选候选。不要将无投机结果直接除以合成接受长度。
 
 词表投影微测使用 stage_lm_sweep.py。它读取本地 seed 目录中的 D76 两个 C++ 探测器、bind76.py 和 probe.py，生成三套不同词表分片的测试。各自产出的 roc.so 与 lt.so 必须在当前推理容器内编译。探测时指定 HY4_MODEL_ROOT 和 D76_EXPLICIT_MICRO=1，分别执行 python3 -B probe.py roc 4,8,16 和 python3 -B probe.py lt 4,8,16。微测覆盖的是首个分片，服务上线前还需要逐 rank 校验。
+
+### TP2 分片与 DFly5 词表投影
+
+TP2 的分片函数和收集函数各自注册一个 Torch 算子。第一个算子在奇数行补齐，第二个算子从原始输入读取有效行数。这样从偶数行捕获的图切到单行占位输入时，路由输出和残差仍然等长。试验中使用 D65 的 MegaMoE 动态库，SHA256 为 9ef7265d7cd7f59d3bb36e1dae64fdcbb75ca6780ebdf7cbcd275504b72d0e42。复测前需要确认本地已安装同版库。
+
+词表头保留 BF16 权重、FP32 输出和逐步修正。按 stage_lm_sweep.py 生成的三个目录分开运行 roc 和 lt，覆盖每个 M 的 NN 与 TN。日志分别以 roc 和 lt 开头，同一后端下的行数不能重复。所有解码图使用单独的编译缓存。运行时核对设备、库、策略和文件摘要，逐 rank 比对 FP32 位模式，只有快于两种基准至少 7% 的实测 NN 方案才会进入表。没有匹配方案的行数沿用原始矩阵乘法。对草稿使用局部最大值时，保留词表分片的全局索引和顺序。模型验证仍使用完整词表。每个 worker 的预检日志要有 D76_READY 和 FP32_BITS_OK，并检查 D76_HIT capture=True 的实际行数。
+
+以下命令需要先准备同版本的私有源码快照和本地 D76 探针，工具目录由 TOOLS 指定。1M 桶的启动配置还要同步换为 327680 的最大长度及 4.042 的合成接受长度。两桶在独立目录执行。
+
+```bash
+python3 -B "$TOOLS/stage_local_head.py" . lm301 1
+python3 -B "$TOOLS/stage_local_head.py" . lm302 2 --local-max
+python3 -B "$TOOLS/stage_local_head.py" . lm304 4 --local-max
+python3 -B "$TOOLS/stage_local_head.py" . lm304s 4 --local-max --long-context
+```
+
+本目录中的工具用于隔离试验，未附本地权重、同事的源码包、设备二进制及实测输入。单算子结果不能替代客户客户端的端到端结果。
