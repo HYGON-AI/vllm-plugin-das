@@ -547,3 +547,39 @@ def test_hy3_ep8_never_launches_unqualified_plan(monkeypatch, solution, shuffle)
     assert provider.apply_aiter_int8_moe(**args) == "fallback"
     assert calls[0]["w1"] is args["w1"]
     assert calls[0]["expert_map"] is args["expert_map"]
+
+
+@pytest.mark.parametrize("incompatibility", ["shuffle", "map"])
+@pytest.mark.parametrize("raw_result", ["ok", "missing", "wrong_dtype", "shuffled", "wrong_plan"])
+def test_ep_automatic_plan_requeries_raw_local_layout(monkeypatch, incompatibility, raw_result):
+    args = ep_inputs(3)
+    args["asm_only"] = False
+    automatic = native_config(
+        solution_type="moe_c", need_shuffle=incompatibility == "shuffle",
+        config={"SORTING_METHOD": "moe_align" if incompatibility == "shuffle" else "other"},
+    )
+    raw = native_config(
+        solution_type="ck" if raw_result == "wrong_plan" else "triton",
+        need_shuffle_scale=raw_result == "shuffled", quant_type="w8a8",
+        dtype=torch.float16 if raw_result == "wrong_dtype" else torch.bfloat16,
+    )
+    queries = []
+    calls = []
+
+    def lookup(*values, **options):
+        queries.append((values, options))
+        return (True, automatic) if len(queries) == 1 else (raw_result != "missing", raw)
+
+    monkeypatch.setattr(provider, "_load_aiter_api", lambda: provider._AiterApi(
+        quant_type_w8a8="w8a8", get_config=lookup,
+        aiter_moe=lambda **kwargs: calls.append(kwargs) or "native",
+    ))
+    monkeypatch.setattr(provider, "_triton_fallback", lambda **kwargs: calls.append(kwargs) or "core")
+    result = provider.apply_aiter_int8_moe(**args)
+    assert result == ("native" if raw_result == "ok" else "core")
+    assert len(queries) == 2 and queries[0][0] == queries[1][0]
+    assert "spec_sol_type" not in queries[0][1]
+    assert queries[1][1] == dict(queries[0][1], spec_sol_type="triton")
+    assert len(calls) == 1 and calls[0]["expert_map"] is args["expert_map"]
+    if raw_result == "ok":
+        assert calls[0]["moe_config"] is raw

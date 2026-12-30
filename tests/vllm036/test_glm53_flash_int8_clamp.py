@@ -33,8 +33,8 @@ def profile(monkeypatch):
 @pytest.mark.parametrize('field,value', [
     ('num_experts', 256), ('num_local_experts', 36), ('num_logical_experts', 280),
     ('hidden_dim', 3072), ('intermediate_size_per_partition', 512),
-    ('experts_per_token', 0), ('swiglu_limit', 9), ('moe_backend', 'auto'),
-    ('routing_method', RoutingMethodType.MiniMax2), ('in_dtype', torch.float16),
+    ('experts_per_token', 0), ('swiglu_limit', -1), ('moe_backend', 'auto'),
+    ('swiglu_limit', True), ('in_dtype', torch.float16),
     ('swiglu_alpha', 1), ('activation_situ_beta', 1),
 ])
 def test_unsupported_variants(profile, field, value):
@@ -92,6 +92,7 @@ def test_clamped_apply(profile, monkeypatch, plan, ep, arch):
     ))
     monkeypatch.setattr(dispatch, '_triton_fallback', lambda **kw: pytest.fail('lost clamp'))
     expert = SimpleNamespace(
+        activation_config=SimpleNamespace(clamp_limit=profile.swiglu_limit),
         moe_config=profile, required_vendor_solution=None, _triton_fallback=None,
         quant_config=SimpleNamespace(use_int8_w8a8=True, per_act_token_quant=True),
     )
@@ -103,7 +104,7 @@ def test_clamped_apply(profile, monkeypatch, plan, ep, arch):
         MoEActivation.SILU, 288, mapping, None, None, None, None, None, False,
     )
     if plan != 'triton':
-        with pytest.raises(ValueError, match='clamp10'):
+        with pytest.raises(ValueError, match='clamp'):
             experts.HcuAiterInt8Experts.apply(*args)
         assert not calls
         return

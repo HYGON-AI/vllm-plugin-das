@@ -36,17 +36,26 @@ def test_exact_deepseek_v4_top6_clamp10_is_admitted(profile):
     assert experts.config_rejection(profile) is None
 
 
+def test_v4_uses_same_uniform_shard_contract_as_v3(profile):
+    profile.moe_parallel_config.ep_size = 4
+    profile.num_local_experts = 64
+    profile.experts_per_token = 8
+    profile.swiglu_limit = 7.5
+    profile.routing_method = RoutingMethodType.Default
+    assert experts.config_rejection(profile) is None
+
+
 @pytest.mark.parametrize('field,value', [
-    ('swiglu_limit', 9), ('experts_per_token', 8), ('hidden_dim', 2048),
+    ('swiglu_limit', float('inf')), ('experts_per_token', 257), ('hidden_dim', 2048),
     ('num_local_experts', 16), ('has_bias', True), ('is_lora_enabled', True),
     ('swiglu_alpha', 1.2), ('in_dtype', torch.float16),
-    ('routing_method', RoutingMethodType.Default),
+    ('swiglu_limit', float('nan')),
     ('swiglu_beta', 0.0), ('activation_situ_beta', 1.0),
     ('activation_situ_linear_beta', 1.0), ('apply_router_weight_on_input', True),
     ('aiter_fmoe_shared_expert_enabled', True), ('elastic_ep_max_dp_size', 2),
     ('intermediate_pad', 128), ('tp_shard_with_padding', True),
 ])
-def test_clamp_admission_does_not_expand_to_other_profiles(profile, field, value):
+def test_clamp_rejects_invalid_contracts(profile, field, value):
     setattr(profile, field, value)
     assert experts.config_rejection(profile) is not None
 
@@ -107,12 +116,12 @@ def test_clamp_uses_explicit_native_plan_or_fails_without_fallback(profile, monk
         assert dispatch.apply_aiter_int8_moe(**arguments) is output
         assert calls[-1][1]['gemm1_limit'] == 10
         for request in (dict(asm_only=True), dict(required_vendor_solution='asm')):
-            with pytest.raises(ValueError, match='clamp10'):
+            with pytest.raises(ValueError, match='clamp'):
                 dispatch.apply_aiter_int8_moe(**arguments, **request)
         assert calls[-1][1]['moe_config'] is selected
         assert calls[-1][1]['expert_map'] is arguments['expert_map']
     else:
-        with pytest.raises(ValueError, match='clamp10'):
+        with pytest.raises(ValueError, match='clamp'):
             dispatch.apply_aiter_int8_moe(**arguments)
         assert len(calls) == 1
     assert calls[0][2]['spec_sol_type'] == 'triton'
@@ -178,7 +187,7 @@ def test_truncated_local_expert_ids_fail_numerics(variant):
 
     def reference(mapping):
         if variant == 'clamp':
-            return helper['_clamp_reference'](ids, weights, coefficients, mapping, torch.ones(32))
+            return helper['_clamp_reference'](ids, weights, coefficients, mapping, torch.ones(32), 10)
         return helper['_nonuniform_reference'](
             hidden, ids, weights, coefficients, scales / 16, scales / 64, mapping,
         )

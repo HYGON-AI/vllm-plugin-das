@@ -226,11 +226,18 @@ independent CT output. With eight idle cards, also run
 For Ling W4A8 use `-tp 8 --enable-expert-parallel --moe-backend aiter`.
 For uniform TP+EP, query local expert count and full intermediate width,
 validate Core's linear map and pass global IDs with that map to local AITER.
-Keep Core's single reduction. For channel INT8 with clamped SwiGLU, derive
-local shapes from Core's TP/EP ownership and validate real weights, expert
-maps and limits before dispatch. Avoid adding model names or per-model shape
-tables. Query local AITER for a clamp-capable plan, fail on a missing plan
-and verify changed routes, nonlocal experts and graph replay on device.
+Keep Core's single reduction. For channel INT8, check dtype, layout, local
+weight sizes, ranks, uniform ownership, maps and reduction semantics. Use the
+local AITER lookup with actual M, local E, widths and top-k. Keep model names,
+sample widths, routing labels, measured EP degrees and clamp values in tests.
+A compatible new checkpoint must work without editing a dispatch table.
+Use Core's resolved activation config (quantization override first). Preserve
+the limit, including zero. Only select a clamp-capable raw plan for clamped
+SiLU. Fail before launch if unavailable. Never substitute unclamped output.
+On ordinary EP use the local automatic plan first. Keep any borrowed tuning
+entry or known numerical exclusion isolated, documented and regression-tested.
+Do not extend one to a new shape without device evidence. Validate an unseen
+shard with and without a limit, remote expert IDs and changed-route replay.
 Test SiLU and clamped SwiGLU layers. Report
 single-rank, collective and actual service results separately.
 Check Core slicing, the layout-specific scale, actual config, shuffle count
@@ -1572,8 +1579,8 @@ of native execution. Retain failed component evidence alongside model results.
 
 ## DeepSeek-V4-Flash Channel INT8
 
-The BW1000 candidate adds genuine gfx936 admission to the same exact
-EP8/top6/clamp10 profile. Retain the explicit clamped Triton plan and fail
+The gfx936 baseline covers EP8/top6/clamp10. Treat these dimensions as a
+regression case. Retain the explicit clamped Triton plan and fail
 before native launch if that plan is unavailable; do not use an unclamped
 fallback. `tests/vllm036/gfx936/test_deepseek_v4_int8_bw1000_hcu.py` exercises the
 same six local EP cases and eighteen changing-route Graph replays as gfx938.

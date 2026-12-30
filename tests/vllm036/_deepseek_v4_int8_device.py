@@ -32,7 +32,7 @@ def run_component(expected_arch, variant='clamp'):
                if line.startswith(TAG)]
     assert len(records) == 1, stdout
     assert records[0]['cases'] == 6 and records[0]['changed_replays'] == 18, stdout
-    assert records[0]['observed_clamped_triton_calls'] >= 6, stdout
+    assert records[0]['observed_native_calls'] >= 6, stdout
     assert records[0]['variant'] == variant, stdout
     if variant == 'nonuniform':
         assert records[0]['negative_controls'] == 4, stdout
@@ -79,13 +79,16 @@ def _expert_coefficients(device, local):
     return torch.where((experts >> bits) & 1 == 1, 8, 1).to(torch.int8)
 
 
-def _clamp_reference(ids, weights, coefficients, expert_map, signs):
+def _clamp_reference(ids, weights, coefficients, expert_map, signs, limit):
     import torch
 
     local = expert_map[ids.long()]
     contributions = coefficients[local.clamp_min(0).long()].float()
     contributions = torch.where(local[..., None] >= 0, contributions, 0)
-    return ((contributions * weights[..., None]).sum(1) * (100 / 64) * signs[:, None]).bfloat16()
+    value = 32.0 if limit is None else min(32.0, limit)
+    gate = torch.tensor(value, device=ids.device, dtype=torch.float32)
+    product = (torch.nn.functional.silu(gate) * value).bfloat16().float()
+    return ((contributions * weights[..., None]).sum(1) * (product / 64) * signs[:, None]).bfloat16()
 
 
 def _assert_numerics(actual, expected, variant, ids, expert_map):
@@ -122,7 +125,11 @@ def _component(variant):
     assert torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] == os.environ['HCU_DEEPSEEK_V4_EXPECTED_ARCH']
     hcu_runtime_plugin()
     device = torch.device('cuda', 0)
-    if variant in ('ep4', 'ep8'):
+    limit = 7.5 if variant == 'limit' else None if variant == 'plain' else 10
+    if variant in ('limit', 'plain'):
+        ep, total, topk = 4, 96, 4
+        routing = RoutingMethodType.Default
+    elif variant in ('ep4', 'ep8'):
         ep, total, topk = int(variant[-1]), 288, 8
         routing = RoutingMethodType.DeepSeekV3
     else:
@@ -154,9 +161,13 @@ def _component(variant):
         nonlocal observed
         if (event == 'call' and frame.f_code.co_name == 'aiter_moe'
                 and frame.f_globals.get('__name__') == 'aiter.moe'):
-            assert frame.f_locals['gemm1_limit'] == 10
+            assert frame.f_locals['gemm1_limit'] == limit
             assert frame.f_locals['gemm1_alpha'] is None
-            assert frame.f_locals['moe_config'].solution_type == 'triton'
+            if limit is not None:
+                assert frame.f_locals['moe_config'].solution_type == 'triton'
+            observed += 1
+        elif (limit is None and event == 'call' and frame.f_code.co_name == 'execute'
+              and frame.f_globals.get('__name__') == 'hcu_vllm_das.moe.int8_asm'):
             observed += 1
 
     with torch.inference_mode(), set_current_vllm_config(VllmConfig()):
@@ -173,13 +184,17 @@ def _component(variant):
                 experts_per_token=topk, hidden_dim=4096, intermediate_size=2048,
                 activation=MoEActivation.SILU, in_dtype=torch.bfloat16,
                 device='cuda', routing_method=routing,
-                moe_backend='aiter', moe_parallel_config=parallel, swiglu_limit=10,
+                moe_backend='aiter', moe_parallel_config=parallel,
+                swiglu_limit=10 if variant == 'limit' else limit,
             )
             backend, experts_cls = ct.select_int8_moe_backend(config)
             assert backend.value == 'aiter' and experts_cls.__name__ == 'HcuAiterInt8Experts'
             quant = oracle.make_int8_moe_quant_config(
                 backend, scale1, scale2, per_act_token_quant=True,
             )
+            if variant == 'limit':
+                # Core gives a quantization override priority over the model.
+                quant.gemm1_clamp_limit = limit
             kernel = oracle.make_int8_moe_kernel(backend, quant, config, experts_cls)
             expert = kernel.fused_experts
             expert_map = torch.full((total,), -1, device=device, dtype=torch.int32)
@@ -216,7 +231,7 @@ def _component(variant):
                         return _nonuniform_reference(
                             hidden, ids, weights, coefficients, scale1, scale2, expert_map,
                         )
-                    return _clamp_reference(ids, weights, coefficients, expert_map, signs)
+                    return _clamp_reference(ids, weights, coefficients, expert_map, signs, limit)
 
                 def execute():
                     expert.apply(
@@ -272,11 +287,11 @@ def _component(variant):
     for actual, expected in zip((scale1, scale2), frozen_scales):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     print(TAG + json.dumps(dict(cases=cases, changed_replays=replays,
-                               observed_clamped_triton_calls=observed,
+                               observed_native_calls=observed,
                                variant=variant, negative_controls=negative_controls)), flush=True)
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] != '--component' or sys.argv[2] not in ('clamp', 'nonuniform', 'ep4', 'ep8'):
-        raise SystemExit('Use pytest or --component {clamp,nonuniform,ep4,ep8}')
+    if len(sys.argv) != 3 or sys.argv[1] != '--component' or sys.argv[2] not in ('clamp', 'nonuniform', 'ep4', 'ep8', 'plain', 'limit'):
+        raise SystemExit('Use pytest or --component {clamp,nonuniform,ep4,ep8,plain,limit}')
     _component(sys.argv[2])

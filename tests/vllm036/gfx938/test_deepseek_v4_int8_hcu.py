@@ -18,7 +18,7 @@ def test_deepseek_v4_nonuniform_scales_and_changed_route_graph():
     runpy.run_path(str(helper))['run_component']('gfx938', 'nonuniform')
 
 
-@pytest.mark.parametrize('variant', ['ep4', 'ep8'])
-def test_channel_int8_clamped_shards(variant):
+@pytest.mark.parametrize('variant', ['ep4', 'ep8', 'plain', 'limit'])
+def test_channel_int8_shards(variant):
     helper = Path(__file__).resolve().parents[1] / '_deepseek_v4_int8_device.py'
     runpy.run_path(str(helper))['run_component']('gfx938', variant)

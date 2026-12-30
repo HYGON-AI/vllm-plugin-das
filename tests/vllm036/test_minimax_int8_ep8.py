@@ -17,8 +17,8 @@ def test_minimax_ep8_geometry(monkeypatch):
     assert owner.config_rejection(make_config()) is None
 
 
-@pytest.mark.parametrize('field,value', [('num_local_experts',128), ('hidden_dim',2048), ('intermediate_size_per_partition',512), ('experts_per_token',4)])
-def test_other_geometries_remain_rejected(monkeypatch,field,value):
+@pytest.mark.parametrize('field,value', [('num_local_experts',128), ('hidden_dim',2048), ('intermediate_size_per_partition',512), ('experts_per_token',0)])
+def test_invalid_shards_remain_rejected(monkeypatch,field,value):
     monkeypatch.setattr(owner, '_device_architecture', lambda *a: 'gfx936')
     cfg=make_config();setattr(cfg,field,value)
     assert owner.config_rejection(cfg) is not None

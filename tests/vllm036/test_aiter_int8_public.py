@@ -81,7 +81,7 @@ assert not any(n.split('.')[0] in blocked for n in sys.modules)
     dict(has_bias=True), dict(is_lora_enabled=True),
     dict(apply_router_weight_on_input=True), dict(in_dtype=torch.float32),
     dict(activation=MoEActivation.GELU), dict(swiglu_alpha=1.2),
-    dict(swiglu_limit=1.0), dict(hidden_dim_unpadded=255),
+    dict(swiglu_limit=-1.0), dict(hidden_dim_unpadded=255),
     dict(intermediate_size_per_partition_unpadded=127),
     dict(tp_shard_with_padding=True), dict(is_fused_shared_expert_requested=True),
 ])
@@ -210,32 +210,34 @@ def test_static_ep2_config_is_admitted_for_qualified_bf16_geometry(qualified_ep2
 
 
 @pytest.mark.parametrize('size,experts,hidden,width,topk', [
+    (3, 96, 2048, 640, 4),
     (4, 256, 2048, 512, 8),
     (4, 256, 3072, 1024, 8),
     (4, 128, 4096, 1536, 8),
     (8, 512, 4096, 1024, 10),
     (8, 160, 6144, 2560, 8),
 ])
-def test_bw1000_qwen_int8_ep_profiles(monkeypatch, size, experts, hidden, width, topk):
+@pytest.mark.parametrize('arch', ['gfx936', 'gfx938'])
+def test_channel_ep_uses_shard_contract(monkeypatch, arch, size, experts, hidden, width, topk):
     from hcu_vllm_das.moe import int8_experts
 
     parallel = replace(ep_config().moe_parallel_config, ep_size=size, ep_rank=size - 1)
     actual = config(num_experts=experts, num_logical_experts=experts,
                     num_local_experts=experts // size, experts_per_token=topk,
                     hidden_dim=hidden, intermediate_size=width, moe_parallel_config=parallel)
-    monkeypatch.setattr(int8_experts, '_device_architecture', lambda: 'gfx936')
+    monkeypatch.setattr(int8_experts, '_device_architecture', lambda: arch)
     assert config_rejection(actual) is None
     assert int8_experts.HcuAiterInt8Experts._supports_parallel_config(parallel)
+    assert config_rejection(replace(actual, experts_per_token=4)) is None
+    assert config_rejection(replace(actual, intermediate_size=width + 128,
+                                    intermediate_size_per_partition_unpadded=None)) is None
     for changes in (dict(in_dtype=torch.float16), dict(num_local_experts=1),
-                    dict(moe_backend='auto'), dict(experts_per_token=10 if topk == 8 else 8),
-                    dict(intermediate_size=width + 128)):
+                    dict(moe_backend='auto'), dict(experts_per_token=experts + 1)):
         assert config_rejection(replace(actual, **changes)) is not None
     for changes in (dict(ep_rank=-1), dict(ep_rank=size), dict(tp_size=2),
                     dict(enable_eplb=True), dict(all2all_backend='passthrough')):
         other = replace(parallel, **changes)
         assert config_rejection(replace(actual, moe_parallel_config=other)) is not None
-    monkeypatch.setattr(int8_experts, '_device_architecture', lambda: 'gfx938')
-    assert config_rejection(actual) is not None
 
 
 @pytest.mark.parametrize('assigned_arch', ['gfx936', 'gfx938', 'gfx942'])
@@ -259,10 +261,10 @@ def test_unqualified_ep_topologies_refuse_before_conversion(field, value):
 
 @pytest.mark.parametrize(('field', 'value'), [
     ('num_experts', 128), ('num_local_experts', 64), ('hidden_dim', 1024),
-    ('intermediate_size_per_partition', 256), ('experts_per_token', 4),
+    ('intermediate_size_per_partition', 256), ('experts_per_token', 0),
     ('in_dtype', torch.float16), ('elastic_ep_max_dp_size', 2),
 ])
-def test_unqualified_ep_geometry_refuses_before_conversion(field, value):
+def test_invalid_ep_shard_refuses_before_conversion(qualified_ep2_device, field, value):
     actual = ep_config()
     setattr(actual, field, value)
     assert config_rejection(actual) is not None
@@ -290,6 +292,7 @@ def test_public_ep_apply_forwards_canonical_map_and_compatibility_optin(monkeypa
     output = torch.empty_like(x)
     expert.apply(output, x, w1, w2, weights, ids, MoEActivation.SILU,
                  256, mapping, None, None, empty, empty, None, False)
+    assert not seen[0]['asm_only']
     assert seen[0]['expert_map'] is mapping and seen[0]['allow_ep_global_profile'] is True
     with pytest.raises(ValueError, match='routing'):
         expert.apply(output, x, w1, w2, weights, ids, MoEActivation.SILU,

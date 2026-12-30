@@ -117,8 +117,8 @@ def test_real_constructor_prepares_only_the_target_model(monkeypatch, placement)
 
         def dispatch_leaf(**arguments):
             assert arguments['fallback_impl'] is experts._triton_fallback
-            assert arguments['asm_only'] is True
-            assert arguments['allow_ep_global_profile'] is False
+            assert arguments['asm_only'] is False
+            assert arguments['allow_ep_global_profile'] is True
             return output
 
         monkeypatch.setattr(dispatch, 'apply_aiter_int8_moe', dispatch_leaf)
@@ -132,16 +132,16 @@ def test_real_constructor_prepares_only_the_target_model(monkeypatch, placement)
     assert seen == (['prepare'] if placement == 'linear' else [])
 
 
-@pytest.mark.parametrize('ep_size,experts_count,hidden_dim,intermediate_size,asm_only', (
-    (2, 256, 2048, 512, True),
-    (4, 256, 3072, 1024, True),
-    (4, 128, 4096, 1536, False),
-    (8, 256, 3072, 1536, True),
-    (8, 256, 4096, 2048, False),
-    (8, 192, 4096, 1536, False),
+@pytest.mark.parametrize('ep_size,experts_count,hidden_dim,intermediate_size', (
+    (2, 256, 2048, 512),
+    (4, 256, 3072, 1024),
+    (4, 128, 4096, 1536),
+    (8, 256, 3072, 1536),
+    (8, 256, 4096, 2048),
+    (8, 192, 4096, 1536),
 ))
-def test_ep_profiles_preserve_dispatch_policy(monkeypatch, ep_size, experts_count,
-                                             hidden_dim, intermediate_size, asm_only):
+def test_ep_profiles_query_local_aiter_first(monkeypatch, ep_size, experts_count,
+                                             hidden_dim, intermediate_size):
     from vllm import config as core_config
     from vllm.model_executor.layers.fused_moe.config import int8_w8a8_moe_quant_config
 
@@ -168,8 +168,8 @@ def test_ep_profiles_preserve_dispatch_policy(monkeypatch, ep_size, experts_coun
     output = torch.empty((1, hidden_dim), dtype=torch.bfloat16, device='meta')
 
     def dispatch_leaf(**arguments):
-        assert arguments['asm_only'] is asm_only
-        assert arguments['allow_ep_global_profile'] is (ep_size == 2)
+        assert arguments['asm_only'] is False
+        assert arguments['allow_ep_global_profile'] is True
         assert arguments['fallback_impl'] is None
         return output
 

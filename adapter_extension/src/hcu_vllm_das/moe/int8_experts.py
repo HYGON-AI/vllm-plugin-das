@@ -1,10 +1,11 @@
 """Named INT8 ASM experts retaining Core CT loading and prepare/finalize."""
 
+import math
+
 import torch
 
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import TopKWeightAndReduceNoOP
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8DynamicTokenSym, kInt8StaticChannelSym,
@@ -26,31 +27,15 @@ def _parallel_supported(p):
     if (p.use_passthrough_all2all or p.enable_eplb or p.dp_size != 1
             or p.pcp_size != 1 or p.is_sequence_parallel):
         return False
-    return not p.use_ep or (p.ep_size in (2, 4, 8) and p.tp_size == 1
+    return not p.use_ep or (p.ep_size > 1 and p.tp_size == 1
                            and p.all2all_backend == "allgather_reducescatter")
 
 
-def is_deepseek_v4_clamped_profile(config):
-    parallel = config.moe_parallel_config
-    return (
-        parallel.use_ep and parallel.ep_size == 8 and parallel.tp_size == 1
-        and config.in_dtype == torch.bfloat16
-        and (config.num_experts, config.num_logical_experts,
-             config.num_local_experts, config.hidden_dim,
-             config.intermediate_size_per_partition, config.experts_per_token)
-        == (256, 256, 32, 4096, 2048, 6)
-        and config.routing_method == RoutingMethodType.DeepseekV4
-        and config.swiglu_limit == 10
-    )
-
-
-def _channel_clamp_supported(m):
+def _channel_shard_supported(m):
     """Core owns routing. Query AITER with the actual local shard at dispatch."""
     p = m.moe_parallel_config
     return (
-        m.swiglu_limit == 10 and m.moe_backend == 'aiter'
-        and m.in_dtype == torch.bfloat16
-        and m.routing_method == RoutingMethodType.DeepSeekV3
+        m.moe_backend == 'aiter' and m.in_dtype == torch.bfloat16
         and 0 <= p.ep_rank < p.ep_size and 0 <= p.tp_rank < p.tp_size
         and (p.use_ep or p.ep_size == 1)
         and m.num_local_experts * p.ep_size == m.num_experts == m.num_logical_experts
@@ -60,17 +45,7 @@ def _channel_clamp_supported(m):
     )
 
 
-_CHANNEL_INT8_2048_EP4 = (4, 256, 256, 64, 2048, 512, 8)
-_QWEN3_235B_EP4 = (4, 128, 128, 32, 4096, 1536, 8)
-
-
-def _ep_geometry(m):
-    return (m.moe_parallel_config.ep_size, m.num_experts, m.num_logical_experts,
-            m.num_local_experts, m.hidden_dim, m.intermediate_size_per_partition,
-            m.experts_per_token)
-
-
-def config_rejection(config):
+def config_rejection(config, *, clamp_limit=None):
     m = config
     if m.in_dtype not in (torch.bfloat16, torch.float16):
         return 'INT8 ASM requires BF16/FP16 inputs'
@@ -79,37 +54,21 @@ def config_rejection(config):
     if m.has_bias or m.is_lora_enabled or getattr(m, 'apply_router_weight_on_input', False):
         return 'INT8 ASM does not support bias, LoRA or router-weight-on-input'
     p = m.moe_parallel_config
-    clamped = is_deepseek_v4_clamped_profile(m) or _channel_clamp_supported(m)
     if not _parallel_supported(p):
-        return 'INT8 ASM topology is not validated (TP-only EP2/EP4/EP8 with allgather_reducescatter or ordinary TP)'
-    if m.swiglu_limit not in (None, 0.0):
-        if not clamped or _device_architecture() not in ('gfx936', 'gfx938'):
-            return 'INT8 ASM activation parameters are unsupported'
-        if m.elastic_ep_max_dp_size not in (None, 1):
-            return 'INT8 clamp10 does not support elastic EP'
-    elif p.use_ep:
-        geometry = _ep_geometry(m)
-        profiles = {
-            (2, 256, 256, 128, 2048, 512, 8),
-            (8, 256, 256, 32, 4096, 2048, 8),
-            (8, 192, 192, 24, 4096, 1536, 8),
-            (8, 256, 256, 32, 3072, 1536, 8),
-        }
-        bw1000_qwen = geometry in {
-            _CHANNEL_INT8_2048_EP4,
-            (4, 256, 256, 64, 3072, 1024, 8),
-            _QWEN3_235B_EP4,
-            (8, 512, 512, 64, 4096, 1024, 10),
-            (8, 160, 160, 20, 6144, 2560, 8),  # Qwen3-Coder-480B W8A8
-        }
-        if bw1000_qwen and (m.moe_backend != 'aiter' or not 0 <= p.ep_rank < p.ep_size):
-            return 'BW1000 INT8 Qwen EP requires explicit AITER and a valid EP rank'
-        if (m.in_dtype != torch.bfloat16 or m.elastic_ep_max_dp_size not in (None, 1)
-                or not (geometry in profiles or bw1000_qwen)):
-            return 'INT8 EP requires a qualified BF16 EP2, EP4 or EP8 geometry'
-        arches = ('gfx936',) if bw1000_qwen or m.num_experts == 192 else ('gfx936', 'gfx938')
-        if _device_architecture() not in arches:
-            return 'INT8 EP worker architecture is not qualified for this profile'
+        return 'INT8 ASM topology is not validated (static EP over TP with allgather_reducescatter or ordinary TP)'
+    if clamp_limit is None:
+        clamp_limit = m.swiglu_limit
+    if clamp_limit is not None and (
+            isinstance(clamp_limit, bool) or not isinstance(clamp_limit, (int, float))
+            or not math.isfinite(clamp_limit) or clamp_limit < 0):
+        return 'INT8 AITER requires a finite non-negative SiLU clamp'
+    if p.use_ep or clamp_limit is not None:
+        if not _channel_shard_supported(m) or m.elastic_ep_max_dp_size not in (None, 1):
+            return 'INT8 AITER requires a static BF16 shard with consistent TP and EP ownership'
+        from ..int8_activation import _SUPPORTED_ARCHITECTURES
+
+        if _device_architecture() not in _SUPPORTED_ARCHITECTURES:
+            return 'INT8 AITER worker architecture is unsupported'
     if (getattr(m, 'is_fused_shared_expert_requested', False)
             or getattr(m, 'aiter_fmoe_shared_expert_enabled', False)):
         return 'INT8 ASM shared expert fusion is not validated'
@@ -148,7 +107,8 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
     _tp_layout = None
 
     def process_weights_after_loading(self, layer):
-        if self.required_vendor_solution is None and not self.moe_config.moe_parallel_config.use_ep:
+        if (self.required_vendor_solution is None and not self.moe_config.moe_parallel_config.use_ep
+                and self.activation_config.clamp_limit is None):
             from .int8_moec import prepare
 
             self._tp_layout = prepare(self.moe_config, layer)
@@ -157,11 +117,11 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
         published_architecture = _require_active()
         if _device_architecture() != published_architecture:
             raise ValueError('INT8 ASM worker device differs from the published provider architecture')
-        reason = config_rejection(moe_config)
+        reason = config_rejection(moe_config, clamp_limit=quant_config.gemm1_clamp_limit)
         if reason or not quant_config.use_int8_w8a8 or not quant_config.per_act_token_quant:
             raise ValueError(reason or 'INT8 ASM requires dynamic token INT8 W8A8')
         if any(getattr(quant_config, name) is not None for name in (
-            'w1_bias', 'w2_bias', 'w1_zp', 'w2_zp', 'a1_scale', 'a2_scale',
+            'w1_bias', 'w2_bias', 'w1_zp', 'w2_zp', 'a1_scale', 'a2_scale', 'gemm1_alpha', 'gemm1_beta',
         )):
             raise ValueError('INT8 ASM requires symmetric weights/dynamic activations without bias')
         super().__init__(moe_config, quant_config)
@@ -240,8 +200,7 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
             raise ValueError('INT8 ASM received an unsupported routing/quantization contract')
         ep = self.moe_config.moe_parallel_config.use_ep
         if ep:
-            if (tensor_architecture not in ('gfx936', 'gfx938')
-                    or not isinstance(expert_map, torch.Tensor) or expert_map.ndim != 1
+            if (not isinstance(expert_map, torch.Tensor) or expert_map.ndim != 1
                     or expert_map.numel() != global_num_experts
                     or expert_map.dtype != torch.int32 or not expert_map.is_contiguous()
                     or expert_map.device != hidden_states.device
@@ -267,21 +226,13 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
             hidden_states=hidden_states, w1=w1, w2=w2, topk_weights=topk_weights,
             topk_ids=topk_ids, moe_config=self.moe_config, quant_config=self.quant_config,
             activation=activation, expert_map=expert_map, output_dtype=output.dtype,
-            # Ordinary CT TP uses AITER's automatic plan. Preserve the qualified
-            # raw ASM profiles, IPC owner and clamped activation paths.
-            tp_layout=tp_layout,
-            asm_only=tp_layout is None and self.required_vendor_solution is None and not (
-                (ep and self.moe_config.moe_parallel_config.ep_size == 8
-                 and self.moe_config.hidden_dim != 3072)
-                # Local EP4 weights have a raw AITER Triton plan but no ASM plan.
-                or (ep and _ep_geometry(self.moe_config) == _QWEN3_235B_EP4)
-                or self.moe_config.swiglu_limit == 10
-            ),
+            # Local EP plans use raw weights and Core's canonical map. Only
+            # the legacy TP plan can require ASM before the first lookup.
+            tp_layout=tp_layout, activation_config=self.activation_config,
+            asm_only=(not ep and tp_layout is None and self.required_vendor_solution is None
+                      and self.activation_config.clamp_limit is None),
             required_vendor_solution=self.required_vendor_solution,
-            allow_ep_global_profile=ep and (
-                self.moe_config.moe_parallel_config.ep_size == 2
-                or _ep_geometry(self.moe_config) == _CHANNEL_INT8_2048_EP4
-            ),
+            allow_ep_global_profile=ep and self.required_vendor_solution is None,
             output=output,
             fallback_impl=self._triton_fallback,
         )
