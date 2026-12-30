@@ -2590,13 +2590,15 @@ def test_stalled_expiry_has_local_fallback(monkeypatch):
         enqueue_prompts(scheduler, 51200, depth=1)
         scheduler.requests["int0"].sampling_params.extra_args[port._IDLE_EPOCH] = 1
         assert scheduler.schedule().total_num_scheduled_tokens == 8192
+        # Constructing a real scheduler can take over a second on a busy
+        # worker. Bound the stalled notification retries, excluding setup.
         port._end_idle_wave(client, 1)
-        await asyncio.gather(*client._dsv4_notifications)
+        await asyncio.wait_for(asyncio.gather(*client._dsv4_notifications), 1)
         assert client.call_utility_all_async.await_count == 3
         now[0] += 10
         assert scheduler.schedule().total_num_scheduled_tokens == 1024
 
-    asyncio.run(asyncio.wait_for(check(), 1))
+    asyncio.run(check())
 
 
 def test_lease_renewal_cannot_revive_expired_wave(monkeypatch):

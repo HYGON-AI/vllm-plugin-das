@@ -428,10 +428,84 @@ VLLM036_HCU_TEST=1 python -B -m pytest -q tests/vllm036/test_paged_attention_hcu
 ### Hy4.1 Flash
 
 Inspect both the outer and text configs and the indexed draft tensors.
+For component tests resolve the decoder config with Core's
+`get_config(path, trust_remote_code=False).get_text_config()`. Flash can
+store the IHC and RMS parameters exclusively in `text_config`. Do not
+substitute the draft head epsilon, the vision width or a hardcoded default.
+Run the gfx938 IHC test on standard and Flash checkpoints, including
+changed-input graph replay. This checks a component using real weights
+with stubbed attention and MLP. Count full-model requests separately.
 Run the W4A8 and W8A8 targets separately with the upstream HY4 reasoning and
 tool parsers. Verify that Core owns both registry entries. Restrict HCU
 sparse attention to the Flash decoder under the custom-op switch. Check
 duplicate and undeclared draft tensors and missing target weights.
+Run `python -P tests/vllm036/test_hy41_flash.py 1 "$MODEL"` against an
+installed wheel and a local Flash VL checkpoint. Confirm that Core resolves
+the VL class with `--language-model-only`, then compare all three text M-RoPE
+axes with Core, including signed PD offsets. Keep media requests, standard
+HY4, token transport and position staging with Core. The reported byte
+counts measure CPU position storage only.
+Keep the official Engram CPU-offload setting. A pinned host allocation
+failure can report accelerator error 2 even with ample free HCU memory.
+Reproduce with one process per rank, the observed NUMA placement, the
+actual shard dimensions, and all four tables live at once. A single-rank
+success or a low memlock limit alone does not diagnose the failure.
+Record `cat /sys/module/hycu/parameters/no_system_mem_limit` before and
+after loading when the file exists. The host-wide setting in
+[cookbook #832](https://github.com/HYGON-AI/inference-cookbook-das/pull/832)
+is not a vLLM flag. Do not change it from a plugin, launcher or CI test.
+Check allocation and device visibility independently even when it reads Y.
+Use the shared registered-host allocator only after the native private
+CPU table allocation reports this code. Never patch torch.empty globally,
+retry a failed copy, change shared mappings or silently move tables to HCU.
+Test both custom-op settings, verify pinned storage and device reads on
+reload, then check actual table placement, all ranks loaded, graph runs,
+HumanEval and shutdown separately. Distinguish a passing extracted code
+block from a complete answer when the response hits the token limit.
+
+Separate the router projection from expert quantization and sigmoid top-k.
+Inspect both the checkpoint gate dtype and Core's GateLinear parameters.
+On Hy4.1, a BF16 checkpoint gate can run as FP32 even for INT4/INT8
+experts. Check the actual backend table before claiming native packed
+execution. Keep Core's FP32 default. When comparing #554 with a new HCU
+or shape, record logit errors, top-k set changes, slot permutations,
+normalized weights, changed-input graph replay and latency. A speedup on
+synthetic activations alone cannot qualify a new default. Test #808 after
+the projection independently. Preserve the model's reasoning template and
+parser. Track truncated thinking separately from failed code.
+
+Keep context length, total generation and reasoning budgets separate. For
+the Hy4.1 long-context check, run each checkpoint at 65,536 context and
+32,768 output tokens. Verify a near-limit retrieval with measured prompt
+usage and an exact answer outside the scoring window. Report actual
+concurrency separately from the KV capacity estimate.
+
+First keep the upstream thinking template with no extra budget. For a
+controlled comparison set `thinking_token_budget` at the request top level,
+keep thinking enabled and rerun all 64 HumanEval tasks in a fresh directory.
+Keep the prompt set, temperature, batch size and retry policy fixed. Reconcile
+each run with its own HTTP successes, token histogram and FULL/PIECEWISE
+dispatches. Report empty answers, truncation and wrong answers separately.
+Never substitute selected retries into a score or turn a benchmark budget
+into a server default.
+
+When reasoning uses up the response budget, check the checkpoint limit,
+the service's effective `--max-model-len`, available KV capacity and the
+request's `max_tokens` separately. Allow for the rendered prompt and tool
+schema. Raising the context limit alone leaves the generation cap unchanged.
+For a longer run preserve thinking, the task IDs, decoding parameters and
+judge. Use a new output directory and a fresh metrics window. Report recovered
+and newly failing IDs, output length, truncation and empty answers for each
+checkpoint. Never replace failures with retries in the earlier score. A long
+output allowance does not demonstrate long-input retrieval or concurrency.
+
+Exercise an actual AITER W8A8 plan and the no-plan branch separately.
+A missing tuned CSV may still yield a valid vendor Triton plan. In the
+isolated miss test, control only the local plan lookup. Leave the provider
+identity and Core fallback intact. For live vendor Triton, verify the
+actual return, changed-input graph parity and independent raw-weight CPU
+results. Report both absolute and normalized errors across implementations.
+
 Test DFly separately. A fuse012 draft with logit correction requires its
 own validation. Never rewrite it to slot0 or enable hidden correction to
 pass configuration checks. Record target generation and draft acceptance

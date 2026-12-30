@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""CPU protocol and integration tests for v0.33 DP prefill delayer."""
+"""CPU protocol and integration tests for the DP prefill delayer."""
 
 from collections import deque
 from contextlib import nullcontext
@@ -17,12 +17,21 @@ from hcu_vllm_das import prefill_delayer as pd
 from hcu_vllm_das import prefill_dp_activation as activation
 
 
-def _protocol_worker(rank, world_size, init_path, output_dir):
+def _run_gloo_worker(rank, worker, world_size, init_path, output_dir):
     from vllm.distributed.utils import init_gloo_process_group
 
     # EngineCore uses a stateless group, without a default global process group.
     store = dist.FileStore(init_path, world_size)
     group = init_gloo_process_group(store, rank, world_size, timedelta(seconds=120))
+    try:
+        worker(rank, world_size, group, output_dir)
+    finally:
+        # This group is not in the global registry. Stop its backend while
+        # the store is still alive, including when a protocol assertion fails.
+        group.shutdown()
+
+
+def _protocol_worker(rank, world_size, group, output_dir):
     now = [0.0]
     controller = pd.PrefillDelayer(group, rank, world_size, 100, clock=lambda: now[0])
     results = []
@@ -56,8 +65,13 @@ def test_multi_rank_late_arrival_timeout_cancel_and_collective_order(
     tmp_path, world_size
 ):
     mp.spawn(
-        _protocol_worker,
-        args=(world_size, str(tmp_path / f"rendezvous-{world_size}"), str(tmp_path)),
+        _run_gloo_worker,
+        args=(
+            _protocol_worker,
+            world_size,
+            str(tmp_path / f"rendezvous-{world_size}"),
+            str(tmp_path),
+        ),
         nprocs=world_size,
         join=True,
     )
@@ -581,14 +595,11 @@ def test_apply_to_module_requires_run_busy_loop_contract():
         pd.apply_to_module(module)
 
 
-def _paired_running_chunk_worker(rank, init_path, output_dir):
-    from vllm.distributed.utils import init_gloo_process_group
+def _paired_running_chunk_worker(rank, world_size, group, output_dir):
     from vllm.v1.request import RequestStatus
 
-    store = dist.FileStore(init_path, 2)
-    group = init_gloo_process_group(store, rank, 2, timedelta(seconds=120))
     now = [0.0]
-    controller = pd.PrefillDelayer(group, rank, 2, 500, clock=lambda: now[0])
+    controller = pd.PrefillDelayer(group, rank, world_size, 500, clock=lambda: now[0])
     manager = SimpleNamespace(**{pd._ATTR: controller})
 
     req_long = _request("WAITING", chunk=False)
@@ -636,8 +647,13 @@ def _paired_running_chunk_worker(rank, init_path, output_dir):
 
 def test_running_chunk_initial_paired_short_peer_finishes_times_out_only_once(tmp_path):
     mp.spawn(
-        _paired_running_chunk_worker,
-        args=(str(tmp_path / "rendezvous"), str(tmp_path)),
+        _run_gloo_worker,
+        args=(
+            _paired_running_chunk_worker,
+            2,
+            str(tmp_path / "rendezvous"),
+            str(tmp_path),
+        ),
         nprocs=2,
         join=True,
     )
