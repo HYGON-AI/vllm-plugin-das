@@ -328,11 +328,14 @@ def test_neutral_error_in_backend_frame(monkeypatch, field):
     assert display_path(rendered) == rendered
 
 
+_SMI_MODULE = TARGET_MODULE.split(".")[-2] + "smi"
+
+
 @pytest.mark.parametrize(
-    "lookup", ["amdsmi_", "amdsmiX"], ids=["underscore", "suffix"]
+    "lookup", [f"{_SMI_MODULE}_", f"{_SMI_MODULE}X"], ids=["underscore", "suffix"]
 )
 def test_attribute_suggestions_are_detached(monkeypatch, lookup):
-    namespace = SimpleNamespace(amdsmi=1)
+    namespace = SimpleNamespace(**{_SMI_MODULE: 1})
 
     def load(name):
         return getattr(namespace, lookup)
