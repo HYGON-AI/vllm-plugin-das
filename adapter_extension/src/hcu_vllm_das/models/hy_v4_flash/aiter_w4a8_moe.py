@@ -16,6 +16,7 @@ from ...moe.aiter_fp8 import shared_plan
 from ...moe.aiter_w4a8 import (
     MissingShape as _MissingShape,
     ct_to_aiter_packed,
+    execute_w4a8,
     resolve_w4a8 as _w4a8_config,
     vendor_api as _vendor_api,
 )
@@ -233,6 +234,7 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
         if not 0 < self.moe.experts_per_token <= experts:
             raise ValueError('AITER W4A8 requires 0 < topk <= number of experts')
         self._api, self._experts = api, experts
+        self._rejected_prefill_modes = set()
         self._triton_fallback = False
         if raw_offload:
             ok, _ = api.config(
@@ -534,9 +536,9 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
             routes = {}
             if self.moe.moe_parallel_config.use_ep:
                 routes = dict(global_num_experts=experts, expert_map=layer.expert_map)
-            result = self._api.execute(
-                values, *native_weights, weights, ids, **routes,
-                moe_config=self._config_for_tokens(x.shape[0]), activation='silu',
+            result = execute_w4a8(
+                self._api.execute, self._config_for_tokens, self._rejected_prefill_modes,
+                values, *native_weights, weights, ids, **routes, activation='silu',
                 w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale,
                 use_weight_shuffle=self._prepared.layout != 'triton_w4a8',
                 output_dtype=torch.bfloat16, gemm1_limit=self._limit,

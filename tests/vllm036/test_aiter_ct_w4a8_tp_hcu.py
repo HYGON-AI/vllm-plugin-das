@@ -12,11 +12,12 @@ import pytest
 pytestmark = pytest.mark.hcu
 E, H, I, TOPK, TP, RANK = 256, 6144, 256, 8, 8, 1
 EP = False
+PREFILL = False
 DISTRIBUTED = False
 TAG = "HCU_CT_TP_W4A8="
 
 
-@pytest.mark.parametrize("tp", [2, 4, 8, "ep8"])
+@pytest.mark.parametrize("tp", [2, 4, 8, "ep8", "ep8-prefill"])
 def test_stacked_w4a8_rank1_aiter_and_changed_graph(tp):
     if os.environ.get("HCU_VLLM036_AITER_INT8_LIVE") != "1":
         pytest.skip("requires the installed HCU AITER runtime")
@@ -25,7 +26,9 @@ def test_stacked_w4a8_rank1_aiter_and_changed_graph(tp):
     assert result.returncode == 0, result.stdout
     rows = [json.loads(line[len(TAG):]) for line in result.stdout.splitlines() if line.startswith(TAG)]
     assert len(rows) == 1 and len(rows[0]["replays"]) == 2, result.stdout
-    assert rows[0]["tp"] == (8 if tp == "ep8" else tp) and rows[0]["ep"] == (tp == "ep8") and rows[0]["rank"] == 1
+    ep = tp in ("ep8", "ep8-prefill")
+    assert rows[0]["tp"] == (8 if ep else tp) and rows[0]["ep"] == ep and rows[0]["rank"] == 1
+    assert rows[0]["prefill"] == ([1025, 16384] if tp == "ep8-prefill" else [])
 
 
 def _layer():
@@ -61,11 +64,12 @@ def _layer():
         parallel.ep_size, parallel.ep_rank = TP, RANK
     else:
         parallel.tp_size, parallel.tp_rank = TP, RANK
-    limit = 10.0 if EP else None
+    limit = 10.0 if EP and not PREFILL else None
     moe = FusedMoEConfig(
         num_experts=E, num_local_experts=E // TP if EP else E, num_logical_experts=E, experts_per_token=TOPK,
         hidden_dim=H, intermediate_size=I if EP else I * TP, device="cuda",
-        activation=MoEActivation.SWIGLUSTEP if EP else MoEActivation.SILU,
+        activation=MoEActivation.SWIGLUSTEP if limit else MoEActivation.SILU,
+        **({'max_num_tokens': 16384} if PREFILL else {}),
         swiglu_limit=limit,
         routing_method=RoutingMethodType.Default, moe_parallel_config=parallel,
         in_dtype=torch.bfloat16, moe_backend="aiter",
@@ -257,16 +261,29 @@ def _component():
             rms = expected.float().square().mean().sqrt().item()
             assert rms >= .001 and delta <= .03 * rms, (delta, rms)
             replays.append(dict(rms=rms, nrmse=delta / rms))
+        prefill = []
+        if PREFILL:
+            # Same rank and independently decoded CT weights as the graph oracle.
+            # Exercise a partial last block and the full scheduler budget.
+            for rows in (1025, 16384):
+                index = torch.arange(rows, device="cuda") % x.shape[0]
+                actual = layer.forward_modular(x[index], weights[index], ids[index])
+                target = expected[index].float()
+                error = (actual.float() - target).norm() / target.norm()
+                assert error.item() <= .03, (rows, error)
+                prefill.append(rows)
     if DISTRIBUTED:
         dist.destroy_process_group()
     print(TAG + json.dumps(dict(arch=arch, ep=EP, distributed=DISTRIBUTED, tp=TP, rank=RANK, solution=solution,
-                                calls=counts, replays=replays)))
+                                calls=counts, replays=replays, prefill=prefill)))
 
 
 if __name__ == "__main__":
     if os.environ.get("HCU_VLLM036_AITER_INT8_LIVE") != "1":
         raise SystemExit("Set HCU_VLLM036_AITER_INT8_LIVE=1 on an idle HCU")
-    if sys.argv[1:] in (["ep8"], ["ep8-dist"]):
+    if sys.argv[1:] == ["ep8-prefill"]:
+        EP, PREFILL, I = True, True, 2048
+    elif sys.argv[1:] in (["ep8"], ["ep8-dist"]):
         DISTRIBUTED = sys.argv[1] == "ep8-dist"
         if DISTRIBUTED:
             RANK = int(os.environ["LOCAL_RANK"])

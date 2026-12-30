@@ -243,3 +243,57 @@ def test_tp_ep_uses_full_width_local_experts(case, ep, activation):
     p.dp_size = 1
     moe.num_local_experts -= 1
     assert not case.tp.supports_packed_tp(case.scheme, moe)
+
+
+def test_moe_c_requery_only_rejected_prefill_modes(monkeypatch):
+    import torch
+    from hcu_vllm_das.moe.aiter_w4a8 import execute_w4a8
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    rejected, calls = set(), []
+    w1, w2, mapping = object(), object(), object()
+
+    def plan(m):
+        return NS(solution_type="moe_c", config={"MODE": 3 if m > 5 else 2 if m > 2 else 1})
+
+    def run(x, gate, down, scores, ids, **kwargs):
+        assert gate is w1 and down is w2 and kwargs["expert_map"] is mapping
+        mode = kwargs["moe_config"].config["MODE"]
+        calls.append(mode)
+        if mode != 1:
+            raise RuntimeError(f"unsupported w4a8 GEMM1 prefill kernel mode: {mode}")
+        return x + scores * ids
+
+    x = torch.arange(11).view(-1, 1)
+    for _ in range(2):
+        actual = execute_w4a8(run, plan, rejected, x, w1, w2, x + 1, x + 2,
+                              expert_map=mapping, use_weight_shuffle=True)
+        assert torch.equal(actual, x + (x + 1) * (x + 2))
+    assert calls.count(3) == calls.count(2) == 1
+    assert rejected == {2, 3}
+
+
+@pytest.mark.parametrize("msg,rows,capturing", [
+    ("out of memory", 8, False),
+    ("unsupported w4a8 GEMM1 prefill kernel mode: 9", 8, False),
+    ("unsupported w4a8 GEMM1 prefill kernel mode: 7", 1, False),
+    ("unsupported w4a8 GEMM1 prefill kernel mode: 7", 8, True),
+])
+def test_no_retry_after_other_errors_or_during_capture(monkeypatch, msg, rows, capturing):
+    import torch
+    from hcu_vllm_das.moe.aiter_w4a8 import execute_w4a8
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(1)
+        raise RuntimeError(msg)
+
+    def plan(m):
+        return NS(solution_type="moe_c", config={"MODE": 7})
+
+    x = torch.zeros(rows, 1)
+    with pytest.raises(RuntimeError, match=msg):
+        execute_w4a8(fail, plan, set(), x, None, None, x, x, use_weight_shuffle=True)
+    assert calls == [1]

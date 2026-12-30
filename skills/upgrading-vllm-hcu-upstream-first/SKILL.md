@@ -216,7 +216,12 @@ python -m pytest -q tests/vllm036/test_channel_w4a8.py tests/vllm036/test_ct_ait
 On one idle HCU with the paired packages installed, run
 `HCU_VLLM036_AITER_INT8_LIVE=1 python -m pytest -q tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py`.
 The flag is test-only. This exercises synthetic TP2, TP4, TP8 and TP8+EP rank 1
-on a single HCU. With eight idle cards, also run
+on a single HCU. Include a partial prefill and the scheduler maximum. A
+positive config lookup alone cannot confirm the installed MOE_C binary
+accepts a GEMM mode. Only retry its explicit synchronous GEMM1 prefill
+mode rejection outside capture, on smaller token slices with the same
+weights, routing and scales. Propagate all other errors. Verify against
+independent CT output. With eight idle cards, also run
 `HCU_VLLM036_AITER_INT8_LIVE=1 torchrun --standalone --nproc-per-node=8 tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py ep8-dist`.
 For Ling W4A8 use `-tp 8 --enable-expert-parallel --moe-backend aiter`.
 For uniform TP+EP, query local expert count and full intermediate width,
