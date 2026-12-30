@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Raw channel-FP8 AITER experts for Qwen4 Flash Next TP2 on gfx938."""
+"""Raw channel-FP8 AITER experts for Qwen4 Flash Next TP2/TP4 on gfx938."""
 
 import torch
 from vllm.config import get_current_vllm_config_or_none
@@ -50,7 +50,7 @@ from .channel_kv_cache import channel_kv_method
 logger = init_logger(__name__)
 EXPERTS = 512
 HIDDEN = 2560
-LOCAL_INTERMEDIATE = 320
+INTERMEDIATE = 640
 TOPK = 10
 ARCHITECTURE = "gfx938"
 
@@ -74,24 +74,24 @@ def _validate_moe(moe):
         and moe.is_act_and_mul
         and not moe.has_bias
         and not moe.is_lora_enabled
-        and parallel.tp_size == 2
+        and parallel.tp_size in (2, 4)
         and parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
         and not parallel.use_ep
         and not parallel.enable_eplb
         and moe.num_logical_experts == EXPERTS
         and moe.experts_per_token == TOPK
         and moe.hidden_dim == HIDDEN
-        and moe.intermediate_size_per_partition == LOCAL_INTERMEDIATE
+        and moe.intermediate_size_per_partition == INTERMEDIATE // parallel.tp_size
     ):
         raise ValueError(
-            "Qwen4 Flash Next requires AITER TP2 with BF16 SiLU, "
-            "512 routed experts, top-10, H2560 and local I320"
+            "Qwen4 Flash Next requires AITER TP2 or TP4 with BF16 SiLU, "
+            "512 routed experts, top-10, H2560 and local I320 (TP2) or I160 (TP4)"
         )
 
 
-def _resolve(tokens):
+def _resolve(tokens, local_intermediate):
     problem = aiter_fp8.Problem(
-        tokens, EXPERTS, 2 * LOCAL_INTERMEDIATE, HIDDEN, HIDDEN, TOPK,
+        tokens, EXPERTS, 2 * local_intermediate, HIDDEN, HIDDEN, TOPK,
         torch.bfloat16, architecture=ARCHITECTURE,
     )
     config = aiter_fp8.shared_config(problem, use_shuffle=False, solution_type=None)
@@ -101,17 +101,19 @@ def _resolve(tokens):
     return config
 
 
-def _shared_bf16(tokens):
+def _shared_bf16(tokens, local_intermediate):
     from aiter import moe as vendor
 
-    return aiter_fp8.shared_plan(vendor.get_aiter_moe_config, _query_bf16, tokens)
+    return aiter_fp8.shared_plan(
+        vendor.get_aiter_moe_config, _query_bf16, tokens, local_intermediate
+    )
 
 
-def _query_bf16(query, tokens):
+def _query_bf16(query, tokens, local_intermediate):
     from aiter import moe as vendor
 
     found, config = query(
-        tokens, EXPERTS, 2 * LOCAL_INTERMEDIATE, HIDDEN, HIDDEN, TOPK, 0,
+        tokens, EXPERTS, 2 * local_intermediate, HIDDEN, HIDDEN, TOPK, 0,
         torch.bfloat16, vendor.MoeQuantType.W16A16, activation="silu", gated=True,
         spec_sol_type=vendor.MoeSolutionType.TRITON, use_shuffle=0,
     )
@@ -159,7 +161,7 @@ class Qwen4ChannelFp8Config(CompressedTensorsConfig):
             hf_quant_cfg.get("quant_method") == "compressed-tensors"
             and hf_quant_cfg.get("format") == "float-quantized"
             and getattr(config, "hidden_size", None) == HIDDEN
-            and getattr(config, "moe_intermediate_size", None) == 2 * LOCAL_INTERMEDIATE
+            and getattr(config, "moe_intermediate_size", None) == INTERMEDIATE
             and getattr(config, "num_experts", None) == EXPERTS
             and getattr(config, "num_experts_per_tok", None) == TOPK
         ):
@@ -289,7 +291,10 @@ class Qwen4ChannelFp8Experts(Qwen4AiterExpertsMixin, AiterFp8ChannelExperts):
         self.prepared.validate_bindings(
             (w1, w2, self.quant_config.w1_scale, self.quant_config.w2_scale)
         )
-        config = _resolve(tokens)
+        # TP2 was the original layout. The prepared layout key also guards
+        # against using a different width after binding the IPC weights.
+        local = getattr(self.moe_config, "intermediate_size_per_partition", INTERMEDIATE // 2)
+        config = _resolve(tokens, local)
         aiter_fp8.run(
             hidden_states, topk_weights, topk_ids, self.prepared,
             config, output=output,
@@ -301,7 +306,7 @@ class Qwen4MtpBf16Experts(Qwen4AiterExpertsMixin, AiterUnquantizedExperts):
         from aiter import moe as vendor
 
         tokens = hidden_states.shape[0]
-        config = _shared_bf16(tokens)
+        config = _shared_bf16(tokens, self.moe_config.intermediate_size_per_partition)
         result = vendor.aiter_moe(
             hidden_states, w1, w2, topk_weights.to(torch.float32),
             topk_ids.to(torch.int32), config, activation="silu",
@@ -321,20 +326,21 @@ class Qwen4MtpBf16Method(UnquantizedFusedMoEMethod):
     def maybe_roundup_sizes(
         self, hidden_size, intermediate_size_per_partition, act_dtype, moe_parallel_config,
     ):
-        # AITER's raw W16A16 solution accepts the original TP2 shard widths.
+        # AITER's raw W16A16 solution accepts the original shard widths.
         return hidden_size, intermediate_size_per_partition
 
     def process_weights_after_loading(self, layer):
         _validate_layer(layer)
         w1, w2 = layer.w13_weight, layer.w2_weight
+        local = self.moe.intermediate_size_per_partition
         if (
-            tuple(w1.shape) != (EXPERTS, 2 * LOCAL_INTERMEDIATE, HIDDEN)
-            or tuple(w2.shape) != (EXPERTS, HIDDEN, LOCAL_INTERMEDIATE)
+            tuple(w1.shape) != (EXPERTS, 2 * local, HIDDEN)
+            or tuple(w2.shape) != (EXPERTS, HIDDEN, local)
             or w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16
             or not w1.is_contiguous() or not w2.is_contiguous()
         ):
             raise ValueError("Qwen4 MTP requires canonical BF16 expert tensors")
-        selected = _shared_bf16(1)
+        selected = _shared_bf16(1, local)
         self._init_moe_kernel(layer)
         logger.info_once(
             "Qwen4 MTP bound canonical BF16 tensors to AITER (%s)", selected.solution_type
@@ -358,7 +364,7 @@ class Qwen4ChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
 
     def process_weights_after_loading(self, layer):
         _validate_layer(layer)
-        selected = _resolve(1)
+        selected = _resolve(1, self.moe.intermediate_size_per_partition)
         prepared = aiter_fp8.prepare_weights(
             layer.w13_weight, layer.w2_weight, layer.w13_weight_scale,
             layer.w2_weight_scale, selected,

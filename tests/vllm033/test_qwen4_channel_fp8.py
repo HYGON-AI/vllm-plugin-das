@@ -34,29 +34,39 @@ def test_checkpoint_admission(family, intermediate, requested, quant_format, adm
     assert selected == (provider.QUANTIZATION if admitted else None)
 
 
-@pytest.mark.parametrize(("tp", "backend"), [(1, "aiter"), (2, "triton"), (2, "aiter")])
-def test_topology_admission(tp, backend):
+@pytest.mark.parametrize(
+    ("tp", "local", "backend", "ep", "admitted"),
+    [
+        (2, 320, "aiter", False, True), (4, 160, "aiter", False, True),
+        (2, 160, "aiter", False, False), (4, 320, "aiter", False, False),
+        (1, 640, "aiter", False, False), (8, 80, "aiter", False, False),
+        (2, 320, "triton", False, False), (4, 160, "triton", False, False),
+        (4, 160, "aiter", True, False),
+    ],
+)
+def test_topology_admission(tp, local, backend, ep, admitted):
     moe = SimpleNamespace(
         moe_backend=backend, in_dtype=torch.bfloat16,
         activation=provider.MoEActivation.SILU, is_act_and_mul=True,
         has_bias=False, is_lora_enabled=False, num_logical_experts=512,
-        experts_per_token=10, hidden_dim=2560, intermediate_size_per_partition=320,
+        experts_per_token=10, hidden_dim=2560, intermediate_size_per_partition=local,
         moe_parallel_config=SimpleNamespace(
             tp_size=tp, dp_size=1, pcp_size=1, sp_size=1,
-            use_ep=False, enable_eplb=False,
+            use_ep=ep, enable_eplb=False,
         ),
     )
-    if (tp, backend) == (2, "aiter"):
+    if admitted:
         provider._validate_moe(moe)
     else:
         with pytest.raises(ValueError, match="requires AITER TP2"):
             provider._validate_moe(moe)
 
 
+@pytest.mark.parametrize("local", [320, 160])
 @pytest.mark.parametrize(("weight_shuffle", "scale_shuffle"), [(True, False), (False, True)])
-def test_vendor_packed_layout_is_rejected(monkeypatch, weight_shuffle, scale_shuffle):
+def test_vendor_packed_layout_is_rejected(monkeypatch, local, weight_shuffle, scale_shuffle):
     def resolve(problem, *, use_shuffle, solution_type):
-        assert (problem.n1, problem.n2, problem.k, problem.topk) == (640, 2560, 2560, 10)
+        assert (problem.n1, problem.n2, problem.k, problem.topk) == (2 * local, 2560, 2560, 10)
         assert use_shuffle is False
         assert solution_type is None
         return SimpleNamespace(vendor_config=SimpleNamespace(
@@ -65,7 +75,7 @@ def test_vendor_packed_layout_is_rejected(monkeypatch, weight_shuffle, scale_shu
 
     monkeypatch.setattr(provider.aiter_fp8, "shared_config", resolve)
     with pytest.raises(ValueError, match="canonical"):
-        provider._resolve(17)
+        provider._resolve(17, local)
 
 
 def test_rebind_uses_current_registered_tensor_storage(monkeypatch):
@@ -91,10 +101,11 @@ def test_rebind_uses_current_registered_tensor_storage(monkeypatch):
         api._definition_key(vendor),
     )
     monkeypatch.setattr(provider, "_is_gfx938", lambda: True)
-    monkeypatch.setattr(provider, "_resolve", lambda tokens: resolved)
+    monkeypatch.setattr(provider, "_resolve", lambda tokens, local: resolved)
     monkeypatch.setattr(provider, "make_fp8_moe_kernel", build_kernel)
     method = SimpleNamespace(
-        moe=None, experts_cls=None, fp8_backend=None,
+        moe=SimpleNamespace(intermediate_size_per_partition=1),
+        experts_cls=None, fp8_backend=None,
         get_fused_moe_quant_config=lambda layer: None,
     )
     bind = provider.Qwen4ChannelFp8Method.process_weights_after_loading
@@ -132,8 +143,11 @@ def test_bf16_vendor_default_preserves_unpadded_weights(monkeypatch):
         dtype=torch.bfloat16,
     )
 
+    widths = []
+
     def get_config(m, e, n1, n2, k, topk, block, dtype, quant, **options):
-        assert (m, e, n1, n2, k, topk, block) == (17, 512, 640, 2560, 2560, 10, 0)
+        widths.append(n1)
+        assert (m, e, n2, k, topk, block) == (17, 512, 2560, 2560, 10, 0)
         assert dtype == torch.bfloat16
         assert quant == vendor.MoeQuantType.W16A16
         assert options == {
@@ -143,13 +157,45 @@ def test_bf16_vendor_default_preserves_unpadded_weights(monkeypatch):
         return True, config
 
     monkeypatch.setattr(vendor, "get_aiter_moe_config", get_config)
-    shared = provider._shared_bf16(17)
-    assert provider._shared_bf16(17) is shared
+    shared = provider._shared_bf16(17, 320)
+    tp4 = provider._shared_bf16(17, 160)
+    assert tp4 is not shared
+    assert provider._shared_bf16(17, 160) is tp4
+    assert provider._shared_bf16(17, 320) is shared
+    assert widths == [640, 320]
     assert shared.config == config.config
     config.need_shuffle = True
     assert not shared.need_shuffle
     with pytest.raises(ValueError, match="no canonical BF16 config"):
-        provider._query_bf16(get_config, 17)
+        provider._query_bf16(get_config, 17, 320)
+
+
+@pytest.mark.parametrize("local", [320, 160])
+def test_mtp_binds_only_matching_local_shards(monkeypatch, local):
+    monkeypatch.setattr(provider, "_is_gfx938", lambda: True)
+    queries = []
+
+    def select(tokens, width):
+        queries.append((tokens, width))
+        return SimpleNamespace(solution_type="triton")
+
+    monkeypatch.setattr(provider, "_shared_bf16", select)
+    method = SimpleNamespace(
+        moe=SimpleNamespace(intermediate_size_per_partition=local),
+        _init_moe_kernel=lambda layer: None,
+    )
+    with torch.device("meta"):
+        layer = SimpleNamespace(
+            apply_router_weight_on_input=False, expert_map=None,
+            w13_weight=torch.empty(512, 2 * local, 2560, dtype=torch.bfloat16),
+            w2_weight=torch.empty(512, 2560, local, dtype=torch.bfloat16),
+        )
+    bind = provider.Qwen4MtpBf16Method.process_weights_after_loading
+    bind(method, layer)
+    assert queries == [(1, local)]
+    method.moe.intermediate_size_per_partition = 160 if local == 320 else 320
+    with pytest.raises(ValueError, match="canonical BF16"):
+        bind(method, layer)
 
 
 @pytest.mark.parametrize("phase", ["producer", "consumer", "ordinary"])
@@ -218,8 +264,9 @@ def test_bf16_ple_hook_only_selects_unquantized_tables(monkeypatch, quantized_sh
         assert isinstance(method, provider.Qwen4Bf16PleMethod)
 
 
+@pytest.mark.parametrize("tp", [2, 4])
 @pytest.mark.parametrize("channel_fp8", [False, True])
-def test_core_constructs_plugin_expert_kernel(channel_fp8):
+def test_core_constructs_plugin_expert_kernel(channel_fp8, tp):
     from vllm.model_executor.layers.fused_moe.config import (
         FusedMoEConfig,
         FusedMoEParallelConfig,
@@ -231,7 +278,7 @@ def test_core_constructs_plugin_expert_kernel(channel_fp8):
     )
 
     parallel = FusedMoEParallelConfig(
-        tp_size=2, pcp_size=1, dp_size=1, ep_size=1, sp_size=1,
+        tp_size=tp, pcp_size=1, dp_size=1, ep_size=1, sp_size=1,
         tp_rank=0, pcp_rank=0, dp_rank=0, ep_rank=0, use_ep=False,
         all2all_backend="allgather_reducescatter", enable_eplb=False,
     )
@@ -242,6 +289,7 @@ def test_core_constructs_plugin_expert_kernel(channel_fp8):
         routing_method=RoutingMethodType.RenormalizeNaive,
         moe_parallel_config=parallel, moe_backend="aiter",
     )
+    provider._validate_moe(moe)
     if channel_fp8:
         experts = provider.Qwen4ChannelFp8Experts
         scales = FusedMoEQuantConfig.make(
