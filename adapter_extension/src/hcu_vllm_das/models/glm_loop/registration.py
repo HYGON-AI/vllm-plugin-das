@@ -39,16 +39,14 @@ class GlmLoopModelConfig(GlmMoeDsaForCausalLM):
             raise ValueError("GLM Loop KV layer sharding requires newer Core support")
         attention = vllm_config.attention_config
         packed = vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
-        required = (AttentionBackendEnum.FLASHMLA_SPARSE if packed
-                    else AttentionBackendEnum.ROCM_AITER_MLA_SPARSE)
+        # Keep auto unresolved for the platform's per-layer capability check.
+        # The packed dual-bank layout is the only format with a required ABI.
         if packed:
             from hcu_vllm_das.environment import optional_custom_ops_allowed
             if not optional_custom_ops_allowed():
                 raise ValueError("GLM Loop packed sparse banks require HCU custom ops")
-        if attention.backend not in (None, required):
-            raise ValueError(f"GLM Loop {vllm_config.cache_config.cache_dtype} "
-                             f"requires {required.name}")
-        attention.backend = required
+            if attention.backend not in (None, AttentionBackendEnum.FLASHMLA_SPARSE):
+                raise ValueError("GLM Loop fp8_ds_mla requires FLASHMLA_SPARSE")
         attention.sparse_mla_force_mqa = True
 
     @staticmethod

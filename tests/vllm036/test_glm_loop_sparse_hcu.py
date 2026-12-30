@@ -8,6 +8,26 @@ import torch
 pytestmark = pytest.mark.hcu
 
 
+@pytest.mark.parametrize("dtype", ["auto", "bfloat16", "fp8_ds_mla"])
+def test_platform_auto_and_explicit_sparse_mla_agree(dtype):
+    """Verify real platform dispatch before allocating model weights."""
+    from vllm.plugins import load_general_plugins
+    from vllm.platforms import current_platform
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+    from hcu_adapter.bridges import vllm_sparse_flashmla as provider
+
+    load_general_plugins()
+    provider.require_available()
+    selector = AttentionSelectorConfig(
+        head_size=576, dtype=torch.bfloat16, kv_cache_dtype=dtype,
+        block_size=64, use_mla=True, use_sparse=True,
+    )
+    for requested in (None, AttentionBackendEnum.FLASHMLA_SPARSE):
+        actual = current_platform.get_attn_backend_cls(requested, selector, 64)
+        assert actual == provider.BACKEND
+
+
 def cache_format(use_fp8):
     if not use_fp8:
         return "auto", torch.bfloat16
@@ -219,6 +239,7 @@ def test_fused_mla_cache_bytes_and_first_cycle(monkeypatch, scale, record_proper
     ctx = NS(attn_metadata=meta, slot_mapping={"test": slots})
     monkeypatch.setattr(attention, "get_forward_context", lambda: ctx)
     layer = NS(layer_name="test", indexer=None, topk_indices_buffer=topk, _packed_sparse=False,
+               _flash_sparse=False,
                kv_cache=raw[::2], kv_cache_dtype=fmt, impl=NS(scale=0.06),
                _local_sparse=flash_mla_sparse_fwd, _index_rope_interleave=True,
                _fp8_kv=True, _fp8_kv_needs_view=True, _k_scale_float=scale,

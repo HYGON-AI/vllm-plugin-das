@@ -72,14 +72,33 @@ def test_packed_sparse_backend_selection(monkeypatch, explicit):
         verify(cfg)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     verify(cfg)
-    assert attention.backend is Backend.FLASHMLA_SPARSE
+    assert attention.backend is (Backend.FLASHMLA_SPARSE if explicit else None)
     assert attention.sparse_mla_force_mqa
     attention.backend = Backend.ROCM_AITER_MLA_SPARSE
     with pytest.raises(ValueError, match="requires FLASHMLA_SPARSE"):
         verify(cfg)
-    cfg.cache_config.cache_dtype = "fp8_e5m2"
-    verify(cfg)
-    assert attention.backend is Backend.ROCM_AITER_MLA_SPARSE
+
+
+@pytest.mark.parametrize("dtype", ["auto", "bfloat16", "fp8_e4m3", "fp8_e5m2"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_sparse_registration_preserves_core_selection(monkeypatch, dtype, explicit):
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum as Backend
+    from hcu_vllm_das.models.glm_loop import registration
+
+    monkeypatch.setattr(registration.GlmMoeDsaForCausalLM, "verify_and_update_config",
+                        staticmethod(lambda cfg: None))
+    requested = Backend.FLASHMLA_SPARSE if explicit else None
+    cfg = NS(model_config=NS(hf_text_config=NS(loop_swa_window=128)),
+             additional_config={}, attention_config=NS(backend=requested),
+             cache_config=NS(cache_dtype=dtype))
+    # The platform validates explicit combinations, including E5M2, after
+    # model config verification. Auto must reach it unchanged on every pass.
+    for flag in ("0", "1"):
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", flag)
+        registration.GlmLoopModelConfig.verify_and_update_config(cfg)
+        assert cfg.attention_config.backend is requested
+        assert cfg.cache_config.cache_dtype == dtype
+        assert cfg.attention_config.sparse_mla_force_mqa
 
 
 def test_glm_rust_image_processor_is_frontend_only():

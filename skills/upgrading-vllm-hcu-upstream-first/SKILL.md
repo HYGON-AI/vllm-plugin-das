@@ -2258,6 +2258,9 @@ Read the two Git commits and group findings by module and symbol. Conditional im
 
 ### HCU 稀疏 MLA 的部署与验收
 
+- 模型注册和 MTP 构造禁止写死后端。显式选择交给 Core 校验，auto 交给平台按每层能力、
+  KV 布局和总开关选择。稀疏 MLA 要核对注册、实际层、双缓存读取及图重放，不能仅看 CLI。
+  保留 FLASHMLA_SPARSE 自身的元数据构建器。E5M2 与打包 DS MLA 编码不可互换。
 - HCU 的稀疏 MLA 服务优先使用 `--attention-backend FLASHMLA_SPARSE`。GLM-5.3
   Channel INT4 W4A8 的目标配置还要显式加 `--kv-cache-dtype fp8_ds_mla`。
   两项同时写进单机、P 端和 D 端的复现命令。普通稠密 MLA、GQA、其他 KV
