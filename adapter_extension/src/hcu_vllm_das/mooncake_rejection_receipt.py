@@ -78,6 +78,10 @@ def install(launcher, engine, *, attach_routes=None):
             app.add_middleware(ProducerIdentityMiddleware)
         original_init(args, app, supported_tasks)
         if "generate" in supported_tasks:
+            config = getattr(args, "additional_config", None)
+            if isinstance(config, dict) and config.get("hcu_prefill_fast_json") is True:
+                from . import prefill_json
+                prefill_json.install(app)
             if attach_routes is not None:
                 attach_routes(app)
             # Observe the final HTTP response, including an outer ServerErrorMiddleware 500.
