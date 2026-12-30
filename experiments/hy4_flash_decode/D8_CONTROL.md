@@ -308,3 +308,17 @@ python3 -B "$TOOLS/stage_ep8_mix.py" lr98 mix2 slots index mask score chain --co
 1. 从 sweep 目录运行 `python3 -B "$TOOLS/stage_ep8_draft.py" sm98` 生成 hs98。对 lr98 重复生成 hl98。
 2. 先在单卡上用 `PYTHONPATH="$PWD/hs98" python3 -B "$TOOLS/verify_ep8_draft.py" --src "$PWD/hs98" --out "$OUT"` 验证。保持部署时的 FlashMLA 和 FP8 KV 存储格式。比较 6 至 48 行、两种页步长和两种 Q 步长的图回放，逐一检查带洞、尾部填充、重排和正常索引下的输出与 LSE。绝对容差 0.001，相对容差 0.01。检查五层合计收益和图内权重投影开销。
 3. 通过设备验证后先做单变量对照，核对八个进程各 5 层和 8 个图规格均有 H32 记录。组合试验可向 stage_ep8_mix.py 添加 draft。对独立草稿词表头或锚点布局不同的模型禁用此试验。
+
+### EP8 的 INT8 小矩阵调优
+
+先用旧服务八个 rank 的主图确定 207 处投影和 10 组权重形状。42 组 gate 和 up 各自拼成一个权重，因此对应 249 个 INT8 权重张量。只取输入激活行数为 6 的倍数的图规格。LightOp 把权重传作 A，激活传作 B，命令行 N 等于每个 rank 的激活行数。例子中的 N 为 12，适用于全局并发 16 且每个 DP 有两个完整请求的情形。
+
+在试验容器内使用一张空闲卡，清除 HIPBLASLT_TUNING_FILE、HIPBLASLT_TUNING_OVERRIDE_FILE 与 HIPBLASLT_TENSILE_LIBPATH。指定工具、模型、hipblaslt-bench 和既有主图目录。输出目录必须尚不存在。
+
+```bash
+HIP_VISIBLE_DEVICES=8 python3 -Bu "$TOOLS/ep8_int8_tune.py" --model "$MODEL" --baseline "$OLD_RUN" --bench "$BENCH" --out "$OUT" --rows 12
+```
+
+1. 校验实测过的工具与库版本。先获取默认算法，再枚举全部解。候选需在独立进程重新读入对应的覆盖文件，实际编号和内核名称匹配。
+2. 用四个独立的 LightOp 进程按原始、候选、候选、原始的顺序，回放所有相关层的实际 INT8 权重和四组可复现的合成激活。每个进程有独立后端缓存。将只有 kernel 采样或形状匹配、未通过数值一致性验证的条目排除。
+3. 仅当输出摘要相同、内核名验证通过、两轮均快于原始组且平均改善高于 3.5% 时生成 qualified.csv。shortlist.csv 只用于回放。核对 guard.json 后才可在独立服务中对照 qualified.csv，仍需进行端到端精度检查和无 profiler 的延迟、吞吐复测。其他并发独立测 24、36 和 48 行，不从短桶小并发外推。
