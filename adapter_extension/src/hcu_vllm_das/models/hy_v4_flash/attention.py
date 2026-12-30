@@ -76,6 +76,36 @@ def _flash_indexer_and_attn_fake(
     return None
 
 
+class _FlashMLAAttention(MLAAttention):
+    """Gather already encoded rows when PCP replicates the MLA cache."""
+
+    def update_kv_cache(
+        self, kv_c_normed, k_pe, kv_cache, slot_mapping, attn_metadata,
+        kv_cache_dtype, k_scale,
+    ):
+        if (
+            self.use_pcp
+            and kv_cache_dtype == "fp8_ds_mla"
+            and getattr(self.impl, "_hcu_fp8_ds_mla_writer", False)
+            and self.hisparse_cache is None
+            and slot_mapping is not None
+            and slot_mapping.shape[0] > kv_c_normed.shape[0]
+            and attn_metadata is not None
+            and attn_metadata.num_decode_tokens is not None
+        ):
+            from .fp8_ds_mla_cache import write_fp8_ds_mla_cache
+
+            return write_fp8_ds_mla_cache(
+                kv_c_normed.contiguous(), k_pe.contiguous(), kv_cache, slot_mapping,
+                pcp_num_decode_tokens=attn_metadata.num_decode_tokens,
+                pcp_shard_decode_requests=self.pcp_shard_decode_requests,
+            )
+        return super().update_kv_cache(
+            kv_c_normed, k_pe, kv_cache, slot_mapping, attn_metadata,
+            kv_cache_dtype, k_scale,
+        )
+
+
 class HYV4FlashAttention(HYV4MLAAttention):
     q_a_layernorm: RMSNorm
     q_b_proj: ColumnParallelLinear
@@ -207,7 +237,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
             self.num_local_heads, torch.float32
         )
         self._force_sparse_mqa()
-        self.mla_attn = MLAAttention(
+        self.mla_attn = _FlashMLAAttention(
             num_heads=self.num_local_heads,
             scale=self.scaling,
             qk_nope_head_dim=self.qk_nope_head_dim,
