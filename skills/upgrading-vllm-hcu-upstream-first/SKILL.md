@@ -1693,6 +1693,23 @@ For V4 DeepEP auto transport and the Core breakable Graph boundary, read
 [transport ownership and gates](references/dsv4-deepep-auto-v033.md).
 Retain the official capture descriptors and the shared-expert replay lifetime.
 
+For V4 Pro mixed W4A8 on two HCU nodes, check the installed provider against
+the checkpoint before adapting any cookbook command. The current Pro route
+uses TP16 with local BoltOps experts and Core DSpark. Keep the target and
+draft graph records separate. Check the real prefill and decode dispatches
+after capture. A draft limited to FULL decode does not certify or invalidate
+the target's piecewise path. Keep user graph settings and the global switch
+authoritative. Exercise the Core default, explicit opt-out and eager separately.
+
+Before invoking packed expert kernels, verify whether the sorter can index
+Core's padding sentinel safely. For sorters that require valid IDs, share
+`prepare_packed_provider_inputs` at the provider boundary. Preserve active
+routes and weights, assign unique unused IDs to padding, and zero fully
+inactive hidden rows. Keep Core padding enabled. Replay the same graph with
+all-padding, partial and valid rows. Retain a real service test with draft
+decoding and the normal capture range. A reduced capture cap or a mocked
+expert does not cover large batches, padding changes or actual kernel safety.
+
 For V4 mixed SlimQuant INT4 experts and INT8 attention/shared projections, read
 [the scoped implementation and qualification](references/dsv4-mixed-slimquant-v033.md).
 Keep DP8/EP8, DeepEP auto, E4M3 and probabilistic DSpark5 unchanged. Full

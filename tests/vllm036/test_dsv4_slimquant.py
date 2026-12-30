@@ -299,17 +299,72 @@ def test_pro_tp16_packed_shards_and_replicated_down_scale(rank, monkeypatch):
     assert weights.state == "ready"
     assert weights.bundle.w1 is layer.w13_weight
 
-    def fused(x, *args, w1_scale, w2_scale, **kwargs):
+    def fused(x, w1, w2, scores, ids, *, w1_scale, w2_scale, **kwargs):
         assert w1_scale is scales[0] and w2_scale is scales[1]
+        assert (ids == 0).all()  # One local expert in this fixture.
+        assert torch.isfinite(x).all()
+        assert scores[-1].item() == 0
+        assert (scores[:-1] == 1).all()
         return x
 
     monkeypatch.setitem(sys.modules, "boltops.fused_moe", SimpleNamespace(fused_experts=fused))
     for rows in (1, 1, 4, 32):
         x = torch.ones(rows, 512)
-        assert method.apply(layer, x, None, None, None, None) is x
+        ids = torch.zeros(rows, 1, dtype=torch.int32)
+        scores = torch.ones(rows, 1)
+        x[-1] = torch.nan
+        ids[-1] = -1
+        scores[-1] = 0
+        actual = method.apply(layer, x, scores, ids, None, None)
+        torch.testing.assert_close(actual, x.nan_to_num())
+        assert ids[-1].item() == -1 and torch.isnan(x[-1]).all()
     for actual, reference, ptr in zip(scales, expected, pointers):
         assert actual.data_ptr() == ptr
         torch.testing.assert_close(actual, reference)
     layer.w2_weight_scale = torch.nn.Parameter(scales[1].clone(), requires_grad=False)
     with pytest.raises(RuntimeError, match="parameters changed"):
         method.process_weights_after_loading(layer)
+
+
+def _assert_pro_routes(prepared, x, weights, ids):
+    hidden, scores, experts = prepared
+    valid = ids >= 0
+    torch.testing.assert_close(hidden, torch.where(valid.any(-1, keepdim=True), x, 0))
+    torch.testing.assert_close(scores, torch.where(valid, weights, 0))
+    torch.testing.assert_close(experts[valid], ids[valid])
+    assert ((experts >= 0) & (experts < 384)).all()
+    assert (experts.sort(-1).values.diff(dim=-1) > 0).all()
+
+
+def test_pro_routes_preserve_partial_rows_and_unused_experts():
+    from hcu_vllm_das.slimquant_routes import prepare_packed_provider_inputs
+
+    ids = torch.tensor([[0, -1, 2, 383, -1, 1], [-1] * 6, [5, 4, 3, 2, 1, 0]],
+                       dtype=torch.int32)
+    x = torch.ones(3, 7168, dtype=torch.bfloat16)
+    x[1] = torch.nan
+    weights = torch.arange(18, dtype=torch.float32).view_as(ids)
+    _assert_pro_routes(prepare_packed_provider_inputs(x, weights, ids), x, weights, ids)
+
+
+@pytest.mark.hcu
+def test_pro_padding_changes_on_graph_replay():
+    from hcu_vllm_das.slimquant_routes import prepare_packed_provider_inputs
+
+    ids = torch.full((256, 6), -1, device="cuda", dtype=torch.int32)
+    x = torch.full((256, 7168), torch.nan, device="cuda", dtype=torch.bfloat16)
+    weights = torch.zeros_like(ids, dtype=torch.float32)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        prepare_packed_provider_inputs(x, weights, ids)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        prepared = prepare_packed_provider_inputs(x, weights, ids)
+    for row in ([0, -1, 2, 383, -1, 1], [383, 7, 23, 0, 1, 2], [-1] * 6):
+        ids[0] = torch.tensor(row, device=ids.device)
+        weights[0].fill_(1)
+        x[0].fill_(1 if row[0] >= 0 else torch.nan)
+        graph.replay()
+        _assert_pro_routes(prepared, x, weights, ids)

@@ -7,7 +7,9 @@ from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 
+from ..dsv4_config import PRO_TP16_SHARD
 from ..quantization.dsv4_slimquant_weights import SlimQuantWeights
+from ..slimquant_routes import prepare_packed_provider_inputs
 from .ct_w4a8_runtime import (
     HcuCTContiguousExperts, HcuCTMaskedExperts, get_ops, make_prepare, validate_ops,
 )
@@ -126,7 +128,7 @@ class HcuDSV4SlimQuantMoEMethod(SlimQuantMethodBase):
 
     def maybe_roundup_sizes(self, hidden_size, intermediate_size_per_partition, act_dtype, moe_parallel_config):
         if self._pro_tp16:
-            if (hidden_size, intermediate_size_per_partition) != (7168, 192):
+            if (hidden_size, intermediate_size_per_partition) != PRO_TP16_SHARD[1:]:
                 raise ValueError("V4 Pro TP16 requires H7168/I192")
             return hidden_size, intermediate_size_per_partition
         return super().maybe_roundup_sizes(
@@ -142,8 +144,8 @@ class HcuDSV4SlimQuantMoEMethod(SlimQuantMethodBase):
             )
         if self._weights is not None:
             raise RuntimeError("V4 packed expert parameters already exist")
-        if ((num_experts, hidden_size, intermediate_size_per_partition) != (384, 7168, 192)
-                or layer.global_num_experts != 384 or layer.apply_router_weight_on_input):
+        if ((num_experts, hidden_size, intermediate_size_per_partition) != PRO_TP16_SHARD
+                or layer.global_num_experts != num_experts or layer.apply_router_weight_on_input):
             raise ValueError("V4 Pro TP16 requires 384 experts and output routing weights")
         self._weights = SlimQuantWeights(
             layer, num_experts, hidden_size, intermediate_size_per_partition,
@@ -217,6 +219,11 @@ class HcuDSV4SlimQuantMoEMethod(SlimQuantMethodBase):
 
             if x.shape[0] == 0:
                 return torch.empty_like(x)
+            # BoltOps indexes the expert mesh even for zero-weight routes.
+            # Core uses -1 for graph padding. Keep the mask dynamic on replay.
+            x, topk_weights, topk_ids = prepare_packed_provider_inputs(
+                x, topk_weights, topk_ids,
+            )
             # Signed high-nibble first. Scales are converted during packing.
             # Core owns the shared experts and TP reduction.
             return fused_experts(

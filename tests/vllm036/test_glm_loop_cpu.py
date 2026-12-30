@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.4 slot, gate, quantization and MTP contracts on the 0.36 plugin."""
+from inspect import unwrap
 from types import SimpleNamespace as NS
 
 import pytest
@@ -32,7 +33,7 @@ def test_backport_graph_defaults_are_additive_and_reversible(monkeypatch, revers
         # A prior load_general_plugins() may already have registered every
         # group on the live Core class. Isolate this mock platform's policy.
         _uses_breakable_cudagraph_by_default = bind_native(
-            core.VllmConfig._uses_breakable_cudagraph_by_default,
+            unwrap(core.VllmConfig._uses_breakable_cudagraph_by_default),
             {"default_breakable_cudagraph_architectures": defaults},
         )
 

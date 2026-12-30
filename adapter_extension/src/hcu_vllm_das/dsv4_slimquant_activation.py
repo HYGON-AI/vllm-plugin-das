@@ -37,9 +37,9 @@ def identity():
         "moe/aiter_w4a8.py",
         "moe/aiter_plans.py", "moe/int8_experts.py", "environment.py",
         "dspark_agrs.py", "dspark_graph.py",
-        "dsv4_config.py", "dsv4_graph.py", "dsv4_runner.py",
+        "dsv4_config.py", "dsv4_graph.py", "dsv4_runner.py", "graph_defaults.py",
         "dsv4_registration.py", "models/dsv4_dispatch.py", "dsv4_breakable.py",
-        "moe/dsv4_communicator.py",
+        "moe/dsv4_communicator.py", "slimquant_routes.py", "slimquant_packed_triton.py",
     ):
         digest.update(relative.encode())
         digest.update((root / relative).read_bytes())
@@ -77,6 +77,13 @@ def check_health():
         raise ExtensionCommitError("V4 SlimQuant W4A8 publication changed; restart")
 
 
+def register_graph_defaults(module):
+    from .dsv4_config import use_pro_tp16_graphs
+    from .graph_defaults import register_breakable_architectures
+
+    register_breakable_architectures(module, {"DeepseekV4ForCausalLM"}, when=use_pro_tp16_graphs)
+
+
 def activate(context):
     try:
         version = Version(context.vllm_version or "")
@@ -94,6 +101,7 @@ def activate(context):
         from .dsv4_config import publish_backend_choice
         from .dsv4_registration import publish as publish_shared
         from vllm import envs
+        from vllm.config import vllm as config_module
         if _FACTOR in envs.environment_variables:
             raise RuntimeError("V4 SlimQuant W4A8 found a foreign compile factor")
         policy = identity()
@@ -103,6 +111,7 @@ def activate(context):
             "deepep_auto", _MANAGER, communicator_path=_COMMUNICATOR,
         )
         entries, _runner_registration = publish_shared()
+        register_graph_defaults(config_module)
         envs.environment_variables[_FACTOR] = identity
         _publication = entries, policy
 
