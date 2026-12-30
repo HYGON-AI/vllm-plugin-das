@@ -22,13 +22,25 @@ def test_backport_graph_defaults_are_additive_and_reversible(monkeypatch, revers
     from hcu_vllm_das.hy41_flash import _FLASH_ARCHES
     from hcu_vllm_das.models.glm_loop.registration import TARGETS
 
+    from hcu_adapter.infra.native_namespace import bind_native
+    from hcu_vllm_das.models.ling_csa.registration import BAILING_ARCHES
+
+    def defaults():
+        return frozenset({"native"})
+
     class Config:
-        _uses_breakable_cudagraph_by_default = core.VllmConfig._uses_breakable_cudagraph_by_default
+        # A prior load_general_plugins() may already have registered every
+        # group on the live Core class. Isolate this mock platform's policy.
+        _uses_breakable_cudagraph_by_default = bind_native(
+            core.VllmConfig._uses_breakable_cudagraph_by_default,
+            {"default_breakable_cudagraph_architectures": defaults},
+        )
 
     hcu = type("HCU", (), {"__module__": "hcu_adapter.bridges.vllm"})
     module = NS(VllmConfig=Config, current_platform=hcu(),
-                default_breakable_cudagraph_architectures=lambda: frozenset({"native"}))
-    groups = [TARGETS, _FLASH_ARCHES]
+                default_breakable_cudagraph_architectures=defaults)
+
+    groups = [TARGETS, _FLASH_ARCHES, BAILING_ARCHES]
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     for names in reversed(groups) if reverse else groups:
         register_breakable_architectures(module, names)
@@ -37,7 +49,7 @@ def test_backport_graph_defaults_are_additive_and_reversible(monkeypatch, revers
     assert Config._uses_breakable_cudagraph_by_default is policy
     cfg = Config()
     cfg.compilation_config = NS()
-    for arch in (*TARGETS, *_FLASH_ARCHES, "native", "other"):
+    for arch in (*TARGETS, *_FLASH_ARCHES, *BAILING_ARCHES, "native", "other"):
         for outer, text in (([arch], []), ([], [arch])):
             cfg.model_config = NS(architectures=outer, hf_text_config=NS(architectures=text))
             assert policy(cfg) == (arch != "other")

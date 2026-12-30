@@ -14,6 +14,13 @@ from functools import wraps
 from hcu_adapter.infra import hcu_env, post_import
 from hcu_adapter.infra.native_namespace import bind_native
 
+# vLLM #75175 defaults. Let Core resolve the mode and explicit opt-outs.
+BAILING_ARCHES = frozenset({
+    "BailingMoeV3ForCausalLM",
+    "BailingMoeV3MTPModel",
+    "BailingMoeV3VLForConditionalGeneration",
+})
+
 # One scratch buffer per model construction, never shared across engines.
 _pool = ContextVar("ling_csa_pool", default=None)
 
@@ -154,5 +161,10 @@ def install():
         return
     if importlib.util.find_spec("vllm.models.bailing_v3") is not None:
         return
+    from ...graph_defaults import register_breakable_architectures
+
+    post_import.on_module_loaded(
+        "vllm.config.vllm", lambda core: register_breakable_architectures(core, BAILING_ARCHES)
+    )
     post_import.on_module_loaded("vllm.transformers_utils.configs.bailing_moe_v3_vl", _bind_config)
     post_import.on_module_loaded("vllm.model_executor.models.bailing_moe_v3", _bind_model)

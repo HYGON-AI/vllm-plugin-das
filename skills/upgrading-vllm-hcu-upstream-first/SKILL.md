@@ -15,6 +15,12 @@ reviewed metadata and test inventory together.
 
 ## Hybrid sparse attention backports
 
+Prefer Core's FULL_AND_PIECEWISE default with no forced compilation flags.
+For Bailing V3 follow upstream #75175 for breakable capture. Preserve explicit
+opt-outs and exercise both full decode and piecewise prefill on real requests.
+Use FULL_DECODE_ONLY only as a separate diagnostic or documented fallback.
+Check the resolved mode and per-worker dispatch before declaring success.
+
 Inspect the installed Core and the checkpoint's actual schedule, tensor index
 and quantization groups first. For Ling 3.3 use upstream #77379 as the CSA
 reference. Keep Core's existing Bailing V3 KDA, MoE and multimodal paths.
