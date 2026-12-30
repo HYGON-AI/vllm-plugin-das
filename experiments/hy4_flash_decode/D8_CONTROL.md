@@ -50,22 +50,47 @@ EP8 逐层做真实权重的固定输入对照。八个 rank 取最大相对误�
 ```bash
 python3 -B "$TOOLS/stage_decode_variants.py" . native
 python3 -B "$TOOLS/stage_decode_variants.py" . tp --drafts 5
-python3 -B "$TOOLS/stage_decode_variants.py" . tp --drafts 7
 bash god8native30.sh valid_native --tp 1 --dp 8 --ep --dp8-engram --devices 8,9,10,11,12,13,14,15 --port 33640 --budget 128 --seqs 8 --stripe-new --draft-sample greedy --drafts 5
 opts4=(--tp 4 --dp 1 --budget 512 --fraction 0.84 --draft-sample greedy --seqs 8)
 bash goar6q.sh valid_ar6 "${opts4[@]}" --devices 0,1,2,3 --port 33650 --drafts 5
-bash gok7q.sh valid_k7 "${opts4[@]}" --devices 4,5,6,7 --port 33660 --drafts 7
 ```
 
-通过预检后换用新实验编号并追加 --start。分别配对 epq256_replay_big.py、ar6q_replay_big.py、k7q_replay_big.py。主测试使用原客户端及两轮计时，记录同一容器镜像、真实卡数和已预填数据指纹。
+通过预检后换用新实验编号并追加 --start。分别配对 epq256_replay_big.py、ar6q_replay_big.py。主测试使用原客户端及两轮计时，记录同一容器镜像、真实卡数和已预填数据指纹。
 
 * EP8 启用 native LL 优化，对齐激活和量化参照。保留逐层精度检查与 DeepEP 回退。8 个 rank 应各自核实 41 层的后端选择及映射、分片校验。
 * TP4 每轮 5 个草稿加 1 个待验证 token。结合四卡图回放的消息尺寸，给 M 为 6、18、36 的 1536 和 3072 列激活加入 AITER AllReduce。检查每个 rank 的 captured AITER AR 日志。通信重排可能引入 BF16 舍入差异，单算子误差通过仍需模型精度验证。
-* TP4 每轮 7 个草稿的对照使用相同的合成接受率和 5.8405 的平均接受长度。它与固定 5 草稿的结果分开列报。比较时检查每轮实际接受长度，另测真实采样。不要将合成数据直接作为线上数据。
 * 初始 TP4 和本次 TP4 的最大上下文及并发上限不同。需要归因时在同样的 262144 长度、8 个序列和设备上做单变量测试。
 
 汇总时将每个含 audit.json、trial.json 和 timed/d_only 的实验目录作为参数传给 decode_summary.py。检查未通过的记录只用于排查。独占验收必须按完整客户端协议重新运行。
 
 ```bash
-python3 -B "$TOOLS/decode_summary.py" results.md t4ref6_256k_1 t4ref7_256k_1 d8native30_256k_1
+python3 -B "$TOOLS/decode_summary.py" results.md t4ref6_256k_1 d8native30_256k_1
 ```
+
+## 同一组八卡上的大并发对比
+
+本轮固定 DFly5。256K 的输入和输出分别为 103680、848，1M 为 306688、524。两档分别设置合成接受率 69.15% 和 60.84%。合成验证结果仅用于选型。每个方案先检查并发升高时有效输出、实际运行数、等待数、抢占和缓存命中。最终以客户脚本的连续达标档和单卡输出 TPM 评估。
+
+本地实验需要前文生成的 d8verified 目录和 god8native30.sh、epq256_candidate.py、epq1m_candidate.py、epq256_replay_big.py。将外部提供的 H16 代码放到上级目录的 peer30/s7/ep8pack46/adapter_extension/src/hcu_vllm_das/models/hy_v4_flash 下，算子放到 peer30/s7full/mqa19/index19.so。将本地获准使用的 D80 绑定器 bind80.py、roc80.py、roc.cpp 和 probe.py 放到上级目录的 tune80。把 probe.py 的权重路径改为实际检查点，另存为 probe127.py。下列指令需在匹配的 gfx938 推理环境内执行，每个探测进程只分配一张空闲卡。每次换运行时或权重都需重新选优。
+
+```bash
+(
+  cd ../tune80
+  c++ -shared -fPIC -O3 -std=c++17 roc.cpp -I/opt/dtk/include -L/opt/dtk/lib -lrocblas -o roc.so
+  for m in 6 12 18 24 36 48
+  do
+    PYTHONPATH="$PWD" python3 -B "$TOOLS/screen_d8_solutions.py" "$m"
+  done
+)
+python3 -B "$TOOLS/stage_d8_tuned.py" .
+python3 -B "$TOOLS/stage_tp248.py" . tx48b
+bash gotx48b.sh valid_248b --tp 2 --dp 4 --ep --dp8-engram --devices 8,9,10,11,12,13,14,15 --port 33750 --budget 128 --seqs 16 --stripe-new --draft-sample greedy --drafts 5
+```
+
+目标模型和草稿模型均保持原有的计算顺序。TP2 每个 rank 取一半路由行，专家计算完成后在 1536 维隐空间恢复原顺序，再投影回 3072 维。共享专家保留自身的张量并行。Engram 表按 EP8 分片，交换返回完整的 16 个头，每个 TP rank 独立执行全量 Engram 投影，避免重复求和。用新目录启动后核对每个 rank 的 41 层对照、实际命中的 DG80_CAPTURE 和 HY4_H16_FULL 标识。
+
+将同一组八卡服务限制调整为最多 64 条在途请求时，DP8 要给每组 8 条，TP2×DP4 每组 16 条。在新候选脚本中同步设置 max-num-active-seqs 和 max-num-seqs。原 200 条回放集无法同时满足高于 20 并发、每档至少 10 倍并发的请求数。pressure_d5.py 复用原客户客户端，单独输出 C32、C64 等压力测试结果，不能并入客户连续达标档。它会核对实际容量、每个 DP 的缓存计数和抢占，还会记录运行与排队请求数。
+
+sim_d_sweep.py 的第一个参数是以 256k 和 1m 为键的 HCUSim 参数字典，第二个参数是尚不存在的 JSONL 文件。工具按物理卡数折算单卡吞吐。模拟器缺少本模型的 DFly、EP 分片 Engram 和本地 MegaMoE 调度实现。其原始显存数据及无投机延时只能辅助筛选候选。不要将无投机结果直接除以合成接受长度。
+
+词表投影微测使用 stage_lm_sweep.py。它读取本地 seed 目录中的 D76 两个 C++ 探测器、bind76.py 和 probe.py，生成三套不同词表分片的测试。各自产出的 roc.so 与 lt.so 必须在当前推理容器内编译。探测时指定 HY4_MODEL_ROOT 和 D76_EXPLICIT_MICRO=1，分别执行 python3 -B probe.py roc 4,8,16 和 python3 -B probe.py lt 4,8,16。微测覆盖的是首个分片，服务上线前还需要逐 rank 校验。
