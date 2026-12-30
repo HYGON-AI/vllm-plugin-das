@@ -328,3 +328,14 @@ HIP_VISIBLE_DEVICES=8 python3 -Bu "$TOOLS/ep8_int8_tune.py" --model "$MODEL" --b
 在共享内存 SUM 基础上增加 `vote` 候选。用一个 7 行 8 列的 CPU 数组传入本 rank 的数据。每次等待八个 rank 的 SUM 完成，再统一读取各列处理不等长请求、空闲 rank、图规格、草稿跳过和请求数。禁用实际同步或微批处理时走原流程。每一步独立分配，上一轮仍持有的视图保持有效。
 
 先运行 `python3 -B "$TOOLS/verify_ep8_vote.py" "$CORE/v1/worker/gpu/dp_utils.py"`。使用已核对版本的原始函数和模拟 SUM 比较 2,432 组结果及通信调用数。计时包含本地投票生成和解析，不包含真实进程等待。只在共享内存版本使用 `stage_ep8_mix.py sm98 vote1 vote`，要求 8 个进程全部有 EP8_VOTE_SUM 和 DP8_LOCAL_SUM_READY 记录。
+
+### DFly 词表分片独立实验
+
+HY4-Flash 用的是共享 BF16 词表头，5 个草稿依次利用前一位置的预测。单次投影只做宽度分片，保持 FP32 输出和全词表贪心选词。每个试验组收集隐藏状态，各自计算连续的一段词表，再交换每行的最高值和位置。分片内外并列均取最小的全局编号。这个探针只运行在独占的八张卡上，不修改服务。
+
+```bash
+mkdir "$OUT"
+python3 -B -m torch.distributed.run --standalone --nproc-per-node=8 "$TOOLS/verify_ep8_vocab.py" --model "$MODEL" --src "$PWD/sm98" --out "$OUT" --parts 8 4 2 --rows 2 4 8
+```
+
+对比原来的 D76 图回放，计时包含两次集合通信，报告每轮八张卡中耗时最大值的中位数。校验比较所有分片的 FP32 位表示及最终 token ID。测试用 12 组输入，其中包括全零和权重行。未计入的额外校验通信只用于验证。仅当误差为零且收益充分时才考虑接入，服务必须在处理不等长请求、空闲 rank、跳过草稿等分支时始终保持集合通信的参与者和次序一致。
