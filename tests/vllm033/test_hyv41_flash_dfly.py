@@ -227,6 +227,7 @@ def test_shard_argmax_matches_concatenated_corrected_logits(
         assert torch.equal(ids, buf.flatten(1).argmax(-1))
 
 
+@pytest.mark.hcu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="device required")
 @pytest.mark.parametrize("width", [4096, 5121, 60416])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
