@@ -8,6 +8,7 @@ import stage_ep8_chain as chain
 import stage_ep8_draft as draft
 import stage_ep8_events as timers
 import stage_ep8_frontend as frontend
+import stage_ep8_ids as ids
 import stage_ep8_index as index
 import stage_ep8_mask as mask
 import stage_ep8_score as score
@@ -24,6 +25,7 @@ OPTIONS = (
     "mask",
     "draft",
     "vote",
+    "ids",
     "api2",
     "api4",
     "api8",
@@ -110,6 +112,7 @@ def plan(base, features, core=None, widths=None):
         ("mask", mask),
         ("draft", draft),
         ("vote", vote),
+        ("ids", ids),
     ):
         if name in requested:
             extras = {} if name == "mask" else package.extensions()

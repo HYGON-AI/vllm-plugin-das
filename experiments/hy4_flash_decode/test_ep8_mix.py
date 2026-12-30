@@ -39,6 +39,22 @@ class Combined(TestCase):
             with self.assertRaises(ValueError):
                 plan(*pair)
 
+    def test_ids(self):
+        t = trial()
+        sample = service_log()
+        markers = "".join(f"EP8_IDS_BOUND {rank}\n" for rank in range(8))
+        with self.assertRaises(ValueError):
+            check_text(markers + sample, read_flags(t, "256k"))
+        t["env"]["HCU_HY4_FLASH_PACKED_TOKEN_IDS"] = "1"
+        f = read_flags(t, "256k")
+        self.assertTrue(f["packed_ids"])
+        with self.assertRaises(ValueError):
+            check_text(markers[16:] + sample, f)
+        self.assertEqual(328, check_text(markers + sample, f)["moe"])
+        t["env"]["HCU_HY4_FLASH_PACKED_TOKEN_IDS"] = "2"
+        with self.assertRaises(ValueError):
+            read_flags(t, "256k")
+
     def test_fx(self):
         t = trial()
         args = t["argv"]

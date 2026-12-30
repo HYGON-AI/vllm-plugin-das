@@ -33,6 +33,9 @@ def read_flags(trial, bucket):
     ):
         raise ValueError("Wrong DFly benchmark")
     env = trial["env"]
+    packed_ids = env.get("HCU_HY4_FLASH_PACKED_TOKEN_IDS", "0")
+    if packed_ids not in ("0", "1"):
+        raise ValueError("Invalid packing mode")
     apis = env.get("HY4_EP8_APIS", "1")
     if apis not in ("1", "2", "4", "8") or arg("api-server-count") != apis:
         raise ValueError("Invalid API worker count")
@@ -139,6 +142,7 @@ def read_flags(trial, bucket):
         "mode": mode,
         "variant": variant,
         "api_count": int(apis),
+        "packed_ids": packed_ids == "1",
         "fx": fx == "1",
         "act": act,
         "vote": vote == "1",
@@ -168,6 +172,8 @@ def check_text(text, info):
     def markers(name):
         return {int(r) for r in re.findall(r"\b" + name + r" +([0-9]+)\b", text)}
 
+    if markers("EP8_IDS_BOUND") != (ranks if info.get("packed_ids") else set()):
+        raise ValueError("Incomplete ID staging setup")
     if markers("EP8_VOTE_SUM") != (ranks if info.get("vote") else set()):
         raise ValueError("Incomplete CPU vote coverage")
     if markers("FLASH_D8_TIMER_ENABLED") != (ranks if info.get("events") else set()):
