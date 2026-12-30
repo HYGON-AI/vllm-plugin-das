@@ -120,6 +120,9 @@ def test_pull_request_gate_targets() -> None:
     assert legacy["branches"] == ["v0.28.1-dev"]
     source = _workflow("hcu-pr-source-v036.yml")["on"]["pull_request"]
     assert source["branches"] == ["main"]
+    device = _workflow("hcu-pr-ci-v036.yml")["on"]["pull_request_target"]
+    assert device["branches"] == source["branches"]
+    assert {"labeled", "unlabeled", "synchronize"} <= set(device["types"])
     quality = _workflow("quality-gate.yml")
     trigger = quality["on"]["pull_request"]
     assert set(trigger["branches"]) == set(legacy["branches"] + source["branches"])

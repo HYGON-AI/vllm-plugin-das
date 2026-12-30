@@ -204,6 +204,17 @@ PORTABLE_AUXILIARY = (
     'README.md', 'README.zh-CN.md', 'adapter_extension/README.md', 'setup.py',
     'tests/fixtures/artifacts.py',
     'skills/upgrading-vllm-hcu-upstream-first/references/glm4-linear-nn.md',
+    'skills/vllm-hcu-mr-review/scripts/mr_review.py',
+    # These portable tests read sources directly, outside the installed wheel.
+    'benchmarks/minimax31/compare.py',
+    'benchmarks/minimax31/prefill_schedule_audit.py',
+    'benchmarks/minimax31/qualify_projections.py',
+    'experiments/hy4_tp8/serve_tp8.sh',
+    'experiments/kimi31_slimquant_preload/plan_small_fixture.py',
+    'experiments/kimi31_slimquant_preload/materialize_small_fixture.py',
+    'vllm_hcu/models/hy_v4_flash/hisparse.py',
+    'vllm_hcu/models/hy_v4_flash/nvidia/dfly_speculator.py',
+    'docker/Dockerfile.v036-ci-candidate',
 )
 
 

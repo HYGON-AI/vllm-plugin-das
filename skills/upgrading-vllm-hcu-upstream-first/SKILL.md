@@ -698,6 +698,18 @@ and passing tests measure different things. Check required model paths before
 claiming coverage of optional inputs. Record the authorized
 device workflow independently, including when it has no run on a new branch.
 
+If `ready-hcu` appears without a device run, compare the event timestamp and
+PR head with Actions. Check the base repository's default branch for the
+`pull_request_target` workflow, its target branch filter and the `labeled`
+event. A successful docs push can skip image resolution and both devices.
+Verify the approved image digest and the authorization result separately.
+Changing the default branch requires administrator access. An existing label
+does not replay its event or authorize later commits from an untrusted author.
+
+Register repository files used outside the installed package and test tree
+in `PORTABLE_AUXILIARY`. Exercise a partial archive before running the full
+suite so missing benchmark scripts fail before installation or collection.
+
 Use a Linux checkout or extract a git archive on Linux before testing. Verify
 that tracked symlinks such as adapter_extension/src/triton_tmp_dir/minimax31_prefill_triton.py
 resolve to Python source. A copied file containing only a link target invalidates
