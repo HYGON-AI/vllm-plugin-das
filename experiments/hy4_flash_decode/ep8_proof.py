@@ -36,6 +36,11 @@ def read_flags(trial, bucket):
     if chain not in ("0", "2048"):
         raise ValueError("Unexpected iHC variant")
     shared = env["HCU_HY4_FLASH_DP_METADATA_SHM"]
+    score_cap = env.get("HY4_EP8_SCORE_CAP", "0")
+    if score_cap != "0" and (
+        bucket != "256k" or score_cap != "131072" or shared != "1"
+    ):
+        raise ValueError("Unexpected H16 score bound")
     live = env.get("HY4_EP8_LIVE", "0")
     active = int(arg("max-num-active-seqs"))
     comp = json.loads(arg("compilation-config"))
@@ -86,6 +91,7 @@ def read_flags(trial, bucket):
         "mode": mode,
         "variant": variant,
         "chain": chain == "2048",
+        "score_cap": int(score_cap),
         "profiled": profiled,
         "events": stages == "1",
         "diagnostic_only": profiled or stages == "1" or mode == "count",
@@ -114,6 +120,20 @@ def check_text(text, info):
             raise ValueError("Unconfirmed iHC paths or graph sizes")
     elif owners or captures:
         raise ValueError("Unexpected iHC fusion flags")
+    guards = {int(r) for r in re.findall(r"EP8_SCORE_GUARD +(\d+) +131072\b", text)}
+    if info.get("score_cap"):
+        captured = [
+            (int(pid), int(width))
+            for pid, width in re.findall(r"HY4_H16_FULL +(\d+) +12 +(\d+) +\d+", text)
+        ]
+        if (
+            guards != ranks
+            or len({pid for pid, _ in captured}) != 8
+            or {width for _, width in captured} != {32768}
+        ):
+            raise ValueError("H16 scoring path or DP guard not confirmed")
+    elif guards:
+        raise ValueError("Unexpected narrow scoring path")
     shared = markers("DP8_LOCAL_SUM_READY")
     if shared != (ranks if info["shared"] else set()):
         raise ValueError(f"Wrong shared memory participation {shared}")

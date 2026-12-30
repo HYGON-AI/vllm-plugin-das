@@ -11,7 +11,7 @@ from stage_ep8_events import LAUNCHERS
 from stage_mega98 import BINARY
 
 
-def create(work, base, dest, patches, extra, config):
+def create(work, base, dest, patches, extra, config, *, only_short=False):
     if base not in ("lr98", "sm98") or not re.fullmatch("[a-z][a-z0-9]{2,15}", dest):
         raise ValueError("Check EP8 source and destination")
     source = work / base
@@ -30,7 +30,7 @@ def create(work, base, dest, patches, extra, config):
         compile(code, name, "exec")
     scripts = {}
     for old, (cli, sha) in LAUNCHERS.items():
-        if not old.startswith(base):
+        if not old.startswith(base) or (only_short and "long" in old):
             continue
         new = old.replace(base, dest)
         before = old + "_candidate.py"

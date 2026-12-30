@@ -246,3 +246,9 @@ python3 -B "$TOOLS/ep8_calibrate.py" --trial "$RUN/trial.json" --kit "$KIT" --da
 `python3 -B "$TOOLS/stage_ep8_chain.py" sm98 "$CORE"` 生成 cs98，lr98 生成 cl98。CORE 指向本地 vLLM 的 `models/hy_v4`。试验在进入 Engram 的前一层和最后一层保留原有残差写回。其余层把前一子层的 post、当前子层的 pre 和 RMSNorm 放到同一组算子，保留两个 BF16 舍入点。EP8 的四处 Engram 仍使用对应的预取行。预归约沿用 2048 列和 4 个 warp。
 
 使用同一容器的独立空闲卡，设置 `PYTHONPATH` 指向 cs98。在实际服务前分别以 `--entry attn` 和 `--entry mlp` 运行 `python3 -B "$TOOLS/verify_ihc.py" --ep8 --src "$PWD/cs98" --model "$MODEL" --out "$OUT"`，两次使用不同的 OUT。该命令在多组真实权重、合成输入下比较分开执行与融合执行的残差、门控和归一化输出，检查图回放和输入变化。RMS 误差门槛用于内部筛选。比较时应保留输入语料和整机输出一致性检查。若不能通过，回到 sm98 或 lr98。
+
+### 按请求上限限制 H16 打分宽度
+
+仅用于 256K 桶。执行 `python3 -B "$TOOLS/stage_ep8_score.py" sm98` 生成 bs98，lr98 生成 bl98。保留服务最大长度 262144 和 KV 布局。仅当本步所有活动请求的最大序列长度加 6 个查询位都不超过 131072，才允许使用打分宽度为 32768 的完整图。任意 rank 不满足时，通过已有的 DP 同步协议共同回到原来的动态图外路径。不要在该试验上开启微批次、启用多个图长度分组或用于 1M。
+
+启动前，使用单张空闲卡，令 `PYTHONPATH` 指向 bs98，执行 `python3 -B "$TOOLS/verify_ep8_score.py" "$OUT" --src "$PWD/bs98"`。脚本分别捕获 65536 与 32768 列的图，核对所有 2048 个输出位置、因果边界、无效行、并列值和随机页表。检查 6 至 48 行每种规格，所有输出须逐项一致。宽度变化不代表有效 KV 读取量同比变化，计时另用端到端 200 请求对照。
