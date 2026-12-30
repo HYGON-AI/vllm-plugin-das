@@ -132,6 +132,17 @@ def test_existing_layout_owners_are_untouched(resident, monkeypatch, policy):
     assert not c.calls
 
 
+def test_qualified_asm_geometry_still_uses_automatic_layout(resident):
+    # Existing fallback evidence must not preempt an installed local plan.
+    c = resident
+    c.moe.moe_parallel_config.tp_size = 1
+    c.moe.num_experts, c.moe.intermediate_size_per_partition = 128, 768
+    c.moe.hidden_dim, c.moe.experts_per_token = 2048, 8
+    route = candidate.prepare(c.moe, c.layer)
+    assert route.solution == "moe_c"
+    assert c.calls == [("auto", m) for m in (1, 32, 4, 16)] + ["shuffle"]
+
+
 def test_capture_miss_does_not_shuffle(resident):
     c = resident
     c.missing.add(4)

@@ -124,11 +124,8 @@ def prepare(moe, layer):
         return None
 
     import aiter.moe as vendor
-    from .fused_moe_aiter import TP1_ASM_PROFILE
     geometry = (moe.num_experts, 2 * moe.intermediate_size_per_partition, moe.hidden_dim,
                 moe.hidden_dim, moe.experts_per_token)
-    if p.tp_size == 1 and geometry == TP1_ASM_PROFILE:
-        return None
     solution = getattr(getattr(vendor, "MoeSolutionType", None), "MOE_C", None)
     shuffle = getattr(vendor, "aiter_moe_shfl_weight", None)
     if not callable(getattr(vendor, "aiter_moe", None)):

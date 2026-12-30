@@ -1123,6 +1123,13 @@ test or an HT-only run cannot qualify this pair.
 When extending a local INT8 MoE profile, qualify the exact geometry, dtype and
 device. Prefer a local vendor match. Require numerical comparisons on every
 rank and a negative fallback case before reusing a global profile.
+Qualification tables apply only after local selection. Never use a measured
+shape to disable automatic TP layout selection. Distinguish a true vendor
+miss from a returned plan incompatible with resident weights. Test an
+automatic hit, a true miss and an incompatible hit on the same geometry.
+Keep numerical safety guards until changed-input replay and reference
+comparisons pass on the affected configuration.
+
 
 For Step-5, keep Core's text, VL and MTP registration. Check the exact
 checkpoint tensor index, packed expert ranges, ignored BF16 layers and INT8
