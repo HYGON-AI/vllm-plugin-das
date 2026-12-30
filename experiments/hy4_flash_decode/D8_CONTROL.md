@@ -201,3 +201,17 @@ python3 -B "$TOOLS/stage_shared_long.py" --bucket 1m --master
 脚本分别生成 `gosm94long.sh`、`gosm94ops.sh`、`gosm94longops.sh`。主开关作用于整个进程，可能同时改变其他算子，单凭两个版本的差值不能归因为 CPU 同步。两档使用 5 个草稿，合成平均接受长度分别为 4.4575 和 4.042。长输入设置 `--max-model-len 327680`。各档使用对应的客户端数据、独立编译目录和独立端口。
 
 TP4 对照可运行 `python3 -B "$TOOLS/stage_wide_ar.py" "$PWD" lw304`。该扩展只重选超过 192 行的已测规约。需要本机完整重放 40 组形状，每组两个实现各 9 个计时样本，分别验证数值和计时。候选的 BF16 求和顺序可能与 RCCL 不同，需另做模型精度验收。
+
+### 用同一份 EP8 算子库对照两套路由实现
+
+实验依赖经过授权的内部二进制。把校验过的 LDS 版本放到实验工作目录的相邻目录 `../peer30/s9libs/d98/dg98/deepgemm/mega/`。保留前文的 sm94 基线和两个开启自定义算子的启动脚本。以下命令只在新目录生成候选。在 CPU 上运行测试时，安装 PyTorch 才能覆盖数值判错部分。
+
+```bash
+python3 -B "$TOOLS/stage_mega98.py"
+(cd "$TOOLS" && python3 -B -m unittest test_mega98 test_ep8_checks_cpu)
+```
+
+- 选择 `gosm98ops.sh` 或长输入的 `gosm98longops.sh`。加上 `--ep8-tail 3` 或 `--ep8-tail 5` 对照原有实现和片上直方图实现。两个试验都保留相同的映射预处理和 DeepEP 数值检查。使用 `native` 后缀的版本单独关闭共享内存元数据同步。
+- 每个 DP 预留 8 个序列槽，`--ep8-active` 指定单个引擎最大活跃请求数。总并发 16、32、48、64 分别使用 2、4、6、8。每次改变上限都需要独立的启动目录。吞吐测试前核实实际活跃数、排队和前缀缓存命中率。
+- 在图捕获前，对相同权重和路由，先比较 DeepEP、原生 MLS、映射和分块路径，再在同一个库里切换 3 和 5。覆盖每个 DP 的 6 到 48 行、空闲 rank、全掩码、非连续掩码和热点专家。要求后两种路径输出有限且逐位一致。任何 rank 失败都不记录候选性能。
+- 服务就绪之后用 `python3 -B "$TOOLS/ep8_tail_checks.py" "$RUN/dispatch_checks" --variant 5` 核查 8 个 rank、41 层和全部验证图形状，版本 3 使用 `--variant 3`。启动日志另需确认 MLS 生效，以及共享内存组的 8 条就绪记录。这些数值和覆盖检查无法替代端到端精度验收。
