@@ -706,6 +706,17 @@ Verify the approved image digest and the authorization result separately.
 Changing the default branch requires administrator access. An existing label
 does not replay its event or authorize later commits from an untrusted author.
 
+Keep fork code out of the trusted PR workflow. Select files through the
+paginated PR API on the frozen main revision. Check both paths of a rename.
+Only the authorized dispatcher can write Actions. It must dispatch main with
+the validated PR number and exact head, and use the run ID in the response.
+Bind the child to that active parent confirmation job before any PR checkout.
+An automatic run cannot supply a candidate image. Require a successful source
+check and both hardware jobs on that same child before reporting success.
+Test cancellation, stale heads, skipped devices and a foreign run ID. Never
+enable unsafe checkout to fix a fork error. A PR cannot validate its own
+new trusted entry point until that change reaches the default branch.
+
 Register repository files used outside the installed package and test tree
 in `PORTABLE_AUXILIARY`. Exercise a partial archive before running the full
 suite so missing benchmark scripts fail before installation or collection.

@@ -186,6 +186,8 @@ def main() -> int:
             issue_number=issue_number,
             token=token,
         )
+        if actor != (event.get("sender") or {}).get("login"):
+            raise AuthorizationError("ready-hcu label actor does not match the event sender")
         permission = _actor_permission(
             api_url=api_url,
             repository=repository,

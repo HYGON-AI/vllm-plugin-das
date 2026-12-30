@@ -21,13 +21,17 @@ RESOLVER_SPEC = importlib.util.spec_from_file_location(
     'v036_run_resolver', ROOT / '.github/scripts/hcu_ci/resolve_v036_run.py')
 RESOLVER = importlib.util.module_from_spec(RESOLVER_SPEC)
 RESOLVER_SPEC.loader.exec_module(RESOLVER)
+DISPATCH_SPEC = importlib.util.spec_from_file_location(
+    'v036_pr_dispatch', ROOT / '.github/scripts/hcu_ci/v036_pr_dispatch.py')
+DISPATCH = importlib.util.module_from_spec(DISPATCH_SPEC)
+DISPATCH_SPEC.loader.exec_module(DISPATCH)
 
 
 class AuthorizationTests(unittest.TestCase):
     def authorize(self, author_permission, *, ready=False,
                   label_permission='write', api_failure=False,
-                  action='labeled', event_label='ready-hcu'):
-        event = {'action': action, 'label': {'name': event_label},
+                  action='labeled', event_label='ready-hcu', sender='reviewer'):
+        event = {'action': action, 'label': {'name': event_label}, 'sender': {'login': sender},
                  'pull_request': {
                      'number': 42, 'user': {'login': 'contributor'},
                      'labels': [{'name': 'ready-hcu'}] if ready else []}}
@@ -97,6 +101,7 @@ class AuthorizationTests(unittest.TestCase):
 
     def test_untrusted_label_actor_and_api_failure_fail_closed(self):
         for options in [{'ready': True, 'label_permission': 'read'},
+                        {'ready': True, 'sender': 'other'},
                         {'api_failure': True}]:
             with self.subTest(options=options):
                 result, output = self.authorize('read', **options)
@@ -116,8 +121,17 @@ class ReleaseGateTests(unittest.TestCase):
 
     def gate(self, **overrides):
         return subprocess.run(['bash', '--noprofile', '--norc', '-e', '-c', self.script],
-                              env={**os.environ, **self.good, **overrides},
+                              env={**os.environ, 'GITHUB_EVENT_NAME': 'push', **self.good, **overrides},
                               capture_output=True, text=True).returncode
+
+    def test_pr_gate_needs_the_confirmed_child(self):
+        values = dict(GITHUB_EVENT_NAME='pull_request_target', SOURCE_RESULT='skipped',
+                      IMAGE_RESULT='skipped', DEVICE_RESULT='skipped', GFX938_RESULT='skipped',
+                      DISPATCH_RESULT='success', CONFIRM_RESULT='success')
+        self.assertEqual(self.gate(**values), 0)
+        for field in ('DISPATCH_RESULT', 'CONFIRM_RESULT', 'AUTH_RESULT'):
+            for status in ('failure', 'cancelled', 'skipped', ''):
+                self.assertNotEqual(self.gate(**{**values, field: status}), 0)
 
     def test_only_completed_selected_pipeline_or_docs_only_pass(self):
         self.assertEqual(self.gate(), 0)
@@ -259,13 +273,88 @@ class ManualPrTests(unittest.TestCase):
         self.assertEqual(self.calls, ['/repos/test/repository/pulls/42'])
 
 
+class DispatchTests(unittest.TestCase):
+    def test_selection_uses_both_sides_of_renames_and_falls_back_on_incomplete_data(self):
+        with patch.object(DISPATCH, 'github') as api:
+            api.return_value = [{'status': 'renamed', 'filename': 'notes.md', 'previous_filename': 'tools/x.py'}]
+            self.assertEqual(DISPATCH.changed_paths('42', 1), ['notes.md', 'tools/x.py'])
+            self.assertEqual(DISPATCH.changed_paths('42', 2), ['.github/'])
+            self.assertEqual(DISPATCH.changed_paths('42', 3001), ['.github/'])
+            api.return_value = [{'status': 'added', 'filename': 'x.py\nnotes.md'}]
+            self.assertEqual(DISPATCH.changed_paths('42', 1), ['.github/'])
+
+    def test_dispatch_is_bound_to_main_and_api_response_id(self):
+        with patch.object(DISPATCH, 'github', return_value={'workflow_run_id': 88}) as api:
+            self.assertEqual(DISPATCH.dispatch('42', 'a' * 40, '77'), 88)
+            api.assert_called_once_with('actions/workflows/hcu-pr-ci-v036.yml/dispatches', {
+                'ref': 'main', 'inputs': {'pr_number': '42', 'expected_head': 'a' * 40, 'authorization_run': '77'},
+            })
+            api.return_value = {'workflow_run_id': True}
+            with self.assertRaises(ValueError):
+                DISPATCH.dispatch('42', 'a' * 40, '77')
+
+    def test_bot_needs_active_confirmation_for_this_exact_child_and_pr(self):
+        env = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REPOSITORY='test/repository',
+                   GITHUB_REF='refs/heads/main', GITHUB_SHA='b' * 40, GITHUB_ACTOR='github-actions[bot]',
+                   GITHUB_RUN_ID='88', GITHUB_RUN_ATTEMPT='1')
+        event = {'inputs': dict(pr_number='42', expected_head='a' * 40, authorization_run='77')}
+        pull = dict(number=42, state='open', head={'sha': 'a' * 40},
+                    base={'ref': 'main', 'sha': 'b' * 40, 'repo': {'full_name': 'test/repository'}})
+        parent = dict(id=77, event='pull_request_target', path=RESOLVER.WORKFLOW, status='in_progress')
+        job = dict(name='Confirm HCU 88 for PR 42 at ' + 'a' * 40, status='in_progress')
+
+        def github(path):
+            return {'pulls/42': pull, 'actions/runs/77': parent,
+                    'actions/runs/77/jobs?filter=latest&per_page=100': {'jobs': [job]}}[
+                        path.removeprefix('/repos/test/repository/')]
+
+        result = RESOLVER.resolve(event, env, github)
+        self.assertEqual(result['head_sha'], 'a' * 40)
+        self.assertEqual(result['dispatch_authorized'], 'true')
+        self.assertEqual(result['manual_authorized'], '')
+        for obj, changes in [
+            (parent, {'event': 'push'}), (parent, {'status': 'completed'}), (parent, {'path': 'other.yml'}),
+            (env, {'GITHUB_ACTOR': 'someone'}), (env, {'GITHUB_RUN_ATTEMPT': '2'}),
+            (env, {'GITHUB_RUN_ID': '89'}), (env, {'GITHUB_SHA': 'c' * 40}),
+            (job, {'name': job['name'].replace('42', '41')}), (job, {'status': 'completed'}),
+            (event['inputs'], {'candidate_image': 'custom'}), (pull['head'], {'sha': 'd' * 40}),
+        ]:
+            with self.subTest(changes=changes), patch.dict(obj, changes), patch.object(RESOLVER.time, 'sleep'):
+                with self.assertRaises(RESOLVER.AUTH.AuthorizationError):
+                    RESOLVER.resolve(event, env, github)
+
+    def test_confirm_rejects_unrelated_or_incomplete_child_even_when_green(self):
+        run = dict(id=88, event='workflow_dispatch', head_branch='main', head_sha='b' * 40,
+                   path=RESOLVER.WORKFLOW, status='completed', conclusion='success', run_attempt=1)
+        jobs = [dict(name=name, conclusion='success') for name in DISPATCH.REQUIRED]
+        with patch.object(DISPATCH, 'github', side_effect=lambda p: {'jobs': jobs} if '/jobs?' in p else run):
+            DISPATCH.confirm('88', 'b' * 40)
+            for job in jobs:
+                with patch.dict(job, conclusion='skipped'), self.assertRaises(ValueError):
+                    DISPATCH.confirm('88', 'b' * 40)
+            for change in [{'conclusion': 'cancelled'}, {'id': 89}, {'head_sha': 'c' * 40}, {'run_attempt': 2}]:
+                with patch.dict(run, change), self.assertRaises(ValueError):
+                    DISPATCH.confirm('88', 'b' * 40)
+
+
 class WorkflowTargetTests(unittest.TestCase):
     def test_every_submitted_code_checkout_uses_validated_target(self):
         from test_v036_ci_image_policy import job_block
         source = (ROOT / '.github/workflows/hcu-pr-ci-v036.yml').read_text()
-        for name in ['select', 'v036-source-contract', 'v036-device-gfx936', 'v036-device-gfx938']:
+        self.assertEqual(source.count('actions: write'), 1)
+        sender = job_block(source, 'dispatch-device')
+        self.assertIn('actions: write', sender)
+        self.assertIn("needs.authorize-device.outputs.authorized == 'true'", sender)
+        for name in ['select', 'dispatch-device', 'confirm-device']:
+            job = job_block(source, name)
+            self.assertIn('ref: ${{ needs.resolve-target.outputs.trusted_sha }}', job)
+            self.assertNotIn('ref: ${{ needs.resolve-target.outputs.head_sha }}', job)
+            self.assertNotIn('secrets.', job)
+        for name in ['v036-source-contract', 'v036-device-gfx936', 'v036-device-gfx938']:
             with self.subTest(job=name):
                 job = job_block(source, name)
+                self.assertIn("if: github.event_name != 'pull_request_target'", job)
+                self.assertNotIn('actions: write', job)
                 checkout = job.split('uses: actions/checkout@v4', 1)[1].split('\n      - ', 1)[0]
                 self.assertIn('ref: ${{ needs.resolve-target.outputs.head_sha }}', checkout)
                 self.assertNotIn('github.sha', checkout)
