@@ -54,12 +54,11 @@ def _owner(*, scale_loading: bool = False) -> ModuleType:
     def _native_load_weights(model, weights):
         # Mirrors the native flow: the QSA scale remap reads the owner set
         # lazily, then AutoWeightsLoader consumes the renamed weights.
-        pytest.importorskip("vllm.models.qwen4_exp.amd.model")
+        native = pytest.importorskip(disable_qsa.TARGET_MODULE, reason="Qwen4Exp backend unavailable")
         from vllm.model_executor.models.utils import AutoWeightsLoader
-        from vllm.models.qwen4_exp.amd.model import _remap_qsa_cache_scale_name
 
         remapped = (
-            (_remap_qsa_cache_scale_name(name, model._qsa_layer_ids), weight)
+            (native._remap_qsa_cache_scale_name(name, model._qsa_layer_ids), weight)
             for name, weight in weights
         )
         loader = AutoWeightsLoader(
