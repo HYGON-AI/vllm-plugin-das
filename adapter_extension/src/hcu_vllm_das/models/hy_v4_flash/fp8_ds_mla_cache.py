@@ -46,7 +46,10 @@ def _scatter_656(Scratch, Slots, Cache,
     tl.store(Cache + offset + col, byte, valid & (col < 656))
 
 
-def write_fp8_ds_mla_cache(k_nope, k_rope, cache, slots, *, eps=1e-6):
+def write_fp8_ds_mla_cache(
+    k_nope, k_rope, cache, slots, *, eps=1e-6,
+    pcp_num_decode_tokens=None, pcp_shard_decode_requests=False,
+):
     """Write FN512 + four FP32 scales + BF16 RoPE64 to original paged KV.
 
     The first len(slots) input rows are consumed; a longer source prefix is valid.
@@ -56,7 +59,10 @@ def write_fp8_ds_mla_cache(k_nope, k_rope, cache, slots, *, eps=1e-6):
     Positive slots outside allocated capacity are also masked to prevent OOB.
     Errors from the real native writer propagate; no silent fallback exists.
     """
-    n = _validate_inputs(k_nope, k_rope, cache, slots)
+    # Scale groups are row-local. PCP can encode each owner's rows once
+    # and gather the final bytes without changing any rounding or slot order.
+    local_slots = slots if pcp_num_decode_tokens is None else slots[:k_nope.shape[0]]
+    n = _validate_inputs(k_nope, k_rope, cache, local_slots)
     if n == 0:
         return
     if eps <= 0:
@@ -67,9 +73,21 @@ def write_fp8_ds_mla_cache(k_nope, k_rope, cache, slots, *, eps=1e-6):
             or not callable(fused_quantize_and_store_mla_kv_cache)):
         raise RuntimeError('Public LightOp 656B FP8 MLA writer is unavailable')
     scratch = torch.empty((n, 1, 656), dtype=torch.uint8, device=k_nope.device)
-    local_slots = torch.arange(n, dtype=torch.int64, device=k_nope.device)
+    scratch_slots = torch.arange(n, dtype=torch.int64, device=k_nope.device)
     fused_quantize_and_store_mla_kv_cache(
-        k_nope[:n], k_rope[:n], scratch, local_slots, 'fp8_e4m3', eps)
+        k_nope[:n], k_rope[:n], scratch, scratch_slots, 'fp8_e4m3', eps)
+    if pcp_num_decode_tokens is not None:
+        from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+
+        # Core handles replicated decodes, sharded decodes and padded slots
+        # in the same order as the two original BF16 input gathers.
+        scratch, slots = maybe_gather_indexer_k(
+            scratch, slots, pcp_num_decode_tokens, use_pcp=True,
+            pcp_shard_decode_requests=pcp_shard_decode_requests,
+        )
+        n = slots.shape[0]
+        if not n:
+            return
     _scatter_656[(n,)](
         scratch, slots, cache, cache.shape[1], cache.stride(0), cache.stride(1),
         cache.shape[0] * cache.shape[1], 1024, num_warps=4)
