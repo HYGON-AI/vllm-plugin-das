@@ -114,6 +114,31 @@ def test_gfx936_pure_prompt_high_pages(monkeypatch, batch, blocks, tokens, route
         packed.clear()
         torch.testing.assert_close(output, reference, atol=0, rtol=0)
 
+        if batch != 2 or blocks <= 32768:
+            continue
+        # Keep the first prompt and both KV histories unchanged. The last
+        # queries of the second full causal prefill are a low-page oracle for
+        # single-token and speculative decode, independent of the PA fallback.
+        assert table[0, 0].item() * storage.stride(0) * storage.element_size() >= 2**31
+        for tail in (1, 3):
+            q = torch.cat((query[:tokens], query[-tail:]))
+            mixed = SimpleNamespace(**vars(meta))
+            mixed.num_actual_tokens = len(q)
+            mixed.query_start_loc_cpu = torch.tensor([0, tokens, len(q)], dtype=torch.int32)
+            mixed.query_start_loc = mixed.query_start_loc_cpu.cuda()
+            # num_decodes counts only leading decodes. This one is last.
+            builder = Builder()
+            builder.vllm_config = SimpleNamespace(speculative_config=object() if tail > 1 else None)
+            mixed = builder.build(0, mixed)
+            result = impl.forward(layer, q, q, q, cache, mixed, torch.full_like(q, float("nan")))
+            assert routes == ["stride_aware"] and not packed, (split, tail, routes)
+            routes.clear()
+            expected = torch.cat((reference[:tokens], reference[-tail:]))
+            # The very first causal query sees just one V, without rounding
+            # differences between the varlen and unified attention kernels.
+            torch.testing.assert_close(result[0], expected[0], atol=0, rtol=0)
+            torch.testing.assert_close(result.float(), expected.float(), atol=0.003, rtol=0.04)
+
 
 @pytest.mark.hcu
 @torch.inference_mode()

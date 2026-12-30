@@ -10,14 +10,17 @@ import sys
 
 
 def test_gemma_review_cpu_suite_in_fresh_process():
-    env = dict(os.environ, VLLM_PLUGINS='__disabled__', HIP_VISIBLE_DEVICES='-1',
-               CUDA_VISIBLE_DEVICES='-1', ROCR_VISIBLE_DEVICES='-1')
-    child = subprocess.run([sys.executable, '-B', __file__, '--run-cpu-suite'],
-                           env=env, text=True, capture_output=True, timeout=90)
-    assert child.returncode == 0, child.stdout + child.stderr
-    assert 'CPU_GEMMA_REVIEW_PASSED' in child.stdout
-    print(child.stdout)
-    print(child.stderr)
+    child = subprocess.run(
+        [sys.executable, '-B', __file__, '--run-cpu-suite'],
+        env=dict(os.environ, VLLM_PLUGINS='__disabled__', HIP_VISIBLE_DEVICES='-1',
+                 CUDA_VISIBLE_DEVICES='-1', ROCR_VISIBLE_DEVICES='-1'),
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90,
+    )
+    # Keep raw subprocess output out of pytest diagnostics, including --showlocals.
+    status = child.returncode
+    completed = b'CPU_GEMMA_REVIEW_PASSED ' in child.stdout
+    del child
+    assert status == 0 and completed, 'Run this file with --run-cpu-suite locally for details'
 
 
 def _run_cpu_suite():

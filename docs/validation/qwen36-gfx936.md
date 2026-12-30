@@ -15,6 +15,15 @@ policy, model hooks or kernel packages. The custom-op master switch is
 | Gemma RMSNorm | The compiled path preserves the residual updates. INT8 reuse requires the configured quantization path and an eligible projection. Eager inference requantizes the current BF16 input. |
 | PA512 decode | `VLLM_HCU_QWEN_PA_DECODE=1` requires a separate FlashAttention extension and `VLLM_HCU_QWEN_PA_DECODE_MANIFEST`. Only the qualified `forward_precise_bf16_residual` entry can run. Missing or mismatched proof retains the original attention implementation. |
 
+## Packaged Triton assets
+
+The wheel includes the gfx936 code objects and CPython launchers as individual
+ELF files. `vllm_hcu/gfx936_fusions/assets/manifest.json` lists their SHA-256
+digests, shared compiler defaults and per-kernel metadata. Identical code
+objects share a file. The loader verifies the files locally before updating
+Triton's cache. A missing or damaged asset disables the packaged fusions
+before any callbacks are installed.
+
 ## Device checks
 
 Run each group in a fresh process. The Gemma checks require the compiled

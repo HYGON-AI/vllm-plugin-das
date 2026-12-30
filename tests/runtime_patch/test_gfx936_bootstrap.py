@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Process-level contracts shared by standalone and combined fusion packages."""
 
+import base64
 import hashlib
-import io
+import json
 import os
+import shutil
 import sys
-import tarfile
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from importlib.machinery import ModuleSpec
 from pathlib import Path
 from types import ModuleType
@@ -16,6 +16,8 @@ import pytest
 
 import vllm_hcu
 from vllm_hcu.patch import import_coordinator, runtime_state
+
+_LAUNCHER = "__triton_launcher.cpython-312-x86_64-linux-gnu.so"
 
 
 @pytest.mark.parametrize(("master", "feature"), [("0", "1"), ("1", "0")])
@@ -28,7 +30,7 @@ def test_disabled_fusions_do_not_import_package(monkeypatch, master, feature):
     vllm_hcu._apply_platform_preserving_role()
 
 
-def test_register_installed_features_once(monkeypatch, tmp_path, caplog):
+def test_register_installed_features_once(monkeypatch, tmp_path):
     from vllm_hcu import gfx936_fusions as gfx
     from vllm_hcu.gfx936_fusions import aot
 
@@ -54,7 +56,7 @@ def test_register_installed_features_once(monkeypatch, tmp_path, caplog):
     stub("vllm.model_executor.models.qwen3_5").Qwen3_5MoeForConditionalGeneration = Model
     stub("vllm_hcu.v1.attention.backends.flash_attn")
     stub("aiter.fused_moe_c")
-    # Exercise the real loader and shipped archives without a compiler/device.
+    # Exercise the real loader and shipped manifest without a compiler/device.
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(aot, "_binaries", {})
     monkeypatch.setattr(os, "confstr", lambda name: "glibc 2.34", raising=False)
@@ -76,24 +78,25 @@ def test_register_installed_features_once(monkeypatch, tmp_path, caplog):
     try:
         vllm_hcu._apply_platform_preserving_role()
         vllm_hcu._apply_platform_preserving_role()
-        if not hasattr(tarfile, "data_filter"):
-            assert registry.get("gfx936_fusions.bootstrap").status is runtime_state.PatchStatus.SKIPPED
-            assert caplog.text.count("Skipping gfx936 fusions") == 1
-            assert not coordinator.registrations() and not calls
-            assert not aot._binaries and not list(tmp_path.iterdir())
-            return
         Model()
         Model()
         assert sorted(calls) == sorted(expected)
         assert registry.get("gfx936_fusions.bootstrap").status is runtime_state.PatchStatus.APPLIED
-        assert aot._binaries
-        for archive in aot._ASSETS.glob("gfx936-*.tar.gz"):
-            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-            kernels = tmp_path / f".gfx936-fusions-{digest}" / "kernels"
-            assert kernels.is_dir()
-            for folder in kernels.iterdir():
-                assert aot._binaries[folder.name] == folder
-                assert list(folder.glob("*.hsaco")) and list(folder.glob("*.json"))
+        path = aot._ASSETS / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        release = tmp_path / f".gfx936-fusions-{hashlib.sha256(path.read_bytes()).hexdigest()}"
+        assert len(aot._binaries) == len(manifest["kernels"]) == 98
+        for kernel in manifest["kernels"]:
+            metadata = {**manifest["defaults"], **kernel["metadata"]}
+            key = base64.b32encode(bytes.fromhex(metadata["hash"])).decode().rstrip("=")
+            folder = release / key
+            assert aot._binaries[key] == folder
+            name = metadata["name"]
+            assert json.loads((folder / f"{name}.json").read_bytes()) == metadata
+            assert hashlib.sha256((folder / f"{name}.hsaco").read_bytes()).hexdigest() == kernel["sha256"]
+        assert len(manifest["launchers"]) == 10
+        for key, digest in manifest["launchers"].items():
+            assert hashlib.sha256((tmp_path / key / _LAUNCHER).read_bytes()).hexdigest() == digest
         assert len([r for r in registry.snapshot() if "model_fusions" in r.patch_id]) == 1
     finally:
         coordinator.uninstall()
@@ -121,66 +124,111 @@ def test_file_fingerprint_and_model_guard(tmp_path):
         policy.verify([module])
 
 
-@pytest.mark.parametrize("missing", ["data_filter", "keyword"])
-def test_unsupported_tarfile_skips_before_registration(monkeypatch, tmp_path, caplog, missing):
+@pytest.fixture
+def package(monkeypatch, tmp_path):
+    from vllm_hcu.gfx936_fusions import aot
+
+    # A minimal copy keeps damage local and tests the actual shipped metadata.
+    manifest = json.loads((aot._ASSETS / "manifest.json").read_bytes())
+    kernel = manifest["kernels"][0]
+    key, launcher = next(iter(manifest["launchers"].items()))
+    root = tmp_path / "assets"
+    for path in (Path("kernels") / f"{kernel['sha256']}.hsaco",
+                 Path("launchers") / f"{launcher}.so"):
+        (root / path).parent.mkdir(parents=True)
+        shutil.copyfile(aot._ASSETS / path, root / path)
+    manifest.update(kernels=[kernel], launchers={key: launcher})
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(aot, "_ASSETS", root)
+    return manifest
+
+
+@pytest.mark.parametrize("group", ["manifest", "kernels", "launchers"])
+@pytest.mark.parametrize("missing", [True, False])
+def test_invalid_package_skips_before_publication(monkeypatch, tmp_path, package, group, missing):
     from vllm_hcu import gfx936_fusions as gfx
     from vllm_hcu.gfx936_fusions import aot
 
     registry = runtime_state.PatchRegistry()
     monkeypatch.setattr(runtime_state, "PATCH_REGISTRY", registry)
     monkeypatch.setattr(gfx, "_register_callbacks", lambda: pytest.fail("registered callbacks"))
-    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
-    if missing == "data_filter":
-        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    monkeypatch.setattr(aot, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(aot, "_binaries", {})
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+    path = (aot._ASSETS / "manifest.json" if group == "manifest"
+            else next((aot._ASSETS / group).iterdir()))
+    if missing:
+        path.unlink()
     else:
-        monkeypatch.setattr(tarfile, "data_filter", lambda *args: None, raising=False)
-        monkeypatch.setattr(tarfile.TarFile, "extractall", lambda self, path: pytest.fail("unsafe"))
-    gfx.activate()
+        path.write_bytes(b"\x7fELFcorrupt")
     gfx.activate()
     assert registry.get("gfx936_fusions.bootstrap").status is runtime_state.PatchStatus.SKIPPED
-    assert caplog.text.count("Skipping gfx936 fusions") == 1
-    assert not (tmp_path / "cache").exists()
-    with pytest.raises(aot.BinaryUnavailable, match="data filter"):
-        aot._unpack(next(aot._ASSETS.glob("gfx936-*.tar.gz")), tmp_path)
+    assert not aot._binaries and "TRITON_CACHE_DIR" not in os.environ
+    assert not list((tmp_path / "vllm-hcu").rglob("*.hsaco"))
 
 
-def test_concurrent_cold_unpack_and_warm_reuse(monkeypatch, tmp_path):
+@pytest.mark.parametrize("field", ["name", "hash", "sha256", "launcher", "duplicate", "empty"])
+def test_install_rejects_invalid_manifest(tmp_path, package, field):
     from vllm_hcu.gfx936_fusions import aot
 
-    if not aot.supports_safe_extraction():
-        pytest.skip("Requires tarfile's data filter")
-    extractions = []
-    extract = tarfile.TarFile.extractall
+    kernel, = package["kernels"]
+    if field == "launcher":
+        package["launchers"] = {"../outside": next(iter(package["launchers"].values()))}
+    elif field == "duplicate":
+        package["kernels"].append(kernel)
+    elif field == "empty":
+        package["kernels"].clear()
+    elif field == "sha256":
+        kernel[field] = "../outside"
+    else:
+        kernel["metadata"][field] = "../../../outside"
+    (aot._ASSETS / "manifest.json").write_text(json.dumps(package))
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    with pytest.raises(aot.BinaryUnavailable):
+        aot._install_assets(cache)
+    assert not list(tmp_path.glob("outside*"))
+    assert not list(cache.rglob("*.hsaco"))
 
-    def counted(source, path, *, filter):
-        extractions.append(filter)
-        return extract(source, path, filter=filter)
 
-    monkeypatch.setattr(tarfile.TarFile, "extractall", counted)
-    for archive in aot._ASSETS.glob("gfx936-*.tar.gz"):
-        extractions.clear()
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            paths = list(pool.map(partial(aot._unpack, archive), [tmp_path] * 4))
-        assert paths == [aot._unpack(archive, tmp_path)] * 4
-        assert extractions == ["data"]
-        assert list(paths[0].glob("*/*.hsaco"))
-        assert list(tmp_path.glob("*/*.so"))
-
-
-def test_unpack_rejects_escaping_member(tmp_path):
+@pytest.mark.parametrize("kind", ["kernel_dir", "launcher_dir", "binary"])
+def test_install_rejects_cache_symlinks(tmp_path, package, kind):
     from vllm_hcu.gfx936_fusions import aot
 
-    if not aot.supports_safe_extraction():
-        pytest.skip("Requires tarfile's data filter")
-    archive = tmp_path / "bad.tar"
-    with tarfile.open(archive, "w") as f:
-        member = tarfile.TarInfo("../../outside")
-        member.size = 1
-        f.addfile(member, io.BytesIO(b"x"))
-    with pytest.raises(tarfile.FilterError):
-        aot._unpack(archive, tmp_path)
-    assert not (tmp_path / "outside").exists()
-    assert not list(tmp_path.glob(".gfx936-*/kernels"))
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    folder, = aot._install_assets(cache).values()
+    binary = next(folder.glob("*.hsaco"))
+    target = {"kernel_dir": folder, "launcher_dir": cache / next(iter(package["launchers"])),
+              "binary": binary}[kind]
+    outside = tmp_path / "outside"
+    target.rename(outside)
+    try:
+        target.symlink_to(outside, target_is_directory=outside.is_dir())
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Creating symlinks requires Windows developer mode or a privilege")
+        raise
+    with pytest.raises((aot.BinaryUnavailable, OSError)):
+        aot._install_assets(cache)
+
+
+def test_concurrent_cold_install_and_warm_reuse(monkeypatch, tmp_path):
+    from vllm_hcu.gfx936_fusions import aot
+
+    writes = []
+    replace = os.replace
+
+    def counted(source, target):
+        writes.append(target)
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", counted)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        paths = list(pool.map(aot._install_assets, [tmp_path] * 4))
+    assert paths == [aot._install_assets(tmp_path)] * 4
+    assert len(writes) == len(set(writes)) == 2 * len(paths[0]) + 10
 
 
 @pytest.mark.parametrize("failure", ["missing", "mismatch", "cache"])
@@ -191,7 +239,6 @@ def test_unavailable_runtime_skips_once_before_callbacks(monkeypatch, tmp_path, 
     registry = runtime_state.PatchRegistry()
     monkeypatch.setattr(runtime_state, "PATCH_REGISTRY", registry)
     monkeypatch.setattr(gfx, "_register_callbacks", lambda: pytest.fail("registered callbacks"))
-    monkeypatch.setattr(aot, "supports_safe_extraction", lambda: True)
     cache = tmp_path / "cache"
     monkeypatch.setenv("TRITON_CACHE_DIR", str(cache))
     if failure == "cache":
@@ -214,8 +261,6 @@ def test_unavailable_runtime_skips_once_before_callbacks(monkeypatch, tmp_path, 
 def test_warm_cache_repairs_only_packaged_keys(monkeypatch, tmp_path):
     from vllm_hcu.gfx936_fusions import aot
 
-    if not aot.supports_safe_extraction():
-        pytest.skip("Requires tarfile's data filter")
     monkeypatch.setattr(os, "confstr", lambda name: "glibc 2.34", raising=False)
     monkeypatch.setattr(aot, "version", lambda package: aot._TRITON_VERSION)
     monkeypatch.setattr(aot, "_binaries", {})
@@ -223,14 +268,11 @@ def test_warm_cache_repairs_only_packaged_keys(monkeypatch, tmp_path):
     aot.install()
     expected = aot._binaries.copy()
     folder = next(iter(expected.values()))
-    (folder.parent / "unrelated").mkdir()
+    unrelated = folder.parent / "unrelated"
+    unrelated.write_bytes(b"keep")
     binary = next(folder.glob("*.hsaco"))
     metadata = binary.with_suffix(".json")
-    archive = next(a for a in aot._ASSETS.glob("gfx936-*.tar.gz")
-                   if aot.sha256_file(a) in folder.parent.parent.name)
-    with tarfile.open(archive) as source:
-        name = next(n for n in source.getnames() if n.endswith(".so"))
-        launcher = tmp_path / Path(name).relative_to("launchers")
+    launcher = next(tmp_path.glob(f"*/{_LAUNCHER}"))
     files = {p: p.read_bytes() for p in (binary, metadata, launcher)}
     for path in files:
         path.unlink()
@@ -241,8 +283,9 @@ def test_warm_cache_repairs_only_packaged_keys(monkeypatch, tmp_path):
     launcher.write_bytes(bytes(len(files[launcher])))
     metadata.unlink()
     with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(partial(aot._unpack, archive), [tmp_path] * 4))
+        assert list(pool.map(aot._install_assets, [tmp_path] * 4)) == [expected] * 4
     assert all(path.read_bytes() == data for path, data in files.items())
+    assert unrelated.read_bytes() == b"keep"
 
 
 @pytest.mark.parametrize("failure", ["directory", "marker", "stream"])
@@ -295,7 +338,6 @@ def test_incompatible_launcher_skips_before_cache_or_registration(
 
     registry = runtime_state.PatchRegistry()
     monkeypatch.setattr(runtime_state, "PATCH_REGISTRY", registry)
-    monkeypatch.setattr(aot, "supports_safe_extraction", lambda: True)
     monkeypatch.setattr(aot, "version", lambda name: aot._TRITON_VERSION)
 
     def confstr(name):
@@ -316,7 +358,7 @@ def test_incompatible_launcher_skips_before_cache_or_registration(
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("failure", ["mkdir", "unpack", "callbacks", None])
+@pytest.mark.parametrize("failure", ["mkdir", "assets", "callbacks", None])
 @pytest.mark.parametrize("setting", [None, "", "custom"])
 def test_cache_publication(monkeypatch, tmp_path, failure, setting):
     from vllm_hcu import gfx936_fusions as gfx
@@ -341,19 +383,19 @@ def test_cache_publication(monkeypatch, tmp_path, failure, setting):
         cache.parent.mkdir(exist_ok=True)
         cache.touch()
 
-    def unpack(archive, folder, *, index):
+    def install_assets(folder):
         assert os.environ.get("TRITON_CACHE_DIR") == setting
         assert folder == cache.resolve()
-        index["sample"] = folder
-        if failure == "unpack":
+        if failure == "assets":
             raise OSError("full disk")
+        return {"sample": folder}
 
     def register():
         assert os.environ["TRITON_CACHE_DIR"] == str(cache)
         if failure == "callbacks":
             raise RuntimeError("callback failed")
 
-    monkeypatch.setattr(aot, "_unpack", unpack)
+    monkeypatch.setattr(aot, "_install_assets", install_assets)
     monkeypatch.setattr(gfx, "_register_callbacks", register)
     if failure == "callbacks":
         with pytest.raises(RuntimeError, match="callback failed"):
@@ -364,7 +406,7 @@ def test_cache_publication(monkeypatch, tmp_path, failure, setting):
         expected = runtime_state.PatchStatus.SKIPPED if failure else runtime_state.PatchStatus.APPLIED
     assert registry.get("gfx936_fusions.bootstrap").status is expected
     assert os.environ.get("TRITON_CACHE_DIR") == (setting if failure else str(cache))
-    if failure in ("mkdir", "unpack"):
+    if failure in ("mkdir", "assets"):
         assert not aot._binaries
 
 

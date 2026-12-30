@@ -3,18 +3,19 @@
 
 from __future__ import annotations
 
+import base64
 import fcntl
+import hashlib
 from importlib.metadata import PackageNotFoundError, version
-import inspect
+import json
 import os
 from pathlib import Path
-import tarfile
+import re
 import tempfile
-
-from ._hash import sha256_file
 
 
 _ASSETS = Path(__file__).resolve().with_name("assets")
+_LAUNCHER = "__triton_launcher.cpython-312-x86_64-linux-gnu.so"
 _TRITON_VERSION = "3.6.0+dtk2610.torch2110.2611131915.g5b2482"
 _binaries: dict[str, Path] = {}
 
@@ -26,7 +27,7 @@ class BinaryUnavailable(RuntimeError):
 def binary_kernel(source_key):
     """Bind a host argument declaration to its existing Triton cache identity."""
     def bind(declaration):
-        # Bootstrap only validates the distribution and unpacks files. Loading
+        # Bootstrap only validates and installs packaged files. Loading
         # the compiler here keeps its native dependencies out of plugin discovery.
         from ._triton import _BinaryKernel
 
@@ -35,19 +36,6 @@ def binary_kernel(source_key):
         return kernel
 
     return bind
-
-
-def supports_safe_extraction() -> bool:
-    # Security fixes are backported independently of the Python minor version.
-    if not callable(getattr(tarfile, "data_filter", None)):
-        return False
-    try:
-        param = inspect.signature(tarfile.TarFile.extractall).parameters.get("filter")
-    except (TypeError, ValueError):
-        return False
-    return param is not None and param.kind in (
-        inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD
-    )
 
 
 def _launcher_glibc() -> tuple[int, int] | None:
@@ -66,8 +54,6 @@ def _launcher_glibc() -> tuple[int, int] | None:
 
 
 def unavailable_reason() -> str | None:
-    if not supports_safe_extraction():
-        return "upgrade Python to a build with tarfile's data filter"
     try:
         installed = version("triton")
     except PackageNotFoundError:
@@ -81,65 +67,61 @@ def unavailable_reason() -> str | None:
     return None
 
 
-def _matches_asset(source: tarfile.TarFile, member: tarfile.TarInfo, target: Path) -> bool:
-    if target.is_symlink() or not target.is_file():
-        return False
+def _asset(group: str, digest: str, suffix: str) -> bytes:
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise BinaryUnavailable("Invalid gfx936 asset digest")
+    path = _ASSETS / group / f"{digest}{suffix}"
+    data = path.read_bytes()
+    if not data.startswith(b"\x7fELF") or hashlib.sha256(data).hexdigest() != digest:
+        raise BinaryUnavailable(f"Invalid gfx936 binary: {path.name}")
+    return data
+
+
+def _install_assets(cache: Path) -> dict[str, Path]:
+    """Validate packaged ELF objects before publishing any Triton cache entries."""
+    raw = (_ASSETS / "manifest.json").read_bytes()
+    release = cache / f".gfx936-fusions-{hashlib.sha256(raw).hexdigest()}"
+    index = {}
+    files = {}
     try:
-        with target.open("rb") as cached, source.extractfile(member) as packaged:
-            while chunk := packaged.read(64 * 1024):
-                if cached.read(len(chunk)) != chunk:
-                    return False
-            return not cached.read(1)
-    except FileNotFoundError:
-        return False
+        manifest = json.loads(raw)
+        for entry in manifest["kernels"]:
+            metadata = {**manifest["defaults"], **entry["metadata"]}
+            name, digest = metadata["name"], metadata["hash"]
+            if not re.fullmatch(r"_[a-z0-9_]+", name) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise BinaryUnavailable("Invalid gfx936 kernel metadata")
+            # Triton spells the same compilation digest in hex in the JSON
+            # and unpadded base32 in its cache directory.
+            key = base64.b32encode(bytes.fromhex(digest)).decode("ascii").rstrip("=")
+            if key in index:
+                raise BinaryUnavailable(f"Duplicate gfx936 binary cache key {key}")
+            folder = index[key] = release / key
+            files[folder / f"{name}.hsaco"] = _asset("kernels", entry["sha256"], ".hsaco")
+            files[folder / f"{name}.json"] = json.dumps(metadata).encode()
+        for key, digest in manifest["launchers"].items():
+            if not re.fullmatch(r"[A-Z2-7]{52}", key):
+                raise BinaryUnavailable("Invalid gfx936 launcher cache key")
+            files[cache / key / _LAUNCHER] = _asset("launchers", digest, ".so")
+        if not index or not manifest["launchers"]:
+            raise BinaryUnavailable("Incomplete gfx936 manifest")
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise BinaryUnavailable("Malformed gfx936 manifest") from error
 
-
-def _unpack(archive: Path, cache: Path, *, index: dict[str, Path] | None = None) -> Path:
-    if not supports_safe_extraction():
-        raise BinaryUnavailable("gfx936 archives require tarfile's data filter")
-    cache = cache.resolve()
-    release_dir = cache / f".gfx936-fusions-{sha256_file(archive)}"
-    kernels = release_dir / "kernels"
-    with release_dir.with_suffix(".lock").open("a") as lock:
+    # These files are also read by Triton outside the lock. Replace corrupt
+    # or missing entries atomically and never follow links into another cache.
+    with (cache / ".gfx936-fusions.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        # The archive is the manifest. Never infer a valid key from a cache
-        # directory alone, including when a previous process was interrupted.
-        with tarfile.open(archive) as source:
-            repairs = {}
-            binaries, metadata = set(), set()
-            for member in source:
-                if member.isdir():
+        with tempfile.TemporaryDirectory(dir=cache) as temporary:
+            for path, data in files.items():
+                if path.parent.resolve() != path.parent or path.is_symlink():
+                    raise BinaryUnavailable(f"Unexpected symlink in gfx936 cache: {path}")
+                if path.is_file() and path.read_bytes() == data:
                     continue
-                path = Path(member.name)
-                if (not member.isfile() or path.is_absolute() or ".." in path.parts
-                        or len(path.parts) != 3):
-                    raise tarfile.FilterError(f"Invalid gfx936 archive member: {member.name}")
-                group, key, name = path.parts
-                if group == "kernels" and path.suffix in (".json", ".hsaco"):
-                    (metadata if path.suffix == ".json" else binaries).add((key, path.stem))
-                    target = kernels / key / name
-                elif group == "launchers" and path.suffix == ".so":
-                    target = cache / key / name
-                else:
-                    raise tarfile.FilterError(f"Unexpected gfx936 asset: {member.name}")
-                if target.parent.resolve() != target.parent:
-                    raise BinaryUnavailable(f"Unexpected symlink in gfx936 cache: {target.parent}")
-                if not _matches_asset(source, member, target):
-                    repairs[path] = target
-            if not binaries or binaries != metadata:
-                raise BinaryUnavailable(f"Incomplete gfx936 archive: {archive.name}")
-            if repairs:
-                with tempfile.TemporaryDirectory(dir=cache) as temporary:
-                    source.extractall(temporary, filter="data")
-                    for path, target in repairs.items():
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        os.replace(Path(temporary) / path, target)
-        if index is not None:
-            for key, _ in binaries:
-                if key in index:
-                    raise RuntimeError(f"Duplicate gfx936 binary cache key {key}")
-                index[key] = kernels / key
-    return kernels
+                path.parent.mkdir(parents=True, exist_ok=True)
+                staged = Path(temporary) / path.name
+                staged.write_bytes(data)
+                os.replace(staged, path)
+    return index
 
 
 def install() -> str | None:
@@ -157,13 +139,9 @@ def install() -> str | None:
         cache = Path(configured).resolve()
     cache.mkdir(parents=True, exist_ok=True)
 
-    binaries = {}
-    for archive in sorted(_ASSETS.glob("gfx936-*.tar.gz")):
-        _unpack(archive, cache, index=binaries)
-    if not binaries:
-        raise BinaryUnavailable("The gfx936 fusion packages are missing")
-    # Triton sees the default only after every archive is ready. Never
-    # redirect unrelated kernels to a failed or partially unpacked cache.
+    binaries = _install_assets(cache)
+    # Triton sees the default only after all assets are ready. Never
+    # redirect unrelated kernels to a failed or partially installed cache.
     published = None
     if not configured and os.environ.get("TRITON_CACHE_DIR") == configured:
         published = str(cache)

@@ -300,11 +300,15 @@ with pytest.MonkeyPatch.context() as patch:
     else:
         raise SystemExit('Missing explicit identity rejection')
 """
-    result = subprocess.run([sys.executable, optimization, "-B", "-c", program,
-                             str(Path(__file__).resolve()), str(manifest)],
-                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "explicit_identity_rejection" in result.stdout
+    result = subprocess.run(
+        [sys.executable, optimization, "-B", "-c", program, str(Path(__file__).resolve()), str(manifest)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90,
+    )
+    # Preserve the success marker without exposing child logs in a failure report.
+    status = result.returncode
+    rejected = b"explicit_identity_rejection " in result.stdout
+    del result
+    assert status == 0 and rejected, f"PA identity rejection check failed under {optimization}"
 
 
 def _inputs(lengths=(7, 10), output_rank=4, output=True):
