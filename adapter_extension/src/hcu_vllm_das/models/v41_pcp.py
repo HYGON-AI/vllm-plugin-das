@@ -17,8 +17,7 @@ from contextvars import ContextVar
 from types import FunctionType
 
 from vllm.models.deepseek_v4.amd import model as native_v4
-from vllm.models.deepseek_v41.amd import model as native
-from vllm.models.deepseek_v41.amd import vl_model as native_vl
+from vllm.models.deepseek_v41.amd import model as native, vl_model as native_vl
 from .. import static_eplb_runtime as static_eplb
 from ..v41_pcp import attention_class, pcp_mode_for_config, validate_config, validate_layer_split_policy
 from ..v41_engram import HcuV41PcpEngram
