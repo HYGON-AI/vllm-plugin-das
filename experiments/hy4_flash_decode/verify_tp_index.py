@@ -158,7 +158,7 @@ def run(args):
         raw[:, 8192:8448].view(torch.float32).uniform_(0.0001, 0.01)
         for width, context in [(65536, 103680), (81920, 306688)]:
             for rows in args.rows:
-                if rows * width > 13421772 or rows % 6:
+                if rows * width > 134217728 or rows % 6:
                     continue
                 table = torch.randint(
                     0, 1536, (rows // 6, width // 64), device=dev, dtype=torch.int32
@@ -188,7 +188,7 @@ if __name__ == "__main__":
         "--rows",
         type=int,
         nargs="+",
-        choices=range(6, 193, 6),
+        choices=range(6, 385, 6),
         default=[6, 12, 24, 48, 96, 192],
     )
     p.add_argument(

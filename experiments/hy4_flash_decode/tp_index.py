@@ -3,7 +3,7 @@
 
 
 def chunks(m):
-    if type(m) is not int or m < 6 or m > 192 or m % 6:
+    if type(m) is not int or m < 6 or m > 384 or m % 6:
         return ()
     return tuple(slice(i, min(i + 96, m)) for i in range(0, m, 96))
 

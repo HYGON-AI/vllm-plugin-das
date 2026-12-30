@@ -15,7 +15,9 @@ PIN_MODEL = "08696661d86c04f0f8f193aab7b924aa44499ad28bd68bfb36b7552f9d161bdb"
 PIN_CAND = "7fea32f85b5ae273968c59f6dc58a210494a34fbd5c8119423425dfb93e5e9b6"
 
 
-def select(rows, allowed=(6, 12, 18, 24, 30, 36, 42, 48)):
+def select(rows, allowed=(6, 12, 18, 24, 30, 36, 42, 48), *, max_rows=128):
+    if max_rows not in (128, 384):
+        raise ValueError("Unqualified row limit")
     fastest = {}
     for r in rows:
         op, m = r["op"], r["m"]
@@ -26,7 +28,8 @@ def select(rows, allowed=(6, 12, 18, 24, 30, 36, 42, 48)):
             or op not in SHAPES
             or (r["n"], r["k"]) != SHAPES[op]
             or m not in allowed
-            or not 1 <= m <= 128
+            or type(m) is not int
+            or not 1 <= m <= max_rows
             or r["layout"] not in ("NN", "TN")
             or type(r["solution"]) is not int
             or r["solution"] <= 0

@@ -11,9 +11,9 @@ from trace_trial import profile_args
 
 class IndexTest(unittest.TestCase):
     def test_supported_rows(self):
-        for bad in [None, True, 0, -6, 1, 4, 5, 52, 96.0, 192.0, 198]:
+        for bad in [None, True, 0, -6, 1, 4, 5, 52, 96.0, 192.0, 388, 390]:
             self.assertFalse(chunks(bad))
-        for m in range(6, 193, 6):
+        for m in range(6, 385, 6):
             rows = chunks(m)
             self.assertEqual(len(rows), (m + 95) // 96)
             self.assertEqual(

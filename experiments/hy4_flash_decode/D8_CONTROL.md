@@ -153,3 +153,25 @@ bash gonw304.sh check_new --tp 4 --dp 1 --devices 0,1,2,3 --port 34180 --budget 
 ```bash
 python3 -B "$TOOLS/pressure_pair.py" --trials "$A/trial.json" "$B/trial.json" --kit "$KIT" --datasets "$DATASETS" --out pair_check --tiers 32 64 --repeat 2 --bucket 256k
 ```
+
+## TP4 大并发 GEMM 与 EP8 预处理对照
+
+TP4 使用五个草稿，每条在途请求最多对应六行验证输入。C32 常见 192 行，C64 常见 384 行。实测以图捕获记录为准。下列步骤复用本地提供的 tune80 试验输入、q16w304 和 nw304 目录，目录结构与上节相同。待测版本使用不同目录，服务仍可切回原计划。基准使用真实本地检查点中的 41 层权重和合成激活。每组方案必须通过 164 次逐位校验，并且重放加速至少 5%。没有通过检查的形状沿用原实现。
+
+```bash
+ROOT=$(dirname "$PWD")
+python3 -B "$TOOLS/tp_wide_gemm.py" "$ROOT"
+python3 -B "$TOOLS/tp_wide_gemm.py" "$ROOT" --build
+(
+  cd "$ROOT/tune384"
+  for m in 144 168 192 216 240 264 288 312 336 360 384
+  do
+    HIP_VISIBLE_DEVICES=0 python3 -Bu local_sweep.py "$m" >"ret$m.log" 2>&1 || exit 1
+  done
+)
+mkdir "$ROOT/verifyHx30"
+HIP_VISIBLE_DEVICES=0 PYTHONPATH="$PWD/q16w304:$TOOLS" python3 -B "$TOOLS/verify_tp_index.py" "$ROOT/verifyHx30/result.json" --rows 198 240 288 384
+python3 -B "$TOOLS/stage_tp_large.py" nw304
+```
+
+8 卡 EP8 另有一个独立的预处理对照。先准备 lm301 与 lm301q_candidate.py。将对应版本的本地 EP8 运行库放到父目录 peer30/s9libs/d94/dg94/deepgemm/mega，保留原动态库文件名及 _w4a8_mls.py。运行 python3 -B "$TOOLS/stage_mega94.py" 生成 mls94 和 gomls94.sh。启动沿用现有 EP8 参数，选择新端口和新输出目录。此版本的准备核会在同一流上初始化两个状态位，检查非法专家编号和非有限值后，合并为一个异步断言。工具会核对新旧运行库和接口，缺少对应版本时停止。启动后检查 8 个 rank 的 EP8_D94_CAPTURE 和每层的 QUALIFIED_EP8 记录。原运行库、模型和私有数据均不随仓库分发。
