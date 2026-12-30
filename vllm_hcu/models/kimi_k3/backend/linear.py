@@ -15,7 +15,7 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
-from vllm_hcu.models.kimi_k3.amd.ops.situ import SituAndMul
+from vllm_hcu.models.kimi_k3.backend.ops.situ import SituAndMul
 from vllm.model_executor.layers.fused_moe import (
     FusedMoE,
     fused_moe_make_expert_params_mapping,
@@ -29,7 +29,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm_hcu.models.kimi_k3.amd.kimi_gdn_linear_attn import (
+from vllm_hcu.models.kimi_k3.backend.kimi_gdn_linear_attn import (
     KimiGatedDeltaNetAttention,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import (

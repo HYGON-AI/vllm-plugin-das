@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from vllm.model_executor.layers.mla import MLAModules
-from vllm_hcu.models.kimi_k3.amd.linear import (
+from vllm_hcu.models.kimi_k3.backend.linear import (
     _KimiMLAOutputGateCompat,
     _apply_kimi_mla_output_gate,
 )

@@ -10,7 +10,7 @@ from vllm_hcu.patch.platform.core_fix import (
     patch_kimi_k3_model_config,
 )
 from vllm_hcu.patch.worker.core_fix import patch_kimi_k3_model
-from vllm_hcu.models.kimi_k3.amd.ops.situ import SituAndMul
+from vllm_hcu.models.kimi_k3.backend.ops.situ import SituAndMul
 from vllm_hcu.model_executor.layers.quantization.kimi_k3_w4a8 import (
     KIMI_K3_W4A8_PACKING,
     KimiK3W4A8MoEMethod,

@@ -11,22 +11,22 @@ from typing import TYPE_CHECKING
 # discovery on CPU and non-ROCm hosts can still inspect the registry without
 # importing accelerator-only kernels.
 if TYPE_CHECKING:
-    from .amd.linear import KimiLinearForCausalLM
-    from .amd.model import KimiK3ForConditionalGeneration
-    from .amd.mtp import KimiK3MTP
+    from .backend.linear import KimiLinearForCausalLM
+    from .backend.model import KimiK3ForConditionalGeneration
+    from .backend.mtp import KimiK3MTP
 
 
 def __getattr__(name: str):
     if name == "KimiK3ForConditionalGeneration":
-        from .amd.model import KimiK3ForConditionalGeneration
+        from .backend.model import KimiK3ForConditionalGeneration
 
         return KimiK3ForConditionalGeneration
     if name == "KimiK3MTP":
-        from .amd.mtp import KimiK3MTP
+        from .backend.mtp import KimiK3MTP
 
         return KimiK3MTP
     if name == "KimiLinearForCausalLM":
-        from .amd.linear import KimiLinearForCausalLM
+        from .backend.linear import KimiLinearForCausalLM
 
         return KimiLinearForCausalLM
     raise AttributeError(name)

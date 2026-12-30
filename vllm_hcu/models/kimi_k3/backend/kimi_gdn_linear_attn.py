@@ -25,7 +25,7 @@ from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm_hcu.platforms import envs as henvs
-from vllm_hcu.models.kimi_k3.amd.ops.kda_gated_norm import (
+from vllm_hcu.models.kimi_k3.backend.ops.kda_gated_norm import (
     KimiFusedRMSNormGated as FusedRMSNormGated,
 )
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
@@ -46,7 +46,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
 )
-from vllm_hcu.models.kimi_k3.amd.ops.gather_initial_states import (
+from vllm_hcu.models.kimi_k3.backend.ops.gather_initial_states import (
     gather_initial_states,
 )
 
@@ -541,7 +541,7 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                 fused_recurrent_kda,
                 fused_recurrent_kda_packed_decode,
             )
-            from vllm_hcu.models.kimi_k3.amd.ops.third_party.kda import (
+            from vllm_hcu.models.kimi_k3.backend.ops.third_party.kda import (
                 chunk_kda_with_fused_gate,
             )
         else:
