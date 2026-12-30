@@ -63,6 +63,7 @@ def test_dispatch(monkeypatch, case):
         packed.assert_not_called()
 
 
+@pytest.mark.hcu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
 @pytest.mark.parametrize("size", [2, 3])
 @pytest.mark.parametrize("decode,shard", [(0, False), (3, False), (7, False), (3, True)])
