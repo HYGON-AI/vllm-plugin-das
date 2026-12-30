@@ -70,3 +70,29 @@ def load_ipc_library(width: int) -> ctypes.CDLL:
         if actual != value:
             raise RuntimeError(f"{path} {name} returned {actual}, expected {value}. {hint}")
     return lib
+
+
+_KERNEL_EXPORTS = {
+    "hs_exact": ("rms81",),
+    "hsread": ("hs_read_v2", "hs_device"),
+    "fence": ("gate",),
+    "words": ("project",),
+    "hs_dsa10": ("launch_v2", "update_v2"),
+}
+
+
+def load_kernel(name: str) -> ctypes.CDLL:
+    """Only load versioned libraries shipped in this plugin's wheel."""
+    if name not in _KERNEL_EXPORTS:
+        raise ValueError(f"Unknown GLM54 kernel {name!r}")
+    path = Path(__file__).resolve().with_name(f"lib{name}.so")
+    try:
+        lib = ctypes.CDLL(str(path))
+        abi = getattr(lib, f"glm54_{name}_abi")
+        abi.argtypes = []
+        abi.restype = ctypes.c_int
+        if abi() != 1 or not all(hasattr(lib, symbol) for symbol in _KERNEL_EXPORTS[name]):
+            raise ValueError("incompatible exports")
+    except (OSError, AttributeError, ValueError) as exc:
+        raise RuntimeError(f"Invalid {path}. Reinstall the gfx938 GLM54 plugin wheel.") from exc
+    return lib

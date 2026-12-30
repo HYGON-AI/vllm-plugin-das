@@ -9,6 +9,7 @@ from zipfile import ZipFile
 
 import pytest
 
+KERNELS = ("hs_exact", "hsread", "fence", "words", "hs_dsa10")
 PROJECT = Path(__file__).resolve().parents[2] / "adapter_extension"
 LIBRARY = "hcu_vllm_das/parallel/glm54_decode/glm54_decode_fp8.so"
 
@@ -35,6 +36,9 @@ def test_glm54_wheel(tmp_path, mode):
             "    assert 'src/hcu_vllm_das/csrc/glm54_ep_ipc.hip' in args\n"
             "    assert '-DGLM54_EP_ROWS=' + name[2:] in args\n"
             "    assert '-mcode-object-version=5' in args\n"
+            "elif name.startswith('lib'):\n"
+            "    assert 'src/hcu_vllm_das/csrc/glm54_' + name[3:] + '.hip' in args\n"
+            "    if name == 'libhs_exact': assert '-ffp-contract=on' not in args\n"
             "elif name == '_glm54_c4': assert 'src/hcu_vllm_das/csrc/glm54_c4.hip' in args\n"
             "else: assert 'src/hcu_vllm_das/csrc/glm54_decode_fp8.hip' in args\n"
             f"if {mode == 'compile-error'}: sys.exit('failed HIP build')\n"
@@ -62,9 +66,11 @@ def test_glm54_wheel(tmp_path, mode):
     assert result.returncode == 0, result.stdout + result.stderr
     wheel, = tmp_path.glob("*.whl")
     with ZipFile(wheel) as archive:
-        for name in ("glm54_c4.hip", "glm54_decode.hip", "glm54_decode_fp8.hip", "glm54_ep_ipc.hip"):
+        for name in ("glm54_c4.hip", "glm54_decode.hip", "glm54_decode_fp8.hip", "glm54_ep_ipc.hip",
+                     *(f"glm54_{op}.hip" for op in KERNELS)):
             assert f"hcu_vllm_das/csrc/{name}" in archive.namelist()
         for name in ("hcu_vllm_das/parallel/_glm54_c4.so",
+                     *(str(Path(LIBRARY).with_name(f"lib{op}.so")) for op in KERNELS),
                      *(str(Path(LIBRARY).with_name(f"ep{w}.so")) for w in (4, 8, 12, 16))):
             if mode == "no-compiler":
                 assert name not in archive.namelist()
@@ -164,3 +170,24 @@ def test_c4_rejects_incomplete_wheels(tmp_path, monkeypatch):
     del lib.glm54_select_route
     with pytest.raises(RuntimeError, match="glm54_select_route"):
         c4.library_path()
+
+
+@pytest.mark.parametrize("fault", ["ok", "missing", "version", "export"])
+def test_glm54_graph_kernel_abi(tmp_path, monkeypatch, fault):
+    from hcu_vllm_das.parallel import glm54_decode
+
+    monkeypatch.setattr(glm54_decode, "__file__", str(tmp_path / "__init__.py"))
+    with pytest.raises(ValueError):
+        glm54_decode.load_kernel("../hsread")
+    if fault != "missing":
+        source = "int glm54_hsread_abi(void) {return %d;} void hs_read_v2(void) {}" % (
+            2 if fault == "version" else 1)
+        if fault != "export":
+            source += "void hs_device(void) {}"
+        subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", str(tmp_path / "libhsread.so")],
+                       input=source, text=True, check=True)
+    if fault == "ok":
+        assert glm54_decode.load_kernel("hsread").hs_device
+    else:
+        with pytest.raises(RuntimeError, match="libhsread.so"):
+            glm54_decode.load_kernel("hsread")

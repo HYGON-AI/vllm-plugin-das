@@ -57,6 +57,12 @@ if supports_gfx938():
         sources=[f"{CSRC}/glm54_decode_fp8.hip"],
         depends=[f"{CSRC}/glm54_decode.hip"],
     ))
+    for op in ("hs_exact", "hs_dsa10", "hsread", "words", "fence"):
+        extensions.append(Extension(
+            f"hcu_vllm_das.parallel.glm54_decode.lib{op}",
+            sources=[f"{CSRC}/glm54_{op}.hip"],
+            extra_compile_args=[] if op == "hs_exact" else ["-ffp-contract=on"],
+        ))
     # Keep the DSO name distinct from the Python wrapper (glm54_c4.py).
     extensions.append(Extension(
         "hcu_vllm_das.parallel._glm54_c4",
