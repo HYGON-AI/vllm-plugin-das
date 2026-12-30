@@ -25,9 +25,12 @@ def _backend(base):
 
 
 def bind(layer, cfg, model):
+    from .hisparse_group import build_index_group
+
     ratio = model.indexer_compress_ratio
-    group = build_qsa_hisparse_index_group(
-        cfg, model.indexer_budget // ratio, ratio,
+    group = build_index_group(
+        build_qsa_hisparse_index_group, cfg, layer.indexer.output_width,
+        model.indexer_budget // ratio, ratio,
         row_width=layer.num_kv_heads * 2 * layer.head_dim,
         kv_cache_dtype=layer.kv_cache_dtype,
         device=layer.topk_indices_buffer.device,
