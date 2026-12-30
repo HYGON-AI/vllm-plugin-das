@@ -95,7 +95,7 @@ def _bind(module):
             bindings["Qwen4ExpPLEPinnedHostEmbedding"] = shared
         if parts is not None:
             from . import ple
-            from .ple_amd import HcuQwen4NGramEmbedding
+            from .ple_loader import HcuQwen4NGramEmbedding
 
             base = HcuQwen4NGramEmbedding
             bindings["Qwen4ExpPLEEmbeddingMethod"] = SimpleNamespace(
@@ -133,7 +133,7 @@ def _wrap_loader(native):
     def load_weights(self, weights):
         if not hcu_env.vllm_custom_ops_allowed():
             return native(self, weights)
-        from .ple_amd import HcuQwen4NGramEmbedding, ple_checkpoint_loading
+        from .ple_loader import HcuQwen4NGramEmbedding, ple_checkpoint_loading
 
         # Reload may run outside the constructor's vLLM config context.
         # Follow the installed table owner, including inferred INT8 tables.

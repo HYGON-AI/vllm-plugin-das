@@ -12,7 +12,7 @@ from vllm.models.qwen4_exp.amd import ple_layer
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from ..environment import ple_prefetch_enabled
-from .ple_amd import HcuQwen4NGramEmbedding
+from .ple_loader import HcuQwen4NGramEmbedding
 
 logger = init_logger("vllm.hcu_ple_prefetch")
 

@@ -17,8 +17,10 @@ import torch
 from vllm import __version__ as core_version
 from hcu_adapter.extensions import ExtensionContext
 from vllm.models.deepseek_v41.common import engram as native
-from vllm.models.deepseek_v41.amd import engram as platform_engram
-from vllm.models.deepseek_v41.amd import model as core_backend
+from vllm.models.deepseek_v41.amd import (
+    engram as platform_engram,
+    model as core_backend,
+)
 from vllm.model_executor.models import ModelRegistry
 from hcu_vllm_das.models import v41_pcp as bridge
 from hcu_vllm_das import v41_pcp_activation as activation
