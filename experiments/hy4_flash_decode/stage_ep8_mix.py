@@ -4,6 +4,7 @@
 import argparse
 from pathlib import Path
 
+import stage_ep8_admission as admission
 import stage_ep8_chain as chain
 import stage_ep8_draft as draft
 import stage_ep8_events as timers
@@ -78,18 +79,20 @@ def merge(operations):
     )
 
 
-def plan(base, features, core=None, widths=None):
+def plan(base, features, core=None, widths=None, ceiling=None):
     requested = set(features)
     if (
         base not in timers.BASES
         or len(requested) != len(features)
-        or (not requested and widths is None)
+        or (not requested and widths is None and ceiling is None)
         or requested.difference(OPTIONS)
     ):
         raise ValueError("Choose distinct features on a qualified EP8 base")
     if ("chain" in requested) != (core is not None):
         raise ValueError("Only the iHC chain requires an extra core directory")
     ops = []
+    if ceiling is not None:
+        ops.append(admission.additions(base, ceiling))
     counts = [int(name[3:]) for name in features if name.startswith("api")]
     if len(counts) > 1:
         raise ValueError("Select a single frontend configuration")
@@ -131,12 +134,12 @@ def plan(base, features, core=None, widths=None):
     return merge(ops)
 
 
-def build(work, base, dest, features, core=None, widths=None):
+def build(work, base, dest, features, core=None, widths=None, ceiling=None):
     return create(
         work,
         base,
         dest,
-        *plan(base, features, core, widths),
+        *plan(base, features, core, widths, ceiling),
         only_short="score" in features,
     )
 
@@ -145,8 +148,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("base", choices=timers.BASES)
     p.add_argument("dest")
-    p.add_argument("features", nargs="+", choices=OPTIONS)
+    p.add_argument("features", nargs="*", metavar="feature", help=", ".join(OPTIONS))
+    p.add_argument("--admit", type=int, choices=(48, 128))
     p.add_argument("--core", type=Path)
     p.add_argument("--widths")
     a = p.parse_args()
-    print(build(Path.cwd(), a.base, a.dest, a.features, a.core, a.widths))
+    print(build(Path.cwd(), a.base, a.dest, a.features, a.core, a.widths, a.admit))

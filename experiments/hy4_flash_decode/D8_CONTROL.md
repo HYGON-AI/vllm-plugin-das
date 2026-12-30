@@ -358,3 +358,9 @@ python3 -B "$TOOLS/stage_ep8_mix.py" lr98 f8l98 api8
 - 从同一个 sm98 或 lr98 生成两个版本。在原有选项后加 ids，使用本机已有的打包函数，将新请求中长度大于等于 8192 且可表示为非负 INT32 的普通列表，转为连续数组交给原来的写入池。短列表、负数、越界和特殊类型保留 Core 路径。该开关只用于单 D，不改变模型输入、采样和 UVA 轮换。启动时检查 EP8_IDS_BOUND 覆盖 0 到 7，正式比较前用全量预热检查每个活跃 rank 都有 EP8_IDS_HIT。无命中时不能归因于打包。
 - 用 `python3 ep8_arrivals.py c16_r1.json c16_r2.json` 对原始请求时间戳做分析。先用每个请求的所有流式事件间隔之和除以实际输出长度减一，核对平均 TPOT。然后取所有请求开始至首词的时间并集。事件间隔必须与某次等待有正长度交集才归入 pending，跨边界的整个间隔计作一次。long_pending 和 long_free 默认只计大于等于 100 ms 的间隔。事件间隔可包含多个输出 token。
 - pending_wall_pct 是首词等待窗口并集占观测墙钟的比值。overlap_per_token_ms 只累计解码部分与该并集的真实交集，long_gaps_per_token_ms 是所有长间隔对 TPOT 的贡献，两项有重叠。二者都可能包含正常计算，不能作为可节省耗时。报告不输出请求内容。
+
+### 单 D 的长请求接入图
+
+- 旧版把主模型图上限和草稿校验行数绑在一起。单 DP 并发槽 8，DFly5 对应主模型纯解码最多 48 行。单 D 仍可能收到命中前缀之后的输入尾段，排入本轮的行数可以超过 48。此时优先检查同步后的主模型描述符。
+- 给 `stage_ep8_mix.py` 加 `--admit 48` 做原图范围对照，或者用 `--admit 128` 对齐同事的混合批处理图。两边都保留 128 的调度预算和 8 个槽，纯解码 FULL 档和草稿上限不变。建议先用 lr98 逐行屏蔽填充，同卡位相同并发交叉复测。抓图后核对 EP8_ADMISSION_BOUND 的 8 个 rank 和目标上限。EP8_ADMISSION_HIT 只记录真实 prepare 调用，local 表示实际行数超过 48，remote 表示被同步后的图填充到 48 行以上。不记录 token 或请求标识。只在预热中命中不能证明计时阶段也命中。
+- `python3 verify_ep8_admission.py /path/to/vllm/v1/worker/gpu` 离线回放固定版本 vLLM 的图描述符选择和八路投票。假设图已捕获，覆盖本地常见非命中尾段、单轮 128 预算截断和纯解码。脚本不执行 GPU，也不验证图中设备算子的正确性。用 `ep8_arrivals.py` 和服务端 inter_token_latency_seconds 对比长间隔，另查每卡输出 TPM、实际接受率、命中和抢占。

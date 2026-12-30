@@ -95,6 +95,17 @@ def read_flags(trial, bucket):
             raise ValueError("FX control requires graph capture and the eager backend")
     elif comp.get("backend", "inductor") != "inductor":
         raise ValueError("Unexpected compiler backend")
+    ceiling = env.get("HY4_EP8_ADMISSION")
+    if ceiling is not None:
+        from stage_ep8_admission import BASE, WIDE
+
+        sizes = WIDE if ceiling == "128" else BASE
+        if (
+            ceiling not in ("48", "128")
+            or comp["cudagraph_capture_sizes"] != sizes
+            or comp.get("max_cudagraph_capture_size", int(ceiling)) != int(ceiling)
+        ):
+            raise ValueError("Unexpected mixed graph capture policy")
     profiled = "--profiler-config" in trial["argv"]
     stages = env.get("HY4_EP8_SAMPLE_EVENTS", "0")
     if stages not in ("0", "1") or (stages == "1" and profiled):
@@ -154,6 +165,7 @@ def read_flags(trial, bucket):
         "index_fused": index_fused == "1",
         "profiled": profiled,
         "events": stages == "1",
+        "admission": int(ceiling) if ceiling else None,
         "diagnostic_only": profiled or stages == "1" or mode == "count",
         "shared": shared == "1",
         "placement": opt,
@@ -172,6 +184,15 @@ def check_text(text, info):
     def markers(name):
         return {int(r) for r in re.findall(r"\b" + name + r" +([0-9]+)\b", text)}
 
+    actual_admission = {
+        (int(r), int(limit))
+        for r, limit in re.findall(r"EP8_ADMISSION_BOUND +(\d+) +(\d+)", text)
+    }
+    expected_admission = (
+        {(r, info["admission"]) for r in ranks} if info.get("admission") else set()
+    )
+    if actual_admission != expected_admission:
+        raise ValueError("Check target graph coverage on all ranks")
     if markers("EP8_IDS_BOUND") != (ranks if info.get("packed_ids") else set()):
         raise ValueError("Incomplete ID staging setup")
     if markers("EP8_VOTE_SUM") != (ranks if info.get("vote") else set()):
