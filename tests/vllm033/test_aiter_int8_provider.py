@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -416,6 +417,48 @@ def ep_inputs(tokens=1):
     for name in ('w1_zp', 'w2_zp', 'a1_scale', 'a2_scale'):
         setattr(result['quant_config'], name, None)
     return result
+
+
+@pytest.mark.parametrize("ep,experts,hidden,topk,plan", [
+    pytest.param(2, 256, 3072, 8, (False, None), id="ep2-config-miss"),
+    pytest.param(8, 512, 4096, 10, (True, native_config(need_shuffle=True)),
+                 id="ep8-unsupported-layout"),
+])
+def test_bw1100_qwen35_ep_preserves_raw_fallback(monkeypatch, ep, experts, hidden, topk, plan):
+    # M=1 permits a global profile on the older EP2 geometry only.
+    args = ep_inputs(1)
+    local = experts // ep
+    mapping = torch.full((experts,), -1, dtype=torch.int32)
+    mapping[-local:] = torch.arange(local, dtype=torch.int32)
+    args.update(
+        hidden_states=FakeTensor((1, hidden), dtype=torch.bfloat16),
+        w1=FakeTensor((local, 2048, hidden), dtype=torch.int8),
+        w2=FakeTensor((local, hidden, 1024), dtype=torch.int8),
+        topk_weights=FakeTensor((1, topk), dtype=torch.float32),
+        topk_ids=FakeTensor((1, topk), dtype=torch.int32),
+        moe_config=SimpleNamespace(num_experts=experts,
+                                   moe_parallel_config=SimpleNamespace(use_ep=True, ep_size=ep)),
+        expert_map=mapping, asm_only=ep == 2, allow_ep_global_profile=ep == 2,
+    )
+    quant = args["quant_config"]
+    quant.w1_scale = FakeTensor((local, 2048, 1), dtype=torch.float32)
+    quant.w2_scale = FakeTensor((local, hidden, 1), dtype=torch.float32)
+    lookup, fallback = Mock(return_value=plan), Mock()
+    monkeypatch.setattr(provider, "_load_aiter_api", lambda: SimpleNamespace(
+        quant_type_w8a8="int8_w8a8", get_config=lookup,
+        aiter_moe=lambda **kw: pytest.fail("unqualified native execution"),
+    ))
+    monkeypatch.setattr(provider, "_load_triton_fallback", lambda: fallback)
+
+    assert provider.apply_aiter_int8_moe(**args) is fallback.return_value
+    lookup.assert_called_once()
+    assert lookup.call_args.args[:6] == (1, local, 2048, hidden, hidden, topk)
+    fallback.assert_called_once()
+    call = fallback.call_args.kwargs
+    assert call["global_num_experts"] == experts
+    for name in ("expert_map", "hidden_states", "w1", "w2", "topk_ids", "topk_weights"):
+        assert call[name] is args[name]
+    assert call["w1_scale"] is quant.w1_scale and call["w2_scale"] is quant.w2_scale
 
 
 # Expected plans come from the independently audited native stage.
