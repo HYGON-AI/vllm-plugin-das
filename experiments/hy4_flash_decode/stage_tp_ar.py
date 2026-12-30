@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in TP2 decode graph collective on an isolated, hash-pinned source tree."""
+"""Opt-in TP2/TP4 decode graph collective on an isolated, hash-pinned source tree."""
 
 import hashlib
 import json
 import shutil
-import sys
 from pathlib import Path
 
 ROOT = Path("hcu_vllm_das/models/hy_v4_flash")
@@ -16,7 +15,29 @@ PINS = {
 SHAPES = {(m, h) for m in (4, 12, 24, 32, 48, 64) for h in (1536, 3072)}
 
 
-def select(log):
+TP4_PINS = {
+    "model.py": "d4ddf0c8304a06a7032980669c41324407c93461c0d1d956cbbc793d77d47423",
+    "fused_routing.py": "671b5e910045da6b8645062162ef7ae1dbd0cb5823abe221794b64f5f49bdbe3",
+    "hy4_n384.py": "60f65fb5240619a8b9e3425ece0314da8c083f6a426b232bd72e867750be848f",
+}
+
+
+def oracle_checked(row):
+    # TP4 adds in a different order. Preserve the failed bitwise result and
+    # qualify only a separate experiment, never a production default.
+    reps = row.get("diagnostic", [])
+    if [r["rep"] for r in reps] != list(range(1, 10)):
+        return False
+    return all(
+        r["rank_consistent"] is True
+        and r["elements"] == row["m"] * row["h"]
+        and r["oracle"]["aiter"] == {"mismatch": 0, "max_abs": 0.0}
+        and r["peer_mismatches"] == r["oracle"]["rccl"]["mismatch"]
+        for r in reps
+    )
+
+
+def select(log, world=2):
     import math
     import statistics
 
@@ -28,14 +49,15 @@ def select(log):
         row = json.loads(line)
         pair = row["m"], row["h"]
         if (
-            row["world"] != 2
+            world not in (2, 4)
+            or row["world"] != world
             or row["operations_per_graph"] != 16
-            or row["exact"] is not True
-            or row["max_abs"] != 0
+            or (world == 2 and (row["exact"] is not True or row["max_abs"] != 0))
+            or (world == 4 and not oracle_checked(row))
             or pair in seen
             or pair not in SHAPES
         ):
-            raise ValueError("Unqualified TP2 comparison")
+            raise ValueError("Unqualified collective comparison")
         seen.add(pair)
         med = {}
         for name in ("aiter", "rccl"):
@@ -45,14 +67,14 @@ def select(log):
             med[name] = statistics.median(values)
             if med[name] != row["median_us"][name]:
                 raise ValueError("Inconsistent median")
-        if med["aiter"] < med["rccl"]:
+        if med["aiter"] < med["rccl"] * (0.9 if world == 4 else 1.0):
             admitted.add(pair)
     if seen != SHAPES or not admitted:
         raise ValueError("Require complete replay and at least one improvement")
     return tuple(sorted(admitted))
 
 
-def install_tp2(cfg, admitted):
+def install_ar(cfg, admitted, world):
     import hashlib
     import os
     from pathlib import Path
@@ -70,7 +92,7 @@ def install_tp2(cfg, admitted):
     if not (
         props.gcnArchName.split(":")[0] == "gfx938"
         and props.multi_processor_count == 64
-        and p.tensor_parallel_size == 2
+        and p.tensor_parallel_size == world
         and p.pipeline_parallel_size
         == p.data_parallel_size
         == p.prefill_context_parallel_size
@@ -93,7 +115,7 @@ def install_tp2(cfg, admitted):
         and not (cfg.use_cumem_cudagraph_pool or envs.VLLM_BATCH_INVARIANT)
         and os.environ.get("AITER_AR_TRANSPORT", "ipc") == "ipc"
         and isinstance(comm, cuda.CudaCommunicator)
-        and comm.world_size == 2
+        and comm.world_size == world
         and comm.unique_name.split(":")[0] == "tp"
         and comm.pynccl_comm is not None
         and not comm.pynccl_comm.disabled
@@ -104,7 +126,7 @@ def install_tp2(cfg, admitted):
             or comm.use_aiter_allreduce
         )
     ):
-        raise ValueError("Unqualified HY4 TP2 communicator trial")
+        raise ValueError("Unqualified HY4 TP communicator trial")
     from aiter.dist.device_communicators import custom_all_reduce as impl
 
     for mod, digest in (
@@ -115,7 +137,7 @@ def install_tp2(cfg, admitted):
         if hashlib.sha256(Path(mod.__file__).read_bytes()).hexdigest() != digest:
             raise ValueError(f"Require a new collective trial for {mod.__name__}")
 
-    class GraphTP2(wrapper.AiterCustomAllreduce):
+    class GraphTP(wrapper.AiterCustomAllreduce):
         def should_custom_ar(self, inp):
             return (
                 inp.dtype == torch.bfloat16
@@ -130,31 +152,37 @@ def install_tp2(cfg, admitted):
         def custom_all_reduce(self, inp):
             out = super().custom_all_reduce(inp)
             if out is None:
-                raise RuntimeError("Unexpected TP2 fallback")
+                raise RuntimeError("Unexpected TP fallback")
             pair = tuple(inp.shape)
             if pair not in logged:
                 logged.add(pair)
-                print("HY4 TP2 captured AITER AR", comm.rank_in_group, pair, flush=True)
+                print(
+                    f"HY4 TP{world} captured AITER AR",
+                    comm.rank_in_group,
+                    pair,
+                    flush=True,
+                )
             return out
 
     logged = set()
-    ar = GraphTP2(comm.cpu_group, comm.device, register_graph_buffers=True)
+    ar = GraphTP(comm.cpu_group, comm.device, register_graph_buffers=True)
     if ar.disabled or ar.aiter_ca.transport != "ipc":
         ar.close()
         raise ValueError("AITER IPC disabled")
     comm.aiter_ar_comm = ar
     comm.use_aiter_allreduce = True
-    print("HY4 TP2 graph AR trial installed", comm.device, admitted, flush=True)
+    print(f"HY4 TP{world} graph AR trial installed", comm.device, admitted, flush=True)
 
 
-def stage(src, dst, log):
+def stage(src, dst, log, world=2):
     import inspect
 
     src, dst = src.resolve(strict=True), dst.resolve()
     if dst.exists() or src in dst.parents:
         raise ValueError("Require fresh isolated trial directory")
-    allowed = select(log)
-    for f, digest in PINS.items():
+    allowed = select(log, world)
+    pins = TP4_PINS if world == 4 else PINS
+    for f, digest in pins.items():
         path = src / ROOT / f
         if (
             path.resolve() != path
@@ -165,8 +193,10 @@ def stage(src, dst, log):
     body = (src / ROOT / "model.py").read_text()
     if body.count(old) != 1:
         raise ValueError("Expected one initialization site")
-    body = body.replace(old, old + f"        install_tp2(vllm_config, {allowed!r})\n")
-    body += "\n\n" + inspect.getsource(install_tp2)
+    body = body.replace(
+        old, old + f"        install_ar(vllm_config, {allowed!r}, {world})\n"
+    )
+    body += "\n\n" + inspect.getsource(install_ar)
     compile(body, "model.py", "exec")
     shutil.copytree(
         src, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
@@ -176,4 +206,11 @@ def stage(src, dst, log):
 
 
 if __name__ == "__main__":
-    stage(*map(Path, sys.argv[1:]))
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    for key in ("source", "dest", "log"):
+        parser.add_argument(key, type=Path)
+    parser.add_argument("--world", type=int, choices=[2, 4], default=2)
+    a = parser.parse_args()
+    stage(a.source, a.dest, a.log, a.world)
