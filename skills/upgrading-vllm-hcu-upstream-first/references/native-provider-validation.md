@@ -120,7 +120,7 @@ unverified capability explicit.
 
 Separate framework management queries from provider computation when isolating
 CPU contracts. In the inspected v0.33 Core, importing `RocmPlatform` queries
-architecture through AMD SMI and falls back to Torch device properties if that
+architecture through the device management library and falls back to Torch device properties if that
 query fails. Hiding every device node can therefore fail collection before a
 selector or provider is tested. Check the actual management query and Torch
 initialization state before choosing the namespace; preserve a real architecture

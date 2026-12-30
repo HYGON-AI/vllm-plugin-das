@@ -4,13 +4,13 @@ Status: failure modes fixed before production implementation. This stage owns at
 
 ## Failure modes and fixed replay contract
 
-1. Merely removing AMD `_select_dsv4_attn_cls` rejection leaves both attention and SWA backends advertising no PCP support. Publish owned backend subclasses through an owned model, without modifying Core registries except the public ModelRegistry entry.
-2. AMD fast forward omits the common PCP global latent gather and can issue collectives on auxiliary streams in incompatible order. PCP must execute common preparation serially and preserve the order SWA KV gather -> CR2 predecessor row gather -> latent gather -> source main/index K stores -> local scoring/attention.
+1. Merely removing ROCm `_select_dsv4_attn_cls` rejection leaves both attention and SWA backends advertising no PCP support. Publish owned backend subclasses through an owned model, without modifying Core registries except the public ModelRegistry entry.
+2. ROCm fast forward omits the common PCP global latent gather and can issue collectives on auxiliary streams in incompatible order. PCP must execute common preparation serially and preserve the order SWA KV gather -> CR2 predecessor row gather -> latent gather -> source main/index K stores -> local scoring/attention.
 3. Rank-major gathered values, cache positions and slots must use the same padded local extent. Dual front/back fragments must retain absolute causal positions; do not sort values separately or use a contiguous rank slice as logical token order.
 4. CR2 groups crossing fragments need the native predecessor linking/ring writes. Keep native compressor metadata/forward, including empty fragments and newest-open-row persistence. Do not reintroduce the old three-fragment manager.
 5. Source main cache/index K writes must happen once per source with global rows, consumers must share cache ownership, and local query/output/candidate rows must remain local. Native indexer metadata already supports PCP/DCP1; reuse it.
 6. Existing HCU reference indexer explicitly admits PCP1 only. A separate owned PCP indexer must consume the same SHUFFLE cache with local native metadata; never enable the original OOT by falsifying parallel config.
-7. Native AMD forward_mqa rotates the entire padded output. Zero local padding and return early for zero actual queries; only actual local rows reach attention/inverse RoPE. Inverse RoPE belongs to AMD forward_mqa, not output projection.
+7. Native forward_mqa rotates the entire padded output. Zero local padding and return early for zero actual queries; only actual local rows reach attention/inverse RoPE. Inverse RoPE belongs to forward_mqa, not output projection.
 8. A private constructor namespace may replace native class names only. Preserve source bytecode/defaults/closure and refuse source drift. No process-global Core method/class replacement, temporary config mutation, hardware spoofing or copied parameter lists.
 9. Keep flag-off/PCP1 native, foreign/lost registry owners rejected, frozen policy checked, publication idempotent. Discovery must not import Torch/vLLM.
 10. Admission must reject unsupported semantics before allocation: non-eager, DCP/PP/DP combinations lacking the native PCP contract, speculative decode (native CR2 ring restriction), monokernel, MXFP4/sparse logits, KV connector/replay, and Engram layout until its dedicated PCP adapter exists. Do not use a parallel-width whitelist.
@@ -41,10 +41,10 @@ Three reviewed constructor functions execute unchanged bytecode/defaults/closure
 | CR2 predecessor + ring | Native compressor metadata and kernels; no replacement |
 | Main/index K cache publication | Native source-owned writers with gathered latent/positions |
 | Query/top-k/candidate buffers | Local rows; own FP8 reference scorer, separate from PCP1 OOT |
-| Attention / inverse RoPE / output projection | AMD native; owned wrapper trims actual rows and clears padding |
+| Attention / inverse RoPE / output projection | ROCm native; owned wrapper trims actual rows and clears padding |
 | Final hidden-state gather and restore | Native PCPManager, outside attention |
 
-Both owned backend subclasses advertise PCP and retain the native AMD builders. The owned attention uses common `forward` and disables auxiliary streams, avoiding AMD's local-latent fast chain. Only BF16-style Tensor output allocation is used. Empty ranks participate in earlier cache/compressor collectives and then skip attention; zero-token decode placeholders are also skipped. Inverse RoPE still runs once, inside AMD forward_mqa.
+Both owned backend subclasses advertise PCP and retain the native builders. The owned attention uses common `forward` and disables auxiliary streams, avoiding the local-latent fast chain. Only BF16-style Tensor output allocation is used. Empty ranks participate in earlier cache/compressor collectives and then skip attention; zero-token decode placeholders are also skipped. Inverse RoPE still runs once, inside forward_mqa.
 
 ## Replay evidence
 
@@ -54,7 +54,7 @@ The production module was absent in `before/report.json`: 0/7. The fixed seven s
 - Native common preparation and source K scheduling: 200 iterations x eight ranks, cycling four fragment extents. Actual common SWA gather/insert scheduling, local query preparation and native index K producer execute; transport and cache kernels are explicit doubles. All gathered payloads/positions/slots must match rank-major order, and local output rows must match local absolute positions.
 - Production FP8 scoring: 200 independently seeded SHUFFLE caches x eight local causal query bounds. Real CPU Torch decode logits compare exactly with an independent logical-cache reference (`atol=rtol=0`); cache bytes remain unchanged and padding remains `-1`.
 - Constructor namespace identity, signatures/defaults/closures and public registry idempotence/owner loss are checked. The replay does not construct/forward a complete V41 model or execute GPU metadata kernels.
-- Actual local output/tail clearing checks cover zero, one and three active rows, with an explicit native attention boundary double. AMD attention/inverse-RoPE GPU numerics are not measured.
+- Actual local output/tail clearing checks cover zero, one and three active rows, with an explicit native attention boundary double. ROCm attention/inverse-RoPE GPU numerics are not measured.
 
 Evidence root: `tests/vllm033/.cache/v41-pcp-attention/` (ignored local artifacts). The runner records actual Core source paths and distribution metadata; `source-manifest.json` also hashes the model constructor bridge. Execute `bash tests/vllm033/run_v41_pcp_attention_cpu.sh OUTPUT` in the existing CPU-capable container with `VLLM_TEST_PYTHON=/usr/local/bin/python3.12`.
 

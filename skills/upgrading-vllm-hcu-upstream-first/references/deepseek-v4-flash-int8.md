@@ -10,7 +10,7 @@ model command and complete HumanEval remain required before publication.
 
 ## Ownership and exact scope
 
-Core owns the AMD DeepSeek-V4 model, MTP, checkpoint loading, sparse MLA,
+Core owns the DeepSeek-V4 model, MTP, checkpoint loading, sparse MLA,
 tokenization, routing and reductions. The Plugin only extends its public INT8
 expert backend. Adapter retains genuine HCU identity and extension lifecycle.
 
@@ -29,7 +29,7 @@ execution; never use Core's unclamped whole-call fallback for this profile.
 ## Scale loading dependency
 
 The original Core mapper can produce `weight_scale_inv` names while a channel
-INT8 method registers `weight_scale`. Both AMD main-model and MTP loading need
+INT8 method registers `weight_scale`. Both ROCm main-model and MTP loading need
 registered-name resolution, including fused expert scales. Keep that change in
 Core, not a replacement model, `named_parameters` monkeypatch or duplicate
 parameter aliases. Resolution only changes names and preserves scale values,
