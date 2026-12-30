@@ -46,7 +46,12 @@
       "arch": "gfx938",
       "cards": 1,
       "suite": "accuracy-hcu",
-      "pytest_args": [],
+      "pytest_args": [
+        "--deselect",
+        "tests/accuracy/test_hcu_kernel_accuracy.py::test_bf16_indexer_decode_ignores_interleaved_pages",
+        "--deselect",
+        "tests/accuracy/test_hcu_kernel_accuracy.py::test_hcu_prefill_workspace_releases_scratch_between_layers"
+      ],
       "timeout_minutes": 30,
       "requirements": []
     },

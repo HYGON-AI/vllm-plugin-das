@@ -1453,6 +1453,17 @@ def test_evalscope_report_change_runs_the_changed_test_job() -> None:
     assert fallback is False
 
 
+def test_gfx936_only_kernel_cases_stay_on_the_gfx936_job() -> None:
+    jobs, _, _ = select_jobs(_config(), ["tests/accuracy/test_hcu_kernel_accuracy.py"])
+    args = {job["registry_job"]: job["pytest_args"] for job in jobs}
+    module = "tests/accuracy/test_hcu_kernel_accuracy.py::"
+    indexer = module + "test_bf16_indexer_decode_ignores_interleaved_pages"
+    workspace = module + "test_hcu_prefill_workspace_releases_scratch_between_layers"
+    assert args["accuracy-gfx938"] == ["--deselect", indexer, "--deselect", workspace]
+    assert indexer not in args["accuracy-gfx936"]
+    assert workspace not in args["accuracy-gfx936"]
+
+
 def test_kernel_accuracy_change_runs_both_supported_architectures() -> None:
     jobs, groups, fallback = select_jobs(
         _config(),
