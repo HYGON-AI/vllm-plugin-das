@@ -108,10 +108,46 @@ class FlashSWABackend(FlashSparseBackend):
 def window_indices(positions: torch.Tensor, window: int, width: int) -> torch.Tensor:
     if window < 1 or width < window:
         raise ValueError("SWA index width must cover its causal window")
-    columns = torch.arange(width, device=positions.device)
-    indices = positions[:, None] - window + 1 + columns
-    live = (positions[:, None] >= 0) & (columns < window) & (indices >= 0)
-    return torch.where(live, indices, -1).int()
+    offsets = torch.arange(1 - window, 1, device=positions.device)
+    # A padded position of -1 produces a row of -1, even for a short prefix.
+    indices = (positions[:, None] + offsets).clamp_min_(-1).int()
+    if width == window:
+        return indices
+    return torch.nn.functional.pad(indices, (0, width - window), value=-1)
+
+
+def _logical_window(context, meta, count, window):
+    """Share only the compact logical prefix within this forward and stream."""
+    starts, lengths = meta.query_start_loc, meta.seq_lens
+    device = starts.device
+    cache = getattr(context, "additional_kwargs", None)
+    stream = None
+    if device.type == "cuda":
+        # A full graph must record the producer, even after an eager warmup
+        # using the same buffers. Piecewise runs this leaf outside capture.
+        if torch.cuda.is_current_stream_capturing():
+            cache = None
+        else:
+            stream = torch.cuda.current_stream(device).cuda_stream
+    if cache is not None:
+        # At most one plan per stream, even for distinct cache groups. The
+        # source references keep identities unambiguous until replacement.
+        plans = cache.setdefault("hcu_hyv4_swa_windows", {})
+        key = (meta.num_actual_tokens, count, window)
+        plan = plans.get(stream)
+        if (plan is not None and plan[0] is starts and plan[1] is lengths
+                and plan[2] == key):
+            return plan[3]
+
+    rows = torch.arange(count, device=device)
+    requests = torch.searchsorted(starts[1:], rows, right=True)
+    requests.clamp_max_(starts.numel() - 2)
+    logical = lengths[requests] - starts[requests + 1] + rows
+    live = (rows < meta.num_actual_tokens) & (rows < starts[-1])
+    indices = window_indices(torch.where(live, logical, -1), window, window)
+    if cache is not None:
+        plans[stream] = (starts, lengths, key, indices)
+    return indices
 
 
 class FlashWindowIndexer(nn.Module):
@@ -125,7 +161,8 @@ class FlashWindowIndexer(nn.Module):
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
-        metadata = get_forward_context().attn_metadata
+        context = get_forward_context()
+        metadata = context.attn_metadata
         if metadata is None:
             return output.fill_(-1)
         if not isinstance(metadata, dict):
@@ -133,14 +170,10 @@ class FlashWindowIndexer(nn.Module):
         meta: Any = metadata[self.attention_prefix]
         if meta.num_actual_tokens == 0 or meta.seq_lens.numel() == 0:
             return output.fill_(-1)
-        rows = torch.arange(output.shape[0], device=output.device)
-        starts = meta.query_start_loc
-        requests = torch.searchsorted(starts[1:], rows, right=True)
-        requests = requests.clamp_max(starts.numel() - 2).long()
-        logical = meta.seq_lens[requests] - (starts[requests + 1] - starts[requests])
-        logical = logical + rows - starts[requests]
-        live = (rows < meta.num_actual_tokens) & (rows < starts[-1])
-        output.copy_(
-            window_indices(torch.where(live, logical, -1), self.window, output.shape[1])
-        )
+        indices = _logical_window(context, meta, output.shape[0], self.window)
+        # IndexPool and remapping can overwrite this buffer between layers.
+        # Always restore the logical window and the complete invalid suffix.
+        output[:, : self.window].copy_(indices)
+        if output.shape[1] > self.window:
+            output[:, self.window :].fill_(-1)
         return output
