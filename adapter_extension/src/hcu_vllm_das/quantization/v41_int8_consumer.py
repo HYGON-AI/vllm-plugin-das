@@ -17,6 +17,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
 )
 
 from ..adapter_api import adapter_module_name, optional_adapter_module
+from ..dsv41.humming_projections import _Projection, eligible_batch
 from . import v41_int8_quant as sources
 from .v41_int8_quant import declared_method, native_quant, reviewed_function, source_matches
 
@@ -28,6 +29,8 @@ _CALL_IMPL = declared_method(torch.nn.Module, '_call_impl')
 _HCU_LINEAR = getattr(optional_adapter_module(adapter_module_name('dsv41_int8_linear')),
                       'HcuDSV41Int8LinearMethod', None)
 _HCU_APPLY = getattr(_HCU_LINEAR, '_hcu_wq_b_int8_apply_v1', None)
+_PROJECTION_APPLY = declared_method(_Projection, 'apply')
+_PROJECTION_RUN = declared_method(_Projection, '_run')
 _LINEAR_APPLY = reviewed_function(
     CompressedTensorsLinearMethod.apply,
     sources.LINEAR_APPLY_SOURCE,
@@ -127,7 +130,24 @@ def native_module_call(layer) -> bool:
     )
 
 
-def native_channel_int8_consumer(layer, *, allow_hcu_linear=False) -> bool:
+def _native_wo_b_fallback(layer, method, rows):
+    # Only the owned WO-B wrapper can delegate to the reviewed HCU method.
+    # An arbitrary apply override must still see the ordinary BF16 output.
+    apply = getattr(method, 'apply', None)
+    if not isinstance(apply, MethodType) or apply.__func__ is not _PROJECTION_APPLY:
+        return False
+    op = apply.__self__
+    return (
+        type(op) is _Projection and op.name == 'wo_b' and op.layer is layer
+        and original_method(op, '_run', _PROJECTION_RUN)
+        and _HCU_APPLY is not None and getattr(type(method), 'apply', None) is _HCU_APPLY
+        and isinstance(op.original, MethodType) and op.original.__self__ is method
+        and op.original.__func__ is _HCU_APPLY
+        and (torch.compiler.is_compiling() or not eligible_batch('wo_b', rows, op.pages()))
+    )
+
+
+def native_channel_int8_consumer(layer, *, allow_hcu_linear=False, wo_b_rows=None) -> bool:
     method = getattr(layer, 'quant_method', None)
     if type(method) is CompressedTensorsLinearMethod:
         expected = _LINEAR_APPLY
@@ -146,7 +166,9 @@ def native_channel_int8_consumer(layer, *, allow_hcu_linear=False) -> bool:
     names = getattr(kernel, 'layer_param_names', None)
     return (
         _QUANT is not None and native_quant(scaled_mm_triton.ops) is _QUANT
-        and original_method(method, 'apply', expected)
+        and (original_method(method, 'apply', expected)
+             or (wo_b_rows is not None and type(method) is _HCU_LINEAR
+                 and _native_wo_b_fallback(layer, method, wo_b_rows)))
         and type(scheme) is CompressedTensorsW8A8Int8
         and original_method(scheme, 'apply_weights', _SCHEME_APPLY)
         and getattr(scheme, 'strategy', None) == 'channel'

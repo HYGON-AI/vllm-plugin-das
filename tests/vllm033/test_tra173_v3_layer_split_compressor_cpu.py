@@ -348,6 +348,27 @@ class TestTra173V3LayerSplitCompressorCpu(unittest.TestCase):
         ]
         self.assertEqual(nested, [])
 
+    def test_humming_cold_prefill_respects_replay_and_overrides(self):
+        with _load_layer_split_with_stubs() as (_, cls, calls, state):
+            attn = _make_attn(cls, calls, weight_n=1024)
+            x = _FakeTensor((4096, 5120))
+            kv = _FakeTensor((4096, 1024))
+            attn._hcu_humming_compressor = types.SimpleNamespace(project=lambda *args: kv)
+            # The explicit prefill provider wins even on an admitted size.
+            self.assertIsNot(attn._run_parallel_input_projections(x)[1], kv)
+            state.prefill = False
+            self.assertIs(attn._run_parallel_input_projections(x)[1], kv)
+            state.disabled.add("vllm_compressor_gemm")
+            self.assertIsNot(attn._run_parallel_input_projections(x)[1], kv)
+            state.disabled.clear()
+            state.pages.replay_layers = types.SimpleNamespace(
+                replay_batch=types.SimpleNamespace(hcu_projection_rows=4096, forward_context=state.fwd_ctx))
+            self.assertIsNot(attn._run_parallel_input_projections(x)[1], kv)
+            calls.clear()
+            result = attn._run_parallel_input_projections(x[:300])[1]
+            self.assertEqual(result.shape, (300, 1024))
+            self.assertEqual(calls[0][:2], ("super._run_parallel_input_projections", (4096, 5120)))
+
     def test_nt_prefill_dispatches_to_compressor_gemm_triton_for_1024_and_512(self):
         with _load_layer_split_with_stubs() as (_ls_mod, attn_cls, calls, _state):
             for n in (1024, 512):

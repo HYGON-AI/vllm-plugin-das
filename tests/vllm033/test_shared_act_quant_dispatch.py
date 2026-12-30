@@ -59,8 +59,21 @@ def test_master_off_skips_both_shared_expert_bindings(monkeypatch):
 def test_shared_int8_binding_preserves_existing_scope(
     monkeypatch, pcp, backend, quantization, max_rows
 ):
-    import sys
     from functools import partial
+
+    mlp, shared, stream = _bind_shared_mlp(monkeypatch, pcp, backend, quantization,
+                                          quantize=lambda *_: None)
+    if max_rows is None:
+        assert mlp.forward.__func__ is type(mlp).forward
+    else:
+        assert isinstance(mlp.forward, partial)
+        assert mlp.forward.keywords["max_rows"] == max_rows
+    assert shared._stream is (None if pcp == 8 and max_rows else stream)
+
+
+def _bind_shared_mlp(monkeypatch, pcp, backend, quantization, *, method=None, quantize=None,
+                     enabled=True, lightop=True):
+    import sys
 
     from hcu_vllm_das import shared_expert_int8 as int8
 
@@ -71,7 +84,7 @@ def test_shared_int8_binding_preserves_existing_scope(
     mlp = MLP()
     mlp.down_proj = SimpleNamespace(
         tp_size=1, bias=None, return_bias=True, input_size=2304, output_size=5120,
-        quant_method=SimpleNamespace(),
+        quant_method=method if method is not None else SimpleNamespace(),
     )
     mlp.act_fn = SimpleNamespace(swiglu_limit=10.0, alpha=1.0, beta=0.0)
     stream = object()
@@ -89,26 +102,21 @@ def test_shared_int8_binding_preserves_existing_scope(
         kernel_config=SimpleNamespace(moe_backend=backend),
     )
 
-    monkeypatch.setenv("HCU_DSV41_SHARED_EXPERT_INT8_FUSION", "1")
+    monkeypatch.setenv("HCU_DSV41_SHARED_EXPERT_INT8_FUSION", "1" if enabled else "0")
     monkeypatch.setattr(fusion, "bind_shared_expert_fp8", lambda *_: False)
     monkeypatch.setattr(int8, "DeepseekV4MLP", MLP)
     monkeypatch.setattr(int8, "RowParallelLinear", SimpleNamespace)
     monkeypatch.setattr(int8, "SiluAndMulWithClamp", SimpleNamespace)
-    monkeypatch.setattr(int8, "HcuDSV41Int8LinearMethod", SimpleNamespace)
+    monkeypatch.setattr(int8, "HcuDSV41Int8LinearMethod", type(mlp.down_proj.quant_method))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda _: SimpleNamespace(gcnArchName="gfx938"))
     monkeypatch.setitem(sys.modules, "lightop",
-                        SimpleNamespace(fuse_silu_mul_clamp_quant=lambda *_: None))
+                        SimpleNamespace(fuse_silu_mul_clamp_quant=quantize) if lightop else None)
 
     int8.bind_shared_expert(config, moe)
-    if max_rows is None:
-        assert mlp.forward.__func__ is MLP.forward
-    else:
-        assert isinstance(mlp.forward, partial)
-        assert mlp.forward.keywords["max_rows"] == max_rows
-    assert shared._stream is (None if pcp == 8 and max_rows else stream)
+    return mlp, shared, stream
 
 
 @pytest.mark.parametrize("rows, max_rows, fused", [
@@ -133,3 +141,72 @@ def test_shared_int8_row_gate(monkeypatch, rows, max_rows, fused):
     x = SimpleNamespace(ndim=2, shape=(rows, 5120), dtype=torch.bfloat16, is_cuda=True)
     actual = _forward(mlp, lambda _: "native", lambda *_: (1, 2), x, max_rows=max_rows)
     assert actual == ((1, 2) if fused else "native")
+
+
+@pytest.mark.parametrize("options", [{"enabled": False}, {"lightop": False}, {"quantize": None}])
+def test_humming_down_skips_unbound_fusion(monkeypatch, options):
+    from hcu_vllm_das.dsv41 import humming_projections as proj
+
+    options = {"quantize": lambda *_: None, **options}
+    mlp, shared, stream = _bind_shared_mlp(
+        monkeypatch, 8, "deep_gemm_mega_moe", "hcu_dsv41_ct_w4a8", **options)
+    assert mlp.forward.__func__ is type(mlp).forward
+    assert shared._stream is stream
+    dec = SimpleNamespace(ffn=SimpleNamespace(shared_experts=mlp))
+    assert set(dict(proj._targets(dec, 2))) == {"gate_up", "wo_b", "indexer"}
+
+
+@pytest.mark.parametrize("rows", [4096, 4097, 4098])
+def test_humming_down_from_shared_forward(monkeypatch, rows):
+    import sys
+    from unittest.mock import Mock
+
+    from hcu_vllm_das.dsv41 import humming_projections as proj
+
+    class Method:
+        def supports_shared_expert_prequantized(self, layer):
+            return True
+
+        def apply_prequantized(self, layer, q, scale):
+            return "native-down"
+
+    # Exercise CT finalization and the shared MLP entry without allocating GPU memory.
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: True))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.quantization.v41_int8_consumer",
+                        SimpleNamespace(native_channel_int8_consumer=Mock(return_value=True)))
+    pages = SimpleNamespace(complete_prompts=True, has_cached_prefix=False, transport_only=False)
+    weight = torch.empty(5120, 2304, dtype=torch.int8, device="meta").t()
+    scheme = SimpleNamespace(kernel=object())
+    witness = SimpleNamespace(weight=weight, data_ptr=weight.data_ptr(), scheme=scheme, kernel=scheme.kernel)
+    x = torch.empty(rows, 5120, dtype=torch.bfloat16, device="meta")
+    gate = x.new_empty(rows, 4608)
+    codes = x.new_empty(rows, 2304, dtype=torch.int8)
+    scale = x.new_empty(rows, 1, dtype=torch.float32)
+    quantize = Mock(return_value=(codes, scale))
+    mlp, _, _ = _bind_shared_mlp(monkeypatch, 8, "deep_gemm_mega_moe", "hcu_dsv41_ct_w4a8",
+                                 method=Method(), quantize=quantize)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: weight.device.index)
+    mlp._gateup_scale = None
+    mlp.gate_up_proj = Mock(return_value=(gate, None))
+    dec = SimpleNamespace(ffn=SimpleNamespace(shared_experts=mlp))
+    down = dict(proj._targets(dec, 0))["down"]
+    assert down is mlp.down_proj
+    down.weight, down.weight_scale = weight, torch.empty(5120, 1, device="meta")
+    down.scheme = scheme
+    down._hcu_int8_empty_witness = witness
+    down._hcu_int8_empty_state = "ready"
+    if rows > 4096:
+        assert mlp.forward(x) is x
+    pack = Mock(return_value=torch.empty(36, 160, 2, 64, 4, dtype=torch.int32, device="meta"))
+    gemm = Mock(return_value=torch.empty_like(x))
+    assert proj._install(down, "down", (pack, gemm), None, lambda: pages, "auto", 0)
+    pack.assert_called_once()
+    assert mlp.forward(x) is gemm.return_value
+    quantize.assert_called_once_with(gate, 10.)
+    gemm.assert_called_once()
+    assert gemm.call_args.args[0] is codes and gemm.call_args.args[2] is scale
+    if rows > 4096:
+        pages.has_cached_prefix = True
+        assert mlp.forward(x) is x
+        mlp.gate_up_proj.assert_called_once()

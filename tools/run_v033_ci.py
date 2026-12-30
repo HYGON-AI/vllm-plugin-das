@@ -70,6 +70,7 @@ def _has_hcu_contracts(path):
 
 
 EXTERNAL_INPUTS = {
+    'tests/vllm033/test_humming_prefill_plan.py': 'RUN_HUMMING_PREFILL_PLAN',
     'tests/vllm033/gfx938/test_v41_int8_projections.py': 'DSV41_W4A8_CHECKPOINT',
     'tests/vllm033/gfx938/test_hy4_ihc_launch_gpu.py': 'RUN_HCU_HY4_IHC_GPU',
     'tests/vllm033/test_hy4_standard_pd_proxy.py': 'HY4_PD_PROXY_PATH',
@@ -80,7 +81,9 @@ def selected_files(tier, environment):
     """External assets are opt-in. Invalid configured paths must still fail."""
     files = test_files(tier)
     for name, key in EXTERNAL_INPUTS.items():
-        if name in files and not environment.get(key):
+        value = environment.get(key)
+        enabled = value == '1' if key == 'RUN_HUMMING_PREFILL_PLAN' else bool(value)
+        if name in files and not enabled:
             print(f'{tier}: {name} requires {key}', file=sys.stderr)
             files.remove(name)
     return files

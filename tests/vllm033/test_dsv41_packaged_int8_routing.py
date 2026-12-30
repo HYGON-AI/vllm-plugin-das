@@ -554,6 +554,84 @@ def wo_b_case(monkeypatch):
     return owner, x, events
 
 
+@pytest.fixture
+def humming_wo_b(wo_b_case):
+    from hcu_vllm_das.adapter_api import adapter_module
+    from hcu_vllm_das.dsv41.humming_projections import _Projection
+
+    owner, x, events = wo_b_case
+    layer = owner.wo_b
+    hcu = adapter_module('dsv41_int8_linear').HcuDSV41Int8LinearMethod
+    method = layer.quant_method = hcu.__new__(hcu)
+    op = object.__new__(_Projection)
+    op.name, op.layer, op.original = 'wo_b', layer, method.apply
+    op.device = x.device
+    op.pages = lambda: NS(complete_prompts=True, has_cached_prefix=False, transport_only=False)
+    method.apply = op.apply
+    return owner, x, events, op
+
+
+@pytest.mark.parametrize('rows', [1, 48])
+def test_humming_wo_b_keeps_decode_handoff(humming_wo_b, monkeypatch, rows):
+    owner, x, events, _ = humming_wo_b
+    codes = torch.zeros((rows, 8192), dtype=torch.int8)
+    scales = torch.ones((rows, 1))
+
+    def fused(*args):
+        events.append('quantized')
+        return codes, scales
+
+    def scaled_mm(q, weight, sx, *args):
+        assert q is codes and sx is scales
+        events.append('scaled_mm')
+        return torch.zeros((rows, 16), dtype=x.dtype)
+
+    monkeypatch.setattr(owner._hcu_grouped_int8, 'grouped_projection_quantized', fused)
+    monkeypatch.setattr(torch.ops.vllm, 'int8_scaled_mm_func', scaled_mm)
+    x = x[:1].expand(rows, -1, -1).contiguous()
+    assert grouped._int8_o_proj(owner, x, None).shape == (rows, 16)
+    assert events == ['quantized', 'scaled_mm']
+
+
+def test_humming_wo_b_preserves_unfused_fallback(humming_wo_b, monkeypatch):
+    owner, x, events, _ = humming_wo_b
+    monkeypatch.setattr(owner._hcu_grouped_int8, 'grouped_projection_quantized', lambda *a: None)
+    assert grouped._int8_o_proj(owner, x, None).shape == (2, 16)
+    assert events == ['grouped', 'consumer_quant', 'scaled_mm']
+
+
+@pytest.mark.parametrize('rows,native', [(1023, True), (1024, False), (1536, False),
+                                         (1537, True), (1792, True), (1793, False)])
+def test_humming_wo_b_admission(humming_wo_b, rows, native):
+    owner, x, _, op = humming_wo_b
+    x = x[:1].expand(rows, -1, -1)
+    assert grouped._can_bypass_wo_b(owner, owner.wo_b, x) is native
+    op.pages = lambda: None
+    assert grouped._can_bypass_wo_b(owner, owner.wo_b, x)
+
+
+def test_humming_wo_b_rejects_unreviewed_overrides(humming_wo_b, monkeypatch):
+    owner, x, _, op = humming_wo_b
+    layer = owner.wo_b
+    method = layer.quant_method
+    assert grouped._can_bypass_wo_b(owner, layer, x)
+    assert not consumer.native_channel_int8_consumer(layer, allow_hcu_linear=True)
+    for obj, name, value in [
+        (method, 'apply', lambda *a: None), (type(method), 'apply', lambda *a: None),
+        (op, 'original', type(method).__new__(type(method)).apply),
+        (op, 'name', 'gate_up'), (op, 'layer', object()), (type(op), '_run', lambda *a: None),
+    ]:
+        with monkeypatch.context() as mp:
+            mp.setattr(obj, name, value)
+            assert not grouped._can_bypass_wo_b(owner, layer, x)
+    with monkeypatch.context() as mp:
+        mp.setitem(vars(op), '_run', lambda *a: None)
+        assert not grouped._can_bypass_wo_b(owner, layer, x)
+    assert grouped._can_bypass_wo_b(owner, layer, x)
+    layer.register_forward_hook(lambda *a: None)
+    assert not grouped._can_bypass_wo_b(owner, layer, x)
+
+
 @pytest.mark.parametrize('before_import', [False, True])
 @pytest.mark.parametrize('decorated', [False, True])
 def test_wo_b_preserves_class_override_across_import(wo_b_case, monkeypatch, before_import, decorated):

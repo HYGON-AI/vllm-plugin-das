@@ -36,7 +36,7 @@ def _can_bypass_wo_b(self, wo_b, x) -> bool:
             or getattr(wo_b, 'skip_bias_add', False)
             or not (getattr(wo_b, 'input_is_parallel', True) or getattr(wo_b, 'tp_size', 1) == 1)
             or (getattr(wo_b, 'tp_size', 1) != 1 and getattr(wo_b, 'reduce_results', False))
-            or not native_channel_int8_consumer(wo_b, allow_hcu_linear=True)):
+            or not native_channel_int8_consumer(wo_b, allow_hcu_linear=True, wo_b_rows=x.shape[0])):
         return False
     w_b = getattr(wo_b, 'weight', None)
     ws_b = getattr(wo_b, 'weight_scale', None)
