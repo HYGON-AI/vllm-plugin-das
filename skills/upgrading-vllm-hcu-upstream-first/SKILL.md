@@ -690,7 +690,10 @@ Check both PR jobs on the submitted commit. The hosted `static-and-select`
 job compiles changed Python, checks test registration, runs CI and upgrade
 contracts and exercises the layer split controller on CPU. The parallel
 `source` job checks the upstream tree, wheel and proxy. Inspect the selection
-artifact for the actual PR diff. Counts of registered selectors, selected jobs
+artifact for the actual PR diff. When moving or renaming tests, check every
+explicit `file.py::test_function` against the top-level definitions with the
+CPU registration check. Verify actual collection in the target environment.
+Counts of registered selectors, selected jobs
 and passing tests measure different things. Check required model paths before
 claiming coverage of optional inputs. Record the authorized
 device workflow independently, including when it has no run on a new branch.

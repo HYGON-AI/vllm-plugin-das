@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Audit the v0.36 runner inventory on CPU without importing model packages."""
+import ast
 import json
 from pathlib import Path
 import sys
@@ -22,14 +23,26 @@ def inventory():
 
 def verify(root, tiers):
     covered = set()
+    functions = {}
     for tier, entries in tiers.items():
         if not entries or len(entries) != len(set(entries)):
             raise ValueError(f"Empty tier or duplicate selector: {tier}")
         for entry in entries:
-            name = entry.split("::", 1)[0]
+            name, separator, function = entry.partition("::")
             path = root / name
             if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
                 raise ValueError(f"Missing or external test in {tier}: {name}")
+            if separator:
+                # The runner selects top-level functions. Do not import device
+                # modules or accept a same-named method after a test is moved.
+                if path not in functions:
+                    tree = ast.parse(path.read_bytes(), filename=str(path))
+                    functions[path] = {
+                        node.name for node in tree.body
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    }
+                if function not in functions[path]:
+                    raise ValueError(f"Missing top-level test in {tier}: {entry}")
             if tier not in runner.QUALIFICATION:
                 covered.add(name)
     discovered = {p.relative_to(root).as_posix()

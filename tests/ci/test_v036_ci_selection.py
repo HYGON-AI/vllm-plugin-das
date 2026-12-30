@@ -16,6 +16,25 @@ EXPECTED = {'v036-source-contract', 'v036-device-gfx936', 'v036-device-gfx938'}
 
 
 class SelectionTests(unittest.TestCase):
+    def test_registration_checks_explicit_functions_without_importing_tests(self):
+        from verify_v036_registration import verify
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = 'tests/vllm036/test_device.py'
+            test = root / name
+            test.parent.mkdir(parents=True)
+            test.write_text('raise RuntimeError("do not import device tests")\n'
+                            'def test_graph(): pass\n'
+                            'async def test_async(): pass\n', encoding='utf-8')
+            tiers = {'device': [name], 'qualify-gfx936': [
+                name + '::test_graph', name + '::test_async']}
+            verify(root, tiers)
+            test.write_text('def test_renamed(): pass\n'
+                            'class TestNested:\n    def test_graph(self): pass\n'
+                            'async def test_async(): pass\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'qualify-gfx936.*::test_graph'):
+                verify(root, tiers)
+
     def test_registration_rejects_unmapped_missing_and_duplicate_tests(self):
         from verify_v036_registration import verify
         with tempfile.TemporaryDirectory() as tmp:
