@@ -1296,12 +1296,17 @@ Adapter L1 matrix. Do not infer model dispatch or latency from a kernel check.
 Build `adapter_extension/`. Pin Core to `770a0d5eab903ce8c34f7fd24334cb190dabae94`.
 Run the current `tests/vllm036` suite through `tools/run_v036_ci.py`. Validate the actual release in installed subprocesses, compare the
 workflow checkout with version.py and keep all existing JUnit and authorization
-checks. An authorized manual candidate takes precedence over the optional
-`HCU_CI_IMAGE_V036` digest. If both are absent, resolve Adapter Daily using
-`HARBOR_SITE`, the approved `hcu/base_env/vllm` repository and the full release
-from trusted main. Resolve the versioned latest tag once on the image builder
-and pass the same validated digest to both devices. Keep this job free of PR
-code and credentials. Stop on a malformed override or lookup failure.
+checks. For every upgrade, derive the full three-part release from trusted Core
+metadata and check it against the release test map. Keep the approved Daily
+and release repositories in that map and compare the Daily path with Adapter
+`ci/line_card.json`. Read the registry from `HARBOR_SITE`. Never hardcode a tag,
+date, digest or version-specific override key in the workflow. Test a different
+release and repository before merging. A trusted manual candidate takes priority
+over the release-specific digest override. When both are absent, resolve the
+versioned Daily tag once per run on the internal image builder. Require the
+same immutable digest on both devices. Do not check out PR code or expose
+credentials during lookup. Fail on malformed overrides or a failed lookup.
+Record the digest as run evidence only. Repeat resolution on the next run.
 Report source checks, independent wheel runs and hosted HCU jobs separately. Check that the
 default branch contains the PR workflow and that a reviewed image digest is available before
 counting hosted coverage. A missing or skipped device job provides no hardware evidence.

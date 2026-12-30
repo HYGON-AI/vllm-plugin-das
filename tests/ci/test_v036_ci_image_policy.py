@@ -37,25 +37,26 @@ class ImagePolicyTests(unittest.TestCase):
 
     def guard(self, image, harbor=None, runner_mode='', *, candidate='',
               event='workflow_dispatch', manual_authorized='true', pr_number='42',
-              release='', probe=None):
+              release='', probe=None, daily='hcu/base_env/vllm'):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'outputs'
-            environment = dict(os.environ, HCU_CI_IMAGE_V036=image,
+            environment = dict(os.environ, RUNTIME_IMAGE=image,
                                HARBOR_SITE=self.harbor if harbor is None else harbor,
                                GITHUB_OUTPUT=str(output), CANDIDATE_IMAGE=candidate,
-                               TARGET_RELEASE=release,
+                               TARGET_RELEASE=release, DAILY_REPOSITORY=daily,
+                               RELEASE_REPOSITORY='jenkins/model_test_env/vllm',
                                GITHUB_EVENT_NAME=event,
                                MANUAL_AUTHORIZED=manual_authorized,
                                RESOLVED_PR_NUMBER=pr_number)
             if runner_mode is None:
-                environment.pop('HCU_CI_RUNNER_MODE_V036', None)
+                environment.pop('HCU_CI_RUNNER_MODE', None)
             else:
-                environment['HCU_CI_RUNNER_MODE_V036'] = runner_mode
+                environment['HCU_CI_RUNNER_MODE'] = runner_mode
             # Exercise the real resolver shell without network or a Docker daemon.
             stubs = """
 docker() { [[ "$*" == "version --format {{.Server.APIVersion}}" ]] && echo 1.47; }
 curl() {
-    [[ "${!#}" == "http://localhost/v1.47/distribution/$HARBOR_SITE/hcu/base_env/vllm:${TARGET_RELEASE#v}-latest/json" ]] || return 1
+    [[ "${!#}" == "http://localhost/v1.47/distribution/$HARBOR_SITE/$DAILY_REPOSITORY:${TARGET_RELEASE#v}-latest/json" ]] || return 1
     [[ -n "$RESULT" ]] || return 1
     printf '%s' "$RESULT"
 }
@@ -66,16 +67,43 @@ curl() {
                 env=environment, capture_output=True, text=True, timeout=10)
             return result.returncode, output.read_text() if output.exists() else ''
 
+    def test_image_policy_tracks_release_and_rejects_foreign_inputs(self):
+        import runpy
+        resolver = runpy.run_path(str(ROOT / '.github/scripts/hcu_ci/resolve_v036_run.py'))
+        policy = resolver['image_policy']
+        version = resolver['VERSION']
+        self.assertTrue(policy('v' + version)['image_variable'].startswith('HCU_CI_IMAGE_V'))
+        self.assertNotIn(version + '-latest', self.resolver)
+        self.assertNotIn('vars.HCU_CI_IMAGE_V', self.resolver)
+        self.assertNotIn('vars.HCU_CI_RUNNER_MODE_V', self.resolver)
+        for release, key in [('v0.36.0', 'v036'), ('v0.37.1', 'v0371')]:
+            self.assertEqual(resolver['TARGET']['release_map'](release).name, f'hcu-test-map-{key}.json')
+        self.assertNotIn('hcu/base_env/vllm', self.resolver)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'map.json'
+            repos = dict(daily='new/runtime/vllm', release='new/published/vllm')
+            path.write_text(json.dumps(dict(release='v0.37.1', image_repositories=repos)))
+            self.assertEqual(policy('v0.37.1', path), dict(image_variable='HCU_CI_IMAGE_V0371',
+                runner_variable='HCU_CI_RUNNER_MODE_V0371',
+                daily_repository=repos['daily'], release_repository=repos['release']))
+            with self.assertRaises(RuntimeError):
+                policy('v0.37.0', path)
+            for invalid in ('../vllm', 'x/vllm:tag', 'x/vllm@sha256:bad', 'x/vllm\nother/vllm'):
+                repos['daily'] = invalid
+                path.write_text(json.dumps(dict(release='v0.37.1', image_repositories=repos)))
+                with self.assertRaises(RuntimeError):
+                    policy('v0.37.1', path)
+
     def test_daily_uses_trusted_release_and_emits_one_immutable_runtime(self):
         self.assertIn('TARGET_RELEASE: ${{ needs.resolve-target.outputs.release }}', self.resolver)
         self.assertIn('hygon-image-build', self.resolver)
         self.assertNotIn('actions/checkout', self.resolver)
         self.assertNotIn('secrets.', self.resolver)
         result = json.dumps({'Descriptor': {'digest': self.digest}})
-        for release in ('v0.36.0', 'v0.37.1'):
-            code, output = self.guard('', release=release, probe=result)
+        for release, repo in [('v0.36.0', 'hcu/base_env/vllm'), ('v0.37.1', 'next/runtime/vllm')]:
+            code, output = self.guard('', release=release, probe=result, daily=repo)
             self.assertEqual(code, 0)
-            self.assertEqual(output.splitlines()[0], 'image=' + self.harbor + '/hcu/base_env/vllm@' + self.digest)
+            self.assertEqual(output.splitlines()[0], f'image={self.harbor}/{repo}@{self.digest}')
         for release, response in [('v0.36', result), ('v0.36.0/path', result),
                                   ('v0.36.0', ''), ('v0.36.0', '{}'),
                                   ('v0.36.0', result.replace('sha256:', 'sha512:'))]:
@@ -183,7 +211,7 @@ curl() {
 
     def test_registry_variable_is_wired_and_pull_credentials_are_device_only(self):
         self.assertIn('HARBOR_SITE: ${{ vars.HARBOR_SITE }}', self.resolver)
-        self.assertIn('HCU_CI_IMAGE_V036: ${{ vars.HCU_CI_IMAGE_V036 }}', self.resolver)
+        self.assertIn('RUNTIME_IMAGE: ${{ vars[needs.resolve-target.outputs.image_variable] }}', self.resolver)
         device = job_block(self.source, 'v036-device-gfx936')
         container = device.split('    container:\n', 1)[1].split('    steps:\n', 1)[0]
         self.assertIn('image: ${{ needs.resolve-device-image.outputs.image }}', container)
@@ -271,7 +299,7 @@ curl() {
                 self.assertEqual(output, '')
 
     def test_both_device_jobs_consume_the_same_resolved_container_contract(self):
-        self.assertIn('HCU_CI_RUNNER_MODE_V036: ${{ vars.HCU_CI_RUNNER_MODE_V036 }}', self.resolver)
+        self.assertIn('HCU_CI_RUNNER_MODE: ${{ vars[needs.resolve-target.outputs.runner_variable] }}', self.resolver)
         for arch in ['gfx936', 'gfx938']:
             block = job_block(self.source, 'v036-device-' + arch)
             self.assertIn('runs-on: ${{ fromJSON(needs.resolve-device-image.outputs.' + arch + '_runner) }}', block)

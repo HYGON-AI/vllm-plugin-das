@@ -16,7 +16,8 @@ SPEC = importlib.util.spec_from_file_location(
 )
 AUTH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(AUTH)
-VERSION, UPSTREAM_SHA = runpy.run_path(str(Path(__file__).with_name("vllm_target.py")))["read_target"]()
+TARGET = runpy.run_path(str(Path(__file__).with_name("vllm_target.py")))
+VERSION, UPSTREAM_SHA = TARGET["read_target"]()
 
 
 def sha(value):
@@ -141,6 +142,23 @@ def resolve(event, environment, github):
     return result
 
 
+def image_policy(release, path=None):
+    """Read only the release policy in the trusted checkout, never the PR tree."""
+    path = path or TARGET["release_map"](release)
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if config["release"] != release:
+        raise AUTH.AuthorizationError("image policy and Core release differ")
+    suffix = TARGET["release_key"](release).upper()
+    values = {"image_variable": "HCU_CI_IMAGE_" + suffix,
+              "runner_variable": "HCU_CI_RUNNER_MODE_" + suffix}
+    for role in ("daily", "release"):
+        repo = config["image_repositories"][role]
+        if not re.fullmatch(r"(?:[a-z0-9][a-z0-9_.-]*/)+vllm", repo):
+            raise AUTH.AuthorizationError("invalid vLLM image repository")
+        values[role + "_repository"] = repo
+    return values
+
+
 def main():
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
@@ -149,6 +167,7 @@ def main():
                                      os.environ["GITHUB_TOKEN"])
         output = resolve(event, os.environ, github)
         output["upstream_sha"] = UPSTREAM_SHA
+        output.update(image_policy(output["release"]))
         AUTH._write_outputs(output)
         print(json.dumps(output, sort_keys=True))
     except (AUTH.AuthorizationError, KeyError, OSError, ValueError, TypeError) as exc:

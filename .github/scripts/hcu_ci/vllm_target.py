@@ -29,6 +29,17 @@ def read_target(path=METADATA):
     return '.'.join(map(str, release)), commit
 
 
+def release_key(release):
+    """Keep existing major/minor identifiers and include a nonzero patch."""
+    if not re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+', release):
+        raise ValueError('expected the complete vLLM release')
+    return release.removesuffix('.0').replace('.', '')
+
+
+def release_map(release):
+    return Path(__file__).resolve().parents[2] / 'configs' / f'hcu-test-map-{release_key(release)}.json'
+
+
 if __name__ == '__main__':
     version, commit = read_target()
     if sys.argv[1:] == ['--commit']:

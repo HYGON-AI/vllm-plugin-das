@@ -49,6 +49,10 @@ jobs:
       manual_authorized: ${{ steps.target.outputs.manual_authorized }}
       dispatch_authorized: ${{ steps.target.outputs.dispatch_authorized }}
       release: ${{ steps.target.outputs.release }}
+      image_variable: ${{ steps.target.outputs.image_variable }}
+      runner_variable: ${{ steps.target.outputs.runner_variable }}
+      daily_repository: ${{ steps.target.outputs.daily_repository }}
+      release_repository: ${{ steps.target.outputs.release_repository }}
       upstream_sha: ${{ steps.target.outputs.upstream_sha }}
     steps:
       - name: Checkout trusted release resolver
@@ -277,7 +281,7 @@ jobs:
     if: github.event_name != 'pull_request_target' && needs.select.outputs.has_jobs == 'true' && needs.authorize-device.outputs.authorized == 'true'
     # Only the trusted metadata lookup needs internal registry access.
     # Never check out submitted code or mount the daemon in a PR job.
-    runs-on: ${{ fromJSON((inputs.candidate_image || vars.HCU_CI_IMAGE_V036) && '["ubuntu-latest"]' || '["self-hosted","hygon-image-build"]') }}
+    runs-on: ${{ fromJSON((inputs.candidate_image || vars[needs.resolve-target.outputs.image_variable]) && '["ubuntu-latest"]' || '["self-hosted","hygon-image-build"]') }}
     permissions: {}
     timeout-minutes: 5
     outputs:
@@ -291,13 +295,15 @@ jobs:
         id: image
         env:
           TARGET_RELEASE: ${{ needs.resolve-target.outputs.release }}
-          HCU_CI_IMAGE_V036: ${{ vars.HCU_CI_IMAGE_V036 }}
+          DAILY_REPOSITORY: ${{ needs.resolve-target.outputs.daily_repository }}
+          RELEASE_REPOSITORY: ${{ needs.resolve-target.outputs.release_repository }}
+          RUNTIME_IMAGE: ${{ vars[needs.resolve-target.outputs.image_variable] }}
           CANDIDATE_IMAGE: ${{ inputs.candidate_image }}
           MANUAL_AUTHORIZED: ${{ needs.resolve-target.outputs.manual_authorized }}
           RESOLVED_PR_NUMBER: ${{ needs.resolve-target.outputs.pr_number }}
           HARBOR_SITE: ${{ vars.HARBOR_SITE }}
           # Default to ARC/K8s; set legacy explicitly to roll back.
-          HCU_CI_RUNNER_MODE_V036: ${{ vars.HCU_CI_RUNNER_MODE_V036 }}
+          HCU_CI_RUNNER_MODE: ${{ vars[needs.resolve-target.outputs.runner_variable] }}
         run: |
           set -euo pipefail
           if [[ ! "${HARBOR_SITE:-}" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
@@ -311,11 +317,11 @@ jobs:
               echo 'A candidate image requires a trusted exact-head manual PR run' >&2
               exit 2
             fi
-            HCU_CI_IMAGE_V036="$CANDIDATE_IMAGE"
+            RUNTIME_IMAGE="$CANDIDATE_IMAGE"
           fi
-          release_repository="${HARBOR_SITE}/jenkins/model_test_env/vllm"
-          runtime_repository="${HARBOR_SITE}/hcu/base_env/vllm"
-          if [[ -z "$HCU_CI_IMAGE_V036" ]]; then
+          release_repository="${HARBOR_SITE}/${RELEASE_REPOSITORY}"
+          runtime_repository="${HARBOR_SITE}/${DAILY_REPOSITORY}"
+          if [[ -z "$RUNTIME_IMAGE" ]]; then
             # Follow Adapter Daily but bind both devices to one manifest.
             # Ask the runner's Docker engine for registry metadata only.
             [[ "$TARGET_RELEASE" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || exit 2
@@ -326,15 +332,15 @@ jobs:
             digest="$(curl -fsS --max-time 30 --retry 2 --unix-socket /var/run/docker.sock \
               "http://localhost/v$api/distribution/$ref/json" |
               python3 -ISB -c 'import json, sys; print(json.load(sys.stdin)["Descriptor"]["digest"])')"
-            HCU_CI_IMAGE_V036="$runtime_repository@$digest"
+            RUNTIME_IMAGE="$runtime_repository@$digest"
           fi
-          if [[ ( "${HCU_CI_IMAGE_V036%@*}" != "$release_repository" \
-                  && "${HCU_CI_IMAGE_V036%@*}" != "$runtime_repository" ) \
-              || ! "${HCU_CI_IMAGE_V036##*@}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo 'HCU_CI_IMAGE_V036 must be an immutable sha256 digest in an approved vllm repository' >&2
+          if [[ ( "${RUNTIME_IMAGE%@*}" != "$release_repository" \
+                  && "${RUNTIME_IMAGE%@*}" != "$runtime_repository" ) \
+              || ! "${RUNTIME_IMAGE##*@}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'RUNTIME_IMAGE must be an immutable sha256 digest in an approved vllm repository' >&2
             exit 2
           fi
-          case "${HCU_CI_RUNNER_MODE_V036:-k8s}" in
+          case "${HCU_CI_RUNNER_MODE:-k8s}" in
             legacy)
               gfx936_runner='["self-hosted","ci","bw1000"]'
               gfx938_runner='["self-hosted","ci","bw1100"]'
@@ -348,14 +354,14 @@ jobs:
               container_options=''
               ;;
             *)
-              echo 'HCU_CI_RUNNER_MODE_V036 must be legacy or k8s' >&2
+              echo 'HCU_CI_RUNNER_MODE must be legacy or k8s' >&2
               exit 2
               ;;
           esac
-          printf 'Resolved runtime image: %s\n' "$HCU_CI_IMAGE_V036"
+          printf 'Resolved runtime image: %s\n' "$RUNTIME_IMAGE"
           {
-            printf 'image=%s\n' "$HCU_CI_IMAGE_V036"
-            printf 'runner_mode=%s\n' "${HCU_CI_RUNNER_MODE_V036:-k8s}"
+            printf 'image=%s\n' "$RUNTIME_IMAGE"
+            printf 'runner_mode=%s\n' "${HCU_CI_RUNNER_MODE:-k8s}"
             printf 'gfx936_runner=%s\n' "$gfx936_runner"
             printf 'gfx938_runner=%s\n' "$gfx938_runner"
             printf 'container_options=%s\n' "$container_options"

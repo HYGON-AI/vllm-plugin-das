@@ -1,6 +1,10 @@
 {
   "version": 1,
   "release": "v0.36.0",
+  "image_repositories": {
+    "daily": "hcu/base_env/vllm",
+    "release": "jenkins/model_test_env/vllm"
+  },
   "jobs": {
     "v036-source-contract": {
       "scope": "CPU source and packaging contracts"
