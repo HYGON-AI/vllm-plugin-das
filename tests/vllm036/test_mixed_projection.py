@@ -111,3 +111,70 @@ def test_mixed_does_not_silently_invent_unsupported_scheme(setup):
     quant.target_scheme_map["Linear"]["weights"]["num_bits"] = 4
     with pytest.raises(ValueError, match="Unsupported mixed"):
         build()
+
+
+@pytest.mark.parametrize("tp_size, rank", [(2, 1), (4, 3)])
+def test_glm5next_core_reloads_scales_and_replicated_shards(monkeypatch, tp_size, rank):
+    """Use real Core TP loaders with a small checkpoint on a nonzero rank."""
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+    from vllm.models.glm5next.common import kda, model
+
+    monkeypatch.setattr(channel_w4a8, "_is_hcu", lambda: True)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    for module in (linear, parameter):
+        for name, value in (("get_tensor_model_parallel_rank", rank),
+                            ("get_tensor_model_parallel_world_size", tp_size)):
+            if hasattr(module, name):
+                monkeypatch.setattr(module, name, lambda value=value: value)
+
+    class ShardModel(model.Glm5NextModel):
+        def __init__(self):
+            nn.Module.__init__(self)
+            self.config = SimpleNamespace(n_routed_experts=None, mla_use_nope=False)
+            self.use_mega_moe = False
+            self.layers = nn.ModuleList([nn.Module()])
+            self.layers[0].self_attn = nn.Module()
+
+    # Never rebind a global Core module in a shared pytest process.
+    module = SimpleNamespace(Glm5NextModel=ShardModel,
+                             _Glm5NextMergedColumnParallelLinear=kda._Glm5NextMergedColumnParallelLinear)
+    mixed._bind_linear(module)
+    mixed._bind_loader(module)
+    quant = CompressedTensorsConfig.from_config({
+        "quant_method": "compressed-tensors",
+        "format": "int-quantized",
+        "ignore": [r"re:.*\.self_attn\.(b|f_a|g_a)_proj$"],
+        "config_groups": {"dense": {
+            "targets": ["Linear"],
+            "weights": dict(type="int", num_bits=8, strategy="channel"),
+            "input_activations": dict(type="int", num_bits=8, strategy="token", dynamic=True),
+        }},
+    })
+    quant.packed_modules_mapping = model.Glm5NextForConditionalGeneration.packed_modules_mapping
+    prefix = "layers.0.self_attn."
+    packed = prefix + "in_proj_qkvbfg_a"
+    names = quant.packed_modules_mapping["in_proj_qkvbfg_a"]
+    widths = [64, 64, 64, 32, 16, 16]
+    core = ShardModel()
+    with torch.device("cpu"):
+        proj = module._Glm5NextMergedColumnParallelLinear(
+            64, widths, (4, 5), tp_size, prefix="language_model.model." + packed,
+            quant_config=quant, bias=False, params_dtype=torch.bfloat16)
+    core.layers[0].self_attn.in_proj_qkvbfg_a = proj
+    scales = [torch.arange(64, dtype=torch.float32).view(-1, 1) + 100 * i for i in range(3)]
+    weights = [torch.arange(width).view(-1, 1).expand(-1, 64).to(
+        torch.int8 if i < 3 else torch.bfloat16) + i * 10 for i, width in enumerate(widths)]
+    assert core.load_weights([(prefix + names[i] + ".weight_scale", scales[i])
+                              for i in (2, 0, 1)]) == {packed + ".parts.0.weight_scale"}
+    assert core.load_weights([(prefix + names[i] + ".weight", weights[i])
+                              for i in reversed(range(6))]) == {
+        packed + ".parts.0.weight", packed + ".parts.1.weight"}
+    qkv, gates = proj.parts
+    torch.testing.assert_close(qkv.weight_scale, torch.cat([s.chunk(tp_size)[rank] for s in scales]))
+    torch.testing.assert_close(qkv.weight, torch.cat([w.chunk(tp_size)[rank] for w in weights[:3]]))
+    torch.testing.assert_close(gates.weight, torch.cat([weights[3].chunk(tp_size)[rank], *weights[4:]]))
+    # Reload a single replicated gate. Its sibling and the rank-local b must survive.
+    updated = weights[4] + 1
+    assert core.load_weights([(prefix + names[4] + ".weight", updated)]) == {packed + ".parts.1.weight"}
+    torch.testing.assert_close(gates.weight, torch.cat([weights[3].chunk(tp_size)[rank], updated, weights[5]]))
