@@ -145,3 +145,41 @@ def test_sparse_prefill_scores_cached_and_new_groups(monkeypatch):
     assert output[-1, :11].tolist() == [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14]
     assert (output[:, 11:] == -1).all()
     torch.testing.assert_close(ring[1, :3, 0, :128], x[-3:])
+
+
+def test_kda_chunk_metadata_recomputed_on_piecewise_replay():
+    """Exercise the real Core KDA boundary and FLA host read without weights."""
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import override_forward_context
+    from vllm.plugins import load_general_plugins
+    from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
+
+    load_general_plugins()
+    from vllm.model_executor.models.bailing_moe_v3 import BailingMoeV3KimiDeltaAttention
+
+    class Context:
+        cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
+
+        @property
+        def attn_metadata(self):
+            # Emulate new request metadata on each replay. Fresh storage is
+            # essential because FLA caches chunk indices by tensor identity.
+            chunks = prepare_chunk_indices(lengths.clone(), 64)
+            output.fill_(chunks.shape[0])
+            return None  # Stop at Core's profiling exit, before layer math.
+
+    with torch.cuda.stream(torch.cuda.Stream()), override_forward_context(Context()):
+        lengths = torch.tensor([0, 16, 32], dtype=torch.int32, device="cuda")
+        output = torch.empty(1, device="cuda")
+        result = torch.empty_like(output)
+        prepare_chunk_indices(lengths.clone(), 64)
+        with BreakableCUDAGraphCapture() as graph:
+            output.zero_()
+            BailingMoeV3KimiDeltaAttention._forward(object(), *([output] * 6))
+            result.copy_(output)
+        assert graph.num_eager_breaks == 1
+        for end, expected in [(32, 2), (145, 4), (81, 3)]:
+            lengths[2].fill_(end)
+            graph.replay()
+            assert result.item() == expected

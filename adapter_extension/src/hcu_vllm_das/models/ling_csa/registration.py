@@ -87,6 +87,14 @@ def _allocate(vllm_config, text):
 def _bind_model(module):
     if not hcu_env.vllm_custom_ops_allowed():
         return
+    from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+
+    # Match upstream Bailing V3. KDA prefill reads dynamic chunk lengths on
+    # the host. Break at the in-place op so replay updates core_attn_out
+    # at the same address. Core keeps FULL decode inside the graph.
+    kda = module.BailingMoeV3KimiDeltaAttention
+    kda._forward = eager_break_during_capture(kda._forward)
+
     model = module.BailingMoeV3ForCausalLM
     init = model.__init__
     load = model.load_weights

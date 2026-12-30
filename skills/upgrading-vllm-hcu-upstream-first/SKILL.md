@@ -26,6 +26,21 @@ requests separately. For image inputs check that the answer matches the
 image. Record commands and results by modality in the PR. Mark blocked or
 untested cases explicitly. Text accuracy alone cannot validate media inputs.
 
+## Check shared attention boundaries before adding a model workaround
+
+Trace variable-length prefill from the registered op to the installed kernel.
+Device reads such as `.tolist()`, `.item()` or a CPU copy need review when
+they depend on current request lengths. Check whether Core already computes
+metadata outside capture or protects the in-place op. Reuse its split point
+when available. Never wrap a fresh-output helper, disable graphs globally or
+change a shared FLA primitive just to handle one model.
+For breakable graphs, test the effective entry point in
+`tests/vllm036/test_breakable_attention_cpu.py`. Extend the table when
+introducing a new dynamic prefill path. Verify PIECEWISE records the
+callback and FULL decode stays captured. Replay with different sequence
+lengths on HCU and verify results change. Check real prefill and decode
+dispatch separately before claiming end-to-end coverage.
+
 ## Hybrid sparse attention backports
 
 Prefer Core's FULL_AND_PIECEWISE default with no forced compilation flags.
