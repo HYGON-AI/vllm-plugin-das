@@ -334,6 +334,13 @@ class GlmLoopHCUAttention(DeepseekV32MLAAttention):
             output[attn_metadata.num_actual_tokens:].zero_()
 
 
+def _read_sparse_bank(layer, owner, query, cache, topk, metadata):
+    """Use the cache owner's format and the current layer's query scale."""
+    if owner.kv_cache_dtype == "fp8_ds_mla":
+        return owner.impl.forward_packed_bank(query, cache, topk, metadata)
+    return local_attention(layer._local_sparse, query, cache, topk, metadata, layer, owner)
+
+
 class GlmLoopHCULaterCycleAttention(GlmLoopHCUAttention):
     """Later-cycle attention: merges cycle-0 Top-K prefix bank with this slot's
     causal sliding-window bank in latent space before multiplying by `W_UV`."""
@@ -392,7 +399,9 @@ class GlmLoopHCULaterCycleAttention(GlmLoopHCUAttention):
         assert topk_indices_buffer is not None
 
         self.loop_source_layer_name = source_layer_name
-        if self._flash_sparse and not self._packed_sparse:
+        if self._flash_sparse and (
+            not self._packed_sparse or self._loop_source_attn.kv_cache_dtype != "fp8_ds_mla"
+        ):
             # The BF16 dual-bank path needs two independent natural-log LSEs.
             # It uses the installed sparse kernel with Core's FlashMLA metadata.
             from hcu_adapter.bridges.vllm_sparse_flashmla import require_available
@@ -457,28 +466,16 @@ class GlmLoopHCULaterCycleAttention(GlmLoopHCUAttention):
         prefix_topk = self.topk_indices_buffer[:num_actual]
         window_topk = self._step_window_indices(attn_metadata)
 
-        if self._packed_sparse:
-            q = torch.cat(q_for_attn, dim=-1) if isinstance(q_for_attn, tuple) else q_for_attn
-            prefix_out, prefix_lse = self.impl.forward_packed_bank(
-                q, source_kv_cache, prefix_topk, source_metadata,
-            )
-            window_out, window_lse = self.impl.forward_packed_bank(
-                q, self.kv_cache, window_topk, attn_metadata,
-            )
-        elif self._local_sparse is not None:
-            q = q_for_attn
-        else:
-            q = impl.prepare_mqa_query(q_for_attn, self)
-        if self._local_sparse is not None:
-            prefix_out, prefix_lse = local_attention(
-                self._local_sparse, q, source_kv_cache, prefix_topk, source_metadata,
-                self, source_layer,
-            )
-            window_out, window_lse = local_attention(
-                self._local_sparse, q, self.kv_cache, window_topk, attn_metadata,
-                self, self,
-            )
         if self._packed_sparse or self._local_sparse is not None:
+            # Core can skip KV quantization independently for either slot.
+            # Resolve the reader from the layer owning each physical cache.
+            q = torch.cat(q_for_attn, dim=-1) if isinstance(q_for_attn, tuple) else q_for_attn
+            prefix_out, prefix_lse = _read_sparse_bank(
+                self, source_layer, q, source_kv_cache, prefix_topk, source_metadata,
+            )
+            window_out, window_lse = _read_sparse_bank(
+                self, self, q, self.kv_cache, window_topk, attn_metadata,
+            )
             merged = torch.empty_like(prefix_out)
             merge_attn_states(
                 merged, prefix_out, prefix_lse.T.contiguous(),
@@ -487,6 +484,7 @@ class GlmLoopHCULaterCycleAttention(GlmLoopHCUAttention):
             self._compute_uv_out(merged, output, num_actual)
             return
 
+        q = impl.prepare_mqa_query(q_for_attn, self)
         pre_csr = self._step_cached_csr(
             (
                 "csr_pre",

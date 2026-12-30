@@ -24,19 +24,28 @@ class PromptReasoningParser(DeepSeekR1ReasoningParser):
                 break
 
     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
-        # Core passes only generated ids, cumulative for streaming usage.
-        # Keep its nested-marker handling when the output opens a span itself.
-        if self._prompt_open and token_ids:
-            # Respect a native fix, including one backported under the same
-            # alias. Never pass a synthetic token to Core or edit its output.
-            native = super().count_reasoning_tokens(token_ids)
-            if native:
-                return native
-            for i, token in enumerate(token_ids):
-                if token == self.start_token_id:
-                    return native
-                if token == self.end_token_id:
-                    return i
+        # Usage is computed from a cumulative prefix, possibly replayed on a
+        # different parser. Do not carry state between calls or add fake ids.
+        native = super().count_reasoning_tokens
+        if (not self._prompt_open or not token_ids
+                or token_ids[0] in (self.start_token_id, self.end_token_id)):
+            return native(token_ids)
+        # A prompt-aware Core counts the first generated content token itself.
+        # Testing the entire output here would confuse a later span with it.
+        if native(token_ids[:1]):
+            return native(token_ids)
+
+        depth = 1
+        count = 0
+        for i, token in enumerate(token_ids):
+            if token == self.start_token_id:
+                depth += 1
+            elif token == self.end_token_id:
+                depth -= 1
+                if not depth:
+                    # The prompt-opened span is complete. Core owns every
+                    # subsequent span, including an incomplete streaming tail.
+                    return count + native(token_ids[i + 1:])
             else:
-                return len(token_ids)
-        return super().count_reasoning_tokens(token_ids)
+                count += 1
+        return count

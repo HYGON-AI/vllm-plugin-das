@@ -90,7 +90,9 @@ def test_local_sparse_queries_and_lse(width, use_fp8):
     torch.testing.assert_close(replay_lse, eager_lse)
 
 
-@pytest.mark.parametrize("mode", ["bf16", "per_tensor", "fp8_ds_mla"])
+@pytest.mark.parametrize("mode", [
+    "bf16", "per_tensor", "fp8_ds_mla", "packed_prefix", "packed_window",
+])
 def test_later_cycle_two_banks_changed_graph(monkeypatch, mode):
     """Check the actual local prefix/window merge against one FP32 softmax."""
     from flash_mla.flash_mla_interface import flash_mla_sparse_fwd
@@ -99,7 +101,8 @@ def test_later_cycle_two_banks_changed_graph(monkeypatch, mode):
 
     torch.manual_seed(54)
     cls = attention.GlmLoopHCULaterCycleAttention
-    packed = mode == "fp8_ds_mla"
+    packed = mode in ("fp8_ds_mla", "packed_window")
+    packed_prefix = mode in ("fp8_ds_mla", "packed_prefix")
     use_fp8 = mode == "per_tensor"
     fmt, dtype = cache_format(use_fp8)
     torch.manual_seed(54)
@@ -128,14 +131,18 @@ def test_later_cycle_two_banks_changed_graph(monkeypatch, mode):
     raw_prefix = prefix.view(torch.uint8) if use_fp8 else prefix
     raw_window = window
     impl = NS(scale=0.06)
-    if packed:
-        from flash_mla import flash_mla_interface
-        from hcu_adapter.kernels.vllm_sparse_flashmla_dtk import build_backend
+    if packed or packed_prefix:
+        from hcu_adapter.bridges.vllm_sparse_flashmla import require_available
+        from vllm.plugins import load_general_plugins
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-        # Use the installed provider and Core's actual head padding and LSE.
-        backend = build_backend(flash_mla_interface).get_impl_cls()
+        # Rebuilding the class would overwrite the registered provider in
+        # this process and invalidate the next layer's ownership check.
+        load_general_plugins()
+        require_available()
+        backend = AttentionBackendEnum.FLASHMLA_SPARSE.get_class().get_impl_cls()
         impl = object.__new__(backend)
-        impl.kv_cache_dtype = fmt = src.kv_cache_dtype = mode
+        impl.kv_cache_dtype = "fp8_ds_mla"
         impl.softmax_scale = impl.scale = 0.06
         impl.sinks = None
         impl.fp8_decode_padded_heads = 64
@@ -150,8 +157,15 @@ def test_later_cycle_two_banks_changed_graph(monkeypatch, mode):
             return storage, torch.cat([x.float() * s.repeat_interleave(128, -1),
                                        rope.float()], -1)
 
-        raw_prefix, prefix = pack(prefix, 2)
-        raw_window, window = pack(window, 3)
+        if packed_prefix:
+            src.kv_cache_dtype = "fp8_ds_mla"
+            src.impl = impl
+            raw_prefix, prefix = pack(prefix, 2)
+        if packed:
+            fmt = "fp8_ds_mla"
+            raw_window, window = pack(window, 3)
+        else:
+            impl = NS(scale=0.06)
     monkeypatch.setattr(attention, "get_attention_context",
                         lambda name: (src_meta, src, raw_prefix, None))
     layer = NS(impl=impl, loop_source_layer_name="prefix", _packed_sparse=packed,
@@ -160,7 +174,7 @@ def test_later_cycle_two_banks_changed_graph(monkeypatch, mode):
                loop_window_offsets=ints(list(range(0, -128, -1))),
                _k_scale=torch.tensor(1.5 if use_fp8 else 1., device="cuda"),
                _q_scale=torch.tensor(0.75 if use_fp8 else 1., device="cuda"),
-               _local_sparse=None if packed else flash_mla_sparse_fwd,
+               _local_sparse=None if packed and packed_prefix else flash_mla_sparse_fwd,
                _build_q_for_attn=lambda nope, packed, count: packed[:count],
                _compute_uv_out=lambda merged, out, count: out.copy_(merged),
                _sequence_positions=cls._sequence_positions)
@@ -280,3 +294,72 @@ def test_fused_mla_cache_bytes_and_first_cycle(monkeypatch, scale, record_proper
     pe.mul_(2)
     graph.replay()
     check(0, 5)
+
+
+@pytest.mark.parametrize("family", ["glm_loop_text", "glm_loop_mtp"])
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("dtype", ["fp8_ds_mla", "auto", "bfloat16"])
+def test_glm_loop_v32_constructor_and_layer_override(monkeypatch, family, explicit, dtype):
+    """Exercise the real platform constructor, Core skip logic and Plugin checks."""
+    import vllm.config
+    from vllm.model_executor.layers.attention import mla_attention as mla
+    from vllm.models.deepseek_v32.attention import DeepseekV32Attention
+    from vllm.plugins import load_general_plugins
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+
+    load_general_plugins()
+    from hcu_vllm_das.models.glm_loop.hcu.attention import GlmLoopHCUAttention
+
+    requested = AttentionBackendEnum.FLASHMLA_SPARSE if explicit else None
+    text = NS(model_type=family, kv_lora_rank=512, qk_rope_head_dim=64,
+              indexer_types=["full", "shared"], num_hidden_layers=2, rope_parameters={})
+    cfg = NS(
+        model_config=NS(hf_text_config=text, rswa_window=None),
+        attention_config=NS(backend=requested, hisparse_config=None,
+                            use_non_causal=False, backend_per_kind={}),
+        cache_config=NS(cache_dtype=dtype, kv_cache_dtype_skip_layers=["0"],
+                        block_size=64, user_specified_block_size=True),
+        parallel_config=NS(decode_context_parallel_size=1, prefill_context_parallel_size=1),
+        speculative_config=None, kv_transfer_config=None,
+    )
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config", lambda: cfg)
+
+    class Selected(Exception):
+        pass
+
+    def stop_before_allocation(*args, **kwargs):
+        raise Selected
+
+    def without_weights(self, config, hf, prefix, topk, *, attn_backend, **kwargs):
+        # Core resolves the layer index, runs the selector and canonicalizes
+        # dtype before allocating quantization state. Skip only the latter.
+        with pytest.raises(Selected):
+            mla.MLAAttention.__init__(
+                self, num_heads=64, scale=0.06, qk_nope_head_dim=128,
+                qk_rope_head_dim=64, v_head_dim=128, q_lora_rank=1536,
+                kv_lora_rank=512, kv_b_proj=None, cache_config=config.cache_config,
+                prefix=prefix, attn_backend=attn_backend, use_sparse=True,
+            )
+        self.impl = object.__new__(self.attn_backend.get_impl_cls())
+        self._fp8_query = (is_quantized_kv_cache(self.kv_cache_dtype)
+                           and self.impl.supports_quant_query_input)
+
+    monkeypatch.setattr(mla, "_init_kv_cache_quant", stop_before_allocation)
+    monkeypatch.setattr(DeepseekV32Attention, "__init__", without_weights)
+    expected = AttentionBackendEnum.FLASHMLA_SPARSE.get_class()
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        for i, effective in enumerate(("auto", dtype)):
+            layer = GlmLoopHCUAttention(vllm_config=cfg, config=text,
+                                        prefix=f"model.layers.{i}.self_attn")
+            assert layer.attn_backend is expected
+            assert layer.attn_backend.get_builder_cls() is expected.get_builder_cls()
+            assert layer.kv_cache_dtype == effective
+            assert layer._packed_sparse == (effective == "fp8_ds_mla")
+            assert not layer._fp8_kv and not layer._fp8_kv_needs_view
+    finally:
+        torch.set_default_dtype(previous)
+    assert cfg.attention_config.backend is requested
+    assert cfg.cache_config.cache_dtype == dtype

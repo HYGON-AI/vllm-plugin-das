@@ -85,3 +85,23 @@ def test_upstream_counter_takes_precedence(monkeypatch):
     parser.set_prompt_token_ids([10])
     monkeypatch.setattr(DeepSeekR1ReasoningParser, "count_reasoning_tokens", lambda self, ids: 2)
     assert parser.count_reasoning_tokens([20, 21, 22, 11]) == 2
+
+
+@pytest.mark.parametrize("alias", ["deepseek_r1", "step5"])
+@pytest.mark.parametrize(("tokens", "counts"), [
+    ((20, 21, 11, 22, 10, 23, 11), [1, 2, 2, 2, 2, 3, 3]),
+    ((20, 10, 21, 11, 22, 11, 23, 10, 24), [1, 1, 2, 2, 3, 3, 3, 3, 4]),
+    ((10, 20, 11, 21, 10, 22, 11), [0, 1, 1, 1, 1, 2, 2]),
+    ((11, 20, 11, 10, 21, 22), [0, 0, 0, 0, 1, 2]),
+])
+def test_prompt_and_generated_spans_accumulate(registry, alias, tokens, counts):
+    install(alias)
+    cls = registry.get_reasoning_parser(alias)
+    assert cls is PromptReasoningParser
+    parser = cls(Tokenizer())
+    parser.set_prompt_token_ids([10, 12])
+    assert [parser.count_reasoning_tokens(tokens[:i])
+            for i in range(1, len(tokens) + 1)] == counts
+    fresh = cls(Tokenizer())
+    fresh.set_prompt_token_ids([10])
+    assert fresh.count_reasoning_tokens(list(tokens)) == counts[-1]

@@ -56,6 +56,25 @@ message or a successful Triton run cannot qualify FlashMLA decode.
 Test sparse MLA separately with `--attention-backend FLASHMLA_SPARSE`
 on compatible models and keep its cache contract separate.
 
+Prefer `--max-model-len -1` for serving. Record the resolved limit, KV
+capacity and a boundary request. When auto sizing is unsupported, find
+the largest stable length for the actual checkpoint, devices and layout.
+Start with Core defaults, raise `--max-num-seqs` and
+`--max-num-batched-tokens` independently and validate the pair under
+concurrent long requests with default graphs. Record headroom, preemption
+and latency. Separate small diagnostic budgets from deployment commands.
+
+Exercise both target and draft constructors with automatic and explicit
+sparse selection. Check the selected metadata builder and the effective KV
+type after Core applies layer skips. For shared attention, replay both
+orientations of mixed packed and unquantized banks with changed page tables.
+Resolve each reader from the owner of its cache.
+
+For reasoning usage, compare every cumulative streaming prefix with the
+complete response. Include a prompt-opened span, a repeated opener, nested
+spans and a later generated span. Counts must never decrease. Keep native
+prompt-aware accounting when available.
+
 ### Mandatory AITER MoE dispatch rule
 
 For ordinary TP, `--moe-backend aiter` selects the installed AITER package.
