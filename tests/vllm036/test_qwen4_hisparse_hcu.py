@@ -89,8 +89,9 @@ def test_qwen4_hisparse_e5m2_host_misses_and_replay():
         expected = (scores.softmax(-1) @ v).transpose(0, 1)
         torch.testing.assert_close(out.cpu().double(), expected, atol=0.01, rtol=0.01)
 
+@pytest.mark.parametrize("padding", [None, 0, 1, 32])
 @torch.inference_mode()
-def test_qwen4_hisparse_core_handle():
+def test_qwen4_hisparse_core_handle(padding):
     from hcu_adapter.kernels.hisparse import ensure_hisparse_ops
     from hcu_vllm_das.attention.qwen4_hisparse import QsaPhysicalReader
     from vllm.v1.hisparse.runtime import (
@@ -109,8 +110,9 @@ def test_qwen4_hisparse_core_handle():
 
     host = torch.zeros((4 * page, width), dtype=torch.uint8, pin_memory=True)
     host[2 * page].view(torch.float8_e5m2).fill_(1.0)
-    hot = torch.zeros(66 * page * width, device="cuda", dtype=torch.uint8)
-    binding = dict(byte_offset=0, block_stride=page * width, num_blocks=66, block_size=page)
+    stride = (page + (padding or 0)) * width
+    hot = torch.zeros(66 * stride, device="cuda", dtype=torch.uint8)
+    binding = dict(byte_offset=0, block_stride=stride, num_blocks=66, block_size=page)
     runtime.bind_host_cache(host)
     runtime.bind_hot_cache(hot, block_table=gpu([list(range(2, 66))]), **binding)
     runtime.request_state_indices = gpu([0])
@@ -121,16 +123,49 @@ def test_qwen4_hisparse_core_handle():
         req_id_per_token=gpu([0]), block_size=page, query_start_loc=gpu([0, 1]),
     )
     handle.prepare_group_for_batch(metadata)
-    reader = QsaPhysicalReader(runtime.hot, 1, 2, "fp8_e5m2")
     query = torch.zeros((1, 16, 256), device="cuda", dtype=torch.bfloat16)
     logical = gpu([[0, page] + [-1] * (topk - 2)])
     original = logical.clone()
     out = torch.empty_like(query)
     scale = torch.tensor(1., device="cuda")
-    reader.decode(handle, query, logical, metadata, out, scale, scale)
+    if padding is None:
+        reader = QsaPhysicalReader(runtime.hot, 1, 2, "fp8_e5m2")
+        reader.decode(handle, query, logical, metadata, out, scale, scale)
+    else:
+        from flash_attn import sparse_gqa_paged_attn_fp8_func
+        from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+
+        from hcu_vllm_das.attention.qwen4_core_hisparse import attend
+
+        group = HiSparseMLAIndexGroup(
+            logical_topk_indices=torch.empty_like(logical),
+            physical_topk_indices=torch.empty_like(logical),
+            valid_topk_counts=torch.empty_like(logical[:, 0]),
+            side_stream=torch.Stream(device="cuda"),
+            logical_topk_ready=torch.Event(), physical_topk_ready=torch.Event(),
+            has_indexer=False, caches=[handle],
+        )
+        layer = SimpleNamespace(
+            index_group=group, hisparse_cache=handle, topk_indices_buffer=logical,
+            num_kv_heads=2, head_dim=256, kv_cache_dtype="fp8_e5m2",
+            impl=SimpleNamespace(_hcu_qsa_reader=sparse_gqa_paged_attn_fp8_func),
+            _k_scale=scale, _v_scale=scale,
+        )
+        attend(layer, query, metadata, out, metadata.req_id_per_token)
     torch.testing.assert_close(logical, original)
     torch.testing.assert_close(out, torch.full_like(out, 0.5), rtol=0, atol=0)
     assert runtime.index_group.shared_topk.swap_counts.item() == 1
+    if padding is not None:
+        host[3 * page].view(torch.float8_e5m2).fill_(2.0)
+        graph = torch.cuda.CUDAGraph()
+        runtime.begin_forward()
+        with torch.cuda.graph(graph):
+            attend(layer, query, metadata, out, metadata.req_id_per_token)
+        logical[:, 1] = 2 * page
+        for copies in (1, 0):
+            graph.replay()
+            torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
+            assert runtime.index_group.shared_topk.swap_counts.item() == copies
 
 
 @torch.inference_mode()

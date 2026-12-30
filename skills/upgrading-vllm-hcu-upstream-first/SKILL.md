@@ -1404,6 +1404,11 @@ PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、Specu
 
 v0.36 的 Qwen4 QSA 从官方 qsa_indexer 取得元数据和缓存，沿用 get_kv_cache_config 的 manager_config，仅替换必要的 spec。图调度分别验按解码宽度和按 token 数索引的路径。HCU FP8 KV 匹配复用 Adapter 的 FP8_KV_DTYPE。架构匹配后还要检查本地算子可用性。配置测试、设备测试、模型精度分开记录。
 
+Qwen4 QSA 优先用 Core 的 `--attention-config.hisparse_config.auto_total_host_mem_gib`。
+沿用 Core 分页、预填充和换入管理。旧 `hcu_qwen4_hisparse` 仅供兼容，不同时启用。
+HCU 选点已展开，物理行号已计入页间填充。用非零偏移和非紧凑页复测，禁止二次展开或重复计算填充。
+对照相同权重、TP、KV 精度的开关两组。短请求和 HumanEval 通过后仍需另验主机换入字节、长上下文与 MTP。
+
 Qwen4 W8A8 先核对 Core 加载后的 `text_config.layer_types` 和 `indexer_n_heads`。
 正式架构 `Qwen4MoeForConditionalGeneration` 沿用 Core 的 Qwen4Exp 实现。
 用真实主注意力 builder 复测，长度取自 raw indexer，KV 页地址取自主层。

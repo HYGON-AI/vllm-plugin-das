@@ -152,6 +152,12 @@ def install():
         options = _checked_hisparse(
             (getattr(vllm_config, "additional_config", None) or {}).get("hcu_qwen4_hisparse")
         )
+        official = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None)
+        if official is not None and options is not None:
+            raise ValueError("Choose either Core HiSparse or the legacy QSA mirror")
+        if official is not None and not optional_custom_ops_allowed():
+            raise ValueError("HCU QSA HiSparse requires custom ops")
+        original_cfg = vllm_config
         if options is not None:
             from .qwen4_host_cache import QsaHostCache, geometry, select_layer
 
@@ -209,9 +215,18 @@ def install():
             if getattr(device, "gcnArchName", "").split(":")[0] == "gfx938":
                 self.indexer._hcu_qsa_large_batch_selector = _load_native_selector()
 
+        if official is not None:
+            from . import qwen4_core_hisparse
+
+            qwen4_core_hisparse.bind(self, original_cfg, config)
+
     @wraps(cache_spec)
     def get_spec(self, vllm_config):
         spec = cache_spec(self, vllm_config)
+        if getattr(self, "hisparse_cache", None) is not None:
+            from .qwen4_core_hisparse import sparse_spec
+
+            return sparse_spec(self, spec)
         host = _checked_hisparse(getattr(self.impl, "_hcu_hisparse", None))
         if host is None or not host.resident_size:
             return spec
@@ -243,6 +258,13 @@ def install():
 
     @wraps(update_cache)
     def update(self, layer, key, value, kv_cache, slot_mapping, *, positions=None):
+        if getattr(layer, "hisparse_cache", None) is not None:
+            from .qwen4_core_hisparse import write
+
+            return write(layer, key, value, slot_mapping, positions, write_cache)
+        return write_cache(self, layer, key, value, kv_cache, slot_mapping, positions=positions)
+
+    def write_cache(self, layer, key, value, kv_cache, slot_mapping, *, positions=None):
         if getattr(self, "_hcu_qsa_reader", None) is None or self.kv_cache_dtype != _E5M2:
             return update_cache(self, layer, key, value, kv_cache, slot_mapping, positions=positions)
         if slot_mapping.numel():
@@ -265,6 +287,10 @@ def install():
 
     @wraps(run_attention)
     def attend(self, layer, query, kv_cache, attn_metadata, output, *, token_to_req):
+        if getattr(layer, "hisparse_cache", None) is not None:
+            from .qwen4_core_hisparse import attend as run_hisparse
+
+            return run_hisparse(layer, query, attn_metadata, output, token_to_req)
         vendor = getattr(self, "_hcu_qsa_reader", None)
         if vendor is None:
             return run_attention(
