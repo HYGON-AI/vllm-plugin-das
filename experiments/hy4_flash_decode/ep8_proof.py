@@ -8,6 +8,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from ep8_act_config import audit_capture, selection
 from ep8_tail_checks import ROWS, audit
 
 
@@ -54,6 +55,11 @@ def read_flags(trial, bucket):
     active = int(arg("max-num-active-seqs"))
     comp = json.loads(arg("compilation-config"))
     fx = env.get("HY4_EP8_FX", "0")
+    act = env.get("HY4_EP8_ACT")
+    if act is not None:
+        selection(act)
+        if fx != "0" or comp.get("mode") != 3:
+            raise ValueError("Activation fusion expects the Inductor graph")
     if fx not in ("0", "1"):
         raise ValueError("Unknown compilation control")
     if fx == "1":
@@ -115,6 +121,7 @@ def read_flags(trial, bucket):
         "mode": mode,
         "variant": variant,
         "fx": fx == "1",
+        "act": act,
         "chain": chain == "2048",
         "score_cap": int(score_cap),
         "slots": slots == "1",
@@ -130,6 +137,7 @@ def read_flags(trial, bucket):
 
 def check_text(text, info):
     ranks = set(range(8))
+    audit_capture(text, info.get("act"), ROWS)
     if info.get("fx"):
         backends = re.findall(r"compilation_config=\{[^\n]*?'backend': '([^']+)'", text)
         if set(backends) != {"eager"}:

@@ -113,6 +113,22 @@ def compile_cases(root):
                 )
             )
             entries.append(build(op._flash_sigmoid_gate, inputs, (1.0, True, None), 4))
+    from ep8_act_op import _ep8_act_quant
+
+    for k, block in [(1536, 2048), (8192, 8192), (16384, 16384)]:
+        for precise in (True, False):
+            for waves in (2, 4, 8):
+                params = {
+                    "K": k,
+                    "BLOCK": block,
+                    "SHARED": k == 1536,
+                    "PRECISE": precise,
+                }
+                sig = "*bf16 *bf16 *i8 *fp32"
+                if k == 1536:
+                    params["G"] = None
+                    sig = "*bf16 *i8 *fp32"
+                entries.append(build(_ep8_act_quant, sig, params, waves))
     return entries
 
 

@@ -60,18 +60,24 @@ def merge(operations):
     )
 
 
-def plan(base, features, core=None):
+def plan(base, features, core=None, widths=None):
     requested = set(features)
     if (
         base not in timers.BASES
         or len(requested) != len(features)
-        or not requested
+        or (not requested and widths is None)
         or requested.difference(OPTIONS)
     ):
         raise ValueError("Choose distinct features on a qualified EP8 base")
     if ("chain" in requested) != (core is not None):
         raise ValueError("Only the iHC chain requires an extra core directory")
     ops = []
+    if widths is not None:
+        if "fx" in requested:
+            raise ValueError("INT8 activation experiment requires Inductor")
+        from stage_ep8_act import additions
+
+        ops.append(additions(widths))
     if "chain" in requested:
         ops.append(
             (chain.PATCHES, chain.additions(core.resolve(strict=True)), chain.cli)
@@ -99,9 +105,13 @@ def plan(base, features, core=None):
     return merge(ops)
 
 
-def build(work, base, dest, features, core=None):
+def build(work, base, dest, features, core=None, widths=None):
     return create(
-        work, base, dest, *plan(base, features, core), only_short="score" in features
+        work,
+        base,
+        dest,
+        *plan(base, features, core, widths),
+        only_short="score" in features,
     )
 
 
@@ -111,5 +121,6 @@ if __name__ == "__main__":
     p.add_argument("dest")
     p.add_argument("features", nargs="+", choices=OPTIONS)
     p.add_argument("--core", type=Path)
+    p.add_argument("--widths")
     a = p.parse_args()
-    print(build(Path.cwd(), a.base, a.dest, a.features, a.core))
+    print(build(Path.cwd(), a.base, a.dest, a.features, a.core, a.widths))
