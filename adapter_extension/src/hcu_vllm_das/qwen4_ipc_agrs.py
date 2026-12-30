@@ -177,6 +177,7 @@ class IpcAgRs2Gpu:
         self._owned: list[int] = []
         self._imported: list[int] = []
         self.closed = False
+        self.int8_dispatch = False
 
         with torch.cuda.device(device), torch.inference_mode(False):
             try:
@@ -467,6 +468,8 @@ def _get_or_init_comm(manager, dist_group, device: torch.device, lib) -> IpcAgRs
         logger.warning("Failed to initialize 2-GPU HSW IPC AG+RS: %s", exc)
         comms[key] = None
         return None
+    if manager._hcu_ipc_int8_config is not None:
+        comm.int8_dispatch = _agree_int8(manager._hcu_ipc_int8_config, dist_group.cpu_group)
     comms[key] = comm
     logger.info(
         "Qwen4 enabled pure-HIP 2-GPU HSW IPC AG+RS on group '%s' (rank=%d, region=%d MB)",
@@ -483,34 +486,61 @@ def _norm_sizes(sizes) -> list[int]:
     return [int(x) for x in sizes]
 
 
-def _can_dispatch_int8(config) -> bool:
-    # Only the Qwen4 AITER INT8 experts consume _hcu_prequant. Other backends
-    # need real BF16 activations, even when their hidden width is also 2048.
-    if getattr(getattr(config, "kernel_config", None), "moe_backend", None) != "aiter":
-        return False
+def _is_qwen4_aiter(config) -> bool:
     hf = getattr(getattr(config, "model_config", None), "hf_config", None)
-    if getattr(hf, "model_type", None) not in (
-        "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text",
-    ):
-        return False
-    schemes = getattr(getattr(config, "quant_config", None), "target_scheme_map", None)
-    if not isinstance(schemes, dict):
-        return False
-    scheme = schemes.get("RoutedExperts", schemes.get("Linear"))
-    if not isinstance(scheme, dict):
-        return False
-    weight, act = scheme.get("weights"), scheme.get("input_activations")
     return (
-        all(
-            getattr(q, "type", None) == "int"
-            and getattr(q, "num_bits", None) == 8
-            and getattr(q, "symmetric", False)
-            for q in (weight, act)
+        getattr(getattr(config, "kernel_config", None), "moe_backend", None) == "aiter"
+        and getattr(hf, "model_type", None) in (
+            "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text",
         )
-        and getattr(weight, "dynamic", None) is False
-        and getattr(act, "dynamic", None) is True
-        and getattr(act, "strategy", None) == "token"
     )
+
+
+def _can_dispatch_int8(config) -> bool:
+    # The manager is shared by all MoE layers. Only the methods resolved by
+    # Core reflect per-projection ignores, target precedence and name mapping.
+    compilation = getattr(config, "compilation_config", None)
+    names = getattr(compilation, "static_all_moe_layers", None)
+    layers = getattr(compilation, "static_forward_context", None)
+    if not names or not layers:
+        return False
+    from .moe.int8_experts import HcuAiterInt8Experts
+
+    for name in names:
+        routed = getattr(layers.get(name), "routed_experts", None)
+        method = getattr(routed, "quant_method", None)
+        kernel = getattr(method, "moe_kernel", None)
+        if type(getattr(kernel, "fused_experts", None)) is not HcuAiterInt8Experts:
+            return False
+        weight = getattr(method, "weight_quant", None)
+        act = getattr(method, "input_quant", None)
+        if not (
+            all(
+                getattr(q, "type", None) == "int"
+                and getattr(q, "num_bits", None) == 8
+                and getattr(q, "symmetric", False)
+                for q in (weight, act)
+            )
+            and getattr(weight, "strategy", None) == "channel"
+            and getattr(weight, "dynamic", None) is False
+            and getattr(act, "dynamic", None) is True
+            and getattr(act, "strategy", None) == "token"
+        ):
+            return False
+    return True
+
+
+def _agree_int8(config, cpu_group) -> bool:
+    # One vote during communicator setup, never during capture or per token.
+    # Even a local inspection failure must enter the peer's collective.
+    try:
+        supported = _can_dispatch_int8(config)
+    except Exception:
+        logger.warning("Unable to verify Qwen4 IPC experts, keeping BF16", exc_info=True)
+        supported = False
+    agreed = torch.tensor(int(supported), dtype=torch.int32, device="cpu")
+    dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=cpu_group)
+    return bool(agreed.item())
 
 
 def _native_collectives(cls) -> bool:
@@ -525,15 +555,14 @@ def _native_collectives(cls) -> bool:
     return True
 
 
-def _ipc_mode(manager, available: bool) -> int:
-    """Agree once at construction, before either peer exchanges IPC handles."""
-    from vllm.config import get_current_vllm_config_or_none
+def _ipc_mode(manager, available: bool, config) -> int:
+    """Agree on IPC availability and eligibility for the later expert check."""
 
     mode = 0
     if available:
         mode = 1
         if (manager.use_ep and os.environ.get("VLLM_HCU_IPC_INT8_DISPATCH", "1") != "0"
-                and _can_dispatch_int8(get_current_vllm_config_or_none())):
+                and _is_qwen4_aiter(config)):
             mode = 2
     # A missing library, a preinstalled proxy, or a different backend on one
     # worker must downgrade the whole group to Core or ordinary BF16 IPC.
@@ -561,10 +590,14 @@ def install_ipc_agrs() -> None:
     @functools.wraps(orig_init)
     def patched_init(self, *args, **kwargs):
         orig_init(self, *args, **kwargs)
-        # Core sets the model context during construction, not every forward.
-        mode = _ipc_mode(self, lib is not None)
+        # Core sets the model context here but registers its MoE runners
+        # later, before the first eager forward initializes the communicator.
+        from vllm.config import get_current_vllm_config_or_none
+
+        config = get_current_vllm_config_or_none()
+        mode = _ipc_mode(self, lib is not None, config)
         self._hcu_ipc_enabled = mode > 0
-        self._hcu_ipc_int8 = mode == 2
+        self._hcu_ipc_int8_config = config if mode == 2 else None
 
     patched_init._hcu_ipc_agrs = True
     AgRsAll2AllManager.__init__ = patched_init
@@ -618,8 +651,10 @@ def install_ipc_agrs() -> None:
             # Pre-AllGather INT8 MoE Transport: quantize local [M_local, 2048]
             # once before HSW IPC AG, halving HSW bytes and per_token_quant work!
             if (
-                extra_tensors is None
-                and getattr(self, "_hcu_ipc_int8", False)
+                # A wrapper may normalize None to [] on just one rank.
+                # Both forms send the same three tensors.
+                (extra_tensors is None or len(extra_tensors) == 0)
+                and getattr(comm, "int8_dispatch", False)
                 and hidden_states.is_cuda
                 and hidden_states.dtype == torch.bfloat16
                 and hidden_states.ndim == 2
@@ -653,7 +688,9 @@ def install_ipc_agrs() -> None:
                     g_hq, g_hs, g_w, g_ids = gather(*args)
                     torch.mul(g_hq, g_hs, out=carrier)
                 carrier._hcu_prequant = (g_hq, g_hs)
-                carrier._hcu_prequant_version = carrier._version
+                carrier._hcu_prequant_version = (id(carrier), carrier._version)
+                if extra_tensors is not None:
+                    return carrier, g_w, g_ids, []
                 return carrier, g_w, g_ids
 
             tensors = [hidden_states, topk_weights, topk_ids]
@@ -723,6 +760,7 @@ def install_ipc_agrs() -> None:
                 if comm is not None:
                     comm.close()
             comms.clear()
+        self._hcu_ipc_int8_config = None
         return orig_destroy(self)
 
     AgRsAll2AllManager.dispatch_router_logits = patched_dispatch_router_logits

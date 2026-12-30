@@ -265,7 +265,12 @@ def ipc_prequant(hidden_states):
     if pair is None:
         return None
     version = getattr(hidden_states, "_hcu_prequant_version", None)
-    if version is not None and hidden_states._version != version:
+    # Python copies preserve attributes but reset the version counter or
+    # produce an inference tensor without one. Only reuse the original pair.
+    if version is not None and (
+        hidden_states.is_inference()
+        or version != (id(hidden_states), hidden_states._version)
+    ):
         return None
     if not isinstance(pair, tuple) or len(pair) != 2:
         raise ValueError("Expected IPC INT8 activations and per-token scales")

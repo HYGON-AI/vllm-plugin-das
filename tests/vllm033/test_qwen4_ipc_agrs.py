@@ -73,27 +73,14 @@ def test_non_gfx936_workers_skip_packaged_binary_and_build(packaged, monkeypatch
 
 
 @pytest.mark.parametrize("backend", ["auto", "triton", "aiter"])
-def test_int8_carrier_requires_matching_experts(backend):
-    scheme = {
-        "weights": SimpleNamespace(type="int", num_bits=8, symmetric=True, dynamic=False),
-        "input_activations": SimpleNamespace(
-            type="int", num_bits=8, symmetric=True, dynamic=True, strategy="token"
-        ),
-    }
-    schemes = {"Linear": scheme}
+def test_int8_carrier_requires_matching_backend(backend):
     config = SimpleNamespace(
         kernel_config=SimpleNamespace(moe_backend=backend),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_moe")),
-        quant_config=SimpleNamespace(target_scheme_map=schemes),
     )
-    assert ipc._can_dispatch_int8(config) is (backend == "aiter")
-    schemes["RoutedExperts"] = {}
-    assert not ipc._can_dispatch_int8(config)
-    schemes["RoutedExperts"] = scheme
-    scheme["weights"].num_bits = 4
-    assert not ipc._can_dispatch_int8(config)
-    config.quant_config = None
-    assert not ipc._can_dispatch_int8(config)
+    assert ipc._is_qwen4_aiter(config) is (backend == "aiter")
+    config.model_config.hf_config.model_type = "other"
+    assert not ipc._is_qwen4_aiter(config)
 
 
 @pytest.fixture
@@ -130,7 +117,7 @@ def manager_cls(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm.distributed.device_communicators.all2all",
                         SimpleNamespace(AgRsAll2AllManager=Manager))
     monkeypatch.setattr(ipc, "_load_ipc_agrs_lib", object)
-    monkeypatch.setattr(ipc, "_can_dispatch_int8", lambda cfg: True)
+    monkeypatch.setattr(ipc, "_is_qwen4_aiter", lambda cfg: True)
     monkeypatch.setattr(ipc.dist, "all_reduce", lambda *a, **k: None)
     monkeypatch.delenv("VLLM_HCU_IPC_AGRS", raising=False)
     monkeypatch.delenv("VLLM_HCU_IPC_INT8_DISPATCH", raising=False)
@@ -170,7 +157,102 @@ def test_common_transport_selected_before_first_dispatch(monkeypatch, manager_cl
     ipc.install_ipc_agrs()
     manager = manager_cls()
     assert manager._hcu_ipc_enabled is (peer > 0)
-    assert manager._hcu_ipc_int8 is (peer == 2)
+    assert (manager._hcu_ipc_int8_config is not None) is (peer == 2)
+
+
+@pytest.mark.parametrize("case", [
+    "pure", "all_ignored", "layer_ignored", "layer_w4a8", "asymmetric",
+    "other_kernel", "missing_runner", "peer_mixed", "inspection_error",
+])
+def test_dispatch_uses_resolved_experts_on_both_ranks(manager_cls, monkeypatch, case):
+    class Int8Experts:
+        pass
+
+    class Comm:
+        def __init__(self, lib, group, device):
+            self.rank = 0
+            self.region_bytes = 8192
+            self.int8_dispatch = False
+
+        def can_all_gather(self, tensors, sizes):
+            return True
+
+        def all_gatherv(self, tensors, sizes):
+            return [torch.cat([x, x]) for x in tensors]
+
+        def quant_all_gatherv(self, x, w, ids, sizes):
+            x, w, ids = self.all_gatherv([x, w, ids], sizes)
+            return x.round().to(torch.int8), torch.ones(2, 1), w, ids
+
+    monkeypatch.setattr(ipc, "IpcAgRs2Gpu", Comm)
+    monkeypatch.setitem(sys.modules, "hcu_vllm_das.moe.int8_experts",
+                        SimpleNamespace(HcuAiterInt8Experts=Int8Experts))
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state",
+                        SimpleNamespace(in_the_same_node_as=lambda *a, **kw: [True, True]))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+
+    # The global Linear scheme is identical in every case. Core only populates
+    # the registry after the communication manager has been constructed.
+    weight = SimpleNamespace(type="int", num_bits=8, symmetric=True,
+                             dynamic=False, strategy="channel")
+    act = SimpleNamespace(type="int", num_bits=8, symmetric=True,
+                          dynamic=True, strategy="token")
+    scheme = {"weights": weight, "input_activations": act}
+    layers, names = {}, []
+    config = SimpleNamespace(
+        quant_config=SimpleNamespace(target_scheme_map={"Linear": scheme}),
+        compilation_config=SimpleNamespace(static_forward_context=layers,
+                                           static_all_moe_layers=names),
+    )
+    monkeypatch.setattr(sys.modules["vllm.config"], "get_current_vllm_config_or_none",
+                        lambda: config)
+    ipc.install_ipc_agrs()
+    manager = manager_cls()
+    assert not ipc._can_dispatch_int8(config)
+    for i in (2, 3, 4):
+        name = f"model.layers.{i}.mlp.experts"
+        names.append(name)
+        method = SimpleNamespace(
+            weight_quant=SimpleNamespace(**vars(weight)), input_quant=SimpleNamespace(**vars(act)),
+            moe_kernel=SimpleNamespace(fused_experts=Int8Experts()),
+        )
+        if case == "all_ignored" or (i == 3 and case == "layer_ignored"):
+            method = SimpleNamespace(moe_kernel=None)
+        elif i == 3:
+            if case == "layer_w4a8":
+                method.weight_quant.num_bits = 4
+            elif case == "asymmetric":
+                method.input_quant.symmetric = False
+            elif case == "other_kernel":
+                method.moe_kernel.fused_experts = object()
+            elif case == "missing_runner":
+                continue
+        layers[name] = SimpleNamespace(routed_experts=SimpleNamespace(quant_method=method))
+
+    if case == "inspection_error":
+        def unavailable(config):
+            raise RuntimeError("expert not initialized")
+        monkeypatch.setattr(ipc, "_can_dispatch_int8", unavailable)
+    votes = []
+
+    def agree(vote, *, op, group):
+        assert group is manager.cpu_group and op == ipc.dist.ReduceOp.MIN
+        votes.append(vote.item())
+        if case == "peer_mixed":
+            vote.zero_()
+
+    monkeypatch.setattr(ipc.dist, "all_reduce", agree)
+    x = torch.full((1, 2048), 0.25, dtype=torch.bfloat16)
+    x[0, 1] = 127
+    for _ in range(2):
+        y, _, _ = manager.dispatch(x, torch.ones(1, 8), torch.zeros(1, 8, dtype=torch.int32))
+        assert (ipc_prequant(y) is not None) is (case == "pure")
+        if case == "pure":
+            assert y[0, 0] == 0
+        else:
+            assert torch.equal(y.view(torch.int16), x.repeat(2, 1).view(torch.int16))
+    assert votes == [int(case in ("pure", "peer_mixed"))]
 
 
 @pytest.mark.parametrize("inplace", [False, True])
@@ -178,6 +260,8 @@ def test_common_transport_selected_before_first_dispatch(monkeypatch, manager_cl
 def test_wrapped_dispatch_preserves_bf16_and_invalidates_edits(
     manager_cls, monkeypatch, inplace, inference
 ):
+    import copy
+
     ipc.install_ipc_agrs()
     dispatch = manager_cls.dispatch
     seen = []
@@ -198,13 +282,38 @@ def test_wrapped_dispatch_preserves_bf16_and_invalidates_edits(
         s = torch.full((2, 1), 3 / 127)
         w = torch.ones(1, 8)
         ids = torch.zeros(1, 8, dtype=torch.int32)
-        comm = SimpleNamespace(rank=0, region_bytes=8192,
+        comm = SimpleNamespace(rank=0, region_bytes=8192, int8_dispatch=True,
                                quant_all_gatherv=lambda *args: (q, s, w, ids))
         manager._hcu_ipc_comms = {id(manager): comm}
         x, _, _ = manager.dispatch(torch.zeros(1, 2048, dtype=torch.bfloat16), w, ids)
         assert seen[0][0] is q and seen[0][1] is s
         assert torch.all(x == 10)
         assert ipc_prequant(x) is None
+        if inplace:
+            for copied in (copy.copy(x), copy.deepcopy(x)):
+                assert torch.all(copied == 10)
+                assert ipc_prequant(copied) is None
+
+
+def test_empty_extras_match_absent_extras_on_peer(manager_cls, monkeypatch):
+    ipc.install_ipc_agrs()
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    x = torch.ones(1, 2048, dtype=torch.bfloat16)
+    w = torch.ones(1, 8)
+    ids = torch.zeros(1, 8, dtype=torch.int32)
+    q, scale = torch.ones(2, 2048, dtype=torch.int8), torch.ones(2, 1)
+    for rank, extras in enumerate((None, [])):
+        manager = manager_cls()
+        comm = SimpleNamespace(
+            rank=rank, region_bytes=8192, int8_dispatch=True,
+            quant_all_gatherv=lambda *args: (q, scale, w, ids),
+            can_all_gather=lambda *args: False,
+        )
+        manager._hcu_ipc_comms = {id(manager): comm}
+        hidden, _, _, *rest = manager.dispatch(x, w, ids, extra_tensors=extras)
+        assert ipc_prequant(hidden)[0] is q
+        assert rest == ([] if extras is None else [[]])
+        assert manager.dispatch(x, w, ids, extra_tensors=[w]) == 3
 
 
 @pytest.mark.parametrize("mode", ["fused", "legacy", "proxy", "rebound", "error"])
@@ -237,6 +346,7 @@ def test_quant_dispatch_writes_once_and_respects_proxies(manager_cls, monkeypatc
         return 0
 
     comm = object.__new__(ipc.IpcAgRs2Gpu)
+    comm.int8_dispatch = True
     comm.rank, comm.device = 0, x.device
     comm.region_bytes, comm.slot_bytes = 8192, 16384
     comm.data_ptrs = comm.flag_ptrs = [0, 0]
