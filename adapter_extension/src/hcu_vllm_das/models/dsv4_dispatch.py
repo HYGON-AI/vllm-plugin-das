@@ -8,9 +8,11 @@ from pathlib import Path
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
 )
-from vllm.models.deepseek_v4.amd import dspark as core_dspark
-from vllm.models.deepseek_v4.amd import model as core_model
-from vllm.models.deepseek_v4.amd import mtp as core_mtp
+from vllm.models.deepseek_v4.amd import (
+    dspark as core_dspark,
+    model as core_model,
+    mtp as core_mtp,
+)
 
 from ..adapter_api import optional_adapter_module
 from ..dsv4_registration import is_channel_quantization

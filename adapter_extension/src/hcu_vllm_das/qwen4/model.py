@@ -13,7 +13,7 @@ if current_platform.is_rocm():
     from vllm.models.qwen4_exp.amd import ple_layer
 
     from .fp8_ple import install as install_ple_precision
-    from .ple_amd import HcuQwen4NGramEmbedding
+    from .ple_loader import HcuQwen4NGramEmbedding
 
     ple_layer.Qwen4ExpNGramEmbedding = HcuQwen4NGramEmbedding
     install_ple_precision(ple_layer.Qwen4ExpPLELayer)
@@ -55,13 +55,13 @@ class _PLECheckpointLoader:
         super().__init__(*args, **kwargs)
 
     def load_weights(self, weights):
-        from .ple_amd import ple_checkpoint_loading
+        from .ple_loader import ple_checkpoint_loading
 
         with ple_checkpoint_loading(self):
             return super().load_weights(weights)
 
     def _hcu_ple_weight_update(self, action):
-        from .ple_amd import ple_weight_update
+        from .ple_loader import ple_weight_update
 
         ple_weight_update(self, action)
 
