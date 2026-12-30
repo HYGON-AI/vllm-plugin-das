@@ -44,8 +44,19 @@ def check_dispatch(environment, github, parent, number, head):
     while time.monotonic() < deadline:
         run = AUTH.read_with_retry(github, path, deadline=deadline)
         if (run.get("event") != "pull_request_target" or run.get("path") != WORKFLOW
-                or run.get("status") != "in_progress" or str(run.get("id")) != parent):
+                or str(run.get("id")) != parent or run.get("conclusion") is not None):
             raise AUTH.AuthorizationError("invalid or inactive authorization run")
+        # The child may be scheduled before the parent confirmation job.
+        # A queued run can only be polled, never used to grant access.
+        status = run.get("status")
+        if status in ("queued", "waiting", "pending", "requested"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(10, remaining))
+            continue
+        if status != "in_progress":
+            raise AUTH.AuthorizationError("inactive authorization run")
         jobs = AUTH.read_with_retry(
             github, path + "/jobs?filter=latest&per_page=100", deadline=deadline
         )["jobs"]

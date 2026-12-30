@@ -384,6 +384,38 @@ class DispatchTests(unittest.TestCase):
                 with self.assertRaises(RESOLVER.AUTH.AuthorizationError):
                     RESOLVER.resolve(event, env, github)
 
+    def test_queued_parent_cannot_authorize_before_confirm_job_starts(self):
+        event, env, parent, job, pull, _ = self.child_context()
+        for state in ('queued', 'waiting', 'pending', 'requested'):
+            api = Mock(side_effect=[dict(parent, status=state), parent,
+                                    {'jobs': [job]}, pull])
+            with self.subTest(state=state), patch.object(RESOLVER.time, 'sleep') as delay:
+                self.assertEqual(RESOLVER.resolve(event, env, api)['dispatch_authorized'], 'true')
+                self.assertEqual(api.call_args_list[0], api.call_args_list[1])
+                delay.assert_called_once_with(10)
+
+    def test_queued_parent_still_requires_identity_and_expires(self):
+        event, env, parent, *_ = self.child_context()
+        for change in ({'id': 78}, {'path': 'other.yml'}, {'event': 'push'},
+                       {'conclusion': 'cancelled'}, {'status': 'unknown'}):
+            api = Mock(return_value={**parent, 'status': 'queued', **change})
+            with self.subTest(change=change), patch.object(RESOLVER.time, 'sleep') as delay:
+                with self.assertRaises(RESOLVER.AUTH.AuthorizationError):
+                    RESOLVER.resolve(event, env, api)
+                api.assert_called_once()
+                delay.assert_not_called()
+        now = 0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        api = Mock(return_value=dict(parent, status='queued'))
+        with patch.object(RESOLVER.time, 'monotonic', lambda: now), patch.object(RESOLVER.time, 'sleep', sleep):
+            with self.assertRaisesRegex(RESOLVER.AUTH.AuthorizationError, 'timed out'):
+                RESOLVER.resolve(event, env, api)
+        self.assertEqual(now, RESOLVER.CONFIRM_QUEUE_SECONDS)
+
     def test_parent_must_start_before_deadline_and_stay_active(self):
         env = dict(GITHUB_REPOSITORY='test/repository', GITHUB_ACTOR='github-actions[bot]',
                    GITHUB_RUN_ID='88', GITHUB_RUN_ATTEMPT='1')

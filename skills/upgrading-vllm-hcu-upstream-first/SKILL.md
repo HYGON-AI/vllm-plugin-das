@@ -788,7 +788,9 @@ paginated PR API on the frozen main revision. Check both paths of a rename.
 Only the authorized dispatcher can write Actions. It must dispatch main with
 the validated PR number and exact head, and use the run ID in the response.
 Bind the child to that active parent confirmation job before any PR checkout.
-Allow up to 15 minutes on a monotonic clock for a queued confirmation to start.
+Use one 15-minute monotonic deadline for both the parent run and its
+confirmation job to leave the queue. Recheck parent identity on every poll.
+A queued parent never grants access even if its job list is stale.
 Only an exact, running confirmation authorizes the child. Reject cancellation,
 identity changes and expiration. Recheck the live PR and base after the wait.
 Use the same bounded GET policy in the dispatcher and child resolver. On
