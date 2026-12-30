@@ -64,7 +64,15 @@ padding, strided rotary positions and split projection pairs. Include negative
 spatial positions and strided 3-D Q/K head slices for Bailing M-RoPE. Compare
 both adjacent and NeoX layouts to Core's signed native rotation. Flattening
 to fit a generic 2-D kernel alone cannot preserve spatial semantics. Exercise the
-portable tests and the HCU selector on both device tiers. Disable via
+portable tests and the HCU selector on both device tiers. Use device-side
+visible lengths for captured selection. Replay short and long rows in the
+same graph across the dense boundary and test million-token capacity.
+Never sort the full capacity for a short request.
+
+Resolve packed CT members with Core rules before grouping adjacent compatible
+projections. Preserve explicit packed overrides, ignored members, channel
+scales, TP shard order and replicated projections. Test the real loader,
+including partial reloads. Leave homogeneous modules with Core. Disable via
 `VLLM_HCU_USE_CUSTOM_OPS=0` and retire the backport once Core provides it.
 
 Verify the target independently before enabling a separate DSpark draft.

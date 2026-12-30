@@ -24,6 +24,55 @@ def test_csa_long_decode_matches_stable_selection():
     assert (output[:, 2051:] == -1).all()
 
 
+@pytest.mark.parametrize("capacity", [262144, 262145, 1048576])
+def test_csa_capacity_does_not_force_full_sort(capacity, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from hcu_vllm_das.models.ling_csa import csa, csa_decode
+
+    blocks = (capacity + 3) // 4
+    lengths = torch.tensor([31, 2051, 2052, capacity, 0], device="cuda")
+    logical = lengths - 1
+    valid = lengths > 0
+    scores = torch.zeros((5, blocks), device="cuda")
+    scores[:, 17::31] = -0.0
+    scores[:, 510:515] = 1
+    scores[:, -2:] = 2
+    output = torch.full((5, 2176), -7, dtype=torch.int32, device="cuda")
+    owner = NS(budget=2048, ratio=4, max_decode_blocks=blocks, topk_indices_buffer=output)
+    raw = NS(logical_positions=logical, token_to_req=torch.arange(5, device="cuda"))
+
+    def score(*args, skip_up_to):
+        assert skip_up_to == 512
+        assert args[-1] == blocks
+        return scores
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("fixed-capacity decode used the full sort")
+
+    monkeypatch.setattr(csa_decode, "score_decode_keys", score)
+    monkeypatch.setattr(csa, "csa_select_tokens", forbidden)
+
+    def run():
+        csa.LingCSAIndexer._select_decode(owner, scores, scores, None, raw, None, valid)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run()
+    for current in (lengths, lengths.flip(0), lengths.roll(2)):
+        logical.copy_(current - 1)
+        valid.copy_(current > 0)
+        graph.replay()
+        expected = csa_select_tokens(scores, current, ratio=4, budget=2048)
+        assert torch.equal(output[:, :2051], expected)
+        assert (output[:, 2051:] == -7).all()
+
+
 def test_csa_decode_graph_replays_paged_rows():
     from types import SimpleNamespace as NS
 

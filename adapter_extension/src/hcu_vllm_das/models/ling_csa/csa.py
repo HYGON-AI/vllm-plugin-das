@@ -524,8 +524,6 @@ class LingCSAIndexer(nn.Module):
 
     def _forward_decode(self, hidden_states, qr, positions, metadata):
         from .csa_decode import (
-            score_decode_keys,
-            select_decode_indices,
             store_decode_keys,
             update_decode_ring,
         )
@@ -583,18 +581,24 @@ class LingCSAIndexer(nn.Module):
         query, weights = self._query_and_weights(
             qr, hidden_states, positions[..., :count]
         )
+        self._select_decode(query, weights, cache, raw, compressed, valid)
+        return self.topk_indices_buffer
+
+    def _select_decode(self, query, weights, cache, raw, compressed, valid):
+        from .csa_decode import score_decode_keys, select_decode_indices
+
+        count = query.shape[0]
         k = self.budget // self.ratio
         fused_select = (
             (k & (k - 1)) == 0
             and k <= 2048
-            and k <= self.max_decode_blocks <= 65536
+            and k <= self.max_decode_blocks
             and self.budget + self.ratio - 1 <= 8192
         )
-        # Mixed batches can have thousands of query rows. Bound the FP32
-        # score tile to 16 MiB, including on the stable-sort fallback.
-        step = count
-        if raw.num_prefills or not fused_select:
-            step = max(1, (16 << 20) // (4 * self.max_decode_blocks))
+        # The radix kernel iterates over visible tiles on device, independent
+        # of capacity. Dense rows skip scoring and never read score storage.
+        # Bound the FP32 tile to 16 MiB (or one row) even for pure decode.
+        step = max(1, (16 << 20) // (4 * self.max_decode_blocks))
         for start in range(0, count, step):
             rows = slice(start, min(start + step, count))
             logical = raw.logical_positions[rows]
@@ -620,7 +624,6 @@ class LingCSAIndexer(nn.Module):
                 selected = csa_select_tokens(scores, visible, self.ratio, self.budget)
                 output[:, : selected.shape[1]].copy_(selected)
             del scores
-        return self.topk_indices_buffer
 
     def forward_reference(self, hidden_states, qr, positions, rotary_emb=None):
         return self._forward_eager(hidden_states, qr, positions, reference=True)
