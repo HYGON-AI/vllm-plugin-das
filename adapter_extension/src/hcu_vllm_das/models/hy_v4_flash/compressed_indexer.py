@@ -141,13 +141,13 @@ class FlashCompressedIndexer(nn.Module):
         cache, tail = self.k_cache.kv_cache, self.tail_cache.kv_cache
         write_km, write_tm = km.write_metadata or km, tm.write_metadata or tm
         cache_keys, cache_positions = keys, positions
+        query_metadata = None
         if km.pcp is not None:
-            from .pcp_global_write import pcp_causal_gather
+            from .pcp_indexpool import prepare_pcp_inputs
 
-            cache_keys = pcp_causal_gather(keys, km.pcp)
-            cache_positions = pcp_causal_gather(
-                positions.movedim(-1, 0), km.pcp
-            ).movedim(0, -1)
+            cache_keys, cache_positions, query_metadata = prepare_pcp_inputs(
+                context, km, keys, positions, self.ratio
+            )
         (
             raw,
             group_positions,
@@ -186,9 +186,11 @@ class FlashCompressedIndexer(nn.Module):
         )
         if tokens == 0:
             return output
-        owner, logical, upper, live = prepare_query_metadata(
-            km.query_start_loc, km.seq_lens, tokens, self.ratio
-        )
+        if query_metadata is None:
+            query_metadata = prepare_query_metadata(
+                km.query_start_loc, km.seq_lens, tokens, self.ratio
+            )
+        owner, logical, upper, live = query_metadata
         # With no group pruning the sorted group expansion is exactly the
         # causal range [0, position]. Keep ALL cache writes above this branch:
         # a later decode can cross the boundary and need the scoring path.
