@@ -228,3 +228,44 @@ def test_chunked_queries_and_lse_keep_empty_rows_and_padding(monkeypatch, wants_
         assert bool((output[sum(counts):] == -99).all())
     assert len(calls) == (6 if group_size == 1 else 4)
     assert all(2 <= len(c) <= group_size + 1 and c[0] == 0 for c in calls)
+
+
+@pytest.mark.parametrize("counts", [(1, 1), (0, 2), (2, 0)])
+@pytest.mark.parametrize("wants_lse", [True, False])
+def test_equal_packed_rows_keep_device_lengths(monkeypatch, counts, wants_lse):
+    from hcu_vllm_das.attention.e4m3_attention import _prefill_chunk
+
+    native = ModuleType("vllm._custom_ops")
+    native.cp_gather_cache = lambda *args: None
+    monkeypatch.setitem(sys.modules, native.__name__, native)
+    q = torch.randn(2, 4, 64, dtype=torch.bfloat16)
+    out = torch.empty(2, 8, 64, dtype=q.dtype)[:, ::2]
+    key = torch.zeros(2, 64, 2, 64, dtype=torch.float8_e4m3fn)
+    cu = torch.tensor([0, counts[0], 2], dtype=torch.int32)
+    aux = torch.empty(0)
+    slopes = torch.ones(2, 4)
+
+    def vendor(**kw):
+        assert kw["cu_seqlens_q"] is cu
+        assert kw["alibi_slopes"] is slopes
+        assert kw["q"].shape[0] != cu.numel() - 1
+        assert kw["k"].shape[0] != cu.numel() - 1
+        assert kw["out"].is_contiguous() and kw["out"].shape == kw["q"].shape
+        torch.testing.assert_close(kw["q"][:2], q)
+        y = kw["out"].fill_(float("nan"))
+        y[:2].copy_(q + 1)
+        if kw.get("return_attn_probs"):
+            lse = torch.full((4, y.shape[0]), float("nan"))
+            lse[:, :2] = 3.
+            return y, lse, aux
+        return y
+
+    result = _prefill_chunk(vendor, dict(q=q, k=key, v=key, out=out, layout="bshd",
+        cu_seqlens_q=cu, seqused_k=torch.tensor([4, 4], dtype=torch.int32),
+        max_seqlen_q=2, max_seqlen_k=4, block_table=torch.arange(2)[:, None],
+        alibi_slopes=slopes, return_softmax_lse=wants_lse))
+    assert (result[0] if wants_lse else result) is out
+    torch.testing.assert_close(out, q + 1)
+    if wants_lse:
+        torch.testing.assert_close(result[1], torch.full((4, 2), 3.))
+        assert result[2] is aux

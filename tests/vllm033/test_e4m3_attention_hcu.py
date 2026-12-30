@@ -42,11 +42,12 @@ def poison_allocations():
 @pytest.mark.parametrize("layout", ("LBHNC", "LBNHC"))
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
 @pytest.mark.parametrize("heads,kv_heads,dim", (
-    (8, 2, 64), (8, 2, 128), (8, 2, 192), (8, 2, 256), (32, 4, 128),
+    (8, 2, 64), (8, 2, 128), (8, 2, 192), (8, 2, 256), (32, 4, 128), (24, 4, 256),
 ))
 @pytest.mark.parametrize("nq,chunked,wants_lse", (
     ((3, 11), False, True), ((1, 1), False, False),
-    ((1, 1), False, True), ((3, 11), True, True), ((0, 14), True, True)))
+    ((1, 1), False, True), ((3, 11), True, True), ((0, 14), True, True),
+    ((2, 0), False, True)))
 @torch.inference_mode()
 def test_native_e4m3_writer_reader_graph(
     monkeypatch, poison_allocations, layout, dtype, heads, kv_heads, dim,
@@ -133,6 +134,10 @@ def test_native_e4m3_writer_reader_graph(
     pointers = [x.data_ptr() for x in (q, packed, table, cu, lengths, ks, vs, output)]
     previous = output.clone()
     for wave in range(2):
+        if not chunked and sum(nq) == 2 and max_q == 2:
+            # Same number of rows as sequences, changing device-side lengths.
+            nq = (1, 1) if wave == 0 else (0, 2)
+            cu.copy_(torch.tensor([0, nq[0], 2], device=q.device, dtype=cu.dtype))
         if chunked:
             # Keep addresses and static maxima, change actual query boundaries
             # and KV lengths. Include empty query rows in the 14-token case.
