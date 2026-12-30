@@ -323,6 +323,57 @@ class DispatchTests(unittest.TestCase):
                 with self.assertRaises(RESOLVER.AUTH.AuthorizationError):
                     RESOLVER.resolve(event, env, github)
 
+    def test_parent_must_start_before_deadline_and_stay_active(self):
+        env = dict(GITHUB_REPOSITORY='test/repository', GITHUB_ACTOR='github-actions[bot]',
+                   GITHUB_RUN_ID='88', GITHUB_RUN_ATTEMPT='1')
+        marker = 'Confirm HCU 88 for PR 42 at ' + 'a' * 40
+
+        def wait(start, *, cancelled=False, name=marker):
+            now = 0
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def github(path):
+                if '/jobs?' in path:
+                    if not now:
+                        return {'jobs': []}
+                    status = 'in_progress' if now >= start else 'queued'
+                    return {'jobs': [dict(name=name, status=status)]}
+                return dict(id=77, event='pull_request_target', path=RESOLVER.WORKFLOW,
+                            status='completed' if cancelled and now >= 30 else 'in_progress')
+
+            with patch.object(RESOLVER.time, 'monotonic', lambda: now), patch.object(RESOLVER.time, 'sleep', sleep):
+                RESOLVER.check_dispatch(env, github, '77', '42', 'a' * 40)
+            return now
+
+        for delay in (65, 90):
+            self.assertGreaterEqual(wait(delay), delay)
+        with self.assertRaisesRegex(RESOLVER.AUTH.AuthorizationError, 'inactive'):
+            wait(90, cancelled=True)
+        with self.assertRaisesRegex(RESOLVER.AUTH.AuthorizationError, 'identity mismatch'):
+            wait(90, name=marker.replace('88', '89'))
+        with self.assertRaisesRegex(RESOLVER.AUTH.AuthorizationError, 'timed out'):
+            wait(RESOLVER.CONFIRM_QUEUE_SECONDS)
+
+    def test_retry_transient_result_reads_but_never_repeat_dispatch(self):
+        run = dict(id=88, event='workflow_dispatch', head_branch='main', head_sha='b' * 40,
+                   path=RESOLVER.WORKFLOW, status='completed', conclusion='success', run_attempt=1)
+        jobs = [dict(name=name, conclusion='success') for name in DISPATCH.REQUIRED]
+        responses = [TimeoutError(), run, DISPATCH.urllib.error.URLError(TimeoutError()), {'jobs': jobs}]
+        with patch.object(DISPATCH, 'github', side_effect=responses) as api, patch.object(DISPATCH.time, 'sleep'):
+            DISPATCH.confirm('88', 'b' * 40)
+            self.assertEqual(api.call_count, 4)
+        with patch.object(DISPATCH, 'github', side_effect=TimeoutError) as api, patch.object(DISPATCH.time, 'sleep'):
+            with self.assertRaises(TimeoutError):
+                DISPATCH.confirm('88', 'b' * 40)
+            self.assertEqual(api.call_count, 3)
+            api.reset_mock()
+            with self.assertRaises(TimeoutError):
+                DISPATCH.dispatch('42', 'a' * 40, '77')
+            api.assert_called_once()
+
     def test_confirm_rejects_unrelated_or_incomplete_child_even_when_green(self):
         run = dict(id=88, event='workflow_dispatch', head_branch='main', head_sha='b' * 40,
                    path=RESOLVER.WORKFLOW, status='completed', conclusion='success', run_attempt=1)

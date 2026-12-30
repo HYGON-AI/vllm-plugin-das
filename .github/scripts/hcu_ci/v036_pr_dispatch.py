@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 
 
@@ -66,10 +67,24 @@ def dispatch(number, head, parent):
     return child
 
 
+def read_result(path):
+    """Retry transient reads only. A dispatch POST must never be replayed."""
+    for delay in (2, 4, None):
+        try:
+            return github(path)
+        except (TimeoutError, urllib.error.URLError) as exc:
+            transient = (isinstance(exc, TimeoutError)
+                         or isinstance(getattr(exc, "reason", None), TimeoutError)
+                         or getattr(exc, "code", None) in (502, 503, 504))
+            if not transient or delay is None:
+                raise
+            time.sleep(delay)
+
+
 def confirm(child, base):
     path = f"actions/runs/{child}"
     while True:
-        run = github(path)
+        run = read_result(path)
         if (str(run["id"]) != child or run["event"] != "workflow_dispatch"
                 or run["head_branch"] != "main" or run["head_sha"] != base
                 or run["path"] != f".github/workflows/{WORKFLOW}" or run["run_attempt"] != 1):
@@ -77,7 +92,7 @@ def confirm(child, base):
         if run["status"] == "completed":
             if run["conclusion"] != "success":
                 raise ValueError("device workflow did not succeed")
-            jobs = github(path + "/jobs?per_page=100")["jobs"]
+            jobs = read_result(path + "/jobs?per_page=100")["jobs"]
             if not REQUIRED.issubset({j["name"] for j in jobs if j["conclusion"] == "success"}):
                 raise ValueError("missing successful device or source checks")
             return

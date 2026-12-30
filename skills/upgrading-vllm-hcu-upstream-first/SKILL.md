@@ -711,6 +711,10 @@ paginated PR API on the frozen main revision. Check both paths of a rename.
 Only the authorized dispatcher can write Actions. It must dispatch main with
 the validated PR number and exact head, and use the run ID in the response.
 Bind the child to that active parent confirmation job before any PR checkout.
+Allow up to 15 minutes on a monotonic clock for a queued confirmation to start.
+Only an exact, running confirmation authorizes the child. Reject cancellation,
+identity changes and expiration. Recheck the live PR and base after the wait.
+Retry transient result reads within a fixed budget. Never repeat the dispatch POST.
 An automatic run cannot supply a candidate image. Require a successful source
 check and both hardware jobs on that same child before reporting success.
 Test cancellation, stale heads, skipped devices and a foreign run ID. Never

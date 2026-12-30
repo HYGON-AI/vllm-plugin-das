@@ -24,6 +24,7 @@ def sha(value):
 
 
 WORKFLOW = ".github/workflows/hcu-pr-ci-v036.yml"
+CONFIRM_QUEUE_SECONDS = 15 * 60
 
 
 def check_dispatch(environment, github, parent, number, head):
@@ -37,17 +38,27 @@ def check_dispatch(environment, github, parent, number, head):
     # Only the parent receives this child ID in the response to its POST.
     marker = f"Confirm HCU {child} for PR {number} at {head}"
     path = f'/repos/{environment["GITHUB_REPOSITORY"]}/actions/runs/{parent}'
-    for attempt in range(13):
+    deadline = time.monotonic() + CONFIRM_QUEUE_SECONDS
+    while time.monotonic() < deadline:
         run = github(path)
         if (run.get("event") != "pull_request_target" or run.get("path") != WORKFLOW
-                or run.get("status") == "completed" or str(run.get("id")) != parent):
+                or run.get("status") != "in_progress" or str(run.get("id")) != parent):
             raise AUTH.AuthorizationError("invalid or inactive authorization run")
         jobs = github(path + "/jobs?filter=latest&per_page=100")["jobs"]
-        if any(j["name"] == marker and j["status"] == "in_progress" for j in jobs):
+        confirmations = [j for j in jobs if j["name"].startswith("Confirm HCU ")]
+        if confirmations:
+            if len(confirmations) != 1 or confirmations[0]["name"] != marker:
+                raise AUTH.AuthorizationError("parent confirmation identity mismatch")
+            status = confirmations[0]["status"]
+            if status not in ("queued", "waiting", "pending", "requested", "in_progress"):
+                raise AUTH.AuthorizationError("inactive parent confirmation job")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if confirmations and confirmations[0]["status"] == "in_progress":
             return
-        if attempt < 12:
-            time.sleep(5)
-    raise AUTH.AuthorizationError("no matching parent confirmation job")
+        time.sleep(min(10, remaining))
+    raise AUTH.AuthorizationError("timed out waiting for parent confirmation to start")
 
 
 def resolve(event, environment, github):
@@ -83,6 +94,9 @@ def resolve(event, environment, github):
         return dict(head_sha=sha(environment["GITHUB_SHA"]), base_sha="",
                     pr_number="", manual_authorized="", release="v0.36.0")
 
+    if parent:
+        check_dispatch(environment, github, parent, number, expected)
+    # Read the live head and base *after* any runner queue delay.
     pull = github(f"/repos/{repository}/pulls/{number}")
     if (not isinstance(pull, dict) or pull.get("state") != "open"
             or pull.get("number") != int(number)
@@ -92,7 +106,6 @@ def resolve(event, environment, github):
     if sha(pull.get("head", {}).get("sha")) != expected:
         raise AUTH.AuthorizationError("PR head moved; dispatch the current expected_head")
     if parent:
-        check_dispatch(environment, github, parent, number, expected)
         if sha(environment["GITHUB_SHA"]) != sha(pull["base"].get("sha")):
             raise AUTH.AuthorizationError("main moved before dispatch")
     elif manual_pr:
