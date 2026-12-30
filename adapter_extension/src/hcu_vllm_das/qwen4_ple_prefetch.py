@@ -518,8 +518,12 @@ def install() -> bool:
         if _INSTALLED:
             return True
         import vllm.compilation.cuda_graph as cg_mod
-        import vllm.models.qwen4_exp.amd.model as model_mod
-        import vllm.models.qwen4_exp.amd.ple_layer as ple_mod
+        from importlib import import_module
+
+        from .mamba_prefill_checkpoint import PLE_TARGET_MODULE
+
+        model_mod = import_module("..model", package=PLE_TARGET_MODULE)
+        ple_mod = import_module(PLE_TARGET_MODULE)
 
         _ensure_custom_ops_registered()
         _patch_rocm_model(model_mod)

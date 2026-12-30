@@ -159,7 +159,11 @@ def test_gpu_prefetch_and_finalize_matches_sync(monkeypatch: pytest.MonkeyPatch)
         offs = torch.arange(heads, device=input_ids.device, dtype=torch.int64).unsqueeze(0)
         output.copy_((base + offs) % vocab)
 
-    import vllm.models.qwen4_exp.amd.ple_layer as ple_mod
+    from importlib import import_module
+
+    from hcu_vllm_das.mamba_prefill_checkpoint import PLE_TARGET_MODULE
+
+    ple_mod = import_module(PLE_TARGET_MODULE)
 
     monkeypatch.setattr(ple_mod, "ple_ngram_ids", fake_ple_ngram_ids)
 
