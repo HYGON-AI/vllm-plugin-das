@@ -27,19 +27,30 @@ def decode_shape(names, width):
     return rows
 
 
-def profile_args(trial):
+def profile_args(trial, *, synthetic_bucket=None):
     argv = trial["argv"]
 
     def flag(key):
         return argv[argv.index(key) + 1]
 
+    tp, dp = trial["tp"], trial["dp"]
     require(
-        flag("--host") == "127.0.0.1"
-        and trial["tp"] == 4
-        and trial["dp"] == 1
-        and trial["cards"] == 4,
-        "Use dedicated loopback TP4",
+        flag("--host") == "127.0.0.1" and trial["cards"] == tp * dp,
+        "Dedicated loopback required",
     )
+    if synthetic_bucket is None:
+        require((tp, dp) == (4, 1), "Use dedicated TP4")
+    else:
+        require(
+            (tp, dp) in ((4, 1), (1, 8), (2, 4))
+            and int(flag("--tensor-parallel-size")) == tp
+            and int(flag("--data-parallel-size")) == dp
+            and trial["env"].get("HIP_GRAPH_ACCUMULATE_DISPATCH") == "0"
+            and trial["ep"] == (1 if dp == 1 else 8)
+            and ("--enable-expert-parallel" in argv) == (dp > 1)
+            and "--enable-prefix-caching" in argv,
+            "Recheck topology and graph capture flags",
+        )
     cfg = json.loads(flag("--profiler-config"))
     spec = json.loads(flag("--speculative-config"))
     require(
@@ -49,12 +60,25 @@ def profile_args(trial):
         "Need shapes and five steps",
     )
     require(
-        spec["method"] == "dfly"
-        and spec["rejection_sample_method"] == "standard"
-        and "synthetic_acceptance_length" not in spec
-        and not spec.get("enable_adaptive_verification"),
-        "Need standard fixed-width DFly",
+        spec["method"] == "dfly" and not spec.get("enable_adaptive_verification"),
+        "Fixed-width DFly only",
     )
+    if synthetic_bucket is None:
+        require(
+            spec["rejection_sample_method"] == "standard"
+            and "synthetic_acceptance_length" not in spec,
+            "Need standard DFly",
+        )
+    else:
+        require(
+            synthetic_bucket in ("256k", "1m")
+            and spec["num_speculative_tokens"] == 5
+            and spec["rejection_sample_method"] == "synthetic"
+            and spec["draft_sample_method"] == "greedy"
+            and spec["synthetic_acceptance_length"]
+            == {"256k": 4.4575, "1m": 4.042}[synthetic_bucket],
+            "Check bucket and synthetic acceptance",
+        )
     client = SimpleNamespace(
         base_url="http://127.0.0.1:" + str(int(flag("--port"))),
         model_path=flag("--tokenizer"),
@@ -66,12 +90,17 @@ def profile_args(trial):
 
 def main(args):
     trial = read(args.trial)
-    client, folder, width = profile_args(trial)
+    synth = args.synthetic_d5
+    dp, tp = trial["dp"], trial["tp"]
+    client, folder, width = profile_args(
+        trial, synthetic_bucket=args.bucket if synth else None
+    )
     require(not list(folder.rglob("*.pt.trace.json.gz")), "Use fresh profile dir")
     kit = load_kit(args.kit, args.bucket, args.datasets)
     c = args.concurrency
     require(
-        1 <= c <= int(trial["argv"][trial["argv"].index("--max-num-seqs") + 1]),
+        dp <= c <= dp * int(trial["argv"][trial["argv"].index("--max-num-seqs") + 1])
+        and c % dp == 0,
         "Invalid tier",
     )
     args.tiers = [c]
@@ -101,15 +130,29 @@ def main(args):
                 for r in content.splitlines()
                 if r.startswith("vllm:" + k + "{")
             ]
-            require(len(vals) == 1, "Unexpected metric " + k)
-            return vals[0]
+            require(len(vals) == dp, "Unexpected metric " + k)
+            if (
+                k == "num_requests_running"
+                and dp > 1
+                and sum(vals) > 0
+                and min(vals) != max(vals)
+            ):
+                return -1
+            return sum(vals)
 
         return get("num_requests_running"), get("time_to_first_token_seconds_count")
 
     require(snap()[0] == 0, "Busy service")
-    warm(args, kit, client, 1)
+    n = max(2 * c, 4)
+    if synth:
+        ds = str(args.datasets / kit.D_FILE)
+        for k in ["fill", "touch"]:
+            row = kit.bench(client, ds, dp, 1, n, 2, str(args.out), k, "ttft,e2el")
+            require(row["completed"] == n, "Incomplete prefill")
+        print("Diagnostic warm cache ready", c, flush=True)
+    else:
+        warm(args, kit, client, 1)
     prefix = "dtrial_" + uuid4().hex[:10]
-    n = 2 * c
     cmd = kit.client_cmd(
         client,
         str(args.datasets / kit.D_FILE),
@@ -156,22 +199,22 @@ def main(args):
     result.pop("generated_texts", None)
     save(args.out / "diagnostic.json", result)
     require(result["completed"] == n, "Diagnostic client failures")
-    checks = audit(args.out, 1)["diagnostic"]
+    checks = audit(args.out, dp)["diagnostic"]
     save(args.out / "checks.json", checks)
     require(
-        checks["clean"] and checks["active_engines"] == 1,
+        checks["clean"] and checks["active_engines"] == dp,
         "Cache, speculation or preemption check failed",
     )
     require(
         all(prefix in f.name for f in folder.rglob("*.pt.trace.json.gz")),
         "Unexpected profile",
     )
-    ranks = run(folder, 1, 4, 40)
+    ranks = run(folder, dp, tp, 60)
     save(args.out / "ranks.json", ranks)
     for rank in ranks.values():
         rows = decode_shape(rank["contexts"], width)
-        require(rows == [c] * 5, f"Captured {rows} at requested C={c}")
-    print("Verified TP4 diagnostic only", args.bucket, c, checks, flush=True)
+        require(rows == [c // dp] * 5, f"Captured {rows} at requested C={c}")
+    print("Verified diagnostic only", tp, dp, args.bucket, c, checks, flush=True)
 
 
 if __name__ == "__main__":
@@ -180,4 +223,5 @@ if __name__ == "__main__":
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--bucket", choices=("256k", "1m"), required=True)
     parser.add_argument("--concurrency", type=int, required=True)
+    parser.add_argument("--synthetic-d5", action="store_true")
     main(parser.parse_args())
