@@ -5,7 +5,7 @@
 Start: Plugin `0fd8511`, Core read-only `368701db06`, Adapter read-only
 `3257a934`. Historical references: `17c91bab` and `cc1b9a7d`.
 
-The actual Core V41 draft loader is
+The Core V41 ROCm draft loader is
 `DSparkDeepseekV4ForCausalLM.load_weights`
 (`dspark.py:405-517`). It enumerates parameters at 439, translates `.scale`
 at 451-458, and indexes exact names after expert/stacked/direct mapping at
