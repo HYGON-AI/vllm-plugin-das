@@ -1701,6 +1701,20 @@ after capture. A draft limited to FULL decode does not certify or invalidate
 the target's piecewise path. Keep user graph settings and the global switch
 authoritative. Exercise the Core default, explicit opt-out and eager separately.
 
+For V4 Pro TP16 on two nodes, compare the current cookbook with the
+installed communication library. Check `NCCL_GRAPH_MIXING_SUPPORT=1`
+on both ranks' launch environments when mixing captured and uncaptured
+collectives on this stack. Keep it scoped to the validated recipe. Check
+staggered prompts, eight concurrent requests and a full accuracy window.
+Capture completion and short arithmetic alone cannot establish correctness.
+If generation degrades, compare V4 ragged decode with Core's standalone
+inverse RoPE before changing expert selection or speculation.
+
+For hybrid KV groups, record the final API length and the tightest rank's
+post-warmup cache size. A physical block count spans several block sizes.
+Compare chunked prefill budgets under the same graph settings and check a
+cold long request before claiming support for a context length.
+
 Before invoking packed expert kernels, verify whether the sorter can index
 Core's padding sentinel safely. For sorters that require valid IDs, share
 `prepare_packed_provider_inputs` at the provider boundary. Preserve active
