@@ -2,6 +2,7 @@
 """Exercise Core's actual sender queue/readiness/ACK flow on CPU."""
 
 import asyncio
+from collections import OrderedDict
 from types import SimpleNamespace as NS
 
 import pytest
@@ -124,6 +125,190 @@ def envelope(obj, key, *, ready):
         block_lens=[],
         req_blocks={key: (key, [[1]])},
     )
+
+
+def layerwise_worker():
+    from hcu_vllm_das.hy4_pcp_layerwise import LayerwiseSender
+
+    obj = make_worker()
+    del obj._build_transfer_params, obj._lookup_peer_layout
+    obj._pcp_request_sender = True
+    obj.pcp_size = 16
+    obj.pcp_rank = owned.pcp_sender_rank("x", 16)
+    obj._grants = owned.fence.Grants()
+    obj.sender_worker_queue = asyncio.Queue()
+    obj._sender_executor = None
+    obj._prepared_transfer_regions = {}
+    obj._layout_by_peer = OrderedDict()
+    obj._physical_blocks_per_logical_kv_block = 1
+    obj.block_size = 128
+    obj.kv_cache_config.num_blocks = 8
+    obj.kv_cache_config.transfer_groups = [NS(kv_cache_spec=None)]
+    obj.registered_layer_names = [
+        f"language_model.model.layers.{i}.self_attn.attn" for i in range(2)
+    ]
+    obj.registered_layer_indices = [0, 1]
+    obj.registered_group_indices = [0, 0]
+    obj.region_shared_groups = [(0,), (0,)]
+    obj.region_row_offsets = [0, 8]
+    obj.kv_caches_base_addr = [1000, 1008]
+    obj.block_len_per_layer = [16, 16]
+    obj.kv_block_len_per_layer = [8, 8]
+    obj._layerwise = LayerwiseSender(
+        obj, 1, obj._owns_transfer, lambda: NS(synchronize=lambda: None), 2
+    )
+    hooks = {}
+
+    def register(index, hook):
+        hooks[index] = hook
+        return NS(remove=lambda: hooks.pop(index))
+
+    obj.vllm_config = NS(model_config=NS(hf_config=NS(model_type="hy_v4", hy4_standard_vl=True)),
+                         compilation_config=NS(static_forward_context={
+        name: NS(register_forward_hook=lambda hook, i=i: register(i, hook))
+        for i, name in enumerate(obj.registered_layer_names)
+    }))
+    obj._install_layer_hooks([])
+    return obj, hooks
+
+
+def test_layerwise_rejects_unmatched_decoder_indexer():
+    async def replay():
+        p, _ = layerwise_worker()
+        meta = native.MooncakeXferMetadata(
+            remote_hostname="d", remote_port=1, remote_tp_rank=0, remote_tp_size=1,
+            req_blocks={"d": ("x", [[3]])}, kv_caches_base_addr=[2000, 2008, 3000],
+            block_lens=[16, 16, 8], kv_block_lens=[8, 8, 8],
+            registered_layer_names=[*p.registered_layer_names,
+                                    "language_model.model.layers.0.self_attn.indexer.k_cache"],
+            registered_layer_indices=[0, 1, 0], registered_group_indices=[0, 0, 0],
+        )
+        with pytest.raises(ValueError, match="unmatched KV regions"):
+            p._layerwise_regions(meta)
+
+    asyncio.run(replay())
+
+
+@pytest.mark.parametrize("case", ["success", "release", "before_prefill", "cancel", "unknown",
+                                  "queued_cancel", "bad_region"])
+def test_layerwise_grant_covers_every_write(case):
+    import queue
+    import threading
+
+    import msgspec
+    import zmq.asyncio
+    from hcu_vllm_das.hy4_pcp_layerwise import PrefillChunk
+    from hcu_vllm_das.pcp_request_sender import PcpSenderTopology
+
+    async def until(predicate):
+        async with asyncio.timeout(3):
+            while not predicate():
+                await asyncio.sleep(0.001)
+
+    async def replay():
+        p, hooks = layerwise_worker()
+        d, _ = layerwise_worker()
+        p.engine_id = "engine"
+        p._xfer_meta_decoder = msgspec.msgpack.Decoder(native.MooncakeXferMetadata)
+        d._xfer_resp_decoder = msgspec.msgpack.Decoder(native.MooncakeXferResponse)
+        for w in (p, d):
+            w._registration = owned.fence.Registration()
+            w._encoder = msgspec.msgpack.Encoder()
+        d._layerwise = None
+        d.hostname, d.rpc_port, d._kv_layout_id = "d", 1, 7
+        d.kv_caches_base_addr = [2000, 2008]
+        if case == "bad_region":
+            d.kv_block_len_per_layer = [7, 7]
+        d.pp_rank, d._tp_size = 0, {"engine": 1}
+        d._grant_recoveries, d._pcp_receive_tasks = set(), set()
+        d._is_hma_required, d._invalid_block_ids = False, queue.Queue()
+        d.finished_recving_reqs = set()
+        d.xfer_stats = NS(record_failed_recv=lambda: None)
+        addr = "inproc://hy4-grant"
+        d._remote_pcp_senders = {"engine": PcpSenderTopology(
+            16, 1, 1, {p.pcp_rank: {0: addr}}, layerwise_block_layout=p._block_layout)}
+        writes, resume = [], threading.Event()
+
+        def write(session, src, dst, sizes):
+            writes.append((src, dst, sizes))
+            if case == "cancel":
+                assert resume.wait(5)
+            return -1 if case == "unknown" else 0
+
+        p._send_blocks = write
+        with zmq.asyncio.Context() as ctx, ctx.socket(zmq.ROUTER) as router:
+            d.async_zmq_ctx = ctx
+            router.bind(addr)
+
+            async def listen():
+                while True:
+                    peer, raw = await router.recv_multipart()
+                    p.sender_worker_queue.put_nowait((peer, raw))
+                    if case == "queued_cancel":
+                        cmd = msgspec.msgpack.decode(raw, type=owned.fence.Command)
+                        if cmd.operation == "commit":
+                            cancel = owned.fence.Command("cancel", cmd.engine, cmd.ticket, b"")
+                            p.sender_worker_queue.put_nowait((peer, p._encoder.encode(cancel)))
+
+            tasks = [asyncio.create_task(listen()), asyncio.create_task(p._sender_worker(router))]
+            try:
+                blocks = [] if case == "release" else [[3]]
+                pull = native.PullReqMeta("d", "x", blocks, "engine", "")
+                d.receive_kv("engine", {"d": pull})
+                task, = d._pcp_receive_tasks
+                if case in ("queued_cancel", "bad_region"):
+                    await until(task.done)
+                else:
+                    await until(lambda: "x" in p._layerwise.transfers and p._layerwise.transfers["x"].attached)
+                    grant, = p._grants.live.values()
+                if case == "before_prefill":
+                    task.cancel()
+                    await until(lambda: not p._grants.live and not d._registration.active)
+                sender = p._layerwise
+                sender.begin(NS(prefill_chunks=(PrefillChunk("x", ((2,),), 1, 1),),
+                                reqs_to_send={}, reqs_not_processed=set()))
+                hooks[0](None, (), None)
+                if case in ("cancel", "unknown", "success"):
+                    await until(lambda: writes)
+                    assert writes == [([1032], [2048], [8])]
+                    assert d._registration.active == p._registration.active == 1
+                    if case == "unknown":
+                        await until(lambda: grant.task is None)
+                        assert grant.writers == {"d"} and not d.finished_recving_reqs
+                        with pytest.raises(owned.UnconfirmedWrite):
+                            await p.fetch_finished_sending_reqs()
+                        for w in (p, d):
+                            with pytest.raises(RuntimeError, match="not drained"):
+                                await asyncio.to_thread(w.unregister_kv_caches)
+                        return
+                    if case == "cancel":
+                        task.cancel()
+                        await until(lambda: grant.cancelled)
+                        assert not d.finished_recving_reqs and not d.get_block_ids_with_load_errors()
+                        resume.set()
+                        await until(lambda: not d._registration.active)
+                hooks[1](None, (), None)
+                sender.finish()
+                sender.begin(NS(prefill_chunks=(), reqs_to_send={"p": ("x", [[2]])},
+                                reqs_not_processed=set()))
+                await until(lambda: task.done() and not p._grants.live and not d._grant_recoveries
+                            and p.finished_sending_reqs == {"p"})
+                assert p._grants.issued == 1 and not p._registration.active
+                assert not d._registration.active and not sender.transfers
+                assert pull.failed == (case in ("cancel", "before_prefill", "queued_cancel", "bad_region"))
+                assert d.finished_recving_reqs == ({"d"} if blocks else set())
+                if case == "success":
+                    assert writes[1:] == [([1040], [2056], [8])]
+                elif case != "cancel":
+                    assert not writes
+            finally:
+                resume.set()
+                for group in (tasks, list(d._pcp_receive_tasks), list(d._grant_recoveries)):
+                    for task in group:
+                        task.cancel()
+                    await asyncio.gather(*group, return_exceptions=True)
+
+    asyncio.run(replay())
 
 
 def test_ready_transfer_progresses_when_all_native_dispatchers_wait_for_other_prompts():

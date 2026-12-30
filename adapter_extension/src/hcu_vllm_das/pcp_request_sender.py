@@ -12,6 +12,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
     RegisterWorkerPayload,
 )
 
+LAYERWISE_PROTOCOL = "hy4-layerwise-grant-v2"
+
 
 def pcp_sender_rank(transfer_id: str, pcp_size: int) -> int:
     """Return the stable PCP owner for one P/D transfer ID."""
@@ -30,6 +32,8 @@ class PcpSenderTopology:
     pp_size: int
     # {virtual_tp_rank = tp_rank * pcp_size + pcp_rank: {pp_rank: address}}
     worker_addr: dict[int, dict[int, str]]
+    # (tokens per kernel block, kernel blocks per logical block, replay last token)
+    layerwise_block_layout: tuple[int, int, bool] | None = None
 
     def worker_addrs(
         self, pcp_rank: int, tp_ranks: list[int], pp_rank: int, pp_size: int
@@ -70,21 +74,36 @@ def _worker_addrs(raw, virtual_size=None, pp_size=None):
     return workers
 
 
+def _layerwise_layout(protocol, layout) -> tuple[int, int, bool] | None:
+    if protocol is None and layout is None:
+        return None
+    if protocol != LAYERWISE_PROTOCOL:
+        raise ValueError("Missing or unknown Mooncake layerwise protocol")
+    if (not isinstance(layout, (list, tuple)) or len(layout) != 3
+            or any(type(n) is not int or n <= 0 for n in layout[:2])
+            or type(layout[2]) is not bool):
+        raise ValueError("Invalid Mooncake layerwise block layout")
+    return tuple(layout)
+
+
 def parse_pcp_sender_topology(entry: dict[str, Any]) -> PcpSenderTopology | None:
     """Validate a complete bootstrap snapshot before any RDMA request."""
     if entry.get("enable_dsa_cache_layer_split", False):
         raise ValueError("Mooncake PCP request routing cannot be combined with layer split")
     enabled = entry.get("pcp_request_sender", False)
-    if enabled is False:
+    layout = _layerwise_layout(entry.get("layerwise_protocol"), entry.get("layerwise_block_layout"))
+    if enabled is False and layout is None:
         return None
-    if enabled is not True:
+    if type(enabled) is not bool:
         raise ValueError("Mooncake pcp_request_sender must be boolean")
     sizes = [entry.get(key) for key in ("pcp_size", "tp_size", "pp_size")]
     if any(type(size) is not int or size <= 0 for size in sizes):
         raise ValueError("Mooncake PCP/TP/PP sizes must be positive integers")
     pcp_size, tp_size, pp_size = sizes
+    if layout and ((tp_size, pp_size) != (1, 1) or (not enabled and pcp_size != 1)):
+        raise ValueError("Invalid Mooncake layerwise sender topology")
     workers = _worker_addrs(entry["worker_addr"], pcp_size * tp_size, pp_size)
-    return PcpSenderTopology(pcp_size, tp_size, pp_size, workers)
+    return PcpSenderTopology(pcp_size, tp_size, pp_size, workers, layout)
 
 
 def parse_bootstrap_entry(entry):
@@ -102,6 +121,8 @@ class PcpRegisterWorkerPayload(RegisterWorkerPayload):
     tp_size: int
     pp_size: int
     pcp_request_sender: bool = True
+    layerwise_protocol: str | None = None
+    layerwise_block_layout: tuple[int, int, bool] | None = None
 
 
 @dataclass
@@ -110,6 +131,8 @@ class PcpEngineEntry(EngineEntry):
     tp_size: int
     pp_size: int
     pcp_request_sender: bool = True
+    layerwise_protocol: str | None = None
+    layerwise_block_layout: tuple[int, int, bool] | None = None
 
 
 class PcpMooncakeBootstrapServer(MooncakeBootstrapServer):
@@ -117,7 +140,8 @@ class PcpMooncakeBootstrapServer(MooncakeBootstrapServer):
 
     def _register_routes(self):
         self.app.post("/register")(self.register_worker)
-        self.app.get("/query", response_model=dict[int, PcpEngineEntry])(self.query)
+        self.app.get("/query", response_model=dict[int, PcpEngineEntry],
+                     response_model_exclude_none=True)(self.query)
 
     async def register_worker(self, payload: PcpRegisterWorkerPayload):
         sizes = (payload.pcp_size, payload.tp_size, payload.pp_size)
@@ -129,6 +153,10 @@ class PcpMooncakeBootstrapServer(MooncakeBootstrapServer):
             raise HTTPException(400, "Mooncake TP rank is out of range")
         if not 0 <= payload.pp_rank < payload.pp_size or not payload.addr:
             raise HTTPException(400, "Mooncake PP rank or address is invalid")
+        try:
+            layout = _layerwise_layout(payload.layerwise_protocol, payload.layerwise_block_layout)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         entry = self.workers.get(payload.dp_rank)
         if entry is None:
             entry = PcpEngineEntry(
@@ -137,12 +165,18 @@ class PcpMooncakeBootstrapServer(MooncakeBootstrapServer):
                 pcp_size=payload.pcp_size,
                 tp_size=payload.tp_size,
                 pp_size=payload.pp_size,
+                pcp_request_sender=payload.pcp_request_sender,
+                layerwise_protocol=payload.layerwise_protocol,
+                layerwise_block_layout=layout,
             )
             self.workers[payload.dp_rank] = entry
         if entry.engine_id != payload.engine_id:
             raise HTTPException(400, "Mooncake engine ID mismatch for DP rank")
         if (entry.pcp_size, entry.tp_size, entry.pp_size) != sizes:
             raise HTTPException(400, "Mooncake PCP/TP/PP topology mismatch")
+        if (entry.pcp_request_sender != payload.pcp_request_sender
+                or entry.layerwise_block_layout != layout):
+            raise HTTPException(400, "Mooncake sender protocol mismatch")
         virtual_rank = payload.tp_rank * payload.pcp_size + payload.pcp_rank
         pp_to_addr = entry.worker_addr.setdefault(virtual_rank, {})
         # A timed-out POST may already have registered this exact endpoint.

@@ -12,7 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     mooncake_connector as native,
 )
 from vllm.sampling_params import SamplingParams
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MLAAttentionSpec
 from vllm.v1.request import Request, RequestStatus
 
 
@@ -93,6 +93,67 @@ def test_consumer_replays_exact_last_original_token_with_partial_prefix(n):
     assert req.kv_transfer_params["transfer_id"] == "xfer-same"
 
 
+@pytest.mark.parametrize("head, local", [(8, 0), (0, 8), (8, 4), (8, -1)])
+def test_layerwise_consensus_before_native_init(monkeypatch, head, local):
+    monkeypatch.delenv("VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER", raising=False)
+    monkeypatch.setenv("VLLM_HCU_MOONCAKE_LAYERWISE", "1")
+    cfg = config(producer=True)
+    cfg.scheduler_config.async_scheduling = False
+    cfg.kv_transfer_config.kv_connector_extra_config = (
+        {"layerwise_transfer_interval": local} if local else {"transfer_mode": "request"}
+    )
+    pcp = NS(world_size=16, rank_in_group=8, cpu_group=object())
+    monkeypatch.setattr(owned, "get_pcp_group", lambda: pcp)
+    monkeypatch.setattr(owned, "_init_native", lambda *args: pytest.fail("native init"))
+
+    def gather(output, value, *, group):
+        assert group is pcp.cpu_group
+        output[:] = [(False, head, "head", None)] * 8 + [value] * 8
+
+    monkeypatch.setattr(owned.torch.distributed, "all_gather_object", gather)
+    error = "rank 8: .*positive integer" if local < 0 else "layerwise interval differs"
+    with pytest.raises(ValueError, match=error):
+        owned.HY4PCPMooncakeWorker(cfg, "headless", NS())
+
+
+@pytest.mark.parametrize("abort", [True, False])
+def test_layerwise_scheduler_keeps_lease_and_dfly_table(abort):
+    cfg = config(producer=True)
+    cfg.scheduler_config.async_scheduling = False
+    cfg.kv_transfer_config.kv_connector_extra_config = {"transfer_mode": "layerwise"}
+    obj = scheduler(cfg)
+    req = request(129, producer=True)
+    obj.update_state_after_alloc(req, None, 0)
+    output = NS(preempted_req_ids=set(), num_scheduled_tokens={req.request_id: 64},
+                kv_connector_block_state=NS(get_block_ids=lambda _: ([1],)))
+    first = obj.build_connector_meta(output)
+    assert first.layerwise_interval == obj._layerwise_interval > 0
+    assert first.prefill_chunks[0].blocks == ((1,),)
+    assert first.prefill_chunks[0].total == 2
+    if not abort:
+        req.num_computed_tokens = 64
+        output.num_scheduled_tokens[req.request_id] = 65
+        output.kv_connector_block_state.get_block_ids = lambda _: ([1, 2, 3],)
+        last = obj.build_connector_meta(output)
+        assert last.prefill_chunks[0].blocks == ((1, 2),)
+        assert last.prefill_chunks[0].ready == 2
+    req.status = (RequestStatus.FINISHED_ABORTED if abort
+                  else RequestStatus.FINISHED_LENGTH_CAPPED)
+    assert obj.request_finished(req, ([1, 2, 3],)) == (True, None)
+    output.num_scheduled_tokens.clear()
+    final = obj.build_connector_meta(output)
+    assert final.layerwise_interval == first.layerwise_interval
+    if abort:
+        assert final.aborted_sends == {"xfer-same": req.request_id}
+        assert final.reqs_not_processed == {"xfer-same"}
+    else:
+        assert final.reqs_to_send == {req.request_id: ("xfer-same", [[1, 2]])}
+    assert not obj._prefills
+    output.preempted_req_ids.add("other")
+    with pytest.raises(RuntimeError, match="preempted"):
+        obj.build_connector_meta(output)
+
+
 def test_native_allocation_full_cache_ack_and_producer_lease_unchanged():
     consumer = scheduler(config())
     req = request(65)
@@ -165,10 +226,89 @@ def test_native_mla_alias_storage_and_transfer_region_are_deduplicated(alias_has
         )
     )
     cache = torch.zeros(4, 64, 16)
-    native.MooncakeConnectorWorker.register_kv_caches(
-        obj, {names[0]: cache, names[1]: cache.view_as(cache)}
-    )
+    assert obj._layerwise is None
+    caches = {names[0]: cache, names[1]: cache.view_as(cache)}
+    obj.register_kv_caches(caches)
+    assert obj.device_kv_caches is caches
     assert len(registrations) == 1 and len(registrations[0][0]) == 1
     assert obj.kv_caches_base_addr == [cache.data_ptr()]
     assert obj.registered_layer_names == [names[0]]
     assert obj.region_shared_groups == [(0,)]
+
+
+@pytest.mark.parametrize("prefix", ["model", "language_model.model"])
+def test_layerwise_hy4_cache_plan_registers_backbone_hooks(prefix):
+    mla = [f"{prefix}.layers.{i}.self_attn.attn" for i in (0, 1)]
+    indexer = f"{prefix}.layers.0.self_attn.indexer.k_cache"
+    draft = "model.dfly_layers.0.self_attn.attn"
+    plan = KVCacheConfig(
+        num_blocks=4, kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(layer_names=[*mla, draft], kv_cache_spec=MLAAttentionSpec(
+                block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)),
+            KVCacheGroupSpec(layer_names=[indexer], kv_cache_spec=MLAAttentionSpec(
+                block_size=64, num_kv_heads=1, head_size=132, dtype=torch.uint8)),
+        ],
+    )
+    worker = object.__new__(owned.HY4PCPMooncakeWorker)
+    worker.kv_cache_config = plan
+    worker._layer_specs = {name: group.kv_cache_spec for group in plan.transfer_groups
+                           for name in group.layer_names}
+    context = {name: torch.nn.Identity() for name in worker._layer_specs}
+    worker.vllm_config = NS(compilation_config=NS(static_forward_context=context))
+    worker.use_mla = True
+    worker.pcp_rank = 7
+    worker.is_kv_consumer = True  # stop Core after registration, before ZMQ startup
+    worker._physical_blocks_per_logical_kv_block = 1
+    worker._prepared_transfer_regions = {}
+    worker._layout_by_peer = {}
+    worker._acked_layout_peers = set()
+    worker.engine = NS(batch_register_memory=lambda ptrs, sizes: 0)
+    done = []
+    worker._layerwise = NS(interval=1, layer_done=done.append)
+    caches = {name: torch.zeros(4, 64, 576, dtype=torch.bfloat16) for name in mla}
+    caches[indexer] = torch.zeros(4, 64, 132, dtype=torch.uint8)
+    # Draft index 0 aliases backbone 1, not the identically numbered layer 0.
+    alias = {draft: caches[mla[1]].view_as(caches[mla[1]])}
+    worker.register_kv_caches(caches | alias)
+    assert worker.registered_layer_names == [*mla, indexer]
+    assert worker.registered_layer_indices == [0, 1, 0]
+    assert worker.registered_group_indices == [0, 0, 1]
+    handles = []
+    try:
+        worker._install_layer_hooks(handles)
+        assert worker._layerwise.layers == {0, 1}
+        context[draft](None)
+        context[indexer](None)
+        assert not done
+        for name in mla:
+            context[name](None)
+        assert done == [0, 1]
+    finally:
+        for handle in handles:
+            handle.remove()
+    context[mla[0]](None)
+    assert done == [0, 1]
+
+
+@pytest.mark.parametrize("extra, index, error", [
+    ("model.dfly_layers.0.self_attn.attn", 0, "Unsupported"),
+    ("language_model.model.layers.0.self_attn.attn", 0, "Duplicate"),
+    ("model.layers.1.self_attn.attn", 1, "static_forward_context"),
+    ("model.layers.1.self_attn.indexer.k_cache", 1, "matching"),
+    ("language_model.model.layers.0.self_attn.indexer.k_cache", 0, "matching"),
+    ("model.layers.0.self_attn.indexer.k_cache", 1, "Unsupported"),
+])
+def test_invalid_layerwise_regions_rejected_before_install(extra, index, error):
+    worker = object.__new__(owned.HY4PCPMooncakeWorker)
+    backbone = "model.layers.0.self_attn.attn"
+    worker.registered_layer_names = [backbone, extra]
+    worker.registered_layer_indices = [0, index]
+    worker.registered_group_indices = [0, 0]
+    worker.opaque_packed_storages = set()
+    worker.vllm_config = NS(compilation_config=NS(
+        static_forward_context={backbone: torch.nn.Identity()}))
+    handles = []
+    with pytest.raises(ValueError, match=error):
+        worker._install_layer_hooks(handles)
+    assert not handles
