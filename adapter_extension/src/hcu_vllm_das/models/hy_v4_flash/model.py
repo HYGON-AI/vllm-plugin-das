@@ -353,6 +353,22 @@ class HYV4FlashModel(HYV4ModelWithFactories):
                 layer, leaf = engram.groups()
                 if int(layer) + 1 not in (self.config.engram_layer_ids or ()):
                     raise ValueError(f"Undeclared Engram checkpoint weight: {name}")
+                projection = re.fullmatch(
+                    r"(?:key_projs\.(\d+)|value_proj)\.(weight|bias)", leaf
+                )
+                if projection is not None:
+                    channel, kind = projection.groups()
+                    module = self.layers[int(layer)].engram_layer
+                    index = module.hc_mult if channel is None else int(channel)
+                    if channel is not None and index >= module.hc_mult:
+                        raise ValueError(f"Invalid Engram projection: {name}")
+                    target = f"layers.{layer}.engram_layer.kv_proj.{kind}"
+                    self._record_part(target, index)
+                    module.kv_proj.load_part(kind, value, index)
+                    loaded.add(target)
+                    continue
+                if leaf.startswith("kv_proj."):
+                    raise ValueError(f"Expected separate Engram weights: {name}")
                 if leaf == "lookup_table":
                     self._record_part(name, None)
                     self.engram_hash.load_lookup(value)

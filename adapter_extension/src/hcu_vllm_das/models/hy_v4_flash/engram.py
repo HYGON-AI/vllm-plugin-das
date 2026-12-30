@@ -456,6 +456,34 @@ class FlashEmbedding(nn.Module):
         return rows.float()
 
 
+class EngramKVProjection(nn.Linear):
+    """One row-sharded projection, with value in the last output slice."""
+
+    def __init__(self, hidden_size, channels, total_width, start, stop, rank):
+        super().__init__(stop - start, (channels + 1) * hidden_size)
+        self.output_sizes = [hidden_size] * (channels + 1)
+        self.total_width = total_width
+        self.start, self.stop, self.rank = start, stop, rank
+
+    def load_part(self, leaf, value, index):
+        if not 0 <= index < len(self.output_sizes):
+            raise ValueError("Flash Engram projection index out of bounds")
+        width = self.output_sizes[index]
+        if leaf == "weight":
+            if value.shape != (width, self.total_width):
+                raise ValueError("Flash Engram projection weight shape mismatch")
+            value = value[:, self.start : self.stop]
+        elif leaf == "bias":
+            if value.shape != (width,):
+                raise ValueError("Flash Engram projection bias shape mismatch")
+            if self.rank != 0:
+                value = torch.zeros_like(value)
+        else:
+            raise ValueError("Unknown Flash Engram projection tensor")
+        with torch.no_grad():
+            getattr(self, leaf).narrow(0, index * width, width).copy_(value)
+
+
 class FlashEngram(nn.Module):
     def __init__(self, vllm_config, layout, layer_id, prefix):
         super().__init__()
@@ -484,12 +512,11 @@ class FlashEngram(nn.Module):
         self.lookup_per_head_norms = nn.ModuleList(
             [nn.RMSNorm(layout.head_dim) for _ in range(local)]
         )
-        self.value_proj = nn.Linear(local * layout.head_dim, self.hidden_size)
-        self.key_projs = nn.ModuleList(
-            [
-                nn.Linear(local * layout.head_dim, self.hidden_size)
-                for _ in range(self.hc_mult)
-            ]
+        self.kv_proj = EngramKVProjection(
+            self.hidden_size, self.hc_mult, len(sizes) * layout.head_dim,
+            self.multi_head_embedding.head_start * layout.head_dim,
+            self.multi_head_embedding.head_end * layout.head_dim,
+            get_tensor_model_parallel_rank(),
         )
         self.norm_key = nn.ModuleList(
             [nn.RMSNorm(self.hidden_size) for _ in range(self.hc_mult)]
@@ -500,25 +527,6 @@ class FlashEngram(nn.Module):
         self.unified_pre_gamma = nn.Parameter(torch.empty(self.hidden_size))
         self.unified_per_hc_scales = nn.ParameterList(
             [nn.Parameter(torch.empty(self.hidden_size)) for _ in range(self.hc_mult)]
-        )
-        self.total_width = len(sizes) * layout.head_dim
-        self.start = self.multi_head_embedding.head_start * layout.head_dim
-        self.stop = self.multi_head_embedding.head_end * layout.head_dim
-        self.rank = get_tensor_model_parallel_rank()
-        for projection in [self.value_proj, *self.key_projs]:
-            set_weight_attrs(
-                projection.weight, {"weight_loader": self._load_projection}
-            )
-            set_weight_attrs(projection.bias, {"weight_loader": self._load_bias})
-
-    def _load_projection(self, parameter, value):
-        if value.shape != (self.hidden_size, self.total_width):
-            raise ValueError("Flash Engram projection weight shape mismatch")
-        default_weight_loader(parameter, value[:, self.start : self.stop])
-
-    def _load_bias(self, parameter, value):
-        default_weight_loader(
-            parameter, value if self.rank == 0 else torch.zeros_like(value)
         )
 
     def forward(self, hidden, hashes):
@@ -534,11 +542,13 @@ class FlashEngram(nn.Module):
             hidden.dtype
         )
         x = x.flatten(1)
+        packed = self.kv_proj(x)
+        if local.tp_size > 1:
+            packed = tensor_model_parallel_all_reduce(packed)
+        projections = packed.split(self.hidden_size, dim=-1)
         gates = []
         for channel in range(self.hc_mult):
-            key = self.key_projs[channel](x)
-            if local.tp_size > 1:
-                key = tensor_model_parallel_all_reduce(key)
+            key = projections[channel]
             gate = (
                 self.norm_key[channel](key)
                 * self.norm_query[channel](hidden[:, channel])
@@ -546,10 +556,7 @@ class FlashEngram(nn.Module):
             gate = gate * self.hidden_size**-0.5
             gates.append((gate.abs().clamp_min(1e-6).sqrt() * gate.sign()).sigmoid())
         gate = torch.stack(gates, dim=1)
-        value = self.value_proj(x)
-        if local.tp_size > 1:
-            value = tensor_model_parallel_all_reduce(value)
-        value = value.float()
+        value = projections[-1].float()
         signal = (
             self.unified_pre_gamma.float()
             * value
