@@ -253,6 +253,7 @@ def activate_extension(context: ExtensionContext) -> None:
                         from .reasoning_registration import install as install_reasoning
 
                         install_reasoning("deepseek_r1")
+                        install_reasoning("hy_v3")
                     except Exception as error:
                         raise ExtensionCommitError(
                             f"cannot complete DAS operator registration: {error}"

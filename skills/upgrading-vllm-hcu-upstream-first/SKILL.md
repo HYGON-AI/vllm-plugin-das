@@ -165,7 +165,12 @@ Resolve each reader from the owner of its cache.
 For reasoning usage, compare every cumulative streaming prefix with the
 complete response. Include a prompt-opened span, a repeated opener, nested
 spans and a later generated span. Counts must never decrease. Keep native
-prompt-aware accounting when available.
+prompt-aware accounting when available. For models whose template opens
+reasoning, verify the rendered token IDs using the native tokenizer, including
+any token suffix. Compare usage with the first generated closing marker for
+a single open span. Check the disabled mode separately. Report structured
+reasoning presence and server token accounting independently. Retain failed
+usage evidence even when all generated answers pass.
 
 ### Mandatory AITER MoE dispatch rule
 

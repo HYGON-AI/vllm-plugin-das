@@ -1,18 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU contracts for a rendered prompt that leaves R1 reasoning open."""
+"""CPU contracts for a rendered prompt that leaves reasoning open."""
 
 import pytest
 
 from vllm.reasoning import ReasoningParserManager, register_lazy_reasoning_parsers
 from vllm.reasoning.deepseek_r1_reasoning_parser import DeepSeekR1ReasoningParser
+from vllm.reasoning.hy_v3_reasoning_parser import HYV3ReasoningParser
 
-from hcu_vllm_das.prompt_reasoning import PromptReasoningParser
+from hcu_vllm_das.prompt_reasoning import PromptHYV3ReasoningParser, PromptReasoningParser
 from hcu_vllm_das.reasoning_registration import install
 
 
 class Tokenizer:
+    def __init__(self, suffix=""):
+        self.init_kwargs = {"token_suffix": suffix}
+
     def get_vocab(self):
-        return {"<think>": 10, "</think>": 11}
+        return {"<think>": 10, "</think>": 11,
+                "<think:opensource>": 30, "</think:opensource>": 31}
 
     def decode(self, ids):
         return "".join({12: "\n", 13: " "}.get(token, "word") for token in ids)
@@ -30,33 +35,88 @@ def registry(monkeypatch):
     return manager
 
 
-def test_stock_registration_only(registry):
-    other = registry.lazy_parsers["step5"]
-    assert registry.lazy_parsers["deepseek_r1"] == (
-        "vllm.reasoning.deepseek_r1_reasoning_parser", "DeepSeekR1ReasoningParser"
-    )
-    install("deepseek_r1")
-    install("deepseek_r1")
-    cls = registry.get_reasoning_parser("deepseek_r1")
-    assert cls is PromptReasoningParser
-    assert registry.lazy_parsers["step5"] == other
-    assert cls.extract_reasoning is DeepSeekR1ReasoningParser.extract_reasoning
-    assert cls.extract_reasoning_streaming is DeepSeekR1ReasoningParser.extract_reasoning_streaming
+@pytest.mark.parametrize(("alias", "core", "patched"), [
+    ("deepseek_r1", DeepSeekR1ReasoningParser, PromptReasoningParser),
+    ("hy_v3", HYV3ReasoningParser, PromptHYV3ReasoningParser),
+])
+def test_stock_registration_only(registry, alias, core, patched):
+    before = dict(registry.lazy_parsers)
+    assert before[alias] == (core.__module__, core.__name__)
+    install(alias)
+    install(alias)
+    cls = registry.get_reasoning_parser(alias)
+    assert cls is patched
+    assert registry.lazy_parsers == {**before, alias: (cls.__module__, cls.__name__)}
+    assert cls.extract_reasoning is core.extract_reasoning
+    assert cls.extract_reasoning_streaming is core.extract_reasoning_streaming
 
 
+@pytest.mark.parametrize("alias", ["deepseek_r1", "hy_v3"])
 @pytest.mark.parametrize("case", ["registered", "replaced", "absent", "disabled"])
-def test_preserve_owners_and_switch(registry, monkeypatch, case):
+def test_preserve_owners_and_switch(registry, monkeypatch, alias, case):
     if case == "registered":
-        registry.get_reasoning_parser("deepseek_r1")
+        registry.get_reasoning_parser(alias)
     elif case == "replaced":
-        registry.lazy_parsers["deepseek_r1"] = registry.lazy_parsers["deepseek_v3"]
+        registry.lazy_parsers[alias] = registry.lazy_parsers["deepseek_v3"]
     elif case == "absent":
-        del registry.lazy_parsers["deepseek_r1"]
+        del registry.lazy_parsers[alias]
     else:
         monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     before = (dict(registry.reasoning_parsers), dict(registry.lazy_parsers))
-    install("deepseek_r1")
+    install(alias)
     assert (registry.reasoning_parsers, registry.lazy_parsers) == before
+
+
+@pytest.mark.parametrize(("suffix", "start", "end"), [(":opensource", 30, 31), ("", 10, 11)])
+@pytest.mark.parametrize("kwargs", [
+    {"reasoning_effort": "high"},
+    {"reasoning_effort": "no_think", "chat_template_kwargs": {"reasoning_effort": "high"}},
+])
+def test_hy_v3_high_counts_only_generated_reasoning(registry, suffix, start, end, kwargs):
+    install("hy_v3")
+    parser = registry.get_reasoning_parser("hy_v3")(Tokenizer(suffix), **kwargs)
+    assert (parser.start_token_id, parser.end_token_id) == (start, end)
+    ids = (20,) * 41 + (end, 21)
+    assert parser.count_reasoning_tokens(ids) == 0
+    parser.set_prompt_token_ids([18, start])
+    assert [parser.count_reasoning_tokens(ids[:n]) for n in (0, 1, 40, 41, 42, 43)] == [
+        0, 1, 40, 41, 41, 41,
+    ]
+    assert parser.count_reasoning_tokens([start, *ids]) == 41
+    output = f"reason</think{suffix}>answer"
+    assert parser.extract_reasoning(output, None) == ("reason", "answer")
+    delta = parser.extract_reasoning_streaming("", output, output, (), ids, ids)
+    assert (delta.reasoning, delta.content) == ("reason", "answer")
+    parser.set_prompt_token_ids([start, end])
+    assert parser.count_reasoning_tokens(ids) == 0
+
+
+@pytest.mark.parametrize("kwargs", [
+    {},
+    {"reasoning_effort": "no_think"},
+    {"reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": "no_think"}},
+])
+def test_hy_v3_identity_keeps_content_and_zero_usage(registry, kwargs):
+    install("hy_v3")
+    parser = registry.get_reasoning_parser("hy_v3")(Tokenizer(":opensource"), **kwargs)
+    parser.set_prompt_token_ids([18, 30, 31])
+    assert parser.count_reasoning_tokens((20, 21)) == 0
+    assert parser.extract_reasoning("answer", None) == (None, "answer")
+    delta = parser.extract_reasoning_streaming("", "answer", "answer", (), (20,), (20,))
+    assert (delta.reasoning, delta.content) == (None, "answer")
+    # A stray open marker must not switch Core's identity parser into high mode.
+    parser.set_prompt_token_ids([18, 30])
+    assert parser.count_reasoning_tokens((20, 21)) == 0
+
+
+def test_hy_v3_disabled_after_registration_uses_core_count(registry, monkeypatch):
+    install("hy_v3")
+    parser = registry.get_reasoning_parser("hy_v3")(Tokenizer(":opensource"), reasoning_effort="high")
+    parser.set_prompt_token_ids([30])
+    assert parser.count_reasoning_tokens((20, 31)) == 1
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert parser.count_reasoning_tokens((20, 31)) == 0
+    assert parser.count_reasoning_tokens((30, 20, 31)) == 1
 
 
 @pytest.mark.parametrize("prompt", [[10], [18, 10, 12, 13], [10, 11, 20, 10, 12]])
