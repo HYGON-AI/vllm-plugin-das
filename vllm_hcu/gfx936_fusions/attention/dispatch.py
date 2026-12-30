@@ -193,7 +193,10 @@ def try_prefill(policy, impl, layer, query, key, value, output, meta, window):
     # with the 64-bit source packer when the binary cannot address the cache.
     pa_table = params["block_table"] if lead or use_grouped else None
     pages = fa_utils.prepare_native_pa_pages(k, v, pa_table)
-    if pages is None and pa_table is not None:
+    # A singleton need not be first, and speculative decode can have more
+    # than one query. Keep the old fallback for either mixed layout.
+    if pages is None and (pa_table is not None or not exact or 1 in lengths
+                          or getattr(meta, "num_decodes", 0)):
         fa_utils._run_stride_aware_paged_attention(params)
         record(cell, "stride_aware", count)
         return True

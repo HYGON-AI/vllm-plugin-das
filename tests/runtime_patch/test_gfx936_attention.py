@@ -383,6 +383,22 @@ def test_prefill_preserves_varlen_postprocessing(runtime, monkeypatch):
         assert (out == 2).all() and runtime.routes == ["grouped_4"]
 
 
+@pytest.mark.parametrize("last,speculative", [(1, False), (3, True)])
+def test_large_cache_keeps_mixed_suffix_on_stride_aware(runtime, monkeypatch, last, speculative):
+    runtime.builder.vllm_config = SimpleNamespace(speculative_config=object() if speculative else None)
+    args = _batch(runtime, 129, 65537, lead=0, prompts=2)
+    meta = args[6]
+    meta.num_actual_tokens = 129 + last
+    meta.query_start_loc_cpu[-1] = meta.num_actual_tokens
+    meta.query_start_loc = meta.query_start_loc_cpu.to(meta.seq_lens.device)
+    runtime.builder.build(0, meta)
+    calls = []
+    monkeypatch.setattr(runtime.utils, "_run_stride_aware_paged_attention", calls.append)
+    assert runtime.backend._gfx936_prefill(*args)
+    assert runtime.routes == ["stride_aware"]
+    assert calls[0]["q"].size(0) == meta.num_actual_tokens
+
+
 @pytest.mark.parametrize("prompts", [1, 2])
 @pytest.mark.parametrize("interleaved,blocks,expected", [
     (False, 65535, "compact_8"), (False, 65536, "compact_64bit"),

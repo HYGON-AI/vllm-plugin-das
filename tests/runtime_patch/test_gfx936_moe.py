@@ -27,6 +27,8 @@ _MARLIN = """
 def invoke_fused_moe_kernel_marlin(): pass
 def moe_kernel_prepare_input(): pass
 def per_token_quant_int8(): pass
+def _per_token_quant_int8(): pass
+_per_token_quant_int8.fn = _per_token_quant_int8
 
 def torch_compile_guard():
     def decorator(loadName):
@@ -267,6 +269,7 @@ def test_marlin_preserves_preinstalled_wrapper(monkeypatch, runtime, marlin, sco
 @pytest.mark.parametrize("name", [
     "moe_c_silu_and_mul", "moe_kernel_prepare_input", "per_token_quant_int8",
     "invoke_fused_moe_kernel_marlin", "dynamic_per_token_scaled_quant",
+    "_per_token_quant_int8",
 ])
 def test_marlin_preserves_custom_activation_and_quantizer(monkeypatch, marlin, runtime, name):
     dispatch, _, _ = runtime
@@ -274,7 +277,7 @@ def test_marlin_preserves_custom_activation_and_quantizer(monkeypatch, marlin, r
     monkeypatch.setattr(dispatch, "fuse", lambda *args: ("fused", 1))
     original = getattr(marlin, name)
 
-    @functools.wraps(original)
+    @functools.wraps(original, updated=())
     def custom(*args):
         return original(*args) + "+7"
 

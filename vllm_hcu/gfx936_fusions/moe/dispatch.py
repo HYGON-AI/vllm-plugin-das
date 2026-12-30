@@ -54,16 +54,22 @@ def _bridge_guard(module):
     plain = ("invoke_fused_moe_kernel_marlin", "moe_kernel_prepare_input", "per_token_quant_int8")
     ops = ("moe_c_silu_and_mul", "dynamic_per_token_scaled_quant")
     bindings = {name: getattr(module, name, None) for name in (*plain, *ops)}
-    if (not all(_can_rewrite(bindings[name], name, module.__name__) for name in plain)
-            or not _matches_source(tuple(bindings[name] for name in plain))):
+    triton_quant = getattr(module, "_per_token_quant_int8", None)
+    kernel = getattr(triton_quant, "fn", None)
+    if (not _can_rewrite(kernel, "_per_token_quant_int8", module.__name__)
+            or not all(_can_rewrite(bindings[name], name, module.__name__) for name in plain)
+            or not _matches_source((kernel, *(bindings[name] for name in plain)))):
         raise OptionalPatchUnavailable("Keeping the customized Marlin quantizer")
     packets = {name: _guarded_packet(bindings[name], name) for name in ops}
+    if not _matches_source(tuple(bindings[name] for name in ops)):
+        raise OptionalPatchUnavailable("Keeping the customized AITER compiler guard")
     codes = [(name, fn, fn.__code__) for name, fn in bindings.items()]
     payloads = [(name, packet, packet.op) for name, packet in packets.items()]
-    triton_quant = getattr(module, "_per_token_quant_int8", None)
+    kernel_code = kernel.__code__
 
     def unchanged():
         return (getattr(module, "_per_token_quant_int8", None) is triton_quant
+                and getattr(triton_quant, "fn", None) is kernel and kernel.__code__ is kernel_code
                 and all(getattr(module, name, None) is fn and fn.__code__ is code
                         for name, fn, code in codes)
                 and all(getattr(torch.ops.aiter, name, None) is packet and packet.op is op
