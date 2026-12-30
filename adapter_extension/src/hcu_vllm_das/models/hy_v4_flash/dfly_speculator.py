@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model
@@ -106,6 +107,36 @@ class DFlyProposeInputs(NamedTuple):
     seeds: torch.Tensor
 
 
+def _can_shard_correction(draft):
+    """Only use aligned vocabulary partitions, with no padding or added ids."""
+    head = draft.lm_head
+    correction = draft.model.logit_correction
+    if head is None or correction is None or head.tp_size == 1:
+        return False
+    proj = correction.out_proj
+    width = head.num_embeddings_per_partition
+    return (
+        proj.tp_size == head.tp_size
+        and proj.output_size_per_partition == width
+        and head.num_embeddings == head.org_vocab_size == head.tp_size * width
+        and head.org_vocab_size == draft.logits_processor.org_vocab_size
+        and not draft.logits_processor.logits_as_input
+        and width > 0
+    )
+
+
+def _global_argmax(local_logits: torch.Tensor, graph_query: bool) -> torch.Tensor:
+    if (graph_query and local_logits.is_cuda and local_logits.shape[0]
+            and local_logits.stride(-1) == 1
+            and local_logits.dtype in (torch.bfloat16, torch.float16, torch.float32)):
+        from .dfly_argmax import greedy_ids
+
+        return greedy_ids(local_logits, tensor_model_parallel_all_gather)
+    # Avoid separate per-step Triton launches outside full graph replay.
+    # The eager route also skips the original all-gather of the base logits.
+    return tensor_model_parallel_all_gather(local_logits, dim=-1).argmax(-1)
+
+
 class HYV4DFlyQueryModel(nn.Module):
     """Fixed-shape query computation; attention keeps its existing eager breaks."""
 
@@ -114,6 +145,8 @@ class HYV4DFlyQueryModel(nn.Module):
         model: HYV4DFlyForCausalLM,
         draft_tokens: torch.Tensor,
         sample_fn: Callable[..., torch.Tensor],
+        *,
+        greedy_only: bool = False,
     ):
         super().__init__()
         self.model = model
@@ -121,6 +154,11 @@ class HYV4DFlyQueryModel(nn.Module):
         self.slot_offset = int(not model.model.sample_from_anchor)
         self.steps = self.query_width - self.slot_offset
         self.logit_correction = model.model.logit_correction is not None
+        self.sharded = greedy_only and _can_shard_correction(model)
+        if self.sharded:
+            # This projection belongs exclusively to the draft. The shared
+            # target LM head and the verifier keep their original behavior.
+            model.model.logit_correction.out_proj.gather_output = False
         self.sample_fn = sample_fn
         self.register_buffer("draft_tokens", draft_tokens, persistent=False)
 
@@ -130,6 +168,8 @@ class HYV4DFlyQueryModel(nn.Module):
         positions: torch.Tensor,
         target_hidden: torch.Tensor,
         active: torch.Tensor,
+        *,
+        graph_query: bool = False,
     ) -> torch.Tensor:
         batch = active.shape[0]
         embeddings = self.model.embed_input_ids(input_ids)
@@ -144,13 +184,23 @@ class HYV4DFlyQueryModel(nn.Module):
         previous = input_ids.view(batch, self.query_width)[:, 0].long()
         if self.logit_correction:
             states = hidden[:, self.slot_offset:].transpose(0, 1).contiguous()
-            base = self.model.compute_logits(states.flatten(0, 1)).view(self.steps, batch, -1)
+            flat = states.flatten(0, 1)
+            if self.sharded:
+                base = self.model.logits_processor(
+                    self.model.lm_head, flat, skip_gather=True,
+                )
+            else:
+                base = self.model.compute_logits(flat)
+            base = base.view(self.steps, batch, -1)
             for step in range(self.steps):
                 logits, low = self.model.model.logit_correction(
                     base[step], states[step], self.model.embed_input_ids(previous),
                     slot=step, inplace=True,
                 )
-                previous = self.sample_fn(step, states[step], logits=logits, low=low)
+                if self.sharded:
+                    previous = _global_argmax(logits, graph_query)
+                else:
+                    previous = self.sample_fn(step, states[step], logits=logits, low=low)
                 self.draft_tokens[:batch, step] = torch.where(active, previous, -1)
         else:
             for step in range(self.steps):
@@ -350,7 +400,8 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             capture_target_indices=self._hy4_pd_role != "producer",
         )
         self.query_model = HYV4DFlyQueryModel(
-            draft, self.draft_tokens, self._sample_step
+            draft, self.draft_tokens, self._sample_step,
+            greedy_only=self.draft_logits is None and not self.enable_adaptive_verification,
         )
         config.quant_config = draft.model.quant_config
         config.model_config.hf_config = draft.config
@@ -509,7 +560,12 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 manager.full_attention_states[desc] = (metadata, slots)
 
             def forward(cg_mode: CUDAGraphMode) -> None:
-                self._run_query_model(count, metadata, slots, cg_mode)
+                # Match warmup to capture even though full capture itself
+                # calls forward(NONE). Eager and piecewise calls stay eager.
+                self._run_query_model(
+                    count, metadata, slots, cg_mode,
+                    graph_query=desc.cg_mode == CUDAGraphMode.FULL,
+                )
 
             return forward
 
@@ -727,6 +783,8 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         metadata: dict[str, Any] | None,
         slots: dict[str, torch.Tensor] | None,
         cg_mode: CUDAGraphMode,
+        *,
+        graph_query: bool = False,
     ) -> None:
         assert self.query_model is not None
         batch = _dfly_padded_batch(
@@ -758,7 +816,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 assert self.cudagraph_manager is not None
                 self.cudagraph_manager.run_pw_graph(self.query_model, model_inputs)
             else:
-                self.query_model(**model_inputs)
+                self.query_model(**model_inputs, graph_query=graph_query)
 
     @torch.inference_mode()
     def propose(
