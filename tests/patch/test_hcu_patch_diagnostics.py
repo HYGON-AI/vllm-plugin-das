@@ -328,7 +328,9 @@ def test_neutral_error_in_backend_frame(monkeypatch, field):
     assert display_path(rendered) == rendered
 
 
-@pytest.mark.parametrize("lookup", ["amdsmi_", "amdsmiX"])
+@pytest.mark.parametrize(
+    "lookup", ["amdsmi_", "amdsmiX"], ids=["underscore", "suffix"]
+)
 def test_attribute_suggestions_are_detached(monkeypatch, lookup):
     namespace = SimpleNamespace(amdsmi=1)
 
