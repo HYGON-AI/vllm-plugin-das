@@ -14,6 +14,7 @@ from test_spf_port import big_scheduler
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.sched.request_queue import PriorityRequestQueue, SchedulingPolicy
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -397,9 +398,76 @@ def test_fcfs_overlap_collects_next_batch_without_delaying_a_full_step(fcfs, mon
     assert issued[1] == {"next": 6656, "fill": 26112}
 
 
+def test_overlap_yields_to_lazy_multiproc_response(fcfs, monkeypatch):
+    from vllm.v1.executor.multiproc_executor import FutureWrapper
+
+    engine, clock = fcfs
+    add(engine, "first", 32768)
+    # The response is buffered, but v0.33 only drains it inside result().
+    read = Mock(return_value="ready")
+    future = FutureWrapper(deque(), read)
+    queue = deque([(future, engine.schedule(), Future())])
+    engine._prefill_overlap_deadline = clock.now + .008
+    add(engine, "next", 6656)
+    assert not future.done()
+
+    def consume(core):
+        read.assert_not_called()
+        return core.batch_queue.pop()[0].result(), False
+
+    monkeypatch.setattr(EngineCore, "step_with_batch_queue", consume)
+    sched._install_async_prefill_wait()
+    core = NS(scheduler=engine, batch_queue=queue)
+    assert EngineCore.step_with_batch_queue(core) == ("ready", False)
+    read.assert_called_once_with()
+    assert future.done()
+
+
+@pytest.fixture
+def priority(producer):
+    engine, clock = producer
+    engine._spf = False
+    engine._spf_slo = None
+    engine.scheduler_config.policy = "priority"
+    engine.policy = SchedulingPolicy.PRIORITY
+    engine.waiting = PriorityRequestQueue()
+    engine.kv_holding_waiting = PriorityRequestQueue()
+    return engine, clock
+
+
+def test_priority_keeps_original_full_prompt_budget(priority):
+    engine, _ = priority
+
+    def cached_tokens(req):
+        return 58880 if req.num_prompt_tokens == 65536 else 0
+
+    with patch.object(engine, "_probe_prefill_prefix", side_effect=cached_tokens) as probe:
+        add(engine, "small", 1024)
+        assert engine._wait_before_submit()
+        add(engine, "long", 65536)
+        assert not engine._wait_before_submit()
+        probe.assert_not_called()
+
+
+def test_priority_never_arms_or_waits_for_overlap(priority, monkeypatch):
+    engine, clock = priority
+    add(engine, "first", 32768)
+    core = NS(scheduler=engine, batch_queue=deque())
+    step = Mock(return_value=(None, True))
+    monkeypatch.setattr(EngineCore, "step_with_batch_queue", step)
+    sched._install_async_prefill_wait()
+    assert EngineCore.step_with_batch_queue(core) == (None, True)
+    assert engine._prefill_overlap_deadline is None
+    core.batch_queue.append((Future(), engine.schedule(), Future()))
+    engine._prefill_overlap_deadline = clock.now + .008
+    add(engine, "next", 6656)
+    assert not engine._wait_before_submit(core.batch_queue)
+
+
 @pytest.mark.parametrize("reason", [
     "done", "expired", "decode", "stale", "streaming", "capacity", "finished",
     "no_waiter", "no_window", "full_continuation", "new_decode", "connector",
+    "unknown_future", "done_during_probe",
 ])
 def test_fcfs_overlap_yields_to_active_work(fcfs, reason):
     engine, clock = fcfs
@@ -412,6 +480,14 @@ def test_fcfs_overlap_yields_to_active_work(fcfs, reason):
         new = add(engine, "next", 6656)
     if reason == "done":
         future.set_result(None)
+    elif reason == "unknown_future":
+        queue[0] = (object(), *queue[0][1:])
+    elif reason == "done_during_probe":
+        def finish_during_probe(req):
+            future.set_result(None)
+            return 0
+
+        engine._probe_prefill_prefix = finish_during_probe
     elif reason == "expired":
         clock.now += .005  # Still inside the new request's 8 ms window.
     elif reason == "decode":
@@ -431,6 +507,8 @@ def test_fcfs_overlap_yields_to_active_work(fcfs, reason):
     elif reason == "connector":
         engine.connector = NS(has_pending_push_work=lambda: True)
     assert not engine._wait_before_submit(queue)
+    if reason == "done_during_probe":
+        assert future.done()
 
 
 def test_fcfs_overlap_counts_continuation_and_never_renews_deadline(fcfs):

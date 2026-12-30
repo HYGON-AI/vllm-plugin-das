@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Optional faster JSON parsing for large OpenAI completion requests."""
 from functools import partial, wraps
+from inspect import getclosurevars, isfunction
 
 import msgspec
 from fastapi.routing import APIRoute, request_response
@@ -40,13 +41,30 @@ def _wrap(handler):
     return handle
 
 
+def _standard_handler(route):
+    # request_response(custom_handler) has the same outer code as a stock
+    # route. Check both layers and keep the actual handler and dependencies.
+    app = route.app
+    if not isfunction(app) or app.__code__.co_freevars != ("f",):
+        return None
+    standard = APIRoute.get_route_handler(route)
+    if app.__code__ is not request_response(standard).__code__:
+        return None
+    try:
+        handler = getclosurevars(app).nonlocals["f"]
+        if (isfunction(handler) and handler.__code__ is standard.__code__
+                and getclosurevars(handler).nonlocals.get("dependant") is route.dependant):
+            return handler
+    except ValueError:  # Empty closure cell.
+        pass
+    return None
+
+
 def install(app):
     for route in app.routes:
         if (type(route) is APIRoute and route.path == "/v1/completions"
                 and route.methods == {"POST"} and not getattr(route, "_hcu_json", False)):
-            candidate = request_response(_wrap(route.get_route_handler()))
-            # Leave custom ASGI wrappers (including access checks) in place.
-            if getattr(route.app, "__code__", None) is not candidate.__code__:
-                continue
-            route.app = candidate
-            route._hcu_json = True
+            handler = _standard_handler(route)
+            if handler is not None:
+                route.app = request_response(_wrap(handler))
+                route._hcu_json = True

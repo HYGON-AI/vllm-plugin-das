@@ -3,6 +3,7 @@
 import os
 import time
 from collections import OrderedDict
+from concurrent.futures import Future
 from copy import copy
 from functools import wraps
 
@@ -446,8 +447,7 @@ class _PrefillPolicy:
         if self._async_prefill and window_ms:
             _install_async_prefill_wait()
             if ((cfg.additional_config or {}).get("hcu_prefill_reuse_block_hashes") is True
-                    and self._prefill_batch_wait and not self._spf
-                    and self.scheduler_config.policy == "fcfs"
+                    and self._prefill_batch_wait and self._async_fcfs_prefill
                     and cfg.cache_config.enable_prefix_caching
                     and cfg.num_hash_lookahead_tokens == 0
                     and self.hash_block_size in (32, 64)):
@@ -457,6 +457,11 @@ class _PrefillPolicy:
         if local_prefill and (window_ms or self._spf):
             logger.info("Local LayerSplit prefill: async=%s SPF=%s SLO=%s wait_ms=%s",
                         self._async_prefill, self._spf, self._spf_slo is not None, window_ms)
+
+    @property
+    def _async_fcfs_prefill(self):
+        return (self._async_prefill and not self._spf
+                and self.scheduler_config.policy == "fcfs")
 
     def _prefill_token_budget(self):
         return min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens)
@@ -835,6 +840,7 @@ class _PrefillPolicy:
         # SPF already probed at enqueue. For FCFS only probe requests that
         # actually reach the wait gate, once per window, never for admission.
         arrivals = self._spf_arrivals if self._async_prefill and self._spf else None
+        fcfs = self._async_fcfs_prefill
         slo = self._spf_slo if self._async_prefill else None
         budget = (self._prefill_token_budget() if self._async_prefill
                   else self.max_num_scheduled_tokens)
@@ -843,7 +849,7 @@ class _PrefillPolicy:
         for req in self.waiting:
             work = req.num_prompt_tokens
             arrival = arrivals.get(req.request_id) if arrivals is not None else None
-            if self._async_prefill and not self._spf:
+            if fcfs:
                 if (req.status != RequestStatus.WAITING or req.num_computed_tokens
                         or req.resumable or req.mm_features
                         or (overlap and (req.max_tokens != 1 or req.use_structured_output))):
@@ -919,12 +925,17 @@ class IndependentAsyncScheduler(_PrefillPolicy, AsyncScheduler):
         if not batch_queue:
             return self._should_wait_for_prefill() and time.monotonic() < self._prefill_deadline
 
-        # Only overlap a fresh, single-output prefill. An outstanding future
-        # may be resolved lazily in result(), so done() alone is not a clock.
+        # Only overlap a fresh, single-output FCFS prefill.
         until = self._prefill_overlap_deadline
-        if (self._spf or until is None or len(batch_queue) != 1 or not self.running
-                or self.num_waiting_for_streaming_input or time.monotonic() >= until
-                or batch_queue[0][0].done()):
+        if (not self._async_fcfs_prefill or until is None or len(batch_queue) != 1
+                or not self.running or self.num_waiting_for_streaming_input
+                or time.monotonic() >= until):
+            return False
+        # MultiprocExecutor's FutureWrapper subclasses Future but only marks
+        # it done when result() drains the response. Leave lazy or unknown
+        # futures to EngineCore, even if their done() still reports False.
+        future = batch_queue[0][0]
+        if type(future) is not Future or future.done():
             return False
         pending = 0
         for req in self.running:
@@ -940,7 +951,7 @@ class IndependentAsyncScheduler(_PrefillPolicy, AsyncScheduler):
         self._prefill_deadline = min(until, self._prefill_deadline)
         return (self._should_wait_for_prefill(pending=pending, overlap=True)
                 and time.monotonic() < self._prefill_deadline
-                and not batch_queue[0][0].done())
+                and not future.done())
 
     def update_from_output(self, scheduler_output, model_runner_output):
         step = getattr(scheduler_output.kv_connector_metadata, 'hcu_pd_step', 0)
@@ -989,7 +1000,7 @@ def _install_async_prefill_wait():
             return None, False
         # Include submission time and any wait for the previous result.
         # Polling and later arrivals must never renew the overlap window.
-        if not scheduler._spf:
+        if scheduler._async_fcfs_prefill:
             scheduler._prefill_overlap_deadline = time.monotonic() + scheduler._prefill_batch_wait
         return original(engine)
 

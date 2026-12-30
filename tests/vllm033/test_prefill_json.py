@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import httpx
 import pytest
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.routing import request_response
 from vllm.entrypoints.openai.completion.api_router import attach_router
 from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
 
@@ -48,7 +50,12 @@ def make_app(config, *, tasks=("generate",), custom=False):
     app.state.last = None
     launcher = NS(init_entrypoints_middleware=lambda *args: None)
     route = next(r for r in app.routes if getattr(r, "path", None) == PATH)
-    if custom:
+    if custom == "request_response":
+        async def custom_handler(request):
+            return JSONResponse({"guard": "denied"}, status_code=403)
+
+        route.app = request_response(custom_handler)
+    elif custom:
         wrapped = route.app
 
         async def guard(scope, receive, send):
@@ -109,6 +116,16 @@ def test_other_routes_custom_handlers_small_and_non_generate(decoder):
     assert post(make_app(config, tasks=("render",))[0]).status_code == 200
     guarded, _ = make_app(config, custom=True)
     assert post(guarded).status_code == 200 and guarded.state.guarded
+    decoder.decode.assert_not_called()
+
+
+@pytest.mark.parametrize("payload", [b'{"prompt":[1,2]}', BODY])
+def test_preserve_request_response_guard(payload, decoder):
+    app, route = make_app({"hcu_prefill_fast_json": True}, custom="request_response")
+    result = post(app, payload)
+    assert result.status_code == 403 and result.json() == {"guard": "denied"}
+    assert app.state.last is None
+    assert not getattr(route, "_hcu_json", False)
     decoder.decode.assert_not_called()
 
 

@@ -28,7 +28,8 @@ membership on the deployment hardware before enabling it.
 On a V2 PCP8 Layer Split prefill producer or standalone prefill server with
 DP1 and PP1, set `hcu_prefill_batch_wait_ms` in the existing additional
 config to bound how long the scheduler can collect requests. The default
-is zero. FCFS works without enabling SPF or SLO.
+is zero. FCFS works without enabling SPF or SLO. Priority scheduling keeps
+its original full-prompt estimate and skips FCFS overlap.
 
 For example, with a 32,768-token budget and an 8 ms window, a 65,536-token
 prompt with 58,880 cached tokens contributes 6,656 tokens plus any required
@@ -38,11 +39,16 @@ probes each eligible request at most once per wait window. Core rechecks
 the cache when allocating blocks, so eviction can change the actual batch.
 
 For single-output FCFS prefill, a new arrival can also start collection
-while one prefill batch is in flight. The earlier of the arrival and
-submission deadlines limits this wait. Continuations count toward the
-budget. Decode, ready results, pending transfers and capacity limits
-bypass this overlap. The window bounds the decision to wait, not the
-latency of the engine loop, cache lookup or output delivery.
+while one prefill batch is in flight. This requires a plain
+`concurrent.futures.Future` that signals completion independently.
+The vLLM 0.33 multiprocess executor consumes responses lazily in
+`FutureWrapper.result()`, so it skips this overlap and can still collect
+requests when the batch queue is empty.
+
+The earlier of the arrival and submission deadlines limits the overlap.
+Continuations count toward the budget. Decode, ready results, pending
+transfers and capacity limits bypass this overlap. The window bounds the
+decision to wait. Engine loop, cache lookup and output delivery can take longer.
 
 Compare step counts, token utilization and TTFT percentiles under the same
 arrival pattern. A longer window can increase TTFT at low request rates.
@@ -87,5 +93,7 @@ The threshold is 8,192 bytes of JSON body, including options, regardless
 of token count. Smaller bodies and decoder errors use Starlette's parser.
 FastAPI still selects the content type, checks dependencies and validates
 the vLLM request. The per-request JSON cache remains available to endpoints.
-Chat routes and custom ASGI wrappers keep their original handlers.
+Chat routes, custom ASGI wrappers and custom handlers installed with
+`request_response()` keep their original handlers. If the standard FastAPI
+handler cannot be identified, the optimization is skipped.
 To disable this optimization alone, remove the flag and restart the frontend.
