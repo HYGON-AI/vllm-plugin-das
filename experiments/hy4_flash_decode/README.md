@@ -1063,9 +1063,11 @@ not measure the preceding native selection or predict total TPOT.
 
 ### Balanced four-device TP2 DP2 test
 
-Use a fresh directory alongside the TP4 DFly3 rotary tree. The two replicas
-use TP2 and share no expert-parallel worker. Stage the width-768 table and
-keep the existing DP-aware guards on routing and quantization.
+Use a fresh directory alongside the TP4 DFly3 rotary tree. Attention uses two TP2
+groups. With EP disabled and PCP1 the vLLM MoE layer flattens TP2 and DP2
+into ETP4. Keep the N384 table and selector (1536 / 4) from the TP4 tree.
+The N768 table applies to a standalone two-device TP2 server. Using it on
+this four-device configuration fails during weight loading at M=1.
 
 ```bash
 python3 -B stage_tp2dp2.py "$WORK/tp_rope30" "$WORK/tp_d2r30"

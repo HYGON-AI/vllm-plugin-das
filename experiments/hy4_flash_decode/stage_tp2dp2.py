@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build a separate two-replica TP2 candidate from the TP4 DFly3 baseline."""
+"""Build a separate TP2 DP2 (ETP4) candidate from the TP4 DFly3 baseline."""
 
 import argparse
 import shutil
 from pathlib import Path
 
 from stage_moe import TABLE, verify
-from stage_small import BASE, DIGESTS, FILES, table
+from stage_small import BASE, FILES
 
 IHC = "flash_ihc_backend.py"
 AIT = "aiter_w4a8_moe.py"
@@ -30,20 +30,9 @@ def stage(src, dst):
         verify(p, d)
     if (root / NEW).exists() or (root / NEW).is_symlink():
         raise ValueError(NEW)
-    data = table(768)
-    # Keep DP-aware route and quantization guards. DP replicas each shard
-    # intermediate width 1536 over two ranks, not all four devices.
+    # vLLM FusedMoEParallelConfig.flatten_tp_across_dp_and_pcp uses all
+    # four ranks here. Preserve the original N=1536/(2*2) selector and CSV.
     edits = {
-        NEW: (root / OLD)
-        .read_text()
-        .replace(FILES[TABLE], DIGESTS[768])
-        .replace("(512, 384,", "(512, 768,")
-        .replace("hy4_n384", "hy4_n768")
-        .replace("N384", "N768")
-        .replace("TP4 / TP2-DP2", "TP2"),
-        AIT: (root / AIT)
-        .read_text()
-        .replace("from .hy4_n384 import install", "from .hy4_n768 import install"),
         IHC: (root / IHC)
         .read_text()
         .replace("(4, 1, 1, 1, 1)", "(2, 2, 1, 1, 1)")
@@ -55,11 +44,10 @@ def stage(src, dst):
         src, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
     )
     out = dst / BASE
-    (out / OLD).unlink()
     for k, s in edits.items():
         (out / k).write_text(s)
-    shutil.copyfile(data, out / TABLE)
-    verify(out / TABLE, DIGESTS[768])
+    for k in (AIT, OLD, TABLE):
+        verify(out / k, PINS[k])
 
 
 if __name__ == "__main__":
