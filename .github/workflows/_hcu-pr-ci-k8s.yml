@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 5
     outputs:
       image: ${{ steps.image.outputs.image }}
+      gfx936: ${{ steps.image.outputs.image }}
+      gfx938: ${{ steps.gfx938.outputs.image || steps.image.outputs.image }}
     steps:
       # Image resolution is orchestration, not code under test. Older PR heads
       # need not contain the migration helpers present in the workflow revision.
@@ -28,9 +30,13 @@ jobs:
       - name: Resolve release image without a Docker daemon
         id: image
         env:
-          # Fork PRs lack repository variables. Pin the 20261215 v0.28.1 image
-          # (DeepGEMM g793351); rc1-latest has the gfx938 masked FP8 regression.
-          SOURCE_IMAGE: ${{ vars.HCU_CI_IMAGE_V0281 || '10.16.1.152:5000/hcu/base_env/vllm@sha256:c946b462b96cf867411b495cf5a79847133b29a2f4c0bf14a4cd85181145f06f' }}
+          SOURCE_IMAGE: ${{ vars.HCU_CI_IMAGE_V0281 || '10.16.1.152:5000/jenkins/model_test_env/vllm@sha256:8d4582dfc109b9201f731ad4441a5d6a813ab4421c8380552e9ef3fca3775a15' }}
+        run: python3 .github/scripts/hcu_ci/prepare_hcu_k8s.py image --github-output "$GITHUB_OUTPUT"
+      - name: Pin the gfx938 fallback with the corrected masked FP8 provider
+        id: gfx938
+        if: vars.HCU_CI_IMAGE_V0281 == ''
+        env:
+          SOURCE_IMAGE: 10.16.1.152:5000/hcu/base_env/vllm@sha256:c946b462b96cf867411b495cf5a79847133b29a2f4c0bf14a4cd85181145f06f
         run: python3 .github/scripts/hcu_ci/prepare_hcu_k8s.py image --github-output "$GITHUB_OUTPUT"
 
   static-and-select:
@@ -163,7 +169,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
     container:
-      image: ${{ needs.resolve-image.outputs.image }}
+      image: ${{ needs.resolve-image.outputs[matrix.arch] }}
     defaults:
       run:
         shell: bash
@@ -178,7 +184,7 @@ jobs:
       HCU_CI_PYTEST_ARGS_JSON: ${{ toJSON(matrix.pytest_args) }}
       HCU_CI_REQUIREMENTS_JSON: ${{ toJSON(matrix.requirements) }}
       HCU_CI_ISOLATE_GENERATED_CODE: ${{ matrix.isolate_generated_code && '1' || '0' }}
-      HCU_CI_IMAGE: ${{ needs.resolve-image.outputs.image }}
+      HCU_CI_IMAGE: ${{ needs.resolve-image.outputs[matrix.arch] }}
       HCU_CI_MODEL_ROOT: ${{ vars.HCU_CI_MODEL_ROOT }}
       HCU_CI_DATASET_ROOT: ${{ vars.HCU_CI_DATASET_ROOT }}
       HCU_CI_GPU_MEMORY_WAIT_TIMEOUT_S: ${{ vars.HCU_CI_GPU_MEMORY_WAIT_TIMEOUT_S || '600' }}

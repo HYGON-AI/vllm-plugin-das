@@ -36,8 +36,11 @@ trigger to `pull_request_target`, expose secrets or alter repository settings.
   dropped capabilities, no-new-privileges and PID limits. The final gate requires
   these jobs too; this is an explicit security exception, not a skipped test.
 
-ARC uses `HCU_CI_IMAGE_V0281` when set. Otherwise it uses the pinned image
-`10.16.1.152:5000/hcu/base_env/vllm@sha256:c946b462b96cf867411b495cf5a79847133b29a2f4c0bf14a4cd85181145f06f`.
+ARC uses `HCU_CI_IMAGE_V0281` for all jobs when set. Otherwise the workflow
+pins the existing v0.28.1rc1 image for static, gfx936 and isolated jobs.
+Only gfx938 ARC jobs use the 20261215 v0.28.1 image with DeepGEMM g793351
+to avoid the masked FP8 accuracy regression in g4e2ded. The exact digests
+are maintained in `.github/workflows/_hcu-pr-ci-k8s.yml`.
 If the override specifies a tag, a CPU job resolves it via the internal registry's
 manifest API and verifies its SHA256 against `Docker-Content-Digest`. Only the
 existing internal registry's `jenkins/model_test_env/vllm` and

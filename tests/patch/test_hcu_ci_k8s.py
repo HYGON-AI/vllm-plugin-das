@@ -311,7 +311,8 @@ def test_arc_gate_requires_both_backends_and_trusted_authorization(updates, stat
 
 
 def test_arc_fork_image_is_immutable_and_preserves_repository_override():
-    steps = workflow("_hcu-pr-ci-k8s.yml")["jobs"]["resolve-image"]["steps"]
+    jobs = workflow("_hcu-pr-ci-k8s.yml")["jobs"]
+    steps = jobs["resolve-image"]["steps"]
     resolver = next(step for step in steps if step.get("id") == "image")
     source = resolver["env"]["SOURCE_IMAGE"]
     prefix, fallback, suffix = source.split("'")
@@ -319,6 +320,16 @@ def test_arc_fork_image_is_immutable_and_preserves_repository_override():
     assert suffix == " }}"
     assert "@sha256:" in fallback
     assert arc.resolve_image(fallback) == fallback
+    gfx938 = next(step for step in steps if step.get("id") == "gfx938")
+    assert gfx938["if"] == "vars.HCU_CI_IMAGE_V0281 == ''"
+    image = gfx938["env"]["SOURCE_IMAGE"]
+    assert "@sha256:" in image and arc.resolve_image(image) == image
+    outputs = jobs["resolve-image"]["outputs"]
+    assert outputs["gfx936"] == outputs["image"] == "${{ steps.image.outputs.image }}"
+    assert outputs["gfx938"] == "${{ steps.gfx938.outputs.image || steps.image.outputs.image }}"
+    hardware = jobs["hardware"]
+    assert hardware["container"]["image"] == hardware["env"]["HCU_CI_IMAGE"]
+    assert hardware["container"]["image"] == "${{ needs.resolve-image.outputs[matrix.arch] }}"
 
 
 def test_workflow_keeps_pr_event_trusted_base_auth_and_head_only_execution():
