@@ -203,6 +203,10 @@ def package(monkeypatch, tmp_path, request):
     "truncated_gzip", "concatenated_gzip", "bad_crc", "oversized", "gnu", "padding",
 ], indirect=True)
 def test_invalid_package_skips_before_publication(monkeypatch, tmp_path, package):
+    _assert_package_skipped(monkeypatch, tmp_path)
+
+
+def _assert_package_skipped(monkeypatch, tmp_path):
     from vllm_hcu import gfx936_fusions as gfx
     from vllm_hcu.gfx936_fusions import aot
 
@@ -211,6 +215,7 @@ def test_invalid_package_skips_before_publication(monkeypatch, tmp_path, package
     monkeypatch.setattr(gfx, "_register_callbacks", lambda: pytest.fail("registered callbacks"))
     monkeypatch.setattr(aot, "unavailable_reason", lambda: None)
     monkeypatch.setattr(aot, "_binaries", {})
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
     gfx.activate()
@@ -218,6 +223,58 @@ def test_invalid_package_skips_before_publication(monkeypatch, tmp_path, package
     assert not aot._binaries and "TRITON_CACHE_DIR" not in os.environ
     assert not any(p.is_file() for p in (tmp_path / "vllm-hcu").rglob("*"))
     assert not (tmp_path / "outside").exists()
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("target", None),
+    pytest.param("target", {"arch": "gfx942"}, id="target-arch"),
+    pytest.param("target", {"backend": "cuda"}, id="target-backend"),
+    pytest.param("target", {"warp_size": 64.0}, id="target-float-warp-size"),
+    pytest.param("target", {"extra": 0}, id="target-extra-field"),
+    ("num_warps", None), ("num_warps", True), ("num_warps", 0),
+    ("num_warps", 3), ("num_warps", 4.0),
+    ("num_ctas", None), ("num_ctas", True), ("num_ctas", 0),
+    ("shared", None), ("shared", False), ("shared", -1), ("shared", "0"), ("shared", 0.0),
+    pytest.param("shared", 4096, id="unqualified-warps-shared-combination"),
+    ("warp_size", 64.0), ("warp_size", 32),
+    ("launch_cooperative_grid", 0),
+    ("profile_scratch_size", -1), ("profile_scratch_align", 0),
+    ("use_nvshmem", None), ("cluster_dims", 1),
+    pytest.param("cluster_dims", [1, True, 1], id="cluster-dims-bool"),
+    ("tmem_size", "0"), ("tensordesc_meta", 1),
+    ("bad-key", 1), ("class", 1), ("_private", 1),
+])
+def test_invalid_metadata_skips_before_publication(monkeypatch, tmp_path, package, field, value):
+    from vllm_hcu.gfx936_fusions import aot
+
+    # Reuse the same ELF under a distinct cache key. A bad second entry
+    # must also prevent publication of the valid first one.
+    kernel, = package["kernels"]
+    metadata = {**kernel["metadata"], "hash": "0" * 64}
+    package["kernels"].append({**kernel, "metadata": metadata})
+    if value is None:
+        if field in metadata:
+            del metadata[field]
+        else:
+            kernel["metadata"][field] = package["defaults"].pop(field)
+    elif field == "target":
+        metadata[field] = {**package["defaults"][field], **value}
+    else:
+        metadata[field] = value
+    (aot._ASSETS / "manifest.json").write_text(json.dumps(package))
+    _assert_package_skipped(monkeypatch, tmp_path)
+
+
+def test_install_accepts_per_kernel_target(tmp_path, package):
+    from vllm_hcu.gfx936_fusions import aot
+
+    kernel, = package["kernels"]
+    metadata = kernel["metadata"]
+    metadata["target"] = package["defaults"].pop("target")
+    (aot._ASSETS / "manifest.json").write_text(json.dumps(package))
+    folder, = aot._install_assets(tmp_path).values()
+    cached = json.loads((folder / f"{metadata['name']}.json").read_bytes())
+    assert cached == {**package["defaults"], **metadata}
 
 
 @pytest.mark.parametrize("field", ["name", "hash", "sha256", "launcher", "duplicate", "empty"])

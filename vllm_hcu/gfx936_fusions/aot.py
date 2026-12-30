@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
+import keyword
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,18 @@ _ASSETS = Path(__file__).resolve().with_name("assets")
 _ARCHIVE_LIMIT = 2 * 1024 * 1024  # The uncompressed Triton bundle is under 1 MiB.
 _LAUNCHER = "__triton_launcher.cpython-312-x86_64-linux-gnu.so"
 _TRITON_VERSION = "3.6.0+dtk2610.torch2110.2611131915.g5b2482"
+_TARGET = {"backend": "hip", "arch": "gfx936", "warp_size": 64}
+# The bundled launchers only support this ABI.
+_LAUNCH_ABI = {
+    "warp_size": 64,
+    "num_ctas": 1,
+    "launch_cooperative_grid": False,
+    "profile_scratch_size": 0,
+    "profile_scratch_align": 1,
+    "use_nvshmem": False,
+}
+# (warps, shared bytes) used by the packaged gfx936 specializations.
+_LAUNCH_CONFIGS = {(1, 0), (2, 0), (4, 0), (8, 0), (4, 16), (2, 4096), (4, 8192)}
 _binaries: dict[str, Path] = {}
 
 
@@ -112,6 +125,29 @@ def _read_assets(targets: dict[str, list[Path]]) -> dict[Path, bytes]:
     return files
 
 
+def _validate_metadata(metadata: dict) -> None:
+    """Check CompiledKernel and HCULauncher inputs without importing Triton."""
+    # CompiledKernel converts the JSON object to a namedtuple.
+    if any(not re.fullmatch(r"[a-zA-Z]\w*", k, re.ASCII) or keyword.iskeyword(k) for k in metadata):
+        raise BinaryUnavailable("Invalid gfx936 metadata field name")
+    target = metadata.get("target")
+    if target != _TARGET or type(target["warp_size"]) is not int:
+        raise BinaryUnavailable("Invalid gfx936 Triton target")
+    for field, expected in _LAUNCH_ABI.items():
+        value = metadata.get(field)
+        if type(value) is not type(expected) or value != expected:
+            raise BinaryUnavailable(f"Invalid gfx936 launch field: {field}")
+
+    warps, shared = metadata.get("num_warps"), metadata.get("shared")
+    if type(warps) is not int or type(shared) is not int or (warps, shared) not in _LAUNCH_CONFIGS:
+        raise BinaryUnavailable("Invalid gfx936 num_warps or shared memory size")
+    dims = metadata.get("cluster_dims", [1, 1, 1])
+    if dims != [1, 1, 1] or any(type(dim) is not int for dim in dims):
+        raise BinaryUnavailable("Invalid gfx936 cluster dimensions")
+    if metadata.get("tmem_size") is not None or metadata.get("tensordesc_meta") not in (None, []):
+        raise BinaryUnavailable("Unsupported gfx936 tensor memory or descriptor metadata")
+
+
 def _install_assets(cache: Path) -> dict[str, Path]:
     """Validate packaged ELF objects before publishing any Triton cache entries."""
     raw = (_ASSETS / "manifest.json").read_bytes()
@@ -123,6 +159,7 @@ def _install_assets(cache: Path) -> dict[str, Path]:
         manifest = json.loads(raw)
         for entry in manifest["kernels"]:
             metadata = {**manifest["defaults"], **entry["metadata"]}
+            _validate_metadata(metadata)
             name, digest = metadata["name"], metadata["hash"]
             if not re.fullmatch(r"_[a-z0-9_]+", name) or not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise BinaryUnavailable("Invalid gfx936 kernel metadata")
