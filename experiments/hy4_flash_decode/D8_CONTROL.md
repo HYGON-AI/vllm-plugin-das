@@ -23,3 +23,22 @@ bash god8peer60.sh d8peer60 "${opts[@]}" --start >d8peer60.log 2>&1
 ```
 
 检查 8 个 rank 的 HY41_COMPARE 结果、图捕获时的占位行标志和合成参数。使用 ep60_replay_big.py 运行原有 D 单测客户端，分别给出两个桶的预热、回放、每个 DP 的命中和抢占记录。首轮保留原模型的专家顺序，不导入其他模型的静态映射。单卡输出 TPM 按八卡总数折算。正式对照使用 god8peer.sh 和 replay_big.py，单独设置全新运行目录，保留标准采样。
+
+## 两档参考接受率
+
+单独使用 256K 和 1M 的 DFly5 实例。参考接受率分别为 69.15% 和 60.84%，平均接受长度分别为 4.4575 和 4.042。位次 1 至 3 必接受，位次 4 的概率分别为 0.4575 和 0.042，位次 5 为 0。实际接受率取计时期间的指标差分。固定 60% 仍可单独用作对照。
+
+在前述 EP8 目录完成分阶段准备后执行以下命令。只在预检通过并确认对应设备可用后执行带有 --start 的命令。
+
+```bash
+python3 -B "$TOOLS/stage_reference_rates.py" . ep
+python3 -B "$TOOLS/stage_d8_verified.py" .
+bash god8verified.sh valid_d8v256 "${opts[@]}"
+bash god8verified.sh d8v256 "${opts[@]}" --start
+```
+
+此处生成的启动脚本专用于 256K，对应 epq256_candidate.py、epq256_replay_big.py。1M 应配对使用 epq1m_candidate.py、epq1m_replay_big.py 并选择新的实例目录。TP4 另外需要现有隔离实验目录 tp_synth60、tp_ar430、gos60.sh 和 s60 系列脚本。在该目录内执行 `python3 -B "$TOOLS/stage_reference_rates.py" . tp`，生成 goq256.sh、goq1m.sh 和各自的 tpq256、tpq1m 两套文件。
+
+EP8 逐层做真实权重的固定输入对照。八个 rank 取最大相对误差和最差余弦，沿用本地内核的 0.01、0.99995 阈值，超限层保留 DeepEP。已通过的层再核对等价映射与 split64 路径。设备错误、映射不等价、图内首次校验均中止。每个 rank 应有 41 条 QUALIFIED_EP8 记录，检查后端选择是否与其他 rank 一致。当前为恒等专家映射。
+
+实测要披露合成接受率、每档请求数、两轮结果、单卡分母、缓存命中率和抢占次数。探索时同时运行的实例及单档扫描只能作内部结果。正式对照需按测试指南完成独占运行、连续时延达标档位和清单自检。精度须保留未验证说明。
