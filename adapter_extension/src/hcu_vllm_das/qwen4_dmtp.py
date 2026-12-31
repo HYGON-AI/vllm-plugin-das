@@ -25,6 +25,38 @@ logger = init_logger(__name__)
 _INSTALLED = False
 
 
+def _fused_qk_rope_enabled():
+    return (
+        os.getenv("VLLM_HCU_DMTP_FUSED_QK_ROPE") == "1"
+        and qwen4_optional_ops_enabled()
+    )
+
+
+def _resolve_fused_qk_rope(layer, tp_size):
+    # The native E5M2 path already checks non-causal attention and 16/2 x 256.
+    if not (
+        _fused_qk_rope_enabled()
+        and layer._use_fp8_e5m2_attn
+        and layer._fp8_attn_mod is not None
+        and tp_size == 1
+        and layer._q_len == 4
+        and layer.zero_centered_qk_norm
+    ):
+        return None
+    arch = getattr(torch.cuda.get_device_properties(), "gcnArchName", "")
+    if arch.split(":")[0] != "gfx936":
+        return None
+    try:
+        from .qwen4_dmtp_qk import fused_qk_rope, supports_rope
+    except (ImportError, OSError) as exc:
+        logger.warning("DMTP Q/K fusion unavailable: %s", exc)
+        return None
+    if not supports_rope(layer.rotary_emb):
+        return None
+    logger.info("Qwen4 DMTP enabled fused Q/K GemmaRMSNorm + RoPE for %s.", layer.layer_name)
+    return fused_qk_rope
+
+
 def _allow_private_ring(cache_config):
     # Core restores prefix pages by block identity, not by request-state index.
     # A recycled private ring has no valid copy of a skipped prefix. Even an
@@ -417,6 +449,7 @@ def _build_qwen4_dmtp_draft_classes():
             norm_cls = GemmaRMSNorm if zero_centered_qk_norm else RMSNorm
             self.q_norm = norm_cls(self.head_dim, eps=rms_norm_eps)
             self.k_norm = norm_cls(self.head_dim, eps=rms_norm_eps)
+            self._fused_qk_rope = _resolve_fused_qk_rope(self, tp_size)
 
         def forward(
             self,
@@ -426,13 +459,21 @@ def _build_qwen4_dmtp_draft_classes():
             qkv, _ = self.qkv_proj(hidden_states)
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             q_shape, k_shape = q.shape, k.shape
-            q = self.q_norm(
-                q.view(*q_shape[:-1], q_shape[-1] // self.head_dim, self.head_dim)
-            ).view(q_shape)
-            k = self.k_norm(
-                k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
-            ).view(k_shape)
-            q, k = self.rotary_emb(positions, q, k)
+            prepared = (
+                self._fused_qk_rope(self, qkv, positions)
+                if self._fused_qk_rope is not None
+                else None
+            )
+            if prepared is None:
+                q = self.q_norm(
+                    q.view(*q_shape[:-1], q_shape[-1] // self.head_dim, self.head_dim)
+                ).view(q_shape)
+                k = self.k_norm(
+                    k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
+                ).view(k_shape)
+                q, k = self.rotary_emb(positions, q, k)
+            else:
+                q, k = prepared
             if self._use_self_managed_kv and self._fp8_attn_mod is not None:
                 if (
                     self._bound_ring_bt is None
@@ -1798,6 +1839,12 @@ def install_qwen4_dmtp() -> None:
         return
     if os.environ.get("VLLM_HCU_QWEN4_DMTP", "1") == "0":
         return
+    if _fused_qk_rope_enabled():
+        from vllm import envs
+
+        envs.environment_variables.setdefault(
+            "VLLM_HCU_DMTP_FUSED_QK_ROPE", _fused_qk_rope_enabled
+        )
     _patch_dmtp_prefix_dependency()
     if os.getenv("DAS_DMTP_SEED") == "1":
         from . import qwen4_seed
