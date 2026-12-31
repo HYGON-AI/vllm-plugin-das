@@ -88,6 +88,12 @@ def activate(context):
         try:
             for method, config in configs.items():
                 registry.register_quantization_config(method)(config)
+            from hcu_adapter.bridges.vllm_model_load import register_post_model_load
+
+            from .quantization.channel_projections import bind_latent_transfer, uses_latent_transfer
+
+            register_post_model_load("slimquant.latent-transfer", bind_latent_transfer,
+                                     applies_to=uses_latent_transfer)
             policy.publish()
             _published = configs
             check_health()

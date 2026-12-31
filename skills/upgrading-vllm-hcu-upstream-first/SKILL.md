@@ -727,6 +727,15 @@ once. Keep this conversion out of other providers. Verify zero-filled
 gate/up rows and packed down columns when Core pads the logical TP width.
 Report the number of active routes, local experts and simulated ranks.
 
+For latent MoE input and output transforms, check the active runner and
+the actual destination dtype. Keep native quantized targets and exclusions
+intact. Pair a declared INT8 matrix with its own FP32 row scales before
+Core shards it into a dense BF16 projection. Storage conversion also applies
+with custom operators disabled. Exercise both arrival orders, recycled
+receive buffers, aborted updates and the first and reused load plan.
+Keep the metadata trace separate from a live transfer. Check whether the
+draft actually uses the same loader before claiming draft support.
+
 When Core renames a DSA projection after applying its public mapper, use the
 active text loader's ordered mapping during layer construction. Replay the
 first matching rule for each candidate name and keep only exact round trips.

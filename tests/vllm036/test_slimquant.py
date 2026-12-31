@@ -1673,7 +1673,7 @@ def situ_layer(monkeypatch):
 @pytest.mark.parametrize("case", [
     "off", "explicit", "silu", "legacy_worker", "missing_provider", "bias", "router_input",
     "offload", "dummy", "ipc_cache", "eplb", "ep_too_few", "deepep", "sp", "pcp",
-    "odd_logical", "odd_padded", "hidden_pad", "short_storage",
+    "odd_logical", "odd_padded", "hidden_pad", "short_storage", "weight_transfer",
 ])
 def test_situ_skips_incompatible_route_before_provider_import(situ_layer, monkeypatch, case):
     from hcu_adapter.bridges import vllm_model_load
@@ -1717,6 +1717,8 @@ def test_situ_skips_incompatible_route_before_provider_import(situ_layer, monkey
         moe.intermediate_size_per_partition = 5
     elif case == "hidden_pad":
         moe.hidden_dim = 10
+    elif case == "weight_transfer":
+        config.weight_transfer_config = object()
     elif case == "short_storage":
         moe.intermediate_size_per_partition = 2
     assert layer.quant_config.get_quant_method(layer, "model.layers.1.mlp.experts") == "fallback"
@@ -1797,3 +1799,139 @@ def test_situ_packed_core_slices_and_weight_lifetime(situ_layer, monkeypatch, li
     layer.w2_weight = torch.nn.Parameter(layer.w2_weight.clone(), requires_grad=False)
     with pytest.raises(RuntimeError, match="parameters changed"):
         layer.forward_modular(x, scores, ids)
+
+
+@pytest.fixture
+def latent_mapper(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    import torch
+    from hcu_vllm_das import slimquant
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    def linear(name):
+        obj = object.__new__(ReplicatedLinear)
+        torch.nn.Module.__init__(obj)
+        obj.prefix = "text.layers.1.mlp." + name
+        obj.quant_method = slimquant.UnquantizedLinearMethod()
+        obj.weight = torch.nn.Parameter(torch.empty(2, 3, dtype=torch.bfloat16))
+        return obj
+
+    config = checkpoint_config(legacy=True)
+    config["ignore"] = ["text.layers.1.mlp.keep"]
+    quant = slimquant.SlimQuantConfig(config)
+    quant._source_prefixes = {"encoder.": "text."}
+    inputs = linear("compress")
+    outputs = torch.nn.ModuleList([linear("expand"), linear("keep"), linear("native")])
+    outputs[-1].weight_scale = torch.ones(2, 1)
+    runner = NS(routed_experts=NS(quant_config=quant), routed_input_transform=inputs,
+                routed_output_transform=outputs)
+    ctx = NS(compilation_config=NS(static_all_moe_layers=["x"],
+                                   static_forward_context={"x": runner}))
+    monkeypatch.setattr(slimquant, "get_current_vllm_config_or_none", lambda: ctx)
+    return quant, runner
+
+
+@pytest.mark.parametrize("switch", ["0", "1"])
+@pytest.mark.parametrize("root", ["encoder", "text"])
+@pytest.mark.parametrize("first", [True, False])
+def test_latent_slimquant_converts_only_active_dense_targets(latent_mapper, monkeypatch, switch, root, first):
+    import torch
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", switch)
+    quant, runner = latent_mapper
+    mapper = quant.get_checkpoint_weight_mapper()
+    stem = root + ".layers.1.mlp."
+    matrix = torch.arange(-3, 3, dtype=torch.int8).reshape(2, 3)
+    scale = torch.tensor([[0.03125], [1.25]], dtype=torch.float32)
+    keys = [stem + name + ".weight" for name in ("compress", "expand")]
+    parts = [(keys[0], matrix), (keys[1] + "_scale", scale),
+             (keys[0] + "_scale", scale), (keys[1], matrix)]
+    untouched = [(stem + "native.weight", matrix), (stem + "keep.weight", matrix),
+                 ("other." + keys[0], matrix), (keys[0].replace("layers.1", "layers.4"), matrix)]
+    result = dict(mapper.apply((parts if first else parts[::-1]) + untouched))
+    assert len(result) == 6
+    for key in keys:
+        assert torch.equal(result[key], (matrix.float() * scale).bfloat16())
+        assert result[key].dtype == torch.bfloat16
+    assert all(result[key] is value for key, value in untouched)
+    runner.routed_experts.quant_config = object()
+    assert dict(quant.get_checkpoint_weight_mapper().apply(parts))[keys[0]] is matrix
+
+
+@pytest.mark.parametrize("case", ["missing", "repeat", "alias", "shape", "dtype", "floating"])
+def test_latent_slimquant_rejects_partial_or_conflicting_data(latent_mapper, case):
+    import torch
+
+    mapper = latent_mapper[0].get_checkpoint_weight_mapper()
+    name = "text.layers.1.mlp.expand.weight"
+    weight = torch.ones(2, 3, dtype=torch.int8)
+    scale = torch.ones(2, 1)
+    items = [(name, weight), (name + "_scale", scale)]
+    if case == "missing":
+        items.pop()
+    elif case == "repeat":
+        items += items
+    elif case == "alias":
+        items += [(k.replace("text.", "encoder."), t) for k, t in items]
+    elif case == "shape":
+        items[-1] = (name + "_scale", torch.ones(1))
+    elif case == "dtype":
+        items[-1] = (name + "_scale", scale.half())
+    else:
+        items[0] = (name, weight.bfloat16())
+    with pytest.raises(ValueError):
+        list(mapper.apply(items))
+    dense = weight.bfloat16()
+    assert dict(mapper.apply([(name, dense)]))[name] is dense
+
+
+@pytest.mark.parametrize("scale_first", [True, False])
+@pytest.mark.parametrize("abort", [True, False])
+def test_latent_slimquant_transfer_is_scoped_to_one_update(latent_mapper, scale_first, abort):
+    from types import SimpleNamespace as NS
+
+    import torch
+    from hcu_vllm_das import slimquant
+    from hcu_vllm_das.quantization.channel_projections import bind_latent_transfer, uses_latent_transfer
+
+    quant, runner = latent_mapper
+    cfg = slimquant.get_current_vllm_config_or_none()
+    cfg.quant_config = quant
+    calls = []
+    model = NS(_hcu_ple_weight_update=calls.append)
+    context = NS(worker=NS(model_runner=NS(get_model=lambda: model)), vllm_config=cfg)
+    assert not uses_latent_transfer(context)
+    cfg.weight_transfer_config = object()
+    assert uses_latent_transfer(context)
+    bind_latent_transfer(context)
+    bind_latent_transfer(context)
+    update = model._hcu_ple_weight_update
+    quant.is_quantized_linear = lambda name: pytest.fail(f"Repeated lookup for {name}")
+    key = "text.layers.1.mlp.compress.weight"
+    weight = torch.full((2, 3), -5, dtype=torch.int8)
+    scales = torch.tensor([[.25], [.5]], dtype=torch.float32)
+    parts = [(key, weight), (key + "_scale", scales)]
+    if scale_first:
+        parts.reverse()
+
+    def receive(items):
+        return list(quant.get_checkpoint_weight_mapper().apply(items))
+
+    update("start")
+    if abort:
+        assert not receive(parts[:1])
+        with pytest.raises(ValueError, match="Incomplete"):
+            update("validate")
+        update("abort")
+        update("start")
+    assert receive([(name, tensor.to("meta")) for name, tensor in parts])[0][1].is_meta
+    expected = (weight.float() * scales).bfloat16()
+    assert not receive(parts[:1])
+    parts[0][1].zero_()
+    (name, result), = receive(parts[1:])
+    assert name == key and torch.equal(result, expected)
+    update("validate")
+    update("end")
+    assert runner._hcu_projection_update.state is None
+    assert calls == (["start", "validate", "abort"] if abort else []) + ["start", "validate", "end"]

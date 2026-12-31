@@ -340,7 +340,12 @@ class SlimQuantConfig(CompressedTensorsConfig):
     def get_checkpoint_weight_mapper(self):
         from vllm.model_executor.models.utils import WeightsMapper
 
+        from .quantization.channel_projections import latent_projection_transform
+
         mapper = super().get_checkpoint_weight_mapper()
+        latent = latent_projection_transform(self, get_current_vllm_config_or_none())
+        if latent is not None:
+            mapper |= WeightsMapper(weights_transforms=[latent])
         if self._direct_int4:
             mapper |= WeightsMapper(weights_transforms=[_canonical_experts])
         if self._split_projections:

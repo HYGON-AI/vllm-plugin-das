@@ -62,6 +62,7 @@ def select_packed_situ(layer):
             or moe.num_local_experts < moe.experts_per_token
             or any(x is not None for x in (moe.swiglu_limit, moe.swiglu_alpha, moe.swiglu_beta))
             or offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size
+            or getattr(context, "weight_transfer_config", None) is not None
             or context.load_config.load_format in ("dummy", "ipc_cache")):
         return None
     beta, linear = moe.activation_situ_beta, moe.activation_situ_linear_beta
