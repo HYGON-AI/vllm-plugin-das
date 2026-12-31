@@ -4,9 +4,11 @@ import pytest
 import torch
 from torch import nn
 
-from vllm.models.deepseek_v4.amd.mtp import DeepSeekV4MTP as NativeDeepSeekV4MTP
+import vllm.models.deepseek_v4.amd.mtp as native_module
 
 from vllm_hcu.models.deepseek_v4_mtp_compat import DeepSeekV4MTP
+
+NativeDeepSeekV4MTP = native_module.DeepSeekV4MTP
 
 
 def test_scale_aliases_are_scoped_to_native_weight_loading(monkeypatch):
@@ -54,7 +56,6 @@ def test_underscore_scale_alias_is_available_during_loading(monkeypatch):
 def test_registry_resolves_adapter_and_native_loader_accepts_w8a8_scale(monkeypatch):
     from types import SimpleNamespace
     from vllm import ModelRegistry
-    from vllm.models.deepseek_v4.amd import mtp as native_module
     from vllm_hcu.models import register_model
 
     register_model()

@@ -421,11 +421,10 @@ import vllm
 from vllm_hcu.patch.worker import prepare_worker_patches
 
 prepare_worker_patches()
-import vllm.models.qwen4_exp.amd.model
-from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAFlashAttentionBackend
+from vllm.models.qwen4_exp.amd import model, qsa
 from vllm.platforms.interface import DeviceCapability
 
-backend = Qwen4ExpQSAFlashAttentionBackend
+backend = qsa.Qwen4ExpQSAFlashAttentionBackend
 for cache_dtype in ("fp8", "fp8_e4m3", "fp8_e5m2"):
     assert backend.supports_kv_cache_dtype(cache_dtype)
     assert backend.supports_combination(
