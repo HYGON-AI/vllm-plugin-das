@@ -151,7 +151,7 @@ class SmallHeadContracts(unittest.TestCase):
                 self._indexer = kwargs.get("indexer")
                 self.index_group = kwargs.get("index_group", object())
                 self.index_group_index = 0
-                self.fp8_decode_padded_heads = 64
+                self._compute_fp8_decode_padded_heads = lambda heads: 64 if heads <= 64 else 128
                 self.softmax_scale = .0625
                 self.sinks = kwargs.get("sinks")
 
@@ -351,7 +351,7 @@ class SmallHeadContracts(unittest.TestCase):
                 self.assertEqual(ids.shape, (1, 33, width))
                 self.assertEqual(output.shape, (1, 33, heads, 512))
                 self.assertEqual(lse.shape, (1, heads, 33))
-                self.assertEqual(obj.fp8_decode_padded_heads, 64)
+                self.assertEqual(obj._compute_fp8_decode_padded_heads(heads), 64)
                 self.assertEqual(metadata.scheduler_metadata.h_q, 64)
 
     def test_resident_prefill_keeps_padded_workspace_and_owned_indices(self):
@@ -437,7 +437,7 @@ class SmallHeadContracts(unittest.TestCase):
             "ids_rows": lambda v: setattr(v[3], "shape", (1, 32, 2048)),
             "ids_device": lambda v: setattr(v[3], "device", Device(index=1)),
             "ids_stride": lambda v: setattr(v[3], "last_stride", 2),
-            "padding128": lambda v: setattr(v[0], "fp8_decode_padded_heads", 128),
+            "padding128": lambda v: setattr(v[0], "_compute_fp8_decode_padded_heads", lambda _: 128),
         }
         for name, mutate in mutations.items():
             with self.subTest(name=name):
@@ -447,7 +447,7 @@ class SmallHeadContracts(unittest.TestCase):
                 values[0].sinks = None
                 self.invoke(values)
                 self.assertEqual(self.provider.calls[-1]["q"].shape[2],
-                                 values[0].fp8_decode_padded_heads)
+                                 values[0]._compute_fp8_decode_padded_heads(values[1].shape[2]))
                 self.assertIs(self.provider.calls[-1]["tile_scheduler_metadata"],
                               values[-1].scheduler_metadata)
 

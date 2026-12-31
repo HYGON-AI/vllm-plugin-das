@@ -120,7 +120,7 @@ class WorkerQualificationTests(unittest.TestCase):
              namespace)
         predicate = namespace[method.name]
         owner = SimpleNamespace(_hcu_small_head_device='cuda:0',
-                                _hcu_small_head_counts=(4, 8), fp8_decode_padded_heads=64)
+                                _hcu_small_head_counts=(4, 8), _compute_fp8_decode_padded_heads=lambda _: 64)
         owner._qualified_sparse_fp8_query_batch = lambda q: namespace[batch_guard.name](owner,q)
         cache = SimpleNamespace(device='cuda:0', dtype='u8', ndim=3,
                                 shape=(2, 64, 656), is_contiguous=lambda: True)
