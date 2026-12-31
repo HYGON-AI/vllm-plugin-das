@@ -1816,6 +1816,10 @@ execution. Keep its real-weight serving and full-evaluation gates separate.
   记录原始失败样本与新增对照，不用替换提示词后的结果覆盖旧失败。
 - 预检实际服务进程使用的包、解释器与编译缓存。先检查 Triton 和 Inductor 缓存所在挂载
   的执行权限，避免把动态库写入 noexec 文件系统。无需调整容器挂载或给服务增加常驻参数。
+- 单独重建 Python 包并复用镜像原生库时，不要拿 Git SHA 充当配套原生库的构建戳。
+  用提交、归档和 wheel 内容核实来源，再按 METADATA 检查当前生效的依赖及版本。
+  若镜像 PYTHONPATH 将系统包置于隔离包之前，在独立 shell 清除此覆盖后复查
+  实际导入路径和 vllm 入口解释器。不要仅凭 pip 安装成功判定切换完成。
 
 ## Choose an owner before carrying a patch
 
