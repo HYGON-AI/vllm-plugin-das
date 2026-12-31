@@ -6,8 +6,9 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from functools import cache, partial
 from importlib.metadata import version
-from inspect import signature
+from inspect import Parameter, signature
 import json
+from math import isfinite
 from weakref import ref
 
 import torch
@@ -34,6 +35,27 @@ _PACKED_LAYOUTS = (("moe_c", "marlin"), ("asm", "raw"), ("triton", "raw"))
 @cache
 def _aiter_version():
     return version("aiter")
+
+
+def _packed_activation(owner):
+    """Translate Core's split gate/up layout to AITER's gated SiLU ABI."""
+    activation = getattr(owner, "activation", "silu")
+    activation = getattr(activation, "value", activation)
+    alpha = getattr(owner, "swiglu_alpha", None)
+    beta = getattr(owner, "swiglu_beta", None)
+    limit = resolve_gemm1_limit(owner)
+    if activation == "silu" and alpha is None and beta is None:
+        return None, limit
+    # AITER's "swigluoai" reads interleaved pairs. For [gate | up],
+    # "silu" with alpha and limit selects g * sigmoid(alpha*g) * (u + 1).
+    if (activation == "swigluoai_uninterleave" and limit is not None
+            and type(alpha) in (int, float) and isfinite(alpha) and alpha > 0
+            and type(beta) in (int, float) and beta == 1):
+        return float(alpha), limit
+    raise ValueError(
+        "Packed SlimQuant requires SiLU without alpha/beta overrides or "
+        "swigluoai_uninterleave with positive alpha, beta=1 and swiglu_limit"
+    )
 
 
 def map_packed_ep_expert_ids(topk_ids, expert_map):
@@ -107,23 +129,20 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             getattr(moe, name, False)
             for name in ("has_bias", "is_lora_enabled", "has_hash_routing")
         )
-        self._gemm1_limit = resolve_gemm1_limit(moe)
+        self._gemm1_alpha, self._gemm1_limit = _packed_activation(moe)
+        # ASM may ignore alpha and limit. Enforce the same ABI on IPC restore.
+        if self._gemm1_alpha is not None:
+            self._layouts = tuple(pair for pair in _PACKED_LAYOUTS if pair[0] in ("moe_c", "triton"))
         unsupported |= any(
             getattr(moe, name, None) is not None
-            for name in (
-                "swiglu_alpha",
-                "swiglu_beta",
-                "activation_situ_beta",
-                "activation_situ_linear_beta",
-            )
+            for name in ("activation_situ_beta", "activation_situ_linear_beta")
         )
-        unsupported |= getattr(moe.activation, "value", moe.activation) != "silu"
         unsupported |= not moe.is_act_and_mul or moe.moe_backend != "aiter"
         if unsupported:
             raise ValueError(
-                "Packed SlimQuant requires SiLU with plain TP or rank-local EP, "
+                "Packed SlimQuant requires gated activation with plain TP or rank-local EP, "
                 "using allgather_reducescatter for EP/DP, without bias, "
-                "activation alpha/beta overrides, LoRA, PCP, SP or EPLB"
+                "SiTU overrides, LoRA, PCP, SP or EPLB"
             )
         self._use_ep = parallel.use_ep
         self._provider = None
@@ -142,9 +161,16 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
         # The prepared W4A8 API accepts the gate clamp as gemm1_limit.
         # Its similarly named swiglu_limit argument is not implemented.
         if self._gemm1_limit is not None:
-            if "gemm1_limit" not in signature(fused_moe).parameters:
-                raise RuntimeError("Installed AITER cannot apply the packed SlimQuant gemm1_limit")
-            fused_moe = partial(fused_moe, gemm1_limit=self._gemm1_limit)
+            options = {"gemm1_limit": self._gemm1_limit}
+            if getattr(self, "_gemm1_alpha", None) is not None:
+                options["gemm1_alpha"] = self._gemm1_alpha
+            params = signature(fused_moe).parameters
+            for name in options:
+                if name not in params or params[name].kind not in (
+                    Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY
+                ):
+                    raise RuntimeError(f"Installed AITER cannot apply the packed SlimQuant {name}")
+            fused_moe = partial(fused_moe, **options)
         self._provider = fused_moe
         self._prepare_weights = fused_moe_prepare_weights
         self._quant_type = QuantType.per_Token
@@ -181,8 +207,8 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             raise ValueError(
                 "packed SlimQuant router-weight-on-input is not yet supported"
             )
-        if resolve_gemm1_limit(layer) != self._gemm1_limit:
-            raise ValueError("Packed SlimQuant swiglu_limit differs between layer and MoE")
+        if _packed_activation(layer) != (self._gemm1_alpha, self._gemm1_limit):
+            raise ValueError("Packed SlimQuant activation or swiglu_limit differs between layer and MoE")
         if (
             getattr(self.moe, "hidden_dim_unpadded", hidden_size) != hidden_size
             or getattr(self.moe, "intermediate_size_per_partition_unpadded", width)
@@ -351,7 +377,8 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             backend="auto",
         )
         contract = (prepared.decision.family, prepared.layout)
-        if contract not in _PACKED_LAYOUTS or prepared.decision.layout != prepared.layout:
+        if (contract not in getattr(self, "_layouts", _PACKED_LAYOUTS)
+                or prepared.decision.layout != prepared.layout):
             raise RuntimeError(f"unsupported packed SlimQuant AITER layout: {contract}")
         # Core may copy the prepared bytes into existing checkpoint storage.
         # Keep one pair of weights and point AITER's identity checks at it.
@@ -410,7 +437,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
             meta["version"] != 1
             or meta["aiter"] != _aiter_version()
             or tuple(meta["geometry"]) != layer._slimquant_geometry
-            or (decision["family"], layout) not in _PACKED_LAYOUTS
+            or (decision["family"], layout) not in getattr(self, "_layouts", _PACKED_LAYOUTS)
             or p1.device != p2.device
             or s1.shape != (experts, 2 * width, 1)
             or s2.shape != (experts, hidden, 1)

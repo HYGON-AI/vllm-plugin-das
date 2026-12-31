@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from glob import has_magic
 import re
 
 import torch
@@ -17,6 +18,7 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
     CompressedTensorsLinearMethod,
+    _map_regex_target,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_int8 import (
     CompressedTensorsW8A8Int8MoEMethod,
@@ -27,10 +29,27 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
+from vllm.model_executor.layers.quantization.utils.config_utils import (
+    is_equal_or_regex_match,
+)
 from vllm.model_executor.utils import is_weights_pre_processed
 
 
 _DIRECT_EXPERT = re.compile(r"(?:^|\.)experts\.\d+\.[^.]+\.(qweight|scales)$")
+
+
+class _ExpertRules:
+    """Index literal checkpoint names once, keeping Core's regex and glob semantics."""
+
+    def __init__(self, names):
+        self.names = frozenset(names)
+        self.patterns = tuple(name for name in self.names if name.startswith("re:") or has_magic(name))
+
+    def matches(self, name):
+        return name in self.names or any(
+            is_equal_or_regex_match(name, pattern, use_fnmatch=True)
+            for pattern in self.patterns
+        )
 
 
 def _canonical_experts(weights):
@@ -218,6 +237,7 @@ class SlimQuantConfig(CompressedTensorsConfig):
             self.expert_modules = []
             self.dense_modules = []
             self.ngram_modules = []
+            self._index_experts()
             return
         mixed = config.get("mixed_precision") or {}
         experts = mixed.get("experts") or {}
@@ -268,6 +288,7 @@ class SlimQuantConfig(CompressedTensorsConfig):
             )
         ):
             raise ValueError("SlimQuant mixed-precision module lists must be non-empty")
+        self._index_experts()
 
     @classmethod
     def from_config(cls, config):
@@ -294,10 +315,53 @@ class SlimQuantConfig(CompressedTensorsConfig):
         return mapper
 
     def apply_vllm_mapper(self, mapper):
+        mapper = mapper.get_rename_mapper()
         super().apply_vllm_mapper(mapper)
-        self.expert_modules = mapper.apply_list(self.expert_modules)
+        mapped = []
+        for name in self.expert_modules:
+            if name.startswith("re:"):
+                pattern = _map_regex_target(name[3:], mapper)
+                if pattern is not None:
+                    mapped.append("re:" + pattern)
+            elif (target := mapper.map_name(name)) is not None:
+                mapped.append(target)
+        self.expert_modules = mapped
+        self._index_experts()
         self.dense_modules = mapper.apply_list(self.dense_modules)
         self.ngram_modules = mapper.apply_list(self.ngram_modules)
+
+    def _index_experts(self):
+        self._declared_experts = _ExpertRules(self.expert_modules)
+        self._ignored_experts = _ExpertRules(self.ignore)
+
+    def _expert_coverage(self, layer, prefix, rules):
+        """True for a complete group, False for no matches, None for a partial group."""
+        if not rules.names:
+            return False
+        gate = getattr(layer, "ckpt_gate_proj_name", "gate_proj")
+        up = getattr(layer, "ckpt_up_proj_name", "up_proj")
+        down = getattr(layer, "ckpt_down_proj_name", "down_proj")
+        # An EP rank sees only a subset of the weights, but all ranks must
+        # agree on the method before the first expert shard is loaded.
+        count = getattr(layer.moe_config, "num_logical_experts", 0)
+        numbered = {
+            rules.matches(f"{prefix}.{index}.{projection}")
+            for index in range(count)
+            for projection in (gate, up, down) if projection is not None
+        }
+        if numbered == {True}:
+            return True
+        # Keep the existing stacked checkpoint form and Core's packed-shard checks.
+        stacked = [("gate_up_proj", "down_proj")]
+        if (gate, up, down) == ("w1", "w3", "w2"):
+            stacked.append(("w13", "w2"))
+        for pair in stacked:
+            hits = [self._matches(f"{prefix}.{name}", rules.names) for name in pair]
+            if all(hits):
+                return True
+            if any(hits):
+                return None
+        return None if True in numbered else False
 
     def _matches(self, prefix, patterns):
         return should_ignore_layer(
@@ -363,19 +427,15 @@ class SlimQuantConfig(CompressedTensorsConfig):
         if isinstance(layer, RoutedExperts):
             if self._matches(prefix, self.ignore):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
-            projections = [f"{prefix}.{name}" for name in ("gate_up_proj", "down_proj")]
-            ignored_projections = [
-                self._matches(name, self.ignore) for name in projections
-            ]
-            if all(ignored_projections):
+            ignored = self._expert_coverage(layer, prefix, self._ignored_experts)
+            if ignored:
                 return UnquantizedFusedMoEMethod(layer.moe_config)
-            if any(ignored_projections):
+            if ignored is None:
                 raise ValueError(
                     f"SlimQuant does not support partially ignored expert group {prefix!r}"
                 )
-            # RoutedExperts groups the serialized gate_up_proj/down_proj modules.
-            if not self.legacy_format and not all(
-                self._matches(name, self.expert_modules) for name in projections
+            if not self.legacy_format and not self._expert_coverage(
+                layer, prefix, self._declared_experts
             ):
                 raise ValueError(f"Undeclared SlimQuant expert group {prefix!r}")
             # The serialized INT8 layers already have canonical weight and

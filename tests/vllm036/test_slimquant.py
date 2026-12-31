@@ -250,6 +250,94 @@ def test_parser_maps_all_declared_module_lists_without_mutating_checkpoint():
     assert raw == original
 
 
+@pytest.fixture
+def numbered_experts(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    import torch
+    from hcu_vllm_das import slimquant
+
+    layer = object.__new__(slimquant.RoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.moe_config = NS(num_logical_experts=4, num_local_experts=2)
+    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = "w1", "w3", "w2"
+    monkeypatch.setattr(slimquant, "SlimQuantInt8Experts", lambda *args: "quantized")
+    monkeypatch.setattr(slimquant, "UnquantizedFusedMoEMethod", lambda cfg: "ignored")
+    prefix = "model.layers.3.block_sparse_moe.experts"
+    names = [f"{prefix}.{i}.w{j}" for i in range(4) for j in (1, 2, 3)]
+    return slimquant, layer, prefix, names
+
+
+@pytest.mark.parametrize("form", ["exact", "glob", "regex", "mixed", "stacked"])
+def test_expert_declarations_follow_mapper_and_projection_names(numbered_experts, form):
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    slimquant, layer, prefix, names = numbered_experts
+    raw = checkpoint_config()
+    modules = {
+        "exact": names,
+        "glob": [f"{prefix}.[0-3].w?"],
+        "regex": [r"re:^model\.layers\.3\.block_sparse_moe\.experts\.\d+\.w[123]$"],
+        "mixed": [*names[:-3], f"{prefix}.3.w[1-3]"],
+        "stacked": [f"{prefix}.w13", f"{prefix}.w2"],
+    }[form]
+    raw["mixed_precision"]["experts"]["modules"] = modules
+    config = slimquant.SlimQuantConfig(raw)
+    assert config.get_quant_method(layer, prefix) == "quantized"
+    config.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix={"model.": "language_model.model."}))
+    assert config.get_quant_method(layer, "language_model." + prefix) == "quantized"
+    with pytest.raises(ValueError, match="Undeclared SlimQuant"):
+        config.get_quant_method(layer, prefix)
+    assert raw["mixed_precision"]["experts"]["modules"] == modules
+
+
+@pytest.mark.parametrize("projection", ["w1", "w2", "w3"])
+def test_missing_remote_projection_fails_before_dispatch(numbered_experts, projection):
+    slimquant, layer, prefix, names = numbered_experts
+    raw = checkpoint_config()
+    names.remove(f"{prefix}.3.{projection}")
+    raw["mixed_precision"]["experts"]["modules"] = names
+    with pytest.raises(ValueError, match="Undeclared SlimQuant"):
+        slimquant.SlimQuantConfig(raw).get_quant_method(layer, prefix)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("all_ignored", [True, False])
+def test_numbered_expert_ignore_before_and_after_mapping(numbered_experts, legacy, all_ignored):
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    slimquant, layer, prefix, names = numbered_experts
+    raw = checkpoint_config(legacy)
+    raw["ignore"] = names if all_ignored else [f"{prefix}.3.w3"]
+    config = slimquant.SlimQuantConfig(raw)
+    for name in (prefix, "tower." + prefix):
+        if all_ignored:
+            assert config.get_quant_method(layer, name) == "ignored"
+        else:
+            with pytest.raises(ValueError, match="partially ignored expert"):
+                config.get_quant_method(layer, name)
+        if name == prefix:
+            config.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix={"model.": "tower.model."}))
+
+
+def test_numbered_experts_keep_shared_projections_separate(numbered_experts):
+    slimquant, layer, prefix, _ = numbered_experts
+    layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name = (
+        "gate_proj", "up_proj", "down_proj")
+    raw = checkpoint_config()
+    raw["mixed_precision"]["experts"]["modules"] = [
+        f"{prefix}.*.{name}_proj" for name in ("gate", "up", "down")]
+    shared = prefix.removesuffix("experts") + "shared_experts"
+    raw["mixed_precision"]["w8a8_include"]["modules"] = [
+        f"{shared}.{name}_proj" for name in ("gate", "up", "down")]
+    config = slimquant.SlimQuantConfig(raw)
+    config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    assert config.get_quant_method(layer, prefix) == "quantized"
+    assert config.is_quantized_linear(f"{shared}.gate_up_proj")
+    assert config.is_quantized_linear(f"{shared}.down_proj")
+    assert not config.is_quantized_linear(f"{prefix}.0.gate_proj")
+
+
 @pytest.mark.parametrize(
     "path,value",
     [
@@ -352,7 +440,8 @@ def test_packed_swiglu_saturation_and_changed_input_graph(native_parallel):
     e, k, n, topk = 72, 4096, 2048, 8
     layer = NS(_slimquant_geometry=(e, k, n), _slimquant_ready=True)
     method = NS(_use_ep=False, _legacy_moec=None, _rejected_prefill_rows=set())
-    for limit in (None, 6.5, 10.0):
+    for alpha, limit in ((None, None), (None, 6.5), (None, 10.0), (1.702, 7.0)):
+        method._gemm1_alpha = alpha
         method._gemm1_limit = limit
         Packed.prepare(method)
         if limit is None:
@@ -368,18 +457,22 @@ def test_packed_swiglu_saturation_and_changed_input_graph(native_parallel):
             x = torch.full((m, k), 20.0, device="cuda", dtype=torch.bfloat16)
             ids = torch.arange(topk, device="cuda", dtype=torch.int32).repeat(m, 1)
             scores = torch.full((m, topk), 1/topk, device="cuda", dtype=torch.float32)
-            expected = torch.full_like(x, (limit or 20.0) ** 2)
+            gate = limit or 20.0
+            expected = torch.full_like(x, gate * (gate + (alpha is not None)))
             eager = Packed.apply(method, layer, x, scores, ids)
             torch.testing.assert_close(eager, expected, rtol=0.015, atol=0)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 out = Packed.apply(method, layer, x, scores, ids)
-            for value in (2.0, -20.0, 20.0):
+            for value in (2.0, -0.5, -20.0, 20.0):
                 x.fill_(value)
                 graph.replay()
                 gate = min(value, limit) if limit is not None else value
                 up = max(-limit, gate) if limit is not None else value
-                ref = torch.nn.functional.silu(torch.tensor(gate)).item() * up
+                if alpha is None:
+                    ref = torch.nn.functional.silu(torch.tensor(gate)).item() * up
+                else:
+                    ref = gate * torch.sigmoid(torch.tensor(alpha * gate)).item() * (up + 1)
                 torch.testing.assert_close(out, torch.full_like(x, ref), rtol=0.02, atol=1e-8)
 
 
