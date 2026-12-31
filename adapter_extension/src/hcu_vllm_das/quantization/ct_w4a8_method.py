@@ -142,13 +142,14 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
 
     def create_weights(self,layer,num_experts,hidden_size,intermediate_size_per_partition,params_dtype,**extra_weight_attrs):
         if self._packed is not None: raise RuntimeError('CT W4A8 parameters already created')
-        owner = PackedCTWeights
-        if self._decode_mode != "native":
+        args = (layer, num_experts, hidden_size, intermediate_size_per_partition,
+                extra_weight_attrs.get("weight_loader"))
+        if self._decode_mode == "native":
+            self._packed = PackedCTWeights(*args)
+        else:
             from ..moe.dsv41_w4a8_megamoe import _MegaMoEPackedParameters
 
-            owner = _MegaMoEPackedParameters
-        self._packed = owner(layer, num_experts, hidden_size, intermediate_size_per_partition,
-                             extra_weight_attrs.get("weight_loader"))
+            self._packed = _MegaMoEPackedParameters(*args, check_shard_shapes=True)
         extras={k:v for k,v in extra_weight_attrs.items() if k not in ('weight_loader','is_transposed','quant_method')}
         for p in layer.parameters(recurse=False): set_weight_attrs(p,extras)
 

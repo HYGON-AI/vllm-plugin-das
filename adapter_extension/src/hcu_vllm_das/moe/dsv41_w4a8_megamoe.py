@@ -315,8 +315,12 @@ class _MegaMoEPackedParameters(PackedCTWeights):
 
     _projections = {"w1": "gate", "w3": "up", "w2": "down"}
 
-    def __init__(self, layer, num_experts, hidden_size, intermediate_size, weight_loader):
+    _shard_error = None
+
+    def __init__(self, layer, num_experts, hidden_size, intermediate_size, weight_loader,
+                 *, check_shard_shapes=False):
         super().__init__(layer, num_experts, hidden_size, intermediate_size, weight_loader)
+        self._check_shard_shapes = check_shard_shapes
         fields = ("weight_packed", "weight_scale")
         self._missing = {
             (slot, shard, field)
@@ -327,11 +331,36 @@ class _MegaMoEPackedParameters(PackedCTWeights):
                 param = getattr(layer, f"{stem}_{field}")
                 param.weight_loader = self._track_load(param.weight_loader, field)
 
+    def _valid_shard_shape(self, weight, shard, field, expert_id):
+        # TP1 Decode has no padding. Core can otherwise narrow the destination
+        # and report a successful load even when some rows were never written.
+        experts, hidden, intermediate = self.shape
+        n, k = (hidden, intermediate) if shard == "w2" else (intermediate, hidden)
+        expected = (n, k // 8 if field == "weight_packed" else 1)
+        if weight.ndim == 3:
+            expected = (experts, *expected)
+        if weight.shape == expected:
+            return True
+
+        # Defer the failure to require_complete so every peer reaches the
+        # load vote. A non-local shard is the owning rank's responsibility.
+        slot = self.layer.expert_map_manager.map_global_to_local(expert_id)
+        if slot >= 0 and self._shard_error is None:
+            target = "local expert batch" if weight.ndim == 3 else f"local expert {slot}"
+            self._shard_error = (
+                f"{target}, projection {self._projections[shard]}, {field}: "
+                f"expected {expected}, got {tuple(weight.shape)}"
+            )
+        return False
+
     def _track_load(self, loader, field):
         # Static EPLB unwraps the native owner for validation, then calls this
         # wrapper for each physical replica. Preserve the bound loader signature.
         @wraps(loader)
         def load(param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
+            if (self._check_shard_shapes and self.state == "loaded" and shard_id in self._projections
+                    and not self._valid_shard_shape(loaded_weight, shard_id, field, expert_id)):
+                return False if return_success else None
             success = loader(param, loaded_weight, weight_name, shard_id, expert_id,
                              return_success=True)
             if success:
@@ -349,6 +378,8 @@ class _MegaMoEPackedParameters(PackedCTWeights):
         return load
 
     def require_complete(self, prefix):
+        if self._shard_error is not None:
+            raise RuntimeError(f"Invalid W4A8 checkpoint for {prefix}: {self._shard_error}")
         if self._missing:
             slot, shard, field = min(self._missing)
             raise RuntimeError(

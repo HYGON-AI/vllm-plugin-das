@@ -631,6 +631,58 @@ def test_decode_missing_shard_before_ipc(decode_target, monkeypatch, static, sha
     runtime.get_ops.assert_not_called()
 
 
+@pytest.mark.parametrize("static", [False, True])
+@pytest.mark.parametrize("shard", ["w1", "w3", "w2"])
+@pytest.mark.parametrize("field", ["weight_packed", "weight_scale"])
+@pytest.mark.parametrize("cut", ["row", "empty", "column"])
+def test_decode_partial_shard_before_ipc(decode_target, monkeypatch, static, shard, field, cut):
+    from hcu_vllm_das.moe import dsv41_humming_decode as decode
+
+    create, _, _, runtime = decode_target
+    method = create()
+    expert = 2 if static else 5  # Both map to local physical slot 2.
+    layer = _decode_checkpoint(method, static=static, omit=(expert, shard, field))
+    name = ("w2_" if shard == "w2" else "w13_") + field
+    param = getattr(layer, name)
+    n, k = (512, 256) if shard == "w2" else (256, 512)
+    data = param.new_full((n, k // 8 if field == "weight_packed" else 1), 3)
+    bad = {"row": data[:-1], "empty": data[:0], "column": data[:, :-1]}[cut]
+    before = param[2].clone()
+    loaded = param.weight_loader(param, bad, name, shard, expert, return_success=True)
+    # The checkpoint metadata is still correct. No part of the bad shard
+    # may be copied and auto must not fall back to the same incomplete CT.
+    w4.validate_weight_shapes(layer, 512, 256, num_experts=3)
+    monkeypatch.setattr(decode, "install", Mock())
+    with pytest.raises(RuntimeError, match=f"local expert 2, .*{field}.*expected.*got"):
+        method.process_weights_after_loading(layer)
+    assert loaded is False and (2, shard, field) in method._packed._missing
+    assert torch.equal(param[2], before)
+    decode.install.assert_not_called()
+    runtime.get_ops.assert_not_called()
+
+
+@pytest.mark.parametrize("shape", [(3, 256, 1), (2, 256, 1), (3, 255, 1), (3, 256, 2), (256,)])
+def test_decode_batch_shard_dimensions(decode_target, monkeypatch, shape):
+    from hcu_vllm_das.moe import dsv41_humming_decode as decode
+
+    create, _, _, runtime = decode_target
+    method = create()
+    layer = _decode_checkpoint(method, omit=(5, "w3", "weight_scale"))
+    param = layer.w13_weight_scale
+    loaded = param.weight_loader(param, param.new_full(shape, 3), "w13_weight_scale", "w3", 3, True)
+    monkeypatch.setattr(decode, "install", Mock(return_value=True))
+    if shape == (3, 256, 1):
+        assert loaded and torch.all(param[:, 256:] == 3)
+        method.process_weights_after_loading(layer)
+        decode.install.assert_called_once()
+    else:
+        assert not loaded
+        with pytest.raises(RuntimeError, match="weight_scale.*expected.*got"):
+            method.process_weights_after_loading(layer)
+        decode.install.assert_not_called()
+    runtime.get_ops.assert_not_called()
+
+
 @pytest.mark.parametrize("stem", ["w13", "w2"])
 def test_decode_bad_shape_before_ipc(decode_target, monkeypatch, stem):
     from hcu_vllm_das.moe import dsv41_humming_decode as decode
