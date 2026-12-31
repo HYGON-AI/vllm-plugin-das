@@ -82,7 +82,7 @@ def call_reader(worker_seams):
     layer._k_scale = torch.tensor(0.125)
     layer._v_scale = torch.tensor(0.25)
 
-    def call(rows=4, max_query=4, max_seq=276, prefill=0, decode=None):
+    def call(rows=4, max_query=4, max_seq=276, prefill=0, decode=None, *, expect_crop=True):
         side = SimpleNamespace(num_decode_tokens=rows if decode is None else decode)
         if prefill is not None:
             side.num_prefill_tokens = prefill
@@ -109,8 +109,10 @@ def call_reader(worker_seams):
         assert (sent_k.shape, sent_v.shape) == ((2, 16, 1, 256),) * 2
         assert sent_k.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
         assert sent_v.data_ptr() - sent_k.data_ptr() == 256
-        expected_width = ((max_seq + 15) // 16 * 16) if 0 < max_seq < 2051 else 2051
-        assert sent_idx.shape == (rows, min(expected_width, 2051))
+        width = layer.topk_indices_buffer.shape[1]
+        if expect_crop and max_seq > 0:
+            width = min(width, (max_seq + 15) // 16 * 16)
+        assert sent_idx.shape == (rows, width)
         assert sent_idx.data_ptr() == layer.topk_indices_buffer.data_ptr()
         assert sent_table is table
         assert sent_requests.data_ptr() == requests.data_ptr()
@@ -141,17 +143,21 @@ def test_existing_large_prefill_path(call_reader):
 
 
 def test_master_rollback_keeps_unpadded_reader_on_released_model(call_reader, monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert call_reader() == 8
     assert call_reader(rows=512, max_query=512, max_seq=2144, prefill=512) == 12
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert call_reader(rows=512, max_query=512, max_seq=2144, prefill=512) == 8
+    assert call_reader(rows=512, max_query=512, max_seq=2144, prefill=512, expect_crop=False) == 8
     manager = manager_of(ModelCudaGraphManager, [descriptor()], arch="Qwen4MoeForConditionalGeneration")
     seen = []
 
     def create_forward_fn(_desc, warmup):
-        return lambda mode: seen.append(call_reader())
+        return lambda mode: seen.append(call_reader(expect_crop=False))
 
     CudaGraphManager.capture(manager, create_forward_fn)
     assert seen == [8, 8]
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert call_reader() == 8
 
 
 def model_with_reader(call_reader, model_type=provider.core_model.Qwen4ExpForConditionalGeneration):
