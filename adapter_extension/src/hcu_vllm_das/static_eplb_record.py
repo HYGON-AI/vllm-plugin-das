@@ -199,6 +199,45 @@ def _marker_present(path: Path) -> bool:
         return False
 
 
+def _read_markers(start_file: Path | None, flush_file: Path | None,
+                  has_attention: bool) -> _MarkerAction:
+    if not has_attention:
+        return _MarkerAction.SKIP
+    if flush_file is not None and _marker_present(flush_file):
+        return _MarkerAction.FLUSH
+    if start_file is not None and not _marker_present(start_file):
+        return _MarkerAction.SKIP
+    return _MarkerAction.RECORD
+
+
+def _marker_action(start_file: Path | None, flush_file: Path | None = None, *,
+                   has_attention: bool = True) -> _MarkerAction:
+    """Share one marker decision with the whole EP group, including empty ranks."""
+    if ((start_file is None and flush_file is None)
+            or not torch.distributed.is_initialized()):
+        return _read_markers(start_file, flush_file, has_attention)
+
+    from vllm.distributed import get_ep_group
+
+    group = get_ep_group()
+    # Both markers can change or become unreadable during prepare().
+    # The leader must enter the same broadcast even if stat() fails.
+    action = _MarkerAction.SKIP
+    error = None
+    if group.rank_in_group == 0:
+        try:
+            action = _read_markers(start_file, flush_file, has_attention)
+        except OSError as exc:
+            action = _MarkerAction.READ_FAILED
+            error = exc
+    flag = torch.tensor([int(action)], dtype=torch.int32, device='cpu')
+    torch.distributed.broadcast(flag, src=group.ranks[0], group=group.cpu_group)
+    action = _MarkerAction(flag.item())
+    if action == _MarkerAction.READ_FAILED:
+        raise RuntimeError('Static EPLB calibration marker read failed on EP rank 0') from error
+    return action
+
+
 class RecordSession:
     """Accumulating load counters and the periodic proposal writer.
 
@@ -229,41 +268,6 @@ class RecordSession:
         self.last_sha256 = None
         self._logger = logger
 
-    def _read_markers(self, has_attention: bool) -> _MarkerAction:
-        if not has_attention:
-            return _MarkerAction.SKIP
-        if self.flush_file is not None and _marker_present(self.flush_file):
-            return _MarkerAction.FLUSH
-        if self.start_file is not None and not _marker_present(self.start_file):
-            return _MarkerAction.SKIP
-        return _MarkerAction.RECORD
-
-    def _marker_action(self, has_attention: bool) -> _MarkerAction:
-        """Share one marker decision with the whole EP group, including empty ranks."""
-        if ((self.start_file is None and self.flush_file is None)
-                or not torch.distributed.is_initialized()):
-            return self._read_markers(has_attention)
-
-        from vllm.distributed import get_ep_group
-
-        group = get_ep_group()
-        # Both markers can change or become unreadable during prepare().
-        # The leader must enter the same broadcast even if stat() fails.
-        action = _MarkerAction.SKIP
-        error = None
-        if group.rank_in_group == 0:
-            try:
-                action = self._read_markers(has_attention)
-            except OSError as exc:
-                action = _MarkerAction.READ_FAILED
-                error = exc
-        flag = torch.tensor([int(action)], dtype=torch.int32, device='cpu')
-        torch.distributed.broadcast(flag, src=group.ranks[0], group=group.cpu_group)
-        action = _MarkerAction(flag.item())
-        if action == _MarkerAction.READ_FAILED:
-            raise RuntimeError('Static EPLB calibration marker read failed on EP rank 0') from error
-        return action
-
     def prepare(self, num_rows: int) -> bool:
         """Publish this forward's real token count before the routers run.
 
@@ -282,7 +286,7 @@ class RecordSession:
             target.zero_()
             return False
         has_attention = context.attn_metadata is not None
-        action = self._marker_action(has_attention)
+        action = _marker_action(self.start_file, self.flush_file, has_attention=has_attention)
         self._flush_requested = action == _MarkerAction.FLUSH
         if action != _MarkerAction.RECORD:
             target.zero_()

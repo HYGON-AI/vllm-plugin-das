@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .static_eplb_record import _atomic_write
+from .static_eplb_record import _MarkerAction, _atomic_write, _marker_action
 
 
 def decode_rows(batch):
@@ -81,10 +81,10 @@ class DecodeRecorder:
             self.block[self.step % size].copy_(self.load)
         self.step += 1
         self.load.zero_()
-        # Keep step numbering aligned across idle and active EP peers even
-        # while waiting for the operator to arm a fresh calibration run.
-        if rows and self.start is not None:
-            if self.start.is_file():
+        # Idle peers must join the leader's decision before replay too.
+        # Once armed, all ranks skip the marker collective permanently.
+        if self.start is not None:
+            if _marker_action(self.start) == _MarkerAction.RECORD:
                 self.start = None
             else:
                 rows = 0

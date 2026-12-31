@@ -156,6 +156,41 @@ def test_verify_physical_guards(tmp_path):
         runtime.read_options(config)
 
 
+def _run_decode_start(rank, directory):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    dist.init_process_group('gloo', init_method=(directory / 'store').as_uri(),
+                            world_size=2, rank=rank, timeout=timedelta(seconds=45))
+    try:
+        group = NS(rank_in_group=rank, ranks=[0, 1], cpu_group=dist.group.WORLD)
+        # The idle leader alone can see the marker. Only its peer has work.
+        start = directory / f'start-{rank}'
+        opts = NS(expert_map_record_path=directory / 'trace', record_start_file=start,
+                  record_step_interval=4)
+        state = NS(num_unpadded_tokens_tensors=[torch.zeros((), dtype=torch.int32)])
+        with patch('vllm.distributed.get_ep_group', return_value=group):
+            rec = DecodeRecorder(opts, torch.zeros(2, 384, dtype=torch.int32), state)
+            rows = 6 if rank else 0
+            rec.begin_step(rows)
+            assert rec.rows.item() == 0
+            if rank == 0:
+                start.touch()
+            rec.begin_step(rows)
+            assert rec.start is None and rec.rows.item() == rows
+            with patch.object(dist, 'broadcast', side_effect=AssertionError('already armed')):
+                rec.begin_step(3)
+            assert rec.real_rows == [0, rows, 3]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_decode_start_shared_with_active_peer(tmp_path):
+    torch.multiprocessing.spawn(_run_decode_start, args=(tmp_path,), nprocs=2)
+
+
 def test_step_before_replay(tmp_path):
     rec = DecodeRecorder.__new__(DecodeRecorder)
     rec.block = torch.empty((4, 2, 384), dtype=torch.int32)
