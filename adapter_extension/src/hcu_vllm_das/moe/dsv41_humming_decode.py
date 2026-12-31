@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """DP8 W4A8 target experts. Keep DSpark's BF16 receive/quantization path."""
+import os
 from dataclasses import replace
 
 import torch
@@ -56,7 +57,48 @@ def _uniform_graph(rows):
     return dp is not None and dp.num_tokens_across_dp_cpu.tolist() == [rows] * 8
 
 
+def _c5_plan(ep, plan, copies):
+    from humming.ops.hip_megamoe import HummingMegaMoEDecodePlan, HummingMegaMoEPool
+
+    if not hasattr(ep, "_hcu_c5_plan"):
+        pool = HummingMegaMoEPool(ep.device_group, plan.device, control_group=ep.cpu_group)
+        spec = replace(plan.spec, num_experts=8 * (48 + copies), capacity=128)
+        try:
+            arena = pool.reserve_arena("decode", [spec])
+            ep._hcu_c5_plan = HummingMegaMoEDecodePlan(arena, spec, c5_balance=True)
+        except BaseException:
+            pool.close(collective=False)
+            raise
+        old_destroy = ep.destroy
+
+        def destroy():
+            try:
+                pool.close()
+            finally:
+                old_destroy()
+
+        ep.destroy = destroy
+    if ep._hcu_c5_plan.spec.local_experts != 48 + copies:
+        raise ValueError("Cannot change replica count on a live EP group")
+    return ep._hcu_c5_plan
+
+
+def _replicate(ep, tensor, copies):
+    # Slot c on peer rank ^ mask[c] is mirrored at local slot 48+c.
+    # Keep the primary view and replica tail in the same allocation.
+    gathered = tensor.new_empty((8 * copies, *tensor.shape[1:]))
+    torch.distributed.all_gather_into_tensor(
+        gathered, tensor[:copies].contiguous(), group=ep.device_group)
+    full = tensor.new_empty((48 + copies, *tensor.shape[1:]))
+    full[:48].copy_(tensor)
+    for c, mask in enumerate((1, 2, 4, 3)[:copies]):
+        full[48 + c].copy_(gathered[(ep.rank_in_group ^ mask) * copies + c])
+    return full
+
+
 class DecodeExperts(W4A8MegaExperts):
+    c5 = None
+
     @staticmethod
     def _supports_parallel_config(parallel):
         return parallel.use_deepep_ll_kernels and parallel.dp_size == parallel.ep_size == 8
@@ -77,7 +119,10 @@ class DecodeExperts(W4A8MegaExperts):
                 and x.shape[0] not in (72, 84)
                 and _uniform_graph(x.shape[0])):
             plan = self.short_plan
-        plan.forward(x, ids, weights, self.l1, self.l2, out=output,
+        l1, l2 = self.l1, self.l2
+        if self.c5 is not None and plan is self.short_plan and x.shape[0] == 6:
+            plan, l1, l2 = self.c5
+        plan.forward(x, ids, weights, l1, l2, out=output,
                      activation_limit=self.quant_config.gemm1_clamp_limit,
                      **policy)
 
@@ -107,20 +152,59 @@ def _provider(moe, layer, ep):
     return spec, HummingMegaMoEPool, pack_w4a8_n32, check_n32_weight
 
 
-def install(method, layer):
-    ep = get_ep_group()
+def _check_c5_provider(spec, device):
+    from humming.jit.hip import device_arch, device_cu_count, has_symbol
+
+    arch = device_arch(device)
+    if (spec.capacity != 256 or (arch, device_cu_count(device)) != ("gfx938", 64)
+            or not has_symbol("megamoe_decode_n32", "hm_d_dispatch_c5_v2", arch)):
+        raise RuntimeError("C5 replicas require capacity 256, gfx938/64CU and a balanced Humming provider")
+
+
+def _agree_provider(method, layer, ep):
+    # Vote before packing or reserving IPC memory, even if a single rank
+    # cannot parse the configuration or load the optional C5 kernel.
     error = None
+    copies = 0
     try:
         if method._packed.state != "loaded":
             raise RuntimeError("Humming requires original CT weights")
         provider = _provider(method.moe, layer, ep)
+        copies = int(os.getenv("HUMMING_DSV41_C5_REPLICAS", "0"))
+        if copies not in (0, 1, 2, 4):
+            raise ValueError("Expected 0, 1, 2 or 4 C5 copies")
+        if getattr(ep, "_hcu_c5_copies", copies) != copies:
+            raise ValueError("C5 replica count changed during model loading")
+        if copies and not hasattr(ep, "_hcu_c5_plan"):
+            _check_c5_provider(provider[0], layer.w13_weight_packed.device)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     votes = [None] * ep.world_size
     with torch.inference_mode(False):
-        torch.distributed.all_gather_object(votes, ("humming", error), group=ep.cpu_group)
-    humming_backend.agree(votes)
+        torch.distributed.all_gather_object(votes, (copies, error), group=ep.cpu_group)
+    humming_backend.agree([("humming", reason) for _, reason in votes])
+    if any(count != copies for count, _ in votes):
+        raise ValueError("All EP ranks must agree on the C5 replica count")
+    ep._hcu_c5_copies = copies
+    return provider, copies
+
+
+def install(method, layer):
+    ep = get_ep_group()
+    provider, copies = _agree_provider(method, layer, ep)
     plan, w13, w2 = _prepare_humming(ep, provider, layer, "humming", decode=True)
+    c5 = None
+    if copies:
+        with torch.inference_mode(False), torch.cuda.device(plan.device):
+            balanced = _c5_plan(ep, plan, copies)
+            full1 = tuple(_replicate(ep, t, copies) for t in w13)
+            full2 = tuple(_replicate(ep, t, copies) for t in w2)
+            c5 = balanced, full1, full2
+            w13 = tuple(t[:48] for t in full1)
+            w2 = tuple(t[:48] for t in full2)
+        if ep.rank_in_group == 0:
+            init_logger(f"vllm.{__name__}").info_once(
+                "Humming C5 dynamic balance ready: %d additional experts per rank", copies)
     # The original CT scales are in the right domain. Never use HIPC /16 scales.
     owner = method._packed
     owner.scales = w13[1], w2[1]
@@ -141,6 +225,7 @@ def install(method, layer):
                     if all(peers) else None
                 )
         experts.short_plan = ep._hcu_humming_decode_short
+    experts.c5 = c5
     kernel = MegaKernel(MegaPrepare(), experts)
     for param, data in zip((layer.w13_weight_packed, layer.w2_weight_packed), owner.weights):
         param.data = data.view_as(param)

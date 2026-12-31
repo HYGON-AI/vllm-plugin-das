@@ -338,3 +338,95 @@ def test_decode_plan_shared_and_closed_once(worker, monkeypatch):
     ep.destroy()
     pool.close.assert_called_once_with()
     original.assert_called_once_with()
+
+
+@pytest.mark.parametrize("copies", [1, 2, 4])
+def test_c5_replica_ownership_and_primary_view(copies, monkeypatch):
+    from hcu_vllm_das.moe.dsv41_humming_decode import _replicate
+
+    weights = torch.arange(384).reshape(8, 48, 1)
+    ep = NS(device_group=object())
+
+    def gather(output, local, *, group):
+        assert group is ep.device_group
+        assert torch.equal(local, weights[ep.rank_in_group, :copies])
+        output.copy_(weights[:, :copies].reshape(-1, 1))
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    for rank in range(8):
+        ep.rank_in_group = rank
+        full = _replicate(ep, weights[rank], copies)
+        assert torch.equal(full[:48], weights[rank])
+        assert full[48:, 0].tolist() == [
+            (rank ^ mask) * 48 + c for c, mask in enumerate((1, 2, 4, 3)[:copies])
+        ]
+
+
+@pytest.mark.parametrize("rows,uniform", [(6, True), (6, False), (12, True), (0, False)])
+def test_c5_replicas_only_used_by_synchronized_six_row_graph(rows, uniform, monkeypatch):
+    from hcu_vllm_das.moe import dsv41_humming_decode as decode
+
+    ex = object.__new__(decode.DecodeExperts)
+    ex.buffer, ex.short_plan, ex.l1, ex.l2 = Mock(), Mock(), object(), object()
+    ex.c5 = Mock(), object(), object()
+    ex._tuned = True
+    ex.quant_config = NS(gemm1_clamp_limit=10.)
+    monkeypatch.setattr(decode, "_uniform_graph", lambda _: uniform)
+    ids = object()
+    ex.run(Mock(), NS(shape=(rows, 5120)), ids, Mock())
+    selected = ex.c5[0] if uniform and rows == 6 else ex.short_plan if uniform else ex.buffer
+    assert sum(p.forward.call_count for p in (ex.buffer, ex.short_plan, ex.c5[0])) == 1
+    args = selected.forward.call_args.args
+    assert args[1] is ids
+    assert args[3:5] == (ex.c5[1:] if selected is ex.c5[0] else (ex.l1, ex.l2))
+
+
+@pytest.mark.parametrize("copies,reason", [
+    ("invalid", "invalid literal"), ("3", "Expected 0"), ("4", "missing C5"),
+])
+def test_c5_local_errors_reach_vote(monkeypatch, copies, reason):
+    from hcu_vllm_das.moe import dsv41_humming_decode as decode
+
+    ep = NS(world_size=8, cpu_group=object())
+    method = NS(_packed=NS(state="loaded"), moe=object())
+    layer = NS(w13_weight_packed=NS(device="cuda:0"))
+    monkeypatch.setenv("HUMMING_DSV41_C5_REPLICAS", copies)
+    monkeypatch.setattr(decode, "_provider", Mock(return_value=(object(),)))
+    monkeypatch.setattr(decode, "_check_c5_provider", Mock(side_effect=RuntimeError("missing C5")))
+
+    def gather(votes, local, *, group):
+        assert group is ep.cpu_group
+        votes[:] = [(0, None)] * 7 + [local]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with pytest.raises(RuntimeError, match=f"EP rank 7: .*{reason}"):
+        decode._agree_provider(method, layer, ep)
+    assert not hasattr(ep, "_hcu_c5_copies")
+
+
+@pytest.mark.parametrize("peer", [(0, None), (4, None), (0, "missing C5")])
+def test_decode_provider_peer_vote(monkeypatch, peer):
+    from hcu_vllm_das.moe import dsv41_humming_decode as decode
+
+    ep = NS(world_size=8, cpu_group=object())
+    method = NS(_packed=NS(state="loaded"), moe=object())
+    provider = object()
+    monkeypatch.delenv("HUMMING_DSV41_C5_REPLICAS", raising=False)
+    monkeypatch.setattr(decode, "_provider", Mock(return_value=provider))
+    check = Mock()
+    monkeypatch.setattr(decode, "_check_c5_provider", check)
+
+    def gather(votes, local, *, group):
+        assert group is ep.cpu_group
+        votes[:] = [local] * 7 + [peer]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    if peer[1]:
+        with pytest.raises(RuntimeError, match="EP rank 7: missing C5"):
+            decode._agree_provider(method, None, ep)
+    elif peer[0]:
+        with pytest.raises(ValueError, match="must agree"):
+            decode._agree_provider(method, None, ep)
+    else:
+        assert decode._agree_provider(method, None, ep) == (provider, 0)
+    check.assert_not_called()
