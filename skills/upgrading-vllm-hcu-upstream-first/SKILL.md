@@ -331,6 +331,14 @@ For INT8, exercise public CT generation and reload with
 For channel FP8 on gfx938, use
 `python -m pytest -q tests/vllm036/gfx938/test_deepseek_v3_channel_fp8_hcu.py`.
 Record the returned solution and the actual graph result separately.
+On eight idle gfx938 devices, run
+`python -I tools/run_v036_ci.py --tier ct-fp8-ep8 --junit ct-fp8-ep8.xml`
+in an isolated environment with the matching Core and Adapter installed.
+Require one passing report per rank. Reuse the M=1 packing for 1, 4 and 17
+tokens, change route ownership on replay and check every local output before
+reducing it. The local expert graph and the separate collective use synthetic
+weights. Compare the sum against unsharded FP32 QDQ. Keep the default
+single-device suites independent of this allocation.
 Qualify an eight-rank service separately with real weights, TP reduction,
 observed backend, live graph dispatch, generation and accuracy. Check the
 draft separately when using MTP. Do not infer EP coverage from pure TP.

@@ -37,6 +37,7 @@ PUBLIC_SELECTOR_CASES = ('normal', 'optional', 'required', 'commit',
 
 
 MULTI_HCU_TESTS = {
+    'ct-fp8-ep8': (8, 'tests/vllm036/multigpu/test_ct_fp8_ep8.py'),
     'ct-int8-ep8': (8, 'tests/vllm036/multigpu/test_ct_int8_ep8.py'),
     'gfx938-cp2': (2, 'tests/vllm036/multigpu/test_hy4_cp_gather_multigpu.py'),
     'gfx938-dp8': (8, 'tests/vllm036/multigpu/test_dsv4_decode_dp8.py'),
@@ -45,6 +46,7 @@ MULTI_HCU_TESTS = {
 # Expected pytest node names per process. A successful, filtered run cannot
 # stand in for either direction of CP2 or for the required kernel on a rank.
 MULTI_HCU_CASES = {
+    'ct-fp8-ep8': ('test_ct_fp8_ep8',),
     'ct-int8-ep8': ('test_ct_int8_ep8',),
     'gfx938-cp2': (
         'test_cp_gather_uses_cache_device_stream[0-1]',

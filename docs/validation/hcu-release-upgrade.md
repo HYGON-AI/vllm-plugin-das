@@ -35,16 +35,22 @@ VLLM_UPSTREAM_COMMIT。即使默认分支尚无本版本的设备调度器，也
 ```bash
 python -I tools/run_v036_ci.py --tier gfx938-cp2 --junit cp2.xml
 python -I tools/run_v036_ci.py --tier gfx938-dp8 --junit dp8.xml
+python -I tools/run_v036_ci.py --tier ct-fp8-ep8 --junit ct-fp8-ep8.xml
 ```
 
 CP2 的五项检查覆盖两个设备方向和三种混卡输入。DP8 每个 rank 必须实际运行
-`test_flash_decode_dp8_transport`。另在独占的八张同型号 gfx936 或 gfx938 上执行
+`test_flash_decode_dp8_transport`。CT Channel FP8 的 `test_ct_fp8_ep8` 在八张空闲
+gfx938 上使用合成权重，1、4、17 个 token 共用一次打包。每个 rank 对比换输入后的
+本地图回放和 eager，再在图外执行真实归约，按未分片的 FP32 量化和反量化结果验收。
+该测试按需运行，整模型服务和 MTP 仍需分别实测。
+
+另在独占的八张同型号 gfx936 或 gfx938 上执行
 
 ```bash
 python -I tools/run_v036_ci.py --tier w4a8-megamoe-ep8 --junit ep8.xml
 ```
 
-EP8 每个 rank 必须运行 `test_w4a8_megamoe_ep8`。两个八卡任务分别检查 0–7 号
+W4A8 EP8 每个 rank 必须运行 `test_w4a8_megamoe_ep8`。每项八卡任务分别检查 0–7 号
 rank 的报告名、模块、用例名和计数。漏项、重复、跳过、失败和误选其他测试都会导致
 任务失败。保留退出码和报告。每个八卡任务算一次分布式测试，整模型 PD 另行验收。
 
