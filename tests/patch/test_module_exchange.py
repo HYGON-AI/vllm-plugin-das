@@ -15,6 +15,7 @@ from types import ModuleType
 import pytest
 import vllm
 
+from tests.fixtures.vllm_source import QWEN4_PLE_MODULE
 import vllm_hcu.patch.import_coordinator as coordinator_module
 from vllm_hcu.patch.import_coordinator import (
     ExactImportCoordinator,
@@ -31,7 +32,6 @@ from vllm_hcu.patch.runtime_state import PatchRegistry, PatchStatus
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-QWEN4_PLE_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
 TARGET_VLLM_ROOT = Path(
     os.environ.get(
         "VLLM_SOURCE_ROOT",

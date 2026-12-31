@@ -5,9 +5,9 @@ from __future__ import annotations
 import os
 from types import ModuleType
 
-from ._common import load_exact_module, require_class
+from ._common import KIMI_K3_KDA_METADATA_MODULE, load_exact_module, require_class
 
-TARGET_MODULE = "vllm.models.kimi_k3.amd.kda_metadata"
+TARGET_MODULE = KIMI_K3_KDA_METADATA_MODULE
 PATCH_ID = "worker.op_opt.kimi_k3.cpu_chunk_metadata"
 TARGETS = (f"{TARGET_MODULE}.KimiK3ROCmKDAMetadataBuilder._build_chunk_metadata",)
 _MARKER = "_vllm_hcu_kimi_cpu_chunk_metadata_applied"
