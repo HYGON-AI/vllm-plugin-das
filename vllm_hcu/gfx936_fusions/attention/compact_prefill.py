@@ -1,4 +1,6 @@
 """Split a mixed batch at its host-known decode prefix and pack only live extend KV."""
+import os
+
 import flash_attn_2_cuda as native
 import torch
 import triton
@@ -7,6 +9,7 @@ from triton.language import constexpr
 from ..aot import BinaryUnavailable, binary_kernel
 
 _VARLEN_TILE = 256
+_PAD_PROMPT = os.getenv("VLLM_HCU_QWEN_PROMPT_STRIDE544") == "1"
 _PACK_ABI = "4a6bb4d26ea42bd5a53705edd351d13aea3a6f18a0b8497552cc3a54c85d31f0"
 
 
@@ -18,7 +21,7 @@ def _pack(K, V, LENGTH, TAB, CU, KBUF, VBUF, CK, CQ,
     ...
 
 
-def _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k, wide=False):
+def _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k, wide=False, stride=512):
     k, v, table = p["k"], p["v"], p["block_table"]
     n = ck.numel() - 1
     grid = (triton.cdiv(max_k, rows), 2, n)
@@ -28,7 +31,8 @@ def _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k, wide=False):
         k.stride(1), v.stride(1), k.stride(2), v.stride(2), table.stride(0),
         rows, triton.next_power_of_2(n),
     )
-    if not wide:
+    # The packaged binary only supports contiguous rows.
+    if not wide and stride == 512:
         try:
             _pack[grid](*args, num_warps=4)
             return
@@ -42,6 +46,8 @@ def _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k, wide=False):
         raise BinaryUnavailable("No compatible pure-prompt packer")
     from vllm_hcu.ops.qwen_prompt_pack import pack_prompt
 
+    if stride != 512:
+        args += (stride,)
     pack_prompt[grid](*args, num_warps=4)
 
 
@@ -53,10 +59,16 @@ def compact(p, lead, rows, capacity, max_k, fixed, pa_pages):
     if fixed and (n != 1 or capacity != max_k):
         raise ValueError("Fixed dense launch requires one exact KV length")
     cap = triton.cdiv(capacity, 64) * 64 + (0 if fixed else _VARLEN_TILE)
-    buf = torch.empty((2,cap,2,256),device=q.device,dtype=torch.bfloat16)
+    stride = 512
+    if (_PAD_PROMPT and not fixed and not lead and 1 <= n <= 4 and rows == 8
+            and 1088 <= p["max_seqlen_q"] and q.shape[0] <= 24576
+            and 8192 <= capacity <= 40960):
+        stride = 544
+    buf = torch.empty_strided((2, cap, 2, 256), (cap * stride, stride, 256, 1),
+                              device=q.device, dtype=torch.bfloat16)
     kbuf,vbuf = buf.unbind(0)
     ck,cq = torch.empty((2,n+1),device=q.device,dtype=torch.int32).unbind(0)
-    _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k, pa_pages is None)
+    _pack_kv(p, kbuf, vbuf, ck, cq, lead, rows, max_k, pa_pages is None, stride)
     if lead:
         # _pack uses the original strides. Only native PA needs virtual pages.
         pa_key, pa_value, pa_table = pa_pages

@@ -10,7 +10,7 @@ def pack_prompt(K, V, LENGTH, TAB, CU, KBUF, VBUF, CK, CQ,
                 LEAD, B, KP: tl.constexpr, VP: tl.constexpr,
                 KH: tl.constexpr, VH: tl.constexpr, KT: tl.constexpr,
                 VT: tl.constexpr, TS: tl.constexpr, ROWS: tl.constexpr,
-                SCAN: tl.constexpr):
+                SCAN: tl.constexpr, DST_STRIDE: tl.constexpr = 512):
     tile = tl.program_id(0)
     head = tl.program_id(1)
     seq = tl.program_id(2)
@@ -32,7 +32,7 @@ def pack_prompt(K, V, LENGTH, TAB, CU, KBUF, VBUF, CK, CQ,
     row = tile * ROWS + tl.arange(0, ROWS)
     col = tl.arange(0, 256)
     mask = row[:, None] < length
-    dst = ((start + row[:, None]) * 2 + head) * 256 + col[None, :]
+    dst = (start + row[:, None]) * DST_STRIDE + head * 256 + col[None, :]
     k = tl.load(K + page * KP + head * KH + (row[:, None] % 64) * KT
                 + col[None, :], mask=mask, other=0)
     v = tl.load(V + page * VP + head * VH + (row[:, None] % 64) * VT

@@ -258,3 +258,26 @@ def test_capture_replays_live_boundaries(monkeypatch, snapshot, interleaved, gro
     _check_eager(monkeypatch, rule, native, inputs, metadata=(indices, offsets))
     launches = [8192] if group_tokens else [6144, 2048]
     assert calls == [('ck', tokens) for tokens in launches]
+
+
+@pytest.mark.parametrize('reuse', [False, True])
+def test_grouped_prefill_metadata_lifetime(monkeypatch, reuse):
+    import torch
+    from vllm_hcu.patch.worker.op_opt import _ck_gdn_prefill as ck
+
+    monkeypatch.setenv('VLLM_HCU_QWEN_CK_GDN_REUSE_METADATA', str(int(reuse)))
+    rule, _, calls = _install_rule(monkeypatch, True, 32768)
+    inputs = _inputs((4096, 4096), True)
+    cu = inputs[-1]
+    with torch.inference_mode():
+        first = rule.forward_native(*inputs, use_qk_l2norm_in_kernel=False)
+        saved = getattr(cu, '_hcu_ck_packed_cu', None)
+        assert (saved is not None) == reuse
+        second = rule.forward_native(*inputs, use_qk_l2norm_in_kernel=False)
+        assert getattr(cu, '_hcu_ck_packed_cu', None) is saved
+        assert calls == [('ck', 8192)] * 2
+        for a, b in zip(first, second):
+            assert torch.equal(a, b)
+        if reuse:
+            assert saved[0] is ck._host_bounds(cu)
+            assert torch.equal(saved[2], cu.long())
