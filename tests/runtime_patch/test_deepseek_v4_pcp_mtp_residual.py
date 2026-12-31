@@ -40,9 +40,10 @@ def _native_target():
         "islice": islice,
         "get_pp_group": lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     }
-    forward = _native_method("models/deepseek_v4/amd/model.py",
+    model_path = "models/deepseek_v4/amd/model.py"
+    forward = _native_method(model_path,
                              "DeepseekV4Model", "forward", namespace)
-    getter = _native_method("models/deepseek_v4/amd/model.py",
+    getter = _native_method(model_path,
                             "DeepseekV4ForCausalLM", "get_mtp_target_hidden_states",
                             namespace)
 

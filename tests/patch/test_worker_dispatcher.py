@@ -15,7 +15,11 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from packaging.version import Version
 
-from tests.fixtures.vllm_source import resolve_target_vllm_root
+from tests.fixtures.vllm_source import (
+    QWEN4_MODEL_MODULE,
+    QWEN4_PLE_MODULE,
+    resolve_target_vllm_root,
+)
 import vllm_hcu.patch.worker as worker_dispatcher
 from vllm_hcu.patch.import_coordinator import ExactImportCoordinator
 from vllm_hcu.patch.runtime_state import LatchedPatchError, PatchRegistry, PatchStatus
@@ -395,14 +399,15 @@ def test_custom_ops_zero_does_not_import_fused_ple_ops():
 
 
 def test_official_ple_fallback_remains_importable():
+    canonical = QWEN4_PLE_MODULE
     result = _run_fresh(
         "import importlib,json,os,sys; "
         "os.environ['VLLM_HCU_USE_CUSTOM_OPS']='0'; "
         "from vllm_hcu.patch.platform import apply_platform_patches; "
         "from vllm_hcu.patch.worker import prepare_worker_patches; "
         "apply_platform_patches(); prepare_worker_patches(); "
-        "module=importlib.import_module('vllm.models.qwen4_exp.amd.ple_layer'); "
-        "model=importlib.import_module('vllm.models.qwen4_exp.amd.model'); "
+        f"module=importlib.import_module({canonical!r}); "
+        f"model=importlib.import_module({QWEN4_MODEL_MODULE!r}); "
         "print(json.dumps({'name':module.__name__,"
         "'official':not hasattr(module,'_vllm_hcu_qwen4_exp_ple_conv_applied'),"
         "'model_fused':hasattr(model,'_vllm_hcu_qwen4_exp_fused_ple_applied'),"
@@ -412,7 +417,7 @@ def test_official_ple_fallback_remains_importable():
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout.strip().splitlines()[-1]) == {
-        "name": "vllm.models.qwen4_exp.amd.ple_layer",
+        "name": canonical,
         "official": True,
         "model_fused": False,
         "ops_loaded": False,

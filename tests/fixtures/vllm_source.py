@@ -10,6 +10,10 @@ import os
 import sysconfig
 from pathlib import Path
 
+# Keep expected module names independent of the plugin under test.
+QWEN4_MODEL_MODULE = "vllm.models.qwen4_exp.amd.model"
+QWEN4_PLE_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
+
 
 def resolve_target_vllm_root() -> Path:
     configured_root = os.environ.get("VLLM_SOURCE_ROOT")

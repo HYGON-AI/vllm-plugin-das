@@ -10,6 +10,7 @@ from types import ModuleType
 import torch
 
 from ._common import (
+    DEEPSEEK_V4_ROCM_MODULE,
     PatchCompatibilityError,
     load_exact_module,
     require_callable,
@@ -17,7 +18,7 @@ from ._common import (
     require_exact_signature,
 )
 
-TARGET_MODULE = "vllm.models.deepseek_v4.amd.rocm"
+TARGET_MODULE = DEEPSEEK_V4_ROCM_MODULE
 PATCH_ID = "worker.core_fix.deepseek_v4_hcu.dspark_ragged_swa_capacity"
 _MARKER = "_vllm_hcu_dspark_ragged_swa_capacity_applied"
 _INIT_WRAPPER_MARKER = "_vllm_hcu_dspark_ragged_builder_init_wrapper"

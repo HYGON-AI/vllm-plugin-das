@@ -15,6 +15,7 @@ from types import ModuleType
 import pytest
 import vllm
 
+from tests.fixtures.vllm_source import QWEN4_PLE_MODULE
 import vllm_hcu.patch.import_coordinator as coordinator_module
 from vllm_hcu.patch.import_coordinator import (
     ExactImportCoordinator,
@@ -100,7 +101,7 @@ def test_exchange_inventory_arms_dependencies_before_canonical_consumers():
 
 
 def test_fused_ple_exchange_requires_custom_ops_master(monkeypatch):
-    canonical = "vllm.models.qwen4_exp.amd.ple_layer"
+    canonical = QWEN4_PLE_MODULE
     replacement = "vllm_hcu.models.qwen4_exp.ple_layer"
     monkeypatch.delitem(sys.modules, canonical, raising=False)
     monkeypatch.delitem(sys.modules, replacement, raising=False)
@@ -122,7 +123,7 @@ def test_fused_ple_exchange_requires_custom_ops_master(monkeypatch):
 
 
 def test_qwen4_exp_ple_exchange_fails_if_canonical_was_imported(monkeypatch):
-    canonical = "vllm.models.qwen4_exp.amd.ple_layer"
+    canonical = QWEN4_PLE_MODULE
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.delenv("VLLM_HCU_PLE_PREFETCH_STREAM", raising=False)
     monkeypatch.setitem(sys.modules, canonical, ModuleType(canonical))

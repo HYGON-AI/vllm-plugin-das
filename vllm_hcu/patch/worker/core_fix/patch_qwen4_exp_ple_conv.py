@@ -14,9 +14,9 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_hcu.platforms.envs import custom_ops_enabled
 
 from ..._diagnostics import check_failure, import_target
-from ._common import PatchCompatibilityError, require_class
+from ._common import QWEN4_EXP_PLE_LAYER_MODULE, PatchCompatibilityError, require_class
 
-TARGET_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
+TARGET_MODULE = QWEN4_EXP_PLE_LAYER_MODULE
 REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.ple_layer"
 PATCH_ID = "worker.core_fix.qwen4_exp.ple_depthwise_conv1d"
 _MARKER = "_vllm_hcu_qwen4_exp_ple_conv_applied"

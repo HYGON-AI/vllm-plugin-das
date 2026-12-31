@@ -18,6 +18,12 @@ _BACKEND = re.compile(
     re.IGNORECASE,
 )
 
+DEEPSEEK_V4_MODEL_MODULE = "vllm.models.deepseek_v4.amd.model"
+DEEPSEEK_V4_ROCM_MODULE = "vllm.models.deepseek_v4.amd.rocm"
+QWEN4_EXP_MODEL_MODULE = "vllm.models.qwen4_exp.amd.model"
+QWEN4_EXP_MTP_MODULE = "vllm.models.qwen4_exp.amd.mtp"
+QWEN4_EXP_PLE_LAYER_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
+
 
 class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""

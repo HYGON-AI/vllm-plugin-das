@@ -12,6 +12,7 @@ import textwrap
 from types import ModuleType
 
 from ._common import (
+    QWEN4_EXP_MTP_MODULE,
     PatchCompatibilityError,
     load_exact_module,
     require_callable,
@@ -19,7 +20,7 @@ from ._common import (
     require_exact_signature,
 )
 
-TARGET_MODULE = "vllm.models.qwen4_exp.amd.mtp"
+TARGET_MODULE = QWEN4_EXP_MTP_MODULE
 PATCH_ID = "worker.core_fix.qwen4_exp.mtp_last_stage_input"
 TARGETS = (f"{TARGET_MODULE}.Qwen4ExpMultiTokenPredictor.forward",)
 _MARKER = "_vllm_hcu_qwen4_exp_mtp_pp_applied"

@@ -10,6 +10,7 @@ import pytest
 import torch
 from torch import nn
 
+from tests.fixtures.vllm_source import QWEN4_MODEL_MODULE
 from vllm_hcu.patch.worker.core_fix import patch_qwen4_exp_disable_qsa as disable_qsa
 from vllm_hcu.patch.worker.core_fix._common import PatchCompatibilityError
 
@@ -83,7 +84,7 @@ def _build_layer(owner, layer_type, config):
 
 def test_adapter_exposes_registry_contract():
     assert disable_qsa.PATCH_ID == "worker.core_fix.qwen4_exp.disable_qsa"
-    assert disable_qsa.TARGET_MODULE == "vllm.models.qwen4_exp.amd.model"
+    assert disable_qsa.TARGET_MODULE == QWEN4_MODEL_MODULE
     assert callable(disable_qsa.apply_to_module)
     assert set(disable_qsa.TARGETS) == {
         f"{disable_qsa.TARGET_MODULE}.Qwen4ExpDecoderLayer.__init__",

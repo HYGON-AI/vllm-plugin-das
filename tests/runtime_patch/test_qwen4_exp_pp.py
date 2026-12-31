@@ -136,7 +136,7 @@ def test_qwen4_exp_pp_rejects_ple_layer_owned_by_later_stage() -> None:
 
 def test_qwen4_exp_first_pipeline_stage_prepares_local_ple_inputs() -> None:
     script = textwrap.dedent(
-        """
+        f"""
         from types import SimpleNamespace
 
         import torch
@@ -146,7 +146,7 @@ def test_qwen4_exp_first_pipeline_stage_prepares_local_ple_inputs() -> None:
         apply_worker_patches()
 
         import vllm.distributed.parallel_state as parallel_state
-        from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+        from {patch_qwen4_exp_model_state.TARGET_MODULE} import Qwen4ExpModelState
         from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
             MambaHybridModelState,
         )
@@ -190,7 +190,7 @@ def test_qwen4_exp_first_pipeline_stage_prepares_local_ple_inputs() -> None:
 
 def test_qwen4_exp_later_pipeline_stage_skips_ple_input_state() -> None:
     script = textwrap.dedent(
-        """
+        f"""
         from types import SimpleNamespace
 
         import torch
@@ -200,7 +200,7 @@ def test_qwen4_exp_later_pipeline_stage_skips_ple_input_state() -> None:
         apply_worker_patches()
 
         import vllm.distributed.parallel_state as parallel_state
-        from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+        from {patch_qwen4_exp_model_state.TARGET_MODULE} import Qwen4ExpModelState
         from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
             MambaHybridModelState,
         )
@@ -245,7 +245,7 @@ def test_qwen4_exp_later_pipeline_stage_skips_ple_input_state() -> None:
 
 def test_qwen4_exp_model_state_rejects_ple_owned_by_later_stage() -> None:
     script = textwrap.dedent(
-        """
+        f"""
         from types import SimpleNamespace
 
         import torch
@@ -254,7 +254,7 @@ def test_qwen4_exp_model_state_rejects_ple_owned_by_later_stage() -> None:
 
         apply_worker_patches()
 
-        from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+        from {patch_qwen4_exp_model_state.TARGET_MODULE} import Qwen4ExpModelState
         from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
             MambaHybridModelState,
         )
@@ -300,7 +300,7 @@ def test_qwen4_exp_model_state_rejects_ple_owned_by_later_stage() -> None:
 @pytest.mark.hcu
 def test_qwen4_exp_mtp_last_pp_rank_accepts_speculator_hidden_states() -> None:
     script = textwrap.dedent(
-        """
+        f"""
         from types import MethodType, SimpleNamespace
 
         import torch
@@ -310,8 +310,8 @@ def test_qwen4_exp_mtp_last_pp_rank_accepts_speculator_hidden_states() -> None:
 
         apply_worker_patches()
 
-        import vllm.models.qwen4_exp.amd.mtp as mtp_module
-        from vllm.models.qwen4_exp.amd.mtp import Qwen4ExpMultiTokenPredictor
+        import {patch_qwen4_exp_mtp_pp.TARGET_MODULE} as mtp_module
+        Qwen4ExpMultiTokenPredictor = mtp_module.Qwen4ExpMultiTokenPredictor
 
         mtp_module.get_pp_group = lambda: SimpleNamespace(
             is_first_rank=False,

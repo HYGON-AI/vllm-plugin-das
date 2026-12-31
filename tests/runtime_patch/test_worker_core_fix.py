@@ -8,6 +8,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+from tests.fixtures.vllm_source import QWEN4_MODEL_MODULE
 from vllm_hcu.patch.worker.core_fix import (
     patch_deepseek_v32_config,
     patch_gpt_oss_mlp_block,
@@ -404,7 +405,7 @@ def _qwen4_exp_module(calls: list[tuple[object, ...]]) -> ModuleType:
 
 
 def test_qwen4_exp_patch_targets_concrete_hcu_model_module():
-    assert patch_qwen4_exp.TARGET_MODULE == "vllm.models.qwen4_exp.amd.model"
+    assert patch_qwen4_exp.TARGET_MODULE == QWEN4_MODEL_MODULE
     assert "vllm.models.qwen4_exp" not in patch_qwen4_exp.TARGET_MODULES
 
 
