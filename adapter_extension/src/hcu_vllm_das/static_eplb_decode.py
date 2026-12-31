@@ -25,22 +25,48 @@ def decode_rows(batch):
     return batch.num_tokens
 
 
+def _bind_shutdown(context):
+    """Drain this target's recorder before V2 releases its model state."""
+    runner = context.worker.model_runner
+    recorder = getattr(getattr(runner, 'model_state', None), '_hcu_decode_recorder', None)
+    if recorder is None:
+        return
+    original = runner.shutdown
+
+    def shutdown():
+        # Do not retain the recorder's device buffers on a stopped runner.
+        if runner.shutdown is shutdown:
+            runner.shutdown = original
+        try:
+            recorder.close()
+        finally:
+            original()
+
+    runner.shutdown = shutdown
+
+
 def recording_model_state(base):
     class DecodeRecordingState(base):
         def __init__(self, vllm_config, model, encoder_cache, device):
+            from hcu_adapter.bridges.vllm_model_load import (
+                register_post_model_load, require_post_model_load,
+            )
+
+            require_post_model_load(vllm_config)
             super().__init__(vllm_config, model, encoder_cache, device)
-            self.recorder = model._hcu_decode_recorder
+            self._hcu_decode_recorder = model._hcu_decode_recorder
+            register_post_model_load('dsv41-decode-calibration', _bind_shutdown)
 
         def prepare_inputs(self, input_batch, req_states):
             inputs = super().prepare_inputs(input_batch, req_states)
-            self.recorder.begin_step(decode_rows(input_batch))
+            self._hcu_decode_recorder.begin_step(decode_rows(input_batch))
             return inputs
 
     return DecodeRecordingState
 
 
 class DecodeRecorder:
-    """Record complete blocks on each rank, including zeros on idle peers.
+    """Record aligned blocks on each rank, including zeros on idle peers.
 
     prepare_inputs runs before eager *and* FULL, including DP dummy forwards.
     On the same stream, save the previous step before resetting its counters.
@@ -63,6 +89,7 @@ class DecodeRecorder:
         self.real_rows: list[int] = []
         self.writer = ThreadPoolExecutor(max_workers=1)
         self.pending = None
+        self._closed = False
 
     def _save(self, path, ready, host, real_rows):
         ready.synchronize()  # background writer only, never the replay thread
@@ -76,6 +103,8 @@ class DecodeRecorder:
         _atomic_write(path, data.getvalue())
 
     def begin_step(self, rows):
+        if self._closed:
+            raise RuntimeError('Decode recorder is closed')
         size = len(self.block)
         if self.step >= 0:
             self.block[self.step % size].copy_(self.load)
@@ -93,13 +122,32 @@ class DecodeRecorder:
             self._flush()
         self.real_rows.append(rows)
 
-    def _flush(self):
+    @torch.inference_mode()
+    def close(self):
+        """Snapshot the last forward and wait for every write on this rank."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.real_rows:
+                # No next begin_step() will snapshot this forward. The file
+                # suffix counts completed steps, including a partial block.
+                self.block[len(self.real_rows) - 1].copy_(self.load)
+                self.step += 1
+                self._flush(final=True)
+            if self.pending is not None:
+                self.pending.result()
+        finally:
+            self.writer.shutdown(wait=True)
+
+    def _flush(self, *, final=False):
         if self.pending is not None:
-            if not self.pending.done():
+            if not final and not self.pending.done():
                 raise RuntimeError('Decode recorder cannot keep up; increase record_step_interval')
             self.pending.result()
-        host = torch.empty_like(self.block, device='cpu', pin_memory=True)
-        host.copy_(self.block, non_blocking=True)
+        block = self.block[:len(self.real_rows)]
+        host = torch.empty_like(block, device='cpu', pin_memory=True)
+        host.copy_(block, non_blocking=True)
         ready = torch.cuda.Event()
         ready.record()
         path = Path(f'{self.path}.step{self.step:09d}.ep{self.rank}.npz')

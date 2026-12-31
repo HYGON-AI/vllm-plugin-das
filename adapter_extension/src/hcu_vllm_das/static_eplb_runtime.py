@@ -244,6 +244,14 @@ def validate_config(cfg) -> bool:
         if p.enable_dbo or getattr(cfg, 'lora_config', None) is not None:
             errors.append('Decode static EPLB does not support DBO or LoRA')
         spec = getattr(cfg, 'speculative_config', None)
+        # The checkpoint filter partitions target experts, while DSpark
+        # loads its own (smaller) draft expert partition from the same file.
+        target = getattr(spec, 'target_parallel_config', None)
+        if (options.recording and options.expert_map_path is None
+                and getattr(spec, 'method', None) == 'dspark'
+                and (getattr(p, 'enable_ep_weight_filter', False)
+                     or getattr(target, 'enable_ep_weight_filter', False))):
+            errors.append('Decode DSpark calibration cannot use --enable-ep-weight-filter')
         if options.recording and getattr(spec, 'enable_adaptive_verification', False):
             errors.append('Decode recording requires fixed verification')
         if options.num_redundant_experts:

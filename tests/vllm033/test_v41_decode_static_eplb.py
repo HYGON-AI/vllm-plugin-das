@@ -191,12 +191,101 @@ def test_decode_start_shared_with_active_peer(tmp_path):
     torch.multiprocessing.spawn(_run_decode_start, args=(tmp_path,), nprocs=2)
 
 
+def test_dspark_recording_rejects_ep_weight_filter(tmp_path):
+    config = decode_config(expert_map_record_path=str(tmp_path / 'trace'))
+    config.parallel_config.enable_ep_weight_filter = True
+    assert runtime.validate_config(config)  # Identity calibration without a draft.
+    config.speculative_config = NS(method='dspark', num_speculative_tokens=5)
+    with pytest.raises(runtime.StaticEplbError, match='DSpark calibration.*--enable-ep-weight-filter'):
+        runtime.validate_config(config)
+    config.parallel_config.enable_ep_weight_filter = False
+    assert runtime.validate_config(config)
+    config.speculative_config.target_parallel_config = NS(enable_ep_weight_filter=True)
+    with pytest.raises(runtime.StaticEplbError, match='DSpark calibration'):
+        runtime.validate_config(config)
+
+
+@pytest.fixture
+def cpu_recorder(tmp_path, monkeypatch):
+    # Keep the real writer, block copies and NPZ output. Only replace the
+    # pinned allocation and completion event that require a device.
+    empty_like = torch.empty_like
+    monkeypatch.setattr(torch, 'empty_like', lambda tensor, **kw: empty_like(tensor))
+    monkeypatch.setattr(torch.cuda, 'Event', lambda: NS(record=lambda: None, synchronize=lambda: None))
+    monkeypatch.setattr('vllm.distributed.get_ep_group', lambda: NS(rank_in_group=1))
+    opts = runtime.read_options(decode_config(expert_map_record_path=str(tmp_path / 'trace')))
+    state = NS(num_unpadded_tokens_tensors=[torch.zeros((), dtype=torch.int32)])
+    with torch.inference_mode():
+        return DecodeRecorder(opts, torch.zeros(2, 6, dtype=torch.int32), state)
+
+
+@pytest.mark.parametrize('steps', [0, 199, 200, 201, 400, 401])
+def test_decode_close_preserves_last_forward(cpu_recorder, tmp_path, steps):
+    rec = cpu_recorder
+    with torch.inference_mode():
+        for i in range(steps):
+            if i == 400:
+                rec.pending.result()  # Keep the test independent of writer speed.
+            rec.begin_step(i + 1)
+            rec.load.fill_(i + 1)
+    rec.close()
+    rec.close()
+    previous = 0
+    for path in sorted(tmp_path.glob('trace.step*.ep1.npz')):
+        end = int(path.name.split('.')[1][4:])
+        assert end == min(previous + 200, steps)
+        expected = np.arange(previous + 1, end + 1)
+        with np.load(path, allow_pickle=False) as data:
+            np.testing.assert_array_equal(data['decode_rows'], expected)
+            counts = np.broadcast_to(expected[:, None, None], (len(expected), 2, 6))
+            np.testing.assert_array_equal(data['counts'], counts)
+        previous = end
+    assert previous == steps
+    with pytest.raises(RuntimeError, match='closed'):
+        rec.begin_step(1)
+
+
+@pytest.mark.parametrize('steps', [1, 201])
+def test_decode_shutdown_propagates_writer_failure(cpu_recorder, monkeypatch, steps):
+    from hcu_adapter.bridges import vllm_model_load
+    from hcu_vllm_das import static_eplb_decode as decode
+
+    class State:
+        def __init__(self, *args):
+            pass
+
+    def fail_write(path, data):
+        raise OSError('cannot write trace')
+
+    callbacks = {}
+    monkeypatch.setattr(vllm_model_load, 'register_post_model_load', callbacks.__setitem__)
+    monkeypatch.setattr(decode, '_atomic_write', fail_write)
+    config = decode_config(expert_map_record_path='trace')
+    config.parallel_config.worker_cls = vllm_model_load.POST_MODEL_LOAD_WORKER
+    config.parallel_config.distributed_executor_backend = 'mp'
+    model = NS(_hcu_decode_recorder=cpu_recorder)
+    state = decode.recording_model_state(State)(config, model, None, None)
+    released = []
+    runner = NS(model_state=state, shutdown=lambda: released.append(True))
+    callback = callbacks['dsv41-decode-calibration']
+    callback(NS(worker=NS(model_runner=runner)))
+    with torch.inference_mode():
+        for _ in range(steps):
+            cpu_recorder.begin_step(1)
+    with pytest.raises(OSError, match='cannot write trace'):
+        runner.shutdown()
+    assert released == [True]
+    with pytest.raises(RuntimeError, match='shutdown'):
+        cpu_recorder.writer.submit(lambda: None)
+
+
 def test_step_before_replay(tmp_path):
     rec = DecodeRecorder.__new__(DecodeRecorder)
     rec.block = torch.empty((4, 2, 384), dtype=torch.int32)
     rec.load = torch.ones((2, 384), dtype=torch.int32)
     rec.rows = torch.zeros((), dtype=torch.int32)
     rec.step = -1
+    rec._closed = False
     rec.real_rows = []
     rec.start = tmp_path / 'start'
     rec.begin_step(6)
