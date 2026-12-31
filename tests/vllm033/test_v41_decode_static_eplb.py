@@ -219,6 +219,20 @@ def cpu_recorder(tmp_path, monkeypatch):
         return DecodeRecorder(opts, torch.zeros(2, 6, dtype=torch.int32), state)
 
 
+def _assert_recorded_steps(tmp_path, steps, interval):
+    previous = 0
+    for path in sorted(tmp_path.glob('trace.step*.ep1.npz')):
+        end = int(path.name.split('.')[1][4:])
+        assert end == min(previous + interval, steps)
+        expected = np.arange(previous + 1, end + 1)
+        with np.load(path, allow_pickle=False) as data:
+            np.testing.assert_array_equal(data['decode_rows'], expected)
+            counts = np.broadcast_to(expected[:, None, None], (len(expected), 2, 6))
+            np.testing.assert_array_equal(data['counts'], counts)
+        previous = end
+    assert previous == steps
+
+
 @pytest.mark.parametrize('steps', [0, 199, 200, 201, 400, 401])
 def test_decode_close_preserves_last_forward(cpu_recorder, tmp_path, steps):
     rec = cpu_recorder
@@ -230,19 +244,43 @@ def test_decode_close_preserves_last_forward(cpu_recorder, tmp_path, steps):
             rec.load.fill_(i + 1)
     rec.close()
     rec.close()
-    previous = 0
-    for path in sorted(tmp_path.glob('trace.step*.ep1.npz')):
-        end = int(path.name.split('.')[1][4:])
-        assert end == min(previous + 200, steps)
-        expected = np.arange(previous + 1, end + 1)
-        with np.load(path, allow_pickle=False) as data:
-            np.testing.assert_array_equal(data['decode_rows'], expected)
-            counts = np.broadcast_to(expected[:, None, None], (len(expected), 2, 6))
-            np.testing.assert_array_equal(data['counts'], counts)
-        previous = end
-    assert previous == steps
+    _assert_recorded_steps(tmp_path, steps, 200)
     with pytest.raises(RuntimeError, match='closed'):
         rec.begin_step(1)
+
+
+@pytest.mark.parametrize('interval', [1, 4, 200])
+def test_decode_close_after_writer_backlog(cpu_recorder, tmp_path, monkeypatch, interval):
+    from threading import Event
+
+    rec = cpu_recorder
+    rec.block = rec.block[:interval]
+    release = Event()
+    save = rec._save
+
+    def blocked_save(*args):
+        assert release.wait(timeout=30)
+        save(*args)
+
+    monkeypatch.setattr(rec, '_save', blocked_save)
+    try:
+        with torch.inference_mode():
+            for step in range(1, 2 * interval + 1):
+                rec.begin_step(step)
+                rec.load.fill_(step)
+            # The first block is still being written. The next forward
+            # must not consume or reset the last completed step.
+            before = rec.block.clone()
+            with pytest.raises(RuntimeError, match='cannot keep up'):
+                rec.begin_step(2 * interval + 1)
+            assert rec.step == 2 * interval
+            assert torch.equal(rec.block, before)
+            assert torch.all(rec.load == 2 * interval)
+    finally:
+        release.set()
+        rec.close()
+
+    _assert_recorded_steps(tmp_path, 2 * interval, interval)
 
 
 @pytest.mark.parametrize('steps', [1, 201])
@@ -279,14 +317,11 @@ def test_decode_shutdown_propagates_writer_failure(cpu_recorder, monkeypatch, st
         cpu_recorder.writer.submit(lambda: None)
 
 
-def test_step_before_replay(tmp_path):
-    rec = DecodeRecorder.__new__(DecodeRecorder)
-    rec.block = torch.empty((4, 2, 384), dtype=torch.int32)
-    rec.load = torch.ones((2, 384), dtype=torch.int32)
-    rec.rows = torch.zeros((), dtype=torch.int32)
-    rec.step = -1
-    rec._closed = False
-    rec.real_rows = []
+@torch.inference_mode()
+def test_step_before_replay(cpu_recorder, tmp_path):
+    rec = cpu_recorder
+    rec.block = rec.block[:4]
+    rec.load.fill_(1)
     rec.start = tmp_path / 'start'
     rec.begin_step(6)
     assert rec.rows.item() == 0

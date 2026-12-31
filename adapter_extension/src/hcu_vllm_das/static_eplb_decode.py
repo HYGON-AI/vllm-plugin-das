@@ -85,7 +85,7 @@ class DecodeRecorder:
         self.load = load
         self.rows = state.num_unpadded_tokens_tensors[0]
         self.block = load.new_empty((options.record_step_interval, *load.shape))
-        self.step = -1
+        self.step = 0
         self.real_rows: list[int] = []
         self.writer = ThreadPoolExecutor(max_workers=1)
         self.pending = None
@@ -105,10 +105,7 @@ class DecodeRecorder:
     def begin_step(self, rows):
         if self._closed:
             raise RuntimeError('Decode recorder is closed')
-        size = len(self.block)
-        if self.step >= 0:
-            self.block[self.step % size].copy_(self.load)
-        self.step += 1
+        self._snapshot()
         self.load.zero_()
         # Idle peers must join the leader's decision before replay too.
         # Once armed, all ranks skip the marker collective permanently.
@@ -118,9 +115,23 @@ class DecodeRecorder:
             else:
                 rows = 0
         self.rows.fill_(rows)
-        if self.step and self.step % size == 0:
-            self._flush()
         self.real_rows.append(rows)
+        self.step += 1
+
+    def _snapshot(self, *, final=False):
+        n = len(self.real_rows)
+        if not n:
+            return
+        flush = final or n == len(self.block)
+        # Reject a busy writer before consuming the last forward. Shutdown
+        # can then retry the same snapshot without advancing the file suffix.
+        if flush and self.pending is not None:
+            if not final and not self.pending.done():
+                raise RuntimeError('Decode recorder cannot keep up; increase record_step_interval')
+            self.pending.result()
+        self.block[n - 1].copy_(self.load)
+        if flush:
+            self._flush()
 
     @torch.inference_mode()
     def close(self):
@@ -129,22 +140,13 @@ class DecodeRecorder:
             return
         self._closed = True
         try:
-            if self.real_rows:
-                # No next begin_step() will snapshot this forward. The file
-                # suffix counts completed steps, including a partial block.
-                self.block[len(self.real_rows) - 1].copy_(self.load)
-                self.step += 1
-                self._flush(final=True)
+            self._snapshot(final=True)
             if self.pending is not None:
                 self.pending.result()
         finally:
             self.writer.shutdown(wait=True)
 
-    def _flush(self, *, final=False):
-        if self.pending is not None:
-            if not final and not self.pending.done():
-                raise RuntimeError('Decode recorder cannot keep up; increase record_step_interval')
-            self.pending.result()
+    def _flush(self):
         block = self.block[:len(self.real_rows)]
         host = torch.empty_like(block, device='cpu', pin_memory=True)
         host.copy_(block, non_blocking=True)
