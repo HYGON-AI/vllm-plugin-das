@@ -30,7 +30,8 @@ def _eligible_topk(router, method):
             and router.num_fused_shared_experts == 0)
 
 
-def _compute_routing(router, hidden_states, router_logits, indices_type, *, input_ids=None):
+def _compute_routing(router, hidden_states, router_logits, indices_type, *,
+                     input_ids=None, static_map=None):
     from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import _get_padding_mask
 
     original, module = router._hcu_topk_384_k6_binding
@@ -60,8 +61,39 @@ def _compute_routing(router, hidden_states, router_logits, indices_type, *, inpu
         bias = (router.e_score_correction_bias.data
                 if router.e_score_correction_bias is not None else None)
         if module.supported_topk_384_k6(router_logits, bias, **options):
+            if static_map is not None:
+                options['logical_to_physical'] = static_map
             return module.fused_topk_bias_384_k6(router_logits, bias, **options)
+    if static_map is not None:
+        return None  # Let Core run the complete logical routing + EPLB path.
     return original(hidden_states, router_logits, indices_type, input_ids=input_ids)
+
+
+def _select_static(router, hidden_states, router_logits, topk_indices_dtype=None, *, input_ids=None):
+    original, inverse = router._hcu_static_topk
+    # Logical capture must run before remapping. In the fast path the
+    # returned IDs are physical already, so bypass Core's second lookup.
+    if router.capture_fn is None:
+        result = _compute_routing(router, hidden_states, router_logits, topk_indices_dtype,
+                                  input_ids=input_ids, static_map=inverse)
+        if result is not None:
+            return result
+    return original(hidden_states, router_logits, topk_indices_dtype, input_ids=input_ids)
+
+
+def bind_static_topk(router):
+    """Fuse a validated single-replica map when the adapter supports it."""
+    binding = getattr(router, '_hcu_topk_384_k6_binding', None)
+    if binding is None or not getattr(binding[1], 'TOPK_384_K6_STATIC_MAP', False):
+        return
+    from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
+
+    if (getattr(router._select_experts, '__func__', None) is not BaseRouter._select_experts
+            or getattr(router._compute_routing, '__func__', None) is not _compute_routing):
+        return
+    inverse = router.eplb_state.logical_to_physical_map[:, 0]
+    router._hcu_static_topk = (router._select_experts, inverse)
+    router._select_experts = MethodType(_select_static, router)
 
 
 def bind_topk_router(moe):
@@ -107,9 +139,13 @@ def _forward(gate, x):
     original, module = gate._hcu_stagger_router_binding
     # Re-evaluate mutable output / backend policy and tensor metadata. A new
     # weight allocation or an in-place checkpoint reload reads live weights.
-    if (fp8_fusions_enabled() and _eligible_bound(gate)
-            and module.supported(x, gate.weight)):
-        return gate._return(module.project(x, gate.weight))
+    if fp8_fusions_enabled() and _eligible_bound(gate):
+        if getattr(gate, '_hcu_decode_split_k', False) and x.shape[0] in (6, 12):
+            projected = module.project_decode(x, gate.weight)
+            if projected is not None:
+                return gate._return(projected)
+        if module.supported(x, gate.weight):
+            return gate._return(module.project(x, gate.weight))
     return original(x)
 
 
@@ -141,6 +177,15 @@ def bind_router(config, moe):
     module = optional_adapter_module('hcu_adapter.kernels.router_stagger_triton')
     if module is None:
         return topk_bound
+    # M=6/12 is qualified only for one/two fixed DSpark5 verification groups.
+    spec = getattr(config, 'speculative_config', None)
+    if (_flag('HCU_DSV41_DECODE_GATE_SPLIT_K', default=False)
+            and getattr(spec, 'method', None) == 'dspark'
+            and getattr(spec, 'num_speculative_tokens', None) == 5
+            and not getattr(spec, 'enable_adaptive_verification', False)
+            and p.data_parallel_size == 8 and p.enable_expert_parallel
+            and p.pipeline_parallel_size == 1 and hasattr(module, 'project_decode')):
+        gate._hcu_decode_split_k = True
     gate._hcu_stagger_router_binding = (gate.forward, module)
     gate.forward = MethodType(_forward, gate)
     return True

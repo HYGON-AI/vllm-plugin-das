@@ -524,3 +524,100 @@ def test_peer_failed_first_clean_cannot_become_locally_ready(ipc_owner):
             retry()
     vote.assert_not_called()
     buf.clean_low_latency_buffer.assert_called_once()
+
+
+def _dp8_frontend():
+    from collections import Counter
+    from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
+    client = object.__new__(DPLBAsyncMPClient)
+    cfg = client.vllm_config = config(8)
+    cfg.use_v2_model_runner = True
+    cfg.model_config.quantization = "hcu_dsv41_ct_w4a8"
+    cfg.model_config.hf_config.text_config = NS(n_routed_experts=384)
+    cfg.speculative_config.num_speculative_tokens = 5
+    p = cfg.parallel_config
+    p.data_parallel_size_local = 8
+    p.enable_eplb = p.enable_dbo = False
+    p.data_parallel_external_lb = p.data_parallel_hybrid_lb = False
+    client.client_count = 1
+    client.core_engines = list(range(8))
+    client.reqs_in_flight = {}
+    client.engine_inflight = Counter()
+    client.streaming_reqs = set()
+    client.eng_start_index = 0
+    client.lb_engines = [[0, 0, 0.0] for _ in range(8)]
+    client.lb_engines[4][1] = 2
+    return client
+
+
+def test_dp8_exact_load_preserves_core_affinity(monkeypatch):
+    client = _dp8_frontend()
+    cls = type(client)
+    original = cls.get_core_engine_for_request
+    monkeypatch.setattr(cls, "get_core_engine_for_request", original)
+    monkeypatch.setattr(dspark_graph, "_dp_route", None)
+    dspark_graph._install_exact_dp()
+    route = cls.get_core_engine_for_request
+    assert route.__wrapped__ is original
+    dspark_graph._install_exact_dp()
+    assert cls.get_core_engine_for_request is route
+
+    def request(i, rank=None):
+        return NS(request_id=str(i), data_parallel_rank=rank, pooling_params=None, resumable=False)
+
+    snapshot = client.lb_engines
+    for i in range(16):
+        assert client.get_core_engine_for_request(request(i)) == i % 8
+        assert client.lb_engines is snapshot
+    assert client.get_core_engine_for_request(request(16, 2)) == 2
+    assert client.get_core_engine_for_request(request(16)) == 2
+    assert client.engine_inflight[2] == 3
+
+    # Under KV pressure Core must retain the coordinator's queue penalty.
+    client = _dp8_frontend()
+    client.lb_engines[0] = [1, 0, 0.9]
+    assert client.get_core_engine_for_request(request(17)) == 1
+
+    # Multiple frontends require Core's shared coordinator counts.
+    client = _dp8_frontend()
+    client.client_count = 2
+    client.lb_engines[0] = [0, 1, 0.0]
+    assert client.get_core_engine_for_request(request(18)) == 1
+
+
+def test_exact_load_preserves_foreign_route(monkeypatch):
+    from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
+    def custom_route(client, request):
+        return 3
+
+    monkeypatch.setattr(DPLBAsyncMPClient, "get_core_engine_for_request", custom_route)
+    monkeypatch.setattr(dspark_graph, "_dp_route", None)
+    dspark_graph._install_exact_dp()
+    assert DPLBAsyncMPClient.get_core_engine_for_request is custom_route
+    assert dspark_graph._dp_route is None
+
+
+@pytest.mark.parametrize("path,value", [
+    ("client_count", 2),
+    ("vllm_config.parallel_config.data_parallel_size_local", 4),
+    ("vllm_config.parallel_config.enable_dbo", True),
+    ("vllm_config.parallel_config.enable_eplb", True),
+    ("vllm_config.parallel_config.data_parallel_external_lb", True),
+    ("vllm_config.parallel_config.data_parallel_hybrid_lb", True),
+    ("vllm_config.model_config.hf_config.model_type", "deepseek_v4"),
+    ("vllm_config.model_config.hf_config.text_config.n_routed_experts", 256),
+    ("vllm_config.model_config.quantization", "fp8"),
+    ("vllm_config.speculative_config.num_speculative_tokens", 3),
+    ("vllm_config.use_v2_model_runner", False),
+])
+def test_exact_load_requires_local_v41_dp8(path, value):
+    client = _dp8_frontend()
+    assert dspark_graph._supports_exact_dp(client)
+    target = client
+    *fields, name = path.split(".")
+    for field in fields:
+        target = getattr(target, field)
+    setattr(target, name, value)
+    assert not dspark_graph._supports_exact_dp(client)

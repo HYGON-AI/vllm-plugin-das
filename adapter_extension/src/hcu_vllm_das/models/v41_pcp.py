@@ -252,6 +252,10 @@ _EPLB_OUTER_INIT = _constructor(_OUTER_NATIVE, _REVIEWED[2],
 
 class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
     def get_model_state_cls(self):
+        if getattr(self, '_hcu_decode_recorder', None) is not None:
+            from ..static_eplb_decode import recording_model_state
+            return recording_model_state(super().get_model_state_cls())
+
         from ..dsv41.pcp_replay import (
             FixedHTReplayModelState,
             V41PCPModelState,
@@ -302,6 +306,9 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         if static_eplb.enabled(vllm_config):
             static_eplb.validate_config(vllm_config)
             self._hcu_static_eplb_config = vllm_config
+        # Decode uses the original constructors, including FP4 indexer,
+        # direct GEMM, RMS fusion, shared experts and the host Engram policy.
+        pcp_placement = uses_pcp and self._hcu_static_eplb_config is not None
         fp4_applicable = _adapter_module('fp4_indexer').applicable
         if fp4_applicable(vllm_config):
             from ..fp4_indexer import preflight
@@ -313,7 +320,7 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
             from ..v41_pcp_activation import check_health
             check_health()
             check_native_contract()
-            init = (_FP4_EPLB_OUTER_INIT if self._hcu_static_eplb_config is not None
+            init = (_FP4_EPLB_OUTER_INIT if pcp_placement
                     else _FP4_OUTER_INIT)
             init(self, vllm_config=vllm_config, prefix=prefix)
         else:
@@ -322,7 +329,7 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
             check_native_contract()
             if uses_pcp and not pcp_enabled:
                 raise ValueError('PCP attention requires VLLM_HCU_DSV41_PCP_ATTENTION=1')
-            if self._hcu_static_eplb_config is not None:
+            if pcp_placement:
                 _EPLB_OUTER_INIT(self, vllm_config=vllm_config, prefix=prefix)
             elif validate_config(vllm_config):
                 _OUTER_INIT(self, vllm_config=vllm_config, prefix=prefix)
@@ -393,7 +400,11 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
                 'HCU static EPLB routing ready: physical_experts=%d redundant_experts=%d',
                 plan.num_physical_experts, plan.num_redundant_experts,
             )
-        self._hcu_static_eplb_session = static_eplb.record_session(self)
+        session = static_eplb.record_session(self)
+        if session is not None and cfg.parallel_config.all2all_backend == 'deepep_low_latency':
+            self._hcu_decode_recorder = session
+        else:
+            self._hcu_static_eplb_session = session
 
     def forward(self, input_ids, positions, intermediate_tensors=None,
                 inputs_embeds=None, lookback_token_ids=None, **kwargs):
