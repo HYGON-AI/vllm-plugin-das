@@ -9,6 +9,17 @@ from types import MappingProxyType
 from typing import Any
 
 
+def require_local_aiter():
+    """Check explicit providers before allocating or reordering expert weights."""
+    from hcu_vllm_das.environment import optional_custom_ops_allowed
+
+    if not optional_custom_ops_allowed():
+        raise ValueError(
+            "Local AITER MoE is disabled by VLLM_HCU_USE_CUSTOM_OPS=0. "
+            "Select a Core backend supported by the checkpoint."
+        )
+
+
 def resolve_gemm1_limit(config, *layers):
     """Translate Core's optional SwiGLU clamp once, before preparing weights."""
     limit = getattr(config, "swiglu_limit", None)

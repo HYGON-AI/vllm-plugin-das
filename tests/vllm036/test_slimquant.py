@@ -342,6 +342,49 @@ native = pytest.mark.skipif(
 
 @pytest.mark.hcu
 @native
+def test_packed_swiglu_saturation_and_changed_input_graph(native_parallel):
+    """Unit weights and normalized sums make both projections analytically checkable."""
+    from types import SimpleNamespace as NS
+
+    import torch
+    from hcu_vllm_das.slimquant_packed_aiter import SlimQuantPackedAiterExperts as Packed
+
+    e, k, n, topk = 72, 4096, 2048, 8
+    layer = NS(_slimquant_geometry=(e, k, n), _slimquant_ready=True)
+    method = NS(_use_ep=False, _legacy_moec=None, _rejected_prefill_rows=set())
+    for limit in (None, 6.5, 10.0):
+        method._gemm1_limit = limit
+        Packed.prepare(method)
+        if limit is None:
+            method._prepared = method._prepare_weights(
+                torch.full((e, 2*n, k//2), 0x11, device="cuda", dtype=torch.uint8),
+                torch.full((e, k, n//2), 0x11, device="cuda", dtype=torch.uint8),
+                w1_scale=torch.full((e, 2*n, 1), 1/k, device="cuda"),
+                w2_scale=torch.full((e, k, 1), 1/n, device="cuda"),
+                quant_type=method._quant_type, quant_dtype_a=torch.int8,
+                dtype=torch.bfloat16, activation="silu", topk=topk, backend="auto",
+            )
+        for m in (1, 64):
+            x = torch.full((m, k), 20.0, device="cuda", dtype=torch.bfloat16)
+            ids = torch.arange(topk, device="cuda", dtype=torch.int32).repeat(m, 1)
+            scores = torch.full((m, topk), 1/topk, device="cuda", dtype=torch.float32)
+            expected = torch.full_like(x, (limit or 20.0) ** 2)
+            eager = Packed.apply(method, layer, x, scores, ids)
+            torch.testing.assert_close(eager, expected, rtol=0.015, atol=0)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = Packed.apply(method, layer, x, scores, ids)
+            for value in (2.0, -20.0, 20.0):
+                x.fill_(value)
+                graph.replay()
+                gate = min(value, limit) if limit is not None else value
+                up = max(-limit, gate) if limit is not None else value
+                ref = torch.nn.functional.silu(torch.tensor(gate)).item() * up
+                torch.testing.assert_close(out, torch.full_like(x, ref), rtol=0.02, atol=1e-8)
+
+
+@pytest.mark.hcu
+@native
 def test_prepared_ep_prefill_and_changed_input_graph(native_parallel):
     """Compare one long EP prefill against independent small native calls."""
     from types import SimpleNamespace as NS
@@ -729,6 +772,32 @@ def test_explicit_aiter_uses_raw_packed_expert_provider(monkeypatch):
     config = slimquant.SlimQuantConfig.from_config(checkpoint_config(legacy=True))
     assert config.get_quant_method(ExpertLayer(), "model.layers.0.mlp.experts") is sentinel
     assert prepared == [True]
+
+
+def test_master_rollback_keeps_core_loader_and_disables_local_providers(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from hcu_vllm_das import slimquant
+    from hcu_vllm_das.models.hy_v4_flash.aiter_fp8_moe import HYV4FlashAiterFP8Method
+    from hcu_vllm_das.models.hy_v4_flash.aiter_w4a8_moe import HYV4FlashAiterW4A8Method
+
+    class Experts:
+        moe_config = NS(moe_backend="aiter")
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    monkeypatch.setattr(slimquant, "RoutedExperts", Experts)
+    monkeypatch.setattr(slimquant, "SlimQuantInt8Experts", lambda *args: "Core")
+    config = slimquant.SlimQuantConfig(checkpoint_config(legacy=True))
+    layer, prefix = Experts(), "model.layers.0.mlp.experts"
+    with pytest.raises(ValueError, match="VLLM_HCU_USE_CUSTOM_OPS=0"):
+        config.get_quant_method(layer, prefix)
+    with pytest.raises(ValueError, match="VLLM_HCU_USE_CUSTOM_OPS=0"):
+        HYV4FlashAiterW4A8Method(layer.moe_config)
+    with pytest.raises(ValueError, match="VLLM_HCU_USE_CUSTOM_OPS=0"):
+        HYV4FlashAiterFP8Method(None, None, layer.moe_config)
+    for backend in ("auto", "triton"):
+        layer.moe_config.moe_backend = backend
+        assert config.get_quant_method(layer, prefix) == "Core"
 
 
 def test_packed_aiter_rejects_cpu_offload_before_expert_allocation(monkeypatch):

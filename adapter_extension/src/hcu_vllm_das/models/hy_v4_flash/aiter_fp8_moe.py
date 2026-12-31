@@ -5,7 +5,7 @@ from copy import deepcopy
 
 import torch
 from hcu_vllm_das.moe import aiter_fp8 as common
-from hcu_vllm_das.moe.aiter_plans import resolve_gemm1_limit
+from hcu_vllm_das.moe.aiter_plans import require_local_aiter, resolve_gemm1_limit
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -294,6 +294,7 @@ class HYV4FlashAiterFP8Method(CompressedTensorsW8A8Fp8MoEMethod):
     def __init__(
         self, weight_quant, input_quant, moe, layer_name=None, *, use_shuffle=True
     ):
+        require_local_aiter()
         if type(use_shuffle) is not bool:
             raise TypeError("Flash AITER shuffle policy must be a boolean")
         _validate_scheme(weight_quant, input_quant)

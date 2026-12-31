@@ -21,7 +21,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.utils import set_weight_attrs
 
 from . import slimquant_activation as lifecycle
-from .moe.aiter_plans import resolve_gemm1_limit
+from .moe.aiter_plans import require_local_aiter, resolve_gemm1_limit
 from .moe.aiter_w4a8 import execute_prepared_w4a8
 from .slimquant_routes import prepare_packed_provider_inputs
 from .slimquant_legacy_moec import prepare_legacy_moec, uses_legacy_moec
@@ -70,6 +70,7 @@ class SlimQuantPackedAiterExperts(FusedMoEMethodBase):
     supports_pre_processed_weights = True
 
     def __init__(self, moe):
+        require_local_aiter()
         super().__init__(moe)
         config = get_current_vllm_config_or_none()
         if config is not None and (

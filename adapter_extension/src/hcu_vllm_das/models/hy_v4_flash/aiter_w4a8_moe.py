@@ -11,7 +11,7 @@ import os
 import torch
 from vllm.logger import init_logger
 
-from ...moe.aiter_plans import resolve_gemm1_limit, shared_plan
+from ...moe.aiter_plans import require_local_aiter, resolve_gemm1_limit, shared_plan
 from ...moe.aiter_w4a8 import (
     MissingShape as _MissingShape,
     ct_to_aiter_packed,
@@ -145,6 +145,10 @@ class HYV4FlashAiterW4A8Method(HYV4FlashChannelW4A8Method):
     _expert_parallel = False
     _tiled_ep = True
     _allow_raw_triton = False
+
+    def __init__(self, moe):
+        require_local_aiter()
+        super().__init__(moe)
 
     @staticmethod
     def _supports_device(value):
