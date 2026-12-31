@@ -171,11 +171,13 @@ def test_engram_gap_calls_original_before_quantizing():
 
 
 @pytest.mark.parametrize("name", ["wo_b", "down", "gate_up", "indexer"])
-def test_existing_projections_keep_cold_policy(name):
+def test_cached_projection_ranges_and_fallback(name):
     assert proj.eligible_batch(name, 4096, prefill())
-    assert not proj.eligible_batch(name, 4096, prefill(has_cached_prefix=True))
-    assert not proj.eligible_batch(name, 4096, prefill(complete_prompts=False))
-    assert not proj.eligible_batch(name, 4096, prefill(complete_prompts=False, transport_only=True))
+    assert not proj.eligible_batch(name, 4096, None)
+    for pages in (prefill(has_cached_prefix=True), prefill(complete_prompts=False),
+                  prefill(complete_prompts=False, transport_only=True)):
+        for rows in (2047, 2048, 2503, 4095, 4096, 4097):
+            assert proj.eligible_batch(name, rows, pages) == (2048 <= rows <= 4096)
 
 
 @pytest.mark.parametrize("cached", [False, True])

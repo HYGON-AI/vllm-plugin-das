@@ -49,6 +49,43 @@ decode worker. The preset is off by default. It enables SPF, prefix probing,
 and headroom. Explicit legacy settings take precedence and must satisfy
 the existing dependency checks. Medium deadline remains a separate opt-in.
 
+### DSV4.1 W4A8 PCP8 producer tuning
+
+Humming's existing projection selection also admits prefix hits, first chunks
+and continuations with 2,048–4,096 local rows and a LayerSplit page plan.
+This applies to main and indexer WQ-B, WO-B and shared-expert Gate+Up and
+Down on the full-batch layers. Complete cold prompts keep their original
+thresholds. Use `HCU_DSV41_HUMMING_PROJECTIONS=native` for the native path.
+
+Two independent CPU options are off by default.
+
+* `VLLM_HCU_ENABLE_BYTELEVEL_DETOKENIZER_TAIL=1` enables the existing ByteLevel
+  frontend extension. With native tokenizers 0.23.3 and the DSV4.1 tokenizer,
+  a text prompt of at least 4,096 IDs with one output token, skipped special
+  tokens and no stop strings can prime the initial stream from a 16–32 ID
+  suffix. The frontend searches for an ASCII boundary and rejects an incomplete
+  ending. Other requests retain the extension's existing behavior. Model inputs,
+  prompt accounting and KV keys always use the original request.
+* `HCU_DSV41_PREFILL_CPU_MAP` specifies eight CPU lists in device order.
+  On an unmasked eight-GPU host with the same device order in the worker
+  processes, generate it before launch with the installed plugin.
+
+  ```bash
+  HCU_DSV41_PREFILL_CPU_MAP=$(hy-smi --showbus | python3 -m hcu_vllm_das.dsv41.prefill_affinity)
+  export HCU_DSV41_PREFILL_CPU_MAP
+  ```
+
+  Pass the variable through to the serving container. Leave it unset if the
+  device order is unknown or remapped. The helper divides each NUMA node's CPUs
+  among its devices. On the first real LayerSplit forward, each runner narrows
+  only its calling thread's mask, respecting the inherited cpuset. Explicit
+  Core NUMA binding, invalid maps and fewer than four eligible CPUs skip pinning.
+
+The batch window is independent. For the measured FCFS workload we changed
+`"hcu_prefill_batch_wait_ms": 8` to `"hcu_prefill_batch_wait_ms": 32` inside
+the existing `--additional-config`. This is an upper bound and can increase
+latency at low load. The scheduler default is unchanged.
+
 ### Experimental asynchronous prefill
 
 On the v0.33 V2 runner with PCP8, DP1, PP1 and LayerSplit, the P worker can combine

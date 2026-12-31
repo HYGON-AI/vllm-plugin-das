@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Bounded ByteLevel prompt priming; Core retains all output/stop handling."""
+from copy import copy
 from functools import wraps
 import inspect
+import logging
 
+import tokenizers
 from tokenizers import Tokenizer
 from tokenizers.decoders import ByteLevel, DecodeStream
 
@@ -32,6 +35,44 @@ def choose_prompt_tail(tokenizer, prompt_token_ids, skip_special_tokens, *, dsv4
     return prompt_token_ids
 
 
+def _dsv41_priming_request(tokenizer, request):
+    """Only the native one-token detokenizer receives a short-lived request view."""
+    ids = request.prompt_token_ids
+    if type(ids) is not list or len(ids) < 4096:
+        return request
+    params = getattr(request, 'sampling_params', None)
+    if (getattr(params, 'max_tokens', None) != 1
+            or not getattr(params, 'skip_special_tokens', False)
+            or getattr(params, 'stop', None)
+            or getattr(request, 'prompt_embeds', None) is not None
+            or not any(c.__module__ == 'vllm.tokenizers.deepseek_v41'
+                       for c in type(tokenizer).__mro__)):
+        return request
+    backend = getattr(tokenizer, '_tokenizer', None)
+    if type(backend) is not Tokenizer or type(backend.decoder) is not ByteLevel:
+        return request
+
+    # A non-skipped ASCII token gives a UTF-8 boundary even when the preceding
+    # bytes are incomplete. Don't shorten an unresolved trailing character.
+    try:
+        for size in range(16, 33):
+            anchor = backend.decode([ids[-size]], skip_special_tokens=True)
+            if not anchor or not anchor.isascii():
+                continue
+            tail = ids[-size:]
+            text = backend.decode(tail, skip_special_tokens=True)
+            if not text.startswith(anchor) or text.endswith('\ufffd'):
+                break
+            view = copy(request)
+            if view is not request:
+                view.prompt_token_ids = tail
+                return view
+            break
+    except (AttributeError, OverflowError, TypeError, ValueError, RuntimeError):
+        pass
+    return request
+
+
 def install(module, *, dsv4_decode=False):
     """Install once at frontend construction, without replacing DecodeStream."""
     cls = module.FastIncrementalDetokenizer
@@ -45,8 +86,26 @@ def install(module, *, dsv4_decode=False):
     if params != ('self', 'tokenizer', 'request'):
         raise ValueError('Unsupported FastIncrementalDetokenizer constructor')
 
+    # In 0.33 the stock constructor primes DecodeStream from all IDs. Avoid
+    # constructing that first stream for the audited DSV4.1 one-token case.
+    native = (original.__module__ == 'vllm.v1.engine.detokenizer'
+              and not hasattr(original, '__wrapped__')
+              and tokenizers.__version__ == '0.23.3'
+              and DecodeStream.__module__ == 'tokenizers.decoders')
+    reported = False
+
     @wraps(original)
     def constructor(self, tokenizer, request):
+        nonlocal reported
+        if native and tokenizers.decoders.DecodeStream is DecodeStream:
+            view = _dsv41_priming_request(tokenizer, request)
+            if view is not request:
+                original(self, tokenizer, view)
+                if not reported:
+                    logging.getLogger('vllm.' + __name__).info(
+                        'DSV4.1 ByteLevel single-token prompt tail active')
+                    reported = True
+                return
         original(self, tokenizer, request)
         if (type(self.tokenizer) is not Tokenizer
                 or type(self.stream) is not DecodeStream

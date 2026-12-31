@@ -19,12 +19,22 @@ def _version(tensor):
     return None if tensor.is_inference() else tensor._version
 
 
+def allow_prefill_projection(pages, rows):
+    # PCP8 registration already excludes replay layers. These dense GEMMs
+    # operate row-wise. Retain cold admission and require a large local
+    # tensor for prefix hits, first chunks and subsequent chunks.
+    if pages is None:
+        return False
+    if pages.complete_prompts and not pages.transport_only and not pages.has_cached_prefix:
+        return True
+    return 2048 <= rows <= 4096
+
+
 def _eligible_input(qr, qr_scale, device, pages):
     return (
-        pages is not None and pages.complete_prompts and not pages.transport_only
-        and not pages.has_cached_prefix
-        and qr_scale is None and isinstance(qr, torch.Tensor)
+        qr_scale is None and isinstance(qr, torch.Tensor)
         and qr.ndim == 2 and qr.shape[0] >= _MIN_ROWS and qr.shape[1] == _K
+        and allow_prefill_projection(pages, qr.shape[0])
         and qr.dtype == torch.bfloat16
         and qr.device == device and qr.is_contiguous() and not qr.is_neg()
         and not qr.requires_grad
