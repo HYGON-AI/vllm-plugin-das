@@ -727,6 +727,16 @@ once. Keep this conversion out of other providers. Verify zero-filled
 gate/up rows and packed down columns when Core pads the logical TP width.
 Report the number of active routes, local experts and simulated ranks.
 
+Keep the synthetic SiTU graph test in both installed device tiers. Reuse
+the same test via single-node torchrun for TP and TP+EP. Construct the real
+parallel config before creating the groups and honor Core's resolved custom
+all-reduce setting. Compare every rank with an independent CPU reference,
+including per-TP activation quantization. Change router logits as well as
+hidden states during replay. Separate this from checkpoint accuracy.
+When running individual device tests, copy the device tier's plugin setup.
+The repository disables entry points for ordinary pytest collection.
+Keep these test-only settings out of service commands.
+
 For latent MoE input and output transforms, check the active runner and
 the actual destination dtype. Keep native quantized targets and exclusions
 intact. Pair a declared INT8 matrix with its own FP32 row scales before
