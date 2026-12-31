@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from vllm_hcu.patch.worker.op_opt import _kimi_k3_recurrent as route
+from vllm_hcu.patch.worker.op_opt import patch_kimi_k3_kda_reference_paths as patch
 
 
 def providers(monkeypatch):
@@ -23,7 +24,7 @@ def providers(monkeypatch):
         calls.append(("boltops", null_state_index, out))
         return out, initial_state
 
-    target = ModuleType("vllm.models.kimi_k3.amd.kda")
+    target = ModuleType(patch.TARGET_MODULE)
     target.fused_recurrent_kda = native
     monkeypatch.setattr(route, "importlib", NS(
         import_module=lambda name: NS(fused_recurrent_kda=tuned)))
@@ -108,8 +109,6 @@ def test_master_switch_after_install_keeps_eager_native(monkeypatch):
 
 
 def test_kda_adapter_installs_default_recurrent_provider(monkeypatch):
-    from vllm_hcu.patch.worker.op_opt import patch_kimi_k3_kda_reference_paths as patch
-
     monkeypatch.delenv("VLLM_HCU_K3_KDA_RECURRENT_BACKEND", raising=False)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     target, calls = providers(monkeypatch)
