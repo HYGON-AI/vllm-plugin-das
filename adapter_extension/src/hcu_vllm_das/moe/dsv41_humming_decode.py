@@ -2,6 +2,7 @@
 """DP8 W4A8 target experts. Keep DSpark's BF16 receive/quantization path."""
 import os
 from dataclasses import replace
+from inspect import signature
 
 import torch
 from vllm.distributed import get_ep_group
@@ -130,18 +131,25 @@ class DecodeExperts(W4A8MegaExperts):
 def _provider(moe, layer, ep):
     from humming.jit.hip import has_symbol
     from humming.ops.hip_megamoe import (
-        HummingMegaMoEPool, MoESpec, check_n32_weight, query_layout_v2,
+        HummingMegaMoEDecodePlan, HummingMegaMoEPool, MoESpec, check_n32_weight, query_layout_v2,
     )
     from humming.ops.hip_w4a8 import pack_w4a8_n32
 
     device = layer.w13_weight_packed.device
-    if (ep.world_size != 8 or layer.apply_router_weight_on_input
-            or (moe.num_local_experts, moe.hidden_dim, moe.intermediate_size_per_partition,
-                moe.experts_per_token) != (48, 5120, 2304, 6)):
-        raise ValueError("Expected DP8 EP8 Flash target with 48 local experts and top-6")
     spec = MoESpec(8, 384, 6, 5120, 2304, moe.max_num_tokens)
     spec.validate()
-    if not hasattr(ep, "_hcu_humming_decode_plan"):
+    if hasattr(ep, "_hcu_humming_decode_plan"):
+        plan = ep._hcu_humming_decode_plan
+        if plan.spec != spec or plan.device != device:
+            raise RuntimeError("Incompatible cached Humming Decode plan")
+    else:
+        signature(HummingMegaMoEPool).bind(None, device, control_group=None)
+        signature(HummingMegaMoEPool.get_decode_plan).bind(None, spec)
+        signature(HummingMegaMoEPool.close).bind(None)
+        signature(HummingMegaMoEPool.close).bind(None, collective=False)
+        signature(HummingMegaMoEDecodePlan).bind(None, spec)
+        signature(HummingMegaMoEDecodePlan.forward).bind(
+            None, None, None, None, None, None, out=None, activation_limit=10., **_launch_policy(6))
         query_layout_v2(device, "decode", spec)
         arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
         for name in ("hm_d_stage_v2", "hm_d_dispatch_v2", "hm_d_w13_quant_v2",
@@ -155,6 +163,10 @@ def _provider(moe, layer, ep):
 def _check_c5_provider(spec, device):
     from humming.jit.hip import device_arch, device_cu_count, has_symbol
 
+    from humming.ops.hip_megamoe import HummingMegaMoEDecodePlan, HummingMegaMoEPool
+
+    signature(HummingMegaMoEDecodePlan).bind(None, spec, c5_balance=True)
+    signature(HummingMegaMoEPool.reserve_arena).bind(None, "decode", [spec])
     arch = device_arch(device)
     if (spec.capacity != 256 or (arch, device_cu_count(device)) != ("gfx938", 64)
             or not has_symbol("megamoe_decode_n32", "hm_d_dispatch_c5_v2", arch)):
@@ -164,35 +176,61 @@ def _check_c5_provider(spec, device):
 def _agree_provider(method, layer, ep):
     # Vote before packing or reserving IPC memory, even if a single rank
     # cannot parse the configuration or load the optional C5 kernel.
-    error = None
+    mode = method._decode_mode
     copies = 0
+    provider = error = unavailable = None
     try:
         if method._packed.state != "loaded":
             raise RuntimeError("Humming requires original CT weights")
-        provider = _provider(method.moe, layer, ep)
         copies = int(os.getenv("HUMMING_DSV41_C5_REPLICAS", "0"))
         if copies not in (0, 1, 2, 4):
             raise ValueError("Expected 0, 1, 2 or 4 C5 copies")
         if getattr(ep, "_hcu_c5_copies", copies) != copies:
             raise ValueError("C5 replica count changed during model loading")
-        if copies and not hasattr(ep, "_hcu_c5_plan"):
-            _check_c5_provider(provider[0], layer.w13_weight_packed.device)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
+    if error is None:
+        try:
+            provider = _provider(method.moe, layer, ep)
+            if copies and not hasattr(ep, "_hcu_c5_plan"):
+                _check_c5_provider(provider[0], layer.w13_weight_packed.device)
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError, AttributeError) as exc:
+            unavailable = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+
+    # A cache hit skips a collective allocation. Peers must agree on it too.
+    cached = (hasattr(ep, "_hcu_humming_decode_plan"),
+              hasattr(ep, "_hcu_humming_decode_short"), hasattr(ep, "_hcu_c5_plan"))
+    vote = mode, (copies, cached), error, unavailable
     votes = [None] * ep.world_size
     with torch.inference_mode(False):
-        torch.distributed.all_gather_object(votes, (copies, error), group=ep.cpu_group)
-    humming_backend.agree([("humming", reason) for _, reason in votes])
-    if any(count != copies for count, _ in votes):
-        raise ValueError("All EP ranks must agree on the C5 replica count")
+        torch.distributed.all_gather_object(votes, vote, group=ep.cpu_group)
+    for rank, (_, _, failure, _) in enumerate(votes):
+        if failure:
+            raise RuntimeError(f"Humming Decode configuration failed on EP rank {rank}: {failure}")
+    if any(state != (copies, cached) for _, state, _, _ in votes):
+        raise ValueError("All EP ranks must agree on the C5 replica count and cached plans")
+    use, reason = humming_backend.agree([(selection, issue) for selection, _, _, issue in votes])
+    if not use:
+        if ep.rank_in_group == 0:
+            init_logger(f"vllm.{__name__}").warning_once("Humming Decode provider fallback: %s", reason)
+        return None
     ep._hcu_c5_copies = copies
     return provider, copies
 
 
 def install(method, layer):
+    """Return False only for a coordinated fallback before starting IPC."""
     ep = get_ep_group()
-    provider, copies = _agree_provider(method, layer, ep)
-    plan, w13, w2 = _prepare_humming(ep, provider, layer, "humming", decode=True)
+    agreed = _agree_provider(method, layer, ep)
+    if agreed is None:
+        return False
+    provider, copies = agreed
+    prepared = _prepare_humming(ep, provider, layer, method._decode_mode, decode=True)
+    if prepared is None:
+        return False
+    plan, w13, w2 = prepared
     c5 = None
     if copies:
         with torch.inference_mode(False), torch.cuda.device(plan.device):
@@ -236,3 +274,4 @@ def install(method, layer):
     if ep.rank_in_group == 0:
         init_logger(f"vllm.{__name__}").info_once(
             "Humming MegaMoE DecodePlan ready: DP8 EP8 W4A8 target capacity=%d", plan.capacity)
+    return True

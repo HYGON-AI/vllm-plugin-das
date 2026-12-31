@@ -233,27 +233,27 @@ def test_native_loader_after_failed_admission(worker, monkeypatch):
 
 
 @pytest.mark.parametrize("global_mode,group_mode,expected", [
-    ("native", "humming", False),
-    ("auto", "native", False),
-    ("auto", "auto", True),
-    ("auto", "humming", True),
-    ("humming", "native", True),
+    ("native", "humming", "native"),
+    ("auto", "native", "native"),
+    ("auto", "auto", "auto"),
+    ("auto", "humming", "humming"),
+    ("humming", "native", "humming"),
 ])
 def test_decode_respects_megamoe_backend(monkeypatch, global_mode, group_mode, expected):
-    from hcu_vllm_das.quantization.ct_w4a8_method import _use_humming_decode
+    from hcu_vllm_das.quantization.ct_w4a8_method import _decode_mode
 
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("HCU_DSV41_HUMMING", global_mode)
     monkeypatch.setenv("HCU_DSV41_HUMMING_MEGAMOE", group_mode)
     cfg, moe = _decode_config()
     cfg.additional_config["hcu_dsv41_humming_decode"] = True
-    assert _use_humming_decode(cfg, moe) is expected
+    assert _decode_mode(cfg, moe) == expected
     # A native override must bypass Decode-only topology checks as well.
-    if not expected:
+    if expected == "native":
         cfg.parallel_config.enable_dbo = True
-        assert not _use_humming_decode(cfg, moe)
+        assert _decode_mode(cfg, moe) == "native"
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert not _use_humming_decode(cfg, moe)
+    assert _decode_mode(cfg, moe) == "native"
 
 
 def _decode_config():
@@ -266,28 +266,28 @@ def _decode_config():
 
 
 def test_decode_target_opt_in_and_draft_isolation(monkeypatch):
-    from hcu_vllm_das.quantization.ct_w4a8_method import _use_humming_decode
+    from hcu_vllm_das.quantization.ct_w4a8_method import _decode_mode
 
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.delenv("HCU_DSV41_HUMMING", raising=False)
     monkeypatch.delenv("HCU_DSV41_HUMMING_MEGAMOE", raising=False)
     cfg, moe = _decode_config()
-    assert not _use_humming_decode(cfg, moe)
+    assert _decode_mode(cfg, moe) == "native"
     cfg.additional_config["hcu_dsv41_humming_decode"] = "false"
     with pytest.raises(ValueError, match="boolean"):
-        _use_humming_decode(cfg, moe)
+        _decode_mode(cfg, moe)
     cfg.additional_config["hcu_dsv41_humming_decode"] = True
-    assert _use_humming_decode(cfg, moe)
-    assert not _use_humming_decode(cfg, NS(num_experts=128))
+    assert _decode_mode(cfg, moe) == "auto"
+    assert _decode_mode(cfg, NS(num_experts=128)) == "native"
     cfg.parallel_config.expert_placement_strategy = "round_robin"
     with pytest.raises(ValueError, match="linear"):
-        _use_humming_decode(cfg, moe)
+        _decode_mode(cfg, moe)
     cfg.parallel_config.expert_placement_strategy = "linear"
     moe.moe_parallel_config.dp_size = 1
     with pytest.raises(ValueError, match="DP8"):
-        _use_humming_decode(cfg, moe)
+        _decode_mode(cfg, moe)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert not _use_humming_decode(cfg, moe)
+    assert _decode_mode(cfg, moe) == "native"
 
 
 @pytest.mark.parametrize("rows", [0, 1, 6, 12, 18, 120, 144, 252, 256])
@@ -419,7 +419,7 @@ def test_c5_local_errors_reach_vote(monkeypatch, copies, reason):
     from hcu_vllm_das.moe import dsv41_humming_decode as decode
 
     ep = NS(world_size=8, cpu_group=object())
-    method = NS(_packed=NS(state="loaded"), moe=object())
+    method = NS(_packed=NS(state="loaded"), moe=object(), _decode_mode="humming")
     layer = NS(w13_weight_packed=NS(device="cuda:0"))
     monkeypatch.setenv("HUMMING_DSV41_C5_REPLICAS", copies)
     monkeypatch.setattr(decode, "_provider", Mock(return_value=(object(),)))
@@ -427,7 +427,7 @@ def test_c5_local_errors_reach_vote(monkeypatch, copies, reason):
 
     def gather(votes, local, *, group):
         assert group is ep.cpu_group
-        votes[:] = [(0, None)] * 7 + [local]
+        votes[:] = [("humming", local[1], None, None)] * 7 + [local]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     with pytest.raises(RuntimeError, match=f"EP rank 7: .*{reason}"):
@@ -435,12 +435,12 @@ def test_c5_local_errors_reach_vote(monkeypatch, copies, reason):
     assert not hasattr(ep, "_hcu_c5_copies")
 
 
-@pytest.mark.parametrize("peer", [(0, None), (4, None), (0, "missing C5")])
+@pytest.mark.parametrize("peer", [(0, None), (4, None), (0, "missing C5"), (0, "cached")])
 def test_decode_provider_peer_vote(monkeypatch, peer):
     from hcu_vllm_das.moe import dsv41_humming_decode as decode
 
     ep = NS(world_size=8, cpu_group=object())
-    method = NS(_packed=NS(state="loaded"), moe=object())
+    method = NS(_packed=NS(state="loaded"), moe=object(), _decode_mode="humming")
     provider = object()
     monkeypatch.delenv("HUMMING_DSV41_C5_REPLICAS", raising=False)
     monkeypatch.setattr(decode, "_provider", Mock(return_value=provider))
@@ -449,15 +449,132 @@ def test_decode_provider_peer_vote(monkeypatch, peer):
 
     def gather(votes, local, *, group):
         assert group is ep.cpu_group
-        votes[:] = [local] * 7 + [peer]
+        cached = (True, False, False) if peer[1] == "cached" else local[1][1]
+        votes[:] = [local] * 7 + [("humming", (peer[0], cached), None, peer[1])]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
-    if peer[1]:
+    if peer[1] == "missing C5":
         with pytest.raises(RuntimeError, match="EP rank 7: missing C5"):
             decode._agree_provider(method, None, ep)
-    elif peer[0]:
+    elif peer[0] or peer[1] == "cached":
         with pytest.raises(ValueError, match="must agree"):
             decode._agree_provider(method, None, ep)
     else:
         assert decode._agree_provider(method, None, ep) == (provider, 0)
     check.assert_not_called()
+
+
+@pytest.fixture
+def decode_target(worker, monkeypatch):
+    import vllm.distributed as dist
+    from hcu_vllm_das.moe import ct_w4a8_runtime as runtime
+    from hcu_vllm_das.moe import dsv41_humming_decode as decode
+    from hcu_vllm_das.quantization.ct_w4a8_method import HcuCTW4A8MoEMethod
+
+    _, _, ep = worker
+    monkeypatch.setattr(dist, "get_ep_group", lambda: ep)
+    monkeypatch.setattr(decode, "get_ep_group", lambda: ep)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.delenv("HUMMING_DSV41_C5_REPLICAS", raising=False)
+    monkeypatch.setattr(runtime, "get_ops", Mock())
+    monkeypatch.setattr(runtime, "validate_ops", Mock())
+    cfg, moe = _decode_config()
+    cfg.additional_config["hcu_dsv41_humming_decode"] = True
+    cfg.lora_config = None
+    cfg.scheduler_config = NS(max_num_batched_tokens=256)
+    cfg.compilation_config = NS(cudagraph_capture_sizes=[6, 12])
+    vars(cfg.parallel_config).update(tensor_parallel_size=1, pipeline_parallel_size=1,
+        decode_context_parallel_size=1, data_parallel_size=8, prefill_context_parallel_size=1,
+        enable_eplb=False, enable_elastic_ep=False)
+    moe.moe_parallel_config.use_ep = True
+    vars(moe).update(moe_backend="deep_gemm", has_bias=False, in_dtype=torch.bfloat16,
+        is_act_and_mul=True, activation="silu", swiglu_alpha=None, swiglu_beta=None,
+        max_num_tokens=256, swiglu_limit=10., num_local_experts=48, hidden_dim=5120,
+        intermediate_size_per_partition=2304, experts_per_token=6)
+
+    def create():
+        return HcuCTW4A8MoEMethod(
+            dict(num_bits=4, type="int", strategy="channel"),
+            dict(num_bits=8, type="int", strategy="token", dynamic=True), moe, cfg)
+
+    return create, cfg, moe, runtime
+
+
+@pytest.mark.parametrize("change", ["native", "disabled", "capacity", "topology"])
+def test_decode_vote_before_native_init(decode_target, monkeypatch, change):
+    create, cfg, moe, runtime = decode_target
+    if change == "native":
+        monkeypatch.setenv("HCU_DSV41_HUMMING", "native")
+    elif change == "disabled":
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    elif change == "capacity":
+        moe.max_num_tokens = cfg.scheduler_config.max_num_batched_tokens = 128
+    else:
+        cfg.parallel_config.enable_dbo = True
+
+    def gather(votes, local, *, group):
+        votes[:] = [(("auto", "deepep_low_latency", 256), None)] * 7 + [local]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with pytest.raises(RuntimeError, match="differs across EP ranks|EP rank 7: .*DBO"):
+        create()
+    runtime.get_ops.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["auto", "humming"])
+@pytest.mark.parametrize("failure", ["package", "symbol", "abi", "pack", "ipc"])
+def test_decode_recovery_boundary(decode_target, monkeypatch, mode, failure):
+    from hcu_vllm_das import hy4_expert_gather
+    from hcu_vllm_das.moe import dsv41_humming_decode as decode
+    from vllm.model_executor.layers.fused_moe import modular_kernel as mk
+
+    create, _, _, runtime = decode_target
+    monkeypatch.setenv("HCU_DSV41_HUMMING", mode)
+    method = create()
+    # Exercise the real CT -> HIPC transition with small CPU parameters.
+    layer = torch.nn.Module()
+    layer.apply_router_weight_on_input = False
+    layer._expert_routing_tables = Mock()
+    method.create_weights(layer, 1, 512, 256, torch.bfloat16, weight_loader=lambda: None)
+    for param in layer.parameters():
+        param.fill_(1)
+    original = {name: param.clone() for name, param in layer.named_parameters()}
+    ops = runtime.get_ops.return_value
+    ops.pack.side_effect = lambda t: t
+    ops.view_n32.side_effect = lambda t: t.view(
+        t.size(0), t.size(2) // 32, t.size(1) // 32, 4, 32, 8)
+
+    def pack(weight):
+        weight.zero_()
+        if failure == "pack":
+            raise RuntimeError("pack")
+        return weight
+
+    probe = Mock(return_value=(object(), object(), pack, Mock()))
+    if failure in ("package", "symbol", "abi"):
+        probe.side_effect = TypeError(failure) if failure == "abi" else ImportError(failure)
+    monkeypatch.setattr(decode, "_provider", probe)
+    ipc = Mock(side_effect=RuntimeError("ipc"))
+    monkeypatch.setattr(w4, "_humming_plan", ipc)
+    monkeypatch.setattr(runtime, "make_prepare", Mock())
+    monkeypatch.setattr(runtime, "make_experts", Mock())
+    monkeypatch.setattr(hy4_expert_gather, "configure", Mock())
+    monkeypatch.setattr(mk, "FusedMoEKernel", Mock())
+    if mode == "humming" or failure == "ipc":
+        with pytest.raises(RuntimeError, match=failure):
+            method.process_weights_after_loading(layer)
+        assert method._failed
+        runtime.get_ops.assert_not_called()
+        assert method._packed.state == "loaded"
+        assert all(torch.equal(getattr(layer, k), t) for k, t in original.items())
+    else:
+        method.process_weights_after_loading(layer)
+        assert method._decode_mode == "native" and method.moe_kernel is not None
+        runtime.get_ops.assert_called_once()
+        runtime.validate_ops.assert_called_once()
+        assert method._packed.state == "ready" and ops.pack.call_count == 2
+        from hcu_vllm_das.quantization.ct_w4a8_weights import convert_ct_int4_to_hipc_bytes_
+        for name in ("w13_weight_packed", "w2_weight_packed"):
+            assert torch.equal(getattr(layer, name), convert_ct_int4_to_hipc_bytes_(original[name]))
+        assert all(torch.all(scale == 1 / 16) for scale in method._packed.scales)
+    assert ipc.call_count == int(failure == "ipc")

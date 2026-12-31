@@ -8,17 +8,18 @@ from vllm.model_executor.utils import set_weight_attrs
 from .ct_w4a8_weights import PackedCTWeights
 
 
-def _use_humming_decode(config, moe):
+def _decode_mode(config, moe):
     enabled = (getattr(config, "additional_config", None) or {}).get(
         "hcu_dsv41_humming_decode", False)
     if type(enabled) is not bool:
         raise ValueError("hcu_dsv41_humming_decode must be a boolean")
     if not enabled or moe.num_experts == 128:
-        return False
+        return "native"
     from ..dsv41 import humming_backend
 
-    if humming_backend.mode("MEGAMOE") == "native":
-        return False
+    mode = humming_backend.mode("MEGAMOE")
+    if mode == "native":
+        return mode
     p = config.parallel_config
     if p.expert_placement_strategy != "linear" or p.enable_dbo:
         raise ValueError("Humming Decode requires linear expert placement and DBO disabled")
@@ -27,30 +28,69 @@ def _use_humming_decode(config, moe):
             or (parallel.tp_size, parallel.pcp_size, parallel.dp_size, parallel.ep_size,
                 moe.num_experts) != (1, 1, 8, 8, 384)):
         raise ValueError("Humming Decode requires TP1 PCP1 DP8 EP8 and 384 experts")
-    return True
+    return mode
+
+
+def _agree_decode_config(ep, check):
+    """Every target rank reports local validation failures before branching."""
+    if ep is None:
+        return check()
+    try:
+        vote = (check(), None)
+    except Exception as exc:
+        vote = (None, f"{type(exc).__name__}: {exc}")
+    votes = [None] * ep.world_size
+    with torch.inference_mode(False):
+        torch.distributed.all_gather_object(votes, vote, group=ep.cpu_group)
+    for rank, (_, error) in enumerate(votes):
+        if error:
+            raise RuntimeError(f"W4A8 Decode validation failed on EP rank {rank}: {error}")
+    if any(value != votes[0][0] for value, _ in votes):
+        raise RuntimeError(f"W4A8 Decode mode, backend, capacity or state differs across EP ranks: {votes}")
+    return votes[0][0]
 
 
 class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
     def __init__(self, weight, activation, moe, config):
         super().__init__(moe)
-        from .ct_w4a8 import _schema
+        # Membership must not depend on the local opt-in or environment.
+        # DSpark draft experts do not participate in target initialization.
+        self._decode_ep = None
+        if moe.num_experts != 128 and torch.distributed.is_initialized():
+            from vllm.distributed import get_ep_group
+
+            ep = get_ep_group()
+            if ep.world_size == 8:
+                self._decode_ep = ep
+        self._config = config
+        self._packed = None
+        self._failed = False
+        self._decode_mode, self._backend, self._capacity = _agree_decode_config(
+            self._decode_ep, lambda: self._validate_config(weight, activation))
+        if self._decode_mode == "native":
+            self._init_native()
+
+    def _validate_config(self, weight, activation):
+        moe, config = self.moe, self._config
+        from .ct_w4a8 import _schema, validate_topology
         if not _schema(weight,activation):
             raise ValueError('HCU CT W4A8 requires symmetric static channel INT4 and dynamic token INT8')
         if moe.moe_backend!='deep_gemm' or moe.has_bias or moe.in_dtype!=torch.bfloat16 or not moe.is_act_and_mul or getattr(moe.activation,'value',moe.activation)!='silu':
             raise ValueError('HCU CT W4A8 requires BF16 gated SiLU, DeepGEMM and no expert bias')
         if moe.swiglu_alpha not in (None,1.0) or moe.swiglu_beta not in (None,0.0):
             raise ValueError('HCU CT W4A8 requires standard SwiGLU alpha/beta')
-        self._config=config
-        self._backend=moe.moe_parallel_config.all2all_backend
-        self._capacity=moe.max_num_tokens
-        self._packed=None
-        self._failed=False
-        self._humming_decode = _use_humming_decode(config, moe)
-        if self._humming_decode:
-            return
-        from hcu_vllm_das.moe.ct_w4a8_runtime import get_ops, validate_ops
-        self._ops=get_ops()
-        validate_ops(self._ops,self._backend,moe.swiglu_limit)
+        validate_topology(config, moe)
+        return _decode_mode(config, moe), moe.moe_parallel_config.all2all_backend, moe.max_num_tokens
+
+    def _init_native(self):
+        def load_ops():
+            from ..moe.ct_w4a8_runtime import get_ops, validate_ops
+
+            self._ops = get_ops()
+            validate_ops(self._ops, self._backend, self.moe.swiglu_limit)
+
+        _agree_decode_config(self._decode_ep, load_ops)
+        self._decode_mode = "native"
 
     @property
     def supports_eplb(self):
@@ -86,22 +126,38 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
         from .ct_w4a8 import validate_topology
         from hcu_vllm_das.moe.ct_w4a8_runtime import make_prepare, make_experts
         import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-        if self._packed is None or self._failed: raise RuntimeError('CT W4A8 is uninitialized or failed; restart worker')
-        validate_topology(self._config,self.moe)
-        if self._backend!=self.moe.moe_parallel_config.all2all_backend or self._capacity!=self.moe.max_num_tokens:
-            raise RuntimeError('CT W4A8 backend/capacity changed after construction')
-        if self._humming_decode:
-            if self._packed.state == "ready":
+
+        def validate_load():
+            if self._packed is None or self._failed:
+                raise RuntimeError("CT W4A8 is uninitialized or failed; restart worker")
+            validate_topology(self._config, self.moe)
+            if (self._backend != self.moe.moe_parallel_config.all2all_backend
+                    or self._capacity != self.moe.max_num_tokens):
+                raise RuntimeError("CT W4A8 backend/capacity changed after construction")
+            if self._decode_mode != "native":
+                moe = self.moe
+                if (self._decode_ep is None or layer.apply_router_weight_on_input
+                        or (moe.num_local_experts, moe.hidden_dim, moe.intermediate_size_per_partition,
+                            moe.experts_per_token) != (48, 5120, 2304, 6)):
+                    raise ValueError("Expected DP8 EP8 Flash target with 48 local experts and top-6")
+            if self._decode_mode != "native" and self._packed.state == "ready":
                 if self.moe_kernel is None or self._packed.signature() != self._packed._signature_ready:
                     raise RuntimeError("Humming Decode weights changed after packing")
+            return self._decode_mode, self._capacity, self._packed.state
+
+        _agree_decode_config(self._decode_ep, validate_load)
+        if self._decode_mode != "native":
+            if self._packed.state == "ready":
                 return
             from ..moe.dsv41_humming_decode import install
             try:
-                install(self, layer)
+                if install(self, layer):
+                    return
+                # All peers declined before any IPC or in-place CT conversion.
+                self._init_native()
             except BaseException:
                 self._failed = True
                 raise
-            return
         if self._packed.state=='ready':
             self._packed.pack(self._ops.pack,self._ops.view_n32 if self._backend=='deepep_low_latency' else None)
             if self.moe_kernel is None: raise RuntimeError('CT W4A8 has packed weights but no ready kernel')
