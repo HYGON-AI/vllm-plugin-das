@@ -10,6 +10,8 @@ import importlib
 import pytest
 import torch
 
+NATIVE_RECURRENT_MODULE = "vllm.models.kimi_k3.amd.ops.third_party.kda.fused_recurrent"
+
 
 @pytest.fixture(autouse=True)
 def bounded_cpu_oracle_threads():
@@ -113,9 +115,7 @@ def cpu_oracle(kwargs, initial_state):
 def test_tuned_kda_matches_native_and_oracle(lengths, padded, lower_bound):
     if not torch.cuda.is_available():
         pytest.skip("HCU is required")
-    native = importlib.import_module(
-        "vllm.models.kimi_k3.amd.ops.third_party.kda.fused_recurrent"
-    ).fused_recurrent_kda
+    native = importlib.import_module(NATIVE_RECURRENT_MODULE).fused_recurrent_kda
     candidate = pytest.importorskip("boltops.fla.kda").fused_recurrent_kda
     kw, initial = make_case(lengths, padded=padded, lower_bound=lower_bound)
     expected_out, expected_state = cpu_oracle(kw, initial)

@@ -13,13 +13,14 @@ from vllm.logger import init_logger
 from vllm_hcu.platforms import envs as henvs
 
 from ._common import (
+    DEEPSEEK_V4_ROCM_MODULE,
     PatchCompatibilityError,
     load_exact_module,
     require_callable,
     require_exact_signature,
 )
 
-TARGET_MODULE = "vllm.models.deepseek_v4.amd.rocm"
+TARGET_MODULE = DEEPSEEK_V4_ROCM_MODULE
 PATCH_ID = "worker.core_fix.deepseek_v4.inverse_rope_suffix"
 TARGET_SYMBOL = f"{TARGET_MODULE}.rocm_inv_rope_einsum"
 _MARKER = "_vllm_hcu_inverse_rope_suffix_applied"

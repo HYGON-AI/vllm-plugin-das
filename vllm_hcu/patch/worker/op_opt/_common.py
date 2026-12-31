@@ -10,6 +10,10 @@ from collections.abc import Callable, Sequence
 from types import ModuleType
 from typing import Any
 
+KIMI_K3_KDA_METADATA_MODULE = "vllm.models.kimi_k3.amd.kda_metadata"
+KIMI_K3_KDA_MODULE = "vllm.models.kimi_k3.amd.kda"
+KIMI_K3_LINEAR_MODULE = "vllm.models.kimi_k3.amd.linear"
+
 
 class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""

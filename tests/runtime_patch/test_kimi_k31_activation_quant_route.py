@@ -38,7 +38,8 @@ def _installed_kda_forward():
     # Exercise the actual installed native forward as the independent teacher,
     # without importing a GPU model or allocating its weights.
     import vllm
-    path = Path(vllm.__file__).parent / "models/kimi_k3/amd/kda.py"
+    relative = patch.TARGET_MODULE.removeprefix("vllm.").replace(".", "/")
+    path = (Path(vllm.__file__).parent / relative).with_suffix(".py")
     module = ast.parse(path.read_text())
     cls = next(n for n in module.body if isinstance(n, ast.ClassDef)
                and n.name == "KimiK3DeltaAttention")

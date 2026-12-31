@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU contracts; native vLLM loaders, no accelerator/kernel initialization."""
 import inspect
+from importlib import import_module
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -357,7 +358,7 @@ def test_mixed_projection_is_not_used_by_preload_bf16_warmup(monkeypatch):
 
 
 def test_mixed_and_fused_branches_compose_with_installed_kimi_model_loader():
-    from vllm.models.kimi_k3.amd.linear import KimiLinearModel
+    KimiLinearModel = import_module(patch.TARGET_MODULE).KimiLinearModel
     target = _target(native_load=KimiLinearModel.load_weights)
     cfg = config()
     for rank in range(16):

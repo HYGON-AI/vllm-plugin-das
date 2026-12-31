@@ -51,6 +51,7 @@ from vllm_hcu.models.qwen4_exp.engram import cpu_offload_enabled
 logger = init_logger(__name__)
 
 from ._common import (
+    QWEN4_EXP_PLE_LAYER_MODULE,
     PatchCompatibilityError,
     require_callable,
     require_class,
@@ -65,8 +66,8 @@ def tensor_model_parallel_all_reduce(tensor):
     return reduce(tensor)
 
 
-TARGET_MODULE = "vllm.models.qwen4_exp.amd.ple_layer"
-REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.amd.ple_layer"
+TARGET_MODULE = QWEN4_EXP_PLE_LAYER_MODULE
+REPLACEMENT_MODULE = "vllm_hcu.models.qwen4_exp.ple_layer"
 PATCH_ID = "worker.core_fix.qwen4_exp.ple_int8"
 TARGETS = (
     f"{TARGET_MODULE}.PLEVocabParallelEmbedding",

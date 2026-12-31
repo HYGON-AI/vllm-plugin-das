@@ -15,6 +15,7 @@ import pytest
 import torch
 import vllm
 
+from tests.fixtures.vllm_source import DEEPSEEK_V4_MODEL_MODULE
 from tests.runtime_patch.test_glm52_pcp_manager import _make_batch, _make_managers
 from tests.runtime_patch.test_glm52_pcp_runner import _config, pcp_runner_module
 from vllm_hcu.v1 import pcp_manager
@@ -40,9 +41,11 @@ def _native_target():
         "islice": islice,
         "get_pp_group": lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     }
-    forward = _native_method("models/deepseek_v4/amd/model.py",
+    relative = DEEPSEEK_V4_MODEL_MODULE.removeprefix("vllm.").replace(".", "/")
+    model_path = Path(relative).with_suffix(".py")
+    forward = _native_method(model_path,
                              "DeepseekV4Model", "forward", namespace)
-    getter = _native_method("models/deepseek_v4/amd/model.py",
+    getter = _native_method(model_path,
                             "DeepseekV4ForCausalLM", "get_mtp_target_hidden_states",
                             namespace)
 

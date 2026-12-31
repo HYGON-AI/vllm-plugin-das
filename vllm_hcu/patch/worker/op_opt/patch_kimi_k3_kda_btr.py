@@ -88,6 +88,7 @@ from types import ModuleType
 from typing import Any
 
 from ._common import (
+    KIMI_K3_KDA_METADATA_MODULE,
     PatchCompatibilityError,
     already_applied,
     load_exact_module,
@@ -111,7 +112,7 @@ except Exception:  # pragma: no cover - memo patch absent in foreign trees
     _gdn_table_memo = None
 
 UTILS_MODULE = "vllm.v1.worker.gpu.attn_utils"
-KDA_MODULE = "vllm.models.kimi_k3.amd.kda_metadata"
+KDA_MODULE = KIMI_K3_KDA_METADATA_MODULE
 BUILDER_NAME = "KimiK3ROCmKDAMetadataBuilder"
 PATCH_ID = "worker.op_opt.kimi_k3.kda_decode_block_table_reuse"
 TARGET_MODULE = UTILS_MODULE

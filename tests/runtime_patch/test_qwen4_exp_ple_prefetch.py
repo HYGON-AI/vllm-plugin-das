@@ -603,7 +603,7 @@ def _ngram(name: str, calls: list[str]):
 
 
 def _target_model_method(name: str) -> ast.FunctionDef:
-    source = TARGET_VLLM_ROOT / "vllm/models/qwen4_exp/amd/model.py"
+    source = (TARGET_VLLM_ROOT / model_patch.TARGET_MODULE.replace(".", "/")).with_suffix(".py")
     tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
     model_class = next(
         node

@@ -5,12 +5,12 @@ import os
 from functools import wraps
 import torch
 from types import ModuleType
-from ._common import load_exact_module
+from ._common import KIMI_K3_KDA_MODULE, load_exact_module
 from vllm_hcu.model_executor.layers.kimi_k3_prefill import (
     PREFILL_LENGTHS, cpu_lengths, enabled, kernel_policy,
 )
 
-TARGET_MODULE = "vllm.models.kimi_k3.amd.kda"
+TARGET_MODULE = KIMI_K3_KDA_MODULE
 PATCH_ID = "worker.op_opt.kimi_k3.kda_reference_conv"
 TARGETS = (f"{TARGET_MODULE}.causal_conv1d_fn", f"{TARGET_MODULE}.causal_conv1d_update",
            f"{TARGET_MODULE}.chunk_kda_with_fused_gate",

@@ -9,7 +9,10 @@ from pathlib import Path
 import pytest
 import torch
 
-from tests.kernels.test_kimi_k31_recurrent_candidate import make_case
+from tests.kernels.test_kimi_k31_recurrent_candidate import (
+    NATIVE_RECURRENT_MODULE,
+    make_case,
+)
 from tests.kernels.test_kimi_k31_decode_metadata import cpu_inputs, gpu_builder, _BUFFERS
 
 
@@ -36,8 +39,7 @@ def test_kda_256_steps_preserve_outputs_states_and_untouched_slots(
         lengths, padded, persistent, graph_mode, tmp_path):
     if not torch.cuda.is_available():
         pytest.skip('requires one free HCU')
-    native = importlib.import_module(
-        'vllm.models.kimi_k3.amd.ops.third_party.kda.fused_recurrent').fused_recurrent_kda
+    native = importlib.import_module(NATIVE_RECURRENT_MODULE).fused_recurrent_kda
     tuned = importlib.import_module('boltops.fla.kda').fused_recurrent_kda
     kw, initial = make_case(lengths, padded=padded)
     if persistent:
