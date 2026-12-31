@@ -2,8 +2,8 @@
 """Private registered host storage for native V41 PCP1 target Engram.
 
 Keep native TP/Engram-DP sharding, hash gather, local token/head restoration,
-checkpoint loading and gate forward. Only allocation and eager stream policy
-are owned; no PCP coordinate is introduced into this DP path.
+checkpoint loading and gate forward. Own allocation and stream selection
+without adding a PCP coordinate to this DP path.
 """
 from __future__ import annotations
 
@@ -19,6 +19,16 @@ from .v41_engram_int4 import PrivateEngramEmbedding
 logger = init_logger(__name__)
 
 
+def _int4_decode_graph(cfg):
+    quant = getattr(cfg, 'quant_config', None)
+    if getattr(quant, 'engram_embed_int4', False) is not True or cfg.model_config.enforce_eager:
+        return False
+    mode = cfg.compilation_config.cudagraph_mode
+    return (cfg.parallel_config.tensor_parallel_size == 1
+            and cfg.engram_config is not None and cfg.engram_config.embedding_across_dp
+            and mode is not None and mode.has_full_cudagraphs())
+
+
 def validate_host_config(cfg):
     p, settings = cfg.parallel_config, cfg.engram_config
     if settings is None or not settings.cpu_offload or settings.dp_shared_memory or settings.use_thp:
@@ -26,8 +36,11 @@ def validate_host_config(cfg):
     if (p.prefill_context_parallel_size != 1 or p.decode_context_parallel_size != 1
             or p.pipeline_parallel_size != 1):
         raise ValueError('HCU target Engram host route requires PCP1/DCP1/PP1')
-    if not cfg.use_v2_model_runner or not cfg.model_config.enforce_eager:
-        raise ValueError('HCU target Engram host route requires eager MRV2; Graph not validated')
+    if not cfg.use_v2_model_runner:
+        raise ValueError('HCU target Engram host route requires MRV2')
+    if not cfg.model_config.enforce_eager and not _int4_decode_graph(cfg):
+        raise ValueError('HCU target Engram host graphs require INT4, TP1, '
+                         'embedding_across_dp and full decode graphs')
     if cfg.lora_config is not None or p.enable_eplb or p.enable_elastic_ep or p.enable_dbo:
         raise ValueError('HCU target Engram host route does not support LoRA/EPLB/ElasticEP/DBO')
 
@@ -75,8 +88,8 @@ class HcuV41HostEngram(native.Engram):
     _create_embedding = _factory()
 
     def _init_staging(self, max_tokens, head_dim):
-        # Eager target DP metadata drives native gather/restore. Keep lookup on
-        # the calling stream; native asynchronous prefetch is not required.
+        # Reuse one staging address across replays. Lookup and the native DP
+        # gather run on the caller's stream, including during graph capture.
         self.staged_rows = torch.empty(max_tokens * self.embed_tokens.dp_size,
             self.embed_tokens.part_n_hash_cols, head_dim, dtype=torch.bfloat16)
         self._prefetch_stream = self._prefetch_done = None
