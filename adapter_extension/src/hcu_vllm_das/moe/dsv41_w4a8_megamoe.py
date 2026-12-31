@@ -22,7 +22,7 @@ from triton.language.extra import libdevice
 
 from ..dsv41 import humming_backend as humming
 from ..dsv41.profile_worker import local_token_bound
-from ..quantization.ct_w4a8_weights import PackedCTParameters, convert_ct_int4_to_hipc_bytes_
+from ..quantization.ct_w4a8_weights import PackedCTWeights, convert_ct_int4_to_hipc_bytes_
 from .dsv41_megamoe import (
     DSV41MegaMoEMethodMixin, MegaExperts, MegaKernel, MegaPrepare, _layer_buffer,
 )
@@ -310,7 +310,7 @@ def _prepare_humming(ep, provider, layer, selection, *, decode=False):
     return plan, l1, l2
 
 
-class _MegaMoEPackedParameters(PackedCTParameters):
+class _MegaMoEPackedParameters(PackedCTWeights):
     """Track successful native loads into the local physical expert slots."""
 
     _projections = {"w1": "gate", "w3": "up", "w2": "down"}
@@ -356,6 +356,14 @@ class _MegaMoEPackedParameters(PackedCTParameters):
                 f"projection {self._projections[shard]}, missing {field} "
                 f"({len(self._missing)} missing shards in this layer)"
             )
+
+
+def validate_weight_shapes(layer, hidden, intermediate, *, num_experts=None):
+    for stem, shape in (("w13", (intermediate, hidden)), ("w2", (hidden, intermediate))):
+        meta = getattr(layer, f"{stem}_weight_shape")
+        count = num_experts if num_experts is not None else meta.size(0)
+        if not torch.equal(meta, meta.new_tensor(shape).expand(count, 2)):
+            raise ValueError(f"Unexpected DSV4.1 checkpoint expert weight_shape for {stem}")
 
 
 class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8Int8MoEMethod):
@@ -487,9 +495,7 @@ class HcuDSV41W4A8MegaMoEMethod(DSV41MegaMoEMethodMixin, CompressedTensorsW4A8In
         if ep.world_size != self.moe.ep_size:
             raise ValueError("MegaMoE EP group differs from expert placement")
         h, i = self.moe.hidden_dim, self.moe.intermediate_size_per_partition
-        for meta, shape in ((layer.w13_weight_shape, (i, h)), (layer.w2_weight_shape, (h, i))):
-            if not torch.equal(meta, meta.new_tensor(shape).expand_as(meta)):
-                raise ValueError("Unexpected DSV4.1 checkpoint expert weight_shape")
+        validate_weight_shapes(layer, h, i)
 
     @torch.inference_mode()
     def _process_weights(self, layer):

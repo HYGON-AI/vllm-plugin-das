@@ -473,6 +473,7 @@ def decode_target(worker, monkeypatch):
 
     _, _, ep = worker
     monkeypatch.setattr(dist, "get_ep_group", lambda: ep)
+    monkeypatch.setattr(dist, "get_dp_group", lambda: ep)
     monkeypatch.setattr(decode, "get_ep_group", lambda: ep)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.delenv("HUMMING_DSV41_C5_REPLICAS", raising=False)
@@ -501,7 +502,7 @@ def decode_target(worker, monkeypatch):
 
 
 @pytest.mark.parametrize("change", ["native", "disabled", "capacity", "topology"])
-def test_decode_vote_before_native_init(decode_target, monkeypatch, change):
+def test_decode_vote_before_backend_dispatch(decode_target, monkeypatch, change):
     create, cfg, moe, runtime = decode_target
     if change == "native":
         monkeypatch.setenv("HCU_DSV41_HUMMING", "native")
@@ -518,7 +519,45 @@ def test_decode_vote_before_native_init(decode_target, monkeypatch, change):
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     with pytest.raises(RuntimeError, match="differs across EP ranks|EP rank 7: .*DBO"):
         create()
-    runtime.get_ops.assert_not_called()
+    # Native symbol lookup is local and part of the same validation vote.
+    assert runtime.get_ops.call_count == int(change in ("native", "disabled"))
+    runtime.get_ops.return_value.pack.assert_not_called()
+
+
+def _decode_checkpoint(method, *, static=False, omit=None):
+    from types import MethodType
+    from hcu_vllm_das import static_eplb_runtime as eplb
+    from test_ct_w4a8_static_eplb import make_experts
+
+    layer, _ = make_experts(rank=1)
+    layer.layer_name = "model.layers.7.ffn.experts"
+    layer.moe_config.num_logical_experts = 6
+    layer.quant_method = method
+    layer.apply_router_weight_on_input = False
+    layer._expert_routing_tables = Mock()
+    method.create_weights(layer, 3, 512, 256, torch.bfloat16, weight_loader=layer.weight_loader)
+    for param in layer.parameters():
+        param.fill_(23)  # Missing writes must be caught even with finite storage.
+    if static:
+        layer._hcu_static_eplb_row = [0, 1, 5, 3, 4, 2]
+        for name, param in layer.named_parameters():
+            loader = eplb._loader_function(param.weight_loader, layer, name)
+            param.weight_loader = MethodType(eplb._static_loader(loader), layer)
+
+    for expert in range(6):
+        for shard, stem, n, k in (("w1", "w13", 256, 512), ("w3", "w13", 256, 512),
+                                  ("w2", "w2", 512, 256)):
+            for field, data in (
+                ("weight_shape", torch.tensor([n, k])),
+                ("weight_packed", torch.full((n, k // 8), expert, dtype=torch.int32)),
+                ("weight_scale", torch.full((n, 1), float(expert + 1))),
+            ):
+                if omit == (expert, shard, field):
+                    continue
+                name = f"{stem}_{field}"
+                param = getattr(layer, name)
+                param.weight_loader(param, data, name, shard_id=shard, expert_id=expert)
+    return layer
 
 
 @pytest.mark.parametrize("mode", ["auto", "humming"])
@@ -531,13 +570,8 @@ def test_decode_recovery_boundary(decode_target, monkeypatch, mode, failure):
     create, _, _, runtime = decode_target
     monkeypatch.setenv("HCU_DSV41_HUMMING", mode)
     method = create()
-    # Exercise the real CT -> HIPC transition with small CPU parameters.
-    layer = torch.nn.Module()
-    layer.apply_router_weight_on_input = False
-    layer._expert_routing_tables = Mock()
-    method.create_weights(layer, 1, 512, 256, torch.bfloat16, weight_loader=lambda: None)
-    for param in layer.parameters():
-        param.fill_(1)
+    layer = _decode_checkpoint(method, static=True)
+    assert layer.w13_weight_scale[2, 256, 0].item() == 3
     original = {name: param.clone() for name, param in layer.named_parameters()}
     ops = runtime.get_ops.return_value
     ops.pack.side_effect = lambda t: t
@@ -576,5 +610,95 @@ def test_decode_recovery_boundary(decode_target, monkeypatch, mode, failure):
         from hcu_vllm_das.quantization.ct_w4a8_weights import convert_ct_int4_to_hipc_bytes_
         for name in ("w13_weight_packed", "w2_weight_packed"):
             assert torch.equal(getattr(layer, name), convert_ct_int4_to_hipc_bytes_(original[name]))
-        assert all(torch.all(scale == 1 / 16) for scale in method._packed.scales)
+        for scale, name in zip(method._packed.scales, ("w13_weight_scale", "w2_weight_scale")):
+            assert torch.equal(scale, original[name] / 16)
     assert ipc.call_count == int(failure == "ipc")
+
+
+@pytest.mark.parametrize("static", [False, True])
+@pytest.mark.parametrize("shard", ["w1", "w2", "w3"])
+@pytest.mark.parametrize("field", ["weight_packed", "weight_scale"])
+def test_decode_missing_shard_before_ipc(decode_target, monkeypatch, static, shard, field):
+    from hcu_vllm_das.moe import dsv41_humming_decode as decode
+
+    create, _, _, runtime = decode_target
+    method = create()
+    layer = _decode_checkpoint(method, static=static, omit=(2 if static else 5, shard, field))
+    monkeypatch.setattr(decode, "install", Mock())
+    with pytest.raises(RuntimeError, match=f"local expert 2, .*missing {field}"):
+        method.process_weights_after_loading(layer)
+    decode.install.assert_not_called()
+    runtime.get_ops.assert_not_called()
+
+
+@pytest.mark.parametrize("stem", ["w13", "w2"])
+def test_decode_bad_shape_before_ipc(decode_target, monkeypatch, stem):
+    from hcu_vllm_das.moe import dsv41_humming_decode as decode
+
+    create, _, _, runtime = decode_target
+    method = create()
+    layer = _decode_checkpoint(method, static=True)
+    getattr(layer, f"{stem}_weight_shape")[2] = torch.tensor([1, 2])
+    monkeypatch.setattr(decode, "install", Mock())
+    with pytest.raises(RuntimeError, match=f"weight_shape for {stem}"):
+        method.process_weights_after_loading(layer)
+    decode.install.assert_not_called()
+    runtime.get_ops.assert_not_called()
+
+
+@pytest.mark.parametrize("backend,uva,prefetch,reject", [
+    ("auto", set(), None, True),
+    ("auto", {"experts"}, None, True),
+    ("auto", {"expert", "w2_weight", "shared_experts"}, None, False),
+    ("auto", {"ffn.experts.routed_experts.w13_weight_scale"}, None, True),
+    ("auto", None, set(), True),
+    ("auto", None, {"routed_experts.w2_weight_packed"}, True),
+    ("auto", {"experts"}, {"attn"}, False),
+    ("prefetch", {"experts"}, {"ffn.gate"}, False),
+    ("uva", {"attn"}, {"experts"}, False),
+    ("uva", {"experts"}, {"attn"}, True),
+])
+def test_decode_effective_offload(decode_target, backend, uva, prefetch, reject):
+    create, cfg, _, runtime = decode_target
+    cfg.offload_config = NS(
+        offload_backend=backend,
+        uva=NS(cpu_offload_gb=8 if uva is not None else 0, cpu_offload_params=uva),
+        prefetch=NS(offload_group_size=4 if prefetch is not None else 0,
+                    offload_num_in_group=1, offload_params=prefetch))
+    if reject:
+        with pytest.raises(RuntimeError, match="resident expert"):
+            create()
+    else:
+        assert create()._decode_mode == "auto"
+    runtime.get_ops.assert_not_called()
+
+
+def test_decode_prefetch_partial_group(decode_target):
+    create, cfg, _, _ = decode_target
+    cfg.model_config = NS(hf_text_config=NS(num_hidden_layers=6))
+    cfg.offload_config = NS(prefetch=NS(offload_group_size=8, offload_num_in_group=2))
+    assert create()._decode_mode == "auto"
+    cfg.model_config.hf_text_config.num_hidden_layers = 7
+    with pytest.raises(RuntimeError, match="resident expert"):
+        create()
+
+
+@pytest.mark.parametrize("experts,dp,expected", [(128, 8, 0), (256, 8, 0), (384, 1, 0), (384, 8, 2)])
+def test_decode_disabled_collectives(decode_target, monkeypatch, experts, dp, expected):
+    import vllm.distributed as dist
+
+    create, cfg, moe, runtime = decode_target
+    monkeypatch.setattr(dist, "get_dp_group", lambda: NS(world_size=dp))
+    cfg.model_config = NS(enforce_eager=True)
+    cfg.parallel_config.data_parallel_size = moe.moe_parallel_config.dp_size = dp
+    cfg.parallel_config.prefill_context_parallel_size = moe.moe_parallel_config.pcp_size = 8 // dp
+    cfg.additional_config.clear()
+    moe.num_experts, moe.num_local_experts = experts, experts // 8
+    gather = Mock(wraps=torch.distributed.all_gather_object)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    method = create()
+    method._packed = NS(state="loaded")
+    monkeypatch.setattr(runtime, "make_prepare", Mock(side_effect=RuntimeError("native prepare")))
+    with pytest.raises(RuntimeError, match="native prepare"):
+        method.process_weights_after_loading(NS(_expert_routing_tables=Mock()))
+    assert gather.call_count == expected

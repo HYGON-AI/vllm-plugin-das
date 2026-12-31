@@ -8,6 +8,34 @@ from vllm.model_executor.utils import set_weight_attrs
 from .ct_w4a8_weights import PackedCTWeights
 
 
+def _offloads_experts(config):
+    """Mirror Core's backend precedence and layer-relative segment filters."""
+    offload = getattr(config, "offload_config", None)
+    backend = getattr(offload, "offload_backend", "auto")
+    prefetch = getattr(offload, "prefetch", None)
+    group = getattr(prefetch, "offload_group_size", 0)
+    if backend == "prefetch" or (backend == "auto" and group):
+        # TP1 PP1, one routed FFN per layer. The first selected layer is
+        # group_size - num_in_group, including a partial last group.
+        first = group - getattr(prefetch, "offload_num_in_group", 1)
+        model = getattr(config, "model_config", None)
+        hf = getattr(model, "hf_text_config", None) or getattr(model, "hf_config", None)
+        if not group or first >= getattr(hf, "num_hidden_layers", group):
+            return False
+        filters = getattr(prefetch, "offload_params", None)
+    else:
+        uva = getattr(offload, "uva", None)
+        if not getattr(uva, "cpu_offload_gb", 0):
+            return False
+        filters = getattr(uva, "cpu_offload_params", None)
+    # make_layers passes the decoder layer to wrap_modules without a prefix.
+    # Only packed data and scales are kept alive by DecodeExperts.
+    return not filters or any(
+        f".{part}." in f".ffn.experts.routed_experts.{stem}_{field}."
+        for part in filters for stem in ("w13", "w2") for field in ("weight_packed", "weight_scale")
+    )
+
+
 def _decode_mode(config, moe):
     enabled = (getattr(config, "additional_config", None) or {}).get(
         "hcu_dsv41_humming_decode", False)
@@ -28,6 +56,9 @@ def _decode_mode(config, moe):
             or (parallel.tp_size, parallel.pcp_size, parallel.dp_size, parallel.ep_size,
                 moe.num_experts) != (1, 1, 8, 8, 384)):
         raise ValueError("Humming Decode requires TP1 PCP1 DP8 EP8 and 384 experts")
+    if _offloads_experts(config):
+        raise ValueError("Humming Decode requires resident expert weights and scales; "
+                         "exclude routed experts from CPU offload")
     return mode
 
 
@@ -54,21 +85,19 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
     def __init__(self, weight, activation, moe, config):
         super().__init__(moe)
         # Membership must not depend on the local opt-in or environment.
-        # DSpark draft experts do not participate in target initialization.
+        # Use the actual groups so a bad local backend or config still votes.
         self._decode_ep = None
-        if moe.num_experts != 128 and torch.distributed.is_initialized():
-            from vllm.distributed import get_ep_group
+        if moe.num_experts == 384 and torch.distributed.is_initialized():
+            from vllm.distributed import get_dp_group, get_ep_group
 
             ep = get_ep_group()
-            if ep.world_size == 8:
+            if ep.world_size == get_dp_group().world_size == 8:
                 self._decode_ep = ep
         self._config = config
         self._packed = None
         self._failed = False
         self._decode_mode, self._backend, self._capacity = _agree_decode_config(
             self._decode_ep, lambda: self._validate_config(weight, activation))
-        if self._decode_mode == "native":
-            self._init_native()
 
     def _validate_config(self, weight, activation):
         moe, config = self.moe, self._config
@@ -80,17 +109,19 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
         if moe.swiglu_alpha not in (None,1.0) or moe.swiglu_beta not in (None,0.0):
             raise ValueError('HCU CT W4A8 requires standard SwiGLU alpha/beta')
         validate_topology(config, moe)
-        return _decode_mode(config, moe), moe.moe_parallel_config.all2all_backend, moe.max_num_tokens
+        mode = _decode_mode(config, moe)
+        backend = moe.moe_parallel_config.all2all_backend
+        if mode == "native":
+            # Only probe local symbols here. No native communication or
+            # conversion runs until the configuration vote succeeds.
+            self._load_native_ops(backend)
+        return mode, backend, moe.max_num_tokens
 
-    def _init_native(self):
-        def load_ops():
-            from ..moe.ct_w4a8_runtime import get_ops, validate_ops
+    def _load_native_ops(self, backend):
+        from ..moe.ct_w4a8_runtime import get_ops, validate_ops
 
-            self._ops = get_ops()
-            validate_ops(self._ops, self._backend, self.moe.swiglu_limit)
-
-        _agree_decode_config(self._decode_ep, load_ops)
-        self._decode_mode = "native"
+        self._ops = get_ops()
+        validate_ops(self._ops, backend, self.moe.swiglu_limit)
 
     @property
     def supports_eplb(self):
@@ -111,7 +142,13 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
 
     def create_weights(self,layer,num_experts,hidden_size,intermediate_size_per_partition,params_dtype,**extra_weight_attrs):
         if self._packed is not None: raise RuntimeError('CT W4A8 parameters already created')
-        self._packed=PackedCTWeights(layer,num_experts,hidden_size,intermediate_size_per_partition,extra_weight_attrs.get('weight_loader'))
+        owner = PackedCTWeights
+        if self._decode_mode != "native":
+            from ..moe.dsv41_w4a8_megamoe import _MegaMoEPackedParameters
+
+            owner = _MegaMoEPackedParameters
+        self._packed = owner(layer, num_experts, hidden_size, intermediate_size_per_partition,
+                             extra_weight_attrs.get("weight_loader"))
         extras={k:v for k,v in extra_weight_attrs.items() if k not in ('weight_loader','is_transposed','quant_method')}
         for p in layer.parameters(recurse=False): set_weight_attrs(p,extras)
 
@@ -140,9 +177,15 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
                         or (moe.num_local_experts, moe.hidden_dim, moe.intermediate_size_per_partition,
                             moe.experts_per_token) != (48, 5120, 2304, 6)):
                     raise ValueError("Expected DP8 EP8 Flash target with 48 local experts and top-6")
-            if self._decode_mode != "native" and self._packed.state == "ready":
-                if self.moe_kernel is None or self._packed.signature() != self._packed._signature_ready:
-                    raise RuntimeError("Humming Decode weights changed after packing")
+                if self._packed.state == "ready":
+                    if self.moe_kernel is None or self._packed.signature() != self._packed._signature_ready:
+                        raise RuntimeError("Humming Decode weights changed after packing")
+                else:
+                    from ..moe.dsv41_w4a8_megamoe import validate_weight_shapes
+
+                    self._packed.require_complete(getattr(layer, "layer_name", "Humming Decode"))
+                    count, hidden, intermediate = self._packed.shape
+                    validate_weight_shapes(layer, hidden, intermediate, num_experts=count)
             return self._decode_mode, self._capacity, self._packed.state
 
         _agree_decode_config(self._decode_ep, validate_load)
@@ -154,7 +197,8 @@ class HcuCTW4A8MoEMethod(FusedMoEMethodBase):
                 if install(self, layer):
                     return
                 # All peers declined before any IPC or in-place CT conversion.
-                self._init_native()
+                _agree_decode_config(self._decode_ep, lambda: self._load_native_ops(self._backend))
+                self._decode_mode = "native"
             except BaseException:
                 self._failed = True
                 raise
