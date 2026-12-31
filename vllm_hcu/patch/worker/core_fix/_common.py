@@ -10,6 +10,9 @@ from collections.abc import Callable, Sequence
 from types import ModuleType
 from typing import Any
 
+DEEPSEEK_V4_MODEL_MODULE = "vllm.models.deepseek_v4.amd.model"
+DEEPSEEK_V4_ROCM_MODULE = "vllm.models.deepseek_v4.amd.rocm"
+
 
 class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""
