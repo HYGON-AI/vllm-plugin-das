@@ -19,11 +19,6 @@ _SPEC = {"gate_up": (4608, 5120, 35), "down": (5120, 2304, 34),
 _MIN_ROWS = {"gate_up": 1024, "down": 1024, "wo_b": 1024, "indexer": 2048}
 
 
-def _cold_prefill(pages):
-    return (pages is not None and pages.complete_prompts
-            and not pages.transport_only and not pages.has_cached_prefix)
-
-
 def eligible_batch(name, rows, pages):
     if name == "engram":
         # Only WKV is replaced. Lookup and cross-rank exchange stay native
@@ -33,7 +28,7 @@ def eligible_batch(name, rows, pages):
             or 769 <= rows <= 897 or 4032 <= rows <= 4112
         )
     # On gfx938 both auto and the tuned schedules lose to native in this band.
-    return (rows >= _MIN_ROWS[name] and _cold_prefill(pages)
+    return (rows >= _MIN_ROWS[name] and prefill_wqb.allow_prefill_projection(pages, rows)
             and not (name in ("wo_b", "gate_up") and 1536 < rows <= 1792))
 
 
@@ -79,7 +74,8 @@ class _Projection:
         # Before SwiGLU, x is the MLP input [M, hidden], not the INT8 operand.
         return (layer is self.layer and x.shape[1] == self.n and x.device == self.device
                 and not x.requires_grad and not torch.compiler.is_compiling()
-                and not torch.cuda.is_current_stream_capturing() and _cold_prefill(self.pages()))
+                and not torch.cuda.is_current_stream_capturing()
+                and prefill_wqb.allow_prefill_projection(self.pages(), x.shape[0]))
 
     def _run(self, layer, x, extra):
         if (torch.compiler.is_compiling() or layer is not self.layer

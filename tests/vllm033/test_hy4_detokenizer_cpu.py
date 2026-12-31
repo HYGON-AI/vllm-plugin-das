@@ -237,6 +237,25 @@ def test_extension_cannot_recover_from_published_policy_drift(monkeypatch, value
 @pytest.mark.parametrize('minimum', [0, 3])
 @pytest.mark.parametrize('include', [False, True])
 def test_target_033_real_constructor_and_stop_updates(prefix, stop, minimum, include):
+    cls = _target_constructor()
+    t = tokenizer()
+    request = SimpleNamespace(request_id='test', prompt_token_ids=t.encode(prefix * 100).ids,
+        sampling_params=SimpleNamespace(stop=stop, min_tokens=minimum,
+            include_stop_str_in_output=include, skip_special_tokens=True,
+            spaces_between_special_tokens=True))
+    baseline = cls(SimpleNamespace(_tokenizer=t), request)
+    install(SimpleNamespace(FastIncrementalDetokenizer=cls))
+    candidate = cls(SimpleNamespace(_tokenizer=t), request)
+    tokens = t.encode('hello 汉END world').ids
+    for i in range(0, len(tokens), 3):
+        batch = tokens[i:i + 3]
+        assert candidate.update(batch, False) == baseline.update(batch, False)
+        assert candidate.output_token_ids == baseline.output_token_ids
+        assert candidate.get_next_output_text(False, True) == baseline.get_next_output_text(False, True)
+    assert candidate.get_next_output_text(True, False) == baseline.get_next_output_text(True, False)
+
+
+def _target_constructor():
     """Execute the pinned Core class bodies, isolating imports, not their logic."""
     import ast
     import os
@@ -256,22 +275,128 @@ def test_target_033_real_constructor_and_stop_updates(prefix, stop, minimum, inc
     assert {n.name for n in nodes} == names
     nodes.insert(0, ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0))
     replay = ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[]))
-    namespace = dict(sys=sys, ABC=ABC, abstractmethod=abstractmethod, bisect_left=bisect_left,
+    namespace = dict(__name__="vllm.v1.engine.detokenizer", sys=sys, ABC=ABC,
+                     abstractmethod=abstractmethod, bisect_left=bisect_left,
                      tokenizers=tokenizers, INVALID_PREFIX_ERR_MSG='Invalid prefix encountered')
     exec(compile(replay, str(source), 'exec'), namespace)
-    cls = namespace['FastIncrementalDetokenizer']
-    t = tokenizer()
-    request = SimpleNamespace(request_id='test', prompt_token_ids=t.encode(prefix * 100).ids,
-        sampling_params=SimpleNamespace(stop=stop, min_tokens=minimum,
-            include_stop_str_in_output=include, skip_special_tokens=True,
-            spaces_between_special_tokens=True))
-    baseline = cls(SimpleNamespace(_tokenizer=t), request)
+    return namespace['FastIncrementalDetokenizer']
+
+
+def test_dsv41_real_constructor_keeps_request_and_output(monkeypatch):
+    from unittest.mock import Mock
+
+    import tokenizers
+
+    from hcu_vllm_das import hy4_detokenizer
+    cls = _target_constructor()
+    tk, req = _dsv41_case()
+    req.request_id = 'test'
+    req.sampling_params.min_tokens = 0
+    req.sampling_params.include_stop_str_in_output = False
+    ids = req.prompt_token_ids
+    baseline = cls(tk, req)
     install(SimpleNamespace(FastIncrementalDetokenizer=cls))
-    candidate = cls(SimpleNamespace(_tokenizer=t), request)
-    tokens = t.encode('hello 汉END world').ids
-    for i in range(0, len(tokens), 3):
-        batch = tokens[i:i + 3]
-        assert candidate.update(batch, False) == baseline.update(batch, False)
-        assert candidate.output_token_ids == baseline.output_token_ids
-        assert candidate.get_next_output_text(False, True) == baseline.get_next_output_text(False, True)
-    assert candidate.get_next_output_text(True, False) == baseline.get_next_output_text(True, False)
+    observed = []
+    native = tokenizers.decoders.DecodeStream
+    # The extension checks stream ownership. Observe its selected view without
+    # replacing the native stream or the Core constructor.
+    select = hy4_detokenizer._dsv41_priming_request
+    generic = Mock(wraps=hy4_detokenizer.choose_prompt_tail)
+    monkeypatch.setattr(hy4_detokenizer, "choose_prompt_tail", generic)
+
+    def observe(tokenizer, request):
+        view = select(tokenizer, request)
+        observed.append(len(view.prompt_token_ids))
+        return view
+
+    monkeypatch.setattr(hy4_detokenizer, "_dsv41_priming_request", observe)
+    result = cls(tk, req)
+    assert type(result.stream) is native
+    if tokenizers.__version__ == "0.23.3":
+        assert observed == [16]
+        generic.assert_not_called()
+    else:
+        # Core initializes the full stream before the existing ByteLevel fallback.
+        assert observed == []
+        generic.assert_called_once()
+        assert generic.call_args.args[1] is ids
+    assert ids is req.prompt_token_ids and len(ids) == 4096
+    output = tk._tokenizer.encode("a").ids
+    assert result.update(output, False) == baseline.update(output, False)
+    assert result.output_token_ids == baseline.output_token_ids == output
+    assert result.get_next_output_text(True, False) == baseline.get_next_output_text(True, False)
+
+
+def _dsv41_case():
+    class DSV41Tokenizer:
+        __module__ = "vllm.tokenizers.deepseek_v41"
+
+    tk = DSV41Tokenizer()
+    tk._tokenizer = tokenizer()
+    request = SimpleNamespace(
+        prompt_token_ids=tk._tokenizer.encode("abcd" * 1024).ids,
+        sampling_params=SimpleNamespace(max_tokens=1, skip_special_tokens=True, stop=None))
+    return tk, request
+
+
+@pytest.mark.parametrize("version", ["0.23.2", "0.23.3"])
+def test_native_dsv41_priming_version_gate(monkeypatch, version):
+    import tokenizers
+
+    class Detokenizer:
+        def __init__(self, tokenizer, request):
+            self.ids = request.prompt_token_ids
+            self.tokenizer = tokenizer._tokenizer
+            self.skip_special_tokens = True
+            self.stream = decoders.DecodeStream(ids=self.ids, skip_special_tokens=True)
+
+    monkeypatch.setattr(tokenizers, "__version__", version)
+    monkeypatch.setattr(Detokenizer.__init__, "__module__", "vllm.v1.engine.detokenizer")
+    tk, request = _dsv41_case()
+    ids = request.prompt_token_ids
+    original = Detokenizer(tk, request)
+    assert install(SimpleNamespace(FastIncrementalDetokenizer=Detokenizer))
+    result = Detokenizer(tk, request)
+    if version == "0.23.3":
+        assert result.ids == ids[-16:]
+    else:
+        assert result.ids is ids
+    assert request.prompt_token_ids is ids and len(ids) == 4096
+    for token in tk._tokenizer.encode("汉🙂!").ids:
+        expected = original.stream.step(original.tokenizer, token)
+        assert result.stream.step(result.tokenizer, token) == expected
+
+
+def test_dsv41_special_tokens_and_utf8_boundary():
+    from hcu_vllm_das.hy4_detokenizer import _dsv41_priming_request
+    tk, request = _dsv41_case()
+    t = tk._tokenizer
+    t.add_special_tokens(["<skip>"])
+    request.prompt_token_ids.extend([t.token_to_id("<skip>")] * 16)
+    short = _dsv41_priming_request(tk, request)
+    assert short.prompt_token_ids == request.prompt_token_ids[-17:]
+    request.prompt_token_ids.extend([t.token_to_id("<skip>")] * 16)
+    assert _dsv41_priming_request(tk, request) is request
+    request.prompt_token_ids.extend(t.encode("a" * 32 + "汉").ids[:-1])
+    assert _dsv41_priming_request(tk, request) is request
+
+
+@pytest.mark.parametrize("reason", ["short", "stop", "multiple", "special", "other", "decoder", "embeds"])
+def test_preserve_core_request(reason):
+    from hcu_vllm_das.hy4_detokenizer import _dsv41_priming_request
+    tk, req = _dsv41_case()
+    if reason == "short":
+        req.prompt_token_ids.pop()
+    elif reason == "stop":
+        req.sampling_params.stop = ["stop"]
+    elif reason == "multiple":
+        req.sampling_params.max_tokens = 2
+    elif reason == "special":
+        req.sampling_params.skip_special_tokens = False
+    elif reason == "other":
+        tk = SimpleNamespace(_tokenizer=tk._tokenizer)
+    elif reason == "decoder":
+        tk._tokenizer.decoder = decoders.WordPiece()
+    else:
+        req.prompt_embeds = object()
+    assert _dsv41_priming_request(tk, req) is req

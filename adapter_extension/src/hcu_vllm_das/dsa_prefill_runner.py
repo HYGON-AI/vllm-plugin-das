@@ -234,6 +234,11 @@ class LayerSplitPrefillRunnerMixin(_MultimodalPCPRunnerMixin):
                 and self.kv_cache_config is not None and self.pcp_manager is not None
                 and self.block_tables is not None
                 and not self.block_tables.redirect_writes_to_null_block):
+            if not getattr(self, '_hcu_prefill_affinity_checked', False):
+                from .dsv41.prefill_affinity import bind_runner
+
+                bind_runner(self)
+                self._hcu_prefill_affinity_checked = True
             groups = getattr(self, '_hcu_layer_split_page_groups', None)
             if groups is None:
                 groups = _page_groups(self.kv_cache_config, self.block_tables.block_sizes)

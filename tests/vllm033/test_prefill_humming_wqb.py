@@ -18,6 +18,19 @@ def test_wqb_row_threshold(rows):
     assert not wqb._eligible_input(x[:, :64].contiguous(), None, x.device, pages)
 
 
+@pytest.mark.parametrize('rows', [512, 2047, 2048, 3071, 4095, 4096, 4097])
+@pytest.mark.parametrize('complete,transport,cached', [
+    (True, False, True), (False, False, False), (False, True, False),
+])
+def test_chunked_wqb_selection(rows, complete, transport, cached):
+    pages = NS(complete_prompts=complete, transport_only=transport, has_cached_prefix=cached)
+    x = torch.empty(rows, 1280, device='meta', dtype=torch.bfloat16)
+    assert wqb._eligible_input(x, None, x.device, pages) == (2048 <= rows <= 4096)
+    assert not wqb._eligible_input(x, object(), x.device, pages)
+    assert not wqb._eligible_input(x, None, x.device, None)
+    assert not wqb._eligible_input(x.float(), None, x.device, pages)
+
+
 def _fixture(monkeypatch, check=False):
     monkeypatch.setattr(wqb, '_MIN_ROWS', 4)
     monkeypatch.setattr(wqb, '_K', 64)
