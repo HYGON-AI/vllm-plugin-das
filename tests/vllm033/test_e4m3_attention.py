@@ -230,6 +230,55 @@ def test_chunked_queries_and_lse_keep_empty_rows_and_padding(monkeypatch, wants_
     assert all(2 <= len(c) <= group_size + 1 and c[0] == 0 for c in calls)
 
 
+@pytest.mark.parametrize("chunked", (False, True))
+@pytest.mark.parametrize("strided", (False, True))
+@pytest.mark.parametrize("separate_result", (False, True))
+def test_ragged_prefill_preserves_padding_after_v_descale(
+    monkeypatch, chunked, strided, separate_result,
+):
+    from triton.runtime.interpreter import InterpretedFunction
+    from hcu_vllm_das.attention import e4m3_attention as attention, e5m2_scales
+
+    if not hasattr(e5m2_scales._scale_rows, "fn"):
+        pytest.skip("Triton JIT is unavailable")
+    monkeypatch.setattr(e5m2_scales, "_scale_rows",
+                        InterpretedFunction(e5m2_scales._scale_rows.fn))
+    if chunked:
+        monkeypatch.setattr(attention, "_PREFILL_SCRATCH_TARGET_BYTES", 1)
+    native = ModuleType("vllm._custom_ops")
+    native.cp_gather_cache = lambda *args: None
+    monkeypatch.setitem(sys.modules, native.__name__, native)
+    q = torch.randn(4, 8, 64, dtype=torch.bfloat16)
+    key = torch.zeros(2, 64, 2, 64, dtype=torch.float8_e4m3fn)
+    backing = torch.empty(4, 16, 64, dtype=q.dtype)
+    out = backing[:, ::2] if strided else backing.view(8, 8, 64)[:4]
+    cu = torch.empty(3, dtype=torch.int32)
+
+    def vendor(**kw):
+        # Only the equal-row workaround may append a query row.
+        assert kw["q"].shape[0] == (3 if chunked else 4)
+        valid = int(kw["cu_seqlens_q"][-1])
+        result = torch.empty_like(kw["q"]) if separate_result else kw["out"]
+        if result is not out:
+            result.fill_(torch.nan)
+        result[:valid].copy_(kw["q"][:valid])
+        return result
+
+    for first, total in ((1, 1), (0, 0), (0, 2), (3, 4)):
+        cu.copy_(torch.tensor([0, first, total], dtype=cu.dtype))
+        backing.fill_(-99)
+        result = attention.run_e4m3_attention(vendor, dict(
+            q=q, k=key, v=key, out=out, layout="bshd",
+            cu_seqlens_q=cu, seqused_k=torch.tensor([4, 4], dtype=torch.int32),
+            max_seqlen_q=3, max_seqlen_k=4, block_table=torch.arange(2)[:, None],
+            v_descale=torch.tensor(0.5)))
+        assert result is out
+        torch.testing.assert_close(out[:total], q[:total] * 0.5, rtol=0, atol=0)
+        assert (out[total:] == -99).all()
+        if strided:
+            assert (backing[:, 1::2] == -99).all()
+
+
 @pytest.mark.parametrize("counts", [(1, 1), (0, 2), (2, 0), (1, 0), (0, 1), (0, 0)])
 @pytest.mark.parametrize("wants_lse", [True, False])
 @pytest.mark.parametrize("strided", [True, False])

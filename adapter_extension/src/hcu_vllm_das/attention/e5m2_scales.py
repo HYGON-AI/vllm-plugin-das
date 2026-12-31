@@ -27,6 +27,10 @@ def _scale_rows(
     DIM: tl.constexpr, TILE: tl.constexpr, MASK_PADDING: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
+    if MASK_PADDING:
+        # Every lane in this program belongs to the same output row.
+        if token >= tl.load(cu_lens + BATCH):
+            return
     offsets = tl.program_id(1) * TILE + tl.arange(0, TILE)
     head, component = offsets // DIM, offsets % DIM
     # Find the rightmost sequence start, including empty ragged sequences.
@@ -38,9 +42,6 @@ def _scale_rows(
         low = tl.where(at_or_after, middle, low)
         high = tl.where(at_or_after, high, middle)
     mask = head < HEADS
-    if MASK_PADDING:
-        # Preserve the same caller-owned tail as the E4M3 prefill copy.
-        mask = mask & (token < tl.load(cu_lens + BATCH))
     value = tl.load(
         source + token * source_token_stride + head * source_head_stride + component,
         mask, other=0,
@@ -106,6 +107,6 @@ def run_e5m2_attention(vendor: Callable[..., Any], kwargs: dict[str, Any]) -> An
     if scales[1] is not None:
         if output.shape != query.shape or output.stride(-1) != 1:
             raise ValueError("HCU E5M2 attention received an incompatible output")
-        multiply(output, output, scales[1],
-                 mask_padding=key.dtype == torch.float8_e4m3fn and tokens == batch)
+        # E4M3 replay can shrink the valid prefix at any captured capacity.
+        multiply(output, output, scales[1], mask_padding=key.dtype == torch.float8_e4m3fn)
     return result
