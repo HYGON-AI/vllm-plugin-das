@@ -170,6 +170,14 @@ class FlashWindowIndexer(nn.Module):
         meta: Any = metadata[self.attention_prefix]
         if meta.num_actual_tokens == 0 or meta.seq_lens.numel() == 0:
             return output.fill_(-1)
+        # Replay cannot share an eager plan. Write both the live prefix and
+        # invalid suffix from the current device buffers in a single launch.
+        if (output.is_cuda and torch.cuda.is_current_stream_capturing()
+                and is_hcu_platform()):
+            from .swa_graph import write_window
+
+            if write_window(output, meta, self.window):
+                return output
         indices = _logical_window(context, meta, output.shape[0], self.window)
         # IndexPool and remapping can overwrite this buffer between layers.
         # Always restore the logical window and the complete invalid suffix.
