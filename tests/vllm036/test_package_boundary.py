@@ -239,7 +239,7 @@ def test_built_wheel_contains_only_the_new_plugin_namespace(tmp_path: Path) -> N
     assert "hcu_vllm_das/models/dsv41_pcp.py" in names
     assert "hcu_vllm_das/dsv41/pcp_attention.py" in names
     assert "hcu_vllm_das/dsv41/worker.py" in names
-    assert "hcu_vllm_das/quantization/dsv41_channel_fp8.py" in names
+    assert "hcu_vllm_das/quantization/channel_projections.py" in names
     assert "hcu_vllm_das/attention/flash_attn.py" in names
     assert "hcu_vllm_das/moe/__init__.py" in names
     assert "hcu_vllm_das/moe/fused_moe_aiter.py" in names

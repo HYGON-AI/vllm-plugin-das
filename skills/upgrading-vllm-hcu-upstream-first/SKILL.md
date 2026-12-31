@@ -88,6 +88,17 @@ Keep `ling3` reasoning and tools. Confirm the actual language-layer backend,
 graph dispatch, long sparse requests, and HumanEval for the installed model.
 Do not infer W4A8 support from an FP8 recipe or from a passing config probe.
 
+## Check projection storage before reusing a quantized recipe
+
+Compare the actual weight and scale keys, shapes and dtypes in every target
+and draft shard. The same channel-FP8 configuration can store grouped output
+projections and vocabulary heads in BF16 or FP8. Check the consumer's layout
+before applying a linear scheme. For dense consumers, pair FP8 rows with their
+own scales before Core renames the weights. Test both shard orders, incomplete
+pairs and unchanged dense weights. Keep conversion out of graph replay.
+Validate the exact checkpoint with the default graph and a separate draft
+acceptance window. A result for another checkpoint revision does not qualify it.
+
 ## Avoid redundant setup
 
 Check upstream defaults, installed packages and existing CI steps first.
