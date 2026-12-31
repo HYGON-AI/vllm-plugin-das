@@ -21,11 +21,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8Static
 
 from ..adapter_api import adapter_module
 from ..moe import aiter_fp8
+from ..moe.int8_asm import _prepare_sorting_routes
 from ..moe.packed_reload import require_update_preflight
+from ..slimquant_routes import prepare_packed_provider_inputs
 from . import deepseek_v3_fp8_policy as policy
 from .channel_fp8_linear import is_channel_fp8
 
 logger = init_logger(__name__)
+_FP8_WEIGHT_ARCH = "gfx938"
 
 
 def _supported_device():
@@ -35,22 +38,52 @@ def _supported_device():
         return False
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     # FP8 weights have a narrower qualification than the common AITER policy.
-    return arch == "gfx938" and use_local_aiter_moe(arch, "aiter")
+    return arch == _FP8_WEIGHT_ARCH and use_local_aiter_moe(arch, "aiter")
 
 
-def _pure_tp(p):
-    return (not p.use_ep and p.ep_size == p.dp_size == p.pcp_size == p.sp_size == 1
-            and not p.enable_eplb and 0 <= p.tp_rank < p.tp_size)
+def _parallel_supported(p):
+    if (p.dp_size != 1 or p.pcp_size != 1 or p.sp_size != 1 or p.enable_eplb
+            or getattr(p, "use_passthrough_all2all", False)
+            or not 0 <= p.tp_rank < p.tp_size):
+        return False
+    # For TP+EP Core gives each rank whole experts and reduces their outputs.
+    if p.use_ep:
+        return p.tp_size == 1 and p.ep_size > 1 and 0 <= p.ep_rank < p.ep_size
+    return p.ep_size == 1
+
+
+def _validate_expert_map(moe, expert_map, device, *, check_values=True):
+    p = moe.moe_parallel_config
+    if not p.use_ep:
+        if expert_map is not None:
+            raise ValueError("Unexpected AITER channel FP8 expert map without EP")
+        return
+    if (not isinstance(expert_map, torch.Tensor) or expert_map.shape != (moe.num_experts,)
+            or expert_map.dtype != torch.int32 or not expert_map.is_contiguous()
+            or expert_map.device != device):
+        raise ValueError("AITER channel FP8 EP requires a contiguous int32 expert map on the worker")
+    # Compare values only at load time, never synchronize inside a captured forward.
+    if check_values:
+        local = moe.num_local_experts
+        start = p.ep_rank * local
+        expected = torch.full_like(expert_map, -1)
+        expected[start:start + local] = torch.arange(local, dtype=torch.int32, device=device)
+        if not torch.equal(expert_map, expected):
+            raise ValueError("AITER channel FP8 EP requires the canonical linear expert map")
 
 
 def channel_method(config, layer, prefix):
     moe = layer.moe_config
-    if (moe.moe_backend != "aiter" or not _pure_tp(moe.moe_parallel_config)
+    p = moe.moe_parallel_config
+    if (moe.moe_backend != "aiter" or not _parallel_supported(p)
             or config.online_quantization_config is not None or config.transform_config is not None
             or config.kv_cache_scheme is not None or moe.in_dtype != torch.bfloat16
             or moe.activation != MoEActivation.SILU or not moe.is_act_and_mul
             or moe.has_bias or moe.is_lora_enabled or layer.apply_router_weight_on_input
-            or moe.num_logical_experts != moe.num_experts or moe.num_experts != moe.num_local_experts
+            or moe.num_logical_experts != moe.num_experts
+            or moe.num_experts != moe.num_local_experts * p.ep_size
+            or not 0 < moe.experts_per_token <= moe.num_local_experts
+            or (p.use_ep and layer.expert_placement_strategy != "linear")
             or moe.hidden_dim != moe.hidden_dim_unpadded
             or moe.intermediate_size_per_partition != moe.intermediate_size_per_partition_unpadded
             or moe.require_partial_expert_execution or moe.is_fused_shared_expert_requested
@@ -83,21 +116,38 @@ def _plan(problem, tokens):
 
 
 class CTChannelFp8Experts(AiterFp8ChannelExperts):
+    # Core's ROCm AITER uses a binary ownership mask. The HCU sorter needs local IDs.
+    consumes_expert_mask = False
     _supports_current_device = staticmethod(_supported_device)
-    _supports_parallel_config = staticmethod(_pure_tp)
+    _supports_parallel_config = staticmethod(_parallel_supported)
 
     def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids,
               activation, global_num_experts, expert_map, a1q_scale, a2_scale,
               workspace13, workspace2, expert_tokens_meta, apply_router_weight_on_input):
-        if (activation != MoEActivation.SILU or global_num_experts != self.problem.experts
-                or expert_map is not None or a1q_scale is not None or a2_scale is not None
+        if (activation != MoEActivation.SILU or global_num_experts != self.moe_config.num_experts
+                or a1q_scale is not None or a2_scale is not None
                 or expert_tokens_meta is not None or apply_router_weight_on_input):
             raise ValueError("Unsupported AITER channel FP8 routing or activation")
+        _validate_expert_map(self.moe_config, expert_map, hidden_states.device, check_values=False)
         self.prepared.validate_bindings((w1, w2, self.quant_config.w1_scale, self.quant_config.w2_scale))
         tokens = hidden_states.shape[0]
-        if tokens:
-            aiter_fp8.run(hidden_states, topk_weights, topk_ids, self.prepared,
-                          _plan(self.problem, tokens), output=output)
+        if not tokens:
+            return
+        if expert_map is not None:
+            if (hidden_states.shape != (tokens, self.problem.k) or hidden_states.dtype != self.problem.dtype
+                    or topk_ids.shape != (tokens, self.problem.topk) or topk_weights.shape != topk_ids.shape
+                    or topk_ids.dtype not in (torch.int32, torch.int64)
+                    or topk_weights.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+                    or topk_ids.device != hidden_states.device or topk_weights.device != hidden_states.device):
+                raise ValueError("Invalid AITER channel FP8 EP routing tensors")
+            local_ids, _ = _prepare_sorting_routes(
+                topk_ids.contiguous(), expert_map, global_num_experts, self.problem.experts)
+            # Each remote slot needs a distinct unused ID and zero weight. The
+            # shared helper also clears padded / all-remote rows before quantization.
+            hidden_states, topk_weights, topk_ids = prepare_packed_provider_inputs(
+                hidden_states, topk_weights, local_ids)
+        aiter_fp8.run(hidden_states, topk_weights, topk_ids, self.prepared,
+                      _plan(self.problem, tokens), output=output)
 
 
 class CTChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
@@ -112,7 +162,7 @@ class CTChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
         self.experts_cls = CTChannelFp8Experts
         self.problem = aiter_fp8.Problem(
             1, moe.num_local_experts, 2 * moe.intermediate_size_per_partition,
-            moe.hidden_dim, moe.hidden_dim, moe.experts_per_token, moe.in_dtype, architecture="gfx938",
+            moe.hidden_dim, moe.hidden_dim, moe.experts_per_token, moe.in_dtype, architecture=_FP8_WEIGHT_ARCH,
         )
         self._sizes = tuple(sizes or ())
         self.prepared = None
@@ -123,12 +173,12 @@ class CTChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
     def process_weights_after_loading(self, layer):
         policy.check_health()
         weights = (layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale)
+        if not _supported_device() or weights[0].device.index != torch.cuda.current_device():
+            raise ValueError("AITER channel FP8 requires resident local weights")
+        _validate_expert_map(self.moe, layer.expert_map, weights[0].device)
         if self.prepared is not None:
             self.prepared.validate_bindings(weights)
             return
-        if (not _supported_device() or weights[0].device.index != torch.cuda.current_device()
-                or layer.expert_map is not None):
-            raise ValueError("AITER channel FP8 requires resident local TP weights")
         selected = _plan(self.problem, 1)
         for tokens in (self.moe.max_num_tokens, *self._sizes):
             if (1 < tokens <= self.moe.max_num_tokens
@@ -142,6 +192,6 @@ class CTChannelFp8Method(CompressedTensorsW8A8Fp8MoEMethod):
         )
         experts = self.moe_kernel.fused_experts
         experts.problem, experts.prepared = self.problem, self.prepared
-        logger.info_once("HCU CT channel FP8 AITER prepared E=%d H=%d I=%d topk=%d TP=%d (%s)",
+        logger.info_once("HCU CT channel FP8 AITER prepared E=%d H=%d I=%d topk=%d TP=%d EP=%d (%s)",
                          self.problem.experts, self.problem.k, self.problem.n1 // 2,
-                         self.problem.topk, self.moe.tp_size, selected.provenance)
+                         self.problem.topk, self.moe.tp_size, self.moe.ep_size, selected.provenance)
