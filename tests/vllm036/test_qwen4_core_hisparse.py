@@ -59,6 +59,100 @@ def test_mixed_read(resident):
         group.set_logical_topk_ready.assert_called_once_with(0)
 
 
+def fp8_batch(n, d, kv_heads, resident=False):
+    layer, meta, _ = batch(n=n, d=d, resident=resident)
+    layer.is_draft_layer = False
+    layer.num_kv_heads, layer.head_dim = kv_heads, 256
+    cache = layer.hisparse_cache
+    cache.runtime.row_width = kv_heads * 512
+    cache.runtime.max_swap_rows = max(d, 1)
+    rows = torch.zeros(4, 2, cache.runtime.row_width, dtype=torch.uint8)
+    cache.view.cache = cache.runtime.host_cache = rows
+    meta.max_query_len = max(1, n - d)
+    side = NS(num_actual_tokens=n, num_decode_tokens=d, num_prefill_tokens=n - d,
+              max_query_len=meta.max_query_len, max_seq_len=17)
+    layer.indexer = NS(_metadata=lambda: (side, side))
+    indices = torch.arange(65, dtype=torch.int32).expand(n, -1).clone()
+    layer.topk_indices_buffer = indices
+    group = layer.index_group
+    group.logical_topk_indices = torch.empty_like(indices)
+    group.physical_kv_cache.return_value = rows
+    group.convert_logical_to_physical_topk.return_value = indices[:d] + 128
+    reqs = torch.zeros(n, dtype=torch.int32)
+    reqs[d:] = 1
+    group.stage_prefill_rows.return_value = (rows, cache.block_table, reqs[d:] - 1)
+    layer.impl._hcu_qsa_reader.side_effect = lambda q, *args, out, **kw: out.copy_(q)
+    q = torch.randn(n + 1, 8 * kv_heads, 256, dtype=torch.bfloat16)
+    return layer, meta, side, reqs, q
+
+
+@pytest.mark.parametrize("kv_heads", [1, 2])
+@pytest.mark.parametrize("n,full,draft,bound,heads,width", [
+    (4, True, False, 17, 12, 32),
+    (256, True, False, None, 12, 65),
+    (257, True, False, 0, 8, 65),
+    (4, True, True, 16, 8, 16),
+    (4, False, False, 80, 8, 65),
+])
+def test_core_decode_fp8_preserves_reader_policy(
+    monkeypatch, kv_heads, n, full, draft, bound, heads, width,
+):
+    from hcu_vllm_das.attention import qwen4_graph_dispatch
+
+    monkeypatch.setattr(qwen4_graph_dispatch, "in_target_full_capture", lambda: full)
+    layer, meta, _, reqs, query = fp8_batch(n, n, kv_heads)
+    layer.is_draft_layer = draft
+    if bound is not None:
+        meta.max_seq_len = bound
+    output = torch.ones_like(query)
+    qsa.attend(layer, query, meta, output, reqs)
+    group = layer.index_group
+    # Residency always receives full logical rows. Only the final physical
+    # read may be cropped, and never to the indexer's transient length.
+    assert torch.equal(group.logical_topk_indices, layer.topk_indices_buffer)
+    vendor = layer.impl._hcu_qsa_reader
+    vendor.assert_called_once()
+    q, _, _, indices, table, requests = vendor.call_args.args
+    assert q.shape == (n, heads * kv_heads, 256)
+    if heads == 12:
+        assert not q.unflatten(1, (kv_heads, 12))[:, :, 8:].count_nonzero()
+    physical = group.convert_logical_to_physical_topk.return_value
+    assert torch.equal(indices, physical[:, :width])
+    assert indices.stride(0) == physical.stride(0)
+    assert table.tolist() == [[0, 1, 2, 3]]
+    assert not requests.any()
+    torch.testing.assert_close(output[:n], query[:n], rtol=0, atol=0)
+    assert not output[n:].any()
+
+
+@pytest.mark.parametrize("resident,d,offset,spans", [
+    (False, 0, None, [(515, 12)]),
+    (False, 2, 2, [(2, 8), (513, 12)]),
+    (False, 2, 3, [(2, 8), (1, 8), (512, 12)]),
+    (False, 2, 4, [(2, 8), (513, 8)]),
+    (True, 2, 3, [(3, 8), (512, 12)]),
+])
+def test_core_prefill_fp8_uses_batch_offsets_and_local_requests(
+    monkeypatch, resident, d, offset, spans,
+):
+    from hcu_vllm_das.attention import qwen4_qsa
+
+    monkeypatch.setattr(qwen4_qsa, "optional_custom_ops_allowed", lambda: True)
+    layer, meta, side, reqs, query = fp8_batch(515, d, 1, resident)
+    side.max_seq_len = 2048
+    side._hcu_mixed_prefill_start = offset
+    output = torch.ones_like(query)
+    qsa.attend(layer, query, meta, output, reqs)
+    calls = layer.impl._hcu_qsa_reader.call_args_list
+    assert [tuple(c.args[0].shape[:2]) for c in calls] == spans
+    mapped = torch.cat([c.args[5] for c in calls])
+    expected = (layer.hisparse_cache.runtime.request_state_indices[reqs]
+                if resident else torch.zeros_like(reqs))
+    assert torch.equal(mapped, expected)
+    torch.testing.assert_close(output[:-1], query[:-1], rtol=0, atol=0)
+    assert not output[-1:].any()
+
+
 def test_write_uses_device_slots_and_bounded_rows(monkeypatch):
     layer, meta, _ = batch()
     handle = layer.hisparse_cache

@@ -13,6 +13,30 @@ against the declared release. Never derive a trusted checkout from PR code,
 the Plugin build suffix, a moving tag or an unrelated image. Upgrade the
 reviewed metadata and test inventory together.
 
+## Verify shared paths before reporting model coverage
+
+Keep one change set per repository on the requested base. Verify the installed
+wheel and PR revision before comparing a known working model with the failing
+one. Separate weight identity, frontend, parallel layout and sampling. Count
+each weight once across retries. Publish clean launch commands and the original
+failures alongside the reruns. Update this skill and the review checklist when
+an upgrade exposes another shared contract.
+
+* Reuse the FP8 reader for ordinary QSA and Core HiSparse. Preserve Core's full
+  logical indices for residency and mapping. Exercise physical decode, staged
+  prefill and mixed batches. Verify 8-to-12 padding on eligible G12 calls and
+  the bounded index width at the actual reader. Never infer a replay bound
+  from the current indexer length. Check unchanged rows and per-layer scales.
+* Check the effective DSpark MoE request on both quantization paths. Inherit
+  only an absent override. Exercise explicit auto and conflicting target and
+  draft choices. Preserve the target configuration.
+* Keep the native Rust service and diagnostic Worker runs separate. Record
+  requested graph mode, any Worker downgrade, dispatch counts during evaluation
+  and shutdown. If Core disables piecewise capture, first verify the model's
+  eager breaks. Test the official VLLM_USE_BREAKABLE_CUDAGRAPH switch in a
+  separate run. Record the change in automatic context length as well as
+  accuracy. Never apply a single-model experiment as a global default.
+
 ## Preserve multimodal serving by default
 
 Check the checkpoint, processor and Core for supported modalities. Keep the

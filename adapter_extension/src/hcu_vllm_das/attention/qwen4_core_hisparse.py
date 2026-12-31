@@ -109,20 +109,22 @@ def attend(layer, query, meta, output, token_to_req):
     cache = layer.hisparse_cache
     runtime = cache.runtime
     selected = layer.topk_indices_buffer[:n]
-    reader = getattr(layer.impl, "_hcu_qsa_reader", None)
-    kwargs = {}
-    if reader is None:
-        from vllm.models.qwen4_exp.amd.ops.qsa import qsa_sparse_paged_attention
-
-        reader = qsa_sparse_paged_attention
-    else:
-        kwargs = dict(k_scale=layer._k_scale, v_scale=layer._v_scale,
-                      kv_cache_dtype=layer.kv_cache_dtype)
 
     def read(start, end, rows, indices, table, requests):
         k, v = rows.unflatten(-1, (layer.num_kv_heads, 2 * layer.head_dim)).chunk(2, -1)
-        reader(query[start:end], k, v, indices, table, requests[: end - start],
-               out=output[start:end], **kwargs)
+        requests = requests[: end - start]
+        if getattr(layer.impl, "_hcu_qsa_reader", None) is None:
+            from vllm.models.qwen4_exp.amd.ops.qsa import qsa_sparse_paged_attention
+
+            return qsa_sparse_paged_attention(
+                query[start:end], k, v, indices, table, requests, out=output[start:end],
+            )
+        from .qwen4_qsa import read_fp8
+
+        read_fp8(
+            layer.impl, layer, query[start:end], k, v, indices, table, requests,
+            meta, output[start:end], kv_cache_dtype=layer.kv_cache_dtype, row_offset=start,
+        )
 
     if cache.all_context_pages_on_device and d < n:
         states = runtime.request_state_indices[token_to_req[:n]]

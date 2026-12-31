@@ -115,11 +115,25 @@ def test_channel_draft_cannot_discard_an_explicit_foreign_backend(target, overri
         dspark_agrs.draft_config(cfg)
 
 
-def test_v4_auto_target_still_requires_explicit_expert_backend():
+@pytest.mark.parametrize("target,override", [
+    ("auto", None), ("deep_gemm", "auto"), ("deep_gemm", "aiter"),
+])
+def test_v4_draft_requires_effective_deep_gemm_backend(target, override):
     cfg = dspark_config()
-    cfg.kernel_config.moe_backend = "auto"
+    cfg.kernel_config.moe_backend = target
+    cfg.speculative_config.moe_backend = override
     with pytest.raises(ValueError, match="DeepGEMM"):
         dspark_agrs.draft_config(cfg)
+
+
+def test_v4_explicit_deep_gemm_draft_does_not_change_target():
+    cfg = dspark_config()
+    cfg.kernel_config.moe_backend = "auto"
+    cfg.speculative_config.moe_backend = "deep_gemm"
+    draft = dspark_agrs.draft_config(cfg)
+    assert dspark_agrs.is_owned_draft(draft)
+    assert draft.kernel_config.moe_backend == cfg.kernel_config.moe_backend == "auto"
+    assert draft.speculative_config.moe_backend == "deep_gemm"
 
 
 def test_v4_draft_owns_private_transport_without_mutating_target():
