@@ -249,6 +249,8 @@ class SlimQuantConfig(CompressedTensorsConfig):
         ):
             raise ValueError("SlimQuant modules_to_not_convert requires a list of module paths")
         self.modules_to_not_convert = list(scopes)
+        self._split_projections = {}
+        self._source_prefixes = {}
         int8_layers = config.get("moe_int8_layers")
         if int8_layers is not None and (
             not isinstance(int8_layers, (list, tuple))
@@ -341,11 +343,18 @@ class SlimQuantConfig(CompressedTensorsConfig):
         mapper = super().get_checkpoint_weight_mapper()
         if self._direct_int4:
             mapper |= WeightsMapper(weights_transforms=[_canonical_experts])
+        if self._split_projections:
+            from .quantization.slimquant_kda import projection_transform
+
+            mapper |= WeightsMapper(weights_transforms=[
+                projection_transform(self._split_projections, self._source_prefixes),
+            ])
         return mapper
 
     def apply_vllm_mapper(self, mapper):
         mapper = mapper.get_rename_mapper()
         super().apply_vllm_mapper(mapper)
+        self._source_prefixes.update(mapper.orig_to_new_prefix)
         mapped = []
         for name in self.expert_modules:
             if name.startswith("re:"):
@@ -546,8 +555,18 @@ class SlimQuantConfig(CompressedTensorsConfig):
             return SlimQuantInt8Experts(
                 self.weight_quant, self.input_quant, layer.moe_config
             )
-        if isinstance(layer, LinearBase) and not self.is_quantized_linear(prefix):
-            return UnquantizedLinearMethod()
+        if isinstance(layer, LinearBase):
+            if prefix.endswith(".in_proj_qkvgfab"):
+                from .quantization.slimquant_kda import select_projection
+
+                method = select_projection(self, layer, prefix)
+                if method is not None:
+                    return method
+            if not self.is_quantized_linear(prefix):
+                return UnquantizedLinearMethod()
+        return self._ct_method(layer, prefix)
+
+    def _ct_method(self, layer, prefix):
         method = super().get_quant_method(layer, prefix)
         if type(method) is CompressedTensorsLinearMethod and isinstance(
             layer.scheme, CompressedTensorsW8A8Int8

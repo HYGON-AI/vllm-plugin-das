@@ -1398,3 +1398,236 @@ def test_mixed_expert_layers_follow_config_and_preserve_int8(monkeypatch):
     weights = [(draft + ".2.w1.weight", torch.ones(3, 4, dtype=torch.int8)),
                (draft + ".2.w1.weight_scale", torch.ones(3, 1, dtype=torch.float32))]
     assert list(config.get_checkpoint_weight_mapper().apply(iter(weights))) == weights
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("legacy", "split"),
+    ("explicit_qkv", "split"),
+    ("ignore_fused", "plain"),
+    ("ignore_all", "plain"),
+    ("low_rank", "int8"),
+    ("explicit_all", "int8"),
+    ("explicit_fused", "int8"),
+    ("fused_partial_ignore", "conflict"),
+    ("partial_qkv", "reject"),
+    ("quantized_gate", "reject"),
+])
+def test_slimquant_kda_method_selection(case, expected):
+    import torch
+    from hcu_vllm_das.quantization.slimquant_kda import SplitProjection
+    from hcu_vllm_das.slimquant import SlimQuantConfig, SlimQuantInt8Linear
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear, UnquantizedLinearMethod
+
+    parent = "language_model.model.layers.0.self_attn."
+    fused = parent + "in_proj_qkvgfab"
+    branches = ("q_proj", "k_proj", "v_proj", "g_proj", "f_a_proj", "b_proj")
+    names = [parent + name for name in branches]
+    included = {"explicit_qkv": names[:3], "explicit_all": names, "explicit_fused": [fused],
+                "fused_partial_ignore": [fused],
+                "partial_qkv": names[:2], "quantized_gate": names[:4]}
+    raw = checkpoint_config(legacy=case not in included)
+    if case in included:
+        raw["mixed_precision"]["w8a8_include"]["modules"] = included[case]
+        if case == "fused_partial_ignore":
+            raw["ignore"] = [names[1]]
+    else:
+        excluded = branches if case == "ignore_all" else branches[3:]
+        raw["modules_to_not_convert"] = ["self_attn." + name for name in excluded]
+        if case == "ignore_fused":
+            raw["ignore"] = [fused]
+
+    layer = object.__new__(MergedColumnParallelLinear)
+    torch.nn.Module.__init__(layer)
+    layer.replicated_shard_id = 4
+    layer.shard_ids = tuple(range(5 if case == "low_rank" else 6))
+    layer.has_bias = False
+    layer.params_dtype = torch.bfloat16
+    cfg = SlimQuantConfig.from_config(raw)
+    if expected == "conflict":
+        with pytest.raises(ValueError, match="conflicts with ignored shards"):
+            cfg.get_quant_method(layer, fused)
+    elif expected == "reject":
+        with pytest.raises(ValueError, match="Unsupported SlimQuant KDA branch precisions"):
+            cfg.get_quant_method(layer, fused)
+    else:
+        methods = {"split": SplitProjection, "plain": UnquantizedLinearMethod, "int8": SlimQuantInt8Linear}
+        assert type(cfg.get_quant_method(layer, fused)) is methods[expected]
+
+
+@pytest.fixture
+def kda_split(monkeypatch, request):
+    """Use Core's real shard loaders. Replace device kernels only."""
+    from types import SimpleNamespace
+
+    import torch
+    from hcu_vllm_das.quantization import slimquant_kda
+    from hcu_vllm_das.slimquant import SlimQuantConfig
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.mamba.gdn.kimi_gdn_linear_attn import (
+        _KimiGDNMergedColumnParallelLinear,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+        compressed_tensors_w8a8_int8 as scheme,
+    )
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=2, rank_in_group=1))
+    monkeypatch.setattr(scheme, "init_int8_linear_kernel", lambda **kwargs: object())
+    if getattr(request, "param", None) == "dummy":
+        runtime = SimpleNamespace(load_config=SimpleNamespace(load_format="dummy"))
+        monkeypatch.setattr(slimquant_kda, "get_current_vllm_config_or_none", lambda: runtime)
+    raw = checkpoint_config(legacy=True)
+    names = ("q_proj", "k_proj", "v_proj", "g_proj", "f_a_proj", "b_proj")
+    raw["modules_to_not_convert"] = list(names[3:])
+    cfg = SlimQuantConfig(raw)
+    rename = WeightsMapper(orig_to_new_prefix={"text.": "text.model."})
+    cfg.apply_vllm_mapper(rename)
+    parent = "text.model.layers.1.self_attn."
+    prefix = parent + "in_proj_qkvgfab"
+    widths = [8, 8, 8, 8, 3, 2]
+    layer = _KimiGDNMergedColumnParallelLinear(
+        4, widths, replicated_shard_id=4, tp_size=2, bias=False, params_dtype=torch.bfloat16,
+        quant_config=cfg, prefix=prefix, padding_size=2,
+    )
+    tensors = {}
+    for i, (name, n) in enumerate(zip(names, widths)):
+        key = "text.layers.1.self_attn." + name + ".weight"
+        tensors[key] = (torch.arange(n * 4).reshape(n, 4) + i).to(
+            torch.int8 if i < 3 else torch.bfloat16
+        )
+        if i < 3:
+            tensors[key + "_scale"] = (torch.arange(n, dtype=torch.float32) + i + 1).view(n, 1)
+
+    def load(entries):
+        mapper = rename | cfg.get_checkpoint_weight_mapper()
+        params = dict(layer.named_parameters())
+        for key, value in mapper.apply(entries):
+            param = params[key.removeprefix(prefix + ".")]
+            param.weight_loader(param, value)
+
+    return layer, tensors, load
+
+
+def test_kda_real_shard_loaders_and_precision(kda_split):
+    import torch
+    from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
+
+    layer, tensors, load = kda_split
+    load(reversed(tensors.items()))
+    layer.process_weights_after_loading()
+    assert get_input_quant_key(layer) is None
+    assert not any(hasattr(w, "shard_id") for w in tensors.values())
+    assert not layer.qkv.pop_missing_shards() and not layer.fp_gate.pop_missing_shards()
+    assert set(dict(layer.named_parameters())) == {"qkv.weight", "qkv.weight_scale", "fp_gate.weight"}
+    for suffix in ("weight", "weight_scale"):
+        src = [w[4:] for key, w in tensors.items() if key.endswith(suffix) and w.dtype != torch.bfloat16]
+        assert torch.equal(getattr(layer.qkv, suffix), torch.cat(src))
+    g, fa, b = [w for w in tensors.values() if w.dtype == torch.bfloat16]
+    assert torch.equal(layer.fp_gate.weight[:-2], torch.cat((g[4:], fa, b[1:])))
+    assert not layer.fp_gate.weight[-2:].count_nonzero()
+    assert layer(torch.empty(0, 4, dtype=torch.bfloat16))[0].shape == (0, 22)
+
+
+@pytest.mark.parametrize("omit", range(9))
+def test_kda_each_original_tensor_required_on_next_load(kda_split, omit):
+    layer, tensors, load = kda_split
+    load(tensors.items())
+    layer.process_weights_after_loading()
+    del tensors[list(tensors)[omit]]
+    load(tensors.items())
+    with pytest.raises(ValueError, match="Incomplete mixed projection"):
+        layer.process_weights_after_loading()
+
+
+def test_kda_bad_shards_and_duplicate_rejected_before_copy(kda_split):
+    import torch
+
+    layer, tensors, load = kda_split
+    key, q = next(iter(tensors.items()))
+    load([(key, q)])
+    before = layer.qkv.weight.clone()
+    for value in (q.float(), torch.cat((q, q[:1])), q[:, :-1]):
+        with pytest.raises(ValueError, match="Invalid mixed projection"):
+            load([(key, value)])
+    with pytest.raises(ValueError, match="Duplicate mixed projection"):
+        load([(key, -q)])
+    assert torch.equal(before, layer.qkv.weight)
+
+
+def test_kda_scope_and_plan_trace(kda_split):
+    import torch
+
+    layer, tensors, load = kda_split
+    mapper = layer.quant_config.get_checkpoint_weight_mapper()
+    key, q = next(iter(tensors.items()))
+    full = key.replace("text.", "text.model.")
+    for outsider in ("draft." + full, full.replace("layers.1", "layers.2"), full + "_other"):
+        assert list(mapper.apply([(outsider, q)])) == [(outsider, q)]
+    (mapped, shard), = mapper.apply([(full, q)])
+    assert shard.shard_id == 0 and mapped.endswith(".in_proj_qkvgfab.qkv.weight")
+    assert shard.data_ptr() == q.data_ptr()
+    trace = q.to("meta")
+    (_, meta), = mapper.apply([(full, trace)])
+    assert meta.device.type == "meta" and meta is not trace
+    assert list(mapper.apply([(mapped, shard)])) == [(mapped, shard)]
+
+
+@pytest.mark.parametrize("kda_split", ["dummy"], indirect=True)
+def test_kda_dummy_only_exempts_cold_start(kda_split, monkeypatch):
+    from hcu_vllm_das.quantization import slimquant_kda
+
+    layer, _, _ = kda_split
+    monkeypatch.setattr(slimquant_kda, "get_current_vllm_config_or_none", lambda: None)
+    layer.process_weights_after_loading()
+    with pytest.raises(ValueError, match="Incomplete mixed projection"):
+        layer.process_weights_after_loading()
+
+
+def test_kda_restart_after_interrupted_transfer(kda_split):
+    layer, tensors, load = kda_split
+    load([next(iter(tensors.items()))])
+    layer.quant_method.validate_weight_update(layer, operation="weight_transfer")
+    load(tensors.items())
+    layer.process_weights_after_loading()
+
+
+def test_kda_preprocessed_does_not_bypass_partial_raw_load(kda_split, monkeypatch):
+    from hcu_vllm_das.quantization import slimquant_kda
+
+    layer, tensors, load = kda_split
+    monkeypatch.setattr(slimquant_kda, "is_weights_pre_processed", lambda: True)
+    layer.process_weights_after_loading()
+    load([next(iter(tensors.items()))])
+    with pytest.raises(ValueError, match="Incomplete mixed projection"):
+        layer.process_weights_after_loading()
+
+
+@pytest.mark.parametrize("omit", [None, "k_proj.weight_scale", "f_a_proj.weight", "qkv", "all"])
+def test_kda_layerwise_reload_validates_children_after_finalize(kda_split, monkeypatch, omit):
+    import torch
+    from vllm.model_executor.model_loader.reload import (
+        finish_reload, record_metadata_for_reloading, start_reload,
+    )
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+    layer, tensors, load = kda_split
+    for child in (layer.qkv, layer.fp_gate):
+        monkeypatch.setattr(child.quant_method, "process_weights_after_loading", lambda layer: None)
+    record_metadata_for_reloading(layer)
+    load(tensors.items())
+    finalize_model_weights(layer)
+    before = layer.qkv.weight.clone()
+    start_reload(layer)
+    assert layer.qkv.weight.is_meta
+    for key, value in tensors.items():
+        if omit == "all" or (omit == "qkv" and value.dtype != torch.bfloat16):
+            continue
+        if omit and key.endswith("." + omit):
+            continue
+        load([(key, -value)])
+    if omit:
+        with pytest.raises(ValueError, match="Incomplete mixed projection"):
+            finish_reload(layer, None, torch.device("cpu"))
+    else:
+        finish_reload(layer, None, torch.device("cpu"))
+        assert torch.equal(layer.qkv.weight, -before)

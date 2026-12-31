@@ -701,6 +701,23 @@ separate from the capacity and long-context checks.
 
 ### SlimQuant W4A8 storage
 
+For fused KDA inputs, inspect the individual checkpoint declarations and
+exclusions before accepting a fused INT8 rule. Keep Q/K/V row scales, the
+unquantized gate input, replicated Fa and rank-local padding in Core's order.
+Scope aliases to the projections created on the current stage. Test the master
+switch both ways. Storage correctness must survive disabling optimized kernels.
+Validate every original shard after cold load, direct plan reuse and layerwise
+reload. A parameterless parent can miss the per-layer quantization hook.
+Exercise Core's actual finish path, including a missing scale and a missing
+child, and replay a graph captured before a complete update. Record simulated
+rank tests separately from distributed runs and whole-model accuracy.
+
+For packed SiTU experts, check the installed kernel against Core's activation
+on real tensors. Verify the sigmoid input, clamp order, signed nibble position
+and both row scales independently. A high-nibble factor observed on one ABI
+does not establish the convention for another. Size the resident weights and
+conversion workspace before planning a multi-node launch.
+
 When Core renames a DSA projection after applying its public mapper, use the
 active text loader's ordered mapping during layer construction. Replay the
 first matching rule for each candidate name and keep only exact round trips.
