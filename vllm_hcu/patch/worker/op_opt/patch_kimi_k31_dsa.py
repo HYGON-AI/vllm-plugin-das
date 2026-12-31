@@ -37,9 +37,9 @@ from typing import Any
 
 from vllm.config import get_current_vllm_config_or_none
 
-from ._common import load_exact_module
+from ._common import KIMI_K3_LINEAR_MODULE, load_exact_module
 
-TARGET_MODULE = "vllm.models.kimi_k3.amd.linear"
+TARGET_MODULE = KIMI_K3_LINEAR_MODULE
 PATCH_ID = "worker.op_opt.kimi_k31.dsa_layers"
 TARGETS = (
     f"{TARGET_MODULE}.KimiLinearModel.__init__",

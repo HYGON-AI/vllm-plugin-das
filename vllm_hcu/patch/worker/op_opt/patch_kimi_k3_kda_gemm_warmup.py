@@ -10,13 +10,14 @@ from types import ModuleType
 import torch
 
 from ._common import (
+    KIMI_K3_KDA_MODULE,
     already_applied,
     load_exact_module,
     require_callable,
     require_class,
 )
 
-TARGET_MODULE = "vllm.models.kimi_k3.amd.kda"
+TARGET_MODULE = KIMI_K3_KDA_MODULE
 PATCH_ID = "worker.op_opt.kimi_k3.kda_bf16_gemm_warmup"
 TARGETS = (f"{TARGET_MODULE}.KimiK3DeltaAttention.__init__",)
 _MARKER = "_vllm_hcu_kimi_k3_kda_gemm_warmup_applied"

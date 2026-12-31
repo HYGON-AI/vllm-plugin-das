@@ -23,10 +23,15 @@ import torch
 
 from . import patch_qwen4_exp_mtp_pp as mtp_pp
 from . import patch_qwen4_exp_sp as sp
-from ._common import PatchCompatibilityError, load_exact_module, require_class
+from ._common import (
+    QWEN4_EXP_MTP_MODULE,
+    PatchCompatibilityError,
+    load_exact_module,
+    require_class,
+)
 from .patch_qwen4_exp_ple_prefetch import _require_model_init_compatible
 
-TARGET_MODULE = "vllm.models.qwen4_exp.amd.mtp"
+TARGET_MODULE = QWEN4_EXP_MTP_MODULE
 PATCH_ID = "worker.core_fix.qwen4_exp.sequence_parallel_moe_mtp"
 TARGETS = (
     f"{TARGET_MODULE}.Qwen4ExpMultiTokenPredictor.__init__",

@@ -5,9 +5,9 @@ from types import ModuleType
 import functools
 import torch
 from vllm_hcu.platforms import envs as henvs
-from ._common import load_exact_module, require_class
+from ._common import KIMI_K3_LINEAR_MODULE, load_exact_module, require_class
 
-TARGET_MODULE = "vllm.models.kimi_k3.amd.linear"
+TARGET_MODULE = KIMI_K3_LINEAR_MODULE
 PATCH_ID = "worker.op_opt.kimi_k3.reference_paths"
 TARGETS = (f"{TARGET_MODULE}.KimiDecoderLayer.forward_attn_residual",)
 _MARKER = "_vllm_hcu_kimi_reference_paths_applied"

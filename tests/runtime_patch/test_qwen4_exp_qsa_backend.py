@@ -319,8 +319,8 @@ def test_qsa_backend_environment_definition_replaces_legacy_definition(
 def test_qsa_runtime_patch_targets_backend_dispatcher_entry_points():
     assert qsa_patch.TARGET_MODULE == "vllm.models.qwen4_exp.amd.ops.qsa"
     assert qsa_patch.TARGETS == (
-        "vllm.models.qwen4_exp.amd.ops.qsa.qsa_mqa_paged",
-        "vllm.models.qwen4_exp.amd.ops.qsa.qsa_sparse_paged_attention",
+        f"{qsa_patch.TARGET_MODULE}.qsa_mqa_paged",
+        f"{qsa_patch.TARGET_MODULE}.qsa_sparse_paged_attention",
     )
 
 
