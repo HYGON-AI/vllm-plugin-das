@@ -34,6 +34,29 @@ each weight once across retries. Publish clean launch commands and the original
 failures alongside the reruns. Update this skill and the review checklist when
 an upgrade exposes another shared contract.
 
+Before launching a service on each host and container, resolve both requested
+remote commits and check that the relevant fixes are present. Check the CLI
+interpreter and actual import paths in the service environment, including
+inherited search paths. Compare the contents and file lists of both wheels
+and their installed modules against clean archives of the selected commits.
+Keep full revisions, wheel SHA256 values, Core and test revisions with each run.
+If any check fails or evidence is missing, stop that launch, correct the
+environment and repeat the checks. Apply the same rule to Rust, master-off,
+shutdown and distributed tests. Recheck remote heads before publishing.
+Keep pinned controls, uncommitted experiments and current MR evidence separate.
+Use Adapter's `tools/vllm_runtime_versions.py` in the actual serving environment
+when available. An isolated Python invocation can hide a stale import path.
+Record the original error and repeat after reinstalling the intended pair.
+
+For calibrated sparse KV, verify that the checkpoint really contains a K/V
+scale pair per calibrated layer. Keep the original Core key mapper and use
+the same scales for writes and reads. Test non-unit scales across a page
+boundary and graph replay with changed inputs. Check explicit vision exclusions
+against class-wide linear quantization. For MTP, inspect the draft layer keys
+accepted by Core, including any separate draft checkpoint. Shared embeddings
+and an LM head alone do not establish draft coverage. Check actual accepted
+tokens and compare cache formats with identical prompts and sampling budgets.
+
 * Reuse the FP8 reader for ordinary QSA and Core HiSparse. Preserve Core's full
   logical indices for residency and mapping. Exercise physical decode, staged
   prefill and mixed batches. Verify 8-to-12 padding on eligible G12 calls and
