@@ -1,8 +1,50 @@
 # V41 DP target private Engram host storage
 
+## Graph execution with private host tables
+
+Set `VLLM_HCU_DSV41_ENGRAM_HOST=1` to select the existing private host
+route. The V2 model runner chooses eager or graph execution. The host
+validator no longer requires eager execution and does not select a graph
+mode, quantization format, TP size or embedding layout. The existing
+PCP1/DCP1/PP1 and private CPU offload requirements still apply. Shared
+memory, THP, LoRA, EPLB, ElasticEP and DBO remain unsupported.
+
+The eight-device example uses a DeepSeek V4.1 Flash 1214 checkpoint with
+packed INT4 Engram tables, TP1, DP8 and `embedding_across_dp=true`.
+Full-model validation uses `FULL_AND_PIECEWISE` without `--enforce-eager`.
+These are the tested settings. Other configurations still depend on the
+model runner and the kernels available for that model.
+
+Registered weight and scale views stay live for the lifetime of the table.
+The layer reuses its staging buffer on the calling stream. The native DP
+gather pads each rank to a common token slot and restores the current
+replica's rows. Loading, lookup and stream selection remain unchanged.
+
+Run the eight-device check in an environment with the updated plugin,
+a local 1214 checkpoint and a writable output directory.
+
+```bash
+mkdir -p "$OUT"
+torchrun --nproc-per-node=8 --nnodes=1 --master-addr=127.0.0.1 \
+  tests/vllm033/verify_v41_int4_engram_graph.py "$MODEL" "$OUT"
+```
+
+This check samples packed rows and BF16 scales from layers 1 and 14. It
+uses small tables with test shard boundaries and a test DP context. The
+registered memory, all-gathers, lookup, head selection and graph replay
+run on the devices. It compares replay with eager execution and an independent
+CPU unpack for 6, 24, 30, 64 and 252 token slots. The cases include uneven
+valid lengths, fully padded ranks, all-padding batches and subsequent refill.
+Full checkpoint loading and end-to-end evaluation require a separate service run.
+
+## Original eager validation record
+
+The sections below describe the original eager-only CPU checks and their
+limitations. See the section above for current graph behavior.
+
 Parent 5262be5. Core 368701db06 and Adapter 3257a934 read-only. No packages, GPU, service, container creation or remote Git writes.
 
-## Failures fixed before implementation
+### Failures fixed before implementation
 
 1. Existing HCU registered allocation is selected only by the PCP model path. PCP1 DP targets still construct native ParallelEngramEmbedding, whose ROCm private allocator calls cudart.cudaHostRegister. Must select owned storage before native Engram allocation; post-load is too late.
 2. Native table sharding and DP hash/head gather already exist. Preserve TP-major TP×Engram-DP coordinates and native `engram_vocab_start` loader ranges. Never add PCP into a PCP1 DP table or assume node-local Engram-DP width equals global DP width.
@@ -15,7 +57,7 @@ Parent 5262be5. Core 368701db06 and Adapter 3257a934 read-only. No packages, GPU
 9. Preserve native hash/tokenizer/vocabulary/lookback and forward/loader, including dummy hash participation and canonical loaded names. No EngramBatch/peer path is enabled on ROCm: it is absent from ROCm target construction.
 10. The public target entry must resolve and actually build owned native decoder→Engram→table objects before a native gate forward. CPU replay uses explicit projection/attention/hash/device/kernel doubles, not full-model numerics.
 
-## Fixed source replay (before production)
+### Fixed source replay (before production)
 
 - Public activation for host-only vs PCP-only/both/off; lazy registration, frozen drift, idempotence, native owner checks and unchanged Core globals.
 - Real owned target/decoder/Engram constructor chain using reviewed native bytecode, with heavy device/model dependencies explicitly doubled; owned nested table identity and native forward executed.
@@ -23,7 +65,7 @@ Parent 5262be5. Core 368701db06 and Adapter 3257a934 read-only. No packages, GPU
 - Shared storage/settings and wrong runtime configuration reject before allocator; PCP1 flag-off stays native, PCP allocation/gather replay remains 3/3 and attention replay 7/7.
 - Whole existing CPU regression; no unit-test scenarios added after implementation. Real HCU UVA/host registration, interprocess DP transport, native GPU hash/lookup/gate, full checkpoint loading, Graph and whole-model accuracy/performance remain unverified.
 
-## Implemented route and configuration
+### Implemented route and configuration
 
 Set `VLLM_HCU_DSV41_ENGRAM_HOST=1` to select the owned PCP1 target host-storage route. Default is off. It shares the existing `das_hcu_v41_pcp` extension and public `DeepseekV41ForCausalLM` owner; there is no second competing model registration. `VLLM_HCU_DSV41_PCP_ATTENTION` remains independent: host-only does not enable PCP attention. Both flags are frozen and included as a two-boolean compile policy; flag drift or registry loss is fatal.
 
@@ -45,7 +87,7 @@ The small storage slicing/address-check code was extracted verbatim into `engram
 
 The upstream target does not construct EngramBatch/peer exchange; the owned target keeps its per-layer native prepare/embed path. DSpark draft has no Engram and is unchanged. A successful eager DP host constructor is not a Graph or whole-model enablement claim.
 
-## CPU evidence
+### CPU evidence
 
 Evidence root: ignored `tests/vllm033/.cache/v41-dp-engram-host/`. Runner: `VLLM_TEST_PYTHON=/usr/local/bin/python3.12 bash tests/vllm033/run_v41_dp_engram_host_cpu.sh OUTPUT` in the existing bw47 CPU-capable container. No package installation or GPU visibility.
 
@@ -58,6 +100,6 @@ Evidence root: ignored `tests/vllm033/.cache/v41-dp-engram-host/`. Runner: `VLLM
 
 Existing full CPU regression passed **312 passed, 66 skipped, 14 warnings in 167.47s**, exit 0 (`regression.log` / `regression.xml`). Changed production/replay files passed AST parsing, runner passed bash syntax and git diff --check passed. Final source hashes are in `source-manifest.json`. Accuracy and performance: not measured.
 
-## Known limits
+### Known limits
 
-Real HIP library discovery/host registration/pinning/UVA, native GPU hash/lookup/gate, multi-process DP collectives and HCU kernel/provider ABI remain unverified. The full target/DSpark checkpoint was not loaded and a complete model was not run. Empty-worker fixtures cover forward-level hash/gather behavior only. Native MRV2 `gpu/model_runner.py:1792-1797` can return no-forward for zero scheduled local tokens before the later DP sync/all-zero branch (`:1832-1853`); actual engine dummy/coordination and collective participation require runtime verification and are not established by these CPU fixtures. No scheduler or DP metadata wrapper was added. Graph remains explicitly rejected, as do shared-memory host tables and THP. Native hash launch policy is unchanged; the historical two-warp workaround still needs a current reproduction before migration. Native head capacity, tokenizer/compressed-vocabulary and UVA capability checks remain. Meta materialization/storage replacement bypassing the registered allocator is not added as a supported reload path.
+Real HIP library discovery/host registration/pinning/UVA, native GPU hash/lookup/gate, multi-process DP collectives and HCU kernel/provider ABI remain unverified. The full target/DSpark checkpoint was not loaded and a complete model was not run. Empty-worker fixtures cover forward-level hash/gather behavior only. Native MRV2 `gpu/model_runner.py:1792-1797` can return no-forward for zero scheduled local tokens before the later DP sync/all-zero branch (`:1832-1853`); actual engine dummy/coordination and collective participation require runtime verification and are not established by these CPU fixtures. No scheduler or DP metadata wrapper was added. This original CPU replay rejected graphs, shared-memory host tables and THP. Native hash launch policy is unchanged; the historical two-warp workaround still needs a current reproduction before migration. Native head capacity, tokenizer/compressed-vocabulary and UVA capability checks remain. Meta materialization/storage replacement bypassing the registered allocator is not added as a supported reload path.
