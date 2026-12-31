@@ -12,6 +12,9 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_fp8 import CompressedTensorsW8A8Fp8MoEMethod
 from hcu_vllm_das.moe import aiter_fp8 as common
 
+# Only the original reloadable weight layout uses this many TP shards.
+_RELOAD_TP = 8
+
 
 def is_hcu_gfx938():
     from vllm.platforms import current_platform
@@ -29,7 +32,7 @@ def validate_moe(moe):
     p = moe.moe_parallel_config
     if not (moe.moe_backend == 'aiter' and moe.in_dtype == torch.bfloat16
             and moe.activation == MoEActivation.SILU
-            and p.tp_size == 8 and p.dp_size == 1 and not p.use_ep
+            and p.tp_size == _RELOAD_TP and p.dp_size == 1 and not p.use_ep
             and p.pcp_size == 1 and p.sp_size == 1 and not p.enable_eplb
             and moe.num_logical_experts == 256 and moe.hidden_dim == 6144
             and moe.intermediate_size_per_partition == 256
@@ -48,29 +51,22 @@ class Glm53ChannelConfig(CompressedTensorsConfig):
                      config=deepcopy(source.config), total_num_heads=source.total_num_heads,
                      total_num_kv_heads=source.total_num_kv_heads)
         result.packed_modules_mapping = deepcopy(source.packed_modules_mapping)
-        result._add_fused_moe_to_target_scheme_map()
         return result
 
     def get_quant_method(self, layer, prefix):
         if not isinstance(layer, RoutedExperts):
             return super().get_quant_method(layer, prefix)
         validate_moe(layer.moe_config)
-        schemes = [self.get_scheme_dict(layer, f'{prefix}.{e}.{projection}')
-                   for e in range(layer.moe_config.num_logical_experts)
-                   for projection in (layer.ckpt_gate_proj_name,
-                                      layer.ckpt_up_proj_name, layer.ckpt_down_proj_name)]
-        if not schemes or schemes[0] is None or any(s != schemes[0] for s in schemes[1:]):
-            raise ValueError('GLM FP8 requires identical non-ignored expert schemes')
-        s = schemes[0]
-        w, a = s['weights'], s['input_activations']
-        if not (s['format'] == 'float-quantized' and s.get('output_activations') is None
-                and w.type == 'float' and a.type == 'float'
-                and w.num_bits == a.num_bits == 8
-                and w.strategy == 'channel' and a.strategy == 'token'
-                and w.symmetric and a.symmetric and not w.dynamic and a.dynamic
-                and w.block_structure is None and a.block_structure is None):
-            raise ValueError('GLM requires channel FP8 weights / dynamic token FP8 input')
-        return Glm53ChannelMethod(w, a, layer.moe_config)
+        from .quantization.channel_fp8_linear import is_channel_fp8
+        from .quantization.ct_aiter_fp8 import resolved_expert_config
+
+        resolved = resolved_expert_config(self, layer, prefix)
+        if resolved is None:
+            return super().get_quant_method(layer, prefix)
+        scoped, scheme = resolved
+        if not is_channel_fp8(scheme):
+            return CompressedTensorsMoEMethod.get_moe_method(scoped, layer, layer_name=prefix)
+        return Glm53ChannelMethod(scheme["weights"], scheme["input_activations"], layer.moe_config)
 
 
 class Glm53ChannelExperts(AiterFp8ChannelExperts):
@@ -80,7 +76,7 @@ class Glm53ChannelExperts(AiterFp8ChannelExperts):
 
     @staticmethod
     def _supports_parallel_config(p):
-        return p.tp_size == 8 and p.dp_size == 1 and not p.use_ep and p.pcp_size == 1
+        return p.tp_size == _RELOAD_TP and p.dp_size == 1 and not p.use_ep and p.pcp_size == 1
 
     def __init__(self, moe_config, quant_config):
         validate_moe(moe_config)
@@ -164,14 +160,20 @@ def local_config(config):
         return config
     if not isinstance(config.quant_config,CompressedTensorsConfig):
         raise ValueError('GLM AITER requires Core compressed-tensors config')
-    if config.parallel_config.pipeline_parallel_size != 1:
-        raise ValueError('GLM channel FP8 currently requires PP1')
     from .adapter_api import adapter_module
     op_disabled=adapter_module("kill_switch").op_disabled
     if op_disabled('vllm_aiter_fp8_moe'):
         raise ValueError('GLM AITER FP8 provider is disabled')
-    result=copy(config)
-    result.quant_config=Glm53ChannelConfig.for_moe(config.quant_config)
+    # The model copy selects the NORMAL sparse indexer for target and MTP.
+    # Keep the original CT selector and expert map on every partition except
+    # the plain TP layout with a dedicated checkpoint reload implementation.
+    result = copy(config)
+    parallel = config.parallel_config
+    if (type(config.quant_config) is CompressedTensorsConfig
+            and not parallel.enable_expert_parallel and parallel.tensor_parallel_size == _RELOAD_TP
+            and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1 and not parallel.enable_eplb):
+        result.quant_config = Glm53ChannelConfig.for_moe(config.quant_config)
     return result
 
 

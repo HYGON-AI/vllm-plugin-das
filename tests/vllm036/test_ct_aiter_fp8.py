@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from hcu_adapter.infra import registry
+from hcu_vllm_das import glm53_fp8_moe as glm
 from hcu_vllm_das.quantization import ct_aiter_fp8 as fp8, deepseek_v3_fp8_policy as policy
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
@@ -614,3 +615,75 @@ def test_ep_routes_contribute_once_across_ranks(case, monkeypatch, dtype):
     assert calls == [(0, (2, len(ids))), (1, (2, len(ids)))]
     expected = torch.tensor([3.25, 1.5, 3.25, 0., 0.], dtype=x.dtype)
     assert torch.equal(total, expected[:, None].expand_as(total))
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+@pytest.mark.parametrize("tp,ep,pp", [(2, True, 1), (4, True, 1), (8, True, 1),
+                                     (4, False, 1), (8, True, 2), (8, False, 2), (8, False, 1)])
+def test_glm_dsa_delegates_other_partitions_to_shared_ct(case, tp, ep, pp, mtp):
+    target = NS(model_type="glm_moe_dsa", hidden_size=6144,
+                n_routed_experts=256, moe_intermediate_size=2048)
+    hf = NS(**vars(target))
+    if mtp:
+        hf.model_type = "deepseek_mtp"
+    cfg = NS(model_config=NS(hf_config=hf, quantization="compressed-tensors"),
+             kernel_config=NS(moe_backend="aiter"), quant_config=case.quant,
+             parallel_config=NS(tensor_parallel_size=tp, enable_expert_parallel=ep,
+                                pipeline_parallel_size=pp, data_parallel_size=1,
+                                prefill_context_parallel_size=1, enable_eplb=False),
+             speculative_config=NS(target_model_config=NS(hf_config=target)))
+    moe = case.moe
+    moe.num_logical_experts = moe.num_experts = moe.num_local_experts = 256
+    moe.hidden_dim = moe.hidden_dim_unpadded = 6144
+    moe.intermediate_size_per_partition = moe.intermediate_size_per_partition_unpadded = (
+        2048 if ep else 2048 // tp)
+    moe.experts_per_token = 8
+    case.parallel.tp_size = tp
+    if ep:
+        _enable_ep(case, rank=tp - 1, size=tp)
+    case.config.parallel_config = cfg.parallel_config
+    local = glm.local_config(cfg)
+    assert local is not cfg  # keep the DSA model and indexer
+    if (tp, ep, pp) == (8, False, 1):
+        assert type(local.quant_config.get_quant_method(case.layer, PREFIX)) is glm.Glm53ChannelMethod
+        return
+    assert local.quant_config is case.quant
+    method = local.quant_config.get_quant_method(case.layer, PREFIX)
+    assert type(method) is fp8.CTChannelFp8Method
+    assert method.problem.experts == (256 // tp if ep else 256)
+    assert method.problem.n1 == 2 * moe.intermediate_size_per_partition
+
+
+@pytest.mark.parametrize("ignored", [[], ["up_proj"], ["gate_proj", "up_proj", "down_proj"]])
+def test_glm_reload_layout_respects_ct_exclusions(native_case, ignored, monkeypatch):
+    from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
+    from vllm.model_executor.layers.quantization.compressed_tensors import compressed_tensors
+
+    case = native_case
+    monkeypatch.setattr(compressed_tensors.current_platform, "get_device_capability", lambda: None,
+                        raising=False)
+    monkeypatch.setattr(UnquantizedFusedMoEMethod.__module__ + ".select_unquantized_moe_backend",
+                        lambda **kwargs: (None, None))
+    monkeypatch.setattr(UnquantizedFusedMoEMethod, "dispatch_forward", lambda *a, **kw: None)
+    cfg = _expert_config(case, [f"{PREFIX}.gate_up_proj", f"{PREFIX}.down_proj"],
+                         ignore=[f"{PREFIX}.{name}" for name in ignored])
+    cfg.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    legacy = glm.Glm53ChannelConfig.for_moe(cfg)
+    moe = case.moe
+    case.parallel.tp_size = 8
+    moe.num_experts = moe.num_logical_experts = moe.num_local_experts = 256
+    moe.hidden_dim = moe.hidden_dim_unpadded = 6144
+    moe.intermediate_size_per_partition = moe.intermediate_size_per_partition_unpadded = 256
+    moe.experts_per_token = 8
+    if not ignored:
+        assert type(legacy.get_quant_method(case.layer, PREFIX)) is glm.Glm53ChannelMethod
+    elif len(ignored) == 3:
+        method = legacy.get_quant_method(case.layer, PREFIX)
+        assert type(method) is UnquantizedFusedMoEMethod
+        with torch.device("meta"):
+            method.create_weights(case.layer, 256, 6144, 256, torch.bfloat16)
+        assert {k: p.dtype for k, p in case.layer.named_parameters()} == {
+            "w13_weight": torch.bfloat16, "w2_weight": torch.bfloat16}
+    else:
+        with pytest.raises(ValueError, match="uniform|shards"):
+            legacy.get_quant_method(case.layer, PREFIX)
