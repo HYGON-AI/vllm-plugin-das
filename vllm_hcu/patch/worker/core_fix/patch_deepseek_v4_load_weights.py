@@ -8,6 +8,7 @@ import functools
 from types import ModuleType
 
 from ._common import (
+    DEEPSEEK_V4_MODEL_MODULE,
     PatchCompatibilityError,
     load_exact_module,
     require_callable,
@@ -15,7 +16,7 @@ from ._common import (
     require_exact_signature,
 )
 
-TARGET_MODULE = "vllm.models.deepseek_v4.amd.model"
+TARGET_MODULE = DEEPSEEK_V4_MODEL_MODULE
 PATCH_ID = "worker.core_fix.deepseek_v4_hcu.load_weights_scale_remap"
 TARGET_SYMBOL = f"{TARGET_MODULE}.DeepseekV4Model.load_weights"
 _CLASS_MARKER = "_vllm_hcu_deepseek_v4_load_weights_applied"

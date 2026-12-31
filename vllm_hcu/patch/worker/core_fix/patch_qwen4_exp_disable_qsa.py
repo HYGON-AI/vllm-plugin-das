@@ -34,6 +34,7 @@ from types import ModuleType
 from vllm.logger import init_logger
 
 from ._common import (
+    QWEN4_EXP_MODEL_MODULE,
     PatchCompatibilityError,
     load_exact_module,
     require_callable,
@@ -45,7 +46,7 @@ logger = init_logger(__name__)
 
 _DISABLE_QSA = os.environ.get("VLLM_HCU_DISABLE_QSA", "0") == "1"
 
-TARGET_MODULE = "vllm.models.qwen4_exp.amd.model"
+TARGET_MODULE = QWEN4_EXP_MODEL_MODULE
 PATCH_ID = "worker.core_fix.qwen4_exp.disable_qsa"
 _LAYER_INIT_TARGET = f"{TARGET_MODULE}.Qwen4ExpDecoderLayer.__init__"
 _LOAD_WEIGHTS_TARGET = f"{TARGET_MODULE}.Qwen4ExpModel.load_weights"

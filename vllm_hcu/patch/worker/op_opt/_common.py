@@ -11,6 +11,9 @@ from typing import Any
 
 from ..._diagnostics import display_path, import_target, safe_cause
 
+KIMI_K3_KDA_MODULE = "vllm.models.kimi_k3.amd.kda"
+KIMI_K3_LINEAR_MODULE = "vllm.models.kimi_k3.amd.linear"
+
 
 class PatchCompatibilityError(RuntimeError):
     """The imported vLLM module does not expose the audited target API."""

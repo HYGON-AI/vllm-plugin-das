@@ -5,9 +5,9 @@ from functools import wraps
 from inspect import signature
 from types import ModuleType
 
-from ._common import load_exact_module, require_callable
+from ._common import KIMI_K3_LINEAR_MODULE, load_exact_module, require_callable
 
-TARGET_MODULE = "vllm.models.kimi_k3.amd.linear"
+TARGET_MODULE = KIMI_K3_LINEAR_MODULE
 PATCH_ID = "worker.op_opt.kimi_k3.mixed_linear"
 TARGETS = (f"{TARGET_MODULE}.KimiLinearForCausalLM.__init__",
            f"{TARGET_MODULE}.KimiMoE.__init__",

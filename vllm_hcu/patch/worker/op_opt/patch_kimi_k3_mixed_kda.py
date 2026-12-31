@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Split only K3 SlimQuant mixed KDA projections at construction."""
 from types import ModuleType
-from ._common import load_exact_module, require_callable
+from ._common import KIMI_K3_KDA_MODULE, load_exact_module, require_callable
 
-TARGET_MODULE = "vllm.models.kimi_k3.amd.kda"
+TARGET_MODULE = KIMI_K3_KDA_MODULE
 PATCH_ID = "worker.op_opt.kimi_k3.mixed_kda"
 TARGETS = (f"{TARGET_MODULE}._KimiGDNMergedColumnParallelLinear",)
 _MARKER = "_hcu_kimi_mixed_kda"

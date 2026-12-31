@@ -9,13 +9,14 @@ import functools
 from types import ModuleType
 
 from ._common import (
+    QWEN4_EXP_MODEL_MODULE,
     PatchCompatibilityError,
     get_hf_config,
     load_exact_module,
     require_class,
 )
 
-TARGET_MODULE = "vllm.models.qwen4_exp.amd.model"
+TARGET_MODULE = QWEN4_EXP_MODEL_MODULE
 TARGET_MODULES = (
     TARGET_MODULE,
     "vllm.models.qwen4_exp.nvidia.model",
