@@ -20,6 +20,8 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
+from .pcp_rows import gather_rows
+
 
 @dataclass(frozen=True)
 class PCPTokenMapping:
@@ -32,7 +34,7 @@ class PCPTokenMapping:
 
 
 def pcp_causal_gather(tokens: torch.Tensor, mapping: PCPTokenMapping) -> torch.Tensor:
-    rows = get_pcp_group().all_gather(tokens.contiguous(), dim=0)
+    rows = gather_rows(get_pcp_group(), tokens)
     return mapping.restore(rows)
 
 

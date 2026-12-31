@@ -77,14 +77,21 @@ def write_fp8_ds_mla_cache(
     fused_quantize_and_store_mla_kv_cache(
         k_nope[:n], k_rope[:n], scratch, scratch_slots, 'fp8_e4m3', eps)
     if pcp_num_decode_tokens is not None:
-        from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+        from vllm.v1.attention.ops import pcp
 
-        # Core handles replicated decodes, sharded decodes and padded slots
-        # in the same order as the two original BF16 input gathers.
-        scratch, slots = maybe_gather_indexer_k(
-            scratch, slots, pcp_num_decode_tokens, use_pcp=True,
-            pcp_shard_decode_requests=pcp_shard_decode_requests,
-        )
+        from .pcp_rows import gather_rows
+
+        # In a uniform write each rank contributes all its local rows.
+        # Core keeps ownership of mixed replicated decode and unexpanded slots.
+        if (slots.shape[0] > n and 0 <= pcp_num_decode_tokens <= n
+                and (pcp_num_decode_tokens == 0 or pcp_shard_decode_requests)):
+            scratch = gather_rows(pcp.get_pcp_group(), scratch)
+            slots = slots[:scratch.shape[0]]
+        else:
+            scratch, slots = pcp.maybe_gather_indexer_k(
+                scratch, slots, pcp_num_decode_tokens, use_pcp=True,
+                pcp_shard_decode_requests=pcp_shard_decode_requests,
+            )
         n = slots.shape[0]
         if not n:
             return
