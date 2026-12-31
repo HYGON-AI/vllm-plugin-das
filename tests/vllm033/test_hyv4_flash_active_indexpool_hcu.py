@@ -272,6 +272,41 @@ def _written_page_tail(active, width, lengths):
     return cache, table, quant, scales
 
 
+@pytest.mark.parametrize("page_size", [32, 64, 128])
+@pytest.mark.parametrize("scale_dtype", [torch.float32, torch.int32])
+def test_pool_write_padding_and_scale_bits(active, page_size, scale_dtype):
+    # Strided page table and row descriptors, missing pages, inactive
+    # duplicates and invalid rows must leave the guard bytes intact.
+    width = page_size * 132
+    backing = torch.full((3, width + 8), 0xAE, dtype=torch.uint8, device="cuda")
+    cache = backing[:, 4:-4].view(3, page_size, 132)
+    table = torch.tensor([[1, -1], [2, 0]], device="cuda", dtype=torch.int32).t()
+    owners = torch.tensor([0, 0, 1, 1, 0, -1, 2, 0], device="cuda")
+    groups = torch.tensor([
+        0, page_size - 1, page_size, 0, 0, 0, 0, 2 * page_size,
+    ], device="cuda")
+    live = torch.tensor(
+        [True, True, True, True, False, True, True, True], device="cuda"
+    )
+    keys = torch.arange(8 * 128, device="cuda").byte().view(8, 128)
+    bits = torch.tensor(
+        [0, 0x3F800000, 0x7FC01234, -1, 5, 6, 7, 8], device="cuda",
+        dtype=torch.int32,
+    )
+    expected = backing.cpu()
+    # table[1, 0] == -1. The three remaining active rows have valid pages.
+    for i, block, slot in ((0, 1, 0), (1, 1, page_size - 1), (2, 0, 0)):
+        offset = 4 + slot * 128
+        expected[block, offset:offset + 128] = keys[i].cpu()
+        offset = 4 + page_size * 128 + slot * 4
+        expected[block, offset:offset + 4] = bits[i:i + 1].view(torch.uint8).cpu()
+    active.indexpool_ops.write_pool(
+        cache, table, owners.repeat_interleave(2)[::2], groups, live,
+        keys.view(torch.float8_e4m3fn), bits.view(scale_dtype),
+    )
+    assert torch.equal(backing.cpu(), expected)
+
+
 @pytest.mark.parametrize("width,lengths", [(128, (65, 3)), (2048, (2047, 1024))])
 def test_page_tail_writer_stride_offset_exact(active, width, lengths):
     _written_page_tail(active, width, lengths)
