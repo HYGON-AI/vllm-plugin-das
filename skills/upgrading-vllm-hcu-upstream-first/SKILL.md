@@ -1804,6 +1804,19 @@ execution. Keep its real-weight serving and full-evaluation gates separate.
 [已验证模型的迁移方法与边界](references/validated-model-ports-v033.md)。
 其中区分官方复用、双仓差量、后端 fallback 和历史精度证据，避免重复开发或扩大验收结论。
 
+### 草稿模型与多模态复测
+
+- 启动前核对主干与草稿的实际权重。配置声明的预测层数不能证明分片包含草稿。
+  复用 Core 的名称映射与加载回执。完整加载时逐层核对，不能把共享词嵌入和输出头
+  算作草稿层。分批热更新不能按单批做全量判定。整层覆盖不代表所有分片都已加载。
+- MiniMax M3 只有主干时先测无投机基线。外置 EAGLE3 用独立的配置与权重，
+  单独记录版本和校验值。不要套用其他模型的草稿或把 EAGLE3 计为 MTP。
+  同一请求窗口核对草稿数、分位置接受数、实际输出与主干及草稿的图模式。
+- 用跨页的多组数字和交换选项的明暗色图对照，分别改变 KV 精度、前缀缓存和思考模式。
+  记录原始失败样本与新增对照，不用替换提示词后的结果覆盖旧失败。
+- 预检实际服务进程使用的包、解释器与编译缓存。先检查 Triton 和 Inductor 缓存所在挂载
+  的执行权限，避免把动态库写入 noexec 文件系统。无需调整容器挂载或给服务增加常驻参数。
+
 ## Choose an owner before carrying a patch
 
 For V4 DeepEP auto transport and the Core breakable Graph boundary, read

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import sys
+from inspect import unwrap
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -81,6 +82,87 @@ def _write_shards(tmp_path, shards):
         files.append(str(tmp_path / f"{i}.safetensors"))
         save_file({key: torch.ones(1) for key in keys}, files[-1])
     return files
+
+
+def test_minimax_requires_actual_draft_layers_on_complete_load_only(monkeypatch, hcu):
+    watched = {}
+    monkeypatch.setattr(checkpoint.post_import, "on_module_loaded", watched.__setitem__)
+    checkpoint.install()
+
+    class Draft:
+        # Core reports post-mapping parameter names, not checkpoint keys.
+        model = SimpleNamespace(layers={"0": object(), "1": object()})
+
+        def _map_checkpoint_name(self, key):
+            if key.startswith("shared."):
+                return "lm_head.weight"
+            return key.removeprefix("draft.") if key.startswith("draft.") else None
+
+        def load_weights(self, weights):
+            return {mapped for key in weights if (mapped := self._map_checkpoint_name(key))}
+
+    module = SimpleNamespace(MiniMaxM3MTP=Draft, weight_update_active=lambda: False)
+    bind = watched["vllm.models.minimax_m3.amd.mtp"]
+    bind(module)
+    load = Draft.load_weights
+    bind(module)
+    assert Draft.load_weights is load
+    draft = Draft()
+    first = "draft.model.layers.0.norm.weight"
+    second = "draft.model.layers.1.norm.weight"
+    assert draft.is_unused_checkpoint_weight("target.weight")
+    assert not draft.is_unused_checkpoint_weight("shared.weight")
+    assert not draft.is_unused_checkpoint_weight(second)
+    assert draft.load_weights(iter([second, first])) == {
+        "model.layers.0.norm.weight", "model.layers.1.norm.weight",
+    }
+    for keys in ([], ["shared.weight"], [first, first, "draft.model.layers.10.norm.weight"]):
+        with pytest.raises(ValueError, match="MTP.*1"):
+            draft.load_weights(iter(keys))
+    module.weight_update_active = lambda: True
+    assert draft.load_weights([first]) == {"model.layers.0.norm.weight"}
+    module.weight_update_active = lambda: False
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not draft.is_unused_checkpoint_weight("target.weight")
+    assert not draft.load_weights([])
+
+
+@pytest.mark.parametrize("prefix", ["", "language_model."])
+def test_minimax_native_loader_rejects_shared_only_shards(monkeypatch, tmp_path, prefix):
+    import torch
+    from vllm.model_executor.model_loader.weight_utils import filter_safetensors_files_by_weight_name
+    from vllm.models.minimax_m3.amd import mtp
+    from vllm.platforms import current_platform
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_platform, "device_name", "hcu")
+    monkeypatch.setattr(mtp, "fused_moe_make_expert_params_mapping", lambda *a, **kw: [])
+
+    class Draft(torch.nn.Module):
+        load_weights = unwrap(mtp.MiniMaxM3MTP.load_weights)
+        _map_checkpoint_name = mtp.MiniMaxM3MTP._map_checkpoint_name
+
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(num_local_experts=1)
+            self._tracks_own_embed = True
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleDict({"0": torch.nn.LayerNorm(1, bias=False)})
+            self.model.embed_tokens = torch.nn.LayerNorm(1, bias=False)
+            self.lm_head = torch.nn.LayerNorm(1, bias=False)
+
+    checkpoint._bind_minimax(SimpleNamespace(MiniMaxM3MTP=Draft,
+                                             weight_update_active=mtp.weight_update_active))
+    draft = Draft()
+    shared = [prefix + "model.embed_tokens.weight", prefix + "lm_head.weight"]
+    layer = prefix + "model.mtp.layers.0.weight"
+    files = _write_shards(tmp_path, [("target.weight",), shared, ("target.other", layer)])
+    keep = filter_safetensors_files_by_weight_name(files, draft.is_unused_checkpoint_weight)
+    assert keep == files[1:]
+    with pytest.raises(ValueError, match="MTP.*0"):
+        draft.load_weights((key, torch.ones(1)) for key in shared)
+    assert draft.load_weights([(layer, torch.ones(1))]) == {"model.layers.0.weight"}
 
 
 @pytest.mark.parametrize("separate", [False, True])
