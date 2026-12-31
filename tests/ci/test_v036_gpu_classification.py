@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('_v036_gpu_classification', ROOT / 'tools/run_v036_ci.py')
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
+CAPABILITIES = 'hcu_adapter.bridges.vllm_capabilities'
 
 
 class HardwareClassificationTests(unittest.TestCase):
@@ -159,6 +160,23 @@ class HardwareClassificationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.check_multi_hcu(tier, devices)
 
+    def test_ct_ep8_tiers_require_eight_identical_qualified_hcus(self):
+        # Deliberately change the Adapter's set to catch a copied architecture list.
+        caps = SimpleNamespace(AITER_MOE_ARCHES=frozenset(('gfx938', 'test-arch')))
+        for tier, allowed in (('ct-fp8-ep8', ('gfx938',)), ('ct-w4a8-ep8', caps.AITER_MOE_ARCHES)):
+            with self.subTest(tier=tier), patch.dict(runner.sys.modules, {CAPABILITIES: caps}):
+                path = f"tests/vllm036/multigpu/test_{tier.replace('-', '_')}.py"
+                self.assertEqual(runner.selected_files(tier, {}), [path])
+                self.assertTrue(runner._has_hcu_contracts(ROOT / path))
+                for other in ('source', 'portable', 'device', 'device-gfx938', *runner.QUALIFICATION):
+                    self.assertNotIn(path, runner.test_files(other))
+                for arch in allowed:
+                    runner.check_multi_hcu(tier, [arch] * 8)
+                for devices in ([], ['gfx938'] * 7, ['gfx938'] * 9, ['gfx936', 'gfx938'] * 4,
+                                *([arch] * 8 for arch in runner.QUALIFICATION.values() if arch not in allowed)):
+                    with self.assertRaises(ValueError):
+                        runner.check_multi_hcu(tier, devices)
+
     def test_megamoe_requires_eight_identical_hcus(self):
         tier = 'w4a8-megamoe-ep8'
         self.assertEqual(runner.test_files(tier),
@@ -173,6 +191,28 @@ class HardwareClassificationTests(unittest.TestCase):
             count, _ = runner.MULTI_HCU_TESTS[name]
             with self.assertRaises(ValueError):
                 runner.check_multi_hcu(name, ['gfx936'] * count)
+
+    def test_ct_w4a8_ep8_releases_group_on_rank_failure(self):
+        from unittest.mock import Mock
+
+        # Import the shared manual/CI entry on source jobs without pytest or torch.
+        path = ROOT / 'tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py'
+        spec = importlib.util.spec_from_file_location('_ct_w4a8', path)
+        component = importlib.util.module_from_spec(spec)
+        torch = Mock()
+        torch.cuda.device_count.return_value = 8
+        dist = torch.distributed
+        dist.get_world_size.return_value = 8
+        dist.get_rank.return_value = 6
+        env = dict(RANK='6', LOCAL_RANK='6', WORLD_SIZE='8', LOCAL_WORLD_SIZE='8')
+        with patch.dict(runner.sys.modules, {'torch': torch, 'torch.distributed': dist,
+                                             'pytest': Mock()}), patch.dict(runner.os.environ, env):
+            spec.loader.exec_module(component)
+            with patch.object(component, '_component', side_effect=RuntimeError('local error')) as run:
+                with self.assertRaisesRegex(RuntimeError, 'local error'):
+                    component._distributed_ep8()
+            run.assert_called_once_with(component.EP8._replace(rank=6), distributed=True)
+            dist.destroy_process_group.assert_called_once_with()
 
     def test_multi_hcu_setup_failure_discards_previous_result_but_list_preserves_it(self):
         import tempfile
@@ -220,7 +260,9 @@ class HardwareClassificationTests(unittest.TestCase):
 
     def test_junit_requires_each_rank_and_exact_kernel_case(self):
         for tier, filename, case in (
+                ('ct-fp8-ep8', 'test_ct_fp8_ep8', 'test_ct_fp8_ep8'),
                 ('ct-int8-ep8', 'test_ct_int8_ep8', 'test_ct_int8_ep8'),
+                ('ct-w4a8-ep8', 'test_ct_w4a8_ep8', 'test_ct_w4a8_ep8'),
                 ('w4a8-megamoe-ep8', 'test_w4a8_megamoe_ep8', 'test_w4a8_megamoe_ep8'),
                 ('gfx938-dp8', 'test_dsv4_decode_dp8', 'test_flash_decode_dp8_transport')):
             with self.subTest(tier=tier):
@@ -258,8 +300,10 @@ class HardwareClassificationTests(unittest.TestCase):
                 runner.ET.ElementTree(root).write(Path(argv[-1]) / f'rank-{rank}.xml')
             return SimpleNamespace(returncode=0)
 
+        modules = {'torch': SimpleNamespace(cuda=cuda),
+                   CAPABILITIES: SimpleNamespace(AITER_MOE_ARCHES=frozenset(('gfx938',)))}
         with tempfile.TemporaryDirectory() as directory, patch.dict(
-                runner.sys.modules, {'torch': SimpleNamespace(cuda=cuda)}), patch.object(
+                runner.sys.modules, modules), patch.object(
                 runner.subprocess, 'run', side_effect=execute):
             junit = Path(directory) / f'{tier}.xml'
             for fault in (None, 'launcher', 'missing', 'wrong-rank', 'skipped', 'failure',

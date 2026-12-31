@@ -34,6 +34,29 @@ each weight once across retries. Publish clean launch commands and the original
 failures alongside the reruns. Update this skill and the review checklist when
 an upgrade exposes another shared contract.
 
+Before launching a service on each host and container, resolve both requested
+remote commits and check that the relevant fixes are present. Check the CLI
+interpreter and actual import paths in the service environment, including
+inherited search paths. Compare the contents and file lists of both wheels
+and their installed modules against clean archives of the selected commits.
+Keep full revisions, wheel SHA256 values, Core and test revisions with each run.
+If any check fails or evidence is missing, stop that launch, correct the
+environment and repeat the checks. Apply the same rule to Rust, master-off,
+shutdown and distributed tests. Recheck remote heads before publishing.
+Keep pinned controls, uncommitted experiments and current MR evidence separate.
+Use Adapter's `tools/vllm_runtime_versions.py` in the actual serving environment
+when available. An isolated Python invocation can hide a stale import path.
+Record the original error and repeat after reinstalling the intended pair.
+
+For calibrated sparse KV, verify that the checkpoint really contains a K/V
+scale pair per calibrated layer. Keep the original Core key mapper and use
+the same scales for writes and reads. Test non-unit scales across a page
+boundary and graph replay with changed inputs. Check explicit vision exclusions
+against class-wide linear quantization. For MTP, inspect the draft layer keys
+accepted by Core, including any separate draft checkpoint. Shared embeddings
+and an LM head alone do not establish draft coverage. Check actual accepted
+tokens and compare cache formats with identical prompts and sampling budgets.
+
 * Reuse the FP8 reader for ordinary QSA and Core HiSparse. Preserve Core's full
   logical indices for residency and mapping. Exercise physical decode, staged
   prefill and mixed batches. Verify 8-to-12 padding on eligible G12 calls and
@@ -302,7 +325,16 @@ positive config lookup alone cannot confirm the installed MOE_C binary
 accepts a GEMM mode. Only retry its explicit synchronous GEMM1 prefill
 mode rejection outside capture, on smaller token slices with the same
 weights, routing and scales. Propagate all other errors. Verify against
-independent CT output. With eight idle cards, also run
+independent CT output. On eight idle, identical AITER-capable devices, use
+`python -I tools/run_v036_ci.py --tier ct-w4a8-ep8 --junit ct-w4a8-ep8.xml`.
+Check the eight rank reports, two changed-input graph replays, local CT
+references and the sums after all-reduce. Keep the 3% relative RMS error
+limit for each rank and the sum. For independent synthetic experts, scale
+only the local reference RMS floor by the positive ratio of local to global
+router weight L2 norms. Keep the full-output floor at 0.001.
+This test uses the ordinary AITER
+expert implementation. Qualify MegaMoE and long prefill separately.
+For per-rank diagnostics with the installed packages, run
 `HCU_VLLM036_AITER_INT8_LIVE=1 torchrun --standalone --nproc-per-node=8 tests/vllm036/test_aiter_ct_w4a8_tp_hcu.py ep8-dist`.
 For Ling W4A8 use `-tp 8 --enable-expert-parallel --moe-backend aiter`.
 For uniform TP+EP, query local expert count and full intermediate width,
@@ -331,6 +363,14 @@ For INT8, exercise public CT generation and reload with
 For channel FP8 on gfx938, use
 `python -m pytest -q tests/vllm036/gfx938/test_deepseek_v3_channel_fp8_hcu.py`.
 Record the returned solution and the actual graph result separately.
+On eight idle gfx938 devices, run
+`python -I tools/run_v036_ci.py --tier ct-fp8-ep8 --junit ct-fp8-ep8.xml`
+in an isolated environment with the matching Core and Adapter installed.
+Require one passing report per rank. Reuse the M=1 packing for 1, 4 and 17
+tokens, change route ownership on replay and check every local output before
+reducing it. The local expert graph and the separate collective use synthetic
+weights. Compare the sum against unsharded FP32 QDQ. Keep the default
+single-device suites independent of this allocation.
 Qualify an eight-rank service separately with real weights, TP reduction,
 observed backend, live graph dispatch, generation and accuracy. Check the
 draft separately when using MTP. Do not infer EP coverage from pure TP.
@@ -1556,6 +1596,8 @@ BF16 主缓存读取复用 Adapter 的 `SUPPORTED_HCU_ARCHES`，不按已实测�
 维度 256，至少 512 行时使用匹配的本地读接口。其他形状和缺失接口走 Core。
 gfx936 的 BF16 选点沿用 Core。gfx938 在满足形状约束时可使用本地选点。
 设置 `VLLM_HCU_USE_CUSTOM_OPS=0` 后，BF16 选点和读取都须回到 Core。
+FP8 必需的读取接口仍保留。关闭总控时，预热和捕图均应保留原始头数和完整索引宽度。
+用短序列和长预填充检查开、关、再开启时的裁剪和补头，分别断言索引宽度与头数。
 先命中本地路径再关闭开关，验证已缓存的函数也不会绕过开关。服务需重启后重新捕图。
 W8A8 的 PLE 可能只在父配置的 compressed-tensors 规则里声明 INT8。
 按实际表前缀和分片名调用 Core 的 `get_scheme_dict`，覆盖不含表名字面量的正则、
