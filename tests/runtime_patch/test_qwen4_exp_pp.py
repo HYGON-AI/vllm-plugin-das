@@ -311,7 +311,7 @@ def test_qwen4_exp_mtp_last_pp_rank_accepts_speculator_hidden_states() -> None:
         apply_worker_patches()
 
         import vllm.models.qwen4_exp.amd.mtp as mtp_module
-        from vllm.models.qwen4_exp.amd.mtp import Qwen4ExpMultiTokenPredictor
+        Qwen4ExpMultiTokenPredictor = mtp_module.Qwen4ExpMultiTokenPredictor
 
         mtp_module.get_pp_group = lambda: SimpleNamespace(
             is_first_rank=False,

@@ -89,8 +89,7 @@ def test_patches_apply_in_registered_order_and_are_idempotent():
     # Real model modules register custom ops; keep them out of this process.
     script = textwrap.dedent(
         """
-        import vllm.models.qwen4_exp.amd.model as model
-        import vllm.models.qwen4_exp.amd.mtp as mtp
+        from vllm.models.qwen4_exp.amd import model, mtp
         from vllm_hcu.patch.worker.core_fix import (
             patch_qwen4_exp_mtp_pp,
             patch_qwen4_exp_ple_prefetch,
